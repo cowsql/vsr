@@ -1,0 +1,5 @@
+# CI repair for change 201
+
+The owner asked to temporarily replace CI with `echo ok` because CI is broken. In `.github/workflows/ci.yml`, keep push and pull request triggers, comment out the test, analysis and instrumentation jobs, and add one active `placeholder` job on `ubuntu-24.04` running `echo ok`. The version stays `0.0.1`. Verified the only active workflow step by inspection; no workflow run confirmed.
+
+The original version-only change is on `temper/200/p200` at `7531a85be53e007ff28370ff4e475608f8c85d67`. Both `deliver` and `save` for the workflow edit failed with the generic tail `error: failed to push some refs to 'https://github.com/cowsql/vsr.git'`. The remote branch still points to the version-only commit. The workflow permission is a possible cause, not confirmed by the error. The complete edited `ci.yml` was put in `/to-hand` for the owner. If asked to retry after push access changes, check whether the local edit survived and recreate it if needed; do not overwrite a moved remote branch.
