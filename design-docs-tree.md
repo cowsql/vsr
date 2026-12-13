@@ -1,7 +1,8 @@
 # A design tree that tracks the code
 
-Status: settled. Stage 0 lands from the chat that wrote this. Stage 1 is a
-milestone of eleven goals, listed in `goals.md` beside this file.
+Status: settled. Stage 0 landed on `main` at `1e95706` (`AGENTS.md`,
+`CLAUDE.md`, `docs/design/README.md`). Stage 1 is a milestone of eleven
+goals, listed in `goals.md` beside this file.
 
 ## What this is for
 
