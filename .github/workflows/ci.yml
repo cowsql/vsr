@@ -20,7 +20,4 @@ jobs:
           mkdir -p build
           cd build
           ../configure --enable-werror
-          make -j"$(nproc)" check
-      - name: Print test logs
-        if: failure()
-        run: cat build/test-suite.log || true
+          make -j"$(nproc)" check || { cat test-suite.log; exit 1; }
