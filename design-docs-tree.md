@@ -2,7 +2,15 @@
 
 Status: settled. Stage 0 landed on `main` at `1e95706` (`AGENTS.md`,
 `CLAUDE.md`, `docs/design/README.md`). Stage 1 is a milestone of eleven
-goals, listed in `goals.md` beside this file.
+goals, listed in `goals.md` beside this file. It runs as task 105, goals
+106-116.
+
+The first offer's `goals.md` had a blank line between each heading and its
+`After:` line, so the goals started with no dependencies. The owner then
+added them with `task amend`, in the order above. The goals that were
+waiting got answers that temper holds until their prerequisite lands.
+`goals.md` is now fixed, with each `After:` line directly under its
+heading.
 
 ## What this is for
 
