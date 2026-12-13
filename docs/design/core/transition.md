@@ -487,7 +487,7 @@ One redirect is pending at a time; a later one replaces it.
 - `vsr_transition_stop` ends the round and releases every server slot and
   offer.
 
-## Tests
+## Tests that prove it
 
 - `tests/integration/view_change_edges.c`: a recovering would-be primary,
   clock skew and interrupted views, timers before the first TIME,
@@ -521,6 +521,10 @@ One redirect is pending at a time; a later one replaces it.
 - A catch-up or view-change transfer that outlasts `view_timeout_ns`
   starts the next view, however much it has progressed
   ([open/catchup-election-timeout](../open/catchup-election-timeout.md)).
+- A replica recovering from a lost store reports a deadline at or before
+  the TIME it has just consumed while its hard-state STORE is outstanding,
+  so a host that wakes at the deadline spins
+  ([open/recovery-deadline-spin](../open/recovery-deadline-spin.md)).
 - One target, one discovery peer and one redirect at a time; up to
   `limits.transfers` offers and server slots.
 - With `f = 0` a replica that lost its state cannot recover: `n`
