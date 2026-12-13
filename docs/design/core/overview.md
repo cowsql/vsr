@@ -355,12 +355,12 @@ route, apply, network, cache eviction and reclaim steps
 | File | Role | Design |
 | --- | --- | --- |
 | `src/core.c`, `src/owned.c`, `src/objects.c`, `src/checked.c`, `src/extension.c` | runtime, descriptor copies, equality, checked sizes, module table | this doc |
-| `src/validate.c` | validation of options and of every input graph | `validate.md` |
-| `src/protocol.c` | boot, normal replication, client table and request routes, store transactions and SYNC, log cache, APPLY, RECLAIM | `replication.md` |
-| `src/transition.c` | view change, recovery, warm-up, catch-up and state transfer, log offers | `transition.md` |
-| `src/checkpoint.c` | checkpoint capture, fetch, publication, installation, drop and advertisement | `checkpoint.md` |
-| `src/epochs.c` | epoch handoff announcements, handoff readiness, retirement | `epochs.md` |
-| `src/reads.c` | read barriers, probe rounds and read fences | `reads.md` |
+| `src/validate.c` | validation of options and of every input graph | [validate.md](validate.md) |
+| `src/protocol.c` | boot, normal replication, client table and request routes, store transactions and SYNC, log cache, APPLY, RECLAIM | [replication.md](replication.md) |
+| `src/transition.c` | view change, recovery, warm-up, catch-up and state transfer, log offers | [transition.md](transition.md) |
+| `src/checkpoint.c` | checkpoint capture, fetch, publication, installation, drop and advertisement | [checkpoint.md](checkpoint.md) |
+| `src/epochs.c` | epoch handoff announcements, handoff readiness, retirement | [epochs.md](epochs.md) |
+| `src/reads.c` | read barriers, probe rounds and read fences | [reads.md](reads.md) |
 
 All of these docs are in `docs/design/core/`.
 
@@ -378,13 +378,13 @@ returns to the module whose tag it carries.
 
 ## Edges
 
-- **Validation** (`src/validate.c`, `validate.md`). The runtime calls
+- **Validation** (`src/validate.c`, [validate.md](validate.md)). The runtime calls
   `vsr_validate_options` from the planner and `vsr_validate_event` for
   every event. The validator reports payload bytes and an inconsistent
   result's failure code, and the runtime acts on them. The runtime checks
   what validation leaves to it: operation IDs, lease uniqueness, time order
   and the stop rule.
-- **Protocol** (`src/protocol.c`, `replication.md`). The runtime calls the
+- **Protocol** (`src/protocol.c`, [replication.md](replication.md)). The runtime calls the
   hooks declared in `src/internal.h`: size, init, event, complete, poll,
   relieve pressure, deadline and stop. The protocol and its modules call
   back to acquire, copy, hold, publish and abort operations, to read the
@@ -393,16 +393,16 @@ returns to the module whose tag it carries.
   owns the status fields for configuration and progress. The runtime owns
   the states STOPPING, STOPPED and FAILED, and the counts of outstanding
   operations and leases.
-- **Modules** (`transition.md`, `checkpoint.md`, `epochs.md`, `reads.md`).
+- **Modules** ([transition.md](transition.md), [checkpoint.md](checkpoint.md), [epochs.md](epochs.md), [reads.md](reads.md)).
   They reach the runtime through `src/internal.h`, the protocol's state
   through `src/protocol.h`, and each other through their own headers. The
   protocol reaches them through the extension hooks, and calls
   `vsr_epochs_ready` directly to gate a CHECK_EPOCH reply.
-- **Client** (`src/client/client.c`, `client.md`) uses `src/objects.h` and
+- **Client** (`src/client/client.c`, [client.md](../client.md)) uses `src/objects.h` and
   `src/checked.h`.
 - **I/O layer** (`docs/design/io/`) uses `src/checked.h` and drives the
   core only through `include/vsr.h`.
-- **Test harness** (`tests/lib/io_world.c`, `testing.md`) reads the
+- **Test harness** (`tests/lib/io_world.c`, [testing.md](../testing.md)) reads the
   operation slots through `src/internal.h` to print them when a test fails.
 
 ## Failure handling
