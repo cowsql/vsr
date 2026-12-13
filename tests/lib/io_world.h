@@ -25,7 +25,8 @@
  *
  * Executor stack of a node, from the engine down:
  *   pure_executor (armed around vsr_io_complete, poll, submit, prepare and
- *                  the node calls: any executor call there aborts, 133)
+ *                  the node calls: any executor call there aborts,
+ *                  decisions/pure-engine-primitives)
  *   hook          (the harness's targeted faults: fail or hold the records
  *                  a rule matches, fail a submission, count provisions)
  *   faulty_executor (optional, seeded rates, tests/lib/faulty_executor.h)
