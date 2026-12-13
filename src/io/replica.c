@@ -32,9 +32,10 @@
  *      max(message region, load region, snapshot checkpoint copy) bytes
  *  10. the store's bookkeeping (vsr_io_store_size)
  *  11. the snapshot module's (vsr_io_snapshots_size)
- * regions = core input_leases + engine events (decision 42). The tail
- * region is the store's ring and superblocks, registered as the executor
- * buffer region buffer_region_base + 1 + replica index.
+ * regions = core input_leases + engine events
+ * (decisions/message-and-load-leases). The tail region is the store's ring and
+ * superblocks, registered as the executor buffer region
+ * buffer_region_base + 1 + replica index.
  */
 
 #define NONE VSR_IO_INDEX_NONE
@@ -149,11 +150,12 @@ static int replica_plan(const struct vsr_io *io,
     if (rc != VSR_OK) {
         return rc;
     }
-    /* The slot table reserves this many writes per replica (decision 67). */
+    /* The slot table reserves this many writes per replica
+     * (decisions/engine-kernel-limits). */
     if (options->store.inflight_writes > VSR_IO_ENGINE_INFLIGHT_WRITES_MAX) {
         return VSR_ELIMIT;
     }
-    /* A frame of this replica fits one slab (decision 24). */
+    /* A frame of this replica fits one slab (decisions/frame-fits-one-slab). */
     if (vsr_io_codec_frame_limit(limits, &frame) != VSR_OK ||
         frame > io->options.limits.slab_bytes) {
         return VSR_ELIMIT;
@@ -553,7 +555,8 @@ int vsr_io_detach(struct vsr_io_replica *replica)
     }
     if (file_slot != NONE) {
         /* The log's slot (store-phase-1: read before the close clears it),
-         * emptied by the engine's next prepare (decision 135). */
+         * emptied by the engine's next prepare
+         * (decisions/link-descriptor-takeover). */
         vsr_io_engine_slot_clear(io, file_slot);
     }
     release_queued(replica, replica->messages, &replica->messages_head,
