@@ -20,13 +20,6 @@ check_numeric=no
 # `finish-tree` turns it on once no stub is left.
 check_stubs=no
 
-# Every check skips these history documents. Goal `history` deletes them and
-# removes this list with them. An entry ending in / is a directory.
-history='docs/handover/
-docs/changes.md
-docs/implementation.md
-tests/fuzzy/KNOWN_FAILURES.md'
-
 # Every check but the size check skips the files this lists.
 oversize_list=docs/design/oversize
 # The old I/O documents may still cite decisions by number (check 8).
@@ -61,27 +54,17 @@ list_tracked() {
         tag == "T" && !(path in gone) { print path }'
 }
 
-# The tracked files that checks read: all but the draft directory, the
-# history documents and the files listed in oversize.
+# The tracked files that checks read: all but the draft directory and the
+# files listed in oversize.
 list_scanned() {
     {
-        tag H "$history"
         tag O "$oversize"
         tag T "$tracked"
     } | awk '
         { tag = substr($0, 1, 1); path = substr($0, 3) }
-        tag == "H" { history[++histories] = path; next }
         tag == "O" { big[path] = 1; next }
         path ~ /^docs\/design\/draft\// || path in big { next }
-        {
-            for (i = 1; i <= histories; i++) {
-                h = history[i]
-                if (path == h || (h ~ /\/$/ && \
-                                  substr(path, 1, length(h)) == h))
-                    next
-            }
-            print path
-        }'
+        { print path }'
 }
 
 # Area docs: the Markdown files under docs/design/ but its README and the
@@ -362,7 +345,6 @@ check_xfail() {
 # lists it; each oversize entry is a tracked Markdown file over its limit.
 check_sizes() {
     {
-        tag H "$history"
         tag T "$tracked"
         if [ -f "$oversize_list" ]; then
             sed 's/^/O /' "$oversize_list"
@@ -382,19 +364,7 @@ check_sizes() {
             close(path)
             return bytes
         }
-        function skipped(path,    i, h) {
-            if (path ~ /^docs\/design\/draft\//)
-                return 1
-            for (i = 1; i <= histories; i++) {
-                h = history[i]
-                if (path == h || (h ~ /\/$/ && \
-                                  substr(path, 1, length(h)) == h))
-                    return 1
-            }
-            return 0
-        }
         { tag = substr($0, 1, 1); val = substr($0, 3) }
-        tag == "H" { history[++histories] = val; next }
         tag == "T" { exists[val] = 1; files[++count] = val; next }
         tag == "O" {
             entries++
@@ -415,7 +385,8 @@ check_sizes() {
         END {
             for (i = 1; i <= count; i++) {
                 path = files[i]
-                if (path !~ /\.md$/ || path in big || skipped(path))
+                if (path !~ /\.md$/ || path in big || \
+                    path ~ /^docs\/design\/draft\//)
                     continue
                 if ((bytes = size(path)) > limit(path))
                     print path ": " bytes " bytes, over its limit of " \

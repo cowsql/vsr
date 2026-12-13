@@ -328,7 +328,7 @@ tests_fuzzy_cluster_SOURCES = tests/fuzzy/cluster.c $(CLUSTER_SCENARIO) \
 tests_fuzzy_cluster_LDADD = $(LIBVSR)
 # The same scheduler with a wider default flag union: 16 seeds of
 # 1+4+8+16+64. Flags 2 and 32 run in the campaigns listed in
-# docs/implementation.md rather than on every check, to bound its time.
+# docs/design/testing.md rather than on every check, to bound its time.
 tests_fuzzy_cluster_extended_SOURCES = $(tests_fuzzy_cluster_SOURCES)
 tests_fuzzy_cluster_extended_CPPFLAGS = $(AM_CPPFLAGS) \
   -DCLUSTER_DEFAULT_COUNT=16 -DCLUSTER_DEFAULT_PROFILE=93
@@ -374,10 +374,9 @@ EXTRA_DIST = \
   bootstrap vsr.pc.in .clang-format .clang-tidy .editorconfig .gitignore \
   .github/workflows/ci.yml \
   README.md DESIGN.md docs/protocol.md docs/vsr-api.md docs/development.md \
-  docs/implementation.md docs/changes.md docs/io-design.md \
-  docs/io-implementation.md examples/README.md src/io/uapi/README.md \
-  tests/README.md tests/regression/README.md tests/benchmark/README.md \
-  tests/fuzzy/KNOWN_FAILURES.md \
+  docs/io-design.md docs/io-implementation.md examples/README.md \
+  src/io/uapi/README.md tests/README.md tests/regression/README.md \
+  tests/benchmark/README.md \
   AGENTS.md CLAUDE.md tools/docs docs/design
 
 # Ask Clang for matching tools, including Debian's versioned installations.
