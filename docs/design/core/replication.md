@@ -559,8 +559,8 @@ SNAPSHOT_INSTALL (APPLICATION), a LOAD that is CORRUPT, FAILED or CANCELLED
   PREPAREs of its next batch, whose `committed` is capped at the batch's
   end, and each failed SEND or `retry_ns` rewinds it to the same batch, so
   its `commit_sent` never reaches the commitment. With one backup unreachable
-  and its SENDs completing RETRY, the primary stops applying and replying.
-  `tests/regression/dead_backup_apply.c` reproduces it.
+  and its SENDs completing RETRY, the primary stops applying and replying
+  ([open/dead-backup-stops-apply](../open/dead-backup-stops-apply.md)).
 - **Each change of commitment pauses the pipeline.** Readiness requires a
   clean, safe hard state, so after every commit advance the primary neither
   proposes nor sends until the HARD_STATE carrying it is safe, which under
