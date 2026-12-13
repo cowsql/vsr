@@ -1,9 +1,8 @@
-/* vsr_io_uring_init's refusals of a kernel it cannot run on (decision 53
- * of docs/io-design.md: -ENOSYS for a kernel without io_uring or older
+/* vsr_io_uring_init's refusals of a kernel it cannot run on
+ * (decisions/io-uring-baseline: -ENOSYS for a kernel without io_uring or older
  * than the baseline), tested on a current kernel. Each scenario runs in a
- * forked child whose main thread carries a seccomp filter over
- * io_uring_setup and IORING_REGISTER_PROBE, the two calls that tell a
- * kernel's version:
+ * forked child whose main thread carries a seccomp filter over io_uring_setup
+ * and IORING_REGISTER_PROBE, the two calls that tell a kernel's version:
  *
  * - A kernel without io_uring (CONFIG_IO_URING=n, or before 5.1): the
  *   filter fails io_uring_setup with ENOSYS (SECCOMP_RET_ERRNO), and with
