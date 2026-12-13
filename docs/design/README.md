@@ -120,9 +120,20 @@ How it shows, why it happens, and what would close it.
     whose documents hold the plan.
   - `doc`: a document outside the finder's area is wrong.
 - `Test:` names a test in `XFAIL_TESTS` in `Makefile.am` that reproduces
-  the bug. Each test in `XFAIL_TESTS` has exactly one open record.
+  the bug. Each test in `XFAIL_TESTS` has exactly one open record. A
+  record with no failing test has no `Test:` line.
 - The change that closes a problem deletes its record. If the problem is a
   bug, the change also takes its test out of `XFAIL_TESTS`.
+
+A failure that the seeded scheduler (`tests/fuzzy/cluster`) finds and that
+no regression test fixes yet gets an open record. The record names the
+mechanism, the observed effect and one replay command, run from a build
+directory (`trace` in place of `quiet` prints the action trace). Only
+defects inside the documented failure model qualify: every member is
+available and fairly scheduled once faults cease, yet a safety oracle fails
+or the group never converges. An impossible liveness demand, such as more
+than `f` members lost or a group without fault tolerance losing state,
+belongs in a targeted test, not in a record.
 
 ## Limits
 
