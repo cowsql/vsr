@@ -1034,7 +1034,8 @@ int vsr_io_streams_write(struct vsr_io *io,
                     io->options.limits.file_slots)) {
         /* A caller's range reads a slot of the caller's: an engine slot
          * (a socket, the store's log) would stream the engine's own bytes
-         * to the peer (decision 103). The library reads engine slots. */
+         * to the peer (decisions/caller-file-slots). The library reads engine
+         * slots. */
         return VSR_EINVAL;
     }
     if (stream->writes_count == window) {
@@ -1075,7 +1076,7 @@ int vsr_io_streams_close(struct vsr_io *io, uint64_t handle, int32_t status)
         /* Ended under the caller (lost, cancelled, a file read failed),
          * which it cannot know before the END op: that op is on its way
          * and carries the engine's status. A refused stream or a second
-         * close was the caller's own doing (decision 102). */
+         * close was the caller's own doing (decisions/stream-early-ends). */
         if (!stream->accepted || stream->closed || stream->ended) {
             return VSR_EINVAL;
         }
@@ -1160,9 +1161,9 @@ int vsr_io_streams_data_done(struct vsr_io *io, uint64_t op)
     }
     unit_release(io, stream, unit);
     units_trim(io, stream);
-    /* A caller call re-arms the clock (decision 97): the poll after this
-     * completion drains deadlines before the link retries the frame the
-     * window held. Once ENDING the requester waits untimed. */
+    /* A caller call re-arms the clock (decisions/stream-early-ends): the poll
+     * after this completion drains deadlines before the link retries the frame
+     * the window held. Once ENDING the requester waits untimed. */
     if (stream->state == VSR_IO_STREAM_REQUESTED) {
         stream_touch(io, stream);
     }
@@ -1397,7 +1398,8 @@ void vsr_io_streams_link_lost(struct vsr_io *io, uint32_t index, int32_t error)
     stream->link_gone = 1;
     /* vsr_io_close shuts the links down before the streams (section 7.7):
      * a link closed by that shutdown ends its stream CANCELLED, as the
-     * stream shutdown would, not RETRY as for a loss (decision 101). */
+     * stream shutdown would, not RETRY as for a loss
+     * (decisions/stream-early-ends). */
     stream_loss_effects(io, stream,
                         io->links.closing ? VSR_IO_CANCELLED : VSR_IO_RETRY);
 }
@@ -1522,7 +1524,8 @@ void vsr_io_streams_complete(struct vsr_io *io, uint32_t slot,
         /* A read error, or the file ends inside the write's range. The
          * unit stays in the ring for the abort: the END's byte count stops
          * at the first chunk the link never took, which may be this one
-         * (decision 97); the abort releases it (its slot is NONE). */
+         * (decisions/stream-early-ends); the abort releases it (its slot is
+         * NONE). */
         source_fail(io, stream, VSR_IO_FAILED);
         STREAMS_ASSERT(unit->state == VSR_IO_UNIT_FREE);
         stream_drive(io, stream);
