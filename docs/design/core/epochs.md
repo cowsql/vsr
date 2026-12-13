@@ -1,10 +1,442 @@
 # Epochs
 
 Covers: `src/epochs.c`, `src/epochs.h`
-Contract: `include/vsr.h`; `DESIGN.md` "Membership and state availability"; `docs/protocol.md` "Epoch handoff and witnesses"
-Tests: `tests/integration/epochs.c`, `tests/regression/witness_prefix.c`, `tests/regression/learner_follows.c`
+Contract: `include/vsr.h`; DESIGN.md "Membership and state availability"; docs/protocol.md "Authority and quorums", "Epoch handoff and witnesses"; docs/vsr-api.md "Initialization", "Requests, replies, and reads", "Log and checkpoint transfer"
+Tests: `tests/integration/epochs.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/next_epoch_before_steady.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/fuzzy/cluster.c`
 
-Status: not yet migrated. There is no internal design doc for epochs and reconfiguration yet, and
-no old document holds one. Read the code with
-[DESIGN.md](../../../DESIGN.md), [docs/protocol.md](../../protocol.md) and
-[docs/vsr-api.md](../../vsr-api.md).
+## Purpose
+
+The epochs module carries a replica from one epoch into the next. It
+enters a new epoch once that epoch's boundary is known to be committed. It
+then drives the local phase from `TRANSFERRING` through `INSTALLED` to
+`STEADY` (`enum vsr_epoch_phase` in [`include/vsr.h`](../../../include/vsr.h)).
+Along the way it exchanges START_EPOCH and EPOCH_STARTED messages, keeps
+checkpoint drops fenced, and retires or returns to warm-up a replica that
+the new membership leaves out. It also answers two questions for the rest
+of the core: may this committed entry be applied yet, and is the handoff
+into a given epoch complete (`CHECK_EPOCH`).
+
+The rules it implements are the public contract's:
+[docs/protocol.md "Epoch handoff and witnesses"](../../protocol.md#epoch-handoff-and-witnesses)
+and [DESIGN.md "Membership and state availability"](../../../DESIGN.md#membership-and-state-availability).
+This document describes how `src/epochs.c` carries them out. It does not
+restate them.
+
+The module moves no history itself. Fetching state from a donor and quorum
+recovery belong to the transition module ([transition.md](transition.md)).
+The epochs module decides when to start them and when their result counts as
+installed.
+
+## Invariants
+
+1. **A replica enters an epoch only through a committed boundary.** There
+   are two ways in. The replica's own commit notification of a RECONFIGURE
+   entry in its current epoch (`vsr_epochs_committed`) is one. The other is
+   a START_EPOCH or NEW_EPOCH descriptor for a later epoch, sent by a peer
+   in the receiver's current membership or in its seed, and naming a
+   previous membership. Descriptors from self, from a wrong cluster, or
+   from any other sender are consumed and ignored. A descriptor for exactly
+   the next epoch must also name the receiver's current membership as its
+   previous one.
+2. **Entering an epoch abandons the old epoch first.** `begin` sets the
+   state to `TRANSITIONING` and the view and last normal view to 0. It ends
+   every old-epoch transition round (`vsr_transition_epoch_entered`) before
+   it installs the new configuration with phase `TRANSFERRING`.
+3. **A replica that lacks the boundary fences the old epoch before it adopts
+   the new descriptor.** When the boundary is ahead of the local stable
+   commit, or the log is not stored through it, the descriptor waits in the
+   `EPOCH_NEW_FENCE` stage. It is adopted only once
+   `vsr_transition_epoch_fence` reports the fence safe, or once the boundary
+   is committed locally after all. At most one descriptor waits at a time.
+4. **Phase changes are durable before they take effect.** `INSTALLED` and
+   `STEADY` are each written as a hard state first (`persist_phase`). The
+   in-memory phase changes only once that transaction is safe under the
+   durability policy (`safe_sequence >= sequence`).
+5. **`INSTALLED` requires local installation** (`locally_installed`). The
+   configuration must be durable (`stable_configuration`: no hard state
+   pending, the last hard state safe, and the log committed and stored
+   through the boundary). No transition round may be active. A member that
+   the new membership makes full must already hold the full role. A replica
+   that is full in the new group, or was full in the old one, or is a
+   learner warming as full, must have applied through the boundary and
+   stored completed-client state through it, with no results pending.
+6. **Only an installed current member promises.** EPOCH_STARTED is sent
+   only for the replica's current epoch. The replica must be installed and
+   a member of the current group, and its configuration durable. A learner
+   or a removed donor never sends one.
+7. **`STEADY` requires the promise quorum or a later boundary.** The quorum
+   is distinct EPOCH_STARTED promises from at least `count - faults`
+   current members, at least `faults + 1` of them full. A member counts its
+   own promise. The other way in, for a removed donor, is committing the
+   next epoch's RECONFIGURE entry in this epoch (`successor`). A member or
+   learner that commits it leaves this epoch for the next one instead
+   (decisions/next-boundary-proves-handoff). A peer's phase never counts.
+8. **Checkpoint drops stay fenced for the whole handoff.** From the moment
+   a handoff is armed, or a later descriptor starts waiting for its fence,
+   the module holds `vsr_checkpoint_guard(v, true)`. It releases the guard
+   when `STEADY` takes effect.
+9. **Application stops at the boundary for a replica that must not apply
+   past it.** That is a witness of the new group, or a replica that was full
+   in the old group and is not full in the new one. Such a replica applies
+   no entry past the boundary. A `CHECK_EPOCH` entry is applied only once
+   `vsr_epochs_ready` holds for its target.
+10. **`STEADY` settles the replica's role.** A replica absent from the new
+    membership retires (`RETIRED`, persisted as `VSR_HARD_RETIRED`), unless
+    it is a learner. A learner returns to `WARMING`, persisted as
+    `VSR_HARD_RECOVERING` (decisions/learner-collects-promises). A member
+    takes its role from the new membership. Its applied position resets to
+    0 when that role is witness.
+11. **A replica that owes a quorum recovery never installs from one
+    donor.** The `EPOCH_FENCE` stage asks `vsr_transition_epoch_recover`
+    before it considers a single-donor transfer.
+
+## How it works
+
+### State and memory
+
+`struct vsr_epochs` lives in the extension arena. `vsr_epochs_size` asks
+for the struct, two arrays of `limits.members` members and `limits.members`
+bytes, aligned to `max_align_t`, and returns `VSR_ELIMIT` on overflow.
+`vsr_epochs_init` lays the arrays out after the struct:
+
+- `pending_members` and `pending_previous_members` back the copy of one
+  waiting descriptor (`pending_epoch`, `pending_current`,
+  `pending_previous`).
+- `started` holds one byte per current member, set when that member's
+  promise arrives.
+
+The core zeroes the arena, so a new instance starts in `EPOCH_IDLE` with no
+promises. `init` sets `retry_at` to `VSR_NO_DEADLINE`.
+
+The other fields:
+
+| Field | Meaning |
+| --- | --- |
+| `stage` | Where the local handoff is (below) |
+| `epoch` | The epoch the promise state belongs to |
+| `pending`, `pending_peer` | The descriptor waiting for its fence, and its sender |
+| `peer` | The donor for a single-donor transfer |
+| `sequence` | The store transaction of the last `persist_phase` |
+| `retry_at` | When announcement rounds restart |
+| `cursor`, `announce`, `promise` | The position and kind of the current send round |
+| `learner` | One learner owed a unicast promise |
+| `installed` | This replica has installed the current epoch |
+| `transferring` | A transfer or recovery was started for this handoff |
+| `guard` | The checkpoint guard is held |
+| `successor` | The next epoch's boundary committed here (invariant 7) |
+| `sends` | Sends in flight; counted on emit and completion but used for no decision |
+
+### Stages
+
+`stage` (`enum epoch_stage`) orders the local work. `vsr_epochs_poll` takes
+at most one step per call. A stage that takes no step falls through to the
+send round, except `EPOCH_NEW_FENCE`, which returns:
+
+| Stage | Waits for | Then |
+| --- | --- | --- |
+| `EPOCH_IDLE` | Nothing to do, or a learner ready to install | Answers promises; `learner_installs` |
+| `EPOCH_NEW_FENCE` | The old epoch's fence to be safe, or the boundary committed | `begin` with the waiting descriptor |
+| `EPOCH_FENCE` | A started quorum recovery or transfer, or a durable configuration | `EPOCH_CATCHUP` |
+| `EPOCH_CATCHUP` | `locally_installed` | `persist_phase(v, false)` |
+| `EPOCH_INSTALL_WAIT` | The `INSTALLED` hard state to be safe | Phase `INSTALLED`, `EPOCH_INSTALLED` |
+| `EPOCH_INSTALLED` | The promise quorum, or `successor`, and a durable configuration | `persist_phase(v, true)` |
+| `EPOCH_STEADY_WAIT` | The `STEADY` hard state to be safe | Phase `STEADY`, `EPOCH_IDLE` |
+
+`arm` starts a handoff in the current epoch. It clears `started`, records
+the epoch, and picks the default donor. It clears `installed`,
+`transferring`, `successor`, `promise` and the learner slot, and starts an
+announcement round. It sets `EPOCH_FENCE`, schedules the first retry, drops
+any waiting descriptor, and takes the checkpoint guard. `donor` picks the
+first full member other than self, from the previous group first and then
+from the current group, and returns 0 when there is none.
+
+### Entering an epoch
+
+**From a commit notification.** The replication module calls
+`vsr_epochs_committed` for each entry as `notified_commit` advances. Only a
+RECONFIGURE entry of the current epoch matters. Its membership must name
+epoch `current + 1`, or the module latches `VSR_FAILURE_INVARIANT`. When
+the current phase is not yet `STEADY`, the committed boundary is the
+`successor` evidence (decisions/next-boundary-proves-handoff):
+
+- A removed donor (outside the new group and not a learner) sets
+  `successor` and stays in its epoch, to retire there.
+- A member of the current group takes its role there at once, and a witness
+  resets its applied position. A learner keeps its role. Either then enters
+  the next epoch.
+
+The current membership is copied into `previous`, and `begin` runs with the
+entry's membership as current and the entry's op as the boundary.
+
+**From a message.** `vsr_epochs_event` consumes every START_EPOCH, NEW_EPOCH
+and EPOCH_STARTED message, so no other module sees them. A descriptor for an
+earlier epoch is ignored. One for the current epoch is a request for
+promises (below). One for a later epoch is checked against invariant 1:
+
+- Its boundary below the local stable commit latches
+  `VSR_FAILURE_INVARIANT`.
+- When the boundary is already committed and stored locally, `begin` runs
+  at once, preferring the sender as donor.
+- Otherwise the descriptor and its members are copied into the pending
+  slot, the state becomes `RECOVERING`, the guard is taken, and the stage
+  becomes `EPOCH_NEW_FENCE`. While a descriptor waits, a further one whose
+  boundary is ahead is dropped. Peers keep announcing and redirecting, so
+  it is learned again.
+
+The `EPOCH_NEW_FENCE` stage calls `vsr_transition_epoch_fence` while the
+boundary is still ahead of the stable commit. That call records the old
+configuration as a `RECOVERING` hard state and reports when it is safe; it
+reports at once for a store with nothing written. `begin` runs with the
+waiting descriptor once the fence is safe or the boundary has become
+committed.
+
+**`begin`** sets `TRANSITIONING`, view 0 and last normal view 0, and calls
+`vsr_transition_epoch_entered`. It installs the configuration through
+`vsr_protocol_configuration` with phase `TRANSFERRING`, and sets the
+protocol's `replay` flag to whether the replica's role is full. Then it
+calls `arm`. A sender that is full in either group replaces the default
+donor. When the boundary is already committed and stored, `begin` marks the
+hard state dirty, so the replication module persists the new configuration.
+Commitment can be learned in any state, including `VIEW_CHANGE`, so `begin`
+needs no state check.
+
+### Local installation
+
+`EPOCH_FENCE` chooses how the boundary's history arrives:
+
+1. If `vsr_transition_epoch_recover` starts a quorum recovery in this
+   epoch, the stage moves to `EPOCH_CATCHUP` (invariant 11).
+2. If history through the boundary is missing, or a member is full in the
+   new group without the full role yet, the module starts a single-donor
+   transfer from `peer` through `vsr_transition_epoch`. It starts one once
+   per handoff and only when a donor exists, and moves to `EPOCH_CATCHUP`.
+   The transfer itself is the transition module's.
+3. If the history is present, the stage moves to `EPOCH_CATCHUP` once the
+   configuration is durable.
+
+`EPOCH_CATCHUP` waits for `locally_installed` (invariant 5), then writes the
+`INSTALLED` hard state. `persist_phase` builds it from the current hard
+state with the new phase. A member records `VSR_HARD_NORMAL` with its last
+normal view equal to its view. `persist_phase` refuses while a store
+transaction is outstanding or the hard state is dirty, and the poll retries
+it.
+
+When the `INSTALLED` record is safe, the phase becomes `INSTALLED`.
+`installed` and `announce` are set, and a member also sets `promise`. A
+member records its own promise in `started`, clears `replay` and enters
+`NORMAL` through `vsr_protocol_normal`. It can now vote in the new epoch. A
+learner or a removed donor stays `TRANSITIONING`.
+
+### Announcements and promises
+
+`send_announcements` sends nothing until the configuration is durable. It
+sends one message per call, walking `cursor` over the current members and
+then the previous members, skipping self. A peer in both groups gets each
+message twice. A round has one of two kinds:
+
+- With `announce` set, each peer gets START_EPOCH carrying `p->epoch`.
+- Otherwise, with `promise` set, each peer gets EPOCH_STARTED with no body.
+
+Every message carries the boundary as its number. When a round ends, its
+flag clears; an announcement round is followed by the promise round if
+`promise` is set.
+
+Rounds restart in three cases:
+
+- on `arm`;
+- on a TIME event once `retry_at` passes or when none is set, in any stage
+  but `EPOCH_IDLE`, with the next retry `retry_ns` later;
+- on a failed send completion in any stage but `EPOCH_IDLE`.
+
+A restart sets `announce` and resets the walk. It also sets `promise` when
+the replica is an installed member; `arm` clears it.
+
+A START_EPOCH or NEW_EPOCH for the current epoch, with the same membership
+and boundary, asks for promises. If the replica has promised, two answers
+are possible:
+
+- A sender in either group sets `promise`, so the next round resends
+  EPOCH_STARTED to both groups.
+- A sender in neither group is an authenticated learner. It is recorded in
+  the single `learner` slot and answered by unicast before any other send
+  (decisions/learner-collects-promises). A second learner that asks before
+  the first is answered overwrites the slot; the first retransmits
+  START_EPOCH and is answered later.
+
+These answers also come from `EPOCH_IDLE`, so a `STEADY` member keeps
+answering peers that lost its earlier promise.
+
+An EPOCH_STARTED for the current epoch and boundary marks its sender in
+`started` once the promise state belongs to the current epoch. Senders
+outside the current group are ignored, and so is the message's view.
+
+### Reaching `STEADY`
+
+In `EPOCH_INSTALLED`, once `quorum_ready` holds or `successor` is set, and
+the configuration is durable, `persist_phase(v, true)` writes the `STEADY`
+hard state:
+
+- A replica outside the new group records `VSR_HARD_RECOVERING` if it is a
+  learner and `VSR_HARD_RETIRED` otherwise.
+- A member records its role in the new membership.
+
+When that record is safe, the phase becomes `STEADY`. The status follows
+invariant 10, and `replay` clears. The stage returns to `EPOCH_IDLE`, the
+retry deadline is cleared, and the checkpoint guard is released.
+
+### Learners
+
+A learner is a replica outside the current group that has no role in the
+previous group either (`learner`). It warms up without a vote, a retention
+obligation, or a donor role. It enters a later epoch by either path above.
+It installs and collects promises like a member, and at `STEADY` returns to
+`WARMING`.
+
+A learner whose warm-up recorded its epoch as `TRANSFERRING` sits in
+`EPOCH_IDLE`. `learner_installs` notices it once it is `WARMING` and the
+configuration is durable, with no transition round active. It moves the
+learner to `TRANSITIONING` and calls `arm`.
+
+### Restart
+
+`vsr_epochs_recovered` runs after the transition module has loaded the
+recovered state. In epoch 0, or in a `STEADY` epoch, it does nothing. In any
+other phase it calls `arm`. A recovered `INSTALLED` phase goes to
+`EPOCH_CATCHUP` with no transfer: it only waits to be locally installed
+again, then writes `INSTALLED` again.
+
+`vsr_epochs_normal` runs each time the replica enters `NORMAL`. It does
+nothing in epoch 0. In a `STEADY` epoch it puts the module in `EPOCH_IDLE`
+and marks a member as installed in this epoch, so a restarted `STEADY`
+member answers START_EPOCH again. Otherwise:
+
+- It arms a handoff the module has not armed for this epoch.
+- When the phase is `INSTALLED` and the replica is locally installed, it
+  goes straight to `EPOCH_INSTALLED`, records its own promise as a member,
+  and restarts the rounds.
+
+### Gates for the rest of the core
+
+`vsr_epochs_apply_allowed` gates each committed entry before it is applied
+(invariant 9).
+
+`vsr_epochs_ready(target)` is true when the target is 0 or an earlier epoch.
+For the current epoch, the phase must be `STEADY` and the configuration
+durable. For a later epoch it is false.
+
+## Edges
+
+**Overview** ([overview.md](overview.md)). `src/extension.c` owns the
+module's arena slot, after transition, checkpoint and reads. It dispatches
+events to epochs before any other extension module. It polls epochs first.
+It routes completions with tags from `VSR_TAG_EPOCH_FIRST` (768) up to
+`VSR_TAG_READ_FIRST` here; the module uses one tag, `EPOCH_SEND`. It takes
+the earliest of the modules' deadlines. It stops epochs first. A message
+that arrives while the replica is `STARTING` never reaches the module.
+
+**Replication** ([replication.md](replication.md)). `src/protocol.c`:
+
+- calls `vsr_epochs_committed`, through `vsr_extension_committed`, as
+  commit notification advances. A `NORMAL` primary first sends commits to
+  every peer, so the final old-group COMMIT leaves before the boundary
+  changes the membership.
+- calls `vsr_epochs_apply_allowed`, through `vsr_extension_apply_allowed`,
+  for each entry it batches for application.
+- calls `vsr_epochs_normal`, through `vsr_extension_normal`, from
+  `vsr_protocol_normal`.
+- holds a `CHECK_EPOCH` duplicate's reply until `vsr_epochs_ready` holds.
+- answers RECONFIGURE with `BUSY` until the phase is `STEADY`.
+
+The module calls back into `vsr_protocol_configuration`,
+`vsr_protocol_hard`, `vsr_protocol_store`, `vsr_protocol_emit` and
+`vsr_protocol_normal`. It reads the protocol's frontiers. It writes the
+epoch phase, the previous membership, `hard_dirty`, `hard_sequence`,
+`last_normal_view` and `replay`.
+
+**Transition** ([transition.md](transition.md)). The module calls
+`vsr_transition_epoch_entered` on entry,
+`vsr_transition_epoch_fence` for a waiting descriptor,
+`vsr_transition_epoch_recover` and `vsr_transition_epoch` from
+`EPOCH_FENCE`, and `vsr_transition_busy` to tell whether a round is still
+active. The transition module sends the NEW_EPOCH redirects that this
+module consumes. It also restores the boot state before
+`vsr_epochs_recovered` runs.
+
+**Checkpoint** ([checkpoint.md](checkpoint.md)). The module's only call is
+`vsr_checkpoint_guard` (invariant 8). While it is set, the checkpoint
+module drops no image, a witness trims nothing, and a witness publishes no
+remote anchor.
+
+**Validation** ([validate.md](validate.md)). Messages and entries arrive
+already validated. Validation guarantees a well-formed descriptor whose
+number equals its boundary, a nonzero number on EPOCH_STARTED, and a
+logged RECONFIGURE naming the next epoch.
+
+## Failure handling
+
+- **Inconsistent history.** Two cases latch `VSR_FAILURE_INVARIANT`
+  through `vsr_fail`: a committed RECONFIGURE whose membership is not for
+  the next epoch, and a later epoch whose boundary is below the local
+  stable commit. In the crash-only model, either means the local history
+  and the group's disagree.
+- **Unusable messages.** A message from a wrong cluster, from self, from an
+  unauthorized sender, or for a stale epoch, membership or boundary is
+  consumed and changes nothing.
+- **Lost messages.** Announcement and promise rounds restart on the retry
+  timer until `STEADY`. Learners and members also retransmit START_EPOCH,
+  which draws the promise again, so a lost EPOCH_STARTED costs a round.
+- **Refused output or store.** When `vsr_protocol_emit` has no slot, the
+  round keeps its cursor and the next poll retries. When
+  `vsr_protocol_store` refuses, `persist_phase` returns false and the next
+  poll retries it.
+- **Failed sends.** A failed EPOCH_SEND completion restarts the rounds
+  before `STEADY`. In `EPOCH_IDLE` the requester's retransmission covers
+  it.
+- **Crash and restart.** Every phase change is durable first (invariant 4),
+  so `vsr_epochs_recovered` and `vsr_epochs_normal` rebuild the stage from
+  the recovered phase. A waiting descriptor is not persisted; the
+  persisted fence and the peers' redirects bring it back. Promises are
+  collected again after a restart.
+- **Terminal states.** A `RETIRED` replica's poll does nothing.
+  `vsr_epochs_stop` returns the module to `EPOCH_IDLE`. It clears the retry
+  deadline, the waiting descriptor and the learner slot.
+
+## Tests
+
+- `tests/integration/epochs.c`:
+  - handoff into the same members and into a disjoint group;
+  - promotion of a witness;
+  - stale-seed discovery across one or three epochs, by a member and by a
+    learner;
+  - late admission of a learner;
+  - who may report a later epoch;
+
+  each under both durability policies.
+- `tests/regression/boundary_from_view_change.c`: a boundary learned in
+  `VIEW_CHANGE` or during log selection installs directly (invariant 2).
+- `tests/regression/epoch_announcement_recovery.c` and
+  `review_epoch_recovery_vote.c`: a lost-state member reached by
+  START_EPOCH or NEW_EPOCH restarts quorum recovery instead of installing
+  from one donor (invariants 3 and 11).
+- `tests/regression/next_epoch_before_steady.c`: an `INSTALLED` backup that
+  commits the next boundary finishes its handoff (invariant 7).
+- `tests/regression/recovery_into_handoff.c`: a lost-state member recovers
+  into an `INSTALLED` group and lets it reach `STEADY`.
+- `tests/regression/learner_follows.c` and `learner_restart.c`: learners
+  follow later epochs, collect promises, return to `WARMING` and survive
+  restarts (invariant 10).
+- `tests/fuzzy/cluster.c`: the seeded scheduler proposes RECONFIGURE and
+  CHECK_EPOCH requests (`tests/fuzzy/scenario.c`) under faults, and checks
+  convergence to `STEADY`.
+
+## Known limits
+
+- Entering `NORMAL` while a later descriptor waits for its fence leaves the
+  descriptor pending. In a `STEADY` epoch that strands the descriptor and
+  the checkpoint guard
+  ([open/epoch-fence-stranded-by-normal](../open/epoch-fence-stranded-by-normal.md)).
+- Readiness can wait on an unavailable full member, and a membership that
+  names more lost-state members than its `f` never reaches `STEADY`. Both
+  follow from the contract
+  ([docs/protocol.md "Epoch handoff and witnesses"](../../protocol.md#epoch-handoff-and-witnesses));
+  the core does not detect either.
