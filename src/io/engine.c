@@ -28,7 +28,7 @@
  *   4. slot table (vsr_io_slots_size)
  *   5. deadline set (vsr_io_deadlines_size): links + nodes + 4 * replicas
  *      + streams handles, dense per kind in enum vsr_io_deadline_kind
- *      order (decision 60)
+ *      order (decisions/deadline-tie-break)
  *   6. link tables (vsr_io_links_size)
  *   7. stream tables (vsr_io_streams_size)
  *   8. forwarded-op ring [limits.ops]
@@ -70,7 +70,8 @@
 #define LEASE_FREE VSR_IO_LEASE_STATE_FREE
 #define LEASE_QUEUED VSR_IO_LEASE_STATE_QUEUED
 /* Pool reserve per replica: a cold-load or recovery read slab, and the
- * snapshot module's writer, writer-cold and reader slabs (decision 127). */
+ * snapshot module's writer, writer-cold and reader slabs
+ * (decisions/pool-shares). */
 #define ENGINE_RESERVE_PER_REPLICA 4u
 /* One reassembly slab, and the slabs the ring keeps beyond one per link
  * and one per stream in the minimum-slabs rule. */
@@ -138,7 +139,7 @@ static bool duration_valid(uint64_t ns)
     return ns < VSR_NO_DEADLINE;
 }
 
-/* Deadline handles per kind, in enum order (decision 60). */
+/* Deadline handles per kind, in enum order (decisions/deadline-tie-break). */
 static uint32_t deadline_count(const struct vsr_io_limits *limits,
                                uint16_t kind)
 {
@@ -212,7 +213,8 @@ static int check_options(const struct vsr_io_options *options)
         limits->slab_bytes % ENGINE_PAGE_BYTES != 0) {
         return VSR_EINVAL;
     }
-    /* The link module keeps listener state in a fixed table (decision 72). */
+    /* The link module keeps listener state in a fixed table
+     * (decisions/link-descriptor-takeover). */
     if (options->listen_count > VSR_IO_LISTENERS_MAX) {
         return VSR_ELIMIT;
     }
@@ -220,7 +222,8 @@ static int check_options(const struct vsr_io_options *options)
      * replicas + 1), the ring's links + streams + 4 (a slab per link
      * receiving, one per stream, four more) and caller_slabs, that is
      * 2 * links + streams * (stream_window + 1) + 4 * replicas + 5 +
-     * caller_slabs (decisions 42, 54 and 127). */
+     * caller_slabs (decisions/message-and-load-leases and
+     * decisions/pool-shares). */
     if (!vsr_size_add(limits->stream_window, 1, &term) ||
         !vsr_size_mul(limits->streams, term, &term) ||
         !vsr_size_add(limits->links, term, &minimum) ||
@@ -416,7 +419,7 @@ static bool misaligned(const void *pointer, size_t alignment)
 
 /* Binds every deadline handle to its owner: dense per kind, kinds in enum
  * order, so that the link and stream tables carry their handles and a
- * replica's handles are base + index (decision 60). */
+ * replica's handles are base + index (decisions/deadline-tie-break). */
 static void bind_deadlines(struct vsr_io *io)
 {
     const struct vsr_io_limits *limits = &io->options.limits;
@@ -459,7 +462,7 @@ uint32_t vsr_io_engine_reserve(const struct vsr_io_limits *limits)
            ENGINE_RESERVE_REASSEMBLY;
 }
 
-/* The generator (decision 134): xoshiro256**, seeded once from the
+/* The generator (decisions/engine-entropy): xoshiro256**, seeded once from the
  * executor's entropy at init, so that nothing the primitives reach calls
  * the executor; a simulation stays deterministic by its seed. The values
  * are unique, not secret: a keyed handshake needing secret nonces would
@@ -496,7 +499,7 @@ static void random_seed(struct vsr_io *io)
 
 /* The pool region and its provided-buffer ring, in that order; a failed
  * ring registration undoes the region. Listener setup waits for the first
- * prepare (decision 45). */
+ * prepare (decisions/executor-contract-conformance). */
 static int register_pool(struct vsr_io *io)
 {
     const struct vsr_io_executor *ex = &io->ex;
@@ -619,8 +622,8 @@ int vsr_io_init(const struct vsr_io_options *options,
 }
 
 /* Closing completes once every slot is free, every link FREE and no
- * stream active (decisions 49 and 97); the loop re-checks after each
- * completion batch, poll and prepare. */
+ * stream active (decisions/detach-and-close and decisions/stream-early-ends);
+ * the loop re-checks after each completion batch, poll and prepare. */
 void vsr_io_engine_check_closed(struct vsr_io *io)
 {
     if (io->state != ENGINE_CLOSING ||
@@ -637,9 +640,9 @@ void vsr_io_engine_check_closed(struct vsr_io *io)
     io->stats.closed = 1;
 }
 
-/* The link and stream shutdowns may come in either order (decision 101):
- * every stream ends CANCELLED on this engine whichever runs first. The
- * links go first, as section 7.7 lists them. */
+/* The link and stream shutdowns may come in either order
+ * (decisions/stream-early-ends): every stream ends CANCELLED on this engine
+ * whichever runs first. The links go first, as section 7.7 lists them. */
 int vsr_io_close(struct vsr_io *io)
 {
     if (io == NULL) {
@@ -710,7 +713,7 @@ void vsr_io_get_stats(const struct vsr_io *io, struct vsr_io_stats *stats)
 }
 
 /* -------------------------------------------------------------------------
- * Caller slabs (decisions 54 and 61)
+ * Caller slabs (decisions/pool-shares and decisions/pool-review-rules)
  * ---------------------------------------------------------------------- */
 
 int vsr_io_slab_acquire(struct vsr_io *io, struct vsr_io_slab *slab)
@@ -751,7 +754,7 @@ static uint32_t ring_slot(uint32_t head, uint32_t count, uint32_t capacity)
 /* A rail's descriptor lives in the ring entry, so op.data of a rail op
  * points into it; the entry is reused by the first producer after the
  * poll that dequeues it, which vsr-io.h bounds by the caller's next call
- * into the engine (decision 132). */
+ * into the engine (decisions/ready-made-loop). */
 struct vsr_io_forwarded *
 vsr_io_forward(struct vsr_io *io, struct vsr_io_replica *replica, uint32_t kind)
 {
@@ -852,7 +855,7 @@ uint32_t vsr_io_lease_alloc(struct vsr_io_replica *replica, uint32_t slab,
         if (slab != NONE) {
             /* The bytes are the lease's now (a cold LOAD result, a
              * reassembled MESSAGE): the reserve is free again for the
-             * internal user that acquired the slab (decision 127). */
+             * internal user that acquired the slab (decisions/pool-shares). */
             vsr_io_pool_handoff(&replica->io->pool, slab);
         }
         return i;
@@ -962,9 +965,9 @@ bool vsr_io_engine_deliver(struct vsr_io *io, struct vsr_io_replica *replica,
 }
 
 /* A replica whose STOP was submitted is not resolved: its core refuses
- * MESSAGEs (they are dropped and counted, decision 75) and its files are
- * not served any more (NOT_FOUND), so the served streams that would hold
- * its detach off end (decision 130). */
+ * MESSAGEs (they are dropped and counted, decisions/message-refusals) and its
+ * files are not served any more (NOT_FOUND), so the served streams that would
+ * hold its detach off end (decisions/replica-life-cycle). */
 struct vsr_io_replica *vsr_io_engine_replica(struct vsr_io *io,
                                              struct vsr_id cluster)
 {
@@ -1093,7 +1096,8 @@ void vsr_io_engine_random(struct vsr_io *io, void *bytes, size_t size)
 
 /* -------------------------------------------------------------------------
  * Nodes, authorizations and adopted sockets: thin over the link module,
- * which holds the tables and every rule (decisions 72, 73 and 86).
+ * which holds the tables and every rule (decisions/link-descriptor-takeover,
+ * decisions/authorization-and-dial and decisions/own-identity-refused).
  * ---------------------------------------------------------------------- */
 
 int vsr_io_node_set(struct vsr_io *io, uint64_t node,
