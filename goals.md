@@ -71,7 +71,6 @@ Checks:
   two jobs.
 
 ## history: Remove the history docs, collect open problems, slim the test docs
-
 After: docs-check
 
 The plan is `design-docs-tree.md` in your documents: "Layout rules",
@@ -133,7 +132,6 @@ Checks:
   as closed with the evidence.
 
 ## decisions: Decisions as records named by slug
-
 After: history
 
 The plan is `design-docs-tree.md` in your documents: decision 5, "Layout
@@ -174,7 +172,6 @@ Checks:
 - Your report has a table of each number and its slug.
 
 ## core-state: Core design docs for the step loop, ownership, validation and reads
-
 After: docs-check
 
 The plan is `design-docs-tree.md` in your documents: "Layout rules",
@@ -201,7 +198,6 @@ Checks:
 - Each doc is under 40 KiB.
 
 ## core-replication: Core design docs for replication, view change, recovery and state transfer
-
 After: docs-check
 
 As goal `core-state` says, for `docs/design/core/replication.md`
@@ -213,7 +209,6 @@ As goal `core-state` says, for `docs/design/core/replication.md`
 Checks: as goal `core-state`.
 
 ## core-lifecycle: Core design docs for checkpoints and epochs
-
 After: docs-check
 
 As goal `core-state` says, for `docs/design/core/checkpoint.md`
@@ -224,7 +219,6 @@ your documents.
 Checks: as goal `core-state`.
 
 ## io-network: I/O design docs for the codec, links and streams
-
 After: decisions
 
 The plan is `design-docs-tree.md` in your documents: "Layout rules",
@@ -257,7 +251,6 @@ Checks:
 - Each doc is under 40 KiB.
 
 ## io-storage: I/O design docs for the store and snapshots
-
 After: decisions
 
 As goal `io-network` says, for `docs/design/io/store.md`,
@@ -268,7 +261,6 @@ files; `io/store.md` links it.
 Checks: as goal `io-network`.
 
 ## io-engine: I/O design docs for the overview, engine and io_uring executor
-
 After: decisions
 
 As goal `io-network` says, for `docs/design/io/overview.md`,
@@ -278,7 +270,6 @@ your documents.
 Checks: as goal `io-network`.
 
 ## io-sim-client: Design docs for the simulation, the client and the test harnesses
-
 After: decisions
 
 As goal `io-network` says, for `docs/design/sim.md`,
@@ -297,7 +288,6 @@ Don't list individual tests; their header comments describe them.
 Checks: as goal `io-network`.
 
 ## finish-tree: Retire the old I/O documents and close the migration
-
 After: io-network, io-storage, io-engine, io-sim-client, core-state, core-replication, core-lifecycle
 
 The plan is `design-docs-tree.md` in your documents.
