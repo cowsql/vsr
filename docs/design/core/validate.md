@@ -253,7 +253,7 @@ role a restarted learner without a surviving store warms up as.
 
 ## Edges
 
-- **`src/core.c`, admission** (`docs/design/core/overview.md`). For each
+- **`src/core.c`, admission** ([docs/design/core/overview.md](overview.md)). For each
   event of `vsr_step_many` (and so `vsr_step`), `admit_event()` first finds
   a COMPLETE's operation by ID (an unknown ID is `VSR_EINVAL` before any
   walk), then calls `vsr_validate_event` with a fresh context whose arena is
@@ -273,7 +273,7 @@ role a restarted learner without a surviving store warms up as.
   for both `vsr_layout` and `vsr_init`. `vsr_init` checks the overlap of
   the options and the seed with the arena itself, since validation of
   options runs without an arena.
-- **`src/client/client.c`** (`docs/design/client.md`). The client calls
+- **`src/client/client.c`** ([docs/design/client.md](../client.md)). The client calls
   `vsr_validate_membership` on its seed and on the memberships it learns,
   with its member capacity as `limits.members`, and `vsr_validate_request`
   with permissive limits on the bodies its caller passes. Once the client

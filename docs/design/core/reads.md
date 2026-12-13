@@ -296,7 +296,7 @@ through the core's quiesced path, which no longer calls the module.
 
 ## Edges
 
-- **Extension (`src/extension.c`, `src/extension.h`; `core/overview.md`).**
+- **Extension (`src/extension.c`, `src/extension.h`; [core/overview.md](overview.md)).**
   It plans and initializes this arena and dispatches to the module:
   - events reach `vsr_reads_event` last, after the epochs, transition and
     checkpoint modules, and messages are dropped before any module while
@@ -309,7 +309,7 @@ through the core's quiesced path, which no longer calls the module.
   - `vsr_extension_normal` calls `vsr_reads_normal`, and
     `vsr_extension_stop` calls `vsr_reads_stop`.
 - **Replication (`src/protocol.c`, `src/protocol.h`;
-  `core/replication.md`).** It owns what this module reads and calls:
+  [core/replication.md](replication.md)).** It owns what this module reads and calls:
   - `vsr_protocol_emit` copies each emitted message, nonce, reply and fence
     (`src/owned.c`), so the module emits values from its stack;
   - `vsr_protocol_ready`, `vsr_protocol_noop` and `vsr_protocol_nonce`; a
@@ -320,22 +320,22 @@ through the core's quiesced path, which no longer calls the module.
   `vsr_protocol_normal` is the only place that sets NORMAL, and it calls
   `vsr_extension_normal`, so `inherited_end` is reset at every NORMAL
   installation.
-- **Transition (`src/transition.c`; `core/transition.md`).** It sees every
+- **Transition (`src/transition.c`; [core/transition.md](transition.md)).** It sees every
   message before this module and drops a `READ_PROBE` or `READ_ACK` whose
   cluster or epoch differs from the replica's, whose sender is this replica
   or not a current member, or whose view is older or newer than the
   replica's. It also drops a `READ_PROBE` whose sender is not the primary
   of its view. The module's own checks repeat these.
-- **Epochs (`src/epochs.c`; `core/epochs.md`).** An epoch change leaves
+- **Epochs (`src/epochs.c`; [core/epochs.md](epochs.md)).** An epoch change leaves
   NORMAL with view 0 and the phase `VSR_EPOCH_TRANSFERRING`, and returns
   through `vsr_protocol_normal`. Reads see that as a state, epoch and view
   change.
-- **Checkpoints (`src/checkpoint.c`; `core/checkpoint.md`).** CAPTURE takes
+- **Checkpoints (`src/checkpoint.c`; [core/checkpoint.md](checkpoint.md)).** CAPTURE takes
   and waits on `application_busy`, so a capture never overlaps a fence.
-- **Validation (`src/validate.c`; `core/validate.md`).** It validates the
+- **Validation (`src/validate.c`; [core/validate.md](validate.md)).** It validates the
   barrier, the probe and acknowledgment nonces, and requires
   `pending_reads` to be nonzero, before this module runs.
-- **Core (`src/core.c`; `core/overview.md`).** It takes the event's lease
+- **Core (`src/core.c`; [core/overview.md](overview.md)).** It takes the event's lease
   before the module runs and releases it afterwards, or discards it when the
   module returns `VSR_AGAIN` or `VSR_EINVAL`. It reports no failure for a
   failed `READ_READY` or `SEND` completion.
