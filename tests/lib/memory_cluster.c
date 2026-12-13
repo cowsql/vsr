@@ -222,8 +222,7 @@ struct vsr_options mem_options(uint64_t replica,
     options.incarnation = (struct vsr_id){replica, 1};
     options.replica = replica;
     options.seed = membership;
-    options.limits = (struct vsr_limits){.members = 9,
-                                         .operations = 64,
+    options.limits = (struct vsr_limits){.operations = 64,
                                          .input_leases = 128,
                                          .pending_requests = 16,
                                          .pending_reads = 8,
@@ -231,7 +230,6 @@ struct vsr_options mem_options(uint64_t replica,
                                          .log_cache_entries = 32,
                                          .client_cache_entries = 16,
                                          .batch_entries = 8,
-                                         .spans_per_blob = 8,
                                          .work_per_step = 128,
                                          .command_bytes = 1024,
                                          .result_bytes = 1024,

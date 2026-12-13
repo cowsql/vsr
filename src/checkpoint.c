@@ -123,8 +123,8 @@ static bool make_plan(const struct vsr_options *options,
         plan->alignment = alignof(max_align_t);
     return slice(plan, plan->count, sizeof(struct checkpoint_slot),
                  &plan->slots) &&
-           slice(plan, options->limits.members,
-                 sizeof(struct checkpoint_coverage), &plan->coverage);
+           slice(plan, VSR_MAX_MEMBERS, sizeof(struct checkpoint_coverage),
+                 &plan->coverage);
 }
 
 int vsr_checkpoint_size(const struct vsr_options *options, size_t *size,

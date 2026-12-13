@@ -233,6 +233,43 @@ each states what `src/core.c` and `src/validate.c` already did.
   `include/vsr.h` `vsr_init`; `docs/vsr-api.md` "Initialization". Tests:
   `regression/api_init_out`, `api_contract` (`test_init_validation`).
 
+## Fixed descriptor shapes
+
+- Membership and span counts are compile-time caps. `VSR_MAX_MEMBERS` (16)
+  bounds the members of every membership and `VSR_MAX_SPANS` (8) the spans
+  of every blob, the same in every build of the header; the members and
+  spans-per-blob limits left `struct vsr_limits`. Validation and the codec's
+  decoders reject a count above a cap with the code an over-limit count
+  always had, and the client rejects such a body in `vsr_client_begin` and a
+  `vsr_client_options.members` above `VSR_MAX_MEMBERS` in
+  `vsr_client_layout`, both with `VSR_EINVAL`. Arena sizes now follow the
+  caps rather than each deployment's values. Why: the worst-case size of
+  every descriptor graph becomes a fixed record, computed once instead of
+  re-derived by hand from runtime fan-out in each sizing function. Where:
+  `include/vsr.h` `VSR_MAX_MEMBERS`, `VSR_MAX_SPANS`, `struct vsr_limits`;
+  `include/vsr-client.h` `struct vsr_client_options`, `vsr_client_begin`;
+  `docs/vsr-api.md` "All limits are positive"; `src/shapes.h`. Tests:
+  `unit/validate` (`test_caps`), `unit/descriptors` (`graphs_past_caps`),
+  `unit/codec` (`test_over_limits`), `unit/client`, `api_contract`
+  (`test_layout_validation`).
+
+  Arena bytes (make benchmark), before:
+
+  | replicas | durability | batch | spans | payload_bytes | arena_bytes |
+  | --- | --- | --- | --- | --- | --- |
+  | 1 | 0 | 1 | 1 | 32 | 164416 |
+  | 1 | 0 | 8 | 8 | 32 | 365568 |
+  | 1 | 0 | 8 | 8 | 4096 | 365568 |
+  | 1 | 1 | 1 | 1 | 32 | 164416 |
+  | 1 | 1 | 8 | 8 | 32 | 365568 |
+  | 1 | 1 | 8 | 8 | 4096 | 365568 |
+  | 3 | 0 | 1 | 1 | 32 | 174016 |
+  | 3 | 0 | 8 | 8 | 32 | 375168 |
+  | 3 | 0 | 8 | 8 | 4096 | 375168 |
+  | 3 | 1 | 1 | 1 | 32 | 174016 |
+  | 3 | 1 | 8 | 8 | 32 | 375168 |
+  | 3 | 1 | 8 | 8 | 4096 | 375168 |
+
 ## Fixed without a contract change
 
 Defects whose fix needed no new contract text, listed for completeness:

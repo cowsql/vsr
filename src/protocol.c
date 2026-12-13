@@ -47,11 +47,9 @@ static bool plan(const struct vsr_options *o, struct protocol_plan *p)
     if (extension_alignment > p->alignment)
         p->alignment = extension_alignment;
     return o->limits.operations != UINT32_MAX &&
-           slice(p, o->limits.members, sizeof(struct vsr_member),
-                 &p->current) &&
-           slice(p, o->limits.members, sizeof(struct vsr_member),
-                 &p->previous) &&
-           slice(p, o->limits.members, sizeof(struct vsr_peer), &p->peers) &&
+           slice(p, VSR_MAX_MEMBERS, sizeof(struct vsr_member), &p->current) &&
+           slice(p, VSR_MAX_MEMBERS, sizeof(struct vsr_member), &p->previous) &&
+           slice(p, VSR_MAX_MEMBERS, sizeof(struct vsr_peer), &p->peers) &&
            slice(p, o->limits.log_cache_entries, sizeof(struct vsr_log_slot),
                  &p->log) &&
            slice(p, o->limits.client_cache_entries,
@@ -117,7 +115,7 @@ void vsr_protocol_configuration(struct vsr *v, const struct vsr_epoch *epoch)
     v->status.transition_op = p->epoch.boundary;
     v->status.primary = vsr_primary(&p->current, v->status.view);
     p->peer_cursor = 0;
-    memset(p->peers, 0, (size_t)v->options.limits.members * sizeof(*p->peers));
+    memset(p->peers, 0, (size_t)VSR_MAX_MEMBERS * sizeof(*p->peers));
     for (uint32_t i = 0; i < p->current.count; ++i) {
         p->peers[i].id = p->current.members[i].id;
         p->peers[i].heartbeat = true;

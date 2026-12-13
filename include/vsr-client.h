@@ -51,10 +51,11 @@
 struct vsr_client;
 
 /*
- * Positive fixed capacities. members bounds the copied membership; a reply
- * carrying a larger membership is still interpreted but its membership is
- * not adopted, and vsr_client_reply reports ELIMIT after filling the
- * outcome. seed, when non-NULL, is copied as the initial topology hint with
+ * Positive fixed capacities. members, at most VSR_MAX_MEMBERS, bounds the
+ * copied membership; a reply carrying a larger membership is still
+ * interpreted but its membership is not adopted, and vsr_client_reply reports
+ * ELIMIT after filling the outcome (one above VSR_MAX_MEMBERS is malformed:
+ * EINVAL). seed, when non-NULL, is copied as the initial topology hint with
  * an unknown primary. Backoff after BUSY is deterministic: backoff_ns
  * doubled per consecutive BUSY on that lane, capped at backoff_max_ns; add
  * jitter outside if you want it. request_timeout_ns bounds one attempt.
@@ -148,7 +149,8 @@ struct vsr_client_attempt {
     uint32_t attempt; /* 1 for the first attempt of a request. */
 };
 
-/* EBUSY while the lane is not IDLE; EINVAL for a bad lane, type or body;
+/* EBUSY while the lane is not IDLE; EINVAL for a bad lane, type or body (a
+ * body above VSR_MAX_SPANS spans or VSR_MAX_MEMBERS members included);
  * ELIMIT when the lane's counter is exhausted: UINT64_MAX - 1 is the last
  * request number vsr.h accepts, after which next_number reads UINT64_MAX and
  * the lane can only be closed. Nothing changes on error. */

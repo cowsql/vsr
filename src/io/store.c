@@ -255,12 +255,12 @@ static int store_derive(const struct vsr_io_store_options *options,
 
 /* Bytes of the logical state copies: the hard state's epoch with two
  * memberships, and the anchor with its own epoch and manifest span. */
-/* Bytes of a decoded epoch with two memberships of `members` each. */
-static bool epoch_bytes(const struct vsr_limits *limits, size_t *bytes)
+/* Bytes of a decoded epoch with two memberships of VSR_MAX_MEMBERS each. */
+static bool epoch_bytes(size_t *bytes)
 {
     size_t members;
 
-    return vsr_size_mul(limits->members, sizeof(struct vsr_member), &members) &&
+    return vsr_size_mul(VSR_MAX_MEMBERS, sizeof(struct vsr_member), &members) &&
            vsr_size_mul(members, 2, &members) &&
            vsr_size_add(members, sizeof(struct vsr_epoch), bytes) &&
            vsr_size_add(*bytes, 2 * sizeof(struct vsr_membership), bytes);
@@ -275,7 +275,7 @@ static bool state_bytes(const struct vsr_limits *limits, size_t *bytes)
     size_t manifest;
     size_t total;
 
-    if (!epoch_bytes(limits, &epoch) || !vsr_size_mul(epoch, 2, &total) ||
+    if (!epoch_bytes(&epoch) || !vsr_size_mul(epoch, 2, &total) ||
         !vsr_size_add(total, sizeof(struct vsr_checkpoint), &total) ||
         !vsr_size_add(total, 2 * sizeof(struct vsr_span), &total) ||
         !to_size(limits->manifest_bytes, &manifest) ||
@@ -1439,8 +1439,7 @@ static void state_regions(struct vsr_io_store *store, struct vsr_io_bump *hard,
 {
     size_t epoch = 0;
     size_t total = 0;
-    bool sized = epoch_bytes(&store->limits, &epoch) &&
-                 state_bytes(&store->limits, &total);
+    bool sized = epoch_bytes(&epoch) && state_bytes(&store->limits, &total);
 
     STORE_ASSERT(sized);
     (void)sized;

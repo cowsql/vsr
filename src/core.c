@@ -88,9 +88,8 @@ static bool metadata_size(const struct vsr_limits *limits, size_t *result)
     size_t batch;
     size_t nested;
     size_t changes;
-    if (!vsr_size_mul(limits->spans_per_blob, sizeof(struct vsr_span),
-                      &spans) ||
-        !vsr_size_mul(limits->members, sizeof(struct vsr_member), &members) ||
+    if (!vsr_size_mul(VSR_MAX_SPANS, sizeof(struct vsr_span), &spans) ||
+        !vsr_size_mul(VSR_MAX_MEMBERS, sizeof(struct vsr_member), &members) ||
         !vsr_size_add(sizeof(struct vsr_blob), spans, &command) ||
         !vsr_size_add(sizeof(struct vsr_membership), members, &configuration) ||
         !aligned_size(configuration, alignof(max_align_t), &configuration)) {

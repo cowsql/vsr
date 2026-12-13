@@ -78,7 +78,7 @@ int vsr_reads_size(const struct vsr_options *options, size_t *size,
     if (!padded(sizeof(struct vsr_reads), *alignment, &base) ||
         !vsr_size_mul(options->limits.pending_reads, sizeof(struct read_slot),
                       &slots) ||
-        !vsr_size_mul(options->limits.members, 2, &bytes) ||
+        !vsr_size_mul(VSR_MAX_MEMBERS, 2, &bytes) ||
         !vsr_size_add(base, slots, &base) ||
         !vsr_size_add(base, bytes, &base) || !padded(base, *alignment, size)) {
         return VSR_ELIMIT;
@@ -106,7 +106,7 @@ void vsr_reads_init(struct vsr *v, void *memory, size_t size)
     state->acknowledged =
         base + offset +
         (size_t)v->options.limits.pending_reads * sizeof(struct read_slot);
-    state->sent = state->acknowledged + v->options.limits.members;
+    state->sent = state->acknowledged + VSR_MAX_MEMBERS;
     state->retry_at = VSR_NO_DEADLINE;
     extension->reads = state;
 }
@@ -344,8 +344,8 @@ static bool start_round(struct vsr *v)
     state->confirmations = 1;
     state->active = true;
     state->retry_at = vsr_after(v, v->options.retry_ns);
-    memset(state->acknowledged, 0, v->options.limits.members);
-    memset(state->sent, 0, v->options.limits.members);
+    memset(state->acknowledged, 0, VSR_MAX_MEMBERS);
+    memset(state->sent, 0, VSR_MAX_MEMBERS);
     state->acknowledged[p->self] = 1;
     state->sent[p->self] = 1;
     for (uint32_t i = 0; i < v->options.limits.pending_reads; ++i) {

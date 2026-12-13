@@ -81,17 +81,22 @@ static bool add_slice(struct client_plan *plan, size_t count, size_t size,
            vsr_size_add(*offset, bytes, &plan->size);
 }
 
-/* Structural membership check against a capacity. arena, when non-NULL,
- * must not overlap the input. */
+/* Structural membership check, then against a capacity: ELIMIT for a
+ * count above VSR_MAX_MEMBERS (not checked further), or for a well-formed
+ * membership above capacity. arena, when non-NULL, must not overlap the
+ * input. */
 static int check_membership(const void *arena, size_t arena_size,
                             uint32_t capacity,
                             const struct vsr_membership *membership)
 {
     struct vsr_limits limits;
     memset(&limits, 0, sizeof(limits));
-    limits.members = capacity;
     struct vsr_validation validation = {&limits, arena, arena_size, 0, 0};
-    return vsr_validate_membership(&validation, membership);
+    int result = vsr_validate_membership(&validation, membership);
+    if (result == VSR_OK && membership->count > capacity) {
+        return VSR_ELIMIT;
+    }
+    return result;
 }
 
 static int plan_arena(const struct vsr_client_options *options,
@@ -99,6 +104,7 @@ static int plan_arena(const struct vsr_client_options *options,
 {
     memset(plan, 0, sizeof(*plan));
     if (options->lanes == 0 || options->members == 0 ||
+        options->members > VSR_MAX_MEMBERS ||
         options->request_timeout_ns == 0 ||
         options->request_timeout_ns == VSR_NO_DEADLINE ||
         options->backoff_ns == 0 ||
@@ -458,15 +464,14 @@ static void raise_min_op(struct vsr_client *client, uint64_t op)
     }
 }
 
-/* Validates a body as vsr_validate_request would, without admission limits. */
+/* Validates a body as vsr_validate_request would: within VSR_MAX_SPANS and
+ * VSR_MAX_MEMBERS, without byte or admission limits. */
 static int check_body(const struct vsr_client *client,
                       const struct client_lane *lane, uint32_t type,
                       const void *body)
 {
     struct vsr_limits limits;
     memset(&limits, 0, sizeof(limits));
-    limits.members = UINT32_MAX;
-    limits.spans_per_blob = UINT32_MAX;
     limits.command_bytes = UINT64_MAX;
     struct vsr_validation validation = {&limits, client, client->arena_size, 0,
                                         0};
@@ -569,12 +574,9 @@ static int check_reply(const struct vsr_client *client,
     }
     int result = check_membership(client, client->arena_size,
                                   client->options.members, reply->membership);
-    if (result == VSR_ELIMIT) {
-        /* Only the count exceeds capacity when every other check passes. */
-        result = check_membership(client, client->arena_size, UINT32_MAX,
-                                  reply->membership) == VSR_OK
-                     ? VSR_ELIMIT
-                     : VSR_EINVAL;
+    if (result == VSR_ELIMIT && reply->membership->count > VSR_MAX_MEMBERS) {
+        /* Above the cap no replica sends it: malformed, not just large. */
+        result = VSR_EINVAL;
     }
     return result;
 }

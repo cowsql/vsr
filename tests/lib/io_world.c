@@ -32,7 +32,7 @@
  */
 
 #define ENGINE_BYTES (2u << 20)
-#define PAYLOAD_BYTES (1u << 20)
+#define PAYLOAD_BYTES (2u << 20)
 #define REPLICA_BYTES (6u << 20)
 #define TAIL_BYTES (1u << 20)
 #define BANKS 2u
@@ -579,13 +579,12 @@ static void trace_event(void *ctx, const struct vsr_sim_trace_event *event)
             event->user_data, event->result, event->bytes);
 }
 
-/* members, operations, input_leases, pending_requests, pending_reads,
- * transfers, log_cache_entries, client_cache_entries, batch_entries,
- * spans_per_blob, work_per_step, command_bytes, result_bytes,
- * manifest_bytes, message_bytes, pinned_payload_bytes. members counts the
- * old and the new membership of a reconfiguration. */
+/* operations, input_leases, pending_requests, pending_reads, transfers,
+ * log_cache_entries, client_cache_entries, batch_entries, work_per_step,
+ * command_bytes, result_bytes, manifest_bytes, message_bytes,
+ * pinned_payload_bytes. */
 static const struct vsr_limits default_limits = {
-    IOW_MEMBERS, 32, 16, 8, 4, 2, 32, 16, 8, 4, 64, 256, 64, 64, 4096, 65536};
+    32, 16, 8, 4, 2, 32, 16, 8, 64, 256, 64, 64, 4096, 65536};
 
 static uint64_t round_up(uint64_t value, uint64_t multiple)
 {
@@ -735,8 +734,10 @@ bool iow_open_uring(uint32_t nodes, uint64_t seed)
     CHECK(nodes <= IOW_NODES);
     world_defaults(nodes, seed);
     iow.backend = IOW_URING;
-    /* Real files: whole 4 KiB blocks for O_DIRECT on any device. */
+    /* Real files: whole 4 KiB blocks for O_DIRECT on any device. A record
+     * fits one slab after two blocks of alignment, so the slabs double. */
     iow.block_bytes = 4096;
+    iow.io_limits.slab_bytes = 32768;
     default_store();
     memset(&probe, 0, sizeof(probe));
     rc = ring_open(&probe);

@@ -117,7 +117,6 @@ static struct instance *instance_new(uint32_t count)
         .seed = &in->seed,
         .limits =
             {
-                .members = 4,
                 .operations = 16,
                 .input_leases = 32,
                 .pending_requests = 8,
@@ -126,7 +125,6 @@ static struct instance *instance_new(uint32_t count)
                 .log_cache_entries = 16,
                 .client_cache_entries = 8,
                 .batch_entries = 4,
-                .spans_per_blob = 4,
                 .work_per_step = 64,
                 .command_bytes = 64,
                 .result_bytes = 32,
@@ -749,7 +747,6 @@ static void test_layout_validation(void)
         CHECK(layout_of(&o, &layout) == (expected));                           \
     } while (0)
     /* Every capacity and byte limit is positive. */
-    EXPECT(limits.members, 0, VSR_EINVAL);
     EXPECT(limits.operations, 0, VSR_EINVAL);
     EXPECT(limits.input_leases, 0, VSR_EINVAL);
     EXPECT(limits.pending_requests, 0, VSR_EINVAL);
@@ -758,7 +755,6 @@ static void test_layout_validation(void)
     EXPECT(limits.log_cache_entries, 0, VSR_EINVAL);
     EXPECT(limits.client_cache_entries, 0, VSR_EINVAL);
     EXPECT(limits.batch_entries, 0, VSR_EINVAL);
-    EXPECT(limits.spans_per_blob, 0, VSR_EINVAL);
     EXPECT(limits.work_per_step, 0, VSR_EINVAL);
     EXPECT(limits.command_bytes, 0, VSR_EINVAL);
     EXPECT(limits.result_bytes, 0, VSR_EINVAL);
@@ -870,16 +866,14 @@ static void test_layout_validation(void)
     in->seed.faults = 0;
     CHECK(layout_of(&base, &layout) == VSR_OK);
     in->seed.faults = 1;
-    const struct vsr_member five[] = {{1, VSR_MEMBER_FULL, 0},
-                                      {2, VSR_MEMBER_FULL, 0},
-                                      {3, VSR_MEMBER_FULL, 0},
-                                      {4, VSR_MEMBER_FULL, 0},
-                                      {5, VSR_MEMBER_FULL, 0}};
-    in->seed = (struct vsr_membership){0, five, 5, 2};
-    CHECK(layout_of(&base, &layout) == VSR_ELIMIT); /* members limit 4. */
-    o = base;
-    o.limits.members = 5;
-    CHECK(layout_of(&o, &layout) == VSR_OK);
+    struct vsr_member many[VSR_MAX_MEMBERS + 1];
+    for (uint32_t i = 0; i < VSR_MAX_MEMBERS + 1; ++i) {
+        many[i] = (struct vsr_member){i + 1, VSR_MEMBER_FULL, 0};
+    }
+    in->seed = (struct vsr_membership){0, many, VSR_MAX_MEMBERS + 1, 2};
+    CHECK(layout_of(&base, &layout) == VSR_ELIMIT); /* One past the cap. */
+    in->seed.count = VSR_MAX_MEMBERS;
+    CHECK(layout_of(&base, &layout) == VSR_OK);
     in->seed = (struct vsr_membership){0, in->members, 1, 0};
     CHECK(layout_of(&base, &layout) == VSR_OK);
 #undef EXPECT

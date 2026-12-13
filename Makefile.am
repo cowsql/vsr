@@ -18,7 +18,7 @@ src_libvsr_a_SOURCES = \
   src/validate.c src/validate.h src/core.c src/owned.c src/internal.h \
   src/protocol.c src/protocol.h src/extension.c src/extension.h \
   src/transition.c src/transition.h src/checkpoint.c src/checkpoint.h \
-  src/epochs.c src/epochs.h src/reads.c src/reads.h
+  src/epochs.c src/epochs.h src/reads.c src/reads.h src/shapes.h
 # The I/O layer, in the module order of docs/io-implementation.md: sans-IO
 # planners, the engine, and the io_uring executor under src/io; the simulated
 # world under src/sim; the client bookkeeping under src/client.

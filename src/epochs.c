@@ -60,12 +60,13 @@ static const struct vsr_epochs *epochs_const(const struct vsr *v)
 int vsr_epochs_size(const struct vsr_options *o, size_t *size,
                     size_t *alignment)
 {
+    (void)o;
     *alignment = alignof(max_align_t);
     size_t members;
-    return vsr_size_mul(o->limits.members, 2 * sizeof(struct vsr_member),
+    return vsr_size_mul(VSR_MAX_MEMBERS, 2 * sizeof(struct vsr_member),
                         &members) &&
                    vsr_size_add(sizeof(struct vsr_epochs), members, size) &&
-                   vsr_size_add(*size, o->limits.members, size)
+                   vsr_size_add(*size, VSR_MAX_MEMBERS, size)
                ? VSR_OK
                : VSR_ELIMIT;
 }
@@ -76,10 +77,8 @@ void vsr_epochs_init(struct vsr *v, void *memory, size_t size)
     struct vsr_epochs *e = memory;
     ((struct vsr_extension *)vsr_protocol(v)->extension)->epochs = e;
     e->pending_members = (void *)(e + 1);
-    e->pending_previous_members =
-        e->pending_members + v->options.limits.members;
-    e->started =
-        (void *)(e->pending_previous_members + v->options.limits.members);
+    e->pending_previous_members = e->pending_members + VSR_MAX_MEMBERS;
+    e->started = (void *)(e->pending_previous_members + VSR_MAX_MEMBERS);
     e->retry_at = VSR_NO_DEADLINE;
 }
 
@@ -182,7 +181,7 @@ static void arm(struct vsr *v)
 {
     struct vsr_protocol *p = vsr_protocol(v);
     struct vsr_epochs *e = epochs(v);
-    memset(e->started, 0, v->options.limits.members);
+    memset(e->started, 0, VSR_MAX_MEMBERS);
     e->epoch = p->current.epoch;
     e->sequence = 0;
     e->installed = false;

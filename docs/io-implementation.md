@@ -2238,7 +2238,7 @@ of `docs/io-design.md`:
   on the short ones.
 - A REQUEST the core refuses when it is stepped (`EINVAL` or `ELIMIT`
   from its validation: a RECONFIGURE naming more members than
-  `limits.members`, say) is dropped with its lease returned by a RELEASE
+  `VSR_MAX_MEMBERS`, say) is dropped with its lease returned by a RELEASE
   op and no REPLY (decision 129): the caller cannot tell it from a request
   still in flight but by that RELEASE.
 - Decision 137 moves the timers armed during `vsr_io_complete`, not the

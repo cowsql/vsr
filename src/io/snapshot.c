@@ -178,7 +178,7 @@ static bool region_bytes(const struct vsr_limits *limits, size_t *bytes)
     size_t members;
     size_t total;
 
-    if (!vsr_size_mul(limits->members, sizeof(struct vsr_member), &members) ||
+    if (!vsr_size_mul(VSR_MAX_MEMBERS, sizeof(struct vsr_member), &members) ||
         !vsr_size_mul(members, 2, &members) ||
         !vsr_size_add(members, sizeof(struct vsr_epoch), &total) ||
         !vsr_size_add(total, sizeof(struct vsr_checkpoint), &total) ||

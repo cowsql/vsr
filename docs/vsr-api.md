@@ -64,7 +64,10 @@ not replace the destination's local replica identity or transaction sequence.
 A full replica receives `SNAPSHOT_INSTALL` before any `APPLY`; a NULL checkpoint
 means reset to the cluster's agreed genesis application state.
 
-All limits are positive. `message_bytes` must fit the checked sum of one maximum
+All limits are positive. Members per membership and spans per blob are not
+limits: they are bounded by the compile-time caps `VSR_MAX_MEMBERS` (16) and
+`VSR_MAX_SPANS` (8), the same in every build of the header. Validation rejects a
+membership or a blob above them with `VSR_ELIMIT`. `message_bytes` must fit the checked sum of one maximum
 command and one maximum checkpoint manifest; `batch_entries` must fit the log cache.
 The planner rejects capacities that cannot support minimum protocol progress.
 The current implementation requires `input_leases >= transfers + 8`. This covers
@@ -77,8 +80,8 @@ protocol message-size limits; ordinary STORE/APPLY/transfer batches remain
 bounded by the configured batch limit and available completion budget.
 Admission additionally reserves space for each operation's maximum completion.
 Limit exhaustion must defer new work before consuming those reserves.
-Configuration, entry-count, span-count, command, result, manifest, and message
-limits are deployment compatibility requirements; there is no peer negotiation.
+Entry-count, command, result, manifest, and message limits are deployment
+compatibility requirements; there is no peer negotiation.
 Replicas in a deployment use identical values for those limits. Operational
 queue/cache capacities, timing, and checkpoint intervals may differ. The planner
 checks all completion-size arithmetic, including `batch_entries * result_bytes`.

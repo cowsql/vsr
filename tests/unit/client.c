@@ -193,6 +193,7 @@ static void layout_errors(void)
     } while (0)
     INVALID(lanes, 0, VSR_EINVAL);
     INVALID(members, 0, VSR_EINVAL);
+    INVALID(members, VSR_MAX_MEMBERS + 1, VSR_EINVAL);
     INVALID(request_timeout_ns, 0, VSR_EINVAL);
     INVALID(request_timeout_ns, VSR_NO_DEADLINE, VSR_EINVAL);
     INVALID(backoff_ns, 0, VSR_EINVAL);
@@ -232,7 +233,7 @@ static void layout_errors(void)
     f.options.lanes = 64;
     CHECK(vsr_client_layout(&f.options, &layout) == VSR_OK);
     CHECK(layout.size > base);
-    f.options.members = 64;
+    f.options.members = VSR_MAX_MEMBERS;
     size_t lanes = layout.size;
     CHECK(vsr_client_layout(&f.options, &layout) == VSR_OK);
     CHECK(layout.size > lanes);
@@ -387,6 +388,25 @@ static void begin_attempt(void)
         struct vsr_membership bad = {0, f.members, 3, 2};
         CHECK(vsr_client_begin(c, lane, VSR_REQUEST_RECONFIGURE, &bad, 0, &a) ==
               VSR_EINVAL);
+    }
+    {
+        /* Well formed but one past a cap: VSR_MAX_SPANS spans per body,
+         * VSR_MAX_MEMBERS members per membership. */
+        static const char bytes[VSR_MAX_SPANS + 1] = {0};
+        struct vsr_span spans[VSR_MAX_SPANS + 1];
+        for (uint32_t i = 0; i < VSR_MAX_SPANS + 1; i++) {
+            spans[i] = (struct vsr_span){bytes + i, 1};
+        }
+        struct vsr_blob wide = {spans, VSR_MAX_SPANS + 1, VSR_MAX_SPANS + 1, 0};
+        CHECK(vsr_client_begin(c, lane, VSR_REQUEST_COMMAND, &wide, 0, &a) ==
+              VSR_EINVAL);
+        struct vsr_member many[VSR_MAX_MEMBERS + 1];
+        for (uint32_t i = 0; i < VSR_MAX_MEMBERS + 1; i++) {
+            many[i] = (struct vsr_member){i + 1, VSR_MEMBER_FULL, 0};
+        }
+        struct vsr_membership large = {1, many, VSR_MAX_MEMBERS + 1, 1};
+        CHECK(vsr_client_begin(c, lane, VSR_REQUEST_RECONFIGURE, &large, 0,
+                               &a) == VSR_EINVAL);
     }
     CHECK(lane_status(c, lane).state == VSR_CLIENT_LANE_IDLE);
     CHECK(lane_status(c, lane).next_number == 41);

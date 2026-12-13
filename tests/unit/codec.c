@@ -47,11 +47,11 @@ static const char *entry_corpus_dir;
 static unsigned entry_corpus_index;
 
 static const struct vsr_limits limit_sets[] = {
-    {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 4},
-    {3, 4, 4, 4, 4, 4, 8, 8, 4, 2, 16, 64, 48, 32, 256, 1024},
+    {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 4},
+    {4, 4, 4, 4, 4, 8, 8, 4, 16, 64, 48, 32, 256, 1024},
     /* The limit set of tests/fuzzy/frame, so its seeds decode there. */
-    {5, 8, 16, 8, 8, 8, 8, 8, 4, 4, 64, 256, 256, 256, 1024, 4096},
-    {16, 8, 8, 8, 8, 8, 64, 64, 64, 8, 64, 4096, 512, 2048, 16384, 65536},
+    {8, 16, 8, 8, 8, 8, 8, 4, 64, 256, 256, 256, 1024, 4096},
+    {8, 8, 8, 8, 8, 64, 64, 64, 64, 4096, 512, 2048, 16384, 65536},
 };
 
 #define LIMIT_SETS (sizeof(limit_sets) / sizeof(limit_sets[0]))
@@ -168,6 +168,7 @@ struct builder {
     int mode;
     int entry_type;   /* -1: by mode; else every entry has this type. */
     uint64_t payload; /* Blob bytes still allowed under message_bytes. */
+    uint32_t members; /* Most members per membership: VSR_MAX_MEMBERS. */
 };
 
 static void builder_init(struct builder *b, const struct vsr_limits *limits,
@@ -177,6 +178,7 @@ static void builder_init(struct builder *b, const struct vsr_limits *limits,
     b->mode = mode;
     b->entry_type = entry_type;
     b->payload = limits->message_bytes;
+    b->members = VSR_MAX_MEMBERS;
 }
 
 /* 0, maximum, or uniform in [0, maximum] by mode. */
@@ -221,7 +223,7 @@ static void build_blob(struct builder *b, struct vsr_blob *blob, uint64_t limit)
         blob->count = 0;
         return;
     }
-    parts = b->limits->spans_per_blob < size ? b->limits->spans_per_blob : size;
+    parts = VSR_MAX_SPANS < size ? VSR_MAX_SPANS : size;
     parts = 1 + below(parts);
     spans = NEW_ARRAY(struct vsr_span, parts);
     bytes = arena_alloc(size, 1);
@@ -245,7 +247,7 @@ static struct vsr_membership *build_membership(struct builder *b,
                                                uint64_t epoch)
 {
     struct vsr_membership *membership = NEW(struct vsr_membership);
-    uint32_t count = 1 + pick(b, b->limits->members - 1);
+    uint32_t count = 1 + pick(b, b->members - 1);
     struct vsr_member *members = NEW_ARRAY(struct vsr_member, count);
     uint64_t id = 0;
 
@@ -2309,11 +2311,10 @@ static void test_sizing(void)
             uint32_t crc;
 
             larger.batch_entries++;
-            larger.members++;
             larger.command_bytes++;
             larger.manifest_bytes++;
             larger.message_bytes += 2;
-            for (unsigned variant = 0; variant < 4; ++variant) {
+            for (unsigned variant = 0; variant < 3; ++variant) {
                 struct vsr_io_bump region;
                 struct vsr_io_cursor cursor;
                 struct vsr_message *message;
@@ -2326,9 +2327,6 @@ static void test_sizing(void)
                     mixed.batch_entries = larger.batch_entries;
                     break;
                 case 1:
-                    mixed.members = larger.members;
-                    break;
-                case 2:
                     mixed.command_bytes = larger.command_bytes;
                     mixed.message_bytes = larger.message_bytes;
                     break;
@@ -2338,9 +2336,7 @@ static void test_sizing(void)
                     break;
                 }
                 builder_init(&b, &mixed, 1, VSR_REQUEST_COMMAND);
-                message =
-                    build_largest(&b, variant == 1 ? VSR_REQUEST_RECONFIGURE
-                                                   : VSR_REQUEST_COMMAND);
+                message = build_largest(&b, VSR_REQUEST_COMMAND);
                 CHECK(vsr_io_codec_message_digest(message, limits, &length,
                                                   &crc) == VSR_ELIMIT);
                 CHECK(vsr_io_codec_message_digest(message, &mixed, &length,
@@ -2361,11 +2357,6 @@ static void test_sizing(void)
             huge.message_bytes = UINT64_MAX;
             CHECK(vsr_io_codec_frame_limit(&huge, &bytes64) == VSR_ELIMIT);
             CHECK(vsr_io_codec_record_limit(&huge, &bytes64) == VSR_ELIMIT);
-            huge = *limits;
-            huge.batch_entries = UINT32_MAX;
-            huge.members = UINT32_MAX;
-            CHECK(vsr_io_codec_message_region(&huge, &bytes) == VSR_ELIMIT);
-            CHECK(vsr_io_codec_load_region(&huge, &bytes) == VSR_ELIMIT);
             huge = *limits;
             huge.manifest_bytes = UINT64_MAX - 3;
             CHECK(vsr_io_codec_segment_limit(&huge, &bytes) == VSR_ELIMIT);
@@ -2706,23 +2697,28 @@ static void test_over_limits(void)
                                            &region, &entries) == VSR_ELIMIT);
         }
     }
-    /* Members: a HARD_STATE record with members + 1. */
+    /* Members: a HARD_STATE record, and a NEW_STATE message carrying
+     * RECONFIGURE entries, with VSR_MAX_MEMBERS + 1 members. The walker
+     * refuses them under any limits; the record, written without a walk
+     * under limits, fails to decode. */
     {
         struct vsr_hard_state *hard;
         struct vsr_hard_state decoded;
+        struct vsr_message *message;
         struct vsr_change change;
         struct vsr_store store = {1, &change, 1, 0};
         size_t written;
 
-        larger = *limits;
-        larger.members++;
         arena_reset();
-        builder_init(&b, &larger, 1, -1);
+        builder_init(&b, limits, 1, -1);
+        b.members = VSR_MAX_MEMBERS + 1;
         hard = build_hard_state(&b);
-        CHECK(hard->epoch->current->count == larger.members);
+        CHECK(hard->epoch->current->count == VSR_MAX_MEMBERS + 1);
         change = (struct vsr_change){VSR_STORE_HARD_STATE, 1, 0, hard};
         CHECK(vsr_io_codec_record_bytes(&store, limits, &bytes) == VSR_ELIMIT);
-        CHECK(vsr_io_codec_record_bytes(&store, &larger, &bytes) == VSR_OK);
+        message = build_largest(&b, VSR_REQUEST_RECONFIGURE);
+        CHECK(vsr_io_codec_message_digest(message, limits, &length, &crc) ==
+              VSR_ELIMIT);
         CHECK(vsr_io_codec_put_record(&store, 1, 1, 0, random_frame,
                                       sizeof(random_frame),
                                       &written) == VSR_OK);

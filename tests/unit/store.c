@@ -40,6 +40,8 @@
  */
 
 #define PAGE 4096u
+/* A record at the caps fits one slab after two blocks of alignment. */
+#define SLAB_BYTES (2u * PAGE)
 #define NONE UINT32_MAX
 #define SLABS 32u
 #define OWNER 0x5Au
@@ -62,7 +64,7 @@
 #define DEADLINE_SYNC 12u
 
 static _Alignas(4096) unsigned char metadata[1u << 20];
-static _Alignas(4096) unsigned char payload[SLABS * PAGE];
+static _Alignas(4096) unsigned char payload[SLABS * SLAB_BYTES];
 static _Alignas(4096) unsigned char store_metadata[1u << 20];
 static _Alignas(4096) unsigned char tail_memory[1u << 20];
 /* Replica 0's lease table, as engine part 2's attach sets it up. */
@@ -71,12 +73,12 @@ static struct vsr_io_lease leases[REGIONS];
 static _Alignas(16) unsigned char lease_memory[REGIONS * LEASE_BYTES];
 static unsigned char disk_image[DISK_BYTES];
 
-/* members, operations, input_leases, pending_requests, pending_reads,
- * transfers, log_cache_entries, client_cache_entries, batch_entries,
- * spans_per_blob, work_per_step, command_bytes, result_bytes,
- * manifest_bytes, message_bytes, pinned_payload_bytes. */
-static const struct vsr_limits limits = {3, 16, 4,  4,   4,  2,  16,   8,
-                                         4, 2,  16, 256, 64, 64, 1024, 1024};
+/* operations, input_leases, pending_requests, pending_reads, transfers,
+ * log_cache_entries, client_cache_entries, batch_entries, work_per_step,
+ * command_bytes, result_bytes, manifest_bytes, message_bytes,
+ * pinned_payload_bytes. */
+static const struct vsr_limits limits = {16, 4,  4,   4,  2,  16,   8,
+                                         4,  16, 256, 64, 64, 1024, 1024};
 
 /* -------------------------------------------------------------------------
  * Disk model
@@ -368,7 +370,7 @@ static struct vsr_io_options engine_options(void)
     l->ops = 6;
     l->batch = 16;
     l->slabs = SLABS;
-    l->slab_bytes = PAGE;
+    l->slab_bytes = SLAB_BYTES;
     l->caller_slabs = 0;
     l->file_slots = 12;
     l->buffer_regions = 3;
@@ -494,7 +496,7 @@ static void harness_open_keep(const struct config *c, bool keep)
     h.replica->leases_free = REGIONS;
     h.store = &h.replica->store;
     h.options = store_options(c);
-    CHECK(vsr_io_store_check(&h.options, &limits, PAGE) == VSR_OK);
+    CHECK(vsr_io_store_check(&h.options, &limits, SLAB_BYTES) == VSR_OK);
     CHECK(vsr_io_store_size(&h.options, &limits, REGIONS, &bytes, &alignment,
                             &h.tail_bytes, &tail_alignment) == VSR_OK);
     CHECK(bytes <= sizeof(store_metadata) &&
@@ -2015,7 +2017,7 @@ static struct vsr_id script_anchor(uint64_t sequence)
 
 static int check_of(const struct vsr_io_store_options *o)
 {
-    return vsr_io_store_check(o, &limits, PAGE);
+    return vsr_io_store_check(o, &limits, SLAB_BYTES);
 }
 
 static void test_check(void)
@@ -2033,8 +2035,8 @@ static void test_check(void)
 
     derive(&header_bytes, &max_record);
     CHECK(check_of(&base) == VSR_OK);
-    CHECK(vsr_io_store_check(NULL, &limits, PAGE) == VSR_EINVAL);
-    CHECK(vsr_io_store_check(&base, NULL, PAGE) == VSR_EINVAL);
+    CHECK(vsr_io_store_check(NULL, &limits, SLAB_BYTES) == VSR_EINVAL);
+    CHECK(vsr_io_store_check(&base, NULL, SLAB_BYTES) == VSR_EINVAL);
     /* Geometry. */
     o = base;
     o.block_bytes = 256;
@@ -3011,7 +3013,7 @@ static void test_write_error(void)
     disk.fail_write = -EIO;
     harness_complete(pending_of(VSR_IO_SQE_WRITE));
     CHECK(h.store->state == VSR_IO_STORE_READY && h.store->error == -EIO);
-    for (sequence = 2; sequence < 30; ++sequence) {
+    for (sequence = 2; sequence < 60; ++sequence) {
         expect_completion(submit(txn_append(sequence, 4, 200)), VSR_IO_OK);
         harness_poll();
         CHECK(harness_prepare() == 0); /* Writing stopped, growth too. */
@@ -3019,7 +3021,7 @@ static void test_write_error(void)
     CHECK(h.store->slots > c.segments); /* Slots of the table only. */
     CHECK(disk.size == 2 * BLOCK + c.segments * c.segment_bytes);
     vsr_io_store_status(h.store, &status);
-    CHECK(status.readable == 29 && status.unwritten_bytes == 0);
+    CHECK(status.readable == 59 && status.unwritten_bytes == 0);
     CHECK(status.error == -EIO);
     harness_close();
 }
@@ -4058,6 +4060,12 @@ static void recover_prefixes(uint8_t sync_mode)
 {
     struct config c = script_config(sync_mode);
     bool reused = false;
+    uint64_t header_bytes;
+    uint64_t max_record;
+
+    /* The smallest segment, so the script wraps the segment table. */
+    derive(&header_bytes, &max_record);
+    c.segment_bytes = round_up(header_bytes + max_record, BLOCK);
 
     for (uint64_t n = 1; n <= SCRIPT_LENGTH; ++n) {
         const struct vsr_loaded *loaded = NULL;
