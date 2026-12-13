@@ -432,7 +432,8 @@ void vsr_sim_exec_event(struct vsr_sim_node *node, uint32_t op);
 /* The op takes a reference on the object it is parked on or works on; the
  * reference drops at the op's terminal completion, so a CLOSE of the
  * descriptor never ends the op and the object outlives the descriptor
- * (decision 58), as a pending io_uring request holds its file. */
+ * (decisions/executor-close-and-unregister), as a pending io_uring request
+ * holds its file. */
 void vsr_sim_exec_hold(struct vsr_sim_node *node, uint32_t op, uint32_t object);
 /* The object a record's fd names, honouring FIXED_FILE; -EBADF. */
 int vsr_sim_exec_resolve(struct vsr_sim_node *node, int32_t fd, bool fixed,

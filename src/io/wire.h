@@ -364,21 +364,21 @@ struct vsr_io_wire_hard_state {
  * sequence acknowledged to the core when the record was packed: recovery
  * takes the maximum of it over every valid record, with the superblock's
  * and the segment headers' durable_floor, as the prefix that must be
- * intact (docs/io-implementation.md, "Recovery"; decision 50). A PAD is a
- * vsr_io_wire_pad whose length runs to the next block boundary; when fewer
- * than 8 bytes remain in a block they are zero and the scanner skips to the
- * next block without a marker. The scanner stops at the first header whose
+ * intact (docs/io-implementation.md, "Recovery"; decisions/durable-floor). A
+ * PAD is a vsr_io_wire_pad whose length runs to the next block boundary; when
+ * fewer than 8 bytes remain in a block they are zero and the scanner skips to
+ * the next block without a marker. The scanner stops at the first header whose
  * magic is neither RECORD nor PAD, whose CRC fails, whose generation differs,
  * whose sequence is not the expected next one, or whose run is below the
  * run of the record before it, when that header lies at a block boundary;
  * inside a block such a header ends only the block, whose remaining bytes
  * are dead once writing resumed at the block after it, and the chain
- * continues with a record of the next sequence found there (decision 110).
- * The run rule is what rejects a persisted block of a torn write once the
- * block before it has been rewritten by a later run; where the run goes
- * up, the record's flushed must reach its predecessor's sequence, which
- * rejects the reverse splice (decision 116; docs/io-implementation.md,
- * "Recovery").
+ * continues with a record of the next sequence found there
+ * (decisions/recovery-flush-and-resume). The run rule is what rejects a
+ * persisted block of a torn write once the block before it has been rewritten
+ * by a later run; where the run goes up, the record's flushed must reach its
+ * predecessor's sequence, which rejects the reverse splice
+ * (decisions/log-format; docs/io-implementation.md, "Recovery").
  *
  * Change payloads, located by descriptor offset (from the record start) and
  * length:
