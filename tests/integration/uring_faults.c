@@ -183,6 +183,15 @@ static bool store_record(void *ctx, const struct vsr_io_sqe *sqe)
            iow_slot_kind(sqe->user_data) == m->kind;
 }
 
+static bool store_failed(void *ctx)
+{
+    const struct iow_app *app = ctx;
+    struct vsr_io_store_status store;
+
+    vsr_io_replica_status(app->replica, NULL, &store);
+    return store.error == -EIO;
+}
+
 /* A replicated group whose members keep serving from memory when a write
  * fails (VSR_IO_WRITE_ERROR_CONTINUE): a backup's record writes fail for a
  * while; it goes on applying and the group commits, and after a crash it
@@ -193,7 +202,6 @@ static void test_write_errors(void)
     struct iow_app *primary;
     struct iow_node *n;
     struct store_match write = {VSR_IO_SLOT_WRITE};
-    struct vsr_io_store_status store;
     uint64_t committed;
     uint32_t index;
 
@@ -210,9 +218,10 @@ static void test_write_errors(void)
     n = &iow.node[index];
     iow_rule(n, store_record, &write, IOW_FAIL, -EIO, 3);
     iow_group_commit(&g, 6);
+    /* The primary and the other backup commit without this backup, so its
+     * failed record write may still be on its way. */
+    CHECK(iow_run_until(store_failed, g.apps[index], 10000 * IOW_MS));
     CHECK(iow_rule_hits(n) >= 1);
-    vsr_io_replica_status(g.apps[index]->replica, NULL, &store);
-    CHECK(store.error == -EIO);
     committed = committed_of(iow_group_primary(&g));
     wait_caught_up(g.apps[index], committed);
     iow_crash(n);

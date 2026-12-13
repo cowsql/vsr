@@ -90,6 +90,9 @@ struct factory {
     void (*wake_elsewhere)(struct fixture *f);
     /* 1 when the file's filesystem enforces direct I/O alignment. */
     int (*direct_alignment)(struct fixture *f, int32_t fd);
+    /* The memory alignment a direct transfer on the file needs (the
+     * device's DMA alignment), or 0 when unknown. */
+    uint32_t (*direct_memory_alignment)(struct fixture *f, int32_t fd);
     /* Cuts (1) or heals (0) the route to the peer; -ENOTSUP if none. */
     int (*partition)(struct fixture *f, int cut);
     /* The address the executor binds a listener to, what a peer dials for
@@ -602,6 +605,14 @@ static int sim_direct_alignment(struct fixture *f, int32_t fd)
     return 1;
 }
 
+/* The simulation does not check addresses (decision 65). */
+static uint32_t sim_direct_memory_alignment(struct fixture *f, int32_t fd)
+{
+    (void)f;
+    (void)fd;
+    return 1;
+}
+
 static int sim_partition(struct fixture *f, int cut)
 {
     vsr_sim_partition(f->sim, 0, 1, cut);
@@ -779,6 +790,7 @@ static const struct factory sim_factory = {
     .wait = sim_wait,
     .wake_elsewhere = sim_wake_elsewhere,
     .direct_alignment = sim_direct_alignment,
+    .direct_memory_alignment = sim_direct_memory_alignment,
     .partition = sim_partition,
     .bind_address = sim_bind_address,
     .dial_address = sim_dial_address,
@@ -921,6 +933,19 @@ static int ring_direct_alignment(struct fixture *f, int32_t fd)
     n = pread(fd, page, 512, 100);
     free(page);
     return n < 0 && errno == EINVAL ? 1 : 0;
+}
+
+/* Asks the kernel for the file's direct I/O memory alignment. */
+static uint32_t ring_direct_memory_alignment(struct fixture *f, int32_t fd)
+{
+    struct statx st;
+
+    (void)f;
+    if (statx(fd, "", AT_EMPTY_PATH, STATX_DIOALIGN, &st) != 0 ||
+        (st.stx_mask & STATX_DIOALIGN) == 0) {
+        return 0;
+    }
+    return st.stx_dio_mem_align;
 }
 
 static int ring_partition(struct fixture *f, int cut)
@@ -1139,6 +1164,7 @@ static const struct factory ring_factory = {
     .wait = ring_wait,
     .wake_elsewhere = ring_wake_elsewhere,
     .direct_alignment = ring_direct_alignment,
+    .direct_memory_alignment = ring_direct_memory_alignment,
     .partition = ring_partition,
     .bind_address = ring_bind_address,
     .dial_address = ring_dial_address,
@@ -1168,6 +1194,7 @@ static const struct factory ring_sqpoll_factory = {
     .wait = ring_wait,
     .wake_elsewhere = ring_wake_elsewhere,
     .direct_alignment = ring_direct_alignment,
+    .direct_memory_alignment = ring_direct_memory_alignment,
     .partition = ring_partition,
     .bind_address = ring_bind_address,
     .dial_address = ring_dial_address,
@@ -1192,6 +1219,7 @@ static const struct factory ring_napi_factory = {
     .wait = ring_wait,
     .wake_elsewhere = ring_wake_elsewhere,
     .direct_alignment = ring_direct_alignment,
+    .direct_memory_alignment = ring_direct_memory_alignment,
     .partition = ring_partition,
     .bind_address = ring_bind_address,
     .dial_address = ring_dial_address,
@@ -1634,26 +1662,37 @@ static void scenario_odirect_alignment(struct fixture *f)
     free(page);
 }
 
-/* O_DIRECT: only offset and length need block alignment; a misaligned
- * address is served (decision 65). */
+/* O_DIRECT: offset and length need block alignment, the address only the
+ * device's DMA alignment, so an address off the block is served
+ * (decision 65). */
 static void scenario_odirect_address(struct fixture *f)
 {
     struct vsr_io_vec vecs[1];
     unsigned char *page;
     int32_t fd = open_direct(f, &page);
+    uint32_t align = f->factory->direct_memory_alignment(f, fd);
+    unsigned char *one;
+    unsigned char *three;
 
-    /* Only offset and length need block alignment; a misaligned address is
-     * served, bounced by the kernel where the device needs it (decision
-     * 65). The file holds ALIGNED bytes of 'd' from open_direct. */
-    memset(page + 1, 0, 512);
-    CHECK(io(f, VSR_IO_SQE_READ, fd, page + 1, 512, 0, UD(4)) == 512);
-    CHECK(all_bytes(page + 1, 512, 'd'));
-    CHECK(io(f, VSR_IO_SQE_WRITE, fd, page + 1, 512, 0, UD(5)) == 512);
-    vecs[0].base = page + ALIGNED + 3;
+    if (align == 0 || align > 512) {
+        CHECK(close_fd(f, fd, false) == 0);
+        free(page);
+        skip("no direct I/O memory alignment below the block");
+    }
+    /* Addresses misaligned to the block by one and three DMA units (one
+     * and three bytes on the simulation, which does not check them). The
+     * file holds ALIGNED bytes of 'd' from open_direct. */
+    one = page + align;
+    three = page + ALIGNED + (size_t)3 * align;
+    memset(one, 0, 512);
+    CHECK(io(f, VSR_IO_SQE_READ, fd, one, 512, 0, UD(4)) == 512);
+    CHECK(all_bytes(one, 512, 'd'));
+    CHECK(io(f, VSR_IO_SQE_WRITE, fd, one, 512, 0, UD(5)) == 512);
+    vecs[0].base = three;
     vecs[0].length = 512;
-    memset(page + ALIGNED + 3, 0, 512);
+    memset(three, 0, 512);
     CHECK(io(f, VSR_IO_SQE_READV, fd, vecs, 1, 0, UD(6)) == 512);
-    CHECK(all_bytes(page + ALIGNED + 3, 512, 'd'));
+    CHECK(all_bytes(three, 512, 'd'));
     CHECK(close_fd(f, fd, false) == 0);
     free(page);
 }
@@ -3527,6 +3566,7 @@ static const struct factory faulty_sim_factory = {
     .wait = sim_wait,
     .wake_elsewhere = sim_wake_elsewhere,
     .direct_alignment = sim_direct_alignment,
+    .direct_memory_alignment = sim_direct_memory_alignment,
     .partition = sim_partition,
     .bind_address = sim_bind_address,
     .dial_address = sim_dial_address,
@@ -3550,6 +3590,7 @@ static const struct factory faulty_ring_factory = {
     .wait = ring_wait,
     .wake_elsewhere = ring_wake_elsewhere,
     .direct_alignment = ring_direct_alignment,
+    .direct_memory_alignment = ring_direct_memory_alignment,
     .partition = ring_partition,
     .bind_address = ring_bind_address,
     .dial_address = ring_dial_address,

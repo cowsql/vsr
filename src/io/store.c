@@ -3104,10 +3104,23 @@ static void loads_drain(struct vsr_io_store *store)
     }
 }
 
+/* True when the log record at the file range [offset, offset + length) is
+ * still in the ring with its write not completed: the file does not hold
+ * it yet, and a direct read may pass the write in flight. */
+static bool load_unwritten(const struct vsr_io_store *store, uint64_t offset,
+                           uint64_t length)
+{
+    uint64_t ring;
+
+    return extent_locate(store, offset, length, &ring) &&
+           ring + length > written_floor(store);
+}
+
 /* The block-aligned file range covering the records one read brings in
  * one slab: the batch is cut where the range would exceed the slab or
- * leave the segment. A base file record's length is not known: the read
- * takes a slab from its offset and is short at the file's end. */
+ * leave the segment, or before a record not written yet. A base file
+ * record's length is not known: the read takes a slab from its offset and
+ * is short at the file's end. */
 static void load_range(const struct vsr_io_store *store,
                        struct vsr_io_pending_load *load,
                        const struct vsr_io_load_ref *refs, uint64_t slab_bytes)
@@ -3127,7 +3140,8 @@ static void load_range(const struct vsr_io_store *store,
         uint64_t record_end = round_up(refs[n].offset + refs[n].length, block);
 
         if (n > 0 && (segment_of(store, refs[n].offset) != segment ||
-                      record_end - begin > slab_bytes)) {
+                      record_end - begin > slab_bytes ||
+                      load_unwritten(store, refs[n].offset, refs[n].length))) {
             break;
         }
         if (record_end > end) {
@@ -3181,6 +3195,10 @@ static bool prepare_load(struct vsr_io *io, uint32_t replica,
         complete(store, load->op, VSR_IO_FAILED, NONE, NULL);
         loads_pop(store, true);
         return false;
+    }
+    if (load->base == 0 &&
+        load_unwritten(store, refs[0].offset, refs[0].length)) {
+        return false; /* Read once its write completed. */
     }
     slab = vsr_io_pool_acquire(&io->pool, false);
     if (slab == NONE) {
