@@ -1,6 +1,7 @@
 # A design tree that tracks the code
 
-Status: draft, open questions below. Nothing is built yet.
+Status: draft. Two points are settled (see "Decisions"); seven are open
+below. Nothing is built yet.
 
 ## What this is for
 
@@ -15,11 +16,31 @@ After this work:
 - One tree, `docs/design/`, describes `main` as it is. Every source file is
   covered by exactly one design doc, and each doc is small enough to read
   whole.
-- New design starts as a draft in `docs/design/draft/`. It is settled in a
-  temper chat, built by the `milestone`, `goal` or `change` way, and folded
-  into the tree by the change that builds it.
+- New design starts as a draft in a temper chat's documents and never
+  lands. A `milestone`, `goal` or `change` builds it, and the work that
+  builds it moves its lasting content into the tree.
 - A check in CI and a review gate in temper keep the tree current as code
   changes.
+
+## Decisions
+
+Settled on 2026-12-13 by the owner.
+
+1. The history docs (`docs/handover/`, `docs/changes.md`,
+   `docs/implementation.md`) are deleted once their live content has moved
+   into the tree. Git and the pull requests keep them.
+2. Drafts are not committed to the repo. A draft lives in the documents of
+   the temper chat that writes it:
+   - temper saves them on the task's documents ref, with versions;
+   - each offer names the documents commit it carries;
+   - the `milestone` and `goal` ways hand them to the agents that build
+     them (`takes = ["documents"]`).
+
+   Consequences:
+   - `docs/design/draft/` goes away.
+   - `AGENTS.md` says plainly that drafts stay in chat documents, so that
+     no later chat starts keeping them in the repo again.
+   - The tree holds only current design and the decisions behind it.
 
 ## What is there today
 
@@ -30,13 +51,13 @@ After this work:
 | `docs/protocol.md` | 21 KB | core protocol contract (public) | maintained |
 | `docs/vsr-api.md` | 34 KB | adapter reference (public) | maintained |
 | `include/*.h` | 124 KB | API contracts in comments | the source of truth |
-| `docs/io-design.md` | 154 KB | I/O design, plus an append-only log of 139 decisions | mixes current design and history |
+| `docs/io-design.md` | 154 KB | I/O design, plus an append-only log of 139 decisions (94 KB) | mixes current design and history |
 | `docs/io-implementation.md` | 164 KB | I/O internals, formats, testing plan, contract changes, open questions | mixes current reference, plan and history |
 | `docs/implementation.md` | 12 KB | status report from the core's completion | stale |
 | `docs/changes.md` | 16 KB | contract changes since baseline `0ec4aa9` | history |
 | `docs/development.md` | 5 KB | build and checks | mostly current |
 | `docs/handover/` (17 files) | 240 KB | session handoffs from September | history |
-| `docs/design/draft/fixed-shapes-counted-units.md` | 21 KB | temper draft (milestone plan) | live, not started |
+| `docs/design/draft/fixed-shapes-counted-units.md` | 21 KB | a draft from before decision 2 | settled, not offered yet |
 | `tests/README.md`, `tests/regression/README.md`, `tests/fuzzy/KNOWN_FAILURES.md`, `tests/benchmark/README.md`, `examples/README.md` | | local indexes | current; the regression table is a good model |
 
 Drift found in a first pass:
@@ -84,37 +105,35 @@ Anchors that code relies on:
    - Rule: a change that makes a sentence false fixes that sentence in the
      same change.
    - Rationale stays only as a short "why" next to the choice it explains.
-2. **Drafts** (`docs/design/draft/`) are proposals. A temper chat writes and
-   settles one, and a way builds it. The change or goal that completes a
-   draft moves its lasting content into the tree and deletes the draft.
-   This is how the fixed-shapes draft is already kept.
-3. **Decisions** (`docs/design/io/decisions.md`, later one per area if
-   needed) are numbered records of why. The numbers stay as they are,
-   because code cites them.
-   - Each record holds the decision as it stands now. A later decision
-     that amends it is folded into its text.
-   - A decision that was replaced shrinks to a stub, `5. Replaced by 52
-     and 53.`, so that old citations still resolve.
+2. **Drafts** are proposals kept in a temper chat's documents (decision 2).
+   - The chat writes and settles a draft, and a way builds it.
+   - The change or goal that completes a draft moves its lasting content
+     into the tree: the design as built, and the numbered decisions with
+     their reasons and rejected alternatives.
+   - A plan that is deferred, like fixed-shapes goal 2, gets a short entry
+     in `open.md` naming the task whose documents hold it.
+3. **Decisions** are numbered records of why the design is as it is. The
+   numbers stay as they are, because code cites them (open question 2).
 
-History is none of these: the handovers, the change log since the baseline
-and the completion status report. Git and the pull requests keep it (open
-question 1).
+History is none of these and leaves the tree (decision 1).
 
 The public contract stays where users look for it:
 
 - `README.md`, `DESIGN.md`, `include/*.h`, `docs/protocol.md`,
   `docs/vsr-api.md`.
 - The design tree points to them and does not repeat them (open
-  question 2).
+  question 1).
 
 ## The tree
 
 ```text
 AGENTS.md                    guide for every agent: repo map, the three kinds,
-                             the rule, the checks, where drafts go
+                             the rule, the checks, drafts in chat documents
 CLAUDE.md                    one line pointing at AGENTS.md
 docs/design/
   README.md                  the map: area -> doc -> covered paths -> tests
+  decisions.md               index of every decision number -> its doc;
+                             replaced decisions as one-line stubs
   core/
     overview.md              step loop, arena plan, ownership, leases
                              (core.c, owned.c, objects.c, checked.c, extension.c)
@@ -135,13 +154,11 @@ docs/design/
     snapshot.md              snapshot.c
     engine.md                engine, loop, replica, pool, slots, deadlines
     uring.md                 executor contract, io_uring executor, uapi
-    decisions.md             decisions 1-139 and later, kept current
   client.md                  src/client, include/vsr-client.h
   sim.md                     src/sim, include/vsr-sim.h
   testing.md                 test layers, oracles, harnesses in tests/lib,
                              what each layer proves, campaigns
-  open.md                    every known open problem, in one place
-  draft/                     proposals not yet built
+  open.md                    every known open problem and deferred plan
 ```
 
 The file split is a starting point. The rule behind it is one doc per area
@@ -167,6 +184,7 @@ Then it has these sections:
 - its edges with neighbouring modules;
 - failure handling;
 - the tests that prove it;
+- its decisions, if open question 2 goes that way;
 - known limits, linking to `open.md`.
 
 ## Keeping it current
@@ -177,14 +195,15 @@ Three layers, from cheapest to most thorough:
    - Before changing a file, read the design doc that covers it.
    - If the change makes a sentence false, fix the sentence in the same
      change.
-   - A goal that builds a draft moves the draft's lasting content into the
-     tree, and the last goal deletes the draft.
+   - Drafts stay in chat documents. The work that builds a draft moves its
+     lasting content into the tree.
 2. **`make check-docs`, run in CI**: a small script that needs no new
    dependency. It fails when:
    - a file under `src/` or `include/` is covered by no design doc, or by
      more than one;
    - a path a design doc cites does not exist;
-   - a `decision N` cited in code has no record in `decisions.md`;
+   - a `decision N` cited in code has no record;
+   - a decision number is recorded twice;
    - a link inside `docs/` points to a missing file;
    - a design doc is over the size limit.
 
@@ -200,7 +219,7 @@ Three layers, from cheapest to most thorough:
      landing into `main`. Those ways have no review gate today, so a whole
      goal branch is checked once.
    - This is the only layer that checks meaning. It costs one more review
-     per landing (open question 4).
+     per landing (open question 3).
 
 ## Where to start
 
@@ -229,16 +248,16 @@ Check: the map has a row for every file under `src/` and `include/`.
    - Move the live parts of the history docs (open items, `XFAIL` bugs,
      campaign recipes, the delegation notes) into `open.md` and
      `testing.md`.
-   - Remove `docs/handover/`, `docs/changes.md` and
-     `docs/implementation.md` (open question 1).
+   - Delete `docs/handover/`, `docs/changes.md` and
+     `docs/implementation.md` (decision 1).
    - Fix `docs/development.md`'s CI paragraph.
    - Rewrite the three regression comments that cite the handover.
 
    Check: `check-docs` passes, and nothing in the tree links to a removed
    file.
 3. `io-tree`:
-   - Split `io-design.md` and `io-implementation.md` into `docs/io/*.md`
-     and `decisions.md`.
+   - Split `io-design.md` and `io-implementation.md` into
+     `docs/design/io/*.md`, and the decisions as open question 2 settles.
    - The agent reads the code each doc covers and corrects what it finds
      false. A wrong doc gets fixed. Wrong code gets an entry in `open.md`,
      not a code change.
@@ -270,33 +289,35 @@ most misleading text for the least work.
   `tests/benchmark/README.md`, `examples/README.md` and
   `src/io/uapi/README.md` stay, apart from fixes.
 - Decision numbers.
-- No code changes, apart from comments that cite moved docs.
+- No code changes, apart from comments that cite moved or deleted docs.
 
 ## Open questions
 
-1. **History docs** (`docs/handover/`, `docs/changes.md`,
-   `docs/implementation.md`).
-   Recommendation: move their live content into the tree, then delete
-   them. Git and the pull requests keep them. Anything left in the tree
-   gets grepped and read as current: the handover still says the snapshot
-   module is unfinished. The alternative is a frozen `docs/history/`, left
-   out of the checks.
-2. **Public contract docs.**
-   Recommendation: they stay where they are. The design tree links to
-   them, and they are under the same rule.
-3. **Decision log.**
-   Recommendation: keep the numbers. Each record holds its current form,
-   and replaced decisions become stubs. Code cites 312 decision numbers.
-4. **The design review gate.**
-   Recommendation: add it, but only after goals 3 and 4, once there is a
-   tree to check against. The alternative is to rely on the rule and
-   `check-docs` alone.
-5. **Order with the fixed-shapes milestone.**
-   Its doc steps edit `vsr-api.md`, `io-implementation.md` section 6.1,
-   `io-design.md` decisions and `changes.md`, and goal 3 would move them.
-   Recommendation: don't run the two at the same time. Either one is fine
-   to go first. If this tree goes first, amend that draft's doc steps to
-   "update the covering design doc".
+1. **Public contract docs** (`README.md`, `DESIGN.md`, `include/*.h`,
+   `docs/protocol.md`, `docs/vsr-api.md`).
+   Recommendation: they stay where they are. The tree links to them, and
+   they are under the same rule.
+2. **Decision log.**
+   Recommendation: one number sequence for the whole project.
+   - Each decision lives in the area doc it governs, in its current form.
+   - `docs/design/decisions.md` indexes number to doc, and replaced
+     decisions become stubs there.
+   - New decisions, including the core's, continue from 140.
+   - Why: the log alone is 94 KB, over the size limit, and an agent working
+     on the store needs the store's decisions, not all 139.
+3. **The design review gate.**
+   Recommendation: add it after goals 3 and 4, once there is a tree to
+   check against.
+4. **Order with the fixed-shapes milestone.**
+   Recommendation: fixed-shapes first, then this milestone. Stage 0 lands
+   now, because it moves nothing.
+5. **The fixed-shapes draft already in `docs/design/draft/`.**
+   Recommendation: the chat that offers that milestone takes the draft into
+   its documents. Goal 1 of that milestone deletes the file, and its
+   deferred goal 2 gets an `open.md` entry naming that task.
 6. **The guide's file name.**
    Recommendation: `AGENTS.md` holds the guide, and `CLAUDE.md` points to
-   it, so that any agent tool finds it.
+   it.
+7. **CI for doc-only changes.**
+   Recommendation: keep CI on for every change, with `check-docs` in the
+   same job. Don't adopt the gallery's `docs-fast-lane`.
