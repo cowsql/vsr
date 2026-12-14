@@ -7,7 +7,8 @@ The simulated world runs every node in one thread. In simulation
 `submit_and_wait` never blocks. The harness runs each ready node's
 iteration in turn, then calls `vsr_sim_advance`. That call delivers what is
 due now, or else moves the virtual clock to the earliest pending event or
-node deadline (decisions/sim-errors-and-advance gives what it counts).
+node wake time, a deadline or the end of a `min_wait_ns`
+(decisions/sim-errors-and-advance gives what it counts).
 Network, disks, clocks, entropy and faults are all drawn from one seeded
 generator, which the harness's own random choices share. So every run
 replays from its seed and the harness's sequence of calls. Each node's clock
