@@ -27,10 +27,12 @@
  *
  * Both roles are driven by three routines: `stream_drive` makes every
  * possible step that needs no link close (chunking, sends, the request or
- * END frame, unit release, WRITTEN ops), called from every entry point;
- * `stream_finish`, from poll only, emits the END op, closes the link and
- * frees the stream once nothing of it is outstanding; `stream_lose` ends a
- * stream early (link loss, timeout, protocol error, shutdown). The link
+ * END frame, unit release, WRITTEN ops), called from every entry point
+ * that can unblock one; `stream_finish`, from poll only, emits the END op
+ * once nothing of the stream is outstanding and frees the stream once its
+ * link is gone; `stream_lose` ends a stream early from this side (timeout,
+ * protocol error, refused request frame, shutdown) by closing the link,
+ * with the effects `link_lost` applies to a loss. The link
  * module calls back synchronously (link_lost from vsr_io_links_close, sent
  * from a send completion), so a close is never issued from inside `sent`
  * and `link_gone` is set before the close that triggers `link_lost`.
@@ -743,7 +745,7 @@ static void source_chunk(struct vsr_io *io, struct vsr_io_stream *stream)
             if (write->kind == VSR_IO_WRITE_FILE) {
                 slab = vsr_io_pool_acquire(&io->pool, false);
                 if (slab == STREAM_NONE) {
-                    return; /* Retried at the next poll. */
+                    return; /* Retried at the next drive. */
                 }
             }
             unit = unit_alloc(io, stream, &index);
