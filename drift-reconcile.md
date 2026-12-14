@@ -13,8 +13,10 @@ Status: done. It landed as task 390 (pull request #138) at `dfbe80e`.
   - added `open/engine-file-slots-undercounted` (`Kind: bug`): a store
     that finds no slot when opening its log fences the replica;
   - reworded the history comments in `tests/unit/store.c`.
-- Still left: "engine part 2" comments in `tests/unit/engine.c` and
-  `tests/unit/link.c`, and "Phase 3 helpers" in `tests/unit/link.c`.
+- The last history comments, in `tests/unit/engine.c`, `link.c`,
+  `snapshot.c` and `stream.c`, are offer 6 (`land`). It also fixes a
+  false comment in `link.c`: no stream frame is sent after the good
+  HELLO. Nothing is left once it lands.
 
 ## What it is for
 
