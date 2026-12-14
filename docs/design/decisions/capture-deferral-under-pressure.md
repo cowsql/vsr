@@ -9,7 +9,8 @@ manifest. When the baseline is missing, the module releases at most one
 cached log entry, and only one that is applied, already announced to the
 extensions, stored, and referenced by nothing else. It does so only when
 releasing every such entry would restore the baseline. Otherwise it
-returns to idle and leaves the hint for a later poll.
+starts nothing, or returns to idle from `CAPTURE_PENDING`, and leaves the
+hint for a later poll.
 
 Why: the code's comments give three reasons. A completed snapshot must
 not become a permanent consumer of the resources the next maximal command
