@@ -38,8 +38,9 @@ how the code meets it.
    stream seeded from `options.seed`. That covers fault draws, network
    delays, disk latencies, clock offsets and jitter, the executors'
    `random`, and the harness's `vsr_sim_random` and
-   `vsr_sim_random_below`. A draw of probability 0 or 1000000 ppm, or over
-   an empty range, takes nothing from the stream.
+   `vsr_sim_random_below`. A draw of probability 0 or 1000000 ppm, over a
+   range of one value, or below a bound of 0, takes nothing from the
+   stream.
 2. **Replay.** Given the same seed, options and sequence of harness calls,
    every completion, delivery, fault and clock value repeats exactly. Timed
    work is one event queue ordered by (due time, sequence), where the
@@ -53,9 +54,9 @@ how the code meets it.
 4. **Advance.** `vsr_sim_advance` delivers every event due at the current
    clock, in (due, sequence) order, before the clock moves. It moves the
    clock only to a live event or to the wake time of a node that is not
-   ready. A cancelled or superseded timer, a held segment, a freed
-   connection and the events of a crashed node neither count nor move the
-   clock. With nothing else left, it returns -1
+   ready and is alive. A cancelled or superseded timer, a held segment, a
+   freed connection and the events of a crashed node neither count nor move
+   the clock. With nothing else left, it returns -1
    ([decisions/sim-errors-and-advance](decisions/sim-errors-and-advance.md)).
 5. **Clock.** A node's executor clock is the world clock plus an offset
    that is fixed for the node's incarnation, so it is monotonic while the
@@ -66,8 +67,9 @@ how the code meets it.
    apply only between different nodes. A node's connections to itself are
    immediate and fault-free.
 7. **Durability.** A crash takes a block back at most to its durable copy:
-   the content that the last completed `FSYNC` captured, or that an
-   `O_DSYNC` or `O_SYNC` write wrote. Names, directories, truncation and
+   the content that the last completed `FSYNC` captured, that an `O_DSYNC`
+   or `O_SYNC` write wrote, or that an earlier crash kept. Names,
+   directories, truncation and
    file sizes take effect when their record completes, and every crash
    keeps them. Only data blocks written since their last covering sync are
    at risk.
@@ -108,13 +110,19 @@ how the code meets it.
 
 ### The world and its nodes
 
-`vsr_sim_create` checks the options:
+`vsr_sim_create` refuses a null `options` or `out` with `-EINVAL`, and
+checks the options:
 
 - 1 to 65536 nodes;
 - a block size of 0 (meaning 4096) or a power of two of at least 512;
 - file and region tables of at most 65536 entries;
 - probabilities of at most 1000000 ppm;
-- ranges whose minimum does not exceed their maximum.
+- network delay, disk latency and fsync ranges whose minimum does not
+  exceed their maximum.
+
+The clock faults, `stall_reset_ns`, `connect_timeout_ns` and
+`capacity_bytes` take any value. It seeds the generator, then boots the
+nodes in index order, each drawing its clock offset.
 
 It allocates the world, the node table, the partition matrix and each
 node's root directory, and reports a failure of these as `-ENOMEM`. Every
@@ -126,32 +134,38 @@ slots, buffer regions, buffer rings, an operation table and a completion
 queue. A handle is a small allocation naming the node and the incarnation
 it was made for; every handle lives until `vsr_sim_destroy`.
 `vsr_sim_executor` returns the node's latest handle with the world's
-operations table. For a bad node index it returns NULL ops.
+operations table. For a bad node index it returns NULL ops. For a crashed
+node it returns the stale handle, whose use aborts, until
+`vsr_sim_restart`.
 
 `vsr_sim_set_faults` replaces the fault model. Each later draw reads the
-new model; a delay, latency or stall already scheduled keeps its time.
+new model; a delay, latency or stall already scheduled keeps its time, and
+a node's clock offset changes only at its next restart. It checks
+nothing: a probability over 1000000 ppm acts as 1000000, and a range whose
+minimum exceeds its maximum yields its minimum.
 
 ### Scheduling
 
 `submit_and_wait` refuses a whole batch that holds `user_data`
-`UINT64_MAX`, before anything runs, because the ring reserves that value
-for its wake poll
+`UINT64_MAX` with `-EINVAL`, before anything runs, because the ring
+reserves that value for its wake poll
 ([decisions/executor-conformance-cases](decisions/executor-conformance-cases.md)).
+A null array with a nonzero count is `-EFAULT`. Neither records a wait.
 Otherwise it:
 
 1. applies the batch's `PROVIDE` records;
 2. allocates one operation for each other record, with the next world
-   sequence, and links each record that follows a `LINK` record to its
-   predecessor;
-3. copies what each record points at;
-4. starts every record that is not waiting for a predecessor, in batch
+   sequence, links each record that follows a `LINK` record to its
+   predecessor, emits a submit trace event and copies what the record
+   points at (a `LINK` on the batch's last record links nothing);
+3. starts every record that is not waiting for a predecessor, in batch
    order;
-5. records `want`, `min_wait_ns`, `deadline_ns`, and the node clock as the
+4. records `want`, `min_wait_ns`, `deadline_ns`, and the node clock as the
    start of the wait.
 
-A node is ready when any of these holds:
+A live node is ready when any of these holds (a crashed node never is):
 
-- it never waited;
+- it never waited, which is also the state after a restart;
 - it was woken;
 - at least `want` completions are queued;
 - its deadline has passed on its clock;
@@ -164,7 +178,9 @@ its `min_wait_ns` ends while a completion is queued. The deadline gets no
 jitter.
 
 `vsr_sim_advance` pops and dispatches every event due at the current
-clock, and returns how many of them did something. If none did, it drops
+clock, including those that dispatching schedules at that clock, and
+returns how many of them did something (at most `INT_MAX`). A segment
+event does something when a segment arrives. If none did, it drops
 dead events from the top of the queue. It then takes the earliest of the
 first live event and the wake times of the live nodes that are not ready,
 moves the clock there and returns 0. When there is neither, it returns -1.
@@ -176,8 +192,9 @@ node is therefore run before the clock moves.
 The world clock starts at 0. A node's clock is the world clock plus its
 offset, drawn from `[0, offset_max_ns]` at creation and again at each
 restart. A `TIMEOUT` record's deadline is absolute or relative on the node
-clock. The world converts it to world time and adds a jitter drawn from
-`[0, jitter_max_ns]`. Additions saturate at `UINT64_MAX`, and an event due
+clock. The world converts it to world time, raises a time already past to
+the current clock, and adds a jitter drawn from `[0, jitter_max_ns]`.
+Additions saturate at `UINT64_MAX`, and an event due
 at `UINT64_MAX` is never scheduled.
 
 ### Records
@@ -197,11 +214,15 @@ and a `CONNECT` refused because nothing listens. The others wait:
 - `TIMEOUT` waits for its deadline.
 
 What a record points at, other than data buffers, is copied when it is
-submitted, as the kernel does at prep. That covers vectors (at most 1024),
-paths (at most 4095 bytes), socket addresses, option values, the
-descriptors of `FILES_UPDATE` and the target of `TIMEOUT_UPDATE`. A record
-that carries an unknown flag, `SKIP_SUCCESS` on a multishot or zero-copy
-record, or `LINK` on a multishot record is refused with `-EINVAL`.
+submitted, as the kernel does at prep. That covers vectors (at most 1024,
+else `-EINVAL`), paths (at most 4095 bytes, else `-ENAMETOOLONG`), socket
+addresses (at most a `sockaddr_storage`, else `-EINVAL`), the first 16
+bytes of an option value, the 1 to 65536 descriptors of `FILES_UPDATE` and
+the target of `TIMEOUT_UPDATE`. A null pointer among them is `-EFAULT`.
+Such a failure is kept and ends the record when it starts. A record that
+carries an unknown flag, `SKIP_SUCCESS` on a multishot or zero-copy
+record, or `LINK` on a multishot record is refused with `-EINVAL`. An
+unknown opcode is `-EINVAL`.
 
 Completion follows these rules:
 
@@ -218,17 +239,21 @@ Completion follows these rules:
   `SEND`; the buffer of a plain `RECV`; or the room of the provided buffer
   for a single-shot buffer-select `RECV`. The next record starts when its
   predecessor succeeds. Otherwise it and the rest of its chain complete
-  `-ECANCELED`.
+  `-ECANCELED`. A zero-copy send's successor starts at its result, not
+  its `NOTIF`.
 - `CANCEL` matches waiting records by `user_data` (the cancel record's
-  `offset`), or with `BY_FD` by the object that the descriptor names now.
+  `offset`), or with `BY_FD` by the object that the descriptor names now
+  (`-EBADF` when it names none). A record still waiting for its chain
+  predecessor, or a zero-copy send waiting for its `NOTIF`, is not
+  matched. Another flag is `-EINVAL`.
   It takes them in submission order: all of them with `ALL`, the earliest
   otherwise. A disk record waiting for its latency is never cancelled; if
   the `CANCEL` cancelled nothing because of that, it completes `-EALREADY`.
   Its result is the count with `ALL`, 0 without, and `-ENOENT` when nothing
   matched. A cancelled `CONNECT` puts its socket back to unconnected.
 - `TIMEOUT` completes `-ETIME`. `TIMEOUT_UPDATE` re-arms the earliest
-  waiting timeout with the target `user_data`, whose old event goes stale,
-  and completes 0. When there is no such timeout, it completes `-ENOENT`.
+  waiting timeout with the target `user_data` to its own deadline, with a
+  fresh jitter; the old event goes stale, and it completes 0. When there is no such timeout, it completes `-ENOENT`.
 
 ### Descriptors and registration
 
@@ -236,29 +261,35 @@ Descriptors start at 3, and the lowest free one is taken. `VSR_SIM_ROOT`
 (-100, the value of `AT_FDCWD`) names the node's root directory. A record
 with `DIRECT` installs into a registered slot instead: the slot it names,
 or the lowest free one with `VSR_IO_SLOT_ALLOC`. Without a table, or with
-no free slot, it fails `-ENFILE`; a slot past the table is `-EINVAL`.
+no free slot, it fails `-ENFILE`; a slot past the table is `-EINVAL`. An
+occupied slot it names is replaced, and the slot's old reference dropped.
 
 - `register_files` and `register_buffers` create their table once; a
   second call is `-EBUSY`. A size of 0, over 65536, or over the option's
   limit when that is set, is `-EINVAL`.
 - `update_file` with a descriptor moves that descriptor's reference into
-  the slot, which closes the descriptor; with -1 it empties the slot.
-  `FILES_UPDATE` gives each slot its own reference and leaves the
-  descriptors open. Its result is the count updated before the first
-  failure, or that failure.
+  the slot, which closes the descriptor; with a negative one it empties
+  the slot. A slot past the table, or no table, is `-EINVAL`, and a bad
+  descriptor `-EBADF`. `FILES_UPDATE` gives each slot from `offset` its
+  own reference and leaves the descriptors open; -1 empties a slot. Its
+  result is the count updated before the first failure, or that failure.
+  A range past the table, or a `FIXED_FILE`, `FIXED_BUFFER`,
+  `BUFFER_SELECT` or `DIRECT` flag, is `-EINVAL`.
 - `update_buffer` of a region that a record in flight uses is `-EBUSY`
-  (open/sim-kernel-divergence). A `FIXED_BUFFER` record must lie inside its
-  region, else `-EFAULT`.
+  (open/sim-kernel-divergence). A null region empties the slot; a null
+  base or a size of 0 is `-EINVAL`, as is an index past the table. A
+  `FIXED_BUFFER` record must lie inside its region, else `-EFAULT`.
 - `buffer_ring` takes a power of two up to 32768 entries, only the
   `INCREMENTAL` flag, and ring memory aligned to 4096 bytes that holds 16
   bytes per entry. The world keeps its own copy of the provided buffers and
   never reads that memory. A second ring for one group is `-EEXIST`.
-  Unregistering verifies the buffers the ring still holds and frees the
-  ring. Receives parked on the group stay, and terminate `-ENOBUFS` at
+  Unregistering (0 entries) verifies the buffers the ring still holds and
+  frees the ring; an unknown group is `-ENOENT`. Receives parked on the group stay, and terminate `-ENOBUFS` at
   their next delivery.
-- `provide` appends buffers to the ring. It returns `-ENOENT` for an
-  unknown group, `-ENOSPC` past the ring's entries and `-EINVAL` for an
-  empty buffer. A `PROVIDE` record does the same before the rest of its
+- `provide` appends buffers to the ring, all of them or none. It returns
+  `-ENOENT` for an unknown group, `-EFAULT` for a null array, `-ENOSPC`
+  past the ring's entries and `-EINVAL` for a buffer with a null base or
+  no bytes. A `PROVIDE` record does the same before the rest of its
   batch starts, and completes only when it fails. One that carries a flag,
   or follows a `LINK` record, is `-EINVAL`.
 
