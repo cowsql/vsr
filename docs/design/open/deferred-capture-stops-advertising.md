@@ -7,10 +7,10 @@ On an idle full replica, `vsr_checkpoint_poll` runs the capture trigger
 before `advertisement_poll`. When a hint or `checkpoint_interval` is due
 and the capture baseline is unavailable, the trigger returns the result of
 `maintenance_evict`. When nothing can be evicted, that result is false,
-and the poll ends without reaching the advertisement step. An interval
-trigger stays due until a capture succeeds, so while capacity stays short
-the replica sends no `VSR_MSG_CHECKPOINT`, not even its scheduled
-heartbeat round.
+and the poll ends without reaching the advertisement step. A hint stays
+set and an interval trigger stays due until a capture succeeds, so while
+capacity stays short the replica sends no `VSR_MSG_CHECKPOINT`, not even
+its scheduled heartbeat round.
 
 Witness coverage is reset at each new epoch and starts empty after a
 witness restarts. A witness that needs fresh promises from this member
