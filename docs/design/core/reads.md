@@ -32,17 +32,20 @@ logs a read.
    that is not free.
 2. **Exactly one answer.** A slot leaves service through one `REPLY` (from
    `READ_REJECTED`) or one `READ_READY` (from `READ_FENCED`), never both.
-   STOP is the only exception: it frees every slot without output.
+   Stopping the protocol, at STOP or at a latched failure, is the only
+   exception: it frees every slot without output.
 3. **Established before probing.** A round starts only on a full normal
-   primary whose stable commit has passed the last op it inherited at its
-   NORMAL installation.
+   primary that is ready for protocol work (`vsr_protocol_ready`) and whose
+   stable commit has passed the last op it inherited at its NORMAL
+   installation.
 4. **Fresh rounds.** A round's nonce is drawn when the round starts. Only
    linearizable reads waiting at that moment join it. A read admitted later
    waits for a later round, with a new nonce.
 5. **One round at a time.** At most one round is active. A new one starts
    only after the last one confirmed, emptied, or was invalidated.
-6. **Exact acknowledgments.** An acknowledgment counts only on the primary,
-   while its round is active, when its epoch, view, floor and nonce equal the
+6. **Exact acknowledgments.** An acknowledgment counts only on a primary
+   that is ready for protocol work, while its round is active, when its
+   cluster is the replica's and its epoch, view, floor and nonce equal the
    round's, and only once per member of the current membership. The round
    confirms at `count - faults` acknowledgments, the primary's own included.
 7. **Fence prerequisites.** A fence is emitted only by a full normal member
@@ -56,14 +59,15 @@ logs a read.
    and ends the active round. A fenced slot is never invalidated.
 10. **Deadlines end only unfenced reads.** A deadline rejects a waiting,
     in-round or confirmed read with `TIMEOUT`, only once time is set. It
-    never touches a fenced read.
+    never touches a fenced read or a read already rejected.
 11. **Backups answer only their primary.** A replica acknowledges a probe
     only from the primary of its own epoch and view, while it is ready for
     protocol work, and only when its stable log covers the floor.
 12. **One establishing NOOP.** The module proposes at most one NOOP between
-    two resets, which happen at each NORMAL installation and each change of
-    epoch, view or state it sees, and only while a linearizable read waits
-    on an unestablished primary.
+    two resets, and only while a linearizable read waits on an unestablished
+    primary with no active round. The resets happen at each NORMAL
+    installation and at each poll that sees a changed epoch or view or a
+    state other than NORMAL.
 
 ## How it works
 
@@ -75,11 +79,13 @@ lays it out as:
 
 - `struct vsr_reads`, padded to the alignment;
 - `pending_reads` slots;
-- two byte arrays of `members` entries each, `acknowledged` and `sent`.
+- two byte arrays of `members` entries each, `acknowledged` and `sent`;
+- padding of the total to the alignment.
 
 The alignment is `cache_line_bytes`, or 64 when that is zero, and at least
-`alignof(max_align_t)`, so the slot array starts on a cache line. An
-overflow in that arithmetic is `VSR_ELIMIT`. `vsr_reads_init` zeroes the
+`alignof(max_align_t)`. The extension pads the region's offset to it, so the
+slot array starts on a cache line. An overflow in that arithmetic is
+`VSR_ELIMIT`. `vsr_reads_init` zeroes the
 region, recomputes the same offsets, sets `retry_at` to `VSR_NO_DEADLINE`
 and publishes the state as `extension->reads`.
 
@@ -119,14 +125,16 @@ STOP moves every slot, in any state, to `READ_FREE`.
 ### Admission
 
 `vsr_reads_event` handles a `READ` event. The core has already validated it
-(`src/validate.c`: nonzero cookie, `min_op` below `UINT64_MAX`, zero
-`reserved`, a known consistency). The module scans every slot:
+(`src/validate.c`: a barrier of the right size, nonzero cookie, `min_op`
+below `UINT64_MAX`, zero `reserved`, a known consistency). The module scans
+every slot:
 
 - a slot that is not free with the same cookie makes the event
   `VSR_EINVAL`;
 - with no free slot the event is `VSR_AGAIN`.
 
-Either way the event is not consumed and nothing changes. Otherwise the
+A duplicate is found even when no slot is free. Either way the event is not
+consumed and nothing changes. Otherwise the
 first free slot takes the read as `READ_WAITING`. If the replica is not a
 full normal member, or the read is linearizable and the replica is not the
 primary, the slot becomes `READ_REJECTED` at once. The status is
@@ -148,23 +156,27 @@ probes (the comment in `src/reads.h`; the contract requires it).
 `vsr_reads_normal` therefore records `inherited_end = log_end - 1` at each
 NORMAL installation and clears `established` and `noop_op`.
 
-`start_round` acts only when a linearizable read is `READ_WAITING`. If the
-view is not established it checks `stable_commit > inherited_end`: the
+`start_round` acts only when no round is active, the replica is the primary
+and ready for protocol work, and a linearizable read is `READ_WAITING`. If
+the view is not established it checks `stable_commit > inherited_end`: the
 commit position this replica has made safe has passed the inherited log,
 so an entry of the current view has committed, whether a client command
 or a NOOP. If not, and no NOOP was proposed yet, it proposes one
-through `vsr_protocol_noop` and records its op in `noop_op`. If the
-proposal has no room it is tried again on a later poll. Commit progress
-then drives the next poll, which finds the view established.
+through `vsr_protocol_noop` and records its op in `noop_op`. The proposal
+is declined under the same conditions as a client request's (no room in
+the log cache, a proposed epoch boundary not yet committed); a declined
+NOOP is tried again on a later poll. Commit progress then drives the next
+poll, which finds the view established.
 
 ### Rounds
 
 Once established, `start_round`:
 
-1. draws a fresh nonce (`vsr_protocol_nonce`);
+1. draws a fresh nonce (`vsr_protocol_nonce`); if that fails, no round
+   starts;
 2. sets the floor to the replica's committed position;
 3. records the current epoch and view, sets `active`, and arms `retry_at`
-   one `retry_ns` ahead;
+   one `retry_ns` ahead (`VSR_NO_DEADLINE` before the first `TIME` event);
 4. clears `acknowledged` and `sent`, then marks the primary's own entry in
    both and counts it as the first confirmation;
 5. moves every `READ_WAITING` linearizable slot to `READ_ROUND` and stamps
@@ -176,9 +188,12 @@ once and sends nothing.
 `poll_round` sends the probes, one per poll: a `READ_PROBE` to the first
 member whose `sent` is zero, carrying the floor and the nonce, tagged with
 that member's index. A failed emission leaves `sent` clear and the next
-member is tried. When `retry_at` passes, it copies `acknowledged` into
-`sent`, so the next polls probe again exactly the members that have not
-answered, with the same nonce and floor, and re-arms `retry_at`. A failed
+member is tried. Witnesses are probed like full members. When `retry_at`
+passes, it copies `acknowledged` into `sent`, so the next polls probe again
+exactly the members that have not answered, with the same nonce and floor,
+and re-arms `retry_at`. Before the first `TIME` event no retry happens; a
+round started then has no `retry_at`, and the first poll with time set
+treats its retry as due. A failed
 SEND completion is not acted on: the retry deadline covers it, like a lost
 probe or a lost acknowledgment (decisions/read-probe-retry-deadline). When
 no slot is in `READ_ROUND` any more (all timed out), the round ends without
@@ -192,10 +207,10 @@ A backup receiving a `READ_PROBE` drops it unless:
 - the sender is the backup's primary and not the backup itself;
 - the floor is below `stable_end`, so the backup's stable log covers it.
 
-It then emits a `READ_ACK` echoing the floor and nonce. If that emission
-fails the event returns `VSR_AGAIN`: the probe is not consumed, and the
-host offers it again later. Witnesses acknowledge like full backups: the check needs
-no applied state.
+It then emits a `READ_ACK` to the primary, echoing the floor and nonce. If
+that emission fails the event returns `VSR_AGAIN`: the probe is not
+consumed, and the host offers it again later. Witnesses acknowledge like
+full backups: the check needs no applied state.
 
 On the primary, a `READ_ACK` counts under invariant 6. A duplicate, an
 acknowledgment from a non-member, one with another nonce or floor, and one
@@ -212,10 +227,13 @@ and causal. `emit_fence` emits it under invariant 7: `READ_READY` with
 `application_busy` and moves the slot to `READ_FENCED`.
 
 `application_busy` is the fence the replication and checkpoint modules
-also take for APPLY, CAPTURE and INSTALL, and each of them waits while it
-is set. One flag therefore serializes read fences with each other and with
-application mutation, so `fence.applied` is the exact state the adapter
-captures. While another fence is held, a ready read stays where it is.
+also take for APPLY, CAPTURE and INSTALL. APPLY and CAPTURE wait while it
+is set; the checkpoint module's INSTALL waits for any fence it does not own
+itself; the boot INSTALL runs before the replica first enters NORMAL, so
+before any read fence can exist. One flag therefore serializes read fences
+with each other and with application mutation, so `fence.applied` is the
+exact state the adapter captures. While another fence is held, a ready
+read stays where it is.
 
 `vsr_reads_complete` frees the fenced slot and clears `application_busy`
 whatever the completion's status. A failed `READ_READY` abandons that local
@@ -226,10 +244,11 @@ out of range or not `READ_FENCED` is `VSR_FAILURE_INVARIANT`.
 ### Rejections and deadlines
 
 A rejection is a `REPLY` to the cookie as route, with an all-zero request
-ID, the replica's view and primary, the current membership, and the slot's
-status. The slot is freed as soon as the `REPLY` is emitted: a REPLY
-completion only releases buffers, so there is nothing to wait for. A
-`REPLY` that cannot be emitted is tried again on later polls.
+ID, op zero, an empty result, the replica's view and primary, the current
+membership, and the slot's status. The slot is freed as soon as the
+`REPLY` is emitted: a REPLY completion only releases buffers, so there is
+nothing to wait for. A `REPLY` that cannot be emitted is tried again on
+later polls.
 
 On each slot it visits, the poll first checks the deadline. Once time is
 set, a slot in `READ_WAITING`, `READ_ROUND` or `READ_CONFIRMED` whose
@@ -251,7 +270,8 @@ stays valid across the change, as the contract says.
 - `vsr_reads_poll`, whenever the recorded epoch or view differs from the
   replica's or the replica is not NORMAL: `NEW_EPOCH` if the epoch moved,
   otherwise `NOT_PRIMARY` while NORMAL and `BUSY` while not. It records the
-  epoch and view and clears `established` and `noop_op`.
+  epoch and view and clears `established` and `noop_op`. It does so on
+  every poll while the replica is not NORMAL.
 
 Acknowledgments are never reused across rounds: a new round clears
 `acknowledged`, and an acknowledgment must match the round's nonce.
@@ -261,8 +281,8 @@ Acknowledgments are never reused across rounds: a new round clears
 `vsr_reads_poll` does at most one unit of work and returns whether it did
 any. In order:
 
-1. invalidation, if the epoch, view or state changed, when it rejected
-   something;
+1. invalidation, if the epoch or view changed or the replica is not
+   NORMAL, counting as work when it rejected a read or ended a round;
 2. one slot action, scanning all slots from `cursor` (which advances past
    each slot visited, so no slot starves): a deadline rejection, a
    rejection `REPLY`, or a fence;
@@ -271,7 +291,8 @@ any. In order:
 4. `start_round`: propose the establishing NOOP, or start a round.
 
 `vsr_reads_deadline` reports the earliest of the active round's `retry_at`
-and the deadlines of waiting, in-round and confirmed slots.
+and the deadlines of waiting, in-round and confirmed slots, or
+`VSR_NO_DEADLINE` when there is none.
 
 ### Operation tags
 
@@ -283,16 +304,19 @@ top range of the extension's tags:
 | --- | --- | --- |
 | `READ_SEND` | `SEND` of a probe or acknowledgment | member index for a probe; `VSR_INDEX_NONE` for an acknowledgment |
 | `READ_READY` | `READ_READY` | slot index |
-| `READ_REPLY` | rejection `REPLY` | none |
+| `READ_REPLY` | rejection `REPLY` | 0, unused |
 
-Only `READ_READY` completions change state. `SEND` and `REPLY` completions
-are ignored.
+Only `READ_READY` completions change state. `SEND` and `REPLY` completions,
+and any other kind in the range, are ignored.
 
 ### Stop
 
 `vsr_reads_stop` ends the round and frees every slot, fenced ones included,
-without emitting anything. A `READ_READY` still outstanding completes
-through the core's quiesced path, which no longer calls the module.
+without emitting anything. The core calls it, through `vsr_protocol_stop`
+and `vsr_extension_stop`, when it quiesces the protocol: at STOP and at a
+latched failure. It leaves `application_busy` as it is. A `READ_READY`
+still outstanding completes through the core's quiesced path, which no
+longer calls the module.
 
 ## Edges
 
@@ -313,8 +337,10 @@ through the core's quiesced path, which no longer calls the module.
   - `vsr_protocol_emit` copies each emitted message, nonce, reply and fence
     (`src/owned.c`), so the module emits values from its stack;
   - `vsr_protocol_ready`, `vsr_protocol_noop` and `vsr_protocol_nonce`; a
-    nonce counter near exhaustion fails the replica there;
-  - `log_end`, `stable_end` and `stable_commit`;
+    nonce counter or a log end near exhaustion fails the replica there with
+    `VSR_FAILURE_EXHAUSTED`;
+  - `log_end`, `stable_end` and `stable_commit`, the current membership,
+    this replica's index in it (`self`) and the epoch phase;
   - `application_busy`, the fence shared with APPLY and INSTALL.
 
   `vsr_protocol_normal` is the only place that sets NORMAL, and it calls
@@ -338,7 +364,8 @@ through the core's quiesced path, which no longer calls the module.
 - **Core (`src/core.c`; [core/overview.md](overview.md)).** It takes the event's lease
   before the module runs and releases it afterwards, or discards it when the
   module returns `VSR_AGAIN` or `VSR_EINVAL`. It reports no failure for a
-  failed `READ_READY` or `SEND` completion.
+  failed `READ_READY`, `SEND` or `REPLY` completion. `vsr_after` gives the
+  module its deadlines: none before the first `TIME` event.
 - **I/O layer.** `src/io/codec.c` encodes the probe and acknowledgment
   bodies, and `src/io/loop.c` hands `READ_READY` to the application.
 
@@ -353,7 +380,7 @@ through the core's quiesced path, which no longer calls the module.
   The round itself has no timeout; each read's own deadline ends it.
 - **A failed acknowledgment emission** returns `VSR_AGAIN` for the probe.
 - **No quorum.** The round retries until every member read has timed out,
-  or the view or epoch changes.
+  the view or epoch changes, or the replica leaves NORMAL.
 - **View, epoch or state change.** Pending unfenced reads are rejected
   (invariant 9), and the next round needs a new establishment.
 - **Deadline.** `TIMEOUT` before the fence; nothing after it.
@@ -362,6 +389,10 @@ through the core's quiesced path, which no longer calls the module.
 - **Inconsistent completion** (a `READ_READY` tag naming a slot that is not
   fenced): `VSR_FAILURE_INVARIANT`. An arena that cannot be laid out at init
   also fails with `VSR_FAILURE_INVARIANT`.
+- **Exhaustion.** Drawing a nonce once the counter reaches
+  `UINT64_MAX - 1`, or proposing the NOOP once `log_end` does, fails the replica with
+  `VSR_FAILURE_EXHAUSTED`, as does a retry deadline that would overflow
+  the clock. The failure stops the protocol, which frees every slot.
 - **Output pressure.** An emission made from a poll (probe, fence,
   rejection, NOOP) is tried again on a later poll when the core has no
   room. No state moves until it succeeds.
@@ -406,7 +437,8 @@ through the core's quiesced path, which no longer calls the module.
   `min_op`, a linearizable fence must cover the commitment at admission,
   and it must come from the primary of its epoch and view. The cluster
   host in `tests/lib/memory_cluster.c` also checks that no fence overlaps a
-  mutation and that each cookie is fenced at most once.
+  mutation, that each cookie is fenced at most once, and that
+  `fence.applied` is the application's position.
 
 ## Known limits
 
@@ -418,7 +450,12 @@ through the core's quiesced path, which no longer calls the module.
   delays fences; a confirmed read can time out waiting.
 - `pending_reads` bounds every non-free slot, including rejections waiting
   to be emitted and fences outstanding.
-- STOP frees admitted reads without a reply.
+- STOP, or a latched failure, frees admitted reads without a reply.
+- Before the first `TIME` event no read deadline expires and no probe is
+  sent again, so a lost probe holds its round until time is set.
+- A causal read waits on its own replica until `min_op` is applied there.
+  A read with no deadline on a replica that never applies `min_op` waits
+  until the view, epoch or state changes, or the replica stops.
 - A causal read on a NORMAL member that is not full, or while the replica
   is transferring an epoch, is rejected with `NOT_PRIMARY`, as a
   linearizable read on a backup is.
