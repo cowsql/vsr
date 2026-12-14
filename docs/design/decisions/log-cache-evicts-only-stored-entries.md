@@ -2,8 +2,12 @@
 
 Governs: `src/protocol.c`, `src/core.c`
 
-A cached log entry is released only once the transaction that appended or
-loaded it is stored (`sequence != 0 && sequence <= stored_sequence`). Its
+A cached log entry is evicted or replaced only once the transaction that
+appended or loaded it is stored (`sequence != 0 && sequence <= stored_sequence`).
+Three releases do not ask whether an entry is stored: `vsr_protocol_log_clear`
+dropping a suffix the transition module discards, the checkpoint module
+dropping the prefix below a restored checkpoint, and `vsr_protocol_stop`.
+Its
 placement `(op - 1) % log_cache_entries` is never taken from an unstored
 entry: a proposal, an admitted PREPARE or a log load that needs that slot
 waits. Eviction releases one stored entry per call:
