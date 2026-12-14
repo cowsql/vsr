@@ -35,8 +35,10 @@
  * dialer (vsr-io.h), then frames in both directions. A frame is a header, a
  * body of `length` bytes, and nothing else; length is a multiple of 8.
  * header_crc covers the 16 bytes before it; body_crc covers the body. The
- * decoder rejects a frame (and closes the link) on a bad magic, version,
- * kind, length above the link's frame limit, or either CRC.
+ * header decoder rejects a bad magic, version, kind or header CRC, a
+ * nonzero reserved field, and a length that is not a multiple of 8 or is
+ * above the limit it is given; the caller checks body_crc once the body is
+ * present. The link closes the connection on either failure.
  * ---------------------------------------------------------------------- */
 
 #define VSR_IO_FRAME_MAGIC UINT32_C(0x314D5246) /* "FRM1" */
@@ -64,10 +66,10 @@ struct vsr_io_wire_frame {
  * HELLO, the TRUSTED handshake. The dialer sends the preamble then HELLO;
  * the acceptor answers HELLO; the link is established on both sides once
  * each has the other's HELLO. purpose tells a peer link from a stream. nonce
- * comes from the executor's entropy and is reserved for the KEYED mode; in
- * TRUSTED mode it is echoed and otherwise ignored. handshake must equal the
- * receiver's configured mode and version its wire version, else the link is
- * refused by closing it.
+ * is the sender's own value from the engine's generator, reserved for the
+ * KEYED mode; no side echoes or compares it. handshake must equal the
+ * receiver's configured mode and the frame's version its wire version, else
+ * the link is refused by closing it.
  */
 enum vsr_io_link_purpose { VSR_IO_PURPOSE_PEER = 1, VSR_IO_PURPOSE_STREAM = 2 };
 
@@ -94,7 +96,7 @@ struct vsr_io_wire_message {
 /*
  * Nested objects, in the order the decoder meets them. A BLOB is
  * vsr_io_wire_blob followed by size bytes and padding to 8; it decodes to a
- * vsr_blob with one span into the receiving slab (count 0 when size is 0).
+ * vsr_blob with one span into the decoded bytes (count 0 when size is 0).
  * A MEMBERSHIP is vsr_io_wire_membership followed by count members. An
  * EPOCH is vsr_io_wire_epoch, the current membership and, when
  * VSR_IO_WIRE_EPOCH_PREVIOUS is set, the previous one. A CHECKPOINT is

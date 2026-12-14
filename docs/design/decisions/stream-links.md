@@ -5,7 +5,8 @@ Formerly: 84
 
 - `vsr_io_links_open_stream` dials at once, whatever the node's backoff.
   It is `EINVAL` for an unknown node, a caller-dialed node (no address) or
-  the engine's own node, and `ELIMIT` without a free link entry.
+  the engine's own node, and while the engine is closing; `ELIMIT` without
+  a free link entry.
 - A stream dial's failure backs nothing off.
 - A link bound to a stream (`link->stream`, set at open by the requester
   and at the request frame by the source's stream module) is exempt from

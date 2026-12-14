@@ -5,8 +5,12 @@ Formerly: 13, 39
 
 A source serves a FILE stream write by reading the file range into pool
 slabs, `stream_chunk_bytes` at a time with fixed-buffer reads. It sends each
-slab as a chunk, exactly as it sends a BUFFERS write's chunk. Buffer writes
-go zero-copy from the caller's lease.
+slab as a chunk, exactly as it sends a BUFFERS write's chunk. A BUFFERS
+chunk is sent in place from the caller's lease, with no copy in the engine.
+The link's send flags rule (decisions/send-flag-rule) decides whether a
+send is zero-copy: a FILE chunk's pool slab is, caller memory outside the
+pool is only at or above `zero_copy_bytes`, and neither is once the link's
+zero-copy was refused.
 
 There is no splice and no pipe. The executor has no `PIPE` and no `SPLICE`
 operation, and `file_slots` counts no pipe ends. The slabs of these reads

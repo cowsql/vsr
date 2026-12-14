@@ -10,15 +10,15 @@
  * reader (docs/design/io/codec.md, "The cursor"). A cursor reads a logical byte
  * sequence made of one or more contiguous PIECES, so that a frame body or a
  * store record spread over two slabs decodes through the same code as one
- * that lies in a single slab. Today every frame and every record is delivered
- * in one piece (a straddling frame is copied into a fresh slab first, and a
- * record never crosses a segment or a tail-ring wrap); multi-piece bodies are
- * the deferred change of decisions/frame-fits-one-slab and touch only the
- * callers that build piece arrays.
+ * that lies in a single slab. Every frame and every record is delivered in
+ * one piece (a straddling frame is copied into a fresh slab first, and a
+ * record never crosses a segment or a tail-ring wrap;
+ * decisions/frame-fits-one-slab, open/codec-multi-slab-frames).
  *
  * Every accessor is bounded: it fails and leaves the cursor unchanged when
- * fewer bytes remain than requested. Nothing here allocates or checksums;
- * the caller runs CRC32C over the same pieces.
+ * fewer bytes remain than requested. Nothing here allocates; the one
+ * checksum is vsr_io_cursor_crc, which runs CRC32C across the pieces without
+ * consuming them.
  */
 
 #define VSR_IO_CURSOR_PIECES 4u
