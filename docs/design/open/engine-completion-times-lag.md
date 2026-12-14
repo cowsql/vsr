@@ -18,3 +18,6 @@ before the completion. A redial compares `next_dial_ns` with `io->now`.
 
 Recording the poll's time needs the same rebase for these fields. Another
 way is to mark them during completion and stamp them at the next poll.
+
+The link area's open/link-completion-recorded-times records the same
+problem from the link module's side; one change closes both.
