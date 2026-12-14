@@ -7,8 +7,8 @@ The seam between deterministic code and the kernel is the executor, a
 virtual io_uring. A submission record (`struct vsr_io_sqe`) describes one
 kernel operation, a completion record (`struct vsr_io_cqe`) reports its
 result, and `struct vsr_io_executor_ops` submits a batch, waits, reaps a
-batch, reads the clock, draws entropy and registers files, buffer regions and
-buffer rings. Where a flag is named after an io_uring flag, its semantics are
+batch, reads the clock, draws entropy, registers files, buffer regions and
+buffer rings, provides buffers, and wakes a waiting loop. Where a flag is named after an io_uring flag, its semantics are
 io_uring's. Two executors implement it: `vsr_io_uring_*` over a real ring and
 the simulation of `vsr-sim.h`; library code is byte-identical over both.
 

@@ -14,8 +14,10 @@ plumbing that lets an application run its own operations. It is a generic
 host for the core, not an application.
 
 `VSR_REPLICATED` matters more to it than `VSR_DURABLE`. Where throughput
-and latency conflict, the choice is a tunable with a documented default,
-not a fixed policy.
+and latency conflict, the choice is an option the caller sets, not a fixed
+policy. The engine applies no defaults: only the zero values the header
+names have a meaning of their own (`flush_interval_ns` 0 is 100 ms,
+`wait_min_complete` 0 is 1, `idle_timeout_ns` 0 is never).
 
 This doc holds the layer's architecture: the executor seam in outline,
 the loop, engines and threads, the ownership and memory models, and the
@@ -66,8 +68,9 @@ The core's principles carry over one level down:
    (decisions/engine-entropy).
 5. **Tagged records.** Every record the engine submits carries
    `vsr_io_options.owner` in the top byte of `user_data`. A completion
-   with another tag, a stale generation or a free slot is dropped and
-   counted.
+   with another tag, a slot index beyond the table, a kind or generation
+   that does not match its slot, or a free slot is dropped and counted in
+   the slot table; `vsr_io_stats` has no counter for it.
 6. **Split leases.** A caller lease has `VSR_IO_LEASE_ENGINE` clear; an
    engine lease has it set and never reaches the caller. A RELEASE op goes
    to the owner its bit names.
@@ -184,7 +187,8 @@ ready-made loop built from them (decisions/ready-made-loop). One iteration:
            // STOREs packed into one write (+ one flush if a SYNC is
            // pending), receives and accepts re-armed, descriptors
            // installed (FILES_UPDATE), freed slabs provided (one PROVIDE
-           // record); returns the earliest engine deadline
+           // record); returns the earliest engine deadline, or now
+           // when the records filled the batch
    the caller appends its records; deadline = min(deadline, the caller's)
 
    ── 4. block once ─────────────────────────────────────────────────────
@@ -200,12 +204,18 @@ kernel no longer reads its bytes.
 
 The engine arms no timer record. Every engine deadline (the cores', dial
 backoff, handshake and idle timeouts, flush interval, sync delay, stream
-inactivity and deferred completions) comes back as the `deadline_ns` of
-`vsr_io_prepare`, which the loop passes to `submit_and_wait`.
+inactivity, clients-file step retries and deferred completions) comes back
+as the `deadline_ns` of `vsr_io_prepare`, which the loop passes to
+`submit_and_wait`. When prepare fills the batch, records stay queued and
+the deadline is the engine's current time, so the loop comes straight
+back. Prepare keeps one place for the PROVIDE record and writes it after
+its other records; the executor runs it before every other record of the
+batch, so a receive armed in the same batch sees the slabs.
 
 Poll steps, and prepare only flushes, because the iteration is the
 batching unit. Everything packed, coalesced or armed in one iteration
-reaches the kernel in one submission. `want` and `wait_min_ns` trade
+reaches the kernel in one submission, unless it overfills the batch.
+`want` and `wait_min_ns` trade
 latency for batching on the completion side: a longer wait lets more STOREs
 share one write and more messages share one send. The clock is read once
 per iteration and passed to both the caller and the engine, so simulated
@@ -215,9 +225,13 @@ time reaches the core by the same path as real time.
 
 - `want` is `wait_min_complete`, or 1 when it is zero; `min_wait_ns` is
   `wait_min_ns`.
-- Events the engine refuses with `EINVAL` or `ELIMIT` are dropped and
-  counted; `AGAIN` keeps them for the next round. While events wait, the
-  deadline is `now`, so the wait does not block.
+- The batch is `limits.batch` records. The `prepare` hook is called only
+  when the engine left room, and what it reports beyond the room is cut.
+- An event the engine refuses with any code but `AGAIN` (`EINVAL`,
+  `ELIMIT`) is dropped and counted internally; `vsr_io_stats` has no
+  counter for it. `AGAIN` keeps it and the events after it for the next
+  round. While events wait, the deadline is `now`, so the wait does not
+  block.
 - It returns `VSR_OK` once the engine is closed, no replica is attached and
   nothing is left to submit; `vsr_io_stats.failure` once that is set; or
   the executor's negative errno from `submit_and_wait`.
@@ -279,8 +293,10 @@ until its completion. The engine adds three things.
   buffer region and handed to the kernel through a provided-buffer ring
   with incremental consumption. A slab's holders are counted references:
   message and LOAD leases, in-flight send vectors, stream DATA ops,
-  cold-load reads, the caller (`vsr_io_slab_acquire`), link send slabs,
-  reassembly and snapshot staging (`src/io/pool.h`). The store copies
+  stream chunk reads, cold-load and recovery reads, the caller
+  (`vsr_io_slab_acquire`), link send slabs, reassembly and snapshot
+  staging (`src/io/pool.h`). The pool has at most 32768 slabs, the limit
+  of a provided-buffer ring. The store copies
   records into its own tail ring, so a STORE pins a received slab only
   until its record is packed.
   A slab whose references reach zero, once the kernel has left it, is
@@ -303,6 +319,7 @@ until its completion. The engine adds three things.
  owner = the engine's tag or the caller's; the caller owns the layout below its tag
  engine kinds: listen, connect, recv, send (its NOTIF shares the slot),
    shutdown, write, flush, superblock, load, file, clients, stream, files
+   (a peek kind is reserved and never issued)
  the PROVIDE record holds no slot: it completes only when it fails
 ```
 
@@ -360,6 +377,14 @@ When the pool runs dry the kernel stops delivering, which is the intended
 backpressure toward peers: TCP flow control does the rest. A RECV that
 ends with `-ENOBUFS` is re-armed once the ring holds a buffer again.
 
+A frame that its header check, its CRC or the link's state refuses closes
+the link. A MESSAGE whose `from` is not authorized for the link's node,
+that names no replica of this engine, or that is shorter than its envelope
+is dropped and counted in `vsr_io_stats.frames_rejected`. A MESSAGE whose
+replica has no free decode region stays in its slab and is retried at
+every poll; a peer link that would hold more than `VSR_IO_LINK_HELD` (8)
+runs of undelivered bytes is closed with `-ENOBUFS`.
+
 A frame fits one slab (invariant 7). `slab_bytes` less framing is
 therefore the cluster's largest message and, through the core's
 `message_bytes`, its largest command. The decoder reads through a
@@ -392,13 +417,22 @@ would change no contract (open/codec-multi-slab-frames).
   submitting its own pages, places them in slabs it takes with
   `vsr_io_slab_acquire`, so the primary's hottest send is a fixed-buffer
   one (decisions/send-memory-and-lent-slabs).
-- A full queue completes the oldest message not yet on the wire with
-  RETRY, or the new one when every queued message is on the wire
-  (decisions/send-queue-rules). So does a node that is unlinked, unknown
-  or unauthorized; changing a node's address or revoking its
-  authorization closes its links, and their queued sends complete RETRY.
-  The core coalesces retries under its retry timer, so this is bounded and
-  never silent.
+- A SEND waits in the queue while its node is being dialed or
+  handshaken. A full queue completes the oldest message not yet on the
+  wire with RETRY, or the new one when every queued message is on the wire
+  (decisions/send-queue-rules). A node that is unlinked, unknown or
+  unauthorized completes its SENDs RETRY; changing a node's address or
+  revoking its authorization closes its links, and their queued sends
+  complete RETRY.
+- Messages a carrier has put on its stream complete RETRY when it is lost
+  or demoted, once its kernel no longer reads their bytes, since the next
+  link does not deliver them.
+- A completion the engine decides at once, such as a refused SEND's
+  RETRY or a malformed op's FAILED, reaches the core the replica's
+  `retry_ns` later, through its deferred ring (`complete_now` in
+  `src/io/loop.c`), so a refused destination costs one attempt per
+  `retry_ns` (open/engine-refused-send-retry-delay). The core coalesces
+  retries under its retry timer, so this is bounded and never silent.
 
 ### Memory model
 
@@ -456,6 +490,8 @@ A capacity that can never be met is `VSR_ELIMIT`.
 | Minimum slabs | `2 * links + streams * (stream_window + 1) + 4 * replicas + 5 + caller_slabs`: the reserve, the ring's `links + streams + 4`, the caller's share | `engine.c` |
 | File slots | at least `listeners + links + streams + 2 * replicas` | `engine.c` |
 | Buffer regions | at least `replicas + 1` | `engine.c` |
+| Index ranges | `file_slot_base + file_slots <= 2^31`; `buffer_region_base + buffer_regions <= 2^16` | `engine.c` |
+| Hard bounds | `slabs <= 32768`; `replicas <= 2^23`; `listen_count <= 8`; slots `<= 2^24`; per replica `input_leases + events <= 2^24` and `inflight_writes <= 8` | `pool.c`, `engine.c`, `slots.c`, `replica.c` |
 | Send queue | `link_queue` entries per node | `link.c` |
 | Versions table | `max_entries` | `store.c` |
 | Client table | the next power of two `>= 2 * max_clients` buckets | `store.c` |
@@ -501,7 +537,7 @@ The private headers are layered, lowest first:
 | 2 | `link.h`, `store.h` | `codec.h` |
 | 2 | `stream.h` | `cursor.h` |
 | 3 | `snapshot.h` | `store.h` |
-| 4 | `engine.h` | every header above |
+| 4 | `engine.h` | every header above but `crc32c.h`, which only `.c` files include |
 | - | `uring.h` | `vsr-io.h`, `uapi/io_uring.h` |
 | - | `sim/sim.h` | `vsr-sim.h` |
 
@@ -516,7 +552,8 @@ only I/O files that call the executor (invariant 1). `client.c` uses
 
 Two parts touch the kernel or the heap. `uring.c` calls the
 `io_uring_setup`, `io_uring_enter` and `io_uring_register` syscalls,
-`mmap`, `clock_gettime`, `getrandom` and `eventfd`. The simulation
+`mmap` and `munmap`, `clock_gettime`, `getrandom`, `eventfd` with its
+`read` and `write`, and `close`. The simulation
 allocates with `malloc`. Every other I/O module is a planner over records.
 All of it is one archive, `src/libvsr.a` (decisions/one-library-archive).
 
@@ -541,27 +578,38 @@ All of it is one archive, `src/libvsr.a` (decisions/one-library-archive).
 
 ## Failure handling
 
-- **Return codes.** Internal functions return `VSR_OK`; `VSR_EINVAL` for a
-  malformed input the caller must fix; `VSR_ELIMIT` for a capacity that can
-  never be met; `VSR_AGAIN` for a full queue; `VSR_EBUSY` for close, deinit
-  and detach called too early; or an `enum vsr_io_status` where the result
-  is an op's completion. A negative errno appears in completion records,
+- **Return codes.** The public calls return `VSR_OK`; `VSR_EINVAL` for a
+  malformed input the caller must fix, or a call the engine's state
+  refuses (attach, adopt or a slab acquire on a closing engine);
+  `VSR_ELIMIT` for a capacity that can never be met or a full table;
+  `VSR_AGAIN` for a full queue; `VSR_EBUSY` for close, deinit and detach
+  called too early and for attach with every replica entry taken; or an
+  `enum vsr_io_status` where the result is an op's completion. A negative errno appears in completion records,
   in the executor's return values, in the public calls that pass an
   executor's errno through (`vsr_io_init`, `vsr_io_attach`,
   `vsr_io_deinit`, `vsr_io_run`), and in `vsr_io_stats.failure`,
   `vsr_io_node_status.last_error` and `vsr_io_store_status.error`.
 - **Fatal executor errors** set `vsr_io_stats.failure`, and `vsr_io_run`
-  then returns it: a failed PROVIDE record, a listener with no free file
-  slot, and a listener record that fails other than by a cancel, a
-  descriptor shortage or an aborted connection.
-- **Lost links** close; their queued SENDs complete RETRY and the core
-  retries (see "Send path").
+  then returns it before it submits its batch: a failed PROVIDE record, a
+  listener with no free file slot (`-ENFILE`), and a listener record that
+  fails other than by a cancel, a descriptor shortage or an aborted
+  connection. The engine keeps running after one; a caller-owned loop
+  reads `vsr_io_stats.failure` itself.
+- **Foreign or stale completions** are dropped (invariant 5).
+- **Lost links** close. Their messages already on the wire complete
+  RETRY; the others wait while the node is redialed, and complete RETRY
+  once it is unlinked (see "Send path").
+- **Malformed ops.** A STORE, SYNC, RECLAIM or LOAD the store refuses, or
+  a LOAD without its read, completes FAILED.
 - **Store write errors** fence the replica, or under
   `VSR_IO_WRITE_ERROR_CONTINUE` in replicated mode leave it serving from
-  memory ([store.md](store.md)).
+  memory; under `VSR_DURABLE` the next SYNC then fails and fences it
+  ([store.md](store.md)).
 - **Refused events.** `vsr_io_submit` leaves a refused event unconsumed
-  with its code; the ready-made loop drops `EINVAL` and `ELIMIT` and keeps
-  `AGAIN`.
+  with its code; the ready-made loop drops every code but `AGAIN` and
+  keeps `AGAIN`. An event the core itself refuses with `EINVAL` at a
+  step is dropped and counted: a caller lease goes back through a RELEASE
+  op, a MESSAGE's engine lease is freed.
 
 ## Tests
 
@@ -600,3 +648,5 @@ All of it is one archive, `src/libvsr.a` (decisions/one-library-archive).
   and a public atomic-publish helper (open/engine-atomic-publish-helper).
 - The simulation answers some operations differently from Linux within
   the contract (open/sim-kernel-divergence).
+- `vsr_io_options.cache_line_bytes` is checked but has no effect on the
+  engine's layout (open/engine-cache-line-unused).
