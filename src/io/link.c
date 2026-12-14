@@ -74,8 +74,8 @@ struct links_plan {
 
 /* Held runs per link: a paused stream link keeps what the kernel delivered
  * before its receive's CANCEL took effect, a run per slab it filled, so
- * the pool's slab count bounds it (decision 139); a peer link uses
- * VSR_IO_LINK_HELD of them (decision 76). */
+ * the pool's slab count bounds it (decisions/held-runs); a peer link uses
+ * VSR_IO_LINK_HELD of them (decisions/held-runs). */
 static uint32_t held_per_link(const struct vsr_io_limits *limits)
 {
     return limits->slabs > VSR_IO_LINK_HELD ? limits->slabs : VSR_IO_LINK_HELD;
@@ -318,7 +318,8 @@ static uint64_t backoff_ns(const struct vsr_io *io, uint32_t attempts)
 
 static uint32_t dial_handle(const struct vsr_io *io, uint32_t node_index)
 {
-    /* DIAL handles follow the LINK handles (decisions 60 and 67). */
+    /* DIAL handles follow the LINK handles (decisions/deadline-tie-break and
+     * decisions/engine-kernel-limits). */
     return io->links.links_count + node_index;
 }
 
@@ -458,7 +459,8 @@ int vsr_io_links_node_clear(struct vsr_io *io, uint64_t node)
     entry = &links->nodes[index];
     node_close_links(io, index, -ECONNABORTED);
     node_queue_drop(io, index, true); /* Nothing waits for an unknown node. */
-    /* A cleared node is unknown, so nothing may act as it (decision 73). */
+    /* A cleared node is unknown, so nothing may act as it
+     * (decisions/authorization-and-dial). */
     for (uint32_t i = 0; i < links->authorizations_count; ++i) {
         if (links->authorizations[i].node == node) {
             memset(&links->authorizations[i], 0,
@@ -500,7 +502,7 @@ int vsr_io_links_authorize(struct vsr_io *io, struct vsr_id cluster,
     }
     if (node == VSR_IO_NO_NODE) {
         /* Revoke: idempotent; the node's links close once nothing names
-         * it any more (decision 73). */
+         * it any more (decisions/authorization-and-dial). */
         if (entry == NULL) {
             return VSR_OK;
         }
@@ -665,9 +667,9 @@ static void link_enter_pending(struct vsr_io *io, struct vsr_io_link *link,
     }
 }
 
-/* Carrier election (decision 41): among the established peer links of the
- * node, the one dialed by the lower node identity wins, oldest first; with
- * none in that direction, the oldest of any direction. */
+/* Carrier election (decisions/carrier-link-rule): among the established peer
+ * links of the node, the one dialed by the lower node identity wins, oldest
+ * first; with none in that direction, the oldest of any direction. */
 static void node_elect(struct vsr_io *io, uint32_t node_index)
 {
     struct vsr_io_links *links = &io->links;
@@ -1072,8 +1074,9 @@ static void link_sqe_fd(const struct vsr_io_link *link, struct vsr_io_sqe *sqe)
     }
 }
 
-/* Classifies a send by the flag rule (decision 38) and fills the record; a
- * link whose socket has no zero-copy send sends plain (decision 138). */
+/* Classifies a send by the flag rule (decisions/send-flag-rule) and fills the
+ * record; a link whose socket has no zero-copy send sends plain
+ * (decisions/send-flag-rule). */
 static void link_send_flags(const struct vsr_io *io,
                             const struct vsr_io_link *link,
                             struct vsr_io_send *send,
@@ -1130,7 +1133,7 @@ static uint32_t node_queue_unstarted(struct vsr_io_links *links,
 /* Completes a queued SEND op to its replica: at once, or `later` through
  * the replica's deferred ring (an eviction decided while a SEND is routed:
  * the core sends again on the RETRY, so feeding it within the same poll
- * would evict again, decision 136). */
+ * would evict again, decisions/send-queue-rules). */
 static void queued_complete(struct vsr_io *io,
                             const struct vsr_io_queued_send *queued,
                             int32_t status, bool later)
@@ -1514,18 +1517,18 @@ static void link_send_complete(struct vsr_io *io, struct vsr_io_link *link,
     link->inflight = 0;
     if (result == -EOPNOTSUPP && send->zero_copy &&
         (cqe->flags & VSR_IO_CQE_MORE) != 0) {
-        /* The socket has no zero-copy send (AF_UNIX; decision 138): nothing
-         * went out and the NOTIF follows. As a short send of nothing, the
-         * same bytes go again, plain, as every later send of the link. */
+        /* The socket has no zero-copy send (AF_UNIX; decisions/send-flag-rule):
+         * nothing went out and the NOTIF follows. As a short send of nothing,
+         * the same bytes go again, plain, as every later send of the link. */
         link->plain_sends = true;
         result = 0;
     }
     if (result < 0) {
         /* A rejected zero-copy send completes once, without MORE
-         * (decision 62); an accepted one still gets its NOTIF. The entry
-         * is released like at a NOTIF: the link may be closing already
-         * (a demotion, a caller's close), when nothing else would
-         * complete the retiring messages its sends covered. */
+         * (decisions/zero-copy-completion-count); an accepted one still gets
+         * its NOTIF. The entry is released like at a NOTIF: the link may be
+         * closing already (a demotion, a caller's close), when nothing else
+         * would complete the retiring messages its sends covered. */
         link->vec_count = 0;
         if (send->zero_copy && (cqe->flags & VSR_IO_CQE_MORE) != 0) {
             send->state = SEND_NOTIF;
@@ -1568,10 +1571,11 @@ static void link_arm_handshake(struct vsr_io *io, struct vsr_io_link *link)
                          io->now + io->options.handshake_timeout_ns);
 }
 
-/* Takes the raw descriptor over into an engine file slot (decision 135):
- * the record goes out from the next prepare, and the link issues nothing
- * else until it completes; `establish` establishes the link then (EXTERNAL
- * and adopted links), a TRUSTED link goes on with its HELLOs. */
+/* Takes the raw descriptor over into an engine file slot
+ * (decisions/link-descriptor-takeover): the record goes out from the next
+ * prepare, and the link issues nothing else until it completes; `establish`
+ * establishes the link then (EXTERNAL and adopted links), a TRUSTED link goes
+ * on with its HELLOs. */
 static void link_want_install(struct vsr_io_link *link, bool establish)
 {
     LINKS_ASSERT(link->raw_fd >= 0 && link->fd < 0 && link->installing == 0);
@@ -1694,9 +1698,10 @@ static void link_hello(struct vsr_io *io, struct vsr_io_link *link,
     }
     node_index = vsr_io_links_node_index(&io->links, hello->node);
     if (node_index == LINK_NONE || hello->node == io->options.node) {
-        /* Unknown nodes cannot be authorized for anything (decision 73),
-         * and nothing may claim to be this engine: it never dials itself,
-         * so such a link could only inject its own replicas' frames. */
+        /* Unknown nodes cannot be authorized for anything
+         * (decisions/authorization-and-dial), and nothing may claim to be this
+         * engine: it never dials itself, so such a link could only inject its
+         * own replicas' frames. */
         io->stats.frames_rejected++;
         link_close(io, index, -EPROTO);
         return;
@@ -1782,11 +1787,11 @@ static bool link_envelope(const struct vsr_io_cursor *body,
 }
 
 /*
- * A MESSAGE on an established peer link (decision 67): the sender named
- * by the envelope must be the replica the link's node is authorized for
- * in the envelope's cluster, and the cluster must be one of this engine's
- * replicas; either failure, like a body too short for its envelope, drops
- * the frame and counts it, since the stream itself is intact. False when
+ * A MESSAGE on an established peer link (decisions/engine-kernel-limits): the
+ * sender named by the envelope must be the replica the link's node is
+ * authorized for in the envelope's cluster, and the cluster must be one of this
+ * engine's replicas; either failure, like a body too short for its envelope,
+ * drops the frame and counts it, since the stream itself is intact. False when
  * the replica has no free region: the bytes stay in place for a retry.
  */
 static bool link_message(struct vsr_io *io, struct vsr_io_link *link,
@@ -2112,7 +2117,7 @@ static void link_received(struct vsr_io *io, struct vsr_io_link *link,
     } else {
         /* Every held run is a slab the pool could not replace: a peer
          * link whose MESSAGE waits holds VSR_IO_LINK_HELD at most
-         * (decision 76); a stream link, a run per slab of the pool (139),
+         * (decisions/held-runs); a stream link, a run per slab of the pool,
          * which only interleaved deliveries sharing slabs can exceed. */
         vsr_io_pool_release(&io->pool, slab);
         link_close(io, link_index(io, link), -ENOBUFS);
@@ -2290,7 +2295,7 @@ int vsr_io_links_send(struct vsr_io *io, uint32_t replica, uint64_t op,
             return VSR_IO_RETRY;
         }
         /* Decided while the newer SEND is routed: through the deferred
-         * ring, as a refused one (decision 136). */
+         * ring, as a refused one (decisions/send-queue-rules). */
         node_queue_remove(io, node_index, position, VSR_IO_RETRY, true);
     }
     queued = node_queue_at(links, node_index, node->queue_count);
@@ -3138,7 +3143,8 @@ void vsr_io_links_prepare(struct vsr_io *io, struct vsr_io_sqe *sqes,
 
     *count = 0;
     if (!links->listen_started && !links->closing) {
-        /* Listener setup waits for the first prepare (decision 45). */
+        /* Listener setup waits for the first prepare
+         * (decisions/executor-contract-conformance). */
         links->listen_started = 1;
         for (uint32_t i = 0; i < io->options.listen_count; ++i) {
             links->listener_table[i].state = VSR_IO_LISTENER_SETUP;
@@ -3179,7 +3185,8 @@ static void listener_complete(struct vsr_io *io, uint32_t index,
         return;
     }
     /* The ACCEPT terminated: cancelled at shutdown, failed in setup (fatal,
-     * decision 45), or ended by the ring; the last is re-armed. */
+     * decisions/executor-contract-conformance), or ended by the ring; the last
+     * is re-armed. */
     listener->slot = LINK_NONE;
     if (listener->state == VSR_IO_LISTENER_CLOSING ||
         listener->state == VSR_IO_LISTENER_CANCEL || io->links.closing) {
@@ -3306,7 +3313,8 @@ static void link_recv_complete(struct vsr_io *io, struct vsr_io_link *link,
         link_close(io, index, cqe->result);
     }
     /* A positive result without MORE: the ring ended the multishot at a
-     * full completion queue (decision 68); prepare re-arms it. */
+     * full completion queue (decisions/executor-review-rules); prepare re-arms
+     * it. */
 }
 
 void vsr_io_links_complete(struct vsr_io *io, uint32_t slot,
@@ -3347,7 +3355,7 @@ void vsr_io_links_complete(struct vsr_io *io, uint32_t slot,
     case VSR_IO_SLOT_SEND: {
         /* A zero-copy send refused before the kernel took it completes
          * once without MORE: no NOTIF follows and the slot is freed
-         * outright (decision 62, slots.h). */
+         * outright (decisions/zero-copy-completion-count, slots.h). */
         bool refused = cqe->result < 0 && link->sends[sub].zero_copy && !more &&
                        (cqe->flags & VSR_IO_CQE_NOTIF) == 0;
 

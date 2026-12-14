@@ -9,7 +9,7 @@
 
 /*
  * Deadline set (docs/io-implementation.md, "Deadlines"). The engine arms no
- * TIMEOUT record for itself (docs/io-design.md decision 40): every engine
+ * TIMEOUT record for itself (decisions/deadline-set): every engine
  * deadline is an entry here, the earliest is what vsr_io_prepare reports in
  * *deadline_ns, and the loop's submit_and_wait returns by then. On the next
  * poll the engine asks which entries are due and dispatches them by kind.
@@ -47,7 +47,8 @@ struct vsr_io_deadlines {
     uint32_t capacity;
     uint32_t count;
     uint32_t rebasing; /* 1 while the engine processes completions: arms
-                          are marked for the next rebase (decision 137). */
+                          are marked for the next rebase
+                          (decisions/engine-kernel-for-links). */
     uint32_t marked;   /* Entries marked. */
 };
 
@@ -71,7 +72,7 @@ uint64_t vsr_io_deadlines_earliest(const struct vsr_io_deadlines *set);
  * no clock: a timer armed while one is processed counts from the engine's
  * time of the previous poll, which an idle engine left behind by as long
  * as it slept, so the next poll (the first to bring the clock) moves such
- * timers by the time that passed (decision 137). */
+ * timers by the time that passed (decisions/engine-kernel-for-links). */
 void vsr_io_deadlines_rebase(struct vsr_io_deadlines *set, uint64_t delta);
 /* Pops the earliest entry due at or before now; false when none. Equal
  * deadlines pop in handle order. The entry is disarmed; a periodic owner

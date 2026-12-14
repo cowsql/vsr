@@ -13,7 +13,7 @@
  * that lies in a single slab. Today every frame and every record is delivered
  * in one piece (a straddling frame is copied into a fresh slab first, and a
  * record never crosses a segment or a tail-ring wrap); multi-piece bodies are
- * the deferred change of docs/io-design.md decision 24 and touch only the
+ * the deferred change of decisions/frame-fits-one-slab and touch only the
  * callers that build piece arrays.
  *
  * Every accessor is bounded: it fails and leaves the cursor unchanged when

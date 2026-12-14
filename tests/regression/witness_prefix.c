@@ -21,8 +21,10 @@
  * A proposal is identified by its epoch, view, and op, so the witness can
  * check its own boundary entry against the anchor without the donor: a match
  * proves the retained prefix is the committed one and nothing needs an
- * anchor. The scenario requires the witness to keep op 1, rejoin, answer the
- * recovery, and commit again. */
+ * anchor. A witness holding the very entry the donor's anchor closes with
+ * therefore keeps its prefix instead of restoring the anchor, and the lost
+ * full member recovers through it. The scenario requires the witness to keep
+ * op 1, rejoin, answer the recovery, and commit again. */
 
 enum { NODES = 3, PRIMARY = 0, BACKUP = 1, WITNESS = 2 };
 
