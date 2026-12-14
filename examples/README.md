@@ -17,6 +17,10 @@ make examples/replication examples/failover examples/checkpoint \
 ./examples/replication
 ```
 
+`make` builds all six programs, and `make check` runs them as tests next to the
+[test layers](../tests/README.md), under the default ASan and UBSan; a failed
+`CHECK` fails the run.
+
 Read a program top to bottom: the header comment states the scenario and what
 to look for in the output, and the body follows the same steps. Sample output
 from `replication`:

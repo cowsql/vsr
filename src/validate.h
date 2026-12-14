@@ -41,12 +41,14 @@ int vsr_validate_recovered(struct vsr_validation *validation,
                            const struct vsr_recovered *recovered);
 
 /* completion is the matching outstanding operation for COMPLETE, NULL for all
- * other events. IDs, lease uniqueness, time ordering, and protocol applicability
- * are checked by the runtime. A complete walk checks all reachable typed data,
- * alignment, arena exclusion, reserved fields, shape and configured limits.
- * LOAD revision/client/range mismatch, APPLY cardinality/control-result mismatch,
- * and snapshot identity/boundary mismatch set failure_code and return OK after
- * validating the entire graph. Returned counts/bytes above an issued maximum,
+ * other events. Finding the operation by ID, lease uniqueness, time ordering,
+ * the stop filter, and protocol applicability are checked by the runtime. A
+ * complete walk checks all reachable typed data, alignment, arena exclusion,
+ * reserved fields, shape and configured limits. LOAD revision, client, range
+ * or recovered-state mismatch, APPLY cardinality/control-result mismatch, and
+ * snapshot identity/boundary mismatch set failure_code and return OK after
+ * validating the entire graph; a RECOVERY load whose count is not one latches
+ * without walking its items. Returned counts/bytes above an issued maximum,
  * invalid numeric domains, reserved fields or pointers remain API errors. */
 int vsr_validate_event(struct vsr_validation *validation,
                        const struct vsr_event *event,

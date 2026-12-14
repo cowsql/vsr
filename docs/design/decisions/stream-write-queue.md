@@ -9,7 +9,8 @@ Formerly: 95
 - Queued writes are chunked in order.
 - Every chunk, FILE or BUFFERS, is one unit of the window, so at most
   `stream_window` chunk reads or sends are in flight.
-- A BUFFERS chunk takes at most `stream_chunk_bytes` and 64 spans.
+- A BUFFERS chunk takes at most `stream_chunk_bytes` and 64 non-empty
+  spans (`VSR_IO_STREAM_CHUNK_VECTORS`); empty spans are skipped.
 - A zero-length write is WRITTEN in its turn. A zero-length chunk is
   consumed without a DATA op.
 

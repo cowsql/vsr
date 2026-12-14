@@ -3,10 +3,14 @@
 Governs: `src/checkpoint.c`
 
 A witness retains at most one advertised checkpoint as its candidate remote
-anchor: the smallest one beyond its published `checkpoint_op`. It
-publishes that anchor, which compacts its log, only when the anchor is
-committed, `f + 1` full members cover it, the epoch guard is clear, and no
-transition is busy.
+anchor: one beyond its published `checkpoint_op`, from a full member of
+the current epoch, whose payload fits beside the capture baseline. It
+replaces that anchor only with a smaller one, and drops it when
+`current.epoch` changes. It publishes the anchor, which compacts its log,
+only when the anchor is still beyond `checkpoint_op`, committed, covered
+by `f + 1` full members, the epoch guard is clear, and no transition is
+busy. A held anchor that `checkpoint_op` has reached is never released
+before the epoch changes (open/witness-stale-remote-anchor).
 
 Why:
 

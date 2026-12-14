@@ -16,22 +16,27 @@
  * completes to the core only when both halves are done. INSTALL is forwarded
  * untouched.
  *
- *   CAPTURE  Generates the snapshot id from executor entropy, snapshots the
- *            client table at the task's sequence (before any later STORE),
- *            starts writing clients-<id> (header, records with result bytes
- *            read from the tail ring or cold records through a staging
- *            slab, trailer), and forwards the op with a template whose id
- *            is the generated one. Completion to the core once the file is
- *            written and the caller completed; on either failure the file
- *            is unlinked and the caller's status (or FAILED) reported.
- *   SYNC     fdatasync of clients-<id> then of the directory; forwards; the
- *            core sees OK when both halves are durable.
+ *   CAPTURE  Generates the snapshot id from the engine's generator
+ *            (vsr_io_engine_random, seeded from executor entropy), snapshots
+ *            the client table at the task's sequence (before any later
+ *            STORE), starts writing clients-<id> (header, records with
+ *            result bytes read from the tail ring or cold records through a
+ *            staging slab, trailer), and forwards the op with a template
+ *            whose id is the generated one. Completion to the core once the
+ *            file is written and the caller completed; on either failure
+ *            the file is unlinked and the caller's status reported, else
+ *            the library's (FAILED or CORRUPT).
+ *   SYNC     fdatasync of clients-<id>, then fsync of the directory;
+ *            forwards; the core sees OK when both halves are durable.
  *   FETCH    Opens a library stream to task.peer's node for the file
  *            (vsr_io_wire_library_request CLIENTS), receives it into
  *            clients-<id>.tmp, verifies every record CRC, count and trailer
  *            as chunks arrive, renames it to clients-<id> and only then
- *            forwards FETCH to the caller. A lost stream completes the core
- *            op with RETRY without involving the caller.
+ *            forwards FETCH to the caller. A failed library half completes
+ *            the core op without involving the caller: RETRY for a lost
+ *            stream, FAILED for bytes that fail verification, else the
+ *            source's END status. A FETCH of an id already held transfers
+ *            nothing and is forwarded at once.
  *   DROP     Forwards; on the caller's completion unlinks clients-<id>
  *            (not while a served stream still reads it) and completes.
  *
@@ -46,7 +51,9 @@
  * the core's local holds (core.limits.transfers + 4 entries); an entry is
  * created by CAPTURE, by FETCH, by a base load (a recovered anchor, which
  * the core holds after RECOVERY, or a RESTORE's file) or for the duration
- * of a DROP of an id it did not hold, and freed by DROP.
+ * of a DROP of an id it did not hold; it is freed by a DROP's unlink, by a
+ * failed CAPTURE or FETCH once its file is gone, and by a failed base load
+ * of an entry with no file on disk.
  *
  * File slots (vsr_io_limits.file_slots): per replica the module keeps open
  * the directory (fsync at SYNC), the current base file (store.base_slot,
@@ -98,8 +105,8 @@ struct vsr_io_snapshot {
     uint32_t state;        /* enum vsr_io_snapshot_state */
     uint32_t readers;      /* Served streams reading the file. */
     uint64_t sequence;     /* Local sequence at which the file is authoritative:
-                          the capture task's, or the RESTORE that adopted a
-                          fetched one; 0 until known. */
+                          the capture task's, or that of the first base load
+                          that adopted the file; 0 until known. */
     uint64_t bytes;        /* File size once complete (served as one write). */
     uint64_t op;           /* Core op in progress on it, or 0. */
     uint64_t forwarded;    /* Op id forwarded to the caller (the core's own
@@ -109,7 +116,8 @@ struct vsr_io_snapshot {
     int32_t caller_status; /* Caller's half; -1 while outstanding. */
     int32_t library_status; /* Library's half; -1 while outstanding. */
     int32_t file_slot;      /* Engine file slot the entry keeps open (the
-                               latest capture, the base), or -1. */
+                               latest capture, the base, the pending base,
+                               or one not released yet), or -1. */
     uint32_t job;           /* enum vsr_io_snapshot_job */
     uint32_t step;          /* Private step of the job. */
     uint32_t fileop;        /* File operation in flight, or NONE. */
@@ -117,7 +125,8 @@ struct vsr_io_snapshot {
     uint32_t unlink_due;    /* DROP done at the caller; unlink once no
                                reader remains. */
     uint32_t on_disk;       /* clients-<id> exists (created, renamed or
-                               found by a load); 0 once unlinked. */
+                               found by a load), or while FETCHING its .tmp
+                               does; 0 once unlinked. */
     uint32_t sync_failed;   /* SYNC: the fdatasync failed; reported once
                                the transient slot is closed. */
     uint32_t dir_retried;   /* SYNC: the directory's open was retried for
@@ -187,7 +196,8 @@ struct vsr_io_clients_reader {
     uint64_t sequence; /* Base sequence to install at the end. */
     int32_t status;    /* Parse failure status, or OK. */
     uint32_t stream;   /* Library stream index for FETCH, or NONE. */
-    uint32_t reads;    /* Reads in flight (0 or 1). */
+    uint32_t reads;    /* Base load: reads in flight (0 or 1). FETCH: 1
+                          until the .tmp's open succeeded. */
     uint64_t stat[32]; /* struct statx scratch. */
 };
 
@@ -213,7 +223,8 @@ struct vsr_io_snapshot_serve {
 struct vsr_io_snapshots {
     struct vsr_io_snapshot *entries; /* [transfers + 4] */
     uint32_t count;
-    uint32_t capture; /* Registry index of the CAPTURE in progress or NONE. */
+    uint32_t capture; /* Registry index of the CAPTURE op in progress (until
+                         it completes to the core) or NONE. */
     struct vsr_io_clients_writer writer;
     struct vsr_io_clients_reader reader;
     struct vsr_io_snapshot_fileop *fileops; /* [VSR_IO_SNAPSHOT_FILEOPS] */
@@ -261,9 +272,13 @@ void vsr_io_snapshots_init(struct vsr_io_snapshots *snapshots, void *memory,
 
 /* Core ops intercepted by the engine, in emission order. Returns OK when
  * taken, or a status to complete the core op with at once (RETRY when a
- * registry entry, a slab, a file slot, an engine lease or a stream cannot
- * be obtained now, or another CAPTURE or FETCH still uses the writer or
- * reader; FAILED for a task that contradicts the registry). A taken op is
+ * registry entry, a slab, a file slot, an engine lease, a peer's node or a
+ * stream cannot be obtained now, while another CAPTURE is outstanding or
+ * another FETCH or base load uses the reader, while another op or job is
+ * on the entry, or once the module is closed; FAILED for a task with no
+ * checkpoint, a zero id, a table past the task's sequence, a template
+ * that does not fit, or a task that contradicts the registry; EINVAL for
+ * a malformed call). A taken op is
  * forwarded to the caller from the module's poll (with the same op id) and
  * completed to the core through vsr_io_engine_complete_core when both
  * halves are done. An OK CAPTURE or FETCH completion carries the caller's
@@ -312,8 +327,9 @@ void vsr_io_snapshots_stream_end(struct vsr_io *io, uint32_t replica,
 
 /* Base file loads for the store: starts reading clients-<id>; each record
  * goes to vsr_io_store_base_record and the end to base_end/base_resume.
- * RETRY when the reader is busy or no slab is free (poll retries by
- * itself); the engine need not call it. */
+ * RETRY when the module is closed, the reader or the entry is busy, or no
+ * slab, file slot or registry entry is free (poll retries by itself);
+ * EINVAL for a zero id. The engine need not call it. */
 int vsr_io_snapshots_load_base(struct vsr_io *io, uint32_t replica,
                                struct vsr_id id, uint64_t sequence);
 
@@ -323,9 +339,11 @@ void vsr_io_snapshots_prepare(struct vsr_io *io, uint32_t replica,
                               uint32_t *count);
 void vsr_io_snapshots_complete(struct vsr_io *io, uint32_t replica,
                                uint32_t slot, const struct vsr_io_cqe *cqe);
-/* Detach: EBUSY while a file operation is in flight or a served stream
- * reads a file; otherwise closes every file slot the module holds
- * (update_file -1 and the engine slot freed) and clears store.base_slot. */
+/* Detach: EBUSY while a file operation is in flight, a served stream
+ * reads a file, or the writer or reader is busy; otherwise closes every
+ * file slot the module holds (update_file -1 and the engine slot freed),
+ * releases the leases of ops still on the registry and clears
+ * store.base_slot. OK when already closed. */
 int vsr_io_snapshots_close(struct vsr_io *io, uint32_t replica);
 
 #endif /* VSR_IO_SNAPSHOT_H */

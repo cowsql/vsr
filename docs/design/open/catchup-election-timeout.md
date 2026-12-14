@@ -3,10 +3,12 @@
 Kind: question
 Affects: `src/transition.c`
 
-`begin_discovery` (catch-up) and `enter_view` arm the round's election
-timer at `view_timeout_ns`. `vsr_transition_poll` calls `next_view` when
-that timer expires while the round is a catch-up, or while a primary or
-backup target is active. Nothing renews the timer as the transfer
+`begin_discovery` and `enter_view` arm the round's election timer at
+`view_timeout_ns`. `vsr_transition_poll` calls `next_view` when that
+timer expires while the round is a catch-up, or while a primary or backup
+target is active; `view_poll` does so in a view round before it selects. A
+warm-up's timer, armed by the same `begin_discovery`, is never acted on
+(open/transfer-deadline-spin). Nothing renews the timer as the transfer
 progresses: neither a chunk taken (`take_chunk`), nor an append, nor the
 replay phase.
 

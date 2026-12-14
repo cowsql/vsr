@@ -5,8 +5,9 @@ Governs: `src/checkpoint.c`, `src/transition.c`
 When a witness adopts a donor's checkpoint as its remote anchor, the
 RESTORE that replaces its prefix is stored at once. It does not wait for
 `f + 1` full members to advertise coverage of the anchor. Retention
-promises still gate every TRIM and the publication of an advertised remote
-anchor, and a remote anchor never counts as a fresh promise.
+promises still gate every TRIM a witness stores and the publication of
+an advertised remote anchor, and a remote anchor never counts as a fresh
+promise.
 
 Why: a witness restores a donor's anchor only when it cannot vouch for the
 prefix itself. Recovery rebuilds a failed member, and a transfer restores
