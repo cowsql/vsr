@@ -14,9 +14,10 @@ The I/O layer's tests mirror the core's layers:
 - the executor conformance suite over both executors
   (decisions/executor-contract-conformance);
 - for real I/O, a seeded fault-injecting wrapper executor,
-  `tests/lib/faulty_executor`, which forwards records to any executor and
-  rewrites results, delays completions and cancels receives, but never
-  alters bytes, so it is safe over real files and sockets.
+  `tests/lib/faulty_executor`, which forwards records to any executor,
+  rewrites results, shortens plain stream records at submission, delays
+  completions and cancels receives, but never alters bytes, so it is safe
+  over real files and sockets.
 
 The in-memory host in `tests/lib` and the seeded scheduler in `tests/fuzzy`
 remain the core-level layer. No seeded scheduler drives engines the way the
