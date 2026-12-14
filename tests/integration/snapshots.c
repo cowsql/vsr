@@ -13,14 +13,21 @@
 #include <string.h>
 
 /*
- * Snapshots end to end over the simulation (docs/io-implementation.md
- * section 9, row `snapshots`): the joint ops with engines on both sides of
- * a fetch. Each application puts its digest in the manifest at CAPTURE and
- * serves the image over a caller stream (fetch_by_stream), while the
- * engine's snapshot module writes, syncs, serves, fetches, verifies,
- * renames, loads and drops the clients files over library streams; the
- * harness checks every APPLY, INSTALL and reply against the cluster's
- * history (tests/lib/io_world), with the purity guard armed.
+ * Snapshots end to end over the simulation: the joint ops with engines on
+ * both sides of a fetch. Each application puts its digest in the manifest
+ * at CAPTURE and serves the image over a caller stream (fetch_by_stream),
+ * while the engine's snapshot module writes, syncs, serves, fetches,
+ * verifies, renames, loads and drops the clients files over library
+ * streams; the harness checks every APPLY, INSTALL and reply against the
+ * cluster's history (tests/lib/io_world), with the purity guard armed.
+ *
+ * The scenarios: a JOIN learner fetching a member's clients file (byte for
+ * byte) and the application's image over a caller stream beside it,
+ * RESTORE and INSTALL, and recovery of the anchor's file after a crash
+ * (decisions/base-file-at-recovery); durable files and drops over repeated
+ * checkpoints; a corrupt source's FETCH completing FAILED, never fencing
+ * the learner; a SYNC failed in the module's prepare waking the loop at
+ * once (decisions/snapshot-fetch).
  *
  * IOW_TEST=name runs one test; IOW_SEED=n shifts every test's seed;
  * IOW_TRACE=1 prints the simulation's trace.
@@ -196,7 +203,7 @@ static void fetch_by_stream(struct iow_group *g)
  * the file as the learner's client base and INSTALL takes the digest.
  * The fetched file is byte for byte the member's, the learner's store
  * knows every client, and after a crash the learner recovers the anchor's
- * clients file with its log (decision 90). */
+ * clients file with its log (decisions/base-file-at-recovery). */
 static void test_fetch_restore(void)
 {
     struct iow_group g;
@@ -313,7 +320,7 @@ static void test_sync_drop(void)
 }
 
 /* -------------------------------------------------------------------------
- * A corrupt source (decision 123)
+ * A corrupt source (decisions/snapshot-fetch)
  * ---------------------------------------------------------------------- */
 
 static void corrupt_files(const struct iow_app *app)
@@ -384,7 +391,7 @@ static void test_corrupt_source(void)
 }
 
 /* -------------------------------------------------------------------------
- * An outcome decided in the module's prepare (decision 122)
+ * An outcome decided in the module's prepare (decisions/snapshot-fetch)
  * ---------------------------------------------------------------------- */
 
 struct dir_match {
@@ -410,13 +417,14 @@ static bool app_failed(void *ctx)
 }
 
 /* A durable replica whose directory cannot be opened (twice: at attach and
- * the one retry a SNAPSHOT_SYNC earns, decision 119) checkpoints: the
- * clients file's fsync succeeds, the directory's cannot happen, and the
- * module decides the SYNC FAILED in its prepare, after the core's poll
- * and the links' prepare ran. It arms the replica's CAPTURE deadline at
- * the engine's time (122) so the loop comes straight back and the core
- * hears the failure (every non-OK SNAPSHOT_SYNC fences) within the same
- * instant, not at its next heartbeat, a second away here. */
+ * the one retry a SNAPSHOT_SYNC earns, decisions/snapshot-sync-and-drop)
+ * checkpoints: the clients file's fsync succeeds, the directory's cannot
+ * happen, and the module decides the SYNC FAILED in its prepare, after the
+ * core's poll and the links' prepare ran. It arms the replica's CAPTURE
+ * deadline at the engine's time (decisions/snapshot-fetch) so the loop comes
+ * straight back and the core hears the failure (every non-OK SNAPSHOT_SYNC
+ * fences) within the same instant, not at its next heartbeat, a second away
+ * here. */
 static void test_prepare_wake(void)
 {
     struct iow_node *n;
