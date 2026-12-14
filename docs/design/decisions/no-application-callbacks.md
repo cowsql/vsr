@@ -8,8 +8,8 @@ events. `struct vsr_io_op` is a `struct vsr_op` plus its replica and a kind,
 and `struct vsr_io_event` is a `struct vsr_event` plus the same. The engine
 forwards to the application the core ops it does not execute (APPLY,
 READ_READY, every SNAPSHOT_* op, REPLY with the caller's route, RELEASE of
-caller leases) and its own rails (`HANDSHAKE`, `STREAM_*`, `STATUS`); the
-application answers with events. The engine is a filter over the core's
+caller leases) and its own rails (`HANDSHAKE`, `STREAM_*`, `STATUS`,
+`LINK_WANTED`); the application answers with events. The engine is a filter over the core's
 contract, not a second contract.
 
 The only callbacks in `vsr-io.h` are the three optional hooks of
