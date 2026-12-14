@@ -39,8 +39,8 @@
  * the simulation.
  *
  * The ring is driven through the raw io_uring_setup, io_uring_enter and
- * io_uring_register syscalls (decision 52): no liburing, the UAPI header
- * above is the whole interface. It is created with SINGLE_ISSUER |
+ * io_uring_register syscalls (decisions/io-uring-baseline): no liburing, the
+ * UAPI header above is the whole interface. It is created with SINGLE_ISSUER |
  * DEFER_TASKRUN | COOP_TASKRUN | TASKRUN_FLAG | SUBMIT_ALL | NO_SQARRAY |
  * CQSIZE and the options' SQ/CQ sizes; SQPOLL replaces the three task-work
  * flags, which the kernel refuses to combine with it. The rings and the
@@ -54,9 +54,9 @@
  * registered after setup instead, and every enter and register call takes
  * the registered-ring path. Init then probes the opcode table
  * (IORING_REGISTER_PROBE) and the feature bits once and refuses an older
- * kernel with -ENOSYS (decision 53), also when setup itself refused a flag
- * the kernel does not know with -EINVAL (a plain ring's feature bits tell
- * that from bad options); nothing is probed after that. The
+ * kernel with -ENOSYS (decisions/io-uring-baseline), also when setup itself
+ * refused a flag the kernel does not know with -EINVAL (a plain ring's feature
+ * bits tell that from bad options); nothing is probed after that. The
  * sparse file and buffer tables are registered by register_files() and
  * register_buffers() (once each, as the contract states), at most
  * options.file_slots and options.buffer_regions entries; buffer rings are
@@ -103,11 +103,11 @@
  * Zero-copy sends: a plain one is SEND_ZC, with IORING_RECVSEND_FIXED_BUF
  * for FIXED_BUFFER and IORING_SEND_VECTORIZED for VECTORED; the vectored
  * fixed-buffer one is SENDMSG_ZC with IORING_RECVSEND_FIXED_BUF and a
- * struct msghdr whose msg_iov is the record's vector array (decision 53:
- * the kernel accepts that combination on SEND_ZC only from 7.x, on
- * SENDMSG_ZC since 6.15). The msghdr is read when the kernel consumes the
- * SQE, so it lives in a table indexed like the SQ ring, exactly as the
- * timespec of TIMEOUT and TIMEOUT_UPDATE does.
+ * struct msghdr whose msg_iov is the record's vector array
+ * (decisions/io-uring-baseline: the kernel accepts that combination on SEND_ZC
+ * only from 7.x, on SENDMSG_ZC since 6.15). The msghdr is read when the kernel
+ * consumes the SQE, so it lives in a table indexed like the SQ ring, exactly as
+ * the timespec of TIMEOUT and TIMEOUT_UPDATE does.
  *
  * Kernel details the contract needs and the SQE fields do not give: a
  * DIRECT record naming its slot completes with 0 in the kernel, so the
@@ -117,12 +117,12 @@
  * the chain as the contract's LINK rule says; a BUFFER_SELECT receive
  * carries IORING_RECVSEND_POLL_FIRST, so the kernel selects its buffer at
  * a delivery and an empty ring is -ENOBUFS then, never at arming
- * (decision 65); GETSOCKOPT at a level other than SOL_SOCKET is refused
- * at translation with -EOPNOTSUPP, the only level the kernel's socket
- * command serves and the contract's rule for both executors (decision
- * 65). A zero-copy record the translation rejects completes exactly once
- * with the error and MORE clear, since the failure NOP has no
- * notification (decision 62).
+ * (decisions/executor-conformance-cases); GETSOCKOPT at a level other than
+ * SOL_SOCKET is refused at translation with -EOPNOTSUPP, the only level the
+ * kernel's socket command serves and the contract's rule for both executors
+ * (decisions/executor-conformance-cases). A zero-copy record the translation
+ * rejects completes exactly once with the error and MORE clear, since the
+ * failure NOP has no notification (decisions/zero-copy-completion-count).
  *
  * Contract values the executor decides itself, before any kernel call: a
  * record carrying the reserved user_data (below) makes submit_and_wait
@@ -133,7 +133,7 @@
  * table is registered, -EINVAL. update_buffer of a region a pending
  * record uses is a caller error the ring cannot detect: it returns 0 and
  * the kernel keeps the old registration alive until those records
- * complete (decision 65).
+ * complete (decisions/executor-conformance-cases).
  */
 
 /* One io_uring instance as the kernel shares it. The pointers address the

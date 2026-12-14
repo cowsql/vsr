@@ -93,7 +93,7 @@ int vsr_io_codec_load_region(const struct vsr_limits *limits, size_t *bytes);
 int vsr_io_codec_frame_limit(const struct vsr_limits *limits, uint64_t *bytes);
 /*
  * Largest encoded store record any transaction within the limits produces
- * (docs/io-design.md decision 36): header, VSR_MAX_STORE_CHANGES
+ * (decisions/tail-ring): header, VSR_MAX_STORE_CHANGES
  * descriptors, an APPEND of batch_entries entries whose bodies total
  * message_bytes, a CLIENTS of batch_entries records of result_bytes, a
  * HARD_STATE with two memberships of `members`, a PUBLISH and a RESTORE
@@ -220,8 +220,8 @@ int vsr_io_codec_record_bytes(const struct vsr_store *transaction,
 /* Copies the record into out, which holds at least record_bytes; every
  * payload span is copied. generation and run stamp the header as the store
  * requires; flushed is the durable sequence acknowledged to the core when
- * the record is packed (decision 50). Returns OK or EINVAL for a malformed
- * graph. */
+ * the record is packed (decisions/durable-floor). Returns OK or EINVAL for a
+ * malformed graph. */
 int vsr_io_codec_put_record(const struct vsr_store *transaction,
                             uint64_t generation, uint32_t run, uint64_t flushed,
                             unsigned char *out, size_t capacity,

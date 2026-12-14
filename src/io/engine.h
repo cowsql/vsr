@@ -32,9 +32,9 @@
  * Leases: an engine lease id is VSR_IO_LEASE_ENGINE | replica << 40 |
  * region << 16 | generation, so RELEASE routes by replica and region
  * without a lookup; a RELEASE of a stale generation, or of a lease not
- * LEASED, is counted in releases_rejected and ignored (decision 131). Every
- * lease holds one decode region and either one slab
- * reference (MESSAGE, cold LOAD) or one ring pin (hot LOAD).
+ * LEASED, is counted in releases_rejected and ignored
+ * (decisions/routing-details). Every lease holds one decode region and either
+ * one slab reference (MESSAGE, cold LOAD) or one ring pin (hot LOAD).
  */
 
 #define VSR_IO_LEASE_REPLICA_SHIFT 40
@@ -45,7 +45,7 @@
 
 /* The slot table is engine-wide and sized before any replica attaches, so
  * it reserves this many record writes per replica; vsr_io_attach refuses a
- * store configured with more (decision 67). */
+ * store configured with more (decisions/engine-kernel-limits). */
 #define VSR_IO_ENGINE_INFLIGHT_WRITES_MAX 8u
 /* The longest LINK chain the engine prepares (listener setup: SOCKET,
  * BIND, LISTEN, ACCEPT; a chain never spans batches) plus the PROVIDE
@@ -93,7 +93,8 @@ struct vsr_io_queued_event {
 
 /* A completion the routing decided at once (a SEND the link module
  * refused, a snapshot op's status, a malformed op), fed to the core once
- * `due` passed: the replica's retry_ns after the routing (decision 129). */
+ * `due` passed: the replica's retry_ns after the routing
+ * (decisions/step-loop). */
 struct vsr_io_deferred {
     uint64_t due;
     uint64_t op;
@@ -208,7 +209,8 @@ struct vsr_io {
     uint32_t reserved;
     struct vsr_io_stats stats;
     struct vsr_io_uring *uring; /* Non-NULL when the executor is ours. */
-    uint64_t random_state[4];   /* xoshiro256**, seeded at init (134). */
+    uint64_t random_state[4];   /* xoshiro256**, seeded at init
+                                   (decisions/engine-entropy). */
     uint32_t *clears;           /* [limits.file_slots] engine file slots whose
                                FILES_UPDATE (-1) is still to be issued. */
     uint32_t clears_count;
@@ -251,8 +253,9 @@ void vsr_io_engine_complete_core(struct vsr_io_replica *replica,
  * module refuses, or one it evicts from a full node queue for a newer
  * SEND, a snapshot op's status, a malformed op's FAILED), with no data and
  * no lease: queued in the replica's deferred ring and fed retry_ns later
- * (decisions 129 and 136), since the core answers a failed SEND by sending
- * again and a completion fed within the same poll loops. */
+ * (decisions/step-loop and decisions/send-queue-rules), since the core answers
+ * a failed SEND by sending again and a completion fed within the same poll
+ * loops. */
 void vsr_io_engine_complete_later(struct vsr_io_replica *replica, uint64_t op,
                                   int32_t status);
 /* Engine leases. */
@@ -276,7 +279,7 @@ struct vsr_io_replica *vsr_io_engine_replica(struct vsr_io *io,
  * CLOSE with FIXED_FILE or a FILES_UPDATE); clear returns one that may
  * still hold a file: the engine empties it with a FILES_UPDATE of -1 from
  * its next prepare and frees the index at that record's completion, so a
- * new file never lands in it before (decision 135). */
+ * new file never lands in it before (decisions/link-descriptor-takeover). */
 uint32_t vsr_io_engine_slot_alloc(struct vsr_io *io);
 void vsr_io_engine_slot_free(struct vsr_io *io, uint32_t slot);
 void vsr_io_engine_slot_clear(struct vsr_io *io, uint32_t slot);
@@ -293,30 +296,31 @@ void vsr_io_engine_files_complete(struct vsr_io *io, uint32_t slot,
 /* user_data of the PROVIDE record (kind PROVIDE, no slot). */
 uint64_t vsr_io_engine_provide_user_data(const struct vsr_io *io);
 /* Bytes from the engine's generator, seeded from the executor's entropy
- * at vsr_io_init and never calling the executor after (decision 134):
- * unique, not secret. */
+ * at vsr_io_init and never calling the executor after
+ * (decisions/engine-entropy): unique, not secret. */
 void vsr_io_engine_random(struct vsr_io *io, void *bytes, size_t size);
 
 /* Brings the engine's clock to now_ns (never back) at a poll or prepare,
  * first moving the timers armed while completions were processed by the
- * time that passed since the last poll (decision 137). */
+ * time that passed since the last poll (decisions/engine-kernel-for-links). */
 void vsr_io_engine_advance(struct vsr_io *io, uint64_t now_ns);
 
-/* The pool's reserve for the limits (decision 127): one send slab per
+/* The pool's reserve for the limits (decisions/pool-shares): one send slab per
  * link, the chunk reads of every stream window, per replica a cold-load
  * or recovery read slab and the snapshot module's writer, writer-cold and
  * reader slabs, and one reassembly slab. */
 uint32_t vsr_io_engine_reserve(const struct vsr_io_limits *limits);
 /* Closing completes once every slot is free, every link FREE and no
- * stream active (decisions 49, 96, 101); run after every completion batch,
- * poll and prepare. */
+ * stream active (decisions/detach-and-close, decisions/stream-close-order and
+ * decisions/stream-early-ends); run after every completion batch, poll and
+ * prepare. */
 void vsr_io_engine_check_closed(struct vsr_io *io);
 
 /* The routing of one core update (docs/io-implementation.md 7.3), exposed
  * for the unit tests: every LOAD, then every STORE, then SYNC and RECLAIM,
- * then the other ops in emission order (decision 51). The forwarded ring
- * must have room for every forwarded op (vsr_io_poll bounds the update's
- * capacity by it). */
+ * then the other ops in emission order (decisions/one-client-record-version).
+ * The forwarded ring must have room for every forwarded op (vsr_io_poll bounds
+ * the update's capacity by it). */
 void vsr_io_engine_route(struct vsr_io_replica *replica,
                          const struct vsr_op *ops, uint32_t count);
 

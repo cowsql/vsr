@@ -698,7 +698,7 @@ static void test_minimum(void)
  * RETRY; the epochs extension restarts its broadcast at any failed SEND,
  * so an eviction completed within the same poll fed the RETRY back at
  * once and the poll never ended. Evicted SENDs wait retry_ns like refused
- * ones (decision 129): the members poll finitely, and once the fourth
+ * ones (decisions/step-loop): the members poll finitely, and once the fourth
  * node runs (JOIN) it completes the transition and the group of four
  * commits. */
 static void test_queue_full(void)
@@ -753,7 +753,7 @@ static void test_queue_full(void)
  * wire with RETRY. The core answers a failed epoch SEND by sending it
  * again, so an eviction completed within the same poll fed that RETRY
  * back at once and the poll never ended. Evicted SENDs wait retry_ns like
- * refused ones (decision 129); the members poll finitely, the group
+ * refused ones (decisions/step-loop); the members poll finitely, the group
  * commits, and the learner catches up once it returns. */
 static void test_learner_down(void)
 {
