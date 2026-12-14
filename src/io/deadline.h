@@ -16,8 +16,8 @@
  *
  * Entries have fixed handles, one per possible timer (a link's handshake or
  * idle timer, a node's dial backoff, a replica's core deadline, flush
- * interval and sync delay, a stream's inactivity), so arming and cancelling
- * never allocate. A binary heap keyed by deadline with a position index per
+ * interval, sync delay and clients-file step retry, a stream's
+ * inactivity), so arming and cancelling never allocate. A binary heap keyed by deadline with a position index per
  * handle gives O(log n) arm/cancel and O(1) earliest.
  */
 
@@ -67,8 +67,8 @@ void vsr_io_deadlines_bind(struct vsr_io_deadlines *set, uint32_t handle,
 void vsr_io_deadlines_arm(struct vsr_io_deadlines *set, uint32_t handle,
                           uint64_t when);
 uint64_t vsr_io_deadlines_earliest(const struct vsr_io_deadlines *set);
-/* Moves every entry armed while `rebasing` was set (and not re-armed or
- * disarmed since) `delta` later, and clears the marks. Completions carry
+/* Moves every entry armed while `rebasing` was set (and not disarmed, nor
+ * re-armed outside it, since) `delta` later, and clears the marks. Completions carry
  * no clock: a timer armed while one is processed counts from the engine's
  * time of the previous poll, which an idle engine left behind by as long
  * as it slept, so the next poll (the first to bring the clock) moves such
