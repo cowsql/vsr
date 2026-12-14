@@ -22,9 +22,12 @@ Several parts of the protocol module have no effect on the code as it is:
   module and reports it handled, so the case never runs. The checkpoint
   module sets the flag itself.
 - **Fields written and never read.** `load_first` and `load_end` are set
-  when a log load is issued and read nowhere. `checkpoint` and `reads` in
-  `struct vsr_protocol` are never set or read: the extension modules' state
-  hangs off `extension` (`struct vsr_extension`).
+  when a log load is issued and read nowhere. `clients_sequence` is set by
+  `advance_transactions` and by the checkpoint module and read nowhere.
+  `retry_at` in `struct vsr_protocol` is set once by `vsr_protocol_init`
+  and read nowhere: each peer keeps its own `retry_at`. `checkpoint` and
+  `reads` in `struct vsr_protocol` are never set or read: the extension
+  modules' state hangs off `extension` (`struct vsr_extension`).
 
 None of this is known to be wrong. A reader can mistake these branches for
 live paths, and a change to the boot hand-off could revive them without

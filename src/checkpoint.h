@@ -24,20 +24,22 @@ const struct vsr_checkpoint *vsr_checkpoint_published(const struct vsr *v,
                                                       uint32_t *lease);
 bool vsr_checkpoint_pin(struct vsr *v, struct vsr_id id);
 void vsr_checkpoint_unpin(struct vsr *v, struct vsr_id id);
-/* Blocks local DROP while an epoch donor obligation is outstanding. */
+/* Blocks local DROP, and a witness's TRIM and remote-anchor publication,
+ * while an epoch donor obligation is outstanding. */
 void vsr_checkpoint_guard(struct vsr *v, bool protected);
 
 /* Recovery acquires an existing local hold on full replicas and queues INSTALL;
- * a witness records only the remote anchor. The recovery graph remains pinned.
- * Completion is visible through busy/adoption_status below. */
+ * a witness records only the remote anchor. The module retains the recovery
+ * graph's lease. Completion is visible through busy/adoption_status below. */
 bool vsr_checkpoint_recover(struct vsr *v,
                             const struct vsr_checkpoint *checkpoint,
                             uint32_t lease, uint32_t role);
 /* The transition engine must first validate the selected suffix and truncate
  * divergent uncommitted entries. RESTORE preserves the remaining suffix by
  * reference. This module installs only the checkpoint; shared APPLY replays
- * every committed suffix entry afterwards. NULL selects genesis INSTALL.
- * AGAIN is returned before retaining input or changing the caller's state. */
+ * every committed suffix entry afterwards. NULL selects genesis INSTALL on a
+ * full replica and finishes at once on a witness. AGAIN is returned before
+ * retaining input or changing the caller's state. */
 int vsr_checkpoint_adopt(struct vsr *v, const struct vsr_checkpoint *checkpoint,
                          uint32_t lease, uint64_t peer, uint32_t role);
 /* Abandon a selected source. Unissued adoption is cancelled immediately;

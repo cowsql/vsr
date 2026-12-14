@@ -8,7 +8,10 @@ its agreement with the operation it completes and with the storage model.
 A shape error returns `VSR_EINVAL` or `VSR_ELIMIT`. A disagreement sets
 `failure_code` in the validation context to `VSR_FAILURE_STORAGE`,
 `VSR_FAILURE_APPLICATION` or `VSR_FAILURE_SNAPSHOT`, keeps walking the rest
-of the graph, and returns `VSR_OK` unless a later shape error is found.
+of the graph, and returns `VSR_OK` unless a later shape error is found. A
+LOAD RECOVERY result whose count is not one latches without walking its
+items; the core issues that read with `max_count` 1, so only an empty
+result gets there.
 Admission in `src/core.c` then consumes the completion, charges its lease
 zero bytes, and fences with the latched code before the protocol's
 completion handler would run.
