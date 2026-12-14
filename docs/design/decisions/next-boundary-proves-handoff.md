@@ -12,7 +12,9 @@ two ways:
   a learner then enters the next epoch.
 - A removed donor sets `successor` and stays where it is. Once it is
   installed, its `EPOCH_INSTALLED` stage writes `STEADY` without the
-  promise quorum and the donor retires.
+  promise quorum and the donor retires. `successor` is not persisted;
+  after a restart, the replayed commit notification sets it again while
+  the entry is still in the log.
 
 Why:
 
@@ -30,9 +32,7 @@ Why:
   without following that group.
 
 The contract states the rule in docs/protocol.md "Epoch handoff and
-witnesses". The reasons are from the comment in `vsr_epochs_committed` and
-the commit "Restart quorum recovery in a learned epoch instead of a
-single-donor install".
+witnesses". The comment in `vsr_epochs_committed` gives the same reasons.
 
 Rejected:
 
