@@ -44,7 +44,9 @@ A STORE that needs a slot frees first, then in memory-only mode takes a
 slot of the table beyond the file, then grows the file, then holds:
 while a slot is `FREEING` or `FLUSHING`, or while a RECLAIM or base term
 waits for the media (asking for a flush when one would advance it). It
-fails `FAILED` only when nothing can free.
+fails `FAILED` only when nothing can free. The code fails it sooner, while
+a capture or a queued load keeps the slot that would free
+(open/store-slot-fail-transient-holds).
 
 The client table is one table holding, per client, the completed record,
 the retained entry and the in-flight state. It is recovered from
