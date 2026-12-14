@@ -24,9 +24,11 @@ Then the held transaction packs and applies the base.
   `client_base + 1` (decisions/freeing-floor) never frees a record only
   the log holds.
 - A RESTORE deletes the entries the file lacks and rebuilds every
-  client's retained entry. A WITNESS empties the table.
+  client's retained entry. A RESTORE with no loaded file (a witness's, or
+  one recovery replays before it loads the anchor's file) empties the
+  table.
 - A PUBLISH of the latest capture applies the capture's offsets without a
-  load.
+  load; the base becomes the capture's sequence, lowered the same way.
 
 The base file is read through `base_slot`, which the snapshot module sets
 (decisions/snapshot-base-slot). A failed base load fails the held
