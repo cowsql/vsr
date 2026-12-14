@@ -12,10 +12,11 @@
 
 /*
  * A world of engines for the integration tests (tests/integration/engine,
- * streams, snapshots, uring_faults) and, later, the iocluster fuzzer: up to
- * IOW_NODES nodes, each one process-like engine (struct vsr_io) over its own
- * executor, running real cores (vsr_init) with real stores, driven through
- * vsr-io.h's public loop exactly as a caller would.
+ * streams, snapshots, uring_faults) and tests/regression/compare_load_order
+ * (docs/design/testing.md): up to IOW_NODES nodes, each one process-like
+ * engine (struct vsr_io) over its own executor, running real cores
+ * (vsr_init) with real stores, driven through vsr-io.h's public loop
+ * exactly as a caller would.
  *
  * Backends. IOW_SIM: one simulated world (vsr-sim.h); every node's executor
  * is its handle, time is virtual, runs replay from the seed. IOW_URING: one

@@ -18,7 +18,10 @@
  *
  * Two more factories run the same bodies through the fault-injecting
  * wrapper (tests/lib/faulty_executor.c) at rate zero over each executor:
- * with every rate zero the wrapper must be transparent.
+ * with every rate zero the wrapper must be transparent. On those two alone
+ * one more scenario, faulty_rates, turns every fault on at nonzero rates
+ * over files, a stream and a shared buffer ring, and checks that each kind
+ * was injected and every byte still arrived.
  *
  * Every scenario runs in a forked child with a fresh fixture, so an abort
  * (a CHECK, a sanitizer report, the simulation's ownership checks) fails

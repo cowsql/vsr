@@ -3,6 +3,13 @@
 #include "lib/check.h"
 #include "lib/memory.h"
 
+/*
+ * The watches of tests/lib/memory: a change to any byte, pointer or field
+ * of a watched source graph (a message, a transaction's arrays) or of a
+ * frozen input graph is seen, and restoring it makes the graph unchanged
+ * again; the cluster host's pin checks rest on this.
+ */
+
 static void borrowed_message_graph(void)
 {
     unsigned char bytes[] = {1, 2, 3};

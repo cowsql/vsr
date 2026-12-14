@@ -12,6 +12,16 @@
 #include <stdlib.h>
 #include <string.h>
 
+/*
+ * The payload pool (src/io/pool.h): its layout recounted from its entries,
+ * slab lookup, provision to the buffer ring without the reserve,
+ * incremental deliveries sharing a slab, slabs leaving the kernel, the
+ * reserve against callers and internal users, starvation and the loss of
+ * the ring, the caller's share and release (decisions/pool-shares), and
+ * the largest pool. The pool never touches slab bytes, so every byte keeps
+ * the pattern the test wrote.
+ */
+
 #define PAGE 4096u
 #define MAX_SLABS 16u
 #define MAX_HOLDERS 4096u

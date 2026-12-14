@@ -13,14 +13,21 @@
 #include <string.h>
 
 /*
- * Snapshots end to end over the simulation (docs/io-implementation.md
- * section 9, row `snapshots`): the joint ops with engines on both sides of
- * a fetch. Each application puts its digest in the manifest at CAPTURE and
- * serves the image over a caller stream (fetch_by_stream), while the
- * engine's snapshot module writes, syncs, serves, fetches, verifies,
- * renames, loads and drops the clients files over library streams; the
- * harness checks every APPLY, INSTALL and reply against the cluster's
- * history (tests/lib/io_world), with the purity guard armed.
+ * Snapshots end to end over the simulation: the joint ops with engines on
+ * both sides of a fetch. Each application puts its digest in the manifest
+ * at CAPTURE and serves the image over a caller stream (fetch_by_stream),
+ * while the engine's snapshot module writes, syncs, serves, fetches,
+ * verifies, renames, loads and drops the clients files over library
+ * streams; the harness checks every APPLY, INSTALL and reply against the
+ * cluster's history (tests/lib/io_world), with the purity guard armed.
+ *
+ * The scenarios: a JOIN learner fetching a member's clients file (byte for
+ * byte) and the application's image over a caller stream beside it,
+ * RESTORE and INSTALL, and recovery of the anchor's file after a crash
+ * (decisions/base-file-at-recovery); durable files and drops over repeated
+ * checkpoints; a corrupt source's FETCH completing FAILED, never fencing
+ * the learner; a SYNC failed in the module's prepare waking the loop at
+ * once (decisions/snapshot-fetch).
  *
  * IOW_TEST=name runs one test; IOW_SEED=n shifts every test's seed;
  * IOW_TRACE=1 prints the simulation's trace.

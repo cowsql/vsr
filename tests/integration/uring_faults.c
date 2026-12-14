@@ -14,16 +14,28 @@
 #include <string.h>
 
 /*
- * A replicated group over real rings (docs/io-implementation.md section 9,
- * row `uring_faults`): three engines in this thread, each on its own
- * io_uring, linked over abstract AF_UNIX sockets, their stores in a
- * temporary directory under the build tree, with the purity guard armed
- * around every primitive over the ring (tests/lib/io_world). Faults come
- * from the seeded fault-injecting wrapper (delayed completions, cancelled
- * receives) and from the harness's targeted rules (a failed takeover, a
- * failed slot clear, a failed write during the log's creation, held
- * record writes). Exits 77 when no ring can be made. Pools are small:
- * registered memory counts against RLIMIT_MEMLOCK, per user.
+ * A replicated group over real rings: three engines in this thread, each
+ * on its own io_uring, linked over abstract AF_UNIX sockets (which take no
+ * zero-copy send, so the links fall back to plain sends;
+ * decisions/send-flag-rule), their stores in a temporary directory under
+ * the build tree, with the purity guard armed around every primitive over
+ * the ring (tests/lib/io_world). Faults come from the seeded
+ * fault-injecting wrapper (delayed completions, cancelled receives) and
+ * from the harness's targeted rules (a failed takeover, a failed slot
+ * clear, a failed write during the log's creation, held record writes).
+ * Exits 77 when no ring can be made. Pools are small: registered memory
+ * counts against RLIMIT_MEMLOCK, per user.
+ *
+ * The scenarios: the group under delayed completions and cancelled
+ * receives, then a backup's crash (its ring closed and its engine
+ * abandoned, never deinitialized) and RECOVER over a new ring; failed
+ * takeovers (a chained FILES_UPDATE failing in the kernel) and failed slot
+ * clears, with no descriptor leaked; a write error during the log's
+ * creation under CONTINUE (decisions/no-split-writes) with STOP and detach
+ * still finishing; a STOP with record writes held and the write-behind
+ * full; a replicated backup's write errors under CONTINUE, then its crash
+ * and RECOVER, catching up through the group (the scenario that found the
+ * comparison LOAD order bug of tests/regression/compare_load_order).
  *
  * IOW_TEST=name runs one test; IOW_SEED=n changes the wrapper's seed.
  */
