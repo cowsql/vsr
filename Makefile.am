@@ -19,7 +19,7 @@ src_libvsr_a_SOURCES = \
   src/protocol.c src/protocol.h src/extension.c src/extension.h \
   src/transition.c src/transition.h src/checkpoint.c src/checkpoint.h \
   src/epochs.c src/epochs.h src/reads.c src/reads.h
-# The I/O layer, in the module order of docs/io-implementation.md: sans-IO
+# The I/O layer, in the module order of docs/design/io/overview.md: sans-IO
 # planners, the engine, and the io_uring executor under src/io; the simulated
 # world under src/sim; the client bookkeeping under src/client.
 src_libvsr_a_SOURCES += src/io/crc32c.c src/io/crc32c.h src/io/cursor.c \
@@ -29,11 +29,11 @@ src_libvsr_a_SOURCES += src/io/crc32c.c src/io/crc32c.h src/io/cursor.c \
   src/client/client.c \
   src/io/uring.c src/sim/world.c src/sim/net.c src/sim/disk.c \
   src/sim/exec.c
-# Private headers of the I/O layer: the interface specification every
-# module implements (docs/io-implementation.md); compiled by the header
-# check until their sources land. src/io/uapi/io_uring.h and
-# src/io/uapi/io_uring/zcrx.h are Linux 7.2.6's io_uring UAPI headers,
-# vendored with one include redirected (src/io/uapi/README.md).
+# Private headers of the I/O layer, the interfaces its modules implement
+# (docs/design/io/overview.md), and of the simulation (docs/design/sim.md).
+# src/io/uapi/io_uring.h and src/io/uapi/io_uring/zcrx.h are Linux 7.2.6's
+# io_uring UAPI headers, vendored with one include redirected
+# (src/io/uapi/README.md).
 src_libvsr_a_SOURCES += src/io/cursor.h src/io/wire.h src/io/codec.h \
   src/io/pool.h src/io/slots.h src/io/deadline.h src/io/link.h \
   src/io/stream.h src/io/store.h src/io/snapshot.h src/io/engine.h \
@@ -328,7 +328,7 @@ tests_fuzzy_cluster_SOURCES = tests/fuzzy/cluster.c $(CLUSTER_SCENARIO) \
 tests_fuzzy_cluster_LDADD = $(LIBVSR)
 # The same scheduler with a wider default flag union: 16 seeds of
 # 1+4+8+16+64. Flags 2 and 32 run in the campaigns listed in
-# docs/implementation.md rather than on every check, to bound its time.
+# docs/design/testing.md rather than on every check, to bound its time.
 tests_fuzzy_cluster_extended_SOURCES = $(tests_fuzzy_cluster_SOURCES)
 tests_fuzzy_cluster_extended_CPPFLAGS = $(AM_CPPFLAGS) \
   -DCLUSTER_DEFAULT_COUNT=16 -DCLUSTER_DEFAULT_PROFILE=93
@@ -374,10 +374,10 @@ EXTRA_DIST = \
   bootstrap vsr.pc.in .clang-format .clang-tidy .editorconfig .gitignore \
   .github/workflows/ci.yml \
   README.md DESIGN.md docs/protocol.md docs/vsr-api.md docs/development.md \
-  docs/implementation.md docs/changes.md docs/io-design.md \
-  docs/io-implementation.md examples/README.md src/io/uapi/README.md \
-  tests/README.md tests/regression/README.md tests/benchmark/README.md \
-  tests/fuzzy/KNOWN_FAILURES.md
+  examples/README.md \
+  src/io/uapi/README.md tests/README.md tests/regression/README.md \
+  tests/benchmark/README.md \
+  AGENTS.md CLAUDE.md tools/docs docs/design
 
 # Ask Clang for matching tools, including Debian's versioned installations.
 # Override with e.g. make format-check CLANG_FORMAT=clang-format-18.
@@ -394,7 +394,7 @@ FUZZ_RUNS ?= 10000
 FUZZ_ARGS ?=
 
 .PHONY: check-build check-unit check-integration check-regression check-fuzzy \
-  format format-check lint \
+  check-docs format format-check lint \
   compile-commands tidy cppcheck analyze shellcheck check-valgrind coverage fuzz
 
 .PHONY: benchmark
@@ -416,6 +416,10 @@ check-regression: check-build
 check-fuzzy: check-build
 	$(MAKE) check TESTS='$(FUZZY_TESTS)'
 
+# The design tree's sizes, links, coverage and records; see tools/docs.
+check-docs:
+	cd $(srcdir) && ./tools/docs check
+
 format:
 	$(FORMAT_FILES) | xargs -0 $(CLANG_FORMAT) -i
 
@@ -423,7 +427,7 @@ format-check:
 	$(FORMAT_FILES) | xargs -0 $(CLANG_FORMAT) --dry-run --Werror
 
 shellcheck:
-	shellcheck $(srcdir)/bootstrap
+	shellcheck $(srcdir)/bootstrap $(srcdir)/tools/docs
 
 # Clean first: an incremental/no-op Bear build produces an incomplete database.
 compile-commands:

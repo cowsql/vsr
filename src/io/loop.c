@@ -8,11 +8,11 @@
 #include <string.h>
 
 /*
- * Loop entry points (docs/io-implementation.md, section 7): vsr_io_complete
- * dispatches completion records by slot kind to the owning module (7.5),
- * vsr_io_poll steps every core with its queued events and routes the ops
- * of every update (7.1, 7.3), vsr_io_submit takes the caller's events
- * (7.2), vsr_io_prepare collects every module's records (7.4) and
+ * Loop entry points (docs/design/io/engine.md, whose sections the headings
+ * below name): vsr_io_complete dispatches completion records by slot kind to
+ * the owning module, vsr_io_poll steps every core with its queued events and
+ * routes the ops of every update ("Op routing"), vsr_io_submit takes the
+ * caller's events, vsr_io_prepare collects every module's records and
  * vsr_io_run is the ready-made loop over the four.
  *
  * The step loop of one replica feeds, in this order, the internal
@@ -20,12 +20,12 @@
  * events, the MESSAGEs, the caller's other events and TIME(now), all in
  * one vsr_step_many, and consumes the accepted prefix. An update's
  * capacity is bounded by the room left in the forwarded ring, so every op
- * of it can be routed at once (decision 129). A head event the core finds
- * INPUT_BLOCKED keeps its queue (MESSAGEs, or the caller's other events)
+ * of it can be routed at once (decisions/step-loop). A head event the core
+ * finds INPUT_BLOCKED keeps its queue (MESSAGEs, or the caller's other events)
  * out of the rest of the poll, so TIME and the queues before it still
- * reach the core; an event the core refuses with EINVAL is dropped (the
- * caller's lease returned through a RELEASE op, a MESSAGE's engine lease
- * freed) and counted.
+ * reach the core; an event the core refuses with an error is dropped (the
+ * caller's lease returned through a RELEASE op, an engine lease freed) and
+ * counted.
  */
 
 #define NONE VSR_IO_INDEX_NONE
@@ -71,7 +71,7 @@ static bool replica_attached(const struct vsr_io *io,
 }
 
 /* -------------------------------------------------------------------------
- * vsr_io_complete (7.5)
+ * vsr_io_complete
  * ---------------------------------------------------------------------- */
 
 static bool replica_owner(const struct vsr_io *io, uint32_t owner)
@@ -86,7 +86,8 @@ static void complete_one(struct vsr_io *io, const struct vsr_io_cqe *cqe)
     uint32_t index;
 
     /* The PROVIDE record completes only when it failed, and holds no slot:
-     * the ring is sized for every slab, so that is fatal (decision 61). */
+     * the ring is sized for every slab, so that is fatal
+     * (decisions/pool-review-rules). */
     if (cqe->user_data == vsr_io_engine_provide_user_data(io)) {
         if (cqe->result < 0 && io->stats.failure == 0) {
             io->stats.failure = cqe->result;
@@ -94,7 +95,8 @@ static void complete_one(struct vsr_io *io, const struct vsr_io_cqe *cqe)
         return;
     }
     /* A foreign owner tag, a stale generation or a freed slot: dropped and
-     * counted in the slot table (decision 74's module never sees it). */
+     * counted in the slot table (the module of
+     * decisions/engine-kernel-for-links never sees it). */
     slot = vsr_io_slots_resolve(&io->slots, cqe->user_data, &index);
     if (slot == NULL) {
         return;
@@ -150,7 +152,7 @@ int vsr_io_complete(struct vsr_io *io, const struct vsr_io_cqe *cqes,
     }
     /* A completion carries no clock: what the modules arm now counts from
      * io->now, the last poll's time, and moves with the next poll's
-     * (decision 137). */
+     * (decisions/engine-kernel-for-links). */
     io->deadlines.rebasing = 1;
     for (uint32_t i = 0; i < count; ++i) {
         complete_one(io, &cqes[i]);
@@ -161,13 +163,13 @@ int vsr_io_complete(struct vsr_io *io, const struct vsr_io_cqe *cqes,
 }
 
 /* -------------------------------------------------------------------------
- * Op routing (7.3)
+ * Op routing
  * ---------------------------------------------------------------------- */
 
 /* A completion decided at once is fed to the core the replica's retry_ns
- * later (decision 129): the core re-sends at once on a failed SEND (its
+ * later (decisions/step-loop): the core re-sends at once on a failed SEND (its
  * peer is marked for a heartbeat), so feeding a refused SEND's RETRY in
- * the same poll turned an unauthorized destination into a hot loop; the
+ * the same poll would turn an unauthorized destination into a hot loop; the
  * delay makes it one attempt per retry_ns, the cadence the core retries
  * its protocol work at anyway. */
 static void complete_now(struct vsr_io_replica *replica, uint64_t op,
@@ -223,8 +225,9 @@ static void route_load(struct vsr_io_replica *replica, const struct vsr_op *op)
         return;
     }
     if (read->type == VSR_LOAD_RECOVERY) {
-        /* The core's first op (7.7): the store opens or creates the log
-         * and answers it; a second one would find the store open. */
+        /* The core's first op ("Replica life cycle"): the store opens or
+         * creates the log and answers it; a second one would find the store
+         * open. */
         if (store->state != VSR_IO_STORE_CLOSED) {
             complete_now(replica, op->id, VSR_IO_FAILED);
             return;
@@ -290,7 +293,7 @@ static void route_snapshot(struct vsr_io_replica *replica,
 }
 
 /* RELEASE of an engine lease: the region, the slab reference or the ring
- * pin go back (7.6); a stale id is counted and ignored. A caller lease is
+ * pin go back ("Leases"); a stale id is counted and ignored. A caller lease is
  * the caller's. */
 static void route_release(struct vsr_io_replica *replica,
                           const struct vsr_op *op)
@@ -315,8 +318,8 @@ static void route_release(struct vsr_io_replica *replica,
 }
 
 /* A REPLY other than OK ends the admission of an incarnation the store
- * does not index (decision 44): replied clears the in-flight flag and
- * forgets an entry with nothing else in it. */
+ * does not index (decisions/admission-in-flight-flag): replied clears the
+ * in-flight flag and forgets an entry with nothing else in it. */
 static void route_reply(struct vsr_io_replica *replica, const struct vsr_op *op)
 {
     const struct vsr_reply *reply = op->data;
@@ -333,8 +336,9 @@ static void route_one(struct vsr_io_replica *replica, const struct vsr_op *op)
 
     switch ((enum vsr_op_type)op->type) {
     case VSR_OP_SEND:
-        /* RETRY means complete at once; OK completes later through the
-         * replica's completion ring (decision 83). */
+        /* RETRY is decided at once and fed retry_ns later; OK completes
+         * through the replica's completion ring
+         * (decisions/send-queue-rules). */
         if (vsr_io_links_send(io, replica->index, op->id, op->data, op->arg) ==
             VSR_IO_RETRY) {
             complete_now(replica, op->id, VSR_IO_RETRY);
@@ -369,10 +373,10 @@ static void route_one(struct vsr_io_replica *replica, const struct vsr_op *op)
     }
 }
 
-/* Decision 51: every LOAD, then every STORE, then SYNC and RECLAIM, then
- * the rest in emission order. A LOAD is answered against the indexes as
- * they were before the update's STOREs; a CAPTURE snapshots the client
- * table after them. */
+/* decisions/one-client-record-version: every LOAD, then every STORE, then SYNC
+ * and RECLAIM, then the rest in emission order. A LOAD is answered against the
+ * indexes as they were before the update's STOREs; a CAPTURE snapshots the
+ * client table after them. */
 static uint32_t route_pass(uint32_t type)
 {
     switch (type) {
@@ -401,7 +405,7 @@ void vsr_io_engine_route(struct vsr_io_replica *replica,
 }
 
 /* -------------------------------------------------------------------------
- * The step loop (7.1)
+ * The step loop (vsr_io_poll)
  * ---------------------------------------------------------------------- */
 
 /* The store's completions join the replica's internal ring, which holds one
@@ -534,7 +538,7 @@ static void drop_lease(struct vsr_io_replica *replica, uint32_t lease)
     vsr_io_lease_release(replica, lease);
 }
 
-/* The head event of `segment` was refused with EINVAL: dropped. The
+/* The head event of `segment` was refused with an error: dropped. The
  * caller's lease goes back through a RELEASE op as one from the core
  * would; false (the event stays) when the forwarded ring has no room for
  * it. */
@@ -687,9 +691,11 @@ static bool replica_step(struct vsr_io *io, struct vsr_io_replica *replica,
     }
 }
 
-/* STATUS once per poll in which STATE_CHANGED was reported, and at
- * STOPPED (7.8); the status is copied into the ring entry (decision 130),
- * valid as long as any rail descriptor (decision 132). */
+/* STATUS once per poll in which STATE_CHANGED was reported, reaching
+ * STOPPED included ("STATUS and stats"); the status is copied into the
+ * ring entry
+ * (decisions/replica-life-cycle), valid as long as any rail descriptor
+ * (decisions/ready-made-loop). */
 static bool emit_status(struct vsr_io *io, struct vsr_io_replica *replica)
 {
     struct vsr_io_forwarded *entry;
@@ -824,7 +830,7 @@ int vsr_io_poll(struct vsr_io *io, uint64_t now_ns, struct vsr_io_op *ops,
 }
 
 /* -------------------------------------------------------------------------
- * vsr_io_submit (7.2)
+ * vsr_io_submit
  * ---------------------------------------------------------------------- */
 
 static int queue_event(struct vsr_io_queued_event *ring, uint32_t head,
@@ -915,7 +921,8 @@ static int submit_core(struct vsr_io *io, const struct vsr_io_event *wrapper)
         if (replica->events_count == io->options.limits.events) {
             return VSR_AGAIN;
         }
-        /* max_clients admission (decisions 27 and 44). */
+        /* max_clients admission (decisions/max-clients-admission and
+         * decisions/admission-in-flight-flag). */
         if (!vsr_io_store_admit(&replica->store, request->id.client)) {
             return VSR_ELIMIT;
         }
@@ -938,7 +945,8 @@ static int submit_core(struct vsr_io *io, const struct vsr_io_event *wrapper)
     }
 }
 
-/* A rail COMPLETE is routed by its op id alone (decision 93). */
+/* A rail COMPLETE is routed by its op id alone
+ * (decisions/stream-handles-and-op-ids). */
 static int submit_rail_complete(struct vsr_io *io,
                                 const struct vsr_io_event *wrapper)
 {
@@ -1010,14 +1018,14 @@ int vsr_io_submit(struct vsr_io *io, const struct vsr_io_event *events,
 }
 
 /* -------------------------------------------------------------------------
- * vsr_io_prepare (7.4)
+ * vsr_io_prepare
  * ---------------------------------------------------------------------- */
 
-/* Pool provision (decision 133): the slabs above the provision floor go to
- * the ring through one PROVIDE record at the end of the batch, which the
- * executor runs before the batch's other records, so a receive armed or
- * re-armed in this batch already sees them. The pool counts them KERNEL
- * from here; the record's place in the batch is set aside first. */
+/* Pool provision (decisions/pure-engine-primitives): the slabs above the
+ * provision floor go to the ring through one PROVIDE record at the end of the
+ * batch, which the executor runs before the batch's other records, so a receive
+ * armed or re-armed in this batch already sees them. The pool counts them
+ * KERNEL from here; the record's place in the batch is set aside first. */
 static void provide_record(struct vsr_io *io, struct vsr_io_sqe *sqe,
                            uint32_t provided)
 {

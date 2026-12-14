@@ -120,13 +120,13 @@ uint64_t vsr_operation_last_id(const struct vsr *v);
 /* Event callbacks borrow one reference. Retain anything needed after return.
  * Index NONE represents an event with no data and retain/release are no-ops.
  * Retaining never fails for lack of capacity: a false result means the lease
- * is not live or its reference count overflowed, an invariant failure that
- * has already latched, failed the engine, and quiesced the protocol. Callers
+ * is not live, is queued for release, or its reference count would overflow,
+ * an invariant failure that has already latched and quiesced the protocol
+ * (the state stays STOPPING once a STOP was admitted). Callers
  * unwind without recording the lease; nothing is retried or lost, because
  * no further work is admitted or issued after a failure. */
 bool vsr_lease_retain(struct vsr *v, uint32_t lease);
 void vsr_lease_release(struct vsr *v, uint32_t lease);
-uint64_t vsr_lease_id(const struct vsr *v, uint32_t lease);
 
 /* First fatal failure wins. Polling/protocol admission stops; effects and leases
  * can still be drained. stop releases protocol-held references exactly once. */

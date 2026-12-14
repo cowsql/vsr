@@ -1200,7 +1200,7 @@ static void execute(struct engine *e, const struct vsr_io_sqe *sqe,
     case VSR_IO_SQE_FILES_UPDATE: {
         /* A link's takeover (the raw descriptor stays until the CLOSE
          * chained behind), or a slot the engine empties for the module
-         * (decision 135), as fake_update_file did. */
+         * (decisions/link-descriptor-takeover), as fake_update_file did. */
         int32_t fd;
         struct fslot *slot;
 
@@ -1403,7 +1403,7 @@ static struct vsr_io_options engine_options(struct engine *e, uint64_t node)
     l->slabs = SLABS;
     l->slab_bytes = PAGE;
     /* No caller share: the engine's reserve covers the links' send slabs
-     * and this module's staging (decision 127), so a fetch no longer
+     * and this module's staging (decisions/pool-shares), so a fetch no longer
      * starves its own stream link's send slab on an idle engine. */
     l->caller_slabs = 0;
     l->file_slots = FILE_SLOTS;
@@ -1869,7 +1869,7 @@ static void check_file_slots(const struct engine *e)
             found = found || held[j] == slot;
         }
         /* A slot the module gave back stays open until the engine's
-         * FILES_UPDATE empties it (decision 135). */
+         * FILES_UPDATE empties it (decisions/link-descriptor-takeover). */
         found = found || vsr_io_engine_slot_clearing(io, slot);
         if (!found) {
             fprintf(stderr,
@@ -2687,7 +2687,8 @@ static struct vsr_id capture(struct engine *e)
 }
 
 /* The trailer's crc of a clients file image up to its trailer: the header
- * and the header's count of records, each without its own CRC (docs 5.4). */
+ * and the header's count of records, each without its own CRC
+ * (docs/design/io/store-format.md, "Clients file"). */
 static uint32_t clients_digest(const unsigned char *bytes, uint64_t size)
 {
     uint32_t count;
@@ -3263,7 +3264,8 @@ static void test_capture(void)
     CHECK(vsr_io_snapshots_size(&limits, &io_limits, 8, &bytes, &alignment) ==
           VSR_EINVAL);
     CHECK(a->snapshots->count == limits.transfers + VSR_IO_SNAPSHOT_EXTRA);
-    /* A checkpoint copy fits an engine lease region (105). */
+    /* A checkpoint copy fits an engine lease region
+     * (decisions/snapshot-op-leases). */
     {
         size_t copy = 0;
         size_t region = 0;
@@ -3438,7 +3440,9 @@ static void test_capture(void)
     CHECK(pool_refs(a) == 0);
     CHECK(vsr_io_snapshots_close(a->io, REPLICA) == VSR_OK);
     CHECK(a->store->base_slot == -1);
-    settle(); /* The engine empties the given-back slots (decision 135). */
+    /* The engine empties the given-back slots
+     * (decisions/link-descriptor-takeover). */
+    settle();
     for (uint32_t i = 0; i < DFILES; ++i) {
         /* Every clients file closed; the log is the store's. */
         CHECK(a->files[i].refs == 0 ||
@@ -4852,9 +4856,9 @@ static void test_load_failures(void)
     }
 }
 
-/* Recovery (decision 90): the store wants the anchor's clients file
- * through base_wanted (kind RECOVERY); the module loads it at its poll,
- * the merge applies at once, the RECOVERY load completes with the row,
+/* Recovery (decisions/base-file-at-recovery): the store wants the anchor's
+ * clients file through base_wanted (kind RECOVERY); the module loads it at its
+ * poll, the merge applies at once, the RECOVERY load completes with the row,
  * and the file stays open as the base. A missing or corrupt anchor is
  * CORRUPT, a read error FAILED. */
 static void test_recovery(void)
@@ -4985,7 +4989,9 @@ static void test_close(void)
     CHECK(vsr_io_snapshots_close(a->io, REPLICA) == VSR_OK);
     CHECK(a->store->base_slot == -1 && a->snapshots->closed);
     CHECK(a->replica->leases_free == REGIONS);
-    settle(); /* The engine empties the given-back slots (decision 135). */
+    /* The engine empties the given-back slots
+     * (decisions/link-descriptor-takeover). */
+    settle();
     for (uint32_t i = 0; i < DFILES; ++i) {
         CHECK(!a->files[i].used || a->files[i].refs == 0 ||
               strcmp(a->files[i].name, DIRECTORY "/log") == 0);
@@ -5249,7 +5255,7 @@ static void craft_tampered(struct craft *c, struct vsr_id id, uint32_t variant)
  * replaced (its last reply forgotten: a retried request would run again),
  * and a fetch accepted and renamed the file. The trailer's crc over the
  * whole file catches each variant of craft_tampered: a load answers
- * CORRUPT, a fetch FAILED (123). */
+ * CORRUPT, a fetch FAILED (decisions/snapshot-fetch). */
 static void test_review_record_integrity(void)
 {
     for (uint32_t variant = 0; variant < 3; ++variant) {
@@ -5386,7 +5392,7 @@ static void test_review_serve_refusals(void)
 /* A kept slot is not closed under a cold read of the store's: after a
  * PUBLISH of the latest capture moved the base on, the old base's slot
  * stays open while a CLIENT load still reads it, and closes once the read
- * is over (106). */
+ * is over (decisions/snapshot-base-slot). */
 static void test_review_release_cold_read(void)
 {
     struct engine *b = &world.engines[1];

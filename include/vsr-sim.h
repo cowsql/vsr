@@ -35,12 +35,14 @@
  * what runs on them, and which invariants hold are the harness's, because
  * the application core is application-specific.
  *
- * Errors: every int function returns 0 on success or a negative errno:
- * -EINVAL for a bad node index or argument, -ENOENT for a missing path,
- * -ENOTDIR and -EISDIR for a path of the wrong kind, -ENOMEM from
- * vsr_sim_create. The world never returns VSR_EINVAL (which is -EPERM as
- * an errno). Once created, the world treats memory exhaustion as fatal:
- * it prints a diagnostic and aborts, as a harness bug would.
+ * Errors: vsr_sim_ready and vsr_sim_alive return 0 or 1, and vsr_sim_advance
+ * returns a count, 0 or -1 (see Scheduling). Every other int function returns
+ * 0 on success or a negative errno: -EINVAL for a bad node index or argument,
+ * -ENOENT for a missing path, -ENOTDIR and -EISDIR for a path of the wrong
+ * kind, -ENAMETOOLONG for a path component over 255 bytes, -ENOMEM from
+ * vsr_sim_create. The world never returns VSR_EINVAL (which is -EPERM as an
+ * errno). Once created, the world treats memory exhaustion as fatal: it prints
+ * a diagnostic and aborts, as a harness bug would.
  *
  * Ownership enforcement: the executor checksums the bytes a record reads
  * (WRITE, WRITEV, SEND sources) at submission and verifies them when the
@@ -72,7 +74,7 @@ struct vsr_sim;
  * delays of different connections are independent, which reorders traffic
  * between peers freely. drop loses a segment silently: the connection stalls
  * and is reset once stall_reset_ns pass, as a real stack gives up. corrupt
- * flips one or more bytes in flight, which the engine's CRCs must catch.
+ * flips one to three bits in flight, which the engine's CRCs must catch.
  * A partition (vsr_sim_partition) drops every segment and connection attempt
  * between two nodes, and connections already open across it stall then
  * reset. A node with no route to a peer sees CONNECT complete with
@@ -106,8 +108,9 @@ struct vsr_sim_network_faults {
  * fallocate past it fails with -ENOSPC, and enospc_ppm injects the same
  * failure at random. On crash, every written block that no completed fsync
  * covers persists independently with probability unsynced_keep_ppm
- * (1000000 keeps all, 0 keeps none); blocks that fsync covered always
- * persist; nothing else changes. Block granularity is options.block_bytes.
+ * (1000000 keeps all, 0 keeps none); blocks that fsync covered, or that an
+ * O_DSYNC or O_SYNC write wrote, always persist; nothing else changes. Block
+ * granularity is options.block_bytes.
  * Two consequences of "nothing else changes": the file size is not rolled
  * back, so a torn append leaves the discarded blocks reading as zeros
  * inside the file rather than shortening it (a recovery must therefore
@@ -202,9 +205,10 @@ void vsr_sim_set_faults(struct vsr_sim *sim,
  * its random draws from the world generator. Valid until the node crashes.
  * Calling any operation through a handle invalidated by a crash aborts the
  * process: that is a harness bug, never a scenario. A bad node index gives
- * a handle with NULL ops. The executor implements the contract of
- * docs/io-implementation.md section 8 exactly; in particular a CLOSE never
- * completes the records pending on the descriptor, which keep the socket
+ * a handle with NULL ops; a crashed node gives its invalidated handle until
+ * vsr_sim_restart. The executor implements the contract of
+ * docs/design/io/uring.md, "The executor contract"; in particular a CLOSE
+ * never completes the records pending on the descriptor, which keep the socket
  * or file alive until they complete or are cancelled, and unregistering a
  * buffer ring under a pending receive terminates it with -ENOBUFS at its
  * next delivery.
@@ -218,10 +222,11 @@ struct vsr_io_executor vsr_sim_executor(struct vsr_sim *sim, uint32_t node);
  * never waited. vsr_sim_advance delivers every completion, segment, and
  * timer due at the current world clock and returns their count; when nothing
  * is due anywhere it moves the clock to the earliest pending event or node
- * deadline and returns 0; when there is no pending event and no deadline it
- * returns -1, meaning only a harness action or a wake can make progress.
- * A cancelled timer, a timer superseded by TIMEOUT_UPDATE, a segment a
- * partition holds, and the events of a crashed node are not pending: they
+ * wake time (a deadline, or the end of min_wait_ns with a completion queued)
+ * and returns 0; when there is neither it returns -1, meaning only a harness
+ * action or a wake can make progress. A cancelled timer, a timer superseded
+ * by TIMEOUT_UPDATE, a segment a partition or stall holds, the events of a
+ * freed connection, and the events of a crashed node are not pending: they
  * neither count nor move the clock.
  * The harness pattern is: run every ready node's iteration, then advance.
  * A node that is ready is run before the clock moves, so a node never
@@ -230,17 +235,20 @@ struct vsr_io_executor vsr_sim_executor(struct vsr_sim *sim, uint32_t node);
 int vsr_sim_ready(const struct vsr_sim *sim, uint32_t node);
 int vsr_sim_advance(struct vsr_sim *sim);
 uint64_t vsr_sim_now(const struct vsr_sim *sim); /* World clock, ns. */
-/* Number of operations submitted by node and not yet reapable. */
+/* Number of the node's records not yet finished: submitted and without their
+ * last completion (a multishot record until it terminates, a zero-copy send
+ * until its NOTIF). 0 for a crashed node or a bad index. */
 uint32_t vsr_sim_inflight(const struct vsr_sim *sim, uint32_t node);
 
 /*
  * Addresses are raw socket addresses as in vsr-io.h. Every node owns one
- * canonical AF_INET address; binding to it, or to the unspecified address,
- * on a port registers the node as the listener for (address, port), and
- * vsr_sim_address is what a peer dials. AF_UNIX names, pathname or abstract,
+ * canonical AF_INET address; a socket bound to it, to the unspecified address
+ * or to 127.0.0.0/8 on a port and listening is what a dial of
+ * vsr_sim_address(node, port) reaches. AF_UNIX names, pathname or abstract,
  * live in a namespace private to each node, as on a real host: a connection
- * to one reaches only a listener on the same node. Other families complete
- * with -EAFNOSUPPORT.
+ * to one reaches only a listener on the same node. A SOCKET of another
+ * family, or an address of another family on an AF_INET socket, completes
+ * with -EAFNOSUPPORT; on an AF_UNIX socket, with -EINVAL.
  */
 struct vsr_io_address vsr_sim_address(const struct vsr_sim *sim, uint32_t node,
                                       uint16_t port);
@@ -254,8 +262,8 @@ void vsr_sim_reset(struct vsr_sim *sim, uint32_t a, uint32_t b);
 
 /*
  * Crash and restart. Crash verifies the ownership of every buffer the
- * node's executor still references (see above), then ends every in-flight
- * operation of the node as if cancelled, delivers nothing more to it,
+ * node's executor still references (see above), then drops every in-flight
+ * operation of the node without a completion, delivers nothing more to it,
  * closes its sockets so peers see resets, drops its registered files,
  * buffers, and rings, applies the unsynced-write model to its disk, and
  * invalidates its executor handle. The disk contents that survive are the
@@ -288,9 +296,9 @@ int vsr_sim_file_read(const struct vsr_sim *sim, uint32_t node,
                       size_t size, size_t *read);
 int vsr_sim_file_corrupt(struct vsr_sim *sim, uint32_t node, const char *path,
                          uint64_t offset, size_t size);
-/* The synced prefix as the crash model would keep it: bytes covered by a
- * completed fsync; unsynced regions read back as they would after a crash
- * that keeps nothing. */
+/* What a crash that keeps nothing unsynced would leave: each block's
+ * durable copy, and zeros where a block has none, up to the file's current
+ * size. The synced bytes need not form a prefix. */
 int vsr_sim_file_read_durable(const struct vsr_sim *sim, uint32_t node,
                               const char *path, uint64_t offset, void *bytes,
                               size_t size, size_t *read);

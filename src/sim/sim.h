@@ -9,15 +9,16 @@
 #include <string.h>
 
 /*
- * Simulated world internals (docs/io-implementation.md, "Simulation").
+ * Simulated world internals (docs/design/sim.md).
  * Four source files share this header: world.c (creation, clock, generator,
- * event queue, scheduling, faults, trace, crash and restart), net.c
+ * event queue, scheduling, faults, trace, partitions, addresses, crash and
+ * restart), net.c
  * (sockets, listeners, connections, segments, partitions), disk.c (virtual
  * files and directories with the block persistence model, inspection) and
  * exec.c (the per-node executor: record semantics, completions, chains,
  * cancellation, timers, registered files, buffer regions and rings, and the
  * ownership checks). The world may malloc; it never calls back into engine
- * code except the trace hook.
+ * code; the only callback it makes is the harness's trace hook.
  *
  * Determinism: every random draw comes from one PCG stream seeded from
  * options.seed and is taken in a fixed order per event; timed work is an
@@ -398,7 +399,8 @@ static inline void *vsr_sim_mutable(const void *pointer)
 /* Generator (PCG-XSH-RR 64/32), the only source of randomness. */
 uint32_t vsr_sim_pcg_next(struct vsr_sim_pcg *pcg);
 uint64_t vsr_sim_pcg_below(struct vsr_sim_pcg *pcg, uint64_t bound);
-/* Draws a probability-per-million event; 0 and 1000000 draw nothing. */
+/* Draws a probability-per-million event; 0 and 1000000 or more draw
+ * nothing. */
 bool vsr_sim_chance(struct vsr_sim *sim, uint32_t ppm);
 /* Uniform in [min, max]; draws nothing when min >= max. */
 uint64_t vsr_sim_range(struct vsr_sim *sim, uint64_t min, uint64_t max);
@@ -417,8 +419,9 @@ uint64_t vsr_sim_add(uint64_t a, uint64_t b); /* Saturating. */
 extern const struct vsr_io_executor_ops vsr_sim_executor_ops;
 struct vsr_sim_op *vsr_sim_op(const struct vsr_sim_node *node, uint32_t op);
 /* The op's terminal completion: verifies ownership, posts the CQE unless
- * SKIP_SUCCESS hides it, continues or cancels its chain, and frees the op
- * (a zero-copy send instead waits for its NOTIF at op->due_ns). */
+ * SKIP_SUCCESS hides it, drops the op's object reference, frees the op (a
+ * zero-copy send instead waits for its NOTIF at op->due_ns, and is verified
+ * then), and continues or cancels its chain. */
 void vsr_sim_exec_complete(struct vsr_sim_node *node, uint32_t op,
                            int32_t result, uint16_t flags, uint16_t buffer_id);
 /* A multishot completion with MORE; the op stays. */
@@ -432,7 +435,8 @@ void vsr_sim_exec_event(struct vsr_sim_node *node, uint32_t op);
 /* The op takes a reference on the object it is parked on or works on; the
  * reference drops at the op's terminal completion, so a CLOSE of the
  * descriptor never ends the op and the object outlives the descriptor
- * (decision 58), as a pending io_uring request holds its file. */
+ * (decisions/executor-close-and-unregister), as a pending io_uring request
+ * holds its file. */
 void vsr_sim_exec_hold(struct vsr_sim_node *node, uint32_t op, uint32_t object);
 /* The object a record's fd names, honouring FIXED_FILE; -EBADF. */
 int vsr_sim_exec_resolve(struct vsr_sim_node *node, int32_t fd, bool fixed,
@@ -512,7 +516,8 @@ void vsr_sim_disk_finish(struct vsr_sim_node *node, uint32_t op);
 /* The last reference to a file or directory object went away. */
 void vsr_sim_disk_close(struct vsr_sim_node *node, uint32_t object);
 /* Applies the crash model: unsynced blocks survive with unsynced_keep_ppm;
- * names without open descriptions lose nothing. */
+ * names survive, while inodes with no name and removed directories, which no
+ * open description holds any more, are freed. */
 void vsr_sim_disk_crash(struct vsr_sim *sim, struct vsr_sim_node *node);
 
 #endif /* VSR_SIM_INTERNAL_H */

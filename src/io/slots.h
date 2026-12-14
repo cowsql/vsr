@@ -8,7 +8,7 @@
 #include <stdint.h>
 
 /*
- * Slot table: the engine side of user_data (docs/io-implementation.md,
+ * Slot table: the engine side of user_data (docs/design/io/engine.md,
  * "Slots"). Every executor record the engine submits carries
  *
  *   user_data = owner (8) | kind (8) | index (24) | generation (24)

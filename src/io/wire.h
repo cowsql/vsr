@@ -7,15 +7,19 @@
 
 /*
  * Byte layouts shared by the network codec, the store and the clients file
- * (docs/io-implementation.md, "Wire format" and "Store format"). Every
+ * (docs/design/io/codec.md and docs/design/io/store-format.md). Every
  * layout is little-endian with natural alignment and every structure here
  * is a multiple of 8 bytes, so that a sequence of them stays 8-aligned and
  * blobs, which follow their header and are padded to 8, keep the next header
- * aligned. The structs are the DOCUMENTATION of the layout and the source of
- * offsets and sizes; encoders write fields through the little-endian helpers
- * of codec.h and decoders read them through the cursor, never through a
- * struct cast over received bytes, because received bytes may be unaligned
- * or split across pieces.
+ * aligned. Two trailing CRCs on disk break this: a segment header's CRC
+ * makes its length 4 more than a multiple of 8 (records start at a block
+ * boundary after it), and each clients-file record's CRC makes the record 4
+ * more than a multiple of 8 too, so the records after the first, and the
+ * trailer, can start 4 bytes off an 8-byte boundary. The structs are the
+ * DOCUMENTATION of the layout and the source of offsets and sizes; encoders
+ * write fields through the little-endian helpers of codec.h and decoders
+ * read them through the cursor, never through a struct cast over received
+ * bytes, because received bytes may be unaligned or split across pieces.
  *
  * Presence of an optional object is a flag bit in the enclosing structure,
  * never a NULL encoding. Counts are 32-bit; byte lengths of blobs are 64-bit
@@ -35,8 +39,10 @@
  * dialer (vsr-io.h), then frames in both directions. A frame is a header, a
  * body of `length` bytes, and nothing else; length is a multiple of 8.
  * header_crc covers the 16 bytes before it; body_crc covers the body. The
- * decoder rejects a frame (and closes the link) on a bad magic, version,
- * kind, length above the link's frame limit, or either CRC.
+ * header decoder rejects a bad magic, version, kind or header CRC, a
+ * nonzero reserved field, and a length that is not a multiple of 8 or is
+ * above the limit it is given; the caller checks body_crc once the body is
+ * present. The link closes the connection on either failure.
  * ---------------------------------------------------------------------- */
 
 #define VSR_IO_FRAME_MAGIC UINT32_C(0x314D5246) /* "FRM1" */
@@ -64,10 +70,10 @@ struct vsr_io_wire_frame {
  * HELLO, the TRUSTED handshake. The dialer sends the preamble then HELLO;
  * the acceptor answers HELLO; the link is established on both sides once
  * each has the other's HELLO. purpose tells a peer link from a stream. nonce
- * comes from the executor's entropy and is reserved for the KEYED mode; in
- * TRUSTED mode it is echoed and otherwise ignored. handshake must equal the
- * receiver's configured mode and version its wire version, else the link is
- * refused by closing it.
+ * is the sender's own value from the engine's generator, reserved for the
+ * KEYED mode; no side echoes or compares it. handshake must equal the
+ * receiver's configured mode and the frame's version its wire version, else
+ * the link is refused by closing it.
  */
 enum vsr_io_link_purpose { VSR_IO_PURPOSE_PEER = 1, VSR_IO_PURPOSE_STREAM = 2 };
 
@@ -94,7 +100,7 @@ struct vsr_io_wire_message {
 /*
  * Nested objects, in the order the decoder meets them. A BLOB is
  * vsr_io_wire_blob followed by size bytes and padding to 8; it decodes to a
- * vsr_blob with one span into the receiving slab (count 0 when size is 0).
+ * vsr_blob with one span into the decoded bytes (count 0 when size is 0).
  * A MEMBERSHIP is vsr_io_wire_membership followed by count members. An
  * EPOCH is vsr_io_wire_epoch, the current membership and, when
  * VSR_IO_WIRE_EPOCH_PREVIOUS is set, the previous one. A CHECKPOINT is
@@ -279,9 +285,11 @@ struct vsr_io_wire_library_request {
 /*
  * Superblock, one per block at file offsets 0 and block_bytes. The two
  * copies are written alternately; the valid one with the greater revision
- * wins. Written at creation, when the start segment changes, and when slots
- * grow; never per transaction. crc covers bytes [0, offsetof(crc)). The rest
- * of the block is zero.
+ * wins. Written at creation, at recovery, once the IDENTITY change of
+ * transaction 1 is packed, when slots grow, whenever a slot frees, and for
+ * the idle floor (decisions/log-format, decisions/durable-floor); never per
+ * transaction (docs/design/io/store-format.md, "Superblock"). crc covers
+ * bytes [0, offsetof(crc)). The rest of the block is zero.
  */
 struct vsr_io_wire_superblock {
     uint32_t magic;  /* VSR_IO_SUPERBLOCK_MAGIC */
@@ -364,21 +372,23 @@ struct vsr_io_wire_hard_state {
  * sequence acknowledged to the core when the record was packed: recovery
  * takes the maximum of it over every valid record, with the superblock's
  * and the segment headers' durable_floor, as the prefix that must be
- * intact (docs/io-implementation.md, "Recovery"; decision 50). A PAD is a
- * vsr_io_wire_pad whose length runs to the next block boundary; when fewer
- * than 8 bytes remain in a block they are zero and the scanner skips to the
- * next block without a marker. The scanner stops at the first header whose
- * magic is neither RECORD nor PAD, whose CRC fails, whose generation differs,
- * whose sequence is not the expected next one, or whose run is below the
- * run of the record before it, when that header lies at a block boundary;
+ * intact (docs/design/io/store-format.md, "Recovery";
+ * decisions/durable-floor). A PAD is a vsr_io_wire_pad whose length runs to
+ * the next block boundary; records, headers and blocks are all multiples of
+ * 8, so a PAD always fits. A header whose magic is neither RECORD nor PAD,
+ * whose CRC fails, whose generation differs, whose sequence is not the
+ * expected next one, or whose run is below the current run (the run of the
+ * record before it, raised by a successor header's run) ends the chain's
+ * walk of its segment when it lies at a block boundary, and the chain goes
+ * on in the successor (decisions/recovery-successor-rule);
  * inside a block such a header ends only the block, whose remaining bytes
  * are dead once writing resumed at the block after it, and the chain
- * continues with a record of the next sequence found there (decision 110).
- * The run rule is what rejects a persisted block of a torn write once the
- * block before it has been rewritten by a later run; where the run goes
- * up, the record's flushed must reach its predecessor's sequence, which
- * rejects the reverse splice (decision 116; docs/io-implementation.md,
- * "Recovery").
+ * continues with a record of the next sequence found there
+ * (decisions/recovery-flush-and-resume). The run rule is what rejects a
+ * persisted block of a torn write once the block before it has been rewritten
+ * by a later run; where the run goes up, the record's flushed must reach its
+ * predecessor's sequence, which rejects the reverse splice
+ * (decisions/log-format; docs/design/io/store-format.md, "Recovery").
  *
  * Change payloads, located by descriptor offset (from the record start) and
  * length:
@@ -422,7 +432,7 @@ struct vsr_io_wire_client_record {
     uint64_t number;
     uint64_t op;
     int32_t code;
-    uint32_t length; /* Result bytes following, padded to 8. */
+    uint32_t length; /* Result bytes that follow, before their padding to 8. */
 };
 
 /* -------------------------------------------------------------------------

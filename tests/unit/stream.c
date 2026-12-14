@@ -605,7 +605,8 @@ static void sock_send(struct engine *e, uint32_t index, uint64_t user_data,
     }
     if (zero_copy && world.reject_send > 0) {
         /* Refused at translation: once, without MORE, no NOTIF
-         * (decision 62); nothing reached the socket. */
+         * (decisions/zero-copy-completion-count); nothing reached the
+         * socket. */
         world.reject_send--;
         if (sent > 0) {
             inbox_consume_tail(sock->peer, sent);
@@ -820,8 +821,9 @@ static void execute(struct engine *e, const struct vsr_io_sqe *sqe,
         }
         break;
     case VSR_IO_SQE_FILES_UPDATE: {
-        /* The takeover (decision 135): the slot takes the socket, the raw
-         * descriptor stays until the CLOSE chained behind this record. */
+        /* The takeover (decisions/link-descriptor-takeover): the slot takes the
+         * socket, the raw descriptor stays until the CLOSE chained behind this
+         * record. */
         int32_t fd;
 
         e->updates++;
@@ -1347,7 +1349,8 @@ static void check_streams(const struct engine *e)
     CHECK(active == streams->active);
     for (uint32_t i = 0; i < e->io->links.nodes_count; ++i) {
         /* A link is never closed for its held runs: a stream link whose
-         * frame waits pauses its receive instead (decision 99). */
+         * frame waits pauses its receive instead
+         * (decisions/paused-stream-receive). */
         CHECK(e->io->links.nodes[i].last_error != -ENOBUFS);
     }
 }
@@ -2124,7 +2127,7 @@ static void test_window(void)
     /* DATA op ids name the chunk, not its ring slot: the chunk that
      * reuses a completed op's slot gets an id of its own, so a repeated
      * completion of the old id is EINVAL and never frees the live unit
-     * (decision 100). */
+     * (decisions/stream-handles-and-op-ids). */
     open_stream(&k, &d, 3, NULL, 0, &index);
     s = stream_at(a, index);
     settle();
@@ -2218,7 +2221,8 @@ static uint32_t file_transfer(uint64_t cookie, const unsigned char *file,
  * bound: the link pauses its receive while the stream's window is full,
  * the source's sends back up in the socket (the TCP window closes) and
  * every chunk arrives once the caller catches up; no link is closed with
- * -ENOBUFS and the source's status matches the requester's (decision 99). */
+ * -ENOBUFS and the source's status matches the requester's
+ * (decisions/paused-stream-receive). */
 static void test_backpressure(void)
 {
     const unsigned char *bytes = pattern(5);
@@ -2496,9 +2500,10 @@ static void test_loss(void)
     CHECK(link != NULL);
     link_reset(a, link);
     pump(&k, &d);
-    /* The requester, paused on its full window (decision 99), has no receive to
-     * read the reset with: its stream stays REQUESTED with the frames the
-     * link holds until the caller frees the window. The source ends. */
+    /* The requester, paused on its full window
+     * (decisions/paused-stream-receive), has no receive to read the reset with:
+     * its stream stays REQUESTED with the frames the link holds until the
+     * caller frees the window. The source ends. */
     CHECK(!k.ended && s->state == VSR_IO_STREAM_REQUESTED && !s->link_gone);
     CHECK(link->state == VSR_IO_LINK_ESTABLISHED && link->recv_slot == NONE);
     CHECK(d.written_count == 1 && d.ended && d.end.status == VSR_IO_RETRY);
@@ -3250,11 +3255,11 @@ static void test_random(uint64_t seed)
  * Review: shutdown order, the requester's clock, close after a failure
  * ---------------------------------------------------------------------- */
 
-/* vsr_io_close shuts the links down before the streams (implementation
- * section 7.7): a stream whose link the link module's shutdown closes still
- * ends CANCELLED on the closing engine (vsr-io.h: CANCELLED when the engine
- * closes), not RETRY as for a loss; the peer, which sees a loss, reports
- * RETRY. */
+/* vsr_io_close shuts the links down before the streams
+ * (docs/design/io/engine.md, "Close and deinit"): a stream whose link the link
+ * module's shutdown closes still ends CANCELLED on the closing engine
+ * (vsr-io.h: CANCELLED when the engine closes), not RETRY as for a loss; the
+ * peer, which sees a loss, reports RETRY. */
 static void test_review_shutdown_order(void)
 {
     const unsigned char *bytes = pattern(21);
@@ -3319,9 +3324,9 @@ static void test_review_shutdown_order(void)
 }
 
 /* A DATA completion is a caller call, which re-arms the inactivity timer
- * (decision 97): a caller that frees its window just before the deadline
- * keeps the stream, even when the poll after its completion comes after
- * the deadline (the poll drains deadlines before the links retry the
+ * (decisions/stream-early-ends): a caller that frees its window just before the
+ * deadline keeps the stream, even when the poll after its completion comes
+ * after the deadline (the poll drains deadlines before the links retry the
  * held frame, whose delivery would re-arm it). */
 static void test_review_data_done_rearms(void)
 {
@@ -3363,7 +3368,7 @@ static void test_review_data_done_rearms(void)
     sink_drain(&k);
     /* The freed unit took the next chunk; the END frame is still held, so
      * the requester has not closed: the source's linger ended at its own
-     * timer (decision 96 bounds it), its END op long out. */
+     * timer (decisions/stream-close-order bounds it), its END op long out. */
     CHECK(!k.ended && k.held_count == WINDOW && k.received == 3 * CHUNK);
     CHECK(s->state == VSR_IO_STREAM_REQUESTED);
     CHECK(b->io->streams.active == 0);
@@ -3447,7 +3452,7 @@ static void test_review_close(void)
 }
 
 /* A chunk the requester takes re-arms its clock even while the caller
- * holds every DATA op (decision 97: every frame). */
+ * holds every DATA op (decisions/stream-early-ends: every frame). */
 static void test_review_chunk_rearms(void)
 {
     const unsigned char *bytes = pattern(26);
@@ -3710,8 +3715,9 @@ static void test_review_full_ring(void)
 }
 
 /* Handles and op ids of a finished stream never name the stream that
- * reuses its slot (decision 93: the generation); a zero-length chunk is
- * consumed without a DATA op (decision 95). */
+ * reuses its slot (decisions/stream-handles-and-op-ids: the generation); a
+ * zero-length chunk is consumed without a DATA op
+ * (decisions/stream-write-queue). */
 static void test_review_stale_ids(void)
 {
     const unsigned char *bytes = pattern(30);

@@ -8,9 +8,6 @@ it.
   This tree links to it and does not repeat it.
 - [AGENTS.md](../../AGENTS.md) says how to work with these documents.
 
-The tree is being built. Until it covers a file, `AGENTS.md` says where
-that file's design is today.
-
 ## Layout
 
 | Path | Holds |
@@ -60,7 +57,8 @@ Then it has these sections:
 An area doc is written in the present tense, with no history and no plans.
 
 A doc may cover no files when another doc of its area links to it. One
-example is a store's on-disk format, linked from the store's doc.
+example is a store's on-disk format, linked from the store's doc. Its
+`Covers:` line then quotes no path.
 
 ## Decisions
 
@@ -87,8 +85,9 @@ Rejected: the alternatives, and why each lost.
   the record.
 - A change that replaces it deletes the record, moves what was rejected
   into the replacement, and rewrites every citation.
-- A record converted from the numbered log in `docs/io-design.md` has a
-  `Formerly:` line listing the old numbers it absorbs.
+- A record converted from the old numbered decision log has a
+  `Formerly:` line listing the numbers it absorbs, so that a reader of an
+  old commit or pull request can follow a number.
 
 ## Open problems
 
@@ -112,9 +111,20 @@ How it shows, why it happens, and what would close it.
     whose documents hold the plan.
   - `doc`: a document outside the finder's area is wrong.
 - `Test:` names a test in `XFAIL_TESTS` in `Makefile.am` that reproduces
-  the bug. Each test in `XFAIL_TESTS` has exactly one open record.
+  the bug. Each test in `XFAIL_TESTS` has exactly one open record. A
+  record with no failing test has no `Test:` line.
 - The change that closes a problem deletes its record. If the problem is a
   bug, the change also takes its test out of `XFAIL_TESTS`.
+
+A failure that the seeded scheduler (`tests/fuzzy/cluster`) finds and that
+no regression test fixes yet gets an open record. The record names the
+mechanism, the observed effect and one replay command, run from a build
+directory (`trace` in place of `quiet` prints the action trace). Only
+defects inside the documented failure model qualify: every member is
+available and fairly scheduled once faults cease, yet a safety oracle fails
+or the group never converges. An impossible liveness demand, such as more
+than `f` members lost or a group without fault tolerance losing state,
+belongs in a targeted test, not in a record.
 
 ## Limits
 
@@ -129,3 +139,42 @@ can read it whole:
 
 A document that would pass its limit splits. A list that would grow with
 the code becomes a directory of records.
+
+## Field lines
+
+A field is one line that starts with its name: `Covers:`, `Contract:`,
+`Tests:`, `Governs:`, `Affects:`, `Kind:`, `Test:` or `Plan:`.
+The paths on a `Covers:`, `Governs:`, `Affects:`, `Tests:` or `Test:` line
+are the backtick-quoted tokens on that one line; nothing else on it is a
+path. A path names one file, never a directory, so a new file is covered
+only once a doc lists it.
+
+## The tool
+
+`tools/docs` works from any directory in the work tree. It has two
+commands:
+
+- `tools/docs which PATH...` prints, for each repository path, the area
+  doc that covers it, then the decisions whose `Governs:` names it, then
+  the open records whose `Affects:` names it. With more than one path, a
+  line `PATH:` heads each group.
+- `tools/docs check` prints one line per problem, starting with the path
+  it concerns, and exits 1 if there is any. `make check-docs` runs it, and
+  so does CI on every pull request. It checks that:
+  1. each tracked file under `src/`, `include/` and `tests/lib/` is covered
+     by exactly one area doc;
+  2. each path on a `Covers:`, `Governs:`, `Affects:` or `Tests:` line is
+     a tracked file;
+  3. each relative link in a Markdown file points to a tracked file;
+  4. each `decisions/<slug>` or `open/<slug>` citation has its record;
+  5. each test in `XFAIL_TESTS` has exactly one open record, and each
+     record's `Test:` is in `XFAIL_TESTS`;
+  6. each Markdown file is within its limit;
+  7. each area doc, decision and open record has its title and required
+     lines, and each record's file name is a slug;
+  8. no file cites a decision by number, as the old numbered decision log
+     did;
+  9. no area doc is a stub: none has a line starting
+     `Status: not yet migrated` in place of its design.
+
+The check skips `draft/`.

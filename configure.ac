@@ -158,8 +158,11 @@ LDFLAGS=$vsr_save_LDFLAGS
 # The I/O layer in the same libvsr.a drives io_uring through the raw
 # syscalls over a vendored copy of the kernel's UAPI header
 # (src/io/uapi/io_uring.h); it needs no library and no probe at build time.
-# The kernel baseline (Linux >= 6.18) is checked once at run time by
-# vsr_io_uring_init (docs/io-design.md, section 2).
+# The kernel baseline is Linux >= 6.18. vsr_io_uring_init checks the kernel
+# once at run time and fails with -ENOSYS on a kernel without io_uring or
+# lacking a feature its checks cover; those stop at Linux 6.15
+# (docs/design/open/uring-baseline-unchecked-features.md). See
+# docs/design/io/uring.md, "Platform baseline".
 
 AC_SUBST([VSR_CFLAGS])
 AC_SUBST([VSR_LDFLAGS])

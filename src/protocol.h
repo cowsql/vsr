@@ -103,8 +103,9 @@ struct vsr_protocol {
     uint64_t sync_requested;
     uint64_t sync_completed;
     /* log_begin describes the safe revision that offers name; readable_begin
-     * describes stored_sequence, which every LOAD names. A TRIM or RESTORE is
-     * readable before it is safe, so readable_begin >= log_begin always. */
+     * describes stored_sequence, which every LOG, CLIENT and REQUEST load
+     * names. A TRIM or RESTORE is readable before it is safe, so
+     * readable_begin >= log_begin always. */
     uint64_t log_begin;
     uint64_t readable_begin;
     uint64_t log_end;
@@ -154,7 +155,8 @@ struct vsr_protocol {
     bool stopped;
     void *checkpoint;
     void *reads;
-    void *extension; /* Root-owned election/recovery/transfer/read module. */
+    void *extension; /* struct vsr_extension: transition, checkpoint, epochs
+                        and reads modules, in this arena. */
 };
 
 static inline struct vsr_protocol *vsr_protocol(struct vsr *v)

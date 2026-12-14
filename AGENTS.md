@@ -20,6 +20,7 @@ performs no I/O, and a Linux io_uring host for it.
   `benchmark/`, with shared harnesses in `lib/`. See `tests/README.md`.
 - `examples/`: walkthroughs over an in-memory key-value store.
 - `docs/`: documentation, described below.
+- `tools/docs`: the check and the `which` query for the design tree.
 
 Build and test from the repository root:
 
@@ -33,9 +34,11 @@ make -j"$(nproc)" check
 
 `docs/development.md` lists the dependencies and the other checks.
 
-`make check` runs every test layer and the examples under ASan and UBSan.
+`make check` runs the unit, integration, regression and seeded fuzzy layers
+and the examples under ASan and UBSan, not the benchmarks or the libFuzzer
+harnesses.
 The tests in `XFAIL_TESTS` in `Makefile.am` reproduce open bugs and are
-expected to fail.
+expected to fail. Each has an open record in `docs/design/open/`.
 
 ## Documents
 
@@ -64,38 +67,22 @@ status reports. Git and the pull requests keep it.
   `docs/design/`. `docs/design/README.md` gives its layout, record formats
   and size limits.
 
-`docs/design/` is being built. Until it covers a file, the file's design is
-in these older documents:
+`tools/docs which PATH` names the area doc that covers a file, and the
+decisions and open records that name it. `tools/docs check` checks the
+tree: coverage, limits, links, citations, records, decisions cited by
+number, and area docs left as stubs.
 
-- `docs/io-design.md` and `docs/io-implementation.md`: the I/O layer, the
-  simulation and the client.
-  - They mix current design with history.
-  - The decision log in `docs/io-design.md` section 10 only appends rows.
-    A later decision can amend or replace an earlier one, so read the later
-    rows before relying on a decision.
-  - Code cites these decisions as "decision N".
-- The core's internals have no internal design document yet. Read the code
-  with `DESIGN.md`, `docs/protocol.md` and `docs/vsr-api.md`.
-
-These documents are history and are not kept current, so don't rely on
-them:
-
-- `docs/handover/`;
-- `docs/changes.md`;
-- `docs/implementation.md`.
-
-Until open problems move to `docs/design/open/`, they are spread over:
-
-- the XFAIL rows of `tests/regression/README.md`;
-- `tests/fuzzy/KNOWN_FAILURES.md`;
-- section 11 of each I/O document.
+Decisions are records in `docs/design/decisions/`, cited as
+`decisions/<slug>`. Open problems are records in `docs/design/open/`, one
+for each test in `XFAIL_TESTS` among them.
 
 `docs/design/draft/` holds one older draft, which its owner will remove. Add
 nothing there.
 
 ### Rules for every change
 
-- Before changing a file, read the design that covers it.
+- Before changing a file, read the design that covers it
+  (`tools/docs which PATH`).
 - If your change makes a sentence false, fix that sentence in the same
   change, wherever it is: design docs, the public docs, READMEs, header
   comments or code comments.
@@ -105,8 +92,8 @@ nothing there.
   - 40 KiB for any other file.
 
   Split a document that would grow past its limit.
-  `docs/io-design.md` and `docs/io-implementation.md` are over the limit
-  and are being split.
+- Run `tools/docs check` (or `make check-docs`) before you finish. CI runs
+  it on every pull request.
 - Don't grow lists. Add a file to a directory of records instead:
   - a new decision goes under `docs/design/decisions/`;
   - a new open problem goes under `docs/design/open/`;
@@ -115,3 +102,14 @@ nothing there.
   `open/<slug>`.
 - A change that closes an open problem deletes its record. If the problem
   is a bug, the change also takes its test out of `XFAIL_TESTS`.
+
+## Conventions
+
+- Protocol safety, explicit buffer ownership and bounded progress come
+  before any other goal.
+- Keep batching, capacity, durability and timing choices explicit. Measure
+  what each supported choice costs instead of assuming that one setting
+  suits every host.
+- A test checks the code against an independent history and its own
+  accounting of ownership and durability, not against a second spelling
+  of the implementation's decisions.
