@@ -4,8 +4,9 @@ Governs: `src/io/engine.c`, `src/io/engine.h`, `tests/unit/engine_tables.c`
 Formerly: 134
 
 The engine's entropy is a generator, xoshiro256\*\*, in `struct vsr_io`.
-`vsr_io_init` seeds it once with 32 bytes from the executor's `random`,
-replacing the all-zero state. `vsr_io_engine_random` draws from it, so
+`vsr_io_init` seeds it once with 32 bytes from the executor's `random`.
+An all-zero seed, a state the generator never leaves, gets a fixed
+nonzero first word instead. `vsr_io_engine_random` draws from it, so
 link nonces, snapshot ids and the store's generation stay unique per
 engine, and a simulation replays by seed.
 

@@ -11,7 +11,8 @@ Formerly: 129
   until it was consumed once per poll.
 - When the core reports `INPUT_BLOCKED` at a MESSAGE or at another caller
   event, that queue sits out the rest of the poll. Blocked at an internal
-  completion or a priority event, the replica's steps end for the poll.
+  completion, a priority event or TIME, the replica's steps end for the
+  poll.
 - An event the core refuses (a negative status at that event) is dropped
   and counted: a caller lease is returned by RELEASE, an engine lease
   freed, a MESSAGE also counted in `frames_rejected`. A refused TIME ends
