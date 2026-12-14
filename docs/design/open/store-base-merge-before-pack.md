@@ -19,8 +19,9 @@ transaction. The code applies part of it at once:
 LOADs are answered at once, never behind a held STORE. A CLIENT load in
 that window finds a record of sequence 0 that the log doesn't hold:
 
-- for an inserted entry, `base_offset` is unset, and `resolve_client`
-  completes the load `CORRUPT`;
+- for an entry with no base offset (one the file inserted, or one whose
+  record only the log held), `base_offset` is unset, and
+  `resolve_client` completes the load `CORRUPT`;
 - for an entry with an older base, `base_offset` still names the older
   file's record, and the load reads it, a record with a lower number than
   the table's.
