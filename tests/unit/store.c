@@ -35,8 +35,8 @@
  * in any order the test chooses, to an in-memory DISK MODEL: a byte array
  * that honours the file operations, checks O_DIRECT alignment and the
  * registered regions, asserts that a segment block is never written twice
- * (decision 33), and can tear a write at a block boundary and lose it,
- * for the recovery tests of later phases.
+ * (decisions/blocks-never-rewritten), and can tear a write at a block boundary
+ * and lose it, for the recovery tests of later phases.
  */
 
 #define PAGE 4096u
@@ -107,7 +107,8 @@ struct disk {
     uint32_t short_read; /* The next READ returns only this many bytes. */
     uint32_t flip_armed; /* The next READ of the log covering flip_offset
                             returns that byte inverted (a transient error
-                            the re-read of decision 50 gets past). */
+                            the re-read of decisions/durable-floor gets
+                            past). */
     uint64_t flip_offset;
 };
 
@@ -953,7 +954,8 @@ static void feeds_reset(void);
  * random walk sets one value per run, so that a run's transaction at a
  * sequence differs from the one an older run packed there and no torn
  * rewrite splices the two into one CRC-valid record the model cannot
- * know (a splice with the next record is decision 116's). 0 otherwise. */
+ * know (decisions/log-format covers a splice with the next record). 0
+ * otherwise. */
 static uint32_t txn_salt;
 
 static void txns_reset(void)
@@ -2097,7 +2099,7 @@ static void test_check(void)
     CHECK(check_of(&o) == VSR_OK);
     o.segment_bytes = round_up(header_bytes + max_record, BLOCK) - BLOCK;
     CHECK(check_of(&o) == VSR_ELIMIT);
-    /* The ring rule of decision 69, exactly. */
+    /* The ring rule of decisions/tail-ring, exactly. */
     o = base;
     o.cache_bytes =
         round_up(o.write_behind_bytes + limits.pinned_payload_bytes +
@@ -2109,7 +2111,7 @@ static void test_check(void)
     o = base;
     o.write_behind_bytes += BLOCK;
     CHECK(check_of(&o) == VSR_ELIMIT);
-    /* Executor lengths (decision 70). */
+    /* Executor lengths (decisions/no-split-writes). */
     o = base;
     o.segment_bytes = round_up(UINT32_MAX - 2 * BLOCK + 1, BLOCK);
     o.cache_bytes = UINT64_C(1) << 40;
@@ -2286,8 +2288,9 @@ static void test_recover_missing(void)
 }
 
 /* An existing log routes to recovery under every start mode (NEW over
- * stray state is refused through the recovered row, decision 57); a file
- * without a valid superblock is CORRUPT, which fences. */
+ * stray state is refused through the recovered row,
+ * decisions/stray-store-files); a file without a valid superblock is CORRUPT,
+ * which fences. */
 static void test_open_existing(void)
 {
     struct config c = base_config();
@@ -2860,8 +2863,8 @@ static void test_pins(void)
     harness_close();
 }
 
-/* The idle superblock write (decision 50): after a SYNC with no record
- * packed within the flush interval, the floor goes to the superblock; a
+/* The idle superblock write (decisions/durable-floor): after a SYNC with no
+ * record packed within the flush interval, the floor goes to the superblock; a
  * record packed meanwhile skips it. */
 static void test_idle_superblock(void)
 {
@@ -3173,8 +3176,8 @@ static void test_index_ops(void)
           op_ref(1)->previous == 0 && op_ref(3)->previous == 0);
     CHECK(op_ref(3)->client.hi == 0xB && op_ref(3)->change == 0);
     CHECK(client_of(a)->retained == 5 && client_of(b)->retained == 3);
-    /* REQUEST at the current sequence, and at the one before (decision
-     * 51: the previous link). */
+    /* REQUEST at the current sequence, and at the one before
+     * (decisions/one-client-record-version: the previous link). */
     op = load_request(3, a);
     loaded = expect_loaded(op, VSR_IO_OK, &lease);
     CHECK(loaded->count == 1 && loaded->sequence == 3 && loaded->next == 0);
@@ -3268,7 +3271,7 @@ static void test_index_ops(void)
     release_lease(lease);
     /* RECLAIM past the truncation: revision 3 can no longer be named;
      * the versions go once the media reaches the reclaimed revision
-     * (decision 112), here with the SYNC of 4. */
+     * (decisions/freeing-floor), here with the SYNC of 4. */
     expect_completion(submit_reclaim(4), VSR_IO_OK);
     CHECK(h.store->versions_count == 2 && h.store->reclaim == 4);
     CHECK(h.store->reclaimed == h.store->flushed);
@@ -3287,7 +3290,7 @@ static void test_index_ops(void)
 }
 
 /* The op ring and the client table at capacity fail the STORE with
- * FAILED and fence (an invariant, decision 44). */
+ * FAILED and fence (an invariant, decisions/admission-in-flight-flag). */
 static void test_index_full(void)
 {
     struct config c = base_config();
@@ -3430,8 +3433,8 @@ static void test_load_cold(void)
 }
 
 /* CLIENTS records and CLIENT loads: the latest completed record, RETRY
- * for a load behind it (decision 51), older results ignored, admission
- * and replies, a contradicting record CORRUPT. */
+ * for a load behind it (decisions/one-client-record-version), older results
+ * ignored, admission and replies, a contradicting record CORRUPT. */
 static void test_clients(void)
 {
     struct config c = base_config();
@@ -3521,7 +3524,7 @@ static void test_floor(void)
 
     c.sync_mode = VSR_IO_SYNC_DSYNC; /* Every record on media once written:
                                          the terms apply as they are set
-                                         (decision 112). */
+                                         (decisions/freeing-floor). */
     harness_open(&c);
     harness_start(VSR_START_NEW);
     CHECK(vsr_io_store_free_floor(h.store) == 0); /* No RECLAIM yet. */
@@ -3620,7 +3623,8 @@ static void test_free_segments(void)
     c.max_segments = 2;
     c.write_behind_bytes = c.segment_bytes;
     c.cache_bytes += c.segment_bytes;
-    c.sync_mode = VSR_IO_SYNC_DSYNC; /* Written is on media (112). */
+    /* Written is on media (decisions/freeing-floor). */
+    c.sync_mode = VSR_IO_SYNC_DSYNC;
     harness_open(&c);
     harness_start(VSR_START_NEW);
     while (h.store->current == 0) {
@@ -4183,7 +4187,7 @@ static void test_recover_torn(void)
          * rewrite below it. The bytes after the last valid record in its
          * block (a torn record's head, when one straddles the tear) are
          * dead: the next recovery skips them to find that record
-         * (decision 110). */
+         * (decisions/recovery-flush-and-resume). */
         expect_completion(submit(txn_append(expected + 1, 1, 8)), VSR_IO_OK);
         harness_run();
         CHECK(txns[expected + 1].file_offset == resume);
@@ -4246,7 +4250,7 @@ static void test_recover_torn(void)
     harness_close();
 }
 
-/* The durable floor (decision 50): a bad record above F is the torn
+/* The durable floor (decisions/durable-floor): a bad record above F is the torn
  * tail, at or below F it is CORRUPT, F being carried by a later valid
  * record's flushed alone (the superblock still says 0); a PAD whose
  * length does not reach the block's end is a bad range too. */
@@ -4297,8 +4301,8 @@ static void test_recover_floor(void)
     harness_close();
     /* A bad PAD (its length is not CRC-covered) after record 8, or after
      * record 4 below F, is the dead tail of its block: the chain resumes
-     * with record 9, or 5, at the next block (decision 110); the
-     * recovered log is whole. */
+     * with record 9, or 5, at the next block
+     * (decisions/recovery-flush-and-resume); the recovered log is whole. */
     harness_open(&c);
     harness_start(VSR_START_NEW);
     plain_run(10, 6);
@@ -4338,8 +4342,8 @@ static void test_recover_floor(void)
     harness_close();
 }
 
-/* Stale headers (decision 48): a successor whose records were all lost
- * is abandoned and its slot freed, writing resumes in the segment
+/* Stale headers (decisions/recovery-successor-rule): a successor whose records
+ * were all lost is abandoned and its slot freed, writing resumes in the segment
  * holding the last record; the new segment then taking that slot loses
  * its header write while its records persist, and the old header, which
  * names the same sequence, still leads to them; a reused slot whose new
@@ -4531,8 +4535,8 @@ static uint32_t recover_until_chunk(const struct config *c, uint64_t *op)
     }
 }
 
-/* The one re-read of a bad range (decision 50): a read error, a flipped
- * byte and a short read on the first attempt all pass on the second, on
+/* The one re-read of a bad range (decisions/durable-floor): a read error, a
+ * flipped byte and a short read on the first attempt all pass on the second, on
  * the superblocks as on a chunk; a record whose header straddles a
  * chunk's end is read again from its block. */
 static void test_recover_reread(void)
@@ -4654,7 +4658,8 @@ static void test_recover_modes(void)
     }
     store_run(txn_identity(1, VSR_MEMBER_FULL));
     expect_recovered(&c, 1);
-    /* Records under NEW: the row (the core refuses it, decision 57). */
+    /* Records under NEW: the row (the core refuses it,
+     * decisions/stray-store-files). */
     disk_crash(false);
     harness_open_keep(&c, true);
     CHECK(harness_recover(VSR_START_NEW, &loaded, &lease) == VSR_IO_OK);
@@ -4819,8 +4824,8 @@ static void test_wrap_exact(void)
 }
 
 /* A record of a later run behind an older run's record it does not
- * follow (decision 116). Run 1 packs A at k + 1, two blocks from a block
- * boundary, and a crash tears its write after the first block, which
+ * follow (decisions/log-format). Run 1 packs A at k + 1, two blocks from a
+ * block boundary, and a crash tears its write after the first block, which
  * recovery's flush persists; run 2 packs A' at k + 1, of A's length and
  * bytes past the first block (only its entries' clients differ), then B'
  * at k + 2 in the second block, and a crash keeps that block but loses
@@ -4947,7 +4952,7 @@ static void complete_writes(void)
 }
 
 /* A freed slot is reused only once the superblock naming the new start
- * segment is on media (decision 111): in FDATASYNC mode the write's
+ * segment is on media (decisions/freeing-floor): in FDATASYNC mode the write's
  * completion makes the slot FLUSHING, the store asks for a flush of its
  * own, and the completion of a flush issued after that makes it FREE; a
  * STORE needing the slot waits meanwhile. Variants: a crash that loses
@@ -5091,8 +5096,8 @@ static void crash_recover(const struct config *c, uint64_t sequence)
 }
 
 /* The freeing floor counts the RECLAIM revision and the client base as
- * of the sequence on media (decision 112): a crash can bring back any
- * revision from there on, whose row must be served whole. Each part
+ * of the sequence on media (decisions/freeing-floor): a crash can bring back
+ * any revision from there on, whose row must be served whole. Each part
  * puts a change above the media with its record's write still out, lets
  * everything else complete (the superblock naming a new start segment
  * and the flush after it, when a slot was freed) and crashes, losing
@@ -5385,9 +5390,10 @@ static void test_client_base_moved(void)
  * An independent reading of the image
  *
  * What the format promises recovery finds, computed from the raw bytes by
- * the rules of docs/io-implementation.md sections 5 and 6.4 (decisions 48,
- * 50 and 88) and nothing of the store's scanner: the random walk and the
- * recovery fuzzer compare the store's verdict with it.
+ * the rules of docs/io-implementation.md sections 5 and 6.4
+ * (decisions/recovery-successor-rule and decisions/durable-floor) and nothing
+ * of the store's scanner: the random walk and the recovery fuzzer compare the
+ * store's verdict with it.
  * ---------------------------------------------------------------------- */
 
 #define CHECKED_SLOTS 8u
@@ -5513,7 +5519,7 @@ static uint32_t checked_record(const unsigned char *at, uint64_t left,
 
 /* Floors from the records starting in [from, limit) of a slot's data
  * that ends at `end`: every aligned position is tried, a PAD running to
- * its block's end is skipped (decision 88). */
+ * its block's end is skipped (decisions/durable-floor). */
 static void checked_sweep(const unsigned char *data, uint64_t from,
                           uint64_t limit, uint64_t end, uint64_t generation,
                           uint64_t *floor)
@@ -5592,8 +5598,8 @@ static void checked_change(struct checked *c, uint32_t type, uint32_t count,
  * block's end skips, a valid record continues when it is the next
  * sequence with a run not below the last one; anything else inside a
  * block is the dead tail of the last valid record's block, swept for
- * floors and skipped (decision 110), at a block boundary it ends the
- * chain; the rest of the slot is swept for floors. */
+ * floors and skipped (decisions/recovery-flush-and-resume), at a block boundary
+ * it ends the chain; the rest of the slot is swept for floors. */
 static void checked_scan(struct checked *c, uint32_t slot, uint64_t generation)
 {
     const unsigned char *data = disk_image + slot_offset(slot);
@@ -5619,7 +5625,8 @@ static void checked_scan(struct checked *c, uint32_t slot, uint64_t generation)
         run = length != 0 ? vsr_io_get_u32(data + at + 36) : 0;
         flushed = length != 0 ? vsr_io_get_u64(data + at + 24) : 0;
         /* The next sequence, a run not below the chain's, and a later
-         * run's record carrying its predecessor as flushed (116). */
+         * run's record carrying its predecessor as flushed
+         * (decisions/log-format). */
         next = length != 0 && sequence == c->sequence + 1 && run >= c->run &&
                (run <= c->record_run || flushed >= c->sequence);
         if (!next) {
@@ -5790,7 +5797,7 @@ static void checked_image(struct checked *c)
     if (c->sequence > 0 && !(c->identity && c->hard)) {
         return;
     }
-    /* Every op of the recovered log was replayed (decision 114). */
+    /* Every op of the recovered log was replayed (decisions/durable-floor). */
     for (uint64_t op = c->log_begin; op < c->log_end; ++op) {
         if (op >= CHECKED_OPS || c->appended[op] == 0) {
             return;
@@ -6425,7 +6432,7 @@ static void walk_crash(uint8_t arg)
     disk.tear_armed = 0;
     packed = h.store->readable;
     /* The sequence on media, which no crash loses: freeing counted on
-     * every revision from it on (decision 112). */
+     * every revision from it on (decisions/freeing-floor). */
     media = walk.c.sync_mode == VSR_IO_SYNC_DSYNC ? h.store->written
                                                   : h.store->flushed;
     if (packed > 0) {
@@ -6485,10 +6492,10 @@ static void walk_crash(uint8_t arg)
         CHECK(walk.corrupting || loaded->sequence >= media);
         if (loaded->sequence < media) {
             /* Flipped bytes cut records on media no floor covers, which
-             * recovery takes for a torn tail (decision 50's residual):
-             * slots freed for the revisions from `media` on may hold what
-             * this older row needs, so it is not checked against the
-             * model. The walk ends below. */
+             * recovery takes for a torn tail (the residual of
+             * decisions/durable-floor): slots freed for the revisions from
+             * `media` on may hold what this older row needs, so it is not
+             * checked against the model. The walk ends below. */
             release_lease(lease);
             walk.stats.recovered++;
             break;
@@ -6881,10 +6888,10 @@ static void test_review_sync_continue(void)
     }
 }
 
-/* The idle superblock write persists the durable floor (decision 50): in
- * FDATASYNC mode the write alone leaves it in the page cache, so a flush
- * follows it, and a crash losing every unflushed block keeps the floor.
- * An O_DSYNC write needs none. */
+/* The idle superblock write persists the durable floor
+ * (decisions/durable-floor): in FDATASYNC mode the write alone leaves it in the
+ * page cache, so a flush follows it, and a crash losing every unflushed block
+ * keeps the floor. An O_DSYNC write needs none. */
 static void test_review_idle_flush(void)
 {
     struct config c = base_config();
@@ -7036,10 +7043,10 @@ static uint32_t run_until_read_at(uint64_t offset)
     return NONE;
 }
 
-/* A segment header that cannot be read (twice: the re-read of decision
- * 50 fails too): the start slot's makes the log CORRUPT; another slot is
- * taken for free, so the chain ends before it, and the floor its
- * records carry (swept as a free slot's) makes that CORRUPT too. */
+/* A segment header that cannot be read (twice: the re-read of
+ * decisions/durable-floor fails too): the start slot's makes the log CORRUPT;
+ * another slot is taken for free, so the chain ends before it, and the floor
+ * its records carry (swept as a free slot's) makes that CORRUPT too. */
 static void test_review_header_unreadable(void)
 {
     struct config c = plain_config();
@@ -7192,8 +7199,8 @@ static void image_fix_header(uint32_t slot)
     vsr_io_put_u32(header + length - 4, vsr_io_crc32c(0, header, length - 4));
 }
 
-/* Decision 114: a log with an op its scan did not replay is CORRUPT. Slot
- * 0 held the ops the TRIM in slot 1 removed and was freed once the TRIM
+/* decisions/durable-floor: a log with an op its scan did not replay is CORRUPT.
+ * Slot 0 held the ops the TRIM in slot 1 removed and was freed once the TRIM
  * was on media (a flush the store asked for, nothing acknowledged
  * durable); the TRIM's record damaged, the chain ends before it and the
  * start header's log names ops nothing holds. */
@@ -7233,8 +7240,8 @@ static void test_review_unreplayed_op(void)
     harness_close();
 }
 
-/* Decision 112: a base change above the media sequence that lowers the
- * base lowers the floor's base term at once. The foreign PUBLISH y, its
+/* decisions/freeing-floor: a base change above the media sequence that lowers
+ * the base lowers the floor's base term at once. The foreign PUBLISH y, its
  * record still unwritten (DSYNC), lowers the base below client A's
  * record in slot 0, which the file does not cover: the RECLAIM that
  * follows must not free slot 0. */
@@ -7380,10 +7387,10 @@ static void test_review_scan_gap(void)
     harness_close();
 }
 
-/* Decision 48's successor rule: among the headers naming the sequence
- * the chain ended at, one of a run below the chain's does not qualify,
- * and of those that do the greatest number wins, whatever records lie
- * behind the others. Slot 2 is forged from slot 1 (segment 2, run 1):
+/* The successor rule (decisions/recovery-successor-rule): among the headers
+ * naming the sequence the chain ended at, one of a run below the chain's does
+ * not qualify, and of those that do the greatest number wins, whatever records
+ * lie behind the others. Slot 2 is forged from slot 1 (segment 2, run 1):
  * segment 3 with a differing first record; then segment 3 of run 0. */
 static void test_review_successor_rules(void)
 {
@@ -7484,8 +7491,8 @@ static void test_review_short_file(void)
     harness_close();
 }
 
-/* Decision 69's hold simulates the whole packing: a seal whose header
- * does not fit before the ring's end goes to the next lap, and the
+/* The hold of decisions/tail-ring simulates the whole packing: a seal whose
+ * header does not fit before the ring's end goes to the next lap, and the
  * record after it would overwrite the lap's first record, pinned by a
  * LOAD lease; the STORE is held until the lease is released. */
 static void test_review_seal_wrap_pin(void)
@@ -7529,8 +7536,8 @@ static void test_review_seal_wrap_pin(void)
     harness_close();
 }
 
-/* Decision 111: a slot freed after the superblock write was issued is
- * not named absent by that write, so its completion under a dirty
+/* decisions/freeing-floor: a slot freed after the superblock write was issued
+ * is not named absent by that write, so its completion under a dirty
  * superblock releases nothing; the STORE that needs the slot waits for
  * the next write. Slot 1 is kept from the first freeing by a cold LOAD
  * reading from it, then freed by the second RECLAIM while the write of
@@ -7604,7 +7611,7 @@ static void test_review_freeing_dirty(void)
     harness_close();
 }
 
-/* Decision 77: a change descriptor whose payload lies inside the
+/* decisions/index-apply: a change descriptor whose payload lies inside the
  * descriptor area is CORRUPT even when nothing decodes the payload (a
  * TRIM), at recovery as at a STORE. */
 static void test_review_descriptor_overlap(void)
