@@ -18,14 +18,17 @@ Authorization:
 Dialing:
 
 - The engine never dials, nor emits `LINK_WANTED`, for its own node id.
-- A node's want is set by an authorization, or by a SEND while no link to
-  it is established, and is cleared when a peer link to it is established
-  or idle-closed. A wanted node with an address is dialed; one without is
+- A node's want is set by an authorization, or by a SEND, while the node
+  has no carrier. It is cleared when a peer link to it is established, and
+  when no authorization names the node any more. A carrier that is lost,
+  idle-closed or not, is therefore redialed by the next SEND or
+  authorization. A wanted node with an address is dialed; one without is
   announced with `LINK_WANTED` (decisions/caller-owned-listeners).
 - A dialed link that fails at any step before it is established (connect,
-  handshake, timeout, refusal) backs off like a refused connect.
-- An inbound link's failure is attributed to no node and schedules
-  nothing.
+  handshake, timeout, refusal, takeover) backs off like a refused connect.
+  So does an adopted link with flags 0 or `HANDSHAKE | OUTBOUND`.
+- An inbound link's failure schedules nothing. It sets the node's last
+  error only once the link has identified its node.
 - A stream dial ignores the backoff and backs nothing off
   (decisions/stream-links).
 
