@@ -1,6 +1,6 @@
 # Fix what the audit found outside each goal's area
 
-Status: draft, chat 103.
+Status: settled, chat 103. The owner chose one change for all of it.
 
 ## What it is for
 
