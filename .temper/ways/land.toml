@@ -1,0 +1,15 @@
+# .temper/ways/land.toml: Land this, the chat's own change
+format = 1
+headline = "Land"
+line = "The change you made together, checked by CI, lands in main."
+start = "land"
+takes = ["diff"]
+
+[tasks.land]
+executor = "change"
+into = "base"
+producer = "handed"
+gates = []                                      # no review: you were there
+landing = { ci = true, up_to_date = true }
+
+[reaches]                                       # present and empty: everything asks, as Pair's did

@@ -1,0 +1,44 @@
+headline = "Change"
+line = "Describe a change. One agent writes it, another reviews it, and temper lands it."
+start = "change"
+takes = ["words", "documents"]
+
+[tasks.change]
+executor = "change"
+into = "base"
+producer = "build"
+gates = ["review", "design"]
+landing = { ci = true, up_to_date = true }
+
+[tasks.build]
+executor = { agent = "implementer" }
+contract = "change"
+doing = "implementing"
+
+[tasks.review]
+executor = { agent = "reviewer" }
+contract = "verdict"
+doing = "in review"
+max_verdicts = 1
+
+# Whether the documents still describe the code once the change lands.
+[tasks.design]
+executor = { agent = "design-reviewer" }
+contract = "verdict"
+doing = "design review"
+lens = "design currency: the documents still describe the code once this lands"
+max_verdicts = 1
+
+[reaches]
+wording = "decide"
+retry = "decide"
+implementation = "ask"
+tests = "decide"
+dependency = "ask"
+departure = "ask"
+findings = "ask"
+
+[[reaches.narrow]]
+kind = "findings"
+words = "routine repairs after landing"
+class = "decide"
