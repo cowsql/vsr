@@ -1,34 +1,42 @@
 # Test layers
 
 All tests, drivers, fixtures, corpora, and benchmarks belong under `tests/`.
-The split takes inspiration from the sibling Raft project. Fuzzing and
-seeded fault simulation share one directory.
+Fuzzing and seeded fault simulation share one directory.
 
 | Directory | Purpose |
 | --- | --- |
-| `unit/` | Small deterministic tests of private modules, some against a protocol double instead of the real protocol |
-| `integration/` | Public API and host adapter contracts, including the independent driver-facing API conformance suite, a compile-only header check, and the I/O layer end to end over `lib/io_world`: engines, cores and stores on simulated nodes and on real rings (skipped without io_uring) |
-| `fuzzy/` | Coverage-guided fuzzing with libFuzzer harnesses, and the seeded cluster/fault simulation described below |
-| `regression/` | Minimal reproducers of actual bugs, one per program, added with each bug fix; a reproducer of an open bug is listed in `XFAIL_TESTS`. Each header comment gives its origin; `regression/README.md` gives the conventions |
-| `benchmark/` | Repeatable latency, throughput, allocation and copy measurements: arena bytes and `vsr_step` timings over a small configuration matrix, run by `make benchmark` outside `TESTS`; copying and cache behavior are not measured |
-| `lib/` | Shared test-only assertions and fixtures: in-memory immutable storage validating each transaction's shape at issuance; cluster host with always-active oracles for fence exclusion, read-fence bounds, a cluster-wide client execution/reply table, offer-versus-store equality, LOAD/RECLAIM/DROP retention rules, lease release, and STOPPED accounting; seeded RNG; the executor wrappers (`faulty_executor`, `pure_executor`); `io_world`, a world of engines over the simulation or real rings with a digest application whose every APPLY, INSTALL and reply is checked against one history per cluster, targeted record faults, crashes and restarts, and bulk-stream rails (`IOW_TEST`, `IOW_SEED`, `IOW_TRACE`) |
+| `unit/` | Small deterministic tests of one module each: the core's, the I/O layer's, the simulation's, the client's and the harnesses' own in `lib/`; some test the core's runtime against a protocol double instead of the real protocol |
+| `integration/` | Public API and host adapter contracts: real cores in the in-memory host of `lib/`, the independent driver-facing API conformance suite (`api_contract`), a compile-only header check (`header.c`, built into `libheader.a`), the io_uring executor on real rings and its contract over both executors, and the I/O layer end to end over `lib/io_world`: engines, cores and stores on simulated nodes and on real rings. A program that needs a ring exits 77, a skip, when the kernel cannot make one |
+| `fuzzy/` | Coverage-guided fuzzing with libFuzzer harnesses, built only with `--enable-fuzzing` and run by `make fuzz`, and the seeded cluster/fault simulation described below, which `make check` runs |
+| `regression/` | Minimal reproducers of bugs, one per program; a reproducer of an open bug is listed in `XFAIL_TESTS` and expected to fail. Each header comment gives its origin; `regression/README.md` gives the conventions |
+| `benchmark/` | Measurements of the core: arena bytes, step counts and `vsr_step` timings over a small configuration matrix, run by `make benchmark` outside `TESTS`; copying and cache behavior are not measured. `benchmark/README.md` describes the output |
+| `lib/` | Shared test-only assertions (`check.h`) and harnesses: the in-memory store and cluster host (`memory`, `memory_cluster`) that check every step against the host oracles; the seeded PCG generator (`random`); the executor wrappers (`faulty_executor`, `pure_executor`); and `io_world`, engines over the simulation or real rings with a digest application checked against one history per cluster. [docs/design/testing.md](../docs/design/testing.md) describes their oracles |
 
-`make check` builds the contract archives and runs executable tests using
-Automake's parallel test harness. Failures appear in `test-suite.log` and
-per-test `.log` files in the build tree. `make check-unit`,
-`make check-integration`, `make check-regression`, and `make check-fuzzy`
-select the existing layers. `Makefile.am` lists each layer's programs; a test
-file's header comment says what it checks and where it came from. Empty layers
-deliberately have no passing placeholder tests or misleading coverage claims.
+`make check` builds the header-check archive and runs every program in
+`TESTS` (the unit, integration, regression and fuzzy layers' programs and the
+[examples](../examples/README.md)) using Automake's parallel test harness.
+Failures appear in `test-suite.log` and per-test `.log` files in the build
+tree. `make check-unit`, `make check-integration`, `make check-regression`, and
+`make check-fuzzy` run one layer each, and `make check TESTS='PROGRAM ...'` runs
+the programs named. The programs in `XFAIL_TESTS` reproduce open bugs and are
+expected to fail; one that passes fails the run as `XPASS`. `Makefile.am` lists
+each layer's programs; a test file's header comment says what it checks and
+where it came from. Some programs read switches from the environment: the
+programs over `lib/io_world` run one test with `IOW_TEST=NAME`, take another
+world seed with `IOW_SEED=N` and print the world's trace with `IOW_TRACE=1`;
+the store's are described below, and the header comments of
+`tests/unit/engine.c` and `tests/integration/executor_conformance.c` name
+theirs.
 
 ASan and UBSan are on by default, including in the library under test. Keep the
 shared `AM_CFLAGS` and `AM_LDFLAGS` when adding a target so every executable
 layer retains instrumentation. Any sanitizer violation must fail the test.
 
-Register new test programs explicitly in the top-level `Makefile.am` using
-`check_PROGRAMS`, `_SOURCES`, `_LDADD`, and `TESTS`. Add private sources to
-`src_libvsr_a_SOURCES`; link tests against `src/libvsr.a`. Do not include `.c`
-implementation files in tests.
+Register a new test program explicitly in the top-level `Makefile.am`: add it
+to its layer's list (`UNIT_TESTS`, `INTEGRATION_TESTS`, `REGRESSION_TESTS` or
+`FUZZY_TESTS`), which `check_PROGRAMS` and `TESTS` include, and give it
+`_SOURCES` and `_LDADD`. Add private sources to `src_libvsr_a_SOURCES`; link
+tests against `src/libvsr.a`. Do not include the library's `.c` files in tests.
 
 Use `lib/check.h` instead of `assert()` for test expectations so release builds
 still test behavior. Tests must work from a separate build directory and not
@@ -38,8 +46,9 @@ Every randomized failure must print its seed and produce a replayable trace.
 
 See [development workflows](../docs/development.md) for tools and commands.
 
-`make fuzz` uses libFuzzer with ASan/UBSan and defaults to 10,000 executions.
-Use `FUZZ_RUNS=0 FUZZ_ARGS='-max_total_time=60'` for a time budget. Corpora and
+`make fuzz` uses libFuzzer with ASan/UBSan and defaults to 10,000 executions
+per harness. Use `FUZZ_RUNS=-1 FUZZ_ARGS='-max_total_time=60'` for a time
+budget instead (`-runs=0` only replays the corpus). Corpora and
 crashes live in the build tree under `tests/fuzzy/corpus/` and
 `tests/fuzzy/artifacts/`, and survive `make clean`. Replay with the harness that
 produced the artifact, e.g. `./tests/fuzzy/validation PATH_TO_ARTIFACT`; keep
@@ -66,8 +75,10 @@ The scenario engine lives in `fuzzy/scenario.c`. Every nondeterministic decision
 is one bounded choice taken from a pluggable source: `fuzzy/cluster` draws them
 from the seeded PCG generator, `fuzzy/cluster_fuzz` from a libFuzzer byte stream.
 The scheduler accepts `SEED COUNT STEPS [trace|quiet] [PROFILE] [SEEDS]`
-(defaults: seed 1, 32 seeds, 600 steps, header without trace, profile 0). For
-example, from a build directory:
+and runs the `COUNT` seeds from `SEED` on (defaults: seed 1, 32 seeds, 600
+steps, header without trace, profile 0); `trace` adds the action trace, and
+any other fourth word, such as `quiet`, keeps the header alone. For example,
+from a build directory:
 
 ```sh
 ./tests/fuzzy/cluster 1 1000 2000
@@ -86,7 +97,9 @@ and varies work/output/effect/cache limits. The independent host checks safety
 after each action; the scheduler additionally checks that two NORMAL members in
 the same epoch and view never report different primaries, that a member's
 committed position never decreases within an incarnation or across a restart
-(against its durable hard state, or its last replicated commitment), and that
+(against its durable hard state, or in replicated mode against the highest
+position that `f + 1` other recovered members reported committed at the
+crash), and that
 every `READ_READY` fence satisfies its barrier (`applied >= min_op`; for a
 linearizable read also `applied >=` the commitment observed at admission) and
 was granted by the primary of the fence's epoch and view. Once faults stop,
@@ -102,10 +115,10 @@ impossible liveness requirement.
 Profile flags combine by addition: `1` begins with 16 committed commands and
 optional checkpoints; `2` uses the exact minimum lease and payload budgets with
 maximum-size commands; `4` adds changing network partitions. Profile `7` enables
-all three. Profile `0` keeps the original cold-start event schedules stable for
-regression replay, and each higher flag consumes choices only when it is set, so
-profiles `0`..`7` replay the same schedules for existing seeds. The seed header
-records the profile as part of the scenario.
+all three. Profile `0` starts cold. Each flag consumes choices only when it is
+set, so a seed's schedule under a profile does not depend on the flags that
+profile leaves out. The seed header records the profile as part of the
+scenario.
 
 | Flag | Behavior |
 | --- | --- |
@@ -115,14 +128,16 @@ records the profile as part of the scenario.
 | `64` | Reads under change: linearizable and causal read barriers issued right before crashes, partitions, and time advances (linearizable ones at the node that believes it is primary), checked as described above. |
 
 Profile `127` enables everything; `tests/fuzzy/cluster_extended` is the same
-program with defaults `1 16 600 quiet 93` (every flag except `2` and `32`,
+program with defaults of 16 seeds and profile `93`, so it runs as
+`./tests/fuzzy/cluster 1 16 600 quiet 93` does (every flag except `2` and `32`,
 which the campaigns described in `docs/design/testing.md` exercise instead, to
 bound `make check` time) and runs under `make check` next to the profile `0`
 run.
 
 Failure budget. At most `f` members of every configuration that may still need
 them can be unavailable at once, where unavailable means crashed or restarted
-without finishing recovery (`STARTING`/`RECOVERING`). The configurations are the
+without finishing recovery (still `STARTING`, `RECOVERING` or `WARMING`). The
+configurations are the
 latest known membership, a pending proposal, and the current and (until
 `STEADY`) previous membership of every live node; the budget is the smallest
 `f` among them. Successive restarts do not reset the budget: only a finished
@@ -140,12 +155,15 @@ Campaign mode. A trailing `SEEDS` argument (`quiet` required) runs seeds
 `SEED..SEED+SEEDS-1` in one process, ignores `COUNT`, prints only the header
 and replay command of each failing seed, and ends with a pass/fail summary. A
 failing check aborts only that seed; its cluster is abandoned and the process
-exits nonzero without the leak checker. The single-seed forms are unchanged.
+exits nonzero without the leak checker. Without `SEEDS`, each run prints its
+header and a failing check ends the process.
 
 `tests/fuzzy/cluster_fuzz` (a `--enable-fuzzing` build, run by `make fuzz` with
 `-max_len=512`) drives the same engine from libFuzzer input: the first byte is
-the seed label, the second the profile, and every later byte or byte pair
-selects the next action or parameter; an exhausted input keeps choosing zero.
+the seed label, the second the profile (masked to `127`), the run takes one
+step per three further bytes, and every later byte (two bytes for a choice
+among more than 256) selects the next action or parameter; an exhausted input
+keeps choosing zero.
 Replay an artifact with `./tests/fuzzy/cluster_fuzz PATH_TO_ARTIFACT`, with
 `VSR_CLUSTER_TRACE=1` in the environment for the action trace.
 An open failure found by the seeded scheduler that no regression test fixes yet
