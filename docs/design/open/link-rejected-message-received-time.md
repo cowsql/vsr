@@ -3,9 +3,10 @@
 Kind: bug
 Affects: `src/io/link.c`, `src/io/engine.c`
 
-decisions/message-refusals says that only an accepted frame updates a
-node's `last_received_ns`, which `vsr_io_node_status` reports as the last
-frame accepted from the node (`include/vsr-io.h`).
+The public contract (`include/vsr-io.h`, the `last_received_ns` field:
+"Last frame accepted from the node") and decisions/link-status-query treat
+the time `vsr_io_node_status` reports as a sign of accepted frames, yet the
+code moves it on a rejected body.
 
 `link_message` checks the envelope and the sender's authorization itself,
 then hands the body to `vsr_io_engine_deliver`. When the replica's decoder
