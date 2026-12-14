@@ -21,10 +21,14 @@ modules plan against:
 
 The four loop entry points, `vsr_io_complete`, `vsr_io_poll`,
 `vsr_io_submit` and `vsr_io_prepare`, and the ready-made loop `vsr_io_run`
-are in `loop.c`. The replica life cycle is in `replica.c`. Init, close,
-deinit and the helpers the modules call are in `engine.c`, which names no
-store or snapshot symbol, so a program that drives only the link and
-stream modules links without them.
+are in `loop.c`, with the op routing. The replica layout, attach, detach
+and the replica accessors are in `replica.c`. The engine layout, init,
+close, deinit, stats, wake, the slab loan, the node and authorization
+calls (thin over the link module) and the helpers the modules call are in
+`engine.c`. It names no store or snapshot symbol, so a program that
+drives only the link and stream modules, with doubles for the snapshot
+hooks the stream module calls (`tests/unit/stream.c`), links without
+`snapshot.o`.
 
 The architecture, the executor seam in outline, and the ownership and
 memory models are in [io/overview.md](overview.md). The executor and its
@@ -71,8 +75,9 @@ have their own docs: [io/link.md](link.md), [io/stream.md](stream.md),
     hold a file returns to the free list only when the `FILES_UPDATE` that
     empties it completes (decisions/link-descriptor-takeover).
 12. **Nothing is torn down under the kernel.** Detach waits for every
-    record and every op of the replica, and close reports `closed` only when
-    every slot is free (decisions/detach-and-close).
+    record and every forwarded op of the replica, and close reports
+    `closed` only when every slot is free and no slot clear is queued
+    (decisions/detach-and-close).
 13. **Forwarded data lives one call.** A forwarded op's data (a rail
     descriptor, a STATUS copy) stays valid until the caller's next
     `vsr_io_complete`, `vsr_io_poll` or `vsr_io_submit`
@@ -92,10 +97,16 @@ capacities it can never meet with `ELIMIT`. The sizing rules are in
   caller_slabs` slabs (decisions/pool-shares), at most 32768;
 - `slab_bytes` a multiple of the 4096-byte page, holding a stream chunk
   and its framing (decisions/engine-kernel-limits);
-- at least `2 * replicas + listen_count + links + streams` file slots, and
-  `replicas + 1` buffer regions;
+- at least `2 * replicas + listen_count + links + streams` file slots,
+  ending at or below 2^31 (a slot is an `int32_t`), and `replicas + 1`
+  buffer regions, ending at or below 2^16;
 - `batch` at least 5 (`VSR_IO_ENGINE_BATCH_MIN`), at most
-  `VSR_IO_LISTENERS_MAX` listen addresses and 2^23 replicas.
+  `VSR_IO_LISTENERS_MAX` (8) listen addresses and 2^23 replicas.
+
+A replica's plan adds its own: at most `VSR_IO_LEASE_REGIONS_MAX` (2^24)
+decode regions, and the core's and the store's verdicts on their options.
+At init and attach, a region smaller than its plan is `ELIMIT`, a
+misaligned one `EINVAL`.
 
 The engine's metadata region, page aligned, holds in order:
 
@@ -124,10 +135,10 @@ A replica's metadata region holds, in order:
 8. the store's and the snapshot module's bookkeeping.
 
 There are `input_leases + events` decode regions, each the largest of a
-decoded MESSAGE, a LOAD result and a snapshot checkpoint copy
-(decisions/message-and-load-leases). The tail region is the store's ring
-and superblocks, registered as buffer region `buffer_region_base + 1 +
-replica index`.
+decoded MESSAGE, a LOAD result and a snapshot checkpoint copy, rounded up
+to 16 bytes (decisions/message-and-load-leases). The tail region is the
+store's ring and superblocks, registered as buffer region
+`buffer_region_base + 1 + replica index`.
 
 ### The application boundary
 
@@ -139,8 +150,9 @@ a `struct vsr_event` plus the same.
 - Kind `VSR_IO_OP_CORE` carries a core op verbatim, with the pin and
   completion rules of `vsr.h`. The caller completes it with a CORE event of
   type COMPLETE and the same id. The engine forwards APPLY, READ_READY,
-  every SNAPSHOT_* op, REPLY (with the caller's route in `arg`) and RELEASE
-  of caller leases. It never copies a forwarded op's data.
+  every SNAPSHOT_* op, REPLY (with the caller's route in `arg`), RELEASE
+  of caller leases and any op type it does not know. It never copies a
+  forwarded op's data.
 - The engine consumes SEND, LOAD, STORE, SYNC, RECLAIM and RELEASE of its
   own leases. The snapshot ops go to the snapshot module first, which
   forwards them once its half is under way (decisions/joint-snapshot-ops;
@@ -182,13 +194,18 @@ until nothing moves; prepare, and add the caller's records; block in
 
 `vsr_io_run` is that iteration with three optional hooks, `complete`,
 `step` and `prepare` (decisions/ready-made-loop). It reads `now` once per
-iteration from the executor. It repeats poll, the step hook and submit
+iteration from the executor, then reaps up to `batch` completions: those
+with the engine's owner tag go to `vsr_io_complete` one at a time, the
+others to the `complete` hook. It repeats poll, the step hook and submit
 until the poll returns no op and no MORE, and the hook adds no event or
 submit takes none of them. Events the engine answers `AGAIN` wait, and the
 deadline becomes `now`. Events refused with `EINVAL` or `ELIMIT` are
-dropped and counted in `events_rejected`. It returns `stats.failure` once
-set, the executor's error from `submit_and_wait`, or OK once the engine is
-closed with no replica attached and an empty batch.
+dropped and counted in `events_rejected`. The `prepare` hook fills what
+the engine left of the batch, and an earlier deadline it returns wins. The
+wait asks for `wait_min_complete` completions (1 when zero) and passes
+`wait_min_ns`. It returns `stats.failure` once set, the executor's error
+from `submit_and_wait`, or OK once the engine is closed with no replica
+attached and an empty batch.
 
 ### vsr_io_complete
 
@@ -215,15 +232,17 @@ or prepare moves them by the time that passed (invariant 5).
 
 ### vsr_io_poll
 
+`now_ns` at or above `VSR_NO_DEADLINE` is `EINVAL`. Then:
+
 1. `vsr_io_engine_advance(now)`: the marked deadlines move by
-   `now - io->now`, and `io->now` becomes `max(io->now, now)`. The wake
-   flag and the ring's overflow mark are cleared.
+   `now - io->now`, and `io->now` becomes `max(io->now, now)`. The poll
+   then clears the wake flag and the ring's overflow mark.
 2. The due deadlines pop. LINK and DIAL go to `vsr_io_links_deadline`,
    STREAM to `vsr_io_streams_deadline`. CORE, FLUSH, SYNC and CAPTURE need
    no dispatch: TIME, the store's poll and the snapshot module's poll
    check their own.
 3. `vsr_io_links_poll` and `vsr_io_streams_poll`.
-4. Per attached replica:
+4. Per attached replica, STOPPED included:
    1. the store's and the snapshot module's polls;
    2. the deferred completions that are due move into the internal ring;
    3. while OPENING or RUNNING, the step loop;
@@ -247,7 +266,8 @@ or prepare moves them by the time that passed (invariant 5).
    `STATE_CHANGED`, and arms the replica's CORE deadline at
    `update.deadline_ns`.
 
-Then, when the core refused the event at `consumed`:
+Then, when `vsr_step_many` returned an error and so refused the event at
+`consumed`:
 
 - TIME: TIME ends for this poll.
 - an internal completion (an engine or module bug): dropped, its lease
@@ -257,13 +277,16 @@ Then, when the core refused the event at `consumed`:
   (the event stays while the ring has no room for it, and the poll reports
   MORE).
 
-Each drop is counted in `events_rejected`.
+Each drop is counted in `events_rejected` and in the replica's
+`rejected`.
 
 When the core reports `INPUT_BLOCKED` at a MESSAGE or a caller's other
 event, that queue sits out the rest of the poll while the others, TIME
-included, go on. Blocked at an internal completion or a priority event,
-the replica's steps end for this poll. The loop also ends when a step
-consumed nothing, emitted nothing and reported no MORE.
+included, go on. Blocked at an internal completion, a priority event or
+TIME, the replica's steps end for this poll without MORE. The loop also
+ends when a step consumed nothing, emitted nothing and reported no MORE,
+or when there is no event left to offer and the last step reported no
+MORE.
 
 Completions and STOP come first because the core reserves capacity for
 them and they release resources. TIME comes last, so a message in the same
@@ -284,7 +307,7 @@ then every STORE, then SYNC and RECLAIM, then the rest in emission order
 | SNAPSHOT_CAPTURE, FETCH, SYNC, DROP | the snapshot module; a status it returns completes later with that status, `EINVAL` with FAILED |
 | RELEASE of an engine lease | resolved; while LEASED, the store's pin (if any) and then the lease are released; otherwise counted in `releases_rejected` |
 | REPLY | forwarded; a status other than OK ends the client's admission (`vsr_io_store_replied`; decisions/admission-in-flight-flag) |
-| APPLY, READ_READY, SNAPSHOT_INSTALL, RELEASE of a caller lease | forwarded verbatim |
+| APPLY, READ_READY, SNAPSHOT_INSTALL, RELEASE of a caller lease, any other type | forwarded verbatim |
 
 "Later" is `vsr_io_engine_complete_later`: the replica's deferred ring,
 due `retry_ns` after `io->now` (invariant 4). The ring holds one entry per
@@ -306,11 +329,13 @@ Events are taken in order. The first refusal stops the call with
 | CORE CLIENT_QUERY, READ, CHECKPOINT | `EINVAL` after a STOP; else queued, `AGAIN` when full |
 | COMPLETE (rail) | by `vsr_io_streams_op_kind(id)`: SERVE to `vsr_io_streams_served`, DATA to `vsr_io_streams_data_done`, else `vsr_io_links_handshake_done`; a stale id is `EINVAL` (decisions/stream-handles-and-op-ids) |
 | STREAM_OPEN, STREAM_WRITE, STREAM_CLOSE | `EINVAL` for an OPEN or WRITE without data; else the stream module, whose status stops the call; no RELEASE follows these leases (decisions/stream-op-leases) |
+| any other kind | `EINVAL` |
 
 ### vsr_io_prepare
 
 `capacity` must be at least 5: the listener chain, which never spans
-batches, and the `PROVIDE` record. In order:
+batches, and the `PROVIDE` record. A smaller one, or `now_ns` at or above
+`VSR_NO_DEADLINE`, is `EINVAL`. In order:
 
 1. `vsr_io_engine_advance(now)`, as the poll does.
 2. Provision: `vsr_io_pool_provide` moves the FREE slabs above the floor
@@ -335,22 +360,27 @@ so the loop comes straight back.
 
 ### Leases
 
-An engine lease is a decode region plus the slab reference or ring pin
-that backs it (decisions/message-and-load-leases). Its id is
-`VSR_IO_LEASE_ENGINE | replica << 40 | region << 16 | generation`, so a
-RELEASE routes without a lookup.
+An engine lease is a decode region plus, when one backs it, a slab
+reference or a ring pin (decisions/message-and-load-leases). A RECOVERY
+LOAD result and a snapshot checkpoint copy hold the region alone. Its id
+is `VSR_IO_LEASE_ENGINE | replica << 40 | region << 16 | generation`, with
+bit 63 the engine flag, 23 bits of replica, 24 of region and 16 of
+generation, so a RELEASE routes without a lookup.
 
-- `vsr_io_lease_alloc` takes a FREE entry, records the slab or pin, bumps
-  the generation and makes it QUEUED. A slab handed to a lease stops
-  counting against the reserve (`vsr_io_pool_handoff`).
+- `vsr_io_lease_alloc` takes the lowest FREE entry, records the slab,
+  bumps the generation, empties the region and makes it QUEUED; it returns
+  NONE when every entry is taken. A slab handed to a lease stops counting
+  against the reserve (`vsr_io_pool_handoff`). The store records a hot
+  LOAD's ring pin on the entry afterwards.
 - A MESSAGE's lease is taken at delivery: `vsr_io_engine_deliver` decodes
   the body into the region with one more reference on the receive slab,
   and returns false when no region is free (the link keeps the bytes). A
   body the codec rejects, or one naming another cluster, is dropped and
   counted in `frames_rejected`.
 - A LOAD result's lease is taken by the store at completion, over a cold
-  read's slab or a ring pin. The snapshot module takes one for a
-  checkpoint copy (decisions/snapshot-op-leases).
+  read's slab, a ring pin, or nothing for the RECOVERY result. The
+  snapshot module takes one for a checkpoint copy
+  (decisions/snapshot-op-leases).
 - An entry becomes LEASED when a step consumes its event. A RELEASE then
   drops the pin through the store, drops the slab reference and frees the
   region.
@@ -360,10 +390,13 @@ STREAM_END and STREAM_WRITTEN say their bytes are no longer read.
 
 ### Replica life cycle
 
-`vsr_io_attach` refuses a closing engine, a path outside 1 to 4095 bytes,
-a store the store module refuses, more than 8 `inflight_writes`, a frame
-larger than a slab (decisions/frame-fits-one-slab), a misaligned region
-and a cluster id another attached replica uses. Then it:
+`vsr_io_attach` refuses with `EINVAL` an engine not RUNNING, a path
+outside 1 to 4095 bytes, a misaligned region and a cluster id another
+attached replica uses (STOPPED included); with `ELIMIT` more than 8
+`inflight_writes`, a frame larger than a slab
+(decisions/frame-fits-one-slab) and a region smaller than its plan; with
+the core's or the store module's status the options they refuse; and with
+`EBUSY` a table with no FREE entry. Then it:
 
 1. registers the tail with `update_buffer`, the one executor call;
 2. runs `vsr_init` in the metadata region, and undoes the registration if
@@ -373,8 +406,9 @@ and a cluster id another attached replica uses. Then it:
 4. initializes the store and the snapshot module, disarms the CORE
    deadline, and makes the replica OPENING.
 
-The replica's deadline handles were bound at `vsr_io_init`. The first poll
-steps the core with TIME alone. Its RECOVERY LOAD opens the store
+The replica's deadline handles were bound at `vsr_io_init`. An OPENING
+replica already takes events and MESSAGEs, and the first poll steps its
+core with them and TIME. Its RECOVERY LOAD opens the store
 ([io/store.md](store.md)), and the first STATUS makes the replica RUNNING
 (decisions/replica-life-cycle).
 
@@ -382,28 +416,36 @@ A submitted STOP marks the replica stopping. From then on submit refuses
 its REQUEST, CLIENT_QUERY, READ and CHECKPOINT, and
 `vsr_io_engine_replica` no longer resolves it: inbound MESSAGEs are
 dropped and counted by the link module, and its files are not served.
-Events queued before the STOP meet the stopping core's refusal and are
-dropped as above. The STATUS that reports STOPPED makes the replica
-STOPPED.
+The caller's other events still queued meet the stopping core's refusal
+and are dropped as above, since the STOP, in the priority ring, reaches
+the core first. The STATUS that reports STOPPED makes the replica
+STOPPED, and a STOPPED replica is never stepped again.
 
-`vsr_io_detach` is `EBUSY` until the replica is STOPPED, no forwarded op
-names it, its store has no packed bytes left to write (unless the store is
-not open or has latched an error), and no deferred completion waits. Then
-`vsr_io_snapshots_close` and `vsr_io_store_close` must both succeed: they
-are `EBUSY` while a record of theirs is in flight. Then detach:
+`vsr_io_detach` is `EINVAL` for a FREE entry, and `EBUSY` until the
+replica is STOPPED, no forwarded op names it, its store has no packed
+bytes left to write (unless the store is not READY or has latched an
+error), and no deferred completion waits. Then `vsr_io_snapshots_close`
+and `vsr_io_store_close` must both succeed, in that order: each is
+`EBUSY` while work of its own is in flight (a record, and for the
+snapshot module a serve, a writer or a reader). A snapshot module closed
+by a detach that the store then refuses stays closed, and the next
+detach finds it so. Then detach:
 
 1. queues the clear of the log's slot (the snapshot module queued the
    directory's and its files');
-2. frees the leases of the queued MESSAGEs and completions, and every
-   engine lease left;
-3. unregisters the tail, disarms the replica's four deadlines, and frees
-   the entry.
+2. frees the leases of the queued MESSAGEs and completions, empties the
+   caller's two rings without a RELEASE op, and frees every engine lease
+   left;
+3. unregisters the tail, ignoring the executor's result, disarms the
+   replica's four deadlines, and frees the entry.
 
-The store drops its queued core ops at close without completing them. None
-is left: a core is STOPPED only with every op completed, and the engine
-fed every completion queued before that STATUS. The core stays in the
-caller's region for `vsr_deinit`, and `vsr_io_replica_core` still returns
-it.
+The store's close completes none of its queued core ops. None is left,
+which debug builds assert: a core is STOPPED only with every op completed,
+and the engine fed every completion queued before that STATUS. The core
+stays in the caller's region for `vsr_deinit`, and `vsr_io_replica_core`
+still returns it. `vsr_io_replica_status` zeroes both statuses for a
+detached replica, and `vsr_io_replica_find` resolves an attached one by
+cluster and replica id.
 
 ### Close and deinit
 
@@ -414,7 +456,9 @@ once. The engine is CLOSED, and `vsr_io_stats.closed` set, when every slot
 is free, every link FREE, no stream active and no slot clear left
 (decisions/detach-and-close). Each poll, prepare and completion batch
 checks. `vsr_io_deinit` is `EBUSY` until then, and then unregisters the
-buffer ring and the pool region.
+buffer ring and the pool region. It does both whatever the executor
+answers, returns the first error, and takes the ring's slabs back either
+way (`vsr_io_pool_ring_lost`).
 
 ### STATUS and stats
 
@@ -426,8 +470,9 @@ pending and the poll reports MORE.
 `vsr_io_get_stats` copies `io->stats`, which the modules count into
 directly, and fills `replicas`, `links`, `links_pending`, `streams`,
 `slabs_free` and `closed` from the tables. `releases_rejected`,
-`events_rejected` and the slot table's `rejected` are internal counters
-the unit tests read.
+`events_rejected` (the core's refusals and the events `vsr_io_run` drops
+at submit), the replica's `rejected` and the slot table's `rejected` are
+internal counters the unit tests read.
 
 ### Pool
 
@@ -462,8 +507,11 @@ it decides, and the engine turns its decisions into records.
 - **Starvation.** `starved` records a receive that ended `-ENOBUFS`.
   `was_starved` reports it once the ring holds a buffer again, so the link
   module re-arms its receives. The flag outlives a ring loss.
-- **Ring loss.** `vsr_io_pool_ring_lost` returns every KERNEL slab. The
-  engine calls it at `vsr_io_deinit`, after unregistering the ring.
+- **Ring loss.** `vsr_io_pool_ring_lost` returns every KERNEL slab, FREE
+  or HELD by its references, and stops provision. The engine calls it at
+  `vsr_io_deinit`, after unregistering the ring.
+- **Order.** The free list is last in, first out; init hands out slab 0
+  first.
 
 ### Slots
 
@@ -484,8 +532,9 @@ free list, so dispatch is an index, never a lookup.
 - A LINK chain sharing a slot expects one completion per record that
   completes on success. After a failure, the chain's `-ECANCELED` rest may
   find the slot freed, and is stale.
-- Freeing bumps the generation, so a late completion of a recycled slot
-  (a cancelled multishot's last CQE, say) is stale.
+- Freeing bumps the generation, modulo 2^24, so a late completion of a
+  recycled slot (a cancelled multishot's last CQE, say) is stale. The free
+  list is last in, first out.
 
 The table holds 8 spares, the listeners, 7 per link (receive, shutdown,
 connect, 4 sends held until their NOTIFs), `stream_window + 2` per stream
@@ -501,8 +550,8 @@ STREAM per stream, CAPTURE per replica. A binary heap keyed by (time,
 handle) gives O(log n) arm and disarm and O(1) earliest. Arming
 `VSR_NO_DEADLINE` disarms. A pop disarms the entry.
 
-While `rebasing` is set, an arm marks its entry. A later arm or disarm
-outside `rebasing` unmarks it. `vsr_io_deadlines_rebase(delta)` moves each
+While `rebasing` is set, an arm marks its entry. A disarm, or an arm
+outside `rebasing`, unmarks it. `vsr_io_deadlines_rebase(delta)` moves each
 marked entry by `delta`, saturating below `VSR_NO_DEADLINE`, and clears
 the marks (decisions/engine-kernel-for-links).
 
@@ -521,19 +570,28 @@ clear is queued or in flight.
 ### Entropy and wake
 
 `vsr_io_init` seeds a xoshiro256\*\* generator once with 32 bytes of the
-executor's `random`. `vsr_io_engine_random` draws link nonces, snapshot
-ids and the store's generation from it (decisions/engine-entropy).
+executor's `random`, replacing an all-zero seed with a constant.
+`vsr_io_engine_random` draws link nonces, snapshot ids and the store's
+generation from it (decisions/engine-entropy). The values are unique, not
+secret.
+
 `vsr_io_wake` sets `wake_pending` with a release store, and calls the
 executor's `wake`. It is the only cross-thread write into the engine, and
-the poll clears the flag.
+the poll clears the flag with an acquire exchange. Nothing else reads the
+flag: the executor's wake ends the loop's wait, and the poll that follows
+finds nothing new.
 
 ## Edges
 
 - **Core** (`include/vsr.h`): the engine is a driver. It honours the
   core's event order, its pin and completion rules, and its STOP contract.
 - **Executor** ([io/uring.md](uring.md)): the engine sees only records,
-  completions and the setup calls. Registration at run time goes out as
-  `FILES_UPDATE` and `PROVIDE` records.
+  completions and the calls of invariant 1. Registration from the four
+  entry points goes out as `FILES_UPDATE` and `PROVIDE` records; attach
+  and detach register and unregister a tail with `update_buffer`
+  directly. `vsr_io_init` requires every executor operation, though the
+  engine calls only `now`, `random`, `reap`, `submit_and_wait`,
+  `update_buffer`, `buffer_ring` and `wake`.
 - **Link module** ([io/link.md](link.md)): it plans sends, receives and
   handshakes, consumes its own slots, delivers MESSAGEs through
   `vsr_io_engine_deliver` after checking the sender's authorization
@@ -559,7 +617,9 @@ the poll clears the flag.
 - **Malformed ops.** A malformed op completes FAILED, and a refused or
   evicted SEND completes RETRY, `retry_ns` later.
 - **Stale input.** Stale completions and stale RELEASEs are counted and
-  ignored. A bad caller lease or event is `EINVAL` at submit.
+  ignored. A bad caller lease or event is `EINVAL` at submit, as is a
+  missing argument at any entry point and a time at or above
+  `VSR_NO_DEADLINE` at poll or prepare.
 - **Setup failures.** A failed registration at init or attach undoes what
   it did and returns the executor's error. A page larger than 4096 bytes
   fails `vsr_io_init` at the buffer-ring registration
@@ -617,7 +677,8 @@ the poll clears the flag.
 - `vsr_io_run` drops `ELIMIT` events, so its caller cannot answer LIMIT
   (open/engine-run-drops-elimit).
 - A BUSY reply ends admission (open/engine-busy-reply-ends-admission).
-- A replica can reach STOPPED with caller events still queued
+- A replica can reach STOPPED with caller events still queued, and detach
+  drops their leases without a RELEASE
   (open/engine-stopped-queued-events).
 - No test reaches the skip after a blocked MESSAGE
   (open/test-engine-input-blocked-skip).

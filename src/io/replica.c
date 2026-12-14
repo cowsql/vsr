@@ -489,8 +489,8 @@ static bool forwarded_names(const struct vsr_io *io,
 }
 
 /* Write-behind bytes packed but not written yet: the next prepare issues
- * them, so detach waits unless the store no longer writes (fenced,
- * memory-only). */
+ * them, so detach waits unless the store no longer writes (not READY, or
+ * an error latched). */
 static bool store_unwritten(const struct vsr_io_store *store)
 {
     struct vsr_io_store_status status;
@@ -502,8 +502,8 @@ static bool store_unwritten(const struct vsr_io_store *store)
     return status.unwritten_bytes > 0;
 }
 
-/* A queued event's engine lease (a MESSAGE not taken by the stopped core)
- * goes back with its slab reference. */
+/* A queued event's engine lease (a MESSAGE not taken by the stopped core,
+ * or a queued completion's) goes back with its slab reference. */
 static void release_queued(struct vsr_io_replica *replica,
                            struct vsr_io_queued_event *ring, uint32_t *head,
                            uint32_t *count, uint32_t capacity)
@@ -535,8 +535,8 @@ int vsr_io_detach(struct vsr_io_replica *replica)
         replica->deferred_count > 0) {
         return VSR_EBUSY;
     }
-    /* vsr_io_store_close drops the store's queued core ops without a
-     * completion (store review). None is left: the core is STOPPED only
+    /* vsr_io_store_close completes none of the store's queued core ops.
+     * None is left: the core is STOPPED only
      * with every op completed (core.c maybe_stopped), and the engine fed
      * every completion the store queued before the STATUS that reported
      * it. */
@@ -554,8 +554,8 @@ int vsr_io_detach(struct vsr_io_replica *replica)
         return rc;
     }
     if (file_slot != NONE) {
-        /* The log's slot (store-phase-1: read before the close clears it),
-         * emptied by the engine's next prepare
+        /* The log's slot (read before the close resets it), emptied by
+         * the engine's next prepare
          * (decisions/link-descriptor-takeover). */
         vsr_io_engine_slot_clear(io, file_slot);
     }
