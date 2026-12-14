@@ -196,7 +196,7 @@ static void fetch_by_stream(struct iow_group *g)
  * the file as the learner's client base and INSTALL takes the digest.
  * The fetched file is byte for byte the member's, the learner's store
  * knows every client, and after a crash the learner recovers the anchor's
- * clients file with its log (decision 90). */
+ * clients file with its log (decisions/base-file-at-recovery). */
 static void test_fetch_restore(void)
 {
     struct iow_group g;
@@ -313,7 +313,7 @@ static void test_sync_drop(void)
 }
 
 /* -------------------------------------------------------------------------
- * A corrupt source (decision 123)
+ * A corrupt source (decisions/snapshot-fetch)
  * ---------------------------------------------------------------------- */
 
 static void corrupt_files(const struct iow_app *app)
@@ -384,7 +384,7 @@ static void test_corrupt_source(void)
 }
 
 /* -------------------------------------------------------------------------
- * An outcome decided in the module's prepare (decision 122)
+ * An outcome decided in the module's prepare (decisions/snapshot-fetch)
  * ---------------------------------------------------------------------- */
 
 struct dir_match {
@@ -410,13 +410,14 @@ static bool app_failed(void *ctx)
 }
 
 /* A durable replica whose directory cannot be opened (twice: at attach and
- * the one retry a SNAPSHOT_SYNC earns, decision 119) checkpoints: the
- * clients file's fsync succeeds, the directory's cannot happen, and the
- * module decides the SYNC FAILED in its prepare, after the core's poll
- * and the links' prepare ran. It arms the replica's CAPTURE deadline at
- * the engine's time (122) so the loop comes straight back and the core
- * hears the failure (every non-OK SNAPSHOT_SYNC fences) within the same
- * instant, not at its next heartbeat, a second away here. */
+ * the one retry a SNAPSHOT_SYNC earns, decisions/snapshot-sync-and-drop)
+ * checkpoints: the clients file's fsync succeeds, the directory's cannot
+ * happen, and the module decides the SYNC FAILED in its prepare, after the
+ * core's poll and the links' prepare ran. It arms the replica's CAPTURE
+ * deadline at the engine's time (decisions/snapshot-fetch) so the loop comes
+ * straight back and the core hears the failure (every non-OK SNAPSHOT_SYNC
+ * fences) within the same instant, not at its next heartbeat, a second away
+ * here. */
 static void test_prepare_wake(void)
 {
     struct iow_node *n;
