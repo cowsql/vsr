@@ -9,13 +9,13 @@
 #include <stdint.h>
 
 /*
- * Store: the indexed log of one replica (docs/io-implementation.md, "Store"
- * and "Recovery"). A sans-IO planner over the on-disk layout of wire.h: it
- * consumes the core's LOAD, STORE, SYNC and RECLAIM ops in emission order,
- * packs records into the TAIL RING, keeps every index, plans writes,
- * flushes and reads as executor records through prepare, consumes their
- * completions, and queues the completions the core must see. It never
- * calls the executor and never allocates.
+ * Store: the indexed log of one replica (docs/design/io/store.md, and
+ * docs/design/io/store-format.md, "Recovery"). A sans-IO planner over the
+ * on-disk layout of wire.h: it consumes the core's LOAD, STORE, SYNC and
+ * RECLAIM ops in emission order, packs records into the TAIL RING, keeps every
+ * index, plans writes, flushes and reads as executor records through prepare,
+ * consumes their completions, and queues the completions the core must see. It
+ * never calls the executor and never allocates.
  *
  * Physical rules (decisions/blocks-never-rewritten and
  * decisions/freeing-floor):
@@ -242,9 +242,9 @@ struct vsr_io_trim_event {
     uint64_t log_begin;
 };
 
-/* Recovery state (section 6.4): one step at a time through prepare and
- * complete; the reads go into a pool slab, the superblocks into their
- * tail blocks, and the ring is scratch until the scan is over. */
+/* Recovery state (store-format.md, "Recovery"): one step at a time through
+ * prepare and complete; the reads go into a pool slab, the superblocks into
+ * their tail blocks, and the ring is scratch until the scan is over. */
 struct vsr_io_recovery {
     uint32_t stage;         /* Private stage enumeration. */
     uint32_t slot;          /* Segment slot whose header is read, then
@@ -472,14 +472,14 @@ void vsr_io_store_init(struct vsr_io_store *store, void *metadata,
  * Starts the asynchronous open: RECOVER opens and recovers, NEW and JOIN
  * create (an existing log is recovered under every mode: one with records
  * is reported to the RECOVERY load as a recovered row, which makes the
- * core fail NEW/JOIN as vsr.h requires; an empty one, like a missing log
- * under RECOVER, is NOT_FOUND and the store is READY over it,
+ * core fail NEW/JOIN as vsr.h requires; an empty one, like a missing log under
+ * RECOVER, is NOT_FOUND and the store is READY over it,
  * decisions/recover-missing-log). load_op is the core's RECOVERY LOAD, whose
  * completion carries the recovered row in a lease region, or the status:
- * CORRUPT for a log the scan cannot trust (section 6.4), FAILED for an I/O
- * error. The recovery wants the anchor's clients file through base_wanted (a
- * FULL replica with an anchor) before it completes; `read` carries nothing
- * recovery needs and is ignored.
+ * CORRUPT for a log the scan cannot trust (store-format.md, "Recovery"),
+ * FAILED for an I/O error. The recovery wants the anchor's clients file
+ * through base_wanted (a FULL replica with an anchor) before it completes;
+ * `read` carries nothing recovery needs and is ignored.
  */
 void vsr_io_store_open(struct vsr_io_store *store, uint32_t start_mode,
                        uint64_t load_op, const struct vsr_store_read *read);
@@ -586,11 +586,11 @@ uint32_t vsr_io_store_pin(struct vsr_io_store *store, uint64_t offset,
                           uint32_t length, uint32_t lease);
 void vsr_io_store_unpin(struct vsr_io_store *store, uint32_t pin);
 
-/* Floors and freeing (section 6.5): the floor is the lowest sequence any
- * reader still needs; free_segments frees every SEALED slot whose records
- * are all below it and completely written, marks the freed slots FREEING
- * until the superblock naming the new start segment completed, and never
- * frees a slot a queued cold load reads from. */
+/* Floors and freeing (store-format.md, "Freeing"): the floor is the lowest
+ * sequence any reader still needs; free_segments frees every SEALED slot whose
+ * records are all below it and completely written, marks the freed slots
+ * FREEING until the superblock naming the new start segment completed, and
+ * never frees a slot a queued cold load reads from. */
 uint64_t vsr_io_store_free_floor(const struct vsr_io_store *store);
 void vsr_io_store_free_segments(struct vsr_io_store *store);
 

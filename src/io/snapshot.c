@@ -22,7 +22,7 @@
 #include <sys/stat.h>
 
 /*
- * Snapshot module (docs/io-implementation.md, "Snapshots"): the clients
+ * Snapshot module (docs/design/io/snapshot.md): the clients
  * file and the joint snapshot ops. Everything here is a planner driven by
  * the engine's poll, prepare and complete; the executor records it emits
  * all use slot kind CLIENTS.
@@ -600,10 +600,11 @@ static bool result_copy(struct vsr_io_replica *rep,
 /* -------------------------------------------------------------------------
  * Clients-file records
  *
- * A record is a 40-byte header, result bytes padded to 8 and a CRC32C of
- * both. The reader bounds the announced length by the limits (and by the
- * bytes left before the trailer when the file size is known) before it
- * checksums anything (docs section 5.4), then verifies the CRC itself.
+ * A record is a 40-byte header, result bytes padded to 8 and a CRC32C of both.
+ * The reader bounds the announced length by the limits (and by the bytes left
+ * before the trailer when the file size is known) before it checksums anything
+ * (docs/design/io/store-format.md, "Clients file"), then verifies the CRC
+ * itself.
  * ---------------------------------------------------------------------- */
 
 /* Parses the record at `bytes` (avail bytes of it): OK with the decoded

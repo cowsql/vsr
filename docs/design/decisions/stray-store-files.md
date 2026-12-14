@@ -1,7 +1,7 @@
 # A directory's existing log is recovered; stray clients files wait for a listing
 
 Governs: `src/io/store.c`, `src/io/snapshot.c`, `tests/unit/store.c`
-Formerly: io-design 57, 92
+Formerly: 57, 92
 
 NEW and JOIN refuse a directory only through its `log`. An existing log
 is recovered under every start mode: one with records is reported to the

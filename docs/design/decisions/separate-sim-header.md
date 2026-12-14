@@ -1,7 +1,7 @@
 # The simulation has its own header, vsr-sim.h
 
 Governs: `include/vsr-sim.h`, `include/vsr-io.h`
-Formerly: io-design 9
+Formerly: 9
 
 The deterministic simulation is declared in `include/vsr-sim.h`, apart from
 the I/O contract in `include/vsr-io.h`. It provides a world (virtual clock,

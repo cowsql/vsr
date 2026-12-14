@@ -2717,9 +2717,9 @@ static void test_growth(void)
     harness_run();
     CHECK(disk.size == 2 * BLOCK + 3 * c.segment_bytes);
     CHECK(h.store->written == sequence - 1);
-    /* No fourth slot, and no RECLAIM ever: every floor keeps every slot,
-     * so the STORE that needs one fails with FAILED and the store fences
-     * (section 6.1). */
+    /* No fourth slot, and no RECLAIM ever: every floor keeps every slot, so
+     * the STORE that needs one fails with FAILED and the store fences
+     * (docs/design/io/store.md, "The tail ring"). */
     while (h.store->state == VSR_IO_STORE_READY) {
         uint64_t op = submit(txn_append(sequence, 4, 128));
 
@@ -5390,7 +5390,7 @@ static void test_client_base_moved(void)
  * An independent reading of the image
  *
  * What the format promises recovery finds, computed from the raw bytes by
- * the rules of docs/io-implementation.md sections 5 and 6.4
+ * the rules of docs/design/io/store-format.md
  * (decisions/recovery-successor-rule and decisions/durable-floor) and nothing
  * of the store's scanner: the random walk and the recovery fuzzer compare the
  * store's verdict with it.
@@ -5465,8 +5465,9 @@ static const unsigned char *checked_superblock(void)
     return best;
 }
 
-/* The header of `slot` when valid: magic, format, generation, a length
- * within the header blocks and the CRC before it (section 5.2). */
+/* The header of `slot` when valid: magic, format, generation, a length within
+ * the header blocks and the CRC before it (docs/design/io/store-format.md,
+ * "Segment header"). */
 static void checked_header(uint32_t slot, uint64_t generation,
                            struct checked_header *out)
 {
@@ -5490,8 +5491,8 @@ static void checked_header(uint32_t slot, uint64_t generation,
     out->floor = vsr_io_get_u64(b + 48);
 }
 
-/* The length of a CRC-valid record of `generation` at `at` with `left`
- * bytes to the segment's end (section 5.3), or 0. */
+/* The length of a CRC-valid record of `generation` at `at` with `left` bytes
+ * to the segment's end (docs/design/io/store-format.md, "Record"), or 0. */
 static uint32_t checked_record(const unsigned char *at, uint64_t left,
                                uint64_t generation)
 {
@@ -5548,11 +5549,11 @@ static void checked_sweep(const unsigned char *data, uint64_t from,
     }
 }
 
-/* A replayed change as the log sees it (section 6.3): an APPEND at the
- * log's end, a TRUNCATE dropping the ops from `first`, a TRIM moving the
- * begin (an empty log starts at the first op either names); IDENTITY and
- * HARD_STATE are the state a log with records needs. The walk never
- * RESTOREs, whose begin is in its payload. */
+/* A replayed change as the log sees it (docs/design/io/store.md, "Indexes"):
+ * an APPEND at the log's end, a TRUNCATE dropping the ops from `first`, a TRIM
+ * moving the begin (an empty log starts at the first op either names);
+ * IDENTITY and HARD_STATE are the state a log with records needs. The walk
+ * never RESTOREs, whose begin is in its payload. */
 static void checked_change(struct checked *c, uint32_t type, uint32_t count,
                            uint64_t first)
 {
@@ -5594,12 +5595,13 @@ static void checked_change(struct checked *c, uint32_t type, uint32_t count,
     }
 }
 
-/* The chain through the data of `slot` (step 5 of 6.4): a PAD to its
- * block's end skips, a valid record continues when it is the next
- * sequence with a run not below the last one; anything else inside a
- * block is the dead tail of the last valid record's block, swept for
- * floors and skipped (decisions/recovery-flush-and-resume), at a block boundary
- * it ends the chain; the rest of the slot is swept for floors. */
+/* The chain through the data of `slot` (docs/design/io/store-format.md,
+ * "Recovery", step 5): a PAD to its block's end skips, a valid record
+ * continues when it is the next sequence with a run not below the last one;
+ * anything else inside a block is the dead tail of the last valid record's
+ * block, swept for floors and skipped (decisions/recovery-flush-and-resume),
+ * at a block boundary it ends the chain; the rest of the slot is swept for
+ * floors. */
 static void checked_scan(struct checked *c, uint32_t slot, uint64_t generation)
 {
     const unsigned char *data = disk_image + slot_offset(slot);

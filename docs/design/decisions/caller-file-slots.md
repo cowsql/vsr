@@ -1,7 +1,7 @@
 # A caller's FILE stream write may not name one of the engine's file slots
 
 Governs: `src/io/stream.c`, `src/io/stream.h`, `include/vsr-io.h`
-Formerly: io-design 103
+Formerly: 103
 
 A caller stream's FILE write that names one of the engine's file slots,
 `[file_slot_base, file_slot_base + file_slots)`, is `EINVAL`. A library

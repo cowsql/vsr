@@ -1,7 +1,7 @@
 # The pool has three shares: the engine's reserve, the caller's and the ring's
 
 Governs: `src/io/pool.c`, `src/io/pool.h`, `src/io/engine.c`, `src/io/engine.h`, `include/vsr-io.h`, `tests/unit/pool.c`, `tests/unit/engine_tables.c`, `tests/unit/snapshot.c`
-Formerly: io-design 54, 127
+Formerly: 54, 127
 
 The pool's slabs fall into three shares:
 

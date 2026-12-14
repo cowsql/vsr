@@ -18,7 +18,8 @@
 
 /*
  * Store: the tail ring, the write pipeline and the file life cycle
- * (docs/io-implementation.md, section 6). This file is delivered in
+ * (docs/design/io/store.md; the format and recovery are
+ * docs/design/io/store-format.md's). This file is delivered in
  * phases; the parts of later phases are marked "Phase N" and left as stubs
  * that keep every earlier behaviour honest:
  *   1. layout and checks, NEW/JOIN creation, packing into the ring,
@@ -37,14 +38,14 @@
  * log path. The tail region is the ring [cache_bytes] followed by the two
  * superblock blocks.
  *
- * Ring invariants (section 6.1): head is the unwrapped offset of the next
- * packed byte and file_head its file offset; every extent maps a ring
+ * Ring invariants (store.md, "The tail ring"): head is the unwrapped offset of
+ * the next packed byte and file_head its file offset; every extent maps a ring
  * range to a file range with block boundaries coinciding, so a write of
- * [begin, end) inside one extent goes from ring + begin % size to the
- * file at extent.file_offset + (begin - extent.ring_offset); issued <=
- * head, and every byte below issued belongs to a planned write or to a
- * ring gap skipped at a wrap; writes complete out of order but `written`
- * and written_ring advance over the contiguous prefix in issue order.
+ * [begin, end) inside one extent goes from ring + begin % size to the file at
+ * extent.file_offset + (begin - extent.ring_offset); issued <= head, and every
+ * byte below issued belongs to a planned write or to a ring gap skipped at a
+ * wrap; writes complete out of order but `written` and written_ring advance
+ * over the contiguous prefix in issue order.
  */
 
 #define NONE VSR_IO_INDEX_NONE
@@ -80,8 +81,8 @@ enum file_op {
     FILE_STAT      /* Recovery STATX of the log for its size. */
 };
 
-/* Recovery (section 6.4), in order; prepare_recovery advances through the
- * stages that need no I/O and issues one record for the others. */
+/* Recovery (store-format.md, "Recovery"), in order; prepare_recovery advances
+ * through the stages that need no I/O and issues one record for the others. */
 enum recovery_stage {
     RECOVERY_NONE,
     RECOVERY_STAT,        /* STATX of the log: its size. */
@@ -146,7 +147,8 @@ enum base_state {
 enum base_kind {
     BASE_PUBLISH,
     BASE_RESTORE,
-    BASE_RECOVERY /* The anchor's file after the scan (section 6.4). */
+    BASE_RECOVERY /* The anchor's file after the scan (store-format.md,
+                     "Recovery"). */
 };
 
 /* -------------------------------------------------------------------------
@@ -1281,7 +1283,7 @@ static bool keep_none(const struct vsr_io_client *entry)
 }
 
 /* -------------------------------------------------------------------------
- * Op ring, versions and the trim history (section 6.3)
+ * Op ring, versions and the trim history (store.md, "Indexes")
  * ---------------------------------------------------------------------- */
 
 static struct vsr_io_op_ref *op_slot(const struct vsr_io_store *store,
@@ -1528,7 +1530,7 @@ static void base_apply(struct vsr_io_store *store, struct vsr_id id,
 }
 
 /* -------------------------------------------------------------------------
- * Index application (section 6.3)
+ * Index application (store.md, "Indexes")
  * ---------------------------------------------------------------------- */
 
 static int32_t apply_append(struct vsr_io_store *store, uint64_t sequence,
@@ -1869,9 +1871,9 @@ static int32_t record_changes(const unsigned char *bytes, uint32_t length,
     return VSR_IO_OK;
 }
 
-/* Applies one packed record to the indexes (section 6.3) from its bytes:
- * the ring copy of a STORE, or a recovery slab. False with the status to
- * fail with: CORRUPT for bytes the codec rejects or a change that
+/* Applies one packed record to the indexes (store.md, "Indexes") from its
+ * bytes: the ring copy of a STORE, or a recovery slab. False with the status
+ * to fail with: CORRUPT for bytes the codec rejects or a change that
  * contradicts the log, FAILED for an index at capacity. */
 static bool index_apply(struct vsr_io_store *store, uint64_t offset,
                         uint32_t length, const unsigned char *bytes,
@@ -1987,8 +1989,8 @@ static void store_abort(struct vsr_io_store *store,
 
 /* Tries to pack the head STORE: the base file it may wait for, the
  * segment fit, the slot supply (freeing, then growth), the pinned-floor
- * and write-behind holds (section 6.1 steps 1 to 4), then the copy and
- * the indexes (step 5). False when it must stay held, or when it was
+ * and write-behind holds (store.md, "Packing", checks 1 to 4), then the
+ * copy and the indexes. False when it must stay held, or when it was
  * failed and the store fenced. */
 /* The bytes n record bytes take in the current segment: n, plus the
  * padding that closes the ring's last block when they do not fit before
@@ -2121,7 +2123,8 @@ int vsr_io_store_store(struct vsr_io_store *store, uint64_t op,
         return VSR_EINVAL;
     }
     if (rc != VSR_OK || bytes > store->max_record_bytes) {
-        /* Impossible for a core within its limits (section 5.3). */
+        /* Impossible for a core within its limits (store-format.md,
+         * "Record"). */
         complete(store, op, VSR_IO_FAILED, NONE, NULL);
         store_fail(store, VSR_IO_FAILED);
         return VSR_OK;
@@ -2533,12 +2536,12 @@ static void superblock_done(struct vsr_io_store *store, uint64_t floor,
         store->slots = file_slots(store);
         store->growth = GROWTH_NONE;
     }
-    /* The superblock naming a present start segment is written: the
-     * slots freed before this write may be reused once it is on media,
-     * which O_DSYNC made it, and which in FDATASYNC mode a flush issued
-     * from now on makes it (section 6.5, decisions/freeing-floor). A slot freed
-     * after it was issued set superblock_dirty again and waits for the
-     * next write. */
+    /* The superblock naming a present start segment is written: the slots
+     * freed before this write may be reused once it is on media, which O_DSYNC
+     * made it, and which in FDATASYNC mode a flush issued from now on makes it
+     * (store-format.md, "Freeing"; decisions/freeing-floor). A slot freed
+     * after it was issued set superblock_dirty again and waits for the next
+     * write. */
     if (store->superblock_dirty != 0) {
         return;
     }
@@ -2588,10 +2591,10 @@ static void file_done(struct vsr_io_store *store, uint32_t op, uint64_t cookie,
         }
         store->state = VSR_IO_STORE_CREATING;
         if (store->start_mode == VSR_START_RECOVER) {
-            /* Nothing survives: the core hears so at once (section 6.4)
-             * and the empty log is created for the warm-up that may
-             * follow (decisions/recover-missing-log); its STOREs are held until
-             * then. */
+            /* Nothing survives: the core hears so at once (store-format.md,
+             * "Recovery") and the empty log is created for the warm-up that
+             * may follow (decisions/recover-missing-log); its STOREs are held
+             * until then. */
             complete(store, store->recovery.load_op, VSR_IO_NOT_FOUND, NONE,
                      NULL);
             store->recovery.load_op = 0;
@@ -2695,7 +2698,7 @@ static uint32_t segment_of(const struct vsr_io_store *store, uint64_t offset)
  * rewritten, and a reused one holds later sequences only, whose ring
  * extents cover the old record's file range with other bytes. Only a
  * client's completed record outlives its segment: the base term of the
- * floor frees it once the base file holds it (section 6.5). */
+ * floor frees it once the base file holds it (store-format.md, "Freeing"). */
 static bool record_live(const struct vsr_io_store *store, uint64_t offset,
                         uint64_t sequence)
 {
@@ -3314,7 +3317,7 @@ int vsr_io_store_load(struct vsr_io_store *store, uint64_t op,
 }
 
 /* -------------------------------------------------------------------------
- * Recovery (section 6.4)
+ * Recovery (store-format.md, "Recovery")
  *
  * An existing log is recovered one executor record at a time: STATX for
  * the size, the two superblock blocks, every slot's header, then the
@@ -4219,9 +4222,9 @@ void vsr_io_store_open(struct vsr_io_store *store, uint32_t start_mode,
     store->run = 1;
 }
 
-/* One creation step, derived from the state (section 6.4 step 1): the
- * FALLOCATEs one slot at a time, both superblocks, then the first
- * segment's header through the write planner. */
+/* One creation step, derived from the state (store-format.md, "Recovery", a
+ * missing log): the FALLOCATEs one slot at a time, both superblocks, then the
+ * first segment's header through the write planner. */
 static bool prepare_create(struct vsr_io *io, uint32_t replica,
                            struct vsr_io_store *store, struct vsr_io_sqe *sqe)
 {
@@ -4687,7 +4690,7 @@ void vsr_io_store_status(const struct vsr_io_store *store,
 }
 
 /* -------------------------------------------------------------------------
- * RECLAIM and freeing (section 6.5)
+ * RECLAIM and freeing (store-format.md, "Freeing")
  * ---------------------------------------------------------------------- */
 
 int vsr_io_store_reclaim(struct vsr_io_store *store, uint64_t op,

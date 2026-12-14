@@ -1,7 +1,7 @@
 # An older row's client table is rebuilt by the core, not checked by the store
 
 Governs: `src/io/store.c`
-Formerly: io-design 126
+Formerly: 126
 
 Media corruption above the floor on media can bring back an older row
 than the last one written: the residual of decisions/durable-floor,

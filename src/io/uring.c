@@ -114,7 +114,8 @@ enum {
                    VSR_IO_SQE_SKIP_SUCCESS | VSR_IO_SQE_DIRECT
 };
 
-/* Every feature the executor relies on (design section 2); init refuses a
+/* Every feature the executor relies on (docs/design/io/uring.md, "Platform
+ * baseline"); init refuses a
  * kernel lacking one with -ENOSYS. SINGLE_MMAP: one mapping holds both
  * rings; NODROP: the CQ overflows into a list instead of dropping; EXT_ARG
  * and MIN_TIMEOUT: the wait argument with a timeout and a minimum wait;

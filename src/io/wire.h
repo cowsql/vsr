@@ -7,7 +7,7 @@
 
 /*
  * Byte layouts shared by the network codec, the store and the clients file
- * (docs/io-implementation.md, "Wire format" and "Store format"). Every
+ * (docs/design/io/codec.md and docs/design/io/store-format.md). Every
  * layout is little-endian with natural alignment and every structure here
  * is a multiple of 8 bytes, so that a sequence of them stays 8-aligned and
  * blobs, which follow their header and are padded to 8, keep the next header
@@ -279,9 +279,11 @@ struct vsr_io_wire_library_request {
 /*
  * Superblock, one per block at file offsets 0 and block_bytes. The two
  * copies are written alternately; the valid one with the greater revision
- * wins. Written at creation, when the start segment changes, and when slots
- * grow; never per transaction. crc covers bytes [0, offsetof(crc)). The rest
- * of the block is zero.
+ * wins. Written at creation, at recovery, once the IDENTITY change of
+ * transaction 1 is packed, when slots grow, whenever a slot frees, and for
+ * the idle floor (decisions/log-format, decisions/durable-floor); never per
+ * transaction (docs/design/io/store-format.md, "Superblock"). crc covers
+ * bytes [0, offsetof(crc)). The rest of the block is zero.
  */
 struct vsr_io_wire_superblock {
     uint32_t magic;  /* VSR_IO_SUPERBLOCK_MAGIC */
@@ -364,13 +366,14 @@ struct vsr_io_wire_hard_state {
  * sequence acknowledged to the core when the record was packed: recovery
  * takes the maximum of it over every valid record, with the superblock's
  * and the segment headers' durable_floor, as the prefix that must be
- * intact (docs/io-implementation.md, "Recovery"; decisions/durable-floor). A
- * PAD is a vsr_io_wire_pad whose length runs to the next block boundary; when
- * fewer than 8 bytes remain in a block they are zero and the scanner skips to
- * the next block without a marker. The scanner stops at the first header whose
- * magic is neither RECORD nor PAD, whose CRC fails, whose generation differs,
- * whose sequence is not the expected next one, or whose run is below the
- * run of the record before it, when that header lies at a block boundary;
+ * intact (docs/design/io/store-format.md, "Recovery";
+ * decisions/durable-floor). A PAD is a vsr_io_wire_pad whose length runs to
+ * the next block boundary; records, headers and blocks are all multiples of
+ * 8, so a PAD always fits. A header whose magic is neither RECORD nor PAD,
+ * whose CRC fails, whose generation differs, whose sequence is not the
+ * expected next one, or whose run is below the run of the record before it
+ * ends the chain's walk of its segment when it lies at a block boundary, and
+ * the chain goes on in the successor (decisions/recovery-successor-rule);
  * inside a block such a header ends only the block, whose remaining bytes
  * are dead once writing resumed at the block after it, and the chain
  * continues with a record of the next sequence found there
@@ -378,7 +381,7 @@ struct vsr_io_wire_hard_state {
  * persisted block of a torn write once the block before it has been rewritten
  * by a later run; where the run goes up, the record's flushed must reach its
  * predecessor's sequence, which rejects the reverse splice
- * (decisions/log-format; docs/io-implementation.md, "Recovery").
+ * (decisions/log-format; docs/design/io/store-format.md, "Recovery").
  *
  * Change payloads, located by descriptor offset (from the record start) and
  * length:

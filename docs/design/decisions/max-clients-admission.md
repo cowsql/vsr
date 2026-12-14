@@ -1,7 +1,7 @@
 # `max_clients` is a deployment-wide limit that `vsr_io_submit` enforces with ELIMIT; the fence stays as an invariant
 
 Governs: `src/io/loop.c`, `src/io/store.h`, `src/io/store.c`, `include/vsr-io.h`
-Formerly: io-design 27
+Formerly: 27
 
 `max_clients` limits the clients of the whole deployment. The primary
 enforces it where requests enter: `vsr_io_submit` returns `ELIMIT` for a

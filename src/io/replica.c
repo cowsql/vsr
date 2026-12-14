@@ -14,8 +14,8 @@
 #include <string.h>
 
 /*
- * Replica life cycle (docs/io-implementation.md 7.7): the layout of a
- * replica's two regions, attach, detach and the status accessors.
+ * Replica life cycle (docs/design/io/engine.md, "Replica life cycle"): the
+ * layout of a replica's two regions, attach, detach and the status accessors.
  *
  * Metadata region, in offset order, every offset with checked arithmetic:
  *   1. the core arena (vsr_layout), first so that its alignment is the

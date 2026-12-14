@@ -17,7 +17,7 @@
 
 /*
  * Engine: struct vsr_io and struct vsr_io_replica, the loop entry points
- * and the op routing (docs/io-implementation.md, "Engine"). The engine
+ * and the op routing (docs/design/io/engine.md). The engine
  * owns the executor calls; every other module under src/io is a planner
  * that the engine drives through poll, prepare and complete.
  *
@@ -316,9 +316,10 @@ uint32_t vsr_io_engine_reserve(const struct vsr_io_limits *limits);
  * prepare. */
 void vsr_io_engine_check_closed(struct vsr_io *io);
 
-/* The routing of one core update (docs/io-implementation.md 7.3), exposed
- * for the unit tests: every LOAD, then every STORE, then SYNC and RECLAIM,
- * then the other ops in emission order (decisions/one-client-record-version).
+/* The routing of one core update (docs/design/io/engine.md, "Op routing"),
+ * exposed for the unit tests: every LOAD, then every STORE, then SYNC and
+ * RECLAIM, then the other ops in emission order
+ * (decisions/one-client-record-version).
  * The forwarded ring must have room for every forwarded op (vsr_io_poll bounds
  * the update's capacity by it). */
 void vsr_io_engine_route(struct vsr_io_replica *replica,

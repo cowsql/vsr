@@ -71,8 +71,9 @@ indexed storage and checkpoints, independently of the in-memory cache.
 - [Protocol contract](docs/protocol.md): quorums, message validation, recovery,
   reads, and membership transitions.
 - [Adapter reference](docs/vsr-api.md): driving, storage, snapshots, and failures.
-- [I/O layer design](docs/io-design.md): the io_uring host, its executor seam,
-  store, streams, client model, and the decision log behind them.
+- [I/O layer design](docs/design/io/overview.md): the io_uring host, its
+  executor seam, store, streams, and client model; the decisions behind them
+  are in [docs/design/decisions/](docs/design/decisions/).
 - [Internal design](docs/design/README.md): the design tree for those who
   change the code, including test layers, campaigns, and coverage of the
   validation matrix.

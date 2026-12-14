@@ -67,25 +67,12 @@ status reports. Git and the pull requests keep it.
 
 `tools/docs which PATH` names the area doc that covers a file, and the
 decisions and open records that name it. `tools/docs check` checks the
-tree: coverage, limits, links, citations and records.
+tree: coverage, limits, links, citations, records, decisions cited by
+number, and area docs left as stubs.
 
-`docs/design/` is being built. Most area docs are still stubs, marked
-`Status: not yet migrated`; a stub names the older sections that hold its
-design today, in these documents:
-
-- `docs/io-design.md` and `docs/io-implementation.md`: the I/O layer, the
-  simulation and the client.
-  - They mix current design with history.
-  - The decision log in `docs/io-design.md` section 10 is now the records
-    in `docs/design/decisions/`. Each record's `Formerly:` line names the
-    old numbers it absorbs, and code cites the records as
-    `decisions/<slug>`.
-- The core's internals have no internal design document yet. Read the code
-  with `DESIGN.md`, `docs/protocol.md` and `docs/vsr-api.md`.
-
-Open problems are records in `docs/design/open/`, one for each test in
-`XFAIL_TESTS` among them. Section 11 of each I/O document still holds the
-items those records were copied from, until those documents go.
+Decisions are records in `docs/design/decisions/`, cited as
+`decisions/<slug>`. Open problems are records in `docs/design/open/`, one
+for each test in `XFAIL_TESTS` among them.
 
 `docs/design/draft/` holds one older draft, which its owner will remove. Add
 nothing there.
@@ -103,8 +90,6 @@ nothing there.
   - 40 KiB for any other file.
 
   Split a document that would grow past its limit.
-  `docs/io-design.md` and `docs/io-implementation.md` are over the limit
-  and are being split; `docs/design/oversize` lists them.
 - Run `tools/docs check` (or `make check-docs`) before you finish. CI runs
   it on every pull request.
 - Don't grow lists. Add a file to a directory of records instead:

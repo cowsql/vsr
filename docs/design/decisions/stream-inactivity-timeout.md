@@ -1,7 +1,7 @@
 # A stream without progress for handshake_timeout_ns ends with RETRY on both sides
 
 Governs: `src/io/stream.c`, `src/io/stream.h`, `include/vsr-io.h`, `src/io/store.c`
-Formerly: io-design 56
+Formerly: 56
 
 A stream's inactivity timeout is `handshake_timeout_ns`; there is no option
 of its own. A stream that makes no progress for that long ends with `RETRY`

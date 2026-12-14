@@ -1,7 +1,7 @@
 # Recovery loads the anchor's clients file through the snapshot module
 
 Governs: `src/io/snapshot.c`, `src/io/store.c`, `src/io/store.h`, `tests/integration/snapshots.c`, `tests/unit/snapshot.c`
-Formerly: io-design 90
+Formerly: 90
 
 - At recovery the store asks for the anchor's clients file through
   `base_wanted`, kind RECOVERY. The snapshot module feeds the file through

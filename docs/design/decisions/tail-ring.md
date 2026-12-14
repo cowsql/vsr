@@ -1,7 +1,7 @@
 # The tail ring holds write-behind, pins, two records, two headers and a block
 
 Governs: `src/io/store.c`, `src/io/store.h`, `src/io/codec.h`, `tests/unit/store.c`
-Formerly: io-design 36, 69
+Formerly: 36, 69
 
 The tail ring is one block-aligned buffer of `cache_bytes`. It mirrors the
 file byte for byte over the ranges it holds: an extent maps a ring range

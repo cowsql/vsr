@@ -1,7 +1,7 @@
 # A link holds a bounded table of received runs and reassembles only the straddling frame
 
 Governs: `src/io/link.c`, `src/io/link.h`, `tests/integration/streams.c`
-Formerly: io-design 76, 139
+Formerly: 76, 139
 
 The unconsumed bytes of a link are its PARTIAL run plus, in arrival order,
 up to `links.held_per_link` later runs, each holding exactly one pool

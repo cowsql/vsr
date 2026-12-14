@@ -1,7 +1,7 @@
 # The stream module hands library streams to the snapshot module through three calls
 
 Governs: `src/io/snapshot.c`, `src/io/snapshot.h`, `src/io/stream.c`, `src/io/stream.h`
-Formerly: io-design 98
+Formerly: 98
 
 The stream module calls the snapshot module directly:
 

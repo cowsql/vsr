@@ -687,7 +687,7 @@ static void test_beside_group(void)
      * (VSR_IO_LINK_HELD runs, decisions/paused-stream-receive): the
      * simulation's socket takes a whole transfer at once and delivers it before
      * the pause's CANCEL lands, and a larger one closes the link -ENOBUFS
-     * (section 11). */
+     * (open/link-paused-stream-runs). */
     struct iow_stream_request big = iow_pattern(31, 60000, 4096);
     struct iow_stream_request other = iow_pattern(32, 150000, 3000);
     uint64_t view;
@@ -696,7 +696,7 @@ static void test_beside_group(void)
     /* The source ends once the socket buffer (256 KiB in the simulation)
      * took its bytes, then lingers handshake_timeout_ns for the
      * requester's close (decisions/stream-close-order): the drip below must fit
-     * in it (docs/io-implementation.md section 11). */
+     * in it (open/stream-source-linger). */
     iow.handshake_timeout_ns = 2000 * IOW_MS;
     g = iow_group_open(3, iow_cluster(20));
     primary = iow_group_primary(&g);

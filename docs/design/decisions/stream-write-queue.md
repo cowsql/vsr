@@ -1,7 +1,7 @@
 # A source queues stream_window writes and spends one window unit per chunk
 
 Governs: `src/io/stream.c`, `src/io/stream.h`, `include/vsr-io.h`, `tests/unit/stream.c`
-Formerly: io-design 95
+Formerly: 95
 
 - Up to `stream_window` STREAM_WRITE events queue per source stream.
   Beyond that, `vsr_io_streams_write` is `AGAIN`: resubmit after a

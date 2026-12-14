@@ -10,7 +10,7 @@
 /*
  * Payload pool: fixed-size slabs of the registered payload region, their
  * reference counts and the provided-buffer ring bookkeeping
- * (docs/io-implementation.md, "Pool"). A pure planner: it decides which
+ * (docs/design/io/engine.md, "Pool"). A pure planner: it decides which
  * slabs to hand to the kernel and records what completions report; the
  * engine turns its decisions into executor calls.
  *

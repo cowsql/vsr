@@ -1,7 +1,7 @@
 # One libvsr.a holds the core, the I/O layer, the simulation and the client
 
 Governs: `include/vsr-io.h`, `Makefile.am`, `vsr.pc.in`
-Formerly: io-design 32
+Formerly: 32
 
 One archive, `src/libvsr.a`, with one pkg-config file, `vsr.pc`, holds the
 core, the I/O engine, the io_uring executor, the simulation and the client.

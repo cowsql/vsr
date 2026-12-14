@@ -1,7 +1,7 @@
 # The store is plain files laid out like a device
 
 Governs: `src/io/store.c`, `include/vsr-io.h`
-Formerly: io-design 6
+Formerly: 6
 
 A group's store is files in its directory, never a block device. The log
 is one preallocated file, `log`, laid out the way a device would be: the

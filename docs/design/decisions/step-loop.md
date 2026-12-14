@@ -1,7 +1,7 @@
 # The step loop bounds each step by the forwarded ring's room and feeds at-once completions `retry_ns` later
 
 Governs: `src/io/loop.c`, `src/io/engine.c`, `src/io/engine.h`, `tests/unit/engine.c`, `tests/integration/engine.c`, `tests/regression/dead_backup_apply.c`
-Formerly: io-design 129
+Formerly: 129
 
 - Each `vsr_step_many` update's capacity is at most the room left in the
   forwarded ring (and at most the core's `operations`), so every op a step

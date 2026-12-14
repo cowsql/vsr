@@ -1,7 +1,7 @@
 # STREAM_END and STREAM_WRITTEN end the caller's stream leases, with no RELEASE op
 
 Governs: `src/io/stream.c`, `include/vsr-io.h`, `tests/unit/engine.c`
-Formerly: io-design 94
+Formerly: 94
 
 The engine emits no RELEASE op for the lease of a STREAM_OPEN (the request
 bytes) or of a STREAM_WRITE (the caller's buffers). The stream's STREAM_END

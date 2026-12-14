@@ -1,7 +1,7 @@
 # vsr-sim.h returns negative errnos, and advance counts only real events
 
 Governs: `include/vsr-sim.h`, `src/sim/world.c`, `src/sim/net.c`, `tests/integration/executor_conformance.c`, `tests/unit/sim_world.c`
-Formerly: io-design 59
+Formerly: 59
 
 - Every `int` function of `vsr-sim.h` that returns a status returns 0 or
   a negative errno: `-EINVAL` for a bad node or argument, `-ENOENT` for a

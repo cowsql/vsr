@@ -1,7 +1,7 @@
 # Link descriptors are raw until a chained FILES_UPDATE takes them into an engine slot
 
 Governs: `src/io/link.c`, `src/io/link.h`, `src/io/engine.c`, `src/io/engine.h`, `src/io/replica.c`, `src/io/snapshot.c`, `tests/unit/link.c`, `tests/unit/snapshot.c`, `tests/unit/stream.c`
-Formerly: io-design 72, 135
+Formerly: 72, 135
 
 A link's descriptor is raw until the link takes it over, then an engine
 file slot.

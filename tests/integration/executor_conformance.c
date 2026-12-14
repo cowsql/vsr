@@ -2,7 +2,7 @@
  * factories, run byte-identical over the deterministic simulation
  * (vsr-sim.h: node 0 is the executor under test, node 1 the peer) and over
  * the real io_uring executor (loopback sockets, a temporary directory). It
- * checks section 8 "Executor contract" of docs/io-implementation.md, as
+ * checks "The executor contract" of docs/design/io/uring.md, as
  * amended by decisions/executor-contract-conformance,
  * decisions/executor-close-and-unregister and decisions/sim-errors-and-advance,
  * row by row.

@@ -13,13 +13,14 @@
 /*
  * Engine kernel: the metadata layout, initialization, close and executor
  * registration of struct vsr_io, and the helpers every planner module
- * calls (docs/io-implementation.md, section 7). The replica life cycle
+ * calls (docs/design/io/engine.md). The replica life cycle
  * lives in replica.c and the loop entry points with the op routing in
  * loop.c: this file references no store or snapshot symbol, so a program
  * that only drives the link and stream modules (tests/unit/stream.c with
  * its snapshot doubles) links without snapshot.o.
  *
- * Metadata region, in offset order (docs/io-implementation.md, section 2):
+ * Metadata region, in offset order (docs/design/io/engine.md, "Sizing and
+ * memory"):
  *   1. pool bookkeeping: the provided-ring memory first, page aligned at
  *      the region base (which is why the region's alignment is the page),
  *      then the slab entries (vsr_io_pool_size)
@@ -642,7 +643,8 @@ void vsr_io_engine_check_closed(struct vsr_io *io)
 
 /* The link and stream shutdowns may come in either order
  * (decisions/stream-early-ends): every stream ends CANCELLED on this engine
- * whichever runs first. The links go first, as section 7.7 lists them. */
+ * whichever runs first. The links go first, as docs/design/io/engine.md,
+ * "Close and deinit", lists them. */
 int vsr_io_close(struct vsr_io *io)
 {
     if (io == NULL) {
@@ -774,9 +776,9 @@ vsr_io_forward(struct vsr_io *io, struct vsr_io_replica *replica, uint32_t kind)
     return entry;
 }
 
-/* Internal completions queue in arrival order and are fed before every
- * other event of the next poll (section 7.1). The ring holds one entry per
- * outstanding core op, so it never fills. */
+/* Internal completions queue in arrival order and are fed before every other
+ * event of the next poll (docs/design/io/engine.md, "vsr_io_poll"). The ring
+ * holds one entry per outstanding core op, so it never fills. */
 void vsr_io_engine_complete_core(struct vsr_io_replica *replica,
                                  const struct vsr_io_completion *completion)
 {
@@ -827,13 +829,12 @@ void vsr_io_engine_complete_later(struct vsr_io_replica *replica, uint64_t op,
     replica->deferred_count++;
 }
 
-/* Leases (section 7.6): an entry is a decode region plus the slab
- * reference or ring pin recorded for it. alloc records; the caller takes
- * the reference (a MESSAGE retains its receive slab, a cold LOAD hands
- * over the slab it acquired) and the store pins its ring range. release
- * drops the slab reference and frees the region; a ring pin is the
- * store's, released through vsr_io_store_release by the routing before
- * this call. */
+/* Leases (docs/design/io/engine.md, "Leases"): an entry is a decode region
+ * plus the slab reference or ring pin recorded for it. alloc records; the
+ * caller takes the reference (a MESSAGE retains its receive slab, a cold LOAD
+ * hands over the slab it acquired) and the store pins its ring range. release
+ * drops the slab reference and frees the region; a ring pin is the store's,
+ * released through vsr_io_store_release by the routing before this call. */
 uint32_t vsr_io_lease_alloc(struct vsr_io_replica *replica, uint32_t slab,
                             uint32_t pin)
 {

@@ -1,7 +1,7 @@
 # The conformance suite fixes the cases where the kernel decides
 
 Governs: `src/io/uring.c`, `src/io/uring.h`, `src/sim/exec.c`, `src/sim/net.c`, `src/sim/disk.c`, `tests/integration/executor_conformance.c`, `tests/unit/sim_world.c`, `tests/unit/uring_translate.c`
-Formerly: io-design 65
+Formerly: 65
 
 The contract settles these cases on both executors:
 
