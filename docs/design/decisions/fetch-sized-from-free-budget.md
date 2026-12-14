@@ -4,15 +4,18 @@ Governs: `src/transition.c`
 
 `fetch_budget` sizes each range GET_LOG or GET_STATE a transfer sends:
 
-- the byte limit is the payload budget free now, less the standing input
+- the budget is the payload budget free now, less the standing input
   progress reserve (`progress_bytes`);
 - it is never below `command_bytes + manifest_bytes`, the one entry every
   fetch may reserve, and never above `message_bytes`;
-- the entry limit is as many commands as fit beside the manifest, capped
-  at `batch_entries`.
+- the entry limit is as many commands as fit in that budget beside
+  `manifest_bytes`, capped at `batch_entries`;
+- the byte limit is `manifest_bytes` plus that many `command_bytes`.
 
-A chunk that no longer fits when it arrives is refused at admission, and
-the retry timer fetches it again, sized to the budget free then.
+A chunk that no longer fits when it arrives is not admitted (the core
+reports input blocked, or refuses one that could never fit beside the
+reserve). The retry timer fetches it again, sized to the budget free then,
+and the old chunk no longer matches the outstanding fetch.
 
 Why: a chunk is an input this replica must admit with its progress reserve
 intact. Asking for more than it can hold would make every large chunk
