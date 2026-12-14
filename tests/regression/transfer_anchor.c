@@ -17,8 +17,9 @@
  * the store answered NOT_FOUND, and the witness latched VSR_FAILURE_STORAGE.
  *
  * The scenario holds the witness's LOADs while both advertisements arrive.
- * Anchor publication must wait for the transfer to finish; afterwards the
- * witness adopts the anchor, trims, and the cluster converges. */
+ * Anchor publication must wait for the transfer to finish, so the pending
+ * comparison LOADs still find their entries; afterwards the witness adopts
+ * the anchor, trims, and the cluster converges. */
 
 enum { NODES = 4, PRIMARY = 0, DONOR = 1, OTHER = 2, WITNESS = 3 };
 
