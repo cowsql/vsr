@@ -13,9 +13,9 @@ freeing floor. The floor is the minimum of:
 - the client base plus one (decisions/base-files says what the base is);
 - the read floor of any capture still reading result bytes from the log.
 
-The slot must also be fully written, and no queued cold load may still
-read from it. Freeing kills the slot's ring extents, so the ring no longer
-answers for its file range.
+The slot must also be fully written, and no queued LOAD of the log may
+still read from it, a hot one included: freeing kills the slot's ring
+extents, so the ring no longer answers for its file range.
 
 The RECLAIM revision and the client base count as of the sequence on
 media: `flushed`, or `written` in DSYNC mode.

@@ -21,13 +21,16 @@ yet treated so: open/store-short-superblock-write). It is handled by
 - CONTINUE, meant for replicated mode: the store goes memory-only. It
   stops writing, flushing, growing and rewriting the superblock, and
   slots grow in the table without FALLOCATE. Every SYNC still queued, and
-  every later one a completed flush doesn't already satisfy, completes
-  `FAILED`. The store doesn't check the durability mode: under
-  `VSR_DURABLE` the next SYNC fails, which fences the replica.
+  every later one the sequence already on media (`flushed`, or `written`
+  in DSYNC mode) doesn't satisfy, completes `FAILED`. The store doesn't
+  check the durability mode: under `VSR_DURABLE` the next SYNC fails,
+  which fences the replica.
 
-A write, flush or superblock error while the log is being created fences
-the store under CONTINUE as under FENCE. The RECOVERY load, or the STOREs
-a RECOVER warm-up held, complete `FAILED`.
+A failed FALLOCATE is not a write error: whether it preallocates at
+creation or grows the file by a slot, it fences the store under CONTINUE
+as under FENCE. A write, flush or superblock error while the log is being
+created fences the store under CONTINUE as under FENCE. The RECOVERY
+load, or the STOREs a RECOVER warm-up held, complete `FAILED`.
 
 Why:
 

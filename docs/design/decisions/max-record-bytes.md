@@ -4,8 +4,9 @@ Governs: `src/io/store.c`, `src/io/codec.c`, `src/io/codec.h`, `src/io/cursor.c`
 Formerly: 37
 
 `max_record_bytes` is computed from the core limits: the largest record
-any transaction within them produces (`vsr_io_codec_record_limit`). A
-record fits one slab, plus two blocks of alignment, and one segment.
+any transaction within them produces (`vsr_io_codec_record_limit`).
+`vsr_io_store_check` requires a record to fit one slab with two blocks of
+alignment to spare, and one segment after its header.
 
 A cold LOAD reads the block-aligned range covering its records into one
 pool slab with one read. The batch is cut where it would exceed the slab,
