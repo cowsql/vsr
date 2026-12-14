@@ -8,15 +8,17 @@ caller's own loop, with hooks:
 
 - CQEs of the engine's owner tag go to `vsr_io_complete`, others to the
   complete hook.
-- Poll, the step hook and submit repeat until the poll returns nothing,
-  the hook adds nothing and the poll reports no MORE.
+- Poll, the step hook and submit repeat until the poll returns no op and
+  reports no MORE, and the hook adds no event or submit takes none of the
+  waiting events.
 - Events the engine answers `AGAIN` wait for the next round, whose
   deadline is then now. Events it refuses with `EINVAL` or `ELIMIT` are
-  dropped; the hook sees no status, and a caller that needs LIMIT answers
-  runs its own loop.
-- It returns `stats.failure` once set, the executor's negative errno, or
-  OK once the engine is closed with no replica attached and nothing left
-  to submit.
+  dropped and counted in `events_rejected`; the hook sees no status, and a
+  caller that needs LIMIT answers runs its own loop.
+- It returns `stats.failure` once set, the executor's negative errno from
+  `submit_and_wait`, or OK once the engine is closed with no replica
+  attached and its prepared batch, the hook's records included, is
+  empty.
 
 The data of a forwarded rail op (a STATUS copy, a handshake descriptor)
 lives in the ring entry and is valid until the next `vsr_io_complete`,

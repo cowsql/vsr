@@ -9,8 +9,9 @@ Every other CORE event queues in the `events` ring.
 `vsr_io_submit` refuses in this order:
 
 1. `EINVAL` for a replica not attached or STOPPED, an engine lease id,
-   data without a lease or a lease without data, TIME and MESSAGE, and
-   after a STOP every REQUEST, CLIENT_QUERY, READ and CHECKPOINT.
+   data without a lease or a lease without data, TIME and MESSAGE, a
+   REQUEST without data or with a zero client id, and after a STOP every
+   REQUEST, CLIENT_QUERY, READ and CHECKPOINT.
 2. `AGAIN` for a full ring, checked before a REQUEST's admission, so a
    refused REQUEST never takes a client-table place.
 3. `ELIMIT` for a REQUEST the store does not admit
@@ -18,7 +19,8 @@ Every other CORE event queues in the `events` ring.
 
 A COMPLETE of an op the snapshot module forwarded is consumed by the
 module during the call, and its lease is returned at once as a RELEASE op;
-the call returns `AGAIN` while the forwarded ring has no room for it.
+the call returns `AGAIN` while the forwarded ring has no room for it, and
+`EINVAL` when the module refuses the completion.
 
 Why: The core accepts a COMPLETE only for an op it emitted, so the
 priority ring's bound is the core's own: a caller within the core's
