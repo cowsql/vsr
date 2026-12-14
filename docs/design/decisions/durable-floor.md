@@ -7,25 +7,27 @@ Every record carries `flushed`, the durable sequence acknowledged to the
 core when it was packed. The superblocks and segment headers carry a
 `durable_floor` as well (decisions/log-format).
 
-Recovery's floor F is the maximum over the superblock, the segment
-headers and the `flushed` of every CRC-valid record of the generation
-anywhere in the file, not only of the replayed chain. Where the chain
+Recovery's floor F is the maximum over the superblock it chose, every
+valid segment header and the `flushed` of every CRC-valid record of the
+generation anywhere in the file, not only of the replayed chain. Where the chain
 ends in a slot, the rest of the slot is swept, and once the chain is over,
 every slot it never visited; a swept range is tried at every aligned
 position, so a record behind a torn one counts.
 
 Recovery reports `CORRUPT`, which fences the replica, when:
 
-- the chain ends at or below F (a bad range is read once more before it
-  is judged; decisions/recovery-successor-rule says where the chain ends);
+- the last sequence the chain replays is below F, so the first record it
+  lacks is at or below F (a bad range is read once more before it is
+  judged; decisions/recovery-successor-rule says where the chain ends);
 - a valid record's content contradicts the log, wherever it lies;
 - the recovered log has an op of `[log_begin, log_end)` that its scan did
   not replay.
 
 A bad record above F is the expected torn tail.
 
-The floor reaches media without waiting for the next record: when no
-record follows a flush within `flush_interval_ns` (100 ms when zero), an
+The floor reaches media without waiting for the next record: when a SYNC
+raises the acknowledged sequence above the floor last written and no
+record is packed after it for `flush_interval_ns` (100 ms when zero), an
 idle superblock write persists the new floor. In FDATASYNC mode the store
 flushes on its own behalf after any completed superblock write that raised
 the floor on record (the idle write, or a growth or freeing write carrying
