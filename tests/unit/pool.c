@@ -12,6 +12,16 @@
 #include <stdlib.h>
 #include <string.h>
 
+/*
+ * The payload pool (src/io/pool.h): its layout recounted from its entries,
+ * slab lookup, provision to the buffer ring without the reserve,
+ * incremental deliveries sharing a slab, slabs leaving the kernel, the
+ * reserve against callers and internal users, starvation and the loss of
+ * the ring, the caller's share and release (decisions/pool-shares), and
+ * the largest pool. The pool never touches slab bytes, so every byte keeps
+ * the pattern the test wrote.
+ */
+
 #define PAGE 4096u
 #define MAX_SLABS 16u
 #define MAX_HOLDERS 4096u
@@ -132,7 +142,7 @@ static void check_pool(const struct vsr_io_pool *pool)
     CHECK(lent == pool->caller_taken);
     CHECK(lent <= pool->caller_slabs);
     CHECK(internal == pool->internal_taken);
-    /* The unheld parts of both shares stay FREE (decisions 54 and 127). */
+    /* The unheld parts of both shares stay FREE (decisions/pool-shares). */
     floor = (pool->reserve > internal ? pool->reserve - internal : 0) +
             pool->caller_slabs - lent;
     CHECK(vsr_io_pool_floor(pool) == floor);
@@ -673,7 +683,7 @@ static void step_deliver(struct model *m, struct vsr_io_pool *pool,
 
     if (m->ring_count == 0) {
         /* A multishot RECV found the ring empty, or it was unregistered
-         * under it (decision 58): -ENOBUFS. */
+         * under it (decisions/executor-close-and-unregister): -ENOBUFS. */
         vsr_io_pool_starved(pool);
         m->starved = true;
         return;
@@ -876,8 +886,8 @@ static void run_model(struct test_random *random, uint32_t steps)
 }
 
 /*
- * Decision 54: provision leaves the part of the caller's share it does not
- * hold FREE, so with the ring as full as provision makes it the caller
+ * decisions/pool-shares: provision leaves the part of the caller's share it
+ * does not hold FREE, so with the ring as full as provision makes it the caller
  * still obtains exactly caller_slabs slabs; what the caller gives back
  * restores its share and never reaches the ring.
  */
@@ -948,7 +958,7 @@ static void test_caller_share(void)
     /* Internal users take the reserve first and are never refused while a
      * slab is FREE, so beyond the reserve they eat into the share; the
      * caller gets a slab whenever the FREE count exceeds the part of the
-     * reserve internal users do not hold (decision 127). */
+     * reserve internal users do not hold (decisions/pool-shares). */
     for (int i = 0; i < 4; ++i) {
         internal[i] = vsr_io_pool_acquire(&pool, false);
         CHECK(internal[i] != VSR_IO_INDEX_NONE);

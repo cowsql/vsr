@@ -123,9 +123,9 @@ static bool eio_eligible(uint8_t opcode)
  * user_data; those naming one provided buffer, since where an incremental
  * buffer's bytes lie follows from the order of its completions across
  * every receive on the ring; and those of LINK chains, whose members
- * complete in chain order (decision 62). Ids of different groups, and
- * members of different chains, are ordered too, which is merely stricter:
- * chained completions are never delayed on their own. */
+ * complete in chain order (decisions/zero-copy-completion-count). Ids of
+ * different groups, and members of different chains, are ordered too, which is
+ * merely stricter: chained completions are never delayed on their own. */
 static bool ordered(const struct faulty_executor_held *earlier,
                     const struct faulty_executor_held *later)
 {

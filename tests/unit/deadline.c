@@ -13,6 +13,14 @@
 #include <stdlib.h>
 #include <string.h>
 
+/*
+ * The deadline set (src/io/deadline.h): re-arming earlier and later,
+ * VSR_NO_DEADLINE and the extreme deadlines, ties popped in handle order,
+ * and an exhaustive check over every small capacity and every assignment
+ * and arming order that the pops at each time are exactly the due entries
+ * in (when, handle) order.
+ */
+
 #define NONE UINT32_MAX
 #define CAPACITY 48u
 
@@ -656,10 +664,10 @@ static void test_edges(void)
     check_model(&set);
 }
 
-/* Decision 137: entries armed while `rebasing` is set move by the delta of
- * the next rebase, once; entries armed outside it, re-armed outside it
- * since, or disarmed, do not; a delta of zero only clears the marks; the
- * move saturates below VSR_NO_DEADLINE; the heap order holds after. */
+/* decisions/engine-kernel-for-links: entries armed while `rebasing` is set move
+ * by the delta of the next rebase, once; entries armed outside it, re-armed
+ * outside it since, or disarmed, do not; a delta of zero only clears the marks;
+ * the move saturates below VSR_NO_DEADLINE; the heap order holds after. */
 static void test_rebase(uint64_t seed)
 {
     struct vsr_io_deadlines set;

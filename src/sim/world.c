@@ -336,7 +336,7 @@ static bool dispatch(struct vsr_sim *sim, const struct vsr_sim_event *event)
  * superseded timer (TIMEOUT_UPDATE bumps the generation), a crashed node,
  * a freed connection, or a segment that a partition stalled leave their
  * events in the heap; they are not pending work, so advance must not move
- * the clock to them (decision 59). */
+ * the clock to them (decisions/sim-errors-and-advance). */
 static bool event_live(const struct vsr_sim *sim,
                        const struct vsr_sim_event *event)
 {

@@ -1,0 +1,27 @@
+# A STORE completes when its record is packed and indexed; only SYNC waits for the disk
+
+Governs: `src/io/store.c`, `src/io/store.h`
+Formerly: io-design 15
+
+A STORE completes as soon as its record is packed into the tail ring and
+indexed, before its write is issued. That is the contract's
+readable-not-durable. Only a SYNC waits for the writes and a flush.
+
+A STORE never waits for its own write. It is held only when the store
+can't take its record yet:
+
+- the record would overwrite pinned ring bytes, or unwritten bytes exceed
+  `write_behind_bytes` (decisions/tail-ring);
+- it needs a segment slot that is not free yet (decisions/freeing-floor);
+- it is a RESTORE or foreign PUBLISH of a FULL replica waiting for its
+  base file (decisions/base-files);
+- the log is still being created (decisions/recover-missing-log).
+
+Those holds are the only times storage latency reaches the core.
+
+Why: readable-not-durable is what the core's STORE asks for. In replicated
+mode the core never issues SYNC, so this takes the disk off the PREPARE_OK
+critical path entirely.
+
+Rejected: a STORE that waits for its write. It puts the disk on every
+STORE's path and gives the core nothing it needs.
