@@ -51,8 +51,8 @@ the caller.
    `VSR_IO_STREAM_OP_SERVE` or `VSR_IO_STREAM_OP_DATA` in their top two
    bits, then the generation, a 16-bit unit field and the 16-bit stream
    index. HANDSHAKE ids have the top two bits clear, so the engine routes a
-   rail COMPLETE by its id alone. A DATA id's unit field is the chunk's
-   sequence in its stream, never its window slot.
+   rail COMPLETE by its id alone. A DATA id's unit field is the low 16 bits
+   of the chunk's sequence in its stream, never its window slot.
 3. **The window bounds both sides.** A stream holds at most
    `stream_window` units: DATA ops outstanding at the requester, and chunk
    reads or chunk sends in flight at the source. A source also queues at
@@ -60,16 +60,19 @@ the caller.
 4. **Bytes arrive once and in order.** The requester takes a chunk only at
    its current offset, and forwards its DATA ops in stream order. A chunk
    at any other offset is a protocol error.
-5. **Pinned until the kernel is done.** A source unit, with its slab or
-   the caller's buffers, is freed only once the link's `notified_offset`
-   passes its frame, or once the link entry is gone (an entry is freed only
-   after its NOTIFs). The requester's request bytes stay pinned the same
+5. **Pinned until the kernel is done.** A source unit handed to the link
+   (SENT), with its slab or the caller's buffers, is freed only once the
+   link's `notified_offset` passes its frame, or once the link entry is
+   gone (an entry is freed only after its NOTIFs). An early end frees the
+   units the link never took at once, and a read in flight at its
+   completion. The requester's request bytes stay pinned the same
    way until its END op. The source's copy stays in its receive slab until
    the SERVE completes.
-6. **WRITTEN before END.** Every queued write gets one STREAM_WRITTEN, in
-   write order, once it is fully chunked and its last unit is freed. This
-   holds when the stream ends early too. The END op follows the last
-   WRITTEN (decisions/stream-op-leases).
+6. **WRITTEN before END.** Every queued write of a caller stream gets one
+   STREAM_WRITTEN, in write order, once it is fully chunked and its last
+   unit is freed. This holds when the stream ends early too. The END op
+   follows the last WRITTEN (decisions/stream-op-leases). A library
+   stream's writes leave the queue in the same order with no op.
 7. **One END op.** A caller's requester stream gets exactly one
    STREAM_END, once every DATA op is completed and its link's sends are
    notified. Its cookie is reusable from then on. A source stream gets one
@@ -77,9 +80,11 @@ the caller.
    through `vsr_io_snapshots_stream_end` instead.
 8. **A decided status holds.** A stream that is not yet ending takes the
    status of the first end that reaches it. A stream already ending keeps
-   its status. The one exception is a source whose END frame has not
-   reached the kernel (`sent_offset`): it takes the status of a later loss
-   (decisions/stream-early-ends).
+   its status, with two exceptions (decisions/stream-early-ends). A source
+   whose END frame has not reached the kernel (`sent_offset`) takes the
+   status of a later loss. A source's read failure, which comes before its
+   END frame is queued, sets `FAILED` over the status of the caller's
+   CLOSE.
 9. **The requester closes first.** The requester closes its link at the
    END frame. The source keeps its link after its END op until the
    requester's close reaches it, or until its inactivity timer fires
@@ -122,31 +127,45 @@ freed units only.
 
 A stream's state is DIALING or REQUESTED at the requester and SERVING or
 OPEN at the source. Both sides go ENDING once an end is sent, received or
-decided. ENDING drains the units, the writes and the link's sends before
-the END op.
+decided. ENDING drains the units, the writes, an outstanding SERVE and the
+link's sends before the END op.
 
 ### Three routines
 
 - `stream_drive` makes every step that needs no link close. At the
   requester, that is the request frame. At the source, it frees notified
-  units, chunks, sends, queues the END frame and emits WRITTEN ops. Every
-  entry point calls it.
-- `stream_finish`, called from poll only, emits the END op, closes the
-  link and frees the stream once nothing of it is outstanding.
-- `stream_lose` ends a stream early: a loss, a timeout, a protocol error
-  or the shutdown.
+  units, chunks, sends, queues the END frame and emits WRITTEN ops. The
+  entry points that can unblock such a step call it: write, close, a SERVE
+  completion, `link_up`, `sent`, a read completion, a library request's
+  serve, and poll.
+- `stream_finish`, called from poll only, emits the END op once nothing of
+  the stream is outstanding, and frees the stream once its link is gone
+  too. A requester's link is gone by then. A source lingers on its link
+  after the END op (invariant 9).
+- `stream_lose` ends a stream early from this side: it closes the link,
+  then applies the effects of a loss. It serves a timeout, a protocol
+  error, a refused request frame and the shutdown. A loss the link module
+  reports goes through `link_lost`, which applies the same effects.
+
+A loss decides the status (invariant 8), disarms the inactivity timer,
+drops a pending request frame, and at the source stops chunking (see
+"Failure handling"). A source's read failure keeps its link for the END
+frame instead.
 
 The link module calls back synchronously: `link_lost` from
-`vsr_io_links_close`, and `sent` from a send completion. So closes happen
-in poll, at frames, at deadlines and at caller calls, never inside `sent`
-(invariant 10).
+`vsr_io_links_close`, and `sent` from a send completion. So the module
+closes a link only at `link_up` (a refused request frame), at an inbound
+frame, at a deadline and at the shutdown, never inside `sent`
+(invariant 10). The link refuses a frame too large before it reports
+`EBUSY`, so a request frame retried from `sent` is never refused.
 
 ### Requester
 
 STREAM_OPEN calls `vsr_io_streams_open` with owner CALLER. It is `EINVAL`
 for:
 
-- a request over `VSR_IO_STREAM_REQUEST_BYTES`;
+- a request over `VSR_IO_STREAM_REQUEST_BYTES`, or with bytes and a NULL
+  pointer;
 - a caller request with the library prefix;
 - a cookie that a live caller requester stream uses, found by a scan of
   the table (open/stream-open-cookie-scan);
@@ -154,8 +173,9 @@ for:
 
 It is `ELIMIT` with no free stream. Otherwise it dials through
 `vsr_io_links_open_stream`. The dial is `EINVAL` for an unknown,
-caller-dialed or own node and `ELIMIT` with a full link table
-(decisions/stream-links). The stream starts DIALING with status `RETRY`.
+caller-dialed or own node and for a link module shutting down, and
+`ELIMIT` with a full link table (decisions/stream-links). The stream
+starts DIALING with status `RETRY`.
 
 At `vsr_io_streams_link_up` the stream becomes REQUESTED and queues the
 request frame. `EBUSY` from `vsr_io_links_send_frame` leaves the frame
@@ -174,7 +194,8 @@ op.
 outstanding, or when a caller stream finds no room in the forwarded ring.
 The link then keeps the frame and retries it at every poll. Meanwhile it
 pauses its receive, so the TCP window throttles the source
-(decisions/paused-stream-receive).
+(decisions/paused-stream-receive). A full forwarded ring also makes that
+poll report MORE.
 
 The caller's completion (`vsr_io_streams_data_done`) finds the unit by the
 distance of the id's sequence from the head unit's. It frees the unit and
@@ -197,8 +218,9 @@ An accepted STREAM link waits for its request frame. These close the link
 a malformed request, and a library request that does not decode. In a
 closing engine the link closes `-ECANCELED`. With no free stream, or no
 room in the forwarded ring for a caller request, the frame stays in the
-link and is retried at poll. The link is not yet bound to a stream, so
-its idle close still applies.
+link and is retried at poll. These checks follow the decoding, so a
+malformed request is refused at once. The link is not yet bound to a
+stream, so its idle close still applies.
 
 The stream is then created SERVING with status `RETRY`. Its link is bound
 to it (`links.links[link].stream`), which exempts the link from the idle
@@ -219,9 +241,11 @@ close (decisions/stream-links).
 
 STREAM_WRITE (`vsr_io_streams_write`) queues a write on an OPEN source
 stream. It is `EINVAL` for a handle that names no OPEN source stream, for
-malformed buffers (spans that do not add up to the blob's size, a NULL
-span with bytes), and for a caller stream's FILE range on an engine file
-slot. It is `AGAIN` with `stream_window` writes queued.
+an unknown write kind, for malformed buffers (a NULL span array with
+spans, a NULL span with bytes, spans that do not add up to the blob's
+size), and for a caller stream's FILE range on an engine file slot. It is
+`AGAIN` with `stream_window` writes queued. The engine keeps the caller's
+span array, not a copy, until the write's WRITTEN.
 
 Chunking turns the queued writes, in order, into units while the window
 has room:
@@ -232,9 +256,11 @@ has room:
   whether the kernel sends them zero-copy ([the links](link.md)).
 - A FILE write is cut into reads of `stream_chunk_bytes`, each into a pool
   slab taken as an internal user, from the engine's reserve
-  (decisions/no-splice). With no slab free, chunking waits for the next
-  poll. Prepare issues each read as `READ | FIXED_FILE | FIXED_BUFFER` from
-  the write's slot into the slab, under slot kind STREAM. A short read
+  (decisions/no-splice). With no slab free, chunking stops until the
+  next drive. Prepare issues each read as
+  `READ | FIXED_FILE | FIXED_BUFFER` from the write's slot into the slab,
+  under slot kind STREAM. With no SQE room or no free slot, the read waits
+  for the next prepare. A short read
   resumes the chunk. A result of 0, an error, or more bytes than asked
   ends the stream `FAILED` (see "Failure handling").
 - A zero-length write takes no unit and gets its WRITTEN in its turn.
@@ -244,8 +270,10 @@ ones. Each is one chunk frame through `vsr_io_links_send_frame`, with the
 CRC32C the module computes over the body header and the payload. The
 frame's bytes are the codec's ([the codec](codec.md)), and the
 receiving link checks the CRC. `EBUSY` stops the pass until the next
-`sent` or poll. A SENT unit is freed once the link's `notified_offset`
-passes its frame, which releases its slab for a FILE chunk.
+`sent` or poll. Any other refusal stops it too: the link is no longer
+established, and its loss follows. A SENT unit is freed once the link's
+`notified_offset` passes its frame, which releases its slab for a FILE
+chunk.
 
 STREAM_CLOSE (`vsr_io_streams_close`) sets the END due with the caller's
 status. The END frame goes out after the last chunk of the last write and
@@ -261,9 +289,11 @@ module's.
 ### The inactivity timer
 
 Each stream's deadline is `handshake_timeout_ns` after its last progress.
-Progress is a frame received, send progress (each `sent`), a read
-completion, or a caller call: open, write, close, or a SERVE or DATA
-completion. A popped deadline ends the stream `RETRY` and closes its link
+A `handshake_timeout_ns` of zero leaves it unarmed. Progress is the dial's
+`link_up`, a frame received, a frame queued, send progress (each `sent`),
+a read completion, or a caller call: open, write, close of an OPEN
+stream, a SERVE completion while SERVING, or a DATA completion while
+REQUESTED. A popped deadline ends the stream `RETRY` and closes its link
 `-ETIMEDOUT`. The requester's timer covers the dial. The source's covers
 the SERVE at the caller, the drain after CLOSE and the linger. A requester
 disarms its timer at the END frame, and a stream whose link is gone has
@@ -280,11 +310,11 @@ therefore does not time out between its completion and that retry.
   (`vsr_io_links_open_stream`), reports `vsr_io_streams_link_up` and
   `link_lost`, and hands each stream frame to `vsr_io_streams_frame` with
   its slab. It calls `vsr_io_streams_sent` at every send result and NOTIF
-  of the link. The stream module sends through `vsr_io_links_send_frame`
-  and closes through `vsr_io_links_close`. A stream link's frames share
-  the link's one build (decisions/send-build-ring). A frame the stream
-  module cannot take pauses the link's receive
-  (decisions/paused-stream-receive).
+  of the link while it is established. The stream module sends through
+  `vsr_io_links_send_frame` and closes through `vsr_io_links_close`. A
+  stream link's frames share the link's one build
+  (decisions/send-build-ring). A frame the stream module cannot take
+  pauses the link's receive (decisions/paused-stream-receive).
 - **Codec** ([io/codec.md](codec.md)). It puts and decodes the
   STREAM_REQUEST, STREAM_CHUNK and STREAM_END bodies and the library
   request. Its END decoder refuses a status outside `enum vsr_io_status`,
@@ -326,11 +356,13 @@ therefore does not time out between its completion and that retry.
 | FILE read error, or the file ends inside the range (source) | `FAILED` | END(`FAILED`) |
 
 Every row follows invariant 8: a stream already ending keeps its status,
-so a source whose END frame reached the kernel before a loss keeps it.
+so a source whose END frame reached the kernel before a loss keeps it. A
+read failure after the caller's CLOSE still ends the stream `FAILED`.
 Refused frames are a chunk or an END at the source, a second request, a
 request at the requester, a frame of another kind, a chunk at the wrong
 offset and a malformed body. They count in `frames_rejected`
-(decisions/stream-early-ends).
+(decisions/stream-early-ends). A frame on a link bound to no live stream
+of its own also counts, and closes the link `-EPROTO`.
 
 At the source, an early end stops chunking (`aborted`):
 
@@ -410,6 +442,8 @@ which must commit without a view change. Library streams run in
   one index.
 - open/stream-open-cookie-scan: STREAM_OPEN scans the table for its
   cookie.
+- open/stream-caller-reaches-library-stream: a caller's STREAM_WRITE,
+  STREAM_CLOSE or DATA completion can name a library stream.
 - open/link-paused-stream-runs: a paused stream link can still overflow
   its runs, and it keeps its slabs.
 - open/engine-pool-reserve-held-slabs: DATA ops the caller holds count
