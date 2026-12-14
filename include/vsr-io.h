@@ -38,9 +38,13 @@
  *
  * Platform: Linux >= 6.18, driven through the io_uring syscalls directly
  * (no liburing; the library depends on libc alone). Required features are
- * used without fallbacks; vsr_io_uring_init probes the kernel once and fails
- * with -ENOSYS on an older one. See docs/design/io/overview.md for the design
- * and docs/design/decisions/ for the rationale behind it.
+ * used without fallbacks. vsr_io_uring_init probes the kernel once and fails
+ * with -ENOSYS on a kernel without io_uring or lacking a feature its checks
+ * cover. Those checks stop at Linux 6.15: a kernel between that and the
+ * baseline passes init, then fails the records that need a feature it lacks
+ * (docs/design/open/uring-baseline-unchecked-features.md). See
+ * docs/design/io/overview.md for the design and docs/design/decisions/ for
+ * the rationale behind it.
  */
 
 #define VSR_IO_API_VERSION 1u  /* Source API of this header. */
@@ -302,9 +306,12 @@ struct vsr_io_need {
 int vsr_io_uring_layout(const struct vsr_io_uring_options *options,
                         struct vsr_io_need *need);
 /* memory must satisfy the layout; returns OK or a negative errno: -ENOSYS
- * for a kernel without io_uring or older than the baseline, -EPERM when
- * io_uring is disabled for the caller, -EINVAL for options the kernel
- * refuses. */
+ * for a kernel without io_uring or lacking a feature init's checks cover,
+ * -EPERM when io_uring is disabled for the caller, -EINVAL for options the
+ * kernel refuses. The baseline is Linux >= 6.18, but the checks stop at
+ * Linux 6.15: a kernel between that and the baseline passes init, then fails
+ * the records that need a feature it lacks
+ * (docs/design/open/uring-baseline-unchecked-features.md). */
 int vsr_io_uring_init(void *memory, size_t size,
                       const struct vsr_io_uring_options *options,
                       struct vsr_io_executor *out);

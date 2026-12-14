@@ -8,8 +8,11 @@ the stack protector; check with `nm -u src/libvsr.a` in a `--disable-sanitize`
 build. The I/O layer in the same archive depends on libc alone: it drives
 io_uring through the raw syscalls over the kernel header vendored in
 `src/io/uapi`, so no io_uring library is needed to build, and it needs Linux
->= 6.18 at run time (`vsr_io_uring_init` fails with `-ENOSYS` on an older
-kernel).
+>= 6.18 at run time. `vsr_io_uring_init` fails with `-ENOSYS` on a kernel
+without io_uring or lacking a feature its checks cover. Those stop at Linux
+6.15: a kernel between that and the baseline passes init, then fails the
+records that need a feature it lacks
+(open/uring-baseline-unchecked-features).
 
 ## Build
 
