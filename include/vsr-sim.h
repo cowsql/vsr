@@ -35,12 +35,14 @@
  * what runs on them, and which invariants hold are the harness's, because
  * the application core is application-specific.
  *
- * Errors: every int function returns 0 on success or a negative errno:
- * -EINVAL for a bad node index or argument, -ENOENT for a missing path,
- * -ENOTDIR and -EISDIR for a path of the wrong kind, -ENOMEM from
- * vsr_sim_create. The world never returns VSR_EINVAL (which is -EPERM as
- * an errno). Once created, the world treats memory exhaustion as fatal:
- * it prints a diagnostic and aborts, as a harness bug would.
+ * Errors: vsr_sim_ready and vsr_sim_alive return 0 or 1, and vsr_sim_advance
+ * returns a count, 0 or -1 (see Scheduling). Every other int function returns
+ * 0 on success or a negative errno: -EINVAL for a bad node index or argument,
+ * -ENOENT for a missing path, -ENOTDIR and -EISDIR for a path of the wrong
+ * kind, -ENAMETOOLONG for a path component over 255 bytes, -ENOMEM from
+ * vsr_sim_create. The world never returns VSR_EINVAL (which is -EPERM as an
+ * errno). Once created, the world treats memory exhaustion as fatal: it prints
+ * a diagnostic and aborts, as a harness bug would.
  *
  * Ownership enforcement: the executor checksums the bytes a record reads
  * (WRITE, WRITEV, SEND sources) at submission and verifies them when the
@@ -203,7 +205,8 @@ void vsr_sim_set_faults(struct vsr_sim *sim,
  * Calling any operation through a handle invalidated by a crash aborts the
  * process: that is a harness bug, never a scenario. A bad node index gives
  * a handle with NULL ops. The executor implements the contract of
- * docs/io-implementation.md section 8 exactly; in particular a CLOSE never
+ * docs/design/io/uring.md, "The executor contract", exactly; in particular a
+ * CLOSE never
  * completes the records pending on the descriptor, which keep the socket
  * or file alive until they complete or are cancelled, and unregistering a
  * buffer ring under a pending receive terminates it with -ENOBUFS at its
@@ -288,9 +291,9 @@ int vsr_sim_file_read(const struct vsr_sim *sim, uint32_t node,
                       size_t size, size_t *read);
 int vsr_sim_file_corrupt(struct vsr_sim *sim, uint32_t node, const char *path,
                          uint64_t offset, size_t size);
-/* The synced prefix as the crash model would keep it: bytes covered by a
- * completed fsync; unsynced regions read back as they would after a crash
- * that keeps nothing. */
+/* What a crash that keeps nothing unsynced would leave: each block's
+ * durable copy, and zeros where a block has none, up to the file's current
+ * size. The synced bytes need not form a prefix. */
 int vsr_sim_file_read_durable(const struct vsr_sim *sim, uint32_t node,
                               const char *path, uint64_t offset, void *bytes,
                               size_t size, size_t *read);

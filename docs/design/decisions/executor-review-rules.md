@@ -1,7 +1,7 @@
 # Direct opens strip O_CLOEXEC, multishot ends on a full queue, and want is bounded
 
 Governs: `src/io/uring.c`, `src/io/uring.h`, `src/io/link.c`, `src/io/engine.c`
-Formerly: io-design 68
+Formerly: 68
 
 - A `DIRECT` `OPENAT` strips `O_CLOEXEC`: the kernel refuses it on a slot,
   as it refuses `SOCK_CLOEXEC` on a direct accept.

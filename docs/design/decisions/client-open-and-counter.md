@@ -1,7 +1,7 @@
 # Opening an open incarnation is EINVAL; an exhausted counter is ELIMIT
 
 Governs: `src/client/client.c`, `include/vsr-client.h`, `tests/unit/client.c`
-Formerly: io-design 55
+Formerly: 55
 
 `vsr_client_open` of an incarnation already open returns EINVAL.
 `vsr_client_begin` returns ELIMIT when the lane's request counter is

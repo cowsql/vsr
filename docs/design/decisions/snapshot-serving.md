@@ -1,7 +1,7 @@
 # A clients file is served only when complete, with its open inside the file-operation bound
 
 Governs: `src/io/snapshot.c`, `src/io/snapshot.h`
-Formerly: io-design 108
+Formerly: 108
 
 - A file is served once it is complete, with no CAPTURE outstanding on it
   (a failed caller half discards it), and while it is not being discarded

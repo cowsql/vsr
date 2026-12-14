@@ -447,8 +447,10 @@ application image or completed-client table is implied. Such anchors may be
 published and trimmed against only with the retention guarantees in DESIGN.md.
 They are rediscovered from full replicas when needed; witnesses do not issue
 CAPTURE, SNAPSHOT_SYNC, or INSTALL for them. Coverage by `f + 1` full members
-is required only for retained entries a RESTORE or TRIM discards; adopting an
-anchor beyond an empty or shorter retained range needs none. Promotion must
+is required only for retained entries a TRIM discards and for publishing an
+advertised remote anchor; a witness's RESTORE of a donor's anchor needs none,
+and neither does adopting an anchor beyond an empty or shorter retained
+range. Promotion must
 first materialize a full checkpoint or replay the complete log. DROP releases only locally owned
 snapshot objects after adapter readers drain, never another replica's anchor.
 

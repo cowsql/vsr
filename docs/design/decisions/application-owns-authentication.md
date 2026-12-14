@@ -1,7 +1,7 @@
 # Authentication is the application's, with cheap built-ins
 
 Governs: `src/io/link.c`, `include/vsr-io.h`
-Formerly: io-design 4
+Formerly: 4
 
 Identity and authorization are the application's concern. The library ships
 a cheap built-in and enough flexibility for anything else. The handshake is

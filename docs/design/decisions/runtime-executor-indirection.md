@@ -1,7 +1,7 @@
 # The executor is selected at run time through an interface
 
 Governs: `include/vsr-io.h`, `src/io/uring.c`, `src/io/loop.c`
-Formerly: io-design 8
+Formerly: 8
 
 The executor seam (decisions/executor-is-the-seam) is an interface at run
 time, `struct vsr_io_executor_ops`, not a compile-time switch. The interface

@@ -9,7 +9,7 @@
 #include <stdint.h>
 
 /*
- * Bulk streams, both roles (docs/io-implementation.md, "Streams"). A stream
+ * Bulk streams, both roles (docs/design/io/stream.md). A stream
  * is a link of STREAM purpose plus this state machine. The requester dials,
  * sends the request frame and receives chunks; the source accepts, answers
  * STREAM_SERVE or serves the engine's own library request, and sends chunks

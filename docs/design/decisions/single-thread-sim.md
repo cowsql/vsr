@@ -1,7 +1,7 @@
 # The virtual cluster is single-threaded and deterministic
 
 Governs: `src/sim/world.c`, `include/vsr-sim.h`, `src/sim/exec.c`
-Formerly: io-design 10
+Formerly: 10
 
 The simulated world runs every node in one thread. In simulation
 `submit_and_wait` never blocks. The harness runs each ready node's

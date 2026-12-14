@@ -1,7 +1,7 @@
 # Cross-engine wakeup is the executor's wake plus an application queue; socket options are two operations
 
 Governs: `include/vsr-io.h`, `src/io/uring.c`, `src/sim/exec.c`
-Formerly: io-design 30
+Formerly: 30
 
 Engines share nothing, one per thread. Traffic between engines is an
 executor wake (`vsr_io_wake`) plus a queue the application keeps, never a

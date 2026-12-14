@@ -31,10 +31,10 @@
 #include <sys/socket.h>
 
 /*
- * io_uring executor (docs/io-implementation.md, "Executor: io_uring"): the
+ * io_uring executor (docs/design/io/uring.md): the
  * production implementation of struct vsr_io_executor_ops over one ring,
  * and one of the two modules that touch the kernel. Every operation's
- * semantics are the "Executor contract" of the implementation document;
+ * semantics are the "Executor contract" of the same document;
  * the conformance suite runs the same tests over this executor and over
  * the simulation.
  *

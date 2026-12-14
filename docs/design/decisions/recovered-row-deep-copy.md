@@ -1,7 +1,7 @@
 # A recovered row is a deep copy in its lease region
 
 Governs: `src/io/store.c`, `src/io/codec.c`, `src/io/replica.c`
-Formerly: io-design 91
+Formerly: 91
 
 The RECOVERY load's recovered row lives in its lease region as deep
 copies: the row's hard state, its epoch and its anchor checkpoint with

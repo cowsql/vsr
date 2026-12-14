@@ -1,7 +1,7 @@
 # Sends are zero-copy by a vector range rule, plain once a link's zero-copy is refused
 
 Governs: `src/io/link.c`, `src/io/link.h`, `src/sim/net.c`, `tests/unit/link.c`, `tests/integration/executor_conformance.c`
-Formerly: io-design 38, 138
+Formerly: 38, 138
 
 Send queues are per node, and the node's carrier link drains its queue
 (decisions/carrier-link-rule). One kernel send is in flight per link, and a

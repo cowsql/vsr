@@ -1,7 +1,7 @@
 # vsr-client.h is sans-IO bookkeeping, not a network client
 
 Governs: `include/vsr-client.h`, `src/client/client.c`
-Formerly: io-design 21
+Formerly: 21
 
 `vsr-client.h` has no sockets, framing, clock, randomness or allocation. It
 keeps:

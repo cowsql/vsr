@@ -1,7 +1,7 @@
 # Recovery rebuilds every index by scanning the log
 
 Governs: `src/io/store.c`, `src/io/wire.h`
-Formerly: io-design 18
+Formerly: 18
 
 The log format holds no index records. Recovery loads the newer valid
 superblock, reads every slot's header to map segment numbers to slots,

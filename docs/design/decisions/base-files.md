@@ -1,7 +1,7 @@
 # A transaction that changes the base file is held until the file is loaded and merged
 
 Governs: `src/io/store.c`, `src/io/store.h`, `src/io/snapshot.c`
-Formerly: io-design 80, 113, 121
+Formerly: 80, 113, 121
 
 A RESTORE, or a PUBLISH of a snapshot that is neither the latest capture
 nor the current base, is held before packing while its base file loads.

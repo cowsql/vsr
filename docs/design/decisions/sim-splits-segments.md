@@ -1,7 +1,7 @@
 # The simulation splits segments across receive completions
 
 Governs: `src/sim/net.c`, `include/vsr-sim.h`
-Formerly: io-design 31
+Formerly: 31
 
 The simulated network delivers a stream's bytes in pieces split at random
 boundaries across receive completions, so frame reassembly across

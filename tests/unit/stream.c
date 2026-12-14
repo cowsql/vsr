@@ -3255,11 +3255,11 @@ static void test_random(uint64_t seed)
  * Review: shutdown order, the requester's clock, close after a failure
  * ---------------------------------------------------------------------- */
 
-/* vsr_io_close shuts the links down before the streams (implementation
- * section 7.7): a stream whose link the link module's shutdown closes still
- * ends CANCELLED on the closing engine (vsr-io.h: CANCELLED when the engine
- * closes), not RETRY as for a loss; the peer, which sees a loss, reports
- * RETRY. */
+/* vsr_io_close shuts the links down before the streams
+ * (docs/design/io/engine.md, "Close and deinit"): a stream whose link the link
+ * module's shutdown closes still ends CANCELLED on the closing engine
+ * (vsr-io.h: CANCELLED when the engine closes), not RETRY as for a loss; the
+ * peer, which sees a loss, reports RETRY. */
 static void test_review_shutdown_order(void)
 {
     const unsigned char *bytes = pattern(21);

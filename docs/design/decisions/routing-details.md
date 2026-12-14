@@ -1,7 +1,7 @@
 # A non-OK REPLY ends admission, a stale RELEASE is ignored, and a malformed op completes FAILED
 
 Governs: `src/io/loop.c`, `src/io/engine.c`, `src/io/engine.h`, `src/io/store.c`
-Formerly: io-design 131
+Formerly: 131
 
 - A REPLY whose status is not OK ends the client's admission
   (`vsr_io_store_replied`, decisions/admission-in-flight-flag) whatever

@@ -1,7 +1,7 @@
 # A node's send queue completes by a link's NOTIFs, and an evicted SEND retries paced
 
 Governs: `src/io/link.c`, `src/io/engine.h`, `src/io/loop.c`, `tests/unit/link.c`
-Formerly: io-design 83, 136
+Formerly: 83, 136
 
 - A message's `end` is assigned when its encoding starts, so the messages
   on a link's stream are a prefix of the node's queue.

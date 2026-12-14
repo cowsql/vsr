@@ -1,7 +1,7 @@
 # RECOVER of a missing log reports NOT_FOUND at once and creates the log behind it
 
 Governs: `src/io/store.c`, `src/io/store.h`, `tests/regression/held_store_deadline.c`
-Formerly: io-design 71, 115
+Formerly: 71, 115
 
 RECOVER of a directory without a `log` completes the RECOVERY load
 `NOT_FOUND` at once, then creates the empty log exactly as NEW does.

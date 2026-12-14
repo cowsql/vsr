@@ -1,7 +1,7 @@
 # The engine caps in-flight writes at 8 per replica, assumes 4096-byte pages, and leaves authorization to the link module
 
 Governs: `src/io/engine.c`, `src/io/engine.h`, `src/io/replica.c`, `src/io/slots.c`, `src/io/link.c`, `src/io/link.h`
-Formerly: io-design 67
+Formerly: 67
 
 - A replica may configure at most 8 `inflight_writes`: the slot table
   reserves that many per replica before any attach.

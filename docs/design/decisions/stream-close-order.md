@@ -1,7 +1,7 @@
 # The requester closes a stream's link first; the source lingers until then
 
 Governs: `src/io/stream.c`, `src/io/engine.h`, `tests/integration/streams.c`, `tests/unit/stream.c`
-Formerly: io-design 96
+Formerly: 96
 
 The requester closes its link at the END frame. The source emits its END
 op once its END frame is notified (or its link is gone), and lingers on

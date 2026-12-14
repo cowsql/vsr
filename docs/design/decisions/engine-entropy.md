@@ -1,7 +1,7 @@
 # The engine draws its entropy from a generator seeded once at init
 
 Governs: `src/io/engine.c`, `src/io/engine.h`, `tests/unit/engine_tables.c`
-Formerly: io-design 134
+Formerly: 134
 
 The engine's entropy is a generator, xoshiro256\*\*, in `struct vsr_io`.
 `vsr_io_init` seeds it once with 32 bytes from the executor's `random`,

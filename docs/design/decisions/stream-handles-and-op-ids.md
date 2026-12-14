@@ -1,7 +1,7 @@
 # Stream handles are never reused and stream op ids name their kind and chunk
 
 Governs: `src/io/stream.c`, `src/io/stream.h`, `include/vsr-io.h`, `src/io/loop.c`, `tests/unit/stream.c`
-Formerly: io-design 93, 100
+Formerly: 93, 100
 
 - A source stream's handle is `generation << 32 | index`. The generation
   has 30 bits and steps at each new stream on the index, from 2^30 - 1

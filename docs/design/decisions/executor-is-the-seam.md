@@ -1,7 +1,7 @@
 # The executor is the seam and the library owns no loop
 
 Governs: `include/vsr-io.h`, `src/io/loop.c`, `src/io/uring.c`, `include/vsr-sim.h`
-Formerly: io-design 1
+Formerly: 1
 
 The seam between deterministic code and the kernel is the executor, a
 virtual io_uring. A submission record (`struct vsr_io_sqe`) describes one

@@ -1,7 +1,7 @@
 # The engine's primitives are pure: they make no executor call and no system call
 
 Governs: `src/io/engine.c`, `include/vsr-io.h`, `src/io/loop.c`, `tests/lib/pure_executor.h`, `tests/lib/pure_executor.c`, `tests/lib/io_world.c`, `tests/unit/engine.c`, `tests/unit/uring_translate.c`, `tests/integration/executor_conformance.c`
-Formerly: io-design 133
+Formerly: 133
 
 `vsr_io_complete`, `vsr_io_poll`, `vsr_io_submit` and `vsr_io_prepare`,
 and every module function they reach, compute over caller-provided memory

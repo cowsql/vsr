@@ -1,7 +1,7 @@
 # A MESSAGE that fails its checks is dropped and counted, the link kept
 
 Governs: `src/io/link.c`, `src/io/engine.c`
-Formerly: io-design 75
+Formerly: 75
 
 On the receive path the link module reads a MESSAGE envelope's `cluster`
 and `from`, resolves the cluster's replica, and requires
