@@ -194,8 +194,8 @@ offset, drawn from `[0, offset_max_ns]` at creation and again at each
 restart. A `TIMEOUT` record's deadline is absolute or relative on the node
 clock. The world converts it to world time, raises a time already past to
 the current clock, and adds a jitter drawn from `[0, jitter_max_ns]`.
-Additions saturate at `UINT64_MAX`, and an event due
-at `UINT64_MAX` is never scheduled.
+Additions saturate at `UINT64_MAX`, and an event due at `UINT64_MAX` is
+never scheduled.
 
 ### Records
 
@@ -217,8 +217,8 @@ What a record points at, other than data buffers, is copied when it is
 submitted, as the kernel does at prep. That covers vectors (at most 1024,
 else `-EINVAL`), paths (at most 4095 bytes, else `-ENAMETOOLONG`), socket
 addresses (at most a `sockaddr_storage`, else `-EINVAL`), the first 16
-bytes of an option value, the 1 to 65536 descriptors of `FILES_UPDATE` and
-the target of `TIMEOUT_UPDATE`. A null pointer among them is `-EFAULT`.
+bytes of an option value, the descriptors of `FILES_UPDATE` (1 to 65536,
+else `-EINVAL`) and the target of `TIMEOUT_UPDATE`. A null pointer among them is `-EFAULT`.
 Such a failure is kept and ends the record when it starts. A record that
 carries an unknown flag, `SKIP_SUCCESS` on a multishot or zero-copy
 record, or `LINK` on a multishot record is refused with `-EINVAL`. An
@@ -590,8 +590,9 @@ call back into the world.
   each test layer proves.
 - **Build.** The sources are part of `libvsr.a`
   ([decisions/one-library-archive](decisions/one-library-archive.md)). The
-  world calls neither the core nor the I/O layer; it uses only the types
-  and constants of `include/vsr-io.h`.
+  world calls neither the core nor the I/O layer; of the library it uses
+  only the types and constants of `include/vsr-io.h`, and of the system
+  only libc and the Linux socket, file and `statx` constants.
 
 ## Failure handling
 
