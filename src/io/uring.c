@@ -968,7 +968,8 @@ int vsr_io_uring_translate(struct vsr_io_uring *uring,
     case VSR_IO_SQE_FILES_UPDATE:
         /* The kernel refuses a fixed file and reads the descriptors when
          * it runs the record; the table's size is checked here, so a slot
-         * beyond it is -EINVAL whatever the kernel would answer. */
+         * beyond it is -EINVAL whatever the kernel would answer, except
+         * when offset + length wraps (open/uring-files-update-offset-wrap). */
         if ((flags & VSR_IO_SQE_FIXED_FILE) != 0) {
             rc = -EINVAL;
         } else if (record->addr == NULL) {

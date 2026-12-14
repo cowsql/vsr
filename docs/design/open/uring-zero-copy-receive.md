@@ -7,7 +7,7 @@ Received bytes are copied by the kernel into provided buffers from the
 engine's pool. The executor has no record kind for io_uring's zero-copy
 receive (`RECV_ZC`), though the vendored UAPI header carries its definitions
 (`src/io/uapi/io_uring/zcrx.h`). `RECV_ZC` needs a NIC that splits headers
-from data, and was deferred because nothing needs it yet
+from data, and stays deferred while nothing needs it
 (decisions/deferred-features).
 
 Closing it takes a zero-copy receive record in the executor contract,

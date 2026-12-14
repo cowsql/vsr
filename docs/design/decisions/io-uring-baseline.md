@@ -36,8 +36,10 @@ with `FIXED_BUF` and an iovec, supported since 6.15, on every kernel, because
 substitution is one opcode in the translation table, with identical
 completions.
 
-There is no runtime fallback of any kind: a kernel that passes init has every
-feature the design uses, and one that does not is refused.
+There is no runtime fallback of any kind: a kernel that passes init is
+meant to have every feature the design uses, and one that does not is
+refused. Init's checks stop short of the baseline
+(open/uring-baseline-unchecked-features).
 
 Why: each part has its own reason.
 
