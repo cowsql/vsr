@@ -23,8 +23,11 @@ Why:
   are resolved before a stale routing epoch is rejected, and a well-formed
   request that breaks a protocol rule gets an `INVALID` reply. The request
   routing in `src/protocol.c` does this in that order: duplicates first,
-  then `NEW_EPOCH` for a routing epoch that is not current, then `INVALID`
-  for a mismatched RECONFIGURE or CHECK_EPOCH body. Validation sees neither
+  then `NEW_EPOCH` for a routing epoch that is not current, `NOT_PRIMARY`
+  off the normal primary, `INVALID` for a RECONFIGURE not numbered the
+  current epoch plus one, `BUSY` while an epoch change is pending, and
+  `INVALID` for a CHECK_EPOCH target beyond the routing epoch. Validation
+  sees neither
   the duplicate table nor the current epoch, so it cannot make that call.
 - A rejected event stays unconsumed and gets no reply, so a client whose
   request named the wrong epoch would get no answer.

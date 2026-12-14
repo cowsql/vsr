@@ -15,6 +15,9 @@ one epoch. The local member counts only after satisfying the same prerequisites
 as other voters. Thus two quorums intersect in at least `n - 2f` members, and
 any quorum intersects a set of `f + 1` members. Full members and witnesses have
 equal votes; only full members may lead or execute application commands.
+Every membership, the seed and each RECONFIGURE body alike, lists distinct
+members sorted by ID, at most `limits.members` of them, with `n >= 2f + 1` and
+at least `f + 1` full members; the core rejects any other as an invalid input.
 
 Preparation requires `q` votes including the primary. View change requires `q`
 START_VIEW_CHANGE senders before DO_VIEW_CHANGE, then `q` DO_VIEW_CHANGE offers
@@ -45,11 +48,13 @@ view before any response endorsing the new one. Learning a committed later
 epoch fences the earlier epoch; it does not establish local catch-up.
 A persisted RECOVERING/TRANSITIONING hard state may record that later descriptor
 with phase TRANSFERRING even when its boundary exceeds local commitment. Such a
-record grants no vote and survives restart as an unfinished installation. Only
-this explicit nonvoting combination permits the local history to lag the known
-epoch boundary; log offers always describe an actually available complete history. Epoch
-discovery can skip obsolete configurations using authenticated committed state,
-but membership hints alone never establish recovery or voting readiness.
+record grants no vote. A durable restart resumes a TRANSITIONING record as an
+unfinished installation and a member's RECOVERING one as quorum recovery in
+the recorded epoch. Only this explicit nonvoting combination permits the local
+history to lag the known epoch boundary; log offers always describe an
+actually available complete history. Epoch discovery can skip obsolete
+configurations using authenticated committed state, but membership hints alone
+never establish recovery or voting readiness.
 
 ## Preparation and view change
 
@@ -70,7 +75,8 @@ START_VIEW_CHANGE and DO_VIEW_CHANGE fence old-view preparation. Offers are
 ranked by `(last_normal_view, log_end)`; commitment is the maximum known committed
 position, including the receiver's. Ties describe the same history; choosing the
 lowest source ID makes fetch scheduling deterministic. A selected log shorter
-than that committed prefix is inconsistent and cannot be installed.
+than that committed prefix is inconsistent: it is never installed, and the
+replica fences itself with `VSR_FAILURE_INVARIANT`.
 
 The primary fetches the complete selected history before entering NORMAL and
 sending START_VIEW; a backup does the same before acknowledging START_VIEW.
@@ -83,8 +89,11 @@ primary or required offers remain unavailable.
 After a view change, the new primary re-proposes any inherited uncommitted
 suffix and collects current-view acknowledgments. An inherited RECONFIGURE at
 the log end prevents further old-epoch proposals, including internal NOOPs.
-If log selection discards an uncommitted reconfiguration, ordinary proposals
-can resume. Once it commits, the old epoch accepts no further entries.
+While such a RECONFIGURE is pending, the primary answers every new request
+with BUSY. If log selection discards an uncommitted reconfiguration, ordinary
+proposals can resume. Once it commits, the old epoch accepts no further
+entries. A request whose uncommitted entry log selection discards is answered
+with NOT_PRIMARY, so its client retries it at the current primary.
 
 ## Restart and persistence
 
@@ -92,13 +101,19 @@ A durable restart restores the complete acknowledged storage prefix, including
 identity, view fences, last normal view, commitment, and epoch metadata. Recovery
 does not downgrade VIEW_CHANGE to NORMAL, undo RETIRED, or turn TRANSFERRING into
 readiness. Application reconstruction precedes normal service on a full member.
-Missing state requires quorum recovery; malformed or corrupt local state fences
-the instance. Rolling a store back behind acknowledged durability is outside
-the storage contract. Quorum recovery is for members. A replica in neither
-group of its configuration is a learner: with a store it resumes nonvoting
-warm-up in the persisted warming role, and without one it warms up from its
-seed again in the role its start names. It never recovers from a group it does
-not belong to and never persists a role its own validation rejects.
+In durable mode a member whose record is NORMAL, VIEW_CHANGE, or TRANSITIONING
+restores that state from its own store without quorum recovery. Missing state
+requires quorum recovery. A store whose identity names another cluster,
+replica, or durability, or any store found by a NEW or JOIN start, fences the
+instance with `VSR_FAILURE_IDENTITY`; recovered state that is well-formed but
+inconsistent (bounds, a NORMAL record whose last normal view differs from its
+view, a boundary beyond commitment outside a transferring record) fences it
+with `VSR_FAILURE_STORAGE`. Rolling a store back behind acknowledged durability
+is outside the storage contract. Quorum recovery is for members. A replica in
+neither group of its configuration is a learner: with a store it resumes
+nonvoting warm-up in the persisted warming role, and without one it warms up
+from its seed again in the role its start names. It never recovers from a group
+it does not belong to and never persists a role its own validation rejects.
 
 Replicated-mode restarts that can participate enter RECOVERING, even when a
 plausible local checkpoint exists; a retained removal tombstone remains RETIRED.
@@ -136,7 +151,10 @@ restart safety comes from quorum recovery instead of a mandatory flush.
 
 STORE completion establishes readability. SYNC establishes a durable transaction
 prefix; out-of-order completions cannot create holes in either frontier.
-Dependent actions wait for both. Group commit and pipelining can satisfy many
+In durable mode dependent actions wait for both, and a checkpoint's
+SNAPSHOT_SYNC precedes its publication. In replicated mode the core issues
+neither SYNC nor SNAPSHOT_SYNC, and dependent actions wait for STORE
+completion alone. Group commit and pipelining can satisfy many
 prerequisites with one synchronization. A completed result is stored before its
 successful reply; deterministic replay can reconstruct it from the durable
 checkpoint and committed log without requiring a separate result flush.
@@ -152,8 +170,8 @@ of the boundary can be learned in any state, including VIEW_CHANGE or during
 log selection, because its quorum was collected in the old epoch. Entering the
 epoch abandons every old-epoch round: no old-epoch vote, offer, or pending
 acknowledgment carries over. A replica that already holds the complete history
-through the boundary installs directly, exactly as it would from NORMAL, and
-is TRANSFERRING only while history is actually missing.
+through the boundary installs directly, exactly as it would from NORMAL, with
+no transfer: its phase stays TRANSFERRING only until it persists INSTALLED.
 
 Learning a later epoch never substitutes for quorum recovery. A replica whose
 local state does not qualify it to vote, because it is recovering from missing
@@ -170,10 +188,12 @@ recovery quorum of `n` responses from `n - 1` peers can never form, and every
 quorum of that epoch is its whole membership: any NORMAL member took part in
 every decision the recovering replica could have voted in, so one such
 member's history is authoritative and the single-donor transfer applies.
-An epoch installation or warm-up may fetch from any NORMAL full member of
-either group: it is not bound to the peer that announced the epoch, and after
-a bounded number of unanswered chunk fetches it reselects its history from
-the next member, since a removed donor retires once the new group is ready
+An epoch installation may fetch from any full member of either group that
+offers the history through the boundary, a removed donor still TRANSITIONING
+included; warm-up rotates through the full members of the membership it knows.
+Neither is bound to the peer that announced the epoch, and after a bounded
+number of unanswered chunk fetches each reselects its history from the next
+member, since a removed donor retires once the new group is ready
 and a crashed one may never return. A recovery keeps its highest-view primary
 as the sole authoritative source.
 
@@ -194,10 +214,16 @@ since only the primary of the highest view supplies the offer.
 An authenticated peer already known in the receiver's current membership or
 seed may report a later committed epoch, including a jump over compacted
 intermediate epochs. This relies on the crash-only, non-Byzantine peer model;
-self and unknown unsolicited senders cannot introduce such knowledge. Learning
-metadata preserves the local committed floor and fences the receiver as
-TRANSFERRING until it verifies and installs the required history. Locally
-proposed RECONFIGURE requests still name exactly the next epoch. Surviving
+self and unknown unsolicited senders cannot introduce such knowledge, and a
+report of exactly the next epoch must name the receiver's current membership
+as its previous group. A reported boundary below the receiver's committed
+position contradicts its history and fences it with `VSR_FAILURE_INVARIANT`.
+Learning metadata preserves the local committed floor. When the boundary is
+not yet locally committed, a receiver with local state first persists a
+RECOVERING record in its own epoch, which ends its votes there, then adopts
+the descriptor in phase TRANSFERRING and stays nonvoting until it verifies and
+installs the required history. Locally proposed RECONFIGURE requests name
+exactly the next epoch; the primary answers any other with INVALID. Surviving
 peers answer stale-epoch traffic, including authorized learner discovery, with
 NEW_EPOCH so loss of earlier handoff announcements does not strand a seed.
 
@@ -227,7 +253,11 @@ retirement. Readiness collection is independent of current view so view changes
 cannot erase the obligation. Until STEADY, the next RECONFIGURE is rejected
 with BUSY.
 CHECK_EPOCH may commit but cannot execute successfully before its target is
-ready; this also prevents a cached duplicate from bypassing the retention fence.
+ready: an earlier epoch, or the current one once STEADY is durable. Until then
+the application of that entry, and of every later one, waits; a duplicate
+answered from the completed-client table waits the same way, so it cannot
+bypass the retention fence. A CHECK_EPOCH whose target exceeds its request's
+epoch is answered with INVALID.
 
 Removed members serve as donors while TRANSITIONING, then persist retirement
 and become RETIRED. A learner that installs through the boundary is never
@@ -316,6 +346,11 @@ subsequent view change does not invalidate a fence already granted. READ_READY
 can therefore complete after leadership has changed, with the read ordered
 before that change. No timeout or transport-send completion establishes a read
 quorum, and no clock lease is assumed.
+
+A barrier the replica cannot serve is answered with NOT_PRIMARY while the
+replica is NORMAL and BUSY otherwise. A pending barrier that a view change
+invalidates gets BUSY or NOT_PRIMARY, one that an epoch change invalidates
+gets NEW_EPOCH, and one whose deadline passes before READ_READY gets TIMEOUT.
 
 A causal barrier runs only on a NORMAL full member and waits for `min_op`.
 The caller supplies committed positions from this cluster and carries the

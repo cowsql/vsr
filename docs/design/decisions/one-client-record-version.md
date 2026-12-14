@@ -8,9 +8,10 @@ The client table keeps one completed-record version per client.
 - Within one core update the engine routes every LOAD before any STORE.
   So a CLIENT or REQUEST load, which names the core's `stored_sequence`,
   is normally answered with `readable` equal to the sequence it names.
-- A load that still names a sequence older than the client's current
-  record (a STORE completion the core hasn't consumed yet) completes
-  `RETRY`.
+- A CLIENT load that still names a sequence older than the client's
+  current record (a STORE completion the core hasn't consumed yet)
+  completes `RETRY`. A REQUEST load instead walks the retained entry's
+  `previous` links back to the entry at its sequence.
 - The retained index is rebuilt in place, so a load whose revision a
   later change rewrote also completes `RETRY`. That is a CLIENT load
   naming a sequence older than the latest RESTORE, or a REQUEST load one
@@ -21,8 +22,12 @@ holding the `vsr_loaded` graph.
 
 - A cold load's slab reference belongs to the lease: the engine drops it
   at RELEASE, and the store only unpins.
-- A load resolves its records against the indexes when it is accepted.
-- It waits in a FIFO queue when no lease is free or a read is in flight.
+- A load resolves its records against the indexes when it is accepted. A
+  CLIENT load answered from the base file is resolved again when its read
+  is issued: a PUBLISH or RESTORE packed while it queued may have moved
+  the record.
+- It waits in a FIFO queue when no lease is free, while a cold read is in
+  flight (one at a time), or until its first record's write completed.
 
 Why:
 

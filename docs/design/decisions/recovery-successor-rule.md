@@ -19,8 +19,9 @@ the current one.
   a record must pass are those of decisions/log-format.
 - Where the chain ends is not where the scan for the durable floor ends:
   the rest of the slot and every slot the chain never visited are swept
-  for floors, and a valid record contradicting the log is `CORRUPT`
-  wherever it lies (decisions/durable-floor).
+  for floors. A valid record found there only raises the floor; only a
+  record the chain replays is checked against the log
+  (decisions/durable-floor).
 
 Why: stale headers of torn segments, and abandoned successors, are told
 apart from the live successor by what they name, without rewriting them.

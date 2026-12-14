@@ -2,28 +2,37 @@
 
 Public headers go in `include/`, private C code in `src/`, runnable examples in
 `examples/`, and all tests in `tests/`. The library builds into `src/libvsr.a`,
-which `make install` installs with `include/vsr.h` and `vsr.pc`. The core
-depends on nothing beyond `memcpy`, `memmove`, `memset`, `memcmp`/`bcmp` and
-the stack protector; check with `nm -u src/libvsr.a` in a `--disable-sanitize`
-build. The I/O layer in the same archive depends on libc alone: it drives
-io_uring through the raw syscalls over the kernel header vendored in
-`src/io/uapi`, so no io_uring library is needed to build, and it needs Linux
->= 6.18 at run time. `vsr_io_uring_init` fails with `-ENOSYS` on a kernel
-without io_uring or lacking a feature its checks cover. Those stop at Linux
-6.15: a kernel between that and the baseline passes init, then fails the
-records that need a feature it lacks
-(open/uring-baseline-unchecked-features).
+which `make install` installs with the four public headers (`vsr.h`,
+`vsr-io.h`, `vsr-sim.h` and `vsr-client.h`) and `vsr.pc` for `pkg-config`.
+
+The core (`src/*.c`) depends on nothing beyond `memcpy`, `memmove`, `memset`,
+`memcmp`/`bcmp` and the stack protector; check with `nm -u src/*.o` in a
+`--disable-sanitize` build directory. The rest of the archive depends on libc
+and the compiler runtime alone. The I/O layer drives io_uring through the raw
+syscalls over the kernel header vendored in `src/io/uapi`, so no io_uring
+library is needed to build, and it needs Linux >= 6.18 at run time.
+`vsr_io_uring_init` fails with `-ENOSYS` on a kernel without io_uring or
+lacking a feature its checks cover. Those stop at Linux 6.15: a kernel between
+that and the baseline passes init, then fails the records that need a feature
+it lacks (open/uring-baseline-unchecked-features). The simulation allocates
+with `calloc` and `realloc`; the core allocates nothing.
 
 ## Build
 
 From Git, use Autoconf >= 2.69, Automake >= 1.16, GNU Make, and a C11 compiler.
 Clang is the default; override it with `CC=gcc`. No Libtool or external test
-framework is needed. Install tools directly on Debian/Ubuntu:
+framework is needed. `./bootstrap` runs `autoreconf --install --force` to
+generate `configure`. Install tools directly on Debian/Ubuntu:
 
 ```sh
 sudo apt-get install autoconf automake make clang clang-tools clang-format \
   clang-tidy llvm libclang-rt-dev gcc bear cppcheck valgrind shellcheck
 ```
+
+`make check` needs only `autoconf automake make clang libclang-rt-dev`, the
+packages CI installs; `libclang-rt-dev` holds the sanitizer and libFuzzer
+runtimes. The rest serve the checks below: `clang-tools` gives `scan-build`,
+`llvm` gives `llvm-cov` and `llvm-profdata`.
 
 From the repository root:
 
@@ -41,7 +50,8 @@ uninitialized values, format strings, lifetimes and suspicious control flow.
 GCC also enables `-fanalyzer`; Clang analysis runs via `make analyze`.
 Optimized builds enable libc fortification, including level 3 where supported.
 Include generated `config.h` before system headers in implementation files.
-The arithmetic helpers require callers to check results and pass non-null outputs.
+The size-arithmetic helpers in `src/checked.h` are declared `warn_unused_result`
+and `nonnull`: callers must check the result and pass a non-null output.
 User `CC`, `CFLAGS`, `CPPFLAGS` and `LDFLAGS` are respected. ASan and UBSan are
 enabled by default for the library and every executable test layer. Violations
 fail the test. Warnings-as-errors are opt-in; CI enables them.
@@ -53,17 +63,24 @@ Use separate build directories for different flags; rebuild after changing them.
 | `--enable-werror` | Fail on compiler warnings |
 | `--enable-sanitize` | ASan + UBSan, with fatal diagnostics (default) |
 | `--disable-sanitize` | Explicitly opt out for Valgrind or release builds |
+| `--enable-sanitize=KIND` | One of `address`, `undefined`, `integer`, `address,undefined`, `address,undefined,integer`, `thread` or `memory`; configure refuses any other |
 | `--enable-sanitize=address,undefined,integer` | Also check unsigned overflow and integer conversions with Clang |
 | `--enable-sanitize=memory` or `thread` | Separate MSan or TSan build |
-| `--enable-fuzzing` | libFuzzer, including library instrumentation and ASan/UBSan |
+| `--enable-fuzzing` | libFuzzer, including library instrumentation; needs Clang and `address,undefined` (optionally `,integer`), which it selects when sanitizers are disabled |
 | `--enable-coverage` | Clang source coverage |
 | `--disable-hardening` | Disable stack/linker hardening |
 
-MSan needs instrumented dependencies; TSan is useful for future threaded host
-adapters. These runtimes require a compatible host address-space layout.
+The other options take only `yes` or `no`. Configure fails, rather than
+dropping a check, when the compiler cannot build and link the selected flags
+and runtimes; `config.log` says why.
+
+MSan needs instrumented dependencies. The library starts no threads; only the
+I/O integration tests that start their own give TSan races to find.
+These runtimes require a compatible host address-space layout.
 See the upstream [sanitizer documentation](https://clang.llvm.org/docs/UsersManual.html#controlling-code-generation).
 For an optimized GCC build, configure a fresh directory with
-`CC=gcc CFLAGS='-O2 -g -DNDEBUG' --enable-werror`.
+`CC=gcc CFLAGS='-O2 -g -DNDEBUG'`. GCC's warnings and analyzer differ from
+Clang's; `--enable-werror` is held to the Clang build that CI runs.
 
 ## Development checks
 
@@ -71,19 +88,30 @@ Run these in a Clang build directory. For `check-valgrind`, configure a separate
 directory with `--disable-sanitize` because Valgrind and ASan cannot be combined:
 
 ```sh
+make check-build           # build the library, examples and tests; run nothing
 make format-check
 make format                # apply the checked-in style
 make compile-commands      # clean rebuild through Bear
-make lint                  # format, ShellCheck, clang-tidy, Cppcheck
-make check-docs            # tools/docs check: the design tree's limits and links
+make lint                  # format-check, shellcheck, tidy, cppcheck
+make check-docs            # tools/docs check: the design tree's coverage, limits, links, records
 make analyze               # clean rebuild with Clang Static Analyzer
 make check-valgrind        # full leak and origin checks; no sanitizers
 make distcheck             # build/test/clean a source distribution
 make benchmark             # tests/benchmark/core; use --disable-sanitize
 ```
 
+`lint` runs four targets that also run alone. `format-check` and `format` cover
+the C sources under `include/`, `src/`, `tests/` and `examples/`, except the
+vendored `src/io/uapi`; `shellcheck` checks `bootstrap` and `tools/docs`;
+`tidy` (clang-tidy) and `cppcheck` read `compile_commands.json`, so run
+`make compile-commands` first.
+
 `make check-unit`, `make check-integration`, `make check-regression` and
-`make check-fuzzy` run one test layer. The examples run as part of `make check`.
+`make check-fuzzy` run one test layer; `check-fuzzy` runs the seeded scheduler,
+`tests/fuzzy/cluster` and `tests/fuzzy/cluster_extended`. The examples run as
+part of `make check`. `make check TESTS='tests/unit/store'` runs the programs
+named. The tests in `XFAIL_TESTS` in `Makefile.am` reproduce open bugs and are
+expected to fail; one that passes is reported as `XPASS` and fails the run.
 A seeded fault campaign is `./tests/fuzzy/cluster SEED 1 STEPS quiet PROFILE
 SEEDS` from the build directory; profiles, flags, and replay are described in
 the [test layout](../tests/README.md).
@@ -95,17 +123,27 @@ LLVM tools are located through Clang so Debian's versioned packages work;
 commands can be overridden, e.g. `make tidy CLANG_TIDY=clang-tidy-21`.
 Older Valgrind versions may need `CFLAGS='-O1 -g -gdwarf-4'`.
 
-In a separate build configured with `--enable-fuzzing`, run `make fuzz`, which
-drives the `checked`, `validation`, `cluster_fuzz`, `frame`, `entry` and
-`recovery` harnesses under `tests/fuzzy/`; `FUZZ_RUNS` and `FUZZ_ARGS` can be set in the environment or on
-the command line. See [test layers and replay](../tests/README.md). In a build
-configured with `--enable-coverage`, run `make coverage` for fresh profiles, a
-terminal report, `coverage/html/index.html` and `coverage/coverage.lcov`. LLVM
-tools must match the compiler's major. Coverage measures `src/` across every
-test program run by `make check`; test sources and system headers are excluded.
+In a separate build configured with `--enable-fuzzing`, run `make fuzz`. It
+seeds the `frame`, `entry` and `recovery` corpora from `tests/unit/codec` and
+`tests/unit/store`, then runs the `checked`, `validation`, `cluster_fuzz`,
+`frame`, `entry` and `recovery` harnesses under `tests/fuzzy/` for `FUZZ_RUNS`
+executions each (10000 by default); `FUZZ_RUNS` and `FUZZ_ARGS` can be set in
+the environment or on the command line. See [test layers and
+replay](../tests/README.md). In a build configured with `--enable-coverage`,
+run `make coverage` for fresh profiles, a terminal report,
+`coverage/html/index.html` and `coverage/coverage.lcov`. LLVM tools must match
+the compiler's major. Coverage measures `src/` across every program run by
+`make check`; test sources and system headers are excluded. Without the
+matching configure option, `make fuzz` and `make coverage` fail and say which
+option to use.
 
-CI runs two jobs on every pull request. `docs` runs `tools/docs check`. `build`
-runs one Clang build configured with `--enable-werror` and `make check`; it
-skips both for a pull request that changes only Markdown files or files under
-`docs/`. The other checks above run by hand. Generated Autotools files are ignored in Git
-but included in source distributions, which start directly with `./configure`.
+## Continuous integration
+
+CI (`.github/workflows/ci.yml`) runs two jobs on every pull request. `docs`
+runs `tools/docs check`. `build` installs the packages above, runs
+`./bootstrap`, one Clang build configured with `--enable-werror` (so with ASan
+and UBSan) and `make check`, and prints `test-suite.log` when a test fails. It
+skips installing and building for a pull request that changes only Markdown
+files or files under `docs/`. The other checks above run by hand. Generated
+Autotools files are ignored in Git but included in source distributions, which
+start directly with `./configure`.

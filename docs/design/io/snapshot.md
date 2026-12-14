@@ -9,8 +9,9 @@ Tests: `tests/unit/snapshot.c`, `tests/integration/snapshots.c`
 A checkpoint has two halves. The library owns the envelope and the client
 table; the application owns the image. The snapshot module does the
 library's half of the core's joint snapshot ops
-(decisions/joint-snapshot-ops). Each checkpoint's client table is a file of its own, `clients-<id>` in the
-replica's directory (decisions/client-table-files). The module:
+(decisions/joint-snapshot-ops). Each checkpoint's client table is a file of
+its own, `clients-<id>` in the replica's directory
+(decisions/client-table-files). The module:
 
 - writes that file at SNAPSHOT_CAPTURE, makes it durable at SNAPSHOT_SYNC,
   pulls it from a peer at SNAPSHOT_FETCH and unlinks it at SNAPSHOT_DROP;
@@ -39,17 +40,24 @@ The file's byte layout is in [store-format.md](store-format.md), section
    copy of the caller's checkpoint. Every other completion carries no data
    and no lease, and releases the lease reserved for the op
    (decisions/snapshot-op-leases).
-3. One CAPTURE at a time uses the writer, and one FETCH or base load at a
-   time uses the reader, per replica.
+3. One CAPTURE op is in progress at a time per replica: a CAPTURE is
+   refused while an earlier one has not completed to the core, even once
+   its writer is done. One FETCH that transfers, or one base load, at a
+   time uses the reader. A FETCH of a held id uses neither.
 4. A CAPTURE's table holds no CLIENTS change past the task's sequence.
 5. A fetched file takes its final name only after every byte verified and
    the stream's END reported `OK`. Until then it is `clients-<id>.tmp`
    (decisions/snapshot-fetch).
-6. A FETCH never completes `CORRUPT`. `CORRUPT` reports damage to the
-   replica's own files: its captures, its base loads, its recovery.
-7. A file is served only while it is complete, has no CAPTURE outstanding,
-   is not being discarded or dropped, and its replica is not stopping
-   (decisions/snapshot-serving).
+6. The library half of a FETCH never reports `CORRUPT`: damaged received
+   bytes complete it `FAILED`. `CORRUPT` from the module reports damage to
+   the replica's own files: its captures and its base loads. The caller's
+   status of a forwarded FETCH reaches the core as the caller gave it,
+   `CORRUPT` included.
+7. A file is served only while it is complete (`WRITTEN`, `SYNCING` or
+   `DURABLE`, with its file on disk), has no CAPTURE outstanding, is not
+   being discarded or dropped, its module is not closed and its replica
+   is not stopping (decisions/snapshot-serving). A fetched file is
+   servable once renamed, while its FETCH's caller half is still out.
 8. A file with a served stream reading it (`readers > 0`) is never
    unlinked. A DROP of it completes, and its unlink waits for the last
    reader's end.
@@ -59,10 +67,13 @@ The file's byte layout is in [store-format.md](store-format.md), section
 10. Each engine file slot the module holds has exactly one holder: an
     entry's kept slot (`file_slot`), an entry's job slot (`tmp_slot`), a
     serve, or the directory.
-11. `store.base_slot` is set by this module alone. It names the kept slot
-    of the entry whose id is `store.client_base_id`. It is -1 when that
-    entry has no kept slot, or is being dropped or discarded, and no cold
-    read is in flight (decisions/snapshot-base-slot).
+11. `store.base_slot` is set by this module alone, once the store's
+    initialization has set it to -1. It names the kept slot of the entry
+    whose id is `store.client_base_id`. It is -1 when that entry has no
+    kept slot, or is being dropped or discarded, and no cold read is in
+    flight (decisions/snapshot-base-slot). A DROP that closes the base's
+    kept slot sets it to -1 at once, cold read or not
+    (open/snapshot-drop-base-closes-under-cold-read).
 12. A kept slot is released only while its entry has no job and no core op
     in progress, it is neither the base, the latest capture nor the pending
     base, and no cold read is in flight.
@@ -83,19 +94,26 @@ The file's byte layout is in [store-format.md](store-format.md), section
 
 The engine routes CAPTURE, FETCH, SYNC and DROP to
 `vsr_io_snapshots_capture`, `_fetch`, `_sync` and `_drop`. Each returns
-`OK` when it takes the op, or the status to complete it with at once.
+`OK` when it takes the op, or the status to complete it with at once. A
+malformed call (op id 0, no task, a replica out of range) returns
+`EINVAL`, which the engine completes `FAILED`. Each checks the task
+before it checks for a closed module: a task with no checkpoint is
+`FAILED` even after close.
 
 A taken op is forwarded to the caller from the module's next poll, with
 the core's op id. A CAPTURE is forwarded with the module's copy of the
 task, whose checkpoint template carries the new id. Every other op is
-forwarded with the core's own task.
+forwarded with the core's own task. When the forwarded ring is full, the
+rest wait for a later poll.
 
 The caller's COMPLETE of a forwarded op reaches
-`vsr_io_snapshots_forwarded_done`. The engine asks
-`vsr_io_snapshots_owns` whether an op id is one the module forwarded. The
-caller's half of a CAPTURE or FETCH counts as `FAILED` when its `OK`
-carries no checkpoint, a checkpoint of another id, or one whose copy does
-not fit the lease region.
+`vsr_io_snapshots_forwarded_done`, which returns `EINVAL` for an op id no
+entry forwarded. The engine asks `vsr_io_snapshots_owns` whether an op id
+is one the module forwarded. The caller's half of a CAPTURE or FETCH
+counts as `FAILED` when its `OK` carries no checkpoint, a checkpoint of
+another id, or one whose copy does not fit the lease region. The copy is
+made during the call, so the engine hands the caller's lease back right
+after.
 
 Each op has its own settle: `capture_settle`, `fetch_settle`,
 `sync_settle` and `drop_settle`. A settle runs at each half's end and
@@ -107,21 +125,25 @@ A replica's module keeps one registry entry per snapshot id it holds,
 `core.limits.transfers + VSR_IO_SNAPSHOT_EXTRA` (4) entries in all. An
 entry is created by:
 
-- a CAPTURE;
-- a FETCH;
+- a CAPTURE, as `WRITING`;
+- a FETCH, as `FETCHING`;
 - a base load of an id the registry does not hold: a recovered anchor, or
-  a RESTORE's file;
+  a RESTORE's file. It starts `DURABLE`;
 - a DROP of an id the registry does not hold, for that DROP's duration.
+  It starts `DURABLE`, with no file on disk.
 
-A DROP frees it. So does a failed CAPTURE or FETCH, once its file is gone,
-and a failed load of an entry the load created.
+A DROP's unlink frees it, whatever its outcome. So does a failed CAPTURE
+or FETCH, once its file is gone, and a failed load of an entry with no
+file on disk and no op in progress: one the load created.
 
 An entry's `state` is one of `WRITING` (a CAPTURE writes it), `WRITTEN`
 (complete, not durable), `SYNCING`, `DURABLE`, `FETCHING` (a library stream
 fills its `.tmp`) and `DROPPING` (its unlink is due or under way).
-`on_disk` says that its file exists. `sequence` is the local sequence at
-which the file is authoritative: the CAPTURE task's, or the sequence of the
-load that adopted a fetched file. It is 0 until then.
+`on_disk` says that its file exists; while `FETCHING` it says that the
+`.tmp` exists. `bytes` is the complete file's size, served as one write.
+`sequence` is the local sequence at which the file is authoritative: the
+CAPTURE task's, or the sequence of the first base load that adopted the
+file. It is 0 until then.
 
 ### Jobs and file operations
 
@@ -140,7 +162,9 @@ and its cookie names the step.
 
 Each record borrows one of the module's `VSR_IO_SNAPSHOT_FILEOPS` file
 operations, which also hold the path bytes the record names until it
-completes.
+completes. A path is `<store.path>/clients-<id>`, with `.tmp` for a
+FETCH's job; the directory's path is `store.path`, or `.` when it is
+empty. Paths resolve against `store.dir_fd`.
 
 ### CAPTURE
 
@@ -148,38 +172,42 @@ completes.
 
 1. It checks the task. It returns `FAILED` when the task has no
    checkpoint, or when `store.clients_sequence` is past the task's
-   sequence.
-2. It reserves the op's resources: an engine lease, a staging slab, an
-   engine file slot and a registry entry. It returns `RETRY` when any is
-   missing, or while another CAPTURE holds the writer.
+   sequence. It returns `RETRY` when the module is closed, or while an
+   earlier CAPTURE is outstanding (invariant 3).
+2. It reserves an engine lease, a staging slab and an engine file slot,
+   and returns `RETRY` when any is missing.
 3. It draws the id from the engine's generator, `vsr_io_engine_random`
    (decisions/engine-entropy), and redraws it while it is zero or held.
+   It takes a registry entry for that id, and returns `RETRY` when none is
+   free.
 4. It deep-copies the task's checkpoint into the module's template with
-   that id, and returns `FAILED` when the copy does not fit. It then
-   snapshots the client table into the writer's table with
-   `vsr_io_store_snapshot_clients`, which also sets the store's capture
-   floor.
+   that id, its manifest coalesced into one span, and returns `FAILED`
+   when the copy does not fit. It then snapshots the client table into
+   the writer's table with `vsr_io_store_snapshot_clients`, which also
+   sets the store's capture floor.
 
 The engine routes a batch's CAPTUREs after its LOADs, STOREs, SYNCs and
 RECLAIMs (decisions/one-client-record-version). The table therefore holds
 the batch's STOREs, and no later STORE enters it.
 
-The writer opens `clients-<id>` with `O_RDWR | O_CREAT | O_EXCL`, without
-`O_DIRECT`, so its chunks need no alignment. At each poll it stages bytes
-into its slab: the header, then each table entry's record, then the
-trailer. The header carries the cluster, the id, the task's op and
-sequence, and the count. A record's bytes come from one of two places:
+The writer opens `clients-<id>` with `O_RDWR | O_CREAT | O_EXCL`, mode
+0644, without `O_DIRECT`, so its chunks need no alignment. At each poll it
+stages bytes into its slab: the header, then each table entry's record,
+then the trailer. The header carries the cluster, the id, the task's op
+and sequence, and the count. A record's bytes come from one of two places:
 
 - A log record (nonzero `record.sequence`) is read from the tail ring when
   `vsr_io_store_hot` finds it there. Otherwise a block-aligned cold read
-  from the log's slot brings it into the cold slab. The CLIENTS
-  transaction is checked whole: its header, its CRCs and its change
-  descriptors. The client record is located through its change and index,
-  and must name the entry's client and number.
-- A file-only record (`record.sequence` 0) is read from the base file
-  through `store.base_slot`: one slab's worth from its offset, bounded by
-  `result_bytes`, CRC-checked, and checked to name the entry's client and
-  number.
+  from the log's slot (`store.log_slot`), covering the record, brings it
+  into the cold slab. The CLIENTS transaction is checked whole: its
+  header, its CRCs and its change descriptors. The client record is
+  located through its change and index, and must name the entry's client
+  and number.
+- A file-only record (`record.sequence` 0) is always read cold from the
+  base file through `store.base_slot`: one slab's worth from its offset,
+  bounded by `result_bytes`, CRC-checked, and checked to name the entry's
+  client and number. The store gives such a record for a client only the
+  base file holds, or one whose log slot was freed under the base.
 
 Each record is staged with a fresh CRC of its bytes.
 `vsr_io_store_capture_offset` records its offset in the new file. The
@@ -188,29 +216,31 @@ without its own CRC. The slab is written (`WRITE`, fixed file and fixed
 buffer) when the next record or the trailer does not fit, and at the end.
 
 The library half ends in `writer_finish`. On success the entry becomes
-`WRITTEN`, its slot becomes the entry's kept slot, and
-`vsr_io_store_capture_end(id, sequence)` makes it the store's
-`last_capture` and releases the capture floor. On failure `capture_end`
-gets a zero id, which releases the floor only. The writer's slabs go back
-either way.
+`WRITTEN`, `bytes` takes the file's size, its slot becomes the entry's
+kept slot, and `vsr_io_store_capture_end(id, sequence)` makes it the
+store's `last_capture` and releases the capture floor. On failure
+`capture_end` gets a zero id, which releases the floor only. The writer's
+slabs go back either way.
 
 `capture_settle` waits for both halves and for the entry's job to end.
 Both `OK`: the core op completes `OK` with the checkpoint copy under the
-lease. Otherwise a file on disk is first discarded (closed and unlinked),
-then the op completes with the caller's status when it failed, else the
-library's. The entry is then freed.
+lease, and the entry stays `WRITTEN`. Otherwise a file on disk is first
+discarded (closed and unlinked), then the op completes with the caller's
+status when it failed, else the library's, and the entry is freed.
 
 A caller that fails while the writer still runs sets `aborted`. The writer
-stops staging and ends `CANCELLED`, and the caller's status is the one
-reported. The core schedules captures; the engine never retries one.
+stops staging at its next idle step and ends `CANCELLED`, and the
+caller's status is the one reported. The core schedules captures; the
+engine never retries one.
 
 ### SNAPSHOT_SYNC
 
-`vsr_io_snapshots_sync` returns `FAILED` for an id the registry does not
-hold, an entry being written, fetched or dropped, or an entry with no file
-on disk. It returns `RETRY` while another op or a job other than RELEASE
-is on the entry. Otherwise it takes the op, the entry becomes `SYNCING`,
-and the op is forwarded while the library half runs.
+`vsr_io_snapshots_sync` returns `FAILED` for a task with no checkpoint,
+an id the registry does not hold, an entry being written, fetched or
+dropped, or an entry with no file on disk. It returns `RETRY` when the
+module is closed, and while another op or a job other than RELEASE is on
+the entry. Otherwise it takes the op, the entry becomes `SYNCING`, and the
+op is forwarded while the library half runs.
 
 The library half is an `FSYNC` with `DATASYNC` of the file, then an
 `FSYNC` of the directory. The file is synced through its kept slot, or
@@ -229,18 +259,18 @@ its directory step has the poll retry the open once for it
 (decisions/snapshot-sync-and-drop).
 
 `sync_settle` completes with the caller's status when it failed, else the
-library's. The entry becomes `DURABLE` on `OK`, and `WRITTEN` again
-otherwise.
+library's. The entry becomes `DURABLE` on `OK`, and `WRITTEN` otherwise.
 
 ### FETCH
 
 `vsr_io_snapshots_fetch` returns `FAILED` for a task with no checkpoint or
-a zero id.
+a zero id, and `RETRY` when the module is closed.
 
 An id the registry already holds is taken with a reserved lease and
-forwarded at the next poll, with nothing transferred. It returns `RETRY`
-while the entry has an op in progress, is being written, fetched or
-dropped, or has no file on disk.
+forwarded at the next poll, with nothing transferred and the entry's
+state unchanged. It returns `RETRY` while the entry has an op in progress,
+is being written, fetched or dropped, or has no file on disk, and when no
+engine lease is free.
 
 For any other id, the module returns `RETRY` in any of these cases:
 
@@ -260,7 +290,8 @@ does not use it.
 
 Chunks arrive through `vsr_io_snapshots_stream_data`, in order, into a
 ring of `stream_window` held chunks. Each chunk is copied into the reader
-and parsed as it arrives. The reader checks:
+and parsed as it arrives; the reader's slab keeps only the bytes not yet
+parsed. The reader checks:
 
 - the header, which must name this cluster and id, with a count no larger
   than `max_clients`;
@@ -269,20 +300,23 @@ and parsed as it arrives. The reader checks:
 - that nothing follows the trailer.
 
 Each chunk is written to the temporary file at its offset, one write at a
-time and in arrival order, and its DATA op is completed with
-`vsr_io_streams_data_done` once its write completes. Once the fetch has
-failed, every held chunk is completed at once, after the write in flight.
+time and in arrival order, once the file's open succeeded, and its DATA op
+is completed with `vsr_io_streams_data_done` once its write completes.
+Once the fetch has failed, every held chunk is completed at once, after
+the write in flight. A chunk that arrives after the failure, out of order
+or beyond the window is completed at once, unwritten.
 
-`vsr_io_snapshots_stream_end` reports the stream's end. When no write is
-out, `fetch_end_decide` settles the outcome:
+`vsr_io_snapshots_stream_end` reports the stream's end. When no record is
+in flight and no chunk is held, `fetch_end_decide` settles the outcome:
 
 - The END is `OK` and the reader has passed the trailer: the temporary
   file is closed and renamed to `clients-<id>` (`RENAMEAT`). The entry
   becomes `WRITTEN`, its `sequence` stays 0, `transferred` is set, and the
   FETCH is forwarded.
-- Any other outcome: the temporary file is closed and unlinked, if its
-  open succeeded, and the core op completes with the library's status
-  without involving the caller (see "Failure handling").
+- Any other outcome, or a failed rename: the temporary file is closed and
+  unlinked, if its open succeeded, and the core op completes with the
+  library's status without involving the caller (see "Failure
+  handling"). The unlink's own failure is not reported.
 
 `fetch_settle` completes `OK` once the caller answers `OK`. When the
 caller fails and this op's own stream wrote the file (`transferred`), and
@@ -290,22 +324,24 @@ no load has adopted it (`sequence` 0), the file is a private partial
 object: it is discarded, or marked `DROPPING` for unlink after its
 readers. A file a FETCH found already held stays whatever its caller
 answers: the core's hold of the earlier FETCH covers it
-(decisions/snapshot-fetch).
+(decisions/snapshot-fetch). A failed caller's status reaches the core
+unchanged.
 
 ### DROP
 
 `vsr_io_snapshots_drop` returns `FAILED` for a task with no checkpoint or
 a zero id, and for an entry being written, fetched or dropped. It returns
-`RETRY` while another op or a job other than RELEASE is on the entry, or
-when an unknown id finds no free entry. An id the registry does not hold
-gets an entry for the DROP's duration. That covers a file an earlier run
-left, or none at all.
+`RETRY` when the module is closed, while another op or a job other than
+RELEASE is on the entry, or when an unknown id finds no free entry. An id
+the registry does not hold gets an entry for the DROP's duration. That
+covers a file an earlier run left, or none at all.
 
 The op is forwarded. On the caller's `OK` the entry becomes `DROPPING` with
 its unlink due. The poll starts the DROP job once the entry has no reader
 and no job, so the job follows a RELEASE in flight. The job closes the kept
-slot, if any, then unlinks `clients-<id>`. `ENOENT` counts as success. The
-core op then completes with the unlink's status, and the entry is freed.
+slot, if any, then unlinks `clients-<id>`. Closing the base's slot sets
+`store.base_slot` to -1. `ENOENT` counts as success. The core op then
+completes with the unlink's status, and the entry is freed.
 
 A DROP of a file a served stream still reads completes `OK` at the
 caller's completion. Its unlink waits for the stream's end.
@@ -320,10 +356,11 @@ The store asks for a clients file through `vsr_io_store_base_wanted`
 RESTORE, for a PUBLISH of an id that is neither `last_capture` nor the
 current base, and for the recovered anchor. It asks only when the role is
 FULL. The module's poll starts the load itself with
-`vsr_io_snapshots_load_base(id, sequence)`, so the engine has nothing to
-call.
+`vsr_io_snapshots_load_base(id, sequence)` while the reader is idle, so
+the engine has nothing to call.
 
-The load returns `RETRY` in any of these cases, and the poll retries it:
+The load returns `EINVAL` for a zero id. It returns `RETRY` in any of these
+cases, and the poll retries it:
 
 - the module is closed;
 - the reader is busy;
@@ -340,18 +377,21 @@ entry:
 
 The reader parses each read as a FETCH's does, and also bounds each record
 by the bytes left before the trailer. Each record goes to
-`vsr_io_store_base_record`.
+`vsr_io_store_base_record`. The load ends when it has read the file's
+size; the reader must then have passed the trailer.
 
 `load_finish` ends the load. On `OK`:
 
 - the job slot becomes the entry's kept slot, replacing any slot it kept
   (and `store.base_slot` with it);
+- `bytes` takes the file's size, and `on_disk` is set;
 - `sequence` takes the load's sequence if it was 0;
 - the entry becomes the pending base;
 - the load calls `vsr_io_store_base_end(id, sequence)`.
 
 On every outcome it then calls `vsr_io_store_base_resume(status)`. A
-failed load closes its slot, and frees an entry it created.
+failed load closes its slot, and frees an entry with no file on disk and
+no op in progress.
 
 A recovery load's merge applies in `base_end`, so the anchor is the base
 at once. A held RESTORE or PUBLISH makes the file the base when the store
@@ -366,10 +406,12 @@ frame (decisions/snapshot-stream-hooks). The module checks, in order:
 1. The request must have the current version and kind `CLIENTS`.
 2. The replica is found by cluster (`vsr_io_engine_replica`, which skips
    a stopping replica) and must have the requested replica id.
-3. The entry must be servable (invariant 7).
+3. The module must be open and the entry servable (invariant 7).
+4. The stream's serve must be free.
 
-Any check that fails answers `NOT_FOUND`. A served file increments the
-entry's `readers`, sets `streams[stream].replica` and returns `OK`.
+A failed check of the first three answers `NOT_FOUND`, of the last
+`FAILED`. A served file increments the entry's `readers`, sets
+`streams[stream].replica` and returns `OK`.
 
 The serve, indexed by stream, then opens the file read-only from the
 module's prepare into an engine slot, within the file-operation bound. On
@@ -384,6 +426,8 @@ drops `readers` (decisions/snapshot-serving):
 - An end while the open is out closes the slot once the open completes.
 - A failed open after the end closes no stream: the stream's index may
   carry another stream by then.
+- An end after the open closes the slot, and drops `readers` when that
+  CLOSE completes.
 
 ### Kept slots and the base slot
 
@@ -404,7 +448,10 @@ The slots the module keeps open per replica are:
 Transient slots come and go with their jobs: a capture or fetch being
 written, a file being loaded, a file opened for its SYNC. A served stream
 opens its file once more into a slot of its own
-(decisions/snapshot-base-slot).
+(decisions/snapshot-base-slot). A slot the module gives back is emptied by
+the engine's FILES_UPDATE before it is free (`vsr_io_engine_slot_clear`,
+decisions/link-descriptor-takeover); a slot whose open failed is freed at
+once.
 
 ### Waits and deadlines
 
@@ -422,7 +469,8 @@ and the links' prepare. `wake_now` therefore arms the deadline at
 - a SYNC failed at an unavailable directory;
 - a name that does not fit `VSR_IO_SNAPSHOT_PATH_BYTES`, for an entry, a
   serve or the directory;
-- a capture whose file-only record finds no base slot;
+- a capture cold read that finds no slot: no base slot for a file-only
+  record, no log slot for a log record;
 - a serve refused for want of an engine file slot.
 
 ### Memory
@@ -437,7 +485,8 @@ and the links' prepare. `wake_now` therefore arms the deadline at
 - one serve per stream;
 - the CAPTURE template's region.
 
-It returns `ELIMIT` on overflow.
+Its alignment is 16. It returns `EINVAL` for a zero `stream_window` or
+`streams`, and `ELIMIT` on overflow.
 
 `vsr_io_snapshots_region_bytes` is a checkpoint copy's size: the
 checkpoint, its epoch, two memberships of `members` entries, the manifest
@@ -460,8 +509,9 @@ while any of these holds:
 
 Otherwise it closes every kept, job and directory slot, sets
 `store.base_slot` to -1, and releases the leases of ops the stopped core
-no longer waits for. From then on, ops return `RETRY`, serves answer
-`NOT_FOUND`, and the poll and prepare do nothing.
+no longer waits for. The entries stay. A second close returns `OK`. From
+then on, ops whose task checks pass return `RETRY`, base loads return
+`RETRY`, serves answer `NOT_FOUND`, and the poll and prepare do nothing.
 
 ## Edges
 
@@ -510,12 +560,13 @@ status is decided as follows.
 - **CAPTURE**:
   - At once: `FAILED` for a missing checkpoint, a table already past the
     task's sequence, or a template that does not fit. `RETRY` for a
-    missing lease, slab, slot or entry, a busy writer, or a closed module.
+    missing lease, slab, slot or entry, an outstanding CAPTURE, or a
+    closed module.
   - Library half: `FAILED` for any of these:
-    - the open fails;
+    - the open fails, its name included;
     - a write fails or is short;
     - a cold read fails or reports more than a slab;
-    - a file-only record finds no base slot.
+    - a cold read finds no slot to read from.
 
     `CORRUPT` for record bytes that fail their checks, or a cold read
     shorter than its record.
@@ -529,26 +580,31 @@ status is decided as follows.
   - a failed directory `fsync`;
   - a directory still unavailable after its retry.
 
-  `RETRY` only while another op or job (not a RELEASE) is on the entry.
+  `RETRY` only for a closed module, or while another op or job (not a
+  RELEASE) is on the entry.
 - **FETCH**:
   - The status of a library half that fails reaches the core without the
-    caller: `RETRY` when the stream is lost; the source's `NOT_FOUND` or
-    `FAILED`.
+    caller: `RETRY` when the stream is lost (`CANCELLED` when the engine's
+    close ends it); the source's `NOT_FOUND`, `FAILED`, or `RETRY` for a
+    source with no file slot free.
   - `FAILED` for any of these:
-    - a local open, write or rename error;
-    - bytes that fail verification;
+    - a local open, write or rename error, or a name that does not fit;
+    - bytes that fail verification, a record beyond the slab included;
     - an END short of the trailer;
     - a chunk out of order, or beyond the window;
     - a source's `CORRUPT` (invariant 6).
 - **DROP**: the unlink's `FAILED`, other than `ENOENT`, reaches the core,
-  which retries the DROP. A DROP that completed under a reader reports no
+  which retries the DROP. The entry is freed all the same, so the retry
+  finds an unknown id. A DROP that completed under a reader reports no
   later unlink failure.
 - **Base loads** report to the store through `base_resume`:
-  - `CORRUPT` for a missing file (the store asks only for a FULL role), a
-    file shorter than its size, a parse failure, bytes after the trailer,
-    or a record `base_record` refuses with any status but `ELIMIT`;
-  - `FAILED` for an open, `STATX` or read error, a read longer than the
-    slab's room, or `ELIMIT`.
+  - `CORRUPT` for a missing file (the store asks only for a FULL role), an
+    empty read before the file's size, a parse failure, a file that ends
+    before its trailer, bytes after the trailer, or a record `base_record`
+    refuses with any status but `ELIMIT`;
+  - `FAILED` for any other open error (a name that does not fit
+    included), a `STATX` or read error, a read longer than the slab's
+    room, or `ELIMIT`.
 - **Serving**: `NOT_FOUND` as above, or for an open's `ENOENT`. `FAILED`
   for any other open error, a name that does not fit, a refused FILE
   write, or a serve entry still in use. `RETRY` when no engine file slot
@@ -575,7 +631,8 @@ status is decided as follows.
 
   The `test_review_*` cases pin the decisions' corner cases. After every
   step the harness checks invariants 9 and 10, the registry's states
-  against the writer and reader, and the reserved leases.
+  against the writer and reader, the stream table, and the reserved
+  leases.
 - `tests/integration/snapshots.c` runs over the simulation with the
   `io_world` oracle:
   - `test_fetch_restore`: capture on members, a learner's fetch, RESTORE
@@ -597,11 +654,13 @@ status is decided as follows.
   (open/snapshot-failed-capture-last-capture).
 - A failed fetch keeps receiving the stream until its END
   (open/snapshot-fetch-no-early-abort).
-- A read that reports more bytes than asked is parsed as data
+- A base load's read that reports more bytes than asked is parsed as data
   (open/snapshot-read-longer-than-asked).
 - A serve refused while the previous serve of its stream index closes
   answers `FAILED` (open/snapshot-serve-busy-answers-failed).
 - A source serves a damaged file raw (open/snapshot-serve-damaged-file-raw).
+- A DROP of the client base closes its slot without waiting for a cold
+  read through it (open/snapshot-drop-base-closes-under-cold-read).
 - There is no public atomic-publish helper
   (open/engine-atomic-publish-helper).
 - The pool's reserve does not cover slabs held past their purpose

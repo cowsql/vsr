@@ -19,16 +19,18 @@
 /*
  * Store: the tail ring, the write pipeline and the file life cycle
  * (docs/design/io/store.md; the format and recovery are
- * docs/design/io/store-format.md's). This file is delivered in
- * phases; the parts of later phases are marked "Phase N" and left as stubs
- * that keep every earlier behaviour honest:
- *   1. layout and checks, NEW/JOIN creation, packing into the ring,
- *      extents and the wrap, the write pipeline, SYNC and flushes, the
- *      superblock writes (creation, growth, idle floor), status and close;
- *   2. the indexes (op ring, versions, client table), hot and cold LOADs,
- *      RECLAIM and freeing, admission, capture and base support;
- *   3. recovery of an existing log (decisions/recovery-successor-rule and
- *      decisions/durable-floor): the "Recovery" section.
+ * docs/design/io/store-format.md's). The file holds, in order:
+ *   - layout and checks, the completion ring, the tail ring and its
+ *     extents, segments and the superblock's contents;
+ *   - the indexes (client table, op ring, versions, trim history) and
+ *     their application;
+ *   - packing, SYNC and flushes, the write pipeline;
+ *   - hot and cold LOADs;
+ *   - recovery of an existing log (decisions/recovery-successor-rule and
+ *     decisions/durable-floor): the "Recovery" section;
+ *   - open, poll, prepare (creation, growth, superblock writes, flushes)
+ *     and complete, status and close;
+ *   - RECLAIM and freeing, admission, capture and base support.
  *
  * Bookkeeping region, in offset order (vsr_io_store_size): the segment
  * table [max_segments], the extent FIFO, the write ring [inflight_writes],
@@ -44,8 +46,8 @@
  * [begin, end) inside one extent goes from ring + begin % size to the file at
  * extent.file_offset + (begin - extent.ring_offset); issued <= head, and every
  * byte below issued belongs to a planned write or to a ring gap skipped at a
- * wrap; writes complete out of order but `written` and written_ring advance
- * over the contiguous prefix in issue order.
+ * wrap; writes complete out of order but `written` advances over the
+ * contiguous prefix in issue order.
  */
 
 #define NONE VSR_IO_INDEX_NONE
@@ -425,9 +427,9 @@ int vsr_io_store_check(const struct vsr_io_store_options *options,
         return VSR_ELIMIT;
     }
     /* Executor lengths are 32-bit: the creation FALLOCATE covers the
-     * superblocks and one slot; the largest record write covers the
-     * write-behind allowance, one record and its padding
-     * (decisions/no-split-writes). */
+     * superblocks and one slot. The largest record write covers the
+     * write-behind allowance, one record and its padding, and stays within
+     * 1 GiB, below the kernel's per-call cap (decisions/no-split-writes). */
     if (!add64(options->segment_bytes, 2 * (uint64_t)options->block_bytes,
                &minimum) ||
         minimum > UINT32_MAX ||
@@ -2049,7 +2051,10 @@ static bool store_pack(struct vsr_io_store *store,
                         flush_request(store);
                     }
                 } else {
-                    /* Every slot is kept by a floor: nothing can free. */
+                    /* No floor term waits for the media and no slot for
+                     * its superblock: the STORE fails, though a capture or
+                     * a queued load may still keep the slot
+                     * (open/store-slot-fail-transient-holds). */
                     store_abort(store, pending, VSR_IO_FAILED);
                 }
             }
@@ -4223,8 +4228,9 @@ void vsr_io_store_open(struct vsr_io_store *store, uint32_t start_mode,
 }
 
 /* One creation step, derived from the state (store-format.md, "Recovery", a
- * missing log): the FALLOCATEs one slot at a time, both superblocks, then the
- * first segment's header through the write planner. */
+ * missing log): the OPENAT with O_CREAT | O_EXCL, the FALLOCATEs one slot at a
+ * time, both superblocks, then the first segment's header through the write
+ * planner. */
 static bool prepare_create(struct vsr_io *io, uint32_t replica,
                            struct vsr_io_store *store, struct vsr_io_sqe *sqe)
 {

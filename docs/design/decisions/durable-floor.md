@@ -19,7 +19,9 @@ Recovery reports `CORRUPT`, which fences the replica, when:
 - the last sequence the chain replays is below F, so the first record it
   lacks is at or below F (a bad range is read once more before it is
   judged; decisions/recovery-successor-rule says where the chain ends);
-- a valid record's content contradicts the log, wherever it lies;
+- a valid record the chain replays has content that contradicts the log
+  (`index_apply`), above F as below it; a record the sweep finds only
+  raises F, and its content is not checked;
 - the recovered log has an op of `[log_begin, log_end)` that its scan did
   not replay.
 

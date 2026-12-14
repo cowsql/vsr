@@ -16,9 +16,10 @@ to a file range. It is three things at once:
 
 A STORE whose packing would overwrite pinned bytes is held, and so is one
 that finds more than `write_behind_bytes` already unwritten. That check
-comes before the record is packed, so unwritten bytes stay below
-`write_behind_bytes` plus one record and its pad. STOREs apply in order,
-so no STORE after a held one proceeds until it does.
+comes before the record is packed, so unwritten bytes exceed
+`write_behind_bytes` by at most what one STORE packs: its record and pad
+and, at a seal, the seal's pad and the next segment's header. STOREs
+apply in order, so no STORE after a held one proceeds until it does.
 
 The hold check simulates the whole packing of the STORE against the
 pinned floor before it touches the ring:
@@ -42,8 +43,8 @@ cache_bytes >= write_behind_bytes + pinned_payload_bytes
 
 It guarantees every hold ends:
 
-- unwritten bytes are bounded by `write_behind_bytes` plus the record
-  that passed the check;
+- unwritten records by `write_behind_bytes` plus the record that passed
+  the check;
 - pinned LOAD bytes by `pinned_payload_bytes` plus two record alignments;
 - the header and the pads by the rest of the slack.
 

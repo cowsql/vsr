@@ -15,7 +15,8 @@ A link chooses each send's flags by an exact rule:
   on the pool's single registered region.
 - Any vector outside the pool (the tail ring, the core's arena, caller
   memory): zero-copy without `FIXED_BUFFER`, which pins the pages per send,
-  at or above `zero_copy_bytes`; a plain send, a kernel copy, below it.
+  when the send's total bytes, all its vectors summed, are at or above
+  `zero_copy_bytes`; a plain send, a kernel copy, below it.
 - Once the link's zero-copy has been refused: plain `VECTORED`.
 
 The kernel refuses a zero-copy send with `-EOPNOTSUPP` on a socket that has

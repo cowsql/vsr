@@ -16,19 +16,20 @@
  *
  * Decoding is in place. Fixed headers are read through a cursor into host
  * structs allocated from a DECODE REGION (a bump allocator over caller
- * memory sized by vsr_io_codec_region_bytes); payload bytes (command bodies,
- * results, manifests) are never copied and become one vsr_span each into the
- * bytes the cursor reads, so the decoded graph is valid exactly as long as
- * those bytes are pinned. Every decoder checks the core limits it is given
- * and returns VSR_ELIMIT when the input exceeds them and VSR_EINVAL when it
- * is malformed; the caller then rejects the frame or reports CORRUPT.
+ * memory sized by vsr_io_codec_message_region or vsr_io_codec_load_region);
+ * payload bytes (command bodies, results, manifests) are never copied and
+ * become one vsr_span each into the bytes the cursor reads, so the decoded
+ * graph is valid exactly as long as those bytes are pinned. Every decoder
+ * checks the core limits it is given and returns VSR_ELIMIT when the input
+ * exceeds them and VSR_EINVAL when it is malformed; the caller then rejects
+ * the frame or reports CORRUPT.
  *
  * Encoding for the network is VECTORED: header bytes go to a writer over
  * the link's send slab and payload spans are referenced from where they
  * live, so a send never copies a body (spans shorter than
  * VSR_IO_INLINE_BYTES are copied into the writer instead, since a vector
  * costs more than a small copy). Encoding for the store is a plain copy into
- * the tail ring. Both share the size and CRC computations.
+ * the tail ring. Both run the same encoding walks.
  */
 
 /* Little-endian field access; the only way headers are written or read. */
@@ -112,8 +113,9 @@ int vsr_io_codec_segment_limit(const struct vsr_limits *limits, size_t *bytes);
 void vsr_io_codec_put_frame(unsigned char *out, uint16_t kind, uint32_t length,
                             uint32_t crc);
 /* Reads and validates a frame header: magic, version, kind, length within
- * limit and a multiple of 8, header CRC. The body CRC is checked by the
- * caller once the body is present (vsr_io_cursor_crc). OK or EINVAL. */
+ * limit and a multiple of 8, header CRC, zero reserved field. The body CRC
+ * is checked by the caller once the body is present (vsr_io_cursor_crc).
+ * OK or EINVAL. */
 int vsr_io_codec_get_frame(struct vsr_io_cursor *cursor, uint32_t limit,
                            struct vsr_io_wire_frame *out);
 
@@ -152,14 +154,15 @@ int vsr_io_codec_get_library_request(const struct vsr_span *request,
  * Digest of a message about to be sent: the encoded body length (envelope
  * included) and its CRC32C, computed in one pass that is the only time the
  * codec touches payload bytes. The message must be structurally valid for
- * the limits (the core emitted it); ELIMIT when the body exceeds
- * frame_limit, EINVAL for a malformed graph.
+ * the limits (the core emitted it); ELIMIT when it exceeds them or the body
+ * exceeds frame_limit, EINVAL for a malformed graph.
  */
 int vsr_io_codec_message_digest(const struct vsr_message *message,
                                 const struct vsr_limits *limits,
                                 uint32_t *length, uint32_t *crc);
 
-/* Writer over a contiguous header area, typically half a send slab. */
+/* Writer over a contiguous header area; for a link, the free run of its
+ * send ring (decisions/send-build-ring). */
 struct vsr_io_writer {
     unsigned char *base;
     size_t capacity;
@@ -174,18 +177,20 @@ struct vsr_io_writer {
  * padding comes from the writer. emit stops when the vector array, the
  * writer or `budget` bytes are exhausted, or when the message is complete
  * (*done). A message may therefore span several sends; the link resumes
- * with the same encoder. Vectors reference bytes that stay pinned by the
- * SEND op until its completion.
+ * with the same encoder. Each emit walks the message from its start and
+ * skips the bytes already emitted (open/codec-encoder-rewalk). A walk that
+ * ends at another length than the digest's is EINVAL. Vectors reference
+ * bytes that stay pinned by the SEND op until its completion.
  */
 struct vsr_io_encoder {
     const struct vsr_message *message;
     uint32_t length; /* Body length from the digest. */
     uint32_t crc;
-    uint32_t stage; /* Private position: object, entry, span, offset. */
+    uint32_t stage; /* stage, entry and span: zeroed by begin, never read. */
     uint32_t entry;
     uint32_t span;
     uint32_t reserved;
-    uint64_t offset;
+    uint64_t offset; /* Frame bytes emitted so far, header included. */
 };
 
 void vsr_io_encoder_begin(struct vsr_io_encoder *encoder,
@@ -199,8 +204,8 @@ int vsr_io_encoder_emit(struct vsr_io_encoder *encoder,
 /*
  * Decodes one MESSAGE frame body into a host graph allocated from `region`.
  * The cursor covers exactly the body; every blob becomes a single span into
- * the cursor's piece (a span that would cross pieces is EINVAL, until
- * multi-piece bodies are delivered). Limits checked: members per
+ * the cursor's piece (a span that would cross pieces is EINVAL;
+ * open/codec-multi-slab-frames). Limits checked: members per
  * membership, entries per batch, command/result/manifest/message bytes.
  * Returns OK with *out in the region, EINVAL or ELIMIT.
  */
@@ -214,14 +219,16 @@ int vsr_io_codec_decode_message(struct vsr_io_cursor *cursor,
  * ---------------------------------------------------------------------- */
 
 /* Encoded record bytes for a transaction (header, descriptors, payload,
- * padding); ELIMIT above record_limit or on overflow. */
+ * padding); ELIMIT when a change exceeds the limits, above record_limit or
+ * on overflow; EINVAL for a malformed graph. */
 int vsr_io_codec_record_bytes(const struct vsr_store *transaction,
                               const struct vsr_limits *limits, size_t *bytes);
 /* Copies the record into out, which holds at least record_bytes; every
  * payload span is copied. generation and run stamp the header as the store
  * requires; flushed is the durable sequence acknowledged to the core when
- * the record is packed (decisions/durable-floor). Returns OK or EINVAL for a
- * malformed graph. */
+ * the record is packed (decisions/durable-floor). It checks the graph's
+ * shape, not the limits. Returns OK, EINVAL for a malformed graph, or ELIMIT
+ * when the record does not fit capacity or 32 bits. */
 int vsr_io_codec_put_record(const struct vsr_store *transaction,
                             uint64_t generation, uint32_t run, uint64_t flushed,
                             unsigned char *out, size_t capacity,
@@ -230,11 +237,14 @@ void vsr_io_codec_put_pad(unsigned char *out, uint32_t length);
 
 /*
  * Record scanning. get_record reads and validates a record header at the
- * cursor: magic, length within limit and a multiple of 8, header CRC. It
- * reports PAD and zero fill through *kind without consuming beyond the
- * header. The payload CRC is checked by vsr_io_codec_check_record over the
- * whole record. Decoders for change payloads take a cursor positioned at
- * the payload and allocate from a region (LOAD results) or decode into
+ * cursor: magic, header CRC, a count of 1..VSR_MAX_STORE_CHANGES, a length
+ * that is a multiple of 8, holds the descriptors and is within limit. A PAD
+ * header needs a length of at least 8 and a multiple of 8. It reports PAD
+ * and zero fill through *kind without consuming beyond the header. The
+ * payload CRC is checked by vsr_io_codec_check_record over the rest of the
+ * record. get_change checks a descriptor's shape, not that its payload lies
+ * inside the record. Decoders for change payloads take a cursor positioned
+ * at the payload and allocate from a region (LOAD results) or decode into
  * caller structs (recovery state).
  */
 enum vsr_io_scan_kind {
@@ -267,7 +277,9 @@ int vsr_io_codec_get_client_record(struct vsr_io_cursor *cursor,
                                    struct vsr_io_bump *region,
                                    struct vsr_client_record *record);
 /* Reads only the fixed part of a client record and skips its bytes; the
- * client index rebuild needs identity, number and op, not the result. */
+ * client index rebuild needs identity, number and op, not the result. It
+ * checks neither the padding nor result_bytes: callers check the CRC of the
+ * bytes first. */
 int vsr_io_codec_skip_client_record(struct vsr_io_cursor *cursor,
                                     struct vsr_io_wire_client_record *out);
 int vsr_io_codec_get_hard_state(struct vsr_io_cursor *cursor,
@@ -282,7 +294,8 @@ int vsr_io_codec_get_identity(struct vsr_io_cursor *cursor,
                               struct vsr_store_identity *identity);
 
 /* Superblock: one block. put fills the fixed part and zeroes the rest of
- * the block; get validates magic, format and CRC. */
+ * the block; get validates magic, format, CRC, a zero reserved field and a
+ * zero rest of the block. */
 void vsr_io_codec_put_superblock(const struct vsr_io_wire_superblock *in,
                                  unsigned char *block, uint32_t block_bytes);
 int vsr_io_codec_get_superblock(const unsigned char *block,

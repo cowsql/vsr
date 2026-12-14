@@ -7,13 +7,16 @@ lease slots beyond the reserved ones, or too few bytes beside the pinned
 payload, the completion reservations and the progress reserve),
 `admit_event` returns `VSR_AGAIN` and sets `relief_pending`. It does not
 release anything then. The step loop goes on emitting output and polling
-the protocol. Only when `vsr_protocol_poll` reports that it made no
-transition, and the request is still pending, does the loop call
-`vsr_protocol_relieve_pressure`. That call releases one readable log-cache
-pin: one whose entry's STORE has completed, so the store can serve it
-again. An admitted input clears the request. Output is emitted before any
-input is admitted, so the pin's RELEASE goes out, and its bytes are freed,
-before the refused input is offered again.
+the protocol, and offers no input again in that call. Only when
+`vsr_protocol_poll` reports that it made no transition, and the request is
+still pending, does the loop clear the request and call
+`vsr_protocol_relieve_pressure`. That call drops the log cache's reference
+on one readable entry: one whose STORE has completed, so the store can
+serve it again. The request lives in the instance, so a call that ends
+before an idle poll leaves it for the next call. An admitted input clears
+it. If the cache held the lease's last reference, its RELEASE is queued.
+Output is emitted before any input is admitted, so that RELEASE goes out,
+and its bytes are freed, before the refused input is offered again.
 
 Why: the pin released could be the entry the next poll needs: the head of
 the commit-notification loop, the head of an application batch, or the entry

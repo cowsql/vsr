@@ -13,7 +13,9 @@ routing epoch. Its bookkeeping is `vsr-client.h`
 
 The contract retains every client's latest completed record through
 checkpoints and reconfiguration forever and forbids ID reuse, so the client
-index and every checkpoint grow by one record per client process start.
+index and every checkpoint grow by one record per incarnation: one per lane
+for each client process start that does not resume its lanes from an
+exported image.
 
 Why: exactly-once across node failure requires it. Client X sends a write to
 primary Y, Y submits it and crashes before replying; X finds the new primary

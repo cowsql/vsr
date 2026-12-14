@@ -14,8 +14,9 @@ direct call is `vsr_epochs_ready`, which gates a CHECK_EPOCH reply.
 Completion tags are partitioned. The protocol's own tags lie below 256
 (`VSR_TAG_EXTENSION`). Transition, checkpoint and epochs each own the range
 of 256 starting at their `VSR_TAG_*_FIRST`, and reads owns every tag from
-`VSR_TAG_READ_FIRST` (1024). A completion is routed by its tag alone, so no module
-reads another's operations.
+`VSR_TAG_READ_FIRST` (1024). A completion is routed by the low 32 bits of
+its tag alone, so no module reads another's operations; the high 32 bits
+carry the owner's own data.
 
 Why: the design keeps "frequently accessed state separate from transfer and
 checkpoint state" ([DESIGN.md](../../../DESIGN.md), "Memory, scheduling,

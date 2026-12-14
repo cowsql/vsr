@@ -13,9 +13,9 @@ every crash, request and membership change. Nothing explores schedules of
 engine-level faults, and nothing runs the client library (`vsr-client.h`)
 against real engines.
 
-The plan this record replaces was a `tests/fuzzy/iocluster` program, with
-the core scheduler's arguments (`SEED COUNT STEPS [trace|quiet] [PROFILE]
-[SEEDS]`):
+What would close it is a seeded program over engines, for example a
+`tests/fuzzy/iocluster` taking the core scheduler's arguments (`SEED COUNT
+STEPS [trace|quiet] [PROFILE] [SEEDS]`), with:
 
 - three to five replicas and, with flag `32`, up to two learners, each an
   engine on its own node of one simulated world, running the examples'
