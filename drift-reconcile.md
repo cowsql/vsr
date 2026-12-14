@@ -1,6 +1,16 @@
 # Fix what the audit found outside each goal's area
 
-Status: settled, chat 103. The owner chose one change for all of it.
+Status: done. It landed as task 390 (pull request #138) at `dfbe80e`.
+
+- 29 items fixed, 8 already right, 5 changed to follow the code.
+- New records: `open/sim-inet6-socket` and `open/build-gcc-werror`.
+- Merged `open/engine-completion-times-lag` into
+  `open/link-completion-recorded-times`.
+- Left:
+  - `vsr_io_layout` accepts fewer `file_slots` than the snapshot module
+    can use (`src/io/engine.c`); no record yet;
+  - `tests/unit/store.c` still has "engine part 2" and "Phase 4" comments
+    outside its header.
 
 ## What it is for
 
