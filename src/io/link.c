@@ -24,9 +24,10 @@
 /*
  * Table layout of struct vsr_io_links, in one region: the node table, the
  * authorization table, the link table, the per-node send queues
- * (link_queue entries per node, one ring each) and the per-link vector
- * arrays (VSR_IO_SEND_VECTORS per link). Every table starts at its type's
- * alignment; the region's alignment is the largest of them.
+ * (link_queue entries per node, one ring each), the per-link vector
+ * arrays (VSR_IO_SEND_VECTORS per link) and the per-link held runs
+ * (held_per_link per link). Every table starts at its type's alignment;
+ * the region's alignment is the largest of them.
  *
  * Then the planner (docs/design/io/link.md): the node and
  * authorization tables behind the public calls, dialing with backoff and
@@ -35,9 +36,9 @@
  * time-based decision is taken at poll time or from io->now, the last poll
  * time, since completions carry no clock. The receive path carves the
  * preamble and whole frames in place; a frame that straddles slabs is
- * reassembled (phase 2, marked below), MESSAGE frames are delivered under
- * the sender's authorization (phase 2) and sends beyond the handshake's
- * control bytes are coalesced from the node queues (phase 3).
+ * reassembled, MESSAGE frames are delivered under the sender's
+ * authorization, and sends beyond the handshake's control bytes are
+ * coalesced from the node queues.
  */
 
 #define LINK_NONE VSR_IO_INDEX_NONE
@@ -1262,9 +1263,10 @@ static void node_queue_drop(struct vsr_io *io, uint32_t node_index, bool all)
     }
 }
 
-/* After an election, or a dial's failure: the messages the previous
- * carrier had put on its stream retire (RETRY once its sends no longer
- * read them), a demoted link with a frame half sent or a build pending is
+/* After a peer link of the node is established or closes (a failed dial's
+ * link included): the messages the previous carrier had put on its stream
+ * retire (RETRY once its sends no longer read them), a demoted link with a
+ * message half encoded, a build pending or a send in flight (vec_count) is
  * closed rather than left to corrupt its stream, and an unlinked node's
  * waiting messages are retried at once. */
 static void node_queue_review(struct vsr_io *io, uint32_t node_index,
@@ -1791,7 +1793,9 @@ static bool link_envelope(const struct vsr_io_cursor *body,
  * sender named by the envelope must be the replica the link's node is
  * authorized for in the envelope's cluster, and the cluster must be one of this
  * engine's replicas; either failure, like a body too short for its envelope,
- * drops the frame and counts it, since the stream itself is intact. False when
+ * drops the frame and counts it, since the stream itself is intact. A body the
+ * decoder rejects is dropped and counted by vsr_io_engine_deliver, yet still
+ * updates last_received_ns (open/link-rejected-body-received-time). False when
  * the replica has no free region: the bytes stay in place for a retry.
  */
 static bool link_message(struct vsr_io *io, struct vsr_io_link *link,
@@ -2139,7 +2143,8 @@ static void node_dial(struct vsr_io *io, uint32_t node_index)
     struct vsr_io_link *link;
 
     if (index == LINK_NONE) {
-        /* No link entry: try again after a backoff. */
+        /* No link entry: try again after a backoff. No link closes, so
+         * the queue is not reviewed (open/link-dial-no-entry-queue). */
         node_backoff(io, node_index, -ENFILE);
         node_want_dial(io, node_index);
         return;
@@ -2830,9 +2835,7 @@ static bool link_prepare_preamble_recv(struct vsr_io *io,
     return true;
 }
 
-/* The multishot receive of an installed link, armed once and after every
- * termination while the link is open; after -ENOBUFS only once the pool
- * reported a buffer again. */
+/* The TCP_NODELAY record's option value. */
 static const int link_nodelay_on = 1;
 
 /* TCP_NODELAY on a taken-over socket (options.nodelay): one record on the
@@ -2872,8 +2875,10 @@ static bool link_prepare_nodelay(struct vsr_io *io, struct vsr_io_link *link,
     return true;
 }
 
-/* The link's multishot RECV; or, while the link is paused with the receive
- * still armed, the CANCEL that stops it (on the shutdown slot, one
+/* The multishot RECV of a taken-over link in HELLO or ESTABLISHED, armed
+ * once and after every termination while the link is open; after -ENOBUFS
+ * only once the pool reported a buffer again. Or, while the link is paused
+ * with the receive still armed, the CANCEL that stops it (on the shutdown slot, one
  * completion, its result ignored: -ENOENT or -EALREADY mean the receive
  * terminated on its own). A new receive waits for the pause to lift and
  * for that CANCEL to complete, so a late cancel never hits it. */
@@ -3207,7 +3212,8 @@ static void listener_complete(struct vsr_io *io, uint32_t index,
     listener->state = VSR_IO_LISTENER_REARM;
 }
 
-/* SOCKET, CONNECT and the EXTERNAL preamble receive of a link. */
+/* The records on a link's connect slot: SOCKET, CONNECT, the EXTERNAL
+ * preamble receive, TCP_NODELAY and the takeover. */
 static void link_connect_complete(struct vsr_io *io, struct vsr_io_link *link,
                                   uint32_t stage, const struct vsr_io_cqe *cqe)
 {
