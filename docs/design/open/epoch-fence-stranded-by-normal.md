@@ -24,7 +24,8 @@ Nothing then consumes the descriptor. The `EPOCH_NEW_FENCE` stage never runs
 again. Every later START_EPOCH or NEW_EPOCH whose boundary is ahead is
 dropped by the `e->pending != NULL` check. The replica stays `NORMAL` in
 epoch `E` while the group has moved on. The checkpoint guard keeps it from
-dropping images and, for a witness, from trimming. The replica can still
+dropping images and, for a witness, from trimming and from publishing a
+remote anchor. The replica can still
 leave this state by committing its own epoch's boundary, which calls
 `arm`, or by restarting, which rebuilds the module from zero. Epoch 0 is not
 affected, because `vsr_epochs_normal` returns early there and the stage

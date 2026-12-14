@@ -8,9 +8,11 @@ A primary stops applying, and so replying, while one backup of three is
 unreachable and its SENDs complete RETRY. The I/O layer answers a SEND to a
 node it has no link to with RETRY, so a dead backup shows exactly this way.
 
-The primary applies an entry only after it has issued a COMMIT at least
-that high to every peer: `vsr_protocol_poll` in `src/protocol.c` issues the
-final old-group commit before it notifies a commit. A peer behind by more
+The primary applies an entry only after it has announced it, and it
+announces none while any other member's `commit_sent` (the commitment the
+last PREPARE or COMMIT to it carried) is below `stable_commit`:
+`vsr_protocol_poll` in `src/protocol.c` issues the final old-group commit
+before it notifies a commit. A peer behind by more
 than `batch_entries` only gets PREPAREs of its next batch, whose
 `committed` is capped at the batch's end. A failed SEND, and the
 retransmission timer every `retry_ns`, rewinds the peer's `sent` to what it
