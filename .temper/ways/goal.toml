@@ -9,7 +9,7 @@ contract = "report"
 holds = ["branch"]
 lands = "whole"
 into = "base"
-gates = ["design"]                              # the whole branch, once, as it lands in main
+gates = ["designx"]                             # the whole branch, once, as it lands in main
 landing = { ci = true, up_to_date = true }
 delegates = { change = {} }
 
