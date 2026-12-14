@@ -4,21 +4,22 @@ All tests, drivers, fixtures, corpora, and benchmarks belong under `tests/`.
 The split takes inspiration from the sibling Raft project. Fuzzing and
 seeded fault simulation share one directory.
 
-| Directory | Purpose | Current state |
-| --- | --- | --- |
-| `unit/` | Small deterministic tests of private modules | Checked arithmetic (`checked`), logical equality (`objects`), PCG (`random`), in-memory store (`memory`, `memory_watch`), graph validation (`validate`), runtime ownership and scheduling against a protocol double (`runtime`), read rounds (`reads`), descriptor copies (`descriptors`), arena planner (`layout`) |
-| `integration/` | Public API and host adapter contracts | Replication, normal-path minima and lagging peers (`normal_contract`), reads, checkpoints, epoch handoff (`epochs`), stop/failure/crash lifecycle (`lifecycle`), transfer and recovery transitions (`transitions`), effect prerequisites (`audit`, `transfer_audit`), failure handling (`failures`), view change edges (`view_change_edges`), log offers (`offers`), capture scheduling (`capture`), client contract (`clients`), the independent driver-facing API conformance suite (`api_contract`), the compile-only header check (`libheader.a`), and the I/O layer end to end over `lib/io_world`: engines, cores and stores on simulated nodes (`engine`, `streams`, `snapshots`) and on real rings (`uring_faults`, skipped without io_uring) |
-| `fuzzy/` | Coverage-guided fuzzing and seeded cluster/fault simulation | libFuzzer harnesses for checked arithmetic (`checked`), graph validation (`validation`), the cluster scenario (`cluster_fuzz`), the codec's decoders (`frame`), its indexed entry decoder (`entry`) and the store's recovery (`recovery`); seeded cluster scheduler (`cluster`, `cluster_extended`); `KNOWN_FAILURES.md` for open campaign findings |
-| `regression/` | Minimal reproducers for fixed bugs and crashes | Eighteen reproducers of fixed bugs and two of open core bugs, listed in `XFAIL_TESTS` (`dead_backup_apply`, `held_store_deadline`), each with its origin in `regression/README.md`: trimmed-prefix resend (`trim_resend`); witness anchor adoption during recovery and transfer (`recovery_coverage`, `transfer_anchor`, `witness_prefix`); boundaries learned in view change or before STEADY (`boundary_from_view_change`, `next_epoch_before_steady`); lost-state members rejoining only through quorum recovery (`review_epoch_recovery_vote`, `epoch_announcement_recovery`, `recovery_into_handoff`); learner restart and continuous warm-up (`learner_restart`, `learner_follows`); input-pressure relief and a view change at minimum budgets (`pressure_reload`, `view_change_minimum`); a lagging peer's loaded entry sent before another peer's load can evict it (`lagging_reload`); checkpoint adoption behind the applied position and replies across a restoration (`anchor_behind_applied`, `reply_restore`); a transition's comparison LOAD completing after a replay LOAD of the same entries, over real engines (`compare_load_order`); `vsr_init` output clearing (`api_init_out`); add with each bug fix |
-| `benchmark/` | Repeatable latency, throughput, allocation and copy measurements | `core`: arena bytes and `vsr_step` timings over a small configuration matrix, run by `make benchmark` outside `TESTS`; copying and cache behavior are not measured |
-| `lib/` | Shared test-only assertions and fixtures | In-memory immutable storage validating each transaction's shape at issuance; cluster host with always-active oracles for fence exclusion, read-fence bounds, a cluster-wide client execution/reply table, offer-versus-store equality, LOAD/RECLAIM/DROP retention rules, lease release, and STOPPED accounting; seeded RNG; the executor wrappers (`faulty_executor`, `pure_executor`); `io_world`, a world of engines over the simulation or real rings with a digest application whose every APPLY, INSTALL and reply is checked against one history per cluster, targeted record faults, crashes and restarts, and bulk-stream rails (`IOW_TEST`, `IOW_SEED`, `IOW_TRACE`) |
+| Directory | Purpose |
+| --- | --- |
+| `unit/` | Small deterministic tests of private modules, some against a protocol double instead of the real protocol |
+| `integration/` | Public API and host adapter contracts, including the independent driver-facing API conformance suite, a compile-only header check, and the I/O layer end to end over `lib/io_world`: engines, cores and stores on simulated nodes and on real rings (skipped without io_uring) |
+| `fuzzy/` | Coverage-guided fuzzing with libFuzzer harnesses, and the seeded cluster/fault simulation described below |
+| `regression/` | Minimal reproducers of actual bugs, one per program, added with each bug fix; a reproducer of an open bug is listed in `XFAIL_TESTS`. Each header comment gives its origin; `regression/README.md` gives the conventions |
+| `benchmark/` | Repeatable latency, throughput, allocation and copy measurements: arena bytes and `vsr_step` timings over a small configuration matrix, run by `make benchmark` outside `TESTS`; copying and cache behavior are not measured |
+| `lib/` | Shared test-only assertions and fixtures: in-memory immutable storage validating each transaction's shape at issuance; cluster host with always-active oracles for fence exclusion, read-fence bounds, a cluster-wide client execution/reply table, offer-versus-store equality, LOAD/RECLAIM/DROP retention rules, lease release, and STOPPED accounting; seeded RNG; the executor wrappers (`faulty_executor`, `pure_executor`); `io_world`, a world of engines over the simulation or real rings with a digest application whose every APPLY, INSTALL and reply is checked against one history per cluster, targeted record faults, crashes and restarts, and bulk-stream rails (`IOW_TEST`, `IOW_SEED`, `IOW_TRACE`) |
 
 `make check` builds the contract archives and runs executable tests using
 Automake's parallel test harness. Failures appear in `test-suite.log` and
 per-test `.log` files in the build tree. `make check-unit`,
 `make check-integration`, `make check-regression`, and `make check-fuzzy`
-select the existing layers. Empty layers deliberately have no passing placeholder tests or
-misleading coverage claims.
+select the existing layers. `Makefile.am` lists each layer's programs; a test
+file's header comment says what it checks and where it came from. Empty layers
+deliberately have no passing placeholder tests or misleading coverage claims.
 
 ASan and UBSan are on by default, including in the library under test. Keep the
 shared `AM_CFLAGS` and `AM_LDFLAGS` when adding a target so every executable
@@ -115,7 +116,7 @@ records the profile as part of the scenario.
 
 Profile `127` enables everything; `tests/fuzzy/cluster_extended` is the same
 program with defaults `1 16 600 quiet 93` (every flag except `2` and `32`,
-which the campaigns listed in `docs/implementation.md` exercise instead, to
+which the campaigns described in `docs/design/testing.md` exercise instead, to
 bound `make check` time) and runs under `make check` next to the profile `0`
 run.
 
@@ -147,6 +148,6 @@ the seed label, the second the profile, and every later byte or byte pair
 selects the next action or parameter; an exhausted input keeps choosing zero.
 Replay an artifact with `./tests/fuzzy/cluster_fuzz PATH_TO_ARTIFACT`, with
 `VSR_CLUSTER_TRACE=1` in the environment for the action trace.
-Failures found by campaigns that no regression test fixes yet are listed with
-their mechanism and replay command in `fuzzy/KNOWN_FAILURES.md`; the list is
-empty on a tree where the campaigns in `docs/implementation.md` pass.
+An open failure found by the seeded scheduler that no regression test fixes yet
+gets an open record under `docs/design/open/` with its mechanism and one replay
+command (`docs/design/README.md` "Open problems").
