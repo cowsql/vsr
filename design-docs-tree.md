@@ -1,9 +1,13 @@
 # A design tree that tracks the code
 
-Status: settled. Stage 0 landed on `main` at `1e95706` (`AGENTS.md`,
-`CLAUDE.md`, `docs/design/README.md`). Stage 1 is a milestone of eleven
-goals, listed in `goals.md` beside this file. It runs as task 105, goals
-106-116.
+Status: settled.
+
+- Stage 0 landed on `main` at `1e95706` (`AGENTS.md`, `CLAUDE.md`,
+  `docs/design/README.md`).
+- Stage 1, the milestone of eleven goals listed in `goals.md` beside this
+  file, ran as task 105, goals 106-116. All eleven landed, the last at
+  `13a9af2`.
+- The design review gate is written in this chat's copy, ready to land.
 
 The first offer's `goals.md` had a blank line between each heading and its
 `After:` line, so the goals started with no dependencies. The owner then
@@ -442,6 +446,26 @@ Why this order:
   leaves new behaviour undocumented.
 - It is shown as `view` blocks and lands by `land` with the owner's
   sign-off.
+
+As built, in chat 103's copy:
+
+- `.temper/ways.toml` offers `land`, `change`, `goal` and `milestone`.
+- `land` is the stock way, with no gate.
+- `change` adds `design` beside `review`. Each gives at most one verdict.
+- `goal` and `milestone` add `design` to the goal's own landing into
+  `main`, so it reviews the whole goal branch once. The goal's inner
+  changes into its branch have no gate, as in the stock.
+- The charter skips what `tools/docs check` checks in CI. It judges only
+  what the words say:
+  - false sentences;
+  - new behaviour no area doc states;
+  - unrecorded reasons;
+  - open records out of step with the code;
+  - history, or a growing list.
+- The stock charters `implementer.md`, `reviewer.md` and `goal.md` are
+  copied verbatim, because a project way reads its charters from the
+  repository. They no longer follow the deployment's updates by
+  themselves.
 
 ## What does not change
 
