@@ -9,8 +9,9 @@ Formerly: io-design 66
   executor state and tables.
 - `vsr_io_uring_deinit` first drains the ring with
   `IORING_REGISTER_SYNC_CANCEL` and discards the completions.
-- The ring is set up with `TASKRUN_FLAG`, so reap runs deferred task work
-  exactly when `IORING_SQ_TASKRUN` says so.
+- Without `SQPOLL`, the ring is set up with `TASKRUN_FLAG`, so reap runs
+  deferred task work exactly when `IORING_SQ_TASKRUN` says so. Under
+  `SQPOLL` the SQ thread runs it.
 - Besides the opcode probe (decisions/io-uring-baseline), init requires the
   feature bits `SINGLE_MMAP`, `NODROP`, `EXT_ARG`, `REG_REG_RING`,
   `MIN_TIMEOUT`, `RSRC_TAGS`, `CQE_SKIP` and `LINKED_FILE`.
