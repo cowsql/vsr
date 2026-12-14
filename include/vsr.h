@@ -293,7 +293,7 @@ enum vsr_message_type {
     VSR_MSG_EPOCH_STARTED, /* number: boundary; body: NULL; retention promise,
                               also unicast to an authenticated learner */
     VSR_MSG_NEW_EPOCH,     /* number: boundary; body: vsr_epoch */
-    VSR_MSG_CHECKPOINT,    /* number: retained op; body: vsr_checkpoint */
+    VSR_MSG_CHECKPOINT,    /* number: checkpoint.op; body: vsr_checkpoint */
     VSR_MSG_READ_PROBE,    /* number: commit floor; body: vsr_nonce */
     VSR_MSG_READ_ACK       /* number: commit floor; body: vsr_nonce */
 };
@@ -450,14 +450,14 @@ struct vsr_change {
  * APPEND after TRUNCATE can replace a divergent suffix without rewriting a log.
  * Neither operation may remove/overwrite committed entries. PUBLISH changes
  * the recovery anchor, not the running application or current client table.
- * APPEND/TRUNCATE/TRIM also update the per-client retained-request index.
- * CLIENTS updates latest completed results monotonically by request number;
- * replay of older completed requests must not move that index backwards.
+ * APPEND/TRUNCATE/TRIM/RESTORE also update the per-client retained-request
+ * index. CLIENTS updates latest completed results monotonically by request
+ * number; replay of older completed requests must not move that index back.
  * RESTORE replaces the checkpoint/client base and removes entries <= its op;
- * entries above it remain by reference. The core first validates this retained
- * suffix against the selected history and truncates any divergent uncommitted
- * tail. The same transaction includes HARD_STATE; retained entries need not be
- * resubmitted. Missing suffixes are appended in bounded later transactions.
+ * entries above it remain by reference. The same transaction includes
+ * HARD_STATE; retained entries need not be resubmitted. The core then compares
+ * that retained suffix with the selected history: later transactions truncate
+ * any divergent uncommitted tail and append missing entries in bounded batches.
  * RESTORE is not application I/O and cannot discard a known committed suffix.
  */
 struct vsr_store {
@@ -604,8 +604,8 @@ enum vsr_op_type {
  *        the adapter may stream pages/blocks or use differential transfer.
  * SNAPSHOT_SYNC: success means snapshot content/metadata are crash-durable.
  * INSTALL: success means the application is exactly at checkpoint.op. A NULL
- *        checkpoint with op=sequence=0 resets to the agreed genesis state;
- *        this is also emitted when starting/recovering without a checkpoint.
+ *        checkpoint with op=sequence=0 resets to the agreed genesis state; a
+ *        full replica also gets it on start/recovery without a checkpoint.
  * DROP: releases the named local snapshot, after the adapter's own readers drain.
  *        The core emits DROP only when its recovery/transfer obligations permit.
  * On witnesses, PUBLISH may record a remote recovery anchor without a local
@@ -723,7 +723,7 @@ struct vsr_layout {
 
 enum vsr_failure_code {
     VSR_FAILURE_NONE,
-    VSR_FAILURE_IDENTITY, /* Cluster/replica/policy mismatch or NEW reused. */
+    VSR_FAILURE_IDENTITY, /* Cluster/replica/policy or start-mode mismatch. */
     VSR_FAILURE_STORAGE,  /* Unsafe/unreadable logical storage. */
     VSR_FAILURE_APPLICATION, /* Failed apply/install or invalid app output. */
     VSR_FAILURE_SNAPSHOT,    /* Snapshot durability/integrity failure. */
