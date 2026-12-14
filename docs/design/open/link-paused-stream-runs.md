@@ -4,11 +4,11 @@ Kind: gap
 Affects: `src/io/link.c`, `src/io/link.h`, `src/io/stream.c`
 
 A stream link pauses when the stream module cannot take its frame because
-the requester's window is full (decision 99). The link cancels its
-multishot RECV, so the TCP window, not the held-run bound, throttles the
-source. Until the cancel takes effect, the link keeps what the kernel
-delivered, one run per slab it filled. `held_per_link` allows up to the
-pool's slab count of runs per stream link (decision 139).
+the requester's window is full (decisions/paused-stream-receive). The link
+cancels its multishot RECV, so the TCP window, not the held-run bound,
+throttles the source. Until the cancel takes effect, the link keeps what the
+kernel delivered, one run per slab it filled. `held_per_link` allows up to
+the pool's slab count of runs per stream link (decisions/held-runs).
 
 Two problems are left:
 

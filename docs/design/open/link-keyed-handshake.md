@@ -11,8 +11,9 @@ nonce, but nothing compares it.
 Nothing has been built for the design's built-in shared-secret
 challenge-response over a keyed hash, or for its optional per-frame MAC
 under a per-connection key. The nonces come from the engine's generator,
-which gives unique values, not secret ones (decision 134). A keyed
-handshake needs secret nonces from an entropy pool that the loop refills.
+which gives unique values, not secret ones (decisions/engine-entropy). A
+keyed handshake needs secret nonces from an entropy pool that the loop
+refills.
 
 To close it: build the challenge-response in the link's handshake, the
 optional MAC on the frames, and a secret nonce source. Then accept KEYED

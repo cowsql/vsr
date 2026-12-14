@@ -3,12 +3,12 @@
 Kind: gap
 Affects: `src/io/stream.c`, `src/io/link.c`
 
-After its END op, a source lingers on its link until the requester closes
-it (decision 96). Its inactivity timer bounds the linger, and nothing
-re-arms the timer while the requester reads, because the source cannot see
-those reads. If a requester takes longer than `handshake_timeout_ns` to
-drain what the socket buffer held when the source ended, the source closes
-first.
+After its END op, a source lingers on its link until the requester closes it
+(decisions/stream-close-order). Its inactivity timer bounds the linger, and
+nothing re-arms the timer while the requester reads, because the source
+cannot see those reads. If a requester takes longer than
+`handshake_timeout_ns` to drain what the socket buffer held when the source
+ended, the source closes first.
 
 The requester then reads the rest and the EOF when it next receives. A
 multishot receive can post data and the EOF in one completion batch while

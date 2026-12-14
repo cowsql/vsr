@@ -12,8 +12,9 @@
  * answered NOT_FOUND) keeps reporting a deadline at or before the TIME it has
  * just consumed for as long as its hard-state STORE is outstanding, so a host
  * that wakes at the deadline polls it in a loop. The I/O layer's store holds
- * that STORE while it creates the log (decision 71), and a RECOVER that finds
- * no store creates one, so an engine spins for the whole creation.
+ * that STORE while it creates the log (decisions/recover-missing-log), and a
+ * RECOVER that finds no store creates one, so an engine spins for the whole
+ * creation.
  *
  * transition.c's recovery round sets its retry_at when the round begins
  * and recovery_poll returns early until the hard state is stored

@@ -10,4 +10,5 @@ an NVMe device that could be polled.
 
 An engine may hold more than one executor. A second, store-only executor
 over an IOPOLL ring (`IOPOLL` or `IOPOLL|HYBRID_IOPOLL`), with the store's
-records routed to it, would close this. Nothing needs it yet (decision 23).
+records routed to it, would close this. Nothing needs it yet
+(decisions/deferred-features).
