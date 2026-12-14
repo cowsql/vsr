@@ -3,18 +3,20 @@
 Governs: `src/io/snapshot.c`, `src/io/snapshot.h`, `src/io/store.c`, `src/io/store.h`
 Formerly: 106, 117
 
-- The snapshot module alone sets `store.base_slot`, at every poll and
-  after a base load. It names the open file of the registry entry whose id
-  is `store.client_base_id`. It is -1 when that entry has no open file or
-  is being dropped or discarded, and no cold read is in flight. Closing
+- After the store's init sets it to -1, the snapshot module alone sets
+  `store.base_slot`, at every poll and after a base load. It names the
+  open file of the registry entry whose id is `store.client_base_id`. It
+  is -1 when that entry has no open file or is being dropped or
+  discarded, and no store cold read (`cold_active`) is in flight. Closing
   the base's slot, and closing the module, set it to -1.
 - A recovery load's merge applies in `base_end`, so the anchor is the base
   at once.
 - The module keeps open the directory, the base, the latest capture, and
   the pending base: a file loaded for a held RESTORE or PUBLISH, until the
   store packs it.
-- It closes every other kept slot with a RELEASE job, while no cold read is
-  in flight.
+- It closes every other kept slot with a RELEASE job, while no store cold
+  read is in flight. The capture writer's own cold read is not counted
+  (open/snapshot-capture-reads-current-base-slot).
 - `base_track` starts no RELEASE of a kept slot while a core op is in
   progress on its entry. The slot is released at the first poll after the
   op completes.
