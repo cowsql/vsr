@@ -5,10 +5,14 @@ Formerly: io-design 87
 
 When a closing link has a `CONNECT` or the `EXTERNAL` preamble `RECV` in
 flight on its raw descriptor, a `CANCEL` of that record precedes the raw
-`CLOSE` on the link's shutdown slot, so the handshake timeout frees the
-link's entry. A `SOCKET`, whose descriptor is still to come, and the
-`TCP_NODELAY` record, which completes at once (decisions/tcp-nodelay), are
-waited for instead.
+`CLOSE` on the link's shutdown slot. The handshake timeout, a revoke, an
+address change or shutdown then frees the link's entry; a `CONNECT` has
+no timeout of its own (open/link-connect-no-timeout). A `SOCKET`, whose
+descriptor is still to come, the
+`TCP_NODELAY` record, which completes at once (decisions/tcp-nodelay), and
+the takeover's `FILES_UPDATE` (decisions/link-descriptor-takeover) are
+waited for instead. So is the caller holding an `EXTERNAL` descriptor,
+until its `HANDSHAKE` completion returns it.
 
 Why: a `CONNECT` to a black hole lasts the kernel's SYN retries, and a
 silent peer's preamble `RECV` never completes. Without the cancel the entry

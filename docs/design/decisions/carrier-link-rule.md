@@ -3,12 +3,15 @@
 Governs: `src/io/link.c`
 Formerly: io-design 41
 
-Several established links to one node are legal. Among a node's peer links,
-the carrier is the link dialed by the lower node identity, the oldest first.
-The carrier drains the node's send queue (decisions/send-flag-rule), and
-the idle timeout closes the other links. Stream links are never carriers
-and never block a peer dial (decisions/send-queue-rules); a link bound to a
-stream is exempt from the idle close (decisions/stream-links).
+Several established links to one node are legal. Among a node's
+established peer links, the carrier is the link dialed by the lower node
+identity, the oldest first; with no link dialed that way, it is the oldest
+established peer link. The carrier drains the node's send queue
+(decisions/send-flag-rule), and the idle timeout closes the other links.
+It closes the carrier too once the node has nothing queued. Stream links
+are never carriers and never block a peer dial
+(decisions/send-queue-rules); a link bound to a stream is exempt from the
+idle close (decisions/stream-links).
 
 When the carrier changes or is lost, the messages on the old link's stream
 are retired as decisions/send-queue-rules states.
