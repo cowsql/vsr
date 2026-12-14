@@ -15,6 +15,12 @@
  * "Authority and quorums": handoff readiness requires q new members and
  * f + 1 new full members with recoverable state).
  *
+ * Origin: `tests/fuzzy/cluster 1823 1 600 quiet 120` (also
+ * `1536 1 600 quiet 127`). The seeds themselves were an administrative error
+ * the scheduler no longer makes: lowering f from 2 to 1 while two members were
+ * crashed leaves two lost-state members that can never collect q = 4 recovery
+ * responses from three NORMAL members.
+ *
  * Group: full members 1 and 2, witness 3, f = 1, replicated durability, so
  * q = 2 and readiness needs both full members. One full member is cut off
  * while the others commit a RECONFIGURE into epoch 1 (same members), then

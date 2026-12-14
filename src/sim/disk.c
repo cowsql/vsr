@@ -501,7 +501,7 @@ static int check_data(struct vsr_sim_node *node, const struct vsr_sim_op *op,
             }
             /* O_DIRECT: offset and length must be block multiples; a
              * misaligned address is served, as the kernel bounces it
-             * (decision 65). */
+             * (decisions/executor-conformance-cases). */
             if (direct && !aligned(vec->length, block)) {
                 return -EINVAL;
             }

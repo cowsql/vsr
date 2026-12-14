@@ -612,7 +612,7 @@ static void serve_accept(struct vsr_sim_node *node, uint32_t index)
             /* No slot for the descriptor: the connection has been accepted
              * by then and is closed again, so its peer sees a reset; the
              * error ends the record, and later connections stay queued
-             * (decision 65). */
+             * (decisions/executor-conformance-cases). */
             reset_connection(sim, pending);
             vsr_sim_exec_complete(node, op, error, 0, 0);
             continue;
@@ -850,7 +850,7 @@ void vsr_sim_net_serve(struct vsr_sim_node *node, uint32_t index)
  * --------------------------------------------------------------------- */
 
 /* A parked record holds the socket, so closing the descriptor neither ends
- * the record nor the socket (decision 58). */
+ * the record nor the socket (decisions/executor-close-and-unregister). */
 static void park(struct vsr_sim_node *node, uint32_t op, uint32_t object)
 {
     vsr_sim_exec_hold(node, op, object);
@@ -934,7 +934,7 @@ static void start_listen(struct vsr_sim_node *node, uint32_t op, uint32_t index)
             vsr_sim_fatal("listening socket without a listener", node->index,
                           index);
         }
-        /* Recorded, never enforced (decision 59). */
+        /* Recorded, never enforced (decisions/sim-errors-and-advance). */
         listener->backlog = backlog;
         vsr_sim_exec_complete(node, op, 0, 0, 0);
         return;
@@ -1150,14 +1150,15 @@ static void start_send(struct vsr_sim_node *node, uint32_t op, uint32_t index)
     if ((record->sqe.op_flags &
          ~(uint32_t)(VSR_IO_SEND_ZERO_COPY | VSR_IO_SEND_VECTORED)) != 0 ||
         (record->sqe.flags & VSR_IO_SQE_BUFFER_SELECT) != 0) {
-        /* Rejected at validation: one completion, no NOTIF (decision 62);
-         * every later failure of a zero-copy send still posts both. */
+        /* Rejected at validation: one completion, no NOTIF
+         * (decisions/zero-copy-completion-count); every later failure of a
+         * zero-copy send still posts both. */
         vsr_sim_op(node, op)->zero_copy = 0;
         error = -EINVAL;
     } else if ((record->sqe.op_flags & VSR_IO_SEND_ZERO_COPY) != 0 &&
                object->domain == AF_UNIX) {
         /* As Linux: no zero-copy send on AF_UNIX; the result, then the
-         * NOTIF, nothing sent (decision 138). */
+         * NOTIF, nothing sent (decisions/send-flag-rule). */
         error = -EOPNOTSUPP;
     } else if (object->state != VSR_SIM_SOCKET_CONNECTED) {
         error = -ENOTCONN;
@@ -1225,8 +1226,8 @@ static void start_sockopt(struct vsr_sim_node *node, uint32_t op,
     int integer;
 
     /* GETSOCKOPT serves level SOL_SOCKET only, as the ring does; any other
-     * level is -EOPNOTSUPP (decision 65). SETSOCKOPT takes TCP_NODELAY
-     * as well. */
+     * level is -EOPNOTSUPP (decisions/executor-conformance-cases). SETSOCKOPT
+     * takes TCP_NODELAY as well. */
     if (record->sqe.opcode == VSR_IO_SQE_GETSOCKOPT && level != SOL_SOCKET) {
         vsr_sim_exec_complete(node, op, -EOPNOTSUPP, 0, 0);
         return;
@@ -1374,7 +1375,8 @@ static void detach(struct vsr_sim *sim, uint32_t connection_index,
 /* Reached only when no descriptor, slot or parked record refers to the
  * socket any more: every parked record holds a reference, so the socket
  * outlives a CLOSE of its descriptor until they complete or are cancelled
- * (decision 58), and the FIN goes out at that point. */
+ * (decisions/executor-close-and-unregister), and the FIN goes out at that
+ * point. */
 void vsr_sim_net_close(struct vsr_sim_node *node, uint32_t index)
 {
     struct vsr_sim *sim = node->world;

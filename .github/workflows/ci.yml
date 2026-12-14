@@ -6,15 +6,38 @@ permissions:
   contents: read
 
 jobs:
-  test:
+  docs:
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v4
+      - name: Check the design docs
+        run: tools/docs check
+  build:
+    runs-on: ubuntu-26.04
+    steps:
+      # The listing below needs the work tree, so the checkout comes first.
+      - uses: actions/checkout@v4
+      - name: List the changed files
+        id: changes
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          git fetch --no-tags --depth=1 origin "$BASE_REF"
+          files=$(git diff --name-only FETCH_HEAD HEAD)
+          printf '%s\n' "$files"
+          # A pull request that changes only Markdown or docs/ skips the build.
+          if printf '%s\n' "$files" | grep -v -E '(\.md$|^docs/)' | grep -q .; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          fi
       - name: Install dependencies
+        if: steps.changes.outputs.build == 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y autoconf automake make clang libclang-rt-dev
       - name: Build and test
+        if: steps.changes.outputs.build == 'true'
         run: |
           ./bootstrap
           mkdir -p build
