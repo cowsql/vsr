@@ -22,8 +22,14 @@ Ends the engine decides:
   `frames_rejected`, and ends the refusing side `FAILED`. Refused frames
   are a chunk or an end at the source, a second request, a request at the
   requester, a chunk at the wrong offset, and a malformed body.
+- An END frame whose byte count differs from the bytes the requester took
+  ends the requester `FAILED`, with no protocol error.
+- A request frame beyond the link's frame limit closes the link
+  `-EMSGSIZE` and ends the requester `FAILED`
+  (open/stream-request-frame-limit).
 - A refused SERVE (any status but `OK`) sends END(`RETRY`). No END op
-  follows a stream the caller never accepted.
+  follows a stream the caller never accepted. A library request the
+  snapshot module refuses sends END with the module's status.
 - The inactivity timer (decisions/stream-inactivity-timeout) is re-armed
   at every frame, send progress, completion and caller call. A requester
   that waits for its caller's DATA completions after END is untimed.
