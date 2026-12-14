@@ -27,7 +27,20 @@
  * REPLY and the snapshot ops, keeps the leases of its events until their
  * RELEASE and records STATUS. The routing tests call the routing seam
  * vsr_io_engine_route with crafted ops on a replica whose core is never
- * stepped.
+ * stepped. Between each engine and that wrapper, tests/lib/pure_executor
+ * is armed around every primitive, module poll and node call
+ * (decisions/pure-engine-primitives); test_purity checks the guard itself.
+ *
+ * Covered: routing of every core op kind, LOADs before STOREs in one
+ * update, the lease life cycle and stale RELEASEs, attach and detach
+ * errors and while busy, every public function's refusals, submit
+ * statuses and queue order, STATUS emission and poll flags, a
+ * three-replica group committing, capture and fetch, streams and their
+ * timers, prepare's order, capacity and deadline, stale and duplicate
+ * completions, EXTERNAL handshakes, vsr_io_run, redials, a view change
+ * and a replicated replica's interval flush. tests/unit/engine_tables
+ * covers the metadata layout, the reserves and the minimum-slab
+ * boundaries.
  *
  * Harness:
  *   world_open(nodes, seed)        the simulated world
@@ -194,10 +207,11 @@ struct world {
 
 static struct world world;
 
-/* A call into the engine with the purity guard armed (decision 133): an
- * executor call from anything it reaches aborts the test, naming the
- * call. Used for the four primitives, the routing seam, the modules' polls
- * the routing tests drive, vsr_io_close and the node calls. */
+/* A call into the engine with the purity guard armed
+ * (decisions/pure-engine-primitives): an executor call from anything it reaches
+ * aborts the test, naming the call. Used for the four primitives, the routing
+ * seam, the modules' polls the routing tests drive, vsr_io_close and the node
+ * calls. */
 static void pure_begin(struct node *n)
 {
     pure_executor_arm(&n->pure);
@@ -447,7 +461,7 @@ static void node_executor(struct node *n)
     n->ex.ops = &wrap_ops;
     n->ex.ctx = &n->wrap;
     /* The engine's executor: the purity guard over the wrapper, armed
-     * around every primitive call (decision 133). */
+     * around every primitive call (decisions/pure-engine-primitives). */
     n->ex = pure_executor_init(&n->pure, n->ex, true);
     if (!n->registered) {
         /* The tables are executor-wide, registered once per executor. */
@@ -1306,8 +1320,8 @@ static void drain_store(struct vsr_io_replica *rep)
 /* Takes op's completion off the replica's internal ring (pumping the node
  * until it is there); returns its engine lease index, NONE without. */
 /* A completion the routing decided at once waits in the deferred ring
- * for the replica's retry_ns (decision 129); true when op's is there, then
- * taken off it. */
+ * for the replica's retry_ns (decisions/step-loop); true when op's is there,
+ * then taken off it. */
 static bool take_deferred(struct vsr_io_replica *rep, uint64_t op,
                           int32_t status)
 {
@@ -1515,10 +1529,10 @@ static const struct vsr_io_forwarded *forwarded_at(const struct vsr_io *io,
     return &io->forwarded[(io->forwarded_head + i) % io->options.limits.ops];
 }
 
-/* Decision 51: within one update every LOAD is routed before any STORE,
- * so a CLIENT load naming the stored sequence is answered from it, not
- * RETRY behind the STORE the same update carries; SYNC and RECLAIM after
- * them; the rest in emission order. */
+/* decisions/one-client-record-version: within one update every LOAD is routed
+ * before any STORE, so a CLIENT load naming the stored sequence is answered
+ * from it, not RETRY behind the STORE the same update carries; SYNC and RECLAIM
+ * after them; the rest in emission order. */
 static void test_route_order(void)
 {
     struct node *n;
@@ -1635,8 +1649,8 @@ static void test_route_kinds(void)
     route(app, ops, 2);
     CHECK(n->io->links.nodes[node2].queue_count == 1);
     CHECK(!completion_queued(rep, 30));
-    /* The refused SEND's RETRY waits retry_ns (decision 129), and prepare
-     * wakes the loop for it. */
+    /* The refused SEND's RETRY waits retry_ns (decisions/step-loop), and
+     * prepare wakes the loop for it. */
     CHECK(rep->deferred_count == 1);
     {
         struct vsr_io_sqe sqes[BATCH];
@@ -1651,7 +1665,7 @@ static void test_route_kinds(void)
     }
     CHECK(take_completion(n, rep, 31, VSR_IO_RETRY) == VSR_IO_INDEX_NONE);
     /* REPLY: forwarded; one other than OK ends the incarnation's admission
-     * (decision 44), OK leaves it. */
+     * (decisions/admission-in-flight-flag), OK leaves it. */
     CHECK(vsr_io_store_admit(&rep->store, client_id(7)));
     CHECK(vsr_io_store_admit(&rep->store, client_id(8)));
     memset(&reply, 0, sizeof(reply));
@@ -1717,9 +1731,9 @@ static void test_route_kinds(void)
 }
 
 /* A CAPTURE routed with the STOREs of its update snapshots the client
- * table after them (STOREs first, decision 51): the core's capture fence
- * keeps later CLIENTS changes out, and the module snapshots what the
- * task's sequence covers. */
+ * table after them (STOREs first, decisions/one-client-record-version): the
+ * core's capture fence keeps later CLIENTS changes out, and the module
+ * snapshots what the task's sequence covers. */
 static void test_route_capture(void)
 {
     static struct vsr_snapshot_task task;
@@ -2620,7 +2634,7 @@ static bool stream_ended(void *ctx)
  * write and a FILE write (the chunk reads are STREAM records), CLOSE; the
  * requester's DATA ops completed through rail COMPLETEs, WRITTEN for both
  * writes and END on both sides; no RELEASE for the stream events' leases
- * (decision 94). */
+ * (decisions/stream-op-leases). */
 static void test_stream(void)
 {
     struct node *a;
@@ -2700,7 +2714,8 @@ static void test_stream(void)
     run_for(50 * MS);
     CHECK(a->io->streams.active == 0);
     /* A second stream, and the requester's engine closes mid-way: the
-     * requester's END is CANCELLED (decision 101), the source's RETRY. */
+     * requester's END is CANCELLED (decisions/stream-early-ends), the source's
+     * RETRY. */
     a->stream_ends = b->stream_ends = b->stream_serves = 0;
     event.kind = VSR_IO_EVENT_STREAM_OPEN;
     event.event.id = 0xC00C1F;
@@ -2830,8 +2845,9 @@ static void test_prepare(void)
     CHECK(count == 0);
     CHECK(app->replica->store.state == VSR_IO_STORE_OPENING);
     /* A batch of exactly the listener chain: it fills, deadline now. */
-    /* The provision is a PROVIDE record at the end of the batch (decision
-     * 133), which the executor runs before the rest: no provide() call. */
+    /* The provision is a PROVIDE record at the end of the batch
+     * (decisions/pure-engine-primitives), which the executor runs before the
+     * rest: no provide() call. */
     provides = n->wrap.provides;
     CHECK(PURE(n, vsr_io_prepare(n->io, now, sqes, VSR_IO_ENGINE_BATCH_MIN,
                                  &count, &deadline)) == VSR_OK);
@@ -2874,7 +2890,7 @@ static void test_prepare(void)
     CHECK(deadline <= app->replica->core_deadline);
     CHECK(n->ex.ops->submit_and_wait(n->ex.ctx, sqes, count, 0, 0, 0) == 0);
     CHECK(run_until(app_normal, app, 20000));
-    /* Decision 122: an outcome the snapshot module decides arms the
+    /* decisions/snapshot-fetch: an outcome the snapshot module decides arms the
      * replica's CAPTURE deadline at the engine's time; prepare's deadline
      * (computed after every module prepared) returns the loop at once, and
      * the next poll consumes it. Armed here by hand: no unit scenario
@@ -3241,7 +3257,7 @@ static void test_stream_timers(void)
     CHECK(a->stream_end_status == VSR_IO_RETRY && a->stream_end_bytes == 0);
     /* The source ended too, but its SERVE is the caller's until it
      * completes it: the refusal then frees the stream, with no END op
-     * for a stream the caller never accepted (decision 97). */
+     * for a stream the caller never accepted (decisions/stream-early-ends). */
     run_for(300 * MS);
     CHECK(a->io->streams.active == 0 && b->io->streams.active == 1);
     CHECK(b->held_serve != 0);
@@ -3421,7 +3437,8 @@ static void test_view_change(void)
 }
 
 /* -------------------------------------------------------------------------
- * Test: the primitives never call the executor (decision 133)
+ * Test: the primitives never call the executor
+ * (decisions/pure-engine-primitives)
  * ---------------------------------------------------------------------- */
 
 /* In replicated mode the core never SYNCs: the store flushes its writes
