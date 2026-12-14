@@ -69,17 +69,25 @@ supplies.
    - a membership above `members`;
    - an entry array above `batch_entries`;
    - a blob above `command_bytes`, `result_bytes` or `manifest_bytes`;
-   - blob bytes totalling more than `message_bytes` in one message or one
-     APPEND.
+   - blob bytes totalling more than `message_bytes` in one message, or in
+     the entries of one `vsr_io_codec_get_entries` call.
 
-   The encoding walks apply the same rules when they are given the limits:
-   the message digest and `vsr_io_codec_record_bytes`.
+   `vsr_io_codec_get_entry_at` counts only the entry it decodes against
+   `message_bytes`. The other store payload decoders count no total, and
+   `get_identity` and `skip_client_record` take no limits. The encoding
+   walks apply the same rules when they are given the limits: the message
+   digest, and `vsr_io_codec_record_bytes` with a new total for each
+   change. `vsr_io_codec_put_record`, `vsr_io_codec_put_segment` and the
+   vectored encoder are given none and check only the graph's shape.
 6. **C6, one encoding per graph.** Each object has one encoding walk,
    shared by the measuring, copying and vectored sinks. So the digest, the
    network encoder and the store record produce the same bytes for the
    same object, and an entry encodes identically in a PREPARE and in an
    APPEND record. Decoding an encoding yields a logically equal graph, and
-   a decoded graph re-encodes to the bytes it came from.
+   a decoded MESSAGE re-encodes to the bytes it came from. A store record
+   does so only when it is canonical: its payloads follow the descriptors
+   in order with no gap, overlap or byte over. The record decoders accept
+   others (see "Store structures").
 7. **C7, zero-copy decoding.** A decoded blob is one span into the bytes
    the cursor reads (count 0 when it is empty); payload bytes are never
    copied. A blob whose bytes cross a cursor piece boundary is
@@ -92,13 +100,17 @@ supplies.
    with a region smaller than these.
 9. **C9, sized frames and records.** No MESSAGE within the limits encodes
    to a frame larger than `vsr_io_codec_frame_limit`. No transaction
-   encodes to a record larger than `vsr_io_codec_record_limit`. The digest
-   and `vsr_io_codec_record_bytes` refuse anything larger with
-   `VSR_ELIMIT`.
+   within the limits that holds each change type at most once, PUBLISH
+   and RESTORE counted apart, encodes to a record larger than
+   `vsr_io_codec_record_limit`. The core's transactions have that shape:
+   `src/owned.c` refuses a repeated type. The digest and
+   `vsr_io_codec_record_bytes` refuse anything larger with `VSR_ELIMIT`.
 10. **C10, a resumable encoder.** `vsr_io_encoder_emit` can stop after any
     byte and resume there on its next call. All its calls together produce
-    exactly the frame header and the body that the digest measured. A
-    graph that changed since its digest is `VSR_EINVAL`.
+    exactly the frame header and the body that the digest measured, as
+    long as the graph has not changed since its digest. A walk that ends
+    at another length is `VSR_EINVAL`. The encoder misses a change that
+    keeps the length; only the receiver's body CRC check can catch it.
 11. **C11, one checksum.** `vsr_io_crc32c` is CRC32C (Castagnoli) and
     chains: `vsr_io_crc32c(vsr_io_crc32c(0, a, n), b, m)` is the checksum
     of `a` followed by `b`. Its hardware and portable paths return the same
@@ -174,12 +186,14 @@ The body of a HELLO frame is exactly 32 bytes (`struct vsr_io_wire_hello`):
 | 24 | 8 | reserved | zero |
 
 HELLO is the frame of the TRUSTED handshake. `vsr_io_codec_get_hello`
-checks only the shape above. The link refuses a HELLO whose mode differs
-from its own, whose node is unknown or is its own, or whose purpose differs
-from the one it dialed for ([io/link.md](link.md)). A frame of another wire
-version never reaches the HELLO decoder, because the frame header check
-refuses it. Nothing compares the nonce yet: it is reserved for the keyed
-handshake (open/link-keyed-handshake).
+checks only the shape above, and a body of any other length is
+`VSR_EINVAL`. The link refuses a second HELLO, and one whose mode differs
+from its own or whose node is `VSR_IO_NO_NODE`. A dialer also refuses one
+whose purpose or node differs from the ones it dialed; an acceptor refuses
+one whose node is unknown or is its own ([io/link.md](link.md)). A frame
+of another wire version never reaches the HELLO decoder, because the frame
+header check refuses it. Nothing compares the nonce: it is reserved for the
+keyed handshake (open/link-keyed-handshake).
 
 ### MESSAGE
 
@@ -272,25 +286,56 @@ much with them:
   entries are therefore the ENTRY bytes of a PREPARE (C6), and a CLIENTS
   payload is client records with their result bytes. It derives each
   descriptor's offset and length, and stamps the generation, run and
-  flushed sequence that the store passes.
+  flushed sequence that the store passes. It checks the transaction's
+  shape (1 to `VSR_MAX_STORE_CHANGES` changes, each with the count and
+  data its type needs), not the limits. It returns `VSR_ELIMIT` when the
+  record does not fit the buffer or 32 bits.
 - `vsr_io_codec_get_record` reads a header and reports a record, a PAD, or
-  the end (zero fill, a foreign magic, or too few bytes). It checks the
-  header CRC, the descriptor count (1 to `VSR_MAX_STORE_CHANGES`) and the
-  length. `vsr_io_codec_check_record` checks the payload CRC over the rest
-  of the record, and `vsr_io_codec_get_change` checks one descriptor's
-  shape.
-- The payload decoders (`get_entry_at`, `get_client_record`,
-  `skip_client_record`, `get_hard_state`, `get_checkpoint`,
-  `get_identity`) apply C4, C5 and C7 to the bytes of one change.
-- `vsr_io_codec_put_superblock` and `_get_superblock` work on one block,
-  whose bytes past the structure are zero. `vsr_io_codec_put_segment` and
-  `_get_segment` work on a segment header's fixed part, its state and its
-  trailing CRC.
+  the end (zero fill, a foreign magic, or too few bytes for a header). For
+  a record it checks the header CRC, a count of 1 to
+  `VSR_MAX_STORE_CHANGES`, and a length that is a multiple of 8, holds the
+  descriptors and is within the limit it is given. For a PAD it checks
+  only a length of at least 8 that is a multiple of 8, since no CRC covers
+  a PAD. `vsr_io_codec_check_record` checks the payload CRC over the rest
+  of the record.
+- `vsr_io_codec_get_change` checks one descriptor's shape: a known type
+  with the count and presence of data that the type needs, an offset past
+  the record header, and an offset and length that are multiples of 8 and
+  sum within 32 bits. It does not check that the payload lies after the
+  descriptors and inside the record; the store and the snapshot reader
+  check that.
+- The payload decoders `get_entries`, `get_entry_at`, `get_client_record`,
+  `get_hard_state` and `get_checkpoint` apply C4, C5 and C7 to the bytes of
+  one change. `get_entry_at` steps over the entries before the one it
+  decodes by their `body_length`, which must be a multiple of 8, without
+  decoding them. `get_identity` checks the zero reserved field.
+  `skip_client_record` reads a client record's fixed part and steps over
+  its padded result. It checks neither the padding nor `result_bytes`,
+  because its callers check the bytes' CRC first.
+- `vsr_io_codec_put_superblock` writes one block, whose bytes past the
+  structure are zero. `_get_superblock` refuses a block shorter than the
+  structure, and checks the magic, the format, the CRC, the zero reserved
+  field and the zero rest of the block.
+- `vsr_io_codec_put_segment` writes the fixed part, the state and a CRC
+  over all the bytes before it, then zeroes the rest of the header area. It
+  derives the flags: STATE when an identity is given, ANCHOR when a
+  checkpoint is too. It returns `VSR_EINVAL` when the identity and the hard
+  state are not given together, or for a checkpoint without them. It
+  returns `VSR_ELIMIT` when the header does not fit `header_bytes` or 32
+  bits. `_get_segment` checks the magic and the format, known flags, ANCHOR
+  only with STATE, a zero reserved field, a length that holds the fixed
+  part and the CRC and fits the area, the CRC, and a zero rest of the area.
+  It then decodes the state that the flags announce, which must consume
+  the bytes before the CRC exactly.
 - The clients file has a 64-byte header, then records each followed by its
   own CRC32C, then a 16-byte trailer. The trailer's CRC chains over the
   header and over every record without its own CRC. The codec writes and
   checks each part, and the caller carries the running CRC from part to
-  part.
+  part. `get_clients_header` checks the magic, the format and the header's
+  CRC. `get_clients_record` checks the record's CRC, then decodes it as
+  `get_client_record` does. `get_clients_trailer` checks the magic, the
+  chained CRC and the zero reserved field. It returns the count, which
+  the caller compares with the count it expects.
 
 ### The cursor
 
@@ -324,12 +369,12 @@ when there are too few (C3). Inside, the cursor keeps the index of the
 piece that holds the next byte and the offset within it. It steps over
 empty and consumed pieces at once.
 
-The library builds only one-piece cursors today. A frame that straddles
-two receive slabs is copied into a fresh slab first (decisions/held-runs),
-and a store record never crosses a segment or a tail-ring wrap. The
-multi-piece path exists so that bodies spanning slabs need no decoder
-change (decisions/frame-fits-one-slab). The tests drive it through every
-decoder.
+The library builds only one-piece cursors. A frame that straddles two
+receive slabs is copied into a fresh slab first (decisions/held-runs), and
+a store record never crosses a segment or a tail-ring wrap
+(decisions/frame-fits-one-slab, open/codec-multi-slab-frames). The tests
+drive multi-piece cursors through the frame, MESSAGE, stream, clients file
+and entry decoders.
 
 ### CRC32C
 
@@ -378,7 +423,8 @@ Sending a MESSAGE takes two steps:
    `vsr_io_encoder_emit` then produces the next vectors of the frame,
    header first:
    - header runs, and payload spans shorter than `VSR_IO_INLINE_BYTES`
-     (256), are copied into a writer over the link's send slab;
+     (256), are copied into a writer over the free run of the link's send
+     ring;
    - longer payload spans are referenced where they are, so a send never
      copies a body;
    - a vector that ends where the next run starts is extended instead of
@@ -416,8 +462,10 @@ partly used, and the caller discards both.
 ### Sizes
 
 The sizing functions compute, with checked arithmetic, the bounds the
-engine plans its memory from. Each returns `VSR_ELIMIT` when the arithmetic
-overflows.
+engine plans its memory from. Each returns `VSR_EINVAL` for a NULL
+argument, and `VSR_ELIMIT` when the arithmetic overflows or the result
+does not fit its type: 32 bits for the frame and record limits, `size_t`
+for the others.
 
 - `vsr_io_codec_frame_limit`: the largest MESSAGE frame, header included.
   It is the larger of two bodies: a PREPARE of `batch_entries` entries, and
@@ -439,8 +487,10 @@ overflows.
     (decisions/recovered-row-deep-copy);
   - `batch_entries` entries;
   - one client record with one span.
-- `vsr_io_codec_record_limit`: the largest record of any transaction, built
-  from the parts that `src/io/codec.h` lists (decisions/max-record-bytes).
+- `vsr_io_codec_record_limit`: the largest record of a transaction of the
+  shape C9 names, built from the parts that `src/io/codec.h` lists: one
+  change of each type with a payload, PUBLISH and RESTORE both, and eight
+  descriptors (decisions/max-record-bytes).
 - `vsr_io_codec_segment_limit`: the meaningful bytes of the largest segment
   header.
 
@@ -450,7 +500,7 @@ overflows.
   `vsr_io_codec_get_frame`, checks the body CRC with `vsr_io_cursor_crc`,
   and decodes HELLO. It writes the preamble, HELLO and frame headers. It
   digests each MESSAGE it is asked to send, and drives the encoder into
-  its send slab and vectors (decisions/send-build-ring).
+  its send ring and vectors (decisions/send-build-ring).
 - **Streams** ([io/stream.md](stream.md)). The stream module encodes and
   decodes the three stream frames, and decodes the library request.
 - **Engine and replicas** ([io/engine.md](engine.md)). The engine decodes a
@@ -495,8 +545,11 @@ The callers decide what a failure costs:
 
 - A link closes the connection on a bad frame header, a body CRC mismatch
   or a bad HELLO.
-- The engine drops a MESSAGE body that fails to decode, and counts it in
-  `frames_rejected`.
+- The engine drops a MESSAGE body that fails to decode, or that names
+  another cluster, and counts it in `frames_rejected`.
+- An `emit` that fails closes the link, since the frame it began cannot be
+  finished. Debug builds trap there instead, because the core broke its
+  pin rule.
 - A malformed stream frame ends the stream or closes its link
   ([io/stream.md](stream.md)).
 - A refused digest makes the SEND complete with `VSR_IO_RETRY`.
@@ -523,15 +576,24 @@ The callers decide what a failure costs:
     writer and a 1-byte budget (C10);
   - decodes through cursors split at random positions, where a cut inside
     a blob must be `VSR_EINVAL` (C7);
-  - rejects every truncation, and catches a flipped bit anywhere by a CRC
+  - rejects truncations of each message body (every cut of a body of up
+    to 512 bytes, a random sample of longer ones), and checks that 16
+    random bit flips in each frame are caught by a CRC. It flips every bit
+    of a frame header, of a superblock, and of a clients file's header,
+    first record and trailer, and 64 random bits of each segment header
     (C4);
   - checks the sizing functions against the largest legal graphs, decoding
     into regions of exactly the computed size (C8, C9).
-- `tests/fuzzy/frame.c` (libFuzzer) feeds arbitrary bytes, split into 1 to
-  4 pieces, to every decoder. It also runs each input with its CRCs
-  recomputed, so that it reaches the fields behind them. Nothing may
-  crash, and an accepted input must re-encode to the same bytes within the
-  promised sizes (C4, C6, C8).
+- `tests/fuzzy/frame.c` (libFuzzer) feeds arbitrary bytes to six targets:
+  a frame (HELLO, MESSAGE or stream body), a store record with its change
+  payloads, a superblock, a segment header, a clients file, and a bare
+  MESSAGE body. Frames, MESSAGE and stream bodies and clients files are
+  split into 1 to 4 pieces; HELLO bodies and the others are read in one.
+  It also runs frames, records, superblocks, segment headers and clients
+  files with their CRCs recomputed, so that it reaches the fields behind
+  them. Nothing may crash, and an accepted input must re-encode within the
+  promised sizes, to the same bytes where its encoding is canonical (C4,
+  C6, C8, C9). The library request decoder is not fuzzed.
 - `tests/fuzzy/entry.c` (libFuzzer) runs `vsr_io_codec_get_entry_at` over
   split APPEND payloads. The call must fail exactly when an independent
   walk over the skipped entries' `body_length` fields leaves the payload.
@@ -553,5 +615,3 @@ The callers decide what a failure costs:
   (open/codec-encoder-rewalk).
 - Three codec functions have no caller in the library, only in tests
   (open/codec-test-only-functions).
-- Some comments in `src/io/wire.h` and `src/io/codec.h` disagree with the
-  code (open/codec-stale-comments).
