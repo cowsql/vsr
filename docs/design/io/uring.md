@@ -434,9 +434,10 @@ thread in the simulation.
 
 - **Init** refuses, with nothing left open: `-EINVAL` for a bad region or
   options, or options the kernel refuses; `-ENOSYS` for a kernel without
-  io_uring or older than the baseline; `-EPERM` when io_uring is disabled
-  for the caller; any other errno of setup, mapping, registration or the
-  eventfd as it came.
+  io_uring or lacking a feature init's checks cover
+  (open/uring-baseline-unchecked-features); `-EPERM` when io_uring is
+  disabled for the caller; any other errno of setup, mapping, registration
+  or the eventfd as it came.
 - **A record's failure** is its completion's result. A record the
   translation rejects completes through an injected NOP in its place
   (invariant 5). `PROVIDE` failures complete the same way, unchained.
