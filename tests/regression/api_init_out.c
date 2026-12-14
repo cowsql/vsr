@@ -6,12 +6,16 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* include/vsr.h, vsr_init: "Returns OK, EINVAL, or ELIMIT; *out=NULL on error
+/* Regression from the API conformance review.
+ *
+ * include/vsr.h, vsr_init: "Returns OK, EINVAL, or ELIMIT; *out=NULL on error
  * when out is valid" and "memory must not overlap options, seed metadata, or
  * out". When the options record lies inside the arena, out is a valid,
- * separate pointer, so the EINVAL return must also clear it. The core rejects
- * the overlap before it writes through out (src/core.c, vsr_init), leaving
- * the caller's stale value in place. Expected to fail until that is fixed. */
+ * separate pointer, so the EINVAL return must also clear it. The old core
+ * rejected that overlap before it wrote through out, leaving the caller's
+ * stale value in place. vsr_init (src/core.c) now clears out before it
+ * checks any overlap other than out's own (an out inside the arena is never
+ * written). */
 int main(void)
 {
     const struct vsr_member member = {1, VSR_MEMBER_FULL, 0};

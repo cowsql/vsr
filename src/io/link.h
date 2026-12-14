@@ -58,7 +58,7 @@
  * idle-closed (the stream module closes it); a stream dial's failure
  * schedules nothing for the node.
  *
- * The send flags rule (docs/io-design.md decision 38): every vector inside
+ * The send flags rule (decisions/send-flag-rule): every vector inside
  * the pool region -> SEND | ZERO_COPY | VECTORED | FIXED_BUFFER on the pool
  * region; any vector outside it and total bytes >= zero_copy_bytes ->
  * ZERO_COPY | VECTORED without FIXED_BUFFER; otherwise plain VECTORED SEND.
@@ -69,7 +69,7 @@
  * REASSEMBLY slab acquired for it, and a frame is decoded only when
  * complete. The unconsumed bytes form the PARTIAL run (one slab,
  * contiguous) that carving works on, plus up to VSR_IO_LINK_HELD later
- * runs (a STREAM link: up to the pool's slab count, decision 139) in
+ * runs (a STREAM link: up to the pool's slab count, decisions/held-runs) in
  * arrival order, each holding exactly one pool reference, that
  * wait for the reassembly copy or for the partial's frame to be delivered
  * (a MESSAGE whose replica has no free region stays in place and is
@@ -86,24 +86,25 @@
  * before the cancel took effect is held meanwhile, a run per slab it
  * filled, which the pool's slab count bounds. A MESSAGE is handed
  * to the replica of its cluster only when
- * its `from` is authorized for the link's node (decision 67); a MESSAGE
- * that fails that check, names no replica of this engine, or is shorter
- * than its envelope is dropped and counted in frames_rejected, while a
- * frame the header, CRC or link state refuses closes the link.
+ * its `from` is authorized for the link's node
+ * (decisions/engine-kernel-limits); a MESSAGE that fails that check, names no
+ * replica of this engine, or is shorter than its envelope is dropped and
+ * counted in frames_rejected, while a frame the header, CRC or link state
+ * refuses closes the link.
  *
- * Descriptors (decision 72): a link's socket is a RAW descriptor until the
- * engine takes it over, and an engine FILE SLOT from then on. A dialed link
- * issues SOCKET, then CONNECT on the raw descriptor; a listener runs a plain
- * multishot ACCEPT; vsr_io_adopt brings a raw descriptor. The takeover is a
- * record (decision 135): a FILES_UPDATE of the raw descriptor into an engine
- * slot, LINKed to a CLOSE of the raw descriptor (SKIP_SUCCESS), issued on
- * the connect slot from prepare; the link issues nothing else until it
- * completes, and a failed one closes the link like any failure. It starts
- * at the CONNECT or ACCEPT completion in TRUSTED mode, at the caller's OK
- * HANDSHAKE completion in EXTERNAL mode (the preamble is exchanged on the
- * raw descriptor before the op is emitted, and the caller owns it until the
- * completion), and at adopt. Every later record is FIXED_FILE on the slot,
- * which a CLOSE frees; a closed raw descriptor is a plain CLOSE.
+ * Descriptors (decisions/link-descriptor-takeover): a link's socket is a RAW
+ * descriptor until the engine takes it over, and an engine FILE SLOT from then
+ * on. A dialed link issues SOCKET, then CONNECT on the raw descriptor; a
+ * listener runs a plain multishot ACCEPT; vsr_io_adopt brings a raw descriptor.
+ * The takeover is a record (decisions/link-descriptor-takeover): a FILES_UPDATE
+ * of the raw descriptor into an engine slot, LINKed to a CLOSE of the raw
+ * descriptor (SKIP_SUCCESS), issued on the connect slot from prepare; the link
+ * issues nothing else until it completes, and a failed one closes the link like
+ * any failure. It starts at the CONNECT or ACCEPT completion in TRUSTED mode,
+ * at the caller's OK HANDSHAKE completion in EXTERNAL mode (the preamble is
+ * exchanged on the raw descriptor before the op is emitted, and the caller owns
+ * it until the completion), and at adopt. Every later record is FIXED_FILE on
+ * the slot, which a CLOSE frees; a closed raw descriptor is a plain CLOSE.
  */
 
 #define VSR_IO_SEND_VECTORS 128u /* Well under IOV_MAX; a message continues */
@@ -235,10 +236,11 @@ struct vsr_io_link {
     bool nodelay_set;       /* TCP_NODELAY record issued (or not wanted). */
     bool plain_sends;       /* The socket refused a zero-copy send
                                (-EOPNOTSUPP: AF_UNIX): plain sends only
-                               (decision 138). */
+                               (decisions/send-flag-rule). */
     bool install_establish; /* Established once the takeover completes. */
-    uint32_t installing;    /* The takeover (decision 135): 0 none, 1 its
-                              record to issue, 2 in flight. */
+    uint32_t installing;    /* The takeover
+                              (decisions/link-descriptor-takeover): 0 none,
+                              1 its record to issue, 2 in flight. */
     uint32_t install_slot;  /* The engine file slot being installed. */
     int32_t error;          /* Reason for closing, or 0. */
     unsigned char preamble[VSR_IO_PREAMBLE_BYTES]; /* EXTERNAL acceptor's
@@ -258,7 +260,8 @@ struct vsr_io_link {
                                  poll retries. */
     struct vsr_io_run *held;  /* [links.held_per_link], in the links
                                  region: a peer link uses VSR_IO_LINK_HELD
-                                 of them, a stream link all (139). */
+                                 of them, a stream link all
+                                 (decisions/held-runs). */
     /* Send side. The send slab is a ring addressed by unwrapped 64-bit
      * counters (offset = counter % slab_bytes). */
     uint32_t send_slab;   /* Pool slab holding header bytes; INDEX_NONE. */

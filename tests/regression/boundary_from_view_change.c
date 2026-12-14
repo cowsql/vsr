@@ -19,7 +19,7 @@
  *
  * Entering an epoch now abandons every old-epoch round. A replica that holds
  * the complete history through the boundary installs directly, exactly as it
- * would from NORMAL.
+ * would from NORMAL, promises EPOCH_STARTED, and lets the group reach STEADY.
  *
  * Both scenarios below withhold one store completion at the replica under
  * test so the commit store is issued before the view change and completes
