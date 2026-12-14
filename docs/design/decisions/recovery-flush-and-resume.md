@@ -21,7 +21,8 @@ bytes after the last valid record of a block are dead, since writing
 resumed at the block after it. Recovery sweeps them for floors
 (decisions/durable-floor) and continues at the next block boundary with a
 record of the next sequence and a run at or above the last one found.
-Only a verdict at a block boundary ends the chain.
+Only a verdict at a block boundary ends the chain's walk of a segment;
+decisions/recovery-successor-rule says where the chain goes on.
 
 Every record of the new run carries `flushed` at or above the recovered
 sequence, so where the run goes up it passes the `flushed` rule of

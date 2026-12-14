@@ -4,7 +4,697 @@ Covers: nothing; [store.md](store.md) covers the store's files and links this do
 Contract: `include/vsr-io.h`; `docs/vsr-api.md` "Indexed storage"
 Tests: `tests/unit/store.c`, `tests/fuzzy/recovery.c`
 
-Status: not yet migrated. The store's format and recovery are still in
-`docs/io-design.md` section 6 "Store", "Records and recovery", and in
-`docs/io-implementation.md` sections 5 "Store format", 6.4 "Recovery" and
-6.5 "Freeing".
+## Purpose
+
+This doc gives the bytes a replica's store keeps on disk and what the store
+does with them at open and when it reuses space:
+
+- the `log` file: its superblocks, segment headers, records and PADs;
+- the `clients-<id>` files that hold the checkpoints' client tables;
+- how an open creates a missing log or recovers an existing one;
+- when a segment slot frees for reuse.
+
+[store.md](store.md) holds the store's design in memory: the tail ring, the
+write pipeline and the indexes. [snapshot.md](snapshot.md) holds the module
+that writes, reads and fetches the clients files.
+
+Every layout is little-endian with natural alignment. Every structure is a
+multiple of 8 bytes and every variable part is padded to 8 with zeros. The
+structs in `src/io/wire.h` document the layouts and pin their sizes with
+`_Static_assert`. The encoders in `src/io/codec.c` write the fields one by
+one, and the decoders read them through the cursor, never through a struct
+cast. ENTRY, EPOCH, CHECKPOINT, membership and blob have the layouts the
+network uses, which [codec.md](codec.md) gives; this doc recalls their
+sizes where a bound needs them. Every CRC is CRC32C seeded with 0.
+
+## Invariants
+
+1. A write never covers a block that holds part of the live log. A write
+   starts at a block boundary, covers whole blocks and pads its last block,
+   and the next write starts at the next block boundary
+   (decisions/blocks-never-rewritten). Three kinds of block are written
+   again: the two superblock blocks, which are rewritten in place
+   alternately; the blocks after the one holding the end of the last
+   record a recovery kept; and the blocks of a slot that freed and is
+   reused.
+2. A segment header holds the store's whole logical state as of the
+   segment's first record. Recovery therefore needs nothing written before
+   the start segment (decisions/log-format).
+3. Sequences never repeat within a generation. A chain of records has
+   consecutive sequences and runs that never go down. A record left in a
+   reused slot, or behind a torn rewrite, therefore never passes for the
+   next record (decisions/log-format).
+4. Every record carries `flushed`, the durable sequence acknowledged when
+   it was packed. The superblocks and segment headers carry a
+   `durable_floor`. Recovery reports `CORRUPT` when its chain ends below
+   the greatest of these it finds anywhere in the file
+   (decisions/durable-floor).
+5. Recovery makes the recovered prefix durable before it reports it, and
+   writing resumes after the last valid record, never at or below it
+   (decisions/recovery-flush-and-resume).
+6. A slot frees only when every record in it is below the freeing floor.
+   It is reused only once a superblock written after the free is on media
+   (decisions/freeing-floor).
+7. A clients file is written once and never modified. Its trailer's CRC
+   binds each record to the file and to its place in it
+   (decisions/joint-snapshot-ops).
+
+## The log file
+
+```
+ file `log` in the replica's directory
+ ┌──────────────┬──────────────┬─────────────────┬─────────────────┬─────┐
+ │ superblock A │ superblock B │ slot 0          │ slot 1          │ ... │
+ │ block 0      │ block 1      │ segment_bytes   │ segment_bytes   │     │
+ └──────────────┴──────────────┴─────────────────┴─────────────────┴─────┘
+ slot:    [header: header_blocks blocks][records and PADs ...][not written]
+ write:   |record|record|record|PAD..|   whole blocks, from a block boundary
+ record:  |header 48|change[count], 24 each|payloads|zeros to a multiple of 8|
+```
+
+- **Geometry.** `block_bytes` is a power of two of at least 512 (default
+  4096). `segment_bytes` is a multiple of it (default 64 MiB). Slot `i`
+  starts at byte `2 × block_bytes + i × segment_bytes`.
+- **Header size.** `header_blocks` is `vsr_io_codec_segment_limit`, the
+  largest header the core limits allow, rounded up to whole blocks. Every
+  slot reserves that many blocks for its header.
+- **Checks.** `vsr_io_store_check` requires `segments ≥ 2` and
+  `max_segments ≥ segments`. The largest record must fit in a slot after
+  its header and in one pool slab less two blocks
+  (decisions/max-record-bytes). `segment_bytes + 2 × block_bytes` must fit
+  in 32 bits, the executor's length.
+- **Slots.** The file holds `(size − 2 × block_bytes) / segment_bytes`
+  slots. Creation allocates `segments` of them. Growth adds one slot at a
+  time by FALLOCATE, up to `max_segments`, and then writes a superblock
+  naming it (decisions/files-only-store).
+- **Segments.** Segments are numbered from 1 and a number is never reused.
+  The next number is one above the greatest the store has seen. A segment
+  occupies one slot, and a freed slot takes a later segment.
+- **Sealing.** A record never crosses a slot. When the next record does not
+  fit in the bytes the slot has left, counting the padding a ring wrap
+  would add, the segment is sealed: its last block is padded and the next
+  segment opens in a free slot. The rest of a sealed slot keeps whatever it
+  held, which is zeros in a fresh file or bytes from the slot's earlier use.
+- **Header writes.** A segment's header is packed into the ring at a block
+  boundary when the segment opens, and it is written as a write of its
+  own. No record of the segment is written before that write completes.
+
+## Superblock
+
+`struct vsr_io_wire_superblock` is 104 bytes. Copy A sits at the start of
+block 0 and copy B at the start of block 1. The rest of each block is zero.
+
+| Offset | Field | Bytes | Meaning |
+| --- | --- | --- | --- |
+| 0 | `magic` | 4 | `0x31425353`, "SSB1" |
+| 4 | `format` | 4 | `VSR_IO_STORE_FORMAT`, 1 (`include/vsr-io.h`) |
+| 8 | `generation` | 8 | Random and nonzero, drawn at creation (`vsr_io_engine_random`); every header and record carries it |
+| 16 | `revision` | 8 | Superblock write counter, 1 at creation |
+| 24 | `cluster_hi` | 8 | The identity; zero until the IDENTITY change |
+| 32 | `cluster_lo` | 8 | |
+| 40 | `replica` | 8 | |
+| 48 | `durability` | 4 | |
+| 52 | `block_bytes` | 4 | The geometry |
+| 56 | `segment_bytes` | 8 | |
+| 64 | `header_blocks` | 4 | |
+| 68 | `slots` | 4 | Slots in the file when written |
+| 72 | `start_segment` | 8 | Number of the oldest live segment |
+| 80 | `start_slot` | 4 | Its slot |
+| 84 | `run` | 4 | The run, counting opens of the store |
+| 88 | `durable_floor` | 8 | The store's `durable` when the write was issued |
+| 96 | `crc` | 4 | Over bytes [0, 96) |
+| 100 | `reserved` | 4 | Zero |
+
+A copy is valid when its magic, format and CRC match and its `reserved`
+field and the rest of its block are zero (`vsr_io_codec_get_superblock`).
+Recovery takes the valid copy with the greater revision.
+
+**Creation** writes both copies in one write of two blocks: revision 1,
+run 1, start segment 1 in slot 0, `slots` equal to `segments`, floor 0 and
+a zero identity.
+
+Every later write goes to the copy the previous write did not use, so the
+first one after creation goes to A. It carries the next revision, the
+file's current slot count, the current start segment and the store's
+`durable`. The store writes a superblock:
+
+- at recovery, with `run` one above the recovered superblock's (see
+  "Recovery", step 9);
+- once it packs the IDENTITY change of transaction 1, so that the
+  superblock carries the identity;
+- after a growth's FALLOCATE, naming the new slot;
+- after a slot frees, naming the new start segment (see "Freeing");
+- for the idle floor (decisions/durable-floor). After a SYNC raises
+  `durable` above the floor last written, if no record is packed after it
+  for `flush_interval_ns` (100 ms when zero), a write persists the new
+  floor.
+
+The store never writes a superblock per transaction, and it writes none
+once a write error has put it in memory-only mode.
+
+**The run.** `vsr_io_store_open` starts at run 1, which creation writes.
+Recovery takes the recovered superblock's run plus one and writes that
+before the first record of the new run. Every segment header and record
+carries the run of the open that wrote it.
+
+## Segment header
+
+`struct vsr_io_wire_segment` is an 80-byte fixed part at the start of the
+slot. The state follows it, then a CRC.
+
+| Offset | Field | Bytes | Meaning |
+| --- | --- | --- | --- |
+| 0 | `magic` | 4 | `0x31474553`, "SEG1" |
+| 4 | `format` | 4 | `VSR_IO_STORE_FORMAT` |
+| 8 | `generation` | 8 | The superblock's |
+| 16 | `segment` | 8 | Segment number, from 1 |
+| 24 | `length` | 4 | Meaningful bytes from the start, the CRC included |
+| 28 | `flags` | 4 | `VSR_IO_SEGMENT_STATE` 1, `VSR_IO_SEGMENT_ANCHOR` 2 |
+| 32 | `run` | 4 | The run that wrote the header |
+| 36 | `reserved` | 4 | Zero |
+| 40 | `last_sequence` | 8 | Last sequence packed before the segment; 0 in a fresh store |
+| 48 | `durable_floor` | 8 | The store's `durable` when the segment opened |
+| 56 | `client_base` | 8 | Sequence at which the anchor's clients file is the client base; 0 when none |
+| 64 | `log_begin` | 8 | The log bounds |
+| 72 | `log_end` | 8 | |
+
+When STATE is set, the fixed part is followed by:
+
+1. `vsr_io_wire_identity`, 32 bytes: `cluster_hi`, `cluster_lo` and
+   `replica` (u64 each), then u32 `durability` and a zero u32.
+2. `vsr_io_wire_hard_state`, 32 bytes: `view`, `last_normal_view` and
+   `committed` (u64 each), then u32 `state` and u32 `role`.
+3. The hard state's EPOCH: a 16-byte header, then the current membership
+   and, when the header's flag says so, the previous one. A membership is
+   16 bytes plus 16 per member.
+4. When ANCHOR is set, the anchor's CHECKPOINT: a 32-byte header (id, op,
+   view), its EPOCH, then the manifest as a blob (an 8-byte size, then the
+   bytes padded to 8).
+
+A u32 CRC over bytes [0, `length` − 4) follows. The bytes from `length` to
+the end of the header blocks are zero.
+
+STATE is set once transaction 1 has given the store its identity and a
+hard state. ANCHOR is set once a checkpoint has been published or restored
+(a nonzero anchor id). A fresh store's first segment has STATE clear.
+
+A header is not valid (`vsr_io_codec_get_segment`) when:
+
+- its magic or format is wrong, or its CRC fails;
+- it has ANCHOR without STATE, another flag bit, or a nonzero `reserved`;
+- its `length` is below 84 or above the header blocks;
+- a byte after `length` is nonzero;
+- its state does not decode within the core limits, or leaves bytes before
+  the CRC.
+
+Recovery also requires the superblock's generation and a nonzero segment
+number.
+
+## Record
+
+A record holds one transaction. `struct vsr_io_wire_record` is 48 bytes:
+
+| Offset | Field | Bytes | Meaning |
+| --- | --- | --- | --- |
+| 0 | `magic` | 4 | `0x31434552`, "REC1" |
+| 4 | `length` | 4 | Total bytes, the header included, a multiple of 8 |
+| 8 | `sequence` | 8 | The transaction's sequence |
+| 16 | `generation` | 8 | The superblock's |
+| 24 | `flushed` | 8 | The store's `durable` when the record was packed (decisions/durable-floor) |
+| 32 | `count` | 4 | Change descriptors, 1 to `VSR_MAX_STORE_CHANGES` (8) |
+| 36 | `run` | 4 | The run that packed the record |
+| 40 | `payload_crc` | 4 | Over bytes [48, `length`) |
+| 44 | `header_crc` | 4 | Over bytes [0, 44) |
+
+The header is followed by `count` descriptors, each a 24-byte
+`struct vsr_io_wire_change`:
+
+- u32 `type`, from `enum vsr_change_type`;
+- u32 `count`;
+- u64 `first`;
+- u32 `offset`, counted from the record's start;
+- u32 `length`, the payload's bytes.
+
+The payloads follow in descriptor order, back to back from the end of the
+descriptors. Zeros then pad the record to a multiple of 8.
+
+| Change (type) | `count` | Payload |
+| --- | --- | --- |
+| APPEND (0) | entries, at least 1 | `count` ENTRY objects as on the wire, with no ENTRIES header |
+| TRUNCATE (1), TRIM (6) | 0 | None; `first` names the op |
+| CLIENTS (2) | records, at least 1 | `count` client records, each followed by its result bytes padded to 8 |
+| HARD_STATE (3) | 1 | `vsr_io_wire_hard_state`, then its EPOCH |
+| PUBLISH_CHECKPOINT (4), RESTORE_CHECKPOINT (5) | 1 | CHECKPOINT, with its EPOCH and manifest blob |
+| IDENTITY (7) | 1 | `vsr_io_wire_identity`, in transaction 1 only |
+
+A client record, `struct vsr_io_wire_client_record`, is 40 bytes:
+`client_hi`, `client_lo`, `number` and `op` (u64 each), then i32 `code`
+and u32 `length`, the count of result bytes that follow before their
+padding. A clients file repeats these bytes (see "Clients file").
+
+**Reading a record.** `vsr_io_codec_get_record` and
+`vsr_io_codec_check_record` read a record; the store's `record_changes`
+reads its descriptors through `vsr_io_codec_get_change`.
+
+- The header is accepted only when its CRC is good, `count` is 1 to 8,
+  and `length` is a multiple of 8, at least `48 + 24 × count` and at most
+  the record limit below. Its own CRC lets the scanner trust `length`
+  before it reads the payload.
+- A descriptor must have the shape its type requires: the `count` in the
+  table, and a payload exactly when `length` is nonzero. Its offset must
+  be a multiple of 8 and at least 48, and its length a multiple of 8. Each
+  payload must lie between the end of the descriptors and the end of the
+  record.
+- Payloads are found through their descriptors. The payload CRC covers the
+  gaps between payloads and the tail padding, but nothing reads those
+  bytes, so they are not checked for zero.
+
+**The record limit.** `vsr_io_codec_record_limit` is the largest record a
+transaction within the core limits can produce. It is computed with
+checked arithmetic, padded to 8, and must fit in 32 bits. With
+`M = 16 + 16 × members` for the largest membership and `E = 16 + 2 × M`
+for the largest EPOCH, it is:
+
+```
+48 + 8 × 24
++ batch_entries × (56 + M) + message_bytes          APPEND
++ batch_entries × (40 + pad8(result_bytes))         CLIENTS
++ 32 + E                                            HARD_STATE
++ 2 × (32 + E + 8 + pad8(manifest_bytes))           PUBLISH, RESTORE
++ 32                                                IDENTITY
+```
+
+An entry's largest body is a membership. The other bodies are smaller: a
+blob header with up to 7 bytes of padding (15), whose bytes count in
+`message_bytes`, or an 8-byte check-epoch. `vsr_io_codec_record_bytes`
+refuses a larger transaction with `ELIMIT`. No core within its limits
+produces one. If a STORE does, it fails `FAILED` and the store fences.
+
+**PAD.** `struct vsr_io_wire_pad` is 8 bytes: magic `0x31444150` ("PAD1"),
+then a u32 `length`. The length is the number of bytes to the block's end,
+the header included, at least 8 and a multiple of 8. A PAD fills the rest
+of a block after the last record of a write, before a segment's header and
+at a ring wrap. Records, headers and blocks are all multiples of 8, so a
+block never ends with 1 to 7 spare bytes. No CRC covers a PAD's length, so
+recovery accepts a PAD only when its length runs exactly to the block's
+end.
+
+## Clients file
+
+Each retained checkpoint has a file `clients-<id>` in the replica's
+directory (decisions/client-table-files). The id is written as 32
+lowercase hex digits, `hi` then `lo` (`vsr_io_codec_clients_name`; with
+its NUL the name takes `VSR_IO_CLIENTS_NAME_BYTES`, 41).
+
+```
+ |header 64|record|record|...|trailer 16|
+ record:  |client record 40|result bytes, zeros to a multiple of 8|u32 crc|
+```
+
+The header, `struct vsr_io_wire_clients_header`, is 64 bytes:
+
+| Offset | Field | Bytes | Meaning |
+| --- | --- | --- | --- |
+| 0 | `magic` | 4 | `0x31544C43`, "CLT1" |
+| 4 | `format` | 4 | `VSR_IO_CLIENTS_FORMAT`, 2 |
+| 8 | `cluster_hi` | 8 | The cluster |
+| 16 | `cluster_lo` | 8 | |
+| 24 | `snapshot_hi` | 8 | The file's snapshot id |
+| 32 | `snapshot_lo` | 8 | |
+| 40 | `op` | 8 | The captured checkpoint's op |
+| 48 | `sequence` | 8 | The writer's store sequence at capture; only informational in a fetched copy |
+| 56 | `count` | 4 | Records in the file |
+| 60 | `crc` | 4 | Over bytes [0, 60) |
+
+**Records.** A record is a `vsr_io_wire_client_record` (the 40 bytes of a
+CLIENTS payload), its result bytes padded to 8 with zeros, then a u32 CRC
+over the record and its padded bytes. The file has one record for each
+client with a completed record, in client-table order.
+
+**Trailer.** `struct vsr_io_wire_clients_trailer` is 16 bytes: `magic`
+("CLT1"), `count` (the records written, equal to the header's), `crc` and
+a zero `reserved`. The `crc` is a single CRC32C run over three things in
+order:
+
+1. the whole 64-byte header, its CRC included;
+2. each record's bytes without the record's own CRC, in file order;
+3. the trailer's `magic` and `count`.
+
+A record's own CRC lets the store read one record by its offset, for a
+CLIENT load or for a capture that copies a record only the base file
+holds. The trailer's CRC binds every record to this file and to its place
+in it. The record CRCs stay out of the trailer's: a CRC run over bytes
+followed by their own CRC ends in a constant whatever the bytes
+(decisions/joint-snapshot-ops).
+
+**Writing.** The snapshot module writes the file at CAPTURE. It creates
+the file with `O_CREAT | O_EXCL` and writes it once, sequentially, from a
+pool slab. It never modifies the file afterwards, and it unlinks the file
+at DROP.
+
+- A record that a live log record holds is copied from that record's
+  CLIENTS payload: from the ring when hot, otherwise read from the log.
+- A record that only the base file holds is copied from the current base
+  file. That covers a record whose slot freed under the client base and a
+  record the base file's merge put in the table.
+- The store keeps each record's offset in the new file
+  (`vsr_io_store_capture_offset`).
+
+A FETCH writes `clients-<id>.tmp` (`O_CREAT | O_TRUNC`), checks it as it
+streams in, and renames it to `clients-<id>`.
+
+**Reading.** A base load or a fetch reads the file in order and checks
+each part:
+
+- The header must have the right magic, format and CRC. It must name this
+  snapshot and this cluster, and at most `max_clients` records.
+- A record's `length` must be at most `result_bytes`. When the file's size
+  is known (a load, not a fetch), the record's whole extent must fit in the
+  bytes left before the trailer. Only then does the reader wait for the
+  record's bytes. It checks their CRC before it decodes the fixed part
+  (`vsr_io_codec_skip_client_record`) over exactly those bytes, so no
+  length makes it read past what it holds.
+- The trailer must have the right magic, a zero `reserved`, the right CRC
+  and the header's count, and no byte may follow it.
+
+A failed check is `CORRUPT`, and so are a record longer than a slab and a
+file shorter than its size; a read error is `FAILED`. A fetch reports
+`CORRUPT` as `FAILED`, because the damage is the source's
+(decisions/snapshot-fetch). A file that a base load wants but cannot find
+is `CORRUPT`, never an empty table (decisions/base-files).
+
+## Recovery
+
+Recovery rebuilds every index by scanning the log, which holds no index
+records (decisions/recovery-by-full-scan).
+
+`vsr_io_store_open` first opens `log` with OPENAT into an engine file slot.
+The flags are `O_RDWR`, plus `O_DIRECT` when `direct_io` is set and
+`O_DSYNC` in DSYNC mode. Each step below is one executor record.
+`prepare_recovery` issues them one at a time and passes straight through
+the stages that need no I/O (`enum recovery_stage`).
+
+**A missing log** (`ENOENT`) is created. Under RECOVER the RECOVERY load
+completes `NOT_FOUND` at once, and the STOREs of a warm-up are held until
+the store is READY. Under NEW and JOIN the load completes `NOT_FOUND`
+when the store is READY (decisions/recover-missing-log). Creation runs in
+this order:
+
+1. OPENAT with `O_CREAT | O_EXCL` and the flags above.
+2. FALLOCATE, one slot at a time up to `segments`; the first also covers
+   the two superblock blocks.
+3. Both superblocks, in one write.
+4. The first segment's header in slot 0, with STATE clear.
+5. In FDATASYNC mode, a flush issued after the header's write.
+
+The store is then READY. Any error during creation fences it with
+`FAILED`, and so does an error from the first OPENAT other than `ENOENT`.
+
+**An existing log** is recovered under every start mode
+(decisions/stray-store-files). The core itself rejects a recovered row
+under NEW or JOIN, and a log with no records recovers as `NOT_FOUND`
+(decisions/recover-missing-log). The steps:
+
+1. **Size.** STATX gives the file's size. The `struct statx` lands in the
+   ring, which is scratch until the scan is over.
+2. **Superblocks.** READ both blocks. A read that fails or comes back short
+   is read once more; a second failure is `CORRUPT`. The store keeps the
+   valid copy with the greater revision; no valid copy is `CORRUPT`. These
+   are `CORRUPT` too:
+   - a `block_bytes`, `segment_bytes` or `header_blocks` that differs from
+     the options;
+   - a zero `start_segment`, `generation` or `slots`;
+   - a file with fewer slots than the superblock names, or a `start_slot`
+     outside the file.
+
+   The slot count is the file's. A growth that crashed between its
+   FALLOCATE and its superblock leaves one more slot than the superblock
+   names; its header is not valid, so the slot is free. A file with more
+   slots than `max_segments` is `FAILED` (`ENOSPC`). The run becomes the
+   superblock's plus one, its `durable_floor` starts the floor F, and the
+   next superblock write goes to the other copy.
+3. **Headers.** For every slot, READ its header blocks into a pool slab,
+   decoding the state into the ring as scratch. A read that fails or comes
+   back short is read once more. A valid header of the store's generation,
+   with a nonzero number, makes the slot a candidate: its number,
+   `last_sequence` and run go into the segment table, and its
+   `durable_floor` raises F. Any other slot is free. The next segment
+   number is one above the greatest seen. The start slot must hold a valid
+   header of the start segment, or recovery is `CORRUPT`.
+4. **Start state.** The start header gives the store its identity and hard
+   state (when STATE is set) and its anchor (when ANCHOR is set). The
+   anchor's id is also the client base's id. The header also gives
+   `log_begin`, `log_end` and `client_base`. The last sequence becomes the
+   header's `last_sequence` and the current run the header's run. Deep
+   copies go into the store's state region.
+5. **Chain.** Scan the start slot's data in reads of one slab, rounded down
+   to whole blocks and cut at the slot's end. At each position:
+   - A PAD is accepted only when its length runs exactly to the block's
+     end, and the scan skips it.
+   - A record counts as valid when the codec accepts its header, its
+     payload CRC is good and its generation is the store's. Every valid
+     record raises F by its `flushed`, whether or not the chain takes it.
+   - The chain takes a valid record when three rules hold
+     (decisions/log-format). Its sequence is the last plus one. Its run is
+     at least the current run, which is the last record's run, raised by a
+     successor header's run. If its run is above the last record's (above
+     the start header's, for the first record), its `flushed` is at least
+     the last sequence.
+   - A record the chain takes goes to the indexes through `index_apply`,
+     the function a STORE uses (decisions/index-apply). Valid bytes whose
+     content contradicts the log end the recovery with the status
+     `index_apply` returns: `CORRUPT`, or `FAILED` for an index at
+     capacity.
+   - A record that straddles the end of the chunk is read again from its
+     block, when that makes progress and the slot has the bytes.
+   - Anything else at the position is first read once more from its block
+     (`retried`, `retry_offset`). That includes a short or failed read,
+     zero fill, a foreign magic, a bad header or payload, and a record the
+     chain does not take. Only a second verdict at the same position
+     counts.
+   - A verdict inside a block ends only that block. The rest of the block
+     is swept, and the chain resumes at the next block boundary
+     (decisions/recovery-flush-and-resume). A verdict at a block boundary
+     ends the chain's walk of this slot, and the rest of the slot is
+     swept.
+   - A sweep looks for a PAD or a record at every 8-byte-aligned position.
+     It skips a valid PAD or record whole, and skips a failed read to the
+     next block. Every valid record raises F, whatever its sequence or run.
+6. **Successor.** At the end of a slot's data, the chain moves to a
+   successor (decisions/recovery-successor-rule). The candidates are the
+   unvisited headers whose `last_sequence` is the last replayed sequence
+   and whose run is at least the current run. The one with the greatest
+   number wins, its run raises the current run, and step 5 scans it. When
+   there is none, every slot not yet visited is swept from its data on,
+   whether it is a candidate or a free slot.
+7. **Verdicts.** Recovery is `CORRUPT` in any of these cases:
+   - the last replayed sequence is below F (decisions/durable-floor);
+   - the log has records but no identity or hard state;
+   - the superblock carries a nonzero identity that differs from the
+     replayed one;
+   - some op of `[log_begin, log_end)` has no replayed entry
+     (decisions/durable-floor).
+
+   Two kinds of slot then free, except the slot holding the last record:
+   unvisited candidates (stale headers), and visited segments whose last
+   sequence is not below the recovered one (abandoned successors). The
+   rest of the chain is SEALED. The segment holding the last record, or
+   the start segment when there is none, is OPEN at the block after that
+   record. `readable`, `written`, `flushed` and `durable` all become the
+   recovered sequence. The ring starts empty with one extent at that
+   resume offset, and the RECLAIM floor is 0.
+8. **Base file.** When the log has records, the role is FULL and the
+   anchor id is nonzero, the store wants the anchor's clients file as the
+   base at `client_base` (`base_wanted`, kind RECOVERY). The snapshot
+   module loads it through `base_begin`, one `base_record` per record and
+   `base_end`, then calls `base_resume` (decisions/base-file-at-recovery).
+   Each file record merges into the client table by request number:
+   - greater: the file's record replaces the entry's, as a file-only
+     record at its file offset;
+   - equal: the ops must agree, or the load is `CORRUPT`; the entry also
+     points at the file;
+   - lower: the log's record stays, and the file does not cover the entry.
+
+   A full table makes the load `FAILED`. `client_base` is lowered below
+   the record of any entry the file does not cover (decisions/base-files),
+   and every client's retained entry is rebuilt. A status other than OK
+   ends the recovery with that status; a missing file is `CORRUPT`. A
+   WITNESS loads no file.
+
+   During the replay itself, a CLIENTS record updates the table whatever
+   its sequence. A RESTORE empties the table and makes its id the base at
+   its own sequence. A PUBLISH of an id other than the current base makes
+   that id the base at its own sequence.
+9. **Durable.** In FDATASYNC mode the log is flushed first, because the
+   records read may still be only in the page cache. Then the superblock
+   is written with the new run, the file's slot count, the unchanged start
+   segment and `durable_floor` equal to the recovered sequence. In
+   FDATASYNC mode it is flushed again, so the new run is on media before
+   any record carries it (decisions/recovery-flush-and-resume). A failed
+   flush or write is `FAILED`.
+10. **Ready.** The store becomes READY. The RECOVERY load completes
+    `NOT_FOUND` when the log has no records. Otherwise it completes with
+    `vsr_recovered{identity, sequence, log_begin, log_end, hard, anchor or
+    NULL}`, built as deep copies in a lease region
+    (decisions/recovered-row-deep-copy).
+
+While a recovery read is in flight, `vsr_io_store_close` returns `EBUSY`.
+A fence during recovery releases the slab when that read completes.
+
+## Freeing
+
+**The floor.** `vsr_io_store_free_floor` is the minimum of these terms:
+
+- the sequence of the first op from `retained_begin` that has an entry, or
+  `readable + 1` when there is none (decisions/retained-begin);
+- the `appended` sequence of every version a TRUNCATE replaced and the
+  store still keeps;
+- `reclaimed`, the RECLAIM revision as far as it applies;
+- `client_base_floor + 1`;
+- `capture_floor`: while a capture runs, the oldest sequence among the log
+  records it copies.
+
+Two of the terms count as of the sequence on media, which is `flushed`, or
+`written` in DSYNC mode (decisions/freeing-floor):
+
+- A RECLAIM applies as far as that sequence, and the rest applies as
+  flushes or O_DSYNC writes advance it (`reclaim_apply`).
+- `client_base_floor` is the client base as of that sequence. A change of
+  base above it waits in `client_base_pending`, except that a change that
+  lowers the base lowers the term at once.
+
+In memory-only mode nothing is written any more, so every term applies at
+once (`media_sequence`).
+
+**A slot frees** (`vsr_io_store_free_segments`) when all of these hold:
+
+- it is SEALED and its `last_sequence` is below the floor;
+- every byte packed into it is written;
+- no queued cold LOAD still reads from it.
+
+The store tries to free slots when a STORE needs one and whenever
+`reclaim_apply` runs: at a RECLAIM, a flush's completion, an O_DSYNC
+write's completion and a write error. A freed slot's extents die, so
+`vsr_io_store_hot` no longer answers for its file range. The start segment
+becomes the live segment with the smallest number, and a superblock write
+becomes due.
+
+**Reuse.** A freed slot can be reused only once a superblock written after
+the free is on media:
+
+- The slot is FREEING until a superblock write issued after the free
+  completes. A slot freed while a write was out waits for the next one.
+- In FDATASYNC mode it is then FLUSHING, until a flush issued after that
+  completion completes. The store asks for that flush itself, without
+  waiting for a SYNC's target, and a flush already in flight at the
+  completion does not count.
+- With O_DSYNC the slot is FREE when the write completes. In memory-only
+  mode it is FREE at once, and the write error that enters that mode frees
+  every FREEING and FLUSHING slot.
+
+**A STORE that needs a slot** tries each of these in turn:
+
+1. Free slots.
+2. In memory-only mode, take a table slot beyond the file.
+3. Grow the file by one slot.
+4. Hold, while a slot is FREEING or FLUSHING or while a floor term waits
+   for the media. When `written > flushed` it asks for a flush.
+
+When none of these can help, the STORE fails `FAILED` and the store
+fences.
+
+## Edges
+
+- **[store.md](store.md).** The tail ring, the write pipeline and the
+  indexes produce these bytes: when a segment seals and opens, how writes
+  are cut, and how `index_apply` reads a record's changes.
+- **[codec.md](codec.md).** The codec owns the structs, the encoders
+  (`vsr_io_codec_put_record`, `_put_pad`, `_put_superblock`,
+  `_put_segment` and the clients-file encoders), the decoders, and the
+  record and header limits. ENTRY, EPOCH and CHECKPOINT have the network's
+  layouts.
+- **[snapshot.md](snapshot.md).** The snapshot module creates, writes,
+  syncs, fetches, serves and unlinks the clients files. It feeds a base
+  file to the store through `base_begin`, `base_record`, `base_end` and
+  `base_resume`. It copies log records into a capture through
+  `vsr_io_store_hot` and the log's file slot.
+- **The core.** It takes the RECOVERY load's row and its sequence as its
+  durable prefix, and rejects a row it cannot start from
+  (`docs/vsr-api.md` "Indexed storage").
+- **The executor.** The store reaches the file only through executor
+  records (OPENAT, STATX, FALLOCATE, READ, WRITE, FSYNC), whose lengths
+  are 32 bits.
+
+## Failure handling
+
+- **`CORRUPT`** fences the replica. Recovery returns it for:
+  - no valid superblock, or a superblock read that fails twice;
+  - a superblock whose geometry differs from the options;
+  - a start slot without its start segment;
+  - a chain that ends below F;
+  - valid bytes that contradict the log;
+  - a log with records but no identity or hard state, or an identity the
+    superblock contradicts;
+  - a recovered log with an op it did not replay;
+  - a damaged or missing base file.
+- **`FAILED`** fences too. It covers I/O and capacity errors: a STATX, a
+  flush or a superblock write that fails, more slots than `max_segments`,
+  or an index at capacity during replay.
+- **A torn tail** is not an error. A bad record above F ends the chain,
+  and the transactions in it were never acknowledged durable.
+- **A transient read error** costs one re-read. Every range is read twice
+  before it is judged.
+- **A write error** after creation fences under
+  `VSR_IO_WRITE_ERROR_FENCE`. Under `VSR_IO_WRITE_ERROR_CONTINUE` it puts
+  the store in memory-only mode: no further writes, no superblock, and
+  freeing as described above.
+
+## Tests
+
+- `tests/unit/store.c` drives the store over an in-memory disk model. The
+  model checks O_DIRECT alignment, asserts that no segment block is
+  written twice, and can tear or lose writes and flip bytes.
+  - Creation and opening: `test_create`, `test_recover_missing`,
+    `test_open_existing`.
+  - Superblock writes: `test_growth`, `test_idle_superblock`,
+    `test_state_headers`.
+  - Freeing: `test_free_segments`, `test_freeing_flush`,
+    `test_reclaim_media`, `test_review_freeing_dirty`,
+    `test_review_memory_only_free`.
+  - Recovery: `test_recover_prefixes` (every prefix of a scripted log with
+    segments, wraps, growth and freeing, compared with the pre-crash
+    indexes, then more STOREs and a second recovery), `test_recover_torn`,
+    `test_recover_floor`, `test_recover_stale`, `test_recover_superblocks`,
+    `test_recover_reread`, `test_recover_modes` and `test_recover_splice`.
+    The `test_review_*` cases add unreadable headers, crashes during
+    recovery, unreplayed ops, scan gaps, the successor rules, header
+    floors and short files.
+- `tests/fuzzy/recovery.c` runs the same harness's random walk under
+  libFuzzer. It builds logs through STOREs, SYNCs, RECLAIMs, LOADs and
+  crashes with torn writes, lost blocks or flipped bytes. It compares each
+  recovery's verdict with an independent reading of the raw image.
+- `tests/unit/codec.c` covers the encoders and decoders of these layouts,
+  and `tests/unit/snapshot.c` covers the clients file's writer and readers.
+
+## Known limits
+
+- A crash while the log is being created leaves a log that recovery calls
+  `CORRUPT`, and nothing fsyncs the directory after the create
+  (open/store-creation-not-crash-safe).
+- Recovery reads every slot of the file, not just the live data
+  (open/store-recovery-reads-whole-log).
+- A superblock read that fails twice, or a re-read that stays short, is
+  reported as damage (open/store-recovery-read-errors-as-damage).
+- The log is a file, never a block device (open/store-block-devices).
+- Stray `clients-*` files are neither refused nor unlinked
+  (open/store-stray-clients-files).
+- In replicated mode the old anchor's file can go before the PUBLISH that
+  replaced it is on media (open/store-replicated-anchor-before-media).
+- A foreign base file may lack a record freed under the previous base
+  (open/store-foreign-base-uncovered-record).
+- The client-table merge compares an equal request number by its op only
+  (open/store-client-equal-number-op-only).
+- A RECLAIM far ahead of the SYNCs makes the store flush for slots
+  (open/store-reclaim-flush-cadence).
+- Media corruption of the last flushed records, before their floor reaches
+  the media, reads as a torn tail (the residual of decisions/durable-floor).

@@ -10,7 +10,8 @@ Formerly: io-design 108
   (decisions/replica-life-cycle).
 - The serve's open is issued from prepare, within the file-operation
   bound. When every file operation is busy it waits, with the retry
-  deadline armed.
+  deadline armed. When no engine file slot is free, the serve ends the
+  stream `RETRY`.
 - An end reported before the open was issued frees the serve and its slot
   at once.
 - An end while the open is out closes the slot when the open completes. A
