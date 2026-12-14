@@ -28,7 +28,8 @@ yet treated so: open/store-short-superblock-write). It is handled by
 
 A failed FALLOCATE is not a write error: whether it preallocates at
 creation or grows the file by a slot, it fences the store under CONTINUE
-as under FENCE. A write, flush or superblock error while the log is being
+as under FENCE (for growth that is a bug:
+open/store-growth-failure-fences). A write, flush or superblock error while the log is being
 created fences the store under CONTINUE as under FENCE. The RECOVERY
 load, or the STOREs a RECOVER warm-up held, complete `FAILED`.
 

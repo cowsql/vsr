@@ -602,7 +602,7 @@ void vsr_io_store_unpin(struct vsr_io_store *store, uint32_t pin);
  * sequence any reader still needs; free_segments frees every SEALED slot whose
  * records are all below it and completely written, marks the freed slots
  * FREEING until the superblock naming the new start segment completed, and
- * never frees a slot a queued cold load reads from. */
+ * never frees a slot a queued load of the log, hot or cold, reads from. */
 uint64_t vsr_io_store_free_floor(const struct vsr_io_store *store);
 void vsr_io_store_free_segments(struct vsr_io_store *store);
 

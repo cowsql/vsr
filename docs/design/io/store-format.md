@@ -591,7 +591,7 @@ once (`media_sequence`).
 
 - it is SEALED and its `last_sequence` is below the floor;
 - every byte packed into it is written;
-- no queued cold LOAD still reads from it.
+- no queued LOAD of the log, hot or cold, reads from it.
 
 The store tries to free slots when a STORE needs one and whenever
 `reclaim_apply` runs: at a RECLAIM, a flush's completion, an O_DSYNC
@@ -623,7 +623,8 @@ the free is on media:
    `written > flushed`, it asks for a flush.
 
 When none of these can help, the STORE fails `FAILED` and the store
-fences.
+fences. It fails so even when a capture or a queued load is what keeps the
+slot (open/store-slot-fail-transient-holds).
 
 ## Edges
 

@@ -5,9 +5,9 @@ Affects: `src/io/store.c`, `src/io/store.h`
 
 A RESTORE, or a PUBLISH of a snapshot other than the latest capture and
 the current base, is held while the snapshot module loads its clients
-file (decisions/base-files). The comment on `vsr_io_store_base_begin` in
-`src/io/store.h` says the merge then applies once `base_resume` packs the
-transaction. The code applies part of it at once:
+file (decisions/base-files). The file becomes the base only once
+`base_resume` packs the transaction, but part of the merge applies at
+once:
 
 - `vsr_io_store_base_record` replaces an entry's `current` with the
   file's record (sequence 0, the new file's offset) when the file's
@@ -37,4 +37,5 @@ transaction is held is not shown.
 
 To close it: stage the file's records in `next_offset` and a staged
 number, and replace `current` in `base_apply`. Or complete a CLIENT load
-`RETRY` while a base load is under way. Then correct the comment.
+`RETRY` while a base load is under way. Then correct the comment on
+`vsr_io_store_base_begin` in `src/io/store.h`.

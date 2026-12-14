@@ -654,7 +654,7 @@ status is decided as follows.
   (open/snapshot-failed-capture-last-capture).
 - A failed fetch keeps receiving the stream until its END
   (open/snapshot-fetch-no-early-abort).
-- A read that reports more bytes than asked is parsed as data
+- A base load's read that reports more bytes than asked is parsed as data
   (open/snapshot-read-longer-than-asked).
 - A serve refused while the previous serve of its stream index closes
   answers `FAILED` (open/snapshot-serve-busy-answers-failed).

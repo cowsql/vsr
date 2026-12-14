@@ -232,8 +232,9 @@ is held at the first of these checks that fails:
    out, and `head` in memory-only mode.
 4. **Write-behind.** The STORE is held while `head` minus that written
    floor exceeds `write_behind_bytes`. The check comes before the record
-   is packed, so unwritten bytes stay below `write_behind_bytes` plus one
-   record and its pad.
+   is packed, so unwritten bytes exceed `write_behind_bytes` by at most
+   what one STORE packs: its record and pad and, at a seal, the seal's pad
+   and the next segment's header (decisions/tail-ring).
 
 Only then does the store seal and open a segment, wrap, and copy the
 record (`vsr_io_codec_put_record`). The record carries the generation,
@@ -540,7 +541,7 @@ A CLIENT record whose id is not the load's is `CORRUPT`.
   (`vsr.h`).
 - **File operations**: a failed OPENAT, creation FALLOCATE or growth
   FALLOCATE fences under either `on_write_error` policy
-  (open/store-growth-error-fences-under-continue).
+  (open/store-growth-failure-fences).
 - **Write errors**: a negative or short record write, a negative
   superblock write, or a failed flush (decisions/no-split-writes).
   - Under FENCE, or while the log is being created, the store fences.
@@ -606,7 +607,7 @@ A CLIENT record whose id is not the load's is `CORRUPT`.
 - A STORE that needs a slot fails while a capture or a queued load keeps
   the slot that would free (open/store-slot-fail-transient-holds).
 - A failed growth FALLOCATE fences under CONTINUE
-  (open/store-growth-error-fences-under-continue).
+  (open/store-growth-failure-fences).
 - The store runs only on a file (open/store-block-devices). Its I/O
   completes through interrupts, never IOPOLL (open/uring-store-iopoll).
 - The client table grows with every incarnation ever seen, bounded only
