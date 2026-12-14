@@ -17,6 +17,15 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 
+/*
+ * The engine's tables over a fake executor, without the loop: the
+ * metadata layout re-derived from the modules' size functions, init,
+ * registration, close and deinit (the minimum slab count and the
+ * reserve), the caller's slabs, the forwarded ring, the lease, completion
+ * and delivery helpers on a replica shell, the engine's file slots and its
+ * internal completions. tests/unit/engine runs the loop itself.
+ */
+
 #define PAGE 4096u
 #define NONE UINT32_MAX
 #define SLABS 32u
