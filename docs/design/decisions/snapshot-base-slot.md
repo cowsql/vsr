@@ -3,10 +3,11 @@
 Governs: `src/io/snapshot.c`, `src/io/snapshot.h`, `src/io/store.c`, `src/io/store.h`
 Formerly: io-design 106, 117
 
-- The snapshot module sets `store.base_slot`, at every poll and after a
-  base load. It names the open file of the registry entry whose id is
-  `store.client_base_id`, or -1 when that entry has no open file and no
-  cold read is in flight.
+- The snapshot module alone sets `store.base_slot`, at every poll and
+  after a base load. It names the open file of the registry entry whose id
+  is `store.client_base_id`. It is -1 when that entry has no open file or
+  is being dropped or discarded, and no cold read is in flight. Closing
+  the base's slot, and closing the module, set it to -1.
 - A recovery load's merge applies in `base_end`, so the anchor is the base
   at once.
 - The module keeps open the directory, the base, the latest capture, and
