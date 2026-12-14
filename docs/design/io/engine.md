@@ -670,7 +670,7 @@ finds nothing new.
 - The reserve does not cover slabs held past their purpose
   (open/engine-pool-reserve-held-slabs).
 - Times recorded in completions are the previous poll's
-  (open/engine-completion-times-lag).
+  (open/link-completion-recorded-times).
 - A refused SEND completes only after `retry_ns`
   (open/engine-refused-send-retry-delay).
 - A REQUEST the core refuses gets no REPLY

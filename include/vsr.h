@@ -223,7 +223,9 @@ enum vsr_reply_status {
     VSR_REPLY_NEW_EPOCH,
     VSR_REPLY_BUSY,
     VSR_REPLY_INVALID,
-    VSR_REPLY_LIMIT,
+    VSR_REPLY_LIMIT, /* Never emitted by the core, which leaves an oversized
+                        request unconsumed with VSR_ELIMIT; final in
+                        vsr-client.h. */
     VSR_REPLY_STALE_REQUEST,
     VSR_REPLY_CLIENT_UNKNOWN,
     VSR_REPLY_CLIENT_STATE,
@@ -241,7 +243,8 @@ struct vsr_reply {
     uint64_t view;
     uint64_t primary;
     const struct vsr_membership
-        *membership; /* Latest known group, else NULL. */
+        *membership; /* Latest known group. The core always sets it; only a
+                        reply decoded by the host can leave it NULL. */
     struct vsr_value
         result; /* Empty unless EXECUTED; controls return code 0. */
     uint32_t status;
@@ -709,8 +712,10 @@ struct vsr_options {
         checkpoint_interval; /* In operations; 0: explicit requests only. */
     uint32_t start_mode;     /* enum vsr_start_mode */
     uint32_t durability;     /* enum vsr_durability */
-    uint32_t join_role;      /* JOIN: FULL/WITNESS. RECOVER: warm-up role
-                                when no store survives, or MEMBER_NONE. */
+    uint32_t join_role;      /* JOIN: FULL/WITNESS. RECOVER: FULL, WITNESS or
+                                MEMBER_NONE (witness), the warm-up role of a
+                                replica absent from the seed when no store
+                                survives; a seed member takes its seed role. */
     uint32_t
         cache_line_bytes; /* Power of two; 0 selects 64, not CPU detection. */
     uint32_t reserved;

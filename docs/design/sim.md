@@ -672,5 +672,7 @@ call back into the world.
   ephemeral bind loop forever (open/sim-ephemeral-port-exhaustion).
 - A corruption fault can leave a segment's bytes intact while the trace
   reports it (open/sim-corrupt-flips-cancel).
+- `SOCKET` refuses `AF_INET6`, which the real host accepts
+  (open/sim-inet6-socket).
 - `vsr_sim_set_faults` checks nothing, so a model `vsr_sim_create` would
   refuse takes effect as described under "The world and its nodes".

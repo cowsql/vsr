@@ -485,7 +485,7 @@ thread in the simulation.
 
 - NAPI busy polling is never tested against a device queue
   (open/test-uring-napi-device).
-- Four conformance rows always skip over the ring
+- Some conformance rows skip over the ring, two of them on every runner
   (open/test-ring-conformance-skips).
 - Under `SQPOLL`, deinit's drain does not wait for SQEs the SQ thread has
   not consumed (open/uring-sqpoll-deinit-drain).

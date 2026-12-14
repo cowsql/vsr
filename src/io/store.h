@@ -29,10 +29,11 @@
  *     issued straight from the ring with FIXED_BUFFER and hot LOAD results
  *     point into it;
  *   - a STORE completes when its record is packed and indexed; besides
- *     waiting for a base file or a segment slot, it is held only when its
- *     record would overwrite PINNED ring bytes (referenced by a LOAD lease,
- *     or not yet written) or when unwritten bytes exceed
- *     write_behind_bytes. The layout rule cache_bytes >= write_behind_bytes
+ *     waiting for a base file, a segment slot, the log's creation or an
+ *     earlier held STORE, it is held only when its record would overwrite
+ *     PINNED ring bytes (referenced by a LOAD lease, or not yet written) or
+ *     when unwritten bytes exceed write_behind_bytes. The layout rule
+ *     cache_bytes >= write_behind_bytes
  *     + pinned_payload_bytes + 2 * max_record_bytes + 2 * header_bytes +
  *     block_bytes, checked at attach, guarantees this wait always ends (a
  *     seal packs a segment header at the next block boundary, possibly

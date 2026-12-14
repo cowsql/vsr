@@ -26,17 +26,19 @@
  *            file is written and the caller completed; on either failure
  *            the file is unlinked and the caller's status reported, else
  *            the library's (FAILED or CORRUPT).
- *   SYNC     fdatasync of clients-<id>, then fsync of the directory;
- *            forwards; the core sees OK when both halves are durable.
+ *   SYNC     fdatasync of clients-<id>, then an fsync of the directory
+ *            (STEP_FSYNC_DIR); forwards; the core sees OK when both halves
+ *            are durable.
  *   FETCH    Opens a library stream to task.peer's node for the file
  *            (vsr_io_wire_library_request CLIENTS), receives it into
  *            clients-<id>.tmp, verifies every record CRC, count and trailer
  *            as chunks arrive, renames it to clients-<id> and only then
  *            forwards FETCH to the caller. A failed library half completes
  *            the core op without involving the caller: RETRY for a lost
- *            stream, FAILED for bytes that fail verification, else the
- *            source's END status. A FETCH of an id already held transfers
- *            nothing and is forwarded at once.
+ *            stream, FAILED for a local file error or bytes that fail
+ *            verification, else the source's END status, CORRUPT reading as
+ *            FAILED. A FETCH of an id already held transfers nothing and is
+ *            forwarded at once.
  *   DROP     Forwards; on the caller's completion unlinks clients-<id>
  *            (not while a served stream still reads it) and completes.
  *
