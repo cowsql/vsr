@@ -18,7 +18,8 @@ one of three things:
   the storage model, and the caller consumes it and fences the instance.
 
 It also measures the logical payload bytes a graph holds, which admission
-charges against `pinned_payload_bytes`.
+charges against `pinned_payload_bytes`, and, for a completion, against the
+bytes its operation reserved.
 
 The rules it enforces are the public contract: the header comment and the
 field comments of [`include/vsr.h`](../../../include/vsr.h), the
@@ -27,8 +28,10 @@ field comments of [`include/vsr.h`](../../../include/vsr.h), the
 This doc does not repeat them; it says how the code checks them, where, and
 why it is shaped as it is.
 
-Validation is pure. It checks shape, domains and limits of one graph in
-isolation. Whether an input applies to the replica's current state (its
+Validation is pure. It checks shape, domains and limits of one graph, and,
+for a completion, the graph's agreement with the operation it completes; it
+reads no other state. Whether an input applies to the replica's current
+state (its
 view, epoch, outstanding rounds, lease uniqueness, time order) is checked by
 its callers and by the protocol, not here.
 
@@ -59,17 +62,22 @@ They are numbered V1 to V10 so that tests and comments can cite them.
    message fit `message_bytes`; the blobs of one LOAD result fit the read's
    `max_bytes`.
 6. **V6, error classes.** A bad pointer, a nonzero reserved field or flag,
-   an unknown enum value, a counter equal to `UINT64_MAX`, or a broken
-   structural rule returns `VSR_EINVAL`. A count or size above a configured
-   limit or an issued maximum, or an arithmetic overflow, returns
-   `VSR_ELIMIT`.
+   an unknown enum value, a zero where a nonzero value is required, a
+   counter equal to `UINT64_MAX`, or a broken structural rule returns
+   `VSR_EINVAL`. A count or size above a configured limit or an issued
+   maximum, a fetch's `max_bytes` below its floor, a broken cross-limit rule
+   of the options, or an overflowing size or sum returns `VSR_ELIMIT`.
 7. **V7, inconsistency is latched, not returned.** Only the checks of
    completion data set `failure_code`: LOAD results, including
    `vsr_validate_recovered`, set `VSR_FAILURE_STORAGE`; APPLY results
    `VSR_FAILURE_APPLICATION`; CAPTURE and FETCH checkpoints
    `VSR_FAILURE_SNAPSHOT`. Setting it does not stop the walk: the rest of
    the graph is still validated, and any shape or limit error found later
-   is returned instead. The first code latched in a context is kept.
+   is returned instead. The one exception is a LOAD RECOVERY result whose
+   count is not one, which latches without walking its items; the core
+   issues that read with `max_count` 1, so a larger count is `VSR_ELIMIT`
+   first and only an empty result, with no items, gets there. The first
+   code latched in a context is kept.
 8. **V8, inconsistency outside a completion is malformed.** The same
    consistency rules applied to a peer's message or through
    `vsr_validate_checkpoint` return `VSR_EINVAL`: a peer cannot fence a
@@ -107,7 +115,8 @@ acyclicity stay caller preconditions, as `include/vsr.h` states. What it can
 check is the address arithmetic: a NULL or misaligned pointer, a range that
 wraps, and any overlap with the arena. The overlap test treats both ranges
 as half-open, so an input that ends exactly where the arena begins is legal.
-A context with an arena size but a NULL arena rejects every object.
+A context with an arena size but a NULL arena, or with an arena range that
+wraps the address space, rejects every object.
 `array()` adds the count rules: a zero count needs a NULL pointer, and a
 count whose byte size overflows `size_t` is `VSR_ELIMIT`.
 
@@ -118,7 +127,7 @@ count whose byte size overflows `size_t` is `VSR_ELIMIT`.
 | `vsr_validate_options` | IDs, enums, timers, `checkpoint_interval` and `cache_line_bytes`; every limit positive; the cross-limit sums and products; the seed membership; the start mode against seed membership and `join_role` |
 | `vsr_validate_membership` | epoch a counter; `count` positive and at most `limits.members`; `2 * faults + 1 <= count`; members sorted by strictly increasing nonzero ID, each FULL or WITNESS with zero `reserved`; more FULL members than `faults` |
 | `vsr_validate_epoch` | `reserved`, phase, boundary; the current membership; epoch 0 is STEADY with no predecessor and boundary 0; a later epoch has a nonzero boundary and a valid predecessor numbered one less |
-| `vsr_validate_blob` | `reserved`; count zero exactly when size zero; span count and size within limits; every span nonzero and in range; span sizes sum to `size` |
+| `vsr_validate_blob` | `reserved`; count zero exactly when size zero; span count within `spans_per_blob` and size within the limit its caller passes; every span nonzero and in range; span sizes sum to `size` |
 | `vsr_validate_request` | `reserved`, routing epoch a counter, then the body (below) as a client request |
 | `vsr_validate_entry` | `reserved`; `op`, `epoch` and `view` counters with `op` nonzero; then the body as a logged entry |
 | `vsr_validate_entries` | `reserved`; count within `batch_entries`; each entry; ops consecutive |
@@ -126,6 +135,12 @@ count whose byte size overflows `size_t` is `VSR_ELIMIT`.
 | `vsr_validate_message` | the envelope (cluster, sender, counters, zero flags), the body by type, and the message's payload within `message_bytes` |
 | `vsr_validate_recovered` | the store identity and hard state domains, the hard state's epoch, and the recovered log bounds |
 | `vsr_validate_event` | the envelope (data paired with a lease, status only on COMPLETE) and the data by event type |
+
+Each function checks an object's address before its fields, and a count
+against its limit before the array it counts; a byte total over walked
+blobs (a message's, a LOAD result's) is checked after the walk. A
+membership with valid `epoch`, `count` and `faults` but a count above
+`limits.members` is therefore `VSR_ELIMIT` before any member is read.
 
 The message bodies follow the type comments of `enum vsr_message_type`:
 
@@ -138,11 +153,14 @@ The message bodies follow the type comments of `enum vsr_message_type`:
 - RECOVERY carries a nonce and no state, number zero. RECOVERY_RESPONSE
   carries a nonce and either no state with number zero or a log state whose
   last op is the number.
-- GET_STATE and GET_LOG carry a fetch, number zero. Only GET_STATE may be a
-  discovery fetch: zero revision and an empty `first = end = 0` range. A
-  range fetch names a present revision and `1 <= first <= end`. Both bound
+- GET_STATE and GET_LOG carry a fetch, number zero: a nonce, zero
+  `reserved`, and nonzero `max_entries` and `max_bytes`. Only GET_STATE may
+  be a discovery fetch: an empty revision (no incarnation, sequence zero)
+  and an empty `first = end = 0` range. A range fetch names a present
+  revision and `1 <= first <= end`, `first` below `UINT64_MAX`; a revision
+  that is neither empty nor present is `VSR_EINVAL`. Both bound
   `max_entries` by `batch_entries` and `max_bytes` between
-  `command_bytes + manifest_bytes` and `message_bytes`.
+  `command_bytes + manifest_bytes` and `message_bytes` (`VSR_ELIMIT`).
 - NEW_STATE, LOG and STATE_UNAVAILABLE share one chunk shape: a nonce, a log
   state whose last op is the number, and `first <= next`. STATE_UNAVAILABLE
   and discovery replies (`first == 0`) carry no entries and an empty range;
@@ -152,6 +170,9 @@ The message bodies follow the type comments of `enum vsr_message_type`:
 - CHECKPOINT carries a checkpoint whose op is the number.
 - READ_PROBE and READ_ACK carry a nonce.
 
+An unknown message type is `VSR_EINVAL`. The `message_bytes` bound counts
+only the blob bytes the message itself adds to the context.
+
 A nonce has a present incarnation and a counter that is neither zero nor
 `UINT64_MAX`; a present revision has the same rule for its sequence. The
 other events carry the IDs and data their type comments in
@@ -159,7 +180,8 @@ other events carry the IDs and data their type comments in
 MESSAGE ID zero; REQUEST, CLIENT_QUERY and READ a nonzero ID, with a
 present client ID for CLIENT_QUERY, and a `min_op` below `UINT64_MAX`, a
 known consistency and zero `reserved` for READ; CHECKPOINT and STOP ID
-zero and no data.
+zero and no data. A READ's `deadline_ns` takes any value. An unknown event
+type is `VSR_EINVAL`.
 
 ### Request bodies and logged entries
 
@@ -184,14 +206,19 @@ checkpoint of the protocol contract's
 shared by log states in messages and by recovered state, and takes the
 failure code to latch. Values outside their domain (a zero `log_begin` or
 `log_end`, a `UINT64_MAX` `log_begin` or `committed`) are always
-`VSR_EINVAL`. A range that breaks the ordering rules, a missing checkpoint
-when `log_begin > 1`, a checkpoint outside the range, or a checkpoint whose
-own boundary rules fail goes through `inconsistent()`: with
+`VSR_EINVAL`, and so is a checkpoint with a broken shape. A range that
+breaks the ordering rules (`log_begin <= log_end`, `committed < log_end`,
+`log_begin <= committed + 1`), a missing checkpoint when `log_begin > 1`, a
+checkpoint outside the range (it needs `op <= committed` and
+`log_begin <= op + 1 <= log_end`), or a checkpoint whose own rules fail
+(its epoch boundary above its op, or a nonzero view at op zero) goes
+through `inconsistent()`: with
 `VSR_FAILURE_NONE`, for a message, that returns `VSR_EINVAL` (V8); with
 `VSR_FAILURE_STORAGE`, for recovered state, it latches and continues (V7).
 
-A message's log state also requires a present revision,
-`last_normal_view <= view`, the epoch boundary within `committed` (V10),
+A message's log state also requires a present revision, a `view` below
+`UINT64_MAX`, `last_normal_view <= view`, the epoch boundary within
+`committed` (V10),
 a checkpoint whose epoch is not later than the state's, and entries inside
 `[log_begin, log_end)`.
 
@@ -200,9 +227,10 @@ Recovered state checks the same bounds and adds the hard-state rules of
 `last_normal_view <= view`, equality in NORMAL, the boundary within
 `committed` except in the transferring case of V10, and a checkpoint epoch
 not later than the hard state's. Each of these latches
-`VSR_FAILURE_STORAGE`. Identity and domain errors (such as a zero cluster
-or replica, an unknown durability, state or role, or a zero or `UINT64_MAX`
-sequence) are `VSR_EINVAL`. A role of
+`VSR_FAILURE_STORAGE`. Identity and domain errors (a zero cluster or
+replica, an unknown durability, a nonzero identity `reserved`, a zero or
+`UINT64_MAX` sequence, a `UINT64_MAX` view or last normal view, an unknown
+hard state or role) are `VSR_EINVAL`. A role of
 `VSR_MEMBER_NONE` is rejected; the protocol never persists a role this
 check rejects
 ([Restart and persistence](../../protocol.md#restart-and-persistence)).
@@ -210,12 +238,16 @@ check rejects
 ### Completions
 
 `vsr_validate_event` passes a COMPLETE to `complete()` with the outstanding
-operation its caller found by ID. `complete()` checks that the IDs agree,
-that the status is a known `enum vsr_io_status`, and that the operation is
-not RELEASE, which has no completion. A non-OK completion carries no data.
-A successful one carries data only for LOAD, APPLY, CAPTURE and FETCH, as
+operation its caller found by ID. `complete()` checks that there is such an
+operation, that the IDs agree and are nonzero, that the status is a known
+`enum vsr_io_status`, and that the operation is not RELEASE, which has no
+completion; any of these failing is `VSR_EINVAL`. A non-OK completion
+carries no data. A successful one carries data only for LOAD, APPLY,
+CAPTURE and FETCH, as
 [Application operations and failures](../../vsr-api.md#application-operations-and-failures)
-lists; every other operation's success has NULL data.
+lists; every other operation's success has NULL data. A LOAD or APPLY whose
+issued operation has no data is `VSR_EINVAL`; a CAPTURE or FETCH whose
+task or template is missing latches instead (below).
 
 Each data-carrying completion is checked twice over: its shape, with the
 errors of V6, and its agreement with the issued operation, with a latched
@@ -223,7 +255,7 @@ failure (V7). See decisions/validation-latches-inconsistency.
 
 | Operation | Shape errors | Latched inconsistency |
 | --- | --- | --- |
-| LOAD | `reserved`; items NULL exactly when count is zero; sequence a counter; count above `max_count` (`VSR_ELIMIT`); for LOG, count above `batch_entries` (`VSR_ELIMIT`); for CLIENT and REQUEST, count above one; each item's own shape; payload above `max_bytes` (`VSR_ELIMIT`) | STORAGE: sequence not the read's (except RECOVERY, which must instead match the recovered sequence); `next` nonzero outside LOG; RECOVERY count not one; LOG `next` outside `[first, end]`, not `first + count`, or an empty nonterminal result; LOG entry ops not consecutive from `first`; a CLIENT record or REQUEST entry for another client; the recovered-state rules above |
+| LOAD | `reserved`; items NULL exactly when count is zero; sequence a counter; count above `max_count` (`VSR_ELIMIT`); for LOG, count above `batch_entries` (`VSR_ELIMIT`); for CLIENT and REQUEST, count above one (`VSR_EINVAL`, though the core issues these reads with `max_count` 1, so `VSR_ELIMIT` comes first); each item's own shape (a recovered state, a logged entry, or a client record: request ID, nonzero `op` below `UINT64_MAX`, and a result value within `result_bytes`); payload above `max_bytes` (`VSR_ELIMIT`) | STORAGE: sequence not the read's (except RECOVERY, which must instead match the recovered sequence); `next` nonzero outside LOG; RECOVERY count not one (items not walked, V7); LOG `next` outside `[first, end]` or not `first + count`, or an empty result for a nonempty range; LOG entry ops not consecutive from `first`; a CLIENT record or REQUEST entry for another client; the recovered-state rules above |
 | APPLY | `reserved`; count above `batch_entries` (`VSR_ELIMIT`); each result's shape and `result_bytes` | APPLICATION: count differs from the batch; a control entry's result has a nonzero code or data |
 | CAPTURE, FETCH | the checkpoint's shape | SNAPSHOT: the checkpoint's epoch boundary above its op or a nonzero view at op zero; a missing task or template; op differing from the task's, or op, view or epoch differing from the template's (compared by value, not address); for FETCH, a different snapshot ID |
 
@@ -237,19 +269,29 @@ not compared; manifests are local and never compared.
 
 `vsr_validate_options` runs with a zeroed context and no arena: `vsr_layout`
 has no arena, and `vsr_init` checks overlap with its arena itself (see
-Edges). It sets `limits` to the options' own limits once the options record
-itself has been checked. Beyond the per-field domains it
-checks these cross-limit rules: `batch_entries <= log_cache_entries`;
+Edges). It sets `limits` to the options' own limits once the options
+pointer passes its address check. The per-field domains (`VSR_EINVAL`) are:
+a present cluster and incarnation, a nonzero replica, zero `reserved`, a
+known start mode and durability, nonzero `heartbeat_ns`, `retry_ns` and
+`transfer_timeout_ns`, `view_timeout_ns` above `heartbeat_ns`, every
+`*_ns` option and `checkpoint_interval` below `UINT64_MAX` (a zero
+interval and a zero batch delay are valid), a `cache_line_bytes` of zero or
+a power of two, and every limit in `struct vsr_limits` positive. Then it
+checks these cross-limit rules (`VSR_ELIMIT`):
+`batch_entries <= log_cache_entries`;
 `command_bytes + manifest_bytes` and `batch_entries * result_bytes` do not
 overflow; `message_bytes` holds one command and one manifest; and
 `pinned_payload_bytes` holds a command, a manifest and a result. That last
 bound is a floor; the arena planner in `src/core.c` checks the full
 progress minimum afterwards.
 
+Last it validates the seed as a membership against the options' own
+`members` limit, and checks the start mode against it (`VSR_EINVAL`).
 The start mode rules: NEW needs a replica in an epoch-0 seed and
 `join_role` NONE; JOIN needs a replica absent from the seed and `join_role`
-FULL or WITNESS; RECOVER accepts `join_role` NONE, FULL or WITNESS, the
-role a restarted learner without a surviving store warms up as.
+FULL or WITNESS; RECOVER accepts a replica in the seed or absent from it,
+and `join_role` NONE, FULL or WITNESS, the role a restarted learner without a
+surviving store warms up as.
 
 ## Edges
 
@@ -276,8 +318,13 @@ role a restarted learner without a surviving store warms up as.
 - **`src/client/client.c`** ([docs/design/client.md](../client.md)). The client calls
   `vsr_validate_membership` on its seed and on the memberships it learns,
   with its member capacity as `limits.members`, and `vsr_validate_request`
-  with permissive limits on the bodies its caller passes. Once the client
-  has its memory, that memory is the arena.
+  with permissive limits on the bodies its caller passes, under the lane's
+  incarnation as client ID, request number 1 and routing epoch zero, and
+  turns any refusal into `VSR_EINVAL`. Once the client has its memory, that
+  memory is the arena. It relies on the check order above: when a reply's
+  membership is `VSR_ELIMIT` against its capacity, it validates it again
+  with no member limit to tell a membership that is only too large from a
+  malformed one.
 - **`src/protocol.c` and the rest of the core.** They receive only graphs
   that passed validation. Applicability (view, epoch, sender, round) stays
   theirs, as the protocol contract's
@@ -333,5 +380,5 @@ graph is never hidden behind a fence.
   that breaks them is a programming error, as `include/vsr.h` states.
 - Through the I/O host, a REQUEST that validation rejects is dropped with
   its lease released and no reply, so its caller cannot tell it from a
-  request still in flight. That behaviour belongs to the engine in
-  `src/io/`, not to this file.
+  request still in flight (open/engine-refused-request-no-reply). That
+  behaviour belongs to the engine in `src/io/`, not to this file.
