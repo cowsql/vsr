@@ -8,6 +8,9 @@ Formerly: 108
   or dropped. Otherwise the serve is `NOT_FOUND`. A stopped replica serves
   nothing: its files are `NOT_FOUND` from its STOP on
   (decisions/replica-life-cycle).
+- The serve entries are indexed by stream. A stream whose index's
+  previous serve has not finished is refused `FAILED`
+  (open/snapshot-serve-busy-answers-failed).
 - The serve's open is issued from prepare, within the file-operation
   bound. When every file operation is busy it waits, with the retry
   deadline armed. When no engine file slot is free, the serve ends the

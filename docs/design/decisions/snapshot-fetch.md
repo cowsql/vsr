@@ -36,7 +36,8 @@ Deadlines:
   deadline at `io->now`, so the loop polls and prepares again at once.
   These are a serve refused for want of a file slot or a name, a SYNC
   failed at a failed directory, a record or a directory whose name does
-  not fit, and a capture whose base file is closed.
+  not fit, and a capture whose cold read finds the base file (or the log)
+  closed.
 - A wait for a slab, a slot or a file operation, wherever it happens, arms
   that deadline a millisecond ahead, and keeps arming it while it waits.
 
