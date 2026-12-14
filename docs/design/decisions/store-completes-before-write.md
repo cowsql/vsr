@@ -13,8 +13,9 @@ can't take its record yet:
 - the record would overwrite pinned ring bytes, or unwritten bytes exceed
   `write_behind_bytes` (decisions/tail-ring);
 - it needs a segment slot that is not free yet (decisions/freeing-floor);
-- it is a RESTORE or foreign PUBLISH waiting for its base file
-  (decisions/base-files).
+- it is a RESTORE or foreign PUBLISH of a FULL replica waiting for its
+  base file (decisions/base-files);
+- the log is still being created (decisions/recover-missing-log).
 
 Those holds are the only times storage latency reaches the core.
 
