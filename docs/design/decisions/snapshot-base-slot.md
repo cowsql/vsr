@@ -1,0 +1,45 @@
+# The snapshot module owns the store's base_slot and the file slots it keeps open
+
+Governs: `src/io/snapshot.c`, `src/io/snapshot.h`, `src/io/store.c`, `src/io/store.h`
+Formerly: io-design 106, 117
+
+- The snapshot module sets `store.base_slot`, at every poll and after a
+  base load. It names the open file of the registry entry whose id is
+  `store.client_base_id`, or -1 when that entry has no open file and no
+  cold read is in flight.
+- A recovery load's merge applies in `base_end`, so the anchor is the base
+  at once.
+- The module keeps open the directory, the base, the latest capture, and
+  the pending base: a file loaded for a held RESTORE or PUBLISH, until the
+  store packs it.
+- It closes every other kept slot with a RELEASE job, while no cold read is
+  in flight.
+- `base_track` starts no RELEASE of a kept slot while a core op is in
+  progress on its entry. The slot is released at the first poll after the
+  op completes.
+
+Why:
+
+- The store only reads through the slot (decisions/base-files) and cannot
+  know which file backs which id.
+- A loaded file the store could not pack at once (write-behind, or a
+  pinned floor) was otherwise closed as neither base nor latest capture,
+  leaving the new base unreadable.
+- A slot switched under an in-flight cold read is safe, since the request
+  holds its file; a slot closed under one could be reused before the read
+  completes.
+- The settles of CAPTURE and SYNC wait for their entry's job to end, and a
+  RELEASE's completion settles nothing. A caller that answered while a
+  RELEASE's CLOSE was out left its op uncompleted forever: a CAPTURE whose
+  file failed after its creation kept the application fence and the
+  writer's capture slot for good, and a SYNC of a file that stopped being
+  the latest capture hung.
+
+Rejected:
+
+- Setting `base_slot` in the load's completion: wrong until the held
+  transaction packs.
+- The store tracking file slots: it cannot know which file backs which id.
+- Settling ops from a RELEASE's completion: every job end would need to
+  know every op's settle.
+- Refusing the op while a RELEASE runs: a `RETRY` fences a SYNC.

@@ -35,7 +35,8 @@ struct client_lane {
     uint32_t attempts;
     uint32_t busy_streak;
     uint32_t stale; /* 1 after FAILED with STALE_REQUEST: begin refused
-                       until the lane is closed (decision 64). */
+                       until the lane is closed
+                       (decisions/stale-request-closes-lane). */
 };
 
 struct vsr_client {

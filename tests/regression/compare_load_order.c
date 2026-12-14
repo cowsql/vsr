@@ -12,9 +12,10 @@
 #include <string.h>
 
 /* Reproduction of a core bug found by tests/integration/uring_faults
- * (test_write_errors) over real rings and fixed in transition.c's
- * compare_chunk (docs/handover/engine-phase-2.md), here over the
- * simulation with real engines (tests/lib/io_world).
+ * (test_write_errors) over real rings, where it fenced the backup in 5 of 7
+ * runs, here over the simulation with real engines (tests/lib/io_world).
+ * It was fixed in transition.c's compare_chunk, which now waits for its
+ * outstanding comparison LOAD before walking a chunk through the log cache.
  *
  * A backup of a replicated group crashes with 20 entries in its log, the
  * group commits 6 more (fewer than batch_entries: dead_backup_apply), and
