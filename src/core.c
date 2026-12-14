@@ -432,11 +432,6 @@ void vsr_lease_release(struct vsr *v, uint32_t lease)
     v->release_last = lease;
 }
 
-uint64_t vsr_lease_id(const struct vsr *v, uint32_t lease)
-{
-    return lease == VSR_INDEX_NONE ? 0 : v->leases[lease].id;
-}
-
 bool vsr_operation_hold(struct vsr *v, struct vsr_operation *operation,
                         uint32_t lease)
 {

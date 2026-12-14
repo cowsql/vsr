@@ -4532,7 +4532,6 @@ void vsr_io_store_prepare(struct vsr_io *io, uint32_t replica,
             break;
         case VSR_IO_STORE_CLOSED:
         case VSR_IO_STORE_FAILED:
-        case VSR_IO_STORE_CLOSING:
         default:
             break;
         }

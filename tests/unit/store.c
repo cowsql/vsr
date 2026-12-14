@@ -67,7 +67,7 @@ static _Alignas(4096) unsigned char metadata[1u << 20];
 static _Alignas(4096) unsigned char payload[SLABS * PAGE];
 static _Alignas(4096) unsigned char store_metadata[1u << 20];
 static _Alignas(4096) unsigned char tail_memory[1u << 20];
-/* Replica 0's lease table, as engine part 2's attach sets it up. */
+/* Replica 0's lease table, as the engine's attach sets it up. */
 #define LEASE_BYTES 16384u
 static struct vsr_io_lease leases[REGIONS];
 static _Alignas(16) unsigned char lease_memory[REGIONS * LEASE_BYTES];
@@ -1475,7 +1475,7 @@ static void check_ring_record(uint64_t sequence, uint64_t flushed)
 /* -------------------------------------------------------------------------
  * Recovery harness: the base file the snapshot module would load, the
  * restart, index snapshots compared after recovery, and the script that
- * builds a log image (phase 4's drivers start from these).
+ * builds a log image (the recovery tests start from these).
  * ---------------------------------------------------------------------- */
 
 /* The clients files as the snapshot module would feed them at a base
@@ -1861,7 +1861,7 @@ static void snapshot_check(uint64_t sequence)
  * change type at a fixed cadence (a TRUNCATE at 0, a TRIM at 3, CLIENTS
  * at 5, HARD_STATE at 7, a client's APPEND at 8, plain APPENDs
  * otherwise), with an own capture at 1 before the PUBLISH at 2 of every
- * ten sequences from 12. Phase 4's drivers may run it to any length to
+ * ten sequences from 12. The recovery tests may run it to any length to
  * build a log image. */
 #define SCRIPT_LENGTH 44u
 
@@ -3087,9 +3087,8 @@ static void test_close(void)
     harness_close();
 }
 
-/* The phase-2 and phase-3 entry points refuse until they exist. */
-/* The phase-2 entry points on an empty store: a malformed LOAD is EINVAL,
- * RECLAIM completes, admission works, nothing waits for a base. */
+/* The indexes on an empty store: a malformed LOAD is EINVAL, RECLAIM
+ * completes, admission works, nothing waits for a base. */
 static void test_empty_index(void)
 {
     struct config c = base_config();
