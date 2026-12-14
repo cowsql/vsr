@@ -39,7 +39,7 @@
  * flushed shadow per file and durable names so a crash keeps only what
  * was synced. Each engine has one replica with a real store over that
  * directory (set up by hand as tests/unit/store.c does) and the snapshot
- * module beside it; the test plays engine part 2: it routes completions by
+ * module beside it; the test plays the engine's loop: it routes completions by
  * slot kind, runs the polls and prepares, hands the core's snapshot ops to
  * the module, completes the forwarded halves as the caller and reads the
  * core completions the module queues.
@@ -1650,7 +1650,7 @@ static uint32_t forwarded_count(const struct engine *e, uint32_t kind)
     return count;
 }
 
-/* One loop iteration as engine part 2 runs it: completions by slot kind,
+/* One loop iteration as the engine's loop runs it: completions by slot kind,
  * deadlines by kind, the polls, provision, the prepares, execution. */
 static void engine_step(struct engine *e)
 {

@@ -26,7 +26,7 @@
 /*
  * The stream planner over the link planner, both real, in the in-memory
  * world of tests/unit/link.c (copied: two engines with fake executors over
- * modelled sockets; the test plays engine part 2 and the kernel). Added
+ * modelled sockets; the test plays the engine's loop and the kernel). Added
  * here: READ records against per-engine caller files (short, random and
  * failing reads), the stream module's completions, deadlines, poll and
  * prepare in engine_step, and test doubles of the snapshot module's three
@@ -1151,7 +1151,7 @@ static uint32_t forwarded_count(const struct engine *e, uint32_t kind)
     return count;
 }
 
-/* One loop iteration, as engine part 2 will run it for the link and
+/* One loop iteration, as the engine's loop runs it for the link and
  * stream modules: completions by slot kind, deadlines by kind, the polls,
  * provision, the prepares, execution and delivery. */
 static void engine_step(struct engine *e)

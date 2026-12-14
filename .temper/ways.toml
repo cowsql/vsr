@@ -1,6 +1,0 @@
-# .temper/ways.toml: the ways this project offers. They are the stock ways,
-# except that change, goal and milestone add the design gate
-# (.temper/charters/design-reviewer.md): a review of whether the documents
-# still describe the code once the change lands (AGENTS.md, "Documents").
-format = 1
-offer = ["land", "change", "goal", "milestone"]

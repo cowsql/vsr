@@ -17,7 +17,7 @@
 #include <string.h>
 
 /*
- * Engine part 2 (src/io/loop.c, src/io/replica.c): the public loop, the
+ * The engine (src/io/loop.c, src/io/replica.c): the public loop, the
  * replica life cycle and the op routing, driven through vsr-io.h over the
  * simulated executor of vsr-sim.h, each node's executor wrapped so a test
  * can fail a registration, count provisions and keep the completions it

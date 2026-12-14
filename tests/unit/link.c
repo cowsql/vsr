@@ -25,13 +25,13 @@
 /*
  * The link planner over an in-memory world: two engines (nodes 1 and 2),
  * each with a fake executor, connected through modelled sockets. The test
- * plays the part of engine part 2 (complete, deadlines, poll, prepare) and
+ * plays the part of the engine's loop (complete, deadlines, poll, prepare) and
  * of the kernel (records are executed against the model, completions are
  * queued back), so every byte the planners exchange passes through the
  * model and can be sliced, delayed, corrupted or cut at will. Test-owned
  * raw peers connect to an engine's listener to speak arbitrary bytes.
  *
- * Harness API (reused by the later phases):
+ * Harness API (tests/unit/stream.c copies it):
  *   world_reset(seed), engine_open(index, node, handshake), engine_close
  *   engine_step(e)            complete + deadlines + poll + prepare + run
  *   world_settle()            step every engine until nothing moves
@@ -1043,7 +1043,7 @@ static uint32_t forwarded_count(const struct engine *e, uint32_t kind)
     return count;
 }
 
-/* One loop iteration, as engine part 2 will run it for the link module. */
+/* One loop iteration, as the engine's loop runs it for the link module. */
 static void engine_step(struct engine *e)
 {
     struct vsr_io *io = e->io;
@@ -1647,8 +1647,8 @@ static void check_linked(struct engine *a, struct engine *b)
     CHECK(in->notified_offset == in->sent_offset);
 }
 
-/* Phase 3 helpers the earlier tests borrow: a replica shell, and a SEND
- * of a fresh sample message (op id = its number). */
+/* Helpers defined further down that earlier tests borrow: a replica
+ * shell, and a SEND of a fresh sample message (op id = its number). */
 static struct vsr_io_replica *open_replica(struct engine *e, uint32_t index,
                                            struct vsr_id id);
 static int send_fresh(struct engine *e, uint32_t index, uint64_t number,
@@ -2021,8 +2021,8 @@ static void test_refusals(void)
         check_quiet(a);
         CHECK(a->io->links.nodes[0].last_error == before);
     }
-    /* A good HELLO after all that: linked, the HELLO answered, a stream
-     * frame then (phase 3) is dropped, and EOF from the peer closes. */
+    /* A good HELLO after all that: linked, the HELLO answered, nothing
+     * rejected, and EOF from the peer closes. */
     peer = peer_connect(a);
     world_settle();
     n = put_preamble(bytes);
