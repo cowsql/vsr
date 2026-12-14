@@ -19,8 +19,9 @@ Formerly: io-design 83, 136
 - A full queue evicts the oldest message not on the wire in favour of the
   newcomer, or refuses the newcomer when every queued message is on the
   wire.
-- An undigestible message, an unattached replica, a closing engine and the
-  own node make the link module refuse the SEND with RETRY.
+- An undigestible message, an unattached replica, a closing engine, and an
+  unknown, unauthorized or own destination make the link module refuse the
+  SEND with RETRY.
 - An evicted or refused SEND completes RETRY through the owning replica's
   deferred ring, `retry_ns` later (`vsr_io_engine_complete_later`, in the
   engine kernel so that `link.c` links without the loop), not in the poll
