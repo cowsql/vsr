@@ -343,8 +343,8 @@ static bool held_something(void *ctx)
     return n->hook.held_count > 0;
 }
 
-/* Decision 125: a write error while the log is created fences the store
- * under CONTINUE as under FENCE, the RECOVERY load completing FAILED, so
+/* decisions/no-split-writes: a write error while the log is created fences the
+ * store under CONTINUE as under FENCE, the RECOVERY load completing FAILED, so
  * the core fails (STORAGE); STOP and detach still finish, the engine
  * closes. */
 static void test_creation_error(void)

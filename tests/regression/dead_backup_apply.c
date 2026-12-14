@@ -7,11 +7,11 @@
 #include <stdint.h>
 #include <stdio.h>
 
-/* Reproduction of a liveness bug found by tests/integration/engine over
- * real engines (docs/handover/engine-phase-2.md): a primary stops applying,
- * and so replying, while one backup of three is unreachable and its SENDs
- * complete RETRY, as the I/O layer's link module answers every SEND to a
- * node it has no link to (vsr.h: "SEND failures retry protocol work").
+/* Reproduction of an open liveness bug found by tests/integration/engine
+ * over real engines: a primary stops applying, and so replying, while one
+ * backup of three is unreachable and its SENDs complete RETRY, as the I/O
+ * layer's link module answers every SEND to a node it has no link to
+ * (vsr.h: "SEND failures retry protocol work").
  *
  * The primary applies an entry only after it has issued a COMMIT at least
  * that high to every peer (the boundary rule of protocol.c's poll: "issue
@@ -20,9 +20,12 @@
  * committed field is capped at the batch's end; a failed SEND, and every
  * retry_ns the retransmission timer, rewinds the peer's `sent` to what it
  * acknowledged, so the next PREPARE carries the same first batch again and
- * the peer's commit_sent never reaches the commitment. The memory cluster
- * completes every SEND OK at once, which hides it. Expected to fail until
- * the core is fixed (XFAIL_TESTS). */
+ * the peer's commit_sent never reaches the commitment: request
+ * batch_entries + 1 commits and is never applied. The memory cluster
+ * completes every SEND OK at once, which hides it.
+ *
+ * Listed in XFAIL_TESTS in Makefile.am until the core is fixed; its open
+ * record under docs/design/open/ names this test in its Test: line. */
 
 enum { MEMBERS = 3, DEAD = 3, CLIENT = 330 };
 
@@ -36,8 +39,8 @@ static struct vsr_status status(struct mem_node *node)
 }
 
 /* Completes every outstanding SEND to the dead member with RETRY, as the
- * engine does retry_ns after it failed (decision 129): called when time
- * advances, never within a drive, where the core would send again at
+ * engine does retry_ns after it failed (decisions/step-loop): called when
+ * time advances, never within a drive, where the core would send again at
  * once. */
 static void fail_dead_sends(struct mem_node **nodes)
 {

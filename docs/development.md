@@ -72,6 +72,7 @@ make format-check
 make format                # apply the checked-in style
 make compile-commands      # clean rebuild through Bear
 make lint                  # format, ShellCheck, clang-tidy, Cppcheck
+make check-docs            # tools/docs check: the design tree's limits and links
 make analyze               # clean rebuild with Clang Static Analyzer
 make check-valgrind        # full leak and origin checks; no sanitizers
 make distcheck             # build/test/clean a source distribution
@@ -100,6 +101,8 @@ terminal report, `coverage/html/index.html` and `coverage/coverage.lcov`. LLVM
 tools must match the compiler's major. Coverage measures `src/` across every
 test program run by `make check`; test sources and system headers are excluded.
 
-CI runs Clang, GCC, sanitizers, lint, static analysis, Valgrind, fuzzing, coverage
-and `distcheck` on native runners. Generated Autotools files are ignored in Git
+CI runs two jobs on every pull request. `docs` runs `tools/docs check`. `build`
+runs one Clang build configured with `--enable-werror` and `make check`; it
+skips both for a pull request that changes only Markdown files or files under
+`docs/`. The other checks above run by hand. Generated Autotools files are ignored in Git
 but included in source distributions, which start directly with `./configure`.
