@@ -9,7 +9,8 @@ Formerly: io-design 61
   share at once (decisions/pool-shares), while other holders keep the slab
   out of the ring until they drop it.
 - The engine calls `ring_lost` only after translating every reaped
-  completion.
+  completion: at `vsr_io_deinit`, once the engine is closed with every
+  slot free, after it unregisters the ring.
 - Provision cannot fail for a ring sized at least `slabs`. The slabs go to
   the ring through the `PROVIDE` record that ends `vsr_io_prepare`'s batch
   (decisions/pure-engine-primitives), which completes only when it fails,

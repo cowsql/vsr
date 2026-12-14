@@ -3,14 +3,19 @@
 Governs: `src/io/loop.c`, `src/io/engine.c`, `src/io/engine.h`, `tests/unit/engine.c`, `tests/integration/engine.c`, `tests/regression/dead_backup_apply.c`
 Formerly: io-design 129
 
-- Each `vsr_step_many` update's capacity is the room left in the
-  forwarded ring, so every op a step emits is routed at once.
+- Each `vsr_step_many` update's capacity is at most the room left in the
+  forwarded ring (and at most the core's `operations`), so every op a step
+  emits is routed at once.
 - The events are offered in this order: the internal completions, the
   priority ring, the MESSAGEs, the other caller events and TIME, TIME
   until it was consumed once per poll.
-- A queue that reports `INPUT_BLOCKED` sits out the rest of the poll.
-- An event the core refuses with `EINVAL` is dropped and counted: a
-  caller lease is returned by RELEASE, an engine lease freed.
+- When the core reports `INPUT_BLOCKED` at a MESSAGE or at another caller
+  event, that queue sits out the rest of the poll. Blocked at an internal
+  completion or a priority event, the replica's steps end for the poll.
+- An event the core refuses (a negative status at that event) is dropped
+  and counted: a caller lease is returned by RELEASE, an engine lease
+  freed, a MESSAGE also counted in `frames_rejected`. A refused TIME ends
+  TIME for the poll.
 - The poll's time never goes back: `now` is clamped to the last.
 - A replica takes at most 256 steps per poll; past them the poll reports
   MORE.

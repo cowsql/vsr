@@ -4,7 +4,7 @@ Governs: `src/io/uring.c`, `src/sim/exec.c`, `tests/integration/executor_conform
 Formerly: io-design 45
 
 The executor's semantics are specified once, in the executor contract of
-`docs/io-implementation.md`, and checked by
+`docs/design/io/uring.md`, and checked by
 `tests/integration/executor_conformance`, which runs the same scenarios over
 the simulation and over io_uring. Neither executor's behaviour is learned by
 probing the kernel. The rules this record fixes:
@@ -13,7 +13,9 @@ probing the kernel. The rules this record fixes:
   `MORE`, and its `NOTIF` follows. A record refused at translation completes
   once, `MORE` clear (decisions/zero-copy-completion-count).
 - `FIXED_BUFFER` addresses are validated against the registered region; one
-  outside it is refused at translation.
+  outside it is refused at translation with `-EFAULT`. A zero-copy send is
+  the exception: the kernel checks its range, so its `-EFAULT` carries
+  `MORE` and the `NOTIF` follows.
 - Listeners are set up asynchronously through the executor, as records in a
   batch, never by a call that blocks on the ring in `vsr_io_init`. The same
   holds for every run-time registration: descriptors are installed by
