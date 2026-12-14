@@ -6,11 +6,15 @@ Status: done. It landed as task 390 (pull request #138) at `dfbe80e`.
 - New records: `open/sim-inet6-socket` and `open/build-gcc-werror`.
 - Merged `open/engine-completion-times-lag` into
   `open/link-completion-recorded-times`.
-- Left:
-  - `vsr_io_layout` accepts fewer `file_slots` than the snapshot module
-    can use (`src/io/engine.c`); no record yet;
-  - `tests/unit/store.c` still has "engine part 2" and "Phase 4" comments
-    outside its header.
+- Its two leftovers, and the unused code, went into task 394 (pull
+  request #139, `c9a50a6`). That change:
+  - removed `vsr_lease_id`, `VSR_IO_CLIENT_TOMBSTONE_HI`,
+    `clients_tombstones` and `VSR_IO_STORE_CLOSING`;
+  - added `open/engine-file-slots-undercounted` (`Kind: bug`): a store
+    that finds no slot when opening its log fences the replica;
+  - reworded the history comments in `tests/unit/store.c`.
+- Still left: "engine part 2" comments in `tests/unit/engine.c` and
+  `tests/unit/link.c`, and "Phase 3 helpers" in `tests/unit/link.c`.
 
 ## What it is for
 
