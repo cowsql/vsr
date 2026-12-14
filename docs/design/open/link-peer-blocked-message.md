@@ -11,9 +11,9 @@ regions.
 
 Meanwhile the link keeps receiving. Up to `VSR_IO_LINK_HELD` (8) further
 runs are held, one slab each, and a ninth closes the link with `-ENOBUFS`
-(decision 76). Both the bound and its cost of 96 bytes per link were
+(decisions/held-runs). Both the bound and its cost of 96 bytes per link were
 judgement calls. A stream link instead pauses its receive when blocked
-(decision 99).
+(decisions/paused-stream-receive).
 
 Still to choose: whether a peer link should pause like a stream link, and
 be woken by a region's release instead of being polled. The other option is

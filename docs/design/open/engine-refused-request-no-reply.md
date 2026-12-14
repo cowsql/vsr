@@ -8,10 +8,10 @@ The step loop drops an event that `vsr_step_many` refuses with `EINVAL`
 RELEASE op, and no REPLY is sent. Two kinds of REQUEST reach that path:
 
 - REQUESTs queued before a STOP: the stopping core refuses them, and the
-  client times out (decision 130).
+  client times out (decisions/replica-life-cycle).
 - REQUESTs the core's validation refuses, with `EINVAL` or `ELIMIT`. One
   example is a RECONFIGURE naming more members than `limits.members`
-  (decision 129).
+  (decisions/step-loop).
 
 The caller can tell such a request from one still in flight only by that
 RELEASE.

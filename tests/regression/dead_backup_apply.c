@@ -39,8 +39,8 @@ static struct vsr_status status(struct mem_node *node)
 }
 
 /* Completes every outstanding SEND to the dead member with RETRY, as the
- * engine does retry_ns after it failed (decision 129): called when time
- * advances, never within a drive, where the core would send again at
+ * engine does retry_ns after it failed (decisions/step-loop): called when
+ * time advances, never within a drive, where the core would send again at
  * once. */
 static void fail_dead_sends(struct mem_node **nodes)
 {

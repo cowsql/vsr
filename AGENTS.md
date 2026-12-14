@@ -76,10 +76,10 @@ design today, in these documents:
 - `docs/io-design.md` and `docs/io-implementation.md`: the I/O layer, the
   simulation and the client.
   - They mix current design with history.
-  - The decision log in `docs/io-design.md` section 10 only appends rows.
-    A later decision can amend or replace an earlier one, so read the later
-    rows before relying on a decision.
-  - Code cites these decisions as "decision N".
+  - The decision log in `docs/io-design.md` section 10 is now the records
+    in `docs/design/decisions/`. Each record's `Formerly:` line names the
+    old numbers it absorbs, and code cites the records as
+    `decisions/<slug>`.
 - The core's internals have no internal design document yet. Read the code
   with `DESIGN.md`, `docs/protocol.md` and `docs/vsr-api.md`.
 

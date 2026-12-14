@@ -3,12 +3,12 @@
 Kind: gap
 Affects: `src/io/store.c`, `src/io/snapshot.c`, `include/vsr-io.h`
 
-Decision 57 has NEW and JOIN refuse a directory that holds a `log` or any
-`clients-*` file, and has RECOVER unlink every `clients-*` file the
-recovered log does not name. The executor has no directory listing, so
-decision 92 defers both. NEW and JOIN refuse a directory only through its
-`log`: the store recovers an existing log under every start mode, and the
-core rejects the recovered row. Stray `clients-*` files are neither
+decisions/stray-store-files has NEW and JOIN refuse a directory that holds a
+`log` or any `clients-*` file, and has RECOVER unlink every `clients-*` file
+the recovered log does not name. The executor has no directory listing, so
+the same record defers both. NEW and JOIN refuse a directory only through
+its `log`: the store recovers an existing log under every start mode, and
+the core rejects the recovered row. Stray `clients-*` files are neither
 refused nor unlinked. A CAPTURE whose record never committed leaves one
 behind for good. The TODO at `FILE_PROBE` in `src/io/store.c` marks the
 place.
