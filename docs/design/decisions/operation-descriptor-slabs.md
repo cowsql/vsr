@@ -16,7 +16,9 @@ The slab is sized for the largest graph any operation can carry, so a copy
 of an internal graph within the limits cannot fail. To keep that bound
 finite, a STORE built by the core uses each change type at most once, and
 PUBLISH and RESTORE share one checkpoint slot; `copy_operation` refuses any
-other shape.
+other shape. A copy that fails anyway is an internal inconsistency:
+`vsr_protocol_emit` aborts the operation and fails the instance with
+`VSR_FAILURE_INVARIANT`.
 
 Why: the core performs no allocation, and an emitted operation's whole
 graph must stay immutable until its completion is accepted, even after the
