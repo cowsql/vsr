@@ -584,8 +584,9 @@ enum vsr_op_type {
  *        is execution progress, not durable application progress. Replay MUST
  *        execute the suffix after the installed checkpoint, even if cached
  *        client results already exist; ordinary dedup must not skip rebuilding.
- *        A result count differing from the batch is an inconsistent application
- *        result: consumed, and fenced with VSR_FAILURE_APPLICATION.
+ *        A result count differing from the batch, up to batch_entries, is an
+ *        inconsistent application result: consumed, and fenced with
+ *        VSR_FAILURE_APPLICATION. A count above batch_entries is ELIMIT.
  * READ_READY: capture/read an application snapshot at fence.applied, then
  *        complete with NULL. The core holds APPLY/INSTALL until capture ends;
  *        expensive read evaluation may continue on that snapshot afterwards.
@@ -832,9 +833,11 @@ int vsr_step(struct vsr *v, const struct vsr_event *event,
  * A valid completion is eventually admissible through the reserved capacity;
  * a full output array or exhausted work budget may still require drain calls.
  * Null v/update, inaccessible memory, and unsynchronized/reentrant calls are
- * programming errors. Other invalid call arguments return EINVAL with zero
- * output counts/flags and the current deadline. Invalid event: consumed points
- * at that event; process output, then correct/drop it before submitting the rest.
+ * programming errors. An uninitialized v, or an update that is misaligned or
+ * overlaps the arena, returns EINVAL without writing update. Other invalid
+ * call arguments return EINVAL with zero output counts/flags and the current
+ * deadline. Invalid event: consumed points at that event; process output, then
+ * correct/drop it before submitting the rest.
  */
 int vsr_step_many(struct vsr *v, const struct vsr_event *events, uint32_t count,
                   struct vsr_update *update);
