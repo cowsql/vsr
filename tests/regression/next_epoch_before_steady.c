@@ -5,7 +5,7 @@
 
 #include <stdint.h>
 
-/* Availability property from the protocol review (docs/protocol.md "Epoch
+/* Regression from the protocol availability review (docs/protocol.md "Epoch
  * handoff and witnesses": a replica establishes STEADY after collecting the
  * required EPOCH_STARTED promises "or learning a later committed epoch that
  * necessarily follows that handoff").

@@ -113,7 +113,7 @@ static void test_nop(void)
 }
 
 /* FILES_UPDATE is the kernel's own; PROVIDE is the executor's work and
- * never an SQE (decision 133). */
+ * never an SQE (decisions/pure-engine-primitives). */
 static void test_files_update(void)
 {
     struct io_uring_sqe sqe;
@@ -418,7 +418,8 @@ static void test_sockets(void)
           sqe.cmd_op == SOCKET_URING_OP_SETSOCKOPT && sqe.fd == 6 &&
           sqe.level == IPPROTO_TCP && sqe.optname == 1 &&
           sqe.optval == ptr(&value) && sqe.optlen == sizeof(value));
-    /* GETSOCKOPT serves SOL_SOCKET only (decision 65). */
+    /* GETSOCKOPT serves SOL_SOCKET only
+     * (decisions/executor-conformance-cases). */
     r.opcode = VSR_IO_SQE_GETSOCKOPT;
     CHECK(rejected(r) == -EOPNOTSUPP);
     r.op_flags = (uint32_t)SOL_SOCKET << 16 | SO_KEEPALIVE;
