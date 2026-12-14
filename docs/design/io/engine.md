@@ -663,6 +663,8 @@ finds nothing new.
 
 ## Known limits
 
+- The file-slot minimum is below what a replica can hold, and a log that
+  finds no slot fences its store (open/engine-file-slots-undercounted).
 - A failed submission loses its batch's records and slots
   (open/engine-submit-failure).
 - A failed slot clear leaves its file registered

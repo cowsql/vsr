@@ -78,9 +78,7 @@ enum vsr_io_store_state {
     VSR_IO_STORE_RECOVERING, /* STATX, superblocks, headers, scan, clients
                                 file, flushes, superblock. */
     VSR_IO_STORE_READY,
-    VSR_IO_STORE_FAILED, /* Fenced; completes everything with FAILED. */
-    VSR_IO_STORE_CLOSING /* Never entered: close returns EBUSY while
-                            I/O is in flight instead. */
+    VSR_IO_STORE_FAILED /* Fenced; completes everything with FAILED. */
 };
 
 enum vsr_io_segment_phase {
@@ -162,8 +160,6 @@ struct vsr_io_client {
     uint8_t inflight;        /* Admitted REQUEST, not yet indexed. */
     uint8_t reserved[7];
 };
-
-#define VSR_IO_CLIENT_TOMBSTONE_HI UINT64_MAX
 
 /* Ring <-> file mapping; a FIFO of extents in packing order. An extent
  * never crosses a segment boundary or a ring wrap, so its file and ring
@@ -412,7 +408,6 @@ struct vsr_io_store {
     uint32_t clients_capacity; /* Power of two >= 2 * max_clients. */
     struct vsr_io_client *clients;
     uint32_t clients_count; /* Live entries, in-flight included. */
-    uint32_t clients_tombstones;
     struct vsr_io_trim_event trims[VSR_IO_TRIM_HISTORY];
     uint32_t trims_head;
     uint32_t trims_count;

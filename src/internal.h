@@ -127,7 +127,6 @@ uint64_t vsr_operation_last_id(const struct vsr *v);
  * no further work is admitted or issued after a failure. */
 bool vsr_lease_retain(struct vsr *v, uint32_t lease);
 void vsr_lease_release(struct vsr *v, uint32_t lease);
-uint64_t vsr_lease_id(const struct vsr *v, uint32_t lease);
 
 /* First fatal failure wins. Polling/protocol admission stops; effects and leases
  * can still be drained. stop releases protocol-held references exactly once. */
