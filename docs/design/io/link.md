@@ -82,8 +82,9 @@ rule. The byte layouts of the frame header, HELLO and MESSAGE are in
    `VSR_IO_LINK_HELD` (8) runs, a stream link at most `held_per_link`
    (decisions/held-runs). Closing releases every receive reference at once.
 10. **Whole frames only.** A frame is handed on only when its header and
-    body are both present, its header passes the codec's checks, its length
-    is within `frame_limit` (`slab_bytes`) and its body CRC32C matches.
+    body are both present, its header passes the codec's checks, the whole
+    frame, header included, is within `frame_limit` (`slab_bytes`) and its
+    body CRC32C matches.
 11. **A closing entry waits for its records.** A CLOSING link becomes FREE
     only once its teardown records went out and every slot it owns has
     completed: the receive, the shutdown slot, the connect slot and every
@@ -93,8 +94,9 @@ rule. The byte layouts of the frame header, HELLO and MESSAGE are in
     `retries_due` the links with `retry` set, and `pending` and
     `established`, globally and per node, the links in those states.
 13. **Peer dials are paced.** A node is dialed, or announced with
-    `LINK_WANTED`, only while it is wanted, has no carrier, no pending peer
-    link and no wait in progress, and its backoff, if any, has passed.
+    `LINK_WANTED`, only while the engine is not closing and the node is not
+    its own, is wanted, has no carrier, no pending peer link and no wait in
+    progress, and its backoff, if any, has passed.
 
 ## How it works
 
@@ -167,13 +169,16 @@ Each listen address is a listener: a chain of `SOCKET` (`DIRECT` into its
 own engine slot), `BIND`, `LISTEN` and a multishot `ACCEPT`, set up at the
 first prepare (decisions/executor-contract-conformance). A terminated
 accept is re-armed after `-ECANCELED`, `-EMFILE`, `-ENFILE`,
-`-ECONNABORTED` or an end without `MORE`; any other failure is fatal for
-the engine (`stats.failure`). An accepted descriptor becomes an inbound
-PEER link with no node yet. When no link entry is free or the engine is
-closing, it is parked in `orphans` and closed by the next prepare.
+`-ECONNABORTED` or an end without `MORE`; any other failure, like no free
+engine file slot for the listening socket (`-ENFILE`), is fatal for the
+engine (`stats.failure`) and ends that listener. An accepted descriptor
+becomes an inbound PEER link with no node yet. When no link entry is free
+or the engine is closing, it is parked in `orphans` and closed by the next
+prepare.
 
 With `options.nodelay`, each taken-over socket gets one `TCP_NODELAY`
-record (decisions/tcp-nodelay).
+record whose result is ignored, except a socket dialed to an `AF_UNIX`
+address (decisions/tcp-nodelay).
 
 ### Dialing and LINK_WANTED
 
@@ -184,14 +189,17 @@ therefore clear while a carrier exists, and a lost carrier is redialed by
 the next SEND or authorization, at once, since establishment reset the
 schedule.
 
-A wanted node with no carrier, no pending peer link and no wait in
-progress is due at once when it has no backoff or its `next_dial_ns` has
-passed, and otherwise gets a DIAL deadline at `next_dial_ns`. The poll takes the due nodes
-(`dials_due`):
+A wanted node other than the engine's own, with no carrier, no pending
+peer link and no wait in progress, is due at once when it has no backoff
+or its `next_dial_ns` has passed, and otherwise gets a DIAL deadline at
+`next_dial_ns`. The poll takes the due nodes (`dials_due`) and checks the
+same conditions again:
 
 - A node with an address is dialed: a CONNECTING peer link whose `SOCKET`
   and then `CONNECT` go out from prepare. With no free link entry the dial
-  counts as failed with `-ENFILE`.
+  counts as failed with `-ENFILE` and backs the node off, but no link
+  closes and the queue is not reviewed, so the node's messages keep
+  waiting (open/link-dial-no-entry-queue).
 - A caller-dialed node gets a `LINK_WANTED` op carrying the attempt number
   (decisions/caller-owned-listeners). The op counts as an attempt at once,
   and its wait is a DIAL deadline at the backoff. If the forwarded ring is
@@ -199,7 +207,8 @@ passed, and otherwise gets a DIAL deadline at `next_dial_ns`. The poll takes the
 
 `attempts` counts consecutive dials that failed at any step before
 ESTABLISHED, and `LINK_WANTED` ops. The next attempt waits
-`connect_backoff_ns << min(attempts - 1, 4)` from the failure. An
+`connect_backoff_ns << min(attempts - 1, 4)` from the failure or the
+`LINK_WANTED` op. An
 established peer link resets `attempts`, `next_dial_ns` and `last_error`.
 The node's `last_error` is the last failure of a link identified as its,
 so an inbound link that failed before naming its node is nobody's.
@@ -222,19 +231,20 @@ MESSAGE or stream frame before the handshake is done close the link with
 does a frame header of another wire version. Messages queued during the
 handshake flow once the link is established and elected. The HELLO's nonce
 comes from the engine's generator (decisions/engine-entropy); nothing
-checks it yet (open/link-keyed-handshake).
+checks it (open/link-keyed-handshake).
 
 ### EXTERNAL handshake and adopt
 
 The preamble travels on the raw descriptor before the caller sees it:
 
-- The dialer sends the preamble through its send slab. Once that send's
-  result is in, the `HANDSHAKE` op names the raw descriptor, `OUTBOUND`,
-  the expected node and the address the link dialed.
+- The dialer sends the preamble through its send slab, a short send going
+  on with the rest. Once the send results cover all 8 bytes, the
+  `HANDSHAKE` op names the raw descriptor, `OUTBOUND`, the expected node
+  and the address the link dialed (none for an adopted descriptor).
 - The acceptor reads exactly the 8 bytes with a plain `RECV` on the raw
   descriptor, re-issued after a short read, and checks them (`-EPROTO` on
   a mismatch, `-EPIPE` at end of stream). The op names the descriptor with
-  `INBOUND` and no node.
+  `INBOUND`, no node and no address.
 
 If the forwarded ring is full, the op waits (`handshakes_due`) for the
 next poll. The engine touches the socket no further until the caller's
@@ -255,10 +265,10 @@ descriptor.
 authenticated the peer, the node must be known and not the engine's own,
 and the link is established when its takeover completes. With `HANDSHAKE`
 the configured mode runs on it, as an inbound link (no node) or, with
-`OUTBOUND`, as a dial to the given node. Adopt is `EINVAL` for an unknown
-flag, `OUTBOUND` without `HANDSHAKE`, a node where none belongs, an
-unknown or own node, or a closing engine, and `ELIMIT` without a free link
-entry.
+`OUTBOUND`, as a dial to the given node. Adopt is `EINVAL` for a negative
+descriptor, an unknown flag, `OUTBOUND` without `HANDSHAKE`, a node where
+none belongs, an unknown or own node, or a closing engine, and `ELIMIT`
+without a free link entry.
 
 ### Carrier election and idle links
 
@@ -290,17 +300,18 @@ a message not yet on the wire evicts the oldest such, RETRY through the
 same deferred ring, and takes the newcomer
 (decisions/send-queue-rules).
 
-The node's queue is reviewed after every election of a peer link, closure
-of a peer link and failed dial:
+The node's queue is reviewed after a peer link of the node is established
+or closes, a failed dial's link included:
 
 - A carrier change or loss retires the started prefix. Each retiring
   message names the old link and completes RETRY at the NOTIF that releases
   its bytes, or at once when that link has no live send. A demoted link
-  that had a frame half sent or a build pending closes with `-ECANCELED`.
+  still ESTABLISHED with a message half encoded, a build pending or a send
+  in flight (its vectors are still in use) closes with `-ECANCELED`.
 - A node with no carrier and no pending peer link retries its unstarted
-  messages at once: after a failed dial or a lost carrier. A caller-dialed
-  node's unstarted messages also retry when a `LINK_WANTED` wait ends
-  unanswered.
+  messages at once: after its dial's link fails or its carrier is lost. A
+  caller-dialed node's unstarted messages also retry when a `LINK_WANTED`
+  wait ends unanswered.
 - Then every message nobody reads any more completes: the carrier's with OK
   once its `end <= notified_offset`, a retiring one with RETRY as above.
   Completions may leave the queue out of order, and the carrier's encoder
@@ -350,9 +361,9 @@ At each prepare, for a link with nothing in flight and a free entry:
 4. The NOTIF, or a plain send's completion, frees the entry. The floor and
    `notified_offset` become the minimum over the live entries, falling back
    to `header_sent` and `sent_offset`, so NOTIFs may arrive in any order.
-   The node's queue then completes what nobody reads any more, or a stream
-   link tells its stream (`vsr_io_streams_sent`, also at a zero-copy
-   result).
+   At that release, and at a zero-copy send's result, the node's queue
+   completes what nobody reads any more, or an established stream link
+   tells its stream (`vsr_io_streams_sent`).
 
 ### Receive path
 
@@ -366,10 +377,11 @@ error.
 
 Each delivery is `(slab, offset, bytes)` through `vsr_io_pool_recv_begin`,
 and becomes the link's PARTIAL run when it has none. A delivery contiguous
-in the same slab with the partial run, or with the last held run, extends
-that run and drops its own reference; any other joins the HELD runs in
-arrival order. A link that would need one more run than it may hold closes
-with `-ENOBUFS` (decisions/held-runs).
+in the same slab with the link's last run, the last held run or the
+partial run while none is held, extends that run and drops its own
+reference; any other joins the HELD runs in arrival order. A link that
+would need one more run than it may hold closes with `-ENOBUFS`
+(decisions/held-runs).
 
 Carving works on the partial run:
 
@@ -377,8 +389,9 @@ Carving works on the partial run:
    byte; a mismatch closes the link with `-EPROTO`.
 2. With fewer bytes than a frame header (24), or than the frame the header
    announces, wait for more. A header `vsr_io_codec_get_frame` rejects
-   (magic, version, kind, alignment, a length past `frame_limit`, header
-   CRC) closes the link with `-EBADMSG`.
+   (magic, version, kind, alignment, a body that would take the frame past
+   `frame_limit`, header CRC, a nonzero reserved field) closes the link
+   with `-EBADMSG`.
 3. With the whole frame present, check the body CRC32C (`-EBADMSG` on a
    mismatch) and dispatch it: HELLO to the handshake, MESSAGE to delivery
    on an established peer link, the stream kinds to `vsr_io_streams_frame`
@@ -411,7 +424,9 @@ queues the event. A body shorter than its envelope, an unknown cluster, an
 unauthorized sender, or a body the decoder rejects is dropped and counted
 in `frames_rejected`, and the link stays up (decisions/message-refusals).
 An accepted HELLO, MESSAGE or stream frame updates the node's
-`last_received_ns`.
+`last_received_ns`, and so does a MESSAGE whose body the decoder rejects,
+since `vsr_io_engine_deliver` reports it consumed
+(open/link-rejected-message-received-time).
 
 ### Stream links
 
@@ -438,12 +453,15 @@ completions carry no clock (open/link-completion-recorded-times).
 ### Closing and shutdown
 
 `link_close` moves a link to CLOSING at once and updates what depends on
-its state: the counts, the election, the node's backoff (for a pending
-outbound peer link), the queue review, and a stream link's loss. It
-releases every receive reference and drops the build unless a send is in
-flight. A link with no descriptor and no record that could still produce
-one frees at once. Otherwise prepare emits the teardown on the shutdown
-slot, once the caller has returned an `EXTERNAL` descriptor:
+its state: the node's `last_error` (for a nonzero error), the counts, the
+election, the node's backoff (for a pending outbound peer link), the queue
+review, and a stream link's loss. It releases every receive reference and
+drops the build unless a send is in flight. A link with no descriptor and
+no record that could still produce one frees at once. Otherwise prepare
+emits the teardown on the shutdown slot, once the caller has returned an
+`EXTERNAL` descriptor, a paused receive's `CANCEL` has completed, and a
+`SOCKET`, `TCP_NODELAY` or takeover record on the connect slot has
+completed:
 
 - an installed link: `SHUTDOWN`, a `CANCEL` of the receive if armed, and a
   `CLOSE` of the slot;
@@ -491,9 +509,10 @@ every link is FREE and every slot is free.
 ## Failure handling
 
 - **Dial failures** (`SOCKET`, `CONNECT`, a refused handshake, the
-  handshake timeout, a failed takeover, no free link entry) close the link
-  and back the node off. The node's unstarted messages retry at once when
-  no other peer link is pending.
+  handshake timeout, a failed takeover) close the link and back the node
+  off. The node's unstarted messages retry at once when no other peer link
+  is pending. A dial with no free link entry only backs the node off
+  (open/link-dial-no-entry-queue).
 - **Protocol errors** close the link and count in `frames_rejected`: a
   preamble mismatch or a refused HELLO (`-EPROTO`), a bad frame header,
   body CRC or HELLO body (`-EBADMSG`), a frame of the wrong kind for the
@@ -502,8 +521,9 @@ every link is FREE and every slot is free.
 - **Resource shortages wait.** No free decode region, a full stream
   window, no reassembly slab: the bytes stay held and the poll retries. No
   send slab: the build waits for the pool. No slot or no room in the
-  record array: prepare stops and resumes next time. Too many held runs:
-  `-ENOBUFS`.
+  record array: prepare stops and resumes next time. Two shortages fail
+  instead: too many held runs closes the link with `-ENOBUFS`, and no free
+  engine file slot for a takeover closes it with `-ENFILE`.
 - **Send failures** close the link; its queued messages complete RETRY
   through the review, never before their bytes are released.
 - **Link loss** by reset, end of stream or a failed receive closes the
@@ -573,6 +593,10 @@ on both executors.
   (open/link-peer-blocked-message), and a paused stream link can still
   overflow its runs (open/link-paused-stream-runs).
 - A node's queue is scanned linearly (open/link-queue-scan-cost).
+- A dial that finds no free link entry leaves the node's unstarted
+  messages waiting (open/link-dial-no-entry-queue).
+- A MESSAGE body the decoder rejects still updates the node's
+  `last_received_ns` (open/link-rejected-message-received-time).
 - `vsr_io_node_clear` and shutdown complete messages a zero-copy send may
   still read (open/link-dropped-retiring-pin).
 - Times recorded during completions lag the clock
