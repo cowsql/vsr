@@ -1,6 +1,6 @@
 # Audit the design tree against the code
 
-Status: settled, chat 103. Its goals are in `goals.md` beside this file.
+Status: done. It ran as task 268, goals 269-276, all landed (the last at `ff7b1e7`). What they found outside their areas is in `drift-reconcile.md`.
 
 ## What it is for
 
