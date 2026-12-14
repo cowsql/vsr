@@ -14,9 +14,9 @@ Status: done. It landed as task 390 (pull request #138) at `dfbe80e`.
     that finds no slot when opening its log fences the replica;
   - reworded the history comments in `tests/unit/store.c`.
 - The last history comments, in `tests/unit/engine.c`, `link.c`,
-  `snapshot.c` and `stream.c`, are offer 6 (`land`). It also fixes a
-  false comment in `link.c`: no stream frame is sent after the good
-  HELLO. Nothing is left once it lands.
+  `snapshot.c` and `stream.c`, landed as task 397 (offer 6, `land`) at
+  `95eb06d`. It also fixed a false comment in `link.c`: no stream frame
+  is sent after the good HELLO. Nothing is left.
 
 ## What it is for
 
