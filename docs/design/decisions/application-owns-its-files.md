@@ -1,7 +1,7 @@
 # The application owns its own disk files
 
 Governs: `include/vsr-io.h`, `src/io/store.c`
-Formerly: io-design 11
+Formerly: 11
 
 The application keeps its state, snapshot images included, in files of its
 own, separate from the store, and does its file I/O through its own executor

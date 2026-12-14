@@ -1,7 +1,7 @@
 # The snapshot module owns the store's base_slot and the file slots it keeps open
 
 Governs: `src/io/snapshot.c`, `src/io/snapshot.h`, `src/io/store.c`, `src/io/store.h`
-Formerly: io-design 106, 117
+Formerly: 106, 117
 
 - The snapshot module alone sets `store.base_slot`, at every poll and
   after a base load. It names the open file of the registry entry whose id

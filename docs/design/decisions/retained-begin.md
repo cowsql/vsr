@@ -1,7 +1,7 @@
 # retained_begin is log_begin as of the applied RECLAIM revision
 
 Governs: `src/io/store.c`
-Formerly: io-design 81
+Formerly: 81
 
 `retained_begin`, the first op an unreclaimed revision can still name, is
 `log_begin` as of the RECLAIM revision itself, as far as that revision

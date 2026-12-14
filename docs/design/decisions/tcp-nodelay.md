@@ -1,7 +1,7 @@
 # TCP_NODELAY is one best-effort SETSOCKOPT on the link's connect slot
 
 Governs: `src/io/link.c`, `src/io/link.h`, `include/vsr-io.h`, `src/sim/net.c`
-Formerly: io-design 85
+Formerly: 85
 
 With `options.nodelay`, every socket the engine takes over
 (decisions/link-descriptor-takeover) gets one `SETSOCKOPT` record of

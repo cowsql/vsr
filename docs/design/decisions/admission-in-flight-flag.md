@@ -1,7 +1,7 @@
 # Admission counts in-flight incarnations by a flag in the client table
 
 Governs: `src/io/store.c`, `src/io/loop.c`, `tests/unit/engine.c`, `tests/unit/store.c`
-Formerly: io-design 44
+Formerly: 44
 
 `max_clients` admission (decisions/max-clients-admission) counts
 incarnations in flight by a flag in their client table entry. There is no

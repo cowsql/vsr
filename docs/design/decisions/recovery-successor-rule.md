@@ -1,7 +1,7 @@
 # Recovery follows the newest header that names the last replayed sequence
 
 Governs: `src/io/store.c`, `src/io/store.h`, `tests/unit/store.c`
-Formerly: io-design 48
+Formerly: 48
 
 After replaying a segment, recovery continues in the segment with the
 greatest number among those whose header names the last replayed

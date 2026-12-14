@@ -19,7 +19,7 @@ src_libvsr_a_SOURCES = \
   src/protocol.c src/protocol.h src/extension.c src/extension.h \
   src/transition.c src/transition.h src/checkpoint.c src/checkpoint.h \
   src/epochs.c src/epochs.h src/reads.c src/reads.h
-# The I/O layer, in the module order of docs/io-implementation.md: sans-IO
+# The I/O layer, in the module order of docs/design/io/overview.md: sans-IO
 # planners, the engine, and the io_uring executor under src/io; the simulated
 # world under src/sim; the client bookkeeping under src/client.
 src_libvsr_a_SOURCES += src/io/crc32c.c src/io/crc32c.h src/io/cursor.c \
@@ -29,8 +29,8 @@ src_libvsr_a_SOURCES += src/io/crc32c.c src/io/crc32c.h src/io/cursor.c \
   src/client/client.c \
   src/io/uring.c src/sim/world.c src/sim/net.c src/sim/disk.c \
   src/sim/exec.c
-# Private headers of the I/O layer: the interface specification every
-# module implements (docs/io-implementation.md); compiled by the header
+# Private headers of the I/O layer: the interface every module implements
+# (docs/design/io/overview.md); compiled by the header
 # check until their sources land. src/io/uapi/io_uring.h and
 # src/io/uapi/io_uring/zcrx.h are Linux 7.2.6's io_uring UAPI headers,
 # vendored with one include redirected (src/io/uapi/README.md).
@@ -374,7 +374,7 @@ EXTRA_DIST = \
   bootstrap vsr.pc.in .clang-format .clang-tidy .editorconfig .gitignore \
   .github/workflows/ci.yml \
   README.md DESIGN.md docs/protocol.md docs/vsr-api.md docs/development.md \
-  docs/io-design.md docs/io-implementation.md examples/README.md \
+  examples/README.md \
   src/io/uapi/README.md tests/README.md tests/regression/README.md \
   tests/benchmark/README.md \
   AGENTS.md CLAUDE.md tools/docs docs/design

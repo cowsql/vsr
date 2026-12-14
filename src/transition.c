@@ -1987,8 +1987,9 @@ int vsr_transition_event(struct vsr *v, const struct vsr_event *event,
         return VSR_OK;
     }
     /* Retention advertisements are epoch-scoped, never view-scoped. A member
-     * recovering or changing views still needs the promises that RESTORE and
-     * TRIM count; dropping them below keeps a wiped witness waiting forever. */
+     * recovering or changing views still needs the promises that TRIM and the
+     * publication of an advertised remote anchor count; dropping them below
+     * keeps a wiped witness waiting forever. */
     if (message->type == VSR_MSG_CHECKPOINT)
         return VSR_OK;
     if (message->type == VSR_MSG_GET_STATE ||

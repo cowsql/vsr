@@ -1,7 +1,7 @@
 # Multi-group is kept in the API's shape, not tuned
 
 Governs: `include/vsr-io.h`, `src/io/replica.c`, `src/io/link.c`, `src/io/store.c`
-Formerly: io-design 2
+Formerly: 2
 
 The same set of nodes may run several independent groups, each with its own
 log, and the API keeps that shape:

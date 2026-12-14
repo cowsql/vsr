@@ -1,7 +1,7 @@
 # Sans-IO application mode is the organizing principle
 
 Governs: `include/vsr-sim.h`, `include/vsr-io.h`, `src/sim/world.c`
-Formerly: io-design 7
+Formerly: 7
 
 The application core is a sans-IO state machine, as the VSR core is: it pulls
 ops from the engine, emits its own I/O as executor records, receives time as

@@ -1,7 +1,7 @@
 # A STORE completes when its record is packed and indexed; only SYNC waits for the disk
 
 Governs: `src/io/store.c`, `src/io/store.h`
-Formerly: io-design 15
+Formerly: 15
 
 A STORE completes as soon as its record is packed into the tail ring and
 indexed, before its write is issued. That is the contract's

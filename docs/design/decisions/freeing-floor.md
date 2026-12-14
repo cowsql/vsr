@@ -1,7 +1,7 @@
 # A segment slot frees below one floor over every reader, and is reused only once on media
 
 Governs: `src/io/store.c`, `src/io/store.h`, `tests/unit/store.c`
-Formerly: io-design 35, 78, 111, 112
+Formerly: 35, 78, 111, 112
 
 A sealed segment slot frees only when every record in it is below the
 freeing floor. The floor is the minimum of:

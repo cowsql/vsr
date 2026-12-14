@@ -7,7 +7,7 @@
 
 /*
  * Boundary-aware byte reader shared by the frame decoder and the store record
- * reader (docs/io-implementation.md, "Cursor"). A cursor reads a logical byte
+ * reader (docs/design/io/codec.md, "The cursor"). A cursor reads a logical byte
  * sequence made of one or more contiguous PIECES, so that a frame body or a
  * store record spread over two slabs decodes through the same code as one
  * that lies in a single slab. Today every frame and every record is delivered

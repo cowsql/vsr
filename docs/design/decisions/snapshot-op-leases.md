@@ -1,7 +1,7 @@
 # An OK CAPTURE or FETCH completion carries an engine lease over a deep copy of the checkpoint
 
 Governs: `src/io/snapshot.c`, `src/io/snapshot.h`, `src/io/codec.h`
-Formerly: io-design 105
+Formerly: 105
 
 - An `OK` SNAPSHOT_CAPTURE or SNAPSHOT_FETCH completion carries an engine
   lease. Its region holds a deep copy of the caller's checkpoint: the

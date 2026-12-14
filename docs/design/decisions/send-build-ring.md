@@ -1,7 +1,7 @@
 # A link's send slab is a ring, and one build per link collects what it sends
 
 Governs: `src/io/link.c`, `src/io/link.h`, `src/io/stream.c`
-Formerly: io-design 82
+Formerly: 82
 
 - A link's send slab is a ring addressed by unwrapped 64-bit counters, with
   a contiguous writer area that skips to the slab's start when the space

@@ -1,7 +1,7 @@
 # The engine kernel dispatches link deadlines, leaves slots to the link module, and counts timers armed in completions from the next poll
 
 Governs: `src/io/engine.c`, `src/io/engine.h`, `src/io/deadline.c`, `src/io/deadline.h`, `src/io/loop.c`, `src/io/link.c`, `tests/unit/deadline.c`, `tests/integration/streams.c`
-Formerly: io-design 74, 137
+Formerly: 74, 137
 
 - The poll's deadline drain dispatches LINK and DIAL entries to
   `vsr_io_links_deadline(kind, index, now)`, before `vsr_io_links_poll`.

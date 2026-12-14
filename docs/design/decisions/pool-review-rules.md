@@ -1,7 +1,7 @@
 # Starvation outlives the ring, a caller release is immediate, and a failed provide is fatal
 
 Governs: `src/io/pool.c`, `src/io/pool.h`, `src/io/engine.c`, `src/io/loop.c`
-Formerly: io-design 61
+Formerly: 61
 
 - Losing the ring keeps the starvation flag: a receive that ended
   `-ENOBUFS` is re-armed once a new ring holds a buffer.

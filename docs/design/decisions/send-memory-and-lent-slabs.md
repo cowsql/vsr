@@ -1,7 +1,7 @@
 # Caller bytes in lent pool slabs send from fixed buffers, other caller memory without registration, and pool slabs are lent to the caller
 
 Governs: `src/io/pool.c`, `src/io/pool.h`, `src/io/link.c`, `include/vsr-io.h`
-Formerly: io-design 29
+Formerly: 29
 
 The only memory the engine sends from fixed buffers is the pool, its one
 registered region. A send whose vectors all lie in the pool, caller bytes

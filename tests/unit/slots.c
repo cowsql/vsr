@@ -350,12 +350,12 @@ static void test_zero_copy_refused(void)
 }
 
 /* The executor contract orders a zero-copy send's result before its NOTIF
- * (docs/io-implementation.md, section 8; the kernel posts the notification
- * after the request's completion). That order, flags verbatim, frees the
- * slot on the NOTIF (test_zero_copy). The reverse order is outside the
- * contract: after the NOTIF one completion is expected, and a MORE
- * completion then is indistinguishable from a multishot record's, so the
- * slot stays live until freed. */
+ * (docs/design/io/uring.md, "The executor contract"; the kernel posts the
+ * notification after the request's completion). That order, flags verbatim,
+ * frees the slot on the NOTIF (test_zero_copy). The reverse order is outside
+ * the contract: after the NOTIF one completion is expected, and a MORE
+ * completion then is indistinguishable from a multishot record's, so the slot
+ * stays live until freed. */
 static void test_zero_copy_order(void)
 {
     struct vsr_io_slots table;

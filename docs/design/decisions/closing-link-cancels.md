@@ -1,7 +1,7 @@
 # A closing link cancels its in-flight CONNECT or preamble RECV before closing
 
 Governs: `src/io/link.c`
-Formerly: io-design 87
+Formerly: 87
 
 When a closing link has a `CONNECT` or the `EXTERNAL` preamble `RECV` in
 flight on its raw descriptor, a `CANCEL` of that record precedes the raw

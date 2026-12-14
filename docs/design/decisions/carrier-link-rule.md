@@ -1,7 +1,7 @@
 # The carrier is the oldest link dialed by the lower node identity
 
 Governs: `src/io/link.c`
-Formerly: io-design 41
+Formerly: 41
 
 Several established links to one node are legal. Among a node's
 established peer links, the carrier is the link dialed by the lower node

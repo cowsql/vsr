@@ -1,7 +1,7 @@
 # Detach is EBUSY while a replica has work outstanding, and close reports `closed` once every slot is free
 
 Governs: `src/io/engine.c`, `src/io/engine.h`, `src/io/replica.c`, `include/vsr-io.h`
-Formerly: io-design 49
+Formerly: 49
 
 `vsr_io_detach` returns `EBUSY` while a record of the replica is in
 flight: a store write, flush, superblock write, file operation, cold read

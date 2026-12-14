@@ -1,7 +1,7 @@
 # Executor addresses are raw socket addresses, Unix sockets included
 
 Governs: `src/io/link.c`, `include/vsr-io.h`
-Formerly: io-design 25
+Formerly: 25
 
 Node and listen addresses are raw socket addresses as the kernel takes
 them: `AF_INET`, `AF_INET6` or `AF_UNIX`, pathname or abstract, rather than

@@ -1,7 +1,7 @@
 # A stream link is dialed at once, owned by its stream and fed one frame at a time
 
 Governs: `src/io/link.c`, `src/io/link.h`, `src/io/stream.c`
-Formerly: io-design 84
+Formerly: 84
 
 - `vsr_io_links_open_stream` dials at once, whatever the node's backoff.
   It is `EINVAL` for an unknown node, a caller-dialed node (no address) or

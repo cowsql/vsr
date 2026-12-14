@@ -1,7 +1,7 @@
 # The application boundary has no vtables and no callbacks
 
 Governs: `include/vsr-io.h`, `src/io/loop.c`
-Formerly: io-design 3
+Formerly: 3
 
 The application talks to the engine in the core's own vocabulary of ops and
 events. `struct vsr_io_op` is a `struct vsr_op` plus its replica and a kind,

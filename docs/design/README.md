@@ -8,9 +8,6 @@ it.
   This tree links to it and does not repeat it.
 - [AGENTS.md](../../AGENTS.md) says how to work with these documents.
 
-The tree is being built. Most area docs are still stubs (see "Stubs"
-below), and `AGENTS.md` says which older documents hold their design today.
-
 ## Layout
 
 | Path | Holds |
@@ -63,13 +60,6 @@ A doc may cover no files when another doc of its area links to it. One
 example is a store's on-disk format, linked from the store's doc. Its
 `Covers:` line then quotes no path.
 
-### Stubs
-
-A stub has the fixed block and, in place of the sections, a paragraph that
-starts `Status: not yet migrated` and names the sections of older
-documents that hold the area's design today. Writing the design replaces
-the paragraph.
-
 ## Decisions
 
 There is one file per decision, `decisions/<slug>.md`:
@@ -95,8 +85,9 @@ Rejected: the alternatives, and why each lost.
   the record.
 - A change that replaces it deletes the record, moves what was rejected
   into the replacement, and rewrites every citation.
-- A record converted from the numbered log in `docs/io-design.md` has a
-  `Formerly:` line listing the old numbers it absorbs.
+- A record converted from the old numbered decision log has a
+  `Formerly:` line listing the numbers it absorbs, so that a reader of an
+  old commit or pull request can follow a number.
 
 ## Open problems
 
@@ -149,15 +140,10 @@ can read it whole:
 A document that would pass its limit splits. A list that would grow with
 the code becomes a directory of records.
 
-`oversize` lists the files still over their limit, one repository path per
-line and nothing else. An entry must be a tracked Markdown file that is
-still over its limit, so the list only shrinks. The checks skip the files
-it lists, except the size check.
-
 ## Field lines
 
 A field is one line that starts with its name: `Covers:`, `Contract:`,
-`Tests:`, `Governs:`, `Affects:`, `Kind:`, `Test:`, `Plan:` or `Status:`.
+`Tests:`, `Governs:`, `Affects:`, `Kind:`, `Test:` or `Plan:`.
 The paths on a `Covers:`, `Governs:`, `Affects:`, `Tests:` or `Test:` line
 are the backtick-quoted tokens on that one line; nothing else on it is a
 path. A path names one file, never a directory, so a new file is covered
@@ -183,12 +169,12 @@ commands:
   4. each `decisions/<slug>` or `open/<slug>` citation has its record;
   5. each test in `XFAIL_TESTS` has exactly one open record, and each
      record's `Test:` is in `XFAIL_TESTS`;
-  6. each Markdown file is within its limit or listed in `oversize`;
+  6. each Markdown file is within its limit;
   7. each area doc, decision and open record has its title and required
      lines, and each record's file name is a slug;
-  8. no file cites a decision by number, as the numbered log in
-     `docs/io-design.md` did; only `docs/io-design.md` and
-     `docs/io-implementation.md` still may.
+  8. no file cites a decision by number, as the old numbered decision log
+     did;
+  9. no area doc is a stub: none has a line starting
+     `Status: not yet migrated` in place of its design.
 
-The check skips `draft/`. One more check is written but off: one for stubs
-left.
+The check skips `draft/`.

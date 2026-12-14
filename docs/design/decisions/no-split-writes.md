@@ -1,7 +1,7 @@
 # The store never splits or resubmits a write; a short write is a write error
 
 Governs: `src/io/store.c`, `src/io/store.h`, `tests/unit/store.c`, `tests/integration/uring_faults.c`
-Formerly: io-design 70, 125
+Formerly: 70, 125
 
 Executor lengths are 32-bit and the kernel caps one write, so the store
 never splits or resubmits one. `vsr_io_store_check` requires:

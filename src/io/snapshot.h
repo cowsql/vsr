@@ -10,7 +10,7 @@
 
 /*
  * Joint snapshot operations: the library's half of CAPTURE, SNAPSHOT_SYNC,
- * FETCH and DROP (docs/io-implementation.md, "Snapshots"; docs/io-design.md
+ * FETCH and DROP (docs/design/io/snapshot.md;
  * decisions/joint-snapshot-ops). The engine intercepts these core ops; this
  * module does the clients-file work, forwards the op to the caller, and
  * completes to the core only when both halves are done. INSTALL is forwarded

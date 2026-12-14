@@ -10,7 +10,7 @@
 
 /*
  * Links: nodes, authorizations, connections, the handshake, send
- * coalescing and receive framing (docs/io-implementation.md, "Links"). A
+ * coalescing and receive framing (docs/design/io/link.md). A
  * sans-IO planner: it consumes executor completions and core SEND ops, and
  * emits executor records through prepare and MESSAGE events into replica
  * queues. It never calls the executor.

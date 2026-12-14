@@ -1,7 +1,7 @@
 # A frame fits one slab, and the decoder reads through a boundary-aware cursor
 
 Governs: `src/io/codec.c`, `src/io/cursor.h`, `src/io/cursor.c`, `src/io/replica.c`, `src/io/link.c`
-Formerly: io-design 24
+Formerly: 24
 
 A frame fits one pool slab. A link accepts a frame body of up to
 `slab_bytes` less the 24-byte frame header. A replica attaches only when

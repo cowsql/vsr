@@ -1,7 +1,7 @@
 # No public helper beyond the slab loan until a need appears
 
 Governs: `include/vsr-io.h`, `src/io/crc32c.h`, `src/io/pool.c`
-Formerly: io-design 14
+Formerly: 14
 
 The library offers the application no helper that the I/O contract does not
 need. The one public helper is the slab loan of the registered pool:

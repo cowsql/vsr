@@ -23,7 +23,7 @@
 #include <unistd.h>
 
 /*
- * The simulated world (docs/io-implementation.md, "Simulation"): the clock
+ * The simulated world (docs/design/sim.md): the clock
  * and its faults, advance ordering and its -1 return, reproducibility of a
  * fault-heavy scenario across two worlds with one seed, partitions, the
  * crash model at block granularity, directory operations, inspection, the

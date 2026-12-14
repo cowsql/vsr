@@ -1,7 +1,7 @@
 # Caller-owned listeners and dialers use a wire magic, PEEK, adopt and LINK_WANTED
 
 Governs: `src/io/link.c`, `include/vsr-io.h`
-Formerly: io-design 26
+Formerly: 26
 
 Two arrangements are covered without a second listener mechanism.
 

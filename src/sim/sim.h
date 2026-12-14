@@ -9,7 +9,7 @@
 #include <string.h>
 
 /*
- * Simulated world internals (docs/io-implementation.md, "Simulation").
+ * Simulated world internals (docs/design/sim.md).
  * Four source files share this header: world.c (creation, clock, generator,
  * event queue, scheduling, faults, trace, crash and restart), net.c
  * (sockets, listeners, connections, segments, partitions), disk.c (virtual

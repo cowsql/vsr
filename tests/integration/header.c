@@ -5,8 +5,7 @@
 #include "vsr.h"
 
 /* The I/O layer's public contracts and every private header of its modules
- * compile under the same strict flags; the headers are the interface
- * specification of docs/io-implementation.md. */
+ * compile under the same strict flags. */
 #include "vsr-client.h"
 #include "vsr-io.h"
 #include "vsr-sim.h"

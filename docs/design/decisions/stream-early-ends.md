@@ -1,7 +1,7 @@
 # How a stream ends early, with which status, and what the caller may still call
 
 Governs: `src/io/stream.c`, `src/io/stream.h`, `include/vsr-io.h`, `src/io/engine.c`, `src/io/engine.h`, `tests/integration/streams.c`, `tests/lib/io_world.c`, `tests/unit/engine.c`, `tests/unit/stream.c`
-Formerly: io-design 97, 101, 102
+Formerly: 97, 101, 102
 
 Ends the engine decides:
 

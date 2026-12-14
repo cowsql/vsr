@@ -1267,7 +1267,8 @@ static void test_single_replica(void)
 }
 
 /* -------------------------------------------------------------------------
- * Tests: the routing of one update (7.3), through the seam
+ * Tests: the routing of one update (docs/design/io/engine.md, "Op routing"),
+ * through the seam
  * ---------------------------------------------------------------------- */
 
 /* One loop iteration without core steps: the store and snapshot polls,
@@ -2992,7 +2993,7 @@ static void test_stale_completions(void)
  * the engine routes by id to the link module; two of a group of three
  * then commit over the links. (An inbound EXTERNAL link is a peer link:
  * without a HELLO its purpose is unknown, so a stream cannot be carried;
- * docs/io-implementation.md section 11.) */
+ * open/link-external-stream-purpose.) */
 static void test_external(void)
 {
     struct vsr_io_options options;

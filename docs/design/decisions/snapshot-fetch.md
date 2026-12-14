@@ -1,7 +1,7 @@
 # A fetched clients file is verified as it arrives, written in order and renamed only after an OK END
 
 Governs: `src/io/snapshot.c`, `src/io/snapshot.h`, `tests/integration/snapshots.c`, `tests/unit/engine.c`
-Formerly: io-design 109, 118, 122, 123
+Formerly: 109, 118, 122, 123
 
 Writing:
 

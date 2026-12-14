@@ -2687,7 +2687,8 @@ static struct vsr_id capture(struct engine *e)
 }
 
 /* The trailer's crc of a clients file image up to its trailer: the header
- * and the header's count of records, each without its own CRC (docs 5.4). */
+ * and the header's count of records, each without its own CRC
+ * (docs/design/io/store-format.md, "Clients file"). */
 static uint32_t clients_digest(const unsigned char *bytes, uint64_t size)
 {
     uint32_t count;

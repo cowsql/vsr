@@ -464,9 +464,9 @@ returns to the module whose tag it carries.
 - Relief releases at most one cache pin per step call, and only when the
   poll is idle.
 - A REQUEST the core refuses at admission (`VSR_EINVAL` or `VSR_ELIMIT`)
-  gets no REPLY; the host can only drop it and release its buffers. This is
-  listed in section 11 of `docs/io-implementation.md`.
+  gets no REPLY; the host can only drop it and release its buffers
+  (open/engine-refused-request-no-reply).
 - The event set has no planned primary handoff, so a primary that is about
   to stop leaves its group to wait out the view timeout. No logged request
-  retires a client incarnation. Both are listed in section 11 of
-  `docs/io-design.md`.
+  retires a client incarnation (open/core-primary-handoff-event,
+  open/core-retire-client-incarnation).
