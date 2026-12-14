@@ -1795,8 +1795,8 @@ static bool link_envelope(const struct vsr_io_cursor *body,
  * engine's replicas; either failure, like a body too short for its envelope,
  * drops the frame and counts it, since the stream itself is intact. A body the
  * decoder rejects is dropped and counted by vsr_io_engine_deliver, yet still
- * updates last_received_ns (open/link-rejected-body-received-time). False when
- * the replica has no free region: the bytes stay in place for a retry.
+ * updates last_received_ns (open/link-rejected-message-received-time). False
+ * when the replica has no free region: the bytes stay in place for a retry.
  */
 static bool link_message(struct vsr_io *io, struct vsr_io_link *link,
                          const struct vsr_io_cursor *body)

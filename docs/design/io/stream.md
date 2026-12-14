@@ -291,13 +291,13 @@ module's.
 Each stream's deadline is `handshake_timeout_ns` after its last progress.
 A `handshake_timeout_ns` of zero leaves it unarmed. Progress is the dial's
 `link_up`, a frame received, a frame queued, send progress (each `sent`),
-a read completion, or a caller call: open, write, close of an OPEN
-stream, a SERVE completion while SERVING, or a DATA completion while
-REQUESTED. A popped deadline ends the stream `RETRY` and closes its link
-`-ETIMEDOUT`. The requester's timer covers the dial. The source's covers
-the SERVE at the caller, the drain after CLOSE and the linger. A requester
-disarms its timer at the END frame, and a stream whose link is gone has
-none (decisions/stream-inactivity-timeout).
+a read completion before the source aborts, or a caller call: open, write,
+close of an OPEN stream, a SERVE completion while SERVING, or a DATA
+completion while REQUESTED. A popped deadline ends the stream `RETRY` and
+closes its link `-ETIMEDOUT`. The requester's timer covers the dial. The
+source's covers the SERVE at the caller, the drain after CLOSE and the
+linger. A requester disarms its timer at the END frame, and a stream whose
+link is gone has none (decisions/stream-inactivity-timeout).
 
 A DATA completion re-arms the requester's timer while it is REQUESTED.
 The poll after the completion pops deadlines before the link retries the
@@ -359,10 +359,12 @@ Every row follows invariant 8: a stream already ending keeps its status,
 so a source whose END frame reached the kernel before a loss keeps it. A
 read failure after the caller's CLOSE still ends the stream `FAILED`.
 Refused frames are a chunk or an END at the source, a second request, a
-request at the requester, a frame of another kind, a chunk at the wrong
-offset and a malformed body. They count in `frames_rejected`
-(decisions/stream-early-ends). A frame on a link bound to no live stream
-of its own also counts, and closes the link `-EPROTO`.
+request at the requester, a chunk at the wrong offset and a malformed
+body. They count in `frames_rejected` (decisions/stream-early-ends). A
+frame of another kind (a HELLO or a MESSAGE) on an established stream link
+is the link module's to refuse: it closes the link `-EPROTO` and counts
+it, and the stream ends as for a link loss. A frame on a link bound to no
+live stream of its own also counts, and closes the link `-EPROTO`.
 
 At the source, an early end stops chunking (`aborted`):
 
