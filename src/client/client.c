@@ -18,8 +18,9 @@
  *
  * Topology knowledge is (epoch, view, primary, membership). A newer epoch
  * always replaces it. Within one epoch a reply's (view, primary) replaces an
- * older view, and a hint (vsr_client_learn, the seed) only fills a primary
- * that no reply has reported yet in that epoch ("witnessed").
+ * older view's, or the same view's when it names a primary, and a hint
+ * (vsr_client_learn, the seed) only fills a primary that no reply has
+ * reported yet in that epoch ("witnessed").
  */
 
 struct client_lane {
@@ -29,7 +30,7 @@ struct client_lane {
     uint64_t deadline;       /* PENDING/WAITING only; else NO_DEADLINE. */
     uint64_t replica;        /* Last target; kept across requests. */
     uint64_t epoch;          /* Routing epoch of the last attempt. */
-    const void *body;        /* NULL when IDLE or DETACHED. */
+    const void *body;        /* NULL unless PENDING or WAITING. */
     uint32_t type;
     uint32_t state;
     uint32_t attempts;
