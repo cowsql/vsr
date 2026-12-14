@@ -424,8 +424,9 @@ queues the event. A body shorter than its envelope, an unknown cluster, an
 unauthorized sender, or a body the decoder rejects is dropped and counted
 in `frames_rejected`, and the link stays up (decisions/message-refusals).
 An accepted HELLO, MESSAGE or stream frame updates the node's
-`last_received_ns`, and so does a MESSAGE whose body the decoder rejects,
-since `vsr_io_engine_deliver` reports it consumed
+`last_received_ns`. So do a MESSAGE whose body the decoder rejects and a
+stream frame the stream module refuses, since `vsr_io_engine_deliver` and
+`vsr_io_streams_frame` report them consumed
 (open/link-rejected-message-received-time).
 
 ### Stream links
@@ -595,8 +596,9 @@ on both executors.
 - A node's queue is scanned linearly (open/link-queue-scan-cost).
 - A dial that finds no free link entry leaves the node's unstarted
   messages waiting (open/link-dial-no-entry-queue).
-- A MESSAGE body the decoder rejects still updates the node's
-  `last_received_ns` (open/link-rejected-message-received-time).
+- A MESSAGE body the decoder rejects, or a stream frame the stream module
+  refuses, still updates the node's `last_received_ns`
+  (open/link-rejected-message-received-time).
 - `vsr_io_node_clear` and shutdown complete messages a zero-copy send may
   still read (open/link-dropped-retiring-pin).
 - Times recorded during completions lag the clock

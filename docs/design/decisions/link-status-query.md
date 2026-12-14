@@ -13,7 +13,8 @@ included.
 The last received time moves on a HELLO, a delivered MESSAGE and a stream
 frame. A MESSAGE the link module drops leaves it alone
 (decisions/message-refusals), but one whose body the engine rejects still
-moves it (open/link-rejected-message-received-time).
+moves it, as does a refused stream frame
+(open/link-rejected-message-received-time).
 
 Why: role management and the answers to cluster status queries need link
 state. With the query, the application need not poll its peers through its
