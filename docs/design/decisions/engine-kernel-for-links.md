@@ -13,10 +13,11 @@ Formerly: 74, 137
   engine processes completions counts from the next poll's time: an
   accepted link's handshake timeout, a link's idle timer at establishment,
   a stream's inactivity at a frame or send, a redial's backoff, a snapshot
-  step's retry. `vsr_io_complete` marks the deadlines it arms, and
-  `vsr_io_poll` or `vsr_io_prepare`, whichever first brings the clock
-  forward, moves them by the time that passed (`vsr_io_deadlines_rebase`
-  through `vsr_io_engine_advance`).
+  step's retry. `vsr_io_complete` marks the deadlines it arms, and the
+  next `vsr_io_poll` or `vsr_io_prepare`, whichever comes first, moves
+  them by the time its clock is past `io->now` and clears the marks
+  (`vsr_io_deadlines_rebase` through `vsr_io_engine_advance`). A call
+  whose clock is not past `io->now` clears the marks without moving them.
 - The engine kernel has no install helper. A link takes its raw
   descriptor over with a `FILES_UPDATE` record from prepare
   (decisions/link-descriptor-takeover).
