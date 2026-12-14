@@ -7,20 +7,23 @@
 #include <stdint.h>
 #include <stdio.h>
 
-/* Reproduction of a busy loop found by tests/integration/engine over real
- * engines (docs/handover/engine-phase-2.md): a replica RECOVERING from a
- * lost store (LOAD RECOVERY answered NOT_FOUND) keeps reporting a deadline
- * at or before the TIME it has just consumed for as long as its hard-state
- * STORE is outstanding, so a host that wakes at the deadline polls it in a
- * loop. The I/O layer's store holds that STORE while it creates the log
- * (decision 71), and a RECOVER that finds no store creates one, so an
- * engine spins for the whole creation.
+/* Reproduction of an open busy loop found by tests/integration/engine over
+ * real engines: a replica RECOVERING from a lost store (LOAD RECOVERY
+ * answered NOT_FOUND) keeps reporting a deadline at or before the TIME it has
+ * just consumed for as long as its hard-state STORE is outstanding, so a host
+ * that wakes at the deadline polls it in a loop. The I/O layer's store holds
+ * that STORE while it creates the log (decision 71), and a RECOVER that finds
+ * no store creates one, so an engine spins for the whole creation.
  *
  * transition.c's recovery round sets its retry_at when the round begins
  * and recovery_poll returns early until the hard state is stored
  * (hard_safe), so nothing moves retry_at, and vsr_transition_deadline
- * reports it all the same. Expected to fail until the core is fixed
- * (XFAIL_TESTS). */
+ * reports it all the same. Leaving retry_at out of vsr_transition_deadline
+ * while the hard state is not stored was tried and makes this test pass; no
+ * such fix is in the core.
+ *
+ * Listed in XFAIL_TESTS in Makefile.am until the core is fixed; its open
+ * record under docs/design/open/ names this test in its Test: line. */
 
 int main(int argc, char **argv)
 {
