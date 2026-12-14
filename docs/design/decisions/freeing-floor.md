@@ -40,7 +40,8 @@ segment is on media.
   slot is free at once, and the write error that enters that mode frees
   the `FREEING` and `FLUSHING` slots.
 
-A STORE that needs a slot frees first, then grows the file, then holds:
+A STORE that needs a slot frees first, then in memory-only mode takes a
+slot of the table beyond the file, then grows the file, then holds:
 while a slot is `FREEING` or `FLUSHING`, or while a RECLAIM or base term
 waits for the media (asking for a flush when one would advance it). It
 fails `FAILED` only when nothing can free.

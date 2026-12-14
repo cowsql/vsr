@@ -9,11 +9,13 @@ Formerly: io-design 105
 - The lease is reserved when the module takes the op. When none is free,
   the op completes `RETRY` at once.
 - The caller's checkpoint is copied into the lease when the caller
-  completes, so the engine may release the caller's lease at once.
+  completes, so the engine may release the caller's lease at once. A
+  caller's `OK` with no checkpoint, a checkpoint of another id, or one
+  that does not fit counts as `FAILED`.
 - Every other outcome releases the reserved lease.
-- The engine's lease regions, sized by `vsr_io_codec_load_region` (which
-  also holds a recovered row's checkpoint), fit such a copy, whose size is
-  `vsr_io_snapshots_region_bytes`.
+- The engine sizes its lease regions to the largest of
+  `vsr_io_codec_message_region`, `vsr_io_codec_load_region` and
+  `vsr_io_snapshots_region_bytes`, the size of such a copy.
 
 Why: `vsr.h` requires a nonzero lease covering the whole graph of non-NULL
 event data. The core keeps the checkpoint by shallow copy until it drops it
