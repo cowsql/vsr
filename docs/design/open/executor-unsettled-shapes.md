@@ -16,6 +16,8 @@ complete with, and no conformance row checks them:
   take them. The ring refuses them at translation with `-EINVAL`. The
   simulation has no such check: it does not refuse `DIRECT` or
   `FIXED_BUFFER` on, for example, a NOP.
+- `TIMEOUT_UPDATE` with `addr2` NULL. The ring refuses it at translation
+  with `-EINVAL`; the simulation completes it `-EFAULT` (`src/sim/exec.c`).
 - A batch with `count > 0` and `sqes` NULL. `submit_and_wait` returns
   `-EINVAL` on the ring and `-EFAULT` in the simulation.
 

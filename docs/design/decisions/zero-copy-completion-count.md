@@ -9,8 +9,9 @@ On both executors, completions are counted by these rules:
   once the executor accepted it. The result completion carries `MORE` and
   always precedes the `NOTIF`.
 - A record rejected at translation completes exactly once, with the error
-  and `MORE` clear. Translation rejects `SKIP_SUCCESS` on a zero-copy or
-  multishot record, an unknown flag, and an unsupported opcode. A first
+  and `MORE` clear. Translation rejects, among other shapes, `SKIP_SUCCESS`
+  on a zero-copy or multishot record, an unknown flag, and an unsupported
+  opcode. A first
   completion without `MORE` therefore means no `NOTIF` follows, and the
   slot is freed.
 - A zero-copy send's `FIXED_BUFFER` range is not checked at translation.

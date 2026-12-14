@@ -54,7 +54,8 @@
  * registered after setup instead, and every enter and register call takes
  * the registered-ring path. Init then probes the opcode table
  * (IORING_REGISTER_PROBE) and the feature bits once and refuses an older
- * kernel with -ENOSYS (decisions/io-uring-baseline), also when setup itself
+ * kernel with -ENOSYS (decisions/io-uring-baseline; the checks reach Linux
+ * 6.15, open/uring-baseline-unchecked-features), also when setup itself
  * refused a flag the kernel does not know with -EINVAL (a plain ring's feature
  * bits tell that from bad options); nothing is probed after that. The
  * sparse file and buffer tables are registered by register_files() and
@@ -70,10 +71,12 @@
  * into the caller's buffers during the kernel's asynchronous teardown.
  *
  * Ring words: the head, tail, flags and array pointers below are computed
- * from the offsets setup returns. Words the kernel writes (SQ head, CQ
- * tail, SQ flags) are read with acquire loads and words this side writes
- * (SQ tail, CQ head, the buffer-ring tail) are published with release
- * stores, the pairing io_uring's shared-memory protocol requires; without
+ * from the offsets setup returns. The kernel's SQ head and CQ tail are read
+ * with acquire loads where they guard entries (a free SQ slot, a posted
+ * CQE); the SQ flags are a relaxed hint, read after a full fence where
+ * SQPOLL's NEED_WAKEUP must not be missed. Words this side writes (SQ tail,
+ * CQ head, the buffer-ring tail) are published with release stores, the
+ * pairing io_uring's shared-memory protocol requires; without
  * NO_SQARRAY there would be an index array, with it the SQE of ring index
  * i is sqes[i & mask].
  *
@@ -189,12 +192,14 @@ struct vsr_io_uring {
     int wake_fd;         /* eventfd written by wake(). */
     uint64_t wake_reads; /* Wake completions consumed. */
     uint32_t wake_armed; /* Multishot poll on wake_fd outstanding. */
-    uint32_t submitted;  /* Records submitted since init (stats). */
+    uint32_t submitted;  /* SQEs placed for records since init; unread. */
     struct vsr_io_uring_region *buffers; /* [options.buffer_regions] */
-    struct vsr_io_uring_group *groups;   /* Buffer rings by group id, up to
-                                            VSR_IO_URING_GROUPS. */
+    struct vsr_io_uring_group *groups;   /* Registered buffer rings, up to
+                                            VSR_IO_URING_GROUPS, found by
+                                            group id. */
     uint32_t groups_count;
-    int32_t failure; /* First fatal ring error; every call fails after. */
+    int32_t failure; /* First fatal ring error: submit_and_wait returns
+                        it from then on, reap no longer enters. */
     uint32_t files_registered;   /* Registered file table size; 0 none. */
     uint32_t buffers_registered; /* Registered buffer table size; 0 none. */
     struct vsr_io_uring_direct *directs; /* [directs_capacity] */
