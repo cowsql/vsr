@@ -4,9 +4,10 @@ Governs: `src/io/stream.c`, `src/io/engine.h`, `tests/integration/streams.c`, `t
 Formerly: 96
 
 The requester closes its link at the END frame. The source emits its END
-op once its END frame is notified (or its link is gone), and lingers on
-the link until the requester's close (EOF) reaches it, or until the
-inactivity timer closes it (decisions/stream-inactivity-timeout).
+op once its END frame is notified (or its link is gone), and none for a
+stream the caller never accepted. It then lingers on the link until the
+requester's close (EOF) reaches it, the inactivity timer closes it
+(decisions/stream-inactivity-timeout), or the engine shuts down.
 
 Why: The link module discards the frames it holds when a link reads EOF.
 A source that closed first would cut the tail of a transfer whose requester

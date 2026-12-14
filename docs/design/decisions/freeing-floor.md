@@ -13,9 +13,9 @@ freeing floor. The floor is the minimum of:
 - the client base plus one (decisions/base-files says what the base is);
 - the read floor of any capture still reading result bytes from the log.
 
-The slot must also be fully written, and no queued cold load may still
-read from it. Freeing kills the slot's ring extents, so the ring no longer
-answers for its file range.
+The slot must also be fully written, and no queued LOAD of the log may
+still read from it, a hot one included: freeing kills the slot's ring
+extents, so the ring no longer answers for its file range.
 
 The RECLAIM revision and the client base count as of the sequence on
 media: `flushed`, or `written` in DSYNC mode.
@@ -44,7 +44,9 @@ A STORE that needs a slot frees first, then in memory-only mode takes a
 slot of the table beyond the file, then grows the file, then holds:
 while a slot is `FREEING` or `FLUSHING`, or while a RECLAIM or base term
 waits for the media (asking for a flush when one would advance it). It
-fails `FAILED` only when nothing can free.
+fails `FAILED` only when nothing can free. The code fails it sooner, while
+a capture or a queued load keeps the slot that would free
+(open/store-slot-fail-transient-holds).
 
 The client table is one table holding, per client, the completed record,
 the retained entry and the in-flight state. It is recovered from

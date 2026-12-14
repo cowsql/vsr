@@ -6,16 +6,18 @@ Formerly: 34, 116
 The log file has three kinds of element.
 
 - Two superblocks, A and B, written alternately, the valid one with the
-  greater revision winning. Each holds the store's identity (zero until
-  the IDENTITY change of transaction 1), its geometry, the start segment
-  to scan from, the run and the durable floor (decisions/durable-floor).
+  greater revision winning. Each holds its revision, the store's
+  generation and identity (zero until the IDENTITY change of transaction
+  1), its geometry, the start segment to scan from, the run and the
+  durable floor (decisions/durable-floor).
   They are written at creation and at recovery, then only once the
   IDENTITY change is packed, when a slot frees, when slots grow, or to
   persist a newer durable floor; never per transaction.
 - A header at the start of every segment, holding the store's full
   logical state as of the segment's first record: identity, log bounds,
   hard state with both memberships, the anchor checkpoint with its
-  manifest, the client base and the last sequence before the segment, with
+  manifest, the client base and the last sequence before the segment. It
+  also holds the generation, the segment's number, the durable floor and
   the run it was written in. Hard-state changes travel inside records.
 - Records, one per transaction, each carrying its sequence, the store's
   generation, the run, the durable sequence acknowledged when it was

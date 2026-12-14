@@ -21,12 +21,25 @@ Ends the engine decides:
 - A frame the stream's state refuses closes the link `-EPROTO`, counts in
   `frames_rejected`, and ends the refusing side `FAILED`. Refused frames
   are a chunk or an end at the source, a second request, a request at the
-  requester, a chunk at the wrong offset, and a malformed body.
+  requester, a chunk at the wrong offset, and a malformed body. A frame of
+  another kind (a HELLO or a MESSAGE) on an established stream link is the
+  link module's to refuse: it closes the link `-EPROTO` and counts it, and
+  the stream ends as for a link loss.
+- An END frame whose byte count differs from the bytes the requester took
+  ends the requester `FAILED`, with no protocol error.
+- A request frame beyond the link's frame limit closes the link
+  `-EMSGSIZE` and ends the requester `FAILED`
+  (open/stream-request-frame-limit).
 - A refused SERVE (any status but `OK`) sends END(`RETRY`). No END op
-  follows a stream the caller never accepted.
+  follows a stream the caller never accepted. A library request the
+  snapshot module refuses sends END with the module's status.
 - The inactivity timer (decisions/stream-inactivity-timeout) is re-armed
-  at every frame, send progress, completion and caller call. A requester
-  that waits for its caller's DATA completions after END is untimed.
+  at the dial's `link_up`, a frame received or queued, send progress (each
+  `sent`), a read completion before the source aborts, and a caller call:
+  open, write, close of an OPEN stream, a SERVE completion while SERVING,
+  or a DATA completion while REQUESTED. A `handshake_timeout_ns` of zero
+  disarms it. A requester that waits for its caller's DATA completions
+  after END is untimed.
 
 What the caller may call:
 

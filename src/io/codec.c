@@ -2355,7 +2355,7 @@ int vsr_io_codec_get_identity(struct vsr_io_cursor *cursor,
  * Superblocks and segment headers
  * ---------------------------------------------------------------------- */
 
-/* True when every byte of [begin, end) is zero. */
+/* True when each of the size bytes at bytes is zero. */
 static bool all_zero(const unsigned char *bytes, size_t size)
 {
     for (size_t i = 0; i < size; ++i) {

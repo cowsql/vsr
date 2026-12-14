@@ -12,8 +12,10 @@ persists NORMAL in the new view and acknowledges the primary.
 Why: missing messages do not invalidate an intact voting history. The
 replica's own log and hard state are still authoritative through its
 committed prefix; only its tail is behind. Persisting a view-change fence
-keeps that eligibility across a later durable restart, which then restores
-VIEW_CHANGE rather than demanding a quorum recovery. Only loss of state
+keeps that eligibility across a later restart in durable mode, which then
+restores VIEW_CHANGE rather than demanding a quorum recovery (a restart
+under replicated durability recovers whatever its record says). Only loss
+of state
 requires a quorum of other NORMAL replicas (the comment on
 `begin_discovery`; docs/protocol.md "Restart and persistence"; the test
 `intact_gap_keeps_vote` in `tests/integration/transitions.c`).

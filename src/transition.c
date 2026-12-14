@@ -780,8 +780,9 @@ static int receive_fetch(struct vsr *v, const struct vsr_message *message)
      * names a revision this incarnation already published; that revision's
      * metadata and contents are fixed, so serving it endorses nothing new.
      * Liveness is unaffected: discovery targets a NORMAL primary (catch-up),
-     * the NEW_EPOCH sender or a full member of the old group (handoff), or
-     * the seed primary (warm-up), and the requester retries on its timer. */
+     * the NEW_EPOCH sender and then the full members of either group
+     * (handoff), or the primary and then the current group's full members
+     * (warm-up), and the requester retries on its timer. */
     if (discovery && v->status.state == VSR_STATE_RECOVERING)
         return VSR_OK;
     uint32_t offer =
