@@ -26,9 +26,10 @@
 
 /*
  * The engine world of tests/lib/io_world.h. Memory: every engine, payload
- * pool, replica and tail lives in static banks, two per node, so an
- * abandoned engine's memory (a crash) is never reused by its successor
- * while a ring may still be tearing down, and never freed at all.
+ * pool, replica and tail lives in banks, two per node, mapped on first use
+ * and kept for the process, so an abandoned engine's memory (a crash) is
+ * never reused by its successor while a ring may still be tearing down,
+ * and never freed at all.
  */
 
 #define ENGINE_BYTES (2u << 20)

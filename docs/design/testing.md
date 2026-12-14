@@ -59,7 +59,10 @@ Other documents hold the rest:
    outside that model checks safety alone.
 7. **Harnesses stay out of the library.** Nothing in `tests/lib/` is part
    of `src/libvsr.a`; tests and examples compile the harness sources they
-   use. Tests link the library and include no `.c` file of `src/`.
+   use. A test that calls the library links it (`unit/random`,
+   `unit/memory` and `unit/memory_watch` link only their harness). No test
+   includes a `.c` file of `src/`; unit tests of private modules include
+   their `src/` headers.
 8. **An open bug has one failing test.** A test in `XFAIL_TESTS` reproduces
    an open bug and has exactly one open record (`docs/design/README.md`
    "Open problems"). Once the bug is fixed, the test passes, Automake
@@ -74,8 +77,9 @@ Other documents hold the rest:
 integration, regression and seeded fuzzy layers) and the six examples. It
 also builds `tests/integration/libheader.a`. `make check-unit`,
 `check-integration`, `check-regression` and `check-fuzzy` run one layer.
-CI runs `make check` in one Clang build with `--enable-werror`, and
-`tools/docs check` ([development.md](../development.md)).
+CI runs `tools/docs check` on every pull request and, unless the pull
+request changes only Markdown or `docs/`, `make check` in one Clang build
+with `--enable-werror` ([development.md](../development.md)).
 
 | Layer | Programs | Harness | Oracles |
 | --- | --- | --- | --- |
@@ -126,7 +130,7 @@ can be made.
 driven through `vsr-io.h`'s loop as a caller would, on the nodes of one
 seeded simulated world or on one real ring per node (`uring_faults`). The
 test scripts the scenario; the world's seed sets latencies and faults, and
-`IOW_SEED` picks another. No seeded scheduler explores engine-level
+each of these tests reads `IOW_SEED` to pick another. No seeded scheduler explores engine-level
 schedules (open/test-io-cluster-scheduler).
 
 **Regression tests** each reproduce one bug found by review, a campaign or
@@ -137,10 +141,12 @@ conventions are in [tests/regression/README.md](../../tests/regression/README.md
 nondeterministic decision as one bounded choice from a source:
 `tests/fuzzy/cluster` draws them from `tests/lib/random` (stream 54),
 `tests/fuzzy/cluster_fuzz` from a libFuzzer byte stream. A run picks three
-to five members, `f`, an optional witness, the durability policy and the
-limits (operations, log and client cache sizes, `work_per_step`, output
-capacity), then takes `STEPS` random actions, checking safety after each,
-and ends with the liveness check (S6). The profile flags of
+to five members (`f` is two with five, else one), whether the last is a
+witness, the durability policy and the limits (one to sixteen operations,
+a log cache and batch of one to eight entries, and per node a client cache
+of one to four, `work_per_step` 1..16 and output capacity 1..4), then takes
+`STEPS` random actions, checking safety after each, and ends with the
+liveness check (S6). Every command it submits is 32 bytes in two spans. The profile flags of
 `tests/README.md` add warm starts, minimum budgets, partitions, harsh
 crashes, I/O faults, membership changes and reads. `make check` runs
 `cluster` (32 seeds, profile 0) and `cluster_extended` (16 seeds, profile
@@ -183,7 +189,9 @@ example "oracle H4".
 H1 to H9 run inside every call that steps a core or executes or completes
 an effect; H10 runs after every round of `mem_cluster_run`, after every
 scheduler action, and wherever a test calls `mem_cluster_check`. A failure
-prints the node, the operation and the values it saw, and aborts.
+aborts. Most print the node, the operation and the values seen; H1, H10,
+most of H6 and H9's apply order are plain `CHECK`s, which print only file,
+line and condition.
 
 - **H1 Pins.** Every graph the core still borrows is unchanged before and
   after every step: each outstanding effect's operation graph and each
@@ -205,8 +213,9 @@ prints the node, the operation and the values it saw, and aborts.
   revision before it: appends contiguous, truncation above the commitment,
   hard state never going back in commitment, view or epoch, a checkpoint
   at or below the commitment, a client's result never changing. A full
-  member publishes or restores only a checkpoint whose snapshot it holds,
-  durably under the durable policy.
+  member publishes, restores or sends a CHECKPOINT only for a snapshot it
+  holds, durably under the durable policy, and recovers only one it holds
+  durably.
 - **H6 Prerequisites.** Each operation's dependencies are in the store at
   issue (the durable frontier under the durable policy, else the readable
   one): APPLY's entries committed and equal to the stored ones; a SEND's
@@ -262,15 +271,17 @@ prints the node, the operation and the values it saw, and aborts.
 - **W1 Apply order.** Each replica's APPLY batch continues at its applied
   op plus one.
 - **W2 One history.** Every COMMAND folds into the application's 64-bit
-  digest. For each cluster the digest after an op is the same on every
-  replica that reaches it, at APPLY and at INSTALL; CAPTURE finds the
-  application at the checkpoint's op.
-- **W3 Exactly once.** An EXECUTED reply carries the digest at its op, and
+  digest. For each cluster the digest after an op below 8192 is the same
+  on every replica that reaches it, at APPLY and at INSTALL; CAPTURE finds
+  the application at the checkpoint's op.
+- **W3 Exactly once.** An EXECUTED reply with an 8-byte result carries the
+  digest at its op (an empty one, a control entry's, is not compared), and
   every reply to one (cluster, client, number) carries the same op and
   result.
-- **W4 Stream bytes.** Every DATA op continues its stream's offset and
-  every byte equals the seeded pattern; an application's FETCH completes
-  OK only with its whole image.
+- **W4 Stream bytes.** A DATA op that breaks its stream's offset or the
+  seeded pattern marks the requester's stream (`mismatch`), which the test
+  checks; WRITTEN ops arrive in write order; an application's FETCH
+  completes OK only with its whole image, else RETRY.
 - **W5 Purity.** No executor call is made inside an armed engine call
   (`tests/lib/pure_executor`, decisions/pure-engine-primitives); the
   first one aborts with its name.
@@ -333,10 +344,12 @@ randomness enters the core.
   transaction. A transaction is checked against the revision it extends
   (H5) and becomes readable only as part of a contiguous prefix, so
   out-of-order submissions wait for the ones before them. A sync makes a
-  readable prefix durable; a crash discards every revision after the last
-  sync; a reclaim frees old revisions. Loads copy into the caller's graph,
-  so what they return outlives reclaim and crash. Checkpoints register the
-  client table of their snapshot.
+  readable prefix durable (RETRY beyond it); a crash discards every
+  revision and pending transaction after the last sync; a reclaim frees
+  revisions below its bound but the readable and durable ones. Loads honour
+  the read's count and byte bounds (FAILED when nothing fits) and copy into
+  the caller's graph, so what they return outlives reclaim and crash.
+  Checkpoints register the client table of their snapshot.
 
 **`memory_cluster`** is the deterministic in-memory host. Each node is a
 core in a heap arena, with a `mem_store`, an application, its outstanding
@@ -344,65 +357,83 @@ effects and its accepted leases. The test selects every action
 explicitly: an event to a node (its input cloned and leased), an effect to
 execute and, separately, to complete, so a write can finish before its
 completion is reported; a message to deliver, drop or duplicate, by index.
-`mem_node_notify` injects a completion without executing its effect.
-`mem_cluster_run` serves every node fairly in FIFO order until idle or out
-of budget, and never advances time. A crash discards the arena, the
+`mem_node_notify` injects a completion without executing its effect. An
+effect executed with a status other than OK fails without being
+performed; a STORE completes only once readable, and a SYNC or CAPTURE
+waits for its revision to be. A message to a dead node stays queued. Each
+round of `mem_cluster_run` gives every live node a drain step if runnable
+and one effect executed and completed OK, tried from a rotating start,
+then delivers the oldest message whose node takes it and runs
+`mem_cluster_check`; it stops when a round makes no progress or the action
+budget is spent, and never advances time. A crash discards the arena, the
 effects, the leases, the non-durable revisions and snapshots and resets
 the application; a restart brings up a new incarnation with RECOVER.
 Snapshots are images captured from the application, kept per cluster and
 held per node until DROP or crash. The application is pluggable through
 `struct mem_application`; the default folds each command into a rolling
 checksum and returns it as the result code with no result bytes.
-`mem_options` gives the default options: 1024-byte commands and results,
-64-byte manifests. The oracles are H1 to H10.
+`mem_options` gives the default options: the durable policy, 1024-byte
+commands and results, 64-byte manifests; a node's output capacity starts
+at 16. The oracles are H1 to H10.
 
 **`pure_executor`** wraps any executor, counts every call, and while armed
 counts each call as a violation, remembers its name and, if asked, aborts.
 Arming nests. The engine's harnesses arm it around the four primitives
 (`vsr_io_complete`, `vsr_io_poll`, `vsr_io_submit`, `vsr_io_prepare`) and
-the node calls, never around setup, teardown, `vsr_io_wake` or the loop
+`io_world` also around `vsr_io_node_set`, `vsr_io_authorize` and
+`vsr_io_close`, never around setup, teardown, `vsr_io_wake` or the loop
 (decisions/pure-engine-primitives).
 
 **`faulty_executor`** wraps any executor and, from one generator seeded at
 init and drawn in a fixed order, injects what the executor contract
-permits: `-EIO` on file and registration completions, short counts (file
-results in whole units of the request's alignment, plain stream records
-shortened at submission), completions held for a few reaps, and CANCELs of
-receives. It never alters bytes, `user_data` or flags, never reorders what
-a caller relies on (one `user_data`, one provided buffer, a LINK chain),
-and never faults a LINK chain. It reserves one `user_data`. Its header
-states what a caller may assume of each fault. Which records it does not
-shorten is open/test-faulty-executor-coverage.
+permits: `-EIO` on READ, WRITE, READV, WRITEV, FSYNC and FILES_UPDATE
+completions, short counts (READ and WRITE results in whole units of the
+request's alignment, plain SENDs and RECVs shortened at submission),
+completions held for a few reaps, and CANCELs of receives. It never alters
+bytes, `user_data` or flags, never reorders what a caller relies on (one
+`user_data`, one provided buffer, a LINK chain), and never faults or
+delays a LINK chain. It reserves one `user_data`. Its tables are fixed: a
+batch over 256 records gets no submission faults, at most 1024
+completions are held, and a completion whose record has left its map of
+the last 4096 is only delayed. Its header states what a caller may assume
+of each fault. Which records it does not shorten is
+open/test-faulty-executor-coverage.
 
 **`io_world`** is a world of up to five nodes, each one engine over its own
-executor, with up to two replicas per node, all memory in static banks.
+executor, with up to two replicas per node. Engine, payload, replica and
+tail memory sit in anonymous mappings, two banks per node, never unmapped;
+streams and fault wrappers in static arrays. It tracks up to eight
+clusters, 1024 reply records and eight streams per node and role.
 
 - *Backends.* `IOW_SIM` puts every node on one simulated world
   ([sim.md](sim.md)), with virtual time and the world's network, disk and
-  clock faults. `IOW_URING` gives each node its own ring in this thread,
-  abstract `AF_UNIX` addresses, stores in a temporary directory under the
-  build tree, and real time.
+  clock faults, and 512-byte blocks. `IOW_URING` gives each node its own
+  ring in this thread, abstract `AF_UNIX` addresses, stores with 4096-byte
+  blocks and O_DIRECT in a temporary directory `iow.<pid>.XXXXXX` of the
+  working directory, which `iow_close` removes, and real time.
 - *Executor stack*, from the engine down: `pure_executor`, armed around
-  every primitive and node call (W5); a hook that applies the test's
+  the engine calls above (W5); a hook that applies the test's
   targeted rules (fail a matched record, make it fail in the kernel so its
   LINK chain is cancelled, or hold its completions and release them in
   order or newest first) and can fail a submission; optionally
   `faulty_executor`; the simulation's handle or the ring.
 - *Application.* Each replica's caller is a digest application that answers
   every forwarded op, keeps each lease until its RELEASE, and is checked
-  by W1 to W4. CAPTURE puts the digest in the manifest; FETCH may first
-  pull the source's image over a caller stream.
+  by W1 to W4. Its commands and results are 8 bytes; READ_READY completes
+  at once. CAPTURE puts the digest in the manifest; FETCH may first pull
+  the source's image over a caller stream.
 - *Crash and restart.* A crash closes the node's executor and abandons its
   engine without another call, as a process crash would; a restart builds
   a new executor and engine in the node's other memory bank, so a ring
   still tearing down never shares memory with its successor, and reapplies
-  the world's addresses and authorizations. The test re-attaches with
-  RECOVER.
+  the world's addresses and authorizations (on rings, once the crashed
+  listener's address is free). The test re-attaches with RECOVER.
 - *Streams.* A request starting with `IOW_STREAM_MAGIC` names a pattern the
   source writes (seed, length, piece size, BUFFERS or FILE writes, an early
   CLOSE status or a refused SERVE); the requester checks every byte (W4).
 - *Helpers* open groups, commit requests, reconfigure, and run the loop
-  until a predicate holds. `IOW_TRACE=1` prints the simulation's trace and
+  until a predicate holds or a span of world time passes (20 s for the
+  group helpers, which then dump the nodes and abort). `IOW_TRACE=1` prints the simulation's trace and
   every iteration; on a failure `iow_dump_node` prints an engine's state.
 
 ### Validation obligations
@@ -457,7 +488,7 @@ run on every action of every scheduler run and of every test over
 | Storage prerequisites and buffer immutability | Covered | H5 and H6 at issuance, H1 on every action |
 | Measurement of allocation, throughput, and latency | Partially | `make benchmark` reports arena bytes, step counts, core nanoseconds per request, and p50/p99 step latency; CI does not run it (open/test-core-measurement) |
 | Measurement of copying and cache behavior | Not covered | open/test-core-measurement |
-| Large commands with small manifests | Covered | The scheduler's default sizes: 1024-byte commands and results, 64-byte manifests |
+| Large commands with small manifests | Partially | The scheduler's default limits (1024-byte commands and results, 64-byte manifests), but every command it submits is 32 bytes |
 | Small commands with large manifests | Not covered | open/test-size-configuration-campaigns |
 
 ### Campaigns
@@ -493,8 +524,8 @@ record (`docs/design/README.md` "Open problems").
   on `vsr-sim.h`'s world. The world supplies the virtual clock, the
   network, disk and clock faults and the crash model; its own ownership
   checks (the bytes a record reads, and provided buffers, checksummed
-  until they come back) abort the test. `pure_executor` and `faulty_executor` wrap its executor handle like
-  any other.
+  until they come back) abort the test. `pure_executor` and
+  `faulty_executor` wrap its executor handle like any other.
 - **I/O layer** (`docs/design/io/`). The engine's purity rule, which W5
   enforces, and its loop are in [io/engine.md](io/engine.md); the executor
   contract the conformance suite checks and the fault wrapper keeps is in
@@ -507,9 +538,10 @@ record (`docs/design/README.md` "Open problems").
   `include/vsr.h`; the ownership, lease and STOPPED rules H1 and H2 check
   are in [core/overview.md](core/overview.md), the read fences of H4 and S4
   in [core/reads.md](core/reads.md), the validation F2 fuzzes in
-  [core/validate.md](core/validate.md). `tests/lib/io_world.c` alone reads
-  a core's operation slots through `src/internal.h`, to print them when a
-  test fails.
+  [core/validate.md](core/validate.md). Of the harnesses, only
+  `tests/lib/io_world.c` reads private state: through `src/internal.h` and
+  `src/io/engine.h` it prints a core's operation slots and an engine's
+  links, replicas and snapshots when a test fails.
 - **Client** ([client.md](client.md)). `tests/unit/client.c` tests the
   client bookkeeping alone; no harness here drives it.
 - **Examples.** The examples link the in-memory host and plug
@@ -527,7 +559,8 @@ record (`docs/design/README.md` "Open problems").
   latter.
 - A seeded scheduler run prints its configuration header first, so a
   failure names its seed and profile; on a latched failure it prints the
-  failing node's state. In campaign mode a SIGABRT handler resumes at the
+  failing node's state, and on a failed S6 every node's state and the
+  membership. In campaign mode a SIGABRT handler resumes at the
   next seed after printing the seed's header and replay command. A
   campaign with a failure exits 1 after its summary, without the leak
   checker.
@@ -538,8 +571,11 @@ record (`docs/design/README.md` "Open problems").
   counts as a skip: the ring-dependent integration tests when no ring can
   be made, `uring_refusals` without seccomp user notification.
 - The I/O world checks every harness call's preconditions and aborts on a
-  misuse; `iow_dump_node` prints an engine's links, slabs and pending
-  events, and the core's operation slots, for a failure.
+  misuse. An iteration in which the engine stays runnable for 10,000 polls,
+  or 1,000 idle iterations in a row with a past deadline (a busy loop),
+  dump the node and abort. `iow_dump_node` prints an engine's counters,
+  peers, links, replicas and snapshots, and each core's operation slots
+  and status.
 - libFuzzer writes a crashing input to `tests/fuzzy/artifacts/`; the
   target that produced it replays it.
 
@@ -554,8 +590,9 @@ The harnesses have tests of their own:
   and the transactions it refuses. `tests/unit/memory_watch.c` checks that
   a watched or frozen graph detects each kind of change.
 - `tests/unit/faulty_executor.c` checks the wrapper over a two-node
-  simulated world: transparency at rate zero, each fault alone, and seeded
-  walks that keep exactly-once delivery and an intact byte stream.
+  simulated world: transparency at rate zero, each fault alone, a seeded
+  walk that keeps exactly-once delivery and an intact byte stream, and one
+  test per property its review named.
   `tests/integration/executor_conformance.c` runs it at rate zero over both
   executors (E2) and at nonzero rates (E3).
 - `tests/unit/engine.c` (`test_purity`) checks the purity guard itself.
@@ -575,6 +612,8 @@ nor tests `tests/lib/io_world.c` apart from the tests that use it.
   (open/test-faulty-executor-coverage).
 - The step loop's skip after a blocked MESSAGE is never reached
   (open/test-engine-input-blocked-skip).
+- The scheduler's commands are 32 bytes, so under its default limits no
+  command is large.
 - Demotion during disjoint handoff, maximum-size results and manifests
   larger than commands are not covered
   (open/test-demotion-in-disjoint-handoff, open/test-maximum-size-results,

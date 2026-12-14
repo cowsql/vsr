@@ -21,7 +21,9 @@ which the simulation will not exercise:
   simulation. On the ring it returns 0, and the kernel keeps the old
   registration until the record completes
   (decisions/executor-conformance-cases). The engine registers its pool
-  region once, at init.
+  region at init and a replica's tail region when the replica opens. It
+  clears the tail region, ignoring the result, only when the replica is
+  removed, after every store record of the replica completed.
 - Misaligned `O_DIRECT` reads: btrfs and tmpfs serve them buffered, while
   the simulation refuses them with `-EINVAL`, as ext4 and XFS do. The engine
   aligns everything.
