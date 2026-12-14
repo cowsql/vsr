@@ -5,13 +5,16 @@ Formerly: io-design 97, 101, 102
 
 Ends the engine decides:
 
-- Link loss ends a stream with `RETRY` on both sides. A source whose END
-  frame already reached the kernel (`sent_offset`) keeps its status.
+- Link loss ends a stream with `RETRY` on both sides. A stream already
+  ending keeps its status, unless it is a source whose END frame has not
+  reached the kernel (`sent_offset`).
 - A stream whose link the link module's shutdown closes
   (`io->links.closing`) ends `CANCELLED`, like one the stream shutdown
   ends. The peer sees a loss and reports `RETRY`. So `vsr_io_close` may
   shut the links and the streams down in either order.
-- Shutdown ends every stream `CANCELLED`. `vsr_io_close` completes once
+- Shutdown ends every stream `CANCELLED`, by the same rule: a stream
+  already ending keeps its status unless it is a source whose END frame
+  has not reached the kernel. `vsr_io_close` completes once
   `streams.active` is zero.
 - A source's read error, or a file that ends inside the range, sends
   END(`FAILED`) after the chunks the link took.
