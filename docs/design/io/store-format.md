@@ -72,8 +72,9 @@ sizes where a bound needs them. Every CRC is CRC32C seeded with 0.
  record:  |header 48|change[count], 24 each|payloads|zeros to a multiple of 8|
 ```
 
-- **Geometry.** `block_bytes` is a power of two of at least 512 (default
-  4096). `segment_bytes` is a multiple of it (default 64 MiB). Slot `i`
+- **Geometry.** `block_bytes` is a power of two of at least 512 (4096
+  recommended). `segment_bytes` is a nonzero multiple of it (64 MiB
+  recommended). Nothing defaults either. Slot `i`
   starts at byte `2 × block_bytes + i × segment_bytes`.
 - **Header size.** `header_blocks` is `vsr_io_codec_segment_limit`, the
   largest header the core limits allow, rounded up to whole blocks. Every

@@ -1,7 +1,7 @@
 # A block of the live log is never rewritten
 
 Governs: `src/io/store.c`, `src/io/store.h`, `include/vsr-io.h`, `tests/unit/store.c`
-Formerly: io-design 33
+Formerly: 33
 
 Every write of a segment slot starts at a block boundary, covers whole
 blocks and pads its last block with a PAD marker; the next write starts at

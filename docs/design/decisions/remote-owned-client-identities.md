@@ -1,7 +1,7 @@
 # The remote client owns its incarnation and request numbers
 
 Governs: `include/vsr-client.h`, `src/client/client.c`
-Formerly: io-design 19
+Formerly: 19
 
 Submission is always local, a node submitting to its own replica, but the
 incarnation ID and the request number belong to the remote client, not to

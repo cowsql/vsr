@@ -1,7 +1,7 @@
 # The I/O layer is tested in layers, its randomized faults drawn from seeds
 
 Governs: `tests/lib/io_world.c`, `tests/lib/faulty_executor.c`, `tests/integration/executor_conformance.c`, `tests/fuzzy/frame.c`, `tests/fuzzy/recovery.c`
-Formerly: io-design 46
+Formerly: 46
 
 The I/O layer's tests mirror the core's layers:
 

@@ -1,7 +1,7 @@
 # Each checkpoint's client table is a file of its own, `clients-<id>`
 
 Governs: `src/io/snapshot.c`, `src/io/snapshot.h`, `src/io/store.c`
-Formerly: io-design 17
+Formerly: 17
 
 The client table a checkpoint captures is written to its own file,
 `clients-<id>` in the replica's directory, named by the snapshot id. The

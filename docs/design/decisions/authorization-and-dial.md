@@ -1,7 +1,7 @@
 # Authorizations name known nodes, and a node's want drives its dials
 
 Governs: `src/io/link.c`, `src/io/engine.c`, `include/vsr-io.h`, `tests/unit/link.c`
-Formerly: io-design 73
+Formerly: 73
 
 Authorization:
 

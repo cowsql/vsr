@@ -1,7 +1,7 @@
 # The engine does the client-table half of every snapshot op and owns its file and id
 
 Governs: `src/io/snapshot.c`, `src/io/snapshot.h`, `include/vsr-io.h`, `src/io/store.c`, `src/io/store.h`
-Formerly: io-design 43, 120
+Formerly: 43, 120
 
 A checkpoint has two halves: the library's client table and the
 application's image. The engine intercepts the core's snapshot ops, does

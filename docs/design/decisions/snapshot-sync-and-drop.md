@@ -1,7 +1,7 @@
 # SNAPSHOT_SYNC and DROP are always taken, never refused for housekeeping
 
 Governs: `src/io/snapshot.c`, `src/io/snapshot.h`, `tests/integration/snapshots.c`
-Formerly: io-design 107, 119
+Formerly: 107, 119
 
 - SNAPSHOT_SYNC forwards at once and syncs in parallel: an `FSYNC
   DATASYNC` of the file, through its kept slot or a transient read-only

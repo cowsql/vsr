@@ -1,7 +1,7 @@
 # A record's size bound comes from the core limits, and a cold LOAD reads one slab at a time
 
 Governs: `src/io/store.c`, `src/io/codec.c`, `src/io/codec.h`, `src/io/cursor.c`
-Formerly: io-design 37
+Formerly: 37
 
 `max_record_bytes` is computed from the core limits: the largest record
 any transaction within them produces (`vsr_io_codec_record_limit`). A

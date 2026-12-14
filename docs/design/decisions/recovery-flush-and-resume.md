@@ -1,7 +1,7 @@
 # Recovery makes its prefix durable, then resumes after the last valid block
 
 Governs: `src/io/store.c`, `src/io/store.h`, `src/io/wire.h`, `tests/unit/store.c`
-Formerly: io-design 89, 110
+Formerly: 89, 110
 
 Recovery ends by making the recovered prefix durable and resuming the log
 right after it:

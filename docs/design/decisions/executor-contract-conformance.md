@@ -1,7 +1,7 @@
 # The executor contract is written once and checked over both executors
 
 Governs: `src/io/uring.c`, `src/sim/exec.c`, `tests/integration/executor_conformance.c`, `include/vsr-io.h`, `src/io/engine.c`, `src/io/link.c`, `tests/unit/link.c`
-Formerly: io-design 45
+Formerly: 45
 
 The executor's semantics are specified once, in the executor contract of
 `docs/design/io/uring.md`, and checked by

@@ -1,7 +1,7 @@
 # A FILE stream write is read into pool slabs and sent like buffers, with no splice or pipes
 
 Governs: `src/io/stream.c`, `src/io/stream.h`, `include/vsr-io.h`, `src/io/uring.c`
-Formerly: io-design 13, 39
+Formerly: 13, 39
 
 A source serves a FILE stream write by reading the file range into pool
 slabs, `stream_chunk_bytes` at a time with fixed-buffer reads. It sends each

@@ -11,7 +11,7 @@
 
 /*
  * Codec: host structs <-> the byte layouts of wire.h
- * (docs/io-implementation.md, "Codec"). Pure functions over memory the
+ * (docs/design/io/codec.md). Pure functions over memory the
  * caller supplies; no I/O, no allocation, no clock.
  *
  * Decoding is in place. Fixed headers are read through a cursor into host

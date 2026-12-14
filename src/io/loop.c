@@ -8,11 +8,11 @@
 #include <string.h>
 
 /*
- * Loop entry points (docs/io-implementation.md, section 7): vsr_io_complete
- * dispatches completion records by slot kind to the owning module (7.5),
- * vsr_io_poll steps every core with its queued events and routes the ops
- * of every update (7.1, 7.3), vsr_io_submit takes the caller's events
- * (7.2), vsr_io_prepare collects every module's records (7.4) and
+ * Loop entry points (docs/design/io/engine.md, whose sections the headings
+ * below name): vsr_io_complete dispatches completion records by slot kind to
+ * the owning module, vsr_io_poll steps every core with its queued events and
+ * routes the ops of every update ("Op routing"), vsr_io_submit takes the
+ * caller's events, vsr_io_prepare collects every module's records and
  * vsr_io_run is the ready-made loop over the four.
  *
  * The step loop of one replica feeds, in this order, the internal
@@ -71,7 +71,7 @@ static bool replica_attached(const struct vsr_io *io,
 }
 
 /* -------------------------------------------------------------------------
- * vsr_io_complete (7.5)
+ * vsr_io_complete
  * ---------------------------------------------------------------------- */
 
 static bool replica_owner(const struct vsr_io *io, uint32_t owner)
@@ -163,7 +163,7 @@ int vsr_io_complete(struct vsr_io *io, const struct vsr_io_cqe *cqes,
 }
 
 /* -------------------------------------------------------------------------
- * Op routing (7.3)
+ * Op routing
  * ---------------------------------------------------------------------- */
 
 /* A completion decided at once is fed to the core the replica's retry_ns
@@ -225,8 +225,9 @@ static void route_load(struct vsr_io_replica *replica, const struct vsr_op *op)
         return;
     }
     if (read->type == VSR_LOAD_RECOVERY) {
-        /* The core's first op (7.7): the store opens or creates the log
-         * and answers it; a second one would find the store open. */
+        /* The core's first op ("Replica life cycle"): the store opens or
+         * creates the log and answers it; a second one would find the store
+         * open. */
         if (store->state != VSR_IO_STORE_CLOSED) {
             complete_now(replica, op->id, VSR_IO_FAILED);
             return;
@@ -292,7 +293,7 @@ static void route_snapshot(struct vsr_io_replica *replica,
 }
 
 /* RELEASE of an engine lease: the region, the slab reference or the ring
- * pin go back (7.6); a stale id is counted and ignored. A caller lease is
+ * pin go back ("Leases"); a stale id is counted and ignored. A caller lease is
  * the caller's. */
 static void route_release(struct vsr_io_replica *replica,
                           const struct vsr_op *op)
@@ -403,7 +404,7 @@ void vsr_io_engine_route(struct vsr_io_replica *replica,
 }
 
 /* -------------------------------------------------------------------------
- * The step loop (7.1)
+ * The step loop (vsr_io_poll)
  * ---------------------------------------------------------------------- */
 
 /* The store's completions join the replica's internal ring, which holds one
@@ -690,7 +691,7 @@ static bool replica_step(struct vsr_io *io, struct vsr_io_replica *replica,
 }
 
 /* STATUS once per poll in which STATE_CHANGED was reported, and at
- * STOPPED (7.8); the status is copied into the ring entry
+ * STOPPED ("STATUS and stats"); the status is copied into the ring entry
  * (decisions/replica-life-cycle), valid as long as any rail descriptor
  * (decisions/ready-made-loop). */
 static bool emit_status(struct vsr_io *io, struct vsr_io_replica *replica)
@@ -827,7 +828,7 @@ int vsr_io_poll(struct vsr_io *io, uint64_t now_ns, struct vsr_io_op *ops,
 }
 
 /* -------------------------------------------------------------------------
- * vsr_io_submit (7.2)
+ * vsr_io_submit
  * ---------------------------------------------------------------------- */
 
 static int queue_event(struct vsr_io_queued_event *ring, uint32_t head,
@@ -1015,7 +1016,7 @@ int vsr_io_submit(struct vsr_io *io, const struct vsr_io_event *events,
 }
 
 /* -------------------------------------------------------------------------
- * vsr_io_prepare (7.4)
+ * vsr_io_prepare
  * ---------------------------------------------------------------------- */
 
 /* Pool provision (decisions/pure-engine-primitives): the slabs above the

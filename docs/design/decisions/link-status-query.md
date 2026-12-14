@@ -1,7 +1,7 @@
 # A per-node link status query reports the link toward each node
 
 Governs: `src/io/link.c`, `include/vsr-io.h`
-Formerly: io-design 28
+Formerly: 28
 
 `vsr_io_node_status` reports, for one node, the state of its links
 (linked, pending or unlinked), how many are established, since when the

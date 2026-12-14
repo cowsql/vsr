@@ -1,7 +1,7 @@
 # The library has no client-facing surface
 
 Governs: `include/vsr-io.h`, `src/io/link.c`
-Formerly: io-design 12
+Formerly: 12
 
 The application owns its client protocol and its client sockets, and the
 library never sees a client. Submission is local: REQUEST, CLIENT_QUERY,

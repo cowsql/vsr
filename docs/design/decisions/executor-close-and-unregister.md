@@ -1,7 +1,7 @@
 # CLOSE cancels nothing, and a pending record keeps its object alive
 
 Governs: `src/io/uring.c`, `src/sim/exec.c`, `src/sim/net.c`, `src/sim/sim.h`, `tests/integration/executor_conformance.c`, `tests/unit/pool.c`, `tests/unit/sim_world.c`
-Formerly: io-design 58
+Formerly: 58
 
 On both executors:
 

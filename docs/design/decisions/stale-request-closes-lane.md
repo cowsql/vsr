@@ -1,7 +1,7 @@
 # STALE_REQUEST leaves the outcome unknown and closes the lane to new requests
 
 Governs: `src/client/client.c`, `include/vsr-client.h`, `tests/unit/client.c`
-Formerly: io-design 64
+Formerly: 64
 
 A `FAILED` reply with `STALE_REQUEST` means the command's outcome is unknown:
 it may have executed, so the caller must not resubmit it as a new request.

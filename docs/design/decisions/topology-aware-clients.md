@@ -1,7 +1,7 @@
 # Clients are topology-aware, and nodes never forward requests
 
 Governs: `include/vsr-client.h`, `src/client/client.c`
-Formerly: io-design 22
+Formerly: 22
 
 The application's remote client speaks the application's protocol to an
 application node and knows the topology: it sends writes and linearizable

@@ -1,7 +1,7 @@
 # A lane is one long-lived incarnation; a client may hold several
 
 Governs: `include/vsr-client.h`, `src/client/client.c`
-Formerly: io-design 20
+Formerly: 20
 
 The protocol allows one outstanding request per incarnation and answers BUSY
 to a second, so one identity is strictly sequential, one commit round trip at

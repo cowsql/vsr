@@ -1,7 +1,7 @@
 # The log is superblocks, self-contained segment headers and run-checked records
 
 Governs: `src/io/store.c`, `src/io/wire.h`, `src/io/store.h`, `tests/unit/store.c`
-Formerly: io-design 34, 116
+Formerly: 34, 116
 
 The log file has three kinds of element.
 

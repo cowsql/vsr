@@ -1,7 +1,7 @@
 # Caller events queue per replica in a priority ring for COMPLETE and STOP and an `events` ring for the rest
 
 Governs: `src/io/loop.c`, `src/io/replica.c`, `src/io/snapshot.c`, `include/vsr-io.h`
-Formerly: io-design 128
+Formerly: 128
 
 COMPLETE and STOP queue in a priority ring of `operations + 1` entries.
 Every other CORE event queues in the `events` ring.

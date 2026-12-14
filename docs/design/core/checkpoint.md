@@ -431,9 +431,6 @@ arrive later are ignored.
 - While a capture hint is due but the capture baseline is unavailable and
   nothing can be evicted, the poll ends before the advertisement step, so
   the replica stops advertising (open/deferred-capture-stops-advertising).
-- docs/vsr-api.md and a comment in `src/transition.c` say a RESTORE counts
-  retention promises; the module's RESTORE counts none
-  (open/witness-restore-coverage-wording).
 - A pending retry after a failed CAPTURE or DROP pauses all checkpoint
   work, adoption steps included, for up to `retry_ns`.
 - Capture and adoption need a free slot among the `transfers + 4`. When

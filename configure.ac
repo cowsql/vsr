@@ -159,7 +159,7 @@ LDFLAGS=$vsr_save_LDFLAGS
 # syscalls over a vendored copy of the kernel's UAPI header
 # (src/io/uapi/io_uring.h); it needs no library and no probe at build time.
 # The kernel baseline (Linux >= 6.18) is checked once at run time by
-# vsr_io_uring_init (docs/io-design.md, section 2).
+# vsr_io_uring_init (docs/design/io/uring.md, "Platform baseline").
 
 AC_SUBST([VSR_CFLAGS])
 AC_SUBST([VSR_LDFLAGS])

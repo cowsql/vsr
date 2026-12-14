@@ -1396,7 +1396,8 @@ void vsr_io_streams_link_lost(struct vsr_io *io, uint32_t index, int32_t error)
         return;
     }
     stream->link_gone = 1;
-    /* vsr_io_close shuts the links down before the streams (section 7.7):
+    /* vsr_io_close shuts the links down before the streams
+     * (docs/design/io/engine.md, "Close and deinit"):
      * a link closed by that shutdown ends its stream CANCELLED, as the
      * stream shutdown would, not RETRY as for a loss
      * (decisions/stream-early-ends). */

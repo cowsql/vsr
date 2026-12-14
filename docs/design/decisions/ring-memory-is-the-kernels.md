@@ -1,7 +1,7 @@
 # The ring's memory is the kernel's, mapped from the ring descriptor
 
 Governs: `src/io/uring.c`, `src/io/uring.h`
-Formerly: io-design 66
+Formerly: 66
 
 - The ring's shared memory (the submission and completion rings and the SQE
   array) is the kernel's: mapped from the ring descriptor, and unmapped

@@ -1,7 +1,7 @@
 # The engine arms no TIMEOUT record: every engine deadline is an entry of one deadline set
 
 Governs: `src/io/deadline.c`, `src/io/deadline.h`, `src/io/engine.c`, `include/vsr-io.h`
-Formerly: io-design 40
+Formerly: 40
 
 The engine never arms a kernel timer for itself. Every engine deadline
 (core deadlines, dial backoff, handshake and idle timeouts, the flush

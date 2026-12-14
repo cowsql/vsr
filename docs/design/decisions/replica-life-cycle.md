@@ -1,7 +1,7 @@
 # A replica is OPENING until its first STATUS, RUNNING from it, and STOPPED at the STATUS that reports its core stopped
 
 Governs: `src/io/replica.c`, `src/io/engine.c`, `src/io/loop.c`, `include/vsr-io.h`
-Formerly: io-design 130
+Formerly: 130
 
 - `vsr_io_attach` copies the members, the seed and the path (1 to 4095
   bytes), and refuses a cluster id another attached replica uses.

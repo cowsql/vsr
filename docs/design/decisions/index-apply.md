@@ -1,7 +1,7 @@
 # STOREs and recovery index a record through one function that bounds it first
 
 Governs: `src/io/store.c`, `tests/unit/store.c`
-Formerly: io-design 77
+Formerly: 77
 
 `index_apply` applies a record from its bytes: the ring copy of a STORE,
 or a recovery slab. It checks every change descriptor against the

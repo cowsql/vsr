@@ -28,7 +28,7 @@
  * arrays (VSR_IO_SEND_VECTORS per link). Every table starts at its type's
  * alignment; the region's alignment is the largest of them.
  *
- * Then the planner (docs/io-implementation.md, "Links"): the node and
+ * Then the planner (docs/design/io/link.md): the node and
  * authorization tables behind the public calls, dialing with backoff and
  * LINK_WANTED, accepting, the TRUSTED and EXTERNAL handshakes, carrier
  * election, the handshake and idle deadlines, and the close paths. Every

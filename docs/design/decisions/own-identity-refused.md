@@ -1,7 +1,7 @@
 # A link naming the engine's own node is refused
 
 Governs: `src/io/link.c`, `src/io/engine.c`
-Formerly: io-design 86
+Formerly: 86
 
 An inbound HELLO in `TRUSTED` mode, an `EXTERNAL` handshake completion, or
 a `vsr_io_adopt` that names the engine's own node id is refused like one

@@ -1,7 +1,7 @@
 # The executor drives io_uring by raw syscalls on Linux 6.18 or later, with no fallback
 
 Governs: `src/io/uring.c`, `src/io/uring.h`, `src/io/uapi/io_uring.h`, `tests/integration/uring_refusals.c`, `tests/integration/executor_conformance.c`
-Formerly: io-design 5, 52, 53, 104
+Formerly: 5, 52, 53, 104
 
 The executor drives io_uring through the raw `io_uring_setup`,
 `io_uring_enter` and `io_uring_register` syscalls over a vendored copy of the

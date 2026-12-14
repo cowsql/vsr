@@ -1,7 +1,7 @@
 # `vsr_io_run` is the loop's iteration with hooks, and drops the events the engine refuses
 
 Governs: `src/io/loop.c`, `src/io/engine.c`, `include/vsr-io.h`, `tests/lib/io_world.c`
-Formerly: io-design 132
+Formerly: 132
 
 `vsr_io_run` runs the iteration `include/vsr-io.h` documents for a
 caller's own loop, with hooks:

@@ -1,7 +1,7 @@
 # Deadlines due at one instant fire by kind, then by index, and an owner re-arms strictly after now
 
 Governs: `src/io/deadline.c`, `src/io/deadline.h`, `src/io/engine.c`, `src/io/link.c`, `tests/unit/engine_tables.c`
-Formerly: io-design 60
+Formerly: 60
 
 Deadline handle bases are assigned in `enum vsr_io_deadline_kind` order,
 and an entry's handle is its kind's base plus its index. Entries due at

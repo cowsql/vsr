@@ -1,7 +1,7 @@
 # IOPOLL, RECV_ZC, the keyed handshake, index records, block devices and TLS helpers are deferred
 
 Governs: `include/vsr-io.h`, `src/io/link.c`, `src/io/store.c`
-Formerly: io-design 23
+Formerly: 23
 
 The first version leaves out these, each an addition behind an existing
 seam:

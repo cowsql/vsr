@@ -1,7 +1,7 @@
 # A stream link whose frame cannot be taken pauses its receive
 
 Governs: `src/io/link.c`, `src/io/stream.h`, `tests/integration/streams.c`, `tests/unit/stream.c`
-Formerly: io-design 99
+Formerly: 99
 
 A STREAM link whose frame the stream module cannot take
 (`vsr_io_streams_frame` returns false: the requester's window, or the

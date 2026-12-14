@@ -1,7 +1,7 @@
 # A redirect is judged against what the client already knows
 
 Governs: `src/client/client.c`, `include/vsr-client.h`
-Formerly: io-design 63
+Formerly: 63
 
 The client judges `NOT_PRIMARY` and `NEW_EPOCH` replies against its own
 state before acting:

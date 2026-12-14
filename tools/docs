@@ -13,19 +13,12 @@
 
 set -eu
 
-# Check 8: a decision cited by number ("decision" and a number) outside the
-# old I/O documents. The old numbered log is now the records in
-# docs/design/decisions/, which code cites as decisions/<slug>.
+# Check 8: a decision cited by number ("decision" and a number). The old
+# numbered decision log is now the records in docs/design/decisions/, which
+# code cites as decisions/<slug>.
 check_numeric=yes
-# Check 9: an area doc still marked "Status: not yet migrated". Goal
-# `finish-tree` turns it on once no stub is left.
-check_stubs=no
-
-# Every check but the size check skips the files this lists.
-oversize_list=docs/design/oversize
-# The old I/O documents may still cite decisions by number (check 8).
-numbered='docs/io-design.md
-docs/io-implementation.md'
+# Check 9: an area doc still marked "Status: not yet migrated".
+check_stubs=yes
 
 LC_ALL=C
 export LC_ALL
@@ -55,16 +48,11 @@ list_tracked() {
         tag == "T" && !(path in gone) { print path }'
 }
 
-# The tracked files that checks read: all but the draft directory and the
-# files listed in oversize.
+# The tracked files that checks read: all but the draft directory.
 list_scanned() {
-    {
-        tag O "$oversize"
-        tag T "$tracked"
-    } | awk '
-        { tag = substr($0, 1, 1); path = substr($0, 3) }
-        tag == "O" { big[path] = 1; next }
-        path ~ /^docs\/design\/draft\// || path in big { next }
+    tag T "$tracked" | awk '
+        { path = substr($0, 3) }
+        path ~ /^docs\/design\/draft\// { next }
         { print path }'
 }
 
@@ -342,15 +330,9 @@ check_xfail() {
         }'
 }
 
-# Check 6: each Markdown file is within its limit, in bytes, unless oversize
-# lists it; each oversize entry is a tracked Markdown file over its limit.
+# Check 6: each Markdown file is within its limit, in bytes.
 check_sizes() {
-    {
-        tag T "$tracked"
-        if [ -f "$oversize_list" ]; then
-            sed 's/^/O /' "$oversize_list"
-        fi
-    } | awk -v list="$oversize_list" '
+    tag T "$tracked" | awk '
         function limit(path) {
             if (path ~ /^docs\/design\/(decisions|open)\//)
                 return 8192
@@ -365,29 +347,11 @@ check_sizes() {
             close(path)
             return bytes
         }
-        { tag = substr($0, 1, 1); val = substr($0, 3) }
-        tag == "T" { exists[val] = 1; files[++count] = val; next }
-        tag == "O" {
-            entries++
-            if (val == "") {
-                print list ": line " entries " is empty"
-                next
-            }
-            big[val] = 1
-            if (!(val in exists))
-                print list ": lists " val ", which is not a tracked file"
-            else if (val !~ /\.md$/)
-                print list ": lists " val ", which is not a Markdown file"
-            else if ((bytes = size(val)) <= limit(val))
-                print list ": lists " val ", which is " bytes \
-                    " bytes, within its limit of " limit(val) \
-                    "; remove it from the list"
-        }
+        { files[++count] = substr($0, 3) }
         END {
             for (i = 1; i <= count; i++) {
                 path = files[i]
-                if (path !~ /\.md$/ || path in big || \
-                    path ~ /^docs\/design\/draft\//)
+                if (path !~ /\.md$/ || path ~ /^docs\/design\/draft\//)
                     continue
                 if ((bytes = size(path)) > limit(path))
                     print path ": " bytes " bytes, over its limit of " \
@@ -457,16 +421,14 @@ $records" | awk '
         }'
 }
 
-# Check 8: a decision cited by number, outside the old I/O documents.
+# Check 8: a decision cited by number.
 check_numeric_citations() {
     {
-        tag N "$numbered"
         tag S "$scanned"
         git -c core.quotepath=off grep -I -n -E '[Dd]ecisions? [0-9]' \
             | sed 's/^/G /'
     } | awk '
         { tag = substr($0, 1, 1); val = substr($0, 3) }
-        tag == "N" { numbered[val] = 1; next }
         tag == "S" { scanned[val] = 1; next }
         {
             colon = index(val, ":")
@@ -475,7 +437,7 @@ check_numeric_citations() {
             colon = index(val, ":")
             number = substr(val, 1, colon - 1)
             line = substr(val, colon + 1)
-            if (!(file in scanned) || file in numbered)
+            if (!(file in scanned))
                 next
             if (match(line, /(^|[^A-Za-z])[Dd]ecisions? [0-9]+/)) {
                 cite = substr(line, RSTART, RLENGTH)
@@ -557,10 +519,6 @@ fi
 cd "$top"
 
 tracked=$(list_tracked)
-oversize=
-if [ -f "$oversize_list" ]; then
-    oversize=$(sed -n p "$oversize_list")
-fi
 scanned=$(list_scanned)
 areas=$(list_areas)
 records=$(list_records)

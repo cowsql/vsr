@@ -1,7 +1,7 @@
 # A MESSAGE lease is a slab reference and a decode region, a LOAD lease a slab reference or ring pin and a load region, and every holder counts on the slab
 
 Governs: `src/io/replica.c`, `src/io/engine.c`, `src/io/engine.h`, `src/io/pool.c`
-Formerly: io-design 42
+Formerly: 42
 
 - A MESSAGE lease is one slab reference plus one decode region. The
   regions come from a per-replica pool of `input_leases + events` regions,

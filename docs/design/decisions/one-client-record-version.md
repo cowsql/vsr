@@ -1,7 +1,7 @@
 # The client table keeps one completed record per client, and an older load completes RETRY
 
 Governs: `src/io/store.c`, `src/io/store.h`, `src/io/engine.h`, `src/io/loop.c`, `tests/unit/engine.c`, `tests/unit/store.c`
-Formerly: io-design 47, 51, 79
+Formerly: 47, 51, 79
 
 The client table keeps one completed-record version per client.
 

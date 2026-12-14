@@ -1,7 +1,7 @@
 # The durable floor is exact: every record carries the acknowledged sequence
 
 Governs: `src/io/store.c`, `src/io/store.h`, `src/io/codec.h`, `src/io/wire.h`, `include/vsr-io.h`, `tests/unit/store.c`
-Formerly: io-design 50, 88, 114, 124
+Formerly: 50, 88, 114, 124
 
 Every record carries `flushed`, the durable sequence acknowledged to the
 core when it was packed. The superblocks and segment headers carry a

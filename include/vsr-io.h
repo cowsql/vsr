@@ -37,8 +37,8 @@
  * Platform: Linux >= 6.18, driven through the io_uring syscalls directly
  * (no liburing; the library depends on libc alone). Required features are
  * used without fallbacks; vsr_io_uring_init probes the kernel once and fails
- * with -ENOSYS on an older one. See docs/io-design.md for the design and
- * the rationale behind it.
+ * with -ENOSYS on an older one. See docs/design/io/overview.md for the design
+ * and docs/design/decisions/ for the rationale behind it.
  */
 
 #define VSR_IO_API_VERSION 1u  /* Source API of this header. */
@@ -62,7 +62,7 @@
  * simulation can implement the same semantics without kernel headers. The
  * operation set is the subset the library needs; semantics follow io_uring
  * exactly where a flag is named after an io_uring flag, and the "Executor
- * contract" section of docs/io-implementation.md states them once for both
+ * contract" section of docs/design/io/uring.md states them once for both
  * implementations; tests/integration/executor_conformance checks them.
  * user_data is opaque to the executor and is returned unchanged in the
  * completion.
@@ -210,8 +210,8 @@ enum vsr_io_buffer_ring_flags {
 
 /*
  * Two record kinds are registration work rather than kernel operations, so
- * that a planner emits it as data like any other record (docs/io-design.md
- * decisions/pure-engine-primitives: the engine's primitives never call the
+ * that a planner emits it as data like any other record
+ * (decisions/pure-engine-primitives: the engine's primitives never call the
  * executor). FILES_UPDATE installs descriptors into registered slots from
  * `offset` (io_uring's FILES_UPDATE): each slot takes its own reference, the
  * descriptors stay open and the caller's, -1 empties a slot; the result is
@@ -533,7 +533,8 @@ int vsr_io_node_status(const struct vsr_io *io, uint64_t node,
 /* -------------------------------------------------------------------------
  * Loop entry points
  *
- * One iteration, in this order (see docs/io-design.md for the diagram):
+ * One iteration, in this order (see docs/design/io/overview.md, "A loop-less
+ * library", for the diagram):
  *   1. reap:     ex->reap(); for each cqe: owner tag == engine ?
  *                vsr_io_complete() : the caller's own handling
  *   2. run:      do { vsr_io_poll(); caller steps; vsr_io_submit(); }
@@ -629,7 +630,7 @@ int vsr_io_run(struct vsr_io *io, const struct vsr_io_hooks *hooks);
  * own leases have it set and never reach the caller. Reply routes and read
  * cookies are the caller's; the engine passes them through unchanged.
  *
- * Snapshot ops are joint (docs/io-design.md, "Joint snapshot ops"). The
+ * Snapshot ops are joint (docs/design/io/snapshot.md). The
  * engine generates the snapshot id: the SNAPSHOT_CAPTURE it forwards
  * carries a task whose checkpoint template already has the id, and the
  * caller returns that id with its manifest; the engine writes the
@@ -898,12 +899,15 @@ enum vsr_io_sync_mode {
 
 enum vsr_io_write_error {
     VSR_IO_WRITE_ERROR_FENCE,   /* Any failed write fences the replica. */
-    VSR_IO_WRITE_ERROR_CONTINUE /* Replicated mode only: keep serving from
-                                   memory; recovery will need a quorum. */
+    VSR_IO_WRITE_ERROR_CONTINUE /* Meant for replicated mode: keep serving
+                                   from memory; recovery will need a quorum.
+                                   Under VSR_DURABLE the next SYNC completes
+                                   FAILED, which fences the replica. */
 };
 
 struct vsr_io_store_options {
-    uint32_t block_bytes;        /* Power of two >= 512; default 4096. */
+    uint32_t block_bytes;        /* Power of two >= 512; 4096 is
+                                    recommended. */
     uint32_t segments;           /* Slots allocated at creation. */
     uint32_t max_segments;       /* Growth bound; equal to segments: fixed. */
     uint32_t max_entries;        /* Retained log entries the index can hold. */
@@ -913,9 +917,12 @@ struct vsr_io_store_options {
                                     vsr_io_submit; an overflow reached any
                                     other way fences, since the contract never
                                     forgets one. */
-    uint32_t inflight_writes;    /* Concurrent record writes; default 2. */
-    uint64_t segment_bytes;      /* Multiple of block_bytes; default 64 MiB. */
-    uint64_t sync_delay_ns;      /* Hold a flush to batch SYNCs; default 0. */
+    uint32_t inflight_writes;    /* Concurrent record writes, at least 1;
+                                    2 is recommended. */
+    uint64_t segment_bytes;      /* Nonzero multiple of block_bytes; 64 MiB
+                                    is recommended. */
+    uint64_t sync_delay_ns;      /* Hold a flush to batch SYNCs; 0 holds
+                                    none. */
     uint64_t flush_interval_ns;  /* Replicated mode write-behind cadence. */
     uint64_t write_behind_bytes; /* Unwritten bytes before STORE waits. */
     uint64_t cache_bytes;        /* Tail ring, a multiple of block_bytes and at
@@ -924,7 +931,9 @@ struct vsr_io_store_options {
                                record + twice the segment header +
                                block_bytes, so a held STORE always
                                proceeds. */
-    uint8_t direct_io;           /* Default 1. */
+    uint8_t direct_io;           /* 1 opens the log with O_DIRECT, the
+                                    recommended setting; 0 opens it
+                                    buffered. */
     uint8_t sync_mode;           /* enum vsr_io_sync_mode */
     uint8_t on_write_error;      /* enum vsr_io_write_error */
     uint8_t reserved[5];

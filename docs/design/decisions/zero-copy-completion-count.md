@@ -1,7 +1,7 @@
 # A zero-copy send completes twice only once the executor accepted it
 
 Governs: `src/io/uring.c`, `src/io/uring.h`, `src/sim/exec.c`, `src/sim/net.c`, `src/io/link.c`, `tests/lib/faulty_executor.c`, `tests/unit/link.c`, `tests/unit/sim_world.c`, `tests/unit/stream.c`
-Formerly: io-design 62
+Formerly: 62
 
 On both executors, completions are counted by these rules:
 
