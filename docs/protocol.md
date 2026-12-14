@@ -340,7 +340,7 @@ can acknowledge; application execution on backups is unnecessary.
 
 After a quorum confirms, the primary waits for application progress through
 both the floor and `min_op`. A view or epoch change before READ_READY invalidates
-the round. Reads admitted after its first probe cannot join it. The resulting
+the round. Reads admitted after the round starts cannot join it. The resulting
 fence serializes application mutation until snapshot capture completes; a
 subsequent view change does not invalidate a fence already granted. READ_READY
 can therefore complete after leadership has changed, with the read ordered

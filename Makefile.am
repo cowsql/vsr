@@ -29,11 +29,11 @@ src_libvsr_a_SOURCES += src/io/crc32c.c src/io/crc32c.h src/io/cursor.c \
   src/client/client.c \
   src/io/uring.c src/sim/world.c src/sim/net.c src/sim/disk.c \
   src/sim/exec.c
-# Private headers of the I/O layer: the interface every module implements
-# (docs/design/io/overview.md); compiled by the header
-# check until their sources land. src/io/uapi/io_uring.h and
-# src/io/uapi/io_uring/zcrx.h are Linux 7.2.6's io_uring UAPI headers,
-# vendored with one include redirected (src/io/uapi/README.md).
+# Private headers of the I/O layer, the interfaces its modules implement
+# (docs/design/io/overview.md), and of the simulation (docs/design/sim.md).
+# src/io/uapi/io_uring.h and src/io/uapi/io_uring/zcrx.h are Linux 7.2.6's
+# io_uring UAPI headers, vendored with one include redirected
+# (src/io/uapi/README.md).
 src_libvsr_a_SOURCES += src/io/cursor.h src/io/wire.h src/io/codec.h \
   src/io/pool.h src/io/slots.h src/io/deadline.h src/io/link.h \
   src/io/stream.h src/io/store.h src/io/snapshot.h src/io/engine.h \

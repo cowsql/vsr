@@ -318,7 +318,7 @@ and transactions in sequence order, regardless of physical write scheduling.
 | `CLIENTS` | `first=0, count>0`; update latest completed client records |
 | `HARD_STATE` | `first=0, count=1`; replace protocol metadata without weakening fences |
 | `PUBLISH_CHECKPOINT` | `first=0, count=1`; replace recovery anchor without resetting live state |
-| `RESTORE_CHECKPOINT` | `first=0, count=1`; replace checkpoint/client base, retaining validated log entries above its op |
+| `RESTORE_CHECKPOINT` | `first=0, count=1`; replace checkpoint/client base, retaining log entries above its op |
 | `TRIM` | `first>=1, count=0, data=NULL`; remove covered log entries below first |
 
 APPEND and CLIENTS arrays each contain at most `batch_entries` items. Every
@@ -421,8 +421,9 @@ Unknown/expired revisions or unavailable ranges produce STATE_UNAVAILABLE with
 the echoed nonce and first, `next=first`, and a current offer without chunk data.
 The receiver revalidates that offer. `transfers` bounds retained offers;
 `transfer_timeout_ns` expires idle offers. When capacity is needed for a newer
-fenced revision, the oldest unreferenced offer may be evicted earlier; requests
-for it receive STATE_UNAVAILABLE and must revalidate. Active loads/sends retain their pins
+fenced revision, the unreferenced offer that expires first (the least recently
+made or renewed) may be evicted earlier; requests for it receive
+STATE_UNAVAILABLE and must revalidate. Active loads/sends retain their pins
 until completion even if the offer expires. A valid range request renews its
 retention. Discovery offers may include a checkpoint instead of older log data.
 

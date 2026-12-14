@@ -22,21 +22,23 @@
 #include <sys/stat.h>
 
 /*
- * Store unit test, phase 1: layout checks, creation of an empty store,
- * packing into the tail ring, extents and the wrap, the write pipeline
- * (write-behind and pinned holds, SYNC after every earlier write and the
- * flush, the never-rewrite rule), segment sealing and growth, the
- * superblock writes, status and close.
+ * Store unit test: layout checks, creating and opening a store, packing
+ * into the tail ring, extents and the wrap, the write pipeline (write-behind
+ * and pinned holds, SYNC after every earlier write and the flush, the
+ * never-rewrite rule, write errors), segment sealing and growth, the
+ * superblock writes, status and close; the indexes and the client table,
+ * LOADs, RECLAIM, the freeing floor and segment freeing, captures and base
+ * files; and recovery, after crashes with torn and lost writes included.
  *
  * The store is driven directly: a struct vsr_io built by vsr_io_init over
  * a fake executor supplies the pool, the slot table and the deadline set;
- * replica 0 is set up by hand (engine part 2's attach does the same). The
+ * replica 0 is set up by hand, as the engine's attach does. The
  * harness collects the SQEs vsr_io_store_prepare emits and applies them,
  * in any order the test chooses, to an in-memory DISK MODEL: a byte array
  * that honours the file operations, checks O_DIRECT alignment and the
  * registered regions, asserts that a segment block is never written twice
  * (decisions/blocks-never-rewritten), and can tear a write at a block boundary
- * and lose it, for the recovery tests of later phases.
+ * and lose it, for the recovery tests.
  */
 
 #define PAGE 4096u
@@ -3112,7 +3114,7 @@ static void test_empty_index(void)
 }
 
 /* -------------------------------------------------------------------------
- * Phase 2: indexes, loads, reclaim, freeing, clients, captures
+ * Indexes, loads, reclaim, freeing, clients, captures
  * ---------------------------------------------------------------------- */
 
 static const struct vsr_io_op_ref *op_ref(uint64_t op)

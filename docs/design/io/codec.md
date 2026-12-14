@@ -41,9 +41,11 @@ supplies.
    Every layout is little-endian with natural alignment, and every
    structure is a multiple of 8 bytes. Every byte run (a blob, a result, a
    stream payload) is followed by zero bytes up to the next multiple of 8,
-   so on the wire the next header stays 8-aligned. On disk, the 4-byte CRC
-   after each clients file record moves the next record off that
-   alignment, which C2 allows.
+   so on the wire the next header stays 8-aligned. On disk, two trailing
+   4-byte CRCs break that, which C2 allows: a segment header's makes its
+   length 4 more than a multiple of 8 (records start at a block boundary
+   after it), and the one after each clients file record leaves the next
+   record or the trailer off the alignment.
 2. **C2, fields through helpers, never casts.** Encoders write every field
    with the little-endian helpers of `src/io/codec.h` (`vsr_io_put_u32`,
    `vsr_io_put_u64`). Decoders read every field through the cursor

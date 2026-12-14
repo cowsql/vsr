@@ -13,9 +13,10 @@
  * layer's link module answers every SEND to a node it has no link to
  * (vsr.h: "SEND failures retry protocol work").
  *
- * The primary applies an entry only after it has issued a COMMIT at least
- * that high to every peer (the boundary rule of protocol.c's poll: "issue
- * the final old-group commit first"). A peer behind by more than one batch
+ * The primary announces, and so applies, nothing while any other member's
+ * commit_sent (from a PREPARE or a COMMIT) is below stable_commit (the
+ * boundary rule of protocol.c's poll: "issue the final old-group commit
+ * first"). A peer behind by more than one batch
  * only ever gets a PREPARE of its next batch_entries entries, whose
  * committed field is capped at the batch's end; a failed SEND, and every
  * retry_ns the retransmission timer, rewinds the peer's `sent` to what it

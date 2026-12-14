@@ -11,11 +11,14 @@
  * layout is little-endian with natural alignment and every structure here
  * is a multiple of 8 bytes, so that a sequence of them stays 8-aligned and
  * blobs, which follow their header and are padded to 8, keep the next header
- * aligned. The structs are the DOCUMENTATION of the layout and the source of
- * offsets and sizes; encoders write fields through the little-endian helpers
- * of codec.h and decoders read them through the cursor, never through a
- * struct cast over received bytes, because received bytes may be unaligned
- * or split across pieces.
+ * aligned. Two trailing CRCs on disk break this: a segment header's CRC
+ * makes its length 4 more than a multiple of 8 (records start at a block
+ * boundary after it), and each clients-file record's CRC leaves the next
+ * object 4 bytes off an 8-byte boundary. The structs are the DOCUMENTATION
+ * of the layout and the source of offsets and sizes; encoders write fields
+ * through the little-endian helpers of codec.h and decoders read them
+ * through the cursor, never through a struct cast over received bytes,
+ * because received bytes may be unaligned or split across pieces.
  *
  * Presence of an optional object is a flag bit in the enclosing structure,
  * never a NULL encoding. Counts are 32-bit; byte lengths of blobs are 64-bit
@@ -373,9 +376,10 @@ struct vsr_io_wire_hard_state {
  * the next block boundary; records, headers and blocks are all multiples of
  * 8, so a PAD always fits. A header whose magic is neither RECORD nor PAD,
  * whose CRC fails, whose generation differs, whose sequence is not the
- * expected next one, or whose run is below the run of the record before it
- * ends the chain's walk of its segment when it lies at a block boundary, and
- * the chain goes on in the successor (decisions/recovery-successor-rule);
+ * expected next one, or whose run is below the current run (the run of the
+ * record before it, raised by a successor header's run) ends the chain's
+ * walk of its segment when it lies at a block boundary, and the chain goes
+ * on in the successor (decisions/recovery-successor-rule);
  * inside a block such a header ends only the block, whose remaining bytes
  * are dead once writing resumed at the block after it, and the chain
  * continues with a record of the next sequence found there
@@ -427,7 +431,7 @@ struct vsr_io_wire_client_record {
     uint64_t number;
     uint64_t op;
     int32_t code;
-    uint32_t length; /* Result bytes following, padded to 8. */
+    uint32_t length; /* Result bytes that follow, before their padding to 8. */
 };
 
 /* -------------------------------------------------------------------------

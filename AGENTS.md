@@ -34,7 +34,9 @@ make -j"$(nproc)" check
 
 `docs/development.md` lists the dependencies and the other checks.
 
-`make check` runs every test layer and the examples under ASan and UBSan.
+`make check` runs the unit, integration, regression and seeded fuzzy layers
+and the examples under ASan and UBSan, not the benchmarks or the libFuzzer
+harnesses.
 The tests in `XFAIL_TESTS` in `Makefile.am` reproduce open bugs and are
 expected to fail. Each has an open record in `docs/design/open/`.
 
