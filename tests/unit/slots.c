@@ -13,6 +13,15 @@
 #include <stdlib.h>
 #include <string.h>
 
+/*
+ * The operation slot table (src/io/slots.h): the user_data layout,
+ * exhaustion, generations and their period, foreign and forged user_data,
+ * and the completion counts of multishot records, zero-copy sends (result
+ * then NOTIF, and one refused at translation;
+ * decisions/zero-copy-completion-count), LINK chains and a multishot
+ * record freed while it still delivers, plus the slots a link needs.
+ */
+
 #define NONE UINT32_MAX
 #define OWNER 0x5Au
 #define CAPACITY 16u

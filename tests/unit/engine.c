@@ -27,7 +27,20 @@
  * REPLY and the snapshot ops, keeps the leases of its events until their
  * RELEASE and records STATUS. The routing tests call the routing seam
  * vsr_io_engine_route with crafted ops on a replica whose core is never
- * stepped.
+ * stepped. Between each engine and that wrapper, tests/lib/pure_executor
+ * is armed around every primitive, module poll and node call
+ * (decisions/pure-engine-primitives); test_purity checks the guard itself.
+ *
+ * Covered: routing of every core op kind, LOADs before STOREs in one
+ * update, the lease life cycle and stale RELEASEs, attach and detach
+ * errors and while busy, every public function's refusals, submit
+ * statuses and queue order, STATUS emission and poll flags, a
+ * three-replica group committing, capture and fetch, streams and their
+ * timers, prepare's order, capacity and deadline, stale and duplicate
+ * completions, EXTERNAL handshakes, vsr_io_run, redials, a view change
+ * and a replicated replica's interval flush. tests/unit/engine_tables
+ * covers the metadata layout, the reserves and the minimum-slab
+ * boundaries.
  *
  * Harness:
  *   world_open(nodes, seed)        the simulated world

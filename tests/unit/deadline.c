@@ -13,6 +13,14 @@
 #include <stdlib.h>
 #include <string.h>
 
+/*
+ * The deadline set (src/io/deadline.h): re-arming earlier and later,
+ * VSR_NO_DEADLINE and the extreme deadlines, ties popped in handle order,
+ * and an exhaustive check over every small capacity and every assignment
+ * and arming order that the pops at each time are exactly the due entries
+ * in (when, handle) order.
+ */
+
 #define NONE UINT32_MAX
 #define CAPACITY 48u
 

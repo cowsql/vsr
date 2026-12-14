@@ -11,13 +11,22 @@
 #include <string.h>
 
 /*
- * Bulk streams between engines over the simulation (docs/io-implementation
- * section 9, row `streams`): caller streams through vsr-io.h's rails, the
- * source writing a seeded pattern as BUFFERS or FILE writes and the
- * requester checking every byte against it (tests/lib/io_world), with the
- * purity guard armed around every primitive. Library streams (the snapshot
- * module's clients files) run beside caller streams in
- * tests/integration/snapshots.
+ * Bulk streams between engines over the simulation: caller streams through
+ * vsr-io.h's rails, the source writing a seeded pattern as BUFFERS or FILE
+ * writes and the requester checking every byte against it
+ * (tests/lib/io_world), with the purity guard armed around every
+ * primitive. Library streams (the snapshot module's clients files) run
+ * beside caller streams in tests/integration/snapshots.
+ *
+ * The scenarios: caller streams both ways filling the stream tables
+ * (BUFFERS pieces around the chunk size, FILE writes, empty, one-byte and
+ * one-chunk streams); backpressure (a dripping requester, the window on
+ * both sides, a burst landing while the link pauses); early ends (a
+ * refused SERVE, CLOSE FAILED halfway, a FILE range past the end, an
+ * unanswered SERVE, CLOSE NOT_FOUND; decisions/stream-early-ends); an idle
+ * source's accept (decisions/engine-kernel-for-links); engines closing,
+ * resets and crashes; split, delayed and corrupt segments; streams beside
+ * a group that never changes view.
  *
  * IOW_TEST=name runs one test; IOW_SEED=n shifts every test's seed;
  * IOW_TRACE=1 prints the simulation's trace.

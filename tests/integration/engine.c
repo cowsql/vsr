@@ -13,13 +13,25 @@
 #include <string.h>
 
 /*
- * The engine end to end over the simulation (docs/io-implementation.md
- * section 9, row `engine`): real engines, cores and stores on simulated
- * nodes, driven through vsr-io.h's loop by tests/lib/io_world, with the
- * purity guard armed around every primitive. Every application checks its
- * digest against the cluster's history at every APPLY and INSTALL, and
- * every EXECUTED reply against the first one for its request (exactly
- * once), so each scenario below is also a convergence check.
+ * The engine end to end over the simulation: real engines, cores and
+ * stores on simulated nodes, driven through vsr-io.h's loop by
+ * tests/lib/io_world, with the purity guard armed around every primitive
+ * (decisions/pure-engine-primitives). Every application checks its digest
+ * against the cluster's history at every APPLY and INSTALL, and every
+ * EXECUTED reply against the first one for its request (exactly once), so
+ * each scenario below is also a convergence check.
+ *
+ * The scenarios: attach NEW, RECOVER (a retry answered from the recovered
+ * client table), NEW over a used log (IDENTITY) and RECOVER over an empty
+ * directory; a three-replica group's life (crash and RECOVER of a backup
+ * and of the primary, a lost disk recovered through the group with a
+ * snapshot fetch, a JOIN learner warmed and admitted by RECONFIGURE);
+ * max_clients admission at the primary and at a backup; STOP, detach and
+ * close with work in flight; the minimum slab and file-slot counts with
+ * caller_slabs = 0; a full node send queue during an epoch transition and
+ * a learner's node crashing (decisions/send-queue-rules); a replicated
+ * backup's write errors under CONTINUE; two groups on three engines
+ * through a crash.
  *
  * IOW_TEST=name runs one test; IOW_SEED=n changes the simulation's seed
  * of every test (the default is the test's own); IOW_TRACE=1 prints the
