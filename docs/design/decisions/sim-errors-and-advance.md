@@ -12,7 +12,8 @@ Formerly: 59
 - `vsr_sim_restart` of a live node returns a handle with NULL ops.
 - `vsr_sim_advance` counts as not pending a cancelled or superseded event,
   a segment a partition or stall holds, an event of a freed connection and
-  an event of a crashed node. So it returns -1 once nothing real is due.
+  an event of a crashed node. So it returns -1 once nothing real is
+  pending and no live node waits for a deadline or a `min_wait_ns`.
 - The simulated `LISTEN` records its backlog but does not enforce it.
 
 Why: `VSR_EINVAL` is -1 and collides with `-EPERM`, so one vocabulary of

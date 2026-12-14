@@ -298,17 +298,30 @@ occupied slot it names is replaced, and the slot's old reference dropped.
 Every node owns the `AF_INET` address `10.0.0.1 + node`.
 
 - **Binding.** Binding to the node's address, to the unspecified address
-  or to `127.0.0.0/8` binds the node itself. Another address is
-  `-EADDRNOTAVAIL`, and a name in use is `-EADDRINUSE`. Port 0, or a
-  `LISTEN` on an unbound `AF_INET` socket, takes the next free port from
-  40000 up.
+  or to `127.0.0.0/8` binds the node itself. An `AF_INET` name is its port
+  alone, so these addresses share one port space per node. Another
+  address is `-EADDRNOTAVAIL`, a name in use is `-EADDRINUSE`, and a
+  socket already bound or past `BIND` is `-EINVAL`. Port 0, or a `LISTEN`
+  on an unbound `AF_INET` socket, takes the next port the node has not
+  bound, counting from 40000 up to 65535 and around again; a restart
+  starts the count over (open/sim-ephemeral-port-exhaustion). A `LISTEN`
+  on an unbound `AF_UNIX` socket is `-EINVAL`. A dialing socket is never
+  bound.
 - **Dialing.** `10.0.0.1 + n` reaches node `n`. The unspecified address
   and `127.0.0.0/8` reach the dialing node itself. Any other address has
   no route.
-- **`AF_UNIX`.** Names, pathname or abstract, are keyed by their bytes in
-  a namespace private to each node.
+- **Addresses.** An `AF_INET` socket refuses an address shorter than a
+  `sockaddr_in` with `-EINVAL` and another family with `-EAFNOSUPPORT`.
+  An `AF_UNIX` socket refuses another family, or no name, with `-EINVAL`.
+- **`AF_UNIX`.** Names, pathname (up to its NUL) or abstract (a leading
+  NUL, then every byte), are keyed by their bytes, at most 108, in a
+  namespace private to each node.
 - **Sockets.** Only `SOCK_STREAM` sockets of the two families exist.
-  `SOCK_NONBLOCK` and `SOCK_CLOEXEC` are accepted and ignored.
+  `SOCK_NONBLOCK` and `SOCK_CLOEXEC` are accepted and ignored. Another
+  family is `-EAFNOSUPPORT`, another type `-ESOCKTNOSUPPORT`, an unknown
+  type flag `-EINVAL`, and a protocol other than 0 (or `IPPROTO_TCP` on
+  `AF_INET`) `-EPROTONOSUPPORT`. A socket record on a descriptor that is
+  not a socket is `-ENOTSOCK`.
 
 A connection has two ends, dialed and accepted. Each end has a queue of
 the segments arriving at it.
@@ -317,36 +330,56 @@ the segments arriving at it.
   two are partitioned, `CONNECT` completes `-EHOSTUNREACH` after
   `connect_timeout_ns`. If nothing listens on the peer, it completes
   `-ECONNREFUSED` at once. Otherwise it arrives after a drawn network
-  delay (none to itself) and checks the route and the listener again. It
-  completes 0 once the new connection is queued on the listener. Bytes
-  sent before the `ACCEPT` wait in the accepted end's queue.
-- **Accept.** `ACCEPT` takes queued connections first in, first out.
+  delay (none to itself) and checks the route and the listener again: a
+  lost route completes `-EHOSTUNREACH` `connect_timeout_ns` after the
+  start, a missing listener `-ECONNREFUSED`. It completes 0 once the new
+  connection is queued on the listener. Bytes sent before the `ACCEPT`
+  wait in the accepted end's queue. A failed or cancelled `CONNECT` leaves
+  its socket unconnected. A `CONNECT` on a connected socket is `-EISCONN`,
+  on a connecting one `-EALREADY`, on a listening one `-EINVAL`.
+- **Accept.** `ACCEPT` takes queued connections first in, first out. It
+  needs a listening socket, no flag but `MULTISHOT`, and on a multishot
+  `DIRECT` accept `VSR_IO_SLOT_ALLOC`; else it is `-EINVAL`.
   When `DIRECT` finds no slot, the connection is closed, so its peer sees
   a reset, and the error ends the record; later connections stay queued.
   `LISTEN` records its backlog and never enforces it.
 - **Send.** One direction holds at most 256 KiB in flight and unread
-  (`VSR_SIM_SOCKET_BUFFER`). A parked `SEND` takes what fits, as one
-  segment, and completes with that length, so a result may be short. With
-  no room, it waits for a receive to free some. Parked sends of one socket
-  are served in submission order. A zero-copy send's `NOTIF` is due when
+  (`VSR_SIM_SOCKET_BUFFER`); held segments count. A parked `SEND` takes
+  what fits, as one segment, and completes with that length, so a result
+  may be short. With no room, it waits for a receive to free some. Parked
+  sends of one socket are served in submission order. A send of 0 bytes
+  completes 0. An unknown flag or `BUFFER_SELECT` is `-EINVAL`, more than
+  `INT32_MAX` bytes `-EINVAL`, an unconnected socket `-ENOTCONN`, and a
+  send after `SHUT_WR` `-EPIPE`. A zero-copy send's `NOTIF` is due when
   its segment arrives, or at once when the segment is lost. A zero-copy
   send on `AF_UNIX` completes `-EOPNOTSUPP` and still posts its `NOTIF`
   ([decisions/send-flag-rule](decisions/send-flag-rule.md)).
 - **Receive.** A `RECV` copies arrived bytes up to its buffer, and stops
   at a split boundary. With `BUFFER_SELECT` it fills the head buffer of
-  its group, from the unconsumed part on an `INCREMENTAL` ring. It reports
+  its group, from the unconsumed part on an `INCREMENTAL` ring, up to its
+  length when that is not 0. On an `INCREMENTAL` ring it reports
   `BUFFER_MORE` while that buffer keeps room. An empty or missing ring ends
-  the receive with `-ENOBUFS`. `PEEK` copies without consuming. A receive
-  completes 0 at the peer's `FIN` or after `SHUT_RD`, and `-ECONNRESET`
-  after a reset.
+  the receive with `-ENOBUFS`. `PEEK` copies without consuming the bytes.
+  A receive completes 0 at the peer's `FIN` or after `SHUT_RD`, and
+  `-ECONNRESET` after a reset; these end a multishot receive too. A
+  multishot receive needs `BUFFER_SELECT` and refuses `PEEK`;
+  `BUFFER_SELECT` refuses `FIXED_BUFFER`; these and an unknown flag are
+  `-EINVAL`, and an unconnected socket is `-ENOTCONN`.
+- **Shutdown.** `SHUT_WR` sends the `FIN` once, `SHUT_RD` ends the
+  receives, and both serve the socket's parked records at once. Another
+  `how` is `-EINVAL`, and an unconnected socket `-ENOTCONN`.
 - **Close and crash.** When the last reference to a connected socket goes
-  away, its end sends a `FIN` and closes. Bytes that later reach a closed
-  end reset the connection. A crash resets every connection of the node
+  away, its end sends a `FIN`, discards its unread bytes and closes. Data
+  that later reaches a closed end resets the connection. The last
+  reference to a listening socket resets its queued connections. A crash resets every connection of the node
   and drops its listeners, whose queued connections are reset too.
 - **Socket options.** `SO_KEEPALIVE`, and `TCP_NODELAY` on `AF_INET`, are
-  stored and change nothing. Another option is `-ENOPROTOOPT`. A
-  `GETSOCKOPT` at a level other than `SOL_SOCKET` is `-EOPNOTSUPP`
-  ([decisions/executor-conformance-cases](decisions/executor-conformance-cases.md)).
+  stored as an `int` flag and change nothing; `TCP_NODELAY` on `AF_UNIX`
+  is `-EOPNOTSUPP`. Another option is `-ENOPROTOOPT`. A `GETSOCKOPT` at a
+  level other than `SOL_SOCKET` is `-EOPNOTSUPP`
+  ([decisions/executor-conformance-cases](decisions/executor-conformance-cases.md));
+  it writes 0 or 1 and returns 4. A value shorter than an `int` is
+  `-EINVAL`, and a null `GETSOCKOPT` buffer `-EFAULT`.
 
 Each segment between two different nodes meets the faults in a fixed
 order, so the draws replay
@@ -358,8 +391,9 @@ order, so the draws replay
 2. **Drop.** With `drop_ppm`, the segment is held the same way.
 3. **Reset.** With `reset_ppm`, the segment is discarded and the `SEND`
    still completes with its length. Then the connection resets.
-4. **Corrupt.** With `corrupt_ppm`, one to three single-bit flips are
-   applied at drawn positions.
+4. **Corrupt.** With `corrupt_ppm`, a segment of at least one byte takes
+   one to three single-bit flips at drawn byte and bit positions. Two
+   flips of one bit cancel (open/sim-corrupt-flips-cancel).
 5. **Delay.** The arrival time is drawn from `[delay_min_ns,
    delay_max_ns]`. It is raised to the last arrival time on that end, which
    keeps the direction in order.
@@ -371,12 +405,15 @@ A held segment stalls its connection. A stall event resets the connection
 meanwhile is held too. Healing the partition does not unstall it.
 
 - `vsr_sim_partition` holds every segment in flight between the two nodes
-  and stalls their connections. `vsr_sim_isolate` partitions a node from
-  every other node.
+  and stalls their connections, when it cuts a pair not already cut;
+  bytes that already arrived stay readable. It ignores a node paired
+  with itself. `vsr_sim_isolate` partitions a node from every other node.
 - `vsr_sim_reset` resets every open connection between two nodes at once.
 - A reset frees both queues, and completes the parked records of both ends
-  with `-ECONNRESET`. Later records on either end get it too.
-- A `FIN` meets no fault, but a stall or a partition holds it.
+  with `-ECONNRESET`. Later records on either end get it too. A reset
+  connection not yet accepted leaves its listener's queue.
+- A `FIN` meets no drop, reset, corruption or split, but takes the drawn
+  delay, and a stall or a partition holds it.
 
 ### Disk
 
@@ -393,19 +430,33 @@ A block never written reads as zeros, as does a hole. The disk's used
 bytes count its allocated blocks.
 
 Paths resolve from the node root, or for a relative path from an open
-directory descriptor. They allow `.` and `..`. A component over 255 bytes
-is `-ENAMETOOLONG`.
+directory descriptor. They allow `.` and `..`; `..` of the root is the
+root. A component over 255 bytes is `-ENAMETOOLONG`, an empty path or a
+missing directory on the way `-ENOENT`, and a file on the way
+`-ENOTDIR`. A start descriptor that is not a directory is `-ENOTDIR`, a
+removed one `-ENOENT`, and `FIXED_FILE` on a path record `-EINVAL`.
 
 - `OPENAT` honours `O_CREAT`, `O_EXCL`, `O_TRUNC`, `O_DIRECTORY` and the
-  access mode. It opens a directory read-only.
+  access mode, and keeps the other flags for the data records. A new file
+  takes the mode in the record's `length` (masked to `07777`). It opens a
+  directory read-only (else `-EISDIR`), and `O_TRUNC` truncates only with
+  write access. `O_CREAT` with `O_DIRECTORY` of a missing name is
+  `-EINVAL`.
+- `MKDIRAT` creates an empty directory with the mode in `length`; an
+  existing name is `-EEXIST`.
 - `RENAMEAT` takes no flags. It replaces a target of the same kind (a
-  directory only when it is empty), and refuses to move a directory into
-  its own subtree.
-- `UNLINKAT` removes a file, or an empty directory with `AT_REMOVEDIR`. A
+  directory only when it is empty, else `-ENOTEMPTY`), and refuses to
+  move a directory into its own subtree (`-EINVAL`). The root, `.` or
+  `..` on either side is `-EBUSY`, and renaming a name onto itself does
+  nothing.
+- `UNLINKAT` removes a file, or an empty directory with `AT_REMOVEDIR`;
+  the wrong kind is `-EISDIR` or `-ENOTDIR`, and another flag `-EINVAL`. A
   removed directory that is still open stays until its last descriptor
   closes.
-- `STATX` reports the type, mode, size and `stx_blksize`, which is the
-  block size.
+- `STATX` reports the type, mode, size (0 for a directory) and
+  `stx_blksize`, which is the block size. With `AT_EMPTY_PATH` and an
+  empty path it reports the descriptor itself. A null result buffer is
+  `-EFAULT`.
 
 A data record applies its effect when its latency elapses. The latency is
 drawn from `[latency_min_ns, latency_max_ns]`, or from the fsync range for
@@ -413,28 +464,35 @@ drawn from `[latency_min_ns, latency_max_ns]`, or from the fsync range for
 records wait the same latency and meet no fault.
 
 - **Checks at start.** A read on a write-only description, or a write on a
-  read-only one, is `-EBADF`. With `O_DIRECT`, the offset and every length
-  must be multiples of the block size, else `-EINVAL`. The address is not
+  read-only one, is `-EBADF`. A data record on a directory is `-EISDIR`
+  and on a socket `-EINVAL`. A null buffer, or a `FIXED_BUFFER` one
+  outside its region, is `-EFAULT`; more than `INT32_MAX` bytes is
+  `-EINVAL`. With `O_DIRECT`, the offset and every length must be
+  multiples of the block size, else `-EINVAL`. The address is not
   checked, as the kernel bounces it
   ([decisions/executor-conformance-cases](decisions/executor-conformance-cases.md)).
-- **Errors.** With `error_ppm`, a `READ`, `WRITE`, their vectored forms,
-  `FALLOCATE` or `FSYNC` completes `-EIO` and changes nothing.
+  `FSYNC` takes only `DATASYNC`, and is `-EINVAL` on a socket.
+  `FALLOCATE` of 0 bytes or with a mode is `-EINVAL`.
+- **Errors.** With `error_ppm`, drawn when the latency elapses, a `READ`,
+  `WRITE`, their vectored forms, `FALLOCATE` or `FSYNC` completes `-EIO`
+  and changes nothing.
 - **Reads.** A read returns the bytes at completion time, short at the end
   of the file. With `bitrot_ppm`, per block read, one byte of the returned
   copy changes, and the result reports no error.
 - **Writes.** A write or `FALLOCATE` that needs new blocks past
   `capacity_bytes`, or that `enospc_ppm` picks, is `-ENOSPC` and changes
   nothing. A write marks its blocks written; with `O_DSYNC` or `O_SYNC`
-  they become durable at once. `FALLOCATE` takes mode 0 only, allocates
-  zeroed blocks and extends the size.
+  they become durable at once. `FALLOCATE` allocates zeroed blocks, which
+  are not marked written, and extends the size.
 - **Sync.** `FSYNC`, with or without `DATASYNC`, copies the file's
   unsynced blocks when it starts. It makes each copy durable when it
   completes, unless the block's durable copy is already newer or the file
-  was truncated since. A write submitted after the `FSYNC` started is not
-  covered. `FSYNC` of a directory changes nothing.
+  was truncated since. A write that completes after the `FSYNC` started is
+  not covered, even one submitted before it: only a `LINK` orders them.
+  `FSYNC` of a directory changes nothing.
 - **Crash.** Each block written since its last covering sync survives with
-  `unsynced_keep_ppm`; otherwise it reverts to its durable copy, or to
-  zeros. The size is not rolled back, so a torn append leaves zeros inside
+  `unsynced_keep_ppm`, and becomes durable; otherwise it reverts to its
+  durable copy, or to zeros. The size is not rolled back, so a torn append leaves zeros inside
   the file. A write whose latency had not elapsed never reached the disk,
   and is lost whole. Inodes with no name left, and directories already
   removed, are freed.
@@ -443,8 +501,10 @@ records wait the same latency and meet no fault.
 
 `vsr_sim_crash` does these steps in order:
 
-1. marks the node down and bumps its incarnation;
-2. resets the node's connections and drops its listeners;
+1. emits the crash trace event, marks the node down and bumps its
+   incarnation;
+2. resets the node's connections and drops its listeners, completing the
+   peers' parked records;
 3. verifies the source checksum of every record in flight and every
    provided buffer of its rings;
 4. drops its operations, completions, descriptors, slots, regions and
@@ -455,15 +515,17 @@ The memory of the node's records and provided buffers must therefore
 still be valid when the harness crashes it. The harness tears the engine
 down afterwards, as a process would. Crashing a crashed node is a no-op.
 
-`vsr_sim_restart` draws a new clock offset and returns a fresh handle over
-the same disk. For a live node or a bad index it returns NULL ops and
+`vsr_sim_restart` draws a new clock offset, clears the recorded wait,
+restarts the port count at 40000 and returns a fresh handle over the same
+disk. For a live node or a bad index it returns NULL ops and
 changes nothing. `vsr_sim_alive` reports whether a node is up.
 
 ### Ownership checks
 
 When a `WRITE`, `WRITEV` or `SEND` record is submitted, the world takes a
 checksum of the bytes it will read. It skips this when a `FIXED_BUFFER`
-address lies outside its region, since the record then fails at start.
+address lies outside its region, or a source is null, since the record
+then fails at start.
 The checksum is verified at the record's terminal completion, at the
 `NOTIF` of a zero-copy send, and at a crash. Destinations, such as those
 of `READ` and `RECV`, are not checked.
@@ -471,8 +533,8 @@ of `READ` and `RECV`, are not checked.
 A provided buffer's checksum covers the bytes the kernel still owns: the
 whole buffer, or on an `INCREMENTAL` ring what has not been delivered yet.
 It is taken when the buffer is provided and after each partial delivery.
-It is verified before each delivery into the buffer, when its ring is
-unregistered, and at a crash.
+It is verified before each delivery into the buffer (the ring's head),
+when its ring is unregistered, and at a crash.
 
 `provide` aborts when a buffer overlaps another buffer of the same call,
 the owned part of a buffer that any ring holds, or the source of a record
@@ -482,24 +544,30 @@ when a record is submitted and another when it completes.
 ### Inspection and trace
 
 The inspection functions read a node's disk by path from its root, with no
-faults and no time:
+faults and no time, whether the node is up or crashed:
 
 - `vsr_sim_file_read` returns what a read would return now, unsynced
   writes included.
 - `vsr_sim_file_read_durable` returns each block's durable copy, and zeros
   where there is none, up to the current size.
-- `vsr_sim_file_corrupt` inverts bytes in place. In a clean block the
-  change is durable; in a written block it is subject to the crash model,
-  like the write.
-- Directory listings are in `strcmp` order of the names.
+- `vsr_sim_file_corrupt` inverts bytes in place, up to the file's size; a
+  range past it changes nothing. In a clean block the change is durable;
+  in a written block it is subject to the crash model, like the write. A
+  hole it touches gets a block, which counts as used bytes without the
+  capacity check.
+- Directory listings are in `strcmp` order of the names. An entry reports
+  a file's size, and 0 for a directory.
 
 They draw nothing from the generator.
 
 The trace hook receives a borrowed event for each submission, completion,
 delivery, drop, corruption, reset, bit rot, torn block at a crash, crash,
-restart and clock move. A corruption is reported at arrival, on the first
-piece. The hook is called synchronously and must not call back into the
-world.
+restart and clock move. Every posted completion is traced, a `NOTIF` and
+a failed `PROVIDE` included, with its CQE flags in `bytes`. A delivery or
+corruption is reported per piece at arrival, a corruption on the first
+piece; a drop when a segment is held, at its send or at a partition; a
+reset once per live end. The hook is called synchronously and must not
+call back into the world.
 
 ## Edges
 
@@ -536,13 +604,25 @@ world.
   returns a count, 0 or -1. With a bad node index, `vsr_sim_ready`,
   `vsr_sim_alive` and `vsr_sim_inflight` return 0, `vsr_sim_address`
   returns a zeroed address, and the calls that return nothing do nothing.
+  For a crashed node `vsr_sim_ready` and `vsr_sim_inflight` return 0.
+- `vsr_sim_inflight` counts the records the node's executor still holds:
+  a multishot record until its last completion, a zero-copy send until
+  its `NOTIF`.
+- The inspection functions refuse a null world, path or output with
+  `-EINVAL`, and a name buffer too small for the entry's name with
+  `-EINVAL`; an entry index past the last is `-ENOENT`. The other
+  functions take the world and their pointers as given.
 - Executor operations return negative errnos, and records complete with
   them, as the executor contract says. A fault is one of those results,
   never an abort.
-- A misuse aborts the process with a line naming the node and the record's
-  `user_data`: an ownership violation, or a call through a stale or null
-  handle. So do memory exhaustion after creation and an internal
-  inconsistency, such as an object reference count going below zero.
+- A misuse aborts the process with a `vsr-sim: node N: ...` line naming
+  the node and a value: the record's `user_data` for a changed source or
+  one a provided buffer overlaps, the buffer id for a changed provided
+  buffer or two that overlap, 0 for a call through a stale or null handle
+  (a null handle names no node). An internal inconsistency, such as an
+  object reference count going below zero, aborts the same way.
+- Memory exhaustion or a size overflow after creation aborts with a
+  `vsr-sim: out of memory` or `allocation overflow` line, naming no node.
 
 ## Tests
 
@@ -560,9 +640,12 @@ world.
   - in forked children, the aborts for an ownership violation and for a
     stale handle.
 - `tests/integration/executor_conformance.c` runs one set of scenarios
-  over the simulation and over io_uring. It logs where their answers
-  differ within the contract.
-- `tests/integration/header.c` compiles `include/vsr-sim.h` on its own.
+  over the simulation and over io_uring, each in a forked child, and
+  prints some answers the contract leaves open (a short send's length,
+  which record a `BY_FD` cancel takes, the cancel of a completing write).
+- `tests/integration/header.c` includes `include/vsr-sim.h` and
+  `src/sim/sim.h`, after the other public headers, under the strict
+  compile flags; it checks no simulation layout.
 - The engine, stream, snapshot and seeded-cluster tests run on the world,
   through the harnesses in [testing.md](testing.md).
 
@@ -584,3 +667,9 @@ world.
 - Nothing bounds `offset_max_ns`, so a node clock can reach
   `VSR_NO_DEADLINE`, which `now` must stay below
   (open/sim-clock-offset-unbounded).
+- A node that has bound every port from 40000 to 65535 makes the next
+  ephemeral bind loop forever (open/sim-ephemeral-port-exhaustion).
+- A corruption fault can leave a segment's bytes intact while the trace
+  reports it (open/sim-corrupt-flips-cancel).
+- `vsr_sim_set_faults` checks nothing, so a model `vsr_sim_create` would
+  refuse takes effect as described under "The world and its nodes".
