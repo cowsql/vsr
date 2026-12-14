@@ -1159,9 +1159,10 @@ static void base_track(struct vsr_io *io, uint32_t replica);
  * slot stays open with the entry: base_track makes it the base slot once
  * the store's client base names the id (at once for a recovery load,
  * whose merge applies in base_end; when the held RESTORE or PUBLISH packs
- * otherwise, the entry being the pending base until then). An entry this
- * load created for an id the registry did not hold is freed unless the
- * file was found. */
+ * otherwise, the entry being the pending base until then). A failed load
+ * frees an entry with no file on disk and no op in progress: one this load
+ * created for an id the registry did not hold, even when its open found
+ * the file. */
 static void load_finish(struct vsr_io *io, uint32_t replica, int32_t status)
 {
     struct vsr_io_replica *rep = replica_of(io, replica);
@@ -1684,8 +1685,9 @@ int vsr_io_snapshots_serve(struct vsr_io *io, uint32_t stream,
     id.hi = request->snapshot_hi;
     id.lo = request->snapshot_lo;
     entry = entry_find(s, id);
-    /* A file is served once complete and published to the core: not while
-     * its CAPTURE is outstanding (a failed caller half discards it). */
+    /* A file is served once complete: not while its CAPTURE is outstanding
+     * (a failed caller half discards it). A fetched file is served once
+     * renamed, before its FETCH's caller half completes. */
     if (s->closed || entry == NULL ||
         (entry->state != VSR_IO_SNAPSHOT_WRITTEN &&
          entry->state != VSR_IO_SNAPSHOT_SYNCING &&

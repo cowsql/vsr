@@ -10,7 +10,7 @@ record's length before it decodes any change.
 - Bytes the codec rejects, or a change that contradicts the log, are
   `CORRUPT`.
 - An index at capacity is `FAILED`.
-- An empty log takes its bounds from the first change naming an op.
+- An empty log takes its bounds from the first APPEND, TRIM or RESTORE.
 
 Why: recovery replays through the same function as STOREs. The codec
 bounds neither a change's `offset + length` nor the descriptor area, so

@@ -13,6 +13,12 @@ Formerly: 107, 119
 - A SYNC or DROP of an entry whose kept slot is being released is taken,
   not refused. A SYNC cancels a RELEASE whose CLOSE is still to issue, and
   follows one in flight. A DROP's unlink waits for it.
+- A SYNC or DROP is answered `RETRY` only while another core op, or a job
+  other than a RELEASE (a base load), runs on its entry, or once the
+  module is closed. A DROP of an id the registry does not hold is also
+  `RETRY` when no registry entry is free. A SYNC or DROP of an entry being
+  written, fetched or dropped is `FAILED`, and so is a SYNC of an id the
+  registry does not hold.
 - A DROP of an id the registry does not hold is forwarded like any other
   and unlinks `clients-<id>`; `ENOENT` is success.
 - A DROP under a served stream completes `OK` at the caller's completion,
