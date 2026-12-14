@@ -23,9 +23,9 @@
  * of it can be routed at once (decisions/step-loop). A head event the core
  * finds INPUT_BLOCKED keeps its queue (MESSAGEs, or the caller's other events)
  * out of the rest of the poll, so TIME and the queues before it still
- * reach the core; an event the core refuses with EINVAL is dropped (the
- * caller's lease returned through a RELEASE op, a MESSAGE's engine lease
- * freed) and counted.
+ * reach the core; an event the core refuses with an error is dropped (the
+ * caller's lease returned through a RELEASE op, an engine lease freed) and
+ * counted.
  */
 
 #define NONE VSR_IO_INDEX_NONE
@@ -169,7 +169,7 @@ int vsr_io_complete(struct vsr_io *io, const struct vsr_io_cqe *cqes,
 /* A completion decided at once is fed to the core the replica's retry_ns
  * later (decisions/step-loop): the core re-sends at once on a failed SEND (its
  * peer is marked for a heartbeat), so feeding a refused SEND's RETRY in
- * the same poll turned an unauthorized destination into a hot loop; the
+ * the same poll would turn an unauthorized destination into a hot loop; the
  * delay makes it one attempt per retry_ns, the cadence the core retries
  * its protocol work at anyway. */
 static void complete_now(struct vsr_io_replica *replica, uint64_t op,
@@ -336,8 +336,9 @@ static void route_one(struct vsr_io_replica *replica, const struct vsr_op *op)
 
     switch ((enum vsr_op_type)op->type) {
     case VSR_OP_SEND:
-        /* RETRY means complete at once; OK completes later through the
-         * replica's completion ring (decisions/send-queue-rules). */
+        /* RETRY is decided at once and fed retry_ns later; OK completes
+         * through the replica's completion ring
+         * (decisions/send-queue-rules). */
         if (vsr_io_links_send(io, replica->index, op->id, op->data, op->arg) ==
             VSR_IO_RETRY) {
             complete_now(replica, op->id, VSR_IO_RETRY);
@@ -537,7 +538,7 @@ static void drop_lease(struct vsr_io_replica *replica, uint32_t lease)
     vsr_io_lease_release(replica, lease);
 }
 
-/* The head event of `segment` was refused with EINVAL: dropped. The
+/* The head event of `segment` was refused with an error: dropped. The
  * caller's lease goes back through a RELEASE op as one from the core
  * would; false (the event stays) when the forwarded ring has no room for
  * it. */
@@ -690,8 +691,9 @@ static bool replica_step(struct vsr_io *io, struct vsr_io_replica *replica,
     }
 }
 
-/* STATUS once per poll in which STATE_CHANGED was reported, and at
- * STOPPED ("STATUS and stats"); the status is copied into the ring entry
+/* STATUS once per poll in which STATE_CHANGED was reported, reaching
+ * STOPPED included ("STATUS and stats"); the status is copied into the
+ * ring entry
  * (decisions/replica-life-cycle), valid as long as any rail descriptor
  * (decisions/ready-made-loop). */
 static bool emit_status(struct vsr_io *io, struct vsr_io_replica *replica)

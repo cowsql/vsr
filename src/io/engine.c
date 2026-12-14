@@ -601,7 +601,7 @@ int vsr_io_init(const struct vsr_io_options *options,
     io->now = 0;
     io->wake_pending = 0;
     memset(&io->stats, 0, sizeof(io->stats));
-    /* The executor is opaque to the engine; nothing in it needs the ring. */
+    /* The executor is opaque to the engine; nothing sets this field. */
     io->uring = NULL;
     io->releases_rejected = 0;
     io->events_rejected = 0;
@@ -622,8 +622,9 @@ int vsr_io_init(const struct vsr_io_options *options,
     return VSR_OK;
 }
 
-/* Closing completes once every slot is free, every link FREE and no
- * stream active (decisions/detach-and-close and decisions/stream-early-ends);
+/* Closing completes once every slot is free, every link FREE, no stream
+ * active and no slot clear queued (decisions/detach-and-close and
+ * decisions/stream-early-ends);
  * the loop re-checks after each completion batch, poll and prepare. */
 void vsr_io_engine_check_closed(struct vsr_io *io)
 {
@@ -830,11 +831,13 @@ void vsr_io_engine_complete_later(struct vsr_io_replica *replica, uint64_t op,
 }
 
 /* Leases (docs/design/io/engine.md, "Leases"): an entry is a decode region
- * plus the slab reference or ring pin recorded for it. alloc records; the
- * caller takes the reference (a MESSAGE retains its receive slab, a cold LOAD
- * hands over the slab it acquired) and the store pins its ring range. release
- * drops the slab reference and frees the region; a ring pin is the store's,
- * released through vsr_io_store_release by the routing before this call. */
+ * plus the slab reference or ring pin recorded for it, if any: an entry may
+ * record neither (an empty or RECOVERY LOAD result, a snapshot checkpoint
+ * copy). alloc records; the caller takes the reference (a MESSAGE retains its
+ * receive slab, a cold LOAD hands over the slab it acquired) and the store
+ * pins a hot LOAD's ring range. release drops any slab reference and frees
+ * the region; a ring pin is the store's, released through
+ * vsr_io_store_release by the routing before this call. */
 uint32_t vsr_io_lease_alloc(struct vsr_io_replica *replica, uint32_t slab,
                             uint32_t pin)
 {

@@ -23,9 +23,11 @@
  * with it using the core's own vocabulary: an ENGINE (struct vsr_io) hosts one
  * or more REPLICAS (struct vsr_io_replica), each binding one core instance to
  * one store. Ops the engine can execute itself (SEND, LOAD, STORE, SYNC,
- * RECLAIM, network buffer RELEASE) never reach the caller; ops that belong to
- * the application (APPLY, READ_READY, snapshot work, REPLY, RELEASE of
- * application buffers) are forwarded verbatim and completed through events.
+ * RECLAIM, RELEASE of the engine's own leases) never reach the caller; ops
+ * that belong to the application (APPLY, READ_READY, SNAPSHOT_INSTALL,
+ * REPLY, RELEASE of application leases) are forwarded verbatim and
+ * completed through events, and the other snapshot ops are joint work of
+ * the engine and the application (see "Application boundary").
  *
  * Ownership rules of vsr.h apply unchanged: leases pin input graphs, ops pin
  * output graphs, and every op except RELEASE and the informational kinds
@@ -36,9 +38,13 @@
  *
  * Platform: Linux >= 6.18, driven through the io_uring syscalls directly
  * (no liburing; the library depends on libc alone). Required features are
- * used without fallbacks; vsr_io_uring_init probes the kernel once and fails
- * with -ENOSYS on an older one. See docs/design/io/overview.md for the design
- * and docs/design/decisions/ for the rationale behind it.
+ * used without fallbacks. vsr_io_uring_init probes the kernel once and fails
+ * with -ENOSYS on a kernel without io_uring or lacking a feature its checks
+ * cover. Those checks stop at Linux 6.15: a kernel between that and the
+ * baseline passes init, then fails the records that need a feature it lacks
+ * (docs/design/open/uring-baseline-unchecked-features.md). See
+ * docs/design/io/overview.md for the design and docs/design/decisions/ for
+ * the rationale behind it.
  */
 
 #define VSR_IO_API_VERSION 1u  /* Source API of this header. */
@@ -68,9 +74,9 @@
  * completion.
  *
  * Ownership of user_data: the top byte is the OWNER tag. The engine uses the
- * tag from vsr_io_options.owner (default 0); the caller uses any other tag for
- * its own records and dispatches completions by tag, so one executor serves
- * the library and the application in the same loop.
+ * tag in vsr_io_options.owner (0 is a tag like any other); the caller uses
+ * any other tag for its own records and dispatches completions by tag, so
+ * one executor serves the library and the application in the same loop.
  * ---------------------------------------------------------------------- */
 
 #define VSR_IO_OWNER_SHIFT 56
@@ -270,10 +276,11 @@ struct vsr_io_executor {
 
 /*
  * Production executor over one io_uring instance. The ring is created with
- * SINGLE_ISSUER and DEFER_TASKRUN, a registered ring descriptor, and the CQ
- * size below; its rings are the kernel's pages, mapped by init and unmapped
- * by deinit. wake uses an eventfd polled by the ring. sqpoll_idle_ms > 0
- * selects SQPOLL; napi_busy_poll_us > 0 registers
+ * SINGLE_ISSUER, a registered ring descriptor, and the CQ size below; its
+ * rings are the kernel's pages, mapped by init and unmapped by deinit. wake
+ * uses an eventfd polled by the ring. sqpoll_idle_ms > 0 selects SQPOLL
+ * (pinned to sqpoll_cpu unless UINT32_MAX); without it the ring runs
+ * DEFER_TASKRUN, which SQPOLL excludes. napi_busy_poll_us > 0 registers
  * NAPI busy polling. IOPOLL rings cannot serve sockets and are not created
  * here. file_slots and buffer_regions size the sparse registered tables;
  * the memory of a provided-buffer ring is the caller's, handed to
@@ -299,9 +306,12 @@ struct vsr_io_need {
 int vsr_io_uring_layout(const struct vsr_io_uring_options *options,
                         struct vsr_io_need *need);
 /* memory must satisfy the layout; returns OK or a negative errno: -ENOSYS
- * for a kernel without io_uring or older than the baseline, -EPERM when
- * io_uring is disabled for the caller, -EINVAL for options the kernel
- * refuses. */
+ * for a kernel without io_uring or lacking a feature init's checks cover,
+ * -EPERM when io_uring is disabled for the caller, -EINVAL for options the
+ * kernel refuses. The baseline is Linux >= 6.18, but the checks stop at
+ * Linux 6.15: a kernel between that and the baseline passes init, then fails
+ * the records that need a feature it lacks
+ * (docs/design/open/uring-baseline-unchecked-features.md). */
 int vsr_io_uring_init(void *memory, size_t size,
                       const struct vsr_io_uring_options *options,
                       struct vsr_io_executor *out);
@@ -419,7 +429,9 @@ struct vsr_io_options {
     uint32_t buffer_region_base; /* the engine may use; the caller keeps */
     uint16_t buffer_group;       /* the rest for itself. */
     uint8_t owner;               /* user_data owner tag of the engine. */
-    uint8_t nodelay;             /* TCP_NODELAY on every link (default 1). */
+    uint8_t nodelay;             /* Nonzero: TCP_NODELAY on every link, its
+                                    result ignored (none on a dialed AF_UNIX
+                                    link); 0: none. No default. */
     uint64_t connect_backoff_ns; /* Initial redial delay; doubles to 16x. */
     uint64_t handshake_timeout_ns;
     uint64_t idle_timeout_ns;     /* Close a link idle this long; 0 never. */
@@ -428,7 +440,9 @@ struct vsr_io_options {
     uint32_t send_coalesce_bytes; /* Gather up to this many bytes per send. */
     uint32_t zero_copy_bytes;     /* Sends at or above use SEND_ZERO_COPY. */
     uint32_t stream_chunk_bytes;  /* Bulk stream frame payload. */
-    uint32_t cache_line_bytes;    /* Power of two; 0 selects 64. */
+    uint32_t cache_line_bytes;    /* Power of two or 0, else EINVAL; the
+                                     engine's layout does not use it
+                                     (open/engine-cache-line-unused). */
     uint32_t reserved;
 };
 
@@ -550,8 +564,9 @@ int vsr_io_node_status(const struct vsr_io *io, uint64_t node,
  * if a SYNC is pending, one flush; receives and accepts re-armed; recycled
  * slabs provided. The engine arms no timer of its own: every engine
  * deadline (core deadlines, dial backoff, handshake and idle timeouts,
- * flush interval, sync delay, stream inactivity) is reported as the
- * *deadline_ns of vsr_io_prepare, which the loop passes to submit_and_wait.
+ * flush interval, sync delay, stream inactivity, clients-file retries,
+ * completions it holds back) is reported as the *deadline_ns of
+ * vsr_io_prepare, which the loop passes to submit_and_wait.
  * The iteration is therefore the batching boundary, and wait_min_ns/want
  * in step 4 trade latency for batching.
  * now_ns is read once per iteration from the executor and shared by caller
@@ -582,7 +597,8 @@ int vsr_io_poll(struct vsr_io *io, uint64_t now_ns, struct vsr_io_op *ops,
 int vsr_io_submit(struct vsr_io *io, const struct vsr_io_event *events,
                   uint32_t count, uint32_t *consumed);
 /* Fills at most capacity records (at least 5: EINVAL below); *deadline_ns
- * is the earliest engine deadline or VSR_NO_DEADLINE, and must reach
+ * is the earliest engine deadline or VSR_NO_DEADLINE, or the engine's
+ * current time when the records filled capacity, and must reach
  * submit_and_wait. Records left over stay queued. The four calls above
  * never call the executor: registration work goes out as FILES_UPDATE and
  * PROVIDE records (decisions/pure-engine-primitives). */
@@ -978,8 +994,8 @@ int vsr_io_replica_layout(const struct vsr_io *io,
  * Initializes the core in the metadata region, opens or creates the store
  * according to core.start_mode, and starts driving the instance on the next
  * poll. Returns OK, EINVAL (also for a cluster another attached replica
- * runs), ELIMIT, EBUSY when limits.replicas is reached, or a negative errno
- * from registering the tail. The cluster's authorizations should be in
+ * runs, or a closing engine), ELIMIT, EBUSY when limits.replicas is
+ * reached, or a negative errno from registering the tail. The cluster's authorizations should be in
  * place first; peers that are not yet authorized are dialed once they are.
  * After a STOP event the replica refuses REQUEST, CLIENT_QUERY, READ and
  * CHECKPOINT with EINVAL and takes no more MESSAGEs or served files.
@@ -991,7 +1007,8 @@ int vsr_io_attach(struct vsr_io *io,
                   struct vsr_io_replica **out);
 /* Only after the STATUS op reporting STOPPED, once the store's own
  * write-behind writes and flushes have completed and no op naming the
- * replica waits to be polled: closes the store files and releases the tail
+ * replica waits to be polled: closes the store (the next prepare empties
+ * the file slots of its log and clients files) and releases the tail
  * registration. EBUSY otherwise; keep driving the loop. The regions are the
  * caller's again; vsr_io_replica_core still returns the core, for
  * vsr_deinit. */

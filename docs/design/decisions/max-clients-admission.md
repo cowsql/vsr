@@ -12,13 +12,15 @@ invariant that admission keeps from firing.
 Admission counts every client in the table, in-flight incarnations
 included. An incarnation is in flight from its admission until it is
 indexed or replied to; the store keeps that as a flag in the client table
-entry (decisions/admission-in-flight-flag), and a REPLY of any status ends
-it (decisions/routing-details).
+entry (decisions/admission-in-flight-flag). Indexing the request ends
+it, and so does a REPLY whose status is not OK, BUSY included
+(decisions/routing-details).
 
 Admission is a side effect, so `vsr_io_submit` checks it last, after its
 `EINVAL` refusals and after the room in the event ring
 (decisions/caller-event-rings): a REQUEST the ring refuses never takes a
-client-table place.
+client-table place. One the core refuses at its step keeps the place it
+took (open/engine-refused-request-holds-admission).
 
 Why: Fencing a replica when a table fills is a time bomb under connection
 churn. Admission at the primary keeps every replica within the limit.

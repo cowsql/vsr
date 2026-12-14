@@ -29,18 +29,23 @@ This document holds three things:
 1. **libc alone.** The executor calls `io_uring_setup`, `io_uring_enter`
    and `io_uring_register` through `syscall(2)`. Its only io_uring
    declarations are the vendored UAPI headers in `src/io/uapi`. Static
-   assertions in `uring.c` pin the offset and size of every kernel
-   structure field it uses (decisions/io-uring-baseline).
+   assertions in `uring.c` pin the layout it relies on: the size of each
+   io_uring structure it exchanges with the kernel (for `io_uring_probe`,
+   the offset of its op array), and the offsets of the SQE fields and of
+   selected fields of the others (decisions/io-uring-baseline).
 2. **One check at init, then no probing and no fallback.** Init requires
    every feature bit in `REQUIRED_FEATURES` and every opcode in
    `required_opcodes`, and refuses a kernel that lacks one with `-ENOSYS`.
-   No later path tests the kernel's version or features.
+   No later path tests the kernel's version or features. Those checks
+   stop at what Linux 6.15 has (open/uring-baseline-unchecked-features).
 3. **The ring's memory is the kernel's.** The SQ and CQ rings and the SQE
    array are mapped from the ring descriptor and unmapped before it is
    closed. The caller's region holds executor state and tables only
    (decisions/ring-memory-is-the-kernels).
-4. **Ring words are shared-memory atomics.** The words the kernel writes
-   (SQ head, CQ tail, SQ flags) are read with acquire loads. The words this
+4. **Ring words are shared-memory atomics.** The kernel's SQ head and CQ
+   tail are read with acquire loads where they guard entries: a free SQ
+   slot, a posted CQE. Its SQ flags are a relaxed hint, read after a full
+   fence where `SQPOLL`'s `NEED_WAKEUP` must not be missed. The words this
    side writes (SQ tail, CQ head, a buffer ring's tail) are published with
    release stores, after the entries they cover are written.
 5. **Every record ends in completions the contract counts.** A record the
@@ -63,7 +68,8 @@ This document holds three things:
    `user_data` `UINT64_MAX`, which no record may carry.
 10. **A fatal ring error is sticky.** Once `submit_and_wait` or `reap` has
     met one, every later `submit_and_wait` returns it, and `reap` makes no
-    more enter calls.
+    more enter calls but still copies what the CQ holds. The registration
+    calls do not consult it.
 
 ## How it works
 
@@ -90,8 +96,15 @@ The design relies directly on these kernel features: multishot accept and
 receive, provided-buffer rings with incremental consumption, zero-copy send
 from registered buffers, vectored fixed-buffer disk reads and writes, the
 extended wait argument with a minimum wait, bind and listen as ring
-operations, direct descriptors and peek receives. Registered wait regions
-are not used: the wait argument is a stack structure per call. Zero-copy
+operations, direct descriptors and peek receives. It also uses vectored
+sends (`IORING_SEND_VECTORIZED`), injected NOP results
+(`IORING_NOP_INJECT_RESULT`), the socket command for socket options, the
+buffer-ring status query (`IORING_REGISTER_PBUF_STATUS`), synchronous
+cancel (`IORING_REGISTER_SYNC_CANCEL`) and NAPI registration with a
+tracking mode. Init checks opcodes and feature bits only, not the SQE
+flags and register calls among these
+(open/uring-baseline-unchecked-features). Registered wait regions are not
+used: the wait argument is a stack structure per call. Zero-copy
 receive is not used (open/uring-zero-copy-receive), nor are splice and
 pipes (decisions/no-splice).
 
@@ -146,8 +159,10 @@ Init then:
 2. checks the feature bits;
 3. maps both rings in one mapping at `IORING_OFF_SQ_RING` and the SQEs at
    `IORING_OFF_SQES`, and resolves the ring words from the offsets setup
-   returned. With `NO_SQARRAY` there is no index array: ring index `i` is
-   `sqes[i & mask]`;
+   returned. The kernel rounds both ring sizes up to powers of two; ring
+   sizes other than the rounded options, or ring-word offsets outside the
+   mapping, are `-EINVAL`. With `NO_SQARRAY` there is no index array: ring
+   index `i` is `sqes[i & mask]`;
 4. registers the ring descriptor (`IORING_REGISTER_RING_FDS`); every later
    enter and register call goes through the registered index.
    `REGISTERED_FD_ONLY` is not used, because `vsr_io_uring_fd` must return
@@ -158,7 +173,8 @@ Init then:
    NAPI ids of the sockets it polls);
 7. creates the wake eventfd and submits its multishot poll.
 
-A failure at any step closes what was opened and returns the errno.
+A failure at any step closes what was opened, as deinit does, and returns
+the errno.
 
 ### Translation
 
@@ -185,19 +201,28 @@ do not give:
 - **Flag scope.** `FIXED_BUFFER`, `BUFFER_SELECT` and `DIRECT` on an
   opcode that does not take them, an unknown record flag, an `op_flags`
   bit unknown to an opcode with its own flags (RECV, SEND, ACCEPT, FSYNC,
-  TIMEOUT, CANCEL), or more than 1024 vectors (`UIO_MAXIOV`), are
-  `-EINVAL`.
+  TIMEOUT, TIMEOUT_UPDATE, CANCEL), or more than 1024 vectors
+  (`UIO_MAXIOV`), are `-EINVAL`.
+- **Shapes.** Also `-EINVAL`: `FIXED_BUFFER` with `BUFFER_SELECT`; a
+  multishot receive without `BUFFER_SELECT`; `SKIP_SUCCESS` on a multishot
+  receive or accept or a zero-copy send; a multishot `DIRECT` accept that
+  names its slot; a negative `fd2` under `DIRECT` other than
+  `VSR_IO_SLOT_ALLOC`; a `TIMEOUT_UPDATE` with `addr2` NULL; a `length`
+  above `INT_MAX` on SOCKET, LISTEN, SHUTDOWN and the socket options, or an
+  `offset` above it on SOCKET. A `CLOSE` with `FIXED_FILE` and a negative
+  slot is `-EBADF`.
 - **Sends.** `SEND` always carries `MSG_NOSIGNAL`. `SEND` and a
   non-selecting `RECV` carry `MSG_WAITALL` under `LINK`, so a short
   transfer fails the chain. Zero-copy sends are `SEND_ZC`, or `SENDMSG_ZC`
   when vectored from a registered region.
-- **Per-slot tables.** The kernel reads a `TIMEOUT`'s timespec and a
-  `SENDMSG_ZC`'s `msghdr` when it consumes the SQE, not when it is
-  written. Both live in tables indexed like the SQ ring.
+- **Per-slot tables.** The kernel reads the timespec of a `TIMEOUT` or a
+  `TIMEOUT_UPDATE` and a `SENDMSG_ZC`'s `msghdr` when it consumes the SQE,
+  not when it is written. Both live in tables indexed like the SQ ring.
 - **Direct slots.** A `DIRECT` record that names its slot completes with 0
   in the kernel. The executor remembers its `user_data` and slot until the
-  completion and reports the slot as the result. A full table makes the
-  record fail with `-EAGAIN`.
+  completion and reports the slot as the result. A full table
+  (`cq_entries` entries) makes the record fail with `-EAGAIN`. A
+  `SKIP_SUCCESS` record is not remembered: its success posts nothing.
 - **Receives.** A `BUFFER_SELECT` receive carries
   `IORING_RECVSEND_POLL_FIRST`, so the kernel selects the buffer at a
   delivery and an empty ring is `-ENOBUFS` then, never at arming
@@ -233,13 +258,14 @@ with `-EINVAL` before writing anything. Then it:
    on the stack, holding the relative timeout to the deadline.
 
 Inside the batching window (`min_wait_ns`) the wait asks for `want`
-completions and sets `min_wait_usec` to the window's end, so the kernel
-returns there once one completion exists. With no deadline, the window's
-end is the timeout instead, since the kernel's minimum alone would act as
-one. After the window, each wait asks for one completion more than are
-present, so a wake (a single completion) always ends it. `-ETIME` and
-`-EINTR` loop. `-EAGAIN` and `-EBUSY` return 0, because completions must
-be reaped first.
+completions. With a deadline past the window, it sets `min_wait_usec` to
+the window's end, so the kernel returns there once one completion exists.
+With no deadline, the window's end is the timeout instead, since the
+kernel's minimum alone would act as one; with a deadline inside the
+window, the deadline is the timeout. Outside a window, each wait asks for
+one completion more than are present, so a wake (a single completion)
+always ends it. `-ETIME` and `-EINTR` loop. `-EAGAIN` and `-EBUSY` return
+0, because completions must be reaped first.
 
 ### Reaping
 
@@ -255,11 +281,12 @@ and a wake poll whose multishot ended is re-armed by the next
 
 - `register_files`: `IORING_REGISTER_FILES2`, sparse. The kernel refuses a
   table larger than `RLIMIT_NOFILE` with `-EMFILE`; the executor then
-  raises the soft limit by the table's size, within the hard limit, and
-  retries once.
-- `update_file`: `IORING_REGISTER_FILES_UPDATE` of one slot. The table
-  holds its own reference, so the executor closes the caller's descriptor
-  once it is installed.
+  raises the process's soft limit by the table's size, within the hard
+  limit, and retries once. The raised limit stays.
+- `update_file`: `IORING_REGISTER_FILES_UPDATE` of one slot; a result
+  other than one slot updated is `-EINVAL`. The table holds its own
+  reference, so the executor closes the caller's descriptor once it is
+  installed.
 - `register_buffers` and `update_buffer`: `IORING_REGISTER_BUFFERS2`,
   sparse, and `IORING_REGISTER_BUFFERS_UPDATE` with a zero tag. The
   executor keeps each region for the `FIXED_BUFFER` checks.
@@ -273,7 +300,8 @@ and a wake poll whose multishot ended is re-armed by the next
 
 ### Clock, entropy and wake
 
-`now` is `CLOCK_MONOTONIC`, kept below `VSR_NO_DEADLINE`. `random` is
+`now` is `CLOCK_MONOTONIC`, kept below `VSR_NO_DEADLINE`, and 0 if
+`clock_gettime` fails. `random` is
 `getrandom(2)`. `wake` writes 1 to the eventfd, from any thread; the
 ring's multishot `POLL_ADD` on it posts the completion that ends a wait.
 The write's `EAGAIN` is ignored: a saturated counter means a wake is
@@ -360,7 +388,7 @@ another thread:
 | --- | --- |
 | `register_files(slots)` | A sparse table of `slots` empty entries, once: a second call is `-EBUSY`; 0 slots, or more than the executor's limit, `-EINVAL` |
 | `update_file(slot, fd)` | Installs `fd`, which the executor then owns; `CLOSE` with `FIXED_FILE`, or `update_file(slot, -1)`, closes it, though records pending on it keep the object as under CLOSE. `-EBADF` for a bad `fd`; `-EINVAL` for a slot outside the table or before registration. The engine installs through `FILES_UPDATE` records instead |
-| `register_buffers(regions)` | A sparse table, once: a second call is `-EBUSY` |
+| `register_buffers(regions)` | A sparse table, once: a second call is `-EBUSY`; 0 regions, or more than the executor's limit, `-EINVAL` |
 | `update_buffer(index, region)` | Installs or clears (`NULL`) a region; `-EINVAL` for an index outside the table or before registration. Replacing a region a pending record uses is a caller error: the simulation answers `-EBUSY`, the ring 0, and the kernel keeps the old registration alive until those records complete |
 | `buffer_ring(group, entries, flags, memory)` | Registers ring `group` of `entries` (a power of two, at most 32768) over `memory`: page-aligned, at least `16 * entries` bytes, the caller's again once the ring is unregistered by `entries == 0`. `INCREMENTAL` selects incremental consumption. A registered group: `-EEXIST`; unregistering an unknown group: `-ENOENT`; bad arguments: `-EINVAL`. The ring holds 8 groups and refuses a ninth with `-ENOSPC`. Unregistering with receives pending is allowed: the buffers are the caller's at once, and each pending receive ends with `-ENOBUFS` at its next delivery |
 | `provide(group, buffers, count)` | Appends buffers at the ring's tail; ids are the caller's, 16-bit. A full ring: `-ENOSPC`; an unknown group: `-ENOENT`. The engine provides through `PROVIDE` records; the call serves a caller's own rings |
@@ -406,16 +434,20 @@ thread in the simulation.
 
 - **Init** refuses, with nothing left open: `-EINVAL` for a bad region or
   options, or options the kernel refuses; `-ENOSYS` for a kernel without
-  io_uring or older than the baseline; `-EPERM` when io_uring is disabled
-  for the caller; any other errno of setup, mapping, registration or the
-  eventfd as it came.
+  io_uring or lacking a feature init's checks cover
+  (open/uring-baseline-unchecked-features); `-EPERM` when io_uring is
+  disabled for the caller; any other errno of setup, mapping, registration
+  or the eventfd as it came.
 - **A record's failure** is its completion's result. A record the
   translation rejects completes through an injected NOP in its place
   (invariant 5). `PROVIDE` failures complete the same way, unchained.
-- **A ring failure** is fatal: in `submit_and_wait`, an enter or SQ wait
-  that fails with anything but `-EINTR`, `-ETIME`, `-EAGAIN` or `-EBUSY`,
-  or an SQ that an enter cannot empty; in `reap`, an enter that fails with
-  anything but `-EINTR`, `-EAGAIN` or `-EBUSY`. It is kept for every later
+- **A ring failure** is fatal: in `submit_and_wait`, the batch's last
+  enter or a wait that fails with anything but `-EINTR`, `-ETIME`,
+  `-EAGAIN` or `-EBUSY`; a mid-batch flush that fails with any errno, or
+  leaves the SQ short of room without `SQPOLL` (`-EBUSY`); an SQ wait that
+  fails with anything but `-EINTR` (open/uring-midbatch-flush-errors); in
+  `reap`, an enter that fails with anything but `-EINTR`, `-EAGAIN` or
+  `-EBUSY`. It is kept for every later
   call (invariant 10). `vsr_io_run` returns it; what the batch's records
   became is open (open/engine-submit-failure).
 - **Registration calls** return their errno and leave the executor's
@@ -443,7 +475,9 @@ thread in the simulation.
 - `tests/integration/executor_conformance` runs the contract over the
   simulation and three ring columns, `uring`, `uring-sqpoll` and
   `uring-napi`, and through the fault-injecting wrapper at rate zero over
-  each executor. Loopback sockets carry no NAPI id, so the NAPI runs cover
+  each executor; over the wrapper alone, `faulty_rates` turns every fault
+  on and checks each kind was injected and every byte still arrived.
+  Loopback sockets carry no NAPI id, so the NAPI runs cover
   the registration and every path with busy polling on, not the polling of
   a device queue.
 
@@ -464,3 +498,9 @@ thread in the simulation.
 - The contract leaves some record shapes open, and the two executors
   answer them differently (open/executor-unsettled-shapes).
 - The ring holds at most 8 buffer-ring groups (`VSR_IO_URING_GROUPS`).
+- Init admits kernels from 6.15 that pass its checks but lack a feature
+  the executor uses (open/uring-baseline-unchecked-features).
+- A `FILES_UPDATE` whose `offset + length` wraps 64 bits escapes the
+  table check (open/uring-files-update-offset-wrap).
+- An enter error is transient at the end of a batch and fatal in its
+  middle (open/uring-midbatch-flush-errors).

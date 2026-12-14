@@ -3,9 +3,10 @@
 Governs: `src/io/engine.c`, `src/io/engine.h`, `src/io/replica.c`, `include/vsr-io.h`
 Formerly: 49
 
-`vsr_io_detach` returns `EBUSY` while a record of the replica is in
-flight: a store write, flush, superblock write, file operation, cold read
-or recovery read, or a file operation of the snapshot module. It is also
+`vsr_io_detach` returns `EBUSY` until the STATUS op that reports the
+replica STOPPED, and while a record of the replica is in flight: a store
+write, flush, superblock write, file operation, cold read or recovery
+read, or a file operation of the snapshot module. It is also
 `EBUSY` while the snapshot module serves, writes or reads a clients file,
 while a forwarded op in the ring names the replica, while the store holds
 packed bytes not yet written, or while a deferred completion waits

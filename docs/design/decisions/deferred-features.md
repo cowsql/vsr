@@ -3,8 +3,7 @@
 Governs: `include/vsr-io.h`, `src/io/link.c`, `src/io/store.c`
 Formerly: 23
 
-The first version leaves out these, each an addition behind an existing
-seam:
+The library leaves out these, each an addition behind an existing seam:
 
 - a store-only ring with IOPOLL for polled NVMe access;
 - zero-copy receive (`RECV_ZC`), which needs NIC support for header and
@@ -20,8 +19,8 @@ seam:
 - TLS helpers. TLS plugs in through `VSR_IO_HANDSHAKE_EXTERNAL` or
   `vsr_io_adopt`, with kTLS on the socket.
 
-Why: each is an addition behind an existing seam, and none is needed for the
-first version.
+Why: each is an addition behind an existing seam, and no user needs any of
+them yet.
 
 Rejected: including them now. Each would add code, contract and tests with
 no user yet.
