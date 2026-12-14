@@ -601,7 +601,7 @@ int vsr_io_init(const struct vsr_io_options *options,
     io->now = 0;
     io->wake_pending = 0;
     memset(&io->stats, 0, sizeof(io->stats));
-    /* The executor is opaque to the engine; nothing in it needs the ring. */
+    /* The executor is opaque to the engine; nothing sets this field. */
     io->uring = NULL;
     io->releases_rejected = 0;
     io->events_rejected = 0;
@@ -622,8 +622,9 @@ int vsr_io_init(const struct vsr_io_options *options,
     return VSR_OK;
 }
 
-/* Closing completes once every slot is free, every link FREE and no
- * stream active (decisions/detach-and-close and decisions/stream-early-ends);
+/* Closing completes once every slot is free, every link FREE, no stream
+ * active and no slot clear queued (decisions/detach-and-close and
+ * decisions/stream-early-ends);
  * the loop re-checks after each completion batch, poll and prepare. */
 void vsr_io_engine_check_closed(struct vsr_io *io)
 {
