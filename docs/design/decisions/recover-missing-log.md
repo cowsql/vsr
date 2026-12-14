@@ -24,7 +24,8 @@ Why:
   the first STORE would hold that STORE anyway.
 - A crash before the first SYNC's flush could lose the superblocks or the
   header, leaving a log that recovery calls `CORRUPT` although nothing was
-  acknowledged.
+  acknowledged. A crash during the creation itself still can
+  (open/store-creation-not-crash-safe).
 
 Rejected:
 

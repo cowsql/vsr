@@ -13,13 +13,17 @@ never splits or resubmits one. `vsr_io_store_check` requires:
   bytes.
 
 A write or superblock completion that is short or negative is a write
-error, handled by `on_write_error`:
+error, and so is a failed flush (a short superblock completion is not
+yet treated so: open/store-short-superblock-write). It is handled by
+`on_write_error`:
 
 - FENCE: the store fences.
-- CONTINUE, replicated mode only: the store goes memory-only. It stops
-  writing, growing and rewriting the superblock, and slots grow in the
-  table without FALLOCATE. Every SYNC still queued, and every later one a
-  completed flush doesn't already satisfy, completes `FAILED`.
+- CONTINUE, meant for replicated mode: the store goes memory-only. It
+  stops writing, flushing, growing and rewriting the superblock, and
+  slots grow in the table without FALLOCATE. Every SYNC still queued, and
+  every later one a completed flush doesn't already satisfy, completes
+  `FAILED`. The store doesn't check the durability mode: under
+  `VSR_DURABLE` the next SYNC fails, which fences the replica.
 
 A write, flush or superblock error while the log is being created fences
 the store under CONTINUE as under FENCE. The RECOVERY load, or the STOREs

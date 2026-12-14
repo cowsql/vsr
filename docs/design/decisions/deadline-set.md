@@ -5,10 +5,14 @@ Formerly: io-design 40
 
 The engine never arms a kernel timer for itself. Every engine deadline
 (core deadlines, dial backoff, handshake and idle timeouts, the flush
-interval, the sync delay, stream inactivity) is an entry of one deadline
-set. `vsr_io_prepare` reports the earliest entry as its deadline, which
-the loop passes to the executor's wait, and `vsr_io_poll` drains the
-entries that are due, dispatching each to its owner.
+interval, the sync delay, stream inactivity, the snapshot module's step
+retry) is an entry of one deadline set. `vsr_io_prepare` reports the
+earliest entry as its deadline, unless a deferred completion is due
+sooner (decisions/step-loop), and the loop passes it to the executor's
+wait. `vsr_io_poll` drains the entries that are due. It dispatches the
+link, dial and stream entries to their modules. The core, flush, sync and
+snapshot entries need no dispatch, since the poll's TIME event and the
+store's and snapshot module's polls check them.
 
 How handles are numbered and ties break: decisions/deadline-tie-break.
 How entries armed while completions are processed are moved to the next

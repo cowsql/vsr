@@ -6,10 +6,11 @@ Formerly: io-design 109, 118, 122, 123
 Writing:
 
 - A chunk's bytes are copied into the reader and verified as they arrive:
-  the header; every record, bounded by `result_bytes` and, when the file
-  size is known, by the bytes left before the trailer; then the file's
-  crc and the trailer's count, with nothing after the trailer
-  (decisions/joint-snapshot-ops).
+  the header; every record, bounded by `result_bytes` and by the slab;
+  then the file's crc and the trailer's count, with nothing after the
+  trailer (decisions/joint-snapshot-ops). A base load, which knows the
+  file's size, also bounds each record by the bytes left before the
+  trailer.
 - The bytes are written to `clients-<id>.tmp` at their offset, one write
   at a time, in arrival order. Each DATA op is completed when its own write
   completes, or all at once once the fetch failed.
@@ -20,11 +21,13 @@ Outcomes:
 
 - Received bytes that fail verification complete the FETCH `FAILED`: a
   record CRC, the trailer, the file's crc, a record too long for a slab,
-  an END short of the trailer, or a source's `CORRUPT` END. `CORRUPT` is
+  an END short of the trailer, a chunk out of order or beyond the window,
+  or a source's `CORRUPT` END. `CORRUPT` is
   kept for damage to the replica's own files: base loads, its captures,
   recovery.
 - A FETCH whose caller fails discards the file only when the op's own
-  stream wrote it (`transferred`). A FETCH of an id the module already
+  stream wrote it (`transferred`) and no load has adopted it yet
+  (`sequence` 0). A FETCH of an id the module already
   holds transfers nothing and keeps the file whatever its caller answers.
 
 Deadlines:
@@ -32,8 +35,8 @@ Deadlines:
 - An outcome the module decides in its prepare arms the replica's CAPTURE
   deadline at `io->now`, so the loop polls and prepares again at once.
   These are a serve refused for want of a file slot or a name, a SYNC
-  failed at a failed directory, a record whose name does not fit, and a
-  capture whose base file is closed.
+  failed at a failed directory, a record or a directory whose name does
+  not fit, and a capture whose base file is closed.
 - A wait for a slab, a slot or a file operation, wherever it happens, arms
   that deadline a millisecond ahead, and keeps arming it while it waits.
 
