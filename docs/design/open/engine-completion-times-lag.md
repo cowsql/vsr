@@ -4,10 +4,10 @@ Kind: gap
 Affects: `src/io/engine.c`, `src/io/link.c`
 
 Completions carry no clock, so `vsr_io_complete` runs with `io->now`, the
-time of the previous poll. Decision 137 moves the deadlines armed during
+time of the previous poll. The engine moves the deadlines armed during
 `vsr_io_complete` by the time that passed (`vsr_io_engine_advance`,
-`vsr_io_deadlines_rebase`). It does not move the times a completion records
-in fields of its own:
+`vsr_io_deadlines_rebase`; decisions/engine-kernel-for-links). It does not
+move the times a completion records in fields of its own:
 
 - `link->last_active_ns` and `established_ns`;
 - a node's `next_dial_ns` and `last_received_ns`.

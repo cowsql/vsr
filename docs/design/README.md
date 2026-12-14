@@ -185,7 +185,10 @@ commands:
      record's `Test:` is in `XFAIL_TESTS`;
   6. each Markdown file is within its limit or listed in `oversize`;
   7. each area doc, decision and open record has its title and required
-     lines, and each record's file name is a slug.
+     lines, and each record's file name is a slug;
+  8. no file cites a decision by number, as the numbered log in
+     `docs/io-design.md` did; only `docs/io-design.md` and
+     `docs/io-implementation.md` still may.
 
-The check skips `draft/`. Two more checks are written but off: one for
-decisions cited by number, and one for stubs left.
+The check skips `draft/`. One more check is written but off: one for stubs
+left.

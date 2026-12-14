@@ -19,17 +19,18 @@ which the simulation will not exercise:
   open, and the engine never cancels by descriptor.
 - `update_buffer` of a region that a pending record uses: `-EBUSY` in the
   simulation. On the ring it returns 0, and the kernel keeps the old
-  registration until the record completes (decision 65). The engine
-  registers its pool region once, at init.
+  registration until the record completes
+  (decisions/executor-conformance-cases). The engine registers its pool
+  region once, at init.
 - Misaligned `O_DIRECT` reads: btrfs and tmpfs serve them buffered, while
   the simulation refuses them with `-EINVAL`, as ext4 and XFS do. The engine
   aligns everything.
 - Short sends: their length depends on socket buffers. A 4096-byte
   `SO_SNDBUF` gave 6144 of 8 MiB on the ring; the simulation gives 262144
   (`VSR_SIM_SOCKET_BUFFER`). Only shortness is contract. As a result, a
-  stream source's END reaches the simulated kernel before an early loss,
-  and keeps its status (decision 97). A test of a source's CANCELLED or
-  RETRY must keep the source open (`hold`).
+  stream source's END reaches the simulated kernel before an early loss, and
+  keeps its status (decisions/stream-early-ends). A test of a source's
+  CANCELLED or RETRY must keep the source open (`hold`).
 
 Each item closes when the simulation models the kernel's answer, or when
 the contract pins one answer and both executors give it.

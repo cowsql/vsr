@@ -13,9 +13,10 @@
 
 set -eu
 
-# Check 8: a decision cited by number ("decision 71"). Goal `decisions`
-# turns it on once the numbered decisions are records.
-check_numeric=no
+# Check 8: a decision cited by number ("decision" and a number) outside the
+# old I/O documents. The old numbered log is now the records in
+# docs/design/decisions/, which code cites as decisions/<slug>.
+check_numeric=yes
 # Check 9: an area doc still marked "Status: not yet migrated". Goal
 # `finish-tree` turns it on once no stub is left.
 check_stubs=no
