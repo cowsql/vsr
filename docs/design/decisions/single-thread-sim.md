@@ -4,12 +4,15 @@ Governs: `src/sim/world.c`, `include/vsr-sim.h`, `src/sim/exec.c`
 Formerly: io-design 10
 
 The simulated world runs every node in one thread. In simulation
-`submit_and_wait` never blocks: the harness runs each node's iteration in
-turn and advances the virtual clock to the earliest deadline when every node
-is idle (decisions/sim-errors-and-advance gives what `vsr_sim_advance`
-counts). Network, disks, clocks, entropy and faults are all drawn from one
-seed, so every run replays from its seed. Each node's clock is monotonic,
-with a per-node offset and late-only timer jitter.
+`submit_and_wait` never blocks. The harness runs each ready node's
+iteration in turn, then calls `vsr_sim_advance`. That call delivers what is
+due now, or else moves the virtual clock to the earliest pending event or
+node deadline (decisions/sim-errors-and-advance gives what it counts).
+Network, disks, clocks, entropy and faults are all drawn from one seeded
+generator, which the harness's own random choices share. So every run
+replays from its seed and the harness's sequence of calls. Each node's clock
+is the world clock plus a per-node offset, monotonic while the node lives;
+a restart draws a new offset. Timer jitter is late-only.
 
 Why: replay by seed, as the core's existing simulator does. A failure found
 at random is reproduced exactly and can be traced step by step.
