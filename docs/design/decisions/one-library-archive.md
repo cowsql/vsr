@@ -10,8 +10,10 @@ core's in `src/`. `libvsr.a` depends on libc alone, since the executor
 drives io_uring by raw syscalls over a vendored header
 (decisions/io-uring-baseline).
 
-The core's zero-dependency property is a property of its sources, checked by
-which objects a core-only program pulls in from the archive.
+The core's zero-dependency property is a property of its sources: a program
+that uses only the core pulls in only the core's objects from the archive,
+and `nm -u src/libvsr.a` shows what each object needs
+(`docs/development.md`).
 
 Why: one archive and one pkg-config file are simpler to ship and to test.
 
