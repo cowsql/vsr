@@ -361,9 +361,10 @@ so the loop comes straight back.
 ### Leases
 
 An engine lease is a decode region plus, when one backs it, a slab
-reference or a ring pin (decisions/message-and-load-leases). A RECOVERY
-LOAD result and a snapshot checkpoint copy hold the region alone. Its id
-is `VSR_IO_LEASE_ENGINE | replica << 40 | region << 16 | generation`, with
+reference or a ring pin (decisions/message-and-load-leases). An empty LOAD
+result (count 0), the RECOVERY result and a snapshot checkpoint copy hold
+the region alone. Its id is
+`VSR_IO_LEASE_ENGINE | replica << 40 | region << 16 | generation`, with
 bit 63 the engine flag, 23 bits of replica, 24 of region and 16 of
 generation, so a RELEASE routes without a lookup.
 
@@ -378,8 +379,8 @@ generation, so a RELEASE routes without a lookup.
   body the codec rejects, or one naming another cluster, is dropped and
   counted in `frames_rejected`.
 - A LOAD result's lease is taken by the store at completion, over a cold
-  read's slab, a ring pin, or nothing for the RECOVERY result. The
-  snapshot module takes one for a checkpoint copy
+  read's slab, a ring pin, or nothing for an empty or the RECOVERY result.
+  The snapshot module takes one for a checkpoint copy
   (decisions/snapshot-op-leases).
 - An entry becomes LEASED when a step consumes its event. A RELEASE then
   drops the pin through the store, drops the slab reference and frees the

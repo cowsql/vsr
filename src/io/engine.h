@@ -34,9 +34,9 @@
  * without a lookup; a RELEASE of a stale generation, or of a lease not
  * LEASED, is counted in releases_rejected and ignored
  * (decisions/routing-details). Every lease holds one decode region, plus
- * one slab reference (MESSAGE, cold LOAD) or one ring pin (hot LOAD); a
- * RECOVERY LOAD result or a snapshot checkpoint copy holds the region
- * alone.
+ * one slab reference (MESSAGE, cold LOAD) or one ring pin (hot LOAD); an
+ * empty LOAD result (count 0), the RECOVERY result or a snapshot checkpoint
+ * copy holds the region alone.
  */
 
 #define VSR_IO_LEASE_REPLICA_SHIFT 40
