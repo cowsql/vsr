@@ -1,6 +1,6 @@
 # Audit the design tree against the code
 
-Status: draft, chat 103. Its goals are in `goals.md` beside this file.
+Status: settled, chat 103. Its goals are in `goals.md` beside this file.
 
 ## What it is for
 
@@ -15,8 +15,10 @@ This milestone does that check once:
 - it adds what is missing;
 - it reports what it found.
 
-After it, the design review step (`.temper/charters/design-reviewer.md`,
-landing separately from chat 103) keeps the tree current change by change.
+The goals correct as they go and report what they corrected (the owner's
+choice). Keeping the tree current change by change, with a design review
+step, is a separate decision the owner hasn't taken yet. This milestone
+doesn't depend on it.
 
 ## What changes and what doesn't
 
@@ -87,8 +89,4 @@ the same file, because ownership follows the `Covers:` lines and the first
 
 ## Open questions
 
-1. Should the goals correct what they find, or report it first and
-   correct it in a second round? Recommendation: correct as they go, and
-   report what they corrected. The corrections are documents only, a
-   second round would read everything twice, and the report still shows
-   all the drift.
+None.

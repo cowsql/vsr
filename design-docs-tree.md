@@ -4,16 +4,19 @@ Status: settled.
 
 - Stage 0 landed on `main` at `1e95706` (`AGENTS.md`, `CLAUDE.md`,
   `docs/design/README.md`).
-- Stage 1, the milestone of eleven goals listed in `goals.md` beside this
-  file, ran as task 105, goals 106-116. All eleven landed, the last at
-  `13a9af2`.
-- The design review gate is written in this chat's copy, ready to land.
+- Stage 1, the milestone of eleven goals now listed in
+  `goals-migration.md` beside this file, ran as task 105, goals 106-116.
+  All eleven landed, the last at `13a9af2`.
+- The design review gate is written in this chat's copy. The owner is
+  still deciding whether to land it.
+- First, a one-off audit of the tree against the code runs as a
+  milestone: `drift-audit.md` and `goals.md` beside this file.
 
-The first offer's `goals.md` had a blank line between each heading and its
+The first offer's `goals-migration.md` had a blank line between each heading and its
 `After:` line, so the goals started with no dependencies. The owner then
 added them with `task amend`, in the order above. The goals that were
 waiting got answers that temper holds until their prerequisite lands.
-`goals.md` is now fixed, with each `After:` line directly under its
+`goals-migration.md` is now fixed, with each `After:` line directly under its
 heading.
 
 ## What this is for
@@ -410,7 +413,7 @@ are history, so agents are warned from the day it lands.
 
 ### Stage 1: the milestone
 
-These are the eleven goals in `goals.md`. Their order:
+These are the eleven goals in `goals-migration.md`. Their order:
 
 ```text
 docs-check
