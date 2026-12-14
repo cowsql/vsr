@@ -1,4 +1,4 @@
-# Stream handles are never reused and stream op ids name their kind and chunk
+# A stream handle carries its index's generation, and a stream op id names its kind and chunk
 
 Governs: `src/io/stream.c`, `src/io/stream.h`, `include/vsr-io.h`, `src/io/loop.c`, `tests/unit/stream.c`
 Formerly: 93, 100
@@ -11,8 +11,9 @@ Formerly: 93, 100
   (`VSR_IO_STREAM_OP_SERVE`, `VSR_IO_STREAM_OP_DATA`), the generation, a
   unit field and the stream. HANDSHAKE ids have those two bits clear. The
   engine routes a rail COMPLETE by its op id alone.
-- A DATA op id's unit field is the chunk's 16-bit sequence in its stream
-  (`unit->sequence`, taken from `stream->chunks`), not its window slot.
+- A DATA op id's unit field is the low 16 bits of the chunk's sequence in
+  its stream (`unit->sequence`, taken from `stream->chunks`), not its
+  window slot. A SERVE op id's unit field is zero.
   `vsr_io_streams_data_done` finds the unit by the sequence's distance from
   the head unit's: units are allocated in sequence, and the head moves over
   freed units only.
