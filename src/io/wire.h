@@ -13,12 +13,13 @@
  * blobs, which follow their header and are padded to 8, keep the next header
  * aligned. Two trailing CRCs on disk break this: a segment header's CRC
  * makes its length 4 more than a multiple of 8 (records start at a block
- * boundary after it), and each clients-file record's CRC leaves the next
- * object 4 bytes off an 8-byte boundary. The structs are the DOCUMENTATION
- * of the layout and the source of offsets and sizes; encoders write fields
- * through the little-endian helpers of codec.h and decoders read them
- * through the cursor, never through a struct cast over received bytes,
- * because received bytes may be unaligned or split across pieces.
+ * boundary after it), and each clients-file record's CRC makes the record 4
+ * more than a multiple of 8 too, so the records after the first, and the
+ * trailer, can start 4 bytes off an 8-byte boundary. The structs are the
+ * DOCUMENTATION of the layout and the source of offsets and sizes; encoders
+ * write fields through the little-endian helpers of codec.h and decoders
+ * read them through the cursor, never through a struct cast over received
+ * bytes, because received bytes may be unaligned or split across pieces.
  *
  * Presence of an optional object is a flag bit in the enclosing structure,
  * never a NULL encoding. Counts are 32-bit; byte lengths of blobs are 64-bit

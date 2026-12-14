@@ -44,8 +44,9 @@ supplies.
    so on the wire the next header stays 8-aligned. On disk, two trailing
    4-byte CRCs break that, which C2 allows: a segment header's makes its
    length 4 more than a multiple of 8 (records start at a block boundary
-   after it), and the one after each clients file record leaves the next
-   record or the trailer off the alignment.
+   after it), and the one after each clients file record makes the record 4
+   more than a multiple of 8 too, so the records after the first, and the
+   trailer, can start 4 bytes off.
 2. **C2, fields through helpers, never casts.** Encoders write every field
    with the little-endian helpers of `src/io/codec.h` (`vsr_io_put_u32`,
    `vsr_io_put_u64`). Decoders read every field through the cursor
