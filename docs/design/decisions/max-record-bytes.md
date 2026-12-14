@@ -8,8 +8,9 @@ any transaction within them produces (`vsr_io_codec_record_limit`). A
 record fits one slab, plus two blocks of alignment, and one segment.
 
 A cold LOAD reads the block-aligned range covering its records into one
-pool slab with one read. The batch is cut where it would exceed the slab
-or leave the segment. Each replica has at most one cold read in flight.
+pool slab with one read. The batch is cut where it would exceed the slab,
+leave the segment, or reach a record whose write has not completed. Each
+replica has at most one cold read in flight.
 The wire decoder and the record reader share the boundary-aware cursor.
 
 Why: the sizes derive from limits the deployment already fixes. One cold

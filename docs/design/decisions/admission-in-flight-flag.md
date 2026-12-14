@@ -11,7 +11,8 @@ other structure: the table's count is the admission count.
   the flag set. Admission fails when the table, in-flight entries
   included, holds `max_clients` entries.
 - Indexing the incarnation's request clears the flag: an APPEND of its
-  entry, or the CLIENTS record of its reply.
+  entry, or the CLIENTS record of its reply. A base file's newer record
+  for it clears the flag too.
 - A REPLY whose status is not OK ends the admission whatever the status,
   BUSY included (decisions/routing-details). The engine calls
   `vsr_io_store_replied`, which clears the flag and deletes an entry that

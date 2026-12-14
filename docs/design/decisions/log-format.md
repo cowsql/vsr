@@ -6,11 +6,12 @@ Formerly: io-design 34, 116
 The log file has three kinds of element.
 
 - Two superblocks, A and B, written alternately, the valid one with the
-  greater revision winning. Each holds the store's identity and geometry,
-  the start segment to scan from, the run and the durable floor
-  (decisions/durable-floor). They are written at creation and at
-  recovery, then only when the start segment changes, when slots grow, or
-  to persist a newer durable floor; never per transaction.
+  greater revision winning. Each holds the store's identity (zero until
+  the IDENTITY change of transaction 1), its geometry, the start segment
+  to scan from, the run and the durable floor (decisions/durable-floor).
+  They are written at creation and at recovery, then only once the
+  IDENTITY change is packed, when a slot frees, when slots grow, or to
+  persist a newer durable floor; never per transaction.
 - A header at the start of every segment, holding the store's full
   logical state as of the segment's first record: identity, log bounds,
   hard state with both memberships, the anchor checkpoint with its
@@ -26,7 +27,7 @@ superblock written then (decisions/recovery-flush-and-resume).
 
 A chain of records is valid only while each record is CRC-clean, of the
 store's generation, carries the next sequence, and has a run at or above
-its predecessor's. Where the run goes up (a record's run above its
+its predecessor's and its segment header's. Where the run goes up (a record's run above its
 predecessor's, or above the start header's for the first record), the
 record's `flushed` must also be at least its predecessor's sequence;
 otherwise the chain ends before it. Where a record that breaks these rules
