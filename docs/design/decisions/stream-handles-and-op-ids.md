@@ -3,7 +3,10 @@
 Governs: `src/io/stream.c`, `src/io/stream.h`, `include/vsr-io.h`, `src/io/loop.c`, `tests/unit/stream.c`
 Formerly: io-design 93, 100
 
-- A source stream's handle is `generation << 32 | index`, never reused.
+- A source stream's handle is `generation << 32 | index`. The generation
+  has 30 bits and steps at each new stream on the index, from 2^30 - 1
+  back to 1, so a handle recurs only after its index has served
+  2^30 - 1 more streams (open/stream-generation-wrap).
 - SERVE and DATA op ids carry their kind in the top two bits
   (`VSR_IO_STREAM_OP_SERVE`, `VSR_IO_STREAM_OP_DATA`), the generation, a
   unit field and the stream. HANDSHAKE ids have those two bits clear. The
@@ -16,8 +19,9 @@ Formerly: io-design 93, 100
 - A stale or repeated completion is `EINVAL`. The id of a completed DATA op
   does not return with the chunk that reuses its slot, so a repeated one
   stays `EINVAL` until 65536 chunks later.
-- At open, a caller cookie that a live caller stream uses is `EINVAL`, and
-  so is a caller request that begins with `VSR_IO_LIBRARY_MAGIC`.
+- At open, a caller cookie that a live caller requester stream uses is
+  `EINVAL`, and so is a caller request that begins with
+  `VSR_IO_LIBRARY_MAGIC`.
 - A handle stays valid for STREAM_CLOSE after the engine ended its stream,
   until the stream's END op is emitted (decisions/stream-early-ends).
 
