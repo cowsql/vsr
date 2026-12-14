@@ -30,7 +30,8 @@ how the code meets it and why.
    `*status`). `vsr_layout` and `vsr_init` compute the same plan
    (`plan_arena`), so `vsr_init` uses the offsets whose total `vsr_layout`
    reported. No part of the arena is sized by the length of the log or of
-   the client table; only the limits size it.
+   the client table; only the limits and the seed membership's member count
+   size it.
 2. **Exact prefix.** `vsr_step_many` takes events strictly in order. An
    event is either admitted whole or left unconsumed. A refused event holds
    no lease and leaves the clock as it was: admission undoes both and emits
@@ -78,12 +79,16 @@ how the code meets it and why.
     512 and 768; reads owns every tag from 1024. The low 32 bits of a tag
     route its completion; the high 32 bits are free for the owner's own data
     ([decisions/extension-modules](../decisions/extension-modules.md)).
+   The protocol's own route completions carry their route index there.
 13. **Logical equality.** Objects compare field by field. Blobs compare by
     content whatever their span boundaries; pointer values and padding are
     never compared; a request's routing epoch is not part of its identity.
 14. **No wrap.** Size arithmetic in planning is checked and fails with
-    `VSR_ELIMIT`. Runtime counters and the clock are checked and fail with
-    `VSR_FAILURE_EXHAUSTED`.
+    `VSR_ELIMIT`. The operation ID generation and the clock are checked and
+    fail with `VSR_FAILURE_EXHAUSTED`; a lease's reference count is checked
+    and fails with `VSR_FAILURE_INVARIANT`. The other runtime counts
+    (outstanding operations and leases, pinned and reserved bytes) are
+    bounded by the limits, so they cannot wrap.
 
 ## How it works
 
@@ -94,9 +99,11 @@ how the code meets it and why.
 implementation's own minimums, which [docs/vsr-api.md](../../vsr-api.md)
 "Initialization" states: `input_leases >= transfers + 8`, and a
 `pinned_payload_bytes` of at least one message, two commands,
-`transfers + 3` manifests and one result. It also sets the progress
-reserve, `progress_bytes`: the larger of `command_bytes` and
-`result_bytes`, plus one manifest. The arena then holds, in order:
+`transfers + 3` manifests and one result. A `transfers` above
+`UINT32_MAX - 8`, a `batch_entries` above `UINT32_MAX - 4`, or a byte sum
+that would wrap is `VSR_ELIMIT` too. It also sets the progress reserve,
+`progress_bytes`: the larger of `command_bytes` and `result_bytes`, plus
+one manifest. The arena then holds, in order:
 
 | Slice | Count | Aligned to |
 | --- | --- | --- |
@@ -111,52 +118,70 @@ reserve, `progress_bytes`: the larger of `command_bytes` and
 
 The arena alignment is `cache_line_bytes` (64 when zero), raised to
 `max_align_t` and to the protocol's alignment, so each array aligned to it
-starts on a cache line. `hold_capacity` is `batch_entries + 4`, capped at
-`input_leases`.
+starts on a cache line. A protocol alignment that is not a power of two is
+`VSR_EINVAL`. The total is rounded up to the arena alignment.
+`hold_capacity` is `batch_entries + 4`, capped at `input_leases`.
 
-The slab stride (`metadata_size`) is a sum, not a maximum. It adds every
-root descriptor type plus two epoch and two checkpoint records, each
-rounded up to `max_align_t`. It adds a batch of `batch_entries` entries,
-each with the larger of a command or a membership body and one client
-record with its span array. It adds four memberships and two span arrays
-for the nested checkpoint graphs, and `VSR_MAX_STORE_CHANGES` change
-descriptors. Payload bytes take no room, since only their addresses are
-stored.
+The slab stride (`metadata_size`) is a sum, not a maximum. It adds nineteen
+fixed records, each rounded up to `max_align_t`: each operation root
+record (message, reply, store read, store, apply, read fence, snapshot
+task), each message body record (prepare, log state, state chunk,
+recovery, fetch), a store identity, a hard state, a nonce, two epochs and
+two checkpoints. It adds a batch of `batch_entries` entries, each with the
+larger of a command or a membership body and one client record with its
+span array, each entry and each client record padded by one `max_align_t`. It adds four memberships
+and two span arrays for the nested checkpoint graphs, and
+`VSR_MAX_STORE_CHANGES` change descriptors. Payload bytes take no room,
+since only their addresses are stored.
 
 The protocol arena is planned by `vsr_protocol_size` (`src/protocol.c`),
 whose last slice is the extension arena planned by `vsr_extension_size`.
 That arena holds the `struct vsr_extension` table and then one sub-arena
 each for transition, checkpoint, reads and epochs, in that order, each at
-its own alignment.
+its own alignment. Its alignment is the largest of `max_align_t` and the
+four modules' alignments; a module alignment that is not a power of two,
+or a size that would wrap, is `VSR_ELIMIT`.
 
 `vsr_init` checks its arguments, then zeroes the planned bytes, copies the
 options and the seed membership into the arena, and points
 `options.seed` at the copy, so no pointer into the caller's options
-survives the call. It threads the operation and lease free lists, gives
-each operation slot its slab and hold array, sets STARTING, and calls
-`vsr_protocol_init`. That installs the seed as the STEADY configuration
-and initializes each extension module. An `out` that lies inside the arena
-is rejected before anything is written through it; every later error
-clears `*out` first.
+survives the call. It records the caller's whole `size` as the arena's
+extent, so every later overlap check covers all of the memory the caller
+gave, not only the planned bytes. It threads the operation and lease free
+lists, gives each operation slot its slab and hold array, sets STARTING,
+and calls `vsr_protocol_init`. That installs the seed as the STEADY
+configuration, sets the initial role and initializes each extension
+module.
+
+`vsr_init`'s checks run in this order. A NULL `out` is `VSR_EINVAL`. A
+NULL `memory` or `options` clears `*out` and is `VSR_EINVAL`. An `out`
+that lies inside the arena is `VSR_EINVAL` without anything written
+through it. Every later error clears `*out` first: options inside the
+arena, the planner's errors, a misaligned arena (`VSR_EINVAL`), an arena
+smaller than the plan (`VSR_ELIMIT`), and a seed membership or member
+array inside the arena (`VSR_EINVAL`).
 
 ### One step
 
 `vsr_step` is `vsr_step_many` with zero or one event. `vsr_step_many`
 first returns `VSR_EINVAL` without touching `update` for a NULL instance
 or `update`, an uninitialized instance, a misaligned `update`, or an
-`update` inside the arena. Otherwise it clears `count`, `consumed` and
-`flags` and sets `deadline_ns`. Then it rejects a zero capacity, missing
-or misaligned arrays and arrays that overlap each other, `update` or the
-arena. It copies the status, to detect changes later, and runs one loop
-under the work budget. Each turn does the first of these that applies:
+`update` that overlaps the arena. Otherwise it clears `count`, `consumed`
+and `flags` and sets `deadline_ns` to the current deadline. Then it
+returns `VSR_EINVAL` for a zero capacity, a NULL output array, a NULL
+event array with a nonzero count, misaligned arrays, array sizes that would
+wrap, and arrays that overlap each other, `update` or the arena. It copies
+the status, to detect changes later, and runs one loop under the work
+budget. Each turn does the first of these that applies:
 
 1. **Output.** If a RELEASE or a published operation is queued, emit one
    into the next slot of `update.ops`. If the array is full, set `MORE` and
    `OUTPUT_FULL`, return `VSR_AGAIN`, and stop.
 2. **Input.** If input remains and none has been refused with `VSR_AGAIN`
    in this call, admit the next event. `VSR_AGAIN` marks the input blocked
-   and the loop goes on: output and polling continue, but no later event is
-   offered in this call. Any other error stops the loop with that result.
+   and the loop goes on: output and polling continue, but neither that
+   event nor any later one is offered again in this call, and the call
+   returns `VSR_AGAIN`. Any other error stops the loop with that result.
    Success counts the event and clears any pending relief request.
 3. **Stop.** If the protocol is quiesced, or the state is FAILED, RETIRED or
    STOPPED, stop.
@@ -178,6 +203,10 @@ No event is admitted while output is queued, so queued output reaches the
 host before the core takes more input. The relief request waits
 for an idle poll
 ([decisions/deferred-pressure-relief](../decisions/deferred-pressure-relief.md)).
+It is kept in the instance, so a request that a call leaves pending is
+served by a later call's idle poll unless an admission clears it first.
+Only a refusal for lack of room sets it; a protocol's `VSR_AGAIN` does
+not.
 
 `deadline()` is `VSR_NO_DEADLINE` before the first TIME, once quiesced,
 and in STOPPING, RETIRED and STOPPED. Otherwise it is the protocol's
@@ -190,7 +219,8 @@ deadline: the earliest of its own timers and each extension module's.
 1. A COMPLETE must name an issued (ACTIVE) operation, found in constant
    time from its ID; unknown and repeated IDs are `VSR_EINVAL`.
 2. `vsr_validate_event` (`src/validate.c`) checks the whole graph, its
-   limits and its distance from the arena, and counts its payload bytes.
+   limits and that no part of it overlaps the arena, and counts its payload
+   bytes.
    For a completion it also compares the result with the issued operation.
    A result that is well formed but contradicts the operation sets a
    failure code instead of an error.
@@ -199,10 +229,15 @@ deadline: the earliest of its own timers and each extension module's.
    `VSR_EINVAL`.
 4. An event with data takes a lease slot. A completion uses the slot its
    operation reserved; if it carries more bytes than reserved, the result
-   is treated as inconsistent, with `VSR_FAILURE_INVARIANT`. Other input is
+   is treated as inconsistent, with `VSR_FAILURE_INVARIANT`. A completion
+   with data whose operation reserved no lease slot, or that finds no free
+   slot, is an internal reservation error: the instance fails with
+   `VSR_FAILURE_INVARIANT` and the call returns `VSR_EINVAL` with the
+   completion unconsumed, so its operation stays issued. Other input is
    checked against the pinned-payload budget. More than the budget minus
-   the progress reserve is `VSR_ELIMIT`, since it can never fit. Too little
-   room now is `VSR_AGAIN`, with a relief request. Room means more free
+   the progress reserve (the whole budget once stopping or terminal) is
+   `VSR_ELIMIT`, since it can never fit. Too little room now is
+   `VSR_AGAIN`, with a relief request. Room means more free
    unreserved lease slots than the lease reserve (one for a MESSAGE, two
    for other input), and room for the payload beside the bytes already
    pinned, the reservations and the progress reserve. An instance that is
@@ -212,13 +247,16 @@ deadline: the earliest of its own timers and each extension module's.
 Then the event is dispatched. A completion gives back its reservation. It
 then either fails the instance, with the validation's failure code or the
 code `completion_failure` maps from its I/O status, or, unless the
-protocol is quiesced, calls `vsr_protocol_complete`. Either way its slot is
-recycled and its holds dropped. STOP sets STOPPING and quiesces, once.
-TIME sets the clock. TIME and every other event reach
-`vsr_protocol_event`, unless the protocol is quiesced or the state is
-terminal, in which case the event is consumed and ignored. If the protocol
-refuses the event, the clock and lease are undone (invariant 2). If it
-accepts, admission drops its own reference to the event's lease: the
+protocol is quiesced, calls `vsr_protocol_complete`. Either way it leaves
+`outstanding_ops`, its slot is recycled and its holds dropped. The first
+STOP sets STOPPING, from any state, FAILED and RETIRED included, and
+quiesces; a later STOP is consumed and changes nothing. TIME sets the
+clock. TIME and every other event reach `vsr_protocol_event`, unless the
+protocol is quiesced or the state is terminal, in which case the event is
+consumed and ignored. If the protocol refuses the event, the clock and
+lease are undone (invariant 2); a refused lease that the protocol retained
+anyway fails the instance with `VSR_FAILURE_INVARIANT`. If it accepts,
+admission drops its own reference to the event's lease: the
 protocol borrowed it for the call and retained what it keeps, and a lease
 nobody retained is queued for release at once.
 
@@ -240,30 +278,38 @@ The protocol and the modules mostly build one through `vsr_protocol_emit`
 (`src/protocol.c`); a few builders call the same steps directly:
 
 - `vsr_operation_acquire` takes a free slot and assigns the next ID and the
-  tag. It returns NULL when the instance is stopping, FAILED or STOPPED,
-  when no slot is free, or when the completion reservation does not fit.
-  Only LOAD, APPLY, CAPTURE and FETCH may reserve completion bytes, and
-  each of them also reserves a lease slot.
+  tag. It returns NULL for a RELEASE type, when the instance is stopping,
+  FAILED or STOPPED, when no slot is free, or when the completion
+  reservation does not fit beside the pinned and reserved bytes. Only
+  LOAD, APPLY, CAPTURE and FETCH may reserve completion bytes, and each of
+  them also reserves a lease slot, so each also needs a free lease slot
+  beyond those already reserved. A slot whose next ID would reach
+  `UINT64_MAX` fails the instance (invariant 5).
 - `vsr_operation_copy` (`src/owned.c`) copies the descriptor graph into
   the slot's slab through `vsr_operation_alloc`, a bump allocator that
-  aligns to at most `max_align_t`. It walks every operation, message,
-  change and entry type, replacing each pointer with its copy and keeping
-  span data addresses as they are. A graph that does not fit, or a STORE
-  that repeats a change type (PUBLISH and RESTORE count as one), returns
-  `VSR_ELIMIT`, and the slab is rolled back. `vsr_protocol_emit` treats
-  that as `VSR_FAILURE_INVARIANT`, because the planner sized the slab for
-  every graph the core builds.
-- `vsr_operation_hold` retains each input lease the graph's payloads come
-  from, once per operation however many spans share it, up to
-  `hold_capacity` leases. If the holds are full, `vsr_protocol_emit`
-  aborts the operation and reports that it issued nothing.
+  refuses an alignment that is not a power of two or exceeds
+  `max_align_t`. It walks every operation, message, change and entry type,
+  replacing each pointer with its copy and keeping span data addresses as
+  they are. A slot that is not BUILDING, or NULL data for anything but SYNC
+  and RECLAIM (whose data is always NULL), is `VSR_EINVAL`. A graph that
+  does not fit, a shape the copier does not know (such as an unknown type,
+  or data on SYNC or RECLAIM), or a STORE that repeats a change type
+  (PUBLISH and RESTORE count as one) returns `VSR_ELIMIT`, and the slab is
+  rolled back. `vsr_protocol_emit` treats any copy error as
+  `VSR_FAILURE_INVARIANT`, because the planner sized the slab for every
+  graph the core builds.
+- `vsr_operation_hold` retains one input lease the caller names as backing
+  the graph's payloads, once per operation however often it is named, up
+  to `hold_capacity` leases. If the holds are full or the retain fails,
+  `vsr_protocol_emit` aborts the operation and reports that it issued
+  nothing.
 - `vsr_operation_publish` appends the slot to the ready queue. Abort
-  instead returns it to the free list.
+  instead recycles it at once.
 
 Emitting the operation makes it ACTIVE and counts it in
 `outstanding_ops`. When its completion is admitted, `recycle_operation`
-gives back any reservation still held, releases its holds, clears its
-output and puts the slot back on the free list.
+gives back any reservation still held, releases its holds, clears its ID
+and data and puts the slot back on the free list.
 `vsr_operation_last_id` names the most recently published operation still
 queued, or zero; modules record it to match a completion to the intent it
 serves.
@@ -272,16 +318,19 @@ serves.
 
 The lease table is a fixed array of `input_leases` slots with a free list,
 a chained hash index of `input_leases` buckets keyed by the host's lease
-ID, and a FIFO of leases waiting to be released. `take_lease` indexes a
-new lease with one reference and adds its bytes to `payload_bytes`.
+ID, and a FIFO of leases waiting to be released. The bucket is the ID
+folded with its own shifts by 16 and 32 bits, modulo `input_leases`.
+`take_lease` indexes a new lease with one reference, adds its bytes to
+`payload_bytes` and counts it in `outstanding_leases`.
 `vsr_lease_retain` and `vsr_lease_release` move the count; the slot index
 `VSR_INDEX_NONE` stands for an event without data, and both are no-ops on
 it. Retaining never fails for lack of capacity. A false return means the
 lease is not live, is queued for release, or its count would overflow; the
-instance has then already failed with `VSR_FAILURE_INVARIANT` and been
-quiesced, and the caller records nothing. At zero references the lease
-joins the release queue. Emitting its RELEASE frees the slot, unindexes
-the ID and subtracts its bytes.
+instance has then already latched `VSR_FAILURE_INVARIANT` and been
+quiesced, and the caller records nothing. Releasing a lease that is not
+live or has no reference latches the same failure. At zero references the
+lease joins the release queue. Emitting its RELEASE frees the slot,
+unindexes the ID, subtracts its bytes and leaves `outstanding_leases`.
 
 ### Failure and stop
 
@@ -318,14 +367,19 @@ clock fail with `VSR_FAILURE_EXHAUSTED`.
 
 `src/objects.h` and `src/objects.c` compare validated objects. IDs,
 request IDs, nonces and revisions compare by their fields. Blobs compare by
-size, then byte by byte across span boundaries. Memberships compare by
-epoch, count, faults and each member's ID and role; epochs by boundary,
-phase and both memberships. Requests compare by type, ID and body, never
-by routing epoch; entries add op, epoch and view. Values compare by code
-and data. `vsr_member_index` is a binary search over the sorted member IDs
-and returns `UINT32_MAX` when the ID is absent. `vsr_primary` returns the
-full member at `view % full_count` in ID order, the rule of
-[docs/protocol.md](../../protocol.md) "Authority and quorums".
+size, then byte by byte across span boundaries; this relies on validation,
+which admits no empty span. Memberships compare by epoch, count, faults and
+each member's ID and role; epochs by boundary, phase and both memberships.
+A NULL membership or epoch equals only NULL. Requests compare by type, ID
+and body, never by routing epoch; entries add op, epoch and view. Bodies
+compare by their type: a command's blob, a reconfiguration's membership, a
+CHECK_EPOCH's target epoch; NOOP bodies are always equal, and an unknown
+type never is. Values compare by code and data. `vsr_member_index` is a
+binary search over the sorted member IDs and returns `UINT32_MAX` when the
+ID is absent, the membership is NULL or the ID is `VSR_NO_REPLICA`.
+`vsr_primary` returns the full member at `view % full_count` in ID order,
+the rule of [docs/protocol.md](../../protocol.md) "Authority and quorums",
+or `VSR_NO_REPLICA` for a NULL membership or one with no full member.
 
 ### Extensions
 
@@ -339,7 +393,8 @@ calls the `vsr_extension_*` hooks, and each hook fans out in a fixed order:
 | complete | by tag: below 512 transition, below 768 checkpoint, below 1024 epochs, otherwise reads |
 | deadline | the earliest of the four modules' deadlines |
 | stop | epochs, transition, reads, checkpoint |
-| boot loaded / missing | transition decides whether it takes over recovery and view establishment; on a loaded store, epochs is told too |
+| boot loaded | after the protocol restored the store's frontiers and configuration, transition decides whether it takes over recovery and view establishment; epochs is told too |
+| boot missing | for RECOVER and JOIN only (NEW creates the store instead), transition starts discovery or recovery |
 | apply allowed / ready | epochs (per entry) and transition must both allow an application batch; ready asks transition alone, before a batch is loaded |
 | committed | tells epochs about each newly committed entry |
 | normal | tells epochs and reads that the replica entered NORMAL |
@@ -415,13 +470,19 @@ returns to the module whose tag it carries.
 - An I/O failure, or a well-formed completion that contradicts its
   operation, latches a failure and quiesces the instance (invariant 10);
   the completion is consumed.
-- An internal inconsistency fails with `VSR_FAILURE_INVARIANT`: a lease
-  that is not live or would overflow, publishing or aborting a slot that is
-  not BUILDING, an internal graph the slab cannot hold, or a completion
-  with data whose operation reserved no lease slot.
-- Exhausted counters and time fail with `VSR_FAILURE_EXHAUSTED`.
+- An internal inconsistency fails with `VSR_FAILURE_INVARIANT`: retaining
+  a lease that is not live or would overflow, releasing one that is not
+  live or has no reference, a refused event whose lease the protocol
+  retained, publishing or aborting a slot that is not BUILDING, an
+  internal graph the slab cannot copy, or a completion with data whose
+  operation reserved no lease slot. That last one also returns
+  `VSR_EINVAL` with the completion unconsumed; its operation stays issued,
+  so the instance cannot reach STOPPED.
+- An exhausted operation ID generation or clock fails with
+  `VSR_FAILURE_EXHAUSTED` (invariant 14).
 - After a failure, the instance consumes well-formed events without
-  protocol work, admits completions, emits RELEASEs, and accepts STOP.
+  protocol work, admits completions, emits RELEASEs, and accepts STOP,
+  which moves it to STOPPING with the failure still latched.
 
 ## Tests
 
@@ -444,12 +505,16 @@ returns to the module whose tag it carries.
   capacity, ownership, backpressure, stop and the failure latch.
 - `tests/integration/lifecycle.c` checks STOP with each operation type
   pending, every operation type against every failure status, completion
-  validation, crashes at append and snapshot boundaries, and STOP under
-  saturation.
+  validation, crashes at append and snapshot boundaries, STOP under
+  saturation, and a snapshot FETCH that completes after discovery has
+  abandoned its offer, whose graphs stay pinned until that completion.
 - `tests/integration/failures.c` checks the failure table and the load
   rules through ordinary protocol work.
 - `tests/integration/header.c` compiles `include/vsr.h`, included twice,
-  with no library linked.
+  with the other public headers and the I/O layer's private headers, and
+  no library linked; on 64-bit pointers it pins the sizes of the public
+  records (events, operations and updates at 32 bytes, messages, entries
+  and client records at 64, and more).
 - `tests/regression/pressure_reload.c` reproduces the relief livelock;
   `tests/regression/api_init_out.c` checks that `vsr_init` clears `out`
   when the options overlap the arena.
