@@ -8,10 +8,11 @@ Formerly: io-design 68
 - On the ring, a multishot receive or accept can also terminate with a
   positive result and `MORE` clear, when the completion queue is full at a
   delivery. So `cq_entries` must exceed the completions pending records can
-  post (the engine sizes it at 2 * `sq_entries`), and a caller re-arms on any
-  completion with `MORE` clear.
-- `submit_and_wait` refuses a `want` above the completion queue's size with
-  `-EINVAL`.
+  post (`vsr_io_uring_init` refuses `cq_entries` below 2 * `sq_entries`),
+  and a caller re-arms on any completion with `MORE` clear.
+- On the ring, `submit_and_wait` refuses a `want` above the completion
+  queue's size with `-EINVAL`. The simulation's completion queue has no
+  size.
 
 Why: the kernel does not overflow multishot completions, it ends the
 request. Refusing an unsatisfiable `want` beats waiting until the deadline.

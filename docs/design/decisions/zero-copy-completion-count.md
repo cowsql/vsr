@@ -10,9 +10,12 @@ On both executors, completions are counted by these rules:
   always precedes the `NOTIF`.
 - A record rejected at translation completes exactly once, with the error
   and `MORE` clear. Translation rejects `SKIP_SUCCESS` on a zero-copy or
-  multishot record, a `FIXED_BUFFER` address outside the region, and an
-  unsupported opcode. A first completion without `MORE` therefore means no
-  `NOTIF` follows, and the slot is freed.
+  multishot record, an unknown flag, and an unsupported opcode. A first
+  completion without `MORE` therefore means no `NOTIF` follows, and the
+  slot is freed.
+- A zero-copy send's `FIXED_BUFFER` range is not checked at translation.
+  The kernel checks it, so an address outside the region completes
+  `-EFAULT` with `MORE`, then its `NOTIF`. The simulation does the same.
 - In a `LINK` chain, `SKIP_SUCCESS` records count zero completions, and
   after a failure the `-ECANCELED` completions arrive for slots already
   freed.
