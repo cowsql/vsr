@@ -1,6 +1,9 @@
 # The design review step, set aside
 
-Status: not landed; the owner is still deciding.
+Status: not landed. For goals, the owner chose stock prompts plus a
+guide that matches them: offer 7 (`land`) adds "In a goal" to `AGENTS.md`.
+The `change` way is set aside for now. If it comes back, these files need
+the two `must-ask` rules that stock `change` and `goal` have since gained.
 
 These are the custom files of the review step, written and judged clean in
 chat 103 (saved at `e73e3b4` on its copy branch). They were taken out of
