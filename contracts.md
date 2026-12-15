@@ -15,13 +15,32 @@ Next to `VSR_MAX_STORE_CHANGES`. `struct vsr_limits` has no `members` and no
 `spans_per_blob`. Every count check that read those fields reads the cap,
 with the same result code it returned before (validation keeps its code; the
 codec decoders keep their failure; `vsr_client_begin` and
-`vsr_client_layout` return `VSR_EINVAL`).
+`vsr_client_layout` return `VSR_EINVAL`). In the client, a seed, a learned
+membership or an image above the client's own `members` capacity stays
+`VSR_ELIMIT`. A reply whose membership is above `VSR_MAX_MEMBERS` is
+malformed, `VSR_EINVAL`: no replica can hold one.
+
+The reasons are in `docs/design/decisions/member-and-span-caps.md` and
+`docs/design/decisions/fixed-descriptor-records.md`, written ahead of the
+code.
 
 ## Storage records (`src/shapes.h`)
 
-Internal header, includes only `vsr.h`. Types and `_Static_assert`s only, no
-functions: a module that needs a copy helper keeps it as a `static` function
-of its own.
+Internal header, includes only `vsr.h` and what that and `size_t` need. Types,
+`_Static_assert`s and one function, below: a module that needs a copy helper
+keeps it as a `static` function of its own.
+
+```c
+/* Bytes of an array of count members; count <= VSR_MAX_MEMBERS, so the
+ * product can't overflow. */
+static inline size_t vsr_shape_members_size(uint32_t count);
+```
+
+It is the one place in `src/` outside `src/io/wire.h` that multiplies by the
+size of a member. Code that copies, or checks for overlap, or places an array
+at its actual count calls it. Task 96 adds it and uses it in
+`src/client/client.c`; 98 uses it in `src/core.c`, 99 in `src/epochs.c`, 100
+in `src/io/replica.c`.
 
 ```c
 struct vsr_shape_membership {
