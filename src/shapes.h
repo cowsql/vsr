@@ -4,7 +4,7 @@
 /* Fixed storage records: each holds a public descriptor and the inline
  * arrays its pointers aim at, sized by VSR_MAX_MEMBERS and VSR_MAX_SPANS.
  * The public struct is always the first member, so a record's address is its
- * public struct's address. Types, static assertions and one function. */
+ * public struct's address. Types, static assertions and two functions. */
 
 #include "vsr.h"
 
