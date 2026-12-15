@@ -961,6 +961,7 @@ static void test_slabs(void)
     struct vsr_io_slab third;
     uint32_t internal[SLABS] = {0};
     uint32_t taken;
+    uint32_t room;
 
     memset(&first, 0xEE, sizeof(first));
     CHECK(vsr_io_slab_acquire(NULL, &first) == VSR_EINVAL);
@@ -993,9 +994,12 @@ static void test_slabs(void)
     CHECK(vsr_io_slab_release(io, third.id) == VSR_OK);
     CHECK(io->pool.caller_taken == 0 && io->pool.free_count == SLABS);
     /* The caller never takes the part of the reserve internal users do not
-     * hold: with it all FREE, the caller's two plus the reserve are what
+     * hold: with it all FREE, the caller's two, the reserve and the leases'
+     * share (all the room, as both replica entries are free) are what
      * provision leaves, and the share is what the caller gets. */
-    CHECK(vsr_io_pool_floor(&io->pool) == io->pool.reserve + 2);
+    room = vsr_io_engine_lease_room(&io->options.limits);
+    CHECK(room == 3 && io->pool.lease_share == room);
+    CHECK(vsr_io_pool_floor(&io->pool) == io->pool.reserve + 2 + room);
     for (uint32_t i = 0; i < io->pool.reserve; ++i) {
         internal[i] = vsr_io_pool_acquire(&io->pool, false);
         CHECK(internal[i] != NONE);
@@ -1004,7 +1008,7 @@ static void test_slabs(void)
      * (decisions/pool-shares): an established link's send slab no longer eats
      * it. */
     CHECK(io->pool.internal_taken == io->pool.reserve);
-    CHECK(vsr_io_pool_floor(&io->pool) == 2);
+    CHECK(vsr_io_pool_floor(&io->pool) == 2 + room);
     CHECK(vsr_io_slab_acquire(io, &first) == VSR_OK);
     CHECK(vsr_io_slab_acquire(io, &second) == VSR_OK);
     CHECK(vsr_io_slab_acquire(io, &third) == VSR_ELIMIT);

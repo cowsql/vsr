@@ -317,6 +317,16 @@ void vsr_io_engine_advance(struct vsr_io *io, uint64_t now_ns);
  * or recovery read slab and the snapshot module's writer, writer-cold and
  * reader slabs, and one reassembly slab. */
 uint32_t vsr_io_engine_reserve(const struct vsr_io_limits *limits);
+/* The slabs the lease regions of the attached replicas may take together:
+ * the pool's slabs above the reserve, the caller's share and the ring's least
+ * share, links + streams + 4 (decisions/lease-slabs). */
+uint32_t vsr_io_engine_lease_room(const struct vsr_io_limits *limits);
+/* The lease regions (input_leases + events) of the replicas whose entry is
+ * not FREE. */
+uint64_t vsr_io_engine_lease_regions(const struct vsr_io *io);
+/* Sets the pool's leases' share from the attached replicas: the room while
+ * an entry is free, else their regions. Called at init, attach and detach. */
+void vsr_io_engine_lease_share(struct vsr_io *io);
 /* Closing completes once every slot is free, every link FREE, no stream
  * active and no slot clear queued (decisions/detach-and-close,
  * decisions/stream-close-order and

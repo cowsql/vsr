@@ -1,5 +1,6 @@
 #include "config.h"
 
+#include "io/engine.h"
 #include "io/slots.h"
 #include "lib/check.h"
 #include "lib/io_world.h"
@@ -28,7 +29,9 @@
  * snapshot fetch, a JOIN learner warmed and admitted by RECONFIGURE);
  * max_clients admission at the primary and at a backup; STOP, detach and
  * close with work in flight; the minimum slab and file-slot counts with
- * caller_slabs = 0; a full node send queue during an epoch transition and
+ * caller_slabs = 0; a stream of commits received with the pool at the
+ * minimum for the leases of the attached replica (decisions/lease-slabs);
+ * a full node send queue during an epoch transition and
  * a learner's node crashing (decisions/send-queue-rules); a replicated
  * backup's write errors under CONTINUE; two groups on three engines
  * through a crash.
@@ -657,10 +660,11 @@ static void test_close_ordering(void)
  * ---------------------------------------------------------------------- */
 
 /* A pool at vsr-io.h's minimum slab count with no caller share
- * (caller_slabs = 0) and file slots at the documented minimum: a group of
- * three commits and checkpoints, and a learner fetches the anchor (links,
- * a library stream, the snapshot module's staging slabs and its kept
- * files all at once), then everyone closes. */
+ * (caller_slabs = 0), a slab more for each lease region of the one replica
+ * an engine hosts (decisions/lease-slabs), and file slots at the documented
+ * minimum: a group of three commits and checkpoints, and a learner fetches
+ * the anchor (links, a library stream, the snapshot module's staging slabs
+ * and its kept files all at once), then everyone closes. */
 static void test_minimum(void)
 {
     struct iow_group g;
@@ -681,6 +685,7 @@ static void test_minimum(void)
     CHECK(vsr_io_layout(&options, &layout) == VSR_ELIMIT);
     options.limits.slabs++;
     CHECK(vsr_io_layout(&options, &layout) == VSR_OK);
+    l->slabs += iow.limits.input_leases + l->events;
     g = iow_group_open(3, iow_cluster(5));
     iow_group_commit(&g, 6);
     (void)checkpoint_group(&g);
@@ -695,6 +700,113 @@ static void test_minimum(void)
     iow_group_commit(&g, 3);
     g.apps[3] = learner;
     g.count = 4;
+    iow_group_close(&g);
+    iow_close();
+}
+
+/* -------------------------------------------------------------------------
+ * Receiving with the cache holding leases
+ * ---------------------------------------------------------------------- */
+
+struct applied_op {
+    const struct iow_group *group;
+    uint64_t op;
+};
+
+static bool group_applied_op(void *ctx)
+{
+    const struct applied_op *want = ctx;
+
+    return iow_group_applied(want->group, want->op);
+}
+
+/* Guards decisions/lease-slabs: the pool covers every lease region of the
+ * attached replica, so receiving never stalls on slabs the core's cache
+ * holds. A MESSAGE lease keeps its whole slab, however small the message,
+ * and a backup's core keeps the lease of every cached log entry until a later
+ * entry overwrites it. The nodes' pools are at the rule's minimum, the
+ * `vsr_io_layout` one plus a slab for each of the 48 input leases and 16
+ * events; the backups' log caches and pinned bytes are large enough to keep
+ * that many 1 KiB entries, so the core never releases one for want of
+ * leases or bytes and refuses no input. Three replicas commit a stream of
+ * requests and every member applies each of them.
+ *
+ * Before the rule the pool held only the `vsr_io_layout` minimum, nine slabs
+ * for the ring: the cache held all of them within a few dozen commits,
+ * `kernel_count` was 0, every receive ended with -ENOBUFS and no input was
+ * refused, so nothing could arrive to overwrite an entry, and the backups
+ * stopped applying for good. */
+static void test_receive_leases(void)
+{
+    enum { REQUESTS = 100 };
+    struct iow_group g;
+    struct vsr_io_limits *l = &iow.io_limits;
+    struct vsr_limits *core = &iow.limits;
+    struct applied_op want;
+    struct iow_app *primary;
+    struct iow_app *backup;
+    uint64_t number[5] = {0};
+    uint64_t committed;
+    uint32_t slabs;
+
+    iow_open_sim(3, seed(7), NULL);
+    iow.request_bytes = 1024;
+    core->input_leases = 48;
+    core->log_cache_entries = 64;
+    core->command_bytes = 1024;
+    core->message_bytes = 2048;
+    core->batch_entries = 1;
+    core->pinned_payload_bytes = 256 * 1024;
+    l->replicas = 1;
+    l->links = 4;
+    l->streams = 1;
+    l->stream_window = 1;
+    l->slab_bytes = 8192;
+    l->caller_slabs = 0;
+    l->buffer_regions = 2;
+    /* The `vsr_io_layout` minimum, and a slab for each lease region. */
+    slabs = 2 * l->links + l->streams * (l->stream_window + 1) +
+            4 * l->replicas + 5;
+    l->slabs = slabs + core->input_leases + l->events;
+    g = iow_group_open(3, iow_cluster(8));
+    primary = iow_group_primary(&g);
+    CHECK(primary != NULL);
+    backup = g.apps[(index_of(&g, primary) + 1) % 3];
+    for (uint32_t i = 0; i < REQUESTS; ++i) {
+        struct replies_seen seen;
+        uint64_t client = 1 + i % 4;
+
+        seen.app = primary;
+        seen.replies = primary->replies + 1;
+        (void)iow_request(primary, client, ++number[client]);
+        if (!iow_run_until(replies_seen, &seen, 1000 * IOW_MS)) {
+            break; /* No quorum is left; the check below reports it. */
+        }
+    }
+    committed = committed_of(primary);
+    want.group = &g;
+    want.op = committed;
+    if (committed < REQUESTS ||
+        !iow_run_until(group_applied_op, &want, 5000 * IOW_MS)) {
+        for (uint32_t i = 0; i < g.count; ++i) {
+            const struct vsr_io *io = g.apps[i]->node->io;
+
+            fprintf(stderr,
+                    "node %u: applied %" PRIu64 " of %" PRIu64
+                    ", ring %u, free %u, internal %u, starved %d, "
+                    "leases free %u of %u, queued messages %u, refused %" PRIu64
+                    "\n",
+                    g.apps[i]->node->index, g.apps[i]->applied_op, committed,
+                    io->pool.kernel_count, io->pool.free_count,
+                    io->pool.internal_taken, io->pool.starved,
+                    g.apps[i]->replica->leases_free,
+                    g.apps[i]->replica->regions_count,
+                    g.apps[i]->replica->messages_count,
+                    g.apps[i]->replica->rejected + io->events_rejected);
+        }
+        CHECK(false);
+    }
+    CHECK(backup->applied_op == committed);
     iow_group_close(&g);
     iow_close();
 }
@@ -930,6 +1042,7 @@ int main(int argc, char **argv)
     RUN(test_admission);
     RUN(test_close_ordering);
     RUN(test_minimum);
+    RUN(test_receive_leases);
     RUN(test_two_groups);
     RUN(test_learner_down);
     RUN(test_queue_full);
