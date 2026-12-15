@@ -89,14 +89,31 @@ also lives in `src/shapes.h`. Only `src/owned.c` and `src/core.c` read it; the
 change that builds the copy defines it. The per-operation metadata stride is
 `sizeof(struct vsr_shape_operation) + batch_entries x
 (sizeof(struct vsr_shape_entry) + sizeof(struct vsr_shape_client))`, aligned
-to the arena alignment: the root, then the entry records, then the client
-records.
+to the arena alignment.
+
+As built by task 98: behind the root the slab holds `batch_entries`
+`struct vsr_entry`, then their bodies, then `batch_entries`
+`struct vsr_client_record`, then their spans. Consumers index the public
+arrays, so an entry or client record can't be an array element there; the
+records still give the sizes, and `_Static_assert`s pin the split. A refused
+`vsr_operation_copy` leaves `output.data` alone but may have written the
+slab, so an operation takes one copy. Both are intended, and
+`src/shapes.h`, `src/internal.h` and `docs/design/core/overview.md` say so.
+
+The parameter named `metadata_size` in `src/io/store.c` and `store.h` is the
+size of a store's metadata region. It is not the function the draft removes
+from `src/core.c`, and it stays.
 
 ## Wire maxima (`src/io/wire.h`)
 
 Constants derived from the caps and the wire structs, each checked by a
 `_Static_assert`; the change that rewrites `src/io/codec.c`'s maxima names
 them with the `VSR_IO_WIRE_` prefix. Only `src/io/` reads them.
+
+As built by task 100: `vsr_io_wire_members_size(count)`, also in
+`src/io/wire.h`, is the wire twin of `vsr_shape_members_size`, for a
+membership at its actual count. Its multiplication is allowed, like those of
+the constants.
 
 ## Arena figures
 
