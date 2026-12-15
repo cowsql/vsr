@@ -570,12 +570,13 @@ A CLIENT record whose id is not the load's is `CORRUPT`.
   asserts that no block is written twice, and can tear and lose writes.
   The cases cover:
   - the checks, creation, packing and the holds (write-behind, the written
-    floor, slots), and a STORE that passes over a live hot result's
-    records;
+    floor, slots), and a STORE that passes over the records of a hot result
+    still held;
   - the wrap and seal edges, SYNC in both modes, the sync delay, growth,
     the idle superblock and replicated flushing;
   - write errors under both policies;
-  - every change type, the index limits, hot and cold loads and `RETRY`;
+  - every change type, the index limits, hot loads (the copy, the cut, the
+    wait for a slab or a lease) and cold ones, and `RETRY`;
   - captures, base files, freeing, and recovery.
 
   A seeded random walk (`test_walk`) of STOREs, SYNCs, RECLAIMs, LOADs,
@@ -584,6 +585,8 @@ A CLIENT record whose id is not the load's is `CORRUPT`.
   the model's log and client records back.
 - `tests/fuzzy/recovery.c` runs that walk from libFuzzer input instead of
   a seed.
+- `tests/integration/engine.c` has a group whose hot LOG result stays in the
+  core's log cache while the ring wraps, with every STORE going on.
 - `tests/integration/uring_faults.c` fails a backup's record writes over
   real rings under CONTINUE. It checks that the group still commits and
   that the replica recovers.

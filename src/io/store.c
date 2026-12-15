@@ -36,10 +36,9 @@
  * Bookkeeping region, in offset order (vsr_io_store_size): the segment
  * table [max_segments], the extent FIFO, the write ring [inflight_writes],
  * the op ring and the versions table [max_entries], the client table, the
- * held STORE, SYNC and LOAD queues [operations], the ring pins [regions],
- * the completion ring [3 * operations], the logical state copies and the
- * log path. The tail region is the ring [cache_bytes] followed by the two
- * superblock blocks.
+ * held STORE, SYNC and LOAD queues [operations], the completion ring
+ * [3 * operations], the logical state copies and the log path. The tail
+ * region is the ring [cache_bytes] followed by the two superblock blocks.
  *
  * Ring invariants (store.md, "The tail ring"): head is the unwrapped offset of
  * the next packed byte and file_head its file offset; every extent maps a ring
@@ -133,7 +132,7 @@ enum freeing_flush {
 };
 
 enum load_state {
-    LOAD_QUEUED,  /* Records resolved; hot ones wait for a lease. */
+    LOAD_QUEUED,  /* Records resolved; hot ones wait for a lease and a slab. */
     LOAD_READING, /* The cold read is in flight. */
     LOAD_READ     /* Read complete; waiting for a lease. */
 };
@@ -175,7 +174,6 @@ struct store_plan {
     size_t syncs;
     size_t loads;
     size_t load_refs;
-    size_t pins;
     size_t completions;
     size_t state;
     size_t path;
@@ -282,8 +280,7 @@ static bool state_bytes(const struct vsr_limits *limits, size_t *bytes)
 }
 
 static int store_plan(const struct vsr_io_store_options *options,
-                      const struct vsr_limits *limits, uint32_t regions,
-                      struct store_plan *plan)
+                      const struct vsr_limits *limits, struct store_plan *plan)
 {
     size_t offset = 0;
     size_t bytes;
@@ -359,8 +356,6 @@ static int store_plan(const struct vsr_io_store_options *options,
         !vsr_size_mul(queue, sizeof(struct vsr_io_load_ref), &queue) ||
         !place(&offset, queue, alignof(struct vsr_io_load_ref),
                &plan->load_refs) ||
-        !vsr_size_mul(regions, sizeof(struct vsr_io_ring_pin), &bytes) ||
-        !place(&offset, bytes, alignof(struct vsr_io_ring_pin), &plan->pins) ||
         !vsr_size_mul(limits->operations, 3, &completions) ||
         !vsr_size_mul(completions, sizeof(struct vsr_io_completion), &bytes) ||
         !place(&offset, bytes, alignof(struct vsr_io_completion),
@@ -429,12 +424,10 @@ int vsr_io_store_check(const struct vsr_io_store_options *options,
         largest_write > STORE_WRITE_MAX_BYTES) {
         return VSR_ELIMIT;
     }
-    /* The ring holds the write-behind allowance, the pinned payload, two
-     * records and the seal's header with its alignment
-     * (decisions/tail-ring). */
-    if (!add64(options->write_behind_bytes, limits->pinned_payload_bytes,
+    /* The ring holds the write-behind allowance, two records and the
+     * seal's header with its alignment (decisions/tail-ring). */
+    if (!add64(options->write_behind_bytes, 2 * plan.max_record_bytes,
                &minimum) ||
-        !add64(minimum, 2 * plan.max_record_bytes, &minimum) ||
         !add64(minimum, 2 * plan.header_bytes, &minimum) ||
         !add64(minimum, options->block_bytes, &minimum) ||
         options->cache_bytes < minimum) {
@@ -444,9 +437,9 @@ int vsr_io_store_check(const struct vsr_io_store_options *options,
 }
 
 int vsr_io_store_size(const struct vsr_io_store_options *options,
-                      const struct vsr_limits *limits, uint32_t regions,
-                      size_t *metadata_bytes, size_t *metadata_alignment,
-                      size_t *tail_bytes, size_t *tail_alignment)
+                      const struct vsr_limits *limits, size_t *metadata_bytes,
+                      size_t *metadata_alignment, size_t *tail_bytes,
+                      size_t *tail_alignment)
 {
     struct store_plan plan;
     int rc;
@@ -456,7 +449,7 @@ int vsr_io_store_size(const struct vsr_io_store_options *options,
         tail_alignment == NULL) {
         return VSR_EINVAL;
     }
-    rc = store_plan(options, limits, regions, &plan);
+    rc = store_plan(options, limits, &plan);
     if (rc != VSR_OK) {
         return rc;
     }
@@ -490,12 +483,12 @@ static char *log_path(char *buffer, const char *path)
 void vsr_io_store_init(struct vsr_io_store *store, void *metadata,
                        size_t metadata_size, void *tail, size_t tail_size,
                        const struct vsr_io_store_options *options,
-                       const struct vsr_limits *limits, uint32_t regions,
-                       uint32_t region_index, const char *path, int dir_fd)
+                       const struct vsr_limits *limits, uint32_t region_index,
+                       const char *path, int dir_fd)
 {
     struct store_plan plan;
     unsigned char *base = metadata;
-    int rc = store_plan(options, limits, regions, &plan);
+    int rc = store_plan(options, limits, &plan);
 
     STORE_ASSERT(rc == VSR_OK && plan.total <= metadata_size &&
                  plan.tail_bytes <= tail_size);
@@ -549,12 +542,6 @@ void vsr_io_store_init(struct vsr_io_store *store, void *metadata,
     store->load_refs =
         (struct vsr_io_load_ref *)(void *)(base + plan.load_refs);
     store->base_slot = -1;
-    store->pins = (struct vsr_io_ring_pin *)(void *)(base + plan.pins);
-    store->pins_count = regions;
-    for (uint32_t i = 0; i < regions; ++i) {
-        store->pins[i].begin = UINT64_MAX;
-        store->pins[i].end = UINT64_MAX;
-    }
     store->completions =
         (struct vsr_io_completion *)(void *)(base + plan.completions);
     store->file_slot = NONE;
@@ -789,28 +776,15 @@ static uint64_t written_floor(const struct vsr_io_store *store)
     return store->issued;
 }
 
-/* The lowest ring offset a LOAD lease or an unfinished write still needs. */
-static uint64_t pin_floor(const struct vsr_io_store *store)
-{
-    uint64_t floor = written_floor(store);
-
-    for (uint32_t i = 0; i < store->pins_count; ++i) {
-        if (store->pins[i].begin < floor) {
-            floor = store->pins[i].begin;
-        }
-    }
-    return floor;
-}
-
 /* Makes room for n bytes at head: the extents whose ring bytes are about
- * to be overwritten are dropped or trimmed. The hold rules keep pinned and
- * unwritten bytes above the new floor. */
+ * to be overwritten are dropped or trimmed. The hold rules keep unwritten
+ * bytes above the new floor. */
 static void ring_reserve(struct vsr_io_store *store, uint64_t n)
 {
     uint64_t end = store->head + n;
     uint64_t floor = end > store->ring_size ? end - store->ring_size : 0;
 
-    STORE_ASSERT(n <= store->ring_size && pin_floor(store) >= floor);
+    STORE_ASSERT(n <= store->ring_size && written_floor(store) >= floor);
     /* The newest extent is the one being filled: it stays, trimmed. */
     while (store->extents_count > 1 &&
            extent_at(store, 0)->ring_offset + extent_at(store, 0)->length <=
@@ -952,46 +926,6 @@ bool vsr_io_store_hot(const struct vsr_io_store *store, uint64_t offset,
     piece->base = store->ring + ring % store->ring_size;
     piece->length = length;
     return true;
-}
-
-/* Pins the unwrapped ring range [begin, end) under lease. */
-static void pin_range(struct vsr_io_store *store, uint32_t lease,
-                      uint64_t begin, uint64_t end)
-{
-    struct vsr_io_ring_pin *pin = &store->pins[lease];
-
-    STORE_ASSERT(pin->begin == UINT64_MAX && begin <= end);
-    pin->begin = begin;
-    pin->end = end;
-}
-
-uint32_t vsr_io_store_pin(struct vsr_io_store *store, uint64_t offset,
-                          uint32_t length, uint32_t lease)
-{
-    uint64_t ring;
-
-    if (store == NULL || lease >= store->pins_count ||
-        !extent_locate(store, offset, length, &ring)) {
-        return NONE;
-    }
-    pin_range(store, lease, ring, ring + length);
-    return lease;
-}
-
-void vsr_io_store_unpin(struct vsr_io_store *store, uint32_t pin)
-{
-    if (store == NULL || pin >= store->pins_count) {
-        return;
-    }
-    store->pins[pin].begin = UINT64_MAX;
-    store->pins[pin].end = UINT64_MAX;
-}
-
-void vsr_io_store_release(struct vsr_io_store *store, uint32_t lease)
-{
-    /* A cold LOAD's slab reference belongs to the lease: the engine drops
-     * it with the region. */
-    vsr_io_store_unpin(store, lease);
 }
 
 /* -------------------------------------------------------------------------
@@ -1979,7 +1913,7 @@ static void store_abort(struct vsr_io_store *store,
 }
 
 /* Tries to pack the head STORE: the base file it may wait for, the
- * segment fit, the slot supply (freeing, then growth), the pinned-floor
+ * segment fit, the slot supply (freeing, then growth), the written-floor
  * and write-behind holds (store.md, "Packing", checks 1 to 4), then the
  * copy and the indexes. False when it must stay held, or when it was
  * failed and the store fenced. */
@@ -2050,8 +1984,8 @@ static bool store_pack(struct vsr_io_store *store,
             return false;
         }
     }
-    if (pack_end(store, seal, n) > pin_floor(store) + store->ring_size) {
-        return false; /* Pinned or unwritten bytes would be overwritten. */
+    if (pack_end(store, seal, n) > written_floor(store) + store->ring_size) {
+        return false; /* Unwritten bytes would be overwritten. */
     }
     if (store->head - written_floor(store) >
         store->options.write_behind_bytes) {
@@ -2668,12 +2602,13 @@ static uint32_t take_slot(struct vsr_io *io, uint8_t kind, uint32_t replica,
  *
  * A LOAD is resolved against the indexes when it is accepted
  * (decisions/one-client-record-version): the records it needs go to load_refs.
- * When every record is hot and a lease is free the result is built at once,
- * under a ring pin; otherwise the load queues, a hot one for a lease, a cold
- * one for the single read in flight per replica (decisions/max-record-bytes),
- * which brings the block-aligned range covering its records into a pool slab
- * whose reference the lease then holds. Every result, an empty one included, is
- * a vsr_loaded graph in the lease's region.
+ * When every record is hot and a lease and a slab are free the result is built
+ * at once from a copy of the records in the slab (decisions/hot-load-copies);
+ * otherwise the load queues, a hot one for a lease and a slab, a cold one for
+ * the single read in flight per replica (decisions/max-record-bytes), which
+ * brings the block-aligned range covering its records into a pool slab. The
+ * lease holds the slab either way. Every result, an empty one included, is a
+ * vsr_loaded graph in the lease's region.
  * ---------------------------------------------------------------------- */
 
 /* The slot a log offset lies in, or NONE for the superblocks. */
@@ -2822,63 +2757,85 @@ static int32_t resolve_request(const struct vsr_io_store *store,
     return VSR_IO_OK;
 }
 
-/* True when every record of the load is in the ring; the unwrapped range
- * covering them is what the lease pins. */
+/* True when every record of the load is in the ring. */
 static bool load_hot(const struct vsr_io_store *store,
                      const struct vsr_io_pending_load *load,
-                     const struct vsr_io_load_ref *refs, uint64_t *begin,
-                     uint64_t *end)
+                     const struct vsr_io_load_ref *refs)
 {
     if (load->base != 0) {
         return false;
     }
-    *begin = 0;
-    *end = 0;
     for (uint32_t i = 0; i < load->count; ++i) {
         uint64_t ring;
 
         if (!extent_locate(store, refs[i].offset, refs[i].length, &ring)) {
             return false;
         }
-        if (i == 0 || ring < *begin) {
-            *begin = ring;
-        }
-        if (ring + refs[i].length > *end) {
-            *end = ring + refs[i].length;
-        }
     }
     return true;
 }
 
 /* Where a result's record bytes come from: a slab holding the file range
- * [offset, offset + length), or the ring when base is NULL. */
+ * [offset, offset + length) (a cold read), or, when `hot`, the copies of
+ * the records in the slab (load_copy), each at its ref's `copy`. */
 struct load_source {
     const unsigned char *base;
     uint64_t offset;
     uint64_t length;
+    bool hot;
 };
 
-/* The bytes of [offset, offset + length) of the file, or NULL when the
- * source does not hold them all (a read short of the record). */
-static const unsigned char *load_bytes(const struct vsr_io_store *store,
-                                       const struct load_source *source,
-                                       uint64_t offset, uint64_t length)
+/* Copies the records of a hot load into `slab`, each once (the entries of
+ * one record are consecutive refs), at offsets that keep the wire alignment
+ * of a record's start. The batch is cut before the record that would not fit
+ * the slab, never before the first (the largest record fits a slab,
+ * decisions/max-record-bytes). */
+static void load_copy(const struct vsr_io_store *store,
+                      struct vsr_io_pending_load *load,
+                      struct vsr_io_load_ref *refs, unsigned char *slab,
+                      uint64_t slab_bytes)
 {
-    struct vsr_io_piece piece;
+    uint64_t used = 0;
+    uint32_t n = 0;
 
-    if (source->base != NULL) {
-        if (offset < source->offset ||
-            offset - source->offset > source->length ||
-            length > source->length - (offset - source->offset)) {
-            return NULL;
+    for (; n < load->count; ++n) {
+        struct vsr_io_load_ref *ref = &refs[n];
+        struct vsr_io_piece piece;
+        uint64_t at = round_up(used, VSR_IO_WIRE_ALIGN);
+
+        if (n > 0 && ref->offset == refs[n - 1].offset) {
+            ref->copy = refs[n - 1].copy;
+            continue;
         }
-        return source->base + (offset - source->offset);
+        if (at + ref->length > slab_bytes) {
+            STORE_ASSERT(n > 0);
+            break;
+        }
+        if (!vsr_io_store_hot(store, ref->offset, ref->length, &piece)) {
+            STORE_ASSERT(false); /* load_hot found it. */
+            break;
+        }
+        memcpy(slab + at, piece.base, ref->length);
+        ref->copy = (uint32_t)at;
+        used = at + ref->length;
     }
-    if (length > UINT32_MAX ||
-        !vsr_io_store_hot(store, offset, (uint32_t)length, &piece)) {
+    load->count = n;
+}
+
+/* The bytes of the record `ref` names, or NULL when the source does not
+ * hold them all (a read short of the record). */
+static const unsigned char *load_bytes(const struct load_source *source,
+                                       const struct vsr_io_load_ref *ref)
+{
+    if (source->hot) {
+        return source->base + ref->copy;
+    }
+    if (ref->offset < source->offset ||
+        ref->offset - source->offset > source->length ||
+        ref->length > source->length - (ref->offset - source->offset)) {
         return NULL;
     }
-    return piece.base;
+    return source->base + (ref->offset - source->offset);
 }
 
 /* Positions `payload` at change `change` of the record at `bytes`, whose
@@ -2938,8 +2895,7 @@ static int32_t build_entries(const struct vsr_io_store *store,
     }
     for (; n < load->count; ++n) {
         const struct vsr_io_load_ref *ref = &refs[n];
-        const unsigned char *at =
-            load_bytes(store, source, ref->offset, ref->length);
+        const unsigned char *at = load_bytes(source, ref);
         struct vsr_io_cursor payload;
         int32_t status;
         int rc;
@@ -2947,8 +2903,8 @@ static int32_t build_entries(const struct vsr_io_store *store,
         if (at == NULL) {
             return VSR_IO_CORRUPT;
         }
-        status = record_payload(at, ref->length, ref->sequence,
-                                source->base != NULL, ref->change, &payload);
+        status = record_payload(at, ref->length, ref->sequence, !source->hot,
+                                ref->change, &payload);
         if (status != VSR_IO_OK) {
             return status;
         }
@@ -2997,15 +2953,14 @@ static int32_t build_client(const struct vsr_io_store *store,
         rc = vsr_io_codec_get_clients_record(&payload, &store->limits, region,
                                              record);
     } else {
-        const unsigned char *at =
-            load_bytes(store, source, ref->offset, ref->length);
+        const unsigned char *at = load_bytes(source, ref);
         int32_t status;
 
         if (at == NULL) {
             return VSR_IO_CORRUPT;
         }
-        status = record_payload(at, ref->length, ref->sequence,
-                                source->base != NULL, ref->change, &payload);
+        status = record_payload(at, ref->length, ref->sequence, !source->hot,
+                                ref->change, &payload);
         if (status != VSR_IO_OK) {
             return status;
         }
@@ -3031,16 +2986,15 @@ static int32_t build_client(const struct vsr_io_store *store,
 }
 
 /* Builds the result of the head load from `source` in a fresh lease and
- * completes it. The lease takes `slab` (a cold read) or, for a hot
- * result, the pin over [begin, end). */
+ * completes it. The lease takes `slab`: a cold read's, or the copy of a
+ * hot result; NONE for an empty one. */
 static void load_finish(struct vsr_io_store *store,
                         struct vsr_io_pending_load *load,
                         const struct vsr_io_load_ref *refs,
-                        const struct load_source *source, uint32_t slab,
-                        uint64_t begin, uint64_t end)
+                        const struct load_source *source, uint32_t slab)
 {
     struct vsr_io_replica *replica = store_replica(store);
-    uint32_t lease = vsr_io_lease_alloc(replica, slab, NONE);
+    uint32_t lease = vsr_io_lease_alloc(replica, slab);
     struct vsr_io_bump *region;
     struct vsr_loaded *loaded;
     int32_t status = VSR_IO_OK;
@@ -3071,41 +3025,49 @@ static void load_finish(struct vsr_io_store *store,
         complete(store, load->op, status, NONE, NULL);
         return;
     }
-    if (slab == NONE && load->count > 0) {
-        pin_range(store, lease, begin, end);
-        replica->leases[lease].pin = lease;
-    }
     complete(store, load->op, VSR_IO_OK, lease, loaded);
 }
 
-/* Answers queued loads from the head while leases are free: a read one,
- * a hot one, an empty one; stops at a cold one, which prepare reads. */
+/* Answers queued loads from the head while leases are free: a read one, a
+ * hot one (copied into a FREE slab), an empty one; stops at a cold one,
+ * which prepare reads, and at a hot one that finds no slab: it stays at the
+ * head and the next poll tries it again (decisions/hot-load-copies). */
 static void loads_drain(struct vsr_io_store *store)
 {
     struct vsr_io_replica *replica = store_replica(store);
+    struct vsr_io_pool *pool = &replica->io->pool;
 
     while (store->loads_count > 0 && store->state != VSR_IO_STORE_FAILED) {
         struct vsr_io_pending_load *load = loads_at(store, 0);
         struct vsr_io_load_ref *refs = load_refs(store, load);
-        struct load_source source = {NULL, 0, 0};
-        uint64_t begin = 0;
-        uint64_t end = 0;
+        struct load_source source = {NULL, 0, 0, false};
+        uint32_t slab = NONE;
 
         if (load->state == LOAD_READING || replica->leases_free == 0) {
             return;
         }
         if (load->state == LOAD_READ) {
-            source.base = vsr_io_pool_slab(&replica->io->pool, load->slab);
+            source.base = vsr_io_pool_slab(pool, load->slab);
             source.offset = load->offset;
             source.length = load->got;
-            load_finish(store, load, refs, &source, load->slab, 0, 0);
+            load_finish(store, load, refs, &source, load->slab);
             loads_pop(store, false); /* The lease has the slab. */
             continue;
         }
-        if (load->count > 0 && !load_hot(store, load, refs, &begin, &end)) {
-            return;
+        if (load->count > 0) {
+            if (!load_hot(store, load, refs)) {
+                return;
+            }
+            slab = vsr_io_pool_acquire(pool, false);
+            if (slab == NONE) {
+                return;
+            }
+            source.base = vsr_io_pool_slab(pool, slab);
+            source.hot = true;
+            load_copy(store, load, refs, vsr_io_pool_slab(pool, slab),
+                      pool->slab_bytes);
         }
-        load_finish(store, load, refs, &source, NONE, begin, end);
+        load_finish(store, load, refs, &source, slab);
         loads_pop(store, false);
     }
 }
@@ -3166,8 +3128,6 @@ static bool prepare_load(struct vsr_io *io, uint32_t replica,
 {
     struct vsr_io_pending_load *load;
     struct vsr_io_load_ref *refs;
-    uint64_t begin;
-    uint64_t end;
     uint32_t slab;
     uint32_t slot;
     int32_t fd;
@@ -3193,7 +3153,7 @@ static bool prepare_load(struct vsr_io *io, uint32_t replica,
         }
     }
     if (load->state != LOAD_QUEUED || load->count == 0 ||
-        load_hot(store, load, refs, &begin, &end)) {
+        load_hot(store, load, refs)) {
         return false; /* Answered from poll. */
     }
     fd = load->base != 0 ? store->base_slot : store->log_slot;
@@ -4019,7 +3979,7 @@ static void recovery_finish(struct vsr_io_store *store)
         r->load_op = 0;
         return;
     }
-    lease = vsr_io_lease_alloc(replica, NONE, NONE);
+    lease = vsr_io_lease_alloc(replica, NONE);
     if (lease == NONE) {
         store_fail(store, VSR_IO_FAILED); /* Every lease is free at open. */
         return;

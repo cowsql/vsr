@@ -26,16 +26,15 @@
  *     segment boundary or a ring wrap;
  *   - the tail ring mirrors the file byte for byte over the ranges it
  *     holds (an EXTENT maps a ring range to a file range), so writes are
- *     issued straight from the ring with FIXED_BUFFER and hot LOAD results
- *     point into it;
+ *     issued straight from the ring with FIXED_BUFFER, and a hot LOAD's
+ *     records are copied from it into a slab (decisions/hot-load-copies);
  *   - a STORE completes when its record is packed and indexed; besides
  *     waiting for a base file, a segment slot, the log's creation or an
  *     earlier held STORE, it is held only when its record would overwrite
- *     PINNED ring bytes (referenced by a LOAD lease, or not yet written) or
- *     when unwritten bytes exceed write_behind_bytes. The layout rule
- *     cache_bytes >= write_behind_bytes
- *     + pinned_payload_bytes + 2 * max_record_bytes + 2 * header_bytes +
- *     block_bytes, checked at attach, guarantees this wait always ends (a
+ *     ring bytes not yet written or when unwritten bytes exceed
+ *     write_behind_bytes. The layout rule cache_bytes >= write_behind_bytes
+ *     + 2 * max_record_bytes + 2 * header_bytes + block_bytes, checked at
+ *     attach, guarantees this wait always ends (a
  *     seal packs a segment header at the next block boundary, possibly
  *     after a ring wrap, before the record; decisions/tail-ring);
  *   - every record carries `flushed`, the durable sequence acknowledged to
@@ -207,11 +206,13 @@ struct vsr_io_load_ref {
     uint32_t length;   /* Record bytes; 0 for a base record (unknown). */
     uint32_t change;
     uint32_t index;
-    uint32_t reserved;
+    uint32_t copy; /* A hot load: where the record's copy starts in the
+                      slab. */
 };
 
 /* A LOAD not yet completed: its records are in load_refs; hot ones wait
- * only for a lease, cold ones for the one read in flight per replica. */
+ * only for a lease and a slab, cold ones for the one read in flight per
+ * replica. */
 struct vsr_io_pending_load {
     uint64_t op;
     struct vsr_store_read read;
@@ -224,12 +225,6 @@ struct vsr_io_pending_load {
     uint64_t offset; /* Cold read: file range read into the slab. */
     uint64_t length;
     uint64_t got; /* Bytes the read returned. */
-};
-
-/* A ring range pinned by a LOAD lease. */
-struct vsr_io_ring_pin {
-    uint64_t begin; /* Unwrapped; UINT64_MAX when free. */
-    uint64_t end;
 };
 
 /* Completion the engine turns into a COMPLETE event for the core. */
@@ -422,12 +417,10 @@ struct vsr_io_store {
     struct vsr_io_load_ref *load_refs; /* [operations * batch_entries] */
     uint32_t loads_head;
     uint32_t loads_count;
-    uint32_t cold_active;         /* 1 while a cold read is in flight. */
-    uint32_t cold_slab;           /* Its slab: released at its completion
+    uint32_t cold_active; /* 1 while a cold read is in flight. */
+    uint32_t cold_slab;   /* Its slab: released at its completion
                                      when no lease took it (the store was
                                      fenced meanwhile). */
-    struct vsr_io_ring_pin *pins; /* [regions] by lease index. */
-    uint32_t pins_count;
     struct vsr_io_completion *completions; /* [3 * operations] ring */
     uint32_t completions_head;
     uint32_t completions_count;
@@ -444,9 +437,8 @@ struct vsr_io_store {
  * a power of two >= 512; segment_bytes a nonzero multiple of block_bytes;
  * max_record_bytes (vsr_io_codec_record_limit) <= slab_bytes - 2 *
  * block_bytes and <= segment_bytes - header_bytes; cache_bytes a nonzero
- * multiple of block_bytes and >= write_behind_bytes +
- * limits->pinned_payload_bytes + 2 * max_record_bytes + 2 * header_bytes +
- * block_bytes (decisions/tail-ring); segments >= 2, max_segments >=
+ * multiple of block_bytes and >= write_behind_bytes + 2 * max_record_bytes +
+ * 2 * header_bytes + block_bytes (decisions/tail-ring); segments >= 2, max_segments >=
  * segments; inflight_writes >= 1; max_entries >= batch_entries; max_clients
  * >= 1; segment_bytes + 2 * block_bytes fits the executor's 32-bit lengths
  * and write_behind_bytes + max_record_bytes + block_bytes (the largest
@@ -457,19 +449,18 @@ struct vsr_io_store {
 int vsr_io_store_check(const struct vsr_io_store_options *options,
                        const struct vsr_limits *limits, uint32_t slab_bytes);
 /* Bookkeeping bytes in the replica's metadata region and the tail region
- * (cache_bytes + 2 blocks, aligned to the block or 4 KiB, the larger). regions is the count of decode
- * regions, which bounds ring pins. */
+ * (cache_bytes + 2 blocks, aligned to the block or 4 KiB, the larger). */
 int vsr_io_store_size(const struct vsr_io_store_options *options,
-                      const struct vsr_limits *limits, uint32_t regions,
-                      size_t *metadata_bytes, size_t *metadata_alignment,
-                      size_t *tail_bytes, size_t *tail_alignment);
+                      const struct vsr_limits *limits, size_t *metadata_bytes,
+                      size_t *metadata_alignment, size_t *tail_bytes,
+                      size_t *tail_alignment);
 /* `store` must be the `store` member of a vsr_io_replica, which init
  * records in store->replica. */
 void vsr_io_store_init(struct vsr_io_store *store, void *metadata,
                        size_t metadata_size, void *tail, size_t tail_size,
                        const struct vsr_io_store_options *options,
-                       const struct vsr_limits *limits, uint32_t regions,
-                       uint32_t region_index, const char *path, int dir_fd);
+                       const struct vsr_limits *limits, uint32_t region_index,
+                       const char *path, int dir_fd);
 
 /*
  * Starts the asynchronous open: RECOVER opens and recovers, NEW and JOIN
@@ -502,11 +493,10 @@ int vsr_io_store_sync(struct vsr_io_store *store, uint64_t op,
                       uint64_t sequence);
 int vsr_io_store_reclaim(struct vsr_io_store *store, uint64_t op,
                          uint64_t oldest);
-/* RELEASE of a LOAD lease: unpins its ring range; the engine frees the
- * region and drops the slab reference of a cold load, which the lease
- * holds. A LOAD completion carries the engine lease index holding the
- * vsr_loaded graph (an empty result too) and the pin or slab. */
-void vsr_io_store_release(struct vsr_io_store *store, uint32_t lease);
+/* A LOAD completion carries the engine lease index holding the vsr_loaded
+ * graph (an empty result too) and the slab with the records it points
+ * into, copied from the ring or read from the file, which the lease holds;
+ * RELEASE is the engine's alone (decisions/hot-load-copies). */
 /* Drains queued completions in order; false when none. */
 bool vsr_io_store_next_completion(struct vsr_io_store *store,
                                   struct vsr_io_completion *out);
@@ -583,16 +573,12 @@ void vsr_io_store_base_resume(struct vsr_io_store *store, int32_t status);
 /*
  * Record access for LOAD results and the capture writer: locates the bytes
  * of a record; hot when the ring still holds them (a cursor over the ring,
- * pinned by `pin` until unpinned), cold when it is not (the caller reads
+ * valid until the next STORE packs), cold when it is not (the caller reads
  * the file itself). Records are never split across a ring wrap, so a hot
- * record is one piece. The store's hot LOADs pin through the same table;
- * only the unit tests call pin.
+ * record is one piece. The store's hot LOADs copy through it.
  */
 bool vsr_io_store_hot(const struct vsr_io_store *store, uint64_t offset,
                       uint32_t length, struct vsr_io_piece *piece);
-uint32_t vsr_io_store_pin(struct vsr_io_store *store, uint64_t offset,
-                          uint32_t length, uint32_t lease);
-void vsr_io_store_unpin(struct vsr_io_store *store, uint32_t pin);
 
 /* Floors and freeing (store-format.md, "Freeing"): the floor is the lowest
  * sequence any reader still needs; free_segments frees every SEALED slot whose

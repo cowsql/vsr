@@ -812,6 +812,65 @@ static void test_receive_leases(void)
 }
 
 /* -------------------------------------------------------------------------
+ * A hot LOAD in the log cache while the ring wraps
+ * ---------------------------------------------------------------------- */
+
+/* Guards decisions/hot-load-copies: a result the core's log cache keeps
+ * while the tail ring wraps holds no STORE. A lagging peer needs entries the
+ * sender no longer has cached (a log cache of 16 entries, a peer 30 ops
+ * behind), so the sender LOADs them: the newer part of the gap is still in
+ * its ring, a hot LOG load, and the cache keeps the result until later
+ * entries overwrite it. The commits that follow are 1 KB entries, which wrap
+ * the ring within a few of them. While a hot result pointed into the ring,
+ * its lease pinned the ring from the result's first record on, and the
+ * eleventh of those commits was held for ever: the pinned range reached more
+ * than a ring behind `head` (the ring rule's pinned_payload_bytes term counts
+ * the payload, not the range), and the entries that would have released the
+ * lease needed that STORE. With the copy only unwritten bytes hold a STORE,
+ * and the group commits them all. */
+static void test_hot_load_wrap(void)
+{
+    enum { LAG = 30, WRAP = 40 };
+    struct iow_group g;
+    struct iow_app *primary;
+    struct iow_node *lagging;
+    uint64_t committed;
+    uint32_t index;
+    bool wrapped = false;
+
+    iow_open_sim(3, seed(11), NULL);
+    iow.limits.log_cache_entries = 16;
+    iow.limits.command_bytes = 1024;
+    iow.limits.pinned_payload_bytes = 16384;
+    g = iow_group_open(3, iow_cluster(11));
+    /* A backup is cut off while 30 small requests commit. */
+    iow.request_bytes = 8;
+    iow_group_commit(&g, 4);
+    primary = iow_group_primary(&g);
+    CHECK(primary != NULL);
+    index = (index_of(&g, primary) + 1) % 3;
+    lagging = g.apps[index]->node;
+    vsr_sim_isolate(iow.sim, lagging->index, 1);
+    iow_group_commit(&g, LAG);
+    vsr_sim_isolate(iow.sim, lagging->index, 0);
+    committed = committed_of(iow_group_primary(&g));
+    wait_caught_up(g.apps[index], committed);
+    /* Large requests wrap the ring while the results are cached. */
+    iow.request_bytes = 1000;
+    iow_group_commit(&g, WRAP);
+    committed = committed_of(iow_group_primary(&g));
+    for (uint32_t i = 0; i < 3; ++i) {
+        const struct vsr_io_store *store = &g.apps[i]->replica->store;
+
+        wait_caught_up(g.apps[i], committed);
+        wrapped = wrapped || store->head > 2 * store->ring_size;
+    }
+    CHECK(wrapped);
+    iow_group_close(&g);
+    iow_close();
+}
+
+/* -------------------------------------------------------------------------
  * A full send queue
  * ---------------------------------------------------------------------- */
 
@@ -1043,6 +1102,7 @@ int main(int argc, char **argv)
     RUN(test_close_ordering);
     RUN(test_minimum);
     RUN(test_receive_leases);
+    RUN(test_hot_load_wrap);
     RUN(test_two_groups);
     RUN(test_learner_down);
     RUN(test_queue_full);

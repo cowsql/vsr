@@ -616,10 +616,9 @@ static void store_sized(uint64_t write_behind)
     o->segment_bytes = round_up(header_bytes + 8 * max_record, block);
     o->write_behind_bytes =
         write_behind != 0 ? write_behind : (uint64_t)8 * block;
-    o->cache_bytes =
-        round_up(o->write_behind_bytes + iow.limits.pinned_payload_bytes +
-                     2 * max_record + 2 * header_bytes + block,
-                 block);
+    o->cache_bytes = round_up(o->write_behind_bytes + 2 * max_record +
+                                  2 * header_bytes + block,
+                              block);
     o->direct_io = 1;
     o->sync_mode = VSR_IO_SYNC_FDATASYNC;
     o->on_write_error = VSR_IO_WRITE_ERROR_FENCE;
