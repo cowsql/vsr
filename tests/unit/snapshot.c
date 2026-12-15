@@ -11,6 +11,7 @@
 #include "io/stream.h"
 #include "lib/check.h"
 #include "lib/random.h"
+#include "shapes.h"
 #include "vsr-io.h"
 
 #include <errno.h>
@@ -46,6 +47,8 @@
  */
 
 #define PAGE 4096u
+/* A record at the caps fits one slab after two blocks of alignment. */
+#define SLAB_BYTES (2u * PAGE)
 #define NONE UINT32_MAX
 #define SLABS 32u
 #define ENGINES 2u
@@ -89,12 +92,12 @@
 #define OPERATIONS 16u
 #define TRAILER 16u /* The clients file's trailer. */
 
-/* members, operations, input_leases, pending_requests, pending_reads,
- * transfers, log_cache_entries, client_cache_entries, batch_entries,
- * spans_per_blob, work_per_step, command_bytes, result_bytes,
- * manifest_bytes, message_bytes, pinned_payload_bytes. */
+/* operations, input_leases, pending_requests, pending_reads, transfers,
+ * log_cache_entries, client_cache_entries, batch_entries, work_per_step,
+ * command_bytes, result_bytes, manifest_bytes, message_bytes,
+ * pinned_payload_bytes. */
 static const struct vsr_limits limits = {
-    3, OPERATIONS, 4, 4, 4, 2, 16, 8, 4, 2, 16, 256, 64, 64, 1024, 1024};
+    OPERATIONS, 4, 4, 4, 2, 16, 8, 4, 16, 256, 64, 64, 1024, 1024};
 
 /* -------------------------------------------------------------------------
  * The world: sockets, files and the clock
@@ -245,7 +248,7 @@ struct world {
 
 static struct world world;
 static _Alignas(4096) unsigned char metadata[ENGINES][1u << 20];
-static _Alignas(4096) unsigned char payload[ENGINES][SLABS * PAGE];
+static _Alignas(4096) unsigned char payload[ENGINES][SLABS * SLAB_BYTES];
 static _Alignas(4096) unsigned char store_metadata[ENGINES][1u << 20];
 static _Alignas(4096) unsigned char tail_memory[ENGINES][1u << 20];
 static _Alignas(16) unsigned char lease_memory[ENGINES][REGIONS * LEASE_BYTES];
@@ -641,7 +644,7 @@ static bool dir_apply(struct engine *e, const struct vsr_io_sqe *sqe,
         }
         if (pool && strcmp(f->name, DIRECTORY "/log") != 0 && e->long_read &&
             sqe->offset < f->size) {
-            /* A broken executor: the bytes asked for, and a count a page
+            /* A broken executor: the bytes asked for, and a count a slab
              * longer. */
             e->long_read = false;
             if (end > f->size) {
@@ -649,7 +652,7 @@ static bool dir_apply(struct engine *e, const struct vsr_io_sqe *sqe,
             }
             memcpy(mutable_of(sqe->addr), f->data + sqe->offset,
                    end - sqe->offset);
-            *result = (int32_t)(end - sqe->offset + PAGE);
+            *result = (int32_t)(end - sqe->offset + (uint64_t)SLAB_BYTES);
             return true;
         }
         if (pool && strcmp(f->name, DIRECTORY "/log") == 0 &&
@@ -1401,7 +1404,7 @@ static struct vsr_io_options engine_options(struct engine *e, uint64_t node)
     l->ops = OPS;
     l->batch = SQ_CAP;
     l->slabs = SLABS;
-    l->slab_bytes = PAGE;
+    l->slab_bytes = SLAB_BYTES;
     /* No caller share: the engine's reserve covers the links' send slabs
      * and this module's staging (decisions/pool-shares), so a fetch no longer
      * starves its own stream link's send slab on an idle engine. */
@@ -1499,7 +1502,7 @@ static void replica_setup(struct engine *e, uint64_t replica_id)
     CHECK(vsr_io_codec_segment_limit(&limits, &segment_limit) == VSR_OK);
     e->header_bytes = round_up(segment_limit, BLOCK);
     e->max_record = max_record;
-    CHECK(vsr_io_store_check(&e->options, &limits, PAGE) == VSR_OK);
+    CHECK(vsr_io_store_check(&e->options, &limits, SLAB_BYTES) == VSR_OK);
     CHECK(vsr_io_store_size(&e->options, &limits, REGIONS, &bytes, &alignment,
                             &e->tail_bytes, &tail_alignment) == VSR_OK);
     CHECK(bytes <= sizeof(store_metadata[e->index]) &&
@@ -1800,13 +1803,14 @@ static void check_snapshots(const struct engine *e)
     if (s->writer.snapshot != NONE) {
         CHECK(s->writer.slab != NONE &&
               e->io->pool.entries[s->writer.slab].refs > 0);
-        CHECK(s->writer.staged <= PAGE && s->writer.next <= s->writer.count);
+        CHECK(s->writer.staged <= SLAB_BYTES &&
+              s->writer.next <= s->writer.count);
     }
     if (s->reader.snapshot != NONE) {
         CHECK(s->reader.slab != NONE &&
               e->io->pool.entries[s->reader.slab].refs > 0);
         CHECK(s->reader.consumed <= s->reader.filled &&
-              s->reader.filled <= PAGE);
+              s->reader.filled <= SLAB_BYTES);
     }
 }
 
@@ -3272,7 +3276,8 @@ static void test_capture(void)
 
         CHECK(vsr_io_snapshots_region_bytes(&limits, &copy) == VSR_OK);
         CHECK(vsr_io_codec_load_region(&limits, &region) == VSR_OK);
-        CHECK(copy > sizeof(struct vsr_checkpoint) + limits.manifest_bytes &&
+        CHECK(copy >=
+                  sizeof(struct vsr_shape_checkpoint) + limits.manifest_bytes &&
               copy <= region);
         CHECK(vsr_io_snapshots_region_bytes(&big, &copy) == VSR_ELIMIT);
     }

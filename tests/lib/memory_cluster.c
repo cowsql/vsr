@@ -122,6 +122,7 @@ struct mem_cluster {
     struct mem_snapshot **snapshots;
     size_t snapshot_count;
     const struct mem_application *application;
+    uint32_t manifest_spans;
     struct mem_graph *oracle;
     struct mem_execution *executions;
     size_t execution_count;
@@ -209,6 +210,12 @@ void mem_cluster_set_application(struct mem_cluster *cluster,
     cluster->application = application;
 }
 
+void mem_cluster_set_manifest_spans(struct mem_cluster *cluster, uint32_t count)
+{
+    CHECK(cluster->node_count == 0);
+    cluster->manifest_spans = count;
+}
+
 void *mem_node_application(const struct mem_node *node)
 {
     return node->application;
@@ -222,8 +229,7 @@ struct vsr_options mem_options(uint64_t replica,
     options.incarnation = (struct vsr_id){replica, 1};
     options.replica = replica;
     options.seed = membership;
-    options.limits = (struct vsr_limits){.members = 9,
-                                         .operations = 64,
+    options.limits = (struct vsr_limits){.operations = 64,
                                          .input_leases = 128,
                                          .pending_requests = 16,
                                          .pending_reads = 8,
@@ -231,7 +237,6 @@ struct vsr_options mem_options(uint64_t replica,
                                          .log_cache_entries = 32,
                                          .client_cache_entries = 16,
                                          .batch_entries = 8,
-                                         .spans_per_blob = 8,
                                          .work_per_step = 128,
                                          .command_bytes = 1024,
                                          .result_bytes = 1024,
@@ -1224,6 +1229,17 @@ snapshot_capture(struct mem_node *node, const struct vsr_snapshot_task *task)
     checkpoint = mem_clone(snapshot->graph, MEM_CHECKPOINT, task->checkpoint);
     checkpoint->id =
         (struct vsr_id){node->options.replica, node->next_snapshot++};
+    if (node->cluster->manifest_spans != 0) {
+        const uint32_t count = node->cluster->manifest_spans;
+        struct vsr_span *spans =
+            mem_graph_alloc(snapshot->graph, count, sizeof(*spans));
+        uint64_t size = 0;
+        for (uint32_t i = 0; i < count; i++) {
+            spans[i] = (struct vsr_span){"manifest-span", i + 1};
+            size += i + 1;
+        }
+        checkpoint->manifest = (struct vsr_blob){spans, size, count, 0};
+    }
     snapshot->checkpoint = checkpoint;
     snapshot->source = node->store;
     snapshot->checksum = node->checksum;

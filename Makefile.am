@@ -20,7 +20,7 @@ src_libvsr_a_SOURCES = \
   src/validate.c src/validate.h src/core.c src/owned.c src/internal.h \
   src/protocol.c src/protocol.h src/extension.c src/extension.h \
   src/transition.c src/transition.h src/checkpoint.c src/checkpoint.h \
-  src/epochs.c src/epochs.h src/reads.c src/reads.h
+  src/epochs.c src/epochs.h src/reads.c src/reads.h src/shapes.h
 # The I/O layer, in the module order of docs/design/io/overview.md: sans-IO
 # planners, the engine, and the io_uring executor under src/io; the simulated
 # world under src/sim; the client bookkeeping under src/client.
@@ -62,7 +62,7 @@ examples_witness_LDADD = $(LIBVSR)
 
 UNIT_TESTS = tests/unit/checked tests/unit/objects tests/unit/random tests/unit/memory \
   tests/unit/validate tests/unit/runtime tests/unit/reads tests/unit/memory_watch
-UNIT_TESTS += tests/unit/descriptors tests/unit/layout
+UNIT_TESTS += tests/unit/descriptors tests/unit/layout tests/unit/inline_members
 UNIT_TESTS += tests/unit/crc32c tests/unit/cursor tests/unit/codec \
   tests/unit/pool tests/unit/slots tests/unit/deadline tests/unit/client \
   tests/unit/uring_translate tests/unit/sim_world tests/unit/engine_tables \
@@ -113,6 +113,10 @@ tests_unit_descriptors_SOURCES = tests/unit/descriptors.c
 tests_unit_descriptors_LDADD = $(LIBVSR)
 tests_unit_layout_SOURCES = tests/unit/layout.c
 tests_unit_layout_LDADD = $(LIBVSR)
+tests_unit_inline_members_SOURCES = tests/unit/inline_members.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_unit_inline_members_LDADD = $(LIBVSR)
 tests_unit_crc32c_SOURCES = tests/unit/crc32c.c tests/lib/random.c tests/lib/random.h
 tests_unit_crc32c_LDADD = $(LIBVSR)
 tests_unit_cursor_SOURCES = tests/unit/cursor.c

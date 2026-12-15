@@ -27,7 +27,6 @@ int main(void)
         .seed = &seed,
         .limits =
             {
-                .members = 4,
                 .operations = 16,
                 .input_leases = 32,
                 .pending_requests = 8,
@@ -36,7 +35,6 @@ int main(void)
                 .log_cache_entries = 16,
                 .client_cache_entries = 8,
                 .batch_entries = 4,
-                .spans_per_blob = 4,
                 .work_per_step = 64,
                 .command_bytes = 64,
                 .result_bytes = 32,

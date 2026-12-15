@@ -16,7 +16,7 @@ as other voters. Thus two quorums intersect in at least `n - 2f` members, and
 any quorum intersects a set of `f + 1` members. Full members and witnesses have
 equal votes; only full members may lead or execute application commands.
 Every membership, the seed and each RECONFIGURE body alike, lists distinct
-members sorted by ID, at most `limits.members` of them, with `n >= 2f + 1` and
+members sorted by ID, at most `VSR_MAX_MEMBERS` of them, with `n >= 2f + 1` and
 at least `f + 1` full members; the core rejects any other as an invalid input.
 
 Preparation requires `q` votes including the primary. View change requires `q`

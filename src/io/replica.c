@@ -5,6 +5,7 @@
 #include "io/engine.h"
 
 #include "checked.h"
+#include "shapes.h"
 
 #include <fcntl.h>
 #include <stdalign.h>
@@ -179,6 +180,9 @@ static int replica_plan(const struct vsr_io *io,
     plan->step_events_count = (uint32_t)count;
     plan->step_capacity = limits->operations;
     plan->members_count = options->core.seed->count;
+    if (plan->members_count > VSR_MAX_MEMBERS) {
+        return VSR_ELIMIT;
+    }
     /* Decode regions: a MESSAGE, a LOAD result or a snapshot checkpoint. */
     if (vsr_io_codec_message_region(limits, &bytes) != VSR_OK) {
         return VSR_ELIMIT;
@@ -205,8 +209,8 @@ static int replica_plan(const struct vsr_io *io,
     plan->alignment = larger(core.alignment, alignment);
     plan->core_bytes = core.size;
     if (!place(&offset, core.size, core.alignment, &plan->core) ||
-        !vsr_size_mul(plan->members_count, sizeof(struct vsr_member), &bytes) ||
-        !place(&offset, bytes, alignof(struct vsr_member), &plan->members) ||
+        !place(&offset, vsr_shape_members_size(plan->members_count),
+               alignof(struct vsr_member), &plan->members) ||
         !place(&offset, VSR_IO_ENGINE_PATH_BYTES, 1, &plan->path) ||
         !vsr_size_mul(plan->operations, sizeof(struct vsr_io_queued_event),
                       &bytes) ||
@@ -424,7 +428,7 @@ int vsr_io_attach(struct vsr_io *io,
     replica->seed_members = (struct vsr_member *)(void *)(base + plan.members);
     if (plan.members_count > 0) {
         memcpy(replica->seed_members, options->core.seed->members,
-               (size_t)plan.members_count * sizeof(struct vsr_member));
+               vsr_shape_members_size(plan.members_count));
     }
     replica->seed_copy.members =
         plan.members_count > 0 ? replica->seed_members : NULL;

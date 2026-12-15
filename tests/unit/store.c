@@ -7,6 +7,7 @@
 #include "io/engine.h"
 #include "io/store.h"
 #include "lib/check.h"
+#include "shapes.h"
 #include "vsr-io.h"
 
 #include <errno.h>
@@ -42,6 +43,8 @@
  */
 
 #define PAGE 4096u
+/* A record at the caps fits one slab after two blocks of alignment. */
+#define SLAB_BYTES (2u * PAGE)
 #define NONE UINT32_MAX
 #define SLABS 32u
 #define OWNER 0x5Au
@@ -64,7 +67,7 @@
 #define DEADLINE_SYNC 12u
 
 static _Alignas(4096) unsigned char metadata[1u << 20];
-static _Alignas(4096) unsigned char payload[SLABS * PAGE];
+static _Alignas(4096) unsigned char payload[SLABS * SLAB_BYTES];
 static _Alignas(4096) unsigned char store_metadata[1u << 20];
 static _Alignas(4096) unsigned char tail_memory[1u << 20];
 /* Replica 0's lease table, as the engine's attach sets it up. */
@@ -73,12 +76,12 @@ static struct vsr_io_lease leases[REGIONS];
 static _Alignas(16) unsigned char lease_memory[REGIONS * LEASE_BYTES];
 static unsigned char disk_image[DISK_BYTES];
 
-/* members, operations, input_leases, pending_requests, pending_reads,
- * transfers, log_cache_entries, client_cache_entries, batch_entries,
- * spans_per_blob, work_per_step, command_bytes, result_bytes,
- * manifest_bytes, message_bytes, pinned_payload_bytes. */
-static const struct vsr_limits limits = {3, 16, 4,  4,   4,  2,  16,   8,
-                                         4, 2,  16, 256, 64, 64, 1024, 1024};
+/* operations, input_leases, pending_requests, pending_reads, transfers,
+ * log_cache_entries, client_cache_entries, batch_entries, work_per_step,
+ * command_bytes, result_bytes, manifest_bytes, message_bytes,
+ * pinned_payload_bytes. */
+static const struct vsr_limits limits = {16, 4,  4,   4,  2,  16,   8,
+                                         4,  16, 256, 64, 64, 1024, 1024};
 
 /* -------------------------------------------------------------------------
  * Disk model
@@ -371,7 +374,7 @@ static struct vsr_io_options engine_options(void)
     l->ops = 6;
     l->batch = 16;
     l->slabs = SLABS;
-    l->slab_bytes = PAGE;
+    l->slab_bytes = SLAB_BYTES;
     l->caller_slabs = 0;
     l->file_slots = 12;
     l->buffer_regions = 3;
@@ -497,7 +500,7 @@ static void harness_open_keep(const struct config *c, bool keep)
     h.replica->leases_free = REGIONS;
     h.store = &h.replica->store;
     h.options = store_options(c);
-    CHECK(vsr_io_store_check(&h.options, &limits, PAGE) == VSR_OK);
+    CHECK(vsr_io_store_check(&h.options, &limits, SLAB_BYTES) == VSR_OK);
     CHECK(vsr_io_store_size(&h.options, &limits, REGIONS, &bytes, &alignment,
                             &h.tail_bytes, &tail_alignment) == VSR_OK);
     CHECK(bytes <= sizeof(store_metadata) &&
@@ -2019,7 +2022,7 @@ static struct vsr_id script_anchor(uint64_t sequence)
 
 static int check_of(const struct vsr_io_store_options *o)
 {
-    return vsr_io_store_check(o, &limits, PAGE);
+    return vsr_io_store_check(o, &limits, SLAB_BYTES);
 }
 
 static void test_check(void)
@@ -2037,8 +2040,8 @@ static void test_check(void)
 
     derive(&header_bytes, &max_record);
     CHECK(check_of(&base) == VSR_OK);
-    CHECK(vsr_io_store_check(NULL, &limits, PAGE) == VSR_EINVAL);
-    CHECK(vsr_io_store_check(&base, NULL, PAGE) == VSR_EINVAL);
+    CHECK(vsr_io_store_check(NULL, &limits, SLAB_BYTES) == VSR_EINVAL);
+    CHECK(vsr_io_store_check(&base, NULL, SLAB_BYTES) == VSR_EINVAL);
     /* Geometry. */
     o = base;
     o.block_bytes = 256;
@@ -3016,7 +3019,7 @@ static void test_write_error(void)
     disk.fail_write = -EIO;
     harness_complete(pending_of(VSR_IO_SQE_WRITE));
     CHECK(h.store->state == VSR_IO_STORE_READY && h.store->error == -EIO);
-    for (sequence = 2; sequence < 30; ++sequence) {
+    for (sequence = 2; sequence < 60; ++sequence) {
         expect_completion(submit(txn_append(sequence, 4, 200)), VSR_IO_OK);
         harness_poll();
         CHECK(harness_prepare() == 0); /* Writing stopped, growth too. */
@@ -3024,7 +3027,7 @@ static void test_write_error(void)
     CHECK(h.store->slots > c.segments); /* Slots of the table only. */
     CHECK(disk.size == 2 * BLOCK + c.segments * c.segment_bytes);
     vsr_io_store_status(h.store, &status);
-    CHECK(status.readable == 29 && status.unwritten_bytes == 0);
+    CHECK(status.readable == 59 && status.unwritten_bytes == 0);
     CHECK(status.error == -EIO);
     harness_close();
 }
@@ -3918,6 +3921,111 @@ static void test_state_headers(void)
     harness_close();
 }
 
+/* An epoch record of two memberships of VSR_MAX_MEMBERS members. */
+static void full_epoch(struct vsr_shape_epoch *e, uint64_t first)
+{
+    struct vsr_shape_membership *both[2] = {&e->current, &e->previous};
+
+    for (uint32_t m = 0; m < 2; ++m) {
+        struct vsr_shape_membership *shape = both[m];
+
+        for (uint32_t i = 0; i < VSR_MAX_MEMBERS; ++i) {
+            shape->members[i].id = first + (uint64_t)m * 100 + i;
+            shape->members[i].role = VSR_MEMBER_FULL;
+            shape->members[i].reserved = 0;
+        }
+        shape->membership.epoch = 1 - m;
+        shape->membership.members = shape->members;
+        shape->membership.count = VSR_MAX_MEMBERS;
+        shape->membership.faults = 1;
+    }
+    e->epoch.current = &e->current.membership;
+    e->epoch.previous = &e->previous.membership;
+    e->epoch.boundary = 5;
+    e->epoch.phase = VSR_EPOCH_STEADY;
+    e->epoch.reserved = 0;
+}
+
+static void check_full_epoch_copy(const struct vsr_epoch *epoch, uint64_t first)
+{
+    CHECK(epoch != NULL && epoch->current != NULL && epoch->previous != NULL);
+    for (uint32_t m = 0; m < 2; ++m) {
+        const struct vsr_membership *membership =
+            m == 0 ? epoch->current : epoch->previous;
+
+        CHECK(membership->count == VSR_MAX_MEMBERS);
+        for (uint32_t i = 0; i < VSR_MAX_MEMBERS; ++i) {
+            CHECK(membership->members[i].id == first + (uint64_t)m * 100 + i);
+        }
+    }
+}
+
+/* The state copies hold the largest hard state and anchor the limits
+ * allow: two memberships of VSR_MAX_MEMBERS in each epoch and a manifest
+ * of manifest_bytes, as applied, and as recovered and loaded. */
+static void test_full_state(void)
+{
+    struct config c = base_config();
+    struct vsr_shape_epoch hard_epoch;
+    struct vsr_shape_epoch anchor_epoch;
+    struct vsr_hard_state hard = {0};
+    struct vsr_checkpoint checkpoint = {{0x51, 1}, 7, 1, NULL, {NULL, 0, 0, 0}};
+    struct vsr_span manifest;
+    unsigned char bytes[64];
+    const struct vsr_loaded *loaded = NULL;
+    const struct vsr_recovered *row;
+    struct txn *t;
+    uint64_t op;
+    uint32_t lease = NONE;
+
+    CHECK(limits.manifest_bytes == sizeof(bytes));
+    for (size_t i = 0; i < sizeof(bytes); ++i) {
+        bytes[i] = (unsigned char)(i * 5 + 1);
+    }
+    full_epoch(&hard_epoch, 1000);
+    full_epoch(&anchor_epoch, 2000);
+    hard.view = 1;
+    hard.last_normal_view = 1;
+    hard.epoch = &hard_epoch.epoch;
+    hard.state = VSR_HARD_NORMAL;
+    hard.role = VSR_MEMBER_WITNESS; /* No clients file to wait for. */
+    manifest.data = bytes;
+    manifest.size = sizeof(bytes);
+    checkpoint.epoch = &anchor_epoch.epoch;
+    checkpoint.manifest.spans = &manifest;
+    checkpoint.manifest.size = sizeof(bytes);
+    checkpoint.manifest.count = 1;
+
+    harness_open(&c);
+    harness_start(VSR_START_NEW);
+    expect_completion(submit(txn_identity(1, VSR_MEMBER_WITNESS)), VSR_IO_OK);
+    t = txn_begin(2);
+    txn_add(t, VSR_STORE_HARD_STATE, 0, 1, &hard);
+    txn_add(t, VSR_STORE_PUBLISH_CHECKPOINT, 0, 1, &checkpoint);
+    op = submit(txn_finish(t));
+    harness_run();
+    expect_completion(op, VSR_IO_OK);
+    check_full_epoch_copy(h.store->hard.epoch, 1000);
+    check_full_epoch_copy(h.store->anchor.epoch, 2000);
+    CHECK(h.store->anchor.manifest.size == sizeof(bytes) &&
+          memcmp(h.store->anchor.manifest.spans[0].data, bytes,
+                 sizeof(bytes)) == 0);
+    disk_crash(false);
+    harness_open_keep(&c, true);
+    CHECK(harness_recover(VSR_START_RECOVER, &loaded, &lease) == VSR_IO_OK);
+    row = loaded->items;
+    check_full_epoch_copy(h.store->hard.epoch, 1000);
+    check_full_epoch_copy(h.store->anchor.epoch, 2000);
+    check_full_epoch_copy(row->hard.epoch, 1000);
+    CHECK(row->checkpoint != NULL && row->checkpoint->id.hi == 0x51);
+    check_full_epoch_copy(row->checkpoint->epoch, 2000);
+    CHECK(row->checkpoint->manifest.size == sizeof(bytes) &&
+          memcmp(row->checkpoint->manifest.spans[0].data, bytes,
+                 sizeof(bytes)) == 0);
+    release_lease(lease);
+    harness_close();
+}
+
 /* A change descriptor reaching past its record (the codec bounds neither
  * offset + length nor the descriptor area) is CORRUPT when the record is
  * read back. */
@@ -4063,6 +4171,12 @@ static void recover_prefixes(uint8_t sync_mode)
 {
     struct config c = script_config(sync_mode);
     bool reused = false;
+    uint64_t header_bytes;
+    uint64_t max_record;
+
+    /* The smallest segment, so the script wraps the segment table. */
+    derive(&header_bytes, &max_record);
+    c.segment_bytes = round_up(header_bytes + max_record, BLOCK);
 
     for (uint64_t n = 1; n <= SCRIPT_LENGTH; ++n) {
         const struct vsr_loaded *loaded = NULL;
@@ -5294,7 +5408,13 @@ static void test_client_newer(void)
     CHECK(h.store->client_base == 3 &&
           client_of(client)->base_offset != UINT64_MAX);
     number = 2;
-    store_run(txn_clients(5, 1, &client, &number, &op, 24));
+    {
+        const struct vsr_id ids[1] = {client};
+        const uint64_t numbers[1] = {number};
+        const uint64_t ops[1] = {op};
+
+        store_run(txn_clients(5, 1, ids, numbers, ops, 24));
+    }
     while (vsr_io_store_hot(h.store, txns[5].file_offset,
                             (uint32_t)txns[5].bytes, &piece)) {
         store_run(txn_append(++sequence, 4, 200));
@@ -7698,6 +7818,7 @@ int VSR_STORE_TESTS_MAIN(int argc, char **argv)
     RUN(test_free_segments);
     RUN(test_capture_base);
     RUN(test_state_headers);
+    RUN(test_full_state);
     RUN(test_bad_descriptor);
     RUN(test_recover_prefixes);
     RUN(test_recover_prefixes_dsync);

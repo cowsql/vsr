@@ -20,18 +20,19 @@ static uint32_t next(struct input *input)
 }
 
 /* Fuzz logical graph contents, never manufacture inaccessible C pointers.
- * Counts larger than the backing arrays also exceed configured limits, so a
- * correct validator rejects them before traversing those arrays. */
+ * Counts larger than the backing arrays also exceed VSR_MAX_SPANS or
+ * VSR_MAX_MEMBERS, so a correct validator rejects them before traversing
+ * those arrays. */
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size);
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
     static const uint8_t payload[64] = {0};
-    const struct vsr_limits limits = {5, 8, 16, 8,   8,   8,   8,    8,
-                                      4, 4, 64, 256, 256, 256, 1024, 4096};
+    const struct vsr_limits limits = {8, 16, 8,   8,   8,   8,    8,
+                                      4, 64, 256, 256, 256, 1024, 4096};
     struct input input = {data, size, 0};
-    struct vsr_span spans[4];
+    struct vsr_span spans[VSR_MAX_SPANS];
     struct vsr_blob blob = {0};
-    struct vsr_member members[5];
+    struct vsr_member members[VSR_MAX_MEMBERS];
     struct vsr_membership current = {0};
     struct vsr_membership previous = {0};
     struct vsr_epoch epoch = {0};
@@ -48,25 +49,25 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     struct vsr_message message = {0};
     struct vsr_nonce nonce = {{next(&input), next(&input)}, next(&input)};
 
-    for (uint32_t i = 0; i < 4; ++i) {
+    for (uint32_t i = 0; i < VSR_MAX_SPANS; ++i) {
         spans[i].data = next(&input) % 8 == 0 ? NULL : payload;
         spans[i].size = next(&input) % 65;
     }
-    blob.count = next(&input) % 6;
+    blob.count = next(&input) % (VSR_MAX_SPANS + 2);
     blob.spans = next(&input) % 8 == 0 ? NULL : spans;
-    for (uint32_t i = 0; i < blob.count && i < 4; ++i) {
+    for (uint32_t i = 0; i < blob.count && i < VSR_MAX_SPANS; ++i) {
         blob.size += spans[i].size;
     }
     if (next(&input) % 4 == 0) {
         blob.size = next(&input);
     }
     blob.reserved = next(&input) % 8 == 0 ? 1u : 0u;
-    for (uint32_t i = 0; i < 5; ++i) {
+    for (uint32_t i = 0; i < VSR_MAX_MEMBERS; ++i) {
         members[i] =
             (struct vsr_member){next(&input) % 16, next(&input) % 4, 0};
     }
     current.epoch = next(&input) % 4;
-    current.count = next(&input) % 7;
+    current.count = next(&input) % (VSR_MAX_MEMBERS + 2);
     current.faults = next(&input) % 4;
     current.members = next(&input) % 8 == 0 ? NULL : members;
     previous = current;

@@ -86,12 +86,12 @@
 #define LOG_CQES 4096u
 #define MS UINT64_C(1000000)
 
-/* members, operations, input_leases, pending_requests, pending_reads,
- * transfers, log_cache_entries, client_cache_entries, batch_entries,
- * spans_per_blob, work_per_step, command_bytes, result_bytes,
- * manifest_bytes, message_bytes, pinned_payload_bytes. */
-static const struct vsr_limits core_limits = {
-    3, 32, 16, 8, 4, 2, 32, 16, 4, 4, 64, 256, 64, 64, 4096, 65536};
+/* operations, input_leases, pending_requests, pending_reads, transfers,
+ * log_cache_entries, client_cache_entries, batch_entries, work_per_step,
+ * command_bytes, result_bytes, manifest_bytes, message_bytes,
+ * pinned_payload_bytes. */
+static const struct vsr_limits core_limits = {32, 16, 8,   4,  2,  32,   16,
+                                              4,  64, 256, 64, 64, 4096, 65536};
 
 static _Alignas(4096) unsigned char engine_memory[NODES][ENGINE_BYTES];
 static _Alignas(4096) unsigned char payload_memory[NODES][SLABS * SLAB_BYTES];

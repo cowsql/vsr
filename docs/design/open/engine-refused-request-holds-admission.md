@@ -15,7 +15,7 @@ request, or a REPLY whose status is not OK (`route_reply` calls
 `vsr_io_submit` checks only that the REQUEST has data and a nonzero client
 id. The core validates the rest at its step, and refuses a malformed
 REQUEST with `EINVAL` or `ELIMIT`: a nonzero `reserved`, a body past the
-limits, a RECONFIGURE naming more members than `limits.members`. The step
+limits, a RECONFIGURE naming more members than `VSR_MAX_MEMBERS`. The step
 loop then drops the event (`drop_invalid`): it returns the caller's lease
 through a RELEASE op and sends no REPLY (open/engine-refused-request-no-reply).
 Nothing is indexed and nothing calls `vsr_io_store_replied`, so the entry

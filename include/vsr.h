@@ -35,6 +35,9 @@ struct vsr;
 #define VSR_NO_REPLICA UINT64_C(0)
 #define VSR_NO_DEADLINE UINT64_MAX
 #define VSR_MAX_STORE_CHANGES 8u
+/* Compile-time caps, the same in every build of this header. */
+#define VSR_MAX_MEMBERS 16u /* Members per membership. */
+#define VSR_MAX_SPANS 8u    /* Spans per blob, every blob kind. */
 
 /* Equality compares both words. The all-zero ID is reserved for absence. */
 struct vsr_id {
@@ -662,20 +665,21 @@ enum vsr_start_mode {
 };
 
 /*
- * Positive fixed capacities, independent of total indexed history. Byte limits
- * count blob.size values (not host headers, span arrays, codecs, or backing
- * allocations), once per occurrence in an input graph. Across leases, shared
- * bytes count again; outgoing references to the same lease do not count again.
- * Completion reservations count against these budgets before work is emitted.
- * Admission also preserves capacity for dependent work needed to release input;
- * accepted requests must not pin the resources needed to store/apply them.
- * batch_entries <= log_cache_entries; message_bytes >= command_bytes +
- * manifest_bytes (checked for overflow), so a transfer can include both.
- * Configuration, batch, span, and per-object byte limits must be compatible
- * across all replicas; cache/queue capacities may differ. No size negotiation.
+ * Positive fixed capacities, independent of total indexed history. Members per
+ * membership and spans per blob are not limits: the compile-time caps
+ * VSR_MAX_MEMBERS and VSR_MAX_SPANS bound them, the same in every build. Byte
+ * limits count blob.size values (not host headers, span arrays, codecs, or
+ * backing allocations), once per occurrence in an input graph. Across leases,
+ * shared bytes count again; outgoing references to the same lease do not count
+ * again. Completion reservations count against these budgets before work is
+ * emitted. Admission also preserves capacity for dependent work needed to
+ * release input; accepted requests must not pin the resources needed to
+ * store/apply them. batch_entries <= log_cache_entries; message_bytes >=
+ * command_bytes + manifest_bytes (checked for overflow), so a transfer can
+ * include both. Batch and per-object byte limits must be compatible across all
+ * replicas; cache/queue capacities may differ. No size negotiation.
  */
 struct vsr_limits {
-    uint32_t members;    /* Per config; reserve old AND new membership. */
     uint32_t operations; /* Outstanding effects, independent of batches. */
     uint32_t input_leases;
     uint32_t pending_requests; /* Local request/query reply routes. */
@@ -684,7 +688,6 @@ struct vsr_limits {
     uint32_t log_cache_entries;
     uint32_t client_cache_entries;
     uint32_t batch_entries;
-    uint32_t spans_per_blob;
     uint32_t work_per_step; /* Bounded internal transitions per call. */
     uint64_t command_bytes;
     uint64_t result_bytes;

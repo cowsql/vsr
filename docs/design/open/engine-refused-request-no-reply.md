@@ -11,7 +11,7 @@ reach that path:
 - REQUESTs queued before a STOP: the stopping core refuses them, and the
   client times out (decisions/replica-life-cycle).
 - REQUESTs the core's validation refuses, with `EINVAL` or `ELIMIT`. One
-  example is a RECONFIGURE naming more members than `limits.members`.
+  example is a RECONFIGURE naming more members than `VSR_MAX_MEMBERS`.
   `vsr_io_submit` checks only the data and a nonzero client id, so such a
   REQUEST is queued and reaches the core (decisions/step-loop).
 

@@ -6,6 +6,7 @@
 
 #include "checked.h"
 #include "io/engine.h"
+#include "shapes.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -258,31 +259,20 @@ static int store_derive(const struct vsr_io_store_options *options,
     return VSR_OK;
 }
 
-/* Bytes of the logical state copies: the hard state's epoch with two
- * memberships, and the anchor with its own epoch and manifest span. */
-/* Bytes of a decoded epoch with two memberships of `members` each. */
-static bool epoch_bytes(const struct vsr_limits *limits, size_t *bytes)
-{
-    size_t members;
-
-    return vsr_size_mul(limits->members, sizeof(struct vsr_member), &members) &&
-           vsr_size_mul(members, 2, &members) &&
-           vsr_size_add(members, sizeof(struct vsr_epoch), bytes) &&
-           vsr_size_add(*bytes, 2 * sizeof(struct vsr_membership), bytes);
-}
-
-/* The logical state copies: the hard state's epoch, then the anchor with
- * its epoch, the decoder's manifest span, a second span and the manifest
- * bytes copied out of the record. */
+/* Bytes of the logical state copies: the hard state's epoch, as an epoch
+ * record with two memberships of VSR_MAX_MEMBERS, then the anchor as a
+ * checkpoint record (the checkpoint, its epoch and room for VSR_MAX_SPANS
+ * spans) and the manifest bytes copied out of the log record. The anchor's
+ * decode takes the checkpoint, its epoch and one span, and decode_anchor puts
+ * the bytes and a second span after them; the record's spans cover both spans
+ * and the padding before the second. */
 static bool state_bytes(const struct vsr_limits *limits, size_t *bytes)
 {
-    size_t epoch;
     size_t manifest;
     size_t total;
 
-    if (!epoch_bytes(limits, &epoch) || !vsr_size_mul(epoch, 2, &total) ||
-        !vsr_size_add(total, sizeof(struct vsr_checkpoint), &total) ||
-        !vsr_size_add(total, 2 * sizeof(struct vsr_span), &total) ||
+    if (!vsr_size_add(sizeof(struct vsr_shape_epoch),
+                      sizeof(struct vsr_shape_checkpoint), &total) ||
         !to_size(limits->manifest_bytes, &manifest) ||
         !vsr_size_add(total, manifest, &total)) {
         return false;
@@ -1445,10 +1435,9 @@ static int32_t retained_rebuild(struct vsr_io_store *store)
 static void state_regions(struct vsr_io_store *store, struct vsr_io_bump *hard,
                           struct vsr_io_bump *anchor)
 {
-    size_t epoch = 0;
+    const size_t epoch = sizeof(struct vsr_shape_epoch);
     size_t total = 0;
-    bool sized = epoch_bytes(&store->limits, &epoch) &&
-                 state_bytes(&store->limits, &total);
+    bool sized = state_bytes(&store->limits, &total);
 
     STORE_ASSERT(sized);
     (void)sized;
@@ -3361,13 +3350,12 @@ copy_membership(struct vsr_io_bump *region, const struct vsr_membership *in)
     }
     *out = *in;
     if (in->count > 0) {
-        members =
-            vsr_io_bump_alloc(region, (size_t)in->count * sizeof(*members),
-                              alignof(struct vsr_member));
+        members = vsr_io_bump_alloc(region, vsr_shape_members_size(in->count),
+                                    alignof(struct vsr_member));
         if (members == NULL) {
             return NULL;
         }
-        memcpy(members, in->members, (size_t)in->count * sizeof(*members));
+        memcpy(members, in->members, vsr_shape_members_size(in->count));
     }
     out->members = members;
     return out;

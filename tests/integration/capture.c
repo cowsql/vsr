@@ -559,7 +559,7 @@ static bool same_bytes(const struct vsr_blob *blob, const unsigned char *bytes,
 
 /* "Return the same logical boundary with a fresh snapshot ID and local
  * manifest"; "manifest_bytes bound individual objects." A manifest of exactly
- * manifest_bytes across spans_per_blob spans is published, offered, and
+ * manifest_bytes across VSR_MAX_SPANS spans is published, offered, and
  * recovered unchanged; one byte more is an API error that leaves the
  * operation active. */
 static void manifest_at_limits(void)

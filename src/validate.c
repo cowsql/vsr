@@ -2,6 +2,8 @@
 
 #include "validate.h"
 
+#include "shapes.h"
+
 #include <stdalign.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -64,6 +66,17 @@ static int array(const struct vsr_validation *v, const void *pointer,
     return object(v, pointer, (size_t)count * size, alignment);
 }
 
+/* An array of count elements, count 0 only with a null pointer, whose bytes
+ * the caller has computed from a count already bounded by its cap. */
+static int counted(const struct vsr_validation *v, const void *pointer,
+                   uint32_t count, size_t bytes, size_t alignment)
+{
+    if (count == 0) {
+        return pointer == NULL ? VSR_OK : VSR_EINVAL;
+    }
+    return object(v, pointer, bytes, alignment);
+}
+
 static int add_payload(struct vsr_validation *v, uint64_t size)
 {
     if (size > UINT64_MAX - v->payload_bytes) {
@@ -95,11 +108,12 @@ int vsr_validate_membership(struct vsr_validation *v,
         (uint64_t)membership->faults * 2 + 1 > membership->count) {
         return VSR_EINVAL;
     }
-    if (membership->count > v->limits->members) {
+    if (membership->count > VSR_MAX_MEMBERS) {
         return VSR_ELIMIT;
     }
-    TRY(array(v, membership->members, membership->count,
-              sizeof(*membership->members), alignof(struct vsr_member)));
+    TRY(counted(v, membership->members, membership->count,
+                vsr_shape_members_size(membership->count),
+                alignof(struct vsr_member)));
     for (uint32_t i = 0; i < membership->count; ++i) {
         const struct vsr_member *member = &membership->members[i];
         if (member->id <= previous || member->reserved != 0 ||
@@ -144,11 +158,11 @@ int vsr_validate_blob(struct vsr_validation *v, const struct vsr_blob *blob,
     if (blob->reserved != 0 || (blob->count == 0) != (blob->size == 0)) {
         return VSR_EINVAL;
     }
-    if (blob->count > v->limits->spans_per_blob || blob->size > limit) {
+    if (blob->count > VSR_MAX_SPANS || blob->size > limit) {
         return VSR_ELIMIT;
     }
-    TRY(array(v, blob->spans, blob->count, sizeof(*blob->spans),
-              alignof(struct vsr_span)));
+    TRY(counted(v, blob->spans, blob->count, vsr_shape_spans_size(blob->count),
+                alignof(struct vsr_span)));
     for (uint32_t i = 0; i < blob->count; ++i) {
         const struct vsr_span *span = &blob->spans[i];
         if (span->size == 0) {
@@ -809,11 +823,10 @@ int vsr_validate_options(const struct vsr_options *options)
          (options->cache_line_bytes & (options->cache_line_bytes - 1)) != 0)) {
         return VSR_EINVAL;
     }
-    if (limits->members == 0 || limits->operations == 0 ||
-        limits->input_leases == 0 || limits->pending_requests == 0 ||
-        limits->pending_reads == 0 || limits->transfers == 0 ||
-        limits->log_cache_entries == 0 || limits->client_cache_entries == 0 ||
-        limits->batch_entries == 0 || limits->spans_per_blob == 0 ||
+    if (limits->operations == 0 || limits->input_leases == 0 ||
+        limits->pending_requests == 0 || limits->pending_reads == 0 ||
+        limits->transfers == 0 || limits->log_cache_entries == 0 ||
+        limits->client_cache_entries == 0 || limits->batch_entries == 0 ||
         limits->work_per_step == 0 || limits->command_bytes == 0 ||
         limits->result_bytes == 0 || limits->manifest_bytes == 0 ||
         limits->message_bytes == 0 || limits->pinned_payload_bytes == 0) {

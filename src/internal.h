@@ -21,11 +21,11 @@ struct vsr_operation {
     struct vsr_op output;
     uint64_t generation;
     uint64_t reserved_bytes;
-    uint64_t tag; /* Protocol-owned completion discriminator. */
-    unsigned char *memory;
-    size_t capacity;
-    size_t used;
+    uint64_t tag;          /* Protocol-owned completion discriminator. */
+    unsigned char *memory; /* The slab: struct vsr_shape_operation, then
+                              batch records; see src/shapes.h. */
     uint32_t *leases;
+    uint32_t batch_entries; /* Entry and client records in the slab. */
     uint32_t lease_count;
     uint32_t lease_capacity;
     uint32_t index;
@@ -101,12 +101,15 @@ void vsr_protocol_stop(struct vsr *v);
 struct vsr_operation *vsr_operation_acquire(struct vsr *v, uint32_t type,
                                             uint64_t arg, uint64_t tag,
                                             uint64_t completion_bytes);
-void *vsr_operation_alloc(struct vsr_operation *operation, size_t size,
-                          size_t alignment);
-/* Copy descriptor graphs/spans only; all payload bytes remain referenced.
- * The caller holds every input lease backing those bytes using hold below.
- * Internal STORE builders use each change type at most once and at most one
- * PUBLISH/RESTORE change combined; the arena planner relies on this bound. */
+/* Copy descriptor graphs/spans only, into the operation's slab of fixed
+ * records; all payload bytes remain referenced. The caller holds every input
+ * lease backing those bytes using hold below. A copy never fails for lack of
+ * space; it refuses with ELIMIT a graph that no record can hold: a count above
+ * VSR_MAX_MEMBERS, VSR_MAX_SPANS, VSR_MAX_STORE_CHANGES or batch_entries, an
+ * unknown shape, or a STORE that repeats a change type (PUBLISH and RESTORE
+ * count as one, as internal STORE builders use each at most once). A refused
+ * copy leaves output.data as it was; the slab's contents are then
+ * unspecified, so an operation takes one copy. */
 int vsr_operation_copy(struct vsr_operation *operation, const void *data);
 bool vsr_operation_hold(struct vsr *v, struct vsr_operation *operation,
                         uint32_t lease);

@@ -141,7 +141,6 @@ static void options_init(struct fixture *fixture)
         .seed = &fixture->membership,
         .limits =
             {
-                .members = 4,
                 .operations = 8,
                 .input_leases = 16,
                 .pending_requests = 4,
@@ -150,7 +149,6 @@ static void options_init(struct fixture *fixture)
                 .log_cache_entries = 8,
                 .client_cache_entries = 8,
                 .batch_entries = 4,
-                .spans_per_blob = 4,
                 .work_per_step = 64,
                 .command_bytes = 64,
                 .result_bytes = 32,

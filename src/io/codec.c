@@ -6,6 +6,7 @@
 #include "io/crc32c.h"
 #include "io/cursor.h"
 #include "io/wire.h"
+#include "shapes.h"
 #include "vsr.h"
 
 #include <stdalign.h>
@@ -142,110 +143,28 @@ void *vsr_io_bump_alloc(struct vsr_io_bump *bump, size_t size, size_t alignment)
 }
 
 /* Wire bytes of a membership of count members. */
-static bool membership_wire(uint64_t count, uint64_t *out)
+static uint64_t membership_wire(uint32_t count)
 {
-    uint64_t members;
-
-    return mul64(count, sizeof(struct vsr_io_wire_member), &members) &&
-           add64(sizeof(struct vsr_io_wire_membership), members, out);
-}
-
-/* Largest EPOCH: two memberships of `members`. */
-static bool epoch_wire_max(const struct vsr_limits *limits, uint64_t *out)
-{
-    uint64_t membership;
-    uint64_t both;
-
-    return membership_wire(limits->members, &membership) &&
-           mul64(membership, 2, &both) &&
-           add64(sizeof(struct vsr_io_wire_epoch), both, out);
-}
-
-/* Largest ENTRY not counting its blob bytes, which the aggregate
- * message_bytes covers: the header, then a blob header with its padding, a
- * membership of `members`, or a check-epoch body. */
-static bool entry_wire_max(const struct vsr_limits *limits, uint64_t *out)
-{
-    uint64_t membership;
-    uint64_t body;
-
-    if (!membership_wire(limits->members, &membership)) {
-        return false;
-    }
-    body = max64(sizeof(struct vsr_io_wire_blob) + VSR_IO_WIRE_ALIGN - 1,
-                 membership);
-    body = max64(body, sizeof(struct vsr_io_wire_check_epoch));
-    return add64(sizeof(struct vsr_io_wire_entry), body, out);
+    return sizeof(struct vsr_io_wire_membership) +
+           vsr_io_wire_members_size(count);
 }
 
 /* batch_entries entries, without an ENTRIES header or blob bytes. */
 static bool entry_array_wire_max(const struct vsr_limits *limits, uint64_t *out)
 {
-    uint64_t entry;
-
-    return entry_wire_max(limits, &entry) &&
-           mul64(entry, limits->batch_entries, out);
+    return mul64(VSR_IO_WIRE_ENTRY_MAX, limits->batch_entries, out);
 }
 
-/* Largest CHECKPOINT with its manifest bytes included. */
-static bool checkpoint_wire_max(const struct vsr_limits *limits, uint64_t *out)
-{
-    uint64_t epoch;
-    uint64_t manifest;
-    uint64_t total =
-        sizeof(struct vsr_io_wire_checkpoint) + sizeof(struct vsr_io_wire_blob);
-
-    return epoch_wire_max(limits, &epoch) &&
-           pad64(limits->manifest_bytes, &manifest) &&
-           add64(total, epoch, &total) && add64(total, manifest, out);
-}
-
-/* Host bytes of an epoch with two memberships of `members`. */
-static bool epoch_graph_max(const struct vsr_limits *limits, uint64_t *out)
-{
-    uint64_t members;
-    uint64_t membership;
-    uint64_t both;
-
-    return mul64(limits->members, sizeof(struct vsr_member), &members) &&
-           add64(sizeof(struct vsr_membership), members, &membership) &&
-           mul64(membership, 2, &both) &&
-           add64(sizeof(struct vsr_epoch), both, out);
-}
-
-/* Host bytes of batch_entries entries, each with the largest body. */
+/* Host bytes of batch_entries entries, each the size of the largest entry
+ * record. */
 static bool entry_graph_max(const struct vsr_limits *limits, uint64_t *out)
 {
-    uint64_t members;
-    uint64_t membership;
-    uint64_t body;
-    uint64_t entry;
-
-    if (!mul64(limits->members, sizeof(struct vsr_member), &members) ||
-        !add64(sizeof(struct vsr_membership), members, &membership)) {
-        return false;
-    }
-    body = max64(sizeof(struct vsr_blob) + sizeof(struct vsr_span), membership);
-    body = max64(body, sizeof(struct vsr_check_epoch));
-    return add64(sizeof(struct vsr_entry), body, &entry) &&
-           mul64(entry, limits->batch_entries, out);
-}
-
-/* Host bytes of a checkpoint: the struct, its epoch and one manifest span. */
-static bool checkpoint_graph_max(const struct vsr_limits *limits, uint64_t *out)
-{
-    uint64_t epoch;
-
-    return epoch_graph_max(limits, &epoch) &&
-           add64(sizeof(struct vsr_checkpoint) + sizeof(struct vsr_span), epoch,
-                 out);
+    return mul64(sizeof(struct vsr_shape_entry), limits->batch_entries, out);
 }
 
 int vsr_io_codec_message_region(const struct vsr_limits *limits, size_t *bytes)
 {
-    uint64_t epoch;
     uint64_t entries;
-    uint64_t checkpoint;
     uint64_t prepare;
     uint64_t chunk;
     uint64_t total;
@@ -253,17 +172,15 @@ int vsr_io_codec_message_region(const struct vsr_limits *limits, size_t *bytes)
     if (limits == NULL || bytes == NULL) {
         return VSR_EINVAL;
     }
-    if (!epoch_graph_max(limits, &epoch) ||
-        !entry_graph_max(limits, &entries) ||
-        !checkpoint_graph_max(limits, &checkpoint) ||
+    if (!entry_graph_max(limits, &entries) ||
         !add64(sizeof(struct vsr_prepare), entries, &prepare)) {
         return VSR_ELIMIT;
     }
     /* The largest body holding a log state is the state chunk: the chunk,
      * the epoch, the entries and the checkpoint with its own epoch. */
-    chunk = sizeof(struct vsr_state_chunk);
-    if (!add64(chunk, epoch, &chunk) || !add64(chunk, entries, &chunk) ||
-        !add64(chunk, checkpoint, &chunk)) {
+    chunk = sizeof(struct vsr_state_chunk) + sizeof(struct vsr_shape_epoch) +
+            sizeof(struct vsr_shape_checkpoint);
+    if (!add64(chunk, entries, &chunk)) {
         return VSR_ELIMIT;
     }
     /* One alignment of slack lets the region start at any address. */
@@ -277,34 +194,29 @@ int vsr_io_codec_message_region(const struct vsr_limits *limits, size_t *bytes)
 
 int vsr_io_codec_load_region(const struct vsr_limits *limits, size_t *bytes)
 {
-    uint64_t epoch;
     uint64_t entries;
-    uint64_t checkpoint;
     uint64_t recovered;
     uint64_t total;
 
     if (limits == NULL || bytes == NULL) {
         return VSR_EINVAL;
     }
-    if (!epoch_graph_max(limits, &epoch) ||
-        !entry_graph_max(limits, &entries) ||
-        !checkpoint_graph_max(limits, &checkpoint)) {
+    if (!entry_graph_max(limits, &entries)) {
         return VSR_ELIMIT;
     }
     /* A recovered row: the hard state's epoch and the anchor with its
      * manifest bytes, copied since the core retains the row's checkpoint
      * under the lease while the store's own copy moves on. */
-    recovered = sizeof(struct vsr_recovered);
-    if (!add64(recovered, epoch, &recovered) ||
-        !add64(recovered, checkpoint, &recovered) ||
-        !add64(recovered, limits->manifest_bytes, &recovered)) {
+    recovered = sizeof(struct vsr_recovered) + sizeof(struct vsr_shape_epoch) +
+                sizeof(struct vsr_shape_checkpoint);
+    if (!add64(recovered, limits->manifest_bytes, &recovered)) {
         return VSR_ELIMIT;
     }
+    /* One alignment of slack lets the region start at any address. */
     total = VSR_IO_WIRE_ALIGN + sizeof(struct vsr_loaded);
     if (!add64(
             total,
-            max64(max64(recovered, entries),
-                  sizeof(struct vsr_client_record) + sizeof(struct vsr_span)),
+            max64(max64(recovered, entries), sizeof(struct vsr_shape_client)),
             &total) ||
         !to_size(total, bytes)) {
         return VSR_ELIMIT;
@@ -314,7 +226,6 @@ int vsr_io_codec_load_region(const struct vsr_limits *limits, size_t *bytes)
 
 int vsr_io_codec_frame_limit(const struct vsr_limits *limits, uint64_t *bytes)
 {
-    uint64_t epoch;
     uint64_t entries;
     uint64_t prepare;
     uint64_t chunk;
@@ -323,27 +234,19 @@ int vsr_io_codec_frame_limit(const struct vsr_limits *limits, uint64_t *bytes)
     if (limits == NULL || bytes == NULL) {
         return VSR_EINVAL;
     }
-    if (!epoch_wire_max(limits, &epoch) ||
-        !entry_array_wire_max(limits, &entries)) {
+    if (!entry_array_wire_max(limits, &entries)) {
         return VSR_ELIMIT;
     }
     /* PREPARE: its header, the ENTRIES header, the entries, blob bytes. */
-    prepare =
-        sizeof(struct vsr_io_wire_prepare) + sizeof(struct vsr_io_wire_entries);
+    prepare = VSR_IO_WIRE_PREPARE_FIXED;
     if (!add64(prepare, entries, &prepare) ||
         !add64(prepare, limits->message_bytes, &prepare)) {
         return VSR_ELIMIT;
     }
-    /* State chunk: its header, the log state, an epoch, the entries, a
-     * checkpoint with its epoch and manifest header and padding, and the
-     * aggregate blob bytes of commands and manifest. */
-    chunk = sizeof(struct vsr_io_wire_state_chunk) +
-            sizeof(struct vsr_io_wire_log_state) +
-            sizeof(struct vsr_io_wire_entries) +
-            sizeof(struct vsr_io_wire_checkpoint) +
-            sizeof(struct vsr_io_wire_blob) + (VSR_IO_WIRE_ALIGN - 1);
-    if (!add64(chunk, epoch, &chunk) || !add64(chunk, epoch, &chunk) ||
-        !add64(chunk, entries, &chunk) ||
+    /* State chunk: its fixed part, the entries, and the aggregate blob bytes
+     * of commands and manifest. */
+    chunk = VSR_IO_WIRE_STATE_CHUNK_FIXED;
+    if (!add64(chunk, entries, &chunk) ||
         !add64(chunk, limits->message_bytes, &chunk)) {
         return VSR_ELIMIT;
     }
@@ -357,9 +260,8 @@ int vsr_io_codec_frame_limit(const struct vsr_limits *limits, uint64_t *bytes)
 
 int vsr_io_codec_record_limit(const struct vsr_limits *limits, uint64_t *bytes)
 {
-    uint64_t epoch;
     uint64_t entries;
-    uint64_t checkpoint;
+    uint64_t manifest;
     uint64_t result;
     uint64_t clients;
     uint64_t total;
@@ -367,29 +269,24 @@ int vsr_io_codec_record_limit(const struct vsr_limits *limits, uint64_t *bytes)
     if (limits == NULL || bytes == NULL) {
         return VSR_EINVAL;
     }
-    if (!epoch_wire_max(limits, &epoch) ||
-        !entry_array_wire_max(limits, &entries) ||
-        !checkpoint_wire_max(limits, &checkpoint) ||
+    if (!entry_array_wire_max(limits, &entries) ||
+        !pad64(limits->manifest_bytes, &manifest) ||
         !pad64(limits->result_bytes, &result) ||
         !add64(sizeof(struct vsr_io_wire_client_record), result, &result) ||
         !mul64(result, limits->batch_entries, &clients)) {
         return VSR_ELIMIT;
     }
-    total = sizeof(struct vsr_io_wire_record) +
-            VSR_MAX_STORE_CHANGES * sizeof(struct vsr_io_wire_change);
-    /* APPEND: the entries and their aggregate blob bytes. */
+    /* The fixed part covers the header, every change descriptor, the hard
+     * state and its epoch, the two checkpoints and the identity; TRUNCATE
+     * and TRIM carry nothing. */
+    total = VSR_IO_WIRE_RECORD_FIXED;
     if (!add64(total, entries, &total) ||
+        /* APPEND's aggregate blob bytes. */
         !add64(total, limits->message_bytes, &total) ||
         /* CLIENTS. */
         !add64(total, clients, &total) ||
-        /* HARD_STATE. */
-        !add64(total, sizeof(struct vsr_io_wire_hard_state), &total) ||
-        !add64(total, epoch, &total) ||
-        /* PUBLISH_CHECKPOINT and RESTORE_CHECKPOINT. */
-        !add64(total, checkpoint, &total) ||
-        !add64(total, checkpoint, &total) ||
-        /* IDENTITY; TRUNCATE and TRIM carry nothing. */
-        !add64(total, sizeof(struct vsr_io_wire_identity), &total) ||
+        /* The manifests of PUBLISH_CHECKPOINT and RESTORE_CHECKPOINT. */
+        !add64(total, manifest, &total) || !add64(total, manifest, &total) ||
         !pad64(total, &total) || total > UINT32_MAX) {
         return VSR_ELIMIT;
     }
@@ -399,21 +296,14 @@ int vsr_io_codec_record_limit(const struct vsr_limits *limits, uint64_t *bytes)
 
 int vsr_io_codec_segment_limit(const struct vsr_limits *limits, size_t *bytes)
 {
-    uint64_t epoch;
-    uint64_t checkpoint;
+    uint64_t manifest;
     uint64_t total;
 
     if (limits == NULL || bytes == NULL) {
         return VSR_EINVAL;
     }
-    if (!epoch_wire_max(limits, &epoch) ||
-        !checkpoint_wire_max(limits, &checkpoint)) {
-        return VSR_ELIMIT;
-    }
-    total = sizeof(struct vsr_io_wire_segment) +
-            sizeof(struct vsr_io_wire_identity) +
-            sizeof(struct vsr_io_wire_hard_state) + sizeof(uint32_t);
-    if (!add64(total, epoch, &total) || !add64(total, checkpoint, &total) ||
+    if (!pad64(limits->manifest_bytes, &manifest) ||
+        !add64(VSR_IO_WIRE_SEGMENT_FIXED, manifest, &total) ||
         !to_size(total, bytes)) {
         return VSR_ELIMIT;
     }
@@ -762,7 +652,7 @@ static int walk_membership(struct walker *walker,
         (membership->count == 0) != (membership->members == NULL)) {
         return VSR_EINVAL;
     }
-    if (walker->limits != NULL && membership->count > walker->limits->members) {
+    if (walker->limits != NULL && membership->count > VSR_MAX_MEMBERS) {
         return VSR_ELIMIT;
     }
     put_u64(&put, membership->epoch);
@@ -848,7 +738,8 @@ static int entry_body_bytes(const struct vsr_entry *entry, uint64_t *out)
         if (membership == NULL) {
             return VSR_EINVAL;
         }
-        return membership_wire(membership->count, out) ? VSR_OK : VSR_ELIMIT;
+        *out = membership_wire(membership->count);
+        return VSR_OK;
     }
     case VSR_REQUEST_CHECK_EPOCH:
         if (entry->body == NULL) {
@@ -1532,7 +1423,7 @@ static int decode_membership(struct decoder *decoder,
     TRY(read_u64(decoder, &epoch));
     TRY(read_u32(decoder, &count));
     TRY(read_u32(decoder, &faults));
-    if (count > decoder->limits->members) {
+    if (count > VSR_MAX_MEMBERS) {
         return VSR_ELIMIT;
     }
     membership = NEW(decoder, struct vsr_membership);
@@ -1540,8 +1431,9 @@ static int decode_membership(struct decoder *decoder,
         return VSR_ELIMIT;
     }
     if (count > 0) {
-        members = new_array(decoder, count, sizeof(*members),
-                            alignof(struct vsr_member));
+        members =
+            vsr_io_bump_alloc(decoder->region, vsr_shape_members_size(count),
+                              alignof(struct vsr_member));
         if (members == NULL) {
             return VSR_ELIMIT;
         }

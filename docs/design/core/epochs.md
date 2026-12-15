@@ -2,7 +2,7 @@
 
 Covers: `src/epochs.c`, `src/epochs.h`
 Contract: `include/vsr.h`; docs/design/model.md "Membership and state availability"; docs/protocol.md "Authority and quorums", "Epoch handoff and witnesses"; docs/vsr-api.md "Initialization", "Requests, replies, and reads", "Log and checkpoint transfer"
-Tests: `tests/integration/epochs.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/next_epoch_before_steady.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/fuzzy/cluster.c`
+Tests: `tests/unit/inline_members.c`, `tests/integration/epochs.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/next_epoch_before_steady.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/fuzzy/cluster.c`
 
 ## Purpose
 
@@ -99,9 +99,9 @@ installed.
 ### State and memory
 
 `struct vsr_epochs` lives in the extension arena. `vsr_epochs_size` asks
-for the struct, two arrays of `limits.members` members and `limits.members`
-bytes, aligned to `max_align_t`, and returns `VSR_ELIMIT` on overflow.
-`vsr_epochs_init` lays the arrays out after the struct:
+for the struct alone, aligned to `max_align_t`: its arrays are inline, each
+of `VSR_MAX_MEMBERS` entries, so the size depends on no option and the call
+cannot fail.
 
 - `pending_members` and `pending_previous_members` back the copy of one
   waiting descriptor (`pending_epoch`, `pending_current`,

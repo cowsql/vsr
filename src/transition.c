@@ -5,6 +5,7 @@
 #include "checked.h"
 #include "checkpoint.h"
 #include "extension.h"
+#include "shapes.h"
 
 #include <stdalign.h>
 #include <string.h>
@@ -60,13 +61,8 @@ struct round_peer {
 
 struct retained_offer {
     struct vsr_log_state state;
-    struct vsr_epoch epoch;
-    struct vsr_membership current, previous;
-    struct vsr_checkpoint checkpoint;
-    struct vsr_epoch checkpoint_epoch;
-    struct vsr_membership checkpoint_current, checkpoint_previous;
-    struct vsr_member *members;
-    struct vsr_span *spans;
+    struct vsr_shape_epoch epoch;
+    struct vsr_shape_checkpoint checkpoint; /* used when state.checkpoint */
     uint64_t expires;
     uint32_t lease;
     uint32_t references;
@@ -120,7 +116,7 @@ struct selected_target {
 enum { TARGET_PATIENCE = 3 };
 
 struct vsr_transition {
-    struct round_peer *peers;
+    struct round_peer peers[VSR_MAX_MEMBERS];
     struct retained_offer *offers;
     struct state_server *servers;
     struct selected_target target;
@@ -143,9 +139,7 @@ struct vsr_transition {
     uint32_t round;
     uint32_t restore_state;
     struct vsr_hard_state old_hard;
-    struct vsr_epoch old_epoch;
-    struct vsr_membership old_current, old_previous;
-    struct vsr_member *old_members;
+    struct vsr_shape_epoch old_epoch;
     uint64_t epoch_fence_sequence;
     uint64_t epoch_boundary;
     bool best_present;
@@ -168,7 +162,7 @@ struct vsr_transition {
 };
 
 struct transition_plan {
-    size_t size, alignment, peers, offers, servers, members, spans, old_members;
+    size_t size, alignment, offers, servers;
 };
 
 static struct vsr_transition *transition(struct vsr *v)
@@ -202,22 +196,10 @@ static bool transition_plan(const struct vsr_options *options,
         options->cache_line_bytes == 0 ? 64 : options->cache_line_bytes;
     if (plan->alignment < alignof(max_align_t))
         plan->alignment = alignof(max_align_t);
-    size_t members, spans;
-    return vsr_size_mul(options->limits.transfers, options->limits.members,
-                        &members) &&
-           vsr_size_mul(members, 4, &members) &&
-           vsr_size_mul(options->limits.transfers,
-                        options->limits.spans_per_blob, &spans) &&
-           slice(plan, options->limits.members, sizeof(struct round_peer),
-                 &plan->peers) &&
-           slice(plan, options->limits.transfers, sizeof(struct retained_offer),
+    return slice(plan, options->limits.transfers, sizeof(struct retained_offer),
                  &plan->offers) &&
            slice(plan, options->limits.transfers, sizeof(struct state_server),
-                 &plan->servers) &&
-           slice(plan, members, sizeof(struct vsr_member), &plan->members) &&
-           slice(plan, spans, sizeof(struct vsr_span), &plan->spans) &&
-           slice(plan, (size_t)options->limits.members * 2,
-                 sizeof(struct vsr_member), &plan->old_members);
+                 &plan->servers);
 }
 
 int vsr_transition_size(const struct vsr_options *options, size_t *size,
@@ -239,17 +221,9 @@ void vsr_transition_init(struct vsr *v, void *memory, size_t size)
         return;
     struct vsr_transition *t = memory;
     unsigned char *base = memory;
-    t->old_members = (void *)(base + plan.old_members);
-    t->peers = (void *)(base + plan.peers);
     t->offers = (void *)(base + plan.offers);
     t->servers = (void *)(base + plan.servers);
-    struct vsr_member *members = (void *)(base + plan.members);
-    struct vsr_span *spans = (void *)(base + plan.spans);
     for (uint32_t i = 0; i < v->options.limits.transfers; i++) {
-        t->offers[i].members =
-            members + (size_t)i * v->options.limits.members * 4;
-        t->offers[i].spans =
-            spans + (size_t)i * v->options.limits.spans_per_blob;
         t->offers[i].lease = VSR_INDEX_NONE;
         t->servers[i].lease = t->servers[i].offer = VSR_INDEX_NONE;
         t->servers[i].retry_at = VSR_NO_DEADLINE;
@@ -331,28 +305,38 @@ static bool send_control(struct vsr *v, uint64_t peer, uint32_t type,
     return send_tagged(v, peer, type, number, body, leases, count, TAG_CONTROL);
 }
 
-static void copy_membership(struct vsr_membership *target,
-                            struct vsr_member *members,
+static void copy_membership(struct vsr_shape_membership *target,
                             const struct vsr_membership *source)
 {
-    *target = *source;
-    memcpy(members, source->members, (size_t)source->count * sizeof(*members));
-    target->members = members;
+    target->membership = *source;
+    memcpy(target->members, source->members,
+           vsr_shape_members_size(source->count));
+    target->membership.members = target->members;
 }
 
-static void copy_epoch(struct vsr *v, struct vsr_epoch *target,
-                       struct vsr_membership *current,
-                       struct vsr_membership *previous,
-                       struct vsr_member *members,
+/* The copy's pointers aim into the copy, never at the source. */
+static void copy_epoch(struct vsr_shape_epoch *target,
                        const struct vsr_epoch *source)
 {
-    *target = *source;
-    copy_membership(current, members, source->current);
-    target->current = current;
+    target->epoch = *source;
+    copy_membership(&target->current, source->current);
+    target->epoch.current = &target->current.membership;
     if (source->previous != NULL) {
-        copy_membership(previous, members + v->options.limits.members,
-                        source->previous);
-        target->previous = previous;
+        copy_membership(&target->previous, source->previous);
+        target->epoch.previous = &target->previous.membership;
+    }
+}
+
+static void copy_checkpoint(struct vsr_shape_checkpoint *target,
+                            const struct vsr_checkpoint *source)
+{
+    target->checkpoint = *source;
+    copy_epoch(&target->epoch, source->epoch);
+    target->checkpoint.epoch = &target->epoch.epoch;
+    if (source->manifest.count != 0) {
+        memcpy(target->manifest, source->manifest.spans,
+               vsr_shape_spans_size(source->manifest.count));
+        target->checkpoint.manifest.spans = target->manifest;
     }
 }
 
@@ -362,7 +346,7 @@ static void release_offer(struct vsr *v, uint32_t index)
     if (!offer->used)
         return;
     if (offer->snapshot_pin)
-        vsr_checkpoint_unpin(v, offer->checkpoint.id);
+        vsr_checkpoint_unpin(v, offer->checkpoint.checkpoint.id);
     vsr_lease_release(v, offer->lease);
     offer->lease = VSR_INDEX_NONE;
     offer->used = false;
@@ -436,8 +420,7 @@ static uint32_t offer_current(struct vsr *v)
         return free_index;
     struct retained_offer *offer = &t->offers[free_index];
     release_offer(v, free_index);
-    copy_epoch(v, &offer->epoch, &offer->current, &offer->previous,
-               offer->members, &p->epoch);
+    copy_epoch(&offer->epoch, &p->epoch);
     offer->state = (struct vsr_log_state){
         .revision = {v->options.incarnation, p->safe_sequence},
         .view = v->status.view,
@@ -445,23 +428,13 @@ static uint32_t offer_current(struct vsr *v)
         .committed = p->stable_commit,
         .log_begin = p->log_begin,
         .log_end = p->stable_end,
-        .epoch = &offer->epoch,
+        .epoch = &offer->epoch.epoch,
     };
     uint32_t lease = VSR_INDEX_NONE;
     const struct vsr_checkpoint *checkpoint =
         vsr_checkpoint_published(v, &lease);
     if (checkpoint != NULL) {
-        offer->checkpoint = *checkpoint;
-        copy_epoch(v, &offer->checkpoint_epoch, &offer->checkpoint_current,
-                   &offer->checkpoint_previous,
-                   offer->members + (size_t)v->options.limits.members * 2,
-                   checkpoint->epoch);
-        offer->checkpoint.epoch = &offer->checkpoint_epoch;
-        if (checkpoint->manifest.count != 0) {
-            memcpy(offer->spans, checkpoint->manifest.spans,
-                   (size_t)checkpoint->manifest.count * sizeof(*offer->spans));
-            offer->checkpoint.manifest.spans = offer->spans;
-        }
+        copy_checkpoint(&offer->checkpoint, checkpoint);
         /* A failed retain has failed the engine; leave the slot unused. */
         if (!vsr_lease_retain(v, lease))
             return VSR_INDEX_NONE;
@@ -474,7 +447,7 @@ static uint32_t offer_current(struct vsr *v)
             }
             offer->snapshot_pin = true;
         }
-        offer->state.checkpoint = &offer->checkpoint;
+        offer->state.checkpoint = &offer->checkpoint.checkpoint;
     }
     if (p->log_begin > 1 && checkpoint == NULL) {
         vsr_fail(v, VSR_FAILURE_INVARIANT, NULL, VSR_IO_OK);
@@ -528,7 +501,7 @@ static void reset_round(struct vsr *v)
     clear_target(v);
     offer_unreference(v, t->local_offer);
     t->local_offer = VSR_INDEX_NONE;
-    memset(t->peers, 0, (size_t)v->options.limits.members * sizeof(*t->peers));
+    memset(t->peers, 0, sizeof(t->peers));
     t->dvc_sent = false;
     t->discovery_waiting = false;
     t->start_pending = false;
@@ -828,9 +801,10 @@ static bool server_poll(struct vsr *v)
             if (server->retry_at != VSR_NO_DEADLINE &&
                 !expired(v, server->retry_at))
                 continue;
-            uint64_t manifest = offer->state.checkpoint == NULL
-                                    ? 0
-                                    : offer->checkpoint.manifest.size;
+            uint64_t manifest =
+                offer->state.checkpoint == NULL
+                    ? 0
+                    : offer->checkpoint.checkpoint.manifest.size;
             uint64_t bytes = server->request.max_bytes - manifest;
             uint64_t available = vsr_protocol_available_bytes(v);
             if (available < bytes)
@@ -2331,9 +2305,8 @@ bool vsr_transition_epoch_fence(struct vsr *v)
     vsr_protocol_hard(v, &t->old_hard);
     t->old_hard.state = VSR_HARD_RECOVERING;
     t->old_hard.committed = p->stable_commit;
-    copy_epoch(v, &t->old_epoch, &t->old_current, &t->old_previous,
-               t->old_members, &p->epoch);
-    t->old_hard.epoch = &t->old_epoch;
+    copy_epoch(&t->old_epoch, &p->epoch);
+    t->old_hard.epoch = &t->old_epoch.epoch;
     struct vsr_change change = {VSR_STORE_HARD_STATE, 1, 0, &t->old_hard};
     if (!vsr_protocol_store(v, &change, 1, NULL, 0, p->written_end,
                             p->stable_commit, 0, &t->epoch_fence_sequence))

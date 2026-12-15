@@ -202,7 +202,7 @@ consumers.
 
 Arena size depends on the explicit capacity limits, independently of stored
 history and payload backing allocations. Batching, output capacity, durability,
-cache sizes, scatter/gather limits, and checkpoint policy remain caller choices.
+cache sizes, and checkpoint policy remain caller choices.
 `make benchmark` measures arena use and the time spent in `vsr_step` alone,
 apart from the in-memory test host's own costs; see
 [benchmark notes](tests/benchmark/README.md).

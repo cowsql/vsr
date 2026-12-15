@@ -69,7 +69,7 @@ supplies.
    ([core/validate.md](../core/validate.md)).
 5. **C5, limits on both sides.** Given the core's `struct vsr_limits`, a
    decoder returns `VSR_ELIMIT` for any of these:
-   - a membership above `members`;
+   - a membership above `VSR_MAX_MEMBERS`;
    - an entry array above `batch_entries`;
    - a blob above `command_bytes`, `result_bytes` or `manifest_bytes`;
    - blob bytes totalling more than `message_bytes` in one message, or in
@@ -234,7 +234,7 @@ Each nested object is a fixed header followed by what it names:
 | REVISION | 24 | `{u64 incarnation hi, u64 incarnation lo, u64 sequence}` |
 | BLOB | 8 + bytes | `{u64 size}`, then `size` bytes and zero padding to 8 |
 | MEMBER | 16 | `{u64 id, u32 role, u32 reserved}` |
-| MEMBERSHIP | 16 + members | `{u64 epoch, u32 count, u32 faults}`, then `count` MEMBERs (`count <= members`) |
+| MEMBERSHIP | 16 + members | `{u64 epoch, u32 count, u32 faults}`, then `count` MEMBERs (`count <= VSR_MAX_MEMBERS`) |
 | EPOCH | 16 + memberships | `{u64 boundary, u32 phase, u32 flags}`, the current MEMBERSHIP, then the previous one when flags bit 1 is set |
 | CHECKPOINT | 32 + rest | `{u64 id hi, u64 id lo, u64 op, u64 view}`, its EPOCH, then the manifest BLOB (`<= manifest_bytes`) |
 | ENTRY | 56 + body | `{u64 op, u64 epoch, u64 view, u64 client hi, u64 client lo, u64 number, u32 type, u32 body_length}`, then the body by type: COMMAND a BLOB (`<= command_bytes`), RECONFIGURE a MEMBERSHIP, CHECK_EPOCH `{u64 epoch}`, NOOP nothing |
@@ -468,34 +468,44 @@ The sizing functions compute, with checked arithmetic, the bounds the
 engine plans its memory from. Each returns `VSR_EINVAL` for a NULL
 argument, and `VSR_ELIMIT` when the arithmetic overflows or the result
 does not fit its type: 32 bits for the frame and record limits, `size_t`
-for the others.
+for the others. Each is a runtime term of the limits (`batch_entries`,
+`message_bytes`, `result_bytes`, `manifest_bytes`) plus constants that do
+not depend on them: the wire constants of `src/io/wire.h`
+(`VSR_IO_WIRE_ENTRY_MAX`, `VSR_IO_WIRE_EPOCH_MAX` and the others, each the
+size of the largest encoding at `VSR_MAX_MEMBERS`) for the wire limits, and
+`sizeof` of the fixed records of `src/shapes.h` for the regions
+(decisions/fixed-descriptor-records).
 
 - `vsr_io_codec_frame_limit`: the largest MESSAGE frame, header included.
   It is the larger of two bodies: a PREPARE of `batch_entries` entries, and
   a state chunk whose log state holds an epoch, `batch_entries` entries and
-  a checkpoint with its own epoch and manifest. Each entry counts at its
-  largest body: a blob header with its padding, a membership of `members`,
-  or a check-epoch body. The blob bytes count once, as `message_bytes`. A
+  a checkpoint with its own epoch and manifest. Each entry counts at
+  `VSR_IO_WIRE_ENTRY_MAX`, its largest body: a blob header with its
+  padding, a membership of `VSR_MAX_MEMBERS`, or a check-epoch body. The
+  blob bytes count once, as `message_bytes`. A
   replica attaches only when this limit is at most `slab_bytes`
   (decisions/frame-fits-one-slab).
 - `vsr_io_codec_message_region`: one alignment of slack, the
   `vsr_message`, and the larger of the PREPARE graph and the state chunk
-  graph. Each entry costs `sizeof(vsr_entry)` plus the largest of three
-  bodies: a blob with one span, a membership with `members` members, and a
-  check-epoch.
+  graph. Each entry costs `sizeof(struct vsr_shape_entry)`, the largest of
+  its three bodies (a blob with `VSR_MAX_SPANS` spans, a membership with
+  `VSR_MAX_MEMBERS` members, a check-epoch); the chunk adds a
+  `vsr_shape_epoch` and a `vsr_shape_checkpoint`. The decoder uses one span
+  per blob, so the region holds more than the decoded graph needs.
 - `vsr_io_codec_load_region`: one alignment of slack, a `vsr_loaded`, and
   the largest of three results:
-  - a recovered row, with its hard state's epoch and its anchor checkpoint
-    with the manifest bytes, all copied
-    (decisions/recovered-row-deep-copy);
-  - `batch_entries` entries;
-  - one client record with one span.
+  - a recovered row: a `vsr_recovered`, a `vsr_shape_epoch` for its hard
+    state and a `vsr_shape_checkpoint` for its anchor, with the manifest
+    bytes, all copied (decisions/recovered-row-deep-copy);
+  - `batch_entries` entries, each a `vsr_shape_entry`;
+  - one client record, a `vsr_shape_client`.
 - `vsr_io_codec_record_limit`: the largest record of a transaction of the
   shape C9 names, built from the parts that `src/io/codec.h` lists: one
   change of each type with a payload, PUBLISH and RESTORE both, and eight
-  descriptors (decisions/max-record-bytes).
+  descriptors (decisions/max-record-bytes). Their fixed part is
+  `VSR_IO_WIRE_RECORD_FIXED`.
 - `vsr_io_codec_segment_limit`: the meaningful bytes of the largest segment
-  header.
+  header, `VSR_IO_WIRE_SEGMENT_FIXED` and the manifest bytes.
 
 ## Edges
 

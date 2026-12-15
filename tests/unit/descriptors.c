@@ -3,6 +3,7 @@
 #include "internal.h"
 #include "lib/check.h"
 #include "objects.h"
+#include "shapes.h"
 #include "validate.h"
 
 #include <stdalign.h>
@@ -11,7 +12,7 @@
 
 /* Descriptor copies (src/owned.c) and logical equality (src/objects.c,
  * src/validate.c) are exercised on graphs shaped exactly like the configured
- * limits. The runtime is driven through the same protocol double as
+ * limits and the compile-time caps. The runtime is driven through the same protocol double as
  * tests/unit/runtime.c so that operation construction is observed in
  * isolation from the consensus state machine. */
 struct mock_protocol {
@@ -80,11 +81,17 @@ void vsr_protocol_stop(struct vsr *v)
     (void)v;
 }
 
-enum { MEMBERS = 4, BATCH = 4, SPANS = 4, MANIFEST = 64, COMMAND = 64 };
+enum {
+    MEMBERS = VSR_MAX_MEMBERS,
+    BATCH = 4,
+    SPANS = VSR_MAX_SPANS,
+    MANIFEST = 64,
+    COMMAND = 64
+};
 
-/* One complete input graph at every configured limit: memberships with
- * limits.members members, blobs of exactly manifest_bytes/command_bytes across
- * spans_per_blob spans, batches of batch_entries entries and records. */
+/* One complete input graph at every limit and cap: memberships with
+ * VSR_MAX_MEMBERS members, blobs of exactly manifest_bytes/command_bytes
+ * across VSR_MAX_SPANS spans, batches of batch_entries entries and records. */
 struct graph {
     struct vsr_member current_members[MEMBERS];
     struct vsr_member previous_members[MEMBERS];
@@ -173,7 +180,6 @@ static void fixture_start(struct fixture *f)
         .seed = &f->membership,
         .limits =
             {
-                .members = MEMBERS,
                 .operations = 8,
                 .input_leases = 16,
                 .pending_requests = 4,
@@ -182,7 +188,6 @@ static void fixture_start(struct fixture *f)
                 .log_cache_entries = 8,
                 .client_cache_entries = 8,
                 .batch_entries = BATCH,
-                .spans_per_blob = SPANS,
                 .work_per_step = 64,
                 .command_bytes = COMMAND,
                 .result_bytes = 32,
@@ -238,17 +243,35 @@ static void fixture_stop(struct fixture *f)
     free(f->memory);
 }
 
-/* Every copied descriptor lives in the operation's own metadata slice. */
+/* The records of one operation: the root, then an entry and a client record
+ * for each of batch_entries. This spells the contract's stride a second time
+ * on purpose, so that a change to the layout has to change a test. */
+static size_t slab_bytes(const struct vsr_operation *op)
+{
+    CHECK(op->batch_entries == BATCH);
+    return sizeof(struct vsr_shape_operation) +
+           (size_t)BATCH * (sizeof(struct vsr_shape_entry) +
+                            sizeof(struct vsr_shape_client));
+}
+
+/* Every copied descriptor lives in the operation's own slab. */
 static bool owned(const struct vsr_operation *op, const void *pointer)
 {
     const unsigned char *p = pointer;
-    return p >= op->memory && p < op->memory + op->capacity;
+    return p >= op->memory && p < op->memory + slab_bytes(op);
+}
+
+/* A refused copy sets nothing: the slot is still BUILDING and has no data. */
+static void check_untouched(const struct vsr_operation *op)
+{
+    CHECK(op->state == VSR_SLOT_BUILDING && op->output.data == NULL);
 }
 
 static struct vsr_operation *acquire(struct fixture *f, uint32_t type)
 {
     struct vsr_operation *op = vsr_operation_acquire(f->v, type, 0, 0, 0);
-    CHECK(op != NULL && op->state == VSR_SLOT_BUILDING && op->used == 0);
+    CHECK(op != NULL && op->state == VSR_SLOT_BUILDING);
+    check_untouched(op);
     return op;
 }
 
@@ -258,7 +281,6 @@ static const void *copy(struct vsr_operation *op, const void *data)
 {
     CHECK(vsr_operation_copy(op, data) == VSR_OK);
     CHECK(op->output.data != data && owned(op, op->output.data));
-    CHECK(op->used != 0);
     return op->output.data;
 }
 
@@ -366,8 +388,8 @@ static void check_log_state(const struct vsr_operation *op,
 
 /* CAPTURE/FETCH/SYNC/INSTALL/DROP tasks: the template and the differential
  * basis each carry a full epoch (current and previous membership at
- * limits.members) and a manifest of exactly manifest_bytes across
- * spans_per_blob spans. A genesis INSTALL carries no checkpoint at all. */
+ * VSR_MAX_MEMBERS) and a manifest of exactly manifest_bytes across
+ * VSR_MAX_SPANS spans. A genesis INSTALL carries no checkpoint at all. */
 static void snapshot_tasks(void)
 {
     struct fixture f;
@@ -402,7 +424,7 @@ static void snapshot_tasks(void)
         const struct vsr_snapshot_task task = {10, 0, 0, &bare, NULL};
         struct vsr_operation *op = acquire(&f, VSR_OP_SNAPSHOT_CAPTURE);
         CHECK(vsr_operation_copy(op, &task) == VSR_ELIMIT);
-        CHECK(op->used == 0 && op->state == VSR_SLOT_BUILDING);
+        check_untouched(op);
         vsr_operation_abort(f.v, op);
     }
     fixture_stop(&f);
@@ -499,7 +521,7 @@ static void store_changes(void)
                                            {VSR_STORE_TRIM, 0, 10, NULL}};
         const struct vsr_store transaction = {5, twice, 2, 0};
         CHECK(vsr_operation_copy(o, &transaction) == VSR_ELIMIT);
-        CHECK(o->used == 0 && o->state == VSR_SLOT_BUILDING);
+        check_untouched(o);
     }
     {
         const struct vsr_change both[] = {
@@ -507,13 +529,13 @@ static void store_changes(void)
             {VSR_STORE_RESTORE_CHECKPOINT, 1, 0, &g->checkpoint}};
         const struct vsr_store transaction = {5, both, 2, 0};
         CHECK(vsr_operation_copy(o, &transaction) == VSR_ELIMIT);
-        CHECK(o->used == 0);
+        check_untouched(o);
     }
     {
         const struct vsr_change unknown = {VSR_STORE_IDENTITY + 1, 0, 9, NULL};
         const struct vsr_store transaction = {5, &unknown, 1, 0};
         CHECK(vsr_operation_copy(o, &transaction) == VSR_ELIMIT);
-        CHECK(o->used == 0);
+        check_untouched(o);
     }
     {
         struct vsr_entry bad = g->entries[0];
@@ -521,14 +543,14 @@ static void store_changes(void)
         const struct vsr_change append = {VSR_STORE_APPEND, 1, 11, &bad};
         const struct vsr_store transaction = {5, &append, 1, 0};
         CHECK(vsr_operation_copy(o, &transaction) == VSR_ELIMIT);
-        CHECK(o->used == 0);
+        check_untouched(o);
     }
     {
         /* The same slot then accepts a valid transaction. */
         const struct vsr_change trim = {VSR_STORE_TRIM, 0, 9, NULL};
         const struct vsr_store transaction = {5, &trim, 1, 0};
         CHECK(vsr_operation_copy(o, &transaction) == VSR_OK);
-        CHECK(o->used != 0);
+        CHECK(o->output.data != NULL);
     }
     vsr_operation_abort(f.v, o);
     fixture_stop(&f);
@@ -644,7 +666,7 @@ static void send_messages(void)
             {1, 1}, 1, 2, 1, VSR_MSG_READ_ACK + 1, 0, 0, NULL};
         struct vsr_operation *op = acquire(&f, VSR_OP_SEND);
         CHECK(vsr_operation_copy(op, &unknown) == VSR_ELIMIT);
-        CHECK(op->used == 0);
+        check_untouched(op);
         vsr_operation_abort(f.v, op);
     }
     fixture_stop(&f);
@@ -708,7 +730,7 @@ static void other_operations(void)
         /* SYNC/RECLAIM carry no descriptor; other types require one. */
         struct vsr_operation *op = acquire(&f, VSR_OP_SYNC);
         CHECK(vsr_operation_copy(op, NULL) == VSR_OK);
-        CHECK(op->output.data == NULL && op->used == 0);
+        CHECK(op->output.data == NULL);
         CHECK(vsr_operation_copy(op, g) == VSR_ELIMIT);
         vsr_operation_abort(f.v, op);
         op = acquire(&f, VSR_OP_RECLAIM);
@@ -738,9 +760,8 @@ static void other_operations(void)
     fixture_stop(&f);
 }
 
-/* Graphs beyond the planner's bound are refused as a whole: the operation's
- * metadata offset is restored, the slot stays BUILDING, and after an abort the
- * same slot copies a graph at the limit again. */
+/* Graphs beyond a record are refused as a whole: the slot stays BUILDING with
+ * no data, and the same slot copies a graph at the limit afterwards. */
 static void oversized_graphs(void)
 {
     static struct vsr_member many[1024];
@@ -760,16 +781,16 @@ static void oversized_graphs(void)
     const struct vsr_snapshot_task task = {10, 0, 2, &checkpoint, &g->basis};
     struct vsr_operation *op = acquire(&f, VSR_OP_SNAPSHOT_FETCH);
     CHECK(vsr_operation_copy(op, &task) == VSR_ELIMIT);
-    CHECK(op->used == 0 && op->state == VSR_SLOT_BUILDING);
+    check_untouched(op);
     struct vsr_checkpoint wide = g->checkpoint;
     wide.manifest = (struct vsr_blob){many_spans, 1024, 1024, 0};
     const struct vsr_snapshot_task spans = {10, 0, 2, &wide, NULL};
     CHECK(vsr_operation_copy(op, &spans) == VSR_ELIMIT);
-    CHECK(op->used == 0);
+    check_untouched(op);
     /* A blob whose span count cannot even be sized is refused the same way. */
     wide.manifest.count = UINT32_MAX;
     CHECK(vsr_operation_copy(op, &spans) == VSR_ELIMIT);
-    CHECK(op->used == 0);
+    check_untouched(op);
     const struct vsr_snapshot_task fits = {8, 0, 2, &g->checkpoint, &g->basis};
     const struct vsr_snapshot_task *copied = copy(op, &fits);
     check_checkpoint(op, copied->checkpoint, &g->checkpoint);
@@ -962,6 +983,383 @@ static void capture_epoch_consistency(void)
     fixture_stop(&f);
 }
 
+/* A graph one past either cap is rejected by validation with the code of an
+ * over-limit count, while the same graph at the caps passes: a checkpoint's
+ * memberships and manifest, and the bodies of logged entries. */
+static void graphs_past_caps(void)
+{
+    struct fixture f;
+    fixture_start(&f);
+    struct graph *g = &f.graph;
+    struct vsr_member members[VSR_MAX_MEMBERS + 1];
+    struct vsr_span spans[VSR_MAX_SPANS + 1];
+    unsigned char bytes[VSR_MAX_SPANS + 1];
+    struct vsr_validation v;
+    for (uint32_t i = 0; i < VSR_MAX_MEMBERS + 1; i++)
+        members[i] = (struct vsr_member){i + 1, VSR_MEMBER_FULL, 0};
+    spans_init(spans, bytes, VSR_MAX_SPANS + 1, VSR_MAX_SPANS + 1, 0);
+    struct vsr_membership current = {1, members, VSR_MAX_MEMBERS, 1};
+    struct vsr_membership previous = {0, members, VSR_MAX_MEMBERS, 1};
+    struct vsr_epoch epoch = {&current, &previous, 5, VSR_EPOCH_STEADY, 0};
+    struct vsr_checkpoint checkpoint = g->checkpoint;
+    checkpoint.epoch = &epoch;
+    checkpoint.manifest =
+        (struct vsr_blob){spans, VSR_MAX_SPANS, VSR_MAX_SPANS, 0};
+#define VALIDATE(call, expected)                                               \
+    do {                                                                       \
+        v = (struct vsr_validation){.limits = &f.options.limits};              \
+        CHECK((call) == (expected));                                           \
+    } while (0)
+    VALIDATE(vsr_validate_checkpoint(&v, &checkpoint), VSR_OK);
+    current.count = VSR_MAX_MEMBERS + 1;
+    VALIDATE(vsr_validate_checkpoint(&v, &checkpoint), VSR_ELIMIT);
+    current.count = VSR_MAX_MEMBERS;
+    previous.count = VSR_MAX_MEMBERS + 1;
+    VALIDATE(vsr_validate_checkpoint(&v, &checkpoint), VSR_ELIMIT);
+    previous.count = VSR_MAX_MEMBERS;
+    checkpoint.manifest =
+        (struct vsr_blob){spans, VSR_MAX_SPANS + 1, VSR_MAX_SPANS + 1, 0};
+    VALIDATE(vsr_validate_checkpoint(&v, &checkpoint), VSR_ELIMIT);
+
+    struct vsr_blob command = {spans, VSR_MAX_SPANS, VSR_MAX_SPANS, 0};
+    struct vsr_membership configuration = {2, members, VSR_MAX_MEMBERS, 1};
+    const struct vsr_entry command_entry = {
+        11, 1, 2, {{7, 1}, 1}, VSR_REQUEST_COMMAND, 0, &command};
+    const struct vsr_entry reconfigure_entry = {
+        12, 1, 2, {{7, 1}, 2}, VSR_REQUEST_RECONFIGURE, 0, &configuration};
+    VALIDATE(vsr_validate_entry(&v, &command_entry), VSR_OK);
+    VALIDATE(vsr_validate_entry(&v, &reconfigure_entry), VSR_OK);
+    command = (struct vsr_blob){spans, VSR_MAX_SPANS + 1, VSR_MAX_SPANS + 1, 0};
+    VALIDATE(vsr_validate_entry(&v, &command_entry), VSR_ELIMIT);
+    configuration.count = VSR_MAX_MEMBERS + 1;
+    VALIDATE(vsr_validate_entry(&v, &reconfigure_entry), VSR_ELIMIT);
+#undef VALIDATE
+    fixture_stop(&f);
+}
+
+/* A full batch of RECONFIGURE entries, each with a membership of
+ * VSR_MAX_MEMBERS members of its own, copied by every operation that carries a
+ * batch: PREPARE, APPLY and a STORE that also appends client records. Each
+ * body is its own copy, and none shares a member array with another. */
+static void reconfigure_batches(void)
+{
+    struct fixture f;
+    fixture_start(&f);
+    struct graph *g = &f.graph;
+    struct vsr_member members[BATCH][MEMBERS];
+    struct vsr_membership memberships[BATCH];
+    struct vsr_entry entries[BATCH];
+    for (uint32_t i = 0; i < BATCH; i++) {
+        for (uint32_t j = 0; j < MEMBERS; j++)
+            members[i][j] =
+                (struct vsr_member){100 * i + j + 1, VSR_MEMBER_FULL, 0};
+        memberships[i] = (struct vsr_membership){2 + i, members[i], MEMBERS, 1};
+        entries[i] = (struct vsr_entry){20 + i,
+                                        1,
+                                        2,
+                                        {{7, i + 1}, i + 1},
+                                        VSR_REQUEST_RECONFIGURE,
+                                        0,
+                                        &memberships[i]};
+    }
+    const struct vsr_entries batch = {entries, BATCH, 0};
+    const struct vsr_prepare prepare = {batch, 19};
+    const struct vsr_message message = {{1, 1},          1, 2,  1,
+                                        VSR_MSG_PREPARE, 0, 23, &prepare};
+    const struct vsr_apply apply = {batch, 23, 0, 0};
+    const struct vsr_change changes[] = {
+        {VSR_STORE_APPEND, BATCH, 20, entries},
+        {VSR_STORE_CLIENTS, BATCH, 0, g->clients},
+    };
+    const struct vsr_store store = {6, changes, 2, 0};
+
+    struct vsr_operation *op = acquire(&f, VSR_OP_SEND);
+    const struct vsr_message *m = copy(op, &message);
+    check_entries(op, &((const struct vsr_prepare *)m->body)->batch, &batch);
+    vsr_operation_abort(f.v, op);
+    op = acquire(&f, VSR_OP_APPLY);
+    const struct vsr_apply *a = copy(op, &apply);
+    check_entries(op, &a->batch, &batch);
+    for (uint32_t i = 0; i < BATCH; i++)
+        for (uint32_t j = i + 1; j < BATCH; j++)
+            CHECK(a->batch.entries[i].body != a->batch.entries[j].body &&
+                  ((const struct vsr_membership *)a->batch.entries[i].body)
+                          ->members !=
+                      ((const struct vsr_membership *)a->batch.entries[j].body)
+                          ->members);
+    vsr_operation_abort(f.v, op);
+    op = acquire(&f, VSR_OP_STORE);
+    const struct vsr_store *st = copy(op, &store);
+    const struct vsr_entries appended = {st->changes[0].data, BATCH, 0};
+    check_entries(op, &appended, &batch);
+    const struct vsr_client_record *records = st->changes[1].data;
+    for (uint32_t i = 0; i < BATCH; i++)
+        check_blob(op, &records[i].result.data, &g->clients[i].result.data);
+    vsr_operation_abort(f.v, op);
+    fixture_stop(&f);
+}
+
+/* Records have no room past their caps, and a neighbour's slab is the first
+ * thing a copy would overwrite: poison every slab, copy the largest graph of
+ * each kind into one, and find every other slab as it was. */
+static void slabs_do_not_overlap(void)
+{
+    struct fixture f;
+    fixture_start(&f);
+    struct graph *g = &f.graph;
+    const struct vsr_prepare prepare = {{g->entries, BATCH, 0}, 12};
+    const struct vsr_log_state state = {
+        {{2, 1}, 7},   2, 2, 12, 11, 15, &g->epoch, {g->entries, BATCH, 0},
+        &g->checkpoint};
+    const struct vsr_state_chunk chunk = {{{2, 1}, 5}, state, 11, 15};
+    const struct vsr_message send_prepare = {{1, 1},          1, 2,  1,
+                                             VSR_MSG_PREPARE, 0, 14, &prepare};
+    const struct vsr_message send_chunk = {{1, 1},      1, 2,  1,
+                                           VSR_MSG_LOG, 0, 14, &chunk};
+    const struct vsr_reply reply = {{{7, 1}, 1},
+                                    11,
+                                    2,
+                                    1,
+                                    &g->current,
+                                    {g->command, 3, 0},
+                                    VSR_REPLY_OK,
+                                    VSR_REPLY_EXECUTED};
+    const struct vsr_apply apply = {{g->entries, BATCH, 0}, 14, 1, 0};
+    const struct vsr_change changes[] = {
+        {VSR_STORE_IDENTITY, 1, 0, &g->identity},
+        {VSR_STORE_TRUNCATE, 0, 11, NULL},
+        {VSR_STORE_APPEND, BATCH, 11, g->entries},
+        {VSR_STORE_CLIENTS, BATCH, 0, g->clients},
+        {VSR_STORE_HARD_STATE, 1, 0, &g->hard},
+        {VSR_STORE_RESTORE_CHECKPOINT, 1, 0, &g->checkpoint},
+        {VSR_STORE_TRIM, 0, 9, NULL},
+    };
+    const struct vsr_store store = {3, changes, 7, 0};
+    const struct vsr_snapshot_task task = {8, 0, 2, &g->checkpoint, &g->basis};
+    const struct {
+        uint32_t type;
+        const void *data;
+    } cases[] = {
+        {VSR_OP_SEND, &send_prepare}, {VSR_OP_SEND, &send_chunk},
+        {VSR_OP_REPLY, &reply},       {VSR_OP_APPLY, &apply},
+        {VSR_OP_STORE, &store},       {VSR_OP_SNAPSHOT_FETCH, &task},
+    };
+    const uint32_t count = f.v->options.limits.operations;
+    const size_t stride =
+        (size_t)(f.v->operations[1].memory - f.v->operations[0].memory);
+    CHECK(stride >= slab_bytes(&f.v->operations[0]));
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        struct vsr_operation *op = acquire(&f, cases[i].type);
+        for (uint32_t j = 0; j < count; j++)
+            if (j != op->index)
+                memset(f.v->operations[j].memory, 0xA5, stride);
+        copy(op, cases[i].data);
+        for (uint32_t j = 0; j < count; j++) {
+            if (j == op->index)
+                continue;
+            const unsigned char *slab = f.v->operations[j].memory;
+            for (size_t k = 0; k < stride; k++)
+                CHECK(slab[k] == 0xA5);
+        }
+        vsr_operation_abort(f.v, op);
+    }
+    fixture_stop(&f);
+}
+
+/* The copy refuses, with ELIMIT and an untouched operation, every count one
+ * past a cap and every pointer a record cannot do without. Sources hold one
+ * element more than the cap, so a copy that trusted the count would write
+ * past its record, and the same slot then copies a graph at the caps. */
+static void counts_past_caps(void)
+{
+    struct fixture f;
+    fixture_start(&f);
+    struct graph *g = &f.graph;
+    struct vsr_member members[MEMBERS + 1];
+    struct vsr_span spans[SPANS + 1];
+    unsigned char bytes[SPANS + 1];
+    struct vsr_entry entries[BATCH + 1];
+    struct vsr_client_record clients[BATCH + 1];
+    struct vsr_change changes[VSR_MAX_STORE_CHANGES + 1];
+    for (uint32_t i = 0; i < MEMBERS + 1; i++)
+        members[i] = (struct vsr_member){i + 1, VSR_MEMBER_FULL, 0};
+    spans_init(spans, bytes, SPANS + 1, SPANS + 1, 0);
+    for (uint32_t i = 0; i < BATCH + 1; i++) {
+        entries[i] = g->entries[3];
+        entries[i].op = 11 + i;
+        clients[i] = g->clients[0];
+    }
+    for (uint32_t i = 0; i < VSR_MAX_STORE_CHANGES + 1; i++)
+        changes[i] = (struct vsr_change){VSR_STORE_TRIM, 0, 9, NULL};
+
+    struct vsr_membership wide = {1, members, MEMBERS + 1, 1};
+    struct vsr_membership fits = {1, members, MEMBERS, 1};
+    struct vsr_blob long_blob = {spans, SPANS + 1, SPANS + 1, 0};
+    struct vsr_blob blob = {spans, SPANS, SPANS, 0};
+
+    /* REPLY: membership members and result spans. */
+    struct vsr_reply reply = {{{7, 1}, 1},  11,           2, 1, &fits,
+                              {blob, 0, 0}, VSR_REPLY_OK, 0};
+    struct vsr_operation *op = acquire(&f, VSR_OP_REPLY);
+    CHECK(vsr_operation_copy(op, &reply) == VSR_OK);
+    check_membership(
+        op, ((const struct vsr_reply *)op->output.data)->membership, &fits);
+    vsr_operation_abort(f.v, op);
+    op = acquire(&f, VSR_OP_REPLY);
+    reply.membership = &wide;
+    CHECK(vsr_operation_copy(op, &reply) == VSR_ELIMIT);
+    check_untouched(op);
+    reply.membership = &fits;
+    reply.result.data = long_blob;
+    CHECK(vsr_operation_copy(op, &reply) == VSR_ELIMIT);
+    check_untouched(op);
+    reply.result.data = (struct vsr_blob){NULL, SPANS, 2, 0};
+    CHECK(vsr_operation_copy(op, &reply) == VSR_ELIMIT);
+    check_untouched(op);
+    fits.members = NULL;
+    reply.result.data = blob;
+    CHECK(vsr_operation_copy(op, &reply) == VSR_ELIMIT);
+    check_untouched(op);
+    fits.members = members;
+    CHECK(vsr_operation_copy(op, &reply) == VSR_OK);
+    vsr_operation_abort(f.v, op);
+
+    /* APPLY and PREPARE: a batch past batch_entries. */
+    struct vsr_apply apply = {{entries, BATCH + 1, 0}, 15, 0, 0};
+    op = acquire(&f, VSR_OP_APPLY);
+    CHECK(vsr_operation_copy(op, &apply) == VSR_ELIMIT);
+    check_untouched(op);
+    apply.batch.entries = NULL;
+    apply.batch.count = 1;
+    CHECK(vsr_operation_copy(op, &apply) == VSR_ELIMIT);
+    check_untouched(op);
+    apply.batch = (struct vsr_entries){entries, BATCH, 0};
+    CHECK(vsr_operation_copy(op, &apply) == VSR_OK);
+    vsr_operation_abort(f.v, op);
+    {
+        struct vsr_prepare prepare = {{entries, BATCH + 1, 0}, 12};
+        const struct vsr_message message = {{1, 1},          1, 2,  1,
+                                            VSR_MSG_PREPARE, 0, 15, &prepare};
+        op = acquire(&f, VSR_OP_SEND);
+        CHECK(vsr_operation_copy(op, &message) == VSR_ELIMIT);
+        check_untouched(op);
+        prepare.batch.count = BATCH;
+        CHECK(vsr_operation_copy(op, &message) == VSR_OK);
+        vsr_operation_abort(f.v, op);
+    }
+
+    /* A body one past a cap inside an entry. */
+    struct vsr_entry body = {11, 1,         2, {{7, 1}, 1}, VSR_REQUEST_COMMAND,
+                             0,  &long_blob};
+    apply.batch = (struct vsr_entries){&body, 1, 0};
+    op = acquire(&f, VSR_OP_APPLY);
+    CHECK(vsr_operation_copy(op, &apply) == VSR_ELIMIT);
+    check_untouched(op);
+    body.type = VSR_REQUEST_RECONFIGURE;
+    body.body = &wide;
+    CHECK(vsr_operation_copy(op, &apply) == VSR_ELIMIT);
+    check_untouched(op);
+    body.body = NULL;
+    CHECK(vsr_operation_copy(op, &apply) == VSR_ELIMIT);
+    check_untouched(op);
+    body.type = VSR_REQUEST_CHECK_EPOCH;
+    CHECK(vsr_operation_copy(op, &apply) == VSR_ELIMIT);
+    check_untouched(op);
+    vsr_operation_abort(f.v, op);
+
+    /* An epoch with either membership past the cap, in a log state. */
+    {
+        struct vsr_epoch epoch = {&fits, &fits, 5, VSR_EPOCH_STEADY, 0};
+        struct vsr_log_state state = {
+            {{2, 1}, 7}, 2, 2, 12, 11, 15, &epoch, {entries, 1, 0}, NULL};
+        const struct vsr_message message = {
+            {1, 1}, 1, 2, 1, VSR_MSG_START_VIEW, 0, 15, &state};
+        op = acquire(&f, VSR_OP_SEND);
+        epoch.previous = &wide;
+        CHECK(vsr_operation_copy(op, &message) == VSR_ELIMIT);
+        check_untouched(op);
+        epoch.previous = &fits;
+        epoch.current = &wide;
+        CHECK(vsr_operation_copy(op, &message) == VSR_ELIMIT);
+        check_untouched(op);
+        epoch.current = NULL;
+        CHECK(vsr_operation_copy(op, &message) == VSR_ELIMIT);
+        check_untouched(op);
+        epoch.current = &fits;
+        state.epoch = NULL;
+        CHECK(vsr_operation_copy(op, &message) == VSR_ELIMIT);
+        check_untouched(op);
+        state.epoch = &epoch;
+        CHECK(vsr_operation_copy(op, &message) == VSR_OK);
+        vsr_operation_abort(f.v, op);
+    }
+
+    /* A snapshot manifest past the cap, then NULL where a checkpoint needs
+     * its epoch. */
+    {
+        struct vsr_checkpoint checkpoint = g->checkpoint;
+        const struct vsr_snapshot_task task = {10, 0, 2, &checkpoint, NULL};
+        op = acquire(&f, VSR_OP_SNAPSHOT_CAPTURE);
+        checkpoint.manifest = long_blob;
+        CHECK(vsr_operation_copy(op, &task) == VSR_ELIMIT);
+        check_untouched(op);
+        checkpoint.manifest = blob;
+        CHECK(vsr_operation_copy(op, &task) == VSR_OK);
+        vsr_operation_abort(f.v, op);
+    }
+
+    /* STORE: changes past VSR_MAX_STORE_CHANGES, and APPEND or CLIENTS past
+     * batch_entries. */
+    struct vsr_store store = {5, changes, VSR_MAX_STORE_CHANGES + 1, 0};
+    op = acquire(&f, VSR_OP_STORE);
+    CHECK(vsr_operation_copy(op, &store) == VSR_ELIMIT);
+    check_untouched(op);
+    store.count = 0;
+    CHECK(vsr_operation_copy(op, &store) == VSR_ELIMIT);
+    check_untouched(op);
+    const struct vsr_change append = {VSR_STORE_APPEND, BATCH + 1, 11, entries};
+    store = (struct vsr_store){5, &append, 1, 0};
+    CHECK(vsr_operation_copy(op, &store) == VSR_ELIMIT);
+    check_untouched(op);
+    const struct vsr_change wide_clients = {VSR_STORE_CLIENTS, BATCH + 1, 0,
+                                            clients};
+    store.changes = &wide_clients;
+    CHECK(vsr_operation_copy(op, &store) == VSR_ELIMIT);
+    check_untouched(op);
+    clients[0].result.data = long_blob;
+    const struct vsr_change client_spans = {VSR_STORE_CLIENTS, 1, 0, clients};
+    store.changes = &client_spans;
+    CHECK(vsr_operation_copy(op, &store) == VSR_ELIMIT);
+    check_untouched(op);
+    const struct vsr_change no_hard = {VSR_STORE_HARD_STATE, 1, 0, NULL};
+    store.changes = &no_hard;
+    CHECK(vsr_operation_copy(op, &store) == VSR_ELIMIT);
+    check_untouched(op);
+    const struct vsr_change no_checkpoint = {VSR_STORE_PUBLISH_CHECKPOINT, 1, 0,
+                                             NULL};
+    store.changes = &no_checkpoint;
+    CHECK(vsr_operation_copy(op, &store) == VSR_ELIMIT);
+    check_untouched(op);
+    const struct vsr_change no_identity = {VSR_STORE_IDENTITY, 1, 0, NULL};
+    store.changes = &no_identity;
+    CHECK(vsr_operation_copy(op, &store) == VSR_ELIMIT);
+    check_untouched(op);
+    /* Every distinct type at once is within the changes' room. */
+    const struct vsr_change all[] = {
+        {VSR_STORE_IDENTITY, 1, 0, &g->identity},
+        {VSR_STORE_TRUNCATE, 0, 11, NULL},
+        {VSR_STORE_APPEND, BATCH, 11, g->entries},
+        {VSR_STORE_CLIENTS, BATCH, 0, g->clients},
+        {VSR_STORE_HARD_STATE, 1, 0, &g->hard},
+        {VSR_STORE_PUBLISH_CHECKPOINT, 1, 0, &g->checkpoint},
+        {VSR_STORE_TRIM, 0, 9, NULL},
+    };
+    store = (struct vsr_store){5, all, 7, 0};
+    CHECK(vsr_operation_copy(op, &store) == VSR_OK);
+    vsr_operation_abort(f.v, op);
+    fixture_stop(&f);
+}
+
 int main(void)
 {
     snapshot_tasks();
@@ -971,5 +1369,9 @@ int main(void)
     oversized_graphs();
     equality();
     capture_epoch_consistency();
+    graphs_past_caps();
+    reconfigure_batches();
+    slabs_do_not_overlap();
+    counts_past_caps();
     return 0;
 }

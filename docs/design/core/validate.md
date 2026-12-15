@@ -50,9 +50,10 @@ They are numbered V1 to V10 so that tests and comments can cite them.
    count is zero. Every span's bytes get the same range and arena check,
    with alignment 1.
 3. **V3, bounded walk.** Every count is checked against its configured
-   limit, or the issued operation's maximum, before its array is walked:
-   members, spans, batch entries, loaded items and applied results. The
-   work of one validation is therefore bounded by the limits, whatever the
+   limit, its compile-time cap or the issued operation's maximum, before its
+   array is walked: members (`VSR_MAX_MEMBERS`), spans (`VSR_MAX_SPANS`),
+   batch entries, loaded items and applied results. The work of one
+   validation is therefore bounded by the limits and the caps, whatever the
    input claims.
 4. **V4, payload per occurrence.** `payload_bytes` grows by each blob's size
    each time a blob is reached, so a blob reached twice counts twice. The
@@ -64,8 +65,8 @@ They are numbered V1 to V10 so that tests and comments can cite them.
 6. **V6, error classes.** A bad pointer, a nonzero reserved field or flag,
    an unknown enum value, a zero where a nonzero value is required, a
    counter equal to `UINT64_MAX`, or a broken structural rule returns
-   `VSR_EINVAL`. A count or size above a configured limit or an issued
-   maximum, a fetch's `max_bytes` below its floor, a broken cross-limit rule
+   `VSR_EINVAL`. A count or size above a configured limit, a compile-time cap
+   or an issued maximum, a fetch's `max_bytes` below its floor, a broken cross-limit rule
    of the options, or an overflowing size or sum returns `VSR_ELIMIT`.
 7. **V7, inconsistency is latched, not returned.** Only the checks of
    completion data set `failure_code`: LOAD results, including
@@ -117,17 +118,20 @@ wraps, and any overlap with the arena. The overlap test treats both ranges
 as half-open, so an input that ends exactly where the arena begins is legal.
 A context with an arena size but a NULL arena, or with an arena range that
 wraps the address space, rejects every object.
-`array()` adds the count rules: a zero count needs a NULL pointer, and a
-count whose byte size overflows `size_t` is `VSR_ELIMIT`.
+`array()` and `counted()` add the count rules: a zero count needs a NULL
+pointer. `array()` takes the element size and makes a count whose byte size
+overflows `size_t` `VSR_ELIMIT`. `counted()` takes the byte size of a member
+or span array, which `src/shapes.h` computes from a count already checked
+against its cap.
 
 ### What each entry point checks
 
 | Function | Checks |
 | --- | --- |
 | `vsr_validate_options` | IDs, enums, timers, `checkpoint_interval` and `cache_line_bytes`; every limit positive; the cross-limit sums and products; the seed membership; the start mode against seed membership and `join_role` |
-| `vsr_validate_membership` | epoch a counter; `count` positive and at most `limits.members`; `2 * faults + 1 <= count`; members sorted by strictly increasing nonzero ID, each FULL or WITNESS with zero `reserved`; more FULL members than `faults` |
+| `vsr_validate_membership` | epoch a counter; `count` positive and at most `VSR_MAX_MEMBERS`; `2 * faults + 1 <= count`; members sorted by strictly increasing nonzero ID, each FULL or WITNESS with zero `reserved`; more FULL members than `faults` |
 | `vsr_validate_epoch` | `reserved`, phase, boundary; the current membership; epoch 0 is STEADY with no predecessor and boundary 0; a later epoch has a nonzero boundary and a valid predecessor numbered one less |
-| `vsr_validate_blob` | `reserved`; count zero exactly when size zero; span count within `spans_per_blob` and size within the limit its caller passes; every span nonzero and in range; span sizes sum to `size` |
+| `vsr_validate_blob` | `reserved`; count zero exactly when size zero; span count within `VSR_MAX_SPANS` and size within the limit its caller passes; every span nonzero and in range; span sizes sum to `size` |
 | `vsr_validate_request` | `reserved`, routing epoch a counter, then the body (below) as a client request |
 | `vsr_validate_entry` | `reserved`; `op`, `epoch` and `view` counters with `op` nonzero; then the body as a logged entry |
 | `vsr_validate_entries` | `reserved`; count within `batch_entries`; each entry; ops consecutive |
@@ -140,7 +144,8 @@ Each function checks an object's address before its fields, and a count
 against its limit before the array it counts; a byte total over walked
 blobs (a message's, a LOAD result's) is checked after the walk. A
 membership with valid `epoch`, `count` and `faults` but a count above
-`limits.members` is therefore `VSR_ELIMIT` before any member is read.
+`VSR_MAX_MEMBERS` is therefore `VSR_ELIMIT` before any member is read, and a
+blob with a count above `VSR_MAX_SPANS` before any span is.
 
 The message bodies follow the type comments of `enum vsr_message_type`:
 
@@ -285,8 +290,9 @@ overflow; `message_bytes` holds one command and one manifest; and
 bound is a floor; the arena planner in `src/core.c` checks the full
 progress minimum afterwards.
 
-Last it validates the seed as a membership against the options' own
-`members` limit, and checks the start mode against it (`VSR_EINVAL`).
+Last it validates the seed as a membership, against `VSR_MAX_MEMBERS`,
+and checks the start mode against it (`VSR_EINVAL`). No option names a member
+or span count.
 The start mode rules: NEW needs a replica in an epoch-0 seed and
 `join_role` NONE; JOIN needs a replica absent from the seed and `join_role`
 FULL or WITNESS; RECOVER accepts a replica in the seed or absent from it,
@@ -317,14 +323,17 @@ surviving store warms up as.
   options runs without an arena.
 - **`src/client/client.c`** ([docs/design/client.md](../client.md)). The client calls
   `vsr_validate_membership` on its seed and on the memberships it learns,
-  with its member capacity as `limits.members`, and `vsr_validate_request`
-  with permissive limits on the bodies its caller passes, under the lane's
-  incarnation as client ID, request number 1 and routing epoch zero, and
-  turns any refusal into `VSR_EINVAL`. Once the client has its memory, that
-  memory is the arena. It relies on the check order above: when a reply's
-  membership is `VSR_ELIMIT` against its capacity, it validates it again
-  with no member limit to tell a membership that is only too large from a
-  malformed one.
+  with a context whose limits are all zero, and compares the count of a
+  valid one with its own member capacity: `VSR_ELIMIT` above the capacity.
+  It calls `vsr_validate_request` with the same zero limits, except for an
+  unbounded `command_bytes`, on the bodies its caller passes, under the
+  lane's incarnation as client ID, request number 1 and routing epoch zero,
+  and turns any refusal into `VSR_EINVAL`: a body above `VSR_MAX_SPANS` or
+  `VSR_MAX_MEMBERS` is refused like a malformed one. Once the client has its
+  memory, that memory is the arena. It relies on the check order above: a
+  reply's membership above its capacity is `VSR_ELIMIT` only when it passes
+  validation, which refuses one above `VSR_MAX_MEMBERS`; that one is
+  malformed.
 - **`src/protocol.c` and the rest of the core.** They receive only graphs
   that passed validation. Applicability (view, epoch, sender, round) stays
   theirs, as the protocol contract's
@@ -359,12 +368,16 @@ graph is never hidden behind a fence.
   its latched inconsistencies, and the transferring exemption of V10.
 - `tests/fuzzy/validation.c` feeds fuzzed counts and fields to the blob,
   request, entries and message validators over real backing arrays; it
-  relies on V3, since a count larger than a backing array also exceeds the
-  limits.
+  relies on V3, since a count larger than a backing array also exceeds
+  `VSR_MAX_MEMBERS` or `VSR_MAX_SPANS`.
 - `tests/unit/descriptors.c` (`capture_epoch_consistency`) checks that a
   CAPTURE result equal by value to its template is consistent at other
   addresses and that each way its epoch can differ latches
   `VSR_FAILURE_SNAPSHOT`.
+- `tests/unit/descriptors.c` (`graphs_past_caps`) and `tests/unit/validate.c`
+  (`test_caps`) check that a membership of `VSR_MAX_MEMBERS` members and a
+  blob of `VSR_MAX_SPANS` spans pass and one more of either is
+  `VSR_ELIMIT`.
 - `tests/unit/layout.c` checks options validation through `vsr_layout` and
   `vsr_init` at the limit boundaries.
 - `tests/integration/api_contract.c` checks the public behaviour end to

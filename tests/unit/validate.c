@@ -37,7 +37,6 @@ static void setup(struct fixture *f)
     f->options.replica = 1;
     f->options.seed = &f->membership;
     f->options.limits = (struct vsr_limits){
-        .members = 5,
         .operations = 32,
         .input_leases = 32,
         .pending_requests = 8,
@@ -46,7 +45,6 @@ static void setup(struct fixture *f)
         .log_cache_entries = 32,
         .client_cache_entries = 16,
         .batch_entries = 4,
-        .spans_per_blob = 4,
         .work_per_step = 64,
         .command_bytes = 16,
         .result_bytes = 16,
@@ -131,7 +129,6 @@ static void test_options(void)
     struct fixture f;
     struct vsr_options changed;
     const size_t positive32[] = {
-        offsetof(struct vsr_limits, members),
         offsetof(struct vsr_limits, operations),
         offsetof(struct vsr_limits, input_leases),
         offsetof(struct vsr_limits, pending_requests),
@@ -140,7 +137,6 @@ static void test_options(void)
         offsetof(struct vsr_limits, log_cache_entries),
         offsetof(struct vsr_limits, client_cache_entries),
         offsetof(struct vsr_limits, batch_entries),
-        offsetof(struct vsr_limits, spans_per_blob),
         offsetof(struct vsr_limits, work_per_step),
     };
     const size_t positive64[] = {
@@ -227,7 +223,7 @@ static void test_membership_epoch(void)
     f.membership.faults = UINT32_MAX;
     CHECK(vsr_validate_membership(&v, &f.membership) == VSR_EINVAL);
     f.membership.faults = 1;
-    f.membership.count = 6;
+    f.membership.count = VSR_MAX_MEMBERS + 1; /* Rejected before the array. */
     CHECK(vsr_validate_membership(&v, &f.membership) == VSR_ELIMIT);
     f.membership.count = 3;
     f.members[1].id = f.members[0].id;
@@ -256,6 +252,35 @@ static void test_membership_epoch(void)
     f.epoch.previous = &f.membership;
     f.epoch.boundary = UINT64_MAX;
     CHECK(vsr_validate_epoch(&v, &f.epoch) == VSR_EINVAL);
+}
+
+/* Membership and span counts are bounded by the compile-time caps, with the
+ * code of any over-limit count: exactly the cap passes, one more is ELIMIT. */
+static void test_caps(void)
+{
+    struct fixture f;
+    struct vsr_validation v;
+    struct vsr_member members[VSR_MAX_MEMBERS + 1];
+    struct vsr_span spans[VSR_MAX_SPANS + 1];
+    unsigned char bytes[VSR_MAX_SPANS + 1] = {0};
+
+    setup(&f);
+    v = context(&f);
+    for (uint32_t i = 0; i < VSR_MAX_MEMBERS + 1; ++i) {
+        members[i] = (struct vsr_member){i + 1, VSR_MEMBER_FULL, 0};
+    }
+    struct vsr_membership membership = {0, members, VSR_MAX_MEMBERS, 0};
+    CHECK(vsr_validate_membership(&v, &membership) == VSR_OK);
+    membership.count = VSR_MAX_MEMBERS + 1;
+    CHECK(vsr_validate_membership(&v, &membership) == VSR_ELIMIT);
+
+    for (uint32_t i = 0; i < VSR_MAX_SPANS + 1; ++i) {
+        spans[i] = (struct vsr_span){bytes + i, 1};
+    }
+    struct vsr_blob blob = {spans, VSR_MAX_SPANS, VSR_MAX_SPANS, 0};
+    CHECK(vsr_validate_blob(&v, &blob, VSR_MAX_SPANS + 1) == VSR_OK);
+    blob = (struct vsr_blob){spans, VSR_MAX_SPANS + 1, VSR_MAX_SPANS + 1, 0};
+    CHECK(vsr_validate_blob(&v, &blob, VSR_MAX_SPANS + 1) == VSR_ELIMIT);
 }
 
 static void test_blobs_requests_and_overlap(void)
@@ -788,6 +813,7 @@ int main(void)
     test_transferring_metadata_precedes_history();
     test_options();
     test_membership_epoch();
+    test_caps();
     test_blobs_requests_and_overlap();
     test_message_types();
     test_log_and_message_bounds();

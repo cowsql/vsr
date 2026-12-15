@@ -49,7 +49,7 @@ struct checkpoint_coverage {
 
 struct vsr_checkpoint_state {
     struct checkpoint_slot *slots;
-    struct checkpoint_coverage *coverage;
+    struct checkpoint_coverage coverage[VSR_MAX_MEMBERS];
     struct vsr_checkpoint remote;
     uint64_t coverage_epoch;
     uint64_t publication_sequence;
@@ -83,7 +83,6 @@ struct checkpoint_plan {
     size_t size;
     size_t alignment;
     size_t slots;
-    size_t coverage;
     uint32_t count;
 };
 
@@ -122,9 +121,7 @@ static bool make_plan(const struct vsr_options *options,
     if (plan->alignment < alignof(max_align_t))
         plan->alignment = alignof(max_align_t);
     return slice(plan, plan->count, sizeof(struct checkpoint_slot),
-                 &plan->slots) &&
-           slice(plan, options->limits.members,
-                 sizeof(struct checkpoint_coverage), &plan->coverage);
+                 &plan->slots);
 }
 
 int vsr_checkpoint_size(const struct vsr_options *options, size_t *size,
@@ -147,7 +144,6 @@ void vsr_checkpoint_init(struct vsr *v, void *memory, size_t size)
         return;
     memset(memory, 0, plan.size);
     checkpoint->slots = (void *)(bytes + plan.slots);
-    checkpoint->coverage = (void *)(bytes + plan.coverage);
     checkpoint->slot_count = plan.count;
     checkpoint->candidate = VSR_INDEX_NONE;
     checkpoint->published = VSR_INDEX_NONE;
