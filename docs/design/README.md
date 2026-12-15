@@ -184,5 +184,3 @@ commands:
      did;
   9. no area doc is a stub: none has a line starting
      `Status: not yet migrated` in place of its design.
-
-The check skips `draft/`.

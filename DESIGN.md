@@ -39,8 +39,7 @@ There are three kinds of document, each with its own rule.
    with no history and no plans.
 2. **Drafts** propose work. A draft lives in the documents of the temper
    chat that writes it, never in the repository, and temper hands it to the
-   goals and changes that build it. `docs/design/draft/` holds one older
-   draft, which its owner will remove. Add nothing there.
+   goals and changes that build it.
 3. **Decisions** record why the design is as it is, one file each.
 
 The work that builds a draft moves what lasts into the design tree: the
