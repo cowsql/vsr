@@ -401,8 +401,10 @@ FUZZ_ARGS ?=
 benchmark: tests/benchmark/core
 	./tests/benchmark/core
 
-check-build: all
-	$(MAKE) $(check_PROGRAMS) $(check_LIBRARIES)
+# All of them are prerequisites of one rule, so that make -k reports the errors
+# of every file in one run.
+check-build: config.h $(lib_LIBRARIES) $(noinst_PROGRAMS) $(check_PROGRAMS) \
+  $(check_LIBRARIES)
 
 check-unit: check-build
 	$(MAKE) check TESTS='$(UNIT_TESTS)'

@@ -139,12 +139,23 @@ option to use.
 
 ## Continuous integration
 
-CI (`.github/workflows/ci.yml`) runs two jobs on every pull request. `docs`
-runs `tools/docs check`. `build` installs the packages above, runs
-`./bootstrap`, one Clang build configured with `--enable-werror` (so with ASan
-and UBSan) and `make check`, and prints `test-suite.log` when a test fails. It
-skips installing and building for a pull request that changes only Markdown
-files or files under `docs/`. Temper also runs `tools/docs check` at each
-delivery, through `.temper/hooks/deliver`. The other checks above run by hand.
+CI (`.github/workflows/ci.yml`) runs one job on every pull request. It installs
+the packages above, runs `./bootstrap`, builds with Clang configured with
+`--enable-werror` (so with ASan and UBSan), runs every test and example, and
+runs `tools/docs check`. For a pull request that changes only Markdown files or
+files under `docs/`, it runs `tools/docs check` alone.
+
+The job doesn't stop at the first failure, so one run reports all it can find:
+
+- `make -k check-build` compiles every file and prints every file's errors.
+- If that fails, a second build with `CC='clang -w'` builds what only warnings
+  stopped. The job still fails.
+- `make test-suite.log`, the part of `make check` that runs the tests, runs
+  every test whose program was built and prints `test-suite.log` if one fails.
+  An error in a library file leaves almost no test to run.
+- `tools/docs check` runs whatever failed before it.
+
+Temper also runs `tools/docs check` at each delivery, through
+`.temper/hooks/deliver`. The other checks above run by hand.
 Generated Autotools files are ignored in Git but included in source
 distributions, which start directly with `./configure`.

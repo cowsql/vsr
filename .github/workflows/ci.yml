@@ -6,13 +6,9 @@ permissions:
   contents: read
 
 jobs:
-  docs:
-    runs-on: ubuntu-26.04
-    steps:
-      - uses: actions/checkout@v4
-      - name: Check the design docs
-        run: tools/docs check
-  build:
+  # One job, which doesn't stop at the first failure: each step runs whenever
+  # what it needs is there, so one run reports everything that is wrong.
+  check:
     runs-on: ubuntu-26.04
     steps:
       # The listing below needs the work tree, so the checkout comes first.
@@ -36,11 +32,31 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y autoconf automake make clang libclang-rt-dev
-      - name: Build and test
+      - name: Configure
+        id: configure
         if: steps.changes.outputs.build == 'true'
         run: |
           ./bootstrap
           mkdir -p build
           cd build
           ../configure --enable-werror
-          make -j"$(nproc)" check || { cat test-suite.log; exit 1; }
+      - name: Build
+        id: build
+        if: steps.changes.outputs.build == 'true'
+        run: make -C build -k -Otarget -j"$(nproc)" check-build
+      # A warning fails the step above; it shouldn't also keep the tests from
+      # running. This builds what only warnings stopped.
+      - name: Build the rest without warnings
+        if: ${{ !cancelled() && steps.build.outcome == 'failure' }}
+        run: make -C build -k -Otarget -j"$(nproc)" check-build CC='clang -w'
+      # make check runs no test when one program doesn't build, so this gives
+      # Automake's test runner the programs that were built.
+      - name: Test
+        if: ${{ !cancelled() && steps.configure.outcome == 'success' }}
+        working-directory: build
+        run: |
+          tests=$(find tests examples -type f -executable)
+          make -j"$(nproc)" test-suite.log TESTS="$(echo $tests)" VERBOSE=1
+      - name: Check the design docs
+        if: ${{ !cancelled() }}
+        run: tools/docs check
