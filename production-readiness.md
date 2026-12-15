@@ -56,6 +56,13 @@ three, restarting two or three members at once left it stuck after 60 s, while
 `VSR_DURABLE` came back each time. `cold-start` brings it back, perhaps without the
 last operations before the outage.
 
+## Settled
+
+- **The receive stall.** Main fixed it on 2026-12-15 with one pool slab per lease
+  (`decisions/lease-slabs`). That stays for now, so no goal changes the pool. Its
+  memory follows `input_leases`: 17 MiB for a KV store with 256 leases of 64 KiB,
+  48 MiB for SQLite with 32 leases of 1 MiB.
+
 ## Not included
 
 TLS or any built-in authentication, planned primary handoff, retiring client
@@ -63,18 +70,20 @@ records, SQLite tuning, and the remaining open records.
 
 ## Open questions
 
-1. **The receive stall.** Main fixed it on 2026-12-15 with one pool slab per lease
-   (`decisions/lease-slabs`), the rule we had meant not to build.
-   *Recommendation:* keep it, and drop the goal `receive-stall`, as `goals.md` now
-   does.
-2. **Full disks on a whole `VSR_REPLICATED` group.** Go on from memory, or stop
+1. **Full disks on a whole `VSR_REPLICATED` group.** Go on from memory, or stop
    answering until there is room? *Recommendation:* go on from memory, within the
-   log's limits, as `store-retry` says.
-3. **What a client sees after a cold start lost operations.** *Recommendation:*
-   replies carry the restart number, and a causal read that waits for a position of
-   an earlier number gets an answer of its own instead of waiting.
-4. **A `VSR_DURABLE` group that lost more than `f` disks.** It can't come back by any
+   log's limits, as `store-retry` says. The price: an outage of the whole group in
+   that time loses everything since the disks filled, not only the last flush
+   interval.
+2. **What a client sees after a cold start lost operations.** *Recommendation:*
+   replies carry the restart number, so a client learns that its latest writes may
+   be gone, and a causal read with a position of an earlier number gets an answer of
+   its own. Today `min_op` is compared with the applied position alone
+   (`src/reads.c`), so once the new history passes that position the read would
+   succeed without the lost write.
+3. **A `VSR_DURABLE` group that lost more than `f` disks.** It can't come back by any
    rule so far. *Recommendation:* the operator's call of `cold-start` works for it
-   too, never anything automatic.
-5. **One milestone or two.** *Recommendation:* ask last, when 2 to 4 are settled.
-   `cold-start` is the largest goal and could follow on its own.
+   too, never anything automatic, since acknowledged writes may be gone.
+4. **One milestone or two.** *Recommendation:* two. The first holds every goal but
+   `cold-start`, and `iocluster` draws no outage of a whole `VSR_REPLICATED` group.
+   The second holds `cold-start` and adds those outages.
