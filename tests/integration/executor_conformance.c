@@ -2,8 +2,10 @@
  * factories, run byte-identical over the deterministic simulation
  * (vsr-sim.h: node 0 is the executor under test, node 1 the peer) and over
  * the real io_uring executor (loopback sockets, a temporary directory). It
- * checks section 8 "Executor contract" of docs/io-implementation.md, as
- * amended by decisions 45, 58 and 59 of docs/io-design.md, row by row.
+ * checks "The executor contract" of docs/design/io/uring.md, as
+ * amended by decisions/executor-contract-conformance,
+ * decisions/executor-close-and-unregister and decisions/sim-errors-and-advance,
+ * row by row.
  *
  * The factories differ only in how to wait (advance the world, or block on
  * the ring with a deadline), who the peer is (node 1's executor, or plain
@@ -16,7 +18,10 @@
  *
  * Two more factories run the same bodies through the fault-injecting
  * wrapper (tests/lib/faulty_executor.c) at rate zero over each executor:
- * with every rate zero the wrapper must be transparent.
+ * with every rate zero the wrapper must be transparent. On those two alone
+ * one more scenario, faulty_rates, turns every fault on at nonzero rates
+ * over files, a stream and a shared buffer ring, and checks that each kind
+ * was injected and every byte still arrived.
  *
  * Every scenario runs in a forked child with a fresh fixture, so an abort
  * (a CHECK, a sanitizer report, the simulation's ownership checks) fails
@@ -605,7 +610,8 @@ static int sim_direct_alignment(struct fixture *f, int32_t fd)
     return 1;
 }
 
-/* The simulation does not check addresses (decision 65). */
+/* The simulation does not check addresses
+ * (decisions/executor-conformance-cases). */
 static uint32_t sim_direct_memory_alignment(struct fixture *f, int32_t fd)
 {
     (void)f;
@@ -1509,8 +1515,9 @@ static void scenario_wake(struct fixture *f)
     CHECK(f->ex.ops->reap(f->ex.ctx, f->stash, STASH) == 0);
 }
 
-/* Registration order: update_* before registration is -EINVAL (decision
- * 58); each table registers once; bad slots and indexes are refused. */
+/* Registration order: update_* before registration is -EINVAL
+ * (decisions/executor-close-and-unregister); each table registers once; bad
+ * slots and indexes are refused. */
 static void scenario_registration(struct fixture *f)
 {
     struct vsr_io_region region;
@@ -1664,7 +1671,7 @@ static void scenario_odirect_alignment(struct fixture *f)
 
 /* O_DIRECT: offset and length need block alignment, the address only the
  * device's DMA alignment, so an address off the block is served
- * (decision 65). */
+ * (decisions/executor-conformance-cases). */
 static void scenario_odirect_address(struct fixture *f)
 {
     struct vsr_io_vec vecs[1];
@@ -1870,7 +1877,8 @@ static void scenario_fixed_buffers(struct fixture *f)
 
     /* Replacing a region a pending record uses is a caller error: the sim
      * reports -EBUSY, the ring cannot tell and returns 0 while the kernel
-     * keeps the old registration alive (decision 65). */
+     * keeps the old registration alive
+     * (decisions/executor-conformance-cases). */
     open_link(f, &l);
     r = recv_record(l.server, false, page, 64, UD(15));
     r.flags = VSR_IO_SQE_FIXED_BUFFER;
@@ -1962,10 +1970,11 @@ static void scenario_fixed_files(struct fixture *f)
     CHECK(run(f, r) == -EBADF);
 }
 
-/* FILES_UPDATE (decision 133): a record installs descriptors into slots,
- * each slot taking its own reference while the descriptor stays open and
- * the caller's; -1 empties a slot; the count updated before a bad
- * descriptor; -EBADF, -EINVAL (beyond the table, a fixed file), -EFAULT. */
+/* FILES_UPDATE (decisions/pure-engine-primitives): a record installs
+ * descriptors into slots, each slot taking its own reference while the
+ * descriptor stays open and the caller's; -1 empties a slot; the count updated
+ * before a bad descriptor; -EBADF, -EINVAL (beyond the table, a fixed file),
+ * -EFAULT. */
 static void scenario_files_update(struct fixture *f)
 {
     struct vsr_io_sqe r;
@@ -2093,7 +2102,7 @@ static void scenario_socket_setup(struct fixture *f)
     server = cqe.result;
     /* GETSOCKOPT serves SOL_SOCKET only; other levels complete
      * -EOPNOTSUPP on both executors, while SETSOCKOPT serves every level
-     * (decision 65). */
+     * (decisions/executor-conformance-cases). */
     for (uint32_t option = 0; option < 2; ++option) {
         uint32_t level = option == 0 ? SOL_SOCKET : (uint32_t)IPPROTO_TCP;
         uint32_t name = option == 0 ? SO_KEEPALIVE : (uint32_t)TCP_NODELAY;
@@ -2355,7 +2364,7 @@ static void scenario_accept_enfile_queued(struct fixture *f)
     accept_until_enfile(f, listener, &dial, peers);
     /* The connection that found no slot was accepted and closed, so its
      * peer sees the end of the stream or a reset, and nothing stays queued
-     * for the next accept (decision 65). */
+     * for the next accept (decisions/executor-conformance-cases). */
     n = f->factory->peer_recv(f, peers[2], buffer, sizeof(buffer));
     CHECK(n == 0 || n == -ECONNRESET);
     CHECK(close_fd(f, 0, true) == 0);
@@ -2496,10 +2505,10 @@ static struct vsr_io_sqe select_record(int32_t fd, uint16_t group,
     return r;
 }
 
-/* PROVIDE (decision 133): the executor provides the buffers itself before
- * any other record of the batch reaches the kernel, so a receive armed in
- * the same batch takes them; it completes only when it fails (-ENOENT, a
- * full ring's -ENOSPC, -EINVAL for a flag or a LINK before it). */
+/* PROVIDE (decisions/pure-engine-primitives): the executor provides the buffers
+ * itself before any other record of the batch reaches the kernel, so a receive
+ * armed in the same batch takes them; it completes only when it fails (-ENOENT,
+ * a full ring's -ENOSPC, -EINVAL for a flag or a LINK before it). */
 static void scenario_provide(struct fixture *f)
 {
     struct link l;
@@ -2748,8 +2757,8 @@ static void scenario_recv_multishot_terminations(struct fixture *f)
     free(pool);
 }
 
-/* Decision 58: a ring may be unregistered with receives pending; those
- * terminate with -ENOBUFS at their next delivery. */
+/* decisions/executor-close-and-unregister: a ring may be unregistered with
+ * receives pending; those terminate with -ENOBUFS at their next delivery. */
 static void scenario_buffer_ring_unregister_pending(struct fixture *f)
 {
     struct link l;
@@ -2944,7 +2953,7 @@ static void scenario_send_zero_copy(struct fixture *f)
                 buffer, 0);
     CHECK(z.result == -EPIPE || z.result == -ECONNRESET);
     close_link(f, &other);
-    /* Vectored from the registered region (decision 53). */
+    /* Vectored from the registered region (decisions/io-uring-baseline). */
     /* NOLINTNEXTLINE(bugprone-not-null-terminated-result): raw bytes */
     memcpy(zc, "fixed-zero-copy", 15);
     r = send_record(l.server, false, vecs, 2, UD(3));
@@ -3139,8 +3148,8 @@ static void scenario_cancel_already(struct fixture *f)
     CHECK(close_fd(f, fd, false) == 0);
 }
 
-/* Decision 58: CLOSE never completes the records pending on the
- * descriptor; they keep the object alive until they complete. */
+/* decisions/executor-close-and-unregister: CLOSE never completes the records
+ * pending on the descriptor; they keep the object alive until they complete. */
 static void scenario_close_pending(struct fixture *f)
 {
     struct link l;
@@ -3183,7 +3192,7 @@ static void scenario_close_pending(struct fixture *f)
 }
 
 /* AF_UNIX: a listener and a client of the executor in one namespace; a
- * zero-copy send there is refused (decision 138). */
+ * zero-copy send there is refused (decisions/send-flag-rule). */
 static void scenario_unix_socket(struct fixture *f)
 {
     struct sockaddr_un un;

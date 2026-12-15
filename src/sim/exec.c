@@ -965,7 +965,7 @@ static void start(struct vsr_sim_node *node, uint32_t index)
         ((sqe->flags & VSR_IO_SQE_LINK) != 0 && op->multishot)) {
         /* A record rejected at validation completes exactly once, MORE
          * clear and without a NOTIF, as the kernel rejects it before it
-         * allocates the notification (decision 62). */
+         * allocates the notification (decisions/zero-copy-completion-count). */
         op->zero_copy = 0;
         vsr_sim_exec_complete(node, index, -EINVAL, 0, 0);
         return;
@@ -1089,7 +1089,7 @@ static int submit_and_wait(void *ctx, const struct vsr_io_sqe *sqes,
     }
     /* user_data UINT64_MAX is reserved (the ring's wake poll carries it):
      * a batch holding it is refused whole, before anything runs
-     * (decision 65). */
+     * (decisions/executor-conformance-cases). */
     for (uint32_t i = 0; i < count; ++i) {
         if (sqes[i].user_data == UINT64_MAX) {
             return -EINVAL;
@@ -1258,7 +1258,8 @@ static int update_file(void *ctx, uint32_t slot, int fd)
     uint32_t object;
     int error;
 
-    /* No table yet, or a slot past it: -EINVAL (decision 58). */
+    /* No table yet, or a slot past it: -EINVAL
+     * (decisions/executor-close-and-unregister). */
     if (slot >= node->slots_count) {
         return -EINVAL;
     }
@@ -1309,7 +1310,8 @@ static int update_buffer(void *ctx, uint32_t index,
 {
     struct vsr_sim_node *node = handle_node(ctx);
 
-    /* No table yet, or an index past it: -EINVAL (decision 58). */
+    /* No table yet, or an index past it: -EINVAL
+     * (decisions/executor-close-and-unregister). */
     if (index >= node->regions_count) {
         return -EINVAL;
     }
@@ -1362,9 +1364,10 @@ static int buffer_ring(void *ctx, uint16_t group, uint32_t entries,
             return -ENOENT;
         }
         /* Receives pending on the group stay parked and terminate with
-         * -ENOBUFS at their next delivery (decision 58). The buffers go
-         * back to the caller now, so this is the last chance to see that
-         * nobody touched them. */
+         * -ENOBUFS at their next delivery
+         * (decisions/executor-close-and-unregister). The buffers go back to the
+         * caller now, so this is the last chance to see that nobody touched
+         * them. */
         verify_ring(node, ring);
         free_ring(ring);
         return 0;

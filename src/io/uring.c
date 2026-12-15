@@ -114,7 +114,8 @@ enum {
                    VSR_IO_SQE_SKIP_SUCCESS | VSR_IO_SQE_DIRECT
 };
 
-/* Every feature the executor relies on (design section 2); init refuses a
+/* Every feature the executor relies on (docs/design/io/uring.md, "Platform
+ * baseline"); init refuses a
  * kernel lacking one with -ENOSYS. SINGLE_MMAP: one mapping holds both
  * rings; NODROP: the CQ overflows into a list instead of dropping; EXT_ARG
  * and MIN_TIMEOUT: the wait argument with a timeout and a minimum wait;
@@ -572,7 +573,8 @@ static int translate_recv(const struct vsr_io_uring *uring,
     sqe->msg_flags = msg_flags;
     if (select) {
         /* POLL_FIRST: the buffer is selected at a delivery, so an empty
-         * ring is -ENOBUFS then and never at arming (decision 65). */
+         * ring is -ENOBUFS then and never at arming
+         * (decisions/executor-conformance-cases). */
         *sqe_flags |= IOSQE_BUFFER_SELECT;
         sqe->buf_group = record->buffer_group;
         sqe->ioprio |= IORING_RECVSEND_POLL_FIRST;
@@ -607,7 +609,8 @@ static int translate_send(struct vsr_io_uring *uring,
          * NOTIF completion the contract promises after a failed send. */
         if (fixed && vectored) {
             /* SENDMSG_ZC over a registered region: the msghdr names the
-             * vectors and lives in the per-slot table (decision 53). */
+             * vectors and lives in the per-slot table
+             * (decisions/io-uring-baseline). */
             struct msghdr *msg = msghdr_for(uring, sqe);
 
             if (msg == NULL) {
@@ -758,7 +761,8 @@ static int translate_sockopt(const struct vsr_io_sqe *record,
     }
     /* The kernel's socket command serves GETSOCKOPT at SOL_SOCKET only;
      * the contract makes every other level -EOPNOTSUPP on both executors
-     * (decision 65), so it is refused here rather than by the kernel. */
+     * (decisions/executor-conformance-cases), so it is refused here rather than
+     * by the kernel. */
     if (record->opcode == VSR_IO_SQE_GETSOCKOPT &&
         (record->op_flags >> 16) != SOL_SOCKET) {
         return -EOPNOTSUPP;
@@ -964,7 +968,8 @@ int vsr_io_uring_translate(struct vsr_io_uring *uring,
     case VSR_IO_SQE_FILES_UPDATE:
         /* The kernel refuses a fixed file and reads the descriptors when
          * it runs the record; the table's size is checked here, so a slot
-         * beyond it is -EINVAL whatever the kernel would answer. */
+         * beyond it is -EINVAL whatever the kernel would answer, except
+         * when offset + length wraps (open/uring-files-update-offset-wrap). */
         if ((flags & VSR_IO_SQE_FIXED_FILE) != 0) {
             rc = -EINVAL;
         } else if (record->addr == NULL) {
@@ -2005,8 +2010,8 @@ static int classify_refusal(void)
                                                                       : -ENOSYS;
 }
 
-/* The one-time check of decision 53: every opcode the translation table
- * emits must be supported, else the kernel is too old. */
+/* The one-time check of decisions/io-uring-baseline: every opcode the
+ * translation table emits must be supported, else the kernel is too old. */
 static int probe_opcodes(const struct vsr_io_uring_ring *ring)
 {
     _Alignas(struct io_uring_probe) unsigned char

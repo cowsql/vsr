@@ -18,8 +18,8 @@
  * that logic and nothing else. It performs no I/O, reads no clock, draws no
  * randomness, and allocates nothing: the caller supplies an arena, passes
  * time as a parameter, chooses incarnation IDs, moves bytes over whatever
- * protocol it owns, and feeds back the struct vsr_reply it received. The
- * same code drives a production client and a simulated one.
+ * protocol it owns, and feeds back the struct vsr_reply it received. With
+ * no I/O of its own, a test can drive it alone.
  *
  * Submission is always local to a node: the caller's server decodes its own
  * protocol and submits a struct vsr_request to its local replica. The
@@ -53,11 +53,12 @@ struct vsr_client;
 /*
  * Positive fixed capacities. members bounds the copied membership; a reply
  * carrying a larger membership is still interpreted but its membership is
- * not adopted, and vsr_client_reply reports ELIMIT after filling the
- * outcome. seed, when non-NULL, is copied as the initial topology hint with
- * an unknown primary. Backoff after BUSY is deterministic: backoff_ns
- * doubled per consecutive BUSY on that lane, capped at backoff_max_ns; add
- * jitter outside if you want it. request_timeout_ns bounds one attempt.
+ * not copied (its epoch, view and primary still are), and vsr_client_reply
+ * reports ELIMIT after filling the outcome. seed, when non-NULL, is copied
+ * as the initial topology hint with an unknown primary. Backoff after BUSY
+ * is deterministic: backoff_ns doubled per consecutive BUSY on that lane,
+ * capped at backoff_max_ns; add jitter outside if you want it.
+ * request_timeout_ns bounds one attempt.
  */
 struct vsr_client_options {
     const struct vsr_membership *seed;
@@ -157,7 +158,9 @@ int vsr_client_begin(struct vsr_client *client, uint32_t lane, uint32_t type,
                      struct vsr_client_attempt *attempt);
 
 enum vsr_client_action {
-    VSR_CLIENT_IGNORE, /* Stale or duplicate reply; nothing changed. */
+    VSR_CLIENT_IGNORE, /* Stale or duplicate reply; nothing changed, except
+                          that vsr_client_queried returns a QUERYING lane to
+                          DETACHED. */
     VSR_CLIENT_DONE,   /* The reply passed in is the final answer; for a
                           COMMAND its result is in reply.result. */
     VSR_CLIENT_RETRY,  /* Send attempt.request to attempt.replica now. */
@@ -191,20 +194,23 @@ struct vsr_client_outcome {
  * epoch. BUSY yields WAIT with the lane's backoff. INVALID, LIMIT and
  * STALE_REQUEST are FAILED; after STALE_REQUEST the lane's counter is behind
  * a number the cluster already saw, so the caller should close the lane and
- * open a fresh incarnation. A reply whose request number is not the pending
- * one, or for an IDLE lane, is IGNORE. CLIENT_STATE and CLIENT_UNKNOWN
- * belong to vsr_client_queried; TIMEOUT belongs to reads and is IGNORE here.
+ * open a fresh incarnation. A reply for another incarnation or number than
+ * the pending one, or for a lane that is neither PENDING nor WAITING, is
+ * IGNORE. CLIENT_STATE and CLIENT_UNKNOWN belong to vsr_client_queried;
+ * TIMEOUT belongs to reads and is IGNORE here.
  * A NOT_PRIMARY is weighed against what the client knows: one from an older
  * view than the client's does not move the primary. It yields WAIT for
  * backoff_ns when afterwards no primary is known, and IGNORE, left to the
  * attempt's timeout, when that primary is the attempt's own target in its
- * epoch. A NEW_EPOCH older than the attempt's routing epoch (a lagging
- * replica) yields WAIT for backoff_ns and forgets that replica as primary;
- * one carrying that very epoch cannot answer this attempt, so it is a late
- * or duplicated answer to an earlier one and is IGNORE. Only a PENDING lane
- * follows redirects and BUSY; a WAITING lane still accepts the final
- * statuses. Returns OK, ELIMIT when a membership could not be adopted
- * (outcome still valid), or EINVAL.
+ * epoch. A NEW_EPOCH that leaves the routing epoch at the attempt's (a
+ * lagging replica, or a reply with no membership) yields WAIT for backoff_ns
+ * and forgets that replica as primary; once the routing epoch has moved past
+ * the attempt's, by this reply, another lane's or a hint, it yields RETRY
+ * with it. One carrying the attempt's own epoch cannot answer this attempt,
+ * so it is a late or duplicated answer to an earlier one and is IGNORE.
+ * Only a PENDING lane follows redirects and BUSY; a WAITING lane still
+ * accepts the final statuses. Returns OK, ELIMIT when a membership could not
+ * be copied (outcome still valid), or EINVAL.
  */
 int vsr_client_reply(struct vsr_client *client, uint32_t lane,
                      const struct vsr_reply *reply, uint64_t now_ns,
@@ -217,7 +223,8 @@ int vsr_client_reply(struct vsr_client *client, uint32_t lane,
  * primary if known, else at the next known member in ID order, so a dead
  * primary is eventually bypassed by a NOT_PRIMARY from a live backup; an
  * attempt that expires at the advertised primary makes the primary unknown
- * until a reply names one again. EINVAL for NULL arguments.
+ * until a reply names one again. EINVAL for NULL arguments or a now_ns of
+ * VSR_NO_DEADLINE.
  */
 int vsr_client_time(struct vsr_client *client, uint64_t now_ns,
                     struct vsr_client_outcome *outcome);
@@ -268,9 +275,13 @@ void vsr_client_get_status(const struct vsr_client *client,
 /*
  * Out-of-band topology hint, for example from discovery or another client.
  * membership is copied when non-NULL and its epoch is not older than the
- * current one; primary VSR_NO_REPLICA leaves the primary unknown. A hint
- * never overrides knowledge learned from a newer reply. Returns OK, ELIMIT
- * when the membership exceeds capacity, or EINVAL.
+ * current one; an older one is ignored with its primary. A newer epoch starts
+ * afresh with the hint's primary, VSR_NO_REPLICA leaving it unknown.
+ * Otherwise primary, unless VSR_NO_REPLICA, is set only while no reply has
+ * reported one in the current epoch, and VSR_NO_REPLICA keeps the primary
+ * held. A primary must be a full member of membership, or of the held one
+ * when membership is NULL. Returns OK, ELIMIT when the membership exceeds
+ * capacity, or EINVAL.
  */
 int vsr_client_learn(struct vsr_client *client,
                      const struct vsr_membership *membership, uint64_t primary);
@@ -291,7 +302,8 @@ int vsr_client_read(struct vsr_client *client, uint32_t consistency,
                     uint64_t deadline_ns, struct vsr_read_barrier *barrier,
                     uint64_t *replica);
 void vsr_client_observe(struct vsr_client *client, uint64_t applied);
-/* Greatest of completed writes' op and observed applied positions. */
+/* Greatest of completed requests' op, observed applied positions and an
+ * imported image's min_op. */
 uint64_t vsr_client_min_op(const struct vsr_client *client);
 
 /* -------------------------------------------------------------------------
@@ -309,7 +321,10 @@ uint64_t vsr_client_min_op(const struct vsr_client *client);
  * ---------------------------------------------------------------------- */
 
 size_t vsr_client_export_size(const struct vsr_client *client);
-/* Returns OK, or ELIMIT with *written = the required size. */
+/* Returns OK; ELIMIT with *written = the required size when size is short,
+ * so bytes NULL and size 0 asks for the size; EINVAL with *written = 0 for a
+ * NULL buffer or one that overlaps the client's arena, and EINVAL for a NULL
+ * client or written. */
 int vsr_client_export(const struct vsr_client *client, void *bytes, size_t size,
                       size_t *written);
 /* Only into a client with no open lane, initialized with enough lanes for

@@ -25,13 +25,13 @@
 /*
  * The link planner over an in-memory world: two engines (nodes 1 and 2),
  * each with a fake executor, connected through modelled sockets. The test
- * plays the part of engine part 2 (complete, deadlines, poll, prepare) and
+ * plays the part of the engine's loop (complete, deadlines, poll, prepare) and
  * of the kernel (records are executed against the model, completions are
  * queued back), so every byte the planners exchange passes through the
  * model and can be sliced, delayed, corrupted or cut at will. Test-owned
  * raw peers connect to an engine's listener to speak arbitrary bytes.
  *
- * Harness API (reused by the later phases):
+ * Harness API (tests/unit/stream.c copies it):
  *   world_reset(seed), engine_open(index, node, handshake), engine_close
  *   engine_step(e)            complete + deadlines + poll + prepare + run
  *   world_settle()            step every engine until nothing moves
@@ -682,7 +682,8 @@ static void execute(struct engine *e, const struct vsr_io_sqe *sqe,
         }
         if (zero_copy && world.reject_send > 0) {
             /* Refused at translation: once, without MORE, no NOTIF
-             * (decision 62); nothing reached the socket. */
+             * (decisions/zero-copy-completion-count); nothing reached the
+             * socket. */
             world.reject_send--;
             if (result > 0) {
                 inbox_consume_tail(sock->peer, (uint32_t)result);
@@ -727,8 +728,9 @@ static void execute(struct engine *e, const struct vsr_io_sqe *sqe,
         }
         break;
     case VSR_IO_SQE_FILES_UPDATE: {
-        /* The takeover (decision 135): the slot takes the socket, the raw
-         * descriptor stays until the CLOSE chained behind this record. */
+        /* The takeover (decisions/link-descriptor-takeover): the slot takes the
+         * socket, the raw descriptor stays until the CLOSE chained behind this
+         * record. */
         int32_t fd;
 
         e->updates++;
@@ -1043,7 +1045,7 @@ static uint32_t forwarded_count(const struct engine *e, uint32_t kind)
     return count;
 }
 
-/* One loop iteration, as engine part 2 will run it for the link module. */
+/* One loop iteration, as the engine's loop runs it for the link module. */
 static void engine_step(struct engine *e)
 {
     struct vsr_io *io = e->io;
@@ -1390,7 +1392,8 @@ static void test_tables(void)
     }
     CHECK(vsr_io_links_authorize(a->io, cluster, 9, 7) == VSR_ELIMIT);
     CHECK(vsr_io_links_lookup(&a->io->links, cluster, 8) == 7);
-    /* Clearing a node removes its authorizations (decision 73). */
+    /* Clearing a node removes its authorizations
+     * (decisions/authorization-and-dial). */
     CHECK(vsr_io_links_node_clear(a->io, 7) == VSR_OK);
     CHECK(vsr_io_links_lookup(&a->io->links, cluster, 8) == VSR_IO_NO_NODE);
     CHECK(vsr_io_links_lookup(&a->io->links, other, 1) == 6);
@@ -1647,8 +1650,8 @@ static void check_linked(struct engine *a, struct engine *b)
     CHECK(in->notified_offset == in->sent_offset);
 }
 
-/* Phase 3 helpers the earlier tests borrow: a replica shell, and a SEND
- * of a fresh sample message (op id = its number). */
+/* Helpers defined further down that earlier tests borrow: a replica
+ * shell, and a SEND of a fresh sample message (op id = its number). */
 static struct vsr_io_replica *open_replica(struct engine *e, uint32_t index,
                                            struct vsr_id id);
 static int send_fresh(struct engine *e, uint32_t index, uint64_t number,
@@ -2021,8 +2024,8 @@ static void test_refusals(void)
         check_quiet(a);
         CHECK(a->io->links.nodes[0].last_error == before);
     }
-    /* A good HELLO after all that: linked, the HELLO answered, a stream
-     * frame then (phase 3) is dropped, and EOF from the peer closes. */
+    /* A good HELLO after all that: linked, the HELLO answered, nothing
+     * rejected, and EOF from the peer closes. */
     peer = peer_connect(a);
     world_settle();
     n = put_preamble(bytes);
@@ -2247,8 +2250,8 @@ static void test_adopt_and_close(void)
     CHECK(vsr_io_links_authorize(a->io, cluster, 2, 2) == VSR_OK);
     world_settle();
     CHECK(forwarded_take(a, VSR_IO_OP_LINK_WANTED) != NULL);
-    /* flags 0: established once the takeover record completed (decision
-     * 135), installed, receive armed. */
+    /* flags 0: established once the takeover record completed
+     * (decisions/link-descriptor-takeover), installed, receive armed. */
     peer = sock_alloc(TEST_OWNER);
     engine_side = sock_alloc(0);
     world.socks[peer].raw_fd = fd_alloc();
@@ -2358,7 +2361,8 @@ static void test_adopt_and_close(void)
           VSR_OK);
     world_settle();
     /* The CLOSE chained to the failed FILES_UPDATE is cancelled; the
-     * teardown's closes the raw descriptor (decision 135). */
+     * teardown's closes the raw descriptor
+     * (decisions/link-descriptor-takeover). */
     CHECK(log_count(a, VSR_IO_SQE_CLOSE) == 2);
     CHECK(peer_eof(peer));
     check_quiet(a);
@@ -2404,8 +2408,9 @@ static void test_adopt_and_close(void)
     engine_forget(a);
 }
 
-/* Listener failures are fatal (decision 45); a terminated accept is
- * re-armed; -ENOBUFS pauses a receive until the pool provides again. */
+/* Listener failures are fatal (decisions/executor-contract-conformance); a
+ * terminated accept is re-armed; -ENOBUFS pauses a receive until the pool
+ * provides again. */
 static void test_listener_and_pressure(void)
 {
     struct engine *a;
@@ -3567,7 +3572,7 @@ static bool take_completion(struct vsr_io_replica *replica, uint64_t *op,
 }
 
 /* The completion of op waits in the replica's deferred ring, due retry_ns
- * after the engine's time (decision 136). */
+ * after the engine's time (decisions/send-queue-rules). */
 static void expect_deferred(struct vsr_io_replica *replica, uint64_t op,
                             int32_t status)
 {
@@ -3657,8 +3662,9 @@ static void drain_messages(struct vsr_io_replica *replica, uint64_t from,
     CHECK(replica->messages_count == 0);
 }
 
-/* One message of each shape, classified by the flag rule (decision 38)
- * and delivered byte-identical; the SEND op completes OK at the NOTIF. */
+/* One message of each shape, classified by the flag rule
+ * (decisions/send-flag-rule) and delivered byte-identical; the SEND op
+ * completes OK at the NOTIF. */
 static void test_send_flags(void)
 {
     struct pair p;
@@ -3985,7 +3991,8 @@ static void test_send_pressure(void)
     /* A queue of eight: four on the wire, four waiting for an entry; the
      * ninth makes the oldest waiting one yield, its RETRY deferred like a
      * refused SEND's (the core sends again at once on a failed SEND: fed
-     * in the same poll, an eviction evicted again, decision 136). */
+     * in the same poll, an eviction evicted again,
+     * decisions/send-queue-rules). */
     pair_open(&p, 34, 8, PAGE);
     world.hold_notifs = true;
     for (uint64_t i = 1; i <= 8; ++i) {
@@ -4686,7 +4693,8 @@ static void walker_send(struct walker *w, uint32_t size)
 
 /* Every completion of the sender's replica: once per op, OK or RETRY. */
 /* A completion taken off the replica's deferred ring, as the engine's poll
- * feeds it once due (a SEND evicted from a full queue, decision 136). */
+ * feeds it once due (a SEND evicted from a full queue,
+ * decisions/send-queue-rules). */
 static bool take_deferred(struct vsr_io_replica *replica, uint64_t *op,
                           int32_t *status)
 {
@@ -4955,7 +4963,7 @@ static void test_send_random(uint64_t seed)
 
 /* An inbound peer claiming the engine's own node identity is refused in
  * both modes, and adopt refuses the own node too: a link to the own node
- * can never be legitimate (decision 73). */
+ * can never be legitimate (decisions/authorization-and-dial). */
 static void test_review_own_node(void)
 {
     struct engine *a;

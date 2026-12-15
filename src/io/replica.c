@@ -14,8 +14,8 @@
 #include <string.h>
 
 /*
- * Replica life cycle (docs/io-implementation.md 7.7): the layout of a
- * replica's two regions, attach, detach and the status accessors.
+ * Replica life cycle (docs/design/io/engine.md, "Replica life cycle"): the
+ * layout of a replica's two regions, attach, detach and the status accessors.
  *
  * Metadata region, in offset order, every offset with checked arithmetic:
  *   1. the core arena (vsr_layout), first so that its alignment is the
@@ -32,9 +32,10 @@
  *      max(message region, load region, snapshot checkpoint copy) bytes
  *  10. the store's bookkeeping (vsr_io_store_size)
  *  11. the snapshot module's (vsr_io_snapshots_size)
- * regions = core input_leases + engine events (decision 42). The tail
- * region is the store's ring and superblocks, registered as the executor
- * buffer region buffer_region_base + 1 + replica index.
+ * regions = core input_leases + engine events
+ * (decisions/message-and-load-leases). The tail region is the store's ring and
+ * superblocks, registered as the executor buffer region
+ * buffer_region_base + 1 + replica index.
  */
 
 #define NONE VSR_IO_INDEX_NONE
@@ -149,11 +150,12 @@ static int replica_plan(const struct vsr_io *io,
     if (rc != VSR_OK) {
         return rc;
     }
-    /* The slot table reserves this many writes per replica (decision 67). */
+    /* The slot table reserves this many writes per replica
+     * (decisions/engine-kernel-limits). */
     if (options->store.inflight_writes > VSR_IO_ENGINE_INFLIGHT_WRITES_MAX) {
         return VSR_ELIMIT;
     }
-    /* A frame of this replica fits one slab (decision 24). */
+    /* A frame of this replica fits one slab (decisions/frame-fits-one-slab). */
     if (vsr_io_codec_frame_limit(limits, &frame) != VSR_OK ||
         frame > io->options.limits.slab_bytes) {
         return VSR_ELIMIT;
@@ -487,8 +489,8 @@ static bool forwarded_names(const struct vsr_io *io,
 }
 
 /* Write-behind bytes packed but not written yet: the next prepare issues
- * them, so detach waits unless the store no longer writes (fenced,
- * memory-only). */
+ * them, so detach waits unless the store no longer writes (not READY, or
+ * an error latched). */
 static bool store_unwritten(const struct vsr_io_store *store)
 {
     struct vsr_io_store_status status;
@@ -500,8 +502,8 @@ static bool store_unwritten(const struct vsr_io_store *store)
     return status.unwritten_bytes > 0;
 }
 
-/* A queued event's engine lease (a MESSAGE not taken by the stopped core)
- * goes back with its slab reference. */
+/* A queued event's engine lease (a MESSAGE not taken by the stopped core,
+ * or a queued completion's) goes back with its slab reference. */
 static void release_queued(struct vsr_io_replica *replica,
                            struct vsr_io_queued_event *ring, uint32_t *head,
                            uint32_t *count, uint32_t capacity)
@@ -533,8 +535,8 @@ int vsr_io_detach(struct vsr_io_replica *replica)
         replica->deferred_count > 0) {
         return VSR_EBUSY;
     }
-    /* vsr_io_store_close drops the store's queued core ops without a
-     * completion (store review). None is left: the core is STOPPED only
+    /* vsr_io_store_close completes none of the store's queued core ops.
+     * None is left: the core is STOPPED only
      * with every op completed (core.c maybe_stopped), and the engine fed
      * every completion the store queued before the STATUS that reported
      * it. */
@@ -552,8 +554,9 @@ int vsr_io_detach(struct vsr_io_replica *replica)
         return rc;
     }
     if (file_slot != NONE) {
-        /* The log's slot (store-phase-1: read before the close clears it),
-         * emptied by the engine's next prepare (decision 135). */
+        /* The log's slot (read before the close resets it), emptied by
+         * the engine's next prepare
+         * (decisions/link-descriptor-takeover). */
         vsr_io_engine_slot_clear(io, file_slot);
     }
     release_queued(replica, replica->messages, &replica->messages_head,

@@ -10,7 +10,7 @@
 /*
  * Payload pool: fixed-size slabs of the registered payload region, their
  * reference counts and the provided-buffer ring bookkeeping
- * (docs/io-implementation.md, "Pool"). A pure planner: it decides which
+ * (docs/design/io/engine.md, "Pool"). A pure planner: it decides which
  * slabs to hand to the kernel and records what completions report; the
  * engine turns its decisions into executor calls.
  *
@@ -26,7 +26,7 @@
  * frames already delivered from it; it becomes FREE only when the kernel
  * has left it AND refs are zero.
  *
- * Shares (decisions 54 and 127): the pool is split between the ring, the
+ * Shares (decisions/pool-shares): the pool is split between the ring, the
  * caller (caller_slabs) and the engine's RESERVE, the slabs its own users
  * acquire (link send slabs, reassembly, stream chunk reads, cold loads,
  * recovery reads, snapshot staging). The pool counts the slabs internal

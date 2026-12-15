@@ -5,6 +5,17 @@
 
 #include <string.h>
 
+/*
+ * The in-memory storage oracle and graph cloning of tests/lib/memory, the
+ * reference every in-memory host test trusts: complete copies of borrowed
+ * graphs, segmented blobs, the readable and durable frontiers with
+ * out-of-order submission and crash, atomic revisions and their indexes,
+ * restore of a checkpoint with its suffix, a witness's restore of a
+ * remote anchor, and the transactions it refuses as CORRUPT (a view or
+ * membership regression, a client result that changes) without making
+ * them readable.
+ */
+
 static const struct vsr_member members[] = {{1, VSR_MEMBER_FULL, 0}};
 static const struct vsr_membership membership = {0, members, 1, 0};
 static const struct vsr_epoch epoch = {&membership, NULL, 0, VSR_EPOCH_STEADY,
