@@ -1,46 +1,60 @@
 # Production readiness
 
-The goals are in `goals.md`. This page holds what they share.
+The goals are in `goals.md`, and `late-votes.md` holds the test for the most
+serious bug. This page holds what the goals share. Facts are from main at 96b85d2;
+the core is the same as at 3085ea5, where the measurements were made.
 
 ## What this is for
 
-vsr implements the whole protocol, but a three-node group can stop answering
-for good with one node down, with large commands or with full disks, and a node
-can refuse to start after a crash. The I/O stack has never been tested under
-random faults. After this milestone two rules hold, and a random test checks
-them:
+vsr implements the whole protocol, but:
+- a write that a client was told is committed can be lost;
+- a three-node group can stop answering for good with one node down, or with full
+  disks;
+- a node can refuse to start after a crash;
+- the I/O stack has never been tested under random faults.
 
-1. **Every crashed node can start again**, in both durability modes, whatever
-   the crash left on disk.
+After this milestone two rules hold, and a random test checks them:
+
+1. **Every crashed node can start again**, in both durability modes, whatever the
+   crash left on disk.
 2. **Running out of a resource is normal.** On a shortage of memory, disk or
    network, a node stays up, does what it can, and carries on by itself once the
    shortage ends.
 
 ## Order
 
-`backup-down`, `receive-stall`, `restart` and `busy-loops` can be built side by
-side. `storage-trouble` waits for `backup-down` and `restart`, and
-`engine-shortage` for `receive-stall`: they change the same code. `random-io`
-waits for all six, since it would fail on those bugs. `random-io-clients`
-extends it.
+| Step | Goals, side by side |
+| --- | --- |
+| 1 | `split-docs` |
+| 2 | `late-votes`, `backup-down`, `busy-loops`, `known-bugs`, `crash-safe-files` |
+| 3 | `restart` |
+| 4 | `store-retry` |
+| 5 | `storage-step-down`, `engine-shortage` |
+| 6 | `cold-start` |
+| 7 | `random-io`, then `random-io-clients`, then `random-io-members` |
 
 ## What changes in the contract
 
-- Damage found at start no longer fails the replica.
+- Damage found at start no longer fails the replica. A wrong option still refuses
+  the start, with an error of its own.
 - The store option `on_write_error` goes away.
-- The status reports a replica that is waiting for a resource.
-
-The wire format, the log format and the pool's minimum size stay.
+- The status reports a replica that waits for a resource, and a group that restarted.
+- The application's image is synced in `VSR_REPLICATED` too, without delaying commits.
+- The executor reports how many records it took.
+- View-change messages say which run of the sender they come from, and every message
+  carries the restart number. The wire and log format versions rise. The project
+  writes no compatibility code, so a group is upgraded all at once, and a log of the
+  old format refuses to start and is left in place.
 
 ## The two durability modes
 
-`VSR_DURABLE` flushes before a commit counts. `VSR_REPLICATED` never waits for
-a flush, and relies on at most `f` members being down or recovering at once.
-Beyond that a `VSR_REPLICATED` group does not come back, even with every disk
-intact: a recovering member needs `n - f` answers from others that are NORMAL.
-In a simulated group of three, restarting two or three members at once left it
-stuck after 60 s; under `VSR_DURABLE` it came back each time. Today this is the
-protocol's rule (`docs/protocol.md`), not a bug.
+`VSR_DURABLE` flushes before a commit counts. `VSR_REPLICATED` never waits for a
+flush, and is meant to lose nothing as long as at most `f` members are down or
+recovering at once; `late-votes` makes that true. Beyond that a `VSR_REPLICATED`
+group doesn't come back today, even with every disk intact: in a simulated group of
+three, restarting two or three members at once left it stuck after 60 s, while
+`VSR_DURABLE` came back each time. `cold-start` brings it back, perhaps without the
+last operations before the outage.
 
 ## Not included
 
@@ -49,9 +63,18 @@ records, SQLite tuning, and the remaining open records.
 
 ## Open questions
 
-1. Should a `VSR_REPLICATED` group come back after more than `f` members went
-   down at once? Recommended: yes, as its own goal. Once every member is back
-   and none is NORMAL, they compare what their disks kept and continue from the
-   most complete history. Operations committed shortly before the outage may be
-   lost, and the status must say so. If a member never returns, an operator has
-   to say so before the others go on without it.
+1. **The receive stall.** Main fixed it on 2026-12-15 with one pool slab per lease
+   (`decisions/lease-slabs`), the rule we had meant not to build.
+   *Recommendation:* keep it, and drop the goal `receive-stall`, as `goals.md` now
+   does.
+2. **Full disks on a whole `VSR_REPLICATED` group.** Go on from memory, or stop
+   answering until there is room? *Recommendation:* go on from memory, within the
+   log's limits, as `store-retry` says.
+3. **What a client sees after a cold start lost operations.** *Recommendation:*
+   replies carry the restart number, and a causal read that waits for a position of
+   an earlier number gets an answer of its own instead of waiting.
+4. **A `VSR_DURABLE` group that lost more than `f` disks.** It can't come back by any
+   rule so far. *Recommendation:* the operator's call of `cold-start` works for it
+   too, never anything automatic.
+5. **One milestone or two.** *Recommendation:* ask last, when 2 to 4 are settled.
+   `cold-start` is the largest goal and could follow on its own.
