@@ -875,15 +875,12 @@ void vsr_io_engine_complete_later(struct vsr_io_replica *replica, uint64_t op,
 }
 
 /* Leases (docs/design/io/engine.md, "Leases"): an entry is a decode region
- * plus the slab reference or ring pin recorded for it, if any: an entry may
- * record neither (an empty or RECOVERY LOAD result, a snapshot checkpoint
- * copy). alloc records; the caller takes the reference (a MESSAGE retains its
- * receive slab, a cold LOAD hands over the slab it acquired) and the store
- * pins a hot LOAD's ring range. release drops any slab reference and frees
- * the region; a ring pin is the store's, released through
- * vsr_io_store_release by the routing before this call. */
-uint32_t vsr_io_lease_alloc(struct vsr_io_replica *replica, uint32_t slab,
-                            uint32_t pin)
+ * plus the slab reference recorded for it, if any: an entry may record none
+ * (an empty or RECOVERY LOAD result, a snapshot checkpoint copy). alloc
+ * records; the caller takes the reference (a MESSAGE retains its receive
+ * slab, a LOAD hands over the slab it acquired, a cold read's or a hot
+ * copy). release drops any slab reference and frees the region. */
+uint32_t vsr_io_lease_alloc(struct vsr_io_replica *replica, uint32_t slab)
 {
     if (replica->leases_free == 0) {
         return NONE;
@@ -896,12 +893,11 @@ uint32_t vsr_io_lease_alloc(struct vsr_io_replica *replica, uint32_t slab,
         }
         lease->state = LEASE_QUEUED;
         lease->slab = slab;
-        lease->pin = pin;
         lease->generation = (uint16_t)(lease->generation + 1u);
         lease->region.used = 0;
         replica->leases_free--;
         if (slab != NONE) {
-            /* The bytes are the lease's now (a cold LOAD result, a
+            /* The bytes are the lease's now (a LOAD result, a
              * reassembled MESSAGE): the slab counts in the leases' share,
              * and the reserve is free again for the internal user that
              * acquired it, if any (decisions/pool-shares). A received
@@ -959,7 +955,6 @@ void vsr_io_lease_release(struct vsr_io_replica *replica, uint32_t lease)
         vsr_io_pool_release(&replica->io->pool, entry->slab);
     }
     entry->slab = NONE;
-    entry->pin = NONE;
     entry->region.used = 0;
     entry->state = LEASE_FREE;
     replica->leases_free++;
@@ -983,7 +978,7 @@ bool vsr_io_engine_deliver(struct vsr_io *io, struct vsr_io_replica *replica,
     if (replica->leases_free == 0) {
         return false;
     }
-    index = vsr_io_lease_alloc(replica, slab, NONE);
+    index = vsr_io_lease_alloc(replica, slab);
     ENGINE_ASSERT(index != NONE);
     lease = &replica->leases[index];
     vsr_io_pool_retain(&io->pool, slab);

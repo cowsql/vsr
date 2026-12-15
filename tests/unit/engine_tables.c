@@ -1132,7 +1132,6 @@ static struct vsr_io_replica *open_replica(struct vsr_io *io, uint32_t index)
     memset(leases, 0, sizeof(leases));
     for (uint32_t i = 0; i < REGIONS; ++i) {
         leases[i].slab = NONE;
-        leases[i].pin = NONE;
         leases[i].region.base = regions[i];
         leases[i].region.size = REGION_BYTES;
         leases[i].region.used = 0;
@@ -1185,15 +1184,15 @@ static void test_leases(void)
     vsr_io_pool_retain(&io->pool, a);
     CHECK(io->pool.entries[a].refs == 2 && io->pool.entries[b].refs == 1);
     leases[0].region.used = 100;
-    CHECK(vsr_io_lease_alloc(replica, a, NONE) == 0);
-    CHECK(leases[0].state == 1 && leases[0].slab == a && leases[0].pin == NONE);
+    CHECK(vsr_io_lease_alloc(replica, a) == 0);
+    CHECK(leases[0].state == 1 && leases[0].slab == a);
     CHECK(leases[0].generation == 1 && leases[0].region.used == 0);
     CHECK(replica->leases_free == 2);
-    CHECK(vsr_io_lease_alloc(replica, b, NONE) == 1);
-    CHECK(vsr_io_lease_alloc(replica, NONE, 7) == 2);
-    CHECK(leases[2].slab == NONE && leases[2].pin == 7);
+    CHECK(vsr_io_lease_alloc(replica, b) == 1);
+    CHECK(vsr_io_lease_alloc(replica, NONE) == 2);
+    CHECK(leases[2].slab == NONE);
     CHECK(replica->leases_free == 0);
-    CHECK(vsr_io_lease_alloc(replica, NONE, NONE) == NONE);
+    CHECK(vsr_io_lease_alloc(replica, NONE) == NONE);
     /* Id encoding: ENGINE | replica << 40 | region << 16 | generation. */
     id0 = vsr_io_lease_id(replica, 0);
     id1 = vsr_io_lease_id(replica, 1);
@@ -1228,7 +1227,7 @@ static void test_leases(void)
     CHECK(io->pool.entries[a].refs == 1);
     CHECK(replica->leases_free == 1);
     CHECK(vsr_io_lease_resolve(io, id0, &found, &index) == VSR_EINVAL);
-    CHECK(vsr_io_lease_alloc(replica, a, NONE) == 0);
+    CHECK(vsr_io_lease_alloc(replica, a) == 0);
     CHECK(leases[0].generation == 2);
     CHECK(vsr_io_lease_id(replica, 0) == lease_id_for(1, 0, 2));
     CHECK(vsr_io_lease_resolve(io, id0, &found, &index) == VSR_EINVAL);
@@ -1314,7 +1313,7 @@ static void test_complete_core(void)
     static const int data;
     uint32_t lease;
 
-    lease = vsr_io_lease_alloc(replica, NONE, 3);
+    lease = vsr_io_lease_alloc(replica, NONE);
     CHECK(lease == 0);
     memset(&completion, 0, sizeof(completion));
     completion.op = 11;

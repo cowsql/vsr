@@ -1005,10 +1005,9 @@ static struct vsr_io_store_options store_options(void)
     o.inflight_writes = 2;
     o.segment_bytes = round_up(header_bytes + 8 * max_record, BLOCK);
     o.write_behind_bytes = (uint64_t)8 * BLOCK;
-    o.cache_bytes =
-        round_up(o.write_behind_bytes + core_limits.pinned_payload_bytes +
-                     2 * max_record + 2 * header_bytes + BLOCK,
-                 BLOCK);
+    o.cache_bytes = round_up(o.write_behind_bytes + 2 * max_record +
+                                 2 * header_bytes + BLOCK,
+                             BLOCK);
     o.direct_io = 1;
     o.sync_mode = VSR_IO_SYNC_FDATASYNC;
     o.on_write_error = VSR_IO_WRITE_ERROR_FENCE;
@@ -1561,6 +1560,7 @@ static void test_route_order(void)
     struct vsr_read_fence fence;
     struct vsr_apply apply;
     uint32_t lease;
+    uint32_t slab;
 
     world_open(1, 2);
     n = node_open(0);
@@ -1584,16 +1584,20 @@ static void test_route_order(void)
     route(app, ops + 1, 1);
     CHECK(take_completion(n, rep, 13, VSR_IO_RETRY) == VSR_IO_INDEX_NONE);
     CHECK(take_completion(n, rep, 12, VSR_IO_OK) == VSR_IO_INDEX_NONE);
-    /* RELEASE of the LOAD's engine lease: region, pin and slab back; a
+    /* RELEASE of the LOAD's engine lease: region and slab back; a
      * repeated or stale id is counted and ignored. */
     CHECK(rep->leases[lease].state == VSR_IO_LEASE_STATE_LEASED);
     CHECK(rep->leases_free == rep->regions_count - 1);
-    CHECK(rep->store.pins[lease].begin != UINT64_MAX);
+    /* The record was hot: the result is a copy in a slab the lease holds
+     * (decisions/hot-load-copies), and the RELEASE alone frees it. */
+    slab = rep->leases[lease].slab;
+    CHECK(slab != VSR_IO_INDEX_NONE &&
+          n->io->pool.entries[slab].state != VSR_IO_SLAB_FREE);
     ops[0] = make_op(VSR_OP_RELEASE, 0, NULL, vsr_io_lease_id(rep, lease));
     route(app, ops, 1);
     CHECK(rep->leases[lease].state == VSR_IO_LEASE_STATE_FREE);
     CHECK(rep->leases_free == rep->regions_count);
-    CHECK(rep->store.pins[lease].begin == UINT64_MAX);
+    CHECK(n->io->pool.entries[slab].state == VSR_IO_SLAB_FREE);
     CHECK(n->io->releases_rejected == 0);
     route(app, ops, 1);
     CHECK(n->io->releases_rejected == 1);

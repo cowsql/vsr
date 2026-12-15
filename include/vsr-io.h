@@ -397,8 +397,8 @@ struct vsr_io_limits {
  * message_bytes plus every header the frame carries, computed from the
  * core limits), one stream chunk plus framing, and the largest store record
  * plus two blocks of alignment, so a frame fits one slab, a straddling
- * frame is copied into a fresh one, and a cold LOAD reads its records into
- * one slab. slabs must be at least 2 * links + streams * (stream_window +
+ * frame is copied into a fresh one, and a LOAD's records fit one slab (a
+ * cold read brings them in, a hot LOAD is copied from the ring). slabs must be at least 2 * links + streams * (stream_window +
  * 1) + 4 * replicas + 5 + caller_slabs: vsr_io_layout and vsr_io_init
  * check that, with no replica attached. The pool has four shares: the
  * engine's reserve of links + streams * stream_window + 4 * replicas + 1
@@ -917,8 +917,8 @@ int vsr_io_slab_release(struct vsr_io *io, uint16_t id);
  * ended to the end of its extent (a contiguous run of the tail ring); a
  * segment header is a write of its own; up to inflight_writes are in
  * flight. A STORE completion is held only while its record would overwrite
- * ring bytes still referenced by a LOAD lease or not yet written, while
- * unwritten bytes exceed write_behind_bytes, while it needs a segment slot
+ * ring bytes not yet written, while unwritten bytes exceed
+ * write_behind_bytes, while it needs a segment slot
  * that is not free yet, while the log is being created, and behind an
  * earlier held STORE; on a FULL replica, a RESTORE, or a PUBLISH of a
  * snapshot that is neither the latest capture nor the current base, also
@@ -978,8 +978,7 @@ struct vsr_io_store_options {
                                     idle superblock delay; 0 means 100 ms. */
     uint64_t write_behind_bytes; /* Unwritten bytes before STORE waits. */
     uint64_t cache_bytes;        /* Tail ring, a multiple of block_bytes and at
-                               least write_behind_bytes + the core's
-                               pinned_payload_bytes + twice the largest
+                               least write_behind_bytes + twice the largest
                                record + twice the segment header +
                                block_bytes, so a held STORE always
                                proceeds. */

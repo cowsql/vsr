@@ -1458,7 +1458,7 @@ int vsr_io_snapshots_fetch(struct vsr_io *io, uint32_t replica, uint64_t op,
             entry->state == VSR_IO_SNAPSHOT_DROPPING || !entry->on_disk) {
             return VSR_IO_RETRY;
         }
-        lease = vsr_io_lease_alloc(rep, NONE, NONE);
+        lease = vsr_io_lease_alloc(rep, NONE);
         if (lease == NONE) {
             return VSR_IO_RETRY;
         }
@@ -1478,7 +1478,7 @@ int vsr_io_snapshots_fetch(struct vsr_io *io, uint32_t replica, uint64_t op,
     if (node == VSR_IO_NO_NODE) {
         return VSR_IO_RETRY;
     }
-    lease = vsr_io_lease_alloc(rep, NONE, NONE);
+    lease = vsr_io_lease_alloc(rep, NONE);
     if (lease == NONE) {
         return VSR_IO_RETRY;
     }
@@ -1966,7 +1966,7 @@ int vsr_io_snapshots_capture(struct vsr_io *io, uint32_t replica, uint64_t op,
     if (s->closed || w->snapshot != NONE || s->capture != NONE) {
         return VSR_IO_RETRY;
     }
-    lease = vsr_io_lease_alloc(rep, NONE, NONE);
+    lease = vsr_io_lease_alloc(rep, NONE);
     if (lease == NONE) {
         return VSR_IO_RETRY;
     }
