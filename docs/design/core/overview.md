@@ -35,8 +35,8 @@ how the code meets it and why.
    `*status`). `vsr_layout` and `vsr_init` compute the same plan
    (`plan_arena`), so `vsr_init` uses the offsets whose total `vsr_layout`
    reported. No part of the arena is sized by the length of the log or of
-   the client table; only the limits, the caps `VSR_MAX_MEMBERS` and
-   `VSR_MAX_SPANS`, and the seed membership's member count size it.
+   the client table; only the limits and the caps `VSR_MAX_MEMBERS` and
+   `VSR_MAX_SPANS` size it.
 2. **Exact prefix.** `vsr_step_many` takes events strictly in order. An
    event is either admitted whole or left unconsumed. A refused event holds
    no lease and leaves the clock as it was: admission undoes both and emits
@@ -116,7 +116,7 @@ one manifest. The arena then holds, in order:
 | operation slots | `operations` | arena alignment |
 | lease slots | `input_leases` | arena alignment |
 | lease hash buckets | `input_leases` | arena alignment |
-| seed membership and members | 1 and `seed->count` | their types |
+| seed membership record | 1 | its type |
 | per-operation lease holds | `operations * hold_capacity` | arena alignment |
 | per-operation descriptor slabs | `operations * stride` | arena alignment |
 | protocol arena | 1 | the protocol's alignment |
@@ -127,18 +127,21 @@ starts on a cache line. A protocol alignment that is not a power of two is
 `VSR_EINVAL`. The total is rounded up to the arena alignment.
 `hold_capacity` is `batch_entries + 4`, capped at `input_leases`.
 
-The slab stride (`metadata_size`) is a sum, not a maximum. It adds nineteen
-fixed records, each rounded up to `max_align_t`: each operation root
-record (message, reply, store read, store, apply, read fence, snapshot
-task), each message body record (prepare, log state, state chunk,
-recovery, fetch), a store identity, a hard state, a nonce, two epochs and
-two checkpoints. It adds a batch of `batch_entries` entries, each with the
-larger of a command of `VSR_MAX_SPANS` spans or a membership of
-`VSR_MAX_MEMBERS` members and one client record with its
-span array of `VSR_MAX_SPANS` spans, each entry and each client record padded by one `max_align_t`. It adds four memberships
-and two span arrays for the nested checkpoint graphs, and
-`VSR_MAX_STORE_CHANGES` change descriptors. Payload bytes take no room,
-since only their addresses are stored.
+The slab stride is `sizeof(struct vsr_shape_operation)` plus
+`batch_entries` times `sizeof(struct vsr_shape_entry) +
+sizeof(struct vsr_shape_client)`, rounded up to the arena alignment, added
+with the checked helpers of `src/checked.h`; an overflow is `VSR_ELIMIT`.
+The root (`src/shapes.h`) is a union of the fixed part of each operation's
+graph: a message with the largest of its bodies, a reply with its membership
+and result spans, a store with `VSR_MAX_STORE_CHANGES` changes and the one
+hard state, checkpoint and identity a transaction may carry, an apply, a
+store read, a read fence, or a snapshot task with its two checkpoints. The
+root is followed by the batch records: `batch_entries` entries with their
+bodies, each the larger of a command of `VSR_MAX_SPANS` spans and a
+membership of `VSR_MAX_MEMBERS` members, then `batch_entries` client records
+with their `VSR_MAX_SPANS` result spans. A graph carries at most one batch
+at a time, so one set of batch records serves every operation. Payload bytes
+take no room, since only their addresses are stored.
 
 The protocol arena is planned by `vsr_protocol_size` (`src/protocol.c`),
 whose last slice is the extension arena planned by `vsr_extension_size`.
@@ -149,7 +152,7 @@ four modules' alignments; a module alignment that is not a power of two,
 or a size that would wrap, is `VSR_ELIMIT`.
 
 `vsr_init` checks its arguments, then zeroes the planned bytes, copies the
-options and the seed membership into the arena, and points
+options and the seed membership, in a membership record, into the arena, and points
 `options.seed` at the copy, so no pointer into the caller's options
 survives the call. It records the caller's whole `size` as the arena's
 extent, so every later overlap check covers all of the memory the caller
@@ -292,18 +295,19 @@ The protocol and the modules mostly build one through `vsr_protocol_emit`
   beyond those already reserved. A slot whose next ID would reach
   `UINT64_MAX` fails the instance (invariant 5).
 - `vsr_operation_copy` (`src/owned.c`) copies the descriptor graph into
-  the slot's slab through `vsr_operation_alloc`, a bump allocator that
-  refuses an alignment that is not a power of two or exceeds
-  `max_align_t`. It walks every operation, message, change and entry type,
-  replacing each pointer with its copy and keeping span data addresses as
-  they are. A slot that is not BUILDING, or NULL data for anything but SYNC
-  and RECLAIM (whose data is always NULL), is `VSR_EINVAL`. A graph that
-  does not fit, a shape the copier does not know (such as an unknown type,
-  or data on SYNC or RECLAIM), or a STORE that repeats a change type
-  (PUBLISH and RESTORE count as one) returns `VSR_ELIMIT`, and the slab is
-  rolled back. `vsr_protocol_emit` treats any copy error as
-  `VSR_FAILURE_INVARIANT`, because the planner sized the slab for every
-  graph the core builds.
+  the slot's slab, each part into the record of `src/shapes.h` that holds
+  it, replacing each pointer with the address of its copy and keeping span
+  data addresses as they are. It walks every operation, message, change and
+  entry type. A slot that is not BUILDING, or NULL data for anything but
+  SYNC and RECLAIM (whose data is always NULL), is `VSR_EINVAL`. A count
+  above a cap (`VSR_MAX_MEMBERS`, `VSR_MAX_SPANS`, `VSR_MAX_STORE_CHANGES`,
+  or `batch_entries` for a batch), a pointer a record cannot do without, a
+  shape the copier does not know (such as an unknown type, or data on SYNC
+  or RECLAIM), or a STORE that repeats a change type (PUBLISH and RESTORE
+  count as one) returns `VSR_ELIMIT` and sets no output data. No graph
+  within the caps can run out of room, so `vsr_protocol_emit` treats any
+  copy error as `VSR_FAILURE_INVARIANT`. A refused copy may have written the
+  slab, which is why an operation takes one copy.
 - `vsr_operation_hold` retains one input lease the caller names as backing
   the graph's payloads, once per operation however often it is named, up
   to `hold_capacity` leases. If the holds are full or the retain fails,

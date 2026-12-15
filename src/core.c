@@ -3,6 +3,7 @@
 #include "internal.h"
 
 #include "checked.h"
+#include "shapes.h"
 #include "validate.h"
 
 #include <stdalign.h>
@@ -15,7 +16,6 @@ struct arena_plan {
     size_t leases;
     size_t lease_buckets;
     size_t seed;
-    size_t members;
     size_t holds;
     size_t metadata;
     size_t metadata_stride;
@@ -48,72 +48,17 @@ static bool add_slice(struct arena_plan *plan, size_t count, size_t size,
     return true;
 }
 
-static bool metadata_size(const struct vsr_limits *limits, size_t *result)
+/* An operation's slab: the root, then batch_entries entry records and
+ * batch_entries client records, rounded up to the arena alignment. */
+static bool operation_stride(const struct vsr_limits *limits, size_t alignment,
+                             size_t *stride)
 {
-    /* Internal transaction construction permits one APPEND, CLIENTS, HARD_STATE
-     * and checkpoint change each, plus one IDENTITY, TRUNCATE and TRIM each.
-     * owned.c enforces this restriction while copying. APPEND and CLIENTS may
-     * coexist.
-     *
-     * Sum all alternative root descriptors conservatively. The largest nested
-     * fixed graph has two checkpoints, two epochs, four memberships and two
-     * manifest span arrays. Every separately allocated record is rounded to
-     * max_align_t, so this also accounts for allocator alignment gaps. Payload
-     * bytes are excluded: only their adapter-owned addresses are stored here. */
-    const size_t fixed_sizes[] = {
-        sizeof(struct vsr_message),        sizeof(struct vsr_reply),
-        sizeof(struct vsr_store),          sizeof(struct vsr_prepare),
-        sizeof(struct vsr_log_state),      sizeof(struct vsr_state_chunk),
-        sizeof(struct vsr_recovery),       sizeof(struct vsr_fetch),
-        sizeof(struct vsr_apply),          sizeof(struct vsr_read_fence),
-        sizeof(struct vsr_store_read),     sizeof(struct vsr_snapshot_task),
-        sizeof(struct vsr_store_identity), sizeof(struct vsr_hard_state),
-        sizeof(struct vsr_nonce),          sizeof(struct vsr_epoch),
-        sizeof(struct vsr_epoch),          sizeof(struct vsr_checkpoint),
-        sizeof(struct vsr_checkpoint),
-    };
-    size_t fixed = 0;
-    for (size_t i = 0; i < sizeof(fixed_sizes) / sizeof(fixed_sizes[0]); i++) {
-        size_t rounded;
-        if (!aligned_size(fixed_sizes[i], alignof(max_align_t), &rounded) ||
-            !vsr_size_add(fixed, rounded, &fixed)) {
-            return false;
-        }
-    }
-    size_t spans;
-    size_t members;
-    size_t command;
-    size_t configuration;
-    size_t entry;
-    size_t client;
     size_t batch;
-    size_t nested;
-    size_t changes;
-    if (!vsr_size_mul(VSR_MAX_SPANS, sizeof(struct vsr_span), &spans) ||
-        !vsr_size_mul(VSR_MAX_MEMBERS, sizeof(struct vsr_member), &members) ||
-        !vsr_size_add(sizeof(struct vsr_blob), spans, &command) ||
-        !vsr_size_add(sizeof(struct vsr_membership), members, &configuration) ||
-        !aligned_size(configuration, alignof(max_align_t), &configuration)) {
-        return false;
-    }
-    size_t body = command > configuration ? command : configuration;
-    if (!vsr_size_add(sizeof(struct vsr_entry), body, &entry) ||
-        !vsr_size_add(entry, alignof(max_align_t), &entry) ||
-        !vsr_size_add(sizeof(struct vsr_client_record), spans, &client) ||
-        !vsr_size_add(client, alignof(max_align_t), &client) ||
-        !vsr_size_add(entry, client, &batch) ||
-        !vsr_size_mul(batch, limits->batch_entries, &batch) ||
-        !vsr_size_mul(configuration, 4, &nested) ||
-        !vsr_size_add(nested, spans, &nested) ||
-        !vsr_size_add(nested, spans, &nested) ||
-        !vsr_size_mul(VSR_MAX_STORE_CHANGES, sizeof(struct vsr_change),
-                      &changes) ||
-        !vsr_size_add(fixed, changes, &fixed) ||
-        !vsr_size_add(batch, nested, &batch) ||
-        !vsr_size_add(batch, fixed, &batch)) {
-        return false;
-    }
-    return aligned_size(batch, alignof(max_align_t), result);
+    return vsr_size_add(sizeof(struct vsr_shape_entry),
+                        sizeof(struct vsr_shape_client), &batch) &&
+           vsr_size_mul(batch, limits->batch_entries, &batch) &&
+           vsr_size_add(sizeof(struct vsr_shape_operation), batch, &batch) &&
+           aligned_size(batch, alignment, stride);
 }
 
 static int plan_arena(const struct vsr_options *options,
@@ -178,7 +123,7 @@ static int plan_arena(const struct vsr_options *options,
     }
     plan->size = sizeof(struct vsr);
     size_t hold_count;
-    if (!metadata_size(limits, &plan->metadata_stride) ||
+    if (!operation_stride(limits, plan->alignment, &plan->metadata_stride) ||
         !vsr_size_mul(limits->operations, plan->hold_capacity, &hold_count) ||
         !add_slice(plan, limits->operations, sizeof(struct vsr_operation),
                    plan->alignment, &plan->operations) ||
@@ -186,10 +131,8 @@ static int plan_arena(const struct vsr_options *options,
                    plan->alignment, &plan->leases) ||
         !add_slice(plan, limits->input_leases, sizeof(uint32_t),
                    plan->alignment, &plan->lease_buckets) ||
-        !add_slice(plan, 1, sizeof(struct vsr_membership),
-                   alignof(struct vsr_membership), &plan->seed) ||
-        !add_slice(plan, options->seed->count, sizeof(struct vsr_member),
-                   alignof(struct vsr_member), &plan->members) ||
+        !add_slice(plan, 1, sizeof(struct vsr_shape_membership),
+                   alignof(struct vsr_shape_membership), &plan->seed) ||
         !add_slice(plan, hold_count, sizeof(uint32_t), plan->alignment,
                    &plan->holds) ||
         !add_slice(plan, limits->operations, plan->metadata_stride,
@@ -261,13 +204,9 @@ int vsr_init(void *memory, size_t size, const struct vsr_options *options,
     if (size < plan.size) {
         return VSR_ELIMIT;
     }
-    size_t member_bytes;
-    if (!vsr_size_mul(options->seed->count, sizeof(struct vsr_member),
-                      &member_bytes)) {
-        return VSR_ELIMIT;
-    }
     if (overlaps(memory, size, options->seed, sizeof(*options->seed)) ||
-        overlaps(memory, size, options->seed->members, member_bytes)) {
+        overlaps(memory, size, options->seed->members,
+                 vsr_shape_members_size(options->seed->count))) {
         return VSR_EINVAL;
     }
     memset(memory, 0, plan.size);
@@ -278,12 +217,12 @@ int vsr_init(void *memory, size_t size, const struct vsr_options *options,
     v->operations = (void *)(base + plan.operations);
     v->leases = (void *)(base + plan.leases);
     v->lease_buckets = (void *)(base + plan.lease_buckets);
-    struct vsr_membership *seed = (void *)(base + plan.seed);
-    struct vsr_member *members = (void *)(base + plan.members);
-    *seed = *options->seed;
-    memcpy(members, options->seed->members, member_bytes);
-    seed->members = members;
-    v->options.seed = seed;
+    struct vsr_shape_membership *seed = (void *)(base + plan.seed);
+    seed->membership = *options->seed;
+    memcpy(seed->members, options->seed->members,
+           vsr_shape_members_size(options->seed->count));
+    seed->membership.members = seed->members;
+    v->options.seed = &seed->membership;
     v->protocol = base + plan.protocol;
     v->progress_bytes = plan.progress_bytes;
     v->operation_free = 0;
@@ -302,7 +241,7 @@ int vsr_init(void *memory, size_t size, const struct vsr_options *options,
             i + 1u == options->limits.operations ? VSR_INDEX_NONE : i + 1u;
         operation->memory =
             base + plan.metadata + (size_t)i * plan.metadata_stride;
-        operation->capacity = plan.metadata_stride;
+        operation->batch_entries = options->limits.batch_entries;
         operation->leases = holds + (size_t)i * plan.hold_capacity;
         operation->lease_capacity = plan.hold_capacity;
     }
@@ -364,7 +303,6 @@ struct vsr_operation *vsr_operation_acquire(struct vsr *v, uint32_t type,
     operation->tag = tag;
     operation->reserved_bytes = completion_bytes;
     operation->reserves_lease = reserve_lease;
-    operation->used = 0;
     operation->lease_count = 0;
     operation->next = VSR_INDEX_NONE;
     operation->state = VSR_SLOT_BUILDING;
@@ -373,22 +311,6 @@ struct vsr_operation *vsr_operation_acquire(struct vsr *v, uint32_t type,
         v->reserved_leases++;
     }
     return operation;
-}
-
-void *vsr_operation_alloc(struct vsr_operation *operation, size_t size,
-                          size_t alignment)
-{
-    if (operation == NULL || operation->state != VSR_SLOT_BUILDING ||
-        !power_of_two(alignment) || alignment > alignof(max_align_t)) {
-        return NULL;
-    }
-    size_t offset;
-    if (!aligned_size(operation->used, alignment, &offset) ||
-        offset > operation->capacity || size > operation->capacity - offset) {
-        return NULL;
-    }
-    operation->used = offset + size;
-    return operation->memory + offset;
 }
 
 bool vsr_lease_retain(struct vsr *v, uint32_t lease)
