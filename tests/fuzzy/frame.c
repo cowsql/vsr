@@ -12,11 +12,15 @@
 #include <string.h>
 
 /*
- * Arbitrary bytes through every decoder of the codec, under one fixed limit
- * set, with the input split at input-derived positions into 1..4 cursor
- * pieces. Nothing may crash; a decoder that accepts bytes must yield a graph
- * that re-encodes to the same bytes (where the encoding is canonical) and
- * within the sizes the sizing functions promise.
+ * Arbitrary bytes through the codec's decoders, under one fixed limit set.
+ * Frame headers, message and stream bodies and clients files are split at
+ * input-derived positions into 1..4 cursor pieces; record, superblock,
+ * segment and HELLO inputs are read in one piece.
+ * vsr_io_codec_get_library_request isn't fuzzed, and
+ * vsr_io_codec_get_entry_at is tests/fuzzy/entry's. Nothing may crash; a
+ * decoder that accepts bytes must yield a graph that re-encodes to the same
+ * bytes (where the encoding is canonical) and within the sizes the sizing
+ * functions promise.
  *
  * Input: byte 0 selects the target, bytes 1..3 the piece cuts, the rest is
  * the bytes under test. Since a CRC guards every header, each target also

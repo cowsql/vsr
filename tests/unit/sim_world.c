@@ -23,14 +23,14 @@
 #include <unistd.h>
 
 /*
- * The simulated world (docs/io-implementation.md, "Simulation"): the clock
+ * The simulated world (docs/design/sim.md): the clock
  * and its faults, advance ordering and its -1 return, reproducibility of a
  * fault-heavy scenario across two worlds with one seed, partitions, the
  * crash model at block granularity, directory operations, inspection, the
- * decision-58 lifetime rules (CLOSE never completes pending records, ring
- * unregistration under a pending receive), and the two aborts the world
- * promises: an ownership violation and a stale executor handle, each run
- * in a forked child that must die of SIGABRT.
+ * lifetime rules of decisions/executor-close-and-unregister (CLOSE never
+ * completes pending records, ring unregistration under a pending receive),
+ * and the two aborts the world promises: an ownership violation and a stale
+ * executor handle, each run in a forked child that must die of SIGABRT.
  */
 
 #define MS UINT64_C(1000000)
@@ -321,7 +321,7 @@ static bool all_bytes(const unsigned char *bytes, size_t size,
 }
 
 /* ------------------------------------------------------------------------
- * Error vocabulary (decision 59)
+ * Error vocabulary (decisions/sim-errors-and-advance)
  * --------------------------------------------------------------------- */
 
 static void test_errors(void)
@@ -717,7 +717,8 @@ static void test_partitions(void)
 }
 
 /* ------------------------------------------------------------------------
- * Decision 58: CLOSE never completes pending records; rings
+ * CLOSE never completes pending records; rings
+ * (decisions/executor-close-and-unregister)
  * --------------------------------------------------------------------- */
 
 static _Alignas(4096) unsigned char ring_memory[4096];
@@ -2026,9 +2027,10 @@ static void test_aborts(void)
 }
 
 /* ------------------------------------------------------------------------
- * Decisions 62 and 65: single completion of a rejected zero-copy send,
- * reserved user_data, GETSOCKOPT levels, ACCEPT with DIRECT and no slot,
- * O_DIRECT alignment, registration errno values
+ * Single completion of a rejected zero-copy send, reserved user_data,
+ * GETSOCKOPT levels, ACCEPT with DIRECT and no slot, O_DIRECT alignment,
+ * registration errno values (decisions/zero-copy-completion-count and
+ * decisions/executor-conformance-cases)
  * --------------------------------------------------------------------- */
 
 static _Alignas(4096) unsigned char direct_buffer[3 * BLOCK];
@@ -2060,7 +2062,7 @@ static void test_contract_details(void)
     connect_pair(sim, ex0, ex1, listener, 1, &client, &server);
 
     /* A zero-copy send rejected at validation completes exactly once,
-     * MORE clear and without a NOTIF (decision 62). */
+     * MORE clear and without a NOTIF (decisions/zero-copy-completion-count). */
     sqes[0] = make_sqe(VSR_IO_SQE_SEND, client, 0xA0);
     sqes[0].flags = VSR_IO_SQE_SKIP_SUCCESS;
     sqes[0].addr = bytes;

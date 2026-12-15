@@ -17,10 +17,13 @@
  * refused the load instead and never contacted the peer again, so the backup
  * could not learn that it had to fetch state.
  *
- * The scenario holds the trim's SYNC to keep that window open while the
- * partition heals: the primary must stay healthy, steer the backup to state
- * transfer with its commit number, and every member must converge. A witness
- * variant checks that the lagging member adopts the remote anchor only. */
+ * A primary whose readable revision holds a not-yet-durable TRIM must neither
+ * load nor resend the compacted prefix. The scenario holds the trim's SYNC to
+ * keep that window open while the partition heals: the primary must stay
+ * healthy, steer the backup to state transfer with its commit number, and
+ * every member must converge. A full backup fetches the checkpoint (SNAPSHOT
+ * FETCH and install); a witness variant checks that the lagging member adopts
+ * the remote anchor only. */
 
 enum { NODES = 3, LAGGING = 2, PRIMARY = 0 };
 

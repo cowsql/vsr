@@ -51,8 +51,9 @@ static bool add_slice(struct arena_plan *plan, size_t count, size_t size,
 static bool metadata_size(const struct vsr_limits *limits, size_t *result)
 {
     /* Internal transaction construction permits one APPEND, CLIENTS, HARD_STATE
-     * and checkpoint change each, plus IDENTITY and range changes. owned.c
-     * enforces this restriction before copying. APPEND and CLIENTS may coexist.
+     * and checkpoint change each, plus one IDENTITY, TRUNCATE and TRIM each.
+     * owned.c enforces this restriction while copying. APPEND and CLIENTS may
+     * coexist.
      *
      * Sum all alternative root descriptors conservatively. The largest nested
      * fixed graph has two checkpoints, two epochs, four memberships and two
@@ -428,11 +429,6 @@ void vsr_lease_release(struct vsr *v, uint32_t lease)
         v->leases[v->release_last].next = lease;
     }
     v->release_last = lease;
-}
-
-uint64_t vsr_lease_id(const struct vsr *v, uint32_t lease)
-{
-    return lease == VSR_INDEX_NONE ? 0 : v->leases[lease].id;
 }
 
 bool vsr_operation_hold(struct vsr *v, struct vsr_operation *operation,

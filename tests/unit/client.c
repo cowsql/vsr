@@ -650,6 +650,17 @@ static void new_epoch(void)
     r.membership = &broken;
     CHECK(vsr_client_reply(c, lane, &r, 4, &o) == VSR_EINVAL);
     CHECK(client_status(c).epoch == 2);
+
+    /* A well-formed membership above VSR_MAX_MEMBERS is malformed too: no
+     * replica holds one. */
+    struct vsr_member many[VSR_MAX_MEMBERS + 1];
+    for (uint32_t i = 0; i < VSR_MAX_MEMBERS + 1; i++) {
+        many[i] = (struct vsr_member){i + 1, VSR_MEMBER_FULL, 0};
+    }
+    struct vsr_membership huge = {3, many, VSR_MAX_MEMBERS + 1, 1};
+    r.membership = &huge;
+    CHECK(vsr_client_reply(c, lane, &r, 4, &o) == VSR_EINVAL);
+    CHECK(client_status(c).epoch == 2);
     teardown(&f);
 }
 
@@ -1786,7 +1797,7 @@ static void randomized(uint64_t seed, uint32_t steps)
     teardown(&w.fixture);
 }
 
-/* Review regressions and decision 55. */
+/* Review regressions and decisions/client-open-and-counter. */
 
 /* A replica in the attempt's own routing epoch never answers it with
  * NEW_EPOCH, so one carrying that epoch is a late or duplicated answer to an
@@ -1844,13 +1855,14 @@ static void stale_new_epoch(void)
     teardown(&f);
 }
 
-/* Decision 55: an incarnation open on any lane of the client, in any state,
- * cannot be opened again (EINVAL). The last request number is the last one
- * vsr.h accepts, UINT64_MAX - 1; after it next_number reads UINT64_MAX and
- * begin is ELIMIT, changing nothing. The exhausted counter survives export
- * and import, with or without the last request pending. */
-/* Decision 64: after FAILED with STALE_REQUEST the outcome is unknown, so
- * the lane refuses begin until closed; a fresh incarnation starts clean. */
+/* decisions/client-open-and-counter: an incarnation open on any lane of the
+ * client, in any state, cannot be opened again (EINVAL). The last request
+ * number is the last one vsr.h accepts, UINT64_MAX - 1; after it next_number
+ * reads UINT64_MAX and begin is ELIMIT, changing nothing. The exhausted counter
+ * survives export and import, with or without the last request pending. */
+/* decisions/stale-request-closes-lane: after FAILED with STALE_REQUEST the
+ * outcome is unknown, so the lane refuses begin until closed; a fresh
+ * incarnation starts clean. */
 static void stale_request_lane(void)
 {
     struct fixture f;

@@ -10,7 +10,7 @@
 
 /*
  * Links: nodes, authorizations, connections, the handshake, send
- * coalescing and receive framing (docs/io-implementation.md, "Links"). A
+ * coalescing and receive framing (docs/design/io/link.md). A
  * sans-IO planner: it consumes executor completions and core SEND ops, and
  * emits executor records through prepare and MESSAGE events into replica
  * queues. It never calls the executor.
@@ -21,63 +21,69 @@
  * Several established peer links to one node are legal, since two nodes may
  * dial each other at once; the CARRIER of a node's sends is, among its
  * established peer links, the one dialed by the node with the lower node
- * identity, oldest established first. Both ends compute the same carrier,
- * so the other links fall idle and idle_timeout_ns closes them.
+ * identity, oldest established first, or with none so dialed the oldest
+ * established. Both ends compute the same carrier, so the other links fall
+ * idle and idle_timeout_ns closes them.
  *
  * Sends are queued per NODE (vsr_io_limits.link_queue entries): a SEND op
  * waits while the node is pending and completes with RETRY when the node
- * becomes unlinked (no carrier and no peer dial in progress: a failed dial,
- * a lost carrier, an unanswered LINK_WANTED), is unknown or unauthorized,
- * or when the queue is full (the oldest message not yet on the wire is
- * retried, or the new one when every queued message is). A message
- * completes OK once the carrier's kernel no longer reads its bytes; the
- * messages handed to a carrier's stream are a prefix of the queue, and a
- * carrier change retires that prefix: each message completes RETRY once
- * the old link's kernel no longer reads its bytes (its NOTIF), so
- * completions can leave the queue out of order (bytes on a lost or
+ * becomes unlinked (no carrier and no peer dial in progress: a failed
+ * dial's link, a lost carrier, an unanswered LINK_WANTED; not a dial that
+ * found no link entry, open/link-dial-no-entry-queue), is unknown or
+ * unauthorized, or when the queue is full (the oldest message not yet on
+ * the wire is retried, or the new one when every queued message is). A
+ * message completes OK once the carrier's kernel no longer reads its
+ * bytes; the messages handed to a carrier's stream are a prefix of the
+ * queue, and a carrier change retires that prefix: each message completes
+ * RETRY once the old link's kernel no longer reads its bytes (its NOTIF),
+ * so completions can leave the queue out of order (bytes on a lost or
  * demoted link are not delivered by the next one; a demoted link with a
- * message half sent or a build pending is closed). One kernel send is in
- * flight per link at a time, because two
+ * message half encoded, a build pending or a send in flight is closed).
+ * One kernel send is in flight per link at a time, because two
  * sends on one socket may complete out of order; a send covers as many
  * queued messages as send_coalesce_bytes, VSR_IO_SEND_VECTORS and the send
  * slab allow, and a message may continue in the next send. Header bytes of
  * a send live in the link's SEND SLAB, a pool slab used as a ring whose
  * floor advances as zero-copy NOTIFs arrive; VSR_IO_LINK_SENDS sends may
  * await their NOTIF, and a short result re-sends the unsent tail of its
- * vectors first. With options.nodelay every taken-over socket gets one
- * TCP_NODELAY record whose result is ignored.
+ * vectors first. With options.nodelay every taken-over socket but one
+ * dialed to an AF_UNIX address gets one TCP_NODELAY record whose result is
+ * ignored.
  *
  * Stream links: vsr_io_links_open_stream dials a STREAM-purpose link that
  * the stream module owns from then on: it is told link_up/link_lost, gets
  * every stream frame received on it (vsr_io_streams_frame, which retains
  * the slab if it keeps the bytes and returns false to have the frame kept
  * and retried at poll), queues raw frames with vsr_io_links_send_frame and
- * hears vsr_io_streams_sent at every send completion and NOTIF of the link.
+ * hears vsr_io_streams_sent at every send release and zero-copy result of
+ * the link while it is established.
  * An inbound STREAM link is bound to a stream when the module sets
  * `link->stream` at the request frame. A link bound to a stream is never
  * idle-closed (the stream module closes it); a stream dial's failure
  * schedules nothing for the node.
  *
- * The send flags rule (docs/io-design.md decision 38): every vector inside
+ * The send flags rule (decisions/send-flag-rule): every vector inside
  * the pool region -> SEND | ZERO_COPY | VECTORED | FIXED_BUFFER on the pool
  * region; any vector outside it and total bytes >= zero_copy_bytes ->
  * ZERO_COPY | VECTORED without FIXED_BUFFER; otherwise plain VECTORED SEND.
+ * A link whose socket refused a zero-copy send sends plain VECTORED only
+ * (plain_sends).
  *
- * Receiving: every link runs one multishot RECV with BUFFER_SELECT from the
- * pool's group. Delivered bytes are carved into frames in place; a frame
+ * Receiving: every taken-over link in HELLO or ESTABLISHED runs one
+ * multishot RECV with BUFFER_SELECT from the pool's group. Delivered bytes are carved into frames in place; a frame
  * that straddles slabs is copied, up to its own end, into a fresh
  * REASSEMBLY slab acquired for it, and a frame is decoded only when
  * complete. The unconsumed bytes form the PARTIAL run (one slab,
  * contiguous) that carving works on, plus up to VSR_IO_LINK_HELD later
- * runs (a STREAM link: up to the pool's slab count, decision 139) in
- * arrival order, each holding exactly one pool reference, that
+ * runs (a STREAM link: up to held_per_link, the larger of VSR_IO_LINK_HELD
+ * and the pool's slab count, decisions/held-runs) in arrival order, each holding exactly one pool reference, that
  * wait for the reassembly copy or for the partial's frame to be delivered
  * (a MESSAGE whose replica has no free region stays in place and is
  * retried at every poll). When the pool runs dry the kernel stops
  * delivering, which is the intended backpressure; a reassembly that finds
- * no free slab waits with its runs held and retries at poll, and a link
- * that would need more than VSR_IO_LINK_HELD held runs is closed with
- * -ENOBUFS. A STREAM link whose frame the stream module cannot take (the
+ * no free slab waits with its runs held and retries at poll, and a peer
+ * link that would need more than VSR_IO_LINK_HELD held runs (a stream
+ * link, more than held_per_link) is closed with -ENOBUFS. A STREAM link whose frame the stream module cannot take (the
  * requester's window is full) PAUSES instead of filling its held runs:
  * its multishot RECV is cancelled (a CANCEL on the shutdown slot; the
  * -ECANCELED termination is not a loss) and not re-armed until every byte
@@ -86,24 +92,26 @@
  * before the cancel took effect is held meanwhile, a run per slab it
  * filled, which the pool's slab count bounds. A MESSAGE is handed
  * to the replica of its cluster only when
- * its `from` is authorized for the link's node (decision 67); a MESSAGE
- * that fails that check, names no replica of this engine, or is shorter
- * than its envelope is dropped and counted in frames_rejected, while a
- * frame the header, CRC or link state refuses closes the link.
+ * its `from` is authorized for the link's node
+ * (decisions/engine-kernel-limits); a MESSAGE that fails that check, names no
+ * replica of this engine, or is shorter than its envelope is dropped and
+ * counted in frames_rejected, while a frame the header, CRC or link state
+ * refuses closes the link.
  *
- * Descriptors (decision 72): a link's socket is a RAW descriptor until the
- * engine takes it over, and an engine FILE SLOT from then on. A dialed link
- * issues SOCKET, then CONNECT on the raw descriptor; a listener runs a plain
- * multishot ACCEPT; vsr_io_adopt brings a raw descriptor. The takeover is a
- * record (decision 135): a FILES_UPDATE of the raw descriptor into an engine
- * slot, LINKed to a CLOSE of the raw descriptor (SKIP_SUCCESS), issued on
- * the connect slot from prepare; the link issues nothing else until it
- * completes, and a failed one closes the link like any failure. It starts
- * at the CONNECT or ACCEPT completion in TRUSTED mode, at the caller's OK
- * HANDSHAKE completion in EXTERNAL mode (the preamble is exchanged on the
- * raw descriptor before the op is emitted, and the caller owns it until the
- * completion), and at adopt. Every later record is FIXED_FILE on the slot,
- * which a CLOSE frees; a closed raw descriptor is a plain CLOSE.
+ * Descriptors (decisions/link-descriptor-takeover): a link's socket is a RAW
+ * descriptor until the engine takes it over, and an engine FILE SLOT from then
+ * on. A dialed link issues SOCKET, then CONNECT on the raw descriptor; a
+ * listener runs a plain multishot ACCEPT; vsr_io_adopt brings a raw descriptor.
+ * The takeover is a record (decisions/link-descriptor-takeover): a FILES_UPDATE
+ * of the raw descriptor into an engine slot, LINKed to a CLOSE of the raw
+ * descriptor (SKIP_SUCCESS), issued on the connect slot from prepare; the link
+ * issues nothing else until it completes, and a failed one closes the link like
+ * any failure. It starts when a TRUSTED handshake starts (at the CONNECT or
+ * ACCEPT completion, or at adopt with HANDSHAKE), at the caller's OK HANDSHAKE
+ * completion in EXTERNAL mode (the preamble is exchanged on the raw descriptor
+ * before the op is emitted, and the caller owns it until the completion), and
+ * at adopt without HANDSHAKE. Every later record is FIXED_FILE on
+ * the slot, which a CLOSE frees; a closed raw descriptor is a plain CLOSE.
  */
 
 #define VSR_IO_SEND_VECTORS 128u /* Well under IOV_MAX; a message continues */
@@ -117,23 +125,31 @@
 
 enum vsr_io_link_state {
     VSR_IO_LINK_FREE,
-    VSR_IO_LINK_CONNECTING, /* SOCKET/CONNECT in flight (dialed). */
-    VSR_IO_LINK_EXTERNAL,   /* HANDSHAKE op outstanding at the caller. */
-    VSR_IO_LINK_HELLO,      /* TRUSTED: preamble/HELLO exchange pending. */
+    VSR_IO_LINK_CONNECTING, /* SOCKET/CONNECT to issue or in flight. */
+    VSR_IO_LINK_EXTERNAL,   /* The preamble on the raw descriptor, then the
+                               HANDSHAKE op at the caller. */
+    VSR_IO_LINK_HELLO,      /* TRUSTED: takeover, then the preamble/HELLO
+                               exchange; an adopt without HANDSHAKE: its
+                               takeover only. */
     VSR_IO_LINK_ESTABLISHED,
-    VSR_IO_LINK_CLOSING /* SHUTDOWN/CANCEL issued; waiting for the recv to
-                           terminate and every NOTIF to arrive. */
+    VSR_IO_LINK_CLOSING /* Teardown records to issue, then every slot the
+                           link owns to complete, NOTIFs included. */
 };
 
 struct vsr_io_node {
     uint64_t id; /* 0: free entry. */
     struct vsr_io_address address;
     bool has_address;     /* Else caller-dialed: LINK_WANTED. */
-    bool dialing;         /* A CONNECTING link exists, or LINK_WANTED was
-                             emitted and its backoff has not expired. */
-    bool wanted;          /* A link is needed: set by authorize and SEND,
-                             cleared when a peer link is established or
-                             idle-closed (the next SEND redials). */
+    bool dialing;         /* A peer dial the engine started for the node
+                             is in progress (until it is established or
+                             fails), or
+                             LINK_WANTED was emitted and its wait has not
+                             ended. */
+    bool wanted;          /* A link is needed: set by authorize and SEND
+                             while there is no carrier, cleared when a peer
+                             link is established or the node's last
+                             authorization goes (the next SEND or
+                             authorization redials). */
     bool due;             /* The dial backoff expired; poll acts on it. */
     uint32_t attempts;    /* Consecutive failed dials or LINK_WANTED. */
     uint32_t carrier;     /* Link index or INDEX_NONE. */
@@ -192,8 +208,9 @@ struct vsr_io_send {
     bool fixed;
 };
 
-/* Progress of a link within its state: the dial's two records, the
- * handshake's halves and the teardown. */
+/* Progress of a link within its state: the dial's two records and the
+ * EXTERNAL handshake's steps; the last two only tag records on the
+ * connect slot. */
 enum vsr_io_link_stage {
     VSR_IO_STAGE_NONE,
     VSR_IO_STAGE_SOCKET,        /* CONNECTING: SOCKET to issue (raw_fd < 0). */
@@ -222,9 +239,11 @@ struct vsr_io_link {
     uint64_t nonce;          /* Own HELLO nonce. */
     uint64_t handshake_op;   /* EXTERNAL: op id of the HANDSHAKE, or 0. */
     struct vsr_io_address peer;
-    uint32_t connect_slot;  /* SOCKET/CONNECT slot, or the EXTERNAL preamble
-                              send or receive. */
-    bool hello_sent;        /* Own HELLO queued into the send slab. */
+    uint32_t connect_slot;  /* The slot of SOCKET, CONNECT, the EXTERNAL
+                              preamble receive, TCP_NODELAY or the
+                              takeover, one at a time. */
+    bool hello_sent;        /* Own preamble and HELLO written into the
+                              build, as this end sends them (or none due). */
     bool hello_seen;        /* Peer's HELLO accepted. */
     bool torn_down;         /* CLOSING: the teardown records were emitted. */
     bool recv_starved;      /* RECV ended -ENOBUFS; re-arm once provided. */
@@ -235,10 +254,11 @@ struct vsr_io_link {
     bool nodelay_set;       /* TCP_NODELAY record issued (or not wanted). */
     bool plain_sends;       /* The socket refused a zero-copy send
                                (-EOPNOTSUPP: AF_UNIX): plain sends only
-                               (decision 138). */
+                               (decisions/send-flag-rule). */
     bool install_establish; /* Established once the takeover completes. */
-    uint32_t installing;    /* The takeover (decision 135): 0 none, 1 its
-                              record to issue, 2 in flight. */
+    uint32_t installing;    /* The takeover
+                              (decisions/link-descriptor-takeover): 0 none,
+                              1 its record to issue, 2 in flight. */
     uint32_t install_slot;  /* The engine file slot being installed. */
     int32_t error;          /* Reason for closing, or 0. */
     unsigned char preamble[VSR_IO_PREAMBLE_BYTES]; /* EXTERNAL acceptor's
@@ -254,11 +274,13 @@ struct vsr_io_link {
     uint32_t preamble_seen;   /* Bytes of the 8-byte preamble matched. */
     uint32_t held_count;      /* Runs delivered after the partial. */
     bool retry;               /* Carving stopped short of the bytes it
-                                 holds (no region, no reassembly slab);
-                                 poll retries. */
+                                 holds (no region, a stream refusing its
+                                 frame, no reassembly slab); poll
+                                 retries. */
     struct vsr_io_run *held;  /* [links.held_per_link], in the links
                                  region: a peer link uses VSR_IO_LINK_HELD
-                                 of them, a stream link all (139). */
+                                 of them, a stream link all
+                                 (decisions/held-runs). */
     /* Send side. The send slab is a ring addressed by unwrapped 64-bit
      * counters (offset = counter % slab_bytes). */
     uint32_t send_slab;   /* Pool slab holding header bytes; INDEX_NONE. */
@@ -365,14 +387,17 @@ int vsr_io_links_adopt(struct vsr_io *io, int fd, uint64_t node,
  * VSR_IO_RETRY when the engine must complete it with RETRY at once: an
  * unknown, unauthorized or own destination, a message the codec cannot
  * digest, a queue full of messages on the wire, a closing engine, an
- * unattached replica. A SEND wants a link to its node even then.
+ * unattached replica. A SEND that resolves to a known node other than the
+ * engine's own wants a link to it even when it then returns RETRY (an
+ * undigestible message, a full queue).
  * messages_sent and messages_retried count every outcome, the returned
  * RETRY included.
  */
 int vsr_io_links_send(struct vsr_io *io, uint32_t replica, uint64_t op,
                       const struct vsr_message *message, uint64_t member);
-/* Streams open their own links: dials `node` (EINVAL when unknown or
- * caller-dialed) with STREAM purpose for stream `stream`; the link index
+/* Streams open their own links: dials `node` (EINVAL when unknown,
+ * caller-dialed or the engine's own, or the engine is closing) with STREAM
+ * purpose for stream `stream`; the link index
  * is returned (ELIMIT when no link entry is free) and the stream module is
  * told when it is established or fails, whatever the node's backoff. */
 int vsr_io_links_open_stream(struct vsr_io *io, uint64_t node, uint32_t stream,
@@ -395,19 +420,21 @@ int vsr_io_links_send_frame(struct vsr_io *io, uint32_t link, uint16_t kind,
 void vsr_io_links_close(struct vsr_io *io, uint32_t link, int32_t error);
 
 /* Poll-time work: due dials and LINK_WANTED, HANDSHAKE ops the forwarded
- * ring could not take earlier, carrier election after state changes, and
- * the carving of held bytes that stopped short (a replica without a free
- * region, a pool without a reassembly slab). Emits LINK_WANTED and
- * HANDSHAKE ops through the engine's forwarded-op queue. */
+ * ring could not take earlier, and the carving of held bytes that stopped
+ * short (a replica without a free region, a stream refusing its frame, a
+ * pool without a reassembly slab). Emits LINK_WANTED and HANDSHAKE ops
+ * through the engine's forwarded-op queue. */
 void vsr_io_links_poll(struct vsr_io *io, uint64_t now);
 /* A popped LINK deadline (handshake or idle timeout of link `index`) or
  * DIAL deadline (backoff of node `index`), dispatched by the engine's poll
  * before vsr_io_links_poll. */
 void vsr_io_links_deadline(struct vsr_io *io, uint16_t kind, uint32_t index,
                            uint64_t now);
-/* Prepare-time work: listener setup, connects, HELLO frames, sends,
- * re-armed receives, shutdowns and closes. Stops when the record array or
- * the slot table is full and resumes next time. */
+/* Prepare-time work: listener setup and re-arms, orphan closes, dials,
+ * takeovers, the EXTERNAL preamble receive, TCP_NODELAY, preambles and
+ * HELLO frames, sends, receives and their pause CANCELs, and teardowns.
+ * Stops when the record array or the slot table is full and resumes next
+ * time. */
 void vsr_io_links_prepare(struct vsr_io *io, struct vsr_io_sqe *sqes,
                           uint32_t capacity, uint32_t *count);
 /* Completion dispatch by slot kind (LISTEN, CONNECT, RECV, SEND, SHUTDOWN). */
@@ -416,8 +443,9 @@ void vsr_io_links_complete(struct vsr_io *io, uint32_t slot,
 /* Caller's HANDSHAKE completion (EXTERNAL mode). */
 int vsr_io_links_handshake_done(struct vsr_io *io, uint64_t op, int32_t status,
                                 const struct vsr_io_handshake_done *done);
-/* vsr_io_close: stop listening, close every link; done when links_count
- * active is zero and every slot is free. */
+/* vsr_io_close: stop listening, close every link, complete every queued
+ * SEND with CANCELLED and clear the dial schedule; the engine's close
+ * completes once every link is FREE and every slot is free. */
 void vsr_io_links_shutdown(struct vsr_io *io);
 
 #endif /* VSR_IO_LINK_H */

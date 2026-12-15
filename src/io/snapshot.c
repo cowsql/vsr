@@ -22,7 +22,7 @@
 #include <sys/stat.h>
 
 /*
- * Snapshot module (docs/io-implementation.md, "Snapshots"): the clients
+ * Snapshot module (docs/design/io/snapshot.md): the clients
  * file and the joint snapshot ops. Everything here is a planner driven by
  * the engine's poll, prepare and complete; the executor records it emits
  * all use slot kind CLIENTS.
@@ -462,7 +462,8 @@ static void retry_later(struct vsr_io *io, struct vsr_io_replica *rep)
 }
 
 /* Gives back an engine file slot the module holds: the engine empties it
- * with a FILES_UPDATE record and frees it then (decision 135). */
+ * with a FILES_UPDATE record and frees it then
+ * (decisions/link-descriptor-takeover). */
 static void slot_drop(struct vsr_io *io, uint32_t slot)
 {
     vsr_io_engine_slot_clear(io, slot);
@@ -599,10 +600,11 @@ static bool result_copy(struct vsr_io_replica *rep,
 /* -------------------------------------------------------------------------
  * Clients-file records
  *
- * A record is a 40-byte header, result bytes padded to 8 and a CRC32C of
- * both. The reader bounds the announced length by the limits (and by the
- * bytes left before the trailer when the file size is known) before it
- * checksums anything (docs section 5.4), then verifies the CRC itself.
+ * A record is a 40-byte header, result bytes padded to 8 and a CRC32C of both.
+ * The reader bounds the announced length by the limits (and by the bytes left
+ * before the trailer when the file size is known) before it checksums anything
+ * (docs/design/io/store-format.md, "Clients file"), then verifies the CRC
+ * itself.
  * ---------------------------------------------------------------------- */
 
 /* Parses the record at `bytes` (avail bytes of it): OK with the decoded
@@ -1157,9 +1159,10 @@ static void base_track(struct vsr_io *io, uint32_t replica);
  * slot stays open with the entry: base_track makes it the base slot once
  * the store's client base names the id (at once for a recovery load,
  * whose merge applies in base_end; when the held RESTORE or PUBLISH packs
- * otherwise, the entry being the pending base until then). An entry this
- * load created for an id the registry did not hold is freed unless the
- * file was found. */
+ * otherwise, the entry being the pending base until then). A failed load
+ * frees an entry with no file on disk and no op in progress: one this load
+ * created for an id the registry did not hold, even when its open found
+ * the file. */
 static void load_finish(struct vsr_io *io, uint32_t replica, int32_t status)
 {
     struct vsr_io_replica *rep = replica_of(io, replica);
@@ -1392,7 +1395,8 @@ static void fetch_finish(struct vsr_io *io, uint32_t replica, int32_t status)
     /* The caller never saw the op: the core hears the library's status.
      * Bytes that failed verification are the source's damage (or the
      * transfer's), not this replica's: FAILED restarts discovery, where
-     * CORRUPT would latch VSR_FAILURE_SNAPSHOT here (123). */
+     * CORRUPT would latch VSR_FAILURE_SNAPSHOT here
+     * (decisions/snapshot-fetch). */
     op_complete(rep, entry, status == VSR_IO_CORRUPT ? VSR_IO_FAILED : status);
     entry_free(s, entry);
 }
@@ -1681,8 +1685,9 @@ int vsr_io_snapshots_serve(struct vsr_io *io, uint32_t stream,
     id.hi = request->snapshot_hi;
     id.lo = request->snapshot_lo;
     entry = entry_find(s, id);
-    /* A file is served once complete and published to the core: not while
-     * its CAPTURE is outstanding (a failed caller half discards it). */
+    /* A file is served once complete: not while its CAPTURE is outstanding
+     * (a failed caller half discards it). A fetched file is served once
+     * renamed, before its FETCH's caller half completes. */
     if (s->closed || entry == NULL ||
         (entry->state != VSR_IO_SNAPSHOT_WRITTEN &&
          entry->state != VSR_IO_SNAPSHOT_SYNCING &&

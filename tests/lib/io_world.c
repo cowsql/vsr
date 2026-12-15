@@ -26,9 +26,10 @@
 
 /*
  * The engine world of tests/lib/io_world.h. Memory: every engine, payload
- * pool, replica and tail lives in static banks, two per node, so an
- * abandoned engine's memory (a crash) is never reused by its successor
- * while a ring may still be tearing down, and never freed at all.
+ * pool, replica and tail lives in banks, two per node, mapped on first use
+ * and kept for the process, so an abandoned engine's memory (a crash) is
+ * never reused by its successor while a ring may still be tearing down,
+ * and never freed at all.
  */
 
 #define ENGINE_BYTES (2u << 20)
@@ -170,7 +171,8 @@ bool iow_match_opcode(void *opcode, const struct vsr_io_sqe *sqe)
            sqe->opcode == (uint8_t)(uintptr_t)opcode;
 }
 
-/* A call into the engine with the purity guard armed (decision 133). */
+/* A call into the engine with the purity guard armed
+ * (decisions/pure-engine-primitives). */
 #define PURE(node, call)                                                       \
     (pure_executor_arm(&(node)->pure), pure_end((node), (call)))
 
@@ -1867,7 +1869,8 @@ static bool pump_sources(struct iow_node *n)
             rc = PURE(n, vsr_io_submit(n->io, &event, 1, &consumed));
             s->closed = true;
             progress = true;
-            (void)rc; /* EINVAL: the stream ended first (decision 102). */
+            /* EINVAL: the stream ended first (decisions/stream-early-ends). */
+            (void)rc;
         }
     }
     return progress;
@@ -1931,7 +1934,8 @@ static void rail_end(struct iow_node *n, const struct vsr_io_stream_end *end)
 }
 
 /* A forwarded op and its rail descriptor, copied before any other engine
- * call can reuse the ring entry the descriptor lives in (decision 132). */
+ * call can reuse the ring entry the descriptor lives in
+ * (decisions/ready-made-loop). */
 struct op_copy {
     struct vsr_io_op op;
     union {

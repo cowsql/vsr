@@ -456,7 +456,8 @@ void vsr_reads_complete(struct vsr *v, struct vsr_operation *operation,
         state->slots[index].state = READ_FREE;
         vsr_protocol(v)->application_busy = false;
     }
-    /* SEND failures use the round's existing retry deadline. Immediate retry
+    /* A failed probe or acknowledgment SEND waits for the primary's round
+     * retry deadline (decisions/read-probe-retry-deadline). Immediate retry
      * here could spin forever when an adapter rejects every submission. */
 }
 

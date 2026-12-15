@@ -1696,8 +1696,9 @@ bool vsr_protocol_poll(struct vsr *v)
         } else {
             uint64_t next = p->notified_commit + 1;
             if (next < p->readable_begin) {
-                /* A durably published checkpoint already covers the
-                 * compacted prefix, whether or not its trim is durable yet. */
+                /* A checkpoint already covers the compacted prefix: a TRIM
+                 * follows a durable publication, and a RESTORE stores its
+                 * own checkpoint, whether or not either is durable yet. */
                 p->notified_commit = p->readable_begin - 1;
                 return true;
             }
@@ -1719,7 +1720,8 @@ bool vsr_protocol_poll(struct vsr *v)
     if (network_poll(v))
         return true;
     /* Cache pressure cannot consume the completion/proposal progress reserve.
-     * Eviction is safe once STORE owns the durable index, even before APPLY. */
+     * Eviction is safe once the entry's STORE has completed and the indexed
+     * store holds it, even before SYNC or APPLY. */
     if (v->lease_free_count <= v->reserved_leases + 2u ||
         vsr_protocol_available_bytes(v) < v->progress_bytes) {
         for (uint32_t i = 0; i < v->options.limits.log_cache_entries; ++i) {

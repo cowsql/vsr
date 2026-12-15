@@ -31,16 +31,16 @@
 #include <sys/socket.h>
 
 /*
- * io_uring executor (docs/io-implementation.md, "Executor: io_uring"): the
+ * io_uring executor (docs/design/io/uring.md): the
  * production implementation of struct vsr_io_executor_ops over one ring,
  * and one of the two modules that touch the kernel. Every operation's
- * semantics are the "Executor contract" of the implementation document;
+ * semantics are the "Executor contract" of the same document;
  * the conformance suite runs the same tests over this executor and over
  * the simulation.
  *
  * The ring is driven through the raw io_uring_setup, io_uring_enter and
- * io_uring_register syscalls (decision 52): no liburing, the UAPI header
- * above is the whole interface. It is created with SINGLE_ISSUER |
+ * io_uring_register syscalls (decisions/io-uring-baseline): no liburing, the
+ * UAPI header above is the whole interface. It is created with SINGLE_ISSUER |
  * DEFER_TASKRUN | COOP_TASKRUN | TASKRUN_FLAG | SUBMIT_ALL | NO_SQARRAY |
  * CQSIZE and the options' SQ/CQ sizes; SQPOLL replaces the three task-work
  * flags, which the kernel refuses to combine with it. The rings and the
@@ -54,9 +54,10 @@
  * registered after setup instead, and every enter and register call takes
  * the registered-ring path. Init then probes the opcode table
  * (IORING_REGISTER_PROBE) and the feature bits once and refuses an older
- * kernel with -ENOSYS (decision 53), also when setup itself refused a flag
- * the kernel does not know with -EINVAL (a plain ring's feature bits tell
- * that from bad options); nothing is probed after that. The
+ * kernel with -ENOSYS (decisions/io-uring-baseline; the checks reach Linux
+ * 6.15, open/uring-baseline-unchecked-features), also when setup itself
+ * refused a flag the kernel does not know with -EINVAL (a plain ring's feature
+ * bits tell that from bad options); nothing is probed after that. The
  * sparse file and buffer tables are registered by register_files() and
  * register_buffers() (once each, as the contract states), at most
  * options.file_slots and options.buffer_regions entries; buffer rings are
@@ -70,10 +71,12 @@
  * into the caller's buffers during the kernel's asynchronous teardown.
  *
  * Ring words: the head, tail, flags and array pointers below are computed
- * from the offsets setup returns. Words the kernel writes (SQ head, CQ
- * tail, SQ flags) are read with acquire loads and words this side writes
- * (SQ tail, CQ head, the buffer-ring tail) are published with release
- * stores, the pairing io_uring's shared-memory protocol requires; without
+ * from the offsets setup returns. The kernel's SQ head and CQ tail are read
+ * with acquire loads where they guard entries (a free SQ slot, a posted
+ * CQE); the SQ flags are a relaxed hint, read after a full fence where
+ * SQPOLL's NEED_WAKEUP must not be missed. Words this side writes (SQ tail,
+ * CQ head, the buffer-ring tail) are published with release stores, the
+ * pairing io_uring's shared-memory protocol requires; without
  * NO_SQARRAY there would be an index array, with it the SQE of ring index
  * i is sqes[i & mask].
  *
@@ -103,11 +106,11 @@
  * Zero-copy sends: a plain one is SEND_ZC, with IORING_RECVSEND_FIXED_BUF
  * for FIXED_BUFFER and IORING_SEND_VECTORIZED for VECTORED; the vectored
  * fixed-buffer one is SENDMSG_ZC with IORING_RECVSEND_FIXED_BUF and a
- * struct msghdr whose msg_iov is the record's vector array (decision 53:
- * the kernel accepts that combination on SEND_ZC only from 7.x, on
- * SENDMSG_ZC since 6.15). The msghdr is read when the kernel consumes the
- * SQE, so it lives in a table indexed like the SQ ring, exactly as the
- * timespec of TIMEOUT and TIMEOUT_UPDATE does.
+ * struct msghdr whose msg_iov is the record's vector array
+ * (decisions/io-uring-baseline: the kernel accepts that combination on SEND_ZC
+ * only from 7.x, on SENDMSG_ZC since 6.15). The msghdr is read when the kernel
+ * consumes the SQE, so it lives in a table indexed like the SQ ring, exactly as
+ * the timespec of TIMEOUT and TIMEOUT_UPDATE does.
  *
  * Kernel details the contract needs and the SQE fields do not give: a
  * DIRECT record naming its slot completes with 0 in the kernel, so the
@@ -117,12 +120,12 @@
  * the chain as the contract's LINK rule says; a BUFFER_SELECT receive
  * carries IORING_RECVSEND_POLL_FIRST, so the kernel selects its buffer at
  * a delivery and an empty ring is -ENOBUFS then, never at arming
- * (decision 65); GETSOCKOPT at a level other than SOL_SOCKET is refused
- * at translation with -EOPNOTSUPP, the only level the kernel's socket
- * command serves and the contract's rule for both executors (decision
- * 65). A zero-copy record the translation rejects completes exactly once
- * with the error and MORE clear, since the failure NOP has no
- * notification (decision 62).
+ * (decisions/executor-conformance-cases); GETSOCKOPT at a level other than
+ * SOL_SOCKET is refused at translation with -EOPNOTSUPP, the only level the
+ * kernel's socket command serves and the contract's rule for both executors
+ * (decisions/executor-conformance-cases). A zero-copy record the translation
+ * rejects completes exactly once with the error and MORE clear, since the
+ * failure NOP has no notification (decisions/zero-copy-completion-count).
  *
  * Contract values the executor decides itself, before any kernel call: a
  * record carrying the reserved user_data (below) makes submit_and_wait
@@ -133,7 +136,7 @@
  * table is registered, -EINVAL. update_buffer of a region a pending
  * record uses is a caller error the ring cannot detect: it returns 0 and
  * the kernel keeps the old registration alive until those records
- * complete (decision 65).
+ * complete (decisions/executor-conformance-cases).
  */
 
 /* One io_uring instance as the kernel shares it. The pointers address the
@@ -189,12 +192,14 @@ struct vsr_io_uring {
     int wake_fd;         /* eventfd written by wake(). */
     uint64_t wake_reads; /* Wake completions consumed. */
     uint32_t wake_armed; /* Multishot poll on wake_fd outstanding. */
-    uint32_t submitted;  /* Records submitted since init (stats). */
+    uint32_t submitted;  /* SQEs placed for records since init; unread. */
     struct vsr_io_uring_region *buffers; /* [options.buffer_regions] */
-    struct vsr_io_uring_group *groups;   /* Buffer rings by group id, up to
-                                            VSR_IO_URING_GROUPS. */
+    struct vsr_io_uring_group *groups;   /* Registered buffer rings, up to
+                                            VSR_IO_URING_GROUPS, found by
+                                            group id. */
     uint32_t groups_count;
-    int32_t failure; /* First fatal ring error; every call fails after. */
+    int32_t failure; /* First fatal ring error: submit_and_wait returns
+                        it from then on, reap no longer enters. */
     uint32_t files_registered;   /* Registered file table size; 0 none. */
     uint32_t buffers_registered; /* Registered buffer table size; 0 none. */
     struct vsr_io_uring_direct *directs; /* [directs_capacity] */

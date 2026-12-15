@@ -5,6 +5,7 @@
 #include "checked.h"
 #include "io/crc32c.h"
 #include "objects.h"
+#include "shapes.h"
 #include "validate.h"
 
 #include <stdalign.h>
@@ -18,8 +19,9 @@
  *
  * Topology knowledge is (epoch, view, primary, membership). A newer epoch
  * always replaces it. Within one epoch a reply's (view, primary) replaces an
- * older view, and a hint (vsr_client_learn, the seed) only fills a primary
- * that no reply has reported yet in that epoch ("witnessed").
+ * older view's, or the same view's when it names a primary, and a hint
+ * (vsr_client_learn, the seed) only fills a primary that no reply has
+ * reported yet in that epoch ("witnessed").
  */
 
 struct client_lane {
@@ -29,13 +31,14 @@ struct client_lane {
     uint64_t deadline;       /* PENDING/WAITING only; else NO_DEADLINE. */
     uint64_t replica;        /* Last target; kept across requests. */
     uint64_t epoch;          /* Routing epoch of the last attempt. */
-    const void *body;        /* NULL when IDLE or DETACHED. */
+    const void *body;        /* NULL unless PENDING or WAITING. */
     uint32_t type;
     uint32_t state;
     uint32_t attempts;
     uint32_t busy_streak;
     uint32_t stale; /* 1 after FAILED with STALE_REQUEST: begin refused
-                       until the lane is closed (decision 64). */
+                       until the lane is closed
+                       (decisions/stale-request-closes-lane). */
 };
 
 struct vsr_client {
@@ -129,7 +132,7 @@ static int plan_arena(const struct vsr_client_options *options,
     plan->size = sizeof(struct vsr_client);
     if (!add_slice(plan, options->lanes, sizeof(struct client_lane),
                    plan->alignment, &plan->lanes) ||
-        !add_slice(plan, options->members, sizeof(struct vsr_member),
+        !add_slice(plan, 1, vsr_shape_members_size(options->members),
                    alignof(struct vsr_member), &plan->members) ||
         !aligned_size(plan->size, plan->alignment, &plan->size)) {
         return VSR_ELIMIT;
@@ -171,7 +174,7 @@ static void copy_membership(struct vsr_client *client,
                             const struct vsr_membership *membership)
 {
     memcpy(client->members, membership->members,
-           (size_t)membership->count * sizeof(struct vsr_member));
+           vsr_shape_members_size(membership->count));
     client->membership = *membership;
     client->membership.members = client->members;
     client->known = true;
@@ -574,9 +577,13 @@ static int check_reply(const struct vsr_client *client,
     }
     int result = check_membership(client, client->arena_size,
                                   client->options.members, reply->membership);
-    if (result == VSR_ELIMIT && reply->membership->count > VSR_MAX_MEMBERS) {
-        /* Above the cap no replica sends it: malformed, not just large. */
-        result = VSR_EINVAL;
+    if (result == VSR_ELIMIT) {
+        /* Only the count exceeds the capacity when every other check passes;
+         * above VSR_MAX_MEMBERS no replica can hold the membership. */
+        result = check_membership(client, client->arena_size, VSR_MAX_MEMBERS,
+                                  reply->membership) == VSR_OK
+                     ? VSR_ELIMIT
+                     : VSR_EINVAL;
     }
     return result;
 }

@@ -4,9 +4,19 @@
 /* Fixed storage records: each holds a public descriptor and the inline
  * arrays its pointers aim at, sized by VSR_MAX_MEMBERS and VSR_MAX_SPANS.
  * The public struct is always the first member, so a record's address is its
- * public struct's address. Types and static assertions only. */
+ * public struct's address. Types, static assertions and one function. */
 
 #include "vsr.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+/* Bytes of an array of count members; count <= VSR_MAX_MEMBERS, so the
+ * product can't overflow. */
+static inline size_t vsr_shape_members_size(uint32_t count)
+{
+    return (size_t)count * sizeof(struct vsr_member);
+}
 
 struct vsr_shape_membership {
     struct vsr_membership membership; /* .members -> members */

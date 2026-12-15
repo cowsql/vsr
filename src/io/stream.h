@@ -9,12 +9,12 @@
 #include <stdint.h>
 
 /*
- * Bulk streams, both roles (docs/io-implementation.md, "Streams"). A stream
+ * Bulk streams, both roles (docs/design/io/stream.md). A stream
  * is a link of STREAM purpose plus this state machine. The requester dials,
  * sends the request frame and receives chunks; the source accepts, answers
  * STREAM_SERVE or serves the engine's own library request, and sends chunks
  * from caller buffers or from file ranges. There is no splice and no pipe
- * (docs/io-design.md decision 39): a FILE write is served by reading the
+ * (decisions/no-splice): a FILE write is served by reading the
  * range into pool slabs, stream_chunk_bytes at a time, with fixed-buffer
  * reads, and sending each slab as a chunk frame exactly like a BUFFERS
  * write. Flow control is credit: at most stream_window DATA ops outstanding
@@ -31,10 +31,11 @@
  * write order, and END goes out after the last chunk of the last write.
  *
  * Handles and op ids: the source's stream handle (STREAM_SERVE.stream,
- * named by WRITE and CLOSE) is generation << 32 | index, nonzero and never
- * reused for another stream. SERVE and DATA op ids carry their kind in the
- * top two bits (VSR_IO_STREAM_OP_*), so the engine routes a rail COMPLETE
- * by id alone: HANDSHAKE ids have those bits clear.
+ * named by WRITE and CLOSE) is generation << 32 | index, nonzero and not
+ * reused for another stream until the index's 30-bit generation wraps
+ * (open/stream-generation-wrap). SERVE and DATA op ids carry their kind in
+ * the top two bits (VSR_IO_STREAM_OP_*), so the engine routes a rail
+ * COMPLETE by id alone: HANDSHAKE ids have those bits clear.
  *
  * Caller leases: the engine emits no RELEASE op for its own event kinds.
  * The lease of a STREAM_OPEN ends with the stream's STREAM_END, the lease
@@ -52,11 +53,12 @@
  * file slot can be closed; it gets no WRITTEN.
  *
  * Timeouts: a stream that makes no progress (no frame received, no send
- * progress, no completion, no caller call) for handshake_timeout_ns ends
- * with RETRY on both sides (decision 56); the requester's clock also covers
- * the dial, the source's the SERVE at the caller and the drain of its
- * sends after CLOSE. Waiting for the caller's DATA completions after END
- * arrived is not timed.
+ * progress, no completion, no caller call) for handshake_timeout_ns (zero:
+ * no timeout) ends with RETRY on both sides
+ * (decisions/stream-inactivity-timeout); the requester's clock also covers
+ * the dial, the source's the SERVE at the caller, the drain of its sends
+ * after CLOSE and its linger after the END op. Waiting for the caller's DATA
+ * completions after END arrived is not timed.
  */
 
 /* Spans of one BUFFERS chunk: bounded so a chunk always fits the link's
@@ -109,7 +111,7 @@ struct vsr_io_stream_unit {
     uint32_t write;  /* Source: index of its write in the stream's ring. */
     uint32_t span;   /* BUFFERS: first span of the chunk... */
     /* Requester: the chunk's number in the stream; its low 16 bits are the
-     * unit field of the DATA op id (decision 100). */
+     * unit field of the DATA op id (decisions/stream-handles-and-op-ids). */
     uint32_t sequence;
     uint64_t span_offset; /* ...and the offset within it. */
     uint64_t offset;      /* Stream offset of the chunk. */
@@ -163,7 +165,7 @@ struct vsr_io_stream {
                            then lingers on its link until the requester's
                            close or the inactivity timer. */
     uint32_t closed;     /* Source: the caller's CLOSE was taken; a second
-                            one is EINVAL (decision 102). */
+                            one is EINVAL (decisions/stream-early-ends). */
     uint64_t end_offset; /* Link stream offset after the END frame. */
     uint64_t send_end;   /* Link stream offset after the last queued frame:
                             the kernel reads nothing of the stream's once
@@ -193,8 +195,8 @@ struct vsr_io_streams {
     uint32_t reserved;
 };
 
-/* ELIMIT beyond 65535 streams or a window of 65535 (the op id fields) or
- * on overflow. */
+/* ELIMIT beyond 65535 streams or a window beyond 65535 (the op id fields)
+ * or on overflow; EINVAL for a NULL argument. */
 int vsr_io_streams_size(const struct vsr_io_limits *limits, size_t *bytes,
                         size_t *alignment);
 void vsr_io_streams_init(struct vsr_io_streams *streams, void *memory,
@@ -211,13 +213,13 @@ uint64_t vsr_io_streams_handle(const struct vsr_io_streams *streams,
  * stream, or a closing engine; *index is the stream's index (the library
  * sets streams[index].replica). write is EINVAL for a handle that is not
  * an OPEN source stream, malformed buffers, or a caller stream's FILE range
- * on one of the engine's file slots (decision 103), AGAIN while
+ * on one of the engine's file slots (decisions/caller-file-slots), AGAIN while
  * stream_window writes are queued (resubmit after a WRITTEN). close is
  * EINVAL for a status outside enum vsr_io_status (the END frame's decoder
  * refuses it); it is OK once per accepted stream, OPEN or ended under the
  * caller (lost, timed out, cancelled, a file read failed) with its END op
  * still to come, and EINVAL after the caller's own close or refusal and
- * once the END op went out (decision 102). */
+ * once the END op went out (decisions/stream-early-ends). */
 int vsr_io_streams_open(struct vsr_io *io, uint64_t cookie,
                         const struct vsr_io_stream_open *open, uint64_t lease,
                         uint32_t owner, uint32_t *index);
@@ -227,9 +229,10 @@ int vsr_io_streams_write(struct vsr_io *io,
 int vsr_io_streams_close(struct vsr_io *io, uint64_t stream, int32_t status);
 /* Completions of SERVE and DATA ops (caller or library): EINVAL for an id
  * that is not outstanding. A SERVE completed with any status but OK
- * refuses the stream (END with RETRY, then the link closes). A DATA
+ * refuses the stream (END with RETRY, no END op; the source then lingers
+ * until the requester closes, decisions/stream-close-order). A DATA
  * completion re-arms the requester's inactivity clock until the END frame
- * (decision 97). */
+ * (decisions/stream-early-ends). */
 int vsr_io_streams_served(struct vsr_io *io, uint64_t op, int32_t status);
 int vsr_io_streams_data_done(struct vsr_io *io, uint64_t op);
 
@@ -239,26 +242,27 @@ int vsr_io_streams_data_done(struct vsr_io *io, uint64_t op);
  * them past the call. Returns false to leave the frame where it is, the
  * link then retries it at every poll (a window with no free unit, no free
  * stream, no room in the forwarded ring) and pauses its receive until
- * every byte it holds is carved (decision 99: the TCP window throttles
- * the source meanwhile); an inbound link is bound to its
+ * every byte it holds is carved (decisions/paused-stream-receive: the TCP
+ * window throttles the source meanwhile); an inbound link is bound to its
  * stream by setting links.links[link].stream at the request frame, which
  * also exempts it from the idle close. A frame the stream's state refuses
  * (a chunk at the source, a second request, a chunk at the wrong offset, a
  * malformed body) counts in frames_rejected and closes the link with
- * -EPROTO; the requester reports FAILED. */
+ * -EPROTO; the refusing side ends FAILED unless it was already ending. */
 bool vsr_io_streams_frame(struct vsr_io *io, uint32_t link, uint16_t kind,
                           const struct vsr_io_cursor *body, uint32_t slab);
 /* Link lifecycle from the link module. A late event for a stream that no
  * longer expects it is ignored. A loss ends the stream RETRY, CANCELLED
- * once the link module is shutting down (decision 101: vsr_io_close may
- * shut the links down before the streams). */
+ * once the link module is shutting down (decisions/stream-early-ends:
+ * vsr_io_close may shut the links down before the streams). */
 void vsr_io_streams_link_up(struct vsr_io *io, uint32_t stream);
 void vsr_io_streams_link_lost(struct vsr_io *io, uint32_t stream,
                               int32_t error);
 /* Send progress: called at every send completion and NOTIF of the
- * stream's link with its notified offset (unchanged at a zero-copy
- * result); releases the units up to it, retries a frame that got EBUSY
- * and emits the WRITTEN ops that became due. Never closes the link. */
+ * stream's link while it is established, with its notified offset
+ * (unchanged at a zero-copy result); releases the units up to it, retries
+ * a frame that got EBUSY and emits the WRITTEN ops that became due. Never
+ * closes the link. */
 void vsr_io_streams_sent(struct vsr_io *io, uint32_t stream,
                          uint64_t notified_offset);
 
@@ -267,10 +271,11 @@ void vsr_io_streams_sent(struct vsr_io *io, uint32_t stream,
  * and its link closes with -ETIMEDOUT. */
 void vsr_io_streams_deadline(struct vsr_io *io, uint32_t index, uint64_t now);
 /* Poll: chunking and sends, WRITTEN and END ops into the forwarded queue,
- * link closes and stream release. Prepare: file chunk reads. Complete:
- * read completions (slot kind STREAM). Shutdown: every stream ends with
- * CANCELLED (one already ending keeps its status); the engine is closed
- * once `active` is zero. Either shutdown may come first (decision 101). */
+ * and stream release once the link is gone. Prepare: file chunk reads.
+ * Complete: read completions (slot kind STREAM). Shutdown: every stream
+ * ends with CANCELLED (one already ending keeps its status); the engine is
+ * closed once `active` is zero. Either shutdown may come first
+ * (decisions/stream-early-ends). */
 void vsr_io_streams_poll(struct vsr_io *io, uint64_t now);
 void vsr_io_streams_prepare(struct vsr_io *io, struct vsr_io_sqe *sqes,
                             uint32_t capacity, uint32_t *count);

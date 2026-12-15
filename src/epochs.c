@@ -102,8 +102,9 @@ static bool learner(const struct vsr *v)
                VSR_MEMBER_NONE;
 }
 
-/* The local replica has sent EPOCH_STARTED for the current epoch, so its
- * promised coverage is already recoverable and retained. */
+/* The local replica is an installed member of the current epoch: it owes
+ * EPOCH_STARTED to both groups, and its promised coverage is already
+ * recoverable and retained. */
 static bool promised(const struct vsr *v)
 {
     const struct vsr_protocol *p = vsr_protocol_const(v);
@@ -391,8 +392,9 @@ int vsr_epochs_event(struct vsr *v, const struct vsr_event *event,
     }
     /* Under the authenticated crash-only model a known current/seed member
      * can report a later committed configuration even after intermediate
-     * descriptors have been compacted. This grants metadata knowledge only;
-     * the receiver remains TRANSFERRING until the complete prefix is checked. */
+     * descriptors have been compacted. This grants metadata knowledge only:
+     * the receiver fences the old epoch first when it lacks the boundary,
+     * and stays TRANSFERRING until the complete prefix is checked. */
     if (epoch->previous == NULL ||
         (member_role(&p->current, message->from) == VSR_MEMBER_NONE &&
          member_role(v->options.seed, message->from) == VSR_MEMBER_NONE) ||
@@ -558,9 +560,10 @@ bool vsr_epochs_poll(struct vsr *v)
     }
     if (e->stage == EPOCH_FENCE) {
         /* Missing state requires quorum recovery, and a membership learned
-         * meanwhile does not change that: the recovery restarts in this
-         * epoch, whatever history is locally present, and hands over the
-         * installation like the single-donor transfer below. */
+         * meanwhile does not change that: a member of a group with f > 0
+         * restarts the recovery in this epoch, whatever history is locally
+         * present, and hands over the installation like the single-donor
+         * transfer below. */
         if (vsr_transition_epoch_recover(v)) {
             e->transferring = true;
             e->stage = EPOCH_CATCHUP;
