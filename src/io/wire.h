@@ -479,6 +479,79 @@ struct vsr_io_wire_clients_trailer {
     uint32_t reserved; /* Zero. */
 };
 
+/* -------------------------------------------------------------------------
+ * Wire maxima
+ *
+ * The largest encodings of the fixed parts of the layouts above, from the
+ * caps of vsr.h, and the fixed terms of the codec's frame, record and segment
+ * limits. The terms that depend on limits (batch_entries, message_bytes,
+ * result_bytes, manifest_bytes) are added at run time by codec.c. A blob's
+ * bytes are never in a constant: they are counted by the limits.
+ * ---------------------------------------------------------------------- */
+
+/* Wire bytes of the members of a membership of count members. */
+static inline uint64_t vsr_io_wire_members_size(uint32_t count)
+{
+    return (uint64_t)count * sizeof(struct vsr_io_wire_member);
+}
+
+#define VSR_IO_WIRE_MAX(a, b) ((a) > (b) ? (a) : (b))
+
+/* A MEMBERSHIP of VSR_MAX_MEMBERS members. */
+#define VSR_IO_WIRE_MEMBERSHIP_MAX                                             \
+    (sizeof(struct vsr_io_wire_membership) +                                   \
+     VSR_MAX_MEMBERS * sizeof(struct vsr_io_wire_member))
+
+/* An EPOCH with two such memberships. */
+#define VSR_IO_WIRE_EPOCH_MAX                                                  \
+    (sizeof(struct vsr_io_wire_epoch) + 2 * VSR_IO_WIRE_MEMBERSHIP_MAX)
+
+/* An ENTRY without its blob bytes: the header, then a blob header with its
+ * padding, a membership of VSR_MAX_MEMBERS, or a check-epoch body. */
+#define VSR_IO_WIRE_ENTRY_MAX                                                  \
+    (sizeof(struct vsr_io_wire_entry) +                                        \
+     VSR_IO_WIRE_MAX(VSR_IO_WIRE_MAX(sizeof(struct vsr_io_wire_blob) +         \
+                                         (VSR_IO_WIRE_ALIGN - 1),              \
+                                     VSR_IO_WIRE_MEMBERSHIP_MAX),              \
+                     sizeof(struct vsr_io_wire_check_epoch)))
+
+/* A CHECKPOINT without its manifest bytes: the header, the largest epoch and
+ * the manifest's blob header. */
+#define VSR_IO_WIRE_CHECKPOINT_MAX                                             \
+    (sizeof(struct vsr_io_wire_checkpoint) + VSR_IO_WIRE_EPOCH_MAX +           \
+     sizeof(struct vsr_io_wire_blob))
+
+/* A PREPARE body before its entries: the header and the ENTRIES header. */
+#define VSR_IO_WIRE_PREPARE_FIXED                                              \
+    (sizeof(struct vsr_io_wire_prepare) + sizeof(struct vsr_io_wire_entries))
+
+/* A state chunk body before its entries and blob bytes: the header, the log
+ * state, an epoch, the ENTRIES header, and a checkpoint with its epoch and
+ * the padding of its manifest. */
+#define VSR_IO_WIRE_STATE_CHUNK_FIXED                                          \
+    (sizeof(struct vsr_io_wire_state_chunk) +                                  \
+     sizeof(struct vsr_io_wire_log_state) + VSR_IO_WIRE_EPOCH_MAX +            \
+     sizeof(struct vsr_io_wire_entries) +                                      \
+     sizeof(struct vsr_io_wire_checkpoint) + VSR_IO_WIRE_EPOCH_MAX +           \
+     sizeof(struct vsr_io_wire_blob) + (VSR_IO_WIRE_ALIGN - 1))
+
+/* A store record before its entries, blob bytes, client records and manifest
+ * bytes: the header, every change descriptor, a hard state with its epoch,
+ * two checkpoints and an identity. */
+#define VSR_IO_WIRE_RECORD_FIXED                                               \
+    (sizeof(struct vsr_io_wire_record) +                                       \
+     VSR_MAX_STORE_CHANGES * sizeof(struct vsr_io_wire_change) +               \
+     sizeof(struct vsr_io_wire_hard_state) + VSR_IO_WIRE_EPOCH_MAX +           \
+     2 * VSR_IO_WIRE_CHECKPOINT_MAX + sizeof(struct vsr_io_wire_identity))
+
+/* A segment header before its manifest bytes: the fixed part, the identity,
+ * the hard state with its epoch, the anchor and the CRC. */
+#define VSR_IO_WIRE_SEGMENT_FIXED                                              \
+    (sizeof(struct vsr_io_wire_segment) +                                      \
+     sizeof(struct vsr_io_wire_identity) +                                     \
+     sizeof(struct vsr_io_wire_hard_state) + VSR_IO_WIRE_EPOCH_MAX +           \
+     VSR_IO_WIRE_CHECKPOINT_MAX + sizeof(uint32_t))
+
 /* The layouts above are the contract; these checks pin them on every ABI
  * the library supports (LP64 little-endian). */
 _Static_assert(sizeof(struct vsr_io_wire_frame) == VSR_IO_FRAME_HEADER_BYTES,
@@ -526,5 +599,17 @@ _Static_assert(sizeof(struct vsr_io_wire_clients_header) == 64,
                "clients header is 64");
 _Static_assert(sizeof(struct vsr_io_wire_clients_trailer) == 16,
                "clients trailer is 16");
+
+/* The maxima, tied to their values at the caps of vsr.h. */
+_Static_assert(VSR_MAX_MEMBERS == 16 && VSR_MAX_STORE_CHANGES == 8,
+               "the wire maxima below are for these caps");
+_Static_assert(VSR_IO_WIRE_MEMBERSHIP_MAX == 272, "membership maximum");
+_Static_assert(VSR_IO_WIRE_EPOCH_MAX == 560, "epoch maximum");
+_Static_assert(VSR_IO_WIRE_ENTRY_MAX == 328, "entry maximum");
+_Static_assert(VSR_IO_WIRE_CHECKPOINT_MAX == 600, "checkpoint maximum");
+_Static_assert(VSR_IO_WIRE_PREPARE_FIXED == 16, "prepare fixed part");
+_Static_assert(VSR_IO_WIRE_STATE_CHUNK_FIXED == 1287, "state chunk fixed part");
+_Static_assert(VSR_IO_WIRE_RECORD_FIXED == 2064, "record fixed part");
+_Static_assert(VSR_IO_WIRE_SEGMENT_FIXED == 1308, "segment fixed part");
 
 #endif /* VSR_IO_WIRE_H */

@@ -123,7 +123,11 @@ metadata region holds, in this order:
 - the held STORE, SYNC and LOAD queues (`operations` each) and the load
   references (`operations * batch_entries`);
 - the ring pins (one per decode region) and the completion ring;
-- the copies of the logical state, and the log path (4096 bytes).
+- the copies of the logical state, and the log path (4096 bytes). The copies
+  are one `vsr_shape_epoch` for the hard state, then a
+  `vsr_shape_checkpoint` for the anchor and `manifest_bytes` for the manifest
+  copied out of the log record; the record's spare spans cover the anchor's
+  second span and its padding.
 
 The tail region is the ring (`cache_bytes`) followed by the two
 superblock blocks, aligned to the block or 4 KiB, whichever is larger. It
