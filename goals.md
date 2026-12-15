@@ -16,8 +16,8 @@ under 30 KB.
 After: split-docs
 
 **Problem.** A committed write that a client was told is OK can be lost, with
-never more than one member of three down, recovering or cut off at a time.
-`late-votes.md` holds the test and its output. In short:
+never more than one member of three down, recovering or cut off at a time. The
+test at the end of this goal shows it on the core of main. In short:
 
 1. Member V votes for view 4. The vote is delayed in the network.
 2. V crashes, loses its state, and recovers from the two others into view 0. It
@@ -55,14 +55,236 @@ count, or fix it.
 **Does not change.** Quorum sizes, and recovery with at most `f` members down.
 
 **Check.**
-- The test in `late-votes.md`, for both modes, and one with five members in
-  which the new primary never heard of V's restart.
-- The seeded scheduler keeps messages of a crashed member in flight and delivers
-  them after it recovered. With the fix taken out, it finds the loss.
+- The test below, for both modes, ending with a check that the eleventh write
+  survives. Another with five members, in which the new primary never heard of V's
+  restart.
+- The seeded scheduler holds some view-change messages back until their sender has
+  crashed and recovered. With the fix taken out, a stated number of seeds finds the
+  loss.
 - A view change still completes when every member has restarted once.
 
 **Documents.** "Restart and persistence" and "Preparation and view change" in
-`docs/protocol.md`, the message shapes, `VSR_IO_WIRE_VERSION`.
+`docs/protocol.md`, the message shapes, `VSR_IO_WIRE_VERSION`, and `VSR_IO_STORE_FORMAT` if the fix
+stores anything. The project writes no compatibility code.
+
+**The test.** It uses `tests/lib/memory_cluster`, the core alone, and chooses which
+message arrives when. It aborts at its last request, in the harness's check that all
+members executed the same history. To lose the disk under `VSR_DURABLE` the harness
+needs a new ability: for the run behind this goal, `mem_store_crash` was changed to
+set `store->durable = 0`, and the test was run with `DURABLE` set.
+
+```c
+/* A DO_VIEW_CHANGE sent before a crash must not count after its sender has
+ * recovered into an older view. Three members, f = 1, never more than one of
+ * them down, recovering or unreachable at a time. Messages are only delayed
+ * or lost. */
+#include "config.h"
+
+#include "lib/check.h"
+#include "lib/memory_cluster.h"
+
+#include <inttypes.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* OLD is the primary of view 0, NEW the primary of view 4. */
+enum { OLD, NEW, VOTER, N };
+
+static struct mem_cluster *cluster;
+static struct mem_node *nodes[N];
+static uint64_t now;
+static bool release_call;  /* NEW's view-4 call reaches VOTER. */
+static bool release_votes; /* Every delayed view-4 message arrives. */
+static bool hide_commit;   /* NEW and VOTER miss OLD's newest commitment. */
+static bool cut_old;
+
+static struct vsr_status status(int i)
+{
+    struct vsr_status s;
+    vsr_get_status(mem_node_core(nodes[i]), &s);
+    return s;
+}
+
+static void show(const char *what)
+{
+    static const char *const names[N] = {"OLD", "NEW", "VOTER"};
+    printf("%-50s", what);
+    for (int i = 0; i < N; i++) {
+        struct vsr_status s = status(i);
+        printf(" | %s state %u view %" PRIu64 " committed %" PRIu64, names[i],
+               (unsigned)s.state, s.view, s.committed);
+    }
+    printf("\n");
+    fflush(stdout);
+}
+
+/* 1 deliver, 0 keep in the network, -1 lose. */
+static int rule(const struct vsr_message *m, uint64_t to)
+{
+    if (cut_old && (m->from == 1 || to == 1))
+        return -1;
+    if (m->view >= 1 && m->view <= 3)
+        return -1;
+    if (m->view == 4 && !release_votes)
+        return release_call && to == 3 && m->from == 2 &&
+               m->type == VSR_MSG_START_VIEW_CHANGE;
+    if (hide_commit && m->from == 1 &&
+        (m->type == VSR_MSG_PREPARE || m->type == VSR_MSG_COMMIT)) {
+        if (to == 2)
+            return -1;
+        if (m->type == VSR_MSG_COMMIT && m->number >= 11)
+            return -1;
+        if (m->type == VSR_MSG_PREPARE &&
+            ((const struct vsr_prepare *)m->body)->committed >= 11)
+            return -1;
+    }
+    return 1;
+}
+
+static void pump(void)
+{
+    for (size_t turn = 0; turn < 200000; turn++) {
+        bool progress = false;
+        for (int i = 0; i < N; i++) {
+            const struct mem_step s = mem_node_event(nodes[i], NULL);
+            if (s.emitted || (s.flags & VSR_UPDATE_MORE))
+                progress = true;
+            for (size_t j = 0; j < mem_node_effects(nodes[i]); j++) {
+                if (mem_node_complete(nodes[i], j, VSR_IO_OK)) {
+                    progress = true;
+                    break;
+                }
+            }
+        }
+        for (size_t i = 0; i < mem_cluster_messages(cluster); i++) {
+            uint64_t to;
+            const struct vsr_message *m = mem_cluster_message(cluster, i, &to);
+            int r = rule(m, to);
+            if (r == 0)
+                continue;
+            if (r < 0) {
+                mem_cluster_drop(cluster, i);
+                progress = true;
+                break;
+            }
+            if (mem_cluster_deliver(cluster, i)) {
+                progress = true;
+                break;
+            }
+        }
+        mem_cluster_check(cluster);
+        if (!progress)
+            return;
+    }
+    CHECK(false);
+}
+
+static void tick(int i)
+{
+    for (int k = 0; k < 1000; k++)
+        if (mem_node_time(nodes[i], now).consumed == 1)
+            return;
+    CHECK(false);
+}
+
+static void run(int count, int only)
+{
+    for (int k = 0; k < count; k++) {
+        now++;
+        for (int i = 0; i < N; i++)
+            if (only < 0 || only == i)
+                tick(i);
+        pump();
+    }
+}
+
+static bool request(int at, uint64_t client, uint64_t number, const char *text)
+{
+    struct vsr_span span = {text, strlen(text)};
+    struct vsr_blob body = {&span, span.size, 1, 0};
+    uint64_t route = client * 1000 + number;
+    struct vsr_request rq = {
+        {{client, 1}, number}, 0, VSR_REQUEST_COMMAND, 0, &body};
+    struct vsr_event event = {VSR_EVENT_REQUEST, 0, route, &rq, 1};
+    (void)mem_node_event(nodes[at], &event);
+    pump();
+    run(4, -1);
+    for (size_t i = mem_node_replies(nodes[at]); i > 0; i--) {
+        uint64_t answered;
+        const struct vsr_reply *reply =
+            mem_node_reply(nodes[at], i - 1, &answered);
+        if (answered == route)
+            return reply->status == VSR_REPLY_OK;
+    }
+    return false;
+}
+
+static void crash_and_recover(int i, uint64_t incarnation)
+{
+    mem_node_crash(nodes[i]);
+    CHECK(mem_node_restart(nodes[i], (struct vsr_id){incarnation, 1}) ==
+          VSR_OK);
+    tick(i);
+    pump();
+    for (int k = 0; k < 60 && status(i).state != VSR_STATE_NORMAL; k++)
+        run(1, -1);
+    show("  after the crash");
+    CHECK(status(i).state == VSR_STATE_NORMAL);
+    CHECK(status(i).view == 0);
+}
+
+int main(void)
+{
+    const struct vsr_member members[N] = {{1, VSR_MEMBER_FULL, 0},
+                                          {2, VSR_MEMBER_FULL, 0},
+                                          {3, VSR_MEMBER_FULL, 0}};
+    const struct vsr_membership membership = {0, members, N, 1};
+    cluster = mem_cluster_create();
+    for (int i = 0; i < N; i++) {
+        struct vsr_options o = mem_options((uint64_t)i + 1, &membership);
+        o.durability = getenv("DURABLE") ? VSR_DURABLE : VSR_REPLICATED;
+        nodes[i] = mem_cluster_add(cluster, &o);
+    }
+    for (int i = 0; i < N; i++)
+        tick(i);
+    pump();
+    for (uint64_t k = 1; k <= 10; k++)
+        CHECK(request(OLD, 50, k, "first"));
+    run(12, -1);
+    show("ten writes answered");
+
+    for (int k = 0; k < 600 && status(NEW).view < 4; k++)
+        run(1, NEW);
+    show("NEW timed out into view 4, its call is delayed");
+    crash_and_recover(NEW, 900);
+
+    release_call = true;
+    pump();
+    release_call = false;
+    CHECK(status(VOTER).view == 4);
+    show("VOTER got the call and voted, the vote is delayed");
+    crash_and_recover(VOTER, 901);
+
+    hide_commit = true;
+    CHECK(request(OLD, 60, 1, "PRECIOUS"));
+    show("the eleventh write is answered OK");
+
+    cut_old = true;
+    release_votes = true;
+    pump();
+    for (int k = 0; k < 200 && !(status(NEW).state == VSR_STATE_NORMAL &&
+                                 status(NEW).view >= 4);
+         k++)
+        run(1, NEW);
+    show("OLD is cut off, the delayed vote arrives");
+    (void)request(NEW, 70, 1, "OTHER"); /* Aborts in the history check. */
+    show("another client writes");
+    mem_cluster_destroy(cluster);
+    return 0;
+}
+```
 
 ## backup-down: Keep replying while a member is down
 After: split-docs
@@ -281,9 +503,12 @@ the space changes nothing.
 - *Reads and checkpoints.* A cold read, a base load or a SNAPSHOT_SYNC that fails
   for a passing reason is retried, or the checkpoint is given up. None fails the
   replica.
-- *`VSR_REPLICATED`.* A member whose disk fails goes on from memory, within the
-  log's limits, and writes a fresh log once the disk works.
-- `on_write_error` goes away.
+- *Both modes hold back alike.* Under `VSR_REPLICATED` a STORE still completes before
+  its write, but once `write_behind_bytes` are unwritten, further STOREs are held and
+  the member takes no new write until the disk works. It never goes on from memory
+  alone: that would let an outage of the whole group lose everything since the disks
+  filled. One member with a full disk doesn't stop the others.
+- `on_write_error` goes away, and with it the memory-only mode.
 
 **Does not change.** `VSR_DURABLE` never acknowledges what isn't flushed. Damage
 found while running still stops that replica; `restart` brings it back.
@@ -293,13 +518,16 @@ for any time, and a failed flush after which a crash loses the data even if a
 later flush succeeds. Today it keeps that data, so the second point would pass
 untested. Then, for ENOSPC and EIO, in both modes, on one node and on all:
 - no replica fails, and answers resume once the fault ends, with no restart;
-- no operation that was answered is lost, also with a crash after the fault;
+- no operation that was answered is lost, also with a crash of one member after the
+  fault;
+- with every disk full, writes stop after about `write_behind_bytes` more per member,
+  under `VSR_REPLICATED` too;
 - the same during a checkpoint, with `max_entries` reached, and with a log that
   can't grow.
 
 **Documents.** Decisions `tail-ring`, `blocks-never-rewritten`, `no-split-writes`,
 `store-completes-before-write`, `freeing-floor` and `snapshot-sync-and-drop`; the
-table of non-OK results in `docs/vsr-api.md`; `on_write_error` in
+memory-only mode in `docs/design/io/store.md` and `store-format.md`; the table of non-OK results in `docs/vsr-api.md`; `on_write_error` in
 `include/vsr-io.h`.
 
 ## storage-step-down: A node with a stuck disk lets others lead
@@ -316,7 +544,9 @@ view in memory. Once its disk heals, its first act is to remove a healthy primar
   as primary. Silence is always safe.
 - A member that can't store neither starts a view change nor raises its view by a
   timeout. It drops PREPAREs it can't keep and goes on taking other messages.
-- While fewer than a quorum can store, no member changes views over and over.
+- While fewer than a quorum can store, no member changes views over and over. Writes
+  wait for the disks, and a request gets BUSY rather than no answer. Causal reads are
+  still answered.
 - With a hung disk, a replica still answers what it has in memory. Hot loads pass
   a hung cold read. `vsr_io_detach` stays `EBUSY` while the kernel holds a write,
   and the host may end the process.
@@ -326,8 +556,8 @@ view in memory. Once its disk heals, its first act is to remove a healthy primar
 
 **Check.** For a hang, ENOSPC and EIO, in both modes: on one backup the group keeps
 answering; on the primary another takes over; on all nodes the view stays within
-one of where it was, and answers resume once the fault ends. A backup whose disk
-heals leaves the view alone.
+one of where it was, requests get BUSY, causal reads are answered, and writes resume
+once the fault ends. A backup whose disk heals leaves the view alone.
 
 **Documents.** The status in `docs/vsr-api.md` and `include/vsr.h`.
 
@@ -372,76 +602,8 @@ the dial timeout plus the longest backoff.
 **Documents.** `decisions/executor-contract-conformance`, the executor contract in
 `include/vsr-io.h`.
 
-## cold-start: A replicated group comes back after an outage of all its nodes
-After: late-votes, backup-down, restart, busy-loops, storage-step-down
-
-**Problem.** Under `VSR_REPLICATED` a restarted member recovers from `q = n - f`
-others that are NORMAL. With more than `f` members recovering at once that never
-happens again, even with every disk intact. One power cut does this to a whole
-group.
-
-**Rule.** The group comes back by itself with what the disks kept. The mode gives
-up durability, not availability: operations answered shortly before the outage may
-be gone, and vsr says so.
-
-**Change.** A new round, run only when ordinary recovery is impossible:
-- *When.* Every member has answered, and the members that are stuck are more than
-  `f`. Stuck means RECOVERING without the `q` answers it needs: a member that has
-  them will finish. An operator may name a member that is gone for good. It then
-  counts as stuck and its answer isn't waited for, as long as `q` others take part.
-  Two halves of a group can't both have `q`, so one call on one node is enough.
-- *An answer is a promise.* Until the round ends or is given up, the member doesn't
-  vote, commit or finish an ordinary recovery. The design says how a round that is
-  given up frees it.
-- *What wins.* The best offer by `(epoch, last_normal_view, log_end)`. A history
-  whose installation hadn't finished is marked as such, as its `last_normal_view`
-  doesn't describe it. An offer counts only if its checkpoint can be installed from
-  some member.
-- *No empty start.* A member whose store was missing or set aside says so and
-  offers nothing. With more than `f` of those, the round waits for the operator.
-- *A number of its own.* The last views may be gone from every disk, so "the next
-  view" may have been used. The group goes on under a restart number that orders
-  before the view, is stored in the hard state and is carried by every message. The
-  members flush it before they go on: the one time this mode waits for a flush. A
-  new epoch with the same members may serve as that number, if the design shows it
-  safe.
-- *Members that come late*, learners included, whether they restarted or were only
-  cut off: they drop their log, commitment and application state and rebuild from
-  the group. Today a commitment never goes back, and such a member would fail at
-  every start. List each fence this relaxes.
-- *Reporting.* The status gives the restart number and the position from which
-  operations may be gone.
-- *Clients.* See the open questions.
-
-Settle in the design, before any code: a crash during the round, and an outage in
-the middle of a membership change.
-
-**Does not change.** Recovery with at most `f` members down. `VSR_DURABLE` never does
-this by itself.
-
-**Check.** `memory_cluster` first gains a crash that keeps a chosen part of the
-unflushed writes: today it loses them all. Its history checks, and those of
-`io_world`, start a new history at a reported restart.
-- All members restart at once, and `f + 1` of them, with disks intact: the group
-  answers again.
-- With the latest writes lost, differently on each node: all members end with one
-  history, which is the surviving history of one of them. If some member never went
-  down and all answered, no committed operation is lost.
-- With `f` members restarting and all reachable, the round never starts, under any
-  schedule tried.
-- One member is gone for good and another restarts: with the operator's word the
-  group answers again.
-- A member that returns late with a longer history follows the group.
-- A crash of any member at any step, then a restart: the round finishes.
-- Every store is missing: nothing starts without the operator.
-
-**Documents.** "Replicated mode cannot recover from loss of all" in
-`docs/design/model.md`, "Restart and persistence" in `docs/protocol.md`, the start
-table of `docs/vsr-api.md`, the history checks in `docs/design/testing.md`,
-`VSR_IO_WIRE_VERSION` and `VSR_IO_STORE_FORMAT`.
-
 ## random-io: Random fault testing of the whole I/O stack
-After: known-bugs, engine-shortage, cold-start
+After: storage-step-down, engine-shortage
 
 First half of `open/test-io-cluster-scheduler`. Closes
 `open/store-status-durable-replicated`.
@@ -455,12 +617,14 @@ simulated world: three to five nodes, random requests, crashes and restarts,
 partitions, disks that fill up, fail or hang and then recover, damaged files on at
 most `f` members, kernel shortages, network faults and checkpoints. Draw the sizes
 too, with commands from 64 bytes to one slab. Run both durability modes. Outages of
-the whole group are drawn too. One seed replays a run exactly.
+the whole group are drawn under `VSR_DURABLE` only. Under `VSR_REPLICATED` at most `f`
+members are down or recovering at once, since such a group can't yet come back from
+more; a later milestone adds that. One seed replays a run exactly.
 
 The program lands first with the faults that pass. A seed that fails becomes an open
 record with its replay command, and a change of its own.
 
-**Check.** After every action, with a new history at each reported cold start:
+**Check.** After every action:
 - each command executes once, and all replicas agree at equal positions;
 - what the simulated disk had flushed before a crash is recovered after it;
 - a replica fails only with CORRUPT, after damage was drawn for its files, and no
@@ -470,9 +634,8 @@ Once faults stop, every crashed node catches up and requests are answered. They 
 also answered with one member still down, once the others are NORMAL.
 
 It runs in `make check` with a few seeds. With any one of these bugs put back, 1,000
-seeds find it: the late vote, the dead-backup wait, the unsynced directory, the
-missing rewrite after a failed flush, the fatal ACCEPT. The pull request names the
-seeds.
+seeds find it: the dead-backup wait, the unsynced directory, the missing rewrite after
+a failed flush, the fatal ACCEPT. The pull request names the seeds.
 
 ## random-io-clients: Random testing with real clients
 After: random-io
@@ -485,8 +648,8 @@ Closes `open/decide-route-compares-older-entry`.
 key-value application of `examples/kv.c`, clients that crash with and without their
 saved state, and linearizable and causal reads.
 
-**Check.** Between cold starts, what the clients saw is checked key by key against a
-simple model of the store, with a stated bound on open requests: every history is
+**Check.** What the clients saw is checked key by key against a simple model of the
+store, with a stated bound on open requests: every history is
 linearizable, and each request executes at most once across retries, redirects and
 client restarts. It runs in `make check` with a few seeds.
 
