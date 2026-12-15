@@ -9,8 +9,8 @@
  *
  * One owner thread per instance; no overlapping/reentrant calls, callbacks,
  * I/O, clock reads, randomness, or hidden allocation. All external work is
- * represented by operations and completed by events. See DESIGN.md for protocol
- * invariants and docs/vsr-api.md for adapter contracts.
+ * represented by operations and completed by events. See docs/design/model.md for
+ * protocol invariants and docs/vsr-api.md for adapter contracts.
  *
  * These are naturally aligned, host-side logical views, NOT wire/disk structs.
  * The adapter owns framing, encoding, checksums, authentication, compression,

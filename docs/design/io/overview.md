@@ -1,7 +1,7 @@
 # I/O layer overview
 
 Covers: `include/vsr-io.h`
-Contract: `include/vsr-io.h`; `README.md` "Integration"
+Contract: `include/vsr-io.h`
 Tests: `tests/integration/engine.c`, `tests/integration/uring_faults.c`, `tests/integration/uring_smoke.c`
 
 ## Purpose

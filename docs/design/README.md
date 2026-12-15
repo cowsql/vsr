@@ -3,15 +3,17 @@
 This tree describes the code on `main` for the people and agents who change
 it.
 
-- The public contract stays where users look for it: `README.md`,
-  `DESIGN.md`, `include/*.h`, `docs/protocol.md` and `docs/vsr-api.md`.
-  This tree links to it and does not repeat it.
-- [AGENTS.md](../../AGENTS.md) says how to work with these documents.
+- The public contract stays where users look for it: `include/*.h`,
+  `docs/protocol.md` and `docs/vsr-api.md`. The failure model and the
+  guarantees behind it are in [model.md](model.md). The area docs link to
+  these and do not repeat them.
+- [DESIGN.md](../../DESIGN.md) says how to work with these documents.
 
 ## Layout
 
 | Path | Holds |
 | --- | --- |
+| `model.md` | the failure model and the guarantees every area relies on |
 | `core/` | the core: `src/*.c`, `include/vsr.h` |
 | `io/` | the I/O layer: `src/io/`, `include/vsr-io.h` |
 | `client.md` | the client: `src/client/`, `include/vsr-client.h` |
@@ -57,8 +59,9 @@ Then it has these sections:
 An area doc is written in the present tense, with no history and no plans.
 
 A doc may cover no files when another doc of its area links to it. One
-example is a store's on-disk format, linked from the store's doc. Its
-`Covers:` line then quotes no path.
+example is a store's on-disk format, linked from the store's doc. `model.md`
+covers none either, since every area relies on it. The `Covers:` line of
+such a doc quotes no path.
 
 ## Decisions
 
@@ -134,7 +137,8 @@ can read it whole:
 | Files | Limit |
 | --- | --- |
 | records in `decisions/` and `open/` | 8 KiB |
-| `AGENTS.md` | 16 KiB |
+| `AGENTS.md` | 4 KiB |
+| `DESIGN.md` and `CODING.md` | 8 KiB |
 | any other Markdown file | 40 KiB |
 
 A document that would pass its limit splits. A list that would grow with

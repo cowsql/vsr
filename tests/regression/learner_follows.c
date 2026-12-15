@@ -10,8 +10,9 @@
  * A warmed learner transferred state once, at join, and then neither
  * received PREPARE/COMMIT nor rediscovered: its committed and applied
  * positions stayed where warm-up left them, and it learned later epochs only
- * once a reconfiguration named it. DESIGN.md makes warm-up exist to reduce
- * the transfer required at the boundary, so warm-up must be continuous.
+ * once a reconfiguration named it. docs/design/model.md makes warm-up exist
+ * to reduce the transfer required at the boundary, so warm-up must be
+ * continuous.
  *
  * An idle learner, full or witness, must keep up with commands committed
  * after its join, follow a later epoch it was not named in and reach STEADY

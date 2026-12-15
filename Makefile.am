@@ -373,11 +373,11 @@ endif
 EXTRA_DIST = \
   bootstrap vsr.pc.in .clang-format .clang-tidy .editorconfig .gitignore \
   .github/workflows/ci.yml \
-  README.md DESIGN.md docs/protocol.md docs/vsr-api.md docs/development.md \
+  README.md docs/protocol.md docs/vsr-api.md docs/development.md \
   examples/README.md \
   src/io/uapi/README.md tests/README.md tests/regression/README.md \
   tests/benchmark/README.md \
-  AGENTS.md CLAUDE.md tools/docs docs/design
+  AGENTS.md CLAUDE.md CODING.md DESIGN.md tools/docs docs/design
 
 # Ask Clang for matching tools, including Debian's versioned installations.
 # Override with e.g. make format-check CLANG_FORMAT=clang-format-18.

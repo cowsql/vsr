@@ -27,7 +27,7 @@ host overwrites its output array ([include/vsr.h](../../../include/vsr.h),
 working arrays it reuses while operations are outstanding (its batch and
 result arrays, its log cache), so the graph cannot point into them. Large
 payloads stay in adapter-owned pools: the core "may copy small metadata but
-does not flatten payloads" ([DESIGN.md](../../../DESIGN.md), "Memory,
+does not flatten payloads" ([model.md](../model.md), "Memory,
 scheduling, and failure"), and a lease pin keeps them alive without a copy.
 
 Rejected: copying payload bytes with the descriptors. The design rules it

@@ -9,7 +9,7 @@ Tests: `tests/unit/memory.c`, `tests/unit/memory_watch.c`, `tests/unit/random.c`
 This doc describes how vsr is tested: the test layers, the oracles each
 layer checks, the shared harnesses in `tests/lib/`, and what each layer
 proves and what it leaves unproved. It also holds the validation matrix:
-the obligations of `DESIGN.md` and the tests that meet them.
+the obligations of [model.md](model.md) and the tests that meet them.
 
 Other documents hold the rest:
 
@@ -457,8 +457,8 @@ The compiler, sanitizer, static-analysis and distribution checks of
 
 ### Coverage of the validation matrix
 
-The matrix combines the last paragraph of `DESIGN.md` "Memory, scheduling,
-and failure" with the fault matrix above. "Scheduler" is
+The matrix combines the last paragraph of [model.md](model.md) "Memory,
+scheduling, and failure" with the fault matrix above. "Scheduler" is
 `tests/fuzzy/scenario.c` with its profile flags. The host oracles H1 to H10
 run on every action of every scheduler run and of every test over
 `tests/lib/memory_cluster`.

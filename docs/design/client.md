@@ -1,7 +1,7 @@
 # Client
 
 Covers: `include/vsr-client.h`, `src/client/client.c`
-Contract: `include/vsr-client.h`; `DESIGN.md` "Client and read semantics"; `docs/vsr-api.md` "Requests, replies, and reads"
+Contract: `include/vsr-client.h`; `docs/design/model.md` "Client and read semantics"; `docs/vsr-api.md` "Requests, replies, and reads"
 Tests: `tests/unit/client.c`
 
 ## Purpose
@@ -31,7 +31,7 @@ Clients are topology-aware and nodes never forward
 
 What a client must do and what each reply means are the public contract:
 [vsr-client.h](../../include/vsr-client.h),
-[DESIGN.md](../../DESIGN.md) "Client and read semantics",
+[model.md](model.md) "Client and read semantics",
 [vsr-api.md](../vsr-api.md) "Requests, replies, and reads" and
 [protocol.md](../protocol.md). This doc says how `src/client/client.c`
 carries it out.

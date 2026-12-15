@@ -148,7 +148,8 @@ lanes across its restarts.
 
 ## Documentation and checks
 
-- [Design](DESIGN.md): assumptions, invariants, and performance constraints.
+- [Model](docs/design/model.md): the failure model, guarantees, and performance
+  constraints.
 - [Public header](include/vsr.h): types, lifetimes, limits, and function contracts.
 - [Protocol contract](docs/protocol.md): quorums, message validation, recovery,
   reads, and membership transitions.

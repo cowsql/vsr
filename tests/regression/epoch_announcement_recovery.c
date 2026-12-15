@@ -10,8 +10,9 @@
  * quorum recovery, and recovery preserves the greatest known committed prefix
  * (docs/protocol.md "Restart and persistence": "Missing state requires quorum
  * recovery"; "A newly learned view or epoch invalidates incompatible responses
- * and restarts validation"; DESIGN.md "Replication and recovery": "Missing
- * durable storage also requires quorum recovery").
+ * and restarts validation"; docs/design/model.md "Replication and recovery":
+ * "Missing durable storage under VSR_START_RECOVER also requires quorum
+ * recovery").
  *
  * Origin: tests/fuzzy/cluster 108 1 600 quiet 127. There a full member that
  * had committed 16 operations crashed with an empty store, restarted with its

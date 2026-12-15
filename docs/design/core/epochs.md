@@ -1,7 +1,7 @@
 # Epochs
 
 Covers: `src/epochs.c`, `src/epochs.h`
-Contract: `include/vsr.h`; DESIGN.md "Membership and state availability"; docs/protocol.md "Authority and quorums", "Epoch handoff and witnesses"; docs/vsr-api.md "Initialization", "Requests, replies, and reads", "Log and checkpoint transfer"
+Contract: `include/vsr.h`; docs/design/model.md "Membership and state availability"; docs/protocol.md "Authority and quorums", "Epoch handoff and witnesses"; docs/vsr-api.md "Initialization", "Requests, replies, and reads", "Log and checkpoint transfer"
 Tests: `tests/integration/epochs.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/next_epoch_before_steady.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/fuzzy/cluster.c`
 
 ## Purpose
@@ -18,7 +18,7 @@ into a given epoch complete (`CHECK_EPOCH`).
 
 The rules it implements are the public contract's:
 [docs/protocol.md "Epoch handoff and witnesses"](../../protocol.md#epoch-handoff-and-witnesses)
-and [DESIGN.md "Membership and state availability"](../../../DESIGN.md#membership-and-state-availability).
+and [model.md "Membership and state availability"](../model.md#membership-and-state-availability).
 This document describes how `src/epochs.c` carries them out. It does not
 restate them.
 
