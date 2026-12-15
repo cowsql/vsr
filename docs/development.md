@@ -44,11 +44,16 @@ cd build/asan
 make -j"$(nproc)" check
 ```
 
-Defaults are `-O1 -g3`, strict warnings, frame pointers and supported stack/linker
-hardening. Compiler probes enable extra checks for bounds, conversions,
-uninitialized values, format strings, lifetimes and suspicious control flow.
-GCC also enables `-fanalyzer`; Clang analysis runs via `make analyze`.
-Optimized builds enable libc fortification, including level 3 where supported.
+Defaults are `-g3`, strict warnings, frame pointers and supported stack/linker
+hardening. The library builds at `-O1`, and the tests and examples at `-O0`,
+which compiles them several times faster but runs a test's own code slower.
+Setting `CFLAGS` replaces `-g3` and both levels: for a long seeded campaign or
+`make fuzz`, configure a separate directory with `CFLAGS='-O1 -g3'`.
+
+Compiler probes enable extra checks for bounds, conversions, uninitialized
+values, format strings, lifetimes and suspicious control flow. GCC also enables
+`-fanalyzer`; Clang analysis runs via `make analyze`. Optimized builds enable
+libc fortification, including level 3 where supported.
 Include generated `config.h` before system headers in implementation files.
 The size-arithmetic helpers in `src/checked.h` are declared `warn_unused_result`
 and `nonnull`: callers must check the result and pass a non-null output.

@@ -1,13 +1,15 @@
 ACLOCAL_AMFLAGS = -I m4
 
 AM_CPPFLAGS = -I$(top_srcdir)/include -I$(top_srcdir)/src -I$(top_srcdir)/tests
-AM_CFLAGS = $(VSR_CFLAGS) $(VSR_INSTRUMENT_CFLAGS)
+# For the tests and examples; the library sets its own below.
+AM_CFLAGS = $(VSR_CFLAGS) $(VSR_INSTRUMENT_CFLAGS) $(VSR_PROGRAM_OPT)
 AM_LDFLAGS = $(VSR_LDFLAGS) $(VSR_INSTRUMENT_LDFLAGS)
 
 # One static library holds the core, the I/O layer, the simulation and the
 # client bookkeeping; it depends on libc alone.
 lib_LIBRARIES = src/libvsr.a
 LIBVSR = src/libvsr.a
+src_libvsr_a_CFLAGS = $(VSR_CFLAGS) $(VSR_INSTRUMENT_CFLAGS) $(VSR_LIBRARY_OPT)
 include_HEADERS = include/vsr.h include/vsr-io.h include/vsr-sim.h \
   include/vsr-client.h
 pkgconfigdir = $(libdir)/pkgconfig
