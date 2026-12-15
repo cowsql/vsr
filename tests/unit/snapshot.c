@@ -652,7 +652,7 @@ static bool dir_apply(struct engine *e, const struct vsr_io_sqe *sqe,
             }
             memcpy(mutable_of(sqe->addr), f->data + sqe->offset,
                    end - sqe->offset);
-            *result = (int32_t)(end - sqe->offset + SLAB_BYTES);
+            *result = (int32_t)(end - sqe->offset + (uint64_t)SLAB_BYTES);
             return true;
         }
         if (pool && strcmp(f->name, DIRECTORY "/log") == 0 &&

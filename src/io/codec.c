@@ -1431,8 +1431,9 @@ static int decode_membership(struct decoder *decoder,
         return VSR_ELIMIT;
     }
     if (count > 0) {
-        members = new_array(decoder, count, sizeof(*members),
-                            alignof(struct vsr_member));
+        members =
+            vsr_io_bump_alloc(decoder->region, vsr_shape_members_size(count),
+                              alignof(struct vsr_member));
         if (members == NULL) {
             return VSR_ELIMIT;
         }

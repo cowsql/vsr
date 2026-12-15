@@ -19,6 +19,13 @@ static inline size_t vsr_shape_members_size(uint32_t count)
     return (size_t)count * sizeof(struct vsr_member);
 }
 
+/* Bytes of an array of count spans; count <= VSR_MAX_SPANS, so the product
+ * can't overflow. */
+static inline size_t vsr_shape_spans_size(uint32_t count)
+{
+    return (size_t)count * sizeof(struct vsr_span);
+}
+
 struct vsr_shape_membership {
     struct vsr_membership membership; /* .members -> members */
     struct vsr_member members[VSR_MAX_MEMBERS];

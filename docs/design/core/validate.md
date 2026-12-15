@@ -65,8 +65,8 @@ They are numbered V1 to V10 so that tests and comments can cite them.
 6. **V6, error classes.** A bad pointer, a nonzero reserved field or flag,
    an unknown enum value, a zero where a nonzero value is required, a
    counter equal to `UINT64_MAX`, or a broken structural rule returns
-   `VSR_EINVAL`. A count or size above a configured limit or an issued
-   maximum, a fetch's `max_bytes` below its floor, a broken cross-limit rule
+   `VSR_EINVAL`. A count or size above a configured limit, a compile-time cap
+   or an issued maximum, a fetch's `max_bytes` below its floor, a broken cross-limit rule
    of the options, or an overflowing size or sum returns `VSR_ELIMIT`.
 7. **V7, inconsistency is latched, not returned.** Only the checks of
    completion data set `failure_code`: LOAD results, including
@@ -118,8 +118,11 @@ wraps, and any overlap with the arena. The overlap test treats both ranges
 as half-open, so an input that ends exactly where the arena begins is legal.
 A context with an arena size but a NULL arena, or with an arena range that
 wraps the address space, rejects every object.
-`array()` adds the count rules: a zero count needs a NULL pointer, and a
-count whose byte size overflows `size_t` is `VSR_ELIMIT`.
+`array()` and `counted()` add the count rules: a zero count needs a NULL
+pointer. `array()` takes the element size and makes a count whose byte size
+overflows `size_t` `VSR_ELIMIT`. `counted()` takes the byte size of a member
+or span array, which `src/shapes.h` computes from a count already checked
+against its cap.
 
 ### What each entry point checks
 

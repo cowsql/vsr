@@ -3930,7 +3930,7 @@ static void full_epoch(struct vsr_shape_epoch *e, uint64_t first)
         struct vsr_shape_membership *shape = both[m];
 
         for (uint32_t i = 0; i < VSR_MAX_MEMBERS; ++i) {
-            shape->members[i].id = first + m * 100 + i;
+            shape->members[i].id = first + (uint64_t)m * 100 + i;
             shape->members[i].role = VSR_MEMBER_FULL;
             shape->members[i].reserved = 0;
         }
@@ -3955,7 +3955,7 @@ static void check_full_epoch_copy(const struct vsr_epoch *epoch, uint64_t first)
 
         CHECK(membership->count == VSR_MAX_MEMBERS);
         for (uint32_t i = 0; i < VSR_MAX_MEMBERS; ++i) {
-            CHECK(membership->members[i].id == first + m * 100 + i);
+            CHECK(membership->members[i].id == first + (uint64_t)m * 100 + i);
         }
     }
 }
@@ -5408,7 +5408,13 @@ static void test_client_newer(void)
     CHECK(h.store->client_base == 3 &&
           client_of(client)->base_offset != UINT64_MAX);
     number = 2;
-    store_run(txn_clients(5, 1, &client, &number, &op, 24));
+    {
+        const struct vsr_id ids[1] = {client};
+        const uint64_t numbers[1] = {number};
+        const uint64_t ops[1] = {op};
+
+        store_run(txn_clients(5, 1, ids, numbers, ops, 24));
+    }
     while (vsr_io_store_hot(h.store, txns[5].file_offset,
                             (uint32_t)txns[5].bytes, &piece)) {
         store_run(txn_append(++sequence, 4, 200));

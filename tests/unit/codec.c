@@ -2493,7 +2493,7 @@ static void test_maximal_loads(void)
             struct vsr_io_cursor cursor;
             struct vsr_io_wire_record header;
             struct vsr_io_wire_change change;
-            struct vsr_hard_state hard;
+            struct vsr_hard_state hard = {0};
             struct vsr_checkpoint *checkpoint = NULL;
             struct vsr_entry *entries = NULL;
             struct vsr_client_record record;
