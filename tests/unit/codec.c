@@ -2195,6 +2195,16 @@ static void test_sizing(void)
         CHECK(vsr_io_codec_load_region(limits, &load_region) == VSR_OK);
         CHECK(vsr_io_codec_segment_limit(limits, &segment_limit) == VSR_OK);
         CHECK(record_limit % 8 == 0);
+        /* Values the limits had before the maxima came from fixed shapes. */
+        if (set == 1) {
+            CHECK(frame_limit == 2935);
+            CHECK(record_limit == 4048);
+            CHECK(segment_limit == 1340);
+        } else if (set == 3) {
+            CHECK(frame_limit == 38743);
+            CHECK(record_limit == 78864);
+            CHECK(segment_limit == 3356);
+        }
         for (unsigned i = 0; i < 3; ++i) {
             struct builder b;
             struct vsr_message *message;
@@ -2361,6 +2371,214 @@ static void test_sizing(void)
             huge.manifest_bytes = UINT64_MAX - 3;
             CHECK(vsr_io_codec_segment_limit(&huge, &bytes) == VSR_ELIMIT);
             CHECK(vsr_io_codec_record_limit(&huge, &bytes64) == VSR_ELIMIT);
+        }
+    }
+}
+
+/* A membership of VSR_MAX_MEMBERS members. */
+static void check_full_membership(const struct vsr_membership *membership)
+{
+    CHECK(membership != NULL && membership->count == VSR_MAX_MEMBERS);
+}
+
+static void check_full_epoch(const struct vsr_epoch *epoch)
+{
+    CHECK(epoch != NULL);
+    check_full_membership(epoch->current);
+    check_full_membership(epoch->previous);
+}
+
+static void check_full_entries(const struct vsr_entries *entries,
+                               const struct vsr_limits *limits)
+{
+    CHECK(entries->count == limits->batch_entries);
+    for (uint32_t i = 0; i < entries->count; ++i) {
+        CHECK(entries->entries[i].type == VSR_REQUEST_RECONFIGURE);
+        check_full_membership(entries->entries[i].body);
+    }
+}
+
+static void check_full_checkpoint(const struct vsr_checkpoint *checkpoint,
+                                  const struct vsr_limits *limits)
+{
+    CHECK(checkpoint != NULL);
+    check_full_epoch(checkpoint->epoch);
+    CHECK(checkpoint->manifest.size == limits->manifest_bytes);
+}
+
+/* The largest frames of both bodies that hold entries decode within a
+ * message region of exactly the computed size, at every alignment of its
+ * start, and encode within the frame limit. Every entry is a RECONFIGURE of
+ * VSR_MAX_MEMBERS members; the state chunk also holds an epoch of two such
+ * memberships and a checkpoint with manifest_bytes of manifest. */
+static void test_maximal_frames(void)
+{
+    for (size_t set = 0; set < LIMIT_SETS; ++set) {
+        const struct vsr_limits *limits = &limit_sets[set];
+        static const uint32_t types[2] = {VSR_MSG_PREPARE, VSR_MSG_NEW_STATE};
+        uint64_t frame_limit;
+        size_t region_bytes;
+        uint64_t entries_wire =
+            (uint64_t)limits->batch_entries * (56 + 16 + 256);
+
+        CHECK(vsr_io_codec_frame_limit(limits, &frame_limit) == VSR_OK);
+        CHECK(vsr_io_codec_message_region(limits, &region_bytes) == VSR_OK);
+        CHECK(region_bytes + 8 <= REGION_BYTES);
+        for (unsigned i = 0; i < 2; ++i) {
+            struct builder b;
+            struct vsr_message *message;
+            uint32_t length;
+            uint32_t crc;
+            size_t total;
+
+            arena_reset();
+            builder_init(&b, limits, 1, VSR_REQUEST_RECONFIGURE);
+            message = build_message(&b, types[i]);
+            CHECK(vsr_io_codec_message_digest(message, limits, &length, &crc) ==
+                  VSR_OK);
+            total = encode_reference(message, length, crc, reference_frame);
+            CHECK(total <= frame_limit);
+            if (i == 0) {
+                const struct vsr_prepare *prepare = message->body;
+
+                check_full_entries(&prepare->batch, limits);
+                /* Envelope, prepare, ENTRIES header, each entry's header
+                 * and membership. */
+                CHECK(length == 56 + 8 + 8 + entries_wire);
+            } else {
+                const struct vsr_state_chunk *chunk = message->body;
+
+                check_full_epoch(chunk->state.epoch);
+                check_full_entries(&chunk->state.entries, limits);
+                check_full_checkpoint(chunk->state.checkpoint, limits);
+                /* Envelope, chunk, log state, epoch, ENTRIES header and
+                 * entries, checkpoint with its epoch and manifest. */
+                CHECK(length == 56 + 40 + 72 + (16 + 2 * 272) + 8 +
+                                    entries_wire + 32 + (16 + 2 * 272) + 8 +
+                                    ((limits->manifest_bytes + 7) & ~7u));
+            }
+            for (unsigned offset = 0; offset < 8; ++offset) {
+                struct vsr_io_bump region;
+                struct vsr_io_cursor cursor;
+                struct vsr_message *decoded = NULL;
+
+                vsr_io_bump_init(&region, region_memory + offset, region_bytes);
+                vsr_io_cursor_init_one(&cursor, reference_frame + 24, length);
+                CHECK(vsr_io_codec_decode_message(&cursor, limits, &region,
+                                                  &decoded) == VSR_OK);
+                CHECK(same_message(message, decoded));
+            }
+        }
+    }
+}
+
+/* The three largest load results decode within a load region of exactly the
+ * computed size, at every alignment of its start, each after the vsr_loaded
+ * the region begins with: a recovered row (hard state with an epoch of two
+ * full memberships, then a checkpoint with its manifest bytes copied out
+ * of the decoder's span, as the store copies them), a full batch of
+ * RECONFIGURE entries, and a client record with a full result. */
+static void test_maximal_loads(void)
+{
+    for (size_t set = 0; set < LIMIT_SETS; ++set) {
+        const struct vsr_limits *limits = &limit_sets[set];
+        size_t region_bytes;
+
+        CHECK(vsr_io_codec_load_region(limits, &region_bytes) == VSR_OK);
+        CHECK(region_bytes + 8 <= REGION_BYTES);
+        for (unsigned offset = 0; offset < 8; ++offset) {
+            struct builder b;
+            struct transaction t;
+            struct vsr_io_bump region;
+            struct vsr_io_cursor cursor;
+            struct vsr_io_wire_record header;
+            struct vsr_io_wire_change change;
+            struct vsr_hard_state hard;
+            struct vsr_checkpoint *checkpoint = NULL;
+            struct vsr_entry *entries = NULL;
+            struct vsr_client_record record;
+            size_t written;
+            uint32_t kind;
+
+            /* A recovered row. */
+            arena_reset();
+            builder_init(&b, limits, 1, VSR_REQUEST_RECONFIGURE);
+            build_transaction(&b, 16 | 32, &t);
+            CHECK(vsr_io_codec_put_record(&t.store, 1, 1, 0, reference_frame,
+                                          sizeof(reference_frame),
+                                          &written) == VSR_OK);
+            vsr_io_bump_init(&region, region_memory + offset, region_bytes);
+            CHECK(vsr_io_bump_alloc(&region, sizeof(struct vsr_loaded),
+                                    alignof(struct vsr_loaded)) != NULL);
+            CHECK(vsr_io_bump_alloc(&region, sizeof(struct vsr_recovered),
+                                    alignof(struct vsr_recovered)) != NULL);
+            vsr_io_cursor_init_one(&cursor, reference_frame, written);
+            CHECK(vsr_io_codec_get_record(&cursor, UINT64_MAX, &header,
+                                          &kind) == VSR_OK);
+            for (uint32_t i = 0; i < header.count; ++i) {
+                struct vsr_io_cursor payload;
+
+                CHECK(vsr_io_codec_get_change(&cursor, &change) == VSR_OK);
+                vsr_io_cursor_init_one(
+                    &payload, reference_frame + change.offset, change.length);
+                if (change.type == VSR_STORE_HARD_STATE) {
+                    CHECK(vsr_io_codec_get_hard_state(&payload, limits, &region,
+                                                      &hard) == VSR_OK);
+                } else {
+                    CHECK(vsr_io_codec_get_checkpoint(&payload, limits, &region,
+                                                      &checkpoint) == VSR_OK);
+                }
+            }
+            check_full_epoch(hard.epoch);
+            check_full_checkpoint(checkpoint, limits);
+            CHECK(vsr_io_bump_alloc(&region, (size_t)checkpoint->manifest.size,
+                                    1) != NULL);
+            CHECK(vsr_io_bump_alloc(&region, sizeof(struct vsr_span),
+                                    alignof(struct vsr_span)) != NULL);
+
+            /* A full batch of entries. */
+            arena_reset();
+            builder_init(&b, limits, 1, VSR_REQUEST_RECONFIGURE);
+            build_transaction(&b, 2, &t);
+            CHECK(vsr_io_codec_put_record(&t.store, 1, 1, 0, reference_frame,
+                                          sizeof(reference_frame),
+                                          &written) == VSR_OK);
+            vsr_io_bump_init(&region, region_memory + offset, region_bytes);
+            CHECK(vsr_io_bump_alloc(&region, sizeof(struct vsr_loaded),
+                                    alignof(struct vsr_loaded)) != NULL);
+            vsr_io_cursor_init_one(&cursor, reference_frame, written);
+            CHECK(vsr_io_codec_get_record(&cursor, UINT64_MAX, &header,
+                                          &kind) == VSR_OK);
+            CHECK(header.count == 1);
+            CHECK(vsr_io_codec_get_change(&cursor, &change) == VSR_OK);
+            CHECK(change.count == limits->batch_entries);
+            vsr_io_cursor_init_one(&cursor, reference_frame + change.offset,
+                                   change.length);
+            CHECK(vsr_io_codec_get_entries(&cursor, change.count, limits,
+                                           &region, &entries) == VSR_OK);
+            for (uint32_t i = 0; i < change.count; ++i) {
+                check_full_membership(entries[i].body);
+            }
+
+            /* A client record with a result of result_bytes. */
+            arena_reset();
+            builder_init(&b, limits, 1, VSR_REQUEST_COMMAND);
+            build_transaction(&b, 8, &t);
+            CHECK(vsr_io_codec_put_record(&t.store, 1, 1, 0, reference_frame,
+                                          sizeof(reference_frame),
+                                          &written) == VSR_OK);
+            vsr_io_bump_init(&region, region_memory + offset, region_bytes);
+            CHECK(vsr_io_bump_alloc(&region, sizeof(struct vsr_loaded),
+                                    alignof(struct vsr_loaded)) != NULL);
+            vsr_io_cursor_init_one(&cursor, reference_frame, written);
+            CHECK(vsr_io_codec_get_record(&cursor, UINT64_MAX, &header,
+                                          &kind) == VSR_OK);
+            CHECK(vsr_io_codec_get_change(&cursor, &change) == VSR_OK);
+            vsr_io_cursor_init_one(&cursor, reference_frame + change.offset,
+                                   change.length);
+            CHECK(vsr_io_codec_get_client_record(&cursor, limits, &region,
+                                                 &record) == VSR_OK);
+            CHECK(record.result.data.size == limits->result_bytes);
         }
     }
 }
@@ -2949,6 +3167,8 @@ int main(void)
     test_frames();
     test_malformed();
     test_sizing();
+    test_maximal_frames();
+    test_maximal_loads();
     test_messages();
     test_records();
     test_scanning();
