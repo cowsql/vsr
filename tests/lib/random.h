@@ -5,7 +5,8 @@
 
 /* PCG XSH-RR 64/32 with fixed-width, explicit modular arithmetic. The stream
  * and seed fully determine output on every supported C11 target. This generator
- * belongs to the host simulator; no randomness enters the replication core.
+ * belongs to the tests (the seeded scheduler, the fault-injecting executor and
+ * the unit tests' walks); no randomness enters the replication core.
  * Algorithm and reference vectors: https://www.pcg-random.org/ */
 struct test_random {
     uint64_t state;

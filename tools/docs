@@ -1,0 +1,558 @@
+#!/bin/sh
+# The checks and the `which` query for the internal design tree, docs/design/.
+# docs/design/README.md describes the records this reads.
+#
+#   tools/docs check          prints one line per problem, "PATH: problem",
+#                             and exits 1 if there is any.
+#   tools/docs which PATH...  prints, for each repo-relative PATH, the area doc
+#                             that covers it, the decisions that govern it and
+#                             the open records that affect it.
+#
+# POSIX sh using only git, grep, sed and awk, so it needs no configure step.
+# It works from any directory inside the work tree.
+
+set -eu
+
+# Check 8: a decision cited by number ("decision" and a number). The old
+# numbered decision log is now the records in docs/design/decisions/, which
+# code cites as decisions/<slug>.
+check_numeric=yes
+# Check 9: an area doc still marked "Status: not yet migrated".
+check_stubs=yes
+
+LC_ALL=C
+export LC_ALL
+
+usage() {
+    echo "usage: tools/docs check" >&2
+    echo "       tools/docs which PATH..." >&2
+    exit 2
+}
+
+# tag T TEXT: prints each line of TEXT prefixed by the tag T and a space, so
+# that one awk program can read several lists from its standard input.
+tag() {
+    if [ -n "$2" ]; then
+        printf '%s\n' "$2" | sed "s/^/$1 /"
+    fi
+}
+
+# The files of the work tree: those git tracks that are present, and new
+# files git doesn't ignore, so that a change is checked before it is added.
+list_present() {
+    {
+        git -c core.quotepath=off ls-files --deleted | sed 's/^/D /'
+        git -c core.quotepath=off ls-files | sed 's/^/T /'
+        git -c core.quotepath=off ls-files --others --exclude-standard |
+            sed 's/^/T /'
+    } | awk '
+        { tag = substr($0, 1, 1); path = substr($0, 3) }
+        tag == "D" { gone[path] = 1 }
+        tag == "T" && !(path in gone) { print path }'
+}
+
+# The files that checks read: all but the draft directory.
+list_scanned() {
+    tag T "$present" | awk '
+        { path = substr($0, 3) }
+        path ~ /^docs\/design\/draft\// { next }
+        { print path }'
+}
+
+# Area docs: the Markdown files under docs/design/ but its README and the
+# decisions/, open/ and draft/ directories.
+list_areas() {
+    tag S "$scanned" | awk '
+        { path = substr($0, 3) }
+        path !~ /^docs\/design\/.*\.md$/ { next }
+        path == "docs/design/README.md" { next }
+        path ~ /^docs\/design\/(decisions|open)\// { next }
+        { print path }'
+}
+
+# Records: the Markdown files in docs/design/decisions/ and
+# docs/design/open/.
+list_records() {
+    tag S "$scanned" | awk '
+        { path = substr($0, 3) }
+        path ~ /^docs\/design\/(decisions|open)\/.*\.md$/ { print path }'
+}
+
+# The paths each area doc and record names: for each backtick-quoted token on
+# a Covers:, Governs:, Affects:, Tests: or Test: line, prints
+# "DOC<tab>FIELD<tab>TOKEN".
+list_fields() {
+    tag F "$areas
+$records" | awk '
+        {
+            file = substr($0, 3)
+            if (file == "")
+                next
+            while ((getline line < file) > 0) {
+                if (line !~ /^(Covers|Governs|Affects|Tests|Test):/)
+                    continue
+                colon = index(line, ":")
+                field = substr(line, 1, colon - 1)
+                rest = substr(line, colon + 1)
+                while (match(rest, /`[^`]*`/)) {
+                    print file "\t" field "\t" \
+                        substr(rest, RSTART + 1, RLENGTH - 2)
+                    rest = substr(rest, RSTART + RLENGTH)
+                }
+            }
+            close(file)
+        }'
+}
+
+# The tests in XFAIL_TESTS in Makefile.am.
+list_xfail() {
+    awk '
+        /^XFAIL_TESTS[ \t]*\+?=/ { on = 1; sub(/^[^=]*=/, "") }
+        on {
+            more = /\\$/
+            sub(/\\$/, "")
+            n = split($0, word, /[ \t]+/)
+            for (i = 1; i <= n; i++)
+                if (word[i] != "")
+                    print word[i]
+            if (!more)
+                on = 0
+        }' Makefile.am
+}
+
+# Check 1: each file under src/, include/ and tests/lib/ is covered
+# by exactly one area doc.
+check_coverage() {
+    {
+        tag T "$present"
+        tag F "$fields"
+    } | awk '
+        { tag = substr($0, 1, 1); val = substr($0, 3) }
+        tag == "T" {
+            if (val ~ /^(src|include|tests\/lib)\//)
+                owned[++files] = val
+            next
+        }
+        {
+            split(val, f, "\t")
+            if (f[2] != "Covers" || f[1] ~ /^docs\/design\/(decisions|open)\//)
+                next
+            if ((f[3], f[1]) in seen)
+                next
+            seen[f[3], f[1]] = 1
+            count[f[3]]++
+            docs[f[3]] = docs[f[3]] (count[f[3]] > 1 ? " and " : "") f[1]
+        }
+        END {
+            for (i = 1; i <= files; i++) {
+                path = owned[i]
+                if (!(path in count))
+                    print path ": covered by no area doc; add it to the " \
+                        "Covers: line of the doc for its area"
+                else if (count[path] > 1)
+                    print path ": covered by more than one area doc: " \
+                        docs[path]
+            }
+        }'
+}
+
+# Check 2: each path on a Covers:, Governs:, Affects: or Tests: line is a
+# file of the work tree. A Test: line names a test program; check 5 checks it.
+check_paths() {
+    {
+        tag T "$present"
+        tag F "$fields"
+    } | awk '
+        { tag = substr($0, 1, 1); val = substr($0, 3) }
+        tag == "T" { exists[val] = 1; next }
+        {
+            split(val, f, "\t")
+            if (f[2] != "Test" && !(f[3] in exists))
+                print f[1] ": " f[2] ": names `" f[3] "`, which is not a " \
+                    "file of the work tree"
+        }'
+}
+
+# Check 3: each relative inline link in a Markdown file points to a file
+# of the work tree, or to a directory that holds one. Fenced code blocks
+# and code spans are skipped.
+check_links() {
+    {
+        tag T "$present"
+        tag S "$scanned"
+    } | awk '
+        function resolve(dir, target,    n, part, i, out, depth, result) {
+            if (substr(target, 1, 1) == "/")
+                target = substr(target, 2)
+            else if (dir != "")
+                target = dir "/" target
+            n = split(target, part, "/")
+            depth = 0
+            for (i = 1; i <= n; i++) {
+                if (part[i] == "" || part[i] == ".")
+                    continue
+                if (part[i] == "..") {
+                    if (depth == 0)
+                        return ""
+                    depth--
+                    continue
+                }
+                out[++depth] = part[i]
+            }
+            result = ""
+            for (i = 1; i <= depth; i++)
+                result = result (i > 1 ? "/" : "") out[i]
+            return result
+        }
+        { tag = substr($0, 1, 1); val = substr($0, 3) }
+        tag == "T" {
+            exists[val] = 1
+            while (sub(/\/[^\/]*$/, "", val))
+                exists[val] = 1
+            next
+        }
+        val !~ /\.md$/ { next }
+        {
+            file = val
+            dir = file
+            if (!sub(/\/[^\/]*$/, "", dir))
+                dir = ""
+            fence = ""
+            number = 0
+            while ((getline line < file) > 0) {
+                number++
+                if (match(line, /^ ? ? ?(```|~~~)/)) {
+                    mark = substr(line, RSTART + RLENGTH - 3, 3)
+                    if (fence == "")
+                        fence = mark
+                    else if (fence == mark)
+                        fence = ""
+                    continue
+                }
+                if (fence != "")
+                    continue
+                gsub(/`[^`]*`/, "", line)
+                while ((i = index(line, "](")) > 0) {
+                    line = substr(line, i + 2)
+                    end = index(line, ")")
+                    if (end == 0)
+                        break
+                    target = substr(line, 1, end - 1)
+                    line = substr(line, end + 1)
+                    sub(/^[ \t]*</, "", target)
+                    sub(/[ \t].*$/, "", target)
+                    sub(/>$/, "", target)
+                    if (target ~ /^[A-Za-z][A-Za-z0-9+.-]*:/ || \
+                        target ~ /^#/)
+                        continue
+                    sub(/[#?].*$/, "", target)
+                    if (target == "")
+                        continue
+                    path = resolve(dir, target)
+                    if (path == "")
+                        print file ": line " number ": link `" target \
+                            "` points outside the repository"
+                    else if (!(path in exists))
+                        print file ": line " number ": link `" target \
+                            "` points to " path \
+                            ", which is not in the work tree"
+                }
+            }
+            close(file)
+        }'
+}
+
+# Check 4: each decisions/<slug> or open/<slug> citation has its record,
+# docs/design/<that>.md.
+check_citations() {
+    {
+        tag T "$present"
+        tag S "$scanned"
+        git -c core.quotepath=off grep --untracked -I -n \
+            -E '(decisions|open)/[a-z0-9-]' \
+            | sed 's/^/G /'
+    } | awk '
+        { tag = substr($0, 1, 1); val = substr($0, 3) }
+        tag == "T" { exists[val] = 1; next }
+        tag == "S" { scanned[val] = 1; next }
+        {
+            colon = index(val, ":")
+            file = substr(val, 1, colon - 1)
+            val = substr(val, colon + 1)
+            colon = index(val, ":")
+            number = substr(val, 1, colon - 1)
+            line = substr(val, colon + 1)
+            if (!(file in scanned))
+                next
+            while (match(line, /(decisions|open)\/[a-z0-9-]+/)) {
+                before = substr(line, 1, RSTART - 1)
+                cite = substr(line, RSTART, RLENGTH)
+                after = substr(line, RSTART + RLENGTH, 1)
+                line = substr(line, RSTART + RLENGTH)
+                if (before !~ /docs\/design\/$/ && \
+                    before ~ /[A-Za-z0-9_.\/-]$/)
+                    continue
+                slug = cite
+                sub(/^[a-z]*\//, "", slug)
+                if (length(slug) < 3 || length(slug) > 48 || \
+                    after ~ /[A-Za-z0-9_]/)
+                    continue
+                record = "docs/design/" cite ".md"
+                if (!(record in exists))
+                    print file ": line " number ": cites " cite \
+                        ", which has no record " record
+            }
+        }'
+}
+
+# Check 5: each test in XFAIL_TESTS has exactly one open record, and each
+# open record's Test: names a test in XFAIL_TESTS.
+check_xfail() {
+    {
+        tag X "$(list_xfail)"
+        tag F "$fields"
+    } | awk '
+        { tag = substr($0, 1, 1); val = substr($0, 3) }
+        tag == "X" { xfail[++tests] = val; listed[val] = 1; next }
+        {
+            split(val, f, "\t")
+            if (f[2] != "Test" || f[1] !~ /^docs\/design\/open\//)
+                next
+            records[f[3]]++
+            if (!(f[3] in listed))
+                print f[1] ": Test: names `" f[3] "`, which is not in " \
+                    "XFAIL_TESTS in Makefile.am"
+        }
+        END {
+            for (i = 1; i <= tests; i++) {
+                if (!(xfail[i] in records))
+                    print "Makefile.am: XFAIL_TESTS has " xfail[i] \
+                        ", which no open record names on its Test: line"
+                else if (records[xfail[i]] > 1)
+                    print "Makefile.am: XFAIL_TESTS has " xfail[i] \
+                        ", which " records[xfail[i]] " open records name"
+            }
+        }'
+}
+
+# Check 6: each Markdown file is within its limit, in bytes.
+check_sizes() {
+    tag T "$present" | awk '
+        function limit(path) {
+            if (path ~ /^docs\/design\/(decisions|open)\//)
+                return 8192
+            if (path == "AGENTS.md")
+                return 4096
+            if (path == "DESIGN.md" || path == "CODING.md")
+                return 8192
+            return 40960
+        }
+        function size(path,    line, bytes) {
+            bytes = 0
+            while ((getline line < path) > 0)
+                bytes += length(line) + 1
+            close(path)
+            return bytes
+        }
+        { files[++count] = substr($0, 3) }
+        END {
+            for (i = 1; i <= count; i++) {
+                path = files[i]
+                if (path !~ /\.md$/ || path ~ /^docs\/design\/draft\//)
+                    continue
+                if ((bytes = size(path)) > limit(path))
+                    print path ": " bytes " bytes, over its limit of " \
+                        limit(path) "; split it"
+            }
+        }'
+}
+
+# Check 7: each area doc and record has its title and required lines, and a
+# record is named by a valid slug.
+check_records() {
+    tag F "$areas
+$records" | awk '
+        {
+            file = substr($0, 3)
+            if (file == "")
+                next
+            if (file ~ /^docs\/design\/decisions\//) {
+                kind = "decision"
+                need = "Governs"
+            } else if (file ~ /^docs\/design\/open\//) {
+                kind = "open"
+                need = "Affects Kind"
+            } else {
+                kind = "area"
+                need = "Covers Contract Tests"
+            }
+            if (kind != "area") {
+                slug = file
+                sub(/^docs\/design\/[a-z]*\//, "", slug)
+                sub(/\.md$/, "", slug)
+                if (slug !~ /^[a-z0-9-]+$/ || length(slug) < 3 || \
+                    length(slug) > 48)
+                    print file ": the file name is not a slug of 3 to 48 " \
+                        "lowercase letters, digits and hyphens"
+            }
+            split("", has)
+            value = ""
+            number = 0
+            title = 0
+            while ((getline line < file) > 0) {
+                if (++number == 1 && line ~ /^# [^ ]/)
+                    title = 1
+                if (match(line, /^[A-Z][a-z]*:/)) {
+                    field = substr(line, 1, RLENGTH - 1)
+                    has[field] = 1
+                    if (field == "Kind") {
+                        value = substr(line, RLENGTH + 1)
+                        gsub(/^[ \t]+|[ \t]+$/, "", value)
+                    }
+                }
+            }
+            close(file)
+            if (!title)
+                print file ": has no `# ` title on its first line"
+            n = split(need, names, " ")
+            for (i = 1; i <= n; i++)
+                if (!(names[i] in has))
+                    print file ": has no " names[i] ": line"
+            if (kind != "open" || !("Kind" in has))
+                next
+            if (value !~ /^(bug|gap|question|deferred|doc)$/)
+                print file ": Kind: is `" value "`, not one of bug, gap, " \
+                    "question, deferred or doc"
+            else if (value == "deferred" && !("Plan" in has))
+                print file ": has Kind: deferred but no Plan: line"
+        }'
+}
+
+# Check 8: a decision cited by number.
+check_numeric_citations() {
+    {
+        tag S "$scanned"
+        git -c core.quotepath=off grep --untracked -I -n \
+            -E '[Dd]ecisions? [0-9]' \
+            | sed 's/^/G /'
+    } | awk '
+        { tag = substr($0, 1, 1); val = substr($0, 3) }
+        tag == "S" { scanned[val] = 1; next }
+        {
+            colon = index(val, ":")
+            file = substr(val, 1, colon - 1)
+            val = substr(val, colon + 1)
+            colon = index(val, ":")
+            number = substr(val, 1, colon - 1)
+            line = substr(val, colon + 1)
+            if (!(file in scanned))
+                next
+            if (match(line, /(^|[^A-Za-z])[Dd]ecisions? [0-9]+/)) {
+                cite = substr(line, RSTART, RLENGTH)
+                sub(/^[^A-Za-z]/, "", cite)
+                print file ": line " number ": cites a decision by number (" \
+                    cite "); cite decisions/<slug>"
+            }
+        }'
+}
+
+# Check 9: an area doc that is still a stub.
+check_stub_docs() {
+    tag F "$areas" | awk '
+        {
+            file = substr($0, 3)
+            while ((getline line < file) > 0)
+                if (line ~ /^Status: not yet migrated/) {
+                    print file ": is a stub (Status: not yet migrated); " \
+                        "write its design"
+                    break
+                }
+            close(file)
+        }'
+}
+
+# which PATH...: the area doc, decisions and open records that name each
+# path.
+which_paths() {
+    many=no
+    if [ $# -gt 1 ]; then
+        many=yes
+    fi
+    for path in "$@"; do
+        path=${path#./}
+        if [ "$many" = yes ]; then
+            printf '%s:\n' "$path"
+        fi
+        tag F "$fields" | awk -v path="$path" '
+            {
+                split(substr($0, 3), f, "\t")
+                if (f[3] != path || (f[1] in seen))
+                    next
+                if (f[2] == "Covers" && \
+                    f[1] !~ /^docs\/design\/(decisions|open)\//)
+                    order = 1
+                else if (f[2] == "Governs" && \
+                         f[1] ~ /^docs\/design\/decisions\//)
+                    order = 2
+                else if (f[2] == "Affects" && f[1] ~ /^docs\/design\/open\//)
+                    order = 3
+                else
+                    next
+                seen[f[1]] = 1
+                found[order] = found[order] f[1] "\n"
+            }
+            END { printf "%s%s%s", found[1], found[2], found[3] }'
+    done
+}
+
+[ $# -ge 1 ] || usage
+command=$1
+shift
+case $command in
+check)
+    [ $# -eq 0 ] || usage
+    ;;
+which)
+    [ $# -ge 1 ] || usage
+    ;;
+*)
+    usage
+    ;;
+esac
+
+if ! top=$(git rev-parse --show-toplevel 2>/dev/null); then
+    echo "tools/docs: not inside a git work tree" >&2
+    exit 2
+fi
+cd "$top"
+
+present=$(list_present)
+scanned=$(list_scanned)
+areas=$(list_areas)
+records=$(list_records)
+fields=$(list_fields)
+
+if [ "$command" = which ]; then
+    which_paths "$@"
+    exit 0
+fi
+
+problems=$(
+    check_coverage
+    check_paths
+    check_links
+    check_citations
+    check_xfail
+    check_sizes
+    check_records
+    if [ "$check_numeric" = yes ]; then
+        check_numeric_citations
+    fi
+    if [ "$check_stubs" = yes ]; then
+        check_stub_docs
+    fi
+)
+if [ -n "$problems" ]; then
+    printf '%s\n' "$problems"
+    exit 1
+fi

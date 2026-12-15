@@ -1,0 +1,8 @@
+#!/bin/sh
+# Deliver (and finish, a link to this file): check the design tree. temper
+# runs it before each delivery; exit 0 passes, anything else refuses the
+# delivery and its output's tail is the agent's feedback. tools/docs check
+# reads new files too, so a delivery is checked before temper commits it.
+set -eu
+cd "$(dirname "$0")/../.."
+exec tools/docs check

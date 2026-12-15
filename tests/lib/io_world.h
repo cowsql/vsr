@@ -12,10 +12,11 @@
 
 /*
  * A world of engines for the integration tests (tests/integration/engine,
- * streams, snapshots, uring_faults) and, later, the iocluster fuzzer: up to
- * IOW_NODES nodes, each one process-like engine (struct vsr_io) over its own
- * executor, running real cores (vsr_init) with real stores, driven through
- * vsr-io.h's public loop exactly as a caller would.
+ * streams, snapshots, uring_faults) and tests/regression/compare_load_order
+ * (docs/design/testing.md): up to IOW_NODES nodes, each one process-like
+ * engine (struct vsr_io) over its own executor, running real cores
+ * (vsr_init) with real stores, driven through vsr-io.h's public loop
+ * exactly as a caller would.
  *
  * Backends. IOW_SIM: one simulated world (vsr-sim.h); every node's executor
  * is its handle, time is virtual, runs replay from the seed. IOW_URING: one
@@ -25,7 +26,8 @@
  *
  * Executor stack of a node, from the engine down:
  *   pure_executor (armed around vsr_io_complete, poll, submit, prepare and
- *                  the node calls: any executor call there aborts, 133)
+ *                  vsr_io_node_set, authorize and close: any executor call
+ *                  there aborts, decisions/pure-engine-primitives)
  *   hook          (the harness's targeted faults: fail or hold the records
  *                  a rule matches, fail a submission, count provisions)
  *   faulty_executor (optional, seeded rates, tests/lib/faulty_executor.h)
@@ -454,7 +456,8 @@ void iow_make_directory(struct iow_node *n, const char *path);
 /* The loop. iow_iterate is one iteration of vsr-io.h's loop for a node;
  * iow_round runs every ready node once and advances the simulation (or
  * sleeps briefly on rings); iow_run_until returns true once `until` holds,
- * false after `ns` of world time. */
+ * false after `ns` of world time or once the simulation has nothing left to
+ * run. */
 typedef bool (*iow_predicate)(void *ctx);
 void iow_iterate(struct iow_node *n);
 bool iow_round(void);

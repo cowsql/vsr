@@ -17,6 +17,15 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 
+/*
+ * The engine's tables over a fake executor, without the loop: the
+ * metadata layout re-derived from the modules' size functions, init,
+ * registration, close and deinit (the minimum slab count and the
+ * reserve), the caller's slabs, the forwarded ring, the lease, completion
+ * and delivery helpers on a replica shell, the engine's file slots and its
+ * internal completions. tests/unit/engine runs the loop itself.
+ */
+
 #define PAGE 4096u
 #define NONE UINT32_MAX
 #define SLABS 32u
@@ -522,7 +531,7 @@ static void test_layout(void)
 
     /* ELIMIT: minimum slabs = the reserve (links + streams * window + 4 *
      * replicas + 1) + the ring's links + streams + 4 + caller_slabs = 2 * 4
-     * + 6 + 8 + 5 + caller (decision 127). */
+     * + 6 + 8 + 5 + caller (decisions/pool-shares). */
     o = base;
     o.limits.slabs = 29;
     CHECK(layout_of(&o) == VSR_OK);
@@ -711,7 +720,7 @@ static void test_init(void)
     /* Every table is initialized for the limits. */
     CHECK(io->pool.base == payload && io->pool.slabs == SLABS);
     /* The reserve: a send slab per link, the stream windows' chunk reads,
-     * four per replica and one reassembly slab (decision 127). */
+     * four per replica and one reassembly slab (decisions/pool-shares). */
     CHECK(io->pool.reserve ==
           l->links + l->streams * l->stream_window + 4 * l->replicas + 1);
     CHECK(io->pool.reserve == vsr_io_engine_reserve(l));
@@ -765,8 +774,9 @@ static void test_init(void)
             CHECK(stream->units[u].slab == NONE);
         }
     }
-    /* Deadline handles are dense per kind, kinds in enum order (decision
-     * 60): LINK, DIAL, CORE, FLUSH, SYNC, STREAM, CAPTURE. */
+    /* Deadline handles are dense per kind, kinds in enum order
+     * (decisions/deadline-tie-break): LINK, DIAL, CORE, FLUSH, SYNC, STREAM,
+     * CAPTURE. */
     base = 0;
     for (uint32_t i = 0; i < l->links; ++i) {
         CHECK(io->links.links[i].deadline == base + i);
@@ -825,7 +835,8 @@ static void test_init(void)
     vsr_io_wake(NULL);
     CHECK(fake.wakes == 1);
     /* The generator was seeded from the executor once, at init; drawing
-     * from it calls nothing (decision 134), and it does not repeat. */
+     * from it calls nothing (decisions/engine-entropy), and it does not
+     * repeat. */
     CHECK(fake.randoms == 1);
     memset(random, 0, sizeof(random));
     vsr_io_engine_random(io, random, sizeof(random));
@@ -990,7 +1001,8 @@ static void test_slabs(void)
         CHECK(internal[i] != NONE);
     }
     /* Internal users holding the whole reserve leave the share intact
-     * (decision 127): an established link's send slab no longer eats it. */
+     * (decisions/pool-shares): an established link's send slab no longer eats
+     * it. */
     CHECK(io->pool.internal_taken == io->pool.reserve);
     CHECK(vsr_io_pool_floor(&io->pool) == 2);
     CHECK(vsr_io_slab_acquire(io, &first) == VSR_OK);

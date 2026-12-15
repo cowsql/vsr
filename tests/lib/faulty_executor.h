@@ -7,9 +7,9 @@
 #include <stdint.h>
 
 /*
- * Seeded fault-injecting wrapper executor (docs/io-implementation.md,
- * section 9). It wraps any vsr_io_executor, forwards every record to it and,
- * from one seeded generator, injects faults the executor contract permits:
+ * Seeded fault-injecting wrapper executor (docs/design/testing.md). It
+ * wraps any vsr_io_executor, forwards every record to it and, from one
+ * seeded generator, injects faults the executor contract permits:
  *
  * - eio_ppm: a READ, WRITE, READV, WRITEV, FSYNC or FILES_UPDATE
  *   completion with a non-negative result completes -EIO instead (a

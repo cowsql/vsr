@@ -8,16 +8,16 @@
 #include <stdint.h>
 
 /*
- * Deadline set (docs/io-implementation.md, "Deadlines"). The engine arms no
- * TIMEOUT record for itself (docs/io-design.md decision 40): every engine
+ * Deadline set (docs/design/io/engine.md, "Deadlines"). The engine arms no
+ * TIMEOUT record for itself (decisions/deadline-set): every engine
  * deadline is an entry here, the earliest is what vsr_io_prepare reports in
  * *deadline_ns, and the loop's submit_and_wait returns by then. On the next
  * poll the engine asks which entries are due and dispatches them by kind.
  *
  * Entries have fixed handles, one per possible timer (a link's handshake or
  * idle timer, a node's dial backoff, a replica's core deadline, flush
- * interval and sync delay, a stream's inactivity), so arming and cancelling
- * never allocate. A binary heap keyed by deadline with a position index per
+ * interval, sync delay and clients-file step retry, a stream's
+ * inactivity), so arming and cancelling never allocate. A binary heap keyed by deadline with a position index per
  * handle gives O(log n) arm/cancel and O(1) earliest.
  */
 
@@ -47,7 +47,8 @@ struct vsr_io_deadlines {
     uint32_t capacity;
     uint32_t count;
     uint32_t rebasing; /* 1 while the engine processes completions: arms
-                          are marked for the next rebase (decision 137). */
+                          are marked for the next rebase
+                          (decisions/engine-kernel-for-links). */
     uint32_t marked;   /* Entries marked. */
 };
 
@@ -66,12 +67,13 @@ void vsr_io_deadlines_bind(struct vsr_io_deadlines *set, uint32_t handle,
 void vsr_io_deadlines_arm(struct vsr_io_deadlines *set, uint32_t handle,
                           uint64_t when);
 uint64_t vsr_io_deadlines_earliest(const struct vsr_io_deadlines *set);
-/* Moves every entry armed while `rebasing` was set (and not re-armed or
- * disarmed since) `delta` later, and clears the marks. Completions carry
- * no clock: a timer armed while one is processed counts from the engine's
- * time of the previous poll, which an idle engine left behind by as long
- * as it slept, so the next poll (the first to bring the clock) moves such
- * timers by the time that passed (decision 137). */
+/* Moves every entry armed while `rebasing` was set (and not disarmed, nor
+ * re-armed outside it, since) `delta` later, and clears the marks.
+ * Completions carry no clock: a timer armed while one is processed counts
+ * from the engine's time of the previous poll, which an idle engine left
+ * behind by as long as it slept. The next poll or prepare, whichever comes
+ * first, therefore moves such timers by how far its clock is past io->now
+ * (decisions/engine-kernel-for-links). */
 void vsr_io_deadlines_rebase(struct vsr_io_deadlines *set, uint64_t delta);
 /* Pops the earliest entry due at or before now; false when none. Equal
  * deadlines pop in handle order. The entry is disarmed; a periodic owner

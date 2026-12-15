@@ -11,13 +11,22 @@
 #include <string.h>
 
 /*
- * Bulk streams between engines over the simulation (docs/io-implementation
- * section 9, row `streams`): caller streams through vsr-io.h's rails, the
- * source writing a seeded pattern as BUFFERS or FILE writes and the
- * requester checking every byte against it (tests/lib/io_world), with the
- * purity guard armed around every primitive. Library streams (the snapshot
- * module's clients files) run beside caller streams in
- * tests/integration/snapshots.
+ * Bulk streams between engines over the simulation: caller streams through
+ * vsr-io.h's rails, the source writing a seeded pattern as BUFFERS or FILE
+ * writes and the requester checking every byte against it
+ * (tests/lib/io_world), with the purity guard armed around every
+ * primitive. Library streams (the snapshot module's clients files) run
+ * beside caller streams in tests/integration/snapshots.
+ *
+ * The scenarios: caller streams both ways filling the stream tables
+ * (BUFFERS pieces around the chunk size, FILE writes, empty, one-byte and
+ * one-chunk streams); backpressure (a dripping requester, the window on
+ * both sides, a burst landing while the link pauses); early ends (a
+ * refused SERVE, CLOSE FAILED halfway, a FILE range past the end, an
+ * unanswered SERVE, CLOSE NOT_FOUND; decisions/stream-early-ends); an idle
+ * source's accept (decisions/engine-kernel-for-links); engines closing,
+ * resets and crashes; split, delayed and corrupt segments; streams beside
+ * a group that never changes view.
  *
  * IOW_TEST=name runs one test; IOW_SEED=n shifts every test's seed;
  * IOW_TRACE=1 prints the simulation's trace.
@@ -196,10 +205,10 @@ static void test_transfers(void)
  * ---------------------------------------------------------------------- */
 
 /* A requester whose caller holds its DATA ops: at most stream_window are
- * outstanding, its link pauses its receive (decision 99) and the source,
- * whose writes are refused AGAIN while stream_window are queued, waits.
- * Released one at a time with pauses longer than a heartbeat, the
- * transfer completes byte for byte, OK on both sides. */
+ * outstanding, its link pauses its receive (decisions/paused-stream-receive)
+ * and the source, whose writes are refused AGAIN while stream_window are
+ * queued, waits. Released one at a time with pauses longer than a heartbeat,
+ * the transfer completes byte for byte, OK on both sides. */
 static void test_backpressure(void)
 {
     struct iow_node *a;
@@ -211,7 +220,8 @@ static void test_backpressure(void)
 
     iow_open_sim(2, seed(2), NULL);
     /* The source ends once the socket takes its bytes and lingers
-     * handshake_timeout_ns (decision 96): the drip must fit in it. */
+     * handshake_timeout_ns (decisions/stream-close-order): the drip must fit in
+     * it. */
     iow.handshake_timeout_ns = 5000 * IOW_MS;
     iow_node_open(0);
     iow_node_open(1);
@@ -284,10 +294,10 @@ static void test_backpressure(void)
  * link pauses, but the receive already armed delivers the rest of the
  * burst before the pause's CANCEL takes effect, one run per slab. With
  * eight held runs a stream link closed -ENOBUFS and the transfer ended
- * RETRY (the residual of decision 99); a stream link holds up to the
- * pool's worth of runs (decision 139), so the caller releases its DATA ops
- * and every byte arrives. The linger is long here: this is about the
- * requester's link, not the source's timer. */
+ * RETRY (the residual of decisions/paused-stream-receive); a stream link holds
+ * up to the pool's worth of runs (decisions/held-runs), so the caller releases
+ * its DATA ops and every byte arrives. The linger is long here: this is about
+ * the requester's link, not the source's timer. */
 static void test_burst(void)
 {
     struct iow_node *a;
@@ -434,7 +444,7 @@ static void test_early_ends(void)
  * read: every stream to an engine idle longer than handshake_timeout_ns
  * failed (RETRY at the requester, no SERVE at the source). Timers armed
  * while completions are processed now count from the poll that follows
- * (decision 137). */
+ * (decisions/engine-kernel-for-links). */
 static void test_idle_source(void)
 {
     struct iow_node *a;
@@ -471,10 +481,10 @@ static void test_idle_source(void)
  * ---------------------------------------------------------------------- */
 
 /* A requester engine closes mid-transfer: its stream ends CANCELLED
- * (decision 101), the source's RETRY (OK if its END frame was on the wire
- * already, decision 97); a source engine closes: CANCELLED
- * there, RETRY at the requester; the connection is reset: RETRY on both
- * sides; the source's node crashes: RETRY at the requester. Every engine
+ * (decisions/stream-early-ends), the source's RETRY (OK if its END frame was on
+ * the wire already, decisions/stream-early-ends); a source engine closes:
+ * CANCELLED there, RETRY at the requester; the connection is reset: RETRY on
+ * both sides; the source's node crashes: RETRY at the requester. Every engine
  * still closes. */
 static void test_loss(void)
 {
@@ -501,8 +511,8 @@ static void test_loss(void)
     CHECK(iow_run_until(iow_node_closed, a, 2000 * IOW_MS));
     CHECK(iow_run_until(sources_ended, b, 2000 * IOW_MS));
     /* RETRY, or OK when its END frame had reached the kernel before the
-     * loss (decision 97): the simulation's socket buffer takes the whole
-     * transfer at once. */
+     * loss (decisions/stream-early-ends): the simulation's socket buffer takes
+     * the whole transfer at once. */
     s = source_of(b, 9);
     CHECK(s != NULL &&
           (s->status == VSR_IO_RETRY ||
@@ -674,9 +684,10 @@ static void test_beside_group(void)
     struct iow_rstream *slow;
     struct iow_rstream *fast;
     /* The slow stream stays within what a paused link can hold of a burst
-     * (VSR_IO_LINK_HELD runs, decision 99): the simulation's socket takes
-     * a whole transfer at once and delivers it before the pause's CANCEL
-     * lands, and a larger one closes the link -ENOBUFS (section 11). */
+     * (VSR_IO_LINK_HELD runs, decisions/paused-stream-receive): the
+     * simulation's socket takes a whole transfer at once and delivers it before
+     * the pause's CANCEL lands, and a larger one closes the link -ENOBUFS
+     * (open/link-paused-stream-runs). */
     struct iow_stream_request big = iow_pattern(31, 60000, 4096);
     struct iow_stream_request other = iow_pattern(32, 150000, 3000);
     uint64_t view;
@@ -684,8 +695,8 @@ static void test_beside_group(void)
     iow_open_sim(3, seed(8), NULL);
     /* The source ends once the socket buffer (256 KiB in the simulation)
      * took its bytes, then lingers handshake_timeout_ns for the
-     * requester's close (decision 96): the drip below must fit in it
-     * (docs/io-implementation.md section 11). */
+     * requester's close (decisions/stream-close-order): the drip below must fit
+     * in it (open/stream-source-linger). */
     iow.handshake_timeout_ns = 2000 * IOW_MS;
     g = iow_group_open(3, iow_cluster(20));
     primary = iow_group_primary(&g);

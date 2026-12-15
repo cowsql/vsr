@@ -74,8 +74,10 @@ const struct vsr_message *mem_cluster_message(const struct mem_cluster *cluster,
 bool mem_cluster_deliver(struct mem_cluster *cluster, size_t index);
 void mem_cluster_drop(struct mem_cluster *cluster, size_t index);
 void mem_cluster_duplicate(struct mem_cluster *cluster, size_t index);
-/* Executes/completes effects and delivers messages in FIFO order until idle or
- * the supplied action budget is exhausted. Does not advance logical time. */
+/* Rounds: each live node drains if runnable and executes/completes one effect
+ * (from a rotating start), then the oldest deliverable message is delivered;
+ * until a round makes no progress or the supplied action budget is exhausted.
+ * Returns the actions taken. Does not advance logical time. */
 size_t mem_cluster_run(struct mem_cluster *cluster, size_t budget);
 void mem_node_crash(struct mem_node *node);
 int mem_node_restart(struct mem_node *node, struct vsr_id incarnation);
