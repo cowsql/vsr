@@ -57,7 +57,8 @@ static bool world(uint32_t nodes)
     l->stream_window = 2;
     l->caller_slabs = 0;
     l->slabs = 2 * l->links + l->streams * (l->stream_window + 1) +
-               4 * l->replicas + 5 + 2;
+               4 * l->replicas + 5 + 2 +
+               l->replicas * (iow.limits.input_leases + l->events);
     l->buffer_regions = 2;
     iow.limits.pinned_payload_bytes = 32768;
     iow.heartbeat_ns = 20 * IOW_MS;
