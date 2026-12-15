@@ -44,10 +44,11 @@ It is a sans-IO planner, like the rest of the I/O layer:
    with `EINVAL` gets none from the store: the engine completes it.
 4. **The ring mirrors the file.** Over every live extent the ring holds the
    file's bytes exactly, so writes go straight from the ring and a hot
-   result points into it (decisions/tail-ring). An extent of a freed slot
-   is dead and answers for nothing.
-5. **No pinned or unwritten byte is overwritten.** A STORE whose packing
-   would reach past the pinned floor plus the ring's size is held.
+   result is copied from it (decisions/tail-ring,
+   decisions/hot-load-copies). An extent of a freed slot is dead and
+   answers for nothing.
+5. **No unwritten byte is overwritten.** A STORE whose packing would reach
+   past the written floor plus the ring's size is held.
 6. **Every hold ends.** `vsr_io_store_check` enforces the ring rule
    (decisions/tail-ring). A STORE that needs a slot fails instead of
    waiting when no growth is possible, no slot waits for its superblock or
@@ -106,8 +107,8 @@ It returns `ELIMIT` when a capacity rule fails:
 - the ring rule (decisions/tail-ring):
 
   ```text
-  cache_bytes >= write_behind_bytes + pinned_payload_bytes
-                 + 2 * max_record_bytes + 2 * header_bytes + block_bytes
+  cache_bytes >= write_behind_bytes + 2 * max_record_bytes
+                 + 2 * header_bytes + block_bytes
   ```
 
 The replica also bounds `inflight_writes` by
@@ -122,7 +123,7 @@ metadata region holds, in this order:
 - the client table;
 - the held STORE, SYNC and LOAD queues (`operations` each) and the load
   references (`operations * batch_entries`);
-- the ring pins (one per decode region) and the completion ring;
+- the completion ring;
 - the copies of the logical state, and the log path (4096 bytes). The copies
   are one `vsr_shape_epoch` for the hard state, then a
   `vsr_shape_checkpoint` for the anchor and `manifest_bytes` for the manifest
@@ -223,18 +224,18 @@ is held at the first of these checks that fails:
    way, no slot is `FREEING` or `FLUSHING`, and no RECLAIM or base term
    waits for the media, the STORE fails `FAILED` instead
    (decisions/freeing-floor, open/store-slot-fail-transient-holds).
-3. **Pinned floor.** The whole packing is simulated without touching the
+3. **Written floor.** The whole packing is simulated without touching the
    ring (`pack_end`):
    - the seal's pad;
    - the next header, at a block boundary, after a possible wrap;
    - the record, after a possible wrap;
    - its trailing pad.
 
-   The STORE is held if the end passes `pin_floor + cache_bytes`.
-   `pin_floor` is the lowest of every lease pin's begin and the start of
-   the oldest write not complete. That start is `issued` when no write is
-   out, and `head` in memory-only mode.
-4. **Write-behind.** The STORE is held while `head` minus that written
+   The STORE is held if the end passes the written floor plus
+   `cache_bytes`. The written floor is the start of the oldest write not
+   complete: `issued` when no write is out, and `head` in memory-only
+   mode. No lease moves it (decisions/hot-load-copies).
+4. **Write-behind.** The STORE is held while `head` minus the written
    floor exceeds `write_behind_bytes`. The check comes before the record
    is packed, so unwritten bytes exceed `write_behind_bytes` by at most
    what one STORE packs: its record and pad and, at a seal, the seal's pad
@@ -272,10 +273,8 @@ crosses a segment boundary or a wrap, so both ranges are contiguous.
 
 `vsr_io_store_hot` finds a live extent that holds a whole file range and
 returns a piece of the ring. A record is never split, so it is one piece.
-The snapshot module copies capture records through it. A hot load pins
-its range under its lease index, and `vsr_io_store_release` unpins it at
-the lease's RELEASE. `vsr_io_store_pin` pins a range the same way; only
-the unit tests call it.
+Hot loads and the snapshot module's captures copy records through it, at
+once, since the next STORE may pack over the piece.
 
 ### Writes
 
@@ -437,10 +436,12 @@ that resolves to a status completes with it at once:
   than the load.
 
 Loads queue in FIFO order and are answered from the head. A load whose
-records are all in the ring is built as soon as it reaches the head and
-a lease is free (`vsr_io_lease_alloc`). The result is a `vsr_loaded`
-graph in the lease's region, with spans into the ring and one pin from
-the lowest record to the highest.
+records are all in the ring is built as soon as it reaches the head and a
+lease and a slab are free. The store copies each record once into the
+slab, cuts a batch before the record that would not fit, and takes the
+lease over it (`vsr_io_lease_alloc`). The result is a `vsr_loaded` graph
+in the lease's region, with spans into the slab (decisions/hot-load-copies).
+An empty result takes no slab.
 
 When the queue's head is cold, it is read with one `READ | FIXED_FILE |
 FIXED_BUFFER` into a pool slab (decisions/max-record-bytes):
@@ -568,12 +569,14 @@ A CLIENT record whose id is not the load's is `CORRUPT`.
   in-memory disk. The disk checks alignment and registered regions,
   asserts that no block is written twice, and can tear and lose writes.
   The cases cover:
-  - the checks, creation, packing and the holds (write-behind, pins,
-    slots);
+  - the checks, creation, packing and the holds (write-behind, the written
+    floor, slots), and a STORE that passes over the records of a hot result
+    still held;
   - the wrap and seal edges, SYNC in both modes, the sync delay, growth,
     the idle superblock and replicated flushing;
   - write errors under both policies;
-  - every change type, the index limits, hot and cold loads and `RETRY`;
+  - every change type, the index limits, hot loads (the copy, the cut, the
+    wait for a slab or a lease) and cold ones, and `RETRY`;
   - captures, base files, freeing, and recovery.
 
   A seeded random walk (`test_walk`) of STOREs, SYNCs, RECLAIMs, LOADs,
@@ -582,6 +585,8 @@ A CLIENT record whose id is not the load's is `CORRUPT`.
   the model's log and client records back.
 - `tests/fuzzy/recovery.c` runs that walk from libFuzzer input instead of
   a seed.
+- `tests/integration/engine.c` has a group whose hot LOG result stays in the
+  core's log cache while the ring wraps, with every STORE going on.
 - `tests/integration/uring_faults.c` fails a backup's record writes over
   real rings under CONTINUE. It checks that the group still commits and
   that the replica recovers.
@@ -596,8 +601,6 @@ A CLIENT record whose id is not the load's is `CORRUPT`.
   (open/store-continue-written-stops).
 - A CLIENTS record with an equal number is checked by its op only
   (open/store-client-equal-number-op-only).
-- A hot LOG batch pins the ring from its lowest record to its highest
-  (open/store-hot-log-batch-pin-range).
 - A SYNC's flush waits for the latest SYNC's target
   (open/store-sync-waits-for-latest-target).
 - A RECLAIM far ahead of the SYNCs flushes at the pace of slot exhaustion

@@ -200,9 +200,9 @@ static int replica_plan(const struct vsr_io *io,
         return VSR_ELIMIT;
     }
     plan->region_bytes = region & ~(size_t)(REGION_ALIGNMENT - 1);
-    rc = vsr_io_store_size(&options->store, limits, plan->regions,
-                           &plan->store_bytes, &alignment, &plan->tail_bytes,
-                           &plan->tail_alignment);
+    rc =
+        vsr_io_store_size(&options->store, limits, &plan->store_bytes,
+                          &alignment, &plan->tail_bytes, &plan->tail_alignment);
     if (rc != VSR_OK) {
         return rc;
     }
@@ -356,7 +356,6 @@ static void replica_tables(struct vsr_io_replica *replica,
         memset(lease, 0, sizeof(*lease));
         lease->state = VSR_IO_LEASE_STATE_FREE;
         lease->slab = NONE;
-        lease->pin = NONE;
         vsr_io_bump_init(&lease->region,
                          base + plan->regions_memory +
                              (size_t)i * plan->region_bytes,
@@ -407,6 +406,12 @@ int vsr_io_attach(struct vsr_io *io,
     if (replica == NULL) {
         return VSR_EBUSY;
     }
+    /* A slab for every lease region of every attached replica, this one
+     * included (decisions/lease-slabs). */
+    if (vsr_io_engine_lease_regions(io) + plan.regions >
+        vsr_io_engine_lease_room(&io->options.limits)) {
+        return VSR_ELIMIT;
+    }
     /* The tail first: nothing else changed yet if the executor refuses. */
     ex = &io->ex;
     region_index = io->options.buffer_region_base + 1 + replica->index;
@@ -446,8 +451,8 @@ int vsr_io_attach(struct vsr_io *io,
     replica->tail_region = region_index;
     vsr_io_store_init(&replica->store, base + plan.store, plan.store_bytes,
                       tail->base, plan.tail_bytes, &options->store,
-                      &options->core.limits, plan.regions, region_index,
-                      replica->path, AT_FDCWD);
+                      &options->core.limits, region_index, replica->path,
+                      AT_FDCWD);
     vsr_io_snapshots_init(&replica->snapshots, base + plan.snapshots,
                           plan.snapshots_bytes, &options->core.limits,
                           &io->options.limits, options->store.max_clients);
@@ -455,6 +460,7 @@ int vsr_io_attach(struct vsr_io *io,
                          VSR_NO_DEADLINE);
     replica->state = VSR_IO_REPLICA_OPENING;
     io->replicas_count++;
+    vsr_io_engine_lease_share(io);
     *out = replica;
     return VSR_OK;
 }
@@ -591,6 +597,7 @@ int vsr_io_detach(struct vsr_io_replica *replica)
     replica->status_pending = 0;
     REPLICA_ASSERT(io->replicas_count > 0);
     io->replicas_count--;
+    vsr_io_engine_lease_share(io);
     return VSR_OK;
 }
 

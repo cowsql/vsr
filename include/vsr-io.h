@@ -397,17 +397,30 @@ struct vsr_io_limits {
  * message_bytes plus every header the frame carries, computed from the
  * core limits), one stream chunk plus framing, and the largest store record
  * plus two blocks of alignment, so a frame fits one slab, a straddling
- * frame is copied into a fresh one, and a cold LOAD reads its records into
- * one slab. slabs must be at least 2 * links + streams * (stream_window +
- * 1) + 4 * replicas + 5 + caller_slabs. The pool has three shares: the
+ * frame is copied into a fresh one, and a LOAD's records fit one slab (a
+ * cold read brings them in, a hot LOAD is copied from the ring). slabs must be at least 2 * links + streams * (stream_window +
+ * 1) + 4 * replicas + 5 + caller_slabs: vsr_io_layout and vsr_io_init
+ * check that, with no replica attached. The pool has four shares: the
  * engine's reserve of links + streams * stream_window + 4 * replicas + 1
  * slabs (a send slab per link for its frame headers, the chunk reads of
  * every stream window, per replica a cold-load or recovery read slab and
  * three snapshot staging slabs, one reassembly slab), the caller's share,
- * and the ring's, at least links + streams + 4 slabs (one per link
- * receiving); whatever part of the first two is not held stays out of the
- * ring, since the kernel returns a provided slab only once it has filled
- * it. More slabs than the minimum buy receive throughput.
+ * the leases', and the ring's, at least links + streams + 4 slabs (one per
+ * link receiving). Each attach adds its replica's share to the leases': a
+ * slab for each of its input_leases + events lease regions. A MESSAGE lease
+ * keeps its whole receive slab however small the message, and the core
+ * releases the leases of the log entries it caches only when a later entry
+ * overwrites them, so with fewer slabs than leases the cache could hold
+ * every slab, receives would end with no buffer, and nothing could arrive
+ * to overwrite an entry. The attach is ELIMIT unless slabs - reserve -
+ * caller_slabs - (links + streams + 4) covers the lease regions of every
+ * replica not yet detached, the new one included (a STOPPED replica counts
+ * until it is detached). While an entry of limits.replicas is free, the
+ * leases' share is all of that room, for a replica attached later to find
+ * its slabs; once every entry is attached, the surplus goes to the ring.
+ * Whatever part of the reserve, the caller's share and the leases' share is
+ * not held stays out of the ring, since the kernel returns a provided slab
+ * only once it has filled it. More slabs than that buy receive throughput.
  * file_slots covers the listeners, every link, one per stream (the file a
  * served stream reads), and per replica the log, the directory, the kept
  * clients files (base, latest capture, pending base) and the transient
@@ -904,8 +917,8 @@ int vsr_io_slab_release(struct vsr_io *io, uint16_t id);
  * ended to the end of its extent (a contiguous run of the tail ring); a
  * segment header is a write of its own; up to inflight_writes are in
  * flight. A STORE completion is held only while its record would overwrite
- * ring bytes still referenced by a LOAD lease or not yet written, while
- * unwritten bytes exceed write_behind_bytes, while it needs a segment slot
+ * ring bytes not yet written, while unwritten bytes exceed
+ * write_behind_bytes, while it needs a segment slot
  * that is not free yet, while the log is being created, and behind an
  * earlier held STORE; on a FULL replica, a RESTORE, or a PUBLISH of a
  * snapshot that is neither the latest capture nor the current base, also
@@ -965,8 +978,7 @@ struct vsr_io_store_options {
                                     idle superblock delay; 0 means 100 ms. */
     uint64_t write_behind_bytes; /* Unwritten bytes before STORE waits. */
     uint64_t cache_bytes;        /* Tail ring, a multiple of block_bytes and at
-                               least write_behind_bytes + the core's
-                               pinned_payload_bytes + twice the largest
+                               least write_behind_bytes + twice the largest
                                record + twice the segment header +
                                block_bytes, so a held STORE always
                                proceeds. */
@@ -1019,8 +1031,11 @@ int vsr_io_replica_layout(const struct vsr_io *io,
  * Initializes the core in the metadata region, opens or creates the store
  * according to core.start_mode, and starts driving the instance on the next
  * poll. Returns OK, EINVAL (also for a cluster another attached replica
- * runs, or a closing engine), ELIMIT, EBUSY when limits.replicas is
- * reached, or a negative errno from registering the tail. The cluster's authorizations should be in
+ * runs, or a closing engine), ELIMIT (also when the pool does not hold a
+ * slab for each lease region of this replica and of the attached ones: see
+ * the sizing rules; nothing is registered then), EBUSY when limits.replicas
+ * is reached (checked before the pool), or a negative errno from
+ * registering the tail. The cluster's authorizations should be in
  * place first; peers that are not yet authorized are dialed once they are.
  * After a STOP event the replica refuses REQUEST, CLIENT_QUERY, READ and
  * CHECKPOINT with EINVAL and takes no more MESSAGEs or served files.

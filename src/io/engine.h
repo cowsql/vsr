@@ -34,9 +34,9 @@
  * without a lookup; a RELEASE of a stale generation, or of a lease not
  * LEASED, is counted in releases_rejected and ignored
  * (decisions/routing-details). Every lease holds one decode region, plus
- * one slab reference (MESSAGE, cold LOAD) or one ring pin (hot LOAD); an
- * empty LOAD result (count 0), the RECOVERY result or a snapshot checkpoint
- * copy holds the region alone.
+ * one slab reference (a MESSAGE, a LOAD result); an empty LOAD result
+ * (count 0), the RECOVERY result or a snapshot checkpoint copy holds the
+ * region alone.
  */
 
 #define VSR_IO_LEASE_REPLICA_SHIFT 40
@@ -79,7 +79,6 @@ enum vsr_io_lease_state {
 struct vsr_io_lease {
     uint32_t state; /* enum vsr_io_lease_state */
     uint32_t slab;  /* Pool slab referenced, or NONE. */
-    uint32_t pin;   /* Ring pin, or NONE. */
     uint16_t generation;
     uint16_t reserved;
     struct vsr_io_bump region;
@@ -266,8 +265,7 @@ void vsr_io_engine_complete_core(struct vsr_io_replica *replica,
 void vsr_io_engine_complete_later(struct vsr_io_replica *replica, uint64_t op,
                                   int32_t status);
 /* Engine leases. */
-uint32_t vsr_io_lease_alloc(struct vsr_io_replica *replica, uint32_t slab,
-                            uint32_t pin);
+uint32_t vsr_io_lease_alloc(struct vsr_io_replica *replica, uint32_t slab);
 uint64_t vsr_io_lease_id(const struct vsr_io_replica *replica, uint32_t lease);
 /* Resolves an engine lease id to its replica and index; EINVAL when
  * stale. */
@@ -317,6 +315,16 @@ void vsr_io_engine_advance(struct vsr_io *io, uint64_t now_ns);
  * or recovery read slab and the snapshot module's writer, writer-cold and
  * reader slabs, and one reassembly slab. */
 uint32_t vsr_io_engine_reserve(const struct vsr_io_limits *limits);
+/* The slabs the lease regions of the attached replicas may take together:
+ * the pool's slabs above the reserve, the caller's share and the ring's least
+ * share, links + streams + 4 (decisions/lease-slabs). */
+uint32_t vsr_io_engine_lease_room(const struct vsr_io_limits *limits);
+/* The lease regions (input_leases + events) of the replicas whose entry is
+ * not FREE. */
+uint64_t vsr_io_engine_lease_regions(const struct vsr_io *io);
+/* Sets the pool's leases' share from the attached replicas: the room while
+ * an entry is free, else their regions. Called at init, attach and detach. */
+void vsr_io_engine_lease_share(struct vsr_io *io);
 /* Closing completes once every slot is free, every link FREE, no stream
  * active and no slot clear queued (decisions/detach-and-close,
  * decisions/stream-close-order and

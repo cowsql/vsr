@@ -2643,7 +2643,6 @@ static struct vsr_io_replica *open_replica(struct engine *e, uint32_t index,
     memset(leases[e->index], 0, sizeof(leases[e->index]));
     for (uint32_t i = 0; i < REGIONS; ++i) {
         leases[e->index][i].slab = NONE;
-        leases[e->index][i].pin = NONE;
         leases[e->index][i].region.base = regions[e->index][i];
         leases[e->index][i].region.size = REGION_BYTES;
     }

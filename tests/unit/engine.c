@@ -33,7 +33,8 @@
  *
  * Covered: routing of every core op kind, LOADs before STOREs in one
  * update, the lease life cycle and stale RELEASEs, attach and detach
- * errors and while busy, every public function's refusals, submit
+ * errors and while busy, the pool's rule at attach and the leases' share
+ * following attach and detach (decisions/lease-slabs), every public function's refusals, submit
  * statuses and queue order, STATUS emission and poll flags, a
  * three-replica group committing, capture and fetch, streams and their
  * timers, prepare's order, capacity and deadline, stale and duplicate
@@ -60,7 +61,7 @@
 #define NODES 3u
 #define PAGE 4096u
 #define SLAB_BYTES (4u * PAGE)
-#define SLABS 64u
+#define SLABS 128u /* The rule for two replicas is 97: decisions/lease-slabs. */
 #define REPLICAS 2u
 #define OWNER 0x5Au
 #define APP_OWNER 0x33u
@@ -156,6 +157,7 @@ struct wrap {
     uint32_t provides;
     uint32_t provided;
     uint32_t submits;
+    uint32_t buffer_updates; /* update_buffer calls, registrations or not. */
     bool logging;
     struct vsr_io_cqe log[LOG_CQES];
     uint32_t log_count;
@@ -303,6 +305,7 @@ static int wrap_update_buffer(void *ctx, uint32_t index,
 {
     struct wrap *w = ctx;
 
+    w->buffer_updates++;
     if (w->fail_update_buffer != 0 && region != NULL) {
         int rc = w->fail_update_buffer;
 
@@ -1002,10 +1005,9 @@ static struct vsr_io_store_options store_options(void)
     o.inflight_writes = 2;
     o.segment_bytes = round_up(header_bytes + 8 * max_record, BLOCK);
     o.write_behind_bytes = (uint64_t)8 * BLOCK;
-    o.cache_bytes =
-        round_up(o.write_behind_bytes + core_limits.pinned_payload_bytes +
-                     2 * max_record + 2 * header_bytes + BLOCK,
-                 BLOCK);
+    o.cache_bytes = round_up(o.write_behind_bytes + 2 * max_record +
+                                 2 * header_bytes + BLOCK,
+                             BLOCK);
     o.direct_io = 1;
     o.sync_mode = VSR_IO_SYNC_FDATASYNC;
     o.on_write_error = VSR_IO_WRITE_ERROR_FENCE;
@@ -1082,9 +1084,11 @@ static void make_directory(struct node *n, const char *path)
     CHECK(false);
 }
 
-static struct app *app_attach(struct node *n, uint32_t r, struct vsr_id cluster,
-                              uint64_t replica_id, uint32_t members,
-                              uint32_t mode)
+/* The replica's attach with its status; NULL, the app left unattached, when
+ * the engine refuses. */
+static struct app *app_try_attach(struct node *n, uint32_t r,
+                                  struct vsr_id cluster, uint64_t replica_id,
+                                  uint32_t members, uint32_t mode, int *status)
 {
     struct app *app = &n->apps[r];
     struct vsr_io_replica_layout layout;
@@ -1110,10 +1114,22 @@ static struct app *app_attach(struct node *n, uint32_t r, struct vsr_id cluster,
     metadata.size = REPLICA_BYTES;
     tail.base = tail_memory[n->index][r];
     tail.size = TAIL_BYTES;
-    CHECK(vsr_io_attach(n->io, &app->options, &metadata, &tail,
-                        &app->replica) == VSR_OK);
-    CHECK(app->replica != NULL);
-    app->attached = true;
+    *status =
+        vsr_io_attach(n->io, &app->options, &metadata, &tail, &app->replica);
+    app->attached = *status == VSR_OK;
+    return app->attached ? app : NULL;
+}
+
+static struct app *app_attach(struct node *n, uint32_t r, struct vsr_id cluster,
+                              uint64_t replica_id, uint32_t members,
+                              uint32_t mode)
+{
+    int status;
+    struct app *app =
+        app_try_attach(n, r, cluster, replica_id, members, mode, &status);
+
+    CHECK(status == VSR_OK);
+    CHECK(app != NULL && app->replica != NULL);
     return app;
 }
 
@@ -1544,6 +1560,7 @@ static void test_route_order(void)
     struct vsr_read_fence fence;
     struct vsr_apply apply;
     uint32_t lease;
+    uint32_t slab;
 
     world_open(1, 2);
     n = node_open(0);
@@ -1567,16 +1584,20 @@ static void test_route_order(void)
     route(app, ops + 1, 1);
     CHECK(take_completion(n, rep, 13, VSR_IO_RETRY) == VSR_IO_INDEX_NONE);
     CHECK(take_completion(n, rep, 12, VSR_IO_OK) == VSR_IO_INDEX_NONE);
-    /* RELEASE of the LOAD's engine lease: region, pin and slab back; a
+    /* RELEASE of the LOAD's engine lease: region and slab back; a
      * repeated or stale id is counted and ignored. */
     CHECK(rep->leases[lease].state == VSR_IO_LEASE_STATE_LEASED);
     CHECK(rep->leases_free == rep->regions_count - 1);
-    CHECK(rep->store.pins[lease].begin != UINT64_MAX);
+    /* The record was hot: the result is a copy in a slab the lease holds
+     * (decisions/hot-load-copies), and the RELEASE alone frees it. */
+    slab = rep->leases[lease].slab;
+    CHECK(slab != VSR_IO_INDEX_NONE &&
+          n->io->pool.entries[slab].state != VSR_IO_SLAB_FREE);
     ops[0] = make_op(VSR_OP_RELEASE, 0, NULL, vsr_io_lease_id(rep, lease));
     route(app, ops, 1);
     CHECK(rep->leases[lease].state == VSR_IO_LEASE_STATE_FREE);
     CHECK(rep->leases_free == rep->regions_count);
-    CHECK(rep->store.pins[lease].begin == UINT64_MAX);
+    CHECK(n->io->pool.entries[slab].state == VSR_IO_SLAB_FREE);
     CHECK(n->io->releases_rejected == 0);
     route(app, ops, 1);
     CHECK(n->io->releases_rejected == 1);
@@ -2748,6 +2769,147 @@ static void test_stream(void)
  * EXTERNAL handshakes, the ready-made loop
  * ---------------------------------------------------------------------- */
 
+/* The slabs the rule asks for at attach: the layout minimum of an engine
+ * with this many replica entries (caller_slabs 2) plus a slab for each lease
+ * region of each replica (input_leases + events). */
+static uint32_t slabs_for(uint32_t entries, uint32_t attached)
+{
+    return 2 * LINKS + STREAMS * (WINDOW + 1) + 4 * entries + 5 + 2 +
+           attached * (core_limits.input_leases + EVENTS);
+}
+
+static struct node *node_open_slabs(uint32_t entries, uint32_t slabs)
+{
+    struct vsr_io_options options = engine_options(&world.node[0]);
+
+    options.limits.replicas = entries;
+    options.limits.buffer_regions = 1 + entries;
+    options.limits.slabs = slabs;
+    return node_open_with(0, &options);
+}
+
+/* decisions/lease-slabs: vsr_io_attach covers every lease region of the new
+ * replica and of those attached with a slab, last of its checks: one slab
+ * fewer is ELIMIT, with nothing registered, a table with no free entry is
+ * EBUSY whatever the pool, and a STOPPED replica counts until it is
+ * detached. */
+static void test_attach_slabs(void)
+{
+    struct node *n;
+    struct app *a;
+    struct app *b;
+    uint32_t updates;
+    int rc;
+
+    world_open(1, 31);
+    /* One replica: its regions and nothing less. */
+    n = node_open_slabs(1, slabs_for(1, 1) - 1);
+    updates = n->wrap.buffer_updates;
+    CHECK(app_try_attach(n, 0, cluster_of(1), 1, 1, VSR_START_NEW, &rc) ==
+          NULL);
+    CHECK(rc == VSR_ELIMIT);
+    CHECK(n->apps[0].replica == NULL && !n->apps[0].attached);
+    CHECK(n->wrap.buffer_updates == updates);
+    CHECK(n->io->replicas_count == 0);
+    CHECK(n->io->replicas[0].state == VSR_IO_REPLICA_FREE);
+    close_node(n);
+    n = node_open_slabs(1, slabs_for(1, 1));
+    a = app_attach(n, 0, cluster_of(1), 1, 1, VSR_START_NEW);
+    CHECK(n->io->replicas_count == 1);
+    /* No free entry: EBUSY, though the pool is too small as well. */
+    CHECK(app_try_attach(n, 1, cluster_of(2), 1, 1, VSR_START_NEW, &rc) ==
+          NULL);
+    CHECK(rc == VSR_EBUSY);
+    stop_app(a);
+    detach_app(a);
+    close_node(n);
+
+    /* Two entries: the second attach counts the first's regions, a STOPPED
+     * first counts until it is detached. */
+    n = node_open_slabs(2, slabs_for(2, 2) - 1);
+    a = app_attach(n, 0, cluster_of(3), 1, 1, VSR_START_NEW);
+    updates = n->wrap.buffer_updates;
+    CHECK(app_try_attach(n, 1, cluster_of(4), 1, 1, VSR_START_NEW, &rc) ==
+          NULL);
+    CHECK(rc == VSR_ELIMIT);
+    CHECK(n->apps[1].replica == NULL && n->wrap.buffer_updates == updates);
+    CHECK(n->io->replicas_count == 1);
+    CHECK(n->io->replicas[1].state == VSR_IO_REPLICA_FREE);
+    CHECK(run_until(app_normal, a, 20000));
+    stop_app(a);
+    CHECK(app_try_attach(n, 1, cluster_of(4), 1, 1, VSR_START_NEW, &rc) ==
+          NULL);
+    CHECK(rc == VSR_ELIMIT);
+    detach_app(a);
+    b = app_attach(n, 1, cluster_of(4), 1, 1, VSR_START_NEW);
+    CHECK(n->io->replicas_count == 1);
+    CHECK(run_until(app_normal, b, 20000));
+    stop_app(b);
+    detach_app(b);
+    close_node(n);
+    /* The same pool plus one slab holds both. */
+    n = node_open_slabs(2, slabs_for(2, 2));
+    a = app_attach(n, 0, cluster_of(5), 1, 1, VSR_START_NEW);
+    b = app_attach(n, 1, cluster_of(6), 1, 1, VSR_START_NEW);
+    CHECK(n->io->replicas_count == 2);
+    CHECK(run_until(app_normal, a, 20000));
+    CHECK(run_until(app_normal, b, 20000));
+    stop_app(a);
+    stop_app(b);
+    detach_app(a);
+    detach_app(b);
+    close_node(n);
+    world_close();
+}
+
+/* decisions/lease-slabs: while a replica entry is free the ring is given
+ * its least share, links + streams + 4, and the rest above the reserve and
+ * the caller's share stays FREE for the leases of a replica attached later;
+ * once every entry is attached the leases' share is the sum of the replicas'
+ * regions and the surplus goes to the ring. A detach returns the room to
+ * the leases' share without taking slabs out of the ring. */
+static void test_lease_share_follows(void)
+{
+    struct node *n;
+    struct app *a;
+    struct app *b;
+    const struct vsr_io_pool *pool;
+    uint32_t regions = core_limits.input_leases + EVENTS;
+    uint32_t reserve;
+    uint32_t room;
+
+    world_open(1, 32);
+    n = node_open(0);
+    pool = &n->io->pool;
+    reserve = vsr_io_engine_reserve(&n->io->options.limits);
+    room = SLABS - reserve - 2 - (LINKS + STREAMS + 4);
+    run_for(20 * MS);
+    CHECK(pool->lease_share == room);
+    CHECK(pool->kernel_count == LINKS + STREAMS + 4);
+    CHECK(pool->free_count == SLABS - pool->kernel_count);
+    a = app_attach(n, 0, cluster_of(1), 1, 1, VSR_START_NEW);
+    CHECK(run_until(app_normal, a, 20000));
+    run_for(20 * MS);
+    CHECK(pool->lease_share == room);
+    CHECK(pool->kernel_count == LINKS + STREAMS + 4);
+    /* Every entry attached: the share is the sum, the rest is the ring's. */
+    b = app_attach(n, 1, cluster_of(2), 1, 1, VSR_START_NEW);
+    CHECK(pool->lease_share == 2 * regions);
+    CHECK(run_until(app_normal, b, 20000));
+    run_for(20 * MS);
+    CHECK(pool->kernel_count == SLABS - reserve - 2 - 2 * regions);
+    /* An entry is free again: the room, with the ring's slabs left in it. */
+    stop_app(b);
+    detach_app(b);
+    CHECK(pool->lease_share == room);
+    CHECK(pool->kernel_count == SLABS - reserve - 2 - 2 * regions);
+    stop_app(a);
+    detach_app(a);
+    CHECK(pool->lease_share == room);
+    close_node(n);
+    world_close();
+}
+
 /* Two replicas of two clusters share one engine; one attaches while the
  * other has requests in flight, one stops and detaches while the other
  * keeps serving, and the stopped one comes back with RECOVER over its
@@ -2861,7 +3023,9 @@ static void test_prepare(void)
     CHECK(sqes[3].opcode == VSR_IO_SQE_ACCEPT);
     CHECK(sqes[4].opcode == VSR_IO_SQE_PROVIDE && sqes[4].flags == 0);
     CHECK(sqes[4].buffer_group == GROUP);
-    CHECK(sqes[4].length == SLABS - n->io->pool.reserve - 2);
+    /* An entry is free: the ring gets its least share, not the room
+     * (decisions/lease-slabs). */
+    CHECK(sqes[4].length == LINKS + STREAMS + 4);
     CHECK(sqes[4].addr == n->io->provide_buffers);
     CHECK(sqes[4].user_data == vsr_io_engine_provide_user_data(n->io));
     CHECK(n->io->pool.kernel_count == sqes[4].length);
@@ -3599,6 +3763,8 @@ int main(int argc, char **argv)
     RUN(test_capture);
     RUN(test_stream);
     RUN(test_busy_attach_detach);
+    RUN(test_attach_slabs);
+    RUN(test_lease_share_follows);
     RUN(test_prepare);
     RUN(test_stale_completions);
     RUN(test_external);

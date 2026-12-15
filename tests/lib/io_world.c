@@ -616,10 +616,9 @@ static void store_sized(uint64_t write_behind)
     o->segment_bytes = round_up(header_bytes + 8 * max_record, block);
     o->write_behind_bytes =
         write_behind != 0 ? write_behind : (uint64_t)8 * block;
-    o->cache_bytes =
-        round_up(o->write_behind_bytes + iow.limits.pinned_payload_bytes +
-                     2 * max_record + 2 * header_bytes + block,
-                 block);
+    o->cache_bytes = round_up(o->write_behind_bytes + 2 * max_record +
+                                  2 * header_bytes + block,
+                              block);
     o->direct_io = 1;
     o->sync_mode = VSR_IO_SYNC_FDATASYNC;
     o->on_write_error = VSR_IO_WRITE_ERROR_FENCE;
@@ -673,7 +672,7 @@ static void world_defaults(uint32_t nodes, uint64_t seed)
     l->events = 16;
     l->ops = 32;
     l->batch = BATCH;
-    l->slabs = 64;
+    l->slabs = 128; /* The rule for IOW_REPLICAS replicas, with room. */
     l->slab_bytes = 16384;
     l->caller_slabs = 2;
     l->file_slots = 32;
@@ -1124,12 +1123,14 @@ void iow_make_request(struct iow_app *app, uint64_t client, uint64_t number,
 {
     struct iow_lease *slot = lease_take(app);
     uint64_t route = app->next_route++;
+    uint32_t size = iow.request_bytes != 0 ? iow.request_bytes : 8;
 
+    CHECK(size >= 8 && size <= IOW_COMMAND_MAX);
     put64(slot->bytes, number);
     slot->span.data = slot->bytes;
-    slot->span.size = 8;
+    slot->span.size = size;
     slot->blob.spans = &slot->span;
-    slot->blob.size = 8;
+    slot->blob.size = size;
     slot->blob.count = 1;
     slot->request.id.client = iow_client(client);
     slot->request.id.number = number;

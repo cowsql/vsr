@@ -57,11 +57,12 @@ have their own docs: [io/link.md](link.md), [io/stream.md](stream.md),
 6. **Slab accounting.** `free_count + kernel_count + HELD slabs == slabs`.
    A slab is FREE only when it is out of the ring with no reference. A
    KERNEL slab is never acquired, and the engine never writes it. A HELD
-   slab is flagged `caller` or `internal` or neither, never both, and
-   `caller_taken` and `internal_taken` count those flags.
-7. **Provision floor.** Provision leaves FREE the reserve's part that
-   internal users do not hold plus the caller's untaken share
-   (decisions/pool-shares).
+   slab counts as the caller's, an internal user's, a lease's or no one's,
+   never as two of them, and the pool keeps a count of each of the three.
+7. **Provision floor.** Provision leaves FREE the parts of the reserve, of
+   the caller's share and of the leases' share that internal users, the
+   caller and leases do not hold (decisions/pool-shares,
+   decisions/lease-slabs).
 8. **Completions reach a module only through a live slot.** A completion
    whose owner tag, index, kind or generation does not match a live slot
    is dropped and counted in the slot table.
@@ -106,7 +107,9 @@ capacities it can never meet with `ELIMIT`. The sizing rules are in
 A replica's plan adds its own: at most `VSR_IO_LEASE_REGIONS_MAX` (2^24)
 decode regions, and the core's and the store's verdicts on their options.
 At init and attach, a region smaller than its plan is `ELIMIT`, a
-misaligned one `EINVAL`.
+misaligned one `EINVAL`. Attach also needs a slab in the pool for every
+decode region (decisions/lease-slabs). `vsr_io_replica_layout` sees no
+engine, so it does not check that.
 
 The engine's metadata region, page aligned, holds in order:
 
@@ -305,7 +308,7 @@ then every STORE, then SYNC and RECLAIM, then the rest in emission order
 | LOAD RECOVERY | `vsr_io_store_open` with the replica's start mode; FAILED later when the store is already open |
 | LOAD, STORE, SYNC, RECLAIM | the store; completions come through `vsr_io_store_next_completion`. A malformed op (or a LOAD without data) completes FAILED later |
 | SNAPSHOT_CAPTURE, FETCH, SYNC, DROP | the snapshot module; a status it returns completes later with that status, `EINVAL` with FAILED |
-| RELEASE of an engine lease | resolved; while LEASED, the store's pin (if any) and then the lease are released; otherwise counted in `releases_rejected` |
+| RELEASE of an engine lease | resolved; while LEASED, the lease is freed and its slab reference dropped; otherwise counted in `releases_rejected` |
 | REPLY | forwarded; a status other than OK ends the client's admission (`vsr_io_store_replied`; decisions/admission-in-flight-flag) |
 | APPLY, READ_READY, SNAPSHOT_INSTALL, RELEASE of a caller lease, any other type | forwarded verbatim |
 
@@ -361,30 +364,31 @@ so the loop comes straight back.
 ### Leases
 
 An engine lease is a decode region plus, when one backs it, a slab
-reference or a ring pin (decisions/message-and-load-leases). An empty LOAD
-result (count 0), the RECOVERY result and a snapshot checkpoint copy hold
-the region alone. Its id is
+reference (decisions/message-and-load-leases). An empty LOAD result (count
+0), the RECOVERY result and a snapshot checkpoint copy hold the region
+alone. Its id is
 `VSR_IO_LEASE_ENGINE | replica << 40 | region << 16 | generation`, with
 bit 63 the engine flag, 23 bits of replica, 24 of region and 16 of
 generation, so a RELEASE routes without a lookup.
 
 - `vsr_io_lease_alloc` takes the lowest FREE entry, records the slab,
   bumps the generation, empties the region and makes it QUEUED; it returns
-  NONE when every entry is taken. A slab handed to a lease stops counting
-  against the reserve (`vsr_io_pool_handoff`). The store records a hot
-  LOAD's ring pin on the entry afterwards.
+  NONE when every entry is taken. `vsr_io_pool_lease` then moves a slab an
+  internal user handed over from the reserve's count to the leases', and a
+  received MESSAGE's slab, which may still be KERNEL, starts to count when
+  the kernel leaves it.
 - A MESSAGE's lease is taken at delivery: `vsr_io_engine_deliver` decodes
   the body into the region with one more reference on the receive slab,
   and returns false when no region is free (the link keeps the bytes). A
   body the codec rejects, or one naming another cluster, is dropped and
   counted in `frames_rejected`.
 - A LOAD result's lease is taken by the store at completion, over a cold
-  read's slab, a ring pin, or nothing for an empty or the RECOVERY result.
-  The snapshot module takes one for a checkpoint copy
+  read's slab, the slab a hot result was copied into
+  (decisions/hot-load-copies), or nothing for an empty or the RECOVERY
+  result. The snapshot module takes one for a checkpoint copy
   (decisions/snapshot-op-leases).
 - An entry becomes LEASED when a step consumes its event. A RELEASE then
-  drops the pin through the store, drops the slab reference and frees the
-  region.
+  drops the slab reference and frees the region. The store takes no part.
 
 The caller's leases on STREAM_OPEN and STREAM_WRITE get no RELEASE op:
 STREAM_END and STREAM_WRITTEN say their bytes are no longer read.
@@ -396,8 +400,10 @@ outside 1 to 4095 bytes, a misaligned region and a cluster id another
 attached replica uses (STOPPED included); with `ELIMIT` more than 8
 `inflight_writes`, a frame larger than a slab
 (decisions/frame-fits-one-slab) and a region smaller than its plan; with
-the core's or the store module's status the options they refuse; and with
-`EBUSY` a table with no FREE entry. Then it:
+the core's or the store module's status the options they refuse; with
+`EBUSY` a table with no FREE entry; and last, with `ELIMIT`, a pool that
+cannot cover the lease regions of the attached replicas and the new one
+(decisions/lease-slabs). Then it:
 
 1. registers the tail with `update_buffer`, the one executor call;
 2. runs `vsr_init` in the metadata region, and undoes the registration if
@@ -405,7 +411,8 @@ the core's or the store module's status the options they refuse; and with
 3. copies the options, the seed members and the path, and carves the
    queues and leases;
 4. initializes the store and the snapshot module, disarms the CORE
-   deadline, and makes the replica OPENING.
+   deadline, makes the replica OPENING, and sets the pool's leases' share
+   for the replicas now attached.
 
 The replica's deadline handles were bound at `vsr_io_init`. An OPENING
 replica already takes events and MESSAGEs, and the first poll steps its
@@ -438,7 +445,8 @@ detach finds it so. Then detach:
    caller's two rings without a RELEASE op, and frees every engine lease
    left;
 3. unregisters the tail, ignoring the executor's result, disarms the
-   replica's four deadlines, and frees the entry.
+   replica's four deadlines, frees the entry, and sets the pool's leases'
+   share for the replicas left.
 
 The store's close completes none of its queued core ops. None is left,
 which debug builds assert: a core is STOPPED only with every op completed,
@@ -484,8 +492,8 @@ it decides, and the engine turns its decisions into records.
 
 - **States.** FREE (on the free list), KERNEL (provided to the ring) and
   HELD (`refs > 0`). Holders are message and LOAD leases, in-flight send
-  vectors, stream DATA ops, cold and recovery reads, link send slabs,
-  snapshot staging and the caller.
+  vectors, stream DATA ops, cold and recovery reads, hot LOAD copies, link
+  send slabs, snapshot staging and the caller.
 - **Receives.** The executor reports no offset. The kernel consumes a
   provided slab from its start, in order, until `BUFFER_MORE` is clear, so
   `vsr_io_pool_recv_begin` returns the slab's `consumed` count as the
@@ -494,9 +502,13 @@ it decides, and the engine turns its decisions into records.
   FREE once its references drop.
 - **Shares.** The engine's reserve is `vsr_io_engine_reserve`: `links +
   streams * stream_window + 4 * replicas + 1`. The caller's share is
-  `caller_slabs`, and the ring takes the rest (decisions/pool-shares).
-  `internal_taken` counts the slabs internal users hold, and
-  `caller_taken` the caller's.
+  `caller_slabs`. The leases' share is a slab per decode region of every
+  attached replica and, while a replica entry is free, everything the
+  other shares leave. The ring takes the rest, at least `links + streams +
+  4` (decisions/pool-shares, decisions/lease-slabs). `internal_taken`
+  counts the slabs internal users hold, and `caller_taken` the caller's. A
+  slab counts as a lease's once it is out of the ring with a lease on it,
+  until it is FREE.
 - **Acquire.** An internal acquire takes any FREE slab. A caller acquire
   fails (`ELIMIT`) once `caller_taken == caller_slabs` or `free_count <=
   max(reserve - internal_taken, 0)`. `vsr_io_slab_acquire` is `EINVAL`
@@ -635,9 +647,9 @@ finds nothing new.
 ## Tests
 
 - `tests/unit/pool`: state transitions, incremental consumption with many
-  frames per slab, the reserve and the caller's share, starvation across
-  a ring loss, the largest ring of 32768 ids, and a randomized holder model
-  checked after every step.
+  frames per slab, the reserve, the caller's share and the leases' share,
+  starvation across a ring loss, the largest ring of 32768 ids, and a
+  randomized holder model checked after every step.
 - `tests/unit/slots`: exhaustion, generations, foreign and forged tags,
   multishot, zero-copy counts and their order, refused zero-copy sends,
   chains, and a randomized model.
@@ -649,17 +661,20 @@ finds nothing new.
   the forwarded ring, leases, engine file slots, internal completions and
   MESSAGE delivery.
 - `tests/unit/engine`: the public loop over the simulated executor. It
-  covers routing order and kinds, attach, entry and submit errors, refused
-  events, STATUS and the poll's flags, groups, capture, streams, busy
+  covers routing order and kinds, attach (the pool's rule: one slab short,
+  a second replica, a STOPPED one, the leases' share), entry
+  and submit errors, refused events, STATUS and the poll's flags, groups, capture, streams, busy
   attach and detach, prepare's order, stale completions, EXTERNAL
   handshakes, `vsr_io_run`, a small ring, stream timers, redial, a view
   change, replicated flushes, and purity (`tests/lib/pure_executor`
   around every primitive).
 - `tests/integration/engine`: real engines, cores and stores on simulated
   nodes. It covers attach modes, a group's life cycle, admission, close
-  ordering, the minimum pool, full node queues, a learner down, write
-  errors and two groups on one set of engines, each checked against the
-  cluster's history.
+  ordering, the minimum pool, a stream of commits received with the
+  pool at the rule's minimum, a lagging peer's hot LOG result kept in the
+  log cache while the tail ring wraps, full node queues, a learner down,
+  write errors and two groups on one set of engines, each checked against
+  the cluster's history.
 
 ## Known limits
 
@@ -671,6 +686,8 @@ finds nothing new.
   (open/engine-failed-slot-clear).
 - The reserve does not cover slabs held past their purpose
   (open/engine-pool-reserve-held-slabs).
+- A replica attached again with more leases can find too few FREE slabs
+  for its LOADs at first (open/engine-reattach-larger-leases).
 - Times recorded in completions are the previous poll's
   (open/link-completion-recorded-times).
 - A refused SEND completes only after `retry_ns`

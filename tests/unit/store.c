@@ -25,7 +25,7 @@
 /*
  * Store unit test: layout checks, creating and opening a store, packing
  * into the tail ring, extents and the wrap, the write pipeline (write-behind
- * and pinned holds, SYNC after every earlier write and the flush, the
+ * holds, SYNC after every earlier write and the flush, the
  * never-rewrite rule, write errors), segment sealing and growth, the
  * superblock writes, status and close; the indexes and the client table,
  * LOADs, RECLAIM, the freeing floor and segment freeing, captures and base
@@ -80,8 +80,14 @@ static unsigned char disk_image[DISK_BYTES];
  * log_cache_entries, client_cache_entries, batch_entries, work_per_step,
  * command_bytes, result_bytes, manifest_bytes, message_bytes,
  * pinned_payload_bytes. */
-static const struct vsr_limits limits = {16, 4,  4,   4,  2,  16,   8,
-                                         4,  16, 256, 64, 64, 1024, 1024};
+#define DEFAULT_LIMITS {16, 4, 4, 4, 2, 16, 8, 4, 16, 256, 64, 64, 1024, 1024}
+static const struct vsr_limits default_limits = DEFAULT_LIMITS;
+/* The limits of the test running: the defaults, but for a test that needs
+ * records of a third of a slab, which sets them and the RUN macro resets. */
+static struct vsr_limits limits = DEFAULT_LIMITS;
+
+/* The longest body txn_entries builds. */
+#define BODY_MAX 768u
 
 /* -------------------------------------------------------------------------
  * Disk model
@@ -435,10 +441,9 @@ static struct config base_config(void)
     memset(&c, 0, sizeof(c));
     c.segment_bytes = round_up(header_bytes + 4 * max_record, BLOCK);
     c.write_behind_bytes = 4 * BLOCK;
-    c.cache_bytes =
-        round_up(c.write_behind_bytes + limits.pinned_payload_bytes +
-                     2 * max_record + 2 * header_bytes + BLOCK,
-                 BLOCK);
+    c.cache_bytes = round_up(c.write_behind_bytes + 2 * max_record +
+                                 2 * header_bytes + BLOCK,
+                             BLOCK);
     c.segments = 2;
     c.max_segments = 4;
     c.inflight_writes = 2;
@@ -491,7 +496,6 @@ static void harness_open_keep(const struct config *c, bool keep)
     memset(leases, 0, sizeof(leases));
     for (uint32_t i = 0; i < REGIONS; ++i) {
         leases[i].slab = NONE;
-        leases[i].pin = NONE;
         vsr_io_bump_init(&leases[i].region,
                          lease_memory + (size_t)i * LEASE_BYTES, LEASE_BYTES);
     }
@@ -501,7 +505,7 @@ static void harness_open_keep(const struct config *c, bool keep)
     h.store = &h.replica->store;
     h.options = store_options(c);
     CHECK(vsr_io_store_check(&h.options, &limits, SLAB_BYTES) == VSR_OK);
-    CHECK(vsr_io_store_size(&h.options, &limits, REGIONS, &bytes, &alignment,
+    CHECK(vsr_io_store_size(&h.options, &limits, &bytes, &alignment,
                             &h.tail_bytes, &tail_alignment) == VSR_OK);
     CHECK(bytes <= sizeof(store_metadata) &&
           h.tail_bytes <= sizeof(tail_memory));
@@ -510,8 +514,7 @@ static void harness_open_keep(const struct config *c, bool keep)
     memset(store_metadata, 0xEE, sizeof(store_metadata));
     memset(tail_memory, 0xEE, sizeof(tail_memory));
     vsr_io_store_init(h.store, store_metadata, bytes, tail_memory, h.tail_bytes,
-                      &h.options, &limits, REGIONS, TAIL_REGION, DIRECTORY,
-                      AT_FDCWD);
+                      &h.options, &limits, TAIL_REGION, DIRECTORY, AT_FDCWD);
     CHECK(h.store->state == VSR_IO_STORE_CLOSED);
     CHECK(h.store->header_bytes == h.header_bytes);
     CHECK(h.store->max_record_bytes == h.max_record);
@@ -935,7 +938,7 @@ struct txn {
     struct vsr_entry entries[4];
     struct vsr_blob blobs[4];
     struct vsr_span spans[4];
-    unsigned char bodies[4][256];
+    unsigned char bodies[4][BODY_MAX];
     struct vsr_client_record records[4];
     struct vsr_span result_spans[4];
     unsigned char results[4][64];
@@ -1033,7 +1036,7 @@ static void txn_entries(struct txn *t, uint64_t first, uint32_t count,
 {
     uint64_t sequence = t->store.sequence;
 
-    CHECK(count >= 1 && count <= 4 && body <= 256);
+    CHECK(count >= 1 && count <= 4 && body <= BODY_MAX);
     for (uint32_t i = 0; i < count; ++i) {
         struct vsr_entry *entry = &t->entries[i];
 
@@ -1337,7 +1340,6 @@ static const struct vsr_loaded *expect_loaded(uint64_t op, int32_t status,
 /* RELEASE of a LOAD lease, as the engine routes it. */
 static void release_lease(uint32_t lease)
 {
-    vsr_io_store_release(h.store, lease);
     vsr_io_lease_release(h.replica, lease);
 }
 
@@ -1357,6 +1359,19 @@ static void check_entry(const struct vsr_entry *entry, const struct txn *t,
         CHECK(body->count == 1 && memcmp(body->spans[0].data, t->bodies[i],
                                          (size_t)body->size) == 0);
     }
+}
+
+/* The entry's body bytes are a copy in the lease's slab. */
+static void check_copied(const struct vsr_entry *entry, uint32_t lease)
+{
+    const struct vsr_blob *body = entry->body;
+    const unsigned char *at = body->spans[0].data;
+    const unsigned char *slab;
+
+    CHECK(h.replica->leases[lease].slab != NONE);
+    slab = vsr_io_pool_slab(&h.io->pool, h.replica->leases[lease].slab);
+    CHECK(in_pool(at, (size_t)body->size) && at >= slab &&
+          at + body->size <= slab + h.io->pool.slab_bytes);
 }
 
 /* The base file image: client records written by the test in place of
@@ -1997,10 +2012,9 @@ static struct config script_config(uint8_t sync_mode)
     c.segments = 2;
     c.max_segments = 3;
     c.write_behind_bytes = 2 * BLOCK;
-    c.cache_bytes =
-        round_up(c.write_behind_bytes + limits.pinned_payload_bytes +
-                     2 * max_record + 2 * header_bytes + BLOCK,
-                 BLOCK);
+    c.cache_bytes = round_up(c.write_behind_bytes + 2 * max_record +
+                                 2 * header_bytes + BLOCK,
+                             BLOCK);
     c.sync_mode = sync_mode;
     return c;
 }
@@ -2031,12 +2045,19 @@ static void test_check(void)
     struct vsr_io_store_options base = store_options(&c);
     struct vsr_io_store_options o;
     struct vsr_limits huge;
+    struct vsr_limits smaller;
+    struct vsr_limits larger;
+    struct vsr_limits exact;
+    size_t segment_limit = 0;
     size_t bytes = 0;
     size_t alignment = 0;
     size_t tail_bytes = 0;
     size_t tail_alignment = 0;
     uint64_t header_bytes;
     uint64_t max_record;
+    uint64_t exact_record = 0;
+    uint64_t exact_header;
+    uint64_t minimum;
 
     derive(&header_bytes, &max_record);
     CHECK(check_of(&base) == VSR_OK);
@@ -2104,15 +2125,40 @@ static void test_check(void)
     CHECK(check_of(&o) == VSR_OK);
     o.segment_bytes = round_up(header_bytes + max_record, BLOCK) - BLOCK;
     CHECK(check_of(&o) == VSR_ELIMIT);
-    /* The ring rule of decisions/tail-ring, exactly. */
+    /* The ring rule of decisions/tail-ring, exactly: nothing else adds to
+     * it, the core's pinned payload bound least of all. Limits whose
+     * record limit makes the sum a multiple of the block let the ring have
+     * exactly that size. */
+    exact = limits;
+    for (uint32_t extra = 0; extra < 4 * BLOCK; extra += 8) {
+        uint64_t record = 0;
+
+        exact.message_bytes = limits.message_bytes + extra;
+        CHECK(vsr_io_codec_record_limit(&exact, &record) == VSR_OK);
+        if (2 * record % BLOCK == 0) {
+            break;
+        }
+    }
+    CHECK(vsr_io_codec_record_limit(&exact, &exact_record) == VSR_OK &&
+          vsr_io_codec_segment_limit(&exact, &segment_limit) == VSR_OK);
+    CHECK(2 * exact_record % BLOCK == 0);
+    exact_header = round_up(segment_limit, BLOCK);
     o = base;
-    o.cache_bytes =
-        round_up(o.write_behind_bytes + limits.pinned_payload_bytes +
-                     2 * max_record + 2 * header_bytes + BLOCK,
-                 BLOCK);
-    CHECK(check_of(&o) == VSR_OK);
-    o.cache_bytes -= BLOCK;
-    CHECK(check_of(&o) == VSR_ELIMIT);
+    o.segment_bytes = round_up(exact_header + 4 * exact_record, BLOCK);
+    minimum =
+        o.write_behind_bytes + 2 * exact_record + 2 * exact_header + BLOCK;
+    o.cache_bytes = minimum;
+    CHECK(vsr_io_store_check(&o, &exact, SLAB_BYTES) == VSR_OK);
+    smaller = exact;
+    smaller.pinned_payload_bytes = exact.pinned_payload_bytes / 2;
+    CHECK(vsr_io_store_check(&o, &smaller, SLAB_BYTES) == VSR_OK);
+    larger = exact;
+    larger.pinned_payload_bytes = 16 * exact.pinned_payload_bytes;
+    CHECK(vsr_io_store_check(&o, &larger, SLAB_BYTES) == VSR_OK);
+    o.cache_bytes = minimum - BLOCK;
+    CHECK(vsr_io_store_check(&o, &exact, SLAB_BYTES) == VSR_ELIMIT);
+    CHECK(vsr_io_store_check(&o, &smaller, SLAB_BYTES) == VSR_ELIMIT);
+    CHECK(vsr_io_store_check(&o, &larger, SLAB_BYTES) == VSR_ELIMIT);
     o = base;
     o.write_behind_bytes += BLOCK;
     CHECK(check_of(&o) == VSR_ELIMIT);
@@ -2126,20 +2172,20 @@ static void test_check(void)
     o.cache_bytes = UINT64_C(1) << 40;
     CHECK(check_of(&o) == VSR_ELIMIT);
     /* Sizes. */
-    CHECK(vsr_io_store_size(&base, &limits, REGIONS, &bytes, &alignment,
-                            &tail_bytes, &tail_alignment) == VSR_OK);
+    CHECK(vsr_io_store_size(&base, &limits, &bytes, &alignment, &tail_bytes,
+                            &tail_alignment) == VSR_OK);
     CHECK(bytes > 0 && alignment >= 8 && tail_bytes == base.cache_bytes + 1024);
     CHECK(tail_alignment == PAGE);
-    CHECK(vsr_io_store_size(NULL, &limits, REGIONS, &bytes, &alignment,
-                            &tail_bytes, &tail_alignment) == VSR_EINVAL);
+    CHECK(vsr_io_store_size(NULL, &limits, &bytes, &alignment, &tail_bytes,
+                            &tail_alignment) == VSR_EINVAL);
     o = base;
     o.segment_bytes = 8;
-    CHECK(vsr_io_store_size(&o, &limits, REGIONS, &bytes, &alignment,
-                            &tail_bytes, &tail_alignment) == VSR_EINVAL);
+    CHECK(vsr_io_store_size(&o, &limits, &bytes, &alignment, &tail_bytes,
+                            &tail_alignment) == VSR_EINVAL);
     huge = limits;
     huge.manifest_bytes = UINT64_MAX; /* The state copies overflow. */
-    CHECK(vsr_io_store_size(&base, &huge, REGIONS, &bytes, &alignment,
-                            &tail_bytes, &tail_alignment) == VSR_ELIMIT);
+    CHECK(vsr_io_store_size(&base, &huge, &bytes, &alignment, &tail_bytes,
+                            &tail_alignment) == VSR_ELIMIT);
 }
 
 /* Creation: the probe, the create, one FALLOCATE per slot, both
@@ -2805,66 +2851,58 @@ static void test_wrap(void)
     harness_close();
 }
 
-/* A LOAD lease pins ring bytes: the STORE that would overwrite them is
- * held until the release; unwritten bytes hold the same way. */
-static void test_pins(void)
+/* A hot LOAD's result is a copy in a slab (decisions/hot-load-copies): a
+ * lease that is never released holds no STORE. The core's log cache keeps
+ * such a lease until later entries overwrite it, and those entries need the
+ * STOREs. STOREs pack more than twice the ring over a lease's records, every
+ * write completing, and every one completes; the copy still holds the
+ * entries at the end. */
+static void test_hot_lease_holds_no_store(void)
 {
     struct config c = base_config();
+    const struct vsr_loaded *loaded;
+    const struct vsr_entry *entries;
     struct vsr_io_piece piece;
-    uint64_t sequence = 1;
-    uint64_t pinned_offset;
-    uint64_t pinned_bytes;
+    uint64_t sequence = 2;
+    uint64_t first_offset;
     uint64_t header_bytes;
     uint64_t max_record;
-    uint64_t held = 0;
-    uint32_t pin;
+    uint32_t lease = NONE;
+    uint64_t op;
 
     derive(&header_bytes, &max_record);
     c.segment_bytes = round_up(header_bytes + 64 * max_record, BLOCK);
     harness_open(&c);
     harness_start(VSR_START_NEW);
-    /* Pin the first record of the second block. */
+    first_offset = 2 * BLOCK + h.header_bytes;
     expect_completion(submit(txn_append(1, 4, 200)), VSR_IO_OK);
     harness_run();
-    pinned_offset = h.store->file_head;
-    pinned_bytes = txn_append(2, 2, 100)->bytes;
-    expect_completion(submit(&txns[2]), VSR_IO_OK);
-    CHECK(vsr_io_store_hot(h.store, pinned_offset, (uint32_t)pinned_bytes,
+    CHECK(vsr_io_store_hot(h.store, first_offset, (uint32_t)txns[1].bytes,
                            &piece));
-    pin = vsr_io_store_pin(h.store, pinned_offset, (uint32_t)pinned_bytes, 3);
-    CHECK(pin == 3 && h.store->pins[3].begin == h.store->head - pinned_bytes);
-    CHECK(vsr_io_store_pin(h.store, 0, 8, 2) == NONE); /* Not in the ring. */
-    CHECK(vsr_io_store_pin(h.store, pinned_offset, 8, REGIONS) == NONE);
-    sequence = 3;
-    while (h.store->stores_count == 0) {
-        uint64_t op = submit(txn_append(sequence, 4, 200));
-
-        if (h.store->stores_count == 0) {
-            expect_completion(op, VSR_IO_OK);
-            harness_run();
-        } else {
-            held = op;
+    op = load_log(1, 1, 5, 4, limits.message_bytes);
+    loaded = expect_loaded(op, VSR_IO_OK, &lease);
+    CHECK(loaded->count == 4 && loaded->next == 5);
+    /* The lease is never released. */
+    while (h.store->head <= 2 * c.cache_bytes) {
+        op = submit(txn_append(sequence, 4, 200));
+        harness_run();
+        if (h.store->stores_count != 0) {
+            fprintf(stderr, "STORE %" PRIu64 " held: head %" PRIu64 "\n",
+                    sequence, h.store->head);
         }
+        CHECK(h.store->stores_count == 0 && h.store->writes_count == 0);
+        expect_completion(op, VSR_IO_OK);
         sequence++;
-        CHECK(sequence < 256);
+        CHECK(sequence < TXN_MAX);
     }
-    /* Everything is written, so only the pin holds. */
-    CHECK(h.store->writes_count == 0 && h.store->issued == h.store->head);
-    CHECK(h.store->head + txns[sequence - 1].bytes >
-          h.store->pins[3].begin + c.cache_bytes);
-    CHECK(vsr_io_store_hot(h.store, pinned_offset, (uint32_t)pinned_bytes,
-                           &piece));
-    harness_run();
-    expect_no_completion();
-    vsr_io_store_release(h.store, 3);
-    CHECK(h.store->pins[3].begin == UINT64_MAX);
-    harness_poll();
-    expect_completion(held, VSR_IO_OK);
-    CHECK(!vsr_io_store_hot(h.store, pinned_offset, (uint32_t)pinned_bytes,
+    /* The ring overwrote the record; the result did not change. */
+    CHECK(!vsr_io_store_hot(h.store, first_offset, (uint32_t)txns[1].bytes,
                             &piece));
-    harness_run();
-    CHECK(scan_records(2 * BLOCK + h.header_bytes, h.store->file_head, 1) ==
-          sequence - 1);
+    entries = loaded->items;
+    for (uint32_t i = 0; i < 4; ++i) {
+        check_entry(&entries[i], &txns[1], i);
+    }
+    release_lease(lease);
     harness_close();
 }
 
@@ -3186,9 +3224,8 @@ static void test_index_ops(void)
     loaded = expect_loaded(op, VSR_IO_OK, &lease);
     CHECK(loaded->count == 1 && loaded->sequence == 3 && loaded->next == 0);
     check_entry(loaded->items, &txns[3], 1);
-    CHECK(h.store->pins[lease].begin != UINT64_MAX);
+    check_copied(loaded->items, lease);
     release_lease(lease);
-    CHECK(h.store->pins[lease].begin == UINT64_MAX);
     op = load_request(2, a);
     loaded = expect_loaded(op, VSR_IO_OK, &lease);
     check_entry(loaded->items, &txns[1], 1);
@@ -3385,7 +3422,6 @@ static void test_load_cold(void)
     body = entries[0].body;
     CHECK(in_pool(body->spans[0].data, (size_t)body->size));
     CHECK(h.replica->leases[lease].slab != NONE);
-    CHECK(h.store->pins[lease].begin == UINT64_MAX); /* No ring pin. */
     CHECK(h.io->pool.free_count == free_slabs - 1);
     release_lease(lease);
     CHECK(h.io->pool.free_count == free_slabs);
@@ -3436,6 +3472,229 @@ static void test_load_cold(void)
     harness_close();
 }
 
+/* -------------------------------------------------------------------------
+ * Hot loads: a copy in a slab (decisions/hot-load-copies)
+ * ---------------------------------------------------------------------- */
+
+/* Limits whose records reach a third of a slab: four entries of up to 768
+ * bytes. */
+static void set_record_limits(void)
+{
+    limits.batch_entries = 4;
+    limits.command_bytes = 768;
+    limits.message_bytes = 3136;
+    limits.pinned_payload_bytes = 4096;
+}
+
+/* Takes every FREE slab of the pool, as other users of it would. */
+static uint32_t slabs_take(uint32_t *held)
+{
+    uint32_t n = 0;
+
+    while (n < SLABS) {
+        uint32_t slab = vsr_io_pool_acquire(&h.io->pool, false);
+
+        if (slab == NONE) {
+            break;
+        }
+        held[n++] = slab;
+    }
+    CHECK(h.io->pool.free_count == 0);
+    return n;
+}
+
+/* A hot LOG load is answered from a copy of its records in a slab, cut
+ * before the record that would not fit it, never before the first. Records 1,
+ * 2 and 3 of four entries each hold, in turn, the current versions of ops 1,
+ * 2 and 3 (record 2 truncates at 2, record 3 at 3), and two of them fit a
+ * slab where three do not: a load of ops 1 to 3 gets two entries and `next`
+ * 3. The entries of one record are copied once: ops 3 to 6 are four entries
+ * of one record, which four copies would not fit. RELEASE alone returns the
+ * slab. */
+static void test_load_hot_copy(void)
+{
+    const struct vsr_loaded *loaded;
+    const struct vsr_entry *entries;
+    struct config c;
+    uint32_t lease = NONE;
+    uint32_t free_slabs;
+    uint32_t slab;
+    uint64_t op;
+
+    set_record_limits();
+    c = base_config();
+    harness_open(&c);
+    harness_start(VSR_START_NEW);
+    expect_completion(submit(txn_append(1, 4, BODY_MAX)), VSR_IO_OK);
+    harness_run();
+    expect_completion(submit(txn_truncate(2, 2, 4, BODY_MAX)), VSR_IO_OK);
+    harness_run();
+    expect_completion(submit(txn_truncate(3, 3, 4, BODY_MAX)), VSR_IO_OK);
+    CHECK(txns[1].bytes + txns[2].bytes <= SLAB_BYTES &&
+          txns[1].bytes + txns[2].bytes + txns[3].bytes > SLAB_BYTES);
+    free_slabs = h.io->pool.free_count;
+    op = load_log(3, 1, 4, 3, limits.message_bytes);
+    loaded = expect_loaded(op, VSR_IO_OK, &lease);
+    CHECK(loaded->count == 2 && loaded->next == 3 && loaded->sequence == 3);
+    entries = loaded->items;
+    check_entry(&entries[0], &txns[1], 0);
+    check_entry(&entries[1], &txns[2], 0);
+    check_copied(&entries[0], lease);
+    check_copied(&entries[1], lease);
+    slab = h.replica->leases[lease].slab;
+    CHECK(h.io->pool.free_count == free_slabs - 1);
+    release_lease(lease); /* No call into the store. */
+    CHECK(h.io->pool.free_count == free_slabs &&
+          h.io->pool.entries[slab].state == VSR_IO_SLAB_FREE);
+    /* The first record fits whatever follows it, and the cut moves on. */
+    op = load_log(3, 3, 4, 3, limits.message_bytes);
+    loaded = expect_loaded(op, VSR_IO_OK, &lease);
+    CHECK(loaded->count == 1 && loaded->next == 4);
+    check_entry(loaded->items, &txns[3], 0);
+    release_lease(lease);
+    /* Several entries of one record: one copy of it. */
+    op = load_log(3, 3, 7, 4, limits.message_bytes);
+    loaded = expect_loaded(op, VSR_IO_OK, &lease);
+    CHECK(loaded->count == 4 && loaded->next == 7);
+    entries = loaded->items;
+    for (uint32_t i = 0; i < 4; ++i) {
+        check_entry(&entries[i], &txns[3], i);
+        check_copied(&entries[i], lease);
+    }
+    release_lease(lease);
+    /* Entries of two records. */
+    op = load_log(3, 2, 6, 4, limits.message_bytes);
+    loaded = expect_loaded(op, VSR_IO_OK, &lease);
+    CHECK(loaded->count == 4 && loaded->next == 6);
+    entries = loaded->items;
+    check_entry(&entries[0], &txns[2], 0);
+    for (uint32_t i = 1; i < 4; ++i) {
+        check_entry(&entries[i], &txns[3], i - 1);
+    }
+    release_lease(lease);
+    CHECK(h.io->pool.free_count == free_slabs);
+    harness_run();
+    harness_close();
+}
+
+/* A hot LOAD that finds no FREE slab, or no free lease, stays at the head of
+ * its queue: nothing completes and no cold read is issued, though the bytes
+ * are in the ring. It completes at the poll after one is freed. When its
+ * records left the ring meanwhile it is read cold. */
+static void test_load_hot_waits(void)
+{
+    const struct vsr_loaded *loaded;
+    struct config c = base_config();
+    uint32_t held[SLABS];
+    uint32_t leases_held[REGIONS];
+    uint32_t lease = NONE;
+    uint32_t slabs;
+    uint32_t taken;
+    uint64_t sequence;
+    uint64_t op;
+
+    harness_open(&c);
+    harness_start(VSR_START_NEW);
+    expect_completion(submit(txn_append(1, 4, 200)), VSR_IO_OK);
+    harness_run();
+    /* No FREE slab. */
+    slabs = slabs_take(held);
+    op = load_log(1, 1, 5, 4, limits.message_bytes);
+    expect_no_completion();
+    CHECK(h.store->loads_count == 1 && h.store->cold_active == 0);
+    CHECK(harness_prepare() == 0 && pending_of(VSR_IO_SQE_READ) == NONE);
+    harness_poll();
+    expect_no_completion();
+    vsr_io_pool_release(&h.io->pool, held[--slabs]);
+    CHECK(h.store->loads_count == 1);
+    harness_poll();
+    loaded = expect_loaded(op, VSR_IO_OK, &lease);
+    CHECK(loaded->count == 4 && h.store->loads_count == 0);
+    for (uint32_t i = 0; i < 4; ++i) {
+        check_entry(&((const struct vsr_entry *)loaded->items)[i], &txns[1], i);
+    }
+    release_lease(lease);
+    /* No free lease. */
+    taken = 0;
+    while ((lease = vsr_io_lease_alloc(h.replica, NONE)) != NONE) {
+        leases_held[taken++] = lease;
+    }
+    CHECK(taken == REGIONS && h.replica->leases_free == 0);
+    op = load_log(1, 1, 5, 4, limits.message_bytes);
+    expect_no_completion();
+    CHECK(h.store->loads_count == 1 && h.store->cold_active == 0);
+    CHECK(harness_prepare() == 0 && pending_of(VSR_IO_SQE_READ) == NONE);
+    harness_poll();
+    expect_no_completion();
+    vsr_io_lease_release(h.replica, leases_held[--taken]);
+    harness_poll();
+    loaded = expect_loaded(op, VSR_IO_OK, &lease);
+    CHECK(loaded->count == 4);
+    release_lease(lease);
+    /* The records leave the ring while the load waits: it is read cold. */
+    leases_held[taken++] = vsr_io_lease_alloc(h.replica, NONE);
+    held[slabs++] = vsr_io_pool_acquire(&h.io->pool, false);
+    CHECK(h.replica->leases_free == 0 && h.io->pool.free_count == 0);
+    op = load_log(1, 1, 5, 4, limits.message_bytes);
+    expect_no_completion();
+    sequence = evict_first(2);
+    expect_no_completion();
+    CHECK(h.store->loads_count == 1 && h.store->cold_active == 0);
+    vsr_io_lease_release(h.replica, leases_held[--taken]); /* A spare. */
+    vsr_io_pool_release(&h.io->pool, held[--slabs]);
+    harness_poll();
+    CHECK(harness_prepare() == 1 && pending_of(VSR_IO_SQE_READ) != NONE);
+    harness_complete(pending_of(VSR_IO_SQE_READ));
+    loaded = expect_loaded(op, VSR_IO_OK, &lease);
+    CHECK(loaded->count == 4 && loaded->next == 5);
+    for (uint32_t i = 0; i < 4; ++i) {
+        check_entry(&((const struct vsr_entry *)loaded->items)[i], &txns[1], i);
+    }
+    CHECK(sequence > 2);
+    release_lease(lease);
+    while (taken > 0) {
+        vsr_io_lease_release(h.replica, leases_held[--taken]);
+    }
+    while (slabs > 0) {
+        vsr_io_pool_release(&h.io->pool, held[--slabs]);
+    }
+    harness_run();
+    harness_close();
+}
+
+/* An empty result takes a lease and no slab: it completes while no slab is
+ * FREE, a LOG range with nothing in it as much as a CLIENT with no record. */
+static void test_load_empty_no_slab(void)
+{
+    const struct vsr_loaded *loaded;
+    struct config c = base_config();
+    struct vsr_id unknown = {0xE, 1};
+    uint32_t held[SLABS];
+    uint32_t lease = NONE;
+    uint32_t slabs;
+    uint64_t op;
+
+    harness_open(&c);
+    harness_start(VSR_START_NEW);
+    expect_completion(submit(txn_append(1, 2, 8)), VSR_IO_OK);
+    slabs = slabs_take(held);
+    op = load_log(1, 3, 3, 4, limits.message_bytes);
+    loaded = expect_loaded(op, VSR_IO_OK, &lease);
+    CHECK(loaded->count == 0 && loaded->next == 3 && loaded->items == NULL);
+    CHECK(h.replica->leases[lease].slab == NONE);
+    release_lease(lease);
+    op = load_client(1, unknown);
+    loaded = expect_loaded(op, VSR_IO_OK, &lease);
+    CHECK(loaded->count == 0 && h.replica->leases[lease].slab == NONE);
+    release_lease(lease);
+    CHECK(h.io->pool.free_count == 0 && h.store->loads_count == 0);
+    while (slabs > 0) {
+        vsr_io_pool_release(&h.io->pool, held[--slabs]);
+    }
+    harness_run();
+    harness_close();
+}
+
 /* CLIENTS records and CLIENT loads: the latest completed record, RETRY
  * for a load behind it (decisions/one-client-record-version), older results
  * ignored, admission and replies, a contradicting record CORRUPT. */
@@ -3467,6 +3726,8 @@ static void test_clients(void)
           record->result.data.size == 8 &&
           memcmp(record->result.data.spans[0].data, txns[1].results[0], 8) ==
               0);
+    CHECK(h.replica->leases[lease].slab != NONE &&
+          in_pool(record->result.data.spans[0].data, 8));
     release_lease(lease);
     op = load_client(1, ids[3]); /* Unknown: a count-zero success. */
     loaded = expect_loaded(op, VSR_IO_OK, &lease);
@@ -3767,7 +4028,7 @@ static void test_capture_base(void)
     /* The record is still hot: read from the ring. */
     op = load_client(4, ids[0]);
     loaded = expect_loaded(op, VSR_IO_OK, &lease);
-    CHECK(loaded->count == 1 && h.store->pins[lease].begin != UINT64_MAX);
+    CHECK(loaded->count == 1 && h.replica->leases[lease].slab != NONE);
     release_lease(lease);
     /* Once evicted: from the base file through its slot. */
     sequence = 5;
@@ -6044,10 +6305,9 @@ static struct config walk_config(uint8_t bits)
     c.segments = 2;
     c.max_segments = 3 + ((bits >> 3) & 1);
     c.write_behind_bytes = (bits & 0x20) != 0 ? 4 * BLOCK : 2 * BLOCK;
-    c.cache_bytes =
-        round_up(c.write_behind_bytes + limits.pinned_payload_bytes +
-                     2 * max_record + 2 * header_bytes + BLOCK,
-                 BLOCK);
+    c.cache_bytes = round_up(c.write_behind_bytes + 2 * max_record +
+                                 2 * header_bytes + BLOCK,
+                             BLOCK);
     c.inflight_writes = (bits & 0x40) != 0 ? 3 : 2;
     c.sync_mode = (bits & 1) != 0 ? VSR_IO_SYNC_DSYNC : VSR_IO_SYNC_FDATASYNC;
     return c;
@@ -7614,48 +7874,41 @@ static void test_review_short_file(void)
     harness_close();
 }
 
-/* The hold of decisions/tail-ring simulates the whole packing: a seal whose
- * header does not fit before the ring's end goes to the next lap, and the
- * record after it would overwrite the lap's first record, pinned by a
- * LOAD lease; the STORE is held until the lease is released. */
-static void test_review_seal_wrap_pin(void)
+/* The hold of decisions/tail-ring simulates the whole packing, a seal whose
+ * header does not fit before the ring's end included: it goes to the next
+ * lap, and the record after it lands on the lap's first bytes. Only unwritten
+ * bytes hold, and those are all behind the head: with the last record's write
+ * still to issue the STORE packs at once, and the disk model sees no write
+ * reach a byte before its predecessors'. */
+static void test_review_seal_wrap(void)
 {
     struct config c = base_config();
     uint64_t ring = c.cache_bytes;
     uint64_t sequence = 1;
-    const struct vsr_loaded *loaded;
-    uint32_t lease = NONE;
-    uint64_t load_op;
     uint64_t op;
 
-    c.segment_bytes = ring - BLOCK; /* Full one block before the end. */
+    c.segment_bytes = ring - BLOCK;
     harness_open(&c);
     harness_start(VSR_START_NEW);
     CHECK(h.store->ring_size == ring && h.store->head == h.header_bytes);
     expect_completion(submit(txn_append(sequence++, 1, 8)), VSR_IO_OK);
     harness_run();
-    while (h.store->head < ring - BLOCK) {
+    while (h.store->head < ring - 2 * BLOCK) {
         expect_completion(submit(txn_append(sequence++, 1, 8)), VSR_IO_OK);
         harness_run();
         CHECK(h.store->head % BLOCK == 0);
     }
-    CHECK(h.store->head == ring - BLOCK && h.store->current == 0);
-    CHECK(h.store->segments[0].used == c.segment_bytes);
-    /* Op 1's record, right after the first header, pinned. */
-    load_op = load_log(sequence - 1, 1, 2, 1, limits.message_bytes);
-    loaded = expect_loaded(load_op, VSR_IO_OK, &lease);
-    CHECK(loaded->count == 1 && h.store->pins[lease].begin == h.header_bytes);
-    op = submit(append_of(sequence, 200));
-    CHECK(h.store->stores_count == 1); /* Held: the seal would reach it. */
-    harness_poll();
-    CHECK(h.store->stores_count == 1 && h.store->current == 0);
-    release_lease(lease);
-    harness_poll();
+    CHECK(h.store->head == ring - 2 * BLOCK && h.store->current == 0);
+    /* One record unwritten, then a record that does not fit the segment. */
+    expect_completion(submit(txn_append(sequence++, 1, 8)), VSR_IO_OK);
+    CHECK(h.store->issued == ring - 2 * BLOCK &&
+          h.store->head > h.store->issued);
+    op = submit(append_of(sequence++, 600));
     CHECK(h.store->stores_count == 0 && h.store->current == 1);
     expect_completion(op, VSR_IO_OK);
-    CHECK(h.store->head == ring + h.header_bytes + 200);
+    CHECK(h.store->head == ring + h.header_bytes + 600);
     harness_run();
-    CHECK(h.store->written == sequence);
+    CHECK(h.store->written == sequence - 1);
     harness_close();
 }
 
@@ -7764,6 +8017,7 @@ static void test_review_descriptor_overlap(void)
                                                                                \
         if (only == NULL || strcmp(only, #test) == 0) {                        \
             fprintf(stderr, "store: %s\n", #test);                             \
+            limits = default_limits;                                           \
             test();                                                            \
         }                                                                      \
     } while (0)
@@ -7803,7 +8057,7 @@ int VSR_STORE_TESTS_MAIN(int argc, char **argv)
     RUN(test_segments);
     RUN(test_growth);
     RUN(test_wrap);
-    RUN(test_pins);
+    RUN(test_hot_lease_holds_no_store);
     RUN(test_idle_superblock);
     RUN(test_replicated_flush);
     RUN(test_write_error);
@@ -7813,6 +8067,9 @@ int VSR_STORE_TESTS_MAIN(int argc, char **argv)
     RUN(test_index_ops);
     RUN(test_index_full);
     RUN(test_load_cold);
+    RUN(test_load_hot_copy);
+    RUN(test_load_hot_waits);
+    RUN(test_load_empty_no_slab);
     RUN(test_clients);
     RUN(test_floor);
     RUN(test_free_segments);
@@ -7851,7 +8108,7 @@ int VSR_STORE_TESTS_MAIN(int argc, char **argv)
     RUN(test_review_successor_rules);
     RUN(test_review_header_floor);
     RUN(test_review_short_file);
-    RUN(test_review_seal_wrap_pin);
+    RUN(test_review_seal_wrap);
     RUN(test_review_freeing_dirty);
     RUN(test_review_descriptor_overlap);
     printf("store: ok\n");

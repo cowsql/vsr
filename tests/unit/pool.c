@@ -17,8 +17,8 @@
  * slab lookup, provision to the buffer ring without the reserve,
  * incremental deliveries sharing a slab, slabs leaving the kernel, the
  * reserve against callers and internal users, starvation and the loss of
- * the ring, the caller's share and release (decisions/pool-shares), and
- * the largest pool. The pool never touches slab bytes, so every byte keeps
+ * the ring, the caller's share and release (decisions/pool-shares), the
+ * leases' share (decisions/lease-slabs), and the largest pool. The pool never touches slab bytes, so every byte keeps
  * the pattern the test wrote.
  */
 
@@ -93,6 +93,7 @@ static void check_pool(const struct vsr_io_pool *pool)
     uint32_t listed = 0;
     uint32_t lent = 0;
     uint32_t internal = 0;
+    uint32_t leased = 0;
     uint32_t floor;
     bool seen[MAX_SLABS];
 
@@ -106,20 +107,25 @@ static void check_pool(const struct vsr_io_pool *pool)
             CHECK(slab->refs == 0);
             CHECK(slab->consumed == 0);
             CHECK(slab->caller == 0 && slab->internal == 0);
+            CHECK(slab->leased == 0);
             free++;
             break;
         case VSR_IO_SLAB_KERNEL:
             CHECK(slab->consumed <= pool->slab_bytes);
             CHECK(slab->caller == 0 && slab->internal == 0);
+            CHECK(slab->leased <= 1);
             kernel++;
             break;
         case VSR_IO_SLAB_HELD:
             CHECK(slab->refs > 0);
             CHECK(slab->consumed == 0);
             CHECK(slab->caller <= 1 && slab->internal <= 1);
+            CHECK(slab->leased <= 1);
             CHECK(slab->caller + slab->internal <= 1);
+            CHECK(slab->internal + slab->leased <= 1);
             lent += slab->caller;
             internal += slab->internal;
+            leased += slab->leased;
             held++;
             break;
         default:
@@ -142,9 +148,12 @@ static void check_pool(const struct vsr_io_pool *pool)
     CHECK(lent == pool->caller_taken);
     CHECK(lent <= pool->caller_slabs);
     CHECK(internal == pool->internal_taken);
-    /* The unheld parts of both shares stay FREE (decisions/pool-shares). */
+    CHECK(leased == pool->lease_taken);
+    /* The unheld parts of the three shares stay FREE (decisions/pool-shares,
+     * decisions/lease-slabs); the leases' count may pass its share. */
     floor = (pool->reserve > internal ? pool->reserve - internal : 0) +
-            pool->caller_slabs - lent;
+            pool->caller_slabs - lent +
+            (pool->lease_share > leased ? pool->lease_share - leased : 0);
     CHECK(vsr_io_pool_floor(pool) == floor);
     CHECK(pool->pending == (free > floor ? free - floor : 0));
 }
@@ -540,6 +549,8 @@ struct model {
     uint16_t state[MAX_SLABS];
     bool internal[MAX_SLABS]; /* Acquired internally, not handed over. */
     uint32_t internal_count;
+    bool leased[MAX_SLABS]; /* A lease was taken, until FREE. */
+    uint32_t lease_share;
     uint16_t ring[MAX_SLABS]; /* Provided ids, in the kernel's order. */
     uint32_t ring_head;
     uint32_t ring_count;
@@ -571,6 +582,17 @@ static bool model_lent(const struct model *m, uint32_t id)
     return false;
 }
 
+/* Slabs out of the ring with a lease taken on them, until FREE. */
+static uint32_t model_lease_taken(const struct model *m)
+{
+    uint32_t count = 0;
+
+    for (uint32_t id = 0; id < m->slabs; ++id) {
+        count += m->leased[id] && m->state[id] == VSR_IO_SLAB_HELD ? 1u : 0u;
+    }
+    return count;
+}
+
 static void model_check(const struct model *m, const struct vsr_io_pool *pool)
 {
     check_pool(pool);
@@ -580,8 +602,11 @@ static void model_check(const struct model *m, const struct vsr_io_pool *pool)
         CHECK(pool->entries[id].consumed == m->consumed[id]);
         CHECK(pool->entries[id].caller == (model_lent(m, id) ? 1 : 0));
         CHECK(pool->entries[id].internal == (m->internal[id] ? 1 : 0));
+        CHECK(pool->entries[id].leased == (m->leased[id] ? 1 : 0));
     }
     CHECK(pool->internal_taken == m->internal_count);
+    CHECK(pool->lease_share == m->lease_share);
+    CHECK(pool->lease_taken == model_lease_taken(m));
     CHECK(pool->caller_slabs == m->caller_slabs);
     CHECK(pool->caller_taken == m->lent_count);
     CHECK(pool->ring_registered == m->registered);
@@ -603,6 +628,7 @@ static void model_unref(struct model *m, uint32_t id)
     m->dropped++;
     if (m->refs[id] == 0 && m->state[id] == VSR_IO_SLAB_HELD) {
         m->state[id] = VSR_IO_SLAB_FREE;
+        m->leased[id] = false;
         if (m->internal[id]) {
             m->internal[id] = false;
             m->internal_count--;
@@ -610,13 +636,16 @@ static void model_unref(struct model *m, uint32_t id)
     }
 }
 
-/* The unheld parts of the reserve and of the caller's share. */
+/* The unheld parts of the reserve, of the caller's share and of the leases'
+ * share. */
 static uint32_t model_floor(const struct model *m)
 {
     uint32_t left =
         m->reserve > m->internal_count ? m->reserve - m->internal_count : 0;
+    uint32_t held = model_lease_taken(m);
 
-    return left + m->caller_slabs - m->lent_count;
+    return left + m->caller_slabs - m->lent_count +
+           (m->lease_share > held ? m->lease_share - held : 0);
 }
 
 static void model_drop(struct model *m, struct vsr_io_pool *pool,
@@ -646,6 +675,9 @@ static void model_leave(struct model *m, uint32_t id)
 {
     m->consumed[id] = 0;
     m->state[id] = m->refs[id] > 0 ? VSR_IO_SLAB_HELD : VSR_IO_SLAB_FREE;
+    if (m->refs[id] == 0) {
+        m->leased[id] = false;
+    }
 }
 
 static void step_provide(struct model *m, struct vsr_io_pool *pool,
@@ -742,18 +774,33 @@ static void step_acquire(struct model *m, struct vsr_io_pool *pool,
     }
 }
 
-/* A slab of any state is handed over to a lease: only an internally
- * acquired one stops counting. */
-static void step_handoff(struct model *m, struct vsr_io_pool *pool,
-                         struct test_random *random)
+/* A lease takes a slab that is not FREE, KERNEL or HELD, again and again:
+ * an internally acquired one stops counting in the reserve, and the slab
+ * counts for the leases once it is out of the ring, once. */
+static void step_lease(struct model *m, struct vsr_io_pool *pool,
+                       struct test_random *random)
 {
     uint32_t id = test_random_bounded(random, m->slabs);
 
-    vsr_io_pool_handoff(pool, id);
+    if (m->state[id] == VSR_IO_SLAB_FREE) {
+        return;
+    }
+    vsr_io_pool_lease(pool, id);
+    m->leased[id] = true;
     if (m->internal[id]) {
         m->internal[id] = false;
         m->internal_count--;
     }
+}
+
+/* The engine sets the leases' share at attach and detach; the reserve, the
+ * caller's share and the leases' stay within the pool. */
+static void step_share(struct model *m, struct vsr_io_pool *pool,
+                       struct test_random *random)
+{
+    m->lease_share = test_random_bounded(random, m->slabs - m->reserve -
+                                                     m->caller_slabs + 1);
+    vsr_io_pool_set_lease_share(pool, m->lease_share);
 }
 
 /* The caller gives a slab back, or names one it does not hold (any state,
@@ -814,9 +861,10 @@ static void run_model(struct test_random *random, uint32_t steps)
     m.registered = true;
     setup_share(&pool, m.slabs, m.reserve, m.caller_slabs);
     pool.ring_registered = true;
+    step_share(&m, &pool, random);
     model_check(&m, &pool);
     for (uint32_t step = 0; step < steps; ++step) {
-        switch (test_random_bounded(random, 11)) {
+        switch (test_random_bounded(random, 13)) {
         case 0:
         case 1:
             step_provide(&m, &pool, random);
@@ -854,7 +902,12 @@ static void run_model(struct test_random *random, uint32_t steps)
             step_caller_release(&m, &pool, random);
             break;
         case 9:
-            step_handoff(&m, &pool, random);
+            step_lease(&m, &pool, random);
+            break;
+        case 10:
+            if (test_random_bounded(random, 4) == 0) {
+                step_share(&m, &pool, random);
+            }
             break;
         default:
             step_ring(&m, &pool, random);
@@ -996,22 +1049,23 @@ static void test_caller_share(void)
     CHECK(pool.free_count == 4 && pool.pending == 0);
     check_pool(&pool);
 
-    /* A slab handed over to a lease stops counting: the reserve is whole
-     * again for the internal user, and the slab, once released, is FREE
-     * above the floor for the ring. */
+    /* A slab a lease takes stops counting in the reserve: the reserve is
+     * whole again for the internal user, and the slab, once released, is
+     * FREE above the floor for the ring. */
     internal[0] = vsr_io_pool_acquire(&pool, false);
     CHECK(pool.internal_taken == 1 && vsr_io_pool_floor(&pool) == 3);
-    vsr_io_pool_handoff(&pool, internal[0]);
+    vsr_io_pool_lease(&pool, internal[0]);
     CHECK(pool.entries[internal[0]].internal == 0);
     CHECK(pool.internal_taken == 0 && vsr_io_pool_floor(&pool) == 4);
-    vsr_io_pool_handoff(&pool, internal[0]); /* Idempotent. */
-    CHECK(pool.internal_taken == 0);
+    vsr_io_pool_lease(&pool, internal[0]); /* A second lease: counts once. */
+    CHECK(pool.internal_taken == 0 && pool.lease_taken == 1);
     check_pool(&pool);
     vsr_io_pool_retain(&pool, internal[0]); /* The lease's reference. */
     vsr_io_pool_release(&pool, internal[0]);
     vsr_io_pool_release(&pool, internal[0]);
     CHECK(pool.entries[internal[0]].state == VSR_IO_SLAB_FREE);
-    CHECK(pool.internal_taken == 0 && pool.free_count == 4);
+    CHECK(pool.internal_taken == 0 && pool.lease_taken == 0);
+    CHECK(pool.free_count == 4);
     check_pool(&pool);
 
     /* No share: the caller never acquires, and provision goes down to the
@@ -1021,6 +1075,115 @@ static void test_caller_share(void)
     CHECK(pool.free_count == 4 && pool.pending == 3);
     pool.ring_registered = true;
     CHECK(vsr_io_pool_provide(&pool, buffers, MAX_SLABS) == 3);
+    check_pool(&pool);
+    check_payload();
+}
+
+/*
+ * decisions/lease-slabs: provision leaves FREE the part of the leases' share
+ * no lease holds, on top of the reserve's and the caller's. A slab counts as
+ * held by a lease from the moment it is out of the ring and leased until it
+ * is FREE: a lease on a KERNEL slab starts to count when the kernel leaves
+ * it, a slab an internal user hands to a lease moves from the reserve's count
+ * to the leases', and two leases on a slab count once. The caller's acquire
+ * does not depend on the share.
+ */
+static void test_lease_share(void)
+{
+    struct vsr_io_pool pool;
+    struct vsr_io_buffer buffers[MAX_SLABS];
+    uint32_t internal;
+    uint32_t a;
+    uint16_t k;
+    uint16_t j;
+
+    /* 12 slabs: reserve 2, caller 1, leases 4; the ring gets the other 5. */
+    setup_share(&pool, 12, 2, 1);
+    vsr_io_pool_set_lease_share(&pool, 4);
+    CHECK(vsr_io_pool_floor(&pool) == 7 && pool.pending == 5);
+    pool.ring_registered = true;
+    CHECK(vsr_io_pool_provide(&pool, buffers, MAX_SLABS) == 5);
+    CHECK(pool.free_count == 7 && pool.kernel_count == 5 && pool.pending == 0);
+    check_pool(&pool);
+
+    /* The caller's acquire looks at the reserve and its share, not at the
+     * leases': it takes the one FREE slab above the reserve's two, though
+     * the leases' share is four. */
+    a = vsr_io_pool_acquire(&pool, true);
+    CHECK(a != VSR_IO_INDEX_NONE && pool.free_count == 6);
+    CHECK(vsr_io_pool_acquire(&pool, true) == VSR_IO_INDEX_NONE);
+    CHECK(vsr_io_pool_caller_release(&pool, a));
+    check_pool(&pool);
+
+    /* A lease on a KERNEL slab: no count while the kernel owns it. */
+    k = buffers[0].id;
+    CHECK(vsr_io_pool_recv_begin(&pool, k, 100) == 0);
+    vsr_io_pool_lease(&pool, k);
+    vsr_io_pool_lease(&pool, k);
+    CHECK(pool.entries[k].leased == 1 && pool.lease_taken == 0);
+    CHECK(vsr_io_pool_floor(&pool) == 7);
+    check_pool(&pool);
+    /* The kernel leaves it: the slab is out of the ring and held by the
+     * leases, one count for the two. The leases' share left is three, so a
+     * FREE slab is above the floor. */
+    vsr_io_pool_recv_end(&pool, k);
+    CHECK(pool.entries[k].state == VSR_IO_SLAB_HELD);
+    CHECK(pool.lease_taken == 1 && pool.kernel_count == 4);
+    CHECK(pool.free_count == 7 && vsr_io_pool_floor(&pool) == 6);
+    CHECK(pool.pending == 1);
+    check_pool(&pool);
+    /* Released, the slab is FREE and counts for nobody: the floor is back
+     * to seven, and the one FREE slab above it is the slab the kernel
+     * returned. */
+    vsr_io_pool_release(&pool, k);
+    CHECK(pool.entries[k].state == VSR_IO_SLAB_FREE && pool.lease_taken == 0);
+    CHECK(pool.entries[k].leased == 0);
+    CHECK(pool.free_count == 8 && vsr_io_pool_floor(&pool) == 7);
+    CHECK(pool.pending == 1);
+    check_pool(&pool);
+
+    /* A slab an internal user hands to a lease moves from the reserve's
+     * count to the leases'. */
+    internal = vsr_io_pool_acquire(&pool, false);
+    CHECK(pool.internal_taken == 1 && vsr_io_pool_floor(&pool) == 6);
+    vsr_io_pool_lease(&pool, internal);
+    CHECK(pool.internal_taken == 0 && pool.lease_taken == 1);
+    CHECK(vsr_io_pool_floor(&pool) == 2 + 1 + 3);
+    check_pool(&pool);
+
+    /* A lease released while a send holds the slab: it stays counted until
+     * FREE, so the count passes the share without wrapping the floor. */
+    vsr_io_pool_retain(&pool, internal); /* The lease's reference. */
+    vsr_io_pool_retain(&pool, internal); /* A send. */
+    vsr_io_pool_release(&pool, internal);
+    CHECK(pool.lease_taken == 1);
+    vsr_io_pool_set_lease_share(&pool, 0);
+    CHECK(pool.lease_taken == 1 && vsr_io_pool_floor(&pool) == 3);
+    check_pool(&pool);
+    vsr_io_pool_release(&pool, internal);
+    vsr_io_pool_release(&pool, internal);
+    CHECK(pool.lease_taken == 0 && pool.entries[internal].leased == 0);
+    check_pool(&pool);
+
+    /* A smaller share lets the ring have what it frees; slabs already in
+     * the ring stay there. */
+    CHECK(pool.free_count == 8 && pool.pending == 5);
+    CHECK(vsr_io_pool_provide(&pool, buffers, MAX_SLABS) == 5);
+    CHECK(pool.kernel_count == 9 && pool.free_count == 3);
+    check_pool(&pool);
+
+    /* A lease on a KERNEL slab that nobody holds when the kernel leaves it:
+     * FREE again, counted by no one. */
+    j = buffers[0].id;
+    CHECK(vsr_io_pool_recv_begin(&pool, j, 8) == 0);
+    vsr_io_pool_lease(&pool, j);
+    vsr_io_pool_release(&pool, j); /* The lease's drop; KERNEL stays. */
+    vsr_io_pool_recv_end(&pool, j);
+    CHECK(pool.entries[j].state == VSR_IO_SLAB_FREE);
+    CHECK(pool.entries[j].leased == 0 && pool.lease_taken == 0);
+    check_pool(&pool);
+    vsr_io_pool_ring_lost(&pool);
+    CHECK(pool.free_count == 12 && pool.lease_taken == 0);
     check_pool(&pool);
     check_payload();
 }
@@ -1209,6 +1372,7 @@ int main(int argc, char **argv)
     test_ring_lost();
     test_caller_share();
     test_caller_release();
+    test_lease_share();
     test_starved_across_ring_loss();
     test_largest_ring();
     test_random_seed(&random, seed, 1);

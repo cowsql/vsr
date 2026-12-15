@@ -292,9 +292,9 @@ static void route_snapshot(struct vsr_io_replica *replica,
     complete_now(replica, op->id, rc == VSR_EINVAL ? VSR_IO_FAILED : rc);
 }
 
-/* RELEASE of an engine lease: the region, the slab reference or the ring
- * pin go back ("Leases"); a stale id is counted and ignored. A caller lease is
- * the caller's. */
+/* RELEASE of an engine lease: the region and the slab reference go back
+ * ("Leases"); a stale id is counted and ignored. A caller lease is the
+ * caller's. */
 static void route_release(struct vsr_io_replica *replica,
                           const struct vsr_op *op)
 {
@@ -310,9 +310,6 @@ static void route_release(struct vsr_io_replica *replica,
         owner->leases[index].state != VSR_IO_LEASE_STATE_LEASED) {
         io->releases_rejected++;
         return;
-    }
-    if (owner->leases[index].pin != NONE) {
-        vsr_io_store_release(&owner->store, index);
     }
     vsr_io_lease_release(owner, index);
 }
@@ -531,9 +528,6 @@ static void drop_lease(struct vsr_io_replica *replica, uint32_t lease)
     if (lease == NONE ||
         replica->leases[lease].state == VSR_IO_LEASE_STATE_FREE) {
         return;
-    }
-    if (replica->leases[lease].pin != NONE) {
-        vsr_io_store_release(&replica->store, lease);
     }
     vsr_io_lease_release(replica, lease);
 }

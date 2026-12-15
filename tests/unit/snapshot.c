@@ -1444,10 +1444,9 @@ static struct vsr_io_store_options store_options(void)
     o.inflight_writes = 2;
     o.segment_bytes = round_up(header_bytes + 4 * max_record, BLOCK);
     o.write_behind_bytes = 4 * BLOCK;
-    o.cache_bytes =
-        round_up(o.write_behind_bytes + limits.pinned_payload_bytes +
-                     2 * max_record + 2 * header_bytes + BLOCK,
-                 BLOCK);
+    o.cache_bytes = round_up(o.write_behind_bytes + 2 * max_record +
+                                 2 * header_bytes + BLOCK,
+                             BLOCK);
     o.direct_io = 1;
     o.sync_mode = VSR_IO_SYNC_FDATASYNC;
     o.on_write_error = VSR_IO_WRITE_ERROR_FENCE;
@@ -1483,7 +1482,6 @@ static void replica_setup(struct engine *e, uint64_t replica_id)
     memset(e->leases, 0, sizeof(e->leases));
     for (uint32_t i = 0; i < REGIONS; ++i) {
         e->leases[i].slab = NONE;
-        e->leases[i].pin = NONE;
         vsr_io_bump_init(&e->leases[i].region,
                          lease_memory[e->index] + (size_t)i * LEASE_BYTES,
                          LEASE_BYTES);
@@ -1503,14 +1501,14 @@ static void replica_setup(struct engine *e, uint64_t replica_id)
     e->header_bytes = round_up(segment_limit, BLOCK);
     e->max_record = max_record;
     CHECK(vsr_io_store_check(&e->options, &limits, SLAB_BYTES) == VSR_OK);
-    CHECK(vsr_io_store_size(&e->options, &limits, REGIONS, &bytes, &alignment,
+    CHECK(vsr_io_store_size(&e->options, &limits, &bytes, &alignment,
                             &e->tail_bytes, &tail_alignment) == VSR_OK);
     CHECK(bytes <= sizeof(store_metadata[e->index]) &&
           e->tail_bytes <= sizeof(tail_memory[e->index]));
     memset(store_metadata[e->index], 0xEE, sizeof(store_metadata[e->index]));
     vsr_io_store_init(e->store, store_metadata[e->index], bytes,
                       tail_memory[e->index], e->tail_bytes, &e->options,
-                      &limits, REGIONS, TAIL_REGION, DIRECTORY, AT_FDCWD);
+                      &limits, TAIL_REGION, DIRECTORY, AT_FDCWD);
     CHECK(vsr_io_snapshots_size(&limits, &e->io->options.limits,
                                 e->options.max_clients, &bytes,
                                 &alignment) == VSR_OK);
@@ -2404,7 +2402,6 @@ static const struct vsr_loaded *expect_loaded(struct engine *e, uint64_t op,
 
 static void release_lease(struct engine *e, uint32_t lease)
 {
-    vsr_io_store_release(e->store, lease);
     vsr_io_lease_release(e->replica, lease);
 }
 
@@ -3634,7 +3631,7 @@ static void test_capture_failures(void)
         uint32_t slot;
 
         task_init(&h, zero, 5, a->store->readable, 0);
-        while ((lease = vsr_io_lease_alloc(a->replica, NONE, NONE)) != NONE) {
+        while ((lease = vsr_io_lease_alloc(a->replica, NONE)) != NONE) {
             leases[count++] = lease;
         }
         CHECK(vsr_io_snapshots_capture(a->io, REPLICA, next_op(a), &h.task) ==
@@ -4172,7 +4169,7 @@ static void test_fetch_failures(void)
         caller_done(b, op, VSR_IO_OK, &h.checkpoint);
         settle();
         expect_checkpoint(b, op, x, &h);
-        while ((lease = vsr_io_lease_alloc(b->replica, NONE, NONE)) != NONE) {
+        while ((lease = vsr_io_lease_alloc(b->replica, NONE)) != NONE) {
             leases[count++] = lease;
         }
         CHECK(fetch_start(b, &h, x, 1, &op) == VSR_IO_RETRY);

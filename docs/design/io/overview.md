@@ -80,8 +80,9 @@ The core's principles carry over one level down:
 8. **Counted slabs.** A slab is FREE, KERNEL or HELD. It becomes FREE only
    when its references are zero and the kernel has left it. It goes back
    to the ring only above the provision floor: the part of the reserve
-   internal users do not hold, plus the caller's untaken share
-   (decisions/pool-shares).
+   internal users do not hold, the caller's untaken share and the part of
+   the leases' share no lease holds (decisions/pool-shares,
+   decisions/lease-slabs).
 9. **One executor-blind engine.** The engine reaches the kernel only
    through `struct vsr_io_executor`, so library code is byte-identical over
    the io_uring executor and the simulation.
@@ -293,15 +294,16 @@ until its completion. The engine adds three things.
   buffer region and handed to the kernel through a provided-buffer ring
   with incremental consumption. A slab's holders are counted references:
   message and LOAD leases, in-flight send vectors, stream DATA ops,
-  stream chunk reads, cold-load and recovery reads, the caller
-  (`vsr_io_slab_acquire`), link send slabs, reassembly and snapshot
-  staging (`src/io/pool.h`). The pool has at most 32768 slabs, the limit
-  of a provided-buffer ring. The store copies
-  records into its own tail ring, so a STORE pins a received slab only
-  until its record is packed.
-  A slab whose references reach zero, once the kernel has left it, is
-  FREE and goes back to the ring at the next prepare, unless it is needed
-  to keep the provision floor (invariant 8).
+  stream chunk reads, cold-load and recovery reads, copies of hot LOAD
+  results, the caller (`vsr_io_slab_acquire`), link send slabs, reassembly
+  and snapshot staging (`src/io/pool.h`). The pool has at most 32768
+  slabs, the limit of a provided-buffer ring. The store copies records
+  into its own tail ring, so a STORE pins a received slab only until its
+  record is packed. A LOAD answered from that ring is copied back out of
+  it, so no lease points into the ring (decisions/hot-load-copies). A slab
+  whose references reach zero, once the kernel has left it, is FREE and
+  goes back to the ring at the next prepare, unless it is needed to keep
+  the provision floor (invariant 8).
 - **Leases.** Invariant 6: the `VSR_IO_LEASE_ENGINE` bit decides whether
   a RELEASE op is executed by the engine or forwarded to the caller.
 - **user_data.** The top byte is the owner tag, `VSR_IO_OWNER`. The engine
@@ -482,12 +484,13 @@ A capacity that can never be met is `VSR_ELIMIT`.
 | Frame limit | `vsr_io_codec_frame_limit(core limits) <= slab_bytes` at attach; `stream_chunk_bytes` + 40 bytes of framing `<= slab_bytes` | `replica.c`, `engine.c` |
 | Record limit | `vsr_io_codec_record_limit(limits)`, `<= slab_bytes - 2 * block_bytes` and `<= segment_bytes - header bytes` | `store.c`, decisions/max-record-bytes |
 | Segment header bytes | `vsr_io_codec_segment_limit(limits)` rounded up to `block_bytes` | `store.c` |
-| Tail region | `cache_bytes + 2 * block_bytes`; `cache_bytes >= write_behind_bytes + pinned_payload_bytes + 2 * record limit + 2 * header bytes + block_bytes` | `store.c`, decisions/tail-ring |
+| Tail region | `cache_bytes + 2 * block_bytes`; `cache_bytes >= write_behind_bytes + 2 * record limit + 2 * header bytes + block_bytes` | `store.c`, decisions/tail-ring |
 | Single write | `write_behind_bytes + record limit + block_bytes <= 1 GiB`; `segment_bytes + 2 * block_bytes <= UINT32_MAX` | `store.c`, decisions/no-split-writes |
 | Slots | `listeners + 7 * links + streams * (stream_window + 2) + replicas * 16 + 8`. Per link a receive, a shutdown, a connect and 4 sends awaiting NOTIF; per replica 8 writes (the most `inflight_writes` may be; attach refuses more), a flush, a superblock, a load, four file operations and a clients-file chunk | `slots.c`, `engine.c` |
 | Deadlines | `links + nodes + 4 * replicas + streams` | `engine.c` |
 | Pool reserve | `links + streams * stream_window + 4 * replicas + 1` slabs | `engine.c`, decisions/pool-shares |
 | Minimum slabs | `2 * links + streams * (stream_window + 1) + 4 * replicas + 5 + caller_slabs`: the reserve, the ring's `links + streams + 4`, the caller's share | `engine.c` |
+| Minimum slabs at attach | the minimum slabs, plus `input_leases + events` of every attached replica, the new one included | `replica.c`, decisions/lease-slabs |
 | File slots | at least `listeners + links + streams + 2 * replicas` | `engine.c` |
 | Buffer regions | at least `replicas + 1` | `engine.c` |
 | Index ranges | `file_slot_base + file_slots <= 2^31`; `buffer_region_base + buffer_regions <= 2^16` | `engine.c` |
