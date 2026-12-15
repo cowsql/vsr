@@ -373,9 +373,10 @@ generation, so a RELEASE routes without a lookup.
 
 - `vsr_io_lease_alloc` takes the lowest FREE entry, records the slab,
   bumps the generation, empties the region and makes it QUEUED; it returns
-  NONE when every entry is taken. A slab handed to a lease stops counting
-  against the reserve and counts against the leases' share
-  (`vsr_io_pool_handoff`).
+  NONE when every entry is taken. `vsr_io_pool_lease` then moves a slab an
+  internal user handed over from the reserve's count to the leases', and a
+  received MESSAGE's slab, which may still be KERNEL, starts to count when
+  the kernel leaves it.
 - A MESSAGE's lease is taken at delivery: `vsr_io_engine_deliver` decodes
   the body into the region with one more reference on the receive slab,
   and returns false when no region is free (the link keeps the bytes). A
@@ -660,7 +661,8 @@ finds nothing new.
   the forwarded ring, leases, engine file slots, internal completions and
   MESSAGE delivery.
 - `tests/unit/engine`: the public loop over the simulated executor. It
-  covers routing order and kinds, attach (a pool one slab short too), entry
+  covers routing order and kinds, attach (the pool's rule: one slab short,
+  a second replica, a STOPPED one, the leases' share), entry
   and submit errors, refused events, STATUS and the poll's flags, groups, capture, streams, busy
   attach and detach, prepare's order, stale completions, EXTERNAL
   handshakes, `vsr_io_run`, a small ring, stream timers, redial, a view
@@ -668,7 +670,8 @@ finds nothing new.
   around every primitive).
 - `tests/integration/engine`: real engines, cores and stores on simulated
   nodes. It covers attach modes, a group's life cycle, admission, close
-  ordering, the minimum pool, full node queues, a learner down, write
+  ordering, the minimum pool, a stream of commits received with the
+  pool at the rule's minimum, full node queues, a learner down, write
   errors and two groups on one set of engines, each checked against the
   cluster's history.
 

@@ -407,6 +407,12 @@ int vsr_io_attach(struct vsr_io *io,
     if (replica == NULL) {
         return VSR_EBUSY;
     }
+    /* A slab for every lease region of every attached replica, this one
+     * included (decisions/lease-slabs). */
+    if (vsr_io_engine_lease_regions(io) + plan.regions >
+        vsr_io_engine_lease_room(&io->options.limits)) {
+        return VSR_ELIMIT;
+    }
     /* The tail first: nothing else changed yet if the executor refuses. */
     ex = &io->ex;
     region_index = io->options.buffer_region_base + 1 + replica->index;
@@ -455,6 +461,7 @@ int vsr_io_attach(struct vsr_io *io,
                          VSR_NO_DEADLINE);
     replica->state = VSR_IO_REPLICA_OPENING;
     io->replicas_count++;
+    vsr_io_engine_lease_share(io);
     *out = replica;
     return VSR_OK;
 }
@@ -591,6 +598,7 @@ int vsr_io_detach(struct vsr_io_replica *replica)
     replica->status_pending = 0;
     REPLICA_ASSERT(io->replicas_count > 0);
     io->replicas_count--;
+    vsr_io_engine_lease_share(io);
     return VSR_OK;
 }
 

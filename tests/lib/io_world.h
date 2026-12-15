@@ -76,6 +76,7 @@
 #define IOW_RULES 8u
 #define IOW_MARKS 64u
 #define IOW_HELD 256u
+#define IOW_COMMAND_MAX 1024u /* Largest command iow.request_bytes may ask. */
 #define IOW_OWNER 0x5Au
 #define IOW_APP_OWNER 0x33u
 #define IOW_FILE_SLOT_BASE 8u
@@ -95,7 +96,7 @@ struct iow_lease {
     struct vsr_request request;
     struct vsr_blob blob;
     struct vsr_span span;
-    unsigned char bytes[64];
+    unsigned char bytes[IOW_COMMAND_MAX];
     struct vsr_applied applied;
     struct vsr_value values[16];
     struct vsr_span result_spans[16];
@@ -365,6 +366,9 @@ struct iow_world {
     uint32_t block_bytes;
     uint64_t handshake_timeout_ns;
     uint32_t stream_chunk_bytes;
+    uint32_t request_bytes; /* Bytes of every COMMAND iow_make_request builds:
+                               8 (the number) when 0, else up to
+                               IOW_COMMAND_MAX, the rest zero. */
     /* The mesh, re-applied at every restart. */
     struct iow_authorization authorizations[32];
     uint32_t authorizations_count;

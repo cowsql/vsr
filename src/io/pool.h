@@ -26,17 +26,19 @@
  * frames already delivered from it; it becomes FREE only when the kernel
  * has left it AND refs are zero.
  *
- * Shares (decisions/pool-shares): the pool is split between the ring, the
- * caller (caller_slabs) and the engine's RESERVE, the slabs its own users
- * acquire (link send slabs, reassembly, stream chunk reads, cold loads,
- * recovery reads, snapshot staging). The pool counts the slabs internal
- * users acquired and still hold (internal_taken; a slab handed over to a
- * lease stops counting, see handoff), and a slab returns to the ring only
- * from FREE, and only while the free count exceeds the provision floor:
- * the part of the reserve internal users do not hold plus the part of the
- * caller's share the caller does not hold. The kernel returns a provided
- * slab only once it has filled it, so a share left to the ring would never
- * come back on an idle engine.
+ * Shares (decisions/pool-shares, decisions/lease-slabs): the pool is split
+ * between the ring, the caller (caller_slabs), the leases (lease_share, set
+ * by the engine) and the engine's RESERVE, the slabs its own users acquire
+ * (link send slabs, reassembly, stream chunk reads, cold loads, recovery
+ * reads, snapshot staging). The pool counts the slabs internal users
+ * acquired and still hold (internal_taken; a slab a lease takes over stops
+ * counting there, see lease) and the slabs out of the ring that a lease
+ * holds (lease_taken). A slab returns to the ring only from FREE, and only
+ * while the free count exceeds the provision floor: the part of the reserve
+ * internal users do not hold, the part of the caller's share the caller
+ * does not hold and the part of the leases' share no lease holds. The
+ * kernel returns a provided slab only once it has filled it, so a share left
+ * to the ring would never come back on an idle engine.
  *
  * Ids are the provided-buffer ids (0..slabs-1) and double as slab indexes;
  * the pool region is registered as ONE region with the executor, so a
@@ -57,7 +59,10 @@ struct vsr_io_slab_entry {
     uint8_t internal;  /* 1 while acquired by an internal user and not
                           handed over to a lease: counts in internal_taken
                           until it is FREE again. */
-    uint16_t caller;   /* 1 while taken by vsr_io_slab_acquire. */
+    uint8_t caller;    /* 1 while taken by vsr_io_slab_acquire. */
+    uint8_t leased;    /* 1 from the first lease taken on the slab until it
+                          is FREE again: counts in lease_taken while the
+                          slab is out of the ring. */
     uint32_t next;     /* Free-list link; VSR_IO_INDEX_NONE ends it. */
 };
 
@@ -74,6 +79,11 @@ struct vsr_io_pool {
     uint32_t internal_taken; /* Slabs internal users acquired and hold. */
     uint32_t caller_slabs;   /* The caller's share (vsr_io_limits). */
     uint32_t caller_taken;   /* Slabs the caller holds, <= caller_slabs. */
+    uint32_t lease_share;    /* The leases' share, set by the engine:
+                              reserve + caller_slabs + lease_share <= slabs. */
+    uint32_t lease_taken;    /* Slabs out of the ring that a lease holds; may
+                              pass lease_share (a send keeps a slab HELD
+                              after its lease was released). */
     uint32_t pending;        /* FREE slabs above the provision floor: what the
                               next prepare provides. */
     uint32_t region_index;   /* Executor buffer region of the pool. */
@@ -101,7 +111,8 @@ int vsr_io_pool_size(const struct vsr_io_limits *limits, size_t page_bytes,
 /* base/size is the payload region; memory the bookkeeping region. The
  * reserve (while internal users do not hold it) and the caller's share of
  * limits->caller_slabs (while the caller does not hold it) are never
- * provided; reserve + caller_slabs < slabs. Every slab starts FREE. */
+ * provided; reserve + caller_slabs < slabs. The leases' share starts at 0
+ * (set_lease_share). Every slab starts FREE. */
 void vsr_io_pool_init(struct vsr_io_pool *pool, void *base, size_t size,
                       const struct vsr_io_limits *limits, uint32_t reserve,
                       uint32_t region_index, uint16_t group, void *memory,
@@ -136,14 +147,20 @@ static inline bool vsr_io_pool_contains(const struct vsr_io_pool *pool,
  * reads, cold loads, staging) may take every FREE slab and count in
  * internal_taken until the slab is FREE again or handed over. */
 uint32_t vsr_io_pool_acquire(struct vsr_io_pool *pool, bool caller);
-/* An internally acquired slab now belongs to a lease (a cold LOAD result, a
- * reassembled MESSAGE): it stops counting in internal_taken, so the reserve
- * is again available to the internal users it is sized for, while the
- * lease keeps the slab HELD like a received one. No-op for any other
- * slab. */
-void vsr_io_pool_handoff(struct vsr_io_pool *pool, uint32_t id);
+/* A lease now holds the slab: a cold LOAD result or a reassembled MESSAGE
+ * (acquired internally), or a received MESSAGE's slab, which may still be
+ * KERNEL. A slab acquired internally stops counting in internal_taken, so the
+ * reserve is again available to the internal users it is sized for. The
+ * slab counts in lease_taken from the moment it is out of the ring until it
+ * is FREE, however many leases it carries and even once they are released;
+ * a KERNEL slab starts to count when the kernel leaves it. */
+void vsr_io_pool_lease(struct vsr_io_pool *pool, uint32_t id);
+/* Sets the leases' share; share + reserve + caller_slabs <= slabs. It
+ * moves the provision floor: slabs already in the ring stay there. */
+void vsr_io_pool_set_lease_share(struct vsr_io_pool *pool, uint32_t share);
 /* The provision floor: FREE slabs provision leaves, the reserve's part
- * internal users do not hold plus the caller's untaken share. */
+ * internal users do not hold, the caller's untaken share and the leases'
+ * share no lease holds. */
 uint32_t vsr_io_pool_floor(const struct vsr_io_pool *pool);
 void vsr_io_pool_retain(struct vsr_io_pool *pool, uint32_t id);
 /* Drops one reference; a slab reaching zero outside the ring becomes FREE

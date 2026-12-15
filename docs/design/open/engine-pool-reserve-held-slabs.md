@@ -5,7 +5,7 @@ Affects: `src/io/pool.c`, `src/io/engine.c`, `src/io/stream.c`, `src/io/snapshot
 
 The engine's reserve (`vsr_io_engine_reserve`, decisions/pool-shares) covers
 each internal holder that acquires a fresh slab, once. Only a slab handed to
-an engine lease stops counting against it (`vsr_io_pool_handoff`): a cold
+an engine lease stops counting against it (`vsr_io_pool_lease`): a cold
 LOAD result, a reassembled MESSAGE. Other slabs that stay with a holder past
 their purpose keep counting until released:
 
