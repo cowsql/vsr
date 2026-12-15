@@ -89,7 +89,6 @@ directory with `--disable-sanitize` because Valgrind and ASan cannot be combined
 
 ```sh
 make check-build           # build the library, examples and tests; run nothing
-make check-built           # run the tests that are built; fail if one is missing
 make format-check
 make format                # apply the checked-in style
 make compile-commands      # clean rebuild through Bear
@@ -151,9 +150,9 @@ The job doesn't stop at the first failure, so one run reports all it can find:
 - `make -k check-build` compiles every file and prints every file's errors.
 - If that fails, a second build with `CC='clang -w'` builds what only warnings
   stopped. The job still fails.
-- `make check-built` runs every test whose program was built, prints
-  `test-suite.log` if a test fails, and names the tests that have no program.
-  An error in a library file leaves no test to run.
+- `make test-suite.log`, the part of `make check` that runs the tests, runs
+  every test whose program was built and prints `test-suite.log` if one fails.
+  An error in a library file leaves almost no test to run.
 - `tools/docs check` runs whatever failed before it.
 
 Temper also runs `tools/docs check` at each delivery, through

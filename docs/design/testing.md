@@ -79,9 +79,8 @@ also builds `tests/integration/libheader.a`. `make check-unit`,
 `check-integration`, `check-regression` and `check-fuzzy` run one layer.
 CI runs `tools/docs check` on every pull request and, unless the pull
 request changes only Markdown or `docs/`, the same programs in one Clang
-build with `--enable-werror`. It uses `make check-built`, which runs the
-programs that were built even when others don't compile
-([development.md](../development.md)).
+build with `--enable-werror`. It runs the programs that were built even
+when others don't compile ([development.md](../development.md)).
 
 | Layer | Programs | Harness | Oracles |
 | --- | --- | --- | --- |
