@@ -38,6 +38,11 @@ void mem_cluster_destroy(struct mem_cluster *cluster);
 /* Select the application before adding nodes; NULL keeps the checksum. */
 void mem_cluster_set_application(struct mem_cluster *cluster,
                                  const struct mem_application *application);
+/* Every captured checkpoint carries a manifest of count spans (span i has
+ * i + 1 bytes); count <= VSR_MAX_SPANS, and the manifest_bytes limit must
+ * hold their total. Set before adding nodes; zero keeps empty manifests. */
+void mem_cluster_set_manifest_spans(struct mem_cluster *cluster,
+                                    uint32_t count);
 void *mem_node_application(const struct mem_node *node);
 struct mem_node *mem_cluster_add(struct mem_cluster *cluster,
                                  const struct vsr_options *options);

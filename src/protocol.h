@@ -89,9 +89,9 @@ struct vsr_protocol {
     struct vsr_epoch epoch;
     struct vsr_membership current;
     struct vsr_membership previous;
-    struct vsr_member *current_members;
-    struct vsr_member *previous_members;
-    struct vsr_peer *peers;
+    struct vsr_member current_members[VSR_MAX_MEMBERS];
+    struct vsr_member previous_members[VSR_MAX_MEMBERS];
+    struct vsr_peer peers[VSR_MAX_MEMBERS];
     struct vsr_log_slot *log;
     struct vsr_client_slot *clients;
     struct vsr_route *routes;

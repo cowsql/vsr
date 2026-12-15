@@ -2,7 +2,7 @@
 
 Covers: `src/protocol.c`, `src/protocol.h`
 Contract: `include/vsr.h`; docs/design/model.md "Replication and recovery", "Storage and application state", "Client and read semantics", "Memory, scheduling, and failure"; docs/protocol.md "Authority and quorums", "Preparation and view change", "Restart and persistence"; docs/vsr-api.md "Driving the core", "Requests, replies, and reads", "Indexed storage"
-Tests: `tests/integration/replication.c`, `tests/integration/normal_contract.c`, `tests/integration/clients.c`, `tests/integration/failures.c`, `tests/integration/lifecycle.c`, `tests/regression/lagging_reload.c`, `tests/regression/pressure_reload.c`, `tests/regression/trim_resend.c`, `tests/regression/reply_restore.c`, `tests/regression/view_change_minimum.c`, `tests/fuzzy/cluster.c`
+Tests: `tests/unit/inline_members.c`, `tests/integration/replication.c`, `tests/integration/normal_contract.c`, `tests/integration/clients.c`, `tests/integration/failures.c`, `tests/integration/lifecycle.c`, `tests/regression/lagging_reload.c`, `tests/regression/pressure_reload.c`, `tests/regression/trim_resend.c`, `tests/regression/reply_restore.c`, `tests/regression/view_change_minimum.c`, `tests/fuzzy/cluster.c`
 
 ## Purpose
 
@@ -116,14 +116,15 @@ rules in [docs/vsr-api.md](../../vsr-api.md) "Indexed storage".
 
 ### The arena
 
-`vsr_protocol_size` plans one arena: `struct vsr_protocol`, then, each
-aligned to the cache line (`cache_line_bytes`, 64 by default, never below
-`max_align_t` or the extension arena's alignment), the current and previous
-member arrays, the peers, the log cache, the client cache, the routes, the
+`vsr_protocol_size` plans one arena: `struct vsr_protocol`, which holds the
+current and previous member arrays and the peers inline, each of
+`VSR_MAX_MEMBERS` entries, then, each aligned to the cache line
+(`cache_line_bytes`, 64 by default, never below `max_align_t` or the
+extension arena's alignment), the log cache, the client cache, the routes, the
 transaction scoreboard (`operations + 1` slots), the batch scratch array, the
 result records and last the extension arena. Sizes use checked arithmetic,
 and an impossible plan is `VSR_ELIMIT`. `vsr_protocol_init` points the
-arrays into the arena, sets `next_sequence` and the log frontiers to 1 (the
+remaining arrays into the arena, sets `next_sequence` and the log frontiers to 1 (the
 commit frontiers stay 0), installs the seed membership, takes the role from
 the seed, else `join_role`, else WITNESS, and initializes the extension
 modules in their arena.

@@ -3,6 +3,7 @@
 #include "config.h"
 #include "epochs.h"
 #include "extension.h"
+#include "shapes.h"
 
 #include <stdalign.h>
 #include <string.h>
@@ -21,7 +22,7 @@ enum {
 };
 
 struct protocol_plan {
-    size_t size, alignment, current, previous, peers, log, clients, routes;
+    size_t size, alignment, log, clients, routes;
     size_t transactions, batch, results, extension, extension_size;
 };
 
@@ -47,9 +48,6 @@ static bool plan(const struct vsr_options *o, struct protocol_plan *p)
     if (extension_alignment > p->alignment)
         p->alignment = extension_alignment;
     return o->limits.operations != UINT32_MAX &&
-           slice(p, VSR_MAX_MEMBERS, sizeof(struct vsr_member), &p->current) &&
-           slice(p, VSR_MAX_MEMBERS, sizeof(struct vsr_member), &p->previous) &&
-           slice(p, VSR_MAX_MEMBERS, sizeof(struct vsr_peer), &p->peers) &&
            slice(p, o->limits.log_cache_entries, sizeof(struct vsr_log_slot),
                  &p->log) &&
            slice(p, o->limits.client_cache_entries,
@@ -98,14 +96,14 @@ void vsr_protocol_configuration(struct vsr *v, const struct vsr_epoch *epoch)
     }
     p->current = *epoch->current;
     memmove(p->current_members, epoch->current->members,
-            (size_t)p->current.count * sizeof(*p->current_members));
+            vsr_shape_members_size(p->current.count));
     p->current.members = p->current_members;
     p->epoch = *epoch;
     p->epoch.current = &p->current;
     if (epoch->previous != NULL) {
         p->previous = *epoch->previous;
         memmove(p->previous_members, epoch->previous->members,
-                (size_t)p->previous.count * sizeof(*p->previous_members));
+                vsr_shape_members_size(p->previous.count));
         p->previous.members = p->previous_members;
         p->epoch.previous = &p->previous;
     }
@@ -115,7 +113,7 @@ void vsr_protocol_configuration(struct vsr *v, const struct vsr_epoch *epoch)
     v->status.transition_op = p->epoch.boundary;
     v->status.primary = vsr_primary(&p->current, v->status.view);
     p->peer_cursor = 0;
-    memset(p->peers, 0, (size_t)VSR_MAX_MEMBERS * sizeof(*p->peers));
+    memset(p->peers, 0, sizeof(p->peers));
     for (uint32_t i = 0; i < p->current.count; ++i) {
         p->peers[i].id = p->current.members[i].id;
         p->peers[i].heartbeat = true;
@@ -132,9 +130,6 @@ void vsr_protocol_init(struct vsr *v, void *memory, size_t size)
         return;
     struct vsr_protocol *p = memory;
     unsigned char *b = memory;
-    p->current_members = (void *)(b + a.current);
-    p->previous_members = (void *)(b + a.previous);
-    p->peers = (void *)(b + a.peers);
     p->log = (void *)(b + a.log);
     p->clients = (void *)(b + a.clients);
     p->routes = (void *)(b + a.routes);
