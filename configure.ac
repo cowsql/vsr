@@ -9,7 +9,16 @@ AM_SILENT_RULES([yes])
 
 # Respect explicit compiler/flag choices, but make Clang the default.
 AS_IF([test -z "$CC"], [CC=clang])
-AS_IF([test "${CFLAGS+set}" != set], [CFLAGS="-O1 -g3"])
+# By default the tests and examples build at -O0, which compiles them several
+# times faster, and the library at -O1, without which the tests run slower than
+# that saves. The user's CFLAGS replace all of it.
+VSR_LIBRARY_OPT=""
+VSR_PROGRAM_OPT=""
+AS_IF([test "${CFLAGS+set}" != set], [
+  CFLAGS="-g3"
+  VSR_LIBRARY_OPT="-O1"
+  VSR_PROGRAM_OPT="-O0"
+])
 AC_PROG_CC
 AM_PROG_AR
 AC_PROG_RANLIB
@@ -165,6 +174,8 @@ LDFLAGS=$vsr_save_LDFLAGS
 # docs/design/io/uring.md, "Platform baseline".
 
 AC_SUBST([VSR_CFLAGS])
+AC_SUBST([VSR_LIBRARY_OPT])
+AC_SUBST([VSR_PROGRAM_OPT])
 AC_SUBST([VSR_LDFLAGS])
 AC_SUBST([VSR_INSTRUMENT_CFLAGS])
 AC_SUBST([VSR_INSTRUMENT_LDFLAGS])
