@@ -74,7 +74,6 @@ static void workload(uint32_t replicas, uint32_t durability, uint32_t batch,
     for (uint32_t i = 0; i < replicas; ++i) {
         struct vsr_options options = mem_options(i + 1, &group);
         options.durability = durability;
-        options.limits.members = replicas;
         options.limits.batch_entries = batch;
         options.limits.log_cache_entries = batch;
         options.limits.pending_requests = batch;

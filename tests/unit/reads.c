@@ -104,7 +104,6 @@ static void initialize(struct fixture *f, uint32_t count, uint32_t faults,
     f->core.options.cluster = (struct vsr_id){1, 2};
     f->core.options.incarnation = (struct vsr_id){3, 4};
     f->core.options.replica = (uint64_t)self + 1;
-    f->core.options.limits.members = 5;
     f->core.options.limits.pending_reads = 8;
     f->core.options.retry_ns = 10;
     f->core.time_set = true;

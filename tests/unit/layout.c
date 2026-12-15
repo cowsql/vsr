@@ -32,7 +32,6 @@ static void setup(struct fixture *f)
         .seed = &f->membership,
         .limits =
             {
-                .members = 4,
                 .operations = 8,
                 .input_leases = 16,
                 .pending_requests = 4,
@@ -41,7 +40,6 @@ static void setup(struct fixture *f)
                 .log_cache_entries = 8,
                 .client_cache_entries = 8,
                 .batch_entries = 4,
-                .spans_per_blob = 4,
                 .work_per_step = 64,
                 .command_bytes = 64,
                 .result_bytes = 32,
@@ -96,7 +94,6 @@ static void monotonic(void)
     setup(&f);
     const size_t base = size_of(&f.options);
     const size_t offsets32[] = {
-        offsetof(struct vsr_limits, members),
         offsetof(struct vsr_limits, operations),
         offsetof(struct vsr_limits, input_leases),
         offsetof(struct vsr_limits, pending_requests),
@@ -105,7 +102,6 @@ static void monotonic(void)
         offsetof(struct vsr_limits, log_cache_entries),
         offsetof(struct vsr_limits, client_cache_entries),
         offsetof(struct vsr_limits, batch_entries),
-        offsetof(struct vsr_limits, spans_per_blob),
     };
     const size_t offsets64[] = {
         offsetof(struct vsr_limits, command_bytes),
@@ -219,21 +215,6 @@ static void limits(void)
     LIMIT(o.limits.command_bytes = UINT64_MAX / 2u;
           o.limits.message_bytes = UINT64_MAX / 2u + 64u;
           o.limits.pinned_payload_bytes = UINT64_MAX);
-    /* Metadata arithmetic: per-operation descriptor storage overflows. */
-    LIMIT(o.limits.operations = UINT32_MAX - 1u;
-          o.limits.spans_per_blob = UINT32_MAX;
-          o.limits.batch_entries = UINT32_MAX - 8u;
-          o.limits.log_cache_entries = UINT32_MAX - 8u;
-          o.limits.result_bytes = 1);
-    /* Transition module arithmetic: retained offer members overflow. */
-    LIMIT(o.limits.transfers = UINT32_MAX - 8u;
-          o.limits.input_leases = UINT32_MAX; o.limits.members = UINT32_MAX;
-          o.limits.manifest_bytes = 1;
-          o.limits.pinned_payload_bytes = UINT64_MAX / 2u);
-    LIMIT(o.limits.members = UINT32_MAX; o.limits.transfers = UINT32_MAX / 2u;
-          o.limits.input_leases = UINT32_MAX / 2u + 8u;
-          o.limits.manifest_bytes = 1;
-          o.limits.pinned_payload_bytes = UINT64_MAX / 2u);
 #undef LIMIT
     {
         const uint64_t minimum = f.options.limits.message_bytes +
@@ -254,9 +235,6 @@ static void limits(void)
         CHECK(layout_result(&o) == VSR_OK);
     }
     /* Invalid options are EINVAL, never ELIMIT, and zero the layout. */
-    o = f.options;
-    o.limits.members = 0;
-    CHECK(layout_result(&o) == VSR_EINVAL);
     o = f.options;
     o.replica = 3;
     CHECK(layout_result(&o) == VSR_EINVAL);

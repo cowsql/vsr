@@ -51,13 +51,14 @@
 struct vsr_client;
 
 /*
- * Positive fixed capacities. members bounds the copied membership; a reply
- * carrying a larger membership is still interpreted but its membership is
- * not copied (its epoch, view and primary still are), and vsr_client_reply
- * reports ELIMIT after filling the outcome. seed, when non-NULL, is copied
- * as the initial topology hint with an unknown primary. Backoff after BUSY
- * is deterministic: backoff_ns doubled per consecutive BUSY on that lane,
- * capped at backoff_max_ns; add jitter outside if you want it.
+ * Positive fixed capacities. members, at most VSR_MAX_MEMBERS, bounds the
+ * copied membership; a reply carrying a larger one within the cap is still
+ * interpreted but its membership is not copied (its epoch, view and primary
+ * still are), and vsr_client_reply reports ELIMIT after filling the outcome.
+ * A membership above VSR_MAX_MEMBERS is malformed: EINVAL. seed, when
+ * non-NULL, is copied as the initial topology hint with an unknown primary.
+ * Backoff after BUSY is deterministic: backoff_ns doubled per consecutive BUSY
+ * on that lane, capped at backoff_max_ns; add jitter outside if you want it.
  * request_timeout_ns bounds one attempt.
  */
 struct vsr_client_options {
@@ -71,7 +72,8 @@ struct vsr_client_options {
     uint32_t reserved;
 };
 
-/* Arena requirement. No allocation. Returns OK, EINVAL, or ELIMIT. */
+/* Arena requirement. No allocation. Returns OK, EINVAL (members above
+ * VSR_MAX_MEMBERS included), or ELIMIT. */
 int vsr_client_layout(const struct vsr_client_options *options,
                       struct vsr_layout *layout);
 /* Copies options and seed; memory stays fixed and owned by the caller until
@@ -149,7 +151,8 @@ struct vsr_client_attempt {
     uint32_t attempt; /* 1 for the first attempt of a request. */
 };
 
-/* EBUSY while the lane is not IDLE; EINVAL for a bad lane, type or body;
+/* EBUSY while the lane is not IDLE; EINVAL for a bad lane, type or body (a
+ * body above VSR_MAX_SPANS spans or VSR_MAX_MEMBERS members included);
  * ELIMIT when the lane's counter is exhausted: UINT64_MAX - 1 is the last
  * request number vsr.h accepts, after which next_number reads UINT64_MAX and
  * the lane can only be closed. Nothing changes on error. */
@@ -209,8 +212,9 @@ struct vsr_client_outcome {
  * with it. One carrying the attempt's own epoch cannot answer this attempt,
  * so it is a late or duplicated answer to an earlier one and is IGNORE.
  * Only a PENDING lane follows redirects and BUSY; a WAITING lane still
- * accepts the final statuses. Returns OK, ELIMIT when a membership could not
- * be copied (outcome still valid), or EINVAL.
+ * accepts the final statuses. Returns OK, ELIMIT when a membership within
+ * VSR_MAX_MEMBERS could not be copied (outcome still valid), or EINVAL (a
+ * membership above VSR_MAX_MEMBERS included).
  */
 int vsr_client_reply(struct vsr_client *client, uint32_t lane,
                      const struct vsr_reply *reply, uint64_t now_ns,

@@ -32,8 +32,8 @@
 #define MAX_INPUT 16384u
 #define REGION_BYTES 65536u
 
-static const struct vsr_limits limits = {5, 8, 16, 8,   8,   8,   8,    8,
-                                         4, 4, 64, 256, 256, 256, 1024, 4096};
+static const struct vsr_limits limits = {8, 16, 8,   8,   8,   8,    8,
+                                         4, 64, 256, 256, 256, 1024, 4096};
 
 static alignas(16) unsigned char region_memory[REGION_BYTES];
 static alignas(16) unsigned char tight_memory[REGION_BYTES];
@@ -66,11 +66,11 @@ static void setup(void)
     require(vsr_io_codec_record_limit(&limits, &record_limit) == VSR_OK);
     require(load_region_bytes <= REGION_BYTES);
     /* The body of one loaded entry, as vsr_io_codec_load_region budgets
-     * it: a blob with one span, a membership of `members`, or a check. */
+     * it: a blob with one span, a membership of VSR_MAX_MEMBERS, or a check. */
     body_region_bytes =
         max_size(max_size(sizeof(struct vsr_blob) + sizeof(struct vsr_span),
                           sizeof(struct vsr_membership) +
-                              limits.members * sizeof(struct vsr_member)),
+                              VSR_MAX_MEMBERS * sizeof(struct vsr_member)),
                  sizeof(struct vsr_check_epoch));
     done = true;
 }
@@ -186,7 +186,7 @@ static void check_entry(const struct vsr_entry *entry,
         const struct vsr_membership *membership = entry->body;
 
         require(membership != NULL);
-        require(membership->count <= limits.members);
+        require(membership->count <= VSR_MAX_MEMBERS);
         require((membership->count == 0) == (membership->members == NULL));
         for (uint32_t i = 0; i < membership->count; ++i) {
             require(membership->members[i].reserved == 0);

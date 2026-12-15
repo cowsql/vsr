@@ -30,7 +30,7 @@ nonzero reserved field, an unknown mode or policy, an invalid seed membership,
 `UINT64_MAX`. `NEW` requires this replica in an epoch-0 seed and `join_role =
 MEMBER_NONE`; `JOIN` requires it absent from the seed and `join_role` FULL or
 WITNESS; `RECOVER` accepts NONE, FULL or WITNESS. A seed with more than
-`limits.members` members, or limits that fail the rules below, return
+`VSR_MAX_MEMBERS` members, or limits that fail the rules below, return
 `VSR_ELIMIT`. `vsr_init` returns `VSR_EINVAL` for misaligned memory or memory
 overlapping the options, seed or `out`, and `VSR_ELIMIT` for a size below the
 layout. It clears `*out` on every error except when `out` is NULL or lies
@@ -84,8 +84,12 @@ not replace the destination's local replica identity or transaction sequence.
 A full replica receives `SNAPSHOT_INSTALL` before any `APPLY`; a NULL checkpoint
 means reset to the cluster's agreed genesis application state.
 
-All limits are positive. `message_bytes` must fit the checked sum of one maximum
-command and one maximum checkpoint manifest; `batch_entries` must fit the log cache.
+All limits are positive. Members per membership and spans per blob are not
+limits: the compile-time caps `VSR_MAX_MEMBERS` (16) and `VSR_MAX_SPANS` (8)
+bound them, the same in every build of the header, and validation refuses a
+membership or a blob above a cap with `VSR_ELIMIT`. `message_bytes` must fit
+the checked sum of one maximum command and one maximum checkpoint manifest;
+`batch_entries` must fit the log cache.
 The planner rejects capacities that cannot support minimum protocol progress,
 returning `VSR_ELIMIT`. It requires `input_leases >= transfers + 8`. This covers
 retained snapshot generations named by immutable offers, the selected source
@@ -97,8 +101,8 @@ protocol message-size limits; ordinary STORE/APPLY/transfer batches remain
 bounded by the configured batch limit and available completion budget.
 Admission additionally reserves space for each operation's maximum completion.
 Limit exhaustion must defer new work before consuming those reserves.
-Configuration, entry-count, span-count, command, result, manifest, and message
-limits are deployment compatibility requirements; there is no peer negotiation.
+Entry-count, command, result, manifest, and message limits are deployment
+compatibility requirements; there is no peer negotiation.
 Replicas in a deployment use identical values for those limits. Operational
 queue/cache capacities, timing, and checkpoint intervals may differ. The planner
 checks all completion-size arithmetic, including `batch_entries * result_bytes`.

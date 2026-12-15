@@ -95,17 +95,19 @@ carries it out.
 
 `vsr_client_layout` plans and `vsr_client_init` lays out one caller-owned
 arena: `struct vsr_client`, then the lane array aligned to the cache line,
-then the member array, with the total rounded up to the cache line. The
+then the member array (`members` records, sized by `vsr_shape_members_size`
+of `src/shapes.h`), with the total rounded up to the cache line. The
 alignment is `cache_line_bytes`, 64 when it is zero, and at least
 `alignof(max_align_t)`.
 
-The options must have nonzero `lanes` and `members`, nonzero
-`request_timeout_ns` and `backoff_ns`, a `backoff_max_ns` at least
+The options must have nonzero `lanes` and `members`, `members` at most
+`VSR_MAX_MEMBERS`, nonzero `request_timeout_ns` and `backoff_ns`, a `backoff_max_ns` at least
 `backoff_ns`, `request_timeout_ns` and `backoff_max_ns` below
 `VSR_NO_DEADLINE`, a power-of-two cache line and zero `reserved`;
 otherwise EINVAL. A size overflow is ELIMIT. The seed, when given, is
-validated as a membership with `members` as its capacity (ELIMIT when it
-holds more). `vsr_client_layout` refuses a NULL
+validated as a membership and then against `members` as its capacity: ELIMIT
+when it holds more, and also when it holds more than `VSR_MAX_MEMBERS`, which
+validation refuses first. `vsr_client_layout` refuses a NULL
 `layout` or options with EINVAL and zeroes `*layout` on every error but the
 first.
 
@@ -162,7 +164,8 @@ NULL attempt or a `now_ns` of `VSR_NO_DEADLINE` (EINVAL), a lane that is
 not IDLE (EBUSY), a stale lane (EINVAL,
 decisions/stale-request-closes-lane), a NOOP or a body that fails
 `vsr_validate_request` with no admission limits (EINVAL; the check also
-refuses a body inside the arena), and an exhausted counter (ELIMIT). It
+refuses a body inside the arena, a blob above `VSR_MAX_SPANS` spans and a
+membership above `VSR_MAX_MEMBERS` members), and an exhausted counter (ELIMIT). It
 then takes `next_number` as the pending number, keeps the type and the body
 pointer, clears the attempt count and the backoff streak, and starts the
 first attempt.
@@ -186,8 +189,9 @@ like one brought back by import, starts from no target
 member.
 
 The body check is `vsr_validate_request` on the lane's incarnation and
-number 1, with no limit on members, spans or command bytes and the arena as
-the region a body must not overlap. A RECONFIGURE body's epoch and a
+number 1, with no limit on command bytes and the arena as the region a body
+must not overlap. The caps `VSR_MAX_SPANS` and `VSR_MAX_MEMBERS` still hold,
+since validation reads them, not a limit. A RECONFIGURE body's epoch and a
 CHECK_EPOCH body's epoch are not checked against the routing epoch: the
 core judges those.
 
@@ -198,9 +202,10 @@ sets the outcome to IGNORE. It returns EINVAL for a NULL client or reply,
 a closed or out-of-range lane, `now_ns` equal to `VSR_NO_DEADLINE`, and a
 malformed reply, whatever the lane's state: a status past `TIMEOUT`, a
 flag other than `VSR_REPLY_EXECUTED`, a view or op of `UINT64_MAX`, a
-membership that fails `vsr_validate_membership` or overlaps the arena, or
-`OK` without `EXECUTED`. A membership that is well formed but larger than
-the `members` capacity is interpreted without being copied, and the call
+membership that fails `vsr_validate_membership` (one above
+`VSR_MAX_MEMBERS` members included, which no replica can hold) or overlaps the
+arena, or `OK` without `EXECUTED`. A membership that is well formed, within
+`VSR_MAX_MEMBERS`, but larger than the `members` capacity is interpreted without being copied, and the call
 returns ELIMIT with a valid outcome, unless the outcome is IGNORE.
 
 A reply is IGNORE unless the lane is PENDING or WAITING and the reply's
@@ -270,7 +275,8 @@ Two other events forget the primary: an attempt that expires at the
 primary, and a lagging `NEW_EPOCH` from the primary.
 
 `vsr_client_learn` takes a hint. Its membership must be valid within
-capacity (ELIMIT when larger, checked before the members themselves) and
+capacity (ELIMIT when larger than the capacity or `VSR_MAX_MEMBERS`, checked
+before the members themselves) and
 lie outside the arena, and its primary, when given, must be a full member
 of that membership, or of the held one when the hint has none (EINVAL); a
 primary given with no membership at all is unchecked. A membership older

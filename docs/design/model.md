@@ -48,7 +48,7 @@ primary stops applying, and so replying, while one backup's sends keep failing.
 A configuration has `n >= 2f + 1` members and quorum size `n - f`. At least
 `f + 1` are full replicas; witnesses never lead or execute commands. Membership
 is sorted by strictly increasing, nonzero, stable ID and holds at most
-`limits.members` entries. View `v` selects full replica `v % full_count` in that
+`VSR_MAX_MEMBERS` entries. View `v` selects full replica `v % full_count` in that
 order. Views restart at zero in each epoch; operation positions start at one
 and never reset. A one-member, zero-fault configuration is valid and tolerates
 no failure.

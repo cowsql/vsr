@@ -33,8 +33,8 @@
 #define REGION_BYTES 65536u
 #define MAX_VECTORS 512u
 
-static const struct vsr_limits limits = {5, 8, 16, 8,   8,   8,   8,    8,
-                                         4, 4, 64, 256, 256, 256, 1024, 4096};
+static const struct vsr_limits limits = {8, 16, 8,   8,   8,   8,    8,
+                                         4, 64, 256, 256, 256, 1024, 4096};
 
 static unsigned char copy_memory[MAX_INPUT];
 /* Re-encodings: a record whose descriptors overlap re-encodes every payload

@@ -5,7 +5,8 @@
 #include "vsr.h"
 
 /* The I/O layer's public contracts and every private header of its modules
- * compile under the same strict flags. */
+ * compile under the same strict flags, and so do the core's fixed storage
+ * records (shapes.h). */
 #include "vsr-client.h"
 #include "vsr-io.h"
 #include "vsr-sim.h"
@@ -23,6 +24,7 @@
 #include "io/stream.h"
 #include "io/uring.h"
 #include "io/wire.h"
+#include "shapes.h"
 #include "sim/sim.h"
 
 #define CHECK_LAYOUT(test, name) _Static_assert((test), #name)

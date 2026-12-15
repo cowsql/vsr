@@ -11,7 +11,7 @@
 
 /* Descriptor copies (src/owned.c) and logical equality (src/objects.c,
  * src/validate.c) are exercised on graphs shaped exactly like the configured
- * limits. The runtime is driven through the same protocol double as
+ * limits and the compile-time caps. The runtime is driven through the same protocol double as
  * tests/unit/runtime.c so that operation construction is observed in
  * isolation from the consensus state machine. */
 struct mock_protocol {
@@ -80,11 +80,17 @@ void vsr_protocol_stop(struct vsr *v)
     (void)v;
 }
 
-enum { MEMBERS = 4, BATCH = 4, SPANS = 4, MANIFEST = 64, COMMAND = 64 };
+enum {
+    MEMBERS = VSR_MAX_MEMBERS,
+    BATCH = 4,
+    SPANS = VSR_MAX_SPANS,
+    MANIFEST = 64,
+    COMMAND = 64
+};
 
-/* One complete input graph at every configured limit: memberships with
- * limits.members members, blobs of exactly manifest_bytes/command_bytes across
- * spans_per_blob spans, batches of batch_entries entries and records. */
+/* One complete input graph at every limit and cap: memberships with
+ * VSR_MAX_MEMBERS members, blobs of exactly manifest_bytes/command_bytes
+ * across VSR_MAX_SPANS spans, batches of batch_entries entries and records. */
 struct graph {
     struct vsr_member current_members[MEMBERS];
     struct vsr_member previous_members[MEMBERS];
@@ -173,7 +179,6 @@ static void fixture_start(struct fixture *f)
         .seed = &f->membership,
         .limits =
             {
-                .members = MEMBERS,
                 .operations = 8,
                 .input_leases = 16,
                 .pending_requests = 4,
@@ -182,7 +187,6 @@ static void fixture_start(struct fixture *f)
                 .log_cache_entries = 8,
                 .client_cache_entries = 8,
                 .batch_entries = BATCH,
-                .spans_per_blob = SPANS,
                 .work_per_step = 64,
                 .command_bytes = COMMAND,
                 .result_bytes = 32,
@@ -366,8 +370,8 @@ static void check_log_state(const struct vsr_operation *op,
 
 /* CAPTURE/FETCH/SYNC/INSTALL/DROP tasks: the template and the differential
  * basis each carry a full epoch (current and previous membership at
- * limits.members) and a manifest of exactly manifest_bytes across
- * spans_per_blob spans. A genesis INSTALL carries no checkpoint at all. */
+ * VSR_MAX_MEMBERS) and a manifest of exactly manifest_bytes across
+ * VSR_MAX_SPANS spans. A genesis INSTALL carries no checkpoint at all. */
 static void snapshot_tasks(void)
 {
     struct fixture f;
@@ -962,6 +966,60 @@ static void capture_epoch_consistency(void)
     fixture_stop(&f);
 }
 
+/* A graph one past either cap is rejected by validation with the code of an
+ * over-limit count, while the same graph at the caps passes: a checkpoint's
+ * memberships and manifest, and the bodies of logged entries. */
+static void graphs_past_caps(void)
+{
+    struct fixture f;
+    fixture_start(&f);
+    struct graph *g = &f.graph;
+    struct vsr_member members[VSR_MAX_MEMBERS + 1];
+    struct vsr_span spans[VSR_MAX_SPANS + 1];
+    unsigned char bytes[VSR_MAX_SPANS + 1];
+    struct vsr_validation v;
+    for (uint32_t i = 0; i < VSR_MAX_MEMBERS + 1; i++)
+        members[i] = (struct vsr_member){i + 1, VSR_MEMBER_FULL, 0};
+    spans_init(spans, bytes, VSR_MAX_SPANS + 1, VSR_MAX_SPANS + 1, 0);
+    struct vsr_membership current = {1, members, VSR_MAX_MEMBERS, 1};
+    struct vsr_membership previous = {0, members, VSR_MAX_MEMBERS, 1};
+    struct vsr_epoch epoch = {&current, &previous, 5, VSR_EPOCH_STEADY, 0};
+    struct vsr_checkpoint checkpoint = g->checkpoint;
+    checkpoint.epoch = &epoch;
+    checkpoint.manifest =
+        (struct vsr_blob){spans, VSR_MAX_SPANS, VSR_MAX_SPANS, 0};
+#define VALIDATE(call, expected)                                               \
+    do {                                                                       \
+        v = (struct vsr_validation){.limits = &f.options.limits};              \
+        CHECK((call) == (expected));                                           \
+    } while (0)
+    VALIDATE(vsr_validate_checkpoint(&v, &checkpoint), VSR_OK);
+    current.count = VSR_MAX_MEMBERS + 1;
+    VALIDATE(vsr_validate_checkpoint(&v, &checkpoint), VSR_ELIMIT);
+    current.count = VSR_MAX_MEMBERS;
+    previous.count = VSR_MAX_MEMBERS + 1;
+    VALIDATE(vsr_validate_checkpoint(&v, &checkpoint), VSR_ELIMIT);
+    previous.count = VSR_MAX_MEMBERS;
+    checkpoint.manifest =
+        (struct vsr_blob){spans, VSR_MAX_SPANS + 1, VSR_MAX_SPANS + 1, 0};
+    VALIDATE(vsr_validate_checkpoint(&v, &checkpoint), VSR_ELIMIT);
+
+    struct vsr_blob command = {spans, VSR_MAX_SPANS, VSR_MAX_SPANS, 0};
+    struct vsr_membership configuration = {2, members, VSR_MAX_MEMBERS, 1};
+    const struct vsr_entry command_entry = {
+        11, 1, 2, {{7, 1}, 1}, VSR_REQUEST_COMMAND, 0, &command};
+    const struct vsr_entry reconfigure_entry = {
+        12, 1, 2, {{7, 1}, 2}, VSR_REQUEST_RECONFIGURE, 0, &configuration};
+    VALIDATE(vsr_validate_entry(&v, &command_entry), VSR_OK);
+    VALIDATE(vsr_validate_entry(&v, &reconfigure_entry), VSR_OK);
+    command = (struct vsr_blob){spans, VSR_MAX_SPANS + 1, VSR_MAX_SPANS + 1, 0};
+    VALIDATE(vsr_validate_entry(&v, &command_entry), VSR_ELIMIT);
+    configuration.count = VSR_MAX_MEMBERS + 1;
+    VALIDATE(vsr_validate_entry(&v, &reconfigure_entry), VSR_ELIMIT);
+#undef VALIDATE
+    fixture_stop(&f);
+}
+
 int main(void)
 {
     snapshot_tasks();
@@ -971,5 +1029,6 @@ int main(void)
     oversized_graphs();
     equality();
     capture_epoch_consistency();
+    graphs_past_caps();
     return 0;
 }

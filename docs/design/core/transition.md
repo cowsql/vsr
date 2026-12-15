@@ -96,16 +96,16 @@ the code keeps those promises.
 ### State
 
 `struct vsr_transition` lives in the extension arena, sized by
-`vsr_transition_size` from `limits.members`, `limits.transfers` and
-`limits.spans_per_blob`, each array aligned to `cache_line_bytes` (64 when
+`vsr_transition_size` from `VSR_MAX_MEMBERS`, `limits.transfers` and
+`VSR_MAX_SPANS`, each array aligned to `cache_line_bytes` (64 when
 zero, never below `max_align_t`). It holds:
 
-- `peers[members]`: per-member round flags (START_VIEW_CHANGE and
+- `peers[VSR_MAX_MEMBERS]`: per-member round flags (START_VIEW_CHANGE and
   DO_VIEW_CHANGE received, recovery response received, what was sent, a
   pending recovery reply and its nonce).
 - `offers[transfers]`: retained offers, each with its own copies of the
   epoch, both memberships, the checkpoint, its epoch and manifest spans
-  (`4 × members` member records and `spans_per_blob` spans per slot).
+  (`4 × VSR_MAX_MEMBERS` member records and `VSR_MAX_SPANS` spans per slot).
 - `servers[transfers]`: fetch-server slots.
 - `target`: the one selected transfer, with its phase.
 - `best`: the best offer seen in the current round, with its lease and,
@@ -116,7 +116,7 @@ zero, never below `max_align_t`). It holds:
   and discovery nonces, the discovery peer and the warm-up and epoch donor
   cursors, timers (`retry_at`, `election_at`, `warm_at`), the boot-restore
   state, the old-epoch fence (a hard state and a copy of the old epoch in
-  `old_members`, `2 × members` records) and the flags `quorum_recovery`,
+  `old_members`, `2 × VSR_MAX_MEMBERS` records) and the flags `quorum_recovery`,
   `uninitialized_hint`, `warmed` and `redirect_pending`.
 
 `reset_round` ends a round. It cancels an adopted snapshot, clears the best

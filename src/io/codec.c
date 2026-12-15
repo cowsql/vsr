@@ -150,26 +150,26 @@ static bool membership_wire(uint64_t count, uint64_t *out)
            add64(sizeof(struct vsr_io_wire_membership), members, out);
 }
 
-/* Largest EPOCH: two memberships of `members`. */
-static bool epoch_wire_max(const struct vsr_limits *limits, uint64_t *out)
+/* Largest EPOCH: two memberships of VSR_MAX_MEMBERS. */
+static bool epoch_wire_max(uint64_t *out)
 {
     uint64_t membership;
     uint64_t both;
 
-    return membership_wire(limits->members, &membership) &&
+    return membership_wire(VSR_MAX_MEMBERS, &membership) &&
            mul64(membership, 2, &both) &&
            add64(sizeof(struct vsr_io_wire_epoch), both, out);
 }
 
 /* Largest ENTRY not counting its blob bytes, which the aggregate
  * message_bytes covers: the header, then a blob header with its padding, a
- * membership of `members`, or a check-epoch body. */
-static bool entry_wire_max(const struct vsr_limits *limits, uint64_t *out)
+ * membership of VSR_MAX_MEMBERS, or a check-epoch body. */
+static bool entry_wire_max(uint64_t *out)
 {
     uint64_t membership;
     uint64_t body;
 
-    if (!membership_wire(limits->members, &membership)) {
+    if (!membership_wire(VSR_MAX_MEMBERS, &membership)) {
         return false;
     }
     body = max64(sizeof(struct vsr_io_wire_blob) + VSR_IO_WIRE_ALIGN - 1,
@@ -183,8 +183,7 @@ static bool entry_array_wire_max(const struct vsr_limits *limits, uint64_t *out)
 {
     uint64_t entry;
 
-    return entry_wire_max(limits, &entry) &&
-           mul64(entry, limits->batch_entries, out);
+    return entry_wire_max(&entry) && mul64(entry, limits->batch_entries, out);
 }
 
 /* Largest CHECKPOINT with its manifest bytes included. */
@@ -195,19 +194,18 @@ static bool checkpoint_wire_max(const struct vsr_limits *limits, uint64_t *out)
     uint64_t total =
         sizeof(struct vsr_io_wire_checkpoint) + sizeof(struct vsr_io_wire_blob);
 
-    return epoch_wire_max(limits, &epoch) &&
-           pad64(limits->manifest_bytes, &manifest) &&
+    return epoch_wire_max(&epoch) && pad64(limits->manifest_bytes, &manifest) &&
            add64(total, epoch, &total) && add64(total, manifest, out);
 }
 
-/* Host bytes of an epoch with two memberships of `members`. */
-static bool epoch_graph_max(const struct vsr_limits *limits, uint64_t *out)
+/* Host bytes of an epoch with two memberships of VSR_MAX_MEMBERS. */
+static bool epoch_graph_max(uint64_t *out)
 {
     uint64_t members;
     uint64_t membership;
     uint64_t both;
 
-    return mul64(limits->members, sizeof(struct vsr_member), &members) &&
+    return mul64(VSR_MAX_MEMBERS, sizeof(struct vsr_member), &members) &&
            add64(sizeof(struct vsr_membership), members, &membership) &&
            mul64(membership, 2, &both) &&
            add64(sizeof(struct vsr_epoch), both, out);
@@ -221,7 +219,7 @@ static bool entry_graph_max(const struct vsr_limits *limits, uint64_t *out)
     uint64_t body;
     uint64_t entry;
 
-    if (!mul64(limits->members, sizeof(struct vsr_member), &members) ||
+    if (!mul64(VSR_MAX_MEMBERS, sizeof(struct vsr_member), &members) ||
         !add64(sizeof(struct vsr_membership), members, &membership)) {
         return false;
     }
@@ -232,11 +230,11 @@ static bool entry_graph_max(const struct vsr_limits *limits, uint64_t *out)
 }
 
 /* Host bytes of a checkpoint: the struct, its epoch and one manifest span. */
-static bool checkpoint_graph_max(const struct vsr_limits *limits, uint64_t *out)
+static bool checkpoint_graph_max(uint64_t *out)
 {
     uint64_t epoch;
 
-    return epoch_graph_max(limits, &epoch) &&
+    return epoch_graph_max(&epoch) &&
            add64(sizeof(struct vsr_checkpoint) + sizeof(struct vsr_span), epoch,
                  out);
 }
@@ -253,9 +251,8 @@ int vsr_io_codec_message_region(const struct vsr_limits *limits, size_t *bytes)
     if (limits == NULL || bytes == NULL) {
         return VSR_EINVAL;
     }
-    if (!epoch_graph_max(limits, &epoch) ||
-        !entry_graph_max(limits, &entries) ||
-        !checkpoint_graph_max(limits, &checkpoint) ||
+    if (!epoch_graph_max(&epoch) || !entry_graph_max(limits, &entries) ||
+        !checkpoint_graph_max(&checkpoint) ||
         !add64(sizeof(struct vsr_prepare), entries, &prepare)) {
         return VSR_ELIMIT;
     }
@@ -286,9 +283,8 @@ int vsr_io_codec_load_region(const struct vsr_limits *limits, size_t *bytes)
     if (limits == NULL || bytes == NULL) {
         return VSR_EINVAL;
     }
-    if (!epoch_graph_max(limits, &epoch) ||
-        !entry_graph_max(limits, &entries) ||
-        !checkpoint_graph_max(limits, &checkpoint)) {
+    if (!epoch_graph_max(&epoch) || !entry_graph_max(limits, &entries) ||
+        !checkpoint_graph_max(&checkpoint)) {
         return VSR_ELIMIT;
     }
     /* A recovered row: the hard state's epoch and the anchor with its
@@ -323,8 +319,7 @@ int vsr_io_codec_frame_limit(const struct vsr_limits *limits, uint64_t *bytes)
     if (limits == NULL || bytes == NULL) {
         return VSR_EINVAL;
     }
-    if (!epoch_wire_max(limits, &epoch) ||
-        !entry_array_wire_max(limits, &entries)) {
+    if (!epoch_wire_max(&epoch) || !entry_array_wire_max(limits, &entries)) {
         return VSR_ELIMIT;
     }
     /* PREPARE: its header, the ENTRIES header, the entries, blob bytes. */
@@ -367,8 +362,7 @@ int vsr_io_codec_record_limit(const struct vsr_limits *limits, uint64_t *bytes)
     if (limits == NULL || bytes == NULL) {
         return VSR_EINVAL;
     }
-    if (!epoch_wire_max(limits, &epoch) ||
-        !entry_array_wire_max(limits, &entries) ||
+    if (!epoch_wire_max(&epoch) || !entry_array_wire_max(limits, &entries) ||
         !checkpoint_wire_max(limits, &checkpoint) ||
         !pad64(limits->result_bytes, &result) ||
         !add64(sizeof(struct vsr_io_wire_client_record), result, &result) ||
@@ -406,8 +400,7 @@ int vsr_io_codec_segment_limit(const struct vsr_limits *limits, size_t *bytes)
     if (limits == NULL || bytes == NULL) {
         return VSR_EINVAL;
     }
-    if (!epoch_wire_max(limits, &epoch) ||
-        !checkpoint_wire_max(limits, &checkpoint)) {
+    if (!epoch_wire_max(&epoch) || !checkpoint_wire_max(limits, &checkpoint)) {
         return VSR_ELIMIT;
     }
     total = sizeof(struct vsr_io_wire_segment) +
@@ -762,7 +755,7 @@ static int walk_membership(struct walker *walker,
         (membership->count == 0) != (membership->members == NULL)) {
         return VSR_EINVAL;
     }
-    if (walker->limits != NULL && membership->count > walker->limits->members) {
+    if (walker->limits != NULL && membership->count > VSR_MAX_MEMBERS) {
         return VSR_ELIMIT;
     }
     put_u64(&put, membership->epoch);
@@ -1532,7 +1525,7 @@ static int decode_membership(struct decoder *decoder,
     TRY(read_u64(decoder, &epoch));
     TRY(read_u32(decoder, &count));
     TRY(read_u32(decoder, &faults));
-    if (count > decoder->limits->members) {
+    if (count > VSR_MAX_MEMBERS) {
         return VSR_ELIMIT;
     }
     membership = NEW(decoder, struct vsr_membership);

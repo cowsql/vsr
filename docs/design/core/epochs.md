@@ -99,7 +99,7 @@ installed.
 ### State and memory
 
 `struct vsr_epochs` lives in the extension arena. `vsr_epochs_size` asks
-for the struct, two arrays of `limits.members` members and `limits.members`
+for the struct, two arrays of `VSR_MAX_MEMBERS` members and `VSR_MAX_MEMBERS`
 bytes, aligned to `max_align_t`, and returns `VSR_ELIMIT` on overflow.
 `vsr_epochs_init` lays the arrays out after the struct:
 

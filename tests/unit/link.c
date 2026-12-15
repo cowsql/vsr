@@ -2631,9 +2631,7 @@ static struct vsr_io_replica *open_replica(struct engine *e, uint32_t index,
     replica->state = VSR_IO_REPLICA_RUNNING;
     replica->options.cluster = id;
     replica->options.limits.operations = OPERATIONS;
-    replica->options.limits.members = 3;
     replica->options.limits.batch_entries = 4;
-    replica->options.limits.spans_per_blob = 1;
     replica->options.limits.command_bytes = PAGE;
     replica->options.limits.result_bytes = 64;
     replica->options.limits.manifest_bytes = 64;

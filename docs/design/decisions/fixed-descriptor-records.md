@@ -1,6 +1,6 @@
 # Descriptors are stored in fixed records that size every region
 
-Governs: `src/core.c`, `src/owned.c`, `src/epochs.c`, `src/protocol.c`, `src/reads.c`, `src/checkpoint.c`, `src/transition.c`, `src/io/codec.c`, `src/io/wire.h`, `src/io/store.c`, `src/io/snapshot.c`
+Governs: `src/shapes.h`, `src/core.c`, `src/owned.c`, `src/epochs.c`, `src/protocol.c`, `src/reads.c`, `src/checkpoint.c`, `src/transition.c`, `src/io/codec.c`, `src/io/wire.h`, `src/io/store.c`, `src/io/snapshot.c`
 
 A descriptor that the library keeps is stored in a record of `src/shapes.h`:
 the public struct, then inline arrays at their caps

@@ -79,7 +79,7 @@ lays it out as:
 
 - `struct vsr_reads`, padded to the alignment;
 - `pending_reads` slots;
-- two byte arrays of `members` entries each, `acknowledged` and `sent`;
+- two byte arrays of `VSR_MAX_MEMBERS` entries each, `acknowledged` and `sent`;
 - padding of the total to the alignment.
 
 The alignment is `cache_line_bytes`, or 64 when that is zero, and at least

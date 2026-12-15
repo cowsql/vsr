@@ -101,7 +101,7 @@ module carries it out.
 
 `vsr_checkpoint_size` and `vsr_checkpoint_init` lay out one block from the
 extension allocator: `struct vsr_checkpoint_state`, then `transfers + 4`
-slots, then one coverage entry per configured member (`limits.members`).
+slots, then one coverage entry for each of `VSR_MAX_MEMBERS` members.
 Each part is aligned to `cache_line_bytes` (64 when zero, never less than
 `max_align_t`). `vsr_checkpoint_size` returns `VSR_ELIMIT` for a layout
 that overflows, or for `transfers + 4` past `UINT32_MAX`;

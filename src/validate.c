@@ -95,7 +95,7 @@ int vsr_validate_membership(struct vsr_validation *v,
         (uint64_t)membership->faults * 2 + 1 > membership->count) {
         return VSR_EINVAL;
     }
-    if (membership->count > v->limits->members) {
+    if (membership->count > VSR_MAX_MEMBERS) {
         return VSR_ELIMIT;
     }
     TRY(array(v, membership->members, membership->count,
@@ -144,7 +144,7 @@ int vsr_validate_blob(struct vsr_validation *v, const struct vsr_blob *blob,
     if (blob->reserved != 0 || (blob->count == 0) != (blob->size == 0)) {
         return VSR_EINVAL;
     }
-    if (blob->count > v->limits->spans_per_blob || blob->size > limit) {
+    if (blob->count > VSR_MAX_SPANS || blob->size > limit) {
         return VSR_ELIMIT;
     }
     TRY(array(v, blob->spans, blob->count, sizeof(*blob->spans),
@@ -809,11 +809,10 @@ int vsr_validate_options(const struct vsr_options *options)
          (options->cache_line_bytes & (options->cache_line_bytes - 1)) != 0)) {
         return VSR_EINVAL;
     }
-    if (limits->members == 0 || limits->operations == 0 ||
-        limits->input_leases == 0 || limits->pending_requests == 0 ||
-        limits->pending_reads == 0 || limits->transfers == 0 ||
-        limits->log_cache_entries == 0 || limits->client_cache_entries == 0 ||
-        limits->batch_entries == 0 || limits->spans_per_blob == 0 ||
+    if (limits->operations == 0 || limits->input_leases == 0 ||
+        limits->pending_requests == 0 || limits->pending_reads == 0 ||
+        limits->transfers == 0 || limits->log_cache_entries == 0 ||
+        limits->client_cache_entries == 0 || limits->batch_entries == 0 ||
         limits->work_per_step == 0 || limits->command_bytes == 0 ||
         limits->result_bytes == 0 || limits->manifest_bytes == 0 ||
         limits->message_bytes == 0 || limits->pinned_payload_bytes == 0) {

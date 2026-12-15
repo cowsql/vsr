@@ -97,7 +97,7 @@ int vsr_io_codec_frame_limit(const struct vsr_limits *limits, uint64_t *bytes);
  * (decisions/tail-ring): header, VSR_MAX_STORE_CHANGES
  * descriptors, an APPEND of batch_entries entries whose bodies total
  * message_bytes, a CLIENTS of batch_entries records of result_bytes, a
- * HARD_STATE with two memberships of `members`, a PUBLISH and a RESTORE
+ * HARD_STATE with two memberships of VSR_MAX_MEMBERS, a PUBLISH and a RESTORE
  * each with a two-membership epoch and manifest_bytes, and an IDENTITY.
  */
 int vsr_io_codec_record_limit(const struct vsr_limits *limits, uint64_t *bytes);
@@ -205,7 +205,7 @@ int vsr_io_encoder_emit(struct vsr_io_encoder *encoder,
  * Decodes one MESSAGE frame body into a host graph allocated from `region`.
  * The cursor covers exactly the body; every blob becomes a single span into
  * the cursor's piece (a span that would cross pieces is EINVAL;
- * open/codec-multi-slab-frames). Limits checked: members per
+ * open/codec-multi-slab-frames). Limits checked: VSR_MAX_MEMBERS per
  * membership, entries per batch, command/result/manifest/message bytes.
  * Returns OK with *out in the region, EINVAL or ELIMIT.
  */

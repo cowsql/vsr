@@ -1,6 +1,6 @@
 # Core overview
 
-Covers: `include/vsr.h`, `src/core.c`, `src/internal.h`, `src/owned.c`, `src/objects.c`, `src/objects.h`, `src/checked.c`, `src/checked.h`, `src/extension.c`, `src/extension.h`
+Covers: `include/vsr.h`, `src/core.c`, `src/internal.h`, `src/owned.c`, `src/objects.c`, `src/objects.h`, `src/checked.c`, `src/checked.h`, `src/extension.c`, `src/extension.h`, `src/shapes.h`
 Contract: `include/vsr.h`; docs/design/model.md "Deterministic execution", "Memory, scheduling, and failure"; docs/vsr-api.md "Initialization", "Driving the core", "Ownership and resource accounting", "Application operations and failures"; docs/protocol.md "Authority and quorums"
 Tests: `tests/unit/runtime.c`, `tests/unit/layout.c`, `tests/unit/descriptors.c`, `tests/unit/objects.c`, `tests/unit/checked.c`, `tests/fuzzy/checked.c`, `tests/integration/api_contract.c`, `tests/integration/lifecycle.c`, `tests/integration/failures.c`, `tests/integration/header.c`, `tests/regression/pressure_reload.c`, `tests/regression/api_init_out.c`
 
@@ -11,11 +11,16 @@ The core is the deterministic replication state machine behind
 part that owns the arena, runs the step loop, admits events, builds and
 retires operations, counts leases and reserved capacity, latches failures,
 and hands everything protocol-specific to the protocol modules. It also
-covers three small shared pieces: checked size arithmetic
+covers four small shared pieces: checked size arithmetic
 (`src/checked.c`), logical equality and membership lookups
-(`src/objects.c`), and the table that joins the four cold protocol modules
-to the normal path (`src/extension.c`). Last, it maps the rest of the core
-and says which doc holds each part.
+(`src/objects.c`), the table that joins the four cold protocol modules
+to the normal path (`src/extension.c`), and the fixed storage records
+(`src/shapes.h`). Each record is a public descriptor followed by the inline
+arrays its pointers aim at, sized by `VSR_MAX_MEMBERS` and `VSR_MAX_SPANS`
+(`decisions/fixed-descriptor-records`); the header also holds
+`vsr_shape_members_size`, the one place that multiplies by the size of a
+member. Last, it maps the rest of the core and says which doc holds each
+part.
 
 The public contract is [model.md](../model.md), the
 [protocol contract](../../protocol.md) and the
@@ -30,8 +35,8 @@ how the code meets it and why.
    `*status`). `vsr_layout` and `vsr_init` compute the same plan
    (`plan_arena`), so `vsr_init` uses the offsets whose total `vsr_layout`
    reported. No part of the arena is sized by the length of the log or of
-   the client table; only the limits and the seed membership's member count
-   size it.
+   the client table; only the limits, the caps `VSR_MAX_MEMBERS` and
+   `VSR_MAX_SPANS`, and the seed membership's member count size it.
 2. **Exact prefix.** `vsr_step_many` takes events strictly in order. An
    event is either admitted whole or left unconsumed. A refused event holds
    no lease and leaves the clock as it was: admission undoes both and emits
@@ -128,8 +133,9 @@ record (message, reply, store read, store, apply, read fence, snapshot
 task), each message body record (prepare, log state, state chunk,
 recovery, fetch), a store identity, a hard state, a nonce, two epochs and
 two checkpoints. It adds a batch of `batch_entries` entries, each with the
-larger of a command or a membership body and one client record with its
-span array, each entry and each client record padded by one `max_align_t`. It adds four memberships
+larger of a command of `VSR_MAX_SPANS` spans or a membership of
+`VSR_MAX_MEMBERS` members and one client record with its
+span array of `VSR_MAX_SPANS` spans, each entry and each client record padded by one `max_align_t`. It adds four memberships
 and two span arrays for the nested checkpoint graphs, and
 `VSR_MAX_STORE_CHANGES` change descriptors. Payload bytes take no room,
 since only their addresses are stored.
@@ -409,7 +415,7 @@ route, apply, network, cache eviction and reclaim steps
 
 | File | Role | Design |
 | --- | --- | --- |
-| `src/core.c`, `src/owned.c`, `src/objects.c`, `src/checked.c`, `src/extension.c` | runtime, descriptor copies, equality, checked sizes, module table | this doc |
+| `src/core.c`, `src/owned.c`, `src/objects.c`, `src/checked.c`, `src/extension.c`, `src/shapes.h` | runtime, descriptor copies, equality, checked sizes, module table, fixed storage records | this doc |
 | `src/validate.c` | validation of options and of every input graph | [validate.md](validate.md) |
 | `src/protocol.c` | boot, normal replication, client table and request routes, store transactions and SYNC, log cache, APPLY, RECLAIM | [replication.md](replication.md) |
 | `src/transition.c` | view change, recovery, warm-up, catch-up and state transfer, log offers | [transition.md](transition.md) |
