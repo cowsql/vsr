@@ -83,6 +83,7 @@ them with the `VSR_IO_WIRE_` prefix. Only `src/io/` reads them.
 
 The change that removes the member and span limits runs `make benchmark`
 (a `--disable-sanitize` build) before its first edit and records the
-`arena_bytes` column per row in its report and in its `docs/changes.md`
-entry. The last change of the goal records the figures after, in the same
-entry.
+`arena_bytes` column per row in its report and in its commit's body. The last
+change of the goal records the figures after, beside those before, in its
+report and its commit's body. No file of the repository holds them:
+`AGENTS.md` keeps history out of it.
