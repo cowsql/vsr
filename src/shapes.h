@@ -8,6 +8,7 @@
 
 #include "vsr.h"
 
+#include <stdalign.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -53,6 +54,75 @@ struct vsr_shape_client {
     struct vsr_client_record record; /* .result.data.spans -> spans */
     struct vsr_span spans[VSR_MAX_SPANS];
 };
+
+/* What a log state aims at besides its entries. */
+struct vsr_shape_log {
+    struct vsr_shape_epoch epoch;           /* .epoch */
+    struct vsr_shape_checkpoint checkpoint; /* .checkpoint */
+};
+
+/* The fixed part of an operation's data graph: the root of its slab. Exactly
+ * one member is live, chosen by the operation's type (and a message's type).
+ * Each public struct leads its member, and every pointer aims at an inline
+ * record of the member or at the slab's batch records, below the root.
+ * Read only by src/owned.c, which fills it, and src/core.c, which sizes it. */
+struct vsr_shape_operation {
+    union {
+        struct {
+            struct vsr_message message; /* .body -> one member of body */
+            union {
+                struct vsr_prepare prepare; /* .batch -> batch records */
+                struct {
+                    struct vsr_log_state state; /* DO_VIEW_CHANGE, START_VIEW */
+                    struct vsr_shape_log log;
+                } log;
+                struct {
+                    struct vsr_recovery recovery; /* .state -> state */
+                    struct vsr_log_state state;
+                    struct vsr_shape_log log;
+                } recovery;
+                struct vsr_fetch fetch;
+                struct {
+                    struct vsr_state_chunk chunk; /* .state -> log */
+                    struct vsr_shape_log log;
+                } chunk;
+                struct vsr_shape_epoch epoch;           /* START/NEW_EPOCH */
+                struct vsr_shape_checkpoint checkpoint; /* CHECKPOINT */
+                struct vsr_nonce nonce;
+            } body;
+        } send;
+        struct {
+            struct vsr_reply reply; /* .membership -> membership */
+            struct vsr_shape_membership membership;
+            struct vsr_span spans[VSR_MAX_SPANS]; /* .result.data.spans */
+        } reply;
+        struct {
+            struct vsr_store store; /* .changes -> changes */
+            struct vsr_change changes[VSR_MAX_STORE_CHANGES];
+            /* Each change type at most once, PUBLISH and RESTORE as one. */
+            struct vsr_hard_state hard; /* .epoch -> hard_epoch */
+            struct vsr_shape_epoch hard_epoch;
+            struct vsr_shape_checkpoint checkpoint;
+            struct vsr_store_identity identity;
+        } store;
+        struct vsr_apply apply; /* .batch -> batch records */
+        struct vsr_store_read read;
+        struct vsr_read_fence fence;
+        struct {
+            struct vsr_snapshot_task task; /* .checkpoint, .basis -> below */
+            struct vsr_shape_checkpoint checkpoint;
+            struct vsr_shape_checkpoint basis;
+        } snapshot;
+    };
+};
+
+/* The slab behind the root holds one batch, as a batch has one array at a
+ * time: batch_entries entries, then their bodies, then batch_entries client
+ * records, then their result spans. A consumer indexes the public arrays,
+ * struct vsr_entry and struct vsr_client_record, so each array is contiguous
+ * and its inline storage follows it: sizeof(struct vsr_shape_entry) bytes
+ * for an entry and its body, sizeof(struct vsr_shape_client) for a client
+ * record and its spans. */
 
 #define VSR_SHAPE_ASSERT(test, what) _Static_assert(test, what)
 
@@ -123,6 +193,29 @@ VSR_SHAPE_ASSERT(sizeof(struct vsr_shape_client) ==
                      sizeof(struct vsr_client_record) +
                          VSR_MAX_SPANS * sizeof(struct vsr_span),
                  "client record size");
+
+/* The root and the batch records tile the slab with no padding between: each
+ * part starts aligned for the next, and no part is more aligned than the
+ * arena's guaranteed alignment. */
+VSR_SHAPE_ASSERT(
+    sizeof(struct vsr_shape_operation) % _Alignof(struct vsr_shape_entry) ==
+            0 &&
+        sizeof(struct vsr_shape_entry) % _Alignof(struct vsr_client_record) ==
+            0 &&
+        sizeof(struct vsr_shape_client) % _Alignof(struct vsr_shape_entry) == 0,
+    "slab parts are aligned");
+VSR_SHAPE_ASSERT(_Alignof(struct vsr_shape_operation) <=
+                         _Alignof(max_align_t) &&
+                     _Alignof(struct vsr_shape_entry) <=
+                         _Alignof(struct vsr_shape_operation) &&
+                     _Alignof(struct vsr_shape_client) <=
+                         _Alignof(struct vsr_shape_operation),
+                 "operation root is the slab's strictest alignment");
+VSR_SHAPE_ASSERT(offsetof(struct vsr_shape_entry, body) ==
+                         sizeof(struct vsr_entry) &&
+                     offsetof(struct vsr_shape_client, spans) ==
+                         sizeof(struct vsr_client_record),
+                 "a record is its public struct, then its inline storage");
 
 #if UINTPTR_MAX == UINT64_MAX
 /* LP64: 536 bytes of records per batch entry. */
