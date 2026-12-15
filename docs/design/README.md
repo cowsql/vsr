@@ -159,13 +159,17 @@ commands:
   the open records whose `Affects:` names it. With more than one path, a
   line `PATH:` heads each group.
 - `tools/docs check` prints one line per problem, starting with the path
-  it concerns, and exits 1 if there is any. `make check-docs` runs it, and
-  so does CI on every pull request. It checks that:
-  1. each tracked file under `src/`, `include/` and `tests/lib/` is covered
-     by exactly one area doc;
+  it concerns, and exits 1 if there is any. `make check-docs` runs it, so
+  does temper's `.temper/hooks/deliver` at each delivery, and so does CI on
+  every pull request. It reads the work tree's files: those
+  git tracks and new files git doesn't ignore, so that a change is checked
+  before it is added. It checks that:
+  1. each file under `src/`, `include/` and `tests/lib/` is covered by
+     exactly one area doc;
   2. each path on a `Covers:`, `Governs:`, `Affects:` or `Tests:` line is
-     a tracked file;
-  3. each relative link in a Markdown file points to a tracked file;
+     a file of the work tree;
+  3. each relative link in a Markdown file points to a file of the work
+     tree;
   4. each `decisions/<slug>` or `open/<slug>` citation has its record;
   5. each test in `XFAIL_TESTS` has exactly one open record, and each
      record's `Test:` is in `XFAIL_TESTS`;

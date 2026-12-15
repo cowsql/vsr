@@ -37,20 +37,23 @@ tag() {
     fi
 }
 
-# The files git tracks that are present in the work tree.
-list_tracked() {
+# The files of the work tree: those git tracks that are present, and new
+# files git doesn't ignore, so that a change is checked before it is added.
+list_present() {
     {
         git -c core.quotepath=off ls-files --deleted | sed 's/^/D /'
         git -c core.quotepath=off ls-files | sed 's/^/T /'
+        git -c core.quotepath=off ls-files --others --exclude-standard |
+            sed 's/^/T /'
     } | awk '
         { tag = substr($0, 1, 1); path = substr($0, 3) }
         tag == "D" { gone[path] = 1 }
         tag == "T" && !(path in gone) { print path }'
 }
 
-# The tracked files that checks read: all but the draft directory.
+# The files that checks read: all but the draft directory.
 list_scanned() {
-    tag T "$tracked" | awk '
+    tag T "$present" | awk '
         { path = substr($0, 3) }
         path ~ /^docs\/design\/draft\// { next }
         { print path }'
@@ -117,11 +120,11 @@ list_xfail() {
         }' Makefile.am
 }
 
-# Check 1: each tracked file under src/, include/ and tests/lib/ is covered
+# Check 1: each file under src/, include/ and tests/lib/ is covered
 # by exactly one area doc.
 check_coverage() {
     {
-        tag T "$tracked"
+        tag T "$present"
         tag F "$fields"
     } | awk '
         { tag = substr($0, 1, 1); val = substr($0, 3) }
@@ -154,10 +157,10 @@ check_coverage() {
 }
 
 # Check 2: each path on a Covers:, Governs:, Affects: or Tests: line is a
-# tracked file. A Test: line names a test program; check 5 checks it.
+# file of the work tree. A Test: line names a test program; check 5 checks it.
 check_paths() {
     {
-        tag T "$tracked"
+        tag T "$present"
         tag F "$fields"
     } | awk '
         { tag = substr($0, 1, 1); val = substr($0, 3) }
@@ -166,16 +169,16 @@ check_paths() {
             split(val, f, "\t")
             if (f[2] != "Test" && !(f[3] in exists))
                 print f[1] ": " f[2] ": names `" f[3] "`, which is not a " \
-                    "tracked file"
+                    "file of the work tree"
         }'
 }
 
-# Check 3: each relative inline link in a Markdown file points to a tracked
-# file, or to a directory that holds one. Fenced code blocks and code spans
-# are skipped.
+# Check 3: each relative inline link in a Markdown file points to a file
+# of the work tree, or to a directory that holds one. Fenced code blocks
+# and code spans are skipped.
 check_links() {
     {
-        tag T "$tracked"
+        tag T "$present"
         tag S "$scanned"
     } | awk '
         function resolve(dir, target,    n, part, i, out, depth, result) {
@@ -251,7 +254,8 @@ check_links() {
                             "` points outside the repository"
                     else if (!(path in exists))
                         print file ": line " number ": link `" target \
-                            "` points to " path ", which is not tracked"
+                            "` points to " path \
+                            ", which is not in the work tree"
                 }
             }
             close(file)
@@ -262,9 +266,10 @@ check_links() {
 # docs/design/<that>.md.
 check_citations() {
     {
-        tag T "$tracked"
+        tag T "$present"
         tag S "$scanned"
-        git -c core.quotepath=off grep -I -n -E '(decisions|open)/[a-z0-9-]' \
+        git -c core.quotepath=off grep --untracked -I -n \
+            -E '(decisions|open)/[a-z0-9-]' \
             | sed 's/^/G /'
     } | awk '
         { tag = substr($0, 1, 1); val = substr($0, 3) }
@@ -332,7 +337,7 @@ check_xfail() {
 
 # Check 6: each Markdown file is within its limit, in bytes.
 check_sizes() {
-    tag T "$tracked" | awk '
+    tag T "$present" | awk '
         function limit(path) {
             if (path ~ /^docs\/design\/(decisions|open)\//)
                 return 8192
@@ -425,7 +430,8 @@ $records" | awk '
 check_numeric_citations() {
     {
         tag S "$scanned"
-        git -c core.quotepath=off grep -I -n -E '[Dd]ecisions? [0-9]' \
+        git -c core.quotepath=off grep --untracked -I -n \
+            -E '[Dd]ecisions? [0-9]' \
             | sed 's/^/G /'
     } | awk '
         { tag = substr($0, 1, 1); val = substr($0, 3) }
@@ -518,7 +524,7 @@ if ! top=$(git rev-parse --show-toplevel 2>/dev/null); then
 fi
 cd "$top"
 
-tracked=$(list_tracked)
+present=$(list_present)
 scanned=$(list_scanned)
 areas=$(list_areas)
 records=$(list_records)

@@ -144,6 +144,7 @@ runs `tools/docs check`. `build` installs the packages above, runs
 `./bootstrap`, one Clang build configured with `--enable-werror` (so with ASan
 and UBSan) and `make check`, and prints `test-suite.log` when a test fails. It
 skips installing and building for a pull request that changes only Markdown
-files or files under `docs/`. The other checks above run by hand. Generated
-Autotools files are ignored in Git but included in source distributions, which
-start directly with `./configure`.
+files or files under `docs/`. Temper also runs `tools/docs check` at each
+delivery, through `.temper/hooks/deliver`. The other checks above run by hand.
+Generated Autotools files are ignored in Git but included in source
+distributions, which start directly with `./configure`.

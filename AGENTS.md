@@ -21,6 +21,8 @@ performs no I/O, and a Linux io_uring host for it.
 - `examples/`: walkthroughs over an in-memory key-value store.
 - `docs/`: documentation, described below.
 - `tools/docs`: the check and the `which` query for the design tree.
+- `.temper/hooks/`: the checks temper runs at each delivery: `deliver`
+  runs `tools/docs check`, and `finish` links to it.
 
 Build and test from the repository root:
 
@@ -86,14 +88,17 @@ nothing there.
 - If your change makes a sentence false, fix that sentence in the same
   change, wherever it is: design docs, the public docs, READMEs, header
   comments or code comments.
+- Where what is built departs from the design, change the design to say
+  what the code does, and give a choice its decision record.
 - Keep each Markdown file within its limit:
   - 8 KiB for a record in `docs/design/decisions/` or `docs/design/open/`;
   - 16 KiB for this guide;
   - 40 KiB for any other file.
 
   Split a document that would grow past its limit.
-- Run `tools/docs check` (or `make check-docs`) before you finish. CI runs
-  it on every pull request.
+- Run `tools/docs check` (or `make check-docs`) before you finish.
+  Temper's `.temper/hooks/deliver` runs it at each delivery, and CI runs it
+  on every pull request.
 - Don't grow lists. Add a file to a directory of records instead:
   - a new decision goes under `docs/design/decisions/`;
   - a new open problem goes under `docs/design/open/`;
