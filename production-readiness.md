@@ -22,6 +22,16 @@ on those bugs. `random-io-clients` extends `random-io`.
 The wire format, the log format, the pool's minimum size and the public
 protocol contract.
 
+## The two durability modes
+
+`VSR_DURABLE` flushes before a commit counts. `VSR_REPLICATED` never waits for
+a flush, and relies on at most `f` members being down or recovering at once.
+Beyond that a `VSR_REPLICATED` group does not come back, even with every disk
+intact: a recovering member needs `n - f` answers from others that are NORMAL.
+In a simulated group of three, restarting two or three members at once left it
+stuck after 60 s; under `VSR_DURABLE` it came back each time. This is the
+protocol's rule (`docs/protocol.md`), not a bug, and the milestone keeps it.
+
 ## Not included
 
 TLS or any built-in authentication, planned primary handoff, retiring client

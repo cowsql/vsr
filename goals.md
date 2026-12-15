@@ -68,30 +68,38 @@ Closes `open/store-creation-not-crash-safe`,
 `open/store-replicated-anchor-before-media` and
 `open/store-short-superblock-write`.
 
-**Problem.**
-1. The log is created in place. A crash during creation leaves a file that
-   every later start calls CORRUPT. Nothing fsyncs the directory either, so
-   until the first checkpoint's sync a machine crash can lose the whole log,
-   with every SYNC that had completed OK.
-2. Under `VSR_REPLICATED`, the previous checkpoint's clients file is deleted
-   once the new checkpoint's PUBLISH is stored, which may be before it is on
-   media. A power loss in between recovers the old checkpoint without its file,
-   and the RECOVERY load ends CORRUPT.
-3. A superblock write that completes short is taken as complete.
+**Problem.** What each one costs depends on the durability mode. Under
+`VSR_DURABLE` a replica may rely on its disk. Under `VSR_REPLICATED` nothing
+waits for a flush, and a restarted replica always recovers from its peers: no
+committed data is lost here, but the replica doesn't come back by itself.
+
+1. Both modes: the log is created in place. A crash during creation leaves a
+   file that every later start calls CORRUPT, and the replica fails.
+2. `VSR_DURABLE`: nothing fsyncs the directory after the log is created. Until
+   the first checkpoint's sync, a machine crash can lose the whole log, with
+   every SYNC that had completed OK.
+3. `VSR_REPLICATED`: the previous checkpoint's clients file is deleted once the
+   new checkpoint's PUBLISH is stored, which may be before it is on media. A
+   power loss in between recovers the old checkpoint without its file, and the
+   replica fails with CORRUPT.
+4. Both modes: a superblock write that completes short is taken as complete.
 
 **Change.**
-1. Create the log under a temporary name, flush it, rename it and fsync the
-   directory before the store reports READY. A leftover temporary file is
-   replaced at the next start.
-2. Keep the old file until the PUBLISH is on media. The core issues no SYNC
-   under `VSR_REPLICATED`, so it can't tell; delaying the unlink in the
-   snapshot module until the store has flushed past the PUBLISH looks simpler
-   than changing the core. Decide and record it.
-3. Treat a short superblock write as a write error, as for records.
+- For 1 and 2, create the log under a temporary name, flush it, rename it and
+  fsync the directory before the store reports READY. A leftover temporary file
+  is replaced at the next start.
+- For 3, keep the old file until the PUBLISH is on media. The core issues no
+  SYNC under `VSR_REPLICATED`, so it can't tell; delaying the unlink in the
+  snapshot module until the store has flushed past the PUBLISH looks simpler
+  than changing the core. Decide and record it.
+- For 4, treat a short superblock write as a write error, as for records.
+
+Add no flush that a commit waits for under `VSR_REPLICATED`.
 
 The simulation never loses a directory entry: an FSYNC of a directory changes
 nothing (`docs/design/sim.md`). Add a fault that drops unsynced creates,
-renames and unlinks at a crash; without it the tests can't see problems 1 and 2.
+renames and unlinks at a crash; without it the tests can't see problem 2, nor
+prove the fix for 1.
 
 **Does not change.** The log format.
 
@@ -143,7 +151,9 @@ unseen. Both stalls above lived in that gap.
 simulated world: three to five nodes, random requests, crashes and restarts,
 partitions, disk faults, torn writes, network faults and checkpoints. Draw the
 sizes too: command size, pool slabs, log cache and batch, with the pool often
-at its minimum. One seed replays a run exactly.
+at its minimum. Run both durability modes, each within what it promises: under
+`VSR_REPLICATED` at most `f` members are down or recovering at once. One seed
+replays a run exactly.
 
 **Check.** After every action:
 - each command executes once, and all replicas agree at equal positions;
