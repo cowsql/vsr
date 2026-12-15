@@ -2,7 +2,7 @@
 
 Covers: `src/transition.c`, `src/transition.h`
 Contract: `include/vsr.h`; docs/protocol.md "Authority and quorums", "Preparation and view change", "Restart and persistence", "Epoch handoff and witnesses", "Checkpoints and immutable offers"; docs/vsr-api.md "Log and checkpoint transfer"
-Tests: `tests/integration/view_change_edges.c`, `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/lifecycle.c`, `tests/integration/transfer_audit.c`, `tests/integration/epochs.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/view_change_minimum.c`, `tests/fuzzy/cluster.c`
+Tests: `tests/unit/inline_members.c`, `tests/integration/view_change_edges.c`, `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/lifecycle.c`, `tests/integration/transfer_audit.c`, `tests/integration/epochs.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/view_change_minimum.c`, `tests/fuzzy/cluster.c`
 
 ## Purpose
 
@@ -96,16 +96,19 @@ the code keeps those promises.
 ### State
 
 `struct vsr_transition` lives in the extension arena, sized by
-`vsr_transition_size` from `VSR_MAX_MEMBERS`, `limits.transfers` and
-`VSR_MAX_SPANS`, each array aligned to `cache_line_bytes` (64 when
-zero, never below `max_align_t`). It holds:
+`vsr_transition_size` from `limits.transfers`, each array aligned to
+`cache_line_bytes` (64 when zero, never below `max_align_t`). Every
+per-member array and every descriptor it keeps is inline, sized by
+`VSR_MAX_MEMBERS` and `VSR_MAX_SPANS`. It holds:
 
 - `peers[VSR_MAX_MEMBERS]`: per-member round flags (START_VIEW_CHANGE and
   DO_VIEW_CHANGE received, recovery response received, what was sent, a
   pending recovery reply and its nonce).
-- `offers[transfers]`: retained offers, each with its own copies of the
-  epoch, both memberships, the checkpoint, its epoch and manifest spans
-  (`4 × VSR_MAX_MEMBERS` member records and `VSR_MAX_SPANS` spans per slot).
+- `offers[transfers]`: retained offers, each embedding a
+  `struct vsr_shape_epoch` and a `struct vsr_shape_checkpoint` (`src/shapes.h`):
+  its own copies of the epoch, both memberships, the checkpoint, its epoch
+  and manifest spans. Copying aims every pointer into the offer, never at
+  the source.
 - `servers[transfers]`: fetch-server slots.
 - `target`: the one selected transfer, with its phase.
 - `best`: the best offer seen in the current round, with its lease and,
@@ -115,8 +118,8 @@ zero, never below `max_align_t`). It holds:
 - the committed floor, the highest view a recovery has seen, the recovery
   and discovery nonces, the discovery peer and the warm-up and epoch donor
   cursors, timers (`retry_at`, `election_at`, `warm_at`), the boot-restore
-  state, the old-epoch fence (a hard state and a copy of the old epoch in
-  `old_members`, `2 × VSR_MAX_MEMBERS` records) and the flags `quorum_recovery`,
+  state, the old-epoch fence (a hard state and a `struct vsr_shape_epoch`
+  copy of the old epoch) and the flags `quorum_recovery`,
   `uninitialized_hint`, `warmed` and `redirect_pending`.
 
 `reset_round` ends a round. It cancels an adopted snapshot, clears the best
@@ -474,7 +477,7 @@ The epoch module drives the handoff (see [epochs.md](epochs.md)). It calls:
   hard state once no store, application or result is in flight. It sets
   the state RECOVERING on its first call, before that store, and returns
   true once the store is safe. The record holds the old epoch, copied into
-  `old_members`, and `stable_commit` as commitment. A hinted replica with
+  `old_epoch`, and `stable_commit` as commitment. A hinted replica with
   nothing stored needs no fence; that call clears the hint.
 - `vsr_transition_epoch_entered`: entering an epoch ends the round
   (invariant 12), clears the round's timers and highest view, and consumes

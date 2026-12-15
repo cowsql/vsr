@@ -23,7 +23,7 @@ struct fixture {
     struct vsr core;
     struct vsr_protocol protocol;
     struct vsr_extension extension;
-    struct vsr_member members[5];
+    struct vsr_member members[VSR_MAX_MEMBERS];
     struct emitted output[64];
     size_t count;
     uint32_t noops;
@@ -248,6 +248,34 @@ static void quorum_and_fence(void)
     destroy(&f);
 }
 
+/* The per-member acknowledged and sent arrays hold VSR_MAX_MEMBERS entries:
+ * a probe reaches every other member, and acknowledgements from the highest
+ * indexes alone make the quorum. */
+static void full_membership(void)
+{
+    struct fixture f;
+    const uint32_t faults = (VSR_MAX_MEMBERS - 1) / 2;
+    initialize(&f, VSR_MAX_MEMBERS, faults, 0, true);
+    admit(&f, 10, VSR_READ_LINEARIZABLE, 0, VSR_NO_DEADLINE);
+    drain(&f);
+    CHECK(effects(&f, VSR_OP_SEND) == VSR_MAX_MEMBERS - 1);
+    struct vsr_nonce nonce = last(&f, VSR_OP_SEND)->nonce;
+    /* The quorum counts the primary: faults more acknowledgements remain
+     * short of it, the next completes it. */
+    for (uint32_t i = 0; i < faults; ++i) {
+        const uint64_t peer = VSR_MAX_MEMBERS - i;
+        ack(&f, peer, &nonce, 6);
+        ack(&f, peer, &nonce, 6);
+    }
+    drain(&f);
+    CHECK(effects(&f, VSR_OP_READ_READY) == 0);
+    ack(&f, VSR_MAX_MEMBERS - faults, &nonce, 6);
+    drain(&f);
+    CHECK(effects(&f, VSR_OP_READ_READY) == 1);
+    finish(&f, last(&f, VSR_OP_READ_READY), VSR_IO_OK);
+    destroy(&f);
+}
+
 static void fresh_cohorts(void)
 {
     struct fixture f;
@@ -341,6 +369,7 @@ static void retry_and_view_change(void)
 int main(void)
 {
     quorum_and_fence();
+    full_membership();
     fresh_cohorts();
     noops_causal_and_deadlines();
     retry_and_view_change();
