@@ -1,7 +1,7 @@
 # Engine
 
 Covers: `src/io/engine.c`, `src/io/engine.h`, `src/io/loop.c`, `src/io/replica.c`, `src/io/pool.c`, `src/io/pool.h`, `src/io/slots.c`, `src/io/slots.h`, `src/io/deadline.c`, `src/io/deadline.h`
-Contract: `include/vsr-io.h`; `README.md` "Integration"
+Contract: `include/vsr-io.h`
 Tests: `tests/unit/engine.c`, `tests/unit/engine_tables.c`, `tests/unit/pool.c`, `tests/unit/slots.c`, `tests/unit/deadline.c`, `tests/integration/engine.c`
 
 ## Purpose

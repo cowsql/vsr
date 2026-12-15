@@ -19,7 +19,7 @@ its tag alone, so no module reads another's operations; the high 32 bits
 carry the owner's own data.
 
 Why: the design keeps "frequently accessed state separate from transfer and
-checkpoint state" ([DESIGN.md](../../../DESIGN.md), "Memory, scheduling,
+checkpoint state" ([model.md](../model.md), "Memory, scheduling,
 and failure"). `src/extension.h` calls the modules "cold, independently
 bounded": each sizes its own arena from the options, allocates nothing and
 owns no global data. `src/protocol.h` gives the reason for the tag ranges:

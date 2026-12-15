@@ -27,7 +27,7 @@ promises on these paths is the public contract:
 [protocol.md](../../protocol.md) "Preparation and view change", "Restart
 and persistence", "Epoch handoff and witnesses" and "Checkpoints and
 immutable offers"; [vsr-api.md](../../vsr-api.md) "Log and checkpoint
-transfer" gives the message forms; [DESIGN.md](../../../DESIGN.md)
+transfer" gives the message forms; [model.md](../model.md)
 "Replication and recovery" gives the durability policies. This doc says how
 the code keeps those promises.
 
@@ -657,5 +657,5 @@ ID. Message bodies are those of docs/vsr-api.md.
   `limits.transfers` offers and server slots. A catch-up asks only the
   primary it learned; only epoch and warm-up transfers change donors.
 - With `f = 0` a replica that lost its state cannot recover: `n`
-  responses from `n - 1` peers never form ([DESIGN.md](../../../DESIGN.md)
+  responses from `n - 1` peers never form ([model.md](../model.md)
   "Replication and recovery").

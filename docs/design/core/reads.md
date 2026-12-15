@@ -1,7 +1,7 @@
 # Reads
 
 Covers: `src/reads.c`, `src/reads.h`
-Contract: `include/vsr.h`; DESIGN.md "Client and read semantics"; docs/protocol.md "Read barriers"; docs/vsr-api.md "Requests, replies, and reads"
+Contract: `include/vsr.h`; docs/design/model.md "Client and read semantics"; docs/protocol.md "Read barriers"; docs/vsr-api.md "Requests, replies, and reads"
 Tests: `tests/unit/reads.c`, `tests/integration/reads.c`, `tests/integration/failures.c`, `tests/integration/capture.c`, `tests/integration/lifecycle.c`, `tests/fuzzy/scenario.c`
 
 ## Purpose
@@ -16,7 +16,7 @@ also answers the probes of its own primary when it is a backup.
 
 What a barrier guarantees, which replies a client sees and what the adapter
 does with a fence are the public contract:
-[DESIGN.md](../../../DESIGN.md) "Client and read semantics",
+[model.md](../model.md) "Client and read semantics",
 [protocol.md](../../protocol.md) "Read barriers",
 [vsr-api.md](../../vsr-api.md) "Requests, replies, and reads", and
 `READ_READY` in [vsr.h](../../../include/vsr.h). This doc says how

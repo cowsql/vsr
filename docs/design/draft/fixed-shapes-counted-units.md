@@ -265,7 +265,7 @@ Work:
 8. Docs:
    - `docs/vsr-api.md`: the limits paragraph and "Ownership and resource
      accounting".
-   - `DESIGN.md`: "Memory, scheduling, and failure" says payload quotas count
+   - `docs/design/model.md`: "Memory, scheduling, and failure" says payload quotas count
      logical bytes.
    - `README.md`: arena sentence.
    - `docs/implementation.md`: rows that cite the payload budget.

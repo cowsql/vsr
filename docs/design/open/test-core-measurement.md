@@ -3,7 +3,7 @@
 Kind: gap
 Affects: `tests/benchmark/core.c`
 
-`DESIGN.md` says allocation, copying, cache behavior, throughput and
+`docs/design/model.md` says allocation, copying, cache behavior, throughput and
 latency require measurement. `make benchmark` (`tests/benchmark/README.md`)
 reports arena bytes, step counts, core nanoseconds per request and p50/p99
 step latency for a small configuration matrix, in an uninstrumented build.

@@ -1,9 +1,9 @@
 # Adapter reference
 
 [include/vsr.h](../include/vsr.h) defines the public types and entry points.
-[DESIGN.md](../DESIGN.md) defines the design principles, and the
-[protocol contract](protocol.md) defines quorum and message rules. This reference
-specifies how an adapter drives an instance and implements its external operations.
+[docs/design/model.md](design/model.md) defines the failure model and
+guarantees, and the [protocol contract](protocol.md) defines quorum and message
+rules. This reference specifies how an adapter drives an instance and implements its external operations.
 Its entry points are `vsr_layout`, `vsr_init`, `vsr_step`, `vsr_step_many`,
 `vsr_get_status` and `vsr_deinit`; the core makes no callbacks.
 
@@ -456,8 +456,8 @@ new groups only after the sender has recoverable state through the boundary;
 full members have also rebuilt application/client state. A member that has
 promised retransmits it unicast to an authenticated learner's START_EPOCH.
 Handoff completion, for members and learners alike, combines distinct
-current-member acknowledgments under DESIGN.md's quorum and full-member
-retention rule; a learner's STEADY grants it no vote and obliges no one further.
+current-member acknowledgments under the quorum and full-member retention rule
+of [docs/design/model.md](design/model.md); a learner's STEADY grants it no vote and obliges no one further.
 A JOIN replica whose seed is stale learns the committed epoch from a seed
 member's NEW_EPOCH, installs through the boundary, collects the same promises,
 and returns to WARMING rather than RETIRED; it is admitted by a later
@@ -494,7 +494,8 @@ coverage; snapshot capture alone does not advance it.
 
 For witnesses, a published checkpoint is a remote recovery anchor only; no local
 application image or completed-client table is implied. Such anchors may be
-published and trimmed against only with the retention guarantees in DESIGN.md.
+published and trimmed against only with the retention guarantees in
+[docs/design/model.md](design/model.md).
 They are rediscovered from full replicas when needed; witnesses do not issue
 CAPTURE, SNAPSHOT_SYNC, or INSTALL for them. Coverage by `f + 1` full members
 is required only for retained entries a TRIM discards and for publishing an

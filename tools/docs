@@ -342,7 +342,9 @@ check_sizes() {
             if (path ~ /^docs\/design\/(decisions|open)\//)
                 return 8192
             if (path == "AGENTS.md")
-                return 16384
+                return 4096
+            if (path == "DESIGN.md" || path == "CODING.md")
+                return 8192
             return 40960
         }
         function size(path,    line, bytes) {

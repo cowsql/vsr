@@ -3,7 +3,7 @@
 Kind: gap
 Affects: `tests/lib/memory_cluster.c`, `examples/kv.c`
 
-`DESIGN.md` asks the validation matrix to cover maximum-size results under
+`docs/design/model.md` asks the validation matrix to cover maximum-size results under
 completion backpressure. The planner's reservation of
 `batch_entries * result_bytes` is checked (`tests/integration/api_contract`,
 `tests/unit/layout`), but no APPLY ever returns `result_bytes` bytes:

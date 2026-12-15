@@ -8,9 +8,10 @@
 
 /* Regression from the protocol safety review: a member that lost its safety
  * state rejoins as a voter only through quorum recovery (docs/protocol.md
- * "Restart and persistence", DESIGN.md "Replication and recovery": "Missing
- * durable storage also requires quorum recovery"; "membership hints alone
- * never establish recovery or voting readiness").
+ * "Restart and persistence"; "Authority and quorums": "membership hints alone
+ * never establish recovery or voting readiness"; docs/design/model.md
+ * "Replication and recovery": "Missing durable storage under
+ * VSR_START_RECOVER also requires quorum recovery").
  *
  * Scenario: three full members, f = 1, replicated durability. After a
  * reconfiguration into epoch 1 the primary (1) commits two commands with only

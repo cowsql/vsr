@@ -3,7 +3,7 @@
 Kind: gap
 Affects: `tests/fuzzy/scenario.c`, `tests/integration/epochs.c`
 
-`DESIGN.md` asks the validation matrix to cover demotion during disjoint
+`docs/design/model.md` asks the validation matrix to cover demotion during disjoint
 handoff. The tests cover demotion and disjoint handoff only as separate
 proposals:
 

@@ -1,7 +1,7 @@
 # Validation
 
 Covers: `src/validate.c`, `src/validate.h`
-Contract: `include/vsr.h`; DESIGN.md "Memory, scheduling, and failure"; docs/protocol.md "Authority and quorums", "Checkpoints and immutable offers"; docs/vsr-api.md "Initialization", "Driving the core", "Ownership and resource accounting", "Indexed storage", "Application operations and failures"
+Contract: `include/vsr.h`; docs/design/model.md "Memory, scheduling, and failure"; docs/protocol.md "Authority and quorums", "Checkpoints and immutable offers"; docs/vsr-api.md "Initialization", "Driving the core", "Ownership and resource accounting", "Indexed storage", "Application operations and failures"
 Tests: `tests/unit/validate.c`, `tests/fuzzy/validation.c`, `tests/unit/descriptors.c`, `tests/unit/layout.c`, `tests/integration/api_contract.c`
 
 ## Purpose
