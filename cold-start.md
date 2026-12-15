@@ -1,6 +1,6 @@
 # The second milestone: a group comes back after an outage of all its nodes
 
-A draft, to be offered once the goals of `goals.md` have landed. The goals below are in
+A draft, to be offered once the first milestone has landed. The goals below are in
 the form that `goals.md` needs. The owner has settled what clients see and the durable
 case; the points under "Settle in the design" are the builders'.
 
