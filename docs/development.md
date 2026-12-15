@@ -89,6 +89,7 @@ directory with `--disable-sanitize` because Valgrind and ASan cannot be combined
 
 ```sh
 make check-build           # build the library, examples and tests; run nothing
+make check-built           # run the tests that are built; fail if one is missing
 make format-check
 make format                # apply the checked-in style
 make compile-commands      # clean rebuild through Bear
@@ -139,12 +140,23 @@ option to use.
 
 ## Continuous integration
 
-CI (`.github/workflows/ci.yml`) runs two jobs on every pull request. `docs`
-runs `tools/docs check`. `build` installs the packages above, runs
-`./bootstrap`, one Clang build configured with `--enable-werror` (so with ASan
-and UBSan) and `make check`, and prints `test-suite.log` when a test fails. It
-skips installing and building for a pull request that changes only Markdown
-files or files under `docs/`. Temper also runs `tools/docs check` at each
-delivery, through `.temper/hooks/deliver`. The other checks above run by hand.
+CI (`.github/workflows/ci.yml`) runs one job on every pull request. It installs
+the packages above, runs `./bootstrap`, builds with Clang configured with
+`--enable-werror` (so with ASan and UBSan), runs every test and example, and
+runs `tools/docs check`. For a pull request that changes only Markdown files or
+files under `docs/`, it runs `tools/docs check` alone.
+
+The job doesn't stop at the first failure, so one run reports all it can find:
+
+- `make -k check-build` compiles every file and prints every file's errors.
+- If that fails, a second build with `CC='clang -w'` builds what only warnings
+  stopped. The job still fails.
+- `make check-built` runs every test whose program was built, prints
+  `test-suite.log` if a test fails, and names the tests that have no program.
+  An error in a library file leaves no test to run.
+- `tools/docs check` runs whatever failed before it.
+
+Temper also runs `tools/docs check` at each delivery, through
+`.temper/hooks/deliver`. The other checks above run by hand.
 Generated Autotools files are ignored in Git but included in source
 distributions, which start directly with `./configure`.

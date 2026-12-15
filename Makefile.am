@@ -393,7 +393,8 @@ FORMAT_FILES = find $(srcdir)/include $(srcdir)/src $(srcdir)/tests $(srcdir)/ex
 FUZZ_RUNS ?= 10000
 FUZZ_ARGS ?=
 
-.PHONY: check-build check-unit check-integration check-regression check-fuzzy \
+.PHONY: check-build check-built \
+  check-unit check-integration check-regression check-fuzzy \
   check-docs format format-check lint \
   compile-commands tidy cppcheck analyze shellcheck check-valgrind coverage fuzz
 
@@ -401,8 +402,28 @@ FUZZ_ARGS ?=
 benchmark: tests/benchmark/core
 	./tests/benchmark/core
 
-check-build: all
-	$(MAKE) $(check_PROGRAMS) $(check_LIBRARIES)
+# All of them are prerequisites of one rule, so that make -k reports the errors
+# of every file in one run.
+check-build: config.h $(lib_LIBRARIES) $(noinst_PROGRAMS) $(check_PROGRAMS) \
+  $(check_LIBRARIES)
+
+# After a check-build, complete or not: runs every test whose program was built
+# and fails if a test fails or has no program. CI uses it so that a file that
+# doesn't compile hides no other test's result; make check runs no test then.
+check-built:
+	@rm -f $(TEST_LOGS) $(TEST_LOGS:.log=.trs) $(TEST_SUITE_LOG)
+	@built=; missing=; for test in $(TESTS); do \
+	  if test -x $$test; then built="$$built $$test"; \
+	  else missing="$$missing $$test"; fi; \
+	done; \
+	status=0; \
+	if test -n "$$built"; then \
+	  $(MAKE) $(TEST_SUITE_LOG) TESTS="$$built" || status=1; \
+	fi; \
+	if test -n "$$missing"; then \
+	  echo "not built, so not run:$$missing" >&2; status=1; \
+	fi; \
+	exit $$status
 
 check-unit: check-build
 	$(MAKE) check TESTS='$(UNIT_TESTS)'
