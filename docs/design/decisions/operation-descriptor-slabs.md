@@ -8,8 +8,8 @@ Every operation slot owns a fixed slab of the arena. Its size is the stride
 `batch_entries` client records. Building an operation copies its whole
 descriptor graph into those records: the root, its nested epochs,
 checkpoints and memberships, the entry and client arrays and the span arrays
-(`vsr_operation_copy` in `src/owned.c`). Payload bytes are never copied: the copied spans keep
-the adapter's addresses, and the operation holds a reference on every input
+(`vsr_operation_copy` in `src/owned.c`). Payload bytes are never copied:
+the copied spans keep the adapter's addresses, and the operation holds a reference on every input
 lease behind them (`vsr_operation_hold`). The slab is reused, and the holds
 dropped, when the operation's completion is admitted, or when an
 unissued operation is aborted or recycled by a failure or STOP.

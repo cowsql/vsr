@@ -18,8 +18,8 @@ to the normal path (`src/extension.c`), and the fixed storage records
 (`src/shapes.h`). Each record is a public descriptor followed by the inline
 arrays its pointers aim at, sized by `VSR_MAX_MEMBERS` and `VSR_MAX_SPANS`
 (`decisions/fixed-descriptor-records`); the header also holds
-`vsr_shape_members_size`, the one place that multiplies by the size of a
-member. Last, it maps the rest of the core and says which doc holds each
+`vsr_shape_members_size` and `vsr_shape_spans_size`, the only places that
+multiply a count by the size of a member or a span. Last, it maps the rest of the core and says which doc holds each
 part.
 
 The public contract is [model.md](../model.md), the
