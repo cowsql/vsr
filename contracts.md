@@ -27,17 +27,20 @@ code.
 ## Storage records (`src/shapes.h`)
 
 Internal header, includes only `vsr.h` and what that and `size_t` need. Types,
-`_Static_assert`s and one function, below: a module that needs a copy helper
-keeps it as a `static` function of its own.
+`_Static_assert`s and two size functions, below: a module that needs a copy
+helper keeps it as a `static` function of its own.
 
 ```c
 /* Bytes of an array of count members; count <= VSR_MAX_MEMBERS, so the
  * product can't overflow. */
 static inline size_t vsr_shape_members_size(uint32_t count);
+/* Bytes of an array of count spans; count <= VSR_MAX_SPANS, so the product
+ * can't overflow. Added by task 101. */
+static inline size_t vsr_shape_spans_size(uint32_t count);
 ```
 
-It is the one place in `src/` outside `src/io/wire.h` that multiplies by the
-size of a member. Code that copies, or checks for overlap, or places an array
+They are the one place in `src/` outside `src/io/wire.h` that multiplies by
+the size of a member or a span. Code that copies, or checks for overlap, or places an array
 at its actual count calls it. Task 96 adds it and uses it in
 `src/client/client.c`; 98 uses it in `src/core.c`, 99 in `src/epochs.c`, 100
 in `src/io/replica.c`.
@@ -120,6 +123,6 @@ the constants.
 The figures before were taken with `make benchmark` (a `--disable-sanitize`
 build) before the first edit of task 96, the change that removes the member
 and span limits. Task 101's spec holds them, row by row, and nobody measures
-them again. Task 101, the last change of the goal, records the figures after, beside those before, in its
-report and its commit's body. No file of the repository holds them:
+them again. Task 101 recorded the figures after, beside those before, in its
+report. No file of the repository holds them:
 `AGENTS.md` keeps history out of it.
