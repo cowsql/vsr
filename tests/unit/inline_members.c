@@ -121,6 +121,74 @@ static void reconfigure(struct mem_cluster *cluster, struct mem_node *primary,
     run(cluster);
 }
 
+/* A START_EPOCH whose boundary the replica has not committed waits for its
+ * fence in the core's own copy of the descriptor. The copy holds every member
+ * of both memberships: the sender's arrays and descriptor are overwritten
+ * before the fence completes, and the harness's clone of the message, which
+ * this test cannot reach, is released by the core when it consumes it. */
+static void waiting_descriptor(void)
+{
+    struct vsr_member old[NODES], sent[NODES], previous[NODES];
+    for (uint32_t i = 0; i < NODES; i++)
+        old[i] = sent[i] = previous[i] =
+            (struct vsr_member){i + 1, VSR_MEMBER_FULL, 0};
+    sent[NODES - 1].role = VSR_MEMBER_WITNESS;
+    const uint32_t faults = (NODES - 1) / 2;
+    const struct vsr_membership seed = {0, old, NODES, faults};
+
+    struct mem_cluster *cluster = mem_cluster_create();
+    struct vsr_options options = mem_options(1, &seed);
+    struct mem_node *node = mem_cluster_add(cluster, &options);
+    CHECK(mem_node_time(node, 0).consumed == 1);
+    run(cluster);
+    CHECK(status(node).epoch == 0 && status(node).committed == 0);
+
+    /* Copies of what is sent, made before the originals are overwritten. */
+    struct vsr_member expected_current[NODES], expected_previous[NODES];
+    memcpy(expected_current, sent, sizeof(sent));
+    memcpy(expected_previous, previous, sizeof(previous));
+    const struct vsr_membership want_current = {1, expected_current, NODES,
+                                                faults};
+    const struct vsr_membership want_previous = {0, expected_previous, NODES,
+                                                 faults};
+
+    struct vsr_membership current = {1, sent, NODES, faults};
+    struct vsr_membership before = {0, previous, NODES, faults};
+    struct vsr_epoch descriptor = {&current, &before, 1, VSR_EPOCH_STEADY, 0};
+    const struct vsr_message message = {{1, 1},
+                                        0,
+                                        status(node).view,
+                                        2,
+                                        VSR_MSG_START_EPOCH,
+                                        0,
+                                        descriptor.boundary,
+                                        &descriptor};
+    const struct vsr_event event = {VSR_EVENT_MESSAGE, 0, 0, &message, 1};
+    CHECK(mem_node_event(node, &event).consumed == 1);
+    CHECK(status(node).epoch == 0);
+
+    /* Nothing the sender owns may be read from here on. */
+    memset(sent, 0xa5, sizeof(sent));
+    memset(previous, 0x5a, sizeof(previous));
+    memset(&current, 0xa5, sizeof(current));
+    memset(&before, 0x5a, sizeof(before));
+    memset(&descriptor, 0xa5, sizeof(descriptor));
+
+    run(cluster);
+    const struct vsr_status s = status(node);
+    CHECK(s.epoch == 1);
+    CHECK(s.configuration->current->count == NODES);
+    CHECK(s.configuration->previous != NULL &&
+          s.configuration->previous->count == NODES);
+    CHECK(s.configuration->current->members[NODES - 1].role ==
+          VSR_MEMBER_WITNESS);
+    CHECK(s.configuration->previous->members[NODES - 1].role ==
+          VSR_MEMBER_FULL);
+    CHECK(vsr_membership_equal(s.configuration->current, &want_current));
+    CHECK(vsr_membership_equal(s.configuration->previous, &want_previous));
+    mem_cluster_destroy(cluster);
+}
+
 int main(void)
 {
     struct vsr_member old[NODES], one[NODES], two[NODES];
@@ -242,5 +310,6 @@ int main(void)
     CHECK(chunk->state.checkpoint->manifest.count == VSR_MAX_SPANS);
     drop_answers(cluster);
     mem_cluster_destroy(cluster);
+    waiting_descriptor();
     return 0;
 }

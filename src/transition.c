@@ -335,7 +335,7 @@ static void copy_checkpoint(struct vsr_shape_checkpoint *target,
     target->checkpoint.epoch = &target->epoch.epoch;
     if (source->manifest.count != 0) {
         memcpy(target->manifest, source->manifest.spans,
-               (size_t)source->manifest.count * sizeof(*target->manifest));
+               vsr_shape_spans_size(source->manifest.count));
         target->checkpoint.manifest.spans = target->manifest;
     }
 }
