@@ -11,6 +11,7 @@
 #include "io/stream.h"
 #include "lib/check.h"
 #include "lib/random.h"
+#include "shapes.h"
 #include "vsr-io.h"
 
 #include <errno.h>
@@ -3275,7 +3276,8 @@ static void test_capture(void)
 
         CHECK(vsr_io_snapshots_region_bytes(&limits, &copy) == VSR_OK);
         CHECK(vsr_io_codec_load_region(&limits, &region) == VSR_OK);
-        CHECK(copy > sizeof(struct vsr_checkpoint) + limits.manifest_bytes &&
+        CHECK(copy >=
+                  sizeof(struct vsr_shape_checkpoint) + limits.manifest_bytes &&
               copy <= region);
         CHECK(vsr_io_snapshots_region_bytes(&big, &copy) == VSR_ELIMIT);
     }

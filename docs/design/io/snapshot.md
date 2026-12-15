@@ -488,11 +488,13 @@ and the links' prepare. `wake_now` therefore arms the deadline at
 Its alignment is 16. It returns `EINVAL` for a zero `stream_window` or
 `streams`, and `ELIMIT` on overflow.
 
-`vsr_io_snapshots_region_bytes` is a checkpoint copy's size: the
-checkpoint, its epoch, two memberships of `members` entries, the manifest
-bytes and their span, and 64 bytes of alignment slack. The engine sizes its
-lease regions to the largest of this, the message region and the load
-region.
+`vsr_io_snapshots_region_bytes` is a checkpoint copy's size: a
+`vsr_shape_checkpoint` (the checkpoint, its epoch with two memberships of
+`VSR_MAX_MEMBERS` members, and room for `VSR_MAX_SPANS` spans), the manifest
+bytes, and 64 bytes of alignment slack. The copy needs one span, placed
+after the manifest bytes, and the record's spare spans cover it and its
+padding. The engine sizes its lease regions to the largest of this, the
+message region and the load region.
 
 Each replica holds up to three slabs: the writer's staging slab, its cold
 slab, and the reader's slab. These are the three snapshot staging slabs of

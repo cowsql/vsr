@@ -11,6 +11,7 @@
 #include "io/engine.h"
 #include "io/link.h"
 #include "io/stream.h"
+#include "shapes.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -170,21 +171,17 @@ static bool place(size_t *offset, size_t bytes, size_t alignment, size_t *at)
     return vsr_size_add(aligned, bytes, offset);
 }
 
-/* Bytes of one checkpoint copy: the checkpoint itself (a lease region
- * holds it with its graph), the epoch with two memberships, the manifest
- * bytes and their span, plus alignment slack. */
+/* Bytes of one checkpoint copy: the checkpoint record (a lease region holds
+ * the checkpoint itself first, with its epoch, two memberships of
+ * VSR_MAX_MEMBERS and room for VSR_MAX_SPANS spans), the manifest bytes, plus
+ * 64 bytes of alignment slack: the copy places the manifest bytes, then its
+ * one span, after the epoch, and the record's spans cover that span and its
+ * padding. */
 static bool region_bytes(const struct vsr_limits *limits, size_t *bytes)
 {
-    size_t members;
-    size_t total;
+    size_t total = sizeof(struct vsr_shape_checkpoint);
 
-    if (!vsr_size_mul(VSR_MAX_MEMBERS, sizeof(struct vsr_member), &members) ||
-        !vsr_size_mul(members, 2, &members) ||
-        !vsr_size_add(members, sizeof(struct vsr_epoch), &total) ||
-        !vsr_size_add(total, sizeof(struct vsr_checkpoint), &total) ||
-        !vsr_size_add(total, 2 * sizeof(struct vsr_membership), &total) ||
-        !vsr_size_add(total, sizeof(struct vsr_span), &total) ||
-        limits->manifest_bytes > SIZE_MAX / 2 ||
+    if (limits->manifest_bytes > SIZE_MAX / 2 ||
         !vsr_size_add(total, (size_t)limits->manifest_bytes, &total) ||
         !vsr_size_add(total, 64, &total)) {
         return false;
@@ -489,13 +486,12 @@ copy_membership(struct vsr_io_bump *region, const struct vsr_membership *in)
     }
     *out = *in;
     if (in->count > 0) {
-        members =
-            vsr_io_bump_alloc(region, (size_t)in->count * sizeof(*members),
-                              alignof(struct vsr_member));
+        members = vsr_io_bump_alloc(region, vsr_shape_members_size(in->count),
+                                    alignof(struct vsr_member));
         if (members == NULL) {
             return NULL;
         }
-        memcpy(members, in->members, (size_t)in->count * sizeof(*members));
+        memcpy(members, in->members, vsr_shape_members_size(in->count));
     }
     out->members = members;
     return out;
