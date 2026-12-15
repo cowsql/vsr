@@ -102,8 +102,7 @@ them with the `VSR_IO_WIRE_` prefix. Only `src/io/` reads them.
 
 The figures before were taken with `make benchmark` (a `--disable-sanitize`
 build) before the first edit of task 96, the change that removes the member
-and span limits. Its spec holds them; it records the `arena_bytes` column per
-row in its report and in its commit's body, and nobody measures them again. The last
-change of the goal records the figures after, beside those before, in its
+and span limits. Task 101's spec holds them, row by row, and nobody measures
+them again. Task 101, the last change of the goal, records the figures after, beside those before, in its
 report and its commit's body. No file of the repository holds them:
 `AGENTS.md` keeps history out of it.
