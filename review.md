@@ -246,7 +246,7 @@ carry the incarnation.
    - *Why:* commit `5b84627` (PR #152) landed it on 2026-12-15 as
      `decisions/lease-slabs`: each attach needs a slab for every lease region,
      and provision keeps that share out of the ring (`src/io/pool.c:86`,
-     `include/vsr-io.h:405`). The draft was deleted in `96b85d2`. The same
+     `include/vsr-io.h:401`). The draft was deleted in `96b85d2`. The same
      decision rejects this goal's own idea: "Asking the core to release cached
      entries when the pool runs dry". I ran the goal's 40 KB configuration (64
      KiB slabs, `log_cache_entries` 32) in a scratch build of main: with the
@@ -423,7 +423,7 @@ carry the incarnation.
       prepared batch, not by `vsr_io_init`, and a failure there is fatal through
       `vsr_io_stats.failure` by `decisions/executor-contract-conformance`, which
       the goal doesn't name. So there is no caller to return a shortage to. The
-      fatal accept path itself is as the goal says (`src/io/link.c:3203`).
+      fatal accept path itself is as the goal says (`src/io/link.c:3205`).
       Verified.
     - *Fix:* "Three lists: shortage, environment (retried, and shown in the
       status), programming error. A listener that can't be set up is retried
