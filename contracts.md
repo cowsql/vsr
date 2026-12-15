@@ -100,9 +100,10 @@ them with the `VSR_IO_WIRE_` prefix. Only `src/io/` reads them.
 
 ## Arena figures
 
-The change that removes the member and span limits runs `make benchmark`
-(a `--disable-sanitize` build) before its first edit and records the
-`arena_bytes` column per row in its report and in its commit's body. The last
+The figures before were taken with `make benchmark` (a `--disable-sanitize`
+build) before the first edit of task 96, the change that removes the member
+and span limits. Its spec holds them; it records the `arena_bytes` column per
+row in its report and in its commit's body, and nobody measures them again. The last
 change of the goal records the figures after, beside those before, in its
 report and its commit's body. No file of the repository holds them:
 `AGENTS.md` keeps history out of it.
