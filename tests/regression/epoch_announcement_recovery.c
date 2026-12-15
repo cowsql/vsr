@@ -10,8 +10,9 @@
  * quorum recovery, and recovery preserves the greatest known committed prefix
  * (docs/protocol.md "Restart and persistence": "Missing state requires quorum
  * recovery"; "A newly learned view or epoch invalidates incompatible responses
- * and restarts validation"; DESIGN.md "Replication and recovery": "Missing
- * durable storage also requires quorum recovery").
+ * and restarts validation"; docs/design/model.md "Replication and recovery":
+ * "Missing durable storage under VSR_START_RECOVER also requires quorum
+ * recovery").
  *
  * Origin: tests/fuzzy/cluster 108 1 600 quiet 127. There a full member that
  * had committed 16 operations crashed with an empty store, restarted with its
@@ -34,8 +35,10 @@
  * Member 3 restarts RECOVERING in epoch 0; its NEW_EPOCH redirects are lost so
  * only START_EPOCH carries the epoch. It must leave RECOVERING only after a
  * recovery quorum in the learned epoch, hence with committed >= 3, and then
- * converge with the group. Expected to fail until the core restarts recovery
- * validation in the learned epoch instead of installing from one donor. */
+ * converge with the group. Both entry points of vsr_epochs_event, the
+ * pending fence and the direct begin, now lead to the FENCE stage, where the
+ * owed quorum recovery restarts in the learned epoch instead of installing
+ * from one donor. */
 
 enum { NODES = 3, PRIMARY = 0, WITNESS = 1, LOST = 2, COMMANDS = 3 };
 

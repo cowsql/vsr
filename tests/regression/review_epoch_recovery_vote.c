@@ -6,11 +6,12 @@
 #include <stdint.h>
 #include <string.h>
 
-/* Review property: a member that lost its safety state rejoins as a voter
- * only through quorum recovery (docs/protocol.md "Restart and persistence",
- * DESIGN.md "Replication and recovery": "Missing durable storage also
- * requires quorum recovery"; "membership hints alone never establish
- * recovery or voting readiness").
+/* Regression from the protocol safety review: a member that lost its safety
+ * state rejoins as a voter only through quorum recovery (docs/protocol.md
+ * "Restart and persistence"; "Authority and quorums": "membership hints alone
+ * never establish recovery or voting readiness"; docs/design/model.md
+ * "Replication and recovery": "Missing durable storage under
+ * VSR_START_RECOVER also requires quorum recovery").
  *
  * Scenario: three full members, f = 1, replicated durability. After a
  * reconfiguration into epoch 1 the primary (1) commits two commands with only
@@ -21,13 +22,18 @@
  * member 1 is away and the two survivors can never form a quorum: the
  * acknowledged commands are safe.
  *
- * Here member 2's RECOVERY carries its seed epoch 0, member 3 answers with a
- * NEW_EPOCH redirect, and the epoch machinery (src/epochs.c begin ->
- * vsr_transition_epoch -> TARGET_EPOCH -> persist_phase) installs member 3's
- * lagging history from that single donor and enters NORMAL. Members 2 and 3
- * then elect a view whose log ends at the boundary, and a new command executes
- * at the op member 1 already acknowledged to its client: the cluster-wide
- * execution table in the memory host reports the divergence. */
+ * Member 2's RECOVERY carries its seed epoch 0 and member 3 answers with a
+ * NEW_EPOCH redirect. The old core's epoch machinery (src/epochs.c begin ->
+ * vsr_transition_epoch -> TARGET_EPOCH -> persist_phase) then installed
+ * member 3's lagging history from that single donor and entered NORMAL;
+ * members 2 and 3 elected a view whose log ended at the boundary, and a new
+ * command executed at the op member 1 had already acknowledged to its client.
+ *
+ * A replica that owes a quorum recovery now restarts it in the learned epoch
+ * (vsr_transition_epoch_recover, from the handoff's FENCE stage) against
+ * that epoch's membership and quorum. Member 2 must stay out of NORMAL, with
+ * no leader among the survivors, while member 1 is away; once member 1
+ * returns, every member converges on the acknowledged history. */
 
 enum { NODES = 3, PRIMARY = 0, BACKUP = 1, LAGGING = 2 };
 

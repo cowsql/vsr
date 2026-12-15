@@ -10,6 +10,16 @@
 #include <stdio.h>
 #include <string.h>
 
+/*
+ * The cursor over a sequence of pieces (src/io/cursor.h), against the same
+ * bytes read flat: every split of short lengths into two, three and four
+ * pieces with empty pieces anywhere, single-piece cursors, the integer
+ * accessors at their extremes and unaligned, random accessor sequences
+ * over random layouts (values, position, contiguity, an unchanged cursor
+ * after every refusal, peek and checksum), and adjacent pieces kept
+ * separate.
+ */
+
 #define MAX_BYTES 64u
 
 /* The logical sequence, and one private buffer per piece so that pieces are

@@ -5,6 +5,12 @@
 
 #include <stddef.h>
 
+/*
+ * The test generator of tests/lib/random: the published PCG32 reference
+ * output, and bounded draws that stay below every bound (one, powers of
+ * two, odd and extreme values) and repeat for one seed and stream.
+ */
+
 int main(void)
 {
     /* Published PCG32 reference output for initial state 42, stream 54. */
