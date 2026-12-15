@@ -4,6 +4,7 @@
 #include "checkpoint.h"
 #include "epochs.h"
 #include "extension.h"
+#include "shapes.h"
 #include "transition.h"
 
 #include <stdalign.h>
@@ -21,13 +22,13 @@ enum epoch_stage {
 };
 
 struct vsr_epochs {
-    unsigned char *started;
+    unsigned char started[VSR_MAX_MEMBERS];
     const struct vsr_epoch *pending;
     struct vsr_epoch pending_epoch;
     struct vsr_membership pending_current;
     struct vsr_membership pending_previous;
-    struct vsr_member *pending_members;
-    struct vsr_member *pending_previous_members;
+    struct vsr_member pending_members[VSR_MAX_MEMBERS];
+    struct vsr_member pending_previous_members[VSR_MAX_MEMBERS];
     uint64_t pending_peer;
     uint64_t learner;
     uint64_t sequence;
@@ -62,13 +63,8 @@ int vsr_epochs_size(const struct vsr_options *o, size_t *size,
 {
     (void)o;
     *alignment = alignof(max_align_t);
-    size_t members;
-    return vsr_size_mul(VSR_MAX_MEMBERS, 2 * sizeof(struct vsr_member),
-                        &members) &&
-                   vsr_size_add(sizeof(struct vsr_epochs), members, size) &&
-                   vsr_size_add(*size, VSR_MAX_MEMBERS, size)
-               ? VSR_OK
-               : VSR_ELIMIT;
+    *size = sizeof(struct vsr_epochs);
+    return VSR_OK;
 }
 
 void vsr_epochs_init(struct vsr *v, void *memory, size_t size)
@@ -76,9 +72,6 @@ void vsr_epochs_init(struct vsr *v, void *memory, size_t size)
     (void)size;
     struct vsr_epochs *e = memory;
     ((struct vsr_extension *)vsr_protocol(v)->extension)->epochs = e;
-    e->pending_members = (void *)(e + 1);
-    e->pending_previous_members = e->pending_members + VSR_MAX_MEMBERS;
-    e->started = (void *)(e->pending_previous_members + VSR_MAX_MEMBERS);
     e->retry_at = VSR_NO_DEADLINE;
 }
 
@@ -182,7 +175,7 @@ static void arm(struct vsr *v)
 {
     struct vsr_protocol *p = vsr_protocol(v);
     struct vsr_epochs *e = epochs(v);
-    memset(e->started, 0, VSR_MAX_MEMBERS);
+    memset(e->started, 0, sizeof(e->started));
     e->epoch = p->current.epoch;
     e->sequence = 0;
     e->installed = false;
@@ -262,7 +255,7 @@ void vsr_epochs_committed(struct vsr *v, const struct vsr_entry *entry)
      * overwritten. The caller's entry graph remains pinned through this hook. */
     p->previous = p->current;
     memcpy(p->previous_members, p->current.members,
-           (size_t)p->current.count * sizeof(*p->previous_members));
+           vsr_shape_members_size(p->current.count));
     p->previous.members = p->previous_members;
     struct vsr_epoch epoch = {next, &p->previous, entry->op,
                               VSR_EPOCH_TRANSFERRING, 0};
@@ -411,11 +404,11 @@ int vsr_epochs_event(struct vsr *v, const struct vsr_event *event,
             return VSR_OK;
         e->pending_current = *epoch->current;
         memcpy(e->pending_members, epoch->current->members,
-               (size_t)epoch->current->count * sizeof(struct vsr_member));
+               vsr_shape_members_size(epoch->current->count));
         e->pending_current.members = e->pending_members;
         e->pending_previous = *epoch->previous;
         memcpy(e->pending_previous_members, epoch->previous->members,
-               (size_t)epoch->previous->count * sizeof(struct vsr_member));
+               vsr_shape_members_size(epoch->previous->count));
         e->pending_previous.members = e->pending_previous_members;
         e->pending_epoch = *epoch;
         e->pending_epoch.current = &e->pending_current;

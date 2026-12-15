@@ -2,7 +2,7 @@
 
 Covers: `src/checkpoint.c`, `src/checkpoint.h`
 Contract: `include/vsr.h`; docs/design/model.md "Storage and application state", "Membership and state availability"; docs/protocol.md "Checkpoints and immutable offers"; docs/vsr-api.md "Log and checkpoint transfer", "Application operations and failures"
-Tests: `tests/integration/checkpoints.c`, `tests/integration/capture.c`, `tests/integration/snapshots.c`, `tests/integration/failures.c`, `tests/integration/lifecycle.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/recovery_coverage.c`, `tests/regression/transfer_anchor.c`, `tests/regression/trim_resend.c`, `tests/regression/witness_prefix.c`, `tests/regression/reply_restore.c`
+Tests: `tests/unit/inline_members.c`, `tests/integration/checkpoints.c`, `tests/integration/capture.c`, `tests/integration/snapshots.c`, `tests/integration/failures.c`, `tests/integration/lifecycle.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/recovery_coverage.c`, `tests/regression/transfer_anchor.c`, `tests/regression/trim_resend.c`, `tests/regression/witness_prefix.c`, `tests/regression/reply_restore.c`
 
 ## Purpose
 
@@ -100,9 +100,9 @@ module carries it out.
 ### State and memory
 
 `vsr_checkpoint_size` and `vsr_checkpoint_init` lay out one block from the
-extension allocator: `struct vsr_checkpoint_state`, then `transfers + 4`
-slots, then one coverage entry for each of `VSR_MAX_MEMBERS` members.
-Each part is aligned to `cache_line_bytes` (64 when zero, never less than
+extension allocator: `struct vsr_checkpoint_state`, which holds one coverage
+entry for each of `VSR_MAX_MEMBERS` members inline, then `transfers + 4`
+slots. Each part is aligned to `cache_line_bytes` (64 when zero, never less than
 `max_align_t`). `vsr_checkpoint_size` returns `VSR_ELIMIT` for a layout
 that overflows, or for `transfers + 4` past `UINT32_MAX`;
 `vsr_checkpoint_init` leaves a block it cannot lay out untouched.
