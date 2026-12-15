@@ -10,8 +10,8 @@ readable-not-durable. Only a SYNC waits for the writes and a flush.
 A STORE never waits for its own write. It is held only when the store
 can't take its record yet:
 
-- the record would overwrite pinned ring bytes, or unwritten bytes exceed
-  `write_behind_bytes` (decisions/tail-ring);
+- the record would overwrite unwritten ring bytes, or unwritten bytes
+  exceed `write_behind_bytes` (decisions/tail-ring);
 - it needs a segment slot that is not free yet (decisions/freeing-floor);
 - it is a RESTORE or foreign PUBLISH of a FULL replica waiting for its
   base file (decisions/base-files);
