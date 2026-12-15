@@ -64,8 +64,8 @@ count, or fix it.
 - A view change still completes when every member has restarted once.
 
 **Documents.** "Restart and persistence" and "Preparation and view change" in
-`docs/protocol.md`, the message shapes, `VSR_IO_WIRE_VERSION`, and `VSR_IO_STORE_FORMAT` if the fix
-stores anything. The project writes no compatibility code.
+`docs/protocol.md`, the message shapes, `VSR_IO_WIRE_VERSION`, and
+`VSR_IO_STORE_FORMAT` if the fix stores anything. The project writes no compatibility code.
 
 **The test.** It uses `tests/lib/memory_cluster`, the core alone, and chooses which
 message arrives when. It aborts at its last request, in the harness's check that all
@@ -527,8 +527,8 @@ untested. Then, for ENOSPC and EIO, in both modes, on one node and on all:
 
 **Documents.** Decisions `tail-ring`, `blocks-never-rewritten`, `no-split-writes`,
 `store-completes-before-write`, `freeing-floor` and `snapshot-sync-and-drop`; the
-memory-only mode in `docs/design/io/store.md` and `store-format.md`; the table of non-OK results in `docs/vsr-api.md`; `on_write_error` in
-`include/vsr-io.h`.
+memory-only mode in `docs/design/io/store.md` and `store-format.md`; the table of
+non-OK results in `docs/vsr-api.md`; `on_write_error` in `include/vsr-io.h`.
 
 ## storage-step-down: A node with a stuck disk lets others lead
 After: late-votes, backup-down, busy-loops, store-retry
@@ -649,9 +649,8 @@ key-value application of `examples/kv.c`, clients that crash with and without th
 saved state, and linearizable and causal reads.
 
 **Check.** What the clients saw is checked key by key against a simple model of the
-store, with a stated bound on open requests: every history is
-linearizable, and each request executes at most once across retries, redirects and
-client restarts. It runs in `make check` with a few seeds.
+store, with a stated bound on open requests: every history is linearizable, and each
+request executes at most once across retries, redirects and client restarts. It runs in `make check` with a few seeds.
 
 ## random-io-members: Random testing with membership changes
 After: random-io-clients
