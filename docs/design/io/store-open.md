@@ -6,8 +6,9 @@ Tests: `tests/unit/store.c`, `tests/unit/snapshot.c`, `tests/unit/engine.c`, `te
 
 ## Purpose
 
-A replica that crashed can always start again. This doc says what the store
-does with the directory it finds at a start:
+A replica that crashed can start again whatever became of its files. One
+whose log is whole but full can't yet ("Known limits"). This doc says what
+the store does with the directory it finds at a start:
 
 - which log it recovers, which it refuses, and which it takes for lost;
 - how it sets a damaged log aside and starts empty;
