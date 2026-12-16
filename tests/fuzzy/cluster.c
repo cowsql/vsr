@@ -16,6 +16,9 @@
 #include <string.h>
 #include <unistd.h>
 
+#ifndef CLUSTER_DEFAULT_SEED
+#define CLUSTER_DEFAULT_SEED 1
+#endif
 #ifndef CLUSTER_DEFAULT_COUNT
 #define CLUSTER_DEFAULT_COUNT 32
 #endif
@@ -94,7 +97,7 @@ static uint64_t number(const char *text)
 int main(int argc, char **argv)
 {
     CHECK(argc <= 7);
-    uint64_t seed = argc > 1 ? number(argv[1]) : 1;
+    uint64_t seed = argc > 1 ? number(argv[1]) : CLUSTER_DEFAULT_SEED;
     uint64_t count = argc > 2 ? number(argv[2]) : CLUSTER_DEFAULT_COUNT;
     uint64_t steps = argc > 3 ? number(argv[3]) : 600;
     uint64_t profile = argc > 5 ? number(argv[5]) : CLUSTER_DEFAULT_PROFILE;

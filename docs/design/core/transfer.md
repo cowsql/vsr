@@ -216,6 +216,12 @@ The fetch server (`receive_fetch`, `server_poll`):
   the boundary. No completion or deadline lifts that refusal, so a host that
   hands over messages in order strands the replica
   ([open/handoff-refuses-discovery](../open/handoff-refuses-discovery.md)).
+- A donor whose request can't be sent at once, because no operation is free,
+  isn't asked: the next poll moves on to another one
+  ([open/discovery-passes-over-a-donor](../open/discovery-passes-over-a-donor.md)).
+- A promoted witness rebuilds from its donor's checkpoint even when its own
+  anchor is newer and its log no longer reaches back to the donor's
+  ([open/promoted-witness-restores-older-checkpoint](../open/promoted-witness-restores-older-checkpoint.md)).
 - One target, one discovery peer and one redirect at a time; up to
   `limits.transfers` offers and server slots. A catch-up asks only the
   primary it learned; only epoch and warm-up transfers change donors.
