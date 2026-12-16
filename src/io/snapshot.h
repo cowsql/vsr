@@ -40,7 +40,9 @@
  *            FAILED. A FETCH of an id already held transfers nothing and is
  *            forwarded at once.
  *   DROP     Forwards; on the caller's completion unlinks clients-<id>
- *            (not while a served stream still reads it) and completes.
+ *            (not while a served stream still reads it, nor, when its
+ *            slot is kept open, under a cold read of the store's) and
+ *            completes.
  *
  * The module also serves the source side of library streams (opening the
  * file and feeding FILE writes to the stream module) and loads base files
@@ -87,7 +89,7 @@ enum vsr_io_snapshot_state {
     VSR_IO_SNAPSHOT_SYNCING, /* fdatasync file, then directory. */
     VSR_IO_SNAPSHOT_DURABLE,
     VSR_IO_SNAPSHOT_FETCHING, /* Library stream in progress into .tmp. */
-    VSR_IO_SNAPSHOT_DROPPING  /* Unlink pending or waiting for readers. */
+    VSR_IO_SNAPSHOT_DROPPING  /* Unlink pending or waiting for reads. */
 };
 
 /* The file work an entry is doing; the step within it is private. */
@@ -125,7 +127,8 @@ struct vsr_io_snapshot {
     uint32_t fileop;        /* File operation in flight, or NONE. */
     uint32_t tmp_slot;      /* Engine file slot the job opened, or NONE. */
     uint32_t unlink_due;    /* DROP done at the caller; unlink once no
-                               reader remains. */
+                               reader remains and, with a kept slot, no
+                               store cold read is in flight. */
     uint32_t on_disk;       /* clients-<id> exists (created, renamed or
                                found by a load), or while FETCHING its .tmp
                                does; 0 once unlinked. */
