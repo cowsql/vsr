@@ -221,6 +221,27 @@ void vsr_sim_set_faults(struct vsr_sim *sim,
     sim->faults = *faults;
 }
 
+void vsr_sim_set_node_disk(struct vsr_sim *sim, uint32_t node,
+                           const struct vsr_sim_disk_faults *faults)
+{
+    struct vsr_sim_node *target;
+
+    if (node >= sim->nodes_count) {
+        return;
+    }
+    target = &sim->nodes[node];
+    target->has_own_faults = faults != NULL;
+    if (faults != NULL) {
+        target->own_faults = *faults;
+    }
+}
+
+const struct vsr_sim_disk_faults *
+vsr_sim_node_disk_faults(const struct vsr_sim_node *node)
+{
+    return node->has_own_faults ? &node->own_faults : &node->world->faults.disk;
+}
+
 /* ------------------------------------------------------------------------
  * Event queue: a binary heap ordered by (due, sequence).
  * --------------------------------------------------------------------- */
@@ -234,12 +255,34 @@ static bool event_before(const struct vsr_sim_event *a,
     return a->sequence < b->sequence;
 }
 
+static void push_event(struct vsr_sim *sim, const struct vsr_sim_event *event)
+{
+    uint32_t at;
+
+    if (sim->events_count == sim->events_capacity) {
+        sim->events_capacity =
+            sim->events_capacity == 0 ? 64 : sim->events_capacity * 2;
+        sim->events = vsr_sim_grow(sim->events, sim->events_capacity,
+                                   sizeof(*sim->events));
+    }
+    at = sim->events_count++;
+    while (at > 0) {
+        uint32_t parent = (at - 1) / 2;
+
+        if (!event_before(event, &sim->events[parent])) {
+            break;
+        }
+        sim->events[at] = sim->events[parent];
+        at = parent;
+    }
+    sim->events[at] = *event;
+}
+
 void vsr_sim_schedule(struct vsr_sim *sim, uint64_t due_ns, uint32_t kind,
                       uint32_t node, uint32_t index, uint32_t peer,
                       uint32_t generation)
 {
     struct vsr_sim_event event;
-    uint32_t at;
 
     if (due_ns == VSR_SIM_NEVER) {
         return;
@@ -255,23 +298,7 @@ void vsr_sim_schedule(struct vsr_sim *sim, uint64_t due_ns, uint32_t kind,
     if (kind == VSR_SIM_EVENT_OP) {
         event.incarnation = sim->nodes[node].incarnation;
     }
-    if (sim->events_count == sim->events_capacity) {
-        sim->events_capacity =
-            sim->events_capacity == 0 ? 64 : sim->events_capacity * 2;
-        sim->events = vsr_sim_grow(sim->events, sim->events_capacity,
-                                   sizeof(*sim->events));
-    }
-    at = sim->events_count++;
-    while (at > 0) {
-        uint32_t parent = (at - 1) / 2;
-
-        if (!event_before(&event, &sim->events[parent])) {
-            break;
-        }
-        sim->events[at] = sim->events[parent];
-        at = parent;
-    }
-    sim->events[at] = event;
+    push_event(sim, &event);
 }
 
 static struct vsr_sim_event pop_event(struct vsr_sim *sim)
@@ -302,26 +329,87 @@ static struct vsr_sim_event pop_event(struct vsr_sim *sim)
     return top;
 }
 
+/* The op an OP event is for, or NULL when it was cancelled or re-armed, or its
+ * node crashed. */
+static const struct vsr_sim_op *event_op(const struct vsr_sim *sim,
+                                         const struct vsr_sim_event *event)
+{
+    const struct vsr_sim_node *node = &sim->nodes[event->node];
+    const struct vsr_sim_op *op;
+
+    if (!node->alive || node->incarnation != event->incarnation ||
+        event->index >= node->ops_count) {
+        return NULL;
+    }
+    op = node->ops[event->index];
+    if (op == NULL || op->generation != event->generation ||
+        (op->state != VSR_SIM_OP_WAITING && op->state != VSR_SIM_OP_NOTIF)) {
+        return NULL;
+    }
+    return op;
+}
+
+/* Whether the event is the latency of a record on a hung disk. */
+static bool on_hung_disk(const struct vsr_sim *sim,
+                         const struct vsr_sim_event *event)
+{
+    const struct vsr_sim_op *op;
+
+    if (event->kind != VSR_SIM_EVENT_OP || !sim->nodes[event->node].disk_hung) {
+        return false;
+    }
+    op = event_op(sim, event);
+    return op != NULL && op->action == VSR_SIM_ACTION_DISK;
+}
+
+/* Takes the first event off the queue. One on a hung disk waits with its node
+ * for the end of the hang, and is not returned. */
+static bool take_event(struct vsr_sim *sim, struct vsr_sim_event *event)
+{
+    struct vsr_sim_node *node;
+
+    *event = pop_event(sim);
+    if (!on_hung_disk(sim, event)) {
+        return true;
+    }
+    node = &sim->nodes[event->node];
+    if (node->held_count == node->held_capacity) {
+        node->held_capacity =
+            node->held_capacity == 0 ? 16 : node->held_capacity * 2;
+        node->held =
+            vsr_sim_grow(node->held, node->held_capacity, sizeof(*node->held));
+    }
+    node->held[node->held_count++] = *event;
+    return false;
+}
+
+void vsr_sim_disk_hang(struct vsr_sim *sim, uint32_t index, int hung)
+{
+    struct vsr_sim_node *node;
+
+    if (index >= sim->nodes_count) {
+        return;
+    }
+    node = &sim->nodes[index];
+    node->disk_hung = hung != 0;
+    if (hung == 0) {
+        /* With their own due times and sequences, so in their own order. */
+        for (uint32_t i = 0; i < node->held_count; ++i) {
+            push_event(sim, &node->held[i]);
+        }
+        node->held_count = 0;
+    }
+}
+
 static bool dispatch(struct vsr_sim *sim, const struct vsr_sim_event *event)
 {
     switch (event->kind) {
-    case VSR_SIM_EVENT_OP: {
-        struct vsr_sim_node *node = &sim->nodes[event->node];
-        struct vsr_sim_op *op;
-
-        if (!node->alive || node->incarnation != event->incarnation ||
-            event->index >= node->ops_count) {
+    case VSR_SIM_EVENT_OP:
+        if (event_op(sim, event) == NULL) {
             return false;
         }
-        op = node->ops[event->index];
-        if (op == NULL || op->generation != event->generation ||
-            (op->state != VSR_SIM_OP_WAITING &&
-             op->state != VSR_SIM_OP_NOTIF)) {
-            return false;
-        }
-        vsr_sim_exec_event(node, event->index);
+        vsr_sim_exec_event(&sim->nodes[event->node], event->index);
         return true;
-    }
     case VSR_SIM_EVENT_SEGMENT:
         return vsr_sim_net_segment(sim, event->index, event->peer,
                                    event->generation);
@@ -335,25 +423,15 @@ static bool dispatch(struct vsr_sim *sim, const struct vsr_sim_event *event)
 /* Whether dispatching the event would do anything. A cancelled op, a
  * superseded timer (TIMEOUT_UPDATE bumps the generation), a crashed node,
  * a freed connection, or a segment that a partition stalled leave their
- * events in the heap; they are not pending work, so advance must not move
- * the clock to them (decisions/sim-errors-and-advance). */
+ * events in the heap; they are not pending work, nor is a record on a hung
+ * disk, so advance must not move the clock to them
+ * (decisions/sim-errors-and-advance). */
 static bool event_live(const struct vsr_sim *sim,
                        const struct vsr_sim_event *event)
 {
     switch (event->kind) {
-    case VSR_SIM_EVENT_OP: {
-        const struct vsr_sim_node *node = &sim->nodes[event->node];
-        const struct vsr_sim_op *op;
-
-        if (!node->alive || node->incarnation != event->incarnation ||
-            event->index >= node->ops_count) {
-            return false;
-        }
-        op = node->ops[event->index];
-        return op != NULL && op->generation == event->generation &&
-               (op->state == VSR_SIM_OP_WAITING ||
-                op->state == VSR_SIM_OP_NOTIF);
-    }
+    case VSR_SIM_EVENT_OP:
+        return event_op(sim, event) != NULL && !on_hung_disk(sim, event);
     case VSR_SIM_EVENT_SEGMENT:
         return vsr_sim_net_segment_live(sim, event->index, event->peer,
                                         event->generation, event->due_ns);
@@ -398,11 +476,10 @@ int vsr_sim_advance(struct vsr_sim *sim)
 {
     uint64_t count = 0;
     uint64_t next = VSR_SIM_NEVER;
+    struct vsr_sim_event event;
 
     while (sim->events_count > 0 && sim->events[0].due_ns <= sim->now_ns) {
-        struct vsr_sim_event event = pop_event(sim);
-
-        if (dispatch(sim, &event)) {
+        if (take_event(sim, &event) && dispatch(sim, &event)) {
             ++count;
         }
     }
@@ -412,7 +489,7 @@ int vsr_sim_advance(struct vsr_sim *sim)
     /* Prune stale events off the top so that the earliest real one, if
      * any, decides where the clock goes. */
     while (sim->events_count > 0 && !event_live(sim, &sim->events[0])) {
-        (void)pop_event(sim);
+        (void)take_event(sim, &event);
     }
     if (sim->events_count > 0) {
         next = sim->events[0].due_ns;
@@ -641,6 +718,7 @@ void vsr_sim_destroy(struct vsr_sim *sim)
 
         vsr_sim_exec_free(node);
         vsr_sim_disk_free(&node->disk);
+        free(node->held);
         while (handle != NULL) {
             struct vsr_sim_handle *next = handle->next;
 
@@ -682,6 +760,8 @@ void vsr_sim_crash(struct vsr_sim *sim, uint32_t index)
     vsr_sim_net_crash(node);
     vsr_sim_exec_crash(node);
     vsr_sim_disk_crash(sim, node);
+    node->disk_hung = 0;
+    node->held_count = 0;
 }
 
 struct vsr_io_executor vsr_sim_restart(struct vsr_sim *sim, uint32_t index)
