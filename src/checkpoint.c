@@ -423,10 +423,9 @@ int vsr_checkpoint_adopt(struct vsr *v, const struct vsr_checkpoint *object,
     } else if (!existing || !checkpoint->slots[index].local) {
         checkpoint->stage = CHECKPOINT_FETCH_PENDING;
     } else {
-        checkpoint->stage = v->options.durability == VSR_DURABLE &&
-                                    !checkpoint->slots[index].durable
-                                ? CHECKPOINT_SYNC_PENDING
-                                : CHECKPOINT_STORE_PENDING;
+        checkpoint->stage = checkpoint->slots[index].durable
+                                ? CHECKPOINT_STORE_PENDING
+                                : CHECKPOINT_SYNC_PENDING;
     }
     return VSR_OK;
 }
@@ -851,8 +850,12 @@ static bool drop_poll(struct vsr *v)
             return true;
         }
         {
-            const struct vsr_snapshot_task task = {slot->checkpoint.op, 0, 0,
-                                                   &slot->checkpoint, NULL};
+            /* From the safe revision on the store doesn't need the snapshot:
+             * it names another one, or records a witness's role. Only the host
+             * knows when that revision is on media. */
+            const struct vsr_snapshot_task task = {
+                slot->checkpoint.op, vsr_protocol(v)->safe_sequence, 0,
+                &slot->checkpoint, NULL};
             if (!emit_snapshot(v, VSR_OP_SNAPSHOT_DROP, CHECKPOINT_DROP, &task,
                                slot->lease, 0))
                 return false;
@@ -1111,9 +1114,7 @@ void vsr_checkpoint_complete(struct vsr *v, struct vsr_operation *operation,
             abandon_adoption(v);
             return;
         }
-        checkpoint->stage = v->options.durability == VSR_DURABLE
-                                ? CHECKPOINT_SYNC_PENDING
-                                : CHECKPOINT_STORE_PENDING;
+        checkpoint->stage = CHECKPOINT_SYNC_PENDING;
         return;
     }
     vsr_fail(v, VSR_FAILURE_INVARIANT, operation, event->status);

@@ -34,6 +34,15 @@ static struct vsr_sim_inode *inode_at(const struct vsr_sim_disk *disk,
     return disk->inodes[index];
 }
 
+static char *copy_leaf(const char *leaf, size_t length)
+{
+    char *copy = vsr_sim_alloc(length + 1);
+
+    memcpy(copy, leaf, length);
+    copy[length] = '\0';
+    return copy;
+}
+
 static uint32_t entry_new(struct vsr_sim_disk *disk, uint32_t parent,
                           const char *name, size_t length, bool directory)
 {
@@ -54,9 +63,7 @@ static uint32_t entry_new(struct vsr_sim_disk *disk, uint32_t parent,
     entry->parent = parent;
     entry->directory = directory;
     entry->inode = VSR_SIM_NONE;
-    entry->name = vsr_sim_alloc(length + 1);
-    memcpy(entry->name, name, length);
-    entry->name[length] = '\0';
+    entry->name = copy_leaf(name, length);
     return index;
 }
 
@@ -89,32 +96,75 @@ static uint32_t inode_new(struct vsr_sim_disk *disk, uint32_t mode)
     return index;
 }
 
-static void inode_truncate(struct vsr_sim_disk *disk,
-                           struct vsr_sim_inode *inode)
+static void free_blocks(struct vsr_sim_inode *inode)
 {
     for (uint64_t i = 0; i < inode->block_count; ++i) {
-        if (inode->blocks[i].bytes != NULL) {
-            disk->used_bytes -= disk->block_bytes;
-        }
         free(inode->blocks[i].bytes);
         free(inode->blocks[i].durable);
     }
     free(inode->blocks);
     inode->blocks = NULL;
     inode->block_count = 0;
+}
+
+static uint64_t inode_bytes(const struct vsr_sim_disk *disk,
+                            const struct vsr_sim_inode *inode)
+{
+    uint64_t bytes = 0;
+
+    for (uint64_t i = 0; i < inode->block_count; ++i) {
+        if (inode->blocks[i].bytes != NULL) {
+            bytes += disk->block_bytes;
+        }
+    }
+    return bytes;
+}
+
+static void inode_truncate(struct vsr_sim_disk *disk,
+                           struct vsr_sim_inode *inode)
+{
+    disk->used_bytes -= inode_bytes(disk, inode);
+    free_blocks(inode);
     inode->size = 0;
     inode->truncated_at = ++disk->version;
 }
 
-static void inode_maybe_free(struct vsr_sim_disk *disk, uint32_t index)
+/* A file is in use, and its blocks count, while it has a name or an open
+ * description. */
+static bool in_use(const struct vsr_sim_inode *inode)
 {
-    struct vsr_sim_inode *inode = inode_at(disk, index);
+    return inode->links > 0 || inode->opens > 0;
+}
 
-    if (inode == NULL || inode->links > 0 || inode->opens > 0) {
-        return;
+/* Frees a file out of use, unless a crash may still bring it back. */
+static void inode_maybe_free(struct vsr_sim_inode *inode)
+{
+    if (!in_use(inode) && !inode->recoverable) {
+        free_blocks(inode);
+        inode->used = 0;
     }
-    inode_truncate(disk, inode);
-    inode->used = 0;
+}
+
+/* The file lost a name or a description; with the last, its blocks no longer
+ * count. */
+static void inode_release(struct vsr_sim_disk *disk,
+                          struct vsr_sim_inode *inode)
+{
+    if (!in_use(inode)) {
+        disk->used_bytes -= inode_bytes(disk, inode);
+        inode_maybe_free(inode);
+    }
+}
+
+/* Frees a removed entry nothing holds: no description of the directory, and
+ * no removal that a crash may undo. */
+static void entry_maybe_free(struct vsr_sim_disk *disk, uint32_t index)
+{
+    const struct vsr_sim_entry *entry = disk->entries[index];
+
+    if (entry->removed && entry->opens == 0 && !entry->recoverable) {
+        entry_free(disk, index);
+    }
 }
 
 int vsr_sim_disk_init(struct vsr_sim_disk *disk, uint64_t block_bytes)
@@ -148,22 +198,27 @@ int vsr_sim_disk_init(struct vsr_sim_disk *disk, uint64_t block_bytes)
     return 0;
 }
 
+static void change_free(struct vsr_sim_change *change)
+{
+    free(change->name.leaf);
+    free(change->from.leaf);
+    free(change->above);
+}
+
 void vsr_sim_disk_free(struct vsr_sim_disk *disk)
 {
+    for (uint32_t i = 0; i < disk->changes_count; ++i) {
+        change_free(&disk->changes[i]);
+    }
+    free(disk->changes);
     for (uint32_t i = 0; i < disk->entries_count; ++i) {
         free(disk->entries[i]->name);
         free(disk->entries[i]);
     }
     free(disk->entries);
     for (uint32_t i = 0; i < disk->inodes_count; ++i) {
-        struct vsr_sim_inode *inode = disk->inodes[i];
-
-        for (uint64_t b = 0; b < inode->block_count; ++b) {
-            free(inode->blocks[b].bytes);
-            free(inode->blocks[b].durable);
-        }
-        free(inode->blocks);
-        free(inode);
+        free_blocks(disk->inodes[i]);
+        free(disk->inodes[i]);
     }
     free(disk->inodes);
     memset(disk, 0, sizeof(*disk));
@@ -307,25 +362,234 @@ static int start_directory(struct vsr_sim_node *node, int32_t fd,
     return 0;
 }
 
+/* ------------------------------------------------------------------------
+ * Name changes at risk (decisions/sim-crash-loses-names)
+ *
+ * The disk shows every change at once, and keeps those that no FSYNC of
+ * their directory covers, oldest first, with what undoing them takes. The
+ * entry of a removed or replaced file or directory stays, marked removed,
+ * until its removal is durable.
+ * --------------------------------------------------------------------- */
+
+/* Records a change of the entry's name in the directory. */
+static struct vsr_sim_change *change_new(struct vsr_sim_disk *disk,
+                                         uint32_t kind, uint32_t entry,
+                                         const struct lookup *at)
+{
+    struct vsr_sim_change *change;
+
+    if (disk->changes_count == disk->changes_capacity) {
+        disk->changes_capacity =
+            disk->changes_capacity == 0 ? 16 : disk->changes_capacity * 2;
+        disk->changes = vsr_sim_grow(disk->changes, disk->changes_capacity,
+                                     sizeof(*disk->changes));
+    }
+    change = &disk->changes[disk->changes_count++];
+    memset(change, 0, sizeof(*change));
+    change->version = ++disk->version;
+    change->kind = kind;
+    change->entry = entry;
+    change->replaced = VSR_SIM_NONE;
+    change->name.directory = at->parent;
+    change->name.leaf = copy_leaf(at->leaf, at->leaf_length);
+    change->from.directory = VSR_SIM_NONE;
+    return change;
+}
+
 static void remove_entry(struct vsr_sim_disk *disk, uint32_t index)
 {
     struct vsr_sim_entry *entry = disk->entries[index];
 
-    if (entry->directory) {
-        if (entry->opens > 0) {
-            entry->removed = 1;
-            return;
-        }
-        entry_free(disk, index);
-        return;
-    }
-    {
-        uint32_t inode = entry->inode;
+    entry->removed = 1;
+    entry->recoverable = 1;
+    if (!entry->directory) {
+        struct vsr_sim_inode *inode = disk->inodes[entry->inode];
 
-        entry_free(disk, index);
-        --disk->inodes[inode]->links;
-        inode_maybe_free(disk, inode);
+        inode->recoverable = 1;
+        --inode->links;
+        inode_release(disk, inode);
     }
+}
+
+/* Undoes remove_entry: the entry still has its name. */
+static void restore_entry(struct vsr_sim_disk *disk, uint32_t index)
+{
+    struct vsr_sim_entry *entry = disk->entries[index];
+
+    entry->removed = 0;
+    entry->recoverable = 0;
+    if (!entry->directory) {
+        struct vsr_sim_inode *inode = disk->inodes[entry->inode];
+
+        if (!in_use(inode)) {
+            disk->used_bytes += inode_bytes(disk, inode);
+        }
+        inode->recoverable = 0;
+        ++inode->links;
+    }
+}
+
+static uint32_t removed_by(const struct vsr_sim_change *change)
+{
+    return change->kind == VSR_SIM_CHANGE_REMOVE ? change->entry
+                                                 : change->replaced;
+}
+
+/* No crash can undo the change any more. */
+static void change_settle(struct vsr_sim_disk *disk,
+                          struct vsr_sim_change *change)
+{
+    uint32_t removed = removed_by(change);
+
+    if (removed != VSR_SIM_NONE) {
+        struct vsr_sim_entry *entry = disk->entries[removed];
+
+        entry->recoverable = 0;
+        if (!entry->directory) {
+            struct vsr_sim_inode *inode = disk->inodes[entry->inode];
+
+            inode->recoverable = 0;
+            inode_maybe_free(inode);
+        }
+        entry_maybe_free(disk, removed);
+    }
+    change_free(change);
+}
+
+/* Takes back the change. Those that build on it were taken back before, so
+ * its names are as it left them. What a lost create made is left without a
+ * name, for the crash to free. */
+static void change_undo(struct vsr_sim_disk *disk,
+                        struct vsr_sim_change *change)
+{
+    struct vsr_sim_entry *entry = disk->entries[change->entry];
+
+    switch (change->kind) {
+    case VSR_SIM_CHANGE_CREATE:
+        entry->removed = 1;
+        if (!entry->directory) {
+            --disk->inodes[entry->inode]->links;
+        }
+        break;
+    case VSR_SIM_CHANGE_RENAME:
+        free(entry->name);
+        entry->name = change->from.leaf;
+        change->from.leaf = NULL;
+        entry->parent = change->from.directory;
+        if (change->replaced != VSR_SIM_NONE) {
+            restore_entry(disk, change->replaced);
+        }
+        break;
+    case VSR_SIM_CHANGE_REMOVE:
+    default:
+        restore_entry(disk, change->entry);
+        break;
+    }
+    change_free(change);
+}
+
+static bool same_name(const struct vsr_sim_name *a,
+                      const struct vsr_sim_name *b)
+{
+    return a->leaf != NULL && b->leaf != NULL && a->directory == b->directory &&
+           strcmp(a->leaf, b->leaf) == 0;
+}
+
+/* Whether the change is one of a name in the directory. */
+static bool changes_in(const struct vsr_sim_change *change, uint32_t directory)
+{
+    return change->name.directory == directory ||
+           change->from.directory == directory;
+}
+
+/* Whether the later change can't stand without the earlier one. */
+static bool builds_on(const struct vsr_sim_change *later,
+                      const struct vsr_sim_change *earlier)
+{
+    uint32_t removed = removed_by(later);
+
+    if (same_name(&later->name, &earlier->name) ||
+        same_name(&later->name, &earlier->from) ||
+        same_name(&later->from, &earlier->name) ||
+        same_name(&later->from, &earlier->from)) {
+        return true;
+    }
+    if (earlier->kind == VSR_SIM_CHANGE_CREATE &&
+        changes_in(later, earlier->entry)) {
+        return true;
+    }
+    if (removed != VSR_SIM_NONE && changes_in(earlier, removed)) {
+        return true;
+    }
+    if (earlier->kind == VSR_SIM_CHANGE_RENAME) {
+        for (uint32_t i = 0; i < later->above_count; ++i) {
+            if (later->above[i] == earlier->entry) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/* Makes durable the changes in the directory up to the version, and those
+ * they build on. */
+static void sync_names(struct vsr_sim_disk *disk, uint32_t directory,
+                       uint64_t version)
+{
+    uint32_t kept = 0;
+
+    for (uint32_t i = 0; i < disk->changes_count; ++i) {
+        struct vsr_sim_change *change = &disk->changes[i];
+
+        change->marked =
+            change->version <= version && changes_in(change, directory);
+    }
+    /* Newest first, so that a mark reaches what its change builds on. */
+    for (uint32_t i = disk->changes_count; i-- > 0;) {
+        for (uint32_t j = 0; disk->changes[i].marked && j < i; ++j) {
+            if (!disk->changes[j].marked &&
+                builds_on(&disk->changes[i], &disk->changes[j])) {
+                disk->changes[j].marked = 1;
+            }
+        }
+    }
+    for (uint32_t i = 0; i < disk->changes_count; ++i) {
+        if (disk->changes[i].marked) {
+            change_settle(disk, &disk->changes[i]);
+        } else {
+            disk->changes[kept++] = disk->changes[i];
+        }
+    }
+    disk->changes_count = kept;
+}
+
+/* Keeps or undoes each change at risk; none is left. */
+static void crash_names(struct vsr_sim *sim, struct vsr_sim_disk *disk)
+{
+    uint32_t keep = sim->faults.disk.unsynced_keep_ppm;
+
+    for (uint32_t i = 0; i < disk->changes_count; ++i) {
+        struct vsr_sim_change *change = &disk->changes[i];
+
+        for (uint32_t j = 0; !change->marked && j < i; ++j) {
+            change->marked =
+                disk->changes[j].marked && builds_on(change, &disk->changes[j]);
+        }
+        if (!change->marked) {
+            change->marked = !vsr_sim_chance(sim, keep);
+        }
+    }
+    for (uint32_t i = disk->changes_count; i-- > 0;) {
+        if (disk->changes[i].marked) {
+            change_undo(disk, &disk->changes[i]);
+        }
+    }
+    for (uint32_t i = 0; i < disk->changes_count; ++i) {
+        if (!disk->changes[i].marked) {
+            change_settle(disk, &disk->changes[i]);
+        }
+    }
+    disk->changes_count = 0;
 }
 
 /* ------------------------------------------------------------------------
@@ -626,6 +890,8 @@ void vsr_sim_disk_start(struct vsr_sim_node *node, uint32_t index)
         vsr_sim_exec_hold(node, index, object_index);
         if (object->kind == VSR_SIM_OBJECT_FILE) {
             capture(node, op, node->disk.inodes[object->inode]);
+        } else {
+            op->covers = node->disk.version;
         }
         arm(node, index, true);
         return;
@@ -854,6 +1120,7 @@ static int finish_openat(struct vsr_sim_node *node, const struct vsr_sim_op *op,
         uint32_t entry =
             entry_new(disk, found.parent, found.leaf, found.leaf_length, false);
 
+        (void)change_new(disk, VSR_SIM_CHANGE_CREATE, entry, &found);
         disk->entries[entry]->inode = inode;
         disk->inodes[inode]->links = 1;
         disk->inodes[inode]->opens = 1;
@@ -879,6 +1146,21 @@ static bool inside(const struct vsr_sim_disk *disk, uint32_t entry,
     }
 }
 
+/* The directory and those above it, the root left out: it never moves. */
+static uint32_t *directories_above(const struct vsr_sim_disk *disk,
+                                   uint32_t directory, uint32_t *count)
+{
+    uint32_t *above = NULL;
+
+    *count = 0;
+    while (directory != 0) {
+        above = vsr_sim_grow(above, (size_t)*count + 1, sizeof(*above));
+        above[(*count)++] = directory;
+        directory = disk->entries[directory]->parent;
+    }
+    return above;
+}
+
 static int finish_rename(struct vsr_sim_node *node, const struct vsr_sim_op *op,
                          uint32_t start)
 {
@@ -886,6 +1168,7 @@ static int finish_rename(struct vsr_sim_node *node, const struct vsr_sim_op *op,
     struct lookup from;
     struct lookup to;
     struct vsr_sim_entry *source;
+    struct vsr_sim_change *change;
     int error;
 
     if (op->sqe.op_flags != 0) {
@@ -925,11 +1208,15 @@ static int finish_rename(struct vsr_sim_node *node, const struct vsr_sim_op *op,
         }
         remove_entry(disk, to.entry);
     }
-    source = disk->entries[from.entry];
-    free(source->name);
-    source->name = vsr_sim_alloc(to.leaf_length + 1);
-    memcpy(source->name, to.leaf, to.leaf_length);
-    source->name[to.leaf_length] = '\0';
+    change = change_new(disk, VSR_SIM_CHANGE_RENAME, from.entry, &to);
+    change->replaced = to.entry;
+    change->from.directory = source->parent;
+    change->from.leaf = source->name;
+    if (source->directory && to.parent != source->parent) {
+        change->above =
+            directories_above(disk, to.parent, &change->above_count);
+    }
+    source->name = copy_leaf(to.leaf, to.leaf_length);
     source->parent = to.parent;
     return 0;
 }
@@ -961,6 +1248,7 @@ static int finish_unlink(struct vsr_sim_node *node, const struct vsr_sim_op *op,
     if (directory && has_children(disk, found.entry)) {
         return -ENOTEMPTY;
     }
+    (void)change_new(disk, VSR_SIM_CHANGE_REMOVE, found.entry, &found);
     remove_entry(disk, found.entry);
     return 0;
 }
@@ -981,6 +1269,7 @@ static int finish_mkdir(struct vsr_sim_node *node, const struct vsr_sim_op *op,
     }
     entry = entry_new(disk, found.parent, found.leaf, found.leaf_length, true);
     disk->entries[entry]->mode = op->sqe.length & 07777u;
+    (void)change_new(disk, VSR_SIM_CHANGE_CREATE, entry, &found);
     return 0;
 }
 
@@ -1064,7 +1353,7 @@ void vsr_sim_disk_finish(struct vsr_sim_node *node, uint32_t index)
             break;
         }
         if (inode == NULL) {
-            result = 0; /* FSYNC of a directory. */
+            sync_names(&node->disk, object->inode, op->covers);
         } else if (sqe->opcode == VSR_IO_SQE_READ ||
                    sqe->opcode == VSR_IO_SQE_READV) {
             result = finish_read(node, op, inode);
@@ -1123,16 +1412,14 @@ void vsr_sim_disk_close(struct vsr_sim_node *node, uint32_t index)
 
         if (inode != NULL && inode->opens > 0) {
             --inode->opens;
-            inode_maybe_free(disk, object->inode);
+            inode_release(disk, inode);
         }
     } else if (object->kind == VSR_SIM_OBJECT_DIR) {
         struct vsr_sim_entry *entry = entry_at(disk, object->inode);
 
         if (entry != NULL && entry->opens > 0) {
             --entry->opens;
-            if (entry->removed && entry->opens == 0) {
-                entry_free(disk, object->inode);
-            }
+            entry_maybe_free(disk, object->inode);
         }
     }
 }
@@ -1146,6 +1433,7 @@ void vsr_sim_disk_crash(struct vsr_sim *sim, struct vsr_sim_node *node)
     struct vsr_sim_disk *disk = &node->disk;
     uint32_t keep = sim->faults.disk.unsynced_keep_ppm;
 
+    crash_names(sim, disk);
     for (uint32_t i = 0; i < disk->inodes_count; ++i) {
         struct vsr_sim_inode *inode = disk->inodes[i];
 
@@ -1173,7 +1461,7 @@ void vsr_sim_disk_crash(struct vsr_sim *sim, struct vsr_sim_node *node)
                          b * disk->block_bytes);
         }
         inode->opens = 0;
-        inode_maybe_free(disk, i);
+        inode_release(disk, inode);
     }
     for (uint32_t i = 1; i < disk->entries_count; ++i) {
         struct vsr_sim_entry *entry = disk->entries[i];
@@ -1182,9 +1470,7 @@ void vsr_sim_disk_crash(struct vsr_sim *sim, struct vsr_sim_node *node)
             continue;
         }
         entry->opens = 0;
-        if (entry->removed) {
-            entry_free(disk, i);
-        }
+        entry_maybe_free(disk, i);
     }
 }
 
