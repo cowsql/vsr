@@ -58,6 +58,9 @@ struct simulation {
     uint64_t floor[MAX_NODES];     /* Commitment a restart must not lose. */
     uint64_t committed[MAX_NODES]; /* Last observation in this incarnation. */
     bool unrecovered[MAX_NODES];   /* Restarted, recovery not yet finished. */
+    bool lost[MAX_NODES];          /* Durable, and without its disk since. */
+    bool late[MAX_NODES];          /* Its earlier runs' votes wait; see held. */
+    uint64_t skew[MAX_NODES];      /* How far its clock runs ahead of now. */
     bool was_member[MAX_NODES];
     uint32_t role[MAX_NODES]; /* Genesis or join role. */
     struct group known;       /* Latest membership observed at any node. */
@@ -134,6 +137,23 @@ static void time_event(struct mem_node *node, uint64_t now)
     CHECK(false);
 }
 
+/* A member's own clock: each may run ahead of the others. */
+static uint64_t local_time(const struct simulation *s, uint32_t index)
+{
+    return s->now + s->skew[index];
+}
+
+static void tick(struct simulation *s, uint32_t index)
+{
+    time_event(s->nodes[index], local_time(s, index));
+}
+
+static bool partitioned(const struct simulation *s, uint64_t from, uint64_t to)
+{
+    return ((s->partition >> (from - 1)) & 1u) !=
+           ((s->partition >> (to - 1)) & 1u);
+}
+
 /* Membership bookkeeping. */
 
 static const struct vsr_member *group_member(const struct group *group,
@@ -207,6 +227,8 @@ static void observe(struct simulation *s)
         if (!alive(s, i))
             continue;
         current = state(s->nodes[i]);
+        if (current.state == VSR_STATE_NORMAL)
+            s->late[i] = false;
         if (current.configuration != NULL) {
             remember_epoch(s, current.configuration->current);
             if (current.configuration->previous != NULL)
@@ -219,6 +241,7 @@ static void observe(struct simulation *s)
                 current.state == VSR_STATE_WARMING)
                 continue;
             s->unrecovered[i] = false;
+            s->lost[i] = false;
             /* A durable restart restores the persisted commitment; quorum
              * recovery restores at least what f + 1 other members knew
              * committed at the crash (see quorum_known). */
@@ -247,7 +270,8 @@ static void issue_read(struct simulation *s, uint32_t index,
 {
     struct mem_node *node = s->nodes[index];
     struct vsr_status current = state(node);
-    const struct vsr_read_barrier read = {min_op, s->now + 30, consistency, 0};
+    const struct vsr_read_barrier read = {min_op, local_time(s, index) + 30,
+                                          consistency, 0};
     const struct vsr_event input = {VSR_EVENT_READ, 0, ++s->route, &read, 1};
     struct read_record *slot = &s->reads[0];
     struct mem_step result;
@@ -468,7 +492,7 @@ static void restart(struct simulation *s, uint32_t index)
           VSR_OK);
     s->unrecovered[index] = true;
     s->committed[index] = 0;
-    time_event(s->nodes[index], s->now);
+    tick(s, index);
     s->crashed = -1;
     record(s, "restart", index, s->incarnation[index]);
 }
@@ -512,24 +536,36 @@ static uint64_t quorum_known(struct simulation *s, uint32_t index)
     return 0;
 }
 
-static void crash(struct simulation *s, uint32_t index)
+/* With late votes a durable member loses its disk too, except one time in
+ * kept. It then stands where a replicated one does: its recovery owes only what
+ * f + 1 others know, whatever its disk had told it before. */
+static void crash(struct simulation *s, uint32_t index, uint32_t kept)
 {
     struct mem_node *node = s->nodes[index];
+    const bool durable = s->durability == VSR_DURABLE;
+    const bool lose =
+        durable && flag(s, SCENARIO_LATE_VOTES) && choose(s, kept) != 0;
+    const bool gone = durable ? s->lost[index] : s->unrecovered[index];
     uint64_t floor = 0;
-    if (s->durability == VSR_DURABLE) {
+    if (durable && !lose && !gone) {
         struct mem_store *store = mem_node_store(node);
-        const struct vsr_recovered *durable =
+        const struct vsr_recovered *recovered =
             mem_store_recovered(store, mem_store_durable(store));
-        if (durable != NULL)
-            floor = durable->hard.committed;
-    } else if (!s->unrecovered[index]) {
+        if (recovered != NULL)
+            floor = recovered->hard.committed;
+    } else if (!gone) {
         floor = quorum_known(s, index);
     }
-    if (floor > s->floor[index])
+    if (floor > s->floor[index] || (lose && !gone))
         s->floor[index] = floor;
     mem_node_crash(node);
+    if (lose) {
+        mem_node_lose_disk(node);
+        s->lost[index] = true;
+    }
     s->unrecovered[index] = true;
-    record(s, "crash", index, 0);
+    s->late[index] = flag(s, SCENARIO_LATE_VOTES);
+    record(s, lose ? "lose_disk" : "crash", index, 0);
 }
 
 /* At most f members of every configuration that may still need them can be
@@ -581,9 +617,10 @@ static bool crash_allowed(struct simulation *s, uint32_t index)
 
 static bool restartable(const struct simulation *s, uint32_t index)
 {
-    /* A removed member that lost its replicated state has no group left to
-     * recover from; the model treats it as stopped. */
-    return s->durability == VSR_DURABLE || !removed(s, index);
+    /* A removed member that lost its state has no group left to recover from;
+     * the model treats it as stopped. */
+    return (s->durability == VSR_DURABLE && !s->lost[index]) ||
+           !removed(s, index);
 }
 
 static void harsh(struct simulation *s, uint32_t index)
@@ -598,7 +635,278 @@ static void harsh(struct simulation *s, uint32_t index)
         return;
     }
     if (alive(s, index) && crash_allowed(s, index))
-        crash(s, index);
+        crash(s, index, 2);
+}
+
+/* Late votes: SCENARIO_LATE_VOTES.
+ *
+ * The loss that votes confirmed in rounds prevent (protocol.md "Messages from
+ * before a crash") needs a member that votes for a view, loses its state,
+ * recovers below that view and commits there, and only then its vote. Chance
+ * alone hardly ever lines that up, so one event in LATE_ODDS takes the next
+ * step towards it. Every such step is one that the network, the clocks or the
+ * failure budget allow. */
+enum {
+    LATE_ODDS = 3,   /* One event in this many takes such a step. */
+    FAIR_ROUNDS = 8, /* Rounds of fair progress a step may take. */
+    RETRY_ODDS = 8,  /* One step in this many lets a retry expire. */
+    KEPT_ODDS = 8    /* One crash of a step in this many keeps the disk. */
+};
+
+/* The run of its sender that a view-change message is of, or NULL for any
+ * other message. */
+static const struct vsr_id *vote_run(const struct vsr_message *message)
+{
+    if (message->type == VSR_MSG_START_VIEW_CHANGE) {
+        const struct vsr_nonce *call = message->body;
+        return &call->incarnation;
+    }
+    if (message->type == VSR_MSG_DO_VIEW_CHANGE) {
+        const struct vsr_recovery *vote = message->body;
+        return &vote->state->revision.incarnation;
+    }
+    return NULL;
+}
+
+static bool earlier_run(const struct simulation *s,
+                        const struct vsr_message *message)
+{
+    const struct vsr_id *run = vote_run(message);
+    return run != NULL && run->lo != s->incarnation[message->from - 1];
+}
+
+/* A view-change message of a run that ended stays in flight until its sender
+ * is NORMAL again, perhaps in a lower view. */
+static bool held(const struct simulation *s, const struct vsr_message *message)
+{
+    const uint32_t from = (uint32_t)message->from - 1;
+    return s->late[from] && vote_run(message) != NULL &&
+           (!alive(s, from) || earlier_run(s, message));
+}
+
+/* Chooses among the messages that aren't held; false when there is none. */
+static bool choose_message(struct simulation *s, size_t *message)
+{
+    const size_t count = mem_cluster_messages(s->cluster);
+    size_t free = count;
+    size_t index;
+    for (size_t i = 0; i < count; ++i)
+        free -= held(s, mem_cluster_message(s->cluster, i, NULL)) ? 1 : 0;
+    if (free == 0)
+        return false;
+    CHECK(free <= UINT32_MAX);
+    index = choose(s, (uint32_t)free);
+    for (size_t i = 0; i <= index; ++i)
+        index += held(s, mem_cluster_message(s->cluster, i, NULL)) ? 1 : 0;
+    *message = index;
+    return true;
+}
+
+/* Whether a quorum without this member is NORMAL below a view, its primary
+ * included: a member that loses its state can then come back below the view. */
+static bool quorum_below(const struct simulation *s, uint32_t without,
+                         uint64_t view)
+{
+    uint32_t below = 0;
+    bool led = false;
+    for (uint32_t i = 0; i < s->count; ++i) {
+        struct vsr_status current;
+        if (i == without || !alive(s, i))
+            continue;
+        current = state(s->nodes[i]);
+        if (current.state != VSR_STATE_NORMAL || current.view >= view)
+            continue;
+        ++below;
+        led = led || current.primary == i + 1;
+    }
+    return led && below >= s->known.count - s->known.faults;
+}
+
+/* A crash of this member leaves a message of its view behind and can take the
+ * member below it: its vote is in flight, or its call where it leads the view.
+ * With calls, a call for another member's view counts too. */
+static bool leaves_vote(const struct simulation *s, uint32_t index, bool calls)
+{
+    const struct vsr_status current = state(s->nodes[index]);
+    for (size_t i = 0; i < mem_cluster_messages(s->cluster); ++i) {
+        const struct vsr_message *message =
+            mem_cluster_message(s->cluster, i, NULL);
+        if (vote_run(message) != NULL && message->from == index + 1 &&
+            message->view == current.view && !earlier_run(s, message) &&
+            (message->type == VSR_MSG_DO_VIEW_CHANGE ||
+             current.primary == index + 1 || calls))
+            return quorum_below(s, index, current.view);
+    }
+    return false;
+}
+
+/* A vote of an earlier run whose sender is NORMAL again below it, and which
+ * its receiver is not past yet. */
+static bool late_vote(const struct simulation *s,
+                      const struct vsr_message *message, uint32_t to)
+{
+    const uint32_t from = (uint32_t)message->from - 1;
+    struct vsr_status sender;
+    if (message->type != VSR_MSG_DO_VIEW_CHANGE || !earlier_run(s, message) ||
+        !alive(s, from) || !alive(s, to))
+        return false;
+    sender = state(s->nodes[from]);
+    return sender.state == VSR_STATE_NORMAL && sender.epoch == message->epoch &&
+           sender.view < message->view &&
+           state(s->nodes[to]).view <= message->view;
+}
+
+/* Every member completes an effect and gets a message. While a quorum is
+ * NORMAL, view-change messages are left to the ordinary draws. */
+static void fair_rounds(struct simulation *s)
+{
+    for (uint32_t round = 0; round < FAIR_ROUNDS * s->count; ++round) {
+        const uint32_t index = round % s->count;
+        struct mem_node *node = s->nodes[index];
+        size_t count;
+        if (!alive(s, index))
+            continue;
+        (void)mem_node_event(node, NULL);
+        count = mem_node_effects(node);
+        CHECK(count <= UINT32_MAX);
+        if (count != 0)
+            (void)mem_node_complete(node, choose(s, (uint32_t)count),
+                                    VSR_IO_OK);
+        const bool settled = quorum_below(s, MAX_NODES, UINT64_MAX);
+        for (size_t i = 0; i < mem_cluster_messages(s->cluster); ++i) {
+            uint64_t to;
+            const struct vsr_message *message =
+                mem_cluster_message(s->cluster, i, &to);
+            if (to != index + 1 || held(s, message) ||
+                (settled && vote_run(message) != NULL) ||
+                partitioned(s, message->from, to))
+                continue;
+            (void)mem_cluster_deliver(s->cluster, i);
+            break;
+        }
+    }
+}
+
+/* This member's clock alone runs ahead. */
+static void run_ahead(struct simulation *s, uint32_t index, uint64_t time)
+{
+    s->skew[index] += time;
+    record(s, "ahead", index, local_time(s, index));
+    tick(s, index);
+}
+
+/* The member that would lead the view after some member's times out alone. */
+static void time_out(struct simulation *s)
+{
+    uint32_t index = choose(s, s->count);
+    if (alive(s, index)) {
+        const struct vsr_status current = state(s->nodes[index]);
+        const struct epoch_record *epoch = epoch_lookup(s, current.epoch);
+        if (epoch != NULL && epoch->full_count != 0)
+            index =
+                (uint32_t)epoch->full[(current.view + 1) % epoch->full_count] -
+                1;
+    }
+    if (alive(s, index))
+        run_ahead(s, index, s->base.view_timeout_ns);
+}
+
+/* The network loses the calls that would leave no quorum below their view.
+ * Returns whether another call is on its way to a member below its view. */
+static bool lose_calls(struct simulation *s)
+{
+    bool calls = false;
+    for (size_t i = mem_cluster_messages(s->cluster); i > 0; --i) {
+        uint64_t to;
+        const struct vsr_message *message =
+            mem_cluster_message(s->cluster, i - 1, &to);
+        struct vsr_status target;
+        if (message->type != VSR_MSG_START_VIEW_CHANGE || held(s, message) ||
+            !alive(s, (uint32_t)to - 1))
+            continue;
+        target = state(s->nodes[to - 1]);
+        if (target.state != VSR_STATE_NORMAL || target.view >= message->view ||
+            !quorum_below(s, MAX_NODES, message->view))
+            continue;
+        if (quorum_below(s, (uint32_t)to - 1, message->view)) {
+            calls = true;
+            continue;
+        }
+        record(s, "lose_call", i - 1, 0);
+        mem_cluster_drop(s->cluster, i - 1);
+    }
+    return calls;
+}
+
+/* A late vote is in flight: its receiver enters its view, and the members
+ * below commit what the vote doesn't know of. */
+static bool overtake(struct simulation *s)
+{
+    for (size_t i = 0; i < mem_cluster_messages(s->cluster); ++i) {
+        uint64_t to;
+        uint64_t primary;
+        const struct vsr_message *message =
+            mem_cluster_message(s->cluster, i, &to);
+        if (!late_vote(s, message, (uint32_t)to - 1))
+            continue;
+        if (state(s->nodes[to - 1]).view < message->view) {
+            run_ahead(s, (uint32_t)to - 1, s->base.view_timeout_ns);
+            return true;
+        }
+        primary = state(s->nodes[message->from - 1]).primary;
+        if (primary != 0 && alive(s, (uint32_t)primary - 1))
+            submit(s, (uint32_t)primary - 1, choose(s, CLIENTS));
+        (void)lose_calls(s);
+        fair_rounds(s);
+        return true;
+    }
+    return false;
+}
+
+static void late_votes_step(struct simulation *s)
+{
+    uint32_t down[MAX_NODES], recovering[MAX_NODES];
+    uint32_t changing[MAX_NODES], voted[MAX_NODES];
+    uint32_t downs = 0, recoveries = 0, changes = 0, votes = 0;
+    /* With f > 1 a vote may rest on a call of an earlier run. */
+    const bool calls = s->known.faults > 1 && choose(s, 4) == 0;
+    for (uint32_t i = 0; i < s->count; ++i) {
+        if (!alive(s, i)) {
+            if (restartable(s, i))
+                down[downs++] = i;
+            continue;
+        }
+        if (s->unrecovered[i])
+            recovering[recoveries++] = i;
+        else if (state(s->nodes[i]).state == VSR_STATE_VIEW_CHANGE)
+            changing[changes++] = i;
+        if (leaves_vote(s, i, calls) && crash_allowed(s, i))
+            voted[votes++] = i;
+    }
+    if (downs != 0) {
+        restart(s, down[choose(s, downs)]);
+        return;
+    }
+    if (recoveries == 0 && overtake(s))
+        return;
+    if (votes != 0) {
+        crash(s, voted[choose(s, votes)], KEPT_ODDS);
+        return;
+    }
+    const bool called = lose_calls(s);
+    if (recoveries + changes == 0) {
+        if (!called)
+            time_out(s);
+    } else if (choose(s, RETRY_ODDS) == 0) {
+        /* Seldom, because a retry voids the answers still on their way. */
+        if (changes != 0)
+            run_ahead(s, changing[choose(s, changes)], s->base.retry_ns);
+        else if (quorum_below(s, MAX_NODES, UINT64_MAX))
+            run_ahead(s, recovering[choose(s, recoveries)], s->base.retry_ns);
+        else
+            time_out(s);
+    }
+    fair_rounds(s);
 }
 
 static void read_before(struct simulation *s, uint32_t index)
@@ -651,7 +959,7 @@ static void spawn_learner(struct simulation *s)
     s->role[index] = role;
     s->count = index + 1;
     mem_node_output_capacity(s->nodes[index], 1 + choose(s, 4));
-    time_event(s->nodes[index], s->now);
+    tick(s, index);
     record(s, "learner", index, role);
 }
 
@@ -853,6 +1161,10 @@ static void random_event(struct simulation *s)
         membership_step(s);
         return;
     }
+    if (flag(s, SCENARIO_LATE_VOTES) && choose(s, LATE_ODDS) == 0) {
+        late_votes_step(s);
+        return;
+    }
     uint32_t action = choose(s, 24);
     uint32_t index = choose(s, s->count);
     struct mem_node *node = s->nodes[index];
@@ -863,9 +1175,11 @@ static void random_event(struct simulation *s)
             harsh(s, index);
             return;
         }
-        if (s->crashed >= 0)
-            restart(s, (uint32_t)s->crashed);
-        else {
+        if (s->crashed >= 0) {
+            if (!flag(s, SCENARIO_LATE_VOTES) ||
+                restartable(s, (uint32_t)s->crashed))
+                restart(s, (uint32_t)s->crashed);
+        } else {
             /* In replicated mode an un-recovered restart still counts as a
              * failed member. Sequential crashes must not remove the recovery
              * quorum merely because all processes have been restarted. */
@@ -873,17 +1187,16 @@ static void random_event(struct simulation *s)
                 if (!alive(s, i) ||
                     state(s->nodes[i]).state != VSR_STATE_NORMAL)
                     return;
-            crash(s, index);
+            crash(s, index, 2);
             s->crashed = (int)index;
         }
         return;
     }
     if (action >= 12 && action < 17) {
         size_t count = mem_cluster_messages(s->cluster);
-        if (count == 0)
+        size_t message;
+        if (!choose_message(s, &message))
             return;
-        CHECK(count <= UINT32_MAX);
-        size_t message = choose(s, (uint32_t)count);
         if (action == 15) {
             record(s, "drop", message, 0);
             mem_cluster_drop(s->cluster, message);
@@ -897,10 +1210,7 @@ static void random_event(struct simulation *s)
                 mem_cluster_message(s->cluster, message, &to);
             CHECK(wire->from >= 1 && wire->from <= s->count && to >= 1 &&
                   to <= s->count);
-            bool source_side =
-                (s->partition & (UINT32_C(1) << (wire->from - 1))) != 0;
-            bool target_side = (s->partition & (UINT32_C(1) << (to - 1))) != 0;
-            if (source_side != target_side)
+            if (partitioned(s, wire->from, to))
                 mem_cluster_drop(s->cluster, message);
             else
                 (void)mem_cluster_deliver(s->cluster, message);
@@ -945,7 +1255,7 @@ static void random_event(struct simulation *s)
             read_before(s, index);
         s->now += choose(s, 8);
         record(s, "time", index, s->now);
-        time_event(node, s->now);
+        tick(s, index);
     } else if (action == 20) {
         const struct vsr_event hint = {VSR_EVENT_CHECKPOINT, 0, 0, NULL, 0};
         record(s, "checkpoint", index, 0);
@@ -1043,7 +1353,7 @@ static void heal(struct simulation *s)
         record(s, "heal", round, s->now);
         for (uint32_t i = 0; i < s->count; ++i)
             if (alive(s, i))
-                time_event(s->nodes[i], s->now);
+                tick(s, i);
         CHECK(mem_cluster_run(s->cluster, 100000) < 100000);
         observe(s);
         for (uint32_t i = 0; i < s->count; ++i) {
@@ -1118,7 +1428,7 @@ static void warm_up(struct simulation *s)
     }
     s->now = 10;
     for (uint32_t i = 0; i < s->count; ++i)
-        time_event(s->nodes[i], s->now);
+        tick(s, i);
     CHECK(mem_cluster_run(s->cluster, 100000) < 100000);
     if ((s->seed & 1u) != 0) {
         for (uint32_t i = 0; i < s->count; ++i) {
