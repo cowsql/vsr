@@ -25,3 +25,105 @@ struct vsr_io_dirent {
     char name[];  /* NUL-terminated. */
 };
 ```
+
+## 2. The refused start (`include/vsr.h`, `src/`)
+
+`VSR_IO_REFUSED` is the last `enum vsr_io_status`, after `VSR_IO_CANCELLED`:
+"The store doesn't fit the options. RECOVERY load only."
+
+- `boot_complete` latches `VSR_FAILURE_IDENTITY` for it, in every start mode.
+- On any other operation it counts as `VSR_IO_FAILED`. Nothing in the library
+  completes one with it.
+- The wire doesn't carry it: the END frame and `vsr_io_streams_close` still
+  take `VSR_IO_OK` to `VSR_IO_CANCELLED` only, and the comments that say "an
+  enum vsr_io_status" there say so.
+
+`vsr_io_store_open` takes one more argument, the identity the options name:
+
+```c
+void vsr_io_store_open(struct vsr_io_store *store, uint32_t start_mode,
+                       const struct vsr_store_identity *expected,
+                       uint64_t load_op, const struct vsr_store_read *read);
+```
+
+`vsr_io_store_base_resume(store, VSR_IO_REFUSED)` ends a recovery as a
+refusal. For a held transaction the store takes it as `VSR_IO_FAILED`.
+
+## 3. What an open says (`include/vsr-io.h`)
+
+```c
+/* Why a start was refused (docs/design/io/store-open.md, "Refusals"). */
+enum vsr_io_store_refusal {
+    VSR_IO_STORE_NOT_REFUSED,
+    VSR_IO_STORE_REFUSED_USED, /* NEW or JOIN over the files of a store. */
+    VSR_IO_STORE_REFUSED_FORMAT,
+    VSR_IO_STORE_REFUSED_CLUSTER,
+    VSR_IO_STORE_REFUSED_REPLICA,
+    VSR_IO_STORE_REFUSED_DURABILITY,
+    VSR_IO_STORE_REFUSED_BLOCK_BYTES,
+    VSR_IO_STORE_REFUSED_SEGMENT_BYTES,
+    VSR_IO_STORE_REFUSED_HEADER_BLOCKS, /* The core limits it comes from. */
+    VSR_IO_STORE_REFUSED_MAX_SEGMENTS,
+    VSR_IO_STORE_REFUSED_MAX_ENTRIES,
+    VSR_IO_STORE_REFUSED_MAX_CLIENTS,
+    VSR_IO_STORE_REFUSED_LIMITS /* Another limit of the core options. */
+};
+
+/* What a start found damaged (store-open.md, "Damage"). */
+enum vsr_io_store_damage {
+    VSR_IO_STORE_NOT_DAMAGED,
+    VSR_IO_STORE_DAMAGED_LOG, /* Or missing, with clients files left. */
+    VSR_IO_STORE_DAMAGED_CLIENTS,
+    VSR_IO_STORE_DAMAGED_IMAGE /* As the application said. */
+};
+
+#define VSR_IO_STORE_ASIDE 8u
+```
+
+`struct vsr_io_store_status` gains, after `error`:
+
+```c
+    uint32_t refused; /* enum vsr_io_store_refusal */
+    uint32_t damaged; /* enum vsr_io_store_damage */
+    int32_t waiting;  /* errno the open waits for, or zero. */
+    uint32_t aside_files; /* Files set aside that the directory holds. */
+    uint64_t aside[VSR_IO_STORE_ASIDE]; /* Their first distinct suffixes,
+                                           then zeros. */
+```
+
+The superblock's fields are compared in the order format, cluster, replica,
+durability, `block_bytes`, `segment_bytes`, `header_blocks`, slots. The change
+that first needs a field or an enum adds it. The fields come in the order
+above, whichever change lands first, and a reader prints a suffix as 16
+lowercase hexadecimal digits.
+
+`struct vsr_io_store` has `uint32_t open_changed`, set whenever one of these
+five fields changes. The replica's poll turns it into a STATUS op and clears
+it. The change with the waits adds it; the others set it.
+
+## 4. The class of a failed operation (`src/io/store.h`)
+
+```c
+enum vsr_io_store_fault {
+    VSR_IO_STORE_FAULT_SHORTAGE, /* ENOMEM, EAGAIN, EMFILE, ENFILE */
+    VSR_IO_STORE_FAULT_ROOM,     /* ENOSPC, EDQUOT */
+    VSR_IO_STORE_FAULT_RANGE,    /* EIO, ENODATA, EILSEQ, EBADMSG, EUCLEAN */
+    VSR_IO_STORE_FAULT_ERROR     /* anything else */
+};
+enum vsr_io_store_fault vsr_io_store_fault(int32_t result);
+```
+
+`result` is the negative errno of a record. The store and the snapshot module
+both use it, by the table of `store-open.md` "Shortages and errors".
+`vsr_io_store_base_resume(store, VSR_IO_RETRY)` makes a recovery want the file
+again after the store's delay. For a held transaction the module reports a
+shortage as `VSR_IO_FAILED`, as before.
+
+## 5. The path of damage (`src/io/store.c`)
+
+Until a log can be set aside, every verdict of damage ends the RECOVERY load
+`CORRUPT` in every start mode, as today. The change that sets a log aside
+gathers the verdicts in one private function, which takes the
+`enum vsr_io_store_damage`: it ends the load `CORRUPT` under NEW and JOIN, and
+starts "Setting a log aside" under RECOVER. The change that installs the image
+early calls the same function.
