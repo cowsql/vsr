@@ -566,10 +566,9 @@ static void sync_names(struct vsr_sim_disk *disk, uint32_t directory,
 }
 
 /* Keeps or undoes each change at risk; none is left. */
-static void crash_names(struct vsr_sim *sim, struct vsr_sim_disk *disk)
+static void crash_names(struct vsr_sim *sim, struct vsr_sim_disk *disk,
+                        uint32_t keep)
 {
-    uint32_t keep = sim->faults.disk.unsynced_keep_ppm;
-
     for (uint32_t i = 0; i < disk->changes_count; ++i) {
         struct vsr_sim_change *change = &disk->changes[i];
 
@@ -633,7 +632,7 @@ static uint64_t missing_blocks(const struct vsr_sim_disk *disk,
 
 static bool fits(const struct vsr_sim_node *node, uint64_t blocks)
 {
-    uint64_t capacity = node->world->faults.disk.capacity_bytes;
+    uint64_t capacity = vsr_sim_node_disk_faults(node)->capacity_bytes;
     const struct vsr_sim_disk *disk = &node->disk;
 
     if (capacity == 0 || blocks == 0) {
@@ -641,6 +640,12 @@ static bool fits(const struct vsr_sim_node *node, uint64_t blocks)
     }
     return blocks <= (UINT64_MAX - disk->used_bytes) / disk->block_bytes &&
            disk->used_bytes + blocks * disk->block_bytes <= capacity;
+}
+
+static bool draw_enospc(const struct vsr_sim_node *node)
+{
+    return vsr_sim_chance(node->world,
+                          vsr_sim_node_disk_faults(node)->enospc_ppm);
 }
 
 static unsigned char *block_bytes(struct vsr_sim_disk *disk,
@@ -825,7 +830,7 @@ static void capture(struct vsr_sim_node *node, struct vsr_sim_op *op,
 static void arm(struct vsr_sim_node *node, uint32_t index, bool sync)
 {
     struct vsr_sim *sim = node->world;
-    const struct vsr_sim_disk_faults *faults = &sim->faults.disk;
+    const struct vsr_sim_disk_faults *faults = vsr_sim_node_disk_faults(node);
     uint64_t latency =
         sync ? vsr_sim_range(sim, faults->fsync_min_ns, faults->fsync_max_ns)
              : vsr_sim_range(sim, faults->latency_min_ns,
@@ -946,6 +951,7 @@ static int finish_read(struct vsr_sim_node *node, const struct vsr_sim_op *op,
     struct vsr_sim *sim = node->world;
     const struct vsr_io_sqe *sqe = &op->sqe;
     const struct vsr_sim_disk *disk = &node->disk;
+    uint32_t bitrot = vsr_sim_node_disk_faults(node)->bitrot_ppm;
     uint64_t offset = sqe->offset;
     size_t total = 0;
     uint32_t count = sqe->opcode == VSR_IO_SQE_READ ? 1 : op->vec_count;
@@ -970,7 +976,7 @@ static int finish_read(struct vsr_sim_node *node, const struct vsr_sim_op *op,
             if (take > got - done) {
                 take = got - done;
             }
-            if (vsr_sim_chance(sim, sim->faults.disk.bitrot_ppm)) {
+            if (vsr_sim_chance(sim, bitrot)) {
                 uint64_t pick = vsr_sim_pcg_below(&sim->random, take);
                 uint64_t flip = 1 + vsr_sim_pcg_below(&sim->random, 255);
 
@@ -993,13 +999,12 @@ static int finish_write(struct vsr_sim_node *node, const struct vsr_sim_op *op,
                         const struct vsr_sim_object *object,
                         struct vsr_sim_inode *inode)
 {
-    struct vsr_sim *sim = node->world;
     const struct vsr_io_sqe *sqe = &op->sqe;
     bool sync = (object->flags & (O_DSYNC | O_SYNC)) != 0;
     uint64_t length = op->requested;
     uint64_t offset = sqe->offset;
 
-    if (vsr_sim_chance(sim, sim->faults.disk.enospc_ppm) ||
+    if (draw_enospc(node) ||
         !fits(node, missing_blocks(&node->disk, inode, offset, length))) {
         return -ENOSPC;
     }
@@ -1015,8 +1020,10 @@ static int finish_write(struct vsr_sim_node *node, const struct vsr_sim_op *op,
     return (int)length;
 }
 
-static int finish_fsync(struct vsr_sim_node *node, const struct vsr_sim_op *op,
-                        struct vsr_sim_inode *inode)
+/* Makes the captured blocks durable, or loses them when the FSYNC failed: what
+ * it lost no other FSYNC makes durable, one already in flight included. */
+static void finish_fsync(const struct vsr_sim_op *op,
+                         struct vsr_sim_inode *inode, bool failed)
 {
     for (uint64_t i = 0; i < op->capture_count; ++i) {
         struct vsr_sim_capture *copy = &op->captures[i];
@@ -1027,7 +1034,12 @@ static int finish_fsync(struct vsr_sim_node *node, const struct vsr_sim_op *op,
             continue;
         }
         block = &inode->blocks[copy->block];
-        if (block->bytes == NULL || copy->version <= block->synced_at) {
+        if (block->bytes == NULL || copy->version <= block->synced_at ||
+            copy->version <= block->lost_at) {
+            continue;
+        }
+        if (failed) {
+            block->lost_at = copy->version;
             continue;
         }
         free(block->durable);
@@ -1038,19 +1050,16 @@ static int finish_fsync(struct vsr_sim_node *node, const struct vsr_sim_op *op,
             block->dirty = 0;
         }
     }
-    (void)node;
-    return 0;
 }
 
 static int finish_fallocate(struct vsr_sim_node *node,
                             const struct vsr_sim_op *op,
                             struct vsr_sim_inode *inode)
 {
-    struct vsr_sim *sim = node->world;
     uint64_t offset = op->sqe.offset;
     uint64_t length = op->sqe.length;
 
-    if (vsr_sim_chance(sim, sim->faults.disk.enospc_ppm) ||
+    if (draw_enospc(node) ||
         !fits(node, missing_blocks(&node->disk, inode, offset, length))) {
         return -ENOSPC;
     }
@@ -1409,9 +1418,41 @@ static int finish_getdents(struct vsr_sim_node *node,
     return error != 0 ? error : (int)used;
 }
 
+/* The record's kind, as error_ops names it. */
+static uint32_t disk_kind(uint8_t opcode)
+{
+    switch (opcode) {
+    case VSR_IO_SQE_READ:
+    case VSR_IO_SQE_READV:
+        return VSR_SIM_DISK_READ;
+    case VSR_IO_SQE_WRITE:
+    case VSR_IO_SQE_WRITEV:
+        return VSR_SIM_DISK_WRITE;
+    case VSR_IO_SQE_FALLOCATE:
+        return VSR_SIM_DISK_FALLOCATE;
+    case VSR_IO_SQE_FSYNC:
+        return VSR_SIM_DISK_FSYNC;
+    default:
+        return VSR_SIM_DISK_PATH;
+    }
+}
+
+/* Draws whether the record fails; a kind error_ops leaves out draws nothing. */
+static bool draw_error(const struct vsr_sim_node *node, uint32_t kind)
+{
+    const struct vsr_sim_disk_faults *faults = vsr_sim_node_disk_faults(node);
+    uint32_t kinds = faults->error_ops;
+
+    if (kinds == 0) {
+        kinds = VSR_SIM_DISK_READ | VSR_SIM_DISK_WRITE |
+                VSR_SIM_DISK_FALLOCATE | VSR_SIM_DISK_FSYNC;
+    }
+    return (kinds & kind) != 0 &&
+           vsr_sim_chance(node->world, faults->error_ppm);
+}
+
 void vsr_sim_disk_finish(struct vsr_sim_node *node, uint32_t index)
 {
-    struct vsr_sim *sim = node->world;
     struct vsr_sim_op *op = vsr_sim_op(node, index);
     const struct vsr_io_sqe *sqe = &op->sqe;
     const struct vsr_sim_object *object = vsr_sim_object(node, op->object);
@@ -1421,6 +1462,13 @@ void vsr_sim_disk_finish(struct vsr_sim_node *node, uint32_t index)
     if (object != NULL && object->kind == VSR_SIM_OBJECT_FILE) {
         inode = node->disk.inodes[object->inode];
     }
+    if (draw_error(node, disk_kind(sqe->opcode))) {
+        if (sqe->opcode == VSR_IO_SQE_FSYNC && inode != NULL) {
+            finish_fsync(op, inode, true);
+        }
+        vsr_sim_exec_complete(node, index, -EIO, 0, 0);
+        return;
+    }
     switch (sqe->opcode) {
     case VSR_IO_SQE_READ:
     case VSR_IO_SQE_READV:
@@ -1428,17 +1476,13 @@ void vsr_sim_disk_finish(struct vsr_sim_node *node, uint32_t index)
     case VSR_IO_SQE_WRITEV:
     case VSR_IO_SQE_FALLOCATE:
     case VSR_IO_SQE_FSYNC:
-        if (vsr_sim_chance(sim, sim->faults.disk.error_ppm)) {
-            result = -EIO;
-            break;
-        }
         if (inode == NULL) {
             sync_names(&node->disk, object->inode, op->covers);
         } else if (sqe->opcode == VSR_IO_SQE_READ ||
                    sqe->opcode == VSR_IO_SQE_READV) {
             result = finish_read(node, op, inode);
         } else if (sqe->opcode == VSR_IO_SQE_FSYNC) {
-            result = finish_fsync(node, op, inode);
+            finish_fsync(op, inode, false);
         } else if (sqe->opcode == VSR_IO_SQE_FALLOCATE) {
             result = finish_fallocate(node, op, inode);
         } else {
@@ -1514,9 +1558,9 @@ void vsr_sim_disk_close(struct vsr_sim_node *node, uint32_t index)
 void vsr_sim_disk_crash(struct vsr_sim *sim, struct vsr_sim_node *node)
 {
     struct vsr_sim_disk *disk = &node->disk;
-    uint32_t keep = sim->faults.disk.unsynced_keep_ppm;
+    uint32_t keep = vsr_sim_node_disk_faults(node)->unsynced_keep_ppm;
 
-    crash_names(sim, disk);
+    crash_names(sim, disk, keep);
     for (uint32_t i = 0; i < disk->inodes_count; ++i) {
         struct vsr_sim_inode *inode = disk->inodes[i];
 
@@ -1529,7 +1573,8 @@ void vsr_sim_disk_crash(struct vsr_sim *sim, struct vsr_sim_node *node)
             if (!block->dirty || block->bytes == NULL) {
                 continue;
             }
-            if (vsr_sim_chance(sim, keep)) {
+            if (block->written_at > block->lost_at &&
+                vsr_sim_chance(sim, keep)) {
                 make_durable(disk, block);
                 continue;
             }
