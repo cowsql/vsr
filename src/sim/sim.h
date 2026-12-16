@@ -264,7 +264,9 @@ struct vsr_sim_block {
     unsigned char *durable; /* Content a crash keeps; NULL: zeros. */
     uint64_t written_at;    /* Version of the last write. */
     uint64_t synced_at;     /* Version the durable copy holds. */
-    uint32_t dirty;         /* Written since the last covering sync. */
+    /* Last version a failed FSYNC lost (decisions/failed-flush-loses-data). */
+    uint64_t lost_at;
+    uint32_t dirty; /* Written since the last covering sync. */
     uint32_t reserved;
 };
 
@@ -384,6 +386,13 @@ struct vsr_sim_node {
     uint64_t min_wait_ns;
     uint64_t deadline_ns;
     struct vsr_sim_disk disk;
+    struct vsr_sim_disk_faults own_faults; /* In force with has_own_faults. */
+    uint32_t has_own_faults;
+    uint32_t disk_hung;
+    /* Due events of records on the hung disk, until the hang ends. */
+    struct vsr_sim_event *held;
+    uint32_t held_count;
+    uint32_t held_capacity;
     struct vsr_io_address address; /* Canonical AF_INET address. */
 };
 
@@ -446,6 +455,9 @@ void vsr_sim_emit_event(struct vsr_sim *sim,
 void vsr_sim_schedule(struct vsr_sim *sim, uint64_t due_ns, uint32_t kind,
                       uint32_t node, uint32_t index, uint32_t peer,
                       uint32_t generation);
+/* The faults the node's disk meets: its own, or the world's. */
+const struct vsr_sim_disk_faults *
+vsr_sim_node_disk_faults(const struct vsr_sim_node *node);
 uint64_t vsr_sim_node_now(const struct vsr_sim_node *node);
 bool vsr_sim_partitioned(const struct vsr_sim *sim, uint32_t a, uint32_t b);
 uint64_t vsr_sim_add(uint64_t a, uint64_t b); /* Saturating. */

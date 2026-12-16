@@ -52,6 +52,7 @@ struct mem_snapshot_hold {
     uint64_t dropped; /* Revision the last DROP named; 0 when none stands. */
     bool durable;
     bool held;
+    bool lost; /* A SYNC of it ended RETRY: no later one can be believed. */
 };
 
 /* An admitted READ event, remembered until its fence is issued. */
@@ -577,6 +578,8 @@ struct mem_step mem_node_event(struct mem_node *node,
     case VSR_EVENT_CHECKPOINT:
     case VSR_EVENT_COMPLETE:
     case VSR_EVENT_STOP:
+    case VSR_EVENT_ROOM:
+    case VSR_EVENT_CLIENT_ROOM:
     default:
         CHECK(false);
     }
@@ -590,6 +593,18 @@ struct mem_step mem_node_event(struct mem_node *node,
 struct mem_step mem_node_time(struct mem_node *node, uint64_t now)
 {
     const struct vsr_event event = {VSR_EVENT_TIME, 0, now, NULL, 0};
+    return mem_node_event(node, &event);
+}
+
+struct mem_step mem_node_room(struct mem_node *node, uint64_t entries)
+{
+    const struct vsr_event event = {VSR_EVENT_ROOM, 0, entries, NULL, 0};
+    return mem_node_event(node, &event);
+}
+
+struct mem_step mem_node_client_room(struct mem_node *node, uint64_t clients)
+{
+    const struct vsr_event event = {VSR_EVENT_CLIENT_ROOM, 0, clients, NULL, 0};
     return mem_node_event(node, &event);
 }
 
@@ -775,7 +790,7 @@ static void snapshot_acquire(struct mem_node *node,
     node->snapshots = resize(node->snapshots, node->snapshot_count + 1,
                              sizeof(*node->snapshots));
     node->snapshots[node->snapshot_count++] =
-        (struct mem_snapshot_hold){snapshot, 0, false, true};
+        (struct mem_snapshot_hold){snapshot, 0, false, true, false};
 }
 
 static bool snapshot_available(struct mem_node *node,
@@ -801,7 +816,7 @@ static bool snapshot_available(struct mem_node *node,
 static bool snapshot_secured(struct mem_node *node, struct vsr_id id)
 {
     struct mem_snapshot_hold *hold = snapshot_hold(node, id);
-    return snapshot_available(node, hold) && hold->durable;
+    return snapshot_available(node, hold) && hold->durable && !hold->lost;
 }
 
 static bool needs_snapshot(const struct vsr_recovered *recovered,
@@ -1157,6 +1172,14 @@ static void action_prerequisites(struct mem_node *node, const struct vsr_op *op)
         }
     } else if (op->type == VSR_OP_SNAPSHOT_DROP) {
         check_drop(node, op, sequence);
+    } else if (op->type == VSR_OP_SNAPSHOT_SYNC) {
+        const struct vsr_id id =
+            ((const struct vsr_snapshot_task *)op->data)->checkpoint->id;
+        const struct mem_snapshot_hold *hold = snapshot_hold(node, id);
+        ORACLE(node, op, hold != NULL && !hold->lost,
+               "SYNC of snapshot %" PRIu64 ":%" PRIu64
+               " whose earlier SYNC already lost it",
+               id.hi, id.lo);
     } else if (op->type == VSR_OP_READ_READY) {
         check_read_fence(node, op);
     } else if (op->type == VSR_OP_REPLY) {
@@ -1396,6 +1419,7 @@ static int snapshot_execute(struct mem_node *node, struct mem_effect *effect)
                " that this incarnation does not hold",
                task->checkpoint->id.hi, task->checkpoint->id.lo);
         hold->held = false;
+        hold->lost = false;
         return VSR_IO_OK;
     }
     if (!snapshot_available(node, hold))
@@ -1434,13 +1458,17 @@ bool mem_node_execute(struct mem_node *node, size_t index, int status)
         effect->status = status;
         effect->result_graph = mem_graph_create();
         if (status != VSR_IO_OK) {
-            if (effect->op.type == VSR_OP_SNAPSHOT_DROP) {
-                /* The core keeps the snapshot, and may adopt it again. */
+            if (effect->op.type == VSR_OP_SNAPSHOT_DROP ||
+                effect->op.type == VSR_OP_SNAPSHOT_SYNC) {
                 const struct vsr_snapshot_task *task = effect->op.data;
                 struct mem_snapshot_hold *hold =
                     snapshot_hold(node, task->checkpoint->id);
-                if (hold != NULL)
+                /* After a failed DROP the core keeps the snapshot, and may
+                 * adopt it again. */
+                if (hold != NULL && effect->op.type == VSR_OP_SNAPSHOT_DROP)
                     hold->dropped = 0;
+                else if (hold != NULL)
+                    hold->lost = true;
             }
             effect->executed = true;
             return true;
@@ -1751,6 +1779,7 @@ void mem_node_crash(struct mem_node *node)
         } else {
             node->snapshots[index].held = false;
             node->snapshots[index].dropped = 0;
+            node->snapshots[index].lost = false;
         }
     }
 }
@@ -1760,8 +1789,10 @@ void mem_node_flush(struct mem_node *node)
     CHECK(node->core != NULL);
     CHECK(mem_store_sync(node->store, mem_store_readable(node->store)) ==
           VSR_IO_OK);
-    for (size_t i = 0; i < node->snapshot_count; i++)
-        node->snapshots[i].durable = true;
+    for (size_t i = 0; i < node->snapshot_count; i++) {
+        if (!node->snapshots[i].lost)
+            node->snapshots[i].durable = true;
+    }
 }
 
 void mem_node_lose_disk(struct mem_node *node)

@@ -457,8 +457,8 @@ ID. Message bodies are those of docs/vsr-api.md.
   `vsr_protocol_emit`, `vsr_protocol_log_*`, `vsr_protocol_load_log`,
   `vsr_protocol_hard`, `vsr_protocol_configuration`,
   `vsr_protocol_history_changed`, `vsr_protocol_nonce`,
-  `vsr_protocol_ready`, `vsr_protocol_available_bytes` and
-  `vsr_protocol_normal`. Replication persists a dirty hard state, applies
+  `vsr_protocol_ready`, `vsr_protocol_cut`, `vsr_protocol_available_bytes`
+  and `vsr_protocol_normal`. Replication persists a dirty hard state, applies
   committed entries (before it is ready only while `replay` is on, and
   only while application is allowed), and receives only the messages this
   module leaves unconsumed.

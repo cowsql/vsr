@@ -65,7 +65,9 @@ when re-proposed after view change. Newly allocated entries use the current
 epoch and view; request identity and contents never change during retransmission.
 COMMIT carries no entries and also acts as the idle heartbeat. A received commit
 beyond local history is a catch-up target; local commitment advances only once
-the prefix is present. A primary never resends entries below its retained log:
+the prefix is present. A backup may store and acknowledge only the first entries
+of a PREPARE, when its store has no room for more; the primary sends the rest
+again. A primary never resends entries below its retained log:
 a backup acknowledged below that log receives COMMIT and catches up through
 state transfer. PREPARE_OK certifies a contiguous prefix in the envelope's
 epoch and view, never mere receipt of a batch or transport completion.
@@ -188,7 +190,8 @@ In durable mode dependent actions wait for both. In replicated mode the core
 issues no SYNC, and dependent actions wait for STORE completion alone. In both
 modes a checkpoint's SNAPSHOT_SYNC precedes its publication, so whatever
 revision a crash brings back names a snapshot that is on media; no commit
-waits for it. Group commit and pipelining can satisfy many
+waits for it. A snapshot whose SNAPSHOT_SYNC ends `RETRY` is dropped unpublished,
+and another one is taken. Group commit and pipelining can satisfy many
 prerequisites with one synchronization. A completed result is stored before its
 successful reply; deterministic replay can reconstruct it from the durable
 checkpoint and committed log without requiring a separate result flush.

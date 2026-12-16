@@ -49,7 +49,9 @@ line and condition.
   hard state never going back in commitment, view or epoch, a checkpoint
   at or below the commitment, a client's result never changing. A full
   member publishes, restores or sends a CHECKPOINT only for a snapshot it
-  holds durably, under both policies, and recovers only such a one.
+  holds durably, under both policies, and recovers only such a one. A
+  snapshot whose SNAPSHOT_SYNC ended RETRY is never synced again and counts
+  as not durable until its DROP and another FETCH.
 - **H6 Prerequisites.** Each operation's dependencies are in the store at
   issue (the durable frontier under the durable policy, else the readable
   one): APPLY's entries committed and equal to the stored ones; a SEND's
@@ -203,6 +205,9 @@ effects and its accepted leases. The test selects every action
 explicitly: an event to a node (its input cloned and leased), an effect to
 execute and, separately, to complete, so a write can finish before its
 completion is reported; a message to deliver, drop or duplicate, by index.
+`mem_node_room` and `mem_node_client_room` report room to one node's core;
+the host itself never does, so a node has no limit until a test sets one, nor
+after a restart.
 `mem_node_notify` injects a completion without executing its effect. An
 effect executed with a status other than OK fails without being
 performed; a STORE completes only once readable, and a SYNC or CAPTURE

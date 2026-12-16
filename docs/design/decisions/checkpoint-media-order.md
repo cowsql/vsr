@@ -27,7 +27,9 @@ snapshot captured or fetched after the fence is named by no record on media,
 so its DROP is carried out at once. If its unlink fails, the core's retry
 finds no entry that says so: it completes `OK`, and a stray file stays.
 
-A non-`OK` SNAPSHOT_SYNC fences the replica in both modes.
+In both modes a SNAPSHOT_SYNC that ends `RETRY` costs the image alone
+(decisions/snapshot-sync-and-drop); any other non-`OK` one fences the
+replica.
 
 Why:
 
@@ -52,5 +54,6 @@ Rejected:
   would lose a snapshot slot for good, and its STOP would never end.
 - Failing that DROP: the core retries it for ever, and pauses its other
   checkpoint work each time.
-- Retrying a capture whose SNAPSHOT_SYNC failed, in replicated mode alone:
+- Taking a capture again after a `RETRY` of its SNAPSHOT_SYNC in replicated
+  mode alone:
   the two modes would need two failure rules.
