@@ -350,7 +350,8 @@ for the sequence:
 - `FAILED`: the store writes no more, so the media will always name the
   snapshot. The op completes `OK` without the caller. The job closes the
   kept slot, unlinks nothing, and the entry is freed. Both halves' files
-  stay for the next run.
+  stay for the next run. While a served stream reads the file, the op
+  completes at once and the job waits for the stream's end.
 
 No revision on media names a snapshot whose CAPTURE or transferring FETCH
 was taken once the store already wrote no more. Its entry is marked then,
@@ -645,6 +646,9 @@ status is decided as follows.
   - every failure of each half of a capture;
   - SYNC with and without a kept slot, and racing a RELEASE;
   - DROP of unknown ids, under a reader, and of the base;
+  - a DROP held until the media reach its revision, its file served
+    meanwhile; one given up when the store stops writing, a reader
+    included; and one of a snapshot taken after that;
   - multi-chunk fetches, and every failure status on both sides of a
     library stream;
   - base loads for RESTORE, PUBLISH and recovery, and their failures;
@@ -660,6 +664,9 @@ status is decided as follows.
     and INSTALL, and recovery of the anchor's file after a crash;
   - `test_sync_drop`: published files on the medium, and old files
     dropped;
+  - `test_replicated_drop`: in replicated mode, an old checkpoint's DROP
+    that ends within a flush interval with no further request, and a
+    replica stopped right after a PUBLISH that gets to STOPPED as soon;
   - `test_corrupt_source`: damaged sources fail the FETCH `FAILED` and
     never fence the learner;
   - `test_prepare_wake`: a SYNC failed in prepare reaches the core at
