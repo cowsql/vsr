@@ -85,7 +85,7 @@ enum vsr_io_store_damage {
 ```c
     uint32_t refused; /* enum vsr_io_store_refusal */
     uint32_t damaged; /* enum vsr_io_store_damage */
-    int32_t waiting;  /* errno the open waits for, or zero. */
+    int32_t waiting;  /* errno the open waits for, positive, or zero. */
     uint32_t aside_files; /* Files set aside that the directory holds. */
     uint64_t aside[VSR_IO_STORE_ASIDE]; /* Their first distinct suffixes,
                                            then zeros. */
@@ -96,6 +96,11 @@ durability, `block_bytes`, `segment_bytes`, `header_blocks`, slots. The change
 that first needs a field or an enum adds it. The fields come in the order
 above, whichever change lands first, and a reader prints a suffix as 16
 lowercase hexadecimal digits.
+
+`waiting` is positive (`ENOSPC`), while `error` beside it is negative. It also
+holds the read's error, or `EIO` for a short count, while an unreadable range
+is read again. It stays until the operation that failed succeeds: in a
+creation that starts over, the records before that one leave it as it is.
 
 `struct vsr_io_store` has `uint32_t open_changed`, set whenever one of these
 five fields changes. The replica's poll turns it into a STATUS op and clears
