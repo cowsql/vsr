@@ -728,11 +728,10 @@ static bool replica_step(struct vsr_io *io, struct vsr_io_replica *replica,
     }
 }
 
-/* STATUS once per poll in which STATE_CHANGED was reported, reaching
- * STOPPED included ("STATUS and stats"); the status is copied into the
- * ring entry
- * (decisions/replica-life-cycle), valid as long as any rail descriptor
- * (decisions/ready-made-loop). */
+/* STATUS once per poll in which STATE_CHANGED was reported, reaching STOPPED
+ * included, or what the store says of its open changed ("STATUS and stats");
+ * the status is copied into the ring entry (decisions/replica-life-cycle),
+ * valid as long as any rail descriptor (decisions/ready-made-loop). */
 static bool emit_status(struct vsr_io *io, struct vsr_io_replica *replica)
 {
     struct vsr_io_forwarded *entry;
@@ -780,6 +779,12 @@ static bool poll_replica(struct vsr_io *io, struct vsr_io_replica *replica,
     if (replica->completions_count > before &&
         replica->state != VSR_IO_REPLICA_STOPPED) {
         more = true;
+    }
+    if (replica->store.open_changed != 0) {
+        replica->store.open_changed = 0;
+        if (replica->state != VSR_IO_REPLICA_STOPPED) {
+            replica->status_pending = 1; /* The one of STOPPED is the last. */
+        }
     }
     if (emit_status(io, replica)) {
         more = true;

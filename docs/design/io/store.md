@@ -365,8 +365,10 @@ Poll runs the sync delay, the write-behind interval and the idle floor
 only while `READY`. In durable mode the sync delay is armed on the
 replica's SYNC deadline handle and the idle write on its FLUSH handle. In
 replicated mode the write-behind interval is armed on the FLUSH handle.
-`vsr_io_store_deadline` reports the earlier of the two; only the unit
-tests read it.
+Before `READY` the FLUSH handle carries the wait of an open instead
+([store-open.md](store-open.md) "Shortages and errors"); its delay counts
+from the first poll after the failure. `vsr_io_store_deadline` reports the
+earliest of these; only the unit tests read it.
 
 ### Indexes
 
@@ -586,7 +588,8 @@ A CLIENT record whose id is not the load's is `CORRUPT`.
   read that leaves a record incomplete, or a header, sequence or CRC that
   doesn't match, is `CORRUPT`. Neither fences the store.
 - **Base load**: `base_resume` with a non-OK status fails the held
-  transaction with that status and fences.
+  transaction with that status and fences. For a recovery's load `RETRY`
+  makes the store want the file again after the open's delay.
 
 ## Tests
 
@@ -606,7 +609,8 @@ A CLIENT record whose id is not the load's is `CORRUPT`.
     flush and once the store writes no more;
   - every change type, the index limits, hot loads (the copy, the cut, the
     wait for a slab or a lease) and cold ones, and `RETRY`;
-  - captures, base files, freeing, and recovery.
+  - captures, base files, freeing, recovery, and the failed operations of
+    an open (`test_open_*`).
 
   A seeded random walk (`test_walk`) of STOREs, SYNCs, RECLAIMs, LOADs,
   captures and crashes (torn writes, lost blocks, flipped bytes) checks

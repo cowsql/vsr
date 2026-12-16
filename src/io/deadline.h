@@ -25,7 +25,8 @@ enum vsr_io_deadline_kind {
     VSR_IO_DEADLINE_LINK,    /* Handshake, then idle timeout; index = link. */
     VSR_IO_DEADLINE_DIAL,    /* Redial backoff; index = node. */
     VSR_IO_DEADLINE_CORE,    /* vsr_update.deadline_ns; index = replica. */
-    VSR_IO_DEADLINE_FLUSH,   /* Write-behind flush; index = replica. */
+    VSR_IO_DEADLINE_FLUSH,   /* Write-behind flush, the idle superblock, or
+                                the wait of a store's open; index = replica. */
     VSR_IO_DEADLINE_SYNC,    /* sync_delay_ns hold; index = replica. */
     VSR_IO_DEADLINE_STREAM,  /* Stream inactivity; index = stream. */
     VSR_IO_DEADLINE_CAPTURE, /* Clients-file step retry; index = replica. */

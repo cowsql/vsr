@@ -181,18 +181,22 @@ by one rule in every start mode (decisions/an-open-waits-for-resources):
   again at its OPENAT of `log.tmp`, which empties the file: so no block is
   written twice (decisions/blocks-never-rewritten).
 - An operation is made again after 10 ms, and then after twice as long each
-  time, up to 1 s. A success starts the delays over.
+  time, up to 1 s. Its success starts the delays over. In a creation that
+  started again, the success of a record before the one that failed does not.
 - An unreadable range is damage wherever it lies in the log, free slots
   included: it can hide an acknowledged sequence, so the floor F is not
   known. A range that reads whole but fails its checks is another matter: it
   is read a second time and then judged by F
   ([store-format.md](store-format.md) "Recovery").
-- While an operation waits, `waiting` in the status holds its errno, `ENFILE`
-  when the engine has no free file slot. A
-  replica that waits for room therefore says so, and names the files set
+- From its failure until it succeeds, `waiting` in the status holds the
+  operation's errno as a positive number, `ENFILE` when the engine has no free
+  file slot, and `EIO` for a short count. A replica that waits for room therefore says so, and names the files set
   aside, whose removal may give the room.
+- A superblock write of a recovery is made again into the same copy, so the
+  other one stays whole.
 - A replica that is stopping doesn't wait: the next wait ends the open with
-  `CANCELLED`, so that held STOREs complete and the detach can go on.
+  `CANCELLED`, so that held STOREs complete (`FAILED`) and the detach can go
+  on.
 
 The store arms its waits on the replica's FLUSH deadline handle, which it
 uses for nothing else before it is READY.
@@ -259,7 +263,8 @@ over, so the status follows an operator who makes room.
   (decisions/recover-missing-log).
 - **The snapshot module** ([snapshot.md](snapshot.md)) reads the recovered
   checkpoint's clients file. It reports a shortage as `RETRY`, and the store
-  asks again after the delay; an unreadable range it tries itself. It serves
+  asks again after the delay; an unreadable range it tries itself, over the
+  store's wait (`vsr_io_store_wait`). It serves
   no stream before the store is READY, so no peer reads a file that is about
   to be set aside.
 - **The loop** ([engine.md](engine.md)) forwards the early INSTALL and takes
