@@ -3,13 +3,11 @@
 Kind: bug
 Affects: `src/protocol.c`, `src/checkpoint.c`, `src/transition.c`
 
-Replay: `./tests/fuzzy/cluster 23806 1 600 quiet 128`. The seed fails with
-and without the checks on late votes.
+Replay: `./tests/fuzzy/cluster 9410 1 600 quiet 132`. Seed 25699 fails alike.
 
 How it shows: a healthy primary latches `VSR_FAILURE_INVARIANT` in
 `store_poll`, when it copies the APPEND it has built. The same route can crash
-the replica instead: `./tests/fuzzy/cluster 301 1 600 quiet 160` ends in a
-segmentation fault, as `decide_route` compares a new request with the body
+the replica instead, when `decide_route` compares a new request with the body
 that is gone.
 
 Why it happens:

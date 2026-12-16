@@ -16,7 +16,8 @@ entry until the epoch is STEADY here, which needs the epoch installed, which
 waits for the transfer to end (`vsr_transition_busy`).
 
 A restart meets the same wait in `boot_restore_poll`: a replica whose store
-holds such a log in phase TRANSFERRING stays STARTING.
+holds such a log in phase TRANSFERRING stays STARTING (node 7 of seed 103 at
+profile 255).
 
 What would close it: inside a handoff, the last phase waits for the
 boundary only, as it already does for a witness and a removed full member
