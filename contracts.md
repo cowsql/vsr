@@ -31,7 +31,8 @@ struct vsr_io_dirent {
 `VSR_IO_REFUSED` is the last `enum vsr_io_status`, after `VSR_IO_CANCELLED`:
 "The store doesn't fit the options. RECOVERY load only."
 
-- `boot_complete` latches `VSR_FAILURE_IDENTITY` for it, in every start mode.
+- `completion_failure` (`src/core.c`) latches `VSR_FAILURE_IDENTITY` for it, in
+  every start mode.
 - On any other operation it counts as `VSR_IO_FAILED`. Nothing in the library
   completes one with it.
 - The wire doesn't carry it: the END frame and `vsr_io_streams_close` still
