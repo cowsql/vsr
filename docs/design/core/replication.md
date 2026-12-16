@@ -2,7 +2,7 @@
 
 Covers: `src/protocol.c`, `src/protocol.h`
 Contract: `include/vsr.h`; docs/design/model.md "Replication and recovery", "Storage and application state", "Client and read semantics", "Memory, scheduling, and failure"; docs/protocol.md "Authority and quorums", "Preparation and view change", "Restart and persistence"; docs/vsr-api.md "Driving the core", "Requests, replies, and reads", "Indexed storage"
-Tests: `tests/unit/inline_members.c`, `tests/integration/replication.c`, `tests/integration/normal_contract.c`, `tests/integration/clients.c`, `tests/integration/failures.c`, `tests/integration/lifecycle.c`, `tests/regression/lagging_reload.c`, `tests/regression/pressure_reload.c`, `tests/regression/trim_resend.c`, `tests/regression/reply_restore.c`, `tests/regression/view_change_minimum.c`, `tests/fuzzy/cluster.c`
+Tests: `tests/unit/inline_members.c`, `tests/integration/replication.c`, `tests/integration/normal_contract.c`, `tests/integration/clients.c`, `tests/integration/failures.c`, `tests/integration/lifecycle.c`, `tests/regression/lagging_reload.c`, `tests/regression/load_across_epochs.c`, `tests/regression/pressure_reload.c`, `tests/regression/trim_resend.c`, `tests/regression/reply_restore.c`, `tests/regression/view_change_minimum.c`, `tests/fuzzy/cluster.c`
 
 ## Purpose
 
@@ -275,8 +275,10 @@ SEND also rewinds `sent` and marks the heartbeat due.
 previous one when it names one, into the module's own arrays, finds the
 replica's index, updates the status (configuration, epoch, transition op,
 primary) and resets every peer: its id, a heartbeat due, no `retry_at`, and
-all progress and `sending` cleared, with the cursor at the first. A new
-epoch clears `proposed_boundary` and changes the history generation. `vsr_protocol_normal` enters NORMAL: it
+all progress and `sending` cleared, with the cursor at the first and no
+longer due back at the peer of an outstanding log load. A new epoch clears
+`proposed_boundary` and changes the history generation.
+`vsr_protocol_normal` enters NORMAL: it
 marks boot READY, sets `last_normal_view` to the view, finds the primary,
 resets the peers' progress and re-arms the timers, sets the replica's own
 `prepared` to `stable_end - 1` when it is a member, and calls
@@ -409,6 +411,8 @@ stored but not yet safe can fence the replica
 - `tests/integration/lifecycle.c`: every operation reached through protocol
   work, under STOP and failure; crashes between STORE and SYNC.
 - `tests/regression/lagging_reload.c`: a log load serves its peer first.
+- `tests/regression/load_across_epochs.c`: a log load that outlives its
+  configuration leaves the new group's cursor alone.
 - `tests/regression/pressure_reload.c`: pressure relief waits for an idle
   poll.
 - `tests/regression/trim_resend.c`: loads stay above `readable_begin`, and a
