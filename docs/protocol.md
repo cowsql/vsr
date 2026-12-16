@@ -225,7 +225,23 @@ match. The later run's next call starts a round that it can complete.
 
 **READ_ACK** echoes a nonce drawn after the read was admitted. If a higher view
 had committed an entry by then, it had been established, at most `f` members were
-below it, and fewer than `q` could confirm the lower view.
+below it, and fewer than `q` could confirm the lower view. A read of an epoch
+can't miss a write of the next one either. The boundary was committed in some
+view of the old epoch, and at most `f` members were left below that view. The
+primary of that view was the first to know, and left the epoch with it. The
+primary of a higher view inherited the boundary as its last entry, and a read
+needs a committed entry of the current view, which can't precede it.
+
+**EPOCH_STARTED** counts after its sender lost its state. Donors retire on `q`
+promises, `f + 1` of them from full members, and at most `f` members are without
+their state at a time. One that lost its state stays among those `f` until it has
+recovered in the new epoch ("Epoch handoff and witnesses"), where every history
+passes the boundary. So some full member always holds what was promised.
+
+**CHECKPOINT** counts in the same way. A full member that has recovered holds the
+complete history again, in its checkpoint or its log, through every position it
+advertised, because that position was committed. Of `f + 1` full members that
+advertised a position, at least one holds it at any time.
 
 **RECOVERY_RESPONSE** echoes a nonce of the recovering run. **START_VIEW**,
 **PREPARE** and **COMMIT** state facts about an established view that stay true
@@ -262,6 +278,19 @@ recovery quorum of `n` responses from `n - 1` peers can never form, and every
 quorum of that epoch is its whole membership: any NORMAL member took part in
 every decision the recovering replica could have voted in, so one such
 member's history is authoritative and the single-donor transfer applies.
+
+A quorum recovery doesn't complete in an epoch while the recovered history ends
+in an uncommitted RECONFIGURE. That boundary may have been committed before the
+crash, and the member may have voted in the next epoch: whoever could say so has
+left for that epoch and no longer answers in this one. Entering it again with the
+history through the boundary would forget what the member acknowledged there. So
+it stays RECOVERING and asks again. The `q` members that answered it can settle
+the boundary without its vote. If they commit it, the member learns the next
+epoch and recovers there; if log selection discards it, the next answers no
+longer hold it and the recovery completes. A recovered history without a
+RECONFIGURE proves that the member never left the epoch, because a boundary
+committed before the crash is in every history recovered after it.
+
 An epoch installation may fetch from any full member of either group that
 offers the history through the boundary, a removed donor still TRANSITIONING
 included; warm-up rotates through the full members of the membership it knows.

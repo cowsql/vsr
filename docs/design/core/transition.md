@@ -74,7 +74,8 @@ transfer and the fetch server are in [transfer.md](transfer.md).
 9. Recovery selects only when `q` other members of the current membership
    have answered in one view, the primary of that view among them, and the
    best offer is that primary's. The replica stays owed a quorum recovery
-   (`quorum_recovery`) until such a recovery completes.
+   (`quorum_recovery`) until such a recovery completes. None completes in an
+   epoch whose recovered log ends in an uncommitted RECONFIGURE.
 10. A replica becomes NORMAL after a transfer only once the selected log is
     stable to its end, the committed floor is stable, a full member has
     applied and stored client results through `applied_needed`, and a
@@ -279,6 +280,15 @@ the highest seen, and marks the hard state dirty. It has no election timer.
 On completion the replica clears `quorum_recovery`. If the epoch is
 TRANSFERRING it hands the installation to the epoch module, as an epoch
 transfer does; otherwise it becomes NORMAL and acknowledges.
+
+A recovery whose replay ends with an uncommitted RECONFIGURE of the current
+epoch at the log's end (`proposed_boundary`) does not complete: the replica may
+have voted in the epoch that entry starts (docs/protocol.md "Epoch handoff and
+witnesses"). It stays RECOVERING, still owed the recovery, and starts another
+round when the retry timer next expires, whether or not it is a member of the
+next group. It leaves either through the epoch module, once it learns that the
+boundary committed, or by completing a round whose history no longer holds the
+entry.
 
 ### Boot restore
 
