@@ -214,10 +214,15 @@ how to work it out.
 
 With room 0, or fewer entries than it has at hand:
 
-- a primary proposes nothing, NOOPs included; the requests wait in their routes;
+- a primary proposes nothing, NOOPs included; the requests wait in their routes.
+  Once all `pending_requests` routes wait, it refuses further requests and client
+  queries with AGAIN;
 - a backup takes the part of a PREPARE that fits, drops the rest, and keeps its
-  commitment below its log's end; the primary sends the rest again after
-  `retry_ns`;
+  commitment at or below its log's end; the primary sends the rest again after
+  `retry_ns`. Until `view_timeout_ns` after the last PREPARE it cut, messages
+  past its log's end are no gap. After that they start a catch-up: the way out
+  when the primary has trimmed those entries, or when its steady traffic keeps
+  putting the resend off;
 - a transfer appends only what fits (section 5).
 
 Records that bring no entry (hard states, results, PUBLISH, TRIM, RESTORE) are

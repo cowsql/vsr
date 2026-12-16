@@ -24,8 +24,15 @@ They are added at the end of `enum vsr_event_type`, so no value changes.
   it has accepted and not yet emitted. So a number never depends on a sequence or
   a log position, and a TRUNCATE needs no special case.
 - Between two events the core counts down itself: an emitted APPEND of n entries
-  takes n, an emitted entry of a new client takes one client.
+  takes n, and an emitted entry that this replica proposed as primary for a new
+  client takes one client. A backup or a transfer can't tell which clients are
+  new, so the host reports VSR_EVENT_CLIENT_ROOM again after every STORE that adds
+  a client or replaces the client table.
 - A later event replaces an earlier one. 0 is a valid number.
+- Entries the core accepted on an earlier number are still stored when a smaller
+  one comes: holding them would stall a view change. They keep their place,
+  because a number falls by more than the entries emitted only through records
+  that the reserve pays for (`store-retry.md` 4.1).
 - A host that never sends one sets no limit, for that number alone.
 - They are accepted in every state, also while stopping, where they do nothing.
 
@@ -48,6 +55,10 @@ bool vsr_protocol_short(const struct vsr *v);
 `VSR_REPLY_LIMIT` is emitted by the core, final for that incarnation as
 `vsr-client.h` says. `VSR_ELIMIT` from `vsr_step` keeps its meaning for an
 oversized request.
+
+A deposed primary can give LIMIT to a request that a later primary executed
+(`docs/design/open/limit-from-deposed-primary.md`). The refusal at submit had the
+same weakness. This goal doesn't fix it.
 
 ## Snapshot sync
 
