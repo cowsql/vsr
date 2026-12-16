@@ -215,13 +215,13 @@ static void *clone_message_body(struct mem_graph *graph,
             clone_entries(graph, prepare->batch.entries, prepare->batch.count);
         return prepare;
     }
-    case VSR_MSG_DO_VIEW_CHANGE:
     case VSR_MSG_START_VIEW: {
         struct vsr_log_state *state =
             copy(graph, message->body, sizeof(*state));
         clone_log_state(graph, state);
         return state;
     }
+    case VSR_MSG_DO_VIEW_CHANGE:
     case VSR_MSG_RECOVERY:
     case VSR_MSG_RECOVERY_RESPONSE: {
         struct vsr_recovery *recovery =
@@ -250,12 +250,12 @@ static void *clone_message_body(struct mem_graph *graph,
         return mem_clone(graph, MEM_EPOCH, message->body);
     case VSR_MSG_CHECKPOINT:
         return mem_clone(graph, MEM_CHECKPOINT, message->body);
+    case VSR_MSG_START_VIEW_CHANGE:
     case VSR_MSG_READ_PROBE:
     case VSR_MSG_READ_ACK:
         return copy(graph, message->body, sizeof(struct vsr_nonce));
     case VSR_MSG_PREPARE_OK:
     case VSR_MSG_COMMIT:
-    case VSR_MSG_START_VIEW_CHANGE:
     case VSR_MSG_EPOCH_STARTED:
         CHECK(message->body == NULL);
         return NULL;
@@ -978,6 +978,17 @@ void mem_store_crash(struct mem_store *store)
         store->pending[i] = (struct mem_pending){0};
     }
     store->readable = store->durable;
+}
+
+void mem_store_lose(struct mem_store *store)
+{
+    store->durable = 0;
+    mem_store_crash(store);
+    for (size_t i = 0; i < store->checkpoint_count; i++)
+        mem_graph_destroy(store->checkpoints[i].graph);
+    free(store->checkpoints);
+    store->checkpoints = NULL;
+    store->checkpoint_count = 0;
 }
 
 void mem_store_reclaim(struct mem_store *store, uint64_t oldest)

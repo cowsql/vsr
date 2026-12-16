@@ -397,7 +397,6 @@ static struct vsr_message *build_message(struct builder *b, uint32_t type)
         message->body = prepare;
         break;
     }
-    case VSR_MSG_DO_VIEW_CHANGE:
     case VSR_MSG_START_VIEW: {
         struct vsr_log_state *state = NEW(struct vsr_log_state);
 
@@ -405,13 +404,15 @@ static struct vsr_message *build_message(struct builder *b, uint32_t type)
         message->body = state;
         break;
     }
+    case VSR_MSG_DO_VIEW_CHANGE:
     case VSR_MSG_RECOVERY:
     case VSR_MSG_RECOVERY_RESPONSE: {
         struct vsr_recovery *recovery = NEW(struct vsr_recovery);
 
         build_nonce(b, &recovery->nonce);
         recovery->state = NULL;
-        if (b->mode == 1 || (b->mode == 2 && below(2) == 0)) {
+        if (type == VSR_MSG_DO_VIEW_CHANGE || b->mode == 1 ||
+            (b->mode == 2 && below(2) == 0)) {
             struct vsr_log_state *state = NEW(struct vsr_log_state);
 
             build_log_state(b, state);
@@ -455,6 +456,7 @@ static struct vsr_message *build_message(struct builder *b, uint32_t type)
     case VSR_MSG_CHECKPOINT:
         message->body = build_checkpoint(b);
         break;
+    case VSR_MSG_START_VIEW_CHANGE:
     case VSR_MSG_READ_PROBE:
     case VSR_MSG_READ_ACK: {
         struct vsr_nonce *nonce = NEW(struct vsr_nonce);
@@ -651,9 +653,9 @@ static bool same_message(const struct vsr_message *a,
         return x->committed == y->committed &&
                same_entries(&x->batch, &y->batch);
     }
-    case VSR_MSG_DO_VIEW_CHANGE:
     case VSR_MSG_START_VIEW:
         return same_log_state(a->body, b->body);
+    case VSR_MSG_DO_VIEW_CHANGE:
     case VSR_MSG_RECOVERY:
     case VSR_MSG_RECOVERY_RESPONSE: {
         const struct vsr_recovery *x = a->body;
@@ -691,6 +693,7 @@ static bool same_message(const struct vsr_message *a,
         return same_epoch(a->body, b->body);
     case VSR_MSG_CHECKPOINT:
         return same_checkpoint(a->body, b->body);
+    case VSR_MSG_START_VIEW_CHANGE:
     case VSR_MSG_READ_PROBE:
     case VSR_MSG_READ_ACK:
         return same_nonce(a->body, b->body);
@@ -869,10 +872,10 @@ static void collect_ranges(struct ranges *ranges,
         collect_entries(ranges, &prepare->batch, body);
         break;
     }
-    case VSR_MSG_DO_VIEW_CHANGE:
     case VSR_MSG_START_VIEW:
         collect_log_state(ranges, message->body, body);
         break;
+    case VSR_MSG_DO_VIEW_CHANGE:
     case VSR_MSG_RECOVERY:
     case VSR_MSG_RECOVERY_RESPONSE: {
         const struct vsr_recovery *recovery = message->body;
@@ -1218,7 +1221,8 @@ static void test_frames(void)
     vsr_io_codec_put_frame(bytes, VSR_IO_FRAME_HELLO, 32, 0x12345678u);
     vsr_io_cursor_init_one(&cursor, bytes, 24);
     CHECK(vsr_io_codec_get_frame(&cursor, 32, &frame) == VSR_OK);
-    CHECK(frame.magic == VSR_IO_FRAME_MAGIC && frame.version == 1 &&
+    CHECK(frame.magic == VSR_IO_FRAME_MAGIC &&
+          frame.version == VSR_IO_WIRE_VERSION &&
           frame.kind == VSR_IO_FRAME_HELLO && frame.length == 32 &&
           frame.body_crc == 0x12345678u && frame.reserved == 0);
     CHECK(vsr_io_cursor_remaining(&cursor) == 0);
@@ -1243,13 +1247,15 @@ static void test_frames(void)
         memcpy(copy, bytes, 24);
         switch (variant) {
         case 0:
-            vsr_io_put_u32(copy + 4, 1u); /* version 1, kind 0 */
+            vsr_io_put_u32(copy + 4, VSR_IO_WIRE_VERSION); /* kind 0 */
             break;
         case 1:
-            vsr_io_put_u32(copy + 4, 1u | 6u << 16); /* kind 6 */
+            vsr_io_put_u32(copy + 4,
+                           VSR_IO_WIRE_VERSION | 6u << 16); /* kind 6 */
             break;
         case 2:
-            vsr_io_put_u32(copy + 4, 2u | 1u << 16); /* version 2 */
+            /* The wire before START_VIEW_CHANGE had a body. */
+            vsr_io_put_u32(copy + 4, 1u | 1u << 16);
             break;
         case 3:
             vsr_io_put_u32(copy + 8, 36); /* not a multiple of 8 */
@@ -2616,6 +2622,12 @@ static void test_malformed(void)
     message.body = NULL;
     CHECK(vsr_io_codec_message_digest(&message, limits, &length, &crc) ==
           VSR_OK);
+    for (uint32_t type = VSR_MSG_START_VIEW_CHANGE;
+         type <= VSR_MSG_DO_VIEW_CHANGE; ++type) {
+        message.type = type;
+        CHECK(vsr_io_codec_message_digest(&message, limits, &length, &crc) ==
+              VSR_EINVAL);
+    }
     message.type = VSR_MSG_START_EPOCH;
     CHECK(vsr_io_codec_message_digest(&message, limits, &length, &crc) ==
           VSR_EINVAL);

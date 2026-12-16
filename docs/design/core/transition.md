@@ -2,7 +2,7 @@
 
 Covers: `src/transition.c`, `src/transition.h`
 Contract: `include/vsr.h`; docs/protocol.md "Authority and quorums", "Preparation and view change", "Restart and persistence", "Epoch handoff and witnesses", "Checkpoints and immutable offers"; docs/vsr-api.md "Log and checkpoint transfer"
-Tests: `tests/unit/inline_members.c`, `tests/integration/view_change_edges.c`, `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/lifecycle.c`, `tests/integration/transfer_audit.c`, `tests/integration/epochs.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/view_change_minimum.c`, `tests/fuzzy/cluster.c`
+Tests: `tests/unit/inline_members.c`, `tests/integration/view_change_edges.c`, `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/lifecycle.c`, `tests/integration/transfer_audit.c`, `tests/integration/epochs.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/view_change_minimum.c`, `tests/regression/late_vote.c`, `tests/fuzzy/cluster.c`
 
 ## Purpose
 
@@ -133,8 +133,8 @@ per-member array and every descriptor it keeps is inline, sized by
   `uninitialized_hint`, `warmed` and `redirect_pending`.
 
 `reset_round` ends a round. It cancels an adopted snapshot, clears the best
-offer and the target, drops the local offer reference and all peer flags
-(pending recovery replies among them), drops pending START_VIEW and
+offer and the target, drops the local offer reference, the voting round and
+all peer flags (pending recovery replies among them), drops pending START_VIEW and
 PREPARE_OK sends, the sent DO_VIEW_CHANGE, the outstanding discovery and
 the warm-up timer, and raises the committed floor to `desired_commit` and
 `status.committed`. It leaves the round kind and its timers to its caller.
@@ -207,12 +207,14 @@ is safe:
 
 1. **Start view change.** It counts its own START_VIEW_CHANGE and sends one
    to each other member, one per poll, with the nonce it drew on entering
-   the view. The retry timer resends them and the DO_VIEW_CHANGE.
+   the view or, at the primary, for the last voting round. The retry timer
+   resends them and the DO_VIEW_CHANGE.
 2. **Voting round.** The primary of the view starts one when it holds
    START_VIEW_CHANGE from `q = count - faults` members, itself among them, and
    again whenever it then records one from a further member or from another
    run. It forgets the votes counted and the best offer, draws a new nonce,
-   and sends START_VIEW_CHANGE again with it.
+   and sends START_VIEW_CHANGE again with it. This comes before step 1's
+   sends, so no call leaves with a nonce already replaced.
 3. **Do view change.** With `q` START_VIEW_CHANGE senders, itself among them,
    a replica takes a local offer (`offer_current`; it waits if none can be
    made). A backup that also holds the primary's sends it to the view's
@@ -472,7 +474,9 @@ ID. Message bodies are those of docs/vsr-api.md.
   unavailable and expired offers, lowest-source ties, view exhaustion,
   a tiny log cache, a replaced uncommitted suffix, a selected local log,
   ignored messages, duplicate START_VIEW, restart while recovering, learner
-  donor rotation.
+  donor rotation; which votes count and when a voting round starts again
+  (`votes_in_rounds`, invariant 14), and that a DO_VIEW_CHANGE never moves
+  the replica (`vote_moves_nobody`).
 - `tests/integration/transitions.c`: a catch-up keeps the vote
   (`intact_gap_keeps_vote`), an interrupted transfer keeps its suffix,
   the recovered reconfiguration fence, batched transfer.
@@ -491,7 +495,9 @@ ID. Message bodies are those of docs/vsr-api.md.
   anchors), `recovery_into_handoff`, `epoch_announcement_recovery` and
   `review_epoch_recovery_vote` (invariant 9 across epochs),
   `learner_follows` and `learner_restart` (warming),
-  `boundary_from_view_change` (invariant 12),
+  `boundary_from_view_change` (invariant 12), `late_vote` (invariant 14:
+  votes of runs that lost their state, with three and five members, and
+  elections after every member has restarted),
   `view_change_minimum` (transfer under the minimum budget).
 - `tests/fuzzy/cluster.c` runs whole clusters under seeded random
   schedules and faults; most regressions above came from its seeds.

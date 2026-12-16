@@ -80,7 +80,7 @@ struct vsr_shape_operation {
             union {
                 struct vsr_prepare prepare; /* .batch -> batch records */
                 struct {
-                    struct vsr_log_state state; /* DO_VIEW_CHANGE, START_VIEW */
+                    struct vsr_log_state state; /* START_VIEW */
                     struct vsr_shape_log log;
                 } log;
                 struct {

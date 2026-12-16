@@ -896,12 +896,11 @@ static int walk_message(struct walker *walker,
     }
     case VSR_MSG_PREPARE_OK:
     case VSR_MSG_COMMIT:
-    case VSR_MSG_START_VIEW_CHANGE:
     case VSR_MSG_EPOCH_STARTED:
         return message->body == NULL ? VSR_OK : VSR_EINVAL;
-    case VSR_MSG_DO_VIEW_CHANGE:
     case VSR_MSG_START_VIEW:
         return walk_log_state(walker, message->body);
+    case VSR_MSG_DO_VIEW_CHANGE:
     case VSR_MSG_RECOVERY:
     case VSR_MSG_RECOVERY_RESPONSE: {
         const struct vsr_recovery *recovery = message->body;
@@ -956,6 +955,7 @@ static int walk_message(struct walker *walker,
         return walk_epoch(walker, message->body);
     case VSR_MSG_CHECKPOINT:
         return walk_checkpoint(walker, message->body);
+    case VSR_MSG_START_VIEW_CHANGE:
     case VSR_MSG_READ_PROBE:
     case VSR_MSG_READ_ACK: {
         const struct vsr_nonce *nonce = message->body;
@@ -1679,10 +1679,8 @@ int vsr_io_codec_decode_message(struct vsr_io_cursor *cursor,
     }
     case VSR_MSG_PREPARE_OK:
     case VSR_MSG_COMMIT:
-    case VSR_MSG_START_VIEW_CHANGE:
     case VSR_MSG_EPOCH_STARTED:
         break;
-    case VSR_MSG_DO_VIEW_CHANGE:
     case VSR_MSG_START_VIEW: {
         struct vsr_log_state *state = NEW(&decoder, struct vsr_log_state);
 
@@ -1693,6 +1691,7 @@ int vsr_io_codec_decode_message(struct vsr_io_cursor *cursor,
         message->body = state;
         break;
     }
+    case VSR_MSG_DO_VIEW_CHANGE:
     case VSR_MSG_RECOVERY:
     case VSR_MSG_RECOVERY_RESPONSE: {
         struct vsr_recovery *recovery = NEW(&decoder, struct vsr_recovery);
@@ -1769,6 +1768,7 @@ int vsr_io_codec_decode_message(struct vsr_io_cursor *cursor,
         message->body = checkpoint;
         break;
     }
+    case VSR_MSG_START_VIEW_CHANGE:
     case VSR_MSG_READ_PROBE:
     case VSR_MSG_READ_ACK: {
         struct vsr_nonce *nonce = NEW(&decoder, struct vsr_nonce);

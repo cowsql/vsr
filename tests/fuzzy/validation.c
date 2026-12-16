@@ -142,10 +142,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     case VSR_MSG_PREPARE:
         message.body = &prepare;
         break;
-    case VSR_MSG_DO_VIEW_CHANGE:
     case VSR_MSG_START_VIEW:
         message.body = &state;
         break;
+    case VSR_MSG_DO_VIEW_CHANGE:
     case VSR_MSG_RECOVERY:
     case VSR_MSG_RECOVERY_RESPONSE:
         message.body = &recovery;
@@ -166,6 +166,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     case VSR_MSG_CHECKPOINT:
         message.body = &checkpoint;
         break;
+    case VSR_MSG_START_VIEW_CHANGE:
     case VSR_MSG_READ_PROBE:
     case VSR_MSG_READ_ACK:
         message.body = &nonce;
