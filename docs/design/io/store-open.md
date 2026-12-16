@@ -40,7 +40,8 @@ An open ends in one of four ways:
    middle leaves files that the next start sets aside in its turn.
 5. **`NOT_FOUND` under RECOVER means a lost disk** to the core: neither a log
    with a record nor a clients file of an earlier one is left under a name
-   the library reads.
+   the library reads. The one exception is a stray beside an empty log that
+   could not be unlinked: no log names it, so nothing reads it.
 6. **A shortage never ends an open.** It ends by success, by an error of
    another kind, or because the replica is stopping.
 
