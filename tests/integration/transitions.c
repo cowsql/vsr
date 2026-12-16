@@ -235,8 +235,9 @@ static void recovered_reconfiguration_fence(void)
     CHECK(mem_node_restart(group.nodes[0], (struct vsr_id){99, 1}) == VSR_OK);
     /* Messages racing LOAD_RECOVERY cannot cause a STORE against unknown
      * identity/frontiers or advance a view before durable recovery finishes. */
+    const struct vsr_nonce nonce = {{2, 1}, 1};
     const struct vsr_message early = {
-        {1, 1}, 0, 9, 2, VSR_MSG_START_VIEW_CHANGE, 0, 0, NULL};
+        {1, 1}, 0, 9, 2, VSR_MSG_START_VIEW_CHANGE, 0, 0, &nonce};
     const struct vsr_event message = {VSR_EVENT_MESSAGE, 0, 0, &early, 1};
     CHECK(mem_node_event(group.nodes[0], &message).consumed == 1);
     drive(&group, NO_ACKS);

@@ -367,6 +367,7 @@ static void test_message_types(void)
     struct fixture f;
     struct vsr_message message;
     struct vsr_recovery recovery;
+    struct vsr_recovery vote;
     struct vsr_fetch fetch;
     struct vsr_state_chunk chunk;
     struct vsr_membership next;
@@ -374,6 +375,7 @@ static void test_message_types(void)
 
     setup(&f);
     recovery = (struct vsr_recovery){f.nonce, NULL};
+    vote = (struct vsr_recovery){f.nonce, &f.state};
     fetch =
         (struct vsr_fetch){.nonce = f.nonce, .max_bytes = 32, .max_entries = 4};
     chunk = (struct vsr_state_chunk){f.nonce, f.state, 1, 3};
@@ -391,6 +393,9 @@ static void test_message_types(void)
             message.number = 2;
             break;
         case VSR_MSG_DO_VIEW_CHANGE:
+            message.body = &vote;
+            message.number = 2;
+            break;
         case VSR_MSG_START_VIEW:
             message.body = &f.state;
             message.number = 2;
@@ -432,6 +437,7 @@ static void test_message_types(void)
         case VSR_MSG_CHECKPOINT:
             message.body = &f.checkpoint;
             break;
+        case VSR_MSG_START_VIEW_CHANGE:
         case VSR_MSG_READ_PROBE:
         case VSR_MSG_READ_ACK:
             message.body = &f.nonce;
@@ -451,6 +457,58 @@ static void test_message_types(void)
     }
     message.type = UINT32_MAX;
     message.view = 0;
+    CHECK(message_result(&f, &message) == VSR_EINVAL);
+}
+
+/* A START_VIEW_CHANGE always names a nonce, and a DO_VIEW_CHANGE always offers
+ * the log its number ends. */
+static void test_view_change_forms(void)
+{
+    struct fixture f;
+    struct vsr_message message;
+    struct vsr_nonce call;
+    struct vsr_recovery vote;
+
+    setup(&f);
+    call = f.nonce;
+    message = (struct vsr_message){.cluster = f.options.cluster,
+                                   .from = 2,
+                                   .view = 1,
+                                   .type = VSR_MSG_START_VIEW_CHANGE,
+                                   .body = &call};
+    CHECK(message_result(&f, &message) == VSR_OK);
+    message.number = 1;
+    CHECK(message_result(&f, &message) == VSR_EINVAL);
+    message.number = 0;
+    message.body = NULL;
+    CHECK(message_result(&f, &message) == VSR_EINVAL);
+    message.body = &call;
+    call.incarnation = (struct vsr_id){0};
+    CHECK(message_result(&f, &message) == VSR_EINVAL);
+    call = (struct vsr_nonce){f.nonce.incarnation, 0};
+    CHECK(message_result(&f, &message) == VSR_EINVAL);
+
+    vote = (struct vsr_recovery){f.nonce, &f.state};
+    message.type = VSR_MSG_DO_VIEW_CHANGE;
+    message.number = 2;
+    message.body = &vote;
+    CHECK(message_result(&f, &message) == VSR_OK);
+    message.number = 1;
+    CHECK(message_result(&f, &message) == VSR_EINVAL);
+    message.number = 0;
+    CHECK(message_result(&f, &message) == VSR_EINVAL);
+    /* Without a state, not even in the form a RECOVERY_RESPONSE may have. */
+    vote.state = NULL;
+    CHECK(message_result(&f, &message) == VSR_EINVAL);
+    message.type = VSR_MSG_RECOVERY_RESPONSE;
+    CHECK(message_result(&f, &message) == VSR_OK);
+    message.type = VSR_MSG_DO_VIEW_CHANGE;
+    message.number = 2;
+    CHECK(message_result(&f, &message) == VSR_EINVAL);
+    vote.state = &f.state;
+    vote.nonce.counter = 0;
+    CHECK(message_result(&f, &message) == VSR_EINVAL);
+    message.body = NULL;
     CHECK(message_result(&f, &message) == VSR_EINVAL);
 }
 
@@ -816,6 +874,7 @@ int main(void)
     test_caps();
     test_blobs_requests_and_overlap();
     test_message_types();
+    test_view_change_forms();
     test_log_and_message_bounds();
     test_event_envelopes();
     test_load_completions();

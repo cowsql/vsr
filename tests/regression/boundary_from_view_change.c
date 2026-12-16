@@ -224,24 +224,37 @@ static const struct vsr_member members[NODES] = {{1, VSR_MEMBER_FULL, 0},
                                                  {2, VSR_MEMBER_FULL, 0},
                                                  {3, VSR_MEMBER_WITNESS, 0}};
 
-/* Steps one replica alone, completing its effects, until it is idle or
- * reaches the epoch. */
+static bool queued(const struct mem_cluster *cluster, uint64_t from,
+                   uint64_t to, uint32_t type)
+{
+    for (size_t i = 0; i < mem_cluster_messages(cluster); i++) {
+        uint64_t target;
+        const struct vsr_message *message =
+            mem_cluster_message(cluster, i, &target);
+        if (message->from == from && target == to && message->type == type)
+            return true;
+    }
+    return false;
+}
+
+/* Steps one replica alone once and completes one effect; false once it is
+ * idle. */
+static bool step_node(struct mem_node *node)
+{
+    const struct mem_step step = mem_node_event(node, NULL);
+    CHECK(step.result == VSR_OK || step.result == VSR_AGAIN);
+    for (size_t j = 0; j < mem_node_effects(node); j++)
+        if (mem_node_complete(node, j, VSR_IO_OK))
+            return true;
+    return (step.flags & VSR_UPDATE_MORE) != 0;
+}
+
+/* Steps it until it is idle or reaches the epoch. */
 static void advance(struct mem_node *node, uint64_t epoch)
 {
-    for (unsigned round = 0; round < 1000; round++) {
-        const struct mem_step step = mem_node_event(node, NULL);
-        CHECK(step.result == VSR_OK || step.result == VSR_AGAIN);
-        bool completed = false;
-        for (size_t j = 0; j < mem_node_effects(node); j++)
-            if (mem_node_complete(node, j, VSR_IO_OK)) {
-                completed = true;
-                break;
-            }
-        if (status(node).epoch == epoch)
+    for (unsigned round = 0; round < 1000; round++)
+        if (!step_node(node) || status(node).epoch == epoch)
             return;
-        if (!completed && (step.flags & VSR_UPDATE_MORE) == 0)
-            return;
-    }
     CHECK(false);
 }
 
@@ -410,10 +423,24 @@ static void new_primary_selects_committed_boundary(void)
     complete_store(nodes[WITNESS]);
     schedule.held = 0;
 
-    /* One work unit per step: the view-change round offers the committed
-     * boundary to the new primary before the boundary notification runs,
-     * then the witness enters the epoch from VIEW_CHANGE and installs
-     * immediately. */
+    /* One work unit per step: the witness calls for view 1 before anything
+     * else. Its call starts the voting round of the new primary, whose next
+     * call reaches the witness at once. */
+    for (unsigned step = 0; !queued(cluster, WITNESS + 1, BACKUP + 1,
+                                    VSR_MSG_START_VIEW_CHANGE);
+         step++) {
+        CHECK(step < 100);
+        step_node(nodes[WITNESS]);
+    }
+    deliver(cluster, WITNESS + 1, BACKUP + 1, VSR_MSG_START_VIEW_CHANGE, 0);
+    advance(nodes[BACKUP], 1);
+    CHECK(status(nodes[BACKUP]).state == VSR_STATE_VIEW_CHANGE);
+    CHECK(status(nodes[WITNESS]).epoch == 0);
+    deliver(cluster, BACKUP + 1, WITNESS + 1, VSR_MSG_START_VIEW_CHANGE, 0);
+
+    /* The view-change round offers the committed boundary to the new primary
+     * before the boundary notification runs, then the witness enters the
+     * epoch from VIEW_CHANGE and installs immediately. */
     advance(nodes[WITNESS], 1);
     CHECK(status(nodes[WITNESS]).epoch == 1);
     CHECK(status(nodes[WITNESS]).committed == 1);
@@ -428,19 +455,17 @@ static void new_primary_selects_committed_boundary(void)
             mem_cluster_message(cluster, i, &to);
         if (message->from == WITNESS + 1 && to == BACKUP + 1 &&
             message->type == VSR_MSG_DO_VIEW_CHANGE && message->epoch == 0) {
-            const struct vsr_log_state *state = message->body;
+            const struct vsr_log_state *state =
+                ((const struct vsr_recovery *)message->body)->state;
             CHECK(state->committed == 1 && state->log_end == 2);
             offered = true;
         }
     }
     CHECK(offered);
 
-    /* The new primary collects the witness's vote and offer, selects the
-     * log ending at the boundary, and learns its commitment while the
-     * primary selection is active in VIEW_CHANGE. */
-    deliver(cluster, WITNESS + 1, BACKUP + 1, VSR_MSG_START_VIEW_CHANGE, 0);
-    advance(nodes[BACKUP], 1);
-    CHECK(status(nodes[BACKUP]).state == VSR_STATE_VIEW_CHANGE);
+    /* The new primary counts the witness's vote and offer, selects the log
+     * ending at the boundary, and learns its commitment while the primary
+     * selection is active in VIEW_CHANGE. */
     CHECK(status(nodes[BACKUP]).epoch == 0);
     deliver(cluster, WITNESS + 1, BACKUP + 1, VSR_MSG_DO_VIEW_CHANGE, 1);
     advance(nodes[BACKUP], 1);

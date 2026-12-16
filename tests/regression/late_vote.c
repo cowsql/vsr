@@ -397,12 +397,12 @@ static void five_members_round(enum mode mode)
     /* NEW's clock stands still from here on. */
     const uint32_t others = ~bit(NEW);
 
-    /* LAST calls for view 1 and forgets it. */
-    take(NEW, LAST, VSR_MSG_START_VIEW_CHANGE);
-    crash_below(LAST, others);
+    /* HELPER calls for view 1 and forgets it. */
+    take(NEW, HELPER, VSR_MSG_START_VIEW_CHANGE);
+    crash_below(HELPER, others);
     /* VOTER holds three calls, votes and forgets it. */
     take(NEW, VOTER, VSR_MSG_START_VIEW_CHANGE);
-    take(LAST, VOTER, VSR_MSG_START_VIEW_CHANGE);
+    take(HELPER, VOTER, VSR_MSG_START_VIEW_CHANGE);
     CHECK(status(VOTER).view == 1);
     crash_below(VOTER, others);
 
@@ -412,14 +412,13 @@ static void five_members_round(enum mode mode)
     CHECK(request(OLD, 60, 1, "PRECIOUS", others));
     g.cut = bit(OLD);
 
-    /* LAST votes only now, for the call NEW repeats. */
-    run(1, bit(NEW));
-    CHECK(status(NEW).view == 1);
+    /* LAST enters view 1 and votes only now, for the same call. */
     take(VOTER, LAST, VSR_MSG_START_VIEW_CHANGE);
     take(NEW, LAST, VSR_MSG_START_VIEW_CHANGE);
     CHECK(status(LAST).view == 1);
 
-    /* NEW gets every call before any vote. */
+    /* NEW holds the call of the run that cast each vote before it gets the
+     * vote. */
     take(VOTER, NEW, VSR_MSG_START_VIEW_CHANGE);
     take(LAST, NEW, VSR_MSG_START_VIEW_CHANGE);
     take(VOTER, NEW, VSR_MSG_DO_VIEW_CHANGE);
