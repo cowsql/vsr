@@ -44,6 +44,10 @@ struct group {
     uint32_t faults;
 };
 
+/* `lost` and `owes` mark a replica without its state, and neither can stand in
+ * for the other. `lost` says that its disk no longer vouches for the position
+ * it reported. A replica that kept its disk can owe a recovery too, and one can
+ * go on owing after it has recovered, in a group with no faults to spare. */
 struct simulation {
     struct mem_cluster *cluster;
     struct mem_node *nodes[MAX_NODES];
@@ -1224,6 +1228,11 @@ static void random_event(struct simulation *s)
                 if (!alive(s, i) ||
                     state(s->nodes[i]).state != VSR_STATE_NORMAL)
                     return;
+            /* A group without fault tolerance has no member to spare, nor does
+             * a proposal of one. Without late votes such crashes remain, or
+             * other seeds' schedules would change. */
+            if (flag(s, SCENARIO_LATE_VOTES) && !crash_allowed(s, index))
+                return;
             crash(s, index, 2);
             s->crashed = (int)index;
         }

@@ -3,8 +3,14 @@
 Kind: bug
 Affects: `src/epochs.c`
 
-This was found by reading the code. No test reproduces it, and it is not
-yet known whether a schedule reaches it.
+Replay: `./tests/fuzzy/cluster 170 1 600 quiet 160`, which fails H6.
+
+How it shows: a NORMAL member sends a message that needs a NORMAL record
+while its stored state is RECOVERING. In seed 170 a view change completes in
+epoch 1 while the fence for epoch 2 is outstanding, and the member, now the
+primary, sends START_VIEW. The check stops the run there, so no run shows
+how the member fares afterwards. The rest of this record follows from the
+code.
 
 The path:
 
@@ -17,6 +23,7 @@ The path:
   already running completes. This can be a quorum recovery or view change
   (`normal_phase` in `src/transition.c`), or an application install
   completing in `src/protocol.c`. Either one calls `vsr_protocol_normal`.
+  The fence's record, RECOVERING, was issued last and is the one that stays.
 - That calls `vsr_epochs_normal`. Because the phase is `STEADY`, it sets
   the stage to `EPOCH_IDLE`. It leaves `pending` set and the guard held.
 
@@ -27,20 +34,16 @@ epoch `E` while the group has moved on. The checkpoint guard keeps it from
 dropping images and, for a witness, from trimming and from publishing a
 remote anchor. The replica can still
 leave this state by committing its own epoch's boundary, which calls
-`arm`, or by restarting, which rebuilds the module from zero. Epoch 0 is not
-affected, because `vsr_epochs_normal` returns early there and the stage
-stays `EPOCH_NEW_FENCE`.
+`arm`, or by restarting. A restart finds RECOVERING and recovers from a
+quorum, so a committed write isn't lost. Epoch 0 is not affected, because
+`vsr_epochs_normal` returns early there and the stage stays
+`EPOCH_NEW_FENCE`.
 
 An `INSTALLED` epoch has a milder form. If the replica is locally installed,
 `vsr_epochs_normal` moves the stage to `EPOCH_INSTALLED`, still with
 `pending` set. `STEADY` later releases the guard, but `pending` stays set,
 so later descriptors are still dropped.
 
-What would close it: a regression test that completes a recovery or view
-change while a later epoch's fence is outstanding.
-
-- If the test strands the replica, `vsr_epochs_normal` should keep a
-  pending fence: leave the stage alone, or clear `pending` and release the
-  guard. The test then stays as the regression.
-- If the path cannot be reached, delete this record, and say why in the
-  covering doc, `docs/design/core/epochs.md`.
+What would close it: `vsr_epochs_normal` keeps a pending fence, or a round
+that completes while one is pending doesn't enter NORMAL. The regression test
+completes a view change while a later epoch's fence is outstanding.

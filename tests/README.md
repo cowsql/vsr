@@ -128,31 +128,41 @@ scenario.
 | `64` | Reads under change: linearizable and causal read barriers issued right before crashes, partitions, and time advances (linearizable ones at the node that believes it is primary), checked as described above. |
 | `128` | Late votes: a member's START_VIEW_CHANGE and DO_VIEW_CHANGE messages outlive its crash. They are neither delivered, dropped nor duplicated until it is `NORMAL` again or faults cease, and then are messages like any other. Under `VSR_DURABLE` a crash may lose the disk. One event in three takes a step towards the loss that confirmed votes prevent (`docs/protocol.md` "Messages from before a crash"): a member times out alone, one that has just voted crashes, a member restarts, or members get a few rounds of fair progress. |
 
-Profile `255` enables everything. Two more programs are the same one with
+Profile `255` enables everything. Three more programs are the same one with
 other defaults and run under `make check` next to the profile `0` run:
 
 - `tests/fuzzy/cluster_extended` runs as `./tests/fuzzy/cluster 1 16 600 quiet
   93` does: flags `1`, `4`, `8`, `16` and `64`. The campaigns described in
-  `docs/design/testing.md` exercise flags `2` and `32` instead, to bound `make
-  check` time.
+  `docs/design/testing.md` exercise flags `2` and `32` with other ones, to
+  bound `make check` time.
 - `tests/fuzzy/cluster_late_votes` runs as `./tests/fuzzy/cluster 1 16 600
   quiet 128` does. If the primary of a view counts votes of earlier rounds
   (the nonce comparison in `receive_do_view_change` taken out), seeds 4, under
   `VSR_DURABLE`, and 10 and 13, under `VSR_REPLICATED`, fail.
+- `tests/fuzzy/cluster_late_membership` runs as `./tests/fuzzy/cluster 236 7
+  600 quiet 160` does: flags `32` and `128`. Many seeds of that profile reach
+  open problems, and these seven in a row don't. If a replica that starts with
+  RECOVER and without a store outside its seed doesn't owe a quorum recovery
+  (`vsr_transition_boot_missing`), seed 241, under `VSR_DURABLE`, fails S3. A
+  change that moves the schedules may bring an open problem into the range;
+  then pick another one that passes and still has a seed that fails so.
 
 Failure budget. At most `f` members of every configuration that may still need
 them can be unavailable at once, where unavailable means crashed or restarted
 without finishing recovery (still `STARTING`, `RECOVERING` or `WARMING`, or, in
 replicated mode, or with flag `128` while it owes a quorum recovery,
 `TRANSITIONING`: the replica has learned a later epoch and restored nothing
-yet). With flag `32`, a replica that restarted without its state stays
-unavailable until it is `NORMAL` in a group with `f > 0`, even if it follows
-other epochs as a learner meanwhile. The configurations are the latest known
-membership, a pending proposal, and the current and (until `STEADY`) previous
-membership of every live node; the budget is the smallest `f` among them.
-Successive restarts do not reset the budget: only a finished recovery does. A
-removed member that lost its state, in replicated mode or with its disk, has no
-group left to recover from, so it is treated as stopped and never restarted.
+yet). With flag `32`, a replica that restarted without its state, or under flag
+`128` without its disk, member or learner, stays unavailable until it is
+`NORMAL` in a group with `f > 0`, even if it follows other epochs as a learner
+meanwhile. The configurations are the latest known membership, a pending
+proposal, and the current and (until `STEADY`) previous membership of every
+live node; the budget is the smallest `f` among them. Successive restarts do
+not reset the budget: only a finished recovery does. A removed member that lost
+its state, in replicated mode or with its disk, has no group left to recover
+from, so it is treated as stopped and never restarted. One crash is outside
+this budget: with flag `32` but neither `8` nor `128`, the one member that
+crashes at a time may belong to a group with `f = 0`.
 With flag `32`, liveness after faults cease is judged against the current
 membership: every current member must be `NORMAL` and `STEADY` in that epoch
 with the new request committed and, for full members, applied; removed members

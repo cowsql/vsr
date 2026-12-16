@@ -95,7 +95,7 @@ REGRESSION_TESTS = tests/regression/trim_resend \
   tests/regression/admitted_recovery tests/regression/witness_recovery \
   tests/regression/handoff_refuses_discovery
 FUZZY_TESTS = tests/fuzzy/cluster tests/fuzzy/cluster_extended \
-  tests/fuzzy/cluster_late_votes
+  tests/fuzzy/cluster_late_votes tests/fuzzy/cluster_late_membership
 # Reproductions of open safety bugs found in review go here; they turn into
 # XPASS once the core is fixed and then move to the ordinary regressions.
 XFAIL_TESTS = tests/regression/dead_backup_apply \
@@ -368,8 +368,8 @@ tests_fuzzy_cluster_SOURCES = tests/fuzzy/cluster.c $(CLUSTER_SCENARIO) \
   tests/lib/random.c tests/lib/random.h
 tests_fuzzy_cluster_LDADD = $(LIBVSR)
 # The same scheduler with a wider default flag union: 16 seeds of
-# 1+4+8+16+64. Flags 2 and 32 run in the campaigns listed in
-# docs/design/testing.md rather than on every check, to bound its time.
+# 1+4+8+16+64. Flags 2 and 32 join them only in the campaigns listed in
+# docs/design/testing.md, to bound the time of a check.
 tests_fuzzy_cluster_extended_SOURCES = $(tests_fuzzy_cluster_SOURCES)
 tests_fuzzy_cluster_extended_CPPFLAGS = $(AM_CPPFLAGS) \
   -DCLUSTER_DEFAULT_COUNT=16 -DCLUSTER_DEFAULT_PROFILE=93
@@ -380,6 +380,13 @@ tests_fuzzy_cluster_late_votes_SOURCES = $(tests_fuzzy_cluster_SOURCES)
 tests_fuzzy_cluster_late_votes_CPPFLAGS = $(AM_CPPFLAGS) \
   -DCLUSTER_DEFAULT_COUNT=16 -DCLUSTER_DEFAULT_PROFILE=128
 tests_fuzzy_cluster_late_votes_LDADD = $(LIBVSR)
+# Seven seeds of 32+128 in a row that reach no open problem. Seed 241 fails if
+# an admitted member that lost its disk may forget that it owes a recovery.
+tests_fuzzy_cluster_late_membership_SOURCES = $(tests_fuzzy_cluster_SOURCES)
+tests_fuzzy_cluster_late_membership_CPPFLAGS = $(AM_CPPFLAGS) \
+  -DCLUSTER_DEFAULT_SEED=236 -DCLUSTER_DEFAULT_COUNT=7 \
+  -DCLUSTER_DEFAULT_PROFILE=160
+tests_fuzzy_cluster_late_membership_LDADD = $(LIBVSR)
 EXTRA_PROGRAMS = tests/benchmark/core
 tests_benchmark_core_SOURCES = tests/benchmark/core.c \
   tests/lib/memory.c tests/lib/memory.h \
