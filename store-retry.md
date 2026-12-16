@@ -44,7 +44,9 @@ reads** (section 8). A failure in one never holds another: a growth that meets
 ENOSPC doesn't stop writes into the slots there are.
 
 Each wait starts at 10 ms, doubles to at most 1 s, and goes back to its start
-when an operation of its kind succeeds. The delay counts from the first poll
+once nothing of its kind that failed is left. The first success of its kind is
+not enough: the rewrites between two tries of a flush succeed, and a flush that
+keeps failing would be tried every 10 ms. The delay counts from the first poll
 after the failure, like the wait of an open.
 
 ### 2.2 A failed write
@@ -54,7 +56,7 @@ after the failure, like the wait of an open.
   its completion arrived.
 - While the write path waits, the store issues no other write, superblock or
   flush. Writes already out complete normally. After the delay the failed ones
-  go first, then the rest in order.
+  go out alone, and nothing new is issued until they have succeeded.
 - `written` follows the contiguous completed prefix, as today, so it stops
   before the failed write. Nothing above it counts as written.
 - A failed superblock is written again into the same copy, since the other copy
@@ -111,7 +113,8 @@ STORE:
 - a slot being freed (FREEING, FLUSHING);
 - a floor term that waits for the media (a RECLAIM, a client base change);
 - a capture that keeps its floor (`capture_floor`);
-- a queued or running load that reads from the slot.
+- a queued or running load that reads from the slot;
+- the slot's own unwritten bytes, when nothing else keeps it.
 
 Only when none of these exists and every slot of `max_segments` is in use does it
 complete FAILED and fence the store, as today. Section 4 makes the core never get
@@ -192,6 +195,14 @@ All sizes are worst cases from the core's limits.
 Entries the log takes = (guaranteed room − need) / `entry`, at least 0, and never
 more than the rows left in the op index (`max_entries`). The store reports 0
 until it is READY.
+
+**Slots free without a STORE that asks.** At room 0 the core sends no entry, and
+after its checkpoint perhaps no STORE at all. So the store must not leave the
+freeing to the next STORE that needs a slot. While the room is 0 it frees what
+it can whenever something that kept a slot ends (a load, a capture, a write),
+asks for the flush that a floor term waits for, and reports the new room.
+Otherwise a load that is queued while the RECLAIM arrives keeps its slot for
+good, and the replica waits for ever with a log that is empty.
 
 ### 4.2 Growth ahead
 
