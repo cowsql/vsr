@@ -460,7 +460,13 @@ ID. Message bodies are those of docs/vsr-api.md.
   donor rotation.
 - `tests/integration/transitions.c`: a catch-up keeps the vote
   (`intact_gap_keeps_vote`), an interrupted transfer keeps its suffix,
-  the recovered reconfiguration fence, batched transfer.
+  the recovered reconfiguration fence, batched transfer. For a catch-up and
+  for a backup's transfer after START_VIEW: several view timeouts of slow
+  chunks, or of one held STORE, FETCH, INSTALL or APPLY, keep the view
+  (`slow_transfer`), a selected offer renews the timer (`late_offer`), and a
+  primary that sends heartbeats but serves no fetch is replaced
+  (`silent_source`). A dead source ends a catch-up (`dead_source`), and a new
+  primary's own transfer stays bounded (`bounded_primary_transfer`).
 - `tests/integration/offers.c`: the fetch server's discovery and ranges,
   renewal, expiry, eviction, saturation, offers before TIME, stop while
   serving.

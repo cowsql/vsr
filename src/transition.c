@@ -542,6 +542,17 @@ static bool next_view(struct vsr *v)
     return true;
 }
 
+/* A catch-up and a backup's transfer after START_VIEW follow a primary that
+ * may be healthy: the view ends only once they have stopped. The caller has
+ * seen progress. Any other round or transfer keeps the timer it has. */
+static void renew_election(struct vsr *v)
+{
+    struct vsr_transition *t = transition(v);
+    if (t->round == ROUND_CATCHUP ||
+        (t->target.active && t->target.goal == TARGET_BACKUP))
+        t->election_at = vsr_after(v, v->options.view_timeout_ns);
+}
+
 static bool compatible_offer(const struct vsr *v,
                              const struct vsr_log_state *state)
 {
@@ -950,6 +961,7 @@ static void take_chunk(struct vsr *v, const struct vsr_entry *entries,
     target->unanswered = 0;
     target->load_id = 0;
     target->phase = TARGET_COMPARE;
+    renew_election(v);
 }
 
 static bool compare_chunk(struct vsr *v)
@@ -1794,6 +1806,7 @@ static void receive_discovery(struct vsr *v, const struct vsr_message *message,
                     t->round == ROUND_EPOCH ||
                         (t->round == ROUND_WARM && !t->warmed));
         t->discovery_waiting = false;
+        renew_election(v);
         if (t->round != ROUND_WARM)
             p->hard_dirty = true;
     }
@@ -1893,15 +1906,22 @@ static void receive_start_view(struct vsr *v, const struct vsr_message *message,
         enter_view(v, message->view);
     consider_offer(v, message->from, state, lease, VSR_INDEX_NONE);
     select_best(v, TARGET_BACKUP, false);
+    renew_election(v);
 }
 
 /* A PREPARE or COMMIT this replica cannot follow in place: a later view, a
- * gap in its log, or a state that is not NORMAL starts a catch-up. True
- * means the message was consumed here. */
+ * gap in its log, or a state that is not NORMAL starts a catch-up. One that
+ * is consumed during a transfer still shows its view's primary alive, the
+ * only sender the caller lets through. That counts while the replica works
+ * on what it has; with a request out only the answer counts, so a primary
+ * that does not serve is replaced. True means the message was consumed here. */
 static bool receive_normal_gap(struct vsr *v, const struct vsr_message *message)
 {
     struct vsr_protocol *p = vsr_protocol(v);
     struct vsr_transition *t = transition(v);
+    if (message->view == v->status.view && !t->discovery_waiting &&
+        !t->target.waiting)
+        renew_election(v);
     if (t->round == ROUND_RECOVERY || t->target.active ||
         v->status.state == VSR_STATE_WARMING ||
         p->epoch.phase == VSR_EPOCH_TRANSFERRING) {
