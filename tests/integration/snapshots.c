@@ -26,9 +26,12 @@
  * RESTORE and INSTALL, and recovery of the anchor's file after a crash
  * (decisions/base-file-at-recovery); durable files and drops over repeated
  * checkpoints; a replicated replica's DROP ending without a request, or
- * under a STOP; a corrupt source's FETCH completing FAILED, never fencing
+ * under a STOP; a CAPTURE cut short by a crash, whose clients file the next
+ * start unlinks (decisions/stray-store-files); a corrupt source's FETCH completing FAILED, never fencing
  * the learner; an outcome the module decides in its prepare waking the
- * loop at once (decisions/snapshot-fetch).
+ * loop at once (decisions/snapshot-fetch); a member whose application lost or
+ * damaged the image of its checkpoint recovering from its peers
+ * (decisions/image-installed-before-the-row).
  *
  * IOW_TEST=name runs one test; IOW_SEED=n shifts every test's seed;
  * IOW_TRACE=1 prints the simulation's trace.
@@ -372,6 +375,74 @@ static void test_replicated_drop(void)
     }
 }
 
+static bool two_files(void *ctx)
+{
+    struct listing files;
+
+    list_clients(ctx, &files);
+    return files.count == 2;
+}
+
+/* A cluster of one checkpoints, commits on and crashes in the next CAPTURE,
+ * whose clients file the crash keeps. The log names the first checkpoint: the
+ * start unlinks the other file, and a JOIN learner gets its checkpoint from
+ * the one left. */
+static void test_capture_crash(void)
+{
+    struct iow_group g;
+    struct iow_app *app;
+    struct iow_app *learner;
+    struct iow_node *n;
+    struct listing before;
+    struct listing after;
+    uint64_t committed;
+    uint64_t op;
+
+    iow_open_sim(2, seed(7), NULL);
+    n = iow_node_open(0);
+    iow_mesh(1, iow_cluster(6));
+    app = iow_attach(n, 0, iow_cluster(6), 1, 1, VSR_START_NEW);
+    CHECK(iow_run_until(iow_app_normal, app, 5000 * IOW_MS));
+    memset(&g, 0, sizeof(g));
+    g.count = 1;
+    g.apps[0] = app;
+    iow_group_commit(&g, 4);
+    op = checkpoint_group(&g);
+    iow_run_for(50 * IOW_MS);
+    list_clients(app, &before);
+    CHECK(before.count == 1 && app->captures == 1);
+    iow_group_commit(&g, 3);
+    committed = committed_of(app);
+    iow_core_event(app, VSR_EVENT_CHECKPOINT, 0, 0, NULL, 0);
+    CHECK(iow_run_until(two_files, app, 5000 * IOW_MS));
+    iow_crash(n);
+    iow_restart(n);
+    list_clients(app, &after);
+    CHECK(after.count == 2);
+    iow_replica_options(app, iow_cluster(6), 1, 1, VSR_START_RECOVER, 0);
+    app = iow_attach_with(n, 0);
+    app->fetch_by_stream = true;
+    wait_caught_up(app, committed);
+    CHECK(app->recovered_checkpoint_op == op);
+    list_clients(app, &after);
+    CHECK(after.count == 1 && after.temporary == 0);
+    CHECK(strcmp(after.names[0], before.names[0]) == 0);
+    /* It serves a FETCH. */
+    iow_authorize(iow_cluster(6), 2, 2);
+    n = iow_node_open(1);
+    learner = iow_attach(n, 0, iow_cluster(6), 2, 1, VSR_START_JOIN);
+    learner->fetch_by_stream = true;
+    wait_caught_up(learner, committed);
+    CHECK(learner->fetches_ok == 1 && learner->installs >= 1);
+    list_clients(learner, &after);
+    CHECK(after.count == 1 && after.temporary == 0);
+    CHECK(strcmp(after.names[0], before.names[0]) == 0);
+    g.apps[1] = learner;
+    g.count = 2;
+    iow_group_close(&g);
+    iow_close();
+}
+
 /* -------------------------------------------------------------------------
  * A corrupt source (decisions/snapshot-fetch)
  * ---------------------------------------------------------------------- */
@@ -518,6 +589,107 @@ static void test_prepare_wake(void)
     iow_close();
 }
 
+/* -------------------------------------------------------------------------
+ * A lost or damaged image (decisions/image-installed-before-the-row)
+ * ---------------------------------------------------------------------- */
+
+static struct vsr_id anchor_of(const struct iow_app *app)
+{
+    return app->replica->store.anchor.id;
+}
+
+/* Member `i` crashes with the image of its checkpoint gone or damaged, the
+ * others commit, and it starts again: the log is set aside and the member gets
+ * the state from the group, with every digest of the history. Its application
+ * sees the INSTALL that tells, and then the one of `peers`, the checkpoint the
+ * others have, or of none. */
+static void image_fault_restart(struct iow_group *g, uint32_t i, int32_t status,
+                                struct vsr_id peers, uint32_t aside)
+{
+    struct iow_app *app = g->apps[i];
+    struct iow_node *n = app->node;
+    struct vsr_id bad = anchor_of(app);
+    const bool fetches = peers.hi != 0 || peers.lo != 0;
+    struct vsr_io_store_status store;
+    uint64_t digest = 0;
+
+    CHECK(bad.hi != 0 || bad.lo != 0);
+    iow_crash(n);
+    iow_image_fault(app, bad, status);
+    CHECK(iow_run_until(iow_group_normal, g, 20000 * IOW_MS));
+    iow_group_commit(g, 3);
+    iow_restart(n);
+    iow_replica_options(&n->apps[0], app->options.core.cluster, i + 1, g->count,
+                        VSR_START_RECOVER, 0);
+    g->apps[i] = app = iow_attach_with(n, 0);
+    app->fetch_by_stream = true;
+    CHECK(iow_run_until(iow_group_normal, g, 20000 * IOW_MS));
+    wait_caught_up(app, committed_of(iow_group_primary(g)));
+    iow_group_commit(g, 3);
+    wait_caught_up(app, committed_of(iow_group_primary(g)));
+    CHECK(app->status.failure.code == VSR_FAILURE_NONE);
+    vsr_io_replica_status(app->replica, NULL, &store);
+    CHECK(store.damaged == VSR_IO_STORE_DAMAGED_IMAGE);
+    CHECK(store.aside_files == aside);
+    CHECK(app->image_faults == 1 && app->installs == 2);
+    CHECK(app->fetches_ok == (fetches ? 1u : 0u));
+    CHECK(app->installed.hi == peers.hi && app->installed.lo == peers.lo);
+    CHECK(iow_history_at(app->options.core.cluster, app->applied_op, &digest));
+    CHECK(app->digest == digest);
+}
+
+/* In both durability modes, for an image lost and one damaged: a member
+ * recovers the state with a peer's checkpoint, and when it loses the image of
+ * that one too, fetches it whole under the same id. Where no peer has a
+ * checkpoint, the application goes back to genesis and applies the whole
+ * log. */
+static void test_image_fault(void)
+{
+    for (uint32_t variant = 0; variant < 8; ++variant) {
+        const int32_t status =
+            (variant & 1) != 0 ? VSR_IO_CORRUPT : VSR_IO_NOT_FOUND;
+        const bool alone = (variant & 4) != 0;
+        struct iow_group g;
+        struct vsr_id peers = {0, 0};
+        uint32_t victim = 0;
+
+        iow_open_sim(3, seed(7 + variant), NULL);
+        iow.durability = (variant & 2) != 0 ? VSR_REPLICATED : VSR_DURABLE;
+        g = iow_group_open(3, iow_cluster(6));
+        fetch_by_stream(&g);
+        iow_group_commit(&g, 6);
+        while (g.apps[victim] == iow_group_primary(&g)) {
+            victim++;
+        }
+        if (alone) {
+            struct iow_group one = {1, {g.apps[victim]}};
+            struct anchored anchor = {&one,
+                                      committed_of(iow_group_primary(&g))};
+
+            wait_caught_up(g.apps[victim], anchor.op);
+            iow_core_event(g.apps[victim], VSR_EVENT_CHECKPOINT, 0, 0, NULL, 0);
+            CHECK(iow_run_until(group_anchored, &anchor, 5000 * IOW_MS));
+        } else {
+            (void)checkpoint_group(&g);
+        }
+        iow_group_commit(&g, 2);
+        iow_run_for(500 * IOW_MS); /* All of it is on media. */
+        if (!alone) {
+            peers = anchor_of(iow_group_primary(&g));
+        }
+        image_fault_restart(&g, victim, status, peers, 2);
+        if (!alone) {
+            iow_run_for(500 * IOW_MS);
+            peers = g.apps[victim]->installed;
+            CHECK(anchor_of(g.apps[victim]).hi == peers.hi &&
+                  anchor_of(g.apps[victim]).lo == peers.lo);
+            image_fault_restart(&g, victim, status, peers, 4);
+        }
+        iow_group_close(&g);
+        iow_close();
+    }
+}
+
 int main(int argc, char **argv)
 {
     const char *only = getenv("IOW_TEST");
@@ -537,8 +709,10 @@ int main(int argc, char **argv)
     RUN(test_fetch_restore);
     RUN(test_sync_drop);
     RUN(test_replicated_drop);
+    RUN(test_capture_crash);
     RUN(test_corrupt_source);
     RUN(test_prepare_wake);
+    RUN(test_image_fault);
 #undef RUN
     return 0;
 }

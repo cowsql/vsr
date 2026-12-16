@@ -14,6 +14,7 @@
 #include "shapes.h"
 #include "vsr-io.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -36,7 +37,7 @@
  * streams. The world of tests/unit/stream.c (copied: two engines with
  * fake executors over modelled sockets) gains a DIRECTORY MODEL per
  * engine: named files behind registered slots that honour OPENAT, CLOSE,
- * READ, WRITE, FSYNC, FALLOCATE, STATX, RENAMEAT and UNLINKAT, with a
+ * READ, WRITE, FSYNC, FALLOCATE, STATX, GETDENTS, RENAMEAT and UNLINKAT, with a
  * flushed shadow per file and durable names so a crash keeps only what
  * was synced. Each engine has one replica with a real store over that
  * directory (set up by hand as tests/unit/store.c does) and the snapshot
@@ -90,6 +91,7 @@
 #define DEADLINE_SYNC 12u
 #define DEADLINE_CAPTURE 14u
 #define OPERATIONS 16u
+#define WAIT_MS UINT64_C(1000000)
 #define TRAILER 16u /* The clients file's trailer. */
 
 /* operations, input_leases, pending_requests, pending_reads, transfers,
@@ -205,8 +207,12 @@ struct engine {
     uint32_t dir_opens;
     /* Faults on the next matching record. */
     int fail_open;
-    int fail_write; /* Pool-buffer writes only (the module's). */
-    int fail_read;  /* Pool-buffer reads of clients files. */
+    int fail_stat;        /* Of a clients file. */
+    int fail_write;       /* Pool-buffer writes only (the module's). */
+    int fail_read;        /* Pool-buffer reads of clients files. */
+    uint32_t fail_more;   /* How often the fault hit repeats after that. */
+    bool fail_clients;    /* fail_open spares the store's own files. */
+    uint32_t short_reads; /* The next such reads return half. */
     bool long_read; /* The next such read claims a page more than asked. */
     int fail_fsync;
     int fail_fsync_dir;
@@ -387,6 +393,16 @@ static int dfile_find(const struct engine *e, const char *name)
     return -1;
 }
 
+/* Whether a name is that of a file set aside: no record may name one but the
+ * rename that makes it. */
+static bool aside_name(const char *name)
+{
+    size_t length = strlen(name);
+
+    return length > 17 && name[length - 17] == '.' &&
+           strspn(name + length - 16, "0123456789abcdef") == 16;
+}
+
 static int dfile_create(struct engine *e, const char *name)
 {
     for (uint32_t i = 0; i < DFILES; ++i) {
@@ -486,6 +502,19 @@ static void dir_crash(struct engine *e)
     }
 }
 
+/* The errno of a fault, which is over unless it repeats. */
+static int fault_take(struct engine *e, int *fault)
+{
+    int result = *fault;
+
+    if (e->fail_more > 0) {
+        e->fail_more--;
+    } else {
+        *fault = 0;
+    }
+    return result;
+}
+
 /* Applies a file record; returns false when the record is held. */
 static bool dir_apply(struct engine *e, const struct vsr_io_sqe *sqe,
                       int *result)
@@ -503,9 +532,9 @@ static bool dir_apply(struct engine *e, const struct vsr_io_sqe *sqe,
         CHECK(sqe->fd2 >= (int32_t)FILE_SLOT_BASE);
         s = fslot_of(e, sqe->fd2);
         CHECK(s->file == -1);
-        if (e->fail_open != 0) {
-            *result = e->fail_open;
-            e->fail_open = 0;
+        if (e->fail_open != 0 &&
+            (!e->fail_clients || strstr(sqe->addr, "/clients-") != NULL)) {
+            *result = fault_take(e, &e->fail_open);
             return true;
         }
         if ((flags & O_DIRECTORY) != 0) {
@@ -517,6 +546,7 @@ static bool dir_apply(struct engine *e, const struct vsr_io_sqe *sqe,
             return true;
         }
         CHECK(strncmp(sqe->addr, DIRECTORY "/", sizeof(DIRECTORY)) == 0);
+        CHECK(!aside_name(sqe->addr));
         if (e->hold_open && strstr(sqe->addr, "/clients-") != NULL) {
             return false;
         }
@@ -632,8 +662,13 @@ static bool dir_apply(struct engine *e, const struct vsr_io_sqe *sqe,
         f->reads++;
         if (pool && strcmp(f->name, DIRECTORY "/log") != 0 &&
             e->fail_read != 0) {
-            *result = e->fail_read;
-            e->fail_read = 0;
+            *result = fault_take(e, &e->fail_read);
+            return true;
+        }
+        if (pool && strcmp(f->name, DIRECTORY "/log") != 0 &&
+            e->short_reads > 0) {
+            e->short_reads--;
+            *result = (int32_t)(sqe->length / 2); /* What a retry overwrites. */
             return true;
         }
         if (pool && strcmp(f->name, DIRECTORY "/log") != 0 && e->long_read &&
@@ -719,6 +754,10 @@ static bool dir_apply(struct engine *e, const struct vsr_io_sqe *sqe,
         CHECK(sqe->fd == AT_FDCWD && sqe->flags == 0);
         CHECK((sqe->length & STATX_SIZE) != 0 && sqe->addr2 != NULL);
         out = (struct statx *)mutable_of(sqe->addr2);
+        if (e->fail_stat != 0 && strstr(sqe->addr, "/clients-") != NULL) {
+            *result = fault_take(e, &e->fail_stat);
+            return true;
+        }
         file = dfile_find(e, sqe->addr);
         if (file < 0) {
             *result = -ENOENT;
@@ -743,12 +782,15 @@ static bool dir_apply(struct engine *e, const struct vsr_io_sqe *sqe,
             e->fail_rename = 0;
             return true;
         }
+        CHECK(!aside_name(sqe->addr));
         from = dfile_find(e, sqe->addr);
         if (from < 0) {
             *result = -ENOENT;
             return true;
         }
         to = dfile_find(e, sqe->addr2);
+        CHECK(!aside_name(sqe->addr2) ||
+              (to < 0 && e->files[from].refs == 0)); /* Closed. */
         if (to >= 0) {
             e->files[to].name[0] = 0;
             dfile_reap(&e->files[to]);
@@ -757,10 +799,39 @@ static bool dir_apply(struct engine *e, const struct vsr_io_sqe *sqe,
         *result = 0;
         return true;
     }
+    case VSR_IO_SQE_GETDENTS: {
+        unsigned char *out = mutable_of(sqe->addr2);
+        uint32_t bytes = 0;
+
+        CHECK(sqe->fd == AT_FDCWD && sqe->flags == 0);
+        CHECK(strcmp(sqe->addr, DIRECTORY) == 0);
+        for (uint64_t i = sqe->offset; i < DFILES; ++i) {
+            const struct dfile *file = &e->files[i];
+            struct vsr_io_dirent *entry =
+                (struct vsr_io_dirent *)(void *)(out + bytes);
+            uint32_t size = offsetof(struct vsr_io_dirent, name) + DNAME_BYTES;
+
+            if (!file->used || file->name[0] == 0) {
+                continue;
+            }
+            size = (size + 7) / 8 * 8;
+            CHECK(bytes + size <= sqe->length);
+            memset(entry, 0, size);
+            entry->inode = i + 1;
+            entry->position = (int64_t)i + 1;
+            entry->length = (uint16_t)size;
+            entry->type = DT_REG;
+            name_copy(entry->name, file->name + sizeof(DIRECTORY));
+            bytes += size;
+        }
+        *result = (int)bytes;
+        return true;
+    }
     case VSR_IO_SQE_UNLINKAT: {
         int file;
 
         CHECK(sqe->fd == AT_FDCWD && sqe->flags == 0);
+        CHECK(!aside_name(sqe->addr));
         if (e->fail_unlink != 0) {
             *result = e->fail_unlink;
             e->fail_unlink = 0;
@@ -1091,6 +1162,7 @@ static void execute(struct engine *e, const struct vsr_io_sqe *sqe,
     case VSR_IO_SQE_FSYNC:
     case VSR_IO_SQE_STATX:
     case VSR_IO_SQE_RENAMEAT:
+    case VSR_IO_SQE_GETDENTS:
     case VSR_IO_SQE_UNLINKAT:
         if (!dir_apply(e, sqe, &result)) {
             hold_record(e, sqe);
@@ -1709,6 +1781,13 @@ static void engine_step(struct engine *e)
     vsr_io_links_poll(io, world.now);
     vsr_io_streams_poll(io, world.now);
     vsr_io_store_poll(io, REPLICA, world.now);
+    if (vsr_io_store_image_wanted(e->store)) {
+        struct vsr_op op;
+
+        /* The application has every image. */
+        vsr_io_store_image_install(e->store, &op);
+        CHECK(vsr_io_store_image_done(e->store, VSR_IO_OK) == VSR_OK);
+    }
     vsr_io_snapshots_poll(io, REPLICA, world.now);
     count = vsr_io_pool_provide(&io->pool, buffers, SLABS);
     if (count > 0) {
@@ -2078,16 +2157,31 @@ static void expect_no_store(struct engine *e)
     CHECK(!store_completion(e, &completion));
 }
 
-/* Opens the store with `mode` and drives it to READY; the RECOVERY load's
- * completion is left in the queue (NOT_FOUND for a new store). */
-static uint64_t store_start(struct engine *e, uint32_t mode)
+/* Starts the store's open as the engine does, with the identity of the
+ * replica's options. */
+static uint64_t store_open(struct engine *e, uint32_t mode)
 {
+    const struct vsr_options *options = &e->io->replicas[0].options;
+    const struct vsr_store_identity identity = {
+        .cluster = options->cluster,
+        .replica = options->replica,
+        .durability = options->durability,
+    };
     struct vsr_store_read read;
     uint64_t op = next_op(e);
 
     memset(&read, 0, sizeof(read));
     read.type = VSR_LOAD_RECOVERY;
-    vsr_io_store_open(e->store, mode, op, &read);
+    vsr_io_store_open(e->store, mode, &identity, op, &read);
+    return op;
+}
+
+/* Opens the store with `mode` and drives it to READY; the RECOVERY load's
+ * completion is left in the queue (NOT_FOUND for a new store). */
+static uint64_t store_start(struct engine *e, uint32_t mode)
+{
+    uint64_t op = store_open(e, mode);
+
     settle();
     CHECK(e->store->state == VSR_IO_STORE_READY);
     return op;
@@ -2315,6 +2409,7 @@ static const struct txn *txn_restore(const struct engine *e, uint64_t sequence,
     txn_checkpoint(t, id, op);
     txn_add(t, VSR_STORE_RESTORE_CHECKPOINT, 0, 1, &t->checkpoint);
     txn_hard_state(t, role);
+    t->hard.committed = op; /* The core starts from no other row. */
     return txn_finish(t);
 }
 
@@ -2887,7 +2982,7 @@ static uint64_t evict_clients(struct engine *e, uint64_t sequence)
 /* A clients file built by the test: header, `count` records of clients
  * 0x60 + i (number 4, op 30 + i, `result` bytes each), trailer. */
 struct craft {
-    unsigned char bytes[4096];
+    unsigned char bytes[3 * SLAB_BYTES];
     uint64_t size;
     uint64_t record_at[10]; /* Record offsets; [count] = the trailer's. */
 };
@@ -2896,7 +2991,7 @@ static void craft_file(struct craft *c, struct vsr_id id, uint32_t count,
                        size_t result)
 {
     struct vsr_io_wire_clients_header header;
-    unsigned char data[256];
+    static unsigned char data[2 * SLAB_BYTES];
 
     CHECK(count <= 9 && result <= sizeof(data));
     memset(c, 0, sizeof(*c));
@@ -5032,11 +5127,12 @@ static void test_base_loads(void)
  * fences the store: a missing file on a FULL replica, a bad header, a
  * record longer than result_bytes or past the file's end, a bad CRC, a
  * wrong trailer count, bytes after the trailer, a file shorter than its
- * header (CORRUPT); a read error or a table without room (FAILED); a
+ * header (CORRUPT); a read error, a shortage at any step (a running store
+ * doesn't wait it out) or a table without room (FAILED); a
  * record contradicting the table (CORRUPT). Nothing stays open. */
 static void test_load_failures(void)
 {
-    for (uint32_t fault = 0; fault < 14; ++fault) {
+    for (uint32_t fault = 0; fault < 18; ++fault) {
         struct engine *e;
         struct vsr_id id = {0xC0DE, 0x100 + fault};
         struct craft craft;
@@ -5050,6 +5146,22 @@ static void test_load_failures(void)
             break;
         case 1: /* Read error. */
             e->fail_read = -EIO;
+            expected = VSR_IO_FAILED;
+            break;
+        case 14: /* A shortage: only a recovery waits it out. */
+            e->fail_open = -EMFILE;
+            expected = VSR_IO_FAILED;
+            break;
+        case 15:
+            e->fail_stat = -ENOMEM;
+            expected = VSR_IO_FAILED;
+            break;
+        case 16:
+            e->fail_read = -EAGAIN;
+            expected = VSR_IO_FAILED;
+            break;
+        case 17: /* Another media error. */
+            e->fail_read = -ENODATA;
             expected = VSR_IO_FAILED;
             break;
         case 2: /* Bad record CRC (the trailer's crc resealed). */
@@ -5152,23 +5264,93 @@ static void test_load_failures(void)
     }
 }
 
+/* The bytes of the clients file of `x`. */
+static void file_keep(struct engine *e, struct vsr_id x, struct craft *out)
+{
+    const struct dfile *file = clients_file(e, x, false);
+
+    memset(out, 0, sizeof(*out));
+    out->size = file->size;
+    CHECK(out->size <= sizeof(out->bytes));
+    memcpy(out->bytes, file->data, (size_t)out->size);
+}
+
+/* The RECOVERY load of a damaged log, which a start sets aside with the file
+ * of `x`, or without one, the bytes it had in `file` when there was one: the
+ * load is NOT_FOUND, the store empty, and nothing is left of `x` in the
+ * module. */
+static void expect_aside(struct engine *e, uint64_t op, struct vsr_id x,
+                         const struct craft *file)
+{
+    struct vsr_io_store_status status;
+    const struct dfile *aside;
+    char path[128];
+    char name[160];
+
+    expect_store(e, op, VSR_IO_NOT_FOUND);
+    expect_no_store(e);
+    CHECK(e->store->state == VSR_IO_STORE_READY && e->store->readable == 0);
+    CHECK(e->store->clients_count == 0 && e->store->base_slot == -1);
+    CHECK(entry_of(e, x) == NULL && clients_file(e, x, false) == NULL);
+    vsr_io_store_status(e->store, &status);
+    CHECK(status.damaged == VSR_IO_STORE_DAMAGED_CLIENTS);
+    CHECK(status.refused == VSR_IO_STORE_NOT_REFUSED && status.waiting == 0);
+    CHECK(status.aside_files == (file != NULL ? 2u : 1u));
+    CHECK(status.aside[0] != 0 && status.aside[1] == 0);
+    CHECK(snprintf(name, sizeof(name), DIRECTORY "/log.%016" PRIx64,
+                   status.aside[0]) < (int)sizeof(name));
+    CHECK(dfile_named(e, name) != NULL);
+    clients_path(path, x, false);
+    CHECK(snprintf(name, sizeof(name), "%s.%016" PRIx64, path,
+                   status.aside[0]) < (int)sizeof(name));
+    aside = dfile_named(e, name);
+    CHECK((aside != NULL) == (file != NULL));
+    if (file != NULL) {
+        CHECK(aside->size == file->size && aside->refs == 0);
+        CHECK(memcmp(aside->data, file->bytes, (size_t)file->size) == 0);
+    }
+}
+
+/* As an operator would: the files set aside have their names again, the
+ * empty log that took one's place is gone. */
+static void directory_put_back(struct engine *e)
+{
+    for (uint32_t i = 0; i < DFILES; ++i) {
+        struct dfile *f = &e->files[i];
+        char name[DNAME_BYTES];
+        int other;
+
+        if (!f->used || !aside_name(f->name)) {
+            continue;
+        }
+        name_copy(name, f->name);
+        name[strlen(name) - 17] = 0;
+        other = dfile_find(e, name);
+        if (other >= 0) {
+            e->files[other].used = false;
+        }
+        name_copy(f->name, name);
+        name_copy(f->durable_name, f->name);
+    }
+}
+
 /* Recovery (decisions/base-file-at-recovery): the store wants the anchor's
  * clients file through base_wanted (kind RECOVERY); the module loads it at its
  * poll, the merge applies at once, the RECOVERY load completes with the row,
- * and the file stays open as the base. A missing or corrupt anchor is
- * CORRUPT, a read error FAILED. */
+ * and the file stays open as the base. With the anchor's file missing,
+ * corrupt or another's the log is set aside, a read that the kernel refuses is FAILED. */
 static void test_recovery(void)
 {
-    for (uint32_t fault = 0; fault < 4; ++fault) {
+    for (uint32_t fault = 0; fault < 5; ++fault) {
         struct engine *a = &world.engines[0];
         struct engine *b = &world.engines[1];
         struct vsr_id x = fetch_setup(100 + fault, 8);
         uint64_t sequence = restore_fetched(b, x, 2);
         uint64_t op = submit_sync(b, sequence);
-        struct vsr_store_read read;
         uint32_t lease = NONE;
         int32_t expected = VSR_IO_OK;
         const struct vsr_loaded *loaded;
+        static struct craft kept;
 
         (void)a;
         settle();
@@ -5180,23 +5362,29 @@ static void test_recovery(void)
 
             clients_path(path, x, false);
             b->files[dfile_find(b, path)].used = false;
-            expected = VSR_IO_CORRUPT;
+            expected = VSR_IO_NOT_FOUND;
         } else if (fault == 2) {
             dfile_mutable(b, clients_file(b, x, false))->data[64 + 45] ^= 0x20;
-            expected = VSR_IO_CORRUPT;
+            expected = VSR_IO_NOT_FOUND;
+            file_keep(b, x, &kept);
+        } else if (fault == 4) { /* Whole, but another snapshot's. */
+            craft_file(&kept, (struct vsr_id){0xC0DE, 0x999}, 3, 8);
+            (void)file_install(b, x, false, kept.bytes, kept.size);
+            expected = VSR_IO_NOT_FOUND;
         }
         b = engine_open_keep(1, true);
         if (fault == 3) {
-            b->fail_read = -EIO;
+            b->fail_read = -EACCES;
             expected = VSR_IO_FAILED;
         }
-        memset(&read, 0, sizeof(read));
-        read.type = VSR_LOAD_RECOVERY;
-        op = next_op(b);
-        vsr_io_store_open(b->store, VSR_START_RECOVER, op, &read);
+        op = store_open(b, VSR_START_RECOVER);
         settle();
         if (expected != VSR_IO_OK) {
-            CHECK(expect_loaded(b, op, expected, &lease) == NULL);
+            if (expected == VSR_IO_NOT_FOUND) {
+                expect_aside(b, op, x, fault != 1 ? &kept : NULL);
+            } else {
+                CHECK(expect_loaded(b, op, expected, &lease) == NULL);
+            }
             CHECK(b->store->base_slot == -1);
             expect_idle(b);
             engine_crash(b);
@@ -5228,6 +5416,369 @@ static void test_recovery(void)
         /* The recovered anchor is one of the core's holds: DROP ends it. */
         expect_idle(b);
         CHECK(vsr_io_snapshots_close(b->io, REPLICA) == VSR_OK);
+        engine_crash(b);
+    }
+}
+
+/* What a start may not change: the CRC of every name, size and byte of the
+ * directory. */
+static uint32_t directory_digest(const struct engine *e)
+{
+    uint32_t crc = 0;
+
+    for (uint32_t i = 0; i < DFILES; ++i) {
+        const struct dfile *f = &e->files[i];
+
+        if (f->used) {
+            crc = vsr_io_crc32c(crc, f->name, strlen(f->name));
+            crc = vsr_io_crc32c(crc, f->data, (size_t)f->size);
+        }
+    }
+    return crc;
+}
+
+/* A clients file that says it was written under larger limits refuses the
+ * recovery, and the directory stays as it was: one whose header counts more
+ * than max_clients, whatever follows it; one whose clients fit, but not with
+ * those of the log; a record longer than result_bytes, or than a slab too,
+ * whose CRC vouches for its length. The file of before then recovers the log.
+ * With another CRC that record is damage, and the log is set aside. */
+static void test_recovery_refusals(void)
+{
+    static const struct {
+        uint32_t count;
+        uint32_t announced; /* In the header. */
+        uint32_t result;
+        bool damaged; /* A byte of the last record. */
+        uint32_t refused;
+    } cases[] = {
+        {9, 9, 8, false, VSR_IO_STORE_REFUSED_MAX_CLIENTS},
+        {3, 9, 8, false, VSR_IO_STORE_REFUSED_MAX_CLIENTS},
+        {8, 8, 8, false, VSR_IO_STORE_REFUSED_MAX_CLIENTS},
+        {1, 1, 65, false, VSR_IO_STORE_REFUSED_LIMITS},
+        {1, 1, 65, true, VSR_IO_STORE_NOT_REFUSED},
+        {1, 1, 2 * SLAB_BYTES, false, VSR_IO_STORE_REFUSED_LIMITS},
+        {1, 1, 2 * SLAB_BYTES, true, VSR_IO_STORE_NOT_REFUSED},
+    };
+
+    for (uint32_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        struct engine *b = &world.engines[1];
+        struct vsr_id x = fetch_setup(120 + i, 3);
+        uint64_t sequence = restore_fetched(b, x, 2);
+        struct vsr_id other = {0x70, 1};
+        struct vsr_io_wire_clients_header header;
+        struct vsr_io_store_status status;
+        struct vsr_io_cursor cursor;
+        struct craft kept;
+        struct craft craft;
+        uint64_t number = 1;
+        uint64_t client_op = 1;
+        uint32_t digest;
+        uint32_t lease = NONE;
+        uint64_t op;
+
+        store_run(
+            b, txn_clients(b, ++sequence, 1, &other, &number, &client_op, 8));
+        op = submit_sync(b, sequence);
+        settle();
+        expect_store(b, op, VSR_IO_OK);
+        engine_crash(b);
+        file_keep(b, x, &kept);
+        craft_file(&craft, x, cases[i].count, cases[i].result);
+        vsr_io_cursor_init_one(&cursor, craft.bytes, 64);
+        CHECK(vsr_io_codec_get_clients_header(&cursor, &header) == VSR_OK);
+        header.count = cases[i].announced;
+        vsr_io_codec_put_clients_header(&header, craft.bytes);
+        craft_digest(&craft, cases[i].count);
+        if (cases[i].damaged) {
+            craft.bytes[craft.record_at[cases[i].count - 1] + 60] ^= 1;
+        }
+        (void)file_install(b, x, false, craft.bytes, craft.size);
+        digest = directory_digest(b);
+
+        b = engine_open_keep(1, true);
+        op = store_open(b, VSR_START_RECOVER);
+        settle();
+        if (cases[i].damaged) {
+            expect_aside(b, op, x, &craft);
+            expect_idle(b);
+            engine_crash(b);
+            continue;
+        }
+        CHECK(expect_loaded(b, op, VSR_IO_REFUSED, &lease) == NULL);
+        vsr_io_store_status(b->store, &status);
+        CHECK(status.refused == cases[i].refused && status.error == 0);
+        CHECK(b->store->base_slot == -1);
+        CHECK(directory_digest(b) == digest);
+        expect_idle(b);
+        engine_crash(b);
+
+        (void)file_install(b, x, false, kept.bytes, kept.size);
+        b = engine_open_keep(1, true);
+        op = store_open(b, VSR_START_RECOVER);
+        settle();
+        CHECK(expect_loaded(b, op, VSR_IO_OK, &lease) != NULL);
+        release_lease(b, lease);
+        CHECK(b->store->clients_count == 4);
+        expect_idle(b);
+        CHECK(vsr_io_snapshots_close(b->io, REPLICA) == VSR_OK);
+        engine_crash(b);
+    }
+}
+
+/* A recovery over the file of anchor `x`, up to what the module does with
+ * it. */
+static uint64_t recovery_open(struct engine **out, struct vsr_id x)
+{
+    struct engine *b = &world.engines[1];
+
+    CHECK(clients_file(b, x, false) != NULL);
+    b = engine_open_keep(1, true);
+    b->fail_clients = true;
+    *out = b;
+    return store_open(b, VSR_START_RECOVER);
+}
+
+/* Settles and moves the clock to the end of each wait of b's open, counted;
+ * the waits show `waiting` in the status and last 10 ms, then twice as long
+ * each time, up to 1 s. */
+static uint32_t settle_waits(struct engine *b, int32_t waiting)
+{
+    uint64_t delay = 10 * WAIT_MS;
+    uint32_t waits = 0;
+
+    for (;;) {
+        struct vsr_io_store_status status;
+        uint64_t deadline;
+
+        settle();
+        vsr_io_store_status(b->store, &status);
+        if (!vsr_io_store_waiting(b->store)) {
+            CHECK(status.waiting == 0);
+            return waits;
+        }
+        CHECK(status.waiting == waiting);
+        deadline = vsr_io_store_deadline(b->store);
+        CHECK(b->io->deadlines.entries[DEADLINE_FLUSH].when == deadline);
+        CHECK(deadline == world.now + delay);
+        delay = delay < 500 * WAIT_MS ? 2 * delay : 1000 * WAIT_MS;
+        world_advance(deadline - 1 - world.now);
+        settle();
+        CHECK(vsr_io_store_waiting(b->store)); /* Not before. */
+        world_advance(1);
+        waits++;
+        CHECK(waits < 100);
+    }
+}
+
+/* Failed operations of a recovery's load (store-open.md, "Shortages and
+ * errors"), at its OPENAT, its STATX and its READ: a shortage, 20 times in a
+ * row, is waited out, the file asked for again each time, and so is a missing
+ * engine file slot; a range that can't be read, or comes back short, is read
+ * 4 times in all and then CORRUPT; anything else is FAILED at once. */
+static void test_recovery_waits(void)
+{
+    static const int shortages[] = {-ENOMEM, -EAGAIN, -EMFILE,
+                                    -ENFILE, -ENOSPC, -EDQUOT};
+    static const int media[] = {-EIO, -ENODATA, -EILSEQ, -EBADMSG, -EUCLEAN};
+    static const int errors[] = {-EACCES, -EROFS, -EIO};
+    static struct craft kept;
+    struct vsr_id x = fetch_setup(150, 8);
+    uint64_t sequence = restore_fetched(&world.engines[1], x, 2);
+    struct engine *b = &world.engines[1];
+    uint32_t lease = NONE;
+    uint64_t op = submit_sync(b, sequence);
+
+    settle();
+    expect_store(b, op, VSR_IO_OK);
+    engine_crash(&world.engines[0]);
+    engine_crash(b);
+    file_keep(b, x, &kept);
+    for (uint32_t step = 0; step < 3; ++step) {
+        for (uint32_t i = 0; i < sizeof(shortages) / sizeof(int) + 3; ++i) {
+            bool shortage = i < sizeof(shortages) / sizeof(int);
+            int error = shortage ? shortages[i]
+                                 : errors[i - sizeof(shortages) / sizeof(int)];
+
+            if (step == 2 && error == -EIO) {
+                continue; /* An unreadable range. */
+            }
+            op = recovery_open(&b, x);
+            *(step == 0   ? &b->fail_open
+              : step == 1 ? &b->fail_stat
+                          : &b->fail_read) = error;
+            b->fail_more = shortage ? 19 : 0;
+            CHECK(settle_waits(b, -error) == (shortage ? 20 : 0));
+            if (shortage) {
+                CHECK(expect_loaded(b, op, VSR_IO_OK, &lease) != NULL);
+                release_lease(b, lease);
+                CHECK(b->store->base_slot == entry_of(b, x)->file_slot);
+                expect_client_record(b, 7);
+            } else {
+                CHECK(expect_loaded(b, op, VSR_IO_FAILED, &lease) == NULL);
+                CHECK(b->snapshots->error == error);
+            }
+            CHECK(clients_file(b, x, false) != NULL);
+            expect_idle(b);
+            engine_crash(b);
+        }
+    }
+    for (uint32_t i = 0; i <= sizeof(media) / sizeof(int); ++i) {
+        for (uint32_t failures = 3; failures <= 4; ++failures) {
+            bool is_short = i == sizeof(media) / sizeof(int);
+
+            op = recovery_open(&b, x);
+            if (is_short) {
+                b->short_reads = failures;
+            } else {
+                b->fail_read = media[i];
+                b->fail_more = failures - 1;
+            }
+            CHECK(settle_waits(b, is_short ? EIO : -media[i]) == 3);
+            if (failures == 3) {
+                CHECK(expect_loaded(b, op, VSR_IO_OK, &lease) != NULL);
+                release_lease(b, lease);
+                expect_client_record(b, 7);
+            } else {
+                expect_aside(b, op, x, &kept);
+                CHECK(b->short_reads == 0 && b->fail_read == 0);
+                expect_idle(b);
+                engine_crash(b);
+                directory_put_back(b);
+                continue;
+            }
+            CHECK(b->short_reads == 0 && b->fail_read == 0);
+            expect_idle(b);
+            engine_crash(b);
+        }
+    }
+    /* No engine file slot for the file. */
+    {
+        uint32_t slots[FILE_SLOTS];
+        uint32_t count = 0;
+
+        op = recovery_open(&b, x);
+        while (b->store->dir_slot == NONE || b->store->file_slot == NONE) {
+            step_checked(b);
+        }
+        while (b->io->file_slots_free_count > 0 ||
+               b->io->file_slot_next < FILE_SLOT_BASE + FILE_SLOTS) {
+            slots[count++] = vsr_io_engine_slot_alloc(b->io);
+        }
+        while (!vsr_io_store_waiting(b->store)) {
+            step_checked(b);
+        }
+        for (uint32_t i = 0; i < 3; ++i) {
+            settle();
+            step_checked(b); /* The poll after a failure starts its delay. */
+            CHECK(b->store->waiting == ENFILE);
+            CHECK(vsr_io_store_deadline(b->store) != VSR_NO_DEADLINE);
+            world_advance(vsr_io_store_deadline(b->store) - world.now);
+        }
+        while (count > 0) {
+            vsr_io_engine_slot_free(b->io, slots[--count]);
+        }
+        settle();
+        CHECK(b->store->waiting == 0);
+        CHECK(expect_loaded(b, op, VSR_IO_OK, &lease) != NULL);
+        release_lease(b, lease);
+        expect_idle(b);
+        engine_crash(b);
+    }
+}
+
+/* The library request for the clients file of `id` from replica `replica`. */
+static int serve_request(struct engine *e, uint32_t replica, struct vsr_id id)
+{
+    struct vsr_io_wire_library_request request;
+
+    memset(&request, 0, sizeof(request));
+    request.magic = VSR_IO_LIBRARY_MAGIC;
+    request.version = VSR_IO_LIBRARY_REQUEST_VERSION;
+    request.kind = VSR_IO_LIBRARY_CLIENTS;
+    request.cluster_hi = 0x77;
+    request.cluster_lo = 0x99;
+    request.replica = replica;
+    request.snapshot_hi = id.hi;
+    request.snapshot_lo = id.lo;
+    return vsr_io_snapshots_serve(e->io, 1, &request);
+}
+
+/* No file is served before the store is READY, at any step of an open: not
+ * one that is then set aside, nor one the recovery loaded whole, which is
+ * once the store is READY. */
+static void test_serve_not_ready(void)
+{
+    for (uint32_t damaged = 0; damaged < 2; ++damaged) {
+        struct vsr_id x = fetch_setup(152 + damaged, 8);
+        uint64_t sequence = restore_fetched(&world.engines[1], x, 2);
+        struct engine *b = &world.engines[1];
+        uint64_t op = submit_sync(b, sequence);
+        uint32_t lease = NONE;
+        uint32_t known = 0;
+        static struct craft kept;
+
+        settle();
+        expect_store(b, op, VSR_IO_OK);
+        engine_crash(&world.engines[0]);
+        engine_crash(b);
+        if (damaged != 0) {
+            dfile_mutable(b, clients_file(b, x, false))->data[64 + 45] ^= 0x20;
+        }
+        file_keep(b, x, &kept);
+        b = engine_open_keep(1, true);
+        op = store_open(b, VSR_START_RECOVER);
+        while (b->store->state != VSR_IO_STORE_READY) {
+            CHECK(b->store->state != VSR_IO_STORE_FAILED);
+            CHECK(serve_request(b, 2, x) == VSR_IO_NOT_FOUND);
+            known += entry_of(b, x) != NULL && entry_of(b, x)->on_disk ? 1 : 0;
+            step_checked(b);
+        }
+        CHECK((known > 0) == (damaged == 0));
+        if (damaged != 0) {
+            expect_aside(b, op, x, &kept);
+            CHECK(serve_request(b, 2, x) == VSR_IO_NOT_FOUND);
+            expect_idle(b);
+        } else {
+            CHECK(expect_loaded(b, op, VSR_IO_OK, &lease) != NULL);
+            release_lease(b, lease);
+            CHECK(serve_request(b, 2, x) == VSR_OK);
+        }
+        engine_crash(b);
+    }
+}
+
+/* A replica that stops while the open waits for the anchor's file: the
+ * RECOVERY load ends CANCELLED, whether the file waits to be asked for
+ * again or a range of it to be read again, and nothing stays open. */
+static void test_recovery_stop(void)
+{
+    struct vsr_id x = fetch_setup(151, 8);
+    uint64_t sequence = restore_fetched(&world.engines[1], x, 2);
+    struct engine *b = &world.engines[1];
+    uint64_t op = submit_sync(b, sequence);
+
+    settle();
+    expect_store(b, op, VSR_IO_OK);
+    engine_crash(&world.engines[0]);
+    engine_crash(b);
+    for (uint32_t range = 0; range < 2; ++range) {
+        op = recovery_open(&b, x);
+        b->fail_read = range != 0 ? -EIO : -ENOMEM;
+        b->fail_more = 100;
+        settle();
+        CHECK(vsr_io_store_waiting(b->store));
+        CHECK((b->snapshots->reader.snapshot != NONE) == (range != 0));
+        expect_no_store(b);
+        b->replica->stopping = 1;
+        settle();
+        expect_store(b, op, VSR_IO_CANCELLED);
+        expect_no_store(b);
+        CHECK(b->store->waiting == 0 && b->store->base_slot == -1);
+        expect_idle(b);
+        CHECK(pool_refs(b) == 0);
+        CHECK(vsr_io_snapshots_close(b->io, REPLICA) == VSR_OK);
+        CHECK(vsr_io_store_close(b->store) == VSR_OK);
         engine_crash(b);
     }
 }
@@ -6196,6 +6747,10 @@ int main(void)
     test_base_loads();
     test_load_failures();
     test_recovery();
+    test_recovery_refusals();
+    test_recovery_waits();
+    test_recovery_stop();
+    test_serve_not_ready();
     test_close();
     test_review_sync_release();
     test_review_capture_release();

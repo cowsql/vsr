@@ -112,8 +112,9 @@ static void test_nop(void)
           sqe.user_data == UINT64_C(0x0102030405060708));
 }
 
-/* FILES_UPDATE is the kernel's own; PROVIDE is the executor's work and
- * never an SQE (decisions/pure-engine-primitives). */
+/* FILES_UPDATE is the kernel's own; PROVIDE and GETDENTS are the executor's
+ * work and never an SQE (decisions/pure-engine-primitives,
+ * decisions/directory-listing). */
 static void test_files_update(void)
 {
     struct io_uring_sqe sqe;
@@ -141,6 +142,12 @@ static void test_files_update(void)
     r.addr = NULL;
     CHECK(rejected(r) == -EFAULT);
     r = rec(VSR_IO_SQE_PROVIDE);
+    CHECK(rejected(r) == -EINVAL);
+    r = rec(VSR_IO_SQE_GETDENTS);
+    r.fd = AT_FDCWD;
+    r.addr = ".";
+    r.addr2 = region_memory;
+    r.length = sizeof(region_memory);
     CHECK(rejected(r) == -EINVAL);
 }
 
@@ -715,6 +722,7 @@ static struct vsr_io_sqe sweep_record(uint8_t opcode)
     case VSR_IO_SQE_TIMEOUT:
     case VSR_IO_SQE_CANCEL:
     case VSR_IO_SQE_PROVIDE:
+    case VSR_IO_SQE_GETDENTS:
     default:
         r.addr = region_memory;
         r.length = 8;
@@ -742,13 +750,14 @@ static void test_sweep(void)
                                      VSR_IO_SQE_ACCEPT};
     uint32_t accepted = 0;
 
-    for (uint32_t opcode = 0; opcode <= VSR_IO_SQE_PROVIDE + 1; ++opcode) {
+    for (uint32_t opcode = 0; opcode <= VSR_IO_SQE_GETDENTS + 1; ++opcode) {
         for (uint32_t flags = 0; flags < 128; ++flags) {
             struct vsr_io_sqe r = sweep_record((uint8_t)opcode);
             struct io_uring_sqe sqe;
             bool fixed = (flags & VSR_IO_SQE_FIXED_BUFFER) != 0;
             bool select = (flags & VSR_IO_SQE_BUFFER_SELECT) != 0;
-            /* PROVIDE is never an SQE; FILES_UPDATE takes no fixed file. */
+            /* PROVIDE and GETDENTS are never an SQE; FILES_UPDATE takes no
+             * fixed file. */
             bool invalid = opcode >= VSR_IO_SQE_PROVIDE || flags >= 64 ||
                            (opcode == VSR_IO_SQE_FILES_UPDATE &&
                             (flags & VSR_IO_SQE_FIXED_FILE)) ||

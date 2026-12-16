@@ -5,6 +5,7 @@
 #include "lib/check.h"
 #include "vsr-sim.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -305,6 +306,55 @@ static int32_t statx_at(struct vsr_sim *sim, struct vsr_io_executor ex, int dir,
     sqe.op_flags = flags;
     sqe.length = STATX_BASIC_STATS;
     return run(sim, ex, &sqe).result;
+}
+
+static struct vsr_io_sqe list_sqe(const char *path, uint64_t *buffer,
+                                  uint32_t length)
+{
+    struct vsr_io_sqe sqe = make_sqe(VSR_IO_SQE_GETDENTS, VSR_SIM_ROOT, 0x60);
+
+    sqe.addr = path;
+    sqe.addr2 = buffer;
+    sqe.length = length;
+    return sqe;
+}
+
+/* Whether `size` bytes of entries are exactly the names in `expected`, in
+ * any order. Each name there has a space after it. */
+static bool listed(const uint64_t *buffer, int32_t size, const char *expected)
+{
+    const unsigned char *bytes = (const unsigned char *)buffer;
+    const size_t header = offsetof(struct vsr_io_dirent, name);
+    size_t total = 0;
+
+    CHECK(size >= 0);
+    for (int32_t at = 0; at < size;) {
+        struct vsr_io_dirent entry;
+        char name[VSR_SIM_NAME_BYTES + 1];
+        const char *found;
+
+        memcpy(&entry, bytes + at, header);
+        CHECK(entry.length > header && entry.length <= size - at);
+        (void)snprintf(name, sizeof(name), "%s ",
+                       (const char *)bytes + at + header);
+        found = strstr(expected, name);
+        if (found == NULL || (found != expected && found[-1] != ' ')) {
+            return false;
+        }
+        total += strlen(name);
+        at += entry.length;
+    }
+    return total == strlen(expected);
+}
+
+/* Lists the directory in one record. */
+static bool lists(struct vsr_sim *sim, struct vsr_io_executor ex,
+                  const char *path, const char *expected)
+{
+    uint64_t buffer[64];
+    struct vsr_io_sqe sqe = list_sqe(path, buffer, sizeof(buffer));
+
+    return listed(buffer, run(sim, ex, &sqe).result, expected);
 }
 
 static int32_t timeout_ns(struct vsr_sim *sim, struct vsr_io_executor ex,
@@ -1970,6 +2020,64 @@ static void test_directories(void)
     vsr_sim_destroy(sim);
 }
 
+/* GETDENTS (decisions/directory-listing) shows the names its completion
+ * finds, not those of its submission, and after a crash those the crash
+ * left. */
+static void test_listing(void)
+{
+    struct vsr_sim_faults faults;
+    struct vsr_sim *sim;
+    struct vsr_io_executor ex;
+    struct vsr_io_sqe sqe;
+    struct vsr_io_cqe cqe;
+    uint64_t buffer[64];
+
+    memset(&faults, 0, sizeof(faults)); /* A crash keeps nothing unsynced. */
+    sim = make_world(seed, 1, &faults);
+    ex = vsr_sim_executor(sim, 0);
+    CHECK(lists(sim, ex, "/", ""));
+    put(sim, ex, "a", 0, 0);
+    put(sim, ex, "b", 0, 0);
+
+    /* A rename and an unlink submitted after the listing, and done before
+     * its latency elapses, are in it; a later create is not. */
+    faults.disk.latency_min_ns = 10 * MS;
+    faults.disk.latency_max_ns = 10 * MS;
+    vsr_sim_set_faults(sim, &faults);
+    sqe = list_sqe("/", buffer, sizeof(buffer));
+    submit(ex, &sqe, 1);
+    faults.disk.latency_min_ns = 2 * MS;
+    faults.disk.latency_max_ns = 2 * MS;
+    vsr_sim_set_faults(sim, &faults);
+    CHECK(rename_at(sim, ex, "a", "c") == 0);
+    CHECK(unlink_at(sim, ex, "b", 0) == 0);
+    faults.disk.latency_min_ns = 10 * MS;
+    faults.disk.latency_max_ns = 10 * MS;
+    vsr_sim_set_faults(sim, &faults);
+    sqe = make_sqe(VSR_IO_SQE_MKDIRAT, VSR_SIM_ROOT, 0x61);
+    sqe.addr = "d";
+    sqe.length = 0755;
+    submit(ex, &sqe, 1);
+    cqe = wait_one(sim, ex);
+    CHECK(cqe.user_data == 0x60 && listed(buffer, cqe.result, "c "));
+    cqe = wait_one(sim, ex);
+    CHECK(cqe.user_data == 0x61 && cqe.result == 0);
+    CHECK(lists(sim, ex, "/", "c d "));
+
+    /* A crash undoes a create and a rename that no fsync covers. */
+    fsync_dir(sim, ex, "/");
+    put(sim, ex, "e", 0, 0);
+    CHECK(rename_at(sim, ex, "c", "f") == 0);
+    CHECK(lists(sim, ex, "/", "d e f "));
+    vsr_sim_crash(sim, 0);
+    ex = vsr_sim_restart(sim, 0);
+    CHECK(lists(sim, ex, "/", "c d "));
+
+    sqe = list_sqe("/", NULL, 4096);
+    CHECK(run(sim, ex, &sqe).result == -EFAULT);
+    vsr_sim_destroy(sim);
+}
+
 /* ------------------------------------------------------------------------
  * Reproducibility: a fault-heavy scenario hashed through the trace
  * --------------------------------------------------------------------- */
@@ -2858,6 +2966,7 @@ int main(int argc, char **argv)
     test_crash_names_rules();
     test_crash_names_replay();
     test_directories();
+    test_listing();
     test_contract_details();
     test_reproducibility();
     test_aborts();

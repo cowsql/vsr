@@ -1605,11 +1605,13 @@ static void check_record(const struct transaction *t,
         check_change(t, &t->changes[i], &changes[i], reference_frame, limits);
     }
 
-    /* Below the limit is EINVAL, not END: the header is well formed. */
+    /* A limit below the length is ELIMIT, with the header: its CRC is good. */
     vsr_io_cursor_init_one(&cursor, reference_frame, written);
+    memset(&header, 0, sizeof(header));
     CHECK(vsr_io_codec_get_record(&cursor, written - 8, &header, &kind) ==
-          VSR_EINVAL);
-    CHECK(cursor.position == 0);
+          VSR_ELIMIT);
+    CHECK(kind == VSR_IO_SCAN_RECORD && cursor.position == 48);
+    CHECK(header.length == written && header.flushed == flushed);
     /* Short: fewer than 48 bytes is END; a whole header with a short
      * payload passes get_record and fails check_record. */
     vsr_io_cursor_init_one(&cursor, reference_frame, 47);
@@ -1919,12 +1921,23 @@ static void test_superblock(void)
     block[4095] = 0;
     CHECK(vsr_io_codec_get_superblock(block, 104, &out) == VSR_OK);
     CHECK(vsr_io_codec_get_superblock(block, 103, &out) == VSR_EINVAL);
-    /* No other format is read, the one before this least of all. */
+    /* Only its own block counts, not what was read behind it. */
+    in.block_bytes = 2048;
+    vsr_io_codec_put_superblock(&in, block, 2048);
+    block[2048] = 1;
+    CHECK(vsr_io_codec_get_superblock(block, sizeof(block), &out) == VSR_OK);
+    block[2047] = 1;
+    CHECK(vsr_io_codec_get_superblock(block, sizeof(block), &out) ==
+          VSR_EINVAL);
+    /* Another format is told by its CRC, whatever follows it. */
     for (uint32_t format = 1; format <= 3; format += 2) {
         vsr_io_put_u32(block + 4, format);
-        vsr_io_put_u32(block + 96, vsr_io_crc32c(0, block, 96));
         CHECK(vsr_io_codec_get_superblock(block, sizeof(block), &out) ==
               VSR_EINVAL);
+        vsr_io_put_u32(block + 96, vsr_io_crc32c(0, block, 96));
+        CHECK(vsr_io_codec_get_superblock(block, sizeof(block), &out) ==
+                  VSR_OK &&
+              out.format == format);
     }
 }
 
@@ -2001,6 +2014,20 @@ static void check_segment(const struct vsr_limits *limits, int mode,
         CHECK(same_checkpoint(state.checkpoint, checkpoint));
     } else {
         CHECK(checkpoint == NULL);
+    }
+    /* A state above a limit still says which segment it is of. */
+    if (state.checkpoint != NULL && state.checkpoint->manifest.size > 0) {
+        struct vsr_limits tight = *limits;
+
+        tight.manifest_bytes = (uint32_t)state.checkpoint->manifest.size - 1;
+        memset(&decoded, 0, sizeof(decoded));
+        checkpoint = NULL;
+        vsr_io_bump_init(&region, region_memory, limit);
+        CHECK(vsr_io_codec_get_segment(reference_frame, header_bytes, &tight,
+                                       &region, &decoded, &identity, &hard,
+                                       &checkpoint) == VSR_ELIMIT);
+        CHECK(decoded.generation == 0x2222 && decoded.segment == 3 &&
+              checkpoint == NULL);
     }
     /* Corruption: every byte of the meaningful part, a nonzero tail, a
      * length beyond the area, a truncated area. */
@@ -2082,6 +2109,76 @@ static void test_segments(void)
                                    &written) == VSR_EINVAL);
 }
 
+/* The names read back: the id of a clients file with what follows it, and
+ * the suffix of a file set aside. Each name is a buffer of its size, so a
+ * read past its end is seen. */
+static void file_names(void)
+{
+    static const struct {
+        const char *name;
+        const char *rest; /* NULL: not the name of a clients file. */
+    } names[] = {
+        {"clients-0123456789abcdef00000000fedcba98", ""},
+        {"clients-0123456789abcdef00000000fedcba98.tmp", ".tmp"},
+        {"clients-0123456789abcdef00000000fedcba98a", "a"},
+        {"clients-0123456789abcdef00000000fedcba9", NULL},
+        {"clients-0123456789abcdeF00000000fedcba98", NULL},
+        {"clients-0123456789abcdef00000000fedcba9g", NULL},
+        {"client-", NULL},
+        {"clients-", NULL},
+        {"log", NULL},
+        {"", NULL},
+    };
+    static const struct {
+        const char *text;
+        uint64_t suffix; /* 0: not a suffix. */
+    } suffixes[] = {
+        {".0123456789abcdef", 0x0123456789abcdefu},
+        {".ffffffffffffffff", UINT64_MAX},
+        {".0000000000000000", 0},
+        {".0123456789abcde", 0},
+        {".0123456789abcdef0", 0},
+        {".0123456789ABCDEF", 0},
+        {"0123456789abcdef", 0},
+        {".", 0},
+        {"", 0},
+    };
+    char text[VSR_IO_ASIDE_SUFFIX_BYTES];
+
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+        size_t size = strlen(names[i].name) + 1;
+        char *name = malloc(size);
+        const char *rest = NULL;
+        struct vsr_id id = {0, 0};
+
+        CHECK(name != NULL);
+        memcpy(name, names[i].name, size);
+        CHECK(vsr_io_codec_get_clients_name(name, &id, &rest) ==
+              (names[i].rest != NULL));
+        if (names[i].rest != NULL) {
+            CHECK(id.hi == 0x0123456789abcdefu && id.lo == 0xfedcba98u);
+            CHECK(strcmp(rest, names[i].rest) == 0);
+        }
+        free(name);
+    }
+    for (size_t i = 0; i < sizeof(suffixes) / sizeof(suffixes[0]); ++i) {
+        size_t size = strlen(suffixes[i].text) + 1;
+        char *copy = malloc(size);
+        uint64_t suffix = 0;
+
+        CHECK(copy != NULL);
+        memcpy(copy, suffixes[i].text, size);
+        CHECK(vsr_io_codec_get_aside_suffix(copy, &suffix) ==
+              (suffixes[i].suffix != 0));
+        free(copy);
+        if (suffixes[i].suffix != 0) {
+            CHECK(suffix == suffixes[i].suffix);
+            vsr_io_codec_aside_suffix(suffix, text);
+            CHECK(strcmp(text, suffixes[i].text) == 0);
+        }
+    }
+}
+
 static void test_clients_file(void)
 {
     const struct vsr_limits *limits = &limit_sets[2];
@@ -2102,6 +2199,7 @@ static void test_clients_file(void)
                               name);
     CHECK(strcmp(name, "clients-0123456789abcdef00000000fedcba98") == 0);
     CHECK(strlen(name) + 1 == VSR_IO_CLIENTS_NAME_BYTES);
+    file_names();
 
     arena_reset();
     builder_init(&b, limits, 2, -1);

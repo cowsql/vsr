@@ -18,6 +18,7 @@
 #include "vsr-io.h"
 
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -410,6 +411,72 @@ static int32_t fixed_io(struct fixture *f, uint8_t opcode, int fd,
     r.offset = offset;
     r.buffer_index = index;
     return run(f, r);
+}
+
+/* Descriptors of this process. */
+static uint32_t open_descriptors(void)
+{
+    DIR *dir = opendir("/proc/self/fd");
+    uint32_t count = 0;
+
+    CHECK(dir != NULL);
+    while (readdir(dir) != NULL) {
+        count++;
+    }
+    CHECK(closedir(dir) == 0);
+    return count;
+}
+
+/* GETDENTS, which the executor runs itself: what the kernel's getdents64
+ * gives, more of them in one batch than the SQ holds, and no descriptor left
+ * open by a listing that succeeds, that cannot open the directory, that
+ * cannot seek in it, or that cannot read it. */
+static void test_list_directory(void)
+{
+    struct vsr_io_uring_options o = options();
+    struct fixture f;
+    struct directory dir;
+    struct vsr_io_sqe batch[40];
+    struct vsr_io_sqe r;
+    uint64_t buffer[64];
+    int32_t whole;
+    uint32_t before;
+    int fd;
+
+    CHECK(open_fixture(&f, &o) == 0);
+    make_directory(&dir);
+    fd = openat(dir.fd, "data", O_CREAT | O_RDWR | O_CLOEXEC, 0644);
+    CHECK(fd >= 0 && close(fd) == 0);
+    before = open_descriptors();
+    r = rec(VSR_IO_SQE_GETDENTS, 80);
+    r.fd = dir.fd;
+    r.addr = ".";
+    r.addr2 = buffer;
+    r.length = sizeof(buffer);
+    whole = run(&f, r);
+    CHECK(whole > 0);
+    for (uint32_t i = 0; i < 40; ++i) {
+        batch[i] = r;
+        batch[i].user_data = 100 + i;
+    }
+    submit(&f, batch, 40);
+    for (uint32_t i = 0; i < 40; ++i) {
+        CHECK(take(&f, 100 + i).result == whole);
+    }
+    CHECK(open_descriptors() == before);
+    r.addr = "missing";
+    CHECK(run(&f, r) == -ENOENT);
+    r.addr = "data";
+    CHECK(run(&f, r) == -ENOTDIR);
+    r.addr = ".";
+    r.length = 16;
+    CHECK(run(&f, r) == -EINVAL);
+    r.length = sizeof(buffer);
+    r.offset = UINT64_MAX;
+    CHECK(run(&f, r) == -EINVAL);
+    CHECK(open_descriptors() == before);
+    remove_directory(&dir);
+    close_fixture(&f);
 }
 
 static void test_files(void)
@@ -1696,6 +1763,7 @@ int main(void)
         test_layout();
         test_basics();
         test_files();
+        test_list_directory();
         test_network();
         test_timeouts();
         test_wake();

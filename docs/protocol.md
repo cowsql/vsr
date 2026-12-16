@@ -123,12 +123,15 @@ readiness. Application reconstruction precedes normal service on a full member.
 In durable mode a member whose record is NORMAL, VIEW_CHANGE, or TRANSITIONING
 restores that state from its own store without quorum recovery. Missing state
 requires quorum recovery. A store whose identity names another cluster,
-replica, or durability, or any store found by a NEW or JOIN start, fences the
-instance with `VSR_FAILURE_IDENTITY`; recovered state that is well-formed but
+replica, or durability, one that the adapter refuses as written under other
+options, or any store found by a NEW or JOIN start, fences the instance with
+`VSR_FAILURE_IDENTITY`; recovered state that is well-formed but
 inconsistent (bounds, a NORMAL record whose last normal view differs from its
 view, a boundary beyond commitment outside a transferring record) fences it
 with `VSR_FAILURE_STORAGE`. Rolling a store back behind acknowledged durability
-is outside the storage contract. A replica in neither group of its
+is outside the storage contract. A damaged store counts as a lost one once the
+adapter has taken it out of use: the member owes the quorum recovery below, and
+counts against `f` until it completes. A replica in neither group of its
 configuration is a learner: with a store it resumes nonvoting warm-up in the
 persisted warming role, and without one it warms up from its seed again in the
 role its start names. It never recovers from a group it does not belong to and
@@ -160,7 +163,8 @@ view or epoch invalidates incompatible responses and restarts validation.
 The recovering member installs the selected checkpoint/log and restores client
 and application state before participation. A recovering would-be primary
 cannot recover from itself; peers must advance to another view. If `f=0`, an
-absent or replicated-mode store cannot obtain `n` responses from `n-1` peers.
+absent or replicated-mode store cannot obtain `n` responses from `n-1` peers,
+and the member stays RECOVERING.
 Durable recovery with intact storage remains possible. A new cluster requires
 explicit NEW startup with a new cluster identity and common genesis state.
 

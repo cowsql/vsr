@@ -158,8 +158,9 @@ Otherwise it:
 1. applies the batch's `PROVIDE` records;
 2. allocates one operation for each other record, with the next world
    sequence, links each record that follows a `LINK` record to its
-   predecessor, emits a submit trace event and copies what the record
-   points at (a `LINK` on the batch's last record links nothing);
+   predecessor (never a `GETDENTS`, nor a record to one), emits a submit
+   trace event and copies what the record points at (a `LINK` on the
+   batch's last record links nothing);
 3. starts every record that is not waiting for a predecessor, in batch
    order;
 4. records `want`, `min_wait_ns`, `deadline_ns`, and the node clock as the
@@ -466,6 +467,10 @@ removed one `-ENOENT`, and `FIXED_FILE` on a path record `-EINVAL`.
   `stx_blksize`, which is the block size. With `AT_EMPTY_PATH` and an
   empty path it reports the descriptor itself. A null result buffer is
   `-EFAULT`.
+- `GETDENTS` lists a directory's names as they are when its latency
+  elapses, without `.` and `..`
+  ([decisions/directory-listing](decisions/directory-listing.md)). A null
+  buffer is `-EFAULT`.
 
 A data record applies its effect when its latency elapses. The latency is
 drawn from `[latency_min_ns, latency_max_ns]`, or from the fsync range for

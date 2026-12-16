@@ -12,7 +12,7 @@
 
 /*
  * A world of engines for the integration tests (tests/integration/engine,
- * streams, snapshots, crash_points, uring_faults) and
+ * streams, snapshots, crash_points, restart, uring_faults) and
  * tests/regression/compare_load_order
  * (docs/design/harnesses.md): up to IOW_NODES nodes, each one process-like
  * engine (struct vsr_io) over its own executor, running real cores
@@ -45,7 +45,8 @@
  * a caller stream), and keeps its leases until their RELEASE op. It holds
  * an image per snapshot id from the CAPTURE or FETCH to the DROP, and an
  * INSTALL, like the checkpoint a full member's recovery names, must find
- * its image held (oracle W7).
+ * its image held (oracle W7), but for one that the test took with
+ * iow_image_fault.
  *
  * Crashes: iow_crash abandons the node's engine memory after vsr_sim_crash
  * (or the ring's deinit), never calling the engine again, as a process
@@ -89,7 +90,7 @@
 #define IOW_REGION_BASE 2u
 #define IOW_GROUP 1u
 #define IOW_CALLER_SLOT 4u /* The caller's own file, below the engine's. */
-#define IOW_ROOT_SLOT 5u   /* iow_sync_root's directory, while it runs. */
+#define IOW_ROOT_SLOT 5u   /* iow_sync_root's and iow_make_file's. */
 #define IOW_MS UINT64_C(1000000)
 #define IOW_STREAM_MAGIC UINT32_C(0x53574F49) /* "IOWS" */
 #define IOW_FILE_SEED UINT64_C(0xF11E)
@@ -116,7 +117,8 @@ struct iow_lease {
 /* An image the application holds. */
 struct iow_snapshot {
     bool used;
-    bool synced; /* A SNAPSHOT_SYNC completed OK: a crash keeps it. */
+    bool synced;   /* A SNAPSHOT_SYNC completed OK: a crash keeps it. */
+    int32_t fault; /* iow_image_fault's: not held, and what INSTALL says. */
     struct vsr_id id;
     uint64_t op;
     uint64_t digest;
@@ -160,6 +162,7 @@ struct iow_app {
     uint64_t fetches;
     uint64_t fetches_ok;
     uint64_t installs;
+    uint64_t image_faults;   /* Those iow_image_fault made fail. */
     struct vsr_id installed; /* The last INSTALL's checkpoint; zero: none. */
     uint64_t syncs;
     uint64_t drops;
@@ -442,6 +445,10 @@ bool iow_node_closed(void *node);
  * engine's memory is abandoned; restart: a new executor and engine. */
 void iow_crash(struct iow_node *n);
 void iow_restart(struct iow_node *n);
+/* The application of a crashed node loses its image of snapshot `id`
+ * (VSR_IO_NOT_FOUND) or finds it damaged (VSR_IO_CORRUPT): every INSTALL of it
+ * answers with `status`, after another crash too, until a FETCH brought it. */
+void iow_image_fault(struct iow_app *app, struct vsr_id id, int32_t status);
 /* Simulation: `event` sees every record the node's engine submits and every
  * completion of one, until iow_watch_end. Once it returned true the loop
  * halts as soon as it has control: iow_round returns right after the
@@ -497,6 +504,13 @@ void iow_make_directory(struct iow_node *n, const char *path);
  * application must before it attaches. A world whose unsynced_keep_ppm is
  * below 1000000 needs it: a crash may lose a store's directory otherwise. */
 void iow_sync_root(struct iow_node *n);
+/* Simulation: unlinks a file of the node through its executor, as an operator
+ * who makes room, or a disk that lost the file. No fsync covers it. */
+void iow_unlink(struct iow_node *n, const char *path);
+/* Simulation: a new file of these bytes in a directory, through the node's
+ * executor; the bytes and the name are on media. */
+void iow_make_file(struct iow_node *n, const char *directory, const char *name,
+                   const void *bytes, uint32_t size);
 
 /* The loop. iow_iterate is one iteration of vsr-io.h's loop for a node;
  * iow_round runs every ready node once and advances the simulation (or

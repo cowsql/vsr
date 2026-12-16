@@ -11,12 +11,13 @@ does with them at open and when it reuses space:
 
 - the `log` file: its superblocks, segment headers, records and PADs;
 - the `clients-<id>` files that hold the checkpoints' client tables;
-- how an open creates a missing log or recovers an existing one;
+- how the store creates a log, and how it scans one to recover it;
 - when a segment slot frees for reuse.
 
-[store.md](store.md) holds the store's design in memory: the tail ring, the
-write pipeline and the indexes. [snapshot.md](snapshot.md) holds the module
-that writes, reads and fetches the clients files.
+[store-open.md](store-open.md) says which log an open recovers, refuses or
+sets aside. [store.md](store.md) holds the store's design in memory: the tail
+ring, the write pipeline and the indexes. [snapshot.md](snapshot.md) holds the
+module that writes, reads and fetches the clients files.
 
 Every layout is little-endian. Every structure is a multiple of 8 bytes
 and every variable part is padded to 8 with zeros. Two trailing u32 CRCs
@@ -54,11 +55,13 @@ continues the CRC of the bytes before it.
    past it may survive in later blocks. The run and `flushed` rules keep
    those, and a record left in a reused slot, out of the chain
    (decisions/log-format).
-4. Every record carries `flushed`, the durable sequence acknowledged when
-   it was packed. The superblocks and segment headers carry a
-   `durable_floor`. Recovery reports `CORRUPT` when its chain ends below
-   the greatest of these it finds: in any valid record or header of the
-   generation, and in the superblock it takes (decisions/durable-floor).
+4. Every record carries `flushed`, the store's `durable` when it was
+   packed: the last sequence a SYNC acknowledged or, in replicated mode, the
+   last one on media. The superblocks and segment headers carry a
+   `durable_floor`. Recovery takes the log for damaged when its chain ends
+   below the greatest of these it finds: in any valid record or header of
+   the generation, and in the superblock it takes
+   (decisions/durable-floor).
 5. Recovery makes the recovered prefix durable before it reports it, and
    writing resumes after the last valid record, never at or below it
    (decisions/recovery-flush-and-resume).
@@ -141,9 +144,10 @@ block 0 and copy B at the start of block 1. The rest of each block is zero.
 | 96 | `crc` | 4 | Over bytes [0, 96) |
 | 100 | `reserved` | 4 | Zero |
 
-A copy is valid when its magic, format and CRC match and its `reserved`
-field and the rest of its block are zero (`vsr_io_codec_get_superblock`).
-Recovery takes the valid copy with the greater revision.
+A copy is valid when its magic and CRC match and, in this format, its
+`reserved` field and the rest of its block are zero
+(`vsr_io_codec_get_superblock`). Recovery takes the valid copy with the
+greater revision, and refuses another format.
 
 **Creation** writes both copies in one write of two blocks: revision 1,
 run 1, start segment 1 in slot 0, `slots` equal to `segments`, floor 0 and
@@ -160,10 +164,9 @@ file's current slot count, the current start segment and the store's
   superblock carries the identity;
 - after a growth's FALLOCATE, naming the new slot;
 - after a slot frees, naming the new start segment (see "Freeing");
-- for the idle floor (decisions/durable-floor). After a SYNC raises
-  `durable` above the floor last written, if no record is packed after it
-  for `flush_interval_ns` (100 ms when zero), a write persists the new
-  floor.
+- for the idle floor (decisions/durable-floor): `flush_interval_ns` (100 ms
+  when zero) after `durable` rises above the floor last written, if no
+  record was packed since its last rise.
 
 The store never writes a superblock per transaction, and it writes none
 once a write error has put it in memory-only mode.
@@ -221,8 +224,8 @@ A header is not valid (`vsr_io_codec_get_segment`) when:
 - it has ANCHOR without STATE, another flag bit, or a nonzero `reserved`;
 - its `length` is below 84 or above the header blocks;
 - a byte after `length` is nonzero;
-- its state does not decode within the core limits, or leaves bytes before
-  the CRC.
+- its state does not decode, or leaves bytes before the CRC. One that only
+  a core limit keeps from decoding is told apart (`VSR_ELIMIT`).
 
 Recovery also requires the superblock's generation and a nonzero segment
 number.
@@ -274,9 +277,9 @@ padding. A clients file repeats these bytes (see "Clients file").
 reads its descriptors through `vsr_io_codec_get_change`.
 
 - The header is accepted only when its CRC is good, `count` is 1 to 8,
-  and `length` is a multiple of 8, at least `48 + 24 × count` and at most
-  the record limit below. Its own CRC lets the scanner trust `length`
-  before it reads the payload.
+  and `length` is a multiple of 8 and at least `48 + 24 × count`. Its own
+  CRC lets the scanner trust `length` before it reads the payload. A
+  `length` above the record limit below is told apart (`VSR_ELIMIT`).
 - A descriptor must have the shape its type requires: the `count` in the
   table, and a payload exactly when `length` is nonzero. Its offset must
   be a multiple of 8 and at least 48, and its length a multiple of 8. Each
@@ -404,11 +407,12 @@ each part:
 - The trailer must have the right magic, a zero `reserved`, the right CRC
   and the header's count, and no byte may follow it.
 
-A failed check is `CORRUPT`, and so are a record longer than a slab and a
-file shorter than its size; a read error is `FAILED`. A fetch reports
-`CORRUPT` as `FAILED`, because the damage is the source's
+A failed check is `CORRUPT`, and so is a file shorter than its size. A fetch
+reports `CORRUPT` as `FAILED`, because the damage is the source's
 (decisions/snapshot-fetch). A file that a base load wants but cannot find
-is `CORRUPT`, never an empty table (decisions/base-files).
+is `CORRUPT`, never an empty table (decisions/base-files). A recovery tells
+more than `max_clients` records, or a result longer than `result_bytes`,
+from damage: [store-open.md](store-open.md) "Refusals".
 
 ## Recovery
 
@@ -421,9 +425,13 @@ plus `O_DIRECT` when `direct_io` is set and `O_DSYNC` in DSYNC mode. Each
 step below is one executor record.
 `prepare_recovery` issues them one at a time and passes straight through
 the stages that need no I/O (`enum recovery_stage`).
+[store-open.md](store-open.md) has the rest of an open: what it lists and
+moves, and how it judges a failed operation. "Damaged" and "refused" below
+have its meaning.
 
-**A missing log** (`ENOENT`) is created. Under RECOVER the RECOVERY load
-completes `NOT_FOUND` at once, and the STOREs of a warm-up are held until
+**Creation.** A missing log (`ENOENT`) is created, and so is a new one after
+a damaged log is set aside. Under RECOVER the RECOVERY load completes
+`NOT_FOUND` before the creation, and the STOREs of a warm-up are held until
 the store is READY. Under NEW and JOIN the load completes `NOT_FOUND`
 when the store is READY (decisions/recover-missing-log). Creation makes
 the log under the name `log.tmp`, so that `log` is never half a log
@@ -440,41 +448,38 @@ the log under the name `log.tmp`, so that `log` is never half a log
 7. An FSYNC of the directory. (Its own name is the application's to make
    durable.)
 
-The store is then READY. Any error during creation fences it with
-`FAILED`, and so does an error from the directory's OPENAT, or from the
-log's other than `ENOENT`.
+The store is then READY. A shortage or a lack of room starts the creation
+again at step 1, and from step 6 on repeats the step; any other error fences
+it with `FAILED`.
 
-**An existing log** is recovered under every start mode
-(decisions/stray-store-files). The core itself rejects a recovered row
-under NEW or JOIN, and a log with no records recovers as `NOT_FOUND`
-(decisions/recover-missing-log). The steps:
+**Recovery** of an existing log runs the same steps under every start mode:
 
 1. **Size.** STATX gives the file's size. The `struct statx` lands in the
-   ring, which is scratch until the scan is over.
-2. **Superblocks.** READ both blocks. A read that fails or comes back short
-   is read once more; a second failure is `CORRUPT`. The store keeps the
-   valid copy with the greater revision; no valid copy is `CORRUPT`. These
-   are `CORRUPT` too:
-   - a `block_bytes`, `segment_bytes` or `header_blocks` that differs from
-     what the options and the core limits give;
-   - a zero `start_segment`, `generation` or `slots`;
-   - a file with fewer slots than the superblock names, or a `start_slot`
-     outside the file.
+   ring, which is scratch until the store is READY.
+2. **Superblocks.** READ the start of the file into the ring, as much as
+   [store-open.md](store-open.md) "Refusals" says, and keep the valid copy
+   with the greater revision. A log that it says was written under other
+   options, or that has more slots than `max_segments`, is refused. The log
+   is damaged when:
+   - no copy is valid;
+   - `start_segment`, `generation` or `slots` is zero;
+   - the file has fewer slots than the superblock names, or `start_slot`
+     is outside the file.
 
    The slot count is the file's. A growth that crashed between its
    FALLOCATE and its superblock leaves one more slot than the superblock
-   names; its header is not valid, so the slot is free. A file with more
-   slots than `max_segments` is `FAILED` (`ENOSPC`). The run becomes the
+   names; its header is not valid, so the slot is free. The run becomes the
    superblock's plus one, its `durable_floor` starts the floor F, and the
    next superblock write goes to the other copy.
 3. **Headers.** For every slot, READ its header blocks into a pool slab,
-   decoding the state into the ring as scratch. A read that fails or comes
-   back short is read once more. A valid header of the store's generation,
-   with a nonzero number, makes the slot a candidate: its number,
-   `last_sequence` and run go into the segment table, and its
+   decoding the state into the ring as scratch. A valid header of the
+   store's generation, with a nonzero number, makes the slot a candidate:
+   its number, `last_sequence` and run go into the segment table, and its
    `durable_floor` raises F. Any other slot is free. The next segment
-   number is one above the greatest seen. The start slot must hold a valid
-   header of the start segment, or recovery is `CORRUPT`.
+   number is one above the greatest seen. The log is refused when only a
+   limit keeps the header of a segment from the start on from decoding.
+   Once every header is read, the start slot must hold a valid header of
+   the start segment, or the log is damaged.
 4. **Start state.** The start header gives the store its identity and hard
    state (when STATE is set) and its anchor (when ANCHOR is set). The
    anchor's id is also the client base's id. The header also gives
@@ -494,11 +499,14 @@ under NEW or JOIN, and a log with no records recovers as `NOT_FOUND`
      successor header's run. If its run is above the last record's (above
      the start header's, for the first record), its `flushed` is at least
      the last sequence.
+   - A header with a good CRC and a length above the record limit counts by
+     itself: the log is refused when the chain would take the record.
+     Otherwise its `flushed` raises F, and the sweep goes on behind it.
+   - Under NEW and JOIN the log is refused at the first record the chain
+     takes, or before when the start header has a `last_sequence`.
    - A record the chain takes goes to the indexes through `index_apply`,
-     the function a STORE uses (decisions/index-apply). Valid bytes whose
-     content contradicts the log end the recovery with the status
-     `index_apply` returns: `CORRUPT`, or `FAILED` for an index at
-     capacity.
+     the function a STORE uses (decisions/index-apply). The log is damaged
+     when valid bytes contradict it, and refused when an index is full.
    - After each such record the store names no older revision. It clears the
      op ring below `log_begin` and drops the versions, as a RECLAIM of the
      record's sequence would (decisions/truncate-waits-for-versions). Ops
@@ -507,18 +515,17 @@ under NEW or JOIN, and a log with no records recovers as `NOT_FOUND`
    - A record that straddles the end of the chunk is read again from its
      block, when that makes progress and the slot has the bytes.
    - Anything else at the position is first read once more from its block
-     (`retried`, `retry_offset`). That includes a short or failed read,
-     zero fill, a foreign magic, a bad header or payload, and a record the
-     chain does not take. Only a second verdict at the same position
-     counts.
+     (`retried`, `retry_offset`). That includes zero fill, a foreign magic,
+     a bad header or payload, and a record the chain does not take. Only a
+     second verdict at the same position counts.
    - A verdict inside a block ends only that block. The rest of the block
      is swept, and the chain resumes at the next block boundary
      (decisions/recovery-flush-and-resume). A verdict at a block boundary
      ends the chain's walk of this slot, and the rest of the slot is
      swept.
    - A sweep looks for a PAD or a record at every 8-byte-aligned position.
-     It skips a valid PAD or record whole, and skips a failed read to the
-     next block. Every valid record raises F, whatever its sequence or run.
+     It skips a valid PAD or record whole. Every valid record raises F,
+     whatever its sequence or run.
 6. **Successor.** At the end of a slot's data, the chain moves to a
    successor (decisions/recovery-successor-rule). The candidates are the
    unvisited headers whose `last_sequence` is the last replayed sequence
@@ -526,9 +533,12 @@ under NEW or JOIN, and a log with no records recovers as `NOT_FOUND`
    number wins, its run raises the current run, and step 5 scans it. When
    there is none, every slot not yet visited is swept from its data on,
    whether it is a candidate or a free slot.
-7. **Verdicts.** Recovery is `CORRUPT` in any of these cases:
+7. **Verdicts.** The log is refused when it has more than `max_entries`
+   ops, or when a limit keeps the core from starting from the recovered row
+   (`vsr_validate_recovered`). It is damaged in any of these cases:
+   - the core could not start from the row for another reason: a log with
+     records but no identity or hard state, for one;
    - the last replayed sequence is below F (decisions/durable-floor);
-   - the log has records but no identity or hard state;
    - the superblock carries a nonzero identity that differs from the
      replayed one;
    - some op of `[log_begin, log_end)` has no replayed entry
@@ -543,36 +553,38 @@ under NEW or JOIN, and a log with no records recovers as `NOT_FOUND`
    recovered sequence. The ring starts empty with one extent at that
    resume offset, and the RECLAIM floor is 0.
 8. **Base file.** When the log has records, the role is FULL and the
-   anchor id is nonzero, the store wants the anchor's clients file as the
-   base at `client_base` (`base_wanted`, kind RECOVERY). The snapshot
-   module loads it through `base_begin`, one `base_record` per record and
-   `base_end`, then calls `base_resume` (decisions/base-file-at-recovery).
-   Each file record merges into the client table by request number:
+   anchor id is nonzero, the application first installs its image
+   ([store-open.md](store-open.md) "The application's image"). Then the
+   store wants the anchor's clients file as the base at `client_base`
+   (`base_wanted`, kind RECOVERY). The snapshot module loads it through
+   `base_begin`, one `base_record` per record and `base_end`, then calls
+   `base_resume` (decisions/base-file-at-recovery). Each file record merges
+   into the client table by request number:
    - greater: the file's record replaces the entry's, as a file-only
      record at its file offset;
-   - equal: the ops must agree, or the load is `CORRUPT`; the entry also
+   - equal: the ops must agree, or the file is damaged; the entry also
      points at the file;
    - lower: the log's record stays, and the file does not cover the entry.
 
-   A full table makes the load `FAILED`. `client_base` is lowered below
-   the record of any entry the file does not cover (decisions/base-files),
-   and every client's retained entry is rebuilt. A status other than OK
-   ends the recovery with that status; a missing file is `CORRUPT`. A
-   WITNESS loads no file.
+   `client_base` is lowered below the record of any entry the file does
+   not cover (decisions/base-files), and every client's retained entry is
+   rebuilt. The log is damaged when the file is damaged or missing, and
+   refused when the table is full. A WITNESS loads no file.
 
    During the replay itself, a CLIENTS record updates the table whatever
    its sequence. A RESTORE deletes every entry but those in flight and
-   makes its id the base at its own sequence. A PUBLISH of an id other than the current base makes
-   that id the base at its own sequence.
+   makes its id the base at its own sequence. A PUBLISH of an id other than
+   the current base makes that id the base at its own sequence.
 9. **Durable.** In FDATASYNC mode the log is flushed first, because the
    records read may still be only in the page cache. Then the superblock
    is written with the new run, the file's slot count, the unchanged start
    segment and `durable_floor` equal to the recovered sequence. In
    FDATASYNC mode it is flushed again, so the new run is on media before
-   any record carries it (decisions/recovery-flush-and-resume). Last, in
-   both modes, an FSYNC of the directory puts the log's name on media,
-   which the process that created it may not have done
-   (decisions/log-created-aside). A failed flush or write is `FAILED`.
+   any record carries it (decisions/recovery-flush-and-resume). Under
+   RECOVER the strays are then unlinked (decisions/stray-store-files).
+   Last, in both modes, an FSYNC of the directory puts the log's name on
+   media, which the process that created it may not have done
+   (decisions/log-created-aside).
 10. **Ready.** The store becomes READY. The RECOVERY load completes
     `NOT_FOUND` when the log has no records. Otherwise it completes with
     `vsr_recovered{identity, sequence, log_begin, log_end, hard, anchor or
@@ -592,7 +604,9 @@ A fence during recovery releases the slab when that read completes.
 - the `appended` sequence of every version a TRUNCATE replaced and the
   store still keeps;
 - `reclaimed`, the RECLAIM revision as far as it applies;
-- `client_base_floor + 1`;
+- `client_base_floor + 1`, only while `clients_sequence`, the sequence of the
+  last CLIENTS change, is above `client_base_floor`: with none above it, the
+  base file holds every client's record;
 - `capture_floor`: while a capture runs, the oldest sequence among the log
   records it copies.
 
@@ -671,26 +685,12 @@ slot (open/store-slot-fail-transient-holds).
 
 ## Failure handling
 
-- **`CORRUPT`** fences the replica. Recovery returns it for:
-  - no valid superblock, or a superblock read that fails twice;
-  - a superblock whose geometry differs from the options;
-  - a start slot without its start segment;
-  - a chain that ends below F;
-  - valid bytes that contradict the log;
-  - a log with records but no identity or hard state, or an identity the
-    superblock contradicts;
-  - a recovered log with an op it did not replay;
-  - a damaged or missing base file.
-- **`FAILED`** fences too. It covers I/O and capacity errors: the first
-  OPENAT's error other than `ENOENT`, any error during creation, a STATX,
-  a flush or a superblock write that fails during recovery, more slots
-  than `max_segments`, an index or the client table at capacity during
-  replay or the base load, and a failed growth FALLOCATE.
+- **During an open**, [store-open.md](store-open.md) says what each failure
+  does: "Refusals", "Damage" and "Shortages and errors".
+- **A failed growth FALLOCATE** once the store is READY fences with
+  `FAILED`.
 - **A torn tail** is not an error. A bad record above F ends the chain,
   and the transactions in it were never acknowledged durable.
-- **A transient read error** costs one re-read. The superblocks, every
-  header and every range the chain replays are read twice before they are
-  judged. A sweep skips a failed read to the next block without a re-read.
 - **A write error** once the store is READY fences under
   `VSR_IO_WRITE_ERROR_FENCE`. Under `VSR_IO_WRITE_ERROR_CONTINUE` it puts
   the store in memory-only mode: no further writes, no superblock, and
@@ -705,14 +705,17 @@ slot (open/store-slot-fail-transient-holds).
   returns. It knows the names `log` and `log.tmp`, and which of them are on
   media.
   - Creation: `test_create` (the records and their order, in both sync
-    modes), `test_create_failures` (each record failed in turn, under both
-    policies), `test_create_crash` (a crash after each record issued and
+    modes), `test_create_failures` (each record failed in turn with an
+    error that is no shortage, under both policies), `test_create_crash` (a crash after each record issued and
     completed, losing what no flush covers, with the name changes kept and
     lost), `test_create_leftover` (a `log.tmp` of an earlier crash) and
     `test_recover_missing`.
   - Opening: `test_open_existing`, `test_create_two_slots`,
     `test_open_no_slot`, and the directory's FSYNC that ends every recovery
     (`test_recover_names`, `test_recover_unsynced_name`).
+  - Failed operations of an open: `test_open_shortages`,
+    `test_open_delays`, `test_open_unreadable`, `test_open_errors`,
+    `test_open_stop` and `test_open_base_retry`.
   - Superblock writes: `test_growth`, `test_idle_superblock`,
     `test_state_headers`, and the `test_short_superblock_*` cases.
   - Freeing: `test_free_segments`, `test_freeing_flush`,
@@ -721,10 +724,10 @@ slot (open/store-slot-fail-transient-holds).
   - Recovery: `test_recover_prefixes` (every prefix of a scripted log with
     segments, wraps, growth and freeing, compared with the pre-crash
     indexes, then more STOREs and a second recovery), `test_recover_torn`,
-    `test_recover_floor`, `test_recover_stale`, `test_recover_superblocks`,
+    `test_recover_floor`, `test_replicated_damage` (the floor without a
+    SYNC), `test_recover_stale`, `test_recover_superblocks`,
     `test_recover_reread`, `test_recover_modes` and `test_recover_splice`.
-    The `test_review_*` cases add unreadable headers, crashes during
-    recovery, unreplayed ops, scan gaps, the successor rules, header
+    The `test_review_*` cases add crashes during recovery, unreplayed ops, scan gaps, the successor rules, header
     floors and short files.
 - `tests/fuzzy/recovery.c` runs the same harness's random walk under
   libFuzzer. It builds logs through STOREs, SYNCs, RECLAIMs, LOADs and
@@ -733,6 +736,7 @@ slot (open/store-slot-fail-transient-holds).
 - `tests/integration/crash_points.c` crashes a real replica at every
   record of its engine, creation, checkpoints and a fetch included. Each
   time the log is absent or recovers, with the checkpoint it names whole.
+  [store-open.md](store-open.md) "Tests" has its starts over damaged files.
 - `tests/unit/codec.c` covers the encoders and decoders of these layouts,
   and `tests/unit/snapshot.c` covers the clients file's writer and readers.
 
@@ -740,18 +744,16 @@ slot (open/store-slot-fail-transient-holds).
 
 - Recovery reads every slot of the file, not just the live data
   (open/store-recovery-reads-whole-log).
-- A superblock read that fails twice, or a re-read that stays short, is
-  reported as damage (open/store-recovery-read-errors-as-damage).
 - The log is a file, never a block device (open/store-block-devices).
 - A failed growth FALLOCATE fences the store even under
   `VSR_IO_WRITE_ERROR_CONTINUE` (open/store-growth-failure-fences).
-- Stray `clients-*` files are neither refused nor unlinked
-  (open/store-stray-clients-files).
 - A foreign base file may lack a record freed under the previous base
   (open/store-foreign-base-uncovered-record).
 - The client-table merge compares an equal request number by its op only
   (open/store-client-equal-number-op-only).
 - A RECLAIM far ahead of the SYNCs makes the store flush for slots
   (open/store-reclaim-flush-cadence).
+- A log that fills between two checkpoints fails the replica, and so does
+  every later start (open/store-full-log-fails-every-start).
 - Media corruption of the last flushed records, before their floor reaches
   the media, reads as a torn tail (the residual of decisions/durable-floor).

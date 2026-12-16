@@ -91,7 +91,7 @@ The file's byte layout is in [store-format.md](store-format.md), section
 | CAPTURE | Generates the id, snapshots the client table, writes `clients-<id>` | Freezes its state and returns its manifest with that id |
 | SNAPSHOT_SYNC | `FSYNC DATASYNC` of the file, then `FSYNC` of the directory | Makes its own files durable |
 | FETCH | Pulls `clients-<id>.tmp` from the peer, verifies it, renames it | Pulls its image over a caller stream or any channel |
-| INSTALL | None: the engine forwards it untouched | Loads its image at the checkpoint's op |
+| INSTALL | None: the engine forwards it, and issues a recovery's first one itself ([store-open.md](store-open.md) "The application's image") | Loads its image at the checkpoint's op |
 | DROP | Holds the op until the media allow it; after the caller's half, unlinks `clients-<id>` once no served stream reads it | Deletes its files once its own readers drain |
 
 The engine routes CAPTURE, FETCH, SYNC and DROP to
@@ -385,10 +385,10 @@ file. An entry made for an unknown id is freed then.
 The store asks for a clients file through `vsr_io_store_base_wanted`
 (decisions/base-files, decisions/base-file-at-recovery). It asks for a held
 RESTORE, for a PUBLISH of an id that is neither `last_capture` nor the
-current base, and for the recovered anchor. It asks only when the role is
-FULL. The module's poll starts the load itself with
-`vsr_io_snapshots_load_base(id, sequence)` while the reader is idle, so
-the engine has nothing to call.
+current base, and for the recovered anchor, once the application has
+installed its image. It asks only when the role is FULL. The module's poll
+starts the load itself with `vsr_io_snapshots_load_base(id, sequence)` while
+the reader is idle, so the engine has nothing to call.
 
 The load returns `EINVAL` for a zero id. It returns `RETRY` in any of these
 cases, and the poll retries it:
@@ -396,7 +396,8 @@ cases, and the poll retries it:
 - the module is closed;
 - the reader is busy;
 - the entry has a job, or is being written, fetched or dropped;
-- no slab, engine file slot or entry is free.
+- no slab, engine file slot or entry is free. A recovery without a file slot
+  waits for one as for any shortage of its open, through `base_resume`.
 
 Otherwise it calls `vsr_io_store_base_begin` and runs a LOAD job on the
 entry:
@@ -407,7 +408,9 @@ entry:
    slab's free room or the bytes left.
 
 The reader parses each read as a FETCH's does, and also bounds each record
-by the bytes left before the trailer. Each record goes to
+by the bytes left before the trailer. It reads a record longer than
+`result_bytes` on to its CRC, over as many reads as it takes: only the CRC
+tells a file of other limits from a damaged one. Each record goes to
 `vsr_io_store_base_record`. The load ends when it has read the file's
 size; the reader must then have passed the trailer.
 
@@ -437,7 +440,8 @@ frame (decisions/snapshot-stream-hooks). The module checks, in order:
 1. The request must have the current version and kind `CLIENTS`.
 2. The replica is found by cluster (`vsr_io_engine_replica`, which skips
    a stopping replica) and must have the requested replica id.
-3. The module must be open and the entry servable (invariant 7).
+3. The module must be open, the store `READY` and the entry servable
+   (invariant 7).
 4. The stream's serve must be free.
 
 A failed check of the first three answers `NOT_FOUND`, of the last
@@ -639,6 +643,12 @@ status is decided as follows.
   - `FAILED` for any other open error (a name that does not fit
     included), a `STATX` or read error, a read longer than the slab's
     room, or `ELIMIT`.
+
+  A recovery's load tells more apart, as [store-open.md](store-open.md)
+  "Refusals" and "Shortages and errors" say: `RETRY` for a shortage, after
+  which the store asks for the file again; `CORRUPT` for a range that four
+  reads could not bring, each after a wait of the store's
+  (`vsr_io_store_wait`); `REFUSED` for a file over the configured limits.
 - **Serving**: `NOT_FOUND` as above, or for an open's `ENOENT`. `FAILED`
   for any other open error, a name that does not fit, a refused FILE
   write, or a serve entry still in use. `RETRY` when no engine file slot
@@ -666,6 +676,9 @@ status is decided as follows.
   - multi-chunk fetches, and every failure status on both sides of a
     library stream;
   - base loads for RESTORE, PUBLISH and recovery, and their failures;
+  - a recovery's load through shortages, unreadable ranges and other errors
+    at each step (`test_recovery_waits`), and a stop while it waits
+    (`test_recovery_stop`);
   - close with work in flight.
 
   The `test_review_*` cases pin the decisions' corner cases. After every
@@ -681,8 +694,13 @@ status is decided as follows.
   - `test_replicated_drop`: in replicated mode, an old checkpoint's DROP
     that ends within a flush interval with no further request, and a
     replica stopped right after a PUBLISH that gets to STOPPED as soon;
+  - `test_capture_crash`: a crash in a CAPTURE, whose clients file the next
+    start unlinks, and a FETCH from the checkpoint before it;
   - `test_corrupt_source`: damaged sources fail the FETCH `FAILED` and
     never fence the learner;
+  - `test_image_fault`: a member of three whose application lost or damaged
+    its checkpoint's image gets the state from a peer
+    ([store-open.md](store-open.md) "The application's image");
   - `test_prepare_wake`: a base load failed in prepare, for a name that
     does not fit, reaches the core at once.
 - `tests/integration/crash_points.c` crashes a replica at each record of
@@ -710,8 +728,6 @@ status is decided as follows.
   (open/engine-atomic-publish-helper).
 - The pool's reserve does not cover slabs held past their purpose
   (open/engine-pool-reserve-held-slabs).
-- Stray clients files: NEW and JOIN accept them, and RECOVER keeps them
-  (open/store-stray-clients-files).
 - A foreign base may lack a record freed under the previous base
   (open/store-foreign-base-uncovered-record).
 - The store runs on files only, not block devices

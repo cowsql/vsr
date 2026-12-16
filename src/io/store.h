@@ -37,10 +37,10 @@
  *     attach, guarantees this wait always ends (a
  *     seal packs a segment header at the next block boundary, possibly
  *     after a ring wrap, before the record; decisions/tail-ring);
- *   - every record carries `flushed`, the durable sequence acknowledged to
- *     the core when it was packed, and every superblock its durable_floor;
+ *   - every record carries `flushed`, the store's `durable` when it was
+ *     packed, and every superblock and segment header a durable_floor;
  *     recovery's floor F is the maximum over all of them and a scan that
- *     ends below F is CORRUPT (decisions/durable-floor). When `durable`
+ *     ends below F is damage (decisions/durable-floor). When `durable`
  *     passes the floor of the newest superblock and no record is packed within
  *     flush_interval_ns (100 ms when zero), an idle superblock write
  *     records the new floor.
@@ -65,21 +65,31 @@
  *   - the SEGMENT TABLE maps slots to segment numbers and sequence ranges;
  *     a slot is freed when its last sequence is below every floor: the
  *     record of the oldest retained entry, every kept version, the RECLAIM
- *     revision as far as it applies, the client base plus one, and any
- *     capture still reading from it.
+ *     revision as far as it applies, the client base plus one while a
+ *     CLIENTS change is above it, and any capture still reading from it.
  */
 
 #define VSR_IO_TRIM_HISTORY 64u /* TRIM/RESTORE events kept for RECLAIM. */
+/* Reads of a range of a recovery's files before it is damage
+ * (decisions/an-open-waits-for-resources). */
+#define VSR_IO_STORE_RANGE_READS 4u
 
 enum vsr_io_store_state {
     VSR_IO_STORE_CLOSED,
-    VSR_IO_STORE_OPENING,    /* OPENAT of the directory, then the log. */
-    VSR_IO_STORE_CREATING,   /* A missing log: made as log.tmp (OPENAT,
+    VSR_IO_STORE_OPENING,       /* OPENAT of the directory, then the log. */
+    VSR_IO_STORE_CREATING,      /* A missing log: made as log.tmp (OPENAT,
                                 fallocate, superblocks, header, flush),
                                 renamed, the directory flushed. */
-    VSR_IO_STORE_RECOVERING, /* STATX, superblocks, headers, scan, clients
-                                file, flushes, superblock, the directory's
-                                flush. */
+    VSR_IO_STORE_RECOVERING,    /* STATX, superblocks, headers, scan, the
+                                application's image, clients file, flushes,
+                                superblock, the strays unlinked, the
+                                directory's flush. Under NEW and JOIN the
+                                directory listed, over an empty log or before
+                                CREATING. */
+    VSR_IO_STORE_SETTING_ASIDE, /* RECOVER of a damaged or missing log: the
+                                   directory listed, the clients files and the
+                                   log renamed, the directory's flush; then
+                                   CREATING. */
     VSR_IO_STORE_READY,
     VSR_IO_STORE_FAILED /* Fenced; completes everything with FAILED. */
 };
@@ -249,14 +259,16 @@ struct vsr_io_trim_event {
 
 /* Recovery state (store-format.md, "Recovery"): one step at a time through
  * prepare and complete; the reads go into a pool slab, the superblocks into
- * their tail blocks, and the ring is scratch until the scan is over. */
+ * their tail blocks, and the ring is scratch until the store is READY. */
 struct vsr_io_recovery {
     uint32_t stage;         /* Private stage enumeration. */
     uint32_t slot;          /* Segment slot whose header is read, then
                                the one being scanned. */
     uint32_t slab;          /* Pool slab of the reads, or NONE. */
     uint32_t io_slot;       /* Executor slot of the read in flight, NONE. */
-    uint32_t copy;          /* Superblock copy recovered from. */
+    uint32_t named;         /* 1 when the superblock carries an identity,
+                               the one the options name. */
+    uint32_t started;       /* 1 once the start segment's header was read. */
     uint32_t last_slot;     /* Slot holding the last valid record, else
                                the start slot. */
     uint32_t mode;          /* Private: replaying the chain, or sweeping
@@ -272,6 +284,10 @@ struct vsr_io_recovery {
     uint32_t retried;       /* 1 once the range at retry_offset was read
                                a second time (decisions/durable-floor). */
     uint64_t retry_offset;  /* File offset of that range. */
+    uint64_t expected;      /* Bytes the file holds of the range the last
+                               read asked for: fewer are a short count. */
+    uint32_t range_reads;   /* Reads in a row that could not bring that
+                               range. */
     uint64_t durable_floor; /* F: max of the superblock's and headers'
                                floors and every valid record's flushed. */
     uint64_t resume;        /* File offset of the block after the last
@@ -283,7 +299,30 @@ struct vsr_io_recovery {
     uint64_t load_op;       /* The RECOVERY load op to complete. */
 };
 
+/* One pass over the directory (store-open.md, "Listing the directory"): a run
+ * of GETDENTS into the ring, which is scratch meanwhile. */
+struct vsr_io_listing {
+    uint64_t position; /* Where the entry after the last one looked at is. */
+    uint32_t filled;   /* Bytes of entries in the ring, 0 at the end... */
+    uint32_t at;       /* ...and the first one not looked at. */
+    uint32_t changed;  /* 1 once the pass renamed or unlinked a file: another
+                          follows. */
+    uint32_t clients;  /* 1 once NEW or JOIN saw a clients file. */
+    uint32_t files;    /* Files set aside among those looked at... */
+    uint64_t suffixes[VSR_IO_STORE_ASIDE]; /* ...and their first suffixes. */
+};
+
 struct vsr_io_replica;
+
+/* The class of a failed operation of an open, by its negative errno
+ * (store-open.md, "Shortages and errors"). */
+enum vsr_io_store_fault {
+    VSR_IO_STORE_FAULT_SHORTAGE, /* ENOMEM, EAGAIN, EMFILE, ENFILE */
+    VSR_IO_STORE_FAULT_ROOM,     /* ENOSPC, EDQUOT */
+    VSR_IO_STORE_FAULT_RANGE,    /* EIO, ENODATA, EILSEQ, EBADMSG, EUCLEAN */
+    VSR_IO_STORE_FAULT_ERROR     /* anything else */
+};
+enum vsr_io_store_fault vsr_io_store_fault(int32_t result);
 
 struct vsr_io_store {
     struct vsr_io_replica *replica; /* The replica embedding the store (set
@@ -306,6 +345,15 @@ struct vsr_io_store {
     /* Logical state, as the segment header records it. */
     struct vsr_store_identity identity;
     bool identity_set;
+    struct vsr_store_identity expected; /* The one the options name. */
+    uint32_t refused;                   /* enum vsr_io_store_refusal */
+    uint32_t damaged;                   /* enum vsr_io_store_damage */
+    uint32_t aside_files;               /* The last whole listing's. */
+    uint64_t aside[VSR_IO_STORE_ASIDE]; /* The last whole listing's. */
+    uint64_t aside_suffix; /* Of the files this open renames; 0 before the
+                              first. */
+    uint32_t aside_stage;  /* Private stage of SETTING_ASIDE. */
+    struct vsr_io_listing listing;
     struct vsr_hard_state hard;   /* epoch points into hard_region. */
     struct vsr_checkpoint anchor; /* id zero when none. */
     unsigned char *state_region;  /* Copies of hard.epoch and the anchor's
@@ -315,7 +363,9 @@ struct vsr_io_store {
     uint64_t retained_begin;
     uint64_t readable;    /* Last packed sequence. */
     uint64_t written;     /* Last sequence whose write completed, in order. */
-    uint64_t durable;     /* Last sequence acknowledged by SYNC. */
+    uint64_t durable;     /* Last sequence acknowledged by SYNC; in replicated
+                             mode, which has none, the last one on media,
+                             until a write error. */
     uint64_t flushed;     /* Last sequence covered by a completed flush. */
     uint64_t reclaim;     /* RECLAIM floor: oldest revision still needed. */
     uint64_t reclaimed;   /* The part of it applied: a crash brings back
@@ -324,7 +374,8 @@ struct vsr_io_store {
                              (decisions/freeing-floor). */
     uint64_t client_base; /* Sequence of the current base file. */
     uint64_t client_base_floor;   /* The client base as of the sequence
-                                     on media: the floor's base term. */
+                                     on media: the floor's base term,
+                                     while clients_sequence is above. */
     uint64_t client_base_pending; /* Revision that set client_base while
                                      above the media sequence; 0 none. */
     struct vsr_id client_base_id;
@@ -401,10 +452,30 @@ struct vsr_io_store {
                                   record was packed meanwhile. */
     uint32_t packed_since_durable;
     int32_t error;
+    /* The wait of an open before it makes a failed operation again
+     * (store-open.md, "Shortages and errors"), on the FLUSH deadline handle
+     * too: nothing else of the store's uses it before READY. */
+    int32_t waiting;           /* Positive errno it waits for, from the failure
+                               until the operation succeeds; or zero. */
+    uint32_t wait;             /* Private stage of the delay. */
+    uint64_t wait_ns;          /* The last delay; 0 after a success. */
+    uint64_t wait_deadline;    /* Its end, once a poll started it. */
+    uint64_t open_records;     /* Records that succeeded since the open, or
+                               since the creation last started. A creation's
+                               listing isn't counted: its length changes as
+                               files come and go, and the record that failed
+                               would no longer be the same one. */
+    uint64_t wait_record;      /* Of them, those before the one that failed. */
+    uint32_t open_changed;     /* 1 when what the status says of the open
+                               changed; the replica's poll turns it into a
+                               STATUS op and clears it. */
     uint32_t superblock_dirty; /* 1 when the superblock must be rewritten. */
     uint32_t growth;           /* Private stage of a slot growth in flight. */
     char *log_path;            /* "<path>/log"; NULL: too long. */
     char *tmp_path;            /* "<path>/log.tmp"; NULL: too long. */
+    char *aside_from;          /* Path buffers of the RENAMEAT that sets a file
+                                  aside: its name, or a stray's to unlink... */
+    char *aside_to;            /* ...and the same with the suffix. */
     uint32_t creation;         /* Private stage of a creation. */
     /* Indexes. */
     struct vsr_io_op_ref *ops;       /* [max_entries] */
@@ -435,6 +506,15 @@ struct vsr_io_store {
     uint32_t completions_head;
     uint32_t completions_count;
     struct vsr_io_recovery recovery;
+    /* The INSTALL of the recovered checkpoint before the row is delivered
+     * (store-open.md, "The application's image"). */
+    uint64_t open_op;       /* The RECOVERY load's id, kept for the run: the
+                             INSTALL carries it. */
+    uint32_t image_state;   /* Private stage. */
+    int32_t image_status;   /* The application's answer, for the core's INSTALL
+                             of... */
+    struct vsr_id image_id; /* ...this checkpoint. */
+    struct vsr_snapshot_task image_task; /* Its checkpoint is the anchor. */
     /* Pending file operations: opens, statx, fallocate, rename, and the
      * flushes of a new log and of the directory. */
     uint32_t file_slot;
@@ -475,20 +555,59 @@ void vsr_io_store_init(struct vsr_io_store *store, void *metadata,
 
 /*
  * Starts the asynchronous open: RECOVER opens and recovers, NEW and JOIN
- * create (as log.tmp, named log once whole, decisions/log-created-aside; an
- * existing log is recovered under every mode: one with records
- * is reported to the RECOVERY load as a recovered row, which makes the
- * core fail NEW/JOIN as vsr.h requires; an empty one, like a missing log under
- * RECOVER, is NOT_FOUND and the store is READY over it,
- * decisions/recover-missing-log). load_op is the core's RECOVERY LOAD, whose
- * completion carries the recovered row in a lease region, or the status:
- * CORRUPT for a log the scan cannot trust (store-format.md, "Recovery"),
- * FAILED for an I/O error. The recovery wants the anchor's clients file
- * through base_wanted (a FULL replica with an anchor) before it completes;
- * `read` carries nothing recovery needs and is ignored.
- */
+ * create (as log.tmp, named log once whole, decisions/log-created-aside). An
+ * existing log is read under every mode. NEW and JOIN are refused over one with
+ * records, and over an earlier store's other files
+ * (decisions/stray-store-files); an empty one is NOT_FOUND and the store is
+ * READY over it (decisions/recover-missing-log). RECOVER of a whole log unlinks
+ * the clients files that the recovered checkpoint doesn't name. Under RECOVER a
+ * missing or damaged log is NOT_FOUND once what is left of it is set aside
+ * (store-open.md, "Setting a log aside"), and the store is READY when a new one
+ * exists. `expected` is the
+ * identity the replica's options name, copied. load_op is the core's RECOVERY
+ * LOAD, whose completion carries the recovered row in a lease region, or the
+ * status: REFUSED, with the reason in the store's status and nothing written
+ * (store-open.md, "Refusals"), CORRUPT for damage under NEW and JOIN
+ * (store-open.md, "Damage"), FAILED for an I/O error, CANCELLED when the
+ * replica stops while the open waits. A shortage is waited out (store-open.md,
+ * "Shortages and errors"). The recovery of a FULL replica with an anchor wants
+ * its image installed through image_wanted, unless it is RETIRED, and then its
+ * clients file through base_wanted, before it completes; `read` carries nothing
+ * recovery needs and is ignored. */
 void vsr_io_store_open(struct vsr_io_store *store, uint32_t start_mode,
+                       const struct vsr_store_identity *expected,
                        uint64_t load_op, const struct vsr_store_read *read);
+
+/*
+ * The application's image of the recovered anchor (store-open.md, "The
+ * application's image"). While image_wanted is true the recovery waits for the
+ * engine to forward the SNAPSHOT_INSTALL that image_install fills in, under
+ * the RECOVERY load's id. Its task and checkpoint are the store's and don't
+ * change before image_done, which takes the caller's completion: CORRUPT and
+ * NOT_FOUND set the log aside, any other status lets the open go on. It is
+ * EINVAL when no INSTALL is out, or for a status the core refuses too.
+ * image_owns is true for the RECOVERY load's id, which is the store's alone for
+ * the whole run: the core must see no completion of the caller's with it.
+ * image_answered takes the core's INSTALLs and APPLYs: for the first of them,
+ * when it is the INSTALL of that checkpoint, it gives the status the application
+ * already answered; every other one is the application's.
+ */
+bool vsr_io_store_image_wanted(const struct vsr_io_store *store);
+void vsr_io_store_image_install(struct vsr_io_store *store, struct vsr_op *op);
+bool vsr_io_store_image_owns(const struct vsr_io_store *store, uint64_t op);
+int vsr_io_store_image_done(struct vsr_io_store *store, int32_t status);
+bool vsr_io_store_image_answered(struct vsr_io_store *store,
+                                 const struct vsr_op *op, int32_t *status);
+
+/* The wait of an open after an operation that failed with the negative
+ * errno `result` and is to be made again: `waiting` says so until `resumed`
+ * reports a success past it, and `waiting()` is true while the delay runs,
+ * 10 ms and then twice the one before up to 1 s. The store waits for its
+ * own records; the snapshot module uses these for a range of the anchor's
+ * clients file, whose read it makes again itself. */
+void vsr_io_store_wait(struct vsr_io_store *store, int32_t result);
+bool vsr_io_store_waiting(const struct vsr_io_store *store);
+void vsr_io_store_resumed(struct vsr_io_store *store);
 
 /* Core ops. Within one core update the engine calls load for every LOAD
  * first, then store for every STORE, then sync and reclaim
@@ -579,10 +698,17 @@ void vsr_io_store_base_end(struct vsr_io_store *store, struct vsr_id id,
  * transaction's sequence. base_resume(OK) packs it, which merges the file
  * into the table; a RESTORE also drops the entries the file lacks, but for
  * those in flight, and rebuilds the retained index. Any other status fails
- * it with that status and fences the store. */
+ * it with that status and fences the store. For a recovery's load RETRY
+ * says that a shortage ended it: base_wanted asks for the file again after
+ * the open's delay. REFUSED ends a recovery as a refusal and counts as FAILED
+ * for a held transaction. store_refuse gives the status of checksummed content
+ * that needs more than a limit: REFUSED during a recovery, whose first
+ * `refusal` (enum vsr_io_store_refusal) the status then names, FAILED
+ * otherwise. */
 bool vsr_io_store_base_wanted(const struct vsr_io_store *store,
                               struct vsr_id *id, uint64_t *sequence);
 void vsr_io_store_base_resume(struct vsr_io_store *store, int32_t status);
+int32_t vsr_io_store_refuse(struct vsr_io_store *store, uint32_t refusal);
 
 /*
  * Record access for LOAD results and the capture writer: locates the bytes
@@ -602,7 +728,8 @@ bool vsr_io_store_hot(const struct vsr_io_store *store, uint64_t offset,
 uint64_t vsr_io_store_free_floor(const struct vsr_io_store *store);
 void vsr_io_store_free_segments(struct vsr_io_store *store);
 
-/* Poll: due flush interval or sync delay (deadline kinds FLUSH, SYNC), the
+/* Poll: the wait of an open (deadline kind FLUSH), which a stopping replica
+ * ends; due flush interval or sync delay (deadline kinds FLUSH, SYNC), the
  * idle superblock write, held STOREs and SYNCs that can now proceed, queued
  * loads a lease can now answer. Prepare: file setup, header writes, record
  * writes, superblock writes, flushes, cold reads, recovery reads. Complete:

@@ -2,6 +2,7 @@
 
 #include "io/codec.h"
 #include "io/engine.h"
+#include "io/wire.h"
 #include "lib/check.h"
 #include "lib/io_world.h"
 #include "vsr-io.h"
@@ -9,6 +10,7 @@
 
 #include <inttypes.h>
 #include <signal.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -35,7 +37,9 @@
  *   alone has no quorum to recover from, so the check ends at its store.
  *   Neither has a RECOVER of a log that holds no transaction, which counts
  *   as a missing one (decisions/recover-missing-log): the sweep runs that
- *   event once more and starts NEW, which gets to NORMAL.
+ *   event once more and starts NEW, which gets to NORMAL. When a clients
+ *   file outlived the log's records, NEW is refused until a RECOVER has
+ *   unlinked it (decisions/stray-store-files).
  * - first_sync: a durable replica crashes right after its first OK SYNC
  *   (event 1), and after the first one that covers an entry (event 2).
  * - fetch: a member of three, cut off while the others checkpoint and trim
@@ -43,6 +47,15 @@
  *   from the FETCH to the end of the INSTALL, and at every fourth one from
  *   there to the DROP of the checkpoint it held before. It recovers with
  *   either checkpoint and catches up with the group.
+ * - damaged_log, damaged_clients, damaged_image, strays: a backup of three
+ *   with a checkpoint starts over its log damaged, over the checkpoint's
+ *   clients file damaged, over the application's image damaged, and over a
+ *   whole log with clients files that nothing names (store-open.md). It
+ *   crashes at each event until its store is READY, and the next start
+ *   brings it to NORMAL. Every byte of a damaged log and of its clients
+ *   files stays in the directory, and the member casts no vote before both
+ *   its peers answered its quorum recovery, as the records it sends say. A
+ *   whole log is recovered, and the strays are gone.
  *
  * The expected state comes from what the harness saw before the crash and
  * from the first run's history: the digest after an op must be the one the
@@ -83,12 +96,12 @@ static uint32_t seen; /* Events of the run under way. */
 static const char *opcode_name(uint32_t opcode)
 {
     static const char *const names[] = {
-        "NOP",      "READ",        "WRITE",      "READV",   "WRITEV",
-        "FSYNC",    "FALLOCATE",   "OPENAT",     "CLOSE",   "RENAMEAT",
-        "UNLINKAT", "MKDIRAT",     "STATX",      "SOCKET",  "CONNECT",
-        "BIND",     "LISTEN",      "ACCEPT",     "RECV",    "SEND",
-        "SHUTDOWN", "SETSOCKOPT",  "GETSOCKOPT", "TIMEOUT", "TIMEOUT_UPDATE",
-        "CANCEL",   "FILES_UPDATE"};
+        "NOP",      "READ",         "WRITE",      "READV",   "WRITEV",
+        "FSYNC",    "FALLOCATE",    "OPENAT",     "CLOSE",   "RENAMEAT",
+        "UNLINKAT", "MKDIRAT",      "STATX",      "SOCKET",  "CONNECT",
+        "BIND",     "LISTEN",       "ACCEPT",     "RECV",    "SEND",
+        "SHUTDOWN", "SETSOCKOPT",   "GETSOCKOPT", "TIMEOUT", "TIMEOUT_UPDATE",
+        "CANCEL",   "FILES_UPDATE", "PROVIDE",    "GETDENTS"};
 
     return opcode < sizeof(names) / sizeof(names[0]) ? names[opcode] : "?";
 }
@@ -231,18 +244,44 @@ static uint64_t on_media(const struct iow_app *app)
     return media > store->durable ? media : store->durable;
 }
 
+static void file_path(const struct iow_app *app, const char *name, char *path,
+                      size_t size)
+{
+    int written = snprintf(path, size, "%s/%s", app->path, name);
+
+    CHECK(written > 0 && (size_t)written < size);
+}
+
 static bool file_exists(const struct iow_app *app, const char *name)
 {
     char path[512];
     uint64_t size = 0;
-    int written = snprintf(path, sizeof(path), "%s/%s", app->path, name);
 
-    CHECK(written > 0 && (size_t)written < sizeof(path));
+    file_path(app, name, path, sizeof(path));
     return vsr_sim_file_size(iow.sim, app->node->index, path, &size) == 0;
 }
 
-/* The checkpoint a recovered log names has its clients file; the world
- * checked its image as the store got READY (W7). */
+/* The clients files of the directory, a fetch's temporary ones included. */
+static uint32_t clients_files(const struct iow_app *app)
+{
+    uint32_t count = 0;
+    uint32_t clients = 0;
+
+    CHECK(vsr_sim_dir_count(iow.sim, app->node->index, app->path, &count) == 0);
+    for (uint32_t i = 0; i < count; ++i) {
+        char name[VSR_SIM_NAME_BYTES];
+        uint64_t size = 0;
+
+        CHECK(vsr_sim_dir_entry(iow.sim, app->node->index, app->path, i, name,
+                                sizeof(name), &size) == 0);
+        clients += strncmp(name, "clients-", 8) == 0 ? 1 : 0;
+    }
+    return clients;
+}
+
+/* The checkpoint a recovered log names has its clients file, and nothing else
+ * is left of another (decisions/stray-store-files); the world checked its
+ * image as the store got READY (W7). */
 static void check_recovered_files(const struct iow_app *app)
 {
     char name[VSR_IO_CLIENTS_NAME_BYTES];
@@ -250,10 +289,11 @@ static void check_recovered_files(const struct iow_app *app)
     CHECK(app->recovered);
     if (app->recovered_checkpoint.hi == 0 &&
         app->recovered_checkpoint.lo == 0) {
+        CHECK(clients_files(app) == 0);
         return;
     }
     vsr_io_codec_clients_name(app->recovered_checkpoint, name);
-    CHECK(file_exists(app, name));
+    CHECK(file_exists(app, name) && clients_files(app) == 1);
 }
 
 /* The store is READY, or the start failed. */
@@ -275,7 +315,8 @@ struct member {
     uint32_t answered; /* Commits with an OK reply. */
     /* What the harness saw of the store. */
     uint64_t log_end[SEQUENCES]; /* By sequence; 0 when not seen. */
-    uint64_t durable;            /* The last sequence an OK SYNC covered. */
+    uint64_t durable;            /* The last sequence an OK SYNC covered; in
+                                    replicated mode, the last on media. */
     uint64_t media;              /* on_media(). */
 };
 
@@ -462,6 +503,31 @@ static void member_restart_new(struct member *m)
     check_digest(m);
 }
 
+/* A checkpoint's clients file is on media before the log says anything of it,
+ * and a replicated log may lose all it held: a NEW start is refused over the
+ * file and changes nothing, and a RECOVER unlinks it. */
+static void member_clear_strays(struct member *m)
+{
+    struct vsr_status core;
+    struct vsr_io_store_status store;
+    uint32_t files = clients_files(m->app);
+
+    member_start(m, VSR_START_NEW);
+    CHECK(iow_run_until(store_recovered, m->app, 5000 * IOW_MS));
+    vsr_io_replica_status(m->app->replica, &core, &store);
+    CHECK(store.refused == VSR_IO_STORE_REFUSED_USED);
+    CHECK(core.failure.code == VSR_FAILURE_IDENTITY);
+    CHECK(file_exists(m->app, "log") && clients_files(m->app) == files);
+    iow_crash(m->n);
+    iow_restart(m->n);
+    member_start(m, VSR_START_RECOVER);
+    CHECK(iow_run_until(store_recovered, m->app, 5000 * IOW_MS));
+    check_healthy(m->app);
+    check_recovered_files(m->app);
+    iow_crash(m->n);
+    iow_restart(m->n);
+}
+
 enum outcome { ABSENT, EMPTY, RECOVERED, OUTCOMES };
 
 /* Crashes the node, restarts it and checks what came back. `empty`: an
@@ -481,6 +547,10 @@ static uint32_t member_crash(struct member *m, bool empty)
     if (empty || !file_exists(m->app, "log")) {
         /* The store answers nothing before its log's name is on media. */
         CHECK(m->media == 0 && (empty || m->answered == 0));
+        if (clients_files(m->app) > 0) {
+            CHECK(empty);
+            member_clear_strays(m);
+        }
         member_restart_new(m);
         return ABSENT;
     }
@@ -863,6 +933,450 @@ static void fetch_sweep(uint32_t only)
 }
 
 /* -------------------------------------------------------------------------
+ * A start over files that aren't whole
+ * ---------------------------------------------------------------------- */
+
+#define KEPT_FILES 3u
+#define KEPT_BYTES 262144u /* 256 KiB */
+#define FRAME_BYTES 131072u
+
+/* What the start finds, by the sweep's name. */
+enum found { FOUND_LOG, FOUND_CLIENTS, FOUND_IMAGE, FOUND_STRAYS, FOUND };
+
+static const struct {
+    const char *sweep;
+    uint32_t damaged; /* enum vsr_io_store_damage */
+    uint32_t strays;  /* Clients files that no log names. */
+    uint32_t moved;   /* Files that the start sets aside. */
+} founds[FOUND] = {
+    {"damaged_log", VSR_IO_STORE_DAMAGED_LOG, 1, 3},
+    {"damaged_clients", VSR_IO_STORE_DAMAGED_CLIENTS, 0, 2},
+    {"damaged_image", VSR_IO_STORE_DAMAGED_IMAGE, 0, 2},
+    {"strays", VSR_IO_STORE_NOT_DAMAGED, 2, 0},
+};
+
+/* A file whose bytes no start may lose. */
+struct kept {
+    char name[VSR_SIM_NAME_BYTES];
+    size_t size;
+    unsigned char bytes[KEPT_BYTES];
+};
+
+struct opener {
+    uint32_t found; /* enum found */
+    struct iow_group g;
+    struct iow_node *n;
+    struct iow_app *app;
+    struct vsr_id checkpoint; /* Its log's, before the first crash. */
+    uint64_t media;           /* on_media() then. */
+    uint64_t acknowledged;    /* The last op of its log then. */
+    struct kept kept[KEPT_FILES];
+    uint32_t kept_count;
+};
+
+/* The group's messages as its engines submit them. */
+static struct {
+    const struct opener *o;
+    bool owes;        /* The member's start owes a quorum recovery. */
+    uint32_t answers; /* The peers that answered it, a bit for each. */
+    uint32_t votes;   /* The member's, in this start. */
+} wire;
+
+/* Messages that promise or vouch for what the sender's log holds. */
+static bool is_vote(uint32_t type)
+{
+    return type == VSR_MSG_PREPARE_OK || type == VSR_MSG_START_VIEW_CHANGE ||
+           type == VSR_MSG_DO_VIEW_CHANGE || type == VSR_MSG_START_VIEW ||
+           type == VSR_MSG_RECOVERY_RESPONSE || type == VSR_MSG_READ_ACK ||
+           type == VSR_MSG_EPOCH_STARTED;
+}
+
+static void see_message(const struct iow_node *n, uint32_t type)
+{
+    struct vsr_status core;
+
+    if (n != wire.o->n) {
+        if (type == VSR_MSG_RECOVERY_RESPONSE) {
+            wire.answers |= 1u << n->index;
+        }
+        return;
+    }
+    if (!is_vote(type)) {
+        return;
+    }
+    wire.votes++;
+    if (!wire.owes) {
+        return;
+    }
+    vsr_io_replica_status(wire.o->app->replica, &core, NULL);
+    if ((wire.answers & (wire.answers - 1)) == 0 || /* Fewer than two. */
+        core.state == VSR_STATE_RECOVERING) {
+        fprintf(stderr,
+                "message %u before the quorum recovery: state %u, answers "
+                "of %x\n",
+                type, core.state, wire.answers);
+        CHECK(false);
+    }
+}
+
+/* A matcher that matches nothing and reads every SEND's frames: an engine
+ * puts whole frames in a SEND, behind the dialer's preamble. */
+static bool see_send(void *ctx, const struct vsr_io_sqe *sqe)
+{
+    static unsigned char bytes[FRAME_BYTES];
+    const struct vsr_io_vec *vecs = sqe->addr;
+    size_t size = 0;
+    size_t at = 0;
+
+    if (sqe->opcode != VSR_IO_SQE_SEND) {
+        return false;
+    }
+    CHECK((sqe->op_flags & VSR_IO_SEND_VECTORED) != 0);
+    for (uint32_t i = 0; i < sqe->length; ++i) {
+        CHECK(vecs[i].length <= sizeof(bytes) - size);
+        memcpy(bytes + size, vecs[i].base, vecs[i].length);
+        size += vecs[i].length;
+    }
+    if (size >= 8 && vsr_io_get_u64(bytes) == VSR_IO_WIRE_MAGIC) {
+        at = 8;
+    }
+    while (at < size) {
+        struct vsr_io_wire_frame frame;
+        struct vsr_io_wire_message message;
+
+        CHECK(size - at >= sizeof(frame));
+        memcpy(&frame, bytes + at, sizeof(frame));
+        CHECK(frame.magic == VSR_IO_FRAME_MAGIC);
+        at += sizeof(frame);
+        CHECK(frame.length <= size - at);
+        if (frame.kind == VSR_IO_FRAME_MESSAGE) {
+            CHECK(frame.length >= sizeof(message));
+            memcpy(&message, bytes + at, sizeof(message));
+            see_message(ctx, message.type);
+        }
+        at += frame.length;
+    }
+    return false;
+}
+
+static void see_messages(struct iow_node *n)
+{
+    iow_rule(n, see_send, n, IOW_FAIL, 0, 1);
+}
+
+/* `name` is `of`, set aside: behind it are a dot and 16 lowercase hexadecimal
+ * digits. */
+static bool is_aside(const char *name, const char *of)
+{
+    size_t length = strlen(of);
+
+    return strncmp(name, of, length) == 0 && name[length] == '.' &&
+           strlen(name + length) == 17 &&
+           strspn(name + length + 1, "0123456789abcdef") == 16;
+}
+
+static size_t file_read(const struct iow_app *app, const char *name,
+                        unsigned char *bytes)
+{
+    char path[512];
+    uint64_t size = 0;
+    size_t got = 0;
+
+    file_path(app, name, path, sizeof(path));
+    CHECK(vsr_sim_file_size(iow.sim, app->node->index, path, &size) == 0);
+    CHECK(size > 0 && size <= KEPT_BYTES);
+    CHECK(vsr_sim_file_read(iow.sim, app->node->index, path, 0, bytes,
+                            (size_t)size, &got) == 0);
+    CHECK(got == size);
+    return got;
+}
+
+static void keep_file(struct opener *o, const char *name)
+{
+    struct kept *k = &o->kept[o->kept_count];
+
+    CHECK(o->kept_count < KEPT_FILES && strlen(name) < sizeof(k->name));
+    memcpy(k->name, name, strlen(name) + 1);
+    k->size = file_read(o->app, name, k->bytes);
+    o->kept_count++;
+}
+
+/* Every file kept is in the directory once, byte for byte, under its name or
+ * set aside. Returns how many are set aside. */
+static uint32_t check_kept(const struct opener *o)
+{
+    static unsigned char bytes[KEPT_BYTES];
+    uint32_t count = 0;
+    uint32_t aside = 0;
+
+    CHECK(vsr_sim_dir_count(iow.sim, o->n->index, o->app->path, &count) == 0);
+    for (uint32_t k = 0; k < o->kept_count; ++k) {
+        const struct kept *kept = &o->kept[k];
+        uint32_t whole = 0;
+
+        for (uint32_t i = 0; i < count; ++i) {
+            char name[VSR_SIM_NAME_BYTES];
+            uint64_t size = 0;
+            bool moved;
+
+            CHECK(vsr_sim_dir_entry(iow.sim, o->n->index, o->app->path, i, name,
+                                    sizeof(name), &size) == 0);
+            moved = is_aside(name, kept->name);
+            if ((moved || strcmp(name, kept->name) == 0) &&
+                size == kept->size &&
+                file_read(o->app, name, bytes) == kept->size &&
+                memcmp(bytes, kept->bytes, kept->size) == 0) {
+                whole++;
+                aside += moved ? 1 : 0;
+            }
+        }
+        if (whole != 1) {
+            fprintf(stderr, "%s: %u whole copies\n", kept->name, whole);
+            CHECK(false);
+        }
+    }
+    return aside;
+}
+
+static void damage(const struct opener *o, const char *name, uint64_t offset)
+{
+    char path[512];
+
+    file_path(o->app, name, path, sizeof(path));
+    CHECK(vsr_sim_file_corrupt(iow.sim, o->n->index, path, offset, 16) == 0);
+}
+
+/* What the case says the member's next start finds. The node is up, with no
+ * replica yet, and everything here is on media. */
+static void found_make(struct opener *o)
+{
+    char clients[VSR_IO_CLIENTS_NAME_BYTES];
+    char name[VSR_IO_CLIENTS_NAME_BYTES];
+    size_t header = 0;
+
+    vsr_io_codec_clients_name(o->checkpoint, clients);
+    switch ((enum found)o->found) {
+    case FOUND_LOG:
+        /* The first record of the log, which those behind it say was on
+         * media. */
+        CHECK(vsr_io_codec_segment_limit(&iow.limits, &header) == VSR_OK);
+        header =
+            (header + iow.block_bytes - 1) / iow.block_bytes * iow.block_bytes;
+        damage(o, "log", 2 * (uint64_t)iow.block_bytes + header);
+        break;
+    case FOUND_CLIENTS:
+        damage(o, clients, 0);
+        break;
+    case FOUND_IMAGE: /* Damaged already: iow_image_fault. */
+    case FOUND_STRAYS:
+    case FOUND:
+    default:
+        break;
+    }
+    keep_file(o, clients);
+    for (uint32_t i = 0; i < founds[o->found].strays; ++i) {
+        struct vsr_id id = {0x57A7 + i, 1};
+
+        vsr_io_codec_clients_name(id, name);
+        iow_make_file(o->n, o->app->path, name, o->kept[0].bytes,
+                      (uint32_t)o->kept[0].size);
+        if (o->found == FOUND_LOG) {
+            keep_file(o, name);
+        }
+    }
+    if (o->found == FOUND_STRAYS) {
+        char cut[VSR_IO_CLIENTS_NAME_BYTES + 4]; /* A fetch cut off. */
+        int written = snprintf(cut, sizeof(cut), "%s.tmp", clients);
+
+        CHECK(written > 0 && (size_t)written < sizeof(cut));
+        iow_make_file(o->n, o->app->path, cut, o->kept[0].bytes, 100);
+    } else {
+        keep_file(o, "log");
+    }
+}
+
+/* The member's next start. */
+static void opener_start(struct opener *o)
+{
+    wire.owes = o->found != FOUND_STRAYS || run.durability == VSR_REPLICATED;
+    wire.answers = 0;
+    wire.votes = 0;
+    see_messages(o->n);
+    o->app = iow_attach(o->n, 0, iow_cluster(3), o->n->index + 1, 3,
+                        VSR_START_RECOVER);
+}
+
+/* A backup of a group of three with a checkpoint and a log behind it crashes,
+ * all of it on media, and starts over what the case makes of its files. */
+static void opener_open(struct opener *o, uint32_t found)
+{
+    const struct iow_app *primary;
+    struct others all;
+    struct vsr_io_store_status store;
+
+    memset(o, 0, offsetof(struct opener, kept));
+    o->kept_count = 0;
+    o->found = found;
+    open_world(3);
+    /* As few receive buffers as two peers need: the world checks each. */
+    iow.io_limits.links = 5;
+    iow.io_limits.streams = 2;
+    iow.io_limits.slabs = 64;
+    o->g = iow_group_open(3, iow_cluster(3));
+    iow_group_commit(&o->g, 2);
+    (void)others_checkpoint(&o->g, NULL);
+    iow_group_commit(&o->g, 2);
+    primary = iow_group_primary(&o->g);
+    CHECK(primary != NULL);
+    all = (struct others){&o->g, NULL, committed_of(primary), false};
+    CHECK(iow_run_until(others_reached, &all, 5000 * IOW_MS));
+    iow_run_for(5 * IOW_MS); /* Replicated stores flush. */
+    o->app = o->g.apps[(primary->node->index + 1) % 3];
+    o->n = o->app->node;
+    iow_sync_root(o->n);
+    vsr_io_replica_status(o->app->replica, NULL, &store);
+    o->checkpoint = o->app->replica->store.anchor.id;
+    o->media = on_media(o->app);
+    o->acknowledged = store.log_end - 1;
+    CHECK(o->checkpoint.hi != 0 || o->checkpoint.lo != 0);
+    CHECK(o->media == store.readable && o->acknowledged == all.op);
+    wire.o = o;
+    for (uint32_t i = 0; i < 3; ++i) {
+        if (o->g.apps[i] != o->app) {
+            see_messages(o->g.apps[i]->node);
+        }
+    }
+    iow_crash(o->n);
+    if (found == FOUND_IMAGE) {
+        iow_image_fault(o->app, o->checkpoint, VSR_IO_CORRUPT);
+    }
+    iow_restart(o->n);
+    found_make(o);
+    watch(o->n);
+    opener_start(o);
+}
+
+/* The start is over, and the directory holds what it should and nothing
+ * else. Nothing of a log set aside reached the core. */
+static void check_opened(const struct opener *o)
+{
+    const uint32_t moved = founds[o->found].moved;
+    struct vsr_io_store_status store;
+
+    check_healthy(o->app);
+    CHECK(o->app->recovered);
+    vsr_io_replica_status(o->app->replica, NULL, &store);
+    CHECK(check_kept(o) == moved);
+    CHECK(store.aside_files == moved);
+    if (o->found == FOUND_STRAYS) {
+        check_recovered_files(o->app);
+        CHECK(store.damaged == VSR_IO_STORE_NOT_DAMAGED);
+        CHECK(o->app->recovered_sequence >= o->media);
+        CHECK(o->app->recovered_checkpoint.hi == o->checkpoint.hi &&
+              o->app->recovered_checkpoint.lo == o->checkpoint.lo);
+        CHECK(store.log_end > o->acknowledged);
+    } else {
+        CHECK(file_exists(o->app, "log"));
+        CHECK(clients_files(o->app) == moved - 1);
+        CHECK(o->app->recovered_sequence == 0);
+    }
+}
+
+/* The member gets to NORMAL with what it had acknowledged, and the group goes
+ * on with it. */
+static void opener_finish(struct opener *o)
+{
+    struct others all = {&o->g, NULL, 0, false};
+    uint64_t digest = 0;
+
+    iow_group_commit(&o->g, 2);
+    all.op = committed_of(iow_group_primary(&o->g));
+    CHECK(all.op > o->acknowledged);
+    CHECK(iow_run_until(others_reached, &all, 5000 * IOW_MS));
+    for (uint32_t i = 0; i < 3; ++i) {
+        check_healthy(o->g.apps[i]);
+        CHECK(iow_app_normal(o->g.apps[i]));
+    }
+    CHECK(iow_history_at(iow_cluster(3), o->app->applied_op, &digest));
+    CHECK(o->app->digest == digest);
+    CHECK(wire.votes > 0); /* The check of them saw some. */
+    /* A quorum recovery may have replaced the checkpoint of a whole log. */
+    CHECK(o->found == FOUND_STRAYS || check_kept(o) == founds[o->found].moved);
+}
+
+static void opener_at(uint32_t found, uint32_t at)
+{
+    static struct opener o;
+
+    run.at = at;
+    opener_open(&o, found);
+    (void)iow_run_until(store_recovered, o.app, 5000 * IOW_MS);
+    CHECK(iow.watch.halted);
+    check_healthy(o.app);
+    iow_crash(o.n);
+    iow_watch_end();
+    (void)check_kept(&o);
+    iow_restart(o.n);
+    opener_start(&o);
+    CHECK(iow_run_until(store_recovered, o.app, 5000 * IOW_MS));
+    check_opened(&o);
+    opener_finish(&o);
+    iow_close();
+}
+
+static uint32_t submitted(uint32_t opcode)
+{
+    uint32_t count = 0;
+
+    for (uint32_t i = 0; i < events_count; ++i) {
+        count +=
+            events[i].kind == VSR_SIM_TRACE_SUBMIT && events[i].opcode == opcode
+                ? 1
+                : 0;
+    }
+    return count;
+}
+
+/* Every event from the start's first record to the one that makes the store
+ * READY, which the records counted here must be among. */
+static void opener_sweep(uint32_t found, uint32_t only)
+{
+    static struct opener o;
+    const uint32_t moved = founds[found].moved;
+    struct vsr_io_store_status store;
+    uint32_t points = 0;
+
+    run.at = 0;
+    opener_open(&o, found);
+    CHECK(iow_run_until(store_recovered, o.app, 5000 * IOW_MS));
+    iow_watch_end();
+    check_opened(&o);
+    vsr_io_replica_status(o.app->replica, NULL, &store);
+    CHECK(store.damaged == founds[found].damaged);
+    /* The files set aside, then the log created in their stead. */
+    CHECK(submitted(VSR_IO_SQE_RENAMEAT) == (moved > 0 ? moved + 1 : 0));
+    CHECK(submitted(VSR_IO_SQE_UNLINKAT) ==
+          (moved > 0 ? 0 : founds[found].strays + 1));
+    CHECK(submitted(VSR_IO_SQE_GETDENTS) >= 2);
+    CHECK(submitted(VSR_IO_SQE_FSYNC) >= (moved > 0 ? 2 : 1));
+    opener_finish(&o);
+    iow_close();
+    for (uint32_t at = only != 0 ? only : 1;
+         at <= (only != 0 ? only : events_count); ++at) {
+        opener_at(found, at);
+        points++;
+    }
+    printf("%s %s %s seed %" PRIu64 " keep %u: %u crashes, RENAMEAT %u, "
+           "UNLINKAT %u, GETDENTS %u, FSYNC %u\n",
+           run.sweep, durability_name(run.durability), sync_name(run.sync_mode),
+           run.seed, run.keep, points, submitted(VSR_IO_SQE_RENAMEAT),
+           submitted(VSR_IO_SQE_UNLINKAT), submitted(VSR_IO_SQE_GETDENTS),
+           submitted(VSR_IO_SQE_FSYNC));
+    CHECK(only != 0 || points == events_count);
+    run.sweep = NULL;
+}
+
+/* -------------------------------------------------------------------------
  * The sweeps
  * ---------------------------------------------------------------------- */
 
@@ -922,6 +1436,41 @@ static void test_fetch(void)
     }
 }
 
+/* The names that no FSYNC covered are lost, then kept. One sync mode, the one
+ * with more records, for all but the damaged log: each sweep takes a second. */
+static void opener_all(uint32_t found)
+{
+    for (uint32_t d = 0; d < 2; ++d) {
+        for (uint32_t s = found == FOUND_LOG ? 0 : 1; s < 2; ++s) {
+            for (uint32_t k = 0; k < 2; ++k) {
+                begin(founds[found].sweep, durabilities[d], sync_modes[s], 1,
+                      k * 1000000);
+                opener_sweep(found, 0);
+            }
+        }
+    }
+}
+
+static void test_damaged_log(void)
+{
+    opener_all(FOUND_LOG);
+}
+
+static void test_damaged_clients(void)
+{
+    opener_all(FOUND_CLIENTS);
+}
+
+static void test_damaged_image(void)
+{
+    opener_all(FOUND_IMAGE);
+}
+
+static void test_strays(void)
+{
+    opener_all(FOUND_STRAYS);
+}
+
 /* SWEEP DURABILITY SYNC SEED KEEP EVENT, as a failure prints them. */
 static int replay(char **argv)
 {
@@ -939,6 +1488,12 @@ static int replay(char **argv)
     } else if (strcmp(argv[1], "fetch") == 0) {
         fetch_sweep(at);
     } else {
+        for (uint32_t i = 0; i < FOUND; ++i) {
+            if (strcmp(argv[1], founds[i].sweep) == 0) {
+                opener_sweep(i, at);
+                return 0;
+            }
+        }
         return 2;
     }
     return 0;
@@ -973,6 +1528,10 @@ int main(int argc, char **argv)
     RUN(test_member_keep);
     RUN(test_first_sync);
     RUN(test_fetch);
+    RUN(test_damaged_log);
+    RUN(test_damaged_clients);
+    RUN(test_damaged_image);
+    RUN(test_strays);
 #undef RUN
     return 0;
 }

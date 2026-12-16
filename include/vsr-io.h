@@ -26,8 +26,9 @@
  * RECLAIM, RELEASE of the engine's own leases) never reach the caller; ops
  * that belong to the application (APPLY, READ_READY, SNAPSHOT_INSTALL,
  * REPLY, RELEASE of application leases) are forwarded verbatim and
- * completed through events, and the other snapshot ops are joint work of
- * the engine and the application (see "Application boundary").
+ * completed through events, but for the first INSTALL of a recovery, which
+ * the engine issues itself; the other snapshot ops are joint work of the
+ * engine and the application (see "Application boundary").
  *
  * Ownership rules of vsr.h apply unchanged: leases pin input graphs, ops pin
  * output graphs, and every op except RELEASE and the informational kinds
@@ -128,10 +129,14 @@ enum vsr_io_sqe_opcode {
                                   slot; each slot takes its own reference
                                   and the descriptors stay open; result:
                                   the count updated */
-    VSR_IO_SQE_PROVIDE         /* buffer_group; addr: vsr_io_buffer[length]:
+    VSR_IO_SQE_PROVIDE,        /* buffer_group; addr: vsr_io_buffer[length]:
                                   provided by the executor itself before the
                                   batch's other records; no completion on
                                   success */
+    VSR_IO_SQE_GETDENTS        /* fd: dir; addr: path; addr2: buffer, aligned
+                                  to 8; length: its bytes; offset: 0, or the
+                                  last entry's position; result: bytes of
+                                  vsr_io_dirent entries, 0 at the end */
 };
 
 enum vsr_io_sqe_flags {
@@ -178,6 +183,16 @@ struct vsr_io_sqe {
     uint16_t reserved16;
     int32_t fd2;
     uint64_t reserved;
+};
+
+/* One entry of a GETDENTS buffer, laid out as getdents64(2) writes it. The
+ * next one starts `length` bytes after it. */
+struct vsr_io_dirent {
+    uint64_t inode;
+    int64_t position; /* Where the entry after this one is read from. */
+    uint16_t length;
+    uint8_t type; /* DT_*, DT_UNKNOWN when the filesystem doesn't say. */
+    char name[];  /* NUL-terminated. */
 };
 
 enum vsr_io_cqe_flags {
@@ -231,6 +246,10 @@ enum vsr_io_buffer_ring_flags {
  * succeeds and one with provide()'s errno when it fails; it takes no flags
  * and never follows a LINK record (-EINVAL). The buffers array is read
  * during the call.
+ *
+ * GETDENTS is a third kind that io_uring has no operation for: the ring
+ * lists the directory itself, so submit_and_wait blocks while it is read. It
+ * completes once, takes no flags and never follows a LINK record (-EINVAL).
  *
  * All functions except wake are called only by the owner thread. Errors are
  * negative errno values. Registered files, buffer regions, and buffer rings
@@ -688,7 +707,26 @@ int vsr_io_run(struct vsr_io *io, const struct vsr_io_hooks *hooks);
  * halves' files stay. A DROP whose file a served stream still reads
  * completes at the caller's completion, and the file is unlinked after the
  * stream ends.
- * SNAPSHOT_INSTALL is forwarded unchanged.
+ *
+ * SNAPSHOT_INSTALL is forwarded verbatim, with one exception. When a start
+ * under RECOVER finds a log that names a checkpoint, for a FULL member that
+ * isn't RETIRED, the engine itself forwards the INSTALL of that checkpoint
+ * before the core hears of the log, and answers the core's own INSTALL of
+ * it without the caller. The caller executes and completes it as any other;
+ * its status, which can carry no data, decides about the log:
+ *
+ * - OK: the start goes on.
+ * - NOT_FOUND or CORRUPT: the image is missing or damaged. The log is set
+ *   aside as a damaged one (VSR_IO_STORE_DAMAGED_IMAGE) and the replica
+ *   recovers from its peers.
+ * - Any other status fences the replica with VSR_FAILURE_APPLICATION, and
+ *   the log stays in place.
+ *
+ * An application that answered NOT_FOUND or CORRUPT must no longer count
+ * that image as one it holds. An INSTALL comes before the next APPLY, of no
+ * checkpoint or of one fetched from a peer, which may have the same id: a
+ * later FETCH of that id has to bring the image whole. No DROP comes for the
+ * images of a log set aside.
  * ---------------------------------------------------------------------- */
 
 #define VSR_IO_LEASE_ENGINE (UINT64_C(1) << 63)
@@ -705,8 +743,10 @@ enum vsr_io_op_kind {
                                  that write's buffers or file range are no
                                  longer read. */
     VSR_IO_OP_STATUS,         /* data: vsr_status of replica, a copy per op;
-                               informational. Emitted when STATE_CHANGED,
-                               and once at STOPPED. */
+                               informational. Emitted when STATE_CHANGED or
+                               when `refused`, `damaged`, `waiting` or the
+                               files set aside of the store's status
+                               change, and once at STOPPED, the last. */
     VSR_IO_OP_LINK_WANTED     /* data: vsr_io_link_wanted; informational: a
                                caller-dialed node needs a link. */
 };
@@ -773,16 +813,16 @@ struct vsr_io_link_wanted {
  * stream_window writes are queued: resubmit after a STREAM_WRITTEN);
  * STREAM_WRITTEN reports when a write's bytes are no longer read, for every
  * queued write in order, also when the stream ends early; submit
- * STREAM_CLOSE {stream, status} last, status an enum vsr_io_status (else
- * EINVAL). CLOSE is taken once, also after the stream ended under the caller
- * (connection loss, a read failure, the engine closing) until its STREAM_END
- * is emitted, while WRITE is EINVAL once the stream ended; a CLOSE or WRITE
- * racing a STREAM_END not yet polled may be EINVAL. A file range is on a
- * slot the caller owns: one of the engine's file_slots is EINVAL. The engine
- * sends caller buffers in place, with no copy of its own, and zero-copy only
- * by the send flag rule below: pool memory, or a send of at least
- * zero_copy_bytes, on a link that has not refused zero-copy. A file range is
- * read into pool slabs, stream_chunk_bytes at a time with fixed-buffer
+ * STREAM_CLOSE {stream, status} last, status an enum vsr_io_status up to
+ * VSR_IO_CANCELLED (else EINVAL). CLOSE is taken once, also after the stream
+ * ended under the caller (connection loss, a read failure, the engine closing)
+ * until its STREAM_END is emitted, while WRITE is EINVAL once the stream ended;
+ * a CLOSE or WRITE racing a STREAM_END not yet polled may be EINVAL. A file
+ * range is on a slot the caller owns: one of the engine's file_slots is
+ * EINVAL. The engine sends caller buffers in place, with no copy of its own,
+ * and zero-copy only by the send flag rule below: pool memory, or a send of
+ * at least zero_copy_bytes, on a link that has not refused zero-copy. A file
+ * range is read into pool slabs, stream_chunk_bytes at a time with fixed-buffer
  * reads, and sent chunk by chunk exactly like buffers, so no pipe or splice
  * is involved; a read error, or a file ending inside the range, ends the
  * stream with FAILED.
@@ -810,7 +850,7 @@ struct vsr_io_stream_data {
 struct vsr_io_stream_end {
     uint64_t stream; /* Requester: its cookie; source: the served handle. */
     uint64_t bytes;  /* Bytes delivered or sent before the end. */
-    int32_t status;  /* enum vsr_io_status */
+    int32_t status;  /* enum vsr_io_status, at most VSR_IO_CANCELLED */
     uint32_t reserved;
 };
 
@@ -865,7 +905,8 @@ struct vsr_io_stream_write {
 
 /* Engine-level completions and STREAM_END use enum vsr_io_status of vsr.h
  * with the same meanings: OK, RETRY for a lost connection or refused
- * stream, FAILED for a permanent error, CANCELLED when the engine closes. */
+ * stream, FAILED for a permanent error, CANCELLED when the engine closes. None
+ * is VSR_IO_REFUSED. */
 
 /* -------------------------------------------------------------------------
  * Payload pool for the caller
@@ -944,15 +985,27 @@ int vsr_io_slab_release(struct vsr_io *io, uint16_t id);
  * fails its CRC, or breaks the sequence inside a block ends only that
  * block, and the chain of records resumes at the next block boundary; such
  * a verdict at a block boundary ends the walk of that segment, and the
- * chain goes on to its successor. A chain that ends below the acknowledged
- * durable prefix is CORRUPT, the prefix being the greatest durable sequence
- * any persisted record or superblock carries, so only the transactions
- * acknowledged by the last flush before a crash, until a later record or
- * the idle superblock write (within flush_interval_ns, 100 ms when zero)
- * persists that sequence, can read as a torn tail instead.
+ * chain goes on to its successor. A chain that ends below the durable
+ * prefix is damage, in either durability mode, the prefix being the greatest
+ * durable sequence any persisted record or superblock carries, so only the
+ * transactions that the last flush before a crash covered, until a later
+ * record or the idle superblock write (within flush_interval_ns, 100 ms when
+ * zero) persists that sequence, can read as a torn tail instead.
  * Every start mode recovers an existing log and creates a missing one;
- * under RECOVER a missing log reports NOT_FOUND at once and is created
- * after. An index overflow (more than max_entries ops in the log or
+ * under RECOVER a missing log reports NOT_FOUND before it is created.
+ * A damaged log, or one whose clients file is damaged or missing, is
+ * CORRUPT under NEW and JOIN. Under RECOVER, where a damaged or missing
+ * image of the application counts too ("Application boundary"), it is set
+ * aside: `log` and every `clients-<id>` of the directory are renamed to
+ * `<name>.<suffix>`, and the start goes on as without a log, so that the
+ * replica recovers from its peers. A clients file left without a log is
+ * set aside too. The library never touches a file set aside again: they
+ * keep their size until the operator removes them (vsr_io_store_status).
+ * RECOVER of a whole log unlinks every `clients-<id>` that its checkpoint
+ * doesn't name and every `clients-<id>.tmp`. NEW and JOIN are REFUSED, with
+ * nothing changed, over a log with a record, a `clients-<id>` or a file set
+ * aside: a replica ran there.
+ * An index overflow (more than max_entries ops in the log or
  * trimmed from it but retained by unreclaimed revisions, or more than
  * max_clients incarnations reached other than through vsr_io_submit) fails
  * the STORE with FAILED, which fences the replica.
@@ -1005,12 +1058,39 @@ struct vsr_io_store_options {
     uint8_t reserved[5];
 };
 
+/* Why a start was refused (docs/design/io/store-open.md, "Refusals"). */
+enum vsr_io_store_refusal {
+    VSR_IO_STORE_NOT_REFUSED,
+    VSR_IO_STORE_REFUSED_USED, /* NEW or JOIN over the files of a store. */
+    VSR_IO_STORE_REFUSED_FORMAT,
+    VSR_IO_STORE_REFUSED_CLUSTER,
+    VSR_IO_STORE_REFUSED_REPLICA,
+    VSR_IO_STORE_REFUSED_DURABILITY,
+    VSR_IO_STORE_REFUSED_BLOCK_BYTES,
+    VSR_IO_STORE_REFUSED_SEGMENT_BYTES,
+    VSR_IO_STORE_REFUSED_HEADER_BLOCKS, /* The core limits it comes from. */
+    VSR_IO_STORE_REFUSED_MAX_SEGMENTS,
+    VSR_IO_STORE_REFUSED_MAX_ENTRIES,
+    VSR_IO_STORE_REFUSED_MAX_CLIENTS,
+    VSR_IO_STORE_REFUSED_LIMITS /* Another limit of the core options. */
+};
+
+/* What a start found damaged (docs/design/io/store-open.md, "Damage"). */
+enum vsr_io_store_damage {
+    VSR_IO_STORE_NOT_DAMAGED,
+    VSR_IO_STORE_DAMAGED_LOG, /* Or missing, with clients files left. */
+    VSR_IO_STORE_DAMAGED_CLIENTS,
+    VSR_IO_STORE_DAMAGED_IMAGE /* As the application said. */
+};
+
+#define VSR_IO_STORE_ASIDE 8u
+
 struct vsr_io_store_status {
     uint64_t readable; /* Last packed transaction. */
     uint64_t written;  /* Last transaction whose write completed. */
-    uint64_t durable;  /* Last transaction a SYNC acknowledged or recovery
-                          found. Replicated mode issues no SYNC, so it stays
-                          there (open/store-status-durable-replicated). */
+    uint64_t durable;  /* Last transaction that a SYNC acknowledged or
+                          recovery found; in replicated mode, the last one on
+                          media. */
     uint64_t log_begin;
     uint64_t log_end;
     uint64_t unwritten_bytes;
@@ -1019,7 +1099,18 @@ struct vsr_io_store_status {
     uint32_t live_segments;
     uint32_t entries;
     uint32_t clients;
-    int32_t error; /* Last errno from the store's I/O, or zero. */
+    int32_t error;    /* Last errno from the store's I/O, negative, or zero. A
+                       shortage an open waits out isn't here. */
+    uint32_t refused; /* enum vsr_io_store_refusal */
+    uint32_t damaged; /* enum vsr_io_store_damage */
+    int32_t waiting;  /* errno the open waits for, positive, or zero. It stays
+                         until the operation that failed succeeds. */
+    uint32_t aside_files; /* Files set aside that the directory holds: those
+                             named `log.<suffix>` and `clients-<id>.<suffix>`,
+                             a suffix being 16 lowercase hexadecimal digits.
+                             As of the open's last listing of the directory. */
+    uint64_t aside[VSR_IO_STORE_ASIDE]; /* Their first distinct suffixes,
+                                           then zeros. */
 };
 
 struct vsr_io_replica_options {

@@ -1,4 +1,4 @@
-# The file-slot minimum is below what a replica holds, and fences
+# The file-slot minimum is below what a replica holds
 
 Kind: bug
 Affects: `src/io/engine.c`, `src/io/store.c`
@@ -13,12 +13,11 @@ comes out of the shares of the others, the links and the streams.
 
 What runs out decides what happens:
 
-- **A store opening its directory or its log** fences. `src/io/store.c`
-  finds no slot, records `-ENFILE` and calls `store_fail`: the RECOVERY
-  LOAD completes `FAILED`, and the core fails the replica with
-  `VSR_FAILURE_STORAGE`. It happens when replicas share an engine: one
-  is attached, or attached again, while the others' files and the
-  listeners, links and streams hold every slot.
+- **A store opening its directory or its log**, or its recovery reading
+  the clients file, waits (decisions/an-open-waits-for-resources), and its
+  status says `ENFILE`. It happens when replicas share an engine: one is
+  attached, or attached again, while the others' files and the listeners,
+  links and streams hold every slot. Nothing bounds how long that lasts.
 - **A snapshot step** waits. CAPTURE and FETCH return `RETRY` to the
   core, and a base load returns `RETRY` to its caller. A file operation
   of an accepted job retries a millisecond later. A served stream is refused with `RETRY`. Kept files stay open,

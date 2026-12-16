@@ -31,7 +31,7 @@ the modules each have their own doc:
 | [link.md](link.md) | nodes, authorizations, links and the handshake |
 | [codec.md](codec.md) | the wire format, the cursor and CRC32C |
 | [stream.md](stream.md) | bulk streams |
-| [store.md](store.md) | the log store; its format is in [store-format.md](store-format.md) |
+| [store.md](store.md) | the log store; its format is in [store-format.md](store-format.md), and what a start does with the files it finds in [store-open.md](store-open.md) |
 | [snapshot.md](snapshot.md) | clients files and the joint snapshot ops |
 | [../sim.md](../sim.md) | the simulated executor of `vsr-sim.h` |
 | [../client.md](../client.md) | the client bookkeeping of `vsr-client.h` |
@@ -131,7 +131,9 @@ and RELEASE of its own leases. SNAPSHOT_CAPTURE, SNAPSHOT_FETCH,
 SNAPSHOT_SYNC and SNAPSHOT_DROP are joint: the engine does its half and
 forwards the op for the caller's (decisions/joint-snapshot-ops). It forwards
 APPLY, READ_READY, REPLY, SNAPSHOT_INSTALL and RELEASE of caller leases
-verbatim (decisions/no-application-callbacks). It adds its own rails:
+verbatim (decisions/no-application-callbacks), but for the first INSTALL of a
+recovery, which it issues itself
+(decisions/image-installed-before-the-row). It adds its own rails:
 HANDSHAKE, the STREAM_* ops, STATUS and LINK_WANTED.
 
 ### The executor seam

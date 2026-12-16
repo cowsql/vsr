@@ -53,8 +53,11 @@ are stable across membership changes and independent of transport addresses.
 
 The first step starts asynchronous `LOAD_RECOVERY`. `NOT_FOUND` means no
 initialized store. `NEW` and `JOIN` latch `VSR_FAILURE_IDENTITY` on an
-existing store, as does `RECOVER` on a cluster, replica or durability mismatch;
-corruption latches `VSR_FAILURE_STORAGE`. Under `RECOVER` an absent store
+existing store, as does `RECOVER` on a cluster, replica or durability mismatch,
+and any mode on `VSR_IO_REFUSED`: a store that the adapter's options don't fit.
+Corruption latches `VSR_FAILURE_STORAGE`. Under `RECOVER` an adapter may take a
+damaged store out of use and complete the load `NOT_FOUND`; once the load has
+completed, it never swaps the store. Under `RECOVER` an absent store
 requires quorum recovery, never automatic bootstrap. Stale but internally
 valid state in replicated mode is only a recovery hint.
 The persisted hard-state role records whether application state is being
@@ -558,7 +561,7 @@ obligation; independent adapter readers can delay physical reclamation.
 | --- | --- |
 | SEND | Retry/coalesce protocol work |
 | REPLY / READ_READY | Abandon local delivery; client may retry |
-| LOAD | Retry transient unavailability; expected absence follows load rules; corruption, unexpected absence, `FAILED`, and `CANCELLED` all fence storage |
+| LOAD | Retry transient unavailability; expected absence follows load rules; corruption, unexpected absence, `FAILED`, and `CANCELLED` all fence storage; `REFUSED` of the RECOVERY load latches identity |
 | STORE / SYNC | Fence storage on every non-success, including cancellation/retry |
 | APPLY / INSTALL | Fence application on every non-success; INSTALL corruption latches snapshot failure |
 | CAPTURE | Retry ordinary failures; corruption fences snapshot state; no partial object is adopted |

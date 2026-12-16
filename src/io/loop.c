@@ -215,10 +215,45 @@ static void forward_core(struct vsr_io_replica *replica,
     }
 }
 
+/* The store of a recovering replica wants the application's image installed
+ * before the RECOVERY load is answered (store-open.md, "The application's
+ * image"). A full ring makes the poll report MORE. */
+static void forward_image(struct vsr_io_replica *replica)
+{
+    struct vsr_io_forwarded *entry;
+
+    if (!vsr_io_store_image_wanted(&replica->store)) {
+        return;
+    }
+    entry = vsr_io_forward(replica->io, replica, VSR_IO_OP_CORE);
+    if (entry != NULL) {
+        vsr_io_store_image_install(&replica->store, &entry->op.op);
+    }
+}
+
+/* The application's ops that change its state. It has done the core's first
+ * INSTALL after a recovery already, and the core gets its answer. */
+static void route_application(struct vsr_io_replica *replica,
+                              const struct vsr_op *op)
+{
+    struct vsr_io_completion completion = {.op = op->id, .lease = NONE};
+
+    if (vsr_io_store_image_answered(&replica->store, op, &completion.status)) {
+        vsr_io_engine_complete_core(replica, &completion);
+        return;
+    }
+    forward_core(replica, op);
+}
+
 static void route_load(struct vsr_io_replica *replica, const struct vsr_op *op)
 {
     struct vsr_io_store *store = &replica->store;
     const struct vsr_store_read *read = op->data;
+    const struct vsr_store_identity identity = {
+        .cluster = replica->options.cluster,
+        .replica = replica->options.replica,
+        .durability = replica->options.durability,
+    };
 
     if (read == NULL) {
         complete_now(replica, op->id, VSR_IO_FAILED);
@@ -232,7 +267,8 @@ static void route_load(struct vsr_io_replica *replica, const struct vsr_op *op)
             complete_now(replica, op->id, VSR_IO_FAILED);
             return;
         }
-        vsr_io_store_open(store, replica->options.start_mode, op->id, read);
+        vsr_io_store_open(store, replica->options.start_mode, &identity, op->id,
+                          read);
         return;
     }
     if (vsr_io_store_load(store, op->id, read) != VSR_OK) {
@@ -362,8 +398,10 @@ static void route_one(struct vsr_io_replica *replica, const struct vsr_op *op)
         route_reply(replica, op);
         return;
     case VSR_OP_APPLY:
-    case VSR_OP_READ_READY:
     case VSR_OP_SNAPSHOT_INSTALL:
+        route_application(replica, op);
+        return;
+    case VSR_OP_READ_READY:
     default:
         forward_core(replica, op);
         return;
@@ -728,11 +766,10 @@ static bool replica_step(struct vsr_io *io, struct vsr_io_replica *replica,
     }
 }
 
-/* STATUS once per poll in which STATE_CHANGED was reported, reaching
- * STOPPED included ("STATUS and stats"); the status is copied into the
- * ring entry
- * (decisions/replica-life-cycle), valid as long as any rail descriptor
- * (decisions/ready-made-loop). */
+/* STATUS once per poll in which STATE_CHANGED was reported, reaching STOPPED
+ * included, or what the store says of its open changed ("STATUS and stats");
+ * the status is copied into the ring entry (decisions/replica-life-cycle),
+ * valid as long as any rail descriptor (decisions/ready-made-loop). */
 static bool emit_status(struct vsr_io *io, struct vsr_io_replica *replica)
 {
     struct vsr_io_forwarded *entry;
@@ -767,6 +804,7 @@ static bool poll_replica(struct vsr_io *io, struct vsr_io_replica *replica,
     uint32_t before;
 
     vsr_io_store_poll(io, replica->index, now);
+    forward_image(replica);
     vsr_io_snapshots_poll(io, replica->index, now);
     release_deferred(replica, now);
     if (replica->state == VSR_IO_REPLICA_OPENING ||
@@ -780,6 +818,12 @@ static bool poll_replica(struct vsr_io *io, struct vsr_io_replica *replica,
     if (replica->completions_count > before &&
         replica->state != VSR_IO_REPLICA_STOPPED) {
         more = true;
+    }
+    if (replica->store.open_changed != 0) {
+        replica->store.open_changed = 0;
+        if (replica->state != VSR_IO_REPLICA_STOPPED) {
+            replica->status_pending = 1; /* The one of STOPPED is the last. */
+        }
     }
     if (emit_status(io, replica)) {
         more = true;
@@ -938,6 +982,11 @@ static int submit_core(struct vsr_io *io, const struct vsr_io_event *wrapper)
     case VSR_EVENT_COMPLETE:
         if (vsr_io_snapshots_owns(&replica->snapshots, event->id)) {
             return submit_forwarded_done(io, replica, event);
+        }
+        if (vsr_io_store_image_owns(&replica->store, event->id)) {
+            return event->data == NULL
+                       ? vsr_io_store_image_done(&replica->store, event->status)
+                       : VSR_EINVAL;
         }
         return queue_event(replica->priority, replica->priority_head,
                            &replica->priority_count, replica->priority_capacity,

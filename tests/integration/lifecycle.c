@@ -246,6 +246,13 @@ static void stop_matrix(void)
     }
 }
 
+/* The status a completion counts as: REFUSED is the RECOVERY load's alone,
+ * and a failure of any other operation. */
+static int counts_as(uint32_t type, int code)
+{
+    return code == VSR_IO_REFUSED && type != VSR_OP_LOAD ? VSR_IO_FAILED : code;
+}
+
 static uint32_t failure_for(uint32_t type, int code)
 {
     switch (type) {
@@ -259,7 +266,9 @@ static uint32_t failure_for(uint32_t type, int code)
                                       : VSR_FAILURE_APPLICATION;
     case VSR_OP_SNAPSHOT_SYNC:
         return VSR_FAILURE_SNAPSHOT;
-    case VSR_OP_LOAD:
+    case VSR_OP_LOAD: /* The RECOVERY load (pending). */
+        if (code == VSR_IO_REFUSED)
+            return VSR_FAILURE_IDENTITY;
         return code >= VSR_IO_CORRUPT ? VSR_FAILURE_STORAGE : VSR_FAILURE_NONE;
     case VSR_OP_RECLAIM:
         return code == VSR_IO_CORRUPT ? VSR_FAILURE_STORAGE : VSR_FAILURE_NONE;
@@ -275,13 +284,14 @@ static uint32_t failure_for(uint32_t type, int code)
 static void failure_matrix(void)
 {
     for (uint32_t type = VSR_OP_SEND; type < VSR_OP_RELEASE; type++) {
-        for (int code = VSR_IO_RETRY; code <= VSR_IO_CANCELLED; code++) {
+        for (int code = VSR_IO_RETRY; code <= VSR_IO_REFUSED; code++) {
             struct fixture fixture = pending(type);
             const size_t index = find(fixture.target, type);
             const uint64_t id = mem_node_effect(fixture.target, index)->id;
             CHECK(mem_node_complete(fixture.target, index, code));
             const struct vsr_status current = status(fixture.target);
-            const uint32_t expected = failure_for(type, code);
+            const int counted = counts_as(type, code);
+            const uint32_t expected = failure_for(type, counted);
             if (current.failure.code != expected)
                 fprintf(stderr, "type=%u io=%d failure=%u expected=%u\n", type,
                         code, current.failure.code, expected);
@@ -290,11 +300,42 @@ static void failure_matrix(void)
                 CHECK(current.state == VSR_STATE_FAILED);
                 CHECK(current.failure.operation == id);
                 CHECK(current.failure.operation_type == type);
-                CHECK(current.failure.status == code);
+                CHECK(current.failure.status == counted);
             }
             stop_and_drain(&fixture, false);
             mem_cluster_destroy(fixture.cluster);
         }
+    }
+}
+
+/* A store that doesn't fit the options fences the start in every mode. */
+static void refused_start(void)
+{
+    const struct vsr_member member = {1, VSR_MEMBER_FULL, 0};
+    const struct vsr_membership membership = {0, &member, 1, 0};
+    for (uint32_t mode = VSR_START_NEW; mode <= VSR_START_RECOVER; mode++) {
+        struct vsr_options options = mem_options(1, &membership);
+        options.start_mode = mode;
+        struct fixture fixture = {.cluster = mem_cluster_create(), .count = 1};
+        fixture.nodes[0] = mem_cluster_add(fixture.cluster, &options);
+        fixture.target = fixture.nodes[0];
+        CHECK(mem_node_time(fixture.target, 0).consumed == 1);
+        drive(&fixture, VSR_OP_LOAD);
+        const size_t index = find(fixture.target, VSR_OP_LOAD);
+        const struct vsr_op *load = mem_node_effect(fixture.target, index);
+        const struct vsr_store_read *read = load->data;
+        const uint64_t id = load->id;
+        CHECK(read->type == VSR_LOAD_RECOVERY);
+        CHECK(mem_node_complete(fixture.target, index, VSR_IO_REFUSED));
+        const struct vsr_status current = status(fixture.target);
+        CHECK(current.state == VSR_STATE_FAILED);
+        CHECK(current.failure.code == VSR_FAILURE_IDENTITY);
+        CHECK(current.failure.operation == id);
+        CHECK(current.failure.operation_type == VSR_OP_LOAD);
+        CHECK(current.failure.status == VSR_IO_REFUSED);
+        CHECK(mem_node_effects(fixture.target) == 0);
+        stop_and_drain(&fixture, false);
+        mem_cluster_destroy(fixture.cluster);
     }
 }
 
@@ -572,6 +613,8 @@ int main(int argc, char **argv)
         stop_matrix();
     if (argc == 1 || strcmp(argv[1], "failure") == 0)
         failure_matrix();
+    if (argc == 1 || strcmp(argv[1], "refused") == 0)
+        refused_start();
     if (argc == 1 || strcmp(argv[1], "completion") == 0)
         completion_validation();
     if (argc == 1 || strcmp(argv[1], "append-crash") == 0)

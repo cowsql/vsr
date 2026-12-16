@@ -7,7 +7,9 @@
 #include "checked.h"
 #include "io/engine.h"
 #include "shapes.h"
+#include "validate.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdalign.h>
@@ -27,6 +29,8 @@
  *     their application;
  *   - packing, SYNC and flushes, the write pipeline;
  *   - hot and cold LOADs;
+ *   - the listing of the directory and the setting aside of a damaged log
+ *     (store-open.md);
  *   - recovery of an existing log (decisions/recovery-successor-rule and
  *     decisions/durable-floor): the "Recovery" section;
  *   - open, poll, prepare (creation, growth, superblock writes, flushes)
@@ -37,7 +41,7 @@
  * table [max_segments], the extent FIFO, the write ring [inflight_writes],
  * the op ring and the versions table [max_entries], the client table, the
  * held STORE, SYNC and LOAD queues [operations], the completion ring
- * [3 * operations], the logical state copies and the two paths. The tail
+ * [3 * operations], the logical state copies and the four paths. The tail
  * region is the ring [cache_bytes] followed by the two superblock blocks.
  *
  * Ring invariants (store.md, "The tail ring"): head is the unwrapped offset of
@@ -56,7 +60,7 @@
 #define STORE_PATH_BYTES 4096u
 #define STORE_LOG_NAME "log"
 /* The log's name until it is whole (decisions/log-created-aside). */
-#define STORE_TMP_NAME "log.tmp"
+#define STORE_TMP_NAME "log" VSR_IO_TMP_SUFFIX
 #define STORE_FILE_MODE 0644u
 #define STORE_SUPERBLOCKS 2u
 /* flush_interval_ns when the option is zero (decisions/durable-floor). */
@@ -65,6 +69,16 @@
  * cap, so a write is never short by design (decisions/no-split-writes). */
 #define STORE_WRITE_MAX_BYTES (UINT64_C(1) << 30)
 #define STORE_BLOCK_MIN 512u
+/* What an open reads to find the superblocks of any block size it was not
+ * given, unless two blocks are more (store-open.md, "Refusals"). */
+#define STORE_PROBE_BYTES (UINT64_C(128) << 10)
+/* Bytes of a GETDENTS, or the ring when it is smaller: it holds two headers
+ * and two records, more than the 4096 that a useful listing takes. */
+#define STORE_LISTING_BYTES (UINT64_C(32) << 10)
+/* The delays before an open makes an operation again
+ * (decisions/an-open-waits-for-resources). */
+#define STORE_WAIT_MIN_NS UINT64_C(10000000)
+#define STORE_WAIT_MAX_NS UINT64_C(1000000000)
 
 /* Invariant checks in debug builds; a violation traps (see pool.c). */
 #ifdef NDEBUG
@@ -84,18 +98,35 @@ enum file_op {
     FILE_ALLOCATE, /* Creation FALLOCATE, one slot at a time. */
     FILE_FLUSH,    /* Creation FSYNC of the whole file. */
     FILE_RENAME,   /* Creation RENAMEAT of log.tmp to log. */
-    FILE_DIR_SYNC, /* FSYNC of the directory, the last record of an open. */
+    FILE_DIR_SYNC, /* FSYNC of the directory: the last record of an open, or
+                      of setting a log aside. */
+    FILE_LIST,     /* GETDENTS of the directory. */
+    FILE_CLOSE,    /* CLOSE of a damaged log. */
+    FILE_ASIDE,    /* RENAMEAT of a file set aside. */
+    FILE_UNLINK,   /* UNLINKAT of a stray clients file. */
     FILE_GROW,     /* Growth FALLOCATE of one more slot. */
     FILE_STAT      /* Recovery STATX of the log for its size. */
 };
 
-/* What a creation does once the first header is written; before that the
- * state names the step (prepare_create). */
+/* What a creation does before its OPENAT and once the first header is
+ * written; in between the state names the step (prepare_create). */
 enum creation_stage {
+    CREATION_LIST,  /* GETDENTS, when it starts over: who makes room removes
+                       files set aside. */
     CREATION_WRITE, /* OPENAT, FALLOCATEs, superblocks, header. */
     CREATION_FLUSH,
     CREATION_RENAME,
     CREATION_DIR_SYNC
+};
+
+/* Setting a log aside (store-open.md), in order: nothing is written before the
+ * directory's FSYNC. */
+enum aside_stage {
+    ASIDE_LIST,    /* GETDENTS: the directory's next entries. */
+    ASIDE_CLIENTS, /* RENAMEAT of a clients file, then the listing goes on. */
+    ASIDE_CLOSE,   /* CLOSE of the log, when there is one. */
+    ASIDE_LOG,     /* RENAMEAT of the log. */
+    ASIDE_DIR_SYNC
 };
 
 /* Recovery (store-format.md, "Recovery"), in order; prepare_recovery advances
@@ -103,22 +134,44 @@ enum creation_stage {
 enum recovery_stage {
     RECOVERY_NONE,
     RECOVERY_STAT,        /* STATX of the log: its size. */
-    RECOVERY_SUPERBLOCKS, /* READ of both superblock blocks. */
+    RECOVERY_SUPERBLOCKS, /* READ of the file's start: the superblocks. */
     RECOVERY_HEADERS,     /* READ of the header of slot `slot`. */
     RECOVERY_SCAN,        /* READ of the chunk at `offset`, then replay. */
+    RECOVERY_IMAGE,       /* The application's image of the anchor. */
     RECOVERY_BASE,        /* The anchor's clients file (snapshot module). */
+    RECOVERY_USED,        /* GETDENTS under NEW and JOIN, over an empty log or
+                             none: an earlier store's files refuse them. */
     RECOVERY_FLUSH,       /* FDATASYNC: the records read are on media. */
     RECOVERY_SUPERBLOCK,  /* The superblock with run + 1 and the floor. */
     RECOVERY_FLUSH_AGAIN, /* FDATASYNC: the new run is on media. */
-    RECOVERY_DIR_SYNC,    /* FSYNC of the directory: the log's name is. */
-    RECOVERY_FINISH       /* READY; the RECOVERY load completes. */
+    RECOVERY_STRAYS,      /* GETDENTS under RECOVER: the clients files that the
+                             anchor doesn't name... */
+    RECOVERY_UNLINK,      /* ...and the UNLINKAT of one. */
+    RECOVERY_DIR_SYNC     /* FSYNC of the directory: the log's name is. Its
+                             completion ends the recovery. */
+};
+
+/* The wait of an open before it makes an operation again
+ * (vsr_io_store_wait). */
+enum wait_state {
+    WAIT_NONE,
+    WAIT_ASKED, /* The next poll starts the delay: it has the clock. */
+    WAIT_ARMED  /* Until wait_deadline. */
+};
+
+/* The INSTALL of the recovered anchor (vsr_io_store_image_wanted). */
+enum image_state {
+    IMAGE_NONE,
+    IMAGE_WANTED,  /* image_wanted reports it; the engine forwards it. */
+    IMAGE_OUT,     /* The application has it. */
+    IMAGE_ANSWERED /* image_status waits for the core's INSTALL. */
 };
 
 /* Scan modes: the chain is replayed until a range is judged bad twice;
  * the rest of that slot, and once the chain is over every slot it did
  * not visit, is swept for floors only: every CRC-valid record of the
  * generation, wherever it lies (a torn tail, a stale segment, a freed
- * slot), carries an acknowledged durable sequence (decisions/durable-floor). */
+ * slot), carries a sequence that was on media (decisions/durable-floor). */
 enum recovery_mode {
     SCAN_CHAIN, /* Replaying; a judged range switches to SWEEP. */
     SCAN_SWEEP, /* Floors only, to the slot's end, then the successor. */
@@ -194,6 +247,8 @@ struct store_plan {
     size_t state;
     size_t path;
     size_t tmp_path;
+    size_t aside_from;
+    size_t aside_to;
     size_t total;
     size_t alignment;
     size_t tail_bytes;
@@ -380,7 +435,9 @@ static int store_plan(const struct vsr_io_store_options *options,
         !place(&offset, plan->state_bytes, alignof(struct vsr_checkpoint),
                &plan->state) ||
         !place(&offset, STORE_PATH_BYTES, 1, &plan->path) ||
-        !place(&offset, STORE_PATH_BYTES, 1, &plan->tmp_path)) {
+        !place(&offset, STORE_PATH_BYTES, 1, &plan->tmp_path) ||
+        !place(&offset, STORE_PATH_BYTES, 1, &plan->aside_from) ||
+        !place(&offset, STORE_PATH_BYTES, 1, &plan->aside_to)) {
         return VSR_ELIMIT;
     }
     plan->total = offset;
@@ -478,14 +535,17 @@ int vsr_io_store_size(const struct vsr_io_store_options *options,
     return VSR_OK;
 }
 
-/* Builds "<path>/<name>" into the path buffer; NULL when it does not fit. */
-static char *file_path(char *buffer, const char *path, const char *name)
+/* Builds "<path>/<name><suffix>" into the path buffer; NULL when it does not
+ * fit. */
+static char *file_path(char *buffer, const char *path, const char *name,
+                       const char *suffix)
 {
     size_t length = path != NULL ? strlen(path) : 0;
-    size_t name_bytes = strlen(name) + 1;
+    size_t name_bytes = strlen(name);
+    size_t suffix_bytes = strlen(suffix) + 1;
     size_t at = 0;
 
-    if (length + 1 + name_bytes > STORE_PATH_BYTES) {
+    if (length + 1 + name_bytes + suffix_bytes > STORE_PATH_BYTES) {
         return NULL;
     }
     if (length > 0) {
@@ -496,6 +556,7 @@ static char *file_path(char *buffer, const char *path, const char *name)
         }
     }
     memcpy(buffer + at, name, name_bytes);
+    memcpy(buffer + at + name_bytes, suffix, suffix_bytes);
     return buffer;
 }
 
@@ -552,6 +613,7 @@ void vsr_io_store_init(struct vsr_io_store *store, void *metadata,
     store->flush_slot = NONE;
     store->flush_deadline = VSR_NO_DEADLINE;
     store->idle_deadline = VSR_NO_DEADLINE;
+    store->wait_deadline = VSR_NO_DEADLINE;
     store->ops = (struct vsr_io_op_ref *)(void *)(base + plan.ops);
     store->versions = (struct vsr_io_version *)(void *)(base + plan.versions);
     store->clients_capacity = plan.clients_capacity;
@@ -569,9 +631,11 @@ void vsr_io_store_init(struct vsr_io_store *store, void *metadata,
     store->recovery.slab = NONE;
     store->recovery.io_slot = NONE;
     store->log_path =
-        file_path((char *)(base + plan.path), path, STORE_LOG_NAME);
+        file_path((char *)(base + plan.path), path, STORE_LOG_NAME, "");
     store->tmp_path =
-        file_path((char *)(base + plan.tmp_path), path, STORE_TMP_NAME);
+        file_path((char *)(base + plan.tmp_path), path, STORE_TMP_NAME, "");
+    store->aside_from = (char *)(base + plan.aside_from);
+    store->aside_to = (char *)(base + plan.aside_to);
     for (uint32_t i = 0; i < options->max_segments; ++i) {
         store->segments[i].header_write = NONE;
     }
@@ -697,6 +761,24 @@ static uint64_t next_sequence(struct vsr_io_store *store)
     return store->readable + 1;
 }
 
+/* What the status says the open waits for, as a positive errno, or zero. */
+static void waiting_set(struct vsr_io_store *store, int32_t waiting)
+{
+    if (store->waiting != waiting) {
+        store->waiting = waiting;
+        store->open_changed = 1;
+    }
+}
+
+/* The open waits no more: it goes on, or it ended. */
+static void wait_clear(struct vsr_io_store *store)
+{
+    store->wait = WAIT_NONE;
+    store->wait_ns = 0;
+    store->wait_deadline = VSR_NO_DEADLINE;
+    waiting_set(store, 0);
+}
+
 /* Fences the store: every queued op completes with FAILED and the
  * RECOVERY load, when still open, with `status`. */
 static void store_fail(struct vsr_io_store *store, int32_t status)
@@ -730,6 +812,141 @@ static void store_fail(struct vsr_io_store *store, int32_t status)
     store->flush_deadline = VSR_NO_DEADLINE;
     store->idle_deadline = VSR_NO_DEADLINE;
     store->superblock_dirty = 0;
+    wait_clear(store);
+}
+
+/* -------------------------------------------------------------------------
+ * Failed operations of an open (store-open.md, "Shortages and errors")
+ * ---------------------------------------------------------------------- */
+
+enum vsr_io_store_fault vsr_io_store_fault(int32_t result)
+{
+    switch (result) {
+    case -ENOMEM:
+    case -EAGAIN:
+    case -EMFILE:
+    case -ENFILE:
+        return VSR_IO_STORE_FAULT_SHORTAGE;
+    case -ENOSPC:
+    case -EDQUOT:
+        return VSR_IO_STORE_FAULT_ROOM;
+    case -EIO:
+    case -ENODATA:
+    case -EILSEQ:
+    case -EBADMSG:
+    case -EUCLEAN:
+        return VSR_IO_STORE_FAULT_RANGE;
+    default:
+        return VSR_IO_STORE_FAULT_ERROR;
+    }
+}
+
+void vsr_io_store_wait(struct vsr_io_store *store, int32_t result)
+{
+    struct vsr_io_replica *replica = store_replica(store);
+
+    STORE_ASSERT(result < 0 && store->wait == WAIT_NONE);
+    if (store->waiting == 0 || store->open_records > store->wait_record) {
+        store->wait_record = store->open_records;
+    }
+    store->wait_ns = store->wait_ns == 0 ? STORE_WAIT_MIN_NS
+                     : store->wait_ns < STORE_WAIT_MAX_NS / 2
+                         ? store->wait_ns * 2
+                         : STORE_WAIT_MAX_NS;
+    store->wait = WAIT_ASKED;
+    waiting_set(store, -result);
+    /* A poll starts the delay, at once: this may be a prepare or another
+     * module's poll, with none of the store's to come. */
+    vsr_io_deadlines_arm(&replica->io->deadlines, replica->deadline_flush,
+                         replica->io->now);
+}
+
+bool vsr_io_store_waiting(const struct vsr_io_store *store)
+{
+    return store->wait != WAIT_NONE;
+}
+
+/* A creation that starts over makes again records that succeeded before:
+ * only a success past the record that failed ends its wait. */
+void vsr_io_store_resumed(struct vsr_io_store *store)
+{
+    store->open_records++;
+    if (store->waiting != 0 && store->open_records > store->wait_record) {
+        wait_clear(store);
+    }
+}
+
+/* Whether the record of an open that ended with `result` is made again:
+ * the open waits then. */
+static bool open_waits(struct vsr_io_store *store, int32_t result)
+{
+    enum vsr_io_store_fault fault;
+
+    if (result >= 0 || store->state == VSR_IO_STORE_READY ||
+        store->state == VSR_IO_STORE_FAILED) {
+        return false;
+    }
+    fault = vsr_io_store_fault(result);
+    if (fault != VSR_IO_STORE_FAULT_SHORTAGE &&
+        fault != VSR_IO_STORE_FAULT_ROOM) {
+        return false;
+    }
+    vsr_io_store_wait(store, result);
+    return true;
+}
+
+static void listing_start(struct vsr_io_store *store)
+{
+    memset(&store->listing, 0, sizeof(store->listing));
+}
+
+/* The state of a file that is not created yet: what was packed is forgotten. */
+static void creation_empty(struct vsr_io_store *store)
+{
+    store->file_size = 0;
+    store->generation = 0;
+    store->superblock_revision = 0;
+    store->start_segment = 0;
+    store->next_segment = 1;
+    store->slots = 0;
+    store->current = NONE;
+    memset(&store->segments[0], 0, sizeof(store->segments[0]));
+    store->segments[0].header_write = NONE;
+    store->head = 0;
+    store->file_head = 0;
+    store->issued = 0;
+    store->retained_floor = 0;
+    store->extents_head = 0;
+    store->extents_count = 0;
+    for (uint32_t i = 0; i < store->options.inflight_writes; ++i) {
+        store->writes[i].slot = NONE;
+        store->writes[i].state = WRITE_FREE;
+    }
+    store->writes_head = 0;
+    store->writes_count = 0;
+}
+
+/* The creation of a log starts, at `stage`. */
+static void creation_begin(struct vsr_io_store *store,
+                           enum creation_stage stage)
+{
+    store->state = VSR_IO_STORE_CREATING;
+    store->creation = stage;
+    store->open_records = 0;
+}
+
+/* A creation starts over: it lists the directory, so that the status follows
+ * who makes room, and goes back to its OPENAT of log.tmp, which empties the
+ * file, so that no block is written twice (decisions/blocks-never-rewritten).
+ * Only the first segment's header was packed. */
+static void creation_restart(struct vsr_io_store *store)
+{
+    STORE_ASSERT(store->state == VSR_IO_STORE_CREATING &&
+                 store->file_op == FILE_NONE && store->superblock_pending == 0);
+    creation_begin(store, CREATION_LIST);
+    creation_empty(store);
+    store->log_slot = -1;
+    listing_start(store);
 }
 
 /* -------------------------------------------------------------------------
@@ -1062,6 +1279,24 @@ static void superblock_fill(const struct vsr_io_store *store,
     out->durable_floor = floor;
 }
 
+/* The first option `found` differs in from the identity the options name. */
+static uint32_t identity_refusal(const struct vsr_io_store *store,
+                                 const struct vsr_store_identity *found)
+{
+    const struct vsr_store_identity *expected = &store->expected;
+
+    if (found->cluster.hi != expected->cluster.hi ||
+        found->cluster.lo != expected->cluster.lo) {
+        return VSR_IO_STORE_REFUSED_CLUSTER;
+    }
+    if (found->replica != expected->replica) {
+        return VSR_IO_STORE_REFUSED_REPLICA;
+    }
+    return found->durability != expected->durability
+               ? VSR_IO_STORE_REFUSED_DURABILITY
+               : VSR_IO_STORE_NOT_REFUSED;
+}
+
 /* Slots the file holds, from what was allocated in it. */
 static uint32_t file_slots(const struct vsr_io_store *store)
 {
@@ -1386,7 +1621,7 @@ static int32_t retained_rebuild(struct vsr_io_store *store)
         }
         entry = client_get(store, ref->client);
         if (entry == NULL) {
-            return VSR_IO_FAILED;
+            return vsr_io_store_refuse(store, VSR_IO_STORE_REFUSED_MAX_CLIENTS);
         }
         ref->previous = entry->retained;
         entry->retained = op;
@@ -1398,6 +1633,29 @@ static int32_t retained_rebuild(struct vsr_io_store *store)
 /* -------------------------------------------------------------------------
  * Logical state and the client base
  * ---------------------------------------------------------------------- */
+
+/* Content above a configured limit: during a recovery the refusal it is,
+ * whose first reason the status keeps, and later a failure, since a running
+ * store takes nothing above its limits. */
+int32_t vsr_io_store_refuse(struct vsr_io_store *store, uint32_t refusal)
+{
+    if (store->state != VSR_IO_STORE_RECOVERING) {
+        return VSR_IO_FAILED;
+    }
+    if (store->refused == VSR_IO_STORE_NOT_REFUSED) {
+        store->refused = refusal;
+        store->open_changed = 1;
+    }
+    return VSR_IO_REFUSED;
+}
+
+/* The status of checksummed content the codec rejected with `rc`. */
+static int32_t decode_failure(struct vsr_io_store *store, int rc)
+{
+    return rc == VSR_ELIMIT
+               ? vsr_io_store_refuse(store, VSR_IO_STORE_REFUSED_LIMITS)
+               : VSR_IO_CORRUPT;
+}
 
 /* Bump regions over the logical state copies: the hard state's epoch in
  * the first part, the anchor with its epoch and manifest in the rest. */
@@ -1423,11 +1681,13 @@ static int32_t decode_anchor(struct vsr_io_store *store,
     struct vsr_io_bump hard;
     struct vsr_io_bump region;
     struct vsr_checkpoint *checkpoint = NULL;
+    int rc;
 
     state_regions(store, &hard, &region);
-    if (vsr_io_codec_get_checkpoint(payload, &store->limits, &region,
-                                    &checkpoint) != VSR_OK) {
-        return VSR_IO_CORRUPT;
+    rc = vsr_io_codec_get_checkpoint(payload, &store->limits, &region,
+                                     &checkpoint);
+    if (rc != VSR_OK) {
+        return decode_failure(store, rc);
     }
     if (checkpoint->manifest.size > 0) {
         size_t size = (size_t)checkpoint->manifest.size;
@@ -1535,11 +1795,13 @@ static int32_t apply_append(struct vsr_io_store *store, uint64_t sequence,
     }
     for (uint32_t i = 0; i < change->count; ++i) {
         struct vsr_io_op_ref *ref;
+        struct vsr_io_cursor blob;
         struct vsr_id client;
         uint64_t op;
         uint64_t epoch;
         uint64_t view;
         uint64_t number;
+        uint64_t size;
         uint32_t type;
         uint32_t body;
 
@@ -1551,14 +1813,27 @@ static int32_t apply_append(struct vsr_io_store *store, uint64_t sequence,
             !vsr_io_cursor_u64(payload, &number) ||
             !vsr_io_cursor_u32(payload, &type) ||
             !vsr_io_cursor_u32(payload, &body) ||
-            body % VSR_IO_WIRE_ALIGN != 0 ||
-            !vsr_io_cursor_skip(payload, body) || op != change->first + i ||
+            body % VSR_IO_WIRE_ALIGN != 0) {
+            return VSR_IO_CORRUPT;
+        }
+        blob = *payload;
+        if (!vsr_io_cursor_skip(payload, body) || op != change->first + i ||
             op != store->log_end) {
             return VSR_IO_CORRUPT;
         }
+        if (type == VSR_REQUEST_COMMAND) {
+            if (body < sizeof(size) || !vsr_io_cursor_u64(&blob, &size)) {
+                return VSR_IO_CORRUPT;
+            }
+            if (size > store->limits.command_bytes) {
+                return vsr_io_store_refuse(store, VSR_IO_STORE_REFUSED_LIMITS);
+            }
+        }
         ref = op_slot(store, op);
         if (ref->op != 0 && ref->op != op) {
-            return VSR_IO_FAILED; /* An unreclaimed revision names it. */
+            /* An unreclaimed revision names it, or the log holds more ops
+             * than the ring. */
+            return vsr_io_store_refuse(store, VSR_IO_STORE_REFUSED_MAX_ENTRIES);
         }
         memset(ref, 0, sizeof(*ref));
         ref->op = op;
@@ -1572,7 +1847,8 @@ static int32_t apply_append(struct vsr_io_store *store, uint64_t sequence,
             struct vsr_io_client *entry = client_get(store, client);
 
             if (entry == NULL) {
-                return VSR_IO_FAILED;
+                return vsr_io_store_refuse(store,
+                                           VSR_IO_STORE_REFUSED_MAX_CLIENTS);
             }
             ref->previous = entry->retained;
             entry->retained = op;
@@ -1596,7 +1872,7 @@ static int32_t apply_truncate(struct vsr_io_store *store, uint64_t sequence,
             continue;
         }
         if (!version_add(store, ref, sequence)) {
-            return VSR_IO_FAILED;
+            return vsr_io_store_refuse(store, VSR_IO_STORE_REFUSED_MAX_ENTRIES);
         }
         if (!id_zero(ref->client)) {
             struct vsr_io_client *entry = client_find(store, ref->client);
@@ -1640,9 +1916,12 @@ static int32_t apply_clients(struct vsr_io_store *store, uint64_t sequence,
         if (id_zero(client) || wire.number == 0) {
             return VSR_IO_CORRUPT;
         }
+        if (wire.length > store->limits.result_bytes) {
+            return vsr_io_store_refuse(store, VSR_IO_STORE_REFUSED_LIMITS);
+        }
         entry = client_get(store, client);
         if (entry == NULL) {
-            return VSR_IO_FAILED;
+            return vsr_io_store_refuse(store, VSR_IO_STORE_REFUSED_MAX_CLIENTS);
         }
         if (wire.number < entry->current.number) {
             continue; /* A replayed older result never moves it back. */
@@ -1673,11 +1952,12 @@ static int32_t apply_hard_state(struct vsr_io_store *store,
     struct vsr_io_bump region;
     struct vsr_io_bump anchor;
     struct vsr_hard_state hard;
+    int rc;
 
     state_regions(store, &region, &anchor);
-    if (vsr_io_codec_get_hard_state(payload, &store->limits, &region, &hard) !=
-        VSR_OK) {
-        return VSR_IO_CORRUPT;
+    rc = vsr_io_codec_get_hard_state(payload, &store->limits, &region, &hard);
+    if (rc != VSR_OK) {
+        return decode_failure(store, rc);
     }
     store->hard = hard;
     return VSR_IO_OK;
@@ -1792,6 +2072,13 @@ static int32_t apply_identity(struct vsr_io_store *store, uint64_t sequence,
         vsr_io_codec_get_identity(payload, &identity) != VSR_OK) {
         return VSR_IO_CORRUPT;
     }
+    if (store->state == VSR_IO_STORE_RECOVERING && store->recovery.named == 0) {
+        uint32_t refusal = identity_refusal(store, &identity);
+
+        if (refusal != VSR_IO_STORE_NOT_REFUSED) {
+            return vsr_io_store_refuse(store, refusal);
+        }
+    }
     store->identity = identity;
     store->identity_set = true;
     store->superblock_dirty = 1; /* The superblock carries the identity. */
@@ -1858,7 +2145,8 @@ static int32_t record_changes(const unsigned char *bytes, uint32_t length,
 /* Applies one packed record to the indexes (store.md, "Indexes") from its
  * bytes: the ring copy of a STORE, or a recovery slab. False with the status
  * to fail with: CORRUPT for bytes the codec rejects or a change that
- * contradicts the log, FAILED for an index at capacity. */
+ * contradicts the log; for an index at capacity or content above another
+ * limit, REFUSED in a recovery and FAILED for a STORE. */
 static bool index_apply(struct vsr_io_store *store, uint64_t offset,
                         uint32_t length, const unsigned char *bytes,
                         int32_t *status)
@@ -2223,18 +2511,33 @@ static void base_mark(struct vsr_io_store *store, uint64_t at)
     }
 }
 
-/* Completes the SYNCs satisfied so far, in emission order. */
+static bool replicated(const struct vsr_io_store *store)
+{
+    return store->replica->options.durability == VSR_REPLICATED;
+}
+
+static void durable_raise(struct vsr_io_store *store, uint64_t sequence)
+{
+    if (sequence > store->durable) {
+        store->durable = sequence;
+        store->packed_since_durable = 0;
+    }
+}
+
+/* Completes the SYNCs satisfied so far, in emission order. They raise the
+ * durable floor; in replicated mode, where the core issues none, the sequence
+ * on media does, until a write error (decisions/durable-floor). */
 static void syncs_settle(struct vsr_io_store *store)
 {
     uint64_t durable = durable_now(store);
 
+    if (replicated(store) && store->error == 0) {
+        durable_raise(store, durable);
+    }
     while (store->syncs_count > 0 && syncs_at(store, 0)->sequence <= durable) {
         struct vsr_io_pending_sync *sync = syncs_at(store, 0);
 
-        if (sync->sequence > store->durable) {
-            store->durable = sync->sequence;
-            store->packed_since_durable = 0;
-        }
+        durable_raise(store, sync->sequence);
         complete(store, sync->op, VSR_IO_OK, NONE, NULL);
         syncs_pop(store);
     }
@@ -2446,6 +2749,10 @@ static void write_done(struct vsr_io_store *store, uint32_t index,
     STORE_ASSERT(write->state == WRITE_INFLIGHT);
     write->state = WRITE_COMPLETE;
     write->slot = NONE;
+    if (open_waits(store, result)) {
+        creation_restart(store);
+        return;
+    }
     if (result < 0 || (uint64_t)result != write->ring_end - write->ring_begin) {
         write_error(store, result < 0 ? result : -EIO);
     } else if (write->header != 0) {
@@ -2455,6 +2762,7 @@ static void write_done(struct vsr_io_store *store, uint32_t index,
         }
         if (store->state == VSR_IO_STORE_CREATING) {
             store->creation = CREATION_FLUSH;
+            vsr_io_store_resumed(store);
         }
     }
     /* The completed prefix, in issue order; after an error nothing is
@@ -2493,13 +2801,33 @@ static void flush_request(struct vsr_io_store *store)
     }
 }
 
+/* The flush of a recovery's stage is done, or isn't needed. */
+static void recovery_flushed(struct vsr_io_store *store)
+{
+    if (store->recovery.stage == RECOVERY_FLUSH) {
+        store->recovery.stage = RECOVERY_SUPERBLOCK;
+    } else if (store->start_mode == VSR_START_RECOVER) {
+        store->recovery.stage = RECOVERY_STRAYS;
+        listing_start(store);
+    } else {
+        store->recovery.stage = RECOVERY_DIR_SYNC;
+    }
+}
+
 static void flush_done(struct vsr_io_store *store, uint64_t covered,
                        int32_t result)
 {
     store->flush_slot = NONE;
+    if (open_waits(store, result)) {
+        return; /* A recovery's, whose stage stays. */
+    }
     if (result < 0) {
         write_error(store, result);
         return;
+    }
+    if (store->state == VSR_IO_STORE_RECOVERING) {
+        recovery_flushed(store);
+        vsr_io_store_resumed(store);
     }
     if (covered > store->flushed) {
         store->flushed = covered;
@@ -2525,9 +2853,26 @@ static void superblock_done(struct vsr_io_store *store, uint32_t length,
                             uint64_t floor, int32_t result)
 {
     store->superblock_pending = 0;
+    if (open_waits(store, result)) {
+        if (store->state == VSR_IO_STORE_CREATING) {
+            creation_restart(store);
+        } else {
+            /* The same write again: the other copy is the good one. */
+            store->superblock_next =
+                (store->superblock_next + 1) % STORE_SUPERBLOCKS;
+            store->superblock_revision--;
+        }
+        return;
+    }
     if (result < 0 || (uint32_t)result != length) {
         write_error(store, result < 0 ? result : -EIO);
         return;
+    }
+    if (store->state == VSR_IO_STORE_RECOVERING) {
+        store->recovery.stage = RECOVERY_FLUSH_AGAIN;
+    }
+    if (store->state != VSR_IO_STORE_READY) {
+        vsr_io_store_resumed(store);
     }
     if (floor > store->superblock_floor) {
         store->superblock_floor = floor;
@@ -2571,11 +2916,31 @@ static void superblock_done(struct vsr_io_store *store, uint32_t length,
 }
 
 static void recovery_fail(struct vsr_io_store *store, int32_t status);
+static void recovery_finish(struct vsr_io_store *store);
+static void aside_start(struct vsr_io_store *store);
+static void aside_advance(struct vsr_io_store *store);
+static void creation_listed(struct vsr_io_store *store);
+static void recovery_used(struct vsr_io_store *store);
+static void recovery_strays(struct vsr_io_store *store);
 
 static void file_done(struct vsr_io_store *store, uint32_t op, uint64_t cookie,
                       int32_t result)
 {
     store->file_op = FILE_NONE;
+    if (open_waits(store, result)) {
+        if (op == FILE_DIR) {
+            vsr_io_engine_slot_free(store_replica(store)->io, (uint32_t)cookie);
+        } else if (op == FILE_CREATE || op == FILE_ALLOCATE ||
+                   op == FILE_FLUSH) {
+            creation_restart(store);
+        }
+        return;
+    }
+    if (store->state != VSR_IO_STORE_READY &&
+        !(op == FILE_LIST && store->state == VSR_IO_STORE_CREATING) &&
+        (result >= 0 || (op == FILE_PROBE && result == -ENOENT))) {
+        vsr_io_store_resumed(store);
+    }
     switch (op) {
     case FILE_DIR:
         if (result < 0) {
@@ -2588,16 +2953,9 @@ static void file_done(struct vsr_io_store *store, uint32_t op, uint64_t cookie,
         return;
     case FILE_PROBE:
         if (result >= 0) {
-            /* An existing log is recovered under every start mode: NEW
-             * and JOIN get the recovered row, which the core rejects
-             * itself, or NOT_FOUND for an empty log
-             * (decisions/recover-missing-log). TODO(snapshot module,
-             * decisions/stray-store-files): the executor has no directory
-             * listing, so stray clients-* files neither make NEW and JOIN
-             * refuse the directory nor are unlinked by RECOVER
-             * (decisions/stray-store-files); once a listing exists, the
-             * snapshot module should do both at attach, unlinking every
-             * clients-<id> the recovered anchor does not name. */
+            /* An existing log is read under every start mode: NEW and JOIN
+             * are refused over one with a record and get NOT_FOUND for an
+             * empty one (decisions/recover-missing-log). */
             store->log_slot = (int32_t)store->file_slot;
             store->state = VSR_IO_STORE_RECOVERING;
             store->recovery.stage = RECOVERY_STAT;
@@ -2608,15 +2966,41 @@ static void file_done(struct vsr_io_store *store, uint32_t op, uint64_t cookie,
             store_fail(store, VSR_IO_FAILED);
             return;
         }
-        store->state = VSR_IO_STORE_CREATING;
         if (store->start_mode == VSR_START_RECOVER) {
-            /* Nothing survives: the core hears so at once (store-format.md,
-             * "Recovery") and the empty log is created for the warm-up that
-             * may follow (decisions/recover-missing-log); its STOREs are held
-             * until then. */
-            complete(store, store->recovery.load_op, VSR_IO_NOT_FOUND, NONE,
-                     NULL);
-            store->recovery.load_op = 0;
+            aside_start(store); /* What an earlier log left. */
+        } else {
+            store->state = VSR_IO_STORE_RECOVERING;
+            store->recovery.stage = RECOVERY_USED;
+            listing_start(store);
+        }
+        return;
+    case FILE_UNLINK:
+        /* One that fails leaves the stray to the next start. */
+        if (result >= 0) {
+            store->listing.changed = 1;
+        }
+        recovery_strays(store);
+        return;
+    case FILE_LIST:
+    case FILE_CLOSE:
+    case FILE_ASIDE:
+        if (result < 0) {
+            store->error = result;
+            recovery_fail(store, VSR_IO_FAILED);
+            return;
+        }
+        if (op == FILE_LIST) {
+            store->listing.filled = (uint32_t)result;
+            store->listing.at = 0;
+        }
+        if (store->state == VSR_IO_STORE_CREATING) {
+            creation_listed(store);
+        } else if (store->state == VSR_IO_STORE_SETTING_ASIDE) {
+            aside_advance(store);
+        } else if (store->recovery.stage == RECOVERY_USED) {
+            recovery_used(store);
+        } else {
+            recovery_strays(store);
         }
         return;
     case FILE_CREATE:
@@ -2653,8 +3037,10 @@ static void file_done(struct vsr_io_store *store, uint32_t op, uint64_t cookie,
         }
         if (store->state == VSR_IO_STORE_CREATING) {
             creation_done(store);
+        } else if (store->state == VSR_IO_STORE_SETTING_ASIDE) {
+            aside_advance(store);
         } else {
-            store->recovery.stage = RECOVERY_FINISH;
+            recovery_finish(store);
         }
         return;
     case FILE_STAT:
@@ -2665,7 +3051,6 @@ static void file_done(struct vsr_io_store *store, uint32_t op, uint64_t cookie,
         }
         store->file_size =
             ((const struct statx *)(void *)store->ring)->stx_size;
-        store->recovery.retried = 0;
         store->recovery.stage = RECOVERY_SUPERBLOCKS;
         return;
     case FILE_GROW:
@@ -3406,16 +3791,18 @@ int vsr_io_store_load(struct vsr_io_store *store, uint64_t op,
  * Recovery (store-format.md, "Recovery")
  *
  * An existing log is recovered one executor record at a time: STATX for
- * the size, the two superblock blocks, every slot's header, then the
+ * the size, the superblocks at the file's start, every slot's header, then the
  * records of the start segment and its successors
  * (decisions/recovery-successor-rule) in slab-sized chunks replayed through
- * index_apply, the anchor's clients file through the snapshot module
- * (base_wanted), a flush, the superblock naming run + 1 and the floor, a flush
- * of it, and the RECOVERY load's completion. The scan judges every range twice
- * before ending at it: a bad or short range is read once more, and a scan that
- * ends below the durable floor F is CORRUPT (decisions/durable-floor). Writing
- * resumes at the block after the last valid record, in the segment holding it:
- * no block below the recovered prefix is ever rewritten.
+ * index_apply, the application's image of the anchor (image_wanted), its
+ * clients file through the snapshot module (base_wanted), a flush, the
+ * superblock naming run + 1 and the floor, a flush of it, the strays' unlinks
+ * (store-open.md, "Strays"), the directory's flush, and the RECOVERY load's
+ * completion. The scan judges every range twice before ending at it: a bad
+ * range is read once more, and a scan that ends below the durable floor F is
+ * damage (decisions/durable-floor). Writing resumes at the block after the last
+ * valid record, in the segment holding it: no block below the recovered prefix
+ * is ever rewritten.
  * ---------------------------------------------------------------------- */
 
 static bool prepare_superblock(struct vsr_io *io, uint32_t replica,
@@ -3549,54 +3936,487 @@ static void recovery_fail(struct vsr_io_store *store, int32_t status)
     store_fail(store, status);
 }
 
-/* Step 2: the newer valid superblock; geometry and the file size. */
-static void recovery_superblocks(struct vsr_io_store *store, int32_t result)
+/* The directory's path, as a record names it. */
+static const char *dir_path(const struct vsr_io_store *store)
+{
+    return store->path != NULL && store->path[0] != '\0' ? store->path : ".";
+}
+
+/* A file set aside goes into the pass's count. */
+static void listing_count(struct vsr_io_listing *listing, uint64_t suffix)
+{
+    listing->files++;
+    for (uint32_t i = 0; i < VSR_IO_STORE_ASIDE; ++i) {
+        if (listing->suffixes[i] == suffix) {
+            return;
+        }
+        if (listing->suffixes[i] == 0) {
+            listing->suffixes[i] = suffix;
+            return;
+        }
+    }
+}
+
+/* Looks at the entries read: counts the files set aside and returns the name
+ * of the next clients file, a fetch's temporary one too with `temporary`, or
+ * NULL once it has seen them all. A name that is none of these, or a
+ * directory's, is not the store's. */
+static const char *listing_clients(struct vsr_io_store *store, bool temporary)
+{
+    struct vsr_io_listing *listing = &store->listing;
+
+    while (listing->at < listing->filled) {
+        const struct vsr_io_dirent *entry =
+            (const struct vsr_io_dirent *)(const void *)(store->ring +
+                                                         listing->at);
+        const size_t log = sizeof(STORE_LOG_NAME) - 1;
+        const char *rest = "";
+        struct vsr_id id;
+        uint64_t suffix;
+
+        listing->at += entry->length;
+        listing->position = (uint64_t)entry->position;
+        if (entry->type == DT_DIR) {
+            continue;
+        }
+        if (vsr_io_codec_get_clients_name(entry->name, &id, &rest)) {
+            if (rest[0] == '\0' ||
+                (temporary && strcmp(rest, VSR_IO_TMP_SUFFIX) == 0)) {
+                return entry->name;
+            }
+        } else if (strncmp(entry->name, STORE_LOG_NAME, log) == 0) {
+            rest = entry->name + log;
+        }
+        if (vsr_io_codec_get_aside_suffix(rest, &suffix)) {
+            listing_count(listing, suffix);
+        }
+    }
+    return NULL;
+}
+
+/* The status takes the files set aside that a whole pass counted. */
+static void listing_publish(struct vsr_io_store *store)
+{
+    const struct vsr_io_listing *listing = &store->listing;
+
+    if (store->aside_files != listing->files ||
+        memcmp(store->aside, listing->suffixes, sizeof(store->aside)) != 0) {
+        store->aside_files = listing->files;
+        memcpy(store->aside, listing->suffixes, sizeof(store->aside));
+        store->open_changed = 1;
+    }
+}
+
+/* The entries read are looked at: whether the listing is over. Renames and
+ * unlinks may move positions, so it starts again until a whole pass changed
+ * nothing (decisions/directory-listing). */
+static bool listing_over(struct vsr_io_store *store)
+{
+    if (store->listing.changed != 0) {
+        listing_start(store);
+        return false;
+    }
+    if (store->listing.filled != 0) {
+        return false;
+    }
+    listing_publish(store);
+    return true;
+}
+
+/* A creation that started over read entries: it only counts them. The clients
+ * files are the replica's own by now, fetched since the core heard NOT_FOUND. */
+static void creation_listed(struct vsr_io_store *store)
+{
+    while (listing_clients(store, false) != NULL) {
+    }
+    if (listing_over(store)) {
+        store->creation = CREATION_WRITE;
+    }
+}
+
+/* Forgets all that was read of a log, which a new one then starts without;
+ * only the clients of REQUESTs admitted meanwhile stay in the table. */
+static void log_forget(struct vsr_io_store *store)
+{
+    uint64_t load_op = store->recovery.load_op;
+
+    creation_empty(store);
+    memset(&store->recovery, 0, sizeof(store->recovery));
+    store->recovery.slab = NONE;
+    store->recovery.io_slot = NONE;
+    store->recovery.load_op = load_op;
+    store->run = 1;
+    memset(&store->identity, 0, sizeof(store->identity));
+    store->identity_set = false;
+    memset(&store->hard, 0, sizeof(store->hard));
+    memset(&store->anchor, 0, sizeof(store->anchor));
+    store->log_begin = 0;
+    store->log_end = 0;
+    store->retained_begin = 0;
+    store->readable = 0;
+    store->written = 0;
+    store->durable = 0;
+    store->flushed = 0;
+    store->reclaim = 0;
+    store->reclaimed = 0;
+    store->client_base = 0;
+    store->client_base_floor = 0;
+    store->client_base_pending = 0;
+    memset(&store->client_base_id, 0, sizeof(store->client_base_id));
+    store->clients_sequence = 0;
+    store->reindexed = 0;
+    store->restored = 0;
+    store->base_state = BASE_NONE;
+    store->image_state = IMAGE_NONE;
+    store->image_status = VSR_IO_OK;
+    memset(&store->image_id, 0, sizeof(store->image_id));
+    memset(&store->image_task, 0, sizeof(store->image_task));
+    store->start_slot = 0;
+    store->superblock_next = 0;
+    store->superblock_floor = 0;
+    store->superblock_dirty = 0;
+    for (uint32_t i = 0; i < store->options.max_segments; ++i) {
+        memset(&store->segments[i], 0, sizeof(store->segments[i]));
+        store->segments[i].header_write = NONE;
+    }
+    memset(store->ops, 0, store->options.max_entries * sizeof(store->ops[0]));
+    store->versions_count = 0;
+    store->trims_head = 0;
+    store->trims_count = 0;
+    for (uint32_t i = 0; i < store->clients_capacity; ++i) {
+        struct vsr_io_client *entry = &store->clients[i];
+
+        if (id_zero(entry->id)) {
+            continue;
+        }
+        memset(&entry->current, 0, sizeof(entry->current));
+        entry->base_offset = UINT64_MAX;
+        entry->next_offset = UINT64_MAX;
+        entry->retained = 0;
+    }
+    clients_sweep(store, keep_nonempty);
+}
+
+/* RECOVER of a damaged log, or of none: the clients files of the directory,
+ * then the log, go out of the way (store-open.md, "Setting a log aside"). */
+static void aside_start(struct vsr_io_store *store)
+{
+    store->state = VSR_IO_STORE_SETTING_ASIDE;
+    store->aside_stage = ASIDE_LIST;
+    listing_start(store);
+}
+
+static void damaged_set(struct vsr_io_store *store,
+                        enum vsr_io_store_damage damage)
+{
+    if (store->damaged != (uint32_t)damage) {
+        store->damaged = damage;
+        store->open_changed = 1;
+    }
+}
+
+/* What the open read can't be recovered whole: every verdict of damage ends
+ * here (store-open.md, "Damage"), before anything was written. NEW and JOIN
+ * end CORRUPT with each file where it was; RECOVER sets the log aside. */
+static void recovery_damaged(struct vsr_io_store *store,
+                             enum vsr_io_store_damage damage)
+{
+    STORE_ASSERT(store->state == VSR_IO_STORE_RECOVERING &&
+                 store->recovery.io_slot == NONE && store->error == 0);
+    damaged_set(store, damage);
+    if (store->start_mode != VSR_START_RECOVER) {
+        recovery_fail(store, VSR_IO_CORRUPT);
+        return;
+    }
+    recovery_release_slab(store);
+    wait_clear(store);
+    log_forget(store);
+    aside_start(store);
+}
+
+/* Ends the recovery with the status of a step, CORRUPT being damage. */
+static void recovery_end(struct vsr_io_store *store, int32_t status,
+                         enum vsr_io_store_damage damage)
+{
+    if (status == VSR_IO_CORRUPT) {
+        recovery_damaged(store, damage);
+    } else {
+        recovery_fail(store, status);
+    }
+}
+
+/* The paths of the rename that sets `name` aside. False when they don't fit:
+ * the open has failed then, with nothing moved, as the clients files come
+ * first and have the longest names. */
+static bool aside_names(struct vsr_io_store *store, const char *name)
+{
+    char suffix[VSR_IO_ASIDE_SUFFIX_BYTES];
+
+    while (store->aside_suffix == 0) {
+        vsr_io_engine_random(store_replica(store)->io, &store->aside_suffix,
+                             sizeof(store->aside_suffix));
+    }
+    vsr_io_codec_aside_suffix(store->aside_suffix, suffix);
+    if (file_path(store->aside_from, store->path, name, "") == NULL ||
+        file_path(store->aside_to, store->path, name, suffix) == NULL) {
+        store->error = -ENAMETOOLONG;
+        recovery_fail(store, VSR_IO_FAILED);
+        return false;
+    }
+    return true;
+}
+
+/* Nothing is left under a name that the library reads, and that is on media:
+ * to the core the disk is lost. The log is created behind its back, and the
+ * STOREs of a warm-up are held until then (decisions/recover-missing-log). */
+static void aside_done(struct vsr_io_store *store)
+{
+    creation_begin(store, CREATION_WRITE);
+    complete(store, store->recovery.load_op, VSR_IO_NOT_FOUND, NONE, NULL);
+    store->recovery.load_op = 0;
+}
+
+/* The entries read are looked at up to the next clients file, which is
+ * renamed. */
+static void aside_scan(struct vsr_io_store *store)
+{
+    const char *name = listing_clients(store, false);
+
+    if (name != NULL) {
+        if (aside_names(store, name)) {
+            store->listing.changed = 1;
+            store->aside_stage = ASIDE_CLIENTS;
+        }
+        return;
+    }
+    store->aside_stage = ASIDE_LIST;
+    if (!listing_over(store)) {
+        return;
+    }
+    if (store->log_slot >= 0) {
+        store->aside_stage = ASIDE_CLOSE;
+    } else if (store->aside_suffix != 0) {
+        store->aside_stage = ASIDE_DIR_SYNC;
+    } else {
+        aside_done(store);
+    }
+}
+
+/* The record of the stage succeeded. */
+static void aside_advance(struct vsr_io_store *store)
+{
+    switch ((enum aside_stage)store->aside_stage) {
+    case ASIDE_CLIENTS:
+        if (store->damaged == VSR_IO_STORE_NOT_DAMAGED) {
+            damaged_set(store, VSR_IO_STORE_DAMAGED_LOG); /* A missing one. */
+        }
+        aside_scan(store);
+        return;
+    case ASIDE_CLOSE:
+        store->log_slot = -1;
+        if (aside_names(store, STORE_LOG_NAME)) {
+            store->aside_stage = ASIDE_LOG;
+        }
+        return;
+    case ASIDE_LOG:
+        listing_count(&store->listing, store->aside_suffix);
+        listing_publish(store);
+        store->aside_stage = ASIDE_DIR_SYNC;
+        return;
+    case ASIDE_DIR_SYNC:
+        aside_done(store);
+        return;
+    case ASIDE_LIST:
+    default:
+        aside_scan(store);
+        return;
+    }
+}
+
+/* Ends the recovery as a refusal (store-open.md, "Refusals"). */
+static void recovery_refuse(struct vsr_io_store *store, uint32_t refusal)
+{
+    recovery_fail(store, vsr_io_store_refuse(store, refusal));
+}
+
+/* NEW and JOIN read entries of the directory, with an empty log in it or none:
+ * a clients file or one set aside says that a replica ran there
+ * (decisions/stray-store-files). The pass goes to its end, so that the status
+ * has the files set aside. */
+static void recovery_used(struct vsr_io_store *store)
+{
+    struct vsr_io_listing *listing = &store->listing;
+
+    while (listing_clients(store, false) != NULL) {
+        listing->clients = 1;
+    }
+    if (!listing_over(store)) {
+        return;
+    }
+    if (listing->clients != 0 || listing->files != 0) {
+        recovery_refuse(store, VSR_IO_STORE_REFUSED_USED);
+    } else if (store->log_slot >= 0) {
+        store->recovery.stage = RECOVERY_FLUSH;
+    } else {
+        store->recovery.stage = RECOVERY_NONE;
+        creation_begin(store, CREATION_WRITE);
+    }
+}
+
+/* Whether the recovered checkpoint has a clients file that the replica uses:
+ * a WITNESS has none. */
+static bool recovery_has_base(const struct vsr_io_store *store)
+{
+    return store->recovery.sequence > 0 &&
+           store->hard.role == VSR_MEMBER_FULL && !id_zero(store->anchor.id);
+}
+
+/* The entries read are looked at up to the next stray, a clients file that the
+ * recovered checkpoint doesn't name or a fetch's temporary one, which is
+ * unlinked. The recovered prefix is on media by now, so no later recovery goes
+ * back to a checkpoint that names another file (decisions/stray-store-files).
+ */
+static void recovery_strays(struct vsr_io_store *store)
+{
+    char kept[VSR_IO_CLIENTS_NAME_BYTES] = "";
+    const char *name;
+
+    if (recovery_has_base(store)) {
+        vsr_io_codec_clients_name(store->anchor.id, kept);
+    }
+    while ((name = listing_clients(store, true)) != NULL) {
+        if (strcmp(name, kept) != 0 &&
+            file_path(store->aside_from, store->path, name, "") != NULL) {
+            store->recovery.stage = RECOVERY_UNLINK;
+            return;
+        }
+    }
+    store->recovery.stage =
+        listing_over(store) ? RECOVERY_DIR_SYNC : RECOVERY_STRAYS;
+}
+
+/* Bytes of the first read, whole configured blocks: enough to find copy B of
+ * a block size the store was not given, within the file and the ring. */
+static uint64_t probe_bytes(const struct vsr_io_store *store)
+{
+    uint64_t bytes = STORE_SUPERBLOCKS * block_bytes(store);
+
+    if (bytes < STORE_PROBE_BYTES) {
+        bytes = STORE_PROBE_BYTES;
+    }
+    if (bytes > store->file_size) {
+        bytes = store->file_size;
+    }
+    if (bytes > store->ring_size) {
+        bytes = store->ring_size;
+    }
+    return bytes - bytes % block_bytes(store);
+}
+
+static bool superblock_at(const struct vsr_io_store *store, uint64_t offset,
+                          struct vsr_io_wire_superblock *out)
+{
+    uint64_t bytes = probe_bytes(store);
+
+    return offset < bytes &&
+           vsr_io_codec_get_superblock(store->ring + offset,
+                                       (size_t)(bytes - offset), out) == VSR_OK;
+}
+
+/* The newer valid superblock of the bytes read: copy A at 0, copy B at the
+ * configured block size, and when neither is valid copy B at the block size it
+ * names itself. */
+static bool superblock_find(const struct vsr_io_store *store,
+                            struct vsr_io_wire_superblock *out, uint32_t *copy)
+{
+    struct vsr_io_wire_superblock b;
+    bool found = superblock_at(store, 0, out);
+
+    *copy = 0;
+    if (superblock_at(store, block_bytes(store), &b) &&
+        (!found || b.revision > out->revision)) {
+        *out = b;
+        *copy = 1;
+        found = true;
+    }
+    for (uint64_t at = STORE_BLOCK_MIN; !found && at < probe_bytes(store);
+         at *= 2) {
+        found = superblock_at(store, at, out) && out->block_bytes == at;
+    }
+    return found;
+}
+
+static bool superblock_identity(const struct vsr_io_wire_superblock *superblock,
+                                struct vsr_store_identity *out)
+{
+    memset(out, 0, sizeof(*out));
+    out->cluster.hi = superblock->cluster_hi;
+    out->cluster.lo = superblock->cluster_lo;
+    out->replica = superblock->replica;
+    out->durability = superblock->durability;
+    return !id_zero(out->cluster) || out->replica != 0;
+}
+
+/* The first option the superblock was not written under. The identity counts
+ * once the superblock carries one. */
+static uint32_t superblock_refusal(const struct vsr_io_store *store,
+                                   const struct vsr_io_wire_superblock *in)
+{
+    struct vsr_store_identity identity;
+    uint32_t refusal = VSR_IO_STORE_NOT_REFUSED;
+
+    if (in->format != VSR_IO_STORE_FORMAT) {
+        return VSR_IO_STORE_REFUSED_FORMAT;
+    }
+    if (superblock_identity(in, &identity)) {
+        refusal = identity_refusal(store, &identity);
+    }
+    if (refusal != VSR_IO_STORE_NOT_REFUSED) {
+        return refusal;
+    }
+    if (in->block_bytes != store->options.block_bytes) {
+        return VSR_IO_STORE_REFUSED_BLOCK_BYTES;
+    }
+    if (in->segment_bytes != store->options.segment_bytes) {
+        return VSR_IO_STORE_REFUSED_SEGMENT_BYTES;
+    }
+    if (in->header_blocks != store->header_blocks) {
+        return VSR_IO_STORE_REFUSED_HEADER_BLOCKS;
+    }
+    return in->slots > store->options.max_segments ||
+                   file_slots(store) > store->options.max_segments
+               ? VSR_IO_STORE_REFUSED_MAX_SEGMENTS
+               : VSR_IO_STORE_NOT_REFUSED;
+}
+
+/* Step 2: the newer valid superblock, the options it was written under and
+ * the file size. */
+static void recovery_superblocks(struct vsr_io_store *store)
 {
     struct vsr_io_recovery *r = &store->recovery;
     struct vsr_io_wire_superblock superblock;
-    uint32_t chosen = NONE;
+    struct vsr_store_identity identity;
+    uint32_t refusal;
+    uint32_t chosen;
     uint32_t slots;
 
-    memset(&superblock, 0, sizeof(superblock));
-    if (result < 0 ||
-        (uint64_t)result != STORE_SUPERBLOCKS * block_bytes(store)) {
-        if (r->retried == 0) {
-            r->retried = 1; /* Read once more (decisions/durable-floor). */
-            return;
-        }
-        recovery_fail(store, VSR_IO_CORRUPT);
+    if (!superblock_find(store, &superblock, &chosen)) {
+        recovery_damaged(store, VSR_IO_STORE_DAMAGED_LOG);
         return;
     }
-    for (uint32_t copy = 0; copy < STORE_SUPERBLOCKS; ++copy) {
-        struct vsr_io_wire_superblock candidate;
-
-        if (vsr_io_codec_get_superblock(
-                store->superblocks + copy * block_bytes(store),
-                store->options.block_bytes, &candidate) != VSR_OK) {
-            continue;
-        }
-        if (chosen == NONE || candidate.revision > superblock.revision) {
-            superblock = candidate;
-            chosen = copy;
-        }
+    refusal = superblock_refusal(store, &superblock);
+    if (refusal != VSR_IO_STORE_NOT_REFUSED) {
+        recovery_refuse(store, refusal);
+        return;
     }
     slots = file_slots(store);
-    if (chosen == NONE ||
-        superblock.block_bytes != store->options.block_bytes ||
-        superblock.segment_bytes != store->options.segment_bytes ||
-        superblock.header_blocks != store->header_blocks ||
-        superblock.start_segment == 0 || superblock.generation == 0 ||
+    if (superblock.start_segment == 0 || superblock.generation == 0 ||
         superblock.slots == 0 || slots < superblock.slots ||
         superblock.start_slot >= slots) {
-        recovery_fail(store, VSR_IO_CORRUPT);
+        recovery_damaged(store, VSR_IO_STORE_DAMAGED_LOG);
         return;
     }
-    if (slots > store->options.max_segments) {
-        store->error = -ENOSPC; /* More slots than the table holds. */
-        recovery_fail(store, VSR_IO_FAILED);
-        return;
-    }
-    r->copy = chosen;
+    r->named = superblock_identity(&superblock, &identity) ? 1 : 0;
     r->durable_floor = superblock.durable_floor;
     store->generation = superblock.generation;
     store->superblock_revision = superblock.revision;
@@ -3608,7 +4428,6 @@ static void recovery_superblocks(struct vsr_io_store *store, int32_t result)
                              made larger than the superblock's. */
     store->run = superblock.run + 1;
     r->slot = 0;
-    r->retried = 0;
     r->stage = RECOVERY_HEADERS;
 }
 
@@ -3652,8 +4471,10 @@ static int32_t recovery_install(struct vsr_io_store *store,
 }
 
 /* Step 3: one slot's header; a valid one is a candidate segment, the
- * start slot must hold the start segment. */
-static void recovery_header(struct vsr_io_store *store, int32_t result)
+ * start slot must hold the start segment. One above the limits is a refusal
+ * in any slot but a freed one, whose segment is older than the start, so every
+ * header is read before a bad start slot is judged. */
+static void recovery_header(struct vsr_io_store *store)
 {
     struct vsr_io_recovery *r = &store->recovery;
     struct vsr_io_segment *segment = &store->segments[r->slot];
@@ -3663,21 +4484,21 @@ static void recovery_header(struct vsr_io_store *store, int32_t result)
     struct vsr_checkpoint *checkpoint = NULL;
     struct vsr_io_bump scratch;
     bool valid;
+    int rc;
 
-    if ((result < 0 || (uint64_t)result != store->header_bytes) &&
-        r->retried == 0) {
-        r->retried = 1; /* Read once more (decisions/durable-floor). */
-        return;
-    }
     recovery_scratch(store, &scratch);
     memset(segment, 0, sizeof(*segment));
     segment->header_write = NONE;
-    valid = result >= 0 && (uint64_t)result == store->header_bytes &&
-            vsr_io_codec_get_segment(
-                vsr_io_pool_slab(&store_replica(store)->io->pool, r->slab),
-                (size_t)store->header_bytes, &store->limits, &scratch, &fixed,
-                &identity, &hard, &checkpoint) == VSR_OK &&
+    rc = vsr_io_codec_get_segment(
+        vsr_io_pool_slab(&store_replica(store)->io->pool, r->slab),
+        (size_t)store->header_bytes, &store->limits, &scratch, &fixed,
+        &identity, &hard, &checkpoint);
+    valid = (rc == VSR_OK || rc == VSR_ELIMIT) &&
             fixed.generation == store->generation && fixed.segment != 0;
+    if (valid && rc == VSR_ELIMIT && fixed.segment >= store->start_segment) {
+        recovery_refuse(store, VSR_IO_STORE_REFUSED_LIMITS);
+        return;
+    }
     if (valid) {
         segment->number = fixed.segment;
         segment->first_sequence = fixed.last_sequence + 1;
@@ -3692,13 +4513,23 @@ static void recovery_header(struct vsr_io_store *store, int32_t result)
             store->next_segment = fixed.segment + 1;
         }
     }
-    if (r->slot == store->start_slot) {
+    if (r->slot == store->start_slot && valid &&
+        fixed.segment == store->start_segment) {
+        uint32_t refusal = VSR_IO_STORE_NOT_REFUSED;
         int32_t status;
 
-        if (!valid || fixed.segment != store->start_segment) {
-            recovery_fail(store, VSR_IO_CORRUPT);
+        if (r->named == 0 && (fixed.flags & VSR_IO_SEGMENT_STATE) != 0) {
+            refusal = identity_refusal(store, &identity);
+        }
+        if (refusal == VSR_IO_STORE_NOT_REFUSED && fixed.last_sequence > 0 &&
+            store->start_mode != VSR_START_RECOVER) {
+            refusal = VSR_IO_STORE_REFUSED_USED;
+        }
+        if (refusal != VSR_IO_STORE_NOT_REFUSED) {
+            recovery_refuse(store, refusal);
             return;
         }
+        r->started = 1;
         status = recovery_install(store, &fixed, &identity, &hard, checkpoint);
         if (status != VSR_IO_OK) {
             recovery_fail(store, status);
@@ -3708,6 +4539,10 @@ static void recovery_header(struct vsr_io_store *store, int32_t result)
     r->slot++;
     r->retried = 0;
     if (r->slot == store->slots) {
+        if (r->started == 0) {
+            recovery_damaged(store, VSR_IO_STORE_DAMAGED_LOG);
+            return;
+        }
         /* Step 5 starts in the start segment. */
         r->slot = store->start_slot;
         store->segments[r->slot].phase = VSR_IO_SEGMENT_SEALED;
@@ -3719,47 +4554,101 @@ static void recovery_header(struct vsr_io_store *store, int32_t result)
     }
 }
 
+/* The recovered row over the store's own copies of the state. */
+static void recovery_row(const struct vsr_io_store *store,
+                         struct vsr_recovered *row)
+{
+    memset(row, 0, sizeof(*row));
+    row->identity = store->identity;
+    row->sequence = store->recovery.sequence;
+    /* No change has named an op yet (log_start): the log of a genesis
+     * is empty at op 1 (vsr.h). */
+    row->log_begin = store->log_begin != 0 ? store->log_begin : 1;
+    row->log_end = store->log_end != 0 ? store->log_end : 1;
+    row->hard = store->hard;
+    row->checkpoint = id_zero(store->anchor.id) ? NULL : &store->anchor;
+}
+
+/* Whether the core can start from what was replayed, the identity and the
+ * hard state of transaction 1 included: false when the recovery was ended
+ * instead. */
+static bool recovery_accepts(struct vsr_io_store *store)
+{
+    struct vsr_validation validation = {.limits = &store->limits};
+    struct vsr_recovered row;
+    int rc;
+
+    recovery_row(store, &row);
+    rc = vsr_validate_recovered(&validation, &row);
+    if (rc == VSR_OK && validation.failure_code == VSR_FAILURE_NONE) {
+        return true;
+    }
+    recovery_end(store,
+                 rc == VSR_OK ? VSR_IO_CORRUPT : decode_failure(store, rc),
+                 VSR_IO_STORE_DAMAGED_LOG);
+    return false;
+}
+
+/* The snapshot module loads the anchor's file. */
+static void recovery_base(struct vsr_io_store *store)
+{
+    store->base_state = BASE_WANTED;
+    store->base_kind = BASE_RECOVERY;
+    store->base_op = 0;
+    store->base_id = store->anchor.id;
+    store->base_sequence = store->client_base;
+    store->recovery.stage = RECOVERY_BASE;
+}
+
+/* The task is the one the core issues first for this row
+ * (vsr_checkpoint_recover). */
+static void recovery_image(struct vsr_io_store *store)
+{
+    memset(&store->image_task, 0, sizeof(store->image_task));
+    store->image_task.op = store->anchor.op;
+    store->image_task.sequence = store->recovery.sequence;
+    store->image_task.checkpoint = &store->anchor;
+    store->image_id = store->anchor.id;
+    store->image_state = IMAGE_WANTED;
+    store->recovery.stage = RECOVERY_IMAGE;
+}
+
 /* Step 8's state: the log resumes after the valid prefix. */
 static void recovery_scan_end(struct vsr_io_store *store)
 {
     struct vsr_io_recovery *r = &store->recovery;
-    struct vsr_io_wire_superblock superblock;
-    int rc;
 
     recovery_release_slab(store);
-    if (r->sequence < r->durable_floor) {
-        recovery_fail(store, VSR_IO_CORRUPT); /* decisions/durable-floor. */
+    if (store->log_end > store->log_begin &&
+        store->log_end - store->log_begin > store->options.max_entries) {
+        recovery_refuse(store, VSR_IO_STORE_REFUSED_MAX_ENTRIES);
         return;
     }
-    rc = vsr_io_codec_get_superblock(store->superblocks +
-                                         r->copy * block_bytes(store),
-                                     store->options.block_bytes, &superblock);
-    STORE_ASSERT(rc == VSR_OK);
-    (void)rc;
-    if (r->sequence > 0) {
-        /* A log with records has its identity and hard state from
-         * transaction 1; the superblock, once it carries them, agrees. */
-        if (!store->identity_set || store->hard.epoch == NULL ||
-            ((superblock.cluster_hi != 0 || superblock.cluster_lo != 0 ||
-              superblock.replica != 0) &&
-             (superblock.cluster_hi != store->identity.cluster.hi ||
-              superblock.cluster_lo != store->identity.cluster.lo ||
-              superblock.replica != store->identity.replica ||
-              superblock.durability != store->identity.durability))) {
-            recovery_fail(store, VSR_IO_CORRUPT);
-            return;
-        }
+    if (r->sequence > 0 && !recovery_accepts(store)) {
+        return;
+    }
+    if (r->sequence < r->durable_floor) {
+        /* decisions/durable-floor. */
+        recovery_damaged(store, VSR_IO_STORE_DAMAGED_LOG);
+        return;
+    }
+    /* The superblock, once it carries an identity, names the replica's, which
+     * the log's then is too. */
+    if (r->sequence > 0 &&
+        identity_refusal(store, &store->identity) != VSR_IO_STORE_NOT_REFUSED) {
+        recovery_damaged(store, VSR_IO_STORE_DAMAGED_LOG);
+        return;
     }
     /* Every op of the recovered log was replayed: the start segment's
      * header names the log as of its first record, whose earlier ops the
      * freed segments held, and freeing kept every revision from the
      * sequence on media on (decisions/freeing-floor). A row older than that
      * (media corruption of flushed records the floor does not cover) lacks ops
-     * and is CORRUPT rather than served with holes
+     * and is damage rather than served with holes
      * (decisions/durable-floor). */
     for (uint64_t op = store->log_begin; op < store->log_end; ++op) {
         if (op_current(store, op) == NULL) {
-            recovery_fail(store, VSR_IO_CORRUPT);
+            recovery_damaged(store, VSR_IO_STORE_DAMAGED_LOG);
             return;
         }
     }
@@ -3797,15 +4686,20 @@ static void recovery_scan_end(struct vsr_io_store *store)
     store->retained_floor = 0;
     store->file_head = r->resume;
     extent_begin(store, r->last_slot, 0);
-    if (r->sequence > 0 && store->hard.role == VSR_MEMBER_FULL &&
-        !id_zero(store->anchor.id)) {
-        /* Step 7: the snapshot module loads the anchor's file. */
-        store->base_state = BASE_WANTED;
-        store->base_kind = BASE_RECOVERY;
-        store->base_op = 0;
-        store->base_id = store->anchor.id;
-        store->base_sequence = store->client_base;
-        r->stage = RECOVERY_BASE;
+    if (recovery_has_base(store)) {
+        /* Step 8: the two halves of the anchor's snapshot. A record is
+         * recovered under RECOVER only, and a RETIRED replica has no use for
+         * the application's. */
+        if (store->hard.state != VSR_HARD_RETIRED) {
+            recovery_image(store);
+        } else {
+            recovery_base(store);
+        }
+        return;
+    }
+    if (store->start_mode != VSR_START_RECOVER) {
+        r->stage = RECOVERY_USED; /* A log without a record. */
+        listing_start(store);
         return;
     }
     r->stage = RECOVERY_FLUSH;
@@ -3869,7 +4763,7 @@ static void recovery_successor(struct vsr_io_store *store)
     r->retried = 0;
 }
 
-/* A range at `at` that reads bad, short or foreign while replaying: read
+/* A range at `at` that reads bad or foreign while replaying: read
  * once more before it is judged (true: a re-read is due); the second
  * verdict ends the chain in this slot, which is swept from `at` on. A
  * verdict inside a block ends only that block: the bytes after the last
@@ -3906,9 +4800,22 @@ static void recovery_exhausted(struct vsr_io_store *store)
     }
 }
 
+/* Whether the chain takes the record: the next sequence, and not the first
+ * record of a later run behind a record that run's recovery did not recover: a
+ * run begins at a recovery, which made what it recovered durable, so its
+ * records carry flushed >= that sequence; an older run's record the torn
+ * rewrite of a block left before it is not its predecessor
+ * (decisions/log-format). */
+static bool record_next(const struct vsr_io_recovery *r,
+                        const struct vsr_io_wire_record *header)
+{
+    return header->sequence == r->sequence + 1 && header->run >= r->run &&
+           (header->run <= r->record_run || header->flushed >= r->sequence);
+}
+
 /* Step 5: judges and replays the records of the chunk in the slab, or
  * sweeps it for floors. */
-static void recovery_chunk(struct vsr_io_store *store, int32_t result)
+static void recovery_chunk(struct vsr_io_store *store, uint64_t chunk)
 {
     struct vsr_io_recovery *r = &store->recovery;
     const unsigned char *base =
@@ -3916,31 +4823,19 @@ static void recovery_chunk(struct vsr_io_store *store, int32_t result)
     uint64_t block = block_bytes(store);
     uint64_t data_end =
         slot_offset(store, r->slot) + store->options.segment_bytes;
-    uint64_t chunk;
 
-    if (result < 0) {
-        if (recovery_judge(store, r->position)) {
-            return;
-        }
-        /* Sweeping: a range that cannot be read carries no floor. */
-        r->position = round_up(r->position + 1, block);
-        r->offset = r->position;
-        if (r->position >= data_end) {
-            recovery_exhausted(store);
-        }
-        return;
-    }
-    chunk = (uint64_t)result;
     for (;;) {
         struct vsr_io_cursor cursor;
         struct vsr_io_wire_record header;
         uint64_t at;
         uint64_t p;
         uint64_t remaining;
+        uint64_t skip = VSR_IO_WIRE_ALIGN;
         bool more;
         bool valid = false;
         uint32_t kind = 0;
         int32_t status;
+        int rc;
 
         if (r->mode == SCAN_SWEEP && r->chain_resume != 0 &&
             r->position >= r->chain_resume) {
@@ -3963,23 +4858,27 @@ static void recovery_chunk(struct vsr_io_store *store, int32_t result)
             recovery_exhausted(store);
             return;
         }
-        if (remaining == 0 || remaining < sizeof(header)) {
-            if (more) {
-                r->offset = at / block * block;
-                r->position = at;
-                return;
-            }
+        if (remaining < sizeof(header) && more) {
+            r->offset = at / block * block;
+            r->position = at;
+            return;
         }
-        if (remaining == 0) {
-            if (recovery_judge(store, at)) {
-                return;
-            }
-            r->position = round_up(at + 1, block); /* Sweep: next block. */
-            continue;
-        }
+        STORE_ASSERT(remaining > 0); /* The chunk was read whole. */
         vsr_io_cursor_init_one(&cursor, base + p, (size_t)remaining);
-        if (vsr_io_codec_get_record(&cursor, store->max_record_bytes, &header,
-                                    &kind) == VSR_OK) {
+        rc = vsr_io_codec_get_record(&cursor, store->max_record_bytes, &header,
+                                     &kind);
+        if (rc == VSR_ELIMIT && header.generation == store->generation) {
+            /* Above the record limit: its header alone counts. */
+            if (r->mode == SCAN_CHAIN && record_next(r, &header)) {
+                recovery_refuse(store, VSR_IO_STORE_REFUSED_LIMITS);
+                return;
+            }
+            if (header.flushed > r->durable_floor) {
+                r->durable_floor = header.flushed;
+            }
+            skip = sizeof(header);
+        }
+        if (rc == VSR_OK) {
             if (kind == VSR_IO_SCAN_PAD) {
                 /* A PAD's length is not CRC-covered: it runs exactly to
                  * the block's end. */
@@ -4002,16 +4901,9 @@ static void recovery_chunk(struct vsr_io_store *store, int32_t result)
             header.flushed > r->durable_floor) {
             r->durable_floor = header.flushed; /* decisions/durable-floor. */
         }
-        /* Not the next record (stale or torn), or the first record of a
-         * later run behind a record that run's recovery did not recover:
-         * a run begins at a recovery, which made what it recovered
-         * durable, so its records carry flushed >= that sequence; an
-         * older run's record the torn rewrite of a block left before it
-         * is not its predecessor (decisions/log-format). */
         if (valid && kind == VSR_IO_SCAN_RECORD && r->mode == SCAN_CHAIN &&
-            (header.sequence != r->sequence + 1 || header.run < r->run ||
-             (header.run > r->record_run && header.flushed < r->sequence))) {
-            valid = false;
+            !record_next(r, &header)) {
+            valid = false; /* Stale or torn. */
         }
         if (!valid) {
             if (recovery_judge(store, at)) {
@@ -4019,7 +4911,7 @@ static void recovery_chunk(struct vsr_io_store *store, int32_t result)
             }
             /* Sweeping: PAD and record headers are tried at every
              * aligned position, so a record behind a bad range counts. */
-            r->position = at + VSR_IO_WIRE_ALIGN;
+            r->position = at + skip;
             continue;
         }
         if (kind == VSR_IO_SCAN_PAD) {
@@ -4027,8 +4919,14 @@ static void recovery_chunk(struct vsr_io_store *store, int32_t result)
             continue;
         }
         if (r->mode == SCAN_CHAIN) {
+            if (store->start_mode != VSR_START_RECOVER) {
+                /* NEW and JOIN say that the replica never ran. */
+                recovery_refuse(store, VSR_IO_STORE_REFUSED_USED);
+                return;
+            }
             if (!index_apply(store, at, header.length, base + p, &status)) {
-                recovery_fail(store, status); /* Valid bytes, wrong content. */
+                /* Valid bytes, wrong content. */
+                recovery_end(store, status, VSR_IO_STORE_DAMAGED_LOG);
                 return;
             }
             /* No older revision can be named once recovery ends, so nothing
@@ -4060,15 +4958,36 @@ static void recovery_read_done(struct vsr_io_store *store, int32_t result)
         recovery_release_slab(store);
         return;
     }
+    if (open_waits(store, result)) {
+        return; /* The same range again. */
+    }
+    if (result < 0 && vsr_io_store_fault(result) != VSR_IO_STORE_FAULT_RANGE) {
+        store->error = result;
+        recovery_fail(store, VSR_IO_FAILED);
+        return;
+    }
+    if (result < 0 || (uint64_t)result < r->expected) {
+        /* Damage wherever it lies: it can hide the floor F
+         * (decisions/durable-floor). */
+        r->range_reads++;
+        if (r->range_reads < VSR_IO_STORE_RANGE_READS) {
+            vsr_io_store_wait(store, result < 0 ? result : -EIO);
+        } else {
+            recovery_damaged(store, VSR_IO_STORE_DAMAGED_LOG);
+        }
+        return;
+    }
+    r->range_reads = 0;
+    vsr_io_store_resumed(store);
     switch (r->stage) {
     case RECOVERY_SUPERBLOCKS:
-        recovery_superblocks(store, result);
+        recovery_superblocks(store);
         break;
     case RECOVERY_HEADERS:
-        recovery_header(store, result);
+        recovery_header(store);
         break;
     case RECOVERY_SCAN:
-        recovery_chunk(store, result);
+        recovery_chunk(store, (uint64_t)result);
         break;
     default:
         STORE_ASSERT(false);
@@ -4081,7 +5000,7 @@ static void recovery_read_done(struct vsr_io_store *store, int32_t result)
 static void recovery_base_done(struct vsr_io_store *store, int32_t status)
 {
     if (status != VSR_IO_OK) {
-        recovery_fail(store, status);
+        recovery_end(store, status, VSR_IO_STORE_DAMAGED_CLIENTS);
         return;
     }
     status = retained_rebuild(store);
@@ -4089,6 +5008,7 @@ static void recovery_base_done(struct vsr_io_store *store, int32_t status)
         recovery_fail(store, status);
         return;
     }
+    vsr_io_store_resumed(store);
     store->recovery.stage = RECOVERY_FLUSH;
 }
 
@@ -4102,6 +5022,7 @@ static void recovery_finish(struct vsr_io_store *store)
     struct vsr_io_bump *region;
     struct vsr_loaded *loaded = NULL;
     struct vsr_recovered *row = NULL;
+    struct vsr_recovered recovered;
     struct vsr_checkpoint *checkpoint = NULL;
     uint32_t lease;
     bool ok;
@@ -4127,22 +5048,17 @@ static void recovery_finish(struct vsr_io_store *store)
     row =
         vsr_io_bump_alloc(region, sizeof(*row), alignof(struct vsr_recovered));
     ok = loaded != NULL && row != NULL;
+    recovery_row(store, &recovered);
     if (ok) {
         memset(loaded, 0, sizeof(*loaded));
-        memset(row, 0, sizeof(*row));
-        row->identity = store->identity;
-        row->sequence = r->sequence;
-        /* No change has named an op yet (log_start): the log of a genesis
-         * is empty at op 1 (vsr.h). */
-        row->log_begin = store->log_begin != 0 ? store->log_begin : 1;
-        row->log_end = store->log_end != 0 ? store->log_end : 1;
-        ok = copy_hard(region, &store->hard, &row->hard);
+        *row = recovered;
+        ok = copy_hard(region, &recovered.hard, &row->hard);
     }
-    if (ok && !id_zero(store->anchor.id)) {
+    if (ok && recovered.checkpoint != NULL) {
         checkpoint = vsr_io_bump_alloc(region, sizeof(*checkpoint),
                                        alignof(struct vsr_checkpoint));
         ok = checkpoint != NULL &&
-             copy_checkpoint(region, &store->anchor, checkpoint);
+             copy_checkpoint(region, recovered.checkpoint, checkpoint);
         row->checkpoint = checkpoint;
     }
     if (!ok) {
@@ -4176,6 +5092,10 @@ static bool recovery_read(struct vsr_io *io, uint32_t replica,
     sqe->length = (uint32_t)length;
     sqe->offset = offset;
     store->recovery.io_slot = slot;
+    store->recovery.expected = offset >= store->file_size ? 0
+                               : store->file_size - offset < length
+                                   ? store->file_size - offset
+                                   : length;
     return true;
 }
 
@@ -4210,6 +5130,47 @@ static bool recovery_flush(struct vsr_io *io, uint32_t replica,
     sqe->op_flags = VSR_IO_FSYNC_DATASYNC;
     store->flush_slot = slot;
     io->stats.flushes++;
+    return true;
+}
+
+/* One read of the listing, into the ring. */
+static bool prepare_listing(struct vsr_io *io, uint32_t replica,
+                            struct vsr_io_store *store, struct vsr_io_sqe *sqe)
+{
+    uint32_t slot = take_slot(io, VSR_IO_SLOT_FILE, replica, FILE_LIST, 0);
+
+    if (slot == NONE) {
+        return false;
+    }
+    memset(sqe, 0, sizeof(*sqe));
+    sqe->opcode = VSR_IO_SQE_GETDENTS;
+    sqe->fd = store->dir_fd;
+    sqe->addr = dir_path(store);
+    sqe->addr2 = store->ring;
+    sqe->length = (uint32_t)(store->ring_size < STORE_LISTING_BYTES
+                                 ? store->ring_size
+                                 : STORE_LISTING_BYTES);
+    sqe->offset = store->listing.position;
+    sqe->user_data = vsr_io_slots_user_data(&io->slots, slot);
+    store->file_op = FILE_LIST;
+    return true;
+}
+
+/* The UNLINKAT of a stray. */
+static bool prepare_unlink(struct vsr_io *io, uint32_t replica,
+                           struct vsr_io_store *store, struct vsr_io_sqe *sqe)
+{
+    uint32_t slot = take_slot(io, VSR_IO_SLOT_FILE, replica, FILE_UNLINK, 0);
+
+    if (slot == NONE) {
+        return false;
+    }
+    memset(sqe, 0, sizeof(*sqe));
+    sqe->opcode = VSR_IO_SQE_UNLINKAT;
+    sqe->fd = store->dir_fd;
+    sqe->addr = store->aside_from;
+    sqe->user_data = vsr_io_slots_user_data(&io->slots, slot);
+    store->file_op = FILE_UNLINK;
     return true;
 }
 
@@ -4249,9 +5210,13 @@ static bool prepare_recovery(struct vsr_io *io, uint32_t replica,
             return true;
         }
         case RECOVERY_SUPERBLOCKS:
-            return recovery_read(io, replica, store, sqe, 0,
-                                 STORE_SUPERBLOCKS * block_bytes(store),
-                                 store->superblocks, store->region_index);
+            if (probe_bytes(store) == 0) {
+                /* Not one block. */
+                recovery_damaged(store, VSR_IO_STORE_DAMAGED_LOG);
+                return false;
+            }
+            return recovery_read(io, replica, store, sqe, 0, probe_bytes(store),
+                                 store->ring, store->region_index);
         case RECOVERY_HEADERS:
             return recovery_read_slab(io, replica, store, sqe,
                                       slot_offset(store, r->slot),
@@ -4266,34 +5231,28 @@ static bool prepare_recovery(struct vsr_io *io, uint32_t replica,
             }
             return recovery_read_slab(io, replica, store, sqe, r->offset,
                                       chunk);
+        case RECOVERY_IMAGE:
+            return false; /* image_done advances. */
         case RECOVERY_BASE:
             return false; /* base_resume advances. */
         case RECOVERY_FLUSH:
         case RECOVERY_FLUSH_AGAIN:
             if (store->options.sync_mode != VSR_IO_SYNC_FDATASYNC) {
-                r->stage = r->stage == RECOVERY_FLUSH ? RECOVERY_SUPERBLOCK
-                                                      : RECOVERY_DIR_SYNC;
+                recovery_flushed(store);
                 continue;
             }
-            if (!recovery_flush(io, replica, store, sqe)) {
-                return false;
-            }
-            r->stage = r->stage == RECOVERY_FLUSH ? RECOVERY_SUPERBLOCK
-                                                  : RECOVERY_DIR_SYNC;
-            return true;
+            return recovery_flush(io, replica, store, sqe);
         case RECOVERY_SUPERBLOCK:
             store->superblock_dirty = 1;
-            if (!prepare_superblock(io, replica, store, sqe)) {
-                return false;
-            }
-            r->stage = RECOVERY_FLUSH_AGAIN;
-            return true;
+            return prepare_superblock(io, replica, store, sqe);
+        case RECOVERY_USED:
+        case RECOVERY_STRAYS:
+            return prepare_listing(io, replica, store, sqe);
+        case RECOVERY_UNLINK:
+            return prepare_unlink(io, replica, store, sqe);
         case RECOVERY_DIR_SYNC:
             return prepare_fsync(io, replica, store, sqe, FILE_DIR_SYNC,
                                  (int32_t)store->dir_slot);
-        case RECOVERY_FINISH:
-            recovery_finish(store);
-            return false;
         default:
             return false;
         }
@@ -4305,16 +5264,71 @@ static bool prepare_recovery(struct vsr_io *io, uint32_t replica,
  * ---------------------------------------------------------------------- */
 
 void vsr_io_store_open(struct vsr_io_store *store, uint32_t start_mode,
+                       const struct vsr_store_identity *expected,
                        uint64_t load_op, const struct vsr_store_read *read)
 {
     (void)read;
-    if (store == NULL || store->state != VSR_IO_STORE_CLOSED) {
+    if (store == NULL || expected == NULL ||
+        store->state != VSR_IO_STORE_CLOSED) {
         return;
     }
     store->start_mode = start_mode;
+    store->expected = *expected;
     store->recovery.load_op = load_op;
+    store->open_op = load_op;
     store->state = VSR_IO_STORE_OPENING;
     store->run = 1;
+}
+
+bool vsr_io_store_image_wanted(const struct vsr_io_store *store)
+{
+    return store != NULL && store->image_state == IMAGE_WANTED;
+}
+
+void vsr_io_store_image_install(struct vsr_io_store *store, struct vsr_op *op)
+{
+    STORE_ASSERT(store->image_state == IMAGE_WANTED);
+    memset(op, 0, sizeof(*op));
+    op->type = VSR_OP_SNAPSHOT_INSTALL;
+    op->id = store->open_op;
+    op->data = &store->image_task;
+    store->image_state = IMAGE_OUT;
+}
+
+bool vsr_io_store_image_owns(const struct vsr_io_store *store, uint64_t op)
+{
+    return store != NULL && op != 0 && op == store->open_op;
+}
+
+int vsr_io_store_image_done(struct vsr_io_store *store, int32_t status)
+{
+    if (store == NULL || store->image_state != IMAGE_OUT ||
+        status < VSR_IO_OK || status > VSR_IO_REFUSED) {
+        return VSR_EINVAL;
+    }
+    if (status == VSR_IO_CORRUPT || status == VSR_IO_NOT_FOUND) {
+        recovery_damaged(store, VSR_IO_STORE_DAMAGED_IMAGE);
+        return VSR_OK;
+    }
+    store->image_status = status;
+    store->image_state = IMAGE_ANSWERED;
+    recovery_base(store);
+    return VSR_OK;
+}
+
+bool vsr_io_store_image_answered(struct vsr_io_store *store,
+                                 const struct vsr_op *op, int32_t *status)
+{
+    const struct vsr_snapshot_task *task = op->data;
+
+    if (store->image_state != IMAGE_ANSWERED) {
+        return false;
+    }
+    store->image_state = IMAGE_NONE;
+    *status = store->image_status;
+    return op->type == VSR_OP_SNAPSHOT_INSTALL && task != NULL &&
+           task->checkpoint != NULL &&
+           id_equal(task->checkpoint->id, store->image_id);
 }
 
 /* An OPENAT of the log, under its name or as log.tmp, into file_slot. */
@@ -4353,8 +5367,7 @@ static bool prepare_dir(struct vsr_io *io, uint32_t replica,
     uint32_t slot;
 
     if (file == NONE) {
-        store->error = -ENFILE;
-        store_fail(store, VSR_IO_FAILED);
+        vsr_io_store_wait(store, -ENFILE);
         return false;
     }
     slot = take_slot(io, VSR_IO_SLOT_FILE, replica, FILE_DIR, file);
@@ -4367,16 +5380,68 @@ static bool prepare_dir(struct vsr_io *io, uint32_t replica,
     sqe->flags = VSR_IO_SQE_DIRECT;
     sqe->fd = store->dir_fd;
     sqe->fd2 = (int32_t)file;
-    sqe->addr =
-        store->path != NULL && store->path[0] != '\0' ? store->path : ".";
+    sqe->addr = dir_path(store);
     sqe->op_flags = (uint32_t)(O_RDONLY | O_DIRECTORY);
     sqe->user_data = vsr_io_slots_user_data(&io->slots, slot);
     store->file_op = FILE_DIR;
     return true;
 }
 
+/* Issues file operation `op`, a RENAMEAT. */
+static bool prepare_rename(struct vsr_io *io, uint32_t replica,
+                           struct vsr_io_store *store, struct vsr_io_sqe *sqe,
+                           uint32_t op, const char *from, const char *to)
+{
+    uint32_t slot = take_slot(io, VSR_IO_SLOT_FILE, replica, op, 0);
+
+    if (slot == NONE) {
+        return false;
+    }
+    memset(sqe, 0, sizeof(*sqe));
+    sqe->opcode = VSR_IO_SQE_RENAMEAT;
+    sqe->fd = store->dir_fd;
+    sqe->addr = from;
+    sqe->addr2 = to;
+    sqe->user_data = vsr_io_slots_user_data(&io->slots, slot);
+    store->file_op = op;
+    return true;
+}
+
+/* The record of the stage of setting a log aside. */
+static bool prepare_aside(struct vsr_io *io, uint32_t replica,
+                          struct vsr_io_store *store, struct vsr_io_sqe *sqe)
+{
+    uint32_t slot;
+
+    if (store->file_op != FILE_NONE) {
+        return false;
+    }
+    switch ((enum aside_stage)store->aside_stage) {
+    case ASIDE_CLIENTS:
+    case ASIDE_LOG:
+        return prepare_rename(io, replica, store, sqe, FILE_ASIDE,
+                              store->aside_from, store->aside_to);
+    case ASIDE_CLOSE:
+        slot = take_slot(io, VSR_IO_SLOT_FILE, replica, FILE_CLOSE, 0);
+        if (slot == NONE) {
+            return false;
+        }
+        log_sqe(store, sqe, VSR_IO_SQE_CLOSE,
+                vsr_io_slots_user_data(&io->slots, slot));
+        store->file_op = FILE_CLOSE;
+        return true;
+    case ASIDE_DIR_SYNC:
+        return prepare_fsync(io, replica, store, sqe, FILE_DIR_SYNC,
+                             (int32_t)store->dir_slot);
+    case ASIDE_LIST:
+    default:
+        return prepare_listing(io, replica, store, sqe);
+    }
+}
+
 /* One creation step (store-format.md, "Recovery", a missing log), derived
- * from the state up to the header: the OPENAT of log.tmp, the FALLOCATEs one
+ * from the state up to the header: the listing when it started over, the
+ * OPENAT of log.tmp, the FALLOCATEs one
  * slot at a time, both superblocks, then the first segment's header through
  * the write planner. The file's FSYNC, the RENAMEAT and the directory's
  * FSYNC follow, by `creation`. */
@@ -4392,6 +5457,8 @@ static bool prepare_create(struct vsr_io *io, uint32_t replica,
         return false;
     }
     switch ((enum creation_stage)store->creation) {
+    case CREATION_LIST:
+        return prepare_listing(io, replica, store, sqe);
     case CREATION_FLUSH:
         /* Not DATASYNC: the size the FALLOCATEs set is on media too, and
          * O_DSYNC writes alone don't promise it. */
@@ -4402,18 +5469,8 @@ static bool prepare_create(struct vsr_io *io, uint32_t replica,
         io->stats.flushes++;
         return true;
     case CREATION_RENAME:
-        slot = take_slot(io, VSR_IO_SLOT_FILE, replica, FILE_RENAME, 0);
-        if (slot == NONE) {
-            return false;
-        }
-        memset(sqe, 0, sizeof(*sqe));
-        sqe->opcode = VSR_IO_SQE_RENAMEAT;
-        sqe->fd = store->dir_fd;
-        sqe->addr = store->tmp_path;
-        sqe->addr2 = store->log_path;
-        sqe->user_data = vsr_io_slots_user_data(&io->slots, slot);
-        store->file_op = FILE_RENAME;
-        return true;
+        return prepare_rename(io, replica, store, sqe, FILE_RENAME,
+                              store->tmp_path, store->log_path);
     case CREATION_DIR_SYNC:
         return prepare_fsync(io, replica, store, sqe, FILE_DIR_SYNC,
                              (int32_t)store->dir_slot);
@@ -4504,8 +5561,7 @@ static bool prepare_open(struct vsr_io *io, uint32_t replica,
     if (store->file_slot == NONE) {
         store->file_slot = vsr_io_engine_slot_alloc(io);
         if (store->file_slot == NONE) {
-            store->error = -ENFILE;
-            store_fail(store, VSR_IO_FAILED);
+            vsr_io_store_wait(store, -ENFILE);
             return false;
         }
     }
@@ -4653,6 +5709,9 @@ void vsr_io_store_prepare(struct vsr_io *io, uint32_t replica,
     struct vsr_io_store *store = &io->replicas[replica].store;
     bool wrote = false;
 
+    if (vsr_io_store_waiting(store)) {
+        return; /* The poll that ends the wait precedes a prepare. */
+    }
     while (*count < capacity) {
         struct vsr_io_sqe *sqe = &sqes[*count];
         bool issued = false;
@@ -4680,6 +5739,12 @@ void vsr_io_store_prepare(struct vsr_io *io, uint32_t replica,
             break;
         case VSR_IO_STORE_RECOVERING:
             issued = prepare_recovery(io, replica, store, sqe);
+            if (!issued && store->state == VSR_IO_STORE_SETTING_ASIDE) {
+                continue; /* Damage found without a record. */
+            }
+            break;
+        case VSR_IO_STORE_SETTING_ASIDE:
+            issued = prepare_aside(io, replica, store, sqe);
             break;
         case VSR_IO_STORE_CLOSED:
         case VSR_IO_STORE_FAILED:
@@ -4733,12 +5798,34 @@ void vsr_io_store_complete(struct vsr_io *io, uint32_t replica, uint32_t slot,
     }
 }
 
+/* The wait of an open: its delay counts from the first poll after the
+ * failure, and a replica that is stopping doesn't sit it out. */
+static void wait_poll(struct vsr_io_store *store, bool stopping, uint64_t now)
+{
+    if (store->wait == WAIT_NONE) {
+        return;
+    }
+    if (stopping) {
+        recovery_fail(store, VSR_IO_CANCELLED); /* A creation's as well. */
+        return;
+    }
+    if (store->wait == WAIT_ASKED) {
+        store->wait = WAIT_ARMED;
+        store->wait_deadline = now + store->wait_ns;
+    }
+    if (store->wait_deadline <= now) {
+        store->wait = WAIT_NONE;
+        store->wait_deadline = VSR_NO_DEADLINE;
+    }
+}
+
 void vsr_io_store_poll(struct vsr_io *io, uint32_t replica, uint64_t now)
 {
     struct vsr_io_replica *owner = &io->replicas[replica];
     struct vsr_io_store *store = &owner->store;
-    bool replicated = owner->options.durability == VSR_REPLICATED;
+    uint64_t flush;
 
+    wait_poll(store, owner->stopping != 0, now);
     if (store->state == VSR_IO_STORE_READY) {
         /* Sync delay: the first SYNC of a batch starts it. */
         if (store->flush_pending == FLUSH_WANTED) {
@@ -4751,7 +5838,8 @@ void vsr_io_store_poll(struct vsr_io *io, uint32_t replica, uint64_t now)
         }
         /* Write-behind cadence: a flush interval after the first
          * unflushed write. */
-        if (replicated && store->options.sync_mode == VSR_IO_SYNC_FDATASYNC &&
+        if (replicated(store) &&
+            store->options.sync_mode == VSR_IO_SYNC_FDATASYNC &&
             store->written > store->flushed &&
             store->flush_pending == FLUSH_NONE && store->flush_slot == NONE &&
             store->flush_deadline == VSR_NO_DEADLINE && store->error == 0) {
@@ -4782,17 +5870,24 @@ void vsr_io_store_poll(struct vsr_io *io, uint32_t replica, uint64_t now)
         syncs_settle(store);
     }
     loads_drain(store);
+    /* In durable mode the sync delay has a handle of its own. */
+    flush = vsr_io_store_deadline(store);
+    if (!replicated(store) && store->state == VSR_IO_STORE_READY) {
+        flush = store->idle_deadline;
+    }
     vsr_io_deadlines_arm(&io->deadlines, owner->deadline_sync,
-                         replicated ? VSR_NO_DEADLINE : store->flush_deadline);
-    vsr_io_deadlines_arm(&io->deadlines, owner->deadline_flush,
-                         replicated ? store->flush_deadline
-                                    : store->idle_deadline);
+                         replicated(store) ? VSR_NO_DEADLINE
+                                           : store->flush_deadline);
+    vsr_io_deadlines_arm(&io->deadlines, owner->deadline_flush, flush);
 }
 
 uint64_t vsr_io_store_deadline(const struct vsr_io_store *store)
 {
     if (store == NULL) {
         return VSR_NO_DEADLINE;
+    }
+    if (store->state != VSR_IO_STORE_READY) {
+        return store->wait_deadline;
     }
     return store->flush_deadline < store->idle_deadline ? store->flush_deadline
                                                         : store->idle_deadline;
@@ -4844,6 +5939,11 @@ void vsr_io_store_status(const struct vsr_io_store *store,
     status->entries = (uint32_t)(store->log_end - store->log_begin);
     status->clients = store->clients_count;
     status->error = store->error;
+    status->refused = store->refused;
+    status->damaged = store->damaged;
+    status->aside_files = store->aside_files;
+    memcpy(status->aside, store->aside, sizeof(status->aside));
+    status->waiting = store->waiting;
 }
 
 int32_t vsr_io_store_media(const struct vsr_io_store *store, uint64_t sequence)
@@ -4911,7 +6011,10 @@ uint64_t vsr_io_store_free_floor(const struct vsr_io_store *store)
     if (store->reclaimed < floor) {
         floor = store->reclaimed;
     }
-    if (store->client_base_floor + 1 < floor) {
+    /* The base's file has every client's record up to the base: only a
+     * CLIENTS change above it is in the log alone. */
+    if (store->clients_sequence > store->client_base_floor &&
+        store->client_base_floor + 1 < floor) {
         floor = store->client_base_floor + 1;
     }
     if (store->capture_floor < floor) {
@@ -5205,7 +6308,8 @@ void vsr_io_store_base_end(struct vsr_io_store *store, struct vsr_id id,
 bool vsr_io_store_base_wanted(const struct vsr_io_store *store,
                               struct vsr_id *id, uint64_t *sequence)
 {
-    if (store == NULL || store->base_state != BASE_WANTED) {
+    if (store == NULL || store->base_state != BASE_WANTED ||
+        vsr_io_store_waiting(store)) {
         return false;
     }
     if (id != NULL) {
@@ -5225,14 +6329,29 @@ void vsr_io_store_base_resume(struct vsr_io_store *store, int32_t status)
         return;
     }
     if (store->base_kind == BASE_RECOVERY) {
+        if (status == VSR_IO_RETRY) {
+            /* The module says no more than that: its error has the errno. */
+            store->base_state = BASE_WANTED;
+            if (!open_waits(store, store_replica(store)->snapshots.error)) {
+                vsr_io_store_wait(store, -EAGAIN);
+            }
+            return;
+        }
         /* Step 7 of recovery: a load that never began covers nothing. */
         if (status == VSR_IO_OK && store->base_state == BASE_WANTED) {
             vsr_io_store_base_begin(store);
             vsr_io_store_base_end(store, store->base_id, store->base_sequence);
         }
         store->base_state = BASE_NONE;
+        if (status == VSR_IO_REFUSED) {
+            /* The reason is the module's, if it gave one. */
+            (void)vsr_io_store_refuse(store, VSR_IO_STORE_REFUSED_LIMITS);
+        }
         recovery_base_done(store, status);
         return;
+    }
+    if (status == VSR_IO_REFUSED) {
+        status = VSR_IO_FAILED; /* Of a recovery only. */
     }
     if (status == VSR_IO_OK) {
         if (store->base_state == BASE_WANTED) {

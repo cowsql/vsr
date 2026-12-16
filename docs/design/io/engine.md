@@ -247,7 +247,8 @@ or prepare moves them by the time that passed (invariant 5).
    check their own.
 3. `vsr_io_links_poll` and `vsr_io_streams_poll`.
 4. Per attached replica, STOPPED included:
-   1. the store's and the snapshot module's polls;
+   1. the store's and the snapshot module's polls, and between them the
+      INSTALL that the store asks for;
    2. the deferred completions that are due move into the internal ring;
    3. while OPENING or RUNNING, the step loop;
    4. the two polls again, so an op just routed starts at once; completions
@@ -310,12 +311,18 @@ then every STORE, then SYNC and RECLAIM, then the rest in emission order
 | Op | Route |
 | --- | --- |
 | SEND | `vsr_io_links_send`. `RETRY`: completed RETRY later. OK: the link module completes it through the internal ring (decisions/send-queue-rules), or RETRY later if a newer SEND evicts it from the node's queue |
-| LOAD RECOVERY | `vsr_io_store_open` with the replica's start mode; FAILED later when the store is already open |
+| LOAD RECOVERY | `vsr_io_store_open` with the replica's start mode and identity; FAILED later when the store is already open |
 | LOAD, STORE, SYNC, RECLAIM | the store; completions come through `vsr_io_store_next_completion`. A malformed op (or a LOAD without data) completes FAILED later |
 | SNAPSHOT_CAPTURE, FETCH, SYNC, DROP | the snapshot module; a status it returns completes later with that status, `EINVAL` with FAILED |
 | RELEASE of an engine lease | resolved; while LEASED, the lease is freed and its slab reference dropped; otherwise counted in `releases_rejected` |
 | REPLY | forwarded; a status other than OK ends the client's admission (`vsr_io_store_replied`; decisions/admission-in-flight-flag) |
-| APPLY, READ_READY, SNAPSHOT_INSTALL, RELEASE of a caller lease, any other type | forwarded verbatim |
+| APPLY, READ_READY, SNAPSHOT_INSTALL, RELEASE of a caller lease, any other type | forwarded verbatim, but for the INSTALL below |
+
+Under RECOVER the engine forwards a `SNAPSHOT_INSTALL` of its own when the
+store asks for one, under the op id of the open RECOVERY load: that id is
+outstanding and the caller never saw it. The core's first INSTALL is then
+completed at once with the caller's status, when it names the same
+checkpoint ([store-open.md](store-open.md) "The application's image").
 
 "Later" is `vsr_io_engine_complete_later`: the replica's deferred ring,
 due `retry_ns` after `io->now` (invariant 4). The ring holds one entry per
@@ -332,6 +339,7 @@ Events are taken in order. The first refusal stops the call with
 | CORE, any | `EINVAL` for a replica not attached to this engine or STOPPED, a lease with `VSR_IO_LEASE_ENGINE`, data without a lease or a lease without data |
 | CORE TIME, MESSAGE | `EINVAL` |
 | CORE COMPLETE of an op the snapshot module forwarded | the module takes it during the call (`EINVAL` if it refuses); the caller's lease returns at once as a RELEASE op (`AGAIN` while the ring has no room) |
+| CORE COMPLETE of the engine's own INSTALL | the store takes it during the call; `EINVAL` with data, or when no such INSTALL is out |
 | CORE COMPLETE, STOP | the priority ring (`operations + 1`, so a caller within the core's contract never finds it full); a STOP also marks the replica stopping |
 | CORE REQUEST | `EINVAL` after a STOP, without data or with a zero client id; `AGAIN` when the events ring is full; `ELIMIT` when the store does not admit the client (decisions/max-clients-admission); else queued, marked when it took its client's place (decisions/admission-in-flight-flag) |
 | CORE CLIENT_QUERY, READ, CHECKPOINT | `EINVAL` after a STOP; else queued, `AGAIN` when full |
@@ -477,8 +485,10 @@ way (`vsr_io_pool_ring_lost`).
 ### STATUS and stats
 
 A STATUS op goes out once per poll in which a step reported
-`STATE_CHANGED`; reaching STOPPED is such a change. It carries its own copy
-of `vsr_get_status` in its ring entry. If the ring is full, it stays
+`STATE_CHANGED`, or what the store's status says of its open changed
+([store-open.md](store-open.md)). Reaching STOPPED is a change of state, and
+no STATUS follows that one. It carries its own copy of `vsr_get_status` in
+its ring entry. If the ring is full, it stays
 pending and the poll reports MORE.
 
 `vsr_io_get_stats` copies `io->stats`, which the modules count into
@@ -671,7 +681,8 @@ finds nothing new.
   covers routing order and kinds, attach (the pool's rule: one slab short,
   a second replica, a STOPPED one, the leases' share), entry and submit
   errors, refused events and the admission a refused REQUEST gives back,
-  passes on or leaves alone, STATUS and the poll's flags, groups, capture,
+  the INSTALL of a recovery (`test_image_*`), STATUS and the poll's flags,
+  groups, capture,
   streams, busy attach and detach, prepare's order, stale completions,
   EXTERNAL handshakes, `vsr_io_run`, a small ring, stream timers, redial,
   a view change, replicated flushes, and purity (`tests/lib/pure_executor`
@@ -687,7 +698,7 @@ finds nothing new.
 ## Known limits
 
 - The file-slot minimum is below what a replica can hold, and a log that
-  finds no slot fences its store (open/engine-file-slots-undercounted).
+  finds no slot keeps its store waiting (open/engine-file-slots-undercounted).
 - A failed submission loses its batch's records and slots
   (open/engine-submit-failure).
 - A failed slot clear leaves its file registered

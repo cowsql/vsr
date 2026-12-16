@@ -20,8 +20,8 @@ The log file has three kinds of element.
   also holds the generation, the segment's number, the durable floor and
   the run it was written in. Hard-state changes travel inside records.
 - Records, one per transaction, each carrying its sequence, the store's
-  generation, the run, the durable sequence acknowledged when it was
-  packed (`flushed`, decisions/durable-floor), and two CRCs, one over the
+  generation, the run, the store's durable sequence when it was packed
+  (`flushed`, decisions/durable-floor), and two CRCs, one over the
   header and one over the payload.
 
 The run is a counter incremented at every open and recorded by the

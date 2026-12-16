@@ -421,9 +421,10 @@ Transient outcomes are retried, never fenced:
 
 `src/core.c` fences failed STORE and SYNC (STORAGE), failed APPLY
 (APPLICATION), a failed SNAPSHOT_INSTALL (SNAPSHOT if CORRUPT, APPLICATION
-otherwise), a LOAD that is CORRUPT, FAILED or CANCELLED (STORAGE) and a
-CORRUPT RECLAIM before they reach `vsr_protocol_complete`. A failed SEND
-and any other failed RECLAIM reach it.
+otherwise), a LOAD that is CORRUPT, FAILED or CANCELLED (STORAGE), a
+RECOVERY load that is REFUSED (IDENTITY) and a CORRUPT RECLAIM before they
+reach `vsr_protocol_complete`. A failed SEND and any other failed RECLAIM
+reach it.
 
 The client-record check compares with the safe commitment while the load
 reads the stored revision. Only a RESTORE stores client records above the
