@@ -1322,14 +1322,22 @@ static bool replay_phase(struct vsr *v)
         (v->status.applied < applied_needed(v) ||
          p->clients_stored < applied_needed(v)))
         return false;
-    /* The recovered log ends in a boundary that isn't known to be committed.
-     * It may have been before the crash, and this replica may have voted in
-     * the epoch it starts: the members that could tell have left for that
-     * epoch. Completing here would let the replica enter it directly, without
-     * what it acknowledged there. The members that answered settle the
-     * boundary without this vote, and until then the recovery stays owed. */
-    if (target->goal == TARGET_RECOVERY &&
-        p->proposed_boundary > p->stable_commit) {
+    /* The recovered log ends in a RECONFIGURE of this epoch. The boundary may
+     * have been committed before the crash, and this replica may have voted in
+     * the epoch it starts. Completing here would let the replica enter that
+     * epoch directly, without what it acknowledged there, so the recovery
+     * stays owed.
+     *
+     * While the boundary isn't known to be committed, ask again: the members
+     * that could tell have left for the next epoch, and those that answered
+     * settle it without this vote. Once it is, commit notification reaches it
+     * and the epoch module restarts the recovery in the next epoch. A full
+     * member of the group is held above until it applies the boundary, which
+     * that notification precedes. A witness need not apply it, so it waits
+     * here. */
+    if (target->goal == TARGET_RECOVERY && p->proposed_boundary != 0) {
+        if (p->proposed_boundary <= p->stable_commit)
+            return false;
         repeat_recovery(v);
         return true;
     }

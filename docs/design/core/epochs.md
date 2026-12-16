@@ -465,8 +465,9 @@ these.
   into an `INSTALLED` group and lets it reach `STEADY`.
 - `tests/regression/recovery_before_boundary.c`: a lost-state member that
   voted in the next epoch waits in the old one until its boundary is settled,
-  then recovers in the next from a quorum, or retires when it is left out
-  (invariants 10 and 11).
+  then recovers in the next from a quorum, or retires when it is left out; a
+  witness waits too when the history it recovers already shows the boundary as
+  committed (invariants 10 and 11).
 - `tests/regression/admitted_recovery.c`: a replica that a RECONFIGURE admitted
   and that restarted without its state recovers from a quorum, also when an
   epoch that doesn't name it or has `f = 0` comes first; a whole group of

@@ -515,7 +515,9 @@ ID. Message bodies are those of docs/vsr-api.md.
   `recovery_before_boundary` (invariant 9: no recovery completes under an
   undecided boundary, whether it then commits or is discarded, in a steady
   epoch or inside a handoff, across a durable restart, and for a member that
-  the next group leaves out),
+  the next group leaves out; nor does a witness's under a committed one that it
+  hasn't been notified of; and a discarded boundary that the group has trimmed
+  holds nobody back),
   `admitted_recovery` (invariant 9: a replica that a RECONFIGURE admitted and
   that lost its state recovers from a quorum in the first group that names it
   and has `f > 0`; the debt is stored, survives further restarts and epochs, and
