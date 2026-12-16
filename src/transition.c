@@ -45,12 +45,13 @@ enum target_phase {
     TARGET_NORMAL
 };
 enum server_phase { SERVER_FREE, SERVER_LOAD, SERVER_LOADING, SERVER_REPLY };
-/* Whether a witness retains the entry a selected remote anchor closes with. */
+/* Whether this replica retains the entry a selected checkpoint closes with. */
 enum anchor_state { ANCHOR_UNKNOWN, ANCHOR_RETAINED, ANCHOR_MISSING };
 
 struct round_peer {
     struct vsr_nonce reply_nonce;
     struct vsr_nonce call; /* Of the last START_VIEW_CHANGE, when svc. */
+    uint64_t stored;       /* Number of the last response, when recovered. */
     bool svc;
     bool dvc;
     bool recovered;
@@ -916,10 +917,13 @@ static bool target_load(struct vsr *v, uint64_t sequence, uint64_t first,
 
 /* A proposal is identified by its epoch, view, and op: one primary assigns
  * each op once per view, and a boundary entry belongs to the epoch it ends.
- * A witness holding that exact entry accepted it after installing the
- * proposing view's history, so its whole retained prefix is the committed one
- * and needs no anchor. Anything else at that op was never part of the quorum
- * that committed it, and such an unverifiable prefix must be replaced. */
+ * A replica that kept its state and holds that exact entry accepted it after
+ * installing the proposing view's history, so its whole retained prefix is the
+ * committed one and needs neither the anchor nor its image. One that kept its
+ * state and holds anything else at that op was never part of the quorum that
+ * committed it, and such an unverifiable prefix must be replaced. This says
+ * nothing of a replica that lost its state, which may have been in that
+ * quorum: recovery_poll holds back a witness that recovers. */
 static bool anchor_retained(const struct vsr *v, const struct vsr_entry *entry,
                             const struct vsr_checkpoint *checkpoint)
 {
@@ -1131,13 +1135,18 @@ static bool snapshot_phase(struct vsr *v)
         if (adopt && !target->rebuild && role == VSR_MEMBER_FULL &&
             checkpoint->op <= v->status.applied)
             adopt = false;
-        /* A witness keeps a prefix it can vouch for instead of copying
-         * the donor's newer anchor: a known-committed prefix, or one that
-         * ends in the very entry the anchor closes with. The donor cannot
-         * resend entries behind its anchor, so that check reads the local
-         * copy here rather than in the ordinary chunk comparison. */
-        if (adopt && role == VSR_MEMBER_WITNESS && !target->rebuild &&
-            checkpoint->op > p->stable_commit &&
+        /* A replica keeps a prefix it can vouch for instead of copying the
+         * donor's newer checkpoint: one that ends in the very entry the
+         * checkpoint closes with and, on a witness, any known-committed one.
+         * The donor cannot resend entries behind its checkpoint, so that check
+         * reads the local copy here rather than in the ordinary chunk
+         * comparison. A full member then applies the prefix from its own log,
+         * which begins no later than past what it applied. It must not depend
+         * on the image: a witness can offer a checkpoint whose only image was
+         * lost with its owner. A replica that changes role always rebuilds, so
+         * a promoted witness still installs the image. */
+        if (adopt && !target->rebuild &&
+            (role == VSR_MEMBER_FULL || checkpoint->op > p->stable_commit) &&
             checkpoint->op >= p->readable_begin &&
             checkpoint->op < p->written_end &&
             target->anchor == ANCHOR_UNKNOWN) {
@@ -1155,9 +1164,9 @@ static bool snapshot_phase(struct vsr *v)
                                  : ANCHOR_MISSING;
             return true;
         }
-        if (role == VSR_MEMBER_WITNESS &&
-            (checkpoint == NULL || checkpoint->op <= p->stable_commit ||
-             target->anchor == ANCHOR_RETAINED))
+        if (target->anchor == ANCHOR_RETAINED ||
+            (role == VSR_MEMBER_WITNESS &&
+             (checkpoint == NULL || checkpoint->op <= p->stable_commit)))
             adopt = false;
         if (adopt) {
             /* A newer local anchor may cover an older selected checkpoint,
@@ -1483,7 +1492,7 @@ static bool recover_response_poll(struct vsr *v)
         struct vsr_recovery recovery = {peer->reply_nonce, NULL};
         uint32_t lease = VSR_INDEX_NONE;
         uint32_t index = VSR_INDEX_NONE;
-        uint64_t number = 0;
+        uint64_t number = p->stable_end - 1;
         if (v->status.primary == v->options.replica) {
             index = offer_current(v);
             if (index == VSR_INDEX_NONE)
@@ -1595,6 +1604,28 @@ static bool view_poll(struct vsr *v)
     return true;
 }
 
+/* A witness that lost its state may have been in every quorum that committed
+ * the prefix behind the offered checkpoint. It recovers only the name of that
+ * prefix, so until f + 1 full members hold it, one more loss within f could
+ * take the last copy. The current group's role counts: a demoted member that
+ * restarts from an earlier seed still has its old one in status.role. */
+static bool prefix_held(const struct vsr *v,
+                        const struct vsr_checkpoint *anchor)
+{
+    const struct vsr_protocol *p = vsr_protocol_const(v);
+    const struct vsr_transition *t = transition_const(v);
+    if (anchor == NULL || p->self == VSR_INDEX_NONE ||
+        p->current.members[p->self].role != VSR_MEMBER_WITNESS)
+        return true;
+    uint32_t holders = 0;
+    for (uint32_t i = 0; i < p->current.count; i++)
+        if (i != p->self && t->peers[i].recovered &&
+            p->current.members[i].role == VSR_MEMBER_FULL &&
+            t->peers[i].stored >= anchor->op)
+            holders++;
+    return holders > p->current.faults;
+}
+
 static bool recovery_poll(struct vsr *v)
 {
     struct vsr_protocol *p = vsr_protocol(v);
@@ -1610,7 +1641,8 @@ static bool recovery_poll(struct vsr *v)
     if (count >= p->current.count - p->current.faults &&
         index != VSR_INDEX_NONE && index != p->self &&
         t->peers[index].recovered && t->best_present &&
-        t->best_source == primary && t->best.view == t->highest_view) {
+        t->best_source == primary && t->best.view == t->highest_view &&
+        prefix_held(v, t->best.checkpoint)) {
         select_best(v, TARGET_RECOVERY, true);
         return true;
     }
@@ -1897,6 +1929,7 @@ static void receive_recovery_response(struct vsr *v,
         return;
     }
     t->peers[sender].recovered = true;
+    t->peers[sender].stored = message->number;
     if (response->state != NULL)
         consider_offer(v, message->from, response->state, lease,
                        VSR_INDEX_NONE);

@@ -2,7 +2,7 @@
 
 Covers: `src/transition.c`, `src/transition.h`
 Contract: `include/vsr.h`; docs/protocol.md "Authority and quorums", "Preparation and view change", "Restart and persistence", "Epoch handoff and witnesses", "Checkpoints and immutable offers"; docs/vsr-api.md "Log and checkpoint transfer"
-Tests: `tests/unit/inline_members.c`, `tests/integration/view_change_edges.c`, `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/lifecycle.c`, `tests/integration/transfer_audit.c`, `tests/integration/epochs.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/view_change_minimum.c`, `tests/regression/late_vote.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/admitted_recovery.c`, `tests/fuzzy/cluster.c`
+Tests: `tests/unit/inline_members.c`, `tests/integration/view_change_edges.c`, `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/lifecycle.c`, `tests/integration/transfer_audit.c`, `tests/integration/epochs.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/view_change_minimum.c`, `tests/regression/late_vote.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/admitted_recovery.c`, `tests/regression/witness_recovery.c`, `tests/fuzzy/cluster.c`
 
 ## Purpose
 
@@ -117,7 +117,8 @@ per-member array and every descriptor it keeps is inline, sized by
 
 - `peers[VSR_MAX_MEMBERS]`: per-member round state (START_VIEW_CHANGE
   received and the run that sent it, DO_VIEW_CHANGE counted, recovery
-  response received, what was sent, a pending recovery reply and its nonce).
+  response received and its number, what was sent, a pending recovery reply and
+  its nonce).
 - `offers[transfers]`: retained offers, each embedding a
   `struct vsr_shape_epoch` and a `struct vsr_shape_checkpoint` (`src/shapes.h`):
   its own copies of the epoch, both memberships, the checkpoint, its epoch
@@ -530,6 +531,10 @@ ID. Message bodies are those of docs/vsr-api.md.
   that lost its state recovers from a quorum in the first group that names it
   and has `f > 0`; the debt is stored, survives further restarts and epochs, and
   is cleared once paid; learners that owe nothing need one donor),
+  `witness_recovery` (invariant 9: a witness that lost its state waits for
+  `f + 1` full members to hold the prefix, whatever role it restarts with, and no
+  longer; a full member keeps a prefix that closes with the checkpoint's entry
+  though its image is lost, and no other),
   `learner_follows` and `learner_restart` (warming),
   `boundary_from_view_change` (invariant 12), `late_vote` (invariant 14:
   votes of runs that lost their state, with three and five members, and

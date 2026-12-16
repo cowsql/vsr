@@ -91,7 +91,7 @@ REGRESSION_TESTS = tests/regression/trim_resend \
   tests/regression/lagging_reload tests/regression/dead_backup_apply \
   tests/regression/held_store_deadline tests/regression/compare_load_order \
   tests/regression/late_vote tests/regression/recovery_before_boundary \
-  tests/regression/admitted_recovery
+  tests/regression/admitted_recovery tests/regression/witness_recovery
 FUZZY_TESTS = tests/fuzzy/cluster tests/fuzzy/cluster_extended \
   tests/fuzzy/cluster_late_votes
 # Reproductions of open safety bugs found in review go here; they turn into
@@ -295,6 +295,11 @@ tests_regression_admitted_recovery_SOURCES = \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
 tests_regression_admitted_recovery_LDADD = $(LIBVSR)
+tests_regression_witness_recovery_SOURCES = \
+  tests/regression/witness_recovery.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_witness_recovery_LDADD = $(LIBVSR)
 tests_regression_review_epoch_recovery_vote_SOURCES = \
   tests/regression/review_epoch_recovery_vote.c \
   tests/lib/memory.c tests/lib/memory.h \
