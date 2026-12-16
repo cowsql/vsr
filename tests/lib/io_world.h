@@ -12,7 +12,8 @@
 
 /*
  * A world of engines for the integration tests (tests/integration/engine,
- * streams, snapshots, uring_faults) and tests/regression/compare_load_order
+ * streams, snapshots, crash_points, uring_faults) and
+ * tests/regression/compare_load_order
  * (docs/design/harnesses.md): up to IOW_NODES nodes, each one process-like
  * engine (struct vsr_io) over its own executor, running real cores
  * (vsr_init) with real stores, driven through vsr-io.h's public loop
@@ -41,14 +42,19 @@
  * READ_READY, REPLY, the snapshot ops (CAPTURE puts the digest in the
  * manifest; INSTALL takes it back; FETCH completes with the task's
  * checkpoint, at once or after pulling the source application's image over
- * a caller stream), and keeps its leases until their RELEASE op.
+ * a caller stream), and keeps its leases until their RELEASE op. It holds
+ * an image per snapshot id from the CAPTURE or FETCH to the DROP, and an
+ * INSTALL, like the checkpoint a full member's recovery names, must find
+ * its image held (oracle W7).
  *
  * Crashes: iow_crash abandons the node's engine memory after vsr_sim_crash
  * (or the ring's deinit), never calling the engine again, as a process
- * crash would; iow_restart gives the node a new executor and engine (on the
+ * crash would, and drops the images that no SNAPSHOT_SYNC completed OK
+ * for; iow_restart gives the node a new executor and engine (on the
  * other memory bank, so a ring still tearing down never shares pages with
  * the new one) with the world's node table and authorizations, and the
- * test re-attaches its replicas with RECOVER.
+ * test re-attaches its replicas with RECOVER. iow_watch stops the loop at
+ * a record of one node's engine, so a test can crash it there.
  *
  * Streams: a request that starts with IOW_STREAM_MAGIC names a pattern the
  * source writes (seeded bytes, BUFFERS or FILE writes of `piece` bytes,
@@ -83,6 +89,7 @@
 #define IOW_REGION_BASE 2u
 #define IOW_GROUP 1u
 #define IOW_CALLER_SLOT 4u /* The caller's own file, below the engine's. */
+#define IOW_ROOT_SLOT 5u   /* iow_sync_root's directory, while it runs. */
 #define IOW_MS UINT64_C(1000000)
 #define IOW_STREAM_MAGIC UINT32_C(0x53574F49) /* "IOWS" */
 #define IOW_FILE_SEED UINT64_C(0xF11E)
@@ -106,8 +113,10 @@ struct iow_lease {
     struct vsr_member members[IOW_MEMBERS];
 };
 
+/* An image the application holds. */
 struct iow_snapshot {
     bool used;
+    bool synced; /* A SNAPSHOT_SYNC completed OK: a crash keeps it. */
     struct vsr_id id;
     uint64_t op;
     uint64_t digest;
@@ -151,11 +160,17 @@ struct iow_app {
     uint64_t fetches;
     uint64_t fetches_ok;
     uint64_t installs;
+    struct vsr_id installed; /* The last INSTALL's checkpoint; zero: none. */
     uint64_t syncs;
     uint64_t drops;
     uint64_t read_ready;
     uint64_t sync_ns;   /* World time of the last SNAPSHOT_SYNC seen. */
     uint64_t failed_ns; /* World time of the first STATUS with a failure. */
+    /* What the store recovered, once it is READY under RECOVER. */
+    bool recovered;
+    uint64_t recovered_sequence;        /* 0: an empty log. */
+    struct vsr_id recovered_checkpoint; /* Zero: none. */
+    uint64_t recovered_checkpoint_op;
     /* The state machine. */
     uint64_t digest;
     uint64_t applied_op;
@@ -343,6 +358,18 @@ struct iow_reply_record {
     uint64_t result;
 };
 
+/* Sees each record event of the watched node's engine: a SUBMIT or a
+ * COMPLETE of the simulation's trace. It runs inside the world's calls, so
+ * it only notes the event; true halts the loop. */
+typedef bool (*iow_event)(void *ctx, const struct vsr_sim_trace_event *event);
+
+struct iow_watch {
+    iow_event event; /* NULL: off. */
+    void *ctx;
+    uint32_t node;
+    bool halted;
+};
+
 struct iow_world {
     uint32_t backend; /* enum iow_backend */
     uint64_t seed;
@@ -378,6 +405,7 @@ struct iow_world {
     uint32_t replies_count;
     uint64_t rounds;
     bool trace;
+    struct iow_watch watch;
 };
 
 extern struct iow_world iow;
@@ -414,6 +442,15 @@ bool iow_node_closed(void *node);
  * engine's memory is abandoned; restart: a new executor and engine. */
 void iow_crash(struct iow_node *n);
 void iow_restart(struct iow_node *n);
+/* Simulation: `event` sees every record the node's engine submits and every
+ * completion of one, until iow_watch_end. Once it returned true the loop
+ * halts as soon as it has control: iow_round returns right after the
+ * iteration that submitted the record, or right after the world queued the
+ * completion, before the engine reaps it. iow_run_until and iow_run_for
+ * then return at once, and the test looks at iow.watch.halted. The caller's
+ * own records are not events. */
+void iow_watch(struct iow_node *n, iow_event event, void *ctx);
+void iow_watch_end(void);
 
 /* Replicas. The directory is `c<cluster>-r<replica>` (plus `-<generation>`
  * for a generation above zero, a disk that lost its contents), made when
@@ -456,12 +493,16 @@ int iow_submit(struct iow_node *n, const struct vsr_io_event *events,
 /* A directory for a store, through the node's executor (or mkdir on a
  * ring). */
 void iow_make_directory(struct iow_node *n, const char *path);
+/* Simulation: fsyncs the directory the store directories are in, as an
+ * application must before it attaches. A world whose unsynced_keep_ppm is
+ * below 1000000 needs it: a crash may lose a store's directory otherwise. */
+void iow_sync_root(struct iow_node *n);
 
 /* The loop. iow_iterate is one iteration of vsr-io.h's loop for a node;
  * iow_round runs every ready node once and advances the simulation (or
  * sleeps briefly on rings); iow_run_until returns true once `until` holds,
- * false after `ns` of world time or once the simulation has nothing left to
- * run. */
+ * false after `ns` of world time, once the simulation has nothing left to
+ * run, or when a watch halted the loop (iow_watch). */
 typedef bool (*iow_predicate)(void *ctx);
 void iow_iterate(struct iow_node *n);
 bool iow_round(void);
@@ -522,8 +563,12 @@ uint32_t iow_rule_hits(const struct iow_node *n);
 uint8_t iow_slot_kind(uint64_t user_data);
 bool iow_match_opcode(void *opcode, const struct vsr_io_sqe *sqe);
 
-/* Oracles: the digest history of every cluster and the exactly-once reply
- * table are checked as ops arrive; these check the rest. */
+/* Oracles: the digest history of every cluster, the exactly-once reply
+ * table and the held images are checked as ops arrive; these check the
+ * rest. */
+/* The digest a cluster's history holds at `op`; false when no replica
+ * reached it. */
+bool iow_history_at(struct vsr_id cluster, uint64_t op, uint64_t *digest);
 void iow_check_idle_replica(const struct iow_app *app);
 void iow_dump_node(const struct iow_node *n);
 

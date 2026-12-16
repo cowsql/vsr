@@ -76,6 +76,7 @@ static unsigned char *bank(uint32_t kind, uint32_t node, uint32_t index,
 }
 static unsigned char stream_memory[IOW_NODES][IOW_STREAMS][IOW_STREAM_BYTES];
 static unsigned char file_bytes[IOW_FILE_BYTES];
+static bool file_bytes_ready;
 static struct faulty_executor faulty_memory[IOW_NODES];
 static uint64_t cookie_counter = 1;
 static uint64_t lease_counter = 1;
@@ -574,12 +575,24 @@ void iow_node_faulty(uint32_t index, const struct faulty_executor_options *o)
 static void trace_event(void *ctx, const struct vsr_sim_trace_event *event)
 {
     (void)ctx;
+    if (iow.watch.event != NULL && event->node == iow.watch.node &&
+        (event->kind == VSR_SIM_TRACE_SUBMIT ||
+         event->kind == VSR_SIM_TRACE_COMPLETE) &&
+        VSR_IO_OWNER(event->user_data) == IOW_OWNER &&
+        iow.watch.event(iow.watch.ctx, event)) {
+        iow.watch.halted = true;
+    }
+    if (!iow.trace) {
+        return;
+    }
     fprintf(stderr,
             "trace t=%" PRIu64 " kind %u node %u peer %u op %u ud %" PRIx64
             " result %" PRId64 " bytes %" PRIu64 "\n",
             event->now_ns, event->kind, event->node, event->peer, event->opcode,
             event->user_data, event->result, event->bytes);
 }
+
+static const struct vsr_sim_trace world_trace = {NULL, trace_event};
 
 /* operations, input_leases, pending_requests, pending_reads, transfers,
  * log_cache_entries, client_cache_entries, batch_entries, work_per_step,
@@ -684,9 +697,11 @@ static void world_defaults(uint32_t nodes, uint64_t seed)
     for (uint32_t i = 0; i < 64; ++i) {
         client_numbers[i] = 0;
     }
-    for (uint32_t i = 0; i < IOW_FILE_BYTES; ++i) {
+    /* Once: a sweep opens thousands of worlds. */
+    for (uint32_t i = 0; !file_bytes_ready && i < IOW_FILE_BYTES; ++i) {
         file_bytes[i] = iow_pattern_byte(IOW_FILE_SEED, i);
     }
+    file_bytes_ready = true;
 }
 
 void iow_open_sim(uint32_t nodes, uint64_t seed,
@@ -718,9 +733,7 @@ void iow_open_sim(uint32_t nodes, uint64_t seed,
     }
     CHECK(vsr_sim_create(options, &iow.sim) == 0);
     if (iow.trace) {
-        static const struct vsr_sim_trace trace = {NULL, trace_event};
-
-        vsr_sim_set_trace(iow.sim, &trace);
+        vsr_sim_set_trace(iow.sim, &world_trace);
     }
     for (uint32_t i = 0; i < nodes; ++i) {
         iow.node[i].address = vsr_sim_address(iow.sim, i, (uint16_t)PORT);
@@ -985,8 +998,17 @@ void iow_crash(struct iow_node *n)
     n->crashed = true;
     n->io = NULL;
     for (uint32_t r = 0; r < IOW_REPLICAS; ++r) {
-        n->apps[r].attached = false;
-        n->apps[r].replica = NULL;
+        struct iow_app *app = &n->apps[r];
+
+        app->attached = false;
+        app->replica = NULL;
+        /* W7: only a SNAPSHOT_SYNC put an image on the application's
+         * media. */
+        for (uint32_t i = 0; i < IOW_SNAPSHOTS; ++i) {
+            if (!app->snapshots[i].synced) {
+                app->snapshots[i].used = false;
+            }
+        }
     }
     node_reset(n);
 }
@@ -1027,6 +1049,22 @@ void iow_restart(struct iow_node *n)
     n->bank = (n->bank + 1) % BANKS;
     engine_init(n, &n->options);
     node_tables(n);
+}
+
+void iow_watch(struct iow_node *n, iow_event event, void *ctx)
+{
+    CHECK(iow.backend == IOW_SIM && event != NULL && iow.watch.event == NULL);
+    iow.watch.event = event;
+    iow.watch.ctx = ctx;
+    iow.watch.node = n->index;
+    iow.watch.halted = false;
+    vsr_sim_set_trace(iow.sim, &world_trace);
+}
+
+void iow_watch_end(void)
+{
+    memset(&iow.watch, 0, sizeof(iow.watch));
+    vsr_sim_set_trace(iow.sim, iow.trace ? &world_trace : NULL);
 }
 
 /* -------------------------------------------------------------------------
@@ -1375,6 +1413,53 @@ static struct iow_snapshot *snapshot_find(struct iow_app *app, struct vsr_id id)
     return NULL;
 }
 
+/* W7: what installs or recovers a checkpoint finds its image held. */
+static const struct iow_snapshot *
+image_held(struct iow_app *app, struct vsr_id id, uint64_t op, const char *what)
+{
+    const struct iow_snapshot *s = snapshot_find(app, id);
+
+    if (s == NULL || s->op != op) {
+        fprintf(stderr,
+                "node %u replica %" PRIu64
+                ": the %s names checkpoint %016" PRIx64 "%016" PRIx64
+                " at op %" PRIu64
+                ", whose image the application doesn't hold\n",
+                app->node->index, app->options.core.replica, what, id.hi, id.lo,
+                op);
+        CHECK(false);
+    }
+    return s;
+}
+
+/* What the store recovered, read after the poll that made it READY. The
+ * core may have STOREd by then, but no SYNC is over, and another checkpoint
+ * takes an op of the application's first. */
+static void recovery_check(struct iow_app *app)
+{
+    const struct vsr_io_store *store;
+
+    if (!app->attached || app->recovered ||
+        app->options.core.start_mode != VSR_START_RECOVER) {
+        return;
+    }
+    store = &app->replica->store;
+    if (store->state != VSR_IO_STORE_READY) {
+        return;
+    }
+    app->recovered = true;
+    app->recovered_sequence = store->durable;
+    if (store->hard.role != VSR_MEMBER_FULL ||
+        (store->anchor.id.hi == 0 && store->anchor.id.lo == 0)) {
+        return;
+    }
+    app->recovered_checkpoint = store->anchor.id;
+    app->recovered_checkpoint_op = store->anchor.op;
+    (void)image_held(app, store->anchor.id, store->anchor.op, "recovered log");
+}
+
+/* An image taken by a CAPTURE or a FETCH. One the application already holds
+ * stays as durable as it is. */
 static void snapshot_keep(struct iow_app *app, struct vsr_id id, uint64_t op,
                           uint64_t digest)
 {
@@ -1383,6 +1468,7 @@ static void snapshot_keep(struct iow_app *app, struct vsr_id id, uint64_t op,
     for (uint32_t i = 0; s == NULL && i < IOW_SNAPSHOTS; ++i) {
         if (!app->snapshots[i].used) {
             s = &app->snapshots[i];
+            s->synced = false;
         }
     }
     CHECK(s != NULL);
@@ -1482,6 +1568,7 @@ static void app_fetch(struct iow_app *app, const struct vsr_op *op)
     CHECK(at == task->checkpoint->op);
     if (!app->fetch_by_stream) {
         app->fetches_ok++;
+        snapshot_keep(app, task->checkpoint->id, at, digest);
         complete_checkpoint(app, op->id, task->checkpoint, false, 0);
         return;
     }
@@ -1517,6 +1604,8 @@ static void app_fetch_end(struct iow_app *app, const struct iow_rstream *s)
     if (s->status == VSR_IO_OK && !s->mismatch &&
         s->received == IOW_APPSNAP_BYTES) {
         app->fetches_ok++;
+        snapshot_keep(app, app->fetch.checkpoint->id, app->fetch.checkpoint->op,
+                      app->fetch.digest);
         complete_checkpoint(app, op, app->fetch.checkpoint, false, 0);
         return;
     }
@@ -1535,14 +1624,31 @@ static void app_install(struct iow_app *app, const struct vsr_op *op)
         CHECK(task->op == 0);
         app->digest = 0;
         app->applied_op = 0;
+        memset(&app->installed, 0, sizeof(app->installed));
     } else {
         manifest_read(task->checkpoint, &digest, &at);
         CHECK(at == task->checkpoint->op);
         history_check(app, at, digest);
+        CHECK(image_held(app, task->checkpoint->id, at, "INSTALL")->digest ==
+              digest);
         app->digest = digest;
         app->applied_op = at;
-        snapshot_keep(app, task->checkpoint->id, at, digest);
+        app->installed = task->checkpoint->id;
     }
+    complete_op(app, op->id, VSR_IO_OK);
+}
+
+static void app_sync(struct iow_app *app, const struct vsr_op *op)
+{
+    const struct vsr_snapshot_task *task = op->data;
+    struct iow_snapshot *s;
+
+    CHECK(task != NULL && task->checkpoint != NULL);
+    app->syncs++;
+    app->sync_ns = iow_now();
+    s = snapshot_find(app, task->checkpoint->id);
+    CHECK(s != NULL);
+    s->synced = true;
     complete_op(app, op->id, VSR_IO_OK);
 }
 
@@ -1602,9 +1708,7 @@ static void app_core_op(struct iow_app *app, const struct vsr_op *op)
         app_fetch(app, op);
         return;
     case VSR_OP_SNAPSHOT_SYNC:
-        app->syncs++;
-        app->sync_ns = iow_now();
-        complete_op(app, op->id, VSR_IO_OK);
+        app_sync(app, op);
         return;
     case VSR_OP_SNAPSHOT_INSTALL:
         app_install(app, op);
@@ -2105,6 +2209,9 @@ void iow_iterate(struct iow_node *n)
         CHECK(PURE(n,
                    vsr_io_poll(n->io, now, ops, n->hold_ops != 0 ? 0 : capacity,
                                &k, &flags)) == VSR_OK);
+        for (uint32_t r = 0; r < IOW_REPLICAS; ++r) {
+            recovery_check(&n->apps[r]);
+        }
         for (uint32_t i = 0; i < k; ++i) {
             copy_op(&copies[i], &ops[i]);
         }
@@ -2246,6 +2353,9 @@ bool iow_round(void)
             iow_iterate(n);
             ran = true;
         }
+        if (iow.watch.halted) {
+            return true;
+        }
     }
     if (iow.backend == IOW_SIM) {
         /* vsr_sim_advance moves the clock whenever no event is due, even
@@ -2309,7 +2419,7 @@ bool iow_run_until(iow_predicate until, void *ctx, uint64_t ns)
         if (until(ctx)) {
             return true;
         }
-        if (iow_now() >= end || !alive) {
+        if (iow_now() >= end || !alive || iow.watch.halted) {
             return until(ctx);
         }
     }
@@ -2325,7 +2435,7 @@ void iow_run_for(uint64_t ns)
         sim_stop_at(ns);
     }
     for (uint64_t round = 0; round < UINT64_C(20000000); ++round) {
-        if (iow_now() >= end || !iow_round()) {
+        if (iow_now() >= end || iow.watch.halted || !iow_round()) {
             return;
         }
     }
@@ -2389,6 +2499,31 @@ void iow_make_directory(struct iow_node *n, const char *path)
         rc = caller_record(n, &sqe);
         CHECK(rc == 0 || rc == -EEXIST);
     }
+}
+
+void iow_sync_root(struct iow_node *n)
+{
+    struct vsr_io_sqe sqe;
+
+    CHECK(iow.backend == IOW_SIM);
+    memset(&sqe, 0, sizeof(sqe));
+    sqe.opcode = VSR_IO_SQE_OPENAT;
+    sqe.flags = VSR_IO_SQE_DIRECT;
+    sqe.fd = VSR_SIM_ROOT;
+    sqe.fd2 = (int32_t)IOW_ROOT_SLOT;
+    sqe.addr = ".";
+    sqe.op_flags = O_RDONLY | O_DIRECTORY;
+    CHECK(caller_record(n, &sqe) == (int32_t)IOW_ROOT_SLOT);
+    memset(&sqe, 0, sizeof(sqe));
+    sqe.opcode = VSR_IO_SQE_FSYNC;
+    sqe.flags = VSR_IO_SQE_FIXED_FILE;
+    sqe.fd = (int32_t)IOW_ROOT_SLOT;
+    CHECK(caller_record(n, &sqe) == 0);
+    memset(&sqe, 0, sizeof(sqe));
+    sqe.opcode = VSR_IO_SQE_CLOSE;
+    sqe.flags = VSR_IO_SQE_FIXED_FILE;
+    sqe.fd = (int32_t)IOW_ROOT_SLOT;
+    CHECK(caller_record(n, &sqe) == 0);
 }
 
 void iow_caller_file(struct iow_node *n)
@@ -2500,6 +2635,10 @@ struct iow_app *iow_attach_with(struct iow_node *n, uint32_t r)
     app->captures = app->fetches = app->fetches_ok = app->installs = 0;
     app->syncs = app->drops = app->read_ready = 0;
     app->sync_ns = app->failed_ns = 0;
+    memset(&app->installed, 0, sizeof(app->installed));
+    app->recovered = false;
+    app->recovered_sequence = app->recovered_checkpoint_op = 0;
+    memset(&app->recovered_checkpoint, 0, sizeof(app->recovered_checkpoint));
     app->hold_apply = false;
     app->held_apply = 0;
     app->digest = 0;
@@ -2795,6 +2934,20 @@ bool iow_group_applied(const struct iow_group *g, uint64_t op)
  * Checks and dumps
  * ---------------------------------------------------------------------- */
 
+bool iow_history_at(struct vsr_id cluster, uint64_t op, uint64_t *digest)
+{
+    for (uint32_t i = 0; i < IOW_CLUSTERS; ++i) {
+        const struct iow_history *h = &iow.history[i];
+
+        if (h->used && id_equal(h->cluster, cluster) && op < IOW_HISTORY &&
+            h->known[op]) {
+            *digest = h->digest[op];
+            return true;
+        }
+    }
+    return false;
+}
+
 void iow_check_idle_replica(const struct iow_app *app)
 {
     struct vsr_status core;
@@ -2865,7 +3018,7 @@ void iow_dump_node(const struct iow_node *n)
                 continue;
             }
             fprintf(stderr, "  replica %u: log slot %u dir slot %u serves", r,
-                    rep->store.file_slot, rep->snapshots.dir_slot);
+                    rep->store.file_slot, rep->store.dir_slot);
             for (uint32_t i = 0; i < io->options.limits.streams; ++i) {
                 fprintf(stderr, " %u/%u", rep->snapshots.serves[i].state,
                         rep->snapshots.serves[i].slot);

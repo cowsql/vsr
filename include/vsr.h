@@ -520,7 +520,8 @@ struct vsr_read_fence {
 
 struct vsr_snapshot_task {
     uint64_t op;       /* checkpoint.op, or 0 at genesis. */
-    uint64_t sequence; /* CAPTURE: client revision; INSTALL: base; else 0. */
+    uint64_t sequence; /* CAPTURE: client revision; INSTALL: base; DROP:
+                          revision that frees the snapshot; else 0. */
     uint64_t peer;     /* FETCH source; zero for local tasks. */
     const struct vsr_checkpoint
         *checkpoint; /* Template on CAPTURE; NULL at genesis. */
@@ -622,11 +623,18 @@ enum vsr_op_type {
  *        fully verified/readable locally. Bulk transfer bypasses the core;
  *        the adapter may stream pages/blocks or use differential transfer.
  * SNAPSHOT_SYNC: success means snapshot content/metadata are crash-durable.
+ *        Under both durability policies the core issues it for each fresh
+ *        snapshot and waits for it before the STORE that publishes or restores
+ *        the checkpoint. No commit waits for it.
  * INSTALL: success means the application is exactly at checkpoint.op. A NULL
  *        checkpoint with op=sequence=0 resets to the agreed genesis state; a
  *        full replica also gets it on start/recovery without a checkpoint.
  * DROP: releases the named local snapshot, after the adapter's own readers drain.
  *        The core emits DROP only when its recovery/transfer obligations permit.
+ *        From store revision task.sequence on, the store no longer needs the
+ *        snapshot. That revision is durable under VSR_DURABLE, but only readable
+ *        under VSR_REPLICATED: delete the snapshot once it is on media, since a
+ *        crash can bring back an earlier revision that names it.
  * On witnesses, PUBLISH may record a remote recovery anchor without a local
  * snapshot; no SYNC/INSTALL/DROP snapshot operation is issued for that anchor.
  * Such publication/trimming requires retained full-member checkpoint coverage.

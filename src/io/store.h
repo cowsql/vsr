@@ -51,7 +51,9 @@
  *     name, which RECLAIM advances; the ring holds max_entries and a STORE
  *     that would exceed it fails with FAILED (fenced, an invariant);
  *   - a version removed by TRUNCATE moves to the VERSIONS table with its
- *     validity range [appended, truncated) until RECLAIM passes it;
+ *     validity range [appended, truncated) until RECLAIM passes it; the
+ *     table holds max_entries rows too, and a STORE that needs more than
+ *     are free is held (decisions/truncate-waits-for-versions);
  *   - the CLIENT TABLE holds one entry per incarnation the store knows:
  *     its latest completed record, its latest retained entry, its offset
  *     in the current base file, and an in-flight flag for admitted
@@ -71,11 +73,13 @@
 
 enum vsr_io_store_state {
     VSR_IO_STORE_CLOSED,
-    VSR_IO_STORE_OPENING,    /* OPENAT of the log file. */
-    VSR_IO_STORE_CREATING,   /* A missing log: OPENAT with O_CREAT,
-                                fallocate, superblocks, header. */
+    VSR_IO_STORE_OPENING,    /* OPENAT of the directory, then the log. */
+    VSR_IO_STORE_CREATING,   /* A missing log: made as log.tmp (OPENAT,
+                                fallocate, superblocks, header, flush),
+                                renamed, the directory flushed. */
     VSR_IO_STORE_RECOVERING, /* STATX, superblocks, headers, scan, clients
-                                file, flushes, superblock. */
+                                file, flushes, superblock, the directory's
+                                flush. */
     VSR_IO_STORE_READY,
     VSR_IO_STORE_FAILED /* Fenced; completes everything with FAILED. */
 };
@@ -153,8 +157,11 @@ struct vsr_io_client {
                                 or below the client base. */
     uint64_t capture_offset; /* Offset written by the latest capture, or
                                 UINT64_MAX (reset by snapshot_clients). */
-    uint64_t next_offset;    /* Offset in the base file being loaded
-                                (base_begin to base_end), or UINT64_MAX. */
+    uint64_t next_offset;    /* The record staged from the base file being
+                                loaded (base_record until the file is
+                                applied): its offset, or UINT64_MAX... */
+    uint64_t next_number;    /* ...its request number... */
+    uint64_t next_op;        /* ...and its op. */
     uint64_t retained;       /* Latest retained entry op; 0 none. */
     uint8_t inflight;        /* Admitted REQUEST, not yet indexed. */
     uint8_t reserved[7];
@@ -287,6 +294,7 @@ struct vsr_io_store {
     uint32_t state;      /* enum vsr_io_store_state */
     uint32_t start_mode; /* enum vsr_start_mode */
     int32_t log_slot;    /* Registered file slot of the log; -1 none. */
+    uint32_t dir_slot;   /* Engine file slot of the open directory, or NONE. */
     int32_t dir_fd;      /* AT_FDCWD or VSR_SIM_ROOT; paths are relative. */
     const char *path;    /* Directory, borrowed from attach. */
     uint64_t generation;
@@ -395,7 +403,9 @@ struct vsr_io_store {
     int32_t error;
     uint32_t superblock_dirty; /* 1 when the superblock must be rewritten. */
     uint32_t growth;           /* Private stage of a slot growth in flight. */
-    char *log_path;            /* "<path>/log" for OPENAT; NULL: too long. */
+    char *log_path;            /* "<path>/log"; NULL: too long. */
+    char *tmp_path;            /* "<path>/log.tmp"; NULL: too long. */
+    uint32_t creation;         /* Private stage of a creation. */
     /* Indexes. */
     struct vsr_io_op_ref *ops;       /* [max_entries] */
     struct vsr_io_version *versions; /* [max_entries] */
@@ -425,7 +435,8 @@ struct vsr_io_store {
     uint32_t completions_head;
     uint32_t completions_count;
     struct vsr_io_recovery recovery;
-    /* Pending file operations (open, statx, fallocate, close). */
+    /* Pending file operations: opens, statx, fallocate, rename, and the
+     * flushes of a new log and of the directory. */
     uint32_t file_slot;
     uint32_t file_op; /* Private enumeration of the step in flight. */
     uint64_t file_size;
@@ -464,7 +475,8 @@ void vsr_io_store_init(struct vsr_io_store *store, void *metadata,
 
 /*
  * Starts the asynchronous open: RECOVER opens and recovers, NEW and JOIN
- * create (an existing log is recovered under every mode: one with records
+ * create (as log.tmp, named log once whole, decisions/log-created-aside; an
+ * existing log is recovered under every mode: one with records
  * is reported to the RECOVERY load as a recovered row, which makes the
  * core fail NEW/JOIN as vsr.h requires; an empty one, like a missing log under
  * RECOVER, is NOT_FOUND and the store is READY over it,
@@ -524,7 +536,7 @@ void vsr_io_store_replied(struct vsr_io_store *store, struct vsr_id client);
  * only clears the floor: an abandoned capture). base_set makes snapshot
  * `id` the client base at `sequence`: entries point at the file through
  * the latest capture's offsets when `id` is its id, else through the
- * offsets of the file loaded last (base_begin to base_end), and
+ * records base_record staged and no file application used yet, and
  * client_base is `sequence` lowered below the record of any entry the
  * file does not cover. A PUBLISH of the latest capture applies the same
  * itself; only the unit tests call base_set.
@@ -544,14 +556,16 @@ void vsr_io_store_capture_end(struct vsr_io_store *store, struct vsr_id id,
 void vsr_io_store_base_set(struct vsr_io_store *store, struct vsr_id id,
                            uint64_t sequence);
 /* A base file load, by the snapshot module: base_begin, then base_record
- * per file record (merged by request number: a greater one replaces the
- * entry's record with the file's, sequence 0; an equal one must name the
- * same op, else EINVAL; a lower one is ignored; a full table is ELIMIT),
- * then base_end. base_record merges into the table at once
- * (open/store-base-merge-before-pack). When a held RESTORE or PUBLISH waits
- * for the file (below) it becomes the base once base_resume packs the
- * transaction; otherwise (recovery) at base_end, as base_set. Zero ids or
- * numbers and a file_offset of UINT64_MAX are EINVAL. */
+ * per file record, then base_end. base_record compares request numbers (an
+ * equal one must name the same op, else EINVAL; a lower one is ignored) and
+ * stages the record in the client's entry, where no LOAD or capture sees it.
+ * A client only the file holds takes its entry at once (a full table is
+ * ELIMIT), which no prune deletes. Applying the file makes it the base and
+ * gives each entry with a lower number the file's record, sequence 0
+ * (decisions/base-files): once base_resume packs the RESTORE or PUBLISH held
+ * for it (below), otherwise (recovery) at base_end, as base_set. base_begin
+ * drops what an earlier load staged. Zero ids or numbers and a file_offset
+ * of UINT64_MAX are EINVAL. */
 void vsr_io_store_base_begin(struct vsr_io_store *store);
 int vsr_io_store_base_record(struct vsr_io_store *store,
                              const struct vsr_io_wire_client_record *record,
@@ -562,10 +576,10 @@ void vsr_io_store_base_end(struct vsr_io_store *store, struct vsr_id id,
  * capture nor the current base, held before packing until its clients
  * file is read (decisions/joint-snapshot-ops; FULL role only): true while one
  * waits for the snapshot module to start the load, with its id and the
- * transaction's sequence. base_resume(OK) packs it (with the merged
- * table; a RESTORE then drops the entries the file lacks and rebuilds the
- * retained index); any other status fails it with that status and fences
- * the store. */
+ * transaction's sequence. base_resume(OK) packs it, which merges the file
+ * into the table; a RESTORE also drops the entries the file lacks, but for
+ * those in flight, and rebuilds the retained index. Any other status fails
+ * it with that status and fences the store. */
 bool vsr_io_store_base_wanted(const struct vsr_io_store *store,
                               struct vsr_id *id, uint64_t *sequence);
 void vsr_io_store_base_resume(struct vsr_io_store *store, int32_t status);
@@ -603,10 +617,18 @@ uint64_t vsr_io_store_deadline(const struct vsr_io_store *store);
 
 /* Detach: EBUSY while a write, a flush, a superblock write, a file
  * operation, a cold read or a recovery read is in flight; otherwise releases
- * a recovery slab, clears the file slot and marks the store closed. Queued
- * ops are dropped without a completion. */
+ * a recovery slab, forgets the log's and the directory's slots, which the
+ * caller read before and clears, and marks the store closed. Queued ops are
+ * dropped without a completion. */
 int vsr_io_store_close(struct vsr_io_store *store);
 void vsr_io_store_status(const struct vsr_io_store *store,
                          struct vsr_io_store_status *status);
+
+/* Whether `sequence` is on media, so that no crash brings back an older
+ * revision: VSR_IO_OK once it is, VSR_IO_RETRY while it is not yet, and
+ * VSR_IO_FAILED when it never will be, since the store writes no more
+ * (fenced, or memory-only after a write error). UINT64_MAX is never on
+ * media: it asks whether the store still writes. */
+int32_t vsr_io_store_media(const struct vsr_io_store *store, uint64_t sequence);
 
 #endif /* VSR_IO_STORE_H */

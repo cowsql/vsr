@@ -24,9 +24,10 @@ each layer's programs; a test file's header comment says what it checks and
 where it came from. Some programs read switches from the environment: the
 programs over `lib/io_world` run one test with `IOW_TEST=NAME`, take another
 world seed with `IOW_SEED=N` and print the world's trace with `IOW_TRACE=1`;
-the store's are described below, and the header comments of
-`tests/unit/engine.c` and `tests/integration/executor_conformance.c` name
-theirs.
+`tests/integration/crash_points` repeats one crash when it is given the
+arguments that its failure prints; the store's are described below, and the
+header comments of `tests/unit/engine.c` and
+`tests/integration/executor_conformance.c` name theirs.
 
 ASan and UBSan are on by default, including in the library under test. Keep the
 shared `AM_CFLAGS` and `AM_LDFLAGS` when adding a target so every executable
@@ -111,6 +112,11 @@ since a lost-state member rejoins the new epoch only through its quorum
 recovery.
 Additional out-of-quorum safety scenarios belong in targeted tests without an
 impossible liveness requirement.
+
+A `SEND` that an action executes or completes gets `RETRY` whenever its
+destination is down, as from a real host that cannot reach the peer, and once in
+32 otherwise. The fair runs of the host (`mem_cluster_run`), which warm up and
+heal the cluster, complete every `SEND` `OK`.
 
 Profile flags combine by addition: `1` begins with 16 committed commands and
 optional checkpoints; `2` uses the exact minimum lease and payload budgets with

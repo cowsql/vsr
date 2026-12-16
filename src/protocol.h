@@ -127,6 +127,9 @@ struct vsr_protocol {
     uint64_t election_at;
     uint64_t retry_at;
     uint64_t append_at;
+    /* When the boundary waiting to be announced leaves out members whose SEND
+     * is still outstanding; VSR_NO_DEADLINE until it is found waiting. */
+    uint64_t boundary_at;
     uint64_t load_first;
     uint64_t load_end;
     uint64_t cache_stamp;
@@ -180,7 +183,7 @@ void vsr_protocol_hard(struct vsr *v, struct vsr_hard_state *hard);
 void vsr_protocol_configuration(struct vsr *v, const struct vsr_epoch *epoch);
 /* Invalidate client indexes and in-flight route reads after history rebasing. */
 void vsr_protocol_history_changed(struct vsr *v);
-struct vsr_log_slot *vsr_protocol_log_find(struct vsr *v, uint64_t op);
+struct vsr_log_slot *vsr_protocol_log_find(const struct vsr *v, uint64_t op);
 bool vsr_protocol_log_put(struct vsr *v, const struct vsr_entry *entry,
                           uint32_t lease, uint64_t sequence);
 void vsr_protocol_log_clear(struct vsr *v, uint64_t first);

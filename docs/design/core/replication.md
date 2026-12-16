@@ -2,7 +2,7 @@
 
 Covers: `src/protocol.c`, `src/protocol.h`
 Contract: `include/vsr.h`; docs/design/model.md "Replication and recovery", "Storage and application state", "Client and read semantics", "Memory, scheduling, and failure"; docs/protocol.md "Authority and quorums", "Preparation and view change", "Restart and persistence"; docs/vsr-api.md "Driving the core", "Requests, replies, and reads", "Indexed storage"
-Tests: `tests/unit/inline_members.c`, `tests/integration/replication.c`, `tests/integration/normal_contract.c`, `tests/integration/clients.c`, `tests/integration/failures.c`, `tests/integration/lifecycle.c`, `tests/regression/lagging_reload.c`, `tests/regression/load_across_epochs.c`, `tests/regression/pressure_reload.c`, `tests/regression/trim_resend.c`, `tests/regression/reply_restore.c`, `tests/regression/view_change_minimum.c`, `tests/fuzzy/cluster.c`
+Tests: `tests/unit/inline_members.c`, `tests/integration/replication.c`, `tests/integration/normal_contract.c`, `tests/integration/clients.c`, `tests/integration/failures.c`, `tests/integration/lifecycle.c`, `tests/regression/lagging_reload.c`, `tests/regression/load_across_epochs.c`, `tests/regression/pressure_reload.c`, `tests/regression/trim_resend.c`, `tests/regression/reply_restore.c`, `tests/regression/restore_client_load.c`, `tests/regression/view_change_minimum.c`, `tests/regression/dead_backup_apply.c`, `tests/fuzzy/cluster.c`
 
 ## Purpose
 
@@ -109,7 +109,7 @@ rules in [docs/vsr-api.md](../../vsr-api.md) "Indexed storage".
 12. **An executed reply is backed by the current revision.** A reply with
     `VSR_REPLY_EXECUTED` carries a completed client record loaded from the
     store in the current history generation, and is not emitted while a
-    RESTORE is outstanding
+    RESTORE is emitted but not yet safe
     ([decisions/executed-reply-redecided-after-restore](../decisions/executed-reply-redecided-after-restore.md)).
 13. **Transaction sequences are dense.** Each STORE takes `next_sequence`,
     which then increments. The scoreboard has `operations + 1` slots indexed
@@ -186,6 +186,9 @@ whose next entry is `max(sent, prepared) + 1`:
   `readable_begin` thus receives a COMMIT beyond its history and catches up
   through state transfer.
 
+While a boundary waits to be announced, the choice is narrower ("Commit
+notification").
+
 Only entries below `stable_end`, that is safely stored on the primary, are
 sent. `sent` records the last entry sent, and `commit_sent` the commitment
 the PREPARE or COMMIT carried. Each PREPARE sets the peer's `retry_at`
@@ -235,11 +238,32 @@ COMMIT does not mark a PREPARE_OK due.
 While `notified_commit < stable_commit`, the poll announces each next
 committed entry, in order, to the extension modules
 (`vsr_extension_committed`), loading it if it is not cached. Entries below
-`readable_begin` are skipped: a published checkpoint already covers them. A
-NORMAL primary first runs the network until every other member has been sent
-`stable_commit` in a PREPARE or COMMIT (`commit_sent`), so that a boundary
-announcement, which changes the membership at once, comes after the final
-commit of the old group has been issued.
+`readable_begin` are skipped: a published checkpoint already covers them. No
+entry but a boundary waits for a peer, so a dead member never holds back
+application or replies.
+
+Announcing the current epoch's RECONFIGURE (`proposed_boundary`) changes the
+membership at once, and no COMMIT of the old epoch can follow it. A NORMAL
+primary therefore first runs the network until each other member either
+
+- has been sent `stable_commit` in a PREPARE or COMMIT (`commit_sent`), or
+- still has a SEND outstanding (`sending`) once `boundary_at` has passed. The
+  poll that first finds the boundary waiting sets `boundary_at` `retry_ns`
+  ahead.
+
+Issuing the message is enough: a SEND that ends RETRY rewinds `sent`, not
+`commit_sent`. While the boundary waits, a peer gets a PREPARE only if that
+PREPARE carries `stable_commit`, and nothing is loaded for it; any other peer
+gets a plain COMMIT, since a lagging or dead one would otherwise be sent batch
+after batch that ends below the commitment. A member left out learns the
+epoch from START_EPOCH or NEW_EPOCH
+([decisions/boundary-final-commit](../decisions/boundary-final-commit.md)).
+
+These are the primary's own rules for ending the wait. It often ends sooner: a
+live backup that receives the final commitment enters the new epoch and
+announces it, and its START_EPOCH takes the waiting primary in at once
+([epochs.md](epochs.md) "From a message"), even with a SEND to a dead member
+outstanding.
 
 ### Timers
 
@@ -247,10 +271,23 @@ A TIME event arms `heartbeat_at`, `election_at` and each peer's `retry_at` if
 unset. At `heartbeat_at` every peer's heartbeat is marked due; at a peer's
 `retry_at` its `sent` falls back to `prepared`. `vsr_protocol_normal` re-arms
 all of them. `vsr_protocol_deadline` reports the earliest of `heartbeat_at`,
-`append_at`, the peers' `retry_at` and the extension modules' deadline. The
-backup's `election_at` is not reported: the transition module checks it in
-its poll, and the heartbeat deadline, always shorter than `view_timeout_ns`,
-brings the TIME after which that poll observes it.
+the peers' `retry_at`, `append_at` and the extension modules' deadline, each
+only while something would act on it
+([decisions/deadline-means-work](../decisions/deadline-means-work.md)):
+
+- `heartbeat_at` and the peers' `retry_at` count in every state, since every
+  TIME past them re-arms them. The heartbeat also brings every replica a
+  TIME at least once per `heartbeat_ns`, so a timer that a message arms
+  starts from a `now` no older than that.
+- `append_at` counts while entries past `written_end` wait for it and the
+  STORE could be issued: its transaction slot is free and an operation is
+  available.
+- `boundary_at` counts while a boundary waits only for members whose SEND is
+  outstanding, and its entry is cached or could be loaded, so a host that
+  wakes at the deadline waits for outstanding SENDs at most `retry_ns`.
+  `vsr_protocol_normal` and `vsr_protocol_configuration` clear it.
+- The backup's `election_at` is reported by the transition module, whose
+  poll acts on it.
 
 ### Emission and sends
 
@@ -389,9 +426,10 @@ CORRUPT RECLAIM before they reach `vsr_protocol_complete`. A failed SEND
 and any other failed RECLAIM reach it.
 
 The client-record check compares with the safe commitment while the load
-reads the stored revision, so a CLIENT load reading a RESTORE that is
-stored but not yet safe can fence the replica
-([open/client-load-checked-against-safe-commit](../open/client-load-checked-against-safe-commit.md)).
+reads the stored revision. Only a RESTORE stores client records above the
+safe commitment, and no route loads until it is safe
+([requests.md](requests.md) "Client routes"), so a record above the
+commitment is inconsistent storage.
 
 ## Tests that prove it
 
@@ -405,7 +443,8 @@ stored but not yet safe can fence the replica
   primary that trimmed below it.
 - `tests/integration/clients.c`: the reply table, conflicting retries before
   and after restart, ordering, routing, boundary BUSY, client queries,
-  shared routes, payload backpressure and `batch_delay_ns`.
+  shared routes, payload backpressure and `batch_delay_ns`, whose deadline
+  is not reported while no operation slot is free.
 - `tests/integration/failures.c`: each load status and inconsistent load
   result, boot load retry, absent store and identity mismatch.
 - `tests/integration/lifecycle.c`: every operation reached through protocol
@@ -418,22 +457,20 @@ stored but not yet safe can fence the replica
 - `tests/regression/trim_resend.c`: loads stay above `readable_begin`, and a
   peer below it gets COMMIT (invariant 5).
 - `tests/regression/reply_restore.c`: invariant 12.
+- `tests/regression/restore_client_load.c`: between a RESTORE's STORE and its
+  SYNC no route loads and no executed reply is emitted (invariant 12).
 - `tests/regression/view_change_minimum.c`: a waiting route releases its
   payload once stored.
+- `tests/regression/dead_backup_apply.c`: a group with a dead member keeps
+  replying far past `batch_entries` requests, and a boundary waits for a
+  dead member's SEND no longer than "Commit notification" allows. Over real
+  engines, `test_backup_down` in `tests/integration/engine.c` proves the
+  first with a crashed backup, which then recovers and catches up.
 - `tests/fuzzy/cluster.c`: seeded and fuzzed clusters under faults, with the
   memory host's convergence and storage oracles.
 
 ## Known limits
 
-- **A dead backup stops the primary applying.** The primary announces a
-  committed entry, and so applies it, only after sending its whole
-  `stable_commit` to every other member. A backup more than one batch behind
-  only ever receives
-  PREPAREs of its next batch, whose `committed` is capped at the batch's
-  end, and each failed SEND or `retry_ns` rewinds it to the same batch, so
-  its `commit_sent` never reaches the commitment. With one backup unreachable
-  and its SENDs completing RETRY, the primary stops applying and replying
-  ([open/dead-backup-stops-apply](../open/dead-backup-stops-apply.md)).
 - **Each change of commitment pauses the pipeline.** Readiness requires a
   clean, safe hard state, so after every commit advance the primary neither
   proposes nor sends until the HARD_STATE carrying it is safe, which under
@@ -442,6 +479,13 @@ stored but not yet safe can fence the replica
   `vsr_protocol_configuration` clear every peer's `sending` flag while sends
   may be outstanding
   ([open/peer-send-flag-reset](../open/peer-send-flag-reset.md)).
+- **A demoted primary may delay one APPEND.** A transfer that discards an
+  unstored proposal leaves `append_at` set, so the replica's first APPEND as
+  a backup can wait for it, at most `batch_delay_ns`
+  ([open/demoted-primary-append-delay](../open/demoted-primary-append-delay.md)).
 - **Some branches and fields are dead**: an own-install boot branch, a
   CHECKPOINT event case and fields that are never read
   ([open/protocol-unreachable-state](../open/protocol-unreachable-state.md)).
+- **One rule of the boundary's wait is untested**: that a member with no SEND
+  outstanding is waited for after `boundary_at` too
+  ([open/test-boundary-wait-no-slot](../open/test-boundary-wait-no-slot.md)).

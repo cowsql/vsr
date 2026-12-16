@@ -35,9 +35,10 @@
  * update, the lease life cycle and stale RELEASEs, attach and detach
  * errors and while busy, the pool's rule at attach and the leases' share
  * following attach and detach (decisions/lease-slabs), every public function's refusals, submit
- * statuses and queue order, STATUS emission and poll flags, a
- * three-replica group committing, capture and fetch, streams and their
- * timers, prepare's order, capacity and deadline, stale and duplicate
+ * statuses and queue order, the admission a REQUEST the core refuses gives
+ * back, passes on or leaves alone, STATUS emission and poll flags, a three-replica group committing,
+ * capture and fetch, streams and their timers, prepare's order, capacity
+ * and deadline, stale and duplicate
  * completions, EXTERNAL handshakes, vsr_io_run, redials, a view change
  * and a replicated replica's interval flush. tests/unit/engine_tables
  * covers the metadata layout, the reserves and the minimum-slab
@@ -161,6 +162,8 @@ struct wrap {
     bool logging;
     struct vsr_io_cqe log[LOG_CQES];
     uint32_t log_count;
+    bool ordered;    /* One replica: its store's records come first. */
+    uint32_t joined; /* Batches seen with snapshot records after them. */
 };
 
 struct node {
@@ -204,7 +207,9 @@ struct world {
     uint32_t nodes;
     struct node node[NODES];
     uint64_t incarnation;
-    uint32_t durability; /* Of the replicas attached next. */
+    uint32_t durability;     /* Of the replicas attached next. */
+    uint32_t max_clients;    /* Theirs, 0 for store_options' own. */
+    uint64_t batch_delay_ns; /* Theirs. */
 };
 
 static struct world world;
@@ -249,6 +254,35 @@ static void wrap_random(void *ctx, void *bytes, size_t size)
     w->inner.ops->random(w->inner.ctx, bytes, size);
 }
 
+static uint8_t slot_kind(uint64_t user_data)
+{
+    return (uint8_t)(user_data >> 48);
+}
+
+/* Within a batch no record of the store follows one of the snapshot
+ * module. */
+static void check_order(struct wrap *w, const struct vsr_io_sqe *sqes,
+                        uint32_t count)
+{
+    bool store = false;
+    bool clients = false;
+
+    for (uint32_t i = 0; i < count; ++i) {
+        uint8_t kind = slot_kind(sqes[i].user_data);
+
+        if (VSR_IO_OWNER(sqes[i].user_data) != OWNER) {
+            continue;
+        }
+        if (kind == VSR_IO_SLOT_CLIENTS) {
+            clients = true;
+        } else if (kind >= VSR_IO_SLOT_WRITE && kind <= VSR_IO_SLOT_FILE) {
+            CHECK(!clients);
+            store = true;
+        }
+    }
+    w->joined += store && clients ? 1 : 0;
+}
+
 static int wrap_submit(void *ctx, const struct vsr_io_sqe *sqes, uint32_t count,
                        uint32_t want, uint64_t min_wait_ns,
                        uint64_t deadline_ns)
@@ -256,6 +290,9 @@ static int wrap_submit(void *ctx, const struct vsr_io_sqe *sqes, uint32_t count,
     struct wrap *w = ctx;
 
     w->submits++;
+    if (w->ordered) {
+        check_order(w, sqes, count);
+    }
     if (w->fail_submit != 0) {
         int rc = w->fail_submit;
 
@@ -1050,7 +1087,11 @@ static void app_options(struct app *app, struct vsr_id cluster,
     core->transfer_timeout_ns = 100 * MS;
     core->start_mode = mode;
     core->durability = world.durability;
+    core->batch_delay_ns = world.batch_delay_ns;
     app->options.store = store_options();
+    if (world.max_clients != 0) {
+        app->options.store.max_clients = world.max_clients;
+    }
     snprintf(app->path, sizeof(app->path), "c%" PRIu64 "-r%" PRIu64, cluster.lo,
              replica_id);
     app->options.path = app->path;
@@ -1075,6 +1116,11 @@ static void make_directory(struct node *n, const char *path)
         struct vsr_io_cqe cqe;
 
         if (n->ex.ops->reap(n->ex.ctx, &cqe, 1) == 1) {
+            if (VSR_IO_OWNER(cqe.user_data) == OWNER) {
+                /* Another replica's record, in flight since before. */
+                CHECK(PURE(n, vsr_io_complete(n->io, &cqe, 1)) == VSR_OK);
+                continue;
+            }
             CHECK(cqe.user_data == user_data);
             CHECK(cqe.result == 0 || cqe.result == -EEXIST);
             return;
@@ -1179,8 +1225,19 @@ static void stop_app(struct app *app)
 static bool detached(void *ctx)
 {
     struct app *app = ctx;
+    const struct vsr_io_store *store = &app->replica->store;
+    uint32_t log_slot = store->file_slot;
+    uint32_t dir_slot = store->dir_slot;
 
-    return vsr_io_detach(app->replica) == VSR_OK;
+    if (vsr_io_detach(app->replica) != VSR_OK) {
+        return false;
+    }
+    /* The log's file and the directory's stay open until now. */
+    CHECK(log_slot != VSR_IO_INDEX_NONE && dir_slot != VSR_IO_INDEX_NONE);
+    CHECK(vsr_io_engine_slot_clearing(app->node->io, log_slot));
+    CHECK(vsr_io_engine_slot_clearing(app->node->io, dir_slot));
+    CHECK(store->dir_slot == VSR_IO_INDEX_NONE);
+    return true;
 }
 
 static void detach_app(struct app *app)
@@ -1770,9 +1827,6 @@ static void test_route_capture(void)
     n = node_open(0);
     app = seam_replica(n, 1);
     rep = app->replica;
-    for (uint32_t i = 0; i < 50 && rep->snapshots.dir_state != 2; ++i) {
-        pump(n); /* The module opens the directory at its first poll. */
-    }
     memset(&epoch, 0, sizeof(epoch));
     epoch.current = &app->seed;
     memset(&template, 0, sizeof(template));
@@ -2292,6 +2346,330 @@ static void test_refused_events(void)
     CHECK(app->replies == replies);
     CHECK(n->io->events_rejected == 3);
     CHECK(leases_out(app) == 0);
+    detach_app(app);
+    close_node(n);
+    world_close();
+}
+
+/* The lease slot of a made event. */
+static struct lease_slot *slot_of(struct app *app,
+                                  const struct vsr_io_event *event)
+{
+    for (uint32_t i = 0; i < LEASES; ++i) {
+        if (app->leases[i].id == event->event.lease) {
+            return &app->leases[i];
+        }
+    }
+    CHECK(false);
+    return NULL;
+}
+
+/* A REQUEST vsr_io_submit takes and the core refuses: its `reserved` is
+ * nonzero. */
+static void make_malformed(struct app *app, uint64_t client, uint64_t number,
+                           struct vsr_io_event *event)
+{
+    make_request(app, client, number, event);
+    slot_of(app, event)->request.reserved = 1;
+}
+
+static int submit_event(struct app *app, const struct vsr_io_event *event)
+{
+    uint32_t consumed = 0;
+
+    return PURE(app->node, vsr_io_submit(app->node->io, event, 1, &consumed));
+}
+
+struct releases_at_least {
+    const struct app *app;
+    uint64_t releases;
+};
+
+static bool releases_reached(void *ctx)
+{
+    const struct releases_at_least *want = ctx;
+
+    return want->app->releases >= want->releases;
+}
+
+/* Submits a malformed REQUEST and runs until its RELEASE op came back. */
+static void refuse_request(struct app *app, uint64_t client, uint64_t number)
+{
+    struct releases_at_least want = {app, app->releases + 1};
+    uint64_t rejected = app->replica->rejected;
+    uint64_t replies = app->replies;
+    struct vsr_io_event event;
+
+    make_malformed(app, client, number, &event);
+    CHECK(submit_event(app, &event) == VSR_OK);
+    CHECK(run_until(releases_reached, &want, 20000));
+    for (uint32_t i = 0; i < LEASES; ++i) {
+        CHECK(app->leases[i].id != event.event.lease);
+    }
+    CHECK(app->replica->rejected == rejected + 1);
+    CHECK(app->replies == replies);
+}
+
+/* The table is full: a client it does not know is refused. */
+static void check_table_full(struct app *app, uint64_t client)
+{
+    struct vsr_io_event event;
+
+    make_request(app, client, 1, &event);
+    CHECK(submit_event(app, &event) == VSR_ELIMIT);
+    lease_release(app, event.event.lease);
+}
+
+/* The client table's entry of a client, NULL when it has none. */
+static const struct vsr_io_client *client_entry(const struct app *app,
+                                                uint64_t client)
+{
+    const struct vsr_io_store *store = &app->replica->store;
+    struct vsr_id id = client_id(client);
+
+    for (uint32_t i = 0; i < store->clients_capacity; ++i) {
+        if (store->clients[i].id.hi == id.hi &&
+            store->clients[i].id.lo == id.lo) {
+            return &store->clients[i];
+        }
+    }
+    return NULL;
+}
+
+static bool apply_held(void *ctx)
+{
+    const struct app *app = ctx;
+
+    return app->held_apply != 0;
+}
+
+/* A REQUEST the core refuses at its step gives back the client-table place
+ * vsr_io_submit took for it (decisions/admission-in-flight-flag), so
+ * malformed REQUESTs under fresh client ids cannot fill the table. With
+ * max_clients 1, so that one place kept shows as ELIMIT:
+ * - a new client's refused REQUEST, once its RELEASE op came back, leaves
+ *   room for a second client's well-formed one;
+ * - the entry of a client with an indexed request, or with a record alone,
+ *   stays after a refused REQUEST of that client. */
+static void test_refused_request_admission(void)
+{
+    struct node *n;
+    struct app *app;
+    struct vsr_io_event event;
+    struct replies_at_least want;
+    const struct vsr_io_client *entry;
+
+    world_open(1, 31);
+    world.max_clients = 1;
+    n = node_open(0);
+    app = app_attach(n, 0, cluster_of(1), 1, 1, VSR_START_NEW);
+    CHECK(run_until(app_normal, app, 20000));
+
+    refuse_request(app, 1, 1);
+    make_request(app, 2, 1, &event);
+    app->hold_apply = true;
+    CHECK(submit_event(app, &event) == VSR_OK);
+
+    /* Client 2's request is indexed, and has no record yet. */
+    CHECK(run_until(apply_held, app, 20000));
+    entry = client_entry(app, 2);
+    CHECK(entry != NULL && entry->retained != 0 && entry->current.number == 0);
+    refuse_request(app, 2, 2);
+    CHECK(client_entry(app, 2) != NULL);
+    check_table_full(app, 3);
+
+    /* It has a record, and a checkpoint trimmed its request. */
+    app->hold_apply = false;
+    complete_apply(app, app->held_apply, app->held_data);
+    want.app = app;
+    want.replies = 1;
+    CHECK(run_until(replies_reached, &want, 20000));
+    CHECK(app->replies_ok == 1);
+    for (uint32_t i = 0; i < 20; ++i) {
+        entry = client_entry(app, 2);
+        if (entry == NULL || entry->retained == 0) {
+            break;
+        }
+        core_event(app, VSR_EVENT_CHECKPOINT, 0, 0, NULL, 0);
+        run_for(50 * MS);
+    }
+    CHECK(entry != NULL && entry->retained == 0 && entry->current.number == 1);
+    refuse_request(app, 2, 2);
+    CHECK(client_entry(app, 2) != NULL);
+    check_table_full(app, 3);
+    stop_app(app);
+    check_idle_replica(app);
+    detach_app(app);
+    close_node(n);
+    world_close();
+}
+
+/* A refused REQUEST whose RELEASE finds no room in the forwarded ring stays
+ * queued, and keeps its client's admission until it is dropped. With one
+ * place left in the ring, one step takes a READ, whose READ_READY fills it,
+ * and refuses the malformed REQUEST behind it. */
+static void test_queued_refusal_admission(void)
+{
+    static const struct vsr_read_barrier barrier = {0, VSR_NO_DEADLINE,
+                                                    VSR_READ_CAUSAL, 0};
+    struct node *n;
+    struct app *app;
+    struct vsr_io_event event;
+
+    world_open(1, 32);
+    n = node_open(0);
+    app = app_attach(n, 0, cluster_of(1), 1, 1, VSR_START_NEW);
+    CHECK(run_until(app_normal, app, 20000));
+    n->hold_ops = 1;
+    while (n->io->forwarded_count < OPS - 1) {
+        make_malformed(app, 1, 1, &event);
+        queue_event(n, &event);
+        iterate(n);
+    }
+    CHECK(app->replica->events_count == 0);
+    core_event(app, VSR_EVENT_READ, 0, 77, &barrier, lease_take(app)->id);
+    make_malformed(app, 2, 1, &event);
+    queue_event(n, &event);
+    iterate(n);
+    CHECK(n->io->forwarded_count == OPS);
+    CHECK(app->replica->events_count == 1);
+    CHECK(client_entry(app, 2) != NULL);
+    n->hold_ops = 0;
+    vsr_io_wake(n->io);
+    run_for(5 * MS);
+    CHECK(app->read_ready == 1);
+    CHECK(app->replica->events_count == 0);
+    CHECK(client_entry(app, 2) == NULL);
+    CHECK(leases_out(app) == 0);
+    stop_app(app);
+    check_idle_replica(app);
+    detach_app(app);
+    close_node(n);
+    world_close();
+}
+
+/* A client's request the core holds: taken from the ring, admitted, and
+ * neither stored nor answered. */
+static bool request_held(const struct app *app, uint64_t client)
+{
+    const struct vsr_io_client *entry = client_entry(app, client);
+
+    return app->replica->events_count == 0 && entry != NULL &&
+           entry->inflight != 0 && entry->retained == 0 && app->replies == 0;
+}
+
+/* The first request is stored, applied and answered OK, and the replica is
+ * healthy. */
+static void check_held_answered(struct app *app)
+{
+    struct replies_at_least want = {app, 1};
+
+    CHECK(run_until(replies_reached, &want, 20000));
+    CHECK(app->replies == 1 && app->replies_ok == 1);
+    CHECK(app->applied_entries == 1);
+    run_for(5 * MS);
+    CHECK(app->status.state == VSR_STATE_NORMAL);
+}
+
+/* Dropping a REQUEST ends its client's admission only when its own submit
+ * took the place (decisions/admission-in-flight-flag). With max_clients 1,
+ * client 1's good REQUEST waits out the batch delay in the core when a
+ * malformed one of the same client is dropped: client 2 gets no place, so
+ * the APPEND of the held request finds its own. */
+static void test_refusal_keeps_held_admission(void)
+{
+    struct node *n;
+    struct app *app;
+    struct vsr_io_event event;
+
+    world_open(1, 33);
+    world.max_clients = 1;
+    world.batch_delay_ns = 2 * MS;
+    n = node_open(0);
+    app = app_attach(n, 0, cluster_of(1), 1, 1, VSR_START_NEW);
+    CHECK(run_until(app_normal, app, 20000));
+
+    make_request(app, 1, 1, &event);
+    CHECK(submit_event(app, &event) == VSR_OK);
+    iterate(n);
+    CHECK(request_held(app, 1));
+    vsr_io_wake(n->io); /* Dropped now, not when the batch is due. */
+    refuse_request(app, 1, 2);
+    check_table_full(app, 2);
+    CHECK(request_held(app, 1));
+    check_held_answered(app);
+    stop_app(app);
+    check_idle_replica(app);
+    detach_app(app);
+    close_node(n);
+    world_close();
+}
+
+/* A dropped REQUEST that took its client's place leaves it to the next one
+ * of that client still queued (decisions/admission-in-flight-flag). With
+ * max_clients 1, two malformed REQUESTs and a good one of a new client are
+ * queued before any step: once both were dropped, and while the core holds
+ * the good one unstored, client 2 gets no place. */
+static void test_refusal_passes_admission_on(void)
+{
+    struct node *n;
+    struct app *app;
+    struct vsr_io_event event;
+
+    world_open(1, 34);
+    world.max_clients = 1;
+    world.batch_delay_ns = 2 * MS;
+    n = node_open(0);
+    app = app_attach(n, 0, cluster_of(1), 1, 1, VSR_START_NEW);
+    CHECK(run_until(app_normal, app, 20000));
+
+    for (uint64_t number = 1; number <= 2; ++number) {
+        make_malformed(app, 1, number, &event);
+        CHECK(submit_event(app, &event) == VSR_OK);
+    }
+    make_request(app, 1, 3, &event);
+    CHECK(submit_event(app, &event) == VSR_OK);
+    CHECK(app->replica->events_count == 3);
+    iterate(n);
+    CHECK(app->replica->rejected == 2 && app->releases == 2);
+    check_table_full(app, 2);
+    CHECK(request_held(app, 1));
+    check_held_answered(app);
+    stop_app(app);
+    check_idle_replica(app);
+    detach_app(app);
+    close_node(n);
+    world_close();
+}
+
+/* The place goes to no other client's REQUEST: with a good REQUEST of
+ * client 2 queued behind client 1's malformed one, the drop gives client
+ * 1's place back. */
+static void test_refusal_skips_other_clients(void)
+{
+    struct node *n;
+    struct app *app;
+    struct vsr_io_event event;
+
+    world_open(1, 35);
+    world.max_clients = 2;
+    world.batch_delay_ns = 2 * MS;
+    n = node_open(0);
+    app = app_attach(n, 0, cluster_of(1), 1, 1, VSR_START_NEW);
+    CHECK(run_until(app_normal, app, 20000));
+
+    make_malformed(app, 1, 1, &event);
+    CHECK(submit_event(app, &event) == VSR_OK);
+    make_request(app, 2, 1, &event);
+    CHECK(submit_event(app, &event) == VSR_OK);
+    check_table_full(app, 3);
+    iterate(n);
+    CHECK(app->replica->rejected == 1 && app->releases == 2);
+    CHECK(client_entry(app, 1) == NULL);
+    CHECK(request_held(app, 2));
+    check_held_answered(app);
+    stop_app(app);
+    check_idle_replica(app);
     detach_app(app);
     close_node(n);
     world_close();
@@ -2975,11 +3353,6 @@ static void test_busy_attach_detach(void)
     world_close();
 }
 
-static uint8_t slot_kind(uint64_t user_data)
-{
-    return (uint8_t)(user_data >> 48);
-}
-
 /* vsr_io_prepare fills the batch in 7.4's order: provision (not a
  * record), the links' records, the streams', then per replica the
  * store's and the snapshot module's; the deadline is the earliest engine
@@ -2990,16 +3363,17 @@ static void test_prepare(void)
     struct app *app;
     struct vsr_io_sqe sqes[BATCH];
     struct vsr_io_op ops[OPS];
+    struct replies_at_least want;
     uint32_t count = 0;
     uint32_t flags = 0;
     uint32_t provides;
     uint64_t deadline = 0;
     uint64_t now;
     bool store_seen = false;
-    bool clients_seen = false;
 
     world_open(1, 14);
     n = node_open(0);
+    n->wrap.ordered = true;
     app = app_attach(n, 0, cluster_of(1), 1, 1, VSR_START_NEW);
     now = n->ex.ops->now(n->ex.ctx);
     /* The first poll steps the core with TIME alone: its RECOVERY LOAD
@@ -3030,26 +3404,23 @@ static void test_prepare(void)
     CHECK(sqes[4].user_data == vsr_io_engine_provide_user_data(n->io));
     CHECK(n->io->pool.kernel_count == sqes[4].length);
     CHECK(n->ex.ops->submit_and_wait(n->ex.ctx, sqes, count, 0, 0, 0) == 0);
-    /* Then the store's open and the snapshot module's directory. */
+    /* Then the store's open, of its directory. */
     CHECK(PURE(n, vsr_io_poll(n->io, now, ops, OPS, &count, &flags)) == VSR_OK);
     CHECK(PURE(n, vsr_io_prepare(n->io, now, sqes, BATCH, &count, &deadline)) ==
           VSR_OK);
-    CHECK(count >= 2 && count < BATCH);
+    CHECK(count >= 1 && count < BATCH);
     for (uint32_t i = 0; i < count; ++i) {
         uint8_t kind = slot_kind(sqes[i].user_data);
 
         if (kind == VSR_IO_SLOT_FILE) {
-            CHECK(!clients_seen); /* The store first, then snapshots. */
             store_seen = true;
-        } else if (kind == VSR_IO_SLOT_CLIENTS) {
-            clients_seen = true;
         } else {
             /* Nothing more to provide: no PROVIDE record either. */
             CHECK(kind == VSR_IO_SLOT_LISTEN || kind == VSR_IO_SLOT_RECV);
-            CHECK(!store_seen && !clients_seen); /* Links first. */
+            CHECK(!store_seen); /* Links first. */
         }
     }
-    CHECK(store_seen && clients_seen);
+    CHECK(store_seen);
     CHECK(deadline == vsr_io_deadlines_earliest(&n->io->deadlines));
     CHECK(deadline > now && deadline != VSR_NO_DEADLINE);
     CHECK(deadline <= app->replica->core_deadline);
@@ -3073,6 +3444,18 @@ static void test_prepare(void)
         CHECK(PURE(n, vsr_io_poll(n->io, at, ops, OPS, &k, &flags)) == VSR_OK);
         CHECK(vsr_io_deadlines_earliest(&n->io->deadlines) > at);
     }
+    /* The store first, then snapshots: requests beside a capture. */
+    want.app = app;
+    for (uint64_t i = 1; n->wrap.joined == 0; ++i) {
+        CHECK(i < 20);
+        core_event(app, VSR_EVENT_CHECKPOINT, 0, 0, NULL, 0);
+        for (uint64_t c = 1; c <= 4; ++c) {
+            submit_request(app, c, i);
+        }
+        want.replies = 4 * i;
+        CHECK(run_until(replies_reached, &want, 20000));
+    }
+    run_for(50 * MS); /* The capture ends. */
     stop_app(app);
     detach_app(app);
     close_node(n);
@@ -3758,6 +4141,11 @@ int main(int argc, char **argv)
     RUN(test_entry_errors);
     RUN(test_submit_errors);
     RUN(test_refused_events);
+    RUN(test_refused_request_admission);
+    RUN(test_queued_refusal_admission);
+    RUN(test_refusal_keeps_held_admission);
+    RUN(test_refusal_passes_admission_on);
+    RUN(test_refusal_skips_other_clients);
     RUN(test_status_and_flags);
     RUN(test_group);
     RUN(test_capture);

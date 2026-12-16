@@ -2,7 +2,7 @@
 
 Covers: nothing; [transition.md](transition.md) covers the module's files and links this doc.
 Contract: `include/vsr.h`; docs/protocol.md "Preparation and view change", "Restart and persistence", "Checkpoints and immutable offers"; docs/vsr-api.md "Log and checkpoint transfer"
-Tests: `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/transfer_audit.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/view_change_minimum.c`, `tests/regression/witness_recovery.c`
+Tests: `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/transfer_audit.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/view_change_minimum.c`, `tests/integration/view_change_edges.c`, `tests/regression/held_store_deadline.c`, `tests/regression/witness_recovery.c`
 
 ## Purpose
 
@@ -41,9 +41,9 @@ epoch (`ROUND_EPOCH`).
   ([decisions/catchup-keeps-vote](../decisions/catchup-keeps-vote.md)).
   The gap message sets the view and the primary to its own and raises the
   committed floor to its commit number; a further gap in the same view
-  only raises the floor. A catch-up has an election timer
-  ([open/catchup-election-timeout](../open/catchup-election-timeout.md)).
-  `begin_discovery` arms one for a warm-up too, which nothing acts on.
+  only raises the floor. A catch-up has an election timer, which its
+  progress renews (see "State transfer"). A warm-up and an epoch discovery
+  have none.
 - A reply is accepted only while no target is active and the discovery is
   outstanding, as NEW_STATE from the asked peer, with the discovery nonce,
   no entries, `first = next = 0`, a compatible offer whose view and last
@@ -153,6 +153,28 @@ into the cache when it has room, and a RECONFIGURE of the current epoch
 anywhere in the chunk, the matching entries included, sets
 `proposed_boundary`.
 
+**The election timer.** A catch-up and a backup's transfer after START_VIEW
+follow a primary that may be healthy, so progress renews their election
+timer, and only a transfer that has stopped moves the group to the next
+view ([decisions/transfer-renews-election](../decisions/transfer-renews-election.md)).
+Two things restart it, at `view_timeout_ns` from now:
+
+- the replica takes the primary's answer: the offer it selects, or a chunk;
+- while no request is out, neither a discovery's nor a chunk's, a PREPARE or
+  COMMIT of the replica's view arrives from its primary. The message is
+  still consumed.
+
+While a request is out only its answer renews the timer, so a primary that
+sends heartbeats but does not serve is replaced. With no request out the
+replica is working on what it has (a STORE, an INSTALL, replay), and a
+primary that dies meanwhile sends no heartbeats, so the timer runs out. A
+new primary's own transfer is not renewed. A selected checkpoint's FETCH is
+the checkpoint module's, so it counts as the replica's own work.
+
+A catch-up or backup target that restarts selection, after
+STATE_UNAVAILABLE or a failed adoption, begins a new catch-up, whose timer
+starts afresh like any other's.
+
 **Restarting selection.** `restart_selection` restarts the round that made
 the target: the next view for a primary target, a new recovery for a
 recovery target, a catch-up discovery at the primary for a backup or
@@ -205,20 +227,16 @@ The fetch server (`receive_fetch`, `server_poll`):
 
 ## Known limits
 
-- A catch-up or view-change transfer that outlasts `view_timeout_ns`
-  starts the next view, however much it has progressed
-  ([open/catchup-election-timeout](../open/catchup-election-timeout.md)).
-- A transfer keeps reporting its round's last retry time as a deadline,
-  which passes within `retry_ns` of the selection, until it ends; a warm-up
-  transfer also reports its unused election time once that passes
-  ([open/transfer-deadline-spin](../open/transfer-deadline-spin.md)).
+- A new primary's own transfer that outlasts `view_timeout_ns` starts the
+  next view, however much it has progressed.
+- Nothing bounds how often a catch-up restarts selection. A primary that
+  answers every discovery but refuses every range with STATE_UNAVAILABLE, or
+  whose checkpoint never installs, keeps the replica in its view, catching
+  up, for as long as it goes on.
 - A replica in a handoff refuses every fetch until it holds the history through
   the boundary. No completion or deadline lifts that refusal, so a host that
   hands over messages in order strands the replica
   ([open/handoff-refuses-discovery](../open/handoff-refuses-discovery.md)).
-- A donor whose request can't be sent at once, because no operation is free,
-  isn't asked: the next poll moves on to another one
-  ([open/discovery-passes-over-a-donor](../open/discovery-passes-over-a-donor.md)).
 - A promoted witness rebuilds from its donor's checkpoint even when its own
   anchor is newer and its log no longer reaches back to the donor's
   ([open/promoted-witness-restores-older-checkpoint](../open/promoted-witness-restores-older-checkpoint.md)).

@@ -32,9 +32,9 @@
  * caller_slabs = 0; a stream of commits received with the pool at the
  * minimum for the leases of the attached replica (decisions/lease-slabs);
  * a full node send queue during an epoch transition and
- * a learner's node crashing (decisions/send-queue-rules); a replicated
- * backup's write errors under CONTINUE; two groups on three engines
- * through a crash.
+ * a learner's node crashing (decisions/send-queue-rules); a backup's node
+ * down for several batches of commits; a replicated backup's write errors
+ * under CONTINUE; two groups on three engines through a crash.
  *
  * IOW_TEST=name runs one test; IOW_SEED=n changes the simulation's seed
  * of every test (the default is the test's own); IOW_TRACE=1 prints the
@@ -979,6 +979,62 @@ static void test_learner_down(void)
     iow_close();
 }
 
+/* A backup's node crashes and stays away while the group commits burst
+ * after burst, each three times batch_entries (8 in this world) requests. A
+ * SEND to it waits for a dial that fails and ends RETRY, which takes the
+ * primary back to the last entry that peer prepared, so no PREPARE ever
+ * carries it more than a batch past that. Applying an entry once waited
+ * until the commitment had been sent to every member: with one dead the
+ * group applied a batch more and then never answered anybody again. No
+ * entry but an epoch's boundary waits for a peer now
+ * (docs/design/core/replication.md, "Commit notification"): the same
+ * primary, in the same view, answers each request the first time it is
+ * asked, with RETRYs coming back from the dead peer all along. The backup
+ * then recovers from its own log and catches up. */
+static void test_backup_down(void)
+{
+    enum { BURSTS = 3, BURST = 24 };
+    struct iow_group g;
+    struct iow_app *primary;
+    struct iow_node *n;
+    struct vsr_io_stats before;
+    struct vsr_io_stats after;
+    uint64_t committed;
+    uint64_t replies;
+    uint64_t view;
+    uint32_t index;
+
+    iow_open_sim(3, seed(10), NULL);
+    g = iow_group_open(3, iow_cluster(13));
+    iow_group_commit(&g, 4);
+    primary = iow_group_primary(&g);
+    CHECK(primary != NULL);
+    CHECK(primary->options.core.limits.batch_entries * 3 <= BURST);
+    index = (index_of(&g, primary) + 1) % 3;
+    n = g.apps[index]->node;
+    iow_crash(n);
+    committed = committed_of(primary);
+    replies = primary->replies;
+    view = primary->status.view;
+    for (uint32_t i = 0; i < BURSTS; ++i) {
+        vsr_io_get_stats(primary->node->io, &before);
+        iow_group_commit(&g, BURST);
+        iow_run_for(200 * IOW_MS); /* Past the longest wait for a dial. */
+        vsr_io_get_stats(primary->node->io, &after);
+        CHECK(after.messages_retried > before.messages_retried);
+    }
+    CHECK(iow_group_primary(&g) == primary && primary->status.view == view);
+    CHECK(primary->replies == replies + BURSTS * BURST);
+    CHECK(committed_of(primary) >= committed + BURSTS * BURST);
+    iow_restart(n);
+    g.apps[index] = recover(n, iow_cluster(13), index + 1, 3, 0);
+    committed = committed_of(primary);
+    wait_caught_up(g.apps[index], committed);
+    CHECK(iow_run_until(iow_group_normal, &g, 20000 * IOW_MS));
+    iow_group_close(&g);
+    iow_close();
+}
+
 static bool write_record(void *ctx, const struct vsr_io_sqe *sqe)
 {
     (void)ctx;
@@ -1105,6 +1161,7 @@ int main(int argc, char **argv)
     RUN(test_hot_load_wrap);
     RUN(test_two_groups);
     RUN(test_learner_down);
+    RUN(test_backup_down);
     RUN(test_queue_full);
     RUN(test_write_errors);
 #undef RUN

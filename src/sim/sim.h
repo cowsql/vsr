@@ -150,6 +150,7 @@ struct vsr_sim_op {
     char *path2;
     struct vsr_sim_capture *captures;
     uint64_t capture_count;
+    uint64_t covers; /* FSYNC of a directory: the disk's version at start. */
 };
 
 struct vsr_sim_provided {
@@ -272,6 +273,8 @@ struct vsr_sim_inode {
     uint32_t links; /* Names. */
     uint32_t opens; /* Open descriptions. */
     uint32_t mode;
+    uint32_t recoverable; /* A crash may undo its removal. */
+    uint32_t reserved;
     uint64_t size;
     uint64_t truncated_at; /* Version of the last truncation. */
     struct vsr_sim_block *blocks;
@@ -286,8 +289,37 @@ struct vsr_sim_entry {
     uint32_t mode;  /* Directories. */
     uint32_t opens; /* Open directory descriptions. */
     uint32_t removed;
-    uint32_t reserved;
+    uint32_t recoverable; /* A crash may undo its removal. */
     char *name;
+};
+
+enum vsr_sim_change_kind {
+    VSR_SIM_CHANGE_CREATE,
+    VSR_SIM_CHANGE_RENAME,
+    VSR_SIM_CHANGE_REMOVE
+};
+
+/* A name is a directory and a leaf in it, whatever path leads there. */
+struct vsr_sim_name {
+    uint32_t directory;
+    uint32_t reserved;
+    char *leaf; /* NULL: no name. */
+};
+
+/* A name change at risk (decisions/sim-crash-loses-names), with what undoing
+ * it takes. */
+struct vsr_sim_change {
+    uint64_t version;
+    uint32_t kind;     /* enum vsr_sim_change_kind */
+    uint32_t entry;    /* The file or directory created, moved or removed. */
+    uint32_t replaced; /* RENAME: whose name the entry took, or NONE. */
+    uint32_t marked;   /* At a sync: durable. At a crash: lost. */
+    struct vsr_sim_name name; /* Where the entry went, or was removed from. */
+    struct vsr_sim_name from; /* RENAME: where it was. */
+    /* RENAME of a directory into another: that one and those above it. */
+    uint32_t *above;
+    uint32_t above_count;
+    uint32_t reserved;
 };
 
 struct vsr_sim_disk {
@@ -296,8 +328,11 @@ struct vsr_sim_disk {
     uint32_t inodes_count;
     struct vsr_sim_inode **inodes;
     uint64_t block_bytes;
-    uint64_t used_bytes;
-    uint64_t version; /* Write counter. */
+    uint64_t used_bytes; /* Of the files with a name or a description. */
+    uint64_t version;    /* Counts writes, truncations and name changes. */
+    struct vsr_sim_change *changes; /* Names at risk, oldest first. */
+    uint32_t changes_count;
+    uint32_t changes_capacity;
 };
 
 /* ------------------------------------------------------------------------
@@ -515,9 +550,9 @@ void vsr_sim_disk_start(struct vsr_sim_node *node, uint32_t op);
 void vsr_sim_disk_finish(struct vsr_sim_node *node, uint32_t op);
 /* The last reference to a file or directory object went away. */
 void vsr_sim_disk_close(struct vsr_sim_node *node, uint32_t object);
-/* Applies the crash model: unsynced blocks survive with unsynced_keep_ppm;
- * names survive, while inodes with no name and removed directories, which no
- * open description holds any more, are freed. */
+/* Applies the crash model: the name changes at risk, then the unsynced blocks,
+ * survive with unsynced_keep_ppm; inodes with no name and removed directories,
+ * which no open description holds any more, are freed. */
 void vsr_sim_disk_crash(struct vsr_sim *sim, struct vsr_sim_node *node);
 
 #endif /* VSR_SIM_INTERNAL_H */

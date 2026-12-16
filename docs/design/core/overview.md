@@ -220,6 +220,13 @@ not.
 `deadline()` is `VSR_NO_DEADLINE` before the first TIME, once quiesced,
 and in STOPPING, RETIRED and STOPPED. Otherwise it is the protocol's
 deadline: the earliest of its own timers and each extension module's.
+A module counts a timer only while its poll or event handler would act on
+it if it expired now
+([decisions/deadline-means-work](../decisions/deadline-means-work.md)). A
+call that goes on until the poll is idle has acted on every timer that had
+expired, so without `MORE` or an event error it returns a deadline later
+than the last TIME, or none. A TIME before that deadline, with no other
+input, finds nothing to do.
 
 ### Admitting an event
 
@@ -293,7 +300,9 @@ The protocol and the modules mostly build one through `vsr_protocol_emit`
   LOAD, APPLY, CAPTURE and FETCH may reserve completion bytes, and each of
   them also reserves a lease slot, so each also needs a free lease slot
   beyond those already reserved. A slot whose next ID would reach
-  `UINT64_MAX` fails the instance (invariant 5).
+  `UINT64_MAX` fails the instance (invariant 5). A module's deadline asks
+  the same question without taking the slot (`vsr_operation_available`),
+  so that a timer whose action would be refused is not reported.
 - `vsr_operation_copy` (`src/owned.c`) copies the descriptor graph into
   the slot's slab, each part into the record of `src/shapes.h` that holds
   it, replacing each pointer with the address of its copy and keeping span
@@ -499,7 +508,8 @@ returns to the module whose tag it carries.
 - `tests/unit/runtime.c` drives the runtime against a protocol double:
   layout and init, the exact prefix and time order, pin lifetime and fresh
   IDs, backpressure under one work unit, completion reservations, fatal
-  failure, inconsistent completions, and pins kept across STOP.
+  failure, inconsistent completions, whether an operation is available, and
+  pins kept across STOP.
 - `tests/unit/layout.c` pins the planner's argument contract at every limit
   boundary, its alignment, and `vsr_init`'s argument checks.
 - `tests/unit/descriptors.c` builds graphs of the configured maximum

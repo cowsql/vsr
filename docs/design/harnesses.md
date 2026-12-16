@@ -21,8 +21,8 @@ Oracles are numbered by harness so tests and comments can cite them, for
 example "oracle H4".
 
 **In-memory host** (`tests/lib/memory_cluster.c`, over `tests/lib/memory.c`).
-H1 to H9 run inside every call that steps a core or executes or completes
-an effect; H10 runs after every round of `mem_cluster_run`, after every
+H1 to H9 and H11 run inside every call that steps a core or executes or
+completes an effect; H10 runs after every round of `mem_cluster_run`, after every
 scheduler action, and wherever a test calls `mem_cluster_check`. A failure
 aborts. Most print the node, the operation and the values seen; H1, H10,
 most of H6 and H9's apply order are plain `CHECK`s, which print only file,
@@ -49,8 +49,7 @@ line and condition.
   hard state never going back in commitment, view or epoch, a checkpoint
   at or below the commitment, a client's result never changing. A full
   member publishes, restores or sends a CHECKPOINT only for a snapshot it
-  holds, durably under the durable policy, and recovers only one it holds
-  durably.
+  holds durably, under both policies, and recovers only such a one.
 - **H6 Prerequisites.** Each operation's dependencies are in the store at
   issue (the durable frontier under the durable policy, else the readable
   one): APPLY's entries committed and equal to the stored ones; a SEND's
@@ -63,7 +62,9 @@ line and condition.
 - **H7 Retention.** A LOAD names a readable revision not yet reclaimed. A
   RECLAIM stays at or below the readable frontier and every revision an
   outstanding LOAD or CAPTURE names. A DROP names a snapshot this
-  incarnation holds.
+  incarnation holds and a revision at or below the frontier H6 uses; from
+  that one on, no revision with a full role names the snapshot as its
+  checkpoint (decisions/checkpoint-media-order).
 - **H8 Offers.** A DO_VIEW_CHANGE, START_VIEW, RECOVERY_RESPONSE, NEW_STATE,
   LOG or STATE_UNAVAILABLE describes exactly one retained revision of the
   sender's own store and incarnation: its range, commitment, views, epoch,
@@ -78,6 +79,10 @@ line and condition.
   truncated, so a replay after a crash must repeat it. Each live core's
   status agrees with the host: applied, stored and durable positions within
   the host's, outstanding operations and leases equal to its counts.
+- **H11 Deadlines.** Once an incarnation has consumed a TIME, a step that
+  returns without `MORE` and without an event error reports a deadline
+  later than the last TIME, or none. After such a step, a step whose only
+  input is a TIME before that deadline emits no operation.
 
 **Seeded scheduler** (`tests/fuzzy/scenario.c`), after every action:
 
@@ -123,6 +128,10 @@ line and condition.
   first one aborts with its name.
 - **W6 Idle replicas.** Where a test asks (`iow_check_idle_replica`), a
   replica has no outstanding operation or lease.
+- **W7 Images.** Each replica's application holds an image per snapshot id
+  from its CAPTURE or FETCH to its DROP. A crash loses the images that no
+  forwarded SNAPSHOT_SYNC completed `OK` for, and no others. An INSTALL, and
+  the checkpoint a full member's recovery names, find their image held.
 
 **Executors** (`tests/integration/executor_conformance.c`,
 `tests/unit/faulty_executor.c`):
@@ -152,7 +161,7 @@ UBSan, and nothing may crash:
 - **F5** `recovery`: recovery of a store image built and damaged by the
   input agrees with an independent reading of the raw bytes, and the
   model's log and client records read back.
-- **F6** `cluster_fuzz`: H1 to H10 and S1 to S7 under schedules the fuzzer
+- **F6** `cluster_fuzz`: H1 to H11 and S1 to S7 under schedules the fuzzer
   chooses.
 
 **Examples:** **X1.** Each example `CHECK`s the protocol state it narrates.
@@ -214,7 +223,7 @@ held per node until DROP or crash. The application is pluggable through
 checksum and returns it as the result code with no result bytes.
 `mem_options` gives the default options: the durable policy, 1024-byte
 commands and results, 64-byte manifests; a node's output capacity starts
-at 16. The oracles are H1 to H10.
+at 16. The oracles are H1 to H11.
 
 **`pure_executor`** wraps any executor, counts every call, and while armed
 counts each call as a violation, remembers its name and, if asked, aborts.
@@ -261,13 +270,21 @@ clusters, 1024 reply records and eight streams per node and role.
   every forwarded op, keeps each lease until its RELEASE, and is checked
   by W1 to W4. Its commands and results are 8 bytes; READ_READY completes
   at once. CAPTURE puts the digest in the manifest; FETCH may first pull
-  the source's image over a caller stream.
-- *Crash and restart.* A crash closes the node's executor and abandons its
-  engine without another call, as a process crash would; a restart builds
-  a new executor and engine in the node's other memory bank, so a ring
-  still tearing down never shares memory with its successor, and reapplies
-  the world's addresses and authorizations (on rings, once the crashed
+  the source's image over a caller stream. It records the images it holds
+  and which of them a SNAPSHOT_SYNC made durable (W7).
+- *Crash and restart.* A crash closes the node's executor, abandons its
+  engine without another call, as a process crash would, and drops the
+  images that no SNAPSHOT_SYNC made durable (W7); a restart builds a new
+  executor and engine in the node's other memory bank, so a ring still
+  tearing down never shares memory with its successor, and reapplies the
+  world's addresses and authorizations (on rings, once the crashed
   listener's address is free). The test re-attaches with RECOVER.
+- *Crash points.* In a simulation, `iow_watch` shows a callback each record
+  that one node's engine submits and each completion of one. Once the
+  callback says so, the loop returns right after the iteration that
+  submitted the record, or before the engine reaps the completion, and the
+  test crashes the node there. `iow_sync_root` fsyncs the directory of the
+  store directories, whose names a crash may lose otherwise.
 - *Streams.* A request starting with `IOW_STREAM_MAGIC` names a pattern the
   source writes (seed, length, piece size, BUFFERS or FILE writes, an early
   CLOSE status or a refused SERVE); the requester checks every byte (W4).
