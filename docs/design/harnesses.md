@@ -261,13 +261,21 @@ clusters, 1024 reply records and eight streams per node and role.
   every forwarded op, keeps each lease until its RELEASE, and is checked
   by W1 to W4. Its commands and results are 8 bytes; READ_READY completes
   at once. CAPTURE puts the digest in the manifest; FETCH may first pull
-  the source's image over a caller stream.
-- *Crash and restart.* A crash closes the node's executor and abandons its
-  engine without another call, as a process crash would; a restart builds
-  a new executor and engine in the node's other memory bank, so a ring
-  still tearing down never shares memory with its successor, and reapplies
-  the world's addresses and authorizations (on rings, once the crashed
+  the source's image over a caller stream. It records the images it holds
+  and which of them a SNAPSHOT_SYNC made durable (W7).
+- *Crash and restart.* A crash closes the node's executor, abandons its
+  engine without another call, as a process crash would, and drops the
+  images that no SNAPSHOT_SYNC made durable (W7); a restart builds a new
+  executor and engine in the node's other memory bank, so a ring still
+  tearing down never shares memory with its successor, and reapplies the
+  world's addresses and authorizations (on rings, once the crashed
   listener's address is free). The test re-attaches with RECOVER.
+- *Crash points.* In a simulation, `iow_watch` shows a callback each record
+  that one node's engine submits and each completion of one. Once the
+  callback says so, the loop returns right after the iteration that
+  submitted the record, or before the engine reaps the completion, and the
+  test crashes the node there. `iow_sync_root` fsyncs the directory of the
+  store directories, whose names a crash may lose otherwise.
 - *Streams.* A request starting with `IOW_STREAM_MAGIC` names a pattern the
   source writes (seed, length, piece size, BUFFERS or FILE writes, an early
   CLOSE status or a refused SERVE); the requester checks every byte (W4).

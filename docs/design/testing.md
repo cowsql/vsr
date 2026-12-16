@@ -92,7 +92,7 @@ The H, S, W, E, F and X oracles that this doc cites are in
 | Integration, core | `INTEGRATION_TESTS` over the in-memory host | `memory_cluster` | H1 to H10 |
 | Integration, API | `api_contract`; `libheader.a` | none | its own checks; compilation |
 | Integration, I/O | `uring_smoke`, `uring_refusals`, `executor_conformance` | `faulty_executor` | its own checks; E1 to E3 |
-| I/O world | `engine`, `streams`, `snapshots`, `uring_faults`; `regression/compare_load_order` | `io_world` | W1 to W6 |
+| I/O world | `engine`, `streams`, `snapshots`, `crash_points`, `uring_faults`; `regression/compare_load_order` | `io_world` | W1 to W7 |
 | Regression | `REGRESSION_TESTS`, `tests/regression/` | `memory_cluster`, `io_world` or none | the harness's, plus the test's own |
 | Seeded scheduler | `FUZZY_TESTS`: `cluster`, `cluster_extended` | `tests/fuzzy/scenario.c` over `memory_cluster` | H1 to H10, S1 to S7 |
 | libFuzzer | `make fuzz`: `checked`, `validation`, `cluster_fuzz`, `frame`, `entry`, `recovery` | libFuzzer | F1 to F6 |
@@ -135,8 +135,10 @@ can be made.
 driven through `vsr-io.h`'s loop as a caller would, on the nodes of one
 seeded simulated world or on one real ring per node (`uring_faults`). The
 test scripts the scenario; the world's seed sets latencies and faults, and
-each of these tests reads `IOW_SEED` to pick another. No seeded scheduler explores engine-level
-schedules (open/test-io-cluster-scheduler).
+each of these tests reads `IOW_SEED` to pick another. `crash_points`
+scripts one run, then repeats it for each record one engine submits and
+each completion, and crashes the node there. No seeded scheduler explores
+engine-level schedules (open/test-io-cluster-scheduler).
 
 **Regression tests** each reproduce one bug found by review, a campaign or
 a fuzzer, in a minimal scenario, under the harness that found it. Their
@@ -178,7 +180,7 @@ key-value application of `examples/kv.c`. `make check` runs them as tests.
 | Core integration | The core's behaviour over scripted scenarios, with every operation it issues checked by the host's oracles | Behaviour on real storage, network or time; schedules no test scripted |
 | API conformance | The documented contract of `include/vsr.h`, independent of any host | Behaviour of a replicated group |
 | I/O integration | The ring executor on this kernel; the executor contract identically over the simulation and the ring | Kernels other than the runner's; the rows that skip (open/test-ring-conformance-skips); NAPI on a device (open/test-uring-napi-device) |
-| I/O world | The engine, store, links, streams and snapshots composed with real cores, exactly once and on one history, over the simulation and over real rings | Unscripted engine schedules (open/test-io-cluster-scheduler); the client library against engines |
+| I/O world | The engine, store, links, streams and snapshots composed with real cores, exactly once and on one history, over the simulation and over real rings; a replica starts from what a crash at any disk record of its life, or of a fetch, leaves | Unscripted engine schedules (open/test-io-cluster-scheduler); the client library against engines |
 | Regression | Each reproduced bug stays fixed, or stays reproduced while open | Anything beyond its scenario |
 | Seeded scheduler | Safety under random schedules and faults, and convergence once faults cease, for the seeds and profiles run | Correctness beyond the seeds explored; real I/O; flags `2` and `32` in `make check` (they run in campaigns) |
 | libFuzzer | The validator, the checked arithmetic, the decoders, recovery and the scheduler take arbitrary input without a crash, and agree with their oracles | Anything in `make check` or CI: `make fuzz` runs by hand |
@@ -217,7 +219,7 @@ run on every action of every scheduler run and of every test over
 | Message loss, duplication, reordering | Covered | Scheduler, every profile (`drop`, `duplicate`, `deliver` actions) |
 | Partitions | Covered | Scheduler flag `4` |
 | Concurrent view changes and recovery; recovery during view change | Covered | Scheduler flag `8` (crashes in VIEW_CHANGE, RECOVERING, TRANSITIONING, up to `f` down); `view_change_edges` (`recovering_primary`, `restart_while_recovering`, `skew_and_interrupt`); `transitions`; regressions `review_epoch_recovery_vote`, `epoch_announcement_recovery` |
-| Crash injection at transaction and checkpoint boundaries | Covered | `lifecycle` `append_crashes` (crash before the STORE executes, after it is readable but unacknowledged, after it is durable but unacknowledged) and `snapshot_crashes` (four stages around CAPTURE and SNAPSHOT_SYNC); scheduler crashes at any action, with the host discarding non-durable revisions and snapshots (`mem_store_crash`) |
+| Crash injection at transaction and checkpoint boundaries | Covered | `lifecycle` `append_crashes` (crash before the STORE executes, after it is readable but unacknowledged, after it is durable but unacknowledged) and `snapshot_crashes` (four stages around CAPTURE and SNAPSHOT_SYNC); scheduler crashes at any action, with the host discarding non-durable revisions and snapshots (`mem_store_crash`); on real stores, `integration/crash_points` (a crash at every record of a cluster of one, in each durability and sync mode, and of a member's FETCH, losing the writes and names no fsync covers) |
 | Reordered effect completions | Covered | Scheduler separates `execute` from `complete` and picks effects at random; `normal_contract` `reversed_stores` |
 | Stale read rounds and read probes | Covered | Scheduler flag `64` with oracles H4 and S4; `reads` (`quorum_and_application_fence`, `backup_causal_and_deadline`) |
 | I/O faults | Covered | Scheduler flag `16`; `lifecycle` `failure_matrix` (every operation with every status); `failures`; `checkpoints` `capture_retry_and_stop` and `failed_snapshot_sync_fences` |

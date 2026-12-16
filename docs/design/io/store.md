@@ -2,7 +2,7 @@
 
 Covers: `src/io/store.c`, `src/io/store.h`
 Contract: `include/vsr-io.h`; `docs/vsr-api.md` "Indexed storage"
-Tests: `tests/unit/store.c`, `tests/integration/uring_faults.c`, `tests/fuzzy/recovery.c`
+Tests: `tests/unit/store.c`, `tests/integration/crash_points.c`, `tests/integration/uring_faults.c`, `tests/fuzzy/recovery.c`
 
 The on-disk format (superblocks, segment headers, records, clients files),
 recovery of an existing log and the freeing of segment slots are in
@@ -604,12 +604,17 @@ A CLIENT record whose id is not the load's is `CORRUPT`.
   a seed.
 - `tests/integration/engine.c` has a group whose hot LOG result stays in the
   core's log cache while the ring wraps, with every STORE going on.
+- `tests/integration/crash_points.c` crashes a replica at each record its
+  engine submits and at each completion, in both durability and both sync
+  modes. A restart recovers at least what an `OK` SYNC or a flush covered.
 - `tests/integration/uring_faults.c` fails a backup's record writes over
   real rings under CONTINUE. It checks that the group still commits and
   that the replica recovers.
 
 ## Known limits
 
+- The end of a recovery wakes no poll, so the core may learn of it at its
+  next deadline (open/store-recovery-ready-in-prepare).
 - A base file's records change the client table before the held
   transaction packs (open/store-base-merge-before-pack).
 - After a write error under CONTINUE, `written` stops advancing

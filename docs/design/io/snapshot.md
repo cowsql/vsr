@@ -2,7 +2,7 @@
 
 Covers: `src/io/snapshot.c`, `src/io/snapshot.h`
 Contract: `include/vsr-io.h`; `docs/vsr-api.md` "Log and checkpoint transfer"
-Tests: `tests/unit/snapshot.c`, `tests/integration/snapshots.c`
+Tests: `tests/unit/snapshot.c`, `tests/integration/snapshots.c`, `tests/integration/crash_points.c`
 
 ## Purpose
 
@@ -674,6 +674,11 @@ status is decided as follows.
     never fence the learner;
   - `test_prepare_wake`: a base load failed in prepare, for a name that
     does not fit, reaches the core at once.
+- `tests/integration/crash_points.c` crashes a replica at each record of
+  two checkpoints and the first one's DROP, and a member of three at each
+  record of a FETCH up to its INSTALL. In both durability modes the log
+  that comes back names a checkpoint with its clients file and the
+  application's image on media (invariant 14).
 
 ## Known limits
 
@@ -698,8 +703,6 @@ status is decided as follows.
   (open/engine-pool-reserve-held-slabs).
 - Stray clients files: NEW and JOIN accept them, and RECOVER keeps them
   (open/store-stray-clients-files).
-- In replicated mode the old anchor's file is dropped before its PUBLISH
-  is on media (open/store-replicated-anchor-before-media).
 - A foreign base may lack a record freed under the previous base
   (open/store-foreign-base-uncovered-record).
 - The store runs on files only, not block devices

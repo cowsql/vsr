@@ -24,9 +24,10 @@ each layer's programs; a test file's header comment says what it checks and
 where it came from. Some programs read switches from the environment: the
 programs over `lib/io_world` run one test with `IOW_TEST=NAME`, take another
 world seed with `IOW_SEED=N` and print the world's trace with `IOW_TRACE=1`;
-the store's are described below, and the header comments of
-`tests/unit/engine.c` and `tests/integration/executor_conformance.c` name
-theirs.
+`tests/integration/crash_points` repeats one crash when it is given the
+arguments that its failure prints; the store's are described below, and the
+header comments of `tests/unit/engine.c` and
+`tests/integration/executor_conformance.c` name theirs.
 
 ASan and UBSan are on by default, including in the library under test. Keep the
 shared `AM_CFLAGS` and `AM_LDFLAGS` when adding a target so every executable

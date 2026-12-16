@@ -6,10 +6,10 @@ Affects: `tests/lib/io_world.c`, `tests/lib/io_world.h`
 The core has a seeded scheduler (`tests/fuzzy/cluster`) that picks every
 action from a seed and checks safety after each one. The engines, stores
 and links have no counterpart. The tests over `tests/lib/io_world`
-(`tests/integration/engine`, `streams`, `snapshots`, `uring_faults` and
-`tests/regression/compare_load_order`) are scripted scenarios: the seed
-varies the simulated world's latencies and faults, but the test chooses
-every crash, request and membership change. Nothing explores schedules of
+(`tests/integration/engine`, `streams`, `snapshots`, `crash_points`,
+`uring_faults` and `tests/regression/compare_load_order`) are scripted
+scenarios: the seed varies the simulated world's latencies and faults, but
+the test chooses every crash, request and membership change. Nothing explores schedules of
 engine-level faults, and nothing runs the client library (`vsr-client.h`)
 against real engines.
 
