@@ -3853,7 +3853,7 @@ static void test_sync(void)
           clients_file(a, y, false) != NULL);
 }
 
-/* DROP: forwarded first; on the caller's OK the kept slot is closed and
+/* DROP, its revision on media: forwarded first; on the caller's OK the kept slot is closed and
  * the file unlinked, then the core hears the unlink's outcome. A served
  * stream still reading the file delays the unlink, not the completion. A
  * DROP of an id the registry lacks unlinks a stray file of that name. */
@@ -3926,6 +3926,286 @@ static void test_drop(void)
     }
     expect_idle(a);
     engine_crash(a);
+}
+
+/* A DROP of `id` that names store revision `sequence`, taken. */
+static uint64_t drop_start(struct engine *e, struct task_holder *h,
+                           struct vsr_id id, uint64_t sequence)
+{
+    uint64_t op = next_op(e);
+
+    task_init(h, id, 5, sequence, 0);
+    CHECK(vsr_io_snapshots_drop(e->io, REPLICA, op, &h->task) == VSR_OK);
+    return op;
+}
+
+/* The rest of a forwarded DROP: the caller completes it OK, the file is
+ * unlinked and its entry freed, and the core hears OK. */
+static void drop_finish(struct engine *e, struct vsr_id id, uint64_t op)
+{
+    CHECK(forwarded_core(e, VSR_OP_SNAPSHOT_DROP, op) != NULL);
+    caller_done(e, op, VSR_IO_OK, NULL);
+    settle();
+    expect_core(e, op, VSR_IO_OK);
+    CHECK(clients_file(e, id, false) == NULL && entry_of(e, id) == NULL);
+}
+
+/* Stores one more transaction, written but not flushed (the store is in
+ * FDATASYNC mode and flushes at a SYNC alone); returns its sequence. The one
+ * before it is on media. */
+static uint64_t store_unflushed(struct engine *e, uint64_t sequence)
+{
+    uint64_t sync_op = submit_sync(e, sequence - 1);
+
+    settle();
+    expect_store(e, sync_op, VSR_IO_OK);
+    store_run(e, txn_append(e, sequence, 1, 8));
+    CHECK(e->store->written == sequence && e->store->flushed == sequence - 1);
+    return sequence;
+}
+
+/* The store writes no more: the flush of `sequence` fails. With `policy`
+ * CONTINUE it goes on from memory, with FENCE it is fenced. */
+static void store_break(struct engine *e, uint64_t sequence, uint8_t policy)
+{
+    uint64_t sync_op;
+
+    e->store->options.on_write_error = policy;
+    e->fail_fsync = -EIO;
+    sync_op = submit_sync(e, sequence);
+    settle();
+    expect_store(e, sync_op, VSR_IO_FAILED);
+    CHECK(e->store->error == -EIO &&
+          e->store->state == (policy == VSR_IO_WRITE_ERROR_CONTINUE
+                                  ? VSR_IO_STORE_READY
+                                  : VSR_IO_STORE_FAILED));
+}
+
+/* A clients file is there and nothing has it open. */
+static bool file_closed(const struct engine *e, struct vsr_id id)
+{
+    const struct dfile *f = clients_file(e, id, false);
+
+    return f != NULL && f->refs == 0;
+}
+
+/* A DROP waits for the revision it names to be on media
+ * (decisions/checkpoint-media-order). Revision s is written, not flushed:
+ * the DROP that names it is taken and nothing else happens, not even a
+ * flush, until a SYNC of the core's flushes the log; the one that names the
+ * revision before it is forwarded at the next poll. */
+static void test_drop_held(void)
+{
+    struct engine *a;
+    struct task_holder hx;
+    struct task_holder hy;
+    struct vsr_id x;
+    struct vsr_id y;
+    uint64_t x_op;
+    uint64_t y_op;
+    uint64_t sync_op;
+    uint64_t s = fresh_store(&a, 12, 2);
+    uint32_t flushes;
+
+    x = capture(a);
+    y = capture(a); /* The latest: its slot is kept. */
+    settle();
+    s = store_unflushed(a, s);
+    flushes = log_file(a)->fsyncs;
+    y_op = drop_start(a, &hy, y, s);
+    x_op = drop_start(a, &hx, x, s - 1);
+    step_checked(a);
+    drop_finish(a, x, x_op);
+    for (uint32_t i = 0; i < 4; ++i) {
+        world_advance(UINT64_C(10000000000));
+        settle();
+        CHECK(forwarded_count(a, VSR_IO_OP_CORE) == 0);
+        expect_no_core(a);
+        CHECK(clients_file(a, y, false) != NULL &&
+              clients_file(a, y, false)->refs == 1 &&
+              entry_of(a, y)->file_slot >= 0 &&
+              entry_of(a, y)->state == VSR_IO_SNAPSHOT_WRITTEN);
+        CHECK(log_file(a)->fsyncs == flushes && a->store->flushed == s - 1);
+    }
+    /* Nothing else is refused meanwhile, and the entry is taken. */
+    {
+        struct task_holder h;
+        uint64_t op;
+
+        CHECK(joint_start(a, VSR_OP_SNAPSHOT_DROP, &h, y, &op) == VSR_IO_RETRY);
+    }
+    sync_op = submit_sync(a, s);
+    settle();
+    expect_store(a, sync_op, VSR_IO_OK);
+    CHECK(a->store->flushed == s);
+    drop_finish(a, y, y_op);
+    expect_idle(a);
+    engine_crash(a);
+}
+
+/* A held DROP's file is served all the same. */
+static void test_drop_held_served(void)
+{
+    struct engine *a = &world.engines[0];
+    struct engine *b = &world.engines[1];
+    struct vsr_id x = fetch_setup(67, 4);
+    struct task_holder h;
+    uint64_t op;
+    uint64_t sync_op;
+    uint64_t s = store_unflushed(a, a->store->readable + 1);
+
+    op = drop_start(a, &h, x, s);
+    settle();
+    CHECK(forwarded_count(a, VSR_IO_OP_CORE) == 0);
+    fetch(b, x, 1);
+    CHECK(files_equal(clients_file(a, x, false), clients_file(b, x, false)));
+    expect_no_core(a);
+    sync_op = submit_sync(a, s);
+    settle();
+    expect_store(a, sync_op, VSR_IO_OK);
+    drop_finish(a, x, op);
+    expect_idle(a);
+    expect_idle(b);
+}
+
+/* The store stops writing while DROPs are held: the media name the
+ * snapshots for good. Each completes OK without the caller, its kept slot
+ * closed and its entry freed, and its file stays: one with a kept slot, one
+ * whose slot was released, and one of an id the registry lacked, its file
+ * left by an earlier run. */
+static void test_drop_given_up(void)
+{
+    static const uint8_t policies[2] = {VSR_IO_WRITE_ERROR_CONTINUE,
+                                        VSR_IO_WRITE_ERROR_FENCE};
+
+    for (uint32_t p = 0; p < 2; ++p) {
+        struct engine *a;
+        struct task_holder h[3];
+        struct vsr_id ids[3];
+        uint64_t ops[3];
+        uint64_t s = fresh_store(&a, 13 + p, 2);
+        struct craft c;
+
+        ids[0] = capture(a);
+        ids[1] = capture(a);
+        ids[2].hi = 0xABCD;
+        ids[2].lo = 7;
+        craft_file(&c, ids[2], 1, 8);
+        (void)file_install(a, ids[2], false, c.bytes, c.size);
+        settle();
+        s = store_unflushed(a, s);
+        CHECK(entry_of(a, ids[0])->file_slot < 0 &&
+              entry_of(a, ids[1])->file_slot >= 0 &&
+              entry_of(a, ids[2]) == NULL);
+        for (uint32_t i = 0; i < 3; ++i) {
+            ops[i] = drop_start(a, &h[i], ids[i], s);
+        }
+        settle();
+        expect_no_core(a);
+        store_break(a, s, policies[p]);
+        CHECK(forwarded_count(a, VSR_IO_OP_CORE) == 0);
+        expect_cores(a, ops, 3, VSR_IO_OK);
+        expect_no_core(a);
+        for (uint32_t i = 0; i < 3; ++i) {
+            CHECK(entry_of(a, ids[i]) == NULL && file_closed(a, ids[i]));
+        }
+        expect_idle(a);
+        /* One that comes after the error is given up like them, unless its
+         * revision reached the media before. */
+        ops[0] = drop_start(a, &h[0], ids[0], s);
+        settle();
+        CHECK(forwarded_count(a, VSR_IO_OP_CORE) == 0);
+        expect_core(a, ops[0], VSR_IO_OK);
+        CHECK(entry_of(a, ids[0]) == NULL && file_closed(a, ids[0]));
+        ops[0] = drop_start(a, &h[0], ids[0], s - 1);
+        settle();
+        drop_finish(a, ids[0], ops[0]);
+        expect_idle(a);
+        engine_crash(a);
+    }
+}
+
+/* The store stops writing while a DROP is held and a served stream reads
+ * its file: the core doesn't wait for the stream, the entry and its slot
+ * do, and the file stays. */
+static void test_drop_given_up_reader(void)
+{
+    struct engine *a = &world.engines[0];
+    struct engine *b = &world.engines[1];
+    struct vsr_id x = fetch_setup(68, 4);
+    struct task_holder h;
+    struct task_holder hf;
+    uint64_t op;
+    uint64_t fetch_op;
+    uint64_t s = store_unflushed(a, a->store->readable + 1);
+    uint32_t rounds = 0;
+
+    op = drop_start(a, &h, x, s);
+    a->hold_reads = true;
+    CHECK(fetch_start(b, &hf, x, 1, &fetch_op) == VSR_OK);
+    while (held_count(a) == 0) {
+        (void)world_run_checked(1);
+        CHECK(++rounds < 200);
+    }
+    CHECK(entry_of(a, x)->readers == 1);
+    store_break(a, s, VSR_IO_WRITE_ERROR_CONTINUE);
+    CHECK(forwarded_count(a, VSR_IO_OP_CORE) == 0);
+    expect_core(a, op, VSR_IO_OK);
+    CHECK(entry_of(a, x) != NULL);
+    a->hold_reads = false;
+    world_release_held(a);
+    settle();
+    CHECK(entry_of(a, x) == NULL && file_closed(a, x));
+    CHECK(forwarded_core(b, VSR_OP_SNAPSHOT_FETCH, fetch_op) != NULL);
+    task_result(&hf, x);
+    caller_done(b, fetch_op, VSR_IO_OK, &hf.checkpoint);
+    settle();
+    expect_checkpoint(b, fetch_op, x, &hf);
+    expect_no_core(a);
+    expect_idle(a);
+    expect_idle(b);
+}
+
+/* Nothing on media names a snapshot captured or fetched once the store
+ * wrote no more: its DROP waits for nothing and deletes the files, after a
+ * caller's failure too. A FETCH that found the file here already changes
+ * nothing: the media may name it. */
+static void test_drop_unrecorded(void)
+{
+    struct engine *a = &world.engines[0];
+    struct engine *b = &world.engines[1];
+    struct vsr_id x = fetch_setup(69, 2);
+    struct vsr_id y = capture(a);
+    struct vsr_id z;
+    struct task_holder h;
+    uint64_t op;
+    uint64_t s;
+
+    fetch(b, x, 1);
+    s = store_unflushed(b, b->store->readable + 1);
+    store_break(b, s, VSR_IO_WRITE_ERROR_CONTINUE);
+    fetch(b, x, 1); /* Held already. */
+    fetch(b, y, 1);
+    z = capture(b);
+    op = drop_start(b, &h, y, s);
+    step_checked(b);
+    CHECK(forwarded_core(b, VSR_OP_SNAPSHOT_DROP, op) != NULL);
+    caller_done(b, op, VSR_IO_RETRY, NULL);
+    settle();
+    expect_core(b, op, VSR_IO_RETRY);
+    op = drop_start(b, &h, y, s);
+    step_checked(b);
+    drop_finish(b, y, op);
+    op = drop_start(b, &h, z, s);
+    step_checked(b);
+    drop_finish(b, z, op);
+    op = drop_start(b, &h, x, s);
+    settle();
+    CHECK(forwarded_count(b, VSR_IO_OP_CORE) == 0);
+    expect_core(b, op, VSR_IO_OK);
+    CHECK(entry_of(b, x) == NULL && file_closed(b, x));
+    expect_no_core(b);
+    expect_idle(b);
 }
 
 /* The requester side's failures. A file the source serves wrongly (a bad
@@ -5804,6 +6084,11 @@ int main(void)
     test_capture_failures();
     test_sync();
     test_drop();
+    test_drop_held();
+    test_drop_held_served();
+    test_drop_given_up();
+    test_drop_given_up_reader();
+    test_drop_unrecorded();
     test_fetch_failures();
     test_serve();
     test_base_loads();
