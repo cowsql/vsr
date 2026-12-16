@@ -1,9 +1,8 @@
 # What the seeded scheduler found while late votes were fixed
 
 A draft, waiting for the owner's word. Goal 434 recorded these 13 defects and fixes none
-of them. The records are in `docs/design/open/` on its branch, each with a replay command,
-so this work starts once 434 has landed. Read from `b49a81fb`; nothing here was replayed
-by the author of this page.
+of them. It landed in main at `20fc9325`, with the records in `docs/design/open/`, each with
+a replay command. Nothing here was replayed by the author of this page.
 
 They matter to the milestone: most leave a member failed or stuck for good, and the random
 tests (`random-io`, `random-io-members`) would fail on them. In 434's last campaigns, with
