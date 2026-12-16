@@ -301,12 +301,23 @@ clients that never come back. The core's count needs none.
 - **A witness with a smaller log than the full members** can wait long for their
   checkpoints. Recorded as open.
 - A primary whose disk fails keeps its role: no step-down here.
+- **A member whose cold reads fail or hang for longer than a view timeout**
+  keeps the group changing views (`open/store-failing-read-churns-views`): as
+  primary it sends nothing to a peer whose entries it still loads, and in a view
+  change that needs an entry of its log it never gets to NORMAL. Hot loads that
+  pass a cold read, and a member that stays in its view, are the step-down
+  goal's. What must hold here: the members whose disks work don't fail, however
+  long it lasts. Each view change stores a hard state, and the checkpoint of a
+  short replica (section 5) frees them. The member that can't read can't take
+  that checkpoint either, so its own log can still fill in the end.
 
 ## 8. Reads, base loads and snapshot syncs
 
 - **A cold read** that fails for a passing reason (section 1) is issued again
   after the reads' delay, with no limit. The LOAD stays queued and completes when
   the read works. The loads queued behind it wait, as behind any cold read today.
+  The store's writes and flushes go on, but a primary takes no new request
+  meanwhile: the core loads the client's record for each one, behind that read.
 - **A CLIENT load that needs the base file while none is open** completes RETRY,
   which the core asks again.
 - **A clients file that can't be read for a passing reason** while the store runs
