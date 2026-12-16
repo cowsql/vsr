@@ -12,7 +12,7 @@
 
 /*
  * A world of engines for the integration tests (tests/integration/engine,
- * streams, snapshots, crash_points, uring_faults) and
+ * streams, snapshots, crash_points, restart, uring_faults) and
  * tests/regression/compare_load_order
  * (docs/design/harnesses.md): up to IOW_NODES nodes, each one process-like
  * engine (struct vsr_io) over its own executor, running real cores
@@ -504,6 +504,9 @@ void iow_make_directory(struct iow_node *n, const char *path);
  * application must before it attaches. A world whose unsynced_keep_ppm is
  * below 1000000 needs it: a crash may lose a store's directory otherwise. */
 void iow_sync_root(struct iow_node *n);
+/* Simulation: unlinks a file of the node through its executor, as an operator
+ * who makes room, or a disk that lost the file. No fsync covers it. */
+void iow_unlink(struct iow_node *n, const char *path);
 /* Simulation: a new file of these bytes in a directory, through the node's
  * executor; the bytes and the name are on media. */
 void iow_make_file(struct iow_node *n, const char *directory, const char *name,

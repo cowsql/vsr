@@ -5993,7 +5993,10 @@ uint64_t vsr_io_store_free_floor(const struct vsr_io_store *store)
     if (store->reclaimed < floor) {
         floor = store->reclaimed;
     }
-    if (store->client_base_floor + 1 < floor) {
+    /* The base's file has every client's record up to the base: only a
+     * CLIENTS change above it is in the log alone. */
+    if (store->clients_sequence > store->client_base_floor &&
+        store->client_base_floor + 1 < floor) {
         floor = store->client_base_floor + 1;
     }
     if (store->capture_floor < floor) {

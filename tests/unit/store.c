@@ -4837,8 +4837,9 @@ static void test_clients(void)
 }
 
 /* The freeing floor with each term binding in turn: the oldest retained
- * record, the RECLAIM revision, the client base, a capture, a kept
- * version. */
+ * record, the RECLAIM revision, a capture, the client base under a CLIENTS
+ * change, a kept version. Without a CLIENTS change above it the base doesn't
+ * bind. */
 static void test_floor(void)
 {
     struct config c = base_config();
@@ -4863,7 +4864,7 @@ static void test_floor(void)
     expect_completion(submit(txn_append_client(3, 1, 16, a, 3)), VSR_IO_OK);
     expect_completion(submit_reclaim(2), VSR_IO_OK);
     harness_run();
-    CHECK(vsr_io_store_free_floor(h.store) == 1); /* Base 0 + 1. */
+    CHECK(vsr_io_store_free_floor(h.store) == 1); /* Op 1's record. */
     vsr_io_store_base_set(h.store, x, 3); /* No records: nothing lower. */
     CHECK(h.store->client_base == 3);
     CHECK(vsr_io_store_free_floor(h.store) == 1); /* Op 1's record. */
@@ -4880,10 +4881,12 @@ static void test_floor(void)
     CHECK(client_of(a) == NULL && client_of(b) == NULL);
     expect_completion(submit_reclaim(6), VSR_IO_OK);
     CHECK(h.store->log_begin == 5 && h.store->log_end == 5);
-    CHECK(vsr_io_store_free_floor(h.store) == 4); /* Client base 3. */
+    /* The base, 3, has no CLIENTS change above it and doesn't bind: RECLAIM
+     * 6 does, as far as the media, 5. */
+    CHECK(h.store->client_base_floor == 3 && h.store->clients_sequence == 0);
+    CHECK(vsr_io_store_free_floor(h.store) == 5);
     vsr_io_store_base_set(h.store, x, 5);
-    CHECK(vsr_io_store_free_floor(h.store) == 5); /* RECLAIM 6 as far as
-                                                     the media, 5 (112). */
+    CHECK(vsr_io_store_free_floor(h.store) == 5);
     expect_completion(submit(txn_append_client(6, 1, 16, a, 9)), VSR_IO_OK);
     expect_completion(submit(txn_trim(7, 6)), VSR_IO_OK);
     harness_run();
@@ -4913,10 +4916,12 @@ static void test_floor(void)
     vsr_io_store_base_set(h.store, x, 9); /* A file not covering a. */
     CHECK(h.store->client_base == 7);
     CHECK(vsr_io_store_free_floor(h.store) == 8);
-    /* A kept version binds below everything else. */
     expect_completion(submit(txn_append(9, 1, 16)), VSR_IO_OK);
     expect_completion(submit(txn_append(10, 1, 16)), VSR_IO_OK);
     harness_run();
+    /* The base alone: a's record, at 8, is in no base file. */
+    CHECK(h.store->reclaimed == 9 && op_ref(6)->sequence == 9);
+    CHECK(vsr_io_store_free_floor(h.store) == 8); /* Base 7 + 1. */
     expect_completion(submit(txn_truncate(11, 6, 0, 0)), VSR_IO_OK);
     harness_run();
     CHECK(h.store->versions_count == 2 && h.store->log_end == 6);
@@ -4925,6 +4930,7 @@ static void test_floor(void)
     CHECK(h.store->client_base == 11);
     expect_completion(submit_reclaim(10), VSR_IO_OK);
     CHECK(h.store->versions_count == 2);
+    /* A kept version binds below everything else. */
     CHECK(vsr_io_store_free_floor(h.store) == 9); /* Op 6's version. */
     expect_completion(submit_reclaim(11), VSR_IO_OK);
     CHECK(h.store->versions_count == 0);
@@ -4941,9 +4947,11 @@ static void test_free_segments(void)
 {
     struct config c = base_config();
     struct vsr_io_wire_superblock superblock;
+    struct vsr_id client = {0xC, 1};
     struct vsr_id x = {0x51, 1};
     struct vsr_io_piece piece;
-    uint64_t sequence = 1;
+    uint64_t one = 1;
+    uint64_t sequence = 3;
     uint64_t sealed_at;
     uint64_t held;
     uint32_t at;
@@ -4956,6 +4964,9 @@ static void test_free_segments(void)
     c.sync_mode = VSR_IO_SYNC_DSYNC;
     harness_open(&c);
     harness_start(VSR_START_NEW);
+    expect_completion(submit(txn_append(1, 4, 128)), VSR_IO_OK);
+    expect_completion(submit(txn_clients(2, 1, &client, &one, &one, 16)),
+                      VSR_IO_OK);
     while (h.store->current == 0) {
         expect_completion(submit(txn_append(sequence, 4, 128)), VSR_IO_OK);
         sequence++;
@@ -4972,6 +4983,8 @@ static void test_free_segments(void)
     sequence++;
     expect_completion(submit_reclaim(sequence), VSR_IO_OK);
     CHECK(h.store->segments[0].number == 1); /* Client base 0. */
+    CHECK(vsr_io_store_free_floor(h.store) == 1);
+    harness_capture(x);
     vsr_io_store_base_set(h.store, x, sequence - 1);
     /* The RECLAIM of readable + 1 applies as far as the media. */
     CHECK(vsr_io_store_free_floor(h.store) == sequence - 1);
@@ -6926,6 +6939,45 @@ static void test_reclaim_media(void)
         CHECK(h.store->client_base_floor == h.store->client_base);
         harness_close();
     }
+}
+
+/* A base change that waits for the media: a PUBLISH covers client 0xC's
+ * record, the only CLIENTS change, but a crash can still bring back the
+ * older base, which doesn't. The term compares with the base as of the
+ * media, so the record's slot stays until the PUBLISH is on media; then
+ * nothing is above the base and the term is gone. */
+static void test_base_pending(void)
+{
+    struct config c = script_config(VSR_IO_SYNC_FDATASYNC);
+    struct vsr_id x = {0x51, 1};
+    uint64_t sequence;
+    uint64_t op;
+
+    c.max_segments = 2;
+    sequence = media_trim(media_setup(&c));
+    op = submit_sync(sequence);
+    harness_run();
+    expect_completion(op, VSR_IO_OK);
+    expect_completion(submit_reclaim(sequence), VSR_IO_OK);
+    harness_capture(x);
+    store_run(txn_publish(++sequence, x, h.store->log_end - 1));
+    vsr_io_store_free_segments(h.store);
+    CHECK(h.store->clients_sequence == 2);
+    CHECK(h.store->client_base == sequence - 1 &&
+          h.store->client_base_floor == 1 &&
+          h.store->client_base_pending == sequence);
+    CHECK(vsr_io_store_free_floor(h.store) == 2); /* Base 1 + 1. */
+    CHECK(h.store->segments[0].phase == VSR_IO_SEGMENT_SEALED);
+    op = submit_sync(sequence);
+    harness_run();
+    expect_completion(op, VSR_IO_OK);
+    CHECK(h.store->client_base_floor == sequence - 1 &&
+          h.store->client_base_pending == 0);
+    /* The oldest entry's record. */
+    CHECK(vsr_io_store_free_floor(h.store) ==
+          op_ref(h.store->log_begin)->sequence);
+    CHECK(h.store->segments[0].phase == VSR_IO_SEGMENT_FREE);
+    harness_close();
 }
 
 /* A client's completed record whose slot was freed under the base (the
@@ -11783,6 +11835,7 @@ int VSR_STORE_TESTS_MAIN(int argc, char **argv)
     RUN(test_wrap_exact);
     RUN(test_freeing_flush);
     RUN(test_reclaim_media);
+    RUN(test_base_pending);
     RUN(test_client_freed);
     RUN(test_client_newer);
     RUN(test_client_base_moved);

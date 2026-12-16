@@ -290,6 +290,9 @@ clusters, 1024 reply records and eight streams per node and role.
   test crashes the node there. `iow_sync_root` fsyncs the directory of the
   store directories, whose names a crash may lose otherwise, and
   `iow_make_file` puts a file on a node's media.
+- *A lost file.* In a simulation, `iow_unlink` removes a file through the
+  executor of a node that is up, as a disk that lost it or an operator who
+  makes room would.
 - *Streams.* A request starting with `IOW_STREAM_MAGIC` names a pattern the
   source writes (seed, length, piece size, BUFFERS or FILE writes, an early
   CLOSE status or a refused SERVE); the requester checks every byte (W4).

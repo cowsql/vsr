@@ -10,7 +10,8 @@ freeing floor. The floor is the minimum of:
 - the `appended` of every kept version (a version a TRUNCATE removed,
   kept until RECLAIM passes it);
 - the RECLAIM revision;
-- the client base plus one (decisions/base-files says what the base is);
+- the client base plus one, but only while a CLIENTS change is above the
+  base (decisions/base-files says what the base is);
 - the read floor of any capture still reading result bytes from the log.
 
 The slot must also be fully written, and no queued LOAD of the log may
@@ -22,8 +23,9 @@ media: `flushed`, or `written` in DSYNC mode.
 
 - A RECLAIM above that sequence applies as far as it. The rest applies as
   flushes or O_DSYNC writes advance it.
-- A base change above it keeps the older base in the floor until then. A
-  change that lowers the base lowers the floor at once.
+- A base change above it keeps the older base in the floor until then, and
+  it is the older base that a CLIENTS change must be above. A change that
+  lowers the base lowers the floor at once.
 - In memory-only mode (CONTINUE after a write error) nothing is written
   any more, so every term applies at once.
 
@@ -56,6 +58,11 @@ Why:
 
 - One floor rule covers every reader. One client table keeps `max_clients`
   accounting exact.
+- The base term exists for the CLIENTS records that no base file holds.
+  With none above the base it would keep slots that nobody reads. A new
+  store's base is 0 until its first checkpoint, so a member that lost its
+  log, and whose donor keeps failing, would fill its new log with the
+  records of its recoveries and fail, at this start and at each later one.
 - A truncated version's record can be older than the oldest retained
   entry's, and a read in flight or queued must not see a rewritten slot.
 - A superblock must name a present start segment, even if a slot was freed
@@ -86,6 +93,10 @@ Rejected:
   held STORE's.
 - Requiring the core to RECLAIM at or below its durable sequence.
 - A base history.
+- The base term at all times (above).
+- Comparing the last CLIENTS change with the base in memory: while a base
+  change waits for the media, a crash can bring back the older base, whose
+  file lacks the record.
 - Bounding the terms by the durable floor on media. It closes the residual
   of decisions/durable-floor, but nothing is acknowledged durable in
   replicated mode, so nothing would ever free there.
