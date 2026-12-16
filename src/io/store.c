@@ -160,7 +160,7 @@ enum wait_state {
 };
 
 /* What became of an operation of a READY store that is made until it
- * succeeds (store.md, "Failed writes, flushes and growths"). */
+ * succeeds (store.md, "Failed operations of a running store"). */
 enum store_try {
     TRY_OK,     /* It didn't fail, or succeeded since. */
     TRY_FAILED, /* It failed: it waits for its next try, or that one is out. */
@@ -283,6 +283,11 @@ static bool place(size_t *offset, size_t bytes, size_t alignment, size_t *out)
     aligned &= ~(alignment - 1);
     *out = aligned;
     return vsr_size_add(aligned, bytes, offset);
+}
+
+static uint64_t earlier(uint64_t a, uint64_t b)
+{
+    return a < b ? a : b;
 }
 
 static bool add64(uint64_t a, uint64_t b, uint64_t *out)
@@ -746,6 +751,8 @@ static struct vsr_io_load_ref *load_refs(struct vsr_io_store *store,
     return &store->load_refs[slot * store->limits.batch_entries];
 }
 
+static void read_settled(struct vsr_io_store *store);
+
 /* Drops the head load, releasing the slab of a cold read that is not
  * handed to a lease. */
 static void loads_pop(struct vsr_io_store *store, bool release_slab)
@@ -759,6 +766,7 @@ static void loads_pop(struct vsr_io_store *store, bool release_slab)
     store->loads_head =
         ring_slot(store->loads_head, 1, store->limits.operations);
     store->loads_count--;
+    read_settled(store);
 }
 
 /* The sequence the next STORE must carry: after the newest held one. */
@@ -793,6 +801,16 @@ static void wait_clear(struct vsr_io_store *store,
     memset(wait, 0, sizeof(*wait));
     wait->deadline = VSR_NO_DEADLINE;
     waiting_update(store);
+}
+
+/* The cold read of the head load worked, or that load is over: nothing is left
+ * of one that failed. */
+static void read_settled(struct vsr_io_store *store)
+{
+    if (store->load_failed != TRY_OK) {
+        store->load_failed = TRY_OK;
+        wait_clear(store, VSR_IO_STORE_WAIT_READ);
+    }
 }
 
 /* An operation failed with the negative errno `result`: the next delay of
@@ -859,7 +877,7 @@ static void store_fail(struct vsr_io_store *store, int32_t status)
 
 /* -------------------------------------------------------------------------
  * Failed operations (store-open.md, "Shortages and errors"; store.md,
- * "Failed writes, flushes and growths")
+ * "Failed operations of a running store")
  * ---------------------------------------------------------------------- */
 
 enum vsr_io_store_fault vsr_io_store_fault(int32_t result)
@@ -939,6 +957,22 @@ static void try_issued(const struct vsr_io_store *store, uint32_t *try)
     if (*try != TRY_OK && store->replica->stopping != 0) {
         *try = TRY_LAST;
     }
+}
+
+void vsr_io_store_file_failed(struct vsr_io_store *store,
+                              enum vsr_io_store_wait_kind kind, int32_t result)
+{
+    if (store->state != VSR_IO_STORE_FAILED &&
+        vsr_io_store_fault(result) != VSR_IO_STORE_FAULT_ERROR) {
+        store->waits[kind].error = -result;
+        waiting_update(store);
+    }
+}
+
+void vsr_io_store_file_worked(struct vsr_io_store *store,
+                              enum vsr_io_store_wait_kind kind)
+{
+    wait_clear(store, kind);
 }
 
 /* Whether the record of an open that ended with `result` is made again:
@@ -3847,7 +3881,22 @@ static void load_range(const struct vsr_io_store *store,
     load->length = end - begin;
 }
 
-/* Issues the cold read of the head load into a slab. */
+/* The head load ends with `status` in a prepare, after this round's last poll:
+ * the next one, which nothing else need bring soon, gives it to the core. The
+ * delay keeps a load that the core asks again at once from spinning. */
+static void load_refuse(struct vsr_io_store *store, int32_t status)
+{
+    struct vsr_io_replica *replica = store_replica(store);
+
+    complete(store, loads_at(store, 0)->op, status, NONE, NULL);
+    loads_pop(store, true);
+    vsr_io_deadlines_arm(&replica->io->deadlines, replica->deadline_flush,
+                         earlier(replica->io->now + STORE_WAIT_MIN_NS,
+                                 vsr_io_store_deadline(store)));
+}
+
+/* Issues the cold read of the head load into a slab, unless the last try
+ * failed and its delay still runs. */
 static bool prepare_load(struct vsr_io *io, uint32_t replica,
                          struct vsr_io_store *store, struct vsr_io_sqe *sqe)
 {
@@ -3857,7 +3906,8 @@ static bool prepare_load(struct vsr_io *io, uint32_t replica,
     uint32_t slot;
     int32_t fd;
 
-    if (store->loads_count == 0 || store->cold_active != 0) {
+    if (store->loads_count == 0 || store->cold_active != 0 ||
+        store->waits[VSR_IO_STORE_WAIT_READ].state != WAIT_NONE) {
         return false;
     }
     load = loads_at(store, 0);
@@ -3872,8 +3922,7 @@ static bool prepare_load(struct vsr_io *io, uint32_t replica,
         load->base = 0;
         status = resolve_client(store, load, refs);
         if (status != VSR_IO_OK) {
-            complete(store, load->op, status, NONE, NULL);
-            loads_pop(store, true);
+            load_refuse(store, status);
             return false;
         }
     }
@@ -3883,8 +3932,9 @@ static bool prepare_load(struct vsr_io *io, uint32_t replica,
     }
     fd = load->base != 0 ? store->base_slot : store->log_slot;
     if (fd < 0) {
-        complete(store, load->op, VSR_IO_FAILED, NONE, NULL);
-        loads_pop(store, true);
+        /* The base's file is closed, or not open yet: the core asks again. */
+        STORE_ASSERT(load->base != 0);
+        load_refuse(store, VSR_IO_RETRY);
         return false;
     }
     if (load->base == 0 &&
@@ -3915,10 +3965,13 @@ static bool prepare_load(struct vsr_io *io, uint32_t replica,
     load->slot = slot;
     store->cold_active = 1;
     store->cold_slab = slab;
+    try_issued(store, &store->load_failed);
     return true;
 }
 
-/* The cold read completed: the head load decodes once a lease is free.
+/* The cold read completed: the head load decodes once a lease is free. One
+ * that failed goes out again after the reads' delay, the load at the head
+ * until then, or fences the store (try_failed).
  * When the store was fenced meanwhile the load is gone and the slab is
  * only now safe to release. */
 static void load_done(struct vsr_io_store *store, int32_t result)
@@ -3933,10 +3986,13 @@ static void load_done(struct vsr_io_store *store, int32_t result)
     load = loads_at(store, 0);
     load->slot = NONE;
     if (result < 0) {
-        complete(store, load->op, VSR_IO_FAILED, NONE, NULL);
-        loads_pop(store, true);
+        vsr_io_pool_release(&store_replica(store)->io->pool, load->slab);
+        load->slab = NONE;
+        load->state = LOAD_QUEUED;
+        try_failed(store, VSR_IO_STORE_WAIT_READ, &store->load_failed, result);
         return;
     }
+    read_settled(store);
     load->got = (uint64_t)result;
     load->state = LOAD_READ;
 }
@@ -6065,7 +6121,8 @@ void vsr_io_store_complete(struct vsr_io *io, uint32_t replica, uint32_t slot,
 
 /* The delay of one kind of operation counts from the first poll after the
  * failure. A replica that is stopping doesn't sit it out: an open ends, and
- * what a READY store waits for is tried once more (try_issued). */
+ * what a READY store waits for is tried once more (try_issued). The kinds of
+ * vsr_io_store_file_failed have an errno and no delay. */
 static void wait_poll(struct vsr_io_store *store,
                       enum vsr_io_store_wait_kind kind, bool stopping,
                       uint64_t now)
@@ -6100,11 +6157,6 @@ static uint64_t wait_deadline(const struct vsr_io_store *store)
         }
     }
     return first;
-}
-
-static uint64_t earlier(uint64_t a, uint64_t b)
-{
-    return a < b ? a : b;
 }
 
 void vsr_io_store_poll(struct vsr_io *io, uint32_t replica, uint64_t now)
@@ -6538,6 +6590,7 @@ void vsr_io_store_base_begin(struct vsr_io_store *store)
     clients_sweep(store, keep_nonempty);
     if (store->base_state == BASE_WANTED) {
         store->base_state = BASE_LOADING;
+        try_issued(store, &store->base_failed);
     }
 }
 
@@ -6600,7 +6653,8 @@ bool vsr_io_store_base_wanted(const struct vsr_io_store *store,
                               struct vsr_id *id, uint64_t *sequence)
 {
     if (store == NULL || store->base_state != BASE_WANTED ||
-        vsr_io_store_waiting(store)) {
+        vsr_io_store_waiting(store) ||
+        store->waits[VSR_IO_STORE_WAIT_FILE_LOAD].state != WAIT_NONE) {
         return false;
     }
     if (id != NULL) {
@@ -6641,6 +6695,14 @@ void vsr_io_store_base_resume(struct vsr_io_store *store, int32_t status)
         recovery_base_done(store, status);
         return;
     }
+    if (status == VSR_IO_RETRY) {
+        store->base_state = BASE_WANTED;
+        try_failed(store, VSR_IO_STORE_WAIT_FILE_LOAD, &store->base_failed,
+                   store_replica(store)->snapshots.error);
+        return;
+    }
+    store->base_failed = TRY_OK;
+    wait_clear(store, VSR_IO_STORE_WAIT_FILE_LOAD);
     if (status == VSR_IO_REFUSED) {
         status = VSR_IO_FAILED; /* Of a recovery only. */
     }

@@ -20,6 +20,10 @@ Formerly: 107, 119
   media (decisions/checkpoint-media-order).
 - A DROP of an id the registry does not hold is handled like any other and
   unlinks `clients-<id>`; `ENOENT` is success.
+- The library's half ends `RETRY` when the open, the `FSYNC` of the file or
+  that of the directory fails with an errno that can pass
+  (decisions/an-open-waits-for-resources), and `FAILED` otherwise. The
+  application may answer `RETRY` for its own. A half that failed for good wins.
 - A SNAPSHOT_SYNC that ends `RETRY`, in either half, says that the image is
   not on media and never will be. The core never syncs or names it: it drops
   it and takes another. A capture is made again after `retry_ns`; an adoption
@@ -28,7 +32,9 @@ Formerly: 107, 119
 - The DROP of such a lost image is issued as soon as no checkpoint job runs,
   before the delay of the next capture. It is issued also while the epoch
   guard holds back the others, and when a promoted witness's anchor names the
-  same snapshot. Until it completes, no adoption takes that ID.
+  same snapshot. Until it completes, no adoption takes that ID. The library
+  carries it out without waiting for the media
+  (decisions/checkpoint-media-order).
 - A DROP under a served stream completes `OK` at the caller's completion,
   and unlinks after the stream's end.
 

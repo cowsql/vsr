@@ -103,7 +103,7 @@ continues the CRC of the bytes before it.
   slots. Creation allocates `segments` of them. Growth adds one slot at a
   time by FALLOCATE, up to `max_segments`, and then writes a superblock
   naming it (decisions/files-only-store). Either is made again when it fails
-  ([store.md](store.md) "Failed writes, flushes and growths").
+  ([store.md](store.md) "Failed operations of a running store").
 - **Segments.** Segments are numbered from 1 and a number is never reused.
   The next number is one above the greatest the store has seen. A segment
   occupies one slot, and a freed slot takes a later segment.
@@ -685,8 +685,8 @@ fences.
 - **During an open**, [store-open.md](store-open.md) says what each failure
   does: "Refusals", "Damage" and "Shortages and errors".
 - **A failed write, flush or growth** once the store is READY is made again
-  until it succeeds ([store.md](store.md) "Failed writes, flushes and
-  growths"). A short superblock write is a failed one like a negative one.
+  until it succeeds ([store.md](store.md) "Failed operations of a
+  running store"). A short superblock write is a failed one like a negative one.
 - **A torn tail** is not an error. A bad record above F ends the chain,
   and the transactions in it were never acknowledged durable.
 

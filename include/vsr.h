@@ -673,7 +673,9 @@ enum vsr_op_type {
  *        From store revision task.sequence on, the store no longer needs the
  *        snapshot. That revision is durable under VSR_DURABLE, but only readable
  *        under VSR_REPLICATED: delete the snapshot once it is on media, since a
- *        crash can bring back an earlier revision that names it.
+ *        crash can bring back an earlier revision that names it. No revision
+ *        names one that this run captured or transferred and whose SYNC ended
+ *        RETRY: delete it at once.
  * On witnesses, PUBLISH may record a remote recovery anchor without a local
  * snapshot; no SYNC/INSTALL/DROP snapshot operation is issued for that anchor.
  * Such publication/trimming requires retained full-member checkpoint coverage.

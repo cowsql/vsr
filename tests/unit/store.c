@@ -4706,8 +4706,7 @@ static void test_truncate_waits_for_versions(void)
 }
 
 /* Cold LOADs: one read at a time into a pool slab the lease then holds,
- * the batch cut to a slab, a short read, a read error, a fence with a
- * read in flight. */
+ * the batch cut to a slab, a short read, a fence with a read in flight. */
 static void test_load_cold(void)
 {
     struct config c = base_config();
@@ -4785,13 +4784,6 @@ static void test_load_cold(void)
     disk.short_read = 8;
     harness_complete(pending_of(VSR_IO_SQE_READ));
     expect_loaded(op, VSR_IO_CORRUPT, &lease);
-    CHECK(h.io->pool.free_count == free_slabs);
-    CHECK(h.store->state == VSR_IO_STORE_READY);
-    op = load_log(sequence - 1, 1, 2, 1, limits.message_bytes);
-    CHECK(harness_prepare() == 1);
-    disk.fail_read = -EIO;
-    harness_complete(pending_of(VSR_IO_SQE_READ));
-    expect_loaded(op, VSR_IO_FAILED, &lease);
     CHECK(h.io->pool.free_count == free_slabs);
     CHECK(h.store->state == VSR_IO_STORE_READY);
     /* A fence with the read in flight: the load fails at once and the
@@ -11175,6 +11167,279 @@ static void test_stop_last_try(void)
     }
 }
 
+/* A store whose transaction 1, ops 1 to 4, left the ring; the sequence the
+ * next STORE takes. */
+static uint64_t cold_setup(void)
+{
+    struct config c = base_config();
+    uint64_t header_bytes;
+    uint64_t max_record;
+
+    derive(&header_bytes, &max_record);
+    c.segment_bytes = round_up(header_bytes + 64 * max_record, BLOCK);
+    harness_open(&c);
+    harness_start(VSR_START_NEW);
+    expect_completion(submit(txn_append(1, 4, 200)), VSR_IO_OK);
+    harness_run();
+    return evict_first(2);
+}
+
+/* A cold read that fails for a reason that can pass goes out again, the same
+ * range, after a delay that doubles up to a second and without its slab, and
+ * the LOAD completes once, when one works. Meanwhile the status says so, the
+ * loads behind it wait, and STOREs, writes and flushes go on. */
+static void test_load_again(void)
+{
+    static const int32_t errors[] = {-EIO, -ENOMEM};
+
+    for (uint32_t variant = 0; variant < ARRAY_COUNT(errors); ++variant) {
+        uint64_t sequence = cold_setup();
+        uint32_t free_slabs = h.io->pool.free_count;
+        uint64_t delay = WAIT_MIN;
+        const struct vsr_loaded *loaded;
+        struct vsr_io_sqe first;
+        uint32_t lease = NONE;
+        uint64_t behind;
+        uint64_t op;
+        uint32_t at;
+
+        op = load_log(sequence - 1, 1, 5, 4, limits.message_bytes);
+        behind =
+            load_log(sequence - 1, sequence - 1, 5 + sequence - 1, 1, 1024);
+        CHECK(harness_prepare() == 1);
+        at = pending_of(VSR_IO_SQE_READ);
+        first = h.pending[at].sqe;
+        for (uint32_t i = 0; i < 10; ++i) {
+            uint64_t failed = h.now;
+
+            h.store->status_changed = 0;
+            harness_complete_with(at, errors[variant]);
+            CHECK(status_waiting() == -errors[variant]);
+            CHECK(h.store->status_changed == (i == 0 ? 1u : 0u));
+            CHECK(h.store->error == 0 && h.io->pool.free_count == free_slabs);
+            harness_poll();
+            CHECK(harness_prepare() == 0);
+            if (i % 4 == 0) {
+                uint64_t flushed = h.store->flushed;
+                uint64_t sync_op;
+
+                expect_completion(submit(txn_append(sequence, 1, 50)),
+                                  VSR_IO_OK);
+                sync_op = submit_sync(sequence);
+                run_but(VSR_IO_SQE_READ);
+                CHECK(h.pending_count == 0);
+                expect_completion(sync_op, VSR_IO_OK);
+                CHECK(h.store->flushed > flushed);
+                sequence++;
+            }
+            h.now = failed + delay - 1;
+            run_but(VSR_IO_SQE_READ); /* The idle superblock write. */
+            CHECK(h.pending_count == 0);
+            expect_no_completion();
+            h.now = failed + delay;
+            run_but(VSR_IO_SQE_READ);
+            CHECK(h.pending_count == 1);
+            at = pending_of(VSR_IO_SQE_READ);
+            CHECK(at != NONE && h.pending[at].sqe.offset == first.offset &&
+                  h.pending[at].sqe.length == first.length &&
+                  h.pending[at].sqe.fd == first.fd);
+            delay = next_delay(delay);
+        }
+        CHECK(delay == WAIT_MAX);
+        h.replica->leases_free = 0; /* The LOAD waits for one: no failure. */
+        harness_complete(at);
+        CHECK(status_waiting() == 0);
+        expect_no_completion();
+        h.replica->leases_free = REGIONS;
+        harness_poll();
+        loaded = expect_loaded(op, VSR_IO_OK, &lease);
+        CHECK(loaded->count == 4 && loaded->next == 5);
+        for (uint32_t i = 0; i < 4; ++i) {
+            check_entry(&((const struct vsr_entry *)loaded->items)[i], &txns[1],
+                        i);
+        }
+        release_lease(lease);
+        (void)expect_loaded(behind, VSR_IO_OK, &lease);
+        release_lease(lease);
+        expect_no_completion();
+        /* The delays start over. */
+        op = load_log(h.store->readable, 1, 2, 1, limits.message_bytes);
+        CHECK(harness_prepare() == 1);
+        harness_complete_with(pending_of(VSR_IO_SQE_READ), errors[variant]);
+        harness_poll();
+        CHECK(h.store->waits[VSR_IO_STORE_WAIT_READ].deadline ==
+              h.now + WAIT_MIN);
+        h.now += WAIT_MIN;
+        harness_run();
+        (void)expect_loaded(op, VSR_IO_OK, &lease);
+        release_lease(lease);
+        harness_close();
+    }
+}
+
+/* What no wait mends: bytes that fail their checksum are CORRUPT, read once,
+ * and an error of the descriptor fails the LOAD and fences the store. */
+static void test_load_fails(void)
+{
+    uint64_t sequence = cold_setup();
+    uint32_t free_slabs = h.io->pool.free_count;
+    uint32_t lease = NONE;
+    uint32_t reads = disk.reads;
+    uint64_t op;
+
+    op = load_log(sequence - 1, 1, 2, 1, limits.message_bytes);
+    CHECK(harness_prepare() == 1);
+    disk.flip_armed = 1;
+    disk.flip_offset = txns[1].file_offset + 60;
+    harness_run();
+    (void)expect_loaded(op, VSR_IO_CORRUPT, &lease);
+    CHECK(disk.reads == reads + 1 && status_waiting() == 0);
+    CHECK(h.store->state == VSR_IO_STORE_READY);
+    op = load_log(sequence - 1, 1, 2, 1, limits.message_bytes);
+    CHECK(harness_prepare() == 1);
+    harness_complete_with(pending_of(VSR_IO_SQE_READ), -EBADF);
+    expect_completion(op, VSR_IO_FAILED);
+    expect_no_completion();
+    CHECK(h.store->state == VSR_IO_STORE_FAILED && status_waiting() == 0);
+    CHECK(h.store->error == -EBADF && h.io->pool.free_count == free_slabs);
+    harness_close();
+}
+
+/* A replica that stops sits out no delay of a read: it goes out once more at
+ * once, and the store fails when that does. */
+static void test_load_stop(void)
+{
+    for (uint32_t variant = 0; variant < 2; ++variant) {
+        bool works = variant != 0;
+        uint64_t sequence = cold_setup();
+        uint32_t lease = NONE;
+        uint64_t op;
+
+        op = load_log(sequence - 1, 1, 2, 1, limits.message_bytes);
+        for (uint32_t i = 0; i < 4; ++i) {
+            run_but(VSR_IO_SQE_READ);
+            harness_complete_with(pending_of(VSR_IO_SQE_READ), -EIO);
+            harness_poll();
+            CHECK(harness_prepare() == 0);
+            h.now = h.store->waits[VSR_IO_STORE_WAIT_READ].deadline;
+        }
+        h.now -= 1;
+        h.replica->stopping = 1;
+        harness_poll();
+        CHECK(harness_prepare() == 1);
+        expect_no_completion();
+        if (works) {
+            harness_run();
+            (void)expect_loaded(op, VSR_IO_OK, &lease);
+            release_lease(lease);
+            CHECK(h.store->state == VSR_IO_STORE_READY);
+        } else {
+            harness_complete_with(pending_of(VSR_IO_SQE_READ), -EIO);
+            expect_completion(op, VSR_IO_FAILED);
+            CHECK(h.store->state == VSR_IO_STORE_FAILED);
+            CHECK(h.store->error == -EIO);
+        }
+        CHECK(status_waiting() == 0);
+        expect_no_completion();
+        CHECK(vsr_io_store_close(h.store) == VSR_OK);
+        harness_close();
+    }
+}
+
+/* A CLIENT load that needs the base file while none is open completes RETRY,
+ * which the next poll, due soon, gives to the core. Asked again once the file
+ * is open, it has its answer. */
+static void test_load_no_base(void)
+{
+    struct config c = base_config();
+    struct vsr_id client = {0xC, 1};
+    struct vsr_id x = {0x51, 1};
+    const struct vsr_client_record *record;
+    const struct vsr_loaded *loaded;
+    struct vsr_io_piece piece;
+    uint32_t lease = NONE;
+    uint64_t number = 1;
+    uint64_t sequence = 4;
+    uint64_t op = 1;
+
+    harness_open(&c);
+    harness_start(VSR_START_NEW);
+    store_run(txn_identity(1, VSR_MEMBER_FULL));
+    store_run(txn_append(2, 1, 16));
+    store_run(txn_clients(3, 1, &client, &number, &op, 16));
+    harness_capture(x);
+    store_run(txn_publish(4, x, 1));
+    while (vsr_io_store_hot(h.store, txns[3].file_offset,
+                            (uint32_t)txns[3].bytes, &piece)) {
+        store_run(txn_append(++sequence, 4, 200));
+    }
+    CHECK(h.store->base_slot >= 0);
+    h.store->base_slot = -1;
+    op = load_client(h.store->readable, client);
+    harness_poll();
+    CHECK(harness_prepare() == 0);
+    CHECK(vsr_io_deadlines_earliest(&h.io->deadlines) <= h.io->now + WAIT_MIN);
+    expect_completion(op, VSR_IO_RETRY);
+    expect_no_completion();
+    CHECK(h.store->state == VSR_IO_STORE_READY && status_waiting() == 0);
+    h.store->base_slot = disk.base_slot;
+    op = load_client(h.store->readable, client);
+    harness_run();
+    loaded = expect_loaded(op, VSR_IO_OK, &lease);
+    CHECK(loaded->count == 1);
+    record = loaded->items;
+    CHECK(record->request.number == 1 && record->result.data.size == 16);
+    release_lease(lease);
+    harness_close();
+}
+
+/* After the growth's the status names the cold read's errno, then those of the
+ * clients files: the load of one, the writing of one, a sync. Each is there
+ * until its own kind succeeds. */
+static void test_waiting_order_reads(void)
+{
+    struct vsr_io_store *store;
+    uint32_t lease = NONE;
+    uint64_t sequence = cold_setup();
+    uint64_t op;
+
+    store = h.store;
+    vsr_io_store_file_failed(store, VSR_IO_STORE_WAIT_FILE_SYNC, -EBADF);
+    CHECK(status_waiting() == 0); /* Nothing to wait for. */
+    store->status_changed = 0;
+    vsr_io_store_file_failed(store, VSR_IO_STORE_WAIT_FILE_SYNC, -EDQUOT);
+    CHECK(status_waiting() == EDQUOT && store->status_changed == 1);
+    vsr_io_store_file_failed(store, VSR_IO_STORE_WAIT_FILE_WRITE, -ENOSPC);
+    CHECK(status_waiting() == ENOSPC);
+    op = load_log(sequence - 1, 1, 2, 1, limits.message_bytes);
+    expect_completion(submit(txn_append(sequence, 1, 50)), VSR_IO_OK);
+    CHECK(harness_prepare() == 2);
+    harness_complete_with(pending_of(VSR_IO_SQE_READ), -ENOMEM);
+    CHECK(status_waiting() == ENOMEM);
+    /* The errno of a growth, set by hand: no cold LOAD comes with one here. */
+    vsr_io_store_file_failed(store, VSR_IO_STORE_WAIT_GROWTH, -ENODATA);
+    CHECK(status_waiting() == ENODATA);
+    vsr_io_store_file_worked(store, VSR_IO_STORE_WAIT_GROWTH);
+    CHECK(status_waiting() == ENOMEM);
+    harness_complete_with(pending_of(VSR_IO_SQE_WRITE), -EIO);
+    CHECK(status_waiting() == EIO);
+    harness_poll();
+    h.now += WAIT_MIN;
+    harness_poll();
+    CHECK(harness_prepare() == 2); /* Neither holds the other. */
+    harness_complete(pending_of(VSR_IO_SQE_WRITE));
+    CHECK(status_waiting() == ENOMEM);
+    harness_complete(pending_of(VSR_IO_SQE_READ));
+    (void)expect_loaded(op, VSR_IO_OK, &lease);
+    release_lease(lease);
+    CHECK(status_waiting() == ENOSPC);
+    vsr_io_store_file_worked(store, VSR_IO_STORE_WAIT_FILE_WRITE);
+    CHECK(status_waiting() == EDQUOT);
+    vsr_io_store_file_worked(store, VSR_IO_STORE_WAIT_FILE_SYNC);
+    CHECK(status_waiting() == 0);
+    harness_close();
+}
+
 /* A PAD that covers a whole block is skipped, but a record behind it of
  * a sequence beyond the next ends the chain: the log recovers to the
  * record before the gap, and the next record written there is found by
@@ -13122,6 +13387,11 @@ int VSR_STORE_TESTS_MAIN(int argc, char **argv)
     RUN(test_store_waits_for_slot);
     RUN(test_waiting_order);
     RUN(test_stop_last_try);
+    RUN(test_load_again);
+    RUN(test_load_fails);
+    RUN(test_load_stop);
+    RUN(test_load_no_base);
+    RUN(test_waiting_order_reads);
     RUN(test_review_scan_gap);
     RUN(test_review_successor_rules);
     RUN(test_review_header_floor);
