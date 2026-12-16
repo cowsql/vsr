@@ -327,8 +327,14 @@ starts over, so the status follows an operator who makes room.
 - `tests/integration/snapshots.c` restarts a member of three whose image is
   lost or damaged (`test_image_fault`), and crashes a replica in a CAPTURE
   and has the checkpoint before it fetched from what the next start leaves.
-- `tests/integration/crash_points.c` crashes a replica at every record of an
-  open that sets a log aside.
+- `tests/integration/crash_points.c` crashes a member of three at each record
+  of an open, and at each completion, until the store is READY: over a
+  damaged log, a damaged clients file and a damaged image
+  (`test_damaged_*`), and over a whole log with strays (`test_strays`). The
+  names that no FSYNC covered are lost in one run and kept in another. The
+  next start brings the member to NORMAL, with every byte of what it set
+  aside still in the directory, or without the strays. It sends no vote before
+  its peers answered the quorum recovery it owes.
 - `tests/fuzzy/recovery.c` compares the verdict on a damaged image with an
   independent reading of it.
 

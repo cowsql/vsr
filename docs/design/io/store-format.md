@@ -733,6 +733,7 @@ slot (open/store-slot-fail-transient-holds).
 - `tests/integration/crash_points.c` crashes a real replica at every
   record of its engine, creation, checkpoints and a fetch included. Each
   time the log is absent or recovers, with the checkpoint it names whole.
+  [store-open.md](store-open.md) "Tests" has its starts over damaged files.
 - `tests/unit/codec.c` covers the encoders and decoders of these layouts,
   and `tests/unit/snapshot.c` covers the clients file's writer and readers.
 

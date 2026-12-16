@@ -276,8 +276,9 @@ clusters, 1024 reply records and eight streams per node and role.
 - *Crash and restart.* A crash closes the node's executor, abandons its
   engine without another call, as a process crash would, and drops the
   images that no SNAPSHOT_SYNC made durable (W7). While the node is down
-  `iow_image_fault` can lose or damage a durable one: the next INSTALL of it
-  answers `NOT_FOUND` or `CORRUPT`, and it is no longer held. A restart
+  `iow_image_fault` can lose or damage a durable one: every INSTALL of it
+  answers `NOT_FOUND` or `CORRUPT`, after another crash too, and it isn't held
+  until a FETCH brings it. A restart
   builds a new executor and engine in the node's other memory bank, so a
   ring still tearing down never shares memory with its successor, and
   reapplies the world's addresses and authorizations (on rings, once the
@@ -287,7 +288,8 @@ clusters, 1024 reply records and eight streams per node and role.
   callback says so, the loop returns right after the iteration that
   submitted the record, or before the engine reaps the completion, and the
   test crashes the node there. `iow_sync_root` fsyncs the directory of the
-  store directories, whose names a crash may lose otherwise.
+  store directories, whose names a crash may lose otherwise, and
+  `iow_make_file` puts a file on a node's media.
 - *Streams.* A request starting with `IOW_STREAM_MAGIC` names a pattern the
   source writes (seed, length, piece size, BUFFERS or FILE writes, an early
   CLOSE status or a refused SERVE); the requester checks every byte (W4).
