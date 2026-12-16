@@ -35,7 +35,9 @@
  *   alone has no quorum to recover from, so the check ends at its store.
  *   Neither has a RECOVER of a log that holds no transaction, which counts
  *   as a missing one (decisions/recover-missing-log): the sweep runs that
- *   event once more and starts NEW, which gets to NORMAL.
+ *   event once more and starts NEW, which gets to NORMAL. When a clients
+ *   file outlived the log's records, NEW is refused until a RECOVER has
+ *   unlinked it (decisions/stray-store-files).
  * - first_sync: a durable replica crashes right after its first OK SYNC
  *   (event 1), and after the first one that covers an entry (event 2).
  * - fetch: a member of three, cut off while the others checkpoint and trim
@@ -241,8 +243,27 @@ static bool file_exists(const struct iow_app *app, const char *name)
     return vsr_sim_file_size(iow.sim, app->node->index, path, &size) == 0;
 }
 
-/* The checkpoint a recovered log names has its clients file; the world
- * checked its image as the store got READY (W7). */
+/* The clients files of the directory, a fetch's temporary ones included. */
+static uint32_t clients_files(const struct iow_app *app)
+{
+    uint32_t count = 0;
+    uint32_t clients = 0;
+
+    CHECK(vsr_sim_dir_count(iow.sim, app->node->index, app->path, &count) == 0);
+    for (uint32_t i = 0; i < count; ++i) {
+        char name[VSR_SIM_NAME_BYTES];
+        uint64_t size = 0;
+
+        CHECK(vsr_sim_dir_entry(iow.sim, app->node->index, app->path, i, name,
+                                sizeof(name), &size) == 0);
+        clients += strncmp(name, "clients-", 8) == 0 ? 1 : 0;
+    }
+    return clients;
+}
+
+/* The checkpoint a recovered log names has its clients file, and nothing else
+ * is left of another (decisions/stray-store-files); the world checked its
+ * image as the store got READY (W7). */
 static void check_recovered_files(const struct iow_app *app)
 {
     char name[VSR_IO_CLIENTS_NAME_BYTES];
@@ -250,10 +271,11 @@ static void check_recovered_files(const struct iow_app *app)
     CHECK(app->recovered);
     if (app->recovered_checkpoint.hi == 0 &&
         app->recovered_checkpoint.lo == 0) {
+        CHECK(clients_files(app) == 0);
         return;
     }
     vsr_io_codec_clients_name(app->recovered_checkpoint, name);
-    CHECK(file_exists(app, name));
+    CHECK(file_exists(app, name) && clients_files(app) == 1);
 }
 
 /* The store is READY, or the start failed. */
@@ -462,6 +484,31 @@ static void member_restart_new(struct member *m)
     check_digest(m);
 }
 
+/* A checkpoint's clients file is on media before the log says anything of it,
+ * and a replicated log may lose all it held: a NEW start is refused over the
+ * file and changes nothing, and a RECOVER unlinks it. */
+static void member_clear_strays(struct member *m)
+{
+    struct vsr_status core;
+    struct vsr_io_store_status store;
+    uint32_t files = clients_files(m->app);
+
+    member_start(m, VSR_START_NEW);
+    CHECK(iow_run_until(store_recovered, m->app, 5000 * IOW_MS));
+    vsr_io_replica_status(m->app->replica, &core, &store);
+    CHECK(store.refused == VSR_IO_STORE_REFUSED_USED);
+    CHECK(core.failure.code == VSR_FAILURE_IDENTITY);
+    CHECK(file_exists(m->app, "log") && clients_files(m->app) == files);
+    iow_crash(m->n);
+    iow_restart(m->n);
+    member_start(m, VSR_START_RECOVER);
+    CHECK(iow_run_until(store_recovered, m->app, 5000 * IOW_MS));
+    check_healthy(m->app);
+    check_recovered_files(m->app);
+    iow_crash(m->n);
+    iow_restart(m->n);
+}
+
 enum outcome { ABSENT, EMPTY, RECOVERED, OUTCOMES };
 
 /* Crashes the node, restarts it and checks what came back. `empty`: an
@@ -481,6 +528,10 @@ static uint32_t member_crash(struct member *m, bool empty)
     if (empty || !file_exists(m->app, "log")) {
         /* The store answers nothing before its log's name is on media. */
         CHECK(m->media == 0 && (empty || m->answered == 0));
+        if (clients_files(m->app) > 0) {
+            CHECK(empty);
+            member_clear_strays(m);
+        }
         member_restart_new(m);
         return ABSENT;
     }
