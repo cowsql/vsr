@@ -2,7 +2,7 @@
 
 Covers: nothing; [store.md](store.md) covers the store's files and links this doc.
 Contract: `include/vsr-io.h`; `docs/vsr-api.md` "Indexed storage"; `docs/protocol.md` "Restart and persistence"
-Tests: `tests/unit/store.c`, `tests/unit/snapshot.c`, `tests/unit/engine.c`, `tests/integration/snapshots.c`, `tests/integration/crash_points.c`, `tests/fuzzy/recovery.c`
+Tests: `tests/unit/store.c`, `tests/unit/snapshot.c`, `tests/unit/engine.c`, `tests/integration/snapshots.c`, `tests/integration/crash_points.c`, `tests/integration/restart.c`, `tests/fuzzy/recovery.c`
 
 ## Purpose
 
@@ -329,11 +329,19 @@ starts over, so the status follows an operator who makes room.
   and has the checkpoint before it fetched from what the next start leaves.
 - `tests/integration/crash_points.c` crashes a replica at every record of an
   open that sets a log aside.
+- `tests/integration/restart.c` damages or removes each kind of file of a
+  member of three, twice in a row, and compares every file set aside with
+  what the crash left. It also starts a member under each changed option, a
+  group of one with a damaged log, a member whose disk has no room for a
+  second log, one whose donor refuses its fetches for a while, and two
+  members of five at once.
 - `tests/fuzzy/recovery.c` compares the verdict on a damaged image with an
   independent reading of it.
 
 ## Known limits
 
+- A replica whose log is whole but full, with nothing to free, fails at each
+  start (open/store-full-log-fails-every-start).
 - The residual of decisions/durable-floor: damage of the last flushed records
   before their floor is on media reads as a torn tail.
 - With `direct_io` 0, a recovery can take for durable what only the page

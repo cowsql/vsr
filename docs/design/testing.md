@@ -92,7 +92,7 @@ The H, S, W, E, F and X oracles that this doc cites are in
 | Integration, core | `INTEGRATION_TESTS` over the in-memory host | `memory_cluster` | H1 to H11 |
 | Integration, API | `api_contract`; `libheader.a` | none | its own checks; compilation |
 | Integration, I/O | `uring_smoke`, `uring_refusals`, `executor_conformance` | `faulty_executor` | its own checks; E1 to E3 |
-| I/O world | `engine`, `streams`, `snapshots`, `crash_points`, `uring_faults`; `regression/compare_load_order` | `io_world` | W1 to W7 |
+| I/O world | `engine`, `streams`, `snapshots`, `crash_points`, `restart`, `uring_faults`; `regression/compare_load_order` | `io_world` | W1 to W7 |
 | Regression | `REGRESSION_TESTS`, `tests/regression/` | `memory_cluster`, `io_world` or none | the harness's, plus the test's own |
 | Seeded scheduler | `FUZZY_TESTS`: `cluster`, `cluster_extended`, `cluster_late_votes`, `cluster_late_membership` | `tests/fuzzy/scenario.c` over `memory_cluster` | H1 to H11, S1 to S7 |
 | libFuzzer | `make fuzz`: `checked`, `validation`, `cluster_fuzz`, `frame`, `entry`, `recovery` | libFuzzer | F1 to F6 |
@@ -137,7 +137,8 @@ seeded simulated world or on one real ring per node (`uring_faults`). The
 test scripts the scenario; the world's seed sets latencies and faults, and
 each of these tests reads `IOW_SEED` to pick another. `crash_points`
 scripts one run, then repeats it for each record one engine submits and
-each completion, and crashes the node there. No seeded scheduler explores
+each completion, and crashes the node there. `restart` crashes a member,
+damages or removes its files and starts it again. No seeded scheduler explores
 engine-level schedules (open/test-io-cluster-scheduler).
 
 **Regression tests** each reproduce one bug found by review, a campaign or
@@ -197,7 +198,7 @@ key-value application of `examples/kv.c`. `make check` runs them as tests.
 | Core integration | The core's behaviour over scripted scenarios, with every operation it issues checked by the host's oracles | Behaviour on real storage, network or time; schedules no test scripted |
 | API conformance | The documented contract of `include/vsr.h`, independent of any host | Behaviour of a replicated group |
 | I/O integration | The ring executor on this kernel; the executor contract identically over the simulation and the ring | Kernels other than the runner's; the rows that skip (open/test-ring-conformance-skips); NAPI on a device (open/test-uring-napi-device) |
-| I/O world | The engine, store, links, streams and snapshots composed with real cores, exactly once and on one history, over the simulation and over real rings; a replica starts from what a crash at any disk record of its life, or of a fetch, leaves | Unscripted engine schedules (open/test-io-cluster-scheduler); the client library against engines |
+| I/O world | The engine, store, links, streams and snapshots composed with real cores, exactly once and on one history, over the simulation and over real rings; a replica starts from what a crash at any disk record of its life, or of a fetch, leaves, and from damage to each of its files or their loss | Unscripted engine schedules (open/test-io-cluster-scheduler); the client library against engines |
 | Regression | Each reproduced bug stays fixed, or stays reproduced while open | Anything beyond its scenario |
 | Seeded scheduler | Safety under random schedules and faults, and convergence once faults cease, for the seeds and profiles run | Correctness beyond the seeds explored; real I/O; in `make check`, flag `2`, and flag `32` beyond five seeds (they run in campaigns); that a vote comes from the run that called, which `late_vote` pins |
 | libFuzzer | The validator, the checked arithmetic, the decoders, recovery and the scheduler take arbitrary input without a crash, and agree with their oracles | Anything in `make check` or CI: `make fuzz` runs by hand |

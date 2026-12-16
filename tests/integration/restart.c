@@ -30,6 +30,9 @@
  *   stays up in RECOVERING, and stops when told to.
  * - no_room: a member whose disk can't hold a second log waits for room, says
  *   so, and goes on once the files set aside are gone.
+ * - donor_refuses: no donor answers a member without its log, for more fetches
+ *   than its new log has room for records. It keeps trying, its log stays
+ *   small, and it is back once the donor serves.
  * - two_of_five: two members of five lose their state at once. No request that
  *   was answered is lost, even when two of the other three crash next.
  *
@@ -911,6 +914,65 @@ static void test_no_room(void)
 }
 
 /* -------------------------------------------------------------------------
+ * A donor that doesn't serve
+ * ---------------------------------------------------------------------- */
+
+struct fetched {
+    const struct iow_app *app;
+    uint64_t count;
+};
+
+static bool fetched_or_failed(void *ctx)
+{
+    const struct fetched *want = ctx;
+
+    return want->app->fetches >= want->count || want->app->failed_ns != 0;
+}
+
+static void test_donor_refuses(void)
+{
+    for (uint32_t d = 0; d < 2; ++d) {
+        const struct vsr_io_store_options *store;
+        struct iow_group g;
+        struct iow_app *app;
+        struct vsr_id anchor;
+        struct files before;
+        struct fetched want;
+
+        (void)snprintf(running, sizeof(running), "donor_refuses: %s",
+                       durability_name(durabilities[d]));
+        open_world(3, 60 + d, durabilities[d]);
+        g = open_group(3);
+        app = g.apps[1];
+        checkpoint_group(&g);
+        anchor = app->replica->store.anchor.id;
+        iow_crash(app->node);
+        damage(app, KIND_SUPERBLOCKS, anchor);
+        read_files(app, &before);
+        app->fetch_status = VSR_IO_RETRY;
+        recover(app);
+        /* Each fetch that ends begins a recovery and stores a record, of a
+         * block at least: more of them than the whole log has blocks. */
+        store = &app->options.store;
+        want.app = app;
+        want.count =
+            store->max_segments * store->segment_bytes / store->block_bytes + 1;
+        wait_for(fetched_or_failed, &want);
+        CHECK(app->failed_ns == 0 && app->fetches_ok == 0);
+        CHECK(core_status(app).state == VSR_STATE_RECOVERING);
+        CHECK(log_slots(app) < store->max_segments);
+        app->fetch_status = VSR_IO_OK;
+        check_even(&g);
+        check_kept(app, &before, 1);
+        iow_group_commit(&g, 3);
+        check_even(&g);
+        free_files(&before);
+        iow_group_close(&g);
+        iow_close();
+    }
+}
+
+/* -------------------------------------------------------------------------
  * Two members of five
  * ---------------------------------------------------------------------- */
 
@@ -1047,6 +1109,7 @@ int main(void)
     RUN(test_options);
     RUN(test_alone);
     RUN(test_no_room);
+    RUN(test_donor_refuses);
     RUN(test_two_of_five);
 #undef RUN
     return 0;

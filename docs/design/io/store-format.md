@@ -604,7 +604,9 @@ A fence during recovery releases the slab when that read completes.
 - the `appended` sequence of every version a TRUNCATE replaced and the
   store still keeps;
 - `reclaimed`, the RECLAIM revision as far as it applies;
-- `client_base_floor + 1`;
+- `client_base_floor + 1`, only while `clients_sequence`, the sequence of the
+  last CLIENTS change, is above `client_base_floor`: with none above it, the
+  base file holds every client's record;
 - `capture_floor`: while a capture runs, the oldest sequence among the log
   records it copies.
 
@@ -749,5 +751,7 @@ slot (open/store-slot-fail-transient-holds).
   (open/store-client-equal-number-op-only).
 - A RECLAIM far ahead of the SYNCs makes the store flush for slots
   (open/store-reclaim-flush-cadence).
+- A log that fills between two checkpoints fails the replica, and so does
+  every later start (open/store-full-log-fails-every-start).
 - Media corruption of the last flushed records, before their floor reaches
   the media, reads as a torn tail (the residual of decisions/durable-floor).

@@ -65,8 +65,8 @@
  *   - the SEGMENT TABLE maps slots to segment numbers and sequence ranges;
  *     a slot is freed when its last sequence is below every floor: the
  *     record of the oldest retained entry, every kept version, the RECLAIM
- *     revision as far as it applies, the client base plus one, and any
- *     capture still reading from it.
+ *     revision as far as it applies, the client base plus one while a
+ *     CLIENTS change is above it, and any capture still reading from it.
  */
 
 #define VSR_IO_TRIM_HISTORY 64u /* TRIM/RESTORE events kept for RECLAIM. */
@@ -372,7 +372,8 @@ struct vsr_io_store {
                              (decisions/freeing-floor). */
     uint64_t client_base; /* Sequence of the current base file. */
     uint64_t client_base_floor;   /* The client base as of the sequence
-                                     on media: the floor's base term. */
+                                     on media: the floor's base term,
+                                     while clients_sequence is above. */
     uint64_t client_base_pending; /* Revision that set client_base while
                                      above the media sequence; 0 none. */
     struct vsr_id client_base_id;
