@@ -2,7 +2,7 @@
 
 Covers: nothing; [transition.md](transition.md) covers the module's files and links this doc.
 Contract: `include/vsr.h`; docs/protocol.md "Preparation and view change", "Restart and persistence", "Checkpoints and immutable offers"; docs/vsr-api.md "Log and checkpoint transfer"
-Tests: `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/transfer_audit.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/view_change_minimum.c`, `tests/integration/view_change_edges.c`, `tests/regression/held_store_deadline.c`, `tests/regression/witness_recovery.c`, `tests/regression/restart_without_refill.c`
+Tests: `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/transfer_audit.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/view_change_minimum.c`, `tests/integration/view_change_edges.c`, `tests/regression/held_store_deadline.c`, `tests/regression/witness_recovery.c`, `tests/regression/restart_without_refill.c`, `tests/integration/full_log.c`
 
 ## Purpose
 
@@ -81,10 +81,10 @@ epoch (`ROUND_EPOCH`).
 | --- | --- | --- | --- |
 | drain | no store in flight, application idle, no results pending, no log load | drops proposals past `written_end` not yet issued to the store, answering their routes NOT_PRIMARY; truncates nothing stored ([decisions/transfer-keeps-suffix](../decisions/transfer-keeps-suffix.md)) | snapshot |
 | snapshot | the checkpoint module | adopts a checkpoint if needed, then sets the fetch cursor | fetch |
-| fetch | the previous store safe; one fetch or load at a time | requests the next chunk; at the selected log end truncates any longer local tail, then sets the target commitment and turns replay on | compare, or replay |
+| fetch | the previous store safe; one fetch or load at a time | requests the next chunk if it may fit; at the selected log end truncates any longer local tail, then sets the target commitment and turns replay on | compare, or replay |
 | compare | an outstanding comparison load | compares the chunk with the local log | append |
-| append | the previous store safe | stores the chunk from its first differing entry | fetch |
-| replay | hard state safe, the selected log stable, the floor stable, application, results and checkpoint idle, a full member's application and stored client results through `applied_needed` | persists NORMAL with `last_normal_view = view`, or ends a warm-up or handoff | normal, or none |
+| append | the previous store safe | stores the chunk from its first differing entry, as far as there is room | fetch |
+| replay | hard state safe, the selected log stable, the floor stable, application, results and checkpoint idle, a full member's application and stored client results through `applied_needed`, and its checkpoint when it is short of room | persists NORMAL with `last_normal_view = view`, or ends a warm-up or handoff | normal, or none |
 | normal | that store safe | ends the round, releasing the best and local offers; marks START_VIEW (primary) or PREPARE_OK (others) pending; turns replay off; calls `vsr_protocol_normal` | none |
 
 **Snapshot.** The target adopts the offer's checkpoint when it is
@@ -106,7 +106,8 @@ These exceptions apply:
   than that one entry, counts as not held. A full member then applies the
   prefix from its own log. It must not depend on the image, whose only copy
   may have been lost with its owner
-  (decisions/witness-recovers-after-full-members).
+  (decisions/witness-recovers-after-full-members). It does take the image
+  when its log has no room for the rest (see "No room" below).
 - On a full member, a newer local checkpoint at or below the selected
   committed position replaces an older or absent selected one.
 - In an epoch transfer or a recovery, a replica that is a full member of
@@ -153,6 +154,24 @@ into the cache when it has room, and a RECONFIGURE of the current epoch
 anywhere in the chunk, the matching entries included, sets
 `proposed_boundary`.
 
+An append takes only as many entries as there is room for, those that replace
+local ones included, and drops the rest of the chunk. `next` moves past what it
+stored.
+
+**No room.** While the host has no room for another entry and the next ones would
+have to be stored (`target_starves`), the fetch phase asks for nothing
+([decisions/full-log-takes-a-checkpoint](../decisions/full-log-takes-a-checkpoint.md)).
+A full member with something applied since its checkpoint captures one there. No
+chunk is held meanwhile, and the cursor lies past `stable_commit`, so past what
+the checkpoint covers: TRIM moves the log's beginning at most up to it. The
+fetch goes on where it stood once the host reports room. With
+nothing to capture, or without room after it, the phase waits `retry_ns`
+(`room_at`). Then a full member whose offer has a checkpoint past both its own
+and its applied op goes back to the snapshot phase with `overtake` set, which
+adopts that checkpoint though the closing entry is held; anyone else restarts
+selection. A primary target without such a checkpoint waits on for its election
+timer.
+
 **The election timer.** A catch-up and a backup's transfer after START_VIEW
 follow a primary that may be healthy, so progress renews their election
 timer, and only a transfer that has stopped moves the group to the next
@@ -186,8 +205,8 @@ But for the next view, which is another member's turn and starts at once, the
 new round asks nobody before `retry_ns` has passed (`pause_round`). What refused
 the selected history, a peer or the host's FETCH or SNAPSHOT_SYNC, is likely to
 refuse it again at once, and a round costs every member it asks a reply. One rule holds for every
-failure: STATE_UNAVAILABLE, an adoption that failed, an epoch or warm-up donor
-given up, and a recovery that must run again because its log ends in an undecided
+failure: STATE_UNAVAILABLE, an adoption that failed, entries that don't fit, an
+epoch or warm-up donor given up, and a recovery that must run again because its log ends in an undecided
 boundary. A round that fails over and over stores nothing new either
 ([decisions/unchanged-hard-state-not-stored](../decisions/unchanged-hard-state-not-stored.md)).
 
@@ -244,6 +263,10 @@ The fetch server (`receive_fetch`, `server_poll`):
   answers every discovery but refuses every range with STATE_UNAVAILABLE, or
   whose checkpoint never installs, keeps the replica in its view, catching
   up, for as long as it goes on.
+- A full log with nothing to capture waits for a checkpoint of its source. A
+  source that has room and is asked for none, by a hint or
+  `checkpoint_interval`, takes none, and the member asks again every `retry_ns`
+  without end.
 - A replica in a handoff refuses every fetch until it holds the history through
   the boundary. No completion or deadline lifts that refusal, so a host that
   hands over messages in order strands the replica

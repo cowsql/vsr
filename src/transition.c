@@ -1197,8 +1197,7 @@ static bool snapshot_phase(struct vsr *v)
          * on the image: a witness can offer a checkpoint whose only image was
          * lost with its owner. A replica that changes role always rebuilds, so
          * a promoted witness still installs the image. */
-        if (adopt && !target->rebuild &&
-            !target->overtake &&
+        if (adopt && !target->rebuild && !target->overtake &&
             (role == VSR_MEMBER_FULL || checkpoint->op > p->stable_commit) &&
             checkpoint->op >= p->readable_begin &&
             checkpoint->op < p->written_end &&

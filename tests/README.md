@@ -135,8 +135,9 @@ scenario.
 | `64` | Reads under change: linearizable and causal read barriers issued right before crashes, partitions, and time advances (linearizable ones at the node that believes it is primary), checked as described above. |
 | `128` | Late votes: a member's START_VIEW_CHANGE and DO_VIEW_CHANGE messages outlive its crash. They are neither delivered, dropped nor duplicated until it is `NORMAL` again or faults cease, and then are messages like any other. Under `VSR_DURABLE` a crash may lose the disk. One event in three takes a step towards the loss that confirmed votes prevent (`docs/protocol.md` "Messages from before a crash"): a member times out alone, one that has just voted crashes, a member restarts, or members get a few rounds of fair progress. |
 | `256` | Room: some replicas' stores run short. One event in twelve tells a replica that its store takes zero to three more entries, or as many new clients, whatever it was told before. When faults cease, every replica is told of ample room. |
+| `512` | Small logs: some of the first members have a log of 64 records for the whole run, and their hosts report what is free in it (`mem_node_bound_log`), so flag `256` tells these only of clients. A STORE past the bound fails. |
 
-Profile `511` enables everything. Four more programs are the same one with
+Profile `1023` enables everything. Four more programs are the same one with
 other defaults and run under `make check` next to the profile `0` run:
 
 - `tests/fuzzy/cluster_extended` runs as `./tests/fuzzy/cluster 1 16 600 quiet
@@ -154,8 +155,8 @@ other defaults and run under `make check` next to the profile `0` run:
   (`vsr_transition_boot_missing`), seed 2422, under `VSR_DURABLE`, fails
   S3. A change that moves the schedules may bring an open problem into the
   range; then pick another one that passes and still has a seed that fails so.
-- `tests/fuzzy/cluster_room` runs as `./tests/fuzzy/cluster 1 16 600 quiet 349`
-  does: the flags of `cluster_extended` and `256`.
+- `tests/fuzzy/cluster_room` runs as `./tests/fuzzy/cluster 1 16 600 quiet 861`
+  does: the flags of `cluster_extended`, `256` and `512`.
 
 Failure budget. At most `f` members of every configuration that may still need
 them can be unavailable at once, where unavailable means crashed or restarted
@@ -191,7 +192,7 @@ header and a failing check ends the process.
 `tests/fuzzy/cluster_fuzz` (a `--enable-fuzzing` build, run by `make fuzz` with
 `-max_len=512`) drives the same engine from libFuzzer input: the first byte is
 the seed label, the second the profile (masked to `127`, so that an artifact
-from before flag `128` replays the same schedule, so `256` is out of reach), the run takes one step per
+from before flag `128` replays the same schedule, so `256` and `512` are out of reach), the run takes one step per
 three further bytes, and every later byte (two bytes for a choice
 among more than 256) selects the next action or parameter; an exhausted input
 keeps choosing zero.

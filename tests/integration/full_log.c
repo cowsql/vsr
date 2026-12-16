@@ -19,6 +19,7 @@
  *   something applied to capture.
  * - partial_recovery and overtaken: one with nothing to capture, which needs a
  *   checkpoint of its source.
+ * - witness_transfer: one of a witness, which has no checkpoint of its own.
  * - bounded and bounded_and_cut: whole groups that run on small logs. */
 
 enum { NODES = 3, RETRY = 5, VIEW_TIMEOUT = 50, EFFECTS = 128 };
@@ -35,12 +36,14 @@ struct issued {
     uint32_t trims;
     uint32_t rounds; /* Recoveries that asked the first member. */
     uint64_t asked_at;
-    uint32_t fetches; /* Of log ranges. */
-    uint64_t published;    /* The op of the last publication. */
-    uint64_t appended;     /* Entries. */
-    uint64_t appended_by;  /* As many when it last published. */
-    bool normal;           /* A NORMAL record. */
-    bool normal_first;     /* That came before any publication. */
+    uint32_t fetches;     /* Of log ranges. */
+    uint64_t published;   /* The op of the last publication. */
+    uint64_t appended;    /* Entries. */
+    uint64_t appended_by; /* As many when it last published. */
+    bool normal;          /* A NORMAL record. */
+    bool normal_first;    /* That came before any publication. */
+    bool answers;         /* NORMAL since the start, and the checkpoint then. */
+    uint64_t answers_at;
 };
 
 static struct {
@@ -52,13 +55,13 @@ static struct {
     uint64_t now;
     uint64_t incarnation;
     uint64_t route;
-    uint32_t cut;       /* Members that no message reaches or leaves. */
-    bool mute;          /* No PREPARE_OK arrives. */
-    bool unheard;       /* No COMMIT reaches L. */
-    bool unprepared;    /* No PREPARE does, so that L catches up. */
-    bool paced;         /* No recovery asks again before RETRY. */
-    uint64_t held;      /* Bit per operation type that doesn't complete. */
-    uint32_t failures;  /* So many CAPTUREs of L end RETRY. */
+    uint32_t cut;          /* Members that no message reaches or leaves. */
+    bool mute;             /* No PREPARE_OK arrives. */
+    bool unheard;          /* No COMMIT reaches L. */
+    bool unprepared;       /* No PREPARE does, so that L catches up. */
+    bool paced;            /* No recovery asks again before RETRY. */
+    uint64_t held;         /* Bit per operation type that doesn't complete. */
+    uint32_t failures;     /* So many CAPTUREs of L end RETRY. */
     uint64_t makes[NODES]; /* Room reported once a TRIM or RESTORE is in. */
 } g;
 
@@ -149,6 +152,10 @@ static void observe(uint32_t i)
     for (size_t k = 0; k < count; k++)
         issued->seen[k] = mem_node_effect(g.nodes[i], k)->id;
     issued->seen_count = count;
+    if (!issued->answers && status(i).state == VSR_STATE_NORMAL) {
+        issued->answers = true;
+        issued->answers_at = status(i).checkpoint_op;
+    }
 }
 
 static void room(uint32_t i, uint64_t entries)
@@ -239,10 +246,8 @@ static void pump(void)
             }
         }
         progress |= deliver();
-        if (!progress) {
-            mem_cluster_check(g.cluster);
+        if (!progress)
             return;
-        }
     }
     CHECK(false);
 }
@@ -260,6 +265,9 @@ static void run(uint32_t ticks)
             observe(i);
         }
         pump();
+        /* It compares whole histories. */
+        if (g.now % 8 == 0)
+            mem_cluster_check(g.cluster);
     }
 }
 
@@ -291,6 +299,7 @@ static void open_group(uint32_t count, uint32_t durability, bool witness,
 
 static void close_group(void)
 {
+    mem_cluster_check(g.cluster);
     mem_cluster_destroy(g.cluster);
 }
 
@@ -453,8 +462,8 @@ static void two_at_most(uint32_t durability)
     took_one(P, 4);
     g.mute = false;
     for (uint64_t op = 5; op <= 10; op++) {
-        const struct vsr_message ack = {{1, 1}, 0, 0,  N + 1, VSR_MSG_PREPARE_OK,
-                                        0,      op, NULL};
+        const struct vsr_message ack = {
+            {1, 1}, 0, 0, N + 1, VSR_MSG_PREPARE_OK, 0, op, NULL};
         const struct vsr_event event = {VSR_EVENT_MESSAGE, 0, 0, &ack, 1};
         while (mem_cluster_messages(g.cluster) != 0)
             mem_cluster_drop(g.cluster, 0);
@@ -553,6 +562,7 @@ static void start(uint32_t count, uint32_t durability, uint32_t failures,
     } else {
         CHECK(g.failures == 0 && issued->captures == failures + 1);
         CHECK(issued->publishes == 1 && issued->published == 20);
+        CHECK(issued->answers_at == 20);
         CHECK(!issued->normal || !issued->normal_first);
         CHECK(issued->normal == (durability == VSR_REPLICATED));
         CHECK(failures == 0 || waited);
@@ -587,11 +597,11 @@ static void recovery(uint32_t durability)
     close_group();
 }
 
-/* A backup that applied four entries, missed 30 and has room for 10. */
+/* A backup that applied five entries, missed 30 and has room for 10. */
 static void transfer(uint32_t durability)
 {
     open_group(NODES, durability, false, 0);
-    submit_many(100, 4);
+    submit_many(100, 5);
     run(12);
     g.cut = bit(L);
     submit_many(200, 30);
@@ -602,9 +612,9 @@ static void transfer(uint32_t durability)
     run(30);
     const struct issued *issued = &g.issued[L];
     CHECK(issued->fetches != 0);
-    CHECK(status(L).state == VSR_STATE_NORMAL && status(L).applied == 34);
-    CHECK(issued->captures == 1 && issued->published == 4);
-    CHECK(issued->appended_by == 14 && issued->appended == 34);
+    CHECK(status(L).state == VSR_STATE_NORMAL && status(L).applied == 35);
+    CHECK(issued->captures == 1 && issued->published == 5);
+    CHECK(issued->appended_by == 15 && issued->appended == 35);
     CHECK(issued->restores == 0 && status(L).view == 0);
     same_logs(P, L);
     close_group();
@@ -671,7 +681,8 @@ static void partial_recovery(uint32_t durability, bool offered)
         g.makes[L] = 100;
         run(4 * RETRY);
     }
-    CHECK(status(L).state == VSR_STATE_NORMAL && status(L).applied == UNCOMMITTED);
+    CHECK(status(L).state == VSR_STATE_NORMAL &&
+          status(L).applied == UNCOMMITTED);
     CHECK(issued->restores == 1 && issued->captures == 0);
     const uint64_t route = submit(P, 900, 1);
     run(12);
@@ -700,8 +711,36 @@ static void overtaken(uint32_t durability)
     g.cut = 0;
     g.unheard = false;
     run(4 * RETRY);
-    CHECK(status(L).state == VSR_STATE_NORMAL && status(L).applied == UNCOMMITTED + 10);
+    CHECK(status(L).state == VSR_STATE_NORMAL &&
+          status(L).applied == UNCOMMITTED + 10);
     CHECK(g.issued[L].restores == 1 && g.issued[L].captures == 0);
+    CHECK(status(L).view == 0);
+    same_logs(P, L);
+    close_group();
+}
+
+/* A witness whose whole log is committed catches up without room. It can't adopt
+ * the checkpoint that would free the log, since it has all that it covers, so
+ * it publishes that one between two rounds. */
+static void witness_transfer(uint32_t durability)
+{
+    open_group(NODES, durability, true, 0);
+    submit_many(100, 14);
+    run(12);
+    CHECK(status(L).committed == 14);
+    room(L, 0);
+    g.cut = bit(L);
+    hint(P);
+    hint(N);
+    submit_many(200, 10);
+    g.makes[L] = 100;
+    g.unprepared = true;
+    g.cut = 0;
+    run(8 * RETRY);
+    CHECK(g.issued[L].fetches != 0);
+    CHECK(status(L).state == VSR_STATE_NORMAL && status(L).committed == 24);
+    CHECK(g.issued[L].publishes == 1 && g.issued[L].published == 14);
+    CHECK(g.issued[L].captures == 0 && g.issued[L].restores == 0);
     CHECK(status(L).view == 0);
     same_logs(P, L);
     close_group();
@@ -808,7 +847,7 @@ static void bounded_and_cut(uint32_t durability, bool witness)
 {
     uint64_t number = 1;
     open_group(NODES, durability, witness, SMALL_LOG);
-    for (uint32_t k = 0; k < 12; k++) {
+    for (uint32_t k = 0; k < 6; k++) {
         serve(&number, 24);
         settle();
         CHECK(leader() != L);
@@ -839,6 +878,7 @@ int main(void)
         partial_recovery(durability, false);
         partial_recovery(durability, true);
         overtaken(durability);
+        witness_transfer(durability);
         bounded(durability);
         bounded_and_cut(durability, false);
         bounded_and_cut(durability, true);

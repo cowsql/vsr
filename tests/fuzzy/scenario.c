@@ -18,6 +18,7 @@ enum {
     ADMIN_CLIENT = 200, /* RECONFIGURE requests. */
     CHECK_CLIENT = 201, /* CHECK_EPOCH requests. */
     ROOM_ODDS = 12,     /* One event in so many reports room. */
+    SMALL_LOG = 64,     /* Records: the reserve and 16 entries. */
     HEAL_CLIENT = 999
 };
 
@@ -83,6 +84,7 @@ struct simulation {
     uint32_t durability;
     uint32_t partition;
     uint32_t limited;     /* Bit per replica that hears of its room. */
+    uint32_t bounded;     /* Bit per replica whose log has a bound. */
     uint32_t faults_left; /* Remaining injected I/O faults. */
     int crashed;          /* Profiles without HARSH: the one crashed node. */
     bool proposing;
@@ -1225,12 +1227,19 @@ static void report_room(struct simulation *s, uint32_t index, uint32_t type,
     CHECK(false);
 }
 
+/* The node of a small log says itself how many entries fit. */
+static bool tells_room(const struct simulation *s, uint32_t index)
+{
+    return (s->bounded & (UINT32_C(1) << index)) != 0;
+}
+
 static void room_step(struct simulation *s)
 {
     uint32_t index = choose(s, s->count);
     uint32_t type = choose(s, 2) == 0 ? VSR_EVENT_ROOM : VSR_EVENT_CLIENT_ROOM;
     uint32_t number = choose(s, 4);
-    if (alive(s, index) && (s->limited & (UINT32_C(1) << index)) != 0)
+    if (alive(s, index) && (s->limited & (UINT32_C(1) << index)) != 0 &&
+        (type != VSR_EVENT_ROOM || !tells_room(s, index)))
         report_room(s, index, type, number);
 }
 
@@ -1446,7 +1455,8 @@ static void heal(struct simulation *s)
     if (flag(s, SCENARIO_ROOM))
         for (uint32_t i = 0; i < s->count; ++i)
             if (alive(s, i)) {
-                report_room(s, i, VSR_EVENT_ROOM, 1u << 20);
+                if (!tells_room(s, i))
+                    report_room(s, i, VSR_EVENT_ROOM, 1u << 20);
                 report_room(s, i, VSR_EVENT_CLIENT_ROOM, 1u << 20);
             }
     /* A stable network, available members, and fair effect completions must
@@ -1610,6 +1620,12 @@ void scenario_run(const struct scenario_options *options,
     }
     if (flag(&s, SCENARIO_ROOM))
         s.limited = choose(&s, UINT32_C(1) << s.count);
+    if (flag(&s, SCENARIO_SMALL_LOG)) {
+        s.bounded = choose(&s, UINT32_C(1) << s.count);
+        for (uint32_t i = 0; i < s.count; ++i)
+            if (tells_room(&s, i))
+                mem_node_bound_log(s.nodes[i], SMALL_LOG);
+    }
     for (uint32_t i = 0; i < CLIENTS; ++i)
         s.requests[i] = 1;
     CHECK(mem_cluster_run(s.cluster, 100000) < 100000);

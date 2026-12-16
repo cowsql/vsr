@@ -419,10 +419,10 @@ tests_fuzzy_cluster_late_membership_CPPFLAGS = $(AM_CPPFLAGS) \
   -DCLUSTER_DEFAULT_SEED=2422 -DCLUSTER_DEFAULT_COUNT=5 \
   -DCLUSTER_DEFAULT_PROFILE=160
 tests_fuzzy_cluster_late_membership_LDADD = $(LIBVSR)
-# 16 seeds of 1+4+8+16+64+256: the wider union, short of room.
+# 16 seeds of 1+4+8+16+64+256+512: the wider union, short of room.
 tests_fuzzy_cluster_room_SOURCES = $(tests_fuzzy_cluster_SOURCES)
 tests_fuzzy_cluster_room_CPPFLAGS = $(AM_CPPFLAGS) \
-  -DCLUSTER_DEFAULT_COUNT=16 -DCLUSTER_DEFAULT_PROFILE=349
+  -DCLUSTER_DEFAULT_COUNT=16 -DCLUSTER_DEFAULT_PROFILE=861
 tests_fuzzy_cluster_room_LDADD = $(LIBVSR)
 EXTRA_PROGRAMS = tests/benchmark/core
 tests_benchmark_core_SOURCES = tests/benchmark/core.c \

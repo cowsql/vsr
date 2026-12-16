@@ -81,8 +81,8 @@ struct mem_client_latest {
 struct mem_record {
     uint64_t first; /* Of its APPEND, when count is not 0. */
     uint64_t count;
-    uint64_t size;    /* In records. */
-    uint64_t base;    /* The client records through it are in a snapshot. */
+    uint64_t size; /* In records. */
+    uint64_t base; /* The client records through it are in a snapshot. */
     uint64_t log_end;
     uint64_t resolved; /* Every op through it has its result stored. */
     uint32_t role;

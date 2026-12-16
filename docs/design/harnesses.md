@@ -205,9 +205,18 @@ effects and its accepted leases. The test selects every action
 explicitly: an event to a node (its input cloned and leased), an effect to
 execute and, separately, to complete, so a write can finish before its
 completion is reported; a message to deliver, drop or duplicate, by index.
-`mem_node_room` and `mem_node_client_room` report room to one node's core;
-the host itself never does, so a node has no limit until a test sets one, nor
-after a restart.
+`mem_node_room` and `mem_node_client_room` report room to one node's core, which
+has no limit until a test sets one, nor after a restart.
+`mem_node_bound_log` instead gives a node a log of so many records, and the host
+then reports the room itself, before every step that may find it changed. An
+APPEND takes a record for each entry, and whatever else its STORE changes one
+more. They are free again below the floor of decisions/freeing-floor, of which
+only the kept versions and the readers are left out. The room is what is free,
+less 16 records kept back for checkpoints and starts, less 2 for each op whose
+result isn't stored, divided by 3. A STORE past the bound fails the test.
+Restarts keep the log, a crash what is on media, and a lost disk empties it. A
+RECLAIM on such a node syncs the store through its revision first, since under
+`VSR_REPLICATED` nothing else would let the log free.
 `mem_node_notify` injects a completion without executing its effect. An
 effect executed with a status other than OK fails without being
 performed; a STORE completes only once readable, and a SYNC or CAPTURE

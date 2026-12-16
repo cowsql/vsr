@@ -603,8 +603,7 @@ static bool maintenance_evict(struct vsr *v)
             chosen == VSR_INDEX_NONE)
             chosen = i;
     }
-    if (chosen == VSR_INDEX_NONE ||
-        !capture_capacity(v, leases, bytes))
+    if (chosen == VSR_INDEX_NONE || !capture_capacity(v, leases, bytes))
         return false;
     struct vsr_log_slot *slot = &protocol->log[chosen];
     vsr_lease_release(v, slot->lease);
