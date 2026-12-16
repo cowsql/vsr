@@ -1,0 +1,122 @@
+# Application and client requests
+
+Covers: nothing; [replication.md](replication.md) covers the module's files and links this doc.
+Contract: `include/vsr.h`; docs/design/model.md "Client and read semantics"; docs/vsr-api.md "Requests, replies, and reads"
+Tests: `tests/integration/clients.c`, `tests/integration/replication.c`, `tests/regression/reply_restore.c`, `tests/regression/view_change_minimum.c`
+
+## Purpose
+
+This doc gives how the core's protocol module, `src/protocol.c`, executes
+committed entries and answers clients:
+
+- application of committed entries and storage of their results;
+- the client request routes, the client cache and replies.
+
+[replication.md](replication.md) holds the module's numbered invariants, its
+arena and poll, preparation and commitment, the edges, the failure handling
+and what each test proves. [log.md](log.md) holds the log cache and
+frontiers, the storage transactions, the hard state and boot.
+
+## How it works
+
+### Application and results
+
+`apply_poll` collects consecutive cached committed entries from
+`applied + 1`, up to `batch_entries` and to as many as the available payload
+bytes can hold results of `result_bytes`, stopping at the first entry the
+extension modules do not allow (`vsr_extension_apply_allowed`). A missing
+first entry is loaded first, up to `stable_commit + 1`. Nothing is applied
+while `application_busy` or `results_pending` is set, and while a
+transition forbids application (`vsr_extension_apply_ready`) nothing is
+loaded or applied either. The APPLY reserves the batch's result bytes only
+and carries the replay flag during boot replay.
+
+The APPLY completion clears `application_busy`, records one client record
+per non-no-op entry, updates the client cache, sets `applied` and
+`applied_view` (the last entry's view) and marks the results pending. The
+next
+`store_poll` transaction carries them as a CLIENTS change, with
+`clients_through` set to the batch's last op. A batch of only no-ops writes
+no CLIENTS change; if nothing else is pending either, `clients_stored`
+advances at once with no transaction. The next APPLY waits until the
+results' transaction is stored, and routes waiting on those entries move on
+once `clients_stored` reaches them.
+
+### Client routes
+
+A REQUEST or CLIENT_QUERY takes a route among `pending_requests`
+(`request_event`). A new attempt of a request already routed shares its route,
+which then replies on the newest route handle; one with different contents
+gets INVALID on a route of its own. Contents are compared only while the
+route still holds its request or its proposal is cached; otherwise the
+attempt shares the route. A request from a client with a different request
+pending (on a route not yet replying) gets BUSY if newer, STALE_REQUEST if
+older. A witness answers NOT_PRIMARY to everything, a backup to requests,
+and a replica not in NORMAL answers BUSY. With no free route the event is
+`VSR_AGAIN`. A route keeps loading and deciding after the replica leaves
+NORMAL.
+
+A route then moves through these states:
+
+| State | Work |
+| --- | --- |
+| CLIENT | load the client's completed record (CLIENT load) |
+| REQUEST | load the client's latest retained entry (REQUEST load); skipped for a request whose completed record already reaches it |
+| DECIDE | merge the loads with the cache and in-flight proposals, then reply, wait or propose |
+| WAIT | proposed or known pending; wait until `clients_stored` reaches its op, then reload |
+| REPLY | emit the reply and free the route |
+
+A CLIENT load keeps the record's result (its lease) only for a query or for
+the route's own request. A RETRY sends the route back to the state that
+issued the load. A REQUEST load returning the route's own request with
+different contents replies INVALID while the route holds its request.
+
+`decide_route` merges the loaded records with the log cache, other waiting
+routes and the client cache into the client's latest known request. A
+stored completed record in the client cache (`completed_op <=
+clients_stored`) newer than the loaded one sends the route back to reload. A
+query then replies CLIENT_UNKNOWN if no request is known, else CLIENT_STATE
+with the latest request, EXECUTED when that one is the completed one. A
+request is answered under the
+contract's reply table ([docs/vsr-api.md](../../vsr-api.md) "Requests,
+replies, and reads"), checked in this order:
+
+1. a completed match replies OK and EXECUTED; a CHECK_EPOCH match first
+   waits for `vsr_epochs_ready`;
+2. a newer known or completed request replies STALE_REQUEST;
+3. a known pending match waits, or replies INVALID if its contents differ;
+4. a known request newer than the completed one replies BUSY;
+5. the epoch, primary, RECONFIGURE target, boundary and CHECK_EPOCH target
+   checks;
+6. a new proposal.
+
+Rule 3 compares contents with the last log-cache entry the merge found,
+even when the client cache has raised the latest known request past that
+entry
+([open/decide-route-compares-older-entry](../open/decide-route-compares-older-entry.md)).
+
+The client cache (`client_cache_entries`) remembers each client's latest
+known and completed request and op, evicting the least recently stamped.
+Looking up a client it lacks, a decision included, takes that slot.
+`vsr_protocol_history_changed` clears it and bumps `history_generation`; a
+route whose generation is old starts again from CLIENT, whether it is
+loading, deciding or holding an executed reply. A load completing for such
+a route is dropped whatever its status. A WAIT route releases its
+request payload once the append carrying it is stored, cached or not
+([decisions/stored-proposal-releases-payload](../decisions/stored-proposal-releases-payload.md)).
+
+## Known limits
+
+- **Conflicting retries are caught only while the original is at hand**: a
+  route still holding its request, the cached entry, or the client's latest
+  entry in the retained log. Completed records keep no body, as the contract
+  allows.
+- **Lookups scan.** Deciding a route scans the whole log cache and route
+  table, and the client cache is searched linearly; each is bounded by its
+  limit.
+- **A retry can be answered INVALID.** A decision may compare a request
+  with an older entry of the same client
+  ([open/decide-route-compares-older-entry](../open/decide-route-compares-older-entry.md)).
+- **A restored client record can fence a route load** between the RESTORE's
+  STORE and its SYNC
+  ([open/client-load-checked-against-safe-commit](../open/client-load-checked-against-safe-commit.md)).

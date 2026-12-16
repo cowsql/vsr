@@ -20,6 +20,12 @@ in normal operation and the work it issues from that state. It owns:
 - the emission helpers every core module uses to issue an effect or send a
   message, nonces, internal no-ops and the readiness test.
 
+Of these, [log.md](log.md) holds the log cache and frontiers, the storage
+transactions, the hard state and boot, and [requests.md](requests.md) holds
+application and the client routes, cache and replies. This doc holds the
+rest, and for the whole module the invariants, the edges, the failure
+handling and the tests that prove it.
+
 `src/protocol.h` is the module's private interface: `struct vsr_protocol`
 and the helpers the other core modules call (all but `vsr_protocol_send`,
 which only this module calls). Its public entry points
@@ -155,119 +161,6 @@ lower 32 bits: tags below `VSR_TAG_EXTENSION` (256) are the module's own,
 and tags at or above it go to the extension modules. A route load carries
 its route index in the tag's upper 32 bits.
 
-### Log cache and frontiers
-
-The log cache holds `log_cache_entries` slots. Each holds an entry, its
-payload lease and the sequence of the transaction that appended or loaded it.
-The frontiers are log positions:
-
-| Frontier | Meaning |
-| --- | --- |
-| `log_begin` | first entry the safe revision retains |
-| `readable_begin` | first entry the stored revision retains |
-| `stable_end` | end of the log appended by safe transactions |
-| `written_end` | end of the log that has an APPEND issued |
-| `log_end` | end of the log in memory, including unstored proposals |
-| `desired_commit` | commitment known locally, to be persisted |
-| `stable_commit` | commitment of the latest safe HARD_STATE |
-| `notified_commit` | last entry announced to the extension modules |
-| `applied` (status) | last entry applied |
-
-`vsr_protocol_log_put` caches an entry with a lease it retains and the
-sequence it is given. Offered an entry equal to the one cached for its op,
-it keeps the cached one, with that one's lease and sequence. Each
-RECONFIGURE of the current epoch it caches, whether proposed, admitted,
-loaded or installed, sets `proposed_boundary` to its op.
-`vsr_protocol_log_clear` resets `proposed_boundary` when it drops the
-boundary's op.
-
-A cached entry leaves its slot in five ways: another entry takes the slot
-once this one is stored (invariant 2), `vsr_protocol_log_clear` drops a
-suffix for the transition module, the checkpoint module drops the prefix
-below a restored checkpoint, eviction releases it, or `vsr_protocol_stop`
-releases every slot. Eviction takes
-the first stored entry it finds, one per call: the poll evicts when free
-leases are within two of the reserve or available payload bytes fall below
-the progress reserve, and `vsr_protocol_relieve_pressure` evicts when
-`src/core.c` asks for room for a blocked input while the poll is idle. An
-evicted entry returns through a log load
-([decisions/log-cache-evicts-only-stored-entries](../decisions/log-cache-evicts-only-stored-entries.md)).
-
-`vsr_protocol_load_log(first, end)` issues one LOG load of at most
-`batch_entries` entries and at most `message_bytes` (or the available payload
-bytes, if fewer). It refuses while another log load is outstanding, when
-fewer than `command_bytes` are available, and when the range is empty,
-starts below `readable_begin` or starts at or beyond `written_end`; it does
-not shorten `end` to `written_end`, so each caller bounds it (by
-`stable_end` or `stable_commit + 1`). It shortens the range at the first
-entry whose slot holds a different, unstored entry, and refuses if that is
-the first. Loaded entries enter the cache in order, marked with the load's
-sequence, so they are evictable at once. The first entry the cache refuses
-ends the result: the rest is dropped, and the range stays loadable. A
-refused entry is one whose slot an unstored entry has taken in the
-meantime, or one whose lease cannot be retained.
-
-### Storage transactions
-
-The module submits every STORE in the core, through two paths:
-
-- `store_poll` writes the normal case's own changes, at most one of each, in
-  one transaction: IDENTITY while `identity_pending` is set (a store being
-  created), APPEND of up to `batch_entries` cached entries from
-  `written_end`, CLIENTS for the last application batch, and HARD_STATE
-  while `hard_dirty` or `identity_pending` is set. It issues once any of
-  these is pending.
-  An APPEND alone, shorter than a batch, waits until `append_at`, which a
-  proposal arms with `batch_delay_ns` (when nonzero) when it starts a new
-  batch, and which clears once every cached proposal has its APPEND. The
-  APPEND stops at the first entry whose lease cannot be held; if that is
-  the first, nothing is issued. It makes no progress either while the next
-  sequence's scoreboard slot is held or no operation is free.
-- `vsr_protocol_store` submits a transaction another module builds: the
-  checkpoint module's PUBLISH_CHECKPOINT, RESTORE_CHECKPOINT, TRIM and
-  HARD_STATE; the transition module's TRUNCATE, APPEND and HARD_STATE; the
-  epochs module's HARD_STATE. The caller states the log end, commitment and
-  client-record frontier the transaction leaves. A TRIM or RESTORE change
-  also records the retained log begin and whether it replaces the client
-  base. It leaves `hard_dirty` and `hard_sequence` alone: a caller whose
-  transaction carries HARD_STATE sets them itself.
-
-Both record a scoreboard entry: sequence, `append_end`, committed position,
-`clients_through`, retained begin and the restore flag. A STORE completion
-marks it complete; `advance_transactions` then moves `stored_sequence` over
-the completed prefix, raising `readable_begin` and the stored client
-frontier (`clients_stored`, with `clients_sequence`) from each transaction,
-and moves the safe
-sequence. Each safe transaction sets `stable_end` to its `append_end`, raises
-`stable_commit` to its commitment and frees its scoreboard slot. Every
-transaction therefore states the log end it leaves, including one that
-appends nothing. A `store_poll` transaction without HARD_STATE records
-commitment 0, which raises nothing.
-
-Under `VSR_DURABLE`, `sync_poll` keeps one SYNC outstanding through the
-highest issued sequence. Under `VSR_REPLICATED` no SYNC is issued and the
-stored prefix is the safe one.
-
-`reclaim_poll` issues RECLAIM up to the lowest of: the safe sequence, the
-lowest sequence the extension modules still read
-(`vsr_extension_min_sequence`), and the sequence named by any outstanding
-LOAD (other than RECOVERY) or SNAPSHOT_CAPTURE. It issues only when that
-floor rises, one at a time.
-
-### Hard state
-
-`vsr_protocol_hard` builds the record from the status: view,
-`last_normal_view`, `desired_commit`, the configuration, the role, and a
-state mapped from the replica's state (VIEW_CHANGE; RECOVERING for
-RECOVERING and WARMING; TRANSITIONING; RETIRED; NORMAL otherwise). Any module
-that changes one of these sets `hard_dirty`; `store_poll` writes the record,
-clamping its commitment to the log the same transaction leaves appended, and
-records the transaction as `hard_sequence`. `hard_dirty` stays set while the
-written commitment is below `desired_commit`. Readiness (invariant 9)
-requires the record clean and `hard_sequence` safe, so each change of view,
-role, epoch or commitment pauses normal sends and proposals until its
-HARD_STATE is safe.
-
 ### Preparation
 
 A proposal takes the slot at `log_end` (invariant 10), with the current
@@ -348,92 +241,6 @@ NORMAL primary first runs the network until every other member has been sent
 announcement, which changes the membership at once, comes after the final
 commit of the old group has been issued.
 
-### Application and results
-
-`apply_poll` collects consecutive cached committed entries from
-`applied + 1`, up to `batch_entries` and to as many as the available payload
-bytes can hold results of `result_bytes`, stopping at the first entry the
-extension modules do not allow (`vsr_extension_apply_allowed`). A missing
-first entry is loaded first, up to `stable_commit + 1`. Nothing is applied
-while `application_busy` or `results_pending` is set, and while a
-transition forbids application (`vsr_extension_apply_ready`) nothing is
-loaded or applied either. The APPLY reserves the batch's result bytes only
-and carries the replay flag during boot replay.
-
-The APPLY completion clears `application_busy`, records one client record
-per non-no-op entry, updates the client cache, sets `applied` and
-`applied_view` (the last entry's view) and marks the results pending. The
-next
-`store_poll` transaction carries them as a CLIENTS change, with
-`clients_through` set to the batch's last op. A batch of only no-ops writes
-no CLIENTS change; if nothing else is pending either, `clients_stored`
-advances at once with no transaction. The next APPLY waits until the
-results' transaction is stored, and routes waiting on those entries move on
-once `clients_stored` reaches them.
-
-### Client routes
-
-A REQUEST or CLIENT_QUERY takes a route among `pending_requests`
-(`request_event`). A new attempt of a request already routed shares its route,
-which then replies on the newest route handle; one with different contents
-gets INVALID on a route of its own. Contents are compared only while the
-route still holds its request or its proposal is cached; otherwise the
-attempt shares the route. A request from a client with a different request
-pending (on a route not yet replying) gets BUSY if newer, STALE_REQUEST if
-older. A witness answers NOT_PRIMARY to everything, a backup to requests,
-and a replica not in NORMAL answers BUSY. With no free route the event is
-`VSR_AGAIN`. A route keeps loading and deciding after the replica leaves
-NORMAL.
-
-A route then moves through these states:
-
-| State | Work |
-| --- | --- |
-| CLIENT | load the client's completed record (CLIENT load) |
-| REQUEST | load the client's latest retained entry (REQUEST load); skipped for a request whose completed record already reaches it |
-| DECIDE | merge the loads with the cache and in-flight proposals, then reply, wait or propose |
-| WAIT | proposed or known pending; wait until `clients_stored` reaches its op, then reload |
-| REPLY | emit the reply and free the route |
-
-A CLIENT load keeps the record's result (its lease) only for a query or for
-the route's own request. A RETRY sends the route back to the state that
-issued the load. A REQUEST load returning the route's own request with
-different contents replies INVALID while the route holds its request.
-
-`decide_route` merges the loaded records with the log cache, other waiting
-routes and the client cache into the client's latest known request. A
-stored completed record in the client cache (`completed_op <=
-clients_stored`) newer than the loaded one sends the route back to reload. A
-query then replies CLIENT_UNKNOWN if no request is known, else CLIENT_STATE
-with the latest request, EXECUTED when that one is the completed one. A
-request is answered under the
-contract's reply table ([docs/vsr-api.md](../../vsr-api.md) "Requests,
-replies, and reads"), checked in this order:
-
-1. a completed match replies OK and EXECUTED; a CHECK_EPOCH match first
-   waits for `vsr_epochs_ready`;
-2. a newer known or completed request replies STALE_REQUEST;
-3. a known pending match waits, or replies INVALID if its contents differ;
-4. a known request newer than the completed one replies BUSY;
-5. the epoch, primary, RECONFIGURE target, boundary and CHECK_EPOCH target
-   checks;
-6. a new proposal.
-
-Rule 3 compares contents with the last log-cache entry the merge found,
-even when the client cache has raised the latest known request past that
-entry
-([open/decide-route-compares-older-entry](../open/decide-route-compares-older-entry.md)).
-
-The client cache (`client_cache_entries`) remembers each client's latest
-known and completed request and op, evicting the least recently stamped.
-Looking up a client it lacks, a decision included, takes that slot.
-`vsr_protocol_history_changed` clears it and bumps `history_generation`; a
-route whose generation is old starts again from CLIENT, whether it is
-loading, deciding or holding an executed reply. A load completing for such
-a route is dropped whatever its status. A WAIT route releases its
-request payload once the append carrying it is stored, cached or not
-([decisions/stored-proposal-releases-payload](../decisions/stored-proposal-releases-payload.md)).
-
 ### Timers
 
 A TIME event arms `heartbeat_at`, `election_at` and each peer's `retry_at` if
@@ -444,36 +251,6 @@ all of them. `vsr_protocol_deadline` reports the earliest of `heartbeat_at`,
 backup's `election_at` is not reported: the transition module checks it in
 its poll, and the heartbeat deadline, always shorter than `view_timeout_ns`,
 brings the TIME after which that poll observes it.
-
-### Boot
-
-The module's boot machine runs before any normal work:
-
-| Step | Effect |
-| --- | --- |
-| LOAD | issue LOAD RECOVERY of `manifest_bytes` |
-| LOADING | on RETRY, back to LOAD; on NOT_FOUND, CREATE under `VSR_START_NEW`, RECOVER otherwise (`vsr_extension_boot_missing`); on success, restore the frontiers and RECOVER |
-| CREATE | the first STORE carries IDENTITY and HARD_STATE; then PERSIST |
-| PERSIST | once that HARD_STATE is safe: INSTALL, or NORMAL for a witness |
-| INSTALL | issue SNAPSHOT_INSTALL, setting `application_busy`; INSTALLING until it completes |
-| RECOVER | the transition module drives the replica |
-
-A loaded store must match the options' cluster, replica and durability and
-be opened with `VSR_START_RECOVER`, or the replica fences with
-`VSR_FAILURE_IDENTITY`. Its hard state restores view, role, configuration
-(which resets the peers), commitment and `last_normal_view`; its sequence
-restores every sequence frontier, including `hard_sequence`; and its log
-bounds restore `log_begin` and `readable_begin`, and `log_end`,
-`written_end` and `stable_end`. The machine then stays in RECOVER, and
-`vsr_extension_boot_loaded` hands the replica to the transition module, which
-restores, replays and enters a state. While the transition module sets
-`replay`, application runs although boot is not READY, and each APPLY carries
-the replay flag. `boot_complete` also has a branch that installs the
-application and replays itself, taken when `vsr_extension_boot_loaded`
-returns false; it never does
-([open/protocol-unreachable-state](../open/protocol-unreachable-state.md)).
-An INSTALL completion clears `application_busy` and enters NORMAL; its case
-for that branch's replay is unreachable too.
 
 ### Emission and sends
 
@@ -661,19 +438,6 @@ stored but not yet safe can fence the replica
   `vsr_protocol_configuration` clear every peer's `sending` flag while sends
   may be outstanding
   ([open/peer-send-flag-reset](../open/peer-send-flag-reset.md)).
-- **Conflicting retries are caught only while the original is at hand**: a
-  route still holding its request, the cached entry, or the client's latest
-  entry in the retained log. Completed records keep no body, as the contract
-  allows.
-- **Lookups scan.** Deciding a route scans the whole log cache and route
-  table, and the client cache is searched linearly; each is bounded by its
-  limit.
-- **A retry can be answered INVALID.** A decision may compare a request
-  with an older entry of the same client
-  ([open/decide-route-compares-older-entry](../open/decide-route-compares-older-entry.md)).
-- **A restored client record can fence a route load** between the RESTORE's
-  STORE and its SYNC
-  ([open/client-load-checked-against-safe-commit](../open/client-load-checked-against-safe-commit.md)).
 - **Some branches and fields are dead**: an own-install boot branch, a
   CHECKPOINT event case and fields that are never read
   ([open/protocol-unreachable-state](../open/protocol-unreachable-state.md)).

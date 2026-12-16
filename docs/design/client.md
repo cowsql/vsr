@@ -423,7 +423,7 @@ greater of both. The read cursor is the client's own.
 
 ## Edges
 
-- **The core's client table ([core/replication.md](core/replication.md)
+- **The core's client table ([core/requests.md](core/requests.md)
   "Client routes").** The core deduplicates by incarnation and number,
   answers `BUSY` to a newer number while an older one is outstanding,
   `STALE_REQUEST` to an older number, `INVALID` to a retry whose type or
