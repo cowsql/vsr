@@ -78,6 +78,8 @@ struct vsr_checkpoint_state {
     bool advertise;
     bool retry_pending;
     bool drop_failed; /* The pending retry holds back DROPs too. */
+    /* The room has been 0 since a checkpoint was published while it was. */
+    bool relieved;
     bool stopped;
 };
 
@@ -247,11 +249,12 @@ static void retry_later(struct vsr *v)
 }
 
 /* A capture or an adoption whose effect failed without harm. The module takes
- * another capture itself; the transition engine starts another adoption. */
+ * another capture itself; the transition engine starts another adoption, and
+ * must not take a failed capture for one. */
 static void finish_failed(struct vsr *v, int status)
 {
     const bool capture = !state(v)->adopting;
-    finish(v, status);
+    finish(v, capture ? VSR_IO_OK : status);
     if (capture) {
         vsr_protocol(v)->checkpoint_requested = true;
         retry_later(v);
@@ -524,6 +527,42 @@ static bool maintenance_capacity(const struct vsr *v, bool new_completion,
     return bytes >= v->options.limits.message_bytes;
 }
 
+bool vsr_checkpoint_relief(const struct vsr *v)
+{
+    return vsr_protocol_short(v) && v->status.role == VSR_MEMBER_FULL &&
+           v->status.state != VSR_STATE_RETIRED &&
+           v->status.applied > v->status.checkpoint_op &&
+           v->status.applied >= vsr_protocol_const(v)->epoch.boundary;
+}
+
+/* Whether a checkpoint is due that would empty a log without room. A start or a
+ * transfer says when; it waits for each one. In normal work the first one comes
+ * at once, and if it made no room, only one more, when the log holds nothing
+ * that isn't applied: each costs records of its own, out of what the host kept
+ * back for them. */
+static bool relief_due(const struct vsr *v)
+{
+    if (!vsr_checkpoint_relief(v) || !vsr_transition_capture_allowed(v))
+        return false;
+    return v->status.state != VSR_STATE_NORMAL || !const_state(v)->relieved ||
+           v->status.applied + 1 == vsr_protocol_const(v)->log_end;
+}
+
+/* What a capture needs. One that empties a log without room can't wait for the
+ * baseline: the requests that wait for that room hold the memory. It may go as
+ * far as the reserve that every input leaves free. The image it adds is the only
+ * one to stay, since nothing comes in that would need the rest, and the old one
+ * goes once it is published. */
+static bool capture_capacity(const struct vsr *v, uint32_t extra_leases,
+                             uint64_t extra_bytes)
+{
+    const uint32_t leases =
+        v->lease_free_count - v->reserved_leases + extra_leases;
+    return maintenance_capacity(v, true, extra_leases, extra_bytes) ||
+           (relief_due(v) && leases >= 2 &&
+            vsr_protocol_available_bytes(v) + extra_bytes >= v->progress_bytes);
+}
+
 /* A retained input graph frees its lease and bytes only when nothing else
  * still references it. */
 static bool lease_credit(const struct vsr *v, uint32_t lease, uint32_t *leases,
@@ -565,7 +604,7 @@ static bool maintenance_evict(struct vsr *v)
             chosen = i;
     }
     if (chosen == VSR_INDEX_NONE ||
-        !maintenance_capacity(v, true, leases, bytes))
+        !capture_capacity(v, leases, bytes))
         return false;
     struct vsr_log_slot *slot = &protocol->log[chosen];
     vsr_lease_release(v, slot->lease);
@@ -630,13 +669,26 @@ static bool emit_snapshot(struct vsr *v, uint32_t type, uint64_t tag,
                              completion_bytes);
 }
 
+/* Hints and the interval count in normal work alone. */
+static bool capture_due(const struct vsr *v)
+{
+    const struct vsr_protocol *protocol = vsr_protocol_const(v);
+    const uint64_t interval = v->options.checkpoint_interval;
+    if (v->status.role == VSR_MEMBER_FULL &&
+        v->status.state == VSR_STATE_NORMAL &&
+        v->status.applied >= protocol->epoch.boundary &&
+        (protocol->checkpoint_requested ||
+         (interval != 0 && v->status.applied >= v->status.checkpoint_op &&
+          v->status.applied - v->status.checkpoint_op >= interval)))
+        return true;
+    return relief_due(v);
+}
+
 static bool capture_poll(struct vsr *v)
 {
     struct vsr_checkpoint_state *checkpoint = state(v);
     struct vsr_protocol *protocol = vsr_protocol(v);
-    if (v->status.state != VSR_STATE_NORMAL ||
-        v->status.role != VSR_MEMBER_FULL ||
-        v->status.applied < protocol->epoch.boundary) {
+    if (!capture_due(v)) {
         release_slot(v, checkpoint->candidate);
         finish(v, VSR_IO_OK);
         return true;
@@ -651,11 +703,12 @@ static bool capture_poll(struct vsr *v)
     if (protocol->application_busy || protocol->results_pending ||
         protocol->clients_stored < v->status.applied)
         return false;
-    if (!maintenance_capacity(v, true, 0, 0)) {
+    if (!capture_capacity(v, 0, 0)) {
         if (maintenance_evict(v))
             return true;
         /* A pending capture counts as busy for transitions and replay. Defer
-         * the hint itself instead of holding them until capacity returns. */
+         * the hint itself instead of holding them until capacity returns. A
+         * log without room asks again at each poll. */
         release_slot(v, checkpoint->candidate);
         finish(v, VSR_IO_OK);
         return true;
@@ -804,6 +857,7 @@ static bool publication_poll(struct vsr *v)
             finish(v, VSR_IO_OK);
         }
     } else {
+        checkpoint->relieved = vsr_protocol_short(v);
         finish(v, VSR_IO_OK);
     }
     vsr_changed(v);
@@ -961,6 +1015,8 @@ bool vsr_checkpoint_poll(struct vsr *v)
     if (checkpoint == NULL || checkpoint->stopped)
         return false;
     reset_coverage(v);
+    if (!vsr_protocol_short(v))
+        checkpoint->relieved = false;
     if (checkpoint->retry_pending) {
         if (!v->time_set)
             return false;
@@ -1004,9 +1060,12 @@ bool vsr_checkpoint_poll(struct vsr *v)
         return true;
     /* Publishing a remote anchor compacts the log. A transfer already
      * positioned its fetch cursor against the prefix retained at selection;
-     * moving log_begin under it turns its next comparison into a fatal LOAD. */
+     * moving log_begin under it turns its next comparison into a fatal LOAD.
+     * Without room, a round may not end before the log is compacted. */
     if (checkpoint->remote_present && v->status.role == VSR_MEMBER_WITNESS &&
-        !checkpoint->guarded && !vsr_transition_busy(v) &&
+        !checkpoint->guarded &&
+        !(vsr_protocol_short(v) ? vsr_transition_installing(v)
+                                : vsr_transition_busy(v)) &&
         checkpoint->remote.op <= protocol->stable_commit &&
         checkpoint->remote.op > v->status.checkpoint_op &&
         covered(v, checkpoint->remote.op) >= protocol->current.faults + 1u) {
@@ -1022,22 +1081,15 @@ bool vsr_checkpoint_poll(struct vsr *v)
             return true;
         }
     }
-    if (v->status.state == VSR_STATE_NORMAL &&
-        v->status.role == VSR_MEMBER_FULL && !protocol->application_busy &&
-        !protocol->results_pending &&
-        protocol->clients_stored >= v->status.applied &&
-        (protocol->checkpoint_requested ||
-         (v->options.checkpoint_interval != 0 &&
-          v->status.applied >= v->status.checkpoint_op &&
-          v->status.applied - v->status.checkpoint_op >=
-              v->options.checkpoint_interval))) {
+    if (!protocol->application_busy && !protocol->results_pending &&
+        protocol->clients_stored >= v->status.applied && capture_due(v)) {
         if (checkpoint->published != VSR_INDEX_NONE &&
             v->status.applied <= v->status.checkpoint_op) {
             protocol->checkpoint_requested = false;
         } else {
             /* A deferred capture holds nothing else back: advertising reserves
              * no payload, and witnesses need it to trim. */
-            const bool capacity = maintenance_capacity(v, true, 0, 0);
+            const bool capacity = capture_capacity(v, 0, 0);
             if (!capacity && maintenance_evict(v))
                 return true;
             const uint32_t index =

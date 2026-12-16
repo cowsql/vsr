@@ -75,7 +75,7 @@ INTEGRATION_TESTS += tests/integration/lifecycle tests/integration/transitions \
   tests/integration/api_contract
 INTEGRATION_TESTS += tests/integration/failures tests/integration/view_change_edges \
   tests/integration/offers tests/integration/capture tests/integration/clients \
-  tests/integration/room
+  tests/integration/room tests/integration/full_log
 INTEGRATION_TESTS += tests/integration/uring_smoke \
   tests/integration/uring_refusals tests/integration/executor_conformance
 INTEGRATION_TESTS += tests/integration/engine tests/integration/streams \
@@ -259,6 +259,10 @@ tests_integration_room_SOURCES = tests/integration/room.c \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
 tests_integration_room_LDADD = $(LIBVSR)
+tests_integration_full_log_SOURCES = tests/integration/full_log.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_integration_full_log_LDADD = $(LIBVSR)
 tests_regression_trim_resend_SOURCES = tests/regression/trim_resend.c \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
