@@ -131,7 +131,9 @@ and RELEASE of its own leases. SNAPSHOT_CAPTURE, SNAPSHOT_FETCH,
 SNAPSHOT_SYNC and SNAPSHOT_DROP are joint: the engine does its half and
 forwards the op for the caller's (decisions/joint-snapshot-ops). It forwards
 APPLY, READ_READY, REPLY, SNAPSHOT_INSTALL and RELEASE of caller leases
-verbatim (decisions/no-application-callbacks). It adds its own rails:
+verbatim (decisions/no-application-callbacks), but for the first INSTALL of a
+recovery, which it issues itself
+(decisions/image-installed-before-the-row). It adds its own rails:
 HANDSHAKE, the STREAM_* ops, STATUS and LINK_WANTED.
 
 ### The executor seam

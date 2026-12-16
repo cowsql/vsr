@@ -37,7 +37,8 @@
  * following attach and detach (decisions/lease-slabs), every public function's refusals, submit
  * statuses and queue order, the admission a REQUEST the core refuses gives
  * back, passes on or leaves alone, STATUS emission, of an open that waits
- * and a STOP meanwhile too, and poll flags, a three-replica group committing,
+ * and a STOP meanwhile too, and poll flags, the INSTALL of a recovered
+ * checkpoint before its row, a three-replica group committing,
  * capture and fetch, streams and their timers, prepare's order, capacity
  * and deadline, stale and duplicate
  * completions, EXTERNAL handshakes, vsr_io_run, redials, a view change
@@ -141,11 +142,18 @@ struct app {
     uint64_t releases;
     uint64_t captures;
     uint64_t snapshot_ops;
+    uint64_t installs;
+    uint32_t after_install; /* Type of the first op after one, +1; 0 none. */
     uint64_t read_ready;
     /* Behaviour. */
     bool hold_apply;     /* Keep APPLY completions back. */
     uint64_t held_apply; /* Its op id, 0 none. */
     const struct vsr_apply *held_data;
+    bool hold_install;       /* Keep INSTALL completions back. */
+    uint64_t held_install;   /* Its op id, 0 none. */
+    struct vsr_op installed; /* The last INSTALL, its task... */
+    struct vsr_snapshot_task task;
+    struct vsr_id task_id; /* ...and the id of the task's checkpoint. */
 };
 
 /* -------------------------------------------------------------------------
@@ -163,8 +171,10 @@ struct wrap {
     bool logging;
     struct vsr_io_cqe log[LOG_CQES];
     uint32_t log_count;
-    bool ordered;    /* One replica: its store's records come first. */
-    uint32_t joined; /* Batches seen with snapshot records after them. */
+    bool ordered;           /* One replica: its store's records come first. */
+    uint32_t joined;        /* Batches seen with snapshot records after them. */
+    uint32_t clients_opens; /* OPENATs of a clients file. */
+    uint32_t changes;       /* Records that write, name or flush a file. */
 };
 
 struct node {
@@ -284,6 +294,29 @@ static void check_order(struct wrap *w, const struct vsr_io_sqe *sqes,
     w->joined += store && clients ? 1 : 0;
 }
 
+/* Counts what an open does to its files. */
+static void count_files(struct wrap *w, const struct vsr_io_sqe *sqes,
+                        uint32_t count)
+{
+    for (uint32_t i = 0; i < count; ++i) {
+        switch (sqes[i].opcode) {
+        case VSR_IO_SQE_OPENAT:
+            w->clients_opens +=
+                strstr(sqes[i].addr, "/clients-") != NULL ? 1u : 0u;
+            break;
+        case VSR_IO_SQE_WRITE:
+        case VSR_IO_SQE_FSYNC:
+        case VSR_IO_SQE_FALLOCATE:
+        case VSR_IO_SQE_RENAMEAT:
+        case VSR_IO_SQE_UNLINKAT:
+            w->changes++;
+            break;
+        default:
+            break;
+        }
+    }
+}
+
 static int wrap_submit(void *ctx, const struct vsr_io_sqe *sqes, uint32_t count,
                        uint32_t want, uint64_t min_wait_ns,
                        uint64_t deadline_ns)
@@ -291,6 +324,7 @@ static int wrap_submit(void *ctx, const struct vsr_io_sqe *sqes, uint32_t count,
     struct wrap *w = ctx;
 
     w->submits++;
+    count_files(w, sqes, count);
     if (w->ordered) {
         check_order(w, sqes, count);
     }
@@ -719,6 +753,9 @@ static void app_core_op(struct app *app, const struct vsr_op *op)
     const struct vsr_reply *reply;
     struct lease_slot *slot;
 
+    if (app->installs > 0 && app->after_install == 0) {
+        app->after_install = op->type + 1;
+    }
     switch (op->type) {
     case VSR_OP_APPLY:
         if (app->hold_apply) {
@@ -755,9 +792,23 @@ static void app_core_op(struct app *app, const struct vsr_op *op)
         core_event(app, VSR_EVENT_COMPLETE, VSR_IO_OK, op->id,
                    &slot->checkpoint, slot->id);
         return;
+    case VSR_OP_SNAPSHOT_INSTALL:
+        app->installs++;
+        app->installed = *op;
+        app->task = *(const struct vsr_snapshot_task *)op->data;
+        memset(&app->task_id, 0, sizeof(app->task_id));
+        if (app->task.checkpoint != NULL) {
+            app->task_id = app->task.checkpoint->id;
+        }
+        if (app->hold_install) {
+            CHECK(app->held_install == 0);
+            app->held_install = op->id;
+            return;
+        }
+        complete_op(app, op->id, VSR_IO_OK);
+        return;
     case VSR_OP_SNAPSHOT_FETCH:
     case VSR_OP_SNAPSHOT_SYNC:
-    case VSR_OP_SNAPSHOT_INSTALL:
     case VSR_OP_SNAPSHOT_DROP:
         app->snapshot_ops++;
         complete_op(app, op->id, VSR_IO_OK);
@@ -1087,6 +1138,7 @@ static void app_options(struct app *app, struct vsr_id cluster,
     core->retry_ns = 5 * MS;
     core->transfer_timeout_ns = 100 * MS;
     core->start_mode = mode;
+    core->join_role = mode == VSR_START_JOIN ? VSR_MEMBER_FULL : 0;
     core->durability = world.durability;
     core->batch_delay_ns = world.batch_delay_ns;
     app->options.store = store_options();
@@ -1149,6 +1201,10 @@ static struct app *app_try_attach(struct node *n, uint32_t r,
     app->captures = app->snapshot_ops = app->read_ready = 0;
     app->hold_apply = false;
     app->held_apply = 0;
+    app->installs = 0;
+    app->after_install = 0;
+    app->hold_install = false;
+    app->held_install = 0;
     app_options(app, cluster, replica_id, members, mode);
     if (mode != VSR_START_RECOVER) {
         make_directory(n, app->path);
@@ -2854,6 +2910,493 @@ static void test_stop_waiting(void)
 }
 
 /* -------------------------------------------------------------------------
+ * Tests: the application's image of a recovered checkpoint
+ * (docs/design/io/store-open.md, "The application's image")
+ * ---------------------------------------------------------------------- */
+
+/* A group of one that commits, checkpoints, and commits `after` more; its
+ * checkpoint's op. */
+static uint64_t image_log(struct node *n, uint32_t after)
+{
+    struct app *app = app_attach(n, 0, cluster_of(1), 1, 1, VSR_START_NEW);
+    struct replies_at_least want = {app, 4};
+    struct vsr_status core;
+    uint32_t tries = 0;
+
+    CHECK(run_until(app_normal, app, 20000));
+    for (uint64_t i = 1; i <= 4; ++i) {
+        submit_request(app, i, 1);
+    }
+    CHECK(run_until(replies_reached, &want, 20000));
+    do {
+        core_event(app, VSR_EVENT_CHECKPOINT, 0, 0, NULL, 0);
+        run_for(50 * MS);
+        vsr_io_replica_status(app->replica, &core, NULL);
+    } while (core.checkpoint_op == 0 && ++tries < 20);
+    CHECK(core.checkpoint_op != 0);
+    for (uint64_t i = 1; i <= after; ++i) {
+        submit_request(app, i, 2);
+        want.replies++;
+    }
+    CHECK(run_until(replies_reached, &want, 20000));
+    stop_app(app);
+    detach_app(app);
+    return core.checkpoint_op;
+}
+
+static bool install_held(void *ctx)
+{
+    return ((const struct app *)ctx)->held_install != 0;
+}
+
+/* The engine answered the core's INSTALL, or the caller did. */
+static bool core_failed(void *ctx)
+{
+    return ((const struct app *)ctx)->status.failure.code != VSR_FAILURE_NONE;
+}
+
+/* A RECOVER of that log, from outside the loop. */
+static struct app *image_start(struct node *n)
+{
+    struct app *app = app_attach(n, 0, cluster_of(1), 1, 1, VSR_START_RECOVER);
+
+    vsr_io_wake(n->io);
+    return app;
+}
+
+/* The same, with the early INSTALL out. */
+static struct app *image_out(struct node *n)
+{
+    struct app *app = image_start(n);
+
+    app->hold_install = true;
+    CHECK(run_until(install_held, app, 20000));
+    app->hold_install = false;
+    return app;
+}
+
+static void image_end(struct app *app, int32_t status)
+{
+    complete_op(app, app->held_install, status);
+    app->held_install = 0;
+}
+
+/* The INSTALL comes before the row, is the one the core issues first, and is
+ * the only one the application sees. */
+static void test_image_order(void)
+{
+    /* Nothing after the checkpoint; entries to apply; and the engine made to
+     * forget the answer, which lets the core's own INSTALL through. */
+    for (uint32_t variant = 0; variant < 3; ++variant) {
+        struct node *n;
+        struct app *app;
+        struct vsr_io_replica *rep;
+        struct vsr_snapshot_task early;
+        struct vsr_id early_id;
+        struct vsr_io_store_status store;
+        struct vsr_status core;
+        uint64_t checkpoint_op;
+
+        world_open(1, 51 + variant);
+        n = node_open(0);
+        checkpoint_op = image_log(n, variant == 1 ? 2 : 0);
+        n->wrap.clients_opens = 0;
+        n->wrap.changes = 0;
+        app = image_out(n);
+        rep = app->replica;
+        early = app->task;
+        early_id = app->task_id;
+        CHECK(app->installed.arg == 0);
+        CHECK(app->held_install == rep->store.recovery.load_op);
+        CHECK(early.checkpoint != NULL && early.op == checkpoint_op &&
+              early.checkpoint->op == checkpoint_op);
+        CHECK(early.sequence == rep->store.recovery.sequence &&
+              early.sequence != 0);
+        CHECK(early.peer == 0 && early.basis == NULL);
+        /* Nothing goes on meanwhile. */
+        run_for(200 * MS);
+        CHECK(n->wrap.clients_opens == 0 && n->wrap.changes == 0);
+        CHECK(app->installs == 1 && app->after_install == 0);
+        CHECK(rep->store.state == VSR_IO_STORE_RECOVERING);
+        vsr_io_replica_status(rep, &core, NULL);
+        CHECK(core.stored_sequence == 0 && core.outstanding_ops == 1);
+        image_end(app, VSR_IO_OK);
+        if (variant == 2) {
+            submit_pending(n);
+            rep->store.image_state = 0;
+        }
+        CHECK(run_until(app_normal, app, 20000));
+        CHECK(n->wrap.clients_opens == 1 && n->wrap.changes > 0);
+        vsr_io_replica_status(rep, &core, &store);
+        CHECK(core.checkpoint_op == checkpoint_op);
+        CHECK(store.damaged == VSR_IO_STORE_NOT_DAMAGED);
+        if (variant == 2) {
+            CHECK(app->installs == 2);
+            CHECK(app->task.op == early.op &&
+                  app->task.sequence == early.sequence &&
+                  app->task.peer == early.peer &&
+                  app->task.basis == early.basis);
+            CHECK(app->task_id.hi == early_id.hi &&
+                  app->task_id.lo == early_id.lo);
+        } else {
+            run_for(50 * MS);
+            CHECK(app->installs == 1);
+            CHECK(app->after_install ==
+                  (variant == 1 ? VSR_OP_APPLY + 1u : 0u));
+            CHECK(app->applied_entries == (variant == 1 ? 2u : 0u));
+        }
+        stop_app(app);
+        check_idle_replica(app);
+        detach_app(app);
+        close_node(n);
+        world_close();
+    }
+}
+
+/* An image that is missing or damaged sets the log aside, and the core starts
+ * from nothing. A group of one has nobody to recover from, so its core issues
+ * no INSTALL; a crafted one, of no checkpoint or of the one whose image was
+ * bad, reaches the caller (tests/integration/snapshots.c has the core's). */
+static void test_image_damaged(void)
+{
+    static const int32_t statuses[] = {VSR_IO_CORRUPT, VSR_IO_NOT_FOUND};
+
+    for (uint32_t variant = 0; variant < 2; ++variant) {
+        static struct vsr_checkpoint again;
+        static struct vsr_snapshot_task tasks[2];
+        struct node *n;
+        struct app *app;
+        struct vsr_io_store_status store;
+        struct vsr_status core;
+        struct vsr_op op;
+
+        world_open(1, 55 + variant);
+        n = node_open(0);
+        (void)image_log(n, 2);
+        app = image_out(n);
+        memset(&again, 0, sizeof(again));
+        again.id = app->task_id;
+        image_end(app, statuses[variant]);
+        run_for(500 * MS);
+        vsr_io_replica_status(app->replica, &core, &store);
+        CHECK(store.damaged == VSR_IO_STORE_DAMAGED_IMAGE);
+        CHECK(store.aside_files == 2 && store.error == 0);
+        CHECK(core.failure.code == VSR_FAILURE_NONE);
+        CHECK(core.state == VSR_STATE_RECOVERING);
+        CHECK(app->installs == 1 && app->after_install == 0);
+        CHECK(n->io->forwarded_count == 0);
+        memset(tasks, 0, sizeof(tasks));
+        tasks[variant].checkpoint = &again;
+        for (uint32_t i = 0; i < 2; ++i) {
+            op = make_op(VSR_OP_SNAPSHOT_INSTALL, 12345 + i, &tasks[i], 0);
+            route(app, &op, 1);
+            CHECK(n->io->forwarded_count == i + 1);
+        }
+        world_close();
+    }
+}
+
+/* Any other status says nothing of the image: the core hears it as the answer
+ * to its INSTALL, and no file moves. */
+static void test_image_failed(void)
+{
+    static const int32_t statuses[] = {VSR_IO_FAILED, VSR_IO_RETRY,
+                                       VSR_IO_CANCELLED, VSR_IO_REFUSED};
+
+    for (uint32_t variant = 0; variant < 4; ++variant) {
+        struct node *n;
+        struct app *app;
+        struct vsr_io_store_status store;
+        struct vsr_status core;
+        uint64_t checkpoint_op;
+
+        world_open(1, 57 + variant);
+        n = node_open(0);
+        checkpoint_op = image_log(n, 0);
+        app = image_out(n);
+        image_end(app, statuses[variant]);
+        CHECK(run_until(core_failed, app, 20000));
+        vsr_io_replica_status(app->replica, &core, &store);
+        CHECK(core.failure.code == VSR_FAILURE_APPLICATION);
+        CHECK(core.failure.operation_type == VSR_OP_SNAPSHOT_INSTALL);
+        CHECK(core.checkpoint_op == checkpoint_op);
+        CHECK(store.damaged == VSR_IO_STORE_NOT_DAMAGED);
+        CHECK(store.aside_files == 0);
+        CHECK(app->installs == 1);
+        stop_app(app);
+        detach_app(app);
+        /* The files are where they were: the next start recovers them. */
+        app = image_start(n);
+        CHECK(run_until(app_normal, app, 20000));
+        vsr_io_replica_status(app->replica, &core, &store);
+        CHECK(core.checkpoint_op == checkpoint_op);
+        CHECK(store.aside_files == 0 && app->installs == 1);
+        stop_app(app);
+        detach_app(app);
+        close_node(n);
+        world_close();
+    }
+}
+
+/* The node's machine goes, with the engine's memory abandoned, and comes back:
+ * what was synced is on its disk. */
+static struct node *node_reopen(struct node *n)
+{
+    vsr_sim_crash(world.sim, n->index);
+    CHECK(vsr_sim_restart(world.sim, n->index).ops != NULL);
+    n->registered = false;
+    return node_open(n->index);
+}
+
+/* A replica whose core never steps, over what the directory holds: the status
+ * of a crafted RECOVERY load. `image` says whether an INSTALL is to come
+ * first, which is answered OK. */
+static struct app *seam_open(struct node *n, uint32_t mode, bool image,
+                             int32_t status)
+{
+    static struct vsr_store_read recovery;
+    uint64_t id = mode == VSR_START_JOIN ? 2 : 1; /* No member yet. */
+    struct app *app = app_attach(n, 0, cluster_of(1), id, 1, mode);
+    struct vsr_io_store *store = &app->replica->store;
+    struct vsr_op op;
+
+    memset(&recovery, 0, sizeof(recovery));
+    recovery.type = VSR_LOAD_RECOVERY;
+    recovery.max_count = 1;
+    op = make_op(VSR_OP_LOAD, 1, &recovery, 0);
+    route(app, &op, 1);
+    for (uint32_t i = 0; image && !vsr_io_store_image_wanted(store); ++i) {
+        CHECK(i < 2000);
+        pump(n);
+    }
+    if (image) {
+        vsr_io_store_image_install(store, &op);
+        CHECK(op.id == 1 &&
+              vsr_io_store_image_done(store, VSR_IO_OK) == VSR_OK);
+    }
+    (void)take_completion(n, app->replica, 1, status);
+    CHECK(store->state == VSR_IO_STORE_READY);
+    CHECK(!vsr_io_store_image_wanted(store));
+    CHECK(n->io->forwarded_count == 0);
+    return app;
+}
+
+static void seam_store(struct app *app, const struct vsr_store *transaction)
+{
+    struct vsr_op ops[2];
+
+    ops[0] = make_op(VSR_OP_STORE, 2, transaction, 0);
+    ops[1] = make_op(VSR_OP_SYNC, 3, NULL, transaction->sequence);
+    route(app, ops, 2);
+    CHECK(take_completion(app->node, app->replica, 2, VSR_IO_OK) ==
+          VSR_IO_INDEX_NONE);
+    CHECK(take_completion(app->node, app->replica, 3, VSR_IO_OK) ==
+          VSR_IO_INDEX_NONE);
+}
+
+/* An INSTALL of the store's checkpoint, or of none, as the core issues it:
+ * whether it reached the caller. */
+static bool install_forwarded(struct app *app, uint64_t id)
+{
+    static struct vsr_snapshot_task task;
+    const struct vsr_io_store *store = &app->replica->store;
+    uint32_t before = app->node->io->forwarded_count;
+    struct vsr_op op = make_op(VSR_OP_SNAPSHOT_INSTALL, id, &task, 0);
+
+    memset(&task, 0, sizeof(task));
+    if (store->anchor.id.hi != 0 || store->anchor.id.lo != 0) {
+        task.op = store->anchor.op;
+        task.checkpoint = &store->anchor;
+    }
+    route(app, &op, 1);
+    return app->node->io->forwarded_count == before + 1;
+}
+
+/* The starts without an early INSTALL, where the core's goes to the caller. */
+static void test_image_none(void)
+{
+    enum { WITNESS, RETIRED, NO_CHECKPOINT, NO_RECORD, NEW, JOIN, KINDS };
+
+    for (uint32_t kind = 0; kind < KINDS; ++kind) {
+        const bool log = kind != NO_RECORD && kind != NEW && kind != JOIN;
+        struct node *n;
+        struct app *app;
+        uint32_t mode = kind == NEW    ? VSR_START_NEW
+                        : kind == JOIN ? VSR_START_JOIN
+                                       : VSR_START_RECOVER;
+
+        world_open(1, 61 + kind);
+        n = node_open(0);
+        if (kind == WITNESS || kind == RETIRED) {
+            /* The checkpoint's row, with another role or state. */
+            (void)image_log(n, 0);
+            app = seam_open(n, VSR_START_RECOVER, true, VSR_IO_OK);
+            (void)txn_identity(app);
+            txns[1].hard = app->replica->store.hard;
+            txns[1].epoch.boundary = txns[1].hard.epoch->boundary;
+            txns[1].hard.epoch = &txns[1].epoch;
+            txns[1].store.sequence = app->replica->store.readable + 1;
+            txns[1].store.changes = &txns[1].changes[1];
+            txns[1].store.count = 1;
+            if (kind == RETIRED) {
+                txns[1].hard.state = VSR_HARD_RETIRED;
+            } else {
+                txns[1].hard.role = VSR_MEMBER_WITNESS;
+            }
+            seam_store(app, &txns[1].store);
+            n = node_reopen(n);
+        } else if (kind == NO_CHECKPOINT || kind == NO_RECORD) {
+            app = seam_open(n, VSR_START_NEW, false, VSR_IO_NOT_FOUND);
+            if (kind == NO_CHECKPOINT) {
+                seam_store(app, txn_identity(app));
+            }
+            n = node_reopen(n);
+        }
+        app = seam_open(n, mode, false, log ? VSR_IO_OK : VSR_IO_NOT_FOUND);
+        CHECK((app->replica->store.anchor.id.hi != 0 ||
+               app->replica->store.anchor.id.lo != 0) ==
+              (kind == WITNESS || kind == RETIRED));
+        CHECK(install_forwarded(app, 9));
+        world_close();
+    }
+}
+
+/* The answer serves the core's first INSTALL and no other, nor one after an
+ * APPLY. */
+static void test_image_once(void)
+{
+    for (uint32_t applied = 0; applied < 2; ++applied) {
+        static struct vsr_apply apply;
+        struct node *n;
+        struct app *app;
+
+        world_open(1, 67 + applied);
+        n = node_open(0);
+        (void)image_log(n, 0);
+        app = seam_open(n, VSR_START_RECOVER, true, VSR_IO_OK);
+        if (applied != 0) {
+            struct vsr_op op = make_op(VSR_OP_APPLY, 8, &apply, 0);
+
+            route(app, &op, 1);
+            CHECK(n->io->forwarded_count == 1);
+        } else {
+            CHECK(!install_forwarded(app, 9));
+            CHECK(take_completion(n, app->replica, 9, VSR_IO_OK) ==
+                  VSR_IO_INDEX_NONE);
+        }
+        CHECK(install_forwarded(app, 10));
+        CHECK(install_forwarded(app, 11));
+        world_close();
+    }
+}
+
+static int submit_complete(struct app *app, uint64_t id, int32_t status,
+                           const void *data, uint64_t lease)
+{
+    struct vsr_io_event event;
+    uint32_t consumed = 9;
+    int rc;
+
+    memset(&event, 0, sizeof(event));
+    event.replica = app->replica;
+    event.kind = VSR_IO_EVENT_CORE;
+    event.event.type = VSR_EVENT_COMPLETE;
+    event.event.id = id;
+    event.event.status = status;
+    event.event.data = data;
+    event.event.lease = lease;
+    rc = PURE(app->node, vsr_io_submit(app->node->io, &event, 1, &consumed));
+    CHECK(consumed == (rc == VSR_OK ? 1u : 0u));
+    return rc;
+}
+
+/* The caller's completion of the early INSTALL: its id is good once, from the
+ * time the op is out, without data or a lease. The core's RECOVERY load, which
+ * has the same id, never sees one. */
+static void test_image_completion(void)
+{
+    static const int32_t statuses[] = {VSR_IO_OK, VSR_IO_NOT_FOUND,
+                                       VSR_IO_FAILED};
+    struct node *n;
+    struct app *app;
+    struct vsr_io_replica *rep;
+    uint64_t id;
+    uint64_t rejected;
+    uint32_t data = 0;
+
+    world_open(1, 69);
+    n = node_open(0);
+    (void)image_log(n, 1);
+    app = image_start(n);
+    rep = app->replica;
+    app->hold_install = true;
+    while (rep->store.state != VSR_IO_STORE_RECOVERING) {
+        CHECK(run_round());
+    }
+    /* The load is out, the INSTALL isn't. */
+    CHECK(app->held_install == 0);
+    id = rep->store.recovery.load_op;
+    CHECK(submit_complete(app, id, VSR_IO_NOT_FOUND, NULL, 0) == VSR_EINVAL);
+    CHECK(run_until(install_held, app, 20000));
+    CHECK(app->held_install == id);
+    CHECK(submit_complete(app, id, VSR_IO_OK, &data, 77) == VSR_EINVAL);
+    CHECK(submit_complete(app, id, VSR_IO_OK, &data, 0) == VSR_EINVAL);
+    CHECK(submit_complete(app, id, VSR_IO_OK, NULL, 77) == VSR_EINVAL);
+    CHECK(submit_complete(app, id, -1, NULL, 0) == VSR_EINVAL);
+    CHECK(submit_complete(app, id, VSR_IO_REFUSED + 1, NULL, 0) == VSR_EINVAL);
+    /* An id nobody knows goes the way of any other: the core refuses it. */
+    rejected = rep->rejected;
+    CHECK(submit_complete(app, id + 1000, VSR_IO_NOT_FOUND, NULL, 0) == VSR_OK);
+    vsr_io_wake(n->io);
+    run_for(10 * MS);
+    CHECK(rep->rejected == rejected + 1);
+    CHECK(rep->store.state == VSR_IO_STORE_RECOVERING &&
+          rep->store.damaged == VSR_IO_STORE_NOT_DAMAGED);
+    CHECK(submit_complete(app, id, VSR_IO_OK, NULL, 0) == VSR_OK);
+    for (uint32_t i = 0; i < 3; ++i) {
+        CHECK(submit_complete(app, id, statuses[i], NULL, 0) == VSR_EINVAL);
+    }
+    vsr_io_wake(n->io);
+    CHECK(run_until(app_normal, app, 20000));
+    CHECK(submit_complete(app, id, VSR_IO_OK, NULL, 0) == VSR_EINVAL);
+    CHECK(rep->rejected == rejected + 1 && app->installs == 1);
+    stop_app(app);
+    detach_app(app);
+    close_node(n);
+    world_close();
+}
+
+/* A STOP while the INSTALL is out: the replica waits for the caller, whatever
+ * it answers, then gets to STOPPED and detaches. */
+static void test_image_stop(void)
+{
+    static const int32_t statuses[] = {VSR_IO_OK, VSR_IO_CORRUPT,
+                                       VSR_IO_FAILED};
+
+    for (uint32_t variant = 0; variant < 3; ++variant) {
+        struct node *n;
+        struct app *app;
+
+        world_open(1, 70 + variant);
+        n = node_open(0);
+        (void)image_log(n, 1);
+        app = image_out(n);
+        core_event(app, VSR_EVENT_STOP, 0, 0, NULL, 0);
+        run_for(200 * MS);
+        CHECK(!app_stopped(app) && vsr_io_detach(app->replica) == VSR_EBUSY);
+        CHECK(app->replica->store.state == VSR_IO_STORE_RECOVERING);
+        image_end(app, statuses[variant]);
+        CHECK(run_until(app_stopped, app, 20000));
+        CHECK(app->installs == 1 && app->after_install == 0);
+        CHECK(run_until(app_detached, app, 20000));
+        app->attached = false;
+        CHECK(vsr_deinit(vsr_io_replica_core(app->replica)) == VSR_OK);
+        close_node(n);
+        world_close();
+    }
+}
+
+/* -------------------------------------------------------------------------
  * Tests: several engines
  * ---------------------------------------------------------------------- */
 
@@ -4267,6 +4810,13 @@ int main(int argc, char **argv)
     RUN(test_status_and_flags);
     RUN(test_status_waiting);
     RUN(test_stop_waiting);
+    RUN(test_image_order);
+    RUN(test_image_damaged);
+    RUN(test_image_failed);
+    RUN(test_image_none);
+    RUN(test_image_once);
+    RUN(test_image_completion);
+    RUN(test_image_stop);
     RUN(test_group);
     RUN(test_capture);
     RUN(test_stream);

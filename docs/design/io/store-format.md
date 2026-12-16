@@ -553,11 +553,13 @@ it with `FAILED`.
    recovered sequence. The ring starts empty with one extent at that
    resume offset, and the RECLAIM floor is 0.
 8. **Base file.** When the log has records, the role is FULL and the
-   anchor id is nonzero, the store wants the anchor's clients file as the
-   base at `client_base` (`base_wanted`, kind RECOVERY). The snapshot
-   module loads it through `base_begin`, one `base_record` per record and
-   `base_end`, then calls `base_resume` (decisions/base-file-at-recovery).
-   Each file record merges into the client table by request number:
+   anchor id is nonzero, the application first installs its image
+   ([store-open.md](store-open.md) "The application's image"). Then the
+   store wants the anchor's clients file as the base at `client_base`
+   (`base_wanted`, kind RECOVERY). The snapshot module loads it through
+   `base_begin`, one `base_record` per record and `base_end`, then calls
+   `base_resume` (decisions/base-file-at-recovery). Each file record merges
+   into the client table by request number:
    - greater: the file's record replaces the entry's, as a file-only
      record at its file offset;
    - equal: the ops must agree, or the file is damaged; the entry also

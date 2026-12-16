@@ -91,7 +91,7 @@ The file's byte layout is in [store-format.md](store-format.md), section
 | CAPTURE | Generates the id, snapshots the client table, writes `clients-<id>` | Freezes its state and returns its manifest with that id |
 | SNAPSHOT_SYNC | `FSYNC DATASYNC` of the file, then `FSYNC` of the directory | Makes its own files durable |
 | FETCH | Pulls `clients-<id>.tmp` from the peer, verifies it, renames it | Pulls its image over a caller stream or any channel |
-| INSTALL | None: the engine forwards it untouched | Loads its image at the checkpoint's op |
+| INSTALL | None: the engine forwards it, and issues a recovery's first one itself ([store-open.md](store-open.md) "The application's image") | Loads its image at the checkpoint's op |
 | DROP | Holds the op until the media allow it; after the caller's half, unlinks `clients-<id>` once no served stream reads it | Deletes its files once its own readers drain |
 
 The engine routes CAPTURE, FETCH, SYNC and DROP to
@@ -385,10 +385,10 @@ file. An entry made for an unknown id is freed then.
 The store asks for a clients file through `vsr_io_store_base_wanted`
 (decisions/base-files, decisions/base-file-at-recovery). It asks for a held
 RESTORE, for a PUBLISH of an id that is neither `last_capture` nor the
-current base, and for the recovered anchor. It asks only when the role is
-FULL. The module's poll starts the load itself with
-`vsr_io_snapshots_load_base(id, sequence)` while the reader is idle, so
-the engine has nothing to call.
+current base, and for the recovered anchor, once the application has
+installed its image. It asks only when the role is FULL. The module's poll
+starts the load itself with `vsr_io_snapshots_load_base(id, sequence)` while
+the reader is idle, so the engine has nothing to call.
 
 The load returns `EINVAL` for a zero id. It returns `RETRY` in any of these
 cases, and the poll retries it:
@@ -696,6 +696,9 @@ status is decided as follows.
     replica stopped right after a PUBLISH that gets to STOPPED as soon;
   - `test_corrupt_source`: damaged sources fail the FETCH `FAILED` and
     never fence the learner;
+  - `test_image_fault`: a member of three whose application lost or damaged
+    its checkpoint's image gets the state from a peer
+    ([store-open.md](store-open.md) "The application's image");
   - `test_prepare_wake`: a base load failed in prepare, for a name that
     does not fit, reaches the core at once.
 - `tests/integration/crash_points.c` crashes a replica at each record of

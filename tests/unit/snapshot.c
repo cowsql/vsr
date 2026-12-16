@@ -1781,6 +1781,13 @@ static void engine_step(struct engine *e)
     vsr_io_links_poll(io, world.now);
     vsr_io_streams_poll(io, world.now);
     vsr_io_store_poll(io, REPLICA, world.now);
+    if (vsr_io_store_image_wanted(e->store)) {
+        struct vsr_op op;
+
+        /* The application has every image. */
+        vsr_io_store_image_install(e->store, &op);
+        CHECK(vsr_io_store_image_done(e->store, VSR_IO_OK) == VSR_OK);
+    }
     vsr_io_snapshots_poll(io, REPLICA, world.now);
     count = vsr_io_pool_provide(&io->pool, buffers, SLABS);
     if (count > 0) {
@@ -5663,7 +5670,9 @@ static void test_recovery_waits(void)
         }
         for (uint32_t i = 0; i < 3; ++i) {
             settle();
+            step_checked(b); /* The poll after a failure starts its delay. */
             CHECK(b->store->waiting == ENFILE);
+            CHECK(vsr_io_store_deadline(b->store) != VSR_NO_DEADLINE);
             world_advance(vsr_io_store_deadline(b->store) - world.now);
         }
         while (count > 0) {

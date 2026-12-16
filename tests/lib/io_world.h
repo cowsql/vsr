@@ -45,7 +45,8 @@
  * a caller stream), and keeps its leases until their RELEASE op. It holds
  * an image per snapshot id from the CAPTURE or FETCH to the DROP, and an
  * INSTALL, like the checkpoint a full member's recovery names, must find
- * its image held (oracle W7).
+ * its image held (oracle W7), but for one that the test took with
+ * iow_image_fault.
  *
  * Crashes: iow_crash abandons the node's engine memory after vsr_sim_crash
  * (or the ring's deinit), never calling the engine again, as a process
@@ -116,7 +117,8 @@ struct iow_lease {
 /* An image the application holds. */
 struct iow_snapshot {
     bool used;
-    bool synced; /* A SNAPSHOT_SYNC completed OK: a crash keeps it. */
+    bool synced;   /* A SNAPSHOT_SYNC completed OK: a crash keeps it. */
+    int32_t fault; /* iow_image_fault's: not held, and what INSTALL says. */
     struct vsr_id id;
     uint64_t op;
     uint64_t digest;
@@ -160,6 +162,7 @@ struct iow_app {
     uint64_t fetches;
     uint64_t fetches_ok;
     uint64_t installs;
+    uint64_t image_faults;   /* Those iow_image_fault made fail. */
     struct vsr_id installed; /* The last INSTALL's checkpoint; zero: none. */
     uint64_t syncs;
     uint64_t drops;
@@ -442,6 +445,11 @@ bool iow_node_closed(void *node);
  * engine's memory is abandoned; restart: a new executor and engine. */
 void iow_crash(struct iow_node *n);
 void iow_restart(struct iow_node *n);
+/* The application of a crashed node loses its image of snapshot `id`
+ * (VSR_IO_NOT_FOUND) or finds it damaged (VSR_IO_CORRUPT): the next INSTALL of
+ * it answers with `status`, and the image is held again only once a FETCH
+ * brought it. */
+void iow_image_fault(struct iow_app *app, struct vsr_id id, int32_t status);
 /* Simulation: `event` sees every record the node's engine submits and every
  * completion of one, until iow_watch_end. Once it returned true the loop
  * halts as soon as it has control: iow_round returns right after the

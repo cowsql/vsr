@@ -1406,11 +1406,35 @@ static void reply_check(const struct iow_app *app,
 static struct iow_snapshot *snapshot_find(struct iow_app *app, struct vsr_id id)
 {
     for (uint32_t i = 0; i < IOW_SNAPSHOTS; ++i) {
-        if (app->snapshots[i].used && id_equal(app->snapshots[i].id, id)) {
+        if (app->snapshots[i].used && app->snapshots[i].fault == VSR_IO_OK &&
+            id_equal(app->snapshots[i].id, id)) {
             return &app->snapshots[i];
         }
     }
     return NULL;
+}
+
+void iow_image_fault(struct iow_app *app, struct vsr_id id, int32_t status)
+{
+    struct iow_snapshot *s = snapshot_find(app, id);
+
+    CHECK(app->node->crashed && s != NULL && s->synced);
+    CHECK(status == VSR_IO_NOT_FOUND || status == VSR_IO_CORRUPT);
+    s->fault = status;
+}
+
+/* The status iow_image_fault left for an INSTALL of `id`, once. */
+static int32_t image_fault_take(struct iow_app *app, struct vsr_id id)
+{
+    for (uint32_t i = 0; i < IOW_SNAPSHOTS; ++i) {
+        struct iow_snapshot *s = &app->snapshots[i];
+
+        if (s->used && s->fault != VSR_IO_OK && id_equal(s->id, id)) {
+            s->used = false;
+            return s->fault;
+        }
+    }
+    return VSR_IO_OK;
 }
 
 /* W7: what installs or recovers a checkpoint finds its image held. */
@@ -1469,6 +1493,7 @@ static void snapshot_keep(struct iow_app *app, struct vsr_id id, uint64_t op,
         if (!app->snapshots[i].used) {
             s = &app->snapshots[i];
             s->synced = false;
+            s->fault = VSR_IO_OK;
         }
     }
     CHECK(s != NULL);
@@ -1626,6 +1651,13 @@ static void app_install(struct iow_app *app, const struct vsr_op *op)
         app->applied_op = 0;
         memset(&app->installed, 0, sizeof(app->installed));
     } else {
+        int32_t fault = image_fault_take(app, task->checkpoint->id);
+
+        if (fault != VSR_IO_OK) {
+            app->image_faults++;
+            complete_op(app, op->id, fault);
+            return;
+        }
         manifest_read(task->checkpoint, &digest, &at);
         CHECK(at == task->checkpoint->op);
         history_check(app, at, digest);
@@ -2633,6 +2665,7 @@ struct iow_app *iow_attach_with(struct iow_node *n, uint32_t r)
     memset(app->reply_statuses, 0, sizeof(app->reply_statuses));
     app->applies = app->applied_entries = app->releases = 0;
     app->captures = app->fetches = app->fetches_ok = app->installs = 0;
+    app->image_faults = 0;
     app->syncs = app->drops = app->read_ready = 0;
     app->sync_ns = app->failed_ns = 0;
     memset(&app->installed, 0, sizeof(app->installed));
