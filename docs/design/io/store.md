@@ -559,14 +559,15 @@ A CLIENT record whose id is not the load's is `CORRUPT`.
 - **File operations**: a failed OPENAT, RENAMEAT, FSYNC of the directory,
   creation FALLOCATE or growth FALLOCATE fences under either
   `on_write_error` policy (open/store-growth-failure-fences).
-- **Write errors**: a negative or short record write, a negative
-  superblock write, or a failed flush (decisions/no-split-writes).
+- **Write errors**: a negative or short record or superblock write, or a
+  failed flush (decisions/no-split-writes).
   - Under FENCE, or while the log is being created, the store fences.
   - Under CONTINUE the store goes memory-only. No write, flush, growth or
     superblock is issued again, and new slots come from the table without
     FALLOCATE. `FREEING` and `FLUSHING` slots become free, and the floor
-    terms that waited for the media apply. Every queued SYNC, and every
-    later one not already satisfied, completes `FAILED`.
+    terms that waited for the media apply. No STORE waits for a growth
+    that was under way. Every queued SYNC, and every later one not already
+    satisfied, completes `FAILED`.
   - The store doesn't check the durability mode under CONTINUE. In
     durable mode the next SYNC fails, which fences the replica.
 - **Load errors**: a cold read's negative result is `FAILED`. A short
@@ -586,7 +587,7 @@ A CLIENT record whose id is not the load's is `CORRUPT`.
     still held;
   - the wrap and seal edges, SYNC in both modes, the sync delay, growth,
     the idle superblock and replicated flushing;
-  - write errors under both policies;
+  - write errors under both policies, short superblock writes included;
   - every change type, the index limits, hot loads (the copy, the cut, the
     wait for a slab or a lease) and cold ones, and `RETRY`;
   - captures, base files, freeing, and recovery.
@@ -605,8 +606,6 @@ A CLIENT record whose id is not the load's is `CORRUPT`.
 
 ## Known limits
 
-- A short superblock write counts as complete
-  (open/store-short-superblock-write).
 - A base file's records change the client table before the held
   transaction packs (open/store-base-merge-before-pack).
 - After a write error under CONTINUE, `written` stops advancing
@@ -627,6 +626,8 @@ A CLIENT record whose id is not the load's is `CORRUPT`.
   the slot that would free (open/store-slot-fail-transient-holds).
 - A failed growth FALLOCATE fences under CONTINUE
   (open/store-growth-failure-fences).
+- A growth that completes after a write error under CONTINUE can drop
+  slots in use from the table (open/store-late-growth-shrinks-table).
 - The store runs only on a file (open/store-block-devices). Its I/O
   completes through interrupts, never IOPOLL (open/uring-store-iopoll).
 - The client table grows with every incarnation ever seen, bounded only

@@ -49,7 +49,7 @@ struct vsr_io_slot {
     uint8_t expected;    /* Completions still expected before free. */
     uint16_t reserved;
     uint32_t owner;  /* Link, replica or stream index. */
-    uint32_t sub;    /* Per kind: write index, chunk index, ... */
+    uint32_t sub;    /* Per kind: write index, chunk index, write length. */
     uint64_t cookie; /* Per kind: op id, sequence, byte offset. */
 };
 
