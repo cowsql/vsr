@@ -290,7 +290,9 @@ clients that never come back. The core's count needs none.
 
 - **A cold read** that fails for a passing reason (section 1) is issued again
   after the reads' delay, with no limit. The LOAD stays queued and completes when
-  the read works. Loads that the ring answers don't wait for it.
+  the read works. The loads queued behind it wait, as behind any cold read today.
+- **A CLIENT load that needs the base file while none is open** completes RETRY,
+  which the core asks again.
 - **A clients file that can't be read for a passing reason** while the store runs
   is read again after a delay. The RESTORE or PUBLISH held for it stays held.
   Damage, or a file that isn't there, still fails as today.
@@ -303,4 +305,6 @@ clients that never come back. The core's count needs none.
   the clients file, its rename and the directory. The application may report it
   for its own half.
 - Room for a checkpoint on a full disk is the operator's: the snapshot's files
-  need space outside the log. The replica waits and says so (`waiting`).
+  need space outside the log. The replica waits and says so: `waiting` names the
+  errno of a library's snapshot file that failed for a passing reason, after the
+  reads' in the order of section 2.7, until one of its kind succeeds.
