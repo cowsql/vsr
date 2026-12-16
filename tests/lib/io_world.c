@@ -634,6 +634,12 @@ static void store_sized(uint64_t write_behind)
                               block);
     o->direct_io = 1;
     o->sync_mode = VSR_IO_SYNC_FDATASYNC;
+    /* As few slots as an attach takes (decisions/log-room). */
+    while (o->segments < o->max_segments &&
+           vsr_io_store_check(o, &iow.limits, iow.io_limits.slab_bytes) ==
+               VSR_ELIMIT) {
+        o->segments++;
+    }
 }
 
 static void default_store(void)

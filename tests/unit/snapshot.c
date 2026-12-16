@@ -1516,8 +1516,8 @@ static struct vsr_io_store_options store_options(void)
     header_bytes = round_up(segment_limit, BLOCK);
     memset(&o, 0, sizeof(o));
     o.block_bytes = BLOCK;
-    o.segments = 2;
-    o.max_segments = 4;
+    o.segments = 8; /* As many as the log needs (decisions/log-room). */
+    o.max_segments = 8;
     o.max_entries = 4096;
     o.max_clients = 8;
     o.inflight_writes = 2;
@@ -5299,11 +5299,11 @@ static void test_base_loads(void)
  * fences the store: a missing file on a FULL replica, a bad header, a
  * record longer than result_bytes or past the file's end, a bad CRC, a
  * wrong trailer count, bytes after the trailer, a file shorter than its
- * header (CORRUPT); at any step an error that no wait ends, or a table
- * without room (FAILED); a record contradicting the table (CORRUPT). Nothing stays open. */
+ * header (CORRUPT); at any step an error that no wait ends (FAILED); a
+ * record contradicting the table (CORRUPT). Nothing stays open. */
 static void test_load_failures(void)
 {
-    for (uint32_t fault = 0; fault < 16; ++fault) {
+    for (uint32_t fault = 0; fault < 15; ++fault) {
         struct engine *e;
         struct vsr_id id = {0xC0DE, 0x100 + fault};
         struct craft craft;
@@ -5319,11 +5319,11 @@ static void test_load_failures(void)
             e->fail_read = -EBADF;
             expected = VSR_IO_FAILED;
             break;
-        case 14:
+        case 13:
             e->fail_open = -EACCES;
             expected = VSR_IO_FAILED;
             break;
-        case 15:
+        case 14:
             e->fail_stat = -EROFS;
             expected = VSR_IO_FAILED;
             break;
@@ -5369,11 +5369,7 @@ static void test_load_failures(void)
         case 10: /* Cut inside the last record. */
             craft.size = craft.record_at[2] + 20;
             break;
-        case 11: /* No room: eight other clients fill the table. */
-            sequence = store_clients(e, sequence, 8, 8);
-            expected = VSR_IO_FAILED;
-            break;
-        case 12: /* Nine records: above max_clients, refused as a file. */
+        case 11: /* Nine records: above max_clients, refused as a file. */
             craft_file(&craft, id, 9, 8);
             break;
         default: /* The table knows client 0x60's request 4 at another op. */
@@ -5395,8 +5391,7 @@ static void test_load_failures(void)
         expect_store(e, op, expected);
         CHECK(e->store->state != VSR_IO_STORE_READY);
         CHECK(e->store->base_slot == -1);
-        CHECK(entry_of(e, id) == NULL || entry_of(e, id)->file_slot < 0 ||
-              fault == 11);
+        CHECK(entry_of(e, id) == NULL || entry_of(e, id)->file_slot < 0);
         if (fault != 0 && clients_file(e, id, false) != NULL) {
             CHECK(clients_file(e, id, false)->refs == 0);
         }
@@ -5404,20 +5399,27 @@ static void test_load_failures(void)
         CHECK(pool_refs(e) == 0);
         engine_crash(e);
     }
-    /* The same file, intact, restores its three clients. */
-    {
+    /* The same file, intact, restores its three clients; so does one of
+     * max_clients, over a table full of others, which the RESTORE replaces
+     * (decisions/core-admits-clients). */
+    for (uint32_t full = 0; full < 2; ++full) {
         struct engine *e;
-        struct vsr_id id = {0xC0DE, 0x200};
+        struct vsr_id id = {0xC0DE, 0x200 + full};
         struct craft craft;
-        uint64_t sequence = fresh_store(&e, 99, 2);
+        uint64_t sequence = fresh_store(&e, 98 + full, full != 0 ? 0 : 2);
+        uint32_t count = full != 0 ? 8 : 3;
         uint64_t op;
 
-        craft_file(&craft, id, 3, 8);
+        if (full != 0) {
+            sequence = store_clients(e, sequence, 8, 8);
+            CHECK(e->store->clients_count == 8);
+        }
+        craft_file(&craft, id, count, 8);
         (void)file_install(e, id, false, craft.bytes, craft.size);
         op = submit(e, txn_restore(e, sequence, id, 5, VSR_MEMBER_FULL));
         settle();
         expect_store(e, op, VSR_IO_OK);
-        CHECK(e->store->clients_count == 3);
+        CHECK(e->store->clients_count == count);
         CHECK(entry_of(e, id) != NULL &&
               e->store->base_slot == entry_of(e, id)->file_slot &&
               entry_of(e, id)->bytes == craft.size &&
@@ -5671,7 +5673,8 @@ static void test_recovery_refusals(void)
         CHECK(expect_loaded(b, op, VSR_IO_REFUSED, &lease) == NULL);
         vsr_io_store_status(b->store, &status);
         CHECK(status.refused == cases[i].refused && status.error == 0);
-        CHECK(b->store->base_slot == -1);
+        /* A whole file stays open: its clients count with the log's. */
+        CHECK((b->store->base_slot == -1) == (i != 2));
         CHECK(directory_digest(b) == digest);
         expect_idle(b);
         engine_crash(b);
