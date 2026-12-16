@@ -14,9 +14,10 @@
  * a RECOVERING record for each refusal, at the speed of the refusals.
  *
  * - refused has a member that is behind the group's checkpoint ask for it while
- *   every FETCH fails, in each way to be behind: a recovery, a catch-up, a
- *   warm-up and the installation of an epoch. It asks again after retry_ns, not
- *   before, and stores nothing meanwhile.
+ *   every FETCH fails, or the SNAPSHOT_SYNC of what each one brought ends RETRY,
+ *   in each way to be behind: a recovery, a catch-up, a warm-up and the
+ *   installation of an epoch. It asks again after retry_ns, not before, and
+ *   stores nothing meanwhile.
  * - elected has a primary elect fail in the same way. The next view is another
  *   member's turn, and starts at once.
  * - interrupted has a recovery store its NORMAL record and meet a later epoch
@@ -64,6 +65,12 @@ struct issued {
     bool fell_back;  /* It said RECOVERING, and the one before it NORMAL. */
 };
 
+/* What the host refuses of an adoption, and how. */
+struct refusal {
+    uint32_t type;
+    int status;
+};
+
 static struct {
     struct mem_cluster *cluster;
     struct mem_node *nodes[NODES];
@@ -72,8 +79,8 @@ static struct {
     uint64_t now;
     uint64_t incarnation;
     uint32_t cut;    /* Members that no message reaches or leaves. */
-    uint32_t victim; /* Its FETCHes end with refusal, unless that is OK. */
-    int refusal;
+    uint32_t victim; /* Its refusal.type ends so, unless that is OK. */
+    struct refusal refusal;
     uint32_t refused; /* How many did, the last one when. */
     uint64_t refused_at;
     bool unheard;   /* No PREPARE reaches L. */
@@ -187,10 +194,10 @@ static bool complete(uint32_t i, size_t effect)
     const struct vsr_op *op = mem_node_effect(g.nodes[i], effect);
     if (held(i, op))
         return false;
-    if (op->type != VSR_OP_SNAPSHOT_FETCH || i != g.victim ||
-        g.refusal == VSR_IO_OK)
+    if (op->type != g.refusal.type || i != g.victim ||
+        g.refusal.status == VSR_IO_OK)
         return mem_node_complete(g.nodes[i], effect, VSR_IO_OK);
-    if (!mem_node_complete(g.nodes[i], effect, g.refusal))
+    if (!mem_node_complete(g.nodes[i], effect, g.refusal.status))
         return false;
     g.refused++;
     g.refused_at = g.now;
@@ -387,7 +394,8 @@ static uint32_t fall_behind(enum behind way)
     return L;
 }
 
-static void refused(uint32_t durability, enum behind way, int refusal)
+static void refused(uint32_t durability, enum behind way,
+                    struct refusal refusal)
 {
     static const uint32_t states[WAYS] = {
         VSR_STATE_RECOVERING, VSR_STATE_VIEW_CHANGE, VSR_STATE_WARMING,
@@ -416,7 +424,7 @@ static void refused(uint32_t durability, enum behind way, int refusal)
     CHECK(issued->stores == stores);
     CHECK(status(late).state == states[way]);
 
-    g.refusal = VSR_IO_OK;
+    g.refusal.status = VSR_IO_OK;
     run(60, UINT32_MAX);
     CHECK(settled(late, way == WARM_UP ? VSR_STATE_WARMING : VSR_STATE_NORMAL));
     CHECK(mem_node_checksum(g.nodes[late]) == mem_node_checksum(g.nodes[P]));
@@ -424,7 +432,7 @@ static void refused(uint32_t durability, enum behind way, int refusal)
 }
 
 /* N is behind the checkpoint and is elected without P. */
-static void elected(uint32_t durability, int refusal)
+static void elected(uint32_t durability, struct refusal refusal)
 {
     start(durability);
     write_ops(50, 4);
@@ -440,7 +448,7 @@ static void elected(uint32_t durability, int refusal)
     CHECK(g.refused != 0 && g.refused_at == g.now);
     CHECK(g.issued[N].elect_view == 2 && g.issued[N].elect_at == g.now);
 
-    g.refusal = VSR_IO_OK;
+    g.refusal.status = VSR_IO_OK;
     run(200, UINT32_MAX);
     for (uint32_t i = N; i <= L; i++)
         CHECK(status(i).state == VSR_STATE_NORMAL &&
@@ -656,9 +664,12 @@ static void partly(uint32_t durability)
 int main(void)
 {
     static const uint32_t modes[] = {VSR_DURABLE, VSR_REPLICATED};
-    static const int refusals[] = {VSR_IO_RETRY, VSR_IO_FAILED};
+    static const struct refusal refusals[] = {
+        {VSR_OP_SNAPSHOT_FETCH, VSR_IO_RETRY},
+        {VSR_OP_SNAPSHOT_FETCH, VSR_IO_FAILED},
+        {VSR_OP_SNAPSHOT_SYNC, VSR_IO_RETRY}};
     for (uint32_t i = 0; i < 2; i++) {
-        for (uint32_t k = 0; k < 2; k++) {
+        for (uint32_t k = 0; k < 3; k++) {
             for (int way = 0; way < WAYS; way++)
                 refused(modes[i], (enum behind)way, refusals[k]);
             elected(modes[i], refusals[k]);

@@ -585,8 +585,9 @@ checks pass return `RETRY`, base loads return `RETRY`, serves answer
   peer to a node.
 - **Core contract**: `vsr.h` and `docs/vsr-api.md` give each op's
   completion rules. The module follows them: an `OK` CAPTURE or FETCH
-  carries its checkpoint under a lease, and every non-`OK` SNAPSHOT_SYNC
-  fences the replica.
+  carries its checkpoint under a lease, and a SNAPSHOT_SYNC that is
+  neither `OK` nor `RETRY` fences the replica. After a `RETRY` the core drops
+  the image and takes another (decisions/snapshot-sync-and-drop).
 
 ## Failure handling
 

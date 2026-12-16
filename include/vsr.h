@@ -237,9 +237,10 @@ enum vsr_reply_status {
     VSR_REPLY_NEW_EPOCH,
     VSR_REPLY_BUSY,
     VSR_REPLY_INVALID,
-    VSR_REPLY_LIMIT, /* Never emitted by the core, which leaves an oversized
-                        request unconsumed with VSR_ELIMIT; final in
-                        vsr-client.h. */
+    VSR_REPLY_LIMIT, /* The store takes no more new clients, and this one is
+                        new (VSR_EVENT_CLIENT_ROOM); final in vsr-client.h.
+                        An oversized request gets no reply: it is left
+                        unconsumed with VSR_ELIMIT. */
     VSR_REPLY_STALE_REQUEST,
     VSR_REPLY_CLIENT_UNKNOWN,
     VSR_REPLY_CLIENT_STATE,
@@ -546,8 +547,32 @@ enum vsr_event_type {
     VSR_EVENT_READ,         /* data: vsr_read_barrier; id: local cookie. */
     VSR_EVENT_CHECKPOINT,   /* Coalescible local hint; id: 0, data: NULL. */
     VSR_EVENT_COMPLETE,     /* id: operation ID; status: vsr_io_status. */
-    VSR_EVENT_STOP          /* Stop protocol work and drain; id=0, data=NULL. */
+    VSR_EVENT_STOP,         /* Stop protocol work and drain; id=0, data=NULL. */
+    VSR_EVENT_ROOM,         /* id: entries the store still takes; see below. */
+    VSR_EVENT_CLIENT_ROOM   /* id: new clients the store still takes. */
 };
+
+/*
+ * ROOM and CLIENT_ROOM tell the core what its store has place for; data is
+ * NULL. Each number counts beyond every STORE the core emitted before the
+ * event, completed or not, and replaces the one before it. The core subtracts
+ * the entries and clients it has accepted and not yet emitted, and each one it
+ * emits afterwards. It never adds to a number, not for a TRUNCATE either: only
+ * the next event raises it. Any id is valid: 0 takes nothing more, and
+ * UINT64_MAX is no limit, as before the first event. The numbers are the
+ * instance's, so a restart begins without a limit. Give the events before the
+ * other ones of a step, and whenever a number may have changed. A backup's
+ * APPEND may bring clients new to the store, which only the store can tell, so
+ * CLIENT_ROOM follows those only with the next event.
+ *
+ * Without room for an entry a primary proposes nothing, no-ops included, and
+ * its requests wait without a reply; a backup takes the part of a PREPARE that
+ * fits. Entries accepted before a smaller number are still stored, and a state
+ * transfer does not ask for room. Without room for a client the primary answers
+ * LIMIT to one with no completed record and no retained request; a log always
+ * brings its clients. Both events are accepted in every state, also while
+ * stopping, where they do nothing.
+ */
 
 /*
  * 32-byte input descriptor on common 64-bit ABIs. status is zero except for
@@ -634,7 +659,12 @@ enum vsr_op_type {
  * SNAPSHOT_SYNC: success means snapshot content/metadata are crash-durable.
  *        Under both durability policies the core issues it for each fresh
  *        snapshot and waits for it before the STORE that publishes or restores
- *        the checkpoint. No commit waits for it.
+ *        the checkpoint. No commit waits for it. RETRY means that the snapshot
+ *        is not on media and will not be, as when the disk is full or fails
+ *        for now: the core DROPs it, never syncs it again, and takes another
+ *        one, a CAPTURE after retry_ns or a FETCH in a later round. After a
+ *        failed fsync the system has discarded what it could not write, so a
+ *        later fsync that succeeds proves nothing about this snapshot.
  * INSTALL: success means the application is exactly at checkpoint.op. A NULL
  *        checkpoint with op=sequence=0 resets to the agreed genesis state; a
  *        full replica also gets it on start/recovery without a checkpoint.
@@ -653,8 +683,8 @@ enum vsr_op_type {
  * Failed CAPTURE/FETCH must clean up private partial objects in the adapter.
  * All other successes and all failures have NULL data. Failure is reported as
  * an event, not a failed vsr_step call. No partial APPLY/STORE successes.
- * Every non-OK STORE/SYNC/APPLY/INSTALL/SNAPSHOT_SYNC completion fences the
- * replica, even RETRY/CANCELLED. SEND failures retry protocol work; REPLY/READ
+ * Every non-OK STORE/SYNC/APPLY/INSTALL completion fences the replica, even
+ * RETRY/CANCELLED, and so does every non-OK SNAPSHOT_SYNC but RETRY. SEND failures retry protocol work; REPLY/READ
  * delivery failures abandon that local route. LOAD corruption, unexpected
  * absence, FAILED, and CANCELLED all fence storage; only RETRY and expected
  * NOT_FOUND do not. REFUSED of the RECOVERY load latches

@@ -2,7 +2,7 @@
 
 Covers: nothing; [replication.md](replication.md) covers the module's files and links this doc.
 Contract: `include/vsr.h`; docs/design/model.md "Client and read semantics"; docs/vsr-api.md "Requests, replies, and reads"
-Tests: `tests/integration/clients.c`, `tests/integration/replication.c`, `tests/regression/reply_restore.c`, `tests/regression/restore_client_load.c`, `tests/regression/view_change_minimum.c`, `tests/regression/restart_without_refill.c`
+Tests: `tests/integration/clients.c`, `tests/integration/room.c`, `tests/integration/replication.c`, `tests/regression/reply_restore.c`, `tests/regression/restore_client_load.c`, `tests/regression/view_change_minimum.c`, `tests/regression/restart_without_refill.c`
 
 ## Purpose
 
@@ -98,7 +98,15 @@ replies, and reads"), checked in this order:
 4. a known request newer than the completed one replies BUSY;
 5. the epoch, primary, RECONFIGURE target, boundary and CHECK_EPOCH target
    checks;
-6. a new proposal.
+6. a client with no known request at all replies LIMIT when the host's
+   CLIENT_ROOM has no place for another, whatever the request's type;
+7. a new proposal, which waits in DECIDE while there is no room for an entry.
+
+Rule 6 subtracts the new clients proposed and not yet emitted
+([replication.md](replication.md) "Room",
+[decisions/host-reports-room](../decisions/host-reports-room.md)). It comes after
+every other refusal, so one of those takes no place. A route that waits for an
+entry's room reserves none either: it is decided again when there is room.
 
 Rule 3 compares contents with the last log-cache entry the merge found,
 even when the client cache has raised the latest known request past that
@@ -117,6 +125,9 @@ request payload once the append carrying it is stored, cached or not
 
 ## Known limits
 
+- **LIMIT is local knowledge.** A primary deposed without knowing it can answer
+  it to a request executed in a later view
+  ([open/limit-from-deposed-primary](../open/limit-from-deposed-primary.md)).
 - **Conflicting retries are caught only while the original is at hand**: a
   route still holding its request, the cached entry, or the client's latest
   entry in the retained log. Completed records keep no body, as the contract

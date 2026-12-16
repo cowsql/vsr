@@ -20,7 +20,8 @@ enum scenario_flags {
     SCENARIO_MEMBERSHIP = 32,  /* Learners, RECONFIGURE, CHECK_EPOCH. */
     SCENARIO_READS = 64,       /* Read barriers issued right before faults. */
     SCENARIO_LATE_VOTES = 128, /* Votes outlive a crash; lost disks. */
-    SCENARIO_PROFILE_MAX = 255
+    SCENARIO_ROOM = 256,       /* Small ROOM and CLIENT_ROOM numbers. */
+    SCENARIO_PROFILE_MAX = 511
 };
 
 struct scenario_source {

@@ -211,7 +211,8 @@ retires one
 ([open/core-retire-client-incarnation](open/core-retire-client-incarnation.md)).
 The io_uring host therefore bounds distinct incarnations with a deployment-wide
 `max_clients`; a request from a new incarnation beyond it is left unconsumed
-with `VSR_ELIMIT` for the caller to answer `LIMIT`.
+with `VSR_ELIMIT` for the caller to answer `LIMIT`. A host that reports its
+client room to the core instead has the primary answer `LIMIT`.
 
 The primary answers a retry of the latest completed request with its cached
 result, and attaches a retry of a pending one to it. Older requests receive a
@@ -269,15 +270,17 @@ in `vsr_status.failure`:
   `FAILED`, `CANCELLED`, or an unexpected absence;
 - `VSR_FAILURE_APPLICATION` on any unsuccessful `APPLY` or `SNAPSHOT_INSTALL`,
   or an `APPLY` result that does not match its batch;
-- `VSR_FAILURE_SNAPSHOT` on any unsuccessful `SNAPSHOT_SYNC`, a `CORRUPT`
-  snapshot completion, or a snapshot that does not match its request;
+- `VSR_FAILURE_SNAPSHOT` on any unsuccessful `SNAPSHOT_SYNC` but `RETRY`, a
+  `CORRUPT` snapshot completion, or a snapshot that does not match its
+  request;
 - `VSR_FAILURE_IDENTITY`, `VSR_FAILURE_EXHAUSTED`, and
   `VSR_FAILURE_INVARIANT` for a mismatched store, an exhausted counter, and
   inconsistent protocol state.
 
 Other failures are retried or abandoned: a failed `SEND` retries protocol work,
 a failed `REPLY` or `READ_READY` abandons that route, a failed `CAPTURE` is
-retried, and a failed `FETCH` restarts discovery. A `FAILED` replica consumes
+retried, a failed `FETCH` restarts discovery, and a `SNAPSHOT_SYNC` that ends
+`RETRY` costs its snapshot, which is dropped and taken again. A `FAILED` replica consumes
 well-formed events without admitting work. STOP disables protocol activity and
 drains ownership; it does not promise commitment or persistence of pending
 requests. No instance memory is reclaimed before outstanding accesses end:

@@ -32,7 +32,7 @@ epoch (`ROUND_EPOCH`).
 
 | Round | Started by | Peer, then on each retry | Goal | Rebuild |
 | --- | --- | --- | --- | --- |
-| catch-up | a PREPARE or COMMIT of a higher view, past the log end, or received outside NORMAL; a restarted backup or catch-up target | the primary, on every retry | `TARGET_CATCHUP` | no |
+| catch-up | a PREPARE or COMMIT of a higher view, past the log end (unless for lack of room, [decisions/dropped-entries-are-no-gap](../decisions/dropped-entries-are-no-gap.md)), or received outside NORMAL; a restarted backup or catch-up target | the primary, on every retry | `TARGET_CATCHUP` | no |
 | warm-up | a learner's boot, a boot with no store that cannot recover, `warm_poll`, a restarted warm-up target | the primary, then the current group's full members in turn | `TARGET_WARM` | until `warmed` |
 | epoch | the epoch module, a restarted epoch target | the given peer, then full members of both groups in turn | `TARGET_EPOCH` | yes |
 
@@ -184,8 +184,8 @@ the next donor.
 
 But for the next view, which is another member's turn and starts at once, the
 new round asks nobody before `retry_ns` has passed (`pause_round`). What refused
-the selected history, a peer or the host's FETCH, is likely to refuse it again at
-once, and a round costs every member it asks a reply. One rule holds for every
+the selected history, a peer or the host's FETCH or SNAPSHOT_SYNC, is likely to
+refuse it again at once, and a round costs every member it asks a reply. One rule holds for every
 failure: STATE_UNAVAILABLE, an adoption that failed, an epoch or warm-up donor
 given up, and a recovery that must run again because its log ends in an undecided
 boundary. A round that fails over and over stores nothing new either

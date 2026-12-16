@@ -39,6 +39,7 @@ struct checkpoint_slot {
     bool used;
     bool local;
     bool durable;
+    bool lost; /* Its SYNC ended RETRY: only a DROP may follow. */
     bool dropping;
 };
 
@@ -76,6 +77,7 @@ struct vsr_checkpoint_state {
     bool remote_present;
     bool advertise;
     bool retry_pending;
+    bool drop_failed; /* The pending retry holds back DROPs too. */
     bool stopped;
 };
 
@@ -237,6 +239,25 @@ static void finish(struct vsr *v, int status)
     checkpoint->adoption_status = status;
 }
 
+static void retry_later(struct vsr *v)
+{
+    struct vsr_checkpoint_state *checkpoint = state(v);
+    checkpoint->retry_pending = true;
+    checkpoint->retry_at = vsr_after(v, v->options.retry_ns);
+}
+
+/* A capture or an adoption whose effect failed without harm. The module takes
+ * another capture itself; the transition engine starts another adoption. */
+static void finish_failed(struct vsr *v, int status)
+{
+    const bool capture = !state(v)->adopting;
+    finish(v, status);
+    if (capture) {
+        vsr_protocol(v)->checkpoint_requested = true;
+        retry_later(v);
+    }
+}
+
 static void abandon_adoption(struct vsr *v)
 {
     struct vsr_checkpoint_state *checkpoint = state(v);
@@ -279,13 +300,6 @@ void vsr_checkpoint_cancel_adoption(struct vsr *v)
         vsr_fail(v, VSR_FAILURE_INVARIANT, NULL, VSR_IO_OK);
         break;
     }
-}
-
-static void retry_later(struct vsr *v)
-{
-    struct vsr_checkpoint_state *checkpoint = state(v);
-    checkpoint->retry_pending = true;
-    checkpoint->retry_at = vsr_after(v, v->options.retry_ns);
 }
 
 const struct vsr_checkpoint *vsr_checkpoint_published(const struct vsr *v,
@@ -391,7 +405,8 @@ int vsr_checkpoint_adopt(struct vsr *v, const struct vsr_checkpoint *object,
         index = find_slot(checkpoint, object->id);
         existing = index != VSR_INDEX_NONE;
         if (existing) {
-            if (checkpoint->slots[index].dropping)
+            if (checkpoint->slots[index].dropping ||
+                checkpoint->slots[index].lost)
                 return VSR_AGAIN;
             if (!same_snapshot(&checkpoint->slots[index].checkpoint, object))
                 return VSR_EINVAL;
@@ -850,17 +865,19 @@ static bool trim_poll(struct vsr *v)
 static bool drop_poll(struct vsr *v)
 {
     struct vsr_checkpoint_state *checkpoint = state(v);
-    if (checkpoint->guarded)
-        return false;
     for (uint32_t i = 0; i < checkpoint->slot_count; i++) {
         struct checkpoint_slot *slot = &checkpoint->slots[i];
         const bool demoted_anchor = i == checkpoint->published && slot->local &&
                                     v->status.role == VSR_MEMBER_WITNESS &&
                                     covered(v, slot->checkpoint.op) >=
                                         vsr_protocol(v)->current.faults + 1u;
-        if (!slot->used || i == checkpoint->candidate ||
-            (i == checkpoint->published && !demoted_anchor) ||
-            slot->pins != 0 || slot->dropping)
+        if (!slot->used || i == checkpoint->candidate || slot->pins != 0 ||
+            slot->dropping)
+            continue;
+        /* A lost image is nobody's anchor or donor copy, and the adoption that
+         * ends a handoff, and with it the guard, may wait for this DROP. */
+        if (!slot->lost && (checkpoint->guarded ||
+                            (i == checkpoint->published && !demoted_anchor)))
             continue;
         if (!slot->local) {
             release_slot(v, i);
@@ -951,9 +968,12 @@ bool vsr_checkpoint_poll(struct vsr *v)
             checkpoint->retry_at = vsr_after(v, v->options.retry_ns);
             return true;
         }
+        /* Dropping a lost image now frees its space for the next one. */
         if (v->now < checkpoint->retry_at)
-            return false;
+            return checkpoint->stage == CHECKPOINT_IDLE &&
+                   !checkpoint->drop_failed && drop_poll(v);
         checkpoint->retry_pending = false;
+        checkpoint->drop_failed = false;
         checkpoint->retry_at = VSR_NO_DEADLINE;
     }
     switch (checkpoint->stage) {
@@ -1059,10 +1079,12 @@ void vsr_checkpoint_complete(struct vsr *v, struct vsr_operation *operation,
             if (index == checkpoint->published) {
                 checkpoint->slots[index].local = false;
                 checkpoint->slots[index].durable = false;
+                checkpoint->slots[index].lost = false;
             } else {
                 release_slot(v, index);
             }
         } else {
+            checkpoint->drop_failed = true;
             retry_later(v);
         }
         return;
@@ -1088,6 +1110,13 @@ void vsr_checkpoint_complete(struct vsr *v, struct vsr_operation *operation,
         return;
     }
     if (operation->tag == CHECKPOINT_SYNC) {
+        if (event->status != VSR_IO_OK) {
+            /* After a failed fsync the system has discarded what it couldn't
+             * write, so that a second one of this image would prove nothing. */
+            checkpoint->slots[checkpoint->candidate].lost = true;
+            finish_failed(v, event->status);
+            return;
+        }
         checkpoint->slots[checkpoint->candidate].durable = true;
         if (checkpoint->abandon_requested) {
             abandon_adoption(v);
@@ -1102,14 +1131,9 @@ void vsr_checkpoint_complete(struct vsr *v, struct vsr_operation *operation,
             &checkpoint->slots[checkpoint->candidate];
         const struct vsr_checkpoint *object = event->data;
         if (event->status != VSR_IO_OK) {
-            const bool capture = operation->tag == CHECKPOINT_CAPTURE;
             if (!slot->local && checkpoint->candidate != checkpoint->published)
                 release_slot(v, checkpoint->candidate);
-            finish(v, event->status);
-            if (capture) {
-                protocol->checkpoint_requested = true;
-                retry_later(v);
-            }
+            finish_failed(v, event->status);
             return;
         }
         if (object == NULL ||

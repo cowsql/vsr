@@ -2,7 +2,7 @@
 
 Covers: `src/protocol.c`, `src/protocol.h`
 Contract: `include/vsr.h`; docs/design/model.md "Replication and recovery", "Storage and application state", "Client and read semantics", "Memory, scheduling, and failure"; docs/protocol.md "Authority and quorums", "Preparation and view change", "Restart and persistence"; docs/vsr-api.md "Driving the core", "Requests, replies, and reads", "Indexed storage"
-Tests: `tests/unit/inline_members.c`, `tests/integration/replication.c`, `tests/integration/normal_contract.c`, `tests/integration/clients.c`, `tests/integration/failures.c`, `tests/integration/lifecycle.c`, `tests/regression/lagging_reload.c`, `tests/regression/load_across_epochs.c`, `tests/regression/pressure_reload.c`, `tests/regression/trim_resend.c`, `tests/regression/reply_restore.c`, `tests/regression/restore_client_load.c`, `tests/regression/view_change_minimum.c`, `tests/regression/dead_backup_apply.c`, `tests/fuzzy/cluster.c`
+Tests: `tests/unit/inline_members.c`, `tests/integration/replication.c`, `tests/integration/normal_contract.c`, `tests/integration/clients.c`, `tests/integration/room.c`, `tests/integration/failures.c`, `tests/integration/lifecycle.c`, `tests/regression/lagging_reload.c`, `tests/regression/load_across_epochs.c`, `tests/regression/pressure_reload.c`, `tests/regression/trim_resend.c`, `tests/regression/reply_restore.c`, `tests/regression/restore_client_load.c`, `tests/regression/view_change_minimum.c`, `tests/regression/dead_backup_apply.c`, `tests/fuzzy/cluster.c`
 
 ## Purpose
 
@@ -117,6 +117,11 @@ rules in [docs/vsr-api.md](../../vsr-api.md) "Indexed storage".
     not issued while its slot is held.
 14. **Nonces never repeat within an incarnation.** A nonce is the instance's
     incarnation and a counter that only increments.
+15. **No entry is accepted without room.** A proposal or a PREPARE's entry is
+    accepted only while the entries accepted and not yet emitted are fewer than
+    the host's last ROOM less the entries emitted since. A state transfer's
+    entries don't ask, but count
+    ([decisions/host-reports-room](../decisions/host-reports-room.md)).
 
 ## How it works
 
@@ -161,11 +166,28 @@ lower 32 bits: tags below `VSR_TAG_EXTENSION` (256) are the module's own,
 and tags at or above it go to the extension modules. A route load carries
 its route index in the tag's upper 32 bits.
 
+### Room
+
+`entry_room` and `client_room` hold what the host last reported, less what the
+core has emitted since; `UINT64_MAX`, the value at init, is no limit. A ROOM or
+CLIENT_ROOM event replaces the number. Emitting an APPEND takes its entries from
+`entry_room`, in `store_poll` and in `vsr_protocol_store`, and the clients its
+proposals brought from `client_room`. A number that would fall below 0 stays 0.
+
+What is accepted and not yet emitted is `[written_end, log_end)`. It is
+subtracted when a number is read, not kept, so a discarded proposal gives its
+place back, and a TRUNCATE gives none. `vsr_protocol_entry_room` asks whether
+`count` more entries may be accepted now, and `vsr_protocol_short` whether not
+one may. A proposal for a client with no known request marks its log slot
+(`new_client`), and `decide_route` counts the marks in that range
+([requests.md](requests.md) "Client routes").
+
 ### Preparation
 
 A proposal takes the slot at `log_end` (invariant 10), with the current
 epoch and view, and the request's payload lease. The route that proposed it
-waits.
+waits. Without room for one entry (invariant 15) nothing is proposed, no-ops
+included, and every route stays as it is until the next ROOM.
 
 On the primary, `network_poll` visits peers round-robin from `peer_cursor`,
 skipping itself and any peer with a send outstanding (`sending`). For a peer
@@ -202,15 +224,20 @@ wait for readiness. A batch starting beyond `log_end` is ignored; the retry
 brings the gap. Admission is atomic: a cached entry that differs fences the
 replica (invariant 3), and an entry at or beyond `log_end` whose slot holds
 an unstored entry makes the whole message `VSR_AGAIN` before anything is
-pinned. Admitted entries extend `log_end` and pin the message's lease, and
+pinned. Of the entries at or beyond `log_end` it takes only as many as there is
+room for, and drops the rest; its acknowledgment then makes the primary send
+them again. Admitted entries extend `log_end` and pin the message's lease, and
 those that are not no-ops enter the client cache as known requests; entries
 below `log_end` are skipped. An
 admitted entry whose lease cannot be retained fences the replica
 (`VSR_FAILURE_INVARIANT`). Admission does not arm `append_at`, so the
-backup's APPEND does not wait for a batch. A higher `committed` raises
-`desired_commit` and marks the hard state dirty, and every PREPARE that
+backup's APPEND does not wait for a batch. A higher `committed`, cut at
+`log_end - 1`, raises `desired_commit` and marks the hard state dirty, and every PREPARE that
 passes these checks, even one whose entries all lie below `log_end`,
-re-arms the election deadline and marks a PREPARE_OK due.
+re-arms the election deadline and marks a PREPARE_OK due. Dropping entries sets
+`cut_until` `view_timeout_ns` ahead. Until then a message past the log's end
+starts no catch-up (`vsr_protocol_cut`,
+[decisions/dropped-entries-are-no-gap](../decisions/dropped-entries-are-no-gap.md)).
 
 The backup sends PREPARE_OK with `stable_end - 1` whenever that passes what it
 last sent or its heartbeat is due, one at a time (invariant 6). The primary
@@ -355,7 +382,7 @@ completion once the replica is RETIRED.
   install a selected log, `vsr_protocol_store` and `vsr_protocol_hard` to
   persist it, `vsr_protocol_history_changed`, `vsr_protocol_configuration`,
   `vsr_protocol_available_bytes`, `vsr_protocol_nonce`,
-  `vsr_protocol_ready` and `vsr_protocol_emit`, and writes the frontiers,
+  `vsr_protocol_ready`, `vsr_protocol_cut` and `vsr_protocol_emit`, and writes the frontiers,
   `hard_sequence`, `hard_dirty`, `identity_pending`, `proposed_boundary` and
   `replay` directly. When it discards a log suffix it also moves each WAIT
   route at or beyond it to REPLY with NOT_PRIMARY. It owns boot from the
@@ -446,6 +473,8 @@ commitment is inconsistent storage.
   and after restart, ordering, routing, boundary BUSY, client queries,
   shared routes, payload backpressure and `batch_delay_ns`, whose deadline
   is not reported while no operation slot is free.
+- `tests/integration/room.c`: a primary and a backup short of room, what each
+  number counts, `LIMIT`, and both events in every state (invariant 15).
 - `tests/integration/failures.c`: each load status and inconsistent load
   result, boot load retry, absent store and identity mismatch.
 - `tests/integration/lifecycle.c`: every operation reached through protocol
@@ -472,6 +501,9 @@ commitment is inconsistent storage.
 
 ## Known limits
 
+- **A request short of room can wait for ever.** It holds its route and its
+  payload until the host reports room, so `pending_requests` of them keep new
+  requests and queries out.
 - **Each change of commitment pauses the pipeline.** Readiness requires a
   clean, safe hard state, so after every commit advance the primary neither
   proposes nor sends until the HARD_STATE carrying it is safe, which under

@@ -147,6 +147,7 @@ void vsr_protocol_init(struct vsr *v, void *memory, size_t size)
     p->results_lease = VSR_INDEX_NONE;
     p->heartbeat_at = p->election_at = p->retry_at = p->append_at =
         p->boundary_at = VSR_NO_DEADLINE;
+    p->entry_room = p->client_room = UINT64_MAX;
     for (uint32_t i = 0; i < v->options.limits.log_cache_entries; ++i)
         p->log[i].lease = VSR_INDEX_NONE;
     for (uint32_t i = 0; i < v->options.limits.pending_requests; ++i) {
@@ -293,6 +294,7 @@ bool vsr_protocol_log_put(struct vsr *v, const struct vsr_entry *entry,
     s->sequence = sequence;
     s->lease = lease;
     s->used = true;
+    s->new_client = false;
     if (entry->type == VSR_REQUEST_RECONFIGURE &&
         entry->epoch == v->status.epoch)
         p->proposed_boundary = entry->op;
@@ -398,6 +400,7 @@ void vsr_protocol_normal(struct vsr *v)
     p->heartbeat_at = vsr_after(v, v->options.heartbeat_ns);
     p->election_at = vsr_after(v, v->options.view_timeout_ns);
     p->boundary_at = VSR_NO_DEADLINE;
+    p->cut_until = 0;
     for (uint32_t i = 0; i < p->current.count; ++i) {
         p->peers[i].prepared = 0;
         p->peers[i].sent = 0;
@@ -510,6 +513,57 @@ static bool hard_next(struct vsr *v, uint64_t end, struct vsr_hard_state *hard)
            !vsr_epoch_equal(hard->epoch, last->epoch);
 }
 
+/* An emitted STORE uses count of the room the host reported, or all of it: a
+ * transfer doesn't ask, and the host may have lowered its number meanwhile. */
+static void take_room(uint64_t *room, uint64_t count)
+{
+    if (*room != UINT64_MAX)
+        *room -= count < *room ? count : *room;
+}
+
+/* Entries accepted and not yet emitted whose client is new to the store. */
+static uint32_t new_clients(const struct vsr *v, uint64_t first, uint64_t end)
+{
+    uint32_t count = 0;
+    for (uint64_t n = first; n < end; ++n) {
+        const struct vsr_log_slot *s = vsr_protocol_log_find(v, n);
+        if (s != NULL && s->new_client)
+            ++count;
+    }
+    return count;
+}
+
+static uint64_t entries_left(const struct vsr *v)
+{
+    const struct vsr_protocol *p = vsr_protocol_const(v);
+    const uint64_t accepted = p->log_end - p->written_end;
+    if (p->entry_room == UINT64_MAX)
+        return UINT64_MAX;
+    return p->entry_room > accepted ? p->entry_room - accepted : 0;
+}
+
+bool vsr_protocol_entry_room(const struct vsr *v, uint32_t count)
+{
+    return entries_left(v) >= count;
+}
+
+bool vsr_protocol_short(const struct vsr *v)
+{
+    return !vsr_protocol_entry_room(v, 1);
+}
+
+static bool another_client(const struct vsr *v)
+{
+    const struct vsr_protocol *p = vsr_protocol_const(v);
+    return p->client_room == UINT64_MAX ||
+           p->client_room > new_clients(v, p->written_end, p->log_end);
+}
+
+bool vsr_protocol_cut(const struct vsr *v)
+{
+    return v->now < vsr_protocol_const(v)->cut_until;
+}
+
 static bool store_poll(struct vsr *v)
 {
     struct vsr_protocol *p = vsr_protocol(v);
@@ -594,6 +648,9 @@ static bool store_poll(struct vsr *v)
     for (uint32_t i = 0; i < appended; ++i)
         vsr_protocol_log_find(v, p->written_end + i)->sequence =
             p->next_sequence;
+    take_room(&p->entry_room, appended);
+    take_room(&p->client_room,
+              new_clients(v, p->written_end, p->written_end + appended));
     p->written_end += appended;
     if (p->written_end == p->log_end)
         p->append_at = VSR_NO_DEADLINE;
@@ -701,9 +758,12 @@ bool vsr_protocol_store(struct vsr *v, const struct vsr_change *changes,
     /* Mirror the store's retained range so the readable frontier can follow
      * this transaction the moment it is readable, before it is durable. */
     uint64_t begin = 0;
+    uint64_t appended = 0;
     bool restores = false;
     for (uint32_t i = 0; i < count; ++i) {
-        if (changes[i].type == VSR_STORE_TRIM) {
+        if (changes[i].type == VSR_STORE_APPEND) {
+            appended = changes[i].count;
+        } else if (changes[i].type == VSR_STORE_TRIM) {
             begin = changes[i].first;
         } else if (changes[i].type == VSR_STORE_RESTORE_CHECKPOINT) {
             const struct vsr_checkpoint *checkpoint = changes[i].data;
@@ -714,6 +774,7 @@ bool vsr_protocol_store(struct vsr *v, const struct vsr_change *changes,
     if (!vsr_protocol_emit(v, VSR_OP_STORE, 0, VSR_TAG_STORE, &store, leases,
                            lease_count, 0))
         return false;
+    take_room(&p->entry_room, appended);
     for (uint32_t i = 0; i < count; ++i)
         if (changes[i].type == VSR_STORE_HARD_STATE)
             hard_issue(v, changes[i].data);
@@ -779,7 +840,7 @@ static bool proposal_room(struct vsr *v)
     /* This fence survives cache eviction of an uncommitted boundary. */
     if (p->proposed_boundary != 0)
         return false;
-    return true;
+    return vsr_protocol_entry_room(v, 1);
 }
 
 bool vsr_protocol_noop(struct vsr *v)
@@ -1000,6 +1061,8 @@ static bool decide_route(struct vsr *v, struct vsr_route *r)
                ((const struct vsr_check_epoch *)r->request.body)->epoch >
                    r->request.epoch) {
         route_reply(r, VSR_REPLY_INVALID);
+    } else if (latest == 0 && !another_client(v)) {
+        route_reply(r, VSR_REPLY_LIMIT);
     } else {
         if (!proposal_room(v))
             return false;
@@ -1011,6 +1074,7 @@ static bool decide_route(struct vsr *v, struct vsr_route *r)
             return false;
         if (p->log_end == p->written_end && v->options.batch_delay_ns != 0)
             p->append_at = vsr_after(v, v->options.batch_delay_ns);
+        vsr_protocol_log_find(v, entry.op)->new_client = latest == 0;
         p->log_end++;
         r->op = entry.op;
         r->state = VSR_ROUTE_WAIT;
@@ -1355,9 +1419,18 @@ static int normal_message(struct vsr *v, const struct vsr_message *m,
     uint64_t first = prepare->batch.entries[0].op;
     if (first > p->log_end)
         return VSR_OK;
+    /* Only the new entries that fit are taken. The primary sends the rest again
+     * after retry_ns, from the position this replica acknowledges. */
+    const uint64_t room = entries_left(v), known_end = p->log_end;
+    uint64_t end = first + prepare->batch.count;
+    const bool cut = end > known_end && end - known_end > room;
+    if (cut)
+        end = known_end + room;
     /* Admission is atomic: verify every replacement and cache slot before pins. */
     for (uint32_t i = 0; i < prepare->batch.count; ++i) {
         const struct vsr_entry *entry = &prepare->batch.entries[i];
+        if (entry->op >= end)
+            break;
         struct vsr_log_slot *s = vsr_protocol_log_find(v, entry->op);
         if (s != NULL && !vsr_entry_equal(&s->entry, entry)) {
             vsr_fail(v, VSR_FAILURE_INVARIANT, NULL, VSR_IO_OK);
@@ -1372,6 +1445,8 @@ static int normal_message(struct vsr *v, const struct vsr_message *m,
     }
     for (uint32_t i = 0; i < prepare->batch.count; ++i) {
         const struct vsr_entry *entry = &prepare->batch.entries[i];
+        if (entry->op >= end)
+            break;
         if (entry->op < p->log_end)
             continue;
         if (!vsr_protocol_log_put(v, entry, lease, 0)) {
@@ -1382,10 +1457,14 @@ static int normal_message(struct vsr *v, const struct vsr_message *m,
         if (entry->type != VSR_REQUEST_NOOP)
             remember(v, entry->request, entry->op, false);
     }
-    if (prepare->committed > p->desired_commit) {
-        p->desired_commit = prepare->committed;
+    const uint64_t committed =
+        prepare->committed < p->log_end ? prepare->committed : p->log_end - 1;
+    if (committed > p->desired_commit) {
+        p->desired_commit = committed;
         p->hard_dirty = true;
     }
+    if (cut)
+        p->cut_until = vsr_after(v, v->options.view_timeout_ns);
     p->peers[p->self].heartbeat = true;
     p->election_at = vsr_after(v, v->options.view_timeout_ns);
     return VSR_OK;
@@ -1427,6 +1506,12 @@ int vsr_protocol_event(struct vsr *v, const struct vsr_event *event,
         return normal_message(v, event->data, lease);
     case VSR_EVENT_CHECKPOINT:
         p->checkpoint_requested = true;
+        return VSR_OK;
+    case VSR_EVENT_ROOM:
+        p->entry_room = event->id;
+        return VSR_OK;
+    case VSR_EVENT_CLIENT_ROOM:
+        p->client_room = event->id;
         return VSR_OK;
     default:
         return VSR_OK;

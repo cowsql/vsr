@@ -164,8 +164,9 @@ so an entry of the current view has committed, whether a client command
 or a NOOP. If not, and no NOOP was proposed yet, it proposes one
 through `vsr_protocol_noop` and records its op in `noop_op`. The proposal
 is declined under the same conditions as a client request's (no room in
-the log cache, a proposed epoch boundary not yet committed); a declined
-NOOP is tried again on a later poll. Commit progress then drives the next
+the log cache or, as the host reported it, in the store; a proposed epoch
+boundary not yet committed); a declined NOOP is tried again on a later poll, and
+the read waits. Commit progress then drives the next
 poll, which finds the view established.
 
 ### Rounds
@@ -431,8 +432,9 @@ longer calls the module.
   `READ_READY` outstanding and drains it to STOPPED; `failure_matrix`
   completes one with every failure status and sees no failure latched.
 - `tests/fuzzy/scenario.c`, run by `tests/fuzzy/cluster`,
-  `tests/fuzzy/cluster_extended`, `tests/fuzzy/cluster_late_votes` and
-  `tests/fuzzy/cluster_late_membership`: the scheduler issues read barriers, and with profile flag 64 issues them right
+  `tests/fuzzy/cluster_extended`, `tests/fuzzy/cluster_late_votes`,
+  `tests/fuzzy/cluster_late_membership` and `tests/fuzzy/cluster_room`: the
+  scheduler issues read barriers, and with profile flag 64 issues them right
   before crashes, partitions and time advances. Every fence must satisfy
   `min_op`, a linearizable fence must cover the commitment at admission,
   and it must come from the primary of its epoch and view. The cluster
@@ -453,6 +455,9 @@ longer calls the module.
 - STOP, or a latched failure, frees admitted reads without a reply.
 - Before the first `TIME` event no read deadline expires and no probe is
   sent again, so a lost probe holds its round until time is set.
+- A linearizable read that needs the view's first NOOP waits until the store has
+  room for that entry, or until its deadline. On an established primary, and for
+  a causal read, room doesn't matter.
 - A causal read waits on its own replica until `min_op` is applied there.
   A read with no deadline on a replica that never applies `min_op` waits
   until the view, epoch or state changes, or the replica stops.

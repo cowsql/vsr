@@ -10,7 +10,7 @@ readable-not-durable. Only a SYNC waits for the writes and a flush.
 A STORE never waits for its own write. It is held only when the store
 can't take its record yet:
 
-- the record would overwrite unwritten ring bytes, or unwritten bytes
+- the record would overwrite ring bytes not on media, or unwritten bytes
   exceed `write_behind_bytes` (decisions/tail-ring);
 - it needs a segment slot that is not free yet (decisions/freeing-floor);
 - its TRUNCATE removes more ops than the versions table has free rows
@@ -20,7 +20,9 @@ can't take its record yet:
 - the log is still being created (decisions/recover-missing-log);
 - an earlier STORE is held.
 
-Those holds are the only times storage latency reaches the core.
+Those holds are the only times storage latency reaches the core. While the
+disk is full or fails, the first one lasts until it works again
+(decisions/store-waits-for-disk).
 
 Why: readable-not-durable is what the core's STORE asks for. In replicated
 mode the core never issues SYNC, so this takes the disk off the PREPARE_OK

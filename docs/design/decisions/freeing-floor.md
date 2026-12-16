@@ -26,8 +26,6 @@ media: `flushed`, or `written` in DSYNC mode.
 - A base change above it keeps the older base in the floor until then, and
   it is the older base that a CLIENTS change must be above. A change that
   lowers the base lowers the floor at once.
-- In memory-only mode (CONTINUE after a write error) nothing is written
-  any more, so every term applies at once.
 
 A freed slot is reused only once the superblock naming the new start
 segment is on media.
@@ -37,18 +35,22 @@ segment is on media.
 - In FDATASYNC mode it is then `FLUSHING` until a flush issued after that
   completion completes. The store issues that flush on its own behalf, as
   soon as none is out, without waiting for a SYNC's target. A flush in
-  flight at the completion doesn't count.
-- An O_DSYNC write is on media at its completion. In memory-only mode the
-  slot is free at once, and the write error that enters that mode frees
-  the `FREEING` and `FLUSHING` slots.
+  flight at the completion doesn't count. When the flush fails the slot is
+  `FREEING` again: the superblock may be lost, and one is written again.
+- An O_DSYNC write is on media at its completion.
 
-A STORE that needs a slot frees first, then in memory-only mode takes a
-slot of the table beyond the file, then grows the file, then holds:
-while a slot is `FREEING` or `FLUSHING`, or while a RECLAIM or base term
-waits for the media (asking for a flush when one would advance it). It
-fails `FAILED` only when nothing can free. The code fails it sooner, while
-a capture or a queued load keeps the slot that would free
-(open/store-slot-fail-transient-holds).
+A STORE that needs a slot frees first, then grows the file, then holds while
+anything under way can free a slot without a later STORE:
+
+- a growth, one that waits for the disk included;
+- a slot that is `FREEING` or `FLUSHING`;
+- a RECLAIM or base term that waits for the media (the store asks for a flush
+  when one would advance it);
+- a capture, a queued load or unwritten bytes that keep a sealed slot below
+  the floor's other terms.
+
+It fails `FAILED` only when there is none of them: no STORE after it can
+run, so nothing would ever free a slot.
 
 The client table is one table holding, per client, the completed record,
 the retained entry and the in-flight state. It is recovered from
@@ -73,6 +75,10 @@ Why:
   another segment: `CORRUPT` with nothing acknowledged lost.
 - The store's flush can't wait for a SYNC's target: that SYNC may name the
   STORE held for this very slot.
+- A capture and a load end whatever the core does. Failing a STORE while one
+  of them keeps the slot would fence a replica that has room a moment later.
+- A STORE that waited with nothing under way would hang the replica for ever,
+  with no reason in its status. It fails, and `failure` says why.
 - A crash brings back any revision from the sequence on media on, and the
   recovered row must serve its whole log and every client's record. A
   RECLAIM or PUBLISH above that sequence would otherwise free the records
