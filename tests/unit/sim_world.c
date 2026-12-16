@@ -26,7 +26,8 @@
  * The simulated world (docs/design/sim.md): the clock
  * and its faults, advance ordering and its -1 return, reproducibility of a
  * fault-heavy scenario across two worlds with one seed, partitions, the
- * crash model at block granularity, directory operations, inspection, the
+ * crash model at block granularity and over names
+ * (decisions/sim-crash-loses-names), directory operations, inspection, the
  * lifetime rules of decisions/executor-close-and-unregister (CLOSE never
  * completes pending records, ring unregistration under a pending receive),
  * and the two aborts the world promises: an ownership violation and a stale
@@ -251,6 +252,17 @@ static int32_t fsync_fd(struct vsr_sim *sim, struct vsr_io_executor ex, int fd)
     struct vsr_io_sqe sqe = make_sqe(VSR_IO_SQE_FSYNC, fd, 0x5A);
 
     return run(sim, ex, &sqe).result;
+}
+
+/* Makes the name changes completed so far in the directory durable. */
+static void fsync_dir(struct vsr_sim *sim, struct vsr_io_executor ex,
+                      const char *path)
+{
+    int fd = open_at(sim, ex, VSR_SIM_ROOT, path, O_RDONLY | O_DIRECTORY);
+
+    CHECK(fd >= 0);
+    CHECK(fsync_fd(sim, ex, fd) == 0);
+    CHECK(close_fd(sim, ex, fd) == 0);
 }
 
 static int32_t mkdir_at(struct vsr_sim *sim, struct vsr_io_executor ex,
@@ -1026,6 +1038,7 @@ static void crash_scenario(uint32_t keep_ppm, bool expect_keep)
     fill(again, BLOCK, 0xEE);
     fd = open_at(sim, ex, VSR_SIM_ROOT, "log", O_CREAT | O_RDWR);
     CHECK(fd >= 0);
+    fsync_dir(sim, ex, "/");
     CHECK(write_at(sim, ex, fd, 0, blocks[0], BLOCK) == (int32_t)BLOCK);
     CHECK(write_at(sim, ex, fd, BLOCK, blocks[1], BLOCK) == (int32_t)BLOCK);
     CHECK(fsync_fd(sim, ex, fd) == 0);
@@ -1122,6 +1135,7 @@ static void test_crash_model(void)
     }
     fd = open_at(sim, ex, VSR_SIM_ROOT, "torn", O_CREAT | O_RDWR);
     CHECK(fd >= 0);
+    fsync_dir(sim, ex, "/");
     CHECK(write_at(sim, ex, fd, 0, blocks[0], 8 * BLOCK) ==
           (int32_t)(8 * BLOCK));
     vsr_sim_crash(sim, 0);
@@ -1169,6 +1183,7 @@ static void test_crash_model(void)
         CHECK(write_at(sim, ex, sync_fd, 0, blocks[2], BLOCK) ==
               (int32_t)BLOCK);
     }
+    fsync_dir(sim, ex, "/");
     vsr_sim_crash(sim, 0);
     CHECK(vsr_sim_file_read(sim, 0, "order", 0, got, BLOCK, &read) == 0);
     CHECK(memcmp(got, blocks[0], BLOCK) == 0);
@@ -1178,8 +1193,8 @@ static void test_crash_model(void)
     CHECK(memcmp(got, blocks[2], BLOCK) == 0);
     vsr_sim_destroy(sim);
 
-    /* A crash keeps names that were unlinked while open only until the
-     * crash; a WRITE whose latency has not elapsed is lost entirely. */
+    /* A file unlinked while open goes at a crash that keeps the removal; a
+     * WRITE whose latency has not elapsed is lost entirely. */
     faults.disk.unsynced_keep_ppm = 1000000;
     faults.disk.latency_min_ns = 10 * MS;
     faults.disk.latency_max_ns = 10 * MS;
@@ -1200,6 +1215,626 @@ static void test_crash_model(void)
     CHECK(vsr_sim_dir_count(sim, 0, ".", &zero) == 0 && zero == 1);
     CHECK(vsr_sim_file_size(sim, 0, "late", &size) == 0 && size == 0);
     vsr_sim_destroy(sim);
+}
+
+/* ------------------------------------------------------------------------
+ * Crash model: names (decisions/sim-crash-loses-names)
+ * --------------------------------------------------------------------- */
+
+#define KEEP_ALL 1000000u
+#define KEEP_HALF 500000u
+
+static struct vsr_sim *names_world(uint64_t world_seed, uint32_t keep_ppm)
+{
+    struct vsr_sim_faults faults;
+
+    memset(&faults, 0, sizeof(faults));
+    faults.disk.unsynced_keep_ppm = keep_ppm;
+    return make_world(world_seed, 1, &faults);
+}
+
+/* Creates path with `blocks` durable blocks of `value`. Its name stays at
+ * risk. */
+static void put(struct vsr_sim *sim, struct vsr_io_executor ex,
+                const char *path, uint32_t blocks, unsigned char value)
+{
+    unsigned char bytes[BLOCK];
+    int fd = open_at(sim, ex, VSR_SIM_ROOT, path,
+                     O_CREAT | O_EXCL | O_RDWR | O_DSYNC);
+
+    CHECK(fd >= 0);
+    fill(bytes, BLOCK, value);
+    for (uint32_t b = 0; b < blocks; ++b) {
+        CHECK(write_at(sim, ex, fd, b * BLOCK, bytes, BLOCK) == (int32_t)BLOCK);
+    }
+    CHECK(close_fd(sim, ex, fd) == 0);
+}
+
+/* Whether path is a file of exactly `blocks` blocks of `value`. */
+static bool holds(const struct vsr_sim *sim, const char *path, uint32_t blocks,
+                  unsigned char value)
+{
+    unsigned char got[BLOCK];
+    uint64_t size = 0;
+    size_t read = 0;
+
+    if (vsr_sim_file_size(sim, 0, path, &size) != 0 || size != blocks * BLOCK) {
+        return false;
+    }
+    for (uint32_t b = 0; b < blocks; ++b) {
+        CHECK(vsr_sim_file_read(sim, 0, path, b * BLOCK, got, BLOCK, &read) ==
+              0);
+        if (read != BLOCK || !all_bytes(got, BLOCK, value)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool is_dir(const struct vsr_sim *sim, const char *path)
+{
+    uint32_t count;
+
+    return vsr_sim_dir_count(sim, 0, path, &count) == 0;
+}
+
+static bool missing(const struct vsr_sim *sim, const char *path)
+{
+    uint32_t count;
+
+    return vsr_sim_dir_count(sim, 0, path, &count) == -ENOENT;
+}
+
+static uint32_t names_in(const struct vsr_sim *sim, const char *path)
+{
+    uint32_t count = 0;
+
+    CHECK(vsr_sim_dir_count(sim, 0, path, &count) == 0);
+    return count;
+}
+
+/* What code that replaces, moves or removes files sees of a missing
+ * directory fsync: nothing unsynced survives. */
+static void test_crash_names(void)
+{
+    struct vsr_sim *sim = names_world(seed, 0);
+    struct vsr_io_executor ex = vsr_sim_executor(sim, 0);
+    unsigned char bytes[BLOCK];
+    unsigned char got[BLOCK];
+    size_t read = 0;
+    int fd;
+
+    /* A created file goes, though its bytes were fsynced and it is open. */
+    fd = open_at(sim, ex, VSR_SIM_ROOT, "a", O_CREAT | O_RDWR);
+    fill(bytes, BLOCK, 0x11);
+    CHECK(write_at(sim, ex, fd, 0, bytes, BLOCK) == (int32_t)BLOCK);
+    CHECK(fsync_fd(sim, ex, fd) == 0);
+    CHECK(mkdir_at(sim, ex, "d") == 0);
+    vsr_sim_crash(sim, 0);
+    CHECK(names_in(sim, "/") == 0);
+    ex = vsr_sim_restart(sim, 0);
+    CHECK(open_at(sim, ex, VSR_SIM_ROOT, "a", O_RDWR) == -ENOENT);
+
+    /* A rename goes back to the old name. */
+    put(sim, ex, "a", 1, 0x21);
+    fsync_dir(sim, ex, "/");
+    CHECK(rename_at(sim, ex, "a", "b") == 0);
+    vsr_sim_crash(sim, 0);
+    CHECK(holds(sim, "a", 1, 0x21) && missing(sim, "b"));
+    ex = vsr_sim_restart(sim, 0);
+
+    /* A rename over a file brings both back, each with its own bytes. */
+    put(sim, ex, "b", 2, 0x22);
+    fsync_dir(sim, ex, "/");
+    CHECK(rename_at(sim, ex, "a", "b") == 0);
+    CHECK(holds(sim, "b", 1, 0x21) && names_in(sim, "/") == 1);
+    vsr_sim_crash(sim, 0);
+    CHECK(holds(sim, "a", 1, 0x21) && holds(sim, "b", 2, 0x22));
+    CHECK(names_in(sim, "/") == 2);
+    ex = vsr_sim_restart(sim, 0);
+
+    /* Once the directory is fsynced, the replaced file never comes back. */
+    CHECK(rename_at(sim, ex, "a", "b") == 0);
+    fsync_dir(sim, ex, "/");
+    vsr_sim_crash(sim, 0);
+    CHECK(holds(sim, "b", 1, 0x21) && names_in(sim, "/") == 1);
+    ex = vsr_sim_restart(sim, 0);
+
+    /* A new file under a removed one's name, then the fsync. */
+    CHECK(unlink_at(sim, ex, "b", 0) == 0);
+    put(sim, ex, "b", 1, 0x23);
+    fsync_dir(sim, ex, "/");
+    vsr_sim_crash(sim, 0);
+    CHECK(holds(sim, "b", 1, 0x23) && names_in(sim, "/") == 1);
+    ex = vsr_sim_restart(sim, 0);
+
+    /* A removed file comes back with what its blocks keep: the synced block
+     * and, for what was written after, zeros. */
+    fd = open_at(sim, ex, VSR_SIM_ROOT, "b", O_RDWR);
+    CHECK(write_at(sim, ex, fd, BLOCK, bytes, BLOCK) == (int32_t)BLOCK);
+    CHECK(unlink_at(sim, ex, "b", 0) == 0);
+    CHECK(write_at(sim, ex, fd, 0, bytes, BLOCK) == (int32_t)BLOCK);
+    CHECK(close_fd(sim, ex, fd) == 0);
+    CHECK(missing(sim, "b"));
+    vsr_sim_crash(sim, 0);
+    CHECK(vsr_sim_file_read(sim, 0, "b", 0, got, BLOCK, &read) == 0);
+    CHECK(read == BLOCK && all_bytes(got, BLOCK, 0x23));
+    CHECK(vsr_sim_file_read(sim, 0, "b", BLOCK, got, BLOCK, &read) == 0);
+    CHECK(read == BLOCK && all_bytes(got, BLOCK, 0));
+    ex = vsr_sim_restart(sim, 0);
+
+    /* A removed directory comes back under the same rules, open or not. */
+    CHECK(mkdir_at(sim, ex, "d") == 0);
+    CHECK(mkdir_at(sim, ex, "e") == 0);
+    put(sim, ex, "d/f", 1, 0x24);
+    fsync_dir(sim, ex, "/");
+    fsync_dir(sim, ex, "d");
+    CHECK(open_at(sim, ex, VSR_SIM_ROOT, "d", O_RDONLY | O_DIRECTORY) >= 0);
+    CHECK(unlink_at(sim, ex, "d/f", 0) == 0);
+    CHECK(unlink_at(sim, ex, "d", AT_REMOVEDIR) == 0);
+    CHECK(unlink_at(sim, ex, "e", AT_REMOVEDIR) == 0);
+    CHECK(names_in(sim, "/") == 1);
+    vsr_sim_crash(sim, 0);
+    CHECK(holds(sim, "d/f", 1, 0x24) && is_dir(sim, "e"));
+    CHECK(names_in(sim, "/") == 3);
+    vsr_sim_destroy(sim);
+
+    /* Everything survives at 1000000, and nothing is drawn. */
+    {
+        struct vsr_sim *twin = names_world(seed, KEEP_ALL);
+
+        sim = names_world(seed, KEEP_ALL);
+        ex = vsr_sim_executor(sim, 0);
+        put(sim, ex, "a", 1, 0x31);
+        CHECK(mkdir_at(sim, ex, "d") == 0);
+        CHECK(rename_at(sim, ex, "a", "d/a") == 0);
+        put(sim, ex, "b", 1, 0x32);
+        CHECK(unlink_at(sim, ex, "b", 0) == 0);
+        vsr_sim_crash(sim, 0);
+        CHECK(holds(sim, "d/a", 1, 0x31) && names_in(sim, "/") == 1);
+        CHECK(vsr_sim_random(sim) == vsr_sim_random(twin));
+        vsr_sim_destroy(twin);
+        vsr_sim_destroy(sim);
+    }
+}
+
+/* Which FSYNC covers which change. */
+static void test_crash_names_fsync(void)
+{
+    struct vsr_sim_faults faults;
+    struct vsr_sim *sim;
+    struct vsr_io_executor ex;
+    struct vsr_io_sqe sqes[2];
+    struct vsr_io_cqe cqes[2];
+    int root;
+    int dir;
+
+    /* One out when a change completes doesn't cover it, though it ends
+     * later; it covers the change that had completed. */
+    memset(&faults, 0, sizeof(faults));
+    faults.disk.latency_min_ns = 1 * MS;
+    faults.disk.latency_max_ns = 1 * MS;
+    faults.disk.fsync_min_ns = 5 * MS;
+    faults.disk.fsync_max_ns = 5 * MS;
+    sim = make_world(seed, 1, &faults);
+    ex = vsr_sim_executor(sim, 0);
+    root = open_at(sim, ex, VSR_SIM_ROOT, "/", O_RDONLY | O_DIRECTORY);
+    CHECK(mkdir_at(sim, ex, "before") == 0);
+    sqes[0] = make_sqe(VSR_IO_SQE_FSYNC, root, 0x90);
+    sqes[1] = make_sqe(VSR_IO_SQE_MKDIRAT, VSR_SIM_ROOT, 0x91);
+    sqes[1].addr = "after";
+    submit(ex, sqes, 2);
+    (void)settle(sim);
+    CHECK(reap(ex, cqes, 2) == 2);
+    CHECK(cqes[0].user_data == 0x91 && cqes[0].result == 0);
+    CHECK(cqes[1].user_data == 0x90 && cqes[1].result == 0);
+    CHECK(is_dir(sim, "after"));
+    vsr_sim_crash(sim, 0);
+    CHECK(is_dir(sim, "before") && missing(sim, "after"));
+    ex = vsr_sim_restart(sim, 0);
+
+    /* One still out at the crash covers nothing. */
+    root = open_at(sim, ex, VSR_SIM_ROOT, "/", O_RDONLY | O_DIRECTORY);
+    CHECK(mkdir_at(sim, ex, "after") == 0);
+    sqes[0] = make_sqe(VSR_IO_SQE_FSYNC, root, 0x92);
+    submit(ex, sqes, 1);
+    vsr_sim_crash(sim, 0);
+    CHECK(is_dir(sim, "before") && missing(sim, "after"));
+    vsr_sim_destroy(sim);
+
+    /* One that fails covers nothing, nor does one of another directory. */
+    sim = names_world(seed, 0);
+    ex = vsr_sim_executor(sim, 0);
+    CHECK(mkdir_at(sim, ex, "d") == 0);
+    fsync_dir(sim, ex, "/");
+    root = open_at(sim, ex, VSR_SIM_ROOT, "/", O_RDONLY | O_DIRECTORY);
+    dir = open_at(sim, ex, VSR_SIM_ROOT, "d", O_RDONLY | O_DIRECTORY);
+    put(sim, ex, "a", 1, 0x41);
+    memset(&faults, 0, sizeof(faults));
+    faults.disk.error_ppm = 1000000;
+    vsr_sim_set_faults(sim, &faults);
+    CHECK(fsync_fd(sim, ex, root) == -EIO);
+    faults.disk.error_ppm = 0;
+    vsr_sim_set_faults(sim, &faults);
+    CHECK(fsync_fd(sim, ex, dir) == 0);
+    vsr_sim_crash(sim, 0);
+    CHECK(is_dir(sim, "d") && names_in(sim, "/") == 1);
+    ex = vsr_sim_restart(sim, 0);
+
+    /* One of either directory covers a rename between two. */
+    put(sim, ex, "a", 1, 0x42);
+    put(sim, ex, "b", 1, 0x43);
+    fsync_dir(sim, ex, "/");
+    CHECK(rename_at(sim, ex, "a", "d/a") == 0);
+    fsync_dir(sim, ex, "d");
+    vsr_sim_crash(sim, 0);
+    CHECK(holds(sim, "d/a", 1, 0x42) && missing(sim, "a"));
+    ex = vsr_sim_restart(sim, 0);
+    CHECK(rename_at(sim, ex, "b", "d/b") == 0);
+    fsync_dir(sim, ex, "/");
+    vsr_sim_crash(sim, 0);
+    CHECK(holds(sim, "d/b", 1, 0x43) && missing(sim, "b"));
+    ex = vsr_sim_restart(sim, 0);
+
+    /* A durable change makes the ones it builds on durable: the creation of
+     * its directory, and the earlier changes of its name. Nothing else. */
+    CHECK(mkdir_at(sim, ex, "n") == 0);
+    put(sim, ex, "other", 1, 0x44);
+    put(sim, ex, "c", 1, 0x45);
+    CHECK(rename_at(sim, ex, "c", "n/c") == 0);
+    put(sim, ex, "c", 1, 0x46);
+    fsync_dir(sim, ex, "n");
+    vsr_sim_crash(sim, 0);
+    CHECK(holds(sim, "n/c", 1, 0x45));
+    CHECK(missing(sim, "c") && missing(sim, "other"));
+    ex = vsr_sim_restart(sim, 0);
+
+    /* So does the durable removal of a directory: what was removed inside
+     * it doesn't come back, under a new directory of that name either. */
+    CHECK(unlink_at(sim, ex, "n/c", 0) == 0);
+    CHECK(unlink_at(sim, ex, "n", AT_REMOVEDIR) == 0);
+    fsync_dir(sim, ex, "/");
+    CHECK(mkdir_at(sim, ex, "n") == 0);
+    fsync_dir(sim, ex, "/");
+    vsr_sim_crash(sim, 0);
+    CHECK(names_in(sim, "n") == 0);
+    vsr_sim_destroy(sim);
+}
+
+/* The used bytes follow the files, seen through the capacity. */
+static void test_crash_names_space(void)
+{
+    struct vsr_sim_faults faults;
+    struct vsr_sim *sim;
+    struct vsr_io_executor ex;
+    unsigned char bytes[4 * BLOCK];
+    int removed;
+    int fd;
+
+    memset(&faults, 0, sizeof(faults));
+    faults.disk.capacity_bytes = 4 * BLOCK;
+    sim = make_world(seed, 1, &faults);
+    ex = vsr_sim_executor(sim, 0);
+    fill(bytes, sizeof(bytes), 0x51);
+    CHECK(mkdir_at(sim, ex, "d") == 0);
+    put(sim, ex, "a", 2, 0x52);
+    fsync_dir(sim, ex, "/");
+
+    /* A removed file counts until its last descriptor closes. */
+    fd = open_at(sim, ex, VSR_SIM_ROOT, "d/b", O_CREAT | O_RDWR | O_DSYNC);
+    fsync_dir(sim, ex, "d");
+    removed = open_at(sim, ex, VSR_SIM_ROOT, "a", O_RDWR);
+    CHECK(unlink_at(sim, ex, "a", 0) == 0);
+    CHECK(write_at(sim, ex, fd, 0, bytes, 3 * BLOCK) == -ENOSPC);
+    CHECK(close_fd(sim, ex, removed) == 0);
+    CHECK(write_at(sim, ex, fd, 0, bytes, 3 * BLOCK) == 3 * (int32_t)BLOCK);
+
+    /* The crash brings it back, past the capacity: five blocks of four. */
+    vsr_sim_crash(sim, 0);
+    CHECK(holds(sim, "a", 2, 0x52) && holds(sim, "d/b", 3, 0x51));
+    ex = vsr_sim_restart(sim, 0);
+    fd = open_at(sim, ex, VSR_SIM_ROOT, "d/b", O_RDWR | O_DSYNC);
+    CHECK(write_at(sim, ex, fd, 3 * BLOCK, bytes, BLOCK) == -ENOSPC);
+
+    /* Removed again, it leaves room for one block, and its removal becoming
+     * durable takes nothing more off. */
+    CHECK(unlink_at(sim, ex, "a", 0) == 0);
+    CHECK(write_at(sim, ex, fd, 3 * BLOCK, bytes, 2 * BLOCK) == -ENOSPC);
+    fsync_dir(sim, ex, "/");
+    CHECK(write_at(sim, ex, fd, 3 * BLOCK, bytes, 2 * BLOCK) == -ENOSPC);
+    CHECK(write_at(sim, ex, fd, 3 * BLOCK, bytes, BLOCK) == (int32_t)BLOCK);
+    CHECK(close_fd(sim, ex, fd) == 0);
+
+    /* A removal while open, lost or kept, counts the file once. */
+    removed = open_at(sim, ex, VSR_SIM_ROOT, "d/b", O_RDWR);
+    CHECK(unlink_at(sim, ex, "d/b", 0) == 0);
+    vsr_sim_crash(sim, 0);
+    CHECK(holds(sim, "d/b", 4, 0x51));
+    ex = vsr_sim_restart(sim, 0);
+    removed = open_at(sim, ex, VSR_SIM_ROOT, "d/b", O_RDWR);
+    CHECK(unlink_at(sim, ex, "d/b", 0) == 0);
+    fsync_dir(sim, ex, "d");
+    fd = open_at(sim, ex, VSR_SIM_ROOT, "c", O_CREAT | O_RDWR);
+    CHECK(write_at(sim, ex, fd, 0, bytes, BLOCK) == -ENOSPC);
+    vsr_sim_crash(sim, 0);
+    ex = vsr_sim_restart(sim, 0);
+
+    /* The blocks of a lost create are free. */
+    put(sim, ex, "c", 4, 0x53);
+    vsr_sim_crash(sim, 0);
+    CHECK(missing(sim, "c"));
+    ex = vsr_sim_restart(sim, 0);
+    put(sim, ex, "c", 4, 0x54);
+    fd = open_at(sim, ex, VSR_SIM_ROOT, "c", O_RDWR);
+    CHECK(write_at(sim, ex, fd, 4 * BLOCK, bytes, BLOCK) == -ENOSPC);
+    vsr_sim_destroy(sim);
+}
+
+/* One change of a rule case, with the changes it builds on written out by
+ * hand: bit i is change i of the case. */
+struct name_change {
+    enum {
+        CHANGE_END,
+        CHANGE_PUT,
+        CHANGE_MKDIR,
+        CHANGE_MOVE,
+        CHANGE_REMOVE,
+        CHANGE_RMDIR
+    } kind;
+    const char *path;
+    const char *to;
+    uint32_t value; /* PUT: one block of it. */
+    uint32_t builds_on;
+};
+
+/* A name that exists after the crash exactly when every change of `with` is
+ * kept and none of `without` is; a file of one block of `value`, or with 0 a
+ * directory. */
+struct name_result {
+    const char *path;
+    uint32_t value;
+    uint32_t with;
+    uint32_t without;
+};
+
+struct name_case {
+    const char *rule;
+    struct name_change before[6]; /* Made durable. */
+    struct name_change changes[5];
+    struct name_result results[7];
+};
+
+#define C0 1u
+#define C1 2u
+#define C2 4u
+#define C3 8u
+
+static const struct name_case name_cases[] = {
+    {.rule = "a name's removal, then its creation",
+     .before = {{CHANGE_PUT, "a", NULL, 1, 0}},
+     .changes = {{CHANGE_REMOVE, "a", NULL, 0, 0},
+                 {CHANGE_PUT, "a", NULL, 2, C0},
+                 {CHANGE_PUT, "b", NULL, 3, 0}},
+     .results = {{"a", 1, 0, C0}, {"a", 2, C0 | C1, 0}, {"b", 3, C2, 0}}},
+    {.rule = "both names of a rename, and the file it replaced",
+     .before = {{CHANGE_PUT, "a", NULL, 1, 0}, {CHANGE_PUT, "b", NULL, 2, 0}},
+     .changes = {{CHANGE_MOVE, "a", "b", 0, 0},
+                 {CHANGE_PUT, "a", NULL, 3, C0},
+                 {CHANGE_REMOVE, "b", NULL, 0, C0},
+                 {CHANGE_MKDIR, "c", NULL, 0, 0}},
+     .results = {{"a", 1, 0, C0},
+                 {"b", 2, 0, C0},
+                 {"a", 3, C0 | C1, 0},
+                 {"b", 1, C0, C2},
+                 {"c", 0, C3, 0}}},
+    {.rule = "a file moved twice",
+     .before = {{CHANGE_PUT, "a", NULL, 1, 0}},
+     .changes = {{CHANGE_MOVE, "a", "b", 0, 0}, {CHANGE_MOVE, "b", "c", 0, C0}},
+     .results = {{"a", 1, 0, C0}, {"b", 1, C0, C1}, {"c", 1, C0 | C1, 0}}},
+    {.rule = "the creation of the directory, not that of its neighbour",
+     .changes = {{CHANGE_MKDIR, "d", NULL, 0, 0},
+                 {CHANGE_PUT, "f", NULL, 1, 0},
+                 {CHANGE_MOVE, "f", "d/f", 0, C0 | C1},
+                 {CHANGE_MKDIR, "e", NULL, 0, 0}},
+     .results = {{"d", 0, C0, 0},
+                 {"f", 1, C1, C2},
+                 {"d/f", 1, C0 | C1 | C2, 0},
+                 {"e", 0, C3, 0}}},
+    {.rule = "the removal of a directory, on what left it",
+     .before = {{CHANGE_MKDIR, "d", NULL, 0, 0},
+                {CHANGE_PUT, "d/f", NULL, 1, 0},
+                {CHANGE_PUT, "d/g", NULL, 2, 0}},
+     .changes = {{CHANGE_REMOVE, "d/f", NULL, 0, 0},
+                 {CHANGE_MOVE, "d/g", "g", 0, 0},
+                 {CHANGE_RMDIR, "d", NULL, 0, C0 | C1}},
+     .results = {{"d", 0, 0, C2},
+                 {"d/f", 1, 0, C0},
+                 {"d/g", 2, 0, C1},
+                 {"g", 2, C1, 0}}},
+    {.rule = "the replacement of a directory, on what left it",
+     .before = {{CHANGE_MKDIR, "d", NULL, 0, 0},
+                {CHANGE_PUT, "d/f", NULL, 1, 0},
+                {CHANGE_MKDIR, "e", NULL, 0, 0},
+                {CHANGE_PUT, "e/h", NULL, 2, 0}},
+     .changes = {{CHANGE_REMOVE, "d/f", NULL, 0, 0},
+                 {CHANGE_MOVE, "e", "d", 0, C0}},
+     .results = {{"d", 0, 0, 0},
+                 {"d/f", 1, 0, C0},
+                 {"e/h", 2, 0, C1},
+                 {"d/h", 2, C1, 0}}},
+    /* Without it d/q/r would hold d, and no path would reach either. */
+    {.rule = "a directory moved below one that moved out of it",
+     .before = {{CHANGE_MKDIR, "d", NULL, 0, 0},
+                {CHANGE_MKDIR, "d/q", NULL, 0, 0},
+                {CHANGE_MKDIR, "d/q/r", NULL, 0, 0}},
+     .changes = {{CHANGE_MOVE, "d/q", "q", 0, 0},
+                 {CHANGE_MOVE, "d", "q/r/d", 0, C0}},
+     .results = {{"d", 0, 0, C1},
+                 {"d/q/r", 0, 0, C0},
+                 {"q/r", 0, C0, 0},
+                 {"q/r/d", 0, C1, 0}}},
+    {.rule = "moves that don't meet are independent",
+     .before = {{CHANGE_MKDIR, "d", NULL, 0, 0},
+                {CHANGE_MKDIR, "d/q", NULL, 0, 0},
+                {CHANGE_MKDIR, "d/q/r", NULL, 0, 0},
+                {CHANGE_MKDIR, "e", NULL, 0, 0},
+                {CHANGE_PUT, "f", NULL, 1, 0}},
+     .changes = {{CHANGE_MOVE, "d/q", "q", 0, 0},
+                 {CHANGE_MOVE, "d", "e/d", 0, 0},
+                 {CHANGE_MOVE, "f", "g", 0, 0},
+                 {CHANGE_MOVE, "q/r", "q/s", 0, 0}},
+     .results = {{"q/r", 0, C0, C3},
+                 {"q/s", 0, C0 | C3, 0},
+                 {"d", 0, 0, C1},
+                 {"e/d", 0, C1, 0},
+                 {"f", 1, 0, C2},
+                 {"g", 1, C2, 0}}},
+    {.rule = "a moved directory takes the changes inside along",
+     .before = {{CHANGE_MKDIR, "d", NULL, 0, 0}},
+     .changes = {{CHANGE_MOVE, "d", "e", 0, 0},
+                 {CHANGE_PUT, "e/f", NULL, 1, 0}},
+     .results = {{"d", 0, 0, C0},
+                 {"e", 0, C0, 0},
+                 {"d/f", 1, C1, C0},
+                 {"e/f", 1, C0 | C1, 0}}},
+};
+
+static void make_change(struct vsr_sim *sim, struct vsr_io_executor ex,
+                        const struct name_change *change)
+{
+    switch (change->kind) {
+    case CHANGE_PUT:
+        put(sim, ex, change->path, 1, (unsigned char)change->value);
+        break;
+    case CHANGE_MKDIR:
+        CHECK(mkdir_at(sim, ex, change->path) == 0);
+        break;
+    case CHANGE_MOVE:
+        CHECK(rename_at(sim, ex, change->path, change->to) == 0);
+        break;
+    case CHANGE_REMOVE:
+        CHECK(unlink_at(sim, ex, change->path, 0) == 0);
+        break;
+    case CHANGE_RMDIR:
+        CHECK(unlink_at(sim, ex, change->path, AT_REMOVEDIR) == 0);
+        break;
+    case CHANGE_END:
+    default:
+        CHECK(false);
+        break;
+    }
+}
+
+static void check_results(const struct vsr_sim *sim,
+                          const struct name_case *names, uint32_t kept)
+{
+    for (const struct name_result *result = names->results;
+         result->path != NULL; ++result) {
+        bool expected = (kept & result->with) == result->with &&
+                        (kept & result->without) == 0;
+        bool found = result->value == 0 ? is_dir(sim, result->path)
+                                        : holds(sim, result->path, 1,
+                                                (unsigned char)result->value);
+
+        if (found != expected) {
+            fprintf(stderr, "%s: kept 0x%" PRIx32 ", %s (%" PRIu32 ")\n",
+                    names->rule, kept, result->path, result->value);
+        }
+        CHECK(found == expected);
+    }
+}
+
+/* Each rule of what builds on what, at keep rates between. A twin world that
+ * doesn't crash gives the draws: one for each change that builds on no lost
+ * one, oldest first, and no more. */
+static void test_crash_names_rules(void)
+{
+    for (size_t c = 0; c < sizeof(name_cases) / sizeof(name_cases[0]); ++c) {
+        const struct name_case *names = &name_cases[c];
+        uint32_t outcomes = 0; /* Bit per set of kept changes seen. */
+
+        for (uint64_t s = 0; s < 64; ++s) {
+            struct vsr_sim *sim = names_world(seed + s, KEEP_HALF);
+            struct vsr_sim *twin = names_world(seed + s, KEEP_HALF);
+            struct vsr_io_executor ex = vsr_sim_executor(sim, 0);
+            struct vsr_sim_faults faults;
+            uint32_t kept = 0;
+
+            for (const struct name_change *change = names->before;
+                 change->kind != CHANGE_END; ++change) {
+                make_change(sim, ex, change);
+            }
+            fsync_dir(sim, ex, "/");
+            for (const struct name_change *change = names->before;
+                 change->kind != CHANGE_END; ++change) {
+                if (change->kind == CHANGE_MKDIR) {
+                    fsync_dir(sim, ex, change->path);
+                }
+            }
+            for (uint32_t i = 0; names->changes[i].kind != CHANGE_END; ++i) {
+                uint32_t needs = names->changes[i].builds_on;
+
+                make_change(sim, ex, &names->changes[i]);
+                if ((kept & needs) == needs &&
+                    vsr_sim_random_below(twin, 1000000) < KEEP_HALF) {
+                    kept |= 1u << i;
+                }
+            }
+            vsr_sim_crash(sim, 0);
+            check_results(sim, names, kept);
+            CHECK(vsr_sim_random(sim) == vsr_sim_random(twin));
+            outcomes |= 1u << kept;
+
+            /* What survived is durable: a crash that keeps nothing unsynced
+             * changes nothing more. */
+            memset(&faults, 0, sizeof(faults));
+            vsr_sim_set_faults(sim, &faults);
+            CHECK(vsr_sim_restart(sim, 0).ops != NULL);
+            vsr_sim_crash(sim, 0);
+            check_results(sim, names, kept);
+            vsr_sim_destroy(twin);
+            vsr_sim_destroy(sim);
+        }
+        /* The seeds reach nothing kept, the oldest alone, and everything. */
+        CHECK((outcomes & 1u) != 0 && (outcomes & (1u << C0)) != 0);
+        for (uint32_t i = 0, all = 0; i < 5; ++i) {
+            if (names->changes[i].kind == CHANGE_END) {
+                CHECK((outcomes & (1u << all)) != 0);
+                break;
+            }
+            all |= 1u << i;
+        }
+    }
+}
+
+/* One seed keeps the same names twice; another keeps others. */
+static void test_crash_names_replay(void)
+{
+    uint32_t kept[3] = {0, 0, 0};
+
+    for (uint32_t run_index = 0; run_index < 3; ++run_index) {
+        struct vsr_sim *sim =
+            names_world(run_index < 2 ? seed : seed + 1, KEEP_HALF);
+        struct vsr_io_executor ex = vsr_sim_executor(sim, 0);
+        char name[2] = {'\0', '\0'};
+
+        for (uint32_t i = 0; i < 24; ++i) {
+            name[0] = (char)('a' + i);
+            put(sim, ex, name, 1, (unsigned char)(i + 1));
+        }
+        vsr_sim_crash(sim, 0);
+        for (uint32_t i = 0; i < 24; ++i) {
+            name[0] = (char)('a' + i);
+            if (holds(sim, name, 1, (unsigned char)(i + 1))) {
+                kept[run_index] |= 1u << i;
+            } else {
+                CHECK(missing(sim, name));
+            }
+        }
+        vsr_sim_destroy(sim);
+    }
+    CHECK(kept[0] == kept[1] && kept[0] != kept[2]);
+    CHECK(kept[0] != 0 && kept[0] != (1u << 24) - 1);
 }
 
 /* ------------------------------------------------------------------------
@@ -1442,6 +2077,7 @@ static void server_setup(struct scenario_server *server)
     struct vsr_io_buffer buffers[4];
     struct vsr_io_sqe *sqe;
     uint64_t size = 0;
+    int directory;
 
     server->conn = -1;
     server->staged = 0;
@@ -1454,6 +2090,14 @@ static void server_setup(struct scenario_server *server)
     CHECK(server->file >= 0);
     CHECK(vsr_sim_file_size(sim, 1, "log", &size) == 0);
     server->offset = size;
+    /* The crash must tear the log, not lose it. */
+    directory =
+        open_at(sim, server->ex, VSR_SIM_ROOT, "/", O_RDONLY | O_DIRECTORY);
+    CHECK(directory >= 0);
+    while (fsync_fd(sim, server->ex, directory) != 0) {
+        /* error_ppm: nothing is covered, try again. */
+    }
+    CHECK(close_fd(sim, server->ex, directory) == 0);
     server->listener = listen_on(sim, server->ex, 1, PORT);
     CHECK(server->ex.ops->buffer_ring(server->ex.ctx, 1, 4,
                                       VSR_IO_BUFFER_RING_INCREMENTAL,
@@ -2208,6 +2852,11 @@ int main(int argc, char **argv)
     test_partitions();
     test_close_holds();
     test_crash_model();
+    test_crash_names();
+    test_crash_names_fsync();
+    test_crash_names_space();
+    test_crash_names_rules();
+    test_crash_names_replay();
     test_directories();
     test_contract_details();
     test_reproducibility();
