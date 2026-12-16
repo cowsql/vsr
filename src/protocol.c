@@ -113,7 +113,10 @@ void vsr_protocol_configuration(struct vsr *v, const struct vsr_epoch *epoch)
     v->status.epoch = p->current.epoch;
     v->status.transition_op = p->epoch.boundary;
     v->status.primary = vsr_primary(&p->current, v->status.view);
+    /* Indexes into the previous membership end with it. An outstanding log
+     * load still fills the cache, but no longer moves the cursor. */
     p->peer_cursor = 0;
+    p->load_peer = VSR_INDEX_NONE;
     memset(p->peers, 0, sizeof(p->peers));
     for (uint32_t i = 0; i < p->current.count; ++i) {
         p->peers[i].id = p->current.members[i].id;
@@ -142,7 +145,6 @@ void vsr_protocol_init(struct vsr *v, void *memory, size_t size)
     p->next_sequence = p->log_begin = p->readable_begin = p->log_end =
         p->written_end = p->stable_end = 1;
     p->results_lease = VSR_INDEX_NONE;
-    p->load_peer = VSR_INDEX_NONE;
     p->heartbeat_at = p->election_at = p->retry_at = p->append_at =
         VSR_NO_DEADLINE;
     for (uint32_t i = 0; i < v->options.limits.log_cache_entries; ++i)

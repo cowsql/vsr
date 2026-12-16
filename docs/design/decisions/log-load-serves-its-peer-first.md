@@ -8,6 +8,13 @@ it and records the peer in `load_peer`. The load's completion moves
 entries to it first. A peer whose PREPARE or COMMIT lacks only an operation
 slot keeps the cursor too, instead of the rotation moving past it.
 
+`load_peer` is an index into the current membership, so
+`vsr_protocol_configuration` forgets it. A load that completes after the
+configuration changed still fills the cache but leaves the cursor alone: the
+index may name another member of the new group, or none, and a cursor at or
+beyond `current.count` never wraps. `tests/regression/load_across_epochs.c`
+gives the case.
+
 Why: a small log cache cannot hold every lagging peer's next entry at once.
 Polls that run while the load is outstanding rotate past the loading peer.
 If the rotation resumed anywhere else, another peer's load could evict the
