@@ -126,9 +126,181 @@ With several waits it names the write path's, else the growth's, else the
 reads'. The engine reports a change of it with a STATUS op, as for an open.
 `error` is the errno that failed the store, and 0 for a store that only waits.
 
+`room` (section 4) is the number of entries the log still takes. 0 with `waiting`
+0 means that the log waits for a checkpoint.
+
 ### 2.8 Stop
 
 A replica that stops doesn't sit out a delay. The store tries each failed
 operation once more at once. If that fails too, the store fails: every held op
 completes FAILED and the detach can end. An operation the kernel never completes
 (a hung disk) still holds the detach, as today.
+
+## 3. Starts and recoveries store little
+
+A start and a recovery must not fill the log by themselves, or a log without one
+new entry fails after enough of them.
+
+- **A selection that failed waits `retry_ns`** before the next round asks its
+  peers, whatever its goal. A primary elect goes to the next view at once: it is
+  another member's turn.
+- **A hard state equal to the last one issued isn't stored.** The core keeps a
+  copy of the last one issued, because the status doesn't tell: `replay_phase`
+  stores NORMAL while the status still says RECOVERING.
+- **A replay doesn't store again the client records that the log holds.** The
+  recovered row says through which op it holds them (`clients_through`).
+- **No RESTORE of the checkpoint that is already published**, held locally and
+  on media, in an unchanged role: the image is installed and the suffix
+  replayed.
+
+Rejected: setting a full but undamaged log aside. In a group of one it is the
+only copy. Also moving live records to new segments inside the store: it breaks
+the chain of sequences and needs a new file format.
+
+## 4. Room for one checkpoint
+
+Only a checkpoint lets slots free, and a checkpoint needs records of its own. So
+the log always keeps room for one: before that room is touched, the core takes no
+new entry and starts a checkpoint.
+
+**The store owns the arithmetic, the core only obeys two numbers** (the events of
+`contracts.md`): how many more entries the log takes, and how many more clients
+the table takes. The core knows neither bytes nor slots.
+
+### 4.1 The numbers
+
+All sizes are worst cases from the core's limits.
+
+- `record`: a record without entries, results or manifest: its header, a hard
+  state with two memberships, padded to a block.
+- `apply`: what an entry in the log still costs until it is applied: two records
+  (its commitment, its result) and `result_bytes`.
+- `entry`: what a new entry costs: one record with one maximal entry, plus
+  `apply`.
+- `reserve`: 16 `record`s and two manifests. It pays for two checkpoints
+  (PUBLISH and TRIM each) and for the records of a start, a recovery or a few
+  view changes between them.
+- `usable`: what a slot surely takes: `segment_bytes` less the segment header,
+  one largest record (the next one may not fit) and a block.
+- **Guaranteed room**: what is left of the current segment if it still takes a
+  largest record, plus `usable` for every allocated slot that is free or being
+  freed, less the held STOREs. Slots that only a growth would add don't count:
+  the disk may be full.
+- **Need**: `reserve` + `apply` for each op of the log whose result isn't stored.
+  A witness stores no results and has none to count.
+
+Entries the log takes = (guaranteed room − need) / `entry`, at least 0, and never
+more than the rows left in the op index (`max_entries`). The store reports 0
+until it is READY.
+
+### 4.2 Growth ahead
+
+While slots may still be added, the store asks for a growth as soon as the
+guaranteed room less the need is under one `usable`. So a log that can grow does
+so before the core has to stop, and a growth that fails is retried (section 2.4)
+while the log goes on with what it has.
+
+### 4.3 The smallest log
+
+After a checkpoint with everything applied, all slots but the current one free.
+So an attach is refused with ELIMIT unless
+
+    (segments − 1) × usable ≥ reserve + entry
+
+The files are not touched: the refusal precedes the open. The public header says
+how to work it out.
+
+### 4.4 What the core does
+
+With room 0, or fewer entries than it has at hand:
+
+- a primary proposes nothing, NOOPs included; the requests wait in their routes;
+- a backup takes the part of a PREPARE that fits, drops the rest, and keeps its
+  commitment below its log's end; the primary sends the rest again after
+  `retry_ns`;
+- a transfer appends only what fits (section 5).
+
+Records that bring no entry (hard states, results, PUBLISH, TRIM, RESTORE) are
+never held back: the reserve is theirs.
+
+Rejected: a reserve the store enforces by holding STOREs. A held STORE holds the
+PUBLISH behind it too, since sequences are packed in order.
+
+## 5. The checkpoint of a full log
+
+**Short** means: the host reported room, and it is 0.
+
+A short replica in the FULL role takes a checkpoint as soon as it has applied
+anything since the last one, all results are stored and the application is free,
+in whatever state it is:
+
+- NORMAL, or any state without a transfer running: at once;
+- a start: after its replay, before it goes on as NORMAL;
+- a recovery or another transfer: after its replay, before it stores NORMAL; and
+  between two chunks, when the next one doesn't fit and there is something
+  applied to capture. The fetch goes on after the new checkpoint: its entries are
+  committed, so they equal the source's.
+
+The start or the transfer waits for that checkpoint. A capture that fails is
+tried again as today, so a replica whose disk is too full for the snapshot waits
+there. That is better than going on: each start that skipped it would eat the
+reserve, and then the log is full for good.
+
+**A transfer that doesn't fit, with nothing to capture** (a recovery has applied
+nothing yet): if the source offers a newer checkpoint than the local one, the
+replica adopts it instead of keeping its own prefix, which empties its log. If
+not, it gives up the selection and asks again after `retry_ns`: a source that is
+as full takes its own checkpoint meanwhile.
+
+A witness has no state to capture. It frees by the full members' checkpoints, as
+today, and takes no entries until then.
+
+## 6. Clients
+
+Today `vsr_io_submit` admits clients into the table on any replica, with a flag
+per client, and refuses with ELIMIT. A backup's own admissions can take the
+places of clients its log brings, and then a healthy replica fails.
+
+- **The core admits.** The primary answers `VSR_REPLY_LIMIT` to a request of a
+  client that has no completed record and no retained request, when the table
+  takes no more clients. It counts the new clients it has proposed but not yet
+  stored.
+- The admission at submit, its flag and its hand-over go away. `vsr_io_submit`
+  returns no ELIMIT for a client any more.
+- **What the log brings always has a place.** A table of `max_clients` takes up
+  to twice as many rows. The primary's rule bounds each history to
+  `max_clients`, and a replica holds at most two at a time: its own divergent
+  suffix and the history that replaces it.
+
+Rejected: an admission flag that survives a BUSY reply. It needs a rule for
+clients that never come back. The core's count needs none.
+
+## 7. What stays out
+
+- **A member cut off with an uncommitted entry** stores a hard state at each
+  view timeout, and its entry keeps every slot since. Nothing frees them until
+  the entry is settled. It eats the reserve and then fails. This is recorded as
+  an open problem, not built here; the goal that lets a member stay in its view
+  while it can't store or reach others closes it.
+- **A witness with a smaller log than the full members** can wait long for their
+  checkpoints. Recorded as open.
+- A primary whose disk fails keeps its role: no step-down here.
+
+## 8. Reads, base loads and snapshot syncs
+
+- **A cold read** that fails for a passing reason (section 1) is issued again
+  after the reads' delay, with no limit. The LOAD stays queued and completes when
+  the read works. Loads that the ring answers don't wait for it.
+- **A clients file that can't be read for a passing reason** while the store runs
+  is read again after a delay. The RESTORE or PUBLISH held for it stays held.
+  Damage, or a file that isn't there, still fails as today.
+- **SNAPSHOT_SYNC may complete RETRY**: the snapshot isn't on media and will not
+  be; take it again. After a failed fsync the bytes written before it are lost
+  for good, so syncing once more proves nothing. The core drops the image. A
+  capture is made again after `retry_ns`; an adoption ends as one whose FETCH
+  failed. Every other failure of it still fences.
+- The library's half of a SNAPSHOT_SYNC reports RETRY for a passing reason, for
+  the clients file, its rename and the directory. The application may report it
+  for its own half.
+- Room for a checkpoint on a full disk is the operator's: the snapshot's files
+  need space outside the log. The replica waits and says so (`waiting`).

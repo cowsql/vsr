@@ -1,0 +1,60 @@
+# Shapes the goal's changes share
+
+Binding while the goal runs. The design is `store-retry.md`.
+
+## Recovered row (`include/vsr.h`)
+
+`struct vsr_recovered` gains as its last member `uint64_t clients_through`: the op
+of the newest completed client record the store holds, its checkpoint's client
+table included; 0 for none or unknown, which is always allowed.
+
+## Room (`include/vsr.h`)
+
+Two events, both with status 0, `data` NULL and lease 0:
+
+```c
+VSR_EVENT_ROOM,       /* id: entries the store still takes. */
+VSR_EVENT_CLIENT_ROOM /* id: new clients the store still takes. */
+```
+
+They are added at the end of `enum vsr_event_type`, so no value changes.
+
+- Each number counts **beyond every STORE the core has emitted** when the event is
+  given to it. The host counts the STOREs it still holds; the core subtracts what
+  it has accepted and not yet emitted. So a number never depends on a sequence or
+  a log position, and a TRUNCATE needs no special case.
+- Between two events the core counts down itself: an emitted APPEND of n entries
+  takes n, an emitted entry of a new client takes one client.
+- A later event replaces an earlier one. 0 is a valid number.
+- A host that never sends one sets no limit, for that number alone.
+- They are accepted in every state, also while stopping, where they do nothing.
+
+The host sends both before the other events of a step whenever the numbers may
+have changed.
+
+Core side, for the changes that build on it:
+
+```c
+/* src/protocol.h */
+bool vsr_protocol_entry_room(const struct vsr *v, uint32_t count);
+bool vsr_protocol_short(const struct vsr *v);
+```
+
+- `vsr_protocol_entry_room`: whether `count` more entries may be accepted now.
+- `vsr_protocol_short`: a room was reported and not one entry may be accepted.
+
+## Client limit
+
+`VSR_REPLY_LIMIT` is emitted by the core, final for that incarnation as
+`vsr-client.h` says. `VSR_ELIMIT` from `vsr_step` keeps its meaning for an
+oversized request.
+
+## Snapshot sync
+
+`VSR_OP_SNAPSHOT_SYNC` may complete `VSR_IO_RETRY`: not on media, and it will not
+be; the core takes the snapshot again.
+
+## Store status (`include/vsr-io.h`)
+
+`struct vsr_io_store_status` gains `uint64_t room`: the entries last reported to
+the core. `waiting` and `error`: `store-retry.md` 2.7.
