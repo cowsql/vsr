@@ -39,7 +39,6 @@
 #define NONE VSR_IO_INDEX_NONE
 #define SNAPSHOT_FILE_MODE 0644u
 #define SNAPSHOT_RETRY_NS UINT64_C(1000000)
-#define SNAPSHOT_TMP_SUFFIX ".tmp"
 #define SNAPSHOT_HEADER_BYTES 64u
 #define SNAPSHOT_TRAILER_BYTES 16u
 #define SNAPSHOT_RECORD_HEADER 40u
@@ -390,7 +389,7 @@ static bool path_of(char *buffer, const char *dir, struct vsr_id id, bool tmp)
     size_t at = 0;
     char name[VSR_IO_CLIENTS_NAME_BYTES];
 
-    if (length + 1 + sizeof(name) + sizeof(SNAPSHOT_TMP_SUFFIX) >
+    if (length + 1 + sizeof(name) + sizeof(VSR_IO_TMP_SUFFIX) >
         VSR_IO_SNAPSHOT_PATH_BYTES) {
         return false;
     }
@@ -405,7 +404,7 @@ static bool path_of(char *buffer, const char *dir, struct vsr_id id, bool tmp)
     memcpy(buffer + at, name, sizeof(name));
     at += sizeof(name) - 1;
     if (tmp) {
-        memcpy(buffer + at, SNAPSHOT_TMP_SUFFIX, sizeof(SNAPSHOT_TMP_SUFFIX));
+        memcpy(buffer + at, VSR_IO_TMP_SUFFIX, sizeof(VSR_IO_TMP_SUFFIX));
     }
     return true;
 }

@@ -40,7 +40,8 @@ An open ends in one of four ways:
    middle leaves files that the next start sets aside in its turn.
 5. **`NOT_FOUND` under RECOVER means a lost disk** to the core: neither a log
    with a record nor a clients file of an earlier one is left under a name
-   the library reads.
+   the library reads. The one exception is a stray beside an empty log that
+   could not be unlinked: no log names it, so nothing reads it.
 6. **A shortage never ends an open.** It ends by success, by an error of
    another kind, or because the replica is stopping.
 
@@ -95,7 +96,9 @@ names the first difference found (`vsr_io_store_status.refused`).
 - **The identity of the log.** While the superblock has none, the one in the
   start segment's header or the IDENTITY record must be the replica's.
 - **The start mode.** NEW and JOIN say that the replica never ran. A log with
-  a record, or the files of an earlier store ("Strays"), say that it did.
+  a record, or the files of an earlier store ("Strays"), say that it did. So
+  a damaged log is refused too when the scan takes a record before it meets
+  the damage.
 - **The limits.** Valid content that needs more than a configured limit is
   refused, never taken for damage:
   - the chain's next record, when its header has a good CRC and a length
@@ -183,7 +186,7 @@ by one rule in every start mode (decisions/an-open-waits-for-resources):
 | `ENOMEM`, `EAGAIN`, `EMFILE`, `ENFILE`, or no free file slot of the engine | shortage | makes the same operation again, without limit |
 | `ENOSPC`, `EDQUOT` | no room | the same |
 | `EIO`, `ENODATA`, `EILSEQ`, `EBADMSG`, `EUCLEAN` or a short count, from a read inside the file | unreadable range | reads the same range 4 times in all; then it is damage |
-| anything else | error | fails, with nothing moved |
+| anything else | error | fails ("Failure handling"); the unlink of a stray is given up instead |
 
 - Until its RENAMEAT, a creation that meets a shortage or finds no room starts
   again at its OPENAT of `log.tmp`, which empties the file: so no block is
@@ -191,6 +194,8 @@ by one rule in every start mode (decisions/an-open-waits-for-resources):
 - An operation is made again after 10 ms, and then after twice as long each
   time, up to 1 s. Its success starts the delays over. In a creation that
   started again, the success of a record before the one that failed does not.
+  Nor does that of the creation's own listing of the directory, even when the
+  listing is what failed: the OPENAT after it ends that wait.
 - An unreadable range is damage wherever it lies in the log, free slots
   included: it can hide an acknowledged sequence, so the floor F is not
   known.
@@ -249,21 +254,24 @@ store (decisions/stray-store-files).
 - **RECOVER of a whole log** unlinks, once the recovered prefix is durable
   and before the store is READY, every `clients-<id>` that the recovered
   checkpoint doesn't name and every `clients-<id>.tmp`. A WITNESS needs none.
-  An unlink that fails is ignored: the next start tries again.
+  An unlink that fails of no shortage is ignored: the next start tries again.
 - **RECOVER without a log** sets the clients files aside: the log that named
   them was lost, and nobody judged them.
 - **NEW and JOIN** are refused when the directory has a `clients-<id>` or a
   file set aside, even without a log or with one that has no record. A
-  replica ran there, and one that ran starts with RECOVER.
+  replica ran there, and one that ran starts with RECOVER. So NEW is refused
+  over an empty log when a checkpoint's clients file outlived the log's
+  records, until a RECOVER has unlinked the file. A `clients-<id>.tmp` or a
+  `log.tmp` alone refuses nothing.
 
 ### Listing the directory
 
 A listing is a run of `GETDENTS` records (decisions/directory-listing) into
 the tail ring, which is scratch until the store is READY or creates a log. A
-pass that renames or unlinks starts again at position 0 until a whole pass
-finds nothing to do. Every listing also counts the files set aside and keeps
-the first 8 suffixes. A creation lists the directory each time it starts
-over, so the status follows an operator who makes room.
+pass that renamed or unlinked a file is followed by another one from position
+0, until one changes nothing. Every listing also counts the files set aside
+and keeps the first 8 suffixes. A creation lists the directory each time it
+starts over, so the status follows an operator who makes room.
 
 ## Edges
 
@@ -294,8 +302,11 @@ over, so the status follows an operator who makes room.
   set aside already is damaged by that and follows them, under another
   suffix.
 - **An error that is neither damage nor a shortage**, such as `EACCES` or
-  `EROFS`, fails the replica with `VSR_FAILURE_STORAGE` and moves nothing. The
-  next start finds the same files.
+  `EROFS`, fails the replica with `VSR_FAILURE_STORAGE`. Nothing has moved
+  then, and the next start finds the same files, but for the strays unlinked
+  so far, unless it comes while a log is being set aside: the files renamed
+  so far keep their new names, and the next start goes on as after a crash
+  there.
 - **A failed write or flush** of step 7 or of a creation, other than a
   shortage or a lack of room, fails the same way.
 - **Damage found once the store is READY**, by a LOAD or by the application,
@@ -304,14 +315,17 @@ over, so the status follows an operator who makes room.
 ## Tests
 
 - `tests/unit/store.c` covers each refusal and each kind of damage over its
-  disk model, each class of error at each record of an open, the delays, and
-  a stop during a wait.
+  disk model, each class of error at each record of an open, the delays, a
+  stop during a wait, a crash at each record of setting a log aside, with the
+  new names kept, lost or kept in part, and a crash at each record of an open
+  that unlinks strays.
 - `tests/unit/snapshot.c` covers the clients file's refusals, damage and
   retries.
 - `tests/unit/engine.c` covers the application's image (`test_image_*`):
   who gets the early INSTALL, each answer to it, and a stop while it is out.
 - `tests/integration/snapshots.c` restarts a member of three whose image is
-  lost or damaged (`test_image_fault`).
+  lost or damaged (`test_image_fault`), and crashes a replica in a CAPTURE
+  and has the checkpoint before it fetched from what the next start leaves.
 - `tests/integration/crash_points.c` crashes a replica at every record of an
   open that sets a log aside.
 - `tests/fuzzy/recovery.c` compares the verdict on a damaged image with an

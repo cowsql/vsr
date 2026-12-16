@@ -1001,6 +1001,10 @@ int vsr_io_slab_release(struct vsr_io *io, uint16_t id);
  * replica recovers from its peers. A clients file left without a log is
  * set aside too. The library never touches a file set aside again: they
  * keep their size until the operator removes them (vsr_io_store_status).
+ * RECOVER of a whole log unlinks every `clients-<id>` that its checkpoint
+ * doesn't name and every `clients-<id>.tmp`. NEW and JOIN are REFUSED, with
+ * nothing changed, over a log with a record, a `clients-<id>` or a file set
+ * aside: a replica ran there.
  * An index overflow (more than max_entries ops in the log or
  * trimmed from it but retained by unreclaimed revisions, or more than
  * max_clients incarnations reached other than through vsr_io_submit) fails

@@ -16,7 +16,8 @@ READY. A creation waits for memory, descriptors and room
 (decisions/no-split-writes).
 
 An empty log recovers as `NOT_FOUND`, so a later NEW or JOIN over it
-proceeds. A `log.tmp` without a `log` is a missing log.
+proceeds, unless an earlier store left other files beside it
+(decisions/stray-store-files). A `log.tmp` without a `log` is a missing log.
 
 Why:
 

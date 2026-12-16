@@ -82,7 +82,10 @@ enum vsr_io_store_state {
                                 renamed, the directory flushed. */
     VSR_IO_STORE_RECOVERING,    /* STATX, superblocks, headers, scan, the
                                 application's image, clients file, flushes,
-                                superblock, the directory's flush. */
+                                superblock, the strays unlinked, the
+                                directory's flush. Under NEW and JOIN the
+                                directory listed, over an empty log or before
+                                CREATING. */
     VSR_IO_STORE_SETTING_ASIDE, /* RECOVER of a damaged or missing log: the
                                    directory listed, the clients files and the
                                    log renamed, the directory's flush; then
@@ -256,7 +259,7 @@ struct vsr_io_trim_event {
 
 /* Recovery state (store-format.md, "Recovery"): one step at a time through
  * prepare and complete; the reads go into a pool slab, the superblocks into
- * their tail blocks, and the ring is scratch until the scan is over. */
+ * their tail blocks, and the ring is scratch until the store is READY. */
 struct vsr_io_recovery {
     uint32_t stage;         /* Private stage enumeration. */
     uint32_t slot;          /* Segment slot whose header is read, then
@@ -302,7 +305,9 @@ struct vsr_io_listing {
     uint64_t position; /* Where the entry after the last one looked at is. */
     uint32_t filled;   /* Bytes of entries in the ring, 0 at the end... */
     uint32_t at;       /* ...and the first one not looked at. */
-    uint32_t changed;  /* 1 once the pass renamed a file: another follows. */
+    uint32_t changed;  /* 1 once the pass renamed or unlinked a file: another
+                          follows. */
+    uint32_t clients;  /* 1 once NEW or JOIN saw a clients file. */
     uint32_t files;    /* Files set aside among those looked at... */
     uint64_t suffixes[VSR_IO_STORE_ASIDE]; /* ...and their first suffixes. */
 };
@@ -466,7 +471,7 @@ struct vsr_io_store {
     char *log_path;            /* "<path>/log"; NULL: too long. */
     char *tmp_path;            /* "<path>/log.tmp"; NULL: too long. */
     char *aside_from;          /* Path buffers of the RENAMEAT that sets a file
-                                  aside: its name... */
+                                  aside: its name, or a stray's to unlink... */
     char *aside_to;            /* ...and the same with the suffix. */
     uint32_t creation;         /* Private stage of a creation. */
     /* Indexes. */
@@ -548,21 +553,24 @@ void vsr_io_store_init(struct vsr_io_store *store, void *metadata,
 /*
  * Starts the asynchronous open: RECOVER opens and recovers, NEW and JOIN
  * create (as log.tmp, named log once whole, decisions/log-created-aside). An
- * existing log is read under every mode: one with records is refused under NEW
- * and JOIN; an empty one is NOT_FOUND and the store is READY over it
- * (decisions/recover-missing-log). Under RECOVER a missing or damaged log is
- * NOT_FOUND once what is left of it is set aside (store-open.md, "Setting a log
- * aside"), and the store is READY when a new one exists. `expected` is the
+ * existing log is read under every mode. NEW and JOIN are refused over one with
+ * records, and over an earlier store's other files
+ * (decisions/stray-store-files); an empty one is NOT_FOUND and the store is
+ * READY over it (decisions/recover-missing-log). RECOVER of a whole log unlinks
+ * the clients files that the recovered checkpoint doesn't name. Under RECOVER a
+ * missing or damaged log is NOT_FOUND once what is left of it is set aside
+ * (store-open.md, "Setting a log aside"), and the store is READY when a new one
+ * exists. `expected` is the
  * identity the replica's options name, copied. load_op is the core's RECOVERY
  * LOAD, whose completion carries the recovered row in a lease region, or the
- * status: REFUSED, with the reason in the store's status and nothing written,
- * for a log of other options (store-open.md, "Refusals"), CORRUPT for damage
- * under NEW and JOIN (store-open.md, "Damage"), FAILED for an I/O error,
- * CANCELLED when the replica stops while the open waits. A shortage is waited
- * out (store-open.md, "Shortages and errors"). The recovery of a FULL replica
- * with an anchor wants its image installed through image_wanted, unless it is
- * RETIRED, and then its clients file through base_wanted, before it completes;
- * `read` carries nothing recovery needs and is ignored. */
+ * status: REFUSED, with the reason in the store's status and nothing written
+ * (store-open.md, "Refusals"), CORRUPT for damage under NEW and JOIN
+ * (store-open.md, "Damage"), FAILED for an I/O error, CANCELLED when the
+ * replica stops while the open waits. A shortage is waited out (store-open.md,
+ * "Shortages and errors"). The recovery of a FULL replica with an anchor wants
+ * its image installed through image_wanted, unless it is RETIRED, and then its
+ * clients file through base_wanted, before it completes; `read` carries nothing
+ * recovery needs and is ignored. */
 void vsr_io_store_open(struct vsr_io_store *store, uint32_t start_mode,
                        const struct vsr_store_identity *expected,
                        uint64_t load_op, const struct vsr_store_read *read);

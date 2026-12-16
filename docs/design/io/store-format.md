@@ -455,7 +455,7 @@ it with `FAILED`.
 **Recovery** of an existing log runs the same steps under every start mode:
 
 1. **Size.** STATX gives the file's size. The `struct statx` lands in the
-   ring, which is scratch until the scan is over.
+   ring, which is scratch until the store is READY.
 2. **Superblocks.** READ the start of the file into the ring, as much as
    [store-open.md](store-open.md) "Refusals" says, and keep the valid copy
    with the greater revision. A log that it says was written under other
