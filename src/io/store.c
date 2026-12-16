@@ -4063,8 +4063,10 @@ static void recovery_finish(struct vsr_io_store *store)
         memset(row, 0, sizeof(*row));
         row->identity = store->identity;
         row->sequence = r->sequence;
-        row->log_begin = store->log_begin;
-        row->log_end = store->log_end;
+        /* No change has named an op yet (log_start): the log of a genesis
+         * is empty at op 1 (vsr.h). */
+        row->log_begin = store->log_begin != 0 ? store->log_begin : 1;
+        row->log_end = store->log_end != 0 ? store->log_end : 1;
         ok = copy_hard(region, &store->hard, &row->hard);
     }
     if (ok && !id_zero(store->anchor.id)) {

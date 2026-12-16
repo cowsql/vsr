@@ -2,7 +2,7 @@
 
 Covers: nothing; [store.md](store.md) covers the store's files and links this doc.
 Contract: `include/vsr-io.h`; `docs/vsr-api.md` "Indexed storage"
-Tests: `tests/unit/store.c`, `tests/fuzzy/recovery.c`
+Tests: `tests/unit/store.c`, `tests/integration/crash_points.c`, `tests/fuzzy/recovery.c`
 
 ## Purpose
 
@@ -191,7 +191,7 @@ slot. The state follows it, then a CRC.
 | 40 | `last_sequence` | 8 | Last sequence packed before the segment; 0 in a fresh store |
 | 48 | `durable_floor` | 8 | The store's `durable` when the segment opened |
 | 56 | `client_base` | 8 | Sequence at which the anchor's clients file is the client base; 0 when none |
-| 64 | `log_begin` | 8 | The log bounds |
+| 64 | `log_begin` | 8 | The log bounds; both 0 until a change names an op |
 | 72 | `log_end` | 8 | |
 
 When STATE is set, the fixed part is followed by:
@@ -571,7 +571,8 @@ under NEW or JOIN, and a log with no records recovers as `NOT_FOUND`
     `NOT_FOUND` when the log has no records. Otherwise it completes with
     `vsr_recovered{identity, sequence, log_begin, log_end, hard, anchor or
     NULL}`, built as deep copies in a lease region
-    (decisions/recovered-row-deep-copy).
+    (decisions/recovered-row-deep-copy). Bounds that are still 0 are
+    reported as 1, the core's empty log at genesis.
 
 While a recovery read is in flight, `vsr_io_store_close` returns `EBUSY`.
 A fence during recovery releases the slab when that read completes.
@@ -723,6 +724,9 @@ slot (open/store-slot-fail-transient-holds).
   libFuzzer. It builds logs through STOREs, SYNCs, RECLAIMs, LOADs and
   crashes with torn writes, lost blocks or flipped bytes. It compares each
   recovery's verdict with an independent reading of the raw image.
+- `tests/integration/crash_points.c` crashes a real replica at every
+  record of its engine, creation, checkpoints and a fetch included. Each
+  time the log is absent or recovers, with the checkpoint it names whole.
 - `tests/unit/codec.c` covers the encoders and decoders of these layouts,
   and `tests/unit/snapshot.c` covers the clients file's writer and readers.
 
@@ -737,8 +741,6 @@ slot (open/store-slot-fail-transient-holds).
   `VSR_IO_WRITE_ERROR_CONTINUE` (open/store-growth-failure-fences).
 - Stray `clients-*` files are neither refused nor unlinked
   (open/store-stray-clients-files).
-- In replicated mode the old anchor's file can go before the PUBLISH that
-  replaced it is on media (open/store-replicated-anchor-before-media).
 - A foreign base file may lack a record freed under the previous base
   (open/store-foreign-base-uncovered-record).
 - The client-table merge compares an equal request number by its op only

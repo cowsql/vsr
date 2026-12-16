@@ -4956,8 +4956,12 @@ static void recover_prefixes(uint8_t sync_mode)
         CHECK(loaded->count == 1 && loaded->sequence == n);
         CHECK(row->sequence == n);
         CHECK(row->identity.cluster.hi == 0x77 && row->identity.replica == 3);
-        CHECK(row->log_begin == snapshots[n].log_begin &&
-              row->log_end == snapshots[n].log_end);
+        /* The core takes an empty log at op 1 (vsr.h), which the store
+         * holds as no bounds until a change names an op. */
+        CHECK(row->log_begin ==
+                  (snapshots[n].log_begin != 0 ? snapshots[n].log_begin : 1) &&
+              row->log_end ==
+                  (snapshots[n].log_end != 0 ? snapshots[n].log_end : 1));
         CHECK(row->hard.role == VSR_MEMBER_FULL && row->hard.view == 1);
         CHECK(row->hard.epoch != NULL && row->hard.epoch->current != NULL &&
               row->hard.epoch->current->count == 1 &&
@@ -5512,6 +5516,7 @@ static void test_recover_modes(void)
     struct config c = script_config(VSR_IO_SYNC_FDATASYNC);
     struct vsr_io_wire_superblock superblock;
     const struct vsr_loaded *loaded = NULL;
+    const struct vsr_recovered *row;
     struct vsr_id x = {0x51, 1};
     struct vsr_id z = {0x53, 1};
     struct base_feed *file;
@@ -5535,6 +5540,9 @@ static void test_recover_modes(void)
     harness_open_keep(&c, true);
     CHECK(harness_recover(VSR_START_NEW, &loaded, &lease) == VSR_IO_OK);
     CHECK(loaded->sequence == 1);
+    /* Only the identity and the hard state: an empty log, at op 1. */
+    row = loaded->items;
+    CHECK(row->log_begin == 1 && row->log_end == 1);
     release_lease(lease);
     harness_close();
     /* A witness with an anchor loads no file. */
