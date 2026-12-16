@@ -2,7 +2,7 @@
 
 Covers: `src/transition.c`, `src/transition.h`
 Contract: `include/vsr.h`; docs/protocol.md "Authority and quorums", "Preparation and view change", "Restart and persistence", "Epoch handoff and witnesses", "Checkpoints and immutable offers"; docs/vsr-api.md "Log and checkpoint transfer"
-Tests: `tests/unit/inline_members.c`, `tests/integration/view_change_edges.c`, `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/lifecycle.c`, `tests/integration/transfer_audit.c`, `tests/integration/epochs.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/view_change_minimum.c`, `tests/fuzzy/cluster.c`
+Tests: `tests/unit/inline_members.c`, `tests/integration/view_change_edges.c`, `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/lifecycle.c`, `tests/integration/transfer_audit.c`, `tests/integration/epochs.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/view_change_minimum.c`, `tests/regression/held_store_deadline.c`, `tests/fuzzy/cluster.c`
 
 ## Purpose
 
@@ -143,9 +143,10 @@ stays enabled until `vsr_transition_stop`. In order:
 2. Sends a pending NEW_EPOCH redirect (see "Epoch hooks").
 3. Releases one idle expired offer.
 4. Runs boot restore, then the target's current phase.
-5. Starts the next view when the election timer expires during a catch-up
-   or a view-change transfer, or when a NORMAL backup's replication
-   election timer (`election_at` in the replication state) expires.
+5. Starts the next view when the election timer expires during a catch-up,
+   a view-change transfer, or a view round that has selected nothing and
+   whose hard state is safe, or when a NORMAL backup's replication election
+   timer (`election_at` in the replication state) expires.
 6. Runs the view round, the recovery round, discovery, warm-up, the
    START_VIEW and acknowledgment sends, recovery replies and the fetch
    server, the first that does something.
@@ -173,14 +174,25 @@ server load rides in the tag's upper 32 bits; a target load must match the
 operation ID it recorded. Control sends' completions are ignored.
 
 `vsr_transition_deadline` gives none while the module is not enabled.
-Otherwise it gives the earliest of: the round's retry while a round is
-open; the election time during a view or catch-up round or while any
-target is active; the target's fetch retry while it waits for a chunk; the
-warm-up timer; each idle offer's expiry; each server slot's load retry.
-The round's retry is reported even when nothing will act on it, while the
-round waits for its hard state or runs a transfer
-([open/recovery-deadline-spin](../open/recovery-deadline-spin.md),
-[open/transfer-deadline-spin](../open/transfer-deadline-spin.md)).
+Otherwise it gives the earliest timer that the poll would act on if it
+expired now
+([decisions/deadline-means-work](../decisions/deadline-means-work.md)):
+
+| Timer | Counts while |
+| --- | --- |
+| the round's `retry_at`, view or recovery round | no target is active and the hard state is safe |
+| the round's `retry_at`, discovery | no target is active, a request is out, the hard state is safe or `uninitialized_hint` is set, and a SEND could be issued |
+| the module's `election_at`, view round without a target | the hard state is safe |
+| the module's `election_at`, catch-up round, or a primary or backup target | always |
+| replication's `election_at` | the replica is NORMAL, a member and not the primary, with no target |
+| the target's `retry_at` | a chunk request is out and a SEND could be issued |
+| `warm_at` | the replica is WARMING with its hard state safe, and no round, target or boot restore is active |
+| an offer's expiry | nothing references the offer |
+| a server slot's `retry_at` | the slot waits to load, and a LOAD of at least one command could be issued |
+
+A timer that expires while its row does not hold stays expired, and the
+poll acts on it in the first step where the row holds. What makes a row
+hold is always an event: a completion, a message or a TIME.
 
 ### The view-change round
 
@@ -212,7 +224,10 @@ is safe:
    (`offer_current`), once replication is ready.
 
 When the election timer expires before the round selects, or during its
-transfer, the replica moves to the next view.
+transfer, the replica moves to the next view. A backup's transfer renews
+the timer while it makes progress (see [transfer.md](transfer.md) "State
+transfer"); the new primary's does not, since the group has no primary
+until it ends.
 
 Receiving:
 
@@ -429,7 +444,9 @@ ID. Message bodies are those of docs/vsr-api.md.
   the outstanding request is consumed and dropped; the retry timer asks
   again.
 - **Refused sends and stores**: a send or store the output cannot take
-  leaves the step undone, and the next poll tries it again.
+  leaves the step undone, and the next poll tries it again. A retry whose
+  send is refused neither moves a discovery to its next peer nor counts as
+  an unanswered fetch.
 - **Stale offers**: STATE_UNAVAILABLE, an adoption failure, or an
   exhausted epoch or warm-up donor restart selection rather than
   substituting another history.
@@ -443,13 +460,24 @@ ID. Message bodies are those of docs/vsr-api.md.
   unavailable and expired offers, lowest-source ties, view exhaustion,
   a tiny log cache, a replaced uncommitted suffix, a selected local log,
   ignored messages, duplicate START_VIEW, restart while recovering, learner
-  donor rotation.
+  donor rotation. Deadlines: none passed while a selected log's LOAD is
+  held (`held_load_deadline`), a silent primary replaced exactly at the
+  backup's election timer (`silent_primary`), and a retry whose SEND is
+  refused neither moving to another donor nor counting as unanswered
+  (`refused_retry_keeps_donor`).
 - `tests/integration/transitions.c`: a catch-up keeps the vote
   (`intact_gap_keeps_vote`), an interrupted transfer keeps its suffix,
-  the recovered reconfiguration fence, batched transfer.
+  the recovered reconfiguration fence, batched transfer. For a catch-up and
+  for a backup's transfer after START_VIEW: several view timeouts of slow
+  chunks, or of one held STORE, FETCH, INSTALL or APPLY, keep the view
+  (`slow_transfer`), a selected offer renews the timer (`late_offer`), and a
+  primary that sends heartbeats but serves no fetch is replaced
+  (`silent_source`). A dead source ends a catch-up (`dead_source`), and a new
+  primary's own transfer stays bounded (`bounded_primary_transfer`).
 - `tests/integration/offers.c`: the fetch server's discovery and ranges,
   renewal, expiry, eviction, saturation, offers before TIME, stop while
-  serving.
+  serving, and a server slot's retry that waits for a free operation slot
+  without being reported (`retry_without_slot`).
 - `tests/integration/lifecycle.c`: stop and failure matrices, completion
   validation, crashes during append and snapshot, a late fetch after the
   source's offer timed out.
@@ -463,18 +491,13 @@ ID. Message bodies are those of docs/vsr-api.md.
   `review_epoch_recovery_vote` (invariant 9 across epochs),
   `learner_follows` and `learner_restart` (warming),
   `boundary_from_view_change` (invariant 12),
-  `view_change_minimum` (transfer under the minimum budget).
+  `view_change_minimum` (transfer under the minimum budget),
+  `held_store_deadline` (each kind of round with its hard-state STORE held).
 - `tests/fuzzy/cluster.c` runs whole clusters under seeded random
   schedules and faults; most regressions above came from its seeds.
 
 ## Known limits
 
-- A replica recovering from a lost store reports a deadline at or before
-  the TIME it has just consumed while its hard-state STORE is outstanding,
-  so a host that wakes at the deadline spins
-  ([open/recovery-deadline-spin](../open/recovery-deadline-spin.md)). A
-  view round, a catch-up and an epoch discovery do the same while their
-  own hard state is being stored.
 - A recovering replica that is the primary of the highest view its peers
   report waits, with no timer of its own, until they move to another view.
 - With `f = 0` a replica that lost its state cannot recover: `n`

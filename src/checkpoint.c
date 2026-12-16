@@ -756,6 +756,11 @@ static bool publication_poll(struct vsr *v)
         return false;
     checkpoint->published = checkpoint->candidate;
     v->status.checkpoint_op = slot->checkpoint.op;
+    /* An anchor this one reached can no longer be published, and would keep
+     * every newer advertisement from replacing it. */
+    if (checkpoint->remote_present &&
+        checkpoint->remote.op <= v->status.checkpoint_op)
+        release_remote(v);
     checkpoint->advertise = slot->local;
     checkpoint->advertise_cursor = 0;
     checkpoint->advertise_at = VSR_NO_DEADLINE;
@@ -866,18 +871,24 @@ static bool drop_poll(struct vsr *v)
     return false;
 }
 
+/* A normal full replica advertises the image it published and holds. */
+static bool advertiser(const struct vsr *v)
+{
+    const struct vsr_checkpoint_state *checkpoint = const_state(v);
+    return checkpoint->published != VSR_INDEX_NONE &&
+           v->status.state == VSR_STATE_NORMAL &&
+           v->status.role == VSR_MEMBER_FULL &&
+           checkpoint->slots[checkpoint->published].local;
+}
+
 static bool advertisement_poll(struct vsr *v)
 {
     struct vsr_checkpoint_state *checkpoint = state(v);
     struct vsr_protocol *protocol = vsr_protocol(v);
-    struct checkpoint_slot *slot;
-    if (checkpoint->published == VSR_INDEX_NONE ||
-        v->status.state != VSR_STATE_NORMAL ||
-        v->status.role != VSR_MEMBER_FULL)
+    if (!advertiser(v))
         return false;
-    slot = &checkpoint->slots[checkpoint->published];
-    if (!slot->local)
-        return false;
+    const struct checkpoint_slot *slot =
+        &checkpoint->slots[checkpoint->published];
     if (!checkpoint->advertise && v->time_set &&
         checkpoint->advertise_at == VSR_NO_DEADLINE) {
         checkpoint->advertise_at = vsr_after(v, v->options.heartbeat_ns);
@@ -992,9 +1003,13 @@ bool vsr_checkpoint_poll(struct vsr *v)
             v->status.applied <= v->status.checkpoint_op) {
             protocol->checkpoint_requested = false;
         } else {
-            if (!maintenance_capacity(v, true, 0, 0))
-                return maintenance_evict(v);
-            const uint32_t index = free_slot(checkpoint);
+            /* A deferred capture holds nothing else back: advertising reserves
+             * no payload, and witnesses need it to trim. */
+            const bool capacity = maintenance_capacity(v, true, 0, 0);
+            if (!capacity && maintenance_evict(v))
+                return true;
+            const uint32_t index =
+                capacity ? free_slot(checkpoint) : VSR_INDEX_NONE;
             if (index != VSR_INDEX_NONE) {
                 checkpoint->slots[index].used = true;
                 checkpoint->candidate = index;
@@ -1125,12 +1140,13 @@ uint64_t vsr_checkpoint_deadline(const struct vsr *v)
     const struct vsr_checkpoint_state *checkpoint = const_state(v);
     if (checkpoint == NULL || checkpoint->stopped)
         return VSR_NO_DEADLINE;
-    uint64_t result = checkpoint->retry_at;
-    if (checkpoint->stage == CHECKPOINT_IDLE &&
-        v->status.state == VSR_STATE_NORMAL &&
-        v->status.role == VSR_MEMBER_FULL && checkpoint->advertise_at < result)
-        result = checkpoint->advertise_at;
-    return result;
+    /* A pending retry holds back every other step of the poll. */
+    if (checkpoint->retry_pending)
+        return checkpoint->retry_at;
+    return checkpoint->stage == CHECKPOINT_IDLE && !checkpoint->advertise &&
+                   advertiser(v)
+               ? checkpoint->advertise_at
+               : VSR_NO_DEADLINE;
 }
 
 uint64_t vsr_checkpoint_min_sequence(const struct vsr *v)

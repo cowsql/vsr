@@ -932,28 +932,30 @@ int vsr_io_slab_release(struct vsr_io *io, uint16_t id);
  * flight. A STORE completion is held only while its record would overwrite
  * ring bytes not yet written, while unwritten bytes exceed
  * write_behind_bytes, while it needs a segment slot
- * that is not free yet, while the log is being created, and behind an
- * earlier held STORE; on a FULL replica, a RESTORE, or a PUBLISH of a
- * snapshot that is neither the latest capture nor the current base, also
- * waits for its clients file to be read. Those are the only times storage
- * latency reaches the core. In replicated mode the core never issues SYNC,
- * so the log is write-behind: flushed every flush_interval_ns, and its only
- * role is recovery and catch-up. Recovery scans live segments from the newer
- * superblock. A record that is short, fails its CRC, or breaks the sequence
- * inside a block ends only that block, and the chain of records resumes at
- * the next block boundary; such a verdict at a block boundary ends the walk
- * of that segment, and the chain goes on to its successor. A chain that ends
- * below the acknowledged durable prefix is CORRUPT, the prefix being the
- * greatest durable sequence any persisted record or superblock carries, so
- * only the transactions acknowledged by the last flush before a crash, until
- * a later record or the idle superblock write (within flush_interval_ns,
- * 100 ms when zero) persists that sequence, can read as a torn tail instead.
+ * that is not free yet, while its TRUNCATE removes more ops than the index
+ * has room to keep for the revisions not yet reclaimed, while the log is
+ * being created, and behind an earlier held STORE; on a FULL replica, a
+ * RESTORE, or a PUBLISH of a snapshot that is neither the latest capture
+ * nor the current base, also waits for its clients file to be read. Those
+ * are the only times storage latency reaches the core. In replicated mode
+ * the core never issues SYNC, so the log is write-behind: flushed every
+ * flush_interval_ns, and its only role is recovery and catch-up. Recovery
+ * scans live segments from the newer superblock. A record that is short,
+ * fails its CRC, or breaks the sequence inside a block ends only that
+ * block, and the chain of records resumes at the next block boundary; such
+ * a verdict at a block boundary ends the walk of that segment, and the
+ * chain goes on to its successor. A chain that ends below the acknowledged
+ * durable prefix is CORRUPT, the prefix being the greatest durable sequence
+ * any persisted record or superblock carries, so only the transactions
+ * acknowledged by the last flush before a crash, until a later record or
+ * the idle superblock write (within flush_interval_ns, 100 ms when zero)
+ * persists that sequence, can read as a torn tail instead.
  * Every start mode recovers an existing log and creates a missing one;
  * under RECOVER a missing log reports NOT_FOUND at once and is created
- * after. An index overflow (more than max_entries ops retained by
- * unreclaimed revisions, or more than max_clients incarnations reached other
- * than through vsr_io_submit) fails the STORE with FAILED, which fences the
- * replica.
+ * after. An index overflow (more than max_entries ops in the log or
+ * trimmed from it but retained by unreclaimed revisions, or more than
+ * max_clients incarnations reached other than through vsr_io_submit) fails
+ * the STORE with FAILED, which fences the replica.
  * ---------------------------------------------------------------------- */
 
 enum vsr_io_sync_mode {

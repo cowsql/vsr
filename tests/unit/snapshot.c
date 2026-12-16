@@ -5668,6 +5668,156 @@ static void test_review_release_cold_read(void)
     expect_idle(b);
 }
 
+/* The DROP of `x`, whose file a CLIENT load of client 3 (`load_op`) is
+ * reading: nothing of it is closed or unlinked while the read is held. The
+ * step that takes the read's completion answers the load with its record
+ * and issues the CLOSE; the unlink and the DROP's completion follow.
+ * store.base_slot is `before` until that step and `after` from it on. A
+ * load of the dropped file `queued` behind the read (0: none) is FAILED,
+ * not read through the slot being closed. */
+static void drop_under_read(struct engine *e, struct vsr_id x, uint64_t load_op,
+                            uint64_t queued, int32_t before, int32_t after)
+{
+    const struct vsr_io_snapshot *entry = entry_of(e, x);
+    const struct dfile *file = clients_file(e, x, false);
+    int32_t slot = entry->file_slot;
+    const struct vsr_loaded *loaded;
+    const struct vsr_client_record *record;
+    struct task_holder h;
+    uint32_t lease = NONE;
+    uint64_t op;
+
+    CHECK(slot >= 0 && file->refs == 1);
+    CHECK(held_count(e) == 1 && e->store->cold_active != 0);
+    CHECK(joint_start(e, VSR_OP_SNAPSHOT_DROP, &h, x, &op) == VSR_OK);
+    settle();
+    CHECK(forwarded_core(e, VSR_OP_SNAPSHOT_DROP, op) != NULL);
+    caller_done(e, op, VSR_IO_OK, NULL);
+    settle_retry();
+    CHECK(entry->file_slot == slot && file->refs == 1); /* No CLOSE. */
+    CHECK(entry->state == VSR_IO_SNAPSHOT_DROPPING);
+    CHECK(clients_file(e, x, false) == file);
+    CHECK(e->store->base_slot == before);
+    expect_no_core(e);
+    expect_no_store(e);
+
+    e->hold_reads = false;
+    world_release_held(e);
+    CHECK(file->refs == 1);
+    step_checked(e);
+    loaded = expect_loaded(e, load_op, VSR_IO_OK, &lease);
+    CHECK(loaded->count == 1);
+    record = loaded->items;
+    CHECK(record->request.client.hi == 0x43 && record->op == 23);
+    release_lease(e, lease);
+    if (queued != 0) {
+        (void)expect_loaded(e, queued, VSR_IO_FAILED, &lease);
+    }
+    expect_no_store(e);
+    CHECK(file->refs == 0 && clients_file(e, x, false) == file);
+    CHECK(e->store->base_slot == after);
+    expect_no_core(e);
+    settle();
+    expect_core(e, op, VSR_IO_OK);
+    expect_no_core(e);
+    CHECK(entry_of(e, x) == NULL && clients_file(e, x, false) == NULL);
+    CHECK(e->store->base_slot == after);
+    expect_idle(e);
+}
+
+/* A DROP closes no slot under a cold read of the store's, which could find
+ * it empty or holding another file: of the base itself, alone and with a
+ * second load of it queued, and of the base a PUBLISH has just replaced
+ * (decisions/snapshot-base-slot). */
+static void test_drop_cold_read(void)
+{
+    struct engine *b = &world.engines[1];
+
+    for (uint32_t queued = 0; queued < 2; ++queued) {
+        struct vsr_id x = fetch_setup(150 + queued, 8);
+        uint64_t load_op;
+        uint64_t next = 0;
+
+        (void)restore_fetched(b, x, 2);
+        b->hold_reads = true;
+        load_op = load_client(b, b->store->readable, client_n(3));
+        if (queued != 0) {
+            next = load_client(b, b->store->readable, client_n(4));
+        }
+        settle();
+        CHECK(entry_of(b, x)->file_slot >= 0);
+        drop_under_read(b, x, load_op, next, entry_of(b, x)->file_slot, -1);
+    }
+    {
+        struct vsr_id x = fetch_setup(152, 8);
+        struct vsr_id y;
+        uint64_t load_op;
+        uint64_t op;
+        int32_t base;
+
+        (void)restore_fetched(b, x, 2);
+        y = capture(b);
+        settle();
+        b->hold_reads = true;
+        load_op = load_client(b, b->store->readable, client_n(3));
+        settle();
+        op = submit(b, txn_publish(b, b->store->readable + 1, y, 5));
+        settle();
+        expect_store(b, op, VSR_IO_OK);
+        base = entry_of(b, y)->file_slot;
+        CHECK(base >= 0 && b->store->client_base_id.hi == y.hi &&
+              b->store->client_base_id.lo == y.lo);
+        drop_under_read(b, x, load_op, 0, base, base);
+        expect_client_record(b, 3); /* The new base still serves. */
+    }
+}
+
+/* A DROP of the base given up under a cold read of it, when the store stops
+ * writing: the kept slot is closed only after the read, as for one the
+ * caller completed, and the file stays. */
+static void test_drop_given_up_cold_read(void)
+{
+    struct engine *b = &world.engines[1];
+    struct vsr_id x = fetch_setup(153, 8);
+    const struct vsr_io_snapshot *entry;
+    struct task_holder h;
+    uint32_t lease = NONE;
+    uint64_t load_op;
+    uint64_t op;
+    uint64_t s;
+    int32_t slot;
+
+    s = restore_fetched(b, x, 2);
+    CHECK(b->store->written == s && b->store->flushed < s);
+    b->hold_reads = true;
+    load_op = load_client(b, s, client_n(3));
+    op = drop_start(b, &h, x, s);
+    settle();
+    CHECK(held_count(b) == 1 && b->store->cold_active != 0);
+    entry = entry_of(b, x);
+    slot = entry->file_slot;
+    CHECK(slot >= 0);
+    store_break(b, s, VSR_IO_WRITE_ERROR_CONTINUE);
+    settle_retry();
+    CHECK(entry->keep_file && entry->file_slot == slot);
+    CHECK(clients_file(b, x, false)->refs == 1); /* No CLOSE. */
+    CHECK(b->store->base_slot == slot);
+    expect_no_core(b);
+    expect_no_store(b);
+
+    b->hold_reads = false;
+    world_release_held(b);
+    settle();
+    CHECK(forwarded_count(b, VSR_IO_OP_CORE) == 0);
+    (void)expect_loaded(b, load_op, VSR_IO_OK, &lease);
+    release_lease(b, lease);
+    expect_core(b, op, VSR_IO_OK);
+    expect_no_core(b);
+    CHECK(entry_of(b, x) == NULL && file_closed(b, x));
+    CHECK(b->store->base_slot == -1);
+    expect_idle(b);
+}
+
 /* A base load never reads a file being dropped: a RESTORE of an id whose
  * DROP waits for a served stream to end waits for the unlink and then
  * finds no file (CORRUPT). The core never restores what it dropped; the
@@ -6054,6 +6204,8 @@ int main(void)
     test_review_witness_promotion();
     test_review_serve_refusals();
     test_review_release_cold_read();
+    test_drop_cold_read();
+    test_drop_given_up_cold_read();
     test_review_load_dropping();
     test_review_serve_no_slot();
     test_review_odd_results();

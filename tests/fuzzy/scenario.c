@@ -629,6 +629,15 @@ static bool retryable(uint32_t type)
            type == VSR_OP_RECLAIM;
 }
 
+/* The host stands in for a transport that cannot reach a stopped peer. */
+static bool send_to_dead(const struct simulation *s, const struct vsr_op *op)
+{
+    if (op->type != VSR_OP_SEND)
+        return false;
+    CHECK(op->arg >= 1 && op->arg <= s->count);
+    return !alive(s, (uint32_t)(op->arg - 1));
+}
+
 static void spawn_learner(struct simulation *s)
 {
     const struct vsr_membership seed = {s->known.epoch, s->known.members,
@@ -915,9 +924,11 @@ static void random_event(struct simulation *s)
             CHECK(count <= UINT32_MAX);
             size_t effect = choose(s, (uint32_t)count);
             const struct vsr_op *op = mem_node_effect(node, effect);
-            int result = op->type == VSR_OP_SEND && choose(s, 32) == 0
-                             ? VSR_IO_RETRY
-                             : VSR_IO_OK;
+            bool dead = send_to_dead(s, op);
+            /* Every SEND draws, so that a schedule's choices do not depend on
+             * which members are down. */
+            bool fail = op->type == VSR_OP_SEND && choose(s, 32) == 0;
+            int result = fail || dead ? VSR_IO_RETRY : VSR_IO_OK;
             if (flag(s, SCENARIO_IO_FAULTS) && !s->healing &&
                 s->faults_left != 0 && retryable(op->type) &&
                 choose(s, 8) == 0) {
@@ -932,7 +943,13 @@ static void random_event(struct simulation *s)
             record(s, action < 3 ? "execute" : "complete", index, op->id);
             if (action < 3)
                 (void)mem_node_execute(node, effect, result);
-            else
+            else if (dead) {
+                /* Its message may have left while the peer was up; the status
+                 * recorded then must not hide that the peer is down now. */
+                struct mem_step step =
+                    mem_node_notify(node, effect, result, NULL);
+                CHECK(step.result == VSR_OK || step.result == VSR_AGAIN);
+            } else
                 (void)mem_node_complete(node, effect, result);
         } else {
             record(s, "drain", index, 0);

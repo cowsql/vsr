@@ -43,9 +43,10 @@
  *   DROP     Holds the op until the store revision the task names is on
  *            media (vsr_io_store_media; decisions/checkpoint-media-order),
  *            then forwards; on the caller's completion unlinks clients-<id>
- *            (not while a served stream still reads it) and completes. When
- *            the store stops writing first, completes OK without the caller
- *            and keeps the file.
+ *            (not while a served stream still reads it, nor, when its
+ *            slot is kept open, under a cold read of the store's) and
+ *            completes. When the store stops writing first, completes OK
+ *            without the caller and keeps the file.
  *
  * The module also serves the source side of library streams (opening the
  * file and feeding FILE writes to the stream module) and loads base files
@@ -92,7 +93,7 @@ enum vsr_io_snapshot_state {
     VSR_IO_SNAPSHOT_SYNCING, /* fdatasync file, then directory. */
     VSR_IO_SNAPSHOT_DURABLE,
     VSR_IO_SNAPSHOT_FETCHING, /* Library stream in progress into .tmp. */
-    VSR_IO_SNAPSHOT_DROPPING  /* Unlink pending or waiting for readers. */
+    VSR_IO_SNAPSHOT_DROPPING  /* Unlink pending or waiting for reads. */
 };
 
 /* The file work an entry is doing; the step within it is private. */
@@ -132,7 +133,9 @@ struct vsr_io_snapshot {
     uint32_t fileop;        /* File operation in flight, or NONE. */
     uint32_t tmp_slot;      /* Engine file slot the job opened, or NONE. */
     uint32_t unlink_due;    /* DROP done at the caller, or given up; its
-                               job starts once no reader remains. */
+                               job starts once no reader remains and, with
+                               a kept slot, no store cold read is in
+                               flight. */
     uint32_t keep_file;     /* DROP given up: the store stopped writing
                                before its revision was on media. Its job
                                closes the kept slot and unlinks nothing. */

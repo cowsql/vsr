@@ -113,6 +113,11 @@ recovery.
 Additional out-of-quorum safety scenarios belong in targeted tests without an
 impossible liveness requirement.
 
+A `SEND` that an action executes or completes gets `RETRY` whenever its
+destination is down, as from a real host that cannot reach the peer, and once in
+32 otherwise. The fair runs of the host (`mem_cluster_run`), which warm up and
+heal the cluster, complete every `SEND` `OK`.
+
 Profile flags combine by addition: `1` begins with 16 committed commands and
 optional checkpoints; `2` uses the exact minimum lease and payload budgets with
 maximum-size commands; `4` adds changing network partitions. Profile `7` enables

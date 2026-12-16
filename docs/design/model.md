@@ -40,10 +40,8 @@ data. Timeouts affect progress, not safety. Progress requires an available
 quorum, an eligible full replica, communication and execution delays eventually
 within the configured timeouts, and continued service of time events and external
 operations. At most `f` members may have lost unrecovered safety state; successive
-restarts do not reset that failure budget. Known liveness defects are open
-records, among them
-[open/dead-backup-stops-apply](open/dead-backup-stops-apply.md): a
-primary stops applying, and so replying, while one backup's sends keep failing.
+restarts do not reset that failure budget. Known liveness defects have open
+records in `docs/design/open/`.
 
 A configuration has `n >= 2f + 1` members and quorum size `n - f`. At least
 `f + 1` are full replicas; witnesses never lead or execute commands. Membership

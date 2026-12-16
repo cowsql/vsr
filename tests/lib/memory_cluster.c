@@ -111,6 +111,10 @@ struct mem_node {
     uint64_t completing; /* Operation whose completion this step consumed. */
     uint64_t issued;     /* Operations emitted by this incarnation. */
     uint64_t completed;  /* Completions it accepted. */
+    uint64_t now;        /* Last TIME this incarnation consumed, if timed. */
+    uint64_t deadline;   /* Reported by the last step, if that was idle. */
+    bool timed;
+    bool idle;
 };
 
 struct mem_cluster {
@@ -409,6 +413,34 @@ static void check_stopped(struct mem_node *node)
            node->issued, node->completed);
 }
 
+/* Oracle H11. A host sleeps until the reported deadline, so a step that went
+ * on until the core was idle reports one later than the last TIME, or none,
+ * and after it a TIME before that deadline finds nothing to do. A step that
+ * asks for more, or whose event was an error, promises neither. Nothing is
+ * checked before the incarnation's first TIME, which may emit anything. */
+static void check_deadline(struct mem_node *node, const struct vsr_event *input,
+                           const struct vsr_update *update, int result)
+{
+    const bool time = input != NULL && input->type == VSR_EVENT_TIME;
+    if (time && node->timed && node->idle && input->id < node->deadline)
+        ORACLE(node, update->count == 0 ? NULL : &update->ops[0],
+               update->count == 0,
+               "TIME %" PRIu64 " emitted %" PRIu32
+               " operations before the reported deadline %" PRIu64,
+               input->id, update->count, node->deadline);
+    if (time && update->consumed == 1) {
+        node->now = input->id;
+        node->timed = true;
+    }
+    node->idle = (update->flags & VSR_UPDATE_MORE) == 0 &&
+                 (result >= VSR_OK || result == VSR_AGAIN);
+    node->deadline = update->deadline_ns;
+    if (node->timed && node->idle)
+        ORACLE(node, NULL, node->deadline > node->now,
+               "deadline %" PRIu64 " is not later than the last TIME %" PRIu64,
+               node->deadline, node->now);
+}
+
 static struct mem_step submit_graph(struct mem_node *node,
                                     const struct vsr_event *input,
                                     struct mem_graph *graph)
@@ -453,6 +485,7 @@ static struct mem_step submit_graph(struct mem_node *node,
                            ? event.id
                            : 0;
     outputs_accept(node, &update);
+    check_deadline(node, input, &update, result.result);
     /* A successfully completed effect may already have had its operation
      * storage recycled during this call. Every other pin must be unchanged. */
     check_graphs(node, node->completing);
@@ -1706,6 +1739,8 @@ void mem_node_crash(struct mem_node *node)
     node->admission_count = 0;
     node->issued = 0;
     node->completed = 0;
+    node->timed = false;
+    node->idle = false;
     application_reset(node);
     mem_store_crash(node->store);
     for (size_t i = node->snapshot_count; i > 0; i--) {

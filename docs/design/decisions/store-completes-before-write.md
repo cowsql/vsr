@@ -13,6 +13,8 @@ can't take its record yet:
 - the record would overwrite unwritten ring bytes, or unwritten bytes
   exceed `write_behind_bytes` (decisions/tail-ring);
 - it needs a segment slot that is not free yet (decisions/freeing-floor);
+- its TRUNCATE removes more ops than the versions table has free rows
+  (decisions/truncate-waits-for-versions);
 - it is a RESTORE or foreign PUBLISH of a FULL replica waiting for its
   base file (decisions/base-files);
 - the log is still being created (decisions/recover-missing-log);

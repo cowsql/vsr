@@ -498,6 +498,11 @@ under NEW or JOIN, and a log with no records recovers as `NOT_FOUND`
      content contradicts the log end the recovery with the status
      `index_apply` returns: `CORRUPT`, or `FAILED` for an index at
      capacity.
+   - After each such record the store names no older revision. It clears the
+     op ring below `log_begin` and drops the versions, as a RECLAIM of the
+     record's sequence would (decisions/truncate-waits-for-versions). Ops
+     truncated or trimmed long ago, in a segment not yet freed, thus take no
+     room from the records after them.
    - A record that straddles the end of the chunk is read again from its
      block, when that makes progress and the slot has the bytes.
    - Anything else at the position is first read once more from its block
@@ -555,8 +560,8 @@ under NEW or JOIN, and a log with no records recovers as `NOT_FOUND`
    WITNESS loads no file.
 
    During the replay itself, a CLIENTS record updates the table whatever
-   its sequence. A RESTORE empties the table and makes its id the base at
-   its own sequence. A PUBLISH of an id other than the current base makes
+   its sequence. A RESTORE deletes every entry but those in flight and
+   makes its id the base at its own sequence. A PUBLISH of an id other than the current base makes
    that id the base at its own sequence.
 9. **Durable.** In FDATASYNC mode the log is flushed first, because the
    records read may still be only in the page cache. Then the superblock

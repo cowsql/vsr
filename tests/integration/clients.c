@@ -678,6 +678,48 @@ static void batch_delay(void)
     }
 }
 
+/* docs/vsr-api.md "Driving the core": a returned deadline "is the time at
+ * which the core next has work to do if no other event comes first". An entry
+ * queued at 0 is due in the store at 20, but held LOADs fill both operation
+ * slots: until one completes, the batching deadline would bring nothing and is
+ * not reported. Then the APPEND goes out at once. */
+static void batch_delay_without_slot(void)
+{
+    const struct vsr_member member = {1, VSR_MEMBER_FULL, 0};
+    const struct vsr_membership group = {0, &member, 1, 0};
+    struct vsr_options preset = mem_options(1, &group);
+    preset.batch_delay_ns = 20;
+    preset.limits.operations = 2;
+    preset.heartbeat_ns = 100;
+    preset.view_timeout_ns = 200;
+    preset.retry_ns = 50;
+    struct fixture f = create(1, false, &preset);
+    struct mem_node *node = f.nodes[0];
+    command(node, 1, 1, 'A', 1);
+    drive(&f);
+    CHECK(mem_node_time(node, 1).deadline == 20);
+    f.hold = UINT64_C(1) << VSR_OP_LOAD;
+    command(node, 2, 1, 'B', 2);
+    command(node, 3, 1, 'C', 3);
+    drive(&f);
+    CHECK(mem_node_effects(node) == 2);
+    for (uint64_t now = 19; now <= 21; now++) {
+        const struct mem_step step = mem_node_time(node, now);
+        CHECK(step.consumed == 1 && step.emitted == 0);
+        CHECK(step.deadline == 50);
+    }
+    CHECK(mem_node_complete(node, 0, VSR_IO_OK));
+    CHECK(appending(node));
+    f.hold = 0;
+    drive(&f);
+    /* The other two wait for a batch of their own. */
+    time_all(&f, 41);
+    drive(&f);
+    for (uint64_t route = 1; route <= 3; route++)
+        CHECK(reply(node, route)->status == VSR_REPLY_OK);
+    mem_cluster_destroy(f.cluster);
+}
+
 int main(int argc, char **argv)
 {
     CHECK(argc <= 2);
@@ -699,5 +741,7 @@ int main(int argc, char **argv)
         payload_backpressure();
     if (argc == 1 || strcmp(argv[1], "batch-delay") == 0)
         batch_delay();
+    if (argc == 1 || strcmp(argv[1], "batch-delay-without-slot") == 0)
+        batch_delay_without_slot();
     return 0;
 }

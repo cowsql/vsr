@@ -70,13 +70,13 @@ The file's byte layout is in [store-format.md](store-format.md), section
 11. `store.base_slot` is set by this module alone, once the store's
     initialization has set it to -1. It names the kept slot of the entry
     whose id is `store.client_base_id`. It is -1 when that entry has no
-    kept slot, or is being dropped or discarded, and no cold read is in
-    flight (decisions/snapshot-base-slot). A DROP that closes the base's
-    kept slot sets it to -1 at once, cold read or not
-    (open/snapshot-drop-base-closes-under-cold-read).
+    kept slot, or runs its DROP or DISCARD job, and no cold read is in
+    flight (decisions/snapshot-base-slot).
 12. A kept slot is released only while its entry has no job and no core op
     in progress, it is neither the base, the latest capture nor the pending
-    base, and no cold read is in flight.
+    base, and no cold read is in flight. The DROP job of an entry with a
+    kept slot, the base's included, also starts only while no cold read is
+    in flight.
 13. A RELEASE of a kept slot never makes the module refuse a SNAPSHOT_SYNC
     or a DROP (decisions/snapshot-sync-and-drop).
 14. Neither half of a DROP deletes a file before the store revision the
@@ -359,10 +359,20 @@ and its DROP is forwarded without asking.
 
 On the caller's `OK` the entry becomes `DROPPING` with its unlink due. The
 poll starts the DROP job once the entry has no reader and no job, so the
-job follows a RELEASE in flight. The job closes the kept slot, if any, then
-unlinks `clients-<id>`. Closing the base's slot sets `store.base_slot` to
--1. `ENOENT` counts as success. The core op then completes with the
-unlink's status, and the entry is freed.
+job follows a RELEASE in flight. While the entry keeps a slot, the poll
+also waits until no store cold read is in flight (`store.cold_active`),
+whether the caller completed the DROP or it was given up. The job closes
+the kept slot, if any, then unlinks `clients-<id>`. `ENOENT` counts as
+success. The core op then completes with the unlink's status, and the entry
+is freed.
+
+The poll decides this, not the prepare of the CLOSE. The store's prepare
+runs between the two and may issue its next cold read, so a check there
+could wait forever. When the job starts on the base's entry,
+`store.base_slot` becomes -1 at once, so no read issued in the same
+submission goes through the slot being closed. A CLIENT load that still
+needs the dropped base then completes `FAILED`, as one does whenever no
+base file is open.
 
 A DROP of a file a served stream still reads completes `OK` at the
 caller's completion. Its unlink waits for the stream's end.
@@ -648,10 +658,11 @@ status is decided as follows.
   - every failure of each half of a capture;
   - SYNC with and without a kept slot, with no file slot free, and racing a
     RELEASE;
-  - DROP of unknown ids, under a reader, and of the base;
+  - DROP of unknown ids, under a reader, of the base, and under a store
+    cold read of the dropped file (`test_drop_cold_read`);
   - a DROP held until the media reach its revision, its file served
-    meanwhile; one given up when the store stops writing, a reader
-    included; and one of a snapshot taken after that;
+    meanwhile; one given up when the store stops writing, under a reader
+    and under a cold read too; and one of a snapshot taken after that;
   - multi-chunk fetches, and every failure status on both sides of a
     library stream;
   - base loads for RESTORE, PUBLISH and recovery, and their failures;
@@ -695,8 +706,6 @@ status is decided as follows.
 - A serve refused while the previous serve of its stream index closes
   answers `FAILED` (open/snapshot-serve-busy-answers-failed).
 - A source serves a damaged file raw (open/snapshot-serve-damaged-file-raw).
-- A DROP of the client base closes its slot without waiting for a cold
-  read through it (open/snapshot-drop-base-closes-under-cold-read).
 - There is no public atomic-publish helper
   (open/engine-atomic-publish-helper).
 - The pool's reserve does not cover slabs held past their purpose

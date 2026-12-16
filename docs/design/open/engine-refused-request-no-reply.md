@@ -16,8 +16,7 @@ reach that path:
   REQUEST is queued and reaches the core (decisions/step-loop).
 
 The caller can tell such a request from one still in flight only by that
-RELEASE. The dropped REQUEST also keeps the client-table place its
-admission took (open/engine-refused-request-holds-admission).
+RELEASE.
 
 Both cases share the one drop path. An engine-made REPLY for a dropped
 REQUEST would close both: `INVALID` for a validation refusal, and a status

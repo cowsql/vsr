@@ -101,6 +101,12 @@ void vsr_protocol_stop(struct vsr *v);
 struct vsr_operation *vsr_operation_acquire(struct vsr *v, uint32_t type,
                                             uint64_t arg, uint64_t tag,
                                             uint64_t completion_bytes);
+/* Whether acquire would act on this operation now: hand out a slot, or fail the
+ * instance because its IDs ran out. Takes no slot and changes nothing. A
+ * deadline asks it, so that a timer whose action would be refused is not
+ * reported (docs/design/decisions/deadline-means-work.md). */
+bool vsr_operation_available(const struct vsr *v, uint32_t type,
+                             uint64_t completion_bytes);
 /* Copy descriptor graphs/spans only, into the operation's slab of fixed
  * records; all payload bytes remain referenced. The caller holds every input
  * lease backing those bytes using hold below. A copy never fails for lack of

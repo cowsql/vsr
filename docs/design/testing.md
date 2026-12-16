@@ -50,10 +50,10 @@ Other documents hold the rest:
    a seed, the kernel's timing does not.
 5. **Faults stay inside the contract.** A harness injects only outcomes the
    contract it stands for allows: the scheduler fails only retryable
-   operations, never the fencing ones (`tests/README.md` flag `16`); the
-   in-memory store loses only what was never synced; the fault wrapper
-   never alters bytes, `user_data` or flags, nor reorders completions a
-   caller relies on.
+   operations, never the fencing ones (`tests/README.md` flag `16`), and
+   fails every SEND to a dead member, as a real host does; the in-memory
+   store loses only what was never synced; the fault wrapper never alters
+   bytes, `user_data` or flags, nor reorders completions a caller relies on.
 6. **Liveness only within the failure model.** A test demands progress
    only once faults cease, with every member fairly scheduled and no more
    than the failure budget of `tests/README.md` unavailable. A scenario
@@ -89,15 +89,15 @@ The H, S, W, E, F and X oracles that this doc cites are in
 | Layer | Programs | Harness | Oracles |
 | --- | --- | --- | --- |
 | Unit | `UNIT_TESTS`, `tests/unit/` | each its own; `random`, `memory`, `pure_executor`, `faulty_executor` | its own checks; W5 in `tests/unit/engine` |
-| Integration, core | `INTEGRATION_TESTS` over the in-memory host | `memory_cluster` | H1 to H10 |
+| Integration, core | `INTEGRATION_TESTS` over the in-memory host | `memory_cluster` | H1 to H11 |
 | Integration, API | `api_contract`; `libheader.a` | none | its own checks; compilation |
 | Integration, I/O | `uring_smoke`, `uring_refusals`, `executor_conformance` | `faulty_executor` | its own checks; E1 to E3 |
 | I/O world | `engine`, `streams`, `snapshots`, `crash_points`, `uring_faults`; `regression/compare_load_order` | `io_world` | W1 to W7 |
 | Regression | `REGRESSION_TESTS`, `tests/regression/` | `memory_cluster`, `io_world` or none | the harness's, plus the test's own |
-| Seeded scheduler | `FUZZY_TESTS`: `cluster`, `cluster_extended` | `tests/fuzzy/scenario.c` over `memory_cluster` | H1 to H10, S1 to S7 |
+| Seeded scheduler | `FUZZY_TESTS`: `cluster`, `cluster_extended` | `tests/fuzzy/scenario.c` over `memory_cluster` | H1 to H11, S1 to S7 |
 | libFuzzer | `make fuzz`: `checked`, `validation`, `cluster_fuzz`, `frame`, `entry`, `recovery` | libFuzzer | F1 to F6 |
-| Benchmark | `make benchmark`: `tests/benchmark/core` | `memory_cluster` | H1 to H10, untimed; no thresholds |
-| Examples | `examples/*` in `TESTS` | `memory_cluster`, `examples/kv.c` | H1 to H10, X1 |
+| Benchmark | `make benchmark`: `tests/benchmark/core` | `memory_cluster` | H1 to H11, untimed; no thresholds |
+| Examples | `examples/*` in `TESTS` | `memory_cluster`, `examples/kv.c` | H1 to H11, X1 |
 
 **Unit tests** check one private module at a time. Some run the module
 against a double: the core's runtime against a small protocol double
@@ -116,7 +116,7 @@ input. `tests/unit/codec` and `tests/unit/store` seed the
 **Core integration tests** run real cores in the in-memory host,
 `tests/lib/memory_cluster`, with scripted schedules: the test chooses each
 event, delivery, execution and completion, and the host checks every one
-(H1 to H10). `api_contract` drives one core through `vsr_step_many` with
+(H1 to H11). `api_contract` drives one core through `vsr_step_many` with
 hand-built events and no host, so its expectations follow from
 `include/vsr.h` and `docs/vsr-api.md` alone. `tests/integration/header.c`
 is compiled into `libheader.a` with no implementation linked; it checks
@@ -153,11 +153,14 @@ witness, the durability policy and the limits (one to sixteen operations,
 a log cache and batch of one to eight entries, and per node a client cache
 of one to four, `work_per_step` 1..16 and output capacity 1..4), then takes
 `STEPS` random actions, checking safety after each, and ends with the
-liveness check (S6). Every command it submits is 32 bytes in two spans. The profile flags of
-`tests/README.md` add warm starts, minimum budgets, partitions, harsh
-crashes, I/O faults, membership changes and reads. `make check` runs
-`cluster` (32 seeds, profile 0) and `cluster_extended` (16 seeds, profile
-93), each 600 steps; "Campaigns" below covers the rest.
+liveness check (S6). An action that executes or completes a SEND gives it
+RETRY whenever its destination is dead, and once in 32 otherwise; the fair
+runs of `mem_cluster_run`, in the warm start and the liveness check,
+complete every SEND OK. Every command it submits is 32 bytes in two spans.
+The profile flags of `tests/README.md` add warm starts, minimum budgets,
+partitions, harsh crashes, I/O faults, membership changes and reads.
+`make check` runs `cluster` (32 seeds, profile 0) and `cluster_extended`
+(16 seeds, profile 93), each 600 steps; "Campaigns" below covers the rest.
 
 **libFuzzer targets** need a build configured with `--enable-fuzzing`;
 `make fuzz` seeds the corpora, then runs each target for `FUZZ_RUNS`
@@ -210,7 +213,7 @@ The compiler, sanitizer, static-analysis and distribution checks of
 
 The matrix combines the last paragraph of [model.md](model.md) "Memory,
 scheduling, and failure" with the fault matrix above. "Scheduler" is
-`tests/fuzzy/scenario.c` with its profile flags. The host oracles H1 to H10
+`tests/fuzzy/scenario.c` with its profile flags. The host oracles H1 to H11
 run on every action of every scheduler run and of every test over
 `tests/lib/memory_cluster`.
 
@@ -221,6 +224,8 @@ run on every action of every scheduler run and of every test over
 | Concurrent view changes and recovery; recovery during view change | Covered | Scheduler flag `8` (crashes in VIEW_CHANGE, RECOVERING, TRANSITIONING, up to `f` down); `view_change_edges` (`recovering_primary`, `restart_while_recovering`, `skew_and_interrupt`); `transitions`; regressions `review_epoch_recovery_vote`, `epoch_announcement_recovery` |
 | Crash injection at transaction and checkpoint boundaries | Covered | `lifecycle` `append_crashes` (crash before the STORE executes, after it is readable but unacknowledged, after it is durable but unacknowledged) and `snapshot_crashes` (four stages around CAPTURE and SNAPSHOT_SYNC); scheduler crashes at any action, with the host discarding non-durable revisions and snapshots (`mem_store_crash`); on real stores, `integration/crash_points` (a crash at every record of a cluster of one, in each durability and sync mode, and of a member's FETCH, losing the writes and names no fsync covers) |
 | Reordered effect completions | Covered | Scheduler separates `execute` from `complete` and picks effects at random; `normal_contract` `reversed_stores` |
+| Deadlines that bring work, whatever is outstanding | Covered | H11 on every step, so in every scheduler profile; regression `held_store_deadline` (each kind of round with its STORE held, past `view_timeout_ns` too); `view_change_edges` (`held_load_deadline`, `silent_primary`); `offers` `retry_without_slot`; `clients` `batch_delay_without_slot`; `dead_backup_apply` (the boundary's wait) |
+| Transfers longer than the view timeout | Covered | `transitions` (a catch-up and a backup's transfer held in their chunks, FETCH, INSTALL and replay keep the view; one whose source dies does not) |
 | Stale read rounds and read probes | Covered | Scheduler flag `64` with oracles H4 and S4; `reads` (`quorum_and_application_fence`, `backup_causal_and_deadline`) |
 | I/O faults | Covered | Scheduler flag `16`; `lifecycle` `failure_matrix` (every operation with every status); `failures`; `checkpoints` `capture_retry_and_stop` and `failed_snapshot_sync_fences` |
 | Disjoint epoch handoff | Covered | `epochs` `disjoint`; `examples/epochs`; scheduler flag `32` (disjoint successor of warmed learners) |

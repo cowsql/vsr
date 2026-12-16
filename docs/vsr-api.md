@@ -163,8 +163,11 @@ nanoseconds in one local clock domain, below `UINT64_MAX`; values may repeat,
 and a decreasing TIME returns `VSR_EINVAL`.
 Other events use the last accepted time. The first TIME establishes the origin;
 protocol timers and read deadlines do not fire beforehand. A returned deadline
-at or before the current time requires another current TIME event. Early timer
-wakeups are harmless. `batch_delay_ns = 0` disables intentional delay; positive
+is the time at which the core next has work to do if no other event comes
+first: supply a TIME then. A deadline at or before the last TIME comes only with
+`MORE` or an event error, so a host that sleeps until the deadline does not spin
+while an operation is outstanding. Early timer wakeups are harmless.
+`batch_delay_ns = 0` disables intentional delay; positive
 values bound it from the first queued entry. Heartbeats and retries cannot wait
 for application batching. Counter or time arithmetic must fail before wrapping.
 

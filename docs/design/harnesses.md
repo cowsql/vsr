@@ -21,8 +21,8 @@ Oracles are numbered by harness so tests and comments can cite them, for
 example "oracle H4".
 
 **In-memory host** (`tests/lib/memory_cluster.c`, over `tests/lib/memory.c`).
-H1 to H9 run inside every call that steps a core or executes or completes
-an effect; H10 runs after every round of `mem_cluster_run`, after every
+H1 to H9 and H11 run inside every call that steps a core or executes or
+completes an effect; H10 runs after every round of `mem_cluster_run`, after every
 scheduler action, and wherever a test calls `mem_cluster_check`. A failure
 aborts. Most print the node, the operation and the values seen; H1, H10,
 most of H6 and H9's apply order are plain `CHECK`s, which print only file,
@@ -79,6 +79,10 @@ line and condition.
   truncated, so a replay after a crash must repeat it. Each live core's
   status agrees with the host: applied, stored and durable positions within
   the host's, outstanding operations and leases equal to its counts.
+- **H11 Deadlines.** Once an incarnation has consumed a TIME, a step that
+  returns without `MORE` and without an event error reports a deadline
+  later than the last TIME, or none. After such a step, a step whose only
+  input is a TIME before that deadline emits no operation.
 
 **Seeded scheduler** (`tests/fuzzy/scenario.c`), after every action:
 
@@ -156,7 +160,7 @@ UBSan, and nothing may crash:
 - **F5** `recovery`: recovery of a store image built and damaged by the
   input agrees with an independent reading of the raw bytes, and the
   model's log and client records read back.
-- **F6** `cluster_fuzz`: H1 to H10 and S1 to S7 under schedules the fuzzer
+- **F6** `cluster_fuzz`: H1 to H11 and S1 to S7 under schedules the fuzzer
   chooses.
 
 **Examples:** **X1.** Each example `CHECK`s the protocol state it narrates.
@@ -214,7 +218,7 @@ held per node until DROP or crash. The application is pluggable through
 checksum and returns it as the result code with no result bytes.
 `mem_options` gives the default options: the durable policy, 1024-byte
 commands and results, 64-byte manifests; a node's output capacity starts
-at 16. The oracles are H1 to H10.
+at 16. The oracles are H1 to H11.
 
 **`pure_executor`** wraps any executor, counts every call, and while armed
 counts each call as a violation, remembers its name and, if asked, aborts.

@@ -2317,10 +2317,6 @@ static void unlink_job_done(struct vsr_io *io, uint32_t replica,
     if (step == STEP_CLOSE) {
         slot_drop(io, (uint32_t)entry->file_slot);
         entry->file_slot = -1;
-        if (rep->store.base_slot >= 0 &&
-            id_equal(rep->store.client_base_id, entry->id)) {
-            rep->store.base_slot = -1;
-        }
         if (entry->keep_file) {
             drop_end(rep, entry, VSR_IO_OK);
             return;
@@ -2475,9 +2471,18 @@ void vsr_io_snapshots_poll(struct vsr_io *io, uint32_t replica, uint64_t now)
     for (uint32_t i = 0; i < s->count; ++i) {
         struct vsr_io_snapshot *entry = &s->entries[i];
 
+        /* A kept slot is closed under no cold read of the store's. That is
+         * decided here, not when the CLOSE is prepared: the store's prepare
+         * runs in between and may issue its next read, so a check there
+         * could wait forever. With base_slot cleared at once, that read
+         * can't go through the slot. */
         if (entry->state != VSR_IO_SNAPSHOT_DROPPING || !entry->unlink_due ||
-            entry->readers != 0 || entry->job != VSR_IO_SNAPSHOT_JOB_NONE) {
+            entry->readers != 0 || entry->job != VSR_IO_SNAPSHOT_JOB_NONE ||
+            (entry->file_slot >= 0 && rep->store.cold_active != 0)) {
             continue;
+        }
+        if (rep->store.base_slot == entry->file_slot) {
+            rep->store.base_slot = -1;
         }
         entry->unlink_due = 0;
         if (entry->keep_file && entry->file_slot < 0) {
