@@ -86,6 +86,7 @@ REGRESSION_TESTS = tests/regression/trim_resend \
   tests/regression/learner_follows tests/regression/epoch_announcement_recovery \
   tests/regression/api_init_out tests/regression/pressure_reload \
   tests/regression/anchor_behind_applied tests/regression/reply_restore \
+  tests/regression/restore_client_load \
   tests/regression/next_epoch_before_steady \
   tests/regression/recovery_into_handoff tests/regression/view_change_minimum \
   tests/regression/lagging_reload tests/regression/dead_backup_apply \
@@ -273,6 +274,11 @@ tests_regression_reply_restore_SOURCES = tests/regression/reply_restore.c \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
 tests_regression_reply_restore_LDADD = $(LIBVSR)
+tests_regression_restore_client_load_SOURCES = \
+  tests/regression/restore_client_load.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_restore_client_load_LDADD = $(LIBVSR)
 tests_regression_view_change_minimum_SOURCES = \
   tests/regression/view_change_minimum.c \
   tests/lib/memory.c tests/lib/memory.h \
