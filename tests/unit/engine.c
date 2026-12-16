@@ -36,7 +36,8 @@
  * errors and while busy, the pool's rule at attach and the leases' share
  * following attach and detach (decisions/lease-slabs), every public function's refusals, submit
  * statuses and queue order, the admission a REQUEST the core refuses gives
- * back, passes on or leaves alone, STATUS emission and poll flags, a three-replica group committing,
+ * back, passes on or leaves alone, STATUS emission, of an open that waits
+ * and a STOP meanwhile too, and poll flags, a three-replica group committing,
  * capture and fetch, streams and their timers, prepare's order, capacity
  * and deadline, stale and duplicate
  * completions, EXTERNAL handshakes, vsr_io_run, redials, a view change
@@ -2735,6 +2736,123 @@ static void test_status_and_flags(void)
     world_close();
 }
 
+/* A disk with no room, until it has some. */
+static void world_full(bool full)
+{
+    struct vsr_sim_faults faults;
+
+    memset(&faults, 0, sizeof(faults));
+    faults.disk.latency_min_ns = 1000;
+    faults.disk.latency_max_ns = 20000;
+    faults.disk.fsync_min_ns = 1000;
+    faults.disk.fsync_max_ns = 50000;
+    faults.disk.unsynced_keep_ppm = 1000000;
+    faults.disk.enospc_ppm = full ? 1000000 : 0;
+    faults.network.delay_min_ns = 1000;
+    faults.network.delay_max_ns = 50000;
+    faults.network.stall_reset_ns = 100 * MS;
+    faults.network.connect_timeout_ns = 100 * MS;
+    vsr_sim_set_faults(world.sim, &faults);
+}
+
+static bool app_waiting(void *ctx)
+{
+    const struct app *app = ctx;
+
+    return app->statuses > 0 && app->replica->store.waiting != 0;
+}
+
+static bool app_detached(void *ctx)
+{
+    return vsr_io_detach(((struct app *)ctx)->replica) == VSR_OK;
+}
+
+/* The wait of an open reaches the caller: one STATUS op when the store
+ * starts waiting for room, none for the tries after it, and one when it goes
+ * on. */
+static void test_status_waiting(void)
+{
+    for (uint32_t variant = 0; variant < 2; ++variant) {
+        struct node *n;
+        struct app *app;
+        struct vsr_io_store_status store;
+        uint32_t statuses;
+        uint32_t mode = variant != 0 ? VSR_START_RECOVER : VSR_START_NEW;
+
+        world_open(1, 31 + variant);
+        n = node_open(0);
+        make_directory(n, "c1-r1");
+        world_full(true);
+        app = app_attach(n, 0, cluster_of(1), 1, 1, mode);
+        CHECK(run_until(app_waiting, app, 20000));
+        vsr_io_replica_status(app->replica, NULL, &store);
+        CHECK(store.waiting == ENOSPC && store.error == 0);
+        if (mode == VSR_START_NEW) {
+            CHECK(app->statuses == 1); /* The core has nothing to say. */
+        }
+        run_for(100 * MS); /* What the core of a RECOVER says. */
+        statuses = app->statuses;
+        run_for(10000 * MS); /* Many tries: nothing changed. */
+        CHECK(app->statuses == statuses && app_waiting(app));
+        world_full(false);
+        while (app->replica->store.waiting != 0) {
+            CHECK(app->statuses == statuses);
+            CHECK(run_round());
+        }
+        CHECK(app->statuses == statuses + 1);
+        vsr_io_replica_status(app->replica, NULL, &store);
+        CHECK(store.waiting == 0);
+        if (mode == VSR_START_NEW) {
+            CHECK(run_until(app_normal, app, 20000));
+        }
+        stop_app(app);
+        detach_app(app);
+        close_node(n);
+        world_close();
+    }
+}
+
+/* A STOP ends the wait of an open, under NEW and under RECOVER, whether it
+ * comes during the wait or before it, while the log is opened: the replica
+ * reaches STOPPED, with no STATUS after that one, and detaches. A RECOVER
+ * stopped that early has its core STOPPED before the creation waits. */
+static void test_stop_waiting(void)
+{
+    for (uint32_t variant = 0; variant < 4; ++variant) {
+        bool early = variant >> 1 != 0;
+        struct node *n;
+        struct app *app;
+        uint32_t statuses;
+        uint32_t mode = (variant & 1) != 0 ? VSR_START_RECOVER : VSR_START_NEW;
+
+        world_open(1, 41 + variant);
+        n = node_open(0);
+        make_directory(n, "c1-r1");
+        world_full(true);
+        app = app_attach(n, 0, cluster_of(1), 1, 1, mode);
+        while (early && app->replica->store.state != VSR_IO_STORE_OPENING) {
+            CHECK(run_round());
+        }
+        CHECK(early || run_until(app_waiting, app, 20000));
+        core_event(app, VSR_EVENT_STOP, 0, 0, NULL, 0);
+        vsr_io_wake(n->io);
+        CHECK(run_until(app_stopped, app, 20000));
+        statuses = app->statuses;
+        CHECK((app->replica->store.state == VSR_IO_STORE_CREATING) ==
+              (variant == 3));
+        run_for(50 * MS);
+        CHECK(app->replica->store.state == VSR_IO_STORE_FAILED);
+        CHECK(app->replica->store.waiting == 0);
+        CHECK(app->statuses == statuses);
+        CHECK(app->status.state == VSR_STATE_STOPPED);
+        CHECK(run_until(app_detached, app, 20000));
+        app->attached = false;
+        CHECK(vsr_deinit(vsr_io_replica_core(app->replica)) == VSR_OK);
+        close_node(n);
+        world_close();
+    }
+}
+
 /* -------------------------------------------------------------------------
  * Tests: several engines
  * ---------------------------------------------------------------------- */
@@ -4147,6 +4265,8 @@ int main(int argc, char **argv)
     RUN(test_refusal_passes_admission_on);
     RUN(test_refusal_skips_other_clients);
     RUN(test_status_and_flags);
+    RUN(test_status_waiting);
+    RUN(test_stop_waiting);
     RUN(test_group);
     RUN(test_capture);
     RUN(test_stream);

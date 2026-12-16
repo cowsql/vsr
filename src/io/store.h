@@ -272,6 +272,10 @@ struct vsr_io_recovery {
     uint32_t retried;       /* 1 once the range at retry_offset was read
                                a second time (decisions/durable-floor). */
     uint64_t retry_offset;  /* File offset of that range. */
+    uint64_t expected;      /* Bytes the file holds of the range the last
+                               read asked for: fewer are a short count. */
+    uint32_t range_reads;   /* Reads in a row that could not bring that
+                               range. */
     uint64_t durable_floor; /* F: max of the superblock's and headers'
                                floors and every valid record's flushed. */
     uint64_t resume;        /* File offset of the block after the last
@@ -284,6 +288,16 @@ struct vsr_io_recovery {
 };
 
 struct vsr_io_replica;
+
+/* The class of a failed operation of an open, by its negative errno
+ * (store-open.md, "Shortages and errors"). */
+enum vsr_io_store_fault {
+    VSR_IO_STORE_FAULT_SHORTAGE, /* ENOMEM, EAGAIN, EMFILE, ENFILE */
+    VSR_IO_STORE_FAULT_ROOM,     /* ENOSPC, EDQUOT */
+    VSR_IO_STORE_FAULT_RANGE,    /* EIO, ENODATA, EILSEQ, EBADMSG, EUCLEAN */
+    VSR_IO_STORE_FAULT_ERROR     /* anything else */
+};
+enum vsr_io_store_fault vsr_io_store_fault(int32_t result);
 
 struct vsr_io_store {
     struct vsr_io_replica *replica; /* The replica embedding the store (set
@@ -401,6 +415,20 @@ struct vsr_io_store {
                                   record was packed meanwhile. */
     uint32_t packed_since_durable;
     int32_t error;
+    /* The wait of an open before it makes a failed operation again
+     * (store-open.md, "Shortages and errors"), on the FLUSH deadline handle
+     * too: nothing else of the store's uses it before READY. */
+    int32_t waiting;           /* Positive errno it waits for, from the failure
+                               until the operation succeeds; or zero. */
+    uint32_t wait;             /* Private stage of the delay. */
+    uint64_t wait_ns;          /* The last delay; 0 after a success. */
+    uint64_t wait_deadline;    /* Its end, once a poll started it. */
+    uint64_t open_records;     /* Records that succeeded since the open, or
+                               since the creation last started. */
+    uint64_t wait_record;      /* Of them, those before the one that failed. */
+    uint32_t open_changed;     /* 1 when what the status says of the open
+                               changed; the replica's poll turns it into a
+                               STATUS op and clears it. */
     uint32_t superblock_dirty; /* 1 when the superblock must be rewritten. */
     uint32_t growth;           /* Private stage of a slot growth in flight. */
     char *log_path;            /* "<path>/log"; NULL: too long. */
@@ -482,13 +510,25 @@ void vsr_io_store_init(struct vsr_io_store *store, void *metadata,
  * RECOVER, is NOT_FOUND and the store is READY over it,
  * decisions/recover-missing-log). load_op is the core's RECOVERY LOAD, whose
  * completion carries the recovered row in a lease region, or the status:
- * CORRUPT for a log the scan cannot trust (store-format.md, "Recovery"),
- * FAILED for an I/O error. The recovery wants the anchor's clients file
- * through base_wanted (a FULL replica with an anchor) before it completes;
- * `read` carries nothing recovery needs and is ignored.
+ * CORRUPT for a log the scan cannot trust (store-format.md, "Recovery") or a
+ * range that four reads could not bring, FAILED for an I/O error, CANCELLED
+ * when the replica stops while the open waits. A shortage is waited out
+ * (store-open.md, "Shortages and errors"). The recovery wants the anchor's
+ * clients file through base_wanted (a FULL replica with an anchor) before it
+ * completes; `read` carries nothing recovery needs and is ignored.
  */
 void vsr_io_store_open(struct vsr_io_store *store, uint32_t start_mode,
                        uint64_t load_op, const struct vsr_store_read *read);
+
+/* The wait of an open after an operation that failed with the negative
+ * errno `result` and is to be made again: `waiting` says so until `resumed`
+ * reports a success past it, and `waiting()` is true while the delay runs,
+ * 10 ms and then twice the one before up to 1 s. The store waits for its
+ * own records; the snapshot module uses these for a range of the anchor's
+ * clients file, whose read it makes again itself. */
+void vsr_io_store_wait(struct vsr_io_store *store, int32_t result);
+bool vsr_io_store_waiting(const struct vsr_io_store *store);
+void vsr_io_store_resumed(struct vsr_io_store *store);
 
 /* Core ops. Within one core update the engine calls load for every LOAD
  * first, then store for every STORE, then sync and reclaim
@@ -579,7 +619,9 @@ void vsr_io_store_base_end(struct vsr_io_store *store, struct vsr_id id,
  * transaction's sequence. base_resume(OK) packs it, which merges the file
  * into the table; a RESTORE also drops the entries the file lacks, but for
  * those in flight, and rebuilds the retained index. Any other status fails
- * it with that status and fences the store. */
+ * it with that status and fences the store. For a recovery's load RETRY
+ * says that a shortage ended it: base_wanted asks for the file again after
+ * the open's delay. */
 bool vsr_io_store_base_wanted(const struct vsr_io_store *store,
                               struct vsr_id *id, uint64_t *sequence);
 void vsr_io_store_base_resume(struct vsr_io_store *store, int32_t status);
@@ -602,7 +644,8 @@ bool vsr_io_store_hot(const struct vsr_io_store *store, uint64_t offset,
 uint64_t vsr_io_store_free_floor(const struct vsr_io_store *store);
 void vsr_io_store_free_segments(struct vsr_io_store *store);
 
-/* Poll: due flush interval or sync delay (deadline kinds FLUSH, SYNC), the
+/* Poll: the wait of an open (deadline kind FLUSH), which a stopping replica
+ * ends; due flush interval or sync delay (deadline kinds FLUSH, SYNC), the
  * idle superblock write, held STOREs and SYNCs that can now proceed, queued
  * loads a lease can now answer. Prepare: file setup, header writes, record
  * writes, superblock writes, flushes, cold reads, recovery reads. Complete:
