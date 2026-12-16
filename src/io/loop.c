@@ -450,7 +450,7 @@ static uint32_t copy_ring(struct vsr_event *out,
     return count;
 }
 
-/* ROOM and CLIENT_ROOM, each when its number isn't the one the core has
+/* ROOM and CLIENT_ROOM, each when the core may have another number
  * (decisions/host-reports-room). The numbers count every STORE that was routed,
  * so not while the core holds ops back that may be STOREs. */
 static uint32_t room_events(const struct vsr_io_replica *replica,

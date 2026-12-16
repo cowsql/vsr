@@ -395,7 +395,8 @@ struct vsr_io_store {
     struct vsr_io_store_costs costs;
     uint64_t room;        /* The entries last reported to the core... */
     uint64_t client_room; /* ...and the new clients. */
-    uint8_t room_given;   /* 1 once the core was given the first... */
+    uint8_t room_given;   /* 1: the core has the first, and no STORE came since
+                             (it takes each one off)... */
     uint8_t client_room_given; /* ...and the second. */
     uint8_t reserved_room[6];
     /* Logical state, as the segment header records it. */

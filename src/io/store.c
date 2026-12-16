@@ -2833,6 +2833,9 @@ int vsr_io_store_store(struct vsr_io_store *store, uint64_t op,
         store_fail(store, VSR_IO_FAILED);
         return VSR_OK;
     }
+    /* The core took it off both numbers when it emitted it. */
+    store->room_given = 0;
+    store->client_room_given = 0;
     pending = stores_at(store, store->stores_count);
     store->stores_count++;
     pending->op = op;
