@@ -2,7 +2,7 @@
 
 Covers: nothing; [replication.md](replication.md) covers the module's files and links this doc.
 Contract: `include/vsr.h`; docs/design/model.md "Client and read semantics"; docs/vsr-api.md "Requests, replies, and reads"
-Tests: `tests/integration/clients.c`, `tests/integration/replication.c`, `tests/regression/reply_restore.c`, `tests/regression/view_change_minimum.c`
+Tests: `tests/integration/clients.c`, `tests/integration/replication.c`, `tests/regression/reply_restore.c`, `tests/regression/restore_client_load.c`, `tests/regression/view_change_minimum.c`
 
 ## Purpose
 
@@ -54,7 +54,7 @@ pending (on a route not yet replying) gets BUSY if newer, STALE_REQUEST if
 older. A witness answers NOT_PRIMARY to everything, a backup to requests,
 and a replica not in NORMAL answers BUSY. With no free route the event is
 `VSR_AGAIN`. A route keeps loading and deciding after the replica leaves
-NORMAL.
+NORMAL, except that it issues no load during a restoration (below).
 
 A route then moves through these states:
 
@@ -70,6 +70,14 @@ A CLIENT load keeps the record's result (its lease) only for a query or for
 the route's own request. A RETRY sends the route back to the state that
 issued the load. A REQUEST load returning the route's own request with
 different contents replies INVALID while the route holds its request.
+
+While a RESTORE is emitted but not yet safe (`restore_pending`), no route
+issues a CLIENT or REQUEST load, and a route in REPLY holds an executed
+reply. The restored client base is readable once the RESTORE is stored, but
+its records may lie above the commitment until the RESTORE is safe. Its
+publication then starts every loading or deciding route and every held
+executed reply again from CLIENT
+([decisions/executed-reply-redecided-after-restore](../decisions/executed-reply-redecided-after-restore.md)).
 
 `decide_route` merges the loaded records with the log cache, other waiting
 routes and the client cache into the client's latest known request. A
@@ -117,6 +125,3 @@ request payload once the append carrying it is stored, cached or not
 - **A retry can be answered INVALID.** A decision may compare a request
   with an older entry of the same client
   ([open/decide-route-compares-older-entry](../open/decide-route-compares-older-entry.md)).
-- **A restored client record can fence a route load** between the RESTORE's
-  STORE and its SYNC
-  ([open/client-load-checked-against-safe-commit](../open/client-load-checked-against-safe-commit.md)).

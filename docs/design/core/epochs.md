@@ -2,7 +2,7 @@
 
 Covers: `src/epochs.c`, `src/epochs.h`
 Contract: `include/vsr.h`; docs/design/model.md "Membership and state availability"; docs/protocol.md "Authority and quorums", "Epoch handoff and witnesses"; docs/vsr-api.md "Initialization", "Requests, replies, and reads", "Log and checkpoint transfer"
-Tests: `tests/unit/inline_members.c`, `tests/integration/epochs.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/next_epoch_before_steady.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/fuzzy/cluster.c`
+Tests: `tests/unit/inline_members.c`, `tests/integration/epochs.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/next_epoch_before_steady.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/dead_backup_apply.c`, `tests/fuzzy/cluster.c`
 
 ## Purpose
 
@@ -372,9 +372,12 @@ boot it calls `vsr_epochs_recovered` right after
 **Replication** ([replication.md](replication.md)). `src/protocol.c`:
 
 - calls `vsr_epochs_committed`, through `vsr_extension_committed`, as
-  commit notification advances. A `NORMAL` primary first sends commits to
-  every peer, so the final old-group COMMIT leaves before the boundary
-  changes the membership.
+  commit notification advances. Before the current epoch's boundary, and
+  only then, a `NORMAL` primary first sends its commitment to every peer, so
+  the final old-group COMMIT leaves before the boundary changes the
+  membership. A peer whose SEND stays outstanding for `retry_ns` is left out
+  and learns the epoch from START_EPOCH or NEW_EPOCH
+  ([decisions/boundary-final-commit](../decisions/boundary-final-commit.md)).
 - calls `vsr_epochs_apply_allowed`, through `vsr_extension_apply_allowed`,
   for each entry it batches for application.
 - calls `vsr_epochs_normal`, through `vsr_extension_normal`, from
@@ -466,6 +469,9 @@ these.
 - `tests/regression/learner_follows.c` and `learner_restart.c`: learners
   follow later epochs, collect promises, return to `WARMING` and survive
   restarts (invariant 10).
+- `tests/regression/dead_backup_apply.c`: a RECONFIGURE replaces a dead
+  member, whether the SENDs to it end RETRY or never complete, and the new
+  group reaches `STEADY` without it.
 - `tests/fuzzy/cluster.c`: the seeded scheduler proposes RECONFIGURE and
   CHECK_EPOCH requests (`tests/fuzzy/scenario.c`) under faults, and checks
   convergence to `STEADY`.

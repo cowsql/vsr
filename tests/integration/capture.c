@@ -16,6 +16,7 @@ struct trace {
     size_t syncs;
     size_t installs;
     size_t drops;
+    size_t advertisements; /* CHECKPOINT messages delivered to the node. */
 };
 
 struct schedule {
@@ -109,7 +110,13 @@ static void drive(struct mem_cluster *cluster, struct mem_node **nodes,
             }
         }
         for (size_t i = 0; i < mem_cluster_messages(cluster); i++) {
+            uint64_t to;
+            const bool advertisement =
+                mem_cluster_message(cluster, i, &to)->type ==
+                VSR_MSG_CHECKPOINT;
             if (mem_cluster_deliver(cluster, i)) {
+                if (advertisement && to <= count)
+                    traces[to - 1].advertisements++;
                 progress = true;
                 break;
             }
@@ -195,8 +202,9 @@ static struct mem_node *single(struct mem_cluster *cluster,
     return node;
 }
 
+/* A payload budget of zero keeps the default. */
 static void triple(struct mem_cluster *cluster, struct mem_node **nodes,
-                   bool witness)
+                   bool witness, uint64_t payload_bytes)
 {
     const struct vsr_member members[] = {
         {1, VSR_MEMBER_FULL, 0},
@@ -204,8 +212,9 @@ static void triple(struct mem_cluster *cluster, struct mem_node **nodes,
         {3, witness ? VSR_MEMBER_WITNESS : VSR_MEMBER_FULL, 0}};
     const struct vsr_membership membership = {0, members, 3, 1};
     for (uint32_t i = 0; i < 3; i++) {
-        const struct vsr_options options =
-            mem_options((uint64_t)i + 1, &membership);
+        struct vsr_options options = mem_options((uint64_t)i + 1, &membership);
+        if (payload_bytes != 0)
+            options.limits.pinned_payload_bytes = payload_bytes;
         nodes[i] = mem_cluster_add(cluster, &options);
         CHECK(mem_node_time(nodes[i], 0).consumed == 1);
     }
@@ -338,7 +347,7 @@ static void witness_ignores_hints(void)
     struct mem_cluster *cluster = mem_cluster_create();
     struct mem_node *nodes[3];
     struct trace traces[3] = {{0}};
-    triple(cluster, nodes, true);
+    triple(cluster, nodes, true, 0);
     run(cluster, nodes, 3, traces);
     for (uint64_t i = 1; i <= 4; i++) {
         submit(nodes[0], i);
@@ -471,7 +480,7 @@ static void inconsistent_capture(enum variant variant)
     size_t count = 1;
     uint64_t expected = 1;
     if (cluster3) {
-        triple(cluster, nodes, false);
+        triple(cluster, nodes, false, 0);
         count = 3;
     } else {
         nodes[0] = single(cluster, 0, false);
@@ -783,6 +792,71 @@ static void deferral_keeps_advertising(void)
     mem_cluster_destroy(cluster);
 }
 
+/* Capture "may be deferred ... while retained inputs leave less than the
+ * capture baseline"; "Recovered witnesses reacquire advertisements before
+ * extending trim coverage" (docs/protocol.md), so a deferral must hold back
+ * only the capture. The primary has published op 1 and has op 2 left to
+ * capture, and entries that cannot commit hold its payload budget: no CAPTURE
+ * starts and no eviction can help, yet every scheduled round still reaches the
+ * witness. Once the entries commit, the hint that stayed set yields its
+ * checkpoint. */
+static void deferral_still_advertises(void)
+{
+    struct mem_cluster *cluster = mem_cluster_create();
+    struct mem_node *nodes[3];
+    struct trace traces[3] = {{0}};
+    const struct schedule held = {UINT64_C(1) << VSR_OP_STORE};
+    static const char bytes[1024];
+    const struct vsr_span span = {bytes, sizeof(bytes)};
+    const struct vsr_blob command = {&span, sizeof(bytes), 1, 0};
+    /* A little more than the capture baseline of these limits. */
+    triple(cluster, nodes, true, 16384);
+    run(cluster, nodes, 3, traces);
+    submit(nodes[0], 1);
+    run(cluster, nodes, 3, traces);
+    hint(nodes[0]);
+    run(cluster, nodes, 3, traces);
+    assert_checkpoint(nodes[0], 1);
+    CHECK(traces[0].captures == 1);
+    CHECK(traces[2].advertisements == 1);
+    submit(nodes[0], 2);
+    run(cluster, nodes, 3, traces);
+    CHECK(healthy(nodes[0]).applied == 2);
+
+    /* No member stores the entries, so none commits or leaves the cache. */
+    uint64_t accepted = 2;
+    for (uint64_t number = 3; number <= 100; number++) {
+        const struct vsr_request request = {
+            {{300, number}, 1}, 0, VSR_REQUEST_COMMAND, 0, &command};
+        const struct vsr_event event = {VSR_EVENT_REQUEST, 0, number, &request,
+                                        1};
+        const struct mem_step step = mem_node_event(nodes[0], &event);
+        if (step.consumed == 0) {
+            CHECK(step.result == VSR_AGAIN);
+            break;
+        }
+        accepted = number;
+        drive(cluster, nodes, 3, &held, traces);
+    }
+    CHECK(accepted > 2 && accepted < 100);
+    hint(nodes[0]);
+    drive(cluster, nodes, 3, &held, traces);
+    for (uint64_t round = 1; round <= 3; round++) {
+        time_all(nodes, 3, round * 10);
+        drive(cluster, nodes, 3, &held, traces);
+        CHECK(find(nodes[0], VSR_OP_SNAPSHOT_CAPTURE) == SIZE_MAX);
+        CHECK(traces[0].captures == 1);
+        CHECK(healthy(nodes[0]).applied == 2);
+        CHECK(traces[2].advertisements == 1 + round);
+    }
+
+    run(cluster, nodes, 3, traces);
+    CHECK(healthy(nodes[0]).applied == accepted);
+    CHECK(traces[0].captures >= 2);
+    CHECK(healthy(nodes[0]).checkpoint_op >= 2);
+    mem_cluster_destroy(cluster);
+}
+
 int main(void)
 {
     hint_deferred_by_fence(FENCE_APPLY);
@@ -802,5 +876,6 @@ int main(void)
     capture_across_boundary();
     capacity_deferral();
     deferral_keeps_advertising();
+    deferral_still_advertises();
     return 0;
 }

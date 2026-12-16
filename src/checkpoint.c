@@ -757,6 +757,11 @@ static bool publication_poll(struct vsr *v)
         return false;
     checkpoint->published = checkpoint->candidate;
     v->status.checkpoint_op = slot->checkpoint.op;
+    /* An anchor this one reached can no longer be published, and would keep
+     * every newer advertisement from replacing it. */
+    if (checkpoint->remote_present &&
+        checkpoint->remote.op <= v->status.checkpoint_op)
+        release_remote(v);
     checkpoint->advertise = slot->local;
     checkpoint->advertise_cursor = 0;
     checkpoint->advertise_at = VSR_NO_DEADLINE;
@@ -995,7 +1000,11 @@ bool vsr_checkpoint_poll(struct vsr *v)
             v->status.applied <= v->status.checkpoint_op) {
             protocol->checkpoint_requested = false;
         } else {
+            /* A deferred capture holds nothing else back: advertising reserves
+             * no payload, and witnesses need it to trim. */
             const bool capacity = maintenance_capacity(v, true, 0, 0);
+            if (!capacity && maintenance_evict(v))
+                return true;
             const uint32_t index =
                 capacity ? free_slot(checkpoint) : VSR_INDEX_NONE;
             if (index != VSR_INDEX_NONE) {
@@ -1006,12 +1015,8 @@ bool vsr_checkpoint_poll(struct vsr *v)
                 checkpoint->stage = CHECKPOINT_CAPTURE_PENDING;
                 return true;
             }
-            if (!capacity && maintenance_evict(v))
-                return true;
         }
     }
-    /* Reached with a capture still due: an advertisement needs none of the
-     * capacity it waits for. */
     return advertisement_poll(v);
 }
 
