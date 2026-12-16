@@ -2,7 +2,7 @@
 
 Covers: `src/protocol.c`, `src/protocol.h`
 Contract: `include/vsr.h`; docs/design/model.md "Replication and recovery", "Storage and application state", "Client and read semantics", "Memory, scheduling, and failure"; docs/protocol.md "Authority and quorums", "Preparation and view change", "Restart and persistence"; docs/vsr-api.md "Driving the core", "Requests, replies, and reads", "Indexed storage"
-Tests: `tests/unit/inline_members.c`, `tests/integration/replication.c`, `tests/integration/normal_contract.c`, `tests/integration/clients.c`, `tests/integration/failures.c`, `tests/integration/lifecycle.c`, `tests/regression/lagging_reload.c`, `tests/regression/pressure_reload.c`, `tests/regression/trim_resend.c`, `tests/regression/reply_restore.c`, `tests/regression/view_change_minimum.c`, `tests/fuzzy/cluster.c`
+Tests: `tests/unit/inline_members.c`, `tests/integration/replication.c`, `tests/integration/normal_contract.c`, `tests/integration/clients.c`, `tests/integration/failures.c`, `tests/integration/lifecycle.c`, `tests/regression/lagging_reload.c`, `tests/regression/pressure_reload.c`, `tests/regression/trim_resend.c`, `tests/regression/reply_restore.c`, `tests/regression/view_change_minimum.c`, `tests/regression/dead_backup_apply.c`, `tests/fuzzy/cluster.c`
 
 ## Purpose
 
@@ -186,6 +186,9 @@ whose next entry is `max(sent, prepared) + 1`:
   `readable_begin` thus receives a COMMIT beyond its history and catches up
   through state transfer.
 
+While a boundary waits to be announced, the choice is narrower ("Commit
+notification").
+
 Only entries below `stable_end`, that is safely stored on the primary, are
 sent. `sent` records the last entry sent, and `commit_sent` the commitment
 the PREPARE or COMMIT carried. Each PREPARE sets the peer's `retry_at`
@@ -235,11 +238,32 @@ COMMIT does not mark a PREPARE_OK due.
 While `notified_commit < stable_commit`, the poll announces each next
 committed entry, in order, to the extension modules
 (`vsr_extension_committed`), loading it if it is not cached. Entries below
-`readable_begin` are skipped: a published checkpoint already covers them. A
-NORMAL primary first runs the network until every other member has been sent
-`stable_commit` in a PREPARE or COMMIT (`commit_sent`), so that a boundary
-announcement, which changes the membership at once, comes after the final
-commit of the old group has been issued.
+`readable_begin` are skipped: a published checkpoint already covers them. No
+entry but a boundary waits for a peer, so a dead member never holds back
+application or replies.
+
+Announcing the current epoch's RECONFIGURE (`proposed_boundary`) changes the
+membership at once, and no COMMIT of the old epoch can follow it. A NORMAL
+primary therefore first runs the network until each other member either
+
+- has been sent `stable_commit` in a PREPARE or COMMIT (`commit_sent`), or
+- still has a SEND outstanding (`sending`) once `boundary_at` has passed. The
+  poll that first finds the boundary waiting sets `boundary_at` `retry_ns`
+  ahead.
+
+Issuing the message is enough: a SEND that ends RETRY rewinds `sent`, not
+`commit_sent`. While the boundary waits, a peer gets a PREPARE only if that
+PREPARE carries `stable_commit`, and nothing is loaded for it; any other peer
+gets a plain COMMIT, since a lagging or dead one would otherwise be sent batch
+after batch that ends below the commitment. A member left out learns the
+epoch from START_EPOCH or NEW_EPOCH
+([decisions/boundary-final-commit](../decisions/boundary-final-commit.md)).
+
+These are the primary's own rules for ending the wait. It often ends sooner: a
+live backup that receives the final commitment enters the new epoch and
+announces it, and its START_EPOCH takes the waiting primary in at once
+([epochs.md](epochs.md) "From a message"), even with a SEND to a dead member
+outstanding.
 
 ### Timers
 
@@ -250,7 +274,10 @@ all of them. `vsr_protocol_deadline` reports the earliest of `heartbeat_at`,
 `append_at`, the peers' `retry_at` and the extension modules' deadline. The
 backup's `election_at` is not reported: the transition module checks it in
 its poll, and the heartbeat deadline, always shorter than `view_timeout_ns`,
-brings the TIME after which that poll observes it.
+brings the TIME after which that poll observes it. `boundary_at` is not
+reported either: the peers' `retry_at` brings a TIME within `retry_ns` of it,
+so a boundary waits for outstanding SENDs at most twice `retry_ns`.
+`vsr_protocol_normal` and `vsr_protocol_configuration` clear it.
 
 ### Emission and sends
 
@@ -416,20 +443,16 @@ stored but not yet safe can fence the replica
 - `tests/regression/reply_restore.c`: invariant 12.
 - `tests/regression/view_change_minimum.c`: a waiting route releases its
   payload once stored.
+- `tests/regression/dead_backup_apply.c`: a group with a dead member keeps
+  replying far past `batch_entries` requests, and a boundary waits for a
+  dead member's SEND no longer than "Commit notification" allows. Over real
+  engines, `test_backup_down` in `tests/integration/engine.c` proves the
+  first with a crashed backup, which then recovers and catches up.
 - `tests/fuzzy/cluster.c`: seeded and fuzzed clusters under faults, with the
   memory host's convergence and storage oracles.
 
 ## Known limits
 
-- **A dead backup stops the primary applying.** The primary announces a
-  committed entry, and so applies it, only after sending its whole
-  `stable_commit` to every other member. A backup more than one batch behind
-  only ever receives
-  PREPAREs of its next batch, whose `committed` is capped at the batch's
-  end, and each failed SEND or `retry_ns` rewinds it to the same batch, so
-  its `commit_sent` never reaches the commitment. With one backup unreachable
-  and its SENDs completing RETRY, the primary stops applying and replying
-  ([open/dead-backup-stops-apply](../open/dead-backup-stops-apply.md)).
 - **Each change of commitment pauses the pipeline.** Readiness requires a
   clean, safe hard state, so after every commit advance the primary neither
   proposes nor sends until the HARD_STATE carrying it is safe, which under
@@ -441,3 +464,6 @@ stored but not yet safe can fence the replica
 - **Some branches and fields are dead**: an own-install boot branch, a
   CHECKPOINT event case and fields that are never read
   ([open/protocol-unreachable-state](../open/protocol-unreachable-state.md)).
+- **One rule of the boundary's wait is untested**: that a member with no SEND
+  outstanding is waited for after `boundary_at` too
+  ([open/test-boundary-wait-no-slot](../open/test-boundary-wait-no-slot.md)).
