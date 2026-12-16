@@ -4082,8 +4082,7 @@ static void store_break(struct engine *e, uint64_t sequence)
     sync_op = submit_sync(e, sequence);
     settle();
     expect_store(e, sync_op, VSR_IO_FAILED);
-    CHECK(e->store->error == -EBADF &&
-          e->store->state == VSR_IO_STORE_FAILED);
+    CHECK(e->store->error == -EBADF && e->store->state == VSR_IO_STORE_FAILED);
 }
 
 /* A clients file is there and nothing has it open. */
@@ -4196,8 +4195,7 @@ static void test_drop_given_up(void)
     settle();
     s = store_unflushed(a, s);
     CHECK(entry_of(a, ids[0])->file_slot < 0 &&
-          entry_of(a, ids[1])->file_slot >= 0 &&
-          entry_of(a, ids[2]) == NULL);
+          entry_of(a, ids[1])->file_slot >= 0 && entry_of(a, ids[2]) == NULL);
     for (uint32_t i = 0; i < 3; ++i) {
         ops[i] = drop_start(a, &h[i], ids[i], s);
     }

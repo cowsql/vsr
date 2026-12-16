@@ -2441,8 +2441,8 @@ static bool store_pack(struct vsr_io_store *store,
         }
         store->growth_wanted = slot == NONE ? 1 : 0;
         if (slot == NONE) {
-            bool growing = store->growth != GROWTH_NONE &&
-                           store->growth_failed == TRY_OK;
+            bool growing =
+                store->growth != GROWTH_NONE && store->growth_failed == TRY_OK;
 
             if (store->growth == GROWTH_NONE &&
                 store->slots < store->options.max_segments) {
@@ -2639,8 +2639,9 @@ static void syncs_settle(struct vsr_io_store *store)
         complete(store, sync->op, VSR_IO_OK, NONE, NULL);
         syncs_pop(store);
     }
-    if (flushes(store) && store->syncs_count > 0 && store->flush_pending == FLUSH_NONE &&
-        store->flush_slot == NONE && store->flush_deadline == VSR_NO_DEADLINE) {
+    if (flushes(store) && store->syncs_count > 0 &&
+        store->flush_pending == FLUSH_NONE && store->flush_slot == NONE &&
+        store->flush_deadline == VSR_NO_DEADLINE) {
         /* A batch that waited through a flush needs the next one. */
         store->flush_pending = FLUSH_DUE;
     }
@@ -2671,8 +2672,9 @@ int vsr_io_store_sync(struct vsr_io_store *store, uint64_t op,
     if (sequence > store->flush_target) {
         store->flush_target = sequence;
     }
-    if (flushes(store) && sequence > store->flushed && store->flush_pending == FLUSH_NONE &&
-        store->flush_slot == NONE && store->flush_deadline == VSR_NO_DEADLINE) {
+    if (flushes(store) && sequence > store->flushed &&
+        store->flush_pending == FLUSH_NONE && store->flush_slot == NONE &&
+        store->flush_deadline == VSR_NO_DEADLINE) {
         store->flush_pending = FLUSH_WANTED; /* Else the flush out decides. */
     }
     syncs_settle(store);
@@ -2843,8 +2845,7 @@ static void write_path_worked(struct vsr_io_store *store)
 static void rewind_try(struct vsr_io_store *store)
 {
     if (store->rewinding == 0 || store->state != VSR_IO_STORE_READY ||
-        writes_inflight(store) > 0 ||
-        store->superblock_pending != 0) {
+        writes_inflight(store) > 0 || store->superblock_pending != 0) {
         return;
     }
     for (uint32_t i = 0; i < store->options.inflight_writes; ++i) {

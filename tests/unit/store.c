@@ -152,7 +152,7 @@ struct disk {
     uint32_t stats;     /* STATX calls. */
     uint64_t base_size; /* The base file image (base_image). */
     int32_t base_slot;
-    uint8_t once[DISK_BLOCKS];  /* A segment block written already. */
+    uint8_t once[DISK_BLOCKS];    /* A segment block written already. */
     uint8_t dirty[DISK_BLOCKS];   /* Written since the last flush. */
     uint8_t covered[DISK_BLOCKS]; /* Of them, before the one out was issued:
                                      the only ones it is sure to cover. */
@@ -1348,8 +1348,7 @@ static void harness_complete_with(uint32_t at, int32_t result)
     cqe.result = result;
     slot = vsr_io_slots_resolve(&h.io->slots, cqe.user_data, &index);
     CHECK(slot != NULL && slot->owner == REPLICA);
-    if (p->sqe.opcode == VSR_IO_SQE_WRITE &&
-        result != (int32_t)p->sqe.length &&
+    if (p->sqe.opcode == VSR_IO_SQE_WRITE && result != (int32_t)p->sqe.length &&
         h.store->state == VSR_IO_STORE_READY) {
         disk_fail_write(&p->sqe);
     }
@@ -1417,11 +1416,10 @@ static void harness_complete(uint32_t at)
         }
     }
     disk_track_freeing();
-    if (disk.fail_times > 0 &&
-        h.pending[at].sqe.opcode == disk.fail_opcode && disk.tear_armed == 0) {
-        result = disk.fail_result != 0
-                     ? disk.fail_result
-                     : (int32_t)h.pending[at].sqe.length - 8;
+    if (disk.fail_times > 0 && h.pending[at].sqe.opcode == disk.fail_opcode &&
+        disk.tear_armed == 0) {
+        result = disk.fail_result != 0 ? disk.fail_result
+                                       : (int32_t)h.pending[at].sqe.length - 8;
         if (disk.fail_opcode == VSR_IO_SQE_WRITE) {
             disk.tear_armed = 1;
             disk.tear_blocks = disk_fail_bits() % 4;
@@ -8929,8 +8927,7 @@ static void walk_crash(uint8_t arg)
 static void walk_fault(uint8_t arg)
 {
     static const uint8_t opcodes[4] = {VSR_IO_SQE_WRITE, VSR_IO_SQE_WRITE,
-                                       VSR_IO_SQE_FSYNC,
-                                       VSR_IO_SQE_FALLOCATE};
+                                       VSR_IO_SQE_FSYNC, VSR_IO_SQE_FALLOCATE};
     static const int32_t errors[4] = {-EIO, -ENOSPC, -ENOMEM, 0};
     uint8_t opcode = opcodes[arg & 3];
     int32_t error = errors[(arg >> 5) & 3];
@@ -9102,13 +9099,13 @@ static void walk_seeded(uint64_t seed, size_t size, uint32_t durability)
             " not found, %" PRIu64 " set aside\n",
             seed, s->steps, s->stores, s->held, s->syncs, s->reclaims, s->loads,
             s->cold, s->captures, s->crashes, s->torn, s->lost, s->flips,
-            disk.failed_writes, disk.failed_flushes, s->recovered, s->not_found, s->aside);
+            disk.failed_writes, disk.failed_flushes, s->recovered, s->not_found,
+            s->aside);
 }
 
 static void walk_all(uint32_t durability)
 {
-    static const uint64_t seeds[] = {1,  3,  5,  7,  8,  12,
-                                     23, 25, 31, 51, 53, 76};
+    static const uint64_t seeds[] = {1, 3, 5, 7, 8, 12, 23, 25, 31, 51, 53, 76};
     struct walk_stats total;
     uint64_t failed_writes = 0;
     uint64_t failed_flushes = 0;
@@ -10331,8 +10328,8 @@ static void write_fails(uint32_t at, int32_t result, uint32_t times)
         h.now += 1000; /* However long the try takes. */
         harness_poll();
         CHECK(harness_prepare() == 0);
-        harness_complete_with(
-            at, result < 0 ? result : (int32_t)first.length - result);
+        harness_complete_with(at, result < 0 ? result
+                                             : (int32_t)first.length - result);
         CHECK(status_waiting() == (result < 0 ? -result : EIO));
         CHECK(h.store->state == VSR_IO_STORE_READY && h.store->error == 0);
         harness_poll();
@@ -10710,8 +10707,8 @@ static void test_flush_ring(void)
         harness_open(&c);
         harness_start(VSR_START_NEW);
         store = h.store;
-        while (store->head < (early ? h.header_bytes + 2 * BLOCK
-                                    : 2 * store->ring_size)) {
+        while (store->head <
+               (early ? h.header_bytes + 2 * BLOCK : 2 * store->ring_size)) {
             expect_completion(submit(txn_append(sequence++, 1, 50)), VSR_IO_OK);
             harness_run(); /* The store flushes by itself... */
         }
@@ -10760,8 +10757,8 @@ static void test_flush_ring(void)
              * before the read is served. */
             const struct vsr_loaded *loaded;
             uint32_t lease = NONE;
-            uint64_t op = load_log(store->readable, 1, 5, 4,
-                                   limits.message_bytes);
+            uint64_t op =
+                load_log(store->readable, 1, 5, 4, limits.message_bytes);
 
             CHECK(store->written == store->readable && flushed == 2);
             CHECK(harness_prepare() == 1);
@@ -11085,7 +11082,8 @@ static void test_waiting_order(void)
 static void fail_all(uint8_t opcode, int32_t result)
 {
     CHECK(pending_of(opcode) != NONE);
-    for (uint32_t at = pending_of(opcode); at != NONE; at = pending_of(opcode)) {
+    for (uint32_t at = pending_of(opcode); at != NONE;
+         at = pending_of(opcode)) {
         harness_complete_with(at, result);
     }
 }
@@ -11096,8 +11094,8 @@ static void fail_all(uint8_t opcode, int32_t result)
 static void test_stop_last_try(void)
 {
     for (uint32_t variant = 0; variant < 6; ++variant) {
-        static const uint8_t opcodes[] = {
-            VSR_IO_SQE_WRITE, VSR_IO_SQE_FSYNC, VSR_IO_SQE_FALLOCATE};
+        static const uint8_t opcodes[] = {VSR_IO_SQE_WRITE, VSR_IO_SQE_FSYNC,
+                                          VSR_IO_SQE_FALLOCATE};
         uint8_t opcode = opcodes[variant / 2];
         bool works = variant % 2 != 0;
         struct config c = growth_config();
@@ -11121,9 +11119,10 @@ static void test_stop_last_try(void)
             fail_all(opcode, -ENOSPC);
             CHECK(h.store->state == VSR_IO_STORE_READY);
             harness_poll();
-            h.now = h.store->waits[opcode == VSR_IO_SQE_FALLOCATE
-                                       ? VSR_IO_STORE_WAIT_GROWTH
-                                       : VSR_IO_STORE_WAIT_WRITE]
+            h.now = h.store
+                        ->waits[opcode == VSR_IO_SQE_FALLOCATE
+                                    ? VSR_IO_STORE_WAIT_GROWTH
+                                    : VSR_IO_STORE_WAIT_WRITE]
                         .deadline;
             run_but(opcode);
         }
@@ -12518,7 +12517,8 @@ static void test_aside_errors(void)
             at = open_next();
             CHECK(record_equal(record, record_of(&h.pending[at].sqe)));
             harness_complete(at);
-            CHECK(h.store->waiting == 0 && h.store->waits[VSR_IO_STORE_WAIT_OPEN].delay_ns == 0);
+            CHECK(h.store->waiting == 0 &&
+                  h.store->waits[VSR_IO_STORE_WAIT_OPEN].delay_ns == 0);
             harness_run();
             expect_completion(op, VSR_IO_NOT_FOUND);
             CHECK(h.store->state == VSR_IO_STORE_READY);

@@ -497,8 +497,8 @@ struct vsr_io_store {
                                   (100 ms when zero); fires only if no
                                   record was packed meanwhile. */
     uint32_t packed_since_durable;
-    int32_t error;          /* Negative errno that failed the store, or 0. */
-    int32_t waiting;        /* Positive errno of the first of the waits, or
+    int32_t error;           /* Negative errno that failed the store, or 0. */
+    int32_t waiting;         /* Positive errno of the first of the waits, or
                                zero: what the status says. */
     uint32_t status_changed; /* 1 when what the status says of an open or of
                                 `waiting` changed; the replica's poll turns it
@@ -775,11 +775,11 @@ uint64_t vsr_io_store_free_floor(const struct vsr_io_store *store);
 void vsr_io_store_free_segments(struct vsr_io_store *store);
 
 /* Poll: the delays before failed operations are made again (deadline kind
- * FLUSH), which a stopping replica cuts short; due flush interval or sync delay (deadline kinds FLUSH, SYNC), the
- * idle superblock write, held STOREs and SYNCs that can now proceed, queued
- * loads a lease can now answer. Prepare: file setup, header writes, record
- * writes, superblock writes, flushes, cold reads, recovery reads. Complete:
- * dispatch by slot kind. */
+ * FLUSH), which a stopping replica cuts short; due flush interval or sync
+ * delay (deadline kinds FLUSH, SYNC), the idle superblock write, held STOREs
+ * and SYNCs that can now proceed, queued loads a lease can now answer.
+ * Prepare: file setup, header writes, record writes, superblock writes,
+ * flushes, cold reads, recovery reads. Complete: dispatch by slot kind. */
 void vsr_io_store_poll(struct vsr_io *io, uint32_t replica, uint64_t now);
 void vsr_io_store_prepare(struct vsr_io *io, uint32_t replica,
                           struct vsr_io_sqe *sqes, uint32_t capacity,

@@ -104,9 +104,9 @@ against a double: the core's runtime against a small protocol double
 (`tests/unit/runtime.c`), the read rounds without transport or storage, the
 link and stream planners in an in-memory world of modelled sockets that the
 test drives as engine and kernel (`tests/unit/link.c`, copied by
-`tests/unit/stream.c`), the store over a disk model that checks alignment,
-never rewrites a block and tears writes at block boundaries
-(`tests/unit/store.c`), and the snapshot module over a directory model whose
+`tests/unit/stream.c`), the store over a disk model that checks alignment and
+that no block gets other bytes, tears writes at block boundaries, and drops
+what a failed flush was to cover (`tests/unit/store.c`), and the snapshot module over a directory model whose
 crash keeps only what was synced (`tests/unit/snapshot.c`).
 `tests/unit/store` also runs twelve seeded walks of the store
 (`tests/README.md`), the walk `tests/fuzzy/recovery` drives from fuzz
