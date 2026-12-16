@@ -341,7 +341,9 @@ starts over, so the status follows an operator who makes room.
 ## Known limits
 
 - The residual of decisions/durable-floor: damage of the last flushed records
-  before their floor is on media reads as a torn tail.
+  before their floor is on media reads as a torn tail. The log is then kept
+  in use without them, not set aside, and a clients file that only they
+  named is unlinked as a stray.
 - With `direct_io` 0, a recovery can take for durable what only the page
   cache holds, after a writeback that failed
   (open/store-buffered-recovery-trusts-page-cache).
