@@ -2,7 +2,7 @@
 
 Covers: `src/transition.c`, `src/transition.h`
 Contract: `include/vsr.h`; docs/protocol.md "Authority and quorums", "Preparation and view change", "Restart and persistence", "Epoch handoff and witnesses", "Checkpoints and immutable offers"; docs/vsr-api.md "Log and checkpoint transfer"
-Tests: `tests/unit/inline_members.c`, `tests/integration/view_change_edges.c`, `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/lifecycle.c`, `tests/integration/transfer_audit.c`, `tests/integration/epochs.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/view_change_minimum.c`, `tests/regression/late_vote.c`, `tests/fuzzy/cluster.c`
+Tests: `tests/unit/inline_members.c`, `tests/integration/view_change_edges.c`, `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/lifecycle.c`, `tests/integration/transfer_audit.c`, `tests/integration/epochs.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/view_change_minimum.c`, `tests/regression/late_vote.c`, `tests/regression/recovery_before_boundary.c`, `tests/fuzzy/cluster.c`
 
 ## Purpose
 
@@ -494,6 +494,10 @@ ID. Message bodies are those of docs/vsr-api.md.
   `witness_prefix`, `transfer_anchor` and `recovery_coverage` (witness
   anchors), `recovery_into_handoff`, `epoch_announcement_recovery` and
   `review_epoch_recovery_vote` (invariant 9 across epochs),
+  `recovery_before_boundary` (invariant 9: no recovery completes under an
+  undecided boundary, whether it then commits or is discarded, in a steady
+  epoch or inside a handoff, across a durable restart, and for a member that
+  the next group leaves out),
   `learner_follows` and `learner_restart` (warming),
   `boundary_from_view_change` (invariant 12), `late_vote` (invariant 14:
   votes of runs that lost their state, with three and five members, and

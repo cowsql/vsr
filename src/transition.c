@@ -1295,6 +1295,17 @@ static bool fetch_phase(struct vsr *v)
     return true;
 }
 
+/* Forget the history a recovery selected and ask for it again once the retry
+ * timer expires: every request counts as sent until then. */
+static void repeat_recovery(struct vsr *v)
+{
+    struct vsr_transition *t = transition(v);
+    begin_recovery(v);
+    for (uint32_t i = 0; i < vsr_protocol(v)->current.count; i++)
+        t->peers[i].recovery_sent = true;
+    t->retry_at = vsr_after(v, v->options.retry_ns);
+}
+
 static bool replay_phase(struct vsr *v)
 {
     struct vsr_protocol *p = vsr_protocol(v);
@@ -1308,6 +1319,17 @@ static bool replay_phase(struct vsr *v)
         (v->status.applied < applied_needed(v) ||
          p->clients_stored < applied_needed(v)))
         return false;
+    /* The recovered log ends in a boundary that isn't known to be committed.
+     * It may have been before the crash, and this replica may have voted in
+     * the epoch it starts: the members that could tell have left for that
+     * epoch. Completing here would let the replica enter it directly, without
+     * what it acknowledged there. The members that answered settle the
+     * boundary without this vote, and until then the recovery stays owed. */
+    if (target->goal == TARGET_RECOVERY &&
+        p->proposed_boundary > p->stable_commit) {
+        repeat_recovery(v);
+        return true;
+    }
     bool handoff = target->goal == TARGET_EPOCH ||
                    (target->goal == TARGET_RECOVERY &&
                     p->epoch.phase == VSR_EPOCH_TRANSFERRING);

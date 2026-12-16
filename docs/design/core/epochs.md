@@ -2,7 +2,7 @@
 
 Covers: `src/epochs.c`, `src/epochs.h`
 Contract: `include/vsr.h`; docs/design/model.md "Membership and state availability"; docs/protocol.md "Authority and quorums", "Epoch handoff and witnesses"; docs/vsr-api.md "Initialization", "Requests, replies, and reads", "Log and checkpoint transfer"
-Tests: `tests/unit/inline_members.c`, `tests/integration/epochs.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/next_epoch_before_steady.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/fuzzy/cluster.c`
+Tests: `tests/unit/inline_members.c`, `tests/integration/epochs.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/next_epoch_before_steady.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/fuzzy/cluster.c`
 
 ## Purpose
 
@@ -461,6 +461,10 @@ these.
   commits the next boundary finishes its handoff (invariant 7).
 - `tests/regression/recovery_into_handoff.c`: a lost-state member recovers
   into an `INSTALLED` group and lets it reach `STEADY`.
+- `tests/regression/recovery_before_boundary.c`: a lost-state member that
+  voted in the next epoch waits in the old one until its boundary is settled,
+  then recovers in the next from a quorum, or retires when it is left out
+  (invariants 10 and 11).
 - `tests/regression/learner_follows.c` and `learner_restart.c`: learners
   follow later epochs, collect promises, return to `WARMING` and survive
   restarts (invariant 10).
