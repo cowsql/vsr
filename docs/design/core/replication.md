@@ -446,8 +446,8 @@ stored but not yet safe can fence the replica
 - `tests/regression/dead_backup_apply.c`: a group with a dead member keeps
   replying far past `batch_entries` requests, and a boundary waits for a
   dead member's SEND no longer than "Commit notification" allows. Over real
-  engines, `test_backup_down` in `tests/integration/engine.c` does the same
-  with a crashed backup.
+  engines, `test_backup_down` in `tests/integration/engine.c` proves the
+  first with a crashed backup, which then recovers and catches up.
 - `tests/fuzzy/cluster.c`: seeded and fuzzed clusters under faults, with the
   memory host's convergence and storage oracles.
 
