@@ -27,7 +27,8 @@ callbacks.
 
 The world composes no cluster. The harness decides which nodes exist, what
 runs on each, when nodes crash and which invariants hold. The harnesses
-that this repository builds on the world are in [testing.md](testing.md).
+that this repository builds on the world are in
+[harnesses.md](harnesses.md).
 
 The public contract is the header. This doc does not repeat it; it says
 how the code meets it.
@@ -586,8 +587,9 @@ call back into the world.
   is no other thread to wake.
 - **Harnesses.** `tests/lib/io_world`, the fault-injecting wrapper
   executor, the seeded clusters of real engines and the conformance suite
-  are built on this world. [testing.md](testing.md) describes them and what
-  each test layer proves.
+  are built on this world. [harnesses.md](harnesses.md) describes the
+  harnesses and their oracles, and [testing.md](testing.md) the conformance
+  suite and what each test layer proves.
 - **Build.** The sources are part of `libvsr.a`
   ([decisions/one-library-archive](decisions/one-library-archive.md)). The
   world calls neither the core nor the I/O layer; of the library it uses
@@ -648,7 +650,7 @@ call back into the world.
   `src/sim/sim.h`, after the other public headers, under the strict
   compile flags; it checks no simulation layout.
 - The engine, stream, snapshot and seeded-cluster tests run on the world,
-  through the harnesses in [testing.md](testing.md).
+  through the harnesses in [harnesses.md](harnesses.md).
 
 ## Known limits
 
