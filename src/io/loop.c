@@ -535,11 +535,14 @@ static void drop_lease(struct vsr_io_replica *replica, uint32_t lease)
 /* The head event of `segment` was refused with an error: dropped. The
  * caller's lease goes back through a RELEASE op as one from the core
  * would; false (the event stays) when the forwarded ring has no room for
- * it. */
+ * it. A dropped REQUEST ends its client's admission, as a REPLY other than
+ * OK does (decisions/admission-in-flight-flag); one that stays keeps it. */
 static bool drop_invalid(struct vsr_io_replica *replica, enum segment segment)
 {
     struct vsr_io *io = replica->io;
     struct vsr_io_queued_event *queued;
+    struct vsr_id client = {0, 0};
+    bool request = false;
 
     switch (segment) {
     case SEG_INTERNAL:
@@ -563,6 +566,12 @@ static bool drop_invalid(struct vsr_io_replica *replica, enum segment segment)
         queued = segment == SEG_PRIORITY
                      ? &replica->priority[replica->priority_head]
                      : &replica->events[replica->events_head];
+        request = queued->event.type == VSR_EVENT_REQUEST;
+        if (request) {
+            /* Read while the engine still holds the caller's lease. */
+            client =
+                ((const struct vsr_request *)queued->event.data)->id.client;
+        }
         if (queued->event.lease != 0) {
             struct vsr_io_forwarded *entry =
                 vsr_io_forward(io, replica, VSR_IO_OP_CORE);
@@ -581,6 +590,9 @@ static bool drop_invalid(struct vsr_io_replica *replica, enum segment segment)
             replica->events_head =
                 (replica->events_head + 1) % io->options.limits.events;
             replica->events_count--;
+        }
+        if (request) {
+            vsr_io_store_replied(&replica->store, client);
         }
         break;
     case SEG_TIME:
