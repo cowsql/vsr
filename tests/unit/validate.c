@@ -567,6 +567,21 @@ static void test_log_and_message_bounds(void)
     v = context(&f);
     f.recovered.hard.state = VSR_HARD_VIEW_CHANGE;
     CHECK(vsr_validate_recovered(&v, &f.recovered) == VSR_OK);
+    /* A recovery can be owed in any state; nothing but 0 and 1 says so. */
+    for (uint32_t state = 0; state <= VSR_HARD_RETIRED; state++) {
+        v = context(&f);
+        f.recovered.hard.state = state;
+        f.recovered.hard.recovery_owed = 1;
+        f.recovered.hard.last_normal_view = f.recovered.hard.view;
+        CHECK(vsr_validate_recovered(&v, &f.recovered) == VSR_OK);
+        CHECK(v.failure_code == VSR_FAILURE_NONE);
+        f.recovered.hard.recovery_owed = 2;
+        CHECK(vsr_validate_recovered(&v, &f.recovered) == VSR_EINVAL);
+        f.recovered.hard.recovery_owed = 0;
+        f.recovered.hard.reserved = 1;
+        CHECK(vsr_validate_recovered(&v, &f.recovered) == VSR_EINVAL);
+        f.recovered.hard.reserved = 0;
+    }
     f.recovered.sequence = UINT64_MAX;
     CHECK(vsr_validate_recovered(&v, &f.recovered) == VSR_EINVAL);
 

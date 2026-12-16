@@ -2,7 +2,7 @@
 
 Covers: `src/transition.c`, `src/transition.h`
 Contract: `include/vsr.h`; docs/protocol.md "Authority and quorums", "Preparation and view change", "Restart and persistence", "Epoch handoff and witnesses", "Checkpoints and immutable offers"; docs/vsr-api.md "Log and checkpoint transfer"
-Tests: `tests/unit/inline_members.c`, `tests/integration/view_change_edges.c`, `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/lifecycle.c`, `tests/integration/transfer_audit.c`, `tests/integration/epochs.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/view_change_minimum.c`, `tests/regression/late_vote.c`, `tests/fuzzy/cluster.c`
+Tests: `tests/unit/inline_members.c`, `tests/integration/view_change_edges.c`, `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/lifecycle.c`, `tests/integration/transfer_audit.c`, `tests/integration/epochs.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/view_change_minimum.c`, `tests/regression/late_vote.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/admitted_recovery.c`, `tests/fuzzy/cluster.c`
 
 ## Purpose
 
@@ -75,7 +75,9 @@ transfer and the fetch server are in [transfer.md](transfer.md).
    have answered in one view, the primary of that view among them, and the
    best offer is that primary's. The replica stays owed a quorum recovery
    (`quorum_recovery`) until such a recovery completes. None completes in an
-   epoch whose recovered log ends in an uncommitted RECONFIGURE.
+   epoch whose recovered log ends in a RECONFIGURE of that epoch, committed
+   or not. Every hard state records the debt (`recovery_owed`), and a learner
+   can owe one too (decisions/lost-learner-recovers-by-quorum).
 10. A replica becomes NORMAL after a transfer only once the selected log is
     stable to its end, the committed floor is stable, a full member has
     applied and stored client results through `applied_needed`, and a
@@ -279,7 +281,8 @@ the highest seen, and marks the hard state dirty. It has no election timer.
   goal `TARGET_RECOVERY` and `rebuild` set. A replica that is itself the
   primary of that view waits until its peers move to another view.
 
-On completion the replica clears `quorum_recovery`. If the epoch is
+On completion the replica clears `quorum_recovery`, and the NORMAL record it
+stores for that already says that nothing is owed. If the epoch is
 TRANSFERRING it hands the installation to the epoch module, as an epoch
 transfer does; otherwise it becomes NORMAL and acknowledges.
 
@@ -292,6 +295,13 @@ next group. It leaves either through the epoch module, once it learns that the
 boundary committed, or by completing a round whose history no longer holds the
 entry.
 
+If the recovered history shows that boundary committed, the replay phase waits
+without starting another round: it stores no NORMAL record and keeps
+`quorum_recovery`. Commit notification reaches the entry, the epoch module enters
+the next epoch, and the recovery starts again there. A full member can't get past
+the phase anyway, because it must apply the entry first. A witness applies nothing,
+so the rule is what holds it.
+
 ### Boot restore
 
 `vsr_transition_boot_loaded` runs once a store is recovered:
@@ -299,15 +309,18 @@ entry.
 1. A recovered checkpoint is handed to `vsr_checkpoint_recover`, which
    starts its install on a full member; refusal fails the replica.
 2. RETIRED stays RETIRED, with replay off.
-3. A learner in a STEADY epoch starts a warm-up; a learner in an unfinished
-   installation restores toward TRANSITIONING. This comes before step 4
-   because a learner's WARMING state is recorded as a RECOVERING hard
-   state (`vsr_protocol_hard`).
-4. Replicated durability, or a RECOVERING record, starts quorum recovery.
-5. Otherwise boot restore runs toward the recorded state, with replay on.
+3. `quorum_recovery` is set under replicated durability, or when the record
+   says that a recovery is owed.
+4. A learner in a STEADY epoch starts a warm-up; a learner in an unfinished
+   installation restores toward TRANSITIONING. Either keeps what step 3 set.
+   This comes before step 5 because a learner's WARMING state is recorded as
+   a RECOVERING hard state (`vsr_protocol_hard`).
+5. Replicated durability, or a RECOVERING record, starts quorum recovery.
+6. Otherwise boot restore runs toward the recorded state, with replay on.
 
 `vsr_transition_boot_missing` runs when there is no store and marks the
-identity and hard state for writing: a seed epoch above zero instead
+identity and hard state for writing. A RECOVER start sets `quorum_recovery`,
+a JOIN start doesn't. A seed epoch above zero instead
 starts the hinted warm-up (see [transfer.md](transfer.md) "Discovery,
 catch-up and warming"), writing nothing yet; a JOIN start or a replica
 absent from its seed starts a warm-up; any other member starts quorum
@@ -343,8 +356,11 @@ The epoch module drives the handoff (see [epochs.md](epochs.md)). It calls:
   configuration.
 - `vsr_transition_epoch_recover`: a replica owing a quorum recovery that is
   a member of the learned epoch, with `f > 0` there, restarts recovery in
-  that epoch, with the boundary as committed floor and replay off. It
-  returns false otherwise, and the single-donor transfer applies.
+  that epoch, with the boundary as committed floor and replay off. It drops a
+  boot restore still under way: a durable restart can find the epoch recorded,
+  or its boundary in the log it replays, and the restore would then enter the
+  recorded state. It returns false otherwise, and the single-donor transfer
+  applies; that transfer doesn't clear the debt, which waits for a later epoch.
 - `vsr_transition_epoch(peer, boundary)`: start an epoch discovery at
   `peer`, state TRANSITIONING, floor at least the boundary, replay off, no
   election timer. It marks the hard state dirty and resets the fence.
@@ -357,6 +373,8 @@ The epoch module drives the handoff (see [epochs.md](epochs.md)). It calls:
   checkpoint module. A RECOVERING record stays RECOVERING while the replica
   recovers; otherwise a TRANSFERRING epoch whose boundary is past the
   record's commitment is recorded TRANSITIONING.
+- `vsr_transition_recovery_owed`: `quorum_recovery`, which
+  `vsr_protocol_hard` records in every hard state.
 
 A transfer for an epoch, or a recovery inside a TRANSFERRING epoch, ends at
 replay with the state TRANSITIONING and no round; the epoch module then
@@ -380,7 +398,7 @@ from `hard_dirty`.
 | --- | --- | --- |
 | `append_chunk` | TRUNCATE at the first differing op, when it replaces entries; APPEND | commitment held in `[stable_commit, last op]`, through `vsr_transition_hard` |
 | `fetch_phase`, at the selected end | TRUNCATE at the selected log end | the selected commitment raised to the floor, through `vsr_transition_hard` |
-| `replay_phase` | none | NORMAL, `last_normal_view = view`, commitment `stable_commit` |
+| `replay_phase` | none | NORMAL, `last_normal_view = view`, commitment `stable_commit`; `recovery_owed` 0 after a quorum recovery |
 | `vsr_transition_epoch_fence` | none | RECOVERING in the old epoch, commitment `stable_commit` |
 
 Each message's header carries the cluster, the replica's epoch, view and
@@ -494,6 +512,16 @@ ID. Message bodies are those of docs/vsr-api.md.
   `witness_prefix`, `transfer_anchor` and `recovery_coverage` (witness
   anchors), `recovery_into_handoff`, `epoch_announcement_recovery` and
   `review_epoch_recovery_vote` (invariant 9 across epochs),
+  `recovery_before_boundary` (invariant 9: no recovery completes under an
+  undecided boundary, whether it then commits or is discarded, in a steady
+  epoch or inside a handoff, across a durable restart, and for a member that
+  the next group leaves out; nor does a witness's under a committed one that it
+  hasn't been notified of; and a discarded boundary that the group has trimmed
+  holds nobody back),
+  `admitted_recovery` (invariant 9: a replica that a RECONFIGURE admitted and
+  that lost its state recovers from a quorum in the first group that names it
+  and has `f > 0`; the debt is stored, survives further restarts and epochs, and
+  is cleared once paid; learners that owe nothing need one donor),
   `learner_follows` and `learner_restart` (warming),
   `boundary_from_view_change` (invariant 12), `late_vote` (invariant 14:
   votes of runs that lost their state, with three and five members, and

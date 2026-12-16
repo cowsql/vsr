@@ -154,7 +154,7 @@ static void graph_init(struct graph *g)
         g->clients[i] = (struct vsr_client_record){
             {{9, i + 1}, i + 1}, 11 + i, {g->command, (int32_t)i, 0}};
     g->hard = (struct vsr_hard_state){
-        2, 2, 10, &g->epoch, VSR_HARD_NORMAL, VSR_MEMBER_FULL};
+        2, 2, 10, &g->epoch, VSR_HARD_NORMAL, VSR_MEMBER_FULL, 1, 0};
     g->identity = (struct vsr_store_identity){{1, 1}, 1, VSR_DURABLE, 0};
 }
 
@@ -486,7 +486,8 @@ static void store_changes(void)
             CHECK(hard != &g->hard && owned(op, hard));
             CHECK(hard->view == g->hard.view &&
                   hard->committed == g->hard.committed &&
-                  hard->state == g->hard.state && hard->role == g->hard.role);
+                  hard->state == g->hard.state && hard->role == g->hard.role &&
+                  hard->recovery_owed == 1 && hard->reserved == 0);
             check_epoch(op, hard->epoch, &g->epoch);
             break;
         }

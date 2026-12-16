@@ -3,7 +3,7 @@
 Kind: bug
 Affects: `src/transition.c`
 
-Replay: `./tests/fuzzy/cluster 135 1 600 quiet 160`, which fails S7.
+Replay: `./tests/fuzzy/cluster 156 1 600 quiet 160`, which fails S7.
 
 How it shows: a member that is TRANSFERRING into an epoch neither takes nor
 drops a GET_STATE. `vsr_step` returns `VSR_AGAIN` with the input unconsumed

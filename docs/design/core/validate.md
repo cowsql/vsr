@@ -237,7 +237,9 @@ not later than the hard state's. Each of these latches
 `VSR_FAILURE_STORAGE`. Identity and domain errors (a zero cluster or
 replica, an unknown durability, a nonzero identity `reserved`, a zero or
 `UINT64_MAX` sequence, a `UINT64_MAX` view or last normal view, an unknown
-hard state or role) are `VSR_EINVAL`. A role of
+hard state or role, a `recovery_owed` above 1, a nonzero hard-state
+`reserved`) are `VSR_EINVAL`. A recovery can be owed in any hard state, role
+or phase. A role of
 `VSR_MEMBER_NONE` is rejected; the protocol never persists a role this
 check rejects
 ([Restart and persistence](../../protocol.md#restart-and-persistence)).

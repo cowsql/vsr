@@ -90,7 +90,8 @@ REGRESSION_TESTS = tests/regression/trim_resend \
   tests/regression/recovery_into_handoff tests/regression/view_change_minimum \
   tests/regression/lagging_reload tests/regression/dead_backup_apply \
   tests/regression/held_store_deadline tests/regression/compare_load_order \
-  tests/regression/late_vote
+  tests/regression/late_vote tests/regression/recovery_before_boundary \
+  tests/regression/admitted_recovery
 FUZZY_TESTS = tests/fuzzy/cluster tests/fuzzy/cluster_extended \
   tests/fuzzy/cluster_late_votes
 # Reproductions of open safety bugs found in review go here; they turn into
@@ -284,6 +285,16 @@ tests_regression_late_vote_SOURCES = tests/regression/late_vote.c \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
 tests_regression_late_vote_LDADD = $(LIBVSR)
+tests_regression_recovery_before_boundary_SOURCES = \
+  tests/regression/recovery_before_boundary.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_recovery_before_boundary_LDADD = $(LIBVSR)
+tests_regression_admitted_recovery_SOURCES = \
+  tests/regression/admitted_recovery.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_admitted_recovery_LDADD = $(LIBVSR)
 tests_regression_review_epoch_recovery_vote_SOURCES = \
   tests/regression/review_epoch_recovery_vote.c \
   tests/lib/memory.c tests/lib/memory.h \

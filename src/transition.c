@@ -158,11 +158,14 @@ struct vsr_transition {
     bool boot_snapshot_started;
     bool enabled;
     bool uninitialized_hint;
-    /* The local state does not qualify this replica to vote: its store was
-     * missing or restarted under replicated durability, or a RECOVERING
-     * record was restored. Only a completed quorum recovery clears it; a
-     * later epoch learned meanwhile restarts that recovery in the learned
-     * epoch instead of installing one donor's history. */
+    /* This replica may have voted in a group and forgotten it, so its local
+     * state doesn't qualify it to vote: it started with RECOVER and had no
+     * store, or one kept under replicated durability, whether or not its
+     * configuration names it, or it restored a member's RECOVERING record.
+     * Every hard state records it (recovery_owed), and a durable store that
+     * says so sets it again. Only a completed quorum recovery clears it; until
+     * then each learned epoch that names the replica and has f > 0 starts that
+     * recovery instead of installing one donor's history. */
     bool quorum_recovery;
     bool redirect_pending;
     bool warmed;
@@ -1295,6 +1298,17 @@ static bool fetch_phase(struct vsr *v)
     return true;
 }
 
+/* Forget the history a recovery selected and ask for it again once the retry
+ * timer expires: every request counts as sent until then. */
+static void repeat_recovery(struct vsr *v)
+{
+    struct vsr_transition *t = transition(v);
+    begin_recovery(v);
+    for (uint32_t i = 0; i < vsr_protocol(v)->current.count; i++)
+        t->peers[i].recovery_sent = true;
+    t->retry_at = vsr_after(v, v->options.retry_ns);
+}
+
 static bool replay_phase(struct vsr *v)
 {
     struct vsr_protocol *p = vsr_protocol(v);
@@ -1308,6 +1322,25 @@ static bool replay_phase(struct vsr *v)
         (v->status.applied < applied_needed(v) ||
          p->clients_stored < applied_needed(v)))
         return false;
+    /* The recovered log ends in a RECONFIGURE of this epoch. The boundary may
+     * have been committed before the crash, and this replica may have voted in
+     * the epoch it starts. Completing here would let the replica enter that
+     * epoch directly, without what it acknowledged there, so the recovery
+     * stays owed.
+     *
+     * While the boundary isn't known to be committed, ask again: the members
+     * that could tell have left for the next epoch, and those that answered
+     * settle it without this vote. Once it is, commit notification reaches it
+     * and the epoch module restarts the recovery in the next epoch. A full
+     * member of the group is held above until it applies the boundary, which
+     * that notification precedes. A witness need not apply it, so it waits
+     * here. */
+    if (target->goal == TARGET_RECOVERY && p->proposed_boundary != 0) {
+        if (p->proposed_boundary <= p->stable_commit)
+            return false;
+        repeat_recovery(v);
+        return true;
+    }
     bool handoff = target->goal == TARGET_EPOCH ||
                    (target->goal == TARGET_RECOVERY &&
                     p->epoch.phase == VSR_EPOCH_TRANSFERRING);
@@ -1330,6 +1363,10 @@ static bool replay_phase(struct vsr *v)
     hard.state = VSR_HARD_NORMAL;
     hard.last_normal_view = v->status.view;
     hard.committed = p->stable_commit;
+    /* This record ends the quorum recovery, and once it is safe nothing is
+     * owed: a restart from it needs no other. The flag waits for that. */
+    if (target->goal == TARGET_RECOVERY)
+        hard.recovery_owed = 0;
     struct vsr_change change = {VSR_STORE_HARD_STATE, 1, 0, &hard};
     if (!vsr_protocol_store(v, &change, 1, NULL, 0, p->written_end,
                             p->stable_commit, 0, &target->sequence))
@@ -2257,11 +2294,14 @@ bool vsr_transition_boot_loaded(struct vsr *v,
         vsr_changed(v);
         return true;
     }
+    t->quorum_recovery = v->options.durability == VSR_REPLICATED ||
+                         recovered->hard.recovery_owed != 0;
     /* A learner belongs to neither group of its persisted configuration.
      * Quorum recovery is for members; a learner resumes the nonvoting
      * warm-up its hard state records, in the role it recorded. In a STEADY
      * epoch it rediscovers the group; an unfinished epoch installation
-     * restores like a member's and the handoff resumes. */
+     * restores like a member's and the handoff resumes. Its RECOVERING record
+     * is that of any WARMING learner and says nothing of a debt. */
     if (learner(v)) {
         if (p->epoch.phase == VSR_EPOCH_STEADY) {
             begin_discovery(v, v->status.primary, true);
@@ -2286,13 +2326,15 @@ bool vsr_transition_boot_loaded(struct vsr *v,
 bool vsr_transition_boot_missing(struct vsr *v)
 {
     struct vsr_protocol *p = vsr_protocol(v);
+    struct vsr_transition *t = transition(v);
+    /* JOIN states that this replica never voted. RECOVER states nothing, and
+     * the seed proves nothing: a later group may have admitted the replica. */
+    t->quorum_recovery = v->options.start_mode == VSR_START_RECOVER;
     p->identity_pending = true;
     p->hard_dirty = true;
     if (v->options.seed->epoch != 0) {
         begin_discovery(v, v->status.primary, true);
-        struct vsr_transition *t = transition(v);
         t->uninitialized_hint = true;
-        t->quorum_recovery = v->options.start_mode == VSR_START_RECOVER;
         p->identity_pending = false;
         p->hard_dirty = false;
     } else if (v->options.start_mode == VSR_START_JOIN ||
@@ -2389,6 +2431,11 @@ bool vsr_transition_busy(const struct vsr *v)
     return t->target.active || t->boot_restore || t->round != ROUND_NONE;
 }
 
+bool vsr_transition_recovery_owed(const struct vsr *v)
+{
+    return transition_const(v)->quorum_recovery;
+}
+
 void vsr_transition_epoch_entered(struct vsr *v)
 {
     struct vsr_transition *t = transition(v);
@@ -2420,21 +2467,29 @@ bool vsr_transition_epoch_recover(struct vsr *v)
      * single-donor transfer stays reserved for a replica whose own state is
      * authoritative through its committed prefix and that cast no vote in
      * the learned epoch: an old-epoch member learning the boundary, an
-     * unfinished durable installation, or a learner, which never votes. A
-     * removed member that lost its state cannot vote either way and only
-     * needs the history through the boundary in order to retire.
+     * unfinished durable installation, or a learner that owes nothing. A
+     * learner that restarted without its state may have voted in this epoch
+     * before, so it owes one too. A replica that the learned epoch doesn't
+     * name can't vote there: a removed member only needs the history through
+     * the boundary in order to retire, and a learner only follows. Either
+     * still owes what it owed.
      *
      * With f = 0 the quorum of n responses from n - 1 peers can never form,
      * and every quorum of the learned epoch is its whole membership: any
      * NORMAL member took part in every decision this replica could have
      * voted in, so one such member's history is authoritative and the
-     * single-donor transfer is the recovery. */
+     * single-donor transfer is the recovery. It pays nothing for a later
+     * epoch with f > 0, in which this replica may have voted too. */
     if (!t->quorum_recovery || p->self == VSR_INDEX_NONE ||
         p->current.faults == 0)
         return false;
     t->epoch_boundary = p->epoch.boundary;
     if (p->next_sequence == 1 && v->status.stored_sequence == 0)
         p->identity_pending = true;
+    /* The boundary can be learned from the log that a durable restart still
+     * replays, or the restart can find this epoch entered. The recovery
+     * replaces what that restore would have reached. */
+    t->boot_restore = false;
     p->replay = false;
     begin_recovery(v);
     if (t->committed_floor < p->epoch.boundary)

@@ -4,6 +4,7 @@
 #include "epochs.h"
 #include "extension.h"
 #include "shapes.h"
+#include "transition.h"
 
 #include <stdalign.h>
 #include <string.h>
@@ -227,9 +228,14 @@ void vsr_protocol_hard(struct vsr *v, struct vsr_hard_state *h)
     default:
         break;
     }
-    *h = (struct vsr_hard_state){
-        v->status.view, p->last_normal_view, p->desired_commit, &p->epoch,
-        state,          v->status.role};
+    *h = (struct vsr_hard_state){v->status.view,
+                                 p->last_normal_view,
+                                 p->desired_commit,
+                                 &p->epoch,
+                                 state,
+                                 v->status.role,
+                                 vsr_transition_recovery_owed(v),
+                                 0};
 }
 
 struct vsr_log_slot *vsr_protocol_log_find(struct vsr *v, uint64_t op)

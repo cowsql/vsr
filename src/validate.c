@@ -544,7 +544,8 @@ int vsr_validate_recovered(struct vsr_validation *v,
     }
     hard = &recovered->hard;
     if (!counter(hard->view) || !counter(hard->last_normal_view) ||
-        hard->state > VSR_HARD_RETIRED ||
+        hard->state > VSR_HARD_RETIRED || hard->recovery_owed > 1 ||
+        hard->reserved != 0 ||
         (hard->role != VSR_MEMBER_FULL && hard->role != VSR_MEMBER_WITNESS)) {
         return VSR_EINVAL;
     }
