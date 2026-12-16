@@ -587,8 +587,9 @@ call back into the world.
   is no other thread to wake.
 - **Harnesses.** `tests/lib/io_world`, the fault-injecting wrapper
   executor, the seeded clusters of real engines and the conformance suite
-  are built on this world. [harnesses.md](harnesses.md) describes them, and
-  [testing.md](testing.md) what each test layer proves.
+  are built on this world. [harnesses.md](harnesses.md) describes the
+  harnesses and their oracles, and [testing.md](testing.md) the conformance
+  suite and what each test layer proves.
 - **Build.** The sources are part of `libvsr.a`
   ([decisions/one-library-archive](decisions/one-library-archive.md)). The
   world calls neither the core nor the I/O layer; of the library it uses

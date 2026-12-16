@@ -292,7 +292,7 @@ record (`docs/design/README.md` "Open problems").
   `src/io/engine.h` it prints a core's operation slots and an engine's
   links, replicas and snapshots when a test fails.
 - **Client** ([client.md](client.md)). `tests/unit/client.c` tests the
-  client bookkeeping alone; no harness here drives it.
+  client bookkeeping alone; no harness in `tests/lib/` drives it.
 - **Examples.** The examples link the in-memory host and plug
   `examples/kv.c` into it through `struct mem_application`.
 - **Build.** `Makefile.am` lists each layer's programs, the harness
