@@ -338,8 +338,8 @@ completion once the replica is RETIRED.
   `vsr_protocol_configuration`, persists epoch records through
   `vsr_protocol_hard` and `vsr_protocol_store`, sends through
   `vsr_protocol_emit`, and calls `vsr_protocol_normal` when a member
-  finishes installing an epoch. It also writes the epoch's phase and
-  membership, `self`, `last_normal_view`, `hard_sequence`, `hard_dirty` and
+  finishes installing an epoch. It also writes the epoch's phase, the
+  previous membership, `last_normal_view`, `hard_sequence`, `hard_dirty` and
   `replay` directly. It receives commit notifications, vetoes
   application per entry (`vsr_extension_apply_allowed`), answers
   `vsr_epochs_ready` for CHECK_EPOCH replies, and is told of each entry into
