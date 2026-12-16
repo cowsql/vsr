@@ -303,15 +303,10 @@ handoff and witnesses").
 
 `READ` carries an applied minimum and an absolute deadline, or
 `VSR_NO_DEADLINE`. A zero deadline is already expired once time is established.
-Linearizable reads require a normal, established primary and a fresh quorum
-round begun after admission. Reads admitted after a probe starts cannot share
-that probe. Causal reads require a normal full replica and only the applied
-minimum. Waiting reads occupy `pending_reads`; with all in use a READ returns
-`VSR_AGAIN` unconsumed, and a cookie already outstanding returns `VSR_EINVAL`.
-A read this replica cannot serve is rejected with `NOT_PRIMARY` in NORMAL state
-and `BUSY` otherwise; view changes reject unfinished reads with `BUSY` or
-`NOT_PRIMARY`, and epoch changes with `NEW_EPOCH`, without reusing old
-acknowledgments.
+What a linearizable and a causal read require, and which reply rejects a read,
+is in docs/protocol.md "Read barriers". Waiting reads occupy `pending_reads`;
+with all in use a READ returns `VSR_AGAIN` unconsumed, and a cookie already
+outstanding returns `VSR_EINVAL`.
 
 A successful barrier emits `READ_READY`, freezing application mutation at
 `fence.applied >= min_op`. Capture a snapshot or finish the read, then complete
@@ -480,12 +475,9 @@ A witness cannot serve a full snapshot; the core chooses a full source.
 Epoch descriptors retain the current and immediate previous membership plus the
 committed transition boundary. Their phase is the owner's local progress, not
 evidence that the receiver has caught up. How a handoff completes, for members
-and learners, is in docs/protocol.md "Epoch handoff and witnesses". The epoch
-metadata remains after handoff so a restart can recover the configuration and
-removal boundary.
-A demoted full member keeps its donor image and materialized FULL role until
-handoff permits release, even though voting and primary eligibility use the new
-membership.
+and learners, and what a demoted full member keeps until then, is in
+docs/protocol.md "Epoch handoff and witnesses". The epoch metadata remains
+after handoff so a restart can recover the configuration and removal boundary.
 
 The order is SNAPSHOT_SYNC, STORE publication/restoration, in durable mode SYNC
 of that store revision, then dependent trimming or participation. Delete a
@@ -518,17 +510,12 @@ Witnesses ignore local capture hints. Observe `checkpoint_op` to track published
 coverage; snapshot capture alone does not advance it.
 
 For witnesses, a published checkpoint is a remote recovery anchor only; no local
-application image or completed-client table is implied. Such anchors may be
-published and trimmed against only with the retention guarantees in
-[docs/design/model.md](design/model.md).
-They are rediscovered from full replicas when needed; witnesses do not issue
-CAPTURE, SNAPSHOT_SYNC, or INSTALL for them. Coverage by `f + 1` full members
-is required only for retained entries a TRIM discards and for publishing an
-advertised remote anchor; a witness's RESTORE of a donor's anchor needs none,
-and neither does adopting an anchor beyond an empty or shorter retained
-range. Promotion must
-first materialize a full checkpoint or replay the complete log. DROP releases only locally owned
-snapshot objects after adapter readers drain, never another replica's anchor.
+application image or completed-client table is implied. Such anchors are
+rediscovered from full replicas when needed; witnesses do not issue CAPTURE,
+SNAPSHOT_SYNC, or INSTALL for them. When a witness may publish, install or trim
+against one, and what its promotion needs first, is in docs/protocol.md "Epoch
+handoff and witnesses". DROP releases only locally owned snapshot objects after
+adapter readers drain, never another replica's anchor.
 
 ## Application operations and failures
 
