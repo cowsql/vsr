@@ -55,8 +55,9 @@ continues the CRC of the bytes before it.
    past it may survive in later blocks. The run and `flushed` rules keep
    those, and a record left in a reused slot, out of the chain
    (decisions/log-format).
-4. Every record carries `flushed`, the durable sequence acknowledged when
-   it was packed. The superblocks and segment headers carry a
+4. Every record carries `flushed`, the store's `durable` when it was
+   packed: the last sequence a SYNC acknowledged or, in replicated mode, the
+   last one on media. The superblocks and segment headers carry a
    `durable_floor`. Recovery takes the log for damaged when its chain ends
    below the greatest of these it finds: in any valid record or header of
    the generation, and in the superblock it takes
@@ -163,10 +164,9 @@ file's current slot count, the current start segment and the store's
   superblock carries the identity;
 - after a growth's FALLOCATE, naming the new slot;
 - after a slot frees, naming the new start segment (see "Freeing");
-- for the idle floor (decisions/durable-floor). After a SYNC raises
-  `durable` above the floor last written, if no record is packed after it
-  for `flush_interval_ns` (100 ms when zero), a write persists the new
-  floor.
+- for the idle floor (decisions/durable-floor). After `durable` rises
+  above the floor last written, if no record is packed after it for
+  `flush_interval_ns` (100 ms when zero), a write persists the new floor.
 
 The store never writes a superblock per transaction, and it writes none
 once a write error has put it in memory-only mode.
@@ -724,7 +724,8 @@ slot (open/store-slot-fail-transient-holds).
   - Recovery: `test_recover_prefixes` (every prefix of a scripted log with
     segments, wraps, growth and freeing, compared with the pre-crash
     indexes, then more STOREs and a second recovery), `test_recover_torn`,
-    `test_recover_floor`, `test_recover_stale`, `test_recover_superblocks`,
+    `test_recover_floor`, `test_replicated_damage` (the floor without a
+    SYNC), `test_recover_stale`, `test_recover_superblocks`,
     `test_recover_reread`, `test_recover_modes` and `test_recover_splice`.
     The `test_review_*` cases add crashes during recovery, unreplayed ops, scan gaps, the successor rules, header
     floors and short files.

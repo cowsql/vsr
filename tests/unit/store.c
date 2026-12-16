@@ -1722,7 +1722,7 @@ static const struct txn *txn_identity(uint64_t sequence, uint32_t role)
     t->identity.cluster.hi = 0x77;
     t->identity.cluster.lo = 0x99;
     t->identity.replica = 3;
-    t->identity.durability = VSR_DURABLE;
+    t->identity.durability = h.identity.durability;
     txn_add(t, VSR_STORE_IDENTITY, 0, 1, &t->identity);
     txn_hard_state(t, role);
     return txn_finish(t);
@@ -3904,30 +3904,252 @@ static void test_idle_superblock(void)
     harness_close();
 }
 
-/* Replicated mode: no SYNC ever; the log is flushed on the interval. */
-static void test_replicated_flush(void)
+#define INTERVAL UINT64_C(7000)
+
+static struct config replicated_config(uint8_t sync_mode)
 {
-    struct config c = base_config();
+    struct config c = plain_config();
 
     c.durability = VSR_REPLICATED;
-    c.flush_interval_ns = 7000;
+    c.identity.durability = VSR_REPLICATED;
+    c.sync_mode = sync_mode;
+    c.flush_interval_ns = INTERVAL;
+    return c;
+}
+
+static uint64_t status_durable(void)
+{
+    struct vsr_io_store_status status;
+
+    vsr_io_store_status(h.store, &status);
+    return status.durable;
+}
+
+/* Polls a quiet store across many intervals: no record is issued and no
+ * deadline is left. */
+static void expect_quiet(void)
+{
+    CHECK(h.pending_count == 0);
+    for (uint32_t i = 0; i < 20; ++i) {
+        h.now += INTERVAL / 2;
+        harness_poll();
+        CHECK(harness_prepare() == 0);
+    }
+    CHECK(vsr_io_deadlines_earliest(&h.io->deadlines) == VSR_NO_DEADLINE);
+}
+
+/* The idle write is due: one superblock write carries `floor`, and one flush
+ * follows it unless the log is O_DSYNC. */
+static void expect_idle_write(uint64_t floor)
+{
+    struct vsr_io_wire_superblock superblock;
+    uint32_t copy = h.store->superblock_next;
+    uint32_t at;
+
+    harness_poll();
+    CHECK(harness_prepare() == 1);
+    at = pending_of(VSR_IO_SQE_WRITE);
+    CHECK(at != NONE && h.pending[at].sqe.offset == copy * BLOCK);
+    harness_complete(at);
+    read_superblock(copy, &superblock);
+    CHECK(superblock.durable_floor == floor);
+    harness_poll();
+    if (h.options.sync_mode == VSR_IO_SYNC_FDATASYNC) {
+        CHECK(harness_prepare() == 1);
+        at = pending_of(VSR_IO_SQE_FSYNC);
+        CHECK(at != NONE);
+        harness_complete(at);
+    }
+    harness_poll();
+    CHECK(harness_prepare() == 0);
+}
+
+/* Replicated mode has no SYNC: `durable` is the sequence on media. FDATASYNC:
+ * the log is flushed on the interval, and the flush raises it. DSYNC: the
+ * write does, and nothing is flushed. Either way the next record carries it,
+ * and a store with none to pack writes it to the superblock once. */
+static void test_replicated_flush(void)
+{
+    static const uint8_t modes[2] = {VSR_IO_SYNC_FDATASYNC, VSR_IO_SYNC_DSYNC};
+
+    for (uint32_t m = 0; m < 2; ++m) {
+        const bool dsync = modes[m] == VSR_IO_SYNC_DSYNC;
+        struct config c = replicated_config(modes[m]);
+        uint32_t writes;
+
+        /* A record packed behind it carries it: no idle write. */
+        for (uint32_t quiet = 0; quiet < 2; ++quiet) {
+            harness_open(&c);
+            harness_start(VSR_START_NEW);
+            expect_completion(submit(txn_append(1, 1, 50)), VSR_IO_OK);
+            CHECK(harness_prepare() == 1);
+            harness_poll();
+            CHECK(status_durable() == 0);
+            harness_run();
+            CHECK(h.store->written == 1);
+            CHECK(vsr_io_deadlines_earliest(&h.io->deadlines) ==
+                  h.now + INTERVAL);
+            if (!dsync) {
+                CHECK(h.store->flushed == 0 && status_durable() == 0);
+                h.now += INTERVAL - 1;
+                harness_run();
+                CHECK(disk.flushes == 0);
+                h.now += 1;
+                harness_run();
+                CHECK(disk.flushes == 1 && h.store->flushed == 1);
+                CHECK(vsr_io_deadlines_earliest(&h.io->deadlines) ==
+                      h.now + INTERVAL);
+            }
+            CHECK(status_durable() == 1 && h.store->superblock_floor == 0);
+            h.now += INTERVAL - 1;
+            harness_poll();
+            CHECK(harness_prepare() == 0);
+            if (quiet == 0) {
+                writes = disk.writes;
+                expect_completion(submit(txn_append(2, 1, 50)), VSR_IO_OK);
+                check_ring_record(2, 1);
+                h.now += 1;
+                harness_run();
+                CHECK(disk.writes == writes + 1); /* The record alone. */
+                CHECK(h.store->superblock_floor == 0);
+                harness_close();
+                continue;
+            }
+            h.now += 1;
+            writes = disk.writes;
+            expect_idle_write(1);
+            CHECK(disk.writes == writes + 1);
+            CHECK(disk.flushes == (dsync ? 0u : 2u));
+            CHECK(status_durable() == 1);
+            expect_quiet();
+            harness_close();
+        }
+    }
+}
+
+/* Replicated FDATASYNC mode: the write-behind flush and the idle write share
+ * the replica's FLUSH deadline handle, which has the earlier of the two,
+ * whichever it is, and a poll at each does its work. */
+static void test_replicated_deadlines(void)
+{
+    struct config c = replicated_config(VSR_IO_SYNC_FDATASYNC);
+    uint64_t start;
+    uint32_t flush;
+    uint32_t write;
+
     harness_open(&c);
     harness_start(VSR_START_NEW);
     expect_completion(submit(txn_append(1, 1, 50)), VSR_IO_OK);
     harness_run();
-    CHECK(h.store->written == 1 && h.store->flushed == 0);
-    CHECK(h.store->flush_deadline == h.now + 7000);
-    CHECK(vsr_io_deadlines_earliest(&h.io->deadlines) == h.now + 7000);
-    h.now += 7000;
-    harness_run();
-    CHECK(disk.flushes == 1 && h.store->flushed == 1);
-    CHECK(h.store->durable == 0); /* Nothing acknowledged. */
-    CHECK(h.store->flush_deadline == VSR_NO_DEADLINE);
-    CHECK(h.store->idle_deadline == VSR_NO_DEADLINE);
-    h.now += 7000;
-    harness_run();
-    CHECK(disk.flushes == 1); /* Nothing new. */
+    h.now += INTERVAL;
+    harness_poll();
+    CHECK(harness_prepare() == 1);
+    flush = pending_of(VSR_IO_SQE_FSYNC);
+    CHECK(flush != NONE);
+    /* Record 2 is packed before the flush raises the floor, which the idle
+     * write then has to carry, and is written after it. */
+    expect_completion(submit(txn_append(2, 1, 50)), VSR_IO_OK);
+    check_ring_record(2, 0);
+    CHECK(harness_prepare() == 1);
+    write = pending_of(VSR_IO_SQE_WRITE);
+    harness_complete(flush);
+    CHECK(status_durable() == 1);
+    start = h.now;
+    harness_poll();
+    h.now = start + 1000;
+    harness_complete(write);
+    harness_poll();
+    CHECK(h.store->idle_deadline == start + INTERVAL);
+    CHECK(h.store->flush_deadline == start + 1000 + INTERVAL);
+    CHECK(vsr_io_deadlines_earliest(&h.io->deadlines) == start + INTERVAL);
+    /* The idle write is the earlier one. */
+    h.now = start + INTERVAL;
+    harness_poll();
+    CHECK(harness_prepare() == 1);
+    write = pending_of(VSR_IO_SQE_WRITE);
+    CHECK(write != NONE && h.pending[write].sqe.offset < 2 * BLOCK);
+    harness_complete(write);
+    CHECK(h.store->superblock_floor == 1);
+    harness_poll();
+    CHECK(harness_prepare() == 1);
+    flush = pending_of(VSR_IO_SQE_FSYNC);
+    CHECK(flush != NONE);
+    expect_completion(submit(txn_append(3, 1, 50)), VSR_IO_OK);
+    check_ring_record(3, 1);
+    CHECK(harness_prepare() == 1);
+    harness_complete(pending_of(VSR_IO_SQE_WRITE));
+    harness_complete(flush); /* Covers record 2, not record 3. */
+    CHECK(status_durable() == 2 && h.store->written == 3);
+    harness_poll();
+    /* Now the write-behind flush is. */
+    CHECK(h.store->idle_deadline == start + 2 * INTERVAL);
+    CHECK(vsr_io_deadlines_earliest(&h.io->deadlines) ==
+          start + 1000 + INTERVAL);
+    h.now = start + 1000 + INTERVAL;
+    harness_poll();
+    CHECK(harness_prepare() == 1);
+    flush = pending_of(VSR_IO_SQE_FSYNC);
+    CHECK(flush != NONE);
+    harness_complete(flush);
+    CHECK(status_durable() == 3);
+    harness_poll();
+    CHECK(harness_prepare() == 0);
+    CHECK(vsr_io_deadlines_earliest(&h.io->deadlines) == start + 2 * INTERVAL);
+    h.now = start + 2 * INTERVAL;
+    expect_idle_write(3);
+    expect_quiet();
     harness_close();
+}
+
+/* Replicated mode after a write or a flush error under CONTINUE: nothing
+ * reaches the disk any more, so `durable` stays where it was, though a flush
+ * that was out completes, and no superblock is written. */
+static void test_replicated_write_error(void)
+{
+    for (uint32_t variant = 0; variant < 3; ++variant) {
+        struct config c = replicated_config(
+            variant == 0 ? VSR_IO_SYNC_DSYNC : VSR_IO_SYNC_FDATASYNC);
+        uint64_t durable = variant == 0 ? 1 : 0;
+        uint32_t flush = NONE;
+        uint32_t writes;
+
+        c.on_write_error = VSR_IO_WRITE_ERROR_CONTINUE;
+        harness_open(&c);
+        harness_start(VSR_START_NEW);
+        expect_completion(submit(txn_append(1, 1, 50)), VSR_IO_OK);
+        harness_run();
+        CHECK(status_durable() == durable);
+        if (variant != 0) {
+            h.now += INTERVAL;
+            harness_poll();
+            CHECK(harness_prepare() == 1);
+            flush = pending_of(VSR_IO_SQE_FSYNC);
+        }
+        writes = disk.writes;
+        if (variant == 2) {
+            harness_complete_with(flush, -EIO);
+        } else {
+            expect_completion(submit(txn_append(2, 1, 50)), VSR_IO_OK);
+            CHECK(harness_prepare() == 1);
+            harness_complete_with(pending_of(VSR_IO_SQE_WRITE), -EIO);
+            if (flush != NONE) {
+                harness_complete(flush);
+            }
+        }
+        CHECK(h.store->state == VSR_IO_STORE_READY && h.store->error == -EIO);
+        for (uint64_t sequence = h.store->readable + 1; sequence < 6;
+             ++sequence) {
+            expect_completion(submit(txn_append(sequence, 1, 50)), VSR_IO_OK);
+            check_ring_record(sequence, durable);
+            h.now += INTERVAL;
+            harness_poll();
+            CHECK(harness_prepare() == 0);
+        }
+        expect_quiet();
+        CHECK(status_durable() == durable && disk.writes == writes);
+        CHECK(h.store->superblock_floor == 0);
+        harness_close();
+    }
 }
 
 /* A failed write fences: queued ops and later ones complete FAILED; with
@@ -5619,6 +5841,8 @@ static void recover_aside(const struct config *c)
 }
 
 /* Two clients files, and what isn't the store's to move. */
+static const struct vsr_id clients_ids[2] = {
+    {0x51, 1}, {UINT64_MAX, UINT64_C(0x0123456789abcdef)}};
 static const char *const clients_names[2] = {
     "clients-00000000000000510000000000000001",
     "clients-ffffffffffffffff0123456789abcdef"};
@@ -6049,6 +6273,82 @@ static void test_recover_floor(void)
     image_fix_record(txns[9].file_offset);
     expect_damaged(&c, VSR_IO_STORE_DAMAGED_LOG, VSR_IO_REFUSED);
     harness_close();
+}
+
+/* Replicated mode: all that was packed gets on media. */
+static void replicated_settle(void)
+{
+    if (h.options.sync_mode == VSR_IO_SYNC_FDATASYNC) {
+        h.now += INTERVAL;
+        harness_run();
+    }
+    CHECK(status_durable() == h.store->readable);
+}
+
+/* Replicated mode: records 1 to 3, the third a checkpoint, are on media, and
+ * none of them says so of the third. `carried`: a fourth one does; else the
+ * idle write. */
+static void replicated_log(const struct config *c, bool carried)
+{
+    struct vsr_io_wire_superblock superblock;
+    struct vsr_io_wire_record record;
+
+    harness_open(c);
+    harness_start(VSR_START_NEW);
+    store_run(txn_identity(1, VSR_MEMBER_FULL));
+    store_run(txn_append(2, 2, 100));
+    harness_capture(clients_ids[0]);
+    store_run(txn_publish(3, clients_ids[0], 1));
+    replicated_settle();
+    CHECK(h.store->superblock_floor < 3);
+    if (carried) {
+        store_run(txn_append(4, 2, 100));
+        memcpy(&record, disk_image + txns[4].file_offset, sizeof(record));
+        CHECK(record.sequence == 4 && record.flushed == 3);
+        replicated_settle();
+    } else {
+        h.now += INTERVAL;
+        harness_run();
+    }
+    read_superblock(h.store->superblock_next == 0 ? 1 : 0, &superblock);
+    CHECK(carried ? superblock.durable_floor < 3
+                  : superblock.durable_floor == 3);
+    disk_crash(true); /* All this is on media. */
+}
+
+/* A damaged record in replicated mode (decisions/durable-floor), where no SYNC
+ * says what is on media. At or below the floor, which a later record or the
+ * idle write carries, the log is set aside with its checkpoint's clients file,
+ * whether the first record is damaged or the last one the floor covers. A
+ * record no floor covers is the torn tail. */
+static void test_replicated_damage(void)
+{
+    static const uint8_t modes[2] = {VSR_IO_SYNC_FDATASYNC, VSR_IO_SYNC_DSYNC};
+
+    for (uint32_t m = 0; m < 2; ++m) {
+        struct config c = replicated_config(modes[m]);
+
+        for (uint32_t carried = 0; carried < 2; ++carried) {
+            for (uint64_t record = 1; record <= 3; record += 2) {
+                replicated_log(&c, carried != 0);
+                disk_image[txns[record].file_offset + 60] ^= 1;
+                /* NEW and JOIN refuse a log once they found a record. */
+                expect_damaged(&c, VSR_IO_STORE_DAMAGED_LOG,
+                               record == 1 ? VSR_IO_CORRUPT : VSR_IO_REFUSED);
+                harness_close();
+            }
+        }
+        harness_open(&c);
+        harness_start(VSR_START_NEW);
+        plain_run(3, 0);
+        replicated_settle();
+        CHECK(h.store->superblock_floor < 3);
+        disk_crash(true);
+        memset(disk_image + txns[3].file_offset + txns[3].bytes / 2, 0,
+               txns[3].bytes / 2);
+        expect_recovered(&c, 2);
+        harness_close();
+    }
 }
 
 /* Stale headers (decisions/recovery-successor-rule): a successor whose records
@@ -7783,7 +8083,8 @@ static void checked_image(struct checked *c)
 /* -------------------------------------------------------------------------
  * Random walk
  *
- * A byte stream drives STOREs of every kind, SYNCs, RECLAIMs, LOADs (hot
+ * A byte stream drives STOREs of every kind, SYNCs (in replicated mode, which
+ * has none, the flush interval passes instead), RECLAIMs, LOADs (hot
  * and cold), admissions and replies, idle time, and crashes with a torn
  * write, lost unflushed blocks or flipped bytes, each followed by a
  * recovery, against a model of the log and the clients' records built
@@ -7875,8 +8176,10 @@ static uint8_t walk_byte(void)
     return walk.bytes[walk.at++];
 }
 
+#define WALK_REPLICATED 0x80u
+
 /* The configuration from the first byte: sync mode, records per segment,
- * slots, write-behind, writes in flight. */
+ * slots, write-behind, writes in flight, durability mode. */
 static struct config walk_config(uint8_t bits)
 {
     struct config c = base_config();
@@ -7894,6 +8197,10 @@ static struct config walk_config(uint8_t bits)
                              BLOCK);
     c.inflight_writes = (bits & 0x40) != 0 ? 3 : 2;
     c.sync_mode = (bits & 1) != 0 ? VSR_IO_SYNC_DSYNC : VSR_IO_SYNC_FDATASYNC;
+    if ((bits & WALK_REPLICATED) != 0) {
+        c.durability = VSR_REPLICATED;
+        c.identity.durability = VSR_REPLICATED;
+    }
     return c;
 }
 
@@ -8172,9 +8479,15 @@ static void walk_reclaim(uint64_t oldest)
     walk.stats.reclaims++;
 }
 
-/* A SYNC of `sequence`. */
+/* A SYNC of `sequence`; in replicated mode the core issues none, and the
+ * time passes that a flush or an idle write waits for. */
 static void walk_sync(uint64_t sequence)
 {
+    if (walk.c.durability == VSR_REPLICATED) {
+        h.now += UINT64_C(100000000); /* flush_interval_ns is 0. */
+        harness_poll();
+        return;
+    }
     walk_room();
     walk_expect(submit_sync(sequence), WALK_SYNC, sequence);
     walk.stats.syncs++;
@@ -8422,6 +8735,8 @@ static void walk_crash(uint8_t arg)
      * every revision from it on (decisions/freeing-floor). */
     media = walk.c.sync_mode == VSR_IO_SYNC_DSYNC ? h.store->written
                                                   : h.store->flushed;
+    CHECK(walk.c.durability == VSR_REPLICATED ? h.store->durable == media
+                                              : h.store->durable <= media);
     if (packed > 0) {
         snapshot_take();
     }
@@ -8518,7 +8833,7 @@ static void walk_crash(uint8_t arg)
             walk.stats.aside++;
             break;
         }
-        CHECK(walk.corrupting || walk.durable_ack == 0);
+        CHECK(walk.corrupting || (walk.durable_ack == 0 && media == 0));
         walk_replay(0);
         walk.durable_ack = 0;
         walk_check_segments(&checked);
@@ -8658,26 +8973,32 @@ static void walk_bytes(uint64_t seed, uint8_t *bytes, size_t size)
 
 /* A seeded walk, its seed and statistics printed; the bytes go to the
  * fuzz corpus when VSR_RECOVERY_CORPUS names a directory. */
-static void walk_seeded(uint64_t seed, size_t size)
+static void walk_seeded(uint64_t seed, size_t size, uint32_t durability)
 {
     static uint8_t bytes[WALK_BYTES];
     const char *corpus = getenv("VSR_RECOVERY_CORPUS");
+    const char *mode = durability == VSR_REPLICATED ? "replicated" : "durable";
     const struct walk_stats *s = &walk.stats;
 
     CHECK(size <= sizeof(bytes));
     walk_bytes(seed, bytes, size);
+    if (size > 0) {
+        bytes[0] =
+            (uint8_t)((bytes[0] & ~WALK_REPLICATED) |
+                      (durability == VSR_REPLICATED ? WALK_REPLICATED : 0));
+    }
     if (corpus != NULL) {
         char path[512];
         FILE *file;
 
-        CHECK(snprintf(path, sizeof(path), "%s/walk-%016" PRIx64, corpus,
-                       seed) < (int)sizeof(path));
+        CHECK(snprintf(path, sizeof(path), "%s/walk-%016" PRIx64 "-%s", corpus,
+                       seed, mode) < (int)sizeof(path));
         file = fopen(path, "wb");
         CHECK(file != NULL && fwrite(bytes, 1, size, file) == size);
         CHECK(fclose(file) == 0);
     }
     /* On stderr, unbuffered: a failing walk names its seed. */
-    fprintf(stderr, "store: walk seed %" PRIu64 " (%s)\n", seed,
+    fprintf(stderr, "store: walk seed %" PRIu64 " (%s, %s)\n", seed, mode,
             size > 0 && (bytes[0] & 1) != 0 ? "dsync" : "fdatasync");
     walk_run(bytes, size);
     fprintf(stderr,
@@ -8692,14 +9013,14 @@ static void walk_seeded(uint64_t seed, size_t size)
             s->recovered, s->not_found, s->aside);
 }
 
-static void test_walk(void)
+static void walk_all(uint32_t durability)
 {
     static const uint64_t seeds[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
     struct walk_stats total;
 
     memset(&total, 0, sizeof(total));
     for (size_t i = 0; i < sizeof(seeds) / sizeof(seeds[0]); ++i) {
-        walk_seeded(seeds[i], WALK_BYTES);
+        walk_seeded(seeds[i], WALK_BYTES, durability);
         total.cold += walk.stats.cold;
         total.held += walk.stats.held;
         total.recovered += walk.stats.recovered;
@@ -8711,6 +9032,12 @@ static void test_walk(void)
     CHECK(total.cold > 0 && total.held > 0 && total.recovered > 0);
     CHECK(total.torn > 0 && total.lost > 0 && total.captures > 0);
     CHECK(total.aside > 0);
+}
+
+static void test_walk(void)
+{
+    walk_all(VSR_DURABLE);
+    walk_all(VSR_REPLICATED);
 }
 
 /* Walks the recovery fuzzer broke: more SYNCs than the core's
@@ -11763,8 +12090,8 @@ static void test_refuse_files(void)
 #define VSR_STORE_TESTS_MAIN main
 #endif
 
-/* With a seed on the command line, one walk of that seed (and an
- * optional byte count) instead of the tests. */
+/* With a seed on the command line, one walk of that seed in each durability
+ * mode (and an optional byte count) instead of the tests. */
 int VSR_STORE_TESTS_MAIN(int argc, char **argv)
 {
     uint64_t header_bytes;
@@ -11777,7 +12104,8 @@ int VSR_STORE_TESTS_MAIN(int argc, char **argv)
         uint64_t seed = strtoull(argv[1], NULL, 0);
         size_t size = argc > 2 ? (size_t)strtoul(argv[2], NULL, 0) : WALK_BYTES;
 
-        walk_seeded(seed, size);
+        walk_seeded(seed, size, VSR_DURABLE);
+        walk_seeded(seed, size, VSR_REPLICATED);
         return 0;
     }
     RUN(test_check);
@@ -11802,6 +12130,8 @@ int VSR_STORE_TESTS_MAIN(int argc, char **argv)
     RUN(test_hot_lease_holds_no_store);
     RUN(test_idle_superblock);
     RUN(test_replicated_flush);
+    RUN(test_replicated_deadlines);
+    RUN(test_replicated_write_error);
     RUN(test_write_error);
     RUN(test_media);
     RUN(test_short_write);
@@ -11826,6 +12156,7 @@ int VSR_STORE_TESTS_MAIN(int argc, char **argv)
     RUN(test_recover_prefixes_dsync);
     RUN(test_recover_torn);
     RUN(test_recover_floor);
+    RUN(test_replicated_damage);
     RUN(test_recover_stale);
     RUN(test_recover_superblocks);
     RUN(test_recover_reread);

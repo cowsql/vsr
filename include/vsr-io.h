@@ -985,12 +985,12 @@ int vsr_io_slab_release(struct vsr_io *io, uint16_t id);
  * fails its CRC, or breaks the sequence inside a block ends only that
  * block, and the chain of records resumes at the next block boundary; such
  * a verdict at a block boundary ends the walk of that segment, and the
- * chain goes on to its successor. A chain that ends below the acknowledged
- * durable prefix is damage, the prefix being the greatest durable sequence
- * any persisted record or superblock carries, so only the transactions
- * acknowledged by the last flush before a crash, until a later record or
- * the idle superblock write (within flush_interval_ns, 100 ms when zero)
- * persists that sequence, can read as a torn tail instead.
+ * chain goes on to its successor. A chain that ends below the durable
+ * prefix is damage, in either durability mode, the prefix being the greatest
+ * durable sequence any persisted record or superblock carries, so only the
+ * transactions that the last flush before a crash covered, until a later
+ * record or the idle superblock write (within flush_interval_ns, 100 ms when
+ * zero) persists that sequence, can read as a torn tail instead.
  * Every start mode recovers an existing log and creates a missing one;
  * under RECOVER a missing log reports NOT_FOUND before it is created.
  * A damaged log, or one whose clients file is damaged or missing, is
@@ -1088,9 +1088,9 @@ enum vsr_io_store_damage {
 struct vsr_io_store_status {
     uint64_t readable; /* Last packed transaction. */
     uint64_t written;  /* Last transaction whose write completed. */
-    uint64_t durable;  /* Last transaction a SYNC acknowledged or recovery
-                          found. Replicated mode issues no SYNC, so it stays
-                          there (open/store-status-durable-replicated). */
+    uint64_t durable;  /* Last transaction that a SYNC acknowledged or
+                          recovery found; in replicated mode, the last one on
+                          media. */
     uint64_t log_begin;
     uint64_t log_end;
     uint64_t unwritten_bytes;

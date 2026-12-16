@@ -4685,7 +4685,7 @@ static void test_replicated_flush(void)
      * interval and prepare reports it (or something earlier). */
     CHECK(run_until(store_written, app, 20000));
     vsr_io_replica_status(app->replica, NULL, &store);
-    CHECK(app->replica->store.flushed < store.readable);
+    CHECK(store.durable < store.readable);
     flush_at = n->io->deadlines.entries[app->replica->deadline_flush].when;
     CHECK(flush_at != VSR_NO_DEADLINE);
     CHECK(flush_at <= n->io->now + 100 * MS);
@@ -4694,11 +4694,8 @@ static void test_replicated_flush(void)
     CHECK(deadline <= flush_at);
     CHECK(n->ex.ops->submit_and_wait(n->ex.ctx, sqes, count, 0, 0, 0) == 0);
     run_for(150 * MS);
-    /* vsr_io_store_status's durable counts SYNCs, which replicated mode
-     * never issues; the flush shows in the store's own flushed. */
     vsr_io_replica_status(app->replica, NULL, &store);
-    CHECK(app->replica->store.flushed >= store.readable);
-    CHECK(store.durable == 0);
+    CHECK(store.durable == store.readable);
     CHECK(store.error == 0);
     stop_app(app);
     detach_app(app);

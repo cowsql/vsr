@@ -315,7 +315,8 @@ struct member {
     uint32_t answered; /* Commits with an OK reply. */
     /* What the harness saw of the store. */
     uint64_t log_end[SEQUENCES]; /* By sequence; 0 when not seen. */
-    uint64_t durable;            /* The last sequence an OK SYNC covered. */
+    uint64_t durable;            /* The last sequence an OK SYNC covered; in
+                                    replicated mode, the last on media. */
     uint64_t media;              /* on_media(). */
 };
 
@@ -1156,16 +1157,12 @@ static void found_make(struct opener *o)
     vsr_io_codec_clients_name(o->checkpoint, clients);
     switch ((enum found)o->found) {
     case FOUND_LOG:
-        /* The first record of the log, which those behind it say was durable.
-         * In replicated mode none says so, and the log would end before it
-         * as a torn one (open/store-status-durable-replicated): the header of
-         * the start segment instead. */
+        /* The first record of the log, which those behind it say was on
+         * media. */
         CHECK(vsr_io_codec_segment_limit(&iow.limits, &header) == VSR_OK);
         header =
             (header + iow.block_bytes - 1) / iow.block_bytes * iow.block_bytes;
-        damage(o, "log",
-               2 * (uint64_t)iow.block_bytes +
-                   (run.durability == VSR_DURABLE ? header : 0));
+        damage(o, "log", 2 * (uint64_t)iow.block_bytes + header);
         break;
     case FOUND_CLIENTS:
         damage(o, clients, 0);

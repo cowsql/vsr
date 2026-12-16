@@ -1457,8 +1457,9 @@ image_held(struct iow_app *app, struct vsr_id id, uint64_t op, const char *what)
 }
 
 /* What the store recovered, read after the poll that made it READY. The
- * core may have STOREd by then, but no SYNC is over, and another checkpoint
- * takes an op of the application's first. */
+ * core may have STOREd by then, but nothing of that is on media, so `durable`
+ * is still what recovery found, and another checkpoint takes an op of the
+ * application's first. */
 static void recovery_check(struct iow_app *app)
 {
     const struct vsr_io_store *store;
