@@ -680,9 +680,9 @@ finds nothing new.
   nodes. It covers attach modes, a group's life cycle, admission, close
   ordering, the minimum pool, a stream of commits received with the
   pool at the rule's minimum, a lagging peer's hot LOG result kept in the
-  log cache while the tail ring wraps, full node queues, a learner down,
-  write errors and two groups on one set of engines, each checked against
-  the cluster's history.
+  log cache while the tail ring wraps, full node queues, a learner down, a
+  backup down for several batches of commits, write errors and two groups on
+  one set of engines, each checked against the cluster's history.
 
 ## Known limits
 

@@ -50,10 +50,10 @@ Other documents hold the rest:
    a seed, the kernel's timing does not.
 5. **Faults stay inside the contract.** A harness injects only outcomes the
    contract it stands for allows: the scheduler fails only retryable
-   operations, never the fencing ones (`tests/README.md` flag `16`); the
-   in-memory store loses only what was never synced; the fault wrapper
-   never alters bytes, `user_data` or flags, nor reorders completions a
-   caller relies on.
+   operations, never the fencing ones (`tests/README.md` flag `16`), and
+   fails every SEND to a dead member, as a real host does; the in-memory
+   store loses only what was never synced; the fault wrapper never alters
+   bytes, `user_data` or flags, nor reorders completions a caller relies on.
 6. **Liveness only within the failure model.** A test demands progress
    only once faults cease, with every member fairly scheduled and no more
    than the failure budget of `tests/README.md` unavailable. A scenario
@@ -151,11 +151,14 @@ witness, the durability policy and the limits (one to sixteen operations,
 a log cache and batch of one to eight entries, and per node a client cache
 of one to four, `work_per_step` 1..16 and output capacity 1..4), then takes
 `STEPS` random actions, checking safety after each, and ends with the
-liveness check (S6). Every command it submits is 32 bytes in two spans. The profile flags of
-`tests/README.md` add warm starts, minimum budgets, partitions, harsh
-crashes, I/O faults, membership changes and reads. `make check` runs
-`cluster` (32 seeds, profile 0) and `cluster_extended` (16 seeds, profile
-93), each 600 steps; "Campaigns" below covers the rest.
+liveness check (S6). An action that executes or completes a SEND gives it
+RETRY whenever its destination is dead, and once in 32 otherwise; the fair
+runs of `mem_cluster_run`, in the warm start and the liveness check,
+complete every SEND OK. Every command it submits is 32 bytes in two spans.
+The profile flags of `tests/README.md` add warm starts, minimum budgets,
+partitions, harsh crashes, I/O faults, membership changes and reads.
+`make check` runs `cluster` (32 seeds, profile 0) and `cluster_extended`
+(16 seeds, profile 93), each 600 steps; "Campaigns" below covers the rest.
 
 **libFuzzer targets** need a build configured with `--enable-fuzzing`;
 `make fuzz` seeds the corpora, then runs each target for `FUZZ_RUNS`
