@@ -227,8 +227,8 @@ int vsr_io_codec_record_bytes(const struct vsr_store *transaction,
                               const struct vsr_limits *limits, size_t *bytes);
 /* Copies the record into out, which holds at least record_bytes; every
  * payload span is copied. generation and run stamp the header as the store
- * requires; flushed is the durable sequence acknowledged to the core when
- * the record is packed (decisions/durable-floor). It checks the graph's
+ * requires; flushed is the store's durable sequence when the record is
+ * packed (decisions/durable-floor). It checks the graph's
  * shape, not the limits. Returns OK, EINVAL for a malformed graph, or ELIMIT
  * when the record does not fit capacity or 32 bits. */
 int vsr_io_codec_put_record(const struct vsr_store *transaction,

@@ -333,7 +333,8 @@ than `CREATING` or `READY`.
 `durable_now` is `written` in DSYNC mode and `flushed` in FDATASYNC mode.
 A SYNC of `s` completes once `durable_now >= s`. SYNCs complete in their
 order, and `durable` becomes the largest sequence acknowledged. In
-replicated mode, which has no SYNC, `durable` follows `durable_now`.
+replicated mode, which has no SYNC, `durable` follows `durable_now` until a
+write error.
 
 - **DSYNC.** The log is opened `O_DSYNC`, so a write is on media at its
   completion. No flush is issued.
@@ -376,7 +377,8 @@ interval and the idle write.
 Before `READY` the FLUSH handle carries the wait of an open instead
 ([store-open.md](store-open.md) "Shortages and errors"); its delay counts
 from the first poll after the failure. `vsr_io_store_deadline` reports the
-earliest of these; only the unit tests read it.
+earliest of these, which is what poll arms on the FLUSH handle in
+replicated mode.
 
 ### Indexes
 
@@ -614,7 +616,8 @@ A CLIENT record whose id is not the load's is `CORRUPT`.
     (versions, write-behind, the written floor, slots), and a STORE that
     passes over the records of a hot result still held;
   - the wrap and seal edges, SYNC in both modes, the sync delay, growth,
-    the idle superblock and replicated flushing;
+    the idle superblock, and replicated mode: its flushes, its floor and
+    both its deadlines on one handle (`test_replicated_*`);
   - write errors under both policies, short superblock writes included;
   - what `vsr_io_store_media` answers in both modes, before and after a
     flush and once the store writes no more;
@@ -623,8 +626,9 @@ A CLIENT record whose id is not the load's is `CORRUPT`.
   - captures, base files, freeing, recovery, and the failed operations of
     an open (`test_open_*`).
 
-  A seeded random walk (`test_walk`) of STOREs, SYNCs, RECLAIMs, LOADs,
-  captures and crashes (torn writes, lost blocks, flipped bytes) checks
+  A seeded random walk (`test_walk`), in both durability modes, of STOREs,
+  SYNCs (in replicated mode, idle time instead), RECLAIMs, LOADs, captures
+  and crashes (torn writes, lost blocks, flipped bytes) checks
   each recovery against an independent reading of the image, and reads
   the model's log and client records back.
 - `tests/fuzzy/recovery.c` runs that walk from libFuzzer input instead of
@@ -651,8 +655,6 @@ A CLIENT record whose id is not the load's is `CORRUPT`.
   (open/store-sync-waits-for-latest-target).
 - A RECLAIM far ahead of the SYNCs flushes at the pace of slot exhaustion
   (open/store-reclaim-flush-cadence).
-- `vsr_io_store_status.durable` counts SYNCs only
-  (open/store-status-durable-replicated).
 - A PUBLISH of the latest capture relies on no capture overlapping it
   (open/store-publish-capture-offsets).
 - A STORE that needs a slot fails while a capture or a queued load keeps

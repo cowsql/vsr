@@ -26,8 +26,9 @@
  * - options: a member starts with one option changed that the log was written
  *   under. The start is refused, names the option and leaves every file as it
  *   was, so the old options bring the member back.
- * - alone: a group of one with a damaged log has no peer to recover from. It
- *   stays up in RECOVERING, and stops when told to.
+ * - alone: a group of one with a damaged log, in its superblocks or in a
+ *   record below the durable floor, has no peer to recover from. It stays up
+ *   in RECOVERING, and stops when told to.
  * - no_room: a member whose disk can't hold a second log waits for room, says
  *   so, and goes on once the files set aside are gone.
  * - donor_refuses: no donor answers a member without its log, for more fetches
@@ -588,20 +589,12 @@ static void damage_restart(struct iow_group *g, struct iow_app *app,
     free_files(&before);
 }
 
-/* Readies the member for its crash, in its role and with all it has on media.
- * A replicated store acknowledges nothing as durable, so only what a start
- * recovered is below the durable floor. */
-static void prepare(struct iow_group *g, struct iow_app *app, uint32_t kind,
-                    bool primary)
+/* Readies the member for its crash, in its role and with all it has on media,
+ * on a log that no start recovered. */
+static void prepare(struct iow_group *g, struct iow_app *app, bool primary)
 {
     checkpoint_group(g);
-    if (kind == KIND_RECORD && iow.durability == VSR_REPLICATED) {
-        iow_crash(app->node);
-        iow_restart(app->node);
-        recover(app);
-        check_even(g);
-        CHECK(app->recovered_sequence > 0);
-    }
+    CHECK(app->recovered_sequence == 0);
     set_primary(g, app, primary);
     iow_run_for(SETTLE_NS);
 }
@@ -617,9 +610,9 @@ static void damage_case(uint32_t kind, bool primary, uint32_t durability)
     open_world(3, 1 + kind, durability);
     g = open_group(3);
     app = g.apps[kind % 3];
-    prepare(&g, app, kind, primary);
+    prepare(&g, app, primary);
     damage_restart(&g, app, kind, false, 1);
-    prepare(&g, app, kind, primary);
+    prepare(&g, app, primary);
     damage_restart(&g, app, kind, true, 2);
     iow_group_close(&g);
     iow_close();
@@ -796,22 +789,26 @@ static void test_options(void)
 
 static void test_alone(void)
 {
-    for (uint32_t d = 0; d < 2; ++d) {
+    /* Its superblocks, then a record below the floor. */
+    for (uint32_t i = 0; i < 4; ++i) {
+        const uint32_t d = i % 2;
+        const uint32_t kind = i < 2 ? KIND_SUPERBLOCKS : KIND_RECORD;
         struct iow_group g;
         struct iow_app *app;
         struct vsr_id anchor;
         struct files before;
         struct files kept;
 
-        (void)snprintf(running, sizeof(running), "alone: %s",
-                       durability_name(durabilities[d]));
-        open_world(1, 30 + d, durabilities[d]);
+        (void)snprintf(running, sizeof(running), "alone: %s, %s",
+                       kind_names[kind], durability_name(durabilities[d]));
+        open_world(1, 30 + i, durabilities[d]);
         g = open_group(1);
         app = g.apps[0];
         checkpoint_group(&g);
+        iow_run_for(SETTLE_NS);
         anchor = app->replica->store.anchor.id;
         iow_crash(app->node);
-        damage(app, KIND_SUPERBLOCKS, anchor);
+        damage(app, kind, anchor);
         read_files(app, &before);
         recover(app);
         iow_run_for(20 * iow.view_timeout_ns);
@@ -826,13 +823,13 @@ static void test_alone(void)
         iow_stop(app);
         iow_detach(app);
         iow_close_node(app->node);
-        for (uint32_t i = 0; i < kept.count; ++i) {
-            if (aside_suffix(kept.file[i].name) != NULL) {
+        for (uint32_t k = 0; k < kept.count; ++k) {
+            if (aside_suffix(kept.file[k].name) != NULL) {
                 struct files after;
 
                 read_files(app, &after);
-                CHECK(same_file(&kept.file[i],
-                                find_file(&after, kept.file[i].name)));
+                CHECK(same_file(&kept.file[k],
+                                find_file(&after, kept.file[k].name)));
                 free_files(&after);
             }
         }

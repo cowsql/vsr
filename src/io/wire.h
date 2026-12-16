@@ -308,7 +308,7 @@ struct vsr_io_wire_superblock {
     uint32_t start_slot;    /* Its slot. */
     uint32_t run;           /* Opens of the store; every record carries the
                                run that wrote it (see records). */
-    uint64_t durable_floor; /* Acknowledged durable sequence when written. */
+    uint64_t durable_floor; /* The store's durable sequence when written. */
     uint32_t crc;
     uint32_t reserved;
 };
@@ -342,7 +342,7 @@ struct vsr_io_wire_segment {
     uint32_t run;     /* Run that wrote the header. */
     uint32_t reserved;
     uint64_t last_sequence; /* Last sequence before this segment; 0 none. */
-    uint64_t durable_floor; /* Acknowledged durable sequence when written. */
+    uint64_t durable_floor; /* The store's durable sequence when written. */
     uint64_t client_base;   /* Sequence at which the anchor's clients file
                                was authoritative; 0 when none. */
     uint64_t log_begin;
@@ -370,17 +370,18 @@ struct vsr_io_wire_hard_state {
 /*
  * Record: one store transaction. length counts the header, the change
  * descriptors and the payload, padded to 8. header_crc covers bytes
- * [0, 44); payload_crc covers bytes [48, length). flushed is the durable
- * sequence acknowledged to the core when the record was packed: recovery
- * takes the maximum of it over every valid record, with the superblock's
- * and the segment headers' durable_floor, as the prefix that must be
- * intact (docs/design/io/store-format.md, "Recovery";
- * decisions/durable-floor). A PAD is a vsr_io_wire_pad whose length runs to
- * the next block boundary; records, headers and blocks are all multiples of
- * 8, so a PAD always fits. A header whose magic is neither RECORD nor PAD,
- * whose CRC fails, whose generation differs, whose sequence is not the
- * expected next one, or whose run is below the current run (the run of the
- * record before it, raised by a successor header's run) ends the chain's
+ * [0, 44); payload_crc covers bytes [48, length). flushed is the store's
+ * durable sequence when the record was packed, the last one a SYNC
+ * acknowledged or, in replicated mode, the last one on media: recovery takes
+ * the maximum of it over every valid record, with the superblock's and the
+ * segment headers' durable_floor, as the prefix that must be intact
+ * (docs/design/io/store-format.md, "Recovery"; decisions/durable-floor). A PAD
+ * is a vsr_io_wire_pad whose length runs to the next block boundary; records,
+ * headers and blocks are all multiples of 8, so a PAD always fits. A header
+ * whose magic is neither RECORD nor PAD, whose CRC fails, whose generation
+ * differs, whose sequence is not the expected next one, or whose run is below
+ * the current run (the run of the record before it, raised by a successor
+ * header's run) ends the chain's
  * walk of its segment when it lies at a block boundary, and the chain goes
  * on in the successor (decisions/recovery-successor-rule);
  * inside a block such a header ends only the block, whose remaining bytes
@@ -407,7 +408,7 @@ struct vsr_io_wire_record {
     uint32_t length; /* Total bytes, multiple of 8. */
     uint64_t sequence;
     uint64_t generation;
-    uint64_t flushed; /* Durable sequence acknowledged when packed. */
+    uint64_t flushed; /* The store's durable sequence when packed. */
     uint32_t count;   /* Change descriptors following the header. */
     uint32_t run;     /* Superblock run at the time of writing. */
     uint32_t payload_crc;

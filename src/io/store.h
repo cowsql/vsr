@@ -37,8 +37,8 @@
  *     attach, guarantees this wait always ends (a
  *     seal packs a segment header at the next block boundary, possibly
  *     after a ring wrap, before the record; decisions/tail-ring);
- *   - every record carries `flushed`, the durable sequence acknowledged to
- *     the core when it was packed, and every superblock its durable_floor;
+ *   - every record carries `flushed`, the store's `durable` when it was
+ *     packed, and every superblock and segment header a durable_floor;
  *     recovery's floor F is the maximum over all of them and a scan that
  *     ends below F is damage (decisions/durable-floor). When `durable`
  *     passes the floor of the newest superblock and no record is packed within
@@ -363,7 +363,9 @@ struct vsr_io_store {
     uint64_t retained_begin;
     uint64_t readable;    /* Last packed sequence. */
     uint64_t written;     /* Last sequence whose write completed, in order. */
-    uint64_t durable;     /* Last sequence acknowledged by SYNC. */
+    uint64_t durable;     /* Last sequence acknowledged by SYNC; in replicated
+                             mode, which has none, the last one on media,
+                             until a write error. */
     uint64_t flushed;     /* Last sequence covered by a completed flush. */
     uint64_t reclaim;     /* RECLAIM floor: oldest revision still needed. */
     uint64_t reclaimed;   /* The part of it applied: a crash brings back

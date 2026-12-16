@@ -98,5 +98,6 @@ Rejected:
   change waits for the media, a crash can bring back the older base, whose
   file lacks the record.
 - Bounding the terms by the durable floor on media. It closes the residual
-  of decisions/durable-floor, but nothing is acknowledged durable in
-  replicated mode, so nothing would ever free there.
+  of decisions/durable-floor, but a slot would wait for a later record or an
+  idle write to carry the floor, where the sequence on media is enough for a
+  crash.

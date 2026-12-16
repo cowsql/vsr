@@ -171,7 +171,7 @@ enum image_state {
  * the rest of that slot, and once the chain is over every slot it did
  * not visit, is swept for floors only: every CRC-valid record of the
  * generation, wherever it lies (a torn tail, a stale segment, a freed
- * slot), carries an acknowledged durable sequence (decisions/durable-floor). */
+ * slot), carries a sequence that was on media (decisions/durable-floor). */
 enum recovery_mode {
     SCAN_CHAIN, /* Replaying; a judged range switches to SWEEP. */
     SCAN_SWEEP, /* Floors only, to the slot's end, then the successor. */
@@ -2511,18 +2511,33 @@ static void base_mark(struct vsr_io_store *store, uint64_t at)
     }
 }
 
-/* Completes the SYNCs satisfied so far, in emission order. */
+static bool replicated(const struct vsr_io_store *store)
+{
+    return store->replica->options.durability == VSR_REPLICATED;
+}
+
+static void durable_raise(struct vsr_io_store *store, uint64_t sequence)
+{
+    if (sequence > store->durable) {
+        store->durable = sequence;
+        store->packed_since_durable = 0;
+    }
+}
+
+/* Completes the SYNCs satisfied so far, in emission order. They raise the
+ * durable floor; in replicated mode, where the core issues none, the sequence
+ * on media does, until a write error (decisions/durable-floor). */
 static void syncs_settle(struct vsr_io_store *store)
 {
     uint64_t durable = durable_now(store);
 
+    if (replicated(store) && store->error == 0) {
+        durable_raise(store, durable);
+    }
     while (store->syncs_count > 0 && syncs_at(store, 0)->sequence <= durable) {
         struct vsr_io_pending_sync *sync = syncs_at(store, 0);
 
-        if (sync->sequence > store->durable) {
-            store->durable = sync->sequence;
-            store->packed_since_durable = 0;
-        }
+        durable_raise(store, sync->sequence);
         complete(store, sync->op, VSR_IO_OK, NONE, NULL);
         syncs_pop(store);
     }
@@ -5808,7 +5823,6 @@ void vsr_io_store_poll(struct vsr_io *io, uint32_t replica, uint64_t now)
 {
     struct vsr_io_replica *owner = &io->replicas[replica];
     struct vsr_io_store *store = &owner->store;
-    bool replicated = owner->options.durability == VSR_REPLICATED;
     uint64_t flush;
 
     wait_poll(store, owner->stopping != 0, now);
@@ -5824,7 +5838,8 @@ void vsr_io_store_poll(struct vsr_io *io, uint32_t replica, uint64_t now)
         }
         /* Write-behind cadence: a flush interval after the first
          * unflushed write. */
-        if (replicated && store->options.sync_mode == VSR_IO_SYNC_FDATASYNC &&
+        if (replicated(store) &&
+            store->options.sync_mode == VSR_IO_SYNC_FDATASYNC &&
             store->written > store->flushed &&
             store->flush_pending == FLUSH_NONE && store->flush_slot == NONE &&
             store->flush_deadline == VSR_NO_DEADLINE && store->error == 0) {
@@ -5855,12 +5870,15 @@ void vsr_io_store_poll(struct vsr_io *io, uint32_t replica, uint64_t now)
         syncs_settle(store);
     }
     loads_drain(store);
+    /* In durable mode the sync delay has a handle of its own. */
+    flush = vsr_io_store_deadline(store);
+    if (!replicated(store) && store->state == VSR_IO_STORE_READY) {
+        flush = store->idle_deadline;
+    }
     vsr_io_deadlines_arm(&io->deadlines, owner->deadline_sync,
-                         replicated ? VSR_NO_DEADLINE : store->flush_deadline);
-    flush = replicated ? store->flush_deadline : store->idle_deadline;
-    vsr_io_deadlines_arm(
-        &io->deadlines, owner->deadline_flush,
-        store->state == VSR_IO_STORE_READY ? flush : store->wait_deadline);
+                         replicated(store) ? VSR_NO_DEADLINE
+                                           : store->flush_deadline);
+    vsr_io_deadlines_arm(&io->deadlines, owner->deadline_flush, flush);
 }
 
 uint64_t vsr_io_store_deadline(const struct vsr_io_store *store)
