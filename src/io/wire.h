@@ -191,15 +191,15 @@ struct vsr_io_wire_log_state {
 /*
  * Message bodies by type. NULL bodies encode as length 0.
  *   PREPARE:            vsr_io_wire_prepare, then ENTRIES
- *   DO_VIEW_CHANGE, START_VIEW: LOG_STATE
- *   RECOVERY, RECOVERY_RESPONSE: vsr_io_wire_recovery, then LOG_STATE when
- *                       VSR_IO_WIRE_RECOVERY_STATE is set
+ *   START_VIEW:         LOG_STATE
+ *   DO_VIEW_CHANGE, RECOVERY, RECOVERY_RESPONSE: vsr_io_wire_recovery, then
+ *                       LOG_STATE when VSR_IO_WIRE_RECOVERY_STATE is set
  *   GET_STATE, GET_LOG: vsr_io_wire_fetch
  *   NEW_STATE, LOG, STATE_UNAVAILABLE: vsr_io_wire_state_chunk, then
  *                       LOG_STATE
  *   START_EPOCH, NEW_EPOCH: EPOCH
  *   CHECKPOINT:         CHECKPOINT
- *   READ_PROBE, READ_ACK: vsr_io_wire_nonce
+ *   START_VIEW_CHANGE, READ_PROBE, READ_ACK: vsr_io_wire_nonce
  */
 struct vsr_io_wire_prepare {
     uint64_t committed;

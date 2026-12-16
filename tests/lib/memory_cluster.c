@@ -1661,6 +1661,13 @@ void mem_node_crash(struct mem_node *node)
     }
 }
 
+void mem_node_lose_disk(struct mem_node *node)
+{
+    CHECK(node->core == NULL);
+    mem_store_lose(node->store);
+    node->snapshot_count = 0;
+}
+
 int mem_node_restart(struct mem_node *node, struct vsr_id incarnation)
 {
     CHECK(node->core == NULL &&

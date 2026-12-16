@@ -980,6 +980,17 @@ void mem_store_crash(struct mem_store *store)
     store->readable = store->durable;
 }
 
+void mem_store_lose(struct mem_store *store)
+{
+    store->durable = 0;
+    mem_store_crash(store);
+    for (size_t i = 0; i < store->checkpoint_count; i++)
+        mem_graph_destroy(store->checkpoints[i].graph);
+    free(store->checkpoints);
+    store->checkpoints = NULL;
+    store->checkpoint_count = 0;
+}
+
 void mem_store_reclaim(struct mem_store *store, uint64_t oldest)
 {
     for (size_t i = 1; i < store->capacity && i < oldest; i++) {

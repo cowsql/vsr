@@ -285,8 +285,8 @@ enum vsr_message_type {
     VSR_MSG_PREPARE,           /* number: last op; body: vsr_prepare */
     VSR_MSG_PREPARE_OK,        /* number: last prepared op; body: NULL */
     VSR_MSG_COMMIT,            /* number: commit op; body: NULL */
-    VSR_MSG_START_VIEW_CHANGE, /* number: 0; body: NULL */
-    VSR_MSG_DO_VIEW_CHANGE,    /* number: last op; body: vsr_log_state */
+    VSR_MSG_START_VIEW_CHANGE, /* number: 0; body: vsr_nonce */
+    VSR_MSG_DO_VIEW_CHANGE,    /* number: last op; body: vsr_recovery */
     VSR_MSG_START_VIEW,        /* number: last op; body: vsr_log_state */
     VSR_MSG_RECOVERY,          /* number: 0; body: vsr_recovery */
     VSR_MSG_RECOVERY_RESPONSE, /* number: last op or 0; body: vsr_recovery */
@@ -348,7 +348,7 @@ struct vsr_log_state {
 struct vsr_recovery {
     struct vsr_nonce nonce;
     const struct vsr_log_state
-        *state; /* NULL in request/non-primary response. */
+        *state; /* NULL in request/non-primary response; set in a vote. */
 };
 
 struct vsr_fetch {
