@@ -88,7 +88,8 @@ REGRESSION_TESTS = tests/regression/trim_resend \
   tests/regression/anchor_behind_applied tests/regression/reply_restore \
   tests/regression/next_epoch_before_steady \
   tests/regression/recovery_into_handoff tests/regression/view_change_minimum \
-  tests/regression/lagging_reload tests/regression/dead_backup_apply \
+  tests/regression/lagging_reload tests/regression/load_across_epochs \
+  tests/regression/dead_backup_apply \
   tests/regression/held_store_deadline tests/regression/compare_load_order \
   tests/regression/late_vote tests/regression/recovery_before_boundary \
   tests/regression/admitted_recovery tests/regression/witness_recovery \
@@ -269,6 +270,11 @@ tests_regression_lagging_reload_SOURCES = tests/regression/lagging_reload.c \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
 tests_regression_lagging_reload_LDADD = $(LIBVSR)
+tests_regression_load_across_epochs_SOURCES = \
+  tests/regression/load_across_epochs.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_load_across_epochs_LDADD = $(LIBVSR)
 tests_regression_anchor_behind_applied_SOURCES = \
   tests/regression/anchor_behind_applied.c \
   tests/lib/memory.c tests/lib/memory.h \
