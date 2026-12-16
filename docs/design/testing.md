@@ -1,18 +1,19 @@
 # Testing
 
-Covers: `tests/lib/check.h`, `tests/lib/faulty_executor.c`, `tests/lib/faulty_executor.h`, `tests/lib/io_world.c`, `tests/lib/io_world.h`, `tests/lib/memory.c`, `tests/lib/memory.h`, `tests/lib/memory_cluster.c`, `tests/lib/memory_cluster.h`, `tests/lib/pure_executor.c`, `tests/lib/pure_executor.h`, `tests/lib/random.c`, `tests/lib/random.h`
+Covers: nothing; [harnesses.md](harnesses.md) covers the harnesses and links this doc.
 Contract: `tests/README.md` (the layers, their conventions and the scheduler profiles)
-Tests: `tests/unit/memory.c`, `tests/unit/memory_watch.c`, `tests/unit/random.c`, `tests/unit/faulty_executor.c`, `tests/integration/executor_conformance.c`, `tests/unit/engine.c`
+Tests: [harnesses.md](harnesses.md) names the harnesses' own tests.
 
 ## Purpose
 
-This doc describes how vsr is tested: the test layers, the oracles each
-layer checks, the shared harnesses in `tests/lib/`, and what each layer
+This doc describes how vsr is tested: the test layers, and what each layer
 proves and what it leaves unproved. It also holds the validation matrix:
 the obligations of [model.md](model.md) and the tests that meet them.
 
 Other documents hold the rest:
 
+- [harnesses.md](harnesses.md) holds the oracles each layer checks and the
+  shared harnesses in `tests/lib/`.
 - [tests/README.md](../../tests/README.md) says how to run each layer, the
   conventions every test follows, and the seeded scheduler's arguments,
   profile flags and failure budget. This doc links it and does not repeat
@@ -81,6 +82,9 @@ CI runs `tools/docs check` on every pull request and, unless the pull
 request changes only Markdown or `docs/`, the same programs in one Clang
 build with `--enable-werror`. It runs the programs that were built even
 when others don't compile ([development.md](../development.md)).
+
+The H, S, W, E, F and X oracles that this doc cites are in
+[harnesses.md](harnesses.md) "Oracles".
 
 | Layer | Programs | Harness | Oracles |
 | --- | --- | --- | --- |
@@ -180,262 +184,6 @@ key-value application of `examples/kv.c`. `make check` runs them as tests.
 | libFuzzer | The validator, the checked arithmetic, the decoders, recovery and the scheduler take arbitrary input without a crash, and agree with their oracles | Anything in `make check` or CI: `make fuzz` runs by hand |
 | Benchmark | Nothing: it measures | Any performance bound (open/test-core-measurement) |
 | Examples | The documented walkthroughs run as narrated | Coverage beyond them |
-
-### Oracles
-
-Oracles are numbered by harness so tests and comments can cite them, for
-example "oracle H4".
-
-**In-memory host** (`tests/lib/memory_cluster.c`, over `tests/lib/memory.c`).
-H1 to H9 run inside every call that steps a core or executes or completes
-an effect; H10 runs after every round of `mem_cluster_run`, after every
-scheduler action, and wherever a test calls `mem_cluster_check`. A failure
-aborts. Most print the node, the operation and the values seen; H1, H10,
-most of H6 and H9's apply order are plain `CHECK`s, which print only file,
-line and condition.
-
-- **H1 Pins.** Every graph the core still borrows is unchanged before and
-  after every step: each outstanding effect's operation graph and each
-  accepted event's input graph, compared byte for byte with a copy taken
-  when it was pinned. Only the effect whose completion the step consumed
-  is exempt.
-- **H2 Leases and STOPPED.** A RELEASE names a lease the host accepted and
-  still holds. A core reporting STOPPED has no outstanding operation, no
-  unreleased lease, and has accepted one completion per operation it
-  emitted.
-- **H3 Mutation fences.** APPLY, SNAPSHOT_CAPTURE and SNAPSHOT_INSTALL are
-  never outstanding together, and none overlaps a READ_READY, at issue or
-  at execution.
-- **H4 Read fences.** A READ_READY names an admitted cookie, once; its
-  `applied` is at least the barrier's `min_op`, for a linearizable read at
-  least the commitment at admission, and equals the application's applied
-  position.
-- **H5 Storage shape.** Each STORE is a well-formed transaction on the
-  revision before it: appends contiguous, truncation above the commitment,
-  hard state never going back in commitment, view or epoch, a checkpoint
-  at or below the commitment, a client's result never changing. A full
-  member publishes, restores or sends a CHECKPOINT only for a snapshot it
-  holds, durably under the durable policy, and recovers only one it holds
-  durably.
-- **H6 Prerequisites.** Each operation's dependencies are in the store at
-  issue (the durable frontier under the durable policy, else the readable
-  one): APPLY's entries committed and equal to the stored ones; a SEND's
-  epoch and view not ahead of the stored hard state, NORMAL for START_VIEW,
-  RECOVERY_RESPONSE and READ_ACK, the log covering what PREPARE,
-  PREPARE_OK, START_VIEW, RECOVERY_RESPONSE, READ_ACK and EPOCH_STARTED
-  vouch for, PREPARE's entries equal to the stored ones; COMMIT,
-  START_EPOCH, NEW_EPOCH and CHECKPOINT at or below the stored commitment;
-  an executed OK REPLY matching the stored client record.
-- **H7 Retention.** A LOAD names a readable revision not yet reclaimed. A
-  RECLAIM stays at or below the readable frontier and every revision an
-  outstanding LOAD or CAPTURE names. A DROP names a snapshot this
-  incarnation holds.
-- **H8 Offers.** A DO_VIEW_CHANGE, START_VIEW, RECOVERY_RESPONSE, NEW_STATE,
-  LOG or STATE_UNAVAILABLE describes exactly one retained revision of the
-  sender's own store and incarnation: its range, commitment, views, epoch,
-  checkpoint and every entry it carries. State chunks are contiguous.
-- **H9 Execution.** Each node applies entries in op order. Across the
-  cluster and across crashes, a request (client, number) executes at one op
-  with one result; an EXECUTED reply reports that op and result; a
-  STALE_REQUEST answers only a number below the client's latest issued one.
-- **H10 Histories.** The entries each node applied, and the committed
-  entries its store's revisions hold, agree with every other node's on
-  their common prefix and with each other; neither history is ever
-  truncated, so a replay after a crash must repeat it. Each live core's
-  status agrees with the host: applied, stored and durable positions within
-  the host's, outstanding operations and leases equal to its counts.
-
-**Seeded scheduler** (`tests/fuzzy/scenario.c`), after every action:
-
-- **S1 No failure.** No live member latches a failure.
-- **S2 One primary.** Two NORMAL members in the same epoch and view name
-  the same primary.
-- **S3 Commitment never goes back.** A member's committed position never
-  decreases within an incarnation. After a restart finishes recovery, it
-  is at least the floor recorded at the crash: the durable hard state's
-  commitment, or under the replicated policy the highest position `f + 1`
-  other members reported committed.
-- **S4 Read fences.** A fence comes from the node that admitted its read
-  and satisfies `min_op`; a linearizable one covers the commitment at
-  admission and comes from the primary of its epoch and view.
-- **S5 Replies.** No command reply answers a number its client has not
-  issued. A successful CHECK_EPOCH certifies that no live current member is
-  NORMAL and STEADY in an earlier epoch.
-- **S6 Convergence.** Once faults cease (partitions healed, restartable
-  members restarted), a new request commits within 1000 rounds and every
-  member reaches the state `tests/README.md` "Failure budget" requires.
-- **S7 Quiescence.** Every fair run of the host settles within 100,000
-  actions.
-
-**I/O world** (`tests/lib/io_world.c`), as each operation arrives:
-
-- **W1 Apply order.** Each replica's APPLY batch continues at its applied
-  op plus one.
-- **W2 One history.** Every COMMAND folds into the application's 64-bit
-  digest. For each cluster the digest after an op below 8192 is the same
-  on every replica that reaches it, at APPLY and at INSTALL; CAPTURE finds
-  the application at the checkpoint's op.
-- **W3 Exactly once.** An EXECUTED reply with an 8-byte result carries the
-  digest at its op (an empty one, a control entry's, is not compared), and
-  every reply to one (cluster, client, number) carries the same op and
-  result.
-- **W4 Stream bytes.** A DATA op that breaks its stream's offset or the
-  seeded pattern marks the requester's stream (`mismatch`), which the test
-  checks; WRITTEN ops arrive in write order; an application's FETCH
-  completes OK only with its whole image, else RETRY.
-- **W5 Purity.** No executor call is made inside an armed engine call
-  (`tests/lib/pure_executor`, decisions/pure-engine-primitives); the
-  first one aborts with its name.
-- **W6 Idle replicas.** Where a test asks (`iow_check_idle_replica`), a
-  replica has no outstanding operation or lease.
-
-**Executors** (`tests/integration/executor_conformance.c`,
-`tests/unit/faulty_executor.c`):
-
-- **E1 Conformance.** Each scenario's expectations hold over every
-  executor factory, byte for byte the same test body.
-- **E2 Transparency.** At rate zero the fault wrapper injects nothing and
-  every scenario passes through it unchanged.
-- **E3 Faults.** At nonzero rates each fault kind is injected, every byte
-  still arrives once and in order, and a zero-copy result precedes its
-  NOTIF.
-
-**libFuzzer targets** (`tests/fuzzy/`); every input runs under ASan and
-UBSan, and nothing may crash:
-
-- **F1** `checked`: overflow-checked addition and multiplication are
-  symmetric and exact, and fail only on overflow, leaving the output alone.
-- **F2** `validation`: the validator refuses graphs whose counts exceed
-  their limits before traversing them.
-- **F3** `frame`: every decoder, over input split into one to four cursor
-  pieces, either refuses the bytes or yields a graph that re-encodes to
-  them (where the encoding is canonical) within the sizing functions'
-  bounds.
-- **F4** `entry`: an APPEND payload's skipped entries are measured by an
-  independent walk; an accepted entry stays within the limits and its
-  region budget and re-encodes to its own bytes.
-- **F5** `recovery`: recovery of a store image built and damaged by the
-  input agrees with an independent reading of the raw bytes, and the
-  model's log and client records read back.
-- **F6** `cluster_fuzz`: H1 to H10 and S1 to S7 under schedules the fuzzer
-  chooses.
-
-**Examples:** **X1.** Each example `CHECK`s the protocol state it narrates.
-
-### The harnesses
-
-**`check.h`** defines `CHECK(condition)`: active under `NDEBUG`, it prints
-the file, line and condition to standard error and aborts.
-
-**`random`** is PCG XSH-RR 64/32 with explicit modular arithmetic, so a
-(seed, stream) pair gives the same output on every C11 target.
-`test_random_bounded` draws without bias by rejection. It serves the
-scheduler, the fault wrapper and the unit tests' random walks; no
-randomness enters the core.
-
-**`memory`** has two parts.
-
-- A graph (`struct mem_graph`) owns allocations that die together. Its
-  clone functions copy a descriptor's whole reachable tree, scatter and
-  gather bytes included, so the host never keeps a pointer into memory the
-  core may reuse. A graph can watch the sources it was cloned from, or
-  freeze its own allocations; `mem_graph_unchanged` then compares every
-  watched byte with the copy taken. H1 rests on this.
-- The store oracle (`struct mem_store`) keeps one immutable revision per
-  transaction. A transaction is checked against the revision it extends
-  (H5) and becomes readable only as part of a contiguous prefix, so
-  out-of-order submissions wait for the ones before them. A sync makes a
-  readable prefix durable (RETRY beyond it); a crash discards every
-  revision and pending transaction after the last sync; a reclaim frees
-  revisions below its bound but the readable and durable ones. Loads honour
-  the read's count and byte bounds (FAILED when nothing fits) and copy into
-  the caller's graph, so what they return outlives reclaim and crash.
-  Checkpoints register the client table of their snapshot.
-
-**`memory_cluster`** is the deterministic in-memory host. Each node is a
-core in a heap arena, with a `mem_store`, an application, its outstanding
-effects and its accepted leases. The test selects every action
-explicitly: an event to a node (its input cloned and leased), an effect to
-execute and, separately, to complete, so a write can finish before its
-completion is reported; a message to deliver, drop or duplicate, by index.
-`mem_node_notify` injects a completion without executing its effect. An
-effect executed with a status other than OK fails without being
-performed; a STORE completes only once readable, and a SYNC or CAPTURE
-waits for its revision to be. A message to a dead node stays queued. Each
-round of `mem_cluster_run` gives every live node a drain step if runnable
-and one effect executed and completed OK, tried from a rotating start,
-then delivers the oldest message whose node takes it and runs
-`mem_cluster_check`; it stops when a round makes no progress or the action
-budget is spent, and never advances time. A crash discards the arena, the
-effects, the leases, the non-durable revisions and snapshots and resets
-the application; a restart brings up a new incarnation with RECOVER.
-Snapshots are images captured from the application, kept per cluster and
-held per node until DROP or crash. The application is pluggable through
-`struct mem_application`; the default folds each command into a rolling
-checksum and returns it as the result code with no result bytes.
-`mem_options` gives the default options: the durable policy, 1024-byte
-commands and results, 64-byte manifests; a node's output capacity starts
-at 16. The oracles are H1 to H10.
-
-**`pure_executor`** wraps any executor, counts every call, and while armed
-counts each call as a violation, remembers its name and, if asked, aborts.
-Arming nests. The engine's harnesses arm it around the four primitives
-(`vsr_io_complete`, `vsr_io_poll`, `vsr_io_submit`, `vsr_io_prepare`) and
-`io_world` also around `vsr_io_node_set`, `vsr_io_authorize` and
-`vsr_io_close`, never around setup, teardown, `vsr_io_wake` or the loop
-(decisions/pure-engine-primitives).
-
-**`faulty_executor`** wraps any executor and, from one generator seeded at
-init and drawn in a fixed order, injects what the executor contract
-permits: `-EIO` on READ, WRITE, READV, WRITEV, FSYNC and FILES_UPDATE
-completions, short counts (READ and WRITE results in whole units of the
-request's alignment, plain SENDs and RECVs shortened at submission),
-completions held for a few reaps, and CANCELs of receives. It never alters
-bytes, `user_data` or flags, never reorders what a caller relies on (one
-`user_data`, one provided buffer, a LINK chain), and never faults or
-delays a LINK chain. It reserves one `user_data`. Its tables are fixed: a
-batch over 256 records gets no submission faults, at most 1024
-completions are held, and a completion whose record has left its map of
-the last 4096 is only delayed. Its header states what a caller may assume
-of each fault. Which records it does not shorten is
-open/test-faulty-executor-coverage.
-
-**`io_world`** is a world of up to five nodes, each one engine over its own
-executor, with up to two replicas per node. Engine, payload, replica and
-tail memory sit in anonymous mappings, two banks per node, never unmapped;
-streams and fault wrappers in static arrays. It tracks up to eight
-clusters, 1024 reply records and eight streams per node and role.
-
-- *Backends.* `IOW_SIM` puts every node on one simulated world
-  ([sim.md](sim.md)), with virtual time and the world's network, disk and
-  clock faults, and 512-byte blocks. `IOW_URING` gives each node its own
-  ring in this thread, abstract `AF_UNIX` addresses, stores with 4096-byte
-  blocks and O_DIRECT in a temporary directory `iow.<pid>.XXXXXX` of the
-  working directory, which `iow_close` removes, and real time.
-- *Executor stack*, from the engine down: `pure_executor`, armed around
-  the engine calls above (W5); a hook that applies the test's
-  targeted rules (fail a matched record, make it fail in the kernel so its
-  LINK chain is cancelled, or hold its completions and release them in
-  order or newest first) and can fail a submission; optionally
-  `faulty_executor`; the simulation's handle or the ring.
-- *Application.* Each replica's caller is a digest application that answers
-  every forwarded op, keeps each lease until its RELEASE, and is checked
-  by W1 to W4. Its commands and results are 8 bytes; READ_READY completes
-  at once. CAPTURE puts the digest in the manifest; FETCH may first pull
-  the source's image over a caller stream.
-- *Crash and restart.* A crash closes the node's executor and abandons its
-  engine without another call, as a process crash would; a restart builds
-  a new executor and engine in the node's other memory bank, so a ring
-  still tearing down never shares memory with its successor, and reapplies
-  the world's addresses and authorizations (on rings, once the crashed
-  listener's address is free). The test re-attaches with RECOVER.
-- *Streams.* A request starting with `IOW_STREAM_MAGIC` names a pattern the
-  source writes (seed, length, piece size, BUFFERS or FILE writes, an early
-  CLOSE status or a refused SERVE); the requester checks every byte (W4).
-- *Helpers* open groups, commit requests, reconfigure, and run the loop
-  until a predicate holds or a span of world time passes (20 s for the
-  group helpers, which then dump the nodes and abort). `IOW_TRACE=1` prints the simulation's trace and
-  every iteration; on a failure `iow_dump_node` prints an engine's state.
 
 ### Validation obligations
 
@@ -571,35 +319,8 @@ record (`docs/design/README.md` "Open problems").
 - A program that cannot run on this machine exits 77, which Automake
   counts as a skip: the ring-dependent integration tests when no ring can
   be made, `uring_refusals` without seccomp user notification.
-- The I/O world checks every harness call's preconditions and aborts on a
-  misuse. An iteration in which the engine stays runnable for 10,000 polls,
-  or 1,000 idle iterations in a row with a past deadline (a busy loop),
-  dump the node and abort. `iow_dump_node` prints an engine's counters,
-  peers, links, replicas and snapshots, and each core's operation slots
-  and status.
 - libFuzzer writes a crashing input to `tests/fuzzy/artifacts/`; the
   target that produced it replays it.
-
-## Tests
-
-The harnesses have tests of their own:
-
-- `tests/unit/random.c` checks the generator against the published PCG32
-  reference output, and its bounded draws.
-- `tests/unit/memory.c` checks the store oracle: frontiers, atomic
-  revisions, out-of-order submission, crash, reclaim, checkpoint restore
-  and the transactions it refuses. `tests/unit/memory_watch.c` checks that
-  a watched or frozen graph detects each kind of change.
-- `tests/unit/faulty_executor.c` checks the wrapper over a two-node
-  simulated world: transparency at rate zero, each fault alone, a seeded
-  walk that keeps exactly-once delivery and an intact byte stream, and one
-  test per property its review named.
-  `tests/integration/executor_conformance.c` runs it at rate zero over both
-  executors (E2) and at nonzero rates (E3).
-- `tests/unit/engine.c` (`test_purity`) checks the purity guard itself.
-
-No test checks that the in-memory host's oracles fire on a violation,
-nor tests `tests/lib/io_world.c` apart from the tests that use it.
 
 ## Known limits
 
@@ -609,8 +330,6 @@ nor tests `tests/lib/io_world.c` apart from the tests that use it.
   kernel's timing does not.
 - Some conformance rows skip on the ring (open/test-ring-conformance-skips),
   and NAPI is never polled on a device (open/test-uring-napi-device).
-- The fault wrapper shortens only plain SENDs, RECVs, READs and WRITEs
-  (open/test-faulty-executor-coverage).
 - The step loop's skip after a blocked MESSAGE is never reached
   (open/test-engine-input-blocked-skip).
 - The scheduler's commands are 32 bytes, so under its default limits no

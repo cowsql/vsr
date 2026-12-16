@@ -13,7 +13,7 @@
 /*
  * A world of engines for the integration tests (tests/integration/engine,
  * streams, snapshots, uring_faults) and tests/regression/compare_load_order
- * (docs/design/testing.md): up to IOW_NODES nodes, each one process-like
+ * (docs/design/harnesses.md): up to IOW_NODES nodes, each one process-like
  * engine (struct vsr_io) over its own executor, running real cores
  * (vsr_init) with real stores, driven through vsr-io.h's public loop
  * exactly as a caller would.

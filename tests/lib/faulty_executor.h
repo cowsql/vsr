@@ -7,7 +7,7 @@
 #include <stdint.h>
 
 /*
- * Seeded fault-injecting wrapper executor (docs/design/testing.md). It
+ * Seeded fault-injecting wrapper executor (docs/design/harnesses.md). It
  * wraps any vsr_io_executor, forwards every record to it and, from one
  * seeded generator, injects faults the executor contract permits:
  *
