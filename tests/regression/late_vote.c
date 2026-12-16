@@ -110,11 +110,11 @@ static void pump(void)
         }
         for (size_t i = 0; i < mem_cluster_messages(g.cluster); i++) {
             uint64_t to;
-            const struct vsr_message *m = mem_cluster_message(g.cluster, i, &to);
+            const struct vsr_message *m =
+                mem_cluster_message(g.cluster, i, &to);
             if (lost(m, (uint32_t)to - 1))
                 mem_cluster_drop(g.cluster, i);
-            else if (m->view == g.held ||
-                     !mem_cluster_deliver(g.cluster, i))
+            else if (m->view == g.held || !mem_cluster_deliver(g.cluster, i))
                 continue;
             progress = true;
             break;
@@ -303,8 +303,8 @@ static void check_answers(uint32_t primary)
         for (uint64_t op = 1; op <= end; op++) {
             const struct vsr_entry *entry = stored(primary, op);
             CHECK(entry != NULL);
-            if (memcmp(&entry->request, &g.answered[k], sizeof(g.answered[k])) ==
-                0)
+            if (memcmp(&entry->request, &g.answered[k],
+                       sizeof(g.answered[k])) == 0)
                 found++;
         }
         CHECK(found == 1);

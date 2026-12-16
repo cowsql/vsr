@@ -203,6 +203,8 @@ then delivers the oldest message whose node takes it and runs
 budget is spent, and never advances time. A crash discards the arena, the
 effects, the leases, the non-durable revisions and snapshots and resets
 the application; a restart brings up a new incarnation with RECOVER.
+Between the two, `mem_node_lose_disk` also discards the synced revisions and
+snapshots, so the restart finds no store.
 Snapshots are images captured from the application, kept per cluster and
 held per node until DROP or crash. The application is pluggable through
 `struct mem_application`; the default folds each command into a rolling

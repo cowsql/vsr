@@ -1221,7 +1221,8 @@ static void test_frames(void)
     vsr_io_codec_put_frame(bytes, VSR_IO_FRAME_HELLO, 32, 0x12345678u);
     vsr_io_cursor_init_one(&cursor, bytes, 24);
     CHECK(vsr_io_codec_get_frame(&cursor, 32, &frame) == VSR_OK);
-    CHECK(frame.magic == VSR_IO_FRAME_MAGIC && frame.version == VSR_IO_WIRE_VERSION &&
+    CHECK(frame.magic == VSR_IO_FRAME_MAGIC &&
+          frame.version == VSR_IO_WIRE_VERSION &&
           frame.kind == VSR_IO_FRAME_HELLO && frame.length == 32 &&
           frame.body_crc == 0x12345678u && frame.reserved == 0);
     CHECK(vsr_io_cursor_remaining(&cursor) == 0);
@@ -1249,7 +1250,8 @@ static void test_frames(void)
             vsr_io_put_u32(copy + 4, VSR_IO_WIRE_VERSION); /* kind 0 */
             break;
         case 1:
-            vsr_io_put_u32(copy + 4, VSR_IO_WIRE_VERSION | 6u << 16); /* kind 6 */
+            vsr_io_put_u32(copy + 4,
+                           VSR_IO_WIRE_VERSION | 6u << 16); /* kind 6 */
             break;
         case 2:
             /* The wire before START_VIEW_CHANGE had a body. */

@@ -426,8 +426,8 @@ static void new_primary_selects_committed_boundary(void)
     /* One work unit per step: the witness calls for view 1 before anything
      * else. Its call starts the voting round of the new primary, whose next
      * call reaches the witness at once. */
-    for (unsigned step = 0; !queued(cluster, WITNESS + 1, BACKUP + 1,
-                                    VSR_MSG_START_VIEW_CHANGE);
+    for (unsigned step = 0;
+         !queued(cluster, WITNESS + 1, BACKUP + 1, VSR_MSG_START_VIEW_CHANGE);
          step++) {
         CHECK(step < 100);
         step_node(nodes[WITNESS]);
