@@ -448,6 +448,10 @@ stored but not yet safe can fence the replica
   `vsr_protocol_configuration` clear every peer's `sending` flag while sends
   may be outstanding
   ([open/peer-send-flag-reset](../open/peer-send-flag-reset.md)).
+- **A demoted primary may delay one APPEND.** A transfer that discards an
+  unstored proposal leaves `append_at` set, so the replica's first APPEND as
+  a backup can wait for it, at most `batch_delay_ns`
+  ([open/demoted-primary-append-delay](../open/demoted-primary-append-delay.md)).
 - **Some branches and fields are dead**: an own-install boot branch, a
   CHECKPOINT event case and fields that are never read
   ([open/protocol-unreachable-state](../open/protocol-unreachable-state.md)).
