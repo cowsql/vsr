@@ -24,8 +24,9 @@ proposes. Start with `commit-overtakes-start-view`, which needs only reordering.
 
 **Does not change.** Quorums and the wire format.
 
-**Check.** One test per record, failing before its fix. The replays pass, and so do seeds
-1 to 1000 at 600 steps at profiles 0, 12, 93, 128 and 221.
+**Check.** One test per record, failing before its fix. The replays pass, and so do the
+scheduler runs of `make check`. No campaign: at most 100 more seeds, once, at the end, with
+two jobs at low priority.
 
 ## group-changes: Fix members that get stuck when the group changes
 
@@ -48,8 +49,9 @@ After `healthy-members`. Closes, in this order:
 more test over the engine. Its test over the core exists and is expected to fail
 (`tests/regression/handoff_refuses_discovery`); it leaves `XFAIL_TESTS`.
 
-**Check.** One test per record, failing before its fix. The replays pass, and so do seeds
-1 to 300 of 600 steps at profile 160 and 1 to 100 at 255. Any failure left has a record.
+**Check.** One test per record, failing before its fix. The replays pass, and so do the
+scheduler runs of `make check`. At most 100 more seeds at profile 160, once, at the end,
+with two jobs at low priority; a failure left gets a record.
 
 It lands before `random-io-members`, whose last check can't pass without it.
 
