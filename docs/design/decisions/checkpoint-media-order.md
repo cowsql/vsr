@@ -25,7 +25,8 @@ error under CONTINUE), a held DROP can't be carried out: the media keep
 naming the old checkpoint. The module completes it `OK`, deletes nothing
 and doesn't forward it. The files stay for the next run. A snapshot
 captured or fetched after the write error is named by no record on media,
-so its DROP is carried out at once.
+so its DROP is carried out at once. If its unlink fails, the core's retry
+finds no entry that says so: it completes `OK`, and a stray file stays.
 
 A non-`OK` SNAPSHOT_SYNC fences the replica in both modes.
 

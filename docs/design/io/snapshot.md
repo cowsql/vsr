@@ -616,9 +616,11 @@ status is decided as follows.
     - a source's `CORRUPT` (invariant 6).
 - **DROP**: the unlink's `FAILED`, other than `ENOENT`, reaches the core,
   which retries the DROP. The entry is freed all the same, so the retry
-  finds an unknown id. A DROP that completed under a reader reports no
-  later unlink failure. A held DROP whose store stops writing completes
-  `OK` with its files kept.
+  finds an unknown id. If the store writes no more by then and the
+  DROP's revision is not on media, the retry completes `OK` and the file
+  stays. A DROP that completed under a reader reports no later unlink
+  failure. A held DROP whose store stops writing completes `OK` with its
+  files kept.
 - **Base loads** report to the store through `base_resume`:
   - `CORRUPT` for a missing file (the store asks only for a FULL role), an
     empty read before the file's size, a parse failure, a file that ends
