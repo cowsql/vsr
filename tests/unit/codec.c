@@ -2109,6 +2109,76 @@ static void test_segments(void)
                                    &written) == VSR_EINVAL);
 }
 
+/* The names read back: the id of a clients file with what follows it, and
+ * the suffix of a file set aside. Each name is a buffer of its size, so a
+ * read past its end is seen. */
+static void file_names(void)
+{
+    static const struct {
+        const char *name;
+        const char *rest; /* NULL: not the name of a clients file. */
+    } names[] = {
+        {"clients-0123456789abcdef00000000fedcba98", ""},
+        {"clients-0123456789abcdef00000000fedcba98.tmp", ".tmp"},
+        {"clients-0123456789abcdef00000000fedcba98a", "a"},
+        {"clients-0123456789abcdef00000000fedcba9", NULL},
+        {"clients-0123456789abcdeF00000000fedcba98", NULL},
+        {"clients-0123456789abcdef00000000fedcba9g", NULL},
+        {"client-", NULL},
+        {"clients-", NULL},
+        {"log", NULL},
+        {"", NULL},
+    };
+    static const struct {
+        const char *text;
+        uint64_t suffix; /* 0: not a suffix. */
+    } suffixes[] = {
+        {".0123456789abcdef", 0x0123456789abcdefu},
+        {".ffffffffffffffff", UINT64_MAX},
+        {".0000000000000000", 0},
+        {".0123456789abcde", 0},
+        {".0123456789abcdef0", 0},
+        {".0123456789ABCDEF", 0},
+        {"0123456789abcdef", 0},
+        {".", 0},
+        {"", 0},
+    };
+    char text[VSR_IO_ASIDE_SUFFIX_BYTES];
+
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+        size_t size = strlen(names[i].name) + 1;
+        char *name = malloc(size);
+        const char *rest = NULL;
+        struct vsr_id id = {0, 0};
+
+        CHECK(name != NULL);
+        memcpy(name, names[i].name, size);
+        CHECK(vsr_io_codec_get_clients_name(name, &id, &rest) ==
+              (names[i].rest != NULL));
+        if (names[i].rest != NULL) {
+            CHECK(id.hi == 0x0123456789abcdefu && id.lo == 0xfedcba98u);
+            CHECK(strcmp(rest, names[i].rest) == 0);
+        }
+        free(name);
+    }
+    for (size_t i = 0; i < sizeof(suffixes) / sizeof(suffixes[0]); ++i) {
+        size_t size = strlen(suffixes[i].text) + 1;
+        char *copy = malloc(size);
+        uint64_t suffix = 0;
+
+        CHECK(copy != NULL);
+        memcpy(copy, suffixes[i].text, size);
+        CHECK(vsr_io_codec_get_aside_suffix(copy, &suffix) ==
+              (suffixes[i].suffix != 0));
+        free(copy);
+        if (suffixes[i].suffix != 0) {
+            CHECK(suffix == suffixes[i].suffix);
+            vsr_io_codec_aside_suffix(suffix, text);
+            CHECK(strcmp(text, suffixes[i].text) == 0);
+        }
+    }
+}
+
 static void test_clients_file(void)
 {
     const struct vsr_limits *limits = &limit_sets[2];
@@ -2129,6 +2199,7 @@ static void test_clients_file(void)
                               name);
     CHECK(strcmp(name, "clients-0123456789abcdef00000000fedcba98") == 0);
     CHECK(strlen(name) + 1 == VSR_IO_CLIENTS_NAME_BYTES);
+    file_names();
 
     arena_reset();
     builder_init(&b, limits, 2, -1);

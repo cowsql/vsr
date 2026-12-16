@@ -176,8 +176,8 @@ unless it is `CLOSED`, and the engine completes a second RECOVERY LOAD
 - `OPENING`: an OPENAT of the directory, then one of `<path>/log`, each
   into a registered file slot. The directory's (`dir_slot`) stays open
   until the detach. An existing log goes to `RECOVERING`, a missing one
-  (`ENOENT`) to `CREATING`, once the clients files left without it are
-  judged. Any other error, or a path too long, fences.
+  (`ENOENT`) to `SETTING_ASIDE` under RECOVER and to `CREATING` under NEW
+  and JOIN. Any other error, or a path too long, fences.
 - `CREATING`: the log is made as `<path>/log.tmp`
   ([store-format.md](store-format.md) "Recovery", "Creation"), its first
   segment's header through the write planner, and renamed to `log`. The
@@ -187,17 +187,20 @@ unless it is `CLOSED`, and the engine completes a second RECOVERY LOAD
   (decisions/recover-missing-log).
 - `RECOVERING`: recovery of an existing log, under every start mode
   ([store-format.md](store-format.md) "Recovery"). It fsyncs the directory
-  too. It ends `READY`, fenced, or, once a damaged log is set aside under
-  RECOVER, `CREATING`.
+  too. It ends `READY`, fenced, or, for a damaged log under RECOVER, in
+  `SETTING_ASIDE`.
+- `SETTING_ASIDE`: the directory is listed, what is left of a log renamed
+  ([store-open.md](store-open.md) "Setting a log aside"), and the RECOVERY
+  load completed. It goes to `CREATING`.
 - `READY`: serving.
 - `FAILED`: fenced.
 
-A shortage ends none of the first three: the store waits and tries again
+A shortage ends none of them before `READY`: the store waits and tries again
 ([store-open.md](store-open.md) "Shortages and errors").
 
 STOREs and SYNCs are accepted while `CREATING` and wait until the store
 is `READY`. LOADs are answered at once. RECLAIM needs `READY`. In
-`CLOSED`, `OPENING` and `RECOVERING` every op is `EINVAL`. In `FAILED`
+`CLOSED`, `OPENING`, `RECOVERING` and `SETTING_ASIDE` every op is `EINVAL`. In `FAILED`
 every op completes `FAILED` at once.
 
 `vsr_io_store_close` returns `EBUSY` while a write, a flush, a superblock
