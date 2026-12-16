@@ -2558,6 +2558,18 @@ void iow_sync_root(struct iow_node *n)
     CHECK(caller_record(n, &sqe) == 0);
 }
 
+void iow_unlink(struct iow_node *n, const char *path)
+{
+    struct vsr_io_sqe sqe;
+
+    CHECK(iow.backend == IOW_SIM);
+    memset(&sqe, 0, sizeof(sqe));
+    sqe.opcode = VSR_IO_SQE_UNLINKAT;
+    sqe.fd = VSR_SIM_ROOT;
+    sqe.addr = path;
+    CHECK(caller_record(n, &sqe) == 0);
+}
+
 void iow_caller_file(struct iow_node *n)
 {
     struct vsr_io_sqe sqe;
