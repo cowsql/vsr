@@ -669,8 +669,8 @@ static void change_option(struct vsr_io_replica_options *o, uint32_t refused)
         o->core.replica = o->core.replica % o->core.seed->count + 1;
         break;
     case VSR_IO_STORE_REFUSED_DURABILITY:
-        o->core.durability = o->core.durability == VSR_DURABLE ? VSR_REPLICATED
-                                                               : VSR_DURABLE;
+        o->core.durability =
+            o->core.durability == VSR_DURABLE ? VSR_REPLICATED : VSR_DURABLE;
         break;
     case VSR_IO_STORE_REFUSED_BLOCK_BYTES:
         store->block_bytes /= 2;
@@ -766,7 +766,7 @@ static void test_options(void)
         open_world(3, 20 + d, durabilities[d]);
         iow.request_bytes = 256;
         iow.limits.message_bytes = 2048; /* Holds the larger manifest. */
-        iow.block_bytes = 1024; /* Half of it is a block size too. */
+        iow.block_bytes = 1024;          /* Half of it is a block size too. */
         g = open_group(3);
         checkpoint_group(&g);
         app = g.apps[0] == iow_group_primary(&g) ? g.apps[1] : g.apps[0];
