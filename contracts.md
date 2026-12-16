@@ -127,9 +127,17 @@ shortage as `VSR_IO_FAILED`, as before.
 
 ## 5. The path of damage (`src/io/store.c`)
 
-Until a log can be set aside, every verdict of damage ends the RECOVERY load
-`CORRUPT` in every start mode, as today. The change that sets a log aside
-gathers the verdicts in one private function, which takes the
-`enum vsr_io_store_damage`: it ends the load `CORRUPT` under NEW and JOIN, and
-starts "Setting a log aside" under RECOVER. The change that installs the image
-early calls the same function.
+Every verdict of damage goes through one private function,
+`recovery_damaged(store, enum vsr_io_store_damage)`: it ends the load `CORRUPT`
+under NEW and JOIN, and starts "Setting a log aside" under RECOVER. The change
+that installs the image early calls it with `VSR_IO_STORE_DAMAGED_IMAGE`,
+which nothing sets before. It expects the state RECOVERING and no record out.
+
+## 6. The directory pass (`src/io/store.c`)
+
+There is one pass, `struct vsr_io_listing` in `src/io/store.h`:
+`listing_start`, `prepare_listing`, `listing_clients` (the next clients file;
+it counts the files set aside on the way) and `listing_publish`, which gives
+the status the count and the suffixes of a whole pass. The change that removes
+strays uses it in every open that doesn't list yet, so `aside_files` and
+`aside` are right after any start that went as far as its listing.
