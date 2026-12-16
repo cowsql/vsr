@@ -155,6 +155,17 @@ new entry fails after enough of them.
 - **No RESTORE of the checkpoint that is already published**, held locally and
   on media, in an unchanged role: the image is installed and the suffix
   replayed.
+- **A recovery keeps what its own log holds.** When the source offers a newer
+  checkpoint than the local one, but the replica's log holds the very entry that
+  checkpoint closes with, its role doesn't change, and its own checkpoint is
+  there (held locally and on media, or none at all with a log from op 1), it
+  installs its own and replays its own log, with no RESTORE. Other transfers
+  already keep their prefix so (`anchor_retained`); a recovery doesn't, because
+  it rebuilds. The reason is room: a RESTORE drops the client records above its
+  op, and the replay stores them all again, up to two records for each op, while
+  the entries above it keep every slot. A member whose captures failed for a
+  while, so that the group's checkpoint is newer than its own, would fill its
+  log by one restart.
 
 Rejected: setting a full but undamaged log aside. In a group of one it is the
 only copy. Also moving live records to new segments inside the store: it breaks
@@ -191,6 +202,10 @@ All sizes are worst cases from the core's limits.
   the disk may be full.
 - **Need**: `reserve` + `apply` for each op of the log whose result isn't stored.
   A witness stores no results and has none to count.
+
+A RESTORE below results that are stored raises the need at once, by more than it
+frees. No arithmetic can keep room for that, so the core doesn't issue one
+(section 3, the last rule).
 
 Entries the log takes = (guaranteed room − need) / `entry`, at least 0, and never
 more than the rows left in the op index (`max_entries`). The store reports 0
@@ -262,11 +277,19 @@ tried again as today, so a replica whose disk is too full for the snapshot waits
 there. That is better than going on: each start that skipped it would eat the
 reserve, and then the log is full for good.
 
-**A transfer that doesn't fit, with nothing to capture** (a recovery has applied
-nothing yet): if the source offers a newer checkpoint than the local one, the
-replica adopts it instead of keeping its own prefix, which empties its log. If
-not, it gives up the selection and asks again after `retry_ns`: a source that is
-as full takes its own checkpoint meanwhile.
+**A recovery that doesn't fit** has applied nothing yet, so there is nothing to
+capture at first.
+
+- If its recovered commitment is past its own checkpoint, it installs its own
+  checkpoint and replays its own log through that commitment before it fetches
+  more. The results are stored already, so this takes no room. Then there is
+  something to capture: it takes its checkpoint, the log empties, and the fetch
+  goes on.
+- If not, there are no stored results to lose. When the source offers a newer
+  checkpoint than the local one, the replica adopts it instead of keeping its own
+  prefix, which empties its log. When it doesn't, the replica gives up the
+  selection and asks again after `retry_ns`: a source that is as full takes its
+  own checkpoint meanwhile.
 
 A witness has no state to capture. It frees by the full members' checkpoints, as
 today, and takes no entries until then.
