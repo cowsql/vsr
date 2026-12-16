@@ -29,7 +29,9 @@ finds no entry that says so: it completes `OK`, and a stray file stays.
 
 In both modes a SNAPSHOT_SYNC that ends `RETRY` costs the image alone
 (decisions/snapshot-sync-and-drop); any other non-`OK` one fences the
-replica.
+replica. The DROP of that lost image is carried out at once, in both modes,
+when this run captured it or transferred it in a FETCH. One that a FETCH found
+already here waits like any other.
 
 Why:
 
@@ -40,6 +42,12 @@ Why:
 - The host already applies a RECLAIM only as far as the media
   (decisions/freeing-floor). The DROP follows the same rule, with the
   revision the core knows and the progress the host knows.
+
+- No STORE ever named a lost image that this run made, so no revision a crash
+  brings back needs it. Its DROP names the safe revision all the same, and
+  holding it would keep the image's space for as long as the store's writes
+  fail, perhaps for want of that space. A file found already here may be one
+  that an older revision names.
 
 Rejected:
 

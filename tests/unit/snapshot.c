@@ -212,6 +212,7 @@ struct engine {
     int fail_read;        /* Pool-buffer reads of clients files. */
     uint32_t fail_more;   /* How often the fault hit repeats after that. */
     bool fail_clients;    /* fail_open spares the store's own files. */
+    bool fail_rest;       /* fail_read spares a read of the file's start. */
     uint32_t short_reads; /* The next such reads return half. */
     bool long_read; /* The next such read claims a page more than asked. */
     int fail_fsync;
@@ -219,6 +220,7 @@ struct engine {
     int fail_rename;
     int fail_unlink;
     int fail_log_read;     /* Pool-buffer reads of the log. */
+    int fail_log_write;    /* The store's writes, as long as it is set. */
     bool short_write;      /* The next pool-buffer write stops halfway. */
     bool short_log_read;   /* The next pool-buffer log read returns 8. */
     bool hold_pool_writes; /* Pool-buffer writes are held. */
@@ -616,6 +618,10 @@ static bool dir_apply(struct engine *e, const struct vsr_io_sqe *sqe,
         if (!pool && e->hold_log_writes) {
             return false;
         }
+        if (!pool && e->fail_log_write != 0) {
+            *result = e->fail_log_write;
+            return true;
+        }
         if (pool && e->fail_write != 0) {
             *result = e->fail_write;
             e->fail_write = 0;
@@ -661,14 +667,17 @@ static bool dir_apply(struct engine *e, const struct vsr_io_sqe *sqe,
         }
         f->reads++;
         if (pool && strcmp(f->name, DIRECTORY "/log") != 0 &&
-            e->fail_read != 0) {
+            e->fail_read != 0 && !(e->fail_rest && sqe->offset == 0)) {
             *result = fault_take(e, &e->fail_read);
             return true;
         }
         if (pool && strcmp(f->name, DIRECTORY "/log") != 0 &&
             e->short_reads > 0) {
             e->short_reads--;
-            *result = (int32_t)(sqe->length / 2); /* What a retry overwrites. */
+            *result = (int32_t)(sqe->length / 2);
+            CHECK(sqe->offset + sqe->length / 2 <= f->size);
+            memcpy(mutable_of(sqe->addr), f->data + sqe->offset,
+                   sqe->length / 2);
             return true;
         }
         if (pool && strcmp(f->name, DIRECTORY "/log") != 0 && e->long_read &&
@@ -3809,8 +3818,7 @@ static void test_capture_failures(void)
 /* SYNC: the file's fdatasync then the directory's fsync, forwarded to the
  * caller at once; the core hears OK only when both halves are durable, and
  * the directory model keeps the file across a crash. A file without a
- * kept slot is opened, synced and closed. Failures of either half are
- * reported, never retried. */
+ * kept slot is opened, synced and closed. */
 static void test_sync(void)
 {
     struct engine *a;
@@ -3852,15 +3860,16 @@ static void test_sync(void)
      * (kept slot and transient one), the directory's. */
     joint_run(a, VSR_OP_SNAPSHOT_SYNC, y, VSR_IO_FAILED, VSR_IO_FAILED);
     CHECK(entry_of(a, y)->state == VSR_IO_SNAPSHOT_WRITTEN);
-    a->fail_fsync = -EIO;
+    a->fail_fsync = -EBADF;
     joint_run(a, VSR_OP_SNAPSHOT_SYNC, y, VSR_IO_OK, VSR_IO_FAILED);
-    a->fail_fsync = -EIO;
+    a->fail_fsync = -EROFS;
     joint_run(a, VSR_OP_SNAPSHOT_SYNC, x, VSR_IO_OK, VSR_IO_FAILED);
     CHECK(file->refs == 0 && entry_of(a, x)->state == VSR_IO_SNAPSHOT_WRITTEN);
-    a->fail_fsync_dir = -EIO;
+    a->fail_fsync_dir = -EBADF;
     joint_run(a, VSR_OP_SNAPSHOT_SYNC, y, VSR_IO_OK, VSR_IO_FAILED);
-    a->fail_open = -EMFILE;
+    a->fail_open = -EACCES;
     joint_run(a, VSR_OP_SNAPSHOT_SYNC, x, VSR_IO_OK, VSR_IO_FAILED);
+    CHECK(a->store->waiting == 0);
     joint_run(a, VSR_OP_SNAPSHOT_SYNC, y, VSR_IO_OK, VSR_IO_OK);
     CHECK(entry_of(a, y)->state == VSR_IO_SNAPSHOT_DURABLE);
     expect_idle(a);
@@ -3909,7 +3918,7 @@ static void test_sync(void)
     /* A SYNC arriving while base_track releases the previous latest
      * capture's kept slot: before the CLOSE is issued it cancels the
      * release and syncs through the kept slot; with the CLOSE in flight it
-     * follows it (a RETRY would fence the replica). */
+     * follows it (a RETRY would cost the image). */
     for (uint32_t variant = 0; variant < 2; ++variant) {
         struct vsr_id prev = a->store->last_capture;
         const struct vsr_io_snapshot *entry = entry_of(a, prev);
@@ -4303,6 +4312,180 @@ static void test_drop_unrecorded(void)
     expect_core(b, op, VSR_IO_OK);
     CHECK(entry_of(b, x) == NULL && file_closed(b, x));
     expect_no_core(b);
+    expect_idle(b);
+}
+
+/* A SYNC that fails for a reason that can pass, in either half, ends RETRY:
+ * the file's fdatasync through its kept slot or a transient one, whose open
+ * may fail too, the directory's fsync, or the application. FAILED of either
+ * half wins. The status names the errno of the library's failure until a SYNC
+ * of it succeeds; a capture in between doesn't change it. */
+static void test_sync_retry(void)
+{
+    static const int errors[] = {-EIO, -ENOSPC, -EMFILE};
+    struct engine *a;
+    struct vsr_id x;
+    struct vsr_id y;
+
+    (void)fresh_store(&a, 183, 2);
+    x = capture(a); /* Its slot is released. */
+    y = capture(a);
+    settle();
+    CHECK(entry_of(a, x)->file_slot < 0 && entry_of(a, y)->file_slot >= 0);
+    for (uint32_t i = 0; i < 4 * 3; ++i) {
+        int error = errors[i % 3];
+        int *fault = i / 3 == 0   ? &a->fail_open
+                     : i / 3 == 3 ? &a->fail_fsync_dir
+                                  : &a->fail_fsync;
+        struct vsr_id id = i / 3 < 2 ? x : y;
+        struct vsr_id z;
+
+        *fault = error;
+        joint_run(a, VSR_OP_SNAPSHOT_SYNC, id, VSR_IO_OK, VSR_IO_RETRY);
+        CHECK(a->store->waiting == -error && a->store->error == 0);
+        CHECK(a->store->state == VSR_IO_STORE_READY);
+        CHECK(entry_of(a, id)->state == VSR_IO_SNAPSHOT_WRITTEN);
+        *fault = error;
+        joint_run(a, VSR_OP_SNAPSHOT_SYNC, id, VSR_IO_RETRY, VSR_IO_RETRY);
+        *fault = error;
+        joint_run(a, VSR_OP_SNAPSHOT_SYNC, id, VSR_IO_FAILED, VSR_IO_FAILED);
+        *fault = -EBADF;
+        joint_run(a, VSR_OP_SNAPSHOT_SYNC, id, VSR_IO_RETRY, VSR_IO_FAILED);
+        joint_run(a, VSR_OP_SNAPSHOT_DROP, x, VSR_IO_OK, VSR_IO_OK);
+        z = capture(a);
+        settle();
+        CHECK(a->store->waiting == -error);
+        x = y;
+        y = z;
+        joint_run(a, VSR_OP_SNAPSHOT_SYNC, y, VSR_IO_RETRY, VSR_IO_RETRY);
+        CHECK(a->store->waiting == 0); /* The library's half worked. */
+        joint_run(a, VSR_OP_SNAPSHOT_SYNC, y, VSR_IO_OK, VSR_IO_OK);
+        expect_idle(a);
+    }
+    engine_crash(a);
+}
+
+/* A CAPTURE or a FETCH whose file can't be written for a reason that can pass
+ * fails as ever, for the core to take it again, and the status names the
+ * errno until one of either writes its file whole. */
+static void test_write_waiting(void)
+{
+    struct vsr_id x = fetch_setup(184, 4);
+    struct engine *b = &world.engines[1];
+
+    for (uint32_t step = 0; step < 6; ++step) {
+        bool fetched = step >= 3;
+        struct task_holder h;
+        uint64_t op;
+
+        b->fail_clients = true;
+        *(step % 3 == 0   ? &b->fail_open
+          : step % 3 == 1 ? &b->fail_write
+          : fetched       ? &b->fail_rename
+                          : &b->fail_write) = -ENOSPC;
+        if (fetched) {
+            fetch_fails(b, x, VSR_IO_FAILED);
+        } else {
+            struct vsr_id id = capture_begin(b, &h, &op);
+
+            task_result(&h, id);
+            caller_done(b, op, VSR_IO_OK, &h.checkpoint);
+            settle();
+            expect_core(b, op, VSR_IO_FAILED);
+        }
+        CHECK(b->store->waiting == ENOSPC && b->store->error == 0);
+        if (step % 2 == 0) {
+            fetch(b, x, 1);
+            CHECK(b->store->waiting == 0);
+            joint_run(b, VSR_OP_SNAPSHOT_DROP, x, VSR_IO_OK, VSR_IO_OK);
+        } else {
+            struct vsr_id id = capture(b);
+
+            CHECK(b->store->waiting == 0);
+            joint_run(b, VSR_OP_SNAPSHOT_DROP, id, VSR_IO_OK, VSR_IO_OK);
+        }
+        expect_idle(b);
+    }
+}
+
+/* In replicated mode, while the store's writes fail: the DROP of an image
+ * whose SYNC ended RETRY, captured here or transferred, waits for no
+ * revision, since none ever named it, and frees its file. Those of a
+ * published snapshot, synced again in vain or not, and of a lost one whose
+ * FETCH found the file here, wait for the revision they name. */
+static void test_drop_lost(void)
+{
+    struct engine *a = &world.engines[0];
+    struct engine *b = &world.engines[1];
+    struct vsr_id found = fetch_setup(185, 4);
+    struct vsr_id fetched = capture(a);
+    struct vsr_id published[2];
+    struct task_holder h[3];
+    uint64_t ops[3];
+    uint64_t s;
+
+    b->replica->options.durability = VSR_REPLICATED;
+    for (uint32_t i = 0; i < 2; ++i) {
+        published[i] = capture(b);
+        joint_run(b, VSR_OP_SNAPSHOT_SYNC, published[i], VSR_IO_OK, VSR_IO_OK);
+        store_run(b, txn_publish(b, b->store->readable + 1, published[i], 5));
+    }
+    fetch(b, found, 1);
+    fetch(b, found, 1); /* Found here. */
+    world_advance(200 * WAIT_MS);
+    settle();
+    CHECK(vsr_io_store_media(b->store, b->store->readable) == VSR_IO_OK);
+    b->fail_log_write = -ENOSPC;
+    s = b->store->readable + 1;
+    store_run(b, txn_append(b, s, 1, 8));
+    CHECK(vsr_io_store_media(b->store, s) == VSR_IO_RETRY);
+    for (uint32_t i = 0; i < 4; ++i) {
+        struct vsr_id id;
+        struct task_holder lost;
+        uint64_t op;
+
+        if (i == 3) {
+            id = fetched;
+            fetch(b, id, 1);
+        } else {
+            id = capture(b);
+        }
+        *(i == 0 ? &b->fail_fsync : &b->fail_fsync_dir) = i == 2 ? 0 : -EIO;
+        joint_run(b, VSR_OP_SNAPSHOT_SYNC, id,
+                  i == 2 ? VSR_IO_RETRY : VSR_IO_OK, VSR_IO_RETRY);
+        op = drop_start(b, &lost, id, s);
+        settle();
+        drop_finish(b, id, op);
+        CHECK(vsr_io_store_media(b->store, s) == VSR_IO_RETRY);
+    }
+    b->fail_fsync = -EIO;
+    joint_run(b, VSR_OP_SNAPSHOT_SYNC, found, VSR_IO_OK, VSR_IO_RETRY);
+    b->fail_fsync = -EIO;
+    joint_run(b, VSR_OP_SNAPSHOT_SYNC, published[0], VSR_IO_OK, VSR_IO_RETRY);
+    ops[0] = drop_start(b, &h[0], published[0], s);
+    ops[1] = drop_start(b, &h[1], published[1], s);
+    ops[2] = drop_start(b, &h[2], found, s);
+    for (uint32_t i = 0; i < 4; ++i) {
+        world_advance(1000 * WAIT_MS);
+        settle();
+        CHECK(forwarded_count(b, VSR_IO_OP_CORE) == 0);
+        expect_no_core(b);
+    }
+    CHECK(clients_file(b, published[0], false) != NULL &&
+          clients_file(b, published[1], false) != NULL &&
+          clients_file(b, found, false) != NULL);
+    b->fail_log_write = 0;
+    for (uint32_t i = 0; i < 3; ++i) {
+        world_advance(1000 * WAIT_MS);
+        settle();
+    }
+    CHECK(vsr_io_store_media(b->store, s) == VSR_IO_OK);
+    for (uint32_t i = 0; i < 3; ++i) {
+        CHECK(forwarded_core(b, VSR_OP_SNAPSHOT_DROP, ops[i]) != NULL);
+        caller_done(b, ops[i], VSR_IO_OK, NULL);
+    }
+    settle();
+    expect_cores(b, ops, 3, VSR_IO_OK);
     expect_idle(b);
 }
 
@@ -5116,12 +5299,11 @@ static void test_base_loads(void)
  * fences the store: a missing file on a FULL replica, a bad header, a
  * record longer than result_bytes or past the file's end, a bad CRC, a
  * wrong trailer count, bytes after the trailer, a file shorter than its
- * header (CORRUPT); a read error, a shortage at any step (a running store
- * doesn't wait it out) or a table without room (FAILED); a
- * record contradicting the table (CORRUPT). Nothing stays open. */
+ * header (CORRUPT); at any step an error that no wait ends, or a table
+ * without room (FAILED); a record contradicting the table (CORRUPT). Nothing stays open. */
 static void test_load_failures(void)
 {
-    for (uint32_t fault = 0; fault < 18; ++fault) {
+    for (uint32_t fault = 0; fault < 16; ++fault) {
         struct engine *e;
         struct vsr_id id = {0xC0DE, 0x100 + fault};
         struct craft craft;
@@ -5134,23 +5316,15 @@ static void test_load_failures(void)
         case 0: /* Missing. */
             break;
         case 1: /* Read error. */
-            e->fail_read = -EIO;
+            e->fail_read = -EBADF;
             expected = VSR_IO_FAILED;
             break;
-        case 14: /* A shortage: only a recovery waits it out. */
-            e->fail_open = -EMFILE;
+        case 14:
+            e->fail_open = -EACCES;
             expected = VSR_IO_FAILED;
             break;
         case 15:
-            e->fail_stat = -ENOMEM;
-            expected = VSR_IO_FAILED;
-            break;
-        case 16:
-            e->fail_read = -EAGAIN;
-            expected = VSR_IO_FAILED;
-            break;
-        case 17: /* Another media error. */
-            e->fail_read = -ENODATA;
+            e->fail_stat = -EROFS;
             expected = VSR_IO_FAILED;
             break;
         case 2: /* Bad record CRC (the trailer's crc resealed). */
@@ -5528,11 +5702,13 @@ static uint64_t recovery_open(struct engine **out, struct vsr_id x)
     return store_open(b, VSR_START_RECOVER);
 }
 
-/* Settles and moves the clock to the end of each wait of b's open, counted;
- * the waits show `waiting` in the status and last 10 ms, then twice as long
- * each time, up to 1 s. */
-static uint32_t settle_waits(struct engine *b, int32_t waiting)
+/* Settles and moves the clock to the end of each of b's waits of `kind`,
+ * counted; they show `waiting` in the status and last 10 ms, then twice as
+ * long each time, up to 1 s. */
+static uint32_t settle_waits(struct engine *b, enum vsr_io_store_wait_kind kind,
+                             int32_t waiting)
 {
+    const struct vsr_io_store_delay *wait = &b->store->waits[kind];
     uint64_t delay = 10 * WAIT_MS;
     uint32_t waits = 0;
 
@@ -5542,18 +5718,19 @@ static uint32_t settle_waits(struct engine *b, int32_t waiting)
 
         settle();
         vsr_io_store_status(b->store, &status);
-        if (!vsr_io_store_waiting(b->store)) {
+        if (wait->state == 0) {
             CHECK(status.waiting == 0);
             return waits;
         }
         CHECK(status.waiting == waiting);
-        deadline = vsr_io_store_deadline(b->store);
-        CHECK(b->io->deadlines.entries[DEADLINE_FLUSH].when == deadline);
+        deadline = wait->deadline;
+        CHECK(b->io->deadlines.entries[DEADLINE_FLUSH].when ==
+              vsr_io_store_deadline(b->store));
         CHECK(deadline == world.now + delay);
         delay = delay < 500 * WAIT_MS ? 2 * delay : 1000 * WAIT_MS;
         world_advance(deadline - 1 - world.now);
         settle();
-        CHECK(vsr_io_store_waiting(b->store)); /* Not before. */
+        CHECK(wait->state != 0); /* Not before. */
         world_advance(1);
         waits++;
         CHECK(waits < 100);
@@ -5597,7 +5774,8 @@ static void test_recovery_waits(void)
               : step == 1 ? &b->fail_stat
                           : &b->fail_read) = error;
             b->fail_more = shortage ? 19 : 0;
-            CHECK(settle_waits(b, -error) == (shortage ? 20 : 0));
+            CHECK(settle_waits(b, VSR_IO_STORE_WAIT_OPEN, -error) ==
+                  (shortage ? 20 : 0));
             if (shortage) {
                 CHECK(expect_loaded(b, op, VSR_IO_OK, &lease) != NULL);
                 release_lease(b, lease);
@@ -5623,7 +5801,8 @@ static void test_recovery_waits(void)
                 b->fail_read = media[i];
                 b->fail_more = failures - 1;
             }
-            CHECK(settle_waits(b, is_short ? EIO : -media[i]) == 3);
+            CHECK(settle_waits(b, VSR_IO_STORE_WAIT_OPEN,
+                               is_short ? EIO : -media[i]) == 3);
             if (failures == 3) {
                 CHECK(expect_loaded(b, op, VSR_IO_OK, &lease) != NULL);
                 release_lease(b, lease);
@@ -5672,6 +5851,102 @@ static void test_recovery_waits(void)
         CHECK(expect_loaded(b, op, VSR_IO_OK, &lease) != NULL);
         release_lease(b, lease);
         expect_idle(b);
+        engine_crash(b);
+    }
+}
+
+/* A file that a held RESTORE needs and that can't be read for a reason that
+ * can pass, at its OPENAT, its STATX, its first READ or a later one: the
+ * RESTORE stays held, the file is loaded again from its start after each
+ * delay, and the RESTORE is packed once it was read. Example: 6 failed reads
+ * of the same range, more than a recovery allows. Nothing of the file stays
+ * open during a delay. A missing file still fails it, a wait before or not. */
+static void test_load_again(void)
+{
+    static const int errors[] = {-EIO, -EMFILE, -ENOMEM};
+
+    for (uint32_t i = 0; i < 3 * 4; ++i) {
+        struct vsr_id x = fetch_setup(160 + i, 8);
+        struct engine *b = &world.engines[1];
+        int error = errors[i % 3];
+        uint32_t step = i / 3;
+        uint32_t refs;
+        uint64_t op;
+
+        fetch(b, x, 1);
+        joint_run(b, VSR_OP_SNAPSHOT_SYNC, x, VSR_IO_OK, VSR_IO_OK);
+        refs = pool_refs(b);
+        b->fail_clients = true;
+        b->fail_more = 5;
+        op = submit(b, txn_restore(b, 2, x, 5, VSR_MEMBER_FULL));
+        if (step == 3) {
+            b->fail_rest = true;
+            b->short_reads = 7; /* The first read of each try. */
+        }
+        *(step == 0   ? &b->fail_open
+          : step == 1 ? &b->fail_stat
+                      : &b->fail_read) = error;
+        settle();
+        expect_no_store(b);
+        CHECK(b->store->state == VSR_IO_STORE_READY);
+        CHECK(clients_file(b, x, false)->refs == 0 && pool_refs(b) == refs);
+        CHECK(settle_waits(b, VSR_IO_STORE_WAIT_FILE_LOAD, -error) == 6);
+        expect_store(b, op, VSR_IO_OK);
+        CHECK(b->store->base_slot == entry_of(b, x)->file_slot);
+        CHECK(b->store->clients_count == 8);
+        expect_client_record(b, 0);
+        expect_client_record(b, 7);
+        expect_idle(b);
+    }
+    {
+        struct engine *e;
+        struct vsr_id id = {0xC0DE, 0x300};
+        uint64_t sequence = fresh_store(&e, 180, 0);
+        uint64_t op;
+
+        e->fail_clients = true;
+        e->fail_open = -EMFILE;
+        op = submit(e, txn_restore(e, sequence, id, 5, VSR_MEMBER_FULL));
+        settle();
+        expect_no_store(e);
+        world_advance(10 * WAIT_MS);
+        settle();
+        expect_store(e, op, VSR_IO_CORRUPT);
+        CHECK(e->store->state == VSR_IO_STORE_FAILED && e->store->waiting == 0);
+        expect_idle(e);
+        engine_crash(e);
+    }
+}
+
+/* A replica that stops while a RESTORE waits for its file: the file is loaded
+ * once more at once, and the RESTORE is packed or fails with the store. */
+static void test_load_stop(void)
+{
+    for (uint32_t works = 0; works < 2; ++works) {
+        struct vsr_id x = fetch_setup(181 + works, 8);
+        struct engine *b = &world.engines[1];
+        uint32_t refs;
+        uint64_t op;
+
+        fetch(b, x, 1);
+        joint_run(b, VSR_OP_SNAPSHOT_SYNC, x, VSR_IO_OK, VSR_IO_OK);
+        refs = pool_refs(b);
+        b->fail_read = -EIO;
+        b->fail_more = works != 0 ? 0 : 100;
+        op = submit(b, txn_restore(b, 2, x, 5, VSR_MEMBER_FULL));
+        settle();
+        expect_no_store(b);
+        CHECK(b->store->waiting == EIO);
+        b->replica->stopping = 1;
+        settle();
+        expect_store(b, op, works != 0 ? VSR_IO_OK : VSR_IO_FAILED);
+        expect_no_store(b);
+        CHECK(b->store->waiting == 0 &&
+              b->store->error == (works != 0 ? 0 : -EIO));
+        expect_idle(b);
+        CHECK(pool_refs(b) == refs);
+        CHECK(vsr_io_snapshots_close(b->io, REPLICA) == VSR_OK);
+        CHECK(vsr_io_store_close(b->store) == VSR_OK);
         engine_crash(b);
     }
 }
@@ -6213,7 +6488,7 @@ static void test_review_release_cold_read(void)
  * step that takes the read's completion answers the load with its record
  * and issues the CLOSE; the unlink and the DROP's completion follow.
  * store.base_slot is `before` until that step and `after` from it on. A
- * load of the dropped file `queued` behind the read (0: none) is FAILED,
+ * load of the dropped file `queued` behind the read (0: none) ends RETRY,
  * not read through the slot being closed. */
 static void drop_under_read(struct engine *e, struct vsr_id x, uint64_t load_op,
                             uint64_t queued, int32_t before, int32_t after)
@@ -6251,7 +6526,7 @@ static void drop_under_read(struct engine *e, struct vsr_id x, uint64_t load_op,
     CHECK(record->request.client.hi == 0x43 && record->op == 23);
     release_lease(e, lease);
     if (queued != 0) {
-        (void)expect_loaded(e, queued, VSR_IO_FAILED, &lease);
+        (void)expect_loaded(e, queued, VSR_IO_RETRY, &lease);
     }
     expect_no_store(e);
     CHECK(file->refs == 0 && clients_file(e, x, false) == file);
@@ -6729,10 +7004,15 @@ int main(void)
     test_drop_given_up();
     test_drop_given_up_reader();
     test_drop_unrecorded();
+    test_sync_retry();
+    test_write_waiting();
+    test_drop_lost();
     test_fetch_failures();
     test_serve();
     test_base_loads();
     test_load_failures();
+    test_load_again();
+    test_load_stop();
     test_recovery();
     test_recovery_refusals();
     test_recovery_waits();

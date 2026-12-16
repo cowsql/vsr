@@ -485,7 +485,8 @@ dropped snapshot only once the DROP's `sequence` is on media: an earlier
 revision that a crash brings back may still name it. A host whose disk is full
 or fails for now completes SNAPSHOT_SYNC with `VSR_IO_RETRY`: that snapshot is
 never published, restored or synced again, since an fsync after a failed one
-proves nothing about what the failed one lost. PUBLISH does
+proves nothing about what the failed one lost. If this run captured or
+transferred it, no revision names it, and its DROP need not wait. PUBLISH does
 not rewind the running application or client table. RESTORE selects the indexed
 base; INSTALL then establishes the application boundary before suffix replay.
 A failed INSTALL cannot be reported as partial success. Successful CAPTURE/FETCH
@@ -542,7 +543,7 @@ obligation; independent adapter readers can delay physical reclamation.
 | --- | --- |
 | SEND | Retry/coalesce protocol work |
 | REPLY / READ_READY | Abandon local delivery; client may retry |
-| LOAD | Retry transient unavailability; expected absence follows load rules; corruption, unexpected absence, `FAILED`, and `CANCELLED` all fence storage; `REFUSED` of the RECOVERY load latches identity |
+| LOAD | Retry transient unavailability; expected absence follows load rules; corruption, unexpected absence, `FAILED`, and `CANCELLED` all fence storage; `REFUSED` of the RECOVERY load latches identity. An adapter whose disk fails a read for now leaves the LOAD uncompleted until it works, or completes it `RETRY` |
 | STORE / SYNC | Fence storage on every non-success, including cancellation/retry. An adapter whose disk is full or fails for now leaves them uncompleted until it works; the core takes requests only within its limits meanwhile |
 | APPLY / INSTALL | Fence application on every non-success; INSTALL corruption latches snapshot failure |
 | CAPTURE | Retry ordinary failures; corruption fences snapshot state; no partial object is adopted |

@@ -3,17 +3,17 @@
 Governs: `src/io/store.c`, `src/io/store.h`, `src/io/replica.c`, `src/io/loop.c`, `include/vsr-io.h`, `tests/unit/store.c`, `tests/unit/engine.c`
 
 A disk that is full or fails for now makes a replica wait, not fail, in both
-durability modes. A READY store makes a write, a flush or a growth that
-failed again, with no limit on the tries or the time, and goes on by itself
-when the disk works (docs/design/io/store.md "Failed writes, flushes and
-growths").
+durability modes. A READY store makes a write, a flush, a growth, a cold read or the
+load of a held transaction's clients file that failed again, with no limit on
+the tries or the time, and goes on by itself when the disk works
+(docs/design/io/store.md "Failed operations of a running store").
 
 - What can pass is decided by the errno, with the classes of an open
   (decisions/an-open-waits-for-resources): a shortage, a lack of room, or a
   media error, which a short write is too. Any other errno fences the store,
   `EBADF`, `EINVAL` and `EROFS` among them.
-- The delay before a try doubles from 10 ms to 1 s. The write path and the
-  growth have a delay each. A delay starts over once nothing of its kind that
+- The delay before a try doubles from 10 ms to 1 s. The write path, the
+  growth, the cold reads and the clients file have a delay each. A delay starts over once nothing of its kind that
   failed is left, so a flush that keeps failing waits longer each time though
   the writes between its tries succeed.
 - The same bytes go to the same blocks, and only once the failed try
@@ -22,7 +22,10 @@ growths").
   `write_behind_bytes` unwritten the store packs no STORE, so the core runs
   out of operations and stops taking requests.
 - `vsr_io_store_status.waiting` names the errno of what the store waits for,
-  the write path's before the growth's, and a STATUS op reports each change.
+  the write path's first, then the growth's, the cold reads' and that of the
+  library's snapshot files, and a STATUS op reports each change. A snapshot's
+  file that can't be written or synced counts until one can, though the core
+  makes those again (decisions/snapshot-sync-and-drop).
   `error` is the errno that fenced a store, and 0 for one that waits.
 - A replica that is stopping sits out no delay: the store tries once more at
   once, and fences when that fails.
@@ -44,6 +47,10 @@ Why:
   doesn't survive.
 - STOP must end. One try more costs nothing, and saves what is unwritten when
   the disk has just come back.
+
+- A read that failed lost nothing, and the entry or the file is on this disk
+  alone as far as the replica knows. A clients file is loaded from its start
+  again, since the reader keeps no bytes to resume from.
 
 Rejected:
 
