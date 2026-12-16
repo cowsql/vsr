@@ -1,6 +1,7 @@
 #include "config.h"
 
 #include "objects.h"
+#include "shapes.h"
 
 #include <stddef.h>
 #include <string.h>
@@ -69,6 +70,27 @@ bool vsr_epoch_equal(const struct vsr_epoch *a, const struct vsr_epoch *b)
     return a->boundary == b->boundary && a->phase == b->phase &&
            vsr_membership_equal(a->current, b->current) &&
            vsr_membership_equal(a->previous, b->previous);
+}
+
+void vsr_membership_copy(struct vsr_shape_membership *target,
+                         const struct vsr_membership *source)
+{
+    target->membership = *source;
+    memcpy(target->members, source->members,
+           vsr_shape_members_size(source->count));
+    target->membership.members = target->members;
+}
+
+void vsr_epoch_copy(struct vsr_shape_epoch *target,
+                    const struct vsr_epoch *source)
+{
+    target->epoch = *source;
+    vsr_membership_copy(&target->current, source->current);
+    target->epoch.current = &target->current.membership;
+    if (source->previous != NULL) {
+        vsr_membership_copy(&target->previous, source->previous);
+        target->epoch.previous = &target->previous.membership;
+    }
 }
 
 static bool request_body_equal(uint32_t type, const void *a, const void *b)

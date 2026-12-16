@@ -418,6 +418,12 @@ struct vsr_recovered {
     uint64_t log_end;
     struct vsr_hard_state hard;
     const struct vsr_checkpoint *checkpoint;
+    /* The op of the newest completed client record that the store holds, the
+     * checkpoint's client table included; 0 when it holds none or doesn't know.
+     * A replay doesn't store the results through it again, so no record up to
+     * it may be missing. The core uses it up to hard.committed; 0 is always
+     * right and costs only records. */
+    uint64_t clients_through;
 };
 
 enum vsr_load_type {

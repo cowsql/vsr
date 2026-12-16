@@ -2,7 +2,7 @@
 
 Covers: `src/checkpoint.c`, `src/checkpoint.h`
 Contract: `include/vsr.h`; docs/design/model.md "Storage and application state", "Membership and state availability"; docs/protocol.md "Checkpoints and immutable offers"; docs/vsr-api.md "Log and checkpoint transfer", "Application operations and failures"
-Tests: `tests/unit/inline_members.c`, `tests/integration/checkpoints.c`, `tests/integration/capture.c`, `tests/integration/snapshots.c`, `tests/integration/failures.c`, `tests/integration/lifecycle.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/recovery_coverage.c`, `tests/regression/transfer_anchor.c`, `tests/regression/trim_resend.c`, `tests/regression/witness_prefix.c`, `tests/regression/witness_stale_anchor.c`, `tests/regression/reply_restore.c`, `tests/regression/restore_client_load.c`
+Tests: `tests/unit/inline_members.c`, `tests/integration/checkpoints.c`, `tests/integration/capture.c`, `tests/integration/snapshots.c`, `tests/integration/failures.c`, `tests/integration/lifecycle.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/recovery_coverage.c`, `tests/regression/transfer_anchor.c`, `tests/regression/trim_resend.c`, `tests/regression/witness_prefix.c`, `tests/regression/witness_stale_anchor.c`, `tests/regression/reply_restore.c`, `tests/regression/restore_client_load.c`, `tests/regression/restart_without_refill.c`
 
 ## Purpose
 
@@ -47,7 +47,7 @@ module carries it out.
 5. **Publication follows a safe store revision.** `published` and
    `status.checkpoint_op` move only when `safe_sequence` reaches the
    sequence of the STORE that published or restored the checkpoint; only
-   recovery publishes at once, a checkpoint the store already holds. In
+   recovery at boot publishes at once, a checkpoint the store already holds. In
    both durability modes a fresh image is SNAPSHOT_SYNCed before that STORE
    is issued (decisions/checkpoint-media-order).
 6. **Trimming follows publication.** TRIM removes only entries at or below
@@ -231,7 +231,14 @@ picks the first stage:
 | none | full | genesis INSTALL |
 | given | witness | RESTORE, then publish |
 | given, not held locally | full | FETCH, SYNC, RESTORE, publish, INSTALL |
-| given, held locally | full | SYNC if not yet synced, RESTORE, publish, INSTALL |
+| given, held locally, not the next row | full | SYNC if not yet synced, RESTORE, publish, INSTALL |
+| given, held locally, synced and published, the role unchanged | full | INSTALL |
+
+The last row is a recovery that selects the checkpoint the replica started from
+or restored before. The store's base is that checkpoint already, so a RESTORE
+would only drop the client records above it, which the replay would then store
+again ([decisions/replay-keeps-stored-results](../decisions/replay-keeps-stored-results.md)).
+The application goes back to the image and replays from there.
 
 FETCH names the peer, the candidate as target and the published
 checkpoint, if any, as basis, passes their leases, and reserves
@@ -258,7 +265,8 @@ takes the witness role with `applied = 0` and finishes; a full replica goes
 on to INSTALL.
 
 INSTALL names the candidate's op, descriptor and lease and the publication
-sequence, or op 0 and no descriptor at genesis. `install_poll` waits while
+sequence (`safe_sequence` when nothing had to be published), or op 0 and no
+descriptor at genesis. `install_poll` waits while
 another owner holds the application fence, and takes the fence when it
 emits. Its completion, always successful (see Edges), sets `applied` to the
 op and `applied_view` to the checkpoint's view (0 at genesis), raises the
@@ -279,14 +287,14 @@ transition engine reads it once `vsr_checkpoint_busy` turns false.
 `vsr_checkpoint_cancel_adoption` acts only on an adoption; a capture, a
 recovery INSTALL and a witness's anchor publication ignore it:
 
-- FETCH, SYNC or STORE not yet emitted, or a genesis INSTALL not yet
-  emitted: the adoption ends now with `VSR_IO_CANCELLED`.
+- FETCH, SYNC or STORE not yet emitted, or an INSTALL not yet emitted that
+  no RESTORE came before: the adoption ends now with `VSR_IO_CANCELLED`.
 - FETCH or SYNC outstanding: it is marked, and ends at that completion,
   with `VSR_IO_CANCELLED`, or with the FETCH's status when the FETCH
   failed.
 - Once a RESTORE STORE is emitted, the STORE, publication and INSTALL
   run to the end, so the store base and the application stay consistent;
-  a genesis INSTALL already emitted also runs to the end. `busy` stays
+  an INSTALL already emitted also runs to the end. `busy` stays
   true until then.
 
 A cancelled adoption releases the candidate slot only when it is a
@@ -462,7 +470,8 @@ later are ignored.
   after `retry_ns`; no other checkpoint work runs until then.
 - **FETCH** that fails without corruption releases a descriptor-only
   candidate that is not published, and finishes the adoption with the
-  failure as `adoption_status`; the transition engine restarts selection.
+  failure as `adoption_status`; the transition engine restarts selection
+  after `retry_ns`.
 - **DROP** that fails without corruption leaves the slot in place and
   schedules a retry after `retry_ns`.
 - **SEND** of an advertisement that fails sets the next round's deadline
@@ -516,8 +525,9 @@ later are ignored.
   `tests/regression/transfer_anchor.c`, `tests/regression/trim_resend.c`,
   `tests/regression/witness_prefix.c`,
   `tests/regression/witness_stale_anchor.c`,
-  `tests/regression/reply_restore.c` and
-  `tests/regression/restore_client_load.c`. Each header says what it pins.
+  `tests/regression/reply_restore.c`,
+  `tests/regression/restore_client_load.c` and
+  `tests/regression/restart_without_refill.c`. Each header says what it pins.
 
 ## Known limits
 

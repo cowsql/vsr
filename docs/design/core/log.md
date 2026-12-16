@@ -2,7 +2,7 @@
 
 Covers: nothing; [replication.md](replication.md) covers the module's files and links this doc.
 Contract: `include/vsr.h`; docs/design/model.md "Storage and application state"; docs/protocol.md "Restart and persistence"; docs/vsr-api.md "Indexed storage"
-Tests: `tests/integration/normal_contract.c`, `tests/integration/failures.c`, `tests/integration/lifecycle.c`, `tests/regression/lagging_reload.c`, `tests/regression/pressure_reload.c`, `tests/regression/trim_resend.c`
+Tests: `tests/integration/normal_contract.c`, `tests/integration/failures.c`, `tests/integration/lifecycle.c`, `tests/regression/lagging_reload.c`, `tests/regression/pressure_reload.c`, `tests/regression/trim_resend.c`, `tests/regression/restart_without_refill.c`
 
 ## Purpose
 
@@ -96,8 +96,8 @@ The module submits every STORE in the core, through two paths:
   epochs module's HARD_STATE. The caller states the log end, commitment and
   client-record frontier the transaction leaves. A TRIM or RESTORE change
   also records the retained log begin and whether it replaces the client
-  base. It leaves `hard_dirty` and `hard_sequence` alone: a caller whose
-  transaction carries HARD_STATE sets them itself.
+  base. It keeps a HARD_STATE it carries as the last one issued, and leaves
+  `hard_dirty` and `hard_sequence` alone: the caller sets them itself.
 
 Both record a scoreboard entry: sequence, `append_end`, committed position,
 `clients_through`, retained begin and the restore flag. A STORE completion
@@ -131,7 +131,16 @@ RECOVERING and WARMING; TRANSITIONING; RETIRED; NORMAL otherwise). Any module
 that changes one of these sets `hard_dirty`; `store_poll` writes the record,
 clamping its commitment to the log the same transaction leaves appended, and
 records the transaction as `hard_sequence`. `hard_dirty` stays set while the
-written commitment is below `desired_commit`. Readiness (invariant 9 of
+written commitment is below `desired_commit`.
+
+`hard_issued` is a copy of the last record issued, whichever path issued it, or
+of the one the boot recovered. When the clamped record says the same,
+`store_poll` leaves HARD_STATE out, and issues no STORE if nothing else is
+pending; `hard_dirty` clears as if it had been written, and `hard_sequence`
+still names the STORE that carries it. The one exception is a pending
+IDENTITY, which always goes with a hard state
+([decisions/unchanged-hard-state-not-stored](../decisions/unchanged-hard-state-not-stored.md)).
+Readiness (invariant 9 of
 [replication.md](replication.md)) requires the record clean and
 `hard_sequence` safe, so each change of view, role, epoch or commitment
 pauses normal sends and proposals until its HARD_STATE is safe.
@@ -154,8 +163,10 @@ be opened with `VSR_START_RECOVER`, or the replica fences with
 `VSR_FAILURE_IDENTITY`; a load that ends REFUSED fences it so before it
 gets here (`completion_failure`). Its hard state restores view, role, configuration
 (which resets the peers), commitment and `last_normal_view`; its sequence
-restores every sequence frontier, including `hard_sequence`; and its log
-bounds restore `log_begin` and `readable_begin`, and `log_end`,
+restores every sequence frontier, including `hard_sequence`; its
+`clients_through`, up to the recovered commitment, restores `clients_stored`
+([decisions/replay-keeps-stored-results](../decisions/replay-keeps-stored-results.md));
+and its log bounds restore `log_begin` and `readable_begin`, and `log_end`,
 `written_end` and `stable_end`. The machine then stays in RECOVER, and
 `vsr_extension_boot_loaded` hands the replica to the transition module, which
 restores, replays and enters a state. While the transition module sets

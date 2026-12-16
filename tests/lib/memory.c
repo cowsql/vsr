@@ -891,6 +891,11 @@ static int revision_build(const struct mem_store *store,
         return VSR_IO_CORRUPT;
     }
     revision->recovered.sequence = sequence;
+    revision->recovered.clients_through = 0;
+    for (uint32_t i = 0; i < revision->client_count; i++) {
+        if (revision->clients[i].op > revision->recovered.clients_through)
+            revision->recovered.clients_through = revision->clients[i].op;
+    }
     *out = revision;
     return VSR_IO_OK;
 }

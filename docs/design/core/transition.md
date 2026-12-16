@@ -2,7 +2,7 @@
 
 Covers: `src/transition.c`, `src/transition.h`
 Contract: `include/vsr.h`; docs/protocol.md "Authority and quorums", "Preparation and view change", "Restart and persistence", "Epoch handoff and witnesses", "Checkpoints and immutable offers"; docs/vsr-api.md "Log and checkpoint transfer"
-Tests: `tests/unit/inline_members.c`, `tests/integration/view_change_edges.c`, `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/lifecycle.c`, `tests/integration/transfer_audit.c`, `tests/integration/epochs.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/view_change_minimum.c`, `tests/regression/held_store_deadline.c`, `tests/regression/late_vote.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/admitted_recovery.c`, `tests/regression/witness_recovery.c`, `tests/fuzzy/cluster.c`
+Tests: `tests/unit/inline_members.c`, `tests/integration/view_change_edges.c`, `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/lifecycle.c`, `tests/integration/transfer_audit.c`, `tests/integration/epochs.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/view_change_minimum.c`, `tests/regression/held_store_deadline.c`, `tests/regression/late_vote.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/admitted_recovery.c`, `tests/regression/witness_recovery.c`, `tests/regression/restart_without_refill.c`, `tests/fuzzy/cluster.c`
 
 ## Purpose
 
@@ -133,7 +133,8 @@ per-member array and every descriptor it keeps is inline, sized by
 - the committed floor, the highest view a recovery has seen, the recovery
   and discovery nonces, the replica's own view-change nonce and the last one
   its view's primary sent, the discovery peer and the warm-up and epoch donor
-  cursors, timers (`retry_at`, `election_at`, `warm_at`), the boot-restore
+  cursors, timers (`retry_at`, `election_at`, `warm_at`), whether the round
+  waits before it asks anybody (`pausing`), the boot-restore
   state, the old-epoch fence (a hard state and a `struct vsr_shape_epoch`
   copy of the old epoch) and the flags `quorum_recovery`,
   `uninitialized_hint`, `warmed` and `redirect_pending`.
@@ -153,7 +154,8 @@ first being ready, a round, a boot hook, a served fetch or a redirect. It
 stays enabled until `vsr_transition_stop`. In order:
 
 1. Once the host's TIME is known, arms every deadline set before it: a
-   round's retry, a view or catch-up election, a target's fetch retry, an
+   round's retry, a whole `retry_ns` ahead when the round pauses, a view or
+   catch-up election, a target's fetch retry, an
    offer's expiry.
 2. Sends a pending NEW_EPOCH redirect (see "Epoch hooks").
 3. Releases one idle expired offer.
@@ -196,7 +198,7 @@ expired now
 | Timer | Counts while |
 | --- | --- |
 | the round's `retry_at`, view or recovery round | no target is active and the hard state is safe |
-| the round's `retry_at`, discovery | no target is active, a request is out, the hard state is safe or `uninitialized_hint` is set, and a SEND could be issued |
+| the round's `retry_at`, discovery | no target is active, a request is out or the round pauses, the hard state is safe or `uninitialized_hint` is set, and a SEND could be issued |
 | the module's `election_at`, view round without a target | the hard state is safe |
 | the module's `election_at`, catch-up round, or a primary or backup target | always |
 | replication's `election_at` | the replica is NORMAL, a member and not the primary, with no target |
@@ -282,7 +284,8 @@ Receiving:
 the highest seen, and marks the hard state dirty. It has no election timer.
 
 - **Requests.** `recovery_poll` sends RECOVERY to each other member, one
-  per poll, and resends on the retry timer.
+  per poll, and resends on the retry timer. A round that follows a failed
+  selection waits first ([transfer.md](transfer.md) "Restarting selection").
 - **Answering.** A ready NORMAL member (`vsr_protocol_ready`) records the
   request's nonce, a later request from the same peer replacing it, and
   answers in `recover_response_poll`, one reply per poll: the primary with
@@ -313,8 +316,8 @@ transfer does; otherwise it becomes NORMAL and acknowledges.
 A recovery whose replay ends with an uncommitted RECONFIGURE of the current
 epoch at the log's end (`proposed_boundary`) does not complete: the replica may
 have voted in the epoch that entry starts (docs/protocol.md "Epoch handoff and
-witnesses"). It stays RECOVERING, still owed the recovery, and starts another
-round when the retry timer next expires, whether or not it is a member of the
+witnesses"). It stays RECOVERING, still owed the recovery, and restarts its
+selection as after a failure, whether or not it is a member of the
 next group. It leaves either through the epoch module, once it learns that the
 boundary committed, or by completing a round whose history no longer holds the
 entry.
@@ -416,7 +419,8 @@ it.
 Each row is one `vsr_protocol_store` transaction this module issues. Every
 other hard state on these paths (a view fence, a catch-up's VIEW_CHANGE,
 RECOVERING when recovery starts, TRANSITIONING) is written by replication
-from `hard_dirty`.
+from `hard_dirty`, unless the last record issued says the same
+(decisions/unchanged-hard-state-not-stored).
 
 | Issued by | Changes | Hard state |
 | --- | --- | --- |
@@ -507,7 +511,8 @@ ID. Message bodies are those of docs/vsr-api.md.
   an unanswered fetch.
 - **Stale offers**: STATE_UNAVAILABLE, an adoption failure, or an
   exhausted epoch or warm-up donor restart selection rather than
-  substituting another history.
+  substituting another history. The next round waits `retry_ns` before it
+  asks, but for a primary elect, which moves to the next view at once.
 - `vsr_transition_stop` ends the round and releases every server slot and
   offer.
 
@@ -568,7 +573,9 @@ ID. Message bodies are those of docs/vsr-api.md.
   votes of runs that lost their state, with three and five members, and
   elections after every member has restarted),
   `view_change_minimum` (transfer under the minimum budget),
-  `held_store_deadline` (each kind of round with its hard-state STORE held).
+  `held_store_deadline` (each kind of round with its hard-state STORE held),
+  `restart_without_refill` (the wait after a failed selection in each kind of
+  round, and that failing rounds and repeated starts store next to nothing).
 - `tests/fuzzy/cluster.c` runs whole clusters under seeded random
   schedules and faults; most regressions above came from its seeds.
 

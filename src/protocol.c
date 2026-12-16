@@ -3,7 +3,6 @@
 #include "config.h"
 #include "epochs.h"
 #include "extension.h"
-#include "shapes.h"
 #include "transition.h"
 
 #include <stdalign.h>
@@ -486,11 +485,46 @@ static void advance_transactions(struct vsr *v)
         p->peers[p->self].prepared = p->stable_end - 1;
 }
 
+/* Every STORE of a hard state passes here, and so does the recovered one. */
+static void hard_issue(struct vsr *v, const struct vsr_hard_state *hard)
+{
+    struct vsr_protocol *p = vsr_protocol(v);
+    vsr_epoch_copy(&p->hard_epoch, hard->epoch);
+    p->hard_issued = *hard;
+    p->hard_issued.epoch = &p->hard_epoch.epoch;
+}
+
+/* The hard state of a STORE that leaves the log at end, its commitment within
+ * that log; false when the last one issued says the same. */
+static bool hard_next(struct vsr *v, uint64_t end, struct vsr_hard_state *hard)
+{
+    const struct vsr_hard_state *last = &vsr_protocol(v)->hard_issued;
+    vsr_protocol_hard(v, hard);
+    if (hard->committed >= end)
+        hard->committed = end - 1;
+    return hard->view != last->view ||
+           hard->last_normal_view != last->last_normal_view ||
+           hard->committed != last->committed || hard->state != last->state ||
+           hard->role != last->role ||
+           hard->recovery_owed != last->recovery_owed ||
+           !vsr_epoch_equal(hard->epoch, last->epoch);
+}
+
 static bool store_poll(struct vsr *v)
 {
     struct vsr_protocol *p = vsr_protocol(v);
     bool append = p->written_end < p->log_end;
     bool results = p->results_pending && p->results_sequence == 0;
+    struct vsr_hard_state hard;
+    if (p->hard_dirty && !p->identity_pending && !append &&
+        !hard_next(v, p->written_end, &hard)) {
+        /* One whose commitment waits for the log stays pending. */
+        p->hard_dirty = hard.committed < p->desired_commit;
+        if (!p->hard_dirty)
+            return true;
+        if (!results)
+            return false;
+    }
     if (!p->identity_pending && !p->hard_dirty && !append && !results)
         return false;
     if (append && !p->identity_pending && !p->hard_dirty && !results &&
@@ -512,7 +546,6 @@ static bool store_poll(struct vsr *v)
     uint32_t count = 0, appended = 0;
     struct vsr_store_identity identity = {
         v->options.cluster, v->options.replica, v->options.durability, 0};
-    struct vsr_hard_state hard;
     if (p->identity_pending)
         changes[count++] =
             (struct vsr_change){VSR_STORE_IDENTITY, 1, 0, &identity};
@@ -535,27 +568,16 @@ static bool store_poll(struct vsr *v)
             vsr_operation_abort(v, op);
             return false;
         }
-        if (p->results_count != 0)
-            changes[count++] = (struct vsr_change){
-                VSR_STORE_CLIENTS, p->results_count, 0, p->results};
+        changes[count++] = (struct vsr_change){VSR_STORE_CLIENTS,
+                                               p->results_count, 0, p->results};
     }
-    bool hard_changed = p->hard_dirty || p->identity_pending;
-    if (hard_changed) {
-        vsr_protocol_hard(v, &hard);
-        if (hard.committed >= p->written_end + appended)
-            hard.committed = p->written_end + appended - 1;
+    const bool hard_pending = p->hard_dirty || p->identity_pending;
+    const bool hard_changed =
+        hard_pending &&
+        (hard_next(v, p->written_end + appended, &hard) || p->identity_pending);
+    if (hard_changed)
         changes[count++] =
             (struct vsr_change){VSR_STORE_HARD_STATE, 1, 0, &hard};
-    }
-    if (count == 0) {
-        /* A NOOP-only result batch requires no result row. */
-        vsr_operation_abort(v, op);
-        p->clients_stored = p->results_through;
-        p->results_pending = false;
-        vsr_lease_release(v, p->results_lease);
-        p->results_lease = VSR_INDEX_NONE;
-        return true;
-    }
     struct vsr_store store = {p->next_sequence, changes, count, 0};
     if (vsr_operation_copy(op, &store) != VSR_OK) {
         vsr_operation_abort(v, op);
@@ -579,8 +601,10 @@ static bool store_poll(struct vsr *v)
         p->results_sequence = p->next_sequence;
     if (hard_changed) {
         p->hard_sequence = p->next_sequence;
-        p->hard_dirty = hard.committed < p->desired_commit;
+        hard_issue(v, &hard);
     }
+    if (hard_pending)
+        p->hard_dirty = hard.committed < p->desired_commit;
     p->identity_pending = false;
     p->next_sequence++;
     if (p->boot == BOOT_CREATE)
@@ -690,6 +714,9 @@ bool vsr_protocol_store(struct vsr *v, const struct vsr_change *changes,
     if (!vsr_protocol_emit(v, VSR_OP_STORE, 0, VSR_TAG_STORE, &store, leases,
                            lease_count, 0))
         return false;
+    for (uint32_t i = 0; i < count; ++i)
+        if (changes[i].type == VSR_STORE_HARD_STATE)
+            hard_issue(v, changes[i].data);
     *sequence = p->next_sequence++;
     *t = (struct vsr_transaction){
         *sequence, append_end, committed, clients_through,
@@ -1459,6 +1486,10 @@ static void boot_complete(struct vsr *v, struct vsr_operation *op,
     p->desired_commit = p->stable_commit = v->status.committed =
         r->hard.committed;
     p->last_normal_view = r->hard.last_normal_view;
+    p->clients_stored = r->clients_through < r->hard.committed
+                            ? r->clients_through
+                            : r->hard.committed;
+    hard_issue(v, &r->hard);
     p->boot = BOOT_RECOVER;
     if (!vsr_extension_boot_loaded(v, r, lease)) {
         p->boot = BOOT_INSTALL;
@@ -1634,13 +1665,6 @@ void vsr_protocol_complete(struct vsr *v, struct vsr_operation *op,
         const struct vsr_applied *applied = event->data;
         p->application_busy = false;
         p->results_count = 0;
-        p->results_through = apply->through;
-        p->results_sequence = 0;
-        p->results_pending = true;
-        /* A failed retain has failed the engine; the results are dropped. */
-        if (!vsr_lease_retain(v, lease))
-            break;
-        p->results_lease = lease;
         for (uint32_t i = 0; i < apply->batch.count; ++i) {
             const struct vsr_entry *entry = &apply->batch.entries[i];
             if (entry->type != VSR_REQUEST_NOOP) {
@@ -1651,6 +1675,21 @@ void vsr_protocol_complete(struct vsr *v, struct vsr_operation *op,
         }
         p->applied_view = apply->batch.entries[apply->batch.count - 1].view;
         v->status.applied = apply->through;
+        /* The store needs the batch only for a record it lacks: a NOOP has
+         * none, and a replay runs again what the log holds the results of. */
+        if (p->results_count == 0 ||
+            p->results[p->results_count - 1].op <= p->clients_stored) {
+            if (p->clients_stored < apply->through)
+                p->clients_stored = apply->through;
+            break;
+        }
+        /* A failed retain has failed the engine; the results are dropped. */
+        if (!vsr_lease_retain(v, lease))
+            break;
+        p->results_lease = lease;
+        p->results_through = apply->through;
+        p->results_sequence = 0;
+        p->results_pending = true;
         break;
     }
     case VSR_TAG_RECLAIM:

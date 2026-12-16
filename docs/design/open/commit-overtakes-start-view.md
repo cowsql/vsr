@@ -3,7 +3,7 @@
 Kind: bug
 Affects: `src/transition.c`
 
-Replay: `./tests/fuzzy/cluster 245 1 600 quiet 221`. Seeds 1046 and 2633
+Replay: `./tests/fuzzy/cluster 614 1 600 quiet 221`. Seeds 2751 and 2961
 fail alike.
 
 How it shows: a healthy member latches `VSR_FAILURE_INVARIANT` in

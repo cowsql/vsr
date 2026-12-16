@@ -3,7 +3,7 @@
 Kind: bug
 Affects: `tests/lib/memory_cluster.c`
 
-Replay: `./tests/fuzzy/cluster 418 1 600 quiet 160`.
+Replay: `./tests/fuzzy/cluster 59 1 600 quiet 160`.
 
 How it shows: `mem_cluster_check` fails on `status.applied <=
 node->applied`.

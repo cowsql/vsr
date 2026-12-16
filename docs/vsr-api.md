@@ -385,7 +385,12 @@ RECOVERY ignores the requested sequence. Other loads read exactly that sequence.
 For LOG, obey both byte and count bounds, return `next=end` when complete, and
 never return empty nonterminal success. Empty ranges are valid. For other loads,
 `next=0`; absent client/index records are successful count-zero results with
-NULL items. Entirely uninitialized storage returns RECOVERY/NOT_FOUND. The only
+NULL items. The recovered row's `clients_through` is the op of the newest
+completed client record of that revision, the checkpoint's table included. A
+replay doesn't store the results through it again, so none may be missing. The
+core uses it up to the recovered commitment; 0 is always allowed and costs only
+records.
+Entirely uninitialized storage returns RECOVERY/NOT_FOUND. The only
 other expected NOT_FOUND is a one-entry LOG load at a selected checkpoint's op,
 which the core issues to learn whether that entry is retained; NOT_FOUND on any
 other load, like a hole in retained history, fences `VSR_FAILURE_STORAGE`.
@@ -465,7 +470,7 @@ capture. A CAPTURE or FETCH result whose op, view or epoch differs from the
 task's checkpoint, a FETCH result with another ID, or a CAPTURE ID the core
 already holds for another snapshot is consumed and fences
 `VSR_FAILURE_SNAPSHOT`. In `vsr_snapshot_task`, `op` is the checkpoint's op,
-`sequence` is the client revision on CAPTURE, the restored base on INSTALL, the
+`sequence` is the client revision on CAPTURE, one with this base on INSTALL, the
 revision from which the store no longer needs the snapshot on DROP and 0
 otherwise, `peer` is the FETCH source and 0 otherwise, and only FETCH sets
 `basis`. Completion releases the mutation fence; later copying/flushing is free
@@ -502,6 +507,8 @@ dropped snapshot only once the DROP's `sequence` is on media: an earlier
 revision that a crash brings back may still name it. PUBLISH does
 not rewind the running application or client table. RESTORE selects the indexed
 base; INSTALL then establishes the application boundary before suffix replay.
+At boot, or when a recovery selects the base that the store has, INSTALL comes
+alone, and the client records above that base stay.
 A failed INSTALL cannot be reported as partial success. Successful CAPTURE/FETCH
 objects remain available until DROP or STOPPED, including when a subsequent
 transition makes their original purpose obsolete. References from retained store
@@ -565,7 +572,7 @@ obligation; independent adapter readers can delay physical reclamation.
 | STORE / SYNC | Fence storage on every non-success, including cancellation/retry |
 | APPLY / INSTALL | Fence application on every non-success; INSTALL corruption latches snapshot failure |
 | CAPTURE | Retry ordinary failures; corruption fences snapshot state; no partial object is adopted |
-| FETCH | Retry unavailability or discover another valid offer; corruption fences snapshot state |
+| FETCH | Retry unavailability or discover another valid offer, after `retry_ns`; corruption fences snapshot state |
 | SNAPSHOT_SYNC | Fence snapshot durability on every non-success |
 | RECLAIM / DROP | Retry cleanup; reported corruption fences the affected storage or snapshot state |
 | Identity mismatch / exhausted counter / invariant violation | Fence immediately and latch the corresponding diagnostic |

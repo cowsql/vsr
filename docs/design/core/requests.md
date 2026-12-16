@@ -2,7 +2,7 @@
 
 Covers: nothing; [replication.md](replication.md) covers the module's files and links this doc.
 Contract: `include/vsr.h`; docs/design/model.md "Client and read semantics"; docs/vsr-api.md "Requests, replies, and reads"
-Tests: `tests/integration/clients.c`, `tests/integration/replication.c`, `tests/regression/reply_restore.c`, `tests/regression/restore_client_load.c`, `tests/regression/view_change_minimum.c`
+Tests: `tests/integration/clients.c`, `tests/integration/replication.c`, `tests/regression/reply_restore.c`, `tests/regression/restore_client_load.c`, `tests/regression/view_change_minimum.c`, `tests/regression/restart_without_refill.c`
 
 ## Purpose
 
@@ -36,9 +36,11 @@ per non-no-op entry, updates the client cache, sets `applied` and
 `applied_view` (the last entry's view) and marks the results pending. The
 next
 `store_poll` transaction carries them as a CLIENTS change, with
-`clients_through` set to the batch's last op. A batch of only no-ops writes
-no CLIENTS change; if nothing else is pending either, `clients_stored`
-advances at once with no transaction. The next APPLY waits until the
+`clients_through` set to the batch's last op. A batch whose records are all in
+the store already is never pending: `clients_stored` moves to its last op at
+once. That is one of only no-ops, which has none, and one that a replay runs
+again (decisions/replay-keeps-stored-results). A batch that the stored records
+cover in part is stored whole. The next APPLY waits until the
 results' transaction is stored, and routes waiting on those entries move on
 once `clients_stored` reaches them.
 
