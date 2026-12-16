@@ -49,8 +49,7 @@ line and condition.
   hard state never going back in commitment, view or epoch, a checkpoint
   at or below the commitment, a client's result never changing. A full
   member publishes, restores or sends a CHECKPOINT only for a snapshot it
-  holds, durably under the durable policy, and recovers only one it holds
-  durably.
+  holds durably, under both policies, and recovers only such a one.
 - **H6 Prerequisites.** Each operation's dependencies are in the store at
   issue (the durable frontier under the durable policy, else the readable
   one): APPLY's entries committed and equal to the stored ones; a SEND's
@@ -63,7 +62,9 @@ line and condition.
 - **H7 Retention.** A LOAD names a readable revision not yet reclaimed. A
   RECLAIM stays at or below the readable frontier and every revision an
   outstanding LOAD or CAPTURE names. A DROP names a snapshot this
-  incarnation holds.
+  incarnation holds and a revision at or below the frontier H6 uses; from
+  that one on, no revision with a full role names the snapshot as its
+  checkpoint (decisions/checkpoint-media-order).
 - **H8 Offers.** A DO_VIEW_CHANGE, START_VIEW, RECOVERY_RESPONSE, NEW_STATE,
   LOG or STATE_UNAVAILABLE describes exactly one retained revision of the
   sender's own store and incarnation: its range, commitment, views, epoch,
@@ -126,6 +127,10 @@ line and condition.
   first one aborts with its name.
 - **W6 Idle replicas.** Where a test asks (`iow_check_idle_replica`), a
   replica has no outstanding operation or lease.
+- **W7 Images.** Each replica's application holds an image per snapshot id
+  from its CAPTURE or FETCH to its DROP. A crash loses the images that no
+  forwarded SNAPSHOT_SYNC completed `OK` for, and no others. An INSTALL, and
+  the checkpoint a full member's recovery names, find their image held.
 
 **Executors** (`tests/integration/executor_conformance.c`,
 `tests/unit/faulty_executor.c`):
@@ -260,13 +265,21 @@ clusters, 1024 reply records and eight streams per node and role.
   every forwarded op, keeps each lease until its RELEASE, and is checked
   by W1 to W4. Its commands and results are 8 bytes; READ_READY completes
   at once. CAPTURE puts the digest in the manifest; FETCH may first pull
-  the source's image over a caller stream.
-- *Crash and restart.* A crash closes the node's executor and abandons its
-  engine without another call, as a process crash would; a restart builds
-  a new executor and engine in the node's other memory bank, so a ring
-  still tearing down never shares memory with its successor, and reapplies
-  the world's addresses and authorizations (on rings, once the crashed
+  the source's image over a caller stream. It records the images it holds
+  and which of them a SNAPSHOT_SYNC made durable (W7).
+- *Crash and restart.* A crash closes the node's executor, abandons its
+  engine without another call, as a process crash would, and drops the
+  images that no SNAPSHOT_SYNC made durable (W7); a restart builds a new
+  executor and engine in the node's other memory bank, so a ring still
+  tearing down never shares memory with its successor, and reapplies the
+  world's addresses and authorizations (on rings, once the crashed
   listener's address is free). The test re-attaches with RECOVER.
+- *Crash points.* In a simulation, `iow_watch` shows a callback each record
+  that one node's engine submits and each completion of one. Once the
+  callback says so, the loop returns right after the iteration that
+  submitted the record, or before the engine reaps the completion, and the
+  test crashes the node there. `iow_sync_root` fsyncs the directory of the
+  store directories, whose names a crash may lose otherwise.
 - *Streams.* A request starting with `IOW_STREAM_MAGIC` names a pattern the
   source writes (seed, length, piece size, BUFFERS or FILE writes, an early
   CLOSE status or a refused SERVE); the requester checks every byte (W4).

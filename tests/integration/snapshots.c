@@ -1,6 +1,6 @@
 #include "config.h"
 
-#include "io/slots.h"
+#include "io/engine.h"
 #include "lib/check.h"
 #include "lib/io_world.h"
 #include "vsr-io.h"
@@ -25,9 +25,10 @@
  * byte) and the application's image over a caller stream beside it,
  * RESTORE and INSTALL, and recovery of the anchor's file after a crash
  * (decisions/base-file-at-recovery); durable files and drops over repeated
- * checkpoints; a corrupt source's FETCH completing FAILED, never fencing
- * the learner; a SYNC failed in the module's prepare waking the loop at
- * once (decisions/snapshot-fetch).
+ * checkpoints; a replicated replica's DROP ending without a request, or
+ * under a STOP; a corrupt source's FETCH completing FAILED, never fencing
+ * the learner; an outcome the module decides in its prepare waking the
+ * loop at once (decisions/snapshot-fetch).
  *
  * IOW_TEST=name runs one test; IOW_SEED=n shifts every test's seed;
  * IOW_TRACE=1 prints the simulation's trace.
@@ -319,6 +320,58 @@ static void test_sync_drop(void)
     iow_close();
 }
 
+static bool one_file(void *ctx)
+{
+    struct listing files;
+
+    list_clients(ctx, &files);
+    return files.count == 1 && files.temporary == 0;
+}
+
+/* A replicated replica checkpoints twice and then gets no further request.
+ * The DROP of the first checkpoint may have to wait for the store to flush
+ * the second one's PUBLISH (decisions/checkpoint-media-order), which the
+ * write-behind cadence does by itself: the DROP ends and the old file goes
+ * within a flush interval. Stopped right after a PUBLISH instead, with that
+ * DROP still out or not, the replica gets to STOPPED in the same time. */
+static void test_replicated_drop(void)
+{
+    const uint64_t interval = 300 * IOW_MS;
+    const uint64_t slack = 20 * IOW_MS;
+
+    for (uint32_t stopped = 0; stopped < 2; ++stopped) {
+        struct iow_node *n;
+        struct iow_app *app;
+        struct iow_group g;
+
+        iow_open_sim(1, seed(5 + stopped), NULL);
+        iow.durability = VSR_REPLICATED;
+        iow.store.flush_interval_ns = interval;
+        n = iow_node_open(0);
+        app = iow_attach(n, 0, iow_cluster(5), 1, 1, VSR_START_NEW);
+        CHECK(iow_run_until(iow_app_normal, app, 5000 * IOW_MS));
+        memset(&g, 0, sizeof(g));
+        g.count = 1;
+        g.apps[0] = app;
+        iow_group_commit(&g, 3);
+        (void)checkpoint_group(&g);
+        iow_run_for(2 * interval); /* The first is on media. */
+        CHECK(one_file(app) && app->drops == 0);
+        iow_group_commit(&g, 3);
+        (void)checkpoint_group(&g);
+        if (!stopped) {
+            CHECK(iow_run_until(one_file, app, interval + slack));
+            CHECK(app->captures == 2 && app->drops == 1);
+        }
+        iow_core_event(app, VSR_EVENT_STOP, 0, 0, NULL, 0);
+        CHECK(iow_run_until(iow_app_stopped, app, interval + slack));
+        CHECK(app->drops == 1 && one_file(app));
+        iow_detach(app);
+        iow_close_node(n);
+        iow_close();
+    }
+}
+
 /* -------------------------------------------------------------------------
  * A corrupt source (decisions/snapshot-fetch)
  * ---------------------------------------------------------------------- */
@@ -394,21 +447,6 @@ static void test_corrupt_source(void)
  * An outcome decided in the module's prepare (decisions/snapshot-fetch)
  * ---------------------------------------------------------------------- */
 
-struct dir_match {
-    const char *path;
-};
-
-/* The snapshot module's open of the store directory. */
-static bool dir_open(void *ctx, const struct vsr_io_sqe *sqe)
-{
-    const struct dir_match *m = ctx;
-
-    return VSR_IO_OWNER(sqe->user_data) == IOW_OWNER &&
-           sqe->opcode == VSR_IO_SQE_OPENAT &&
-           iow_slot_kind(sqe->user_data) == VSR_IO_SLOT_CLIENTS &&
-           sqe->addr != NULL && strcmp(sqe->addr, m->path) == 0;
-}
-
 static bool app_failed(void *ctx)
 {
     const struct iow_app *app = ctx;
@@ -416,46 +454,64 @@ static bool app_failed(void *ctx)
     return app->failed_ns != 0;
 }
 
-/* A durable replica whose directory cannot be opened (twice: at attach and
- * the one retry a SNAPSHOT_SYNC earns, decisions/snapshot-sync-and-drop)
- * checkpoints: the clients file's fsync succeeds, the directory's cannot
- * happen, and the module decides the SYNC FAILED in its prepare, after the
- * core's poll and the links' prepare ran. It arms the replica's CAPTURE
- * deadline at the engine's time (decisions/snapshot-fetch) so the loop comes
- * straight back and the core hears the failure (every non-OK SNAPSHOT_SYNC
- * fences) within the same instant, not at its next heartbeat, a second away
- * here. */
+/* A path of `bytes` bytes to the directory `path` names. */
+static void long_path(char *out, size_t bytes, const char *path)
+{
+    size_t length = strlen(path);
+    size_t at = 0;
+
+    CHECK(length < bytes);
+    while (at + 2 + length <= bytes) {
+        memcpy(out + at, "./", 2);
+        at += 2;
+    }
+    memset(out + at, '/', bytes - length - at); /* At most one. */
+    memcpy(out + bytes - length, path, length + 1);
+}
+
+/* A replica recovers its log under a path that leaves room for the names
+ * of the log and not for the anchor's clients file. The module finds out
+ * when it builds the load's OPENAT, in its prepare, after the core's poll
+ * and the links' prepare ran: it arms the replica's CAPTURE deadline at the
+ * engine's time (decisions/snapshot-fetch), so the loop comes straight back
+ * and the core hears that its RECOVERY load FAILED within the same instant,
+ * not at its next deadline, a second away here. */
 static void test_prepare_wake(void)
 {
+    static char path[4096 - sizeof("/log.tmp") + 1];
     struct iow_node *n;
     struct iow_app *app;
     struct iow_group g;
-    struct dir_match match;
     struct vsr_status core;
+    uint64_t started;
 
     iow_open_sim(1, seed(4), NULL);
-    iow.heartbeat_ns = 1000 * IOW_MS;
-    iow.view_timeout_ns = 5000 * IOW_MS;
     n = iow_node_open(0);
-    iow_replica_options(&n->apps[0], iow_cluster(4), 1, 1, VSR_START_NEW, 0);
-    match.path = n->apps[0].path;
-    iow_rule(n, dir_open, &match, IOW_FAIL, -EMFILE, 2);
-    app = iow_attach_with(n, 0);
+    app = iow_attach(n, 0, iow_cluster(4), 1, 1, VSR_START_NEW);
     CHECK(iow_run_until(iow_app_normal, app, 5000 * IOW_MS));
     memset(&g, 0, sizeof(g));
     g.count = 1;
     g.apps[0] = app;
     iow_group_commit(&g, 3);
-    CHECK(iow_rule_hits(n) == 1);
-    iow_core_event(app, VSR_EVENT_CHECKPOINT, 0, 0, NULL, 0);
+    (void)checkpoint_group(&g);
+    iow_run_for(100 * IOW_MS);
+    iow_stop(app);
+    iow_detach(app);
+    iow.retry_ns = 1000 * IOW_MS;
+    iow.heartbeat_ns = 1000 * IOW_MS;
+    iow.view_timeout_ns = 5000 * IOW_MS;
+    iow_replica_options(app, iow_cluster(4), 1, 1, VSR_START_RECOVER, 0);
+    long_path(path, sizeof(path) - 1, app->path);
+    app->options.path = path;
+    app = iow_attach_with(n, 0);
+    started = iow_now();
     CHECK(iow_run_until(app_failed, app, 5000 * IOW_MS));
-    CHECK(iow_rule_hits(n) == 2);
-    CHECK(app->syncs == 1 && app->sync_ns != 0);
+    CHECK(app->replica->snapshots.error == -ENAMETOOLONG);
     vsr_io_replica_status(app->replica, &core, NULL);
     CHECK(core.failure.code != VSR_FAILURE_NONE);
-    CHECK(core.failure.operation_type == VSR_OP_SNAPSHOT_SYNC);
-    /* Well within the heartbeat: the wake, not the next core deadline. */
-    CHECK(app->failed_ns - app->sync_ns < 10 * IOW_MS);
+    CHECK(core.failure.operation_type == VSR_OP_LOAD);
+    /* Well within the second: the wake, not the next core deadline. */
+    CHECK(app->failed_ns - started < 100 * IOW_MS);
     iow_stop(app);
     iow_detach(app);
     iow_close_node(n);
@@ -480,6 +536,7 @@ int main(int argc, char **argv)
     setvbuf(stdout, NULL, _IONBF, 0);
     RUN(test_fetch_restore);
     RUN(test_sync_drop);
+    RUN(test_replicated_drop);
     RUN(test_corrupt_source);
     RUN(test_prepare_wake);
 #undef RUN

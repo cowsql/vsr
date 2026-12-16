@@ -205,9 +205,8 @@ struct engine {
     uint32_t dir_opens;
     /* Faults on the next matching record. */
     int fail_open;
-    uint32_t fail_dir_opens; /* This many directory opens fail -EMFILE. */
-    int fail_write;          /* Pool-buffer writes only (the module's). */
-    int fail_read;           /* Pool-buffer reads of clients files. */
+    int fail_write; /* Pool-buffer writes only (the module's). */
+    int fail_read;  /* Pool-buffer reads of clients files. */
     bool long_read; /* The next such read claims a page more than asked. */
     int fail_fsync;
     int fail_fsync_dir;
@@ -512,11 +511,6 @@ static bool dir_apply(struct engine *e, const struct vsr_io_sqe *sqe,
         if ((flags & O_DIRECTORY) != 0) {
             CHECK(strcmp(sqe->addr, DIRECTORY) == 0);
             e->dir_opens++;
-            if (e->fail_dir_opens > 0) {
-                e->fail_dir_opens--;
-                *result = -EMFILE;
-                return true;
-            }
             s->file = -2;
             s->flags = flags;
             *result = sqe->fd2;
@@ -685,6 +679,7 @@ static bool dir_apply(struct engine *e, const struct vsr_io_sqe *sqe,
         CHECK(s->file != -1);
         if (s->file == -2) {
             CHECK(sqe->op_flags == 0);
+            CHECK(sqe->fd == (int32_t)e->store->dir_slot);
             if (e->fail_fsync_dir != 0) {
                 *result = e->fail_fsync_dir;
                 e->fail_fsync_dir = 0;
@@ -699,8 +694,11 @@ static bool dir_apply(struct engine *e, const struct vsr_io_sqe *sqe,
             *result = 0;
             return true;
         }
-        CHECK(sqe->op_flags == VSR_IO_FSYNC_DATASYNC);
         f = &e->files[s->file];
+        /* Of the store's new log the size too, before it has its name. */
+        CHECK(sqe->op_flags == (strcmp(f->name, DIRECTORY "/log.tmp") == 0
+                                    ? 0
+                                    : VSR_IO_FSYNC_DATASYNC));
         if (e->hold_fsync) {
             return false;
         }
@@ -1788,9 +1786,6 @@ static void check_snapshots(const struct engine *e)
             used++;
         }
     }
-    if (s->dir_fileop != NONE) {
-        used++;
-    }
     CHECK(used == fileops);
     CHECK(s->chunks_count <= s->chunks_capacity);
     CHECK(s->chunks_count == 0 ||
@@ -1813,9 +1808,9 @@ static void check_snapshots(const struct engine *e)
 }
 
 /* The engine file slots the module holds (entries' kept and transient
- * slots, serves, the directory) are distinct and allocated (not on the
+ * slots, serves) are distinct and allocated (not on the
  * engine's free list, which has no duplicate), and every slot the model
- * has open besides the log's is one of them: nothing leaks, nothing is
+ * has open besides the store's is one of them: nothing leaks, nothing is
  * freed twice or used after its free. */
 static void check_file_slots(const struct engine *e)
 {
@@ -1839,9 +1834,6 @@ static void check_file_slots(const struct engine *e)
             held[n++] = s->serves[i].slot;
         }
     }
-    if (s->dir_slot != NONE) {
-        held[n++] = s->dir_slot;
-    }
     CHECK(n <= FILE_SLOTS);
     for (uint32_t i = 0; i < io->file_slots_free_count; ++i) {
         for (uint32_t j = i + 1; j < io->file_slots_free_count; ++j) {
@@ -1851,6 +1843,7 @@ static void check_file_slots(const struct engine *e)
     for (uint32_t i = 0; i < n; ++i) {
         CHECK(held[i] >= FILE_SLOT_BASE && held[i] < io->file_slot_next);
         CHECK((int32_t)held[i] != e->store->log_slot);
+        CHECK(held[i] != e->store->dir_slot);
         for (uint32_t j = i + 1; j < n; ++j) {
             CHECK(held[i] != held[j]);
         }
@@ -1863,8 +1856,11 @@ static void check_file_slots(const struct engine *e)
         bool found = false;
 
         if (e->fslots[i].file == -1 || (int32_t)slot == e->store->log_slot ||
-            (e->fslots[i].file >= 0 &&
-             strcmp(e->files[e->fslots[i].file].name, DIRECTORY "/log") == 0)) {
+            slot == e->store->dir_slot ||
+            (e->fslots[i].file == -2 &&
+             e->store->state == VSR_IO_STORE_OPENING) ||
+            strncmp(e->files[e->fslots[i].file].name, DIRECTORY "/log",
+                    sizeof(DIRECTORY "/log") - 1) == 0) {
             continue; /* The store's. */
         }
         for (uint32_t j = 0; j < n; ++j) {
@@ -3056,7 +3052,7 @@ static uint32_t engine_slots_in_use(const struct engine *e)
 }
 
 /* At rest, every engine file slot allocated is accounted for: the
- * module's (kept, transient, serves, directory), the store's log, or a
+ * module's (kept, transient, serves), the store's log or directory, or a
  * socket's; a slot taken and never installed would be none of them. */
 static void expect_slots_accounted(const struct engine *e)
 {
@@ -3070,7 +3066,7 @@ static void expect_slots_accounted(const struct engine *e)
     for (uint32_t i = 0; i < s->serves_count; ++i) {
         known += s->serves[i].slot != NONE ? 1 : 0;
     }
-    known += s->dir_slot != NONE ? 1 : 0;
+    known += e->store->dir_slot != NONE ? 1 : 0;
     known += e->store->log_slot >= 0 ? 1 : 0;
     for (uint32_t i = 0; i < SOCKETS; ++i) {
         known += world.socks[i].used && world.socks[i].owner == e->index &&
@@ -3774,6 +3770,24 @@ static void test_sync(void)
     joint_run(a, VSR_OP_SNAPSHOT_SYNC, y, VSR_IO_OK, VSR_IO_OK);
     CHECK(entry_of(a, y)->state == VSR_IO_SNAPSHOT_DURABLE);
     expect_idle(a);
+    /* No engine file slot is free: the file's kept one and the store's of
+     * the directory are all a SYNC needs (decisions/log-created-aside). */
+    {
+        uint32_t taken[FILE_SLOTS];
+        uint32_t count = 0;
+
+        for (uint32_t slot = vsr_io_engine_slot_alloc(a->io); slot != NONE;
+             slot = vsr_io_engine_slot_alloc(a->io)) {
+            taken[count++] = slot;
+        }
+        dir_fsyncs = a->dir_fsyncs;
+        joint_run(a, VSR_OP_SNAPSHOT_SYNC, y, VSR_IO_OK, VSR_IO_OK);
+        CHECK(a->dir_fsyncs == dir_fsyncs + 1);
+        while (count > 0) {
+            vsr_io_engine_slot_free(a->io, taken[--count]);
+        }
+    }
+    CHECK(a->dir_opens == 1); /* By the store, in all of this. */
     /* Refusals: an unknown id is FAILED; a second op on an entry RETRY. */
     {
         struct vsr_id unknown = {0x1234, 5};
@@ -3853,7 +3867,7 @@ static void test_sync(void)
           clients_file(a, y, false) != NULL);
 }
 
-/* DROP: forwarded first; on the caller's OK the kept slot is closed and
+/* DROP, its revision on media: forwarded first; on the caller's OK the kept slot is closed and
  * the file unlinked, then the core hears the unlink's outcome. A served
  * stream still reading the file delays the unlink, not the completion. A
  * DROP of an id the registry lacks unlinks a stray file of that name. */
@@ -3926,6 +3940,286 @@ static void test_drop(void)
     }
     expect_idle(a);
     engine_crash(a);
+}
+
+/* A DROP of `id` that names store revision `sequence`, taken. */
+static uint64_t drop_start(struct engine *e, struct task_holder *h,
+                           struct vsr_id id, uint64_t sequence)
+{
+    uint64_t op = next_op(e);
+
+    task_init(h, id, 5, sequence, 0);
+    CHECK(vsr_io_snapshots_drop(e->io, REPLICA, op, &h->task) == VSR_OK);
+    return op;
+}
+
+/* The rest of a forwarded DROP: the caller completes it OK, the file is
+ * unlinked and its entry freed, and the core hears OK. */
+static void drop_finish(struct engine *e, struct vsr_id id, uint64_t op)
+{
+    CHECK(forwarded_core(e, VSR_OP_SNAPSHOT_DROP, op) != NULL);
+    caller_done(e, op, VSR_IO_OK, NULL);
+    settle();
+    expect_core(e, op, VSR_IO_OK);
+    CHECK(clients_file(e, id, false) == NULL && entry_of(e, id) == NULL);
+}
+
+/* Stores one more transaction, written but not flushed (the store is in
+ * FDATASYNC mode and flushes at a SYNC alone); returns its sequence. The one
+ * before it is on media. */
+static uint64_t store_unflushed(struct engine *e, uint64_t sequence)
+{
+    uint64_t sync_op = submit_sync(e, sequence - 1);
+
+    settle();
+    expect_store(e, sync_op, VSR_IO_OK);
+    store_run(e, txn_append(e, sequence, 1, 8));
+    CHECK(e->store->written == sequence && e->store->flushed == sequence - 1);
+    return sequence;
+}
+
+/* The store writes no more: the flush of `sequence` fails. With `policy`
+ * CONTINUE it goes on from memory, with FENCE it is fenced. */
+static void store_break(struct engine *e, uint64_t sequence, uint8_t policy)
+{
+    uint64_t sync_op;
+
+    e->store->options.on_write_error = policy;
+    e->fail_fsync = -EIO;
+    sync_op = submit_sync(e, sequence);
+    settle();
+    expect_store(e, sync_op, VSR_IO_FAILED);
+    CHECK(e->store->error == -EIO &&
+          e->store->state == (policy == VSR_IO_WRITE_ERROR_CONTINUE
+                                  ? VSR_IO_STORE_READY
+                                  : VSR_IO_STORE_FAILED));
+}
+
+/* A clients file is there and nothing has it open. */
+static bool file_closed(const struct engine *e, struct vsr_id id)
+{
+    const struct dfile *f = clients_file(e, id, false);
+
+    return f != NULL && f->refs == 0;
+}
+
+/* A DROP waits for the revision it names to be on media
+ * (decisions/checkpoint-media-order). Revision s is written, not flushed:
+ * the DROP that names it is taken and nothing else happens, not even a
+ * flush, until a SYNC of the core's flushes the log; the one that names the
+ * revision before it is forwarded at the next poll. */
+static void test_drop_held(void)
+{
+    struct engine *a;
+    struct task_holder hx;
+    struct task_holder hy;
+    struct vsr_id x;
+    struct vsr_id y;
+    uint64_t x_op;
+    uint64_t y_op;
+    uint64_t sync_op;
+    uint64_t s = fresh_store(&a, 12, 2);
+    uint32_t flushes;
+
+    x = capture(a);
+    y = capture(a); /* The latest: its slot is kept. */
+    settle();
+    s = store_unflushed(a, s);
+    flushes = log_file(a)->fsyncs;
+    y_op = drop_start(a, &hy, y, s);
+    x_op = drop_start(a, &hx, x, s - 1);
+    step_checked(a);
+    drop_finish(a, x, x_op);
+    for (uint32_t i = 0; i < 4; ++i) {
+        world_advance(UINT64_C(10000000000));
+        settle();
+        CHECK(forwarded_count(a, VSR_IO_OP_CORE) == 0);
+        expect_no_core(a);
+        CHECK(clients_file(a, y, false) != NULL &&
+              clients_file(a, y, false)->refs == 1 &&
+              entry_of(a, y)->file_slot >= 0 &&
+              entry_of(a, y)->state == VSR_IO_SNAPSHOT_WRITTEN);
+        CHECK(log_file(a)->fsyncs == flushes && a->store->flushed == s - 1);
+    }
+    /* Nothing else is refused meanwhile, and the entry is taken. */
+    {
+        struct task_holder h;
+        uint64_t op;
+
+        CHECK(joint_start(a, VSR_OP_SNAPSHOT_DROP, &h, y, &op) == VSR_IO_RETRY);
+    }
+    sync_op = submit_sync(a, s);
+    settle();
+    expect_store(a, sync_op, VSR_IO_OK);
+    CHECK(a->store->flushed == s);
+    drop_finish(a, y, y_op);
+    expect_idle(a);
+    engine_crash(a);
+}
+
+/* A held DROP's file is served all the same. */
+static void test_drop_held_served(void)
+{
+    struct engine *a = &world.engines[0];
+    struct engine *b = &world.engines[1];
+    struct vsr_id x = fetch_setup(67, 4);
+    struct task_holder h;
+    uint64_t op;
+    uint64_t sync_op;
+    uint64_t s = store_unflushed(a, a->store->readable + 1);
+
+    op = drop_start(a, &h, x, s);
+    settle();
+    CHECK(forwarded_count(a, VSR_IO_OP_CORE) == 0);
+    fetch(b, x, 1);
+    CHECK(files_equal(clients_file(a, x, false), clients_file(b, x, false)));
+    expect_no_core(a);
+    sync_op = submit_sync(a, s);
+    settle();
+    expect_store(a, sync_op, VSR_IO_OK);
+    drop_finish(a, x, op);
+    expect_idle(a);
+    expect_idle(b);
+}
+
+/* The store stops writing while DROPs are held: the media name the
+ * snapshots for good. Each completes OK without the caller, its kept slot
+ * closed and its entry freed, and its file stays: one with a kept slot, one
+ * whose slot was released, and one of an id the registry lacked, its file
+ * left by an earlier run. */
+static void test_drop_given_up(void)
+{
+    static const uint8_t policies[2] = {VSR_IO_WRITE_ERROR_CONTINUE,
+                                        VSR_IO_WRITE_ERROR_FENCE};
+
+    for (uint32_t p = 0; p < 2; ++p) {
+        struct engine *a;
+        struct task_holder h[3];
+        struct vsr_id ids[3];
+        uint64_t ops[3];
+        uint64_t s = fresh_store(&a, 13 + p, 2);
+        struct craft c;
+
+        ids[0] = capture(a);
+        ids[1] = capture(a);
+        ids[2].hi = 0xABCD;
+        ids[2].lo = 7;
+        craft_file(&c, ids[2], 1, 8);
+        (void)file_install(a, ids[2], false, c.bytes, c.size);
+        settle();
+        s = store_unflushed(a, s);
+        CHECK(entry_of(a, ids[0])->file_slot < 0 &&
+              entry_of(a, ids[1])->file_slot >= 0 &&
+              entry_of(a, ids[2]) == NULL);
+        for (uint32_t i = 0; i < 3; ++i) {
+            ops[i] = drop_start(a, &h[i], ids[i], s);
+        }
+        settle();
+        expect_no_core(a);
+        store_break(a, s, policies[p]);
+        CHECK(forwarded_count(a, VSR_IO_OP_CORE) == 0);
+        expect_cores(a, ops, 3, VSR_IO_OK);
+        expect_no_core(a);
+        for (uint32_t i = 0; i < 3; ++i) {
+            CHECK(entry_of(a, ids[i]) == NULL && file_closed(a, ids[i]));
+        }
+        expect_idle(a);
+        /* One that comes after the error is given up like them, unless its
+         * revision reached the media before. */
+        ops[0] = drop_start(a, &h[0], ids[0], s);
+        settle();
+        CHECK(forwarded_count(a, VSR_IO_OP_CORE) == 0);
+        expect_core(a, ops[0], VSR_IO_OK);
+        CHECK(entry_of(a, ids[0]) == NULL && file_closed(a, ids[0]));
+        ops[0] = drop_start(a, &h[0], ids[0], s - 1);
+        settle();
+        drop_finish(a, ids[0], ops[0]);
+        expect_idle(a);
+        engine_crash(a);
+    }
+}
+
+/* The store stops writing while a DROP is held and a served stream reads
+ * its file: the core doesn't wait for the stream, the entry and its slot
+ * do, and the file stays. */
+static void test_drop_given_up_reader(void)
+{
+    struct engine *a = &world.engines[0];
+    struct engine *b = &world.engines[1];
+    struct vsr_id x = fetch_setup(68, 4);
+    struct task_holder h;
+    struct task_holder hf;
+    uint64_t op;
+    uint64_t fetch_op;
+    uint64_t s = store_unflushed(a, a->store->readable + 1);
+    uint32_t rounds = 0;
+
+    op = drop_start(a, &h, x, s);
+    a->hold_reads = true;
+    CHECK(fetch_start(b, &hf, x, 1, &fetch_op) == VSR_OK);
+    while (held_count(a) == 0) {
+        (void)world_run_checked(1);
+        CHECK(++rounds < 200);
+    }
+    CHECK(entry_of(a, x)->readers == 1);
+    store_break(a, s, VSR_IO_WRITE_ERROR_CONTINUE);
+    CHECK(forwarded_count(a, VSR_IO_OP_CORE) == 0);
+    expect_core(a, op, VSR_IO_OK);
+    CHECK(entry_of(a, x) != NULL);
+    a->hold_reads = false;
+    world_release_held(a);
+    settle();
+    CHECK(entry_of(a, x) == NULL && file_closed(a, x));
+    CHECK(forwarded_core(b, VSR_OP_SNAPSHOT_FETCH, fetch_op) != NULL);
+    task_result(&hf, x);
+    caller_done(b, fetch_op, VSR_IO_OK, &hf.checkpoint);
+    settle();
+    expect_checkpoint(b, fetch_op, x, &hf);
+    expect_no_core(a);
+    expect_idle(a);
+    expect_idle(b);
+}
+
+/* Nothing on media names a snapshot captured or fetched once the store
+ * wrote no more: its DROP waits for nothing and deletes the files, after a
+ * caller's failure too. A FETCH that found the file here already changes
+ * nothing: the media may name it. */
+static void test_drop_unrecorded(void)
+{
+    struct engine *a = &world.engines[0];
+    struct engine *b = &world.engines[1];
+    struct vsr_id x = fetch_setup(69, 2);
+    struct vsr_id y = capture(a);
+    struct vsr_id z;
+    struct task_holder h;
+    uint64_t op;
+    uint64_t s;
+
+    fetch(b, x, 1);
+    s = store_unflushed(b, b->store->readable + 1);
+    store_break(b, s, VSR_IO_WRITE_ERROR_CONTINUE);
+    fetch(b, x, 1); /* Held already. */
+    fetch(b, y, 1);
+    z = capture(b);
+    op = drop_start(b, &h, y, s);
+    step_checked(b);
+    CHECK(forwarded_core(b, VSR_OP_SNAPSHOT_DROP, op) != NULL);
+    caller_done(b, op, VSR_IO_RETRY, NULL);
+    settle();
+    expect_core(b, op, VSR_IO_RETRY);
+    op = drop_start(b, &h, y, s);
+    step_checked(b);
+    drop_finish(b, y, op);
+    op = drop_start(b, &h, z, s);
+    step_checked(b);
+    drop_finish(b, z, op);
+    op = drop_start(b, &h, x, s);
+    settle();
+    CHECK(forwarded_count(b, VSR_IO_OP_CORE) == 0);
+    expect_core(b, op, VSR_IO_OK);
+    CHECK(entry_of(b, x) == NULL && file_closed(b, x));
+    expect_no_core(b);
+    expect_idle(b);
 }
 
 /* The requester side's failures. A file the source serves wrongly (a bad
@@ -5160,68 +5454,6 @@ static void test_review_refetch_kept(void)
     expect_idle(b);
 }
 
-/* A failed directory open is retried by the SYNC that needs it: a
- * transient failure (EMFILE at the module's first poll) made every later
- * SNAPSHOT_SYNC FAILED, and each fences the replica. A SYNC waits for one
- * open of its own; if that fails too, the SYNC fails (no loop), and the
- * next SYNC tries again. */
-static void test_review_dir_retry(void)
-{
-    struct engine *a;
-    struct vsr_id x;
-    uint32_t opens;
-
-    world_reset(123);
-    a = engine_open(0);
-    a->fail_dir_opens = 2;
-    expect_store(a, store_start(a, VSR_START_NEW), VSR_IO_NOT_FOUND);
-    store_run(a, txn_identity(a, 1, VSR_MEMBER_FULL));
-    (void)store_clients(a, 2, 2, 8);
-    CHECK(a->dir_opens == 1 && a->fail_dir_opens == 1);
-    CHECK(a->snapshots->dir_slot == NONE);
-    x = capture(a);
-    /* The SYNC's own open fails too: FAILED once, bounded. The caller
-     * answered first, so the failure found in the module's prepare
-     * completes the op there, and wakes the loop to deliver it. */
-    {
-        struct task_holder h;
-        uint64_t op;
-        uint32_t steps = 0;
-
-        CHECK(joint_start(a, VSR_OP_SNAPSHOT_SYNC, &h, x, &op) == VSR_OK);
-        step_checked(a);
-        CHECK(forwarded_core(a, VSR_OP_SNAPSHOT_SYNC, op) != NULL);
-        caller_done(a, op, VSR_IO_OK, NULL);
-        vsr_io_deadlines_arm(&a->io->deadlines, DEADLINE_CAPTURE,
-                             VSR_NO_DEADLINE);
-        while (entry_of(a, x)->op != 0) {
-            step_checked(a);
-            CHECK(++steps < 20);
-        }
-        CHECK(capture_deadline_now(a));
-        expect_core(a, op, VSR_IO_FAILED);
-        settle();
-    }
-    CHECK(a->dir_opens == 2 && a->fail_dir_opens == 0);
-    CHECK(entry_of(a, x)->state == VSR_IO_SNAPSHOT_WRITTEN);
-    expect_idle(a);
-    /* The next SYNC opens the directory and succeeds; the one after it
-     * reuses the open directory. */
-    opens = a->dir_opens;
-    joint_run(a, VSR_OP_SNAPSHOT_SYNC, x, VSR_IO_OK, VSR_IO_OK);
-    CHECK(a->dir_opens == opens + 1 && a->snapshots->dir_slot != NONE);
-    CHECK(entry_of(a, x)->state == VSR_IO_SNAPSHOT_DURABLE);
-    {
-        const struct dfile *file = clients_file(a, x, false);
-
-        CHECK(file != NULL && strcmp(file->durable_name, file->name) == 0);
-    }
-    joint_run(a, VSR_OP_SNAPSHOT_SYNC, x, VSR_IO_OK, VSR_IO_OK);
-    CHECK(a->dir_opens == opens + 1);
-    expect_idle(a);
-    engine_crash(a);
-}
-
 /* A crafted file of three records (clients 0x60..0x62, 16-byte results)
  * with record 1 replaced so that every record CRC, the count and the
  * trailer's magic still hold: 0 a copy of record 0, 1 another client's
@@ -5538,6 +5770,52 @@ static void test_drop_cold_read(void)
         drop_under_read(b, x, load_op, 0, base, base);
         expect_client_record(b, 3); /* The new base still serves. */
     }
+}
+
+/* A DROP of the base given up under a cold read of it, when the store stops
+ * writing: the kept slot is closed only after the read, as for one the
+ * caller completed, and the file stays. */
+static void test_drop_given_up_cold_read(void)
+{
+    struct engine *b = &world.engines[1];
+    struct vsr_id x = fetch_setup(153, 8);
+    const struct vsr_io_snapshot *entry;
+    struct task_holder h;
+    uint32_t lease = NONE;
+    uint64_t load_op;
+    uint64_t op;
+    uint64_t s;
+    int32_t slot;
+
+    s = restore_fetched(b, x, 2);
+    CHECK(b->store->written == s && b->store->flushed < s);
+    b->hold_reads = true;
+    load_op = load_client(b, s, client_n(3));
+    op = drop_start(b, &h, x, s);
+    settle();
+    CHECK(held_count(b) == 1 && b->store->cold_active != 0);
+    entry = entry_of(b, x);
+    slot = entry->file_slot;
+    CHECK(slot >= 0);
+    store_break(b, s, VSR_IO_WRITE_ERROR_CONTINUE);
+    settle_retry();
+    CHECK(entry->keep_file && entry->file_slot == slot);
+    CHECK(clients_file(b, x, false)->refs == 1); /* No CLOSE. */
+    CHECK(b->store->base_slot == slot);
+    expect_no_core(b);
+    expect_no_store(b);
+
+    b->hold_reads = false;
+    world_release_held(b);
+    settle();
+    CHECK(forwarded_count(b, VSR_IO_OP_CORE) == 0);
+    (void)expect_loaded(b, load_op, VSR_IO_OK, &lease);
+    release_lease(b, lease);
+    expect_core(b, op, VSR_IO_OK);
+    expect_no_core(b);
+    CHECK(entry_of(b, x) == NULL && file_closed(b, x));
+    CHECK(b->store->base_slot == -1);
+    expect_idle(b);
 }
 
 /* A base load never reads a file being dropped: a RESTORE of an id whose
@@ -5908,6 +6186,11 @@ int main(void)
     test_capture_failures();
     test_sync();
     test_drop();
+    test_drop_held();
+    test_drop_held_served();
+    test_drop_given_up();
+    test_drop_given_up_reader();
+    test_drop_unrecorded();
     test_fetch_failures();
     test_serve();
     test_base_loads();
@@ -5917,12 +6200,12 @@ int main(void)
     test_review_sync_release();
     test_review_capture_release();
     test_review_refetch_kept();
-    test_review_dir_retry();
     test_review_record_integrity();
     test_review_witness_promotion();
     test_review_serve_refusals();
     test_review_release_cold_read();
     test_drop_cold_read();
+    test_drop_given_up_cold_read();
     test_review_load_dropping();
     test_review_serve_no_slot();
     test_review_odd_results();

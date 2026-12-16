@@ -33,7 +33,8 @@ enum vsr_io_slot_kind {
     VSR_IO_SLOT_FLUSH,    /* Store fdatasync */
     VSR_IO_SLOT_SUPER,    /* Superblock write */
     VSR_IO_SLOT_LOAD,     /* Cold LOAD read */
-    VSR_IO_SLOT_FILE,     /* OPENAT/CLOSE/FALLOCATE/STATX/UNLINK/RENAME */
+    VSR_IO_SLOT_FILE,     /* Store OPENAT/FALLOCATE/STATX/RENAMEAT, and the
+                             FSYNCs that end an open */
     VSR_IO_SLOT_CLIENTS,  /* Clients file read or write chunk */
     VSR_IO_SLOT_STREAM,   /* Stream file read chunk */
     VSR_IO_SLOT_FILES,    /* FILES_UPDATE emptying an engine file slot */
@@ -49,7 +50,7 @@ struct vsr_io_slot {
     uint8_t expected;    /* Completions still expected before free. */
     uint16_t reserved;
     uint32_t owner;  /* Link, replica or stream index. */
-    uint32_t sub;    /* Per kind: write index, chunk index, ... */
+    uint32_t sub;    /* Per kind: write index, chunk index, write length. */
     uint64_t cookie; /* Per kind: op id, sequence, byte offset. */
 };
 

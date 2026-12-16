@@ -426,7 +426,9 @@ struct vsr_io_limits {
  * clients files (base, latest capture, pending base) and the transient
  * clients files (a capture being written, a fetch or base load, a file
  * opened for its SYNC). The check requires only two per replica beyond the
- * first three terms; a snapshot step that finds no free slot retries later.
+ * first three terms, for the directory and the log: a store that finds no
+ * free slot for either fails to open, while a snapshot step that finds none
+ * retries later.
  * buffer_regions covers one region for the payload pool plus one per
  * attached replica for its tail buffers.
  */
@@ -679,8 +681,13 @@ int vsr_io_run(struct vsr_io *io, const struct vsr_io_hooks *hooks);
  * that fail verification, else the source's END status, CORRUPT reading as
  * FAILED); SNAPSHOT_SYNC and SNAPSHOT_DROP are forwarded and completed to
  * the core when the file is durable, or unlinked, and the caller completed.
- * A DROP whose file a served stream still reads completes at the caller's
- * completion, and the file is unlinked after the stream ends.
+ * A DROP is forwarded only once the store revision its task names is on
+ * media, since a crash before that can bring back a log that still needs
+ * the snapshot: in VSR_REPLICATED mode, up to a flush interval later. If the
+ * store stops writing first, it completes without the caller, and both
+ * halves' files stay. A DROP whose file a served stream still reads
+ * completes at the caller's completion, and the file is unlinked after the
+ * stream ends.
  * SNAPSHOT_INSTALL is forwarded unchanged.
  * ---------------------------------------------------------------------- */
 
@@ -906,6 +913,12 @@ int vsr_io_slab_release(struct vsr_io *io, uint16_t id);
  * SYNC and RECLAIM against it. Its contract is the storage section of
  * docs/vsr-api.md; what follows are the physical policies.
  *
+ * The directory must exist, and its own name is the caller's to make
+ * durable: the engine fsyncs the directory, so that the files in it keep
+ * their names after a crash, but never its parent. A missing log is created
+ * as `log.tmp`, replacing one that an earlier crash left, then flushed and
+ * renamed, so a crash leaves a whole `log` or none.
+ *
  * STORE completes as soon as its record is packed into the tail buffers and
  * indexed: readable, not durable. Only SYNC waits for the write and a flush.
  * Records are packed by copy into the block-aligned registered tail ring,
@@ -1012,10 +1025,11 @@ struct vsr_io_store_status {
 struct vsr_io_replica_options {
     struct vsr_options core; /* Borrowed during attach; copied. */
     struct vsr_io_store_options store;
-    const char *path; /* Store directory; must exist. Copied by attach
-                         (1 to 4095 bytes). Opened relative to AT_FDCWD;
-                         a simulation maps that to the node's virtual
-                         root. */
+    const char *path; /* Store directory; must exist, its own name made
+                         durable by the caller (an fsync of its parent).
+                         Copied by attach (1 to 4095 bytes). Opened
+                         relative to AT_FDCWD; a simulation maps that to
+                         the node's virtual root. */
     uint32_t reserved;
 };
 
@@ -1050,7 +1064,7 @@ int vsr_io_attach(struct vsr_io *io,
 /* Only after the STATUS op reporting STOPPED, once the store's own
  * write-behind writes and flushes have completed and no op naming the
  * replica waits to be polled: closes the store (the next prepare empties
- * the file slots of its log and clients files) and releases the tail
+ * the file slots of its directory, log and clients files) and releases the tail
  * registration. EBUSY otherwise; keep driving the loop. The regions are the
  * caller's again; vsr_io_replica_core still returns the core, for
  * vsr_deinit. */

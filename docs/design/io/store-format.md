@@ -2,7 +2,7 @@
 
 Covers: nothing; [store.md](store.md) covers the store's files and links this doc.
 Contract: `include/vsr-io.h`; `docs/vsr-api.md` "Indexed storage"
-Tests: `tests/unit/store.c`, `tests/fuzzy/recovery.c`
+Tests: `tests/unit/store.c`, `tests/integration/crash_points.c`, `tests/fuzzy/recovery.c`
 
 ## Purpose
 
@@ -191,7 +191,7 @@ slot. The state follows it, then a CRC.
 | 40 | `last_sequence` | 8 | Last sequence packed before the segment; 0 in a fresh store |
 | 48 | `durable_floor` | 8 | The store's `durable` when the segment opened |
 | 56 | `client_base` | 8 | Sequence at which the anchor's clients file is the client base; 0 when none |
-| 64 | `log_begin` | 8 | The log bounds |
+| 64 | `log_begin` | 8 | The log bounds; both 0 until a change names an op |
 | 72 | `log_end` | 8 | |
 
 When STATE is set, the fixed part is followed by:
@@ -383,6 +383,11 @@ A FETCH writes `clients-<id>.tmp` (`O_CREAT | O_TRUNC`), checks it as it
 streams in, and renames it to `clients-<id>`. A fetch that fails unlinks
 the `.tmp` file.
 
+**On media.** A clients file and its name are synced before the PUBLISH or
+RESTORE that names it is written. The file is unlinked only once the log
+on media no longer needs it (decisions/checkpoint-media-order). Whatever
+revision a crash brings back, the file its anchor names is whole.
+
 **Reading.** A base load or a fetch reads the file in order and checks
 each part:
 
@@ -409,27 +414,34 @@ is `CORRUPT`, never an empty table (decisions/base-files).
 Recovery rebuilds every index by scanning the log, which holds no index
 records (decisions/recovery-by-full-scan).
 
-`vsr_io_store_open` first opens `log` with OPENAT into an engine file slot.
-The flags are `O_RDWR`, plus `O_DIRECT` when `direct_io` is set and
-`O_DSYNC` in DSYNC mode. Each step below is one executor record.
+`vsr_io_store_open` first opens the replica's directory, then `log`, each
+with an OPENAT into an engine file slot. The log's flags are `O_RDWR`,
+plus `O_DIRECT` when `direct_io` is set and `O_DSYNC` in DSYNC mode. Each
+step below is one executor record.
 `prepare_recovery` issues them one at a time and passes straight through
 the stages that need no I/O (`enum recovery_stage`).
 
 **A missing log** (`ENOENT`) is created. Under RECOVER the RECOVERY load
 completes `NOT_FOUND` at once, and the STOREs of a warm-up are held until
 the store is READY. Under NEW and JOIN the load completes `NOT_FOUND`
-when the store is READY (decisions/recover-missing-log). Creation runs in
-this order:
+when the store is READY (decisions/recover-missing-log). Creation makes
+the log under the name `log.tmp`, so that `log` is never half a log
+(decisions/log-created-aside). It runs in this order:
 
-1. OPENAT with `O_CREAT | O_EXCL` and the flags above.
+1. OPENAT of `log.tmp` with `O_CREAT | O_TRUNC` and the flags above.
 2. FALLOCATE, one slot at a time up to `segments`; the first also covers
    the two superblock blocks.
 3. Both superblocks, in one write.
 4. The first segment's header in slot 0, with STATE clear.
-5. In FDATASYNC mode, a flush issued after the header's write.
+5. In both sync modes, an FSYNC of the file once the header's write is
+   over.
+6. RENAMEAT of `log.tmp` to `log`.
+7. An FSYNC of the directory. (Its own name is the application's to make
+   durable.)
 
 The store is then READY. Any error during creation fences it with
-`FAILED`, and so does an error from the first OPENAT other than `ENOENT`.
+`FAILED`, and so does an error from the directory's OPENAT, or from the
+log's other than `ENOENT`.
 
 **An existing log** is recovered under every start mode
 (decisions/stray-store-files). The core itself rejects a recovered row
@@ -556,13 +568,16 @@ under NEW or JOIN, and a log with no records recovers as `NOT_FOUND`
    is written with the new run, the file's slot count, the unchanged start
    segment and `durable_floor` equal to the recovered sequence. In
    FDATASYNC mode it is flushed again, so the new run is on media before
-   any record carries it (decisions/recovery-flush-and-resume). A failed
-   flush or write is `FAILED`.
+   any record carries it (decisions/recovery-flush-and-resume). Last, in
+   both modes, an FSYNC of the directory puts the log's name on media,
+   which the process that created it may not have done
+   (decisions/log-created-aside). A failed flush or write is `FAILED`.
 10. **Ready.** The store becomes READY. The RECOVERY load completes
     `NOT_FOUND` when the log has no records. Otherwise it completes with
     `vsr_recovered{identity, sequence, log_begin, log_end, hard, anchor or
     NULL}`, built as deep copies in a lease region
-    (decisions/recovered-row-deep-copy).
+    (decisions/recovered-row-deep-copy). Bounds that are still 0 are
+    reported as 1, the core's empty log at genesis.
 
 While a recovery read is in flight, `vsr_io_store_close` returns `EBUSY`.
 A fence during recovery releases the slab when that read completes.
@@ -649,9 +664,9 @@ slot (open/store-slot-fail-transient-holds).
 - **The core.** It takes the RECOVERY load's row and its sequence as its
   durable prefix, and rejects a row it cannot start from
   (`docs/vsr-api.md` "Indexed storage").
-- **The executor.** The store reaches the file only through executor
-  records (OPENAT, STATX, FALLOCATE, READ, WRITE, FSYNC), whose lengths
-  are 32 bits.
+- **The executor.** The store reaches its files only through executor
+  records (OPENAT, STATX, FALLOCATE, READ, WRITE, FSYNC, RENAMEAT), whose
+  lengths are 32 bits.
 
 ## Failure handling
 
@@ -675,22 +690,30 @@ slot (open/store-slot-fail-transient-holds).
 - **A transient read error** costs one re-read. The superblocks, every
   header and every range the chain replays are read twice before they are
   judged. A sweep skips a failed read to the next block without a re-read.
-- **A write error** after creation fences under
+- **A write error** once the store is READY fences under
   `VSR_IO_WRITE_ERROR_FENCE`. Under `VSR_IO_WRITE_ERROR_CONTINUE` it puts
   the store in memory-only mode: no further writes, no superblock, and
-  freeing as described above. A short superblock write is not taken for
-  an error (open/store-short-superblock-write).
+  freeing as described above. A short superblock write is a write error
+  like a negative one (decisions/no-split-writes).
 
 ## Tests
 
 - `tests/unit/store.c` drives the store over an in-memory disk model. The
   model checks O_DIRECT alignment, asserts that no segment block is
   written twice, and can tear or lose writes and invert a byte a read
-  returns.
-  - Creation and opening: `test_create`, `test_recover_missing`,
-    `test_open_existing`.
+  returns. It knows the names `log` and `log.tmp`, and which of them are on
+  media.
+  - Creation: `test_create` (the records and their order, in both sync
+    modes), `test_create_failures` (each record failed in turn, under both
+    policies), `test_create_crash` (a crash after each record issued and
+    completed, losing what no flush covers, with the name changes kept and
+    lost), `test_create_leftover` (a `log.tmp` of an earlier crash) and
+    `test_recover_missing`.
+  - Opening: `test_open_existing`, `test_create_two_slots`,
+    `test_open_no_slot`, and the directory's FSYNC that ends every recovery
+    (`test_recover_names`, `test_recover_unsynced_name`).
   - Superblock writes: `test_growth`, `test_idle_superblock`,
-    `test_state_headers`.
+    `test_state_headers`, and the `test_short_superblock_*` cases.
   - Freeing: `test_free_segments`, `test_freeing_flush`,
     `test_reclaim_media`, `test_review_freeing_dirty`,
     `test_review_memory_only_free`.
@@ -706,27 +729,23 @@ slot (open/store-slot-fail-transient-holds).
   libFuzzer. It builds logs through STOREs, SYNCs, RECLAIMs, LOADs and
   crashes with torn writes, lost blocks or flipped bytes. It compares each
   recovery's verdict with an independent reading of the raw image.
+- `tests/integration/crash_points.c` crashes a real replica at every
+  record of its engine, creation, checkpoints and a fetch included. Each
+  time the log is absent or recovers, with the checkpoint it names whole.
 - `tests/unit/codec.c` covers the encoders and decoders of these layouts,
   and `tests/unit/snapshot.c` covers the clients file's writer and readers.
 
 ## Known limits
 
-- A crash while the log is being created leaves a log that recovery calls
-  `CORRUPT`, and nothing fsyncs the directory after the create
-  (open/store-creation-not-crash-safe).
 - Recovery reads every slot of the file, not just the live data
   (open/store-recovery-reads-whole-log).
 - A superblock read that fails twice, or a re-read that stays short, is
   reported as damage (open/store-recovery-read-errors-as-damage).
 - The log is a file, never a block device (open/store-block-devices).
-- A short superblock write counts as complete
-  (open/store-short-superblock-write).
 - A failed growth FALLOCATE fences the store even under
   `VSR_IO_WRITE_ERROR_CONTINUE` (open/store-growth-failure-fences).
 - Stray `clients-*` files are neither refused nor unlinked
   (open/store-stray-clients-files).
-- In replicated mode the old anchor's file can go before the PUBLISH that
-  replaced it is on media (open/store-replicated-anchor-before-media).
 - A foreign base file may lack a record freed under the previous base
   (open/store-foreign-base-uncovered-record).
 - The client-table merge compares an equal request number by its op only

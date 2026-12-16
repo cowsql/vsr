@@ -48,8 +48,8 @@ module carries it out.
    `status.checkpoint_op` move only when `safe_sequence` reaches the
    sequence of the STORE that published or restored the checkpoint; only
    recovery publishes at once, a checkpoint the store already holds. In
-   durable mode a fresh image is SNAPSHOT_SYNCed before that STORE is
-   issued.
+   both durability modes a fresh image is SNAPSHOT_SYNCed before that STORE
+   is issued (decisions/checkpoint-media-order).
 6. **Trimming follows publication.** TRIM removes only entries at or below
    the published checkpoint's op, and `log_begin` moves only once the TRIM's
    revision is safe. A witness also needs the guard clear and the retained
@@ -202,10 +202,10 @@ fence and clears `checkpoint_requested`.
 On success the module checks that the returned descriptor has the
 template's op, view and epoch and that its ID is not held by another
 slot, releases the fence, retains the descriptor in the candidate slot as
-`local`, and moves to `SYNC_PENDING` in durable mode or `STORE_PENDING`
-otherwise. The STORE is a
-`VSR_STORE_PUBLISH_CHECKPOINT` carrying the slot's lease, with `written_end`
-as the log end. Once safe, the slot becomes `published`, `checkpoint_op`
+`local`, and moves to `SYNC_PENDING`. The application runs on meanwhile:
+neither the SNAPSHOT_SYNC nor the STORE after it holds the fence. The STORE
+is a `VSR_STORE_PUBLISH_CHECKPOINT` carrying the slot's lease, with
+`written_end` as the log end. Once safe, the slot becomes `published`, `checkpoint_op`
 moves, an advertisement round starts and the module returns to idle. The
 slot published before stays used; the DROP step releases it.
 
@@ -228,8 +228,8 @@ picks the first stage:
 | none | witness | finishes at once with `VSR_IO_OK` |
 | none | full | genesis INSTALL |
 | given | witness | RESTORE, then publish |
-| given, not held locally | full | FETCH, SYNC (durable mode), RESTORE, publish, INSTALL |
-| given, held locally | full | SYNC if durable mode and not yet synced, RESTORE, publish, INSTALL |
+| given, not held locally | full | FETCH, SYNC, RESTORE, publish, INSTALL |
+| given, held locally | full | SYNC if not yet synced, RESTORE, publish, INSTALL |
 
 FETCH names the peer, the candidate as target and the published
 checkpoint, if any, as basis, passes their leases, and reserves
@@ -325,9 +325,14 @@ The DROP step skips the whole pass while the epoch guard is set. Otherwise
 it takes the first slot that is used, not the candidate, not pinned, not
 being dropped, and not published (except a demoted anchor, invariant 9). A
 descriptor-only slot is released at once. A local image gets a DROP with
-the slot's lease and is marked `dropping`. On success the slot is
-released; for the demoted anchor it stays published with `local` and
-`durable` cleared. On failure the mark is cleared and a retry is scheduled.
+the slot's lease and is marked `dropping`. The task's sequence is
+`safe_sequence`: from that revision on the store doesn't need the image,
+and the host deletes it only once the revision is on media
+(decisions/checkpoint-media-order). In replicated mode the DROP may
+therefore stay out for a flush interval; its slot is taken until then, and
+nothing else waits for it. On success the slot is released; for the demoted
+anchor it stays published with `local` and `durable` cleared. On failure
+the mark is cleared and a retry is scheduled.
 
 ### Advertisement and coverage
 
@@ -480,10 +485,15 @@ later are ignored.
 ## Tests
 
 - `tests/integration/checkpoints.c`: capture, trim and restart in durable,
-  replicated and minimum-budget modes; a delayed snapshot that must not
-  rewind; a recovered anchor at the log tip; distinct full-member coverage
-  before a witness publishes and trims; capture retry and STOP with a
-  CAPTURE outstanding; a recovery FETCH with duplicated messages.
+  replicated and minimum-budget modes; a recovered anchor at the log tip;
+  capture retry and STOP with a CAPTURE outstanding. In both durability
+  modes: a delayed snapshot that must not rewind, with requests answered
+  while its SNAPSHOT_SYNC is outstanding and no PUBLISH before that
+  completes; a SNAPSHOT_SYNC that fails; the revision a DROP names, first
+  issued, retried, and for a demoted anchor; a demoted member promoted
+  again; distinct full-member coverage before a witness publishes and trims;
+  a recovery FETCH with duplicated messages, synced before its RESTORE and
+  not again after a crash.
 - `tests/integration/capture.c`: hints deferred by APPLY, read and replay
   fences, coalesced, interval and genesis capture, witnesses ignoring
   hints, CAPTURE retry and corruption, inconsistent CAPTURE results,

@@ -444,7 +444,8 @@ capture. A CAPTURE or FETCH result whose op, view or epoch differs from the
 task's checkpoint, a FETCH result with another ID, or a CAPTURE ID the core
 already holds for another snapshot is consumed and fences
 `VSR_FAILURE_SNAPSHOT`. In `vsr_snapshot_task`, `op` is the checkpoint's op,
-`sequence` is the client revision on CAPTURE, the restored base on INSTALL and 0
+`sequence` is the client revision on CAPTURE, the restored base on INSTALL, the
+revision from which the store no longer needs the snapshot on DROP and 0
 otherwise, `peer` is the FETCH source and 0 otherwise, and only FETCH sets
 `basis`. Completion releases the mutation fence; later copying/flushing is free
 to proceed concurrently.
@@ -474,8 +475,10 @@ A demoted full member keeps its donor image and materialized FULL role until
 handoff permits release, even though voting and primary eligibility use the new
 membership.
 
-In durable mode the order is SNAPSHOT_SYNC, STORE publication/restoration, SYNC
-of that store revision, then dependent trimming or participation. PUBLISH does
+The order is SNAPSHOT_SYNC, STORE publication/restoration, in durable mode SYNC
+of that store revision, then dependent trimming or participation. Delete a
+dropped snapshot only once the DROP's `sequence` is on media: an earlier
+revision that a crash brings back may still name it. PUBLISH does
 not rewind the running application or client table. RESTORE selects the indexed
 base; INSTALL then establishes the application boundary before suffix replay.
 A failed INSTALL cannot be reported as partial success. Successful CAPTURE/FETCH

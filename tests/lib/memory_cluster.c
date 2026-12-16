@@ -49,6 +49,7 @@ struct mem_snapshot {
 
 struct mem_snapshot_hold {
     struct mem_snapshot *snapshot;
+    uint64_t dropped; /* Revision the last DROP named; 0 when none stands. */
     bool durable;
     bool held;
 };
@@ -768,12 +769,13 @@ static void snapshot_acquire(struct mem_node *node,
         snapshot_hold(node, snapshot->checkpoint->id);
     if (hold != NULL) {
         hold->held = true;
+        hold->dropped = 0;
         return;
     }
     node->snapshots = resize(node->snapshots, node->snapshot_count + 1,
                              sizeof(*node->snapshots));
     node->snapshots[node->snapshot_count++] =
-        (struct mem_snapshot_hold){snapshot, false, true};
+        (struct mem_snapshot_hold){snapshot, 0, false, true};
 }
 
 static bool snapshot_available(struct mem_node *node,
@@ -792,6 +794,22 @@ static bool snapshot_available(struct mem_node *node,
             return true;
     }
     return false;
+}
+
+/* A crash may bring back any revision of a full member that names a snapshot,
+ * so its content is durable before the core relies on it, in either mode. */
+static bool snapshot_secured(struct mem_node *node, struct vsr_id id)
+{
+    struct mem_snapshot_hold *hold = snapshot_hold(node, id);
+    return snapshot_available(node, hold) && hold->durable;
+}
+
+static bool needs_snapshot(const struct vsr_recovered *recovered,
+                           struct vsr_id id)
+{
+    return recovered != NULL && recovered->hard.role == VSR_MEMBER_FULL &&
+           recovered->checkpoint != NULL &&
+           same_id(recovered->checkpoint->id, id);
 }
 
 static const struct vsr_entry *revision_entry(struct mem_node *node,
@@ -820,6 +838,15 @@ static void observe_store(struct mem_node *node, uint64_t first)
         const struct vsr_recovered *recovered =
             mem_store_recovered(node->store, sequence);
         CHECK(recovered != NULL);
+        for (size_t i = 0; i < node->snapshot_count; i++) {
+            const struct mem_snapshot_hold *hold = &node->snapshots[i];
+            const struct vsr_id id = hold->snapshot->checkpoint->id;
+            ORACLE(node, NULL,
+                   hold->dropped == 0 || !needs_snapshot(recovered, id),
+                   "revision %" PRIu64 " names snapshot %" PRIu64 ":%" PRIu64
+                   " whose DROP named revision %" PRIu64,
+                   sequence, id.hi, id.lo, hold->dropped);
+        }
         for (uint64_t op = 1; op <= recovered->hard.committed; op++) {
             const struct vsr_entry *entry = revision_entry(node, sequence, op);
             CHECK(entry != NULL);
@@ -1017,6 +1044,29 @@ static void check_chunk(const struct mem_node *node, const struct vsr_op *op,
         count == 0 ? 0 : chunk->state.entries.entries[0].op);
 }
 
+/* From the revision a DROP names on, the store needs the snapshot no more:
+ * neither in a revision it holds now nor, through hold->dropped, in one that
+ * becomes readable later. */
+static void check_drop(struct mem_node *node, const struct vsr_op *op,
+                       uint64_t frontier)
+{
+    const struct vsr_snapshot_task *task = op->data;
+    const struct vsr_id id = task->checkpoint->id;
+    struct mem_snapshot_hold *hold = snapshot_hold(node, id);
+    ORACLE(node, op, task->sequence >= 1 && task->sequence <= frontier,
+           "DROP names revision %" PRIu64 " outside frontier %" PRIu64,
+           task->sequence, frontier);
+    for (uint64_t sequence = task->sequence;
+         sequence <= mem_store_readable(node->store); sequence++)
+        ORACLE(node, op,
+               !needs_snapshot(mem_store_recovered(node->store, sequence), id),
+               "DROP of snapshot %" PRIu64 ":%" PRIu64 " from revision %" PRIu64
+               " but revision %" PRIu64 " names it",
+               id.hi, id.lo, task->sequence, sequence);
+    if (hold != NULL)
+        hold->dropped = task->sequence;
+}
+
 /* Audit at issuance, before the adapter can accidentally hide missing core
  * dependencies by completing a STORE/SYNC ahead of a SEND or APPLY. */
 static void action_prerequisites(struct mem_node *node, const struct vsr_op *op)
@@ -1053,11 +1103,10 @@ static void action_prerequisites(struct mem_node *node, const struct vsr_op *op)
                 (change->type == VSR_STORE_PUBLISH_CHECKPOINT ||
                  change->type == VSR_STORE_RESTORE_CHECKPOINT)) {
                 const struct vsr_checkpoint *checkpoint = change->data;
-                struct mem_snapshot_hold *hold =
-                    snapshot_hold(node, checkpoint->id);
-                CHECK(snapshot_available(node, hold));
-                if (node->options.durability == VSR_DURABLE)
-                    CHECK(hold->durable);
+                ORACLE(node, op, snapshot_secured(node, checkpoint->id),
+                       "STORE names snapshot %" PRIu64 ":%" PRIu64
+                       " that this node does not hold durably",
+                       checkpoint->id.hi, checkpoint->id.lo);
             }
         }
     } else if (op->type == VSR_OP_APPLY) {
@@ -1106,6 +1155,8 @@ static void action_prerequisites(struct mem_node *node, const struct vsr_op *op)
                    " named by outstanding op %" PRIu64 " type %" PRIu32,
                    op->arg, needed, other->id, other->type);
         }
+    } else if (op->type == VSR_OP_SNAPSHOT_DROP) {
+        check_drop(node, op, sequence);
     } else if (op->type == VSR_OP_READ_READY) {
         check_read_fence(node, op);
     } else if (op->type == VSR_OP_REPLY) {
@@ -1183,13 +1234,11 @@ static void action_prerequisites(struct mem_node *node, const struct vsr_op *op)
         case VSR_MSG_CHECKPOINT: {
             const struct vsr_checkpoint *checkpoint = message->body;
             CHECK(ready != NULL && ready->hard.committed >= checkpoint->op);
-            if (ready->hard.role == VSR_MEMBER_FULL) {
-                struct mem_snapshot_hold *hold =
-                    snapshot_hold(node, checkpoint->id);
-                CHECK(hold != NULL);
-                if (node->options.durability == VSR_DURABLE)
-                    CHECK(hold->durable);
-            }
+            if (ready->hard.role == VSR_MEMBER_FULL)
+                ORACLE(node, op, snapshot_secured(node, checkpoint->id),
+                       "CHECKPOINT advertises snapshot %" PRIu64 ":%" PRIu64
+                       " that this node does not hold durably",
+                       checkpoint->id.hi, checkpoint->id.lo);
             break;
         }
         case VSR_MSG_START_EPOCH:
@@ -1329,6 +1378,7 @@ static int snapshot_execute(struct mem_node *node, struct mem_effect *effect)
             hold = snapshot_hold(node, task->checkpoint->id);
         } else {
             hold->held = true;
+            hold->dropped = 0;
         }
         CHECK(hold != NULL);
         effect->result = mem_clone(effect->result_graph, MEM_CHECKPOINT,
@@ -1384,6 +1434,14 @@ bool mem_node_execute(struct mem_node *node, size_t index, int status)
         effect->status = status;
         effect->result_graph = mem_graph_create();
         if (status != VSR_IO_OK) {
+            if (effect->op.type == VSR_OP_SNAPSHOT_DROP) {
+                /* The core keeps the snapshot, and may adopt it again. */
+                const struct vsr_snapshot_task *task = effect->op.data;
+                struct mem_snapshot_hold *hold =
+                    snapshot_hold(node, task->checkpoint->id);
+                if (hold != NULL)
+                    hold->dropped = 0;
+            }
             effect->executed = true;
             return true;
         }
@@ -1692,6 +1750,7 @@ void mem_node_crash(struct mem_node *node)
             node->snapshot_count--;
         } else {
             node->snapshots[index].held = false;
+            node->snapshots[index].dropped = 0;
         }
     }
 }

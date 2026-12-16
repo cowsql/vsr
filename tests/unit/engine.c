@@ -162,6 +162,8 @@ struct wrap {
     bool logging;
     struct vsr_io_cqe log[LOG_CQES];
     uint32_t log_count;
+    bool ordered;    /* One replica: its store's records come first. */
+    uint32_t joined; /* Batches seen with snapshot records after them. */
 };
 
 struct node {
@@ -252,6 +254,35 @@ static void wrap_random(void *ctx, void *bytes, size_t size)
     w->inner.ops->random(w->inner.ctx, bytes, size);
 }
 
+static uint8_t slot_kind(uint64_t user_data)
+{
+    return (uint8_t)(user_data >> 48);
+}
+
+/* Within a batch no record of the store follows one of the snapshot
+ * module. */
+static void check_order(struct wrap *w, const struct vsr_io_sqe *sqes,
+                        uint32_t count)
+{
+    bool store = false;
+    bool clients = false;
+
+    for (uint32_t i = 0; i < count; ++i) {
+        uint8_t kind = slot_kind(sqes[i].user_data);
+
+        if (VSR_IO_OWNER(sqes[i].user_data) != OWNER) {
+            continue;
+        }
+        if (kind == VSR_IO_SLOT_CLIENTS) {
+            clients = true;
+        } else if (kind >= VSR_IO_SLOT_WRITE && kind <= VSR_IO_SLOT_FILE) {
+            CHECK(!clients);
+            store = true;
+        }
+    }
+    w->joined += store && clients ? 1 : 0;
+}
+
 static int wrap_submit(void *ctx, const struct vsr_io_sqe *sqes, uint32_t count,
                        uint32_t want, uint64_t min_wait_ns,
                        uint64_t deadline_ns)
@@ -259,6 +290,9 @@ static int wrap_submit(void *ctx, const struct vsr_io_sqe *sqes, uint32_t count,
     struct wrap *w = ctx;
 
     w->submits++;
+    if (w->ordered) {
+        check_order(w, sqes, count);
+    }
     if (w->fail_submit != 0) {
         int rc = w->fail_submit;
 
@@ -1082,6 +1116,11 @@ static void make_directory(struct node *n, const char *path)
         struct vsr_io_cqe cqe;
 
         if (n->ex.ops->reap(n->ex.ctx, &cqe, 1) == 1) {
+            if (VSR_IO_OWNER(cqe.user_data) == OWNER) {
+                /* Another replica's record, in flight since before. */
+                CHECK(PURE(n, vsr_io_complete(n->io, &cqe, 1)) == VSR_OK);
+                continue;
+            }
             CHECK(cqe.user_data == user_data);
             CHECK(cqe.result == 0 || cqe.result == -EEXIST);
             return;
@@ -1186,8 +1225,19 @@ static void stop_app(struct app *app)
 static bool detached(void *ctx)
 {
     struct app *app = ctx;
+    const struct vsr_io_store *store = &app->replica->store;
+    uint32_t log_slot = store->file_slot;
+    uint32_t dir_slot = store->dir_slot;
 
-    return vsr_io_detach(app->replica) == VSR_OK;
+    if (vsr_io_detach(app->replica) != VSR_OK) {
+        return false;
+    }
+    /* The log's file and the directory's stay open until now. */
+    CHECK(log_slot != VSR_IO_INDEX_NONE && dir_slot != VSR_IO_INDEX_NONE);
+    CHECK(vsr_io_engine_slot_clearing(app->node->io, log_slot));
+    CHECK(vsr_io_engine_slot_clearing(app->node->io, dir_slot));
+    CHECK(store->dir_slot == VSR_IO_INDEX_NONE);
+    return true;
 }
 
 static void detach_app(struct app *app)
@@ -1777,9 +1827,6 @@ static void test_route_capture(void)
     n = node_open(0);
     app = seam_replica(n, 1);
     rep = app->replica;
-    for (uint32_t i = 0; i < 50 && rep->snapshots.dir_state != 2; ++i) {
-        pump(n); /* The module opens the directory at its first poll. */
-    }
     memset(&epoch, 0, sizeof(epoch));
     epoch.current = &app->seed;
     memset(&template, 0, sizeof(template));
@@ -3306,11 +3353,6 @@ static void test_busy_attach_detach(void)
     world_close();
 }
 
-static uint8_t slot_kind(uint64_t user_data)
-{
-    return (uint8_t)(user_data >> 48);
-}
-
 /* vsr_io_prepare fills the batch in 7.4's order: provision (not a
  * record), the links' records, the streams', then per replica the
  * store's and the snapshot module's; the deadline is the earliest engine
@@ -3321,16 +3363,17 @@ static void test_prepare(void)
     struct app *app;
     struct vsr_io_sqe sqes[BATCH];
     struct vsr_io_op ops[OPS];
+    struct replies_at_least want;
     uint32_t count = 0;
     uint32_t flags = 0;
     uint32_t provides;
     uint64_t deadline = 0;
     uint64_t now;
     bool store_seen = false;
-    bool clients_seen = false;
 
     world_open(1, 14);
     n = node_open(0);
+    n->wrap.ordered = true;
     app = app_attach(n, 0, cluster_of(1), 1, 1, VSR_START_NEW);
     now = n->ex.ops->now(n->ex.ctx);
     /* The first poll steps the core with TIME alone: its RECOVERY LOAD
@@ -3361,26 +3404,23 @@ static void test_prepare(void)
     CHECK(sqes[4].user_data == vsr_io_engine_provide_user_data(n->io));
     CHECK(n->io->pool.kernel_count == sqes[4].length);
     CHECK(n->ex.ops->submit_and_wait(n->ex.ctx, sqes, count, 0, 0, 0) == 0);
-    /* Then the store's open and the snapshot module's directory. */
+    /* Then the store's open, of its directory. */
     CHECK(PURE(n, vsr_io_poll(n->io, now, ops, OPS, &count, &flags)) == VSR_OK);
     CHECK(PURE(n, vsr_io_prepare(n->io, now, sqes, BATCH, &count, &deadline)) ==
           VSR_OK);
-    CHECK(count >= 2 && count < BATCH);
+    CHECK(count >= 1 && count < BATCH);
     for (uint32_t i = 0; i < count; ++i) {
         uint8_t kind = slot_kind(sqes[i].user_data);
 
         if (kind == VSR_IO_SLOT_FILE) {
-            CHECK(!clients_seen); /* The store first, then snapshots. */
             store_seen = true;
-        } else if (kind == VSR_IO_SLOT_CLIENTS) {
-            clients_seen = true;
         } else {
             /* Nothing more to provide: no PROVIDE record either. */
             CHECK(kind == VSR_IO_SLOT_LISTEN || kind == VSR_IO_SLOT_RECV);
-            CHECK(!store_seen && !clients_seen); /* Links first. */
+            CHECK(!store_seen); /* Links first. */
         }
     }
-    CHECK(store_seen && clients_seen);
+    CHECK(store_seen);
     CHECK(deadline == vsr_io_deadlines_earliest(&n->io->deadlines));
     CHECK(deadline > now && deadline != VSR_NO_DEADLINE);
     CHECK(deadline <= app->replica->core_deadline);
@@ -3404,6 +3444,18 @@ static void test_prepare(void)
         CHECK(PURE(n, vsr_io_poll(n->io, at, ops, OPS, &k, &flags)) == VSR_OK);
         CHECK(vsr_io_deadlines_earliest(&n->io->deadlines) > at);
     }
+    /* The store first, then snapshots: requests beside a capture. */
+    want.app = app;
+    for (uint64_t i = 1; n->wrap.joined == 0; ++i) {
+        CHECK(i < 20);
+        core_event(app, VSR_EVENT_CHECKPOINT, 0, 0, NULL, 0);
+        for (uint64_t c = 1; c <= 4; ++c) {
+            submit_request(app, c, i);
+        }
+        want.replies = 4 * i;
+        CHECK(run_until(replies_reached, &want, 20000));
+    }
+    run_for(50 * MS); /* The capture ends. */
     stop_app(app);
     detach_app(app);
     close_node(n);

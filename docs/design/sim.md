@@ -69,11 +69,12 @@ how the code meets it.
    immediate and fault-free.
 7. **Durability.** A crash takes a block back at most to its durable copy:
    the content that the last completed `FSYNC` captured, that an `O_DSYNC`
-   or `O_SYNC` write wrote, or that an earlier crash kept. Names,
-   directories, truncation and
-   file sizes take effect when their record completes, and every crash
-   keeps them. Only data blocks written since their last covering sync are
-   at risk.
+   or `O_SYNC` write wrote, or that an earlier crash kept. It takes back a
+   create, a rename or a removal only while no `FSYNC` of the directory
+   that started after the change has completed
+   ([decisions/sim-crash-loses-names](decisions/sim-crash-loses-names.md)).
+   Truncation and file sizes take effect when their record completes, and
+   every crash keeps them.
 8. **Ownership.** The bytes a `WRITE`, `WRITEV` or `SEND` record reads do
    not change from submission until it completes, or until its `NOTIF` for
    a zero-copy send. The bytes of a provided buffer that the kernel owns do
@@ -419,8 +420,9 @@ meanwhile is held too. Healing the partition does not unstall it.
 ### Disk
 
 Each node's disk is a tree of directories and files under one root. A
-file is an inode, which outlives its last name while a descriptor holds
-it, and an array of blocks of `block_bytes`. A block records:
+file is an inode, which outlives its last name while a descriptor holds it
+or a crash may still bring the name back, and an array of blocks of
+`block_bytes`. A block records:
 
 - its current bytes;
 - its durable copy, which is what a crash keeps;
@@ -428,7 +430,13 @@ it, and an array of blocks of `block_bytes`. A block records:
 - whether it was written since its last covering sync.
 
 A block never written reads as zeros, as does a hole. The disk's used
-bytes count its allocated blocks.
+bytes count the allocated blocks of the files that have a name or an open
+descriptor. A removal that a crash undoes counts its blocks again, past
+`capacity_bytes` if need be.
+
+The disk also keeps the name changes that a crash may still undo, oldest
+first. `OPENAT`, `MKDIRAT`, `RENAMEAT` and `UNLINKAT` each add one when they
+create, move or remove a name.
 
 Paths resolve from the node root, or for a relative path from an open
 directory descriptor. They allow `.` and `..`; `..` of the root is the
@@ -490,13 +498,19 @@ records wait the same latency and meet no fault.
   completes, unless the block's durable copy is already newer or the file
   was truncated since. A write that completes after the `FSYNC` started is
   not covered, even one submitted before it: only a `LINK` orders them.
-  `FSYNC` of a directory changes nothing.
-- **Crash.** Each block written since its last covering sync survives with
-  `unsynced_keep_ppm`, and becomes durable; otherwise it reverts to its
-  durable copy, or to zeros. The size is not rolled back, so a torn append leaves zeros inside
-  the file. A write whose latency had not elapsed never reached the disk,
-  and is lost whole. Inodes with no name left, and directories already
-  removed, are freed.
+  `FSYNC` of a directory makes durable, when it completes, the name
+  changes in it that had completed when it started.
+- **Crash, names.** Each name change at risk, oldest first, is kept with
+  `unsynced_keep_ppm` and becomes durable, or is undone. One that builds on
+  an undone change is undone without a draw
+  ([decisions/sim-crash-loses-names](decisions/sim-crash-loses-names.md)
+  says which do).
+- **Crash, blocks.** Then each block written since its last covering sync
+  survives with `unsynced_keep_ppm`, and becomes durable; otherwise it
+  reverts to its durable copy, or to zeros. The size is not rolled back, so
+  a torn append leaves zeros inside the file. A record whose latency had
+  not elapsed never reached the disk, and is lost whole. Inodes and
+  directories with no name left are freed.
 
 ### Crash and restart
 
@@ -550,7 +564,8 @@ faults and no time, whether the node is up or crashed:
 - `vsr_sim_file_read` returns what a read would return now, unsynced
   writes included.
 - `vsr_sim_file_read_durable` returns each block's durable copy, and zeros
-  where there is none, up to the current size.
+  where there is none, up to the current size. It says nothing of whether
+  the file's name is durable.
 - `vsr_sim_file_corrupt` inverts bytes in place, up to the file's size; a
   range past it changes nothing. In a clean block the change is durable;
   in a written block it is subject to the crash model, like the write. A
@@ -635,7 +650,12 @@ call back into the world.
   - advance order, counts and the -1 return;
   - partitions;
   - the lifetime rules of `CLOSE` and of ring unregistration;
-  - the crash model with `unsynced_keep_ppm` 0 and 1000000;
+  - the crash model for blocks with `unsynced_keep_ppm` 0, 1000000 and
+    between;
+  - the crash model for names: what comes back and what goes when nothing
+    unsynced is kept, which `FSYNC` covers a change, the used bytes, and
+    with a rate between, each rule of what builds on what, the order and
+    the number of the draws, and replay;
   - directory operations and inspection;
   - replay of a fault-heavy scenario across two worlds with one seed;
   - the single completion of a rejected zero-copy send, and other contract

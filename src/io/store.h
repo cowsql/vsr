@@ -73,11 +73,13 @@
 
 enum vsr_io_store_state {
     VSR_IO_STORE_CLOSED,
-    VSR_IO_STORE_OPENING,    /* OPENAT of the log file. */
-    VSR_IO_STORE_CREATING,   /* A missing log: OPENAT with O_CREAT,
-                                fallocate, superblocks, header. */
+    VSR_IO_STORE_OPENING,    /* OPENAT of the directory, then the log. */
+    VSR_IO_STORE_CREATING,   /* A missing log: made as log.tmp (OPENAT,
+                                fallocate, superblocks, header, flush),
+                                renamed, the directory flushed. */
     VSR_IO_STORE_RECOVERING, /* STATX, superblocks, headers, scan, clients
-                                file, flushes, superblock. */
+                                file, flushes, superblock, the directory's
+                                flush. */
     VSR_IO_STORE_READY,
     VSR_IO_STORE_FAILED /* Fenced; completes everything with FAILED. */
 };
@@ -292,6 +294,7 @@ struct vsr_io_store {
     uint32_t state;      /* enum vsr_io_store_state */
     uint32_t start_mode; /* enum vsr_start_mode */
     int32_t log_slot;    /* Registered file slot of the log; -1 none. */
+    uint32_t dir_slot;   /* Engine file slot of the open directory, or NONE. */
     int32_t dir_fd;      /* AT_FDCWD or VSR_SIM_ROOT; paths are relative. */
     const char *path;    /* Directory, borrowed from attach. */
     uint64_t generation;
@@ -400,7 +403,9 @@ struct vsr_io_store {
     int32_t error;
     uint32_t superblock_dirty; /* 1 when the superblock must be rewritten. */
     uint32_t growth;           /* Private stage of a slot growth in flight. */
-    char *log_path;            /* "<path>/log" for OPENAT; NULL: too long. */
+    char *log_path;            /* "<path>/log"; NULL: too long. */
+    char *tmp_path;            /* "<path>/log.tmp"; NULL: too long. */
+    uint32_t creation;         /* Private stage of a creation. */
     /* Indexes. */
     struct vsr_io_op_ref *ops;       /* [max_entries] */
     struct vsr_io_version *versions; /* [max_entries] */
@@ -430,7 +435,8 @@ struct vsr_io_store {
     uint32_t completions_head;
     uint32_t completions_count;
     struct vsr_io_recovery recovery;
-    /* Pending file operations (open, statx, fallocate, close). */
+    /* Pending file operations: opens, statx, fallocate, rename, and the
+     * flushes of a new log and of the directory. */
     uint32_t file_slot;
     uint32_t file_op; /* Private enumeration of the step in flight. */
     uint64_t file_size;
@@ -469,7 +475,8 @@ void vsr_io_store_init(struct vsr_io_store *store, void *metadata,
 
 /*
  * Starts the asynchronous open: RECOVER opens and recovers, NEW and JOIN
- * create (an existing log is recovered under every mode: one with records
+ * create (as log.tmp, named log once whole, decisions/log-created-aside; an
+ * existing log is recovered under every mode: one with records
  * is reported to the RECOVERY load as a recovered row, which makes the
  * core fail NEW/JOIN as vsr.h requires; an empty one, like a missing log under
  * RECOVER, is NOT_FOUND and the store is READY over it,
@@ -610,10 +617,18 @@ uint64_t vsr_io_store_deadline(const struct vsr_io_store *store);
 
 /* Detach: EBUSY while a write, a flush, a superblock write, a file
  * operation, a cold read or a recovery read is in flight; otherwise releases
- * a recovery slab, clears the file slot and marks the store closed. Queued
- * ops are dropped without a completion. */
+ * a recovery slab, forgets the log's and the directory's slots, which the
+ * caller read before and clears, and marks the store closed. Queued ops are
+ * dropped without a completion. */
 int vsr_io_store_close(struct vsr_io_store *store);
 void vsr_io_store_status(const struct vsr_io_store *store,
                          struct vsr_io_store_status *status);
+
+/* Whether `sequence` is on media, so that no crash brings back an older
+ * revision: VSR_IO_OK once it is, VSR_IO_RETRY while it is not yet, and
+ * VSR_IO_FAILED when it never will be, since the store writes no more
+ * (fenced, or memory-only after a write error). UINT64_MAX is never on
+ * media: it asks whether the store still writes. */
+int32_t vsr_io_store_media(const struct vsr_io_store *store, uint64_t sequence);
 
 #endif /* VSR_IO_STORE_H */

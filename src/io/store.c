@@ -37,7 +37,7 @@
  * table [max_segments], the extent FIFO, the write ring [inflight_writes],
  * the op ring and the versions table [max_entries], the client table, the
  * held STORE, SYNC and LOAD queues [operations], the completion ring
- * [3 * operations], the logical state copies and the log path. The tail
+ * [3 * operations], the logical state copies and the two paths. The tail
  * region is the ring [cache_bytes] followed by the two superblock blocks.
  *
  * Ring invariants (store.md, "The tail ring"): head is the unwrapped offset of
@@ -52,9 +52,11 @@
 
 #define NONE VSR_IO_INDEX_NONE
 #define NO_SEQUENCE UINT64_C(0)
-/* The log path buffer: PATH_MAX on every supported platform. */
+/* A path buffer: PATH_MAX on every supported platform. */
 #define STORE_PATH_BYTES 4096u
 #define STORE_LOG_NAME "log"
+/* The log's name until it is whole (decisions/log-created-aside). */
+#define STORE_TMP_NAME "log.tmp"
 #define STORE_FILE_MODE 0644u
 #define STORE_SUPERBLOCKS 2u
 /* flush_interval_ns when the option is zero (decisions/durable-floor). */
@@ -76,11 +78,24 @@ enum write_state { WRITE_FREE, WRITE_PENDING, WRITE_INFLIGHT, WRITE_COMPLETE };
 /* FILE slot sub-operations, in `file_op` while one is in flight. */
 enum file_op {
     FILE_NONE,
+    FILE_DIR,      /* OPENAT of the directory. */
     FILE_PROBE,    /* OPENAT of an existing log. */
-    FILE_CREATE,   /* OPENAT with O_CREAT | O_EXCL. */
+    FILE_CREATE,   /* OPENAT of log.tmp with O_CREAT | O_TRUNC. */
     FILE_ALLOCATE, /* Creation FALLOCATE, one slot at a time. */
+    FILE_FLUSH,    /* Creation FSYNC of the whole file. */
+    FILE_RENAME,   /* Creation RENAMEAT of log.tmp to log. */
+    FILE_DIR_SYNC, /* FSYNC of the directory, the last record of an open. */
     FILE_GROW,     /* Growth FALLOCATE of one more slot. */
     FILE_STAT      /* Recovery STATX of the log for its size. */
+};
+
+/* What a creation does once the first header is written; before that the
+ * state names the step (prepare_create). */
+enum creation_stage {
+    CREATION_WRITE, /* OPENAT, FALLOCATEs, superblocks, header. */
+    CREATION_FLUSH,
+    CREATION_RENAME,
+    CREATION_DIR_SYNC
 };
 
 /* Recovery (store-format.md, "Recovery"), in order; prepare_recovery advances
@@ -95,6 +110,7 @@ enum recovery_stage {
     RECOVERY_FLUSH,       /* FDATASYNC: the records read are on media. */
     RECOVERY_SUPERBLOCK,  /* The superblock with run + 1 and the floor. */
     RECOVERY_FLUSH_AGAIN, /* FDATASYNC: the new run is on media. */
+    RECOVERY_DIR_SYNC,    /* FSYNC of the directory: the log's name is. */
     RECOVERY_FINISH       /* READY; the RECOVERY load completes. */
 };
 
@@ -177,6 +193,7 @@ struct store_plan {
     size_t completions;
     size_t state;
     size_t path;
+    size_t tmp_path;
     size_t total;
     size_t alignment;
     size_t tail_bytes;
@@ -362,7 +379,8 @@ static int store_plan(const struct vsr_io_store_options *options,
                &plan->completions) ||
         !place(&offset, plan->state_bytes, alignof(struct vsr_checkpoint),
                &plan->state) ||
-        !place(&offset, STORE_PATH_BYTES, 1, &plan->path)) {
+        !place(&offset, STORE_PATH_BYTES, 1, &plan->path) ||
+        !place(&offset, STORE_PATH_BYTES, 1, &plan->tmp_path)) {
         return VSR_ELIMIT;
     }
     plan->total = offset;
@@ -460,13 +478,14 @@ int vsr_io_store_size(const struct vsr_io_store_options *options,
     return VSR_OK;
 }
 
-/* Builds "<path>/log" into the path buffer; NULL when it does not fit. */
-static char *log_path(char *buffer, const char *path)
+/* Builds "<path>/<name>" into the path buffer; NULL when it does not fit. */
+static char *file_path(char *buffer, const char *path, const char *name)
 {
     size_t length = path != NULL ? strlen(path) : 0;
+    size_t name_bytes = strlen(name) + 1;
     size_t at = 0;
 
-    if (length + 1 + sizeof(STORE_LOG_NAME) > STORE_PATH_BYTES) {
+    if (length + 1 + name_bytes > STORE_PATH_BYTES) {
         return NULL;
     }
     if (length > 0) {
@@ -476,7 +495,7 @@ static char *log_path(char *buffer, const char *path)
             buffer[at++] = '/';
         }
     }
-    memcpy(buffer + at, STORE_LOG_NAME, sizeof(STORE_LOG_NAME));
+    memcpy(buffer + at, name, name_bytes);
     return buffer;
 }
 
@@ -507,6 +526,7 @@ void vsr_io_store_init(struct vsr_io_store *store, void *metadata,
     store->limits = *limits;
     store->state = VSR_IO_STORE_CLOSED;
     store->log_slot = -1;
+    store->dir_slot = NONE;
     store->dir_fd = dir_fd;
     store->path = path;
     store->header_blocks = plan.header_blocks;
@@ -548,7 +568,10 @@ void vsr_io_store_init(struct vsr_io_store *store, void *metadata,
     store->file_op = FILE_NONE;
     store->recovery.slab = NONE;
     store->recovery.io_slot = NONE;
-    store->log_path = log_path((char *)(base + plan.path), path);
+    store->log_path =
+        file_path((char *)(base + plan.path), path, STORE_LOG_NAME);
+    store->tmp_path =
+        file_path((char *)(base + plan.tmp_path), path, STORE_TMP_NAME);
     for (uint32_t i = 0; i < options->max_segments; ++i) {
         store->segments[i].header_write = NONE;
     }
@@ -2385,23 +2408,24 @@ static void write_error(struct vsr_io_store *store, int32_t error)
      * (never issued in replicated mode) can no longer complete OK. A
      * freed slot no superblock or flush will release is free in the
      * table, and the floor terms waiting for the media apply
-     * (memory_only). */
+     * (memory_only). A growth under way ends: its superblock failed or
+     * is never issued, and a STORE that finds no slot must not wait for
+     * it. */
     for (uint32_t i = 0; i < store->slots; ++i) {
         if (store->segments[i].phase == VSR_IO_SEGMENT_FREEING ||
             store->segments[i].phase == VSR_IO_SEGMENT_FLUSHING) {
             store->segments[i].phase = VSR_IO_SEGMENT_FREE;
         }
     }
+    store->growth = GROWTH_NONE;
     store->freeing_flush = FREEING_FLUSH_NONE;
     store->flush_own = 0;
     syncs_fail(store);
     reclaim_apply(store);
 }
 
-/* The empty store exists, its superblocks and first header on media (in
- * FDATASYNC mode a flush after the header's write saw to it, since a
- * crash that lost them would leave a log recovery calls CORRUPT): what
- * NEW and JOIN expect. */
+/* The empty store exists, whole and under its name on media
+ * (decisions/log-created-aside): what NEW and JOIN expect. */
 static void creation_done(struct vsr_io_store *store)
 {
     store->state = VSR_IO_STORE_READY;
@@ -2430,11 +2454,7 @@ static void write_done(struct vsr_io_store *store, uint32_t index,
             segment->phase = VSR_IO_SEGMENT_OPEN;
         }
         if (store->state == VSR_IO_STORE_CREATING) {
-            if (store->options.sync_mode == VSR_IO_SYNC_FDATASYNC) {
-                store->flush_own = 1; /* READY once it is on media. */
-            } else {
-                creation_done(store);
-            }
+            store->creation = CREATION_FLUSH;
         }
     }
     /* The completed prefix, in issue order; after an error nothing is
@@ -2484,9 +2504,6 @@ static void flush_done(struct vsr_io_store *store, uint64_t covered,
     if (covered > store->flushed) {
         store->flushed = covered;
     }
-    if (store->state == VSR_IO_STORE_CREATING) {
-        creation_done(store);
-    }
     if (store->freeing_flush == FREEING_FLUSH_INFLIGHT) {
         /* The superblock naming the new start segment is on media: the
          * slots it no longer names may be reused (decisions/freeing-floor). */
@@ -2503,12 +2520,13 @@ static void flush_done(struct vsr_io_store *store, uint64_t covered,
     syncs_settle(store);
 }
 
-static void superblock_done(struct vsr_io_store *store, uint64_t floor,
-                            int32_t result)
+/* A superblock write of `length` bytes, carrying `floor`, completed. */
+static void superblock_done(struct vsr_io_store *store, uint32_t length,
+                            uint64_t floor, int32_t result)
 {
     store->superblock_pending = 0;
-    if (result < 0) {
-        write_error(store, result);
+    if (result < 0 || (uint32_t)result != length) {
+        write_error(store, result < 0 ? result : -EIO);
         return;
     }
     if (floor > store->superblock_floor) {
@@ -2559,6 +2577,15 @@ static void file_done(struct vsr_io_store *store, uint32_t op, uint64_t cookie,
 {
     store->file_op = FILE_NONE;
     switch (op) {
+    case FILE_DIR:
+        if (result < 0) {
+            vsr_io_engine_slot_free(store_replica(store)->io, (uint32_t)cookie);
+            store->error = result;
+            store_fail(store, VSR_IO_FAILED);
+            return;
+        }
+        store->dir_slot = (uint32_t)cookie; /* Open until the detach. */
+        return;
     case FILE_PROBE:
         if (result >= 0) {
             /* An existing log is recovered under every start mode: NEW
@@ -2607,6 +2634,28 @@ static void file_done(struct vsr_io_store *store, uint32_t op, uint64_t cookie,
             return;
         }
         store->file_size += cookie; /* The chunk allocated. */
+        return;
+    case FILE_FLUSH:
+    case FILE_RENAME:
+        if (result < 0) {
+            store->error = result;
+            store_fail(store, VSR_IO_FAILED);
+            return;
+        }
+        store->creation =
+            op == FILE_FLUSH ? CREATION_RENAME : CREATION_DIR_SYNC;
+        return;
+    case FILE_DIR_SYNC:
+        if (result < 0) {
+            store->error = result;
+            recovery_fail(store, VSR_IO_FAILED); /* A creation's as well. */
+            return;
+        }
+        if (store->state == VSR_IO_STORE_CREATING) {
+            creation_done(store);
+        } else {
+            store->recovery.stage = RECOVERY_FINISH;
+        }
         return;
     case FILE_STAT:
         if (result < 0) {
@@ -2659,6 +2708,25 @@ static uint32_t take_slot(struct vsr_io *io, uint8_t kind, uint32_t replica,
                           uint32_t sub, uint64_t cookie)
 {
     return vsr_io_slots_alloc(&io->slots, kind, 1, replica, sub, cookie);
+}
+
+/* Issues file operation `op`, a full FSYNC of registered file `fd`. */
+static bool prepare_fsync(struct vsr_io *io, uint32_t replica,
+                          struct vsr_io_store *store, struct vsr_io_sqe *sqe,
+                          uint32_t op, int32_t fd)
+{
+    uint32_t slot = take_slot(io, VSR_IO_SLOT_FILE, replica, op, 0);
+
+    if (slot == NONE) {
+        return false;
+    }
+    memset(sqe, 0, sizeof(*sqe));
+    sqe->opcode = VSR_IO_SQE_FSYNC;
+    sqe->flags = VSR_IO_SQE_FIXED_FILE;
+    sqe->fd = fd;
+    sqe->user_data = vsr_io_slots_user_data(&io->slots, slot);
+    store->file_op = op;
+    return true;
 }
 
 /* -------------------------------------------------------------------------
@@ -4064,8 +4132,10 @@ static void recovery_finish(struct vsr_io_store *store)
         memset(row, 0, sizeof(*row));
         row->identity = store->identity;
         row->sequence = r->sequence;
-        row->log_begin = store->log_begin;
-        row->log_end = store->log_end;
+        /* No change has named an op yet (log_start): the log of a genesis
+         * is empty at op 1 (vsr.h). */
+        row->log_begin = store->log_begin != 0 ? store->log_begin : 1;
+        row->log_end = store->log_end != 0 ? store->log_end : 1;
         ok = copy_hard(region, &store->hard, &row->hard);
     }
     if (ok && !id_zero(store->anchor.id)) {
@@ -4202,14 +4272,14 @@ static bool prepare_recovery(struct vsr_io *io, uint32_t replica,
         case RECOVERY_FLUSH_AGAIN:
             if (store->options.sync_mode != VSR_IO_SYNC_FDATASYNC) {
                 r->stage = r->stage == RECOVERY_FLUSH ? RECOVERY_SUPERBLOCK
-                                                      : RECOVERY_FINISH;
+                                                      : RECOVERY_DIR_SYNC;
                 continue;
             }
             if (!recovery_flush(io, replica, store, sqe)) {
                 return false;
             }
             r->stage = r->stage == RECOVERY_FLUSH ? RECOVERY_SUPERBLOCK
-                                                  : RECOVERY_FINISH;
+                                                  : RECOVERY_DIR_SYNC;
             return true;
         case RECOVERY_SUPERBLOCK:
             store->superblock_dirty = 1;
@@ -4218,6 +4288,9 @@ static bool prepare_recovery(struct vsr_io *io, uint32_t replica,
             }
             r->stage = RECOVERY_FLUSH_AGAIN;
             return true;
+        case RECOVERY_DIR_SYNC:
+            return prepare_fsync(io, replica, store, sqe, FILE_DIR_SYNC,
+                                 (int32_t)store->dir_slot);
         case RECOVERY_FINISH:
             recovery_finish(store);
             return false;
@@ -4244,10 +4317,69 @@ void vsr_io_store_open(struct vsr_io_store *store, uint32_t start_mode,
     store->run = 1;
 }
 
-/* One creation step, derived from the state (store-format.md, "Recovery", a
- * missing log): the OPENAT with O_CREAT | O_EXCL, the FALLOCATEs one slot at a
- * time, both superblocks, then the first segment's header through the write
- * planner. */
+/* An OPENAT of the log, under its name or as log.tmp, into file_slot. */
+static bool prepare_openat(struct vsr_io *io, uint32_t replica,
+                           struct vsr_io_store *store, struct vsr_io_sqe *sqe,
+                           uint32_t op, const char *path, uint32_t flags)
+{
+    uint32_t slot = take_slot(io, VSR_IO_SLOT_FILE, replica, op, 0);
+
+    if (slot == NONE) {
+        return false;
+    }
+    memset(sqe, 0, sizeof(*sqe));
+    sqe->opcode = VSR_IO_SQE_OPENAT;
+    sqe->flags = VSR_IO_SQE_DIRECT;
+    sqe->fd = store->dir_fd;
+    sqe->fd2 = (int32_t)store->file_slot;
+    sqe->addr = path;
+    sqe->length = (flags & (uint32_t)O_CREAT) != 0 ? STORE_FILE_MODE : 0;
+    sqe->op_flags =
+        (uint32_t)O_RDWR | flags |
+        (store->options.direct_io != 0 ? (uint32_t)O_DIRECT : 0u) |
+        (store->options.sync_mode == VSR_IO_SYNC_DSYNC ? (uint32_t)O_DSYNC
+                                                       : 0u);
+    sqe->user_data = vsr_io_slots_user_data(&io->slots, slot);
+    store->file_op = op;
+    return true;
+}
+
+/* The directory opens first and keeps its slot until the detach: the FSYNC
+ * that ends an open goes through it, and the snapshot module's. */
+static bool prepare_dir(struct vsr_io *io, uint32_t replica,
+                        struct vsr_io_store *store, struct vsr_io_sqe *sqe)
+{
+    uint32_t file = vsr_io_engine_slot_alloc(io);
+    uint32_t slot;
+
+    if (file == NONE) {
+        store->error = -ENFILE;
+        store_fail(store, VSR_IO_FAILED);
+        return false;
+    }
+    slot = take_slot(io, VSR_IO_SLOT_FILE, replica, FILE_DIR, file);
+    if (slot == NONE) {
+        vsr_io_engine_slot_free(io, file);
+        return false;
+    }
+    memset(sqe, 0, sizeof(*sqe));
+    sqe->opcode = VSR_IO_SQE_OPENAT;
+    sqe->flags = VSR_IO_SQE_DIRECT;
+    sqe->fd = store->dir_fd;
+    sqe->fd2 = (int32_t)file;
+    sqe->addr =
+        store->path != NULL && store->path[0] != '\0' ? store->path : ".";
+    sqe->op_flags = (uint32_t)(O_RDONLY | O_DIRECTORY);
+    sqe->user_data = vsr_io_slots_user_data(&io->slots, slot);
+    store->file_op = FILE_DIR;
+    return true;
+}
+
+/* One creation step (store-format.md, "Recovery", a missing log), derived
+ * from the state up to the header: the OPENAT of log.tmp, the FALLOCATEs one
+ * slot at a time, both superblocks, then the first segment's header through
+ * the write planner. The file's FSYNC, the RENAMEAT and the directory's
+ * FSYNC follow, by `creation`. */
 static bool prepare_create(struct vsr_io *io, uint32_t replica,
                            struct vsr_io_store *store, struct vsr_io_sqe *sqe)
 {
@@ -4259,26 +4391,44 @@ static bool prepare_create(struct vsr_io *io, uint32_t replica,
     if (store->file_op != FILE_NONE || store->superblock_pending != 0) {
         return false;
     }
-    if (store->log_slot < 0) {
-        slot = take_slot(io, VSR_IO_SLOT_FILE, replica, FILE_CREATE, 0);
+    switch ((enum creation_stage)store->creation) {
+    case CREATION_FLUSH:
+        /* Not DATASYNC: the size the FALLOCATEs set is on media too, and
+         * O_DSYNC writes alone don't promise it. */
+        if (!prepare_fsync(io, replica, store, sqe, FILE_FLUSH,
+                           store->log_slot)) {
+            return false;
+        }
+        io->stats.flushes++;
+        return true;
+    case CREATION_RENAME:
+        slot = take_slot(io, VSR_IO_SLOT_FILE, replica, FILE_RENAME, 0);
         if (slot == NONE) {
             return false;
         }
         memset(sqe, 0, sizeof(*sqe));
-        sqe->opcode = VSR_IO_SQE_OPENAT;
-        sqe->flags = VSR_IO_SQE_DIRECT;
+        sqe->opcode = VSR_IO_SQE_RENAMEAT;
         sqe->fd = store->dir_fd;
-        sqe->fd2 = (int32_t)store->file_slot;
-        sqe->addr = store->log_path;
-        sqe->length = STORE_FILE_MODE;
-        sqe->op_flags =
-            (uint32_t)(O_RDWR | O_CREAT | O_EXCL) |
-            (store->options.direct_io != 0 ? (uint32_t)O_DIRECT : 0u) |
-            (store->options.sync_mode == VSR_IO_SYNC_DSYNC ? (uint32_t)O_DSYNC
-                                                           : 0u);
+        sqe->addr = store->tmp_path;
+        sqe->addr2 = store->log_path;
         sqe->user_data = vsr_io_slots_user_data(&io->slots, slot);
-        store->file_op = FILE_CREATE;
+        store->file_op = FILE_RENAME;
         return true;
+    case CREATION_DIR_SYNC:
+        return prepare_fsync(io, replica, store, sqe, FILE_DIR_SYNC,
+                             (int32_t)store->dir_slot);
+    case CREATION_WRITE:
+    default:
+        break;
+    }
+    if (store->log_slot < 0) {
+        if (store->tmp_path == NULL) {
+            store->error = -ENAMETOOLONG;
+            store_fail(store, VSR_IO_FAILED);
+            return false;
+        }
+        return prepare_openat(io, replica, store, sqe, FILE_CREATE,
+                              store->tmp_path, (uint32_t)(O_CREAT | O_TRUNC));
     }
     if (store->file_size < target) {
         uint64_t chunk = store->options.segment_bytes;
@@ -4299,12 +4449,13 @@ static bool prepare_create(struct vsr_io *io, uint32_t replica,
     }
     if (store->superblock_revision == 0) {
         struct vsr_io_wire_superblock superblock;
+        uint32_t length = (uint32_t)(STORE_SUPERBLOCKS * block_bytes(store));
 
         while (store->generation == 0) {
             vsr_io_engine_random(io, &store->generation,
                                  sizeof(store->generation));
         }
-        slot = take_slot(io, VSR_IO_SLOT_SUPER, replica, 0, 0);
+        slot = take_slot(io, VSR_IO_SLOT_SUPER, replica, length, 0);
         if (slot == NONE) {
             return false;
         }
@@ -4323,7 +4474,7 @@ static bool prepare_create(struct vsr_io *io, uint32_t replica,
         sqe->flags |= VSR_IO_SQE_FIXED_BUFFER;
         sqe->buffer_index = (uint16_t)store->region_index;
         sqe->addr = store->superblocks;
-        sqe->length = (uint32_t)(STORE_SUPERBLOCKS * block_bytes(store));
+        sqe->length = length;
         sqe->offset = 0;
         store->superblock_pending = 1;
         store->superblock_next = 0;
@@ -4339,8 +4490,6 @@ static bool prepare_create(struct vsr_io *io, uint32_t replica,
 static bool prepare_open(struct vsr_io *io, uint32_t replica,
                          struct vsr_io_store *store, struct vsr_io_sqe *sqe)
 {
-    uint32_t slot;
-
     if (store->file_op != FILE_NONE) {
         return false;
     }
@@ -4348,6 +4497,9 @@ static bool prepare_open(struct vsr_io *io, uint32_t replica,
         store->error = -ENAMETOOLONG;
         store_fail(store, VSR_IO_FAILED);
         return false;
+    }
+    if (store->dir_slot == NONE) {
+        return prepare_dir(io, replica, store, sqe);
     }
     if (store->file_slot == NONE) {
         store->file_slot = vsr_io_engine_slot_alloc(io);
@@ -4357,24 +4509,8 @@ static bool prepare_open(struct vsr_io *io, uint32_t replica,
             return false;
         }
     }
-    slot = take_slot(io, VSR_IO_SLOT_FILE, replica, FILE_PROBE, 0);
-    if (slot == NONE) {
-        return false;
-    }
-    memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = VSR_IO_SQE_OPENAT;
-    sqe->flags = VSR_IO_SQE_DIRECT;
-    sqe->fd = store->dir_fd;
-    sqe->fd2 = (int32_t)store->file_slot;
-    sqe->addr = store->log_path;
-    sqe->op_flags =
-        (uint32_t)O_RDWR |
-        (store->options.direct_io != 0 ? (uint32_t)O_DIRECT : 0u) |
-        (store->options.sync_mode == VSR_IO_SYNC_DSYNC ? (uint32_t)O_DSYNC
-                                                       : 0u);
-    sqe->user_data = vsr_io_slots_user_data(&io->slots, slot);
-    store->file_op = FILE_PROBE;
-    return true;
+    return prepare_openat(io, replica, store, sqe, FILE_PROBE, store->log_path,
+                          0);
 }
 
 /* The growth FALLOCATE, then the superblock naming the new slot. */
@@ -4413,7 +4549,8 @@ static bool prepare_superblock(struct vsr_io *io, uint32_t replica,
         memory_only(store)) {
         return false;
     }
-    slot = take_slot(io, VSR_IO_SLOT_SUPER, replica, 0, floor);
+    slot = take_slot(io, VSR_IO_SLOT_SUPER, replica, store->options.block_bytes,
+                     floor);
     if (slot == NONE) {
         return false;
     }
@@ -4529,9 +4666,6 @@ void vsr_io_store_prepare(struct vsr_io *io, uint32_t replica,
             if (!issued && store->current != NONE && !wrote) {
                 issued = wrote = prepare_write(io, replica, store, sqe);
             }
-            if (!issued) {
-                issued = prepare_flush(io, replica, store, sqe);
-            }
             break;
         case VSR_IO_STORE_READY:
             issued = prepare_growth(io, replica, store, sqe) ||
@@ -4577,7 +4711,7 @@ void vsr_io_store_complete(struct vsr_io *io, uint32_t replica, uint32_t slot,
         flush_done(store, cookie, cqe->result);
         break;
     case VSR_IO_SLOT_SUPER:
-        superblock_done(store, cookie, cqe->result);
+        superblock_done(store, sub, cookie, cqe->result);
         break;
     case VSR_IO_SLOT_FILE:
         file_done(store, sub, cookie, cqe->result);
@@ -4681,6 +4815,7 @@ int vsr_io_store_close(struct vsr_io_store *store)
     recovery_release_slab(store);
     store->log_slot = -1;
     store->file_slot = NONE;
+    store->dir_slot = NONE;
     store->state = VSR_IO_STORE_CLOSED;
     return VSR_OK;
 }
@@ -4709,6 +4844,16 @@ void vsr_io_store_status(const struct vsr_io_store *store,
     status->entries = (uint32_t)(store->log_end - store->log_begin);
     status->clients = store->clients_count;
     status->error = store->error;
+}
+
+int32_t vsr_io_store_media(const struct vsr_io_store *store, uint64_t sequence)
+{
+    if (sequence <= durable_now(store)) {
+        return VSR_IO_OK;
+    }
+    return store->state == VSR_IO_STORE_FAILED || memory_only(store)
+               ? VSR_IO_FAILED
+               : VSR_IO_RETRY;
 }
 
 /* -------------------------------------------------------------------------
