@@ -18,12 +18,15 @@
  * unreachable, and messages are only delayed or lost.
  *
  * - three_members is that schedule with f = 1.
- * - five_members_round is the same with f = 2. The last voter votes after the
- *   write is answered, so a vote must echo a nonce drawn once q members had
- *   called, not one drawn when the primary entered the view.
- * - five_members_run has two members vote in the current round although the
- *   calls the primary holds are of runs that ended before it. Only the
- *   comparison of the run drops their votes.
+ * - five_members is the same with f = 2, where the new primary can't know that a
+ *   voter restarted: it never hears from the voter's later run.
+ * - five_members_unbroken has the last vote cast after the write is answered, by
+ *   a member that never restarted. Every vote then comes from a run whose call
+ *   the primary holds, so only a nonce drawn once q members had called tells
+ *   that they were never in the view together.
+ * - five_members_run has a member vote in the current round although the call the
+ *   primary holds is of a run that ended before it. Only the comparison of the
+ *   run drops that vote.
  * - restarted_members proves that votes still complete a view change after every
  *   member has lost its state once.
  * - restarted_voter proves that a voter that lost its state between its call and
@@ -311,10 +314,10 @@ static void check_answers(uint32_t primary)
     }
 }
 
-/* The eleventh entry is the answered write on every member that has one. */
+/* The eleventh entry is the answered write on every member that has one, and
+ * every member that can be reached has one. */
 static void check_kept(uint32_t primary)
 {
-    uint32_t have = 0;
     check_answers(primary);
     for (uint32_t i = 0; i < g.count; i++) {
         const struct vsr_entry *entry =
@@ -322,9 +325,8 @@ static void check_kept(uint32_t primary)
         CHECK(entry == NULL || holds(entry, "PRECIOUS"));
         entry = stored(i, PRECIOUS_OP);
         CHECK(entry == NULL || holds(entry, "PRECIOUS"));
-        have += entry != NULL;
+        CHECK(entry != NULL || (g.cut & bit(i)) != 0);
     }
-    CHECK(have > (g.count - 1) / 2);
 }
 
 /* OLD is the primary of view 0, NEW that of view 4. */
@@ -389,7 +391,51 @@ static void three_members_kept(void)
     mem_cluster_destroy(g.cluster);
 }
 
-static void five_members_round(enum mode mode)
+/* OLD leads view 0 and NEW view 1. X and Y lose their state after they called for
+ * view 1, Y before the write and before it votes. */
+static void five_members(enum mode mode)
+{
+    enum { OLD, NEW, X, Y, Z };
+    start(5, mode);
+    time_out(NEW, 1);
+    /* NEW's clock stands still from here on, but for one tick. */
+    const uint32_t others = ~bit(NEW);
+
+    take(NEW, Y, VSR_MSG_START_VIEW_CHANGE);
+    CHECK(status(Y).view == 1);
+    crash_below(Y, others);
+    take(NEW, X, VSR_MSG_START_VIEW_CHANGE);
+    take(Y, X, VSR_MSG_START_VIEW_CHANGE);
+    CHECK(status(X).view == 1);
+    crash_below(X, others);
+
+    /* OLD commits the write with X and Z. */
+    g.misses = bit(Y);
+    g.silent = bit(X) | bit(Z);
+    CHECK(request(OLD, 60, 1, "PRECIOUS", others));
+    g.cut = bit(OLD);
+
+    /* NEW repeats its call, and Y votes. */
+    run(1, bit(NEW));
+    CHECK(status(NEW).view == 1);
+    take(NEW, Y, VSR_MSG_START_VIEW_CHANGE);
+    take(X, Y, VSR_MSG_START_VIEW_CHANGE);
+    CHECK(status(Y).view == 1);
+
+    /* NEW gets what the earlier runs sent, then what Y sent now. */
+    take(X, NEW, VSR_MSG_START_VIEW_CHANGE);
+    take(Y, NEW, VSR_MSG_START_VIEW_CHANGE);
+    take(X, NEW, VSR_MSG_DO_VIEW_CHANGE);
+    take(Y, NEW, VSR_MSG_START_VIEW_CHANGE);
+    take(Y, NEW, VSR_MSG_DO_VIEW_CHANGE);
+
+    g.held = NONE;
+    pump();
+    check_kept(elect());
+    mem_cluster_destroy(g.cluster);
+}
+
+static void five_members_unbroken(enum mode mode)
 {
     enum { OLD, NEW, VOTER, LAST, HELPER };
     start(5, mode);
@@ -432,40 +478,39 @@ static void five_members_round(enum mode mode)
 
 static void five_members_run(enum mode mode)
 {
-    enum { OLD, NEW, FIRST, SECOND, HELPER };
+    enum { OLD, NEW, X, Y, Z };
     start(5, mode);
     time_out(NEW, 1);
     /* NEW's clock stands still from here on. */
     const uint32_t others = ~bit(NEW);
 
-    /* FIRST and SECOND call for view 1 and forget it. Their calls start a round
-     * when nobody but NEW is in view 1 any more. */
-    take(NEW, FIRST, VSR_MSG_START_VIEW_CHANGE);
-    crash_below(FIRST, others);
-    take(NEW, SECOND, VSR_MSG_START_VIEW_CHANGE);
-    crash_below(SECOND, others);
-    take(FIRST, NEW, VSR_MSG_START_VIEW_CHANGE);
-    take(SECOND, NEW, VSR_MSG_START_VIEW_CHANGE);
+    take(NEW, Y, VSR_MSG_START_VIEW_CHANGE);
+    CHECK(status(Y).view == 1);
+    crash_below(Y, others);
 
-    /* FIRST votes in that round and forgets it too. */
-    take(NEW, FIRST, VSR_MSG_START_VIEW_CHANGE);
-    take(SECOND, FIRST, VSR_MSG_START_VIEW_CHANGE);
-    CHECK(status(FIRST).view == 1);
-    crash_below(FIRST, others);
+    /* The call of X and that of Y's earlier run start a round, in which X votes
+     * before it loses its state. */
+    take(NEW, X, VSR_MSG_START_VIEW_CHANGE);
+    take(X, NEW, VSR_MSG_START_VIEW_CHANGE);
+    take(Y, NEW, VSR_MSG_START_VIEW_CHANGE);
+    take(NEW, X, VSR_MSG_START_VIEW_CHANGE);
+    take(Y, X, VSR_MSG_START_VIEW_CHANGE);
+    CHECK(status(X).view == 1);
+    crash_below(X, others);
 
-    /* OLD, FIRST and HELPER commit the write, SECOND misses it. */
-    g.misses = bit(SECOND);
-    g.silent = bit(FIRST) | bit(HELPER);
+    /* OLD commits the write with X and Z. */
+    g.misses = bit(Y);
+    g.silent = bit(X) | bit(Z);
     CHECK(request(OLD, 60, 1, "PRECIOUS", others));
     g.cut = bit(OLD);
 
-    /* SECOND votes in the round as well. Both votes overtake the calls of the
-     * runs that cast them. */
-    take(NEW, SECOND, VSR_MSG_START_VIEW_CHANGE);
-    take(FIRST, SECOND, VSR_MSG_START_VIEW_CHANGE);
-    CHECK(status(SECOND).view == 1);
-    take(FIRST, NEW, VSR_MSG_DO_VIEW_CHANGE);
-    take(SECOND, NEW, VSR_MSG_DO_VIEW_CHANGE);
+    /* Y votes in the round too, and its vote overtakes its call. */
+    take(NEW, Y, VSR_MSG_START_VIEW_CHANGE);
+    take(X, Y, VSR_MSG_START_VIEW_CHANGE);
+    CHECK(status(Y).view == 1);
+    take(X, NEW, VSR_MSG_DO_VIEW_CHANGE);
+    take(Y, NEW, VSR_MSG_DO_VIEW_CHANGE);
+    CHECK(status(NEW).state == VSR_STATE_VIEW_CHANGE && status(NEW).view == 1);
 
     g.held = NONE;
     pump();
@@ -540,8 +585,10 @@ int main(int argc, char **argv)
     RUN("three replicated", three_members(REPLICATED));
     RUN("three lost", three_members(DISK_LOST));
     RUN("three kept", three_members_kept());
-    RUN("round replicated", five_members_round(REPLICATED));
-    RUN("round lost", five_members_round(DISK_LOST));
+    RUN("five replicated", five_members(REPLICATED));
+    RUN("five lost", five_members(DISK_LOST));
+    RUN("unbroken replicated", five_members_unbroken(REPLICATED));
+    RUN("unbroken lost", five_members_unbroken(DISK_LOST));
     RUN("run replicated", five_members_run(REPLICATED));
     RUN("run lost", five_members_run(DISK_LOST));
     RUN("members replicated", restarted_members(3, REPLICATED));
