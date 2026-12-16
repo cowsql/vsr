@@ -204,8 +204,9 @@ All sizes are worst cases from the core's limits.
   A witness stores no results and has none to count.
 
 A RESTORE below results that are stored raises the need at once, by more than it
-frees. No arithmetic can keep room for that, so the core doesn't issue one
-(section 3, the last rule).
+frees. No arithmetic can keep room for that, so the core doesn't issue one while
+the replica still holds its own checkpoint and the entry that the newer one
+closes with (section 3, the last rule).
 
 Entries the log takes = (guaranteed room − need) / `entry`, at least 0, and never
 more than the rows left in the op index (`max_entries`). The store reports 0
@@ -265,7 +266,10 @@ A short replica in the FULL role takes a checkpoint as soon as it has applied
 anything since the last one, all results are stored and the application is free,
 in whatever state it is:
 
-- NORMAL, or any state without a transfer running: at once;
+- NORMAL, or any state without a transfer running: at once. If that checkpoint
+  made no room, because entries past it hold the log, one more follows once
+  everything in the log is applied, and then none until the host has reported
+  room. The reserve pays for two;
 - a start: after its replay, before it goes on as NORMAL;
 - a recovery or another transfer: after its replay, before it stores NORMAL; and
   between two chunks, when the next one doesn't fit and there is something
@@ -277,22 +281,36 @@ tried again as today, so a replica whose disk is too full for the snapshot waits
 there. That is better than going on: each start that skipped it would eat the
 reserve, and then the log is full for good.
 
-**A recovery that doesn't fit** has applied nothing yet, so there is nothing to
-capture at first.
+The capture of a short replica needs less free memory than an ordinary one: the
+requests that wait for room hold the rest, and would hold it for ever.
 
-- If its recovered commitment is past its own checkpoint, it installs its own
-  checkpoint and replays its own log through that commitment before it fetches
-  more. The results are stored already, so this takes no room. Then there is
-  something to capture: it takes its checkpoint, the log empties, and the fetch
-  goes on.
-- If not, there are no stored results to lose. When the source offers a newer
-  checkpoint than the local one, the replica adopts it instead of keeping its own
-  prefix, which empties its log. When it doesn't, the replica gives up the
-  selection and asks again after `retry_ns`: a source that is as full takes its
-  own checkpoint meanwhile.
+**A transfer that doesn't fit replays what it has proven.** A recovery has
+applied nothing when its fetch stops, and another transfer may hold entries it
+never heard were committed. Both hold more than they know: the fetch has compared
+every entry below its position with the source's, so those up to the source's
+commitment are committed. It is the commitment that a stored chunk records
+already.
 
-A witness has no state to capture. It frees by the full members' checkpoints, as
-today, and takes no entries until then.
+- So a fetch that stops for lack of room first raises the commitment to the
+  lesser of the source's and the last op before the fetch position, and replays
+  its own log through it. Results that are stored already aren't stored again,
+  and the need of section 4.1 covers the others.
+- Then there is something to capture: the replica takes its checkpoint, the log
+  empties, and the fetch goes on where it stood. Until its end the application
+  is fenced again.
+- With nothing to capture even so, it waits `retry_ns` for the host to report
+  room. Then it adopts the source's checkpoint, if that is newer than its own and
+  past what it applied, which empties its log. Results above such a checkpoint
+  can't be lost: there are none. Without one it gives up the selection and asks
+  again after `retry_ns`: what holds its log isn't committed at the source
+  either, and the next offer tells when it is.
+- A primary elect in that place waits for its election timer instead: each view
+  it left sooner would cost every member a record.
+
+A witness has no state to capture. It frees by the full members' checkpoints and
+takes no entries until then. While short it publishes such a checkpoint as its
+remote anchor during a round too: one whose whole log is committed would
+otherwise go from round to round and never trim.
 
 ## 6. Clients
 
@@ -322,7 +340,10 @@ clients that never come back. The core's count needs none.
   an open problem, not built here; the goal that lets a member stay in its view
   while it can't store or reach others closes it.
 - **A witness with a smaller log than the full members** can wait long for their
-  checkpoints. Recorded as open.
+  checkpoints. It needs those of `f + 1` full members. With `f = 1` and one
+  witness those are all the full members, so while one of them is away the
+  witness's log only fills, and once it is full the group commits nothing until
+  that member is back. Nothing fails, and answers resume then. Recorded as open.
 - A primary whose disk fails keeps its role: no step-down here.
 - **A member whose cold reads fail or hang for longer than a view timeout**
   keeps the group changing views (`open/store-failing-read-churns-views`): as
