@@ -1037,6 +1037,8 @@ static int submit_core(struct vsr_io *io, const struct vsr_io_event *wrapper)
                            wrapper);
     case VSR_EVENT_TIME:
     case VSR_EVENT_MESSAGE:
+    case VSR_EVENT_ROOM:
+    case VSR_EVENT_CLIENT_ROOM:
     default:
         return VSR_EINVAL;
     }

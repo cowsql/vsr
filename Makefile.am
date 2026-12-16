@@ -74,7 +74,8 @@ INTEGRATION_TESTS += tests/integration/lifecycle tests/integration/transitions \
   tests/integration/audit tests/integration/transfer_audit \
   tests/integration/api_contract
 INTEGRATION_TESTS += tests/integration/failures tests/integration/view_change_edges \
-  tests/integration/offers tests/integration/capture tests/integration/clients
+  tests/integration/offers tests/integration/capture tests/integration/clients \
+  tests/integration/room
 INTEGRATION_TESTS += tests/integration/uring_smoke \
   tests/integration/uring_refusals tests/integration/executor_conformance
 INTEGRATION_TESTS += tests/integration/engine tests/integration/streams \
@@ -98,7 +99,8 @@ REGRESSION_TESTS = tests/regression/trim_resend \
   tests/regression/handoff_refuses_discovery \
   tests/regression/witness_stale_anchor
 FUZZY_TESTS = tests/fuzzy/cluster tests/fuzzy/cluster_extended \
-  tests/fuzzy/cluster_late_votes tests/fuzzy/cluster_late_membership
+  tests/fuzzy/cluster_late_votes tests/fuzzy/cluster_late_membership \
+  tests/fuzzy/cluster_room
 # Reproductions of open safety bugs found in review go here; they turn into
 # XPASS once the core is fixed and then move to the ordinary regressions.
 XFAIL_TESTS = tests/regression/handoff_refuses_discovery
@@ -252,6 +254,10 @@ tests_integration_clients_SOURCES = tests/integration/clients.c \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
 tests_integration_clients_LDADD = $(LIBVSR)
+tests_integration_room_SOURCES = tests/integration/room.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_integration_room_LDADD = $(LIBVSR)
 tests_regression_trim_resend_SOURCES = tests/regression/trim_resend.c \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
@@ -403,6 +409,11 @@ tests_fuzzy_cluster_late_membership_CPPFLAGS = $(AM_CPPFLAGS) \
   -DCLUSTER_DEFAULT_SEED=1582 -DCLUSTER_DEFAULT_COUNT=5 \
   -DCLUSTER_DEFAULT_PROFILE=160
 tests_fuzzy_cluster_late_membership_LDADD = $(LIBVSR)
+# 16 seeds of 1+4+8+16+64+256: the wider union, short of room.
+tests_fuzzy_cluster_room_SOURCES = $(tests_fuzzy_cluster_SOURCES)
+tests_fuzzy_cluster_room_CPPFLAGS = $(AM_CPPFLAGS) \
+  -DCLUSTER_DEFAULT_COUNT=16 -DCLUSTER_DEFAULT_PROFILE=349
+tests_fuzzy_cluster_room_LDADD = $(LIBVSR)
 EXTRA_PROGRAMS = tests/benchmark/core
 tests_benchmark_core_SOURCES = tests/benchmark/core.c \
   tests/lib/memory.c tests/lib/memory.h \

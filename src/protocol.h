@@ -46,6 +46,7 @@ struct vsr_log_slot {
     uint64_t sequence; /* zero before APPEND submission */
     uint32_t lease;
     bool used;
+    bool new_client; /* Proposed here for a client the store doesn't know. */
 };
 
 struct vsr_client_slot {
@@ -130,6 +131,15 @@ struct vsr_protocol {
     /* When the boundary waiting to be announced leaves out members whose SEND
      * is still outstanding; VSR_NO_DEADLINE until it is found waiting. */
     uint64_t boundary_at;
+    /* What the host last said the store takes beyond every STORE emitted, less
+     * what was emitted since; UINT64_MAX is no limit. Entries of [written_end,
+     * log_end) are accepted and not yet subtracted. */
+    uint64_t entry_room;
+    uint64_t client_room;
+    /* Until then a message past the log's end shows no gap: this backup dropped
+     * the end of a PREPARE for lack of room, and the primary sends it again. A
+     * primary that no longer retains those entries doesn't, so it expires. */
+    uint64_t cut_until;
     uint64_t load_first;
     uint64_t load_end;
     uint64_t cache_stamp;
@@ -199,5 +209,11 @@ bool vsr_protocol_store(struct vsr *v, const struct vsr_change *changes,
 bool vsr_protocol_ready(const struct vsr *v);
 bool vsr_protocol_noop(struct vsr *v);
 bool vsr_protocol_nonce(struct vsr *v, struct vsr_nonce *nonce);
+/* Whether count more entries may be accepted now. */
+bool vsr_protocol_entry_room(const struct vsr *v, uint32_t count);
+/* Whether the host reported room and not one entry may be accepted. */
+bool vsr_protocol_short(const struct vsr *v);
+/* Whether the primary is expected to send the entries past log_end again. */
+bool vsr_protocol_cut(const struct vsr *v);
 
 #endif

@@ -265,7 +265,7 @@ returns `VSR_AGAIN` with `INPUT_BLOCKED`, unconsumed.
 | `NEW_EPOCH` | Routing epoch differs; use returned membership and retry |
 | `BUSY` | Not NORMAL, an earlier request of the client pending, or a reconfiguration in progress |
 | `INVALID` | Same ID with another type or body, RECONFIGURE not targeting routing epoch + 1, or a future CHECK_EPOCH target |
-| `LIMIT` | Never emitted by the core; available to an adapter rejecting a request itself |
+| `LIMIT` | From the primary: a new client beyond `CLIENT_ROOM`; also free for an adapter's own rejection |
 | `STALE_REQUEST` | A newer request is known; this request will not execute again |
 | `CLIENT_STATE` | Latest locally known request, with result only if `EXECUTED` |
 | `CLIENT_UNKNOWN` | No local completed or retained request; queried client, number/op zero |
@@ -411,6 +411,12 @@ SYNC(42) can share physical writes and one flush, but each receives a completion
 SYNC may be issued before earlier STORE completions; the adapter enforces that
 dependency. The core accounts for out-of-order completions before advancing its
 readable and durable prefixes.
+
+`ROOM` and `CLIENT_ROOM` report how many entries and new clients the store still
+takes; `include/vsr.h` says how they count. Short of
+entries, a primary's requests wait without a reply, as does a linearizable read
+that needs the view's first NOOP, and a backup takes the part of a PREPARE that
+fits. Without these events there is no limit.
 
 Recovery discards torn transactions and their dependents and exposes a complete
 prefix. Previously acknowledged durable transactions cannot be discarded.
@@ -588,8 +594,8 @@ available through STOPPED.
 STOP is idempotent, disables deadlines, stops new protocol work, and abandons
 unissued requests. STOP and a fatal failure discard operations not yet emitted
 and free pending reply routes and read cookies without a REPLY. Only TIME,
-COMPLETE, STOP, and drain calls are then accepted; any other event returns `VSR_EINVAL` and stays unconsumed, in STOPPING and in
-STOPPED alike. Finish or cancel every emitted operation and continue draining
+COMPLETE, STOP, ROOM, CLIENT_ROOM and drain calls are then accepted; any other
+event returns `VSR_EINVAL` unconsumed, in STOPPING and in STOPPED alike. Finish or cancel every emitted operation and continue draining
 RELEASE outputs; STOPPING starts no retries. FAILED and RETIRED also permit
 draining and STOP but, until STOP, consume other well-formed inputs without new
 protocol work. Recovery metadata retains its protocol state, not the transient

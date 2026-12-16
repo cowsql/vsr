@@ -184,9 +184,10 @@ layers and the examples:
   without a usable io_uring;
 - regression reproducers of bugs (`tests/regression`); the ones listed in
   `XFAIL_TESTS` in `Makefile.am` reproduce open bugs and are expected to fail;
-- four deterministic seeded fault simulations of a whole group
+- five deterministic seeded fault simulations of a whole group
   (`tests/fuzzy/cluster`, `tests/fuzzy/cluster_extended`,
-  `tests/fuzzy/cluster_late_votes` and `tests/fuzzy/cluster_late_membership`).
+  `tests/fuzzy/cluster_late_votes`, `tests/fuzzy/cluster_late_membership` and
+  `tests/fuzzy/cluster_room`).
 
 The seeded scheduler checks agreement, storage prerequisites, buffer
 immutability, read fences, and eventual progress after faults stop. Seeds,

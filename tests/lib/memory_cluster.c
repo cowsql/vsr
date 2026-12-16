@@ -577,6 +577,8 @@ struct mem_step mem_node_event(struct mem_node *node,
     case VSR_EVENT_CHECKPOINT:
     case VSR_EVENT_COMPLETE:
     case VSR_EVENT_STOP:
+    case VSR_EVENT_ROOM:
+    case VSR_EVENT_CLIENT_ROOM:
     default:
         CHECK(false);
     }
@@ -590,6 +592,18 @@ struct mem_step mem_node_event(struct mem_node *node,
 struct mem_step mem_node_time(struct mem_node *node, uint64_t now)
 {
     const struct vsr_event event = {VSR_EVENT_TIME, 0, now, NULL, 0};
+    return mem_node_event(node, &event);
+}
+
+struct mem_step mem_node_room(struct mem_node *node, uint64_t entries)
+{
+    const struct vsr_event event = {VSR_EVENT_ROOM, 0, entries, NULL, 0};
+    return mem_node_event(node, &event);
+}
+
+struct mem_step mem_node_client_room(struct mem_node *node, uint64_t clients)
+{
+    const struct vsr_event event = {VSR_EVENT_CLIENT_ROOM, 0, clients, NULL, 0};
     return mem_node_event(node, &event);
 }
 
