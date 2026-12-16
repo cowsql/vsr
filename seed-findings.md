@@ -2,7 +2,7 @@
 
 A draft, waiting for the owner's word. Goal 434 recorded these defects and fixes none of
 them. The records are in `docs/design/open/` on its branch, each with a replay command,
-so this work starts once 434 has landed. Read from `dd76632a`; nothing here was replayed
+so this work starts once 434 has landed. Read from `dd76632a` and `42fdc310`; nothing here was replayed
 by the author of this page.
 
 They matter to the milestone: each leaves a member failed or stuck for good, and the
@@ -30,15 +30,20 @@ committed write, under `VSR_DURABLE`. Task 534 adds that judgement to the record
 ## group-changes: Fix members that get stuck when the group changes
 
 After `healthy-members`. Closes `open/epoch-transfer-needs-normal-donor`,
-`open/check-epoch-blocks-transfer`, `open/get-state-held-while-transferring`,
+`open/check-epoch-blocks-transfer`, `open/handoff-refuses-discovery`,
 `open/demoted-before-installed`, `open/removed-donor-left-behind`,
 `open/removed-member-warms-as-learner` and `open/discovery-sources-all-retired`.
 
 **Problem.** Around a RECONFIGURE a member can wait for ever. The worst case stops the
 whole group with no crash: a view change starts before enough members have installed the
-new epoch, and each side waits for the other.
+new epoch, and each side waits for the other. The one most likely to be met is
+`handoff-refuses-discovery`: a member that joins the new epoch refuses other members'
+questions, and by reading the I/O engine then never hands it the answer it waits for, so
+it stays stuck until a restart.
 
-**Change.** As above, one test and one fix per record.
+**Change.** As above, one test and one fix per record. `handoff-refuses-discovery` comes
+first, with one more test over the engine. Its test over the core exists and is expected
+to fail (`tests/regression/handoff_refuses_discovery`); it leaves `XFAIL_TESTS`.
 
 **Check.** One test per record, failing before its fix. The replays pass, and so do seeds
 1 to 300 of 600 steps at profile 160 and 1 to 100 at 255. Any failure left has a record.
