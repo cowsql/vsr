@@ -353,6 +353,7 @@ static struct harness h;
 static void txns_reset(void);
 static const struct vsr_io_op_ref *op_ref(uint64_t op);
 static uint64_t slot_offset(uint32_t slot);
+static struct config plain_config(void);
 
 static uint64_t round_up(uint64_t value, uint64_t multiple)
 {
@@ -906,8 +907,13 @@ static void expect_completion(uint64_t op, int32_t status)
 static void expect_no_completion(void)
 {
     struct vsr_io_completion completion;
+    bool found = next_completion(&completion);
 
-    CHECK(!next_completion(&completion));
+    if (found) {
+        fprintf(stderr, "completion op %" PRIu64 " status %d, expected none\n",
+                completion.op, completion.status);
+    }
+    CHECK(!found);
 }
 
 /* Opens the store with `mode` and drives creation to READY. */
@@ -1777,10 +1783,9 @@ static void snapshot_take(void)
 
 /* The recovered indexes must agree with the snapshot of `sequence` on
  * the live log, every client's record and retained entry, and the
- * logical state; the client base must honour its invariant. Versions are
- * not compared: every one in the snapshot was truncated at or before
- * `sequence`, and a recovered store serves no older revision, so a
- * RECLAIM between the snapshot and the crash may have dropped them. */
+ * logical state; the client base must honour its invariant. A recovered
+ * store serves no older revision, so it keeps no version and no op below
+ * log_begin, whatever the snapshot's store did. */
 static void snapshot_check(uint64_t sequence)
 {
     const struct snapshot *s = &snapshots[sequence];
@@ -1790,7 +1795,8 @@ static void snapshot_check(uint64_t sequence)
     CHECK(memcmp(&h.store->identity, &s->identity, sizeof(s->identity)) == 0);
     CHECK(h.store->log_begin == s->log_begin);
     CHECK(h.store->log_end == s->log_end);
-    CHECK(h.store->retained_begin <= s->log_begin);
+    CHECK(h.store->retained_begin == s->log_begin);
+    CHECK(h.store->versions_count == 0);
     CHECK(h.store->clients_sequence <= s->clients_sequence);
     CHECK(h.store->anchor.id.hi == s->anchor_id.hi &&
           h.store->anchor.id.lo == s->anchor_id.lo);
@@ -3368,6 +3374,81 @@ static void test_index_full(void)
     harness_close();
 }
 
+/* A LOG load at `sequence` returns ops `first` to `first + 3`, the i-th of
+ * them entry index[i] of the APPEND of from[i]. */
+static void expect_log(uint64_t sequence, uint64_t first,
+                       const struct txn *const from[4], const uint32_t index[4])
+{
+    const struct vsr_loaded *loaded;
+    const struct vsr_entry *entries;
+    uint32_t lease = NONE;
+    uint64_t op = load_log(sequence, first, first + 4, 4, limits.message_bytes);
+
+    harness_run(); /* A cold load reads the disk. */
+    loaded = expect_loaded(op, VSR_IO_OK, &lease);
+    CHECK(loaded->count == 4 && loaded->next == first + 4);
+    entries = loaded->items;
+    for (uint32_t i = 0; i < 4; ++i) {
+        check_entry(&entries[i], from[i], index[i]);
+    }
+    release_lease(lease);
+}
+
+/* A TRUNCATE that needs more rows of the versions table than are free is
+ * held, not failed (decisions/truncate-waits-for-versions). The older
+ * revisions stay readable meanwhile, and the RECLAIM that passes the earlier
+ * TRUNCATE lets the STORE through: at once when that revision is on media,
+ * else after a flush the store asks for itself, with no SYNC. */
+static void test_truncate_waits_for_versions(void)
+{
+    for (uint32_t media = 0; media < 2; ++media) {
+        struct config c = plain_config();
+        uint64_t sync;
+        uint64_t op;
+
+        c.max_entries = 8;
+        harness_open(&c);
+        harness_start(VSR_START_NEW);
+        expect_completion(submit(txn_append(1, 4, 8)), VSR_IO_OK);
+        expect_completion(submit(txn_append(2, 4, 8)), VSR_IO_OK);
+        expect_completion(submit(txn_truncate(3, 3, 4, 8)), VSR_IO_OK);
+        CHECK(h.store->log_end == 7 && h.store->versions_count == 6);
+        harness_run();
+        if (media == 0) {
+            sync = submit_sync(3);
+            harness_run();
+            expect_completion(sync, VSR_IO_OK);
+        }
+        /* Ops 3 to 6 need four rows, two are free. */
+        op = submit(txn_truncate(4, 3, 4, 8));
+        harness_run();
+        expect_no_completion();
+        CHECK(h.store->state == VSR_IO_STORE_READY && h.store->readable == 3);
+        expect_log(
+            2, 3,
+            (const struct txn *const[]){&txns[1], &txns[1], &txns[2], &txns[2]},
+            (const uint32_t[]){2, 3, 0, 1});
+        CHECK(disk.flushes == (media == 0 ? 1 : 0));
+        expect_completion(submit_reclaim(3), VSR_IO_OK);
+        if (media == 1) {
+            expect_no_completion(); /* Revision 3 is not on media yet. */
+            CHECK(h.store->syncs_count == 0 && h.store->flushed < 3);
+            harness_run();
+            CHECK(disk.flushes == 1 && h.store->flushed == 3);
+        }
+        expect_completion(op, VSR_IO_OK);
+        CHECK(h.store->readable == 4 && h.store->log_end == 7);
+        for (uint32_t revision = 3; revision <= 4; ++revision) {
+            const struct txn *t = &txns[revision];
+
+            expect_log(revision, 3, (const struct txn *const[]){t, t, t, t},
+                       (const uint32_t[]){0, 1, 2, 3});
+        }
+        expect_no_completion();
+        harness_close();
+    }
+}
+
 /* Cold LOADs: one read at a time into a pool slab the lease then holds,
  * the batch cut to a slab, a short read, a read error, a fence with a
  * read in flight. */
@@ -4398,6 +4479,68 @@ static void expect_recovered(const struct config *c, uint64_t sequence)
     CHECK(((const struct vsr_recovered *)loaded->items)->sequence == sequence);
     release_lease(lease);
     snapshot_check(sequence);
+}
+
+/* store_run, then a SYNC and a RECLAIM of the transaction: no older
+ * revision keeps anything. */
+static void store_run_reclaimed(const struct txn *t)
+{
+    uint64_t op;
+
+    store_run(t);
+    op = submit_sync(t->store.sequence);
+    harness_run();
+    expect_completion(op, VSR_IO_OK);
+    expect_completion(submit_reclaim(t->store.sequence), VSR_IO_OK);
+    CHECK(h.store->versions_count == 0 &&
+          h.store->retained_begin == h.store->log_begin);
+}
+
+/* Recovery names no revision older than the record it replays, so it drops
+ * what each record leaves to older ones as it goes
+ * (decisions/truncate-waits-for-versions). A segment not yet freed still
+ * holds truncations that add up to more than max_entries rows, or more than
+ * max_entries ops long trimmed, all of them reclaimed while the store ran:
+ * each log recovers, with its bounds and entries, and goes on. */
+static void test_recovery_reclaims(void)
+{
+    for (uint32_t trims = 0; trims < 2; ++trims) {
+        struct config c = plain_config();
+        const struct txn *last = NULL;
+        uint64_t sequence = 1;
+        uint64_t begin = 1;
+        uint64_t removed = 0; /* Rows, or ops, the log goes through. */
+
+        c.max_entries = 8;
+        harness_open(&c);
+        harness_start(VSR_START_NEW);
+        store_run_reclaimed(txn_identity(1, VSR_MEMBER_FULL));
+        if (trims == 0) {
+            store_run_reclaimed(txn_append(++sequence, 4, 8));
+            while (removed <= 2 * c.max_entries) {
+                removed += h.store->log_end - 3;
+                last = txn_truncate(++sequence, 3, 4, 8);
+                store_run_reclaimed(last);
+            }
+        } else {
+            while (removed <= 2 * c.max_entries) {
+                last = txn_append(++sequence, 4, 8);
+                store_run_reclaimed(last);
+                removed += 4;
+                begin = h.store->log_end - 4;
+                store_run_reclaimed(txn_trim(++sequence, begin));
+            }
+        }
+        CHECK(h.store->current == 0 && h.store->segments[0].number == 1);
+        expect_recovered(&c, sequence);
+        CHECK(h.store->log_begin == begin);
+        CHECK(h.store->log_end == (trims == 0 ? 7 : begin + 4));
+        expect_log(sequence, h.store->log_end - 4,
+                   (const struct txn *const[]){last, last, last, last},
+                   (const uint32_t[]){0, 1, 2, 3});
+        store_run_reclaimed(txn_truncate(sequence + 1, begin + 2, 4, 8));
+        harness_close();
+    }
 }
 
 static void expect_corrupt(const struct config *c)
@@ -8066,6 +8209,7 @@ int VSR_STORE_TESTS_MAIN(int argc, char **argv)
     RUN(test_empty_index);
     RUN(test_index_ops);
     RUN(test_index_full);
+    RUN(test_truncate_waits_for_versions);
     RUN(test_load_cold);
     RUN(test_load_hot_copy);
     RUN(test_load_hot_waits);
@@ -8077,6 +8221,7 @@ int VSR_STORE_TESTS_MAIN(int argc, char **argv)
     RUN(test_state_headers);
     RUN(test_full_state);
     RUN(test_bad_descriptor);
+    RUN(test_recovery_reclaims);
     RUN(test_recover_prefixes);
     RUN(test_recover_prefixes_dsync);
     RUN(test_recover_torn);
