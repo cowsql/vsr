@@ -259,6 +259,12 @@ after batch that ends below the commitment. A member left out learns the
 epoch from START_EPOCH or NEW_EPOCH
 ([decisions/boundary-final-commit](../decisions/boundary-final-commit.md)).
 
+These are the primary's own rules for ending the wait. It often ends sooner: a
+live backup that receives the final commitment enters the new epoch and
+announces it, and its START_EPOCH takes the waiting primary in at once
+([epochs.md](epochs.md) "From a message"), even with a SEND to a dead member
+outstanding.
+
 ### Timers
 
 A TIME event arms `heartbeat_at`, `election_at` and each peer's `retry_at` if
@@ -458,3 +464,6 @@ stored but not yet safe can fence the replica
 - **Some branches and fields are dead**: an own-install boot branch, a
   CHECKPOINT event case and fields that are never read
   ([open/protocol-unreachable-state](../open/protocol-unreachable-state.md)).
+- **One rule of the boundary's wait is untested**: that a member with no SEND
+  outstanding is waited for after `boundary_at` too
+  ([open/test-boundary-wait-no-slot](../open/test-boundary-wait-no-slot.md)).

@@ -22,6 +22,10 @@ member stopped the primary applying and replying for good.
 The wait may end early because the final commit only saves time. A committed
 boundary is held by a quorum, and a member that missed the commit learns the
 epoch from START_EPOCH or NEW_EPOCH and catches up through state transfer.
+For the same reason the primary need not finish its wait: the START_EPOCH of a
+live backup that got the final commit takes it into the new epoch at once. The
+time limit matters when no such message arrives. A test of the wait itself
+must hold those messages back, as `tests/regression/dead_backup_apply.c` does.
 
 Rejected:
 
