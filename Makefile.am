@@ -92,7 +92,8 @@ REGRESSION_TESTS = tests/regression/trim_resend \
   tests/regression/held_store_deadline tests/regression/compare_load_order \
   tests/regression/late_vote tests/regression/recovery_before_boundary \
   tests/regression/admitted_recovery
-FUZZY_TESTS = tests/fuzzy/cluster tests/fuzzy/cluster_extended
+FUZZY_TESTS = tests/fuzzy/cluster tests/fuzzy/cluster_extended \
+  tests/fuzzy/cluster_late_votes
 # Reproductions of open safety bugs found in review go here; they turn into
 # XPASS once the core is fixed and then move to the ordinary regressions.
 XFAIL_TESTS = tests/regression/dead_backup_apply \
@@ -355,6 +356,12 @@ tests_fuzzy_cluster_extended_SOURCES = $(tests_fuzzy_cluster_SOURCES)
 tests_fuzzy_cluster_extended_CPPFLAGS = $(AM_CPPFLAGS) \
   -DCLUSTER_DEFAULT_COUNT=16 -DCLUSTER_DEFAULT_PROFILE=93
 tests_fuzzy_cluster_extended_LDADD = $(LIBVSR)
+# 16 seeds of 128. In both durability modes some of them fail if a primary
+# counts a vote from before its sender's crash.
+tests_fuzzy_cluster_late_votes_SOURCES = $(tests_fuzzy_cluster_SOURCES)
+tests_fuzzy_cluster_late_votes_CPPFLAGS = $(AM_CPPFLAGS) \
+  -DCLUSTER_DEFAULT_COUNT=16 -DCLUSTER_DEFAULT_PROFILE=128
+tests_fuzzy_cluster_late_votes_LDADD = $(LIBVSR)
 EXTRA_PROGRAMS = tests/benchmark/core
 tests_benchmark_core_SOURCES = tests/benchmark/core.c \
   tests/lib/memory.c tests/lib/memory.h \
