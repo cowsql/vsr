@@ -49,5 +49,5 @@ refusals that the replica's own completions lift (an unsafe hard state, a store
 in flight, no free slot) can stay. The test then passes and leaves
 `XFAIL_TESTS`.
 
-open/get-state-held-while-transferring records the same refusal from a replay
-at profile 160. One fix closes both.
+Seed 156 at profile 160, with 600 steps, spins from the same refusal and fails
+S7.
