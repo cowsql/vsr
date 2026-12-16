@@ -1519,7 +1519,6 @@ static struct vsr_io_store_options store_options(void)
                              BLOCK);
     o.direct_io = 1;
     o.sync_mode = VSR_IO_SYNC_FDATASYNC;
-    o.on_write_error = VSR_IO_WRITE_ERROR_FENCE;
     return o;
 }
 
@@ -4073,21 +4072,17 @@ static uint64_t store_unflushed(struct engine *e, uint64_t sequence)
     return sequence;
 }
 
-/* The store writes no more: the flush of `sequence` fails. With `policy`
- * CONTINUE it goes on from memory, with FENCE it is fenced. */
-static void store_break(struct engine *e, uint64_t sequence, uint8_t policy)
+/* The store writes no more: the flush of `sequence` ends with an error that
+ * fences it. */
+static void store_break(struct engine *e, uint64_t sequence)
 {
     uint64_t sync_op;
 
-    e->store->options.on_write_error = policy;
-    e->fail_fsync = -EIO;
+    e->fail_fsync = -EBADF;
     sync_op = submit_sync(e, sequence);
     settle();
     expect_store(e, sync_op, VSR_IO_FAILED);
-    CHECK(e->store->error == -EIO &&
-          e->store->state == (policy == VSR_IO_WRITE_ERROR_CONTINUE
-                                  ? VSR_IO_STORE_READY
-                                  : VSR_IO_STORE_FAILED));
+    CHECK(e->store->error == -EBADF && e->store->state == VSR_IO_STORE_FAILED);
 }
 
 /* A clients file is there and nothing has it open. */
@@ -4184,54 +4179,48 @@ static void test_drop_held_served(void)
  * left by an earlier run. */
 static void test_drop_given_up(void)
 {
-    static const uint8_t policies[2] = {VSR_IO_WRITE_ERROR_CONTINUE,
-                                        VSR_IO_WRITE_ERROR_FENCE};
+    struct engine *a;
+    struct task_holder h[3];
+    struct vsr_id ids[3];
+    uint64_t ops[3];
+    uint64_t s = fresh_store(&a, 13, 2);
+    struct craft c;
 
-    for (uint32_t p = 0; p < 2; ++p) {
-        struct engine *a;
-        struct task_holder h[3];
-        struct vsr_id ids[3];
-        uint64_t ops[3];
-        uint64_t s = fresh_store(&a, 13 + p, 2);
-        struct craft c;
-
-        ids[0] = capture(a);
-        ids[1] = capture(a);
-        ids[2].hi = 0xABCD;
-        ids[2].lo = 7;
-        craft_file(&c, ids[2], 1, 8);
-        (void)file_install(a, ids[2], false, c.bytes, c.size);
-        settle();
-        s = store_unflushed(a, s);
-        CHECK(entry_of(a, ids[0])->file_slot < 0 &&
-              entry_of(a, ids[1])->file_slot >= 0 &&
-              entry_of(a, ids[2]) == NULL);
-        for (uint32_t i = 0; i < 3; ++i) {
-            ops[i] = drop_start(a, &h[i], ids[i], s);
-        }
-        settle();
-        expect_no_core(a);
-        store_break(a, s, policies[p]);
-        CHECK(forwarded_count(a, VSR_IO_OP_CORE) == 0);
-        expect_cores(a, ops, 3, VSR_IO_OK);
-        expect_no_core(a);
-        for (uint32_t i = 0; i < 3; ++i) {
-            CHECK(entry_of(a, ids[i]) == NULL && file_closed(a, ids[i]));
-        }
-        expect_idle(a);
-        /* One that comes after the error is given up like them, unless its
-         * revision reached the media before. */
-        ops[0] = drop_start(a, &h[0], ids[0], s);
-        settle();
-        CHECK(forwarded_count(a, VSR_IO_OP_CORE) == 0);
-        expect_core(a, ops[0], VSR_IO_OK);
-        CHECK(entry_of(a, ids[0]) == NULL && file_closed(a, ids[0]));
-        ops[0] = drop_start(a, &h[0], ids[0], s - 1);
-        settle();
-        drop_finish(a, ids[0], ops[0]);
-        expect_idle(a);
-        engine_crash(a);
+    ids[0] = capture(a);
+    ids[1] = capture(a);
+    ids[2].hi = 0xABCD;
+    ids[2].lo = 7;
+    craft_file(&c, ids[2], 1, 8);
+    (void)file_install(a, ids[2], false, c.bytes, c.size);
+    settle();
+    s = store_unflushed(a, s);
+    CHECK(entry_of(a, ids[0])->file_slot < 0 &&
+          entry_of(a, ids[1])->file_slot >= 0 && entry_of(a, ids[2]) == NULL);
+    for (uint32_t i = 0; i < 3; ++i) {
+        ops[i] = drop_start(a, &h[i], ids[i], s);
     }
+    settle();
+    expect_no_core(a);
+    store_break(a, s);
+    CHECK(forwarded_count(a, VSR_IO_OP_CORE) == 0);
+    expect_cores(a, ops, 3, VSR_IO_OK);
+    expect_no_core(a);
+    for (uint32_t i = 0; i < 3; ++i) {
+        CHECK(entry_of(a, ids[i]) == NULL && file_closed(a, ids[i]));
+    }
+    expect_idle(a);
+    /* One that comes after the error is given up like them, unless its
+     * revision reached the media before. */
+    ops[0] = drop_start(a, &h[0], ids[0], s);
+    settle();
+    CHECK(forwarded_count(a, VSR_IO_OP_CORE) == 0);
+    expect_core(a, ops[0], VSR_IO_OK);
+    CHECK(entry_of(a, ids[0]) == NULL && file_closed(a, ids[0]));
+    ops[0] = drop_start(a, &h[0], ids[0], s - 1);
+    settle();
+    drop_finish(a, ids[0], ops[0]);
+    expect_idle(a);
+    engine_crash(a);
 }
 
 /* The store stops writing while a DROP is held and a served stream reads
@@ -4257,7 +4246,7 @@ static void test_drop_given_up_reader(void)
         CHECK(++rounds < 200);
     }
     CHECK(entry_of(a, x)->readers == 1);
-    store_break(a, s, VSR_IO_WRITE_ERROR_CONTINUE);
+    store_break(a, s);
     CHECK(forwarded_count(a, VSR_IO_OP_CORE) == 0);
     expect_core(a, op, VSR_IO_OK);
     CHECK(entry_of(a, x) != NULL);
@@ -4292,7 +4281,7 @@ static void test_drop_unrecorded(void)
 
     fetch(b, x, 1);
     s = store_unflushed(b, b->store->readable + 1);
-    store_break(b, s, VSR_IO_WRITE_ERROR_CONTINUE);
+    store_break(b, s);
     fetch(b, x, 1); /* Held already. */
     fetch(b, y, 1);
     z = capture(b);
@@ -6332,7 +6321,6 @@ static void test_drop_given_up_cold_read(void)
     struct vsr_id x = fetch_setup(153, 8);
     const struct vsr_io_snapshot *entry;
     struct task_holder h;
-    uint32_t lease = NONE;
     uint64_t load_op;
     uint64_t op;
     uint64_t s;
@@ -6348,7 +6336,8 @@ static void test_drop_given_up_cold_read(void)
     entry = entry_of(b, x);
     slot = entry->file_slot;
     CHECK(slot >= 0);
-    store_break(b, s, VSR_IO_WRITE_ERROR_CONTINUE);
+    store_break(b, s);
+    expect_store(b, load_op, VSR_IO_FAILED); /* The read is still out. */
     settle_retry();
     CHECK(entry->keep_file && entry->file_slot == slot);
     CHECK(clients_file(b, x, false)->refs == 1); /* No CLOSE. */
@@ -6360,8 +6349,6 @@ static void test_drop_given_up_cold_read(void)
     world_release_held(b);
     settle();
     CHECK(forwarded_count(b, VSR_IO_OP_CORE) == 0);
-    (void)expect_loaded(b, load_op, VSR_IO_OK, &lease);
-    release_lease(b, lease);
     expect_core(b, op, VSR_IO_OK);
     expect_no_core(b);
     CHECK(entry_of(b, x) == NULL && file_closed(b, x));

@@ -1099,7 +1099,6 @@ static struct vsr_io_store_options store_options(void)
                              BLOCK);
     o.direct_io = 1;
     o.sync_mode = VSR_IO_SYNC_FDATASYNC;
-    o.on_write_error = VSR_IO_WRITE_ERROR_FENCE;
     return o;
 }
 
@@ -2905,6 +2904,127 @@ static void test_stop_waiting(void)
         app->attached = false;
         CHECK(vsr_deinit(vsr_io_replica_core(app->replica)) == VSR_OK);
         close_node(n);
+        world_close();
+    }
+}
+
+/* A running store whose disk is full waits too: one STATUS op when the wait
+ * starts, none for the tries after it, and one when it ends. The replica stays
+ * NORMAL and answers nothing that isn't on media; then every request that
+ * waited is answered. */
+static void test_running_store_waits(void)
+{
+    for (uint32_t variant = 0; variant < 2; ++variant) {
+        struct node *n;
+        struct app *app;
+        struct replies_at_least want;
+        struct vsr_io_store_status store;
+        uint32_t statuses;
+
+        world_open(1, 51 + variant);
+        world.durability = variant == 0 ? VSR_DURABLE : VSR_REPLICATED;
+        n = node_open(0);
+        app = app_attach(n, 0, cluster_of(1), 1, 1, VSR_START_NEW);
+        want.app = app;
+        CHECK(run_until(app_normal, app, 20000));
+        (void)submit_request(app, 1, 1);
+        want.replies = 1;
+        CHECK(run_until(replies_reached, &want, 20000));
+        run_for(500 * MS); /* Flushed, the idle write included. */
+        statuses = app->statuses;
+        world_full(true);
+        (void)submit_request(app, 2, 1);
+        CHECK(run_until(app_waiting, app, 20000));
+        vsr_io_replica_status(app->replica, NULL, &store);
+        CHECK(store.waiting == ENOSPC && store.error == 0);
+        CHECK(app->statuses == statuses + 1);
+        run_for(10000 * MS);
+        CHECK(app->statuses == statuses + 1 && app_waiting(app));
+        CHECK(app->status.state == VSR_STATE_NORMAL);
+        CHECK(app->replies == (variant == 0 ? 1 : 2));
+        world_full(false);
+        while (app->replica->store.waiting != 0) {
+            CHECK(app->statuses == statuses + 1);
+            CHECK(run_round());
+        }
+        CHECK(app->statuses == statuses + 2);
+        want.replies = 2;
+        CHECK(run_until(replies_reached, &want, 20000));
+        CHECK(app->replies_ok == 2);
+        vsr_io_replica_status(app->replica, NULL, &store);
+        CHECK(store.waiting == 0 && store.error == 0);
+        stop_app(app);
+        detach_app(app);
+        close_node(n);
+        world.durability = VSR_DURABLE;
+        world_close();
+    }
+}
+
+static bool app_recovered(void *ctx)
+{
+    const struct app *app = ctx;
+
+    return app->replica->store.state == VSR_IO_STORE_READY;
+}
+
+/* A STOP while a running store waits for its disk: what failed is tried once
+ * more at once, whatever is left of the delay. When that works the replica
+ * detaches with nothing lost; when it doesn't the store fails, and the replica
+ * detaches all the same. */
+static void test_stop_running_store_waits(void)
+{
+    for (uint32_t variant = 0; variant < 4; ++variant) {
+        bool works = (variant & 1) != 0;
+        struct node *n;
+        struct app *app;
+        struct replies_at_least want;
+        struct vsr_io_store_status store;
+        uint64_t readable;
+        uint64_t stopped_at;
+
+        world_open(1, 61 + variant);
+        world.durability = variant < 2 ? VSR_DURABLE : VSR_REPLICATED;
+        n = node_open(0);
+        app = app_attach(n, 0, cluster_of(1), 1, 1, VSR_START_NEW);
+        want.app = app;
+        want.replies = 1;
+        CHECK(run_until(app_normal, app, 20000));
+        (void)submit_request(app, 1, 1);
+        CHECK(run_until(replies_reached, &want, 20000));
+        run_for(500 * MS);
+        world_full(true);
+        (void)submit_request(app, 2, 1);
+        CHECK(run_until(app_waiting, app, 20000));
+        run_for(3000 * MS); /* The delays are a second long now. */
+        while (app->replica->store.waits[VSR_IO_STORE_WAIT_WRITE].deadline <
+               n->ex.ops->now(n->ex.ctx) + 900 * MS) {
+            CHECK(run_round());
+        }
+        vsr_io_replica_status(app->replica, NULL, &store);
+        readable = store.readable;
+        if (works) {
+            world_full(false);
+        }
+        stopped_at = n->ex.ops->now(n->ex.ctx);
+        core_event(app, VSR_EVENT_STOP, 0, 0, NULL, 0);
+        vsr_io_wake(n->io);
+        CHECK(run_until(app_stopped, app, 20000));
+        CHECK(run_until(app_detached, app, 20000));
+        CHECK(n->ex.ops->now(n->ex.ctx) < stopped_at + 500 * MS);
+        app->attached = false;
+        CHECK(app->replica->store.error == (works ? 0 : -ENOSPC));
+        CHECK(vsr_deinit(vsr_io_replica_core(app->replica)) == VSR_OK);
+        world_full(false);
+        app = app_attach(n, 0, cluster_of(1), 1, 1, VSR_START_RECOVER);
+        vsr_io_wake(n->io);
+        CHECK(run_until(app_recovered, app, 20000));
+        vsr_io_replica_status(app->replica, NULL, &store);
+        CHECK(!works || store.readable >= readable);
+        stop_app(app);
+        detach_app(app);
+        close_node(n);
+        world.durability = VSR_DURABLE;
         world_close();
     }
 }
@@ -4807,6 +4927,8 @@ int main(int argc, char **argv)
     RUN(test_status_and_flags);
     RUN(test_status_waiting);
     RUN(test_stop_waiting);
+    RUN(test_running_store_waits);
+    RUN(test_stop_running_store_waits);
     RUN(test_image_order);
     RUN(test_image_damaged);
     RUN(test_image_failed);

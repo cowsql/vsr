@@ -2,8 +2,9 @@
  * The store's recovery under libFuzzer: the random walk of the unit
  * harness (tests/unit/store.c), driven by the input bytes instead of a
  * seeded generator. Each input builds a log image through a script of
- * STOREs, SYNCs, RECLAIMs, LOADs and crashes with torn writes, lost
- * unflushed blocks or flipped bytes, recovers it after every crash and
+ * STOREs, SYNCs, RECLAIMs, LOADs, writes, flushes and growths that fail, and
+ * crashes with torn writes, lost unflushed blocks or flipped bytes,
+ * recovers it after every crash and
  * compares the verdict with the harness's independent reading of the raw
  * bytes (checked_image), the recovered indexes with the pre-crash
  * snapshot and the segment table with the checker's; the model's log and
