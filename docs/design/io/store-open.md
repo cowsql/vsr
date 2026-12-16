@@ -238,9 +238,10 @@ first for such a row: the checkpoint and its op, the row's sequence, peer 0.
   engine completes the core's INSTALL with that status, which fences the
   replica with `VSR_FAILURE_APPLICATION`.
 
-After the log is set aside the core issues an INSTALL before any APPLY, of no
-checkpoint (reset to genesis) or of one it fetched. The snapshot's id may be
-the same as the damaged image's. So an application that answered `CORRUPT` or
+After the log is set aside, a replica that recovers from its peers gets an
+INSTALL from the core before any APPLY, of no checkpoint (reset to genesis) or
+of one it fetched. A group of one gets neither, since it stays in RECOVERING.
+The snapshot's id may be the same as the damaged image's. So an application that answered `CORRUPT` or
 `NOT_FOUND` must not count that image as one it holds: a later FETCH of the
 id has to bring it whole. The library issues no DROP for the images of a log
 set aside.
