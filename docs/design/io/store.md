@@ -76,8 +76,9 @@ It is a sans-IO planner, like the rest of the I/O layer:
     ones included (decisions/admission-in-flight-flag). A client's
     completed record never moves back to a lower request number.
 12. **A CLIENT or REQUEST load whose answer a later change rewrote
-    completes `RETRY`**, never with another revision's answer. A LOG load
-    reads the versions valid at its sequence instead.
+    completes `RETRY`**, never with another revision's answer, except as
+    open/store-load-answers-another-revision says. A LOG load reads the
+    versions valid at its sequence instead.
 13. **A non-OK STORE completion fences the store.** From then on every op
     completes `FAILED`.
 
