@@ -63,8 +63,8 @@ Why:
 - The base term exists for the CLIENTS records that no base file holds.
   With none above the base it would keep slots that nobody reads. A new
   store's base is 0 until its first checkpoint, so a member that lost its
-  log, and whose donor keeps failing, would fill its new log with the
-  records of its recoveries and fail, at this start and at each later one.
+  log would keep every record of its recovery, hard states of passing views
+  among them, for as long as its donor fails.
 - A truncated version's record can be older than the oldest retained
   entry's, and a read in flight or queued must not see a rewritten slot.
 - A superblock must name a present start segment, even if a slot was freed

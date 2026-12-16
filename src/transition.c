@@ -153,6 +153,9 @@ struct vsr_transition {
     bool voting;
     bool dvc_sent;
     bool discovery_waiting;
+    /* The round follows one that selected nothing it could install: it asks
+     * nobody until retry_at. */
+    bool pausing;
     bool start_pending;
     bool ack_pending;
     bool boot_restore;
@@ -316,33 +319,12 @@ static bool send_control(struct vsr *v, uint64_t peer, uint32_t type,
     return send_tagged(v, peer, type, number, body, leases, count, TAG_CONTROL);
 }
 
-static void copy_membership(struct vsr_shape_membership *target,
-                            const struct vsr_membership *source)
-{
-    target->membership = *source;
-    memcpy(target->members, source->members,
-           vsr_shape_members_size(source->count));
-    target->membership.members = target->members;
-}
-
 /* The copy's pointers aim into the copy, never at the source. */
-static void copy_epoch(struct vsr_shape_epoch *target,
-                       const struct vsr_epoch *source)
-{
-    target->epoch = *source;
-    copy_membership(&target->current, source->current);
-    target->epoch.current = &target->current.membership;
-    if (source->previous != NULL) {
-        copy_membership(&target->previous, source->previous);
-        target->epoch.previous = &target->previous.membership;
-    }
-}
-
 static void copy_checkpoint(struct vsr_shape_checkpoint *target,
                             const struct vsr_checkpoint *source)
 {
     target->checkpoint = *source;
-    copy_epoch(&target->epoch, source->epoch);
+    vsr_epoch_copy(&target->epoch, source->epoch);
     target->checkpoint.epoch = &target->epoch.epoch;
     if (source->manifest.count != 0) {
         memcpy(target->manifest, source->manifest.spans,
@@ -431,7 +413,7 @@ static uint32_t offer_current(struct vsr *v)
         return free_index;
     struct retained_offer *offer = &t->offers[free_index];
     release_offer(v, free_index);
-    copy_epoch(&offer->epoch, &p->epoch);
+    vsr_epoch_copy(&offer->epoch, &p->epoch);
     offer->state = (struct vsr_log_state){
         .revision = {v->options.incarnation, p->safe_sequence},
         .view = v->status.view,
@@ -516,6 +498,7 @@ static void reset_round(struct vsr *v)
     t->voting = false;
     t->dvc_sent = false;
     t->discovery_waiting = false;
+    t->pausing = false;
     t->start_pending = false;
     t->ack_pending = false;
     t->warm_at = VSR_NO_DEADLINE;
@@ -740,20 +723,44 @@ static void begin_discovery(struct vsr *v, uint64_t peer, bool warming)
         vsr_changed(v);
 }
 
+/* Makes the round just begun ask nobody before retry_ns has passed. */
+static void pause_round(struct vsr *v)
+{
+    struct vsr_transition *t = transition(v);
+    t->pausing = true;
+    t->retry_at = vsr_after(v, v->options.retry_ns);
+}
+
+/* Whether the round still waits. The first time it doesn't ends the wait, and
+ * retry_at is then the timer of a round that has asked nobody. */
+static bool round_pauses(struct vsr *v)
+{
+    struct vsr_transition *t = transition(v);
+    if (t->pausing && expired(v, t->retry_at))
+        t->pausing = false;
+    return t->pausing;
+}
+
+/* The selected history couldn't be installed. Whatever refused it, a peer, the
+ * host's FETCH, is likely to refuse again at once, so the next round waits. The
+ * next view is another member's turn and doesn't. */
 static void restart_selection(struct vsr *v)
 {
     struct vsr_transition *t = transition(v);
     uint32_t goal = t->target.goal;
+    if (goal == TARGET_PRIMARY) {
+        (void)next_view(v);
+        return;
+    }
     if (goal == TARGET_EPOCH) {
         uint64_t boundary = t->epoch_boundary;
         (void)vsr_transition_epoch(v, epoch_peer(v), boundary);
-    } else if (goal == TARGET_PRIMARY) {
-        (void)next_view(v);
     } else if (goal == TARGET_RECOVERY) {
         begin_recovery(v);
     } else {
         begin_discovery(v, v->status.primary, goal == TARGET_WARM);
     }
+    pause_round(v);
 }
 
 static int receive_fetch(struct vsr *v, const struct vsr_message *message)
@@ -1336,17 +1343,6 @@ static bool fetch_phase(struct vsr *v)
     return true;
 }
 
-/* Forget the history a recovery selected and ask for it again once the retry
- * timer expires: every request counts as sent until then. */
-static void repeat_recovery(struct vsr *v)
-{
-    struct vsr_transition *t = transition(v);
-    begin_recovery(v);
-    for (uint32_t i = 0; i < vsr_protocol(v)->current.count; i++)
-        t->peers[i].recovery_sent = true;
-    t->retry_at = vsr_after(v, v->options.retry_ns);
-}
-
 static bool replay_phase(struct vsr *v)
 {
     struct vsr_protocol *p = vsr_protocol(v);
@@ -1376,7 +1372,7 @@ static bool replay_phase(struct vsr *v)
     if (target->goal == TARGET_RECOVERY && p->proposed_boundary != 0) {
         if (p->proposed_boundary <= p->stable_commit)
             return false;
-        repeat_recovery(v);
+        restart_selection(v);
         return true;
     }
     bool handoff = target->goal == TARGET_EPOCH ||
@@ -1657,7 +1653,8 @@ static bool recovery_poll(struct vsr *v)
 {
     struct vsr_protocol *p = vsr_protocol(v);
     struct vsr_transition *t = transition(v);
-    if (t->target.active || t->round != ROUND_RECOVERY || !hard_safe(v))
+    if (t->target.active || t->round != ROUND_RECOVERY || !hard_safe(v) ||
+        round_pauses(v))
         return false;
     uint32_t count = 0;
     for (uint32_t i = 0; i < p->current.count; i++)
@@ -1701,7 +1698,7 @@ static bool discovery_poll(struct vsr *v)
          t->round != ROUND_EPOCH) ||
         (!hard_safe(v) && !t->uninitialized_hint))
         return false;
-    if (t->discovery_waiting && !expired(v, t->retry_at))
+    if (round_pauses(v) || (t->discovery_waiting && !expired(v, t->retry_at)))
         return false;
     /* The donor rotates only when the request can go out: a refused SEND has
      * not asked the next one anything. */
@@ -1757,7 +1754,8 @@ static bool warm_poll(struct vsr *v)
 
 /* The round's retry timer counts while its poll would resend: the hard state
  * lets the round talk, nothing is selected yet, and, for a discovery, whose
- * retry is one SEND, a request is out and another could be issued. */
+ * retry is one SEND, a request is out or the round pauses, and another could be
+ * issued. */
 static bool round_retries(const struct vsr *v)
 {
     const struct vsr_transition *t = transition_const(v);
@@ -1770,7 +1768,7 @@ static bool round_retries(const struct vsr *v)
     case ROUND_CATCHUP:
     case ROUND_WARM:
     case ROUND_EPOCH:
-        return t->discovery_waiting &&
+        return (t->discovery_waiting || t->pausing) &&
                (hard_safe(v) || t->uninitialized_hint) &&
                vsr_operation_available(v, VSR_OP_SEND, 0);
     default:
@@ -1885,7 +1883,8 @@ bool vsr_transition_poll(struct vsr *v)
      * intents when the host supplies its clock, including already sent fetches. */
     if (v->time_set) {
         if (t->round != ROUND_NONE && t->retry_at == VSR_NO_DEADLINE)
-            t->retry_at = v->now;
+            t->retry_at =
+                t->pausing ? vsr_after(v, v->options.retry_ns) : v->now;
         if ((t->round == ROUND_VIEW || t->round == ROUND_CATCHUP) &&
             t->election_at == VSR_NO_DEADLINE)
             t->election_at = vsr_after(v, v->options.view_timeout_ns);
@@ -2520,7 +2519,7 @@ bool vsr_transition_epoch_fence(struct vsr *v)
     vsr_protocol_hard(v, &t->old_hard);
     t->old_hard.state = VSR_HARD_RECOVERING;
     t->old_hard.committed = p->stable_commit;
-    copy_epoch(&t->old_epoch, &p->epoch);
+    vsr_epoch_copy(&t->old_epoch, &p->epoch);
     t->old_hard.epoch = &t->old_epoch.epoch;
     struct vsr_change change = {VSR_STORE_HARD_STATE, 1, 0, &t->old_hard};
     if (!vsr_protocol_store(v, &change, 1, NULL, 0, p->written_end,

@@ -5630,6 +5630,7 @@ static void test_full_state(void)
     check_full_epoch_copy(h.store->anchor.epoch, 2000);
     check_full_epoch_copy(row->hard.epoch, 1000);
     CHECK(row->hard.recovery_owed == 1 && row->hard.reserved == 0);
+    CHECK(row->clients_through == 0); /* A witness keeps no results. */
     CHECK(row->checkpoint != NULL && row->checkpoint->id.hi == 0x51);
     check_full_epoch_copy(row->checkpoint->epoch, 2000);
     CHECK(row->checkpoint->manifest.size == sizeof(bytes) &&
@@ -6020,6 +6021,19 @@ static void image_fix_record(uint64_t offset)
     vsr_io_put_u32(record + 44, vsr_io_crc32c(0, record, 44));
 }
 
+/* The op of the newest completed record in the snapshot of `sequence`. */
+static uint64_t newest_result(uint64_t sequence)
+{
+    uint64_t op = 0;
+
+    for (uint32_t i = 0; i < snapshots[sequence].clients_count; ++i) {
+        const struct snap_client *client = &snapshots[sequence].clients[i];
+
+        op = client->op > op ? client->op : op;
+    }
+    return op;
+}
+
 /* Every prefix of the script: the crash after sequence n (every block
  * kept) recovers exactly n with the indexes, the state and the base of
  * its snapshot, in a superblock with run + 1 and the floor n; the script
@@ -6030,6 +6044,7 @@ static void recover_prefixes(uint8_t sync_mode)
 {
     struct config c = script_config(sync_mode);
     bool reused = false;
+    bool results = false;
     uint64_t header_bytes;
     uint64_t max_record;
 
@@ -6065,6 +6080,8 @@ static void recover_prefixes(uint8_t sync_mode)
                   (snapshots[n].log_begin != 0 ? snapshots[n].log_begin : 1) &&
               row->log_end ==
                   (snapshots[n].log_end != 0 ? snapshots[n].log_end : 1));
+        CHECK(row->clients_through == newest_result(n));
+        results = results || row->clients_through != 0;
         CHECK(row->hard.role == VSR_MEMBER_FULL && row->hard.view == 1);
         CHECK(row->hard.epoch != NULL && row->hard.epoch->current != NULL &&
               row->hard.epoch->current->count == 1 &&
@@ -6101,7 +6118,7 @@ static void recover_prefixes(uint8_t sync_mode)
         expect_recovered(&c, n + 3);
         harness_close();
     }
-    CHECK(reused);
+    CHECK(reused && results);
 }
 
 static void test_recover_prefixes(void)

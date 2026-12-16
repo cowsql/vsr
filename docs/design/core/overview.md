@@ -383,9 +383,11 @@ them too. Checks on `uint64_t` values are written inline: the planner's
 payload sums fail with `VSR_ELIMIT`, and the operation generation and the
 clock fail with `VSR_FAILURE_EXHAUSTED`.
 
-### Logical equality and membership lookups
+### Logical equality, copies and membership lookups
 
-`src/objects.h` and `src/objects.c` compare validated objects. IDs,
+`src/objects.h` and `src/objects.c` compare validated objects, and copy a
+membership or an epoch into the fixed records of `src/shapes.h`, whose
+pointers then aim into the copy. IDs,
 request IDs, nonces and revisions compare by their fields. Blobs compare by
 size, then byte by byte across span boundaries; this relies on validation,
 which admits no empty span. Memberships compare by epoch, count, faults and
@@ -429,7 +431,7 @@ route, apply, network, cache eviction and reclaim steps
 
 | File | Role | Design |
 | --- | --- | --- |
-| `src/core.c`, `src/owned.c`, `src/objects.c`, `src/checked.c`, `src/extension.c`, `src/shapes.h` | runtime, descriptor copies, equality, checked sizes, module table, fixed storage records | this doc |
+| `src/core.c`, `src/owned.c`, `src/objects.c`, `src/checked.c`, `src/extension.c`, `src/shapes.h` | runtime, descriptor copies, equality and fixed copies, checked sizes, module table, fixed storage records | this doc |
 | `src/validate.c` | validation of options and of every input graph | [validate.md](validate.md) |
 | `src/protocol.c` | boot, normal replication, client table and request routes, store transactions and SYNC, log cache, APPLY, RECLAIM | [replication.md](replication.md), [log.md](log.md), [requests.md](requests.md) |
 | `src/transition.c` | view change, recovery, warm-up, catch-up and state transfer, log offers | [transition.md](transition.md), [transfer.md](transfer.md) |

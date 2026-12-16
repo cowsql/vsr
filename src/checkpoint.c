@@ -287,7 +287,7 @@ void vsr_checkpoint_cancel_adoption(struct vsr *v)
         checkpoint->abandon_requested = true;
         break;
     case CHECKPOINT_INSTALL_PENDING:
-        if (checkpoint->candidate == VSR_INDEX_NONE)
+        if (!checkpoint->restoring)
             abandon_adoption(v);
         break;
     case CHECKPOINT_STORE_ACTIVE:
@@ -437,10 +437,16 @@ int vsr_checkpoint_adopt(struct vsr *v, const struct vsr_checkpoint *object,
         checkpoint->stage = CHECKPOINT_STORE_PENDING;
     } else if (!existing || !checkpoint->slots[index].local) {
         checkpoint->stage = CHECKPOINT_FETCH_PENDING;
+    } else if (!checkpoint->slots[index].durable) {
+        checkpoint->stage = CHECKPOINT_SYNC_PENDING;
+    } else if (index == checkpoint->published && role == v->status.role) {
+        /* The store's base already: only the application goes back to it. The
+         * client records above it stay. */
+        checkpoint->restoring = false;
+        checkpoint->publication_sequence = protocol->safe_sequence;
+        checkpoint->stage = CHECKPOINT_INSTALL_PENDING;
     } else {
-        checkpoint->stage = checkpoint->slots[index].durable
-                                ? CHECKPOINT_STORE_PENDING
-                                : CHECKPOINT_SYNC_PENDING;
+        checkpoint->stage = CHECKPOINT_STORE_PENDING;
     }
     return VSR_OK;
 }

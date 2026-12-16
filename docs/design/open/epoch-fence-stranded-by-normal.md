@@ -3,10 +3,10 @@
 Kind: bug
 Affects: `src/epochs.c`
 
-Replay: `./tests/fuzzy/cluster 111 1 600 quiet 160`, which fails H6.
+Replay: `./tests/fuzzy/cluster 605 1 600 quiet 160`, which fails H6.
 
 How it shows: a NORMAL member sends a message that needs a NORMAL record
-while its stored state is RECOVERING. In seed 111 a view change completes in
+while its stored state is RECOVERING. In seed 605 a view change completes in
 epoch 1 while the fence for epoch 2 is outstanding, and the member, now the
 primary, sends START_VIEW. The check stops the run there, so no run shows
 how the member fares afterwards. The rest of this record follows from the

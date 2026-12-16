@@ -2,7 +2,7 @@
 
 Covers: nothing; [transition.md](transition.md) covers the module's files and links this doc.
 Contract: `include/vsr.h`; docs/protocol.md "Preparation and view change", "Restart and persistence", "Checkpoints and immutable offers"; docs/vsr-api.md "Log and checkpoint transfer"
-Tests: `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/transfer_audit.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/view_change_minimum.c`, `tests/integration/view_change_edges.c`, `tests/regression/held_store_deadline.c`, `tests/regression/witness_recovery.c`
+Tests: `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/transfer_audit.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/view_change_minimum.c`, `tests/integration/view_change_edges.c`, `tests/regression/held_store_deadline.c`, `tests/regression/witness_recovery.c`, `tests/regression/restart_without_refill.c`
 
 ## Purpose
 
@@ -173,13 +173,23 @@ the checkpoint module's, so it counts as the replica's own work.
 
 A catch-up or backup target that restarts selection, after
 STATE_UNAVAILABLE or a failed adoption, begins a new catch-up, whose timer
-starts afresh like any other's.
+starts afresh like any other's. While that catch-up waits to ask, no request
+is out, so the primary's heartbeats renew the timer.
 
 **Restarting selection.** `restart_selection` restarts the round that made
 the target: the next view for a primary target, a new recovery for a
 recovery target, a catch-up discovery at the primary for a backup or
 catch-up target, a warm-up for a warm-up target, or the epoch transfer at
 the next donor.
+
+But for the next view, which is another member's turn and starts at once, the
+new round asks nobody before `retry_ns` has passed (`pause_round`). What refused
+the selected history, a peer or the host's FETCH or SNAPSHOT_SYNC, is likely to
+refuse it again at once, and a round costs every member it asks a reply. One rule holds for every
+failure: STATE_UNAVAILABLE, an adoption that failed, an epoch or warm-up donor
+given up, and a recovery that must run again because its log ends in an undecided
+boundary. A round that fails over and over stores nothing new either
+([decisions/unchanged-hard-state-not-stored](../decisions/unchanged-hard-state-not-stored.md)).
 
 ### Offers and the fetch server
 
@@ -229,7 +239,8 @@ The fetch server (`receive_fetch`, `server_poll`):
 
 - A new primary's own transfer that outlasts `view_timeout_ns` starts the
   next view, however much it has progressed.
-- Nothing bounds how often a catch-up restarts selection. A primary that
+- Nothing bounds how many times a catch-up restarts selection, once in
+  `retry_ns` at most. A primary that
   answers every discovery but refuses every range with STATE_UNAVAILABLE, or
   whose checkpoint never installs, keeps the replica in its view, catching
   up, for as long as it goes on.

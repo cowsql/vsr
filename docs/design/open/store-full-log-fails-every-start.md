@@ -1,45 +1,36 @@
 # A log that fills between two checkpoints fails every later start
 
 Kind: bug
-Affects: `src/io/store.c`, `src/transition.c`
+Affects: `src/io/store.c`
 
 A STORE that needs a slot when nothing can free and `max_segments` is
 reached completes `FAILED`, which fails the replica with
 `VSR_FAILURE_STORAGE` (decisions/freeing-floor). A crash or a stop doesn't
 help. The log is valid, so a start neither refuses it nor sets it aside as
-damage. It recovers it, stores the first records of its own recovery, finds no
-slot and fails again. Only an operator who moves the log away ends this.
+damage. It recovers it, and the first record that needs a slot finds none and
+fails it again: a replicated start stores RECOVERING and NORMAL, and a durable
+one the next hard state or request. Only an operator who moves the log away ends
+this.
 
 Only a checkpoint lets slots free: the entries and the CLIENTS changes above
-the last one keep theirs. Two ways to fill the log between two checkpoints
-were seen in the I/O world, in both durability modes, with a log of 8
-segments of 34 KiB:
+the last one keep theirs. What a member stores between two checkpoints fills the
+log when there is much of it and the next checkpoint doesn't come:
 
-- **Repeated restarts.** Each start replays the ops since the checkpoint and
-  stores their CLIENTS changes again, besides its recovery's hard states.
-  With about 45 ops since the checkpoint that is 24 records (durable) to 32
-  (replicated) a start. The member failed between the 11th and the 16th
-  restart, and at each of the 26 starts tried after that.
-- **Recoveries that keep failing.** A member restarts with its log intact,
-  behind the group's checkpoint, and its donor answers each fetch with
-  `RETRY` or `FAILED`. `restart_selection` begins the next recovery at once,
-  with no delay, and each stores a RECOVERING record. The CLIENTS changes above
-  its base keep every slot. The log was full after 236 fetches (durable) and
-  486 (replicated), and each of the four starts tried after that failed, though
-  the donor served again. A member that lost its log has no CLIENTS change
-  above its base and is safe from this (`test_donor_refuses` in
-  `tests/integration/restart.c`).
+- The requests themselves, with their entries, results and commitments, when
+  nothing asks for a checkpoint or CAPTURE keeps failing.
+- Hard states that do change, such as the views of a group that can't elect.
+- Two records for each replicated start, which a member that restarts often
+  adds up.
 
-No test of the suite drives either.
+A start or a failing recovery that changes nothing doesn't add to it
+(decisions/unchanged-hard-state-not-stored,
+decisions/replay-keeps-stored-results): a durable start with nothing new stores
+no record, and a member whose donor refuses each of its fetches stores one
+RECOVERING record in all.
 
-To close it: choose among these, one for each way at least.
+No test of the suite fills a log between two checkpoints.
 
-- For the first: take a checkpoint at the start when the log is short of
-  slots; set a full log aside and recover from the group, as for damage;
-  or free the CLIENTS records that a later record of the same client
-  supersedes.
-- For the second: wait `retry_ns` after a recovery that failed, as
-  `repeat_recovery` does for another case, and don't store a RECOVERING
-  record that changes nothing. The second half needs care: `replay_phase`
-  stores NORMAL while the status still says RECOVERING, so the status
-  doesn't tell what the last stored record says.
+To close it: keep room for what a start needs to reach a checkpoint, and take
+one when the log is short of slots. Other ways are to set a full log aside and
+recover from the group, as for damage, or to free the CLIENTS records that a
+later record of the same client supersedes.

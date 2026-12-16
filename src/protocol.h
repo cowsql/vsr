@@ -3,6 +3,7 @@
 
 #include "internal.h"
 #include "objects.h"
+#include "shapes.h"
 
 /* Completion tags are partitioned so extension modules can own their effects. */
 enum vsr_protocol_tag {
@@ -116,6 +117,8 @@ struct vsr_protocol {
     uint64_t stable_commit;
     uint64_t notified_commit;
     uint64_t proposed_boundary;
+    /* Every result through this op is stored: after a restart, those that the
+     * recovered store holds count before the replay reaches them. */
     uint64_t clients_stored;
     uint64_t clients_sequence;
     uint64_t applied_view;
@@ -123,7 +126,12 @@ struct vsr_protocol {
     uint64_t reclaim_sequence;
     uint64_t reclaimed_sequence;
     uint64_t last_normal_view;
-    uint64_t hard_sequence;
+    /* The last hard state issued, by whichever module, or the recovered one;
+     * its epoch is a copy, NULL before the first. The status can't tell: a
+     * recovery stores NORMAL while it is still RECOVERING. */
+    struct vsr_hard_state hard_issued;
+    struct vsr_shape_epoch hard_epoch;
+    uint64_t hard_sequence; /* The STORE that carried hard_issued. */
     uint64_t heartbeat_at;
     uint64_t election_at;
     uint64_t retry_at;

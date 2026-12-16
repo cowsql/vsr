@@ -6,6 +6,9 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+struct vsr_shape_epoch;
+struct vsr_shape_membership;
+
 /* Logical comparisons of already validated objects. Padding, pointer values,
  * span boundaries, and routing epochs are never request identity. */
 static inline bool vsr_id_equal(struct vsr_id a, struct vsr_id b)
@@ -44,6 +47,13 @@ bool vsr_request_equal(const struct vsr_request *a,
                        const struct vsr_request *b);
 bool vsr_entry_equal(const struct vsr_entry *a, const struct vsr_entry *b);
 bool vsr_value_equal(const struct vsr_value *a, const struct vsr_value *b);
+
+/* Copies of already validated objects: the copy's pointers aim into the copy,
+ * never at the source. */
+void vsr_membership_copy(struct vsr_shape_membership *target,
+                         const struct vsr_membership *source);
+void vsr_epoch_copy(struct vsr_shape_epoch *target,
+                    const struct vsr_epoch *source);
 
 /* UINT32_MAX denotes absence; IDs are searched in canonical sorted order. */
 uint32_t vsr_member_index(const struct vsr_membership *membership, uint64_t id);

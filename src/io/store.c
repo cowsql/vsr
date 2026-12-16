@@ -4818,6 +4818,28 @@ static void recovery_header(struct vsr_io_store *store)
     }
 }
 
+/* The op of the newest completed record of the client table, 0 when there is
+ * none. A CLIENTS change above the base is kept until a later base covers it
+ * (decisions/freeing-floor), so the table holds all the records up to it. A
+ * witness keeps no table: what it has left over from a full member's is of no
+ * use. */
+static uint64_t clients_through(const struct vsr_io_store *store)
+{
+    uint64_t op = 0;
+
+    if (store->hard.role != VSR_MEMBER_FULL) {
+        return 0;
+    }
+    for (uint32_t i = 0; i < store->clients_capacity; ++i) {
+        const struct vsr_io_client *entry = &store->clients[i];
+
+        if (entry->current.number != 0 && entry->current.op > op) {
+            op = entry->current.op;
+        }
+    }
+    return op;
+}
+
 /* The recovered row over the store's own copies of the state. */
 static void recovery_row(const struct vsr_io_store *store,
                          struct vsr_recovered *row)
@@ -4831,6 +4853,7 @@ static void recovery_row(const struct vsr_io_store *store,
     row->log_end = store->log_end != 0 ? store->log_end : 1;
     row->hard = store->hard;
     row->checkpoint = id_zero(store->anchor.id) ? NULL : &store->anchor;
+    row->clients_through = clients_through(store);
 }
 
 /* Whether the core can start from what was replayed, the identity and the
