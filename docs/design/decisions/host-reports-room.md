@@ -5,7 +5,8 @@ Governs: `src/protocol.c`, `include/vsr.h`
 Only the host knows how much its store still takes. It tells the core two
 numbers, with a ROOM and a CLIENT_ROOM event: how many more entries, and how
 many more new clients. The core knows neither bytes nor segments nor the size of
-the client table. It takes no entry past the first number, and the primary
+the client table. It takes no entry past the first number, from a request, a
+PREPARE or a state transfer, and the primary
 answers `LIMIT` to a new client past the second.
 
 - **A number counts beyond every STORE emitted before its event**, completed or
@@ -22,8 +23,8 @@ answers `LIMIT` to a new client past the second.
   and can't tell which of them are new. The host does, and its next event says
   so; before a backup can lead, a STORE has completed and that event has come.
 - **`LIMIT` answers the new client at once, while a request short of entry room
-  waits.** A checkpoint frees room for entries, and nothing frees a client's
-  place.
+  waits.** A checkpoint frees room for entries, and the replica takes one itself
+  (decisions/full-log-takes-a-checkpoint). Nothing frees a client's place.
 - **A host that sends no event sets no limit**, for that number alone.
 
 The io_uring host sends neither event. It admits clients in `vsr_io_submit`

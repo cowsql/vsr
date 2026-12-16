@@ -140,8 +140,9 @@ Revision retention, logical log trimming, and physical snapshot deletion have
 separate lifetimes.
 
 A full checkpoint binds application state, completed client records, and epoch
-metadata to one operation boundary. Only a normal full replica captures one, on
-a `CHECKPOINT` hint or every `checkpoint_interval` applied operations. A capture
+metadata to one operation boundary. Only a full replica captures one: a normal
+one on a `CHECKPOINT` hint or every `checkpoint_interval` applied operations, and
+one in any state when its store has no room for another entry. A capture
 that meets too few free resources is deferred until they return, and a failed
 capture is retried after `retry_ns`. Capture briefly fences application
 mutation; copying, transfer, and persistence proceed asynchronously afterwards.

@@ -49,6 +49,10 @@ int vsr_checkpoint_adopt(struct vsr *v, const struct vsr_checkpoint *checkpoint,
 void vsr_checkpoint_cancel_adoption(struct vsr *v);
 bool vsr_checkpoint_busy(const struct vsr *v);
 int vsr_checkpoint_adoption_status(const struct vsr *v);
+/* Whether the host has no room for another entry and this full replica has
+ * applied something that a checkpoint would let the log drop. A start or a
+ * transfer that would go on with a full log waits while it is so. */
+bool vsr_checkpoint_relief(const struct vsr *v);
 /* Immutable indexed offers must not observe a safe store revision before its
  * checkpoint/log-bound metadata has been reconciled by the checkpoint poll. */
 bool vsr_checkpoint_revision_ready(const struct vsr *v);

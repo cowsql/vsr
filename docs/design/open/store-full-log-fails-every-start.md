@@ -28,9 +28,12 @@ decisions/replay-keeps-stored-results): a durable start with nothing new stores
 no record, and a member whose donor refuses each of its fetches stores one
 RECOVERING record in all.
 
-No test of the suite fills a log between two checkpoints.
+No test of the suite fills the I/O layer's log between two checkpoints.
 
-To close it: keep room for what a start needs to reach a checkpoint, and take
-one when the log is short of slots. Other ways are to set a full log aside and
-recover from the group, as for damage, or to free the CLIENTS records that a
-later record of the same client supersedes.
+The core takes a checkpoint once its host reports that the log has room for no
+more entries, at a start or in a transfer too
+(decisions/full-log-takes-a-checkpoint), and takes none past that room
+(decisions/host-reports-room). This host reports no room.
+
+To close it: keep back what a checkpoint and a start store, and report the rest
+to the core as room.

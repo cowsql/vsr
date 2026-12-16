@@ -21,7 +21,8 @@ enum scenario_flags {
     SCENARIO_READS = 64,       /* Read barriers issued right before faults. */
     SCENARIO_LATE_VOTES = 128, /* Votes outlive a crash; lost disks. */
     SCENARIO_ROOM = 256,       /* Small ROOM and CLIENT_ROOM numbers. */
-    SCENARIO_PROFILE_MAX = 511
+    SCENARIO_SMALL_LOG = 512,  /* Logs that so many records fit in. */
+    SCENARIO_PROFILE_MAX = 1023
 };
 
 struct scenario_source {
