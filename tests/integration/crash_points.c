@@ -83,12 +83,12 @@ static uint32_t seen; /* Events of the run under way. */
 static const char *opcode_name(uint32_t opcode)
 {
     static const char *const names[] = {
-        "NOP",      "READ",        "WRITE",      "READV",   "WRITEV",
-        "FSYNC",    "FALLOCATE",   "OPENAT",     "CLOSE",   "RENAMEAT",
-        "UNLINKAT", "MKDIRAT",     "STATX",      "SOCKET",  "CONNECT",
-        "BIND",     "LISTEN",      "ACCEPT",     "RECV",    "SEND",
-        "SHUTDOWN", "SETSOCKOPT",  "GETSOCKOPT", "TIMEOUT", "TIMEOUT_UPDATE",
-        "CANCEL",   "FILES_UPDATE"};
+        "NOP",      "READ",         "WRITE",      "READV",   "WRITEV",
+        "FSYNC",    "FALLOCATE",    "OPENAT",     "CLOSE",   "RENAMEAT",
+        "UNLINKAT", "MKDIRAT",      "STATX",      "SOCKET",  "CONNECT",
+        "BIND",     "LISTEN",       "ACCEPT",     "RECV",    "SEND",
+        "SHUTDOWN", "SETSOCKOPT",   "GETSOCKOPT", "TIMEOUT", "TIMEOUT_UPDATE",
+        "CANCEL",   "FILES_UPDATE", "PROVIDE",    "GETDENTS"};
 
     return opcode < sizeof(names) / sizeof(names[0]) ? names[opcode] : "?";
 }

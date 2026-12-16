@@ -10,13 +10,12 @@ as `vsr.h` requires; an empty log is `NOT_FOUND`, so NEW or JOIN proceeds
 over it
 (decisions/recover-missing-log).
 
-Stray `clients-*` files are neither refused nor removed, because the
-executor has no directory listing. The rule they wait for: NEW and JOIN
-refuse a directory that holds any `clients-*` file, failing the attach the
-way RECOVER reports `NOT_FOUND`, and RECOVER unlinks
-every `clients-*` file the recovered log does not reference. That work
-belongs to the snapshot module, once a listing exists: a `getdents`
-opcode in the executor, or the module's own at attach.
+Stray `clients-*` files are neither refused nor removed yet: nothing lists
+the directory. The rule they wait for: NEW and JOIN refuse a directory that
+holds any `clients-*` file, failing the attach the way RECOVER reports
+`NOT_FOUND`, and RECOVER unlinks every `clients-*` file the recovered log
+does not reference. That work belongs to the snapshot module, through the
+executor's `GETDENTS` record (decisions/directory-listing).
 
 Why:
 
@@ -24,8 +23,8 @@ Why:
   refusing is the safe default.
 - A CAPTURE whose record never committed leaves a clients file behind, so
   recovery is where it should be removed.
-- No executor opcode lists a directory today, and a synchronous listing
-  in the store would bypass the simulation.
+- A synchronous listing in the store would bypass the simulation, so the
+  executor lists.
 
 Rejected:
 

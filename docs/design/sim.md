@@ -158,8 +158,9 @@ Otherwise it:
 1. applies the batch's `PROVIDE` records;
 2. allocates one operation for each other record, with the next world
    sequence, links each record that follows a `LINK` record to its
-   predecessor, emits a submit trace event and copies what the record
-   points at (a `LINK` on the batch's last record links nothing);
+   predecessor (never a `GETDENTS`, nor a record to one), emits a submit
+   trace event and copies what the record points at (a `LINK` on the
+   batch's last record links nothing);
 3. starts every record that is not waiting for a predecessor, in batch
    order;
 4. records `want`, `min_wait_ns`, `deadline_ns`, and the node clock as the

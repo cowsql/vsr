@@ -55,9 +55,9 @@ This document holds three things:
    kernel failure. It completes once, with `MORE` clear and no `NOTIF`
    (decisions/zero-copy-completion-count).
 6. **A chain never spans batches.** The last record of a batch is submitted
-   without `IOSQE_IO_LINK`. A chain is placed in the SQ whole, after a
-   flush if needed; a chain longer than the whole SQ fails, each record
-   alone with `-EINVAL`.
+   without `IOSQE_IO_LINK`, as is one before a `GETDENTS`. A chain is
+   placed in the SQ whole, after a flush if needed; a chain longer than the
+   whole SQ fails, each record alone with `-EINVAL`.
 7. **The contract's registration errors are the executor's own.** `-EBUSY`,
    `-EEXIST`, `-ENOENT` and the table-bounds `-EINVAL` are decided before
    any kernel call, so both executors give them alike.
@@ -233,8 +233,9 @@ do not give:
   sets `SOCK_CLOEXEC` (decisions/executor-review-rules).
 - **`PROVIDE`** never becomes an SQE: `submit_and_wait` runs it (see the
   contract). One that reaches translation, because it carries a flag or
-  follows a `LINK` record, is `-EINVAL`. `GETDENTS` likewise: the executor
-  makes its system calls and completes it through a NOP with the result.
+  follows a `LINK` record, is `-EINVAL`. Neither does `GETDENTS`: the
+  executor makes its system calls, or refuses it, and completes it through
+  a NOP with the result. It splits a chain: the records around it run.
 
 ### Submitting and waiting
 
@@ -245,9 +246,10 @@ with `-EINVAL` before writing anything. Then it:
 1. re-arms the wake poll if its multishot ended;
 2. runs every valid `PROVIDE` record of the batch, so a receive armed in
    the same batch takes the buffers; a failed one gets an injected NOP;
-3. writes the other records chain by chain (invariants 5 and 6). When the
-   SQ cannot take the next chain, it flushes with an enter; under `SQPOLL`
-   it waits for the SQ thread with `IORING_ENTER_SQ_WAIT`;
+3. writes the other records chain by chain (invariants 5 and 6), running
+   each `GETDENTS` as it comes to it. When the SQ cannot take the next
+   chain, it flushes with an enter; under `SQPOLL` it waits for the SQ
+   thread with `IORING_ENTER_SQ_WAIT`;
 4. publishes the tail and enters once with `GETEVENTS` and no minimum,
    so deferred task work runs and completions already due are posted.
    Under `SQPOLL` the SQ thread takes the SQEs; the enter wakes it only
@@ -408,10 +410,10 @@ every way a multishot record ends; incremental consumption with buffers
 smaller than a delivery; `-ENOBUFS` and re-arming; both zero-copy
 completions with and without `FIXED_BUFFER`; short sends into a full
 socket buffer; LINK success and failure; each kind of CANCEL; `DIRECT`
-allocation and exhaustion; `O_DIRECT` alignment; `FIXED_BUFFER`
-rejection; rename atomicity; timeouts, absolute and relative, updated and
-cancelled; and a wake, from another thread on the ring and from the same
-thread in the simulation.
+allocation and exhaustion; directory listings; `O_DIRECT` alignment;
+`FIXED_BUFFER` rejection; rename atomicity; timeouts, absolute and
+relative, updated and cancelled; and a wake, from another thread on the
+ring and from the same thread in the simulation.
 
 ## Edges
 
@@ -442,7 +444,8 @@ thread in the simulation.
   or the eventfd as it came.
 - **A record's failure** is its completion's result. A record the
   translation rejects completes through an injected NOP in its place
-  (invariant 5). `PROVIDE` failures complete the same way, unchained.
+  (invariant 5). `PROVIDE` failures and `GETDENTS` results complete the same
+  way, unchained.
 - **A ring failure** is fatal: in `submit_and_wait`, the batch's last
   enter or a wait that fails with anything but `-EINTR`, `-ETIME`,
   `-EAGAIN` or `-EBUSY`; a mid-batch flush that fails with any errno, or
