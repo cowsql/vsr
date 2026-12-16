@@ -127,6 +127,9 @@ struct vsr_protocol {
     uint64_t election_at;
     uint64_t retry_at;
     uint64_t append_at;
+    /* When the boundary waiting to be announced leaves out members whose SEND
+     * is still outstanding; VSR_NO_DEADLINE until it is found waiting. */
+    uint64_t boundary_at;
     uint64_t load_first;
     uint64_t load_end;
     uint64_t cache_stamp;
