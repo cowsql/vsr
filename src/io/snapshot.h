@@ -27,8 +27,9 @@
  *            the file is unlinked and the caller's status reported, else
  *            the library's (FAILED or CORRUPT).
  *   SYNC     fdatasync of clients-<id>, then an fsync of the directory
- *            (STEP_FSYNC_DIR); forwards; the core sees OK when both halves
- *            are durable.
+ *            through store.dir_slot, which the store opened before its log
+ *            (decisions/log-created-aside); forwards; the core sees OK when
+ *            both halves are durable.
  *   FETCH    Opens a library stream to task.peer's node for the file
  *            (vsr_io_wire_library_request CLIENTS), receives it into
  *            clients-<id>.tmp, verifies every record CRC, count and trailer
@@ -58,14 +59,14 @@
  * of an entry with no file on disk.
  *
  * File slots (vsr_io_limits.file_slots): per replica the module keeps open
- * the directory (fsync at SYNC), the current base file (store.base_slot,
- * which this module alone sets: cold CLIENT loads at or below the client
- * base and a capture's file-only records read it), the latest capture's
- * file (a PUBLISH of it makes it the base at once, with no open in
- * between) and a file loaded for a held RESTORE or PUBLISH until the
- * store packs it, plus transient files: a capture or fetch being written,
- * a base file being loaded, a file opened for its SYNC. A served stream
- * opens the file once more into the slot budgeted per stream.
+ * the current base file (store.base_slot, which this module alone sets:
+ * cold CLIENT loads at or below the client base and a capture's file-only
+ * records read it), the latest capture's file (a PUBLISH of it makes it the
+ * base at once, with no open in between) and a file loaded for a held
+ * RESTORE or PUBLISH until the store packs it, plus transient files: a
+ * capture or fetch being written, a base file being loaded, a file opened
+ * for its SYNC. A served stream opens the file once more into the slot
+ * budgeted per stream.
  *
  * Executor records: every record the module submits uses slot kind
  * VSR_IO_SLOT_CLIENTS with owner = replica index, so the engine routes
@@ -131,8 +132,6 @@ struct vsr_io_snapshot {
                                does; 0 once unlinked. */
     uint32_t sync_failed;   /* SYNC: the fdatasync failed; reported once
                                the transient slot is closed. */
-    uint32_t dir_retried;   /* SYNC: the directory's open was retried for
-                               it; a second failure fails the SYNC. */
     uint32_t job_next;      /* JOB_SYNC to start once the RELEASE whose
                                CLOSE is in flight completes, or NONE. */
     uint32_t lease;         /* CAPTURE, FETCH: the engine lease reserved
@@ -237,11 +236,8 @@ struct vsr_io_snapshots {
     uint32_t chunk_writing; /* 1 while the head chunk's write is out. */
     struct vsr_io_snapshot_serve *serves; /* [limits.streams] by stream */
     uint32_t serves_count;
-    uint32_t dir_state;  /* 0 closed, 1 opening, 2 open, 3 failed */
-    uint32_t dir_slot;   /* Engine file slot of the directory, or NONE. */
-    uint32_t dir_fileop; /* Its open in flight, or NONE. */
-    uint32_t retry;      /* 1 when a step waited for a resource since the
-                            last poll: the CAPTURE deadline is armed. */
+    uint32_t retry; /* 1 when a step waited for a resource since the last
+                       poll: the CAPTURE deadline is armed. */
     uint32_t closed;
     uint32_t max_clients;
     int32_t error;         /* Last errno of the module's I/O, or zero. */

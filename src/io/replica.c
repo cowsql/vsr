@@ -534,6 +534,7 @@ int vsr_io_detach(struct vsr_io_replica *replica)
 {
     struct vsr_io *io;
     uint32_t file_slot;
+    uint32_t dir_slot;
     int rc;
 
     if (!replica_valid(replica) || replica->state == VSR_IO_REPLICA_FREE) {
@@ -559,15 +560,19 @@ int vsr_io_detach(struct vsr_io_replica *replica)
         return rc;
     }
     file_slot = replica->store.file_slot;
+    dir_slot = replica->store.dir_slot;
     rc = vsr_io_store_close(&replica->store);
     if (rc != VSR_OK) {
         return rc;
     }
+    /* The log's slot and the directory's (read before the close resets
+     * them), emptied by the engine's next prepare
+     * (decisions/link-descriptor-takeover). */
     if (file_slot != NONE) {
-        /* The log's slot (read before the close resets it), emptied by
-         * the engine's next prepare
-         * (decisions/link-descriptor-takeover). */
         vsr_io_engine_slot_clear(io, file_slot);
+    }
+    if (dir_slot != NONE) {
+        vsr_io_engine_slot_clear(io, dir_slot);
     }
     release_queued(replica, replica->messages, &replica->messages_head,
                    &replica->messages_count, replica->regions_count);

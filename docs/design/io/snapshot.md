@@ -643,7 +643,8 @@ status is decided as follows.
   routing. It covers:
   - capture from the ring, from cold log reads and from the base file;
   - every failure of each half of a capture;
-  - SYNC with and without a kept slot, and racing a RELEASE;
+  - SYNC with and without a kept slot, with no file slot free, and racing a
+    RELEASE;
   - DROP of unknown ids, under a reader, and of the base;
   - multi-chunk fetches, and every failure status on both sides of a
     library stream;
@@ -662,8 +663,8 @@ status is decided as follows.
     dropped;
   - `test_corrupt_source`: damaged sources fail the FETCH `FAILED` and
     never fence the learner;
-  - `test_prepare_wake`: a SYNC failed in prepare reaches the core at
-    once.
+  - `test_prepare_wake`: a base load failed in prepare, for a name that
+    does not fit, reaches the core at once.
 
 ## Known limits
 
@@ -693,5 +694,4 @@ status is decided as follows.
 - A foreign base may lack a record freed under the previous base
   (open/store-foreign-base-uncovered-record).
 - The store runs on files only, not block devices
-  (open/store-block-devices). A crash while the log is created leaves a log
-  that recovery calls `CORRUPT` (open/store-creation-not-crash-safe).
+  (open/store-block-devices).
