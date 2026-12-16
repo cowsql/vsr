@@ -65,6 +65,11 @@ same weakness. This goal doesn't fix it.
 `VSR_OP_SNAPSHOT_SYNC` may complete `VSR_IO_RETRY`: not on media, and it will not
 be; the core takes the snapshot again.
 
+The DROP of such an image names the safe store revision in `task.sequence`, as
+every DROP does, and the core's contract with a host doesn't change. The
+library alone knows that no revision needed it, and doesn't wait for the media
+(`store-retry.md` section 8).
+
 ## Store status (`include/vsr-io.h`)
 
 `struct vsr_io_store_status` gains `uint64_t room`: the entries last reported to

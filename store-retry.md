@@ -306,6 +306,17 @@ clients that never come back. The core's count needs none.
   for good, so syncing once more proves nothing. The core drops the image. A
   capture is made again after `retry_ns`; an adoption ends as one whose FETCH
   failed. Every other failure of it still fences.
+- **The DROP of a lost image goes out at once**, before the delay of the next
+  capture, since a full disk may have no room for two images. The epoch guard
+  doesn't hold it, as it holds the DROP of every other image: the handoff that
+  lifts the guard may be waiting for a new fetch of that very snapshot.
+- **The library carries that DROP out at once too**, in both modes. The DROP
+  names the safe store revision, and in replicated mode the library holds a
+  DROP until that revision is on media, because a crash could bring back an
+  older one that names the snapshot. No revision ever needed a lost image that
+  this run captured or transferred, so nothing is waited for: otherwise the
+  image keeps its space for as long as the store's own writes fail, perhaps for
+  want of that space. A file that a FETCH found already here keeps the wait.
 - The library's half of a SNAPSHOT_SYNC reports RETRY for a passing reason, for
   the clients file, its rename and the directory. The application may report it
   for its own half.
