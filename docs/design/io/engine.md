@@ -30,10 +30,11 @@ drives only the link and stream modules, with doubles for the snapshot
 hooks the stream module calls (`tests/unit/stream.c`), links without
 `snapshot.o`.
 
-The architecture, the executor seam in outline, and the ownership and
-memory models are in [io/overview.md](overview.md). The executor and its
-contract are in [io/uring.md](uring.md). The modules the engine drives
-have their own docs: [io/link.md](link.md), [io/stream.md](stream.md),
+The architecture and the executor seam in outline are in
+[io/overview.md](overview.md), and the ownership and memory models in
+[io/data-path.md](data-path.md). The executor and its contract are in
+[io/uring.md](uring.md). The modules the engine drives have their own
+docs: [io/link.md](link.md), [io/stream.md](stream.md),
 [io/store.md](store.md) and [io/snapshot.md](snapshot.md).
 
 ## Invariants
