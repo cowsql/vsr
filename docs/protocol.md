@@ -128,11 +128,21 @@ instance with `VSR_FAILURE_IDENTITY`; recovered state that is well-formed but
 inconsistent (bounds, a NORMAL record whose last normal view differs from its
 view, a boundary beyond commitment outside a transferring record) fences it
 with `VSR_FAILURE_STORAGE`. Rolling a store back behind acknowledged durability
-is outside the storage contract. Quorum recovery is for members. A replica in
-neither group of its configuration is a learner: with a store it resumes
-nonvoting warm-up in the persisted warming role, and without one it warms up
-from its seed again in the role its start names. It never recovers from a group
-it does not belong to and never persists a role its own validation rejects.
+is outside the storage contract. A replica in neither group of its
+configuration is a learner: with a store it resumes nonvoting warm-up in the
+persisted warming role, and without one it warms up from its seed again in the
+role its start names. It never recovers from a group it does not belong to and
+never persists a role its own validation rejects.
+
+A replica that lost its state may have voted in a later group than the one it
+restarts with, and can't know it. So a replica that starts with RECOVER and has
+no store, or only one kept in replicated mode, owes a quorum recovery, also when
+neither its seed nor its stored group names it. Outside every group it knows it
+warms up as any learner does, and pays in the first learned epoch that names it.
+Only a completed quorum recovery pays. The hard state records the debt, so that
+a durable store written since doesn't hide it at the next restart. A learner
+owes nothing in two cases: its durable store survived and records no debt, or
+it started with JOIN, which states that it never voted.
 
 Replicated-mode restarts that can participate enter RECOVERING, even when a
 plausible local checkpoint exists; a retained removal tombstone remains RETIRED.
@@ -263,21 +273,25 @@ acknowledgment carries over. A replica that already holds the complete history
 through the boundary installs directly, exactly as it would from NORMAL, with
 no transfer: its phase stays TRANSFERRING only until it persists INSTALLED.
 
-Learning a later epoch never substitutes for quorum recovery. A replica whose
-local state does not qualify it to vote, because it is recovering from missing
-or replicated-mode state or restarted from a RECOVERING record, restarts
-quorum recovery in the learned epoch, against that epoch's membership and
-quorum, instead of installing one donor's history; each further epoch learned
-meanwhile restarts it again. The single-donor transfer is reserved for a
-replica whose own state is authoritative through its committed prefix and
-that cast no vote in the learned epoch: a member of the old epoch learning the
-boundary, a durable restart of an unfinished installation, or a learner, which
-never votes. A removed member that lost its state needs only the history
-through the boundary in order to retire. In a learned epoch with `f = 0` the
-recovery quorum of `n` responses from `n - 1` peers can never form, and every
-quorum of that epoch is its whole membership: any NORMAL member took part in
-every decision the recovering replica could have voted in, so one such
-member's history is authoritative and the single-donor transfer applies.
+Learning a later epoch never substitutes for quorum recovery. A replica that
+owes one, because it restarted without its state, in replicated mode or from a
+member's RECOVERING record ("Restart and persistence"), restarts it in the
+learned epoch, against that epoch's membership and quorum, instead of
+installing one donor's history; each further epoch learned meanwhile restarts
+it again. The single-donor transfer is reserved for a replica that can't have
+voted in the learned epoch: a member of the old epoch learning the boundary, a
+durable restart of an unfinished installation, or a learner that owes no
+recovery.
+
+Two more use that transfer without paying what they owe. A replica that the
+learned epoch doesn't name casts no vote there: a removed member needs only the
+history through the boundary in order to retire, and a learner only follows the
+group. In a learned epoch with `f = 0` the recovery quorum of `n` responses from
+`n - 1` peers can never form, and every quorum of that epoch is its whole
+membership: any NORMAL member took part in every decision of that epoch in which
+the replica could have voted, so one such member's history is authoritative.
+Either still owes the recovery in the next epoch that names it and tolerates a
+fault.
 
 A quorum recovery doesn't complete in an epoch while the recovered history ends
 in an uncommitted RECONFIGURE. That boundary may have been committed before the
@@ -303,12 +317,14 @@ and a crashed one may never return. A recovery keeps its highest-view primary
 as the sole authoritative source.
 
 These quorums bound what a reconfiguration may propose. A member of the new
-group without recoverable state when the boundary commits, because it crashed
-or restarted under replicated durability, rejoins only through quorum recovery
+group without recoverable state when the boundary commits, because it crashed,
+restarted under replicated durability, or is a learner that owes a quorum
+recovery, rejoins only through quorum recovery
 in the new epoch, which needs `q` responses from that epoch's other members,
 and handoff readiness needs `q` promises. A new membership that tolerates
 fewer failures than the number of such members it names can therefore never
-recover them or reach STEADY. The adapter that authorizes RECONFIGURE must not
+recover them or reach STEADY, and by then the old group takes no more writes.
+The adapter that authorizes RECONFIGURE must not
 propose a membership while more of its members than its `f` are unavailable;
 the core cannot tell a slow member from one that lost its state and does not
 reject such a proposal. A member without state whose group tolerates it, even

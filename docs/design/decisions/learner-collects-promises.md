@@ -10,7 +10,8 @@ it with a unicast EPOCH_STARTED. The member keeps one learner reply slot
 (`learner` in `struct vsr_epochs`), and the learner retransmits START_EPOCH
 until it is `STEADY`. At `STEADY` the learner persists
 `VSR_HARD_RECOVERING` and returns to `WARMING`, never `RETIRED`. A later
-RECONFIGURE admits it like a learner that joined at epoch 0.
+RECONFIGURE admits it like a learner that joined at epoch 0. If it owed a
+quorum recovery, it still does (decisions/lost-learner-recovers-by-quorum).
 
 Why:
 

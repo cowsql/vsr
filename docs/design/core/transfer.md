@@ -69,7 +69,8 @@ epoch (`ROUND_EPOCH`).
   the offered epoch as TRANSFERRING and the offered view, with last normal
   view zero, and only then marks its identity and hard state for writing.
   A replica started with RECOVER that is a member of that epoch then
-  begins a quorum recovery there instead of transferring.
+  begins a quorum recovery there instead of transferring. One that isn't
+  goes on warming up, still owing the recovery.
 
 ### State transfer
 
