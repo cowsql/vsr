@@ -497,15 +497,30 @@ static void test_view_change_forms(void)
     CHECK(message_result(&f, &message) == VSR_EINVAL);
     message.number = 0;
     CHECK(message_result(&f, &message) == VSR_EINVAL);
-    /* Without a state, not even in the form a RECOVERY_RESPONSE may have. */
+    /* Without a state, not even in the forms a RECOVERY_RESPONSE may have: its
+     * number is then the last op the sender has stored, zero or not. */
     vote.state = NULL;
+    for (uint64_t number = 0; number <= 2; number += 2) {
+        message.number = number;
+        message.type = VSR_MSG_DO_VIEW_CHANGE;
+        CHECK(message_result(&f, &message) == VSR_EINVAL);
+        message.type = VSR_MSG_RECOVERY_RESPONSE;
+        CHECK(message_result(&f, &message) == VSR_OK);
+    }
+    message.number = UINT64_MAX;
     CHECK(message_result(&f, &message) == VSR_EINVAL);
+    message.number = 2;
+    /* A RECOVERY tells nothing yet. */
+    message.type = VSR_MSG_RECOVERY;
+    CHECK(message_result(&f, &message) == VSR_EINVAL);
+    /* With a state, the number is the last op of the log it offers. */
+    vote.state = &f.state;
     message.type = VSR_MSG_RECOVERY_RESPONSE;
     CHECK(message_result(&f, &message) == VSR_OK);
+    message.number = 1;
+    CHECK(message_result(&f, &message) == VSR_EINVAL);
     message.type = VSR_MSG_DO_VIEW_CHANGE;
     message.number = 2;
-    CHECK(message_result(&f, &message) == VSR_EINVAL);
-    vote.state = &f.state;
     vote.nonce.counter = 0;
     CHECK(message_result(&f, &message) == VSR_EINVAL);
     message.body = NULL;

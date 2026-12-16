@@ -152,9 +152,9 @@ are unvalidated pre-crash metadata, and a discovery offer would let a peer
 install them as a NORMAL history. It still serves range fetches of a revision
 it published before recovering, whose metadata and contents are fixed.
 Recovery responses come only from NORMAL current members and echo a fresh
-nonce. Non-primary responses have `state=NULL` and
-`number=0`; the highest-view primary supplies the authoritative complete log
-offer. Responses from different epochs are never combined. A newly learned
+nonce. Non-primary responses have `state=NULL`, and their `number` is the last
+op the sender has stored; the highest-view primary supplies the authoritative
+complete log offer. Responses from different epochs are never combined. A newly learned
 view or epoch invalidates incompatible responses and restarts validation.
 
 The recovering member installs the selected checkpoint/log and restores client
@@ -227,7 +227,9 @@ best offer, whose last normal view is `w` or between `w` and `v`.
 
 **PREPARE_OK** therefore counts whenever it arrives in its view. Its sender may
 have lost the entry since, but it recovers it, or a later view that holds it,
-before it votes again.
+before it votes again. A witness may recover it only as part of a checkpoint that
+it names and doesn't hold, and then `f + 1` full members hold the entry before
+the witness votes again ("Epoch handoff and witnesses").
 
 **START_VIEW_CHANGE** of an earlier run can move members to a higher view, which is
 always safe, and can start a round, which the vote of the later run then fails to
@@ -403,12 +405,26 @@ the sender's own retained image; forwarding a remote anchor is not an ownership
 advertisement. Coverage promises are monotonic: replacing an image must preserve
 at least its recoverable prefix. Recovered witnesses reacquire advertisements
 before extending trim coverage; they cannot treat their remote anchor as a set
-of fresh promises. Installing a remote anchor during recovery or state transfer
-needs no promises: a witness holding the anchor's own boundary entry (same
-epoch, view, and op) keeps its retained prefix instead, and otherwise it
-replaces only a prefix it never prepared, which the quorums that committed it
-retain or cover independently. A witness in a transfer defers adopting an
-advertised anchor until that transfer completes.
+of fresh promises.
+
+A witness that installs a remote anchor in a state transfer needs no promises. If
+it holds the entry the anchor closes with (same epoch, view, and op), it keeps
+its retained prefix instead. Otherwise it never prepared that entry, and the
+quorum that committed it holds the prefix without this witness. A witness in a
+transfer defers adopting an advertised anchor until that transfer completes.
+
+A witness that lost its state can't know what it prepared: it may have been in
+every quorum that committed the prefix. So its recovery installs a remote anchor
+only once `f + 1` full members, the primary among them, have answered in the
+recovered view that they hold the history through the anchor. Until then it stays
+RECOVERING, one of the `f` members the group can do without, and asks again. The
+wait ends once enough full members are back and have caught up, which they do
+without this witness. If a full member that the count needs never returns, the
+witness waits until a RECONFIGURE replaces that member.
+
+A full member that keeps its state and holds the entry a selected checkpoint
+closes with keeps its own prefix too, and doesn't fetch the image. The prefixes
+are the same, and the only copy of that image may be gone with its owner.
 
 During handoff, old promises remain binding until new coverage is established.
 This rule permits a quorum containing mostly witnesses without losing the

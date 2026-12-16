@@ -396,7 +396,7 @@ static int recovery_message(struct vsr_validation *v,
             return VSR_EINVAL;
         }
     } else if (recovery->state == NULL) {
-        if (message->type == VSR_MSG_DO_VIEW_CHANGE || message->number != 0) {
+        if (message->type == VSR_MSG_DO_VIEW_CHANGE) {
             return VSR_EINVAL;
         }
     } else {

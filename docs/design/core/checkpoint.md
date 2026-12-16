@@ -70,7 +70,9 @@ module carries it out.
    full member's donor image) is dropped once `f + 1` full members cover its op
    and the guard is clear; the slot stays published as a remote anchor.
 10. **A witness RESTORE waits for no promises**
-    (decisions/witness-restore-without-promises).
+    (decisions/witness-restore-without-promises). In a recovery the
+    transition module has already waited for the full members that hold the
+    prefix (decisions/witness-recovers-after-full-members).
 11. **The module releases only the fence it took.** It sets
     `application_busy` with `fence_owned` and clears it only through
     `fence_owned`. An adoption holds the fence from `vsr_checkpoint_adopt`

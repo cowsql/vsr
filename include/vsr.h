@@ -297,7 +297,7 @@ enum vsr_message_type {
     VSR_MSG_DO_VIEW_CHANGE,    /* number: last op; body: vsr_recovery */
     VSR_MSG_START_VIEW,        /* number: last op; body: vsr_log_state */
     VSR_MSG_RECOVERY,          /* number: 0; body: vsr_recovery */
-    VSR_MSG_RECOVERY_RESPONSE, /* number: last op or 0; body: vsr_recovery */
+    VSR_MSG_RECOVERY_RESPONSE, /* number: last op stored; body: vsr_recovery */
     VSR_MSG_GET_STATE, /* number: 0; body: vsr_fetch (discovery/range) */
     VSR_MSG_NEW_STATE, /* number: last op; body: vsr_state_chunk */
     VSR_MSG_GET_LOG,   /* number: 0; body: vsr_fetch (chosen log) */

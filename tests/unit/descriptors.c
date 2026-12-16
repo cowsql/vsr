@@ -587,6 +587,7 @@ static void send_messages(void)
         {VSR_MSG_START_VIEW, &state},
         {VSR_MSG_RECOVERY, &request},
         {VSR_MSG_RECOVERY_RESPONSE, &response},
+        {VSR_MSG_RECOVERY_RESPONSE, &request},
         {VSR_MSG_GET_STATE, &fetch},
         {VSR_MSG_NEW_STATE, &chunk},
         {VSR_MSG_GET_LOG, &fetch},
@@ -628,6 +629,11 @@ static void send_messages(void)
         case VSR_MSG_DO_VIEW_CHANGE:
         case VSR_MSG_RECOVERY_RESPONSE: {
             const struct vsr_recovery *r = m->body;
+            if (cases[i].body == &request) {
+                CHECK(vsr_nonce_equal(r->nonce, request.nonce));
+                CHECK(r->state == NULL);
+                break;
+            }
             CHECK(vsr_nonce_equal(r->nonce, response.nonce));
             CHECK(r->state != &state && owned(op, r->state));
             check_log_state(op, r->state, &state);
