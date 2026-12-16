@@ -60,6 +60,10 @@ void mem_node_output_capacity(struct mem_node *node, uint32_t capacity);
 struct mem_step mem_node_event(struct mem_node *node,
                                const struct vsr_event *event);
 struct mem_step mem_node_time(struct mem_node *node, uint64_t now);
+/* Reports room to one replica's core, entries or new clients beyond the STOREs
+ * it has emitted. A restarted node has no limit until it is told again. */
+struct mem_step mem_node_room(struct mem_node *node, uint64_t entries);
+struct mem_step mem_node_client_room(struct mem_node *node, uint64_t clients);
 size_t mem_node_leases(const struct mem_node *node);
 size_t mem_node_effects(const struct mem_node *node);
 const struct vsr_op *mem_node_effect(const struct mem_node *node, size_t index);

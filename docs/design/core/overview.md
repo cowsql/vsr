@@ -240,8 +240,8 @@ input, finds nothing to do.
    For a completion it also compares the result with the issued operation.
    A result that is well formed but contradicts the operation sets a
    failure code instead of an error.
-3. TIME may not go backwards. After STOP, only TIME, COMPLETE and STOP are
-   accepted. A lease ID already live, even one queued for release, is
+3. TIME may not go backwards. After STOP, only TIME, COMPLETE, STOP, ROOM and
+   CLIENT_ROOM are accepted. A lease ID already live, even one queued for release, is
    `VSR_EINVAL`.
 4. An event with data takes a lease slot. A completion uses the slot its
    operation reserved; if it carries more bytes than reserved, the result
@@ -408,7 +408,7 @@ calls the `vsr_extension_*` hooks, and each hook fans out in a fixed order:
 
 | Hook | What it does |
 | --- | --- |
-| event | A MESSAGE in STARTING is consumed and ignored. Otherwise epochs, then transition, then checkpoint, then reads may claim the event; checkpoint claims the CHECKPOINT event and the CHECKPOINT message. An unclaimed event goes on to the protocol's normal path. |
+| event | A MESSAGE in STARTING is consumed and ignored. Otherwise epochs, then transition, then checkpoint, then reads may claim the event; checkpoint claims the CHECKPOINT event and the CHECKPOINT message. An unclaimed event, ROOM and CLIENT_ROOM among them, goes on to the protocol's normal path. |
 | poll | epochs, transition, checkpoint, reads; the first that makes a transition ends the poll |
 | complete | by tag: below 512 transition, below 768 checkpoint, below 1024 epochs, otherwise reads |
 | deadline | the earliest of the four modules' deadlines |
@@ -445,7 +445,7 @@ through `extension.c`. Epoch announcements go to `epochs.c`. View change,
 recovery and transfer messages go to `transition.c`, which also drops
 messages that fail its cluster, epoch, sender and view screens. Checkpoint
 hints and messages go to `checkpoint.c`, and read barriers and read probes
-to `reads.c`. What is left (TIME, client requests, and the PREPARE,
+to `reads.c`. What is left (TIME, room, client requests, and the PREPARE,
 PREPARE_OK and COMMIT messages that pass those screens) is the normal path
 in `protocol.c`. Each poll then lets one owner make one transition, and
 each transition emits operations through the runtime. Each completion

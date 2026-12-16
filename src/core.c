@@ -680,6 +680,14 @@ static bool terminal(const struct vsr *v)
            v->status.state == VSR_STATE_STOPPED;
 }
 
+/* What an instance still takes after STOP. */
+static bool accepted_stopping(uint32_t type)
+{
+    return type == VSR_EVENT_TIME || type == VSR_EVENT_COMPLETE ||
+           type == VSR_EVENT_STOP || type == VSR_EVENT_ROOM ||
+           type == VSR_EVENT_CLIENT_ROOM;
+}
+
 static int admit_event(struct vsr *v, const struct vsr_event *event,
                        bool *blocked)
 {
@@ -711,8 +719,7 @@ static int admit_event(struct vsr *v, const struct vsr_event *event,
     if (event->type == VSR_EVENT_TIME && v->time_set && event->id < v->now) {
         return VSR_EINVAL;
     }
-    if (v->stopping && event->type != VSR_EVENT_TIME &&
-        event->type != VSR_EVENT_COMPLETE && event->type != VSR_EVENT_STOP) {
+    if (v->stopping && !accepted_stopping(event->type)) {
         return VSR_EINVAL;
     }
     if (event->lease != 0 && lease_exists(v, event->lease)) {

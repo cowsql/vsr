@@ -187,7 +187,7 @@ other events carry the IDs and data their type comments in
 MESSAGE ID zero; REQUEST, CLIENT_QUERY and READ a nonzero ID, with a
 present client ID for CLIENT_QUERY, and a `min_op` below `UINT64_MAX`, a
 known consistency and zero `reserved` for READ; CHECKPOINT and STOP ID
-zero and no data. A READ's `deadline_ns` takes any value. An unknown event
+zero and no data; ROOM and CLIENT_ROOM any ID and no data. A READ's `deadline_ns` takes any value. An unknown event
 type is `VSR_EINVAL`.
 
 ### Request bodies and logged entries

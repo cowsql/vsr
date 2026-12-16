@@ -9,8 +9,8 @@ Every other CORE event queues in the `events` ring.
 `vsr_io_submit` refuses in this order:
 
 1. `EINVAL` for a replica not attached or STOPPED, an engine lease id,
-   data without a lease or a lease without data, TIME and MESSAGE, a
-   REQUEST without data or with a zero client id, and after a STOP every
+   data without a lease or a lease without data, TIME, MESSAGE, ROOM and
+   CLIENT_ROOM, a REQUEST without data or with a zero client id, and after a STOP every
    REQUEST, CLIENT_QUERY, READ and CHECKPOINT.
 2. `AGAIN` for a full ring, checked before a REQUEST's admission, so a
    refused REQUEST never takes a client-table place.

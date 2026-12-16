@@ -631,10 +631,10 @@ int vsr_io_poll(struct vsr_io *io, uint64_t now_ns, struct vsr_io_op *ops,
  * know, while its client table (counting incarnations in flight) is full, is
  * left unconsumed with ELIMIT, and the caller answers LIMIT itself. With the
  * same max_clients on every replica, backups therefore never exceed theirs.
- * A full queue is AGAIN (checked before that admission). EINVAL: TIME and
- * MESSAGE events, a replica not attached or STOPPED, a lease with
- * VSR_IO_LEASE_ENGINE set, data without a lease or a lease without data,
- * and after a STOP every REQUEST, CLIENT_QUERY, READ and CHECKPOINT for
+ * A full queue is AGAIN (checked before that admission). EINVAL: TIME,
+ * MESSAGE, ROOM and CLIENT_ROOM events, a replica not attached or STOPPED, a
+ * lease with VSR_IO_LEASE_ENGINE set, data without a lease or a lease without
+ * data, and after a STOP every REQUEST, CLIENT_QUERY, READ and CHECKPOINT for
  * that replica. */
 int vsr_io_submit(struct vsr_io *io, const struct vsr_io_event *events,
                   uint32_t count, uint32_t *consumed);
@@ -862,7 +862,7 @@ struct vsr_io_stream_written {
 enum vsr_io_event_kind {
     VSR_IO_EVENT_CORE,         /* event: vsr_event verbatim; replica set.
                                   Accepted types: REQUEST, CLIENT_QUERY, READ,
-                                  CHECKPOINT, COMPLETE, STOP. TIME and MESSAGE
+                                  CHECKPOINT, COMPLETE, STOP. The other types
                                   are the engine's and return EINVAL. */
     VSR_IO_EVENT_COMPLETE,     /* Completion of a HANDSHAKE, STREAM_SERVE or
                                   STREAM_DATA op: event.id = op id and

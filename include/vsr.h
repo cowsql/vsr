@@ -237,9 +237,10 @@ enum vsr_reply_status {
     VSR_REPLY_NEW_EPOCH,
     VSR_REPLY_BUSY,
     VSR_REPLY_INVALID,
-    VSR_REPLY_LIMIT, /* Never emitted by the core, which leaves an oversized
-                        request unconsumed with VSR_ELIMIT; final in
-                        vsr-client.h. */
+    VSR_REPLY_LIMIT, /* The store takes no more new clients, and this one is
+                        new (VSR_EVENT_CLIENT_ROOM); final in vsr-client.h.
+                        An oversized request gets no reply: it is left
+                        unconsumed with VSR_ELIMIT. */
     VSR_REPLY_STALE_REQUEST,
     VSR_REPLY_CLIENT_UNKNOWN,
     VSR_REPLY_CLIENT_STATE,
@@ -540,8 +541,32 @@ enum vsr_event_type {
     VSR_EVENT_READ,         /* data: vsr_read_barrier; id: local cookie. */
     VSR_EVENT_CHECKPOINT,   /* Coalescible local hint; id: 0, data: NULL. */
     VSR_EVENT_COMPLETE,     /* id: operation ID; status: vsr_io_status. */
-    VSR_EVENT_STOP          /* Stop protocol work and drain; id=0, data=NULL. */
+    VSR_EVENT_STOP,         /* Stop protocol work and drain; id=0, data=NULL. */
+    VSR_EVENT_ROOM,         /* id: entries the store still takes; see below. */
+    VSR_EVENT_CLIENT_ROOM   /* id: new clients the store still takes. */
 };
+
+/*
+ * ROOM and CLIENT_ROOM tell the core what its store has place for; data is
+ * NULL. Each number counts beyond every STORE the core emitted before the
+ * event, completed or not, and replaces the one before it. The core subtracts
+ * the entries and clients it has accepted and not yet emitted, and each one it
+ * emits afterwards. It never adds to a number, not for a TRUNCATE either: only
+ * the next event raises it. Any id is valid: 0 takes nothing more, and
+ * UINT64_MAX is no limit, as before the first event. The numbers are the
+ * instance's, so a restart begins without a limit. Give the events before the
+ * other ones of a step, and whenever a number may have changed. A backup's
+ * APPEND may bring clients new to the store, which only the store can tell, so
+ * CLIENT_ROOM follows those only with the next event.
+ *
+ * Without room for an entry a primary proposes nothing, no-ops included, and
+ * its requests wait without a reply; a backup takes the part of a PREPARE that
+ * fits. Entries accepted before a smaller number are still stored, and a state
+ * transfer does not ask for room. Without room for a client the primary answers
+ * LIMIT to one with no completed record and no retained request; a log always
+ * brings its clients. Both events are accepted in every state, also while
+ * stopping, where they do nothing.
+ */
 
 /*
  * 32-byte input descriptor on common 64-bit ABIs. status is zero except for
