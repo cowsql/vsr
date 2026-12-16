@@ -39,9 +39,6 @@
 #define NONE VSR_IO_INDEX_NONE
 #define SNAPSHOT_FILE_MODE 0644u
 #define SNAPSHOT_RETRY_NS UINT64_C(1000000)
-/* Reads of a range of a recovery's file before it is damage
- * (decisions/an-open-waits-for-resources). */
-#define SNAPSHOT_RANGE_READS 4u
 #define SNAPSHOT_TMP_SUFFIX ".tmp"
 #define SNAPSHOT_HEADER_BYTES 64u
 #define SNAPSHOT_TRAILER_BYTES 16u
@@ -1235,7 +1232,7 @@ static void load_unreadable(struct vsr_io_snapshots *s,
 
     s->error = error;
     r->range_reads++;
-    if (r->range_reads < SNAPSHOT_RANGE_READS) {
+    if (r->range_reads < VSR_IO_STORE_RANGE_READS) {
         vsr_io_store_wait(store, error);
     } else {
         reader_fail(r, VSR_IO_CORRUPT);
@@ -1786,8 +1783,10 @@ int vsr_io_snapshots_serve(struct vsr_io *io, uint32_t stream,
     entry = entry_find(s, id);
     /* A file is served once complete: not while its CAPTURE is outstanding
      * (a failed caller half discards it). A fetched file is served once
-     * renamed, before its FETCH's caller half completes. */
-    if (s->closed || entry == NULL ||
+     * renamed, before its FETCH's caller half completes. Nothing is served
+     * before the store is READY: until then it may set the file aside
+     * (store-open.md). */
+    if (s->closed || rep->store.state != VSR_IO_STORE_READY || entry == NULL ||
         (entry->state != VSR_IO_SNAPSHOT_WRITTEN &&
          entry->state != VSR_IO_SNAPSHOT_SYNCING &&
          entry->state != VSR_IO_SNAPSHOT_DURABLE) ||
