@@ -75,7 +75,8 @@ transfer and the fetch server are in [transfer.md](transfer.md).
    have answered in one view, the primary of that view among them, and the
    best offer is that primary's. The replica stays owed a quorum recovery
    (`quorum_recovery`) until such a recovery completes. None completes in an
-   epoch whose recovered log ends in an uncommitted RECONFIGURE.
+   epoch whose recovered log ends in a RECONFIGURE of that epoch, committed
+   or not.
 10. A replica becomes NORMAL after a transfer only once the selected log is
     stable to its end, the committed floor is stable, a full member has
     applied and stored client results through `applied_needed`, and a
@@ -291,6 +292,13 @@ round when the retry timer next expires, whether or not it is a member of the
 next group. It leaves either through the epoch module, once it learns that the
 boundary committed, or by completing a round whose history no longer holds the
 entry.
+
+If the recovered history shows that boundary committed, the replay phase waits
+without starting another round: it stores no NORMAL record and keeps
+`quorum_recovery`. Commit notification reaches the entry, the epoch module enters
+the next epoch, and the recovery starts again there. A full member can't get past
+the phase anyway, because it must apply the entry first. A witness applies nothing,
+so the rule is what holds it.
 
 ### Boot restore
 

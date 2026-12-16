@@ -287,9 +287,11 @@ history through the boundary would forget what the member acknowledged there. So
 it stays RECOVERING and asks again. The `q` members that answered it can settle
 the boundary without its vote. If they commit it, the member learns the next
 epoch and recovers there; if log selection discards it, the next answers no
-longer hold it and the recovery completes. A recovered history without a
-RECONFIGURE proves that the member never left the epoch, because a boundary
-committed before the crash is in every history recovered after it.
+longer hold it and the recovery completes. Nor does it complete when the
+recovered history already shows that the boundary committed: the member enters
+the next epoch, still owing a quorum recovery, and recovers there. A recovered
+history without a RECONFIGURE proves that the member never left the epoch, because
+a boundary committed before the crash is in every history recovered after it.
 
 An epoch installation may fetch from any full member of either group that
 offers the history through the boundary, a removed donor still TRANSITIONING
