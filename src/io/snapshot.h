@@ -29,7 +29,9 @@
  *   SYNC     fdatasync of clients-<id>, then an fsync of the directory
  *            through store.dir_slot, which the store opened before its log
  *            (decisions/log-created-aside); forwards; the core sees OK when
- *            both halves are durable.
+ *            both halves are durable. RETRY when either half failed for a
+ *            passing reason and neither for good: the core drops the image
+ *            and takes another (decisions/snapshot-sync-and-drop).
  *   FETCH    Opens a library stream to task.peer's node for the file
  *            (vsr_io_wire_library_request CLIENTS), receives it into
  *            clients-<id>.tmp, verifies every record CRC, count and trailer
@@ -42,6 +44,7 @@
  *            forwarded at once.
  *   DROP     Holds the op until the store revision the task names is on
  *            media (vsr_io_store_media; decisions/checkpoint-media-order),
+ *            or not at all for an image no revision names (`unrecorded`),
  *            then forwards; on the caller's completion unlinks clients-<id>
  *            (not while a served stream still reads it, nor, when its
  *            slot is kept open, under a cold read of the store's) and
@@ -139,15 +142,20 @@ struct vsr_io_snapshot {
     uint32_t keep_file;     /* DROP given up: the store stopped writing
                                before its revision was on media. Its job
                                closes the kept slot and unlinks nothing. */
-    uint32_t unrecorded;    /* CAPTURE, or FETCH that transfers, taken once
-                               the store wrote no more: nothing on media
-                               names the snapshot, so its DROP never
-                               waits. */
+    uint32_t unnamed;       /* CAPTURE, or FETCH that transferred the file:
+                               no SYNC ended OK since, and no FETCH found it
+                               here, so no store revision names the
+                               snapshot. */
+    uint32_t unrecorded;    /* Nothing on media names the snapshot and nothing
+                               will, so its DROP never waits: its SYNC ended
+                               RETRY while `unnamed`, or the CAPTURE or
+                               transferring FETCH was taken once the store
+                               wrote no more. */
     uint32_t on_disk;       /* clients-<id> exists (created, renamed or
                                found by a load), or while FETCHING its .tmp
                                does; 0 once unlinked. */
-    uint32_t sync_failed;   /* SYNC: the fdatasync failed; reported once
-                               the transient slot is closed. */
+    int32_t sync_error;     /* SYNC: the fdatasync's negative errno, reported
+                               once the transient slot is closed, or 0. */
     uint32_t job_next;      /* JOB_SYNC to start once the RELEASE whose
                                CLOSE is in flight completes, or NONE. */
     uint32_t lease;         /* CAPTURE, FETCH: the engine lease reserved
@@ -216,6 +224,7 @@ struct vsr_io_clients_reader {
                              its CRC not yet covered. */
     uint32_t long_crc;    /* Of that record, so far. */
     int32_t status;       /* Parse failure status, or OK. */
+    int32_t error;        /* Base load: errno behind a RETRY. */
     uint32_t stream;      /* Library stream index for FETCH, or NONE. */
     uint32_t reads;       /* Base load: reads in flight (0 or 1). FETCH: 1
                           until the .tmp's open succeeded. */

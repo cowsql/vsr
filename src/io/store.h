@@ -38,8 +38,8 @@
  *     seal packs a segment header at the next block boundary, possibly
  *     after a ring wrap, before the record; decisions/tail-ring), once the
  *     disk works;
- *   - a write, a flush or a growth that fails is made again until it succeeds
- *     (decisions/store-waits-for-disk), and a failed flush has the bytes it was
+ *   - a write, a flush, a growth or a cold read that fails is made again until
+ *     it succeeds (decisions/store-waits-for-disk), and a failed flush has the bytes it was
  *     to cover written again first, from the ring
  *     (decisions/failed-flush-writes-again);
  *   - every record carries `flushed`, the store's `durable` when it was
@@ -324,8 +324,8 @@ struct vsr_io_replica;
 
 /* The class of a failed operation, by its negative errno. An open treats each
  * as store-open.md says ("Shortages and errors"). A READY store makes a write,
- * a flush or a growth that failed with any but the last again, without limit
- * (store.md, "Failed writes, flushes and growths"). */
+ * a flush, a growth or a cold read that failed with any but the last again,
+ * without limit (store.md, "Failed operations of a running store"). */
 enum vsr_io_store_fault {
     VSR_IO_STORE_FAULT_SHORTAGE, /* ENOMEM, EAGAIN, EMFILE, ENFILE */
     VSR_IO_STORE_FAULT_ROOM,     /* ENOSPC, EDQUOT */
@@ -335,12 +335,21 @@ enum vsr_io_store_fault {
 enum vsr_io_store_fault vsr_io_store_fault(int32_t result);
 
 /* What the store waits for before it makes a failed operation again, each with
- * a delay of its own. The status names the first that waits. */
+ * a delay of its own. The status names the errno of the first that has one. The
+ * last three are the snapshot module's clients files: the store paces the
+ * loads, and only keeps the errno of the other two for the status
+ * (vsr_io_store_file_failed). */
 enum vsr_io_store_wait_kind {
-    VSR_IO_STORE_WAIT_OPEN,   /* The record of an open. */
-    VSR_IO_STORE_WAIT_WRITE,  /* Record, header and superblock writes, and
+    VSR_IO_STORE_WAIT_OPEN,       /* The record of an open. */
+    VSR_IO_STORE_WAIT_WRITE,      /* Record, header and superblock writes, and
                                  flushes. */
-    VSR_IO_STORE_WAIT_GROWTH, /* The FALLOCATE of a growth. */
+    VSR_IO_STORE_WAIT_GROWTH,     /* The FALLOCATE of a growth. */
+    VSR_IO_STORE_WAIT_READ,       /* The cold read of the LOAD at the head. */
+    VSR_IO_STORE_WAIT_FILE_LOAD,  /* The load of the clients file that a held
+                                     RESTORE or PUBLISH needs. */
+    VSR_IO_STORE_WAIT_FILE_WRITE, /* A CAPTURE or FETCH, taken again by the
+                                     core. */
+    VSR_IO_STORE_WAIT_FILE_SYNC,  /* A SNAPSHOT_SYNC, the same. */
     VSR_IO_STORE_WAITS
 };
 
@@ -420,8 +429,10 @@ struct vsr_io_store {
      * the current base, is held before it is packed until its clients file
      * was loaded (decisions/joint-snapshot-ops; FULL role only): base_wanted reports it,
      * base_begin/record/end load it, base_resume packs it or fails it. */
-    uint32_t base_state; /* Private stage. */
-    uint32_t base_kind;  /* 1 when the held transaction is a RESTORE. */
+    uint32_t base_state;  /* Private stage. */
+    uint32_t base_failed; /* Private: whether the load of the clients file a
+                             held transaction needs is made again. */
+    uint32_t base_kind;   /* 1 when the held transaction is a RESTORE. */
     uint64_t base_op;
     struct vsr_id base_id;
     uint64_t base_sequence;
@@ -544,6 +555,8 @@ struct vsr_io_store {
     struct vsr_io_load_ref *load_refs; /* [operations * batch_entries] */
     uint32_t loads_head;
     uint32_t loads_count;
+    uint32_t load_failed; /* Private: whether the head LOAD's cold read goes
+                             out again. */
     uint32_t cold_active; /* 1 while a cold read is in flight. */
     uint32_t cold_slab;   /* Its slab: released at its completion
                                      when no lease took it (the store was
@@ -655,6 +668,16 @@ void vsr_io_store_wait(struct vsr_io_store *store, int32_t result);
 bool vsr_io_store_waiting(const struct vsr_io_store *store);
 void vsr_io_store_resumed(struct vsr_io_store *store);
 
+/* A clients file could not be written or synced, with the negative errno
+ * `result`: when the reason can pass, the status says so as what the store
+ * waits for until `worked` reports that one of that kind (WAIT_FILE_WRITE or
+ * WAIT_FILE_SYNC) succeeded. Nothing is delayed: the core takes the snapshot
+ * again. */
+void vsr_io_store_file_failed(struct vsr_io_store *store,
+                              enum vsr_io_store_wait_kind kind, int32_t result);
+void vsr_io_store_file_worked(struct vsr_io_store *store,
+                              enum vsr_io_store_wait_kind kind);
+
 /* Core ops. Within one core update the engine calls load for every LOAD
  * first, then store for every STORE, then sync and reclaim
  * (decisions/one-client-record-version); a LOAD is answered against the current
@@ -743,10 +766,11 @@ void vsr_io_store_base_end(struct vsr_io_store *store, struct vsr_id id,
  * waits for the snapshot module to start the load, with its id and the
  * transaction's sequence. base_resume(OK) packs it, which merges the file
  * into the table; a RESTORE also drops the entries the file lacks, but for
- * those in flight, and rebuilds the retained index. Any other status fails
- * it with that status and fences the store. For a recovery's load RETRY
- * says that a shortage ended it: base_wanted asks for the file again after
- * the open's delay. REFUSED ends a recovery as a refusal and counts as FAILED
+ * those in flight, and rebuilds the retained index. RETRY says that the file
+ * could not be read for a reason that can pass, the errno in the module's
+ * `error`: base_wanted asks for it again, from its start, after a delay (the
+ * open's for a recovery's load). Any other status fails the transaction with
+ * that status and fences the store. REFUSED ends a recovery as a refusal and counts as FAILED
  * for a held transaction. store_refuse gives the status of checksummed content
  * that needs more than a limit: REFUSED during a recovery, whose first
  * `refusal` (enum vsr_io_store_refusal) the status then names, FAILED

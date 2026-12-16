@@ -187,6 +187,7 @@ struct iow_app {
     bool fetch_by_stream;   /* Pull the image before completing FETCH. */
     int32_t capture_status; /* Answer CAPTURE with this (OK: normal). */
     int32_t fetch_status;   /* Answer FETCH with this (OK: normal). */
+    int32_t sync_status;    /* Answer SNAPSHOT_SYNC with this (OK: normal). */
     bool check_history;     /* Compare digests with the cluster's. */
 };
 

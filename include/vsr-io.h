@@ -700,13 +700,22 @@ int vsr_io_run(struct vsr_io *io, const struct vsr_io_hooks *hooks);
  * that fail verification, else the source's END status, CORRUPT reading as
  * FAILED); SNAPSHOT_SYNC and SNAPSHOT_DROP are forwarded and completed to
  * the core when the file is durable, or unlinked, and the caller completed.
+ * Each half of a SNAPSHOT_SYNC may be RETRY, when its files aren't on media
+ * for a reason that can pass, such as a full disk: the core then drops the
+ * snapshot, never syncs it again and takes another. The engine's half is
+ * RETRY for the errnos that a running store waits out ("Replicas and the
+ * store"). The caller must not sync again after an fsync that failed and
+ * answer OK, since that proves nothing. Any other non-OK status of either
+ * half fences the replica, and wins over a RETRY of the other.
  * A DROP is forwarded only once the store revision its task names is on
  * media, since a crash before that can bring back a log that still needs
- * the snapshot: in VSR_REPLICATED mode, up to a flush interval later. If the
- * store stops writing first, it completes without the caller, and both
- * halves' files stay. A DROP whose file a served stream still reads
- * completes at the caller's completion, and the file is unlinked after the
- * stream ends.
+ * the snapshot: in VSR_REPLICATED mode, up to a flush interval later, or as
+ * long as the disk fails. If the store stops writing first, it completes
+ * without the caller, and both halves' files stay. The DROP of a snapshot
+ * that this run captured, or transferred by a FETCH, and whose SNAPSHOT_SYNC
+ * completed RETRY waits for nothing, since no log names it. A DROP whose file
+ * a served stream still reads completes at the caller's completion, and the
+ * file is unlinked after the stream ends.
  *
  * SNAPSHOT_INSTALL is forwarded verbatim, with one exception. When a start
  * under RECOVER finds a log that names a checkpoint, for a FULL member that
@@ -1015,7 +1024,8 @@ int vsr_io_slab_release(struct vsr_io *io, uint16_t id);
  * its way to the media, a running CAPTURE or a queued LOAD can give it one.
  *
  * A disk that is full or fails for now makes a running replica wait, in both
- * durability modes; it never ends it. A write, a flush or a growth that fails
+ * durability modes; it never ends it. A write, a flush, a growth, a read of
+ * the log, or a read of the clients file that a checkpoint needs, that fails
  * with ENOMEM, EAGAIN, EMFILE, ENFILE, ENOSPC, EDQUOT, EIO, ENODATA, EILSEQ,
  * EBADMSG or EUCLEAN, or a write that comes back short, is made again after
  * 10 ms, then after twice as long each time, up to 1 s, without limit. After a
@@ -1023,9 +1033,12 @@ int vsr_io_slab_release(struct vsr_io *io, uint16_t id);
  * store keeps every byte that is not on media and drops nothing: meanwhile it
  * takes STOREs up to write_behind_bytes unwritten, then holds them, so that
  * the core takes no more writes, and it goes on by itself once the disk works.
+ * While a read fails, the loads behind it wait too: a primary takes no
+ * request, and applies nothing that it must read. A snapshot whose clients
+ * file can't be written or synced is taken again ("Application boundary").
  * vsr_io_store_status.waiting says what it waits for. Any other errno, such as
  * EBADF or EROFS, fails the store, and with it the replica: only a new start
- * helps.
+ * helps. Bytes read back that fail their checksum fail the replica too.
  * ---------------------------------------------------------------------- */
 
 enum vsr_io_sync_mode {
@@ -1119,8 +1132,10 @@ struct vsr_io_store_status {
     int32_t waiting;  /* errno of the failure that the store waits out, in an
                          open or while it runs, positive, or zero. It stays
                          until what failed succeeds. Of several, a write's or
-                         a flush's comes before a growth's. A STATUS op reports
-                         each change. */
+                         a flush's comes first, then a growth's, then a read's
+                         of the log, then that of the library's file of a
+                         snapshot, which the replica reads, writes or syncs. A
+                         STATUS op reports each change. */
     uint32_t aside_files; /* Files set aside that the directory holds: those
                              named `log.<suffix>` and `clients-<id>.<suffix>`,
                              a suffix being 16 lowercase hexadecimal digits.

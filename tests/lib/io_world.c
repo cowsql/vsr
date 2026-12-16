@@ -1685,8 +1685,8 @@ static void app_sync(struct iow_app *app, const struct vsr_op *op)
     app->sync_ns = iow_now();
     s = snapshot_find(app, task->checkpoint->id);
     CHECK(s != NULL);
-    s->synced = true;
-    complete_op(app, op->id, VSR_IO_OK);
+    s->synced = app->sync_status == VSR_IO_OK;
+    complete_op(app, op->id, app->sync_status);
 }
 
 static void app_drop(struct iow_app *app, const struct vsr_op *op)

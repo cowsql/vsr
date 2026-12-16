@@ -690,6 +690,189 @@ static void test_image_fault(void)
     }
 }
 
+/* -------------------------------------------------------------------------
+ * Failed reads and syncs (docs/design/io/snapshot.md)
+ * ---------------------------------------------------------------------- */
+
+/* Every record of these kinds (enum vsr_sim_disk_op) fails on the node with
+ * -EIO from now on; 0: none does any more. */
+static void disk_fails(const struct iow_node *n, uint32_t kinds)
+{
+    struct vsr_sim_disk_faults faults = iow.sim_options.faults.disk;
+
+    faults.error_ppm = 1000000;
+    faults.error_ops = kinds;
+    vsr_sim_set_node_disk(iow.sim, n->index, kinds != 0 ? &faults : NULL);
+}
+
+static bool files_wait(void *ctx)
+{
+    const struct iow_app *app = ctx;
+    struct vsr_io_store_status store;
+
+    vsr_io_replica_status(app->replica, NULL, &store);
+    CHECK(store.error == 0);
+    return store.waiting == EIO;
+}
+
+static bool nothing_waits(void *ctx)
+{
+    const struct iow_app *app = ctx;
+    struct vsr_io_store_status store;
+
+    vsr_io_replica_status(app->replica, NULL, &store);
+    CHECK(store.error == 0);
+    return store.waiting == 0;
+}
+
+/* A RESTORE or a PUBLISH is held for its clients file. */
+static bool file_wanted(void *ctx)
+{
+    const struct iow_app *app = ctx;
+
+    return app->replica->store.base_state != 0;
+}
+
+struct count_reached {
+    const uint64_t *counter;
+    uint64_t least;
+};
+
+static bool count_at_least(void *ctx)
+{
+    const struct count_reached *want = ctx;
+
+    return *want->counter >= want->least;
+}
+
+static void wait_count(const uint64_t *counter, uint64_t least)
+{
+    struct count_reached want = {counter, least};
+
+    CHECK(iow_run_until(count_at_least, &want, 20000 * IOW_MS));
+}
+
+static uint64_t checkpoint_op(const struct iow_app *app)
+{
+    struct vsr_status core;
+
+    vsr_io_replica_status(app->replica, &core, NULL);
+    CHECK(core.state == VSR_STATE_NORMAL);
+    return core.checkpoint_op;
+}
+
+/* A member takes a checkpoint while every FSYNC of its node fails, or while
+ * its application answers RETRY for its half of the SNAPSHOT_SYNC: the image is
+ * dropped, with its clients file, and another is captured, over and over, with
+ * the member NORMAL and the group committing. Once the disk or the application
+ * works the next image is published. The store's own writes are O_DSYNC ones,
+ * so only a snapshot's sync runs an FSYNC. */
+static void test_capture_sync_errors(void)
+{
+    for (uint32_t own = 0; own < 2; ++own) {
+        struct iow_group g;
+        struct iow_app *app;
+        struct anchored anchor;
+        struct listing files;
+        uint64_t before;
+        uint64_t captures;
+
+        iow_open_sim(3, seed(8 + own), NULL);
+        g = iow_group_open(3, iow_cluster(8 + own));
+        iow_group_commit(&g, 4);
+        before = checkpoint_group(&g);
+        iow_group_commit(&g, 4);
+        app = g.apps[1];
+        wait_caught_up(app, committed_of(iow_group_primary(&g)));
+        captures = app->captures;
+        if (own == 0) {
+            disk_fails(app->node, VSR_SIM_DISK_FSYNC);
+        } else {
+            app->sync_status = VSR_IO_RETRY;
+        }
+        iow_core_event(app, VSR_EVENT_CHECKPOINT, 0, 0, NULL, 0);
+        wait_count(&app->captures, captures + 3);
+        CHECK(own == 1 || files_wait(app));
+        iow_group_commit(&g, 2);
+        CHECK(checkpoint_op(app) == before);
+        /* The images that were lost leave no file: there are the published one,
+         * the one in hand and at most the one whose DROP runs. */
+        list_clients(app, &files);
+        CHECK(files.count <= 3 && files.temporary <= 1);
+        disk_fails(app->node, 0);
+        app->sync_status = VSR_IO_OK;
+        anchor.g = &(struct iow_group){.count = 1, .apps = {app}};
+        anchor.op = before + 1;
+        CHECK(iow_run_until(group_anchored, &anchor, 5000 * IOW_MS));
+        CHECK(iow_run_until(nothing_waits, app, 5000 * IOW_MS));
+        CHECK(checkpoint_op(app) > before);
+        CHECK(iow_run_until(one_file, app, 5000 * IOW_MS));
+        iow_group_commit(&g, 2);
+        iow_group_close(&g);
+        iow_close();
+    }
+}
+
+/* A learner that gets its state from the group while its disk fails. First
+ * every FSYNC fails, so the snapshot it fetched is dropped and fetched again
+ * until the disk works. Then, with the snapshot published, every read and every
+ * open fails, so the RESTORE, held for the clients file, waits. The learner
+ * stays up all along and ends with the group's state. `stopped`: its disk
+ * doesn't work again, and the learner is stopped and detached. */
+static void fetch_errors(bool stopped)
+{
+    struct iow_group g;
+    struct iow_app *learner;
+    struct iow_node *n;
+
+    iow_open_sim(4, seed(stopped ? 11 : 10), NULL);
+    g = iow_group_open(3, iow_cluster(stopped ? 11 : 10));
+    fetch_by_stream(&g);
+    iow_group_commit(&g, 8);
+    (void)checkpoint_group(&g);
+    iow_group_commit(&g, 2);
+    iow_authorize(iow_cluster(stopped ? 11 : 10), 4, 4);
+    n = iow_node_open(3);
+    learner =
+        iow_attach(n, 0, iow_cluster(stopped ? 11 : 10), 4, 3, VSR_START_JOIN);
+    learner->fetch_by_stream = true;
+    wait_count(&learner->fetches, 1);
+    disk_fails(n, VSR_SIM_DISK_FSYNC);
+    wait_count(&learner->fetches_ok, 3);
+    CHECK(learner->drops >= 1 && learner->installs == 0);
+    CHECK(files_wait(learner));
+    disk_fails(n, 0);
+    CHECK(iow_run_until(file_wanted, learner, 10000 * IOW_MS));
+    CHECK(learner->installs == 0);
+    disk_fails(n, VSR_SIM_DISK_READ | VSR_SIM_DISK_PATH);
+    CHECK(iow_run_until(files_wait, learner, 10000 * IOW_MS));
+    iow_group_commit(&g, 4);
+    iow_run_for(3000 * IOW_MS);
+    CHECK(files_wait(learner));
+    CHECK(learner->applied_op < committed_of(iow_group_primary(&g)));
+    if (stopped) {
+        iow_stop(learner);
+        iow_detach(learner);
+        iow_group_close(&g);
+        iow_close();
+        return;
+    }
+    disk_fails(n, 0);
+    wait_caught_up(learner, committed_of(iow_group_primary(&g)));
+    CHECK(iow_run_until(nothing_waits, learner, 5000 * IOW_MS));
+    CHECK(learner->installs >= 1 && clients_of(learner) == 4);
+    g.apps[3] = learner;
+    g.count = 4;
+    iow_group_close(&g);
+    iow_close();
+}
+
+static void test_fetch_errors(void)
+{
+    fetch_errors(false);
+    fetch_errors(true);
+}
+
 int main(int argc, char **argv)
 {
     const char *only = getenv("IOW_TEST");
@@ -713,6 +896,8 @@ int main(int argc, char **argv)
     RUN(test_corrupt_source);
     RUN(test_prepare_wake);
     RUN(test_image_fault);
+    RUN(test_capture_sync_errors);
+    RUN(test_fetch_errors);
 #undef RUN
     return 0;
 }

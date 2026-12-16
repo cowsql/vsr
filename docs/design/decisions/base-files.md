@@ -46,9 +46,11 @@ what was staged:
   load; the base becomes the capture's sequence, lowered the same way.
 
 The base file is read through `base_slot`, which the snapshot module sets
-(decisions/snapshot-base-slot). A failed base load fails the held
-transaction with its status and fences. A base file the module can't
-find is `CORRUPT` whatever the store's current role: a missing file is
+(decisions/snapshot-base-slot). A base load that fails for a reason that can
+pass is made again, from the file's start, with the transaction still held
+(decisions/store-waits-for-disk). Any other failure fails the held transaction
+with its status and fences. A CLIENT load that needs the base file while none is
+open completes `RETRY`. A base file the module can't find is `CORRUPT` whatever the store's current role: a missing file is
 never an empty table.
 
 A completed record whose slot was freed under the base is served from the

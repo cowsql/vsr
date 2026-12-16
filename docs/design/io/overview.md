@@ -391,8 +391,8 @@ All of it is one archive, `src/libvsr.a` (decisions/one-library-archive).
   a LOAD without its read, completes FAILED.
 - **A disk that is full or fails for now** makes the store wait and try
   again, in both durability modes; the STATUS op says so. An error that no
-  wait ends fences the replica ([store.md](store.md) "Failed writes, flushes
-  and growths").
+  wait ends fences the replica ([store.md](store.md) "Failed operations
+  of a running store").
 - **Refused events.** `vsr_io_submit` leaves a refused event unconsumed
   with its code; the ready-made loop drops every code but `AGAIN` and
   keeps `AGAIN`. An event the core itself refuses with `EINVAL` at a

@@ -1105,6 +1105,86 @@ static void test_write_errors(void)
     iow_close();
 }
 
+/* A backup whose application is slow has entries to apply that neither its ring
+ * nor its log cache holds, and its disk fails every read for a while, so the
+ * LOADs of them wait: it says so, stays NORMAL in the same view and applies no
+ * more. Its writes and flushes go on: the third member is down, so the group
+ * commits with the PREPARE_OKs of this backup or not at all. Once the disk
+ * works the LOADs complete and the backup applies every entry. `stopped`: its
+ * disk doesn't work again, and the backup is stopped and detached. */
+static void read_errors(bool stopped)
+{
+    enum { ENTRIES = 60 };
+    struct vsr_sim_disk_faults faults;
+    struct iow_group g;
+    struct iow_app *primary;
+    struct iow_app *backup;
+    struct iow_node *n;
+    struct vsr_io_store_status store;
+    struct vsr_status core;
+    uint64_t committed;
+    uint64_t behind;
+    uint64_t view;
+    uint32_t index;
+
+    iow_open_sim(3, seed(stopped ? 16 : 15), NULL);
+    g = iow_group_open(3, iow_cluster(stopped ? 16 : 15));
+    iow_group_commit(&g, 4);
+    primary = iow_group_primary(&g);
+    CHECK(primary != NULL);
+    index = (index_of(&g, primary) + 1) % 3;
+    backup = g.apps[index];
+    n = backup->node;
+    backup->hold_apply = true;
+    iow_group_commit(&g, ENTRIES);
+    committed = committed_of(primary);
+    CHECK(backup->held_apply != 0);
+    faults = iow.sim_options.faults.disk;
+    faults.error_ppm = 1000000;
+    faults.error_ops = VSR_SIM_DISK_READ;
+    vsr_sim_set_node_disk(iow.sim, n->index, &faults);
+    backup->hold_apply = false;
+    iow_complete_held_apply(backup);
+    CHECK(iow_run_until(store_waits, backup, 10000 * IOW_MS));
+    vsr_io_replica_status(backup->replica, &core, NULL);
+    view = core.view;
+    behind = backup->applied_op;
+    CHECK(behind < committed);
+    iow_crash(g.apps[(index_of(&g, primary) + 2) % 3]->node);
+    for (uint32_t i = 0; i < 4; ++i) {
+        iow_group_commit(&g, 2);
+        iow_run_for(500 * IOW_MS);
+        CHECK(store_waits(backup));
+        vsr_io_replica_status(backup->replica, &core, &store);
+        CHECK(core.state == VSR_STATE_NORMAL && core.view == view);
+        CHECK(store.durable == store.readable);
+    }
+    CHECK(backup->applied_op == behind);
+    committed = committed_of(primary);
+    CHECK(committed >= ENTRIES + 8);
+    if (stopped) {
+        iow_stop(backup);
+        iow_detach(backup);
+        iow_group_close(&g);
+        iow_close();
+        return;
+    }
+    vsr_sim_set_node_disk(iow.sim, n->index, NULL);
+    wait_caught_up(backup, committed);
+    CHECK(iow_run_until(store_flushed, backup, 10000 * IOW_MS));
+    vsr_io_replica_status(backup->replica, &core, &store);
+    CHECK(store.error == 0 && core.view == view);
+    iow_group_commit(&g, 2);
+    iow_group_close(&g);
+    iow_close();
+}
+
+static void test_read_errors(void)
+{
+    read_errors(false);
+    read_errors(true);
+}
+
 /* -------------------------------------------------------------------------
  * Two groups on the same engines
  * ---------------------------------------------------------------------- */
@@ -1194,6 +1274,7 @@ int main(int argc, char **argv)
     RUN(test_backup_down);
     RUN(test_queue_full);
     RUN(test_write_errors);
+    RUN(test_read_errors);
 #undef RUN
     return 0;
 }
