@@ -269,8 +269,10 @@ Rounds restart in five cases:
 
 A restart sets `announce` and resets the walk. It also sets `promise` when
 the replica is an installed member; `arm` clears it.
-`vsr_epochs_deadline` reports `retry_at`, which `arm` and each TIME
-restart set and `STEADY` and `vsr_epochs_stop` clear.
+`vsr_epochs_deadline` reports `retry_at` in any stage but `EPOCH_IDLE`, so
+only while a TIME would restart the round (decisions/deadline-means-work).
+`arm` and each TIME restart set it, and `STEADY` and `vsr_epochs_stop`
+clear it.
 
 A START_EPOCH or NEW_EPOCH for the current epoch, with the same membership
 and boundary, asks for promises. If the replica has promised, two answers

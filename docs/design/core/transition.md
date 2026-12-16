@@ -173,14 +173,25 @@ server load rides in the tag's upper 32 bits; a target load must match the
 operation ID it recorded. Control sends' completions are ignored.
 
 `vsr_transition_deadline` gives none while the module is not enabled.
-Otherwise it gives the earliest of: the round's retry while a round is
-open; the election time during a view or catch-up round or while any
-target is active; the target's fetch retry while it waits for a chunk; the
-warm-up timer; each idle offer's expiry; each server slot's load retry.
-The round's retry is reported even when nothing will act on it, while the
-round waits for its hard state or runs a transfer
-([open/recovery-deadline-spin](../open/recovery-deadline-spin.md),
-[open/transfer-deadline-spin](../open/transfer-deadline-spin.md)).
+Otherwise it gives the earliest timer that the poll would act on if it
+expired now
+([decisions/deadline-means-work](../decisions/deadline-means-work.md)):
+
+| Timer | Counts while |
+| --- | --- |
+| the round's `retry_at`, view or recovery round | no target is active and the hard state is safe |
+| the round's `retry_at`, discovery | no target is active, a request is out, the hard state is safe or `uninitialized_hint` is set, and a SEND could be issued |
+| the module's `election_at`, view round without a target | the hard state is safe |
+| the module's `election_at`, catch-up round, or a primary or backup target | always |
+| replication's `election_at` | the replica is NORMAL, a member and not the primary, with no target |
+| the target's `retry_at` | a chunk request is out and a SEND could be issued |
+| `warm_at` | the replica is WARMING with its hard state safe, and no round, target or boot restore is active |
+| an offer's expiry | nothing references the offer |
+| a server slot's `retry_at` | the slot waits to load, and a LOAD of at least one command could be issued |
+
+A timer that expires while its row does not hold stays expired, and the
+poll acts on it in the first step where the row holds. What makes a row
+hold is always an event: a completion, a message or a TIME.
 
 ### The view-change round
 
@@ -212,7 +223,10 @@ is safe:
    (`offer_current`), once replication is ready.
 
 When the election timer expires before the round selects, or during its
-transfer, the replica moves to the next view.
+transfer, the replica moves to the next view. A backup's transfer renews
+the timer while it makes progress (see [transfer.md](transfer.md) "State
+transfer"); the new primary's does not, since the group has no primary
+until it ends.
 
 Receiving:
 
@@ -469,12 +483,6 @@ ID. Message bodies are those of docs/vsr-api.md.
 
 ## Known limits
 
-- A replica recovering from a lost store reports a deadline at or before
-  the TIME it has just consumed while its hard-state STORE is outstanding,
-  so a host that wakes at the deadline spins
-  ([open/recovery-deadline-spin](../open/recovery-deadline-spin.md)). A
-  view round, a catch-up and an epoch discovery do the same while their
-  own hard state is being stored.
 - A recovering replica that is the primary of the highest view its peers
   report waits, with no timer of its own, until they move to another view.
 - With `f = 0` a replica that lost its state cannot recover: `n`

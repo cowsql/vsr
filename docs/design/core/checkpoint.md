@@ -157,9 +157,7 @@ In order:
 3. A non-idle stage runs its step from the table above and the poll ends.
 4. When idle, it tries in turn: the TRIM step, one DROP, a witness's
    remote-anchor publication, the capture trigger, and the advertisement
-   step. The first that does work ends the poll; so does the capture
-   trigger when it lacks the capture baseline
-   (open/deferred-capture-stops-advertising).
+   step. The first that does work ends the poll.
 
 A stopped module, or one the extension allocator has not placed, polls
 nothing and returns false.
@@ -174,8 +172,9 @@ interval of zero turns that off). If a published checkpoint already sits
 at or above `applied`, the request is cleared and the poll goes on to the
 advertisement step. Otherwise:
 
-- without the capture baseline, the poll tries one cache eviction and ends
-  (see "Capacity" below);
+- without the capture baseline, the poll evicts one cache entry (see
+  "Capacity" below); when none can be evicted the trigger stays due and the
+  poll goes on to the advertisement step, which needs no such capacity;
 - without a free slot, nothing starts, the hint stays set and the poll
   goes on to the advertisement step;
 - otherwise a free slot is taken as the candidate and the stage becomes
@@ -337,8 +336,11 @@ recovery starts a round at once; after a round the next is due
 sets the deadline `heartbeat_ns` ahead. A failed SEND sets the next
 round's deadline to `retry_ns` after the failure; a round still in
 progress overwrites it with `heartbeat_ns` when it ends.
-`vsr_checkpoint_deadline` reports the retry deadline and, while idle,
-normal and full, the advertisement deadline.
+`vsr_checkpoint_deadline` reports only what the poll would act on
+(decisions/deadline-means-work): the retry deadline while a retry is
+pending, and otherwise the advertisement deadline while the module is idle,
+no round is in progress, and the replica is normal and full with a `local`
+published slot.
 
 A received advertisement counts only when its epoch is the current epoch,
 its cluster matches and its sender is a full member of the current
@@ -493,9 +495,6 @@ later are ignored.
 
 ## Known limits
 
-- While a capture hint is due but the capture baseline is unavailable and
-  nothing can be evicted, the poll ends before the advertisement step, so
-  the replica stops advertising (open/deferred-capture-stops-advertising).
 - A pending retry after a failed CAPTURE or DROP pauses all checkpoint
   work, adoption steps included, for up to `retry_ns`.
 - Capture and adoption need a free slot among the `transfers + 4`. When

@@ -247,10 +247,19 @@ A TIME event arms `heartbeat_at`, `election_at` and each peer's `retry_at` if
 unset. At `heartbeat_at` every peer's heartbeat is marked due; at a peer's
 `retry_at` its `sent` falls back to `prepared`. `vsr_protocol_normal` re-arms
 all of them. `vsr_protocol_deadline` reports the earliest of `heartbeat_at`,
-`append_at`, the peers' `retry_at` and the extension modules' deadline. The
-backup's `election_at` is not reported: the transition module checks it in
-its poll, and the heartbeat deadline, always shorter than `view_timeout_ns`,
-brings the TIME after which that poll observes it.
+the peers' `retry_at`, `append_at` and the extension modules' deadline, each
+only while something would act on it
+([decisions/deadline-means-work](../decisions/deadline-means-work.md)):
+
+- `heartbeat_at` and the peers' `retry_at` count in every state, since every
+  TIME past them re-arms them. The heartbeat also brings every replica a
+  TIME at least once per `heartbeat_ns`, so a timer that a message arms
+  starts from a `now` no older than that.
+- `append_at` counts while entries past `written_end` wait for it and the
+  STORE could be issued: its transaction slot is free and an operation is
+  available.
+- The backup's `election_at` is reported by the transition module, whose
+  poll acts on it.
 
 ### Emission and sends
 
