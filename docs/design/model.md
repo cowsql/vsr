@@ -211,7 +211,8 @@ retires one
 ([open/core-retire-client-incarnation](open/core-retire-client-incarnation.md)).
 The io_uring host therefore bounds distinct incarnations with a deployment-wide
 `max_clients`; a request from a new incarnation beyond it is left unconsumed
-with `VSR_ELIMIT` for the caller to answer `LIMIT`.
+with `VSR_ELIMIT` for the caller to answer `LIMIT`. A host that reports its
+client room to the core instead has the primary answer `LIMIT`.
 
 The primary answers a retry of the latest completed request with its cached
 result, and attaches a retry of a pending one to it. Older requests receive a

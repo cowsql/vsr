@@ -2110,6 +2110,9 @@ static bool receive_normal_gap(struct vsr *v, const struct vsr_message *message)
             ? message->number >= p->log_end
             : ((const struct vsr_prepare *)message->body)->batch.entries[0].op >
                   p->log_end;
+    /* Entries this replica dropped for lack of room are no gap while the
+     * primary still sends them again. */
+    gap = gap && !vsr_protocol_cut(v);
     if (message->view > v->status.view || gap ||
         v->status.state != VSR_STATE_NORMAL) {
         bool new_round =

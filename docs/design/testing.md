@@ -94,7 +94,7 @@ The H, S, W, E, F and X oracles that this doc cites are in
 | Integration, I/O | `uring_smoke`, `uring_refusals`, `executor_conformance` | `faulty_executor` | its own checks; E1 to E3 |
 | I/O world | `engine`, `streams`, `snapshots`, `crash_points`, `restart`, `uring_faults`; `regression/compare_load_order` | `io_world` | W1 to W7 |
 | Regression | `REGRESSION_TESTS`, `tests/regression/` | `memory_cluster`, `io_world` or none | the harness's, plus the test's own |
-| Seeded scheduler | `FUZZY_TESTS`: `cluster`, `cluster_extended`, `cluster_late_votes`, `cluster_late_membership` | `tests/fuzzy/scenario.c` over `memory_cluster` | H1 to H11, S1 to S7 |
+| Seeded scheduler | `FUZZY_TESTS`: `cluster`, `cluster_extended`, `cluster_late_votes`, `cluster_late_membership`, `cluster_room` | `tests/fuzzy/scenario.c` over `memory_cluster` | H1 to H11, S1 to S7 |
 | libFuzzer | `make fuzz`: `checked`, `validation`, `cluster_fuzz`, `frame`, `entry`, `recovery` | libFuzzer | F1 to F6 |
 | Benchmark | `make benchmark`: `tests/benchmark/core` | `memory_cluster` | H1 to H11, untimed; no thresholds |
 | Examples | `examples/*` in `TESTS` | `memory_cluster`, `examples/kv.c` | H1 to H11, X1 |
@@ -159,10 +159,11 @@ RETRY whenever its destination is dead, and once in 32 otherwise; the fair
 runs of `mem_cluster_run`, in the warm start and the liveness check,
 complete every SEND OK. Every command it submits is 32 bytes in two spans.
 The profile flags of `tests/README.md` add warm starts, minimum budgets,
-partitions, harsh crashes, I/O faults, membership changes, reads and late
-votes. `make check` runs `cluster` (32 seeds, profile 0), `cluster_extended`
-(16 seeds, profile 93), `cluster_late_votes` (16 seeds, profile 128) and
-`cluster_late_membership` (5 seeds, profile 160), each 600 steps; "Campaigns"
+partitions, harsh crashes, I/O faults, membership changes, reads, late
+votes and stores short of room. `make check` runs `cluster` (32 seeds, profile
+0), `cluster_extended` (16 seeds, profile 93), `cluster_late_votes` (16 seeds,
+profile 128), `cluster_late_membership` (5 seeds, profile 160) and
+`cluster_room` (16 seeds, profile 349), each 600 steps; "Campaigns"
 below covers the rest.
 
 A vote that outlives its sender's crash does harm only after a long and
@@ -252,6 +253,7 @@ run on every action of every scheduler run and of every test over
 | Cache eviction | Covered | `client_cache_entries = 1` in `replication`, `normal_contract`, `epochs`, `clients`, `capture`, `checkpoints`, `failures`; scheduler varies client and log cache sizes; `offers` `eviction`; regressions `pressure_reload`, `lagging_reload` |
 | Maximum-size commands and manifests under completion backpressure | Covered | `clients` `payload_backpressure` (maximum commands with APPLY held); `audit` `exact_apply_reservation`; `capture` `manifest_at_limits`; scheduler flag `2` |
 | Maximum-size results | Partially | The planner reserves `batch_entries * result_bytes` (`api_contract`, `unit/layout`); no result fills `result_bytes` (open/test-maximum-size-results) |
+| A store short of room for entries or clients | Covered | `room`; scheduler flag `256` (safety and S6 only: what each number counts is `room`'s to check) |
 | Small capacities | Covered | `normal_contract` `minimum_capacity`, `lagging_peers_minimum_cache`; scheduler flag `2` (exact minimum lease and payload budgets), one to sixteen operations, `work_per_step` 1..16, output capacity 1..4 |
 | Numeric limits | Covered | `unit/validate`, `unit/layout`, `api_contract` (`UINT64_MAX` limits and timeouts); `view_change_edges` `view_domain_exhausted`; `failures` and `unit/runtime` (`VSR_FAILURE_EXHAUSTED`) |
 | Malformed input | Covered | `unit/validate`; `fuzzy/validation` under `make fuzz`; `api_contract`; `lifecycle` `completion_validation` |
@@ -272,7 +274,7 @@ header and replay command of each failing seed and a pass/fail summary, and
 exits nonzero on any failure. Replay one seed with `trace` in place of
 `quiet`.
 
-`make check` runs only profiles 0, 93, 128 and 160. The campaigns below
+`make check` runs only profiles 0, 93, 128, 160 and 349. The campaigns below
 exercise flag `2`, and flag `32` and the others for more seeds and steps,
 outside `make check` to bound its time. Rerun them, from a build directory,
 after a change to the core (`src/*.c`):
@@ -287,6 +289,7 @@ after a change to the core (`src/*.c`):
 | `1 1 600 quiet P 1000` for `P` in 128, 130, 221 | 1000 each |
 | `1000 1 600 quiet P 1000` for `P` in 2, 3, 6, 7 | 1000 each |
 | `1 1 2000 quiet P 150` for `P` in 6, 7 | 150 each |
+| `1 1 600 quiet P 200` for `P` in 256, 258, 349, 351 | 200 each |
 
 A failing seed becomes a regression test. Until one fixes it, it is an open
 record (`docs/design/README.md` "Open problems").
