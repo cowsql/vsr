@@ -239,16 +239,20 @@ static void observe(struct simulation *s)
         if (current.state == VSR_STATE_NORMAL &&
             current.configuration->current->faults != 0)
             s->owes[i] = false;
+        CHECK(current.committed >= s->committed[i]);
+        s->committed[i] = current.committed;
         if (s->unrecovered[i]) {
+            /* A replicated restart that learns a later epoch passes through
+             * TRANSITIONING with nothing restored: a quorum recovery there,
+             * or one donor's history, is still to come. So does a durable one
+             * that owes a recovery, but without late votes that one counts as
+             * recovered, or other seeds' schedules would change. */
             if (current.state == VSR_STATE_STARTING ||
                 current.state == VSR_STATE_RECOVERING ||
-                current.state == VSR_STATE_WARMING)
-                continue;
-            /* One that learns of its next group is TRANSITIONING before its
-             * recovery starts again there. Without late votes it counts as
-             * recovered even so, or other seeds' schedules would change. */
-            if (flag(s, SCENARIO_LATE_VOTES) && s->owes[i] &&
-                current.state == VSR_STATE_TRANSITIONING)
+                current.state == VSR_STATE_WARMING ||
+                (current.state == VSR_STATE_TRANSITIONING &&
+                 (s->durability == VSR_REPLICATED ||
+                  (flag(s, SCENARIO_LATE_VOTES) && s->owes[i]))))
                 continue;
             s->unrecovered[i] = false;
             s->lost[i] = false;
@@ -258,10 +262,7 @@ static void observe(struct simulation *s)
             if (group_member(&s->known, i + 1) != NULL &&
                 current.state != VSR_STATE_RETIRED)
                 CHECK(current.committed >= s->floor[i]);
-            s->committed[i] = current.committed;
         }
-        CHECK(current.committed >= s->committed[i]);
-        s->committed[i] = current.committed;
     }
 }
 
@@ -578,7 +579,7 @@ static void crash(struct simulation *s, uint32_t index, uint32_t kept)
     const bool durable = s->durability == VSR_DURABLE;
     const bool lose =
         durable && flag(s, SCENARIO_LATE_VOTES) && choose(s, kept) != 0;
-    const bool gone = durable ? s->lost[index] : s->unrecovered[index];
+    const bool gone = s->lost[index];
     uint64_t floor = 0;
     if (durable && !lose && !gone) {
         struct mem_store *store = mem_node_store(node);
