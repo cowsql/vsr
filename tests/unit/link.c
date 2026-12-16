@@ -1903,7 +1903,7 @@ static void test_refusals(void)
     n = put_preamble(bytes);
     n += put_hello(bytes + n, VSR_IO_HANDSHAKE_TRUSTED, VSR_IO_PURPOSE_PEER, 2,
                    1);
-    vsr_io_put_u32(bytes + 8 + 4, 2u | (VSR_IO_FRAME_HELLO << 16));
+    vsr_io_put_u32(bytes + 8 + 4, 1u | (VSR_IO_FRAME_HELLO << 16));
     vsr_io_put_u32(bytes + 8 + 16, vsr_io_crc32c(0, bytes + 8, 16));
     refuse(a, bytes, n, rejected++, -EBADMSG);
     n = put_preamble(bytes);

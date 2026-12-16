@@ -50,6 +50,7 @@ enum anchor_state { ANCHOR_UNKNOWN, ANCHOR_RETAINED, ANCHOR_MISSING };
 
 struct round_peer {
     struct vsr_nonce reply_nonce;
+    struct vsr_nonce call; /* Of the last START_VIEW_CHANGE, when svc. */
     bool svc;
     bool dvc;
     bool recovered;
@@ -123,6 +124,9 @@ struct vsr_transition {
     struct vsr_log_state best;
     struct vsr_nonce recovery_nonce;
     struct vsr_nonce discovery_nonce;
+    /* What this replica's START_VIEW_CHANGE carries: drawn on entering the
+     * view and, at its primary, again for each voting round. */
+    struct vsr_nonce view_nonce;
     uint64_t best_source;
     uint64_t committed_floor;
     uint64_t highest_view;
@@ -143,6 +147,9 @@ struct vsr_transition {
     uint64_t epoch_fence_sequence;
     uint64_t epoch_boundary;
     bool best_present;
+    /* At the primary of a view round: view_nonce was drawn after every
+     * START_VIEW_CHANGE in peers arrived, q of them, so votes count. */
+    bool voting;
     bool dvc_sent;
     bool discovery_waiting;
     bool start_pending;
@@ -502,6 +509,7 @@ static void reset_round(struct vsr *v)
     offer_unreference(v, t->local_offer);
     t->local_offer = VSR_INDEX_NONE;
     memset(t->peers, 0, sizeof(t->peers));
+    t->voting = false;
     t->dvc_sent = false;
     t->discovery_waiting = false;
     t->start_pending = false;
@@ -521,6 +529,8 @@ static void enter_view(struct vsr *v, uint64_t view)
         p->self == VSR_INDEX_NONE)
         return;
     reset_round(v);
+    if (!vsr_protocol_nonce(v, &t->view_nonce))
+        return;
     t->enabled = true;
     t->round = ROUND_VIEW;
     v->status.view = view;
@@ -1454,6 +1464,21 @@ static bool recover_response_poll(struct vsr *v)
     return false;
 }
 
+/* Starts a voting round. At this moment the primary holds START_VIEW_CHANGE
+ * from q members, so each of them was in the view before the nonce existed; a
+ * vote that echoes it, cast by the run that called, proves the voter was there
+ * all the while. */
+static void begin_voting(struct vsr *v)
+{
+    struct vsr_transition *t = transition(v);
+    if (!vsr_protocol_nonce(v, &t->view_nonce))
+        return;
+    clear_best(v);
+    for (uint32_t i = 0; i < VSR_MAX_MEMBERS; i++)
+        t->peers[i].dvc = t->peers[i].svc_sent = false;
+    t->voting = true;
+}
+
 static bool view_poll(struct vsr *v)
 {
     struct vsr_protocol *p = vsr_protocol(v);
@@ -1473,15 +1498,6 @@ static bool view_poll(struct vsr *v)
     if (p->self == VSR_INDEX_NONE)
         return false;
     t->peers[p->self].svc = true;
-    for (uint32_t i = 0; i < p->current.count; i++) {
-        if (i == p->self || t->peers[i].svc_sent)
-            continue;
-        if (!send_control(v, p->current.members[i].id,
-                          VSR_MSG_START_VIEW_CHANGE, 0, NULL, NULL, 0))
-            return false;
-        t->peers[i].svc_sent = true;
-        return true;
-    }
     uint32_t svc = 0, dvc = 0;
     for (uint32_t i = 0; i < p->current.count; i++) {
         if (t->peers[i].svc)
@@ -1489,7 +1505,22 @@ static bool view_poll(struct vsr *v)
         if (t->peers[i].dvc)
             dvc++;
     }
-    uint32_t quorum = p->current.count - p->current.faults;
+    const bool primary = v->status.primary == v->options.replica;
+    const uint32_t quorum = p->current.count - p->current.faults;
+    if (primary && !t->voting && svc >= quorum) {
+        begin_voting(v);
+        return true;
+    }
+    for (uint32_t i = 0; i < p->current.count; i++) {
+        if (i == p->self || t->peers[i].svc_sent)
+            continue;
+        if (!send_control(v, p->current.members[i].id,
+                          VSR_MSG_START_VIEW_CHANGE, 0, &t->view_nonce, NULL,
+                          0))
+            return false;
+        t->peers[i].svc_sent = true;
+        return true;
+    }
     if (svc < quorum)
         return false;
     if (t->local_offer == VSR_INDEX_NONE) {
@@ -1501,7 +1532,7 @@ static bool view_poll(struct vsr *v)
         return true;
     }
     struct retained_offer *offer = &t->offers[t->local_offer];
-    if (v->status.primary == v->options.replica) {
+    if (primary) {
         if (!t->peers[p->self].dvc) {
             t->peers[p->self].dvc = true;
             consider_offer(v, v->options.replica, &offer->state, VSR_INDEX_NONE,
@@ -1512,15 +1543,19 @@ static bool view_poll(struct vsr *v)
             select_best(v, TARGET_PRIMARY, false);
             return true;
         }
-    } else if (!t->dvc_sent) {
-        if (!send_offer(v, v->status.primary, VSR_MSG_DO_VIEW_CHANGE,
-                        offer->state.log_end - 1, &offer->state, &offer->lease,
-                        1, t->local_offer))
-            return false;
-        t->dvc_sent = true;
-        return true;
+        return false;
     }
-    return false;
+    const struct round_peer *caller =
+        &t->peers[vsr_member_index(&p->current, v->status.primary)];
+    if (t->dvc_sent || !caller->svc)
+        return false;
+    const struct vsr_recovery vote = {caller->call, &offer->state};
+    if (!send_offer(v, v->status.primary, VSR_MSG_DO_VIEW_CHANGE,
+                    offer->state.log_end - 1, &vote, &offer->lease, 1,
+                    t->local_offer))
+        return false;
+    t->dvc_sent = true;
+    return true;
 }
 
 static bool recovery_poll(struct vsr *v)
@@ -1842,30 +1877,39 @@ static void receive_start_view_change(struct vsr *v,
         return;
     if (message->view > v->status.view || t->round == ROUND_CATCHUP)
         enter_view(v, message->view);
-    if (t->round == ROUND_VIEW && !t->target.active)
-        t->peers[sender].svc = true;
+    if (t->round != ROUND_VIEW || t->target.active)
+        return;
+    const struct vsr_nonce *call = message->body;
+    struct round_peer *peer = &t->peers[sender];
+    /* Which of two runs of a member is the later is unknown, so the last one
+     * heard from counts. A live run repeats its call until it wins. */
+    if (!peer->svc || !vsr_id_equal(peer->call.incarnation, call->incarnation))
+        t->voting = false;
+    if (message->from == v->status.primary &&
+        (!peer->svc || !vsr_nonce_equal(peer->call, *call)))
+        t->dvc_sent = false;
+    peer->svc = true;
+    peer->call = *call;
 }
 
+/* A vote proves something only in the round it was cast for, so one that does
+ * not count changes nothing, the committed floor included. */
 static void receive_do_view_change(struct vsr *v,
                                    const struct vsr_message *message,
                                    uint32_t sender, uint32_t lease)
 {
-    struct vsr_protocol *p = vsr_protocol(v);
     struct vsr_transition *t = transition(v);
-    if (v->status.state == VSR_STATE_RECOVERING ||
-        v->status.state == VSR_STATE_WARMING ||
-        p->epoch.phase == VSR_EPOCH_TRANSFERRING ||
-        vsr_primary(&p->current, message->view) != v->options.replica)
+    const struct vsr_recovery *vote = message->body;
+    const struct vsr_log_state *state = vote->state;
+    struct round_peer *peer = &t->peers[sender];
+    if (t->round != ROUND_VIEW || t->target.active || !t->voting ||
+        message->view != v->status.view || state->view != message->view ||
+        !compatible_offer(v, state) ||
+        !vsr_nonce_equal(vote->nonce, t->view_nonce) ||
+        !vsr_id_equal(state->revision.incarnation, peer->call.incarnation))
         return;
-    const struct vsr_log_state *state = message->body;
-    if (!compatible_offer(v, state) || state->view != message->view)
-        return;
-    if (message->view > v->status.view || t->round == ROUND_CATCHUP)
-        enter_view(v, message->view);
-    if (t->round == ROUND_VIEW && !t->target.active) {
-        t->peers[sender].dvc = true;
-        consider_offer(v, message->from, state, lease, VSR_INDEX_NONE);
-    }
+    peer->dvc = true;
+    consider_offer(v, message->from, state, lease, VSR_INDEX_NONE);
 }
 
 static void receive_start_view(struct vsr *v, const struct vsr_message *message,

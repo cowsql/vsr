@@ -151,10 +151,12 @@ The message bodies follow the type comments of `enum vsr_message_type`:
 
 - PREPARE carries a nonempty batch whose last op is the message number and
   whose `committed` is not above it.
-- PREPARE_OK, COMMIT, START_VIEW_CHANGE and EPOCH_STARTED carry no body;
-  START_VIEW_CHANGE has number zero and EPOCH_STARTED a nonzero one.
-- DO_VIEW_CHANGE and START_VIEW carry a log state whose last op is the
-  message number.
+- PREPARE_OK, COMMIT and EPOCH_STARTED carry no body; EPOCH_STARTED has a
+  nonzero number.
+- START_VIEW_CHANGE carries a nonce, number zero.
+- DO_VIEW_CHANGE carries a nonce and a log state, never absent, whose last op
+  is the message number.
+- START_VIEW carries a log state whose last op is the message number.
 - RECOVERY carries a nonce and no state, number zero. RECOVERY_RESPONSE
   carries a nonce and either no state with number zero or a log state whose
   last op is the number.

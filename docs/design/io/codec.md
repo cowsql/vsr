@@ -138,7 +138,7 @@ supplies.
   - a stream end's `status` is an `enum vsr_io_status`.
 
   Renumbering one of these enums changes the wire.
-- `VSR_IO_WIRE_VERSION` (`include/vsr-io.h`, 1) versions the frame and
+- `VSR_IO_WIRE_VERSION` (`include/vsr-io.h`, 2) versions the frame and
   handshake format. Every frame header carries it.
 
 ### Preamble
@@ -217,14 +217,14 @@ then the body that its type selects.
 | Type | Body after the envelope |
 | --- | --- |
 | PREPARE | `prepare{u64 committed}` (8), ENTRIES |
-| PREPARE_OK, COMMIT, START_VIEW_CHANGE, EPOCH_STARTED | none |
-| DO_VIEW_CHANGE, START_VIEW | LOG_STATE |
-| RECOVERY, RECOVERY_RESPONSE | `recovery{NONCE, u32 flags, u32 reserved}` (32), then LOG_STATE when flags bit 1 is set |
+| PREPARE_OK, COMMIT, EPOCH_STARTED | none |
+| START_VIEW | LOG_STATE |
+| DO_VIEW_CHANGE, RECOVERY, RECOVERY_RESPONSE | `recovery{NONCE, u32 flags, u32 reserved}` (32), then LOG_STATE when flags bit 1 is set |
 | GET_STATE, GET_LOG | `fetch{NONCE, REVISION, u64 first, u64 end, u64 max_bytes, u32 max_entries, u32 reserved}` (80) |
 | NEW_STATE, LOG, STATE_UNAVAILABLE | `state_chunk{NONCE, u64 first, u64 next}` (40), LOG_STATE |
 | START_EPOCH, NEW_EPOCH | EPOCH |
 | CHECKPOINT | CHECKPOINT |
-| READ_PROBE, READ_ACK | NONCE |
+| START_VIEW_CHANGE, READ_PROBE, READ_ACK | NONCE |
 
 Each nested object is a fixed header followed by what it names:
 

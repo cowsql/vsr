@@ -48,7 +48,7 @@
  */
 
 #define VSR_IO_API_VERSION 1u  /* Source API of this header. */
-#define VSR_IO_WIRE_VERSION 1u /* Frame and handshake format between nodes. */
+#define VSR_IO_WIRE_VERSION 2u /* Frame and handshake format between nodes. */
 #define VSR_IO_STORE_FORMAT 1u /* On-disk log format. */
 #define VSR_IO_NO_NODE UINT64_C(0)
 /* "VSRIO" little-endian: the first eight bytes a dialing engine sends on

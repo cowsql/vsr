@@ -67,6 +67,9 @@ int mem_store_validate(struct mem_store *store,
                        const struct vsr_store *transaction);
 int mem_store_sync(struct mem_store *store, uint64_t sequence);
 void mem_store_crash(struct mem_store *store);
+/* A crash that loses the medium: every revision and snapshot registration,
+ * synced ones included. The store is then as it was created. */
+void mem_store_lose(struct mem_store *store);
 void mem_store_reclaim(struct mem_store *store, uint64_t oldest);
 uint64_t mem_store_readable(const struct mem_store *store);
 uint64_t mem_store_durable(const struct mem_store *store);

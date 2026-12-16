@@ -396,7 +396,7 @@ static int recovery_message(struct vsr_validation *v,
             return VSR_EINVAL;
         }
     } else if (recovery->state == NULL) {
-        if (message->number != 0) {
+        if (message->type == VSR_MSG_DO_VIEW_CHANGE || message->number != 0) {
             return VSR_EINVAL;
         }
     } else {
@@ -460,18 +460,14 @@ int vsr_validate_message(struct vsr_validation *v,
         }
         break;
     }
-    case VSR_MSG_START_VIEW_CHANGE:
     case VSR_MSG_PREPARE_OK:
     case VSR_MSG_COMMIT:
     case VSR_MSG_EPOCH_STARTED:
         if (message->body != NULL ||
-            (message->type == VSR_MSG_START_VIEW_CHANGE &&
-             message->number != 0) ||
             (message->type == VSR_MSG_EPOCH_STARTED && message->number == 0)) {
             return VSR_EINVAL;
         }
         break;
-    case VSR_MSG_DO_VIEW_CHANGE:
     case VSR_MSG_START_VIEW: {
         const struct vsr_log_state *state = message->body;
         TRY(log_state(v, state));
@@ -480,6 +476,7 @@ int vsr_validate_message(struct vsr_validation *v,
         }
         break;
     }
+    case VSR_MSG_DO_VIEW_CHANGE:
     case VSR_MSG_RECOVERY:
     case VSR_MSG_RECOVERY_RESPONSE:
         TRY(recovery_message(v, message));
@@ -513,11 +510,16 @@ int vsr_validate_message(struct vsr_validation *v,
         }
         break;
     }
+    case VSR_MSG_START_VIEW_CHANGE:
     case VSR_MSG_READ_PROBE:
     case VSR_MSG_READ_ACK: {
-        const struct vsr_nonce *read = message->body;
-        TRY(OBJECT(v, read, struct vsr_nonce));
-        TRY(nonce(*read));
+        const struct vsr_nonce *drawn = message->body;
+        if (message->type == VSR_MSG_START_VIEW_CHANGE &&
+            message->number != 0) {
+            return VSR_EINVAL;
+        }
+        TRY(OBJECT(v, drawn, struct vsr_nonce));
+        TRY(nonce(*drawn));
         break;
     }
     default:
