@@ -25,7 +25,8 @@
  * byte) and the application's image over a caller stream beside it,
  * RESTORE and INSTALL, and recovery of the anchor's file after a crash
  * (decisions/base-file-at-recovery); durable files and drops over repeated
- * checkpoints; a corrupt source's FETCH completing FAILED, never fencing
+ * checkpoints; a replicated replica's DROP ending without a request, or
+ * under a STOP; a corrupt source's FETCH completing FAILED, never fencing
  * the learner; an outcome the module decides in its prepare waking the
  * loop at once (decisions/snapshot-fetch).
  *
@@ -319,6 +320,58 @@ static void test_sync_drop(void)
     iow_close();
 }
 
+static bool one_file(void *ctx)
+{
+    struct listing files;
+
+    list_clients(ctx, &files);
+    return files.count == 1 && files.temporary == 0;
+}
+
+/* A replicated replica checkpoints twice and then gets no further request.
+ * The DROP of the first checkpoint may have to wait for the store to flush
+ * the second one's PUBLISH (decisions/checkpoint-media-order), which the
+ * write-behind cadence does by itself: the DROP ends and the old file goes
+ * within a flush interval. Stopped right after a PUBLISH instead, with that
+ * DROP still out or not, the replica gets to STOPPED in the same time. */
+static void test_replicated_drop(void)
+{
+    const uint64_t interval = 300 * IOW_MS;
+    const uint64_t slack = 20 * IOW_MS;
+
+    for (uint32_t stopped = 0; stopped < 2; ++stopped) {
+        struct iow_node *n;
+        struct iow_app *app;
+        struct iow_group g;
+
+        iow_open_sim(1, seed(5 + stopped), NULL);
+        iow.durability = VSR_REPLICATED;
+        iow.store.flush_interval_ns = interval;
+        n = iow_node_open(0);
+        app = iow_attach(n, 0, iow_cluster(5), 1, 1, VSR_START_NEW);
+        CHECK(iow_run_until(iow_app_normal, app, 5000 * IOW_MS));
+        memset(&g, 0, sizeof(g));
+        g.count = 1;
+        g.apps[0] = app;
+        iow_group_commit(&g, 3);
+        (void)checkpoint_group(&g);
+        iow_run_for(2 * interval); /* The first is on media. */
+        CHECK(one_file(app) && app->drops == 0);
+        iow_group_commit(&g, 3);
+        (void)checkpoint_group(&g);
+        if (!stopped) {
+            CHECK(iow_run_until(one_file, app, interval + slack));
+            CHECK(app->captures == 2 && app->drops == 1);
+        }
+        iow_core_event(app, VSR_EVENT_STOP, 0, 0, NULL, 0);
+        CHECK(iow_run_until(iow_app_stopped, app, interval + slack));
+        CHECK(app->drops == 1 && one_file(app));
+        iow_detach(app);
+        iow_close_node(n);
+        iow_close();
+    }
+}
+
 /* -------------------------------------------------------------------------
  * A corrupt source (decisions/snapshot-fetch)
  * ---------------------------------------------------------------------- */
@@ -483,6 +536,7 @@ int main(int argc, char **argv)
     setvbuf(stdout, NULL, _IONBF, 0);
     RUN(test_fetch_restore);
     RUN(test_sync_drop);
+    RUN(test_replicated_drop);
     RUN(test_corrupt_source);
     RUN(test_prepare_wake);
 #undef RUN

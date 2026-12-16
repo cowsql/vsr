@@ -3504,6 +3504,77 @@ static void test_write_error(void)
     harness_close();
 }
 
+/* vsr_io_store_media over transactions 1, flushed, and 2, whose write or
+ * whose flush fails (`fail_flush`): a sequence is on media once its flush
+ * completed, or its write in DSYNC mode, and stays so whatever the store's
+ * state; a later one never gets there once the store writes no more, fenced
+ * or memory-only. */
+static void media_case(uint8_t sync_mode, uint8_t on_write_error,
+                       bool fail_flush)
+{
+    struct config c = base_config();
+    uint64_t sync_op;
+
+    c.sync_mode = sync_mode;
+    c.on_write_error = on_write_error;
+    harness_open(&c);
+    CHECK(vsr_io_store_media(h.store, 0) == VSR_IO_OK);
+    harness_start(VSR_START_NEW);
+    CHECK(vsr_io_store_media(h.store, 0) == VSR_IO_OK);
+    CHECK(vsr_io_store_media(h.store, 1) == VSR_IO_RETRY);
+    CHECK(vsr_io_store_media(h.store, UINT64_MAX) == VSR_IO_RETRY);
+    /* Stored, then written. */
+    expect_completion(submit(txn_append(1, 1, 50)), VSR_IO_OK);
+    CHECK(harness_prepare() == 1);
+    CHECK(vsr_io_store_media(h.store, 1) == VSR_IO_RETRY);
+    harness_complete(pending_of(VSR_IO_SQE_WRITE));
+    CHECK(h.store->written == 1);
+    CHECK(vsr_io_store_media(h.store, 1) ==
+          (sync_mode == VSR_IO_SYNC_DSYNC ? VSR_IO_OK : VSR_IO_RETRY));
+    /* Flushed. */
+    sync_op = submit_sync(1);
+    harness_run();
+    expect_completion(sync_op, VSR_IO_OK);
+    CHECK(vsr_io_store_media(h.store, 1) == VSR_IO_OK);
+    CHECK(vsr_io_store_media(h.store, 2) == VSR_IO_RETRY);
+    CHECK(vsr_io_store_media(h.store, UINT64_MAX) == VSR_IO_RETRY);
+    /* The error. */
+    expect_completion(submit(txn_append(2, 1, 50)), VSR_IO_OK);
+    if (fail_flush) {
+        harness_run();
+        CHECK(h.store->written == 2);
+        sync_op = submit_sync(2);
+        harness_poll();
+        CHECK(harness_prepare() == 1);
+        harness_complete_with(pending_of(VSR_IO_SQE_FSYNC), -EIO);
+        expect_completion(sync_op, VSR_IO_FAILED);
+    } else {
+        CHECK(harness_prepare() == 1);
+        harness_complete_with(pending_of(VSR_IO_SQE_WRITE), -EIO);
+    }
+    CHECK(h.store->error == -EIO);
+    CHECK(h.store->state == (on_write_error == VSR_IO_WRITE_ERROR_CONTINUE
+                                 ? VSR_IO_STORE_READY
+                                 : VSR_IO_STORE_FAILED));
+    CHECK(vsr_io_store_media(h.store, 0) == VSR_IO_OK);
+    CHECK(vsr_io_store_media(h.store, 1) == VSR_IO_OK);
+    CHECK(vsr_io_store_media(h.store, 2) == VSR_IO_FAILED);
+    CHECK(vsr_io_store_media(h.store, UINT64_MAX) == VSR_IO_FAILED);
+    harness_close();
+}
+
+static void test_media(void)
+{
+    static const uint8_t policies[2] = {VSR_IO_WRITE_ERROR_FENCE,
+                                        VSR_IO_WRITE_ERROR_CONTINUE};
+
+    for (uint32_t p = 0; p < 2; ++p) {
+        media_case(VSR_IO_SYNC_FDATASYNC, policies[p], false);
+        media_case(VSR_IO_SYNC_FDATASYNC, policies[p], true);
+        media_case(VSR_IO_SYNC_DSYNC, policies[p], false);
+    }
+}
+
 /* A short write is an error too. */
 static void test_short_write(void)
 {
@@ -8676,6 +8747,7 @@ int VSR_STORE_TESTS_MAIN(int argc, char **argv)
     RUN(test_idle_superblock);
     RUN(test_replicated_flush);
     RUN(test_write_error);
+    RUN(test_media);
     RUN(test_short_write);
     RUN(test_close);
     RUN(test_empty_index);

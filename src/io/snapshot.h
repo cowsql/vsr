@@ -40,8 +40,12 @@
  *            verification, else the source's END status, CORRUPT reading as
  *            FAILED. A FETCH of an id already held transfers nothing and is
  *            forwarded at once.
- *   DROP     Forwards; on the caller's completion unlinks clients-<id>
- *            (not while a served stream still reads it) and completes.
+ *   DROP     Holds the op until the store revision the task names is on
+ *            media (vsr_io_store_media; decisions/checkpoint-media-order),
+ *            then forwards; on the caller's completion unlinks clients-<id>
+ *            (not while a served stream still reads it) and completes. When
+ *            the store stops writing first, completes OK without the caller
+ *            and keeps the file.
  *
  * The module also serves the source side of library streams (opening the
  * file and feeding FILE writes to the stream module) and loads base files
@@ -54,7 +58,7 @@
  * the core's local holds (core.limits.transfers + 4 entries); an entry is
  * created by CAPTURE, by FETCH, by a base load (a recovered anchor, which
  * the core holds after RECOVERY, or a RESTORE's file) or for the duration
- * of a DROP of an id it did not hold; it is freed by a DROP's unlink, by a
+ * of a DROP of an id it did not hold; it is freed by a DROP's job, by a
  * failed CAPTURE or FETCH once its file is gone, and by a failed base load
  * of an entry with no file on disk.
  *
@@ -99,7 +103,8 @@ enum vsr_io_snapshot_job {
     VSR_IO_SNAPSHOT_JOB_LOAD,    /* Base load: open, statx, reads. */
     VSR_IO_SNAPSHOT_JOB_FETCH,   /* Open .tmp, chunk writes, rename. */
     VSR_IO_SNAPSHOT_JOB_SYNC,    /* (Open,) fdatasync, (close,) fsync dir. */
-    VSR_IO_SNAPSHOT_JOB_DROP,    /* Close the kept slot, unlink. */
+    VSR_IO_SNAPSHOT_JOB_DROP,    /* Close the kept slot, unlink (unless the
+                                    file is kept). */
     VSR_IO_SNAPSHOT_JOB_RELEASE  /* Close a kept slot no longer needed. */
 };
 
@@ -115,7 +120,8 @@ struct vsr_io_snapshot {
     uint64_t forwarded;    /* Op id forwarded to the caller (the core's own
                            id), or 0. */
     uint32_t op_type;      /* VSR_OP_SNAPSHOT_* of `op`. */
-    uint32_t forward_due;  /* The op is still to be forwarded (poll). */
+    uint32_t forward_due;  /* The op is still to be forwarded (poll); a
+                              DROP waits for the media too. */
     int32_t caller_status; /* Caller's half; -1 while outstanding. */
     int32_t library_status; /* Library's half; -1 while outstanding. */
     int32_t file_slot;      /* Engine file slot the entry keeps open (the
@@ -125,8 +131,15 @@ struct vsr_io_snapshot {
     uint32_t step;          /* Private step of the job. */
     uint32_t fileop;        /* File operation in flight, or NONE. */
     uint32_t tmp_slot;      /* Engine file slot the job opened, or NONE. */
-    uint32_t unlink_due;    /* DROP done at the caller; unlink once no
-                               reader remains. */
+    uint32_t unlink_due;    /* DROP done at the caller, or given up; its
+                               job starts once no reader remains. */
+    uint32_t keep_file;     /* DROP given up: the store stopped writing
+                               before its revision was on media. Its job
+                               closes the kept slot and unlinks nothing. */
+    uint32_t unrecorded;    /* CAPTURE, or FETCH that transfers, taken once
+                               the store wrote no more: nothing on media
+                               names the snapshot, so its DROP never
+                               waits. */
     uint32_t on_disk;       /* clients-<id> exists (created, renamed or
                                found by a load), or while FETCHING its .tmp
                                does; 0 once unlinked. */
@@ -283,7 +296,9 @@ void vsr_io_snapshots_init(struct vsr_io_snapshots *snapshots, void *memory,
  * checkpoint deep-copied into an engine lease region (the core retains it
  * under that lease until its RELEASE op); every other completion carries
  * no data and no lease. A DROP of an id the registry does not hold is
- * forwarded like any other and unlinks clients-<id> if it exists. */
+ * handled like any other and unlinks clients-<id> if it exists. A DROP is
+ * forwarded once task.sequence is on media, and completed OK with nothing
+ * deleted if the store stops writing before. */
 int vsr_io_snapshots_capture(struct vsr_io *io, uint32_t replica, uint64_t op,
                              const struct vsr_snapshot_task *task);
 int vsr_io_snapshots_sync(struct vsr_io *io, uint32_t replica, uint64_t op,

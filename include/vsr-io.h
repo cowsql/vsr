@@ -681,8 +681,13 @@ int vsr_io_run(struct vsr_io *io, const struct vsr_io_hooks *hooks);
  * that fail verification, else the source's END status, CORRUPT reading as
  * FAILED); SNAPSHOT_SYNC and SNAPSHOT_DROP are forwarded and completed to
  * the core when the file is durable, or unlinked, and the caller completed.
- * A DROP whose file a served stream still reads completes at the caller's
- * completion, and the file is unlinked after the stream ends.
+ * A DROP is forwarded only once the store revision its task names is on
+ * media, since a crash before that can bring back a log that still needs
+ * the snapshot: in VSR_REPLICATED mode, up to a flush interval later. If the
+ * store stops writing first, it completes without the caller, and both
+ * halves' files stay. A DROP whose file a served stream still reads
+ * completes at the caller's completion, and the file is unlinked after the
+ * stream ends.
  * SNAPSHOT_INSTALL is forwarded unchanged.
  * ---------------------------------------------------------------------- */
 

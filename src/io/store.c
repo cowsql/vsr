@@ -4775,6 +4775,16 @@ void vsr_io_store_status(const struct vsr_io_store *store,
     status->error = store->error;
 }
 
+int32_t vsr_io_store_media(const struct vsr_io_store *store, uint64_t sequence)
+{
+    if (sequence <= durable_now(store)) {
+        return VSR_IO_OK;
+    }
+    return store->state == VSR_IO_STORE_FAILED || memory_only(store)
+               ? VSR_IO_FAILED
+               : VSR_IO_RETRY;
+}
+
 /* -------------------------------------------------------------------------
  * RECLAIM and freeing (store-format.md, "Freeing")
  * ---------------------------------------------------------------------- */
