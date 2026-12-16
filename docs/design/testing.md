@@ -94,7 +94,7 @@ The H, S, W, E, F and X oracles that this doc cites are in
 | Integration, I/O | `uring_smoke`, `uring_refusals`, `executor_conformance` | `faulty_executor` | its own checks; E1 to E3 |
 | I/O world | `engine`, `streams`, `snapshots`, `crash_points`, `uring_faults`; `regression/compare_load_order` | `io_world` | W1 to W7 |
 | Regression | `REGRESSION_TESTS`, `tests/regression/` | `memory_cluster`, `io_world` or none | the harness's, plus the test's own |
-| Seeded scheduler | `FUZZY_TESTS`: `cluster`, `cluster_extended` | `tests/fuzzy/scenario.c` over `memory_cluster` | H1 to H11, S1 to S7 |
+| Seeded scheduler | `FUZZY_TESTS`: `cluster`, `cluster_extended`, `cluster_late_votes`, `cluster_late_membership` | `tests/fuzzy/scenario.c` over `memory_cluster` | H1 to H11, S1 to S7 |
 | libFuzzer | `make fuzz`: `checked`, `validation`, `cluster_fuzz`, `frame`, `entry`, `recovery` | libFuzzer | F1 to F6 |
 | Benchmark | `make benchmark`: `tests/benchmark/core` | `memory_cluster` | H1 to H11, untimed; no thresholds |
 | Examples | `examples/*` in `TESTS` | `memory_cluster`, `examples/kv.c` | H1 to H11, X1 |
@@ -158,9 +158,23 @@ RETRY whenever its destination is dead, and once in 32 otherwise; the fair
 runs of `mem_cluster_run`, in the warm start and the liveness check,
 complete every SEND OK. Every command it submits is 32 bytes in two spans.
 The profile flags of `tests/README.md` add warm starts, minimum budgets,
-partitions, harsh crashes, I/O faults, membership changes and reads.
-`make check` runs `cluster` (32 seeds, profile 0) and `cluster_extended`
-(16 seeds, profile 93), each 600 steps; "Campaigns" below covers the rest.
+partitions, harsh crashes, I/O faults, membership changes, reads and late
+votes. `make check` runs `cluster` (32 seeds, profile 0), `cluster_extended`
+(16 seeds, profile 93), `cluster_late_votes` (16 seeds, profile 128) and
+`cluster_late_membership` (5 seeds, profile 160), each 600 steps; "Campaigns"
+below covers the rest.
+
+A vote that outlives its sender's crash does harm only after a long and
+exact schedule: the sender recovers below the view it voted for, commits
+there, and the primary of that view still gathers votes. Flag `128` therefore
+keeps such messages in flight and steers: one event in three looks at the
+members and takes the next step of that schedule, always one that the
+network, the clocks or the failure budget allow. With the round's nonce no
+longer compared in `receive_do_view_change`, about one seed in five fails at
+profile 128 and 600 steps, with three members and, far more seldom, with five,
+in both durability modes. The comparison of the run matters only with five
+members, in a schedule the flag has not found; `tests/regression/late_vote`
+pins it.
 
 **libFuzzer targets** need a build configured with `--enable-fuzzing`;
 `make fuzz` seeds the corpora, then runs each target for `FUZZ_RUNS`
@@ -185,7 +199,7 @@ key-value application of `examples/kv.c`. `make check` runs them as tests.
 | I/O integration | The ring executor on this kernel; the executor contract identically over the simulation and the ring | Kernels other than the runner's; the rows that skip (open/test-ring-conformance-skips); NAPI on a device (open/test-uring-napi-device) |
 | I/O world | The engine, store, links, streams and snapshots composed with real cores, exactly once and on one history, over the simulation and over real rings; a replica starts from what a crash at any disk record of its life, or of a fetch, leaves | Unscripted engine schedules (open/test-io-cluster-scheduler); the client library against engines |
 | Regression | Each reproduced bug stays fixed, or stays reproduced while open | Anything beyond its scenario |
-| Seeded scheduler | Safety under random schedules and faults, and convergence once faults cease, for the seeds and profiles run | Correctness beyond the seeds explored; real I/O; flags `2` and `32` in `make check` (they run in campaigns) |
+| Seeded scheduler | Safety under random schedules and faults, and convergence once faults cease, for the seeds and profiles run | Correctness beyond the seeds explored; real I/O; in `make check`, flag `2`, and flag `32` beyond five seeds (they run in campaigns); that a vote comes from the run that called, which `late_vote` pins |
 | libFuzzer | The validator, the checked arithmetic, the decoders, recovery and the scheduler take arbitrary input without a crash, and agree with their oracles | Anything in `make check` or CI: `make fuzz` runs by hand |
 | Benchmark | Nothing: it measures | Any performance bound (open/test-core-measurement) |
 | Examples | The documented walkthroughs run as narrated | Coverage beyond them |
@@ -221,7 +235,9 @@ run on every action of every scheduler run and of every test over
 | --- | --- | --- |
 | Message loss, duplication, reordering | Covered | Scheduler, every profile (`drop`, `duplicate`, `deliver` actions) |
 | Partitions | Covered | Scheduler flag `4` |
-| Concurrent view changes and recovery; recovery during view change | Covered | Scheduler flag `8` (crashes in VIEW_CHANGE, RECOVERING, TRANSITIONING, up to `f` down); `view_change_edges` (`recovering_primary`, `restart_while_recovering`, `skew_and_interrupt`); `transitions`; regressions `review_epoch_recovery_vote`, `epoch_announcement_recovery` |
+| Concurrent view changes and recovery; recovery during view change | Covered | Scheduler flag `8` (crashes in VIEW_CHANGE, RECOVERING, TRANSITIONING, up to `f` down) and `128` (votes and calls that outlive their sender's state); `view_change_edges` (`recovering_primary`, `restart_while_recovering`, `skew_and_interrupt`); `transitions`; regressions `review_epoch_recovery_vote`, `epoch_announcement_recovery`, `late_vote` (votes and calls of runs that lost their state), `recovery_before_boundary` (recovery of a log that ends in a RECONFIGURE, undecided or committed) |
+| Restart without state of a replica that a RECONFIGURE admitted | Covered | Regression `admitted_recovery` (both policies, an outdated replicated store, a second restart, epochs in between, a crash after each effect of the handoff). With flags `32` and `128` the scheduler reaches it, and in about one seed in 30 of profile 160 the debt changes the schedule; without it, seed 1583 fails S3 |
+| A witness that loses its state while only the primary holds the committed prefix | Covered | Regression `witness_recovery` (both policies; three members and five, a demoted member, a lost image); scheduler seeds 2938 of profile 221 and 6453 and 9424 of 128, which fail S6 without the wait |
 | Crash injection at transaction and checkpoint boundaries | Covered | `lifecycle` `append_crashes` (crash before the STORE executes, after it is readable but unacknowledged, after it is durable but unacknowledged) and `snapshot_crashes` (four stages around CAPTURE and SNAPSHOT_SYNC); scheduler crashes at any action, with the host discarding non-durable revisions and snapshots (`mem_store_crash`); on real stores, `integration/crash_points` (a crash at every record of a cluster of one, in each durability and sync mode, and of a member's FETCH, losing the writes and names no fsync covers) |
 | Reordered effect completions | Covered | Scheduler separates `execute` from `complete` and picks effects at random; `normal_contract` `reversed_stores` |
 | Deadlines that bring work, whatever is outstanding | Covered | H11 on every step, so in every scheduler profile; regression `held_store_deadline` (each kind of round with its STORE held, past `view_timeout_ns` too); `view_change_edges` (`held_load_deadline`, `silent_primary`); `offers` `retry_without_slot`; `clients` `batch_delay_without_slot`; `dead_backup_apply` (the boundary's wait) |
@@ -255,10 +271,10 @@ header and replay command of each failing seed and a pass/fail summary, and
 exits nonzero on any failure. Replay one seed with `trace` in place of
 `quiet`.
 
-`make check` runs only profiles 0 and 93. The campaigns below exercise
-flags `2` and `32`, and more seeds and steps, outside `make check` to bound
-its time. Rerun them, from a build directory, after a change to the core
-(`src/*.c`):
+`make check` runs only profiles 0, 93, 128 and 160. The campaigns below
+exercise flag `2`, and flag `32` and the others for more seeds and steps,
+outside `make check` to bound its time. Rerun them, from a build directory,
+after a change to the core (`src/*.c`):
 
 | Command (`./tests/fuzzy/cluster ...`) | Seeds |
 | --- | --- |
@@ -267,11 +283,17 @@ its time. Rerun them, from a build directory, after a change to the core
 | `1 1 600 quiet 34 100` | 100 |
 | `1 1 2000 quiet 2 32` | 32 |
 | `1 1 600 quiet P 32` for `P` in 2, 3, 32, 127 | 32 each |
+| `1 1 600 quiet P 1000` for `P` in 128, 130, 221 | 1000 each |
 | `1000 1 600 quiet P 1000` for `P` in 2, 3, 6, 7 | 1000 each |
 | `1 1 2000 quiet P 150` for `P` in 6, 7 | 150 each |
 
 A failing seed becomes a regression test. Until one fixes it, it is an open
 record (`docs/design/README.md` "Open problems").
+
+Flags `32` and `128` together are not in the table: about two fifths of
+their seeds at profile 160, and a quarter at 255, reach open problems of the epoch
+handoff, whose records name a replay. Nearly all of those are groups that
+don't converge once the faults cease, so the steps before them are checked.
 
 ## Edges
 

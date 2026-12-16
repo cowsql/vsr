@@ -85,6 +85,15 @@ void mem_cluster_duplicate(struct mem_cluster *cluster, size_t index);
  * Returns the actions taken. Does not advance logical time. */
 size_t mem_cluster_run(struct mem_cluster *cluster, size_t budget);
 void mem_node_crash(struct mem_node *node);
+/* Flushes what a live node has written so far, though the core didn't ask for
+ * it, as it never does under VSR_REPLICATED: a later crash leaves at least this
+ * in its store and its snapshots. */
+void mem_node_flush(struct mem_node *node);
+/* The disk of a crashed node is lost: its store and its snapshots are empty
+ * at the next restart, synced or not. The cluster's record of what the node
+ * applied and committed stays, so the oracles still compare it. Call it
+ * between mem_node_crash and mem_node_restart; it aborts on a live node. */
+void mem_node_lose_disk(struct mem_node *node);
 int mem_node_restart(struct mem_node *node, struct vsr_id incarnation);
 uint64_t mem_node_applied(const struct mem_node *node);
 uint64_t mem_node_checksum(const struct mem_node *node);

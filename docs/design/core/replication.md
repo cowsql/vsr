@@ -2,7 +2,7 @@
 
 Covers: `src/protocol.c`, `src/protocol.h`
 Contract: `include/vsr.h`; docs/design/model.md "Replication and recovery", "Storage and application state", "Client and read semantics", "Memory, scheduling, and failure"; docs/protocol.md "Authority and quorums", "Preparation and view change", "Restart and persistence"; docs/vsr-api.md "Driving the core", "Requests, replies, and reads", "Indexed storage"
-Tests: `tests/unit/inline_members.c`, `tests/integration/replication.c`, `tests/integration/normal_contract.c`, `tests/integration/clients.c`, `tests/integration/failures.c`, `tests/integration/lifecycle.c`, `tests/regression/lagging_reload.c`, `tests/regression/pressure_reload.c`, `tests/regression/trim_resend.c`, `tests/regression/reply_restore.c`, `tests/regression/restore_client_load.c`, `tests/regression/view_change_minimum.c`, `tests/regression/dead_backup_apply.c`, `tests/fuzzy/cluster.c`
+Tests: `tests/unit/inline_members.c`, `tests/integration/replication.c`, `tests/integration/normal_contract.c`, `tests/integration/clients.c`, `tests/integration/failures.c`, `tests/integration/lifecycle.c`, `tests/regression/lagging_reload.c`, `tests/regression/load_across_epochs.c`, `tests/regression/pressure_reload.c`, `tests/regression/trim_resend.c`, `tests/regression/reply_restore.c`, `tests/regression/restore_client_load.c`, `tests/regression/view_change_minimum.c`, `tests/regression/dead_backup_apply.c`, `tests/fuzzy/cluster.c`
 
 ## Purpose
 
@@ -312,8 +312,10 @@ SEND also rewinds `sent` and marks the heartbeat due.
 previous one when it names one, into the module's own arrays, finds the
 replica's index, updates the status (configuration, epoch, transition op,
 primary) and resets every peer: its id, a heartbeat due, no `retry_at`, and
-all progress and `sending` cleared, with the cursor at the first. A new
-epoch clears `proposed_boundary` and changes the history generation. `vsr_protocol_normal` enters NORMAL: it
+all progress and `sending` cleared, with the cursor at the first and no
+longer due back at the peer of an outstanding log load. A new epoch clears
+`proposed_boundary` and changes the history generation.
+`vsr_protocol_normal` enters NORMAL: it
 marks boot READY, sets `last_normal_view` to the view, finds the primary,
 resets the peers' progress and re-arms the timers, sets the replica's own
 `prepared` to `stable_end - 1` when it is a member, and calls
@@ -373,8 +375,8 @@ completion once the replica is RETIRED.
   `vsr_protocol_configuration`, persists epoch records through
   `vsr_protocol_hard` and `vsr_protocol_store`, sends through
   `vsr_protocol_emit`, and calls `vsr_protocol_normal` when a member
-  finishes installing an epoch. It also writes the epoch's phase and
-  membership, `self`, `last_normal_view`, `hard_sequence`, `hard_dirty` and
+  finishes installing an epoch. It also writes the epoch's phase, the
+  previous membership, `last_normal_view`, `hard_sequence`, `hard_dirty` and
   `replay` directly. It receives commit notifications, vetoes
   application per entry (`vsr_extension_apply_allowed`), answers
   `vsr_epochs_ready` for CHECK_EPOCH replies, and is told of each entry into
@@ -448,6 +450,8 @@ commitment is inconsistent storage.
 - `tests/integration/lifecycle.c`: every operation reached through protocol
   work, under STOP and failure; crashes between STORE and SYNC.
 - `tests/regression/lagging_reload.c`: a log load serves its peer first.
+- `tests/regression/load_across_epochs.c`: a log load that outlives its
+  configuration leaves the new group's cursor alone.
 - `tests/regression/pressure_reload.c`: pressure relief waits for an idle
   poll.
 - `tests/regression/trim_resend.c`: loads stay above `readable_begin`, and a

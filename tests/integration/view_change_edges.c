@@ -34,6 +34,8 @@ struct group {
     uint32_t count_type; /* Delivered messages of this type from count_from */
     uint64_t count_from; /* are tallied in counted; UINT32_MAX disables. */
     size_t counted;
+    struct vsr_nonce called; /* By the last START_VIEW_CHANGE of replica 2, */
+    size_t calls;            /* and how many it sent, under calls_filter. */
 };
 
 static struct vsr_status status(struct mem_node *node)
@@ -84,6 +86,19 @@ static size_t find_message(const struct group *g, uint32_t type, uint64_t from,
         if (m->type == type && (from == 0 || m->from == from) &&
             (to == 0 || destination == to))
             return i;
+    }
+    return SIZE_MAX;
+}
+
+static size_t find_last_message(const struct group *g, uint32_t type,
+                                uint64_t from, uint64_t to)
+{
+    for (size_t i = mem_cluster_messages(g->cluster); i > 0; i--) {
+        uint64_t destination;
+        const struct vsr_message *m =
+            mem_cluster_message(g->cluster, i - 1, &destination);
+        if (m->type == type && m->from == from && destination == to)
+            return i - 1;
     }
     return SIZE_MAX;
 }
@@ -266,6 +281,18 @@ static struct vsr_message control(uint64_t from, uint32_t type, uint64_t view,
     return (struct vsr_message){{1, 1}, 0, view, from, type, 0, number, NULL};
 }
 
+/* What the first run of a replica sends on entering its first view: mem_options
+ * gives that run the incarnation {replica, 1}. */
+static struct vsr_message call(uint64_t from, uint64_t view)
+{
+    static const struct vsr_nonce nonces[] = {
+        {{1, 1}, 1}, {{2, 1}, 1}, {{3, 1}, 1}, {{4, 1}, 1}, {{5, 1}, 1}};
+    struct vsr_message message =
+        control(from, VSR_MSG_START_VIEW_CHANGE, view, 0);
+    message.body = &nonces[(from - 1) % MAX_NODES];
+    return message;
+}
+
 static void restart(struct group *g, uint32_t index, uint64_t generation)
 {
     struct mem_node *node = g->nodes[index];
@@ -355,8 +382,7 @@ static void timers_wait_for_origin(void)
     struct group g = create(3, VSR_DURABLE, false, NULL);
     boot(&g);
     g.drop_from = 2;
-    const struct vsr_message change =
-        control(3, VSR_MSG_START_VIEW_CHANGE, 1, 0);
+    const struct vsr_message change = call(3, 1);
     inject(g.nodes[1], &change);
     drive(&g);
     CHECK(healthy(g.nodes[1]).state == VSR_STATE_VIEW_CHANGE);
@@ -503,7 +529,8 @@ static enum verdict tie_filter(struct group *g, const struct vsr_message *m,
  * Ties describe the same history; choosing the lowest source ID makes fetch
  * scheduling deterministic." The primary of view 4 (replica 5) receives the
  * offer of replica 4 first, then replica 3's equal offer, and fetches the
- * selected log from replica 3. */
+ * selected log from replica 3. Each further START_VIEW_CHANGE started another
+ * voting round, so only a replica's last vote counts. */
 static void lowest_source_wins(void)
 {
     struct group g = create(5, VSR_DURABLE, true, NULL);
@@ -513,8 +540,7 @@ static void lowest_source_wins(void)
     g.filter = tie_filter;
     g.phase = 1;
     for (uint32_t i = 0; i < 5; i++) {
-        const struct vsr_message change =
-            control(i == 0 ? 2 : 1, VSR_MSG_START_VIEW_CHANGE, 4, 0);
+        const struct vsr_message change = call(i == 0 ? 2 : 1, 4);
         inject(g.nodes[i], &change);
     }
     drive(&g);
@@ -523,11 +549,11 @@ static void lowest_source_wins(void)
         CHECK(healthy(g.nodes[i]).primary == 5);
         CHECK(healthy(g.nodes[i]).state == VSR_STATE_VIEW_CHANGE);
     }
-    size_t index = find_message(&g, VSR_MSG_DO_VIEW_CHANGE, 4, 5);
+    size_t index = find_last_message(&g, VSR_MSG_DO_VIEW_CHANGE, 4, 5);
     CHECK(index != SIZE_MAX && mem_cluster_deliver(g.cluster, index));
     drive(&g);
     CHECK(find_message(&g, VSR_MSG_GET_LOG, 5, 0) == SIZE_MAX);
-    index = find_message(&g, VSR_MSG_DO_VIEW_CHANGE, 3, 5);
+    index = find_last_message(&g, VSR_MSG_DO_VIEW_CHANGE, 3, 5);
     CHECK(index != SIZE_MAX && mem_cluster_deliver(g.cluster, index));
     drive(&g);
     CHECK(find_message(&g, VSR_MSG_GET_LOG, 5, 3) != SIZE_MAX);
@@ -552,8 +578,7 @@ static void view_domain_exhausted(void)
     struct group g = create(3, VSR_DURABLE, true, NULL);
     boot(&g);
     g.drop_from = 1;
-    const struct vsr_message change =
-        control(2, VSR_MSG_START_VIEW_CHANGE, UINT64_MAX - 1, 0);
+    const struct vsr_message change = call(2, UINT64_MAX - 1);
     inject(g.nodes[0], &change);
     drive(&g);
     CHECK(healthy(g.nodes[0]).state == VSR_STATE_VIEW_CHANGE);
@@ -792,10 +817,10 @@ static void ignored_messages(void)
     struct group g = create(3, VSR_DURABLE, true, NULL);
     boot(&g);
     struct vsr_message messages[5];
-    messages[0] = control(2, VSR_MSG_START_VIEW_CHANGE, 1, 0);
+    messages[0] = call(2, 1);
     messages[0].cluster = (struct vsr_id){9, 9};
-    messages[1] = control(99, VSR_MSG_START_VIEW_CHANGE, 1, 0);
-    messages[2] = control(1, VSR_MSG_START_VIEW_CHANGE, 1, 0);
+    messages[1] = call(99, 1);
+    messages[2] = call(1, 1);
     messages[3] = control(3, VSR_MSG_COMMIT, 0, 5);
     messages[4] = control(2, VSR_MSG_PREPARE_OK, 7, 0);
     for (size_t i = 0; i < 5; i++) {
@@ -898,6 +923,165 @@ static void restart_while_recovering(void)
     g.phase = 2;
     settle(&g, UINT32_MAX, all_applied_one);
     CHECK(mem_node_history(g.nodes[2], 1)->request.client.hi == 100);
+    mem_cluster_destroy(g.cluster);
+}
+
+/* Nothing arrives but what the test injects; replica 2's calls are noted. */
+static enum verdict calls_filter(struct group *g, const struct vsr_message *m,
+                                 uint64_t to)
+{
+    (void)to;
+    if (m->type == VSR_MSG_START_VIEW_CHANGE && m->from == 2) {
+        g->called = *(const struct vsr_nonce *)m->body;
+        g->calls++;
+    }
+    return DROP;
+}
+
+static bool same_nonce(struct vsr_nonce a, struct vsr_nonce b)
+{
+    return memcmp(&a, &b, sizeof(a)) == 0;
+}
+
+/* A START_VIEW_CHANGE for view 1 from one run of a replica, at replica 2. */
+static void call_from(struct group *g, uint64_t from, uint64_t run,
+                      uint64_t counter)
+{
+    const struct vsr_nonce nonce = {{from, run}, counter};
+    struct vsr_message message = control(from, VSR_MSG_START_VIEW_CHANGE, 1, 0);
+    message.body = &nonce;
+    inject(g->nodes[1], &message);
+    drive(g);
+}
+
+/* A DO_VIEW_CHANGE from one run of a replica, at replica 2. One that counts
+ * offers the empty log that every member has. One that must not count claims
+ * two entries, one of them committed: considered at all, it would be fetched
+ * from a replica that never answers, or would raise the committed floor past
+ * the log selected and fail the new primary. */
+static void vote_from(struct group *g, uint64_t from, uint64_t run,
+                      uint64_t view, struct vsr_nonce nonce, bool counts)
+{
+    const struct vsr_membership membership = {0, g->members, g->count,
+                                              (g->count - 1) / 2};
+    const struct vsr_epoch epoch = {&membership, NULL, 0, VSR_EPOCH_STEADY, 0};
+    const struct vsr_log_state state = {.revision = {{from, run}, 9},
+                                        .view = view,
+                                        .committed = counts ? 0 : 1,
+                                        .log_begin = 1,
+                                        .log_end = counts ? 1 : 3,
+                                        .epoch = &epoch};
+    const struct vsr_recovery vote = {nonce, &state};
+    struct vsr_message message =
+        control(from, VSR_MSG_DO_VIEW_CHANGE, view, state.log_end - 1);
+    message.body = &vote;
+    inject(g->nodes[1], &message);
+    drive(g);
+}
+
+static void still_voting(const struct group *g)
+{
+    const struct vsr_status s = healthy(g->nodes[1]);
+    CHECK(s.state == VSR_STATE_VIEW_CHANGE && s.view == 1 && s.primary == 2);
+}
+
+/* docs/protocol.md "Preparation and view change": "A vote counts only when it
+ * echoes the round's nonce and comes from the run whose call the primary
+ * holds; any other is dropped and changes nothing." and "It starts a round when
+ * it holds calls from `q` members, its own included, and again whenever it then
+ * receives a call from a further member, or from another run of a member whose
+ * call it holds." Replica 2 leads view 1 of five members, so q is three. */
+static void votes_in_rounds(void)
+{
+    struct group g = create(5, VSR_DURABLE, true, NULL);
+    boot(&g);
+    g.filter = calls_filter;
+
+    /* Two calls held: no vote counts, whatever it echoes. */
+    call_from(&g, 3, 1, 1);
+    still_voting(&g);
+    const struct vsr_nonce entered = g.called;
+    vote_from(&g, 3, 1, 1, entered, false);
+    vote_from(&g, 4, 1, 1, entered, false);
+    still_voting(&g);
+
+    /* The third starts a round: every member is called again. */
+    size_t calls = g.calls;
+    call_from(&g, 4, 1, 1);
+    const struct vsr_nonce first = g.called;
+    CHECK(!same_nonce(first, entered) && g.calls == calls + 4);
+    vote_from(&g, 3, 1, 1, entered, false);
+    vote_from(&g, 3, 2, 1, first, false);
+    vote_from(&g, 4, 1, 1, (struct vsr_nonce){{2, 2}, first.counter}, false);
+    vote_from(&g, 5, 1, 1, first, false); /* No call of replica 5 is held. */
+    still_voting(&g);
+    /* One vote short of the quorum. */
+    vote_from(&g, 3, 1, 1, first, true);
+    vote_from(&g, 3, 1, 1, first, true);
+    still_voting(&g);
+
+    /* The same run calling again changes nothing. */
+    calls = g.calls;
+    call_from(&g, 4, 1, 2);
+    call_from(&g, 3, 1, 1);
+    CHECK(same_nonce(g.called, first) && g.calls == calls);
+
+    /* A further member: the vote of replica 3 is forgotten, and a vote for the
+     * earlier round comes too late. */
+    call_from(&g, 5, 1, 1);
+    const struct vsr_nonce second = g.called;
+    CHECK(!same_nonce(second, first) && g.calls == calls + 4);
+    vote_from(&g, 5, 1, 1, first, false);
+    vote_from(&g, 4, 1, 1, second, true);
+    still_voting(&g);
+
+    /* Another run of replica 3: the same, and its earlier run has no vote. */
+    call_from(&g, 3, 2, 1);
+    const struct vsr_nonce third = g.called;
+    CHECK(!same_nonce(third, second) && g.calls == calls + 8);
+    vote_from(&g, 5, 1, 1, second, false);
+    vote_from(&g, 3, 1, 1, third, false);
+    vote_from(&g, 4, 1, 1, third, true);
+    still_voting(&g);
+    vote_from(&g, 3, 2, 1, third, true);
+    const struct vsr_status s = healthy(g.nodes[1]);
+    CHECK(s.state == VSR_STATE_NORMAL && s.view == 1 && s.primary == 2);
+    CHECK(s.committed == 0);
+    mem_cluster_destroy(g.cluster);
+}
+
+/* docs/design/core/transition.md "The view-change round": "DO_VIEW_CHANGE never
+ * moves the replica." Replica 2 leads views 1 and 6 of five members. */
+static void vote_moves_nobody(void)
+{
+    const struct vsr_nonce nonce = {{2, 1}, 1};
+    struct group g = create(5, VSR_DURABLE, true, NULL);
+    boot(&g);
+    g.filter = calls_filter;
+    for (uint64_t view = 0; view <= 7; view++) {
+        vote_from(&g, 3, 1, view, nonce, false);
+        const struct vsr_status s = healthy(g.nodes[1]);
+        CHECK(s.state == VSR_STATE_NORMAL && s.view == 0 && s.primary == 1);
+    }
+
+    /* Nor in a catch-up, which a call of any view would end. */
+    const struct vsr_message ahead = control(1, VSR_MSG_COMMIT, 0, 5);
+    inject(g.nodes[1], &ahead);
+    drive(&g);
+    CHECK(healthy(g.nodes[1]).state == VSR_STATE_VIEW_CHANGE);
+    for (uint64_t view = 0; view <= 7; view++) {
+        vote_from(&g, 3, 1, view, nonce, false);
+        const struct vsr_status s = healthy(g.nodes[1]);
+        CHECK(s.state == VSR_STATE_VIEW_CHANGE && s.view == 0);
+    }
+    CHECK(g.calls == 0);
+
+    /* Nor in a view round, with a later view of the same primary. */
+    call_from(&g, 3, 1, 1);
+    for (uint64_t view = 0; view <= 7; view++) {
+        vote_from(&g, 3, 1, view, g.called, false);
+        still_voting(&g);
+    }
     mem_cluster_destroy(g.cluster);
 }
 
@@ -1057,6 +1241,10 @@ int main(int argc, char **argv)
         duplicate_start_view();
     if (SELECTED("restart-recovering"))
         restart_while_recovering();
+    if (SELECTED("votes-in-rounds"))
+        votes_in_rounds();
+    if (SELECTED("vote-moves-nobody"))
+        vote_moves_nobody();
     if (SELECTED("learner"))
         learner_rotates_donor();
     if (SELECTED("refused-retry"))

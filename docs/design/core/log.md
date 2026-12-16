@@ -45,7 +45,8 @@ it keeps the cached one, with that one's lease and sequence. Each
 RECONFIGURE of the current epoch it caches, whether proposed, admitted,
 loaded or installed, sets `proposed_boundary` to its op.
 `vsr_protocol_log_clear` resets `proposed_boundary` when it drops the
-boundary's op.
+boundary's op, and so does the checkpoint module when a RESTORE or a TRIM
+drops the prefix that held it.
 
 A cached entry leaves its slot in five ways: another entry takes the slot
 once this one is stored (invariant 2 of [replication.md](replication.md)),
@@ -123,7 +124,8 @@ floor rises, one at a time.
 ### Hard state
 
 `vsr_protocol_hard` builds the record from the status: view,
-`last_normal_view`, `desired_commit`, the configuration, the role, and a
+`last_normal_view`, `desired_commit`, the configuration, the role, whether the
+replica owes a quorum recovery (`vsr_transition_recovery_owed`), and a
 state mapped from the replica's state (VIEW_CHANGE; RECOVERING for
 RECOVERING and WARMING; TRANSITIONING; RETIRED; NORMAL otherwise). Any module
 that changes one of these sets `hard_dirty`; `store_poll` writes the record,

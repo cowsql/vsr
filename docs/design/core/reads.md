@@ -430,10 +430,10 @@ longer calls the module.
 - `tests/integration/lifecycle.c`: `stop_matrix` stops a replica with a
   `READ_READY` outstanding and drains it to STOPPED; `failure_matrix`
   completes one with every failure status and sees no failure latched.
-- `tests/fuzzy/scenario.c`, run by `tests/fuzzy/cluster` and
-  `tests/fuzzy/cluster_extended`: the scheduler issues read barriers, and
-  with profile flag 64 issues them right before crashes, partitions and
-  time advances. Every fence must satisfy
+- `tests/fuzzy/scenario.c`, run by `tests/fuzzy/cluster`,
+  `tests/fuzzy/cluster_extended`, `tests/fuzzy/cluster_late_votes` and
+  `tests/fuzzy/cluster_late_membership`: the scheduler issues read barriers, and with profile flag 64 issues them right
+  before crashes, partitions and time advances. Every fence must satisfy
   `min_op`, a linearizable fence must cover the commitment at admission,
   and it must come from the primary of its epoch and view. The cluster
   host in `tests/lib/memory_cluster.c` also checks that no fence overlaps a

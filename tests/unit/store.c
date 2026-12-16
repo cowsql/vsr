@@ -4717,6 +4717,7 @@ static void test_state_headers(void)
     struct vsr_checkpoint *checkpoint = NULL;
     struct vsr_io_bump region;
     struct vsr_id x = {0x51, 1};
+    const struct txn *t;
     uint64_t sequence = 3;
     uint32_t at;
 
@@ -4724,7 +4725,9 @@ static void test_state_headers(void)
     c.cache_bytes += c.segment_bytes;
     harness_open(&c);
     harness_start(VSR_START_NEW);
-    expect_completion(submit(txn_identity(1, VSR_MEMBER_WITNESS)), VSR_IO_OK);
+    t = txn_identity(1, VSR_MEMBER_WITNESS);
+    txns[1].hard.recovery_owed = 1;
+    expect_completion(submit(t), VSR_IO_OK);
     CHECK(h.store->identity_set && h.store->hard.role == VSR_MEMBER_WITNESS);
     CHECK(h.store->superblock_dirty == 1);
     expect_completion(submit(txn_publish(2, x, 7)), VSR_IO_OK);
@@ -4751,6 +4754,7 @@ static void test_state_headers(void)
               disk_image + slot_offset(1), (size_t)h.header_bytes, &limits,
               &region, &fixed, &identity, &hard, &checkpoint) == VSR_OK);
     CHECK(identity.cluster.hi == 0x77 && identity.replica == 3);
+    CHECK(hard.recovery_owed == 1 && hard.reserved == 0);
     CHECK(hard.role == VSR_MEMBER_WITNESS && hard.epoch != NULL &&
           hard.epoch->current->count == 1);
     CHECK(checkpoint != NULL && checkpoint->id.hi == 0x51 &&
@@ -4826,6 +4830,7 @@ static void test_full_state(void)
     hard.epoch = &hard_epoch.epoch;
     hard.state = VSR_HARD_NORMAL;
     hard.role = VSR_MEMBER_WITNESS; /* No clients file to wait for. */
+    hard.recovery_owed = 1;
     manifest.data = bytes;
     manifest.size = sizeof(bytes);
     checkpoint.epoch = &anchor_epoch.epoch;
@@ -4843,6 +4848,7 @@ static void test_full_state(void)
     harness_run();
     expect_completion(op, VSR_IO_OK);
     check_full_epoch_copy(h.store->hard.epoch, 1000);
+    CHECK(h.store->hard.recovery_owed == 1);
     check_full_epoch_copy(h.store->anchor.epoch, 2000);
     CHECK(h.store->anchor.manifest.size == sizeof(bytes) &&
           memcmp(h.store->anchor.manifest.spans[0].data, bytes,
@@ -4854,6 +4860,7 @@ static void test_full_state(void)
     check_full_epoch_copy(h.store->hard.epoch, 1000);
     check_full_epoch_copy(h.store->anchor.epoch, 2000);
     check_full_epoch_copy(row->hard.epoch, 1000);
+    CHECK(row->hard.recovery_owed == 1 && row->hard.reserved == 0);
     CHECK(row->checkpoint != NULL && row->checkpoint->id.hi == 0x51);
     check_full_epoch_copy(row->checkpoint->epoch, 2000);
     CHECK(row->checkpoint->manifest.size == sizeof(bytes) &&
@@ -5481,6 +5488,18 @@ static void test_recover_superblocks(void)
     CHECK(h.store->recovery.copy == 1);
     read_superblock(0, &superblock);
     CHECK(superblock.revision == 4 && superblock.slots == 3);
+    /* Both whole, of the format before this one: the store isn't read, and
+     * nothing is written over it. */
+    for (uint32_t copy = 0; copy < 2; ++copy) {
+        unsigned char *block = disk_image + (size_t)copy * BLOCK;
+
+        CHECK(vsr_io_get_u32(block + 4) == 2);
+        vsr_io_put_u32(block + 4, 1);
+        vsr_io_put_u32(block + 96, vsr_io_crc32c(0, block, 96));
+    }
+    expect_corrupt(&c);
+    CHECK(vsr_io_get_u32(disk_image + 4) == 1 &&
+          vsr_io_get_u32(disk_image + BLOCK + 4) == 1);
     /* Both damaged. */
     memset(disk_image, 0, 2 * BLOCK);
     expect_corrupt(&c);

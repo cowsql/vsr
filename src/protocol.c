@@ -4,6 +4,7 @@
 #include "epochs.h"
 #include "extension.h"
 #include "shapes.h"
+#include "transition.h"
 
 #include <stdalign.h>
 #include <string.h>
@@ -112,7 +113,10 @@ void vsr_protocol_configuration(struct vsr *v, const struct vsr_epoch *epoch)
     v->status.epoch = p->current.epoch;
     v->status.transition_op = p->epoch.boundary;
     v->status.primary = vsr_primary(&p->current, v->status.view);
+    /* Indexes into the previous membership end with it. An outstanding log
+     * load still fills the cache, but no longer moves the cursor. */
     p->peer_cursor = 0;
+    p->load_peer = VSR_INDEX_NONE;
     p->boundary_at = VSR_NO_DEADLINE;
     memset(p->peers, 0, sizeof(p->peers));
     for (uint32_t i = 0; i < p->current.count; ++i) {
@@ -142,7 +146,6 @@ void vsr_protocol_init(struct vsr *v, void *memory, size_t size)
     p->next_sequence = p->log_begin = p->readable_begin = p->log_end =
         p->written_end = p->stable_end = 1;
     p->results_lease = VSR_INDEX_NONE;
-    p->load_peer = VSR_INDEX_NONE;
     p->heartbeat_at = p->election_at = p->retry_at = p->append_at =
         p->boundary_at = VSR_NO_DEADLINE;
     for (uint32_t i = 0; i < v->options.limits.log_cache_entries; ++i)
@@ -228,9 +231,14 @@ void vsr_protocol_hard(struct vsr *v, struct vsr_hard_state *h)
     default:
         break;
     }
-    *h = (struct vsr_hard_state){
-        v->status.view, p->last_normal_view, p->desired_commit, &p->epoch,
-        state,          v->status.role};
+    *h = (struct vsr_hard_state){v->status.view,
+                                 p->last_normal_view,
+                                 p->desired_commit,
+                                 &p->epoch,
+                                 state,
+                                 v->status.role,
+                                 vsr_transition_recovery_owed(v),
+                                 0};
 }
 
 struct vsr_log_slot *vsr_protocol_log_find(const struct vsr *v, uint64_t op)

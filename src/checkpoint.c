@@ -690,13 +690,15 @@ static bool store_poll(struct vsr *v)
     uint32_t count = 1;
     uint64_t end = protocol->written_end;
     uint64_t committed = 0;
-    /* RESTORE only replaces a prefix the witness cannot vouch for: recovery
-     * rebuilds a failed member, and a transfer restores the donor's anchor
-     * only when the entry it closes with is absent or divergent here, so this
-     * witness belonged to none of the quorums that committed the anchored
-     * prefix. Every member of those quorums retains or covers the whole
-     * prefix, and at least one survives the configured failures, so the local
-     * copy decides nothing. Waiting for f + 1 advertisements instead deadlocks
+    /* By the time of a RESTORE the local copy decides nothing. A witness that
+     * kept its state restores a transfer's anchor only when the entry it closes
+     * with is absent or divergent here, so it belonged to none of the quorums
+     * that committed the anchored prefix. Every member of those quorums
+     * retains or covers the whole prefix, and at least one survives the
+     * configured failures. A witness that lost its state may have belonged to
+     * all of them, so its recovery selects the anchor only once f + 1 full
+     * members have answered that they hold the prefix (prefix_held in
+     * transition.c). Waiting here for f + 1 advertisements instead deadlocks
      * against a recovering full member that needs this witness normal before
      * it can advertise again. Retention promises still gate every later TRIM,
      * and a remote anchor never counts as a fresh promise. */
@@ -744,6 +746,10 @@ static void forget_prefix(struct vsr *v, uint64_t first)
             slot->used = false;
         }
     }
+    /* A RECONFIGURE of this epoch below the checkpoint was discarded: whoever
+     * applies a committed one has left the epoch. The log no longer holds it. */
+    if (protocol->proposed_boundary < first)
+        protocol->proposed_boundary = 0;
     protocol->log_begin = first;
 }
 

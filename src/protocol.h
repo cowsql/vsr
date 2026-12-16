@@ -142,7 +142,8 @@ struct vsr_protocol {
     uint32_t results_lease;
     uint32_t peer_cursor;
     /* Peer whose next entries the outstanding log load fetches, served first
-     * once they arrive; VSR_INDEX_NONE when the load is not for a peer. */
+     * once they arrive; VSR_INDEX_NONE when the load is not for a peer of
+     * the current configuration. */
     uint32_t load_peer;
     uint32_t route_cursor;
     uint32_t boot;

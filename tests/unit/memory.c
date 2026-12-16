@@ -9,7 +9,7 @@
  * The in-memory storage oracle and graph cloning of tests/lib/memory, the
  * reference every in-memory host test trusts: complete copies of borrowed
  * graphs, segmented blobs, the readable and durable frontiers with
- * out-of-order submission and crash, atomic revisions and their indexes,
+ * out-of-order submission, crash and loss of the medium, atomic revisions and their indexes,
  * restore of a checkpoint with its suffix, a witness's restore of a
  * remote anchor, and the transactions it refuses as CORRUPT (a view or
  * membership regression, a client result that changes) without making
@@ -25,7 +25,7 @@ static const struct vsr_id client_id = {10, 20};
 static struct vsr_hard_state hard_state(uint64_t committed)
 {
     return (struct vsr_hard_state){
-        0, 0, committed, &epoch, VSR_HARD_NORMAL, VSR_MEMBER_FULL};
+        0, 0, committed, &epoch, VSR_HARD_NORMAL, VSR_MEMBER_FULL, 0, 0};
 }
 
 static void initialize(struct mem_store *store)
@@ -240,6 +240,14 @@ static void test_checkpoint_restore_suffix(void)
     mem_store_crash(store);
     CHECK(mem_store_recovered(store, 3)->checkpoint->op == 2);
     CHECK(mem_store_entry(store, 3, 4)->op == 4);
+    /* A lost medium takes the synced revisions and the snapshot with it, and
+     * the store takes a first transaction again. */
+    mem_store_lose(store);
+    CHECK(mem_store_readable(store) == 0 && mem_store_durable(store) == 0);
+    CHECK(mem_store_recovered(store, 3) == NULL);
+    CHECK(mem_store_entry(store, 3, 4) == NULL);
+    initialize(store);
+    CHECK(mem_store_entry(store, 1, 4) == NULL);
     mem_store_destroy(store);
 }
 

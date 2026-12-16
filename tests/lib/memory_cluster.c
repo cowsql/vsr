@@ -1276,10 +1276,10 @@ static void action_prerequisites(struct mem_node *node, const struct vsr_op *op)
             }
         }
         switch (message->type) {
-        case VSR_MSG_DO_VIEW_CHANGE:
         case VSR_MSG_START_VIEW:
             check_offer(node, op, message, message->body);
             break;
+        case VSR_MSG_DO_VIEW_CHANGE:
         case VSR_MSG_RECOVERY_RESPONSE: {
             const struct vsr_recovery *recovery = message->body;
             if (recovery->state != NULL)
@@ -1753,6 +1753,22 @@ void mem_node_crash(struct mem_node *node)
             node->snapshots[index].dropped = 0;
         }
     }
+}
+
+void mem_node_flush(struct mem_node *node)
+{
+    CHECK(node->core != NULL);
+    CHECK(mem_store_sync(node->store, mem_store_readable(node->store)) ==
+          VSR_IO_OK);
+    for (size_t i = 0; i < node->snapshot_count; i++)
+        node->snapshots[i].durable = true;
+}
+
+void mem_node_lose_disk(struct mem_node *node)
+{
+    CHECK(node->core == NULL);
+    mem_store_lose(node->store);
+    node->snapshot_count = 0;
 }
 
 int mem_node_restart(struct mem_node *node, struct vsr_id incarnation)

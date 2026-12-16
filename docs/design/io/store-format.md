@@ -123,7 +123,7 @@ block 0 and copy B at the start of block 1. The rest of each block is zero.
 | Offset | Field | Bytes | Meaning |
 | --- | --- | --- | --- |
 | 0 | `magic` | 4 | `0x31425353`, "SSB1" |
-| 4 | `format` | 4 | `VSR_IO_STORE_FORMAT`, 1 (`include/vsr-io.h`) |
+| 4 | `format` | 4 | `VSR_IO_STORE_FORMAT`, 2 (`include/vsr-io.h`) |
 | 8 | `generation` | 8 | Random and nonzero, drawn at creation (`vsr_io_engine_random`); every header and record carries it |
 | 16 | `revision` | 8 | Superblock write counter, 1 at creation |
 | 24 | `cluster_hi` | 8 | The identity; zero until the IDENTITY change |
@@ -198,8 +198,9 @@ When STATE is set, the fixed part is followed by:
 
 1. `vsr_io_wire_identity`, 32 bytes: `cluster_hi`, `cluster_lo` and
    `replica` (u64 each), then u32 `durability` and a zero u32.
-2. `vsr_io_wire_hard_state`, 32 bytes: `view`, `last_normal_view` and
-   `committed` (u64 each), then u32 `state` and u32 `role`.
+2. `vsr_io_wire_hard_state`, 40 bytes: `view`, `last_normal_view` and
+   `committed` (u64 each), then u32 `state`, `role` and `recovery_owed` and
+   a zero u32.
 3. The hard state's EPOCH: a 16-byte header, then the current membership
    and, when the header's flag says so, the previous one. A membership is
    16 bytes plus 16 per member.
@@ -295,7 +296,7 @@ for the largest EPOCH, it is:
 48 + 8 × 24
 + batch_entries × (56 + M) + message_bytes          APPEND
 + batch_entries × (40 + pad8(result_bytes))         CLIENTS
-+ 32 + E                                            HARD_STATE
++ 40 + E                                            HARD_STATE
 + 2 × (32 + E + 8 + pad8(manifest_bytes))           PUBLISH, RESTORE
 + 32                                                IDENTITY
 ```

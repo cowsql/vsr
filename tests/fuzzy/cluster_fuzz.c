@@ -15,6 +15,10 @@ struct bytes {
     size_t offset;
 };
 
+/* The second byte keeps the meaning it had before SCENARIO_LATE_VOTES, whose
+ * bit is ignored, so that a stored artifact replays the same schedule. */
+enum { FUZZ_PROFILE_MASK = 127 };
+
 static uint32_t choose_bytes(void *context, uint32_t limit)
 {
     struct bytes *bytes = context;
@@ -37,7 +41,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     if (size < 2)
         return 0;
     options.seed = data[0];
-    options.profile = data[1] & SCENARIO_PROFILE_MAX;
+    options.profile = data[1] & FUZZ_PROFILE_MASK;
     options.steps = (uint32_t)((size - 2) / 3);
     options.trace = getenv("VSR_CLUSTER_TRACE") != NULL;
     options.quiet = !options.trace;

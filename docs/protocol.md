@@ -21,7 +21,8 @@ at least `f + 1` full members; the core rejects any other as an invalid input.
 
 Preparation requires `q` votes including the primary. View change requires `q`
 START_VIEW_CHANGE senders before DO_VIEW_CHANGE, then `q` DO_VIEW_CHANGE offers
-at the designated primary, including its own. Recovery requires `q` responses
+at the designated primary, including its own, all in one of its voting rounds
+("Preparation and view change"). Recovery requires `q` responses
 from other members, including the primary of the highest reported view. Read
 confirmation requires `q` voters including the primary. Handoff readiness
 requires both `q` new members and `f + 1` new full members with recoverable state.
@@ -71,7 +72,25 @@ epoch and view, never mere receipt of a batch or transport completion.
 
 Only the designated primary sends PREPARE, COMMIT, and START_VIEW. A backup
 acknowledges only in NORMAL after installing that view's selected history.
-START_VIEW_CHANGE and DO_VIEW_CHANGE fence old-view preparation. Offers are
+START_VIEW_CHANGE and DO_VIEW_CHANGE fence old-view preparation.
+
+START_VIEW_CHANGE is a call: its sender has entered the view. It carries a nonce
+of its sender, whose incarnation names the run that calls. DO_VIEW_CHANGE is a
+vote: it carries the sender's offer, whose revision names the run that votes, and
+echoes the nonce of the last call the sender received from the view's primary. A
+member votes once it holds `q` calls, its own and the primary's among them, and
+again whenever the primary's nonce changes.
+
+The primary counts votes in rounds. It starts a round when it holds calls from
+`q` members, its own included, and again whenever it then receives a call from
+a further member, or from another run of a member whose call it holds. Starting a
+round forgets every vote counted, draws a fresh nonce, and sends the primary's
+call again with it. A vote counts only when it echoes the round's nonce and comes
+from the run whose call the primary holds; any other is dropped and changes
+nothing. With `q` votes in one round, its own included, the primary selects.
+"Messages from before a crash" says why both halves are needed.
+
+Offers are
 ranked by `(last_normal_view, log_end)`; commitment is the maximum known committed
 position, including the receiver's. Ties describe the same history; choosing the
 lowest source ID makes fetch scheduling deterministic. A selected log shorter
@@ -109,11 +128,21 @@ instance with `VSR_FAILURE_IDENTITY`; recovered state that is well-formed but
 inconsistent (bounds, a NORMAL record whose last normal view differs from its
 view, a boundary beyond commitment outside a transferring record) fences it
 with `VSR_FAILURE_STORAGE`. Rolling a store back behind acknowledged durability
-is outside the storage contract. Quorum recovery is for members. A replica in
-neither group of its configuration is a learner: with a store it resumes
-nonvoting warm-up in the persisted warming role, and without one it warms up
-from its seed again in the role its start names. It never recovers from a group
-it does not belong to and never persists a role its own validation rejects.
+is outside the storage contract. A replica in neither group of its
+configuration is a learner: with a store it resumes nonvoting warm-up in the
+persisted warming role, and without one it warms up from its seed again in the
+role its start names. It never recovers from a group it does not belong to and
+never persists a role its own validation rejects.
+
+A replica that lost its state may have voted in a later group than the one it
+restarts with, and can't know it. So a replica that starts with RECOVER and has
+no store, or only one kept in replicated mode, owes a quorum recovery, also when
+neither its seed nor its stored group names it. Outside every group it knows it
+warms up as any learner does, and pays in the first learned epoch that names it.
+Only a completed quorum recovery pays. The hard state records the debt, so that
+a durable store written since doesn't hide it at the next restart. A learner
+owes nothing in two cases: its durable store survived and records no debt, or
+it started with JOIN, which states that it never voted.
 
 Replicated-mode restarts that can participate enter RECOVERING, even when a
 plausible local checkpoint exists; a retained removal tombstone remains RETIRED.
@@ -123,9 +152,9 @@ are unvalidated pre-crash metadata, and a discovery offer would let a peer
 install them as a NORMAL history. It still serves range fetches of a revision
 it published before recovering, whose metadata and contents are fixed.
 Recovery responses come only from NORMAL current members and echo a fresh
-nonce. Non-primary responses have `state=NULL` and
-`number=0`; the highest-view primary supplies the authoritative complete log
-offer. Responses from different epochs are never combined. A newly learned
+nonce. Non-primary responses have `state=NULL`, and their `number` is the last
+op the sender has stored; the highest-view primary supplies the authoritative
+complete log offer. Responses from different epochs are never combined. A newly learned
 view or epoch invalidates incompatible responses and restarts validation.
 
 The recovering member installs the selected checkpoint/log and restores client
@@ -160,6 +189,79 @@ prerequisites with one synchronization. A completed result is stored before its
 successful reply; deterministic replay can reconstruct it from the durable
 checkpoint and committed log without requiring a separate result flush.
 
+## Messages from before a crash
+
+A run is one start of a replica, named by its incarnation. Incarnations have no
+order. A member that loses its state recovers from the others, perhaps into a
+lower view than it had reached, while messages of its earlier run are still on
+their way. At most `f` members are without their state at a time, but over time
+every member can have restarted. This section says why no message of an earlier
+run completes a quorum that the later run does not support.
+
+**A view is established.** Let a primary select in view `v`, and let `T` be the
+moment it drew that round's nonce. Each voter had called before `T` and voted
+after it, in the same run, and a run never lowers its view. So at `T` the `q`
+voters were in view `v` together, and at most `n - q = f` members were below it.
+From then on that set only shrinks. A member outside it that loses its state
+needs `q` answers made after its restart; since `q > f`, one of them comes from a
+member outside the set; and a recovery ends in the highest view it is told of,
+so the member comes back in `v` or above. No quorum can form below `v` after `T`.
+View 0 of an epoch is established from the start.
+
+Both halves are needed. Votes that only name their run prove nothing about the
+present: the primary may not know of a restart that another voter knows of. Votes
+that only echo a nonce drawn on entering the view prove that each voter was there
+at some time, not all at once: with five members, one can vote, crash, recover
+below the view from the three others, and help commit there before the last of them
+votes.
+
+**DO_VIEW_CHANGE.** The history selected for `v` holds every entry that `q`
+members ever acknowledged in a lower view `w`. Some voter `X` is among them. It
+acknowledged before it called, because from its call on it was never again below
+`v`. From that acknowledgment to its vote, each history `X` held was of view `w`
+or a higher one: its own log, one it installed, or one it recovered, and `w` was
+established before `X` acknowledged in it. A history of view `w` that `X`
+recovered was sent after the restart by the primary of `w`, which had the entry
+before it sent the PREPARE. A history of a view between `w` and `v` holds the
+entry by this same argument for that view. So `X` offered it, and so does the
+best offer, whose last normal view is `w` or between `w` and `v`.
+
+**PREPARE_OK** therefore counts whenever it arrives in its view. Its sender may
+have lost the entry since, but it recovers it, or a later view that holds it,
+before it votes again. A witness may recover it only as part of a checkpoint that
+it names and doesn't hold, and then `f + 1` full members hold the entry before
+the witness votes again ("Epoch handoff and witnesses").
+
+**START_VIEW_CHANGE** of an earlier run can move members to a higher view, which is
+always safe, and can start a round, which the vote of the later run then fails to
+match. The later run's next call starts a round that it can complete.
+
+**READ_ACK** echoes a nonce drawn after the read was admitted. If a higher view
+had committed an entry by then, it had been established, at most `f` members were
+below it, and fewer than `q` could confirm the lower view. A read of an epoch
+can't miss a write of the next one either. The boundary was committed in some
+view of the old epoch, and at most `f` members were left below that view. The
+primary of that view was the first to know, and left the epoch with it. The
+primary of a higher view inherited the boundary as its last entry, and a read
+needs a committed entry of the current view, which can't precede it.
+
+**EPOCH_STARTED** counts after its sender lost its state. Donors retire on `q`
+promises, `f + 1` of them from full members, and at most `f` members are without
+their state at a time. One that lost its state stays among those `f` until it has
+recovered in the new epoch ("Epoch handoff and witnesses"), where every history
+passes the boundary. So some full member always holds what was promised.
+
+**CHECKPOINT** counts in the same way. A full member that has recovered holds the
+complete history again, in its checkpoint or its log, through every position it
+advertised, because that position was committed. Of `f + 1` full members that
+advertised a position, at least one holds it at any time.
+
+**RECOVERY_RESPONSE** echoes a nonce of the recovering run. **START_VIEW**,
+**PREPARE** and **COMMIT** state facts about an established view that stay true
+after their sender crashed; a primary that lost its state never leads the same
+view again, because only that view's primary could restore it. **NEW_STATE** and
+**LOG** answer one fetch by nonce and name a revision of one run.
+
 ## Epoch handoff and witnesses
 
 RECONFIGURE is an ordinary client request whose body names the next membership.
@@ -174,21 +276,40 @@ acknowledgment carries over. A replica that already holds the complete history
 through the boundary installs directly, exactly as it would from NORMAL, with
 no transfer: its phase stays TRANSFERRING only until it persists INSTALLED.
 
-Learning a later epoch never substitutes for quorum recovery. A replica whose
-local state does not qualify it to vote, because it is recovering from missing
-or replicated-mode state or restarted from a RECOVERING record, restarts
-quorum recovery in the learned epoch, against that epoch's membership and
-quorum, instead of installing one donor's history; each further epoch learned
-meanwhile restarts it again. The single-donor transfer is reserved for a
-replica whose own state is authoritative through its committed prefix and
-that cast no vote in the learned epoch: a member of the old epoch learning the
-boundary, a durable restart of an unfinished installation, or a learner, which
-never votes. A removed member that lost its state needs only the history
-through the boundary in order to retire. In a learned epoch with `f = 0` the
-recovery quorum of `n` responses from `n - 1` peers can never form, and every
-quorum of that epoch is its whole membership: any NORMAL member took part in
-every decision the recovering replica could have voted in, so one such
-member's history is authoritative and the single-donor transfer applies.
+Learning a later epoch never substitutes for quorum recovery. A replica that
+owes one, because it restarted without its state, in replicated mode or from a
+member's RECOVERING record ("Restart and persistence"), restarts it in the
+learned epoch, against that epoch's membership and quorum, instead of
+installing one donor's history; each further epoch learned meanwhile restarts
+it again. The single-donor transfer is reserved for a replica that can't have
+voted in the learned epoch: a member of the old epoch learning the boundary, a
+durable restart of an unfinished installation, or a learner that owes no
+recovery.
+
+Two more use that transfer without paying what they owe. A replica that the
+learned epoch doesn't name casts no vote there: a removed member needs only the
+history through the boundary in order to retire, and a learner only follows the
+group. In a learned epoch with `f = 0` the recovery quorum of `n` responses from
+`n - 1` peers can never form, and every quorum of that epoch is its whole
+membership: any NORMAL member took part in every decision of that epoch in which
+the replica could have voted, so one such member's history is authoritative.
+Either still owes the recovery in the next epoch that names it and tolerates a
+fault.
+
+A quorum recovery doesn't complete in an epoch while the recovered history ends
+in an uncommitted RECONFIGURE. That boundary may have been committed before the
+crash, and the member may have voted in the next epoch: whoever could say so has
+left for that epoch and no longer answers in this one. Entering it again with the
+history through the boundary would forget what the member acknowledged there. So
+it stays RECOVERING and asks again. The `q` members that answered it can settle
+the boundary without its vote. If they commit it, the member learns the next
+epoch and recovers there; if log selection discards it, the next answers no
+longer hold it and the recovery completes. Nor does it complete when the
+recovered history already shows that the boundary committed: the member enters
+the next epoch, still owing a quorum recovery, and recovers there. A recovered
+history without a RECONFIGURE proves that the member never left the epoch, because
+a boundary committed before the crash is in every history recovered after it.
+
 An epoch installation may fetch from any full member of either group that
 offers the history through the boundary, a removed donor still TRANSITIONING
 included; warm-up rotates through the full members of the membership it knows.
@@ -199,12 +320,14 @@ and a crashed one may never return. A recovery keeps its highest-view primary
 as the sole authoritative source.
 
 These quorums bound what a reconfiguration may propose. A member of the new
-group without recoverable state when the boundary commits, because it crashed
-or restarted under replicated durability, rejoins only through quorum recovery
+group without recoverable state when the boundary commits, because it crashed,
+restarted under replicated durability, or is a learner that owes a quorum
+recovery, rejoins only through quorum recovery
 in the new epoch, which needs `q` responses from that epoch's other members,
 and handoff readiness needs `q` promises. A new membership that tolerates
 fewer failures than the number of such members it names can therefore never
-recover them or reach STEADY. The adapter that authorizes RECONFIGURE must not
+recover them or reach STEADY, and by then the old group takes no more writes.
+The adapter that authorizes RECONFIGURE must not
 propose a membership while more of its members than its `f` are unavailable;
 the core cannot tell a slow member from one that lost its state and does not
 reject such a proposal. A member without state whose group tolerates it, even
@@ -283,12 +406,26 @@ the sender's own retained image; forwarding a remote anchor is not an ownership
 advertisement. Coverage promises are monotonic: replacing an image must preserve
 at least its recoverable prefix. Recovered witnesses reacquire advertisements
 before extending trim coverage; they cannot treat their remote anchor as a set
-of fresh promises. Installing a remote anchor during recovery or state transfer
-needs no promises: a witness holding the anchor's own boundary entry (same
-epoch, view, and op) keeps its retained prefix instead, and otherwise it
-replaces only a prefix it never prepared, which the quorums that committed it
-retain or cover independently. A witness in a transfer defers adopting an
-advertised anchor until that transfer completes.
+of fresh promises.
+
+A witness that installs a remote anchor in a state transfer needs no promises. If
+it holds the entry the anchor closes with (same epoch, view, and op), it keeps
+its retained prefix instead. Otherwise it never prepared that entry, and the
+quorum that committed it holds the prefix without this witness. A witness in a
+transfer defers adopting an advertised anchor until that transfer completes.
+
+A witness that lost its state can't know what it prepared: it may have been in
+every quorum that committed the prefix. So its recovery installs a remote anchor
+only once `f + 1` full members, the primary among them, have answered in the
+recovered view that they hold the history through the anchor. Until then it stays
+RECOVERING, one of the `f` members the group can do without, and asks again. The
+wait ends once enough full members are back and have caught up, which they do
+without this witness. If a full member that the count needs never returns, the
+witness waits until a RECONFIGURE replaces that member.
+
+A full member that keeps its state and holds the entry a selected checkpoint
+closes with keeps its own prefix too, and doesn't fetch the image. The prefixes
+are the same, and the only copy of that image may be gone with its owner.
 
 During handoff, old promises remain binding until new coverage is established.
 This rule permits a quorum containing mostly witnesses without losing the

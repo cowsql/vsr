@@ -149,6 +149,14 @@ struct vsr_request_id {
     uint64_t number;      /* Nonzero, increasing; retry with same bytes. */
 };
 
+/*
+ * The core doesn't refuse a RECONFIGURE that names more than f replicas owing a
+ * quorum recovery, with f of the new group (see enum vsr_start_mode). Its
+ * handoff never finishes, and by then the old group takes no more writes.
+ * Learners that restarted without durable state count among them. To avoid it,
+ * start a learner that never voted with JOIN and an empty store before the
+ * RECONFIGURE.
+ */
 enum vsr_request_type {
     VSR_REQUEST_COMMAND,     /* body: vsr_blob, including an empty command. */
     VSR_REQUEST_RECONFIGURE, /* body: membership, epoch = request.epoch+1. */
@@ -285,11 +293,11 @@ enum vsr_message_type {
     VSR_MSG_PREPARE,           /* number: last op; body: vsr_prepare */
     VSR_MSG_PREPARE_OK,        /* number: last prepared op; body: NULL */
     VSR_MSG_COMMIT,            /* number: commit op; body: NULL */
-    VSR_MSG_START_VIEW_CHANGE, /* number: 0; body: NULL */
-    VSR_MSG_DO_VIEW_CHANGE,    /* number: last op; body: vsr_log_state */
+    VSR_MSG_START_VIEW_CHANGE, /* number: 0; body: vsr_nonce */
+    VSR_MSG_DO_VIEW_CHANGE,    /* number: last op; body: vsr_recovery */
     VSR_MSG_START_VIEW,        /* number: last op; body: vsr_log_state */
     VSR_MSG_RECOVERY,          /* number: 0; body: vsr_recovery */
-    VSR_MSG_RECOVERY_RESPONSE, /* number: last op or 0; body: vsr_recovery */
+    VSR_MSG_RECOVERY_RESPONSE, /* number: last op stored; body: vsr_recovery */
     VSR_MSG_GET_STATE, /* number: 0; body: vsr_fetch (discovery/range) */
     VSR_MSG_NEW_STATE, /* number: last op; body: vsr_state_chunk */
     VSR_MSG_GET_LOG,   /* number: 0; body: vsr_fetch (chosen log) */
@@ -348,7 +356,7 @@ struct vsr_log_state {
 struct vsr_recovery {
     struct vsr_nonce nonce;
     const struct vsr_log_state
-        *state; /* NULL in request/non-primary response. */
+        *state; /* NULL in request/non-primary response; set in a vote. */
 };
 
 struct vsr_fetch {
@@ -385,6 +393,11 @@ struct vsr_hard_state {
     const struct vsr_epoch *epoch;
     uint32_t state; /* enum vsr_hard_state_type */
     uint32_t role;  /* Local materialized/warming role; survives restart. */
+    /* 1: the replica may have voted before it lost its state, and votes in a
+     * group with f > 0 only after a quorum recovery; else 0. A host stores and
+     * returns it unchanged, so that a further restart doesn't forget it. */
+    uint32_t recovery_owed;
+    uint32_t reserved;
 };
 
 /* Immutable store identity, written once in transaction 1 of an empty store. */
@@ -666,10 +679,18 @@ struct vsr_update {
     uint64_t deadline_ns; /* Replaces prior deadline; NO_DEADLINE cancels. */
 };
 
+/*
+ * A replica that may have voted in any group restarts with RECOVER, whatever its
+ * seed, and never with JOIN: the core believes that a JOIN replica never voted,
+ * and a false JOIN can lose a write that a client was told is OK. RECOVER with
+ * an empty store, or with any store under VSR_REPLICATED, owes a quorum
+ * recovery: in the first group that names the replica and has f > 0, it votes
+ * only after n - f other members have answered it.
+ */
 enum vsr_start_mode {
     VSR_START_NEW,     /* Explicit new cluster, never lost-state reset. */
     VSR_START_RECOVER, /* Load local state, then recover as required. */
-    VSR_START_JOIN     /* Nonvoting warm-up using seed membership. */
+    VSR_START_JOIN     /* Never voted: nonvoting warm-up from the seed. */
 };
 
 /*
@@ -796,7 +817,8 @@ int vsr_layout(const struct vsr_options *options, struct vsr_layout *layout);
  * All participants use the same durability policy, immutable across epochs.
  * NEW requires an empty store and a common epoch-0 seed configuration. RECOVER
  * loads metadata/log lazily; missing/stale state requires quorum recovery,
- * never bootstrap. JOIN cannot vote or execute as primary before admission.
+ * never bootstrap. JOIN cannot vote or execute as primary before admission, and
+ * is only for a replica that never voted in any group (enum vsr_start_mode).
  * NEW requires replica in seed; JOIN requires it absent. Only one live instance
  * may use a replica identity/store. NEW/JOIN require an empty store verified by
  * LOAD_RECOVERY; missing store returns NOT_FOUND, not an invented recovered row.

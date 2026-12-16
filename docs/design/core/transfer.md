@@ -2,7 +2,7 @@
 
 Covers: nothing; [transition.md](transition.md) covers the module's files and links this doc.
 Contract: `include/vsr.h`; docs/protocol.md "Preparation and view change", "Restart and persistence", "Checkpoints and immutable offers"; docs/vsr-api.md "Log and checkpoint transfer"
-Tests: `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/transfer_audit.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/view_change_minimum.c`, `tests/integration/view_change_edges.c`, `tests/regression/held_store_deadline.c`
+Tests: `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/transfer_audit.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/view_change_minimum.c`, `tests/integration/view_change_edges.c`, `tests/regression/held_store_deadline.c`, `tests/regression/witness_recovery.c`
 
 ## Purpose
 
@@ -69,7 +69,8 @@ epoch (`ROUND_EPOCH`).
   the offered epoch as TRANSFERRING and the offered view, with last normal
   view zero, and only then marks its identity and hard state for writing.
   A replica started with RECOVER that is a member of that epoch then
-  begins a quorum recovery there instead of transferring.
+  begins a quorum recovery there instead of transferring. One that isn't
+  goes on warming up, still owing the recovery.
 
 ### State transfer
 
@@ -93,14 +94,19 @@ These exceptions apply:
 - Unless rebuilding, a full member whose application has already applied
   the checkpoint's op keeps its state; INSTALL never moves the application
   behind what it has applied.
-- A witness keeps its prefix when the offer has no checkpoint, when the
-  checkpoint is at or below its `stable_commit`, or, unless rebuilding, when
-  it holds the very entry the anchor closes with (same op, view and epoch,
-  the previous group's epoch when the anchor is the boundary:
+- A witness keeps its prefix when the offer has no checkpoint, or when the
+  checkpoint is at or below its `stable_commit`.
+- Unless rebuilding, a replica that adopts in the role it already has (so not
+  a promoted witness) keeps its prefix when it holds the very entry the
+  checkpoint closes with (same op, view and epoch, the
+  previous group's epoch when the checkpoint is the boundary:
   `anchor_retained`). It looks for that entry only when it lies in its
   readable written log (`readable_begin <= op < written_end`), from the
   cache or with one anchor LOAD; a NOT_FOUND, or a load returning other
-  than that one entry, counts as not held.
+  than that one entry, counts as not held. A full member then applies the
+  prefix from its own log. It must not depend on the image, whose only copy
+  may have been lost with its owner
+  (decisions/witness-recovers-after-full-members).
 - On a full member, a newer local checkpoint at or below the selected
   committed position replaces an older or absent selected one.
 - In an epoch transfer or a recovery, a replica that is a full member of
@@ -227,6 +233,13 @@ The fetch server (`receive_fetch`, `server_poll`):
   answers every discovery but refuses every range with STATE_UNAVAILABLE, or
   whose checkpoint never installs, keeps the replica in its view, catching
   up, for as long as it goes on.
+- A replica in a handoff refuses every fetch until it holds the history through
+  the boundary. No completion or deadline lifts that refusal, so a host that
+  hands over messages in order strands the replica
+  ([open/handoff-refuses-discovery](../open/handoff-refuses-discovery.md)).
+- A promoted witness rebuilds from its donor's checkpoint even when its own
+  anchor is newer and its log no longer reaches back to the donor's
+  ([open/promoted-witness-restores-older-checkpoint](../open/promoted-witness-restores-older-checkpoint.md)).
 - One target, one discovery peer and one redirect at a time; up to
   `limits.transfers` offers and server slots. A catch-up asks only the
   primary it learned; only epoch and warm-up transfers change donors.

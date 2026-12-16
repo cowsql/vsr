@@ -25,6 +25,8 @@ bool vsr_transition_epoch_fence(struct vsr *v);
 bool vsr_transition_epoch(struct vsr *v, uint64_t peer, uint64_t boundary);
 bool vsr_transition_epoch_recover(struct vsr *v);
 bool vsr_transition_busy(const struct vsr *v);
+/* What every hard state records as recovery_owed. */
+bool vsr_transition_recovery_owed(const struct vsr *v);
 void vsr_transition_epoch_entered(struct vsr *v);
 void vsr_transition_hard(struct vsr *v, struct vsr_hard_state *hard);
 
