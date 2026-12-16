@@ -176,8 +176,9 @@ unless it is `CLOSED`, and the engine completes a second RECOVERY LOAD
 - `OPENING`: an OPENAT of the directory, then one of `<path>/log`, each
   into a registered file slot. The directory's (`dir_slot`) stays open
   until the detach. An existing log goes to `RECOVERING`, a missing one
-  (`ENOENT`) to `SETTING_ASIDE` under RECOVER and to `CREATING` under NEW
-  and JOIN. Any other error, or a path too long, fences.
+  (`ENOENT`) to `SETTING_ASIDE` under RECOVER and to `RECOVERING` under NEW
+  and JOIN, which list the directory there first. Any other error, or a
+  path too long, fences.
 - `CREATING`: the log is made as `<path>/log.tmp`
   ([store-format.md](store-format.md) "Recovery", "Creation"), its first
   segment's header through the write planner, and renamed to `log`. The
@@ -186,9 +187,11 @@ unless it is `CLOSED`, and the engine completes a second RECOVERY LOAD
   completes `NOT_FOUND` first and creates the log behind it
   (decisions/recover-missing-log).
 - `RECOVERING`: recovery of an existing log, under every start mode
-  ([store-format.md](store-format.md) "Recovery"). It fsyncs the directory
-  too. It ends `READY`, fenced, or, for a damaged log under RECOVER, in
-  `SETTING_ASIDE`.
+  ([store-format.md](store-format.md) "Recovery"). It lists the directory,
+  for what refuses a NEW or JOIN and for the strays of a RECOVER
+  ([store-open.md](store-open.md) "Strays"), and fsyncs it. It ends `READY`,
+  fenced, in `CREATING` for a NEW or JOIN without a log, or, for a damaged
+  log under RECOVER, in `SETTING_ASIDE`.
 - `SETTING_ASIDE`: the directory is listed, what is left of a log renamed
   ([store-open.md](store-open.md) "Setting a log aside"), and the RECOVERY
   load completed. It goes to `CREATING`.

@@ -60,7 +60,7 @@
 #define STORE_PATH_BYTES 4096u
 #define STORE_LOG_NAME "log"
 /* The log's name until it is whole (decisions/log-created-aside). */
-#define STORE_TMP_NAME "log.tmp"
+#define STORE_TMP_NAME "log" VSR_IO_TMP_SUFFIX
 #define STORE_FILE_MODE 0644u
 #define STORE_SUPERBLOCKS 2u
 /* flush_interval_ns when the option is zero (decisions/durable-floor). */
@@ -103,6 +103,7 @@ enum file_op {
     FILE_LIST,     /* GETDENTS of the directory. */
     FILE_CLOSE,    /* CLOSE of a damaged log. */
     FILE_ASIDE,    /* RENAMEAT of a file set aside. */
+    FILE_UNLINK,   /* UNLINKAT of a stray clients file. */
     FILE_GROW,     /* Growth FALLOCATE of one more slot. */
     FILE_STAT      /* Recovery STATX of the log for its size. */
 };
@@ -137,9 +138,14 @@ enum recovery_stage {
     RECOVERY_HEADERS,     /* READ of the header of slot `slot`. */
     RECOVERY_SCAN,        /* READ of the chunk at `offset`, then replay. */
     RECOVERY_BASE,        /* The anchor's clients file (snapshot module). */
+    RECOVERY_USED,        /* GETDENTS under NEW and JOIN, over an empty log or
+                             none: an earlier store's files refuse them. */
     RECOVERY_FLUSH,       /* FDATASYNC: the records read are on media. */
     RECOVERY_SUPERBLOCK,  /* The superblock with run + 1 and the floor. */
     RECOVERY_FLUSH_AGAIN, /* FDATASYNC: the new run is on media. */
+    RECOVERY_STRAYS,      /* GETDENTS under RECOVER: the clients files that the
+                             anchor doesn't name... */
+    RECOVERY_UNLINK,      /* ...and the UNLINKAT of one. */
     RECOVERY_DIR_SYNC,    /* FSYNC of the directory: the log's name is. */
     RECOVERY_FINISH       /* READY; the RECOVERY load completes. */
 };
@@ -2771,6 +2777,19 @@ static void flush_request(struct vsr_io_store *store)
     }
 }
 
+/* The flush of a recovery's stage is done, or isn't needed. */
+static void recovery_flushed(struct vsr_io_store *store)
+{
+    if (store->recovery.stage == RECOVERY_FLUSH) {
+        store->recovery.stage = RECOVERY_SUPERBLOCK;
+    } else if (store->start_mode == VSR_START_RECOVER) {
+        store->recovery.stage = RECOVERY_STRAYS;
+        listing_start(store);
+    } else {
+        store->recovery.stage = RECOVERY_DIR_SYNC;
+    }
+}
+
 static void flush_done(struct vsr_io_store *store, uint64_t covered,
                        int32_t result)
 {
@@ -2783,9 +2802,7 @@ static void flush_done(struct vsr_io_store *store, uint64_t covered,
         return;
     }
     if (store->state == VSR_IO_STORE_RECOVERING) {
-        store->recovery.stage = store->recovery.stage == RECOVERY_FLUSH
-                                    ? RECOVERY_SUPERBLOCK
-                                    : RECOVERY_DIR_SYNC;
+        recovery_flushed(store);
         vsr_io_store_resumed(store);
     }
     if (covered > store->flushed) {
@@ -2878,6 +2895,8 @@ static void recovery_fail(struct vsr_io_store *store, int32_t status);
 static void aside_start(struct vsr_io_store *store);
 static void aside_advance(struct vsr_io_store *store);
 static void creation_listed(struct vsr_io_store *store);
+static void recovery_used(struct vsr_io_store *store);
+static void recovery_strays(struct vsr_io_store *store);
 
 static void file_done(struct vsr_io_store *store, uint32_t op, uint64_t cookie,
                       int32_t result)
@@ -2911,10 +2930,7 @@ static void file_done(struct vsr_io_store *store, uint32_t op, uint64_t cookie,
         if (result >= 0) {
             /* An existing log is read under every start mode: NEW and JOIN
              * are refused over one with a record and get NOT_FOUND for an
-             * empty one (decisions/recover-missing-log). TODO
-             * (decisions/stray-store-files, open/store-stray-clients-files):
-             * stray clients files neither make NEW and JOIN refuse the
-             * directory nor are unlinked once RECOVER recovered the log. */
+             * empty one (decisions/recover-missing-log). */
             store->log_slot = (int32_t)store->file_slot;
             store->state = VSR_IO_STORE_RECOVERING;
             store->recovery.stage = RECOVERY_STAT;
@@ -2928,8 +2944,17 @@ static void file_done(struct vsr_io_store *store, uint32_t op, uint64_t cookie,
         if (store->start_mode == VSR_START_RECOVER) {
             aside_start(store); /* What an earlier log left. */
         } else {
-            creation_begin(store, CREATION_WRITE);
+            store->state = VSR_IO_STORE_RECOVERING;
+            store->recovery.stage = RECOVERY_USED;
+            listing_start(store);
         }
+        return;
+    case FILE_UNLINK:
+        /* One that fails leaves the stray to the next start. */
+        if (result >= 0) {
+            store->listing.changed = 1;
+        }
+        recovery_strays(store);
         return;
     case FILE_LIST:
     case FILE_CLOSE:
@@ -2945,8 +2970,12 @@ static void file_done(struct vsr_io_store *store, uint32_t op, uint64_t cookie,
         }
         if (store->state == VSR_IO_STORE_CREATING) {
             creation_listed(store);
-        } else {
+        } else if (store->state == VSR_IO_STORE_SETTING_ASIDE) {
             aside_advance(store);
+        } else if (store->recovery.stage == RECOVERY_USED) {
+            recovery_used(store);
+        } else {
+            recovery_strays(store);
         }
         return;
     case FILE_CREATE:
@@ -3742,11 +3771,12 @@ int vsr_io_store_load(struct vsr_io_store *store, uint64_t op,
  * (decisions/recovery-successor-rule) in slab-sized chunks replayed through
  * index_apply, the anchor's clients file through the snapshot module
  * (base_wanted), a flush, the superblock naming run + 1 and the floor, a flush
- * of it, and the RECOVERY load's completion. The scan judges every range twice
- * before ending at it: a bad range is read once more, and a scan that ends
- * below the durable floor F is damage (decisions/durable-floor). Writing
- * resumes at the block after the last valid record, in the segment holding it:
- * no block below the recovered prefix is ever rewritten.
+ * of it, the strays' unlinks (store-open.md, "Strays"), the directory's flush,
+ * and the RECOVERY load's completion. The scan judges every range twice before
+ * ending at it: a bad range is read once more, and a scan that ends below the
+ * durable floor F is damage (decisions/durable-floor). Writing resumes at the
+ * block after the last valid record, in the segment holding it: no block below
+ * the recovered prefix is ever rewritten.
  * ---------------------------------------------------------------------- */
 
 static bool prepare_superblock(struct vsr_io *io, uint32_t replica,
@@ -3902,9 +3932,10 @@ static void listing_count(struct vsr_io_listing *listing, uint64_t suffix)
 }
 
 /* Looks at the entries read: counts the files set aside and returns the name
- * of the next clients file, or NULL once it has seen them all. A name that is
- * neither, or a directory's, is not the store's. */
-static const char *listing_clients(struct vsr_io_store *store)
+ * of the next clients file, a fetch's temporary one too with `temporary`, or
+ * NULL once it has seen them all. A name that is none of these, or a
+ * directory's, is not the store's. */
+static const char *listing_clients(struct vsr_io_store *store, bool temporary)
 {
     struct vsr_io_listing *listing = &store->listing;
 
@@ -3923,7 +3954,8 @@ static const char *listing_clients(struct vsr_io_store *store)
             continue;
         }
         if (vsr_io_codec_get_clients_name(entry->name, &id, &rest)) {
-            if (rest[0] == '\0') {
+            if (rest[0] == '\0' ||
+                (temporary && strcmp(rest, VSR_IO_TMP_SUFFIX) == 0)) {
                 return entry->name;
             }
         } else if (strncmp(entry->name, STORE_LOG_NAME, log) == 0) {
@@ -3949,14 +3981,29 @@ static void listing_publish(struct vsr_io_store *store)
     }
 }
 
+/* The entries read are looked at: whether the listing is over. Renames and
+ * unlinks may move positions, so it starts again until a whole pass changed
+ * nothing (decisions/directory-listing). */
+static bool listing_over(struct vsr_io_store *store)
+{
+    if (store->listing.changed != 0) {
+        listing_start(store);
+        return false;
+    }
+    if (store->listing.filled != 0) {
+        return false;
+    }
+    listing_publish(store);
+    return true;
+}
+
 /* A creation that started over read entries: it only counts them. The clients
  * files are the replica's own by now, fetched since the core heard NOT_FOUND. */
 static void creation_listed(struct vsr_io_store *store)
 {
-    while (listing_clients(store) != NULL) {
+    while (listing_clients(store, false) != NULL) {
     }
-    if (store->listing.filled == 0) {
-        listing_publish(store);
+    if (listing_over(store)) {
         store->creation = CREATION_WRITE;
     }
 }
@@ -4100,29 +4147,22 @@ static void aside_done(struct vsr_io_store *store)
 }
 
 /* The entries read are looked at up to the next clients file, which is
- * renamed. Renames may move positions, so the listing starts again until a
- * whole pass finds none (decisions/directory-listing). */
+ * renamed. */
 static void aside_scan(struct vsr_io_store *store)
 {
-    struct vsr_io_listing *listing = &store->listing;
-    const char *name = listing_clients(store);
+    const char *name = listing_clients(store, false);
 
     if (name != NULL) {
         if (aside_names(store, name)) {
-            listing->changed = 1;
+            store->listing.changed = 1;
             store->aside_stage = ASIDE_CLIENTS;
         }
         return;
     }
     store->aside_stage = ASIDE_LIST;
-    if (listing->changed != 0) {
-        listing_start(store);
+    if (!listing_over(store)) {
         return;
     }
-    if (listing->filled != 0) {
-        return;
-    }
-    listing_publish(store);
     if (store->log_slot >= 0) {
         store->aside_stage = ASIDE_CLOSE;
     } else if (store->aside_suffix != 0) {
@@ -4167,6 +4207,62 @@ static void aside_advance(struct vsr_io_store *store)
 static void recovery_refuse(struct vsr_io_store *store, uint32_t refusal)
 {
     recovery_fail(store, vsr_io_store_refuse(store, refusal));
+}
+
+/* NEW and JOIN read entries of the directory, with an empty log in it or none:
+ * a clients file or one set aside says that a replica ran there
+ * (decisions/stray-store-files). The pass goes to its end, so that the status
+ * has the files set aside. */
+static void recovery_used(struct vsr_io_store *store)
+{
+    struct vsr_io_listing *listing = &store->listing;
+
+    while (listing_clients(store, false) != NULL) {
+        listing->clients = 1;
+    }
+    if (!listing_over(store)) {
+        return;
+    }
+    if (listing->clients != 0 || listing->files != 0) {
+        recovery_refuse(store, VSR_IO_STORE_REFUSED_USED);
+    } else if (store->log_slot >= 0) {
+        store->recovery.stage = RECOVERY_FLUSH;
+    } else {
+        store->recovery.stage = RECOVERY_NONE;
+        creation_begin(store, CREATION_WRITE);
+    }
+}
+
+/* Whether the recovered checkpoint has a clients file that the replica uses:
+ * a WITNESS has none. */
+static bool recovery_has_base(const struct vsr_io_store *store)
+{
+    return store->recovery.sequence > 0 &&
+           store->hard.role == VSR_MEMBER_FULL && !id_zero(store->anchor.id);
+}
+
+/* The entries read are looked at up to the next stray, a clients file that the
+ * recovered checkpoint doesn't name or a fetch's temporary one, which is
+ * unlinked. The recovered prefix is on media by now, so no later recovery goes
+ * back to a checkpoint that names another file (decisions/stray-store-files).
+ */
+static void recovery_strays(struct vsr_io_store *store)
+{
+    char kept[VSR_IO_CLIENTS_NAME_BYTES] = "";
+    const char *name;
+
+    if (recovery_has_base(store)) {
+        vsr_io_codec_clients_name(store->anchor.id, kept);
+    }
+    while ((name = listing_clients(store, true)) != NULL) {
+        if (strcmp(name, kept) != 0 &&
+            file_path(store->aside_from, store->path, name, "") != NULL) {
+            store->recovery.stage = RECOVERY_UNLINK;
+            return;
+        }
+    }
+    store->recovery.stage =
+        listing_over(store) ? RECOVERY_DIR_SYNC : RECOVERY_STRAYS;
 }
 
 /* Bytes of the first read, whole configured blocks: enough to find copy B of
@@ -4536,8 +4632,7 @@ static void recovery_scan_end(struct vsr_io_store *store)
     store->retained_floor = 0;
     store->file_head = r->resume;
     extent_begin(store, r->last_slot, 0);
-    if (r->sequence > 0 && store->hard.role == VSR_MEMBER_FULL &&
-        !id_zero(store->anchor.id)) {
+    if (recovery_has_base(store)) {
         /* Step 7: the snapshot module loads the anchor's file. */
         store->base_state = BASE_WANTED;
         store->base_kind = BASE_RECOVERY;
@@ -4545,6 +4640,11 @@ static void recovery_scan_end(struct vsr_io_store *store)
         store->base_id = store->anchor.id;
         store->base_sequence = store->client_base;
         r->stage = RECOVERY_BASE;
+        return;
+    }
+    if (store->start_mode != VSR_START_RECOVER) {
+        r->stage = RECOVERY_USED; /* A log without a record. */
+        listing_start(store);
         return;
     }
     r->stage = RECOVERY_FLUSH;
@@ -4978,6 +5078,47 @@ static bool recovery_flush(struct vsr_io *io, uint32_t replica,
     return true;
 }
 
+/* One read of the listing, into the ring. */
+static bool prepare_listing(struct vsr_io *io, uint32_t replica,
+                            struct vsr_io_store *store, struct vsr_io_sqe *sqe)
+{
+    uint32_t slot = take_slot(io, VSR_IO_SLOT_FILE, replica, FILE_LIST, 0);
+
+    if (slot == NONE) {
+        return false;
+    }
+    memset(sqe, 0, sizeof(*sqe));
+    sqe->opcode = VSR_IO_SQE_GETDENTS;
+    sqe->fd = store->dir_fd;
+    sqe->addr = dir_path(store);
+    sqe->addr2 = store->ring;
+    sqe->length = (uint32_t)(store->ring_size < STORE_LISTING_BYTES
+                                 ? store->ring_size
+                                 : STORE_LISTING_BYTES);
+    sqe->offset = store->listing.position;
+    sqe->user_data = vsr_io_slots_user_data(&io->slots, slot);
+    store->file_op = FILE_LIST;
+    return true;
+}
+
+/* The UNLINKAT of a stray. */
+static bool prepare_unlink(struct vsr_io *io, uint32_t replica,
+                           struct vsr_io_store *store, struct vsr_io_sqe *sqe)
+{
+    uint32_t slot = take_slot(io, VSR_IO_SLOT_FILE, replica, FILE_UNLINK, 0);
+
+    if (slot == NONE) {
+        return false;
+    }
+    memset(sqe, 0, sizeof(*sqe));
+    sqe->opcode = VSR_IO_SQE_UNLINKAT;
+    sqe->fd = store->dir_fd;
+    sqe->addr = store->aside_from;
+    sqe->user_data = vsr_io_slots_user_data(&io->slots, slot);
+    store->file_op = FILE_UNLINK;
+    return true;
+}
+
 /* One recovery step: advances through the stages needing no I/O and
  * issues at most one record; false while a completion is awaited. */
 static bool prepare_recovery(struct vsr_io *io, uint32_t replica,
@@ -5040,14 +5181,18 @@ static bool prepare_recovery(struct vsr_io *io, uint32_t replica,
         case RECOVERY_FLUSH:
         case RECOVERY_FLUSH_AGAIN:
             if (store->options.sync_mode != VSR_IO_SYNC_FDATASYNC) {
-                r->stage = r->stage == RECOVERY_FLUSH ? RECOVERY_SUPERBLOCK
-                                                      : RECOVERY_DIR_SYNC;
+                recovery_flushed(store);
                 continue;
             }
             return recovery_flush(io, replica, store, sqe);
         case RECOVERY_SUPERBLOCK:
             store->superblock_dirty = 1;
             return prepare_superblock(io, replica, store, sqe);
+        case RECOVERY_USED:
+        case RECOVERY_STRAYS:
+            return prepare_listing(io, replica, store, sqe);
+        case RECOVERY_UNLINK:
+            return prepare_unlink(io, replica, store, sqe);
         case RECOVERY_DIR_SYNC:
             return prepare_fsync(io, replica, store, sqe, FILE_DIR_SYNC,
                                  (int32_t)store->dir_slot);
@@ -5133,29 +5278,6 @@ static bool prepare_dir(struct vsr_io *io, uint32_t replica,
     sqe->op_flags = (uint32_t)(O_RDONLY | O_DIRECTORY);
     sqe->user_data = vsr_io_slots_user_data(&io->slots, slot);
     store->file_op = FILE_DIR;
-    return true;
-}
-
-/* One read of the listing, into the ring. */
-static bool prepare_listing(struct vsr_io *io, uint32_t replica,
-                            struct vsr_io_store *store, struct vsr_io_sqe *sqe)
-{
-    uint32_t slot = take_slot(io, VSR_IO_SLOT_FILE, replica, FILE_LIST, 0);
-
-    if (slot == NONE) {
-        return false;
-    }
-    memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = VSR_IO_SQE_GETDENTS;
-    sqe->fd = store->dir_fd;
-    sqe->addr = dir_path(store);
-    sqe->addr2 = store->ring;
-    sqe->length = (uint32_t)(store->ring_size < STORE_LISTING_BYTES
-                                 ? store->ring_size
-                                 : STORE_LISTING_BYTES);
-    sqe->offset = store->listing.position;
-    sqe->user_data = vsr_io_slots_user_data(&io->slots, slot);
-    store->file_op = FILE_LIST;
     return true;
 }
 

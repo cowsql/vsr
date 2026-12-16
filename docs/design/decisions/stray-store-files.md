@@ -12,7 +12,9 @@ NEW and JOIN refuse a directory that holds a log with a record, a
 `clients-<id>` or a file set aside, before they write anything
 (decisions/wrong-options-refuse-the-start). An empty log alone is a creation
 that a crash cut short, and they go on over it
-(decisions/recover-missing-log).
+(decisions/recover-missing-log). A replicated replica can lose every record
+of its log and keep the clients file of a CAPTURE: a NEW start over that is
+refused too, until a RECOVER has unlinked the file.
 
 The store does both with a listing of the directory
 (decisions/directory-listing), while it opens.

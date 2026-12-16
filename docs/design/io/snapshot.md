@@ -694,6 +694,8 @@ status is decided as follows.
   - `test_replicated_drop`: in replicated mode, an old checkpoint's DROP
     that ends within a flush interval with no further request, and a
     replica stopped right after a PUBLISH that gets to STOPPED as soon;
+  - `test_capture_crash`: a crash in a CAPTURE, whose clients file the next
+    start unlinks, and a FETCH from the checkpoint before it;
   - `test_corrupt_source`: damaged sources fail the FETCH `FAILED` and
     never fence the learner;
   - `test_prepare_wake`: a base load failed in prepare, for a name that

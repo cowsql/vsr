@@ -26,7 +26,8 @@
  * RESTORE and INSTALL, and recovery of the anchor's file after a crash
  * (decisions/base-file-at-recovery); durable files and drops over repeated
  * checkpoints; a replicated replica's DROP ending without a request, or
- * under a STOP; a corrupt source's FETCH completing FAILED, never fencing
+ * under a STOP; a CAPTURE cut short by a crash, whose clients file the next
+ * start unlinks (decisions/stray-store-files); a corrupt source's FETCH completing FAILED, never fencing
  * the learner; an outcome the module decides in its prepare waking the
  * loop at once (decisions/snapshot-fetch).
  *
@@ -372,6 +373,74 @@ static void test_replicated_drop(void)
     }
 }
 
+static bool two_files(void *ctx)
+{
+    struct listing files;
+
+    list_clients(ctx, &files);
+    return files.count == 2;
+}
+
+/* A cluster of one checkpoints, commits on and crashes in the next CAPTURE,
+ * whose clients file the crash keeps. The log names the first checkpoint: the
+ * start unlinks the other file, and a JOIN learner gets its checkpoint from
+ * the one left. */
+static void test_capture_crash(void)
+{
+    struct iow_group g;
+    struct iow_app *app;
+    struct iow_app *learner;
+    struct iow_node *n;
+    struct listing before;
+    struct listing after;
+    uint64_t committed;
+    uint64_t op;
+
+    iow_open_sim(2, seed(7), NULL);
+    n = iow_node_open(0);
+    iow_mesh(1, iow_cluster(6));
+    app = iow_attach(n, 0, iow_cluster(6), 1, 1, VSR_START_NEW);
+    CHECK(iow_run_until(iow_app_normal, app, 5000 * IOW_MS));
+    memset(&g, 0, sizeof(g));
+    g.count = 1;
+    g.apps[0] = app;
+    iow_group_commit(&g, 4);
+    op = checkpoint_group(&g);
+    iow_run_for(50 * IOW_MS);
+    list_clients(app, &before);
+    CHECK(before.count == 1 && app->captures == 1);
+    iow_group_commit(&g, 3);
+    committed = committed_of(app);
+    iow_core_event(app, VSR_EVENT_CHECKPOINT, 0, 0, NULL, 0);
+    CHECK(iow_run_until(two_files, app, 5000 * IOW_MS));
+    iow_crash(n);
+    iow_restart(n);
+    list_clients(app, &after);
+    CHECK(after.count == 2);
+    iow_replica_options(app, iow_cluster(6), 1, 1, VSR_START_RECOVER, 0);
+    app = iow_attach_with(n, 0);
+    app->fetch_by_stream = true;
+    wait_caught_up(app, committed);
+    CHECK(app->recovered_checkpoint_op == op);
+    list_clients(app, &after);
+    CHECK(after.count == 1 && after.temporary == 0);
+    CHECK(strcmp(after.names[0], before.names[0]) == 0);
+    /* It serves a FETCH. */
+    iow_authorize(iow_cluster(6), 2, 2);
+    n = iow_node_open(1);
+    learner = iow_attach(n, 0, iow_cluster(6), 2, 1, VSR_START_JOIN);
+    learner->fetch_by_stream = true;
+    wait_caught_up(learner, committed);
+    CHECK(learner->fetches_ok == 1 && learner->installs >= 1);
+    list_clients(learner, &after);
+    CHECK(after.count == 1 && after.temporary == 0);
+    CHECK(strcmp(after.names[0], before.names[0]) == 0);
+    g.apps[1] = learner;
+    g.count = 2;
+    iow_group_close(&g);
+    iow_close();
+}
+
 /* -------------------------------------------------------------------------
  * A corrupt source (decisions/snapshot-fetch)
  * ---------------------------------------------------------------------- */
@@ -537,6 +606,7 @@ int main(int argc, char **argv)
     RUN(test_fetch_restore);
     RUN(test_sync_drop);
     RUN(test_replicated_drop);
+    RUN(test_capture_crash);
     RUN(test_corrupt_source);
     RUN(test_prepare_wake);
 #undef RUN
