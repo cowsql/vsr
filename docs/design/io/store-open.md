@@ -115,6 +115,11 @@ A record above the limit that isn't the chain's next raises the floor F by
 its header, whose CRC covers `flushed`, and the sweep goes on behind the
 header.
 
+A refusal comes before damage as far as the open has read. An unreadable
+range, or valid bytes that contradict the log, end the scan where they are,
+and what lies behind them refuses nothing. Such a log is damaged under the
+old options too.
+
 ### Damage
 
 Everything else that keeps a log from being recovered whole is damage
