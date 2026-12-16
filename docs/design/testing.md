@@ -220,9 +220,9 @@ run on every action of every scheduler run and of every test over
 | Crash injection at transaction and checkpoint boundaries | Covered | `lifecycle` `append_crashes` (crash before the STORE executes, after it is readable but unacknowledged, after it is durable but unacknowledged) and `snapshot_crashes` (four stages around CAPTURE and SNAPSHOT_SYNC); scheduler crashes at any action, with the host discarding non-durable revisions and snapshots (`mem_store_crash`) |
 | Reordered effect completions | Covered | Scheduler separates `execute` from `complete` and picks effects at random; `normal_contract` `reversed_stores` |
 | Stale read rounds and read probes | Covered | Scheduler flag `64` with oracles H4 and S4; `reads` (`quorum_and_application_fence`, `backup_causal_and_deadline`) |
-| I/O faults | Covered | Scheduler flag `16`; `lifecycle` `failure_matrix` (every operation with every status); `failures`; `checkpoints` `capture_retry_and_stop` |
+| I/O faults | Covered | Scheduler flag `16`; `lifecycle` `failure_matrix` (every operation with every status); `failures`; `checkpoints` `capture_retry_and_stop` and `failed_snapshot_sync_fences` |
 | Disjoint epoch handoff | Covered | `epochs` `disjoint`; `examples/epochs`; scheduler flag `32` (disjoint successor of warmed learners) |
-| Witness promotion and demotion | Covered | `epochs` `promotion` and `same_members` (the demoted member keeps its donor image and executes nothing as a witness); scheduler flag `32` role swap |
+| Witness promotion and demotion | Covered | `epochs` `promotion` and `same_members` (the demoted member keeps its donor image and executes nothing as a witness); `checkpoints` `demoted_donor_drops_and_returns`; scheduler flag `32` role swap |
 | Demotion during disjoint handoff | Partially | Separate proposals only (open/test-demotion-in-disjoint-handoff) |
 | Duplicate CHECK_EPOCH requests across redirects | Covered | Scheduler flag `32` (`CHECK_EPOCH` resubmitted with the same identity through redirects, oracle S5); `epochs` `same_members`; `clients` `routing` |
 | Cache eviction | Covered | `client_cache_entries = 1` in `replication`, `normal_contract`, `epochs`, `clients`, `capture`, `checkpoints`, `failures`; scheduler varies client and log cache sizes; `offers` `eviction`; regressions `pressure_reload`, `lagging_reload` |

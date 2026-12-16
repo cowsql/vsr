@@ -322,7 +322,7 @@ it takes the first slot that is used, not the candidate, not pinned, not
 being dropped, and not published (except a demoted anchor, invariant 9). A
 descriptor-only slot is released at once. A local image gets a DROP with
 the slot's lease and is marked `dropping`. The task's sequence is
-`safe_sequence`: from that revision on the store names the image no more,
+`safe_sequence`: from that revision on the store doesn't need the image,
 and the host deletes it only once the revision is on media
 (decisions/checkpoint-media-order). In replicated mode the DROP may
 therefore stay out for a flush interval; its slot is taken until then, and
@@ -474,10 +474,15 @@ later are ignored.
 ## Tests
 
 - `tests/integration/checkpoints.c`: capture, trim and restart in durable,
-  replicated and minimum-budget modes; a delayed snapshot that must not
-  rewind; a recovered anchor at the log tip; distinct full-member coverage
-  before a witness publishes and trims; capture retry and STOP with a
-  CAPTURE outstanding; a recovery FETCH with duplicated messages.
+  replicated and minimum-budget modes; a recovered anchor at the log tip;
+  capture retry and STOP with a CAPTURE outstanding. In both durability
+  modes: a delayed snapshot that must not rewind, with requests answered
+  while its SNAPSHOT_SYNC is outstanding and no PUBLISH before that
+  completes; a SNAPSHOT_SYNC that fails; the revision a DROP names, first
+  issued, retried, and for a demoted anchor; a demoted member promoted
+  again; distinct full-member coverage before a witness publishes and trims;
+  a recovery FETCH with duplicated messages, synced before its RESTORE and
+  not again after a crash.
 - `tests/integration/capture.c`: hints deferred by APPLY, read and replay
   fences, coalesced, interval and genesis capture, witnesses ignoring
   hints, CAPTURE retry and corruption, inconsistent CAPTURE results,

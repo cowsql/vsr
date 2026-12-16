@@ -380,6 +380,13 @@ static void entry_free(struct vsr_io_snapshots *s,
     entry->lease = NONE;
 }
 
+/* The store writes no more: no record it takes from now on reaches the
+ * media. */
+static bool store_stopped(const struct vsr_io_store *store)
+{
+    return vsr_io_store_media(store, UINT64_MAX) == VSR_IO_FAILED;
+}
+
 /* Builds "<dir>/clients-<id>[.tmp]" (or "<dir>" alone, "." when empty)
  * into buffer; false when it does not fit. */
 static bool path_of(char *buffer, const char *dir, struct vsr_id id, bool file,
@@ -1527,6 +1534,7 @@ int vsr_io_snapshots_fetch(struct vsr_io *io, uint32_t replica, uint64_t op,
     entry->op = op;
     entry->op_type = VSR_OP_SNAPSHOT_FETCH;
     entry->task = task;
+    entry->unrecorded = store_stopped(&rep->store) ? 1 : 0;
     entry->job = VSR_IO_SNAPSHOT_JOB_FETCH;
     entry->step = STEP_OPEN;
     entry->tmp_slot = slot;
@@ -1938,6 +1946,29 @@ static void drop_settle(struct vsr_io *io, uint32_t replica,
     }
 }
 
+/* Whether a DROP still to forward may go to the caller: neither half
+ * deletes a file before the revision the DROP names is on media, since a
+ * crash can bring back an older one that needs it
+ * (decisions/checkpoint-media-order). When the store writes no more the
+ * media name the snapshot for good: the DROP ends here, as if the caller
+ * had completed it, and the file stays. */
+static bool drop_allowed(struct vsr_io *io, uint32_t replica,
+                         struct vsr_io_snapshot *entry)
+{
+    const struct vsr_io_store *store = &replica_of(io, replica)->store;
+    int32_t media = entry->unrecorded
+                        ? VSR_IO_OK
+                        : vsr_io_store_media(store, entry->task->sequence);
+
+    if (media == VSR_IO_FAILED) {
+        entry->forward_due = 0;
+        entry->keep_file = 1;
+        entry->caller_status = VSR_IO_OK;
+        drop_settle(io, replica, entry);
+    }
+    return media == VSR_IO_OK;
+}
+
 int vsr_io_snapshots_capture(struct vsr_io *io, uint32_t replica, uint64_t op,
                              const struct vsr_snapshot_task *task)
 {
@@ -2009,6 +2040,7 @@ int vsr_io_snapshots_capture(struct vsr_io *io, uint32_t replica, uint64_t op,
     entry->op = op;
     entry->op_type = VSR_OP_SNAPSHOT_CAPTURE;
     entry->task = task;
+    entry->unrecorded = store_stopped(&rep->store) ? 1 : 0;
     entry->sequence = task->sequence;
     entry->forward_due = 1;
     entry->job = VSR_IO_SNAPSHOT_JOB_WRITE;
@@ -2107,7 +2139,7 @@ int vsr_io_snapshots_drop(struct vsr_io *io, uint32_t replica, uint64_t op,
     }
     if (entry == NULL) {
         /* An id the registry does not hold (a file left by an earlier
-         * run, or none): forwarded all the same, then clients-<id> is
+         * run, or none): handled all the same, then clients-<id> is
          * unlinked if it exists. */
         entry = entry_take(s, task->checkpoint->id, VSR_IO_SNAPSHOT_DURABLE);
         if (entry == NULL) {
@@ -2274,14 +2306,26 @@ static void sync_done(struct vsr_io *io, uint32_t replica,
     }
 }
 
-/* DROP and DISCARD: the kept slot closed, then the unlink. */
+/* The DROP's job is over: its op, unless it completed under a reader,
+ * ends with `status` and the entry is freed. */
+static void drop_end(struct vsr_io_replica *rep, struct vsr_io_snapshot *entry,
+                     int32_t status)
+{
+    entry->job = VSR_IO_SNAPSHOT_JOB_NONE;
+    if (entry->op != 0) {
+        op_complete(rep, entry, status);
+    }
+    entry_free(&rep->snapshots, entry);
+}
+
+/* DROP and DISCARD: the kept slot closed, then the unlink (a DROP given up
+ * has none). */
 static void unlink_job_done(struct vsr_io *io, uint32_t replica,
                             struct vsr_io_snapshot *entry, uint32_t step,
                             int32_t result)
 {
     struct vsr_io_replica *rep = replica_of(io, replica);
     struct vsr_io_snapshots *s = &rep->snapshots;
-    uint32_t job = entry->job;
     int32_t status;
 
     entry->step = STEP_IDLE;
@@ -2292,6 +2336,10 @@ static void unlink_job_done(struct vsr_io *io, uint32_t replica,
             id_equal(rep->store.client_base_id, entry->id)) {
             rep->store.base_slot = -1;
         }
+        if (entry->keep_file) {
+            drop_end(rep, entry, VSR_IO_OK);
+            return;
+        }
         entry->step = STEP_UNLINK;
         return;
     }
@@ -2301,8 +2349,8 @@ static void unlink_job_done(struct vsr_io *io, uint32_t replica,
         s->error = result;
     }
     entry->on_disk = 0;
-    entry->job = VSR_IO_SNAPSHOT_JOB_NONE;
-    if (job == VSR_IO_SNAPSHOT_JOB_DISCARD) {
+    if (entry->job == VSR_IO_SNAPSHOT_JOB_DISCARD) {
+        entry->job = VSR_IO_SNAPSHOT_JOB_NONE;
         if (entry->op_type == VSR_OP_SNAPSHOT_CAPTURE) {
             capture_settle(io, replica, entry);
         } else {
@@ -2310,10 +2358,7 @@ static void unlink_job_done(struct vsr_io *io, uint32_t replica,
         }
         return;
     }
-    if (entry->op != 0) {
-        op_complete(rep, entry, status);
-    }
-    entry_free(s, entry);
+    drop_end(rep, entry, status);
 }
 
 /* The kept slot of a file that is neither the base nor the latest capture
@@ -2394,6 +2439,10 @@ static void forward_due(struct vsr_io *io, uint32_t replica)
         if (entry->state == VSR_IO_SNAPSHOT_FREE || !entry->forward_due) {
             continue;
         }
+        if (entry->op_type == VSR_OP_SNAPSHOT_DROP &&
+            !drop_allowed(io, replica, entry)) {
+            continue; /* Held for the media, or given up. */
+        }
         f = vsr_io_forward(io, rep, VSR_IO_OP_CORE);
         if (f == NULL) {
             return; /* Ring full: poll reports MORE. */
@@ -2453,17 +2502,24 @@ void vsr_io_snapshots_poll(struct vsr_io *io, uint32_t replica, uint64_t now)
     if (s->writer.snapshot != NONE) {
         writer_stage(io, replica);
     }
+    /* Before the jobs start: a DROP given up here starts its own below,
+     * since no event need bring another poll. */
+    forward_due(io, replica);
     for (uint32_t i = 0; i < s->count; ++i) {
         struct vsr_io_snapshot *entry = &s->entries[i];
 
-        if (entry->state == VSR_IO_SNAPSHOT_DROPPING && entry->unlink_due &&
-            entry->readers == 0 && entry->job == VSR_IO_SNAPSHOT_JOB_NONE) {
-            entry->unlink_due = 0;
-            entry->job = VSR_IO_SNAPSHOT_JOB_DROP;
-            entry->step = entry->file_slot >= 0 ? STEP_CLOSE : STEP_UNLINK;
+        if (entry->state != VSR_IO_SNAPSHOT_DROPPING || !entry->unlink_due ||
+            entry->readers != 0 || entry->job != VSR_IO_SNAPSHOT_JOB_NONE) {
+            continue;
         }
+        entry->unlink_due = 0;
+        if (entry->keep_file && entry->file_slot < 0) {
+            drop_end(rep, entry, VSR_IO_OK); /* Nothing to close. */
+            continue;
+        }
+        entry->job = VSR_IO_SNAPSHOT_JOB_DROP;
+        entry->step = entry->file_slot >= 0 ? STEP_CLOSE : STEP_UNLINK;
     }
-    forward_due(io, replica);
 }
 
 /* -------------------------------------------------------------------------
