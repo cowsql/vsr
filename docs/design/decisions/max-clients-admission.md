@@ -7,8 +7,9 @@ Formerly: 27
 enforces it where requests enter: `vsr_io_submit` returns `ELIMIT` for a
 REQUEST the store does not admit, so no replica's client table grows past
 the limit. The core's fence when a client table fills stays, as an
-invariant that admission keeps from firing, except in the case
-open/engine-busy-reply-ends-admission describes.
+invariant that admission keeps from firing, except in the cases
+open/engine-busy-reply-ends-admission and
+open/store-admission-crowds-out-logged-clients describe.
 
 Admission counts every client in the table, in-flight incarnations
 included. An incarnation is in flight from its admission until it is
@@ -27,11 +28,14 @@ or is given back when there is none. A place an earlier REQUEST took stays
 (decisions/admission-in-flight-flag).
 
 Why: Fencing a replica when a table fills is a time bomb under connection
-churn. Admission at the primary keeps every replica within the limit.
+churn. Admission at the primary keeps the clients the group completes within
+the limit, on every replica. `vsr_io_submit` admits on a backup too, and a
+place taken there counts against that backup's own table until the REPLY
+gives it back.
 
 Rejected:
 
 - The fence as the only handling: a table filled by churn fences the
   replica.
 - Admission control inside the core: admission at the primary's submit
-  already keeps every replica within the limit.
+  already keeps what the group completes within the limit.

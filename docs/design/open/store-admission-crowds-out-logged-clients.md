@@ -33,10 +33,10 @@ Two other paths meet the same limit:
   still recovering, so `index_apply` or `retained_rebuild` can find the
   table full, and the recovery fails.
 
-decisions/max-clients-admission and the comment on `vsr_io_submit` in
-`include/vsr-io.h` say that admission keeps every replica within the
-limit. That holds for what the group completes, not for a backup's own
-admissions.
+The comment on `vsr_io_submit` in `include/vsr-io.h` says that admission
+keeps every replica within the limit. That holds for what the group
+completes, not for a backup's own admissions
+(decisions/max-clients-admission).
 
 To close it: let what the log brings take a place whatever is in flight,
 and decide what becomes of an admitted request that no longer has one.
