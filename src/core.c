@@ -658,7 +658,8 @@ static uint32_t completion_failure(const struct vsr_operation *operation,
     case VSR_OP_SNAPSHOT_INSTALL:
         return VSR_FAILURE_APPLICATION;
     case VSR_OP_SNAPSHOT_SYNC:
-        return VSR_FAILURE_SNAPSHOT;
+        /* RETRY loses the image alone: the checkpoint module takes another. */
+        return status == VSR_IO_RETRY ? VSR_FAILURE_NONE : VSR_FAILURE_SNAPSHOT;
     case VSR_OP_LOAD:
         return status == VSR_IO_CORRUPT || status == VSR_IO_FAILED ||
                        status == VSR_IO_CANCELLED

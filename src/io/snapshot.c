@@ -2184,8 +2184,8 @@ int vsr_io_snapshots_sync(struct vsr_io *io, uint32_t replica, uint64_t op,
         return VSR_IO_FAILED;
     }
     /* A RELEASE of the kept slot is housekeeping: a SYNC cancels it while
-     * its CLOSE is still to issue, or follows it (a RETRY would fence the
-     * replica). */
+     * its CLOSE is still to issue, or follows it (a RETRY would cost the
+     * image). */
     if (entry->op != 0 || (entry->job != VSR_IO_SNAPSHOT_JOB_NONE &&
                            entry->job != VSR_IO_SNAPSHOT_JOB_RELEASE)) {
         return VSR_IO_RETRY;
