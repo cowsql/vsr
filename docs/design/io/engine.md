@@ -279,9 +279,11 @@ Then, when `vsr_step_many` returned an error and so refused the event at
 - a MESSAGE: dropped, its lease freed, counted in `frames_rejected`.
 - a caller event: dropped, and its lease returns through a RELEASE op
   (the event stays while the ring has no room for it, and the poll reports
-  MORE). Dropping a REQUEST ends its client's admission, as a REPLY with a
-  status other than OK does (`vsr_io_store_replied`;
-  decisions/admission-in-flight-flag); one that stays keeps it.
+  MORE). A dropped REQUEST whose submit took its client's place in the
+  client table passes it to the client's next REQUEST in the events ring.
+  Without one it ends the admission (`vsr_io_store_replied`), as a REPLY
+  with a status other than OK does. Any other dropped REQUEST leaves the
+  admission alone (decisions/admission-in-flight-flag).
 
 Each drop is counted in `events_rejected` and in the replica's
 `rejected`.
@@ -331,7 +333,7 @@ Events are taken in order. The first refusal stops the call with
 | CORE TIME, MESSAGE | `EINVAL` |
 | CORE COMPLETE of an op the snapshot module forwarded | the module takes it during the call (`EINVAL` if it refuses); the caller's lease returns at once as a RELEASE op (`AGAIN` while the ring has no room) |
 | CORE COMPLETE, STOP | the priority ring (`operations + 1`, so a caller within the core's contract never finds it full); a STOP also marks the replica stopping |
-| CORE REQUEST | `EINVAL` after a STOP, without data or with a zero client id; `AGAIN` when the events ring is full; `ELIMIT` when the store does not admit the client (decisions/max-clients-admission); else queued |
+| CORE REQUEST | `EINVAL` after a STOP, without data or with a zero client id; `AGAIN` when the events ring is full; `ELIMIT` when the store does not admit the client (decisions/max-clients-admission); else queued, marked when it took its client's place (decisions/admission-in-flight-flag) |
 | CORE CLIENT_QUERY, READ, CHECKPOINT | `EINVAL` after a STOP; else queued, `AGAIN` when full |
 | COMPLETE (rail) | by `vsr_io_streams_op_kind(id)`: SERVE to `vsr_io_streams_served`, DATA to `vsr_io_streams_data_done`, else `vsr_io_links_handshake_done`; a stale id is `EINVAL` (decisions/stream-handles-and-op-ids) |
 | STREAM_OPEN, STREAM_WRITE, STREAM_CLOSE | `EINVAL` for an OPEN or WRITE without data; else the stream module, whose status stops the call; no RELEASE follows these leases (decisions/stream-op-leases) |
@@ -630,7 +632,8 @@ finds nothing new.
   returns it, as it returns an executor error from `submit_and_wait`.
 - **Refused by the core.** An event the core refuses is dropped and
   counted, with its lease returned or freed. It is never retried for ever.
-  A dropped REQUEST ends its client's admission.
+  A dropped REQUEST gives back only a client-table place that its own
+  submit took and no queued REQUEST of its client needs.
 - **Malformed ops.** A malformed op completes FAILED, and a refused or
   evicted SEND completes RETRY, `retry_ns` later.
 - **Stale input.** Stale completions and stale RELEASEs are counted and
@@ -666,12 +669,12 @@ finds nothing new.
   MESSAGE delivery.
 - `tests/unit/engine`: the public loop over the simulated executor. It
   covers routing order and kinds, attach (the pool's rule: one slab short,
-  a second replica, a STOPPED one, the leases' share), entry
-  and submit errors, refused events and the admission a refused REQUEST
-  gives back, STATUS and the poll's flags, groups, capture, streams, busy
-  attach and detach, prepare's order, stale completions, EXTERNAL
-  handshakes, `vsr_io_run`, a small ring, stream timers, redial, a view
-  change, replicated flushes, and purity (`tests/lib/pure_executor`
+  a second replica, a STOPPED one, the leases' share), entry and submit
+  errors, refused events and the admission a refused REQUEST gives back,
+  passes on or leaves alone, STATUS and the poll's flags, groups, capture,
+  streams, busy attach and detach, prepare's order, stale completions,
+  EXTERNAL handshakes, `vsr_io_run`, a small ring, stream timers, redial,
+  a view change, replicated flushes, and purity (`tests/lib/pure_executor`
   around every primitive).
 - `tests/integration/engine`: real engines, cores and stores on simulated
   nodes. It covers attach modes, a group's life cycle, admission, close

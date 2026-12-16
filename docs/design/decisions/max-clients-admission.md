@@ -15,13 +15,16 @@ included. An incarnation is in flight from its admission until it is
 indexed or replied to; the store keeps that as a flag in the client table
 entry (decisions/admission-in-flight-flag). Indexing the request ends
 it, and so does a REPLY whose status is not OK, BUSY included
-(decisions/routing-details), or the drop of a REQUEST the core refuses.
+(decisions/routing-details), or the drop of a refused REQUEST that holds
+the place.
 
 Admission is a side effect, so `vsr_io_submit` checks it last, after its
 `EINVAL` refusals and after the room in the event ring
 (decisions/caller-event-rings): a REQUEST the ring refuses never takes a
-client-table place. One the core refuses at its step gives back the place
-it took when the engine drops it (decisions/admission-in-flight-flag).
+client-table place. When the engine drops one the core refused at its
+step, the place its submit took goes to the client's next queued REQUEST,
+or is given back when there is none. A place an earlier REQUEST took stays
+(decisions/admission-in-flight-flag).
 
 Why: Fencing a replica when a table fills is a time bomb under connection
 churn. Admission at the primary keeps every replica within the limit.

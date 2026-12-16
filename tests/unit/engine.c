@@ -36,7 +36,7 @@
  * errors and while busy, the pool's rule at attach and the leases' share
  * following attach and detach (decisions/lease-slabs), every public function's refusals, submit
  * statuses and queue order, the admission a REQUEST the core refuses gives
- * back, STATUS emission and poll flags, a three-replica group committing,
+ * back, passes on or leaves alone, STATUS emission and poll flags, a three-replica group committing,
  * capture and fetch, streams and their timers, prepare's order, capacity
  * and deadline, stale and duplicate
  * completions, EXTERNAL handshakes, vsr_io_run, redials, a view change
@@ -205,8 +205,9 @@ struct world {
     uint32_t nodes;
     struct node node[NODES];
     uint64_t incarnation;
-    uint32_t durability;  /* Of the replicas attached next. */
-    uint32_t max_clients; /* Theirs, 0 for store_options' own. */
+    uint32_t durability;     /* Of the replicas attached next. */
+    uint32_t max_clients;    /* Theirs, 0 for store_options' own. */
+    uint64_t batch_delay_ns; /* Theirs. */
 };
 
 static struct world world;
@@ -1052,6 +1053,7 @@ static void app_options(struct app *app, struct vsr_id cluster,
     core->transfer_timeout_ns = 100 * MS;
     core->start_mode = mode;
     core->durability = world.durability;
+    core->batch_delay_ns = world.batch_delay_ns;
     app->options.store = store_options();
     if (world.max_clients != 0) {
         app->options.store.max_clients = world.max_clients;
@@ -2492,6 +2494,133 @@ static void test_queued_refusal_admission(void)
     CHECK(app->replica->events_count == 0);
     CHECK(client_entry(app, 2) == NULL);
     CHECK(leases_out(app) == 0);
+    stop_app(app);
+    check_idle_replica(app);
+    detach_app(app);
+    close_node(n);
+    world_close();
+}
+
+/* A client's request the core holds: taken from the ring, admitted, and
+ * neither stored nor answered. */
+static bool request_held(const struct app *app, uint64_t client)
+{
+    const struct vsr_io_client *entry = client_entry(app, client);
+
+    return app->replica->events_count == 0 && entry != NULL &&
+           entry->inflight != 0 && entry->retained == 0 && app->replies == 0;
+}
+
+/* The first request is stored, applied and answered OK, and the replica is
+ * healthy. */
+static void check_held_answered(struct app *app)
+{
+    struct replies_at_least want = {app, 1};
+
+    CHECK(run_until(replies_reached, &want, 20000));
+    CHECK(app->replies == 1 && app->replies_ok == 1);
+    CHECK(app->applied_entries == 1);
+    run_for(5 * MS);
+    CHECK(app->status.state == VSR_STATE_NORMAL);
+}
+
+/* Dropping a REQUEST ends its client's admission only when its own submit
+ * took the place (decisions/admission-in-flight-flag). With max_clients 1,
+ * client 1's good REQUEST waits out the batch delay in the core when a
+ * malformed one of the same client is dropped: client 2 gets no place, so
+ * the APPEND of the held request finds its own. */
+static void test_refusal_keeps_held_admission(void)
+{
+    struct node *n;
+    struct app *app;
+    struct vsr_io_event event;
+
+    world_open(1, 33);
+    world.max_clients = 1;
+    world.batch_delay_ns = 2 * MS;
+    n = node_open(0);
+    app = app_attach(n, 0, cluster_of(1), 1, 1, VSR_START_NEW);
+    CHECK(run_until(app_normal, app, 20000));
+
+    make_request(app, 1, 1, &event);
+    CHECK(submit_event(app, &event) == VSR_OK);
+    iterate(n);
+    CHECK(request_held(app, 1));
+    vsr_io_wake(n->io); /* Dropped now, not when the batch is due. */
+    refuse_request(app, 1, 2);
+    check_table_full(app, 2);
+    CHECK(request_held(app, 1));
+    check_held_answered(app);
+    stop_app(app);
+    check_idle_replica(app);
+    detach_app(app);
+    close_node(n);
+    world_close();
+}
+
+/* A dropped REQUEST that took its client's place leaves it to the next one
+ * of that client still queued (decisions/admission-in-flight-flag). With
+ * max_clients 1, two malformed REQUESTs and a good one of a new client are
+ * queued before any step: once both were dropped, and while the core holds
+ * the good one unstored, client 2 gets no place. */
+static void test_refusal_passes_admission_on(void)
+{
+    struct node *n;
+    struct app *app;
+    struct vsr_io_event event;
+
+    world_open(1, 34);
+    world.max_clients = 1;
+    world.batch_delay_ns = 2 * MS;
+    n = node_open(0);
+    app = app_attach(n, 0, cluster_of(1), 1, 1, VSR_START_NEW);
+    CHECK(run_until(app_normal, app, 20000));
+
+    for (uint64_t number = 1; number <= 2; ++number) {
+        make_malformed(app, 1, number, &event);
+        CHECK(submit_event(app, &event) == VSR_OK);
+    }
+    make_request(app, 1, 3, &event);
+    CHECK(submit_event(app, &event) == VSR_OK);
+    CHECK(app->replica->events_count == 3);
+    iterate(n);
+    CHECK(app->replica->rejected == 2 && app->releases == 2);
+    check_table_full(app, 2);
+    CHECK(request_held(app, 1));
+    check_held_answered(app);
+    stop_app(app);
+    check_idle_replica(app);
+    detach_app(app);
+    close_node(n);
+    world_close();
+}
+
+/* The place goes to no other client's REQUEST: with a good REQUEST of
+ * client 2 queued behind client 1's malformed one, the drop gives client
+ * 1's place back. */
+static void test_refusal_skips_other_clients(void)
+{
+    struct node *n;
+    struct app *app;
+    struct vsr_io_event event;
+
+    world_open(1, 35);
+    world.max_clients = 2;
+    world.batch_delay_ns = 2 * MS;
+    n = node_open(0);
+    app = app_attach(n, 0, cluster_of(1), 1, 1, VSR_START_NEW);
+    CHECK(run_until(app_normal, app, 20000));
+
+    make_malformed(app, 1, 1, &event);
+    CHECK(submit_event(app, &event) == VSR_OK);
+    make_request(app, 2, 1, &event);
+    CHECK(submit_event(app, &event) == VSR_OK);
+    check_table_full(app, 3);
+    iterate(n);
+    CHECK(app->replica->rejected == 1 && app->releases == 2);
+    CHECK(client_entry(app, 1) == NULL);
+    CHECK(request_held(app, 2));
+    check_held_answered(app);
     stop_app(app);
     check_idle_replica(app);
     detach_app(app);
@@ -3962,6 +4091,9 @@ int main(int argc, char **argv)
     RUN(test_refused_events);
     RUN(test_refused_request_admission);
     RUN(test_queued_refusal_admission);
+    RUN(test_refusal_keeps_held_admission);
+    RUN(test_refusal_passes_admission_on);
+    RUN(test_refusal_skips_other_clients);
     RUN(test_status_and_flags);
     RUN(test_group);
     RUN(test_capture);
