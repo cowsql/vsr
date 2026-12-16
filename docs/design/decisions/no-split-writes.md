@@ -24,6 +24,9 @@ error, and so is a failed flush. It is handled by `on_write_error`:
   check the durability mode: under `VSR_DURABLE` the next SYNC fails,
   which fences the replica.
 
+A shortage or a lack of room while the store opens is none of these: the
+open waits and tries again (decisions/an-open-waits-for-resources).
+
 A failed FALLOCATE is not a write error: whether it preallocates at
 creation or grows the file by a slot, it fences the store under CONTINUE
 as under FENCE (for growth that is a bug:

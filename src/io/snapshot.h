@@ -207,16 +207,19 @@ struct vsr_io_clients_reader {
     uint64_t file_size;   /* UINT64_MAX until known. */
     uint32_t expected;    /* Records announced by the header. */
     uint32_t seen;
-    uint32_t digest;    /* CRC32C of the header and of each record
+    uint32_t digest;      /* CRC32C of the header and of each record
                              parsed, without its own CRC: the trailer's. */
-    uint32_t long_crc;  /* Of a record above result_bytes, so far. */
-    uint64_t long_left; /* Its bytes before its CRC not yet covered. */
-    uint64_t sequence;  /* Base sequence to install at the end. */
-    int32_t status;     /* Parse failure status, or OK. */
-    uint32_t stream;    /* Library stream index for FETCH, or NONE. */
-    uint32_t reads;     /* Base load: reads in flight (0 or 1). FETCH: 1
+    uint32_t range_reads; /* Recovery's load: reads in a row that could not
+                             bring the range at hand. */
+    uint64_t sequence;    /* Base sequence to install at the end. */
+    uint64_t long_left;   /* Of a record above result_bytes, the bytes before
+                             its CRC not yet covered. */
+    uint32_t long_crc;    /* Of that record, so far. */
+    int32_t status;       /* Parse failure status, or OK. */
+    uint32_t stream;      /* Library stream index for FETCH, or NONE. */
+    uint32_t reads;       /* Base load: reads in flight (0 or 1). FETCH: 1
                           until the .tmp's open succeeded. */
-    uint64_t stat[32];  /* struct statx scratch. */
+    uint64_t stat[32];    /* struct statx scratch. */
 };
 
 /* A chunk of the fetch stream held until its write completed. */
@@ -345,7 +348,8 @@ void vsr_io_snapshots_stream_end(struct vsr_io *io, uint32_t replica,
 /* Base file loads for the store: starts reading clients-<id>; each record
  * goes to vsr_io_store_base_record and the end to base_end/base_resume.
  * RETRY when the module is closed, the reader or the entry is busy, or no
- * slab, file slot or registry entry is free (poll retries by itself);
+ * slab, file slot or registry entry is free (poll retries by itself, a
+ * recovery without a file slot after the store's delay);
  * EINVAL for a zero id. The engine need not call it. */
 int vsr_io_snapshots_load_base(struct vsr_io *io, uint32_t replica,
                                struct vsr_id id, uint64_t sequence);

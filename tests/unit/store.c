@@ -29,7 +29,8 @@
  * never-rewrite rule, write errors), segment sealing and growth, the
  * superblock writes, status and close; the indexes and the client table,
  * LOADs, RECLAIM, the freeing floor and segment freeing, captures and base
- * files; and recovery, after crashes with torn and lost writes included.
+ * files; recovery, after crashes with torn and lost writes included; and
+ * the operations of an open that fail, the waits and the stop in them.
  *
  * The store is driven directly: a struct vsr_io built by vsr_io_init over
  * a fake executor supplies the pool, the slot table and the deadline set;
@@ -40,7 +41,8 @@
  * registered regions, asserts that a segment block is never written twice
  * (decisions/blocks-never-rewritten), and can tear a write at a block boundary
  * and lose it, for the recovery tests. It holds the names `log` and
- * `log.tmp` and which of them are on media, for the creation's.
+ * `log.tmp` and which of them are on media, for the creation's, and can fail
+ * one record of an open any number of times in a row.
  */
 
 #define PAGE 4096u
@@ -95,6 +97,24 @@ static struct vsr_limits limits = DEFAULT_LIMITS;
  * Disk model
  * ---------------------------------------------------------------------- */
 
+/* Names a record of an open, so that the same one is known when it is made
+ * again: `detail` is the offset of a READ, WRITE or FALLOCATE, the file of an
+ * OPENAT, and for an FSYNC the file and what it follows. */
+struct record {
+    uint8_t opcode;
+    uint64_t detail;
+};
+
+/* The next `times` completions of `record` carry `result`, the disk
+ * untouched. */
+struct record_fault {
+    struct record record;
+    uint32_t times;
+    int32_t result;
+};
+
+#define DISK_FAULTS 2u
+
 struct disk {
     uint64_t size; /* Allocated bytes of the image. */
     /* The directory: the names it shows, and those on media, which a crash
@@ -132,6 +152,7 @@ struct disk {
                             the re-read of decisions/durable-floor gets
                             past). */
     uint64_t flip_offset;
+    struct record_fault faults[DISK_FAULTS];
 };
 
 static struct disk disk;
@@ -182,6 +203,7 @@ static void disk_crash(bool lose_dirty)
     disk.fail_read = 0;
     disk.short_read = 0;
     disk.flip_armed = 0;
+    memset(disk.faults, 0, sizeof(disk.faults));
 }
 
 /* The process dies and the page cache keeps what it wrote: only the
@@ -899,12 +921,55 @@ static void harness_complete_with(uint32_t at, int32_t result)
     vsr_io_store_complete(h.io, REPLICA, index, &cqe);
 }
 
+static struct record record_of(const struct vsr_io_sqe *sqe)
+{
+    struct record record = {sqe->opcode, 0};
+
+    switch (sqe->opcode) {
+    case VSR_IO_SQE_OPENAT:
+        record.detail = (sqe->op_flags & O_DIRECTORY) != 0 ? 0
+                        : (sqe->op_flags & O_CREAT) == 0   ? 1
+                                                           : 2;
+        break;
+    case VSR_IO_SQE_FSYNC:
+        /* The directory, a new log, a log before and after the WRITE of its
+         * superblock. */
+        record.detail = sqe->fd == disk.dir_slot ? 0
+                        : sqe->op_flags == 0     ? 1
+                                                 : 2 + disk.writes;
+        break;
+    case VSR_IO_SQE_READ:
+    case VSR_IO_SQE_WRITE:
+    case VSR_IO_SQE_FALLOCATE:
+        record.detail = sqe->offset;
+        break;
+    default:
+        break;
+    }
+    return record;
+}
+
+static bool record_equal(struct record a, struct record b)
+{
+    return a.opcode == b.opcode && a.detail == b.detail;
+}
+
 /* Completes pending SQE `at`: applies it and feeds the CQE back. */
 static void harness_complete(uint32_t at)
 {
     int32_t result = 0;
 
     CHECK(h.pending[at].state == 1);
+    for (uint32_t i = 0; i < DISK_FAULTS; ++i) {
+        struct record_fault *fault = &disk.faults[i];
+
+        if (fault->times > 0 &&
+            record_equal(fault->record, record_of(&h.pending[at].sqe))) {
+            fault->times--;
+            harness_complete_with(at, fault->result);
+            return;
+        }
+    }
     disk_track_freeing();
     if (!disk_apply(&h.pending[at].sqe, &result)) {
         h.pending[at].state = 0;
@@ -948,7 +1013,8 @@ static uint32_t pending_last_of(uint8_t opcode)
     return found;
 }
 
-/* Runs prepare and completes everything, in order, until quiescent. */
+/* Runs prepare and completes everything, in order, until quiescent; the
+ * clock moves to the end of each wait of an open. */
 static void harness_run(void)
 {
     for (unsigned rounds = 0; rounds < 1000; ++rounds) {
@@ -957,6 +1023,11 @@ static void harness_run(void)
         harness_poll();
         harness_prepare();
         at = pending_first();
+        if (at == NONE && vsr_io_store_waiting(h.store)) {
+            harness_poll();
+            h.now = vsr_io_store_deadline(h.store);
+            continue;
+        }
         if (at == NONE) {
             return;
         }
@@ -2485,8 +2556,8 @@ static uint64_t open_load(uint32_t mode);
 static void store_run(const struct txn *t);
 static void expect_recovered(const struct config *c, uint64_t sequence);
 
-/* Every record of a creation, the directory's OPENAT first, fails in turn:
- * the store is FAILED under both policies, and so is everything that
+/* Every record of a creation, the directory's OPENAT first, fails in turn
+ * with an error that is no shortage: the store is FAILED under both policies, and so is everything that
  * waits, the RECOVERY load or the STORE of a RECOVER's warm-up. */
 static void test_create_failures(void)
 {
@@ -2494,15 +2565,18 @@ static void test_create_failures(void)
                                           VSR_IO_SYNC_DSYNC};
     static const uint32_t start_modes[2] = {VSR_START_NEW, VSR_START_RECOVER};
 
-    for (uint32_t variant = 0; variant < 8; ++variant) {
+    static const int32_t errors[3] = {-EIO, -EACCES, -EROFS};
+
+    for (uint32_t variant = 0; variant < 24; ++variant) {
         struct config c = base_config();
+        int32_t error = errors[variant >> 3];
         uint32_t mode = start_modes[variant & 1];
         uint32_t records = 0;
         bool failed = true;
 
         c.sync_mode = sync_modes[variant >> 1 & 1];
-        c.on_write_error = variant >> 2 != 0 ? VSR_IO_WRITE_ERROR_CONTINUE
-                                             : VSR_IO_WRITE_ERROR_FENCE;
+        c.on_write_error = (variant >> 2 & 1) != 0 ? VSR_IO_WRITE_ERROR_CONTINUE
+                                                   : VSR_IO_WRITE_ERROR_FENCE;
         for (uint32_t fail = 0; failed; ++fail) {
             uint64_t op;
             uint32_t at;
@@ -2512,7 +2586,7 @@ static void test_create_failures(void)
             failed = false;
             for (uint32_t i = 0; (at = open_next()) != NONE; ++i) {
                 if (i == fail) {
-                    harness_complete_with(at, -EIO);
+                    harness_complete_with(at, error);
                     failed = true;
                     break;
                 }
@@ -2533,7 +2607,8 @@ static void test_create_failures(void)
                 break;
             }
             CHECK(h.store->state == VSR_IO_STORE_FAILED);
-            CHECK(h.store->error == -EIO);
+            CHECK(h.store->error == error);
+            CHECK(!vsr_io_store_waiting(h.store) && h.store->waiting == 0);
             expect_completion(op, VSR_IO_FAILED);
             expect_no_completion();
             harness_poll();
@@ -2757,23 +2832,51 @@ static void test_create_two_slots(void)
     harness_close();
 }
 
-/* No slot for the directory, or none left for the log: FAILED. */
+/* No slot for the directory, or none left for the log: the open waits, says
+ * ENFILE, and goes on once the engine has one. */
 static void test_open_no_slot(void)
 {
     struct config c = base_config();
 
     for (uint32_t left = 0; left < 2; ++left) {
+        struct vsr_io_store_status status;
+        uint32_t slot = NONE;
         uint64_t op;
 
         harness_open(&c);
         for (uint32_t i = left; i < h.io->options.limits.file_slots; ++i) {
-            CHECK(vsr_io_engine_slot_alloc(h.io) != NONE);
+            slot = vsr_io_engine_slot_alloc(h.io);
+            CHECK(slot != NONE);
         }
         op = open_load(VSR_START_NEW);
+        if (left == 1) {
+            harness_complete(open_expect(VSR_IO_SQE_OPENAT));
+        }
+        harness_poll();
+        CHECK(harness_prepare() == 0);
+        /* Found in a prepare: the loop polls again at once. */
+        CHECK(h.io->deadlines.entries[DEADLINE_FLUSH].when <= h.now);
+        for (uint32_t i = 0; i < 12; ++i) {
+            vsr_io_store_status(h.store, &status);
+            CHECK(status.waiting == ENFILE && status.error == 0);
+            harness_poll();
+            CHECK(vsr_io_store_deadline(h.store) > h.now);
+            CHECK(h.io->deadlines.entries[DEADLINE_FLUSH].when ==
+                  vsr_io_store_deadline(h.store));
+            h.now = vsr_io_store_deadline(h.store);
+            harness_poll();
+            CHECK(harness_prepare() == 0);
+        }
+        expect_no_completion();
+        vsr_io_engine_slot_free(h.io, slot);
+        if (left == 0) {
+            vsr_io_engine_slot_free(h.io, slot - 1); /* The log's. */
+        }
         harness_run();
-        CHECK(h.store->state == VSR_IO_STORE_FAILED);
-        CHECK(h.store->error == -ENFILE);
-        expect_completion(op, VSR_IO_FAILED);
+        CHECK(h.store->state == VSR_IO_STORE_READY);
+        vsr_io_store_status(h.store, &status);
+        CHECK(status.waiting == 0 && status.error == 0);
+        expect_completion(op, VSR_IO_NOT_FOUND);
         harness_close();
     }
 }
@@ -5135,6 +5238,7 @@ static void expect_refused(const struct config *c, uint32_t mode,
                 ended, status.refused, refused);
     }
     CHECK(ended == VSR_IO_REFUSED && status.refused == refused);
+    CHECK(h.store->open_changed == 1); /* A STATUS op says so. */
     CHECK(status.error == 0 && h.store->state == VSR_IO_STORE_FAILED);
     CHECK(disk.writes == 0 && disk.fallocates == 0);
     CHECK(disk.flushes == 0 && disk.dir_flushes == 0);
@@ -5641,9 +5745,9 @@ static uint32_t recover_until_chunk(const struct config *c, uint64_t *op)
     }
 }
 
-/* The one re-read of a bad range (decisions/durable-floor): a read error, a
- * flipped byte and a short read on the first attempt all pass on the second, on
- * the superblocks as on a chunk; a record whose header straddles a
+/* A range read again: a read error and a short read pass on the second
+ * attempt, on the superblocks as on a chunk, and so does a flipped byte on
+ * the one re-read of a bad range (decisions/durable-floor); a record whose header straddles a
  * chunk's end is read again from its block. */
 static void test_recover_reread(void)
 {
@@ -8351,71 +8455,434 @@ static void test_review_full_segment(void)
     harness_close();
 }
 
-/* Completes pending SQEs, preparing more, until a READ at file offset
- * `offset` is pending, whose index is returned. */
-static uint32_t run_until_read_at(uint64_t offset)
+/* -------------------------------------------------------------------------
+ * Failed operations of an open (store-open.md, "Shortages and errors")
+ * ---------------------------------------------------------------------- */
+
+#define WAIT_MS UINT64_C(1000000)
+#define OPEN_RECORDS 32u
+
+static const int32_t shortages[] = {ENOMEM, EAGAIN, EMFILE,
+                                    ENFILE, ENOSPC, EDQUOT};
+static const int32_t media_errors[] = {-EIO, -ENODATA, -EILSEQ, -EBADMSG,
+                                       -EUCLEAN};
+
+/* What an open starts from: an empty directory, or a log of two slots, the
+ * second free, saved so that every open of a test finds the same. */
+struct open_case {
+    struct config config;
+    bool recovers;
+    struct disk disk;
+    unsigned char image[DISK_BYTES];
+    struct record records[OPEN_RECORDS]; /* Of an open without a fault. */
+    uint32_t count;
+};
+
+static struct open_case open_case;
+
+static uint64_t open_case_start(uint32_t mode)
 {
+    if (open_case.recovers) {
+        disk = open_case.disk;
+        memcpy(disk_image, open_case.image, sizeof(disk_image));
+        memcpy(disk_flushed, open_case.image, sizeof(disk_flushed));
+    }
+    harness_open_keep(&open_case.config, open_case.recovers);
+    return open_load(mode);
+}
+
+static void open_case_init(bool recovers, uint8_t sync_mode)
+{
+    uint32_t at;
+
+    memset(&open_case, 0, sizeof(open_case));
+    open_case.config = plain_config();
+    open_case.config.sync_mode = sync_mode;
+    open_case.recovers = recovers;
+    if (recovers) {
+        harness_open(&open_case.config);
+        harness_start(VSR_START_NEW);
+        plain_run(6, 6);
+        CHECK(h.store->slots == 2 && h.store->segments[1].number == 0);
+        harness_close();
+        disk_crash(false);
+        open_case.disk = disk;
+        memcpy(open_case.image, disk_image, sizeof(disk_image));
+    }
+    (void)open_case_start(recovers ? VSR_START_RECOVER : VSR_START_NEW);
+    while ((at = open_next()) != NONE) {
+        CHECK(open_case.count < OPEN_RECORDS);
+        open_case.records[open_case.count++] = record_of(&h.pending[at].sqe);
+        harness_complete(at);
+    }
+    CHECK(h.store->state == VSR_IO_STORE_READY);
+    harness_close();
+}
+
+/* The open ended well: the RECOVERY load's answer, and a store that takes a
+ * STORE and recovers it. */
+static void open_case_ready(uint64_t op)
+{
+    uint64_t sequence = open_case.recovers ? 6 : 0;
+    uint32_t lease = NONE;
+    struct vsr_io_store_status status;
+
+    CHECK(h.store->state == VSR_IO_STORE_READY);
+    vsr_io_store_status(h.store, &status);
+    CHECK(status.waiting == 0 && status.error == 0);
+    CHECK(!vsr_io_store_waiting(h.store));
+    if (open_case.recovers) {
+        CHECK(expect_loaded(op, VSR_IO_OK, &lease)->sequence == sequence);
+        release_lease(lease);
+        disk_after_recovery();
+    } else {
+        expect_completion(op, VSR_IO_NOT_FOUND);
+    }
+    expect_no_completion();
+    CHECK(disk.exists && !disk.tmp);
+    op = submit(sequence == 0 ? txn_identity(1, VSR_MEMBER_FULL)
+                              : txn_append(sequence + 1, 2, 100));
+    harness_run();
+    expect_completion(op, VSR_IO_OK);
+    {
+        const struct vsr_loaded *loaded = NULL;
+
+        disk_crash(false);
+        harness_open_keep(&open_case.config, true);
+        CHECK(harness_recover(VSR_START_RECOVER, &loaded, &lease) == VSR_IO_OK);
+        CHECK(loaded->sequence == sequence + 1);
+        release_lease(lease);
+    }
+    if (open_case.recovers) {
+        memset(&txns[sequence + 1], 0, sizeof(txns[sequence + 1]));
+    }
+    harness_close();
+}
+
+/* Drives an open to its end over the clock, which only the waits move.
+ * Returns how often `record` was issued, its times in `times`; each wait
+ * shows `errno_value` in the status. */
+static uint32_t open_drive(struct record record, int32_t errno_value,
+                           uint64_t *times, uint32_t capacity)
+{
+    uint32_t issued = 0;
+
     for (unsigned rounds = 0; rounds < 1000; ++rounds) {
+        struct vsr_io_store_status status;
         uint32_t at;
 
         harness_poll();
-        harness_prepare();
-        for (at = 0; at < PENDING_MAX; ++at) {
-            if (h.pending[at].state == 1 &&
-                h.pending[at].sqe.opcode == VSR_IO_SQE_READ &&
-                h.pending[at].sqe.offset == offset) {
-                return at;
-            }
+        vsr_io_store_status(h.store, &status);
+        if (vsr_io_store_waiting(h.store)) {
+            CHECK(status.waiting == errno_value && status.error == 0);
+            CHECK(harness_prepare() == 0);
+            CHECK(vsr_io_store_deadline(h.store) > h.now &&
+                  vsr_io_store_deadline(h.store) != VSR_NO_DEADLINE);
+            CHECK(h.io->deadlines.entries[DEADLINE_FLUSH].when ==
+                  vsr_io_store_deadline(h.store));
+            h.now = vsr_io_store_deadline(h.store) - 1; /* Not before. */
+            harness_poll();
+            CHECK(harness_prepare() == 0);
+            h.now++;
+            continue;
         }
+        if (h.store->state == VSR_IO_STORE_READY || harness_prepare() == 0) {
+            CHECK(h.store->state == VSR_IO_STORE_READY ||
+                  h.store->state == VSR_IO_STORE_FAILED);
+            return issued;
+        }
+        CHECK(h.pending_count == 1);
         at = pending_first();
-        CHECK(at != NONE);
+        if (record_equal(record, record_of(&h.pending[at].sqe))) {
+            CHECK(issued < capacity);
+            times[issued++] = h.now;
+        }
         harness_complete(at);
     }
     CHECK(false);
-    return NONE;
+    return 0;
 }
 
-/* A segment header that cannot be read (twice: the re-read of
- * decisions/durable-floor fails too): the start slot's makes the log CORRUPT;
- * another slot is taken for free, so the chain ends before it, and the floor
- * its records carry (swept as a free slot's) makes that CORRUPT too. */
-static void test_review_header_unreadable(void)
+/* Each record of a creation and of a recovery, in both sync modes, fails 20
+ * times with each shortage and is then let through: the open ends READY, the
+ * record issued after 10 ms, then twice as long each time, up to 1 s. A
+ * creation is back at its OPENAT of log.tmp each time up to the RENAMEAT,
+ * and from there repeats the step; the disk model sees no block written
+ * twice. */
+static void test_open_shortages(void)
 {
-    struct config c = plain_config();
-    uint64_t sequence;
+    for (uint32_t variant = 0; variant < 4; ++variant) {
+        open_case_init(variant >> 1 != 0, (variant & 1) != 0
+                                              ? VSR_IO_SYNC_DSYNC
+                                              : VSR_IO_SYNC_FDATASYNC);
+        CHECK(open_case.count >= 10);
+        for (uint32_t i = 0; i < open_case.count; ++i) {
+            struct record record = open_case.records[i];
+            struct record creates = {VSR_IO_SQE_OPENAT, 2};
+            /* Between the first two OPENATs and the RENAMEAT with the
+             * directory's FSYNC. */
+            bool restarts =
+                !open_case.recovers && i >= 2 && i + 2 < open_case.count;
+
+            for (uint32_t e = 0; e < ARRAY_COUNT(shortages); ++e) {
+                for (uint32_t watch = 0; watch < (restarts ? 2 : 1); ++watch) {
+                    uint64_t times[32];
+                    uint64_t delay = 10 * WAIT_MS;
+                    uint64_t op = open_case_start(VSR_START_RECOVER);
+
+                    disk.faults[0].record = record;
+                    disk.faults[0].times = 20;
+                    disk.faults[0].result = -shortages[e];
+                    CHECK(open_drive(watch == 0 ? record : creates,
+                                     shortages[e], times, 32) == 21);
+                    for (uint32_t t = 1; t < 21; ++t) {
+                        CHECK(times[t] - times[t - 1] == delay);
+                        delay =
+                            delay < 500 * WAIT_MS ? 2 * delay : 1000 * WAIT_MS;
+                    }
+                    open_case_ready(op);
+                }
+            }
+        }
+    }
+}
+
+/* STATX failing twice is issued at 0, 10 and 30 ms. The delays start over
+ * after a success: the read that follows waits 10 ms again. In a creation a
+ * record before the one that failed isn't that success. */
+static void test_open_delays(void)
+{
+    struct record stat = {VSR_IO_SQE_STATX, 0};
+    struct record read = {VSR_IO_SQE_READ, 0};
+    struct record last = {VSR_IO_SQE_FALLOCATE, 0};
+    uint64_t times[8];
+    uint64_t start;
     uint64_t op;
+
+    open_case_init(true, VSR_IO_SYNC_FDATASYNC);
+    for (uint32_t i = 0; i < 2; ++i) {
+        op = open_case_start(VSR_START_RECOVER);
+        start = h.now;
+        disk.faults[0].record = stat;
+        disk.faults[1].record = read;
+        disk.faults[0].times = disk.faults[1].times = 2;
+        disk.faults[0].result = disk.faults[1].result = -ENOMEM;
+        CHECK(open_drive(i == 0 ? stat : read, ENOMEM, times, 8) == 3);
+        start += i * 30 * WAIT_MS;
+        CHECK(times[0] == start && times[1] == start + 10 * WAIT_MS &&
+              times[2] == start + 30 * WAIT_MS);
+        open_case_ready(op);
+    }
+    /* The second FALLOCATE, with the first one succeeding each time. */
+    open_case_init(false, VSR_IO_SYNC_FDATASYNC);
+    last.detail = 2 * BLOCK + open_case.config.segment_bytes;
+    op = open_case_start(VSR_START_NEW);
+    start = h.now;
+    disk.faults[0].record = last;
+    disk.faults[0].times = 3;
+    disk.faults[0].result = -ENOSPC;
+    CHECK(open_drive(last, ENOSPC, times, 8) == 4);
+    CHECK(times[0] == start && times[1] == start + 10 * WAIT_MS &&
+          times[2] == start + 30 * WAIT_MS && times[3] == start + 70 * WAIT_MS);
+    open_case_ready(op);
+}
+
+/* Every range a recovery reads (the superblocks, the headers, the chain and
+ * the sweep, the free slot's included) fails with each media error or comes
+ * back short: 3 times and the log is recovered, 4 and the load ends CORRUPT
+ * with nothing written. */
+static void test_open_unreadable(void)
+{
+    uint32_t ranges = 0;
+    uint32_t free_ranges = 0;
+
+    open_case_init(true, VSR_IO_SYNC_FDATASYNC);
+    for (uint32_t i = 0; i < open_case.count; ++i) {
+        struct record record = open_case.records[i];
+
+        if (record.opcode != VSR_IO_SQE_READ) {
+            continue;
+        }
+        ranges++;
+        free_ranges += record.detail >= slot_offset(1) ? 1 : 0;
+        for (uint32_t e = 0; e < ARRAY_COUNT(media_errors) + 2; ++e) {
+            int32_t result = e < ARRAY_COUNT(media_errors)    ? media_errors[e]
+                             : e == ARRAY_COUNT(media_errors) ? 0
+                                                              : (int32_t)BLOCK;
+
+            for (uint32_t failures = 3; failures <= 4; ++failures) {
+                uint64_t times[8];
+                uint64_t op = open_case_start(VSR_START_RECOVER);
+                uint32_t issued;
+
+                disk.faults[0].record = record;
+                disk.faults[0].times = failures;
+                disk.faults[0].result = result;
+                issued =
+                    open_drive(record, result < 0 ? -result : EIO, times, 8);
+                CHECK(issued == 4);
+                CHECK(times[3] - times[0] == 70 * WAIT_MS);
+                if (failures == 3) {
+                    open_case_ready(op);
+                    continue;
+                }
+                CHECK(h.store->state == VSR_IO_STORE_FAILED);
+                CHECK(h.store->waiting == 0);
+                expect_completion(op, VSR_IO_CORRUPT);
+                expect_no_completion();
+                CHECK(disk.writes == 0 && disk.exists && !disk.tmp);
+                CHECK(memcmp(disk_image, open_case.image, sizeof(disk_image)) ==
+                      0);
+                harness_close();
+            }
+        }
+    }
+    /* The superblocks, two headers and both slots' data. */
+    CHECK(ranges >= 5 && free_ranges >= 2);
+}
+
+/* Any other error ends a recovery FAILED at once, the names and the log's
+ * records as they were. test_create_failures has the creation's. */
+static void test_open_errors(void)
+{
+    static const int32_t errors[] = {-EACCES, -EROFS, -EIO};
+
+    open_case_init(true, VSR_IO_SYNC_FDATASYNC);
+    for (uint32_t i = 0; i < open_case.count; ++i) {
+        struct record record = open_case.records[i];
+
+        for (uint32_t e = 0; e < ARRAY_COUNT(errors); ++e) {
+            uint64_t times[4];
+            uint64_t op;
+
+            if (errors[e] == -EIO && record.opcode == VSR_IO_SQE_READ) {
+                continue; /* An unreadable range. */
+            }
+            op = open_case_start(VSR_START_RECOVER);
+            disk.faults[0].record = record;
+            disk.faults[0].times = 1;
+            disk.faults[0].result = errors[e];
+            CHECK(open_drive(record, 0, times, 4) == 1);
+            CHECK(h.store->state == VSR_IO_STORE_FAILED);
+            CHECK(h.store->error == errors[e] && h.store->waiting == 0);
+            expect_completion(op, VSR_IO_FAILED);
+            expect_no_completion();
+            CHECK(disk.exists && !disk.tmp);
+            CHECK(memcmp(disk_image + 2 * BLOCK, open_case.image + 2 * BLOCK,
+                         sizeof(disk_image) - 2 * BLOCK) == 0);
+            harness_close();
+        }
+    }
+}
+
+/* A replica that stops while its open waits, at each record: the open ends
+ * CANCELLED, a held STORE and SYNC complete, and the store closes. One that
+ * stops while the record is out isn't waiting: the open goes on when it
+ * succeeds. */
+static void test_open_stop(void)
+{
+    for (uint32_t variant = 0; variant < 6; ++variant) {
+        bool recovers = variant >= 4;
+        bool waits = (variant & 1) == 0;
+        uint32_t mode = variant >= 2 ? VSR_START_RECOVER : VSR_START_NEW;
+
+        open_case_init(recovers, VSR_IO_SYNC_FDATASYNC);
+        for (uint32_t i = 0; i < open_case.count; ++i) {
+            uint64_t load = open_case_start(mode);
+            uint64_t store_op = 0;
+            uint64_t sync_op = 0;
+            uint32_t at = NONE;
+
+            for (uint32_t n = 0; n <= i; ++n) {
+                at = open_next();
+                CHECK(at != NONE);
+                if (n < i) {
+                    harness_complete(at);
+                }
+                if (n == 1 && i > 1 && mode == VSR_START_RECOVER && !recovers) {
+                    expect_completion(load, VSR_IO_NOT_FOUND);
+                    load = 0;
+                    store_op = submit(txn_append(1, 1, 50));
+                    sync_op = submit_sync(1);
+                }
+            }
+            if (!waits) {
+                h.replica->stopping = 1;
+                harness_complete(at);
+                harness_run();
+                CHECK(h.store->state == VSR_IO_STORE_READY);
+                harness_close();
+                continue;
+            }
+            harness_complete_with(at, -ENOSPC);
+            harness_poll();
+            CHECK(vsr_io_store_waiting(h.store));
+            CHECK(h.store->waiting == ENOSPC);
+            expect_no_completion();
+            h.replica->stopping = 1;
+            harness_poll();
+            CHECK(h.store->state == VSR_IO_STORE_FAILED);
+            CHECK(h.store->waiting == 0 && h.store->error == 0);
+            CHECK(!vsr_io_store_waiting(h.store));
+            CHECK(h.io->deadlines.entries[DEADLINE_FLUSH].when ==
+                  VSR_NO_DEADLINE);
+            if (load != 0) {
+                expect_completion(load, VSR_IO_CANCELLED);
+            }
+            if (store_op != 0) {
+                expect_completion(store_op, VSR_IO_FAILED);
+                expect_completion(sync_op, VSR_IO_FAILED);
+            }
+            expect_no_completion();
+            CHECK(harness_prepare() == 0);
+            CHECK(vsr_io_store_close(h.store) == VSR_OK);
+            CHECK(h.io->pool.internal_taken == 0);
+            harness_close();
+        }
+    }
+}
+
+/* The anchor's clients file, from the store's side: base_resume(RETRY) makes
+ * the recovery want it again after the delay, the errno being the module's. */
+static void test_open_base_retry(void)
+{
+    struct config c = script_config(VSR_IO_SYNC_FDATASYNC);
+    struct vsr_id id = {0xBA5E, 1};
+    uint64_t start;
+    uint64_t op;
+    uint32_t lease = NONE;
 
     harness_open(&c);
     harness_start(VSR_START_NEW);
     store_run(txn_identity(1, VSR_MEMBER_FULL));
-    sequence = fill_slot(2); /* Its record opened slot 1. */
-    op = submit_sync(sequence);
+    (void)feed_of(id, true);
+    store_run(txn_restore(2, id, 5, VSR_MEMBER_FULL));
+    disk_crash(false);
+    harness_open_keep(&c, true);
+    op = open_load(VSR_START_RECOVER);
     harness_run();
-    expect_completion(op, VSR_IO_OK);
-    store_run(txn_append(++sequence, 1, 100)); /* flushed = sequence - 1. */
-    op = submit_sync(sequence);
-    harness_run();
-    expect_completion(op, VSR_IO_OK);
-    for (uint32_t slot = 0; slot < 2; ++slot) {
-        uint32_t at;
-
-        disk_crash(false);
-        harness_open_keep(&c, true);
-        op = open_load(VSR_START_RECOVER);
-        at = run_until_read_at(slot_offset(slot));
-        disk.fail_read = -EIO;
-        harness_complete(at);
-        CHECK(h.store->state == VSR_IO_STORE_RECOVERING);
-        at = run_until_read_at(slot_offset(slot));
-        disk.fail_read = -EIO;
-        harness_complete(at);
-        harness_run();
-        expect_completion(op, VSR_IO_CORRUPT);
-        CHECK(h.store->state == VSR_IO_STORE_FAILED);
-        expect_no_completion();
+    CHECK(vsr_io_store_base_wanted(h.store, NULL, NULL));
+    start = h.now;
+    for (uint32_t i = 0; i < 2; ++i) {
+        vsr_io_store_base_begin(h.store);
+        h.replica->snapshots.error = i == 0 ? -EMFILE : -EIO;
+        vsr_io_store_base_resume(h.store, VSR_IO_RETRY);
+        CHECK(h.store->waiting == (i == 0 ? EMFILE : EAGAIN));
+        CHECK(!vsr_io_store_base_wanted(h.store, NULL, NULL));
+        harness_poll();
+        h.now = vsr_io_store_deadline(h.store) - 1;
+        harness_poll();
+        CHECK(!vsr_io_store_base_wanted(h.store, NULL, NULL));
+        h.now++;
+        harness_poll();
+        CHECK(vsr_io_store_base_wanted(h.store, NULL, NULL));
     }
-    /* Readable again: recovered whole. */
-    expect_recovered(&c, sequence);
+    CHECK(h.now == start + 30 * WAIT_MS);
+    feed_base();
+    CHECK(h.store->waiting == 0);
+    harness_run();
+    expect_loaded(op, VSR_IO_OK, &lease);
+    release_lease(lease);
     harness_close();
 }
 
@@ -9843,7 +10310,12 @@ int VSR_STORE_TESTS_MAIN(int argc, char **argv)
     RUN(test_review_sync_continue);
     RUN(test_review_idle_flush);
     RUN(test_review_full_segment);
-    RUN(test_review_header_unreadable);
+    RUN(test_open_shortages);
+    RUN(test_open_delays);
+    RUN(test_open_unreadable);
+    RUN(test_open_errors);
+    RUN(test_open_stop);
+    RUN(test_open_base_retry);
     RUN(test_review_recovery_crash);
     RUN(test_review_unreplayed_op);
     RUN(test_review_base_lowering);

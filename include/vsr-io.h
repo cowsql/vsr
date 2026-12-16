@@ -723,8 +723,10 @@ enum vsr_io_op_kind {
                                  that write's buffers or file range are no
                                  longer read. */
     VSR_IO_OP_STATUS,         /* data: vsr_status of replica, a copy per op;
-                               informational. Emitted when STATE_CHANGED,
-                               and once at STOPPED. */
+                               informational. Emitted when STATE_CHANGED or
+                               when `refused` or `waiting` of the store's
+                               status changes, and once at STOPPED, the
+                               last. */
     VSR_IO_OP_LINK_WANTED     /* data: vsr_io_link_wanted; informational: a
                                caller-dialed node needs a link. */
 };
@@ -1055,8 +1057,11 @@ struct vsr_io_store_status {
     uint32_t live_segments;
     uint32_t entries;
     uint32_t clients;
-    int32_t error;    /* Last errno from the store's I/O, or zero. */
+    int32_t error;    /* Last errno from the store's I/O, negative, or zero. A
+                       shortage an open waits out isn't here. */
     uint32_t refused; /* enum vsr_io_store_refusal */
+    int32_t waiting;  /* errno the open waits for, positive, or zero. It stays
+                         until the operation that failed succeeds. */
 };
 
 struct vsr_io_replica_options {

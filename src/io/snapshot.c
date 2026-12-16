@@ -39,6 +39,9 @@
 #define NONE VSR_IO_INDEX_NONE
 #define SNAPSHOT_FILE_MODE 0644u
 #define SNAPSHOT_RETRY_NS UINT64_C(1000000)
+/* Reads of a range of a recovery's file before it is damage
+ * (decisions/an-open-waits-for-resources). */
+#define SNAPSHOT_RANGE_READS 4u
 #define SNAPSHOT_TMP_SUFFIX ".tmp"
 #define SNAPSHOT_HEADER_BYTES 64u
 #define SNAPSHOT_TRAILER_BYTES 16u
@@ -1186,6 +1189,7 @@ static void reader_start(struct vsr_io_clients_reader *r, uint32_t snapshot,
     r->status = VSR_IO_OK;
     r->stream = NONE;
     r->reads = 0;
+    r->range_reads = 0;
 }
 
 /* -------------------------------------------------------------------------
@@ -1193,6 +1197,50 @@ static void reader_start(struct vsr_io_clients_reader *r, uint32_t snapshot,
  * ---------------------------------------------------------------------- */
 
 static void base_track(struct vsr_io *io, uint32_t replica);
+
+/* Bytes the load's next read asks for: the slab's free room, or what is left
+ * of the file. */
+static uint32_t load_want(const struct vsr_io *io,
+                          const struct vsr_io_clients_reader *r)
+{
+    uint64_t left = r->file_size - (r->file_offset + r->filled);
+    uint32_t room = io->pool.slab_bytes - r->filled;
+
+    return left < room ? (uint32_t)left : room;
+}
+
+/* What an OPENAT, STATX or READ that failed with `result` makes of the load.
+ * A recovery waits a shortage out (store-open.md, "Shortages and errors"): the
+ * store asks for the file again after its delay. A held RESTORE or PUBLISH
+ * fails. */
+static int32_t load_fault(struct vsr_io_snapshots *s,
+                          const struct vsr_io_store *store, int32_t result)
+{
+    enum vsr_io_store_fault fault = vsr_io_store_fault(result);
+
+    s->error = result;
+    return store->state == VSR_IO_STORE_RECOVERING &&
+                   (fault == VSR_IO_STORE_FAULT_SHORTAGE ||
+                    fault == VSR_IO_STORE_FAULT_ROOM)
+               ? VSR_IO_RETRY
+               : VSR_IO_FAILED;
+}
+
+/* A read of a recovery's load that did not bring its range: the same range
+ * again after the store's delay, or damage once four reads could not. */
+static void load_unreadable(struct vsr_io_snapshots *s,
+                            struct vsr_io_store *store, int32_t error)
+{
+    struct vsr_io_clients_reader *r = &s->reader;
+
+    s->error = error;
+    r->range_reads++;
+    if (r->range_reads < SNAPSHOT_RANGE_READS) {
+        vsr_io_store_wait(store, error);
+    } else {
+        reader_fail(r, VSR_IO_CORRUPT);
+    }
+}
 
 /* The load is over: the store resumes with `status`. On OK the file's
  * slot stays open with the entry: base_track makes it the base slot once
@@ -1279,7 +1327,12 @@ int vsr_io_snapshots_load_base(struct vsr_io *io, uint32_t replica,
     slot = vsr_io_engine_slot_alloc(io);
     if (slot == NONE) {
         vsr_io_pool_release(&io->pool, slab);
-        retry_later(io, rep);
+        if (rep->store.state == VSR_IO_STORE_RECOVERING) {
+            s->error = -ENFILE; /* A shortage of its open. */
+            vsr_io_store_base_resume(&rep->store, VSR_IO_RETRY);
+        } else {
+            retry_later(io, rep);
+        }
         return VSR_IO_RETRY;
     }
     if (entry == NULL) {
@@ -1314,16 +1367,13 @@ static void load_done(struct vsr_io *io, uint32_t replica, uint32_t step,
     switch (step) {
     case STEP_OPEN:
         if (result < 0) {
-            int32_t status = VSR_IO_FAILED;
+            /* The store wants a file only for a FULL role (the held
+             * transaction's, or a FULL replica's recovery): a missing one is
+             * corruption, also on a witness being promoted. */
+            int32_t status = result == -ENOENT
+                                 ? VSR_IO_CORRUPT
+                                 : load_fault(s, &rep->store, result);
 
-            if (result == -ENOENT) {
-                /* The store wants a file only for a FULL role (the held
-                 * transaction's, or a FULL replica's recovery): a missing
-                 * one is corruption, also on a witness being promoted. */
-                status = VSR_IO_CORRUPT;
-            } else {
-                s->error = result;
-            }
             vsr_io_engine_slot_free(io, entry->tmp_slot);
             entry->tmp_slot = NONE;
             r->file_size = 0;
@@ -1334,9 +1384,8 @@ static void load_done(struct vsr_io *io, uint32_t replica, uint32_t step,
         return;
     case STEP_STAT:
         if (result < 0) {
-            s->error = result;
             entry->step = STEP_CLOSE;
-            reader_fail(r, VSR_IO_FAILED);
+            reader_fail(r, load_fault(s, &rep->store, result));
             return;
         }
         r->file_size = ((const struct statx *)(const void *)r->stat)->stx_size;
@@ -1344,12 +1393,22 @@ static void load_done(struct vsr_io *io, uint32_t replica, uint32_t step,
         return;
     case STEP_READ:
         r->reads = 0;
-        if (result < 0 || (uint32_t)result > io->pool.slab_bytes - r->filled) {
-            s->error = result < 0 ? result : -EIO;
+        if (rep->store.state == VSR_IO_STORE_RECOVERING &&
+            (result < 0 ? vsr_io_store_fault(result) == VSR_IO_STORE_FAULT_RANGE
+                        : (uint32_t)result < load_want(io, r))) {
+            load_unreadable(s, &rep->store, result < 0 ? result : -EIO);
+        } else if (result < 0) {
+            reader_fail(r, load_fault(s, &rep->store, result));
+        } else if ((uint32_t)result > io->pool.slab_bytes - r->filled) {
+            s->error = -EIO;
             reader_fail(r, VSR_IO_FAILED);
         } else if (result == 0) {
             reader_fail(r, VSR_IO_CORRUPT); /* Shorter than its size. */
         } else {
+            if (r->range_reads != 0) {
+                r->range_reads = 0;
+                vsr_io_store_resumed(&rep->store);
+            }
             r->filled += (uint32_t)result;
             reader_parse(io, rep, r);
             reader_compact(io, r);
@@ -2637,6 +2696,9 @@ static bool prepare_entry(struct vsr_io *io, uint32_t replica, uint32_t index,
     if (step == STEP_IDLE || entry->fileop != NONE) {
         return false;
     }
+    if (entry->job == VSR_IO_SNAPSHOT_JOB_LOAD && vsr_io_store_waiting(store)) {
+        return false; /* A range of a recovery's file (load_unreadable). */
+    }
     if (step == STEP_OPEN && entry->tmp_slot == NONE) {
         entry->tmp_slot = vsr_io_engine_slot_alloc(io);
         if (entry->tmp_slot == NONE) {
@@ -2696,15 +2758,10 @@ static bool prepare_entry(struct vsr_io *io, uint32_t replica, uint32_t index,
         break;
     case STEP_READ:
         if (entry->job == VSR_IO_SNAPSHOT_JOB_LOAD) {
-            uint64_t at = r->file_offset + r->filled;
-            uint64_t want = io->pool.slab_bytes - r->filled;
-
-            if (r->file_size - at < want) {
-                want = r->file_size - at;
-            }
             sqe_transfer(io, sqe, VSR_IO_SQE_READ, entry->tmp_slot,
                          vsr_io_pool_slab(&io->pool, r->slab) + r->filled,
-                         (uint32_t)want, at, user_data);
+                         load_want(io, r), r->file_offset + r->filled,
+                         user_data);
             r->reads = 1;
         } else {
             const struct vsr_io_client_snapshot *e = &w->table[w->next];

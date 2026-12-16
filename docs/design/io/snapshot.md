@@ -396,7 +396,8 @@ cases, and the poll retries it:
 - the module is closed;
 - the reader is busy;
 - the entry has a job, or is being written, fetched or dropped;
-- no slab, engine file slot or entry is free.
+- no slab, engine file slot or entry is free. A recovery without a file slot
+  waits for one as for any shortage of its open, through `base_resume`.
 
 Otherwise it calls `vsr_io_store_base_begin` and runs a LOAD job on the
 entry:
@@ -646,7 +647,8 @@ status is decided as follows.
   A recovery's load tells more apart, as [store-open.md](store-open.md)
   "Refusals" and "Shortages and errors" say: `RETRY` for a shortage, after
   which the store asks for the file again; `CORRUPT` for a range that four
-  reads could not bring; `REFUSED` for a file over the configured limits.
+  reads could not bring, each after a wait of the store's
+  (`vsr_io_store_wait`); `REFUSED` for a file over the configured limits.
 - **Serving**: `NOT_FOUND` as above, or for an open's `ENOENT`. `FAILED`
   for any other open error, a name that does not fit, a refused FILE
   write, or a serve entry still in use. `RETRY` when no engine file slot
@@ -674,6 +676,9 @@ status is decided as follows.
   - multi-chunk fetches, and every failure status on both sides of a
     library stream;
   - base loads for RESTORE, PUBLISH and recovery, and their failures;
+  - a recovery's load through shortages, unreadable ranges and other errors
+    at each step (`test_recovery_waits`), and a stop while it waits
+    (`test_recovery_stop`);
   - close with work in flight.
 
   The `test_review_*` cases pin the decisions' corner cases. After every

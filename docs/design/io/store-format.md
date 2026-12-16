@@ -701,14 +701,17 @@ slot (open/store-slot-fail-transient-holds).
   returns. It knows the names `log` and `log.tmp`, and which of them are on
   media.
   - Creation: `test_create` (the records and their order, in both sync
-    modes), `test_create_failures` (each record failed in turn, under both
-    policies), `test_create_crash` (a crash after each record issued and
+    modes), `test_create_failures` (each record failed in turn with an
+    error that is no shortage, under both policies), `test_create_crash` (a crash after each record issued and
     completed, losing what no flush covers, with the name changes kept and
     lost), `test_create_leftover` (a `log.tmp` of an earlier crash) and
     `test_recover_missing`.
   - Opening: `test_open_existing`, `test_create_two_slots`,
     `test_open_no_slot`, and the directory's FSYNC that ends every recovery
     (`test_recover_names`, `test_recover_unsynced_name`).
+  - Failed operations of an open: `test_open_shortages`,
+    `test_open_delays`, `test_open_unreadable`, `test_open_errors`,
+    `test_open_stop` and `test_open_base_retry`.
   - Superblock writes: `test_growth`, `test_idle_superblock`,
     `test_state_headers`, and the `test_short_superblock_*` cases.
   - Freeing: `test_free_segments`, `test_freeing_flush`,
@@ -719,8 +722,7 @@ slot (open/store-slot-fail-transient-holds).
     indexes, then more STOREs and a second recovery), `test_recover_torn`,
     `test_recover_floor`, `test_recover_stale`, `test_recover_superblocks`,
     `test_recover_reread`, `test_recover_modes` and `test_recover_splice`.
-    The `test_review_*` cases add unreadable headers, crashes during
-    recovery, unreplayed ops, scan gaps, the successor rules, header
+    The `test_review_*` cases add crashes during recovery, unreplayed ops, scan gaps, the successor rules, header
     floors and short files.
 - `tests/fuzzy/recovery.c` runs the same harness's random walk under
   libFuzzer. It builds logs through STOREs, SYNCs, RECLAIMs, LOADs and
