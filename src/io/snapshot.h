@@ -13,8 +13,8 @@
  * FETCH and DROP (docs/design/io/snapshot.md;
  * decisions/joint-snapshot-ops). The engine intercepts these core ops; this
  * module does the clients-file work, forwards the op to the caller, and
- * completes to the core only when both halves are done. INSTALL is forwarded
- * untouched.
+ * completes to the core only when both halves are done. INSTALL has no half
+ * here: the loop forwards it.
  *
  *   CAPTURE  Generates the snapshot id from the engine's generator
  *            (vsr_io_engine_random, seeded from executor entropy), snapshots

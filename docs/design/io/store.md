@@ -638,8 +638,6 @@ A CLIENT record whose id is not the load's is `CORRUPT`.
 
 ## Known limits
 
-- The end of a recovery wakes no poll, so the core may learn of it at its
-  next deadline (open/store-recovery-ready-in-prepare).
 - A client the log brings finds no entry while admitted ones fill the
   table, which fences (open/store-admission-crowds-out-logged-clients).
 - After a write error under CONTINUE, `written` stops advancing

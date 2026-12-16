@@ -131,7 +131,8 @@ line and condition.
 - **W7 Images.** Each replica's application holds an image per snapshot id
   from its CAPTURE or FETCH to its DROP. A crash loses the images that no
   forwarded SNAPSHOT_SYNC completed `OK` for, and no others. An INSTALL, and
-  the checkpoint a full member's recovery names, find their image held.
+  the checkpoint a full member's recovery names, find their image held,
+  unless the test made it lost or damaged (`iow_image_fault`).
 
 **Executors** (`tests/integration/executor_conformance.c`,
 `tests/unit/faulty_executor.c`):
@@ -274,11 +275,13 @@ clusters, 1024 reply records and eight streams per node and role.
   and which of them a SNAPSHOT_SYNC made durable (W7).
 - *Crash and restart.* A crash closes the node's executor, abandons its
   engine without another call, as a process crash would, and drops the
-  images that no SNAPSHOT_SYNC made durable (W7); a restart builds a new
-  executor and engine in the node's other memory bank, so a ring still
-  tearing down never shares memory with its successor, and reapplies the
-  world's addresses and authorizations (on rings, once the crashed
-  listener's address is free). The test re-attaches with RECOVER.
+  images that no SNAPSHOT_SYNC made durable (W7). While the node is down
+  `iow_image_fault` can lose or damage a durable one: the next INSTALL of it
+  answers `NOT_FOUND` or `CORRUPT`, and it is no longer held. A restart
+  builds a new executor and engine in the node's other memory bank, so a
+  ring still tearing down never shares memory with its successor, and
+  reapplies the world's addresses and authorizations (on rings, once the
+  crashed listener's address is free). The test re-attaches with RECOVER.
 - *Crash points.* In a simulation, `iow_watch` shows a callback each record
   that one node's engine submits and each completion of one. Once the
   callback says so, the loop returns right after the iteration that

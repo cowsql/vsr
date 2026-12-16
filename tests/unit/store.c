@@ -171,6 +171,7 @@ struct disk {
     struct record_fault faults[DISK_FAULTS];
     struct disk_file files[DISK_FILES];
     uint32_t files_count;
+    int32_t image_status;  /* What INSTALL of a recovered anchor gives. */
     uint32_t list_entries; /* Most entries a GETDENTS returns; 0 no limit. */
     uint32_t listings;
     uint32_t renames;         /* Files set aside by this start... */
@@ -561,6 +562,7 @@ struct harness {
     uint64_t header_bytes;
     uint64_t max_record;
     size_t tail_bytes;
+    uint32_t images; /* INSTALLs of a recovered anchor. */
 };
 
 static struct harness h;
@@ -798,9 +800,27 @@ static uint32_t harness_prepare(void)
     return count;
 }
 
+/* The store's poll, then the engine's part for the recovered anchor's image:
+ * the application answers its INSTALL at once, with disk.image_status. */
 static void harness_poll(void)
 {
+    const struct vsr_snapshot_task *task;
+    struct vsr_op op;
+
     vsr_io_store_poll(h.io, REPLICA, h.now);
+    if (!vsr_io_store_image_wanted(h.store)) {
+        return;
+    }
+    CHECK(!vsr_io_store_base_wanted(h.store, NULL, NULL));
+    vsr_io_store_image_install(h.store, &op);
+    CHECK(!vsr_io_store_image_wanted(h.store));
+    task = op.data;
+    CHECK(op.type == VSR_OP_SNAPSHOT_INSTALL && op.arg == 0 &&
+          vsr_io_store_image_owns(h.store, op.id));
+    CHECK(task->checkpoint != NULL && task->op == task->checkpoint->op &&
+          task->peer == 0 && task->basis == NULL);
+    h.images++;
+    CHECK(vsr_io_store_image_done(h.store, disk.image_status) == VSR_OK);
 }
 
 static bool in_tail(const void *addr, size_t length)
@@ -5560,6 +5580,7 @@ static void recover_aside(const struct config *c)
     feed.fed = false;
     op = open_load(VSR_START_RECOVER);
     for (;;) {
+        harness_poll();
         if (vsr_io_store_base_wanted(h.store, NULL, NULL)) {
             feed_base();
         }
@@ -6350,6 +6371,7 @@ static void test_recover_modes(void)
     CHECK(h.store->client_base == 2 && h.store->client_base_id.hi == 0x51);
     expect_recovered(&c, 3);
     CHECK(!feed.fed && h.store->hard.role == VSR_MEMBER_WITNESS);
+    CHECK(h.images == 0);
     CHECK(h.store->anchor.id.hi == 0x51 && h.store->client_base == 2);
     harness_close();
     /* A FULL replica whose anchor's file is missing. */
@@ -6359,6 +6381,17 @@ static void test_recover_modes(void)
     feeds_reset();
     expect_damaged(&c, VSR_IO_STORE_DAMAGED_CLIENTS, VSR_IO_REFUSED);
     harness_close();
+    /* One whose application lost the anchor's image, or finds it damaged: the
+     * clients file is not read. */
+    for (uint32_t i = 0; i < 2; ++i) {
+        harness_open(&c);
+        harness_start(VSR_START_NEW);
+        script_run(1, 14);
+        disk.image_status = i == 0 ? VSR_IO_NOT_FOUND : VSR_IO_CORRUPT;
+        expect_damaged(&c, VSR_IO_STORE_DAMAGED_IMAGE, VSR_IO_REFUSED);
+        CHECK(!feed.fed);
+        harness_close();
+    }
     /* A foreign RESTORE: its file is wanted at the STORE and again at
      * recovery, at the RESTORE's sequence. */
     harness_open(&c);
@@ -11389,6 +11422,7 @@ static void test_stray_unlink(void)
             for (;;) {
                 uint32_t at;
 
+                harness_poll();
                 if (vsr_io_store_base_wanted(h.store, NULL, NULL)) {
                     CHECK(kept && disk.listings == 0);
                     feed_base();
@@ -11520,6 +11554,7 @@ static void test_stray_crash(void)
                 int32_t result = 0;
                 uint32_t at;
 
+                harness_poll();
                 if (vsr_io_store_base_wanted(h.store, NULL, NULL)) {
                     feed_base();
                 }

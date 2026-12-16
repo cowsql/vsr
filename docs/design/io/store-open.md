@@ -2,7 +2,7 @@
 
 Covers: nothing; [store.md](store.md) covers the store's files and links this doc.
 Contract: `include/vsr-io.h`; `docs/vsr-api.md` "Indexed storage"; `docs/protocol.md` "Restart and persistence"
-Tests: `tests/unit/store.c`, `tests/unit/snapshot.c`, `tests/integration/snapshots.c`, `tests/integration/crash_points.c`, `tests/fuzzy/recovery.c`
+Tests: `tests/unit/store.c`, `tests/unit/snapshot.c`, `tests/unit/engine.c`, `tests/integration/snapshots.c`, `tests/integration/crash_points.c`, `tests/fuzzy/recovery.c`
 
 ## Purpose
 
@@ -321,8 +321,11 @@ starts over, so the status follows an operator who makes room.
   that unlinks strays.
 - `tests/unit/snapshot.c` covers the clients file's refusals, damage and
   retries.
-- `tests/integration/snapshots.c` crashes a replica in a CAPTURE and has the
-  checkpoint before it fetched from what the next start leaves.
+- `tests/unit/engine.c` covers the application's image (`test_image_*`):
+  who gets the early INSTALL, each answer to it, and a stop while it is out.
+- `tests/integration/snapshots.c` restarts a member of three whose image is
+  lost or damaged (`test_image_fault`), and crashes a replica in a CAPTURE
+  and has the checkpoint before it fetched from what the next start leaves.
 - `tests/integration/crash_points.c` crashes a replica at every record of an
   open that sets a log aside.
 - `tests/fuzzy/recovery.c` compares the verdict on a damaged image with an

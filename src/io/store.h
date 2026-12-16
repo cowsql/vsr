@@ -80,11 +80,12 @@ enum vsr_io_store_state {
     VSR_IO_STORE_CREATING,      /* A missing log: made as log.tmp (OPENAT,
                                 fallocate, superblocks, header, flush),
                                 renamed, the directory flushed. */
-    VSR_IO_STORE_RECOVERING,    /* STATX, superblocks, headers, scan, clients
-                                file, flushes, superblock, the strays
-                                unlinked, the directory's flush. Under NEW
-                                and JOIN the directory listed, over an empty
-                                log or before CREATING. */
+    VSR_IO_STORE_RECOVERING,    /* STATX, superblocks, headers, scan, the
+                                application's image, clients file, flushes,
+                                superblock, the strays unlinked, the
+                                directory's flush. Under NEW and JOIN the
+                                directory listed, over an empty log or before
+                                CREATING. */
     VSR_IO_STORE_SETTING_ASIDE, /* RECOVER of a damaged or missing log: the
                                    directory listed, the clients files and the
                                    log renamed, the directory's flush; then
@@ -502,6 +503,15 @@ struct vsr_io_store {
     uint32_t completions_head;
     uint32_t completions_count;
     struct vsr_io_recovery recovery;
+    /* The INSTALL of the recovered checkpoint before the row is delivered
+     * (store-open.md, "The application's image"). */
+    uint64_t open_op;       /* The RECOVERY load's id, kept for the run: the
+                             INSTALL carries it. */
+    uint32_t image_state;   /* Private stage. */
+    int32_t image_status;   /* The application's answer, for the core's INSTALL
+                             of... */
+    struct vsr_id image_id; /* ...this checkpoint. */
+    struct vsr_snapshot_task image_task; /* Its checkpoint is the anchor. */
     /* Pending file operations: opens, statx, fallocate, rename, and the
      * flushes of a new log and of the directory. */
     uint32_t file_slot;
@@ -557,12 +567,34 @@ void vsr_io_store_init(struct vsr_io_store *store, void *metadata,
  * (store-open.md, "Refusals"), CORRUPT for damage under NEW and JOIN
  * (store-open.md, "Damage"), FAILED for an I/O error, CANCELLED when the
  * replica stops while the open waits. A shortage is waited out (store-open.md,
- * "Shortages and errors"). The recovery wants the anchor's clients file through
- * base_wanted (a FULL replica with an anchor) before it completes; `read`
- * carries nothing recovery needs and is ignored. */
+ * "Shortages and errors"). The recovery of a FULL replica with an anchor wants
+ * its image installed through image_wanted, unless it is RETIRED, and then its
+ * clients file through base_wanted, before it completes; `read` carries nothing
+ * recovery needs and is ignored. */
 void vsr_io_store_open(struct vsr_io_store *store, uint32_t start_mode,
                        const struct vsr_store_identity *expected,
                        uint64_t load_op, const struct vsr_store_read *read);
+
+/*
+ * The application's image of the recovered anchor (store-open.md, "The
+ * application's image"). While image_wanted is true the recovery waits for the
+ * engine to forward the SNAPSHOT_INSTALL that image_install fills in, under
+ * the RECOVERY load's id. Its task and checkpoint are the store's and don't
+ * change before image_done, which takes the caller's completion: CORRUPT and
+ * NOT_FOUND set the log aside, any other status lets the open go on. It is
+ * EINVAL when no INSTALL is out, or for a status the core refuses too.
+ * image_owns is true for the RECOVERY load's id, which is the store's alone for
+ * the whole run: the core must see no completion of the caller's with it.
+ * image_answered takes the core's INSTALLs and APPLYs: for the first of them,
+ * when it is the INSTALL of that checkpoint, it gives the status the application
+ * already answered; every other one is the application's.
+ */
+bool vsr_io_store_image_wanted(const struct vsr_io_store *store);
+void vsr_io_store_image_install(struct vsr_io_store *store, struct vsr_op *op);
+bool vsr_io_store_image_owns(const struct vsr_io_store *store, uint64_t op);
+int vsr_io_store_image_done(struct vsr_io_store *store, int32_t status);
+bool vsr_io_store_image_answered(struct vsr_io_store *store,
+                                 const struct vsr_op *op, int32_t *status);
 
 /* The wait of an open after an operation that failed with the negative
  * errno `result` and is to be made again: `waiting` says so until `resumed`

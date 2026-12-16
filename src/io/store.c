@@ -137,6 +137,7 @@ enum recovery_stage {
     RECOVERY_SUPERBLOCKS, /* READ of the file's start: the superblocks. */
     RECOVERY_HEADERS,     /* READ of the header of slot `slot`. */
     RECOVERY_SCAN,        /* READ of the chunk at `offset`, then replay. */
+    RECOVERY_IMAGE,       /* The application's image of the anchor. */
     RECOVERY_BASE,        /* The anchor's clients file (snapshot module). */
     RECOVERY_USED,        /* GETDENTS under NEW and JOIN, over an empty log or
                              none: an earlier store's files refuse them. */
@@ -146,8 +147,8 @@ enum recovery_stage {
     RECOVERY_STRAYS,      /* GETDENTS under RECOVER: the clients files that the
                              anchor doesn't name... */
     RECOVERY_UNLINK,      /* ...and the UNLINKAT of one. */
-    RECOVERY_DIR_SYNC,    /* FSYNC of the directory: the log's name is. */
-    RECOVERY_FINISH       /* READY; the RECOVERY load completes. */
+    RECOVERY_DIR_SYNC     /* FSYNC of the directory: the log's name is. Its
+                             completion ends the recovery. */
 };
 
 /* The wait of an open before it makes an operation again
@@ -156,6 +157,14 @@ enum wait_state {
     WAIT_NONE,
     WAIT_ASKED, /* The next poll starts the delay: it has the clock. */
     WAIT_ARMED  /* Until wait_deadline. */
+};
+
+/* The INSTALL of the recovered anchor (vsr_io_store_image_wanted). */
+enum image_state {
+    IMAGE_NONE,
+    IMAGE_WANTED,  /* image_wanted reports it; the engine forwards it. */
+    IMAGE_OUT,     /* The application has it. */
+    IMAGE_ANSWERED /* image_status waits for the core's INSTALL. */
 };
 
 /* Scan modes: the chain is replayed until a range is judged bad twice;
@@ -2892,6 +2901,7 @@ static void superblock_done(struct vsr_io_store *store, uint32_t length,
 }
 
 static void recovery_fail(struct vsr_io_store *store, int32_t status);
+static void recovery_finish(struct vsr_io_store *store);
 static void aside_start(struct vsr_io_store *store);
 static void aside_advance(struct vsr_io_store *store);
 static void creation_listed(struct vsr_io_store *store);
@@ -3015,7 +3025,7 @@ static void file_done(struct vsr_io_store *store, uint32_t op, uint64_t cookie,
         } else if (store->state == VSR_IO_STORE_SETTING_ASIDE) {
             aside_advance(store);
         } else {
-            store->recovery.stage = RECOVERY_FINISH;
+            recovery_finish(store);
         }
         return;
     case FILE_STAT:
@@ -3769,14 +3779,15 @@ int vsr_io_store_load(struct vsr_io_store *store, uint64_t op,
  * the size, the superblocks at the file's start, every slot's header, then the
  * records of the start segment and its successors
  * (decisions/recovery-successor-rule) in slab-sized chunks replayed through
- * index_apply, the anchor's clients file through the snapshot module
- * (base_wanted), a flush, the superblock naming run + 1 and the floor, a flush
- * of it, the strays' unlinks (store-open.md, "Strays"), the directory's flush,
- * and the RECOVERY load's completion. The scan judges every range twice before
- * ending at it: a bad range is read once more, and a scan that ends below the
- * durable floor F is damage (decisions/durable-floor). Writing resumes at the
- * block after the last valid record, in the segment holding it: no block below
- * the recovered prefix is ever rewritten.
+ * index_apply, the application's image of the anchor (image_wanted), its
+ * clients file through the snapshot module (base_wanted), a flush, the
+ * superblock naming run + 1 and the floor, a flush of it, the strays' unlinks
+ * (store-open.md, "Strays"), the directory's flush, and the RECOVERY load's
+ * completion. The scan judges every range twice before ending at it: a bad
+ * range is read once more, and a scan that ends below the durable floor F is
+ * damage (decisions/durable-floor). Writing resumes at the block after the last
+ * valid record, in the segment holding it: no block below the recovered prefix
+ * is ever rewritten.
  * ---------------------------------------------------------------------- */
 
 static bool prepare_superblock(struct vsr_io *io, uint32_t replica,
@@ -4041,6 +4052,10 @@ static void log_forget(struct vsr_io_store *store)
     store->reindexed = 0;
     store->restored = 0;
     store->base_state = BASE_NONE;
+    store->image_state = IMAGE_NONE;
+    store->image_status = VSR_IO_OK;
+    memset(&store->image_id, 0, sizeof(store->image_id));
+    memset(&store->image_task, 0, sizeof(store->image_task));
     store->start_slot = 0;
     store->superblock_next = 0;
     store->superblock_floor = 0;
@@ -4559,6 +4574,30 @@ static bool recovery_accepts(struct vsr_io_store *store)
     return false;
 }
 
+/* The snapshot module loads the anchor's file. */
+static void recovery_base(struct vsr_io_store *store)
+{
+    store->base_state = BASE_WANTED;
+    store->base_kind = BASE_RECOVERY;
+    store->base_op = 0;
+    store->base_id = store->anchor.id;
+    store->base_sequence = store->client_base;
+    store->recovery.stage = RECOVERY_BASE;
+}
+
+/* The task is the one the core issues first for this row
+ * (vsr_checkpoint_recover). */
+static void recovery_image(struct vsr_io_store *store)
+{
+    memset(&store->image_task, 0, sizeof(store->image_task));
+    store->image_task.op = store->anchor.op;
+    store->image_task.sequence = store->recovery.sequence;
+    store->image_task.checkpoint = &store->anchor;
+    store->image_id = store->anchor.id;
+    store->image_state = IMAGE_WANTED;
+    store->recovery.stage = RECOVERY_IMAGE;
+}
+
 /* Step 8's state: the log resumes after the valid prefix. */
 static void recovery_scan_end(struct vsr_io_store *store)
 {
@@ -4633,13 +4672,14 @@ static void recovery_scan_end(struct vsr_io_store *store)
     store->file_head = r->resume;
     extent_begin(store, r->last_slot, 0);
     if (recovery_has_base(store)) {
-        /* Step 7: the snapshot module loads the anchor's file. */
-        store->base_state = BASE_WANTED;
-        store->base_kind = BASE_RECOVERY;
-        store->base_op = 0;
-        store->base_id = store->anchor.id;
-        store->base_sequence = store->client_base;
-        r->stage = RECOVERY_BASE;
+        /* Step 8: the two halves of the anchor's snapshot. A record is
+         * recovered under RECOVER only, and a RETIRED replica has no use for
+         * the application's. */
+        if (store->hard.state != VSR_HARD_RETIRED) {
+            recovery_image(store);
+        } else {
+            recovery_base(store);
+        }
         return;
     }
     if (store->start_mode != VSR_START_RECOVER) {
@@ -5176,6 +5216,8 @@ static bool prepare_recovery(struct vsr_io *io, uint32_t replica,
             }
             return recovery_read_slab(io, replica, store, sqe, r->offset,
                                       chunk);
+        case RECOVERY_IMAGE:
+            return false; /* image_done advances. */
         case RECOVERY_BASE:
             return false; /* base_resume advances. */
         case RECOVERY_FLUSH:
@@ -5196,9 +5238,6 @@ static bool prepare_recovery(struct vsr_io *io, uint32_t replica,
         case RECOVERY_DIR_SYNC:
             return prepare_fsync(io, replica, store, sqe, FILE_DIR_SYNC,
                                  (int32_t)store->dir_slot);
-        case RECOVERY_FINISH:
-            recovery_finish(store);
-            return false;
         default:
             return false;
         }
@@ -5221,8 +5260,60 @@ void vsr_io_store_open(struct vsr_io_store *store, uint32_t start_mode,
     store->start_mode = start_mode;
     store->expected = *expected;
     store->recovery.load_op = load_op;
+    store->open_op = load_op;
     store->state = VSR_IO_STORE_OPENING;
     store->run = 1;
+}
+
+bool vsr_io_store_image_wanted(const struct vsr_io_store *store)
+{
+    return store != NULL && store->image_state == IMAGE_WANTED;
+}
+
+void vsr_io_store_image_install(struct vsr_io_store *store, struct vsr_op *op)
+{
+    STORE_ASSERT(store->image_state == IMAGE_WANTED);
+    memset(op, 0, sizeof(*op));
+    op->type = VSR_OP_SNAPSHOT_INSTALL;
+    op->id = store->open_op;
+    op->data = &store->image_task;
+    store->image_state = IMAGE_OUT;
+}
+
+bool vsr_io_store_image_owns(const struct vsr_io_store *store, uint64_t op)
+{
+    return store != NULL && op != 0 && op == store->open_op;
+}
+
+int vsr_io_store_image_done(struct vsr_io_store *store, int32_t status)
+{
+    if (store == NULL || store->image_state != IMAGE_OUT ||
+        status < VSR_IO_OK || status > VSR_IO_REFUSED) {
+        return VSR_EINVAL;
+    }
+    if (status == VSR_IO_CORRUPT || status == VSR_IO_NOT_FOUND) {
+        recovery_damaged(store, VSR_IO_STORE_DAMAGED_IMAGE);
+        return VSR_OK;
+    }
+    store->image_status = status;
+    store->image_state = IMAGE_ANSWERED;
+    recovery_base(store);
+    return VSR_OK;
+}
+
+bool vsr_io_store_image_answered(struct vsr_io_store *store,
+                                 const struct vsr_op *op, int32_t *status)
+{
+    const struct vsr_snapshot_task *task = op->data;
+
+    if (store->image_state != IMAGE_ANSWERED) {
+        return false;
+    }
+    store->image_state = IMAGE_NONE;
+    *status = store->image_status;
+    return op->type == VSR_OP_SNAPSHOT_INSTALL && task != NULL &&
+           task->checkpoint != NULL &&
+           id_equal(task->checkpoint->id, store->image_id);
 }
 
 /* An OPENAT of the log, under its name or as log.tmp, into file_slot. */

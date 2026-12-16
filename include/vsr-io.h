@@ -26,8 +26,9 @@
  * RECLAIM, RELEASE of the engine's own leases) never reach the caller; ops
  * that belong to the application (APPLY, READ_READY, SNAPSHOT_INSTALL,
  * REPLY, RELEASE of application leases) are forwarded verbatim and
- * completed through events, and the other snapshot ops are joint work of
- * the engine and the application (see "Application boundary").
+ * completed through events, but for the first INSTALL of a recovery, which
+ * the engine issues itself; the other snapshot ops are joint work of the
+ * engine and the application (see "Application boundary").
  *
  * Ownership rules of vsr.h apply unchanged: leases pin input graphs, ops pin
  * output graphs, and every op except RELEASE and the informational kinds
@@ -706,7 +707,26 @@ int vsr_io_run(struct vsr_io *io, const struct vsr_io_hooks *hooks);
  * halves' files stay. A DROP whose file a served stream still reads
  * completes at the caller's completion, and the file is unlinked after the
  * stream ends.
- * SNAPSHOT_INSTALL is forwarded unchanged.
+ *
+ * SNAPSHOT_INSTALL is forwarded verbatim, with one exception. When a start
+ * under RECOVER finds a log that names a checkpoint, for a FULL member that
+ * isn't RETIRED, the engine itself forwards the INSTALL of that checkpoint
+ * before the core hears of the log, and answers the core's own INSTALL of
+ * it without the caller. The caller executes and completes it as any other;
+ * its status, which can carry no data, decides about the log:
+ *
+ * - OK: the start goes on.
+ * - NOT_FOUND or CORRUPT: the image is missing or damaged. The log is set
+ *   aside as a damaged one (VSR_IO_STORE_DAMAGED_IMAGE) and the replica
+ *   recovers from its peers.
+ * - Any other status fences the replica with VSR_FAILURE_APPLICATION, and
+ *   the log stays in place.
+ *
+ * An application that answered NOT_FOUND or CORRUPT must no longer count
+ * that image as one it holds. An INSTALL comes before the next APPLY, of no
+ * checkpoint or of one fetched from a peer, which may have the same id: a
+ * later FETCH of that id has to bring the image whole. No DROP comes for the
+ * images of a log set aside.
  * ---------------------------------------------------------------------- */
 
 #define VSR_IO_LEASE_ENGINE (UINT64_C(1) << 63)
@@ -724,9 +744,9 @@ enum vsr_io_op_kind {
                                  longer read. */
     VSR_IO_OP_STATUS,         /* data: vsr_status of replica, a copy per op;
                                informational. Emitted when STATE_CHANGED or
-                               when `refused` or `waiting` of the store's
-                               status changes, and once at STOPPED, the
-                               last. */
+                               when `refused`, `damaged`, `waiting` or the
+                               files set aside of the store's status
+                               change, and once at STOPPED, the last. */
     VSR_IO_OP_LINK_WANTED     /* data: vsr_io_link_wanted; informational: a
                                caller-dialed node needs a link. */
 };
@@ -974,8 +994,9 @@ int vsr_io_slab_release(struct vsr_io *io, uint16_t id);
  * Every start mode recovers an existing log and creates a missing one;
  * under RECOVER a missing log reports NOT_FOUND before it is created.
  * A damaged log, or one whose clients file is damaged or missing, is
- * CORRUPT under NEW and JOIN. Under RECOVER it is set aside: `log` and
- * every `clients-<id>` of the directory are renamed to
+ * CORRUPT under NEW and JOIN. Under RECOVER, where a damaged or missing
+ * image of the application counts too ("Application boundary"), it is set
+ * aside: `log` and every `clients-<id>` of the directory are renamed to
  * `<name>.<suffix>`, and the start goes on as without a log, so that the
  * replica recovers from its peers. A clients file left without a log is
  * set aside too. The library never touches a file set aside again: they
