@@ -29,7 +29,10 @@ jobs:
           fi
       - name: Install dependencies
         if: steps.changes.outputs.build == 'true'
+        # The runner image also lists Microsoft's repository, which nothing here
+        # comes from; an error there would fail the update.
         run: |
+          grep -rlF packages.microsoft.com /etc/apt/sources.list.d | xargs -r sudo rm -f
           sudo apt-get update
           sudo apt-get install -y autoconf automake make clang libclang-rt-dev
       - name: Configure

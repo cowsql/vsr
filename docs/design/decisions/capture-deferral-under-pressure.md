@@ -9,8 +9,9 @@ manifest. When the baseline is missing, the module releases at most one
 cached log entry, and only one that is applied, already announced to the
 extensions, stored, and referenced by nothing else. It does so only when
 releasing every such entry would restore the baseline. Otherwise it
-starts nothing, or returns to idle from `CAPTURE_PENDING`, and leaves the
-hint for a later poll.
+starts nothing, or returns to idle from `CAPTURE_PENDING`, leaves the hint
+for a later poll, and goes on advertising the checkpoint it already
+published.
 
 Why: the code's comments give three reasons. A completed snapshot must
 not become a permanent consumer of the resources the next maximal command
@@ -19,7 +20,8 @@ holding it until capacity returns would block them. Evicting an entry the
 protocol is about to reload, or evicting while capture stays deferred
 anyway, trades a deferred hint for an endless load and evict cycle.
 docs/vsr-api.md "Log and checkpoint transfer" makes deferral part of the
-contract.
+contract. Advertising reserves no payload, and witnesses need it to trim,
+so a deferral does not hold it back.
 
 Rejected:
 
