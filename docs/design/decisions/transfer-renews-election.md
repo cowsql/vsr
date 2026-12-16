@@ -5,8 +5,10 @@ Governs: `src/transition.c`
 A catch-up, and a backup's transfer after START_VIEW, restart their election
 timer when they take the primary's answer (the offer they select, or a
 chunk), and on a PREPARE or COMMIT of their view from its primary while
-neither a discovery nor a chunk request is out. Nothing else restarts it. A
-new primary's own transfer keeps the timer it started with.
+neither a discovery nor a chunk request is out. Nothing else renews it
+within a round; a transfer that restarts selection begins a new catch-up,
+with a new timer. A new primary's own transfer keeps the timer it started
+with.
 
 Why: one replica that has far to catch up must not interrupt a primary that
 serves the others, and a transfer can take many times `view_timeout_ns`.

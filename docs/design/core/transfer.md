@@ -165,6 +165,10 @@ primary that dies meanwhile sends no heartbeats, so the timer runs out. A
 new primary's own transfer is not renewed. A selected checkpoint's FETCH is
 the checkpoint module's, so it counts as the replica's own work.
 
+A catch-up or backup target that restarts selection, after
+STATE_UNAVAILABLE or a failed adoption, begins a new catch-up, whose timer
+starts afresh like any other's.
+
 **Restarting selection.** `restart_selection` restarts the round that made
 the target: the next view for a primary target, a new recovery for a
 recovery target, a catch-up discovery at the primary for a backup or
@@ -219,6 +223,10 @@ The fetch server (`receive_fetch`, `server_poll`):
 
 - A new primary's own transfer that outlasts `view_timeout_ns` starts the
   next view, however much it has progressed.
+- Nothing bounds how often a catch-up restarts selection. A primary that
+  answers every discovery but refuses every range with STATE_UNAVAILABLE, or
+  whose checkpoint never installs, keeps the replica in its view, catching
+  up, for as long as it goes on.
 - One target, one discovery peer and one redirect at a time; up to
   `limits.transfers` offers and server slots. A catch-up asks only the
   primary it learned; only epoch and warm-up transfers change donors.
