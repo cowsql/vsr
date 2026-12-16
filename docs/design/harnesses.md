@@ -87,8 +87,8 @@ line and condition.
 - **S3 Commitment never goes back.** A member's committed position never
   decreases within an incarnation. After a restart finishes recovery, it
   is at least the floor recorded at the crash: the durable hard state's
-  commitment, or under the replicated policy the highest position `f + 1`
-  other members reported committed.
+  commitment, or under the replicated policy, and after a crash that lost
+  the disk, the highest position `f + 1` other members reported committed.
 - **S4 Read fences.** A fence comes from the node that admitted its read
   and satisfies `min_op`; a linearizable one covers the commitment at
   admission and comes from the primary of its epoch and view.
@@ -96,8 +96,9 @@ line and condition.
   issued. A successful CHECK_EPOCH certifies that no live current member is
   NORMAL and STEADY in an earlier epoch.
 - **S6 Convergence.** Once faults cease (partitions healed, restartable
-  members restarted), a new request commits within 1000 rounds and every
-  member reaches the state `tests/README.md` "Failure budget" requires.
+  members restarted, held votes released), a new request commits within
+  1000 rounds and every member reaches the state `tests/README.md` "Failure
+  budget" requires.
 - **S7 Quiescence.** Every fair run of the host settles within 100,000
   actions.
 

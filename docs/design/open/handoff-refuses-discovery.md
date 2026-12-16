@@ -48,3 +48,6 @@ discovery. The asking replica's timer moves it on to the next full member. The
 refusals that the replica's own completions lift (an unsafe hard state, a store
 in flight, no free slot) can stay. The test then passes and leaves
 `XFAIL_TESTS`.
+
+open/get-state-held-while-transferring records the same refusal from a replay
+at profile 160. One fix closes both.

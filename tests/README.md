@@ -97,9 +97,9 @@ and varies work/output/effect/cache limits. The independent host checks safety
 after each action; the scheduler additionally checks that two NORMAL members in
 the same epoch and view never report different primaries, that a member's
 committed position never decreases within an incarnation or across a restart
-(against its durable hard state, or in replicated mode against the highest
-position that `f + 1` other recovered members reported committed at the
-crash), and that
+(against its durable hard state, or in replicated mode and after the loss of
+its disk against the highest position that `f + 1` other recovered members
+reported committed at the crash), and that
 every `READ_READY` fence satisfies its barrier (`applied >= min_op`; for a
 linearizable read also `applied >=` the commitment observed at admission) and
 was granted by the primary of the fence's epoch and view. Once faults stop,
@@ -126,26 +126,32 @@ scenario.
 | `16` | I/O faults: transient `RETRY` on `LOAD`, and `RETRY`/`NOT_FOUND` on `SNAPSHOT_CAPTURE`, `SNAPSHOT_FETCH`, `SNAPSHOT_DROP`, and `RECLAIM`, at most one in eight of the chosen effects and at most `STEPS/4` in total, never on the fencing operations (`STORE`, `SYNC`, `APPLY`, `SNAPSHOT_INSTALL`, `SNAPSHOT_SYNC`) and never once faults have ceased. |
 | `32` | Membership: nonvoting learners join (full or witness) with the latest known membership as their seed; random `RECONFIGURE` requests admit a warmed learner, remove a member, swap full and witness roles, change `f`, bump the epoch, or hand off to a fully disjoint group of learners, always keeping `n >= 2f + 1` with at least `f + 1` full members; `CHECK_EPOCH` requests target `0..current epoch` and are resubmitted with the same identity through redirects; a pending `RECONFIGURE` is retried with the same identity and body until it resolves. |
 | `64` | Reads under change: linearizable and causal read barriers issued right before crashes, partitions, and time advances (linearizable ones at the node that believes it is primary), checked as described above. |
+| `128` | Late votes: a member's START_VIEW_CHANGE and DO_VIEW_CHANGE messages outlive its crash. They are neither delivered, dropped nor duplicated until it is `NORMAL` again or faults cease, and then are messages like any other. Under `VSR_DURABLE` a crash may lose the disk. One event in three takes a step towards the loss that confirmed votes prevent (`docs/protocol.md` "Messages from before a crash"): a member times out alone, one that has just voted crashes, a member restarts, or members get a few rounds of fair progress. |
 
-Profile `127` enables everything; `tests/fuzzy/cluster_extended` is the same
-program with defaults of 16 seeds and profile `93`, so it runs as
-`./tests/fuzzy/cluster 1 16 600 quiet 93` does (every flag except `2` and `32`,
-which the campaigns described in `docs/design/testing.md` exercise instead, to
-bound `make check` time) and runs under `make check` next to the profile `0`
-run.
+Profile `255` enables everything. Two more programs are the same one with
+other defaults and run under `make check` next to the profile `0` run:
+
+- `tests/fuzzy/cluster_extended` runs as `./tests/fuzzy/cluster 1 16 600 quiet
+  93` does: flags `1`, `4`, `8`, `16` and `64`. The campaigns described in
+  `docs/design/testing.md` exercise flags `2` and `32` instead, to bound `make
+  check` time.
+- `tests/fuzzy/cluster_late_votes` runs as `./tests/fuzzy/cluster 1 16 600
+  quiet 128` does. If the primary of a view counts votes of earlier rounds
+  (the nonce comparison in `receive_do_view_change` taken out), seeds 4, under
+  `VSR_DURABLE`, and 10 and 13, under `VSR_REPLICATED`, fail.
 
 Failure budget. At most `f` members of every configuration that may still need
 them can be unavailable at once, where unavailable means crashed or restarted
 without finishing recovery (still `STARTING`, `RECOVERING` or `WARMING`, or, in
-replicated mode, `TRANSITIONING`: the replica has learned a later epoch and
-restored nothing yet). With
-flag `32`, a replica that restarted without its state stays unavailable until it
-is `NORMAL` in a group with `f > 0`, even if it follows other epochs as a
-learner meanwhile. The configurations are the
-latest known membership, a pending proposal, and the current and (until
-`STEADY`) previous membership of every live node; the budget is the smallest
-`f` among them. Successive restarts do not reset the budget: only a finished
-recovery does. In replicated mode a removed member that lost its state has no
+replicated mode, or with flag `128` while it owes a quorum recovery,
+`TRANSITIONING`: the replica has learned a later epoch and restored nothing
+yet). With flag `32`, a replica that restarted without its state stays
+unavailable until it is `NORMAL` in a group with `f > 0`, even if it follows
+other epochs as a learner meanwhile. The configurations are the latest known
+membership, a pending proposal, and the current and (until `STEADY`) previous
+membership of every live node; the budget is the smallest `f` among them.
+Successive restarts do not reset the budget: only a finished recovery does. A
+removed member that lost its state, in replicated mode or with its disk, has no
 group left to recover from, so it is treated as stopped and never restarted.
 With flag `32`, liveness after faults cease is judged against the current
 membership: every current member must be `NORMAL` and `STEADY` in that epoch
@@ -164,8 +170,9 @@ header and a failing check ends the process.
 
 `tests/fuzzy/cluster_fuzz` (a `--enable-fuzzing` build, run by `make fuzz` with
 `-max_len=512`) drives the same engine from libFuzzer input: the first byte is
-the seed label, the second the profile (masked to `127`), the run takes one
-step per three further bytes, and every later byte (two bytes for a choice
+the seed label, the second the profile (masked to `127`, so that an artifact
+from before flag `128` replays the same schedule), the run takes one step per
+three further bytes, and every later byte (two bytes for a choice
 among more than 256) selects the next action or parameter; an exhausted input
 keeps choosing zero.
 Replay an artifact with `./tests/fuzzy/cluster_fuzz PATH_TO_ARTIFACT`, with
