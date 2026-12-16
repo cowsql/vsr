@@ -109,3 +109,61 @@ D = 5. "Loses its state" is as above.
 The primary of a view holds an entry before it sends it, so W never needs A's
 second run. With the fix A isn't NORMAL in epoch 0 after step 4, and after step 5
 it recovers in epoch 1 from three others.
+
+## The hard state records an owed recovery
+
+In `include/vsr.h`, two fields at the end of `struct vsr_hard_state`:
+
+```c
+    uint32_t recovery_owed; /* 1: votes only after a quorum recovery; else 0. */
+    uint32_t reserved;
+```
+
+- On disk `vsr_io_wire_hard_state` gets the same two u32 at its end and is 40
+  bytes. `VSR_IO_STORE_FORMAT` becomes 2. `VSR_IO_WIRE_VERSION` stays 2. There is
+  no compatibility code: a store of format 1 is refused as any unknown format is.
+- `recovery_owed > 1` or `reserved != 0` in a recovered row is `VSR_EINVAL`. No
+  combination with a state, role or phase is refused.
+- Every hard state written carries `quorum_recovery` of the transition module,
+  whatever module issues it. One exception: the NORMAL record that
+  `replay_phase` stores to complete a quorum recovery says 0, although the flag is
+  cleared only once that record is safe.
+- A member's RECOVERING record owes a recovery whatever the field says, as today:
+  the fence of an old epoch writes one for a member that owes nothing.
+
+| Start | `quorum_recovery` after boot |
+| --- | --- |
+| JOIN, no store | false |
+| RECOVER, no store | true |
+| RECOVER, `VSR_REPLICATED` store, not RETIRED | true |
+| RECOVER, `VSR_DURABLE` store | `recovery_owed`, or true for a member's RECOVERING record |
+
+## A replica admitted by RECONFIGURE that lost its state
+
+Epoch 0 is members 1, 2, 3, f = 1. Replica 4 starts with JOIN and is warmed.
+Epoch 1 is {1, 2, 4}, f = 1, all full. Member 1 leads view 0 of each epoch,
+member 2 view 1 of epoch 1. "Loses its state" is as above.
+
+**L1. One restart.**
+
+1. 1, 2 and 4 are NORMAL in epoch 1 and its handoff is over.
+2. 1 proposes a write W. 4 prepares and acknowledges it; the PREPARE to 2 is
+   lost. 1 commits W and the client is told OK.
+3. 1 is cut off. 4 loses its state and restarts with RECOVER and its seed, epoch
+   0, which doesn't name it. It warms up as a learner.
+4. 2 tells 4 of epoch 1. On the old core 4 installs the history of 2 and is
+   NORMAL in epoch 1 without W.
+5. Time passes for 2 and 4. On the old core they elect 2 in view 1 without W, and
+   another write takes its place.
+6. 1 is back. With the fix 4 was never NORMAL before that. It recovers from 1 and
+   2, W is in its place on all three, and a new write commits after it.
+
+**L2. Two restarts**, under `VSR_DURABLE` only. As L1, but 3 never hears that
+epoch 0 ended and stays NORMAL there. In step 3 nothing from 2 reaches 4 at
+first: 4 warms up from 3, stores that, and restarts once more with its disk
+intact. Then step 4 follows.
+
+**L3. The debt outlives an epoch that doesn't name it.** A replica that owes a
+recovery follows an epoch that doesn't name it, is WARMING there again, restarts
+under `VSR_DURABLE` with its disk intact, and is named by the epoch after that.
+It must not be NORMAL before `q` others have answered it.
