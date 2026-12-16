@@ -136,8 +136,10 @@ run.
 
 Failure budget. At most `f` members of every configuration that may still need
 them can be unavailable at once, where unavailable means crashed or restarted
-without finishing recovery (still `STARTING`, `RECOVERING` or `WARMING`). The
-configurations are the
+without finishing recovery (still `STARTING`, `RECOVERING` or `WARMING`). With
+flag `32`, a replica that restarted without its state stays unavailable until it
+is `NORMAL` in a group with `f > 0`, even if it follows other epochs as a
+learner meanwhile. The configurations are the
 latest known membership, a pending proposal, and the current and (until
 `STEADY`) previous membership of every live node; the budget is the smallest
 `f` among them. Successive restarts do not reset the budget: only a finished

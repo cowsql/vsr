@@ -25,7 +25,7 @@ static const struct vsr_id client_id = {10, 20};
 static struct vsr_hard_state hard_state(uint64_t committed)
 {
     return (struct vsr_hard_state){
-        0, 0, committed, &epoch, VSR_HARD_NORMAL, VSR_MEMBER_FULL};
+        0, 0, committed, &epoch, VSR_HARD_NORMAL, VSR_MEMBER_FULL, 0, 0};
 }
 
 static void initialize(struct mem_store *store)

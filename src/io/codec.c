@@ -977,7 +977,7 @@ static int walk_hard_state(struct walker *walker,
     unsigned char header[sizeof(struct vsr_io_wire_hard_state)];
     struct put put = {header};
 
-    if (hard == NULL) {
+    if (hard == NULL || hard->reserved != 0) {
         return VSR_EINVAL;
     }
     put_u64(&put, hard->view);
@@ -985,6 +985,8 @@ static int walk_hard_state(struct walker *walker,
     put_u64(&put, hard->committed);
     put_u32(&put, hard->state);
     put_u32(&put, hard->role);
+    put_u32(&put, hard->recovery_owed);
+    put_u32(&put, 0);
     TRY(emit(walker, header, sizeof(header), false));
     return walk_epoch(walker, hard->epoch);
 }
@@ -2203,6 +2205,11 @@ int vsr_io_codec_get_hard_state(struct vsr_io_cursor *cursor,
     TRY(read_u64(&decoder, &hard->committed));
     TRY(read_u32(&decoder, &hard->state));
     TRY(read_u32(&decoder, &hard->role));
+    TRY(read_u32(&decoder, &hard->recovery_owed));
+    TRY(read_u32(&decoder, &hard->reserved));
+    if (hard->reserved != 0) {
+        return VSR_EINVAL;
+    }
     TRY(decode_epoch(&decoder, &epoch));
     hard->epoch = epoch;
     return VSR_OK;

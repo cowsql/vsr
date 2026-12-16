@@ -58,6 +58,7 @@ struct simulation {
     uint64_t floor[MAX_NODES];     /* Commitment a restart must not lose. */
     uint64_t committed[MAX_NODES]; /* Last observation in this incarnation. */
     bool unrecovered[MAX_NODES];   /* Restarted, recovery not yet finished. */
+    bool owes[MAX_NODES];          /* A quorum recovery; see owes_after. */
     bool was_member[MAX_NODES];
     uint32_t role[MAX_NODES]; /* Genesis or join role. */
     struct group known;       /* Latest membership observed at any node. */
@@ -213,6 +214,9 @@ static void observe(struct simulation *s)
                 remember_epoch(s, current.configuration->previous);
             adopt(s, current.configuration->current);
         }
+        if (current.state == VSR_STATE_NORMAL &&
+            current.configuration->current->faults != 0)
+            s->owes[i] = false;
         if (s->unrecovered[i]) {
             if (current.state == VSR_STATE_STARTING ||
                 current.state == VSR_STATE_RECOVERING ||
@@ -460,8 +464,31 @@ static void submit(struct simulation *s, uint32_t index, uint32_t client)
     CHECK(result.result == VSR_OK || result.result == VSR_AGAIN);
 }
 
+/* Whether a replica that restarts may have voted and forgotten it, so that it
+ * votes again only after a quorum recovery (protocol.md "Restart and
+ * persistence"): no store that it can trust survived, or its own group is in
+ * the middle of one. A learner owes it through every epoch that doesn't name
+ * it. Only reconfiguration makes this differ from unrecovered. */
+static bool owes_after(const struct simulation *s, uint32_t index)
+{
+    const struct mem_store *store = mem_node_store(s->nodes[index]);
+    const struct vsr_recovered *durable =
+        mem_store_recovered(store, mem_store_durable(store));
+    if (s->durability == VSR_REPLICATED || durable == NULL)
+        return true;
+    if (durable->hard.state != VSR_HARD_RECOVERING)
+        return false;
+    const struct vsr_membership *own = durable->hard.epoch->current;
+    for (uint32_t i = 0; i < own->count; ++i)
+        if (own->members[i].id == index + 1)
+            return true;
+    return false;
+}
+
 static void restart(struct simulation *s, uint32_t index)
 {
+    if (flag(s, SCENARIO_MEMBERSHIP) && owes_after(s, index))
+        s->owes[index] = true;
     ++s->incarnation[index];
     CHECK(mem_node_restart(s->nodes[index],
                            (struct vsr_id){index + 1, s->incarnation[index]}) ==
@@ -492,7 +519,7 @@ static uint64_t quorum_known(struct simulation *s, uint32_t index)
     uint32_t count = 0;
     uint32_t needed = s->known.faults + 1;
     for (uint32_t i = 0; i < s->count; ++i) {
-        if (i == index || !alive(s, i) || s->unrecovered[i] ||
+        if (i == index || !alive(s, i) || s->unrecovered[i] || s->owes[i] ||
             group_member(&s->known, i + 1) == NULL)
             continue;
         values[count++] = state(s->nodes[i]).committed;
@@ -571,10 +598,12 @@ static bool crash_allowed(struct simulation *s, uint32_t index)
                 faults = memberships[m]->faults;
         }
     }
-    if (!relevant[index] || s->unrecovered[index])
+    if (!relevant[index] || s->unrecovered[index] ||
+        (s->owes[index] &&
+         state(s->nodes[index]).state == VSR_STATE_RECOVERING))
         return true;
     for (uint32_t i = 0; i < s->count; ++i)
-        if (relevant[i] && (!alive(s, i) || s->unrecovered[i]))
+        if (relevant[i] && (!alive(s, i) || s->unrecovered[i] || s->owes[i]))
             ++unavailable;
     return unavailable < faults;
 }
@@ -708,21 +737,22 @@ static bool group_valid(struct group *group)
 
 /* A membership is only proposed if it tolerates the members of it that are
  * already unavailable. A member without recoverable state when the boundary
- * commits (crashed, or restarted under replicated durability) rejoins the new
- * epoch only through quorum recovery there, which needs q = n - f responses
- * from that epoch's other members, and handoff readiness needs q promises
- * (protocol.md "Authority and quorums", "Epoch handoff and witnesses"). With
- * more such members than the new f, neither quorum can ever form: the
- * configuration is born beyond its fault tolerance, an administrative error
- * rather than a liveness bug. crash_allowed bounds later crashes by the
- * proposed group as well, so this check closes the only gap. */
+ * commits (crashed, or owing a quorum recovery, whether a member or a learner
+ * until now) rejoins the new epoch only through quorum recovery there, which
+ * needs q = n - f responses from that epoch's other members, and handoff
+ * readiness needs q promises (protocol.md "Authority and quorums", "Epoch
+ * handoff and witnesses"). With more such members than the new f, neither
+ * quorum can ever form: the configuration is born beyond its fault tolerance,
+ * an administrative error rather than a liveness bug. crash_allowed bounds
+ * later crashes by the proposed group as well, so this check closes the only
+ * gap. */
 static bool group_tolerates_unavailable(const struct simulation *s,
                                         const struct group *group)
 {
     uint32_t unavailable = 0;
     for (uint32_t i = 0; i < group->count; ++i) {
         uint32_t index = (uint32_t)group->members[i].id - 1;
-        if (!alive(s, index) || s->unrecovered[index])
+        if (!alive(s, index) || s->unrecovered[index] || s->owes[index])
             ++unavailable;
     }
     return unavailable <= group->faults;

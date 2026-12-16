@@ -772,7 +772,8 @@ static int apply_change(const struct mem_store *store,
     case VSR_STORE_HARD_STATE: {
         const struct vsr_hard_state *hard = change->data;
         if (change->count != 1 || hard->committed < recovered->hard.committed ||
-            hard->last_normal_view > hard->view || hard->epoch == NULL)
+            hard->last_normal_view > hard->view || hard->epoch == NULL ||
+            hard->recovery_owed > 1 || hard->reserved != 0)
             return VSR_IO_CORRUPT;
         if (recovered->hard.epoch != NULL) {
             const struct vsr_epoch *old = recovered->hard.epoch;
