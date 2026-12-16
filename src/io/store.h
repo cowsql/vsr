@@ -609,4 +609,11 @@ int vsr_io_store_close(struct vsr_io_store *store);
 void vsr_io_store_status(const struct vsr_io_store *store,
                          struct vsr_io_store_status *status);
 
+/* Whether `sequence` is on media, so that no crash brings back an older
+ * revision: VSR_IO_OK once it is, VSR_IO_RETRY while it is not yet, and
+ * VSR_IO_FAILED when it never will be, since the store writes no more
+ * (fenced, or memory-only after a write error). UINT64_MAX is never on
+ * media: it asks whether the store still writes. */
+int32_t vsr_io_store_media(const struct vsr_io_store *store, uint64_t sequence);
+
 #endif /* VSR_IO_STORE_H */

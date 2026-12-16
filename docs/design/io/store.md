@@ -588,6 +588,8 @@ A CLIENT record whose id is not the load's is `CORRUPT`.
   - the wrap and seal edges, SYNC in both modes, the sync delay, growth,
     the idle superblock and replicated flushing;
   - write errors under both policies, short superblock writes included;
+  - what `vsr_io_store_media` answers in both modes, before and after a
+    flush and once the store writes no more;
   - every change type, the index limits, hot loads (the copy, the cut, the
     wait for a slab or a lease) and cold ones, and `RETRY`;
   - captures, base files, freeing, and recovery.
