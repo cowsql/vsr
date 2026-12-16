@@ -816,7 +816,7 @@ static void test_apply_snapshot_and_plain_completions(void)
 
     for (uint32_t type = VSR_OP_SEND; type < VSR_OP_RELEASE; ++type) {
         operation.type = type;
-        for (int32_t status = VSR_IO_RETRY; status <= VSR_IO_CANCELLED;
+        for (int32_t status = VSR_IO_RETRY; status <= VSR_IO_REFUSED;
              ++status) {
             event.status = status;
             event.data = NULL;
@@ -840,7 +840,7 @@ static void test_apply_snapshot_and_plain_completions(void)
     event.data = NULL;
     event.lease = 0;
     operation.type = VSR_OP_SEND;
-    event.status = VSR_IO_CANCELLED + 1;
+    event.status = VSR_IO_REFUSED + 1;
     CHECK(event_result(&f, &event, &operation, NULL) == VSR_EINVAL);
     event.status = -1;
     CHECK(event_result(&f, &event, &operation, NULL) == VSR_EINVAL);

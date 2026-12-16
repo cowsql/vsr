@@ -408,7 +408,9 @@ entry:
    slab's free room or the bytes left.
 
 The reader parses each read as a FETCH's does, and also bounds each record
-by the bytes left before the trailer. Each record goes to
+by the bytes left before the trailer. It reads a record longer than
+`result_bytes` on to its CRC, over as many reads as it takes: only the CRC
+tells a file of other limits from a damaged one. Each record goes to
 `vsr_io_store_base_record`. The load ends when it has read the file's
 size; the reader must then have passed the trailer.
 

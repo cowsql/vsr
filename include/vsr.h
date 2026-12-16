@@ -76,7 +76,10 @@ enum vsr_io_status {
     VSR_IO_NOT_FOUND, /* Absent store/range/snapshot; see LOAD rules. */
     VSR_IO_CORRUPT,   /* Integrity or logical consistency failure. */
     VSR_IO_FAILED,    /* Permanent or ambiguous failure. */
-    VSR_IO_CANCELLED  /* Accesses ended; no success implied. */
+    VSR_IO_CANCELLED, /* Accesses ended; no success implied. */
+    VSR_IO_REFUSED    /* The store doesn't fit the options. RECOVERY load only:
+                         it fails the start with VSR_FAILURE_IDENTITY. On any
+                         other operation it counts as VSR_IO_FAILED. */
 };
 
 enum vsr_durability {
@@ -648,7 +651,8 @@ enum vsr_op_type {
  * replica, even RETRY/CANCELLED. SEND failures retry protocol work; REPLY/READ
  * delivery failures abandon that local route. LOAD corruption, unexpected
  * absence, FAILED, and CANCELLED all fence storage; only RETRY and expected
- * NOT_FOUND do not. FETCH unavailability restarts discovery. CAPTURE/cleanup
+ * NOT_FOUND do not. REFUSED of the RECOVERY load latches
+ * VSR_FAILURE_IDENTITY. FETCH unavailability restarts discovery. CAPTURE/cleanup
  * failures may retry. CORRUPT from RECLAIM fences storage; from any
  * snapshot operation it latches VSR_FAILURE_SNAPSHOT (including INSTALL).
  * STOPPING consumes completions without starting retries.

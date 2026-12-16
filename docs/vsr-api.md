@@ -561,7 +561,7 @@ obligation; independent adapter readers can delay physical reclamation.
 | --- | --- |
 | SEND | Retry/coalesce protocol work |
 | REPLY / READ_READY | Abandon local delivery; client may retry |
-| LOAD | Retry transient unavailability; expected absence follows load rules; corruption, unexpected absence, `FAILED`, and `CANCELLED` all fence storage |
+| LOAD | Retry transient unavailability; expected absence follows load rules; corruption, unexpected absence, `FAILED`, and `CANCELLED` all fence storage; `REFUSED` of the RECOVERY load latches identity |
 | STORE / SYNC | Fence storage on every non-success, including cancellation/retry |
 | APPLY / INSTALL | Fence application on every non-success; INSTALL corruption latches snapshot failure |
 | CAPTURE | Retry ordinary failures; corruption fences snapshot state; no partial object is adopted |

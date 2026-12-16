@@ -57,8 +57,9 @@ An open ends in one of four ways:
    ([store-format.md](store-format.md) "Recovery").
 4. The recovered state is judged: the verdicts of the scan, then the core's
    own check of a recovered row (`vsr_validate_recovered`). Under NEW and
-   JOIN a log with a record is refused here, and so is one without when the
-   directory holds files of an earlier store.
+   JOIN the scan ends with a refusal at the first record it takes, and a log
+   without one is refused here when the directory holds files of an earlier
+   store.
 5. Under RECOVER, the application installs the recovered checkpoint ("The
    application's image").
 6. The snapshot module loads the checkpoint's clients file.
@@ -89,7 +90,8 @@ names the first difference found (`vsr_io_store_status.refused`).
     says, over its own block as far as it was read.
   - Refused: another `format`, `block_bytes`, `segment_bytes` or
     `header_blocks`; another cluster, replica or durability, once the
-    superblock has an identity; a file with more slots than `max_segments`.
+    superblock has an identity; a file, or a superblock, with more slots
+    than `max_segments`.
 - **The identity of the log.** While the superblock has none, the one in the
   start segment's header or the IDENTITY record must be the replica's.
 - **The start mode.** NEW and JOIN say that the replica never ran. A log with
@@ -100,9 +102,10 @@ names the first difference found (`vsr_io_store_status.refused`).
     above the record limit;
   - a segment header, a record's change or the recovered row that decodes
     except for a limit of the core (`VSR_ELIMIT`), and a command or a result
-    longer than its limit;
+    longer than its limit. The header left in a freed slot doesn't count;
   - more ops than `max_entries`, or more clients than `max_clients`, in the
-    log or with the clients file;
+    log or with the clients file. The log has to fit after each record that
+    the scan replays, not only after the last;
   - a clients file whose header counts more than `max_clients`, or with a
     record longer than `result_bytes`. Only the CRC after such a record
     vouches for its length, so the reader goes on to it, over as many slabs

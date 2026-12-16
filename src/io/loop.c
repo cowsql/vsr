@@ -219,6 +219,11 @@ static void route_load(struct vsr_io_replica *replica, const struct vsr_op *op)
 {
     struct vsr_io_store *store = &replica->store;
     const struct vsr_store_read *read = op->data;
+    const struct vsr_store_identity identity = {
+        .cluster = replica->options.cluster,
+        .replica = replica->options.replica,
+        .durability = replica->options.durability,
+    };
 
     if (read == NULL) {
         complete_now(replica, op->id, VSR_IO_FAILED);
@@ -232,7 +237,8 @@ static void route_load(struct vsr_io_replica *replica, const struct vsr_op *op)
             complete_now(replica, op->id, VSR_IO_FAILED);
             return;
         }
-        vsr_io_store_open(store, replica->options.start_mode, op->id, read);
+        vsr_io_store_open(store, replica->options.start_mode, &identity, op->id,
+                          read);
         return;
     }
     if (vsr_io_store_load(store, op->id, read) != VSR_OK) {

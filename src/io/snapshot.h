@@ -201,7 +201,7 @@ struct vsr_io_clients_reader {
     uint32_t slab;        /* Staging slab: the bytes not yet parsed. */
     uint32_t filled;      /* Bytes in the slab. */
     uint32_t consumed;    /* Bytes of the slab already parsed. */
-    uint32_t stage;       /* header, records, trailer, done, failed */
+    uint32_t stage;       /* header, records, trailer, done, failed, long */
     uint32_t purpose;     /* 0 base load, 1 fetch verification */
     uint64_t file_offset; /* File offset of the slab's first byte. */
     uint64_t file_size;   /* UINT64_MAX until known. */
@@ -212,6 +212,9 @@ struct vsr_io_clients_reader {
     uint32_t range_reads; /* Recovery's load: reads in a row that could not
                              bring the range at hand. */
     uint64_t sequence;    /* Base sequence to install at the end. */
+    uint64_t long_left;   /* Of a record above result_bytes, the bytes before
+                             its CRC not yet covered. */
+    uint32_t long_crc;    /* Of that record, so far. */
     int32_t status;       /* Parse failure status, or OK. */
     uint32_t stream;      /* Library stream index for FETCH, or NONE. */
     uint32_t reads;       /* Base load: reads in flight (0 or 1). FETCH: 1

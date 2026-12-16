@@ -123,8 +123,9 @@ readiness. Application reconstruction precedes normal service on a full member.
 In durable mode a member whose record is NORMAL, VIEW_CHANGE, or TRANSITIONING
 restores that state from its own store without quorum recovery. Missing state
 requires quorum recovery. A store whose identity names another cluster,
-replica, or durability, or any store found by a NEW or JOIN start, fences the
-instance with `VSR_FAILURE_IDENTITY`; recovered state that is well-formed but
+replica, or durability, one that the adapter refuses as written under other
+options, or any store found by a NEW or JOIN start, fences the instance with
+`VSR_FAILURE_IDENTITY`; recovered state that is well-formed but
 inconsistent (bounds, a NORMAL record whose last normal view differs from its
 view, a boundary beyond commitment outside a transferring record) fences it
 with `VSR_FAILURE_STORAGE`. Rolling a store back behind acknowledged durability

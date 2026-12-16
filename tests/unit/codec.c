@@ -1605,11 +1605,13 @@ static void check_record(const struct transaction *t,
         check_change(t, &t->changes[i], &changes[i], reference_frame, limits);
     }
 
-    /* Below the limit is EINVAL, not END: the header is well formed. */
+    /* A limit below the length is ELIMIT, with the header: its CRC is good. */
     vsr_io_cursor_init_one(&cursor, reference_frame, written);
+    memset(&header, 0, sizeof(header));
     CHECK(vsr_io_codec_get_record(&cursor, written - 8, &header, &kind) ==
-          VSR_EINVAL);
-    CHECK(cursor.position == 0);
+          VSR_ELIMIT);
+    CHECK(kind == VSR_IO_SCAN_RECORD && cursor.position == 48);
+    CHECK(header.length == written && header.flushed == flushed);
     /* Short: fewer than 48 bytes is END; a whole header with a short
      * payload passes get_record and fails check_record. */
     vsr_io_cursor_init_one(&cursor, reference_frame, 47);
@@ -1919,12 +1921,23 @@ static void test_superblock(void)
     block[4095] = 0;
     CHECK(vsr_io_codec_get_superblock(block, 104, &out) == VSR_OK);
     CHECK(vsr_io_codec_get_superblock(block, 103, &out) == VSR_EINVAL);
-    /* No other format is read, the one before this least of all. */
+    /* Only its own block counts, not what was read behind it. */
+    in.block_bytes = 2048;
+    vsr_io_codec_put_superblock(&in, block, 2048);
+    block[2048] = 1;
+    CHECK(vsr_io_codec_get_superblock(block, sizeof(block), &out) == VSR_OK);
+    block[2047] = 1;
+    CHECK(vsr_io_codec_get_superblock(block, sizeof(block), &out) ==
+          VSR_EINVAL);
+    /* Another format is told by its CRC, whatever follows it. */
     for (uint32_t format = 1; format <= 3; format += 2) {
         vsr_io_put_u32(block + 4, format);
-        vsr_io_put_u32(block + 96, vsr_io_crc32c(0, block, 96));
         CHECK(vsr_io_codec_get_superblock(block, sizeof(block), &out) ==
               VSR_EINVAL);
+        vsr_io_put_u32(block + 96, vsr_io_crc32c(0, block, 96));
+        CHECK(vsr_io_codec_get_superblock(block, sizeof(block), &out) ==
+                  VSR_OK &&
+              out.format == format);
     }
 }
 
@@ -2001,6 +2014,20 @@ static void check_segment(const struct vsr_limits *limits, int mode,
         CHECK(same_checkpoint(state.checkpoint, checkpoint));
     } else {
         CHECK(checkpoint == NULL);
+    }
+    /* A state above a limit still says which segment it is of. */
+    if (state.checkpoint != NULL && state.checkpoint->manifest.size > 0) {
+        struct vsr_limits tight = *limits;
+
+        tight.manifest_bytes = (uint32_t)state.checkpoint->manifest.size - 1;
+        memset(&decoded, 0, sizeof(decoded));
+        checkpoint = NULL;
+        vsr_io_bump_init(&region, region_memory, limit);
+        CHECK(vsr_io_codec_get_segment(reference_frame, header_bytes, &tight,
+                                       &region, &decoded, &identity, &hard,
+                                       &checkpoint) == VSR_ELIMIT);
+        CHECK(decoded.generation == 0x2222 && decoded.segment == 3 &&
+              checkpoint == NULL);
     }
     /* Corruption: every byte of the meaningful part, a nonzero tail, a
      * length beyond the area, a truncated area. */

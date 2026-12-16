@@ -256,7 +256,9 @@ struct vsr_io_recovery {
                                the one being scanned. */
     uint32_t slab;          /* Pool slab of the reads, or NONE. */
     uint32_t io_slot;       /* Executor slot of the read in flight, NONE. */
-    uint32_t copy;          /* Superblock copy recovered from. */
+    uint32_t named;         /* 1 when the superblock carries an identity,
+                               the one the options name. */
+    uint32_t started;       /* 1 once the start segment's header was read. */
     uint32_t last_slot;     /* Slot holding the last valid record, else
                                the start slot. */
     uint32_t mode;          /* Private: replaying the chain, or sweeping
@@ -320,9 +322,11 @@ struct vsr_io_store {
     /* Logical state, as the segment header records it. */
     struct vsr_store_identity identity;
     bool identity_set;
-    struct vsr_hard_state hard;   /* epoch points into hard_region. */
-    struct vsr_checkpoint anchor; /* id zero when none. */
-    unsigned char *state_region;  /* Copies of hard.epoch and the anchor's
+    struct vsr_store_identity expected; /* The one the options name. */
+    uint32_t refused;                   /* enum vsr_io_store_refusal */
+    struct vsr_hard_state hard;         /* epoch points into hard_region. */
+    struct vsr_checkpoint anchor;       /* id zero when none. */
+    unsigned char *state_region;        /* Copies of hard.epoch and the anchor's
                                     epoch/manifest; sized from limits. */
     uint64_t log_begin;
     uint64_t log_end;
@@ -503,21 +507,23 @@ void vsr_io_store_init(struct vsr_io_store *store, void *metadata,
 
 /*
  * Starts the asynchronous open: RECOVER opens and recovers, NEW and JOIN
- * create (as log.tmp, named log once whole, decisions/log-created-aside; an
- * existing log is recovered under every mode: one with records
- * is reported to the RECOVERY load as a recovered row, which makes the
- * core fail NEW/JOIN as vsr.h requires; an empty one, like a missing log under
- * RECOVER, is NOT_FOUND and the store is READY over it,
- * decisions/recover-missing-log). load_op is the core's RECOVERY LOAD, whose
- * completion carries the recovered row in a lease region, or the status:
- * CORRUPT for a log the scan cannot trust (store-format.md, "Recovery") or a
- * range that four reads could not bring, FAILED for an I/O error, CANCELLED
- * when the replica stops while the open waits. A shortage is waited out
- * (store-open.md, "Shortages and errors"). The recovery wants the anchor's
- * clients file through base_wanted (a FULL replica with an anchor) before it
- * completes; `read` carries nothing recovery needs and is ignored.
+ * create (as log.tmp, named log once whole, decisions/log-created-aside). An
+ * existing log is read under every mode: one with records is refused under NEW
+ * and JOIN; an empty one, like a missing log under RECOVER, is NOT_FOUND and
+ * the store is READY over it (decisions/recover-missing-log). `expected` is the
+ * identity the replica's options name, copied. load_op is the core's RECOVERY
+ * LOAD, whose completion carries the recovered row in a lease region, or the
+ * status: REFUSED, with the reason in the store's status and nothing written,
+ * for a log of other options (store-open.md, "Refusals"), CORRUPT for a log the
+ * scan cannot trust (store-open.md, "Damage") or a range that four reads could
+ * not bring, FAILED for an I/O error, CANCELLED when the replica stops while
+ * the open waits. A shortage is waited out (store-open.md, "Shortages and
+ * errors"). The recovery wants the anchor's clients file through base_wanted (a
+ * FULL replica with an anchor) before it completes; `read` carries nothing
+ * recovery needs and is ignored.
  */
 void vsr_io_store_open(struct vsr_io_store *store, uint32_t start_mode,
+                       const struct vsr_store_identity *expected,
                        uint64_t load_op, const struct vsr_store_read *read);
 
 /* The wait of an open after an operation that failed with the negative
@@ -621,10 +627,15 @@ void vsr_io_store_base_end(struct vsr_io_store *store, struct vsr_id id,
  * those in flight, and rebuilds the retained index. Any other status fails
  * it with that status and fences the store. For a recovery's load RETRY
  * says that a shortage ended it: base_wanted asks for the file again after
- * the open's delay. */
+ * the open's delay. REFUSED ends a recovery as a refusal and counts as FAILED
+ * for a held transaction. store_refuse gives the status of checksummed content
+ * that needs more than a limit: REFUSED during a recovery, whose first
+ * `refusal` (enum vsr_io_store_refusal) the status then names, FAILED
+ * otherwise. */
 bool vsr_io_store_base_wanted(const struct vsr_io_store *store,
                               struct vsr_id *id, uint64_t *sequence);
 void vsr_io_store_base_resume(struct vsr_io_store *store, int32_t status);
+int32_t vsr_io_store_refuse(struct vsr_io_store *store, uint32_t refusal);
 
 /*
  * Record access for LOAD results and the capture writer: locates the bytes

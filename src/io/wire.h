@@ -251,7 +251,7 @@ struct vsr_io_wire_stream_chunk {
 
 struct vsr_io_wire_stream_end {
     uint64_t bytes;
-    int32_t status; /* enum vsr_io_status */
+    int32_t status; /* enum vsr_io_status, at most CANCELLED */
     uint32_t reserved;
 };
 

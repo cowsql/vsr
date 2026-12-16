@@ -151,7 +151,8 @@ The module's boot machine runs before any normal work:
 
 A loaded store must match the options' cluster, replica and durability and
 be opened with `VSR_START_RECOVER`, or the replica fences with
-`VSR_FAILURE_IDENTITY`. Its hard state restores view, role, configuration
+`VSR_FAILURE_IDENTITY`; a load that ends REFUSED fences it so before it
+gets here (`completion_failure`). Its hard state restores view, role, configuration
 (which resets the peers), commitment and `last_normal_view`; its sequence
 restores every sequence frontier, including `hard_sequence`; and its log
 bounds restore `log_begin` and `readable_begin`, and `log_end`,
