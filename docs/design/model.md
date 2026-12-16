@@ -40,7 +40,8 @@ data. Timeouts affect progress, not safety. Progress requires an available
 quorum, an eligible full replica, communication and execution delays eventually
 within the configured timeouts, and continued service of time events and external
 operations. At most `f` members may have lost unrecovered safety state; successive
-restarts do not reset that failure budget. Known liveness defects have open
+restarts do not reset that failure budget. A member whose damaged log was set
+aside has lost it. Known liveness defects have open
 records in `docs/design/open/`.
 
 A configuration has `n >= 2f + 1` members and quorum size `n - f`. At least
@@ -112,7 +113,9 @@ A recovering replica contributes no vote to its own recovery: it needs
 responses from `n - f` other members. Missing durable storage under
 `VSR_START_RECOVER` also requires quorum recovery, and the replica stays
 nonvoting until that recovery completes, also when it first has to wait for a
-group that names it; corruption fences the replica.
+group that names it. The io_uring host reports a damaged log as missing once
+it has set the log aside ([io/store-open.md](io/store-open.md)); storage that
+reports corruption to the core fences the replica.
 Neither case authorizes creation of a new cluster: `VSR_START_NEW` and
 `VSR_START_JOIN` require an empty store and fail with `VSR_FAILURE_IDENTITY`
 on an existing one. Replicated mode cannot recover from loss of all

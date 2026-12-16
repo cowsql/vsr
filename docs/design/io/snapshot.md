@@ -437,7 +437,8 @@ frame (decisions/snapshot-stream-hooks). The module checks, in order:
 1. The request must have the current version and kind `CLIENTS`.
 2. The replica is found by cluster (`vsr_io_engine_replica`, which skips
    a stopping replica) and must have the requested replica id.
-3. The module must be open and the entry servable (invariant 7).
+3. The module must be open, the store `READY` and the entry servable
+   (invariant 7).
 4. The stream's serve must be free.
 
 A failed check of the first three answers `NOT_FOUND`, of the last
@@ -639,6 +640,11 @@ status is decided as follows.
   - `FAILED` for any other open error (a name that does not fit
     included), a `STATX` or read error, a read longer than the slab's
     room, or `ELIMIT`.
+
+  A recovery's load tells more apart, as [store-open.md](store-open.md)
+  "Refusals" and "Shortages and errors" say: `RETRY` for a shortage, after
+  which the store asks for the file again; `CORRUPT` for a range that four
+  reads could not bring; `REFUSED` for a file over the configured limits.
 - **Serving**: `NOT_FOUND` as above, or for an open's `ENOENT`. `FAILED`
   for any other open error, a name that does not fit, a refused FILE
   write, or a serve entry still in use. `RETRY` when no engine file slot
@@ -710,8 +716,6 @@ status is decided as follows.
   (open/engine-atomic-publish-helper).
 - The pool's reserve does not cover slabs held past their purpose
   (open/engine-pool-reserve-held-slabs).
-- Stray clients files: NEW and JOIN accept them, and RECOVER keeps them
-  (open/store-stray-clients-files).
 - A foreign base may lack a record freed under the previous base
   (open/store-foreign-base-uncovered-record).
 - The store runs on files only, not block devices

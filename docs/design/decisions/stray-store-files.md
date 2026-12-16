@@ -1,34 +1,42 @@
-# A directory's existing log is recovered; stray clients files wait for a listing
+# RECOVER removes stray clients files; NEW and JOIN refuse a directory that was used
 
-Governs: `src/io/store.c`, `src/io/snapshot.c`, `tests/unit/store.c`
+Governs: `src/io/store.c`, `tests/unit/store.c`
 Formerly: 57, 92
 
-NEW and JOIN refuse a directory only through its `log`. An existing log
-is recovered under every start mode: one with records is reported to the
-RECOVERY load as a recovered row, which makes the core fail NEW and JOIN
-as `vsr.h` requires; an empty log is `NOT_FOUND`, so NEW or JOIN proceeds
-over it
+Once RECOVER has recovered a whole log and made it durable, it unlinks every
+`clients-<id>` that the recovered checkpoint doesn't name, and every
+`clients-<id>.tmp`. Without a log, or with a damaged one, it sets the clients
+files aside instead (decisions/damage-is-a-lost-disk).
+
+NEW and JOIN refuse a directory that holds a log with a record, a
+`clients-<id>` or a file set aside, before they write anything
+(decisions/wrong-options-refuse-the-start). An empty log alone is a creation
+that a crash cut short, and they go on over it
 (decisions/recover-missing-log).
 
-Stray `clients-*` files are neither refused nor removed, because the
-executor has no directory listing. The rule they wait for: NEW and JOIN
-refuse a directory that holds any `clients-*` file, failing the attach the
-way RECOVER reports `NOT_FOUND`, and RECOVER unlinks
-every `clients-*` file the recovered log does not reference. That work
-belongs to the snapshot module, once a listing exists: a `getdents`
-opcode in the executor, or the module's own at attach.
+The store does both with a listing of the directory
+(decisions/directory-listing), while it opens.
 
 Why:
 
-- Stray files mean an operator mistake or a half-created store, so
-  refusing is the safe default.
-- A CAPTURE whose record never committed leaves a clients file behind, so
-  recovery is where it should be removed.
-- No executor opcode lists a directory today, and a synchronous listing
-  in the store would bypass the simulation.
+- A CAPTURE whose record never committed, or a DROP that a crash undid,
+  leaves a clients file that nothing will ever name again.
+- Once the recovered prefix is durable, no later recovery goes back to a
+  revision that names another file, so what the recovered checkpoint doesn't
+  name is not needed.
+- A directory that was used under NEW or JOIN is an operator's mistake, and
+  a false JOIN can lose a write (`vsr.h`).
+- While the store opens, no capture, fetch or stream of the replica is under
+  way, so no file in use can look like a stray.
 
 Rejected:
 
-- Ignoring stray files: an operator mistake would go unnoticed.
-- Listing through a synchronous `readdir` in the store: it bypasses the
-  executor and so the simulation.
+- Unlinking the strays when there is no log: nobody can say what the lost
+  log named.
+- Leaving it to the core to refuse NEW and JOIN over a log: the store would
+  have written the new run's superblock by then. The core still checks, for
+  other adapters.
+- The snapshot module doing it: the store decides when a log is whole, and
+  owns the directory while it opens.
+- Ignoring stray files: they would fill the disk, and an operator's mistake
+  would go unnoticed.

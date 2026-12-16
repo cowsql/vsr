@@ -15,6 +15,8 @@ Formerly: 90
   base below the records the file does not cover (decisions/base-files).
 - A log with records but no identity or hard state is `CORRUPT`, and so is
   a superblock whose identity contradicts the replayed one.
+- Under RECOVER a `CORRUPT` end doesn't reach the core: the log is set aside
+  with its clients files (decisions/damage-is-a-lost-disk).
 
 Why: The snapshot module owns the file and its reader
 (decisions/joint-snapshot-ops), so recovery asks for the file as a held

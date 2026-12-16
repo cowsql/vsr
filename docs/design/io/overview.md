@@ -31,7 +31,7 @@ the modules each have their own doc:
 | [link.md](link.md) | nodes, authorizations, links and the handshake |
 | [codec.md](codec.md) | the wire format, the cursor and CRC32C |
 | [stream.md](stream.md) | bulk streams |
-| [store.md](store.md) | the log store; its format is in [store-format.md](store-format.md) |
+| [store.md](store.md) | the log store; its format is in [store-format.md](store-format.md), and what a start does with the files it finds in [store-open.md](store-open.md) |
 | [snapshot.md](snapshot.md) | clients files and the joint snapshot ops |
 | [../sim.md](../sim.md) | the simulated executor of `vsr-sim.h` |
 | [../client.md](../client.md) | the client bookkeeping of `vsr-client.h` |

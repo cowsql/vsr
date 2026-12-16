@@ -317,6 +317,12 @@ then every STORE, then SYNC and RECLAIM, then the rest in emission order
 | REPLY | forwarded; a status other than OK ends the client's admission (`vsr_io_store_replied`; decisions/admission-in-flight-flag) |
 | APPLY, READ_READY, SNAPSHOT_INSTALL, RELEASE of a caller lease, any other type | forwarded verbatim |
 
+Under RECOVER the engine forwards a `SNAPSHOT_INSTALL` of its own when the
+store asks for one, under the op id of the open RECOVERY load: that id is
+outstanding and the caller never saw it. The core's first INSTALL is then
+completed at once with the caller's status, when it names the same
+checkpoint ([store-open.md](store-open.md) "The application's image").
+
 "Later" is `vsr_io_engine_complete_later`: the replica's deferred ring,
 due `retry_ns` after `io->now` (invariant 4). The ring holds one entry per
 outstanding op, so it never fills, and it is due in order. Prepare's
@@ -332,6 +338,7 @@ Events are taken in order. The first refusal stops the call with
 | CORE, any | `EINVAL` for a replica not attached to this engine or STOPPED, a lease with `VSR_IO_LEASE_ENGINE`, data without a lease or a lease without data |
 | CORE TIME, MESSAGE | `EINVAL` |
 | CORE COMPLETE of an op the snapshot module forwarded | the module takes it during the call (`EINVAL` if it refuses); the caller's lease returns at once as a RELEASE op (`AGAIN` while the ring has no room) |
+| CORE COMPLETE of the engine's own INSTALL | the store takes it during the call |
 | CORE COMPLETE, STOP | the priority ring (`operations + 1`, so a caller within the core's contract never finds it full); a STOP also marks the replica stopping |
 | CORE REQUEST | `EINVAL` after a STOP, without data or with a zero client id; `AGAIN` when the events ring is full; `ELIMIT` when the store does not admit the client (decisions/max-clients-admission); else queued, marked when it took its client's place (decisions/admission-in-flight-flag) |
 | CORE CLIENT_QUERY, READ, CHECKPOINT | `EINVAL` after a STOP; else queued, `AGAIN` when full |
@@ -477,7 +484,8 @@ way (`vsr_io_pool_ring_lost`).
 ### STATUS and stats
 
 A STATUS op goes out once per poll in which a step reported
-`STATE_CHANGED`; reaching STOPPED is such a change. It carries its own copy
+`STATE_CHANGED`, or what the store's status says of its open changed
+([store-open.md](store-open.md)); reaching STOPPED is such a change. It carries its own copy
 of `vsr_get_status` in its ring entry. If the ring is full, it stays
 pending and the poll reports MORE.
 

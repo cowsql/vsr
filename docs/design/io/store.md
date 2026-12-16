@@ -6,7 +6,8 @@ Tests: `tests/unit/store.c`, `tests/integration/crash_points.c`, `tests/integrat
 
 The on-disk format (superblocks, segment headers, records, clients files),
 recovery of an existing log and the freeing of segment slots are in
-[store-format.md](store-format.md). This doc covers what the store does
+[store-format.md](store-format.md). [store-open.md](store-open.md) says
+what a start does with the files it finds. This doc covers what the store does
 with a log while it runs: packing, the tail ring, writes and flushes, the
 indexes and the loads.
 
@@ -175,23 +176,24 @@ unless it is `CLOSED`, and the engine completes a second RECOVERY LOAD
 - `OPENING`: an OPENAT of the directory, then one of `<path>/log`, each
   into a registered file slot. The directory's (`dir_slot`) stays open
   until the detach. An existing log goes to `RECOVERING`, a missing one
-  (`ENOENT`) to `CREATING`. Any other error, a path too long or no free
-  file slot fences.
+  (`ENOENT`) to `CREATING`, once the clients files left without it are
+  judged. Any other error, or a path too long, fences.
 - `CREATING`: the log is made as `<path>/log.tmp`
-  (decisions/log-created-aside): an OPENAT with `O_CREAT | O_TRUNC`, one
-  FALLOCATE per slot up to `segments` (the first one also covers the
-  superblocks), both superblocks in one write with a random nonzero
-  generation, the first segment's header through the write planner, then
-  an FSYNC. A RENAMEAT gives it the name `log`, and an FSYNC of the
-  directory puts that name on media. A failure of any of these fences. The
+  ([store-format.md](store-format.md) "Recovery", "Creation"), its first
+  segment's header through the write planner, and renamed to `log`. The
   store is then `READY`, and a NEW or JOIN's RECOVERY load completes
-  `NOT_FOUND`. A RECOVER of a missing log completes `NOT_FOUND` at once
-  and creates the log behind it (decisions/recover-missing-log).
+  `NOT_FOUND`. A RECOVER without a log, or whose damaged log was set aside,
+  completes `NOT_FOUND` first and creates the log behind it
+  (decisions/recover-missing-log).
 - `RECOVERING`: recovery of an existing log, under every start mode
   ([store-format.md](store-format.md) "Recovery"). It fsyncs the directory
-  too, and ends `READY` or fenced.
+  too. It ends `READY`, fenced, or, once a damaged log is set aside under
+  RECOVER, `CREATING`.
 - `READY`: serving.
 - `FAILED`: fenced.
+
+A shortage ends none of the first three: the store waits and tries again
+([store-open.md](store-open.md) "Shortages and errors").
 
 STOREs and SYNCs are accepted while `CREATING` and wait until the store
 is `READY`. LOADs are answered at once. RECLAIM needs `READY`. In
@@ -565,12 +567,13 @@ A CLIENT record whose id is not the load's is `CORRUPT`.
   contradicts, `FAILED` for a full index or table or a slot it finds no
   way to free. The store fences, since a non-OK STORE fences the replica
   (`vsr.h`).
-- **File operations**: a failed OPENAT, RENAMEAT, FSYNC of the directory,
-  creation FALLOCATE or growth FALLOCATE fences under either
-  `on_write_error` policy (open/store-growth-failure-fences).
-- **Write errors**: a negative or short record or superblock write, or a
-  failed flush (decisions/no-split-writes).
-  - Under FENCE, or while the log is being created, the store fences.
+- **During an open**, [store-open.md](store-open.md) says what each failure
+  does, under either `on_write_error` policy.
+- **A failed growth FALLOCATE** fences under either policy
+  (open/store-growth-failure-fences).
+- **Write errors** of a `READY` store: a negative or short record or
+  superblock write, or a failed flush (decisions/no-split-writes).
+  - Under FENCE the store fences.
   - Under CONTINUE the store goes memory-only. No write, flush, growth or
     superblock is issued again, and new slots come from the table without
     FALLOCATE. `FREEING` and `FLUSHING` slots become free, and the floor

@@ -12,10 +12,13 @@ valid segment header and the `flushed` of every CRC-valid record of the
 generation anywhere in the file, not only of the replayed chain. Where the chain
 ends in a slot, the rest of the slot is swept, and once the chain is over,
 every slot it never visited; a swept range is tried at every aligned
-position, so a record behind a torn one counts.
+position, so a record behind a torn one counts. A record longer than the
+configured limits counts by its header alone, whose CRC covers `flushed`.
 
-Recovery reports `CORRUPT`, which fences the replica, when:
+Recovery takes the log for damaged (decisions/damage-is-a-lost-disk) when:
 
+- a range of the file cannot be read, wherever it lies: it can hide a floor
+  above every one found;
 - the last sequence the chain replays is below F, so the first record it
   lacks is at or below F (a bad range is read once more before it is
   judged; decisions/recovery-successor-rule says where the chain ends);
