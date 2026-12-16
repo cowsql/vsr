@@ -80,13 +80,15 @@ static void tick(struct fixture *f, uint64_t now)
     drive(f, NONE);
 }
 
-static struct fixture create(uint32_t transfers, bool timed)
+static struct fixture create_limited(uint32_t transfers, uint32_t operations,
+                                     bool timed)
 {
     static const struct vsr_member member = {1, VSR_MEMBER_FULL, 0};
     const struct vsr_membership membership = {0, &member, 1, 0};
     struct fixture f = {.cluster = mem_cluster_create(), .nonce = 0};
     struct vsr_options options = mem_options(1, &membership);
     options.limits.transfers = transfers;
+    options.limits.operations = operations;
     options.limits.batch_entries = 1;
     options.limits.log_cache_entries = 2;
     f.node = mem_cluster_add(f.cluster, &options);
@@ -95,6 +97,11 @@ static struct fixture create(uint32_t transfers, bool timed)
     drive(&f, NONE);
     CHECK(status(f.node).state == VSR_STATE_NORMAL);
     return f;
+}
+
+static struct fixture create(uint32_t transfers, bool timed)
+{
+    return create_limited(transfers, 64, timed);
 }
 
 static void command(struct fixture *f, uint64_t number)
@@ -404,6 +411,41 @@ static void serve_load(int code)
     finish(&f);
 }
 
+/* docs/vsr-api.md "Driving the core": a returned deadline "is the time at
+ * which the core next has work to do if no other event comes first". A LOAD
+ * answered RETRY at 2 is due again at 7, between the member's other timers,
+ * which fall on multiples of 5. While held SENDs fill both operation slots the
+ * LOAD could not be issued, so 7 is not reported and brings nothing; the
+ * completion that frees a slot sends it out at once. */
+static void retry_without_slot(void)
+{
+    struct fixture f = create_limited(8, 2, true);
+    command(&f, 1);
+    discover(&f);
+    const struct response offer = take(&f);
+    tick(&f, 2);
+    range(&f, VSR_MSG_GET_STATE, offer.sequence, 1, 2);
+    drive(&f, VSR_OP_LOAD);
+    CHECK(mem_node_complete(f.node, find(f.node, VSR_OP_LOAD), VSR_IO_RETRY));
+    tick(&f, 5);
+    CHECK(mem_node_time(f.node, 6).deadline == 7);
+    discover(&f);
+    discover(&f);
+    CHECK(mem_node_effects(f.node) == 2);
+    CHECK(mem_node_effect(f.node, 0)->type == VSR_OP_SEND &&
+          mem_node_effect(f.node, 1)->type == VSR_OP_SEND);
+    for (uint64_t now = 6; now <= 8; now++) {
+        const struct mem_step step = mem_node_time(f.node, now);
+        CHECK(step.consumed == 1 && step.emitted == 0);
+        CHECK(step.deadline == 10);
+    }
+    CHECK(mem_node_complete(f.node, 0, VSR_IO_OK));
+    CHECK(find(f.node, VSR_OP_LOAD) != SIZE_MAX);
+    drive(&f, NONE);
+    CHECK(mem_cluster_messages(f.cluster) == 3);
+    finish(&f);
+}
+
 /* "The first TIME establishes the origin; protocol timers ... do not fire
  * beforehand": an offer served before any TIME never expires until the clock
  * starts, then lives one transfer timeout from the origin. */
@@ -491,6 +533,8 @@ int main(int argc, char **argv)
         serve_load(VSR_IO_NOT_FOUND);
         serve_load(VSR_IO_CORRUPT);
     }
+    if (selected(argc, argv, "retry-without-slot"))
+        retry_without_slot();
     if (selected(argc, argv, "before-time"))
         offer_before_time();
     if (selected(argc, argv, "stop"))

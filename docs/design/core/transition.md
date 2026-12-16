@@ -2,7 +2,7 @@
 
 Covers: `src/transition.c`, `src/transition.h`
 Contract: `include/vsr.h`; docs/protocol.md "Authority and quorums", "Preparation and view change", "Restart and persistence", "Epoch handoff and witnesses", "Checkpoints and immutable offers"; docs/vsr-api.md "Log and checkpoint transfer"
-Tests: `tests/unit/inline_members.c`, `tests/integration/view_change_edges.c`, `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/lifecycle.c`, `tests/integration/transfer_audit.c`, `tests/integration/epochs.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/view_change_minimum.c`, `tests/fuzzy/cluster.c`
+Tests: `tests/unit/inline_members.c`, `tests/integration/view_change_edges.c`, `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/lifecycle.c`, `tests/integration/transfer_audit.c`, `tests/integration/epochs.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/view_change_minimum.c`, `tests/regression/held_store_deadline.c`, `tests/fuzzy/cluster.c`
 
 ## Purpose
 
@@ -143,9 +143,10 @@ stays enabled until `vsr_transition_stop`. In order:
 2. Sends a pending NEW_EPOCH redirect (see "Epoch hooks").
 3. Releases one idle expired offer.
 4. Runs boot restore, then the target's current phase.
-5. Starts the next view when the election timer expires during a catch-up
-   or a view-change transfer, or when a NORMAL backup's replication
-   election timer (`election_at` in the replication state) expires.
+5. Starts the next view when the election timer expires during a catch-up,
+   a view-change transfer, or a view round that has selected nothing and
+   whose hard state is safe, or when a NORMAL backup's replication election
+   timer (`election_at` in the replication state) expires.
 6. Runs the view round, the recovery round, discovery, warm-up, the
    START_VIEW and acknowledgment sends, recovery replies and the fetch
    server, the first that does something.
@@ -443,7 +444,9 @@ ID. Message bodies are those of docs/vsr-api.md.
   the outstanding request is consumed and dropped; the retry timer asks
   again.
 - **Refused sends and stores**: a send or store the output cannot take
-  leaves the step undone, and the next poll tries it again.
+  leaves the step undone, and the next poll tries it again. A retry whose
+  send is refused neither moves a discovery to its next peer nor counts as
+  an unanswered fetch.
 - **Stale offers**: STATE_UNAVAILABLE, an adoption failure, or an
   exhausted epoch or warm-up donor restart selection rather than
   substituting another history.
@@ -457,13 +460,18 @@ ID. Message bodies are those of docs/vsr-api.md.
   unavailable and expired offers, lowest-source ties, view exhaustion,
   a tiny log cache, a replaced uncommitted suffix, a selected local log,
   ignored messages, duplicate START_VIEW, restart while recovering, learner
-  donor rotation.
+  donor rotation. Deadlines: none passed while a selected log's LOAD is
+  held (`held_load_deadline`), a silent primary replaced exactly at the
+  backup's election timer (`silent_primary`), and a retry whose SEND is
+  refused neither moving to another donor nor counting as unanswered
+  (`refused_retry_keeps_donor`).
 - `tests/integration/transitions.c`: a catch-up keeps the vote
   (`intact_gap_keeps_vote`), an interrupted transfer keeps its suffix,
   the recovered reconfiguration fence, batched transfer.
 - `tests/integration/offers.c`: the fetch server's discovery and ranges,
   renewal, expiry, eviction, saturation, offers before TIME, stop while
-  serving.
+  serving, and a server slot's retry that waits for a free operation slot
+  without being reported (`retry_without_slot`).
 - `tests/integration/lifecycle.c`: stop and failure matrices, completion
   validation, crashes during append and snapshot, a late fetch after the
   source's offer timed out.
@@ -477,7 +485,8 @@ ID. Message bodies are those of docs/vsr-api.md.
   `review_epoch_recovery_vote` (invariant 9 across epochs),
   `learner_follows` and `learner_restart` (warming),
   `boundary_from_view_change` (invariant 12),
-  `view_change_minimum` (transfer under the minimum budget).
+  `view_change_minimum` (transfer under the minimum budget),
+  `held_store_deadline` (each kind of round with its hard-state STORE held).
 - `tests/fuzzy/cluster.c` runs whole clusters under seeded random
   schedules and faults; most regressions above came from its seeds.
 

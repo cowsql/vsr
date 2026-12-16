@@ -1731,11 +1731,26 @@ bool vsr_protocol_poll(struct vsr *v)
     return reclaim_poll(v);
 }
 
+/* Whether entries wait to be stored and store_poll could issue their STORE: a
+ * transaction slot and an operation are free, or the sequences have run out. */
+static bool append_possible(const struct vsr *v)
+{
+    const struct vsr_protocol *p = vsr_protocol_const(v);
+    return p->written_end < p->log_end &&
+           (p->next_sequence == UINT64_MAX ||
+            (p->transactions[p->next_sequence % p->transaction_capacity]
+                     .sequence == 0 &&
+             vsr_operation_available(v, VSR_OP_STORE, 0)));
+}
+
+/* Each timer counts only while something would act on it, were it to expire
+ * now (docs/design/decisions/deadline-means-work.md). Every TIME past the
+ * heartbeat and the peers' retries re-arms them, in any state. */
 uint64_t vsr_protocol_deadline(const struct vsr *v)
 {
     const struct vsr_protocol *p = vsr_protocol_const(v);
     uint64_t next = p->heartbeat_at;
-    if (p->append_at < next)
+    if (p->append_at < next && append_possible(v))
         next = p->append_at;
     for (uint32_t i = 0; i < p->current.count; ++i)
         if (p->peers[i].retry_at < next)
