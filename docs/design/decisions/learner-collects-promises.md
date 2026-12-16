@@ -29,8 +29,7 @@ Why:
   would leave a tombstone that stops its later admission.
 
 The contract states this in docs/protocol.md "Epoch handoff and
-witnesses" and docs/vsr-api.md "Log and checkpoint transfer". The code's
-comments in `src/epochs.c` (`vsr_epochs_event`, `send_announcements`,
+witnesses". The code's comments in `src/epochs.c` (`vsr_epochs_event`, `send_announcements`,
 `persist_phase`) give the same reasons.
 
 Rejected:
