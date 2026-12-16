@@ -412,7 +412,8 @@ stored but not yet safe can fence the replica
   primary that trimmed below it.
 - `tests/integration/clients.c`: the reply table, conflicting retries before
   and after restart, ordering, routing, boundary BUSY, client queries,
-  shared routes, payload backpressure and `batch_delay_ns`.
+  shared routes, payload backpressure and `batch_delay_ns`, whose deadline
+  is not reported while no operation slot is free.
 - `tests/integration/failures.c`: each load status and inconsistent load
   result, boot load retry, absent store and identity mismatch.
 - `tests/integration/lifecycle.c`: every operation reached through protocol
@@ -447,6 +448,10 @@ stored but not yet safe can fence the replica
   `vsr_protocol_configuration` clear every peer's `sending` flag while sends
   may be outstanding
   ([open/peer-send-flag-reset](../open/peer-send-flag-reset.md)).
+- **A demoted primary may delay one APPEND.** A transfer that discards an
+  unstored proposal leaves `append_at` set, so the replica's first APPEND as
+  a backup can wait for it, at most `batch_delay_ns`
+  ([open/demoted-primary-append-delay](../open/demoted-primary-append-delay.md)).
 - **Some branches and fields are dead**: an own-install boot branch, a
   CHECKPOINT event case and fields that are never read
   ([open/protocol-unreachable-state](../open/protocol-unreachable-state.md)).

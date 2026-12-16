@@ -93,8 +93,7 @@ REGRESSION_TESTS = tests/regression/trim_resend \
 FUZZY_TESTS = tests/fuzzy/cluster tests/fuzzy/cluster_extended
 # Reproductions of open safety bugs found in review go here; they turn into
 # XPASS once the core is fixed and then move to the ordinary regressions.
-XFAIL_TESTS = tests/regression/dead_backup_apply \
-  tests/regression/held_store_deadline
+XFAIL_TESTS = tests/regression/dead_backup_apply
 check_PROGRAMS = $(UNIT_TESTS) $(INTEGRATION_TESTS) $(REGRESSION_TESTS) $(FUZZY_TESTS)
 tests_unit_checked_SOURCES = tests/unit/checked.c
 tests_unit_checked_LDADD = $(LIBVSR)

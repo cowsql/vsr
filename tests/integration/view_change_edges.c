@@ -718,6 +718,72 @@ static void selected_local_log(enum load_variant variant)
     mem_cluster_destroy(g.cluster);
 }
 
+/* docs/vsr-api.md "Driving the core": a deadline at or before the last TIME
+ * comes only with MORE or an event error, "so a host that sleeps until the
+ * deadline does not spin while an operation is outstanding". The new
+ * primary's target is its own offer and its log LOAD is held, so neither its
+ * round's retry timer, last armed before the selection, nor the target's has
+ * anything to do: only timers that act are reported. */
+static void held_load_deadline(void)
+{
+    struct group g = create(3, VSR_DURABLE, true, NULL);
+    boot(&g);
+    submit(g.nodes[0], 100, 1, 1);
+    drive(&g);
+    mem_node_crash(g.nodes[0]);
+    g.count_from = 2;
+    g.hold = hold_log_loads;
+    time_node(&g, 1, 55);
+    time_node(&g, 2, 55);
+    drive(&g);
+    for (uint64_t now = 56; now <= 99; now++) {
+        for (uint32_t i = 1; i < 3; i++) {
+            const struct mem_step step = mem_node_time(g.nodes[i], now);
+            CHECK(step.result == VSR_OK && step.consumed == 1);
+            CHECK(step.deadline > now);
+            g.clock[i] = now;
+        }
+        drive(&g);
+        CHECK(find_effect(g.nodes[1], VSR_OP_LOAD, VSR_LOAD_LOG) != SIZE_MAX);
+        CHECK(healthy(g.nodes[1]).state == VSR_STATE_VIEW_CHANGE);
+        CHECK(healthy(g.nodes[1]).view == 1);
+    }
+    g.hold = NULL;
+    drive(&g);
+    CHECK(healthy(g.nodes[1]).state == VSR_STATE_NORMAL);
+    CHECK(healthy(g.nodes[1]).view == 1);
+    mem_cluster_destroy(g.cluster);
+}
+
+/* docs/vsr-api.md "Driving the core": a returned deadline "is the time at
+ * which the core next has work to do if no other event comes first". A
+ * NORMAL backup whose primary falls silent is given TIME only at the
+ * deadlines it reports, and starts the next view exactly view_timeout_ns
+ * after it last heard from it. It hears the primary at 7, between its other
+ * timers, which fall on multiples of 5: none of them can stand in for it. */
+static void silent_primary(void)
+{
+    const uint64_t heard = 7;
+    struct group g = create(3, VSR_DURABLE, true, NULL);
+    boot(&g);
+    time_node(&g, 1, 5);
+    time_node(&g, 1, heard);
+    const struct vsr_message commit = control(1, VSR_MSG_COMMIT, 0, 0);
+    inject(g.nodes[1], &commit);
+    drive(&g);
+    mem_node_crash(g.nodes[0]);
+    mem_node_crash(g.nodes[2]);
+    while (healthy(g.nodes[1]).state == VSR_STATE_NORMAL) {
+        CHECK(g.clock[1] < heard + 50);
+        time_node(&g, 1, mem_node_event(g.nodes[1], NULL).deadline);
+        drive(&g);
+    }
+    CHECK(g.clock[1] == heard + 50);
+    CHECK(healthy(g.nodes[1]).state == VSR_STATE_VIEW_CHANGE);
+    CHECK(healthy(g.nodes[1]).view == 1);
+    mem_cluster_destroy(g.cluster);
+}
+
 /* docs/protocol.md: "Wrong-cluster, unauthorized-for-this-round, stale, and
  * unsolicited messages cannot advance protocol state" and "No message can
  * appoint another primary." Each message is consumed and changes nothing. */
@@ -884,6 +950,74 @@ static void learner_rotates_donor(void)
     mem_cluster_destroy(g.cluster);
 }
 
+/* Hold the learner's requests: every SEND in phase 1, range fetches in 2. */
+static bool hold_learner_requests(struct group *g, struct mem_node *node,
+                                  const struct vsr_op *op)
+{
+    if (mem_node_id(node) != 4 || op->type != VSR_OP_SEND)
+        return false;
+    const struct vsr_message *m = op->data;
+    CHECK(m->type == VSR_MSG_GET_STATE);
+    return g->phase == 1 ||
+           (g->phase == 2 &&
+            ((const struct vsr_fetch *)m->body)->revision.sequence != 0);
+}
+
+/* docs/design/decisions/deadline-means-work.md: a timer whose SEND would be
+ * refused waits for the step that makes room. A learner with one operation
+ * slot has its last request still in it at the retry: the refused retry has
+ * asked nobody, so neither the donor of its discovery nor the count of fetches
+ * that went unanswered moves until the slot is free. */
+static void refused_retry_keeps_donor(void)
+{
+    const uint64_t donors[] = {1, 1, 2, 3, 1};
+    struct group g = create(3, VSR_DURABLE, true, NULL);
+    boot(&g);
+    submit(g.nodes[0], 100, 1, 1);
+    drive(&g);
+    const struct vsr_membership membership = {0, g.members, g.count,
+                                              (g.count - 1) / 2};
+    struct vsr_options options = mem_options(4, &membership);
+    options.start_mode = VSR_START_JOIN;
+    options.join_role = VSR_MEMBER_FULL;
+    options.limits.operations = 1;
+    g.nodes[3] = mem_cluster_add(g.cluster, &options);
+    g.count = 4;
+    g.phase = 1;
+    g.hold = hold_learner_requests;
+    g.drop_from = 4;
+    time_node(&g, 3, 0);
+    for (size_t i = 0; i < sizeof(donors) / sizeof(donors[0]); i++) {
+        drive(&g);
+        CHECK(mem_node_effects(g.nodes[3]) == 1);
+        CHECK(mem_node_effect(g.nodes[3], 0)->arg == donors[i]);
+        /* Each hold refuses the retry for longer than the one before it. */
+        for (size_t tick = 0; tick < 5 + i; tick++) {
+            time_node(&g, 3, g.clock[3] + 1);
+            drive(&g);
+        }
+        CHECK(mem_node_complete(g.nodes[3], 0, VSR_IO_OK));
+    }
+    g.phase = 2;
+    g.drop_from = 0;
+    drive(&g);
+    size_t index = find_effect(g.nodes[3], VSR_OP_SEND, 0);
+    CHECK(index != SIZE_MAX);
+    for (unsigned int tick = 0; tick < 7; tick++) {
+        time_node(&g, 3, g.clock[3] + 1);
+        drive(&g);
+    }
+    /* The retry asks the same donor for the same range, not for an offer. */
+    CHECK(mem_node_complete(g.nodes[3], index, VSR_IO_OK));
+    index = find_effect(g.nodes[3], VSR_OP_SEND, 0);
+    CHECK(index != SIZE_MAX);
+    const struct vsr_message *retry = mem_node_effect(g.nodes[3], index)->data;
+    CHECK(((const struct vsr_fetch *)retry->body)->revision.sequence != 0);
+    g.hold = NULL;
+    settle(&g, UINT32_MAX, learner_warmed);
+    mem_cluster_destroy(g.cluster);
+}
+
 int main(int argc, char **argv)
 {
     CHECK(argc <= 2);
@@ -913,6 +1047,10 @@ int main(int argc, char **argv)
         selected_local_log(LOAD_RETRIES);
         selected_local_log(LOAD_ABSENT);
     }
+    if (SELECTED("held-load"))
+        held_load_deadline();
+    if (SELECTED("silent-primary"))
+        silent_primary();
     if (SELECTED("ignored"))
         ignored_messages();
     if (SELECTED("duplicate-start-view"))
@@ -921,6 +1059,8 @@ int main(int argc, char **argv)
         restart_while_recovering();
     if (SELECTED("learner"))
         learner_rotates_donor();
+    if (SELECTED("refused-retry"))
+        refused_retry_keeps_donor();
 #undef SELECTED
     return 0;
 }

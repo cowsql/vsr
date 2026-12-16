@@ -269,25 +269,32 @@ static bool operation_has_data_completion(uint32_t type)
            type == VSR_OP_SNAPSHOT_CAPTURE || type == VSR_OP_SNAPSHOT_FETCH;
 }
 
-struct vsr_operation *vsr_operation_acquire(struct vsr *v, uint32_t type,
-                                            uint64_t arg, uint64_t tag,
-                                            uint64_t completion_bytes)
+bool vsr_operation_available(const struct vsr *v, uint32_t type,
+                             uint64_t completion_bytes)
 {
     if (type >= VSR_OP_RELEASE || v->stopping ||
         v->status.state == VSR_STATE_FAILED ||
         v->status.state == VSR_STATE_STOPPED ||
         v->operation_free == VSR_INDEX_NONE) {
+        return false;
+    }
+    bool reserve_lease = operation_has_data_completion(type);
+    return (reserve_lease || completion_bytes == 0) &&
+           completion_bytes <=
+               v->options.limits.pinned_payload_bytes - v->payload_bytes &&
+           v->reserved_bytes <= v->options.limits.pinned_payload_bytes -
+                                    v->payload_bytes - completion_bytes &&
+           (!reserve_lease || v->lease_free_count > v->reserved_leases);
+}
+
+struct vsr_operation *vsr_operation_acquire(struct vsr *v, uint32_t type,
+                                            uint64_t arg, uint64_t tag,
+                                            uint64_t completion_bytes)
+{
+    if (!vsr_operation_available(v, type, completion_bytes)) {
         return NULL;
     }
     bool reserve_lease = operation_has_data_completion(type);
-    if ((!reserve_lease && completion_bytes != 0) ||
-        completion_bytes >
-            v->options.limits.pinned_payload_bytes - v->payload_bytes ||
-        v->reserved_bytes > v->options.limits.pinned_payload_bytes -
-                                v->payload_bytes - completion_bytes ||
-        (reserve_lease && v->lease_free_count <= v->reserved_leases)) {
-        return NULL;
-    }
     struct vsr_operation *operation = &v->operations[v->operation_free];
     uint64_t capacity = v->options.limits.operations;
     uint64_t tail = (uint64_t)operation->index + 1u;
