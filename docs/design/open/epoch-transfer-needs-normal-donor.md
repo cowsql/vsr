@@ -3,7 +3,7 @@
 Kind: bug
 Affects: `src/transition.c`, `src/epochs.c`
 
-Replay: `./tests/fuzzy/cluster 191 1 600 quiet 160`, which fails S6. The
+Replay: `./tests/fuzzy/cluster 420 1 600 quiet 160`, which fails S6. The
 schedule has no crash.
 
 How it shows: the members that installed the epoch stay in VIEW_CHANGE and
@@ -21,4 +21,4 @@ not installed is enough.
 What would close it: a TRANSFERRING member installs the history through the
 boundary from any donor that installed the epoch, since the boundary is
 committed whatever the donor's view. The rule for accepting the suffix past
-the boundary stays. Compare open/catchup-election-timeout.
+the boundary stays.

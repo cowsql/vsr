@@ -33,14 +33,13 @@ It shows in two ways:
   ends:
 
   ```sh
-  ./tests/fuzzy/cluster 964 1 2000 quiet 32
+  ./tests/fuzzy/cluster 1 1 600 quiet 160
   ```
 
-  Members 1 and 5 commit the boundary of epoch 1. Members 2, 3 and 4 learn the
-  epoch from their announcements. When the faults stop, discoveries of members
-  3, 4, 8 and 9 wait at member 2, which has `work_per_step = 1` and is
-  TRANSFERRING. `mem_cluster_run` spends its 100,000 actions on empty drains of
-  member 2.
+  Members 2 and 3 have installed epoch 2. Members 1 and 4 have only learned
+  it. When the faults stop, discoveries of member 4 and of learner 9 wait at
+  member 1, which has `work_per_step = 1` and is TRANSFERRING.
+  `mem_cluster_run` spends its 100,000 actions on empty drains of member 1.
 
 It is closed when a replica whose boundary is not committed locally consumes
 such a request without an answer, as a RECOVERING replica already does with a
@@ -49,5 +48,4 @@ refusals that the replica's own completions lift (an unsafe hard state, a store
 in flight, no free slot) can stay. The test then passes and leaves
 `XFAIL_TESTS`.
 
-Seed 156 at profile 160, with 600 steps, spins from the same refusal and fails
-S7.
+Seed 156 at the same profile spins from the same refusal. Both fail S7.

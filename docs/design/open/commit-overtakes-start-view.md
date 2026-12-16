@@ -3,8 +3,8 @@
 Kind: bug
 Affects: `src/transition.c`
 
-Replay: `./tests/fuzzy/cluster 451 1 600 quiet 221`. Seeds 29 and 149 fail
-alike.
+Replay: `./tests/fuzzy/cluster 245 1 600 quiet 221`. Seeds 1046 and 2633
+fail alike.
 
 How it shows: a healthy member latches `VSR_FAILURE_INVARIANT` in
 `select_best`, called from `receive_start_view`.

@@ -3,7 +3,7 @@
 Kind: question
 Affects: `src/transition.c`, `src/epochs.c`, `tests/fuzzy/scenario.c`
 
-Replay: `./tests/fuzzy/cluster 79 1 600 quiet 160`, which fails S6.
+Replay: `./tests/fuzzy/cluster 625 1 600 quiet 160`, which fails S6.
 
 How it shows: a member of the current group stays WARMING in an earlier
 epoch, mostly 0, and sends GET_STATE, without an answer, to members that have
@@ -11,14 +11,14 @@ all retired. The group itself is NORMAL and has sent it START_VIEW and COMMIT
 all along.
 
 Why it happens: a member that lost its state restarts with the seed it was
-started with. One that lost nothing can be as far behind: in seed 50 the
-group admits a learner that still knows only epoch 1. Either one asks only
+started with. One that lost nothing can be as far behind: in seed 163
+the group admits a learner that still knows only epoch 2. Either one asks only
 the members that seed names, and takes a later epoch only from a member of
 its seed or its current membership. After a disjoint handoff, or enough
 single changes, all of them have retired, and a retired member doesn't
 answer. The current members' messages are from senders it doesn't know. One
 that waits TRANSFERRING for the history of an epoch whose group has since
-retired is in the same position (seed 100).
+retired is in the same position.
 
 `docs/vsr-api.md` asks for "a discovery seed" at a RECOVER and doesn't say
 how old it may be.

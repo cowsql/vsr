@@ -5,7 +5,7 @@
 
 #include <stdint.h>
 
-/* Reproduces the cause of `tests/fuzzy/cluster 964 1 2000 quiet 32`
+/* Reproduces the cause of `tests/fuzzy/cluster 1 1 600 quiet 160`
  * (docs/design/open/handoff-refuses-discovery.md).
  *
  * A replica that enters an epoch whose boundary it lacks has no offer to give

@@ -3,7 +3,7 @@
 Kind: bug
 Affects: `src/epochs.c`, `src/transition.c`
 
-Replay: `./tests/fuzzy/cluster 15 1 600 quiet 160`, which fails S6.
+Replay: `./tests/fuzzy/cluster 94 1 600 quiet 160`, which fails S6.
 
 How it shows: a learner or a member that copies the history into epoch `E`
 stays in phase TRANSFERRING. It has the whole log, sends nothing, and
@@ -16,8 +16,7 @@ entry until the epoch is STEADY here, which needs the epoch installed, which
 waits for the transfer to end (`vsr_transition_busy`).
 
 A restart meets the same wait in `boot_restore_poll`: a replica whose store
-holds such a log in phase TRANSFERRING stays STARTING (node 4 of seed 35 at
-profile 255).
+holds such a log in phase TRANSFERRING stays STARTING.
 
 What would close it: inside a handoff, the last phase waits for the
 boundary only, as it already does for a witness and a removed full member

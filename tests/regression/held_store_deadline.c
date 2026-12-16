@@ -113,8 +113,9 @@ static void start(struct host *h, enum kind kind)
 {
     const struct vsr_membership next = {1, members, 3, 1};
     const struct vsr_epoch epoch = {&next, &seed, 5, VSR_EPOCH_STEADY, 0};
+    const struct vsr_nonce call = {{3, 1}, 1};
     const struct vsr_message change = {
-        {1, 1}, 0, 1, 3, VSR_MSG_START_VIEW_CHANGE, 0, 0, NULL};
+        {1, 1}, 0, 1, 3, VSR_MSG_START_VIEW_CHANGE, 0, 0, &call};
     const struct vsr_message commit = {{1, 1},         0, 0, 1,
                                        VSR_MSG_COMMIT, 0, 5, NULL};
     const struct vsr_message announce = {{1, 1}, 1, 0,     1, VSR_MSG_NEW_EPOCH,

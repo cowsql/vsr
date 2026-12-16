@@ -3,7 +3,7 @@
 Kind: bug
 Affects: `src/epochs.c`
 
-Replay: `./tests/fuzzy/cluster 33 1 600 quiet 160`, which fails S6. Seed 180
+Replay: `./tests/fuzzy/cluster 515 1 600 quiet 160`, which fails S6. Seed 271
 ends alike.
 
 How it shows: a member that the group removed doesn't retire. It is WARMING

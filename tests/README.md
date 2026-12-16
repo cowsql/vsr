@@ -143,15 +143,15 @@ other defaults and run under `make check` next to the profile `0` run:
   bound `make check` time.
 - `tests/fuzzy/cluster_late_votes` runs as `./tests/fuzzy/cluster 1 16 600
   quiet 128` does. If the primary of a view counts votes of earlier rounds
-  (the nonce comparison in `receive_do_view_change` taken out), seeds 4, under
-  `VSR_DURABLE`, and 10 and 13, under `VSR_REPLICATED`, fail.
-- `tests/fuzzy/cluster_late_membership` runs as `./tests/fuzzy/cluster 236 7
+  (the nonce comparison in `receive_do_view_change` taken out), seeds 4 and
+  14, under `VSR_DURABLE`, and 10, 11 and 13, under `VSR_REPLICATED`, fail.
+- `tests/fuzzy/cluster_late_membership` runs as `./tests/fuzzy/cluster 1582 5
   600 quiet 160` does: flags `32` and `128`. Many seeds of that profile reach
-  open problems, and these seven in a row don't. If a replica that starts with
+  open problems, and these five in a row don't. If a replica that starts with
   RECOVER and without a store outside its seed doesn't owe a quorum recovery
-  (`vsr_transition_boot_missing`), seed 241, under `VSR_DURABLE`, fails S3. A
-  change that moves the schedules may bring an open problem into the range;
-  then pick another one that passes and still has a seed that fails so.
+  (`vsr_transition_boot_missing`), seed 1583, under `VSR_REPLICATED`, fails
+  S3. A change that moves the schedules may bring an open problem into the
+  range; then pick another one that passes and still has a seed that fails so.
 
 Failure budget. At most `f` members of every configuration that may still need
 them can be unavailable at once, where unavailable means crashed or restarted

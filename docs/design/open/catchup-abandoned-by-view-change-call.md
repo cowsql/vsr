@@ -3,11 +3,11 @@
 Kind: bug
 Affects: `src/transition.c`
 
-Replay: `./tests/fuzzy/cluster 19129 1 600 quiet 12`, which fails S6. It is
-the one failure in 24,000 seeds of that profile, and uses no membership
-change and no late vote.
+Replay: `./tests/fuzzy/cluster 124504 1 600 quiet 12`, which fails S6. It is
+one of four failures in 330,000 seeds of that profile, and uses no membership
+change and no late vote. Seed 4492 at profile 221 ends alike in view 3.
 
-How it shows: the primary stays NORMAL in view 0 while the three other
+How it shows: the primary stays NORMAL in view 0 while the four other
 members stay VIEW_CHANGE in view 0 for good.
 
 Why it happens: a member that lags behind its primary starts a catch-up

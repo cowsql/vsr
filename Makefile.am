@@ -394,11 +394,11 @@ tests_fuzzy_cluster_late_votes_SOURCES = $(tests_fuzzy_cluster_SOURCES)
 tests_fuzzy_cluster_late_votes_CPPFLAGS = $(AM_CPPFLAGS) \
   -DCLUSTER_DEFAULT_COUNT=16 -DCLUSTER_DEFAULT_PROFILE=128
 tests_fuzzy_cluster_late_votes_LDADD = $(LIBVSR)
-# Seven seeds of 32+128 in a row that reach no open problem. Seed 241 fails if
+# Five seeds of 32+128 in a row that reach no open problem. Seed 1583 fails if
 # an admitted member that lost its disk may forget that it owes a recovery.
 tests_fuzzy_cluster_late_membership_SOURCES = $(tests_fuzzy_cluster_SOURCES)
 tests_fuzzy_cluster_late_membership_CPPFLAGS = $(AM_CPPFLAGS) \
-  -DCLUSTER_DEFAULT_SEED=236 -DCLUSTER_DEFAULT_COUNT=7 \
+  -DCLUSTER_DEFAULT_SEED=1582 -DCLUSTER_DEFAULT_COUNT=5 \
   -DCLUSTER_DEFAULT_PROFILE=160
 tests_fuzzy_cluster_late_membership_LDADD = $(LIBVSR)
 EXTRA_PROGRAMS = tests/benchmark/core
