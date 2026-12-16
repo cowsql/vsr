@@ -205,9 +205,8 @@ struct engine {
     uint32_t dir_opens;
     /* Faults on the next matching record. */
     int fail_open;
-    uint32_t fail_dir_opens; /* This many directory opens fail -EMFILE. */
-    int fail_write;          /* Pool-buffer writes only (the module's). */
-    int fail_read;           /* Pool-buffer reads of clients files. */
+    int fail_write; /* Pool-buffer writes only (the module's). */
+    int fail_read;  /* Pool-buffer reads of clients files. */
     bool long_read; /* The next such read claims a page more than asked. */
     int fail_fsync;
     int fail_fsync_dir;
@@ -512,11 +511,6 @@ static bool dir_apply(struct engine *e, const struct vsr_io_sqe *sqe,
         if ((flags & O_DIRECTORY) != 0) {
             CHECK(strcmp(sqe->addr, DIRECTORY) == 0);
             e->dir_opens++;
-            if (e->fail_dir_opens > 0) {
-                e->fail_dir_opens--;
-                *result = -EMFILE;
-                return true;
-            }
             s->file = -2;
             s->flags = flags;
             *result = sqe->fd2;
@@ -685,6 +679,7 @@ static bool dir_apply(struct engine *e, const struct vsr_io_sqe *sqe,
         CHECK(s->file != -1);
         if (s->file == -2) {
             CHECK(sqe->op_flags == 0);
+            CHECK(sqe->fd == (int32_t)e->store->dir_slot);
             if (e->fail_fsync_dir != 0) {
                 *result = e->fail_fsync_dir;
                 e->fail_fsync_dir = 0;
@@ -699,8 +694,11 @@ static bool dir_apply(struct engine *e, const struct vsr_io_sqe *sqe,
             *result = 0;
             return true;
         }
-        CHECK(sqe->op_flags == VSR_IO_FSYNC_DATASYNC);
         f = &e->files[s->file];
+        /* Of the store's new log the size too, before it has its name. */
+        CHECK(sqe->op_flags == (strcmp(f->name, DIRECTORY "/log.tmp") == 0
+                                    ? 0
+                                    : VSR_IO_FSYNC_DATASYNC));
         if (e->hold_fsync) {
             return false;
         }
@@ -1788,9 +1786,6 @@ static void check_snapshots(const struct engine *e)
             used++;
         }
     }
-    if (s->dir_fileop != NONE) {
-        used++;
-    }
     CHECK(used == fileops);
     CHECK(s->chunks_count <= s->chunks_capacity);
     CHECK(s->chunks_count == 0 ||
@@ -1813,9 +1808,9 @@ static void check_snapshots(const struct engine *e)
 }
 
 /* The engine file slots the module holds (entries' kept and transient
- * slots, serves, the directory) are distinct and allocated (not on the
+ * slots, serves) are distinct and allocated (not on the
  * engine's free list, which has no duplicate), and every slot the model
- * has open besides the log's is one of them: nothing leaks, nothing is
+ * has open besides the store's is one of them: nothing leaks, nothing is
  * freed twice or used after its free. */
 static void check_file_slots(const struct engine *e)
 {
@@ -1839,9 +1834,6 @@ static void check_file_slots(const struct engine *e)
             held[n++] = s->serves[i].slot;
         }
     }
-    if (s->dir_slot != NONE) {
-        held[n++] = s->dir_slot;
-    }
     CHECK(n <= FILE_SLOTS);
     for (uint32_t i = 0; i < io->file_slots_free_count; ++i) {
         for (uint32_t j = i + 1; j < io->file_slots_free_count; ++j) {
@@ -1851,6 +1843,7 @@ static void check_file_slots(const struct engine *e)
     for (uint32_t i = 0; i < n; ++i) {
         CHECK(held[i] >= FILE_SLOT_BASE && held[i] < io->file_slot_next);
         CHECK((int32_t)held[i] != e->store->log_slot);
+        CHECK(held[i] != e->store->dir_slot);
         for (uint32_t j = i + 1; j < n; ++j) {
             CHECK(held[i] != held[j]);
         }
@@ -1863,8 +1856,11 @@ static void check_file_slots(const struct engine *e)
         bool found = false;
 
         if (e->fslots[i].file == -1 || (int32_t)slot == e->store->log_slot ||
-            (e->fslots[i].file >= 0 &&
-             strcmp(e->files[e->fslots[i].file].name, DIRECTORY "/log") == 0)) {
+            slot == e->store->dir_slot ||
+            (e->fslots[i].file == -2 &&
+             e->store->state == VSR_IO_STORE_OPENING) ||
+            strncmp(e->files[e->fslots[i].file].name, DIRECTORY "/log",
+                    sizeof(DIRECTORY "/log") - 1) == 0) {
             continue; /* The store's. */
         }
         for (uint32_t j = 0; j < n; ++j) {
@@ -3056,7 +3052,7 @@ static uint32_t engine_slots_in_use(const struct engine *e)
 }
 
 /* At rest, every engine file slot allocated is accounted for: the
- * module's (kept, transient, serves, directory), the store's log, or a
+ * module's (kept, transient, serves), the store's log or directory, or a
  * socket's; a slot taken and never installed would be none of them. */
 static void expect_slots_accounted(const struct engine *e)
 {
@@ -3070,7 +3066,7 @@ static void expect_slots_accounted(const struct engine *e)
     for (uint32_t i = 0; i < s->serves_count; ++i) {
         known += s->serves[i].slot != NONE ? 1 : 0;
     }
-    known += s->dir_slot != NONE ? 1 : 0;
+    known += e->store->dir_slot != NONE ? 1 : 0;
     known += e->store->log_slot >= 0 ? 1 : 0;
     for (uint32_t i = 0; i < SOCKETS; ++i) {
         known += world.socks[i].used && world.socks[i].owner == e->index &&
@@ -3774,6 +3770,24 @@ static void test_sync(void)
     joint_run(a, VSR_OP_SNAPSHOT_SYNC, y, VSR_IO_OK, VSR_IO_OK);
     CHECK(entry_of(a, y)->state == VSR_IO_SNAPSHOT_DURABLE);
     expect_idle(a);
+    /* No engine file slot is free: the file's kept one and the store's of
+     * the directory are all a SYNC needs (decisions/log-created-aside). */
+    {
+        uint32_t taken[FILE_SLOTS];
+        uint32_t count = 0;
+
+        for (uint32_t slot = vsr_io_engine_slot_alloc(a->io); slot != NONE;
+             slot = vsr_io_engine_slot_alloc(a->io)) {
+            taken[count++] = slot;
+        }
+        dir_fsyncs = a->dir_fsyncs;
+        joint_run(a, VSR_OP_SNAPSHOT_SYNC, y, VSR_IO_OK, VSR_IO_OK);
+        CHECK(a->dir_fsyncs == dir_fsyncs + 1);
+        while (count > 0) {
+            vsr_io_engine_slot_free(a->io, taken[--count]);
+        }
+    }
+    CHECK(a->dir_opens == 1); /* By the store, in all of this. */
     /* Refusals: an unknown id is FAILED; a second op on an entry RETRY. */
     {
         struct vsr_id unknown = {0x1234, 5};
@@ -5440,68 +5454,6 @@ static void test_review_refetch_kept(void)
     expect_idle(b);
 }
 
-/* A failed directory open is retried by the SYNC that needs it: a
- * transient failure (EMFILE at the module's first poll) made every later
- * SNAPSHOT_SYNC FAILED, and each fences the replica. A SYNC waits for one
- * open of its own; if that fails too, the SYNC fails (no loop), and the
- * next SYNC tries again. */
-static void test_review_dir_retry(void)
-{
-    struct engine *a;
-    struct vsr_id x;
-    uint32_t opens;
-
-    world_reset(123);
-    a = engine_open(0);
-    a->fail_dir_opens = 2;
-    expect_store(a, store_start(a, VSR_START_NEW), VSR_IO_NOT_FOUND);
-    store_run(a, txn_identity(a, 1, VSR_MEMBER_FULL));
-    (void)store_clients(a, 2, 2, 8);
-    CHECK(a->dir_opens == 1 && a->fail_dir_opens == 1);
-    CHECK(a->snapshots->dir_slot == NONE);
-    x = capture(a);
-    /* The SYNC's own open fails too: FAILED once, bounded. The caller
-     * answered first, so the failure found in the module's prepare
-     * completes the op there, and wakes the loop to deliver it. */
-    {
-        struct task_holder h;
-        uint64_t op;
-        uint32_t steps = 0;
-
-        CHECK(joint_start(a, VSR_OP_SNAPSHOT_SYNC, &h, x, &op) == VSR_OK);
-        step_checked(a);
-        CHECK(forwarded_core(a, VSR_OP_SNAPSHOT_SYNC, op) != NULL);
-        caller_done(a, op, VSR_IO_OK, NULL);
-        vsr_io_deadlines_arm(&a->io->deadlines, DEADLINE_CAPTURE,
-                             VSR_NO_DEADLINE);
-        while (entry_of(a, x)->op != 0) {
-            step_checked(a);
-            CHECK(++steps < 20);
-        }
-        CHECK(capture_deadline_now(a));
-        expect_core(a, op, VSR_IO_FAILED);
-        settle();
-    }
-    CHECK(a->dir_opens == 2 && a->fail_dir_opens == 0);
-    CHECK(entry_of(a, x)->state == VSR_IO_SNAPSHOT_WRITTEN);
-    expect_idle(a);
-    /* The next SYNC opens the directory and succeeds; the one after it
-     * reuses the open directory. */
-    opens = a->dir_opens;
-    joint_run(a, VSR_OP_SNAPSHOT_SYNC, x, VSR_IO_OK, VSR_IO_OK);
-    CHECK(a->dir_opens == opens + 1 && a->snapshots->dir_slot != NONE);
-    CHECK(entry_of(a, x)->state == VSR_IO_SNAPSHOT_DURABLE);
-    {
-        const struct dfile *file = clients_file(a, x, false);
-
-        CHECK(file != NULL && strcmp(file->durable_name, file->name) == 0);
-    }
-    joint_run(a, VSR_OP_SNAPSHOT_SYNC, x, VSR_IO_OK, VSR_IO_OK);
-    CHECK(a->dir_opens == opens + 1);
-    expect_idle(a);
-    engine_crash(a);
-}
-
 /* A crafted file of three records (clients 0x60..0x62, 16-byte results)
  * with record 1 replaced so that every record CRC, the count and the
  * trailer's magic still hold: 0 a copy of record 0, 1 another client's
@@ -6098,7 +6050,6 @@ int main(void)
     test_review_sync_release();
     test_review_capture_release();
     test_review_refetch_kept();
-    test_review_dir_retry();
     test_review_record_integrity();
     test_review_witness_promotion();
     test_review_serve_refusals();

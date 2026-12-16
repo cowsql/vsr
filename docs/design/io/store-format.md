@@ -695,9 +695,17 @@ slot (open/store-slot-fail-transient-holds).
 - `tests/unit/store.c` drives the store over an in-memory disk model. The
   model checks O_DIRECT alignment, asserts that no segment block is
   written twice, and can tear or lose writes and invert a byte a read
-  returns.
-  - Creation and opening: `test_create`, `test_recover_missing`,
-    `test_open_existing`.
+  returns. It knows the names `log` and `log.tmp`, and which of them are on
+  media.
+  - Creation: `test_create` (the records and their order, in both sync
+    modes), `test_create_failures` (each record failed in turn, under both
+    policies), `test_create_crash` (a crash after each record issued and
+    completed, losing what no flush covers, with the name changes kept and
+    lost), `test_create_leftover` (a `log.tmp` of an earlier crash) and
+    `test_recover_missing`.
+  - Opening: `test_open_existing`, `test_create_two_slots`,
+    `test_open_no_slot`, and the directory's FSYNC that ends every recovery
+    (`test_recover_names`, `test_recover_unsynced_name`).
   - Superblock writes: `test_growth`, `test_idle_superblock`,
     `test_state_headers`, and the `test_short_superblock_*` cases.
   - Freeing: `test_free_segments`, `test_freeing_flush`,
@@ -720,9 +728,6 @@ slot (open/store-slot-fail-transient-holds).
 
 ## Known limits
 
-- A crash while the log is being created leaves a log that recovery calls
-  `CORRUPT`, and nothing fsyncs the directory after the create
-  (open/store-creation-not-crash-safe).
 - Recovery reads every slot of the file, not just the live data
   (open/store-recovery-reads-whole-log).
 - A superblock read that fails twice, or a re-read that stays short, is

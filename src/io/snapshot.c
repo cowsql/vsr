@@ -1,5 +1,4 @@
-/* The GNU declarations (O_DIRECTORY, struct statx) precede every system
- * header. */
+/* The GNU declarations (struct statx) precede every system header. */
 #define _GNU_SOURCE
 #include "config.h"
 
@@ -29,12 +28,12 @@
  * all use slot kind CLIENTS.
  *
  * Every asynchronous activity is a JOB on a registry entry (or on a served
- * stream, or the directory) that runs one executor record at a time: the
- * entry's `step` names the record to issue next (or IDLE while the job
- * waits for the writer to stage bytes, for chunks, or for the caller),
- * prepare builds it and complete advances the job. The capture writer and
- * the file reader (base loads and fetch verification) are one each per
- * replica and serialize CAPTUREs and FETCHes/loads accordingly.
+ * stream) that runs one executor record at a time: the entry's `step` names
+ * the record to issue next (or IDLE while the job waits for the writer to
+ * stage bytes, for chunks, or for the caller), prepare builds it and
+ * complete advances the job. The capture writer and the file reader (base
+ * loads and fetch verification) are one each per replica and serialize
+ * CAPTUREs and FETCHes/loads accordingly.
  */
 
 #define NONE VSR_IO_INDEX_NONE
@@ -64,7 +63,6 @@ _Static_assert(SNAPSHOT_TRAILER_BYTES ==
 #define SUB_KIND_SHIFT 24u
 #define SUB_ENTRY (UINT32_C(1) << SUB_KIND_SHIFT)
 #define SUB_SERVE (UINT32_C(2) << SUB_KIND_SHIFT)
-#define SUB_DIR (UINT32_C(3) << SUB_KIND_SHIFT)
 #define SUB_INDEX_MASK (SUB_ENTRY - 1u)
 
 /* Steps: the record a job issues next; the slot cookie carries it. */
@@ -90,8 +88,6 @@ enum reader_stage {
 };
 
 enum reader_purpose { PURPOSE_LOAD, PURPOSE_FETCH };
-
-enum dir_state { DIR_CLOSED, DIR_OPENING, DIR_OPEN, DIR_FAILED };
 
 enum serve_state { SERVE_FREE, SERVE_OPENING, SERVE_OPEN, SERVE_CLOSING };
 
@@ -305,8 +301,6 @@ void vsr_io_snapshots_init(struct vsr_io_snapshots *snapshots, void *memory,
         snapshots->serves[i].slot = NONE;
         snapshots->serves[i].fileop = NONE;
     }
-    snapshots->dir_slot = NONE;
-    snapshots->dir_fileop = NONE;
     snapshots->max_clients = max_clients;
     snapshots->region_bytes = plan.region_bytes;
     snapshots->template_region = base + plan.regions;
@@ -387,10 +381,9 @@ static bool store_stopped(const struct vsr_io_store *store)
     return vsr_io_store_media(store, UINT64_MAX) == VSR_IO_FAILED;
 }
 
-/* Builds "<dir>/clients-<id>[.tmp]" (or "<dir>" alone, "." when empty)
- * into buffer; false when it does not fit. */
-static bool path_of(char *buffer, const char *dir, struct vsr_id id, bool file,
-                    bool tmp)
+/* Builds "<dir>/clients-<id>[.tmp]" into buffer; false when it does not
+ * fit. */
+static bool path_of(char *buffer, const char *dir, struct vsr_id id, bool tmp)
 {
     size_t length = dir != NULL ? strlen(dir) : 0;
     size_t at = 0;
@@ -403,13 +396,6 @@ static bool path_of(char *buffer, const char *dir, struct vsr_id id, bool file,
     if (length > 0) {
         memcpy(buffer, dir, length);
         at = length;
-    }
-    if (!file) {
-        if (at == 0) {
-            buffer[at++] = '.';
-        }
-        buffer[at] = 0;
-        return true;
     }
     if (at > 0 && buffer[at - 1] != '/') {
         buffer[at++] = '/';
@@ -2103,7 +2089,6 @@ int vsr_io_snapshots_sync(struct vsr_io *io, uint32_t replica, uint64_t op,
     entry->caller_status = -1;
     entry->library_status = -1;
     entry->forward_due = 1;
-    entry->dir_retried = 0;
     entry->state = VSR_IO_SNAPSHOT_SYNCING;
     if (entry->job == VSR_IO_SNAPSHOT_JOB_RELEASE && entry->fileop != NONE) {
         entry->job_next = VSR_IO_SNAPSHOT_JOB_SYNC;
@@ -2476,24 +2461,6 @@ void vsr_io_snapshots_poll(struct vsr_io *io, uint32_t replica, uint64_t now)
         return;
     }
     s->retry = 0;
-    if (s->dir_state == DIR_CLOSED) {
-        s->dir_state = DIR_OPENING;
-    }
-    if (s->dir_state == DIR_FAILED) {
-        /* The open failed (EMFILE, ENOMEM...): a SYNC waiting for the
-         * directory has it tried again once, rather than fencing the
-         * replica for good. */
-        for (uint32_t i = 0; i < s->count; ++i) {
-            struct vsr_io_snapshot *entry = &s->entries[i];
-
-            if (entry->state != VSR_IO_SNAPSHOT_FREE &&
-                entry->job == VSR_IO_SNAPSHOT_JOB_SYNC &&
-                entry->step == STEP_FSYNC_DIR && !entry->dir_retried) {
-                entry->dir_retried = 1;
-                s->dir_state = DIR_OPENING;
-            }
-        }
-    }
     base_track(io, replica);
     if (s->reader.snapshot == NONE &&
         vsr_io_store_base_wanted(&rep->store, &wanted, &sequence)) {
@@ -2527,7 +2494,7 @@ void vsr_io_snapshots_poll(struct vsr_io *io, uint32_t replica, uint64_t now)
  * ---------------------------------------------------------------------- */
 
 /* The module's prepare decided an outcome (a completion to the core, a
- * stream's close, a failed directory) after the core's poll and the links'
+ * stream's close) after the core's poll and the links'
  * prepare ran: the loop must poll and prepare again at once, or the
  * outcome waits for an unrelated event to wake it. */
 static void wake_now(struct vsr_io *io, struct vsr_io_replica *rep)
@@ -2615,19 +2582,6 @@ static bool prepare_entry(struct vsr_io *io, uint32_t replica, uint32_t index,
     if (step == STEP_IDLE || entry->fileop != NONE) {
         return false;
     }
-    if (step == STEP_FSYNC_DIR) {
-        /* A failed open is retried once for this SYNC (the poll re-arms
-         * it); only that attempt's failure fails the SYNC. */
-        if (s->dir_state == DIR_OPENING ||
-            (s->dir_state == DIR_FAILED && !entry->dir_retried)) {
-            return false;
-        }
-        if (s->dir_state != DIR_OPEN) {
-            sync_done(io, replica, entry, STEP_FSYNC_DIR, -EIO);
-            wake_now(io, rep);
-            return false;
-        }
-    }
     if (step == STEP_OPEN && entry->tmp_slot == NONE) {
         entry->tmp_slot = vsr_io_engine_slot_alloc(io);
         if (entry->tmp_slot == NONE) {
@@ -2653,7 +2607,7 @@ static bool prepare_entry(struct vsr_io *io, uint32_t replica, uint32_t index,
     tmp = entry->job == VSR_IO_SNAPSHOT_JOB_FETCH;
     if ((step == STEP_OPEN || step == STEP_STAT || step == STEP_RENAME ||
          step == STEP_UNLINK) &&
-        !path_of(fileop->path, store->path, entry->id, true, tmp)) {
+        !path_of(fileop->path, store->path, entry->id, tmp)) {
         vsr_io_slots_free(&io->slots, slot);
         fileop_free(s, op);
         entry->step = STEP_IDLE;
@@ -2747,7 +2701,9 @@ static bool prepare_entry(struct vsr_io *io, uint32_t replica, uint32_t index,
         sqe->op_flags = VSR_IO_FSYNC_DATASYNC;
         break;
     case STEP_FSYNC_DIR:
-        sqe_fixed(sqe, VSR_IO_SQE_FSYNC, s->dir_slot, user_data);
+        /* Open since before the store was READY (decisions/log-created-aside). */
+        SNAPSHOT_ASSERT(store->dir_slot != NONE);
+        sqe_fixed(sqe, VSR_IO_SQE_FSYNC, store->dir_slot, user_data);
         break;
     case STEP_CLOSE:
         sqe_fixed(sqe, VSR_IO_SQE_CLOSE,
@@ -2756,7 +2712,7 @@ static bool prepare_entry(struct vsr_io *io, uint32_t replica, uint32_t index,
                   user_data);
         break;
     case STEP_RENAME:
-        if (!path_of(fileop->path2, store->path, entry->id, true, false)) {
+        if (!path_of(fileop->path2, store->path, entry->id, false)) {
             SNAPSHOT_ASSERT(false); /* The .tmp path fit. */
         }
         sqe_path(sqe, VSR_IO_SQE_RENAMEAT, store->dir_fd, fileop->path,
@@ -2828,7 +2784,7 @@ static bool prepare_serve(struct vsr_io *io, uint32_t replica, uint32_t stream,
     fileop->slot = slot;
     user_data = vsr_io_slots_user_data(&io->slots, slot);
     if (step == STEP_OPEN) {
-        if (!path_of(fileop->path, rep->store.path, entry->id, true, false)) {
+        if (!path_of(fileop->path, rep->store.path, entry->id, false)) {
             vsr_io_slots_free(&io->slots, slot);
             fileop_free(s, op);
             serve_done(io, replica, stream, STEP_OPEN, -ENAMETOOLONG);
@@ -2847,59 +2803,6 @@ static bool prepare_serve(struct vsr_io *io, uint32_t replica, uint32_t stream,
     return true;
 }
 
-static bool prepare_dir(struct vsr_io *io, uint32_t replica,
-                        struct vsr_io_sqe *sqe)
-{
-    struct vsr_io_replica *rep = replica_of(io, replica);
-    struct vsr_io_snapshots *s = &rep->snapshots;
-    struct vsr_io_snapshot_fileop *fileop;
-    struct vsr_id zero = {0, 0};
-    uint32_t op;
-    uint32_t slot;
-
-    if (s->dir_state != DIR_OPENING || s->dir_fileop != NONE) {
-        return false;
-    }
-    if (s->dir_slot == NONE) {
-        s->dir_slot = vsr_io_engine_slot_alloc(io);
-        if (s->dir_slot == NONE) {
-            retry_later(io, rep);
-            return false;
-        }
-    }
-    op = fileop_take(s);
-    if (op == NONE) {
-        retry_later(io, rep);
-        return false;
-    }
-    slot = vsr_io_slots_alloc(&io->slots, VSR_IO_SLOT_CLIENTS, 1, replica,
-                              SUB_DIR, STEP_OPEN);
-    if (slot == NONE) {
-        fileop_free(s, op);
-        retry_later(io, rep);
-        return false;
-    }
-    fileop = &s->fileops[op];
-    fileop->slot = slot;
-    if (!path_of(fileop->path, rep->store.path, zero, false, false)) {
-        vsr_io_slots_free(&io->slots, slot);
-        fileop_free(s, op);
-        vsr_io_engine_slot_free(io, s->dir_slot);
-        s->dir_slot = NONE;
-        s->dir_state = DIR_FAILED;
-        s->error = -ENAMETOOLONG;
-        wake_now(io, rep);
-        return false;
-    }
-    sqe_path(sqe, VSR_IO_SQE_OPENAT, rep->store.dir_fd, fileop->path,
-             vsr_io_slots_user_data(&io->slots, slot));
-    sqe->flags = VSR_IO_SQE_DIRECT;
-    sqe->fd2 = (int32_t)s->dir_slot;
-    sqe->op_flags = (uint32_t)(O_RDONLY | O_DIRECTORY);
-    s->dir_fileop = op;
-    return true;
-}
-
 void vsr_io_snapshots_prepare(struct vsr_io *io, uint32_t replica,
                               struct vsr_io_sqe *sqes, uint32_t capacity,
                               uint32_t *count)
@@ -2913,9 +2816,6 @@ void vsr_io_snapshots_prepare(struct vsr_io *io, uint32_t replica,
     s = snapshots_of(io, replica);
     if (s->closed) {
         return;
-    }
-    if (*count < capacity && prepare_dir(io, replica, &sqes[*count])) {
-        (*count)++;
     }
     for (uint32_t i = 0; i < s->count && *count < capacity; ++i) {
         if (s->entries[i].state != VSR_IO_SNAPSHOT_FREE &&
@@ -3017,19 +2917,6 @@ void vsr_io_snapshots_complete(struct vsr_io *io, uint32_t replica,
             s->serves[index].fileop = NONE;
         }
         serve_done(io, replica, index, step, result);
-    } else if ((sub & ~SUB_INDEX_MASK) == SUB_DIR) {
-        if (s->dir_fileop != NONE) {
-            fileop_free(s, s->dir_fileop);
-            s->dir_fileop = NONE;
-        }
-        if (result < 0) {
-            s->error = result;
-            vsr_io_engine_slot_free(io, s->dir_slot);
-            s->dir_slot = NONE;
-            s->dir_state = DIR_FAILED;
-        } else {
-            s->dir_state = DIR_OPEN;
-        }
     }
 }
 
@@ -3081,11 +2968,6 @@ int vsr_io_snapshots_close(struct vsr_io *io, uint32_t replica)
             entry->result = NULL;
         }
     }
-    if (s->dir_slot != NONE) {
-        slot_drop(io, s->dir_slot);
-        s->dir_slot = NONE;
-    }
-    s->dir_state = DIR_CLOSED;
     rep->store.base_slot = -1;
     s->closed = 1;
     return VSR_OK;

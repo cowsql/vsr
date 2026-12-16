@@ -2865,7 +2865,7 @@ void iow_dump_node(const struct iow_node *n)
                 continue;
             }
             fprintf(stderr, "  replica %u: log slot %u dir slot %u serves", r,
-                    rep->store.file_slot, rep->snapshots.dir_slot);
+                    rep->store.file_slot, rep->store.dir_slot);
             for (uint32_t i = 0; i < io->options.limits.streams; ++i) {
                 fprintf(stderr, " %u/%u", rep->snapshots.serves[i].state,
                         rep->snapshots.serves[i].slot);

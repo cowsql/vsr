@@ -580,9 +580,11 @@ A CLIENT record whose id is not the load's is `CORRUPT`.
 
 - `tests/unit/store.c` drives one store over a fake executor and an
   in-memory disk. The disk checks alignment and registered regions,
-  asserts that no block is written twice, and can tear and lose writes.
+  asserts that no block is written twice, and can tear and lose writes,
+  the file's size and the names no FSYNC covered.
   The cases cover:
-  - the checks, creation, packing and the holds (write-behind, the written
+  - the checks, creation and its crashes (the names are in
+    [store-format.md](store-format.md) "Tests"), packing and the holds (write-behind, the written
     floor, slots), and a STORE that passes over the records of a hot result
     still held;
   - the wrap and seal edges, SYNC in both modes, the sync delay, growth,
