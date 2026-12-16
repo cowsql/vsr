@@ -677,13 +677,13 @@ bool vsr_protocol_store(struct vsr *v, const struct vsr_change *changes,
     return true;
 }
 
-/* Whether a transaction replacing the indexed client base is still
- * outstanding: the host may already read past it. */
+/* Whether a transaction replacing the indexed client base is emitted but not
+ * yet safe. The host may already read past it, while the commitment and the
+ * history generation still describe the base it replaces. */
 static bool restore_pending(const struct vsr *v)
 {
     const struct vsr_protocol *p = vsr_protocol_const(v);
-    for (uint64_t s = v->status.stored_sequence + 1; s < p->next_sequence;
-         ++s) {
+    for (uint64_t s = p->safe_sequence + 1; s < p->next_sequence; ++s) {
         const struct vsr_transaction *t =
             &p->transactions[s % p->transaction_capacity];
         if (t->sequence == s && t->restores)
@@ -838,6 +838,11 @@ static void refresh_route(struct vsr *v, struct vsr_route *r)
 static bool load_route(struct vsr *v, struct vsr_route *r, uint32_t type)
 {
     struct vsr_protocol *p = vsr_protocol(v);
+    /* A restored base is readable before it is safe, and its records may lie
+     * above the commitment until then. Its publication starts every loading
+     * route again from CLIENT, so waiting loses nothing. */
+    if (restore_pending(v))
+        return false;
     if (r->history_generation != p->history_generation) {
         refresh_route(v, r);
         type = VSR_LOAD_CLIENT;
@@ -993,7 +998,7 @@ static bool routes_poll(struct vsr *v)
              * executed reply decided from the previous revision is no longer
              * backed by a stored record. Decide it again from the restored
              * revision, as a load completing after restoration would, and
-             * hold it while a restoration is outstanding: the host may
+             * hold it until an outstanding restoration is safe: the host may
              * execute the reply after that store. */
             if (r->executed) {
                 if (r->history_generation != p->history_generation) {

@@ -2,7 +2,7 @@
 
 Covers: `src/checkpoint.c`, `src/checkpoint.h`
 Contract: `include/vsr.h`; docs/design/model.md "Storage and application state", "Membership and state availability"; docs/protocol.md "Checkpoints and immutable offers"; docs/vsr-api.md "Log and checkpoint transfer", "Application operations and failures"
-Tests: `tests/unit/inline_members.c`, `tests/integration/checkpoints.c`, `tests/integration/capture.c`, `tests/integration/snapshots.c`, `tests/integration/failures.c`, `tests/integration/lifecycle.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/recovery_coverage.c`, `tests/regression/transfer_anchor.c`, `tests/regression/trim_resend.c`, `tests/regression/witness_prefix.c`, `tests/regression/reply_restore.c`
+Tests: `tests/unit/inline_members.c`, `tests/integration/checkpoints.c`, `tests/integration/capture.c`, `tests/integration/snapshots.c`, `tests/integration/failures.c`, `tests/integration/lifecycle.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/recovery_coverage.c`, `tests/regression/transfer_anchor.c`, `tests/regression/trim_resend.c`, `tests/regression/witness_prefix.c`, `tests/regression/reply_restore.c`, `tests/regression/restore_client_load.c`
 
 ## Purpose
 
@@ -488,8 +488,9 @@ later are ignored.
   `tests/regression/anchor_behind_applied.c`,
   `tests/regression/recovery_coverage.c`,
   `tests/regression/transfer_anchor.c`, `tests/regression/trim_resend.c`,
-  `tests/regression/witness_prefix.c` and
-  `tests/regression/reply_restore.c`. Each header says what it pins.
+  `tests/regression/witness_prefix.c`,
+  `tests/regression/reply_restore.c` and
+  `tests/regression/restore_client_load.c`. Each header says what it pins.
 
 ## Known limits
 
