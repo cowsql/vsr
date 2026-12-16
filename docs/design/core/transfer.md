@@ -2,7 +2,7 @@
 
 Covers: nothing; [transition.md](transition.md) covers the module's files and links this doc.
 Contract: `include/vsr.h`; docs/protocol.md "Preparation and view change", "Restart and persistence", "Checkpoints and immutable offers"; docs/vsr-api.md "Log and checkpoint transfer"
-Tests: `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/transfer_audit.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/view_change_minimum.c`
+Tests: `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/transfer_audit.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/view_change_minimum.c`, `tests/regression/witness_recovery.c`
 
 ## Purpose
 
