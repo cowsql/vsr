@@ -15,8 +15,8 @@
  * caller's events, vsr_io_prepare collects every module's records and
  * vsr_io_run is the ready-made loop over the four.
  *
- * The step loop of one replica feeds, in this order, the internal
- * completions (store, SEND, snapshot), the caller's COMPLETE and STOP
+ * The step loop of one replica feeds, in this order, what the store has room
+ * for when that changed, the internal completions (store, SEND, snapshot), the caller's COMPLETE and STOP
  * events, the MESSAGEs, the caller's other events and TIME(now), all in
  * one vsr_step_many, and consumes the accepted prefix. An update's
  * capacity is bounded by the room left in the forwarded ring, so every op
@@ -43,6 +43,7 @@
 
 /* The segments of a step's event array, in feeding order. */
 enum segment {
+    SEG_ROOM,
     SEG_INTERNAL,
     SEG_PRIORITY,
     SEG_MESSAGE,
@@ -350,19 +351,6 @@ static void route_release(struct vsr_io_replica *replica,
     vsr_io_lease_release(owner, index);
 }
 
-/* A REPLY other than OK ends the admission of an incarnation the store
- * does not index (decisions/admission-in-flight-flag): replied clears the
- * in-flight flag and forgets an entry with nothing else in it. */
-static void route_reply(struct vsr_io_replica *replica, const struct vsr_op *op)
-{
-    const struct vsr_reply *reply = op->data;
-
-    forward_core(replica, op);
-    if (reply != NULL && reply->status != VSR_REPLY_OK) {
-        vsr_io_store_replied(&replica->store, reply->request.client);
-    }
-}
-
 static void route_one(struct vsr_io_replica *replica, const struct vsr_op *op)
 {
     struct vsr_io *io = replica->io;
@@ -394,13 +382,11 @@ static void route_one(struct vsr_io_replica *replica, const struct vsr_op *op)
     case VSR_OP_RELEASE:
         route_release(replica, op);
         return;
-    case VSR_OP_REPLY:
-        route_reply(replica, op);
-        return;
     case VSR_OP_APPLY:
     case VSR_OP_SNAPSHOT_INSTALL:
         route_application(replica, op);
         return;
+    case VSR_OP_REPLY:
     case VSR_OP_READ_READY:
     default:
         forward_core(replica, op);
@@ -464,6 +450,45 @@ static uint32_t copy_ring(struct vsr_event *out,
     return count;
 }
 
+/* ROOM and CLIENT_ROOM, each when its number isn't the one the core has
+ * (decisions/host-reports-room). The numbers count every STORE that was routed,
+ * so not while the core holds ops back that may be STOREs. */
+static uint32_t room_events(const struct vsr_io_replica *replica,
+                            struct vsr_event *events)
+{
+    const struct vsr_io_store *store = &replica->store;
+    uint64_t room = vsr_io_store_entry_room(store);
+    uint32_t n = 0;
+
+    if (replica->step_more != 0) {
+        return 0;
+    }
+    if (store->room_given == 0 || store->room != room) {
+        events[n++] =
+            (struct vsr_event){.type = VSR_EVENT_ROOM, .id = room};
+    }
+    if (vsr_io_store_client_room(store, &room) &&
+        (store->client_room_given == 0 || store->client_room != room)) {
+        events[n++] =
+            (struct vsr_event){.type = VSR_EVENT_CLIENT_ROOM, .id = room};
+    }
+    return n;
+}
+
+static void room_accept(struct vsr_io_store *store,
+                        const struct vsr_event *events, uint32_t take)
+{
+    for (uint32_t i = 0; i < take; ++i) {
+        if (events[i].type == VSR_EVENT_ROOM) {
+            store->room = events[i].id;
+            store->room_given = 1;
+        } else {
+            store->client_room = events[i].id;
+            store->client_room_given = 1;
+        }
+    }
+}
+
 static uint32_t build(struct vsr_io_replica *replica, uint64_t now,
                       bool skip_messages, bool skip_normal, bool time,
                       struct step_build *b)
@@ -472,6 +497,8 @@ static uint32_t build(struct vsr_io_replica *replica, uint64_t now,
     uint32_t n = 0;
 
     memset(b, 0, sizeof(*b));
+    b->counts[SEG_ROOM] = room_events(replica, events);
+    n += b->counts[SEG_ROOM];
     b->counts[SEG_INTERNAL] = copy_ring(
         events + n, replica->completions, replica->completions_head,
         replica->completions_count, replica->options.limits.operations);
@@ -546,6 +573,8 @@ static bool accept_prefix(struct vsr_io_replica *replica,
 {
     uint32_t left = consumed;
 
+    room_accept(&replica->store, replica->step_events,
+                take_of(&left, b->counts[SEG_ROOM]));
     accept_ring(replica, replica->completions, &replica->completions_head,
                 &replica->completions_count, replica->options.limits.operations,
                 take_of(&left, b->counts[SEG_INTERNAL]));
@@ -570,50 +599,14 @@ static void drop_lease(struct vsr_io_replica *replica, uint32_t lease)
     vsr_io_lease_release(replica, lease);
 }
 
-static bool id_equal(struct vsr_id a, struct vsr_id b)
-{
-    return a.hi == b.hi && a.lo == b.lo;
-}
-
-/* The client of a queued REQUEST, read while the engine still holds the
- * caller's lease. */
-static struct vsr_id request_client(const struct vsr_io_queued_event *queued)
-{
-    return ((const struct vsr_request *)queued->event.data)->id.client;
-}
-
-/* A dropped REQUEST had taken its client's place: the next REQUEST of that
- * client still queued holds it from here, and without one the admission
- * ends. The core takes REQUESTs in ring order, so it holds none of the
- * client's from before the one that took the place, unless a REPLY other
- * than OK ended their admission (open/engine-busy-reply-ends-admission). */
-static void pass_admission(struct vsr_io_replica *replica, struct vsr_id client)
-{
-    for (uint32_t i = 0; i < replica->events_count; ++i) {
-        struct vsr_io_queued_event *queued = &replica->events[ring_at(
-            replica->events_head, i, replica->io->options.limits.events)];
-
-        if (queued->event.type == VSR_EVENT_REQUEST &&
-            id_equal(request_client(queued), client)) {
-            queued->admitted = 1;
-            return;
-        }
-    }
-    vsr_io_store_replied(&replica->store, client);
-}
-
 /* The head event of `segment` was refused with an error: dropped. The
  * caller's lease goes back through a RELEASE op as one from the core
  * would; false (the event stays) when the forwarded ring has no room for
- * it. A dropped REQUEST gives back only a place its own submit took, or
- * one passed on to it (decisions/admission-in-flight-flag); one that stays
- * keeps it. */
+ * it. */
 static bool drop_invalid(struct vsr_io_replica *replica, enum segment segment)
 {
     struct vsr_io *io = replica->io;
     struct vsr_io_queued_event *queued;
-    struct vsr_id client = {0, 0};
-    bool admitted;
 
     switch (segment) {
     case SEG_INTERNAL:
@@ -637,10 +630,6 @@ static bool drop_invalid(struct vsr_io_replica *replica, enum segment segment)
         queued = segment == SEG_PRIORITY
                      ? &replica->priority[replica->priority_head]
                      : &replica->events[replica->events_head];
-        admitted = queued->admitted != 0;
-        if (admitted) {
-            client = request_client(queued);
-        }
         if (queued->event.lease != 0) {
             struct vsr_io_forwarded *entry =
                 vsr_io_forward(io, replica, VSR_IO_OP_CORE);
@@ -660,10 +649,8 @@ static bool drop_invalid(struct vsr_io_replica *replica, enum segment segment)
                 (replica->events_head + 1) % io->options.limits.events;
             replica->events_count--;
         }
-        if (admitted) {
-            pass_admission(replica, client);
-        }
         break;
+    case SEG_ROOM: /* The core takes them in every state. */
     case SEG_TIME:
     case SEG_COUNT:
     default:
@@ -717,6 +704,8 @@ static bool replica_step(struct vsr_io *io, struct vsr_io_replica *replica,
             time_done = true;
         }
         LOOP_ASSERT(update.count <= update.capacity);
+        more = (update.flags & VSR_UPDATE_MORE) != 0;
+        replica->step_more = more ? 1 : 0;
         vsr_io_engine_route(replica, update.ops, update.count);
         if ((update.flags & VSR_UPDATE_STATE_CHANGED) != 0) {
             replica->status_pending = 1;
@@ -749,6 +738,7 @@ static bool replica_step(struct vsr_io *io, struct vsr_io_replica *replica,
                 skip_normal = true;
                 progress = true;
                 break;
+            case SEG_ROOM:
             case SEG_INTERNAL:
             case SEG_PRIORITY:
             case SEG_TIME:
@@ -759,7 +749,6 @@ static bool replica_step(struct vsr_io *io, struct vsr_io_replica *replica,
                 return false;
             }
         }
-        more = (update.flags & VSR_UPDATE_MORE) != 0;
         if (!progress && !more) {
             return false;
         }
@@ -818,6 +807,11 @@ static bool poll_replica(struct vsr_io *io, struct vsr_io_replica *replica,
     if (replica->completions_count > before &&
         replica->state != VSR_IO_REPLICA_STOPPED) {
         more = true;
+    }
+    if ((replica->state == VSR_IO_REPLICA_OPENING ||
+         replica->state == VSR_IO_REPLICA_RUNNING) &&
+        room_events(replica, replica->step_events) > 0) {
+        more = true; /* A slot freed, or STOREs were packed. */
     }
     if (replica->store.status_changed != 0) {
         replica->store.status_changed = 0;
@@ -932,11 +926,6 @@ static int queue_event(struct vsr_io_queued_event *ring, uint32_t head,
     return VSR_OK;
 }
 
-static bool id_zero(struct vsr_id id)
-{
-    return id.hi == 0 && id.lo == 0;
-}
-
 /* The caller completed an op the snapshot module forwarded: the module
  * copies the checkpoint during the call, then the caller's lease goes back
  * at once through a RELEASE op (so the ring must have room first). */
@@ -969,7 +958,6 @@ static int submit_core(struct vsr_io *io, const struct vsr_io_event *wrapper)
     struct vsr_io_replica *replica = wrapper->replica;
     const struct vsr_event *event = &wrapper->event;
     const struct vsr_request *request;
-    uint32_t clients;
     int rc;
 
     if (!replica_attached(io, replica) ||
@@ -1002,30 +990,12 @@ static int submit_core(struct vsr_io *io, const struct vsr_io_event *wrapper)
     case VSR_EVENT_REQUEST:
         request = event->data;
         if (replica->stopping != 0 || request == NULL ||
-            id_zero(request->id.client)) {
+            (request->id.client.hi == 0 && request->id.client.lo == 0)) {
             return VSR_EINVAL;
         }
-        if (replica->events_count == io->options.limits.events) {
-            return VSR_AGAIN;
-        }
-        /* max_clients admission (decisions/max-clients-admission and
-         * decisions/admission-in-flight-flag). The table grows when this
-         * REQUEST is the one that takes its client's place. */
-        clients = replica->store.clients_count;
-        if (!vsr_io_store_admit(&replica->store, request->id.client)) {
-            return VSR_ELIMIT;
-        }
-        rc = queue_event(replica->events, replica->events_head,
-                         &replica->events_count, io->options.limits.events,
-                         wrapper);
-        if (rc == VSR_OK && replica->store.clients_count != clients) {
-            uint32_t last =
-                ring_at(replica->events_head, replica->events_count - 1,
-                        io->options.limits.events);
-
-            replica->events[last].admitted = 1;
-        }
-        return rc;
+        return queue_event(replica->events, replica->events_head,
+                           &replica->events_count, io->options.limits.events,
+                           wrapper);
     case VSR_EVENT_CLIENT_QUERY:
     case VSR_EVENT_READ:
     case VSR_EVENT_CHECKPOINT:
@@ -1196,8 +1166,8 @@ int vsr_io_prepare(struct vsr_io *io, uint64_t now_ns, struct vsr_io_sqe *sqes,
  * vsr_io_run
  * ---------------------------------------------------------------------- */
 
-/* Submits the pending events; an event the engine refuses for good (EINVAL,
- * ELIMIT) is dropped and counted, AGAIN keeps the rest for after the next
+/* Submits the pending events; an event the engine refuses for good (EINVAL, or
+ * ELIMIT for a STREAM_OPEN) is dropped and counted, AGAIN keeps the rest for after the next
  * poll. Returns the events left, moved to the front. */
 static uint32_t run_submit(struct vsr_io *io, uint32_t pending)
 {

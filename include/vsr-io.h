@@ -1122,6 +1122,11 @@ struct vsr_io_store_status {
     uint64_t unwritten_bytes;
     uint64_t used_bytes;
     uint64_t capacity_bytes;
+    uint64_t room; /* The entries that the log still takes, as last reported to
+                      the core. 0 while the store opens, and while the log
+                      waits for a checkpoint to empty it, or, with `waiting`,
+                      for the disk too. UINT64_MAX, no limit, once the store has
+                      failed. */
     uint32_t live_segments;
     uint32_t entries;
     uint32_t clients;

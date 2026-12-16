@@ -742,7 +742,7 @@ static struct config base_config(void)
                                  2 * header_bytes + BLOCK,
                              BLOCK);
     c.segments = 2;
-    c.max_segments = 4;
+    c.max_segments = 2;
     c.inflight_writes = 2;
     c.max_entries = 4096; /* The write tests never reclaim. */
     c.max_clients = 8;
@@ -755,6 +755,19 @@ static struct config base_config(void)
     c.identity.replica = 3;
     c.identity.durability = VSR_DURABLE;
     return c;
+}
+
+/* The attach's rules but for the number of slots (decisions/log-room): the
+ * cases here drive the store without a core that obeys its room, and most need
+ * slots to run out soon. */
+static void check_options(const struct vsr_io_store_options *options)
+{
+    struct vsr_io_store_options many = *options;
+
+    many.segments = many.max_segments = 64;
+    CHECK(options->segments >= 2 &&
+          options->max_segments >= options->segments);
+    CHECK(vsr_io_store_check(&many, &limits, SLAB_BYTES) == VSR_OK);
 }
 
 /* A fresh instance over the engine tables; `keep` leaves the disk image
@@ -808,7 +821,7 @@ static void harness_open_keep(const struct config *c, bool keep)
     h.store = &h.replica->store;
     h.options = store_options(c);
     h.identity = c->identity;
-    CHECK(vsr_io_store_check(&h.options, &limits, SLAB_BYTES) == VSR_OK);
+    check_options(&h.options);
     CHECK(vsr_io_store_size(&h.options, &limits, &bytes, &alignment,
                             &h.tail_bytes, &tail_alignment) == VSR_OK);
     CHECK(bytes <= sizeof(store_metadata) &&
@@ -2563,7 +2576,7 @@ static void snapshot_check(uint64_t sequence)
                 found = true;
             }
         }
-        CHECK(found && entry->inflight == 0);
+        CHECK(found);
         /* The base invariant: a record at or below the base is in the
          * file. */
         if (entry->current.number != 0 &&
@@ -4391,7 +4404,7 @@ static void test_close(void)
 }
 
 /* The indexes on an empty store: a malformed LOAD is EINVAL, RECLAIM
- * completes, admission works, nothing waits for a base. */
+ * completes, nothing waits for a base. */
 static void test_empty_index(void)
 {
     struct config c = base_config();
@@ -4405,10 +4418,6 @@ static void test_empty_index(void)
     CHECK(vsr_io_store_load(h.store, 50, &read) == VSR_EINVAL);
     CHECK(vsr_io_store_reclaim(h.store, 51, 1) == VSR_OK);
     expect_completion(51, VSR_IO_OK);
-    CHECK(vsr_io_store_admit(h.store, id));
-    CHECK(h.store->clients_count == 1);
-    vsr_io_store_replied(h.store, id);
-    CHECK(h.store->clients_count == 0);
     CHECK(!vsr_io_store_base_wanted(h.store, &id, NULL));
     CHECK(vsr_io_store_free_floor(h.store) == 0); /* Nothing on media. */
     expect_no_completion();
@@ -4592,14 +4601,13 @@ static void test_index_ops(void)
     harness_close();
 }
 
-/* The op ring and the client table at capacity fail the STORE with
- * FAILED and fence (an invariant, decisions/admission-in-flight-flag). */
+/* The op ring at capacity fails the STORE with FAILED and fences, and so do a
+ * completed client past max_clients and one past the table's two histories (an
+ * invariant, decisions/core-admits-clients). Clients of entries alone may pass
+ * max_clients. */
 static void test_index_full(void)
 {
     struct config c = base_config();
-    struct vsr_id a = {0xA, 1};
-    struct vsr_id b = {0xB, 1};
-    struct vsr_id d = {0xD, 1};
     uint64_t op;
 
     c.max_entries = 8;
@@ -4614,20 +4622,41 @@ static void test_index_full(void)
     expect_completion(op, VSR_IO_FAILED);
     harness_close();
 
-    c = base_config();
-    c.max_clients = 2;
-    harness_open(&c);
-    harness_start(VSR_START_NEW);
-    expect_completion(submit(txn_append_client(1, 1, 8, a, 1)), VSR_IO_OK);
-    CHECK(vsr_io_store_admit(h.store, b)); /* In flight counts. */
-    CHECK(!vsr_io_store_admit(h.store, d));
-    CHECK(vsr_io_store_admit(h.store, a)); /* Known. */
-    expect_completion(submit(txn_append_client(2, 1, 8, b, 1)), VSR_IO_OK);
-    CHECK(client_of(b)->inflight == 0 && h.store->clients_count == 2);
-    op = submit(txn_append_client(3, 1, 8, d, 1));
-    expect_completion(op, VSR_IO_FAILED);
-    CHECK(h.store->state == VSR_IO_STORE_FAILED);
-    harness_close();
+    for (uint32_t completed = 0; completed < 2; ++completed) {
+        uint64_t number = 1;
+        uint64_t entry = 1;
+
+        c = base_config();
+        c.max_clients = 2;
+        harness_open(&c);
+        harness_start(VSR_START_NEW);
+        for (uint32_t i = 0; i < 4; ++i) {
+            struct vsr_id id = {0xA, i + 1};
+
+            expect_completion(submit(txn_append_client(i + 1, 1, 8, id, 1)),
+                              VSR_IO_OK);
+        }
+        CHECK(h.store->clients_count == 4);
+        if (completed == 0) {
+            struct vsr_id id = {0xA, 5};
+
+            op = submit(txn_append_client(5, 1, 8, id, 1));
+        } else {
+            for (uint32_t i = 0; i < 2; ++i, ++entry) {
+                struct vsr_id id = {0xA, i + 1};
+
+                expect_completion(
+                    submit(txn_clients(5 + i, 1, &id, &number, &entry, 8)),
+                    VSR_IO_OK);
+            }
+            struct vsr_id id = {0xA, 3};
+
+            op = submit(txn_clients(7, 1, &id, &number, &entry, 8));
+        }
+        expect_completion(op, VSR_IO_FAILED);
+        CHECK(h.store->state == VSR_IO_STORE_FAILED);
+        harness_close();
+    }
 }
 
 /* A LOG load at `sequence` returns ops `first` to `first + 3`, the i-th of
@@ -5026,7 +5055,7 @@ static void test_load_empty_no_slab(void)
 
 /* CLIENTS records and CLIENT loads: the latest completed record, RETRY
  * for a load behind it (decisions/one-client-record-version), older results
- * ignored, admission and replies, a contradicting record CORRUPT. */
+ * ignored, a contradicting record CORRUPT. */
 static void test_clients(void)
 {
     struct config c = base_config();
@@ -5078,18 +5107,9 @@ static void test_clients(void)
     expect_completion(submit(txn_clients(3, 1, ids, numbers, ops, 8)),
                       VSR_IO_OK); /* Replayed: ignored. */
     CHECK(client_of(ids[0])->current.number == 2);
-    /* Admission: known or room within max_clients; a reply to an
-     * incarnation with nothing else deletes it; an APPEND indexes it. */
-    CHECK(vsr_io_store_admit(h.store, ids[2]));
-    CHECK(client_of(ids[2])->inflight == 1 && h.store->clients_count == 3);
-    CHECK(!vsr_io_store_admit(h.store, ids[3]));
-    vsr_io_store_replied(h.store, ids[2]);
-    CHECK(client_of(ids[2]) == NULL && h.store->clients_count == 2);
-    vsr_io_store_replied(h.store, ids[0]); /* Has a record: stays. */
-    CHECK(client_of(ids[0]) != NULL);
-    CHECK(vsr_io_store_admit(h.store, ids[3]));
+    /* An APPEND indexes its client. */
     expect_completion(submit(txn_append_client(4, 1, 8, ids[3], 5)), VSR_IO_OK);
-    CHECK(client_of(ids[3])->inflight == 0 && client_of(ids[3])->retained == 1);
+    CHECK(client_of(ids[3])->retained == 1 && h.store->clients_count == 3);
     /* Same number, another op: CORRUPT, fenced. */
     numbers[0] = 2;
     ops[0] = 99;
@@ -7583,17 +7603,16 @@ static void expect_client(uint64_t sequence, struct vsr_id client,
 /* A base file's records wait in the client table until the transaction
  * held for the file packs: a CLIENT load meanwhile is answered from the
  * log alone (it found the file's record, which no base file of the store
- * held yet, and completed CORRUPT), a client admitted before the load
- * stays in flight, and the entry of a client only the file holds takes
- * its place at once and outlives a REPLY. A second base_begin drops what
- * the first load gave. Then a PUBLISH whose own CLIENTS change passes the
+ * held yet, and completed CORRUPT), and the entry of a client only the file
+ * holds takes its place at once. A second base_begin drops what the first load
+ * gave. Then a PUBLISH whose own CLIENTS change passes the
  * file's record: the file does not cover that client. */
 static void test_base_staged(void)
 {
     struct config c = base_config();
     struct vsr_id a = {0xA, 1}; /* The log's record 1, the file's 5. */
     struct vsr_id b = {0xB, 1}; /* Only the file holds it. */
-    struct vsr_id n = {0xC, 1}; /* Admitted; the file holds it too. */
+    struct vsr_id n = {0xC, 1}; /* Its entry is in the log, its record in the file. */
     struct vsr_id d = {0xD, 1}; /* Only an abandoned load held it. */
     struct vsr_id z = {0x53, 1};
     struct vsr_id y = {0x52, 1};
@@ -7612,8 +7631,10 @@ static void test_base_staged(void)
     harness_open(&c);
     harness_start(VSR_START_NEW);
     store_run(txn_identity(1, VSR_MEMBER_FULL));
-    store_run(txn_clients(2, 1, &a, &number, &log_op, 8));
-    CHECK(vsr_io_store_admit(h.store, n));
+    (void)txn_clients(2, 1, &a, &number, &log_op, 8);
+    t = &txns[2];
+    txn_entries(t, 1, 1, 8, n, 6);
+    store_run(txn_finish(t));
     /* The file's records, composed in an unused transaction. */
     (void)txn_clients(TXN_MAX - 1, 3, ids, numbers, ops, 24);
     memcpy(records, txns[TXN_MAX - 1].records, sizeof(records));
@@ -7623,6 +7644,11 @@ static void test_base_staged(void)
     vsr_io_store_base_begin(h.store);
     CHECK(base_record_of(d, 9, 4, 64) == VSR_OK);
     CHECK(client_of(d) != NULL && h.store->clients_count == 3);
+    for (uint64_t i = 0; i < 3; ++i) { /* Two histories of three clients. */
+        struct vsr_id more = {0xE, i + 1};
+
+        CHECK(base_record_of(more, 1, 1, 64) == VSR_OK);
+    }
     CHECK(base_record_of(b, 4, 2, 64) == VSR_ELIMIT);
     vsr_io_store_base_begin(h.store);
     CHECK(client_of(d) == NULL && h.store->clients_count == 2);
@@ -7634,10 +7660,8 @@ static void test_base_staged(void)
     CHECK(base_record_of(a, 5, 2, 64) == VSR_EINVAL);
     expect_client(2, a, 1, 1);
     expect_client(2, b, 0, 0);
-    CHECK(client_of(n)->inflight == 1 && client_of(n)->current.number == 0);
-    CHECK(h.store->clients_count == 3 && !vsr_io_store_admit(h.store, d));
-    vsr_io_store_replied(h.store, b);
-    CHECK(client_of(b) != NULL && h.store->clients_count == 3);
+    CHECK(client_of(n)->retained == 1 && client_of(n)->current.number == 0);
+    CHECK(h.store->clients_count == 3);
     vsr_io_store_base_end(h.store, z, 3);
     vsr_io_store_base_resume(h.store, VSR_IO_OK);
     expect_completion(op, VSR_IO_OK);
@@ -7646,7 +7670,7 @@ static void test_base_staged(void)
         op = load_client(2, ids[i]);
         (void)expect_loaded(op, VSR_IO_RETRY, &lease);
     }
-    CHECK(client_of(n)->inflight == 0 && h.store->client_base == 3);
+    CHECK(client_of(n)->retained == 0 && h.store->client_base == 3);
     /* The held transaction itself completes a's request 7, past the
      * file's 6: the file covers only the two others. */
     number = 7;
@@ -7673,56 +7697,67 @@ static void test_base_staged(void)
     harness_close();
 }
 
-/* A client admitted before a RESTORE is still in flight after it, with
- * no record: with a file that does not cover it, and with none (a
- * witness). It still counts toward max_clients, and a REPLY forgets it.
- * The RESTORE deleted it, and admission let in one client too many. */
-static void test_restore_keeps_admissions(void)
+/* A RESTORE whose file brings max_clients clients, over a log whose entries name
+ * as many others: both have a place until the old suffix is cut, and the room
+ * for new clients follows (decisions/core-admits-clients). A recovery of that log
+ * takes them all again. */
+static void test_restore_two_histories(void)
 {
-    const uint32_t roles[2] = {VSR_MEMBER_FULL, VSR_MEMBER_WITNESS};
+    struct config c = base_config();
+    struct vsr_client_record records[4];
+    struct vsr_id z = {0x53, 1};
+    struct vsr_id ids[4];
+    uint64_t numbers[4];
+    uint64_t ops[4];
+    uint64_t offsets[4];
+    uint64_t room = 0;
+    struct txn *t;
+    uint64_t op;
 
-    for (uint32_t r = 0; r < 2; ++r) {
-        struct config c = base_config();
-        struct vsr_id a = {0xA, 1};
-        struct vsr_id n = {0xC, 1};
-        struct vsr_id d = {0xD, 1};
-        struct vsr_id z = {0x53, 1};
-        uint64_t number = 1;
-        uint64_t log_op = 1;
-        uint64_t op;
-
-        c.max_clients = roles[r] == VSR_MEMBER_FULL ? 2 : 1;
-        harness_open(&c);
-        harness_start(VSR_START_NEW);
-        store_run(txn_identity(1, roles[r]));
-        if (roles[r] == VSR_MEMBER_FULL) {
-            store_run(txn_clients(2, 1, &a, &number, &log_op, 8));
-        } else {
-            store_run(txn_hard(2, roles[r]));
-        }
-        CHECK(vsr_io_store_admit(h.store, n));
-        op = submit(txn_restore(3, z, 4, roles[r]));
-        if (roles[r] == VSR_MEMBER_FULL) {
-            CHECK(vsr_io_store_base_wanted(h.store, NULL, NULL));
-            vsr_io_store_base_begin(h.store);
-            CHECK(base_record_of(a, 5, 3, 64) == VSR_OK);
-            vsr_io_store_base_end(h.store, z, 3);
-            vsr_io_store_base_resume(h.store, VSR_IO_OK);
-        }
-        expect_completion(op, VSR_IO_OK);
-        CHECK(h.store->restored == 3 && h.store->client_base == 3);
-        CHECK(client_of(n) != NULL);
-        CHECK(client_of(n)->inflight == 1 &&
-              client_of(n)->current.number == 0 &&
-              client_of(n)->base_offset == UINT64_MAX);
-        CHECK(h.store->clients_count == c.max_clients);
-        CHECK(!vsr_io_store_admit(h.store, d));
-        vsr_io_store_replied(h.store, n);
-        CHECK(client_of(n) == NULL);
-        CHECK(vsr_io_store_admit(h.store, d));
-        expect_no_completion();
-        harness_close();
+    c.max_clients = 4;
+    harness_open(&c);
+    CHECK(!vsr_io_store_client_room(h.store, &room));
+    harness_start(VSR_START_NEW);
+    CHECK(vsr_io_store_client_room(h.store, &room) && room == 4);
+    store_run(txn_identity(1, VSR_MEMBER_FULL));
+    /* Ops 1 to 3 without a client of their own, then four that stay. */
+    expect_completion(
+        submit(txn_append_client(2, 3, 8, (struct vsr_id){0xA, 1}, 1)),
+        VSR_IO_OK);
+    for (uint32_t i = 0; i < 4; ++i) {
+        expect_completion(submit(txn_append_client(
+                              3 + i, 1, 8, (struct vsr_id){0xA, i + 1}, 9)),
+                          VSR_IO_OK);
+        harness_run();
+        ids[i] = (struct vsr_id){0xB, i + 1};
+        numbers[i] = 1;
+        ops[i] = i < 3 ? i + 1 : 3;
     }
+    CHECK(vsr_io_store_client_room(h.store, &room) && room == 0);
+    (void)txn_clients(TXN_MAX - 1, 4, ids, numbers, ops, 8);
+    memcpy(records, txns[TXN_MAX - 1].records, sizeof(records));
+    base_file_write(records, 4, offsets);
+    op = submit(txn_restore(7, z, 3, VSR_MEMBER_FULL));
+    vsr_io_store_base_begin(h.store);
+    for (uint32_t i = 0; i < 4; ++i) {
+        CHECK(base_record_of(ids[i], numbers[i], ops[i], offsets[i]) == VSR_OK);
+    }
+    vsr_io_store_base_end(h.store, z, 7);
+    vsr_io_store_base_resume(h.store, VSR_IO_OK);
+    expect_completion(op, VSR_IO_OK);
+    CHECK(h.store->clients_count == 8 && h.store->clients_completed == 4);
+    CHECK(vsr_io_store_client_room(h.store, &room) && room == 0);
+    /* The suffix goes: a held STORE with entries gives no number, since the
+     * core counts their clients itself. */
+    (void)txn_truncate(8, 4, 1, 8);
+    t = &txns[8];
+    t->entries[0].request.client = ids[0];
+    t->entries[0].request.number = 2;
+    expect_completion(submit(txn_finish(t)), VSR_IO_OK);
+    CHECK(h.store->clients_count == 4);
+    CHECK(vsr_io_store_client_room(h.store, &room) && room == 0);
+    expect_no_completion();
+    harness_close();
 }
 
 /* -------------------------------------------------------------------------
@@ -9002,10 +9037,7 @@ static void walk_step(uint8_t action, uint8_t arg)
         walk_check_request(ci);
         break;
     case 13:
-        CHECK(vsr_io_store_admit(h.store, walk_ids[ci]));
-        if ((arg & 4) != 0) {
-            vsr_io_store_replied(h.store, walk_ids[ci]);
-        }
+        harness_poll();
         break;
     case 14:
         walk_crash(arg);
@@ -12813,15 +12845,13 @@ static void test_aside_errors(void)
 
 /* All that a start read of a log it sets aside is forgotten, though it had
  * replayed the whole of it, its clients file damaged: the store is the one a
- * start without any log has, but for what the status says and the client of
- * a REQUEST admitted meanwhile. */
+ * start without any log has, but for what the status says. */
 static void test_aside_forgets(void)
 {
     static struct vsr_io_store empty;
     static struct vsr_io_segment segments[64];
     static struct vsr_io_op_ref ops[4096];
     static struct vsr_io_client clients[64];
-    const struct vsr_id admitted = {0xADAD, 1};
     struct config c = script_config(VSR_IO_SYNC_FDATASYNC);
     struct vsr_io_store *store;
 
@@ -12841,7 +12871,6 @@ static void test_aside_forgets(void)
             CHECK(vsr_io_store_base_wanted(store, NULL, NULL));
             CHECK(store->log_end > 1 && store->clients_count > 0);
         }
-        CHECK(vsr_io_store_admit(store, admitted));
         if (damaged != 0) {
             feed_base();
         }
@@ -12849,7 +12878,7 @@ static void test_aside_forgets(void)
         CHECK(store->state == VSR_IO_STORE_READY);
         CHECK(store->damaged == (damaged != 0 ? VSR_IO_STORE_DAMAGED_CLIENTS
                                               : VSR_IO_STORE_NOT_DAMAGED));
-        CHECK(store->clients_count == 1 && client_of(admitted)->inflight == 1);
+        CHECK(store->clients_count == 0 && store->clients_completed == 0);
         /* What tells the two starts apart. */
         store->damaged = 0;
         store->aside_files = 0;
@@ -13355,7 +13384,7 @@ int VSR_STORE_TESTS_MAIN(int argc, char **argv)
     RUN(test_client_newer);
     RUN(test_client_base_moved);
     RUN(test_base_staged);
-    RUN(test_restore_keeps_admissions);
+    RUN(test_restore_two_histories);
     RUN(test_walk);
     RUN(test_walk_bounds);
     RUN(test_review_create_error);

@@ -63,6 +63,12 @@
 #define STORE_TMP_NAME "log" VSR_IO_TMP_SUFFIX
 #define STORE_FILE_MODE 0644u
 #define STORE_SUPERBLOCKS 2u
+/* Records without entries or results that the log keeps room for
+ * (decisions/log-room). */
+#define STORE_RESERVE_RECORDS 16u
+/* Histories of at most max_clients clients each that the client table holds at
+ * a time: the replica's own, and the one that replaces it. */
+#define STORE_CLIENT_HISTORIES 2u
 /* flush_interval_ns when the option is zero (decisions/durable-floor). */
 #define STORE_FLUSH_INTERVAL_NS UINT64_C(100000000)
 /* The largest single write the pipeline plans: below the kernel's per-call
@@ -238,6 +244,7 @@ struct store_plan {
     uint64_t max_record_bytes;
     uint64_t header_bytes;
     uint32_t header_blocks;
+    struct vsr_io_store_costs costs;
     uint32_t extents_capacity;
     uint32_t clients_capacity;
     size_t state_bytes;
@@ -308,9 +315,39 @@ static bool to_size(uint64_t value, size_t *out)
     return true;
 }
 
+/* What the log pays for its records, each a whole number of blocks: a write
+ * pads its last one, and so does the ring's end (decisions/log-room). False on
+ * overflow. */
+static bool store_costs(const struct vsr_io_store_options *options,
+                        const struct vsr_limits *limits,
+                        const struct store_plan *plan,
+                        struct vsr_io_store_costs *costs)
+{
+    struct vsr_io_codec_record_costs bytes;
+    const uint64_t block = options->block_bytes;
+    uint64_t lost;
+
+    if (vsr_io_codec_record_costs(limits, &bytes) != VSR_OK ||
+        bytes.entry > UINT32_MAX || bytes.result > UINT32_MAX ||
+        limits->manifest_bytes > UINT32_MAX) {
+        return false;
+    }
+    costs->record = round_up(bytes.fixed, block);
+    costs->apply = costs->record + round_up(bytes.result, block);
+    costs->entry = round_up(bytes.entry, block) + costs->apply;
+    costs->reserve = STORE_RESERVE_RECORDS * costs->record +
+                     2 * round_up(limits->manifest_bytes, block);
+    /* A slot is sealed when the next record may not fit, so it always takes all
+     * but the largest one and the padding before it. */
+    lost = plan->header_bytes + plan->max_record_bytes + block;
+    costs->usable =
+        options->segment_bytes > lost ? options->segment_bytes - lost : 0;
+    return true;
+}
+
 /* The values every layout derives from the options and the limits: the
- * record limit and the header size. EINVAL for malformed geometry, ELIMIT
- * when the codec limits overflow. */
+ * record limit, the header size and what records cost. EINVAL for malformed
+ * geometry, ELIMIT when the codec limits overflow. */
 static int store_derive(const struct vsr_io_store_options *options,
                         const struct vsr_limits *limits,
                         struct store_plan *plan)
@@ -339,6 +376,9 @@ static int store_derive(const struct vsr_io_store_options *options,
     }
     plan->header_bytes = header_bytes;
     plan->header_blocks = (uint32_t)(header_bytes / options->block_bytes);
+    if (!store_costs(options, limits, plan, &plan->costs)) {
+        return VSR_ELIMIT;
+    }
     return VSR_OK;
 }
 
@@ -389,8 +429,9 @@ static int store_plan(const struct vsr_io_store_options *options,
     extents = options->cache_bytes /
                   (options->segment_bytes - plan->max_record_bytes) +
               4;
+    /* A search ends at an empty entry, so the rows never fill it. */
     clients = 1;
-    while (clients < 2 * (uint64_t)options->max_clients) {
+    while (clients <= STORE_CLIENT_HISTORIES * (uint64_t)options->max_clients) {
         clients *= 2;
     }
     if (extents > UINT32_MAX || clients > UINT32_MAX ||
@@ -520,6 +561,13 @@ int vsr_io_store_check(const struct vsr_io_store_options *options,
         options->cache_bytes < minimum) {
         return VSR_ELIMIT;
     }
+    /* After a checkpoint of everything, all slots but the current one are free:
+     * they take an entry and what is kept back (decisions/log-room). */
+    minimum = plan.costs.reserve + plan.costs.entry;
+    if (plan.costs.usable <
+        (minimum + options->segments - 2) / (options->segments - 1)) {
+        return VSR_ELIMIT;
+    }
     return VSR_OK;
 }
 
@@ -606,6 +654,7 @@ void vsr_io_store_init(struct vsr_io_store *store, void *metadata,
     store->header_bytes = plan.header_bytes;
     store->max_record_bytes = plan.max_record_bytes;
     store->data_bytes = options->segment_bytes - plan.header_bytes;
+    store->costs = plan.costs;
     store->state_region = base + plan.state;
     store->capture_floor = UINT64_MAX;
     store->segments = (struct vsr_io_segment *)(void *)(base + plan.segments);
@@ -1419,10 +1468,10 @@ static uint32_t file_slots(const struct vsr_io_store *store)
  * Client table
  *
  * Open addressing with linear probing over clients_capacity buckets (a
- * power of two of at least 2 * max_clients); a deletion shifts the probe
- * chain back, so no tombstone ever accumulates. Every live entry counts
- * against max_clients, in-flight ones included
- * (decisions/admission-in-flight-flag).
+ * power of two above 2 * max_clients, the most entries it takes); a deletion
+ * shifts the probe chain back, so no tombstone ever accumulates. The core admits
+ * new clients up to max_clients, and whatever the log brings has a place
+ * (decisions/core-admits-clients).
  * ---------------------------------------------------------------------- */
 
 static bool id_zero(struct vsr_id id)
@@ -1467,8 +1516,8 @@ static struct vsr_io_client *client_find(const struct vsr_io_store *store,
     return NULL;
 }
 
-/* Inserts an empty entry for an id the table does not hold; NULL once
- * max_clients entries are live. */
+/* Inserts an empty entry for an id the table does not hold; NULL once two
+ * histories of max_clients each are live, which no healthy log reaches. */
 static struct vsr_io_client *client_insert(struct vsr_io_store *store,
                                            struct vsr_id id)
 {
@@ -1476,7 +1525,8 @@ static struct vsr_io_client *client_insert(struct vsr_io_store *store,
     uint32_t at = client_home(store, id);
     struct vsr_io_client *entry;
 
-    if (store->clients_count >= store->options.max_clients) {
+    if (store->clients_count >=
+        STORE_CLIENT_HISTORIES * (uint64_t)store->options.max_clients) {
         return NULL;
     }
     while (!id_zero(store->clients[at].id)) {
@@ -1508,6 +1558,9 @@ static void client_delete(struct vsr_io_store *store,
     uint32_t hole = (uint32_t)(entry - store->clients);
     uint32_t at = hole;
 
+    if (entry->current.number != 0) {
+        store->clients_completed--;
+    }
     for (;;) {
         struct vsr_io_client *candidate;
         uint32_t home;
@@ -1538,18 +1591,11 @@ static bool client_staged(const struct vsr_io_client *entry)
 static bool keep_nonempty(const struct vsr_io_client *entry)
 {
     return entry->current.number != 0 || entry->retained != 0 ||
-           entry->inflight != 0 || client_staged(entry);
+           client_staged(entry);
 }
 
-/* What a RESTORE keeps: the entries its file covers, and those in flight,
- * which hold no record. */
-static bool keep_restored(const struct vsr_io_client *entry)
-{
-    return client_staged(entry) || entry->inflight != 0;
-}
-
-/* Deletes an entry holding nothing: no record, no retained entry, not in
- * flight, nothing staged. */
+/* Deletes an entry holding nothing: no record, no retained entry, nothing
+ * staged. */
 static void client_prune(struct vsr_io_store *store,
                          struct vsr_io_client *entry)
 {
@@ -1821,10 +1867,11 @@ enum base_source {
 };
 
 /* Takes the record staged from a base file: a greater number replaces the
- * entry's record with a file-only one and ends the admission. True when the
- * file covers the entry; a record the held transaction itself completed may
- * have passed the staged one since base_record compared them. */
-static bool client_unstage(struct vsr_io_client *entry)
+ * entry's record with a file-only one. True when the file covers the entry; a
+ * record the held transaction itself completed may have passed the staged one
+ * since base_record compared them. */
+static bool client_unstage(struct vsr_io_store *store,
+                           struct vsr_io_client *entry)
 {
     struct vsr_io_client_version *current = &entry->current;
 
@@ -1834,11 +1881,13 @@ static bool client_unstage(struct vsr_io_client *entry)
         return false;
     }
     if (entry->next_number > current->number) {
+        if (current->number == 0) {
+            store->clients_completed++;
+        }
         memset(current, 0, sizeof(*current));
         current->number = entry->next_number;
         current->op = entry->next_op;
         current->offset = entry->next_offset;
-        entry->inflight = 0;
     }
     return true;
 }
@@ -1857,7 +1906,7 @@ static void base_apply(struct vsr_io_store *store, struct vsr_id id,
     uint64_t base = sequence;
 
     if (source == BASE_FROM_RESTORE) {
-        clients_sweep(store, keep_restored);
+        clients_sweep(store, client_staged);
     }
     for (uint32_t i = 0; i < store->clients_capacity; ++i) {
         struct vsr_io_client *entry = &store->clients[i];
@@ -1869,7 +1918,7 @@ static void base_apply(struct vsr_io_store *store, struct vsr_id id,
             entry->base_offset = entry->capture_offset;
         } else {
             entry->base_offset =
-                client_unstage(entry) ? entry->next_offset : UINT64_MAX;
+                client_unstage(store, entry) ? entry->next_offset : UINT64_MAX;
             entry->next_offset = UINT64_MAX;
         }
         if (entry->current.number != 0 && entry->base_offset == UINT64_MAX &&
@@ -1958,7 +2007,6 @@ static int32_t apply_append(struct vsr_io_store *store, uint64_t sequence,
             }
             ref->previous = entry->retained;
             entry->retained = op;
-            entry->inflight = 0;
         }
         store->log_end = op + 1;
     }
@@ -2001,6 +2049,15 @@ static int32_t apply_truncate(struct vsr_io_store *store, uint64_t sequence,
     return VSR_IO_OK;
 }
 
+/* The completed clients are at most max_clients, in the core's admission, in a
+ * checkpoint and in a log: more come from a replica with another limit. */
+static int32_t clients_check(struct vsr_io_store *store)
+{
+    return store->clients_completed <= store->options.max_clients
+               ? VSR_IO_OK
+               : vsr_io_store_refuse(store, VSR_IO_STORE_REFUSED_MAX_CLIENTS);
+}
+
 static int32_t apply_clients(struct vsr_io_store *store, uint64_t sequence,
                              uint64_t offset, uint32_t length, uint32_t index,
                              const struct vsr_io_wire_change *change,
@@ -2025,6 +2082,9 @@ static int32_t apply_clients(struct vsr_io_store *store, uint64_t sequence,
         if (wire.length > store->limits.result_bytes) {
             return vsr_io_store_refuse(store, VSR_IO_STORE_REFUSED_LIMITS);
         }
+        if (wire.op > store->results_through) {
+            store->results_through = wire.op;
+        }
         entry = client_get(store, client);
         if (entry == NULL) {
             return vsr_io_store_refuse(store, VSR_IO_STORE_REFUSED_MAX_CLIENTS);
@@ -2038,6 +2098,9 @@ static int32_t apply_clients(struct vsr_io_store *store, uint64_t sequence,
             }
             continue;
         }
+        if (entry->current.number == 0) {
+            store->clients_completed++;
+        }
         memset(&entry->current, 0, sizeof(entry->current));
         entry->current.number = wire.number;
         entry->current.op = wire.op;
@@ -2046,10 +2109,9 @@ static int32_t apply_clients(struct vsr_io_store *store, uint64_t sequence,
         entry->current.length = length;
         entry->current.change = index;
         entry->current.index = i;
-        entry->inflight = 0;
     }
     store->clients_sequence = sequence;
-    return VSR_IO_OK;
+    return clients_check(store);
 }
 
 static int32_t apply_hard_state(struct vsr_io_store *store,
@@ -2095,7 +2157,10 @@ static int32_t apply_publish(struct vsr_io_store *store, uint64_t sequence,
         store->client_base_id = checkpoint.id;
         base_mark(store, sequence);
     }
-    return VSR_IO_OK;
+    if (checkpoint.op > store->results_through) {
+        store->results_through = checkpoint.op;
+    }
+    return clients_check(store);
 }
 
 static int32_t apply_restore(struct vsr_io_store *store, uint64_t sequence,
@@ -2123,15 +2188,19 @@ static int32_t apply_restore(struct vsr_io_store *store, uint64_t sequence,
         }
         trims_record(store, sequence, begin);
     }
-    /* Nothing is staged when no file was loaded, and only entries in flight
-     * stay: a witness installs only the anchor and the protocol indexes;
-     * recovery replaying loads the anchor's file after the scan. */
+    /* Nothing is staged when no file was loaded, and no entry stays: a witness
+     * installs only the anchor and the protocol indexes; recovery replaying
+     * loads the anchor's file after the scan. */
     base_apply(store, checkpoint.id, sequence, sequence, BASE_FROM_RESTORE);
+    store->results_through = checkpoint.op;
     if (store->base_state == BASE_LOADED &&
         id_equal(store->base_id, checkpoint.id)) {
         store->base_state = BASE_NONE;
     }
-    status = retained_rebuild(store);
+    status = clients_check(store);
+    if (status == VSR_IO_OK) {
+        status = retained_rebuild(store);
+    }
     store->reindexed = sequence;
     store->restored = sequence;
     return status;
@@ -2338,6 +2407,7 @@ static bool base_hold(struct vsr_io_store *store,
 static void flush_request(struct vsr_io_store *store);
 static bool reclaim_pending(const struct vsr_io_store *store);
 static uint64_t readers_floor(const struct vsr_io_store *store);
+static bool growth_due(const struct vsr_io_store *store);
 
 /* True while a freed slot waits for the superblock write that lets it be
  * reused. */
@@ -2405,6 +2475,193 @@ static bool versions_hold(struct vsr_io_store *store,
     return true;
 }
 
+/* The log as it will be once the STOREs held so far are packed. */
+struct log_ahead {
+    uint64_t end;       /* log_end */
+    uint64_t results;   /* Results are stored through this op. */
+    uint64_t committed; /* The commitment stored. */
+    uint64_t bytes;     /* What those STOREs take. */
+    uint32_t role;      /* enum vsr_member_role */
+};
+
+static void change_ahead(const struct vsr_change *change,
+                         struct log_ahead *ahead)
+{
+    switch ((enum vsr_change_type)change->type) {
+    case VSR_STORE_APPEND:
+        ahead->end = change->first + change->count;
+        return;
+    case VSR_STORE_TRUNCATE:
+        if (change->first < ahead->end) {
+            ahead->end = change->first;
+        }
+        return;
+    case VSR_STORE_CLIENTS: {
+        const struct vsr_client_record *records = change->data;
+
+        for (uint32_t i = 0; i < change->count; ++i) {
+            if (records[i].op > ahead->results) {
+                ahead->results = records[i].op;
+            }
+        }
+        return;
+    }
+    case VSR_STORE_HARD_STATE: {
+        const struct vsr_hard_state *hard = change->data;
+
+        ahead->role = hard->role;
+        ahead->committed = hard->committed;
+        return;
+    }
+    case VSR_STORE_PUBLISH_CHECKPOINT:
+    case VSR_STORE_RESTORE_CHECKPOINT: {
+        const struct vsr_checkpoint *checkpoint = change->data;
+
+        if (change->type == VSR_STORE_RESTORE_CHECKPOINT) {
+            ahead->results = checkpoint->op; /* Those above it go. */
+            if (checkpoint->op >= ahead->end) {
+                ahead->end = checkpoint->op + 1;
+            }
+        } else if (checkpoint->op > ahead->results) {
+            ahead->results = checkpoint->op;
+        }
+        return;
+    }
+    case VSR_STORE_TRIM:
+    case VSR_STORE_IDENTITY:
+    default:
+        return;
+    }
+}
+
+static struct log_ahead log_ahead(const struct vsr_io_store *store)
+{
+    struct log_ahead ahead = {store->log_end, store->results_through,
+                              store->hard.committed, 0, store->hard.role};
+
+    for (uint32_t i = 0; i < store->stores_count; ++i) {
+        const struct vsr_io_pending_store *pending = &store->stores[ring_slot(
+            store->stores_head, i, store->limits.operations)];
+
+        ahead.bytes += round_up(pending->bytes, block_bytes(store));
+        for (uint32_t k = 0; k < pending->transaction->count; ++k) {
+            change_ahead(&pending->transaction->changes[k], &ahead);
+        }
+    }
+    return ahead;
+}
+
+/* What the log takes for sure, with no growth and no slot freed
+ * (decisions/log-room): the rest of the current segment, if it still takes a
+ * largest record, and every slot that is free or being freed. */
+static uint64_t log_takes(const struct vsr_io_store *store)
+{
+    uint64_t bytes = 0;
+
+    if (store->current != NONE) {
+        uint64_t left =
+            store->options.segment_bytes -
+            round_up(store->segments[store->current].used, block_bytes(store));
+
+        if (left >= store->max_record_bytes + block_bytes(store)) {
+            bytes = left;
+        }
+    }
+    for (uint32_t i = 0; i < store->slots; ++i) {
+        uint32_t phase = store->segments[i].phase;
+
+        if (phase == VSR_IO_SEGMENT_FREE || phase == VSR_IO_SEGMENT_FREEING ||
+            phase == VSR_IO_SEGMENT_FLUSHING) {
+            bytes += store->costs.usable;
+        }
+    }
+    return bytes;
+}
+
+/* What the log still has to take without one new entry: the records kept back,
+ * and those of the entries it holds. A full member stores a commitment and a
+ * result for each, a witness the commitment alone. */
+static uint64_t log_owes(const struct vsr_io_store *store,
+                         const struct log_ahead *ahead)
+{
+    const bool witness = ahead->role == VSR_MEMBER_WITNESS;
+    const uint64_t done = witness ? ahead->committed : ahead->results;
+    uint64_t open = ahead->end > done + 1 ? ahead->end - 1 - done : 0;
+
+    return store->costs.reserve +
+           open * (witness ? store->costs.record : store->costs.apply);
+}
+
+/* The bytes of `log_takes` that nothing claims yet. */
+static uint64_t log_left(const struct vsr_io_store *store,
+                         const struct log_ahead *ahead)
+{
+    uint64_t takes = log_takes(store);
+    uint64_t owes = ahead->bytes + log_owes(store, ahead);
+
+    return takes > owes ? takes - owes : 0;
+}
+
+uint64_t vsr_io_store_entry_room(const struct vsr_io_store *store)
+{
+    struct log_ahead ahead;
+    uint64_t rows;
+    uint64_t room;
+
+    if (store->state == VSR_IO_STORE_FAILED) {
+        return UINT64_MAX; /* The next STORE says so. */
+    }
+    if (store->state != VSR_IO_STORE_READY) {
+        return 0;
+    }
+    ahead = log_ahead(store);
+    rows = ahead.end > store->retained_begin ? ahead.end - store->retained_begin
+                                             : 0;
+    if (rows >= store->options.max_entries) {
+        return 0;
+    }
+    rows = store->options.max_entries - rows;
+    room = log_left(store, &ahead) / store->costs.entry;
+    return room < rows ? room : rows;
+}
+
+bool vsr_io_store_client_room(const struct vsr_io_store *store, uint64_t *room)
+{
+    if (store->state != VSR_IO_STORE_READY) {
+        return false;
+    }
+    for (uint32_t i = 0; i < store->stores_count; ++i) {
+        const struct vsr_store *held =
+            store->stores[ring_slot(store->stores_head, i,
+                                    store->limits.operations)]
+                .transaction;
+
+        for (uint32_t k = 0; k < held->count; ++k) {
+            if (held->changes[k].type == VSR_STORE_APPEND) {
+                return false;
+            }
+        }
+    }
+    *room = store->clients_count < store->options.max_clients
+                ? store->options.max_clients - store->clients_count
+                : 0;
+    return true;
+}
+
+/* Whether the log is to grow before a STORE waits for it: it will take no entry
+ * once another slot's worth is gone, and it may have more slots. */
+static bool growth_due(const struct vsr_io_store *store)
+{
+    struct log_ahead ahead;
+
+    if (store->state != VSR_IO_STORE_READY ||
+        store->slots >= store->options.max_segments) {
+        return false;
+    }
+    ahead = log_ahead(store);
+    return log_left(store, &ahead) < store->costs.usable + store->costs.entry;
+}
+
 /* Fails the head STORE (which `pending` is) with `status` and fences the
  * store: a non-OK STORE completion fences the replica (vsr.h). */
 static void store_abort(struct vsr_io_store *store,
@@ -2419,11 +2676,12 @@ static void store_abort(struct vsr_io_store *store,
     store_fail(store, status);
 }
 
-/* The STORE that wanted a growth found a slot: one that is not out, and that
- * failed maybe, is not asked for again. */
+/* A growth that is not out, and that failed maybe, is not asked for again once
+ * no STORE is held for it and the log has room without it. */
 static void growth_drop(struct vsr_io_store *store)
 {
-    if (store->growth == GROWTH_ALLOCATING && store->file_op != FILE_GROW) {
+    if (store->growth == GROWTH_ALLOCATING && store->file_op != FILE_GROW &&
+        store->growth_wanted == 0 && !growth_due(store)) {
         store->growth = GROWTH_NONE;
         store->growth_failed = TRY_OK;
         wait_clear(store, VSR_IO_STORE_WAIT_GROWTH);
@@ -3281,9 +3539,9 @@ static void file_done(struct vsr_io_store *store, uint32_t op, uint64_t cookie,
         return;
     case FILE_GROW:
         if (result < 0) {
-            if (store->growth_wanted == 0 &&
+            if (store->growth_wanted == 0 && !growth_due(store) &&
                 vsr_io_store_fault(result) != VSR_IO_STORE_FAULT_ERROR) {
-                growth_drop(store); /* The STORE took a slot that freed. */
+                growth_drop(store); /* Slots freed meanwhile. */
                 return;
             }
             try_failed(store, VSR_IO_STORE_WAIT_GROWTH, &store->growth_failed,
@@ -4298,8 +4556,7 @@ static void creation_listed(struct vsr_io_store *store)
     }
 }
 
-/* Forgets all that was read of a log, which a new one then starts without;
- * only the clients of REQUESTs admitted meanwhile stay in the table. */
+/* Forgets all that was read of a log, which a new one then starts without. */
 static void log_forget(struct vsr_io_store *store)
 {
     uint64_t load_op = store->recovery.load_op;
@@ -4328,6 +4585,7 @@ static void log_forget(struct vsr_io_store *store)
     store->client_base_pending = 0;
     memset(&store->client_base_id, 0, sizeof(store->client_base_id));
     store->clients_sequence = 0;
+    store->results_through = 0;
     store->reindexed = 0;
     store->restored = 0;
     store->base_state = BASE_NONE;
@@ -4347,18 +4605,10 @@ static void log_forget(struct vsr_io_store *store)
     store->versions_count = 0;
     store->trims_head = 0;
     store->trims_count = 0;
-    for (uint32_t i = 0; i < store->clients_capacity; ++i) {
-        struct vsr_io_client *entry = &store->clients[i];
-
-        if (id_zero(entry->id)) {
-            continue;
-        }
-        memset(&entry->current, 0, sizeof(entry->current));
-        entry->base_offset = UINT64_MAX;
-        entry->next_offset = UINT64_MAX;
-        entry->retained = 0;
-    }
-    clients_sweep(store, keep_nonempty);
+    memset(store->clients, 0,
+           store->clients_capacity * sizeof(store->clients[0]));
+    store->clients_count = 0;
+    store->clients_completed = 0;
 }
 
 /* RECOVER of a damaged log, or of none: the clients files of the directory,
@@ -4726,6 +4976,7 @@ static int32_t recovery_install(struct vsr_io_store *store,
     store->retained_begin = fixed->log_begin;
     store->client_base = fixed->client_base;
     store->client_base_id = store->anchor.id;
+    store->results_through = store->anchor.op;
     r->sequence = fixed->last_sequence;
     r->run = fixed->run;
     r->record_run = fixed->run;
@@ -5290,7 +5541,10 @@ static void recovery_base_done(struct vsr_io_store *store, int32_t status)
         recovery_end(store, status, VSR_IO_STORE_DAMAGED_CLIENTS);
         return;
     }
-    status = retained_rebuild(store);
+    status = clients_check(store);
+    if (status == VSR_IO_OK) {
+        status = retained_rebuild(store);
+    }
     if (status != VSR_IO_OK) {
         recovery_fail(store, status);
         return;
@@ -6159,6 +6413,24 @@ static uint64_t wait_deadline(const struct vsr_io_store *store)
     return first;
 }
 
+/* Frees the slots that a load, a capture or a write kept until it ended, and
+ * asks for a growth that is due. A log without room can't leave either to the
+ * next STORE: the core may send none until there is room. It then asks too for
+ * the flush that a floor term waits for (decisions/freeing-floor). */
+static void room_make(struct vsr_io_store *store)
+{
+    vsr_io_store_free_segments(store);
+    if (store->growth == GROWTH_NONE && growth_due(store)) {
+        store->growth = GROWTH_ALLOCATING;
+    } else {
+        growth_drop(store);
+    }
+    if (reclaim_pending(store) && store->written > store->flushed &&
+        vsr_io_store_entry_room(store) == 0) {
+        flush_request(store);
+    }
+}
+
 void vsr_io_store_poll(struct vsr_io *io, uint32_t replica, uint64_t now)
 {
     struct vsr_io_replica *owner = &io->replicas[replica];
@@ -6214,6 +6486,9 @@ void vsr_io_store_poll(struct vsr_io *io, uint32_t replica, uint64_t now)
         syncs_settle(store);
     }
     ops_drain(store);
+    if (store->state == VSR_IO_STORE_READY) {
+        room_make(store);
+    }
     /* In durable mode the sync delay has a handle of its own. */
     flush = replicated(store)
                 ? vsr_io_store_deadline(store)
@@ -6278,6 +6553,7 @@ void vsr_io_store_status(const struct vsr_io_store *store,
         (uint64_t)store->slots * store->options.segment_bytes;
     status->entries = (uint32_t)(store->log_end - store->log_begin);
     status->clients = store->clients_count;
+    status->room = store->room;
     status->error = store->error;
     status->refused = store->refused;
     status->damaged = store->damaged;
@@ -6457,40 +6733,8 @@ void vsr_io_store_free_segments(struct vsr_io_store *store)
 }
 
 /* -------------------------------------------------------------------------
- * Admission, captures and base files
+ * Captures and base files
  * ---------------------------------------------------------------------- */
-
-bool vsr_io_store_admit(struct vsr_io_store *store, struct vsr_id client)
-{
-    struct vsr_io_client *entry;
-
-    if (store == NULL || id_zero(client)) {
-        return false;
-    }
-    if (client_find(store, client) != NULL) {
-        return true;
-    }
-    entry = client_insert(store, client);
-    if (entry == NULL) {
-        return false;
-    }
-    entry->inflight = 1;
-    return true;
-}
-
-void vsr_io_store_replied(struct vsr_io_store *store, struct vsr_id client)
-{
-    struct vsr_io_client *entry;
-
-    if (store == NULL) {
-        return;
-    }
-    entry = client_find(store, client);
-    if (entry != NULL) {
-        entry->inflight = 0;
-        client_prune(store, entry);
-    }
-}
 
 uint32_t vsr_io_store_snapshot_clients(struct vsr_io_store *store,
                                        struct vsr_io_client_snapshot *out,
