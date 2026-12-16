@@ -486,6 +486,11 @@ under NEW or JOIN, and a log with no records recovers as `NOT_FOUND`
      content contradicts the log end the recovery with the status
      `index_apply` returns: `CORRUPT`, or `FAILED` for an index at
      capacity.
+   - After each such record the store names no older revision. It clears the
+     op ring below `log_begin` and drops the versions, as a RECLAIM of the
+     record's sequence would (decisions/truncate-waits-for-versions). Ops
+     truncated or trimmed long ago, in a segment not yet freed, thus take no
+     room from the records after them.
    - A record that straddles the end of the chunk is read again from its
      block, when that makes progress and the slot has the bytes.
    - Anything else at the position is first read once more from its block

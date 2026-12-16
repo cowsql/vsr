@@ -54,7 +54,8 @@ It is a sans-IO planner, like the rest of the I/O layer:
    waiting when no growth is possible, no slot waits for its superblock or
    flush, and no RECLAIM or base term waits for the media. It fails so
    even when a capture or a queued load is what keeps the slot
-   (open/store-slot-fail-transient-holds).
+   (open/store-slot-fail-transient-holds). A hold for rows of the versions
+   table ends at a RECLAIM (decisions/truncate-waits-for-versions).
 7. **A written block is never rewritten**
    (decisions/blocks-never-rewritten). Every write starts at a block
    boundary and covers whole blocks, the last one padded. A write is never
@@ -69,7 +70,8 @@ It is a sans-IO planner, like the rest of the I/O layer:
 10. **The op ring holds the current version of every op in
     `[retained_begin, log_end)` that has one.** The ops a RESTORE skips
     have none. The versions table holds every version a TRUNCATE removed,
-    until the applied RECLAIM passes it.
+    until the applied RECLAIM passes it. A recovered store starts with
+    `retained_begin` at `log_begin` and no version.
 11. **The client table holds at most `max_clients` entries**, in-flight
     ones included (decisions/admission-in-flight-flag). A client's
     completed record never moves back to a lower request number.
@@ -207,11 +209,13 @@ fences.
 The queue then drains from its head while the store is `READY`. A STORE
 is held at the first of these checks that fails:
 
-1. **Base file.** A RESTORE, or a PUBLISH of a snapshot that is neither
+1. **Versions.** A TRUNCATE may remove more ops than the versions table
+   has free rows (decisions/truncate-waits-for-versions).
+2. **Base file.** A RESTORE, or a PUBLISH of a snapshot that is neither
    the latest capture nor the current base, waits for its clients file.
    It does so only when the replica's role after the transaction is FULL
    (decisions/base-files).
-2. **Segment fit.** The record, with the pad that closes the ring's last
+3. **Segment fit.** The record, with the pad that closes the ring's last
    block before a wrap, may not fit the current segment. The segment is
    then sealed, and the store looks for a slot in this order:
    - a free one;
@@ -224,7 +228,7 @@ is held at the first of these checks that fails:
    way, no slot is `FREEING` or `FLUSHING`, and no RECLAIM or base term
    waits for the media, the STORE fails `FAILED` instead
    (decisions/freeing-floor, open/store-slot-fail-transient-holds).
-3. **Written floor.** The whole packing is simulated without touching the
+4. **Written floor.** The whole packing is simulated without touching the
    ring (`pack_end`):
    - the seal's pad;
    - the next header, at a block boundary, after a possible wrap;
@@ -235,7 +239,7 @@ is held at the first of these checks that fails:
    `cache_bytes`. The written floor is the start of the oldest write not
    complete: `issued` when no write is out, and `head` in memory-only
    mode. No lease moves it (decisions/hot-load-copies).
-4. **Write-behind.** The STORE is held while `head` minus the written
+5. **Write-behind.** The STORE is held while `head` minus the written
    floor exceeds `write_behind_bytes`. The check comes before the record
    is packed, so unwritten bytes exceed `write_behind_bytes` by at most
    what one STORE packs: its record and pad and, at a seal, the seal's pad
@@ -330,8 +334,8 @@ order, and `durable` becomes the largest sequence acknowledged.
   - by creation, after the first header;
   - by freeing, after a superblock write;
   - by a completed superblock write that raised the floor, while `READY`;
-  - by a STORE held for a slot, while a RECLAIM or base term waits for
-    the media and `written > flushed`.
+  - by a STORE held for a slot or for versions, while a RECLAIM or base
+    term waits for the media and `written > flushed`.
 
   A flush that was out when the request came is followed by another.
 - **Replicated write-behind.** The core issues no SYNC in
@@ -360,7 +364,7 @@ descriptor against the record's length first, then applies each change:
 | Change | Effect |
 | --- | --- |
 | APPEND | An empty change or a zero `first` is `CORRUPT`. Each entry must be the next op at `log_end`. Its op ring slot takes the version; a slot holding another op means an unreclaimed revision still names it: `FAILED`. A client's entry links `previous` to the client's retained op, becomes the retained op, and clears the in-flight flag. The client entry is created when absent. |
-| TRUNCATE | A zero `first`, or one below `log_begin`, is `CORRUPT`. From `log_end - 1` down to `first`, each version moves to the versions table with `truncated` set to the sequence (table full: `FAILED`) and leaves the ring. A client whose retained op it was falls back to `previous` when that op is still current and at or above `log_begin`, else to none. |
+| TRUNCATE | A zero `first`, or one below `log_begin`, is `CORRUPT`. From `log_end - 1` down to `first`, each version moves to the versions table, whose rows the STORE waited for, with `truncated` set to the sequence, and leaves the ring. A client whose retained op it was falls back to `previous` when that op is still current and at or above `log_begin`, else to none. |
 | CLIENTS | An empty change is `CORRUPT`. Per record: a zero id or number is `CORRUPT`. A greater number replaces the client's record and clears the in-flight flag; an equal number with another op is `CORRUPT`; a lower number is ignored. |
 | HARD_STATE | Decoded into the hard-state copy. |
 | PUBLISH | The anchor is replaced, its manifest copied out of the ring. The latest capture becomes the base at the capture's sequence, through the capture's offsets, and a loaded base file at this sequence, through its own. Any other snapshot than the current base becomes the base at this sequence, the entries' offsets unchanged: a witness keeps no records, and recovery loads the file after its scan. |
@@ -569,9 +573,9 @@ A CLIENT record whose id is not the load's is `CORRUPT`.
   in-memory disk. The disk checks alignment and registered regions,
   asserts that no block is written twice, and can tear and lose writes.
   The cases cover:
-  - the checks, creation, packing and the holds (write-behind, the written
-    floor, slots), and a STORE that passes over the records of a hot result
-    still held;
+  - the checks, creation, packing and the holds (versions, write-behind, the
+    written floor, slots), and a STORE that passes over the records of a hot
+    result still held;
   - the wrap and seal edges, SYNC in both modes, the sync delay, growth,
     the idle superblock and replicated flushing;
   - write errors under both policies;
@@ -607,8 +611,6 @@ A CLIENT record whose id is not the load's is `CORRUPT`.
   (open/store-reclaim-flush-cadence).
 - `vsr_io_store_status.durable` counts SYNCs only
   (open/store-status-durable-replicated).
-- The versions table is sized like the op ring
-  (open/store-versions-sized-like-op-ring).
 - A PUBLISH of the latest capture relies on no capture overlapping it
   (open/store-publish-capture-offsets).
 - A STORE that needs a slot fails while a capture or a queued load keeps
