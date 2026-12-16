@@ -201,21 +201,22 @@ struct vsr_io_clients_reader {
     uint32_t slab;        /* Staging slab: the bytes not yet parsed. */
     uint32_t filled;      /* Bytes in the slab. */
     uint32_t consumed;    /* Bytes of the slab already parsed. */
-    uint32_t stage;       /* header, records, trailer, done, failed */
+    uint32_t stage;       /* header, records, trailer, done, failed, long */
     uint32_t purpose;     /* 0 base load, 1 fetch verification */
     uint64_t file_offset; /* File offset of the slab's first byte. */
     uint64_t file_size;   /* UINT64_MAX until known. */
     uint32_t expected;    /* Records announced by the header. */
     uint32_t seen;
-    uint32_t digest; /* CRC32C of the header and of each record
+    uint32_t digest;    /* CRC32C of the header and of each record
                              parsed, without its own CRC: the trailer's. */
-    uint32_t reserved;
-    uint64_t sequence; /* Base sequence to install at the end. */
-    int32_t status;    /* Parse failure status, or OK. */
-    uint32_t stream;   /* Library stream index for FETCH, or NONE. */
-    uint32_t reads;    /* Base load: reads in flight (0 or 1). FETCH: 1
+    uint32_t long_crc;  /* Of a record above result_bytes, so far. */
+    uint64_t long_left; /* Its bytes before its CRC not yet covered. */
+    uint64_t sequence;  /* Base sequence to install at the end. */
+    int32_t status;     /* Parse failure status, or OK. */
+    uint32_t stream;    /* Library stream index for FETCH, or NONE. */
+    uint32_t reads;     /* Base load: reads in flight (0 or 1). FETCH: 1
                           until the .tmp's open succeeded. */
-    uint64_t stat[32]; /* struct statx scratch. */
+    uint64_t stat[32];  /* struct statx scratch. */
 };
 
 /* A chunk of the fetch stream held until its write completed. */

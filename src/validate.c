@@ -703,7 +703,7 @@ static int complete(struct vsr_validation *v, const struct vsr_event *event,
                     const struct vsr_op *operation)
 {
     if (operation == NULL || event->id != operation->id || event->id == 0 ||
-        event->status < VSR_IO_OK || event->status > VSR_IO_CANCELLED ||
+        event->status < VSR_IO_OK || event->status > VSR_IO_REFUSED ||
         operation->type >= VSR_OP_RELEASE) {
         return VSR_EINVAL;
     }

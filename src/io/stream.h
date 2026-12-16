@@ -215,7 +215,7 @@ uint64_t vsr_io_streams_handle(const struct vsr_io_streams *streams,
  * an OPEN source stream, malformed buffers, or a caller stream's FILE range
  * on one of the engine's file slots (decisions/caller-file-slots), AGAIN while
  * stream_window writes are queued (resubmit after a WRITTEN). close is
- * EINVAL for a status outside enum vsr_io_status (the END frame's decoder
+ * EINVAL for a status outside OK to CANCELLED (the END frame's decoder
  * refuses it); it is OK once per accepted stream, OPEN or ended under the
  * caller (lost, timed out, cancelled, a file read failed) with its END op
  * still to come, and EINVAL after the caller's own close or refusal and

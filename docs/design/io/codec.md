@@ -135,7 +135,7 @@ supplies.
   - an entry's `type` is an `enum vsr_request_type`;
   - a member's `role` is an `enum vsr_member_role`;
   - a HELLO's `handshake` is an `enum vsr_io_handshake_mode`;
-  - a stream end's `status` is an `enum vsr_io_status`.
+  - a stream end's `status` is an `enum vsr_io_status` up to CANCELLED.
 
   Renumbering one of these enums changes the wire.
 - `VSR_IO_WIRE_VERSION` (`include/vsr-io.h`, 2) versions the frame and
@@ -296,8 +296,9 @@ much with them:
 - `vsr_io_codec_get_record` reads a header and reports a record, a PAD, or
   the end (zero fill, a foreign magic, or too few bytes for a header). For
   a record it checks the header CRC, a count of 1 to
-  `VSR_MAX_STORE_CHANGES`, and a length that is a multiple of 8, holds the
-  descriptors and is within the limit it is given. For a PAD it checks
+  `VSR_MAX_STORE_CHANGES`, and a length that is a multiple of 8 and holds
+  the descriptors. A length above the limit it is given is `VSR_ELIMIT`,
+  with the header, which its CRC vouches for. For a PAD it checks
   only a length of at least 8 that is a multiple of 8, since no CRC covers
   a PAD. `vsr_io_codec_check_record` checks the payload CRC over the rest
   of the record.
@@ -316,9 +317,11 @@ much with them:
   its padded result. It checks neither the padding nor `result_bytes`,
   because its callers check the bytes' CRC first.
 - `vsr_io_codec_put_superblock` writes one block, whose bytes past the
-  structure are zero. `_get_superblock` refuses a block shorter than the
-  structure, and checks the magic, the format, the CRC, the zero reserved
-  field and the zero rest of the block.
+  structure are zero. `_get_superblock` refuses fewer bytes than the
+  structure, and checks the magic and the CRC, which every format has in the
+  same place. It returns any format for the store to judge. In this one it
+  also checks the zero reserved field and the zeros up to the end of the
+  block that the structure names, as far as the bytes go.
 - `vsr_io_codec_put_segment` writes the fixed part, the state and a CRC
   over all the bytes before it, then zeroes the rest of the header area. It
   derives the flags: STATE when an identity is given, ANCHOR when a
@@ -329,7 +332,8 @@ much with them:
   only with STATE, a zero reserved field, a length that holds the fixed
   part and the CRC and fits the area, the CRC, and a zero rest of the area.
   It then decodes the state that the flags announce, which must consume
-  the bytes before the CRC exactly.
+  the bytes before the CRC exactly. When a limit alone stops it, it returns
+  `VSR_ELIMIT` with the fixed part.
 - The clients file has a 64-byte header, then records each followed by its
   own CRC32C, then a 16-byte trailer. The trailer's CRC chains over the
   header and over every record without its own CRC. The codec writes and
@@ -550,7 +554,8 @@ The codec reports and never acts: it closes nothing and frees nothing.
 - `VSR_OK` with `done` false from `emit` means the frame is not finished.
 - `vsr_io_codec_get_record` returns `VSR_OK` with the kind END for zero
   fill, a foreign magic or too few bytes. It returns `VSR_EINVAL` for a
-  record header that fails its checks. `vsr_io_codec_check_record` returns
+  record header that fails its checks, and `VSR_ELIMIT` for one that fails
+  only the limit. `vsr_io_codec_check_record` returns
   false on a payload CRC mismatch. The store decides what each means
   ([io/store-format.md](store-format.md)).
 

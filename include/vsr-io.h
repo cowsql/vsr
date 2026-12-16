@@ -791,16 +791,16 @@ struct vsr_io_link_wanted {
  * stream_window writes are queued: resubmit after a STREAM_WRITTEN);
  * STREAM_WRITTEN reports when a write's bytes are no longer read, for every
  * queued write in order, also when the stream ends early; submit
- * STREAM_CLOSE {stream, status} last, status an enum vsr_io_status (else
- * EINVAL). CLOSE is taken once, also after the stream ended under the caller
- * (connection loss, a read failure, the engine closing) until its STREAM_END
- * is emitted, while WRITE is EINVAL once the stream ended; a CLOSE or WRITE
- * racing a STREAM_END not yet polled may be EINVAL. A file range is on a
- * slot the caller owns: one of the engine's file_slots is EINVAL. The engine
- * sends caller buffers in place, with no copy of its own, and zero-copy only
- * by the send flag rule below: pool memory, or a send of at least
- * zero_copy_bytes, on a link that has not refused zero-copy. A file range is
- * read into pool slabs, stream_chunk_bytes at a time with fixed-buffer
+ * STREAM_CLOSE {stream, status} last, status an enum vsr_io_status up to
+ * VSR_IO_CANCELLED (else EINVAL). CLOSE is taken once, also after the stream
+ * ended under the caller (connection loss, a read failure, the engine closing)
+ * until its STREAM_END is emitted, while WRITE is EINVAL once the stream ended;
+ * a CLOSE or WRITE racing a STREAM_END not yet polled may be EINVAL. A file
+ * range is on a slot the caller owns: one of the engine's file_slots is
+ * EINVAL. The engine sends caller buffers in place, with no copy of its own,
+ * and zero-copy only by the send flag rule below: pool memory, or a send of
+ * at least zero_copy_bytes, on a link that has not refused zero-copy. A file
+ * range is read into pool slabs, stream_chunk_bytes at a time with fixed-buffer
  * reads, and sent chunk by chunk exactly like buffers, so no pipe or splice
  * is involved; a read error, or a file ending inside the range, ends the
  * stream with FAILED.
@@ -828,7 +828,7 @@ struct vsr_io_stream_data {
 struct vsr_io_stream_end {
     uint64_t stream; /* Requester: its cookie; source: the served handle. */
     uint64_t bytes;  /* Bytes delivered or sent before the end. */
-    int32_t status;  /* enum vsr_io_status */
+    int32_t status;  /* enum vsr_io_status, at most VSR_IO_CANCELLED */
     uint32_t reserved;
 };
 
@@ -883,7 +883,8 @@ struct vsr_io_stream_write {
 
 /* Engine-level completions and STREAM_END use enum vsr_io_status of vsr.h
  * with the same meanings: OK, RETRY for a lost connection or refused
- * stream, FAILED for a permanent error, CANCELLED when the engine closes. */
+ * stream, FAILED for a permanent error, CANCELLED when the engine closes. None
+ * is VSR_IO_REFUSED. */
 
 /* -------------------------------------------------------------------------
  * Payload pool for the caller
@@ -1023,6 +1024,23 @@ struct vsr_io_store_options {
     uint8_t reserved[5];
 };
 
+/* Why a start was refused (docs/design/io/store-open.md, "Refusals"). */
+enum vsr_io_store_refusal {
+    VSR_IO_STORE_NOT_REFUSED,
+    VSR_IO_STORE_REFUSED_USED, /* NEW or JOIN over the files of a store. */
+    VSR_IO_STORE_REFUSED_FORMAT,
+    VSR_IO_STORE_REFUSED_CLUSTER,
+    VSR_IO_STORE_REFUSED_REPLICA,
+    VSR_IO_STORE_REFUSED_DURABILITY,
+    VSR_IO_STORE_REFUSED_BLOCK_BYTES,
+    VSR_IO_STORE_REFUSED_SEGMENT_BYTES,
+    VSR_IO_STORE_REFUSED_HEADER_BLOCKS, /* The core limits it comes from. */
+    VSR_IO_STORE_REFUSED_MAX_SEGMENTS,
+    VSR_IO_STORE_REFUSED_MAX_ENTRIES,
+    VSR_IO_STORE_REFUSED_MAX_CLIENTS,
+    VSR_IO_STORE_REFUSED_LIMITS /* Another limit of the core options. */
+};
+
 struct vsr_io_store_status {
     uint64_t readable; /* Last packed transaction. */
     uint64_t written;  /* Last transaction whose write completed. */
@@ -1037,7 +1055,8 @@ struct vsr_io_store_status {
     uint32_t live_segments;
     uint32_t entries;
     uint32_t clients;
-    int32_t error; /* Last errno from the store's I/O, or zero. */
+    int32_t error;    /* Last errno from the store's I/O, or zero. */
+    uint32_t refused; /* enum vsr_io_store_refusal */
 };
 
 struct vsr_io_replica_options {

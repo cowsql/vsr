@@ -376,7 +376,7 @@ descriptor against the record's length first, then applies each change:
 
 | Change | Effect |
 | --- | --- |
-| APPEND | An empty change or a zero `first` is `CORRUPT`. Each entry must be the next op at `log_end`. Its op ring slot takes the version; a slot holding another op means an unreclaimed revision still names it: `FAILED`. A client's entry links `previous` to the client's retained op, becomes the retained op, and clears the in-flight flag. The client entry is created when absent. |
+| APPEND | An empty change or a zero `first` is `CORRUPT`. Each entry must be the next op at `log_end`. Its op ring slot takes the version; a slot holding another op means an unreclaimed revision still names it: `FAILED`, or a refusal in a recovery. A client's entry links `previous` to the client's retained op, becomes the retained op, and clears the in-flight flag. The client entry is created when absent. |
 | TRUNCATE | A zero `first`, or one below `log_begin`, is `CORRUPT`. From `log_end - 1` down to `first`, each version moves to the versions table, whose rows the STORE waited for, with `truncated` set to the sequence, and leaves the ring. A client whose retained op it was falls back to `previous` when that op is still current and at or above `log_begin`, else to none. |
 | CLIENTS | An empty change is `CORRUPT`. Per record: a zero id or number is `CORRUPT`. A greater number replaces the client's record and clears the in-flight flag; an equal number with another op is `CORRUPT`; a lower number is ignored. |
 | HARD_STATE | Decoded into the hard-state copy. |
@@ -386,8 +386,10 @@ descriptor against the record's length first, then applies each change:
 | IDENTITY | Only once, in sequence 1, else `CORRUPT`. The superblock is rewritten to carry it. |
 
 A change that contradicts the log, or of an unknown type, is `CORRUPT`,
-and an index at capacity is `FAILED`. The empty log takes its bounds from
-the first APPEND, TRIM or RESTORE. TRUNCATE, a TRIM that moves
+and an index at capacity is `FAILED`, or a refusal in a recovery
+(`vsr_io_store_refuse`, [store-open.md](store-open.md) "Refusals"). The
+empty log takes its bounds from the first APPEND, TRIM or RESTORE.
+TRUNCATE, a TRIM that moves
 `log_begin`, and RESTORE set `reindexed`, and RESTORE sets `restored`. An
 entry left with no record, no retained op, no in-flight flag and nothing
 staged is deleted.
@@ -586,7 +588,7 @@ A CLIENT record whose id is not the load's is `CORRUPT`.
   read that leaves a record incomplete, or a header, sequence or CRC that
   doesn't match, is `CORRUPT`. Neither fences the store.
 - **Base load**: `base_resume` with a non-OK status fails the held
-  transaction with that status and fences.
+  transaction with that status, `REFUSED` as `FAILED`, and fences.
 
 ## Tests
 

@@ -84,7 +84,8 @@ enum reader_stage {
     STAGE_RECORDS,
     STAGE_TRAILER,
     STAGE_DONE,
-    STAGE_FAILED
+    STAGE_FAILED,
+    STAGE_LONG /* A record above result_bytes, on to its CRC. */
 };
 
 enum reader_purpose { PURPOSE_LOAD, PURPOSE_FETCH };
@@ -974,6 +975,19 @@ static void reader_fail(struct vsr_io_clients_reader *r, int32_t status)
     r->status = status;
 }
 
+/* The verdict on content above a limit whose CRC is good: a recovery is
+ * refused (store-open.md, "Refusals"); to a running replica, which wrote or
+ * verified the file under these limits, it is damage. */
+static void reader_limit(struct vsr_io_replica *rep,
+                         struct vsr_io_clients_reader *r, uint32_t refusal)
+{
+    bool recovery = r->purpose == PURPOSE_LOAD &&
+                    rep->store.state == VSR_IO_STORE_RECOVERING;
+
+    reader_fail(r, recovery ? vsr_io_store_refuse(&rep->store, refusal)
+                            : VSR_IO_CORRUPT);
+}
+
 /* Parses what the slab holds; stops when more bytes are needed, at the
  * end, or on a failure (r->status). */
 static void reader_parse(struct vsr_io *io, struct vsr_io_replica *rep,
@@ -1000,9 +1014,12 @@ static void reader_parse(struct vsr_io *io, struct vsr_io_replica *rep,
                 header.snapshot_hi != entry->id.hi ||
                 header.snapshot_lo != entry->id.lo ||
                 header.cluster_hi != rep->options.cluster.hi ||
-                header.cluster_lo != rep->options.cluster.lo ||
-                header.count > s->max_clients) {
+                header.cluster_lo != rep->options.cluster.lo) {
                 reader_fail(r, VSR_IO_CORRUPT);
+                return;
+            }
+            if (header.count > s->max_clients) {
+                reader_limit(rep, r, VSR_IO_STORE_REFUSED_MAX_CLIENTS);
                 return;
             }
             r->expected = header.count;
@@ -1026,6 +1043,19 @@ static void reader_parse(struct vsr_io *io, struct vsr_io_replica *rep,
                 }
                 limit = r->file_size - SNAPSHOT_TRAILER_BYTES - position;
             }
+            if (r->purpose == PURPOSE_LOAD && avail >= SNAPSHOT_RECORD_HEADER) {
+                uint32_t length = get_u32(at + SNAPSHOT_RECORD_LENGTH_AT);
+                uint64_t covered = SNAPSHOT_RECORD_HEADER + (uint64_t)length +
+                                   padding_of(length);
+
+                if (length > rep->store.limits.result_bytes &&
+                    covered + sizeof(uint32_t) <= limit) {
+                    r->long_left = covered;
+                    r->long_crc = 0;
+                    r->stage = STAGE_LONG;
+                    continue;
+                }
+            }
             rc = record_at(at, avail, &rep->store.limits, limit, &wire, &total);
             if (rc == RECORD_MORE) {
                 return;
@@ -1038,8 +1068,11 @@ static void reader_parse(struct vsr_io *io, struct vsr_io_replica *rep,
                 int b = vsr_io_store_base_record(&rep->store, &wire, position);
 
                 if (b != VSR_OK) {
-                    reader_fail(r, b == VSR_ELIMIT ? VSR_IO_FAILED
-                                                   : VSR_IO_CORRUPT);
+                    reader_fail(r, b == VSR_ELIMIT
+                                       ? vsr_io_store_refuse(
+                                             &rep->store,
+                                             VSR_IO_STORE_REFUSED_MAX_CLIENTS)
+                                       : VSR_IO_CORRUPT);
                     return;
                 }
             }
@@ -1047,6 +1080,23 @@ static void reader_parse(struct vsr_io *io, struct vsr_io_replica *rep,
             r->digest =
                 vsr_io_crc32c(r->digest, at, (size_t)total - sizeof(uint32_t));
             r->consumed += (uint32_t)total;
+        } else if (r->stage == STAGE_LONG) {
+            /* Only the CRC behind it vouches for its length. The file holds
+             * all of it, over as many slabs as it takes. */
+            uint64_t take = avail < r->long_left ? avail : r->long_left;
+
+            r->long_crc = vsr_io_crc32c(r->long_crc, at, (size_t)take);
+            r->long_left -= take;
+            r->consumed += (uint32_t)take;
+            if (r->long_left > 0 || avail - take < sizeof(uint32_t)) {
+                return;
+            }
+            if (get_u32(at + take) == r->long_crc) {
+                reader_limit(rep, r, VSR_IO_STORE_REFUSED_LIMITS);
+            } else {
+                reader_fail(r, VSR_IO_CORRUPT);
+            }
+            return;
         } else if (r->stage == STAGE_TRAILER) {
             struct vsr_io_cursor cursor;
             uint32_t count = 0;

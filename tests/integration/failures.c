@@ -377,6 +377,13 @@ static struct fixture replaying(void)
     return f;
 }
 
+/* REFUSED is the RECOVERY load's alone: any other LOAD ended with it
+ * failed. */
+static int counts_as(int code)
+{
+    return code == VSR_IO_REFUSED ? VSR_IO_FAILED : code;
+}
+
 /* "LOAD | Retry transient unavailability; ... unexpected absence, or
  * permanent failure fences storage": the retained log named by the replay
  * LOAD_LOG cannot be absent, so NOT_FOUND is fatal like CORRUPT, FAILED and
@@ -410,7 +417,8 @@ static void log_load_status(int code)
         CHECK(status(node).applied == 3);
         CHECK(status(node).failure.code == VSR_FAILURE_NONE);
     } else {
-        check_failed(node, VSR_FAILURE_STORAGE, first, VSR_OP_LOAD, code);
+        check_failed(node, VSR_FAILURE_STORAGE, first, VSR_OP_LOAD,
+                     counts_as(code));
         stop_and_drain(&f, node);
     }
     finish(&f);
@@ -485,7 +493,8 @@ static void route_load_status(uint32_t type, int code)
         CHECK(reply_for(node, 1)->status == VSR_REPLY_OK);
         CHECK(status(node).applied == 1);
     } else {
-        check_failed(node, VSR_FAILURE_STORAGE, first, VSR_OP_LOAD, code);
+        check_failed(node, VSR_FAILURE_STORAGE, first, VSR_OP_LOAD,
+                     counts_as(code));
         stop_and_drain(&f, node);
     }
     finish(&f);
@@ -762,12 +771,12 @@ int main(int argc, char **argv)
             recovery_identity((enum identity_case)which);
     }
     if (selected(argc, argv, "log")) {
-        for (int code = VSR_IO_RETRY; code <= VSR_IO_CANCELLED; code++)
+        for (int code = VSR_IO_RETRY; code <= VSR_IO_REFUSED; code++)
             log_load_status(code);
         log_load_inconsistent();
     }
     if (selected(argc, argv, "route")) {
-        for (int code = VSR_IO_RETRY; code <= VSR_IO_CANCELLED; code++) {
+        for (int code = VSR_IO_RETRY; code <= VSR_IO_REFUSED; code++) {
             route_load_status(VSR_LOAD_CLIENT, code);
             route_load_status(VSR_LOAD_REQUEST, code);
         }

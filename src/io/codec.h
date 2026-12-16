@@ -240,9 +240,11 @@ void vsr_io_codec_put_pad(unsigned char *out, uint32_t length);
 /*
  * Record scanning. get_record reads and validates a record header at the
  * cursor: magic, header CRC, a count of 1..VSR_MAX_STORE_CHANGES, a length
- * that is a multiple of 8, holds the descriptors and is within limit. A PAD
- * header needs a length of at least 8 and a multiple of 8. It reports PAD
- * and zero fill through *kind without consuming beyond the header. The
+ * that is a multiple of 8 and holds the descriptors. One above limit, alone,
+ * is ELIMIT: the kind, the header and the cursor are then as for a record
+ * within it. A PAD header needs a length of at least 8 and a multiple of 8.
+ * It reports PAD and zero fill through *kind without consuming beyond the
+ * header. The
  * payload CRC is checked by vsr_io_codec_check_record over the rest of the
  * record. get_change checks a descriptor's shape, not that its payload lies
  * inside the record. Decoders for change payloads take a cursor positioned
@@ -296,19 +298,21 @@ int vsr_io_codec_get_identity(struct vsr_io_cursor *cursor,
                               struct vsr_store_identity *identity);
 
 /* Superblock: one block. put fills the fixed part and zeroes the rest of
- * the block; get validates magic, format, CRC, a zero reserved field and a
- * zero rest of the block. */
+ * the block. get validates the magic and the CRC, whose place every format
+ * keeps, over the `size` bytes read from the copy's start on, and returns any
+ * format, which the caller judges. One of this format also has a zero reserved
+ * field and zeros to the end of its own block, as far as it was read. */
 void vsr_io_codec_put_superblock(const struct vsr_io_wire_superblock *in,
                                  unsigned char *block, uint32_t block_bytes);
-int vsr_io_codec_get_superblock(const unsigned char *block,
-                                uint32_t block_bytes,
+int vsr_io_codec_get_superblock(const unsigned char *bytes, size_t size,
                                 struct vsr_io_wire_superblock *out);
 
 /*
  * Segment header. The logical state is passed as host structs; NULL
  * identity means a fresh store (STATE clear), NULL checkpoint means no
  * anchor. put writes `header_bytes` bytes (zero after the CRC); get
- * validates and decodes the state into the region.
+ * validates and decodes the state into the region. ELIMIT is a header with a
+ * good CRC whose state is above the limits; *fixed is then filled too.
  */
 struct vsr_io_segment_state {
     const struct vsr_store_identity *identity;

@@ -48,7 +48,7 @@ What the caller may call:
   a file read failure) until its END op is emitted, when the close changes
   nothing.
 - STREAM_CLOSE is `EINVAL` after the caller's own close or refusal, once
-  the END op went out, and for a status outside `enum vsr_io_status`.
+  the END op went out, and for a status outside `OK` to `CANCELLED`.
 - STREAM_WRITE is `EINVAL` once the stream is not OPEN.
 
 Why:

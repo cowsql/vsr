@@ -317,7 +317,7 @@ therefore does not time out between its completion and that retry.
   pauses the link's receive (decisions/paused-stream-receive).
 - **Codec** ([io/codec.md](codec.md)). It puts and decodes the
   STREAM_REQUEST, STREAM_CHUNK and STREAM_END bodies and the library
-  request. Its END decoder refuses a status outside `enum vsr_io_status`,
+  request. Its END decoder refuses a status outside `OK` to `CANCELLED`,
   which is why STREAM_CLOSE refuses one too.
 - **Snapshots** ([io/snapshot.md](snapshot.md)). Three direct calls
   carry library streams (decisions/snapshot-stream-hooks):
@@ -382,7 +382,7 @@ What the caller may still call:
   stream is OPEN, and after the engine ended it under the caller until its
   END op is emitted, when the close changes nothing. It is `EINVAL` after
   the caller's own close or refusal, once the END op went out, and for a
-  status outside `enum vsr_io_status`.
+  status outside `OK` to `CANCELLED`.
 - STREAM_WRITE is `EINVAL` once the stream is not OPEN.
 - After a loss the stream is freed right after its END op. A CLOSE or
   WRITE racing the unread op finds no stream and is `EINVAL`

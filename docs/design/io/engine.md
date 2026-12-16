@@ -310,7 +310,7 @@ then every STORE, then SYNC and RECLAIM, then the rest in emission order
 | Op | Route |
 | --- | --- |
 | SEND | `vsr_io_links_send`. `RETRY`: completed RETRY later. OK: the link module completes it through the internal ring (decisions/send-queue-rules), or RETRY later if a newer SEND evicts it from the node's queue |
-| LOAD RECOVERY | `vsr_io_store_open` with the replica's start mode; FAILED later when the store is already open |
+| LOAD RECOVERY | `vsr_io_store_open` with the replica's start mode and identity; FAILED later when the store is already open |
 | LOAD, STORE, SYNC, RECLAIM | the store; completions come through `vsr_io_store_next_completion`. A malformed op (or a LOAD without data) completes FAILED later |
 | SNAPSHOT_CAPTURE, FETCH, SYNC, DROP | the snapshot module; a status it returns completes later with that status, `EINVAL` with FAILED |
 | RELEASE of an engine lease | resolved; while LEASED, the lease is freed and its slab reference dropped; otherwise counted in `releases_rejected` |

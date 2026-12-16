@@ -143,9 +143,10 @@ block 0 and copy B at the start of block 1. The rest of each block is zero.
 | 96 | `crc` | 4 | Over bytes [0, 96) |
 | 100 | `reserved` | 4 | Zero |
 
-A copy is valid when its magic, format and CRC match and its `reserved`
-field and the rest of its block are zero (`vsr_io_codec_get_superblock`).
-Recovery takes the valid copy with the greater revision.
+A copy is valid when its magic and CRC match and, in this format, its
+`reserved` field and the rest of its block are zero
+(`vsr_io_codec_get_superblock`). Recovery takes the valid copy with the
+greater revision, and refuses another format.
 
 **Creation** writes both copies in one write of two blocks: revision 1,
 run 1, start segment 1 in slot 0, `slots` equal to `segments`, floor 0 and
@@ -223,8 +224,8 @@ A header is not valid (`vsr_io_codec_get_segment`) when:
 - it has ANCHOR without STATE, another flag bit, or a nonzero `reserved`;
 - its `length` is below 84 or above the header blocks;
 - a byte after `length` is nonzero;
-- its state does not decode within the core limits, or leaves bytes before
-  the CRC.
+- its state does not decode, or leaves bytes before the CRC. One that only
+  a core limit keeps from decoding is told apart (`VSR_ELIMIT`).
 
 Recovery also requires the superblock's generation and a nonzero segment
 number.
@@ -276,9 +277,9 @@ padding. A clients file repeats these bytes (see "Clients file").
 reads its descriptors through `vsr_io_codec_get_change`.
 
 - The header is accepted only when its CRC is good, `count` is 1 to 8,
-  and `length` is a multiple of 8, at least `48 + 24 × count` and at most
-  the record limit below. Its own CRC lets the scanner trust `length`
-  before it reads the payload.
+  and `length` is a multiple of 8 and at least `48 + 24 × count`. Its own
+  CRC lets the scanner trust `length` before it reads the payload. A
+  `length` above the record limit below is told apart (`VSR_ELIMIT`).
 - A descriptor must have the shape its type requires: the `count` in the
   table, and a payload exactly when `length` is nonzero. Its offset must
   be a multiple of 8 and at least 48, and its length a multiple of 8. Each
@@ -455,10 +456,11 @@ it with `FAILED`.
 
 1. **Size.** STATX gives the file's size. The `struct statx` lands in the
    ring, which is scratch until the scan is over.
-2. **Superblocks.** READ both copies. A log whose superblock was written
-   under other options, or that has more slots than `max_segments`, is
-   refused. The store keeps the valid copy with the greater revision. The
-   log is damaged when:
+2. **Superblocks.** READ the start of the file into the ring, as much as
+   [store-open.md](store-open.md) "Refusals" says, and keep the valid copy
+   with the greater revision. A log that it says was written under other
+   options, or that has more slots than `max_segments`, is refused. The log
+   is damaged when:
    - no copy is valid;
    - `start_segment`, `generation` or `slots` is zero;
    - the file has fewer slots than the superblock names, or `start_slot`
@@ -474,8 +476,10 @@ it with `FAILED`.
    store's generation, with a nonzero number, makes the slot a candidate:
    its number, `last_sequence` and run go into the segment table, and its
    `durable_floor` raises F. Any other slot is free. The next segment
-   number is one above the greatest seen. The start slot must hold a valid
-   header of the start segment, or the log is damaged.
+   number is one above the greatest seen. The log is refused when only a
+   limit keeps the header of a segment from the start on from decoding.
+   Once every header is read, the start slot must hold a valid header of
+   the start segment, or the log is damaged.
 4. **Start state.** The start header gives the store its identity and hard
    state (when STATE is set) and its anchor (when ANCHOR is set). The
    anchor's id is also the client base's id. The header also gives
@@ -495,6 +499,11 @@ it with `FAILED`.
      successor header's run. If its run is above the last record's (above
      the start header's, for the first record), its `flushed` is at least
      the last sequence.
+   - A header with a good CRC and a length above the record limit counts by
+     itself: the log is refused when the chain would take the record.
+     Otherwise its `flushed` raises F, and the sweep goes on behind it.
+   - Under NEW and JOIN the log is refused at the first record the chain
+     takes, or before when the start header has a `last_sequence`.
    - A record the chain takes goes to the indexes through `index_apply`,
      the function a STORE uses (decisions/index-apply). The log is damaged
      when valid bytes contradict it, and refused when an index is full.
@@ -524,15 +533,16 @@ it with `FAILED`.
    number wins, its run raises the current run, and step 5 scans it. When
    there is none, every slot not yet visited is swept from its data on,
    whether it is a candidate or a free slot.
-7. **Verdicts.** The log is damaged in any of these cases:
+7. **Verdicts.** The log is refused when it has more than `max_entries`
+   ops, or when a limit keeps the core from starting from the recovered row
+   (`vsr_validate_recovered`). It is damaged in any of these cases:
+   - the core could not start from the row for another reason: a log with
+     records but no identity or hard state, for one;
    - the last replayed sequence is below F (decisions/durable-floor);
-   - the log has records but no identity or hard state;
    - the superblock carries a nonzero identity that differs from the
      replayed one;
    - some op of `[log_begin, log_end)` has no replayed entry
-     (decisions/durable-floor);
-   - the core could not start from the recovered row
-     (`vsr_validate_recovered`).
+     (decisions/durable-floor).
 
    Two kinds of slot then free, except the slot holding the last record:
    unvisited candidates (stale headers), and visited segments whose last

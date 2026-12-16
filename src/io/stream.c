@@ -1069,7 +1069,8 @@ int vsr_io_streams_close(struct vsr_io *io, uint64_t handle, int32_t status)
     struct vsr_io_stream *stream = stream_resolve(io, handle);
 
     /* The status goes out in the END frame, whose decoder refuses anything
-     * but an enum vsr_io_status (a protocol error at the requester). */
+     * but an enum vsr_io_status up to CANCELLED (a protocol error at the
+     * requester). */
     if (stream == NULL || stream->direction != VSR_IO_INBOUND ||
         status < VSR_IO_OK || status > VSR_IO_CANCELLED) {
         return VSR_EINVAL;

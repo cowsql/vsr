@@ -629,11 +629,21 @@ static void maybe_stopped(struct vsr *v)
     }
 }
 
+static bool recovery_load(const struct vsr_operation *operation)
+{
+    const struct vsr_store_read *read = operation->output.data;
+    return operation->output.type == VSR_OP_LOAD && read != NULL &&
+           read->type == VSR_LOAD_RECOVERY;
+}
+
 static uint32_t completion_failure(const struct vsr_operation *operation,
                                    int32_t status)
 {
     if (status == VSR_IO_OK) {
         return VSR_FAILURE_NONE;
+    }
+    if (status == VSR_IO_REFUSED) {
+        return VSR_FAILURE_IDENTITY; /* The RECOVERY load's alone. */
     }
     uint32_t type = operation->output.type;
     if (type >= VSR_OP_SNAPSHOT_CAPTURE && type <= VSR_OP_SNAPSHOT_DROP &&
@@ -689,6 +699,13 @@ static int admit_event(struct vsr *v, const struct vsr_event *event,
         &validation, event, operation == NULL ? NULL : &operation->output);
     if (result != VSR_OK) {
         return result;
+    }
+    struct vsr_event failed;
+    if (operation != NULL && event->status == VSR_IO_REFUSED &&
+        !recovery_load(operation)) {
+        failed = *event;
+        failed.status = VSR_IO_FAILED;
+        event = &failed;
     }
     if (event->type == VSR_EVENT_TIME && v->time_set && event->id < v->now) {
         return VSR_EINVAL;

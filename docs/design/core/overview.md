@@ -283,9 +283,10 @@ operations and failures"). CORRUPT from any snapshot operation is
 `VSR_FAILURE_STORAGE`; any non-OK APPLY or INSTALL is
 `VSR_FAILURE_APPLICATION`; any non-OK SNAPSHOT_SYNC is
 `VSR_FAILURE_SNAPSHOT`. LOAD fails storage on CORRUPT, FAILED or CANCELLED,
-and RECLAIM on CORRUPT. Every other completion reaches the protocol, which
-judges it: an unexpected NOT_FOUND from a LOAD, for one, still fences
-storage there.
+and RECLAIM on CORRUPT. REFUSED is `VSR_FAILURE_IDENTITY` for the RECOVERY
+load; admission takes it as FAILED for any other operation. Every other
+completion reaches the protocol, which judges it: an unexpected NOT_FOUND
+from a LOAD, for one, still fences storage there.
 
 ### Building and retiring operations
 

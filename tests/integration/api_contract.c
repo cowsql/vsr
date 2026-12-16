@@ -1371,7 +1371,7 @@ static void test_ownership(void)
     CHECK(step_one(in, &shaped) == VSR_EINVAL && in->update.consumed == 0);
     shaped = (struct vsr_event){VSR_EVENT_COMPLETE, VSR_IO_OK, id, NULL, lease};
     CHECK(step_one(in, &shaped) == VSR_EINVAL && in->update.consumed == 0);
-    shaped.status = VSR_IO_CANCELLED + 1;
+    shaped.status = VSR_IO_REFUSED + 1;
     shaped.lease = 0;
     CHECK(step_one(in, &shaped) == VSR_EINVAL && in->update.consumed == 0);
     CHECK(status(in).state == VSR_STATE_NORMAL);
