@@ -59,9 +59,10 @@ encodings it builds when `VSR_CODEC_CORPUS` and `VSR_CODEC_ENTRY_CORPUS` name
 directories.
 
 `tests/fuzzy/recovery` drives the random walk of `tests/unit/store` from its
-input: STOREs, SYNCs, RECLAIMs, LOADs, captures and crashes with torn writes,
-lost unflushed blocks and flipped bytes, each recovery compared with an
-independent reading of the raw image and with a model of the log. The unit
+input: STOREs, SYNCs, RECLAIMs, LOADs, captures, writes, flushes and growths
+that fail, and crashes with torn writes, lost unflushed blocks and flipped
+bytes, each recovery compared with an independent reading of the raw image and
+with a model of the log. The unit
 test runs twelve seeded walks; `./tests/unit/store SEED [BYTES]` runs the walk
 of one seed instead of the tests (its input is SEED's splitmix64 stream, so
 seeds replay under every compiler), `VSR_WALK_TRACE=1` prints every step, I/O

@@ -964,14 +964,15 @@ int vsr_io_slab_release(struct vsr_io *io, uint16_t id);
  * indexed: readable, not durable. Only SYNC waits for the write and a flush.
  * Records are packed by copy into the block-aligned registered tail ring,
  * which mirrors the file and is also the read cache; the file is opened
- * with O_DIRECT unless direct_io is zero. A written block is never
- * rewritten: every write starts at a block boundary, pads its last block,
+ * with O_DIRECT unless direct_io is zero. A written block never gets other
+ * bytes: every write starts at a block boundary, pads its last block,
  * and the next write starts at the next boundary. Each vsr_io_prepare
  * issues at most one record write per replica, from where the last one
  * ended to the end of its extent (a contiguous run of the tail ring); a
  * segment header is a write of its own; up to inflight_writes are in
  * flight. A STORE completion is held only while its record would overwrite
- * ring bytes not yet written, while unwritten bytes exceed
+ * ring bytes not yet on media (written, and flushed under
+ * VSR_IO_SYNC_FDATASYNC), while unwritten bytes exceed
  * write_behind_bytes, while it needs a segment slot
  * that is not free yet, while its TRUNCATE removes more ops than the index
  * has room to keep for the revisions not yet reclaimed, while the log is
@@ -1008,20 +1009,28 @@ int vsr_io_slab_release(struct vsr_io *io, uint16_t id);
  * An index overflow (more than max_entries ops in the log or
  * trimmed from it but retained by unreclaimed revisions, or more than
  * max_clients incarnations reached other than through vsr_io_submit) fails
- * the STORE with FAILED, which fences the replica.
+ * the STORE with FAILED, which fences the replica. So does a full log: one
+ * with every slot of max_segments in use, and nothing under way that frees
+ * one. A STORE waits for a slot while a growth, a RECLAIM or checkpoint on
+ * its way to the media, a running CAPTURE or a queued LOAD can give it one.
+ *
+ * A disk that is full or fails for now makes a running replica wait, in both
+ * durability modes; it never ends it. A write, a flush or a growth that fails
+ * with ENOMEM, EAGAIN, EMFILE, ENFILE, ENOSPC, EDQUOT, EIO, ENODATA, EILSEQ,
+ * EBADMSG or EUCLEAN, or a write that comes back short, is made again after
+ * 10 ms, then after twice as long each time, up to 1 s, without limit. After a
+ * failed flush everything since the last good one is written again first. The
+ * store keeps every byte that is not on media and drops nothing: meanwhile it
+ * takes STOREs up to write_behind_bytes unwritten, then holds them, so that
+ * the core takes no more writes, and it goes on by itself once the disk works.
+ * vsr_io_store_status.waiting says what it waits for. Any other errno, such as
+ * EBADF or EROFS, fails the store, and with it the replica: only a new start
+ * helps.
  * ---------------------------------------------------------------------- */
 
 enum vsr_io_sync_mode {
     VSR_IO_SYNC_DSYNC,    /* Write with O_DSYNC; no separate flush. */
     VSR_IO_SYNC_FDATASYNC /* Plain write, then fdatasync. */
-};
-
-enum vsr_io_write_error {
-    VSR_IO_WRITE_ERROR_FENCE,   /* Any failed write fences the replica. */
-    VSR_IO_WRITE_ERROR_CONTINUE /* Meant for replicated mode: keep serving
-                                   from memory; recovery will need a quorum.
-                                   Under VSR_DURABLE the next SYNC completes
-                                   FAILED, which fences the replica. */
 };
 
 struct vsr_io_store_options {
@@ -1049,13 +1058,15 @@ struct vsr_io_store_options {
                                least write_behind_bytes + twice the largest
                                record + twice the segment header +
                                block_bytes, so a held STORE always
-                               proceeds. */
+                               proceeds once the disk works. Under
+                               VSR_IO_SYNC_FDATASYNC it also keeps what is
+                               written and not flushed: the store flushes by
+                               itself once that is half of it. */
     uint8_t direct_io;           /* 1 opens the log with O_DIRECT, the
                                     recommended setting; 0 opens it
                                     buffered. */
     uint8_t sync_mode;           /* enum vsr_io_sync_mode */
-    uint8_t on_write_error;      /* enum vsr_io_write_error */
-    uint8_t reserved[5];
+    uint8_t reserved[6];
 };
 
 /* Why a start was refused (docs/design/io/store-open.md, "Refusals"). */
@@ -1087,7 +1098,9 @@ enum vsr_io_store_damage {
 
 struct vsr_io_store_status {
     uint64_t readable; /* Last packed transaction. */
-    uint64_t written;  /* Last transaction whose write completed. */
+    uint64_t written;  /* Last transaction whose write completed. A failed
+                          flush takes it back to the last flushed one, until
+                          the rest is written again. */
     uint64_t durable;  /* Last transaction that a SYNC acknowledged or
                           recovery found; in replicated mode, the last one on
                           media. */
@@ -1099,12 +1112,15 @@ struct vsr_io_store_status {
     uint32_t live_segments;
     uint32_t entries;
     uint32_t clients;
-    int32_t error;    /* Last errno from the store's I/O, negative, or zero. A
-                       shortage an open waits out isn't here. */
+    int32_t error;    /* The errno that failed the store, negative, or zero. One
+                         that the store waits out isn't here. */
     uint32_t refused; /* enum vsr_io_store_refusal */
     uint32_t damaged; /* enum vsr_io_store_damage */
-    int32_t waiting;  /* errno the open waits for, positive, or zero. It stays
-                         until the operation that failed succeeds. */
+    int32_t waiting;  /* errno of the failure that the store waits out, in an
+                         open or while it runs, positive, or zero. It stays
+                         until what failed succeeds. Of several, a write's or
+                         a flush's comes before a growth's. A STATUS op reports
+                         each change. */
     uint32_t aside_files; /* Files set aside that the directory holds: those
                              named `log.<suffix>` and `clients-<id>.<suffix>`,
                              a suffix being 16 lowercase hexadecimal digits.
@@ -1154,11 +1170,14 @@ int vsr_io_attach(struct vsr_io *io,
                   struct vsr_io_replica **out);
 /* Only after the STATUS op reporting STOPPED, once the store's own
  * write-behind writes and flushes have completed and no op naming the
- * replica waits to be polled: closes the store (the next prepare empties
- * the file slots of its directory, log and clients files) and releases the tail
- * registration. EBUSY otherwise; keep driving the loop. The regions are the
- * caller's again; vsr_io_replica_core still returns the core, for
- * vsr_deinit. */
+ * replica waits to be polled. A stopping replica doesn't sit out a disk that
+ * fails: it tries each failed operation once more at once, and if that fails
+ * too the store fails, which ends the wait with what is unwritten lost. An
+ * operation that the kernel never completes holds the detach. The detach
+ * closes the store (the next prepare empties the file slots of its directory,
+ * log and clients files) and releases the tail registration. EBUSY otherwise;
+ * keep driving the loop. The regions are the caller's again;
+ * vsr_io_replica_core still returns the core, for vsr_deinit. */
 int vsr_io_detach(struct vsr_io_replica *replica);
 void vsr_io_replica_status(const struct vsr_io_replica *replica,
                            struct vsr_status *core,

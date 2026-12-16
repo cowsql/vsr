@@ -13,7 +13,9 @@ right after it:
   completes at once.
 - Writing resumes at the block after the last valid record, in the
   segment holding it, with the tail ring empty. No block at or below the
-  recovered prefix is ever rewritten (decisions/blocks-never-rewritten).
+  recovered prefix is ever written again (decisions/blocks-never-rewritten):
+  the flushed floor starts at the resume point
+  (decisions/failed-flush-writes-again).
 
 Because writing resumes there, a record that ends the chain inside a
 block ends only that block, at this recovery and at every later one. The

@@ -498,14 +498,14 @@ static bool forwarded_names(const struct vsr_io *io,
     return false;
 }
 
-/* Write-behind bytes packed but not written yet: the next prepare issues
- * them, so detach waits unless the store no longer writes (not READY, or
- * an error latched). */
+/* Write-behind bytes packed but not written yet: the next prepares issue
+ * them, so detach waits unless the store no longer writes (not READY). A
+ * store whose disk fails ends FAILED here, after one more try of each write. */
 static bool store_unwritten(const struct vsr_io_store *store)
 {
     struct vsr_io_store_status status;
 
-    if (store->state != VSR_IO_STORE_READY || store->error != 0) {
+    if (store->state != VSR_IO_STORE_READY) {
         return false;
     }
     vsr_io_store_status(store, &status);

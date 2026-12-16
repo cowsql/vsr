@@ -634,7 +634,6 @@ static void store_sized(uint64_t write_behind)
                               block);
     o->direct_io = 1;
     o->sync_mode = VSR_IO_SYNC_FDATASYNC;
-    o->on_write_error = VSR_IO_WRITE_ERROR_FENCE;
 }
 
 static void default_store(void)
@@ -651,7 +650,6 @@ static void store_resize(void)
     store_sized(keep.write_behind_bytes);
     iow.store.max_clients = keep.max_clients;
     iow.store.sync_mode = keep.sync_mode;
-    iow.store.on_write_error = keep.on_write_error;
     iow.store.direct_io = keep.direct_io;
     iow.store.flush_interval_ns = keep.flush_interval_ns;
     iow.store.sync_delay_ns = keep.sync_delay_ns;

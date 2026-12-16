@@ -20,11 +20,10 @@ names a checkpoint whose files are on media:
   STORE, the hold delays the DROP alone, and the store issues no flush for
   it beyond its write-behind cadence.
 
-When the store will write no more (fenced, or memory-only after a write
-error under CONTINUE), a held DROP can't be carried out: the media keep
-naming the old checkpoint. The module completes it `OK`, deletes nothing
-and doesn't forward it. The files stay for the next run. A snapshot
-captured or fetched after the write error is named by no record on media,
+When the store is fenced it writes no more, and a held DROP can't be carried
+out: the media keep naming the old checkpoint. The module completes it `OK`,
+deletes nothing and doesn't forward it. The files stay for the next run. A
+snapshot captured or fetched after the fence is named by no record on media,
 so its DROP is carried out at once. If its unlink fails, the core's retry
 finds no entry that says so: it completes `OK`, and a stray file stays.
 
@@ -44,10 +43,8 @@ Why:
 
 Rejected:
 
-- The core issuing a SYNC for each PUBLISH in replicated mode: a failed
-  SYNC fences the replica, and a store that went memory-only fails every
-  one. The core would also need a second, durable frontier in a mode that
-  relies on none.
+- The core issuing a SYNC for each PUBLISH in replicated mode: the core
+  would need a second, durable frontier in a mode that relies on none.
 - Holding the DROP until everything stored so far is on media, with no
   sequence from the core: under `VSR_DURABLE` a STORE that no SYNC follows
   would hold it for ever.

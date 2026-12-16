@@ -33,8 +33,8 @@
  * minimum for the leases of the attached replica (decisions/lease-slabs);
  * a full node send queue during an epoch transition and
  * a learner's node crashing (decisions/send-queue-rules); a backup's node
- * down for several batches of commits; a replicated backup's write errors
- * under CONTINUE; two groups on three engines through a crash.
+ * down for several batches of commits; a replicated backup whose disk fails
+ * for a while; two groups on three engines through a crash.
  *
  * IOW_TEST=name runs one test; IOW_SEED=n changes the simulation's seed
  * of every test (the default is the test's own); IOW_TRACE=1 prints the
@@ -1042,10 +1042,29 @@ static bool write_record(void *ctx, const struct vsr_io_sqe *sqe)
            iow_slot_kind(sqe->user_data) == VSR_IO_SLOT_WRITE;
 }
 
-/* A replicated group whose members keep serving from memory after a failed
- * write (VSR_IO_WRITE_ERROR_CONTINUE): a backup's record writes fail; it
- * reports the error, applies everything the group commits, and the group
- * closes. */
+static bool store_waits(void *ctx)
+{
+    const struct iow_app *app = ctx;
+    struct vsr_io_store_status store;
+
+    vsr_io_replica_status(app->replica, NULL, &store);
+    CHECK(store.error == 0);
+    return store.waiting == EIO;
+}
+
+static bool store_flushed(void *ctx)
+{
+    const struct iow_app *app = ctx;
+    struct vsr_io_store_status store;
+
+    vsr_io_replica_status(app->replica, NULL, &store);
+    return store.waiting == 0 && store.unwritten_bytes == 0 &&
+           store.durable == store.readable;
+}
+
+/* A replicated group with a backup whose record writes fail for a while: it
+ * says that it waits, applies what the group commits meanwhile, writes it all
+ * once the disk works, and after a crash recovers it from its own log. */
 static void test_write_errors(void)
 {
     struct iow_group g;
@@ -1053,24 +1072,35 @@ static void test_write_errors(void)
     struct iow_node *n;
     struct vsr_io_store_status store;
     uint64_t committed;
+    uint64_t readable;
     uint32_t index;
 
     iow_open_sim(3, seed(9), NULL);
     iow.durability = VSR_REPLICATED;
-    iow.store.on_write_error = VSR_IO_WRITE_ERROR_CONTINUE;
     g = iow_group_open(3, iow_cluster(12));
     iow_group_commit(&g, 4);
     primary = iow_group_primary(&g);
     CHECK(primary != NULL);
     index = (index_of(&g, primary) + 1) % 3;
     n = g.apps[index]->node;
-    iow_rule(n, write_record, NULL, IOW_FAIL, -EIO, 3);
+    iow_rule(n, write_record, NULL, IOW_FAIL, -EIO, 8);
     iow_group_commit(&g, 6);
-    CHECK(iow_rule_hits(n) >= 1);
-    vsr_io_replica_status(g.apps[index]->replica, NULL, &store);
-    CHECK(store.error == -EIO);
+    CHECK(iow_run_until(store_waits, g.apps[index], 10000 * IOW_MS));
+    iow_group_commit(&g, 2);
     committed = committed_of(iow_group_primary(&g));
     wait_caught_up(g.apps[index], committed);
+    CHECK(iow_run_until(store_flushed, g.apps[index], 10000 * IOW_MS));
+    CHECK(iow_rule_hits(n) == 8);
+    vsr_io_replica_status(g.apps[index]->replica, NULL, &store);
+    readable = store.readable;
+    iow_crash(n);
+    iow_restart(n);
+    g.apps[index] = recover(n, iow_cluster(12), index + 1, 3, 0);
+    committed = committed_of(iow_group_primary(&g));
+    wait_caught_up(g.apps[index], committed);
+    vsr_io_replica_status(g.apps[index]->replica, NULL, &store);
+    CHECK(store.readable >= readable && store.error == 0);
+    CHECK(iow_run_until(iow_group_normal, &g, 20000 * IOW_MS));
     iow_group_close(&g);
     iow_close();
 }

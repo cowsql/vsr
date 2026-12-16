@@ -389,10 +389,10 @@ All of it is one archive, `src/libvsr.a` (decisions/one-library-archive).
   once it is unlinked (see [data-path.md](data-path.md) "Send path").
 - **Malformed ops.** A STORE, SYNC, RECLAIM or LOAD the store refuses, or
   a LOAD without its read, completes FAILED.
-- **Store write errors** fence the replica, or under
-  `VSR_IO_WRITE_ERROR_CONTINUE` in replicated mode leave it serving from
-  memory; under `VSR_DURABLE` the next SYNC then fails and fences it
-  ([store.md](store.md)).
+- **A disk that is full or fails for now** makes the store wait and try
+  again, in both durability modes; the STATUS op says so. An error that no
+  wait ends fences the replica ([store.md](store.md) "Failed writes, flushes
+  and growths").
 - **Refused events.** `vsr_io_submit` leaves a refused event unconsumed
   with its code; the ready-made loop drops every code but `AGAIN` and
   keeps `AGAIN`. An event the core itself refuses with `EINVAL` at a

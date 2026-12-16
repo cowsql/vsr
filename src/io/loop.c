@@ -819,8 +819,8 @@ static bool poll_replica(struct vsr_io *io, struct vsr_io_replica *replica,
         replica->state != VSR_IO_REPLICA_STOPPED) {
         more = true;
     }
-    if (replica->store.open_changed != 0) {
-        replica->store.open_changed = 0;
+    if (replica->store.status_changed != 0) {
+        replica->store.status_changed = 0;
         if (replica->state != VSR_IO_REPLICA_STOPPED) {
             replica->status_pending = 1; /* The one of STOPPED is the last. */
         }
