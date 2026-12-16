@@ -185,13 +185,16 @@ by one rule in every start mode (decisions/an-open-waits-for-resources):
   started again, the success of a record before the one that failed does not.
 - An unreadable range is damage wherever it lies in the log, free slots
   included: it can hide an acknowledged sequence, so the floor F is not
-  known. A range that reads whole but fails its checks is another matter: it
-  is read a second time and then judged by F
-  ([store-format.md](store-format.md) "Recovery").
+  known.
+- Bytes that were read whole but fail their checks are another matter. The
+  scan reads a bad record a second time and then judges it by F
+  ([store-format.md](store-format.md) "Recovery"). The superblocks, a
+  segment's header and the clients file are judged at once.
 - From its failure until it succeeds, `waiting` in the status holds the
-  operation's errno as a positive number, `ENFILE` when the engine has no free
-  file slot, and `EIO` for a short count. A replica that waits for room therefore says so, and names the files set
-  aside, whose removal may give the room.
+  operation's errno as a positive number: `ENFILE` when the engine has no
+  free file slot, and the read's own error, or `EIO` for a short count, while
+  an unreadable range is read again. A replica that waits for room therefore
+  says so, and names the files set aside, whose removal may give the room.
 - A superblock write of a recovery is made again into the same copy, so the
   other one stays whole.
 - A replica that is stopping doesn't wait: the next wait ends the open with
@@ -306,6 +309,9 @@ over, so the status follows an operator who makes room.
 
 - The residual of decisions/durable-floor: damage of the last flushed records
   before their floor is on media reads as a torn tail.
+- With `direct_io` 0, a recovery can take for durable what only the page
+  cache holds, after a writeback that failed
+  (open/store-buffered-recovery-trusts-page-cache).
 - A block size above 64 KiB that was changed is recognised by copy A only.
 - A directory listing blocks the engine's loop while the kernel reads it
   (decisions/directory-listing).
