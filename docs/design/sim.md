@@ -466,6 +466,10 @@ removed one `-ENOENT`, and `FIXED_FILE` on a path record `-EINVAL`.
   `stx_blksize`, which is the block size. With `AT_EMPTY_PATH` and an
   empty path it reports the descriptor itself. A null result buffer is
   `-EFAULT`.
+- `GETDENTS` lists a directory's names as they are when its latency
+  elapses, without `.` and `..`
+  ([decisions/directory-listing](decisions/directory-listing.md)). A null
+  buffer is `-EFAULT`.
 
 A data record applies its effect when its latency elapses. The latency is
 drawn from `[latency_min_ns, latency_max_ns]`, or from the fsync range for
