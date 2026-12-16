@@ -14,6 +14,7 @@
 #include "shapes.h"
 #include "vsr-io.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -36,7 +37,7 @@
  * streams. The world of tests/unit/stream.c (copied: two engines with
  * fake executors over modelled sockets) gains a DIRECTORY MODEL per
  * engine: named files behind registered slots that honour OPENAT, CLOSE,
- * READ, WRITE, FSYNC, FALLOCATE, STATX, RENAMEAT and UNLINKAT, with a
+ * READ, WRITE, FSYNC, FALLOCATE, STATX, GETDENTS, RENAMEAT and UNLINKAT, with a
  * flushed shadow per file and durable names so a crash keeps only what
  * was synced. Each engine has one replica with a real store over that
  * directory (set up by hand as tests/unit/store.c does) and the snapshot
@@ -392,6 +393,16 @@ static int dfile_find(const struct engine *e, const char *name)
     return -1;
 }
 
+/* Whether a name is that of a file set aside: no record may name one but the
+ * rename that makes it. */
+static bool aside_name(const char *name)
+{
+    size_t length = strlen(name);
+
+    return length > 17 && name[length - 17] == '.' &&
+           strspn(name + length - 16, "0123456789abcdef") == 16;
+}
+
 static int dfile_create(struct engine *e, const char *name)
 {
     for (uint32_t i = 0; i < DFILES; ++i) {
@@ -535,6 +546,7 @@ static bool dir_apply(struct engine *e, const struct vsr_io_sqe *sqe,
             return true;
         }
         CHECK(strncmp(sqe->addr, DIRECTORY "/", sizeof(DIRECTORY)) == 0);
+        CHECK(!aside_name(sqe->addr));
         if (e->hold_open && strstr(sqe->addr, "/clients-") != NULL) {
             return false;
         }
@@ -770,12 +782,15 @@ static bool dir_apply(struct engine *e, const struct vsr_io_sqe *sqe,
             e->fail_rename = 0;
             return true;
         }
+        CHECK(!aside_name(sqe->addr));
         from = dfile_find(e, sqe->addr);
         if (from < 0) {
             *result = -ENOENT;
             return true;
         }
         to = dfile_find(e, sqe->addr2);
+        CHECK(!aside_name(sqe->addr2) ||
+              (to < 0 && e->files[from].refs == 0)); /* Closed. */
         if (to >= 0) {
             e->files[to].name[0] = 0;
             dfile_reap(&e->files[to]);
@@ -784,10 +799,39 @@ static bool dir_apply(struct engine *e, const struct vsr_io_sqe *sqe,
         *result = 0;
         return true;
     }
+    case VSR_IO_SQE_GETDENTS: {
+        unsigned char *out = mutable_of(sqe->addr2);
+        uint32_t bytes = 0;
+
+        CHECK(sqe->fd == AT_FDCWD && sqe->flags == 0);
+        CHECK(strcmp(sqe->addr, DIRECTORY) == 0);
+        for (uint64_t i = sqe->offset; i < DFILES; ++i) {
+            const struct dfile *file = &e->files[i];
+            struct vsr_io_dirent *entry =
+                (struct vsr_io_dirent *)(void *)(out + bytes);
+            uint32_t size = offsetof(struct vsr_io_dirent, name) + DNAME_BYTES;
+
+            if (!file->used || file->name[0] == 0) {
+                continue;
+            }
+            size = (size + 7) / 8 * 8;
+            CHECK(bytes + size <= sqe->length);
+            memset(entry, 0, size);
+            entry->inode = i + 1;
+            entry->position = (int64_t)i + 1;
+            entry->length = (uint16_t)size;
+            entry->type = DT_REG;
+            name_copy(entry->name, file->name + sizeof(DIRECTORY));
+            bytes += size;
+        }
+        *result = (int)bytes;
+        return true;
+    }
     case VSR_IO_SQE_UNLINKAT: {
         int file;
 
         CHECK(sqe->fd == AT_FDCWD && sqe->flags == 0);
+        CHECK(!aside_name(sqe->addr));
         if (e->fail_unlink != 0) {
             *result = e->fail_unlink;
             e->fail_unlink = 0;
@@ -1118,6 +1162,7 @@ static void execute(struct engine *e, const struct vsr_io_sqe *sqe,
     case VSR_IO_SQE_FSYNC:
     case VSR_IO_SQE_STATX:
     case VSR_IO_SQE_RENAMEAT:
+    case VSR_IO_SQE_GETDENTS:
     case VSR_IO_SQE_UNLINKAT:
         if (!dir_apply(e, sqe, &result)) {
             hold_record(e, sqe);
@@ -5212,14 +5257,84 @@ static void test_load_failures(void)
     }
 }
 
+/* The bytes of the clients file of `x`. */
+static void file_keep(struct engine *e, struct vsr_id x, struct craft *out)
+{
+    const struct dfile *file = clients_file(e, x, false);
+
+    memset(out, 0, sizeof(*out));
+    out->size = file->size;
+    CHECK(out->size <= sizeof(out->bytes));
+    memcpy(out->bytes, file->data, (size_t)out->size);
+}
+
+/* The RECOVERY load of a damaged log, which a start sets aside with the file
+ * of `x`, or without one, the bytes it had in `file` when there was one: the
+ * load is NOT_FOUND, the store empty, and nothing is left of `x` in the
+ * module. */
+static void expect_aside(struct engine *e, uint64_t op, struct vsr_id x,
+                         const struct craft *file)
+{
+    struct vsr_io_store_status status;
+    const struct dfile *aside;
+    char path[128];
+    char name[160];
+
+    expect_store(e, op, VSR_IO_NOT_FOUND);
+    expect_no_store(e);
+    CHECK(e->store->state == VSR_IO_STORE_READY && e->store->readable == 0);
+    CHECK(e->store->clients_count == 0 && e->store->base_slot == -1);
+    CHECK(entry_of(e, x) == NULL && clients_file(e, x, false) == NULL);
+    vsr_io_store_status(e->store, &status);
+    CHECK(status.damaged == VSR_IO_STORE_DAMAGED_CLIENTS);
+    CHECK(status.refused == VSR_IO_STORE_NOT_REFUSED && status.waiting == 0);
+    CHECK(status.aside_files == (file != NULL ? 2u : 1u));
+    CHECK(status.aside[0] != 0 && status.aside[1] == 0);
+    CHECK(snprintf(name, sizeof(name), DIRECTORY "/log.%016" PRIx64,
+                   status.aside[0]) < (int)sizeof(name));
+    CHECK(dfile_named(e, name) != NULL);
+    clients_path(path, x, false);
+    CHECK(snprintf(name, sizeof(name), "%s.%016" PRIx64, path,
+                   status.aside[0]) < (int)sizeof(name));
+    aside = dfile_named(e, name);
+    CHECK((aside != NULL) == (file != NULL));
+    if (file != NULL) {
+        CHECK(aside->size == file->size && aside->refs == 0);
+        CHECK(memcmp(aside->data, file->bytes, (size_t)file->size) == 0);
+    }
+}
+
+/* As an operator would: the files set aside have their names again, the
+ * empty log that took one's place is gone. */
+static void directory_put_back(struct engine *e)
+{
+    for (uint32_t i = 0; i < DFILES; ++i) {
+        struct dfile *f = &e->files[i];
+        char name[DNAME_BYTES];
+        int other;
+
+        if (!f->used || !aside_name(f->name)) {
+            continue;
+        }
+        name_copy(name, f->name);
+        name[strlen(name) - 17] = 0;
+        other = dfile_find(e, name);
+        if (other >= 0) {
+            e->files[other].used = false;
+        }
+        name_copy(f->name, name);
+        name_copy(f->durable_name, f->name);
+    }
+}
+
 /* Recovery (decisions/base-file-at-recovery): the store wants the anchor's
  * clients file through base_wanted (kind RECOVERY); the module loads it at its
  * poll, the merge applies at once, the RECOVERY load completes with the row,
- * and the file stays open as the base. A missing or corrupt anchor is
- * CORRUPT, a read that the kernel refuses FAILED. */
+ * and the file stays open as the base. With the anchor's file missing,
+ * corrupt or another's the log is set aside, a read that the kernel refuses is FAILED. */
 static void test_recovery(void)
 {
-    for (uint32_t fault = 0; fault < 4; ++fault) {
+    for (uint32_t fault = 0; fault < 5; ++fault) {
         struct engine *a = &world.engines[0];
         struct engine *b = &world.engines[1];
         struct vsr_id x = fetch_setup(100 + fault, 8);
@@ -5228,6 +5343,7 @@ static void test_recovery(void)
         uint32_t lease = NONE;
         int32_t expected = VSR_IO_OK;
         const struct vsr_loaded *loaded;
+        static struct craft kept;
 
         (void)a;
         settle();
@@ -5239,10 +5355,15 @@ static void test_recovery(void)
 
             clients_path(path, x, false);
             b->files[dfile_find(b, path)].used = false;
-            expected = VSR_IO_CORRUPT;
+            expected = VSR_IO_NOT_FOUND;
         } else if (fault == 2) {
             dfile_mutable(b, clients_file(b, x, false))->data[64 + 45] ^= 0x20;
-            expected = VSR_IO_CORRUPT;
+            expected = VSR_IO_NOT_FOUND;
+            file_keep(b, x, &kept);
+        } else if (fault == 4) { /* Whole, but another snapshot's. */
+            craft_file(&kept, (struct vsr_id){0xC0DE, 0x999}, 3, 8);
+            (void)file_install(b, x, false, kept.bytes, kept.size);
+            expected = VSR_IO_NOT_FOUND;
         }
         b = engine_open_keep(1, true);
         if (fault == 3) {
@@ -5252,7 +5373,11 @@ static void test_recovery(void)
         op = store_open(b, VSR_START_RECOVER);
         settle();
         if (expected != VSR_IO_OK) {
-            CHECK(expect_loaded(b, op, expected, &lease) == NULL);
+            if (expected == VSR_IO_NOT_FOUND) {
+                expect_aside(b, op, x, fault != 1 ? &kept : NULL);
+            } else {
+                CHECK(expect_loaded(b, op, expected, &lease) == NULL);
+            }
             CHECK(b->store->base_slot == -1);
             expect_idle(b);
             engine_crash(b);
@@ -5309,8 +5434,8 @@ static uint32_t directory_digest(const struct engine *e)
  * recovery, and the directory stays as it was: one whose header counts more
  * than max_clients, whatever follows it; one whose clients fit, but not with
  * those of the log; a record longer than result_bytes, or than a slab too,
- * whose CRC vouches for its length. With another CRC that record is damage.
- * The file of before then recovers the log. */
+ * whose CRC vouches for its length. The file of before then recovers the log.
+ * With another CRC that record is damage, and the log is set aside. */
 static void test_recovery_refusals(void)
 {
     static const struct {
@@ -5351,10 +5476,7 @@ static void test_recovery_refusals(void)
         settle();
         expect_store(b, op, VSR_IO_OK);
         engine_crash(b);
-        memset(&kept, 0, sizeof(kept));
-        kept.size = clients_file(b, x, false)->size;
-        CHECK(kept.size <= sizeof(kept.bytes));
-        memcpy(kept.bytes, clients_file(b, x, false)->data, (size_t)kept.size);
+        file_keep(b, x, &kept);
         craft_file(&craft, x, cases[i].count, cases[i].result);
         vsr_io_cursor_init_one(&cursor, craft.bytes, 64);
         CHECK(vsr_io_codec_get_clients_header(&cursor, &header) == VSR_OK);
@@ -5370,9 +5492,13 @@ static void test_recovery_refusals(void)
         b = engine_open_keep(1, true);
         op = store_open(b, VSR_START_RECOVER);
         settle();
-        CHECK(expect_loaded(b, op,
-                            cases[i].damaged ? VSR_IO_CORRUPT : VSR_IO_REFUSED,
-                            &lease) == NULL);
+        if (cases[i].damaged) {
+            expect_aside(b, op, x, &craft);
+            expect_idle(b);
+            engine_crash(b);
+            continue;
+        }
+        CHECK(expect_loaded(b, op, VSR_IO_REFUSED, &lease) == NULL);
         vsr_io_store_status(b->store, &status);
         CHECK(status.refused == cases[i].refused && status.error == 0);
         CHECK(b->store->base_slot == -1);
@@ -5449,6 +5575,7 @@ static void test_recovery_waits(void)
                                     -ENFILE, -ENOSPC, -EDQUOT};
     static const int media[] = {-EIO, -ENODATA, -EILSEQ, -EBADMSG, -EUCLEAN};
     static const int errors[] = {-EACCES, -EROFS, -EIO};
+    static struct craft kept;
     struct vsr_id x = fetch_setup(150, 8);
     uint64_t sequence = restore_fetched(&world.engines[1], x, 2);
     struct engine *b = &world.engines[1];
@@ -5459,6 +5586,7 @@ static void test_recovery_waits(void)
     expect_store(b, op, VSR_IO_OK);
     engine_crash(&world.engines[0]);
     engine_crash(b);
+    file_keep(b, x, &kept);
     for (uint32_t step = 0; step < 3; ++step) {
         for (uint32_t i = 0; i < sizeof(shortages) / sizeof(int) + 3; ++i) {
             bool shortage = i < sizeof(shortages) / sizeof(int);
@@ -5505,7 +5633,12 @@ static void test_recovery_waits(void)
                 release_lease(b, lease);
                 expect_client_record(b, 7);
             } else {
-                CHECK(expect_loaded(b, op, VSR_IO_CORRUPT, &lease) == NULL);
+                expect_aside(b, op, x, &kept);
+                CHECK(b->short_reads == 0 && b->fail_read == 0);
+                expect_idle(b);
+                engine_crash(b);
+                directory_put_back(b);
+                continue;
             }
             CHECK(b->short_reads == 0 && b->fail_read == 0);
             expect_idle(b);
@@ -5541,6 +5674,67 @@ static void test_recovery_waits(void)
         CHECK(expect_loaded(b, op, VSR_IO_OK, &lease) != NULL);
         release_lease(b, lease);
         expect_idle(b);
+        engine_crash(b);
+    }
+}
+
+/* The library request for the clients file of `id` from replica `replica`. */
+static int serve_request(struct engine *e, uint32_t replica, struct vsr_id id)
+{
+    struct vsr_io_wire_library_request request;
+
+    memset(&request, 0, sizeof(request));
+    request.magic = VSR_IO_LIBRARY_MAGIC;
+    request.version = VSR_IO_LIBRARY_REQUEST_VERSION;
+    request.kind = VSR_IO_LIBRARY_CLIENTS;
+    request.cluster_hi = 0x77;
+    request.cluster_lo = 0x99;
+    request.replica = replica;
+    request.snapshot_hi = id.hi;
+    request.snapshot_lo = id.lo;
+    return vsr_io_snapshots_serve(e->io, 1, &request);
+}
+
+/* No file is served before the store is READY, at any step of an open: not
+ * one that is then set aside, nor one the recovery loaded whole, which is
+ * once the store is READY. */
+static void test_serve_not_ready(void)
+{
+    for (uint32_t damaged = 0; damaged < 2; ++damaged) {
+        struct vsr_id x = fetch_setup(152 + damaged, 8);
+        uint64_t sequence = restore_fetched(&world.engines[1], x, 2);
+        struct engine *b = &world.engines[1];
+        uint64_t op = submit_sync(b, sequence);
+        uint32_t lease = NONE;
+        uint32_t known = 0;
+        static struct craft kept;
+
+        settle();
+        expect_store(b, op, VSR_IO_OK);
+        engine_crash(&world.engines[0]);
+        engine_crash(b);
+        if (damaged != 0) {
+            dfile_mutable(b, clients_file(b, x, false))->data[64 + 45] ^= 0x20;
+        }
+        file_keep(b, x, &kept);
+        b = engine_open_keep(1, true);
+        op = store_open(b, VSR_START_RECOVER);
+        while (b->store->state != VSR_IO_STORE_READY) {
+            CHECK(b->store->state != VSR_IO_STORE_FAILED);
+            CHECK(serve_request(b, 2, x) == VSR_IO_NOT_FOUND);
+            known += entry_of(b, x) != NULL && entry_of(b, x)->on_disk ? 1 : 0;
+            step_checked(b);
+        }
+        CHECK((known > 0) == (damaged == 0));
+        if (damaged != 0) {
+            expect_aside(b, op, x, &kept);
+            CHECK(serve_request(b, 2, x) == VSR_IO_NOT_FOUND);
+            expect_idle(b);
+        } else {
+            CHECK(expect_loaded(b, op, VSR_IO_OK, &lease) != NULL);
+            release_lease(b, lease);
+            CHECK(serve_request(b, 2, x) == VSR_OK);
+        }
         engine_crash(b);
     }
 }
@@ -6547,6 +6741,7 @@ int main(void)
     test_recovery_refusals();
     test_recovery_waits();
     test_recovery_stop();
+    test_serve_not_ready();
     test_close();
     test_review_sync_release();
     test_review_capture_release();

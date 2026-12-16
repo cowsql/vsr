@@ -2521,6 +2521,8 @@ int vsr_io_codec_get_segment(const unsigned char *header, size_t header_bytes,
  * Clients file
  * ---------------------------------------------------------------------- */
 
+#define CLIENTS_NAME "clients-"
+
 static void put_hex(char *out, uint64_t value)
 {
     static const char digits[] = "0123456789abcdef";
@@ -2530,12 +2532,62 @@ static void put_hex(char *out, uint64_t value)
     }
 }
 
+/* 16 lowercase digits; reads nothing behind the first other character. */
+static bool get_hex(const char *in, uint64_t *out)
+{
+    uint64_t value = 0;
+
+    for (unsigned i = 0; i < 16; ++i) {
+        uint64_t digit;
+
+        if (in[i] >= '0' && in[i] <= '9') {
+            digit = (uint64_t)(in[i] - '0');
+        } else if (in[i] >= 'a' && in[i] <= 'f') {
+            digit = (uint64_t)(in[i] - 'a') + 10;
+        } else {
+            return false;
+        }
+        value = value << 4 | digit;
+    }
+    *out = value;
+    return true;
+}
+
 void vsr_io_codec_clients_name(struct vsr_id snapshot, char *name)
 {
-    memcpy(name, "clients-", 8);
+    memcpy(name, CLIENTS_NAME, 8);
     put_hex(name + 8, snapshot.hi);
     put_hex(name + 24, snapshot.lo);
     name[40] = '\0';
+}
+
+bool vsr_io_codec_get_clients_name(const char *name, struct vsr_id *snapshot,
+                                   const char **rest)
+{
+    for (unsigned i = 0; i < 8; ++i) {
+        if (name[i] != CLIENTS_NAME[i]) {
+            return false;
+        }
+    }
+    if (!get_hex(name + 8, &snapshot->hi) ||
+        !get_hex(name + 24, &snapshot->lo)) {
+        return false;
+    }
+    *rest = name + 40;
+    return true;
+}
+
+void vsr_io_codec_aside_suffix(uint64_t suffix, char *text)
+{
+    text[0] = '.';
+    put_hex(text + 1, suffix);
+    text[17] = '\0';
+}
+
+bool vsr_io_codec_get_aside_suffix(const char *text, uint64_t *suffix)
+{
+    return text[0] == '.' && get_hex(text + 1, suffix) && text[17] == '\0' &&
+           *suffix != 0;
 }
 
 void vsr_io_codec_put_clients_header(

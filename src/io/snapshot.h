@@ -327,7 +327,8 @@ bool vsr_io_snapshots_owns(const struct vsr_io_snapshots *snapshots,
 
 /* Source side of a library stream (called by the stream module at the
  * request frame, before any file is open): resolves the request to a local
- * file (complete, with no CAPTURE outstanding on it; NOT_FOUND otherwise)
+ * file (complete, with no CAPTURE outstanding on it, of a store that is
+ * READY: until then the file may be set aside; NOT_FOUND otherwise)
  * and returns OK to serve it, setting streams[stream].replica; the
  * module then opens the file into a slot and feeds one FILE write of the
  * whole file and CLOSE OK through vsr_io_streams_write / close, using
