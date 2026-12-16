@@ -28,7 +28,8 @@
  * and its faults, advance ordering and its -1 return, reproducibility of a
  * fault-heavy scenario across two worlds with one seed, partitions, the
  * crash model at block granularity and over names
- * (decisions/sim-crash-loses-names), directory operations, inspection, the
+ * (decisions/sim-crash-loses-names), the disk faults of one node and by kind,
+ * hangs, failed flushes, directory operations, inspection, the
  * lifetime rules of decisions/executor-close-and-unregister (CLOSE never
  * completes pending records, ring unregistration under a pending receive),
  * and the two aborts the world promises: an ownership violation and a stale
@@ -1888,6 +1889,604 @@ static void test_crash_names_replay(void)
 }
 
 /* ------------------------------------------------------------------------
+ * Disk faults: of one node, by kind, hangs, and failed flushes
+ * (decisions/failed-flush-loses-data)
+ * --------------------------------------------------------------------- */
+
+#define ALWAYS 1000000u
+
+/* Whether block b of the node's file is all `value` to a reader. */
+static bool block_is(const struct vsr_sim *sim, uint32_t node, const char *path,
+                     uint32_t b, unsigned char value)
+{
+    unsigned char got[BLOCK];
+    size_t read = 0;
+
+    return vsr_sim_file_read(sim, node, path, b * BLOCK, got, BLOCK, &read) ==
+               0 &&
+           read == BLOCK && all_bytes(got, BLOCK, value);
+}
+
+/* The same of the block's durable copy. */
+static bool durable_is(const struct vsr_sim *sim, const char *path, uint32_t b,
+                       unsigned char value)
+{
+    unsigned char got[BLOCK];
+    size_t read = 0;
+
+    return vsr_sim_file_read_durable(sim, 0, path, b * BLOCK, got, BLOCK,
+                                     &read) == 0 &&
+           read == BLOCK && all_bytes(got, BLOCK, value);
+}
+
+static int32_t write_block(struct vsr_sim *sim, struct vsr_io_executor ex,
+                           int fd, uint32_t b, unsigned char value)
+{
+    unsigned char bytes[BLOCK];
+
+    fill(bytes, BLOCK, value);
+    return write_at(sim, ex, fd, b * BLOCK, bytes, BLOCK);
+}
+
+static int32_t fallocate_block(struct vsr_sim *sim, struct vsr_io_executor ex,
+                               int fd, uint32_t b)
+{
+    struct vsr_io_sqe sqe = make_sqe(VSR_IO_SQE_FALLOCATE, fd, 0x5F);
+
+    sqe.offset = b * BLOCK;
+    sqe.length = BLOCK;
+    return run(sim, ex, &sqe).result;
+}
+
+static void test_node_disk(void)
+{
+    struct vsr_sim *sim = make_world(seed, 3, NULL);
+    struct vsr_sim_faults world;
+    struct vsr_sim_disk_faults own;
+    struct vsr_io_executor ex[3];
+    int fd[3];
+
+    for (uint32_t i = 0; i < 3; ++i) {
+        ex[i] = vsr_sim_executor(sim, i);
+        fd[i] = open_at(sim, ex[i], VSR_SIM_ROOT, "f", O_CREAT | O_RDWR);
+        CHECK(write_block(sim, ex[i], fd[i], 0, 0x11) == (int32_t)BLOCK);
+        fsync_dir(sim, ex[i], "/");
+        CHECK(fsync_fd(sim, ex[i], fd[i]) == 0);
+    }
+
+    /* Node 1 alone fails, with a copy of what it was given. */
+    memset(&own, 0, sizeof(own));
+    own.error_ppm = ALWAYS;
+    vsr_sim_set_node_disk(sim, 1, &own);
+    vsr_sim_set_node_disk(sim, 3, &own);
+    own.error_ppm = 0;
+    for (uint32_t i = 0; i < 3; ++i) {
+        CHECK(write_block(sim, ex[i], fd[i], 0, 0x22) ==
+              (i == 1 ? -EIO : (int32_t)BLOCK));
+        CHECK(block_is(sim, i, "f", 0, i == 1 ? 0x11 : 0x22));
+    }
+
+    /* The world's faults are the others', before and after a restart. */
+    memset(&world, 0, sizeof(world));
+    world.disk.enospc_ppm = ALWAYS;
+    vsr_sim_set_faults(sim, &world);
+    CHECK(write_block(sim, ex[0], fd[0], 0, 0x33) == -ENOSPC);
+    CHECK(write_block(sim, ex[1], fd[1], 0, 0x33) == -EIO);
+    vsr_sim_crash(sim, 1);
+    ex[1] = vsr_sim_restart(sim, 1);
+    fd[1] = open_at(sim, ex[1], VSR_SIM_ROOT, "f", O_RDWR);
+    CHECK(write_block(sim, ex[1], fd[1], 0, 0x33) == -EIO);
+
+    /* Its own disk can also be the only good one. */
+    vsr_sim_set_node_disk(sim, 1, &own);
+    CHECK(write_block(sim, ex[1], fd[1], 0, 0x44) == (int32_t)BLOCK);
+    vsr_sim_set_node_disk(sim, 1, NULL);
+    CHECK(write_block(sim, ex[1], fd[1], 0, 0x55) == -ENOSPC);
+    memset(&world, 0, sizeof(world));
+    vsr_sim_set_faults(sim, &world);
+
+    /* A full disk: what has its blocks is still written. */
+    own.capacity_bytes = BLOCK / 2;
+    vsr_sim_set_node_disk(sim, 1, &own);
+    CHECK(write_block(sim, ex[1], fd[1], 0, 0x66) == (int32_t)BLOCK);
+    CHECK(fallocate_block(sim, ex[1], fd[1], 1) == -ENOSPC);
+    CHECK(fallocate_block(sim, ex[0], fd[0], 1) == 0);
+    own.capacity_bytes = 2 * BLOCK;
+    vsr_sim_set_node_disk(sim, 1, &own);
+    CHECK(fallocate_block(sim, ex[1], fd[1], 1) == 0);
+
+    /* Latencies, bit rot and what a crash keeps are the node's too. */
+    memset(&own, 0, sizeof(own));
+    own.latency_min_ns = own.latency_max_ns = 2 * MS;
+    own.fsync_min_ns = own.fsync_max_ns = 5 * MS;
+    own.bitrot_ppm = ALWAYS;
+    own.unsynced_keep_ppm = ALWAYS;
+    vsr_sim_set_node_disk(sim, 1, &own);
+    for (uint32_t i = 0; i < 2; ++i) {
+        uint64_t start = vsr_sim_now(sim);
+        unsigned char got[BLOCK];
+
+        CHECK(write_block(sim, ex[i], fd[i], 0, 0x77) == (int32_t)BLOCK);
+        CHECK(vsr_sim_now(sim) - start == (i == 1 ? 2 * MS : 0));
+        CHECK(read_at(sim, ex[i], fd[i], 0, got, BLOCK) == (int32_t)BLOCK);
+        CHECK(all_bytes(got, BLOCK, 0x77) == (i == 0));
+        start = vsr_sim_now(sim);
+        CHECK(fsync_fd(sim, ex[i], fd[i]) == 0);
+        CHECK(vsr_sim_now(sim) - start == (i == 1 ? 5 * MS : 0));
+        CHECK(write_block(sim, ex[i], fd[i], 0, 0x88) == (int32_t)BLOCK);
+        CHECK(mkdir_at(sim, ex[i], "d") == 0);
+        vsr_sim_crash(sim, i);
+        CHECK(block_is(sim, i, "f", 0, i == 1 ? 0x88 : 0x77));
+    }
+    {
+        uint32_t count = 0;
+
+        CHECK(vsr_sim_dir_count(sim, 0, "d", &count) == -ENOENT);
+        CHECK(vsr_sim_dir_count(sim, 1, "d", &count) == 0);
+    }
+    vsr_sim_destroy(sim);
+}
+
+/* One record of each kind on the file "f" and the names beside it; returns
+ * the set of kinds that completed -EIO, each of which must change nothing. */
+static uint32_t failing_kinds(struct vsr_sim *sim, struct vsr_io_executor ex,
+                              int fd)
+{
+    static unsigned char bytes[BLOCK];
+    struct vsr_io_vec vec = {.base = bytes, .length = BLOCK};
+    struct vsr_io_sqe sqe;
+    struct statx status;
+    uint64_t names[32];
+    uint64_t size = 0;
+    int32_t results[14];
+    uint32_t kinds[14];
+    uint32_t count = 0;
+    uint32_t failed = 0;
+
+#define RESULT(kind, value)                                                    \
+    do {                                                                       \
+        kinds[count] = (kind);                                                 \
+        results[count++] = (value);                                            \
+    } while (0)
+    RESULT(VSR_SIM_DISK_READ, read_at(sim, ex, fd, 0, bytes, BLOCK));
+    sqe = make_sqe(VSR_IO_SQE_READV, fd, 0x61);
+    sqe.addr = &vec;
+    sqe.length = 1;
+    RESULT(VSR_SIM_DISK_READ, run(sim, ex, &sqe).result);
+
+    fill(bytes, BLOCK, 0x22);
+    RESULT(VSR_SIM_DISK_WRITE, write_at(sim, ex, fd, 0, bytes, BLOCK));
+    sqe = make_sqe(VSR_IO_SQE_WRITEV, fd, 0x62);
+    sqe.addr = &vec;
+    sqe.length = 1;
+    sqe.offset = BLOCK;
+    RESULT(VSR_SIM_DISK_WRITE, run(sim, ex, &sqe).result);
+    CHECK(block_is(sim, 0, "f", 0, results[2] < 0 ? 0x11 : 0x22));
+    CHECK(block_is(sim, 0, "f", 1, results[3] < 0 ? 0x11 : 0x22));
+
+    RESULT(VSR_SIM_DISK_FALLOCATE, fallocate_block(sim, ex, fd, 2));
+    CHECK(vsr_sim_file_size(sim, 0, "f", &size) == 0);
+    CHECK(size == (results[4] < 0 ? 2 : 3) * BLOCK);
+    RESULT(VSR_SIM_DISK_FSYNC, fsync_fd(sim, ex, fd));
+
+    RESULT(VSR_SIM_DISK_PATH,
+           open_at(sim, ex, VSR_SIM_ROOT, "new", O_CREAT | O_RDWR));
+    CHECK(missing(sim, "new") == (results[6] < 0));
+    RESULT(VSR_SIM_DISK_PATH,
+           open_at(sim, ex, VSR_SIM_ROOT, "full", O_RDWR | O_TRUNC));
+    CHECK(vsr_sim_file_size(sim, 0, "full", &size) == 0);
+    CHECK(size == (results[7] < 0 ? BLOCK : 0));
+    RESULT(VSR_SIM_DISK_PATH, mkdir_at(sim, ex, "dir"));
+    CHECK(is_dir(sim, "dir") == (results[8] == 0));
+    RESULT(VSR_SIM_DISK_PATH, rename_at(sim, ex, "old", "moved"));
+    CHECK(missing(sim, "moved") == (results[9] < 0));
+    CHECK(missing(sim, "old") == (results[9] == 0));
+    RESULT(VSR_SIM_DISK_PATH, unlink_at(sim, ex, "doomed", 0));
+    CHECK(missing(sim, "doomed") == (results[10] == 0));
+    memset(&status, 0xEE, sizeof(status));
+    RESULT(VSR_SIM_DISK_PATH, statx_at(sim, ex, VSR_SIM_ROOT, "f", 0, &status));
+    CHECK(all_bytes((const unsigned char *)&status, sizeof(status), 0xEE) ==
+          (results[11] < 0));
+    memset(names, 0xEE, sizeof(names));
+    sqe = list_sqe("/", names, sizeof(names));
+    RESULT(VSR_SIM_DISK_PATH, run(sim, ex, &sqe).result);
+    CHECK(all_bytes((const unsigned char *)names, sizeof(names), 0xEE) ==
+          (results[12] < 0));
+#undef RESULT
+
+    for (uint32_t i = 0; i < count; ++i) {
+        CHECK(results[i] >= 0 || results[i] == -EIO);
+        if (results[i] < 0) {
+            failed |= kinds[i];
+        }
+    }
+    /* All the records of a kind fail, or none. */
+    for (uint32_t i = 0; i < count; ++i) {
+        CHECK((results[i] < 0) == ((failed & kinds[i]) != 0));
+    }
+    return failed;
+}
+
+static void test_error_ops(void)
+{
+    const uint32_t data = VSR_SIM_DISK_READ | VSR_SIM_DISK_WRITE |
+                          VSR_SIM_DISK_FALLOCATE | VSR_SIM_DISK_FSYNC;
+
+    /* Each set of kinds, the empty one included. */
+    for (uint32_t ops = 0; ops <= (data | VSR_SIM_DISK_PATH); ++ops) {
+        struct vsr_sim *sim = names_world(seed, 0);
+        struct vsr_io_executor ex = vsr_sim_executor(sim, 0);
+        struct vsr_sim_faults faults;
+        int fd;
+
+        put(sim, ex, "f", 2, 0x11);
+        put(sim, ex, "full", 1, 0x11);
+        put(sim, ex, "old", 1, 0x11);
+        put(sim, ex, "doomed", 1, 0x11);
+        fd = open_at(sim, ex, VSR_SIM_ROOT, "f", O_RDWR);
+        memset(&faults, 0, sizeof(faults));
+        faults.disk.error_ppm = ALWAYS;
+        faults.disk.error_ops = ops;
+        vsr_sim_set_faults(sim, &faults);
+        CHECK(failing_kinds(sim, ex, fd) == (ops == 0 ? data : ops));
+        vsr_sim_destroy(sim);
+    }
+}
+
+/* Submits a WRITE of one block; the bytes must outlive it. */
+static void start_write(struct vsr_io_executor ex, int fd, uint32_t b,
+                        const unsigned char *bytes, uint64_t user_data)
+{
+    struct vsr_io_sqe sqe = make_sqe(VSR_IO_SQE_WRITE, fd, user_data);
+
+    sqe.offset = b * BLOCK;
+    sqe.addr = bytes;
+    sqe.length = BLOCK;
+    submit(ex, &sqe, 1);
+}
+
+static void test_disk_hang(void)
+{
+    static unsigned char bytes[2][BLOCK];
+    struct vsr_sim_faults faults;
+    struct vsr_sim *sim;
+    struct vsr_io_executor ex;
+    struct vsr_io_executor other;
+    struct vsr_io_sqe sqe;
+    struct vsr_io_cqe cqes[4];
+    int listener;
+    int client;
+    int server;
+    int fd;
+    int other_fd;
+    uint64_t start;
+
+    memset(&faults, 0, sizeof(faults));
+    faults.disk.latency_min_ns = faults.disk.latency_max_ns = 2 * MS;
+    faults.disk.fsync_min_ns = faults.disk.fsync_max_ns = 10 * MS;
+    sim = make_world(seed, 2, &faults);
+    ex = vsr_sim_executor(sim, 0);
+    other = vsr_sim_executor(sim, 1);
+    fill(bytes[0], BLOCK, 0x11);
+    fill(bytes[1], BLOCK, 0x22);
+    fd = open_at(sim, ex, VSR_SIM_ROOT, "f", O_CREAT | O_RDWR);
+    other_fd = open_at(sim, other, VSR_SIM_ROOT, "f", O_CREAT | O_RDWR);
+    listener = listen_on(sim, other, 1, PORT);
+    connect_pair(sim, ex, other, listener, 1, &client, &server);
+
+    /* One record in flight when the hang starts, two that start in it. Alone,
+     * they leave nothing to wait for and the clock where it is. */
+    start = vsr_sim_now(sim);
+    start_write(ex, fd, 0, bytes[0], 0x70);
+    vsr_sim_disk_hang(sim, 0, 1);
+    vsr_sim_disk_hang(sim, 2, 1);
+    sqe = make_sqe(VSR_IO_SQE_MKDIRAT, VSR_SIM_ROOT, 0x71);
+    sqe.addr = "d";
+    submit(ex, &sqe, 1);
+    sqe = make_sqe(VSR_IO_SQE_FSYNC, fd, 0x72);
+    submit(ex, &sqe, 1);
+    CHECK(vsr_sim_advance(sim) == -1 && vsr_sim_advance(sim) == -1);
+    CHECK(vsr_sim_now(sim) == start && vsr_sim_inflight(sim, 0) == 3);
+
+    /* A refusal, the network, timers and the other node's disk go on. */
+    sqe = make_sqe(VSR_IO_SQE_FSYNC, 99, 0x73);
+    CHECK(run(sim, ex, &sqe).result == -EBADF);
+    CHECK(send_bytes(sim, ex, client, "on", 2) == 2);
+    CHECK(recv_bytes(sim, other, server, bytes[1], 2) == 2);
+    fill(bytes[1], BLOCK, 0x22);
+    CHECK(write_block(sim, other, other_fd, 0, 0x33) == (int32_t)BLOCK);
+    CHECK(vsr_sim_now(sim) == start + 2 * MS);
+    CHECK(timeout_ns(sim, ex, 3 * MS) == -ETIME);
+    CHECK(vsr_sim_now(sim) == start + 5 * MS);
+    CHECK(vsr_sim_advance(sim) == -1 && reap(ex, cqes, 4) == 0);
+    CHECK(vsr_sim_inflight(sim, 0) == 3 && names_in(sim, "/") == 1);
+
+    /* At its end those whose latency has elapsed complete at once, in order,
+     * and the FSYNC only when its own has. */
+    vsr_sim_disk_hang(sim, 0, 0);
+    CHECK(vsr_sim_advance(sim) == 2 && vsr_sim_now(sim) == start + 5 * MS);
+    CHECK(reap(ex, cqes, 4) == 2);
+    CHECK(cqes[0].user_data == 0x70 && cqes[0].result == (int32_t)BLOCK);
+    CHECK(cqes[1].user_data == 0x71 && cqes[1].result == 0);
+    CHECK(block_is(sim, 0, "f", 0, 0x11) && is_dir(sim, "d"));
+    CHECK(settle(sim) == 1 && vsr_sim_now(sim) == start + 10 * MS);
+    CHECK(reap(ex, cqes, 4) == 1);
+    CHECK(cqes[0].user_data == 0x72 && cqes[0].result == 0);
+
+    /* A hang that ends before the latency has delays nothing. */
+    start = vsr_sim_now(sim);
+    start_write(ex, fd, 1, bytes[0], 0x74);
+    vsr_sim_disk_hang(sim, 0, 1);
+    CHECK(vsr_sim_advance(sim) == -1);
+    vsr_sim_disk_hang(sim, 0, 0);
+    CHECK(wait_one(sim, ex).result == (int32_t)BLOCK);
+    CHECK(vsr_sim_now(sim) == start + 2 * MS);
+
+    /* The faults are those in force when the record completes. */
+    vsr_sim_disk_hang(sim, 0, 1);
+    start_write(ex, fd, 1, bytes[1], 0x75);
+    CHECK(timeout_ns(sim, ex, 3 * MS) == -ETIME);
+    faults.disk.error_ppm = ALWAYS;
+    vsr_sim_set_node_disk(sim, 0, &faults.disk);
+    vsr_sim_disk_hang(sim, 0, 0);
+    CHECK(wait_one(sim, ex).result == -EIO && block_is(sim, 0, "f", 1, 0x11));
+    vsr_sim_set_node_disk(sim, 0, NULL);
+    fsync_dir(sim, ex, "/");
+
+    /* A crash drops the records, and ends the hang. */
+    vsr_sim_disk_hang(sim, 0, 1);
+    start_write(ex, fd, 1, bytes[1], 0x76);
+    CHECK(timeout_ns(sim, ex, 3 * MS) == -ETIME);
+    vsr_sim_crash(sim, 0);
+    vsr_sim_disk_hang(sim, 0, 0);
+    CHECK(settle(sim) == 0);
+    ex = vsr_sim_restart(sim, 0);
+    vsr_sim_disk_hang(sim, 0, 1);
+    vsr_sim_crash(sim, 0);
+    ex = vsr_sim_restart(sim, 0);
+    fd = open_at(sim, ex, VSR_SIM_ROOT, "f", O_RDWR);
+    CHECK(fd >= 0 && reap(ex, cqes, 4) == 0);
+    CHECK(block_is(sim, 0, "f", 1, 0));
+
+    /* A hang from the start of a node, and one the world ends with. */
+    vsr_sim_crash(sim, 0);
+    vsr_sim_disk_hang(sim, 0, 1);
+    ex = vsr_sim_restart(sim, 0);
+    sqe = make_sqe(VSR_IO_SQE_MKDIRAT, VSR_SIM_ROOT, 0x77);
+    sqe.addr = "late";
+    submit(ex, &sqe, 1);
+    CHECK(settle(sim) == 0 && missing(sim, "late"));
+    vsr_sim_destroy(sim);
+}
+
+/* Makes the node's FSYNCs, and nothing else, complete -EIO or not. */
+static void fail_fsync(struct vsr_sim *sim, bool fail, uint32_t keep_ppm)
+{
+    struct vsr_sim_disk_faults faults;
+
+    memset(&faults, 0, sizeof(faults));
+    faults.latency_min_ns = faults.latency_max_ns = 1 * MS;
+    faults.fsync_min_ns = faults.fsync_max_ns = 5 * MS;
+    faults.unsynced_keep_ppm = keep_ppm;
+    faults.error_ppm = fail ? ALWAYS : 0;
+    faults.error_ops = VSR_SIM_DISK_FSYNC;
+    vsr_sim_set_node_disk(sim, 0, &faults);
+}
+
+static void start_fsync(struct vsr_io_executor ex, int fd, uint64_t user_data)
+{
+    struct vsr_io_sqe sqe = make_sqe(VSR_IO_SQE_FSYNC, fd, user_data);
+
+    submit(ex, &sqe, 1);
+}
+
+/* One file through a failed FSYNC, a good one and a crash. Its blocks: 0 is
+ * durable; 1 is durable, then rewritten and lost; 2 is lost; 3 is lost, then
+ * written again; 4 is written after the failed FSYNC started; 5 before that,
+ * and again after; 6 after both FSYNCs. */
+static void failed_fsync(uint32_t keep_ppm)
+{
+    static unsigned char fresh[2][BLOCK];
+    struct vsr_sim *sim = make_world(seed, 1, NULL);
+    struct vsr_io_executor ex = vsr_sim_executor(sim, 0);
+    struct vsr_sim_trace trace;
+    struct torn_count count;
+    int fd = open_at(sim, ex, VSR_SIM_ROOT, "f", O_CREAT | O_RDWR);
+
+    fill(fresh[0], BLOCK, 0x44);
+    fill(fresh[1], BLOCK, 0x45);
+    memset(&count, 0, sizeof(count));
+    trace.ctx = &count;
+    trace.event = count_torn;
+    vsr_sim_set_trace(sim, &trace);
+    fsync_dir(sim, ex, "/");
+    CHECK(write_block(sim, ex, fd, 0, 0x10) == (int32_t)BLOCK);
+    CHECK(write_block(sim, ex, fd, 1, 0x11) == (int32_t)BLOCK);
+    CHECK(fsync_fd(sim, ex, fd) == 0);
+    CHECK(write_block(sim, ex, fd, 1, 0x21) == (int32_t)BLOCK);
+    CHECK(write_block(sim, ex, fd, 2, 0x22) == (int32_t)BLOCK);
+    CHECK(write_block(sim, ex, fd, 3, 0x23) == (int32_t)BLOCK);
+    CHECK(write_block(sim, ex, fd, 5, 0x25) == (int32_t)BLOCK);
+
+    fail_fsync(sim, true, keep_ppm);
+    start_fsync(ex, fd, 0x90);
+    start_write(ex, fd, 4, fresh[0], 0x91);
+    start_write(ex, fd, 5, fresh[1], 0x92);
+    CHECK(wait_one(sim, ex).result == (int32_t)BLOCK);
+    CHECK(wait_one(sim, ex).result == (int32_t)BLOCK);
+    CHECK(wait_one(sim, ex).result == -EIO);
+    fail_fsync(sim, false, keep_ppm);
+
+    /* Readers see all of it. */
+    CHECK(block_is(sim, 0, "f", 1, 0x21) && block_is(sim, 0, "f", 2, 0x22));
+    CHECK(block_is(sim, 0, "f", 4, 0x44) && block_is(sim, 0, "f", 5, 0x45));
+    CHECK(read_at(sim, ex, fd, 2 * BLOCK, fresh[0], BLOCK) == (int32_t)BLOCK);
+    CHECK(all_bytes(fresh[0], BLOCK, 0x22));
+
+    /* The next good FSYNC covers what was written since, and no more. Half
+     * a block written again makes the whole block ordinary. */
+    fill(fresh[0], BLOCK, 0x23);
+    CHECK(write_at(sim, ex, fd, 3 * BLOCK, fresh[0], BLOCK / 2) ==
+          (int32_t)BLOCK / 2);
+    CHECK(fsync_fd(sim, ex, fd) == 0 && fsync_fd(sim, ex, fd) == 0);
+    CHECK(durable_is(sim, "f", 0, 0x10) && durable_is(sim, "f", 1, 0x11));
+    CHECK(durable_is(sim, "f", 2, 0) && durable_is(sim, "f", 3, 0x23));
+    CHECK(durable_is(sim, "f", 4, 0x44) && durable_is(sim, "f", 5, 0x45));
+    CHECK(block_is(sim, 0, "f", 1, 0x21) && block_is(sim, 0, "f", 2, 0x22));
+
+    /* A crash reverts what was lost, whatever it keeps of the rest. */
+    CHECK(write_block(sim, ex, fd, 6, 0x66) == (int32_t)BLOCK);
+    vsr_sim_crash(sim, 0);
+    CHECK(block_is(sim, 0, "f", 1, 0x11) && block_is(sim, 0, "f", 2, 0));
+    CHECK(block_is(sim, 0, "f", 3, 0x23) && block_is(sim, 0, "f", 4, 0x44));
+    CHECK(block_is(sim, 0, "f", 5, 0x45));
+    CHECK(block_is(sim, 0, "f", 6, keep_ppm == ALWAYS ? 0x66 : 0));
+    CHECK(count.torn == (keep_ppm == ALWAYS ? 2 : 3));
+
+    /* What was lost is an ordinary block again, once written. */
+    ex = vsr_sim_restart(sim, 0);
+    fd = open_at(sim, ex, VSR_SIM_ROOT, "f", O_RDWR);
+    CHECK(write_block(sim, ex, fd, 2, 0x72) == (int32_t)BLOCK);
+    CHECK(fsync_fd(sim, ex, fd) == 0 && durable_is(sim, "f", 2, 0x72));
+    vsr_sim_destroy(sim);
+}
+
+/* Two FSYNCs in flight at once, the first of which fails or not. */
+static void overlapping_fsyncs(bool first_fails, bool rewritten)
+{
+    static unsigned char again[BLOCK];
+    struct vsr_sim *sim = make_world(seed, 1, NULL);
+    struct vsr_io_executor ex = vsr_sim_executor(sim, 0);
+    int fd = open_at(sim, ex, VSR_SIM_ROOT, "f", O_CREAT | O_RDWR);
+
+    fill(again, BLOCK, 0x22);
+    CHECK(write_block(sim, ex, fd, 0, 0x11) == (int32_t)BLOCK);
+    fail_fsync(sim, first_fails, 0);
+    start_fsync(ex, fd, 0x93);
+    CHECK(timeout_ns(sim, ex, 1 * MS) == -ETIME);
+    start_fsync(ex, fd, 0x94);
+    if (rewritten) {
+        start_write(ex, fd, 0, again, 0x95);
+        CHECK(wait_one(sim, ex).result == (int32_t)BLOCK);
+    }
+    CHECK(wait_one(sim, ex).result == (first_fails ? -EIO : 0));
+    fail_fsync(sim, !first_fails, 0);
+    CHECK(wait_one(sim, ex).result == (first_fails ? 0 : -EIO));
+
+    /* The good one doesn't save what the failed one lost, and the failed one
+     * doesn't lose what the good one saved. */
+    CHECK(durable_is(sim, "f", 0, first_fails ? 0 : 0x11));
+    CHECK(block_is(sim, 0, "f", 0, rewritten ? 0x22 : 0x11));
+    fail_fsync(sim, false, 0);
+    CHECK(fsync_fd(sim, ex, fd) == 0);
+    CHECK(durable_is(sim, "f", 0, rewritten ? 0x22 : first_fails ? 0 : 0x11));
+    vsr_sim_destroy(sim);
+}
+
+static void test_failed_fsync(void)
+{
+    struct vsr_sim *sim;
+    struct vsr_io_executor ex;
+    int fd;
+    int root;
+
+    failed_fsync(0);
+    failed_fsync(ALWAYS);
+    overlapping_fsyncs(true, false);
+    overlapping_fsyncs(true, true);
+    overlapping_fsyncs(false, false);
+    overlapping_fsyncs(false, true);
+
+    /* Neither a truncation nor a later write is undone by a failure that
+     * started before it. */
+    sim = make_world(seed, 1, NULL);
+    ex = vsr_sim_executor(sim, 0);
+    fd = open_at(sim, ex, VSR_SIM_ROOT, "f", O_CREAT | O_RDWR);
+    root = open_at(sim, ex, VSR_SIM_ROOT, "/", O_RDONLY | O_DIRECTORY);
+    CHECK(write_block(sim, ex, fd, 1, 0x11) == (int32_t)BLOCK);
+    fail_fsync(sim, true, 0);
+    start_fsync(ex, fd, 0x96);
+    CHECK(open_at(sim, ex, VSR_SIM_ROOT, "f", O_RDWR | O_TRUNC) >= 0);
+    CHECK(write_block(sim, ex, fd, 0, 0x22) == (int32_t)BLOCK);
+    CHECK(wait_one(sim, ex).result == -EIO);
+
+    /* A failed FSYNC of the directory loses no name: the next covers it. */
+    CHECK(fsync_fd(sim, ex, root) == -EIO);
+    fail_fsync(sim, false, 0);
+    CHECK(fsync_fd(sim, ex, fd) == 0 && fsync_fd(sim, ex, root) == 0);
+    vsr_sim_crash(sim, 0);
+    CHECK(holds(sim, "f", 1, 0x22));
+    vsr_sim_destroy(sim);
+
+    /* Until then the name is at risk, at the rate of the others. */
+    sim = make_world(seed, 1, NULL);
+    ex = vsr_sim_executor(sim, 0);
+    root = open_at(sim, ex, VSR_SIM_ROOT, "/", O_RDONLY | O_DIRECTORY);
+    fail_fsync(sim, true, ALWAYS);
+    CHECK(mkdir_at(sim, ex, "d") == 0 && fsync_fd(sim, ex, root) == -EIO);
+    vsr_sim_crash(sim, 0);
+    CHECK(is_dir(sim, "d"));
+    vsr_sim_destroy(sim);
+}
+
+/* The draws of a seed. Returns the generator's next value after the same
+ * records under the given faults, as the world's or as the node's own. */
+static uint64_t next_draw(const struct vsr_sim_disk_faults *faults, bool own)
+{
+    struct vsr_sim *sim = names_world(seed, 0);
+    struct vsr_io_executor ex = vsr_sim_executor(sim, 0);
+    struct vsr_sim_faults world;
+    unsigned char got[BLOCK];
+    uint64_t value;
+    int fd;
+
+    put(sim, ex, "f", 1, 0x11);
+    fd = open_at(sim, ex, VSR_SIM_ROOT, "f", O_RDWR);
+    memset(&world, 0, sizeof(world));
+    if (own) {
+        vsr_sim_set_node_disk(sim, 0, faults);
+    } else {
+        world.disk = *faults;
+        vsr_sim_set_faults(sim, &world);
+    }
+    (void)read_at(sim, ex, fd, 0, got, BLOCK);
+    (void)write_block(sim, ex, fd, 0, 0x22);
+    (void)fallocate_block(sim, ex, fd, 1);
+    CHECK(mkdir_at(sim, ex, "d") == 0 && names_in(sim, "/") == 2);
+    value = vsr_sim_random(sim);
+    vsr_sim_destroy(sim);
+    return value;
+}
+
+static void test_disk_draws(void)
+{
+    struct vsr_sim_disk_faults faults;
+    struct vsr_sim *twin = names_world(seed, 0);
+    uint64_t undrawn = vsr_sim_random(twin);
+    uint64_t drawn;
+
+    /* A kind that isn't named draws nothing, nor does a path record of
+     * itself: three data records drew three times. */
+    memset(&faults, 0, sizeof(faults));
+    CHECK(next_draw(&faults, false) == undrawn);
+    faults.error_ppm = 500000;
+    faults.error_ops = VSR_SIM_DISK_FSYNC;
+    CHECK(next_draw(&faults, false) == undrawn);
+    vsr_sim_destroy(twin);
+    twin = names_world(seed, 0);
+    for (uint32_t i = 0; i < 3; ++i) {
+        (void)vsr_sim_random_below(twin, 1000000);
+    }
+    drawn = vsr_sim_random(twin);
+    vsr_sim_destroy(twin);
+    faults.error_ops = 0;
+    CHECK(drawn != undrawn && next_draw(&faults, false) == drawn);
+
+    /* The same faults draw the same as a node's own. */
+    CHECK(next_draw(&faults, true) == drawn);
+}
+
+/* ------------------------------------------------------------------------
  * Directories and inspection
  * --------------------------------------------------------------------- */
 
@@ -2965,6 +3564,11 @@ int main(int argc, char **argv)
     test_crash_names_space();
     test_crash_names_rules();
     test_crash_names_replay();
+    test_node_disk();
+    test_error_ops();
+    test_disk_hang();
+    test_failed_fsync();
+    test_disk_draws();
     test_directories();
     test_listing();
     test_contract_details();
