@@ -76,8 +76,11 @@ transfer and the fetch server are in [transfer.md](transfer.md).
    best offer is that primary's. The replica stays owed a quorum recovery
    (`quorum_recovery`) until such a recovery completes. None completes in an
    epoch whose recovered log ends in a RECONFIGURE of that epoch, committed
-   or not. Every hard state records the debt (`recovery_owed`), and a learner
-   can owe one too (decisions/lost-learner-recovers-by-quorum).
+   or not. A replica that the current group names as a witness also waits until
+   `f + 1` full members hold the offer's checkpoint prefix
+   (decisions/witness-recovers-after-full-members). Every hard state records
+   the debt (`recovery_owed`), and a learner can owe one too
+   (decisions/lost-learner-recovers-by-quorum).
 10. A replica becomes NORMAL after a transfer only once the selected log is
     stable to its end, the committed floor is stable, a full member has
     applied and stored client results through `applied_needed`, and a
@@ -268,9 +271,9 @@ the highest seen, and marks the hard state dirty. It has no election timer.
   request's nonce, a later request from the same peer replacing it, and
   answers in `recover_response_poll`, one reply per poll: the primary with
   a current offer and number `log_end - 1` (it waits while it can make no
-  offer), others with no state and number zero. A reply is sent once; a
-  round reset drops replies not yet sent, and the requester's retry asks
-  again.
+  offer), others with no state and number `stable_end - 1`. A reply is sent
+  once; a round reset drops replies not yet sent, and the requester's retry
+  asks again.
 - **Responses.** A response counts if it echoes the nonce, is not from a
   lower view, carries state exactly when it comes from that view's primary,
   and its offer is compatible and in that view. A response from a higher
@@ -280,6 +283,11 @@ the highest seen, and marks the hard state dirty. It has no election timer.
   highest view among them and its offer the best, the replica selects with
   goal `TARGET_RECOVERY` and `rebuild` set. A replica that is itself the
   primary of that view waits until its peers move to another view.
+- **Witness.** When the offer has a checkpoint and the current group names
+  the replica as a witness, it selects only once the numbers of `f + 1` full
+  members' counted responses, the primary's among them, reach the
+  checkpoint's op. Until then the round stays open, the retry timer asks
+  every member again, and a later response replaces its sender's number.
 
 On completion the replica clears `quorum_recovery`, and the NORMAL record it
 stores for that already says that nothing is owed. If the epoch is
@@ -411,7 +419,7 @@ ID. Message bodies are those of docs/vsr-api.md.
 | START_VIEW | the offer's `log_end - 1` | the offer |
 | PREPARE_OK after a transfer | `stable_end - 1` | none |
 | RECOVERY | 0 | the round's nonce, no state |
-| RECOVERY_RESPONSE | primary: the offer's `log_end - 1`; others: 0 | the request's nonce; the offer from the primary only |
+| RECOVERY_RESPONSE | primary: the offer's `log_end - 1`; others: `stable_end - 1` | the request's nonce; the offer from the primary only |
 | discovery GET_STATE | 0 | revision zero, `first = end = 0`, one entry, `command_bytes + manifest_bytes` bytes, a fresh nonce |
 | GET_LOG, range GET_STATE | 0 | the selected revision, `[next, log_end)`, `fetch_budget`'s limits, a fresh nonce |
 | NEW_STATE, LOG, STATE_UNAVAILABLE | the offer's `log_end - 1` | a chunk (see [transfer.md](transfer.md) "Offers and the fetch server") |
@@ -540,6 +548,9 @@ ID. Message bodies are those of docs/vsr-api.md.
   own hard state is being stored.
 - A recovering replica that is the primary of the highest view its peers
   report waits, with no timer of its own, until they move to another view.
+- A witness that lost its state stays RECOVERING while fewer than `f + 1`
+  full members can answer that they hold the checkpoint's prefix
+  (decisions/witness-recovers-after-full-members).
 - With `f = 0` a replica that lost its state cannot recover: `n`
   responses from `n - 1` peers never form ([model.md](../model.md)
   "Replication and recovery").

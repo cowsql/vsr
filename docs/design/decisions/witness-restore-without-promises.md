@@ -9,18 +9,25 @@ promises still gate every TRIM a witness stores and the publication of
 an advertised remote anchor, and a remote anchor never counts as a fresh
 promise.
 
-Why: a witness restores a donor's anchor only when it cannot vouch for the
-prefix itself. Recovery rebuilds a failed member, and a transfer restores
-the anchor only when the entry it closes with is absent or divergent
-locally; a witness that holds that very entry keeps its prefix instead. So
-the witness belonged to none of the quorums that committed the anchored
-prefix. Every member of those quorums retains or covers the prefix, and at
-least one survives the configured failures, so the local copy decides
-nothing. The comment in `store_poll` in `src/checkpoint.c` states this.
+Why: by the time of the RESTORE the local copy decides nothing.
+
+- In a transfer, a witness that kept its state restores the anchor only when
+  the entry it closes with is absent or divergent locally; one that holds that
+  very entry keeps its prefix instead. So it belonged to none of the quorums
+  that committed the anchored prefix. Every member of those quorums retains or
+  covers the prefix, and at least one survives the configured failures.
+- In a recovery, the witness may have belonged to all of them. There the
+  transition module has already waited until `f + 1` full members hold the
+  prefix (decisions/witness-recovers-after-full-members).
+
+The comment in `store_poll` in `src/checkpoint.c` states this.
 
 Rejected: waiting, as TRIM does, for `f + 1` advertisements before the
 RESTORE. It deadlocks against a recovering full member that needs the
 witness normal before it can advertise again, and a witness recovering at
-an old view waited forever once the group changed view. Seeded simulator
+an old view waited forever once the group changed view. The wait in a recovery
+has neither fault: it counts answers of the recovery round, which a full
+member gives as soon as it is NORMAL, and a higher view restarts that round.
+Seeded simulator
 runs found both; `tests/regression/recovery_coverage.c` and
 `tests/regression/witness_prefix.c` reproduce them.

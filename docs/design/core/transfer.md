@@ -94,14 +94,19 @@ These exceptions apply:
 - Unless rebuilding, a full member whose application has already applied
   the checkpoint's op keeps its state; INSTALL never moves the application
   behind what it has applied.
-- A witness keeps its prefix when the offer has no checkpoint, when the
-  checkpoint is at or below its `stable_commit`, or, unless rebuilding, when
-  it holds the very entry the anchor closes with (same op, view and epoch,
-  the previous group's epoch when the anchor is the boundary:
+- A witness keeps its prefix when the offer has no checkpoint, or when the
+  checkpoint is at or below its `stable_commit`.
+- Unless rebuilding, a replica that adopts in the role it already has (so not
+  a promoted witness) keeps its prefix when it holds the very entry the
+  checkpoint closes with (same op, view and epoch, the
+  previous group's epoch when the checkpoint is the boundary:
   `anchor_retained`). It looks for that entry only when it lies in its
   readable written log (`readable_begin <= op < written_end`), from the
   cache or with one anchor LOAD; a NOT_FOUND, or a load returning other
-  than that one entry, counts as not held.
+  than that one entry, counts as not held. A full member then applies the
+  prefix from its own log. It must not depend on the image, whose only copy
+  may have been lost with its owner
+  (decisions/witness-recovers-after-full-members).
 - On a full member, a newer local checkpoint at or below the selected
   committed position replaces an older or absent selected one.
 - In an epoch transfer or a recovery, a replica that is a full member of

@@ -158,7 +158,7 @@ The message bodies follow the type comments of `enum vsr_message_type`:
   is the message number.
 - START_VIEW carries a log state whose last op is the message number.
 - RECOVERY carries a nonce and no state, number zero. RECOVERY_RESPONSE
-  carries a nonce and either no state with number zero or a log state whose
+  carries a nonce and either no state, with any number, or a log state whose
   last op is the number.
 - GET_STATE and GET_LOG carry a fetch, number zero: a nonce, zero
   `reserved`, and nonzero `max_entries` and `max_bytes`. Only GET_STATE may
