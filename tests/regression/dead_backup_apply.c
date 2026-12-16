@@ -20,11 +20,11 @@
  *
  * Only the RECONFIGURE that ends the epoch waits for the other members now
  * (docs/design/decisions/boundary-final-commit.md), and for a member whose
- * SEND stays outstanding no longer than retry_ns and the next TIME. The cases
- * kill a backup, kill the old primary, and replace a dead member by
- * RECONFIGURE, with its SENDs ending RETRY and with them never ending. The
- * memory cluster completes every SEND OK at once, so the test withholds the
- * completion of those to the dead member itself. */
+ * SEND stays outstanding no longer than retry_ns. The cases kill a backup, kill
+ * the old primary, and replace a dead member by RECONFIGURE, with its SENDs
+ * ending RETRY and with them never ending. The memory cluster completes every
+ * SEND OK at once, so the test withholds the completion of those to the dead
+ * member itself. */
 
 enum { MEMBERS = 3, NODES = 4, LEARNER = 4, REQUESTS = 24, RETRY = 5 };
 
@@ -42,6 +42,7 @@ struct group {
     uint64_t dead;   /* the crashed member, or 0 */
     bool silent;     /* SENDs to the dead member never complete */
     uint64_t alone;  /* member whose epoch announcements are late, or 0 */
+    bool voteless;   /* PREPARE_OKs are late */
 };
 
 static struct vsr_status status(struct mem_node *node)
@@ -95,10 +96,13 @@ static void fail_dead_sends(struct group *group)
 
 /* A live backup that heard the final commit enters the new epoch first, and
  * its START_EPOCH takes the primary along at once, before the wait under test
- * ends. These messages stay queued while the primary must get there alone. */
+ * ends. These messages stay queued while the primary must get there alone, and
+ * PREPARE_OKs while the boundary must not commit yet. */
 static bool late(const struct group *group, const struct vsr_message *message,
                  uint64_t to)
 {
+    if (group->voteless && message->type == VSR_MSG_PREPARE_OK)
+        return true;
     return group->alone != 0 && to == group->alone &&
            (message->type == VSR_MSG_START_EPOCH ||
             message->type == VSR_MSG_NEW_EPOCH);
@@ -338,7 +342,9 @@ static bool sending_to_dead(const struct group *group, struct mem_node *node)
 /* Replaces dead member 3 by learner 4. From when the boundary is committed,
  * the primary waits for the SEND outstanding to member 3. One that ends RETRY
  * lets it issue a plain COMMIT, which is enough. One that never ends is given
- * up at the first TIME from retry_ns on, at most another retry_ns later. */
+ * up retry_ns later: the primary reports no later deadline while it waits, so
+ * a host that sleeps until then brings the TIME that ends the wait
+ * (docs/design/decisions/deadline-means-work.md). */
 static void replace_dead_member(bool silent)
 {
     const struct vsr_member replacement[MEMBERS] = {{1, VSR_MEMBER_FULL, 0},
@@ -351,6 +357,11 @@ static void replace_dead_member(bool silent)
     crash(&group, 3);
     commands(&group, 0, REQUESTS);
     join(&group);
+    /* The dead member's retry runs on multiples of RETRY and the live one's
+     * from the PREPARE of the boundary, so a commit later than that PREPARE and
+     * off those multiples ends the wait at a time that neither reports. */
+    while (group.now % RETRY != 1)
+        pass(&group);
 
     struct mem_node *primary = group.nodes[0];
     const uint64_t boundary = status(primary).committed + 1;
@@ -358,7 +369,12 @@ static void replace_dead_member(bool silent)
 
     CHECK(leader(&group) == primary);
     group.alone = mem_node_id(primary);
+    group.voteless = true;
     submit(primary, number, 0, VSR_REQUEST_RECONFIGURE, &next);
+    drive(&group);
+    pass(&group);
+    CHECK(status(primary).committed < boundary);
+    group.voteless = false;
     drive(&group);
     for (unsigned round = 0; status(primary).committed < boundary; round++) {
         CHECK(round < 64);
@@ -374,11 +390,14 @@ static void replace_dead_member(bool silent)
      * issued the final commit. */
     CHECK(status(group.nodes[1]).committed == boundary);
     while (status(primary).epoch == 0) {
-        CHECK(group.now < committed_at + 2 * (uint64_t)RETRY);
+        CHECK(group.now < committed_at + RETRY);
+        if (silent)
+            CHECK(mem_node_event(primary, NULL).deadline <=
+                  committed_at + RETRY);
         pass(&group);
     }
     if (silent)
-        CHECK(group.now >= committed_at + RETRY);
+        CHECK(group.now == committed_at + RETRY);
     else
         CHECK(group.now < committed_at + RETRY);
     group.alone = 0;

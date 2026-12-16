@@ -233,9 +233,9 @@ void vsr_protocol_hard(struct vsr *v, struct vsr_hard_state *h)
         state,          v->status.role};
 }
 
-struct vsr_log_slot *vsr_protocol_log_find(struct vsr *v, uint64_t op)
+struct vsr_log_slot *vsr_protocol_log_find(const struct vsr *v, uint64_t op)
 {
-    struct vsr_protocol *p = vsr_protocol(v);
+    const struct vsr_protocol *p = vsr_protocol_const(v);
     struct vsr_log_slot *s =
         &p->log[(op - 1u) % v->options.limits.log_cache_entries];
     return s->used && s->entry.op == op ? s : NULL;
@@ -596,9 +596,12 @@ static bool sync_poll(struct vsr *v)
     return true;
 }
 
-bool vsr_protocol_load_log(struct vsr *v, uint64_t first, uint64_t end)
+/* The LOAD of [first, end) that could be issued now, shortened to what the
+ * cache and the payload budget take; false when there is none. */
+static bool log_read(const struct vsr *v, uint64_t first, uint64_t end,
+                     struct vsr_store_read *read)
 {
-    struct vsr_protocol *p = vsr_protocol(v);
+    const struct vsr_protocol *p = vsr_protocol_const(v);
     /* Every LOAD names stored_sequence, so it may only address the range that
      * revision retains; a compacted prefix is expected absence, never fatal. */
     if (p->log_loading || first >= end || first < p->readable_begin ||
@@ -614,7 +617,7 @@ bool vsr_protocol_load_log(struct vsr *v, uint64_t first, uint64_t end)
         count = (uint32_t)(end - first);
     /* Modulo cache placement must never replace an unstored append. */
     for (uint32_t i = 0; i < count; ++i) {
-        struct vsr_log_slot *s =
+        const struct vsr_log_slot *s =
             &p->log[(first + i - 1) % v->options.limits.log_cache_entries];
         if (s->used && s->entry.op != first + i &&
             (s->sequence == 0 || s->sequence > v->status.stored_sequence)) {
@@ -624,20 +627,27 @@ bool vsr_protocol_load_log(struct vsr *v, uint64_t first, uint64_t end)
     }
     if (count == 0)
         return false;
-    end = first + count;
-    struct vsr_store_read read = {v->status.stored_sequence,
-                                  first,
-                                  end,
-                                  {0, 0},
-                                  bytes,
-                                  VSR_LOAD_LOG,
-                                  count};
-    if (!vsr_protocol_emit(v, VSR_OP_LOAD, 0, VSR_TAG_LOG, &read, NULL, 0,
-                           bytes))
+    *read = (struct vsr_store_read){v->status.stored_sequence,
+                                    first,
+                                    first + count,
+                                    {0, 0},
+                                    bytes,
+                                    VSR_LOAD_LOG,
+                                    count};
+    return vsr_operation_available(v, VSR_OP_LOAD, bytes);
+}
+
+bool vsr_protocol_load_log(struct vsr *v, uint64_t first, uint64_t end)
+{
+    struct vsr_protocol *p = vsr_protocol(v);
+    struct vsr_store_read read;
+    if (!log_read(v, first, end, &read) ||
+        !vsr_protocol_emit(v, VSR_OP_LOAD, 0, VSR_TAG_LOG, &read, NULL, 0,
+                           read.max_bytes))
         return false;
     p->log_loading = true;
     p->load_first = first;
-    p->load_end = end;
+    p->load_end = read.end;
     return true;
 }
 
@@ -1073,8 +1083,9 @@ static bool commit_poll(struct vsr *v)
  * while its envelope is still valid. Issuing it is enough, and a member whose
  * SEND is still outstanding at boundary_at is left out: the host may hold a
  * SEND to a dead peer for as long as it likes. One with no SEND outstanding
- * only lacks an operation slot and is waited for even then. */
-static bool boundary_waits(const struct vsr *v)
+ * only lacks an operation slot and is waited for even then. passed says whether
+ * to answer as if boundary_at had passed. */
+static bool boundary_waits(const struct vsr *v, bool passed)
 {
     const struct vsr_protocol *p = vsr_protocol_const(v);
     if (p->proposed_boundary == 0 ||
@@ -1082,7 +1093,6 @@ static bool boundary_waits(const struct vsr *v)
         v->status.state != VSR_STATE_NORMAL ||
         v->status.primary != v->options.replica)
         return false;
-    bool passed = p->boundary_at != VSR_NO_DEADLINE && v->now >= p->boundary_at;
     for (uint32_t i = 0; i < p->current.count; ++i) {
         const struct vsr_peer *peer = &p->peers[i];
         if (i != p->self && peer->commit_sent < p->stable_commit &&
@@ -1734,7 +1744,8 @@ bool vsr_protocol_poll(struct vsr *v)
             p->notified_commit = p->readable_begin - 1;
             return true;
         }
-        boundary = boundary_waits(v);
+        boundary = boundary_waits(v, p->boundary_at != VSR_NO_DEADLINE &&
+                                         v->now >= p->boundary_at);
         if (boundary) {
             if (p->boundary_at == VSR_NO_DEADLINE)
                 p->boundary_at = vsr_after(v, v->options.retry_ns);
@@ -1775,12 +1786,42 @@ bool vsr_protocol_poll(struct vsr *v)
     return reclaim_poll(v);
 }
 
+/* Whether entries wait to be stored and store_poll could issue their STORE: a
+ * transaction slot and an operation are free, or the sequences have run out. */
+static bool append_possible(const struct vsr *v)
+{
+    const struct vsr_protocol *p = vsr_protocol_const(v);
+    return p->written_end < p->log_end &&
+           (p->next_sequence == UINT64_MAX ||
+            (p->transactions[p->next_sequence % p->transaction_capacity]
+                     .sequence == 0 &&
+             vsr_operation_available(v, VSR_OP_STORE, 0)));
+}
+
+/* Whether the boundary waits only for members that boundary_at leaves out, and
+ * the poll could then announce its entry or load it. */
+static bool boundary_possible(const struct vsr *v)
+{
+    const struct vsr_protocol *p = vsr_protocol_const(v);
+    const uint64_t next = p->notified_commit + 1;
+    struct vsr_store_read read;
+    return next <= p->stable_commit && boundary_waits(v, false) &&
+           !boundary_waits(v, true) &&
+           (vsr_protocol_log_find(v, next) != NULL ||
+            log_read(v, next, p->stable_commit + 1, &read));
+}
+
+/* Each timer counts only while something would act on it, were it to expire
+ * now (docs/design/decisions/deadline-means-work.md). Every TIME past the
+ * heartbeat and the peers' retries re-arms them, in any state. */
 uint64_t vsr_protocol_deadline(const struct vsr *v)
 {
     const struct vsr_protocol *p = vsr_protocol_const(v);
     uint64_t next = p->heartbeat_at;
-    if (p->append_at < next)
+    if (p->append_at < next && append_possible(v))
         next = p->append_at;
+    if (p->boundary_at < next && boundary_possible(v))
+        next = p->boundary_at;
     for (uint32_t i = 0; i < p->current.count; ++i)
         if (p->peers[i].retry_at < next)
             next = p->peers[i].retry_at;

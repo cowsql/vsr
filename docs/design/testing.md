@@ -89,15 +89,15 @@ The H, S, W, E, F and X oracles that this doc cites are in
 | Layer | Programs | Harness | Oracles |
 | --- | --- | --- | --- |
 | Unit | `UNIT_TESTS`, `tests/unit/` | each its own; `random`, `memory`, `pure_executor`, `faulty_executor` | its own checks; W5 in `tests/unit/engine` |
-| Integration, core | `INTEGRATION_TESTS` over the in-memory host | `memory_cluster` | H1 to H10 |
+| Integration, core | `INTEGRATION_TESTS` over the in-memory host | `memory_cluster` | H1 to H11 |
 | Integration, API | `api_contract`; `libheader.a` | none | its own checks; compilation |
 | Integration, I/O | `uring_smoke`, `uring_refusals`, `executor_conformance` | `faulty_executor` | its own checks; E1 to E3 |
 | I/O world | `engine`, `streams`, `snapshots`, `uring_faults`; `regression/compare_load_order` | `io_world` | W1 to W6 |
 | Regression | `REGRESSION_TESTS`, `tests/regression/` | `memory_cluster`, `io_world` or none | the harness's, plus the test's own |
-| Seeded scheduler | `FUZZY_TESTS`: `cluster`, `cluster_extended` | `tests/fuzzy/scenario.c` over `memory_cluster` | H1 to H10, S1 to S7 |
+| Seeded scheduler | `FUZZY_TESTS`: `cluster`, `cluster_extended` | `tests/fuzzy/scenario.c` over `memory_cluster` | H1 to H11, S1 to S7 |
 | libFuzzer | `make fuzz`: `checked`, `validation`, `cluster_fuzz`, `frame`, `entry`, `recovery` | libFuzzer | F1 to F6 |
-| Benchmark | `make benchmark`: `tests/benchmark/core` | `memory_cluster` | H1 to H10, untimed; no thresholds |
-| Examples | `examples/*` in `TESTS` | `memory_cluster`, `examples/kv.c` | H1 to H10, X1 |
+| Benchmark | `make benchmark`: `tests/benchmark/core` | `memory_cluster` | H1 to H11, untimed; no thresholds |
+| Examples | `examples/*` in `TESTS` | `memory_cluster`, `examples/kv.c` | H1 to H11, X1 |
 
 **Unit tests** check one private module at a time. Some run the module
 against a double: the core's runtime against a small protocol double
@@ -116,7 +116,7 @@ input. `tests/unit/codec` and `tests/unit/store` seed the
 **Core integration tests** run real cores in the in-memory host,
 `tests/lib/memory_cluster`, with scripted schedules: the test chooses each
 event, delivery, execution and completion, and the host checks every one
-(H1 to H10). `api_contract` drives one core through `vsr_step_many` with
+(H1 to H11). `api_contract` drives one core through `vsr_step_many` with
 hand-built events and no host, so its expectations follow from
 `include/vsr.h` and `docs/vsr-api.md` alone. `tests/integration/header.c`
 is compiled into `libheader.a` with no implementation linked; it checks
@@ -211,7 +211,7 @@ The compiler, sanitizer, static-analysis and distribution checks of
 
 The matrix combines the last paragraph of [model.md](model.md) "Memory,
 scheduling, and failure" with the fault matrix above. "Scheduler" is
-`tests/fuzzy/scenario.c` with its profile flags. The host oracles H1 to H10
+`tests/fuzzy/scenario.c` with its profile flags. The host oracles H1 to H11
 run on every action of every scheduler run and of every test over
 `tests/lib/memory_cluster`.
 
@@ -222,6 +222,8 @@ run on every action of every scheduler run and of every test over
 | Concurrent view changes and recovery; recovery during view change | Covered | Scheduler flag `8` (crashes in VIEW_CHANGE, RECOVERING, TRANSITIONING, up to `f` down); `view_change_edges` (`recovering_primary`, `restart_while_recovering`, `skew_and_interrupt`); `transitions`; regressions `review_epoch_recovery_vote`, `epoch_announcement_recovery` |
 | Crash injection at transaction and checkpoint boundaries | Covered | `lifecycle` `append_crashes` (crash before the STORE executes, after it is readable but unacknowledged, after it is durable but unacknowledged) and `snapshot_crashes` (four stages around CAPTURE and SNAPSHOT_SYNC); scheduler crashes at any action, with the host discarding non-durable revisions and snapshots (`mem_store_crash`) |
 | Reordered effect completions | Covered | Scheduler separates `execute` from `complete` and picks effects at random; `normal_contract` `reversed_stores` |
+| Deadlines that bring work, whatever is outstanding | Covered | H11 on every step, so in every scheduler profile; regression `held_store_deadline` (each kind of round with its STORE held, past `view_timeout_ns` too); `view_change_edges` (`held_load_deadline`, `silent_primary`); `offers` `retry_without_slot`; `clients` `batch_delay_without_slot`; `dead_backup_apply` (the boundary's wait) |
+| Transfers longer than the view timeout | Covered | `transitions` (a catch-up and a backup's transfer held in their chunks, FETCH, INSTALL and replay keep the view; one whose source dies does not) |
 | Stale read rounds and read probes | Covered | Scheduler flag `64` with oracles H4 and S4; `reads` (`quorum_and_application_fence`, `backup_causal_and_deadline`) |
 | I/O faults | Covered | Scheduler flag `16`; `lifecycle` `failure_matrix` (every operation with every status); `failures`; `checkpoints` `capture_retry_and_stop` |
 | Disjoint epoch handoff | Covered | `epochs` `disjoint`; `examples/epochs`; scheduler flag `32` (disjoint successor of warmed learners) |

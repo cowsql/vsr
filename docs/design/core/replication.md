@@ -271,13 +271,23 @@ A TIME event arms `heartbeat_at`, `election_at` and each peer's `retry_at` if
 unset. At `heartbeat_at` every peer's heartbeat is marked due; at a peer's
 `retry_at` its `sent` falls back to `prepared`. `vsr_protocol_normal` re-arms
 all of them. `vsr_protocol_deadline` reports the earliest of `heartbeat_at`,
-`append_at`, the peers' `retry_at` and the extension modules' deadline. The
-backup's `election_at` is not reported: the transition module checks it in
-its poll, and the heartbeat deadline, always shorter than `view_timeout_ns`,
-brings the TIME after which that poll observes it. `boundary_at` is not
-reported either: the peers' `retry_at` brings a TIME within `retry_ns` of it,
-so a boundary waits for outstanding SENDs at most twice `retry_ns`.
-`vsr_protocol_normal` and `vsr_protocol_configuration` clear it.
+the peers' `retry_at`, `append_at` and the extension modules' deadline, each
+only while something would act on it
+([decisions/deadline-means-work](../decisions/deadline-means-work.md)):
+
+- `heartbeat_at` and the peers' `retry_at` count in every state, since every
+  TIME past them re-arms them. The heartbeat also brings every replica a
+  TIME at least once per `heartbeat_ns`, so a timer that a message arms
+  starts from a `now` no older than that.
+- `append_at` counts while entries past `written_end` wait for it and the
+  STORE could be issued: its transaction slot is free and an operation is
+  available.
+- `boundary_at` counts while a boundary waits only for members whose SEND is
+  outstanding, and its entry is cached or could be loaded, so a host that
+  wakes at the deadline waits for outstanding SENDs at most `retry_ns`.
+  `vsr_protocol_normal` and `vsr_protocol_configuration` clear it.
+- The backup's `election_at` is reported by the transition module, whose
+  poll acts on it.
 
 ### Emission and sends
 
@@ -431,7 +441,8 @@ commitment is inconsistent storage.
   primary that trimmed below it.
 - `tests/integration/clients.c`: the reply table, conflicting retries before
   and after restart, ordering, routing, boundary BUSY, client queries,
-  shared routes, payload backpressure and `batch_delay_ns`.
+  shared routes, payload backpressure and `batch_delay_ns`, whose deadline
+  is not reported while no operation slot is free.
 - `tests/integration/failures.c`: each load status and inconsistent load
   result, boot load retry, absent store and identity mismatch.
 - `tests/integration/lifecycle.c`: every operation reached through protocol
@@ -464,6 +475,10 @@ commitment is inconsistent storage.
   `vsr_protocol_configuration` clear every peer's `sending` flag while sends
   may be outstanding
   ([open/peer-send-flag-reset](../open/peer-send-flag-reset.md)).
+- **A demoted primary may delay one APPEND.** A transfer that discards an
+  unstored proposal leaves `append_at` set, so the replica's first APPEND as
+  a backup can wait for it, at most `batch_delay_ns`
+  ([open/demoted-primary-append-delay](../open/demoted-primary-append-delay.md)).
 - **Some branches and fields are dead**: an own-install boot branch, a
   CHECKPOINT event case and fields that are never read
   ([open/protocol-unreachable-state](../open/protocol-unreachable-state.md)).

@@ -178,7 +178,8 @@ advertisement step. Otherwise:
 
 - without the capture baseline, nothing starts and the hint stays set; the
   poll tries one cache eviction (see "Capacity" below) and ends if that
-  released an entry, or else goes on to the advertisement step;
+  released an entry, or else goes on to the advertisement step, which needs
+  no such capacity;
 - without a free slot, nothing starts, the hint stays set and the poll
   goes on to the advertisement step;
 - otherwise a free slot is taken as the candidate and the stage becomes
@@ -340,8 +341,11 @@ recovery starts a round at once; after a round the next is due
 sets the deadline `heartbeat_ns` ahead. A failed SEND sets the next
 round's deadline to `retry_ns` after the failure; a round still in
 progress overwrites it with `heartbeat_ns` when it ends.
-`vsr_checkpoint_deadline` reports the retry deadline and, while idle,
-normal and full, the advertisement deadline.
+`vsr_checkpoint_deadline` reports only what the poll would act on
+(decisions/deadline-means-work): the retry deadline while a retry is
+pending, and otherwise the advertisement deadline while the module is idle,
+no round is in progress, and the replica is normal and full with a `local`
+published slot.
 
 A received advertisement counts only when its epoch is the current epoch,
 its cluster matches and its sender is a full member of the current
@@ -484,7 +488,8 @@ later are ignored.
   fences, coalesced, interval and genesis capture, witnesses ignoring
   hints, CAPTURE retry and corruption, inconsistent CAPTURE results,
   manifests at their limits, capture across an epoch boundary, deferral
-  under capacity pressure, and advertisements that go on during it.
+  under capacity pressure, and advertisements that go on while a capture is
+  deferred.
 - `tests/integration/snapshots.c`: the joint snapshot operations end to end
   with real engines on both sides of a FETCH.
 - `tests/integration/failures.c`: DROP retry, and FETCH unavailability
