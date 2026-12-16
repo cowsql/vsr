@@ -224,10 +224,10 @@ static const void *copy_message(const struct slab *slab,
     switch (source->type) {
     case VSR_MSG_PREPARE_OK:
     case VSR_MSG_COMMIT:
-    case VSR_MSG_START_VIEW_CHANGE:
     case VSR_MSG_EPOCH_STARTED:
         return message;
     case VSR_MSG_PREPARE:
+    case VSR_MSG_START_VIEW_CHANGE:
     case VSR_MSG_DO_VIEW_CHANGE:
     case VSR_MSG_START_VIEW:
     case VSR_MSG_RECOVERY:
@@ -256,7 +256,6 @@ static const void *copy_message(const struct slab *slab,
         message->body = prepare;
         return copy_entries(slab, &prepare->batch) ? message : NULL;
     }
-    case VSR_MSG_DO_VIEW_CHANGE:
     case VSR_MSG_START_VIEW: {
         struct vsr_log_state *state = &root->send.body.log.state;
         *state = *(const struct vsr_log_state *)body;
@@ -264,6 +263,7 @@ static const void *copy_message(const struct slab *slab,
         return copy_log_state(slab, state, &root->send.body.log.log) ? message
                                                                      : NULL;
     }
+    case VSR_MSG_DO_VIEW_CHANGE:
     case VSR_MSG_RECOVERY:
     case VSR_MSG_RECOVERY_RESPONSE: {
         struct vsr_recovery *recovery = &root->send.body.recovery.recovery;
@@ -302,7 +302,7 @@ static const void *copy_message(const struct slab *slab,
         message->body = &root->send.body.checkpoint.checkpoint;
         return copy_checkpoint(&root->send.body.checkpoint, body) ? message
                                                                   : NULL;
-    default: /* VSR_MSG_READ_PROBE, VSR_MSG_READ_ACK */
+    default: /* START_VIEW_CHANGE, READ_PROBE, READ_ACK */
         root->send.body.nonce = *(const struct vsr_nonce *)body;
         message->body = &root->send.body.nonce;
         return message;

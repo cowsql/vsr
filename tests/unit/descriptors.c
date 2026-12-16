@@ -581,8 +581,8 @@ static void send_messages(void)
         {VSR_MSG_PREPARE, &prepare},
         {VSR_MSG_PREPARE_OK, NULL},
         {VSR_MSG_COMMIT, NULL},
-        {VSR_MSG_START_VIEW_CHANGE, NULL},
-        {VSR_MSG_DO_VIEW_CHANGE, &state},
+        {VSR_MSG_START_VIEW_CHANGE, &nonce},
+        {VSR_MSG_DO_VIEW_CHANGE, &response},
         {VSR_MSG_START_VIEW, &state},
         {VSR_MSG_RECOVERY, &request},
         {VSR_MSG_RECOVERY_RESPONSE, &response},
@@ -616,7 +616,6 @@ static void send_messages(void)
             check_entries(op, &p->batch, &prepare.batch);
             break;
         }
-        case VSR_MSG_DO_VIEW_CHANGE:
         case VSR_MSG_START_VIEW:
             check_log_state(op, m->body, &state);
             break;
@@ -625,6 +624,7 @@ static void send_messages(void)
             CHECK(vsr_nonce_equal(r->nonce, request.nonce) && r->state == NULL);
             break;
         }
+        case VSR_MSG_DO_VIEW_CHANGE:
         case VSR_MSG_RECOVERY_RESPONSE: {
             const struct vsr_recovery *r = m->body;
             CHECK(vsr_nonce_equal(r->nonce, response.nonce));
@@ -652,6 +652,7 @@ static void send_messages(void)
         case VSR_MSG_CHECKPOINT:
             check_checkpoint(op, m->body, &g->checkpoint);
             break;
+        case VSR_MSG_START_VIEW_CHANGE:
         case VSR_MSG_READ_PROBE:
         case VSR_MSG_READ_ACK:
             CHECK(vsr_nonce_equal(*(const struct vsr_nonce *)m->body, nonce));
