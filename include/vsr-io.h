@@ -966,14 +966,21 @@ int vsr_io_slab_release(struct vsr_io *io, uint16_t id);
  * block, and the chain of records resumes at the next block boundary; such
  * a verdict at a block boundary ends the walk of that segment, and the
  * chain goes on to its successor. A chain that ends below the acknowledged
- * durable prefix is CORRUPT, the prefix being the greatest durable sequence
+ * durable prefix is damage, the prefix being the greatest durable sequence
  * any persisted record or superblock carries, so only the transactions
  * acknowledged by the last flush before a crash, until a later record or
  * the idle superblock write (within flush_interval_ns, 100 ms when zero)
  * persists that sequence, can read as a torn tail instead.
  * Every start mode recovers an existing log and creates a missing one;
- * under RECOVER a missing log reports NOT_FOUND at once and is created
- * after. An index overflow (more than max_entries ops in the log or
+ * under RECOVER a missing log reports NOT_FOUND before it is created.
+ * A damaged log, or one whose clients file is damaged or missing, is
+ * CORRUPT under NEW and JOIN. Under RECOVER it is set aside: `log` and
+ * every `clients-<id>` of the directory are renamed to
+ * `<name>.<suffix>`, and the start goes on as without a log, so that the
+ * replica recovers from its peers. A clients file left without a log is
+ * set aside too. The library never touches a file set aside again: they
+ * keep their size until the operator removes them (vsr_io_store_status).
+ * An index overflow (more than max_entries ops in the log or
  * trimmed from it but retained by unreclaimed revisions, or more than
  * max_clients incarnations reached other than through vsr_io_submit) fails
  * the STORE with FAILED, which fences the replica.
@@ -1043,6 +1050,16 @@ enum vsr_io_store_refusal {
     VSR_IO_STORE_REFUSED_LIMITS /* Another limit of the core options. */
 };
 
+/* What a start found damaged (docs/design/io/store-open.md, "Damage"). */
+enum vsr_io_store_damage {
+    VSR_IO_STORE_NOT_DAMAGED,
+    VSR_IO_STORE_DAMAGED_LOG, /* Or missing, with clients files left. */
+    VSR_IO_STORE_DAMAGED_CLIENTS,
+    VSR_IO_STORE_DAMAGED_IMAGE /* As the application said. */
+};
+
+#define VSR_IO_STORE_ASIDE 8u
+
 struct vsr_io_store_status {
     uint64_t readable; /* Last packed transaction. */
     uint64_t written;  /* Last transaction whose write completed. */
@@ -1060,8 +1077,15 @@ struct vsr_io_store_status {
     int32_t error;    /* Last errno from the store's I/O, negative, or zero. A
                        shortage an open waits out isn't here. */
     uint32_t refused; /* enum vsr_io_store_refusal */
+    uint32_t damaged; /* enum vsr_io_store_damage */
     int32_t waiting;  /* errno the open waits for, positive, or zero. It stays
                          until the operation that failed succeeds. */
+    uint32_t aside_files; /* Files set aside that the directory holds: those
+                             named `log.<suffix>` and `clients-<id>.<suffix>`,
+                             a suffix being 16 lowercase hexadecimal digits.
+                             As of the open's last listing of the directory. */
+    uint64_t aside[VSR_IO_STORE_ASIDE]; /* Their first distinct suffixes,
+                                           then zeros. */
 };
 
 struct vsr_io_replica_options {

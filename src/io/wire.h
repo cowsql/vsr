@@ -460,6 +460,7 @@ struct vsr_io_wire_client_record {
 #define VSR_IO_CLIENTS_MAGIC UINT32_C(0x31544C43) /* "CLT1" */
 #define VSR_IO_CLIENTS_FORMAT 2u
 #define VSR_IO_CLIENTS_NAME_BYTES 41u /* "clients-" + 32 hex + NUL */
+#define VSR_IO_ASIDE_SUFFIX_BYTES 18u /* "." + 16 hex + NUL */
 
 struct vsr_io_wire_clients_header {
     uint32_t magic;  /* VSR_IO_CLIENTS_MAGIC */

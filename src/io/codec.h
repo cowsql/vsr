@@ -343,6 +343,15 @@ int vsr_io_codec_get_segment(const unsigned char *header, size_t header_bytes,
 
 /* Formats "clients-<32 hex>" into name[VSR_IO_CLIENTS_NAME_BYTES]. */
 void vsr_io_codec_clients_name(struct vsr_id snapshot, char *name);
+/* The id of a name that starts as clients_name formats it, and what follows
+ * in `rest`; false for any other name. */
+bool vsr_io_codec_get_clients_name(const char *name, struct vsr_id *snapshot,
+                                   const char **rest);
+/* What a file set aside has behind its name (store-open.md, "Setting a log
+ * aside"): ".<16 hex>" into text[VSR_IO_ASIDE_SUFFIX_BYTES], and back; false
+ * for any other text and for zero, which is no suffix. */
+void vsr_io_codec_aside_suffix(uint64_t suffix, char *text);
+bool vsr_io_codec_get_aside_suffix(const char *text, uint64_t *suffix);
 void vsr_io_codec_put_clients_header(
     const struct vsr_io_wire_clients_header *in, unsigned char *out);
 int vsr_io_codec_get_clients_header(struct vsr_io_cursor *cursor,

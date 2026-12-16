@@ -10,6 +10,7 @@
 #include "shapes.h"
 #include "vsr-io.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -30,7 +31,8 @@
  * superblock writes, status and close; the indexes and the client table,
  * LOADs, RECLAIM, the freeing floor and segment freeing, captures and base
  * files; recovery, after crashes with torn and lost writes included; and
- * the operations of an open that fail, the waits and the stop in them.
+ * the operations of an open that fail, the waits and the stop in them; and
+ * a damaged log set aside.
  *
  * The store is driven directly: a struct vsr_io built by vsr_io_init over
  * a fake executor supplies the pool, the slot table and the deadline set;
@@ -40,9 +42,9 @@
  * that honours the file operations, checks O_DIRECT alignment and the
  * registered regions, asserts that a segment block is never written twice
  * (decisions/blocks-never-rewritten), and can tear a write at a block boundary
- * and lose it, for the recovery tests. It holds the names `log` and
- * `log.tmp` and which of them are on media, for the creation's, and can fail
- * one record of an open any number of times in a row.
+ * and lose it, for the recovery tests. It holds the directory's names and
+ * which of them are on media, for the creation's and those that set a log
+ * aside, and can fail one record of an open any number of times in a row.
  */
 
 #define PAGE 4096u
@@ -98,7 +100,7 @@ static struct vsr_limits limits = DEFAULT_LIMITS;
  * ---------------------------------------------------------------------- */
 
 /* Names a record of an open, so that the same one is known when it is made
- * again: `detail` is the offset of a READ, WRITE or FALLOCATE, the file of an
+ * again: `detail` is the offset of a READ, WRITE, FALLOCATE or GETDENTS, the file of an
  * OPENAT, and for an FSYNC the file and what it follows. */
 struct record {
     uint8_t opcode;
@@ -114,6 +116,20 @@ struct record_fault {
 };
 
 #define DISK_FAULTS 2u
+#define DISK_FILES 640u
+#define DISK_NAME 64u
+
+/* An entry of the directory beside `log` and `log.tmp`, with the name on
+ * media. A file is the same one while it has an entry: `content` stands for
+ * its bytes, and is the image of a log set aside. */
+struct disk_file {
+    char name[DISK_NAME];
+    char media[DISK_NAME]; /* "log" until the rename is on media. */
+    uint8_t type;          /* DT_* */
+    uint8_t is_log;        /* content indexes aside_images. */
+    uint32_t content;
+    uint64_t size;
+};
 
 struct disk {
     uint64_t size; /* Allocated bytes of the image. */
@@ -153,6 +169,16 @@ struct disk {
                             past). */
     uint64_t flip_offset;
     struct record_fault faults[DISK_FAULTS];
+    struct disk_file files[DISK_FILES];
+    uint32_t files_count;
+    uint32_t list_entries; /* Most entries a GETDENTS returns; 0 no limit. */
+    uint32_t listings;
+    uint32_t renames;         /* Files set aside by this start... */
+    uint32_t renames_flushed; /* ...and those an FSYNC followed. */
+    char suffix[DISK_NAME];   /* Theirs. */
+    uint32_t full_at;         /* A FALLOCATE ends ENOSPC while the directory
+                                 holds as many files set aside; 0 never. */
+    uint32_t full_rounds;     /* How often it did. */
 };
 
 static struct disk disk;
@@ -160,6 +186,92 @@ static bool disk_trace; /* The walk's trace: every WRITE and FSYNC. */
 static unsigned char base_image[65536];
 /* The image as of the last flush: what a crash is sure to keep. */
 static unsigned char disk_flushed[DISK_BYTES];
+
+/* The logs set aside. */
+#define ASIDE_IMAGES 4u
+static unsigned char aside_images[ASIDE_IMAGES][DISK_BYTES];
+
+static struct disk_file *disk_find(const char *name)
+{
+    for (uint32_t i = 0; i < disk.files_count; ++i) {
+        if (strcmp(disk.files[i].name, name) == 0) {
+            return &disk.files[i];
+        }
+    }
+    return NULL;
+}
+
+/* A file of this content, its name on media. */
+static void disk_add(const char *name, uint8_t type, uint32_t content)
+{
+    struct disk_file *file = &disk.files[disk.files_count];
+
+    CHECK(disk.files_count < DISK_FILES && disk_find(name) == NULL);
+    memset(file, 0, sizeof(*file));
+    CHECK(strlen(name) < DISK_NAME);
+    memcpy(file->name, name, strlen(name));
+    memcpy(file->media, name, strlen(name));
+    file->type = type;
+    file->content = content;
+    disk.files_count++;
+}
+
+/* Removes a file behind the store's back, for good. */
+static void disk_unlink(const char *name)
+{
+    struct disk_file *file = disk_find(name);
+
+    CHECK(file != NULL);
+    *file = disk.files[--disk.files_count];
+}
+
+/* Whether `name` is `stem` with a suffix: 16 lowercase hexadecimal digits,
+ * not all zero. */
+static bool suffixed(const char *name, size_t stem)
+{
+    bool zero = true;
+
+    if (strlen(name) != stem + 17 || name[stem] != '.') {
+        return false;
+    }
+    for (size_t i = stem + 1; i < stem + 17; ++i) {
+        if (strchr("0123456789abcdef", name[i]) == NULL) {
+            return false;
+        }
+        zero = zero && name[i] == '0';
+    }
+    return !zero;
+}
+
+/* `clients-` and 32 lowercase hexadecimal digits. */
+static bool clients_stem(const char *name)
+{
+    return strncmp(name, "clients-", 8) == 0 &&
+           strspn(name + 8, "0123456789abcdef") == 32;
+}
+
+static bool file_aside(const struct disk_file *file)
+{
+    return file->type != DT_DIR &&
+           ((strncmp(file->name, "log", 3) == 0 && suffixed(file->name, 3)) ||
+            (clients_stem(file->name) && suffixed(file->name, 40)));
+}
+
+static bool file_clients(const struct disk_file *file)
+{
+    return file->type != DT_DIR && clients_stem(file->name) &&
+           file->name[40] == '\0';
+}
+
+static uint32_t disk_count(bool (*counts)(const struct disk_file *))
+{
+    uint32_t count = 0;
+
+    for (uint32_t i = 0; i < disk.files_count; ++i) {
+        count += counts(&disk.files[i]) ? 1 : 0;
+    }
+    return count;
+}
 
 static void disk_reset(void)
 {
@@ -169,6 +281,20 @@ static void disk_reset(void)
     disk.slot = -1;
     disk.dir_slot = -1;
     disk.base_slot = -1;
+}
+
+/* The process dies and the page cache keeps what it wrote: only the
+ * registered slots go. */
+static void disk_process_crash(void)
+{
+    disk.slot = -1;
+    disk.dir_slot = -1;
+    disk.flags = 0;
+    disk.base_slot = -1;
+    disk.listings = 0;
+    disk.renames = 0;
+    disk.renames_flushed = 0;
+    memset(disk.suffix, 0, sizeof(disk.suffix));
 }
 
 /* A crash: the instance is abandoned (the next harness_open_keep starts
@@ -187,10 +313,7 @@ static void disk_crash(bool lose_dirty)
         }
     }
     memset(disk.dirty, 0, sizeof(disk.dirty));
-    disk.slot = -1;
-    disk.dir_slot = -1;
-    disk.flags = 0;
-    disk.base_slot = -1;
+    disk_process_crash();
     disk.writes = 0;
     disk.flushes = 0;
     disk.dir_flushes = 0;
@@ -206,26 +329,39 @@ static void disk_crash(bool lose_dirty)
     memset(disk.faults, 0, sizeof(disk.faults));
 }
 
-/* The process dies and the page cache keeps what it wrote: only the
- * registered slots go. */
-static void disk_process_crash(void)
-{
-    disk.slot = -1;
-    disk.dir_slot = -1;
-    disk.flags = 0;
-    disk.base_slot = -1;
-}
+/* Which names a crash keeps that no FSYNC of the directory covered. */
+enum names { NAMES_LOST, NAMES_KEPT, NAMES_LOG_LOST, NAMES_LOG_KEPT };
 
-/* A crash that loses every block and size no FSYNC of the file covered
- * and, unless `keep_names`, every name change no FSYNC of the directory
- * did: a file system may keep a rename and lose what the file held. */
-static void disk_crash_names(bool keep_names)
+/* A crash that loses every block and size no FSYNC of the file covered,
+ * and name changes no FSYNC of the directory did: a file system may keep a
+ * rename and lose what the file held, and keep one and lose another. */
+static void disk_crash_names(enum names names)
 {
     disk_crash(true);
     disk.size = disk.size_media;
-    if (!keep_names) {
+    if (names != NAMES_KEPT) {
         disk.exists = disk.exists_media;
         disk.tmp = disk.tmp_media;
+    }
+    for (uint32_t i = 0; i < disk.files_count; ++i) {
+        struct disk_file *file = &disk.files[i];
+        bool keeps =
+            names == NAMES_KEPT ||
+            names == (file->is_log != 0 ? NAMES_LOG_KEPT : NAMES_LOG_LOST);
+
+        if (!keeps && strcmp(file->media, "log") == 0) {
+            memcpy(disk_image, aside_images[file->content], DISK_BYTES);
+            memcpy(disk_flushed, disk_image, DISK_BYTES);
+            disk.size = disk.size_media = file->size;
+            disk.exists = true;
+            disk.files[i--] = disk.files[--disk.files_count];
+            continue;
+        }
+        if (keeps && strcmp(file->media, "log") == 0) {
+            disk.exists = false;
+        }
+        memcpy(keeps ? file->media : file->name,
+               keeps ? file->name : file->media, DISK_NAME);
     }
     disk.exists_media = disk.exists;
     disk.tmp_media = disk.tmp;
@@ -259,6 +395,7 @@ struct fake {
 };
 
 static struct fake fake;
+static uint32_t starts;
 
 static uint64_t fake_now(void *ctx)
 {
@@ -539,6 +676,7 @@ static void harness_open_keep(const struct config *c, bool keep)
 
     memset(&h, 0, sizeof(h));
     memset(&fake, 0, sizeof(fake));
+    fake.randoms = ++starts; /* No start draws what another one did. */
     if (!keep) {
         txns_reset();
         disk_reset();
@@ -678,6 +816,94 @@ static unsigned char *writable(const void *addr, size_t length)
     return payload + (at - payload);
 }
 
+/* The name in DIRECTORY that a path names. */
+static const char *name_in_directory(const char *path)
+{
+    CHECK(strncmp(path, DIRECTORY "/", sizeof(DIRECTORY)) == 0);
+    return path + sizeof(DIRECTORY);
+}
+
+/* A rename of `log` or a clients file: only to its name with the one suffix
+ * of this start, the log last and closed, nothing written to a file yet. */
+static void disk_set_aside(const char *from, const char *to)
+{
+    bool log = strcmp(from, "log") == 0;
+    size_t stem = strlen(from);
+    struct disk_file file;
+
+    CHECK(log || (clients_stem(from) && stem == 40));
+    CHECK(strncmp(to, from, stem) == 0 && suffixed(to, stem));
+    CHECK(disk_find(to) == NULL); /* Nothing set aside is replaced. */
+    CHECK(disk.writes == 0 && disk.fallocates == 0);
+    CHECK(disk.suffix[0] == '\0' || strcmp(disk.suffix, to + stem) == 0);
+    memcpy(disk.suffix, to + stem, strlen(to + stem) + 1);
+    disk.renames++;
+    if (log) {
+        uint32_t image = 0;
+
+        CHECK(disk.exists && disk.slot == -1);
+        CHECK(disk_count(file_clients) == 0);
+        for (uint32_t i = 0; i < disk.files_count; ++i) {
+            if (disk.files[i].is_log != 0 && disk.files[i].content == image) {
+                image++;
+                i = UINT32_MAX; /* From the first one again. */
+            }
+        }
+        CHECK(image < ASIDE_IMAGES);
+        memcpy(aside_images[image], disk_image, DISK_BYTES);
+        disk_add(to, DT_REG, image);
+        disk_find(to)->is_log = 1;
+        disk_find(to)->size = disk.size;
+        memset(disk_find(to)->media, 0, DISK_NAME);
+        memcpy(disk_find(to)->media, disk.exists_media ? "log" : to,
+               disk.exists_media ? 4 : strlen(to));
+        disk.exists = false;
+        return;
+    }
+    CHECK(disk_find(from) != NULL && file_clients(disk_find(from)));
+    /* The entry moves to the end and the last one into its place: a pass
+     * over the directory that goes on misses that one. */
+    file = *disk_find(from);
+    *disk_find(from) = disk.files[disk.files_count - 1];
+    memset(file.name, 0, DISK_NAME);
+    memcpy(file.name, to, strlen(to));
+    disk.files[disk.files_count - 1] = file;
+}
+
+/* One read of the directory: `.`, `..`, the log's two names, the files. */
+static int32_t disk_list(unsigned char *out, uint64_t length, uint64_t from)
+{
+    uint64_t bytes = 0;
+    uint32_t entries = 0;
+
+    for (uint64_t at = from; at < 4 + (uint64_t)disk.files_count; ++at) {
+        static const char *const names[4] = {".", "..", "log", "log.tmp"};
+        const struct disk_file *file = at >= 4 ? &disk.files[at - 4] : NULL;
+        const char *name = file != NULL ? file->name : names[at];
+        size_t size = offsetof(struct vsr_io_dirent, name) + strlen(name) + 1;
+        struct vsr_io_dirent *entry =
+            (struct vsr_io_dirent *)(void *)(out + bytes);
+
+        if ((at == 2 && !disk.exists) || (at == 3 && !disk.tmp)) {
+            continue;
+        }
+        size = (size + 7) / 8 * 8;
+        if (bytes + size > length ||
+            (disk.list_entries != 0 && entries == disk.list_entries)) {
+            break;
+        }
+        memset(entry, 0, size);
+        entry->inode = 100 + at;
+        entry->position = (int64_t)at + 1;
+        entry->length = (uint16_t)size;
+        entry->type = file != NULL ? file->type : at < 2 ? DT_DIR : DT_REG;
+        memcpy(entry->name, name, strlen(name));
+        bytes += size;
+        entries++;
+    }
+    return (int32_t)bytes;
+}
+
 /* Applies one SQE to the disk and returns its result, or false when the
  * operation is lost (a torn write). */
 static bool disk_apply(const struct vsr_io_sqe *sqe, int32_t *result)
@@ -710,7 +936,8 @@ static bool disk_apply(const struct vsr_io_sqe *sqe, int32_t *result)
             CHECK((sqe->op_flags & O_TRUNC) != 0);
             CHECK((sqe->op_flags & O_EXCL) == 0);
             CHECK(sqe->length == 0644);
-            CHECK(!disk.exists); /* Only a missing log is created. */
+            CHECK(!disk.exists); /* Only a missing log is created... */
+            CHECK(disk.renames_flushed == disk.renames); /* ...for good. */
             disk.tmp = true;
             disk.size = 0;
             memset(disk_image, 0, sizeof(disk_image));
@@ -727,11 +954,30 @@ static bool disk_apply(const struct vsr_io_sqe *sqe, int32_t *result)
     }
     case VSR_IO_SQE_RENAMEAT:
         CHECK(sqe->fd == AT_FDCWD && sqe->flags == 0 && sqe->op_flags == 0);
-        CHECK(strcmp(sqe->addr, DIRECTORY "/log.tmp") == 0);
+        if (strcmp(sqe->addr, DIRECTORY "/log.tmp") != 0) {
+            disk_set_aside(name_in_directory(sqe->addr),
+                           name_in_directory(sqe->addr2));
+            *result = 0;
+            return true;
+        }
         CHECK(strcmp(sqe->addr2, DIRECTORY "/log") == 0);
         CHECK(disk.tmp && !disk.exists);
         disk.tmp = false;
         disk.exists = true;
+        *result = 0;
+        return true;
+    case VSR_IO_SQE_GETDENTS:
+        CHECK(sqe->fd == AT_FDCWD && sqe->flags == 0 && sqe->op_flags == 0);
+        CHECK(strcmp(sqe->addr, DIRECTORY) == 0);
+        CHECK(in_tail(sqe->addr2, sqe->length) && sqe->length >= 4096);
+        CHECK((uintptr_t)sqe->addr2 % 8 == 0);
+        disk.listings++;
+        *result = disk_list(writable(sqe->addr2, sqe->length), sqe->length,
+                            sqe->offset);
+        return true;
+    case VSR_IO_SQE_CLOSE:
+        CHECK(sqe->flags == VSR_IO_SQE_FIXED_FILE && sqe->fd == disk.slot);
+        disk.slot = -1;
         *result = 0;
         return true;
     case VSR_IO_SQE_FALLOCATE:
@@ -740,6 +986,11 @@ static bool disk_apply(const struct vsr_io_sqe *sqe, int32_t *result)
         end = sqe->offset + sqe->length;
         CHECK(end <= DISK_BYTES);
         CHECK(sqe->offset == disk.size); /* Sequential preallocation. */
+        if (disk.full_at != 0 && disk_count(file_aside) >= disk.full_at) {
+            disk.full_rounds++;
+            *result = -ENOSPC;
+            return true;
+        }
         if (end > disk.size) {
             disk.size = end;
         }
@@ -814,6 +1065,10 @@ static bool disk_apply(const struct vsr_io_sqe *sqe, int32_t *result)
             disk.dir_flushes++;
             disk.exists_media = disk.exists;
             disk.tmp_media = disk.tmp;
+            for (uint32_t i = 0; i < disk.files_count; ++i) {
+                memcpy(disk.files[i].media, disk.files[i].name, DISK_NAME);
+            }
+            disk.renames_flushed = disk.renames;
             *result = 0;
             return true;
         }
@@ -941,7 +1196,14 @@ static struct record record_of(const struct vsr_io_sqe *sqe)
     case VSR_IO_SQE_READ:
     case VSR_IO_SQE_WRITE:
     case VSR_IO_SQE_FALLOCATE:
+    case VSR_IO_SQE_GETDENTS:
         record.detail = sqe->offset;
+        break;
+    case VSR_IO_SQE_RENAMEAT:
+        /* Of log.tmp, the log, a clients file. */
+        record.detail = strcmp(sqe->addr, DIRECTORY "/log.tmp") == 0 ? 0
+                        : strcmp(sqe->addr, DIRECTORY "/log") == 0   ? 1
+                                                                     : 2;
         break;
     default:
         break;
@@ -2591,7 +2853,7 @@ static void test_create_failures(void)
                     break;
                 }
                 harness_complete(at);
-                if (i == 1 && mode == VSR_START_RECOVER) {
+                if (i == 3 && mode == VSR_START_RECOVER) {
                     expect_completion(op, VSR_IO_NOT_FOUND);
                     op = submit(txn_append(1, 1, 50));
                 }
@@ -2617,8 +2879,8 @@ static void test_create_failures(void)
             harness_close();
         }
         /* Three OPENATs, the FALLOCATEs, two WRITEs, two FSYNCs, the
-         * RENAMEAT. */
-        CHECK(records == 8 + c.segments);
+         * RENAMEAT; under RECOVER the two GETDENTS of an empty directory. */
+        CHECK(records == 8 + c.segments + (mode == VSR_START_RECOVER ? 2 : 0));
     }
 }
 
@@ -2639,7 +2901,7 @@ static void creation_survived(const struct config *c, uint32_t mode)
         CHECK(h.store->state == VSR_IO_STORE_READY);
         CHECK((disk.fallocates == 0) == found);
         CHECK(disk.exists);
-        disk_crash_names(false); /* Empty, and still whole. */
+        disk_crash_names(NAMES_LOST); /* Empty, and still whole. */
         CHECK(disk.exists);
     }
     harness_open_keep(c, true);
@@ -2687,7 +2949,7 @@ static void test_create_crash(void)
                 }
             }
             CHECK(!over || disk.exists);
-            disk_crash_names(keep_names);
+            disk_crash_names(keep_names ? NAMES_KEPT : NAMES_LOST);
             logs += disk.exists ? 1 : 0;
             creation_survived(&c, mode);
             harness_close();
@@ -2726,7 +2988,7 @@ static void test_create_leftover(void)
         CHECK(disk.exists && !disk.tmp);
         CHECK(disk.size == 2 * BLOCK + c.segments * c.segment_bytes);
         CHECK(h.store->readable == 0 && h.store->run == 1);
-        disk_crash_names(false);
+        disk_crash_names(NAMES_LOST);
         CHECK(disk.exists && !disk.tmp);
         creation_survived(&c, mode);
         harness_close();
@@ -2807,7 +3069,7 @@ static void test_recover_unsynced_name(void)
     op = submit_sync(1);
     harness_run();
     expect_completion(op, VSR_IO_OK);
-    disk_crash_names(false);
+    disk_crash_names(NAMES_LOST);
     CHECK(disk.exists);
     expect_recovered(&c, 1);
     harness_close();
@@ -2881,8 +3143,9 @@ static void test_open_no_slot(void)
     }
 }
 
-/* RECOVER of a missing log: NOT_FOUND at once, the log created behind it,
- * and a STORE issued meanwhile held until the store is READY. */
+/* RECOVER of a missing log: NOT_FOUND once the directory is listed, the log
+ * created behind it, and a STORE issued meanwhile held until the store is
+ * READY. */
 static void test_recover_missing(void)
 {
     struct config c = base_config();
@@ -2899,8 +3162,13 @@ static void test_recover_missing(void)
     harness_complete(open_expect(VSR_IO_SQE_OPENAT)); /* The directory. */
     expect_no_completion();
     harness_complete(open_expect(VSR_IO_SQE_OPENAT));
+    for (uint32_t i = 0; i < 2; ++i) {
+        expect_no_completion();
+        harness_complete(open_expect(VSR_IO_SQE_GETDENTS));
+    }
     expect_completion(op, VSR_IO_NOT_FOUND);
     CHECK(h.store->state == VSR_IO_STORE_CREATING);
+    CHECK(h.store->damaged == VSR_IO_STORE_NOT_DAMAGED);
     store_op = submit(txn_append(1, 1, 16));
     expect_no_completion();
     /* Everything up to the header write. */
@@ -5200,18 +5468,162 @@ static void test_recovery_reclaims(void)
     }
 }
 
-static void expect_corrupt(const struct config *c)
+/* The one log set aside holds these bytes, and `log` is another one. */
+static void expect_log_aside(const unsigned char *image, uint64_t size)
 {
+    uint32_t logs = 0;
+
+    for (uint32_t i = 0; i < disk.files_count; ++i) {
+        const struct disk_file *file = &disk.files[i];
+
+        if (file->is_log != 0) {
+            CHECK(strcmp(file->name + 3, disk.suffix) == 0);
+            CHECK(file->size == size);
+            CHECK(memcmp(aside_images[file->content], image, DISK_BYTES) == 0);
+            logs++;
+        }
+    }
+    CHECK(logs == 1 && disk.exists && disk.exists_media);
+}
+
+/* The suffix of the files this start set aside, as the status has it. */
+static uint64_t disk_suffix(void)
+{
+    CHECK(disk.suffix[0] == '.');
+    return strtoull(disk.suffix + 1, NULL, 16);
+}
+
+/* Starts under RECOVER on the directory as it is, record by record, to
+ * READY. The load completes once, NOT_FOUND, after the directory's FSYNC that
+ * follows what is set aside, and before anything is written. */
+static void recover_aside(const struct config *c)
+{
+    struct vsr_io_completion completion;
+    uint64_t op;
+    uint32_t at;
+    bool completed = false;
+
+    disk_process_crash();
+    disk.writes = disk.fallocates = disk.dir_flushes = 0;
+    harness_open_keep(c, true);
+    feed.fed = false;
+    op = open_load(VSR_START_RECOVER);
+    for (;;) {
+        if (vsr_io_store_base_wanted(h.store, NULL, NULL)) {
+            feed_base();
+        }
+        at = open_next();
+        if (at == NONE) {
+            break;
+        }
+        harness_complete(at);
+        if (!next_completion(&completion)) {
+            CHECK(completed || disk.dir_flushes == 0);
+            continue;
+        }
+        CHECK(!completed);
+        completed = true;
+        CHECK(completion.op == op && completion.status == VSR_IO_NOT_FOUND);
+        CHECK(disk.writes == 0 && disk.fallocates == 0);
+        CHECK(disk.renames_flushed == disk.renames);
+        CHECK(disk.dir_flushes == (disk.renames == 0 ? 0u : 1u));
+        CHECK(!disk.exists && disk_count(file_clients) == 0);
+    }
+    CHECK(completed && h.store->state == VSR_IO_STORE_READY);
+    disk_after_recovery();
+}
+
+/* Two clients files, and what isn't the store's to move. */
+static const char *const clients_names[2] = {
+    "clients-00000000000000510000000000000001",
+    "clients-ffffffffffffffff0123456789abcdef"};
+
+/* Starts on a damaged log with two clients files, the directory and every
+ * byte as they were before each start: NEW and JOIN end with `fresh`,
+ * CORRUPT or, for a log they refuse before they reach the damage, REFUSED,
+ * and change nothing; RECOVER sets the log aside with its clients files and
+ * starts empty. The image stays, for another start. */
+static void expect_damaged(const struct config *c, uint32_t damage,
+                           int32_t fresh)
+{
+    static unsigned char image[DISK_BYTES];
+    static const uint32_t modes[2] = {VSR_START_NEW, VSR_START_JOIN};
+    static struct disk before;
     const struct vsr_loaded *loaded = NULL;
+    struct vsr_io_store_status status;
+    struct txn first = txns[1];
+    struct txn *t;
     uint32_t lease = NONE;
+    uint32_t reads;
 
     disk_crash(false);
+    memcpy(image, disk_image, sizeof(image));
+    CHECK(disk.files_count == 0);
+    disk_add(clients_names[0], DT_REG, 1);
+    disk_add(clients_names[1], DT_REG, 2);
+    before = disk;
+    for (uint32_t i = 0; i < 2; ++i) {
+        int32_t ended;
+
+        harness_open_keep(c, true);
+        ended = harness_recover(modes[i], &loaded, &lease);
+        if (ended != fresh) {
+            fprintf(stderr, "damaged: status %d, expected %d\n", ended, fresh);
+        }
+        CHECK(ended == fresh);
+        vsr_io_store_status(h.store, &status);
+        CHECK(status.refused == (fresh == VSR_IO_REFUSED
+                                     ? VSR_IO_STORE_REFUSED_USED
+                                     : VSR_IO_STORE_NOT_REFUSED));
+        CHECK(status.damaged ==
+              (fresh == VSR_IO_REFUSED ? VSR_IO_STORE_NOT_DAMAGED : damage));
+        CHECK(status.aside_files == 0 && status.aside[0] == 0);
+        CHECK(h.store->state == VSR_IO_STORE_FAILED);
+        CHECK(disk.writes == 0 && disk.fallocates == 0 && disk.renames == 0);
+        CHECK(disk.exists && disk.size == before.size);
+        CHECK(memcmp(disk.files, before.files, sizeof(disk.files)) == 0);
+        CHECK(memcmp(disk_image, image, sizeof(image)) == 0);
+        harness_close();
+        disk = before;
+    }
+    recover_aside(c);
+    vsr_io_store_status(h.store, &status);
+    if (status.damaged != damage) {
+        fprintf(stderr, "damaged: %u, expected %u\n", status.damaged, damage);
+    }
+    CHECK(status.damaged == damage && status.aside_files == 3);
+    CHECK(status.aside[0] == disk_suffix() && status.aside[1] == 0);
+    CHECK(status.refused == VSR_IO_STORE_NOT_REFUSED && status.error == 0);
+    CHECK(status.readable == 0 && h.store->run == 1 && !h.store->identity_set);
+    reads = disk.reads;
+    expect_log_aside(image, before.size);
+    CHECK(disk.files_count == 3 && disk_count(file_aside) == 3);
+    for (uint32_t i = 0; i < 2; ++i) {
+        char name[DISK_NAME];
+
+        CHECK(snprintf(name, sizeof(name), "%s%s", clients_names[i],
+                       disk.suffix) < (int)sizeof(name));
+        CHECK(disk_find(name) != NULL && disk_find(name)->content == i + 1);
+    }
+    /* A log like any other. */
+    t = txn_begin(1);
+    t->identity = c->identity;
+    txn_add(t, VSR_STORE_IDENTITY, 0, 1, &t->identity);
+    txn_hard_state(t, VSR_MEMBER_FULL);
+    expect_completion(submit(txn_finish(t)), VSR_IO_OK);
+    harness_run();
+    disk_crash(false);
     harness_open_keep(c, true);
-    CHECK(harness_recover(VSR_START_RECOVER, &loaded, &lease) ==
-          VSR_IO_CORRUPT);
-    CHECK(h.store->state == VSR_IO_STORE_FAILED);
-    CHECK(h.store->refused == VSR_IO_STORE_NOT_REFUSED);
-    CHECK(disk.writes == 0 && disk.fallocates == 0);
+    CHECK(harness_recover(VSR_START_RECOVER, &loaded, &lease) == VSR_IO_OK);
+    CHECK(loaded->sequence == 1 && disk_count(file_aside) == 3);
+    release_lease(lease);
+    txns[1] = first;
+    disk = before;
+    disk.files_count = 0;
+    memset(disk.files, 0, sizeof(disk.files));
+    disk.reads = reads;
+    memcpy(disk_image, image, sizeof(image));
+    memcpy(disk_flushed, image, sizeof(image));
 }
 
 /* Restarts under `c` on the image as it is and expects the refusal
@@ -5465,7 +5877,7 @@ static void test_recover_torn(void)
 }
 
 /* The durable floor (decisions/durable-floor): a bad record above F is the torn
- * tail, at or below F it is CORRUPT, F being carried by a later valid
+ * tail, at or below F it is damage, F being carried by a later valid
  * record's flushed alone (the superblock still says 0); a PAD whose
  * length does not reach the block's end is a bad range too. */
 static void test_recover_floor(void)
@@ -5497,12 +5909,10 @@ static void test_recover_floor(void)
     harness_start(VSR_START_NEW);
     plain_run(10, 6);
     disk_image[txns[5].file_offset + 60] ^= 0xFF;
-    expect_corrupt(&c);
-    CHECK(h.store->recovery.durable_floor == 6);
-    CHECK(h.store->recovery.sequence == 4);
+    expect_damaged(&c, VSR_IO_STORE_DAMAGED_LOG, VSR_IO_REFUSED);
     harness_close();
     /* The floor from the superblock alone (an idle write persisted it):
-     * record 6 damaged is CORRUPT even with no record after it. */
+     * record 6 damaged is damage even with no record after it. */
     harness_open(&c);
     harness_start(VSR_START_NEW);
     plain_run(6, 6);
@@ -5511,7 +5921,7 @@ static void test_recover_floor(void)
     read_superblock(h.store->superblock_next == 0 ? 1 : 0, &superblock);
     CHECK(superblock.durable_floor == 6);
     disk_image[txns[6].file_offset + 60] ^= 0xFF;
-    expect_corrupt(&c);
+    expect_damaged(&c, VSR_IO_STORE_DAMAGED_LOG, VSR_IO_REFUSED);
     harness_close();
     /* A bad PAD (its length is not CRC-covered) after record 8, or after
      * record 4 below F, is the dead tail of its block: the chain resumes
@@ -5552,7 +5962,7 @@ static void test_recover_floor(void)
     plain_run(10, 6);
     vsr_io_put_u64(disk_image + txns[9].file_offset + 48 + 8, 1000);
     image_fix_record(txns[9].file_offset);
-    expect_corrupt(&c);
+    expect_damaged(&c, VSR_IO_STORE_DAMAGED_LOG, VSR_IO_REFUSED);
     harness_close();
 }
 
@@ -5641,7 +6051,7 @@ static void test_recover_stale(void)
 }
 
 /* The superblocks: the newer valid copy wins, a damaged copy leaves the
- * other, both damaged is CORRUPT, and a growth whose superblock write was
+ * other, both damaged is damage, and a growth whose superblock write was
  * lost is recovered from the file's size. */
 static void test_recover_superblocks(void)
 {
@@ -5679,7 +6089,7 @@ static void test_recover_superblocks(void)
     CHECK(superblock.revision == 4 && superblock.slots == 3);
     /* Both damaged. */
     memset(disk_image, 0, 2 * BLOCK);
-    expect_corrupt(&c);
+    expect_damaged(&c, VSR_IO_STORE_DAMAGED_LOG, VSR_IO_CORRUPT);
     harness_close();
     /* A crash between the growth's FALLOCATE and its superblock. */
     harness_open(&c);
@@ -5844,8 +6254,8 @@ static void test_recover_reread(void)
 
 /* Start modes and the base: NEW and JOIN over an empty log proceed with
  * it, over a record they are refused; a witness loads no file; a missing
- * file is CORRUPT; a foreign RESTORE's file is wanted again at recovery;
- * an identity the superblock contradicts is CORRUPT. */
+ * file is damage; a foreign RESTORE's file is wanted again at recovery;
+ * an identity the superblock contradicts is damage. */
 static void test_recover_modes(void)
 {
     struct config c = script_config(VSR_IO_SYNC_FDATASYNC);
@@ -5896,8 +6306,7 @@ static void test_recover_modes(void)
     harness_start(VSR_START_NEW);
     script_run(1, 14);
     feeds_reset();
-    expect_corrupt(&c);
-    CHECK(feed.fed && feed.status == VSR_IO_CORRUPT);
+    expect_damaged(&c, VSR_IO_STORE_DAMAGED_CLIENTS, VSR_IO_REFUSED);
     harness_close();
     /* A foreign RESTORE: its file is wanted at the STORE and again at
      * recovery, at the RESTORE's sequence. */
@@ -5931,7 +6340,7 @@ static void test_recover_modes(void)
     vsr_io_codec_put_superblock(&superblock, disk_image + BLOCK, BLOCK);
     expect_refused(&c, VSR_START_RECOVER, VSR_IO_STORE_REFUSED_REPLICA);
     c.identity.replica = 4;
-    expect_corrupt(&c);
+    expect_damaged(&c, VSR_IO_STORE_DAMAGED_LOG, VSR_IO_REFUSED);
     harness_close();
 }
 
@@ -6826,7 +7235,8 @@ struct checked_header {
 };
 
 struct checked {
-    int32_t status; /* OK, NOT_FOUND or CORRUPT. */
+    int32_t status; /* OK or NOT_FOUND... */
+    bool damaged;   /* ...the second also for a log to be set aside. */
     uint64_t sequence;
     uint64_t floor;
     uint64_t resume;         /* File offset where writing resumes. */
@@ -7129,7 +7539,8 @@ static void checked_dump(void)
 }
 
 /* The verdict on the image as it is now, under the harness
- * configuration. */
+ * configuration: NOT_FOUND with `damaged` set for one that RECOVER sets
+ * aside. */
 static void checked_image(struct checked *c)
 {
     struct checked_header headers[CHECKED_SLOTS];
@@ -7139,7 +7550,8 @@ static void checked_image(struct checked *c)
 
     memset(c, 0, sizeof(*c));
     memset(headers, 0, sizeof(headers));
-    c->status = VSR_IO_CORRUPT;
+    c->status = VSR_IO_NOT_FOUND;
+    c->damaged = true;
     if (sb == NULL) {
         return;
     }
@@ -7228,6 +7640,7 @@ static void checked_image(struct checked *c)
             c->number[s] = headers[s].number;
         }
     }
+    c->damaged = false;
     c->status = c->sequence == 0 ? VSR_IO_NOT_FOUND : VSR_IO_OK;
 }
 
@@ -7282,7 +7695,7 @@ struct walk_stats {
     uint64_t flips;
     uint64_t recovered;
     uint64_t not_found;
-    uint64_t corrupt;
+    uint64_t aside; /* Damaged logs set aside. */
 };
 
 struct walk {
@@ -7838,6 +8251,8 @@ static void walk_crash(uint8_t arg)
     uint64_t packed;
     uint64_t media;
     int32_t status;
+    static unsigned char image[DISK_BYTES];
+    uint64_t size;
 
     walk.corrupting = false;
     walk_housekeep();
@@ -7909,14 +8324,21 @@ static void walk_crash(uint8_t arg)
     if (walk.trace) {
         checked_dump();
     }
+    size = disk.size;
+    if (walk.corrupting) {
+        memcpy(image, disk_image, sizeof(image));
+    }
     status = harness_recover(VSR_START_RECOVER, &loaded, &lease);
     if (status != checked.status ||
+        checked.damaged != (h.store->damaged != VSR_IO_STORE_NOT_DAMAGED) ||
         (status == VSR_IO_OK && loaded->sequence != checked.sequence)) {
         fprintf(stderr,
-                "walk: recovery %d/%" PRIu64 ", the checker %d/%" PRIu64
-                " (floor %" PRIu64 ")\n",
+                "walk: recovery %d/%" PRIu64
+                " damage %u, the checker %d/%" PRIu64 " (floor %" PRIu64
+                ") damage %d\n",
                 status, status == VSR_IO_OK ? loaded->sequence : 0,
-                checked.status, checked.sequence, checked.floor);
+                h.store->damaged, checked.status, checked.sequence,
+                checked.floor, checked.damaged ? 1 : 0);
         CHECK(false);
     }
     switch (status) {
@@ -7950,6 +8372,16 @@ static void walk_crash(uint8_t arg)
         walk.stats.recovered++;
         break;
     case VSR_IO_NOT_FOUND:
+        if (checked.damaged) {
+            /* Set aside as it was, and the store starts empty. */
+            CHECK(walk.corrupting);
+            expect_log_aside(image, size);
+            CHECK(h.store->damaged == VSR_IO_STORE_DAMAGED_LOG);
+            CHECK(h.store->aside_files == 1 && h.store->readable == 0);
+            CHECK(h.store->log_end == 0 && h.store->clients_count == 0);
+            walk.stats.aside++;
+            break;
+        }
         CHECK(walk.corrupting || walk.durable_ack == 0);
         walk_replay(0);
         walk.durable_ack = 0;
@@ -7957,10 +8389,7 @@ static void walk_crash(uint8_t arg)
         walk.stats.not_found++;
         break;
     default:
-        CHECK(status == VSR_IO_CORRUPT && walk.corrupting);
-        CHECK(h.store->state == VSR_IO_STORE_FAILED);
-        walk.failed = true;
-        walk.stats.corrupt++;
+        CHECK(false);
         break;
     }
     /* After flipped bytes the walk ends once their recovery is checked:
@@ -8121,10 +8550,10 @@ static void walk_seeded(uint64_t seed, size_t size)
             " reclaims, %" PRIu64 " loads (%" PRIu64 " cold), %" PRIu64
             " captures, %" PRIu64 " crashes (%" PRIu64 " torn, %" PRIu64
             " blocks lost, %" PRIu64 " flips): %" PRIu64 " recovered, %" PRIu64
-            " not found, %" PRIu64 " corrupt\n",
+            " not found, %" PRIu64 " set aside\n",
             seed, s->steps, s->stores, s->held, s->syncs, s->reclaims, s->loads,
             s->cold, s->captures, s->crashes, s->torn, s->lost, s->flips,
-            s->recovered, s->not_found, s->corrupt);
+            s->recovered, s->not_found, s->aside);
 }
 
 static void test_walk(void)
@@ -8141,9 +8570,11 @@ static void test_walk(void)
         total.torn += walk.stats.torn;
         total.lost += walk.stats.lost;
         total.captures += walk.stats.captures;
+        total.aside += walk.stats.aside;
     }
     CHECK(total.cold > 0 && total.held > 0 && total.recovered > 0);
     CHECK(total.torn > 0 && total.lost > 0 && total.captures > 0);
+    CHECK(total.aside > 0);
 }
 
 /* Walks the recovery fuzzer broke: more SYNCs than the core's
@@ -8491,7 +8922,7 @@ static uint64_t open_case_start(uint32_t mode)
     return open_load(mode);
 }
 
-static void open_case_init(bool recovers, uint8_t sync_mode)
+static void open_case_init(bool recovers, uint32_t mode, uint8_t sync_mode)
 {
     uint32_t at;
 
@@ -8509,7 +8940,7 @@ static void open_case_init(bool recovers, uint8_t sync_mode)
         open_case.disk = disk;
         memcpy(open_case.image, disk_image, sizeof(disk_image));
     }
-    (void)open_case_start(recovers ? VSR_START_RECOVER : VSR_START_NEW);
+    (void)open_case_start(mode);
     while ((at = open_next()) != NONE) {
         CHECK(open_case.count < OPEN_RECORDS);
         open_case.records[open_case.count++] = record_of(&h.pending[at].sqe);
@@ -8612,17 +9043,17 @@ static uint32_t open_drive(struct record record, int32_t errno_value,
 static void test_open_shortages(void)
 {
     for (uint32_t variant = 0; variant < 4; ++variant) {
-        open_case_init(variant >> 1 != 0, (variant & 1) != 0
-                                              ? VSR_IO_SYNC_DSYNC
-                                              : VSR_IO_SYNC_FDATASYNC);
+        open_case_init(variant >> 1 != 0, VSR_START_RECOVER,
+                       (variant & 1) != 0 ? VSR_IO_SYNC_DSYNC
+                                          : VSR_IO_SYNC_FDATASYNC);
         CHECK(open_case.count >= 10);
         for (uint32_t i = 0; i < open_case.count; ++i) {
             struct record record = open_case.records[i];
             struct record creates = {VSR_IO_SQE_OPENAT, 2};
-            /* Between the first two OPENATs and the RENAMEAT with the
-             * directory's FSYNC. */
+            /* Between the first two OPENATs with the two GETDENTS and the
+             * RENAMEAT with the directory's FSYNC. */
             bool restarts =
-                !open_case.recovers && i >= 2 && i + 2 < open_case.count;
+                !open_case.recovers && i >= 4 && i + 2 < open_case.count;
 
             for (uint32_t e = 0; e < ARRAY_COUNT(shortages); ++e) {
                 for (uint32_t watch = 0; watch < (restarts ? 2 : 1); ++watch) {
@@ -8659,7 +9090,7 @@ static void test_open_delays(void)
     uint64_t start;
     uint64_t op;
 
-    open_case_init(true, VSR_IO_SYNC_FDATASYNC);
+    open_case_init(true, VSR_START_RECOVER, VSR_IO_SYNC_FDATASYNC);
     for (uint32_t i = 0; i < 2; ++i) {
         op = open_case_start(VSR_START_RECOVER);
         start = h.now;
@@ -8674,7 +9105,7 @@ static void test_open_delays(void)
         open_case_ready(op);
     }
     /* The second FALLOCATE, with the first one succeeding each time. */
-    open_case_init(false, VSR_IO_SYNC_FDATASYNC);
+    open_case_init(false, VSR_START_NEW, VSR_IO_SYNC_FDATASYNC);
     last.detail = 2 * BLOCK + open_case.config.segment_bytes;
     op = open_case_start(VSR_START_NEW);
     start = h.now;
@@ -8689,14 +9120,16 @@ static void test_open_delays(void)
 
 /* Every range a recovery reads (the superblocks, the headers, the chain and
  * the sweep, the free slot's included) fails with each media error or comes
- * back short: 3 times and the log is recovered, 4 and the load ends CORRUPT
- * with nothing written. */
+ * back short: 3 times and the log is recovered, 4 and it is set aside. Under
+ * NEW the load ends CORRUPT then, with nothing written, or refuses the log if
+ * it had read the first header. */
 static void test_open_unreadable(void)
 {
     uint32_t ranges = 0;
     uint32_t free_ranges = 0;
+    uint32_t corrupt = 0;
 
-    open_case_init(true, VSR_IO_SYNC_FDATASYNC);
+    open_case_init(true, VSR_START_RECOVER, VSR_IO_SYNC_FDATASYNC);
     for (uint32_t i = 0; i < open_case.count; ++i) {
         struct record record = open_case.records[i];
 
@@ -8726,17 +9159,35 @@ static void test_open_unreadable(void)
                     open_case_ready(op);
                     continue;
                 }
-                CHECK(h.store->state == VSR_IO_STORE_FAILED);
-                CHECK(h.store->waiting == 0);
-                expect_completion(op, VSR_IO_CORRUPT);
+                CHECK(h.store->state == VSR_IO_STORE_READY);
+                CHECK(h.store->waiting == 0 && h.store->error == 0);
+                CHECK(h.store->damaged == VSR_IO_STORE_DAMAGED_LOG);
+                CHECK(h.store->aside_files == 1);
+                expect_completion(op, VSR_IO_NOT_FOUND);
                 expect_no_completion();
+                expect_log_aside(open_case.image, open_case.disk.size);
+                harness_close();
+                op = open_case_start(VSR_START_NEW);
+                disk.faults[0].record = record;
+                disk.faults[0].times = failures;
+                disk.faults[0].result = result;
+                issued =
+                    open_drive(record, result < 0 ? -result : EIO, times, 8);
+                CHECK(h.store->state == VSR_IO_STORE_FAILED);
+                CHECK(issued == 4 || issued == 0);
+                expect_completion(op, issued == 4 ? VSR_IO_CORRUPT
+                                                  : VSR_IO_REFUSED);
+                expect_no_completion();
+                corrupt += issued == 4 ? 1 : 0;
                 CHECK(disk.writes == 0 && disk.exists && !disk.tmp);
+                CHECK(disk.listings == 0 && disk.renames == 0);
                 CHECK(memcmp(disk_image, open_case.image, sizeof(disk_image)) ==
                       0);
                 harness_close();
             }
         }
     }
+    CHECK(corrupt > 0);
     /* The superblocks, two headers and both slots' data. */
     CHECK(ranges >= 5 && free_ranges >= 2);
 }
@@ -8747,7 +9198,7 @@ static void test_open_errors(void)
 {
     static const int32_t errors[] = {-EACCES, -EROFS, -EIO};
 
-    open_case_init(true, VSR_IO_SYNC_FDATASYNC);
+    open_case_init(true, VSR_START_RECOVER, VSR_IO_SYNC_FDATASYNC);
     for (uint32_t i = 0; i < open_case.count; ++i) {
         struct record record = open_case.records[i];
 
@@ -8786,7 +9237,7 @@ static void test_open_stop(void)
         bool waits = (variant & 1) == 0;
         uint32_t mode = variant >= 2 ? VSR_START_RECOVER : VSR_START_NEW;
 
-        open_case_init(recovers, VSR_IO_SYNC_FDATASYNC);
+        open_case_init(recovers, mode, VSR_IO_SYNC_FDATASYNC);
         for (uint32_t i = 0; i < open_case.count; ++i) {
             uint64_t load = open_case_start(mode);
             uint64_t store_op = 0;
@@ -8799,7 +9250,7 @@ static void test_open_stop(void)
                 if (n < i) {
                     harness_complete(at);
                 }
-                if (n == 1 && i > 1 && mode == VSR_START_RECOVER && !recovers) {
+                if (n == 3 && i > 3 && mode == VSR_START_RECOVER && !recovers) {
                     expect_completion(load, VSR_IO_NOT_FOUND);
                     load = 0;
                     store_op = submit(txn_append(1, 1, 50));
@@ -8996,7 +9447,7 @@ static void image_fix_header(uint32_t slot)
     vsr_io_put_u32(header + length - 4, vsr_io_crc32c(0, header, length - 4));
 }
 
-/* decisions/durable-floor: a log with an op its scan did not replay is CORRUPT.
+/* decisions/durable-floor: a log with an op its scan did not replay is damage.
  * Slot 0 held the ops the TRIM in slot 1 removed and was freed once the TRIM
  * was on media (a flush the store asked for, nothing acknowledged
  * durable); the TRIM's record damaged, the chain ends before it and the
@@ -9033,7 +9484,7 @@ static void test_review_unreplayed_op(void)
     CHECK(h.store->durable == 0 && h.store->start_slot == 1);
     CHECK(txns[trim].file_offset % BLOCK == 0);
     disk_image[txns[trim].file_offset + 48] ^= 0x10; /* Its descriptor. */
-    expect_corrupt(&c);
+    expect_damaged(&c, VSR_IO_STORE_DAMAGED_LOG, VSR_IO_REFUSED);
     harness_close();
 }
 
@@ -9456,11 +9907,11 @@ static void test_review_header_floor(void)
     CHECK(h.store->durable == sequence && h.store->flushed == sequence);
     disk_lose_block(txns[sequence + 1].file_offset / BLOCK);
     disk_image[txns[sequence].file_offset + 48] ^= 0x10;
-    expect_corrupt(&c);
+    expect_damaged(&c, VSR_IO_STORE_DAMAGED_LOG, VSR_IO_REFUSED);
     harness_close();
 }
 
-/* A file shorter than the slots its superblock names is CORRUPT. */
+/* A file shorter than the slots its superblock names is damage. */
 static void test_review_short_file(void)
 {
     struct config c = plain_config();
@@ -9470,7 +9921,7 @@ static void test_review_short_file(void)
     plain_run(3, 3);
     CHECK(disk.size == 2 * BLOCK + 2 * c.segment_bytes);
     disk.size -= c.segment_bytes;
-    expect_corrupt(&c);
+    expect_damaged(&c, VSR_IO_STORE_DAMAGED_LOG, VSR_IO_CORRUPT);
     harness_close();
 }
 
@@ -9588,7 +10039,7 @@ static void test_review_freeing_dirty(void)
 }
 
 /* decisions/index-apply: a change descriptor whose payload lies inside the
- * descriptor area is CORRUPT even when nothing decodes the payload (a
+ * descriptor area is damage even when nothing decodes the payload (a
  * TRIM), at recovery as at a STORE. */
 static void test_review_descriptor_overlap(void)
 {
@@ -9607,7 +10058,7 @@ static void test_review_descriptor_overlap(void)
     CHECK(vsr_io_get_u32(record + 48 + 20) == 0); /* No payload. */
     vsr_io_put_u32(record + 48 + 16, 56); /* Inside its own descriptor. */
     image_fix_record(txns[4].file_offset);
-    expect_corrupt(&c);
+    expect_damaged(&c, VSR_IO_STORE_DAMAGED_LOG, VSR_IO_REFUSED);
     harness_close();
 }
 
@@ -10094,7 +10545,7 @@ static void test_refuse_before_damage(void)
     harness_start(VSR_START_NEW);
     plain_run(6, 5);
     disk_image[txns[5].file_offset + txns[5].bytes - 8] ^= 1;
-    expect_corrupt(&c);
+    expect_damaged(&c, VSR_IO_STORE_DAMAGED_LOG, VSR_IO_REFUSED);
     other = c;
     other.max_entries = 5;
     expect_refused(&other, VSR_START_RECOVER, VSR_IO_STORE_REFUSED_MAX_ENTRIES);
@@ -10103,16 +10554,16 @@ static void test_refuse_before_damage(void)
     other = c;
     other.segment_bytes *= 2;
     memset(disk_image + slot_offset(0), 0, (size_t)c.segment_bytes);
-    expect_corrupt(&c);
+    expect_damaged(&c, VSR_IO_STORE_DAMAGED_LOG, VSR_IO_CORRUPT);
     expect_refused(&other, VSR_START_RECOVER,
                    VSR_IO_STORE_REFUSED_SEGMENT_BYTES);
     /* Cut behind the first superblock, and within it. */
     disk.size = BLOCK;
-    expect_corrupt(&c);
+    expect_damaged(&c, VSR_IO_STORE_DAMAGED_LOG, VSR_IO_CORRUPT);
     expect_refused(&other, VSR_START_RECOVER,
                    VSR_IO_STORE_REFUSED_SEGMENT_BYTES);
     disk.size = BLOCK - 1;
-    expect_corrupt(&other);
+    expect_damaged(&other, VSR_IO_STORE_DAMAGED_LOG, VSR_IO_CORRUPT);
     CHECK(disk.reads == 0);
     harness_close();
     /* The record of the TRIM is gone: the log as the start segment's header
@@ -10121,7 +10572,7 @@ static void test_refuse_before_damage(void)
     c.max_segments = 2;
     sequence = advanced_log(&c);
     disk_image[txns[sequence - 1].file_offset] ^= 1;
-    expect_corrupt(&c);
+    expect_damaged(&c, VSR_IO_STORE_DAMAGED_LOG, VSR_IO_REFUSED);
     c.max_entries = 4;
     expect_refused(&c, VSR_START_RECOVER, VSR_IO_STORE_REFUSED_MAX_ENTRIES);
     harness_close();
@@ -10134,7 +10585,7 @@ static void test_refuse_before_damage(void)
     store_run(txn_publish(3, x, 1));
     (void)fill_slot(4);
     disk_image[slot_offset(0)] ^= 1;
-    expect_corrupt(&c);
+    expect_damaged(&c, VSR_IO_STORE_DAMAGED_LOG, VSR_IO_CORRUPT);
     limits.manifest_bytes = 15;
     expect_refused(&c, VSR_START_RECOVER, VSR_IO_STORE_REFUSED_LIMITS);
     harness_close();
@@ -10181,7 +10632,7 @@ static void test_long_record_floor(void)
         if (variant == 0) {
             expect_recovered(&c, 2); /* Nothing says so: a torn tail. */
         } else {
-            expect_corrupt(&c);
+            expect_damaged(&c, VSR_IO_STORE_DAMAGED_LOG, VSR_IO_REFUSED);
         }
         limits = written;
         harness_close();
@@ -10204,8 +10655,587 @@ static void test_recover_bad_row(void)
     txn_checkpoint(t, x, 1);
     txn_add(t, VSR_STORE_PUBLISH_CHECKPOINT, 0, 1, &t->checkpoint);
     store_run(txn_finish(t));
-    expect_corrupt(&c);
+    expect_damaged(&c, VSR_IO_STORE_DAMAGED_LOG, VSR_IO_REFUSED);
     harness_close();
+}
+
+/* -------------------------------------------------------------------------
+ * Setting a log aside (store-open.md)
+ * ---------------------------------------------------------------------- */
+
+/* A log of three records, both its superblocks damaged. */
+static void damage_log(const struct config *c)
+{
+    harness_open(c);
+    harness_start(VSR_START_NEW);
+    plain_run(3, c->durability == VSR_DURABLE ? 3 : 0);
+    disk_crash(false);
+    disk_image[16] ^= 1;
+    disk_image[BLOCK + 16] ^= 1;
+    memcpy(disk_flushed, disk_image, sizeof(disk_flushed));
+}
+
+/* A flipped bit in both superblocks and one clients file, in each sync mode
+ * and durability mode: the records in their order, and the status. */
+static void test_aside_records(void)
+{
+    static const uint8_t aside[] = {
+        VSR_IO_SQE_GETDENTS, VSR_IO_SQE_RENAMEAT, /* The clients file. */
+        VSR_IO_SQE_GETDENTS, VSR_IO_SQE_GETDENTS, /* Nothing left. */
+        VSR_IO_SQE_CLOSE,    VSR_IO_SQE_RENAMEAT,
+        VSR_IO_SQE_FSYNC,    VSR_IO_SQE_OPENAT,
+    };
+    static unsigned char image[DISK_BYTES];
+
+    for (uint32_t variant = 0; variant < 4; ++variant) {
+        struct config c = plain_config();
+        struct vsr_io_store_status status;
+        char name[DISK_NAME];
+        uint64_t size;
+        uint64_t op;
+        uint32_t at;
+
+        c.sync_mode =
+            (variant & 1) != 0 ? VSR_IO_SYNC_DSYNC : VSR_IO_SYNC_FDATASYNC;
+        c.durability = (variant & 2) != 0 ? VSR_REPLICATED : VSR_DURABLE;
+        damage_log(&c);
+        memcpy(image, disk_image, sizeof(image));
+        size = disk.size;
+        disk_add(clients_names[0], DT_REG, 7);
+        harness_open_keep(&c, true);
+        op = open_load(VSR_START_RECOVER);
+        for (at = open_next(); h.store->damaged == 0; at = open_next()) {
+            harness_complete(at);
+        }
+        for (uint32_t i = 0; i < ARRAY_COUNT(aside); ++i) {
+            CHECK(h.pending[at].sqe.opcode == aside[i]);
+            CHECK(h.store->state ==
+                  (i < 7 ? VSR_IO_STORE_SETTING_ASIDE : VSR_IO_STORE_CREATING));
+            if (i == 1 || i == 5) {
+                /* What the rename has done is in the status once it has. */
+                CHECK(h.store->aside_files == i / 5);
+            }
+            h.store->open_changed = 0;
+            harness_complete(at);
+            /* The whole pass and the log's rename say what they changed. */
+            CHECK(h.store->open_changed == (i == 3 || i == 5 ? 1u : 0u));
+            if (i == 6) {
+                expect_completion(op, VSR_IO_NOT_FOUND);
+            } else {
+                expect_no_completion();
+            }
+            at = open_next();
+        }
+        CHECK(h.pending[at].sqe.opcode == VSR_IO_SQE_FALLOCATE);
+        harness_complete(at);
+        harness_run();
+        expect_no_completion();
+        CHECK(h.store->state == VSR_IO_STORE_READY);
+        vsr_io_store_status(h.store, &status);
+        CHECK(status.damaged == VSR_IO_STORE_DAMAGED_LOG);
+        CHECK(status.aside_files == 2 && status.aside[0] == disk_suffix());
+        for (uint32_t i = 1; i < VSR_IO_STORE_ASIDE; ++i) {
+            CHECK(status.aside[i] == 0);
+        }
+        CHECK(status.error == 0 && status.waiting == 0);
+        expect_log_aside(image, size);
+        CHECK(snprintf(name, sizeof(name), "%s%s", clients_names[0],
+                       disk.suffix) < (int)sizeof(name));
+        CHECK(disk_find(name) != NULL && disk_find(name)->content == 7);
+        CHECK(disk.files_count == 2);
+        harness_close();
+    }
+}
+
+/* Superblocks whole but for what no store writes: a zero where none is, a
+ * start slot outside the file. */
+static void test_aside_fields(void)
+{
+    for (uint32_t field = 0; field < 4; ++field) {
+        struct config c = plain_config();
+        struct vsr_io_wire_superblock superblock;
+
+        harness_open(&c);
+        harness_start(VSR_START_NEW);
+        plain_run(3, 3);
+        read_superblock(0, &superblock);
+        switch (field) {
+        case 0:
+            superblock.start_segment = 0;
+            break;
+        case 1:
+            superblock.generation = 0;
+            break;
+        case 2:
+            superblock.slots = 0;
+            break;
+        default:
+            superblock.start_slot = superblock.slots;
+            break;
+        }
+        for (uint32_t copy = 0; copy < 2; ++copy) {
+            superblock.revision++;
+            vsr_io_codec_put_superblock(&superblock, disk_image + copy * BLOCK,
+                                        BLOCK);
+        }
+        expect_damaged(&c, VSR_IO_STORE_DAMAGED_LOG, VSR_IO_CORRUPT);
+        harness_close();
+    }
+}
+
+/* The new log is damaged too: another suffix, and what the first one named
+ * stays. With more suffixes than the status has room for it has the first
+ * ones, and counts every file. */
+static void test_aside_twice(void)
+{
+    struct config c = plain_config();
+    struct vsr_io_store_status status;
+    char first[DISK_NAME];
+    uint64_t suffix;
+    static unsigned char image[DISK_BYTES];
+
+    damage_log(&c);
+    memcpy(image, disk_image, sizeof(image));
+    disk_add(clients_names[0], DT_REG, 7);
+    recover_aside(&c);
+    memcpy(first, disk.suffix, sizeof(first));
+    suffix = disk_suffix();
+    harness_close();
+    disk_image[16] ^= 1;
+    disk_image[BLOCK + 16] ^= 1;
+    disk_add(clients_names[0], DT_REG, 8);
+    recover_aside(&c);
+    CHECK(strcmp(first, disk.suffix) != 0);
+    vsr_io_store_status(h.store, &status);
+    CHECK(status.damaged == VSR_IO_STORE_DAMAGED_LOG);
+    CHECK(status.aside_files == 4 && disk_count(file_aside) == 4);
+    CHECK((status.aside[0] == suffix && status.aside[1] == disk_suffix()) ||
+          (status.aside[1] == suffix && status.aside[0] == disk_suffix()));
+    CHECK(status.aside[2] == 0);
+    for (uint32_t i = 0; i < 4; ++i) {
+        const struct disk_file *file = &disk.files[i];
+        bool old = strcmp(strchr(file->name, '.'), first) == 0;
+
+        if (file->is_log == 0) {
+            CHECK(file->content == (old ? 7u : 8u));
+        } else if (old) {
+            CHECK(memcmp(aside_images[file->content], image, DISK_BYTES) == 0);
+        }
+    }
+    harness_close();
+    for (uint32_t i = 0; i < VSR_IO_STORE_ASIDE; ++i) {
+        char name[DISK_NAME];
+
+        CHECK(snprintf(name, sizeof(name), "log.%016x", i + 1u) ==
+              (int)sizeof("log.") + 15);
+        disk_add(name, DT_REG, 20 + i);
+    }
+    disk.exists = disk.exists_media = false;
+    disk_add(clients_names[0], DT_REG, 9);
+    recover_aside(&c);
+    vsr_io_store_status(h.store, &status);
+    CHECK(status.aside_files == 4 + VSR_IO_STORE_ASIDE + 1);
+    for (uint32_t i = 0; i < VSR_IO_STORE_ASIDE; ++i) {
+        CHECK(status.aside[i] != 0);
+        for (uint32_t j = 0; j < i; ++j) {
+            CHECK(status.aside[i] != status.aside[j]);
+        }
+    }
+    harness_close();
+}
+
+/* No log: the clients files left are set aside as a damaged one's; without
+ * any, nothing is, whatever was before. */
+static void test_aside_no_log(void)
+{
+    struct config c = plain_config();
+
+    for (uint32_t files = 0; files < 3; ++files) {
+        struct vsr_io_store_status status;
+        uint32_t kept = files == 0 ? 1 : 0;
+
+        harness_open(&c);
+        for (uint32_t i = 0; i < files; ++i) {
+            disk_add(clients_names[i], DT_REG, i);
+        }
+        if (kept != 0) {
+            disk_add("log.00000000000000ab", DT_REG, 3);
+        }
+        recover_aside(&c);
+        vsr_io_store_status(h.store, &status);
+        CHECK(status.damaged == (files == 0 ? VSR_IO_STORE_NOT_DAMAGED
+                                            : VSR_IO_STORE_DAMAGED_LOG));
+        CHECK(status.aside_files == files + kept && disk.renames == files);
+        CHECK(status.aside[0] == (files == 0 ? 0xAB : disk_suffix()));
+        CHECK(disk_count(file_aside) == files + kept);
+        harness_close();
+    }
+}
+
+/* More files than a listing's buffer holds, or than a short read returns,
+ * among names that aren't the store's, with renames that move the entries
+ * not yet read: all of the store's move and nothing else does. */
+static void test_aside_listing(void)
+{
+    static const char *const others[] = {
+        "log.old",
+        "log.0123456789ABCDEF",
+        "log.0123456789abcde",
+        "log.0123456789abcdef0",
+        "log.0000000000000000",
+        "log2",
+        "log-0123456789abcdef",
+        ".0123456789abcdef",
+        "clients-xyz",
+        "clients-",
+        "clients-0000000000000051000000000000000",
+        "clients-000000000000005100000000000000012",
+        "clients-000000000000005A0000000000000001",
+        "clients-00000000000000510000000000000001.tmp",
+        "clients-00000000000000510000000000000001.old",
+        "x",
+    };
+    struct config c = plain_config();
+
+    for (uint32_t entries = 0; entries < 4; ++entries) {
+        struct vsr_io_store_status status;
+        uint32_t ours = entries == 0 ? 600 : 10;
+
+        damage_log(&c);
+        for (uint32_t i = 0; i < ours; ++i) {
+            char name[DISK_NAME];
+
+            CHECK(snprintf(name, sizeof(name), "clients-%016x%016x", i, 7u) ==
+                  40);
+            if (i < ARRAY_COUNT(others)) {
+                disk_add(others[i], DT_REG, 1000 + i);
+            }
+            disk_add(name, DT_REG, i);
+        }
+        for (uint32_t i = ours; i < ARRAY_COUNT(others); ++i) {
+            disk_add(others[i], DT_REG, 1000 + i);
+        }
+        disk_add("clients-000000000000000000000000000000d1", DT_DIR, 2000);
+        disk_add("log.00000000000000d1", DT_DIR, 2001);
+        disk_add(clients_names[1], DT_REG, 2002); /* Moves at the first. */
+        disk.list_entries = entries;
+        recover_aside(&c);
+        if (entries == 0) {
+            CHECK(disk.listings > 4); /* Not one read a pass. */
+        }
+        vsr_io_store_status(h.store, &status);
+        CHECK(status.aside_files == ours + 2 && disk.renames == ours + 2);
+        CHECK(status.aside[0] == disk_suffix() && status.aside[1] == 0);
+        CHECK(disk_count(file_aside) == ours + 2);
+        for (uint32_t i = 0; i < ARRAY_COUNT(others); ++i) {
+            CHECK(disk_find(others[i]) != NULL &&
+                  disk_find(others[i])->content == 1000 + i);
+        }
+        CHECK(disk_find("clients-000000000000000000000000000000d1") != NULL);
+        CHECK(disk_find("log.00000000000000d1") != NULL);
+        harness_close();
+    }
+}
+
+/* A disk full of files set aside: the load has its answer, the creation
+ * waits with the delay doubling to 1 s while the files come and go and the
+ * listing with them, and the status follows. One more unlinked makes room. */
+static void test_aside_no_room(void)
+{
+    struct config c = plain_config();
+    struct record creates = {VSR_IO_SQE_OPENAT, 2};
+    struct vsr_io_store_status status;
+    uint64_t delay = 10 * WAIT_MS;
+    uint64_t last = 0;
+    uint64_t op;
+
+    damage_log(&c);
+    disk_add(clients_names[0], DT_REG, 7);
+    disk.list_entries = 2;
+    disk.full_at = 2;
+    harness_open_keep(&c, true);
+    op = open_load(VSR_START_RECOVER);
+    for (uint32_t round = 0; round < 12;) {
+        uint32_t files = disk_count(file_aside);
+
+        harness_poll();
+        if (!vsr_io_store_waiting(h.store)) {
+            uint32_t at;
+
+            CHECK(harness_prepare() == 1);
+            at = pending_first();
+            if (record_equal(creates, record_of(&h.pending[at].sqe))) {
+                CHECK(round == 0 || h.now - last == delay);
+                if (round > 0) {
+                    delay = delay < 500 * WAIT_MS ? 2 * delay : 1000 * WAIT_MS;
+                }
+            }
+            harness_complete(at);
+            vsr_io_store_status(h.store, &status);
+            CHECK(round == 0 || status.waiting == ENOSPC);
+            continue;
+        }
+        vsr_io_store_status(h.store, &status);
+        CHECK(status.waiting == ENOSPC && status.error == 0);
+        CHECK(status.damaged == VSR_IO_STORE_DAMAGED_LOG);
+        CHECK(status.aside_files == files && status.aside[0] != 0);
+        CHECK(h.store->state == VSR_IO_STORE_CREATING);
+        if (round == 0) {
+            expect_completion(op, VSR_IO_NOT_FOUND);
+            CHECK(status.aside_files == 2 && status.aside[0] == disk_suffix());
+        }
+        expect_no_completion();
+        last = h.now;
+        h.now = vsr_io_store_deadline(h.store);
+        round++;
+        /* The directory is another one at each round. */
+        if (round % 3 == 0) {
+            disk_unlink("log.00000000000000aa");
+            disk_unlink("clients-xyz");
+        } else if (round % 3 == 1) {
+            disk_add("clients-xyz", DT_REG, 30);
+        } else {
+            disk_add("log.00000000000000aa", DT_REG, 31);
+        }
+    }
+    CHECK(delay == 1000 * WAIT_MS && disk.full_rounds == 12);
+    {
+        char name[DISK_NAME];
+
+        CHECK(snprintf(name, sizeof(name), "log%s", disk.suffix) <
+              (int)sizeof(name));
+        disk_unlink(name);
+    }
+    h.store->open_changed = 0;
+    harness_run();
+    CHECK(h.store->state == VSR_IO_STORE_READY && h.store->open_changed == 1);
+    vsr_io_store_status(h.store, &status);
+    CHECK(status.waiting == 0 && status.error == 0);
+    CHECK(status.aside_files == 1 && status.aside[0] == disk_suffix());
+    CHECK(status.damaged == VSR_IO_STORE_DAMAGED_LOG);
+    CHECK(disk_count(file_aside) == 1);
+    expect_no_completion();
+    harness_close();
+}
+
+/* A stop at each record of setting a log aside and of the creation after it,
+ * issued, applied or completed, the crash keeping all the names, none, or
+ * one of two changed: the next start, and one more, end NOT_FOUND and READY,
+ * and each file of the damaged log is in the directory with its bytes. */
+static void test_aside_crash(void)
+{
+    static const enum names names[] = {NAMES_LOST, NAMES_KEPT, NAMES_LOG_LOST,
+                                       NAMES_LOG_KEPT};
+    static unsigned char image[DISK_BYTES];
+
+    for (uint32_t variant = 0; variant < 5; ++variant) {
+        struct config c = plain_config();
+        uint32_t stops = 0;
+        bool over = false;
+
+        for (uint32_t stop = 0; !over; ++stop) {
+            const struct vsr_loaded *loaded = NULL;
+            uint32_t lease = NONE;
+            uint32_t found = 0;
+            uint32_t logs = 0;
+
+            damage_log(&c);
+            memcpy(image, disk_image, sizeof(image));
+            disk_add(clients_names[0], DT_REG, 1);
+            disk_add(clients_names[1], DT_REG, 2);
+            disk.list_entries = 3;
+            harness_open_keep(&c, true);
+            (void)open_load(VSR_START_RECOVER);
+            for (uint32_t i = 0; i <= stop; i += 3) {
+                int32_t result = 0;
+                uint32_t at = open_next();
+
+                if (at == NONE) {
+                    over = true;
+                    break;
+                }
+                if (i + 1 <= stop) {
+                    CHECK(disk_apply(&h.pending[at].sqe, &result));
+                }
+                if (i + 2 <= stop) {
+                    harness_complete_with(at, result);
+                }
+            }
+            if (variant < 4) {
+                disk_crash_names(names[variant]);
+            } else {
+                disk_process_crash(); /* The machine goes at the next stop. */
+            }
+            for (uint32_t i = 0; i < 2; ++i) {
+                harness_open_keep(&c, true);
+                CHECK(harness_recover(VSR_START_RECOVER, &loaded, &lease) ==
+                      VSR_IO_NOT_FOUND);
+                CHECK(h.store->state == VSR_IO_STORE_READY);
+                disk_crash_names(NAMES_LOST);
+            }
+            for (uint32_t i = 0; i < disk.files_count; ++i) {
+                const struct disk_file *file = &disk.files[i];
+
+                CHECK(file_aside(file));
+                if (file->is_log == 0) {
+                    found |= file->content;
+                } else if (memcmp(aside_images[file->content], image,
+                                  DISK_BYTES) == 0) {
+                    logs++;
+                }
+            }
+            CHECK(found == 3 && logs == 1 && disk.files_count == 3);
+            stops++;
+        }
+        CHECK(stops > 3 * 20);
+    }
+}
+
+/* Each record that sets a log aside: one that fails of a shortage is made
+ * again after the delay, the next one too; any other error ends the start
+ * FAILED, and so does a stop while it waits, CANCELLED. */
+static void test_aside_errors(void)
+{
+    for (uint32_t variant = 0; variant < 3; ++variant) {
+        struct config c = plain_config();
+        bool over = false;
+        uint32_t tried = 0;
+
+        for (uint32_t fail = 0; !over; ++fail) {
+            uint64_t op;
+            uint32_t at;
+            struct record record;
+
+            damage_log(&c);
+            disk_add(clients_names[0], DT_REG, 7);
+            harness_open_keep(&c, true);
+            op = open_load(VSR_START_RECOVER);
+            for (at = open_next(); h.store->damaged == 0; at = open_next()) {
+                harness_complete(at);
+            }
+            for (uint32_t i = 0; i < fail; ++i) {
+                harness_complete(at);
+                at = open_next();
+            }
+            if (h.store->state != VSR_IO_STORE_SETTING_ASIDE) {
+                over = true;
+                harness_run();
+                harness_close();
+                continue;
+            }
+            tried++;
+            record = record_of(&h.pending[at].sqe);
+            harness_complete_with(at, variant == 0 ? -EIO : -ENOMEM);
+            if (variant == 0) {
+                CHECK(h.store->state == VSR_IO_STORE_FAILED);
+                CHECK(h.store->error == -EIO);
+                expect_completion(op, VSR_IO_FAILED);
+                expect_no_completion();
+                CHECK(harness_prepare() == 0);
+                harness_close();
+                continue;
+            }
+            CHECK(h.store->waiting == ENOMEM);
+            if (variant == 1) {
+                h.replica->stopping = 1;
+                harness_poll();
+                CHECK(h.store->state == VSR_IO_STORE_FAILED);
+                expect_completion(op, VSR_IO_CANCELLED);
+                CHECK(vsr_io_store_close(h.store) == VSR_OK);
+                harness_close();
+                continue;
+            }
+            harness_poll();
+            CHECK(vsr_io_store_deadline(h.store) == h.now + 10 * WAIT_MS);
+            h.now = vsr_io_store_deadline(h.store);
+            at = open_next();
+            CHECK(record_equal(record, record_of(&h.pending[at].sqe)));
+            harness_complete(at);
+            CHECK(h.store->waiting == 0 && h.store->wait_ns == 0);
+            harness_run();
+            expect_completion(op, VSR_IO_NOT_FOUND);
+            CHECK(h.store->state == VSR_IO_STORE_READY);
+            CHECK(disk_count(file_aside) == 2);
+            harness_close();
+        }
+        CHECK(tried == 7);
+    }
+}
+
+/* All that a start read of a log it sets aside is forgotten, though it had
+ * replayed the whole of it, its clients file damaged: the store is the one a
+ * start without any log has, but for what the status says and the client of
+ * a REQUEST admitted meanwhile. */
+static void test_aside_forgets(void)
+{
+    static struct vsr_io_store empty;
+    static struct vsr_io_segment segments[64];
+    static struct vsr_io_op_ref ops[4096];
+    static struct vsr_io_client clients[64];
+    const struct vsr_id admitted = {0xADAD, 1};
+    struct config c = script_config(VSR_IO_SYNC_FDATASYNC);
+    struct vsr_io_store *store;
+
+    for (uint32_t damaged = 0; damaged < 2; ++damaged) {
+        harness_open(&c);
+        if (damaged != 0) {
+            harness_start(VSR_START_NEW);
+            script_run(1, 14);
+            feeds_reset();
+            disk_crash(false);
+            harness_open_keep(&c, true);
+        }
+        store = h.store;
+        (void)open_load(VSR_START_RECOVER);
+        if (damaged != 0) {
+            harness_run();
+            CHECK(vsr_io_store_base_wanted(store, NULL, NULL));
+            CHECK(store->log_end > 1 && store->clients_count > 0);
+        }
+        CHECK(vsr_io_store_admit(store, admitted));
+        if (damaged != 0) {
+            feed_base();
+        }
+        harness_run();
+        CHECK(store->state == VSR_IO_STORE_READY);
+        CHECK(store->damaged == (damaged != 0 ? VSR_IO_STORE_DAMAGED_CLIENTS
+                                              : VSR_IO_STORE_NOT_DAMAGED));
+        CHECK(store->clients_count == 1 && client_of(admitted)->inflight == 1);
+        /* What tells the two starts apart. */
+        store->damaged = 0;
+        store->aside_files = 0;
+        memset(store->aside, 0, sizeof(store->aside));
+        store->aside_suffix = 0;
+        store->aside_stage = 0;
+        memset(&store->listing, 0, sizeof(store->listing));
+        store->open_changed = 0;
+        store->generation = 0;
+        /* Read only as far as a count or a state says, which are compared. */
+        memset(store->trims, 0, sizeof(store->trims));
+        store->base_op = 0;
+        store->base_kind = 0;
+        memset(&store->base_id, 0, sizeof(store->base_id));
+        store->base_sequence = 0;
+        CHECK(c.max_segments <= ARRAY_COUNT(segments));
+        CHECK(c.max_entries <= ARRAY_COUNT(ops));
+        CHECK(store->clients_capacity <= ARRAY_COUNT(clients));
+        if (damaged == 0) {
+            empty = *store;
+            memcpy(segments, store->segments,
+                   c.max_segments * sizeof(segments[0]));
+            memcpy(ops, store->ops, c.max_entries * sizeof(ops[0]));
+            memcpy(clients, store->clients,
+                   store->clients_capacity * sizeof(clients[0]));
+        } else {
+            CHECK(memcmp(&empty, store, sizeof(empty)) == 0);
+            CHECK(memcmp(segments, store->segments,
+                         c.max_segments * sizeof(segments[0])) == 0);
+            CHECK(memcmp(ops, store->ops, c.max_entries * sizeof(ops[0])) == 0);
+            CHECK(memcmp(clients, store->clients,
+                         store->clients_capacity * sizeof(clients[0])) == 0);
+        }
+        harness_close();
+    }
 }
 
 /* Names the test that fails; VSR_STORE_TEST in the environment runs
@@ -10342,6 +11372,15 @@ int VSR_STORE_TESTS_MAIN(int argc, char **argv)
     RUN(test_refuse_before_damage);
     RUN(test_long_record_floor);
     RUN(test_recover_bad_row);
+    RUN(test_aside_records);
+    RUN(test_aside_fields);
+    RUN(test_aside_twice);
+    RUN(test_aside_no_log);
+    RUN(test_aside_listing);
+    RUN(test_aside_no_room);
+    RUN(test_aside_crash);
+    RUN(test_aside_errors);
+    RUN(test_aside_forgets);
     printf("store: ok\n");
     return 0;
 }
