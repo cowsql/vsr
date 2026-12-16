@@ -164,9 +164,9 @@ file's current slot count, the current start segment and the store's
   superblock carries the identity;
 - after a growth's FALLOCATE, naming the new slot;
 - after a slot frees, naming the new start segment (see "Freeing");
-- for the idle floor (decisions/durable-floor). After `durable` rises
-  above the floor last written, if no record is packed after it for
-  `flush_interval_ns` (100 ms when zero), a write persists the new floor.
+- for the idle floor (decisions/durable-floor): `flush_interval_ns` (100 ms
+  when zero) after `durable` rises above the floor last written, if no
+  record was packed since its last rise.
 
 The store never writes a superblock per transaction, and it writes none
 once a write error has put it in memory-only mode.

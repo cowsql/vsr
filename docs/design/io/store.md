@@ -360,9 +360,10 @@ write error.
   In DSYNC mode every write is already on media.
 - **Idle floor** (decisions/durable-floor). When `durable` passes the
   floor of the newest superblock and no record was packed since `durable`
-  last advanced, poll arms `flush_interval_ns`. If still no record was
-  packed when it expires, a superblock write carries the new floor. A
-  record packed meanwhile carries it in its `flushed` field instead.
+  last advanced, poll arms `flush_interval_ns`, which a later advance does
+  not restart. If no record was packed since the last advance when it
+  expires, a superblock write carries the new floor. Otherwise that record
+  carries it in its `flushed` field.
 
 `vsr_io_store_media` says whether a sequence is on media: `OK` once
 `durable_now` reaches it, `RETRY` before that, and `FAILED` when the store

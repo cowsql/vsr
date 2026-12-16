@@ -34,13 +34,18 @@ Recovery takes the log for damaged (decisions/damage-is-a-lost-disk) when:
 A bad record above F is the expected torn tail.
 
 The floor reaches media without waiting for the next record: when
-`durable` rises above the floor last written and no record is packed after
-it for `flush_interval_ns` (100 ms when zero), an idle superblock write
-persists the new floor, in both durability modes. In FDATASYNC mode the store
-flushes on its own behalf after any completed superblock write that raised
-the floor on record (the idle write, or a growth or freeing write carrying
-a higher `durable_floor`), through the same request a freed slot's
-superblock uses (decisions/freeing-floor); an O_DSYNC write needs no flush.
+`durable` rises above the floor of the newest superblock and no record was
+packed since, an interval of `flush_interval_ns` (100 ms when zero) starts,
+in both durability modes. A later rise does not restart it. If no record was
+packed since the last rise when it ends, an idle superblock write persists
+the new floor. Under a steady load whose records are on media before the
+next one is packed, that can be one superblock write per interval.
+
+In FDATASYNC mode the store flushes on its own behalf after any completed
+superblock write that raised the floor on record (the idle write, or a
+growth or freeing write carrying a higher `durable_floor`), through the same
+request a freed slot's superblock uses (decisions/freeing-floor); an O_DSYNC
+write needs no flush.
 
 The residual: media corruption of the last flushed records, before a
 later record or the idle write's flush puts their floor on media, reads as
