@@ -422,7 +422,7 @@ route, apply, network, cache eviction and reclaim steps
 | `src/core.c`, `src/owned.c`, `src/objects.c`, `src/checked.c`, `src/extension.c`, `src/shapes.h` | runtime, descriptor copies, equality, checked sizes, module table, fixed storage records | this doc |
 | `src/validate.c` | validation of options and of every input graph | [validate.md](validate.md) |
 | `src/protocol.c` | boot, normal replication, client table and request routes, store transactions and SYNC, log cache, APPLY, RECLAIM | [replication.md](replication.md) |
-| `src/transition.c` | view change, recovery, warm-up, catch-up and state transfer, log offers | [transition.md](transition.md) |
+| `src/transition.c` | view change, recovery, warm-up, catch-up and state transfer, log offers | [transition.md](transition.md), [transfer.md](transfer.md) |
 | `src/checkpoint.c` | checkpoint capture, fetch, publication, installation, drop and advertisement | [checkpoint.md](checkpoint.md) |
 | `src/epochs.c` | epoch handoff announcements, handoff readiness, retirement | [epochs.md](epochs.md) |
 | `src/reads.c` | read barriers, probe rounds and read fences | [reads.md](reads.md) |

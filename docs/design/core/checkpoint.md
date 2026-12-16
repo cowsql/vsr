@@ -209,7 +209,7 @@ slot published before stays used; the DROP step releases it.
 
 The transition engine calls `vsr_checkpoint_adopt` once it has chosen a
 checkpoint, after it has validated the selected suffix (see
-[transition.md](transition.md)). The call returns `VSR_AGAIN`, retaining
+[transfer.md](transfer.md)). The call returns `VSR_AGAIN`, retaining
 nothing, while the module is busy, the application fence or results are
 pending, a TRIM is pending, the ID's slot is being dropped, no slot is
 free, or the lease cannot be retained. It returns `VSR_EINVAL` for a role
