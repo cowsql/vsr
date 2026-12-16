@@ -12,7 +12,6 @@ With `CC=gcc CFLAGS='-O2 -g -DNDEBUG'` and `configure --enable-werror`, GCC
 | `link_close` in `src/io/link.c` | `-Wanalyzer-null-dereference` |
 | `load_done` in `src/io/snapshot.c` | `-Wstrict-aliasing` |
 | a memset in `src/io/store.c`, inlined into `index_apply` | `-Warray-bounds` |
-| a memset in `vsr_io_store_base_record` | `-Warray-bounds` |
 | `place` in `src/io/engine.c` and in `src/io/replica.c` | `-Wanalyzer-deref-before-check` |
 
 CI builds with Clang only, so nothing catches these. The build stops at the

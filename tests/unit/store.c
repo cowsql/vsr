@@ -5911,6 +5911,187 @@ static void test_client_base_moved(void)
     harness_close();
 }
 
+/* Gives the store one record of the base file being loaded. */
+static int base_record_of(struct vsr_id client, uint64_t number, uint64_t op,
+                          uint64_t offset)
+{
+    struct vsr_io_wire_client_record wire;
+
+    memset(&wire, 0, sizeof(wire));
+    wire.client_hi = client.hi;
+    wire.client_lo = client.lo;
+    wire.number = number;
+    wire.op = op;
+    return vsr_io_store_base_record(h.store, &wire, offset);
+}
+
+/* A CLIENT load of `client` at `sequence` answers with request `number`,
+ * completed at `op`; 0: with no record. */
+static void expect_client(uint64_t sequence, struct vsr_id client,
+                          uint64_t number, uint64_t op)
+{
+    const struct vsr_client_record *record;
+    const struct vsr_loaded *loaded;
+    uint32_t lease = NONE;
+    uint64_t load = load_client(sequence, client);
+
+    harness_run();
+    loaded = expect_loaded(load, VSR_IO_OK, &lease);
+    CHECK(loaded->count == (number != 0 ? 1 : 0));
+    if (number != 0) {
+        record = loaded->items;
+        CHECK(record->request.client.hi == client.hi &&
+              record->request.client.lo == client.lo);
+        CHECK(record->request.number == number && record->op == op);
+    }
+    release_lease(lease);
+}
+
+/* A base file's records wait in the client table until the transaction
+ * held for the file packs: a CLIENT load meanwhile is answered from the
+ * log alone (it found the file's record, which no base file of the store
+ * held yet, and completed CORRUPT), a client admitted before the load
+ * stays in flight, and the entry of a client only the file holds takes
+ * its place at once and outlives a REPLY. A second base_begin drops what
+ * the first load gave. Then a PUBLISH whose own CLIENTS change passes the
+ * file's record: the file does not cover that client. */
+static void test_base_staged(void)
+{
+    struct config c = base_config();
+    struct vsr_id a = {0xA, 1}; /* The log's record 1, the file's 5. */
+    struct vsr_id b = {0xB, 1}; /* Only the file holds it. */
+    struct vsr_id n = {0xC, 1}; /* Admitted; the file holds it too. */
+    struct vsr_id d = {0xD, 1}; /* Only an abandoned load held it. */
+    struct vsr_id z = {0x53, 1};
+    struct vsr_id y = {0x52, 1};
+    const struct vsr_id ids[3] = {a, b, n};
+    const uint64_t numbers[3] = {5, 4, 6};
+    const uint64_t ops[3] = {3, 2, 4};
+    uint64_t number = 1;
+    uint64_t log_op = 1;
+    uint64_t offsets[3] = {0, 0, 0};
+    struct vsr_client_record records[3];
+    uint32_t lease = NONE;
+    struct txn *t;
+    uint64_t op;
+
+    c.max_clients = 3;
+    harness_open(&c);
+    harness_start(VSR_START_NEW);
+    store_run(txn_identity(1, VSR_MEMBER_FULL));
+    store_run(txn_clients(2, 1, &a, &number, &log_op, 8));
+    CHECK(vsr_io_store_admit(h.store, n));
+    /* The file's records, composed in an unused transaction. */
+    (void)txn_clients(TXN_MAX - 1, 3, ids, numbers, ops, 24);
+    memcpy(records, txns[TXN_MAX - 1].records, sizeof(records));
+    base_file_write(records, 3, offsets);
+    op = submit(txn_restore(3, z, 4, VSR_MEMBER_FULL));
+    CHECK(vsr_io_store_base_wanted(h.store, NULL, NULL));
+    vsr_io_store_base_begin(h.store);
+    CHECK(base_record_of(d, 9, 4, 64) == VSR_OK);
+    CHECK(client_of(d) != NULL && h.store->clients_count == 3);
+    CHECK(base_record_of(b, 4, 2, 64) == VSR_ELIMIT);
+    vsr_io_store_base_begin(h.store);
+    CHECK(client_of(d) == NULL && h.store->clients_count == 2);
+    for (uint32_t i = 0; i < 3; ++i) {
+        CHECK(base_record_of(ids[i], numbers[i], ops[i], offsets[i]) == VSR_OK);
+    }
+    /* The file's own records are compared with the staged ones. */
+    CHECK(base_record_of(a, 4, 2, 64) == VSR_OK);
+    CHECK(base_record_of(a, 5, 2, 64) == VSR_EINVAL);
+    expect_client(2, a, 1, 1);
+    expect_client(2, b, 0, 0);
+    CHECK(client_of(n)->inflight == 1 && client_of(n)->current.number == 0);
+    CHECK(h.store->clients_count == 3 && !vsr_io_store_admit(h.store, d));
+    vsr_io_store_replied(h.store, b);
+    CHECK(client_of(b) != NULL && h.store->clients_count == 3);
+    vsr_io_store_base_end(h.store, z, 3);
+    vsr_io_store_base_resume(h.store, VSR_IO_OK);
+    expect_completion(op, VSR_IO_OK);
+    for (uint32_t i = 0; i < 3; ++i) {
+        expect_client(3, ids[i], numbers[i], ops[i]);
+        op = load_client(2, ids[i]);
+        (void)expect_loaded(op, VSR_IO_RETRY, &lease);
+    }
+    CHECK(client_of(n)->inflight == 0 && h.store->client_base == 3);
+    /* The held transaction itself completes a's request 7, past the
+     * file's 6: the file covers only the two others. */
+    number = 7;
+    log_op = 4;
+    (void)txn_clients(4, 1, &a, &number, &log_op, 8);
+    t = &txns[4];
+    txn_checkpoint(t, y, 4);
+    txn_add(t, VSR_STORE_PUBLISH_CHECKPOINT, 0, 1, &t->checkpoint);
+    op = submit(txn_finish(t));
+    CHECK(vsr_io_store_base_wanted(h.store, NULL, NULL));
+    vsr_io_store_base_begin(h.store);
+    CHECK(base_record_of(a, 6, 4, 64) == VSR_OK);
+    CHECK(base_record_of(b, 4, 2, offsets[1]) == VSR_OK);
+    CHECK(base_record_of(n, 6, 4, offsets[2]) == VSR_OK);
+    vsr_io_store_base_end(h.store, y, 4);
+    vsr_io_store_base_resume(h.store, VSR_IO_OK);
+    expect_completion(op, VSR_IO_OK);
+    CHECK(client_of(a)->current.number == 7 &&
+          client_of(a)->base_offset == UINT64_MAX);
+    CHECK(client_of(b)->base_offset == offsets[1]);
+    CHECK(h.store->client_base == 3);
+    expect_client(4, a, 7, 4);
+    expect_no_completion();
+    harness_close();
+}
+
+/* A client admitted before a RESTORE is still in flight after it, with
+ * no record: with a file that does not cover it, and with none (a
+ * witness). It still counts toward max_clients, and a REPLY forgets it.
+ * The RESTORE deleted it, and admission let in one client too many. */
+static void test_restore_keeps_admissions(void)
+{
+    const uint32_t roles[2] = {VSR_MEMBER_FULL, VSR_MEMBER_WITNESS};
+
+    for (uint32_t r = 0; r < 2; ++r) {
+        struct config c = base_config();
+        struct vsr_id a = {0xA, 1};
+        struct vsr_id n = {0xC, 1};
+        struct vsr_id d = {0xD, 1};
+        struct vsr_id z = {0x53, 1};
+        uint64_t number = 1;
+        uint64_t log_op = 1;
+        uint64_t op;
+
+        c.max_clients = roles[r] == VSR_MEMBER_FULL ? 2 : 1;
+        harness_open(&c);
+        harness_start(VSR_START_NEW);
+        store_run(txn_identity(1, roles[r]));
+        if (roles[r] == VSR_MEMBER_FULL) {
+            store_run(txn_clients(2, 1, &a, &number, &log_op, 8));
+        } else {
+            store_run(txn_hard(2, roles[r]));
+        }
+        CHECK(vsr_io_store_admit(h.store, n));
+        op = submit(txn_restore(3, z, 4, roles[r]));
+        if (roles[r] == VSR_MEMBER_FULL) {
+            CHECK(vsr_io_store_base_wanted(h.store, NULL, NULL));
+            vsr_io_store_base_begin(h.store);
+            CHECK(base_record_of(a, 5, 3, 64) == VSR_OK);
+            vsr_io_store_base_end(h.store, z, 3);
+            vsr_io_store_base_resume(h.store, VSR_IO_OK);
+        }
+        expect_completion(op, VSR_IO_OK);
+        CHECK(h.store->restored == 3 && h.store->client_base == 3);
+        CHECK(client_of(n) != NULL);
+        CHECK(client_of(n)->inflight == 1 &&
+              client_of(n)->current.number == 0 &&
+              client_of(n)->base_offset == UINT64_MAX);
+        CHECK(h.store->clients_count == c.max_clients);
+        CHECK(!vsr_io_store_admit(h.store, d));
+        vsr_io_store_replied(h.store, n);
+        CHECK(client_of(n) == NULL);
+        CHECK(vsr_io_store_admit(h.store, d));
+        expect_no_completion();
+        harness_close();
+    }
+}
+
 /* -------------------------------------------------------------------------
  * An independent reading of the image
  *
@@ -8238,6 +8419,8 @@ int VSR_STORE_TESTS_MAIN(int argc, char **argv)
     RUN(test_client_freed);
     RUN(test_client_newer);
     RUN(test_client_base_moved);
+    RUN(test_base_staged);
+    RUN(test_restore_keeps_admissions);
     RUN(test_walk);
     RUN(test_walk_bounds);
     RUN(test_review_create_continue);

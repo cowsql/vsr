@@ -548,8 +548,8 @@ under NEW or JOIN, and a log with no records recovers as `NOT_FOUND`
    WITNESS loads no file.
 
    During the replay itself, a CLIENTS record updates the table whatever
-   its sequence. A RESTORE empties the table and makes its id the base at
-   its own sequence. A PUBLISH of an id other than the current base makes
+   its sequence. A RESTORE deletes every entry but those in flight and
+   makes its id the base at its own sequence. A PUBLISH of an id other than the current base makes
    that id the base at its own sequence.
 9. **Durable.** In FDATASYNC mode the log is flushed first, because the
    records read may still be only in the page cache. Then the superblock
