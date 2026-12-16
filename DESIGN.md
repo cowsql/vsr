@@ -19,7 +19,8 @@ under `docs/`. [AGENTS.md](AGENTS.md) holds the rules for all work.
 | [docs/vsr-api.md](docs/vsr-api.md) | the rules for driving the core and executing its operations |
 | `include/*.h` | the public types and calls |
 | `docs/design/core/`, `docs/design/io/`, `client.md`, `sim.md` | the area docs; each `overview.md` maps its directory |
-| [docs/design/testing.md](docs/design/testing.md) | the test layers, their oracles, and what they leave unproved |
+| [docs/design/testing.md](docs/design/testing.md) | the test layers, what each proves and leaves unproved, and the validation matrix |
+| [docs/design/harnesses.md](docs/design/harnesses.md) | the oracles the tests check, and the harnesses in `tests/lib/` |
 | `docs/design/decisions/`, `docs/design/open/` | one record for each decision and each open problem |
 
 ## Principles

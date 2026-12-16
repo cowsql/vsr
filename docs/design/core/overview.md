@@ -467,7 +467,7 @@ returns to the module whose tag it carries.
   `src/checked.h`.
 - **I/O layer** (`docs/design/io/`) uses `src/checked.h` and drives the
   core only through `include/vsr.h`.
-- **Test harness** (`tests/lib/io_world.c`, [testing.md](../testing.md)) reads the
+- **Test harness** (`tests/lib/io_world.c`, [harnesses.md](../harnesses.md)) reads the
   operation slots through `src/internal.h` to print them when a test fails.
 
 ## Failure handling
