@@ -18,7 +18,7 @@
  * outstanding comparison LOAD before walking a chunk through the log cache.
  *
  * A backup of a replicated group crashes with 20 entries in its log, the
- * group commits 6 more (fewer than batch_entries: dead_backup_apply), and
+ * group commits 6 more, and
  * the backup restarts with RECOVER. It replays its committed prefix
  * through log LOADs of one batch each while its transition compares the
  * primary's chunks with its log: a chunk's entries are walked through the
