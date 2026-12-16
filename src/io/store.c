@@ -1164,13 +1164,32 @@ static void client_delete(struct vsr_io_store *store,
     store->clients_count--;
 }
 
+/* True when the base file being loaded gave the entry a record that its
+ * transaction has not applied yet (decisions/base-files). */
+static bool client_staged(const struct vsr_io_client *entry)
+{
+    return entry->next_offset != UINT64_MAX;
+}
+
+static bool keep_nonempty(const struct vsr_io_client *entry)
+{
+    return entry->current.number != 0 || entry->retained != 0 ||
+           entry->inflight != 0 || client_staged(entry);
+}
+
+/* What a RESTORE keeps: the entries its file covers, and those in flight,
+ * which hold no record. */
+static bool keep_restored(const struct vsr_io_client *entry)
+{
+    return client_staged(entry) || entry->inflight != 0;
+}
+
 /* Deletes an entry holding nothing: no record, no retained entry, not in
- * flight. */
+ * flight, nothing staged. */
 static void client_prune(struct vsr_io_store *store,
                          struct vsr_io_client *entry)
 {
-    if (entry->current.number == 0 && entry->retained == 0 &&
-        entry->inflight == 0) {
+    if (!keep_nonempty(entry)) {
         client_delete(store, entry);
     }
 }
@@ -1189,23 +1208,6 @@ static void clients_sweep(struct vsr_io_store *store,
             i++;
         }
     }
-}
-
-static bool keep_nonempty(const struct vsr_io_client *entry)
-{
-    return entry->current.number != 0 || entry->retained != 0 ||
-           entry->inflight != 0;
-}
-
-static bool keep_in_base(const struct vsr_io_client *entry)
-{
-    return entry->next_offset != UINT64_MAX;
-}
-
-static bool keep_none(const struct vsr_io_client *entry)
-{
-    (void)entry;
-    return false;
 }
 
 /* -------------------------------------------------------------------------
@@ -1227,7 +1229,9 @@ static struct vsr_io_op_ref *op_current(const struct vsr_io_store *store,
     return op != 0 && ref->op == op ? ref : NULL;
 }
 
-/* Moves a version truncated at `truncated` to the versions table. */
+/* Moves a version truncated at `truncated` to the versions table. False when
+ * it is full, an invariant failure: a STORE is held until its rows fit
+ * (versions_hold), and recovery starts each record with an empty table. */
 static bool version_add(struct vsr_io_store *store,
                         const struct vsr_io_op_ref *ref, uint64_t truncated)
 {
@@ -1318,6 +1322,14 @@ static void trims_reclaim(struct vsr_io_store *store, uint64_t oldest)
     if (begin > store->retained_begin) {
         store->retained_begin = begin;
     }
+}
+
+/* Drops what only revisions below `oldest` name: the op ring's entries
+ * below log_begin as of it, and the versions truncated by then. */
+static void revisions_reclaim(struct vsr_io_store *store, uint64_t oldest)
+{
+    trims_reclaim(store, oldest);
+    versions_reclaim(store, oldest);
 }
 
 /* The empty log takes its bounds from the first change that names an op
@@ -1415,9 +1427,32 @@ static int32_t decode_anchor(struct vsr_io_store *store,
 
 enum base_source {
     BASE_FROM_CAPTURE, /* The latest capture's offsets. */
-    BASE_FROM_FILE,    /* A loaded file's offsets, merged. */
-    BASE_FROM_RESTORE  /* A loaded file, replacing the table. */
+    BASE_FROM_FILE,    /* The records staged from a file, merged. */
+    BASE_FROM_RESTORE  /* The same, replacing the table. */
 };
+
+/* Takes the record staged from a base file: a greater number replaces the
+ * entry's record with a file-only one and ends the admission. True when the
+ * file covers the entry; a record the held transaction itself completed may
+ * have passed the staged one since base_record compared them. */
+static bool client_unstage(struct vsr_io_client *entry)
+{
+    struct vsr_io_client_version *current = &entry->current;
+
+    if (!client_staged(entry) || entry->next_number < current->number ||
+        (entry->next_number == current->number &&
+         entry->next_op != current->op)) {
+        return false;
+    }
+    if (entry->next_number > current->number) {
+        memset(current, 0, sizeof(*current));
+        current->number = entry->next_number;
+        current->op = entry->next_op;
+        current->offset = entry->next_offset;
+        entry->inflight = 0;
+    }
+    return true;
+}
 
 /* Makes `id` the client base at `sequence`: the entries the file covers
  * point at it, and client_base is `sequence` lowered below the record of
@@ -1426,14 +1461,14 @@ enum base_source {
 static void base_mark(struct vsr_io_store *store, uint64_t at);
 
 /* The base file `id` at `sequence`, applied by the transaction (or the
- * snapshot module's call) at revision `at`. */
+ * snapshot module's call) at revision `at`. What was staged is used up. */
 static void base_apply(struct vsr_io_store *store, struct vsr_id id,
                        uint64_t sequence, uint64_t at, enum base_source source)
 {
     uint64_t base = sequence;
 
     if (source == BASE_FROM_RESTORE) {
-        clients_sweep(store, keep_in_base);
+        clients_sweep(store, keep_restored);
     }
     for (uint32_t i = 0; i < store->clients_capacity; ++i) {
         struct vsr_io_client *entry = &store->clients[i];
@@ -1441,8 +1476,13 @@ static void base_apply(struct vsr_io_store *store, struct vsr_id id,
         if (id_zero(entry->id)) {
             continue;
         }
-        entry->base_offset = source == BASE_FROM_CAPTURE ? entry->capture_offset
-                                                         : entry->next_offset;
+        if (source == BASE_FROM_CAPTURE) {
+            entry->base_offset = entry->capture_offset;
+        } else {
+            entry->base_offset =
+                client_unstage(entry) ? entry->next_offset : UINT64_MAX;
+            entry->next_offset = UINT64_MAX;
+        }
         if (entry->current.number != 0 && entry->base_offset == UINT64_MAX &&
             entry->current.sequence <= base) {
             base =
@@ -1674,17 +1714,13 @@ static int32_t apply_restore(struct vsr_io_store *store, uint64_t sequence,
         }
         trims_record(store, sequence, begin);
     }
+    /* Nothing is staged when no file was loaded, and only entries in flight
+     * stay: a witness installs only the anchor and the protocol indexes;
+     * recovery replaying loads the anchor's file after the scan. */
+    base_apply(store, checkpoint.id, sequence, sequence, BASE_FROM_RESTORE);
     if (store->base_state == BASE_LOADED &&
         id_equal(store->base_id, checkpoint.id)) {
-        base_apply(store, checkpoint.id, sequence, sequence, BASE_FROM_RESTORE);
         store->base_state = BASE_NONE;
-    } else {
-        /* A witness installs only the anchor and the protocol indexes;
-         * recovery replaying loads the anchor's file after the scan. */
-        clients_sweep(store, keep_none);
-        store->client_base = sequence;
-        store->client_base_id = checkpoint.id;
-        base_mark(store, sequence);
     }
     status = retained_rebuild(store);
     store->reindexed = sequence;
@@ -1898,6 +1934,35 @@ static bool segment_freeing(const struct vsr_io_store *store)
     return false;
 }
 
+/* True while `pending` must wait because its TRUNCATE removes more ops than
+ * the versions table has free rows (decisions/truncate-waits-for-versions). A
+ * suffix fits the op ring, so it fits the table once a RECLAIM emptied it; when
+ * one waits for the media, the store asks for the flush that advances it. */
+static bool versions_hold(struct vsr_io_store *store,
+                          const struct vsr_io_pending_store *pending)
+{
+    const struct vsr_store *transaction = pending->transaction;
+    uint64_t rows = 0;
+
+    for (uint32_t i = 0; i < transaction->count; ++i) {
+        const struct vsr_change *change = &transaction->changes[i];
+
+        /* Below log_begin it is CORRUPT, which apply_truncate tells. */
+        if (change->type == VSR_STORE_TRUNCATE &&
+            change->first >= store->log_begin &&
+            change->first < store->log_end) {
+            rows = store->log_end - change->first; /* One per transaction. */
+        }
+    }
+    if (rows <= store->options.max_entries - store->versions_count) {
+        return false;
+    }
+    if (reclaim_pending(store) && store->written > store->flushed) {
+        flush_request(store);
+    }
+    return true;
+}
+
 /* Fails the head STORE (which `pending` is) with `status` and fences the
  * store: a non-OK STORE completion fences the replica (vsr.h). */
 static void store_abort(struct vsr_io_store *store,
@@ -1912,9 +1977,9 @@ static void store_abort(struct vsr_io_store *store,
     store_fail(store, status);
 }
 
-/* Tries to pack the head STORE: the base file it may wait for, the
- * segment fit, the slot supply (freeing, then growth), the written-floor
- * and write-behind holds (store.md, "Packing", checks 1 to 4), then the
+/* Tries to pack the head STORE: the versions table's room, the base file it
+ * may wait for, the segment fit, the slot supply (freeing, then growth), the
+ * written-floor and write-behind holds (store.md, "Packing"), then the
  * copy and the indexes. False when it must stay held, or when it was
  * failed and the store fenced. */
 /* The bytes n record bytes take in the current segment: n, plus the
@@ -1946,7 +2011,7 @@ static bool store_pack(struct vsr_io_store *store,
     int32_t status;
     int rc;
 
-    if (base_hold(store, pending)) {
+    if (versions_hold(store, pending) || base_hold(store, pending)) {
         return false;
     }
     if (seal) {
@@ -2104,8 +2169,7 @@ static void reclaim_apply(struct vsr_io_store *store)
     }
     if (target > store->reclaimed) {
         store->reclaimed = target;
-        trims_reclaim(store, target);
-        versions_reclaim(store, target);
+        revisions_reclaim(store, target);
     }
     vsr_io_store_free_segments(store);
 }
@@ -3899,6 +3963,11 @@ static void recovery_chunk(struct vsr_io_store *store, int32_t result)
                 recovery_fail(store, status); /* Valid bytes, wrong content. */
                 return;
             }
+            /* No older revision can be named once recovery ends, so nothing
+             * is kept for one: a segment not yet freed may hold any number of
+             * truncated or trimmed ops (decisions/truncate-waits-for-versions).
+             */
+            revisions_reclaim(store, header.sequence);
             r->sequence = header.sequence;
             r->run = header.run;
             r->record_run = header.run;
@@ -4926,6 +4995,8 @@ void vsr_io_store_base_begin(struct vsr_io_store *store)
     for (uint32_t i = 0; i < store->clients_capacity; ++i) {
         store->clients[i].next_offset = UINT64_MAX;
     }
+    /* The entries only an abandoned load held. */
+    clients_sweep(store, keep_nonempty);
     if (store->base_state == BASE_WANTED) {
         store->base_state = BASE_LOADING;
     }
@@ -4937,6 +5008,8 @@ int vsr_io_store_base_record(struct vsr_io_store *store,
 {
     struct vsr_io_client *entry;
     struct vsr_id client;
+    uint64_t number;
+    uint64_t op;
 
     if (store == NULL || record == NULL) {
         return VSR_EINVAL;
@@ -4950,20 +5023,17 @@ int vsr_io_store_base_record(struct vsr_io_store *store,
     if (entry == NULL) {
         return VSR_ELIMIT;
     }
-    if (record->number < entry->current.number) {
-        return VSR_OK; /* The log holds a later record: not covered. */
+    /* A staged record is never below the entry's own. */
+    number = client_staged(entry) ? entry->next_number : entry->current.number;
+    op = client_staged(entry) ? entry->next_op : entry->current.op;
+    if (record->number < number) {
+        return VSR_OK; /* A later record is known: not covered by this one. */
     }
-    if (record->number == entry->current.number) {
-        if (record->op != entry->current.op) {
-            return VSR_EINVAL;
-        }
-    } else {
-        memset(&entry->current, 0, sizeof(entry->current));
-        entry->current.number = record->number;
-        entry->current.op = record->op;
-        entry->current.offset = file_offset;
-        entry->inflight = 0;
+    if (record->number == number && record->op != op) {
+        return VSR_EINVAL;
     }
+    entry->next_number = record->number;
+    entry->next_op = record->op;
     entry->next_offset = file_offset;
     return VSR_OK;
 }

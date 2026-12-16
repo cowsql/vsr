@@ -532,14 +532,50 @@ static void drop_lease(struct vsr_io_replica *replica, uint32_t lease)
     vsr_io_lease_release(replica, lease);
 }
 
+static bool id_equal(struct vsr_id a, struct vsr_id b)
+{
+    return a.hi == b.hi && a.lo == b.lo;
+}
+
+/* The client of a queued REQUEST, read while the engine still holds the
+ * caller's lease. */
+static struct vsr_id request_client(const struct vsr_io_queued_event *queued)
+{
+    return ((const struct vsr_request *)queued->event.data)->id.client;
+}
+
+/* A dropped REQUEST had taken its client's place: the next REQUEST of that
+ * client still queued holds it from here, and without one the admission
+ * ends. The core takes REQUESTs in ring order, so it holds none of the
+ * client's from before the one that took the place, unless a REPLY other
+ * than OK ended their admission (open/engine-busy-reply-ends-admission). */
+static void pass_admission(struct vsr_io_replica *replica, struct vsr_id client)
+{
+    for (uint32_t i = 0; i < replica->events_count; ++i) {
+        struct vsr_io_queued_event *queued = &replica->events[ring_at(
+            replica->events_head, i, replica->io->options.limits.events)];
+
+        if (queued->event.type == VSR_EVENT_REQUEST &&
+            id_equal(request_client(queued), client)) {
+            queued->admitted = 1;
+            return;
+        }
+    }
+    vsr_io_store_replied(&replica->store, client);
+}
+
 /* The head event of `segment` was refused with an error: dropped. The
  * caller's lease goes back through a RELEASE op as one from the core
  * would; false (the event stays) when the forwarded ring has no room for
- * it. */
+ * it. A dropped REQUEST gives back only a place its own submit took, or
+ * one passed on to it (decisions/admission-in-flight-flag); one that stays
+ * keeps it. */
 static bool drop_invalid(struct vsr_io_replica *replica, enum segment segment)
 {
     struct vsr_io *io = replica->io;
     struct vsr_io_queued_event *queued;
+    struct vsr_id client = {0, 0};
+    bool admitted;
 
     switch (segment) {
     case SEG_INTERNAL:
@@ -563,6 +599,10 @@ static bool drop_invalid(struct vsr_io_replica *replica, enum segment segment)
         queued = segment == SEG_PRIORITY
                      ? &replica->priority[replica->priority_head]
                      : &replica->events[replica->events_head];
+        admitted = queued->admitted != 0;
+        if (admitted) {
+            client = request_client(queued);
+        }
         if (queued->event.lease != 0) {
             struct vsr_io_forwarded *entry =
                 vsr_io_forward(io, replica, VSR_IO_OP_CORE);
@@ -581,6 +621,9 @@ static bool drop_invalid(struct vsr_io_replica *replica, enum segment segment)
             replica->events_head =
                 (replica->events_head + 1) % io->options.limits.events;
             replica->events_count--;
+        }
+        if (admitted) {
+            pass_admission(replica, client);
         }
         break;
     case SEG_TIME:
@@ -882,6 +925,7 @@ static int submit_core(struct vsr_io *io, const struct vsr_io_event *wrapper)
     struct vsr_io_replica *replica = wrapper->replica;
     const struct vsr_event *event = &wrapper->event;
     const struct vsr_request *request;
+    uint32_t clients;
     int rc;
 
     if (!replica_attached(io, replica) ||
@@ -916,13 +960,23 @@ static int submit_core(struct vsr_io *io, const struct vsr_io_event *wrapper)
             return VSR_AGAIN;
         }
         /* max_clients admission (decisions/max-clients-admission and
-         * decisions/admission-in-flight-flag). */
+         * decisions/admission-in-flight-flag). The table grows when this
+         * REQUEST is the one that takes its client's place. */
+        clients = replica->store.clients_count;
         if (!vsr_io_store_admit(&replica->store, request->id.client)) {
             return VSR_ELIMIT;
         }
-        return queue_event(replica->events, replica->events_head,
-                           &replica->events_count, io->options.limits.events,
-                           wrapper);
+        rc = queue_event(replica->events, replica->events_head,
+                         &replica->events_count, io->options.limits.events,
+                         wrapper);
+        if (rc == VSR_OK && replica->store.clients_count != clients) {
+            uint32_t last =
+                ring_at(replica->events_head, replica->events_count - 1,
+                        io->options.limits.events);
+
+            replica->events[last].admitted = 1;
+        }
+        return rc;
     case VSR_EVENT_CLIENT_QUERY:
     case VSR_EVENT_READ:
     case VSR_EVENT_CHECKPOINT:

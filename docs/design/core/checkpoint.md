@@ -2,7 +2,7 @@
 
 Covers: `src/checkpoint.c`, `src/checkpoint.h`
 Contract: `include/vsr.h`; docs/design/model.md "Storage and application state", "Membership and state availability"; docs/protocol.md "Checkpoints and immutable offers"; docs/vsr-api.md "Log and checkpoint transfer", "Application operations and failures"
-Tests: `tests/unit/inline_members.c`, `tests/integration/checkpoints.c`, `tests/integration/capture.c`, `tests/integration/snapshots.c`, `tests/integration/failures.c`, `tests/integration/lifecycle.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/recovery_coverage.c`, `tests/regression/transfer_anchor.c`, `tests/regression/trim_resend.c`, `tests/regression/witness_prefix.c`, `tests/regression/reply_restore.c`
+Tests: `tests/unit/inline_members.c`, `tests/integration/checkpoints.c`, `tests/integration/capture.c`, `tests/integration/snapshots.c`, `tests/integration/failures.c`, `tests/integration/lifecycle.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/recovery_coverage.c`, `tests/regression/transfer_anchor.c`, `tests/regression/trim_resend.c`, `tests/regression/witness_prefix.c`, `tests/regression/witness_stale_anchor.c`, `tests/regression/reply_restore.c`, `tests/regression/restore_client_load.c`
 
 ## Purpose
 
@@ -61,9 +61,11 @@ module carries it out.
    remote anchor.
 8. **A witness holds at most one remote anchor and publishes it only when
    safe.** It retains an advertised checkpoint beyond its own
-   `checkpoint_op` and replaces it only with a smaller one, and publishes
-   it only while its op is beyond `checkpoint_op`, committed and covered
-   by `f + 1` full members, with the guard clear and no transition busy
+   `checkpoint_op` and replaces it only with a smaller one. A held remote
+   anchor is always beyond `checkpoint_op`: a publication that moves
+   `checkpoint_op` to or past it releases it. The witness publishes it only
+   while its op is committed and covered by `f + 1` full members, with the
+   guard clear and no transition busy
    (decisions/witness-remote-anchor-publication).
 9. **A witness drops a local image only when it is covered.** A published
    slot that still holds a local image on a witness (such as a demoted
@@ -157,9 +159,9 @@ In order:
 3. A non-idle stage runs its step from the table above and the poll ends.
 4. When idle, it tries in turn: the TRIM step, one DROP, a witness's
    remote-anchor publication, the capture trigger, and the advertisement
-   step. The first that does work ends the poll; so does the capture
-   trigger when it lacks the capture baseline
-   (open/deferred-capture-stops-advertising).
+   step. The first that does work ends the poll. A capture deferred for
+   capacity with nothing to evict does none, so the poll goes on to the
+   advertisement step.
 
 A stopped module, or one the extension allocator has not placed, polls
 nothing and returns false.
@@ -174,8 +176,9 @@ interval of zero turns that off). If a published checkpoint already sits
 at or above `applied`, the request is cleared and the poll goes on to the
 advertisement step. Otherwise:
 
-- without the capture baseline, the poll tries one cache eviction and ends
-  (see "Capacity" below);
+- without the capture baseline, nothing starts and the hint stays set; the
+  poll tries one cache eviction (see "Capacity" below) and ends if that
+  released an entry, or else goes on to the advertisement step;
 - without a free slot, nothing starts, the hint stays set and the poll
   goes on to the advertisement step;
 - otherwise a free slot is taken as the candidate and the stage becomes
@@ -354,9 +357,13 @@ coverage unchanged. Any other event the module is given is ignored.
 When idle, a witness publishes the remote anchor under invariant 8: it
 moves it into a free slot and publishes it through the
 `STORE_PENDING`/`STORE_ACTIVE` path with a PUBLISH, not a RESTORE, and
-without the application fence. With no free slot it waits. A remote
-anchor that `checkpoint_op` has reached is never published or replaced
-(open/witness-stale-remote-anchor).
+without the application fence. With no free slot it waits.
+
+An anchor can be retained before or while another job stores a checkpoint
+at or beyond it: a RESTORE, or the PUBLISH of the same checkpoint,
+advertised again. When that STORE is safe and `checkpoint_op` moves,
+publication releases the held anchor, so a later advertisement can be
+retained.
 
 ### Capacity
 
@@ -476,8 +483,8 @@ later are ignored.
 - `tests/integration/capture.c`: hints deferred by APPLY, read and replay
   fences, coalesced, interval and genesis capture, witnesses ignoring
   hints, CAPTURE retry and corruption, inconsistent CAPTURE results,
-  manifests at their limits, capture across an epoch boundary, and
-  deferral under capacity pressure.
+  manifests at their limits, capture across an epoch boundary, deferral
+  under capacity pressure, and advertisements that go on during it.
 - `tests/integration/snapshots.c`: the joint snapshot operations end to end
   with real engines on both sides of a FETCH.
 - `tests/integration/failures.c`: DROP retry, and FETCH unavailability
@@ -488,18 +495,14 @@ later are ignored.
   `tests/regression/anchor_behind_applied.c`,
   `tests/regression/recovery_coverage.c`,
   `tests/regression/transfer_anchor.c`, `tests/regression/trim_resend.c`,
-  `tests/regression/witness_prefix.c` and
-  `tests/regression/reply_restore.c`. Each header says what it pins.
+  `tests/regression/witness_prefix.c`,
+  `tests/regression/witness_stale_anchor.c`,
+  `tests/regression/reply_restore.c` and
+  `tests/regression/restore_client_load.c`. Each header says what it pins.
 
 ## Known limits
 
-- While a capture hint is due but the capture baseline is unavailable and
-  nothing can be evicted, the poll ends before the advertisement step, so
-  the replica stops advertising (open/deferred-capture-stops-advertising).
 - A pending retry after a failed CAPTURE or DROP pauses all checkpoint
   work, adoption steps included, for up to `retry_ns`.
 - Capture and adoption need a free slot among the `transfers + 4`. When
   none is free, a hint waits and an adoption returns `VSR_AGAIN`.
-- A witness that restores a checkpoint at or beyond the remote anchor it
-  holds keeps that anchor until the epoch changes, and publishes no newer
-  one meanwhile (open/witness-stale-remote-anchor).

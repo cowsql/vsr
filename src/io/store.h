@@ -51,7 +51,9 @@
  *     name, which RECLAIM advances; the ring holds max_entries and a STORE
  *     that would exceed it fails with FAILED (fenced, an invariant);
  *   - a version removed by TRUNCATE moves to the VERSIONS table with its
- *     validity range [appended, truncated) until RECLAIM passes it;
+ *     validity range [appended, truncated) until RECLAIM passes it; the
+ *     table holds max_entries rows too, and a STORE that needs more than
+ *     are free is held (decisions/truncate-waits-for-versions);
  *   - the CLIENT TABLE holds one entry per incarnation the store knows:
  *     its latest completed record, its latest retained entry, its offset
  *     in the current base file, and an in-flight flag for admitted
@@ -153,8 +155,11 @@ struct vsr_io_client {
                                 or below the client base. */
     uint64_t capture_offset; /* Offset written by the latest capture, or
                                 UINT64_MAX (reset by snapshot_clients). */
-    uint64_t next_offset;    /* Offset in the base file being loaded
-                                (base_begin to base_end), or UINT64_MAX. */
+    uint64_t next_offset;    /* The record staged from the base file being
+                                loaded (base_record until the file is
+                                applied): its offset, or UINT64_MAX... */
+    uint64_t next_number;    /* ...its request number... */
+    uint64_t next_op;        /* ...and its op. */
     uint64_t retained;       /* Latest retained entry op; 0 none. */
     uint8_t inflight;        /* Admitted REQUEST, not yet indexed. */
     uint8_t reserved[7];
@@ -524,7 +529,7 @@ void vsr_io_store_replied(struct vsr_io_store *store, struct vsr_id client);
  * only clears the floor: an abandoned capture). base_set makes snapshot
  * `id` the client base at `sequence`: entries point at the file through
  * the latest capture's offsets when `id` is its id, else through the
- * offsets of the file loaded last (base_begin to base_end), and
+ * records base_record staged and no file application used yet, and
  * client_base is `sequence` lowered below the record of any entry the
  * file does not cover. A PUBLISH of the latest capture applies the same
  * itself; only the unit tests call base_set.
@@ -544,14 +549,16 @@ void vsr_io_store_capture_end(struct vsr_io_store *store, struct vsr_id id,
 void vsr_io_store_base_set(struct vsr_io_store *store, struct vsr_id id,
                            uint64_t sequence);
 /* A base file load, by the snapshot module: base_begin, then base_record
- * per file record (merged by request number: a greater one replaces the
- * entry's record with the file's, sequence 0; an equal one must name the
- * same op, else EINVAL; a lower one is ignored; a full table is ELIMIT),
- * then base_end. base_record merges into the table at once
- * (open/store-base-merge-before-pack). When a held RESTORE or PUBLISH waits
- * for the file (below) it becomes the base once base_resume packs the
- * transaction; otherwise (recovery) at base_end, as base_set. Zero ids or
- * numbers and a file_offset of UINT64_MAX are EINVAL. */
+ * per file record, then base_end. base_record compares request numbers (an
+ * equal one must name the same op, else EINVAL; a lower one is ignored) and
+ * stages the record in the client's entry, where no LOAD or capture sees it.
+ * A client only the file holds takes its entry at once (a full table is
+ * ELIMIT), which no prune deletes. Applying the file makes it the base and
+ * gives each entry with a lower number the file's record, sequence 0
+ * (decisions/base-files): once base_resume packs the RESTORE or PUBLISH held
+ * for it (below), otherwise (recovery) at base_end, as base_set. base_begin
+ * drops what an earlier load staged. Zero ids or numbers and a file_offset
+ * of UINT64_MAX are EINVAL. */
 void vsr_io_store_base_begin(struct vsr_io_store *store);
 int vsr_io_store_base_record(struct vsr_io_store *store,
                              const struct vsr_io_wire_client_record *record,
@@ -562,10 +569,10 @@ void vsr_io_store_base_end(struct vsr_io_store *store, struct vsr_id id,
  * capture nor the current base, held before packing until its clients
  * file is read (decisions/joint-snapshot-ops; FULL role only): true while one
  * waits for the snapshot module to start the load, with its id and the
- * transaction's sequence. base_resume(OK) packs it (with the merged
- * table; a RESTORE then drops the entries the file lacks and rebuilds the
- * retained index); any other status fails it with that status and fences
- * the store. */
+ * transaction's sequence. base_resume(OK) packs it, which merges the file
+ * into the table; a RESTORE also drops the entries the file lacks, but for
+ * those in flight, and rebuilds the retained index. Any other status fails
+ * it with that status and fences the store. */
 bool vsr_io_store_base_wanted(const struct vsr_io_store *store,
                               struct vsr_id *id, uint64_t *sequence);
 void vsr_io_store_base_resume(struct vsr_io_store *store, int32_t status);
