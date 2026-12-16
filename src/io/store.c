@@ -75,8 +75,8 @@
 /* Bytes of a GETDENTS, or the ring when it is smaller: it holds two headers
  * and two records, more than the 4096 that a useful listing takes. */
 #define STORE_LISTING_BYTES (UINT64_C(32) << 10)
-/* The delays before an open makes an operation again
- * (decisions/an-open-waits-for-resources). */
+/* The delays before a failed operation is made again
+ * (decisions/an-open-waits-for-resources, decisions/store-waits-for-disk). */
 #define STORE_WAIT_MIN_NS UINT64_C(10000000)
 #define STORE_WAIT_MAX_NS UINT64_C(1000000000)
 
@@ -151,12 +151,20 @@ enum recovery_stage {
                              completion ends the recovery. */
 };
 
-/* The wait of an open before it makes an operation again
- * (vsr_io_store_wait). */
+/* The delay before a failed operation is made again (struct
+ * vsr_io_store_delay). */
 enum wait_state {
     WAIT_NONE,
     WAIT_ASKED, /* The next poll starts the delay: it has the clock. */
-    WAIT_ARMED  /* Until wait_deadline. */
+    WAIT_ARMED  /* Until its deadline. */
+};
+
+/* What became of an operation of a READY store that is made until it
+ * succeeds (store.md, "Failed writes, flushes and growths"). */
+enum store_try {
+    TRY_OK,     /* It didn't fail, or succeeded since. */
+    TRY_FAILED, /* It failed: it waits for its next try, or that one is out. */
+    TRY_LAST    /* The same, the try being the one a stopping replica makes. */
 };
 
 /* The INSTALL of the recovered anchor (vsr_io_store_image_wanted). */
@@ -183,7 +191,7 @@ enum recovery_mode {
 
 enum growth_stage {
     GROWTH_NONE,
-    GROWTH_ALLOCATING, /* FALLOCATE in flight. */
+    GROWTH_ALLOCATING, /* FALLOCATE due, in flight, or failed and waiting. */
     GROWTH_SUPERBLOCK  /* The superblock naming the new slot in flight. */
 };
 
@@ -459,7 +467,6 @@ int vsr_io_store_check(const struct vsr_io_store_options *options,
         options->max_entries == 0 || options->max_clients == 0 ||
         options->inflight_writes == 0 || options->direct_io > 1 ||
         options->sync_mode > VSR_IO_SYNC_FDATASYNC ||
-        options->on_write_error > VSR_IO_WRITE_ERROR_CONTINUE ||
         options->sync_delay_ns >= VSR_NO_DEADLINE ||
         options->flush_interval_ns >= VSR_NO_DEADLINE) {
         return VSR_EINVAL;
@@ -613,7 +620,9 @@ void vsr_io_store_init(struct vsr_io_store *store, void *metadata,
     store->flush_slot = NONE;
     store->flush_deadline = VSR_NO_DEADLINE;
     store->idle_deadline = VSR_NO_DEADLINE;
-    store->wait_deadline = VSR_NO_DEADLINE;
+    for (uint32_t i = 0; i < VSR_IO_STORE_WAITS; ++i) {
+        store->waits[i].deadline = VSR_NO_DEADLINE;
+    }
     store->ops = (struct vsr_io_op_ref *)(void *)(base + plan.ops);
     store->versions = (struct vsr_io_version *)(void *)(base + plan.versions);
     store->clients_capacity = plan.clients_capacity;
@@ -761,22 +770,53 @@ static uint64_t next_sequence(struct vsr_io_store *store)
     return store->readable + 1;
 }
 
-/* What the status says the open waits for, as a positive errno, or zero. */
-static void waiting_set(struct vsr_io_store *store, int32_t waiting)
+/* What the status says the store waits for: the first wait's errno. */
+static void waiting_update(struct vsr_io_store *store)
 {
+    int32_t waiting = 0;
+
+    for (uint32_t i = 0; i < VSR_IO_STORE_WAITS && waiting == 0; ++i) {
+        waiting = store->waits[i].error;
+    }
     if (store->waiting != waiting) {
         store->waiting = waiting;
-        store->open_changed = 1;
+        store->status_changed = 1;
     }
 }
 
-/* The open waits no more: it goes on, or it ended. */
-static void wait_clear(struct vsr_io_store *store)
+/* Nothing of `kind` is to be made again: all of it succeeded, or is over. */
+static void wait_clear(struct vsr_io_store *store,
+                       enum vsr_io_store_wait_kind kind)
 {
-    store->wait = WAIT_NONE;
-    store->wait_ns = 0;
-    store->wait_deadline = VSR_NO_DEADLINE;
-    waiting_set(store, 0);
+    struct vsr_io_store_delay *wait = &store->waits[kind];
+
+    memset(wait, 0, sizeof(*wait));
+    wait->deadline = VSR_NO_DEADLINE;
+    waiting_update(store);
+}
+
+/* An operation failed with the negative errno `result`: the next delay of
+ * its kind begins, unless one runs already, after which both are made again. */
+static void wait_start(struct vsr_io_store *store,
+                       enum vsr_io_store_wait_kind kind, int32_t result)
+{
+    struct vsr_io_store_delay *wait = &store->waits[kind];
+    struct vsr_io_replica *replica = store_replica(store);
+
+    if (wait->state != WAIT_NONE) {
+        return;
+    }
+    wait->delay_ns = wait->delay_ns == 0 ? STORE_WAIT_MIN_NS
+                     : wait->delay_ns < STORE_WAIT_MAX_NS / 2
+                         ? wait->delay_ns * 2
+                         : STORE_WAIT_MAX_NS;
+    wait->state = WAIT_ASKED;
+    wait->error = -result;
+    waiting_update(store);
+    /* A poll starts the delay, at once: this may be a prepare or another
+     * module's poll, with none of the store's to come. */
+    vsr_io_deadlines_arm(&replica->io->deadlines, replica->deadline_flush,
+                         replica->io->now);
 }
 
 /* Fences the store: every queued op completes with FAILED and the
@@ -812,11 +852,14 @@ static void store_fail(struct vsr_io_store *store, int32_t status)
     store->flush_deadline = VSR_NO_DEADLINE;
     store->idle_deadline = VSR_NO_DEADLINE;
     store->superblock_dirty = 0;
-    wait_clear(store);
+    for (uint32_t i = 0; i < VSR_IO_STORE_WAITS; ++i) {
+        wait_clear(store, (enum vsr_io_store_wait_kind)i);
+    }
 }
 
 /* -------------------------------------------------------------------------
- * Failed operations of an open (store-open.md, "Shortages and errors")
+ * Failed operations (store-open.md, "Shortages and errors"; store.md,
+ * "Failed writes, flushes and growths")
  * ---------------------------------------------------------------------- */
 
 enum vsr_io_store_fault vsr_io_store_fault(int32_t result)
@@ -843,27 +886,17 @@ enum vsr_io_store_fault vsr_io_store_fault(int32_t result)
 
 void vsr_io_store_wait(struct vsr_io_store *store, int32_t result)
 {
-    struct vsr_io_replica *replica = store_replica(store);
-
-    STORE_ASSERT(result < 0 && store->wait == WAIT_NONE);
-    if (store->waiting == 0 || store->open_records > store->wait_record) {
+    STORE_ASSERT(result < 0 && !vsr_io_store_waiting(store));
+    if (store->waits[VSR_IO_STORE_WAIT_OPEN].error == 0 ||
+        store->open_records > store->wait_record) {
         store->wait_record = store->open_records;
     }
-    store->wait_ns = store->wait_ns == 0 ? STORE_WAIT_MIN_NS
-                     : store->wait_ns < STORE_WAIT_MAX_NS / 2
-                         ? store->wait_ns * 2
-                         : STORE_WAIT_MAX_NS;
-    store->wait = WAIT_ASKED;
-    waiting_set(store, -result);
-    /* A poll starts the delay, at once: this may be a prepare or another
-     * module's poll, with none of the store's to come. */
-    vsr_io_deadlines_arm(&replica->io->deadlines, replica->deadline_flush,
-                         replica->io->now);
+    wait_start(store, VSR_IO_STORE_WAIT_OPEN, result);
 }
 
 bool vsr_io_store_waiting(const struct vsr_io_store *store)
 {
-    return store->wait != WAIT_NONE;
+    return store->waits[VSR_IO_STORE_WAIT_OPEN].state != WAIT_NONE;
 }
 
 /* A creation that starts over makes again records that succeeded before:
@@ -871,8 +904,40 @@ bool vsr_io_store_waiting(const struct vsr_io_store *store)
 void vsr_io_store_resumed(struct vsr_io_store *store)
 {
     store->open_records++;
-    if (store->waiting != 0 && store->open_records > store->wait_record) {
-        wait_clear(store);
+    if (store->waits[VSR_IO_STORE_WAIT_OPEN].error != 0 &&
+        store->open_records > store->wait_record) {
+        wait_clear(store, VSR_IO_STORE_WAIT_OPEN);
+    }
+}
+
+/* The operation whose tries `try` follows failed with the negative errno
+ * `result`. While READY it is made again after the delay of `kind`, for as
+ * long as it takes. An error that no wait ends, the last try of a stopping
+ * replica, and any failure of an open that open_waits gave up fence the
+ * store. */
+static void try_failed(struct vsr_io_store *store,
+                       enum vsr_io_store_wait_kind kind, uint32_t *try,
+                       int32_t result)
+{
+    if (store->state == VSR_IO_STORE_FAILED) {
+        return;
+    }
+    if (store->state != VSR_IO_STORE_READY || *try == TRY_LAST ||
+        vsr_io_store_fault(result) == VSR_IO_STORE_FAULT_ERROR) {
+        store->error = result;
+        store_fail(store, VSR_IO_FAILED);
+        return;
+    }
+    *try = TRY_FAILED;
+    wait_start(store, kind, result);
+}
+
+/* An operation is issued: again when it failed, and for the last time when
+ * the replica is stopping. */
+static void try_issued(const struct vsr_io_store *store, uint32_t *try)
+{
+    if (*try != TRY_OK && store->replica->stopping != 0) {
+        *try = TRY_LAST;
     }
 }
 
@@ -958,6 +1023,12 @@ static uint64_t block_bytes(const struct vsr_io_store *store)
     return store->options.block_bytes;
 }
 
+/* Whether a write is on media only once a flush covered it. */
+static bool flushes(const struct vsr_io_store *store)
+{
+    return store->options.sync_mode == VSR_IO_SYNC_FDATASYNC;
+}
+
 static uint64_t slot_offset(const struct vsr_io_store *store, uint32_t slot)
 {
     return STORE_SUPERBLOCKS * block_bytes(store) +
@@ -995,20 +1066,13 @@ static void extent_begin(struct vsr_io_store *store, uint32_t segment,
     extent->header = header;
 }
 
-/* After a write error under CONTINUE the store serves from memory: no
- * write, flush, growth or superblock is issued and nothing waits for the
- * disk. */
-static bool memory_only(const struct vsr_io_store *store)
-{
-    return store->error != 0 &&
-           store->options.on_write_error == VSR_IO_WRITE_ERROR_CONTINUE;
-}
-
-/* The ring offset below which every write completed, in issue order. */
+/* The ring offset below which every write completed, in issue order. After a
+ * failed flush that is what the last good one covered, until the rest is
+ * written again (decisions/failed-flush-writes-again). */
 static uint64_t written_floor(const struct vsr_io_store *store)
 {
-    if (memory_only(store)) {
-        return store->head;
+    if (store->rewinding != 0) {
+        return store->flushed_floor;
     }
     if (store->writes_count > 0) {
         return store->writes[store->writes_head].ring_begin;
@@ -1016,15 +1080,22 @@ static uint64_t written_floor(const struct vsr_io_store *store)
     return store->issued;
 }
 
+/* The ring offset below which every byte is on media: those above are never
+ * overwritten, and are read from the ring alone. */
+static uint64_t media_floor(const struct vsr_io_store *store)
+{
+    return flushes(store) ? store->flushed_floor : written_floor(store);
+}
+
 /* Makes room for n bytes at head: the extents whose ring bytes are about
- * to be overwritten are dropped or trimmed. The hold rules keep unwritten
- * bytes above the new floor. */
+ * to be overwritten are dropped or trimmed. The hold rules keep the bytes
+ * not on media above the new floor. */
 static void ring_reserve(struct vsr_io_store *store, uint64_t n)
 {
     uint64_t end = store->head + n;
     uint64_t floor = end > store->ring_size ? end - store->ring_size : 0;
 
-    STORE_ASSERT(n <= store->ring_size && written_floor(store) >= floor);
+    STORE_ASSERT(n <= store->ring_size && media_floor(store) >= floor);
     /* The newest extent is the one being filled: it stays, trimmed. */
     while (store->extents_count > 1 &&
            extent_at(store, 0)->ring_offset + extent_at(store, 0)->length <=
@@ -1041,6 +1112,7 @@ static void ring_reserve(struct vsr_io_store *store, uint64_t n)
         extent->ring_offset += delta;
         extent->file_offset += delta;
         extent->length -= delta;
+        extent->header = 0; /* It no longer begins with it. */
     }
     if (floor > store->retained_floor) {
         store->retained_floor = floor;
@@ -1644,7 +1716,7 @@ int32_t vsr_io_store_refuse(struct vsr_io_store *store, uint32_t refusal)
     }
     if (store->refused == VSR_IO_STORE_NOT_REFUSED) {
         store->refused = refusal;
-        store->open_changed = 1;
+        store->status_changed = 1;
     }
     return VSR_IO_REFUSED;
 }
@@ -2229,16 +2301,41 @@ static bool base_hold(struct vsr_io_store *store,
  * Packing
  * ---------------------------------------------------------------------- */
 
-/* True while a freed slot waits for the superblock write that lets it be
- * reused. */
 static void flush_request(struct vsr_io_store *store);
 static bool reclaim_pending(const struct vsr_io_store *store);
+static uint64_t readers_floor(const struct vsr_io_store *store);
 
+/* True while a freed slot waits for the superblock write that lets it be
+ * reused. */
 static bool segment_freeing(const struct vsr_io_store *store)
 {
     for (uint32_t i = 0; i < store->slots; ++i) {
         if (store->segments[i].phase == VSR_IO_SEGMENT_FREEING ||
             store->segments[i].phase == VSR_IO_SEGMENT_FLUSHING) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Whether anything under way gives a STORE the slot it needs without a later
+ * STORE (decisions/freeing-floor), once free_segments freed what it could: a
+ * growth, one that waits for the disk included; a freed slot that waits for
+ * its superblock or flush; a floor term that waits for the media; or a slot
+ * that no revision needs any more and that a capture, a queued load or its
+ * own unwritten bytes still keep. Each of them ends. */
+static bool slot_coming(const struct vsr_io_store *store)
+{
+    uint64_t floor;
+
+    if (store->growth != GROWTH_NONE || segment_freeing(store) ||
+        reclaim_pending(store)) {
+        return true;
+    }
+    floor = readers_floor(store);
+    for (uint32_t i = 0; i < store->slots; ++i) {
+        if (store->segments[i].phase == VSR_IO_SEGMENT_SEALED &&
+            store->segments[i].last_sequence < floor) {
             return true;
         }
     }
@@ -2288,11 +2385,17 @@ static void store_abort(struct vsr_io_store *store,
     store_fail(store, status);
 }
 
-/* Tries to pack the head STORE: the versions table's room, the base file it
- * may wait for, the segment fit, the slot supply (freeing, then growth), the
- * written-floor and write-behind holds (store.md, "Packing"), then the
- * copy and the indexes. False when it must stay held, or when it was
- * failed and the store fenced. */
+/* The STORE that wanted a growth found a slot: one that is not out, and that
+ * failed maybe, is not asked for again. */
+static void growth_drop(struct vsr_io_store *store)
+{
+    if (store->growth == GROWTH_ALLOCATING && store->file_op != FILE_GROW) {
+        store->growth = GROWTH_NONE;
+        store->growth_failed = TRY_OK;
+        wait_clear(store, VSR_IO_STORE_WAIT_GROWTH);
+    }
+}
+
 /* The bytes n record bytes take in the current segment: n, plus the
  * padding that closes the ring's last block when they do not fit before
  * the wrap (ring_wrap pads to the block, in the file too). */
@@ -2307,6 +2410,11 @@ static uint64_t pack_needs(const struct vsr_io_store *store, uint64_t n)
     return n;
 }
 
+/* Tries to pack the head STORE: the versions table's room, the base file it
+ * may wait for, the segment fit, the slot supply (freeing, then growth), the
+ * ring and write-behind holds (store.md, "Packing"), then the
+ * copy and the indexes. False when it must stay held, or when it was
+ * failed and the store fenced. */
 static bool store_pack(struct vsr_io_store *store,
                        struct vsr_io_pending_store *pending)
 {
@@ -2331,37 +2439,37 @@ static bool store_pack(struct vsr_io_store *store,
             vsr_io_store_free_segments(store);
             slot = segment_free_slot(store);
         }
-        if (slot == NONE && memory_only(store) &&
-            store->slots < store->options.max_segments) {
-            slot = store->slots++; /* A slot of the table, not the file. */
-        }
+        store->growth_wanted = slot == NONE ? 1 : 0;
         if (slot == NONE) {
+            bool growing = store->growth != GROWTH_NONE &&
+                           store->growth_failed == TRY_OK;
+
             if (store->growth == GROWTH_NONE &&
                 store->slots < store->options.max_segments) {
                 store->growth = GROWTH_ALLOCATING;
-            } else if (store->growth == GROWTH_NONE &&
-                       !segment_freeing(store)) {
-                if (reclaim_pending(store)) {
-                    /* A floor term waits for the media
-                     * (decisions/freeing-floor): the flush that advances it may
-                     * free a slot (the writes' completions come back here
-                     * otherwise). */
-                    if (store->written > store->flushed) {
-                        flush_request(store);
-                    }
-                } else {
-                    /* No floor term waits for the media and no slot for
-                     * its superblock: the STORE fails, though a capture or
-                     * a queued load may still keep the slot
-                     * (open/store-slot-fail-transient-holds). */
-                    store_abort(store, pending, VSR_IO_FAILED);
-                }
+            } else if (!slot_coming(store)) {
+                /* Nothing under way can free a slot: only a later STORE
+                 * could, and it is held behind this one. */
+                store_abort(store, pending, VSR_IO_FAILED);
+            } else if (!growing && !segment_freeing(store) &&
+                       reclaim_pending(store) &&
+                       store->written > store->flushed) {
+                /* A floor term waits for the media
+                 * (decisions/freeing-floor): the flush that advances it may
+                 * free a slot (the writes' completions come back here
+                 * otherwise). */
+                flush_request(store);
             }
             return false;
         }
+        growth_drop(store);
     }
-    if (pack_end(store, seal, n) > written_floor(store) + store->ring_size) {
-        return false; /* Unwritten bytes would be overwritten. */
+    if (pack_end(store, seal, n) > media_floor(store) + store->ring_size) {
+        /* Bytes not on media would be overwritten. */
+        if (written_floor(store) > media_floor(store)) {
+            flush_request(store);
+        }
+        return false;
     }
     if (store->head - written_floor(store) >
         store->options.write_behind_bytes) {
@@ -2450,27 +2558,17 @@ int vsr_io_store_store(struct vsr_io_store *store, uint64_t op,
 /* The sequence every transaction at or below which is durable now. */
 static uint64_t durable_now(const struct vsr_io_store *store)
 {
-    return store->options.sync_mode == VSR_IO_SYNC_DSYNC ? store->written
-                                                         : store->flushed;
+    return flushes(store) ? store->flushed : store->written;
 }
 
-/* The sequence on media as freeing sees it: a crash brings back any
- * revision from it on (the recovered sequence is at least it,
- * decisions/recovery-flush-and-resume). In memory-only mode nothing is written
- * any more, so a slot freed in the table is never rewritten on disk and every
- * term applies. */
-static uint64_t media_sequence(const struct vsr_io_store *store)
-{
-    return memory_only(store) ? UINT64_MAX : durable_now(store);
-}
-
-/* The RECLAIM revision applies as far as the sequence on media and the
- * rest as it advances; the floor's client base term is the base as of
- * that sequence (decisions/freeing-floor). Then whatever the floor allows
- * frees. */
+/* The RECLAIM revision applies as far as the sequence on media, since a crash
+ * brings back any revision from it on (the recovered sequence is at least it,
+ * decisions/recovery-flush-and-resume), and the rest as it advances; the
+ * floor's client base term is the base as of that sequence
+ * (decisions/freeing-floor). Then whatever the floor allows frees. */
 static void reclaim_apply(struct vsr_io_store *store)
 {
-    uint64_t media = media_sequence(store);
+    uint64_t media = durable_now(store);
     uint64_t target = store->reclaim < media ? store->reclaim : media;
 
     if (store->client_base_pending != 0 &&
@@ -2500,7 +2598,7 @@ static bool reclaim_pending(const struct vsr_io_store *store)
  * down (the floor is then right for the revisions on either side). */
 static void base_mark(struct vsr_io_store *store, uint64_t at)
 {
-    if (at > media_sequence(store)) {
+    if (at > durable_now(store)) {
         store->client_base_pending = at;
         if (store->client_base < store->client_base_floor) {
             store->client_base_floor = store->client_base;
@@ -2526,12 +2624,12 @@ static void durable_raise(struct vsr_io_store *store, uint64_t sequence)
 
 /* Completes the SYNCs satisfied so far, in emission order. They raise the
  * durable floor; in replicated mode, where the core issues none, the sequence
- * on media does, until a write error (decisions/durable-floor). */
+ * on media does (decisions/durable-floor). */
 static void syncs_settle(struct vsr_io_store *store)
 {
     uint64_t durable = durable_now(store);
 
-    if (replicated(store) && store->error == 0) {
+    if (replicated(store)) {
         durable_raise(store, durable);
     }
     while (store->syncs_count > 0 && syncs_at(store, 0)->sequence <= durable) {
@@ -2541,25 +2639,11 @@ static void syncs_settle(struct vsr_io_store *store)
         complete(store, sync->op, VSR_IO_OK, NONE, NULL);
         syncs_pop(store);
     }
-    if (store->options.sync_mode == VSR_IO_SYNC_FDATASYNC &&
-        store->syncs_count > 0 && store->flush_pending == FLUSH_NONE &&
+    if (flushes(store) && store->syncs_count > 0 && store->flush_pending == FLUSH_NONE &&
         store->flush_slot == NONE && store->flush_deadline == VSR_NO_DEADLINE) {
         /* A batch that waited through a flush needs the next one. */
         store->flush_pending = FLUSH_DUE;
     }
-}
-
-/* Completes every queued SYNC FAILED: nothing reaches the disk any more
- * (a write error under CONTINUE), so none can complete OK, and every op
- * gets exactly one completion (vsr.h). */
-static void syncs_fail(struct vsr_io_store *store)
-{
-    while (store->syncs_count > 0) {
-        complete(store, syncs_at(store, 0)->op, VSR_IO_FAILED, NONE, NULL);
-        syncs_pop(store);
-    }
-    store->flush_pending = FLUSH_NONE;
-    store->flush_deadline = VSR_NO_DEADLINE;
 }
 
 int vsr_io_store_sync(struct vsr_io_store *store, uint64_t op,
@@ -2587,15 +2671,11 @@ int vsr_io_store_sync(struct vsr_io_store *store, uint64_t op,
     if (sequence > store->flush_target) {
         store->flush_target = sequence;
     }
-    if (store->options.sync_mode == VSR_IO_SYNC_FDATASYNC &&
-        sequence > store->flushed && store->flush_pending == FLUSH_NONE &&
+    if (flushes(store) && sequence > store->flushed && store->flush_pending == FLUSH_NONE &&
         store->flush_slot == NONE && store->flush_deadline == VSR_NO_DEADLINE) {
         store->flush_pending = FLUSH_WANTED; /* Else the flush out decides. */
     }
     syncs_settle(store);
-    if (memory_only(store)) {
-        syncs_fail(store); /* Not satisfied already: never. */
-    }
     return VSR_OK;
 }
 
@@ -2636,6 +2716,18 @@ static struct vsr_io_extent *issue_extent(struct vsr_io_store *store)
     return NULL;
 }
 
+/* The longest write: what the write-behind hold leaves unissued at most. Only
+ * the bytes written again after a failed flush can be more, and are then cut
+ * into several writes (decisions/no-split-writes). */
+static uint64_t write_limit(const struct vsr_io_store *store)
+{
+    uint64_t block = block_bytes(store);
+
+    return (store->options.write_behind_bytes + store->max_record_bytes +
+            block) /
+           block * block;
+}
+
 /* Plans the next write of [issued, head): the first extent with bytes to
  * issue, cut at the extent's end; a segment header is a write of its own,
  * and the records after it wait for the header's completion. The newest
@@ -2648,8 +2740,7 @@ static struct vsr_io_write *write_plan(struct vsr_io_store *store)
     uint64_t end;
     uint32_t index;
 
-    if (store->error != 0 ||
-        store->writes_count == store->options.inflight_writes) {
+    if (store->writes_count == store->options.inflight_writes) {
         return NULL;
     }
     extent = issue_extent(store);
@@ -2673,6 +2764,9 @@ static struct vsr_io_write *write_plan(struct vsr_io_store *store)
         if (end == begin) {
             return NULL; /* Nothing packed since the last write. */
         }
+        if (end - begin > write_limit(store)) {
+            end = begin + write_limit(store);
+        }
     }
     memset(write, 0, sizeof(*write));
     write->slot = NONE;
@@ -2681,7 +2775,10 @@ static struct vsr_io_write *write_plan(struct vsr_io_store *store)
         write->last_sequence = NO_SEQUENCE;
         store->segments[extent->segment].header_write = index;
     } else {
-        write->last_sequence = extent->last_sequence;
+        /* The records of a write that was cut count with the last one. */
+        write->last_sequence = end == extent->ring_offset + extent->length
+                                   ? extent->last_sequence
+                                   : NO_SEQUENCE;
     }
     STORE_ASSERT(begin % block_bytes(store) == 0 &&
                  end % block_bytes(store) == 0 && end > begin &&
@@ -2696,42 +2793,107 @@ static struct vsr_io_write *write_plan(struct vsr_io_store *store)
     return write;
 }
 
-static void write_error(struct vsr_io_store *store, int32_t error)
+static uint32_t writes_inflight(const struct vsr_io_store *store)
 {
-    store->error = error;
-    if (store->options.on_write_error == VSR_IO_WRITE_ERROR_FENCE ||
-        store->state == VSR_IO_STORE_CREATING) {
-        /* A log that failed to be created cannot be served from memory
-         * either: the RECOVERY load, or the STOREs a warm-up held,
-         * complete FAILED rather than never. */
-        store_fail(store, VSR_IO_FAILED);
-        return;
+    uint32_t count = 0;
+
+    for (uint32_t i = 0; i < store->writes_count; ++i) {
+        count += write_at(store, i)->state == WRITE_INFLIGHT ? 1 : 0;
     }
-    /* CONTINUE: the store stops writing and serves from memory; a SYNC
-     * (never issued in replicated mode) can no longer complete OK. A
-     * freed slot no superblock or flush will release is free in the
-     * table, and the floor terms waiting for the media apply
-     * (memory_only). A growth under way ends: its superblock failed or
-     * is never issued, and a STORE that finds no slot must not wait for
-     * it. */
-    for (uint32_t i = 0; i < store->slots; ++i) {
-        if (store->segments[i].phase == VSR_IO_SEGMENT_FREEING ||
-            store->segments[i].phase == VSR_IO_SEGMENT_FLUSHING) {
-            store->segments[i].phase = VSR_IO_SEGMENT_FREE;
+    return count;
+}
+
+/* The oldest write that failed and is not out again, or NULL. */
+static struct vsr_io_write *write_again(const struct vsr_io_store *store)
+{
+    for (uint32_t i = 0; i < store->writes_count; ++i) {
+        if (write_at(store, i)->state == WRITE_PENDING) {
+            return write_at(store, i);
         }
     }
-    store->growth = GROWTH_NONE;
-    store->freeing_flush = FREEING_FLUSH_NONE;
-    store->flush_own = 0;
-    syncs_fail(store);
-    reclaim_apply(store);
+    return NULL;
+}
+
+/* True from the failure of a record, header or superblock write until the
+ * same write succeeds: nothing new is issued behind it. */
+static bool writes_failing(const struct vsr_io_store *store)
+{
+    for (uint32_t i = 0; i < store->writes_count; ++i) {
+        if (write_at(store, i)->failed != TRY_OK) {
+            return true;
+        }
+    }
+    return store->superblock_failed != TRY_OK;
+}
+
+/* An operation of the write path succeeded: its wait is over, and the delays
+ * start over, once nothing of it is left that failed. */
+static void write_path_worked(struct vsr_io_store *store)
+{
+    if (!writes_failing(store) && store->flush_failed == TRY_OK) {
+        wait_clear(store, VSR_IO_STORE_WAIT_WRITE);
+    }
+}
+
+/* After a failed flush, once nothing is out any more: what the last good
+ * flush didn't cover is to be written again, from the ring, and so is the
+ * superblock, into the copy it went to, since the other one is the good one
+ * (decisions/failed-flush-writes-again). A slot whose superblock was on its
+ * way to the media waits for the new one. */
+static void rewind_try(struct vsr_io_store *store)
+{
+    if (store->rewinding == 0 || store->state != VSR_IO_STORE_READY ||
+        writes_inflight(store) > 0 ||
+        store->superblock_pending != 0) {
+        return;
+    }
+    for (uint32_t i = 0; i < store->options.inflight_writes; ++i) {
+        store->writes[i].state = WRITE_FREE;
+        store->writes[i].failed = TRY_OK;
+    }
+    store->writes_count = 0;
+    store->rewinding = 0;
+    store->rewritten = store->issued;
+    store->issued = store->flushed_floor;
+    (void)issue_extent(store);
+    if (store->superblock_revision == store->superblock_flushed) {
+        return;
+    }
+    for (uint32_t i = 0; i < store->slots; ++i) {
+        if (store->segments[i].phase == VSR_IO_SEGMENT_FLUSHING) {
+            store->segments[i].phase = VSR_IO_SEGMENT_FREEING;
+        }
+    }
+    if (store->superblock_failed == TRY_OK) {
+        store->superblock_next =
+            (store->superblock_next + 1) % STORE_SUPERBLOCKS;
+        store->superblock_dirty = 1;
+    }
+}
+
+/* Asks for a flush once half the ring waits for one, so that no STORE waits
+ * for the flush that lets the ring go round (decisions/tail-ring). */
+static void flush_ahead(struct vsr_io_store *store)
+{
+    if (store->state == VSR_IO_STORE_READY &&
+        written_floor(store) - media_floor(store) > store->ring_size / 2) {
+        flush_request(store);
+    }
+}
+
+/* What is on media when the store becomes READY: all it has written. */
+static void ready(struct vsr_io_store *store)
+{
+    store->state = VSR_IO_STORE_READY;
+    store->flushed_floor = written_floor(store);
+    store->superblock_flushed = store->superblock_revision;
 }
 
 /* The empty store exists, whole and under its name on media
  * (decisions/log-created-aside): what NEW and JOIN expect. */
 static void creation_done(struct vsr_io_store *store)
 {
-    store->state = VSR_IO_STORE_READY;
+    ready(store);
     if (store->recovery.load_op != 0) {
         complete(store, store->recovery.load_op, VSR_IO_NOT_FOUND, NONE, NULL);
         store->recovery.load_op = 0;
@@ -2739,7 +2901,8 @@ static void creation_done(struct vsr_io_store *store)
 }
 
 /* A record or header write completed: the segment opens when its header
- * is on disk, then `written` follows the contiguous completed prefix. */
+ * is on disk, then `written` follows the contiguous completed prefix, which
+ * ends at a write that failed and goes out again. */
 static void write_done(struct vsr_io_store *store, uint32_t index,
                        int32_t result)
 {
@@ -2747,31 +2910,39 @@ static void write_done(struct vsr_io_store *store, uint32_t index,
     struct vsr_io_segment *segment = &store->segments[write->segment];
 
     STORE_ASSERT(write->state == WRITE_INFLIGHT);
-    write->state = WRITE_COMPLETE;
+    write->state = WRITE_PENDING;
     write->slot = NONE;
     if (open_waits(store, result)) {
         creation_restart(store);
         return;
     }
     if (result < 0 || (uint64_t)result != write->ring_end - write->ring_begin) {
-        write_error(store, result < 0 ? result : -EIO);
-    } else if (write->header != 0) {
-        segment->header_write = NONE;
-        if (segment->phase == VSR_IO_SEGMENT_HEADER) {
-            segment->phase = VSR_IO_SEGMENT_OPEN;
-        }
-        if (store->state == VSR_IO_STORE_CREATING) {
-            store->creation = CREATION_FLUSH;
-            vsr_io_store_resumed(store);
+        /* A short one is no better: all of it goes out again. */
+        try_failed(store, VSR_IO_STORE_WAIT_WRITE, &write->failed,
+                   result < 0 ? result : -EIO);
+    } else {
+        write->state = WRITE_COMPLETE;
+        write->failed = TRY_OK;
+        write_path_worked(store);
+        if (write->header != 0) {
+            segment->header_write = NONE;
+            if (segment->phase == VSR_IO_SEGMENT_HEADER) {
+                segment->phase = VSR_IO_SEGMENT_OPEN;
+            }
+            if (store->state == VSR_IO_STORE_CREATING) {
+                store->creation = CREATION_FLUSH;
+                vsr_io_store_resumed(store);
+            }
         }
     }
-    /* The completed prefix, in issue order; after an error nothing is
-     * known to be on disk beyond what already was. */
+    if (store->rewinding != 0) {
+        return; /* It is written again whatever became of it. */
+    }
     while (store->writes_count > 0 &&
            write_at(store, 0)->state == WRITE_COMPLETE) {
         struct vsr_io_write *oldest = write_at(store, 0);
 
-        if (store->error == 0 && oldest->last_sequence > store->written) {
+        if (oldest->last_sequence > store->written) {
             store->written = oldest->last_sequence;
         }
         oldest->state = WRITE_FREE;
@@ -2782,21 +2953,22 @@ static void write_done(struct vsr_io_store *store, uint32_t index,
     if (store->writes_count == 0) {
         (void)issue_extent(store); /* Nothing unwritten before a gap. */
     }
-    if (store->options.sync_mode == VSR_IO_SYNC_DSYNC) {
+    if (!flushes(store)) {
         reclaim_apply(store); /* written is on media. */
     }
+    flush_ahead(store);
     syncs_settle(store);
 }
 
 /* A flush the store wants for itself (FLUSHING slots wait for one issued
- * after their superblock write completed, decisions/freeing-floor; a floor term
- * waits for the media, decisions/freeing-floor): issued as soon as none is out,
- * without waiting for flush_target, which a SYNC of a STORE held for a
- * slot would never let the written sequence reach. */
+ * after their superblock write completed, or a floor term for the media,
+ * decisions/freeing-floor; the ring needs room, decisions/tail-ring; one
+ * failed): issued as soon as none is out, without waiting for flush_target,
+ * which a SYNC of a STORE held for a slot would never let the written
+ * sequence reach. */
 static void flush_request(struct vsr_io_store *store)
 {
-    if (store->options.sync_mode == VSR_IO_SYNC_FDATASYNC &&
-        store->error == 0 && store->flush_slot == NONE) {
+    if (flushes(store) && store->flush_slot == NONE) {
         store->flush_own = 1;
     }
 }
@@ -2822,9 +2994,25 @@ static void flush_done(struct vsr_io_store *store, uint64_t covered,
         return; /* A recovery's, whose stage stays. */
     }
     if (result < 0) {
-        write_error(store, result);
+        /* A later flush that succeeds says nothing of the bytes this one
+         * lost: nothing counts as written until it is written again, and the
+         * next flush follows that. */
+        try_failed(store, VSR_IO_STORE_WAIT_WRITE, &store->flush_failed,
+                   result);
+        if (store->state == VSR_IO_STORE_READY) {
+            store->rewinding = 1;
+            store->written = store->flushed;
+            store->freeing_flush = FREEING_FLUSH_NONE;
+            flush_request(store);
+        }
         return;
     }
+    store->flush_failed = TRY_OK;
+    write_path_worked(store);
+    if (store->flush_end > store->flushed_floor) {
+        store->flushed_floor = store->flush_end;
+    }
+    store->superblock_flushed = store->flush_revision;
     if (store->state == VSR_IO_STORE_RECOVERING) {
         recovery_flushed(store);
         vsr_io_store_resumed(store);
@@ -2845,6 +3033,7 @@ static void flush_done(struct vsr_io_store *store, uint64_t covered,
         flush_request(store); /* This one was issued before the write. */
     }
     reclaim_apply(store);
+    flush_ahead(store);
     syncs_settle(store);
 }
 
@@ -2865,9 +3054,12 @@ static void superblock_done(struct vsr_io_store *store, uint32_t length,
         return;
     }
     if (result < 0 || (uint32_t)result != length) {
-        write_error(store, result < 0 ? result : -EIO);
+        try_failed(store, VSR_IO_STORE_WAIT_WRITE, &store->superblock_failed,
+                   result < 0 ? result : -EIO);
         return;
     }
+    store->superblock_failed = TRY_OK;
+    write_path_worked(store);
     if (store->state == VSR_IO_STORE_RECOVERING) {
         store->recovery.stage = RECOVERY_FLUSH_AGAIN;
     }
@@ -2876,8 +3068,7 @@ static void superblock_done(struct vsr_io_store *store, uint32_t length,
     }
     if (floor > store->superblock_floor) {
         store->superblock_floor = floor;
-        if (store->options.sync_mode == VSR_IO_SYNC_FDATASYNC &&
-            store->state == VSR_IO_STORE_READY) {
+        if (flushes(store) && store->state == VSR_IO_STORE_READY) {
             /* The floor (the idle write of decisions/durable-floor, or one a
              * growth or freeing write carried) is on media only once a flush
              * issued from now on completed, which the store asks for
@@ -2902,7 +3093,7 @@ static void superblock_done(struct vsr_io_store *store, uint32_t length,
     }
     for (uint32_t i = 0; i < store->slots; ++i) {
         if (store->segments[i].phase == VSR_IO_SEGMENT_FREEING) {
-            if (store->options.sync_mode == VSR_IO_SYNC_FDATASYNC) {
+            if (flushes(store)) {
                 store->segments[i].phase = VSR_IO_SEGMENT_FLUSHING;
                 store->freeing_flush = FREEING_FLUSH_WANTED;
             } else {
@@ -3055,16 +3246,18 @@ static void file_done(struct vsr_io_store *store, uint32_t op, uint64_t cookie,
         return;
     case FILE_GROW:
         if (result < 0) {
-            store->error = result;
-            store_fail(store, VSR_IO_FAILED);
+            if (store->growth_wanted == 0 &&
+                vsr_io_store_fault(result) != VSR_IO_STORE_FAULT_ERROR) {
+                growth_drop(store); /* The STORE took a slot that freed. */
+                return;
+            }
+            try_failed(store, VSR_IO_STORE_WAIT_GROWTH, &store->growth_failed,
+                       result);
             return;
         }
+        store->growth_failed = TRY_OK;
+        wait_clear(store, VSR_IO_STORE_WAIT_GROWTH);
         store->file_size += store->options.segment_bytes;
-        if (memory_only(store)) {
-            store->slots = file_slots(store); /* No superblock follows. */
-            store->growth = GROWTH_NONE;
-            return;
-        }
         store->growth = GROWTH_SUPERBLOCK;
         store->superblock_dirty = 1;
         return;
@@ -3589,21 +3782,35 @@ static void loads_drain(struct vsr_io_store *store)
     }
 }
 
+/* Makes the progress the held STOREs and queued loads can. A load that ends
+ * may have kept the slot a STORE is held for. */
+static void ops_drain(struct vsr_io_store *store)
+{
+    uint32_t loads = store->loads_count;
+
+    stores_drain(store);
+    loads_drain(store);
+    if (store->loads_count < loads) {
+        stores_drain(store);
+    }
+}
+
 /* True when the log record at the file range [offset, offset + length) is
- * still in the ring with its write not completed: the file does not hold
- * it yet, and a direct read may pass the write in flight. */
+ * still in the ring and not on media: the file may not hold it yet, a direct
+ * read may pass the write in flight, and a failed flush may take from the file
+ * what was written. The ring keeps it until then. */
 static bool load_unwritten(const struct vsr_io_store *store, uint64_t offset,
                            uint64_t length)
 {
     uint64_t ring;
 
     return extent_locate(store, offset, length, &ring) &&
-           ring + length > written_floor(store);
+           ring + length > media_floor(store);
 }
 
 /* The block-aligned file range covering the records one read brings in
  * one slab: the batch is cut where the range would exceed the slab or
- * leave the segment, or before a record not written yet. A base file
+ * leave the segment, or before a record not on media yet. A base file
  * record's length is not known: the read takes a slab from its offset and
  * is short at the file's end. */
 static void load_range(const struct vsr_io_store *store,
@@ -3681,7 +3888,7 @@ static bool prepare_load(struct vsr_io *io, uint32_t replica,
     }
     if (load->base == 0 &&
         load_unwritten(store, refs[0].offset, refs[0].length)) {
-        return false; /* Read once its write completed. */
+        return false; /* Read once it is on media. */
     }
     slab = vsr_io_pool_acquire(&io->pool, false);
     if (slab == NONE) {
@@ -4003,7 +4210,7 @@ static void listing_publish(struct vsr_io_store *store)
         memcmp(store->aside, listing->suffixes, sizeof(store->aside)) != 0) {
         store->aside_files = listing->files;
         memcpy(store->aside, listing->suffixes, sizeof(store->aside));
-        store->open_changed = 1;
+        store->status_changed = 1;
     }
 }
 
@@ -4111,7 +4318,7 @@ static void damaged_set(struct vsr_io_store *store,
 {
     if (store->damaged != (uint32_t)damage) {
         store->damaged = damage;
-        store->open_changed = 1;
+        store->status_changed = 1;
     }
 }
 
@@ -4129,7 +4336,7 @@ static void recovery_damaged(struct vsr_io_store *store,
         return;
     }
     recovery_release_slab(store);
-    wait_clear(store);
+    wait_clear(store, VSR_IO_STORE_WAIT_OPEN);
     log_forget(store);
     aside_start(store);
 }
@@ -5028,7 +5235,7 @@ static void recovery_finish(struct vsr_io_store *store)
     bool ok;
 
     r->stage = RECOVERY_NONE;
-    store->state = VSR_IO_STORE_READY;
+    ready(store);
     if (r->load_op == 0) {
         return;
     }
@@ -5576,7 +5783,7 @@ static bool prepare_growth(struct vsr_io *io, uint32_t replica,
     uint32_t slot;
 
     if (store->growth != GROWTH_ALLOCATING || store->file_op != FILE_NONE ||
-        memory_only(store)) {
+        store->waits[VSR_IO_STORE_WAIT_GROWTH].state != WAIT_NONE) {
         return false;
     }
     slot = take_slot(io, VSR_IO_SLOT_FILE, replica, FILE_GROW, 0);
@@ -5588,21 +5795,32 @@ static bool prepare_growth(struct vsr_io *io, uint32_t replica,
     sqe->offset = store->file_size;
     sqe->length = (uint32_t)store->options.segment_bytes;
     store->file_op = FILE_GROW;
+    try_issued(store, &store->growth_failed);
     return true;
 }
 
-/* Rewrites the superblock into the copy the previous write did not use. */
+/* True while the write path issues nothing: it waits before it makes a failed
+ * operation again, or for what is out since a flush failed. */
+static bool write_path_held(const struct vsr_io_store *store)
+{
+    return store->waits[VSR_IO_STORE_WAIT_WRITE].state != WAIT_NONE ||
+           store->rewinding != 0;
+}
+
+/* Rewrites the superblock into the copy the previous write did not use, or
+ * makes that write again, with the same bytes, when it failed. */
 static bool prepare_superblock(struct vsr_io *io, uint32_t replica,
                                struct vsr_io_store *store,
                                struct vsr_io_sqe *sqe)
 {
     struct vsr_io_wire_superblock superblock;
-    uint64_t floor = store->durable;
+    bool again = store->superblock_failed != TRY_OK;
+    uint64_t floor = again ? store->superblock_sent_floor : store->durable;
     uint32_t copy;
     uint32_t slot;
 
-    if (store->superblock_dirty == 0 || store->superblock_pending != 0 ||
-        memory_only(store)) {
+    if (store->superblock_pending != 0 || write_path_held(store) ||
+        (!again && (store->superblock_dirty == 0 || writes_failing(store)))) {
         return false;
     }
     slot = take_slot(io, VSR_IO_SLOT_SUPER, replica, store->options.block_bytes,
@@ -5610,14 +5828,20 @@ static bool prepare_superblock(struct vsr_io *io, uint32_t replica,
     if (slot == NONE) {
         return false;
     }
-    copy = store->superblock_next;
-    store->superblock_next = (copy + 1) % STORE_SUPERBLOCKS;
-    store->superblock_revision++;
-    superblock_fill(store, &superblock, store->superblock_revision,
-                    file_slots(store), floor);
-    vsr_io_codec_put_superblock(&superblock,
-                                store->superblocks + copy * block_bytes(store),
-                                store->options.block_bytes);
+    if (!again) {
+        copy = store->superblock_next;
+        store->superblock_next = (copy + 1) % STORE_SUPERBLOCKS;
+        store->superblock_revision++;
+        store->superblock_sent_floor = floor;
+        store->superblock_dirty = 0;
+        superblock_fill(store, &superblock, store->superblock_revision,
+                        file_slots(store), floor);
+        vsr_io_codec_put_superblock(
+            &superblock, store->superblocks + copy * block_bytes(store),
+            store->options.block_bytes);
+    }
+    copy = (store->superblock_next + 1) % STORE_SUPERBLOCKS;
+    try_issued(store, &store->superblock_failed);
     log_sqe(store, sqe, VSR_IO_SQE_WRITE,
             vsr_io_slots_user_data(&io->slots, slot));
     sqe->flags |= VSR_IO_SQE_FIXED_BUFFER;
@@ -5625,27 +5849,34 @@ static bool prepare_superblock(struct vsr_io *io, uint32_t replica,
     sqe->addr = store->superblocks + copy * block_bytes(store);
     sqe->length = store->options.block_bytes;
     sqe->offset = copy * block_bytes(store);
-    store->superblock_dirty = 0;
     store->superblock_pending = 1;
     store->superblock_slot = slot;
     return true;
 }
 
+/* Issues the oldest write that failed, or plans the next one when none did. */
 static bool prepare_write(struct vsr_io *io, uint32_t replica,
                           struct vsr_io_store *store, struct vsr_io_sqe *sqe)
 {
     struct vsr_io_write *write;
     uint32_t slot;
 
-    if (store->writes_count == store->options.inflight_writes ||
-        store->error != 0) {
+    if (write_path_held(store)) {
+        return false;
+    }
+    write = write_again(store);
+    if (write == NULL &&
+        (writes_failing(store) ||
+         store->writes_count == store->options.inflight_writes)) {
         return false;
     }
     slot = take_slot(io, VSR_IO_SLOT_WRITE, replica, 0, 0);
     if (slot == NONE) {
         return false;
     }
-    write = write_plan(store);
+    if (write == NULL) {
+        write = write_plan(store);
+    }
     if (write == NULL) {
         vsr_io_slots_free(&io->slots, slot);
         return false;
@@ -5654,6 +5885,7 @@ static bool prepare_write(struct vsr_io *io, uint32_t replica,
         (uint32_t)(write - store->writes); /* Its index. */
     write->slot = slot;
     write->state = WRITE_INFLIGHT;
+    try_issued(store, &write->failed);
     log_sqe(store, sqe, VSR_IO_SQE_WRITE,
             vsr_io_slots_user_data(&io->slots, slot));
     sqe->flags |= VSR_IO_SQE_FIXED_BUFFER;
@@ -5667,15 +5899,20 @@ static bool prepare_write(struct vsr_io *io, uint32_t replica,
 
 /* A SYNC's flush once the written sequence reached flush_target, or the
  * store's own (flush_request); either covers `written` at issue. An own
- * flush leaves a SYNC's request pending when it does not satisfy it. */
+ * flush leaves a SYNC's request pending when it does not satisfy it. The one
+ * after a failed flush waits until all that the failed one was to cover, and
+ * the superblock, are written again. */
 static bool prepare_flush(struct vsr_io *io, uint32_t replica,
                           struct vsr_io_store *store, struct vsr_io_sqe *sqe)
 {
     uint32_t slot;
     bool due;
 
-    if (store->options.sync_mode != VSR_IO_SYNC_FDATASYNC ||
-        store->flush_slot != NONE || store->error != 0) {
+    if (!flushes(store) || store->flush_slot != NONE ||
+        write_path_held(store) || writes_failing(store) ||
+        (store->flush_failed != TRY_OK &&
+         (written_floor(store) < store->rewritten ||
+          store->superblock_dirty != 0 || store->superblock_pending != 0))) {
         return false;
     }
     due = store->flush_pending == FLUSH_DUE &&
@@ -5691,6 +5928,10 @@ static bool prepare_flush(struct vsr_io *io, uint32_t replica,
             vsr_io_slots_user_data(&io->slots, slot));
     sqe->op_flags = VSR_IO_FSYNC_DATASYNC;
     store->flush_slot = slot;
+    store->flush_end = written_floor(store);
+    store->flush_revision =
+        store->superblock_revision - (store->superblock_pending != 0 ? 1 : 0);
+    try_issued(store, &store->flush_failed);
     if (due) {
         store->flush_pending = FLUSH_NONE;
     }
@@ -5792,31 +6033,54 @@ void vsr_io_store_complete(struct vsr_io *io, uint32_t replica, uint32_t slot,
         STORE_ASSERT(false);
         break;
     }
+    rewind_try(store);
     if (store->state == VSR_IO_STORE_READY) {
-        stores_drain(store);
-        loads_drain(store);
+        ops_drain(store);
     }
 }
 
-/* The wait of an open: its delay counts from the first poll after the
- * failure, and a replica that is stopping doesn't sit it out. */
-static void wait_poll(struct vsr_io_store *store, bool stopping, uint64_t now)
+/* The delay of one kind of operation counts from the first poll after the
+ * failure. A replica that is stopping doesn't sit it out: an open ends, and
+ * what a READY store waits for is tried once more (try_issued). */
+static void wait_poll(struct vsr_io_store *store,
+                      enum vsr_io_store_wait_kind kind, bool stopping,
+                      uint64_t now)
 {
-    if (store->wait == WAIT_NONE) {
+    struct vsr_io_store_delay *wait = &store->waits[kind];
+
+    if (wait->state == WAIT_NONE) {
         return;
     }
-    if (stopping) {
+    if (stopping && kind == VSR_IO_STORE_WAIT_OPEN) {
         recovery_fail(store, VSR_IO_CANCELLED); /* A creation's as well. */
         return;
     }
-    if (store->wait == WAIT_ASKED) {
-        store->wait = WAIT_ARMED;
-        store->wait_deadline = now + store->wait_ns;
+    if (wait->state == WAIT_ASKED) {
+        wait->state = WAIT_ARMED;
+        wait->deadline = now + wait->delay_ns;
     }
-    if (store->wait_deadline <= now) {
-        store->wait = WAIT_NONE;
-        store->wait_deadline = VSR_NO_DEADLINE;
+    if (stopping || wait->deadline <= now) {
+        wait->state = WAIT_NONE;
+        wait->deadline = VSR_NO_DEADLINE;
     }
+}
+
+/* The end of the first delay, or VSR_NO_DEADLINE. */
+static uint64_t wait_deadline(const struct vsr_io_store *store)
+{
+    uint64_t first = VSR_NO_DEADLINE;
+
+    for (uint32_t i = 0; i < VSR_IO_STORE_WAITS; ++i) {
+        if (store->waits[i].deadline < first) {
+            first = store->waits[i].deadline;
+        }
+    }
+    return first;
+}
+
+static uint64_t earlier(uint64_t a, uint64_t b)
+{
+    return a < b ? a : b;
 }
 
 void vsr_io_store_poll(struct vsr_io *io, uint32_t replica, uint64_t now)
@@ -5825,7 +6089,10 @@ void vsr_io_store_poll(struct vsr_io *io, uint32_t replica, uint64_t now)
     struct vsr_io_store *store = &owner->store;
     uint64_t flush;
 
-    wait_poll(store, owner->stopping != 0, now);
+    for (uint32_t i = 0; i < VSR_IO_STORE_WAITS; ++i) {
+        wait_poll(store, (enum vsr_io_store_wait_kind)i, owner->stopping != 0,
+                  now);
+    }
     if (store->state == VSR_IO_STORE_READY) {
         /* Sync delay: the first SYNC of a batch starts it. */
         if (store->flush_pending == FLUSH_WANTED) {
@@ -5838,11 +6105,11 @@ void vsr_io_store_poll(struct vsr_io *io, uint32_t replica, uint64_t now)
         }
         /* Write-behind cadence: a flush interval after the first
          * unflushed write. */
-        if (replicated(store) &&
-            store->options.sync_mode == VSR_IO_SYNC_FDATASYNC &&
+        if (replicated(store) && flushes(store) &&
             store->written > store->flushed &&
             store->flush_pending == FLUSH_NONE && store->flush_slot == NONE &&
-            store->flush_deadline == VSR_NO_DEADLINE && store->error == 0) {
+            store->flush_deadline == VSR_NO_DEADLINE &&
+            store->flush_failed == TRY_OK) {
             store->flush_deadline = now + flush_interval(store);
         }
         if (store->flush_deadline <= now) {
@@ -5856,7 +6123,8 @@ void vsr_io_store_poll(struct vsr_io *io, uint32_t replica, uint64_t now)
         if (store->durable > store->superblock_floor &&
             store->packed_since_durable == 0 &&
             store->idle_deadline == VSR_NO_DEADLINE &&
-            store->superblock_dirty == 0 && store->superblock_pending == 0) {
+            store->superblock_dirty == 0 && store->superblock_pending == 0 &&
+            store->superblock_failed == TRY_OK) {
             store->idle_deadline = now + flush_interval(store);
         }
         if (store->idle_deadline <= now) {
@@ -5869,12 +6137,11 @@ void vsr_io_store_poll(struct vsr_io *io, uint32_t replica, uint64_t now)
         stores_drain(store);
         syncs_settle(store);
     }
-    loads_drain(store);
+    ops_drain(store);
     /* In durable mode the sync delay has a handle of its own. */
-    flush = vsr_io_store_deadline(store);
-    if (!replicated(store) && store->state == VSR_IO_STORE_READY) {
-        flush = store->idle_deadline;
-    }
+    flush = replicated(store)
+                ? vsr_io_store_deadline(store)
+                : earlier(store->idle_deadline, wait_deadline(store));
     vsr_io_deadlines_arm(&io->deadlines, owner->deadline_sync,
                          replicated(store) ? VSR_NO_DEADLINE
                                            : store->flush_deadline);
@@ -5886,11 +6153,8 @@ uint64_t vsr_io_store_deadline(const struct vsr_io_store *store)
     if (store == NULL) {
         return VSR_NO_DEADLINE;
     }
-    if (store->state != VSR_IO_STORE_READY) {
-        return store->wait_deadline;
-    }
-    return store->flush_deadline < store->idle_deadline ? store->flush_deadline
-                                                        : store->idle_deadline;
+    return earlier(earlier(store->flush_deadline, store->idle_deadline),
+                   wait_deadline(store));
 }
 
 /* -------------------------------------------------------------------------
@@ -5902,7 +6166,7 @@ int vsr_io_store_close(struct vsr_io_store *store)
     if (store == NULL) {
         return VSR_EINVAL;
     }
-    if (store->writes_count > 0 || store->flush_slot != NONE ||
+    if (writes_inflight(store) > 0 || store->flush_slot != NONE ||
         store->superblock_pending != 0 || store->file_op != FILE_NONE ||
         store->cold_active != 0 || store->recovery.io_slot != NONE) {
         return VSR_EBUSY;
@@ -5951,9 +6215,7 @@ int32_t vsr_io_store_media(const struct vsr_io_store *store, uint64_t sequence)
     if (sequence <= durable_now(store)) {
         return VSR_IO_OK;
     }
-    return store->state == VSR_IO_STORE_FAILED || memory_only(store)
-               ? VSR_IO_FAILED
-               : VSR_IO_RETRY;
+    return store->state == VSR_IO_STORE_FAILED ? VSR_IO_FAILED : VSR_IO_RETRY;
 }
 
 /* -------------------------------------------------------------------------
@@ -5982,13 +6244,11 @@ int vsr_io_store_reclaim(struct vsr_io_store *store, uint64_t op,
     return VSR_OK;
 }
 
-uint64_t vsr_io_store_free_floor(const struct vsr_io_store *store)
+/* The freeing floor but for a running capture's term. */
+static uint64_t readers_floor(const struct vsr_io_store *store)
 {
     uint64_t floor;
 
-    if (store == NULL) {
-        return 0;
-    }
     /* The record of the oldest retained entry: the first live op from
      * retained_begin (sequences never decrease along the ring), or every
      * record when the log is empty; then every truncated version kept. */
@@ -6017,10 +6277,18 @@ uint64_t vsr_io_store_free_floor(const struct vsr_io_store *store)
         store->client_base_floor + 1 < floor) {
         floor = store->client_base_floor + 1;
     }
-    if (store->capture_floor < floor) {
-        floor = store->capture_floor;
-    }
     return floor;
+}
+
+uint64_t vsr_io_store_free_floor(const struct vsr_io_store *store)
+{
+    uint64_t floor;
+
+    if (store == NULL) {
+        return 0;
+    }
+    floor = readers_floor(store);
+    return store->capture_floor < floor ? store->capture_floor : floor;
 }
 
 /* True when every byte packed into the slot was written: nothing of it
@@ -6090,8 +6358,7 @@ void vsr_io_store_free_segments(struct vsr_io_store *store)
         }
         memset(segment, 0, sizeof(*segment));
         segment->header_write = NONE;
-        segment->phase =
-            memory_only(store) ? VSR_IO_SEGMENT_FREE : VSR_IO_SEGMENT_FREEING;
+        segment->phase = VSR_IO_SEGMENT_FREEING;
         freed = true;
     }
     if (!freed) {
