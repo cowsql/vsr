@@ -95,7 +95,9 @@ names the first difference found (`vsr_io_store_status.refused`).
 - **The identity of the log.** While the superblock has none, the one in the
   start segment's header or the IDENTITY record must be the replica's.
 - **The start mode.** NEW and JOIN say that the replica never ran. A log with
-  a record, or the files of an earlier store ("Strays"), say that it did.
+  a record, or the files of an earlier store ("Strays"), say that it did. So
+  a damaged log is refused too when the scan takes a record before it meets
+  the damage.
 - **The limits.** Valid content that needs more than a configured limit is
   refused, never taken for damage:
   - the chain's next record, when its header has a good CRC and a length
@@ -183,7 +185,7 @@ by one rule in every start mode (decisions/an-open-waits-for-resources):
 | `ENOMEM`, `EAGAIN`, `EMFILE`, `ENFILE`, or no free file slot of the engine | shortage | makes the same operation again, without limit |
 | `ENOSPC`, `EDQUOT` | no room | the same |
 | `EIO`, `ENODATA`, `EILSEQ`, `EBADMSG`, `EUCLEAN` or a short count, from a read inside the file | unreadable range | reads the same range 4 times in all; then it is damage |
-| anything else | error | fails, with nothing moved |
+| anything else | error | fails ("Failure handling") |
 
 - Until its RENAMEAT, a creation that meets a shortage or finds no room starts
   again at its OPENAT of `log.tmp`, which empties the file: so no block is
@@ -191,6 +193,8 @@ by one rule in every start mode (decisions/an-open-waits-for-resources):
 - An operation is made again after 10 ms, and then after twice as long each
   time, up to 1 s. Its success starts the delays over. In a creation that
   started again, the success of a record before the one that failed does not.
+  Nor does that of the creation's own listing of the directory, even when the
+  listing is what failed: the OPENAT after it ends that wait.
 - An unreadable range is damage wherever it lies in the log, free slots
   included: it can hide an acknowledged sequence, so the floor F is not
   known.
@@ -294,8 +298,10 @@ over, so the status follows an operator who makes room.
   set aside already is damaged by that and follows them, under another
   suffix.
 - **An error that is neither damage nor a shortage**, such as `EACCES` or
-  `EROFS`, fails the replica with `VSR_FAILURE_STORAGE` and moves nothing. The
-  next start finds the same files.
+  `EROFS`, fails the replica with `VSR_FAILURE_STORAGE`. Nothing has moved
+  then, and the next start finds the same files, unless it comes while a log
+  is being set aside: the files renamed so far keep their new names, and the
+  next start goes on as after a crash there.
 - **A failed write or flush** of step 7 or of a creation, other than a
   shortage or a lack of room, fails the same way.
 - **Damage found once the store is READY**, by a LOAD or by the application,
@@ -304,8 +310,9 @@ over, so the status follows an operator who makes room.
 ## Tests
 
 - `tests/unit/store.c` covers each refusal and each kind of damage over its
-  disk model, each class of error at each record of an open, the delays, and
-  a stop during a wait.
+  disk model, each class of error at each record of an open, the delays, a
+  stop during a wait, and a crash at each record of setting a log aside, with
+  the new names kept, lost or kept in part.
 - `tests/unit/snapshot.c` covers the clients file's refusals, damage and
   retries.
 - `tests/integration/crash_points.c` crashes a replica at every record of an
