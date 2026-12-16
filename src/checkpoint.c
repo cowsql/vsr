@@ -745,6 +745,10 @@ static void forget_prefix(struct vsr *v, uint64_t first)
             slot->used = false;
         }
     }
+    /* A RECONFIGURE of this epoch below the checkpoint was discarded: whoever
+     * applies a committed one has left the epoch. The log no longer holds it. */
+    if (protocol->proposed_boundary < first)
+        protocol->proposed_boundary = 0;
     protocol->log_begin = first;
 }
 
