@@ -247,7 +247,7 @@ static void recovered_row(struct recovered_row *row, uint64_t replica,
         .sequence = 1,
         .log_begin = 1,
         .log_end = 1,
-        .hard = {0, 0, 0, &row->epoch, VSR_HARD_NORMAL, VSR_MEMBER_FULL},
+        .hard = {0, 0, 0, &row->epoch, VSR_HARD_NORMAL, VSR_MEMBER_FULL, 0, 0},
         .checkpoint = NULL};
     row->loaded = (struct vsr_loaded){&row->recovered, 1, 0, 1, 0};
 }

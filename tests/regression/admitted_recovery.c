@@ -1,0 +1,569 @@
+#include "config.h"
+
+#include "lib/check.h"
+#include "lib/memory_cluster.h"
+
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+/* A replica that a RECONFIGURE admitted can vote, lose its state and restart
+ * with a seed that doesn't name it. It must not be taken for a learner that
+ * never voted (docs/protocol.md "Restart and persistence": "A replica that lost
+ * its state may have voted in a later group than the one it restarts with, and
+ * can't know it").
+ *
+ * Found by reading the code: the restarted replica warmed up as a learner and
+ * installed the epoch that names it from one donor, which had missed a write
+ * that the replica had acknowledged. The client had been told OK, and the two
+ * elected a primary without the write. No more than f members are ever without
+ * their state or unreachable, and messages are only lost.
+ *
+ * Epoch 0 is members 1, 2 and 3. Replica 4 starts with JOIN, and epoch 1 is
+ * members 1, 2 and 4.
+ *
+ * - write is that schedule, up to the write that took the lost one's place.
+ * - member is the same schedule, and checks at every step that replica 4 isn't
+ *   NORMAL while member 1, which holds the write, is away.
+ * - twice restarts replica 4 once more while it warms up, after it stored that.
+ *   What it owes must be in its store.
+ * - later admits it only in epoch 2. It must still owe the recovery after epoch
+ *   1, which either doesn't name it or tolerates no fault, and after a restart
+ *   there. A last crash takes every effect that it runs while epoch 2 starts.
+ * - fresh admits learners that owe nothing, as the whole next group: a donor is
+ *   enough for them.
+ * - settled crashes a replica as soon as the record that ends its quorum
+ *   recovery is durable, and restarts it alone. It owes nothing any more.
+ *
+ * Each runs for every way to lose the state that applies to it. */
+
+enum { NODES = 6 };
+enum {
+    P,
+    N,
+    O,
+    L,
+    X,
+    Y
+}; /* P leads view 0 of both epochs, N view 1 of epoch 1.
+                            * L is replica 4; X and Y are learners of fresh. */
+/* What the first crash takes: the unflushed state, the disk, or, of a store that
+ * was flushed while the replica warmed up, all that came after. */
+enum mode { REPLICATED, DISK_LOST, OUTDATED };
+enum fate { DELIVER, LOSE };
+enum {
+    NEVER = -1,
+    WHEN_NORMAL = -2
+}; /* When a crash is due; or a count of effects. */
+
+static const struct vsr_member members[NODES] = {
+    {1, VSR_MEMBER_FULL, 0}, {2, VSR_MEMBER_FULL, 0}, {3, VSR_MEMBER_FULL, 0},
+    {4, VSR_MEMBER_FULL, 0}, {5, VSR_MEMBER_FULL, 0}, {6, VSR_MEMBER_FULL, 0}};
+static const struct vsr_membership seed = {0, members, 3, 1};
+
+static struct {
+    struct mem_cluster *cluster;
+    struct mem_node *nodes[NODES];
+    enum fate link[NODES][NODES];
+    enum mode mode;
+    uint64_t now;
+    uint64_t incarnation;
+    uint64_t watched; /* L is never NORMAL in this epoch; 0 watches none. */
+    uint32_t mute;    /* Members whose answers to a RECOVERY are lost. */
+    uint32_t victim;  /* Crashes when due. */
+    int due;
+} g;
+
+static uint32_t bit(uint32_t i)
+{
+    return UINT32_C(1) << i;
+}
+
+static struct vsr_status status(uint32_t i)
+{
+    struct vsr_status s;
+    vsr_get_status(mem_node_core(g.nodes[i]), &s);
+    CHECK(s.failure.code == VSR_FAILURE_NONE);
+    return s;
+}
+
+static bool alive(uint32_t i)
+{
+    return g.nodes[i] != NULL && mem_node_alive(g.nodes[i]);
+}
+
+static bool normal(uint32_t i, uint64_t epoch)
+{
+    return status(i).state == VSR_STATE_NORMAL && status(i).epoch == epoch;
+}
+
+static bool steady(uint32_t i, uint32_t state, uint64_t epoch)
+{
+    return status(i).state == state && status(i).epoch == epoch &&
+           status(i).configuration->phase == VSR_EPOCH_STEADY;
+}
+
+static void link(uint32_t a, uint32_t b, enum fate fate)
+{
+    g.link[a][b] = g.link[b][a] = fate;
+}
+
+static void link_all(uint32_t i, enum fate fate)
+{
+    for (uint32_t j = 0; j < NODES; j++)
+        link(i, j, fate);
+}
+
+static bool deliver(size_t index)
+{
+    uint64_t to;
+    const struct vsr_message *m = mem_cluster_message(g.cluster, index, &to);
+    const uint32_t from = (uint32_t)m->from - 1;
+    if (g.link[from][to - 1] == LOSE ||
+        (m->type == VSR_MSG_RECOVERY_RESPONSE && (g.mute & bit(from)) != 0)) {
+        mem_cluster_drop(g.cluster, index);
+        return true;
+    }
+    return mem_cluster_deliver(g.cluster, index);
+}
+
+static const struct vsr_recovered *durable(uint32_t i)
+{
+    const struct mem_store *store = mem_node_store(g.nodes[i]);
+    return mem_store_recovered(store, mem_store_durable(store));
+}
+
+/* The victim runs an effect, and maybe crashes before it hears of it. A message
+ * changes nothing that a restart finds. */
+static bool crashes(uint32_t i, size_t effect)
+{
+    if (i != g.victim || g.due == NEVER ||
+        mem_node_effect(g.nodes[i], effect)->type == VSR_OP_SEND ||
+        !mem_node_execute(g.nodes[i], effect, VSR_IO_OK))
+        return false;
+    if (g.due == WHEN_NORMAL) {
+        const struct vsr_recovered *record = durable(i);
+        if (record == NULL || record->hard.state != VSR_HARD_NORMAL)
+            return false;
+    } else if (g.due-- != 0)
+        return false;
+    g.due = NEVER;
+    mem_node_crash(g.nodes[i]);
+    return true;
+}
+
+/* Steps every member and the network until nothing is left. */
+static void pump(void)
+{
+    for (size_t turn = 0; turn < 200000; turn++) {
+        bool progress = false;
+        for (uint32_t i = 0; i < NODES; i++) {
+            if (!alive(i))
+                continue;
+            const struct mem_step s = mem_node_event(g.nodes[i], NULL);
+            if (s.emitted != 0 || (s.flags & VSR_UPDATE_MORE) != 0)
+                progress = true;
+            for (size_t j = 0; j < mem_node_effects(g.nodes[i]); j++) {
+                if (crashes(i, j) ||
+                    mem_node_complete(g.nodes[i], j, VSR_IO_OK)) {
+                    progress = true;
+                    break;
+                }
+            }
+        }
+        for (size_t i = 0; i < mem_cluster_messages(g.cluster); i++) {
+            if (deliver(i)) {
+                progress = true;
+                break;
+            }
+        }
+        mem_cluster_check(g.cluster);
+        if (g.watched != 0 && alive(L))
+            CHECK(!normal(L, g.watched));
+        if (!progress)
+            return;
+    }
+    CHECK(false);
+}
+
+static void tick(uint32_t i)
+{
+    uint32_t tries = 0;
+    while (mem_node_time(g.nodes[i], g.now).consumed == 0)
+        CHECK(++tries < 1000);
+}
+
+/* Time passes for some replicas only. */
+static void run(uint32_t ticks, uint32_t some)
+{
+    for (uint32_t k = 0; k < ticks; k++) {
+        g.now++;
+        for (uint32_t i = 0; i < NODES; i++)
+            if ((some & bit(i)) != 0 && alive(i))
+                tick(i);
+        pump();
+    }
+}
+
+static void submit(uint32_t at, uint64_t client, uint32_t type,
+                   const void *body)
+{
+    const struct vsr_request rq = {
+        {{client, 1}, 1}, status(at).epoch, type, 0, body};
+    const struct vsr_event event = {VSR_EVENT_REQUEST, 0, client, &rq, 1};
+    CHECK(mem_node_event(g.nodes[at], &event).consumed == 1);
+    pump();
+}
+
+/* Each write is the only one of its client. */
+static void write_text(uint32_t at, uint64_t client, const char *text)
+{
+    const struct vsr_span span = {text, strlen(text)};
+    const struct vsr_blob body = {&span, span.size, 1, 0};
+    submit(at, client, VSR_REQUEST_COMMAND, &body);
+}
+
+/* True once the client was told OK. */
+static bool answered(uint32_t at, uint64_t client)
+{
+    for (size_t i = 0; i < mem_node_replies(g.nodes[at]); i++) {
+        uint64_t route;
+        const struct vsr_reply *reply = mem_node_reply(g.nodes[at], i, &route);
+        if (route == client && reply->status == VSR_REPLY_OK)
+            return true;
+    }
+    return false;
+}
+
+static void check_write(uint32_t at, uint64_t client, const char *text)
+{
+    write_text(at, client, text);
+    run(12, UINT32_MAX);
+    CHECK(answered(at, client));
+}
+
+static bool holds(const struct vsr_entry *entry, const char *text)
+{
+    const struct vsr_span span = {text, strlen(text)};
+    const struct vsr_blob body = {&span, span.size, 1, 0};
+    return entry != NULL && entry->type == VSR_REQUEST_COMMAND &&
+           mem_blob_equal(entry->body, &body);
+}
+
+/* The entry a replica has stored, whatever its earlier runs executed. */
+static const struct vsr_entry *stored(uint32_t i, uint64_t op)
+{
+    const struct mem_store *store = mem_node_store(g.nodes[i]);
+    return mem_store_entry(store, mem_store_readable(store), op);
+}
+
+/* The one of these that all of them are NORMAL under, or NODES. */
+static uint32_t elected(uint32_t some)
+{
+    uint32_t primary = NODES;
+    for (uint32_t i = 0; i < NODES; i++)
+        if ((some & bit(i)) != 0 && status(i).state == VSR_STATE_NORMAL &&
+            status(i).primary == (uint64_t)i + 1)
+            primary = i;
+    for (uint32_t i = 0; i < NODES && primary != NODES; i++)
+        if ((some & bit(i)) != 0 && (!normal(i, status(primary).epoch) ||
+                                     status(i).view != status(primary).view))
+            return NODES;
+    return primary;
+}
+
+static void start(enum mode mode)
+{
+    memset(&g, 0, sizeof(g));
+    g.mode = mode;
+    g.incarnation = 900;
+    g.due = NEVER;
+    g.cluster = mem_cluster_create();
+    for (uint32_t i = 0; i < seed.count; i++) {
+        struct vsr_options o = mem_options((uint64_t)i + 1, &seed);
+        o.durability = mode == DISK_LOST ? VSR_DURABLE : VSR_REPLICATED;
+        g.nodes[i] = mem_cluster_add(g.cluster, &o);
+    }
+    run(1, UINT32_MAX);
+    check_write(P, 50, "first");
+    check_write(P, 51, "second");
+}
+
+static bool warm(uint32_t i, uint64_t epoch)
+{
+    return steady(i, VSR_STATE_WARMING, epoch) &&
+           status(i).committed == status(P).committed;
+}
+
+/* A replica that never voted starts and warms up in epoch 0. */
+static void join(uint32_t i)
+{
+    struct vsr_options o = mem_options((uint64_t)i + 1, &seed);
+    o.durability = g.mode == DISK_LOST ? VSR_DURABLE : VSR_REPLICATED;
+    o.start_mode = VSR_START_JOIN;
+    o.join_role = VSR_MEMBER_FULL;
+    g.nodes[i] = mem_cluster_add(g.cluster, &o);
+    run(30, UINT32_MAX);
+    CHECK(warm(i, 0));
+}
+
+static void restart(uint32_t i)
+{
+    CHECK(mem_node_restart(g.nodes[i], (struct vsr_id){++g.incarnation, 1}) ==
+          VSR_OK);
+    run(1, bit(i));
+}
+
+static void lose_state(uint32_t i)
+{
+    mem_node_crash(g.nodes[i]);
+    if (g.mode == DISK_LOST)
+        mem_node_lose_disk(g.nodes[i]);
+    CHECK((mem_store_durable(mem_node_store(g.nodes[i])) != 0) ==
+          (g.mode == OUTDATED));
+    restart(i);
+}
+
+/* P proposes the next epoch. */
+static void reconfigure(const struct vsr_member *group, uint32_t count,
+                        uint32_t faults)
+{
+    const struct vsr_membership next = {status(P).epoch + 1, group, count,
+                                        faults};
+    submit(P, 900 + next.epoch, VSR_REQUEST_RECONFIGURE, &next);
+}
+
+/* A replica crashed after it recovered from a quorum, and restarts with its disk
+ * and without its peers. */
+static void check_settled(uint32_t i)
+{
+    CHECK(durable(i)->hard.state == VSR_HARD_NORMAL);
+    CHECK(durable(i)->hard.recovery_owed == 0);
+    link_all(i, LOSE);
+    restart(i);
+    CHECK(status(i).state == VSR_STATE_NORMAL);
+}
+
+/* Epoch 1, and the last one of every schedule. */
+static const struct vsr_member group[] = {
+    {1, VSR_MEMBER_FULL, 0}, {2, VSR_MEMBER_FULL, 0}, {4, VSR_MEMBER_FULL, 0}};
+static const uint32_t three = 1 << P | 1 << N | 1 << L;
+
+static void admitted(enum mode mode, bool watch, bool again)
+{
+    start(mode);
+    join(L);
+    if (mode == OUTDATED)
+        mem_node_flush(g.nodes[L]);
+
+    /* 1. Epoch 1 starts with P, N and L. Member 3 hears nothing of it when L is
+     * to warm up from it later. */
+    if (again)
+        link_all(O, LOSE);
+    reconfigure(group, 3, 1);
+    run(30, three);
+    CHECK(answered(P, 901));
+    for (uint32_t i = 0; i < NODES; i++)
+        if ((three & bit(i)) != 0)
+            CHECK(steady(i, VSR_STATE_NORMAL, 1) && status(i).view == 0);
+    CHECK(status(O).state == (again ? VSR_STATE_NORMAL : VSR_STATE_RETIRED));
+
+    /* 2. P and L hold the write, N misses it, and the client is told OK. */
+    const uint64_t write = status(P).committed + 1;
+    link(P, N, LOSE);
+    write_text(P, 60, "PRECIOUS");
+    CHECK(answered(P, 60));
+    CHECK(holds(stored(P, write), "PRECIOUS"));
+    CHECK(holds(stored(L, write), "PRECIOUS") && stored(N, write) == NULL);
+
+    /* 3. P is cut off. L loses its state and warms up again. */
+    link_all(P, LOSE);
+    g.watched = watch ? 1 : 0;
+    link(L, N, LOSE);
+    if (again)
+        link(L, O, DELIVER);
+    lose_state(L);
+    CHECK(stored(L, write) == NULL);
+    run(again ? 30 : 1, bit(L));
+    CHECK(status(L).state == VSR_STATE_WARMING && status(L).epoch == 0);
+    if (again) {
+        CHECK(status(L).committed == status(O).committed);
+        mem_node_crash(g.nodes[L]);
+        CHECK(mem_store_durable(mem_node_store(g.nodes[L])) != 0);
+        restart(L);
+        run(1, bit(L));
+        CHECK(status(L).state == VSR_STATE_WARMING && status(L).epoch == 0);
+    }
+
+    /* 4. L hears of epoch 1 from N, which lacks the write. */
+    link(L, N, DELIVER);
+    run(40, bit(L));
+    CHECK(status(L).epoch == 1);
+    CHECK(stored(L, write) == NULL);
+    if (watch)
+        CHECK(status(L).state == VSR_STATE_RECOVERING);
+
+    /* 5. A quorum of N and L would not have the write, and another would take
+     * its place. */
+    run(300, bit(N) | bit(L));
+    const uint32_t primary = elected(bit(N) | bit(L));
+    if (primary != NODES) {
+        fprintf(stderr, "primary %u was elected without the write\n",
+                primary + 1);
+        check_write(primary, 61, "OTHER");
+    }
+
+    /* 6. P is back, and L recovers from it and N. */
+    g.watched = 0;
+    link_all(P, DELIVER);
+    link_all(O, DELIVER);
+    for (uint32_t k = 0; k < 1000 && elected(three) == NODES; k++)
+        run(1, UINT32_MAX);
+    CHECK(elected(three) != NODES);
+    check_write(elected(three), 62, "after");
+    for (uint32_t i = 0; i < NODES; i++) {
+        if ((three & bit(i)) == 0)
+            continue;
+        CHECK(normal(i, 1));
+        CHECK(holds(stored(i, write), "PRECIOUS"));
+        CHECK(holds(mem_node_history(g.nodes[i], write), "PRECIOUS"));
+        CHECK(holds(stored(i, write + 1), "after"));
+    }
+    if (mode == DISK_LOST) {
+        mem_node_crash(g.nodes[L]);
+        check_settled(L);
+    }
+    mem_cluster_destroy(g.cluster);
+}
+
+/* L loses its state in epoch 0, where it only warms up, but can't know that.
+ * Epoch 1 is of the given group. Returns false once the last crash, with the
+ * disk intact, would come after L has asked epoch 2 for its recovery and heard
+ * from P alone. */
+static bool later(const struct vsr_member *between, uint32_t count,
+                  uint32_t faults, uint32_t role, int crash)
+{
+    start(DISK_LOST);
+    join(L);
+    lose_state(L);
+    run(30, UINT32_MAX);
+    CHECK(warm(L, 0));
+
+    reconfigure(between, count, faults);
+    run(30, UINT32_MAX);
+    const uint32_t state =
+        role == VSR_MEMBER_NONE ? VSR_STATE_WARMING : VSR_STATE_NORMAL;
+    CHECK(steady(L, state, 1));
+    mem_node_crash(g.nodes[L]);
+    CHECK(durable(L)->hard.recovery_owed == 1);
+    restart(L);
+    run(30, UINT32_MAX);
+    CHECK(steady(L, state, 1));
+    check_write(P, 60, "before");
+
+    /* N's answers to L are lost, so one member answers it, and it needs two. */
+    g.watched = 2;
+    g.mute = bit(N);
+    g.victim = L;
+    g.due = crash;
+    reconfigure(group, 3, 1);
+    run(40, UINT32_MAX);
+    const bool crashed = g.due == NEVER;
+    if (crashed) {
+        restart(L);
+        run(40, UINT32_MAX);
+    }
+    g.due = NEVER;
+    CHECK(normal(P, 2) && normal(N, 2));
+    CHECK(status(L).epoch == 2 && status(L).state == VSR_STATE_RECOVERING);
+
+    g.watched = 0;
+    g.mute = 0;
+    run(30, UINT32_MAX);
+    CHECK(steady(L, VSR_STATE_NORMAL, 2));
+    check_write(P, 61, "after");
+    CHECK(holds(stored(L, status(P).committed), "after"));
+    mem_cluster_destroy(g.cluster);
+    return crashed;
+}
+
+static void sweep(const struct vsr_member *between, uint32_t count,
+                  uint32_t faults, uint32_t role)
+{
+    int crash = 0;
+    while (later(between, count, faults, role, crash))
+        CHECK(++crash < 1000);
+    CHECK(crash > 4);
+}
+
+/* Epoch 1 is replicas 4, 5 and 6. Under VSR_DURABLE two of them restarted with
+ * their stores while they warmed up. No answer to a RECOVERY would arrive. */
+static void fresh(enum mode mode)
+{
+    start(mode);
+    g.mute = UINT32_MAX;
+    for (uint32_t i = L; i < NODES; i++) {
+        join(i);
+        if (mode != DISK_LOST || i == L)
+            continue;
+        mem_node_crash(g.nodes[i]);
+        CHECK(durable(i)->hard.state == VSR_HARD_RECOVERING);
+        CHECK(durable(i)->hard.recovery_owed == 0);
+        restart(i);
+        run(30, UINT32_MAX);
+        CHECK(warm(i, 0));
+    }
+    reconfigure(members + L, 3, 1);
+    run(40, UINT32_MAX);
+    for (uint32_t i = L; i < NODES; i++)
+        CHECK(steady(i, VSR_STATE_NORMAL, 1));
+    check_write(L, 60, "after");
+    mem_cluster_destroy(g.cluster);
+}
+
+/* A member recovers in its own epoch, or L in the handoff into epoch 1, where
+ * the epoch module stores the record. */
+static void settled(uint32_t victim)
+{
+    start(DISK_LOST);
+    if (victim == L)
+        join(L);
+    g.victim = victim;
+    g.due = WHEN_NORMAL;
+    lose_state(victim);
+    if (victim == L)
+        reconfigure(group, 3, 1);
+    for (uint32_t k = 0; k < 100 && alive(victim); k++)
+        run(1, UINT32_MAX);
+    CHECK(!alive(victim));
+    CHECK(durable(victim)->hard.epoch->current->epoch == (victim == L));
+    check_settled(victim);
+    mem_cluster_destroy(g.cluster);
+}
+
+int main(int argc, char **argv)
+{
+    /* With an argument, only the schedules whose name starts with it. */
+    const char *only = argc > 1 ? argv[1] : "";
+#define RUN(name, call)                                                        \
+    do {                                                                       \
+        if (strncmp(name, only, strlen(only)) == 0) {                          \
+            printf("%s\n", name);                                              \
+            (void)fflush(stdout);                                              \
+            call;                                                              \
+        }                                                                      \
+    } while (0)
+    RUN("write replicated", admitted(REPLICATED, false, false));
+    RUN("write lost", admitted(DISK_LOST, false, false));
+    RUN("member replicated", admitted(REPLICATED, true, false));
+    RUN("member lost", admitted(DISK_LOST, true, false));
+    RUN("member outdated", admitted(OUTDATED, true, false));
+    RUN("twice lost", admitted(DISK_LOST, true, true));
+    RUN("later unnamed", sweep(members, 3, 1, VSR_MEMBER_NONE));
+    RUN("later faultless", sweep(group, 3, 0, VSR_MEMBER_FULL));
+    RUN("fresh replicated", fresh(REPLICATED));
+    RUN("fresh durable", fresh(DISK_LOST));
+    RUN("settled handoff", settled(L));
+    RUN("settled steady", settled(N));
+    return 0;
+}

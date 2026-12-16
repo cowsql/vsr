@@ -124,7 +124,8 @@ floor rises, one at a time.
 ### Hard state
 
 `vsr_protocol_hard` builds the record from the status: view,
-`last_normal_view`, `desired_commit`, the configuration, the role, and a
+`last_normal_view`, `desired_commit`, the configuration, the role, whether the
+replica owes a quorum recovery (`vsr_transition_recovery_owed`), and a
 state mapped from the replica's state (VIEW_CHANGE; RECOVERING for
 RECOVERING and WARMING; TRANSITIONING; RETIRED; NORMAL otherwise). Any module
 that changes one of these sets `hard_dirty`; `store_poll` writes the record,

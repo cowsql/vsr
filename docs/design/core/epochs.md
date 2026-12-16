@@ -2,7 +2,7 @@
 
 Covers: `src/epochs.c`, `src/epochs.h`
 Contract: `include/vsr.h`; docs/design/model.md "Membership and state availability"; docs/protocol.md "Authority and quorums", "Epoch handoff and witnesses"; docs/vsr-api.md "Initialization", "Requests, replies, and reads", "Log and checkpoint transfer"
-Tests: `tests/unit/inline_members.c`, `tests/integration/epochs.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/next_epoch_before_steady.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/fuzzy/cluster.c`
+Tests: `tests/unit/inline_members.c`, `tests/integration/epochs.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/next_epoch_before_steady.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/admitted_recovery.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/fuzzy/cluster.c`
 
 ## Purpose
 
@@ -468,6 +468,10 @@ these.
   then recovers in the next from a quorum, or retires when it is left out; a
   witness waits too when the history it recovers already shows the boundary as
   committed (invariants 10 and 11).
+- `tests/regression/admitted_recovery.c`: a replica that a RECONFIGURE admitted
+  and that restarted without its state recovers from a quorum, also when an
+  epoch that doesn't name it or has `f = 0` comes first; a whole group of
+  learners that owe nothing installs from one donor (invariant 11).
 - `tests/regression/learner_follows.c` and `learner_restart.c`: learners
   follow later epochs, collect promises, return to `WARMING` and survive
   restarts (invariant 10).

@@ -1661,6 +1661,15 @@ void mem_node_crash(struct mem_node *node)
     }
 }
 
+void mem_node_flush(struct mem_node *node)
+{
+    CHECK(node->core != NULL);
+    CHECK(mem_store_sync(node->store, mem_store_readable(node->store)) ==
+          VSR_IO_OK);
+    for (size_t i = 0; i < node->snapshot_count; i++)
+        node->snapshots[i].durable = true;
+}
+
 void mem_node_lose_disk(struct mem_node *node)
 {
     CHECK(node->core == NULL);
