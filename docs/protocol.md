@@ -417,10 +417,10 @@ A witness that lost its state can't know what it prepared: it may have been in
 every quorum that committed the prefix. So its recovery installs a remote anchor
 only once `f + 1` full members, the primary among them, have answered in the
 recovered view that they hold the history through the anchor. Until then it stays
-RECOVERING and asks again. The wait ends while at most `f` members are down or
-without their state, because full members recover and catch up without this
-witness. If a full member that the count needs never returns, the witness waits
-until a RECONFIGURE replaces that member.
+RECOVERING, one of the `f` members the group can do without, and asks again. The
+wait ends once enough full members are back and have caught up, which they do
+without this witness. If a full member that the count needs never returns, the
+witness waits until a RECONFIGURE replaces that member.
 
 A full member that keeps its state and holds the entry a selected checkpoint
 closes with keeps its own prefix too, and doesn't fetch the image. The prefixes

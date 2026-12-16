@@ -20,9 +20,10 @@ at once and the primary loses its state next, nobody has the prefix, though neve
 more than one member was down. After the wait, `f + 1` full members hold it, and
 at least one of them keeps it through any `f` failures.
 
-The wait ends while at most `f` members are down or without their state. Full
-members recover from `q` others without this witness, and a NORMAL one that lags
-catches up from the primary.
+While it waits, the witness is one of the `f` members the group can do without.
+The wait ends once enough full members are back and have caught up. None of them
+waits for this witness: a full member recovers from `q` others, and a NORMAL one
+that lags catches up from the primary.
 
 Keeping the prefix belongs to the same rule. The members that answered hold the
 prefix, but perhaps not the image the witness names: its only copy may have been
