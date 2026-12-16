@@ -21,7 +21,8 @@ at least `f + 1` full members; the core rejects any other as an invalid input.
 
 Preparation requires `q` votes including the primary. View change requires `q`
 START_VIEW_CHANGE senders before DO_VIEW_CHANGE, then `q` DO_VIEW_CHANGE offers
-at the designated primary, including its own. Recovery requires `q` responses
+at the designated primary, including its own, all in one of its voting rounds
+("Preparation and view change"). Recovery requires `q` responses
 from other members, including the primary of the highest reported view. Read
 confirmation requires `q` voters including the primary. Handoff readiness
 requires both `q` new members and `f + 1` new full members with recoverable state.
@@ -71,7 +72,25 @@ epoch and view, never mere receipt of a batch or transport completion.
 
 Only the designated primary sends PREPARE, COMMIT, and START_VIEW. A backup
 acknowledges only in NORMAL after installing that view's selected history.
-START_VIEW_CHANGE and DO_VIEW_CHANGE fence old-view preparation. Offers are
+START_VIEW_CHANGE and DO_VIEW_CHANGE fence old-view preparation.
+
+START_VIEW_CHANGE is a call: its sender has entered the view. It carries a nonce
+of its sender, whose incarnation names the run that calls. DO_VIEW_CHANGE is a
+vote: it carries the sender's offer, whose revision names the run that votes, and
+echoes the nonce of the last call the sender received from the view's primary. A
+member votes once it holds `q` calls, its own and the primary's among them, and
+again whenever the primary's nonce changes.
+
+The primary counts votes in rounds. It starts a round when it holds calls from
+`q` members, its own included, and again whenever it then receives a call from
+a further member, or from another run of a member whose call it holds. Starting a
+round forgets every vote counted, draws a fresh nonce, and sends the primary's
+call again with it. A vote counts only when it echoes the round's nonce and comes
+from the run whose call the primary holds; any other is dropped and changes
+nothing. With `q` votes in one round, its own included, the primary selects.
+"Messages from before a crash" says why both halves are needed.
+
+Offers are
 ranked by `(last_normal_view, log_end)`; commitment is the maximum known committed
 position, including the receiver's. Ties describe the same history; choosing the
 lowest source ID makes fetch scheduling deterministic. A selected log shorter
@@ -158,6 +177,61 @@ completion alone. Group commit and pipelining can satisfy many
 prerequisites with one synchronization. A completed result is stored before its
 successful reply; deterministic replay can reconstruct it from the durable
 checkpoint and committed log without requiring a separate result flush.
+
+## Messages from before a crash
+
+A run is one start of a replica, named by its incarnation. Incarnations have no
+order. A member that loses its state recovers from the others, perhaps into a
+lower view than it had reached, while messages of its earlier run are still on
+their way. At most `f` members are without their state at a time, but over time
+every member can have restarted. This section says why no message of an earlier
+run completes a quorum that the later run does not support.
+
+**A view is established.** Let a primary select in view `v`, and let `T` be the
+moment it drew that round's nonce. Each voter had called before `T` and voted
+after it, in the same run, and a run never lowers its view. So at `T` the `q`
+voters were in view `v` together, and at most `n - q = f` members were below it.
+From then on that set only shrinks. A member outside it that loses its state
+needs `q` answers made after its restart; since `q > f`, one of them comes from a
+member outside the set; and a recovery ends in the highest view it is told of,
+so the member comes back in `v` or above. No quorum can form below `v` after `T`.
+View 0 of an epoch is established from the start.
+
+Both halves are needed. Votes that only name their run prove nothing about the
+present: the primary may not know of a restart that another voter knows of. Votes
+that only echo a nonce drawn on entering the view prove that each voter was there
+at some time, not all at once: with five members, one can vote, crash, recover
+below the view from the three others, and help commit there before the last of them
+votes.
+
+**DO_VIEW_CHANGE.** The history selected for `v` holds every entry that `q`
+members ever acknowledged in a lower view `w`. Some voter `X` is among them. It
+acknowledged before it called, because from its call on it was never again below
+`v`. From that acknowledgment to its vote, each history `X` held was of view `w`
+or a higher one: its own log, one it installed, or one it recovered, and `w` was
+established before `X` acknowledged in it. A history of view `w` that `X`
+recovered was sent after the restart by the primary of `w`, which had the entry
+before it sent the PREPARE. A history of a view between `w` and `v` holds the
+entry by this same argument for that view. So `X` offered it, and so does the
+best offer, whose last normal view is `w` or between `w` and `v`.
+
+**PREPARE_OK** therefore counts whenever it arrives in its view. Its sender may
+have lost the entry since, but it recovers it, or a later view that holds it,
+before it votes again.
+
+**START_VIEW_CHANGE** of an earlier run can move members to a higher view, which is
+always safe, and can start a round, which the vote of the later run then fails to
+match. The later run's next call starts a round that it can complete.
+
+**READ_ACK** echoes a nonce drawn after the read was admitted. If a higher view
+had committed an entry by then, it had been established, at most `f` members were
+below it, and fewer than `q` could confirm the lower view.
+
+**RECOVERY_RESPONSE** echoes a nonce of the recovering run. **START_VIEW**,
+**PREPARE** and **COMMIT** state facts about an established view that stay true
+after their sender crashed; a primary that lost its state never leads the same
+view again, because only that view's primary could restore it. **NEW_STATE** and
+**LOG** answer one fetch by nonce and name a revision of one run.
 
 ## Epoch handoff and witnesses
 

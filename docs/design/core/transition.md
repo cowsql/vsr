@@ -91,6 +91,13 @@ transfer and the fetch server are in [transfer.md](transfer.md).
     (`reset_round`), the expiry or eviction of its offer, or
     `vsr_transition_stop`. Releasing an offer reference that is not held
     fails the replica.
+14. The primary of a view selects only from votes of one voting round: each
+    echoes the nonce drawn when the round started and comes from the run
+    (incarnation) whose START_VIEW_CHANGE it held by then. Every
+    START_VIEW_CHANGE it holds is older than the round's nonce. So at the
+    moment the nonce was drawn, `q` members were in the view together
+    (docs/protocol.md "Messages from before a crash",
+    decisions/votes-confirmed-in-rounds).
 
 ## How it works
 
@@ -102,9 +109,9 @@ transfer and the fetch server are in [transfer.md](transfer.md).
 per-member array and every descriptor it keeps is inline, sized by
 `VSR_MAX_MEMBERS` and `VSR_MAX_SPANS`. It holds:
 
-- `peers[VSR_MAX_MEMBERS]`: per-member round flags (START_VIEW_CHANGE and
-  DO_VIEW_CHANGE received, recovery response received, what was sent, a
-  pending recovery reply and its nonce).
+- `peers[VSR_MAX_MEMBERS]`: per-member round state (START_VIEW_CHANGE
+  received and the run that sent it, DO_VIEW_CHANGE counted, recovery
+  response received, what was sent, a pending recovery reply and its nonce).
 - `offers[transfers]`: retained offers, each embedding a
   `struct vsr_shape_epoch` and a `struct vsr_shape_checkpoint` (`src/shapes.h`):
   its own copies of the epoch, both memberships, the checkpoint, its epoch
@@ -117,7 +124,8 @@ per-member array and every descriptor it keeps is inline, sized by
 - `round`: what the replica is doing, one of `ROUND_NONE`, `ROUND_VIEW`,
   `ROUND_RECOVERY`, `ROUND_CATCHUP`, `ROUND_WARM`, `ROUND_EPOCH`.
 - the committed floor, the highest view a recovery has seen, the recovery
-  and discovery nonces, the discovery peer and the warm-up and epoch donor
+  and discovery nonces, the replica's own view-change nonce and the last one
+  its view's primary sent, the discovery peer and the warm-up and epoch donor
   cursors, timers (`retry_at`, `election_at`, `warm_at`), the boot-restore
   state, the old-epoch fence (a hard state and a `struct vsr_shape_epoch`
   copy of the old epoch) and the flags `quorum_recovery`,
@@ -197,16 +205,22 @@ the view after the current one, and fails the replica with
 is safe:
 
 1. **Start view change.** It counts its own START_VIEW_CHANGE and sends one
-   to each other member, one per poll. The retry timer resends them and
-   the DO_VIEW_CHANGE.
-2. **Do view change.** With `q = count - faults` START_VIEW_CHANGE senders,
-   itself among them, it takes a local offer (`offer_current`; it waits
-   if none can be made). A backup sends it to the view's primary as
-   DO_VIEW_CHANGE. The primary counts its own as one of the offers.
-3. **Offer selection.** `consider_offer` keeps the best offer and raises
-   the committed floor. With `q` DO_VIEW_CHANGE offers the primary selects
+   to each other member, one per poll, with the nonce it drew on entering
+   the view. The retry timer resends them and the DO_VIEW_CHANGE.
+2. **Voting round.** The primary of the view starts one when it holds
+   START_VIEW_CHANGE from `q = count - faults` members, itself among them, and
+   again whenever it then records one from a further member or from another
+   run. It forgets the votes counted and the best offer, draws a new nonce,
+   and sends START_VIEW_CHANGE again with it.
+3. **Do view change.** With `q` START_VIEW_CHANGE senders, itself among them,
+   a replica takes a local offer (`offer_current`; it waits if none can be
+   made). A backup that also holds the primary's sends it to the view's
+   primary as DO_VIEW_CHANGE, echoing the primary's nonce, and again when that
+   nonce changes. The primary counts its own as one of the round's votes.
+4. **Offer selection.** `consider_offer` keeps the best offer and raises
+   the committed floor. With `q` votes in the round the primary selects
    the best with goal `TARGET_PRIMARY`.
-4. **Start view.** The selected history is installed (see
+5. **Start view.** The selected history is installed (see
    [transfer.md](transfer.md) "State transfer"). On reaching NORMAL the
    primary sends START_VIEW to each other member, with its current offer
    (`offer_current`), once replication is ready.
@@ -216,14 +230,18 @@ transfer, the replica moves to the next view.
 
 Receiving:
 
-- START_VIEW_CHANGE and DO_VIEW_CHANGE are ignored while RECOVERING,
-  WARMING or while the epoch is TRANSFERRING. A DO_VIEW_CHANGE is also
-  dropped, before it can move the replica, unless the replica is the
-  primary of the message's view and the offer is compatible (the same
-  current and previous memberships and boundary as the local epoch) and in
-  the message's view. A higher view, or any view during a catch-up, enters
-  that view. While the view round has no target, the sender is counted, and
-  a DO_VIEW_CHANGE's offer is considered.
+- START_VIEW_CHANGE is ignored while RECOVERING, WARMING or while the epoch
+  is TRANSFERRING. One of a higher view, or of any view during a catch-up,
+  enters that view. While the view round has no target, the sender is
+  counted with the incarnation of its nonce, which replaces an earlier run's,
+  and a backup keeps the nonce of the view's primary.
+- DO_VIEW_CHANGE never moves the replica. It is dropped unless the replica
+  is the primary of its current view, in a view round with no target; the
+  message is of that view; its offer is compatible (the same current and
+  previous memberships and boundary as the local epoch) and in that view; and
+  it belongs to the voting round: it echoes the round's nonce, and its
+  offer's revision is of the run whose START_VIEW_CHANGE is held. Then the
+  sender is counted and the offer considered.
 - START_VIEW is ignored during a recovery round or a TRANSFERRING epoch,
   and needs a compatible offer whose view and last normal view are the
   message's. A ready replica in that view whose stable log end and
@@ -358,8 +376,9 @@ ID. Message bodies are those of docs/vsr-api.md.
 
 | Message | Number | Body |
 | --- | --- | --- |
-| START_VIEW_CHANGE | 0 | none |
-| DO_VIEW_CHANGE, START_VIEW | the offer's `log_end - 1` | the offer |
+| START_VIEW_CHANGE | 0 | the sender's nonce |
+| DO_VIEW_CHANGE | the offer's `log_end - 1` | the primary's nonce; the offer |
+| START_VIEW | the offer's `log_end - 1` | the offer |
 | PREPARE_OK after a transfer | `stable_end - 1` | none |
 | RECOVERY | 0 | the round's nonce, no state |
 | RECOVERY_RESPONSE | primary: the offer's `log_end - 1`; others: 0 | the request's nonce; the offer from the primary only |
