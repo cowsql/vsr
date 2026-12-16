@@ -269,15 +269,17 @@ in `vsr_status.failure`:
   `FAILED`, `CANCELLED`, or an unexpected absence;
 - `VSR_FAILURE_APPLICATION` on any unsuccessful `APPLY` or `SNAPSHOT_INSTALL`,
   or an `APPLY` result that does not match its batch;
-- `VSR_FAILURE_SNAPSHOT` on any unsuccessful `SNAPSHOT_SYNC`, a `CORRUPT`
-  snapshot completion, or a snapshot that does not match its request;
+- `VSR_FAILURE_SNAPSHOT` on any unsuccessful `SNAPSHOT_SYNC` but `RETRY`, a
+  `CORRUPT` snapshot completion, or a snapshot that does not match its
+  request;
 - `VSR_FAILURE_IDENTITY`, `VSR_FAILURE_EXHAUSTED`, and
   `VSR_FAILURE_INVARIANT` for a mismatched store, an exhausted counter, and
   inconsistent protocol state.
 
 Other failures are retried or abandoned: a failed `SEND` retries protocol work,
 a failed `REPLY` or `READ_READY` abandons that route, a failed `CAPTURE` is
-retried, and a failed `FETCH` restarts discovery. A `FAILED` replica consumes
+retried, a failed `FETCH` restarts discovery, and a `SNAPSHOT_SYNC` that ends
+`RETRY` costs its snapshot, which is dropped and taken again. A `FAILED` replica consumes
 well-formed events without admitting work. STOP disables protocol activity and
 drains ownership; it does not promise commitment or persistence of pending
 requests. No instance memory is reclaimed before outstanding accesses end:

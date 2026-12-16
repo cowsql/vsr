@@ -499,7 +499,10 @@ membership.
 The order is SNAPSHOT_SYNC, STORE publication/restoration, in durable mode SYNC
 of that store revision, then dependent trimming or participation. Delete a
 dropped snapshot only once the DROP's `sequence` is on media: an earlier
-revision that a crash brings back may still name it. PUBLISH does
+revision that a crash brings back may still name it. A host whose disk is full
+or fails for now completes SNAPSHOT_SYNC with `VSR_IO_RETRY`: that snapshot is
+never published, restored or synced again, since an fsync after a failed one
+proves nothing about what the failed one lost. PUBLISH does
 not rewind the running application or client table. RESTORE selects the indexed
 base; INSTALL then establishes the application boundary before suffix replay.
 A failed INSTALL cannot be reported as partial success. Successful CAPTURE/FETCH
@@ -566,7 +569,7 @@ obligation; independent adapter readers can delay physical reclamation.
 | APPLY / INSTALL | Fence application on every non-success; INSTALL corruption latches snapshot failure |
 | CAPTURE | Retry ordinary failures; corruption fences snapshot state; no partial object is adopted |
 | FETCH | Retry unavailability or discover another valid offer; corruption fences snapshot state |
-| SNAPSHOT_SYNC | Fence snapshot durability on every non-success |
+| SNAPSHOT_SYNC | `RETRY`: the snapshot is not on media and will not be; drop it and take another, by a CAPTURE after `retry_ns` or a FETCH in a later round. Fence snapshot durability on every other non-success |
 | RECLAIM / DROP | Retry cleanup; reported corruption fences the affected storage or snapshot state |
 | Identity mismatch / exhausted counter / invariant violation | Fence immediately and latch the corresponding diagnostic |
 

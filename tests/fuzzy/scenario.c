@@ -973,8 +973,8 @@ static void read_before(struct simulation *s, uint32_t index)
 static bool retryable(uint32_t type)
 {
     return type == VSR_OP_LOAD || type == VSR_OP_SNAPSHOT_CAPTURE ||
-           type == VSR_OP_SNAPSHOT_FETCH || type == VSR_OP_SNAPSHOT_DROP ||
-           type == VSR_OP_RECLAIM;
+           type == VSR_OP_SNAPSHOT_FETCH || type == VSR_OP_SNAPSHOT_SYNC ||
+           type == VSR_OP_SNAPSHOT_DROP || type == VSR_OP_RECLAIM;
 }
 
 /* The host stands in for a transport that cannot reach a stopped peer. */
@@ -1288,9 +1288,12 @@ static void random_event(struct simulation *s)
             if (flag(s, SCENARIO_IO_FAULTS) && !s->healing &&
                 s->faults_left != 0 && retryable(op->type) &&
                 choose(s, 8) == 0) {
-                /* Only LOAD absence would be unexpected; the others may
-                 * retry or rediscover after both transient statuses. */
-                result = op->type != VSR_OP_LOAD && choose(s, 2) == 0
+                /* Absence would be unexpected from a LOAD and fences a
+                 * SNAPSHOT_SYNC; the others may retry or rediscover after
+                 * both transient statuses. */
+                result = op->type != VSR_OP_LOAD &&
+                                 op->type != VSR_OP_SNAPSHOT_SYNC &&
+                                 choose(s, 2) == 0
                              ? VSR_IO_NOT_FOUND
                              : VSR_IO_RETRY;
                 --s->faults_left;

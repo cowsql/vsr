@@ -53,4 +53,4 @@ Rejected:
   prepare issues its next read first, so the DROP could wait forever.
 - Settling ops from a RELEASE's completion: every job end would need to
   know every op's settle.
-- Refusing the op while a RELEASE runs: a `RETRY` fences a SYNC.
+- Refusing the op while a RELEASE runs: a `RETRY` costs a SYNC its image.
