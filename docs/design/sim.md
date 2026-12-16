@@ -650,7 +650,12 @@ call back into the world.
   - advance order, counts and the -1 return;
   - partitions;
   - the lifetime rules of `CLOSE` and of ring unregistration;
-  - the crash model with `unsynced_keep_ppm` 0 and 1000000;
+  - the crash model for blocks with `unsynced_keep_ppm` 0, 1000000 and
+    between;
+  - the crash model for names: what comes back and what goes when nothing
+    unsynced is kept, which `FSYNC` covers a change, the used bytes, and
+    with a rate between, each rule of what builds on what, the order and
+    the number of the draws, and replay;
   - directory operations and inspection;
   - replay of a fault-heavy scenario across two worlds with one seed;
   - the single completion of a rejected zero-copy send, and other contract

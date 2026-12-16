@@ -109,9 +109,18 @@ struct vsr_sim_network_faults {
  * failure at random. On crash, every written block that no completed fsync
  * covers persists independently with probability unsynced_keep_ppm
  * (1000000 keeps all, 0 keeps none); blocks that fsync covered, or that an
- * O_DSYNC or O_SYNC write wrote, always persist; nothing else changes. Block
- * granularity is options.block_bytes.
- * Two consequences of "nothing else changes": the file size is not rolled
+ * O_DSYNC or O_SYNC write wrote, always persist. Block granularity is
+ * options.block_bytes.
+ * The same probability applies to every create, rename and removal of a file
+ * or directory until an FSYNC of its directory (either one, for a rename
+ * between two) that started after the change completed has itself completed.
+ * An FSYNC of the file does not cover its name, and one that fails covers
+ * nothing. A lost create takes the file with it, synced bytes included; a
+ * lost removal brings the file back; a lost rename brings back the old name
+ * and the file it replaced. A change that builds on a lost one, such as the
+ * creation of a file in a directory whose own creation is lost, is lost with
+ * it; a synced one makes those it builds on durable.
+ * Nothing else changes, with two consequences: the file size is not rolled
  * back, so a torn append leaves the discarded blocks reading as zeros
  * inside the file rather than shortening it (a recovery must therefore
  * validate what it reads, not trust the size), and a WRITE whose latency
@@ -265,12 +274,13 @@ void vsr_sim_reset(struct vsr_sim *sim, uint32_t a, uint32_t b);
  * node's executor still references (see above), then drops every in-flight
  * operation of the node without a completion, delivers nothing more to it,
  * closes its sockets so peers see resets, drops its registered files,
- * buffers, and rings, applies the unsynced-write model to its disk, and
- * invalidates its executor handle. The disk contents that survive are the
- * node's until vsr_sim_destroy. Restart draws a fresh clock offset and
- * returns a fresh handle over that disk. Restarting a node that has not
- * crashed, or a bad node index, returns a handle with NULL ops and changes
- * nothing; crashing a crashed node or a bad index is a no-op.
+ * buffers, and rings, applies the model of unsynced writes and names (see
+ * struct vsr_sim_disk_faults) to its disk, and invalidates its executor
+ * handle. The disk contents that survive are the node's until
+ * vsr_sim_destroy. Restart draws a fresh clock offset and returns a fresh
+ * handle over that disk. Restarting a node that has not crashed, or a bad
+ * node index, returns a handle with NULL ops and changes nothing; crashing a
+ * crashed node or a bad index is a no-op.
  */
 void vsr_sim_crash(struct vsr_sim *sim, uint32_t node);
 struct vsr_io_executor vsr_sim_restart(struct vsr_sim *sim, uint32_t node);
@@ -296,9 +306,11 @@ int vsr_sim_file_read(const struct vsr_sim *sim, uint32_t node,
                       size_t size, size_t *read);
 int vsr_sim_file_corrupt(struct vsr_sim *sim, uint32_t node, const char *path,
                          uint64_t offset, size_t size);
-/* What a crash that keeps nothing unsynced would leave: each block's
- * durable copy, and zeros where a block has none, up to the file's current
- * size. The synced bytes need not form a prefix. */
+/* The bytes that a crash that keeps nothing unsynced would leave in the file:
+ * each block's durable copy, and zeros where a block has none, up to the
+ * file's current size. The synced bytes need not form a prefix. It says
+ * nothing of the name, which such a crash loses, and the file with it, while
+ * no FSYNC of the directory covers its creation. */
 int vsr_sim_file_read_durable(const struct vsr_sim *sim, uint32_t node,
                               const char *path, uint64_t offset, void *bytes,
                               size_t size, size_t *read);
