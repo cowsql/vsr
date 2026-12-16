@@ -5,8 +5,9 @@ Governs: `src/io/store.c`, `src/io/store.h`, `src/io/snapshot.c`, `include/vsr-i
 While a store opens, the errno of a file operation decides what follows
 (the table in docs/design/io/store-open.md "Shortages and errors"):
 
-- `ENOMEM`, `EAGAIN`, `EMFILE` and `ENFILE`: the same operation again,
-  without limit. `ENOSPC` and `EDQUOT` likewise; a creation starts over.
+- `ENOMEM`, `EAGAIN`, `EMFILE`, `ENFILE`, `ENOSPC` and `EDQUOT`: the same
+  operation again, without limit. A creation starts over until its file has
+  its name.
 - A read that fails with a media error or comes back short: the same range 4
   times in all, then it is damage.
 - Anything else fails the open.

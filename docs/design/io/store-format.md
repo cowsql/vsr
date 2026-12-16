@@ -448,7 +448,8 @@ the log under the name `log.tmp`, so that `log` is never half a log
    durable.)
 
 The store is then READY. A shortage or a lack of room starts the creation
-again at step 1; any other error fences it with `FAILED`.
+again at step 1, and from step 6 on repeats the step; any other error fences
+it with `FAILED`.
 
 **Recovery** of an existing log runs the same steps under every start mode:
 

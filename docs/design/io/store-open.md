@@ -173,10 +173,13 @@ by one rule in every start mode (decisions/an-open-waits-for-resources):
 | Result | Class | The open |
 | --- | --- | --- |
 | `ENOMEM`, `EAGAIN`, `EMFILE`, `ENFILE`, or no free file slot of the engine | shortage | makes the same operation again, without limit |
-| `ENOSPC`, `EDQUOT` | no room | a creation starts again at its OPENAT of `log.tmp`; another operation is made again; both without limit |
+| `ENOSPC`, `EDQUOT` | no room | the same |
 | `EIO`, `ENODATA`, `EILSEQ`, `EBADMSG`, `EUCLEAN` or a short count, from a read inside the file | unreadable range | reads the same range 4 times in all; then it is damage |
 | anything else | error | fails, with nothing moved |
 
+- Until its RENAMEAT, a creation that meets a shortage or finds no room starts
+  again at its OPENAT of `log.tmp`, which empties the file: so no block is
+  written twice (decisions/blocks-never-rewritten).
 - An operation is made again after 10 ms, and then after twice as long each
   time, up to 1 s. A success starts the delays over.
 - An unreadable range is damage wherever it lies in the log, free slots
@@ -184,7 +187,8 @@ by one rule in every start mode (decisions/an-open-waits-for-resources):
   known. A range that reads whole but fails its checks is another matter: it
   is read a second time and then judged by F
   ([store-format.md](store-format.md) "Recovery").
-- While an operation waits, `waiting` in the status holds its errno. A
+- While an operation waits, `waiting` in the status holds its errno, `ENFILE`
+  when the engine has no free file slot. A
   replica that waits for room therefore says so, and names the files set
   aside, whose removal may give the room.
 - A replica that is stopping doesn't wait: the next wait ends the open with
