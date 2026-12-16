@@ -128,10 +128,14 @@ enum vsr_io_sqe_opcode {
                                   slot; each slot takes its own reference
                                   and the descriptors stay open; result:
                                   the count updated */
-    VSR_IO_SQE_PROVIDE         /* buffer_group; addr: vsr_io_buffer[length]:
+    VSR_IO_SQE_PROVIDE,        /* buffer_group; addr: vsr_io_buffer[length]:
                                   provided by the executor itself before the
                                   batch's other records; no completion on
                                   success */
+    VSR_IO_SQE_GETDENTS        /* fd: dir; addr: path; addr2: buffer, aligned
+                                  to 8; length: its bytes; offset: 0, or the
+                                  last entry's position; result: bytes of
+                                  vsr_io_dirent entries, 0 at the end */
 };
 
 enum vsr_io_sqe_flags {
@@ -178,6 +182,16 @@ struct vsr_io_sqe {
     uint16_t reserved16;
     int32_t fd2;
     uint64_t reserved;
+};
+
+/* One entry of a GETDENTS buffer, laid out as getdents64(2) writes it. The
+ * next one starts `length` bytes after it. */
+struct vsr_io_dirent {
+    uint64_t inode;
+    int64_t position; /* Where the entry after this one is read from. */
+    uint16_t length;
+    uint8_t type; /* DT_*, DT_UNKNOWN when the filesystem doesn't say. */
+    char name[];  /* NUL-terminated. */
 };
 
 enum vsr_io_cqe_flags {
@@ -231,6 +245,10 @@ enum vsr_io_buffer_ring_flags {
  * succeeds and one with provide()'s errno when it fails; it takes no flags
  * and never follows a LINK record (-EINVAL). The buffers array is read
  * during the call.
+ *
+ * GETDENTS is a third kind that io_uring has no operation for: the ring
+ * lists the directory itself, so submit_and_wait blocks while it is read. It
+ * completes once, takes no flags and never follows a LINK record (-EINVAL).
  *
  * All functions except wake are called only by the owner thread. Errors are
  * negative errno values. Registered files, buffer regions, and buffer rings

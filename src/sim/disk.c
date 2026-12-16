@@ -4,8 +4,10 @@
 
 #include "sim/sim.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -847,7 +849,8 @@ void vsr_sim_disk_start(struct vsr_sim_node *node, uint32_t index)
     case VSR_IO_SQE_RENAMEAT:
     case VSR_IO_SQE_UNLINKAT:
     case VSR_IO_SQE_MKDIRAT:
-    case VSR_IO_SQE_STATX: {
+    case VSR_IO_SQE_STATX:
+    case VSR_IO_SQE_GETDENTS: {
         uint32_t entry = 0;
 
         if ((sqe->flags & VSR_IO_SQE_FIXED_FILE) != 0) {
@@ -1329,6 +1332,83 @@ static int finish_statx(struct vsr_sim_node *node, const struct vsr_sim_op *op,
     return 0;
 }
 
+static uint32_t sorted_children(const struct vsr_sim_disk *disk,
+                                uint32_t parent, uint32_t *children)
+{
+    uint32_t count = 0;
+
+    for (uint32_t i = 1; i < disk->entries_count; ++i) {
+        const struct vsr_sim_entry *entry = disk->entries[i];
+        uint32_t at;
+
+        if (!entry->used || entry->removed || entry->parent != parent) {
+            continue;
+        }
+        at = count++;
+        while (at > 0 &&
+               strcmp(disk->entries[children[at - 1]]->name, entry->name) > 0) {
+            children[at] = children[at - 1];
+            --at;
+        }
+        children[at] = i;
+    }
+    return count;
+}
+
+/* The entries of a directory from a position, in name order; a position is
+ * an index in that order. */
+static int finish_getdents(struct vsr_sim_node *node,
+                           const struct vsr_sim_op *op, uint32_t start)
+{
+    const struct vsr_sim_disk *disk = &node->disk;
+    const struct vsr_io_sqe *sqe = &op->sqe;
+    const size_t header = offsetof(struct vsr_io_dirent, name);
+    unsigned char *buffer = vsr_sim_mutable(sqe->addr2);
+    size_t capacity = sqe->length < INT32_MAX ? sqe->length : INT32_MAX;
+    size_t used = 0;
+    struct lookup found;
+    uint32_t *children;
+    uint32_t count;
+    int error = lookup(disk, start, op->path, &found);
+
+    if (error != 0) {
+        return error;
+    }
+    if (found.entry == VSR_SIM_NONE) {
+        return -ENOENT;
+    }
+    if (!disk->entries[found.entry]->directory) {
+        return -ENOTDIR;
+    }
+    children = vsr_sim_alloc(sizeof(*children) * disk->entries_count);
+    count = sorted_children(disk, found.entry, children);
+    for (uint64_t at = sqe->offset; at < count; ++at) {
+        const struct vsr_sim_entry *entry = disk->entries[children[at]];
+        size_t name_size = strlen(entry->name) + 1;
+        /* Each entry starts at a multiple of 8, as the kernel pads them. */
+        size_t length = (header + name_size + 7) & ~(size_t)7;
+        struct vsr_io_dirent head;
+
+        if (length > capacity - used) {
+            if (used == 0) {
+                error = -EINVAL;
+            }
+            break;
+        }
+        memset(&head, 0, sizeof(head));
+        head.inode = children[at];
+        head.position = (int64_t)at + 1;
+        head.length = (uint16_t)length;
+        head.type = entry->directory ? DT_DIR : DT_REG;
+        memset(buffer + used, 0, length);
+        memcpy(buffer + used, &head, header);
+        memcpy(buffer + used + header, entry->name, name_size);
+        used += length;
+    }
+    free(children);
+    return error != 0 ? error : (int)used;
+}
+
 void vsr_sim_disk_finish(struct vsr_sim_node *node, uint32_t index)
 {
     struct vsr_sim *sim = node->world;
@@ -1391,6 +1471,9 @@ void vsr_sim_disk_finish(struct vsr_sim_node *node, uint32_t index)
             break;
         case VSR_IO_SQE_STATX:
             result = finish_statx(node, op, start, op->object);
+            break;
+        case VSR_IO_SQE_GETDENTS:
+            result = finish_getdents(node, op, start);
             break;
         default:
             result = -EINVAL;
@@ -1602,29 +1685,6 @@ int vsr_sim_file_corrupt(struct vsr_sim *sim, uint32_t node, const char *path,
         }
     }
     return 0;
-}
-
-static uint32_t sorted_children(const struct vsr_sim_disk *disk,
-                                uint32_t parent, uint32_t *children)
-{
-    uint32_t count = 0;
-
-    for (uint32_t i = 1; i < disk->entries_count; ++i) {
-        const struct vsr_sim_entry *entry = disk->entries[i];
-        uint32_t at;
-
-        if (!entry->used || entry->removed || entry->parent != parent) {
-            continue;
-        }
-        at = count++;
-        while (at > 0 &&
-               strcmp(disk->entries[children[at - 1]]->name, entry->name) > 0) {
-            children[at] = children[at - 1];
-            --at;
-        }
-        children[at] = i;
-    }
-    return count;
 }
 
 int vsr_sim_dir_count(const struct vsr_sim *sim, uint32_t node,
