@@ -2,7 +2,7 @@
 
 Covers: `src/checkpoint.c`, `src/checkpoint.h`
 Contract: `include/vsr.h`; docs/design/model.md "Storage and application state", "Membership and state availability"; docs/protocol.md "Checkpoints and immutable offers"; docs/vsr-api.md "Log and checkpoint transfer", "Application operations and failures"
-Tests: `tests/unit/inline_members.c`, `tests/integration/checkpoints.c`, `tests/integration/capture.c`, `tests/integration/snapshots.c`, `tests/integration/failures.c`, `tests/integration/lifecycle.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/recovery_coverage.c`, `tests/regression/transfer_anchor.c`, `tests/regression/trim_resend.c`, `tests/regression/witness_prefix.c`, `tests/regression/reply_restore.c`
+Tests: `tests/unit/inline_members.c`, `tests/integration/checkpoints.c`, `tests/integration/capture.c`, `tests/integration/snapshots.c`, `tests/integration/failures.c`, `tests/integration/lifecycle.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/recovery_coverage.c`, `tests/regression/transfer_anchor.c`, `tests/regression/trim_resend.c`, `tests/regression/witness_prefix.c`, `tests/regression/reply_restore.c`
 
 ## Purpose
 
@@ -243,7 +243,9 @@ built by `vsr_protocol_hard`, with the target role and
 STORE is emitted, the module raises `written_end`,
 `log_end` and `desired_commit` to match, and sets `hard_sequence` to the
 STORE's sequence. When it is safe, publication also
-drops cached entries at or below the checkpoint's op, moves `log_begin` to
+drops cached entries at or below the checkpoint's op, forgets a
+`proposed_boundary` there (that RECONFIGURE was discarded, because a member
+that applies a committed one has left the epoch), moves `log_begin` to
 `op + 1`, tells replication that history changed, and makes the restored
 client base current (`clients_stored`, `clients_sequence`). A witness then
 takes the witness role with `applied = 0` and finishes; a full replica goes
@@ -405,8 +407,8 @@ later are ignored.
   every operation through `vsr_protocol_emit` and `vsr_protocol_store`,
   and reads and writes the protocol state that describes the log:
   `log_begin`, `written_end`, `log_end`, `safe_sequence`,
-  `stable_commit`, the client base, `checkpoint_requested`, and the log
-  cache, whose entries it releases on eviction, TRIM and RESTORE.
+  `stable_commit`, `proposed_boundary`, the client base,
+  `checkpoint_requested`, and the log cache, whose entries it releases on eviction, TRIM and RESTORE.
   Pending results and the application fence hold capture and adoption
   back.
 - **Transition** ([transition.md](transition.md)). The transition engine

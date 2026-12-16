@@ -511,7 +511,9 @@ ID. Message bodies are those of docs/vsr-api.md.
   `recovery_before_boundary` (invariant 9: no recovery completes under an
   undecided boundary, whether it then commits or is discarded, in a steady
   epoch or inside a handoff, across a durable restart, and for a member that
-  the next group leaves out),
+  the next group leaves out; nor does a witness's under a committed one that it
+  hasn't been notified of; and a discarded boundary that the group has trimmed
+  holds nobody back),
   `learner_follows` and `learner_restart` (warming),
   `boundary_from_view_change` (invariant 12), `late_vote` (invariant 14:
   votes of runs that lost their state, with three and five members, and
