@@ -113,7 +113,8 @@ whose store records an unfinished quorum recovery resumes that recovery.
 A recovering replica contributes no vote to its own recovery: it needs
 responses from `n - f` other members. Missing durable storage under
 `VSR_START_RECOVER` also requires quorum recovery, and the replica stays
-nonvoting until that recovery completes; corruption fences the replica.
+nonvoting until that recovery completes, also when it first has to wait for a
+group that names it; corruption fences the replica.
 Neither case authorizes creation of a new cluster: `VSR_START_NEW` and
 `VSR_START_JOIN` require an empty store and fail with `VSR_FAILURE_IDENTITY`
 on an existing one. Replicated mode cannot recover from loss of all

@@ -76,7 +76,8 @@ transfer and the fetch server are in [transfer.md](transfer.md).
    best offer is that primary's. The replica stays owed a quorum recovery
    (`quorum_recovery`) until such a recovery completes. None completes in an
    epoch whose recovered log ends in a RECONFIGURE of that epoch, committed
-   or not.
+   or not. Every hard state records the debt (`recovery_owed`), and a learner
+   can owe one too (decisions/lost-learner-recovers-by-quorum).
 10. A replica becomes NORMAL after a transfer only once the selected log is
     stable to its end, the committed floor is stable, a full member has
     applied and stored client results through `applied_needed`, and a
@@ -280,7 +281,8 @@ the highest seen, and marks the hard state dirty. It has no election timer.
   goal `TARGET_RECOVERY` and `rebuild` set. A replica that is itself the
   primary of that view waits until its peers move to another view.
 
-On completion the replica clears `quorum_recovery`. If the epoch is
+On completion the replica clears `quorum_recovery`, and the NORMAL record it
+stores for that already says that nothing is owed. If the epoch is
 TRANSFERRING it hands the installation to the epoch module, as an epoch
 transfer does; otherwise it becomes NORMAL and acknowledges.
 
@@ -307,15 +309,18 @@ so the rule is what holds it.
 1. A recovered checkpoint is handed to `vsr_checkpoint_recover`, which
    starts its install on a full member; refusal fails the replica.
 2. RETIRED stays RETIRED, with replay off.
-3. A learner in a STEADY epoch starts a warm-up; a learner in an unfinished
-   installation restores toward TRANSITIONING. This comes before step 4
-   because a learner's WARMING state is recorded as a RECOVERING hard
-   state (`vsr_protocol_hard`).
-4. Replicated durability, or a RECOVERING record, starts quorum recovery.
-5. Otherwise boot restore runs toward the recorded state, with replay on.
+3. `quorum_recovery` is set under replicated durability, or when the record
+   says that a recovery is owed.
+4. A learner in a STEADY epoch starts a warm-up; a learner in an unfinished
+   installation restores toward TRANSITIONING. Either keeps what step 3 set.
+   This comes before step 5 because a learner's WARMING state is recorded as
+   a RECOVERING hard state (`vsr_protocol_hard`).
+5. Replicated durability, or a RECOVERING record, starts quorum recovery.
+6. Otherwise boot restore runs toward the recorded state, with replay on.
 
 `vsr_transition_boot_missing` runs when there is no store and marks the
-identity and hard state for writing: a seed epoch above zero instead
+identity and hard state for writing. A RECOVER start sets `quorum_recovery`,
+a JOIN start doesn't. A seed epoch above zero instead
 starts the hinted warm-up (see [transfer.md](transfer.md) "Discovery,
 catch-up and warming"), writing nothing yet; a JOIN start or a replica
 absent from its seed starts a warm-up; any other member starts quorum
@@ -352,7 +357,8 @@ The epoch module drives the handoff (see [epochs.md](epochs.md)). It calls:
 - `vsr_transition_epoch_recover`: a replica owing a quorum recovery that is
   a member of the learned epoch, with `f > 0` there, restarts recovery in
   that epoch, with the boundary as committed floor and replay off. It
-  returns false otherwise, and the single-donor transfer applies.
+  returns false otherwise, and the single-donor transfer applies; that
+  transfer doesn't clear the debt, which waits for a later epoch.
 - `vsr_transition_epoch(peer, boundary)`: start an epoch discovery at
   `peer`, state TRANSITIONING, floor at least the boundary, replay off, no
   election timer. It marks the hard state dirty and resets the fence.

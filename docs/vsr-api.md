@@ -49,23 +49,41 @@ are stable across membership changes and independent of transport addresses.
 | --- | --- | --- |
 | `NEW` | Common epoch-0 membership containing this replica; empty store | Establish the agreed genesis state and initialize storage |
 | `RECOVER` | A discovery seed; matching local store if available | Restore local state and perform quorum recovery when required; a replica absent from its group resumes warm-up |
-| `JOIN` | Known membership excluding this replica; empty store | Warm as `join_role` without voting; await logged admission |
+| `JOIN` | Known membership excluding this replica, which never voted in any group; empty store | Warm as `join_role` without voting; await logged admission |
 
 The first step starts asynchronous `LOAD_RECOVERY`. `NOT_FOUND` means no
 initialized store. `NEW` and `JOIN` latch `VSR_FAILURE_IDENTITY` on an
 existing store, as does `RECOVER` on a cluster, replica or durability mismatch;
 corruption latches `VSR_FAILURE_STORAGE`. Under `RECOVER` an absent store
 requires quorum recovery, never automatic bootstrap. Stale but internally
-valid state in replicated mode is only a recovery hint. A restart uses `RECOVER`, including during warm-up.
+valid state in replicated mode is only a recovery hint.
 The persisted hard-state role records whether application state is being
 maintained; it does not grant a vote to a replica absent from the membership.
-A restarted learner resumes nonvoting warm-up in that role; quorum recovery is
-for members. When no store survives (replicated mode, or a durable crash before
+A restarted learner resumes nonvoting warm-up in that role. When no store
+survives (replicated mode, or a durable crash before
 the first SYNC), a replica in the seed starts in its seed role; one absent from
 the seed warms up as `join_role`, or as a witness under `MEMBER_NONE`. A
 surviving store's persisted role takes precedence. Warm-up is continuous: a
 WARMING learner rediscovers the members it knows every heartbeat and catches up, or follows a later epoch, until a
 reconfiguration admits it.
+
+A replica that may have voted in any group restarts with `RECOVER`, whatever
+its seed, and never with `JOIN`. `JOIN` states that the replica never voted.
+The core believes it, and a false `JOIN` can lose a write that a client was told
+is OK. `RECOVER` without durable state states nothing, so the replica owes a
+quorum recovery: in the first group that names it and has `f > 0`, it votes only
+after `q` other members have answered it. Without durable state means an empty
+store, or any store under `VSR_REPLICATED`. `recovery_owed` in the hard state
+carries the debt across restarts. This holds for a learner restarted during warm-up too, even if
+no RECONFIGURE ever named it, because the core can't tell
+([open/learner-cannot-prove-it-never-voted](design/open/learner-cannot-prove-it-never-voted.md)).
+
+A RECONFIGURE that names more than `f` replicas owing a quorum recovery, with
+`f` of the new group, never finishes its handoff, and by then the old group takes
+no more writes. Nothing in the core refuses it. Count the learners that
+restarted without durable state among them. To keep a learner out of that
+number, start it with `JOIN` and an empty store before the RECONFIGURE, if it
+never voted in any group.
 A learned later epoch can be persisted before its boundary is locally present:
 only `HARD_RECOVERING` or `HARD_TRANSITIONING` with epoch phase `TRANSFERRING`
 permits `epoch.boundary > committed`. This records authenticated configuration
