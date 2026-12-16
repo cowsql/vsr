@@ -699,7 +699,9 @@ static void begin_discovery(struct vsr *v, uint64_t peer, bool warming)
     t->round = warming ? ROUND_WARM : ROUND_CATCHUP;
     t->discovery_peer = peer;
     t->retry_at = v->time_set ? v->now : VSR_NO_DEADLINE;
-    t->election_at = vsr_after(v, v->options.view_timeout_ns);
+    /* Only a catch-up elects: a learner has no vote. */
+    t->election_at =
+        warming ? VSR_NO_DEADLINE : vsr_after(v, v->options.view_timeout_ns);
     /* Missing messages do not invalidate an intact voting history. Persist a
      * view-change fence so a later durable restart retains that eligibility;
      * only state-loss recovery requires a quorum of other normal replicas.
@@ -789,6 +791,23 @@ static int receive_fetch(struct vsr *v, const struct vsr_message *message)
     return VSR_OK;
 }
 
+/* The payload budget of a waiting server slot's LOAD: the request's, less the
+ * manifest its reply carries, within what is free now. Zero while less than
+ * one command fits. */
+static uint64_t server_load_bytes(const struct vsr *v,
+                                  const struct state_server *server)
+{
+    const struct vsr_checkpoint *checkpoint =
+        transition_const(v)->offers[server->offer].state.checkpoint;
+    uint64_t bytes = server->request.max_bytes;
+    uint64_t available = vsr_protocol_available_bytes(v);
+    if (checkpoint != NULL)
+        bytes -= checkpoint->manifest.size;
+    if (available < bytes)
+        bytes = available;
+    return bytes < v->options.limits.command_bytes ? 0 : bytes;
+}
+
 static bool server_poll(struct vsr *v)
 {
     struct vsr_transition *t = transition(v);
@@ -801,15 +820,8 @@ static bool server_poll(struct vsr *v)
             if (server->retry_at != VSR_NO_DEADLINE &&
                 !expired(v, server->retry_at))
                 continue;
-            uint64_t manifest =
-                offer->state.checkpoint == NULL
-                    ? 0
-                    : offer->checkpoint.checkpoint.manifest.size;
-            uint64_t bytes = server->request.max_bytes - manifest;
-            uint64_t available = vsr_protocol_available_bytes(v);
-            if (available < bytes)
-                bytes = available;
-            if (bytes < v->options.limits.command_bytes)
+            uint64_t bytes = server_load_bytes(v, server);
+            if (bytes == 0)
                 continue;
             struct vsr_store_read read = {offer->state.revision.sequence,
                                           server->request.first,
@@ -1248,6 +1260,11 @@ static bool fetch_phase(struct vsr *v)
         return false;
     if (target->waiting && !expired(v, target->retry_at))
         return false;
+    /* A refused SEND asked the source nothing, so it cannot count as one more
+     * fetch that went unanswered. */
+    if (target->source != v->options.replica &&
+        !vsr_operation_available(v, VSR_OP_SEND, 0))
+        return false;
     if (target->waiting && target->source != v->options.replica &&
         (target->goal == TARGET_EPOCH || target->goal == TARGET_WARM)) {
         if (target->unanswered < TARGET_PATIENCE)
@@ -1460,8 +1477,6 @@ static bool view_poll(struct vsr *v)
     struct vsr_transition *t = transition(v);
     if (t->target.active || t->round != ROUND_VIEW || !hard_safe(v))
         return false;
-    if (expired(v, t->election_at))
-        return next_view(v);
     if (t->retry_at == VSR_NO_DEADLINE && v->time_set)
         t->retry_at = v->now;
     if (expired(v, t->retry_at)) {
@@ -1572,6 +1587,10 @@ static bool discovery_poll(struct vsr *v)
         return false;
     if (t->discovery_waiting && !expired(v, t->retry_at))
         return false;
+    /* The donor rotates only when the request can go out: a refused SEND has
+     * not asked the next one anything. */
+    if (!vsr_operation_available(v, VSR_OP_SEND, 0))
+        return false;
     if (t->discovery_waiting && t->round == ROUND_WARM)
         t->discovery_peer = warm_peer(v);
     if (t->discovery_waiting && t->round == ROUND_EPOCH)
@@ -1592,6 +1611,14 @@ static bool discovery_poll(struct vsr *v)
     return true;
 }
 
+/* A learner that neither transfers, discovers nor restores. */
+static bool warm_idle(const struct vsr *v)
+{
+    const struct vsr_transition *t = transition_const(v);
+    return v->status.state == VSR_STATE_WARMING && t->round == ROUND_NONE &&
+           !t->target.active && !t->boot_restore;
+}
+
 /* Warm-up is continuous: an idle learner periodically rediscovers the
  * membership it knows and catches up to the latest committed position, or
  * is redirected to a later epoch, so the transfer at admission stays small.
@@ -1600,8 +1627,7 @@ static bool discovery_poll(struct vsr *v)
 static bool warm_poll(struct vsr *v)
 {
     struct vsr_transition *t = transition(v);
-    if (v->status.state != VSR_STATE_WARMING || t->round != ROUND_NONE ||
-        t->target.active || t->boot_restore || !v->time_set)
+    if (!warm_idle(v) || !v->time_set)
         return false;
     if (t->warm_at == VSR_NO_DEADLINE) {
         t->warm_at = vsr_after(v, v->options.heartbeat_ns);
@@ -1611,6 +1637,50 @@ static bool warm_poll(struct vsr *v)
         return false;
     begin_discovery(v, v->status.primary, true);
     return true;
+}
+
+/* The round's retry timer counts while its poll would resend: the hard state
+ * lets the round talk, nothing is selected yet, and, for a discovery, whose
+ * retry is one SEND, a request is out and another could be issued. */
+static bool round_retries(const struct vsr *v)
+{
+    const struct vsr_transition *t = transition_const(v);
+    if (t->target.active)
+        return false;
+    switch (t->round) {
+    case ROUND_VIEW:
+    case ROUND_RECOVERY:
+        return hard_safe(v);
+    case ROUND_CATCHUP:
+    case ROUND_WARM:
+    case ROUND_EPOCH:
+        return t->discovery_waiting &&
+               (hard_safe(v) || t->uninitialized_hint) &&
+               vsr_operation_available(v, VSR_OP_SEND, 0);
+    default:
+        return false;
+    }
+}
+
+/* A catch-up, and a transfer after a view change, elect at any time; a view
+ * round that has selected nothing elects once its hard state is safe. */
+static bool round_elects(const struct vsr *v)
+{
+    const struct vsr_transition *t = transition_const(v);
+    if (t->target.active &&
+        (t->target.goal == TARGET_PRIMARY || t->target.goal == TARGET_BACKUP))
+        return true;
+    return t->round == ROUND_CATCHUP ||
+           (t->round == ROUND_VIEW && !t->target.active && hard_safe(v));
+}
+
+/* A NORMAL backup that stops hearing its primary starts the next view. */
+static bool backup_elects(const struct vsr *v)
+{
+    const struct vsr_protocol *p = vsr_protocol_const(v);
+    return v->status.state == VSR_STATE_NORMAL &&
+           !transition_const(v)->target.active && p->self != VSR_INDEX_NONE &&
+           v->status.primary != v->options.replica;
 }
 
 static bool start_view_poll(struct vsr *v)
@@ -1728,14 +1798,8 @@ bool vsr_transition_poll(struct vsr *v)
     }
     if (boot_restore_poll(v) || target_poll(v))
         return true;
-    if (expired(v, t->election_at) &&
-        (t->round == ROUND_CATCHUP ||
-         (t->target.active && (t->target.goal == TARGET_PRIMARY ||
-                               t->target.goal == TARGET_BACKUP))))
-        return next_view(v);
-    if (v->status.state == VSR_STATE_NORMAL && !t->target.active &&
-        p->self != VSR_INDEX_NONE && v->status.primary != v->options.replica &&
-        expired(v, p->election_at))
+    if ((expired(v, t->election_at) && round_elects(v)) ||
+        (expired(v, p->election_at) && backup_elects(v)))
         return next_view(v);
     return view_poll(v) || recovery_poll(v) || discovery_poll(v) ||
            warm_poll(v) || start_view_poll(v) || recover_response_poll(v) ||
@@ -2150,29 +2214,38 @@ void vsr_transition_complete(struct vsr *v, struct vsr_operation *operation,
     }
 }
 
+static void earliest(uint64_t *result, uint64_t at, bool counts)
+{
+    if (at < *result && counts)
+        *result = at;
+}
+
+/* The timers the poll would act on if they expired now, under the conditions
+ * it checks itself (docs/design/decisions/deadline-means-work.md). */
 uint64_t vsr_transition_deadline(const struct vsr *v)
 {
     const struct vsr_transition *t = transition_const(v);
     uint64_t result = VSR_NO_DEADLINE;
     if (!t->enabled)
         return result;
-    if (t->round != ROUND_NONE)
-        result = t->retry_at;
-    if ((t->round == ROUND_VIEW || t->round == ROUND_CATCHUP ||
-         t->target.active) &&
-        t->election_at < result)
-        result = t->election_at;
-    if (t->target.active && t->target.waiting && t->target.retry_at < result)
-        result = t->target.retry_at;
-    if (t->warm_at < result)
-        result = t->warm_at;
+    earliest(&result, t->retry_at, round_retries(v));
+    earliest(&result, t->election_at, round_elects(v));
+    earliest(&result, vsr_protocol_const(v)->election_at, backup_elects(v));
+    earliest(&result, t->target.retry_at,
+             t->target.active && t->target.waiting &&
+                 vsr_operation_available(v, VSR_OP_SEND, 0));
+    earliest(&result, t->warm_at, warm_idle(v) && hard_safe(v));
     for (uint32_t i = 0; i < v->options.limits.transfers; i++) {
-        if (t->offers[i].used && t->offers[i].references == 0 &&
-            t->offers[i].expires < result)
-            result = t->offers[i].expires;
-        if (t->servers[i].phase == SERVER_LOAD &&
-            t->servers[i].retry_at < result)
-            result = t->servers[i].retry_at;
+        const struct retained_offer *offer = &t->offers[i];
+        const struct state_server *server = &t->servers[i];
+        earliest(&result, offer->expires,
+                 offer->used && offer->references == 0);
+        if (server->phase == SERVER_LOAD) {
+            uint64_t bytes = server_load_bytes(v, server);
+            earliest(&result, server->retry_at,
+                     bytes != 0 &&
+                         vsr_operation_available(v, VSR_OP_LOAD, bytes));
+        }
     }
     return result;
 }

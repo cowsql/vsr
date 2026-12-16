@@ -478,8 +478,9 @@ later are ignored.
 - `tests/integration/capture.c`: hints deferred by APPLY, read and replay
   fences, coalesced, interval and genesis capture, witnesses ignoring
   hints, CAPTURE retry and corruption, inconsistent CAPTURE results,
-  manifests at their limits, capture across an epoch boundary, and
-  deferral under capacity pressure.
+  manifests at their limits, capture across an epoch boundary, deferral
+  under capacity pressure, and advertisements that go on while a capture is
+  deferred.
 - `tests/integration/snapshots.c`: the joint snapshot operations end to end
   with real engines on both sides of a FETCH.
 - `tests/integration/failures.c`: DROP retry, and FETCH unavailability

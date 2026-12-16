@@ -644,7 +644,8 @@ void vsr_epochs_complete(struct vsr *v, struct vsr_operation *operation,
 
 uint64_t vsr_epochs_deadline(const struct vsr *v)
 {
-    return epochs_const(v)->retry_at;
+    const struct vsr_epochs *e = epochs_const(v);
+    return e->stage == EPOCH_IDLE ? VSR_NO_DEADLINE : e->retry_at;
 }
 
 void vsr_epochs_stop(struct vsr *v)

@@ -721,6 +721,68 @@ static void capacity_deferral(void)
     mem_cluster_destroy(cluster);
 }
 
+static size_t count_advertisements(struct mem_node *node)
+{
+    size_t count = 0;
+    for (size_t i = 0; i < mem_node_effects(node); i++) {
+        const struct vsr_op *operation = mem_node_effect(node, i);
+        if (operation->type == VSR_OP_SEND &&
+            ((const struct vsr_message *)operation->data)->type ==
+                VSR_MSG_CHECKPOINT)
+            count++;
+    }
+    return count;
+}
+
+/* docs/protocol.md: "A witness can trim through position `k` only after f + 1
+ * full members ... advertise retained checkpoints at or beyond `k`", so a
+ * capture that waits for capacity holds no advertisement back. The primary has
+ * published op 1 and applied op 2, and three more commands whose STORE is held
+ * pin what the capture's baseline needs, with no cached entries that would
+ * restore it. It still advertises op 1 to both peers every heartbeat_ns. */
+static void deferral_keeps_advertising(void)
+{
+    enum { HEARTBEAT = 10 };
+    const struct vsr_member members[] = {{1, VSR_MEMBER_FULL, 0},
+                                         {2, VSR_MEMBER_FULL, 0},
+                                         {3, VSR_MEMBER_WITNESS, 0}};
+    const struct vsr_membership membership = {0, members, 3, 1};
+    const struct schedule held = {UINT64_C(1) << VSR_OP_STORE};
+    struct mem_cluster *cluster = mem_cluster_create();
+    struct mem_node *nodes[3];
+    struct trace traces[3] = {{0}};
+    for (uint32_t i = 0; i < 3; i++) {
+        struct vsr_options options = mem_options((uint64_t)i + 1, &membership);
+        options.limits.transfers = 1;
+        options.limits.input_leases = options.limits.transfers + 8u;
+        nodes[i] = mem_cluster_add(cluster, &options);
+    }
+    time_all(nodes, 3, 0);
+    run(cluster, nodes, 3, traces);
+    submit(nodes[0], 1);
+    run(cluster, nodes, 3, traces);
+    hint(nodes[0]);
+    run(cluster, nodes, 3, traces);
+    assert_checkpoint(nodes[0], 1);
+    submit(nodes[0], 2);
+    run(cluster, nodes, 3, traces);
+    for (uint64_t number = 3; number <= 5; number++)
+        submit(nodes[0], number);
+    hint(nodes[0]);
+    drive(cluster, nodes, 3, &held, traces);
+    CHECK(healthy(nodes[0]).applied == 2 && traces[0].captures == 1);
+    for (uint64_t now = 1; now <= 6 * HEARTBEAT; now++) {
+        time_all(nodes, 3, now);
+        CHECK(count_advertisements(nodes[0]) ==
+              (now % HEARTBEAT == 0 ? 2u : 0u));
+        drive(cluster, nodes, 3, &held, traces);
+        CHECK(healthy(nodes[0]).applied == 2 && traces[0].captures == 1);
+    }
+    run(cluster, nodes, 3, traces);
+    CHECK(traces[0].captures == 2 && healthy(nodes[0]).checkpoint_op > 1);
+    mem_cluster_destroy(cluster);
+}
+
 int main(void)
 {
     hint_deferred_by_fence(FENCE_APPLY);
@@ -739,5 +801,6 @@ int main(void)
     manifest_at_limits();
     capture_across_boundary();
     capacity_deferral();
+    deferral_keeps_advertising();
     return 0;
 }

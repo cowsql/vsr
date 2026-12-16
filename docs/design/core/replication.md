@@ -412,7 +412,8 @@ stored but not yet safe can fence the replica
   primary that trimmed below it.
 - `tests/integration/clients.c`: the reply table, conflicting retries before
   and after restart, ordering, routing, boundary BUSY, client queries,
-  shared routes, payload backpressure and `batch_delay_ns`.
+  shared routes, payload backpressure and `batch_delay_ns`, whose deadline
+  is not reported while no operation slot is free.
 - `tests/integration/failures.c`: each load status and inconsistent load
   result, boot load retry, absent store and identity mismatch.
 - `tests/integration/lifecycle.c`: every operation reached through protocol
