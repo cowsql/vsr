@@ -10442,6 +10442,7 @@ static void test_write_order(void)
     uint64_t sync_op;
     uint32_t first;
 
+    c.inflight_writes = 4;
     harness_open(&c);
     harness_start(VSR_START_NEW);
     expect_completion(submit(txn_append(1, 4, 128)), VSR_IO_OK);
@@ -10463,6 +10464,7 @@ static void test_write_order(void)
     h.now += WAIT_MIN;
     harness_poll();
     CHECK(harness_prepare() == 1);
+    CHECK(harness_prepare() == 0); /* The third goes after it. */
     write_fails(pending_of(VSR_IO_SQE_WRITE), -ENOSPC, 0);
     CHECK(h.now == start + WAIT_MIN && h.store->written == 2);
     harness_run();
@@ -10629,6 +10631,57 @@ static bool load_one(uint64_t sequence)
     return disk.reads > reads;
 }
 
+/* The flush that was to free a slot fails: the disk may have lost the
+ * superblock that names the new start segment, so the slot waits for that
+ * superblock to be written again, where it was, and flushed. Meanwhile a crash
+ * finds the older superblock and the log whole. */
+static void test_freeing_flush_again(void)
+{
+    for (uint32_t crash = 0; crash < 2; ++crash) {
+        struct config c = freeing_config(VSR_IO_SYNC_FDATASYNC);
+        const struct txn *t = freeing_setup(&c);
+        uint64_t superblock_at;
+        uint64_t op;
+        uint32_t at;
+
+        CHECK(harness_prepare() == 1);
+        at = pending_of(VSR_IO_SQE_WRITE);
+        superblock_at = h.pending[at].sqe.offset;
+        CHECK(superblock_at < 2 * BLOCK);
+        harness_complete(at);
+        op = submit(t);
+        CHECK(harness_prepare() == 1);
+        harness_complete_with(pending_of(VSR_IO_SQE_FSYNC), -EIO);
+        CHECK(h.store->segments[0].phase == VSR_IO_SEGMENT_FREEING);
+        CHECK(h.store->stores_count == 1);
+        if (crash != 0) {
+            disk_crash(true);
+            harness_open_keep(&c, true);
+            (void)open_load(VSR_START_RECOVER);
+            harness_run();
+            if (vsr_io_store_base_wanted(h.store, NULL, NULL)) {
+                feed_base();
+                harness_run();
+            }
+            CHECK(h.store->state == VSR_IO_STORE_READY);
+            CHECK(h.store->damaged == VSR_IO_STORE_NOT_DAMAGED);
+            CHECK(h.store->segments[0].number == 1);
+            harness_close();
+            continue;
+        }
+        harness_poll();
+        h.now = vsr_io_store_deadline(h.store);
+        run_but(VSR_IO_SQE_FSYNC);
+        CHECK(disk.dirty[superblock_at / BLOCK] != 0);
+        CHECK(h.store->segments[0].phase == VSR_IO_SEGMENT_FLUSHING);
+        expect_no_completion();
+        harness_run();
+        expect_completion(op, VSR_IO_OK);
+        CHECK(h.store->current == 0);
+        harness_close();
+    }
+}
+
 /* While no flush succeeds, the ring goes round no further than the last good
  * one: a STORE that would overwrite a byte no flush covered is held, what no
  * flush covered is read from the ring and the rest from the disk. The failed
@@ -10701,7 +10754,25 @@ static void test_flush_ring(void)
              run_but(VSR_IO_SQE_FSYNC)) {
             h.now = vsr_io_store_deadline(store);
         }
-        harness_complete(pending_of(VSR_IO_SQE_FSYNC));
+        if (early) {
+            /* A load of ops 1 to 4: the first left the ring. The third is
+             * written, but the flush that fails takes it from the disk
+             * before the read is served. */
+            const struct vsr_loaded *loaded;
+            uint32_t lease = NONE;
+            uint64_t op = load_log(store->readable, 1, 5, 4,
+                                   limits.message_bytes);
+
+            CHECK(store->written == store->readable && flushed == 2);
+            CHECK(harness_prepare() == 1);
+            harness_complete(pending_of(VSR_IO_SQE_FSYNC));
+            harness_complete(pending_of(VSR_IO_SQE_READ));
+            loaded = expect_loaded(op, VSR_IO_OK, &lease);
+            CHECK(loaded->count == 2 && loaded->next == 3);
+            release_lease(lease);
+        } else {
+            harness_complete(pending_of(VSR_IO_SQE_FSYNC));
+        }
         harness_poll();
         h.now = vsr_io_store_deadline(store);
         harness_poll();
@@ -10709,6 +10780,8 @@ static void test_flush_ring(void)
         at = pending_of(VSR_IO_SQE_WRITE);
         CHECK(at != NONE && h.pending[at].sqe.length <= limit);
         CHECK(!early || h.pending[at].sqe.length == limit);
+        harness_complete(at);
+        CHECK(!early || store->written == flushed); /* Its last is to come. */
         disk.fail_times = 0;
         harness_run();
         expect_completion(held, VSR_IO_OK);
@@ -10968,6 +11041,8 @@ static void test_store_waits_for_slot(void)
             CHECK(completion.status == VSR_IO_OK && completion.lease != NONE);
             release_lease(completion.lease);
         }
+        /* At once: nothing else may come. */
+        CHECK(h.store->segments[0].phase == VSR_IO_SEGMENT_FREEING);
         harness_run();
         expect_completion(op, VSR_IO_OK);
         CHECK(h.store->current == 0 && h.store->slots == 2);
@@ -13022,6 +13097,7 @@ int VSR_STORE_TESTS_MAIN(int argc, char **argv)
     RUN(test_write_order);
     RUN(test_flush_again);
     RUN(test_flush_delays);
+    RUN(test_freeing_flush_again);
     RUN(test_flush_ring);
     RUN(test_write_behind_failing);
     RUN(test_growth_again);
