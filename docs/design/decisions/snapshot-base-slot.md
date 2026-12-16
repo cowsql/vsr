@@ -11,9 +11,9 @@ Formerly: 106, 117
   the base's slot, and closing the module, set it to -1.
 - A recovery load's merge applies in `base_end`, so the anchor is the base
   at once.
-- The module keeps open the directory, the base, the latest capture, and
-  the pending base: a file loaded for a held RESTORE or PUBLISH, until the
-  store packs it.
+- The module keeps open the base, the latest capture, and the pending
+  base: a file loaded for a held RESTORE or PUBLISH, until the store packs
+  it.
 - It closes every other kept slot with a RELEASE job, while no store cold
   read is in flight. The capture writer's own cold read is not counted
   (open/snapshot-capture-reads-current-base-slot).

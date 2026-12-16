@@ -151,10 +151,11 @@ restart safety comes from quorum recovery instead of a mandatory flush.
 
 STORE completion establishes readability. SYNC establishes a durable transaction
 prefix; out-of-order completions cannot create holes in either frontier.
-In durable mode dependent actions wait for both, and a checkpoint's
-SNAPSHOT_SYNC precedes its publication. In replicated mode the core issues
-neither SYNC nor SNAPSHOT_SYNC, and dependent actions wait for STORE
-completion alone. Group commit and pipelining can satisfy many
+In durable mode dependent actions wait for both. In replicated mode the core
+issues no SYNC, and dependent actions wait for STORE completion alone. In both
+modes a checkpoint's SNAPSHOT_SYNC precedes its publication, so whatever
+revision a crash brings back names a snapshot that is on media; no commit
+waits for it. Group commit and pipelining can satisfy many
 prerequisites with one synchronization. A completed result is stored before its
 successful reply; deterministic replay can reconstruct it from the durable
 checkpoint and committed log without requiring a separate result flush.

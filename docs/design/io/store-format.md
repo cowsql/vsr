@@ -383,6 +383,11 @@ A FETCH writes `clients-<id>.tmp` (`O_CREAT | O_TRUNC`), checks it as it
 streams in, and renames it to `clients-<id>`. A fetch that fails unlinks
 the `.tmp` file.
 
+**On media.** A clients file and its name are synced before the PUBLISH or
+RESTORE that names it is written. The file is unlinked only once the log
+on media no longer needs it (decisions/checkpoint-media-order). Whatever
+revision a crash brings back, the file its anchor names is whole.
+
 **Reading.** A base load or a fetch reads the file in order and checks
 each part:
 
@@ -409,27 +414,34 @@ is `CORRUPT`, never an empty table (decisions/base-files).
 Recovery rebuilds every index by scanning the log, which holds no index
 records (decisions/recovery-by-full-scan).
 
-`vsr_io_store_open` first opens `log` with OPENAT into an engine file slot.
-The flags are `O_RDWR`, plus `O_DIRECT` when `direct_io` is set and
-`O_DSYNC` in DSYNC mode. Each step below is one executor record.
+`vsr_io_store_open` first opens the replica's directory, then `log`, each
+with an OPENAT into an engine file slot. The log's flags are `O_RDWR`,
+plus `O_DIRECT` when `direct_io` is set and `O_DSYNC` in DSYNC mode. Each
+step below is one executor record.
 `prepare_recovery` issues them one at a time and passes straight through
 the stages that need no I/O (`enum recovery_stage`).
 
 **A missing log** (`ENOENT`) is created. Under RECOVER the RECOVERY load
 completes `NOT_FOUND` at once, and the STOREs of a warm-up are held until
 the store is READY. Under NEW and JOIN the load completes `NOT_FOUND`
-when the store is READY (decisions/recover-missing-log). Creation runs in
-this order:
+when the store is READY (decisions/recover-missing-log). Creation makes
+the log under the name `log.tmp`, so that `log` is never half a log
+(decisions/log-created-aside). It runs in this order:
 
-1. OPENAT with `O_CREAT | O_EXCL` and the flags above.
+1. OPENAT of `log.tmp` with `O_CREAT | O_TRUNC` and the flags above.
 2. FALLOCATE, one slot at a time up to `segments`; the first also covers
    the two superblock blocks.
 3. Both superblocks, in one write.
 4. The first segment's header in slot 0, with STATE clear.
-5. In FDATASYNC mode, a flush issued after the header's write.
+5. In both sync modes, an FSYNC of the file once the header's write is
+   over.
+6. RENAMEAT of `log.tmp` to `log`.
+7. An FSYNC of the directory. (Its own name is the application's to make
+   durable.)
 
 The store is then READY. Any error during creation fences it with
-`FAILED`, and so does an error from the first OPENAT other than `ENOENT`.
+`FAILED`, and so does an error from the directory's OPENAT, or from the
+log's other than `ENOENT`.
 
 **An existing log** is recovered under every start mode
 (decisions/stray-store-files). The core itself rejects a recovered row
@@ -551,8 +563,10 @@ under NEW or JOIN, and a log with no records recovers as `NOT_FOUND`
    is written with the new run, the file's slot count, the unchanged start
    segment and `durable_floor` equal to the recovered sequence. In
    FDATASYNC mode it is flushed again, so the new run is on media before
-   any record carries it (decisions/recovery-flush-and-resume). A failed
-   flush or write is `FAILED`.
+   any record carries it (decisions/recovery-flush-and-resume). Last, in
+   both modes, an FSYNC of the directory puts the log's name on media,
+   which the process that created it may not have done
+   (decisions/log-created-aside). A failed flush or write is `FAILED`.
 10. **Ready.** The store becomes READY. The RECOVERY load completes
     `NOT_FOUND` when the log has no records. Otherwise it completes with
     `vsr_recovered{identity, sequence, log_begin, log_end, hard, anchor or
@@ -644,9 +658,9 @@ slot (open/store-slot-fail-transient-holds).
 - **The core.** It takes the RECOVERY load's row and its sequence as its
   durable prefix, and rejects a row it cannot start from
   (`docs/vsr-api.md` "Indexed storage").
-- **The executor.** The store reaches the file only through executor
-  records (OPENAT, STATX, FALLOCATE, READ, WRITE, FSYNC), whose lengths
-  are 32 bits.
+- **The executor.** The store reaches its files only through executor
+  records (OPENAT, STATX, FALLOCATE, READ, WRITE, FSYNC, RENAMEAT), whose
+  lengths are 32 bits.
 
 ## Failure handling
 

@@ -440,8 +440,8 @@ snapshot module a serve, a writer or a reader). A snapshot module closed
 by a detach that the store then refuses stays closed, and the next
 detach finds it so. Then detach:
 
-1. queues the clear of the log's slot (the snapshot module queued the
-   directory's and its files');
+1. queues the clear of the log's slot and the directory's (the snapshot
+   module queued its files');
 2. frees the leases of the queued MESSAGEs and completions, empties the
    caller's two rings without a RELEASE op, and frees every engine lease
    left;

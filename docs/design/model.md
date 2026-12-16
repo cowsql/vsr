@@ -103,7 +103,7 @@ Durability policy is fixed for the cluster:
 | Policy | Before relying on local safety state | After restart |
 | --- | --- | --- |
 | `VSR_DURABLE` | Store and synchronize the necessary state | Recover a complete durable prefix, rebuild application state, and resume the recorded protocol state |
-| `VSR_REPLICATED` | Keep state in the readable logical store; the core issues no `SYNC` or `SNAPSHOT_SYNC` | Obtain fresh recovery responses from a quorum of other replicas, including the primary of the highest reported view |
+| `VSR_REPLICATED` | Keep state in the readable logical store; the core issues no `SYNC` | Obtain fresh recovery responses from a quorum of other replicas, including the primary of the highest reported view |
 
 Every replica must use the same policy. The core checks only that a recovered
 store was written under the policy, cluster, and replica it starts with; a
@@ -143,10 +143,12 @@ a `CHECKPOINT` hint or every `checkpoint_interval` applied operations. A capture
 that meets too few free resources is deferred until they return, and a failed
 capture is retried after `retry_ns`. Capture briefly fences application
 mutation; copying, transfer, and persistence proceed asynchronously afterwards.
-A checkpoint is published only after its contents are complete, and under
-`VSR_DURABLE` only after `SNAPSHOT_SYNC` succeeds. The log prefix it covers is
+A checkpoint is published or restored only after its contents are complete and
+`SNAPSHOT_SYNC` has succeeded, under both policies. The log prefix it covers is
 trimmed only after the publishing transaction is readable under
-`VSR_REPLICATED`, or synchronized under `VSR_DURABLE`.
+`VSR_REPLICATED`, or synchronized under `VSR_DURABLE`. The snapshot it replaces
+is deleted only once that transaction is on media, under both policies: until
+then a crash can bring back the older revision that names it.
 Installing a checkpoint selects a matching store base without weakening current
 view or epoch fences, then restores the application and replays its suffix.
 Restoration retains validated suffix entries by reference, so transaction size

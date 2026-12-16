@@ -78,6 +78,9 @@ It is a sans-IO planner, like the rest of the I/O layer:
     reads the versions valid at its sequence instead.
 13. **A non-OK STORE completion fences the store.** From then on every op
     completes `FAILED`.
+14. **A `READY` store has its log's name on media.** A `log` appears in the
+    directory only whole and flushed, and every open fsyncs the directory
+    before `READY` (decisions/log-created-aside).
 
 ## How it works
 
@@ -124,11 +127,11 @@ metadata region holds, in this order:
 - the held STORE, SYNC and LOAD queues (`operations` each) and the load
   references (`operations * batch_entries`);
 - the completion ring;
-- the copies of the logical state, and the log path (4096 bytes). The copies
-  are one `vsr_shape_epoch` for the hard state, then a
-  `vsr_shape_checkpoint` for the anchor and `manifest_bytes` for the manifest
-  copied out of the log record; the record's spare spans cover the anchor's
-  second span and its padding.
+- the copies of the logical state, and the paths of `log` and `log.tmp`
+  (4096 bytes each). The copies are one `vsr_shape_epoch` for the hard
+  state, then a `vsr_shape_checkpoint` for the anchor and `manifest_bytes`
+  for the manifest copied out of the log record; the record's spare spans
+  cover the anchor's second span and its padding.
 
 The tail region is the ring (`cache_bytes`) followed by the two
 superblock blocks, aligned to the block or 4 KiB, whichever is larger. It
@@ -166,21 +169,24 @@ The engine opens the store when the core issues its RECOVERY LOAD
 unless it is `CLOSED`, and the engine completes a second RECOVERY LOAD
 `FAILED` itself. The states are:
 
-- `OPENING`: an OPENAT of `<path>/log` into a registered file slot. An
-  existing log goes to `RECOVERING`, a missing one (`ENOENT`) to
-  `CREATING`. Any other error, a path too long or no free file slot
-  fences.
-- `CREATING`: an OPENAT with `O_CREAT | O_EXCL`, then one FALLOCATE per
-  slot up to `segments` (the first one also covers the superblocks), then
-  both superblocks in one write with a random nonzero generation, then
-  the first segment's header through the write planner. A failure of any
-  of these fences. In FDATASYNC mode a flush follows the header. The store
-  is then `READY`, and a NEW or JOIN's RECOVERY load completes
+- `OPENING`: an OPENAT of the directory, then one of `<path>/log`, each
+  into a registered file slot. The directory's (`dir_slot`) stays open
+  until the detach. An existing log goes to `RECOVERING`, a missing one
+  (`ENOENT`) to `CREATING`. Any other error, a path too long or no free
+  file slot fences.
+- `CREATING`: the log is made as `<path>/log.tmp`
+  (decisions/log-created-aside): an OPENAT with `O_CREAT | O_TRUNC`, one
+  FALLOCATE per slot up to `segments` (the first one also covers the
+  superblocks), both superblocks in one write with a random nonzero
+  generation, the first segment's header through the write planner, then
+  an FSYNC. A RENAMEAT gives it the name `log`, and an FSYNC of the
+  directory puts that name on media. A failure of any of these fences. The
+  store is then `READY`, and a NEW or JOIN's RECOVERY load completes
   `NOT_FOUND`. A RECOVER of a missing log completes `NOT_FOUND` at once
   and creates the log behind it (decisions/recover-missing-log).
 - `RECOVERING`: recovery of an existing log, under every start mode
-  ([store-format.md](store-format.md) "Recovery"). It ends `READY` or
-  fenced.
+  ([store-format.md](store-format.md) "Recovery"). It fsyncs the directory
+  too, and ends `READY` or fenced.
 - `READY`: serving.
 - `FAILED`: fenced.
 
@@ -191,9 +197,9 @@ every op completes `FAILED` at once.
 
 `vsr_io_store_close` returns `EBUSY` while a write, a flush, a superblock
 write, a file operation, a cold read or a recovery read is in flight.
-Otherwise it releases a recovery slab, forgets the file slot and marks
-the store `CLOSED`. It drops queued ops without a completion: detach
-closes the store only once none is queued.
+Otherwise it releases a recovery slab, forgets the two file slots, which
+the detach clears, and marks the store `CLOSED`. It drops queued ops
+without a completion: detach closes the store only once none is queued.
 
 ### Packing
 
@@ -327,7 +333,6 @@ order, and `durable` becomes the largest sequence acknowledged.
 - **The store's own flush** (`flush_request`, FDATASYNC only) is issued as
   soon as none is out, without waiting for `flush_target`. It is asked
   for:
-  - by creation, after the first header;
   - by freeing, after a superblock write;
   - by a completed superblock write that raised the floor, while `READY`;
   - by a STORE held for a slot, while a RECLAIM or base term waits for
@@ -343,6 +348,11 @@ order, and `durable` becomes the largest sequence acknowledged.
   last advanced, poll arms `flush_interval_ns`. If still no record was
   packed when it expires, a superblock write carries the new floor. A
   record packed meanwhile carries it in its `flushed` field instead.
+
+`vsr_io_store_media` says whether a sequence is on media: `OK` once
+`durable_now` reaches it, `RETRY` before that, and `FAILED` when the store
+is fenced or memory-only and will never write it. The snapshot module asks
+it before it carries out a DROP (decisions/checkpoint-media-order).
 
 Poll runs the sync delay, the write-behind interval and the idle floor
 only while `READY`. In durable mode the sync delay is armed on the
@@ -525,7 +535,9 @@ A CLIENT record whose id is not the load's is `CORRUPT`.
     capture calls;
   - loads base files through the base calls;
   - keeps `base_slot` on the current base file
-    (decisions/snapshot-base-slot).
+    (decisions/snapshot-base-slot);
+  - fsyncs the directory through `dir_slot`, and holds a DROP on
+    `vsr_io_store_media`.
 - **Codec** (`src/io/codec.c`): encodes and decodes records, segment
   headers, superblocks and client records, and gives the record limit.
 - **Core**: the storage contract in `docs/vsr-api.md`. The core names its
@@ -544,9 +556,9 @@ A CLIENT record whose id is not the load's is `CORRUPT`.
   contradicts, `FAILED` for a full index or table or a slot it finds no
   way to free. The store fences, since a non-OK STORE fences the replica
   (`vsr.h`).
-- **File operations**: a failed OPENAT, creation FALLOCATE or growth
-  FALLOCATE fences under either `on_write_error` policy
-  (open/store-growth-failure-fences).
+- **File operations**: a failed OPENAT, RENAMEAT, FSYNC of the directory,
+  creation FALLOCATE or growth FALLOCATE fences under either
+  `on_write_error` policy (open/store-growth-failure-fences).
 - **Write errors**: a negative or short record write, a negative
   superblock write, or a failed flush (decisions/no-split-writes).
   - Under FENCE, or while the log is being created, the store fences.
