@@ -631,7 +631,8 @@ A CLIENT record whose id is not the load's is `CORRUPT`.
   core's log cache while the ring wraps, with every STORE going on.
 - `tests/integration/crash_points.c` crashes a replica at each record its
   engine submits and at each completion, in both durability and both sync
-  modes. A restart recovers at least what an `OK` SYNC or a flush covered.
+  modes. A restart over a whole log recovers at least what an `OK` SYNC or a
+  flush covered.
 - `tests/integration/uring_faults.c` fails a backup's record writes over
   real rings under CONTINUE. It checks that the group still commits and
   that the replica recovers.
