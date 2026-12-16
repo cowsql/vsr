@@ -13,9 +13,7 @@ never splits or resubmits one. `vsr_io_store_check` requires:
   bytes.
 
 A write or superblock completion that is short or negative is a write
-error, and so is a failed flush (a short superblock completion is not
-yet treated so: open/store-short-superblock-write). It is handled by
-`on_write_error`:
+error, and so is a failed flush. It is handled by `on_write_error`:
 
 - FENCE: the store fences.
 - CONTINUE, meant for replicated mode: the store goes memory-only. It

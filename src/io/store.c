@@ -2321,13 +2321,16 @@ static void write_error(struct vsr_io_store *store, int32_t error)
      * (never issued in replicated mode) can no longer complete OK. A
      * freed slot no superblock or flush will release is free in the
      * table, and the floor terms waiting for the media apply
-     * (memory_only). */
+     * (memory_only). A growth under way ends: its superblock failed or
+     * is never issued, and a STORE that finds no slot must not wait for
+     * it. */
     for (uint32_t i = 0; i < store->slots; ++i) {
         if (store->segments[i].phase == VSR_IO_SEGMENT_FREEING ||
             store->segments[i].phase == VSR_IO_SEGMENT_FLUSHING) {
             store->segments[i].phase = VSR_IO_SEGMENT_FREE;
         }
     }
+    store->growth = GROWTH_NONE;
     store->freeing_flush = FREEING_FLUSH_NONE;
     store->flush_own = 0;
     syncs_fail(store);
@@ -2439,12 +2442,13 @@ static void flush_done(struct vsr_io_store *store, uint64_t covered,
     syncs_settle(store);
 }
 
-static void superblock_done(struct vsr_io_store *store, uint64_t floor,
-                            int32_t result)
+/* A superblock write of `length` bytes, carrying `floor`, completed. */
+static void superblock_done(struct vsr_io_store *store, uint32_t length,
+                            uint64_t floor, int32_t result)
 {
     store->superblock_pending = 0;
-    if (result < 0) {
-        write_error(store, result);
+    if (result < 0 || (uint32_t)result != length) {
+        write_error(store, result < 0 ? result : -EIO);
         return;
     }
     if (floor > store->superblock_floor) {
@@ -4230,12 +4234,13 @@ static bool prepare_create(struct vsr_io *io, uint32_t replica,
     }
     if (store->superblock_revision == 0) {
         struct vsr_io_wire_superblock superblock;
+        uint32_t length = (uint32_t)(STORE_SUPERBLOCKS * block_bytes(store));
 
         while (store->generation == 0) {
             vsr_io_engine_random(io, &store->generation,
                                  sizeof(store->generation));
         }
-        slot = take_slot(io, VSR_IO_SLOT_SUPER, replica, 0, 0);
+        slot = take_slot(io, VSR_IO_SLOT_SUPER, replica, length, 0);
         if (slot == NONE) {
             return false;
         }
@@ -4254,7 +4259,7 @@ static bool prepare_create(struct vsr_io *io, uint32_t replica,
         sqe->flags |= VSR_IO_SQE_FIXED_BUFFER;
         sqe->buffer_index = (uint16_t)store->region_index;
         sqe->addr = store->superblocks;
-        sqe->length = (uint32_t)(STORE_SUPERBLOCKS * block_bytes(store));
+        sqe->length = length;
         sqe->offset = 0;
         store->superblock_pending = 1;
         store->superblock_next = 0;
@@ -4344,7 +4349,8 @@ static bool prepare_superblock(struct vsr_io *io, uint32_t replica,
         memory_only(store)) {
         return false;
     }
-    slot = take_slot(io, VSR_IO_SLOT_SUPER, replica, 0, floor);
+    slot = take_slot(io, VSR_IO_SLOT_SUPER, replica, store->options.block_bytes,
+                     floor);
     if (slot == NONE) {
         return false;
     }
@@ -4508,7 +4514,7 @@ void vsr_io_store_complete(struct vsr_io *io, uint32_t replica, uint32_t slot,
         flush_done(store, cookie, cqe->result);
         break;
     case VSR_IO_SLOT_SUPER:
-        superblock_done(store, cookie, cqe->result);
+        superblock_done(store, sub, cookie, cqe->result);
         break;
     case VSR_IO_SLOT_FILE:
         file_done(store, sub, cookie, cqe->result);
