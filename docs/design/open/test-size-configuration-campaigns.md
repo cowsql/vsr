@@ -19,5 +19,5 @@ the commands around it runs in no campaign.
 
 Commands sized from `command_bytes`, and a scheduler flag, or a choice
 under an existing one, that sets `manifest_bytes` above `command_bytes`,
-then campaigns with them as in `docs/design/testing.md` "Campaigns", would
-close it.
+then campaigns with them, run when a person asks for them
+(`docs/design/testing.md` "Campaigns"), would close it.
