@@ -364,7 +364,7 @@ descriptor against the record's length first, then applies each change:
 | CLIENTS | An empty change is `CORRUPT`. Per record: a zero id or number is `CORRUPT`. A greater number replaces the client's record and clears the in-flight flag; an equal number with another op is `CORRUPT`; a lower number is ignored. |
 | HARD_STATE | Decoded into the hard-state copy. |
 | PUBLISH | The anchor is replaced, its manifest copied out of the ring. The latest capture becomes the base at the capture's sequence, through the capture's offsets, and a loaded base file at this sequence, through its own. Any other snapshot than the current base becomes the base at this sequence, the entries' offsets unchanged: a witness keeps no records, and recovery loads the file after its scan. |
-| RESTORE | An op of `UINT64_MAX` is `CORRUPT`. The anchor is replaced. When `op + 1` is above `log_begin`, `log_begin` becomes it, recorded in the trim history, and `log_end` is raised to at least that; the ring keeps the older ops for older revisions. With its loaded file, the table keeps only the entries the file's records cover; otherwise it is emptied. The retained ops are then rebuilt over `[log_begin, log_end)`, which creates an entry for each client that has one. |
+| RESTORE | An op of `UINT64_MAX` is `CORRUPT`. The anchor is replaced. When `op + 1` is above `log_begin`, `log_begin` becomes it, recorded in the trim history, and `log_end` is raised to at least that; the ring keeps the older ops for older revisions. The table keeps only the entries its loaded file covers, none when no file was loaded, and those in flight, which hold no record. The retained ops are then rebuilt over `[log_begin, log_end)`, which creates an entry for each client that has one. |
 | TRIM | A zero `first` is `CORRUPT`. Clamped to `log_end`; at or below `log_begin` it does nothing. Clients whose retained op it passes lose it; `log_begin` moves, and the trim history records it. |
 | IDENTITY | Only once, in sequence 1, else `CORRUPT`. The superblock is rewritten to carry it. |
 
@@ -372,8 +372,8 @@ A change that contradicts the log, or of an unknown type, is `CORRUPT`,
 and an index at capacity is `FAILED`. The empty log takes its bounds from
 the first APPEND, TRIM or RESTORE. TRUNCATE, a TRIM that moves
 `log_begin`, and RESTORE set `reindexed`, and RESTORE sets `restored`. An
-entry left with no record, no retained op and no in-flight flag is
-deleted.
+entry left with no record, no retained op, no in-flight flag and nothing
+staged is deleted.
 
 The indexes are fixed arrays:
 
@@ -392,7 +392,8 @@ The indexes are fixed arrays:
   - the completed record's location;
   - the retained op;
   - the record's offset in the current base file;
-  - the offsets of the latest capture and of the file being loaded;
+  - the offset of the latest capture;
+  - the record staged from the file being loaded;
   - the in-flight flag.
 
 **RECLAIM** of `oldest` returns `EINVAL` above `readable + 1` or outside
@@ -485,23 +486,24 @@ A CLIENT record whose id is not the load's is `CORRUPT`.
 - **Base file.** `base_wanted` reports the file a held transaction waits
   for. The snapshot module loads it with `base_begin`, one `base_record`
   per file record and `base_end`, then calls `base_resume`.
-  `base_record` merges by request number, into the table at once
-  (open/store-base-merge-before-pack):
+  `base_record` compares request numbers and stages the record in the
+  client's entry (decisions/base-files), where no LOAD sees it:
   - a zero id or number, or an offset of `UINT64_MAX`, is `EINVAL`;
-  - a greater number replaces the entry's record with a file-only one
-    (sequence 0, the file offset);
   - an equal number must name the same op, else `EINVAL`;
   - a lower number is ignored, and the file doesn't cover that entry;
-  - a full table is `ELIMIT`.
+  - a client only the file holds takes an entry at once, which nothing
+    deletes while its record is staged; a full table is `ELIMIT`.
 
   `base_resume(OK)` packs the held transaction, which applies the file;
   if no load began, the file counts as empty. When no transaction waits,
   `base_end` applies the file at once. `vsr_io_store_base_set` makes a
   snapshot the base directly, through the latest capture's offsets when
-  it is the latest capture, else the last loaded file's; only the unit
+  it is the latest capture, else through what is staged; only the unit
   tests call it.
 
-  Applying a base points each entry at its file offset, and sets
+  Applying a base replaces each record of a lower number than the staged
+  one with a file-only record (sequence 0, the file offset) and clears the
+  in-flight flag there. It points each entry at its file offset, and sets
   `client_base` to the sequence, lowered below the record of any entry the
   file doesn't cover (decisions/base-files).
 
@@ -595,8 +597,8 @@ A CLIENT record whose id is not the load's is `CORRUPT`.
 
 - A short superblock write counts as complete
   (open/store-short-superblock-write).
-- A base file's records change the client table before the held
-  transaction packs (open/store-base-merge-before-pack).
+- A client the log brings finds no entry while admitted ones fill the
+  table, which fences (open/store-admission-crowds-out-logged-clients).
 - After a write error under CONTINUE, `written` stops advancing
   (open/store-continue-written-stops).
 - A CLIENTS record with an equal number is checked by its op only
