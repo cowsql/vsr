@@ -87,16 +87,11 @@ no more writes. Nothing in the core refuses it. Count the learners that
 restarted without durable state among them. To keep a learner out of that
 number, start it with `JOIN` and an empty store before the RECONFIGURE, if it
 never voted in any group.
-A learned later epoch can be persisted before its boundary is locally present:
-only `HARD_RECOVERING` or `HARD_TRANSITIONING` with epoch phase `TRANSFERRING`
-permits `epoch.boundary > committed`. This records authenticated configuration
-knowledge and fences the previous epoch; it does not assert possession of that
-history. Restart preserves this nonvoting state until installation completes.
-NORMAL state, INSTALLED/STEADY phases, and every advertised log offer retain the
-ordinary complete-history bounds. A later-epoch seed is only a membership hint;
-JOIN first discovers the full committed epoch descriptor before initializing
-its store, rather than inventing its predecessor or transition boundary.
 
+Only a `HARD_RECOVERING` or `HARD_TRANSITIONING` record with epoch phase
+`TRANSFERRING` may have `epoch.boundary > committed` (docs/protocol.md
+"Authority and quorums"). A later-epoch seed is only a membership hint: JOIN
+first discovers the full committed epoch descriptor, then initializes its store.
 
 Transaction 1 of a previously empty store contains `STORE_IDENTITY` and initial
 hard state. Identity is immutable, independent of process incarnation, and
@@ -302,11 +297,9 @@ no completed client record or successful duplicate reply before readiness. Since
 successive reconfigurations require the preceding handoff to complete, a target
 older than the current epoch is already safe. RECONFIGURE similarly preserves
 its target membership on retry; a fresh proposal must target routing epoch + 1.
-The adapter also owns the availability of what it proposes: a membership that
-tolerates fewer failures than the number of its members currently without
-recoverable state can never complete its handoff, because those members rejoin
-only through the new epoch's quorum recovery (docs/protocol.md "Epoch handoff
-and witnesses"); the core does not reject such a proposal.
+The adapter also owns the availability of what it proposes: the core does not
+reject a membership whose handoff can never complete (docs/protocol.md "Epoch
+handoff and witnesses").
 
 `READ` carries an applied minimum and an absolute deadline, or
 `VSR_NO_DEADLINE`. A zero deadline is already expired once time is established.
@@ -486,18 +479,10 @@ A witness cannot serve a full snapshot; the core chooses a full source.
 
 Epoch descriptors retain the current and immediate previous membership plus the
 committed transition boundary. Their phase is the owner's local progress, not
-evidence that the receiver has caught up. EPOCH_STARTED is sent to both old and
-new groups only after the sender has recoverable state through the boundary;
-full members have also rebuilt application/client state. A member that has
-promised retransmits it unicast to an authenticated learner's START_EPOCH.
-Handoff completion, for members and learners alike, combines distinct
-current-member acknowledgments under the quorum and full-member retention rule
-of [docs/design/model.md](design/model.md); a learner's STEADY grants it no vote and obliges no one further.
-A JOIN replica whose seed is stale learns the committed epoch from a seed
-member's NEW_EPOCH, installs through the boundary, collects the same promises,
-and returns to WARMING rather than RETIRED; it is admitted by a later
-RECONFIGURE like a learner that joined at epoch 0. The epoch metadata remains
-after handoff so a restart can recover the configuration and removal boundary.
+evidence that the receiver has caught up. How a handoff completes, for members
+and learners, is in docs/protocol.md "Epoch handoff and witnesses". The epoch
+metadata remains after handoff so a restart can recover the configuration and
+removal boundary.
 A demoted full member keeps its donor image and materialized FULL role until
 handoff permits release, even though voting and primary eligibility use the new
 membership.
