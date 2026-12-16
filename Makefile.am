@@ -91,12 +91,14 @@ REGRESSION_TESTS = tests/regression/trim_resend \
   tests/regression/lagging_reload tests/regression/dead_backup_apply \
   tests/regression/held_store_deadline tests/regression/compare_load_order \
   tests/regression/late_vote tests/regression/recovery_before_boundary \
-  tests/regression/admitted_recovery
+  tests/regression/admitted_recovery \
+  tests/regression/handoff_refuses_discovery
 FUZZY_TESTS = tests/fuzzy/cluster tests/fuzzy/cluster_extended
 # Reproductions of open safety bugs found in review go here; they turn into
 # XPASS once the core is fixed and then move to the ordinary regressions.
 XFAIL_TESTS = tests/regression/dead_backup_apply \
-  tests/regression/held_store_deadline
+  tests/regression/held_store_deadline \
+  tests/regression/handoff_refuses_discovery
 check_PROGRAMS = $(UNIT_TESTS) $(INTEGRATION_TESTS) $(REGRESSION_TESTS) $(FUZZY_TESTS)
 tests_unit_checked_SOURCES = tests/unit/checked.c
 tests_unit_checked_LDADD = $(LIBVSR)
@@ -337,6 +339,11 @@ tests_regression_held_store_deadline_SOURCES = \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
 tests_regression_held_store_deadline_LDADD = $(LIBVSR)
+tests_regression_handoff_refuses_discovery_SOURCES = \
+  tests/regression/handoff_refuses_discovery.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_handoff_refuses_discovery_LDADD = $(LIBVSR)
 tests_regression_compare_load_order_SOURCES = \
   tests/regression/compare_load_order.c $(IO_WORLD)
 tests_regression_compare_load_order_LDADD = $(LIBVSR)

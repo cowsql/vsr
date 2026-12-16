@@ -207,6 +207,10 @@ The fetch server (`receive_fetch`, `server_poll`):
   which passes within `retry_ns` of the selection, until it ends; a warm-up
   transfer also reports its unused election time once that passes
   ([open/transfer-deadline-spin](../open/transfer-deadline-spin.md)).
+- A replica in a handoff refuses every fetch until it holds the history through
+  the boundary. No completion or deadline lifts that refusal, so a host that
+  hands over messages in order strands the replica
+  ([open/handoff-refuses-discovery](../open/handoff-refuses-discovery.md)).
 - One target, one discovery peer and one redirect at a time; up to
   `limits.transfers` offers and server slots. A catch-up asks only the
   primary it learned; only epoch and warm-up transfers change donors.

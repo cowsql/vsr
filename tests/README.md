@@ -136,7 +136,9 @@ run.
 
 Failure budget. At most `f` members of every configuration that may still need
 them can be unavailable at once, where unavailable means crashed or restarted
-without finishing recovery (still `STARTING`, `RECOVERING` or `WARMING`). With
+without finishing recovery (still `STARTING`, `RECOVERING` or `WARMING`, or, in
+replicated mode, `TRANSITIONING`: the replica has learned a later epoch and
+restored nothing yet). With
 flag `32`, a replica that restarted without its state stays unavailable until it
 is `NORMAL` in a group with `f > 0`, even if it follows other epochs as a
 learner meanwhile. The configurations are the

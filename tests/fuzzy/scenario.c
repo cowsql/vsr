@@ -217,10 +217,17 @@ static void observe(struct simulation *s)
         if (current.state == VSR_STATE_NORMAL &&
             current.configuration->current->faults != 0)
             s->owes[i] = false;
+        CHECK(current.committed >= s->committed[i]);
+        s->committed[i] = current.committed;
         if (s->unrecovered[i]) {
+            /* A replicated restart that learns a later epoch passes through
+             * TRANSITIONING with nothing restored: a quorum recovery there,
+             * or one donor's history, is still to come. */
             if (current.state == VSR_STATE_STARTING ||
                 current.state == VSR_STATE_RECOVERING ||
-                current.state == VSR_STATE_WARMING)
+                current.state == VSR_STATE_WARMING ||
+                (current.state == VSR_STATE_TRANSITIONING &&
+                 s->durability == VSR_REPLICATED))
                 continue;
             s->unrecovered[i] = false;
             /* A durable restart restores the persisted commitment; quorum
@@ -229,10 +236,7 @@ static void observe(struct simulation *s)
             if (group_member(&s->known, i + 1) != NULL &&
                 current.state != VSR_STATE_RETIRED)
                 CHECK(current.committed >= s->floor[i]);
-            s->committed[i] = current.committed;
         }
-        CHECK(current.committed >= s->committed[i]);
-        s->committed[i] = current.committed;
     }
 }
 
@@ -549,7 +553,7 @@ static void crash(struct simulation *s, uint32_t index)
             mem_store_recovered(store, mem_store_durable(store));
         if (durable != NULL)
             floor = durable->hard.committed;
-    } else if (!s->unrecovered[index]) {
+    } else {
         floor = quorum_known(s, index);
     }
     if (floor > s->floor[index])
