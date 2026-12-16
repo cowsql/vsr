@@ -262,7 +262,7 @@ is held at the first of these checks that fails:
 
 Only then does the store seal and open a segment, wrap, and copy the
 record (`vsr_io_codec_put_record`). The record carries the generation,
-the run and `durable`, the sequence acknowledged to the core so far. The
+the run and `durable` ("SYNC and flushes"). The
 store indexes it from the ring copy and completes the STORE `OK`.
 
 Held STOREs are tried again at every poll and whenever any executor
@@ -332,7 +332,8 @@ than `CREATING` or `READY`.
 
 `durable_now` is `written` in DSYNC mode and `flushed` in FDATASYNC mode.
 A SYNC of `s` completes once `durable_now >= s`. SYNCs complete in their
-order, and `durable` becomes the largest sequence acknowledged.
+order, and `durable` becomes the largest sequence acknowledged. In
+replicated mode, which has no SYNC, `durable` follows `durable_now`.
 
 - **DSYNC.** The log is opened `O_DSYNC`, so a write is on media at its
   completion. No flush is issued.
@@ -370,7 +371,8 @@ it before it carries out a DROP (decisions/checkpoint-media-order).
 Poll runs the sync delay, the write-behind interval and the idle floor
 only while `READY`. In durable mode the sync delay is armed on the
 replica's SYNC deadline handle and the idle write on its FLUSH handle. In
-replicated mode the write-behind interval is armed on the FLUSH handle.
+replicated mode the FLUSH handle carries the earlier of the write-behind
+interval and the idle write.
 Before `READY` the FLUSH handle carries the wait of an open instead
 ([store-open.md](store-open.md) "Shortages and errors"); its delay counts
 from the first poll after the failure. `vsr_io_store_deadline` reports the
@@ -631,7 +633,8 @@ A CLIENT record whose id is not the load's is `CORRUPT`.
   core's log cache while the ring wraps, with every STORE going on.
 - `tests/integration/crash_points.c` crashes a replica at each record its
   engine submits and at each completion, in both durability and both sync
-  modes. A restart recovers at least what an `OK` SYNC or a flush covered.
+  modes. A restart over a whole log recovers at least what an `OK` SYNC or a
+  flush covered.
 - `tests/integration/uring_faults.c` fails a backup's record writes over
   real rings under CONTINUE. It checks that the group still commits and
   that the replica recovers.

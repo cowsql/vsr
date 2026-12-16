@@ -1423,14 +1423,14 @@ void iow_image_fault(struct iow_app *app, struct vsr_id id, int32_t status)
     s->fault = status;
 }
 
-/* The status iow_image_fault left for an INSTALL of `id`, once. */
-static int32_t image_fault_take(struct iow_app *app, struct vsr_id id)
+/* The status iow_image_fault left for an INSTALL of `id`: the same for each
+ * one, a restart's included, until a FETCH brings the image. */
+static int32_t image_fault_of(const struct iow_app *app, struct vsr_id id)
 {
     for (uint32_t i = 0; i < IOW_SNAPSHOTS; ++i) {
-        struct iow_snapshot *s = &app->snapshots[i];
+        const struct iow_snapshot *s = &app->snapshots[i];
 
         if (s->used && s->fault != VSR_IO_OK && id_equal(s->id, id)) {
-            s->used = false;
             return s->fault;
         }
     }
@@ -1483,12 +1483,18 @@ static void recovery_check(struct iow_app *app)
 }
 
 /* An image taken by a CAPTURE or a FETCH. One the application already holds
- * stays as durable as it is. */
+ * stays as durable as it is; a lost or damaged one is replaced. */
 static void snapshot_keep(struct iow_app *app, struct vsr_id id, uint64_t op,
                           uint64_t digest)
 {
     struct iow_snapshot *s = snapshot_find(app, id);
 
+    for (uint32_t i = 0; i < IOW_SNAPSHOTS; ++i) {
+        if (app->snapshots[i].used && app->snapshots[i].fault != VSR_IO_OK &&
+            id_equal(app->snapshots[i].id, id)) {
+            app->snapshots[i].used = false;
+        }
+    }
     for (uint32_t i = 0; s == NULL && i < IOW_SNAPSHOTS; ++i) {
         if (!app->snapshots[i].used) {
             s = &app->snapshots[i];
@@ -1651,7 +1657,7 @@ static void app_install(struct iow_app *app, const struct vsr_op *op)
         app->applied_op = 0;
         memset(&app->installed, 0, sizeof(app->installed));
     } else {
-        int32_t fault = image_fault_take(app, task->checkpoint->id);
+        int32_t fault = image_fault_of(app, task->checkpoint->id);
 
         if (fault != VSR_IO_OK) {
             app->image_faults++;
@@ -2533,19 +2539,27 @@ void iow_make_directory(struct iow_node *n, const char *path)
     }
 }
 
-void iow_sync_root(struct iow_node *n)
+/* Opens `path` at IOW_ROOT_SLOT. */
+static void caller_open(struct iow_node *n, const char *path, uint32_t flags)
 {
     struct vsr_io_sqe sqe;
 
-    CHECK(iow.backend == IOW_SIM);
     memset(&sqe, 0, sizeof(sqe));
     sqe.opcode = VSR_IO_SQE_OPENAT;
     sqe.flags = VSR_IO_SQE_DIRECT;
     sqe.fd = VSR_SIM_ROOT;
     sqe.fd2 = (int32_t)IOW_ROOT_SLOT;
-    sqe.addr = ".";
-    sqe.op_flags = O_RDONLY | O_DIRECTORY;
+    sqe.addr = path;
+    sqe.op_flags = flags;
+    sqe.length = (flags & O_CREAT) != 0 ? 0644 : 0;
     CHECK(caller_record(n, &sqe) == (int32_t)IOW_ROOT_SLOT);
+}
+
+/* FSYNCs and closes what caller_open opened. */
+static void caller_sync_close(struct iow_node *n)
+{
+    struct vsr_io_sqe sqe;
+
     memset(&sqe, 0, sizeof(sqe));
     sqe.opcode = VSR_IO_SQE_FSYNC;
     sqe.flags = VSR_IO_SQE_FIXED_FILE;
@@ -2556,6 +2570,35 @@ void iow_sync_root(struct iow_node *n)
     sqe.flags = VSR_IO_SQE_FIXED_FILE;
     sqe.fd = (int32_t)IOW_ROOT_SLOT;
     CHECK(caller_record(n, &sqe) == 0);
+}
+
+void iow_sync_root(struct iow_node *n)
+{
+    CHECK(iow.backend == IOW_SIM);
+    caller_open(n, ".", O_RDONLY | O_DIRECTORY);
+    caller_sync_close(n);
+}
+
+void iow_make_file(struct iow_node *n, const char *directory, const char *name,
+                   const void *bytes, uint32_t size)
+{
+    struct vsr_io_sqe sqe;
+    char path[512];
+    int written = snprintf(path, sizeof(path), "%s/%s", directory, name);
+
+    CHECK(iow.backend == IOW_SIM);
+    CHECK(written > 0 && (size_t)written < sizeof(path));
+    caller_open(n, path, O_RDWR | O_CREAT | O_EXCL);
+    memset(&sqe, 0, sizeof(sqe));
+    sqe.opcode = VSR_IO_SQE_WRITE;
+    sqe.flags = VSR_IO_SQE_FIXED_FILE;
+    sqe.fd = (int32_t)IOW_ROOT_SLOT;
+    sqe.addr = bytes;
+    sqe.length = size;
+    CHECK(caller_record(n, &sqe) == (int32_t)size);
+    caller_sync_close(n);
+    caller_open(n, directory, O_RDONLY | O_DIRECTORY);
+    caller_sync_close(n);
 }
 
 void iow_unlink(struct iow_node *n, const char *path)

@@ -90,7 +90,7 @@
 #define IOW_REGION_BASE 2u
 #define IOW_GROUP 1u
 #define IOW_CALLER_SLOT 4u /* The caller's own file, below the engine's. */
-#define IOW_ROOT_SLOT 5u   /* iow_sync_root's directory, while it runs. */
+#define IOW_ROOT_SLOT 5u   /* iow_sync_root's and iow_make_file's. */
 #define IOW_MS UINT64_C(1000000)
 #define IOW_STREAM_MAGIC UINT32_C(0x53574F49) /* "IOWS" */
 #define IOW_FILE_SEED UINT64_C(0xF11E)
@@ -446,9 +446,8 @@ bool iow_node_closed(void *node);
 void iow_crash(struct iow_node *n);
 void iow_restart(struct iow_node *n);
 /* The application of a crashed node loses its image of snapshot `id`
- * (VSR_IO_NOT_FOUND) or finds it damaged (VSR_IO_CORRUPT): the next INSTALL of
- * it answers with `status`, and the image is held again only once a FETCH
- * brought it. */
+ * (VSR_IO_NOT_FOUND) or finds it damaged (VSR_IO_CORRUPT): every INSTALL of it
+ * answers with `status`, after another crash too, until a FETCH brought it. */
 void iow_image_fault(struct iow_app *app, struct vsr_id id, int32_t status);
 /* Simulation: `event` sees every record the node's engine submits and every
  * completion of one, until iow_watch_end. Once it returned true the loop
@@ -508,6 +507,10 @@ void iow_sync_root(struct iow_node *n);
 /* Simulation: unlinks a file of the node through its executor, as an operator
  * who makes room, or a disk that lost the file. No fsync covers it. */
 void iow_unlink(struct iow_node *n, const char *path);
+/* Simulation: a new file of these bytes in a directory, through the node's
+ * executor; the bytes and the name are on media. */
+void iow_make_file(struct iow_node *n, const char *directory, const char *name,
+                   const void *bytes, uint32_t size);
 
 /* The loop. iow_iterate is one iteration of vsr-io.h's loop for a node;
  * iow_round runs every ready node once and advances the simulation (or

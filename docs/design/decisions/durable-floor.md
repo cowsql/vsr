@@ -3,9 +3,12 @@
 Governs: `src/io/store.c`, `src/io/store.h`, `src/io/codec.h`, `src/io/wire.h`, `include/vsr-io.h`, `tests/unit/store.c`
 Formerly: 50, 88, 114, 124
 
-Every record carries `flushed`, the durable sequence acknowledged to the
-core when it was packed. The superblocks and segment headers carry a
-`durable_floor` as well (decisions/log-format).
+Every record carries `flushed`, the store's `durable` when it was packed.
+The superblocks and segment headers carry a `durable_floor` as well
+(decisions/log-format). In durable mode `durable` is the largest sequence a
+SYNC acknowledged to the core. In replicated mode, where the core issues no
+SYNC, it is the sequence on media: what the store's own flushes covered, or
+what was written in DSYNC mode.
 
 Recovery's floor F is the maximum over the superblock it chose, every
 valid segment header and the `flushed` of every CRC-valid record of the
@@ -30,10 +33,10 @@ Recovery takes the log for damaged (decisions/damage-is-a-lost-disk) when:
 
 A bad record above F is the expected torn tail.
 
-The floor reaches media without waiting for the next record: when a SYNC
-raises the acknowledged sequence above the floor last written and no
-record is packed after it for `flush_interval_ns` (100 ms when zero), an
-idle superblock write persists the new floor. In FDATASYNC mode the store
+The floor reaches media without waiting for the next record: when
+`durable` rises above the floor last written and no record is packed after
+it for `flush_interval_ns` (100 ms when zero), an idle superblock write
+persists the new floor, in both durability modes. In FDATASYNC mode the store
 flushes on its own behalf after any completed superblock write that raised
 the floor on record (the idle write, or a growth or freeing write carrying
 a higher `durable_floor`), through the same request a freed slot's
@@ -54,6 +57,10 @@ Why:
 
 - In DURABLE mode a replica that silently drops an acknowledged
   transaction can vote twice after a restart.
+- In replicated mode a floor that never rose made any damaged record a torn
+  tail. A start then reused the damaged log and unlinked its checkpoint's
+  clients file as a stray, though for a group of one they can be the only
+  copy (decisions/damage-is-a-lost-disk).
 - A floor only as fresh as the last superblock would misread corrupted
   durable records as a torn tail. A record's `flushed` is an
   acknowledgement whenever it was written, so a floor that stopped at the
@@ -75,8 +82,10 @@ Rejected:
 - Index records for the floor: a format element the sweep makes needless
   (decisions/recovery-by-full-scan).
 - Serving an older row whose log has holes.
-- Bounding freeing by the durable floor on media: it closes the residual
-  below, but nothing is acknowledged durable in replicated mode, so
-  nothing would ever free there.
+- Bounding freeing by the durable floor on media: it closes the residual,
+  but a slot would wait for a later record or an idle write to carry the
+  floor, where the sequence on media is enough for a crash.
+- A status field of its own for the flushed sequence, with `durable` left to
+  the SYNCs: recovery would still take flushed records for a torn tail.
 - Flushing after every superblock write, where only a raised floor needs
   it; leaving the floor to the next flush.
