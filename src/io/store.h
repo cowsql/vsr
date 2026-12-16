@@ -51,7 +51,9 @@
  *     name, which RECLAIM advances; the ring holds max_entries and a STORE
  *     that would exceed it fails with FAILED (fenced, an invariant);
  *   - a version removed by TRUNCATE moves to the VERSIONS table with its
- *     validity range [appended, truncated) until RECLAIM passes it;
+ *     validity range [appended, truncated) until RECLAIM passes it; the
+ *     table holds max_entries rows too, and a STORE that needs more than
+ *     are free is held (decisions/truncate-waits-for-versions);
  *   - the CLIENT TABLE holds one entry per incarnation the store knows:
  *     its latest completed record, its latest retained entry, its offset
  *     in the current base file, and an in-flight flag for admitted

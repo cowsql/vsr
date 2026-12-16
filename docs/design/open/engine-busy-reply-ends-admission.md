@@ -11,6 +11,18 @@ up. A BUSY client that retries must then be admitted again: the retry
 takes a place once more, and `vsr_io_submit` refuses it with `ELIMIT` if
 other clients filled the table in between.
 
+The flag is one per client, not one per request. Ending an admission
+therefore also ends it for another request of the same incarnation that is
+still queued, or that the core holds and has not stored yet, as one waiting
+out `batch_delay_ns` is. The BUSY reply is often caused by that very
+request. Dropping a REQUEST the core refuses does the same (`drop_invalid`,
+decisions/admission-in-flight-flag). Until the held request is stored its
+client has no entry, so `vsr_io_submit` can give the place to another
+client. If that fills the table, the APPEND of the held request finds no
+room and completes `FAILED`, which fences the replica: the failure
+decisions/max-clients-admission says admission prevents. No test drives
+this.
+
 Still open: should a BUSY reply keep the admission, so a retry keeps its
 place? The choice must still let an incarnation that never comes back give
 up its place.

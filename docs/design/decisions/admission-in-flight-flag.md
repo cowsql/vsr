@@ -20,10 +20,11 @@ other structure: the table's count is the admission count.
   BUSY included (decisions/routing-details). The engine calls
   `vsr_io_store_replied`, which clears the flag and deletes an entry that
   holds nothing else.
+- Dropping a REQUEST the core refuses at its step ends the admission the
+  same way. One that stays queued, because the forwarded ring has no room
+  for its RELEASE, keeps its admission until it is dropped.
 - Admission happens only for a REQUEST the event ring accepts, so one the
-  ring refuses never takes a place (decisions/caller-event-rings). One the
-  core refuses at its step keeps its place
-  (open/engine-refused-request-holds-admission).
+  ring refuses never takes a place (decisions/caller-event-rings).
 
 Why: no second structure, and the count is the table's, so the bound the
 store enforces when it indexes is the one admission checks.

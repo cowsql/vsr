@@ -1229,7 +1229,9 @@ static struct vsr_io_op_ref *op_current(const struct vsr_io_store *store,
     return op != 0 && ref->op == op ? ref : NULL;
 }
 
-/* Moves a version truncated at `truncated` to the versions table. */
+/* Moves a version truncated at `truncated` to the versions table. False when
+ * it is full, an invariant failure: a STORE is held until its rows fit
+ * (versions_hold), and recovery starts each record with an empty table. */
 static bool version_add(struct vsr_io_store *store,
                         const struct vsr_io_op_ref *ref, uint64_t truncated)
 {
@@ -1320,6 +1322,14 @@ static void trims_reclaim(struct vsr_io_store *store, uint64_t oldest)
     if (begin > store->retained_begin) {
         store->retained_begin = begin;
     }
+}
+
+/* Drops what only revisions below `oldest` name: the op ring's entries
+ * below log_begin as of it, and the versions truncated by then. */
+static void revisions_reclaim(struct vsr_io_store *store, uint64_t oldest)
+{
+    trims_reclaim(store, oldest);
+    versions_reclaim(store, oldest);
 }
 
 /* The empty log takes its bounds from the first change that names an op
@@ -1924,6 +1934,35 @@ static bool segment_freeing(const struct vsr_io_store *store)
     return false;
 }
 
+/* True while `pending` must wait because its TRUNCATE removes more ops than
+ * the versions table has free rows (decisions/truncate-waits-for-versions). A
+ * suffix fits the op ring, so it fits the table once a RECLAIM emptied it; when
+ * one waits for the media, the store asks for the flush that advances it. */
+static bool versions_hold(struct vsr_io_store *store,
+                          const struct vsr_io_pending_store *pending)
+{
+    const struct vsr_store *transaction = pending->transaction;
+    uint64_t rows = 0;
+
+    for (uint32_t i = 0; i < transaction->count; ++i) {
+        const struct vsr_change *change = &transaction->changes[i];
+
+        /* Below log_begin it is CORRUPT, which apply_truncate tells. */
+        if (change->type == VSR_STORE_TRUNCATE &&
+            change->first >= store->log_begin &&
+            change->first < store->log_end) {
+            rows = store->log_end - change->first; /* One per transaction. */
+        }
+    }
+    if (rows <= store->options.max_entries - store->versions_count) {
+        return false;
+    }
+    if (reclaim_pending(store) && store->written > store->flushed) {
+        flush_request(store);
+    }
+    return true;
+}
+
 /* Fails the head STORE (which `pending` is) with `status` and fences the
  * store: a non-OK STORE completion fences the replica (vsr.h). */
 static void store_abort(struct vsr_io_store *store,
@@ -1938,9 +1977,9 @@ static void store_abort(struct vsr_io_store *store,
     store_fail(store, status);
 }
 
-/* Tries to pack the head STORE: the base file it may wait for, the
- * segment fit, the slot supply (freeing, then growth), the written-floor
- * and write-behind holds (store.md, "Packing", checks 1 to 4), then the
+/* Tries to pack the head STORE: the versions table's room, the base file it
+ * may wait for, the segment fit, the slot supply (freeing, then growth), the
+ * written-floor and write-behind holds (store.md, "Packing"), then the
  * copy and the indexes. False when it must stay held, or when it was
  * failed and the store fenced. */
 /* The bytes n record bytes take in the current segment: n, plus the
@@ -1972,7 +2011,7 @@ static bool store_pack(struct vsr_io_store *store,
     int32_t status;
     int rc;
 
-    if (base_hold(store, pending)) {
+    if (versions_hold(store, pending) || base_hold(store, pending)) {
         return false;
     }
     if (seal) {
@@ -2130,8 +2169,7 @@ static void reclaim_apply(struct vsr_io_store *store)
     }
     if (target > store->reclaimed) {
         store->reclaimed = target;
-        trims_reclaim(store, target);
-        versions_reclaim(store, target);
+        revisions_reclaim(store, target);
     }
     vsr_io_store_free_segments(store);
 }
@@ -3925,6 +3963,11 @@ static void recovery_chunk(struct vsr_io_store *store, int32_t result)
                 recovery_fail(store, status); /* Valid bytes, wrong content. */
                 return;
             }
+            /* No older revision can be named once recovery ends, so nothing
+             * is kept for one: a segment not yet freed may hold any number of
+             * truncated or trimmed ops (decisions/truncate-waits-for-versions).
+             */
+            revisions_reclaim(store, header.sequence);
             r->sequence = header.sequence;
             r->run = header.run;
             r->record_run = header.run;

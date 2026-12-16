@@ -1,6 +1,6 @@
 # A stream without progress for handshake_timeout_ns ends with RETRY on both sides
 
-Governs: `src/io/stream.c`, `src/io/stream.h`, `include/vsr-io.h`, `src/io/store.c`
+Governs: `src/io/stream.c`, `src/io/stream.h`, `include/vsr-io.h`
 Formerly: 56
 
 A stream's inactivity timeout is `handshake_timeout_ns`; there is no option
@@ -16,12 +16,8 @@ decisions/stream-close-order). A timer armed while the engine processes
 completions counts from the next poll's time
 (decisions/engine-kernel-for-links).
 
-The store's `versions` table stays sized like the op ring.
-
 Why: It settles the timeout without a new knob before real transfers are
-measured. A smaller `versions` bound would rest on the core's uncommitted
-suffix, which needs the core to state that bound.
+measured.
 
 Rejected: A dedicated timeout option now: nothing measured yet says how to
-set it. A smaller `versions` bound: it needs a core-side statement of the
-bound, which the core does not make.
+set it.

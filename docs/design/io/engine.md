@@ -279,7 +279,9 @@ Then, when `vsr_step_many` returned an error and so refused the event at
 - a MESSAGE: dropped, its lease freed, counted in `frames_rejected`.
 - a caller event: dropped, and its lease returns through a RELEASE op
   (the event stays while the ring has no room for it, and the poll reports
-  MORE).
+  MORE). Dropping a REQUEST ends its client's admission, as a REPLY with a
+  status other than OK does (`vsr_io_store_replied`;
+  decisions/admission-in-flight-flag); one that stays keeps it.
 
 Each drop is counted in `events_rejected` and in the replica's
 `rejected`.
@@ -628,6 +630,7 @@ finds nothing new.
   returns it, as it returns an executor error from `submit_and_wait`.
 - **Refused by the core.** An event the core refuses is dropped and
   counted, with its lease returned or freed. It is never retried for ever.
+  A dropped REQUEST ends its client's admission.
 - **Malformed ops.** A malformed op completes FAILED, and a refused or
   evicted SEND completes RETRY, `retry_ns` later.
 - **Stale input.** Stale completions and stale RELEASEs are counted and
@@ -664,7 +667,8 @@ finds nothing new.
 - `tests/unit/engine`: the public loop over the simulated executor. It
   covers routing order and kinds, attach (the pool's rule: one slab short,
   a second replica, a STOPPED one, the leases' share), entry
-  and submit errors, refused events, STATUS and the poll's flags, groups, capture, streams, busy
+  and submit errors, refused events and the admission a refused REQUEST
+  gives back, STATUS and the poll's flags, groups, capture, streams, busy
   attach and detach, prepare's order, stale completions, EXTERNAL
   handshakes, `vsr_io_run`, a small ring, stream timers, redial, a view
   change, replicated flushes, and purity (`tests/lib/pure_executor`
