@@ -7,20 +7,21 @@ Formerly: 27
 enforces it where requests enter: `vsr_io_submit` returns `ELIMIT` for a
 REQUEST the store does not admit, so no replica's client table grows past
 the limit. The core's fence when a client table fills stays, as an
-invariant that admission keeps from firing.
+invariant that admission keeps from firing, except in the case
+open/engine-busy-reply-ends-admission describes.
 
 Admission counts every client in the table, in-flight incarnations
 included. An incarnation is in flight from its admission until it is
 indexed or replied to; the store keeps that as a flag in the client table
 entry (decisions/admission-in-flight-flag). Indexing the request ends
 it, and so does a REPLY whose status is not OK, BUSY included
-(decisions/routing-details).
+(decisions/routing-details), or the drop of a REQUEST the core refuses.
 
 Admission is a side effect, so `vsr_io_submit` checks it last, after its
 `EINVAL` refusals and after the room in the event ring
 (decisions/caller-event-rings): a REQUEST the ring refuses never takes a
-client-table place. One the core refuses at its step keeps the place it
-took (open/engine-refused-request-holds-admission).
+client-table place. One the core refuses at its step gives back the place
+it took when the engine drops it (decisions/admission-in-flight-flag).
 
 Why: Fencing a replica when a table fills is a time bomb under connection
 churn. Admission at the primary keeps every replica within the limit.

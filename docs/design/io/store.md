@@ -473,8 +473,8 @@ A CLIENT record whose id is not the load's is `CORRUPT`.
   holds fewer than `max_clients` entries, and it inserts the entry with
   the in-flight flag set. `vsr_io_store_replied` clears the flag and
   deletes an entry left with nothing. The engine calls admit from
-  `vsr_io_submit` and replied for every non-OK REPLY
-  (decisions/max-clients-admission).
+  `vsr_io_submit`, and replied for every non-OK REPLY and every REQUEST
+  it drops because the core refused it (decisions/max-clients-admission).
 - **Capture.** `vsr_io_store_snapshot_clients` lists every completed
   record, as the log's or, when its slot was freed under the base, as the
   base file's (sequence 0, the base offset). It resets the capture
