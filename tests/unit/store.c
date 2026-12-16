@@ -57,6 +57,7 @@
 #define REPLICA 0u
 #define REGIONS 8u
 #define BLOCK UINT64_C(512)
+#define ARRAY_COUNT(array) (sizeof(array) / sizeof((array)[0]))
 #define DISK_BYTES (1u << 20)
 #define DISK_BLOCKS (DISK_BYTES / 512u)
 #define PENDING_MAX 64u
@@ -800,28 +801,38 @@ static bool disk_apply(const struct vsr_io_sqe *sqe, int32_t *result)
     }
 }
 
-/* Completes pending SQE `at`: applies it and feeds the CQE back. */
-static void harness_complete(uint32_t at)
+/* Completes pending SQE `at` with `result`, the disk untouched. */
+static void harness_complete_with(uint32_t at, int32_t result)
 {
     struct pending *p = &h.pending[at];
     struct vsr_io_cqe cqe;
     struct vsr_io_slot *slot;
     uint32_t index = NONE;
-    int32_t result = 0;
 
     CHECK(p->state == 1);
     p->state = 0;
     h.pending_count--;
-    disk_track_freeing();
-    if (!disk_apply(&p->sqe, &result)) {
-        return; /* Lost: the completion never arrives. */
-    }
     memset(&cqe, 0, sizeof(cqe));
     cqe.user_data = p->sqe.user_data;
     cqe.result = result;
     slot = vsr_io_slots_resolve(&h.io->slots, cqe.user_data, &index);
     CHECK(slot != NULL && slot->owner == REPLICA);
     vsr_io_store_complete(h.io, REPLICA, index, &cqe);
+}
+
+/* Completes pending SQE `at`: applies it and feeds the CQE back. */
+static void harness_complete(uint32_t at)
+{
+    int32_t result = 0;
+
+    CHECK(h.pending[at].state == 1);
+    disk_track_freeing();
+    if (!disk_apply(&h.pending[at].sqe, &result)) {
+        h.pending[at].state = 0;
+        h.pending_count--;
+        return; /* Lost: the completion never arrives. */
+    }
+    harness_complete_with(at, result);
 }
 
 /* The oldest pending SQE, or NONE. */
@@ -3074,9 +3085,6 @@ static void test_write_error(void)
 static void test_short_write(void)
 {
     struct config c = base_config();
-    struct vsr_io_cqe cqe;
-    struct vsr_io_slot *slot;
-    uint32_t index = NONE;
     uint32_t at;
 
     harness_open(&c);
@@ -3084,14 +3092,7 @@ static void test_short_write(void)
     expect_completion(submit(txn_append(1, 1, 50)), VSR_IO_OK);
     CHECK(harness_prepare() == 1);
     at = pending_of(VSR_IO_SQE_WRITE);
-    h.pending[at].state = 0;
-    h.pending_count--;
-    memset(&cqe, 0, sizeof(cqe));
-    cqe.user_data = h.pending[at].sqe.user_data;
-    cqe.result = (int32_t)h.pending[at].sqe.length - 8;
-    slot = vsr_io_slots_resolve(&h.io->slots, cqe.user_data, &index);
-    CHECK(slot != NULL);
-    vsr_io_store_complete(h.io, REPLICA, index, &cqe);
+    harness_complete_with(at, (int32_t)h.pending[at].sqe.length - 8);
     CHECK(h.store->state == VSR_IO_STORE_FAILED && h.store->error == -EIO);
     harness_close();
 }
@@ -7741,6 +7742,192 @@ static void test_review_memory_only_free(void)
     harness_close();
 }
 
+static const uint8_t write_policies[] = {VSR_IO_WRITE_ERROR_FENCE,
+                                         VSR_IO_WRITE_ERROR_CONTINUE};
+
+/* Creation writes both superblocks in one write: any result but two
+ * blocks, one whole block included, fences the store under either policy,
+ * and the RECOVERY load completes FAILED. */
+static void test_short_superblock_create(void)
+{
+    static const int32_t results[] = {0, BLOCK, 2 * BLOCK - 1};
+
+    for (uint32_t i = 0; i < 2 * ARRAY_COUNT(results); ++i) {
+        struct config c = base_config();
+        uint64_t op;
+        uint32_t at;
+
+        c.on_write_error = write_policies[i % 2];
+        harness_open(&c);
+        op = open_load(VSR_START_NEW);
+        at = run_until(VSR_IO_SQE_WRITE);
+        CHECK(h.pending[at].sqe.offset == 0 &&
+              h.pending[at].sqe.length == 2 * BLOCK);
+        harness_complete_with(at, results[i / 2]);
+        CHECK(h.store->state == VSR_IO_STORE_FAILED && h.store->error == -EIO);
+        expect_completion(op, VSR_IO_FAILED);
+        harness_poll();
+        CHECK(harness_prepare() == 0);
+        expect_no_completion();
+        harness_close();
+    }
+}
+
+/* Recovery's superblock write comes back short: the recovery ends FAILED
+ * under either policy, with no flush or other write after it. */
+static void test_short_superblock_recovery(void)
+{
+    static const int32_t results[] = {0, BLOCK - 1};
+
+    for (uint32_t i = 0; i < 2 * ARRAY_COUNT(results); ++i) {
+        struct config c = plain_config();
+        uint64_t op;
+        uint32_t at;
+
+        c.on_write_error = write_policies[i % 2];
+        harness_open(&c);
+        harness_start(VSR_START_NEW);
+        plain_run(6, 6);
+        disk_crash(false);
+        harness_open_keep(&c, true);
+        op = open_load(VSR_START_RECOVER);
+        at = run_until(VSR_IO_SQE_WRITE);
+        CHECK(h.store->state == VSR_IO_STORE_RECOVERING);
+        CHECK(h.pending[at].sqe.offset < 2 * BLOCK &&
+              h.pending[at].sqe.length == BLOCK);
+        harness_complete_with(at, results[i / 2]);
+        CHECK(harness_prepare() == 0);
+        CHECK(h.store->state == VSR_IO_STORE_FAILED && h.store->error == -EIO);
+        expect_completion(op, VSR_IO_FAILED);
+        expect_no_completion();
+        harness_close();
+    }
+}
+
+/* The superblock write of a growth, carrying a floor too, comes back
+ * short or fails. FENCE: the slot isn't counted, the floor doesn't rise
+ * and the STORE held for the slot completes FAILED. CONTINUE: the floor
+ * doesn't rise and nothing is issued again; the held STORE and the ones
+ * after it take the table's slots, and the one that finds none left
+ * completes FAILED rather than wait for the growth that ended. */
+static void test_short_superblock_growth(void)
+{
+    static const int32_t results[] = {0, BLOCK - 1, -EIO};
+
+    for (uint32_t i = 0; i < 2 * ARRAY_COUNT(results); ++i) {
+        struct config c = plain_config();
+        uint64_t sequence = 2;
+        uint64_t op;
+        uint32_t at;
+
+        c.on_write_error = write_policies[i % 2];
+        c.max_segments = 3;
+        harness_open(&c);
+        harness_start(VSR_START_NEW);
+        expect_completion(submit(txn_append(1, 4, 128)), VSR_IO_OK);
+        op = submit_sync(1);
+        harness_run();
+        expect_completion(op, VSR_IO_OK);
+        for (;;) {
+            op = submit(txn_append(sequence++, 4, 128));
+            if (h.store->stores_count != 0) {
+                break;
+            }
+            expect_completion(op, VSR_IO_OK);
+            harness_run();
+            CHECK(sequence < 128);
+        }
+        CHECK(harness_prepare() == 1);
+        harness_complete(pending_of(VSR_IO_SQE_FALLOCATE));
+        CHECK(harness_prepare() == 1);
+        at = pending_of(VSR_IO_SQE_WRITE);
+        CHECK(h.pending[at].sqe.offset == 0 &&
+              h.pending[at].sqe.length == BLOCK);
+        CHECK(h.store->durable == 1 && h.store->superblock_floor == 0);
+        harness_complete_with(at, results[i / 2]);
+        CHECK(h.store->error == -EIO && h.store->superblock_floor == 0);
+        if (c.on_write_error == VSR_IO_WRITE_ERROR_FENCE) {
+            CHECK(h.store->state == VSR_IO_STORE_FAILED);
+            CHECK(h.store->slots == 2);
+            expect_completion(op, VSR_IO_FAILED);
+            CHECK(harness_prepare() == 0);
+            harness_close();
+            continue;
+        }
+        CHECK(h.store->state == VSR_IO_STORE_READY);
+        while (h.store->state == VSR_IO_STORE_READY) {
+            expect_completion(op, VSR_IO_OK);
+            op = submit(txn_append(sequence++, 4, 128));
+            h.now += UINT64_C(1000000000); /* Past every interval. */
+            harness_poll();
+            CHECK(harness_prepare() == 0);
+            CHECK(sequence < 128);
+        }
+        CHECK(h.store->slots == 3 && h.store->superblock_floor == 0);
+        expect_completion(op, VSR_IO_FAILED);
+        expect_no_completion();
+        harness_close();
+    }
+}
+
+/* The idle superblock write comes back short. The floor it carried is not
+ * taken as written under either policy, and no superblock is issued again,
+ * though under CONTINUE the store stays READY with the floor still behind. */
+static void test_short_superblock_idle(void)
+{
+    static const int32_t results[] = {0, BLOCK - 1};
+
+    for (uint32_t i = 0; i < 2 * ARRAY_COUNT(results); ++i) {
+        struct config c = base_config();
+        uint64_t op;
+        uint32_t at;
+
+        c.on_write_error = write_policies[i % 2];
+        harness_open(&c);
+        harness_start(VSR_START_NEW);
+        expect_completion(submit(txn_append(1, 1, 50)), VSR_IO_OK);
+        op = submit_sync(1);
+        harness_run();
+        expect_completion(op, VSR_IO_OK);
+        h.now = h.store->idle_deadline;
+        harness_poll();
+        CHECK(harness_prepare() == 1);
+        at = pending_of(VSR_IO_SQE_WRITE);
+        CHECK(at != NONE && h.pending[at].sqe.offset < 2 * BLOCK);
+        harness_complete_with(at, results[i / 2]);
+        CHECK(h.store->error == -EIO);
+        CHECK(h.store->state == (c.on_write_error == VSR_IO_WRITE_ERROR_FENCE
+                                     ? VSR_IO_STORE_FAILED
+                                     : VSR_IO_STORE_READY));
+        for (uint32_t round = 0; round < 3; ++round) {
+            h.now += UINT64_C(1000000000);
+            harness_poll();
+            CHECK(harness_prepare() == 0);
+        }
+        CHECK(h.store->superblock_floor == 0);
+        harness_close();
+    }
+}
+
+/* The superblock write that would release a freed slot comes back short
+ * (O_DSYNC, where a completed one releases it at once): under FENCE the
+ * slot is not free, since the superblock on disk may still name it. */
+static void test_short_superblock_freeing(void)
+{
+    struct config c = script_config(VSR_IO_SYNC_DSYNC);
+    uint32_t at;
+
+    c.max_segments = 2;
+    (void)freeing_setup(&c);
+    CHECK(harness_prepare() == 1);
+    at = pending_of(VSR_IO_SQE_WRITE);
+    CHECK(at != NONE && h.pending[at].sqe.offset < 2 * BLOCK);
+    harness_complete_with(at, BLOCK - 1);
+    CHECK(h.store->state == VSR_IO_STORE_FAILED && h.store->error == -EIO);
+    CHECK(h.store->segments[0].phase == VSR_IO_SEGMENT_FREEING);
+    harness_close();
+}
+
 /* A PAD that covers a whole block is skipped, but a record behind it of
  * a sequence beyond the next ends the chain: the log recovers to the
  * record before the gap, and the next record written there is found by
@@ -8104,6 +8291,11 @@ int VSR_STORE_TESTS_MAIN(int argc, char **argv)
     RUN(test_review_unreplayed_op);
     RUN(test_review_base_lowering);
     RUN(test_review_memory_only_free);
+    RUN(test_short_superblock_create);
+    RUN(test_short_superblock_recovery);
+    RUN(test_short_superblock_growth);
+    RUN(test_short_superblock_idle);
+    RUN(test_short_superblock_freeing);
     RUN(test_review_scan_gap);
     RUN(test_review_successor_rules);
     RUN(test_review_header_floor);

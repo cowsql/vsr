@@ -670,11 +670,11 @@ slot (open/store-slot-fail-transient-holds).
 - **A transient read error** costs one re-read. The superblocks, every
   header and every range the chain replays are read twice before they are
   judged. A sweep skips a failed read to the next block without a re-read.
-- **A write error** after creation fences under
+- **A write error** once the store is READY fences under
   `VSR_IO_WRITE_ERROR_FENCE`. Under `VSR_IO_WRITE_ERROR_CONTINUE` it puts
   the store in memory-only mode: no further writes, no superblock, and
-  freeing as described above. A short superblock write is not taken for
-  an error (open/store-short-superblock-write).
+  freeing as described above. A short superblock write is a write error
+  like a negative one (decisions/no-split-writes).
 
 ## Tests
 
@@ -685,7 +685,7 @@ slot (open/store-slot-fail-transient-holds).
   - Creation and opening: `test_create`, `test_recover_missing`,
     `test_open_existing`.
   - Superblock writes: `test_growth`, `test_idle_superblock`,
-    `test_state_headers`.
+    `test_state_headers`, and the `test_short_superblock_*` cases.
   - Freeing: `test_free_segments`, `test_freeing_flush`,
     `test_reclaim_media`, `test_review_freeing_dirty`,
     `test_review_memory_only_free`.
@@ -714,8 +714,6 @@ slot (open/store-slot-fail-transient-holds).
 - A superblock read that fails twice, or a re-read that stays short, is
   reported as damage (open/store-recovery-read-errors-as-damage).
 - The log is a file, never a block device (open/store-block-devices).
-- A short superblock write counts as complete
-  (open/store-short-superblock-write).
 - A failed growth FALLOCATE fences the store even under
   `VSR_IO_WRITE_ERROR_CONTINUE` (open/store-growth-failure-fences).
 - Stray `clients-*` files are neither refused nor unlinked
