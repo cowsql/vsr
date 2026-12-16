@@ -160,10 +160,10 @@ runs of `mem_cluster_run`, in the warm start and the liveness check,
 complete every SEND OK. Every command it submits is 32 bytes in two spans.
 The profile flags of `tests/README.md` add warm starts, minimum budgets,
 partitions, harsh crashes, I/O faults, membership changes, reads, late
-votes and stores short of room. `make check` runs `cluster` (32 seeds, profile
+votes, stores short of room and logs that fill up. `make check` runs `cluster` (32 seeds, profile
 0), `cluster_extended` (16 seeds, profile 93), `cluster_late_votes` (16 seeds,
 profile 128), `cluster_late_membership` (5 seeds, profile 160) and
-`cluster_room` (16 seeds, profile 349), each 600 steps; "Campaigns"
+`cluster_room` (16 seeds, profile 861), each 600 steps; "Campaigns"
 below covers the rest.
 
 A vote that outlives its sender's crash does harm only after a long and
@@ -254,6 +254,7 @@ run on every action of every scheduler run and of every test over
 | Maximum-size commands and manifests under completion backpressure | Covered | `clients` `payload_backpressure` (maximum commands with APPLY held); `audit` `exact_apply_reservation`; `capture` `manifest_at_limits`; scheduler flag `2` |
 | Maximum-size results | Partially | The planner reserves `batch_entries * result_bytes` (`api_contract`, `unit/layout`); no result fills `result_bytes` (open/test-maximum-size-results) |
 | A store short of room for entries or clients | Covered | `room`; scheduler flag `256` (safety and S6 only: what each number counts is `room`'s to check) |
+| A log that fills up, in normal work, at starts and in transfers | Covered | `full_log` (which checkpoint is taken when, and whole groups on logs of twenty entries); scheduler flag `512` (no STORE past the bound, and S6: hints checkpoint there too, so it doesn't show that a full log asks by itself) |
 | Small capacities | Covered | `normal_contract` `minimum_capacity`, `lagging_peers_minimum_cache`; scheduler flag `2` (exact minimum lease and payload budgets), one to sixteen operations, `work_per_step` 1..16, output capacity 1..4 |
 | Numeric limits | Covered | `unit/validate`, `unit/layout`, `api_contract` (`UINT64_MAX` limits and timeouts); `view_change_edges` `view_domain_exhausted`; `failures` and `unit/runtime` (`VSR_FAILURE_EXHAUSTED`) |
 | Malformed input | Covered | `unit/validate`; `fuzzy/validation` under `make fuzz`; `api_contract`; `lifecycle` `completion_validation` |
@@ -274,7 +275,7 @@ header and replay command of each failing seed and a pass/fail summary, and
 exits nonzero on any failure. Replay one seed with `trace` in place of
 `quiet`.
 
-`make check` runs only profiles 0, 93, 128, 160 and 349. The campaigns below
+`make check` runs only profiles 0, 93, 128, 160 and 861. The campaigns below
 exercise flag `2`, and flag `32` and the others for more seeds and steps,
 outside `make check` to bound its time. Rerun them, from a build directory,
 after a change to the core (`src/*.c`):

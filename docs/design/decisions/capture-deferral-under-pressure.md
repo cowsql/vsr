@@ -13,6 +13,11 @@ starts nothing, or returns to idle from `CAPTURE_PENDING`, leaves the hint
 for a later poll, and goes on advertising the checkpoint it already
 published.
 
+A capture due because the log has no room (decisions/full-log-takes-a-checkpoint)
+is no optional maintenance, and a smaller baseline is enough for it: two leases
+and `progress_bytes`, which every input leaves free. It is tried again at each
+poll while the replica is short.
+
 Why: the code's comments give three reasons. A completed snapshot must
 not become a permanent consumer of the resources the next maximal command
 needs. A pending capture counts as busy for transitions and replay, so
@@ -21,7 +26,9 @@ protocol is about to reload, or evicting while capture stays deferred
 anyway, trades a deferred hint for an endless load and evict cycle.
 docs/vsr-api.md "Log and checkpoint transfer" makes deferral part of the
 contract. Advertising reserves no payload, and witnesses need it to trim,
-so a deferral does not hold it back.
+so a deferral does not hold it back. Without room no command is admitted to the
+log, and those that wait for it keep their payloads, so the baseline might never
+return; the one image more is dropped or replaces the old one once published.
 
 Rejected:
 

@@ -119,8 +119,8 @@ rules in [docs/vsr-api.md](../../vsr-api.md) "Indexed storage".
     incarnation and a counter that only increments.
 15. **No entry is accepted without room.** A proposal or a PREPARE's entry is
     accepted only while the entries accepted and not yet emitted are fewer than
-    the host's last ROOM less the entries emitted since. A state transfer's
-    entries don't ask, but count
+    the host's last ROOM less the entries emitted since. A state transfer
+    stores only the entries that fit in the same way
     ([decisions/host-reports-room](../decisions/host-reports-room.md)).
 
 ## How it works
@@ -187,7 +187,8 @@ one may. A proposal for a client with no known request marks its log slot
 A proposal takes the slot at `log_end` (invariant 10), with the current
 epoch and view, and the request's payload lease. The route that proposed it
 waits. Without room for one entry (invariant 15) nothing is proposed, no-ops
-included, and every route stays as it is until the next ROOM.
+included, and every route stays as it is until the next ROOM. A full replica
+takes a checkpoint meanwhile ([checkpoint.md](checkpoint.md) "Capture").
 
 On the primary, `network_poll` visits peers round-robin from `peer_cursor`,
 skipping itself and any peer with a send outstanding (`sending`). For a peer
@@ -503,7 +504,9 @@ commitment is inconsistent storage.
 
 - **A request short of room can wait for ever.** It holds its route and its
   payload until the host reports room, so `pending_requests` of them keep new
-  requests and queries out.
+  requests and queries out. The replica's own checkpoint makes the host report it
+  ([decisions/full-log-takes-a-checkpoint](../decisions/full-log-takes-a-checkpoint.md)),
+  unless an entry that doesn't commit keeps the log.
 - **Each change of commitment pauses the pipeline.** Readiness requires a
   clean, safe hard state, so after every commit advance the primary neither
   proposes nor sends until the HARD_STATE carrying it is safe, which under

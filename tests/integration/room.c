@@ -251,13 +251,18 @@ static uint32_t answered(const struct mem_node *node, uint64_t first,
     return count;
 }
 
+/* A member that ran out of room has trimmed its log behind a checkpoint. */
 static void logs_equal(const struct fixture *f, uint64_t last)
 {
+    uint64_t begin = 1;
+    for (uint32_t i = 0; i < f->count; i++)
+        if (stored(f->nodes[i])->log_begin > begin)
+            begin = stored(f->nodes[i])->log_begin;
     for (uint32_t i = 0; i < f->count; i++) {
         const struct mem_store *store = mem_node_store(f->nodes[i]);
         const struct mem_store *first = mem_node_store(f->nodes[0]);
         CHECK(stored(f->nodes[i])->log_end == last + 1);
-        for (uint64_t op = 1; op <= last; op++)
+        for (uint64_t op = begin; op <= last; op++)
             CHECK(mem_entry_equal(
                 mem_store_entry(store, mem_store_readable(store), op),
                 mem_store_entry(first, mem_store_readable(first), op)));
@@ -465,7 +470,7 @@ static void truncate_gives_nothing_back(uint32_t durability)
     mem_cluster_destroy(f.cluster);
 }
 
-/* A transfer doesn't ask for room, but the entries it stores use it. */
+/* The entries that a transfer stores use room like any others. */
 static void transfer_counts(void)
 {
     struct fixture f = create(NODES, VSR_DURABLE, 0);

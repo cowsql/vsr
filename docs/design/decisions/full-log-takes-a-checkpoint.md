@@ -1,0 +1,71 @@
+# A replica whose log is full takes a checkpoint in any state
+
+Governs: `src/checkpoint.c`, `src/transition.c`
+
+A replica is short when the host has reported room for no more entries
+(decisions/host-reports-room). A short full member that has applied something
+since its last checkpoint captures one by itself, with no hint and no
+`checkpoint_interval`, whatever state it is in:
+
+- **In normal work** at once. The requests that wait go on when the host reports
+  room again. If that checkpoint made no room, because entries past it hold the
+  log, one more follows once everything in the log is applied, and then none
+  until the host has reported room.
+- **In a round that has selected nothing yet** once what it knows to be committed
+  is replayed.
+- **At a start** after the replay. The replica enters its recorded state only
+  once the checkpoint is published.
+- **At the end of a transfer, a recovery's included**, after the replay and
+  before the NORMAL record.
+- **Between two chunks** of a transfer that doesn't fit. A chunk is stored as
+  far as there is room, and the rest is fetched again afterwards. The fetch
+  position is past every entry known to be committed, so past whatever the
+  checkpoint covers.
+
+It is a capture like any other, but for two things. A failed one is tried again
+after `retry_ns`, and so is one put off for memory, at each poll, as long as the
+replica is short. It also needs less memory than the capture baseline: the lease
+and the bytes that every input leaves free (decisions/capture-deferral-under-pressure).
+
+**A transfer that doesn't fit and has nothing to capture** waits `retry_ns` for
+the host. Then it takes the offered checkpoint, if that covers more than the
+member has applied and published, even where it would otherwise keep its own
+prefix. If the offer has none, it gives its selection up. The next round asks
+after another `retry_ns`, and may find that the source, which is likely to be as
+full, has taken a checkpoint meanwhile. A primary elect without such an offer
+stays until its election timer runs out: each view it left sooner would cost
+every member a hard state.
+
+**A witness** has no application to capture. It frees its log with a remote
+anchor, which a short one publishes during a round too
+(decisions/witness-remote-anchor-publication), or with the checkpoint that a
+transfer restores.
+
+Why:
+
+- Only a checkpoint lets a log free anything. What the host keeps back for one is
+  spent by the records of starts, views and recoveries, so the replica must take
+  it while it still fits, and not once it happens to be NORMAL: a member that
+  restarts often, or whose transfer doesn't fit, may never get there.
+- A start that waits costs one capture. A start that doesn't costs its records
+  each time, and the log of a group that restarts with nothing to do in between
+  would fill up.
+- A second checkpoint for each entry that commits would cost three records to
+  free one. Two in a row are what the host keeps room for.
+- The requests that wait for room hold their memory until there is some. A
+  capture that waited for them to let it go would wait for ever.
+- What a member has not been told is committed it can't capture. Only a
+  checkpoint of another member covers it.
+
+Rejected:
+
+- Going on without a checkpoint, in the recorded state or with the transfer, and
+  capturing once NORMAL. Each start would eat a part of what the host keeps back,
+  and after enough of them not even the checkpoint would fit.
+- Setting a full log aside and recovering from the group, as for damage. It gives
+  up the member's copy of entries that may have no other, owes a quorum recovery,
+  and leaves a group of one, or one whose members are all full, with nothing.
+- Storing a chunk whole although it doesn't fit. The host answers a STORE past
+  its log with a failure, which fences the replica.
+- Giving a selection up as soon as it doesn't fit. The host's next number is often
+  on its way: it follows a RECLAIM that comes after the TRIM.

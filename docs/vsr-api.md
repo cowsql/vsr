@@ -409,7 +409,10 @@ readable and durable prefixes.
 takes; `include/vsr.h` says how they count. Short of
 entries, a primary's requests wait without a reply, as does a linearizable read
 that needs the view's first NOOP, and a backup takes the part of a PREPARE that
-fits. Without these events there is no limit.
+fits. A full replica without room for another entry also takes a checkpoint by
+itself, in any state, for as long as something is applied since the last one, so
+report room again once that let the log shrink. Without these events there is no
+limit.
 
 Recovery discards torn transactions and their dependents and exposes a complete
 prefix. Previously acknowledged durable transactions cannot be discarded.
@@ -509,7 +512,7 @@ partial CAPTURE/FETCH objects after failure. Corruption reported by any snapshot
 operation fences the instance with `VSR_FAILURE_SNAPSHOT`.
 
 CHECKPOINT events and `checkpoint_interval` are coalescible scheduling hints,
-not completion promises. They capture only eligible applied progress, and may
+not completion promises. They capture only in NORMAL and only eligible applied progress, and may
 be deferred while replay, transfer, or another application fence is active, or
 while retained inputs leave less than the capture baseline; deferral releases
 only applied cache entries whose release restores that baseline and never

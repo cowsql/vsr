@@ -567,8 +567,10 @@ enum vsr_event_type {
  *
  * Without room for an entry a primary proposes nothing, no-ops included, and
  * its requests wait without a reply; a backup takes the part of a PREPARE that
- * fits. Entries accepted before a smaller number are still stored, and a state
- * transfer does not ask for room. Without room for a client the primary answers
+ * fits, and a state transfer stores only what fits. Entries accepted before a
+ * smaller number are still stored. A full replica without room takes a
+ * checkpoint by itself, in any state, if it has applied anything since the last:
+ * keep back what that stores. Without room for a client the primary answers
  * LIMIT to one with no completed record and no retained request; a log always
  * brings its clients. Both events are accepted in every state, also while
  * stopping, where they do nothing.
@@ -783,7 +785,7 @@ struct vsr_options {
     uint64_t transfer_timeout_ns; /* Nonzero; idle log-offer retention. */
     uint64_t batch_delay_ns;      /* 0: no intentional batching delay. */
     uint64_t
-        checkpoint_interval; /* In operations; 0: explicit requests only. */
+        checkpoint_interval; /* In operations; 0: no periodic checkpoints. */
     uint32_t start_mode;     /* enum vsr_start_mode */
     uint32_t durability;     /* enum vsr_durability */
     uint32_t join_role;      /* JOIN: FULL/WITNESS. RECOVER: FULL, WITNESS or

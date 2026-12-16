@@ -75,7 +75,7 @@ INTEGRATION_TESTS += tests/integration/lifecycle tests/integration/transitions \
   tests/integration/api_contract
 INTEGRATION_TESTS += tests/integration/failures tests/integration/view_change_edges \
   tests/integration/offers tests/integration/capture tests/integration/clients \
-  tests/integration/room
+  tests/integration/room tests/integration/full_log
 INTEGRATION_TESTS += tests/integration/uring_smoke \
   tests/integration/uring_refusals tests/integration/executor_conformance
 INTEGRATION_TESTS += tests/integration/engine tests/integration/streams \
@@ -259,6 +259,10 @@ tests_integration_room_SOURCES = tests/integration/room.c \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
 tests_integration_room_LDADD = $(LIBVSR)
+tests_integration_full_log_SOURCES = tests/integration/full_log.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_integration_full_log_LDADD = $(LIBVSR)
 tests_regression_trim_resend_SOURCES = tests/regression/trim_resend.c \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
@@ -415,10 +419,10 @@ tests_fuzzy_cluster_late_membership_CPPFLAGS = $(AM_CPPFLAGS) \
   -DCLUSTER_DEFAULT_SEED=2422 -DCLUSTER_DEFAULT_COUNT=5 \
   -DCLUSTER_DEFAULT_PROFILE=160
 tests_fuzzy_cluster_late_membership_LDADD = $(LIBVSR)
-# 16 seeds of 1+4+8+16+64+256: the wider union, short of room.
+# 16 seeds of 1+4+8+16+64+256+512: the wider union, short of room.
 tests_fuzzy_cluster_room_SOURCES = $(tests_fuzzy_cluster_SOURCES)
 tests_fuzzy_cluster_room_CPPFLAGS = $(AM_CPPFLAGS) \
-  -DCLUSTER_DEFAULT_COUNT=16 -DCLUSTER_DEFAULT_PROFILE=349
+  -DCLUSTER_DEFAULT_COUNT=16 -DCLUSTER_DEFAULT_PROFILE=861
 tests_fuzzy_cluster_room_LDADD = $(LIBVSR)
 EXTRA_PROGRAMS = tests/benchmark/core
 tests_benchmark_core_SOURCES = tests/benchmark/core.c \
