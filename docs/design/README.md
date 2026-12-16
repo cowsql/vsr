@@ -18,7 +18,8 @@ it.
 | `io/` | the I/O layer: `src/io/`, `include/vsr-io.h` |
 | `client.md` | the client: `src/client/`, `include/vsr-client.h` |
 | `sim.md` | the simulation: `src/sim/`, `include/vsr-sim.h` |
-| `testing.md` | the test layers, their oracles, and the harnesses in `tests/lib/` |
+| `testing.md` | the test layers, what each proves and leaves unproved, and the validation matrix |
+| `harnesses.md` | the oracles the tests check, and the harnesses in `tests/lib/` |
 | `decisions/` | one file per decision |
 | `open/` | one file per open problem |
 
