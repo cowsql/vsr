@@ -2,7 +2,7 @@
 
 Covers: `src/protocol.c`, `src/protocol.h`
 Contract: `include/vsr.h`; docs/design/model.md "Replication and recovery", "Storage and application state", "Client and read semantics", "Memory, scheduling, and failure"; docs/protocol.md "Authority and quorums", "Preparation and view change", "Restart and persistence"; docs/vsr-api.md "Driving the core", "Requests, replies, and reads", "Indexed storage"
-Tests: `tests/unit/inline_members.c`, `tests/integration/replication.c`, `tests/integration/normal_contract.c`, `tests/integration/clients.c`, `tests/integration/failures.c`, `tests/integration/lifecycle.c`, `tests/regression/lagging_reload.c`, `tests/regression/pressure_reload.c`, `tests/regression/trim_resend.c`, `tests/regression/reply_restore.c`, `tests/regression/view_change_minimum.c`, `tests/fuzzy/cluster.c`
+Tests: `tests/unit/inline_members.c`, `tests/integration/replication.c`, `tests/integration/normal_contract.c`, `tests/integration/clients.c`, `tests/integration/failures.c`, `tests/integration/lifecycle.c`, `tests/regression/lagging_reload.c`, `tests/regression/pressure_reload.c`, `tests/regression/trim_resend.c`, `tests/regression/reply_restore.c`, `tests/regression/restore_client_load.c`, `tests/regression/view_change_minimum.c`, `tests/fuzzy/cluster.c`
 
 ## Purpose
 
@@ -109,7 +109,7 @@ rules in [docs/vsr-api.md](../../vsr-api.md) "Indexed storage".
 12. **An executed reply is backed by the current revision.** A reply with
     `VSR_REPLY_EXECUTED` carries a completed client record loaded from the
     store in the current history generation, and is not emitted while a
-    RESTORE is outstanding
+    RESTORE is emitted but not yet safe
     ([decisions/executed-reply-redecided-after-restore](../decisions/executed-reply-redecided-after-restore.md)).
 13. **Transaction sequences are dense.** Each STORE takes `next_sequence`,
     which then increments. The scoreboard has `operations + 1` slots indexed
@@ -387,9 +387,10 @@ CORRUPT RECLAIM before they reach `vsr_protocol_complete`. A failed SEND
 and any other failed RECLAIM reach it.
 
 The client-record check compares with the safe commitment while the load
-reads the stored revision, so a CLIENT load reading a RESTORE that is
-stored but not yet safe can fence the replica
-([open/client-load-checked-against-safe-commit](../open/client-load-checked-against-safe-commit.md)).
+reads the stored revision. Only a RESTORE stores client records above the
+safe commitment, and no route loads until it is safe
+([requests.md](requests.md) "Client routes"), so a record above the
+commitment is inconsistent storage.
 
 ## Tests that prove it
 
@@ -414,6 +415,8 @@ stored but not yet safe can fence the replica
 - `tests/regression/trim_resend.c`: loads stay above `readable_begin`, and a
   peer below it gets COMMIT (invariant 5).
 - `tests/regression/reply_restore.c`: invariant 12.
+- `tests/regression/restore_client_load.c`: between a RESTORE's STORE and its
+  SYNC no route loads and no executed reply is emitted (invariant 12).
 - `tests/regression/view_change_minimum.c`: a waiting route releases its
   payload once stored.
 - `tests/fuzzy/cluster.c`: seeded and fuzzed clusters under faults, with the
