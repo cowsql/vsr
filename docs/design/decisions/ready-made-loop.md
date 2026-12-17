@@ -14,7 +14,9 @@ caller's own loop, with hooks:
 - Events the engine answers `AGAIN` wait for the next round, whose
   deadline is then now. Events it refuses with `EINVAL` or `ELIMIT` are
   dropped and counted in `events_rejected`; the hook sees no status, and a
-  caller that needs LIMIT answers runs its own loop.
+  caller that must know runs its own loop. `ELIMIT` is a STREAM_OPEN's
+  (open/engine-run-drops-elimit); a client too many gets its REPLY from the
+  core (decisions/core-admits-clients).
 - It returns `stats.failure` once set, the executor's negative errno from
   `submit_and_wait`, or OK once the engine is closed with no replica
   attached and its prepared batch, the hook's records included, is
@@ -25,7 +27,7 @@ lives in the ring entry and is valid until the next `vsr_io_complete`,
 `vsr_io_poll` or `vsr_io_submit`, in this loop or any other.
 
 Why: The ready-made loop serves callers without their own. A caller that
-must tell a refused REQUEST from an accepted one needs the statuses and
+must tell a refused event from an accepted one needs the statuses and
 therefore its own loop. Ring entries are reused by the next producer, and
 each of those calls may produce.
 

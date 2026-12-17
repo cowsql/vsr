@@ -210,10 +210,9 @@ restart, and reconfiguration. Only the latest completed result per client must
 be retained, but it is retained for every incarnation ever seen: nothing
 retires one
 ([open/core-retire-client-incarnation](open/core-retire-client-incarnation.md)).
-The io_uring host therefore bounds distinct incarnations with a deployment-wide
-`max_clients`; a request from a new incarnation beyond it is left unconsumed
-with `VSR_ELIMIT` for the caller to answer `LIMIT`. A host that reports its
-client room to the core instead has the primary answer `LIMIT`.
+A host therefore tells the core how many more its store takes, and the primary
+answers `LIMIT` to a new incarnation beyond that. The io_uring host counts
+against a deployment-wide `max_clients`.
 
 The primary answers a retry of the latest completed request with its cached
 result, and attaches a retry of a pending one to it. Older requests receive a

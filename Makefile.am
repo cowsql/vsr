@@ -80,7 +80,8 @@ INTEGRATION_TESTS += tests/integration/uring_smoke \
   tests/integration/uring_refusals tests/integration/executor_conformance
 INTEGRATION_TESTS += tests/integration/engine tests/integration/streams \
   tests/integration/snapshots tests/integration/crash_points \
-  tests/integration/restart tests/integration/uring_faults
+  tests/integration/restart tests/integration/uring_faults \
+  tests/integration/log_room
 REGRESSION_TESTS = tests/regression/trim_resend \
   tests/regression/recovery_coverage tests/regression/transfer_anchor \
   tests/regression/witness_prefix tests/regression/boundary_from_view_change \
@@ -194,6 +195,8 @@ tests_integration_crash_points_SOURCES = tests/integration/crash_points.c \
 tests_integration_crash_points_LDADD = $(LIBVSR)
 tests_integration_restart_SOURCES = tests/integration/restart.c $(IO_WORLD)
 tests_integration_restart_LDADD = $(LIBVSR)
+tests_integration_log_room_SOURCES = tests/integration/log_room.c $(IO_WORLD)
+tests_integration_log_room_LDADD = $(LIBVSR)
 tests_integration_uring_faults_SOURCES = tests/integration/uring_faults.c \
   $(IO_WORLD)
 tests_integration_uring_faults_LDADD = $(LIBVSR)

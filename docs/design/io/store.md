@@ -7,7 +7,8 @@ Tests: `tests/unit/store.c`, `tests/integration/crash_points.c`, `tests/integrat
 The on-disk format (superblocks, segment headers, records, clients files),
 recovery of an existing log and the freeing of segment slots are in
 [store-format.md](store-format.md). [store-open.md](store-open.md) says
-what a start does with the files it finds. This doc covers what the store does
+what a start does with the files it finds, and [store-room.md](store-room.md)
+how many entries and clients the store still takes. This doc covers what the store does
 with a log while it runs: packing, the tail ring, writes and flushes, the
 indexes and the loads.
 
@@ -73,9 +74,10 @@ It is a sans-IO planner, like the rest of the I/O layer:
     have none. The versions table holds every version a TRUNCATE removed,
     until the applied RECLAIM passes it. A recovered store starts with
     `retained_begin` at `log_begin` and no version.
-11. **The client table holds at most `max_clients` entries**, in-flight
-    ones included (decisions/admission-in-flight-flag). A client's
-    completed record never moves back to a lower request number.
+11. **What the log brings has a place in the client table**, which takes
+    two histories of `max_clients` (decisions/core-admits-clients). Completed
+    records are at most `max_clients`. A client's completed record never moves
+    back to a lower request number.
 12. **A CLIENT or REQUEST load whose answer a later change rewrote
     completes `RETRY`**, never with another revision's answer, except as
     open/store-load-answers-another-revision says. A LOG load reads the
@@ -118,6 +120,9 @@ It returns `ELIMIT` when a capacity rule fails:
                  + 2 * header_bytes + block_bytes
   ```
 
+- the slots that a checkpoint can free hold an entry and what is kept back
+  ([store-room.md](store-room.md) "The smallest log").
+
 The replica also bounds `inflight_writes` by
 `VSR_IO_ENGINE_INFLIGHT_WRITES_MAX`.
 
@@ -143,8 +148,8 @@ is registered with the executor as one fixed buffer.
 
 The extent FIFO holds `cache_bytes / (segment_bytes - max_record_bytes) +
 4` extents: one per segment start the ring can hold, plus the wrap and the
-partial first one. The client table has a power of two of at least `2 *
-max_clients` buckets.
+partial first one. The client table has a power of two above `2 *
+max_clients` buckets, so a search always finds an empty one.
 
 ### Options
 
@@ -162,7 +167,7 @@ which means 100 ms.
 | `flush_interval_ns` | The replicated write-behind cadence and the idle superblock delay; 0 means 100 ms |
 | `write_behind_bytes` | Unwritten bytes above which STOREs are held |
 | `cache_bytes` | The tail ring; at least the ring rule |
-| `max_entries`, `max_clients` | Index capacities |
+| `max_entries`, `max_clients` | Rows of the op ring; clients the group may have |
 | `inflight_writes` | Record writes in flight at once |
 
 ### Life cycle
@@ -272,6 +277,9 @@ record (`vsr_io_codec_put_record`). The record carries the generation,
 the run and `durable` ("SYNC and flushes"). The
 store indexes it from the ring copy and completes the STORE `OK`.
 
+What is kept back for a checkpoint keeps a STORE from finding no slot in normal
+work ([store-room.md](store-room.md)).
+
 Held STOREs are tried again at every poll and whenever any executor
 record of the store completes. They are also tried after a RECLAIM, a
 capture's end, a base set and a base resume.
@@ -356,8 +364,9 @@ replicated mode, which has no SYNC, `durable` follows `durable_now`.
   for:
   - by freeing, after a superblock write;
   - by a completed superblock write that raised the floor, while `READY`;
-  - by a STORE held for a slot or for versions, while a RECLAIM or base
-    term waits for the media and `written > flushed`;
+  - by a STORE held for a slot or for versions, and at a poll while the log
+    has no room, while a RECLAIM or base term waits for the media and
+    `written > flushed`;
   - once the written bytes no flush covered pass half the ring, and by a
     STORE held for the media floor (decisions/tail-ring);
   - by a flush that failed.
@@ -425,7 +434,8 @@ the replica's poll turns into a STATUS op.
   the same copy, and the slots that waited for that flush are `FREEING` again.
   The next flush follows all of it. A segment whose header is written again
   keeps its phase.
-- **A growth.** Only the STORE that needs the slot waits.
+- **A growth.** It is mostly asked for ahead ([store-room.md](store-room.md)
+  "Growth ahead"), and then nothing waits but a STORE that does need the slot.
 - **A cold read.** The LOAD stays at the head of its queue, without its slab,
   and is resolved and read again after the delay. The LOADs behind it wait, hot
   ones too, as behind any cold read. The core loads the client's record for
@@ -449,12 +459,12 @@ descriptor against the record's length first, then applies each change:
 
 | Change | Effect |
 | --- | --- |
-| APPEND | An empty change or a zero `first` is `CORRUPT`. Each entry must be the next op at `log_end`. Its op ring slot takes the version; a slot holding another op means an unreclaimed revision still names it: `FAILED`, or a refusal in a recovery. A client's entry links `previous` to the client's retained op, becomes the retained op, and clears the in-flight flag. The client entry is created when absent. |
+| APPEND | An empty change or a zero `first` is `CORRUPT`. Each entry must be the next op at `log_end`. Its op ring slot takes the version; a slot holding another op means an unreclaimed revision still names it: `FAILED`, or a refusal in a recovery. A client's entry links `previous` to the client's retained op, and becomes the retained op. The client entry is created when absent. |
 | TRUNCATE | A zero `first`, or one below `log_begin`, is `CORRUPT`. From `log_end - 1` down to `first`, each version moves to the versions table, whose rows the STORE waited for, with `truncated` set to the sequence, and leaves the ring. A client whose retained op it was falls back to `previous` when that op is still current and at or above `log_begin`, else to none. |
-| CLIENTS | An empty change is `CORRUPT`. Per record: a zero id or number is `CORRUPT`. A greater number replaces the client's record and clears the in-flight flag; an equal number with another op is `CORRUPT`; a lower number is ignored. |
+| CLIENTS | An empty change is `CORRUPT`. Per record: a zero id or number is `CORRUPT`. A greater number replaces the client's record; an equal number with another op is `CORRUPT`; a lower number is ignored. |
 | HARD_STATE | Decoded into the hard-state copy. |
 | PUBLISH | The anchor is replaced, its manifest copied out of the ring. The latest capture becomes the base at the capture's sequence, through the capture's offsets, and a loaded base file at this sequence, through its own. Any other snapshot than the current base becomes the base at this sequence, the entries' offsets unchanged: a witness keeps no records, and recovery loads the file after its scan. |
-| RESTORE | An op of `UINT64_MAX` is `CORRUPT`. The anchor is replaced. When `op + 1` is above `log_begin`, `log_begin` becomes it, recorded in the trim history, and `log_end` is raised to at least that; the ring keeps the older ops for older revisions. The table keeps only the entries its loaded file covers, none when no file was loaded, and those in flight, which hold no record. The retained ops are then rebuilt over `[log_begin, log_end)`, which creates an entry for each client that has one. |
+| RESTORE | An op of `UINT64_MAX` is `CORRUPT`. The anchor is replaced. When `op + 1` is above `log_begin`, `log_begin` becomes it, recorded in the trim history, and `log_end` is raised to at least that; the ring keeps the older ops for older revisions. The table keeps only the entries its loaded file covers, none when no file was loaded. The retained ops are then rebuilt over `[log_begin, log_end)`, which creates an entry for each client that has one. |
 | TRIM | A zero `first` is `CORRUPT`. Clamped to `log_end`; at or below `log_begin` it does nothing. Clients whose retained op it passes lose it; `log_begin` moves, and the trim history records it. |
 | IDENTITY | Only once, in sequence 1, else `CORRUPT`. The superblock is rewritten to carry it. |
 
@@ -464,8 +474,7 @@ and an index at capacity is `FAILED`, or a refusal in a recovery
 empty log takes its bounds from the first APPEND, TRIM or RESTORE.
 TRUNCATE, a TRIM that moves
 `log_begin`, and RESTORE set `reindexed`, and RESTORE sets `restored`. An
-entry left with no record, no retained op, no in-flight flag and nothing
-staged is deleted.
+entry left with no record, no retained op and nothing staged is deleted.
 
 The indexes are fixed arrays:
 
@@ -485,8 +494,7 @@ The indexes are fixed arrays:
   - the retained op;
   - the record's offset in the current base file;
   - the offset of the latest capture;
-  - the record staged from the file being loaded;
-  - the in-flight flag.
+  - the record staged from the file being loaded.
 
 **RECLAIM** of `oldest` returns `EINVAL` above `readable + 1` or outside
 `READY`. It raises `reclaim` (a lower `oldest` changes nothing) and
@@ -562,15 +570,6 @@ A CLIENT record whose id is not the load's is `CORRUPT`.
 
 ### Clients, captures and base files
 
-- **Admission.** `vsr_io_store_admit` is false for a zero id, and true for
-  a known incarnation. For an unknown one it is true while the table
-  holds fewer than `max_clients` entries, and it inserts the entry with
-  the in-flight flag set. `vsr_io_store_replied` clears the flag and
-  deletes an entry left with nothing. The engine calls admit from
-  `vsr_io_submit`, and replied for every non-OK REPLY and for a REQUEST
-  it drops because the core refused it, when that one holds the client's
-  place and no other of the client is queued
-  (decisions/admission-in-flight-flag).
 - **Capture.** `vsr_io_store_snapshot_clients` lists every completed
   record, as the log's or, when its slot was freed under the base, as the
   base file's (sequence 0, the base offset). It resets the capture
@@ -587,7 +586,8 @@ A CLIENT record whose id is not the load's is `CORRUPT`.
   - an equal number must name the same op, else `EINVAL`;
   - a lower number is ignored, and the file doesn't cover that entry;
   - a client only the file holds takes an entry at once, which nothing
-    deletes while its record is staged; a full table is `ELIMIT`.
+    deletes while its record is staged; a table full with two histories is
+    `ELIMIT`.
 
   `base_resume(OK)` packs the held transaction, which applies the file;
   if no load began, the file counts as empty. When no transaction waits,
@@ -597,8 +597,7 @@ A CLIENT record whose id is not the load's is `CORRUPT`.
   tests call it.
 
   Applying a base replaces each record of a lower number than the staged
-  one with a file-only record (sequence 0, the file offset) and clears the
-  in-flight flag there. It points each entry at its file offset, and sets
+  one with a file-only record (sequence 0, the file offset). It points each entry at its file offset, and sets
   `client_base` to the sequence, lowered below the record of any entry the
   file doesn't cover (decisions/base-files).
 
@@ -612,8 +611,8 @@ A CLIENT record whose id is not the load's is `CORRUPT`.
   - polls the store each iteration, and calls `prepare` and `complete`
     with the executor's records.
 
-  It owns the leases and the pool the loads use, and admission at
-  `vsr_io_submit`.
+  It owns the leases and the pool the loads use, and gives the core the
+  store's room.
 - **Replica** (`src/io/replica.c`): `check`, `size` and `init` at attach,
   `close` at detach, and `status`. Detach waits while packed bytes are
   unwritten, unless the store is fenced.
@@ -640,8 +639,7 @@ A CLIENT record whose id is not the load's is `CORRUPT`.
     later op.
   - A cold read in flight keeps its slab until its completion releases it.
 - **A failed STORE**: `CORRUPT` for bytes or a change the log
-  contradicts, `FAILED` for a full index or table or a slot it finds no
-  way to free. The store fences, since a non-OK STORE fences the replica
+  contradicts, `FAILED` for a full index or a slot it finds no way to free. The store fences, since a non-OK STORE fences the replica
   (`vsr.h`).
 - **During an open**, [store-open.md](store-open.md) says what each failure
   does.
@@ -704,16 +702,14 @@ A CLIENT record whose id is not the load's is `CORRUPT`.
 
 ## Known limits
 
-- A client the log brings finds no entry while admitted ones fill the
-  table, which fences (open/store-admission-crowds-out-logged-clients).
 - A CLIENTS record with an equal number is checked by its op only
   (open/store-client-equal-number-op-only).
 - A SYNC's flush waits for the latest SYNC's target
   (open/store-sync-waits-for-latest-target).
 - A cold read that fails for longer than the view timeout upsets the whole
   group (open/store-failing-read-churns-views).
-- A RECLAIM far ahead of the SYNCs flushes at the pace of slot exhaustion
-  (open/store-reclaim-flush-cadence).
+- A RECLAIM far ahead of the SYNCs is flushed for only once the log has no
+  room (open/store-reclaim-flush-cadence).
 - A PUBLISH of the latest capture relies on no capture overlapping it
   (open/store-publish-capture-offsets).
 - The store runs only on a file (open/store-block-devices). Its I/O

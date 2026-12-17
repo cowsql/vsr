@@ -681,7 +681,7 @@ static void change_option(struct vsr_io_replica_options *o, uint32_t refused)
         o->core.limits.manifest_bytes += 3 * (uint64_t)store->block_bytes / 4;
         break;
     case VSR_IO_STORE_REFUSED_MAX_SEGMENTS:
-        store->max_segments = 2; /* The log grew past them. */
+        store->max_segments = store->segments; /* The log grew past them. */
         break;
     case VSR_IO_STORE_REFUSED_MAX_ENTRIES:
         store->max_entries = o->core.limits.batch_entries;
@@ -748,12 +748,12 @@ static void option_case(struct iow_group *g, struct iow_app *app,
     /* A restart stores again what the group tells it: without a checkpoint
      * every few of them the log fills. */
     checkpoint_group(g);
-    CHECK(log_slots(app) >= 3);
+    CHECK(log_slots(app) > app->options.store.segments);
     free_files(&before);
 }
 
 /* One group for all of them: a checkpoint with four clients, then commands
- * enough for a third segment. */
+ * enough for the log to grow. */
 static void test_options(void)
 {
     for (uint32_t d = 0; d < 2; ++d) {
@@ -772,10 +772,11 @@ static void test_options(void)
         /* Each replicated start fetches: the harness has a node serve only
          * IOW_STREAMS streams. */
         app->fetch_by_stream = false;
-        for (uint32_t i = 0; i < 80 && log_slots(app) < 3; ++i) {
+        for (uint32_t i = 0; i < 80 && log_slots(app) <= iow.store.segments;
+             ++i) {
             iow_group_commit(&g, 4);
         }
-        CHECK(log_slots(app) >= 3);
+        CHECK(log_slots(app) > iow.store.segments);
         iow_run_for(SETTLE_NS);
         for (size_t i = 0; i < sizeof(option_cases) / sizeof(option_cases[0]);
              ++i) {

@@ -27,7 +27,7 @@
  * directory; a three-replica group's life (crash and RECOVER of a backup
  * and of the primary, a lost disk recovered through the group with a
  * snapshot fetch, a JOIN learner warmed and admitted by RECONFIGURE);
- * max_clients admission at the primary and at a backup; STOP, detach and
+ * the admission of clients at the primary and at a backup; STOP, detach and
  * close with work in flight; the minimum slab and file-slot counts with
  * caller_slabs = 0; a stream of commits received with the pool at the
  * minimum for the leases of the attached replica (decisions/lease-slabs);
@@ -438,63 +438,69 @@ static uint32_t clients_of(const struct iow_app *app)
     return store.clients;
 }
 
-/* max_clients (4) is enforced at vsr_io_submit: at the primary a fifth
- * client incarnation is ELIMIT (the caller answers LIMIT), while known
- * clients, retries included, go on; a backup admits a new client while
- * its table has room, and the redirect it answers (a REPLY other than OK)
- * ends that admission, so backups hold only what the group replicated;
- * once the table is full everywhere, every replica refuses the fifth. */
-static void test_admission(void)
+/* One request of `client` at `app`, taken whatever the client table holds;
+ * returns the status it is answered with. */
+static uint32_t answer_of(struct iow_app *app, uint64_t client, uint64_t number)
+{
+    struct replies_seen want = {app, app->replies + 1};
+    uint64_t lease;
+
+    CHECK(submit_one(app, client, number, &lease) == VSR_OK);
+    CHECK(iow_run_until(replies_seen, &want, 1000 * IOW_MS));
+    return app->last_reply_status;
+}
+
+/* max_clients is 8, and the core admits (decisions/core-admits-clients): the
+ * primary answers a ninth client LIMIT, again and again, while the eight go on,
+ * retries included. Nothing that a backup is asked takes a place there: full of
+ * its log's clients, it answers NOT_PRIMARY and takes the next APPENDs. */
+static void admission_case(uint32_t durability)
 {
     struct iow_group g;
     struct iow_app *primary;
     struct iow_app *backup;
-    struct replies_seen want;
-    uint64_t lease;
 
     iow_open_sim(3, seed(3), NULL);
-    iow.store.max_clients = 4;
+    iow.durability = durability;
+    CHECK(iow.store.max_clients == 8);
     g = iow_group_open(3, iow_cluster(3));
     primary = iow_group_primary(&g);
     CHECK(primary != NULL);
     backup = g.apps[(index_of(&g, primary) + 1) % 3];
-    iow_group_commit(&g, 3); /* Clients 1, 2 and 3. */
-    CHECK(iow_run_until(iow_group_normal, &g, 1000 * IOW_MS));
-    iow_run_for(50 * IOW_MS);
-    CHECK(clients_of(primary) == 3 && clients_of(backup) == 3);
-
-    /* A backup admits client 7 and redirects it: the admission ends. */
-    want.app = backup;
-    want.replies = backup->replies + 1;
-    CHECK(submit_one(backup, 7, 1, &lease) == VSR_OK);
-    CHECK(clients_of(backup) == 4);
-    CHECK(iow_run_until(replies_seen, &want, 1000 * IOW_MS));
-    CHECK(backup->last_reply_status == VSR_REPLY_NOT_PRIMARY);
-    CHECK(clients_of(backup) == 3);
-
-    /* The fourth client fills every table. */
-    iow_group_commit(&g, 4); /* Clients 4, 1, 2, 3. */
+    for (uint64_t client = 1; client <= 8; ++client) {
+        CHECK(answer_of(backup, 20 + client, 1) == VSR_REPLY_NOT_PRIMARY);
+        CHECK(answer_of(primary, client, 1) == VSR_REPLY_OK);
+    }
     iow_run_for(50 * IOW_MS);
     for (uint32_t i = 0; i < 3; ++i) {
-        CHECK(clients_of(g.apps[i]) == 4);
+        CHECK(clients_of(g.apps[i]) == 8);
     }
-    primary = iow_group_primary(&g);
-    CHECK(submit_one(primary, 5, 1, &lease) == VSR_ELIMIT);
-    CHECK(submit_one(backup, 6, 1, &lease) == VSR_ELIMIT);
-    /* Known clients go on: a retry of client 2's last request is the
-     * recorded reply, a new request of client 2 is executed. */
-    want.app = primary;
-    want.replies = primary->replies + 1;
-    CHECK(submit_one(primary, 2, iow_last_number(2), &lease) == VSR_OK);
-    CHECK(iow_run_until(replies_seen, &want, 1000 * IOW_MS));
-    CHECK(primary->last_reply_status == VSR_REPLY_OK);
-    want.replies = primary->replies + 1;
-    CHECK(submit_one(primary, 2, 100, &lease) == VSR_OK);
-    CHECK(iow_run_until(replies_seen, &want, 1000 * IOW_MS));
-    CHECK(primary->last_reply_status == VSR_REPLY_OK);
-    CHECK(clients_of(primary) == 4);
+    for (uint64_t number = 2; number <= 5; ++number) {
+        CHECK(answer_of(primary, 9, number) == VSR_REPLY_LIMIT);
+        CHECK(answer_of(backup, 9, number) == VSR_REPLY_NOT_PRIMARY);
+        CHECK(answer_of(backup, 20 + number, 1) == VSR_REPLY_NOT_PRIMARY);
+        for (uint64_t client = 1; client <= 8; ++client) {
+            CHECK(answer_of(primary, client, number) == VSR_REPLY_OK);
+        }
+    }
+    /* A retry of client 2's last request is the recorded reply. */
+    CHECK(answer_of(primary, 2, 5) == VSR_REPLY_OK);
+    CHECK(primary->replies_executed == primary->replies_ok);
+    CHECK(iow_run_until(iow_group_normal, &g, 1000 * IOW_MS));
+    iow_run_for(50 * IOW_MS);
+    for (uint32_t i = 0; i < 3; ++i) {
+        CHECK(clients_of(g.apps[i]) == 8);
+        CHECK(g.apps[i]->commands == 40);
+        CHECK(g.apps[i]->failed_ns == 0);
+    }
     iow_group_close(&g);
     iow_close();
+}
+
+static void test_admission(void)
+{
+    admission_case(VSR_DURABLE);
+    admission_case(VSR_REPLICATED);
 }
 
 /* -------------------------------------------------------------------------

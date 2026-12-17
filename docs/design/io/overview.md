@@ -31,7 +31,7 @@ the modules each have their own doc:
 | [link.md](link.md) | nodes, authorizations, links and the handshake |
 | [codec.md](codec.md) | the wire format, the cursor and CRC32C |
 | [stream.md](stream.md) | bulk streams |
-| [store.md](store.md) | the log store; its format is in [store-format.md](store-format.md), and what a start does with the files it finds in [store-open.md](store-open.md) |
+| [store.md](store.md) | the log store; its format is in [store-format.md](store-format.md), what a start does with the files it finds in [store-open.md](store-open.md), and what it still takes in [store-room.md](store-room.md) |
 | [snapshot.md](snapshot.md) | clients files and the joint snapshot ops |
 | [../sim.md](../sim.md) | the simulated executor of `vsr-sim.h` |
 | [../client.md](../client.md) | the client bookkeeping of `vsr-client.h` |
@@ -359,7 +359,7 @@ All of it is one archive, `src/libvsr.a` (decisions/one-library-archive).
 - **The executors.** [uring.md](uring.md) and [../sim.md](../sim.md)
   implement the seam; [uring.md](uring.md) holds the contract.
 - **The modules.** [engine.md](engine.md) holds the loop entry points in
-  detail: the step loop, op routing, admission, replica life cycle, pool,
+  detail: the step loop, op routing, replica life cycle, pool,
   slots and deadlines. The table under "Purpose" names the others.
 - **The client** ([../client.md](../client.md)) shares CRC32C with this
   layer and nothing else.
