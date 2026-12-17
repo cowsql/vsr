@@ -2632,8 +2632,9 @@ bool vsr_io_store_client_room(const struct vsr_io_store *store, uint64_t *room)
     }
     for (uint32_t i = 0; i < store->stores_count; ++i) {
         const struct vsr_store *held =
-            store->stores[ring_slot(store->stores_head, i,
-                                    store->limits.operations)]
+            store
+                ->stores[ring_slot(store->stores_head, i,
+                                   store->limits.operations)]
                 .transaction;
 
         for (uint32_t k = 0; k < held->count; ++k) {

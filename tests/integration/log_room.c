@@ -193,8 +193,7 @@ static void full_case(uint32_t limit, uint32_t durability)
     fprintf(stderr,
             "full: limit %u durability %u: %u slots, %" PRIu64
             " checkpoints, %u rounds end without room\n",
-            limit, durability, iow.segments, group.apps[0]->captures,
-            dry);
+            limit, durability, iow.segments, group.apps[0]->captures, dry);
     close_world();
 }
 
@@ -266,10 +265,10 @@ static void run_until_grown(int32_t waiting, uint64_t slots)
         CHECK(i < 200);
         commit_round(CLIENTS);
         for (uint32_t k = 0; k < 3; ++k) {
-            seen[k] = seen[k] || (waiting != 0 ? store_status(group.apps[k])
-                                                         .waiting == waiting
-                                               : slots_of(group.apps[k]) >
-                                                     slots);
+            seen[k] =
+                seen[k] ||
+                (waiting != 0 ? store_status(group.apps[k]).waiting == waiting
+                              : slots_of(group.apps[k]) > slots);
         }
     }
 }

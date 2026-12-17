@@ -88,9 +88,9 @@ struct vsr_io_lease {
  * from a link, or a caller event held under the caller's lease. */
 struct vsr_io_queued_event {
     struct vsr_event event;
-    uint32_t lease;    /* Engine lease index of a MESSAGE or of a completion
+    uint32_t lease; /* Engine lease index of a MESSAGE or of a completion
                        carrying one (a LOAD result), else NONE. */
-    uint32_t kind;     /* enum vsr_io_event_kind of the wrapper. */
+    uint32_t kind;  /* enum vsr_io_event_kind of the wrapper. */
 };
 
 /* A completion the routing decided at once (a SEND the link module

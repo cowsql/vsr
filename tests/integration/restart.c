@@ -772,7 +772,8 @@ static void test_options(void)
         /* Each replicated start fetches: the harness has a node serve only
          * IOW_STREAMS streams. */
         app->fetch_by_stream = false;
-        for (uint32_t i = 0; i < 80 && log_slots(app) <= iow.store.segments; ++i) {
+        for (uint32_t i = 0; i < 80 && log_slots(app) <= iow.store.segments;
+             ++i) {
             iow_group_commit(&g, 4);
         }
         CHECK(log_slots(app) > iow.store.segments);

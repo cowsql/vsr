@@ -2541,7 +2541,8 @@ static void test_room_first(void)
     run_for(5 * MS);
     make_request(app, 2, 2, &event);
     CHECK(submit_event(app, &event) == VSR_OK);
-    store->options.max_entries = (uint32_t)(store->log_end - store->retained_begin);
+    store->options.max_entries =
+        (uint32_t)(store->log_end - store->retained_begin);
     end = store->log_end;
     iterate(n);
     CHECK(app->replica->events_count == 0);

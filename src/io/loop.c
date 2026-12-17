@@ -464,8 +464,7 @@ static uint32_t room_events(const struct vsr_io_replica *replica,
         return 0;
     }
     if (store->room_given == 0 || store->room != room) {
-        events[n++] =
-            (struct vsr_event){.type = VSR_EVENT_ROOM, .id = room};
+        events[n++] = (struct vsr_event){.type = VSR_EVENT_ROOM, .id = room};
     }
     if (vsr_io_store_client_room(store, &room) &&
         (store->client_room_given == 0 || store->client_room != room)) {

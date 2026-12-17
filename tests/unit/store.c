@@ -161,8 +161,8 @@ struct disk {
     uint8_t again[DISK_BLOCKS];
     uint8_t lost[DISK_BLOCKS]; /* Dropped by a failed flush, and not written
                                   again: no flush may succeed over it. */
-    uint64_t revisions[2];     /* Of the superblock last written to each copy. */
-    bool flush_failed;         /* No flush succeeded since one failed. */
+    uint64_t revisions[2]; /* Of the superblock last written to each copy. */
+    bool flush_failed;     /* No flush succeeded since one failed. */
     /* The next `fail_times` operations of this opcode end with
      * `fail_result`, or 8 bytes short when it is 0. The bits choose, in turn,
      * the blocks that a failed flush spares and how much of a failed write
@@ -779,8 +779,7 @@ static void check_options(const struct vsr_io_store_options *options)
     struct vsr_io_store_options many = *options;
 
     many.segments = many.max_segments = 256;
-    CHECK(options->segments >= 2 &&
-          options->max_segments >= options->segments);
+    CHECK(options->segments >= 2 && options->max_segments >= options->segments);
     CHECK(vsr_io_store_check(&many, &limits, SLAB_BYTES) == VSR_OK);
 }
 
@@ -2955,15 +2954,15 @@ static void test_check_room(void)
         uint32_t max_segments;
         int rc;
     } cases[] = {
-        {57344, 2, 2, VSR_OK},    /* 50344 */
+        {57344, 2, 2, VSR_OK},     /* 50344 */
         {56832, 2, 2, VSR_ELIMIT}, /* 49832 */
         {56832, 2, 9, VSR_ELIMIT},
         {56832, 3, 3, VSR_OK},
         {32256, 3, 3, VSR_OK},     /* 2 * 25256 = 50512 */
         {31744, 3, 3, VSR_ELIMIT}, /* 2 * 24744 = 49488 */
         {31744, 4, 4, VSR_OK},
-        {7168, 300, 300, VSR_OK},     /* 299 * 168 = 50232 */
-        {7168, 299, 300, VSR_ELIMIT}, /* 298 * 168 = 50064 */
+        {7168, 300, 300, VSR_OK},       /* 299 * 168 = 50232 */
+        {7168, 299, 300, VSR_ELIMIT},   /* 298 * 168 = 50064 */
         {6656, 1000, 1000, VSR_ELIMIT}, /* Less than nothing. */
     };
     struct config c = base_config();
@@ -3038,49 +3037,147 @@ static void test_room_cases(void)
         /* A new log: 55808 of the current slot and 3 * 50344, less 41984:
          * 164856, which is 20.1 entries. */
         {{{VSR_IO_SEGMENT_OPEN, 1536}, FREE, FREE, FREE},
-         4, 1, 0, 0, FULL, 4096, 1, 20},
+         4,
+         1,
+         0,
+         0,
+         FULL,
+         4096,
+         1,
+         20},
         {{{VSR_IO_SEGMENT_HEADER, 1536}, FREE, FREE, FREE},
-         4, 1, 0, 0, FULL, 4096, 1, 20},
+         4,
+         1,
+         0,
+         0,
+         FULL,
+         4096,
+         1,
+         20},
         /* Nothing but the current slot: 55808 - 41984 = 13824. */
         {{{VSR_IO_SEGMENT_OPEN, 1536}, SEALED, SEALED, SEALED},
-         4, 1, 0, 0, FULL, 4096, 1, 1},
+         4,
+         1,
+         0,
+         0,
+         FULL,
+         4096,
+         1,
+         1},
         /* 48640 - 41984 = 6656 is less than an entry. */
         {{{VSR_IO_SEGMENT_OPEN, 8704}, SEALED, SEALED, SEALED},
-         4, 1, 0, 0, FULL, 4096, 1, 0},
+         4,
+         1,
+         0,
+         0,
+         FULL,
+         4096,
+         1,
+         0},
         /* A slot being freed is as good as a free one, whatever it waits for:
          * 2 * 50344 - 41984 = 58704. */
         {{{VSR_IO_SEGMENT_OPEN, 57000},
           {VSR_IO_SEGMENT_FREEING, 0},
           {VSR_IO_SEGMENT_FLUSHING, 0},
           SEALED},
-         4, 1, 0, 0, FULL, 4096, 1, 7},
+         4,
+         1,
+         0,
+         0,
+         FULL,
+         4096,
+         1,
+         7},
         /* The rest of the current slot counts while the largest record fits
          * behind the last block: 5632 do, and 5632 + 50344 - 41984 less the
          * result of one op, 5120, are 8872... */
         {{{VSR_IO_SEGMENT_OPEN, 51700}, FREE, SEALED, SEALED},
-         4, 2, 0, 0, FULL, 4096, 1, 1},
+         4,
+         2,
+         0,
+         0,
+         FULL,
+         4096,
+         1,
+         1},
         /* ...and 5120 don't: 50344 - 41984 - 5120 = 3240. */
         {{{VSR_IO_SEGMENT_OPEN, 51713}, FREE, SEALED, SEALED},
-         4, 2, 0, 0, FULL, 4096, 1, 0},
+         4,
+         2,
+         0,
+         0,
+         FULL,
+         4096,
+         1,
+         0},
         /* A slot that the log hasn't got yet is none: 50344 - 41984. */
         {{{VSR_IO_SEGMENT_OPEN, 57000}, FREE, SEALED},
-         3, 1, 0, 0, FULL, 4096, 1, 1},
+         3,
+         1,
+         0,
+         0,
+         FULL,
+         4096,
+         1,
+         1},
         /* Ops 6 to 10 have no result yet, 5120 each: 139256. */
         {{{VSR_IO_SEGMENT_OPEN, 1536}, FREE, FREE, FREE},
-         4, 11, 5, 10, FULL, 4096, 1, 16},
+         4,
+         11,
+         5,
+         10,
+         FULL,
+         4096,
+         1,
+         16},
         /* A witness stores none, but the commitment of ops 9 and 10: 159736. */
         {{{VSR_IO_SEGMENT_OPEN, 1536}, FREE, FREE, FREE},
-         4, 11, 5, 8, VSR_MEMBER_WITNESS, 4096, 1, 19},
+         4,
+         11,
+         5,
+         8,
+         VSR_MEMBER_WITNESS,
+         4096,
+         1,
+         19},
         /* max_entries over those retained, not those of the log. */
         {{{VSR_IO_SEGMENT_OPEN, 1536}, FREE, FREE, FREE},
-         4, 11, 10, 10, FULL, 12, 1, 2},
+         4,
+         11,
+         10,
+         10,
+         FULL,
+         12,
+         1,
+         2},
         {{{VSR_IO_SEGMENT_OPEN, 1536}, FREE, FREE, FREE},
-         4, 11, 10, 10, FULL, 12, 5, 6},
+         4,
+         11,
+         10,
+         10,
+         FULL,
+         12,
+         5,
+         6},
         {{{VSR_IO_SEGMENT_OPEN, 1536}, FREE, FREE, FREE},
-         4, 11, 10, 10, FULL, 10, 1, 0},
+         4,
+         11,
+         10,
+         10,
+         FULL,
+         10,
+         1,
+         0},
         /* What the log owes is more than it takes. */
         {{{VSR_IO_SEGMENT_OPEN, 1536}, SEALED, SEALED, SEALED},
-         4, 11, 5, 10, FULL, 4096, 1, 0},
+         4,
+         11,
+         5,
+         10,
+         FULL,
+         4096,
+         1,
+         0},
     };
 #undef FULL
 #undef FREE
@@ -3109,8 +3206,15 @@ static void test_room_cases(void)
 static void test_room_held(void)
 {
     static const struct room_case log = {
-        {{VSR_IO_SEGMENT_OPEN, 1536}, {VSR_IO_SEGMENT_FREE, 0}}, 2, 11, 10, 10,
-        VSR_MEMBER_FULL, 4096, 1, 1};
+        {{VSR_IO_SEGMENT_OPEN, 1536}, {VSR_IO_SEGMENT_FREE, 0}},
+        2,
+        11,
+        10,
+        10,
+        VSR_MEMBER_FULL,
+        4096,
+        1,
+        1};
     const struct config c = room_config();
     struct vsr_id client = {0xC, 1};
     uint64_t number = 1;
@@ -3140,8 +3244,8 @@ static void test_room_held(void)
     t = txn_begin(2);
     txn_clients(2, 1, &client, &number, &last, 16);
     CHECK(txns[2].bytes <= 512);
-    h.store->stores[1] = (struct vsr_io_pending_store){91, &txns[2].store, 2,
-                                                       txns[2].bytes};
+    h.store->stores[1] =
+        (struct vsr_io_pending_store){91, &txns[2].store, 2, txns[2].bytes};
     h.store->stores_count = 2;
     h.store->costs.entry = 63144 / 7; /* The sharper edge of the two. */
     CHECK(vsr_io_store_entry_room(h.store) == 7);
@@ -3218,8 +3322,7 @@ static void test_room_fits(void)
             log.slots = (uint32_t)room_random(&state, 4);
             log.used = 1536 + room_random(&state, 57344 - 1536 + 1);
             now.results = 29 - owed;
-            now.slots[0] =
-                (struct room_slot){VSR_IO_SEGMENT_OPEN, log.used};
+            now.slots[0] = (struct room_slot){VSR_IO_SEGMENT_OPEN, log.used};
             for (uint32_t i = 1; i < 4; ++i) {
                 now.slots[i].phase =
                     i <= log.slots
@@ -7982,7 +8085,8 @@ static void test_base_staged(void)
     struct config c = base_config();
     struct vsr_id a = {0xA, 1}; /* The log's record 1, the file's 5. */
     struct vsr_id b = {0xB, 1}; /* Only the file holds it. */
-    struct vsr_id n = {0xC, 1}; /* Its entry is in the log, its record in the file. */
+    struct vsr_id n = {
+        0xC, 1}; /* Its entry is in the log, its record in the file. */
     struct vsr_id d = {0xD, 1}; /* Only an abandoned load held it. */
     struct vsr_id z = {0x53, 1};
     struct vsr_id y = {0x52, 1};
