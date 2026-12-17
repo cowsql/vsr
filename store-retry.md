@@ -165,7 +165,13 @@ new entry fails after enough of them.
   op, and the replay stores them all again, up to two records for each op, while
   the entries above it keep every slot. A member whose captures failed for a
   while, so that the group's checkpoint is newer than its own, would fill its
-  log by one restart.
+  log by one restart. This holds in a STEADY epoch only. A recovery inside a
+  handoff, and an epoch transfer, adopt the newer checkpoint: a replay can't
+  pass a CHECK_EPOCH before the epoch is STEADY, and the handoff ends only after
+  the replay (`open/check-epoch-blocks-transfer`).
+- **The closing entry is known by its op, its view and the epoch the checkpoint
+  names**, not the epoch the replica is in now. This goes for every transfer, a
+  witness's included: a checkpoint from before the last RECONFIGURE counts too.
 
 Rejected: setting a full but undamaged log aside. In a group of one it is the
 only copy. Also moving live records to new segments inside the store: it breaks
@@ -206,7 +212,7 @@ All sizes are worst cases from the core's limits.
 A RESTORE below results that are stored raises the need at once, by more than it
 frees. No arithmetic can keep room for that, so the core doesn't issue one while
 the replica still holds its own checkpoint and the entry that the newer one
-closes with (section 3, the last rule).
+closes with (section 3). Inside a handoff it still does: a known gap (section 7).
 
 Entries the log takes = (guaranteed room − need) / `entry`, at least 0, and never
 more than the rows left in the op index (`max_entries`). The store reports 0
@@ -299,11 +305,15 @@ already.
   empties, and the fetch goes on where it stood. Until its end the application
   is fenced again.
 - With nothing to capture even so, it waits `retry_ns` for the host to report
-  room. Then it adopts the source's checkpoint, if that is newer than its own and
-  past what it applied, which empties its log. Results above such a checkpoint
-  can't be lost: there are none. Without one it gives up the selection and asks
-  again after `retry_ns`: what holds its log isn't committed at the source
-  either, and the next offer tells when it is.
+  room. Then it gives up the selection and asks again after `retry_ns`: what
+  holds its log isn't committed at the source either, and the next offer tells
+  when it is. It never adopts the source's checkpoint for want of room: a member
+  that holds the closing entry can replay through it. The one thing that stops
+  that replay is a CHECK_EPOCH of an epoch that isn't STEADY here. A member
+  between INSTALLED and STEADY asks again until it is, which doesn't wait for
+  the transfer; in a handoff the next round adopts a donor's newer checkpoint.
+- The limit of two checkpoints in one short period holds in state NORMAL only. A
+  transfer may take one for each part that the source commits (section 7).
 - A primary elect in that place waits for its election timer instead: each view
   it left sooner would cost every member a record.
 
@@ -344,6 +354,12 @@ clients that never come back. The core's count needs none.
   witness those are all the full members, so while one of them is away the
   witness's log only fills, and once it is full the group commits nothing until
   that member is back. Nothing fails, and answers resume then. Recorded as open.
+- **A transfer whose source commits slowly**, while the uncommitted entries hold
+  nearly the whole log, takes a checkpoint for each part and can use up the
+  reserve (`open/transfer-checkpoints-unbounded`). The limit of normal work
+  would let two members wait for each other, so it isn't applied.
+- **A recovery inside a handoff** still drops and stores again the results above
+  the group's newer checkpoint (`open/check-epoch-blocks-transfer`).
 - A primary whose disk fails keeps its role: no step-down here.
 - **A member whose cold reads fail or hang for longer than a view timeout**
   keeps the group changing views (`open/store-failing-read-churns-views`): as
