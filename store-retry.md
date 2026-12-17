@@ -356,7 +356,9 @@ clients that never come back. The core's count needs none.
   checkpoints. It needs those of `f + 1` full members. With `f = 1` and one
   witness those are all the full members, so while one of them is away the
   witness's log only fills, and once it is full the group commits nothing until
-  that member is back. Nothing fails, and answers resume then. Recorded as open.
+  that member is back. Answers resume then, and nothing fails as long as the view
+  stays: each view change meanwhile stores a hard state out of the reserve, and
+  once that is used up the witness fails. Recorded as open.
 - **A transfer whose source commits slowly**, while the uncommitted entries hold
   nearly the whole log, takes a checkpoint for each part and can use up the
   reserve (`open/transfer-checkpoints-unbounded`). The limit of normal work
