@@ -225,6 +225,7 @@ static void test_growth_ahead(void)
         struct iow_app *app;
 
         open_world(10 + d, durabilities[d]);
+        iow.max_entries = 1024; /* Not what runs out. */
         group = iow_group_open(1, iow_cluster(1));
         app = group.apps[0];
         CHECK(slots_of(app) < iow.store.max_segments);

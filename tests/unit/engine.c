@@ -2531,6 +2531,21 @@ static void test_room_first(void)
     CHECK(app->replies_ok == 1 && app->applied_entries == 1);
     vsr_io_replica_status(app->replica, NULL, &status);
     CHECK(status.room == store->room && status.room >= 1);
+
+    /* One entry at most, again after each: the core took every STORE off the
+     * number it had, so it is told the same one again. */
+    store->options.max_segments = store->slots;
+    store->costs.entry *= vsr_io_store_entry_room(store) * 2 / 3;
+    vsr_io_wake(n->io);
+    run_for(5 * MS);
+    CHECK(store->room == 1);
+    for (uint64_t number = 2; number <= 4; ++number) {
+        make_request(app, 2, number, &event);
+        queue_event(n, &event);
+        want.replies++;
+        CHECK(run_until(replies_reached, &want, 20000));
+        CHECK(store->room == 1 && app->last_reply_status == VSR_REPLY_OK);
+    }
     stop_app(app);
     check_idle_replica(app);
     detach_app(app);

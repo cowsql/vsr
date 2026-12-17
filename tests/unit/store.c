@@ -2932,6 +2932,331 @@ static void test_check(void)
                             &tail_alignment) == VSR_ELIMIT);
 }
 
+/* -------------------------------------------------------------------------
+ * The log's room (decisions/log-room)
+ *
+ * With the limits and blocks of 512 bytes of these tests, worked out by hand
+ * from docs/design/io/store-format.md, "Record": a record without entries,
+ * results or manifest has at most 2072 bytes, 2560 in whole blocks; a
+ * command's entry 328 + 256 more, 2656, so 3072; a client's result 40 +
+ * 64 more, 2176, so 2560. So an entry costs 3072, then 2560 for the commitment
+ * and 2560 for the result: 8192. Kept back are 16 records and two manifests of
+ * 64 bytes: 40960 + 1024 = 41984. The largest record has 4952 bytes and the
+ * header 1536, so a slot surely takes its segment_bytes - 7000.
+ * ---------------------------------------------------------------------- */
+
+/* The fewest slots of an attach: those but one take an entry and what is kept
+ * back, 50176 bytes. A slot that only a growth would add doesn't count. */
+static void test_check_room(void)
+{
+    static const struct {
+        uint64_t segment_bytes;
+        uint32_t segments;
+        uint32_t max_segments;
+        int rc;
+    } cases[] = {
+        {57344, 2, 2, VSR_OK},    /* 50344 */
+        {56832, 2, 2, VSR_ELIMIT}, /* 49832 */
+        {56832, 2, 9, VSR_ELIMIT},
+        {56832, 3, 3, VSR_OK},
+        {32256, 3, 3, VSR_OK},     /* 2 * 25256 = 50512 */
+        {31744, 3, 3, VSR_ELIMIT}, /* 2 * 24744 = 49488 */
+        {31744, 4, 4, VSR_OK},
+        {7168, 300, 300, VSR_OK},     /* 299 * 168 = 50232 */
+        {7168, 299, 300, VSR_ELIMIT}, /* 298 * 168 = 50064 */
+        {6656, 1000, 1000, VSR_ELIMIT}, /* Less than nothing. */
+    };
+    struct config c = base_config();
+
+    for (size_t i = 0; i < ARRAY_COUNT(cases); ++i) {
+        c.segment_bytes = cases[i].segment_bytes;
+        c.segments = cases[i].segments;
+        c.max_segments = cases[i].max_segments;
+        {
+            struct vsr_io_store_options o = store_options(&c);
+
+            CHECK(check_of(&o) == cases[i].rc);
+        }
+    }
+}
+
+struct room_slot {
+    uint32_t phase;
+    uint64_t used;
+};
+
+struct room_case {
+    struct room_slot slots[4]; /* Of 57344 bytes; HEADER or OPEN: current. */
+    uint32_t count;
+    uint64_t log_end;
+    uint64_t results;
+    uint64_t committed;
+    uint32_t role;
+    uint32_t max_entries;
+    uint64_t retained_begin;
+    uint64_t room;
+};
+
+/* The store of `c`, READY, with its log as the case has it. */
+static void room_set(const struct room_case *c)
+{
+    struct vsr_io_store *store = h.store;
+
+    store->slots = c->count;
+    store->current = NONE;
+    for (uint32_t i = 0; i < c->count; ++i) {
+        store->segments[i].phase = c->slots[i].phase;
+        store->segments[i].used = c->slots[i].used;
+        if (c->slots[i].phase == VSR_IO_SEGMENT_OPEN ||
+            c->slots[i].phase == VSR_IO_SEGMENT_HEADER) {
+            store->current = i;
+        }
+    }
+    store->log_end = c->log_end;
+    store->results_through = c->results;
+    store->hard.committed = c->committed;
+    store->hard.role = c->role;
+    store->options.max_entries = c->max_entries;
+    store->retained_begin = c->retained_begin;
+}
+
+static struct config room_config(void)
+{
+    struct config c = base_config();
+
+    c.segment_bytes = 57344;
+    c.segments = c.max_segments = 4;
+    return c;
+}
+
+static void test_room_cases(void)
+{
+#define FULL VSR_MEMBER_FULL
+#define FREE {VSR_IO_SEGMENT_FREE, 0}
+#define SEALED {VSR_IO_SEGMENT_SEALED, 57000}
+    static const struct room_case cases[] = {
+        /* A new log: 55808 of the current slot and 3 * 50344, less 41984:
+         * 164856, which is 20.1 entries. */
+        {{{VSR_IO_SEGMENT_OPEN, 1536}, FREE, FREE, FREE},
+         4, 1, 0, 0, FULL, 4096, 1, 20},
+        {{{VSR_IO_SEGMENT_HEADER, 1536}, FREE, FREE, FREE},
+         4, 1, 0, 0, FULL, 4096, 1, 20},
+        /* Nothing but the current slot: 55808 - 41984 = 13824. */
+        {{{VSR_IO_SEGMENT_OPEN, 1536}, SEALED, SEALED, SEALED},
+         4, 1, 0, 0, FULL, 4096, 1, 1},
+        /* 48640 - 41984 = 6656 is less than an entry. */
+        {{{VSR_IO_SEGMENT_OPEN, 8704}, SEALED, SEALED, SEALED},
+         4, 1, 0, 0, FULL, 4096, 1, 0},
+        /* A slot being freed is as good as a free one, whatever it waits for:
+         * 2 * 50344 - 41984 = 58704. */
+        {{{VSR_IO_SEGMENT_OPEN, 57000},
+          {VSR_IO_SEGMENT_FREEING, 0},
+          {VSR_IO_SEGMENT_FLUSHING, 0},
+          SEALED},
+         4, 1, 0, 0, FULL, 4096, 1, 7},
+        /* The rest of the current slot counts while the largest record fits
+         * behind the last block: 5632 do, and 5632 + 50344 - 41984 less the
+         * result of one op, 5120, are 8872... */
+        {{{VSR_IO_SEGMENT_OPEN, 51700}, FREE, SEALED, SEALED},
+         4, 2, 0, 0, FULL, 4096, 1, 1},
+        /* ...and 5120 don't: 50344 - 41984 - 5120 = 3240. */
+        {{{VSR_IO_SEGMENT_OPEN, 51713}, FREE, SEALED, SEALED},
+         4, 2, 0, 0, FULL, 4096, 1, 0},
+        /* A slot that the log hasn't got yet is none: 50344 - 41984. */
+        {{{VSR_IO_SEGMENT_OPEN, 57000}, FREE, SEALED},
+         3, 1, 0, 0, FULL, 4096, 1, 1},
+        /* Ops 6 to 10 have no result yet, 5120 each: 139256. */
+        {{{VSR_IO_SEGMENT_OPEN, 1536}, FREE, FREE, FREE},
+         4, 11, 5, 10, FULL, 4096, 1, 16},
+        /* A witness stores none, but the commitment of ops 9 and 10: 159736. */
+        {{{VSR_IO_SEGMENT_OPEN, 1536}, FREE, FREE, FREE},
+         4, 11, 5, 8, VSR_MEMBER_WITNESS, 4096, 1, 19},
+        /* max_entries over those retained, not those of the log. */
+        {{{VSR_IO_SEGMENT_OPEN, 1536}, FREE, FREE, FREE},
+         4, 11, 10, 10, FULL, 12, 1, 2},
+        {{{VSR_IO_SEGMENT_OPEN, 1536}, FREE, FREE, FREE},
+         4, 11, 10, 10, FULL, 12, 5, 6},
+        {{{VSR_IO_SEGMENT_OPEN, 1536}, FREE, FREE, FREE},
+         4, 11, 10, 10, FULL, 10, 1, 0},
+        /* What the log owes is more than it takes. */
+        {{{VSR_IO_SEGMENT_OPEN, 1536}, SEALED, SEALED, SEALED},
+         4, 11, 5, 10, FULL, 4096, 1, 0},
+    };
+#undef FULL
+#undef FREE
+#undef SEALED
+    const struct config c = room_config();
+
+    for (size_t i = 0; i < ARRAY_COUNT(cases); ++i) {
+        uint64_t room;
+
+        harness_open(&c);
+        CHECK(vsr_io_store_entry_room(h.store) == 0); /* Not READY. */
+        CHECK(!vsr_io_store_client_room(h.store, &room));
+        harness_start(VSR_START_NEW);
+        room_set(&cases[i]);
+        room = vsr_io_store_entry_room(h.store);
+        if (room != cases[i].room) {
+            fprintf(stderr, "case %zu: room %" PRIu64 "\n", i, room);
+            CHECK(false);
+        }
+        harness_close();
+    }
+}
+
+/* The STOREs that wait are off the room, with what they leave to store, and
+ * the clients of those are the core's to count. */
+static void test_room_held(void)
+{
+    static const struct room_case log = {
+        {{VSR_IO_SEGMENT_OPEN, 1536}, {VSR_IO_SEGMENT_FREE, 0}}, 2, 11, 10, 10,
+        VSR_MEMBER_FULL, 4096, 1, 1};
+    const struct config c = room_config();
+    struct vsr_id client = {0xC, 1};
+    uint64_t number = 1;
+    uint64_t last = 12;
+    struct txn *t;
+    uint64_t room = 7;
+
+    harness_open(&c);
+    harness_start(VSR_START_NEW);
+    room_set(&log);
+    /* 55808 + 50344 - 41984 = 64168. */
+    CHECK(vsr_io_store_entry_room(h.store) == 7);
+    CHECK(vsr_io_store_client_room(h.store, &room) && room == 8);
+    /* Two small entries, 2 * 5120 to store after them, and their record in
+     * whole blocks. */
+    t = txn_begin(1);
+    txn_entries(t, 11, 2, 8, client, 1);
+    (void)txn_finish(t);
+    CHECK(t->bytes <= 512);
+    h.store->stores[0] =
+        (struct vsr_io_pending_store){90, &t->store, 1, t->bytes};
+    h.store->stores_head = 0;
+    h.store->stores_count = 1;
+    CHECK(vsr_io_store_entry_room(h.store) == 6); /* 53416 */
+    CHECK(!vsr_io_store_client_room(h.store, &room) && room == 8);
+    /* Their results: no op is left without one, and 63144 are left. */
+    t = txn_begin(2);
+    txn_clients(2, 1, &client, &number, &last, 16);
+    CHECK(txns[2].bytes <= 512);
+    h.store->stores[1] = (struct vsr_io_pending_store){91, &txns[2].store, 2,
+                                                       txns[2].bytes};
+    h.store->stores_count = 2;
+    h.store->costs.entry = 63144 / 7; /* The sharper edge of the two. */
+    CHECK(vsr_io_store_entry_room(h.store) == 7);
+    h.store->costs.entry = 63144 / 7 + 1;
+    CHECK(vsr_io_store_entry_room(h.store) == 6);
+    h.store->stores_count = 0;
+    CHECK(vsr_io_store_client_room(h.store, &room) && room == 8);
+    /* One that failed holds no request back: the next STORE tells. */
+    h.store->state = VSR_IO_STORE_FAILED;
+    CHECK(vsr_io_store_entry_room(h.store) == UINT64_MAX);
+    h.store->state = VSR_IO_STORE_READY;
+    harness_close();
+}
+
+/* The model of the log that test_room_fits fills: each record behind the last
+ * whole block, or in the next slot. False once there is none. */
+struct room_log {
+    uint64_t used;
+    uint32_t slots; /* That may be taken yet. */
+};
+
+static bool room_pack(struct room_log *log, uint64_t bytes)
+{
+    const uint64_t at = round_up(log->used, 512);
+
+    if (at + bytes <= 57344) {
+        log->used = at + bytes;
+        return true;
+    }
+    if (log->slots == 0) {
+        return false;
+    }
+    log->slots--;
+    log->used = 1536 + bytes;
+    return true;
+}
+
+static uint64_t room_random(uint64_t *state, uint64_t below)
+{
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    return *state % below;
+}
+
+/* Whenever the room is 1 or more, one more entry with all its records fits,
+ * after those that the log still owes and before a checkpoint's, in whatever
+ * order, with no slot freed and none added. The records are the largest there
+ * are, or several in one, up to the largest record. */
+static void test_room_fits(void)
+{
+    static const uint64_t seeds[] = {1, 0x604, 0x9E3779B97F4A7C15};
+    const struct config c = room_config();
+    uint32_t tight = 0;
+
+    harness_open(&c);
+    harness_start(VSR_START_NEW);
+    for (size_t k = 0; k < ARRAY_COUNT(seeds); ++k) {
+        uint64_t state = seeds[k];
+
+        for (uint32_t run = 0; run < 20000; ++run) {
+            struct room_case now = {.log_end = 30,
+                                    .committed = 29,
+                                    .role = VSR_MEMBER_FULL,
+                                    .max_entries = 4096,
+                                    .retained_begin = 1};
+            uint64_t records[128];
+            uint32_t count = 0;
+            uint32_t owed = (uint32_t)room_random(&state, 12);
+            struct room_log log;
+
+            now.count = 4;
+            log.slots = (uint32_t)room_random(&state, 4);
+            log.used = 1536 + room_random(&state, 57344 - 1536 + 1);
+            now.results = 29 - owed;
+            now.slots[0] =
+                (struct room_slot){VSR_IO_SEGMENT_OPEN, log.used};
+            for (uint32_t i = 1; i < 4; ++i) {
+                now.slots[i].phase =
+                    i <= log.slots
+                        ? (uint32_t[]){VSR_IO_SEGMENT_FREE,
+                                       VSR_IO_SEGMENT_FREEING,
+                                       VSR_IO_SEGMENT_FLUSHING}[i - 1]
+                        : (uint32_t)VSR_IO_SEGMENT_SEALED;
+            }
+            room_set(&now);
+            if (vsr_io_store_entry_room(h.store) == 0) {
+                continue;
+            }
+            tight += vsr_io_store_entry_room(h.store) == 1 ? 1 : 0;
+            records[count++] = 2656;
+            for (uint32_t i = 0; i < owed + 1; ++i) {
+                records[count++] = 2072;
+                records[count++] = 2176;
+            }
+            for (uint32_t i = 0; i < 16; ++i) {
+                records[count++] = i < 2 ? 2072 + 64 : 2072;
+            }
+            while (count > 0) {
+                uint32_t at = (uint32_t)room_random(&state, count);
+                uint64_t bytes = records[at];
+
+                records[at] = records[--count];
+                while (count > 0 && bytes + records[count - 1] <= 4952 &&
+                       room_random(&state, 3) == 0) {
+                    bytes += records[--count];
+                }
+                CHECK(room_pack(&log, bytes));
+            }
+        }
+    }
+    CHECK(tight > 1000);
+    harness_close();
+}
+
 /* Creation (decisions/log-created-aside): the directory, the probe of
  * `log`, the listing that finds no earlier store's files, `log.tmp`, one FALLOCATE per slot, both superblocks, the first
  * header, the file's flush, the rename, the directory's. NOT_FOUND and READY
@@ -11273,6 +11598,154 @@ static void test_stop_last_try(void)
     }
 }
 
+/* A log without room, and no STORE held or to come: nothing but the end of what
+ * kept slot 0 past its RECLAIM frees it, and then there is room again. Kept by
+ * a cold read that is out, by a capture that reads the log, and, under
+ * FDATASYNC, by the flush that nobody else asks for (decisions/freeing-floor,
+ * decisions/log-room). */
+static void test_slot_frees_alone(void)
+{
+    enum { COLD_READ, CAPTURE, FLUSH, VARIANTS };
+    struct vsr_id x = {0x51, 1};
+
+    for (uint32_t run = 0; run < 2 * VARIANTS; ++run) {
+        const uint32_t variant = run / 2;
+        struct config c = room_config();
+        struct vsr_io_client_snapshot out[4];
+        uint64_t sequence;
+        uint64_t op;
+
+        c.sync_mode = run % 2 == 0 ? VSR_IO_SYNC_FDATASYNC : VSR_IO_SYNC_DSYNC;
+        if (variant == FLUSH && c.sync_mode == VSR_IO_SYNC_DSYNC) {
+            continue; /* Written is on media. */
+        }
+        c.segments = c.max_segments = 2;
+        sequence = media_setup(&c);
+        harness_capture(x);
+        store_run(txn_publish(++sequence, x, h.store->log_end - 1));
+        if (variant == COLD_READ) {
+            (void)load_log(h.store->readable, 1, 2, 1, limits.message_bytes);
+        } else if (variant == CAPTURE) {
+            /* Client 0xC's record is in slot 0. */
+            CHECK(vsr_io_store_snapshot_clients(h.store, out, 4) == 1);
+        }
+        op = submit(txn_trim(++sequence, h.store->log_end - 1));
+        do { /* Records that no checkpoint has kept room for. */
+            run_but(VSR_IO_SQE_READ);
+            expect_completion(op, VSR_IO_OK);
+            op = submit(txn_hard(++sequence, VSR_MEMBER_FULL));
+        } while (vsr_io_store_entry_room(h.store) > 0);
+        run_but(VSR_IO_SQE_READ);
+        expect_completion(op, VSR_IO_OK);
+        CHECK(h.store->current == 1 && h.store->stores_count == 0);
+        CHECK(h.store->segments[0].phase == VSR_IO_SEGMENT_SEALED);
+
+        if (variant == FLUSH) {
+            store_run(txn_hard(++sequence, VSR_MEMBER_FULL));
+            CHECK(h.store->written == sequence);
+            CHECK(h.store->flushed < sequence);
+        } else {
+            op = submit_sync(sequence);
+            run_but(VSR_IO_SQE_READ);
+            expect_completion(op, VSR_IO_OK);
+        }
+        disk.flushes = 0;
+        expect_completion(submit_reclaim(sequence), VSR_IO_OK);
+        run_but(VSR_IO_SQE_READ);
+        if (variant != FLUSH) {
+            h.now += UINT64_C(60000000000);
+            run_but(VSR_IO_SQE_READ);
+            CHECK(vsr_io_store_entry_room(h.store) == 0);
+            CHECK(h.store->segments[0].phase == VSR_IO_SEGMENT_SEALED);
+        }
+        if (variant == COLD_READ) {
+            struct vsr_io_completion completion;
+
+            CHECK(h.pending_count == 1 && h.store->loads_count == 1);
+            harness_complete(pending_of(VSR_IO_SQE_READ));
+            CHECK(next_completion(&completion));
+            CHECK(completion.status == VSR_IO_OK && completion.lease != NONE);
+            release_lease(completion.lease);
+        } else if (variant == CAPTURE) {
+            vsr_io_store_capture_end(h.store, x, h.store->readable);
+        }
+        harness_run();
+        CHECK(h.store->segments[0].phase == VSR_IO_SEGMENT_FREE);
+        CHECK(vsr_io_store_entry_room(h.store) >= 1);
+        CHECK(h.store->syncs_count == 0);
+        CHECK(variant != FLUSH || disk.flushes >= 2); /* And its own. */
+        sequence = fill_slot(sequence + 1);
+        CHECK(h.store->current == 0 && h.store->slots == 2);
+        harness_close();
+    }
+}
+
+/* The store asks for that flush only while there is no room: with some, the
+ * floor waits for the next one that comes. */
+static void test_room_spares_flush(void)
+{
+    struct config c = room_config();
+    struct vsr_id x = {0x51, 1};
+    uint64_t sequence;
+
+    sequence = media_setup(&c);
+    harness_capture(x);
+    store_run(txn_publish(++sequence, x, h.store->log_end - 1));
+    store_run(txn_trim(++sequence, h.store->log_end - 1));
+    disk.flushes = 0;
+    expect_completion(submit_reclaim(sequence), VSR_IO_OK);
+    harness_run();
+    CHECK(vsr_io_store_entry_room(h.store) >= 1);
+    CHECK(h.store->segments[0].phase == VSR_IO_SEGMENT_SEALED);
+    CHECK(disk.flushes == 0 && h.store->reclaimed < sequence);
+    harness_close();
+}
+
+/* A slot more is asked for while the log still takes entries, and the STOREs go
+ * on behind its FALLOCATE. Without one, the disk being full, they go on in the
+ * slots there are, and the status says what is waited for. */
+static void test_growth_ahead(void)
+{
+    for (uint32_t refused = 0; refused < 2; ++refused) {
+        struct config c = room_config();
+        uint64_t sequence = 1;
+        uint32_t stores = 0;
+        uint64_t room;
+
+        c.segments = 3;
+        harness_open(&c);
+        harness_start(VSR_START_NEW);
+        CHECK(h.store->growth == 0);
+        store_run(txn_identity(sequence, VSR_MEMBER_FULL));
+        while (pending_of(VSR_IO_SQE_FALLOCATE) == NONE) {
+            uint64_t op = submit(txn_append(++sequence, 1, 250));
+
+            run_but(VSR_IO_SQE_FALLOCATE);
+            expect_completion(op, VSR_IO_OK);
+        }
+        room = vsr_io_store_entry_room(h.store);
+        CHECK(room >= 1 && h.store->stores_count == 0);
+        if (refused != 0) {
+            harness_complete_with(pending_of(VSR_IO_SQE_FALLOCATE), -ENOSPC);
+            CHECK(status_waiting() == ENOSPC);
+        }
+        while (vsr_io_store_entry_room(h.store) >= 1) {
+            uint64_t op = submit(txn_append(++sequence, 1, 250));
+
+            harness_poll();
+            CHECK(h.store->stores_count == 0);
+            run_but(VSR_IO_SQE_FALLOCATE);
+            expect_completion(op, VSR_IO_OK);
+            stores++;
+        }
+        CHECK(stores >= room && h.store->slots == 3);
+        harness_run(); /* The FALLOCATE ends, or works at last. */
+        CHECK(h.store->slots == 4 && status_waiting() == 0);
+        CHECK(vsr_io_store_entry_room(h.store) >= 1);
+        harness_close();
+    }
+}
+
 /* A store whose transaction 1, ops 1 to 4, left the ring; the sequence the
  * next STORE takes. */
 static uint64_t cold_setup(void)
@@ -13401,6 +13874,10 @@ int VSR_STORE_TESTS_MAIN(int argc, char **argv)
         return 0;
     }
     RUN(test_check);
+    RUN(test_check_room);
+    RUN(test_room_cases);
+    RUN(test_room_held);
+    RUN(test_room_fits);
     RUN(test_create);
     RUN(test_create_failures);
     RUN(test_create_crash);
@@ -13491,6 +13968,9 @@ int VSR_STORE_TESTS_MAIN(int argc, char **argv)
     RUN(test_growth_again);
     RUN(test_growth_dropped);
     RUN(test_store_waits_for_slot);
+    RUN(test_slot_frees_alone);
+    RUN(test_room_spares_flush);
+    RUN(test_growth_ahead);
     RUN(test_waiting_order);
     RUN(test_stop_last_try);
     RUN(test_load_again);
