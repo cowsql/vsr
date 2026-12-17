@@ -281,7 +281,9 @@ The fetch server (`receive_fetch`, `server_poll`):
   whose checkpoint never installs, keeps the replica in its view, catching
   up, for as long as it goes on.
 - A transfer whose log is full of entries that its source hasn't committed
-  either asks again, after `retry_ns` each time, until the source has.
+  either asks again, after `retry_ns` each time, until the source has. It may
+  take a checkpoint for each part that the source commits meanwhile
+  ([open/transfer-checkpoints-unbounded](../open/transfer-checkpoints-unbounded.md)).
 - A replica in a handoff refuses every fetch until it holds the history through
   the boundary. No completion or deadline lifts that refusal, so a host that
   hands over messages in order strands the replica

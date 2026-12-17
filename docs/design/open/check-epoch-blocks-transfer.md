@@ -19,6 +19,13 @@ A restart meets the same wait in `boot_restore_poll`: a replica whose store
 holds such a log in phase TRANSFERRING stays STARTING (node 9 of seed 678 at
 profile 255).
 
+It also costs room in the log. A recovery inside a handoff can't rely on its own
+log to get past that entry, so it takes the group's newer checkpoint even when
+its log holds the entry which that one closes with
+(decisions/replay-keeps-stored-results). The RESTORE drops the client records
+above the checkpoint and the replay stores them again. A member whose captures
+failed for a while can fill its log by such a restart.
+
 What would close it: inside a handoff, the last phase waits for the
 boundary only, as it already does for a witness and a removed full member
 (`applied_needed`). The regression test commits a CHECK_EPOCH for the new

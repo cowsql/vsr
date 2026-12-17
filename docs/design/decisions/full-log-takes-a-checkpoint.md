@@ -22,7 +22,8 @@ since its last checkpoint captures one by itself, with no hint and no
   checkpoint the member replays what the transfer has proven: its own log through
   the lesser of the source's commitment and the last op before the fetch
   position. That position is past whatever the checkpoint covers. The application
-  is fenced again once the fetch goes on.
+  is fenced again once the fetch goes on. The limit of normal work doesn't hold
+  here (open/transfer-checkpoints-unbounded).
 
 It is a capture like any other, but for two things. A failed one is tried again
 after `retry_ns`, and so is one put off for memory, at each poll, as long as the
