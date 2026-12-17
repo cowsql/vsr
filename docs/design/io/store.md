@@ -2,7 +2,7 @@
 
 Covers: `src/io/store.c`, `src/io/store.h`
 Contract: `include/vsr-io.h`; `docs/vsr-api.md` "Indexed storage"
-Tests: `tests/unit/store.c`, `tests/integration/crash_points.c`, `tests/integration/uring_faults.c`, `tests/fuzzy/recovery.c`
+Tests: `tests/unit/store.c`, `tests/integration/crash_points.c`, `tests/integration/full_disk.c`, `tests/integration/uring_faults.c`, `tests/fuzzy/recovery.c`
 
 The on-disk format (superblocks, segment headers, records, clients files),
 recovery of an existing log and the freeing of segment slots are in
@@ -699,6 +699,10 @@ A CLIENT record whose id is not the load's is `CORRUPT`.
   backup's record writes for a while. The group commits meanwhile, and the
   backup writes everything and recovers it. `engine.c` also fails every read of
   a backup that has to apply cold entries (`test_read_errors`).
+- `tests/integration/full_disk.c` runs groups of three whose disks are full, fail
+  or hang, on one member and on all, in both durability and both sync modes. No
+  replica fails or is restarted for it, and every answered request is on every
+  member afterwards, also once all have crashed and started again.
 
 ## Known limits
 

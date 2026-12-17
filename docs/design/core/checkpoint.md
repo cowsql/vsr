@@ -581,6 +581,9 @@ later are ignored.
 
 ## Known limits
 
+- A witness can neither take a checkpoint nor ask for one, so its full log waits
+  for `f + 1` full members
+  ([open/store-short-witness-waits](../open/store-short-witness-waits.md)).
 - A pending retry after a failed CAPTURE or DROP, or a lost capture, pauses
   all checkpoint work but DROPs, adoption steps included, for up to
   `retry_ns`. After a failed DROP it pauses DROPs too.

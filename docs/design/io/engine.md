@@ -250,7 +250,9 @@ or prepare moves them by the time that passed (invariant 5).
    1. the store's and the snapshot module's polls, and between them the
       INSTALL that the store asks for;
    2. the deferred completions that are due move into the internal ring;
-   3. while OPENING or RUNNING, the step loop;
+   3. while OPENING or RUNNING, the step loop; when it makes room for a
+      MESSAGE and a link keeps bytes back, the poll reports MORE, so the
+      next one delivers them;
    4. the two polls again, so an op just routed starts at once; completions
       they queue make the poll report MORE, unless the replica is STOPPED;
    5. a STATUS if one is pending.
@@ -388,7 +390,8 @@ generation, so a RELEASE routes without a lookup.
   the kernel leaves it.
 - A MESSAGE's lease is taken at delivery: `vsr_io_engine_deliver` decodes
   the body into the region with one more reference on the receive slab,
-  and returns false when no region is free (the link keeps the bytes). A
+  and returns false when no region is free or `events` MESSAGEs wait (the
+  link keeps the bytes), which leaves a region for each completion. A
   body the codec rejects, or one naming another cluster, is dropped and
   counted in `frames_rejected`.
 - A LOAD result's lease is taken by the store at completion, over a cold
@@ -674,7 +677,8 @@ finds nothing new.
 - `tests/unit/engine`: the public loop over the simulated executor. It
   covers routing order and kinds, attach (the pool's rule: one slab short,
   a second replica, a STOPPED one, the leases' share), entry and submit
-  errors, refused events, the store's room (`test_room_first`),
+  errors, refused events, the store's room (`test_room_first`), the bound on
+  queued MESSAGEs (`test_queued_messages`),
   the INSTALL of a recovery (`test_image_*`), STATUS and the poll's flags,
   groups, capture,
   streams, busy attach and detach, prepare's order, stale completions,

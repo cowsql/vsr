@@ -747,6 +747,6 @@ ahead of need ([store-room.md](store-room.md)).
 - A RECLAIM far ahead of the SYNCs is flushed for only once the log has no
   room (open/store-reclaim-flush-cadence).
 - Records of a member that can't take a checkpoint can still fill its log
-  (open/store-full-log-fails-every-start).
+  (open/store-views-fill-log).
 - Media corruption of the last flushed records, before their floor reaches
   the media, reads as a torn tail (the residual of decisions/durable-floor).

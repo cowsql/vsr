@@ -797,7 +797,13 @@ static bool poll_replica(struct vsr_io *io, struct vsr_io_replica *replica,
     release_deferred(replica, now);
     if (replica->state == VSR_IO_REPLICA_OPENING ||
         replica->state == VSR_IO_REPLICA_RUNNING) {
+        bool full = !vsr_io_engine_takes_message(replica);
+
         more = replica_step(io, replica, now);
+        if (full && io->links.retries_due > 0 &&
+            vsr_io_engine_takes_message(replica)) {
+            more = true; /* A link may hold a MESSAGE's bytes back. */
+        }
     }
     before = replica->completions_count;
     vsr_io_store_poll(io, replica->index, now);

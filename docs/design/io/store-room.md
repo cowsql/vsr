@@ -2,7 +2,7 @@
 
 Covers: nothing; [store.md](store.md) covers the store's files and links this doc.
 Contract: `include/vsr-io.h` "Replicas and the store"; `include/vsr.h` (ROOM and CLIENT_ROOM)
-Tests: `tests/unit/store.c`, `tests/unit/engine.c`, `tests/integration/log_room.c`, `tests/integration/engine.c`
+Tests: `tests/unit/store.c`, `tests/unit/engine.c`, `tests/integration/log_room.c`, `tests/integration/full_disk.c`, `tests/integration/engine.c`
 
 ## Purpose
 
@@ -131,8 +131,8 @@ last number the core took.
 ## Failure handling
 
 A STORE that needs a slot when none can free still fails `FAILED`, which fences
-(decisions/freeing-floor). The reserve keeps normal work from getting there. Open
-cases are in open/store-full-log-fails-every-start.
+(decisions/freeing-floor). The reserve keeps normal work from getting there. What
+gets there is in open/store-views-fill-log.
 
 ## Tests
 
@@ -148,6 +148,10 @@ cases are in open/store-full-log-fails-every-start.
 - `tests/integration/log_room.c`: groups of three whose log or index fills by
   traffic, the smallest log among them, a growth that is held, and a disk that
   refuses every growth.
+- `tests/integration/full_disk.c`: an index that fills while a disk is full or
+  fails, 120 restarts of a log with room for two entries, and 30 of a member that
+  can't capture while the others have, and the smallest log while a member of
+  three is away, for 300 of the largest requests.
 - `tests/integration/engine.c`: a ninth client gets `LIMIT` while eight go on,
   and a backup whose table is full answers `NOT_PRIMARY` and packs what comes
   (`admission_case`).
@@ -155,7 +159,13 @@ cases are in open/store-full-log-fails-every-start.
 ## Known limits
 
 - A member that stores record after record without any checkpoint uses up what is
-  kept back (open/store-full-log-fails-every-start).
-- A log near the smallest takes a checkpoint for every few entries, and a member
-  without room and with nothing to capture waits for the next checkpoint of its
-  group (decisions/full-log-takes-a-checkpoint).
+  kept back (open/store-views-fill-log).
+- A log near the smallest takes a checkpoint for every few entries. A NORMAL
+  member without room never waits long for one: it has acknowledged all it holds,
+  so its primary commits that, also when the group needs this very member, and
+  then there is something to capture. One that catches up acknowledges nothing
+  yet. With nothing to replay or capture it waits until its source commits more
+  (decisions/full-log-takes-a-checkpoint), for good if that source needs it
+  (open/store-views-fill-log).
+- A witness without room waits for the checkpoints of `f + 1` full members
+  (open/store-short-witness-waits).

@@ -12,8 +12,8 @@
 
 /*
  * A world of engines for the integration tests (tests/integration/engine,
- * streams, snapshots, crash_points, restart, log_room, uring_faults) and
- * tests/regression/compare_load_order
+ * streams, snapshots, crash_points, restart, log_room, full_disk, uring_faults)
+ * and tests/regression/compare_load_order
  * (docs/design/harnesses.md): up to IOW_NODES nodes, each one process-like
  * engine (struct vsr_io) over its own executor, running real cores
  * (vsr_init) with real stores, driven through vsr-io.h's public loop
@@ -43,9 +43,10 @@
  * manifest; INSTALL takes it back; FETCH completes with the task's
  * checkpoint, at once or after pulling the source application's image over
  * a caller stream), and keeps its leases until their RELEASE op. It holds
- * an image per snapshot id from the CAPTURE or FETCH to the DROP, and an
- * INSTALL, like the checkpoint a full member's recovery names, must find
- * its image held (oracle W7), but for one that the test took with
+ * an image per snapshot id from the CAPTURE or FETCH to the DROP, or, when no
+ * SNAPSHOT_SYNC came for a captured one, to the next CAPTURE. An INSTALL, like
+ * the checkpoint a full member's recovery names, must find its image held
+ * (oracle W7), but for one that the test took with
  * iow_image_fault.
  *
  * Crashes: iow_crash abandons the node's engine memory after vsr_sim_crash
@@ -117,6 +118,7 @@ struct iow_lease {
 /* An image the application holds. */
 struct iow_snapshot {
     bool used;
+    bool captured; /* By a CAPTURE, and no SNAPSHOT_SYNC came yet. */
     bool synced;   /* A SNAPSHOT_SYNC completed OK: a crash keeps it. */
     int32_t fault; /* iow_image_fault's: not held, and what INSTALL says. */
     struct vsr_id id;
@@ -352,6 +354,10 @@ struct iow_history {
     struct vsr_id cluster;
     uint64_t digest[IOW_HISTORY];
     unsigned char known[IOW_HISTORY];
+    /* The request that the first replica to apply the op executed: iow_client's
+     * n, 0 for none, and its number. */
+    uint64_t client[IOW_HISTORY];
+    uint64_t number[IOW_HISTORY];
 };
 
 struct iow_reply_record {
@@ -366,6 +372,11 @@ struct iow_reply_record {
  * COMPLETE of the simulation's trace. It runs inside the world's calls, so
  * it only notes the event; true halts the loop. */
 typedef bool (*iow_event)(void *ctx, const struct vsr_sim_trace_event *event);
+
+/* Sees every REPLY: the application that got it, the route it answers (what
+ * iow_request returned) and the reply, borrowed for the call. */
+typedef void (*iow_reply)(struct iow_app *app, uint64_t route,
+                          const struct vsr_reply *reply);
 
 struct iow_watch {
     iow_event event; /* NULL: off. */
@@ -413,6 +424,7 @@ struct iow_world {
     uint64_t rounds;
     bool trace;
     struct iow_watch watch;
+    iow_reply reply; /* NULL: none. */
 };
 
 extern struct iow_world iow;
@@ -587,6 +599,11 @@ bool iow_match_opcode(void *opcode, const struct vsr_io_sqe *sqe);
 /* The digest a cluster's history holds at `op`; false when no replica
  * reached it. */
 bool iow_history_at(struct vsr_id cluster, uint64_t op, uint64_t *digest);
+/* For a group whose cluster is the world's only one: every request that was
+ * answered as executed is in the history at the op its answer named, and no
+ * request is there twice or before an earlier one of its client; every attached
+ * member has applied them all, and its state is the history's. */
+void iow_check_answers(const struct iow_group *g);
 void iow_check_idle_replica(const struct iow_app *app);
 void iow_dump_node(const struct iow_node *n);
 

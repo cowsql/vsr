@@ -1,7 +1,7 @@
 # A member whose cold reads fail for long keeps the whole group changing views
 
 Kind: gap
-Affects: `src/io/store.c`, `src/protocol.c`
+Affects: `src/io/store.c`, `src/protocol.c`, `src/transition.c`
 
 A cold read that fails for a reason that can pass is made again without
 limit (decisions/store-waits-for-disk), and every LOAD behind it waits. So
@@ -12,15 +12,33 @@ does everything in the core that needs one:
   even a COMMIT as heartbeat (`network_poll`), so that peer starts a view
   change after its view timeout;
 - in a view change that needs an entry of its log the member never gets to
-  `NORMAL`. At each view timeout it goes to the next view, and the others
-  follow it.
+  `NORMAL`;
+- once its LOADs hold all that a message could take, the member admits none.
+  The `transfers` server slots go first: `receive_fetch` refuses one more fetch
+  with `VSR_AGAIN`, and everything behind it in the queue waits. The leases that
+  the LOADs reserve do the same.
 
-With three members, one lagging backup and a primary whose reads all fail, the
-group then changes views for as long as the disk fails. The other two, whose
-disks work, are `NORMAL` for about a view timeout at a time, and each change
-stores a hard state, so without checkpoints the log fills up. A read that
-hangs does the same.
+A backup that still hears its primary stays in the view, though it is not
+`NORMAL`: the heartbeats renew its election timer
+(decisions/transfer-renews-election). The other two then serve. One that admits
+no message hears nothing. At each view timeout it goes to the next view, and the
+others follow it, for as long as the disk fails. They are `NORMAL` for about a
+view timeout at a time. A read that hangs does the same.
+
+Each of these views stores a hard state, a block at least, on every member:
+
+- The two whose disks work don't fail of that as such: their logs are
+  checkpointed and freed. `tests/integration/full_disk.c` (`reads`) runs them,
+  without requests, through twice the views that would fill their logs. The
+  exception is two logs that fill up with uncommitted entries, of which one
+  member lacks some. These two block each other, and the views then use up their
+  reserve (open/store-views-fill-log). Requests during the fault can lead there.
+- The member that can't read frees nothing. Its captures fail, since they read
+  the clients' records. Once its log is full it fails with
+  `VSR_FAILURE_STORAGE`. That is the full log of open/store-views-fill-log, and
+  later starts fail too.
 
 To close it: answer the LOADs whose records are in the ring while a cold read
 is out or waits, send the heartbeat to a peer whose entries are being loaded,
-and let a member that can't read stay in its view.
+drop a fetch that finds no server slot, and let a member that can't read stay in
+its view.

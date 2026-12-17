@@ -1487,10 +1487,18 @@ static void test_deliver(void)
         CHECK(vsr_io_engine_deliver(io, replica, &cursor, slab));
         CHECK(io->stats.frames_rejected == 3);
         CHECK(replica->leases_free == REGIONS - 1);
-        /* Regions run out after REGIONS deliveries. */
+        /* At most `events` MESSAGEs wait, so that a completion still finds
+         * a region; the link keeps the next one's bytes. */
         vsr_io_cursor_init_one(&cursor, bytes + VSR_IO_FRAME_HEADER_BYTES,
                                length);
+        io->options.limits.events = REGIONS - 1;
         CHECK(vsr_io_engine_deliver(io, replica, &cursor, slab));
+        CHECK(!vsr_io_engine_deliver(io, replica, &cursor, slab));
+        CHECK(replica->leases_free == 1 &&
+              replica->messages_count == REGIONS - 1);
+        CHECK(io->pool.entries[slab].refs == REGIONS);
+        io->options.limits.events = options.limits.events;
+        /* Regions run out after REGIONS deliveries. */
         CHECK(vsr_io_engine_deliver(io, replica, &cursor, slab));
         CHECK(replica->leases_free == 0 && replica->messages_count == REGIONS);
         CHECK(!vsr_io_engine_deliver(io, replica, &cursor, slab));

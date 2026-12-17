@@ -960,6 +960,15 @@ void vsr_io_lease_release(struct vsr_io_replica *replica, uint32_t lease)
     replica->leases_free++;
 }
 
+/* At most `events` MESSAGEs wait: a message the core has no room for may wait
+ * for a completion, whose own lease, reserved in the core, must find one of the
+ * other `input_leases` regions (decisions/message-and-load-leases). */
+bool vsr_io_engine_takes_message(const struct vsr_io_replica *replica)
+{
+    return replica->leases_free > 0 &&
+           replica->messages_count < replica->io->options.limits.events;
+}
+
 /* The replica is the one the link module resolved from the envelope's
  * cluster; the body is decoded into a fresh region with one reference on
  * its slab and queued as a MESSAGE event. A body the codec rejects, or one
@@ -975,7 +984,7 @@ bool vsr_io_engine_deliver(struct vsr_io *io, struct vsr_io_replica *replica,
     uint32_t index;
     int rc;
 
-    if (replica->leases_free == 0) {
+    if (!vsr_io_engine_takes_message(replica)) {
         return false;
     }
     index = vsr_io_lease_alloc(replica, slab);
