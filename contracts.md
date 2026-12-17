@@ -37,7 +37,10 @@ They are added at the end of `enum vsr_event_type`, so no value changes.
 - They are accepted in every state, also while stopping, where they do nothing.
 
 The host sends both before the other events of a step whenever the numbers may
-have changed.
+have changed, and again after every STORE it accepted, an equal number included:
+the core has taken that STORE off its own. VSR_EVENT_CLIENT_ROOM isn't sent while
+a STORE with entries is held, because the store hasn't looked at its clients yet;
+the core has counted those it proposed.
 
 Core side, for the changes that build on it:
 
@@ -73,4 +76,5 @@ library alone knows that no revision needed it, and doesn't wait for the media
 ## Store status (`include/vsr-io.h`)
 
 `struct vsr_io_store_status` gains `uint64_t room`: the entries last reported to
-the core. `waiting` and `error`: `store-retry.md` 2.7.
+the core, `UINT64_MAX` for a fenced store. `waiting` and `error`:
+`store-retry.md` 2.7.

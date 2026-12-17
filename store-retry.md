@@ -207,7 +207,8 @@ All sizes are worst cases from the core's limits.
   freed, less the held STOREs. Slots that only a growth would add don't count:
   the disk may be full.
 - **Need**: `reserve` + `apply` for each op of the log whose result isn't stored.
-  A witness stores no results and has none to count.
+  A witness stores no results. It owes one `record` for each op above the
+  commitment it stored, since each may still cost a commitment record.
 
 A RESTORE below results that are stored raises the need at once, by more than it
 frees. No arithmetic can keep room for that, so the core doesn't issue one while
@@ -216,21 +217,23 @@ closes with (section 3). Inside a handoff it still does: a known gap (section 7)
 
 Entries the log takes = (guaranteed room − need) / `entry`, at least 0, and never
 more than the rows left in the op index (`max_entries`). The store reports 0
-until it is READY.
+until it is READY. A fenced store reports no limit (`UINT64_MAX`), in the status
+too: the next STORE then tells the core why, which would otherwise wait for room
+that never comes.
 
 **Slots free without a STORE that asks.** At room 0 the core sends no entry, and
 after its checkpoint perhaps no STORE at all. So the store must not leave the
-freeing to the next STORE that needs a slot. While the room is 0 it frees what
-it can whenever something that kept a slot ends (a load, a capture, a write),
-asks for the flush that a floor term waits for, and reports the new room.
+freeing to the next STORE that needs a slot. It frees what it can at every poll,
+whatever the room, and reports the new room. The flush that a floor term waits
+for costs something, so the store asks for it early only while the room is 0.
 Otherwise a load that is queued while the RECLAIM arrives keeps its slot for
 good, and the replica waits for ever with a log that is empty.
 
 ### 4.2 Growth ahead
 
 While slots may still be added, the store asks for a growth as soon as the
-guaranteed room less the need is under one `usable`. So a log that can grow does
-so before the core has to stop, and a growth that fails is retried (section 2.4)
+guaranteed room less the need is under `usable` + `entry`, so that the growth is
+out before the room is 0. So a log that can grow does so before the core has to stop, and a growth that fails is retried (section 2.4)
 while the log goes on with what it has.
 
 ### 4.3 The smallest log
