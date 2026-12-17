@@ -11718,14 +11718,19 @@ static void test_slot_frees_alone(void)
     enum { COLD_READ, CAPTURE, FLUSH, VARIANTS };
     struct vsr_id x = {0x51, 1};
 
-    for (uint32_t run = 0; run < 2 * VARIANTS; ++run) {
-        const uint32_t variant = run / 2;
+    for (uint32_t run = 0; run < 4 * VARIANTS; ++run) {
+        const uint32_t variant = run / 4;
+        const bool replicated = (run & 2) != 0;
         struct config c = room_config();
         struct vsr_io_client_snapshot out[4];
         uint64_t sequence;
         uint64_t op;
 
         c.sync_mode = run % 2 == 0 ? VSR_IO_SYNC_FDATASYNC : VSR_IO_SYNC_DSYNC;
+        if (replicated) {
+            c.durability = VSR_REPLICATED;
+            c.identity.durability = VSR_REPLICATED;
+        }
         if (variant == FLUSH && c.sync_mode == VSR_IO_SYNC_DSYNC) {
             continue; /* Written is on media. */
         }
@@ -11754,6 +11759,12 @@ static void test_slot_frees_alone(void)
             store_run(txn_hard(++sequence, VSR_MEMBER_FULL));
             CHECK(h.store->written == sequence);
             CHECK(h.store->flushed < sequence);
+        } else if (replicated) { /* The core sends no SYNC. */
+            for (uint32_t i = 0; i < 2; ++i) {
+                h.now += UINT64_C(100000000); /* flush_interval_ns is 0. */
+                run_but(VSR_IO_SQE_READ);
+            }
+            CHECK(vsr_io_store_media(h.store, sequence) == VSR_IO_OK);
         } else {
             op = submit_sync(sequence);
             run_but(VSR_IO_SQE_READ);
