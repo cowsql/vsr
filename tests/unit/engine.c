@@ -2580,8 +2580,9 @@ static void test_room_first(void)
 }
 
 /* A refused REQUEST whose RELEASE finds no room in the forwarded ring stays
- * queued until there is some. With one place left in the ring, one step takes a READ, whose READ_READY fills it,
- * and refuses the malformed REQUEST behind it. */
+ * queued until there is some. With one place left in the ring, one step takes a
+ * READ, whose READ_READY fills it, and refuses the malformed REQUEST behind
+ * it. */
 static void test_queued_refusal(void)
 {
     static const struct vsr_read_barrier barrier = {0, VSR_NO_DEADLINE,

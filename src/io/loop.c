@@ -16,11 +16,11 @@
  * vsr_io_run is the ready-made loop over the four.
  *
  * The step loop of one replica feeds, in this order, what the store has room
- * for when that changed, the internal completions (store, SEND, snapshot), the caller's COMPLETE and STOP
- * events, the MESSAGEs, the caller's other events and TIME(now), all in
- * one vsr_step_many, and consumes the accepted prefix. An update's
- * capacity is bounded by the room left in the forwarded ring, so every op
- * of it can be routed at once (decisions/step-loop). A head event the core
+ * for when that changed, the internal completions (store, SEND, snapshot), the
+ * caller's COMPLETE and STOP events, the MESSAGEs, the caller's other events
+ * and TIME(now), all in one vsr_step_many, and consumes the accepted prefix. An
+ * update's capacity is bounded by the room left in the forwarded ring, so every
+ * op of it can be routed at once (decisions/step-loop). A head event the core
  * finds INPUT_BLOCKED keeps its queue (MESSAGEs, or the caller's other events)
  * out of the rest of the poll, so TIME and the queues before it still
  * reach the core; an event the core refuses with an error is dropped (the
@@ -1166,8 +1166,8 @@ int vsr_io_prepare(struct vsr_io *io, uint64_t now_ns, struct vsr_io_sqe *sqes,
  * ---------------------------------------------------------------------- */
 
 /* Submits the pending events; an event the engine refuses for good (EINVAL, or
- * ELIMIT for a STREAM_OPEN) is dropped and counted, AGAIN keeps the rest for after the next
- * poll. Returns the events left, moved to the front. */
+ * ELIMIT for a STREAM_OPEN) is dropped and counted, AGAIN keeps the rest for
+ * after the next poll. Returns the events left, moved to the front. */
 static uint32_t run_submit(struct vsr_io *io, uint32_t pending)
 {
     struct vsr_io_event *events = io->run_events;

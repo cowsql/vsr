@@ -12,7 +12,7 @@
 
 /*
  * A world of engines for the integration tests (tests/integration/engine,
- * streams, snapshots, crash_points, restart, uring_faults) and
+ * streams, snapshots, crash_points, restart, log_room, uring_faults) and
  * tests/regression/compare_load_order
  * (docs/design/harnesses.md): up to IOW_NODES nodes, each one process-like
  * engine (struct vsr_io) over its own executor, running real cores

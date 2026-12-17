@@ -1469,9 +1469,9 @@ static uint32_t file_slots(const struct vsr_io_store *store)
  *
  * Open addressing with linear probing over clients_capacity buckets (a
  * power of two above 2 * max_clients, the most entries it takes); a deletion
- * shifts the probe chain back, so no tombstone ever accumulates. The core admits
- * new clients up to max_clients, and whatever the log brings has a place
- * (decisions/core-admits-clients).
+ * shifts the probe chain back, so no tombstone ever accumulates. The core
+ * admits new clients up to max_clients, and whatever the log brings has a
+ * place (decisions/core-admits-clients).
  * ---------------------------------------------------------------------- */
 
 static bool id_zero(struct vsr_id id)

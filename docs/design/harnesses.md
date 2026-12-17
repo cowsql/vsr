@@ -264,10 +264,11 @@ of each fault. Which records it does not shorten is
 open/test-faulty-executor-coverage.
 
 **`io_world`** is a world of up to five nodes, each one engine over its own
-executor, with up to two replicas per node. Engine, payload, replica and
+executor, with up to two replicas per node. A store has the fewest slots that
+an attach takes, unless the test sets `segments`. Engine, payload, replica and
 tail memory sit in anonymous mappings, two banks per node, never unmapped;
 streams and fault wrappers in static arrays. It tracks up to eight
-clusters, 1024 reply records and eight streams per node and role.
+clusters, 4096 reply records and eight streams per node and role.
 
 - *Backends.* `IOW_SIM` puts every node on one simulated world
   ([sim.md](sim.md)), with virtual time and the world's network, disk and

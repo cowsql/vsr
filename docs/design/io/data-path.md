@@ -232,7 +232,7 @@ A capacity that can never be met is `VSR_ELIMIT`.
 | Hard bounds | `slabs <= 32768`; `replicas <= 2^23`; `listen_count <= 8`; slots `<= 2^24`; per replica `input_leases + events <= 2^24` and `inflight_writes <= 8` | `pool.c`, `engine.c`, `slots.c`, `replica.c` |
 | Send queue | `link_queue` entries per node | `link.c` |
 | Versions table | `max_entries` | `store.c` |
-| Client table | the next power of two `>= 2 * max_clients` buckets | `store.c` |
+| Client table | the next power of two above `2 * max_clients` buckets | `store.c` |
 | Snapshot registry | `transfers + 4` per replica | `snapshot.c` |
 | Store op queues | `operations` each for held STOREs, SYNCs and LOADs; `3 * operations` completions | `store.c` |
 

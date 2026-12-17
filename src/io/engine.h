@@ -116,8 +116,8 @@ struct vsr_io_replica {
     struct vsr_io_store store;
     struct vsr_io_snapshots snapshots;
     /* Event queues, in the order vsr_io_poll feeds them after what the store
-     * has room for: internal completions, then the caller's COMPLETE and STOP events, then
-     * MESSAGEs, then the caller's other events, then TIME. */
+     * has room for: internal completions, then the caller's COMPLETE and STOP
+     * events, then MESSAGEs, then the caller's other events, then TIME. */
     struct vsr_io_queued_event *completions; /* [core.limits.operations]
                                                 ring of internal COMPLETEs
                                                 (store, SEND, snapshot):

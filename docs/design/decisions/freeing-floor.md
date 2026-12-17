@@ -39,6 +39,11 @@ segment is on media.
   `FREEING` again: the superblock may be lost, and one is written again.
 - An O_DSYNC write is on media at its completion.
 
+**Slots free without a STORE.** Every poll of a `READY` store frees what it can,
+so a slot that a load, a capture or a write kept is free once that has ended.
+While the log has no room for an entry (decisions/log-room), the poll also asks
+for the flush that a RECLAIM or a base term waits for.
+
 A STORE that needs a slot frees first, then grows the file, then holds while
 anything under way can free a slot without a later STORE:
 
@@ -50,10 +55,11 @@ anything under way can free a slot without a later STORE:
   the floor's other terms.
 
 It fails `FAILED` only when there is none of them: no STORE after it can
-run, so nothing would ever free a slot.
+run, so nothing would ever free a slot. What the store keeps back, and its growth
+ahead of need, keep normal work from getting there (decisions/log-room).
 
-The client table is one table holding, per client, the completed record,
-the retained entry and the in-flight state. It is recovered from
+The client table is one table holding, per client, the completed record
+and the retained entry. It is recovered from
 `clients-<anchor>` plus the CLIENTS records after the client base.
 
 Why:
@@ -79,6 +85,12 @@ Why:
   of them keeps the slot would fence a replica that has room a moment later.
 - A STORE that waited with nothing under way would hang the replica for ever,
   with no reason in its status. It fails, and `failure` says why.
+- A replica without room for an entry sends no STORE until it hears of some, and
+  its RECLAIM may come while a load or a capture still reads the slot, or before
+  the flush. If only a RECLAIM or a STORE freed slots, it would wait for ever
+  with a log that nothing needs.
+- With some room the next flush comes anyway, with a SYNC or the write-behind.
+  One more for each RECLAIM would cost all traffic.
 - A crash brings back any revision from the sequence on media on, and the
   recovered row must serve its whole log and every client's record. A
   RECLAIM or PUBLISH above that sequence would otherwise free the records
@@ -87,6 +99,7 @@ Why:
 Rejected:
 
 - Two client tables.
+- Freeing only at a RECLAIM and for a STORE (above).
 - Freeing by trim point and reclaim floor only, or by the retained entry
   alone: a truncated version's record or a queued read would lose its
   bytes.

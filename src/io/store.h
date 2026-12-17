@@ -39,8 +39,8 @@
  *     after a ring wrap, before the record; decisions/tail-ring), once the
  *     disk works;
  *   - a write, a flush, a growth or a cold read that fails is made again until
- *     it succeeds (decisions/store-waits-for-disk), and a failed flush has the bytes it was
- *     to cover written again first, from the ring
+ *     it succeeds (decisions/store-waits-for-disk), and a failed flush has the
+ *     bytes it was to cover written again first, from the ring
  *     (decisions/failed-flush-writes-again);
  *   - every record carries `flushed`, the store's `durable` when it was
  *     packed, and every superblock and segment header a durable_floor;
@@ -611,10 +611,10 @@ struct vsr_io_store {
  * max_record_bytes (vsr_io_codec_record_limit) <= slab_bytes - 2 *
  * block_bytes and <= segment_bytes - header_bytes; cache_bytes a nonzero
  * multiple of block_bytes and >= write_behind_bytes + 2 * max_record_bytes +
- * 2 * header_bytes + block_bytes (decisions/tail-ring); segments >= 2, max_segments >=
- * segments; inflight_writes >= 1; max_entries >= batch_entries; max_clients
- * >= 1; the slots after a checkpoint, (segments - 1) * what a slot takes for
- * sure, hold an entry and what is kept back (decisions/log-room);
+ * 2 * header_bytes + block_bytes (decisions/tail-ring); segments >= 2,
+ * max_segments >= segments; inflight_writes >= 1; max_entries >= batch_entries;
+ * max_clients >= 1; the slots after a checkpoint, (segments - 1) * what a slot
+ * takes for sure, hold an entry and what is kept back (decisions/log-room);
  * segment_bytes + 2 * block_bytes fits the executor's 32-bit lengths
  * and write_behind_bytes + max_record_bytes + block_bytes (the largest
  * single write) is at most 1 GiB (decisions/no-split-writes); the enums,
@@ -731,9 +731,9 @@ bool vsr_io_store_next_completion(struct vsr_io_store *store,
  * included, for the core's ROOM and CLIENT_ROOM events (decisions/log-room,
  * decisions/core-admits-clients). entry_room is 0 until the store is READY, and
  * UINT64_MAX once it is fenced: the core then learns it from the next STORE
- * instead of waiting for room. client_room is false while there is no number: until
- * READY, when fenced, and while a STORE with entries is held, whose clients the
- * core has counted itself.
+ * instead of waiting for room. client_room is false while there is no number:
+ * until READY, when fenced, and while a STORE with entries is held, whose
+ * clients the core has counted itself.
  */
 uint64_t vsr_io_store_entry_room(const struct vsr_io_store *store);
 bool vsr_io_store_client_room(const struct vsr_io_store *store, uint64_t *room);
@@ -775,9 +775,9 @@ void vsr_io_store_base_set(struct vsr_io_store *store, struct vsr_id id,
  * equal one must name the same op, else EINVAL; a lower one is ignored) and
  * stages the record in the client's entry, where no LOAD or capture sees it.
  * A client only the file holds takes its entry at once (ELIMIT past two
- * histories of max_clients), which no prune deletes. Applying the file makes it the base and
- * gives each entry with a lower number the file's record, sequence 0
- * (decisions/base-files): once base_resume packs the RESTORE or PUBLISH held
+ * histories of max_clients), which no prune deletes. Applying the file makes
+ * it the base and gives each entry with a lower number the file's record,
+ * sequence 0 (decisions/base-files): once base_resume packs the RESTORE or PUBLISH held
  * for it (below), otherwise (recovery) at base_end, as base_set. base_begin
  * drops what an earlier load staged. Zero ids or numbers and a file_offset
  * of UINT64_MAX are EINVAL. */

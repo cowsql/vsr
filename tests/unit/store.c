@@ -3293,8 +3293,8 @@ static uint64_t room_random(uint64_t *state, uint64_t below)
 
 /* Whenever the room is 1 or more, one more entry with all its records fits, and
  * as many as the room says, with those that the log still owes and then a
- * checkpoint's, with no slot freed and none added. The records are the largest there
- * are, or several in one, up to the largest record. */
+ * checkpoint's, with no slot freed and none added. The records are the largest
+ * there are, or several in one, up to the largest record. */
 static void test_room_fits(void)
 {
     static const uint64_t seeds[] = {1, 0x604, 0x9E3779B97F4A7C15};
@@ -8171,10 +8171,10 @@ static void test_base_staged(void)
     harness_close();
 }
 
-/* A RESTORE whose file brings max_clients clients, over a log whose entries name
- * as many others: both have a place until the old suffix is cut, and the room
- * for new clients follows (decisions/core-admits-clients). A recovery of that log
- * takes them all again. */
+/* A RESTORE whose file brings max_clients clients, over a log whose entries
+ * name as many others: both have a place until the old suffix is cut, and the
+ * room for new clients follows (decisions/core-admits-clients). A recovery of
+ * that log takes them all again. */
 static void test_restore_two_histories(void)
 {
     struct config c = base_config();
@@ -12672,8 +12672,8 @@ static void test_refuse_counts(void)
         store_run(order == 0 ? txn_clients(3, 3, ids, numbers, ops, 8)
                              : txn_append(3, 1, 8));
         CHECK(h.store->clients_count == 4);
-        /* Three have a record; the fourth is known from a retained request alone,
-         * which the core let in (decisions/core-admits-clients). */
+        /* Three have a record; the fourth is known from a retained request
+         * alone, which the core let in (decisions/core-admits-clients). */
         tight.max_clients = 2;
         expect_refused(&tight, VSR_START_RECOVER,
                        VSR_IO_STORE_REFUSED_MAX_CLIENTS);
