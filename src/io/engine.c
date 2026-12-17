@@ -964,7 +964,10 @@ void vsr_io_lease_release(struct vsr_io_replica *replica, uint32_t lease)
  * cluster; the body is decoded into a fresh region with one reference on
  * its slab and queued as a MESSAGE event. A body the codec rejects, or one
  * naming another cluster, is dropped and counted; the link module checks
- * the sender's authorization for its node before delivering. */
+ * the sender's authorization for its node before delivering. At most
+ * `events` MESSAGEs wait: a message the core has no room for may wait for
+ * a completion, whose own lease, reserved in the core, must find one of
+ * the other `input_leases` regions (decisions/message-and-load-leases). */
 bool vsr_io_engine_deliver(struct vsr_io *io, struct vsr_io_replica *replica,
                            const struct vsr_io_cursor *body, uint32_t slab)
 {
@@ -975,7 +978,8 @@ bool vsr_io_engine_deliver(struct vsr_io *io, struct vsr_io_replica *replica,
     uint32_t index;
     int rc;
 
-    if (replica->leases_free == 0) {
+    if (replica->leases_free == 0 ||
+        replica->messages_count == io->options.limits.events) {
         return false;
     }
     index = vsr_io_lease_alloc(replica, slab);

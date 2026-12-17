@@ -388,7 +388,8 @@ generation, so a RELEASE routes without a lookup.
   the kernel leaves it.
 - A MESSAGE's lease is taken at delivery: `vsr_io_engine_deliver` decodes
   the body into the region with one more reference on the receive slab,
-  and returns false when no region is free (the link keeps the bytes). A
+  and returns false when no region is free or `events` MESSAGEs wait (the
+  link keeps the bytes), which leaves a region for each completion. A
   body the codec rejects, or one naming another cluster, is dropped and
   counted in `frames_rejected`.
 - A LOAD result's lease is taken by the store at completion, over a cold
