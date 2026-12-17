@@ -501,7 +501,7 @@ proves nothing about what the failed one lost. If this run captured or
 transferred it, no revision names it, and its DROP need not wait. PUBLISH does
 not rewind the running application or client table. RESTORE selects the indexed
 base; INSTALL then establishes the application boundary before suffix replay.
-At boot, or when a recovery selects the base that the store has, INSTALL comes
+At boot, or when a recovery goes back to the base that the store has, INSTALL comes
 alone, and the client records above that base stay.
 A failed INSTALL cannot be reported as partial success. Successful CAPTURE/FETCH
 objects remain available until DROP or STOPPED, including when a subsequent

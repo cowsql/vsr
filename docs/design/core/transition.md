@@ -89,7 +89,11 @@ transfer and the fetch server are in [transfer.md](transfer.md).
     (decisions/full-log-takes-a-checkpoint).
 11. Application is fenced during a transfer until its replay phase, and
     during boot restore until the snapshot install has started and the
-    checkpoint module is idle (`vsr_transition_apply_allowed`).
+    checkpoint module is idle (`vsr_transition_apply_allowed`). The one
+    exception is a fetch that stops for lack of room (`target_starves`). It may
+    apply through `stable_commit`, which is below the fetch position then, so
+    nothing that the transfer may still replace is ever applied. Once there is
+    room the fence is back.
 12. Entering an epoch ends every round of the old one: votes, the best
     and local offers, the target, and pending START_VIEW and PREPARE_OK
     sends are dropped; the committed floor carries over.
@@ -139,7 +143,8 @@ per-member array and every descriptor it keeps is inline, sized by
   waits before it asks anybody (`pausing`), the boot-restore
   state, the old-epoch fence (a hard state and a `struct vsr_shape_epoch`
   copy of the old epoch) and the flags `quorum_recovery`,
-  `uninitialized_hint`, `warmed` and `redirect_pending`.
+  `uninitialized_hint`, `warmed`, `rebuilt` (an earlier round of the transfer
+  under way has installed its checkpoint) and `redirect_pending`.
 
 `reset_round` ends a round. It cancels an adopted snapshot, clears the best
 offer and the target, drops the local offer reference, the voting round and
@@ -205,7 +210,7 @@ expired now
 | the module's `election_at`, catch-up round, or a primary or backup target | always |
 | replication's `election_at` | the replica is NORMAL, a member and not the primary, with no target |
 | the target's `retry_at` | a chunk request is out and a SEND could be issued |
-| the target's `room_at` | the next entries don't fit, there is nothing to capture, and the target isn't a primary's without a checkpoint to adopt |
+| the target's `room_at` | the next entries don't fit, nothing is left to replay or capture, and the target isn't a primary's |
 | `warm_at` | the replica is WARMING with its hard state safe, and no round, target or boot restore is active |
 | an offer's expiry | nothing references the offer |
 | a server slot's `retry_at` | the slot waits to load, and a LOAD of at least one command could be issued |
@@ -407,7 +412,8 @@ The epoch module drives the handoff (see [epochs.md](epochs.md)). It calls:
   room, whose rounds might not end before its log is compacted.
 - `vsr_transition_capture_allowed`: whether a full replica short of room may
   capture now. A transfer allows it between two chunks when the next doesn't
-  fit, and once its replay is over; a start once its replay is over.
+  fit and what it has proven is replayed, and once its last replay is over; a
+  start once its replay is over.
 - `vsr_transition_hard`: adjusts a hard state built here or by the
   checkpoint module. A RECOVERING record stays RECOVERING while the replica
   recovers; otherwise a TRANSFERRING epoch whose boundary is past the
@@ -430,7 +436,8 @@ it.
 
 Each row is one `vsr_protocol_store` transaction this module issues. Every
 other hard state on these paths (a view fence, a catch-up's VIEW_CHANGE,
-RECOVERING when recovery starts, TRANSITIONING) is written by replication
+RECOVERING when recovery starts, TRANSITIONING, the commitment that a transfer
+without room raises) is written by replication
 from `hard_dirty`, unless the last record issued says the same
 (decisions/unchanged-hard-state-not-stored).
 
@@ -482,13 +489,15 @@ ID. Message bodies are those of docs/vsr-api.md.
   `vsr_checkpoint_published` for offers and local anchors;
   `vsr_checkpoint_pin`/`unpin` for offer images; `vsr_checkpoint_adopt`,
   `cancel_adoption`, `busy` and `adoption_status` in the snapshot phase and
-  boot restore; `vsr_checkpoint_recover` at boot;
+  boot restore; `vsr_checkpoint_rebuilds` before a transfer goes back to the
+  replica's own checkpoint; `vsr_checkpoint_recover` at boot;
   `vsr_checkpoint_revision_ready` before an offer. The checkpoint module
   calls `vsr_transition_hard`, consults `vsr_transition_busy` or
   `vsr_transition_installing` before a witness publishes an advertised anchor,
   and `vsr_transition_capture_allowed` before a capture for lack of room, which
   this module waits for with `vsr_checkpoint_relief`.
-- **Epochs** (`src/epochs.c`, [epochs.md](epochs.md)): the hooks above.
+- **Epochs** (`src/epochs.c`, [epochs.md](epochs.md)): the hooks above, and
+  `vsr_epochs_apply_allowed` for an entry that stops a replay without room.
   The epoch module handles a later epoch's messages before this one sees
   them.
 
@@ -562,9 +571,14 @@ ID. Message bodies are those of docs/vsr-api.md.
   source's offer timed out.
 - `tests/integration/full_log.c`: a start, a recovery and a transfer with a full
   log: the checkpoint before NORMAL, also after five failed CAPTUREs
-  (`start`, `recovery`), between two chunks (`transfer`,
-  `transfer_by_rounds`), and with nothing to capture the source's
-  (`partial_recovery`, `overtaken`).
+  (`start`, `recovery`), and between two chunks (`transfer`,
+  `transfer_by_steps`), also of entries that only the source knew to be
+  committed (`partial_recovery`, `unheard_of`), without a second INSTALL in the
+  next round (`renewed`), and as far as a handoff lets them be applied
+  (`blocked`). A recovery keeps its own checkpoint and results (`kept`,
+  `with_epoch`), and takes the group's in a handoff (`in_handoff`), or when its log
+  ends before that one or holds another entry there (`partial_recovery`,
+  `diverged`).
 - `tests/integration/transfer_audit.c`: an offer made after a trim
   completes.
 - `tests/integration/epochs.c`: handoff through these hooks.
