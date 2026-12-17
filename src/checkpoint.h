@@ -22,6 +22,10 @@ void vsr_checkpoint_stop(struct vsr *v);
  * holding its payload lease alone does not preserve the adapter's snapshot. */
 const struct vsr_checkpoint *vsr_checkpoint_published(const struct vsr *v,
                                                       uint32_t *lease);
+/* Whether this replica can rebuild its application from what it published and
+ * its own log: the image is here and on media, or none was published and the log
+ * begins at op 1. */
+bool vsr_checkpoint_rebuilds(const struct vsr *v);
 bool vsr_checkpoint_pin(struct vsr *v, struct vsr_id id);
 void vsr_checkpoint_unpin(struct vsr *v, struct vsr_id id);
 /* Blocks local DROP, and a witness's TRIM and remote-anchor publication,

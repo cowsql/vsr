@@ -89,7 +89,9 @@ epoch (`ROUND_EPOCH`).
 
 **Snapshot.** The target adopts the offer's checkpoint when it is
 rebuilding, or when the checkpoint is newer than the local published one.
-These exceptions apply:
+A checkpoint names the epoch it was taken in, so the entry it closes with is
+known by its op, view and epoch, whatever epoch the replica is in now
+(`anchor_retained`). These exceptions apply:
 
 - Unless rebuilding, a full member whose application has already applied
   the checkpoint's op keeps its state; INSTALL never moves the application
@@ -98,16 +100,25 @@ These exceptions apply:
   checkpoint is at or below its `stable_commit`.
 - Unless rebuilding, a replica that adopts in the role it already has (so not
   a promoted witness) keeps its prefix when it holds the very entry the
-  checkpoint closes with (same op, view and epoch, the
-  previous group's epoch when the checkpoint is the boundary:
-  `anchor_retained`). It looks for that entry only when it lies in its
+  checkpoint closes with. It looks for that entry only when it lies in its
   readable written log (`readable_begin <= op < written_end`), from the
   cache or with one anchor LOAD; a NOT_FOUND, or a load returning other
   than that one entry, counts as not held. A full member then applies the
   prefix from its own log. It must not depend on the image, whose only copy
   may have been lost with its owner
-  (decisions/witness-recovers-after-full-members). It does take the image
-  when its log has no room for the rest (see "No room" below).
+  (decisions/witness-recovers-after-full-members).
+- A recovery of a full member in a STEADY epoch that holds that entry goes back to
+  its own checkpoint instead of the offered newer one, or to genesis if it has
+  none, and replays its own log (`keeps_history`). It needs that checkpoint's
+  image held and on media, or a log that begins at op 1
+  (`vsr_checkpoint_rebuilds`). So it issues no RESTORE, which would drop the
+  client records of results that the log holds
+  ([decisions/replay-keeps-stored-results](../decisions/replay-keeps-stored-results.md)).
+- A rebuilding target installs nothing on an application that already runs on
+  from the replica's own checkpoint, or from genesis, and has reached what it
+  would install (`application_ahead`). That holds in a further round of the same
+  recovery, warm-up or epoch transfer (`rebuilt`), and in a recovery that may keep
+  its own history as above. The first round of a handoff installs.
 - On a full member, a newer local checkpoint at or below the selected
   committed position replaces an older or absent selected one.
 - In an epoch transfer or a recovery, a replica that is a full member of
@@ -161,16 +172,22 @@ stored.
 **No room.** While the host has no room for another entry and the next ones would
 have to be stored (`target_starves`), the fetch phase asks for nothing
 ([decisions/full-log-takes-a-checkpoint](../decisions/full-log-takes-a-checkpoint.md)).
-A full member with something applied since its checkpoint captures one there. No
-chunk is held meanwhile, and the cursor lies past `stable_commit`, so past what
-the checkpoint covers: TRIM moves the log's beginning at most up to it. The
-fetch goes on where it stood once the host reports room. With
-nothing to capture, or without room after it, the phase waits `retry_ns`
-(`room_at`). Then a full member whose offer has a checkpoint past both its own
-and its applied op goes back to the snapshot phase with `overtake` set, which
-adopts that checkpoint though the closing entry is held; anyone else restarts
-selection. A primary target without such a checkpoint waits on for its election
-timer.
+A full member replays what it has proven and captures that (`starve`). Every
+entry below the cursor was compared with the source's or is vouched for by the
+retained anchor, so the replica raises its commitment to the lesser of the
+selected one and the last op before the cursor, whatever the target's goal.
+Once that hard state is safe, the application runs through it, and a checkpoint
+follows if something is applied since the last one. No chunk is held meanwhile,
+and the cursor lies past `stable_commit`, so past what the checkpoint covers:
+TRIM moves the log's beginning at most up to it. Once the host reports room the
+application is fenced again and the fetch goes on where it stood.
+
+With nothing more to replay or to capture and still no room, the phase waits
+`retry_ns` (`room_at`) and restarts selection: the next offer tells how much more
+the source has committed. A primary target waits on for its election timer. One
+entry can stop the replay, a CHECK_EPOCH of an epoch that isn't STEADY here
+([epochs.md](epochs.md)). In a handoff the next round then finds a newer
+checkpoint of a donor and adopts it.
 
 **The election timer.** A catch-up and a backup's transfer after START_VIEW
 follow a primary that may be healthy, so progress renews their election
@@ -263,10 +280,8 @@ The fetch server (`receive_fetch`, `server_poll`):
   answers every discovery but refuses every range with STATE_UNAVAILABLE, or
   whose checkpoint never installs, keeps the replica in its view, catching
   up, for as long as it goes on.
-- A full log with nothing to capture waits for a checkpoint of its source. A
-  source that has room and is asked for none, by a hint or
-  `checkpoint_interval`, takes none, and the member asks again every `retry_ns`
-  without end.
+- A transfer whose log is full of entries that its source hasn't committed
+  either asks again, after `retry_ns` each time, until the source has.
 - A replica in a handoff refuses every fetch until it holds the history through
   the boundary. No completion or deadline lifts that refusal, so a host that
   hands over messages in order strands the replica

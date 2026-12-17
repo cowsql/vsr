@@ -259,8 +259,10 @@ picks the first stage:
 | given, held locally, not the next row | full | SYNC if not yet synced, RESTORE, publish, INSTALL |
 | given, held locally, synced and published, the role unchanged | full | INSTALL |
 
-The last row is a recovery that selects the checkpoint the replica started from
-or restored before. The store's base is that checkpoint already, so a RESTORE
+The last row is a recovery that goes back to the checkpoint the replica started
+from or restored before: the offer has that one, an older one or none, or a newer
+one whose closing entry the replica's log holds
+([transfer.md](transfer.md) "State transfer"). The store's base is that checkpoint already, so a RESTORE
 would only drop the client records above it, which the replay would then store
 again ([decisions/replay-keeps-stored-results](../decisions/replay-keeps-stored-results.md)).
 The application goes back to the image and replays from there.

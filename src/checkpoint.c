@@ -318,6 +318,16 @@ const struct vsr_checkpoint *vsr_checkpoint_published(const struct vsr *v,
     return &checkpoint->slots[checkpoint->published].checkpoint;
 }
 
+bool vsr_checkpoint_rebuilds(const struct vsr *v)
+{
+    const struct vsr_checkpoint_state *checkpoint = const_state(v);
+    if (checkpoint->published == VSR_INDEX_NONE)
+        return vsr_protocol_const(v)->log_begin == 1;
+    const struct checkpoint_slot *slot =
+        &checkpoint->slots[checkpoint->published];
+    return slot->local && slot->durable;
+}
+
 bool vsr_checkpoint_pin(struct vsr *v, struct vsr_id id)
 {
     struct vsr_checkpoint_state *checkpoint = state(v);
