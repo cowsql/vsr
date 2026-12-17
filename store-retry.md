@@ -195,23 +195,28 @@ All sizes are worst cases from the core's limits.
   state with two memberships, padded to a block.
 - `apply`: what an entry in the log still costs until it is applied: two records
   (its commitment, its result) and `result_bytes`.
-- `entry`: what a new entry costs: one record with one maximal entry, plus
-  `apply`.
-- `copy`: one record with the most entries that one STORE takes: the fixed part
-  and `message_bytes`, padded to a block. It pays for moving the tail
-  (section 5.1).
-- `reserve`: 16 `record`s, two manifests and one `copy`. The records pay for two
-  checkpoints (PUBLISH and TRIM each) and for those of a start, a recovery or a
-  few view changes between them.
+- `copy`: one record with one maximal entry. Each entry in the log owes one until
+  its result is stored: it pays for storing the entry again (section 5.1).
+- `entry`: what a new entry costs: its own record, as large as a `copy`, plus the
+  `copy` it owes, plus `apply`.
+- `reserve`: 16 `record`s and two manifests. The records pay for two checkpoints
+  (PUBLISH and TRIM each) and for those of a start, a recovery or a few view
+  changes between them.
 - `usable`: what a slot surely takes: `segment_bytes` less the segment header,
   one largest record (the next one may not fit) and a block.
 - **Guaranteed room**: what is left of the current segment if it still takes a
   largest record, plus `usable` for every allocated slot that is free or being
   freed, less the held STOREs. Slots that only a growth would add don't count:
   the disk may be full.
-- **Need**: `reserve` + `apply` for each op of the log whose result isn't stored.
-  A witness stores no results. It owes one `record` for each op above the
-  commitment it stored, since each may still cost a commitment record.
+- **Open**: the ops of the log whose result isn't stored; in a witness those above
+  the commitment it stored.
+- **Need**: `reserve` + (`apply` + `copy`) for each open op. A witness stores no
+  results. It owes one `record` + `copy` for each, since each may still cost a
+  commitment record.
+- **Open at most**: ((allocated slots − 1) × `usable` − `reserve`) / `entry`. The
+  guaranteed room also counts the rest of the current segment, which the log
+  doesn't get back when the open entries move. Without this bound a move could
+  leave less than the next one needs (section 5.1).
 
 A RESTORE below results that are stored raises the need at once, by more than it
 frees. No arithmetic can keep room for that, so the core doesn't issue one while
@@ -219,7 +224,8 @@ the replica still holds its own checkpoint and the entry that the newer one
 closes with (section 3). Inside a handoff it still does: a known gap (section 7).
 
 Entries the log takes = (guaranteed room − need) / `entry`, at least 0, and never
-more than the rows left in the op index (`max_entries`). The store reports 0
+more than *open at most* − open, nor than the rows left in the op index
+(`max_entries`). The store reports 0
 until it is READY. A fenced store reports no limit (`UINT64_MAX`), in the status
 too: the next STORE then tells the core why, which would otherwise wait for room
 that never comes.
@@ -236,8 +242,10 @@ good, and the replica waits for ever with a log that is empty.
 
 While slots may still be added, the store asks for a growth as soon as the
 guaranteed room less the need is under `usable` + `entry`, so that the growth is
-out before the room is 0. So a log that can grow does so before the core has to stop, and a growth that fails is retried (section 2.4)
-while the log goes on with what it has.
+out before the room is 0. It does the same when the open ops come within one slot's
+worth (`usable` / `entry`) of their bound, which a slot more raises. So a log that
+can grow does so before the core has to stop, and a growth that fails is retried
+(section 2.4) while the log goes on with what it has.
 
 ### 4.3 The smallest log
 
@@ -246,7 +254,7 @@ So an attach is refused with ELIMIT unless
 
     (segments − 1) × usable ≥ reserve + entry
 
-The files are not touched: the refusal precedes the open. The public header says
+that is, unless at least one op may be open. The files are not touched: the refusal precedes the open. The public header says
 how to work it out.
 
 ### 4.4 What the core does
@@ -336,44 +344,83 @@ Two members whose logs are full can even block each other: one lacks an entry of
 the other's log and has no room for it, so it never gets to NORMAL, and without
 it nothing commits.
 
-So a short replica, full member or witness, stores its tail again: one STORE with
-TRUNCATE at the tail's first op, APPEND of the very same entries, and the hard
-state. The new record is at the log's end, and the slots behind it free once the
-RECLAIM has passed it.
+So a short replica, full member or witness, stores its tail again, from its first
+op to its last, in as many STOREs as it takes. Each holds one APPEND of the next
+entries, at most `batch_entries` and `message_bytes`, and nothing is truncated.
+Once the last one is readable and the RECLAIM has passed it, every record of the
+tail is at the log's end, and the slots behind it free.
 
-It does so when all of this holds, in whatever state it is:
+**What an APPEND may name.** Either entries at the log's end, as before, or
+entries that the log holds already, the same in every field and all below its
+end. Those are stored again: the log, its end and the clients' index stay as they
+are, and only the record that holds the entries is another. One APPEND never does
+both. This is the contract of every host's store. One that keeps its entries in a
+table writes the same rows again.
+
+**When.** A move begins when all of this holds, in whatever state the replica is:
 
 - it is short, and there is nothing to apply, capture, publish or trim: the log
   holds only entries above the stored commitment, and at least one;
 - every entry of the log is written, no STORE is out, and no transfer is
   comparing or storing a chunk;
-- the tail fits one STORE: `batch_entries` entries and `message_bytes`;
-- at least 8 STOREs were issued since the tail was last stored, by an append or
-  by a move. Otherwise it would repeat without freeing anything. 8 of the
-  reserve's 16 records are then spent, 4 more are the two checkpoints', and the
-  copy has its own room.
+- at least 8 STOREs were issued since the last one that stored an entry, or since
+  the start. Otherwise it would repeat without freeing anything. 8 of the
+  reserve's 16 records are then spent and 4 more are the two checkpoints'. Each
+  entry brought the room for its copy.
 
-Entries that the cache lacks are loaded first. A member that can't read waits
-there: its log can still fill (section 7).
+**How it goes on.** One piece is out at a time. A move covers the ops that the log
+held when it began. View changes don't begin it anew, or it would use up the
+copies without freeing anything: it goes on where it stood, as soon as the second
+condition holds again. An entry that a transfer replaced meanwhile is at the
+log's end already, so the move ends before it. One that was committed meanwhile
+needs no copy. The move stops for good once the replica isn't short any more.
 
-Why it is safe: the STORE is atomic, so each revision that a crash can bring back
-holds the whole tail, in the old record or the new one. The old slots free only
-once the new record is on media (the freeing floor). What the replica promised
-for those entries stays true: they, their views and the last normal view don't
-change.
+Entries that the cache lacks are loaded first, a piece at a time. A member that
+can't read waits there: its log can still fill (section 7).
 
-A tail that doesn't fit one STORE isn't moved. Splitting it would lose entries in
-a crash between the two STOREs.
+**Why it is safe.** No revision lacks an entry: each piece only adds a second
+record of entries that the log goes on holding, so a crash between two pieces
+brings back the whole tail. The old slots free only once no revision that a crash
+can bring back needs them (the freeing floor). What the replica promised for those
+entries stays true: they, their views and the last normal view don't change.
+
+**Why it never runs out.** With n open ops and their records of X bytes, X at most
+n × `copy`, a finished move leaves at least (slots − 1) × `usable` − X. The bound
+on the open ops makes that at least `reserve` + n × (`apply` + `copy`), which is
+what the next 8 records and the next move need. So moves can go on for ever. A
+member with one entry less than that bound also has room for one more entry then,
+which is what lets two short members go on.
+
+**In the io_uring host's store:**
+
+- An older revision still finds the old record: it goes to the versions table
+  like one that a TRUNCATE removed, and waits for rows there like it.
+- Sequences no longer rise along the op ring, so the freeing floor takes the
+  least of all retained entries, not the first one's.
+- A recovery may begin at a segment whose first entries are from the tail's
+  middle, and meet the earlier ones later. The segment header names the log's
+  bounds, so an APPEND inside them fills in or replaces, and the check at the end
+  that no op is missing stays as it is. The clients' index must come out the same
+  as if the entries had been read in order.
+- The stored form doesn't change.
 
 Rejected:
 
+- One STORE with TRUNCATE, APPEND and HARD_STATE. It needs no new rule for hosts,
+  but a STORE takes only `batch_entries` entries, and the tail of a group that
+  pipelines is often longer. Split over several, a crash after the first would
+  lose entries that the member acknowledged.
+- A STORE that takes a longer tail. Each operation's memory, the largest record
+  and with it the smallest segment would grow for this one case.
+- Copies made inside the store, next to the core's records. The store would have
+  to read cold entries before it can pack a STORE.
+- Keeping one free slot for the copies instead of a `copy` for each entry. With
+  segments of 64 MiB that slot would be idle in every log.
 - A backup that becomes NORMAL with the part of the tail that fits. Its shorter
   log, with the newer last normal view, could win an election over an entry that
   an earlier view committed.
 - An acknowledgement of that part before it is NORMAL. The primary would commit
   with a vote that the next election doesn't rank by this view.
-- A change that moves single entries without a TRUNCATE. Every host's store would
-  have to learn it.
 
 ## 6. Clients
 
@@ -397,10 +444,12 @@ clients that never come back. The core's count needs none.
 
 ## 7. What stays out
 
-- **An uncommitted tail that doesn't fit one STORE**, or that can't be read, isn't
-  moved (section 5.1). In a member cut off from its group, or in two short ones
-  that wait for each other, each view change still spends the reserve then, and
-  the store fails in the end. Recorded as open.
+- **An uncommitted tail that can't be read** isn't moved (section 5.1). Each view
+  change of that member still spends the reserve, and its store fails in the end.
+  Recorded as open, with the member whose cold reads fail (below).
+- **Crashes in the middle of a move**, again and again. A start doesn't know how
+  far the move got and begins a new one after 8 STOREs, so each such crash costs
+  up to the copies made before it. Not shown; recorded as open.
 - **A witness with a smaller log than the full members** can wait long for their
   checkpoints. It needs those of `f + 1` full members. With `f = 1` and one
   witness those are all the full members, so while one of them is away the

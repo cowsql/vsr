@@ -28,6 +28,8 @@ They are added at the end of `enum vsr_event_type`, so no value changes.
   client takes one client. A backup or a transfer can't tell which clients are
   new, so the host reports VSR_EVENT_CLIENT_ROOM again after every STORE that adds
   a client or replaces the client table.
+- An APPEND that stores held entries again takes none: the host counted a copy for
+  each entry already (`store-retry.md` 4.1 and 5.1).
 - A later event replaces an earlier one. 0 is a valid number.
 - Entries the core accepted on an earlier number are still stored when a smaller
   one comes: holding them would stall a view change. They keep their place,
@@ -52,6 +54,13 @@ bool vsr_protocol_short(const struct vsr *v);
 
 - `vsr_protocol_entry_room`: whether `count` more entries may be accepted now.
 - `vsr_protocol_short`: a room was reported and not one entry may be accepted.
+
+## APPEND (`include/vsr.h`, `docs/vsr-api.md` "Indexed storage")
+
+`first` is the log's end, as before, or every entry of the change is one that the
+log holds already, the same in all fields. Such entries are stored again: the log
+and the clients' index don't change (`store-retry.md` 5.1). One APPEND never does
+both. No change type, event or stored form is added.
 
 ## Client limit
 
