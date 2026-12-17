@@ -163,7 +163,8 @@ complete log offer. Responses from different epochs are never combined. A newly 
 view or epoch invalidates incompatible responses and restarts validation.
 
 The recovering member installs the selected checkpoint/log and restores client
-and application state before participation. A recovering would-be primary
+and application state before participation. If its log holds the entry that the
+checkpoint closes with, it may rebuild from its own older checkpoint and log. A recovering would-be primary
 cannot recover from itself; peers must advance to another view. If `f=0`, an
 absent or replicated-mode store cannot obtain `n` responses from `n-1` peers,
 and the member stays RECOVERING.

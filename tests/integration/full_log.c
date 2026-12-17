@@ -15,14 +15,19 @@
  * - normal_work, nothing_to_capture, room_comes_first, two_at_most and
  *   pinned_memory: a primary and a backup in NORMAL.
  * - start and recovery: a member that starts with a full log.
- * - transfer and transfer_by_rounds: a catch-up with more entries than fit, and
- *   something applied to capture.
- * - partial_recovery and overtaken: one with nothing to capture, which needs a
- *   checkpoint of its source.
+ * - transfer and transfer_by_steps: a catch-up with more entries than fit.
+ * - kept, with_epoch, in_handoff: a recovery whose log holds the entry that the
+ *   group's newer checkpoint closes with. In a steady epoch it keeps its own
+ *   checkpoint and the results
+ *   (docs/design/decisions/replay-keeps-stored-results.md).
+ * - partial_recovery, unheard_of and renewed: a transfer that learns from its
+ *   source that what it holds is committed, applies that and captures it.
+ * - blocked: one in a handoff, which can't apply all of that.
+ * - diverged: one whose log holds another entry where the checkpoint closes.
  * - witness_transfer: one of a witness, which has no checkpoint of its own.
  * - bounded and bounded_and_cut: whole groups that run on small logs. */
 
-enum { NODES = 3, RETRY = 5, VIEW_TIMEOUT = 50, EFFECTS = 128 };
+enum { NODES = 3, RETRY = 5, VIEW_TIMEOUT = 50, EFFECTS = 128, ORDER = 64 };
 enum { P, N, L }; /* P leads view 0. */
 
 /* What a member issued since its last start. */
@@ -34,8 +39,13 @@ struct issued {
     uint32_t publishes;
     uint32_t restores;
     uint32_t trims;
-    uint32_t rounds; /* Recoveries that asked the first member. */
+    uint32_t clients;   /* CLIENTS changes. */
+    uint32_t installs;  /* Genesis included. */
+    uint32_t snapshots; /* FETCHes of one. */
+    char order[ORDER];  /* What it did, in short (did). */
+    uint32_t rounds;    /* Recoveries that asked the first member. */
     uint64_t asked_at;
+    uint32_t discoveries;
     uint32_t fetches;     /* Of log ranges. */
     uint64_t published;   /* The op of the last publication. */
     uint64_t appended;    /* Entries. */
@@ -95,13 +105,33 @@ static const struct vsr_entry *entry(uint32_t i, uint64_t op)
     return mem_store_entry(store, mem_store_readable(store), op);
 }
 
+/* Notes one step of a transfer, and a repeated one once. */
+static void did(struct issued *issued, char step)
+{
+    const size_t length = strlen(issued->order);
+    if (length + 1 < ORDER &&
+        (length == 0 || issued->order[length - 1] != step))
+        issued->order[length] = step;
+}
+
 static void observe_op(uint32_t i, const struct vsr_op *op)
 {
     struct issued *issued = &g.issued[i];
     if (op->type == VSR_OP_SNAPSHOT_CAPTURE) {
         issued->captures++;
+        did(issued, 'c');
+    } else if (op->type == VSR_OP_SNAPSHOT_INSTALL) {
+        issued->installs++;
+        did(issued, 'i');
+    } else if (op->type == VSR_OP_SNAPSHOT_FETCH) {
+        issued->snapshots++;
+    } else if (op->type == VSR_OP_APPLY) {
+        did(issued, 'a');
     } else if (op->type == VSR_OP_SEND) {
         const struct vsr_message *message = op->data;
+        issued->discoveries +=
+            message->type == VSR_MSG_GET_STATE &&
+            ((const struct vsr_fetch *)message->body)->end == 0;
         issued->fetches += message->type == VSR_MSG_GET_STATE &&
                            ((const struct vsr_fetch *)message->body)->end != 0;
         if (message->type == VSR_MSG_RECOVERY && op->arg == P + 1) {
@@ -120,15 +150,26 @@ static void observe_op(uint32_t i, const struct vsr_op *op)
                 issued->published =
                     ((const struct vsr_checkpoint *)change->data)->op;
                 issued->appended_by = issued->appended;
+                did(issued, 'p');
+            }
+            if (change->type == VSR_STORE_CLIENTS) {
+                issued->clients++;
+                did(issued, 'r');
             }
             issued->restores += change->type == VSR_STORE_RESTORE_CHECKPOINT;
-            issued->trims += change->type == VSR_STORE_TRIM;
-            if (change->type == VSR_STORE_APPEND)
+            if (change->type == VSR_STORE_TRIM) {
+                issued->trims++;
+                did(issued, 't');
+            }
+            if (change->type == VSR_STORE_APPEND) {
                 issued->appended += change->count;
+                did(issued, 'e');
+            }
             if (change->type == VSR_STORE_HARD_STATE &&
                 ((const struct vsr_hard_state *)change->data)->state ==
                     VSR_HARD_NORMAL &&
                 !issued->normal) {
+                did(issued, 'n');
                 issued->normal = true;
                 issued->normal_first = issued->publishes == 0;
             }
@@ -318,18 +359,24 @@ static void restart(uint32_t i)
           VSR_OK);
 }
 
-static uint64_t submit(uint32_t at, uint64_t client, uint64_t number)
+static uint64_t ask(uint32_t at, uint64_t client, uint64_t number,
+                    uint32_t type, const void *body)
 {
-    const struct vsr_span span = {&number, sizeof(number)};
-    const struct vsr_blob body = {&span, span.size, 1, 0};
     const struct vsr_request request = {
-        {{7, client}, number}, 0, VSR_REQUEST_COMMAND, 0, &body};
+        {{7, client}, number}, status(at).epoch, type, 0, body};
     const struct vsr_event event = {VSR_EVENT_REQUEST, 0, ++g.route, &request,
                                     1};
     if (mem_node_event(g.nodes[at], &event).consumed == 0)
         return 0;
     observe(at);
     return g.route;
+}
+
+static uint64_t submit(uint32_t at, uint64_t client, uint64_t number)
+{
+    const struct vsr_span span = {&number, sizeof(number)};
+    const struct vsr_blob body = {&span, span.size, 1, 0};
+    return ask(at, client, number, VSR_REQUEST_COMMAND, &body);
 }
 
 static bool executed(uint32_t at, uint64_t route)
@@ -613,17 +660,16 @@ static void transfer(uint32_t durability)
     const struct issued *issued = &g.issued[L];
     CHECK(issued->fetches != 0);
     CHECK(status(L).state == VSR_STATE_NORMAL && status(L).applied == 35);
-    CHECK(issued->captures == 1 && issued->published == 5);
+    CHECK(issued->captures == 1 && issued->published == 15);
     CHECK(issued->appended_by == 15 && issued->appended == 35);
     CHECK(issued->restores == 0 && status(L).view == 0);
     same_logs(P, L);
     close_group();
 }
 
-/* As above, but each checkpoint makes room for five entries only. The second one
- * finds nothing applied, so the catch-up begins again, applies what it has and
- * takes the next. */
-static void transfer_by_rounds(uint32_t durability)
+/* As above, but each checkpoint makes room for five entries only. The catch-up
+ * applies them, takes the next one and fetches on. */
+static void transfer_by_steps(uint32_t durability)
 {
     open_group(NODES, durability, false, 0);
     submit_many(100, 4);
@@ -637,16 +683,159 @@ static void transfer_by_rounds(uint32_t durability)
     run(150);
     CHECK(status(L).state == VSR_STATE_NORMAL && status(L).applied == 34);
     CHECK(g.issued[L].restores == 0 && g.issued[L].appended == 34);
+    CHECK(g.issued[L].captures == 6 && g.issued[L].published == 34);
     CHECK(status(L).view == 0);
     CHECK(stored(L)->log_end == stored(P)->log_end);
     close_group();
 }
 
-enum { UNCOMMITTED = 14 };
+/* L has no room for another entry, whatever it does next. */
+static void fill(uint32_t i)
+{
+    mem_node_bound_log(g.nodes[i], mem_node_log_used(g.nodes[i]) + 18);
+    CHECK(mem_node_log_room(g.nodes[i]) == 0);
+}
 
-/* A recovery that filled the log before it knew anything committed. It stores no
- * more while the source has no checkpoint, and completes once it has one. With
- * offered, it finds one at the next start. */
+static void ask_checkpoint(uint32_t i)
+{
+    const struct vsr_event event = {VSR_EVENT_CHECKPOINT, 0, 0, NULL, 0};
+    CHECK(mem_node_event(g.nodes[i], &event).consumed == 1);
+    pump();
+}
+
+static void same_state(uint32_t a, uint32_t b)
+{
+    CHECK(status(a).applied == status(b).applied);
+    CHECK(mem_node_checksum(g.nodes[a]) == mem_node_checksum(g.nodes[b]));
+}
+
+/* A RECONFIGURE that keeps the members. */
+static void next_epoch(void)
+{
+    const struct vsr_member members[NODES] = {{1, VSR_MEMBER_FULL, 0},
+                                              {2, VSR_MEMBER_FULL, 0},
+                                              {3, VSR_MEMBER_FULL, 0}};
+    const struct vsr_membership next = {1, members, NODES, 1};
+    CHECK(ask(P, 900, 1, VSR_REQUEST_RECONFIGURE, &next) != 0);
+    run(30);
+}
+
+/* L stores 40 operations and their results, the group's checkpoint is at the
+ * 20th, and L has none, or with earlier its own at the 10th, since its CAPTURES
+ * fail. With epoch the 21st begins the next one. */
+static void fall_short(bool earlier, bool epoch)
+{
+    open_group(NODES, VSR_REPLICATED, false, 0);
+    submit_many(100, 10);
+    run(12);
+    if (earlier)
+        hint(L);
+    submit_many(110, 10);
+    run(12);
+    g.failures = UINT32_MAX;
+    hint(P);
+    hint(N);
+    if (epoch) {
+        next_epoch();
+        for (uint32_t i = 0; i < NODES; i++)
+            CHECK(status(i).state == VSR_STATE_NORMAL && status(i).epoch == 1);
+    } else {
+        submit_many(120, 1);
+    }
+    submit_many(200, 19);
+    run(12);
+    ask_checkpoint(L);
+    CHECK(status(P).applied == 40 && status(P).checkpoint_op == 20);
+    CHECK(stored(L)->clients_through == 40 && stored(L)->log_end == 41);
+    CHECK(status(L).checkpoint_op == (earlier ? 10 : 0));
+    CHECK(g.failures != UINT32_MAX);
+    stop(L);
+    g.failures = 0;
+}
+
+static void recover_short(bool full)
+{
+    if (full)
+        fill(L);
+    restart(L);
+    run(60);
+    const struct issued *issued = &g.issued[L];
+    CHECK(status(L).state == VSR_STATE_NORMAL);
+    CHECK(issued->restores == 0 && issued->snapshots == 0);
+    same_state(P, L);
+    CHECK(stored(P)->log_end == stored(L)->log_end);
+    CHECK(mem_node_log_room(g.nodes[L]) != 0);
+}
+
+/* The member keeps what it has at any room, and stores no result again. With
+ * full it publishes a checkpoint of its own before it is NORMAL. The group went
+ * on for `more` operations meanwhile. */
+static void kept(bool earlier, bool full, uint32_t more)
+{
+    const struct issued *issued = &g.issued[L];
+    fall_short(earlier, false);
+    submit_many(300, more);
+    CHECK(status(P).checkpoint_op == 20);
+    recover_short(full);
+    CHECK(issued->appended == more && issued->captures == (full ? 1 : 0));
+    if (more != 0) {
+        /* Two batches are fetched before any of them is applied. */
+        CHECK(strcmp(issued->order, "iacpteararn") == 0);
+        CHECK(issued->published == 40 && issued->appended_by == 0);
+        same_logs(P, L);
+    } else {
+        CHECK(issued->clients == 0);
+        CHECK(strcmp(issued->order, full ? "iacptn" : "ian") == 0 ||
+              strcmp(issued->order, full ? "iacpnt" : "ian") == 0);
+        CHECK(status(L).checkpoint_op == (full ? 40 : earlier ? 10 : 0));
+    }
+    close_group();
+}
+
+/* The entry that the checkpoint closes with belongs to an earlier epoch. */
+static void with_epoch(bool earlier, bool full)
+{
+    fall_short(earlier, true);
+    recover_short(full);
+    CHECK(g.issued[L].clients == 0 && status(L).applied == 40);
+    close_group();
+}
+
+/* A recovery in an unfinished handoff takes the group's checkpoint, though its
+ * log holds the entry that closes it: it couldn't apply the CHECK_EPOCH below. */
+static void in_handoff(void)
+{
+    const struct vsr_check_epoch check = {1};
+    open_group(NODES, VSR_REPLICATED, false, 0);
+    submit_many(100, 4);
+    run(12);
+    g.cut = bit(L);
+    next_epoch();
+    CHECK(ask(P, 901, 1, VSR_REQUEST_CHECK_EPOCH, &check) != 0);
+    submit_many(200, 4);
+    run(12);
+    g.cut = 0;
+    run(30);
+    CHECK(status(L).state == VSR_STATE_TRANSITIONING);
+    CHECK(stored(L)->log_end == 11 && status(L).applied == 5);
+    stop(L);
+    hint(P);
+    hint(N);
+    restart(L);
+    run(60);
+    CHECK(status(L).state == VSR_STATE_NORMAL && status(L).epoch == 1);
+    CHECK(g.issued[L].restores == 1 && status(L).checkpoint_op == 10);
+    same_state(P, L);
+    close_group();
+}
+
+enum { UNCOMMITTED = 14, HELD = 8 };
+
+/* A recovery that filled the log before it knew anything committed. It stores
+ * and captures nothing while the source doesn't know either. Once the source
+ * has committed the entries, the member applies those it holds, though nobody
+ * asks for a checkpoint. With offered the source takes one meanwhile. The log
+ * of the member ends before it, so that is restored. */
 static void partial_recovery(uint32_t durability, bool offered)
 {
     open_group(NODES, durability, false, 0);
@@ -656,44 +845,48 @@ static void partial_recovery(uint32_t durability, bool offered)
     submit_many(100, UNCOMMITTED);
     CHECK(status(P).committed == 0);
     restart(L);
-    room(L, 8);
+    room(L, HELD);
     run(4 * RETRY);
     const struct issued *issued = &g.issued[L];
-    CHECK(issued->appended == 8 && stored(L)->log_end == 9);
-    g.mute = false;
-    run(12);
-    CHECK(status(P).applied == UNCOMMITTED && status(N).applied == UNCOMMITTED);
+    CHECK(issued->appended == HELD && stored(L)->log_end == HELD + 1);
+    const uint32_t stores = issued->stores, rounds = issued->rounds;
+    run(20 * RETRY);
+    CHECK(status(L).state == VSR_STATE_RECOVERING && status(L).applied == 0);
+    CHECK(issued->rounds >= rounds + 5 && issued->rounds <= rounds + 20);
+    CHECK(issued->stores == stores && issued->captures == 0);
+    CHECK(status(P).committed == 0);
+    g.makes[L] = 100;
     if (offered) {
         stop(L);
+        g.mute = false;
+        run(12);
         hint(P);
         restart(L);
         room(L, 0);
-        g.makes[L] = 100;
         run(3);
         CHECK(issued->rounds == 1);
+        CHECK(issued->restores == 1 && issued->snapshots == 1);
+        CHECK(issued->captures == 0);
     } else {
-        const uint32_t stores = issued->stores, rounds = issued->rounds;
-        run(20 * RETRY);
-        CHECK(status(L).state == VSR_STATE_RECOVERING);
-        CHECK(issued->rounds >= rounds + 5 && issued->rounds <= rounds + 20);
-        CHECK(issued->stores == stores && issued->captures == 0);
-        hint(P);
-        g.makes[L] = 100;
-        run(4 * RETRY);
+        g.mute = false;
+        run(6 * RETRY);
+        CHECK(status(P).checkpoint_op == 0);
+        CHECK(issued->restores == 0 && issued->captures == 1);
+        CHECK(issued->published == HELD && issued->appended_by == HELD);
+        CHECK(issued->appended == UNCOMMITTED);
     }
-    CHECK(status(L).state == VSR_STATE_NORMAL &&
-          status(L).applied == UNCOMMITTED);
-    CHECK(issued->restores == 1 && issued->captures == 0);
+    CHECK(status(L).state == VSR_STATE_NORMAL);
+    CHECK(status(L).applied == UNCOMMITTED);
+    same_state(P, L);
     const uint64_t route = submit(P, 900, 1);
     run(12);
     CHECK(executed(P, route) && status(L).applied == UNCOMMITTED + 1);
     close_group();
 }
 
-/* A catch-up whose log holds the entry that the offered checkpoint closes with.
- * It would go on from there, but nothing more fits, and it doesn't know that any
- * of it is committed. */
-static void overtaken(uint32_t durability)
+/* A catch-up that has never heard that the entries in its full log are
+ * committed. The source has room and, unless hinted, no checkpoint. */
+static void unheard_of(uint32_t durability, bool hinted)
 {
     open_group(NODES, durability, false, 0);
     g.unheard = g.mute = true;
@@ -703,7 +896,8 @@ static void overtaken(uint32_t durability)
     g.mute = false;
     run(12);
     CHECK(status(P).applied == UNCOMMITTED);
-    hint(P);
+    if (hinted)
+        hint(P);
     submit_many(200, 10);
     room(L, 0);
     g.makes[L] = 100;
@@ -711,10 +905,136 @@ static void overtaken(uint32_t durability)
     g.cut = 0;
     g.unheard = false;
     run(4 * RETRY);
-    CHECK(status(L).state == VSR_STATE_NORMAL &&
-          status(L).applied == UNCOMMITTED + 10);
-    CHECK(g.issued[L].restores == 1 && g.issued[L].captures == 0);
-    CHECK(status(L).view == 0);
+    const struct issued *issued = &g.issued[L];
+    CHECK(status(L).state == VSR_STATE_NORMAL && status(L).view == 0);
+    CHECK(issued->restores == 0 && issued->captures == 1);
+    CHECK(issued->published == UNCOMMITTED &&
+          issued->appended_by == UNCOMMITTED);
+    CHECK(issued->appended == UNCOMMITTED + 10);
+    CHECK(status(P).checkpoint_op == (hinted ? UNCOMMITTED : 0));
+    same_state(P, L);
+    same_logs(P, L);
+    close_group();
+}
+
+/* The source lets go of its offer after the member has applied what it holds,
+ * while the CAPTURE is out, and the host finds room without it. The next round
+ * goes on from the application as it is. */
+static void renewed(uint32_t durability, bool handoff)
+{
+    open_group(NODES, durability, false, 0);
+    if (handoff) {
+        submit_many(50, 4);
+        run(12);
+        g.cut = bit(L);
+        next_epoch();
+        submit_many(100, UNCOMMITTED);
+        room(L, 4);
+        g.cut = 0;
+    } else {
+        mem_node_crash(g.nodes[L]);
+        mem_node_lose_disk(g.nodes[L]);
+        submit_many(100, UNCOMMITTED);
+        restart(L);
+        room(L, HELD);
+    }
+    g.held = UINT64_C(1) << VSR_OP_SNAPSHOT_CAPTURE;
+    run(250);
+    struct issued *issued = &g.issued[L];
+    CHECK(issued->captures == 1 && status(L).applied == HELD);
+    CHECK(status(L).state ==
+          (handoff ? VSR_STATE_TRANSITIONING : VSR_STATE_RECOVERING));
+    CHECK(issued->installs == (handoff ? 2 : 1));
+    issued->installs = 0;
+    const uint32_t discoveries = issued->discoveries, rounds = issued->rounds;
+    room(L, 100);
+    g.failures = 1;
+    g.held = 0;
+    run(6 * RETRY);
+    CHECK(g.failures == 0);
+    CHECK(issued->discoveries + issued->rounds > discoveries + rounds);
+    CHECK(status(L).state == VSR_STATE_NORMAL && issued->normal_first);
+    CHECK(issued->installs == 0 && issued->restores == 0);
+    same_state(P, L);
+    CHECK(stored(P)->log_end == stored(L)->log_end);
+    close_group();
+}
+
+/* L learns of an epoch that the others have installed, and its log fills with a
+ * CHECK_EPOCH of that epoch. It can't apply it before its own handoff ends, nor
+ * go on without room. It asks again until a donor has a checkpoint past it. */
+static void blocked(uint32_t durability)
+{
+    const struct vsr_check_epoch check = {1};
+    open_group(NODES, durability, false, 0);
+    submit_many(100, 4);
+    run(12);
+    g.cut = bit(L);
+    next_epoch();
+    CHECK(ask(P, 901, 1, VSR_REQUEST_CHECK_EPOCH, &check) != 0);
+    submit_many(200, 10);
+    run(12);
+    CHECK(status(P).applied == 16 && status(L).applied == 4);
+    room(L, 4);
+    g.cut = 0;
+    run(20 * RETRY);
+    const struct issued *issued = &g.issued[L];
+    CHECK(status(L).state == VSR_STATE_TRANSITIONING);
+    CHECK(status(L).epoch == 1 && status(L).applied == 5);
+    CHECK(stored(L)->log_end == 9 && issued->appended == 8);
+    CHECK(issued->captures == 1 && issued->published == 5);
+    const uint32_t stores = issued->stores, fetches = issued->fetches;
+    run(20 * RETRY);
+    CHECK(issued->stores == stores && issued->fetches >= fetches + 5);
+    g.makes[L] = 100;
+    hint(P);
+    hint(N);
+    run(10 * RETRY);
+    CHECK(status(L).state == VSR_STATE_NORMAL && issued->restores == 1);
+    same_state(P, L);
+    close_group();
+}
+
+/* L leads, and proposes entries that nobody else gets. The others commit their
+ * own in the next view and checkpoint them. */
+static void diverged(uint32_t durability)
+{
+    open_group(NODES, durability, false, 0);
+    submit_many(100, 4);
+    run(12);
+    g.cut = bit(P);
+    run(3 * VIEW_TIMEOUT);
+    CHECK(status(N).state == VSR_STATE_NORMAL && status(N).primary == N + 1);
+    g.cut = 0;
+    run(60);
+    g.cut = bit(N);
+    run(3 * VIEW_TIMEOUT);
+    CHECK(status(L).state == VSR_STATE_NORMAL && status(L).primary == L + 1);
+    g.cut = bit(L);
+    for (uint64_t client = 200; client < 206; client++)
+        CHECK(submit(L, client, 1) != 0);
+    pump();
+    const uint64_t end = stored(L)->log_end;
+    CHECK(end >= 11);
+    stop(L);
+    run(3 * VIEW_TIMEOUT);
+    CHECK(status(P).state == VSR_STATE_NORMAL && status(P).primary == P + 1);
+    submit_many(300, 4);
+    run(12);
+    const uint64_t op = status(P).applied;
+    CHECK(op < end);
+    hint(P);
+    hint(N);
+    submit_many(310, 8);
+    run(12);
+    CHECK(!mem_entry_equal(entry(L, op), mem_node_history(g.nodes[P], op)));
+    g.cut = 0;
+    restart(L);
+    run(60);
+    CHECK(status(L).state == VSR_STATE_NORMAL);
+    CHECK(g.issued[L].restores == 1 && g.issued[L].snapshots == 1);
+    CHECK(status(L).checkpoint_op == op);
+    same_state(P, L);
     same_logs(P, L);
     close_group();
 }
@@ -874,15 +1194,27 @@ int main(void)
         start(NODES, durability, 5, false, false);
         recovery(durability);
         transfer(durability);
-        transfer_by_rounds(durability);
+        transfer_by_steps(durability);
         partial_recovery(durability, false);
         partial_recovery(durability, true);
-        overtaken(durability);
+        unheard_of(durability, false);
+        unheard_of(durability, true);
+        renewed(durability, false);
+        renewed(durability, true);
+        blocked(durability);
+        diverged(durability);
         witness_transfer(durability);
         bounded(durability);
         bounded_and_cut(durability, false);
         bounded_and_cut(durability, true);
     }
+    for (uint32_t way = 0; way < 4; way++) {
+        kept((way & 1) != 0, (way & 2) != 0, 0);
+        with_epoch((way & 1) != 0, (way & 2) != 0);
+    }
+    in_handoff();
+    kept(false, true, 10);
+    kept(true, true, 10);
     start(NODES, VSR_DURABLE, 5, false, true);
     start(1, VSR_DURABLE, 0, false, false);
     start(1, VSR_DURABLE, 0, true, false);

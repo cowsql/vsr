@@ -10,7 +10,9 @@ number at or past the checkpoint's op. Until then it stays RECOVERING and asks
 again.
 
 A full member that isn't rebuilding, and holds the entry a selected checkpoint
-closes with, keeps its own prefix and doesn't fetch the image.
+closes with, keeps its own prefix and doesn't fetch the image. One that recovers
+does the same if it can rebuild its application from its own checkpoint
+(decisions/replay-keeps-stored-results).
 
 Why: a recovered witness holds only the name of the checkpoint, none of the
 prefix behind it. Before it lost its state it may have been in every quorum that

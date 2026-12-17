@@ -1,6 +1,6 @@
 # A replay keeps the results that the store holds
 
-Governs: `src/protocol.c`, `src/checkpoint.c`, `src/io/store.c`, `include/vsr.h`
+Governs: `src/protocol.c`, `src/checkpoint.c`, `src/transition.c`, `src/io/store.c`, `include/vsr.h`
 
 A recovered row says through which op the store holds the client records
 (`clients_through`). Results up to there, and up to the recovered commitment,
@@ -13,6 +13,13 @@ records above. So a recovery that selects the checkpoint which the store has as
 its base already, with its image held and on media and the role unchanged, issues
 no RESTORE. It only has the application install the image.
 
+A recovery doesn't select a newer checkpoint either when its own log does: when
+it holds the very entry that the checkpoint closes with (op, view and epoch), and
+the member's own checkpoint is held and on media, or it has none and its log
+begins at op 1. It installs its own, or genesis, and replays its own log, at
+any room. This holds for a full member whose role is unchanged, in a STEADY
+epoch. Otherwise the recovery adopts the newer checkpoint.
+
 Why:
 
 - The records of a replay are the ones the log has: the same ops were executed
@@ -24,12 +31,26 @@ Why:
   store can be right before it is thrifty.
 - A whole batch for one that is covered in part costs one STORE for a start at
   most. Splitting it would need a second frontier inside a batch.
+- A member whose captures failed for a while has an older checkpoint than its
+  group. Restoring the group's would free the entries up to it and store the
+  records above it again, up to two for each op, while the entries there keep
+  their place. One restart would fill the log.
+- Other transfers keep a prefix by the same entry
+  (decisions/witness-recovers-after-full-members). A crash may have cost the
+  member the end of its log, never the middle, so what lies below that entry is
+  the history it closes.
+- A replay can't pass a CHECK_EPOCH before its epoch is STEADY, and a recovery in
+  a handoff ends that handoff only after its replay
+  (open/check-epoch-blocks-transfer). A newer checkpoint of the group gets past it,
+  so a handoff takes that, a single donor's transfer as well as a recovery.
 - The RESTORE of a base the store has is the one change of such a recovery that
   would lose the records. What it stands for is there: the base, and a commitment
   at or above its op.
 
 Rejected:
 
+- Keeping the own checkpoint only when the log is short of room. It needs two
+  paths, and the host may report the room only after the choice.
 - Skipping the CLIENTS change of every APPLY that carries the replay flag. A crash
   can come between the commitment's STORE and the results', and those results
   would be lost.
