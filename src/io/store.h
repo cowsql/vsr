@@ -39,8 +39,8 @@
  *     after a ring wrap, before the record; decisions/tail-ring), once the
  *     disk works;
  *   - a write, a flush, a growth or a cold read that fails is made again until
- *     it succeeds (decisions/store-waits-for-disk), and a failed flush has the bytes it was
- *     to cover written again first, from the ring
+ *     it succeeds (decisions/store-waits-for-disk), and a failed flush has the
+ *     bytes it was to cover written again first, from the ring
  *     (decisions/failed-flush-writes-again);
  *   - every record carries `flushed`, the store's `durable` when it was
  *     packed, and every superblock and segment header a durable_floor;
@@ -60,10 +60,11 @@
  *     table holds max_entries rows too, and a STORE that needs more than
  *     are free is held (decisions/truncate-waits-for-versions);
  *   - the CLIENT TABLE holds one entry per incarnation the store knows:
- *     its latest completed record, its latest retained entry, its offset
- *     in the current base file, and an in-flight flag for admitted
- *     requests not yet indexed; entries count against max_clients
- *     together. One version suffices because the engine routes the LOADs
+ *     its latest completed record, its latest retained entry and its offset
+ *     in the current base file. The core admits new ones up to max_clients, and
+ *     the table has twice that many entries, for a log that replaces another
+ *     (decisions/core-admits-clients); a completed record past max_clients
+ *     fails. One version suffices because the engine routes the LOADs
  *     of a core update before its STOREs and never queues a LOAD behind a
  *     held STORE, so a CLIENT or REQUEST load is processed with `readable`
  *     equal to the sequence it names (decisions/one-client-record-version);
@@ -71,7 +72,10 @@
  *     a slot is freed when its last sequence is below every floor: the
  *     record of the oldest retained entry, every kept version, the RECLAIM
  *     revision as far as it applies, the client base plus one while a
- *     CLIENTS change is above it, and any capture still reading from it.
+ *     CLIENTS change is above it, and any capture still reading from it;
+ *   - the store counts the entries that the log still takes once it has kept
+ *     back what a checkpoint needs (decisions/log-room); the engine gives the
+ *     number to the core.
  */
 
 #define VSR_IO_TRIM_HISTORY 64u /* TRIM/RESTORE events kept for RECLAIM. */
@@ -178,8 +182,6 @@ struct vsr_io_client {
     uint64_t next_number;    /* ...its request number... */
     uint64_t next_op;        /* ...and its op. */
     uint64_t retained;       /* Latest retained entry op; 0 none. */
-    uint8_t inflight;        /* Admitted REQUEST, not yet indexed. */
-    uint8_t reserved[7];
 };
 
 /* Ring <-> file mapping; a FIFO of extents in packing order. An extent
@@ -361,6 +363,17 @@ struct vsr_io_store_delay {
     uint64_t deadline; /* Its end, once a poll started it. */
 };
 
+/* What the log pays for the core's records, worst cases in whole blocks
+ * (decisions/log-room). */
+struct vsr_io_store_costs {
+    uint64_t record;  /* One without entries, results or a manifest. */
+    uint64_t apply;   /* What an entry in the log still costs: its commitment
+                         and its result. */
+    uint64_t entry;   /* A new entry, with `apply`. */
+    uint64_t reserve; /* Kept back for checkpoints, starts and view changes. */
+    uint64_t usable;  /* What a slot takes for sure. */
+};
+
 struct vsr_io_store {
     struct vsr_io_replica *replica; /* The replica embedding the store (set
                                        by init): LOAD results take its
@@ -379,6 +392,13 @@ struct vsr_io_store {
     uint64_t header_bytes;
     uint64_t max_record_bytes;
     uint64_t data_bytes; /* segment_bytes - header_bytes. */
+    struct vsr_io_store_costs costs;
+    uint64_t room;        /* The entries last reported to the core... */
+    uint64_t client_room; /* ...and the new clients. */
+    uint8_t room_given;   /* 1: the core has the first, and no STORE came since
+                             (it takes each one off)... */
+    uint8_t client_room_given; /* ...and the second. */
+    uint8_t reserved_room[6];
     /* Logical state, as the segment header records it. */
     struct vsr_store_identity identity;
     bool identity_set;
@@ -417,6 +437,8 @@ struct vsr_io_store {
                                      above the media sequence; 0 none. */
     struct vsr_id client_base_id;
     uint64_t clients_sequence;  /* Last CLIENTS change applied. */
+    uint64_t results_through;   /* The op through which the results are stored,
+                                   in the log or in the checkpoint. */
     struct vsr_id last_capture; /* Snapshot whose offsets capture_offset
                                    holds. */
     uint64_t last_capture_sequence;
@@ -538,9 +560,10 @@ struct vsr_io_store {
     struct vsr_io_op_ref *ops;       /* [max_entries] */
     struct vsr_io_version *versions; /* [max_entries] */
     uint32_t versions_count;
-    uint32_t clients_capacity; /* Power of two >= 2 * max_clients. */
+    uint32_t clients_capacity; /* Power of two > 2 * max_clients. */
     struct vsr_io_client *clients;
-    uint32_t clients_count; /* Live entries, in-flight included. */
+    uint32_t clients_count;     /* Live entries... */
+    uint32_t clients_completed; /* ...and those with a completed record. */
     struct vsr_io_trim_event trims[VSR_IO_TRIM_HISTORY];
     uint32_t trims_head;
     uint32_t trims_count;
@@ -588,9 +611,11 @@ struct vsr_io_store {
  * max_record_bytes (vsr_io_codec_record_limit) <= slab_bytes - 2 *
  * block_bytes and <= segment_bytes - header_bytes; cache_bytes a nonzero
  * multiple of block_bytes and >= write_behind_bytes + 2 * max_record_bytes +
- * 2 * header_bytes + block_bytes (decisions/tail-ring); segments >= 2, max_segments >=
- * segments; inflight_writes >= 1; max_entries >= batch_entries; max_clients
- * >= 1; segment_bytes + 2 * block_bytes fits the executor's 32-bit lengths
+ * 2 * header_bytes + block_bytes (decisions/tail-ring); segments >= 2,
+ * max_segments >= segments; inflight_writes >= 1; max_entries >= batch_entries;
+ * max_clients >= 1; the slots after a checkpoint, (segments - 1) * what a slot
+ * takes for sure, hold an entry and what is kept back (decisions/log-room);
+ * segment_bytes + 2 * block_bytes fits the executor's 32-bit lengths
  * and write_behind_bytes + max_record_bytes + block_bytes (the largest
  * single write) is at most 1 GiB (decisions/no-split-writes); the enums,
  * direct_io and the delays in range and the reserved bytes zero. Returns
@@ -702,14 +727,16 @@ bool vsr_io_store_next_completion(struct vsr_io_store *store,
                                   struct vsr_io_completion *out);
 
 /*
- * Client admission (decisions/max-clients-admission and
- * decisions/joint-snapshot-ops): true when the incarnation is known (any field
- * set) or a free entry exists within max_clients, in which case an in-flight
- * entry is created. replied clears the in-flight flag; an entry with nothing
- * else set is deleted.
+ * What the store still takes beyond every STORE it accepted, held ones
+ * included, for the core's ROOM and CLIENT_ROOM events (decisions/log-room,
+ * decisions/core-admits-clients). entry_room is 0 until the store is READY, and
+ * UINT64_MAX once it is fenced: the core then learns it from the next STORE
+ * instead of waiting for room. client_room is false while there is no number:
+ * until READY, when fenced, and while a STORE with entries is held, whose
+ * clients the core has counted itself.
  */
-bool vsr_io_store_admit(struct vsr_io_store *store, struct vsr_id client);
-void vsr_io_store_replied(struct vsr_io_store *store, struct vsr_id client);
+uint64_t vsr_io_store_entry_room(const struct vsr_io_store *store);
+bool vsr_io_store_client_room(const struct vsr_io_store *store, uint64_t *room);
 
 /*
  * Capture support. snapshot copies the completed record of every entry
@@ -747,10 +774,10 @@ void vsr_io_store_base_set(struct vsr_io_store *store, struct vsr_id id,
  * per file record, then base_end. base_record compares request numbers (an
  * equal one must name the same op, else EINVAL; a lower one is ignored) and
  * stages the record in the client's entry, where no LOAD or capture sees it.
- * A client only the file holds takes its entry at once (a full table is
- * ELIMIT), which no prune deletes. Applying the file makes it the base and
- * gives each entry with a lower number the file's record, sequence 0
- * (decisions/base-files): once base_resume packs the RESTORE or PUBLISH held
+ * A client only the file holds takes its entry at once (ELIMIT past two
+ * histories of max_clients), which no prune deletes. Applying the file makes
+ * it the base and gives each entry with a lower number the file's record,
+ * sequence 0 (decisions/base-files): once base_resume packs the RESTORE or PUBLISH held
  * for it (below), otherwise (recovery) at base_end, as base_set. base_begin
  * drops what an earlier load staged. Zero ids or numbers and a file_offset
  * of UINT64_MAX are EINVAL. */
@@ -765,8 +792,8 @@ void vsr_io_store_base_end(struct vsr_io_store *store, struct vsr_id id,
  * file is read (decisions/joint-snapshot-ops; FULL role only): true while one
  * waits for the snapshot module to start the load, with its id and the
  * transaction's sequence. base_resume(OK) packs it, which merges the file
- * into the table; a RESTORE also drops the entries the file lacks, but for
- * those in flight, and rebuilds the retained index. RETRY says that the file
+ * into the table; a RESTORE also drops the entries the file lacks and rebuilds
+ * the retained index. RETRY says that the file
  * could not be read for a reason that can pass, the errno in the module's
  * `error`: base_wanted asks for it again, from its start, after a delay (the
  * open's for a recovery's load). Any other status fails the transaction with
@@ -794,7 +821,8 @@ bool vsr_io_store_hot(const struct vsr_io_store *store, uint64_t offset,
  * sequence any reader still needs; free_segments frees every SEALED slot whose
  * records are all below it and completely written, marks the freed slots
  * FREEING until the superblock naming the new start segment completed, and
- * never frees a slot a queued load of the log, hot or cold, reads from. */
+ * never frees a slot a queued load of the log, hot or cold, reads from. Every
+ * poll calls it, since the end of a load, a capture or a write may free one. */
 uint64_t vsr_io_store_free_floor(const struct vsr_io_store *store);
 void vsr_io_store_free_segments(struct vsr_io_store *store);
 

@@ -92,7 +92,7 @@ The H, S, W, E, F and X oracles that this doc cites are in
 | Integration, core | `INTEGRATION_TESTS` over the in-memory host | `memory_cluster` | H1 to H11 |
 | Integration, API | `api_contract`; `libheader.a` | none | its own checks; compilation |
 | Integration, I/O | `uring_smoke`, `uring_refusals`, `executor_conformance` | `faulty_executor` | its own checks; E1 to E3 |
-| I/O world | `engine`, `streams`, `snapshots`, `crash_points`, `restart`, `uring_faults`; `regression/compare_load_order` | `io_world` | W1 to W7 |
+| I/O world | `engine`, `streams`, `snapshots`, `crash_points`, `restart`, `log_room`, `uring_faults`; `regression/compare_load_order` | `io_world` | W1 to W7 |
 | Regression | `REGRESSION_TESTS`, `tests/regression/` | `memory_cluster`, `io_world` or none | the harness's, plus the test's own |
 | Seeded scheduler | `FUZZY_TESTS`: `cluster`, `cluster_extended`, `cluster_late_votes`, `cluster_late_membership`, `cluster_room` | `tests/fuzzy/scenario.c` over `memory_cluster` | H1 to H11, S1 to S7 |
 | libFuzzer | `make fuzz`: `checked`, `validation`, `cluster_fuzz`, `frame`, `entry`, `recovery` | libFuzzer | F1 to F6 |
@@ -254,7 +254,7 @@ run on every action of every scheduler run and of every test over
 | Maximum-size commands and manifests under completion backpressure | Covered | `clients` `payload_backpressure` (maximum commands with APPLY held); `audit` `exact_apply_reservation`; `capture` `manifest_at_limits`; scheduler flag `2` |
 | Maximum-size results | Partially | The planner reserves `batch_entries * result_bytes` (`api_contract`, `unit/layout`); no result fills `result_bytes` (open/test-maximum-size-results) |
 | A store short of room for entries or clients | Covered | `room`; scheduler flag `256` (safety and S6 only: what each number counts is `room`'s to check) |
-| A log that fills up, in normal work, at starts and in transfers | Covered | `full_log` (which checkpoint is taken when, and whole groups on logs of twenty entries); scheduler flag `512` (no STORE past the bound, and S6: hints checkpoint there too, so it doesn't show that a full log asks by itself) |
+| A log that fills up, in normal work, at starts and in transfers | Covered | `full_log` (which checkpoint is taken when, and whole groups on logs of twenty entries); scheduler flag `512` (no STORE past the bound, and S6: hints checkpoint there too, so it doesn't show that a full log asks by itself); over the real store, `log_room` (groups whose log or index fills by traffic, the smallest log, a growth held or refused) |
 | Small capacities | Covered | `normal_contract` `minimum_capacity`, `lagging_peers_minimum_cache`; scheduler flag `2` (exact minimum lease and payload budgets), one to sixteen operations, `work_per_step` 1..16, output capacity 1..4 |
 | Numeric limits | Covered | `unit/validate`, `unit/layout`, `api_contract` (`UINT64_MAX` limits and timeouts); `view_change_edges` `view_domain_exhausted`; `failures` and `unit/runtime` (`VSR_FAILURE_EXHAUSTED`) |
 | Malformed input | Covered | `unit/validate`; `fuzzy/validation` under `make fuzz`; `api_contract`; `lifecycle` `completion_validation` |

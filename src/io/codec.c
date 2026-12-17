@@ -294,6 +294,25 @@ int vsr_io_codec_record_limit(const struct vsr_limits *limits, uint64_t *bytes)
     return VSR_OK;
 }
 
+int vsr_io_codec_record_costs(const struct vsr_limits *limits,
+                              struct vsr_io_codec_record_costs *costs)
+{
+    struct vsr_io_codec_record_costs c = {.fixed = VSR_IO_WIRE_RECORD_FIXED};
+
+    if (limits == NULL || costs == NULL) {
+        return VSR_EINVAL;
+    }
+    if (!add64(c.fixed, VSR_IO_WIRE_ENTRY_MAX, &c.entry) ||
+        !add64(c.entry, limits->command_bytes, &c.entry) ||
+        !pad64(c.entry, &c.entry) || !pad64(limits->result_bytes, &c.result) ||
+        !add64(c.result, sizeof(struct vsr_io_wire_client_record), &c.result) ||
+        !add64(c.result, c.fixed, &c.result)) {
+        return VSR_ELIMIT;
+    }
+    *costs = c;
+    return VSR_OK;
+}
+
 int vsr_io_codec_segment_limit(const struct vsr_limits *limits, size_t *bytes)
 {
     uint64_t manifest;

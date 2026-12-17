@@ -621,9 +621,9 @@ static void store_sized(uint64_t write_behind)
     header_bytes = round_up(segment_limit, block);
     memset(o, 0, sizeof(*o));
     o->block_bytes = block;
-    o->segments = 2;
-    o->max_segments = 8;
-    o->max_entries = 256;
+    o->segments = iow.segments != 0 ? iow.segments : 2;
+    o->max_segments = iow.segments != 0 ? iow.segments : 8;
+    o->max_entries = iow.max_entries != 0 ? iow.max_entries : 256;
     o->max_clients = 8;
     o->inflight_writes = 2;
     o->segment_bytes = round_up(header_bytes + 8 * max_record, block);
@@ -634,6 +634,12 @@ static void store_sized(uint64_t write_behind)
                               block);
     o->direct_io = 1;
     o->sync_mode = VSR_IO_SYNC_FDATASYNC;
+    /* As few slots as an attach takes (decisions/log-room). */
+    while (o->segments < o->max_segments &&
+           vsr_io_store_check(o, &iow.limits, iow.io_limits.slab_bytes) ==
+               VSR_ELIMIT) {
+        o->segments++;
+    }
 }
 
 static void default_store(void)

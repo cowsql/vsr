@@ -47,9 +47,9 @@ docs: [io/link.md](link.md), [io/stream.md](stream.md),
 2. **Every emitted op is routed at once.** A step's update capacity is at
    most the room left in the forwarded ring, so no op waits in a spill
    buffer (decisions/step-loop).
-3. **One event order.** Each step offers the internal completions, then the
-   caller's COMPLETE and STOP events, then the MESSAGEs, then the caller's
-   other events, then TIME.
+3. **One event order.** Each step offers the store's room when the core needs
+   it told, then the internal completions, then the caller's COMPLETE and STOP
+   events, then the MESSAGEs, then the caller's other events, then TIME.
 4. **No same-poll answer.** A completion the routing decides at once is fed
    to the core no sooner than `retry_ns` later (decisions/step-loop).
 5. **The clock never goes back.** `io->now` is the largest time a poll or
@@ -262,7 +262,8 @@ or prepare moves them by the time that passed (invariant 5).
 
 1. drains the store's completions into the internal ring;
 2. stops with MORE when the forwarded ring is full or 256 steps were taken;
-3. builds the event array in the order of invariant 3 (TIME until it was
+3. builds the event array in the order of invariant 3 (ROOM and CLIENT_ROOM as
+   [store-room.md](store-room.md) "The engine's part" says; TIME until it was
    consumed once in this poll; a queue that sits out is left out);
 4. calls `vsr_step_many` with a capacity of `min(operations, room)`;
 5. consumes the accepted prefix: events dequeue, and a queued engine lease
@@ -280,11 +281,7 @@ Then, when `vsr_step_many` returned an error and so refused the event at
 - a MESSAGE: dropped, its lease freed, counted in `frames_rejected`.
 - a caller event: dropped, and its lease returns through a RELEASE op
   (the event stays while the ring has no room for it, and the poll reports
-  MORE). A dropped REQUEST whose submit took its client's place in the
-  client table passes it to the client's next REQUEST in the events ring.
-  Without one it ends the admission (`vsr_io_store_replied`), as a REPLY
-  with a status other than OK does. Any other dropped REQUEST leaves the
-  admission alone (decisions/admission-in-flight-flag).
+  MORE).
 
 Each drop is counted in `events_rejected` and in the replica's
 `rejected`.
@@ -315,8 +312,7 @@ then every STORE, then SYNC and RECLAIM, then the rest in emission order
 | LOAD, STORE, SYNC, RECLAIM | the store; completions come through `vsr_io_store_next_completion`. A malformed op (or a LOAD without data) completes FAILED later |
 | SNAPSHOT_CAPTURE, FETCH, SYNC, DROP | the snapshot module; a status it returns completes later with that status, `EINVAL` with FAILED |
 | RELEASE of an engine lease | resolved; while LEASED, the lease is freed and its slab reference dropped; otherwise counted in `releases_rejected` |
-| REPLY | forwarded; a status other than OK ends the client's admission (`vsr_io_store_replied`; decisions/admission-in-flight-flag) |
-| APPLY, READ_READY, SNAPSHOT_INSTALL, RELEASE of a caller lease, any other type | forwarded verbatim, but for the INSTALL below |
+| REPLY, APPLY, READ_READY, SNAPSHOT_INSTALL, RELEASE of a caller lease, any other type | forwarded verbatim, but for the INSTALL below |
 
 Under RECOVER the engine forwards a `SNAPSHOT_INSTALL` of its own when the
 store asks for one, under the op id of the open RECOVERY load: that id is
@@ -341,7 +337,7 @@ Events are taken in order. The first refusal stops the call with
 | CORE COMPLETE of an op the snapshot module forwarded | the module takes it during the call (`EINVAL` if it refuses); the caller's lease returns at once as a RELEASE op (`AGAIN` while the ring has no room) |
 | CORE COMPLETE of the engine's own INSTALL | the store takes it during the call; `EINVAL` with data, or when no such INSTALL is out |
 | CORE COMPLETE, STOP | the priority ring (`operations + 1`, so a caller within the core's contract never finds it full); a STOP also marks the replica stopping |
-| CORE REQUEST | `EINVAL` after a STOP, without data or with a zero client id; `AGAIN` when the events ring is full; `ELIMIT` when the store does not admit the client (decisions/max-clients-admission); else queued, marked when it took its client's place (decisions/admission-in-flight-flag) |
+| CORE REQUEST | `EINVAL` after a STOP, without data or with a zero client id; else queued, `AGAIN` when full. The core admits its client (decisions/core-admits-clients) |
 | CORE CLIENT_QUERY, READ, CHECKPOINT | `EINVAL` after a STOP; else queued, `AGAIN` when full |
 | COMPLETE (rail) | by `vsr_io_streams_op_kind(id)`: SERVE to `vsr_io_streams_served`, DATA to `vsr_io_streams_data_done`, else `vsr_io_links_handshake_done`; a stale id is `EINVAL` (decisions/stream-handles-and-op-ids) |
 | STREAM_OPEN, STREAM_WRITE, STREAM_CLOSE | `EINVAL` for an OPEN or WRITE without data; else the stream module, whose status stops the call; no RELEASE follows these leases (decisions/stream-op-leases) |
@@ -627,8 +623,8 @@ finds nothing new.
 - **Stream module** ([io/stream.md](stream.md)): its rails complete
   through submit by op id, and the poll dispatches its STREAM deadlines.
 - **Store** ([io/store.md](store.md)): it receives the store ops and the
-  RECOVERY LOAD, returns completions through `next_completion`, decides
-  admission, allocates LOAD leases, and polls its own FLUSH and SYNC
+  RECOVERY LOAD, returns completions through `next_completion`, says what it
+  has room for, allocates LOAD leases, and polls its own FLUSH and SYNC
   deadlines.
 - **Snapshot module** ([io/snapshot.md](snapshot.md)): it takes the
   snapshot ops, forwards them, takes the caller's completions during
@@ -642,8 +638,6 @@ finds nothing new.
   returns it, as it returns an executor error from `submit_and_wait`.
 - **Refused by the core.** An event the core refuses is dropped and
   counted, with its lease returned or freed. It is never retried for ever.
-  A dropped REQUEST gives back only a client-table place that its own
-  submit took and no queued REQUEST of its client needs.
 - **Malformed ops.** A malformed op completes FAILED, and a refused or
   evicted SEND completes RETRY, `retry_ns` later.
 - **Stale input.** Stale completions and stale RELEASEs are counted and
@@ -680,7 +674,7 @@ finds nothing new.
 - `tests/unit/engine`: the public loop over the simulated executor. It
   covers routing order and kinds, attach (the pool's rule: one slab short,
   a second replica, a STOPPED one, the leases' share), entry and submit
-  errors, refused events and the admission a refused REQUEST gives back,
+  errors, refused events, the store's room (`test_room_first`),
   the INSTALL of a recovery (`test_image_*`), STATUS and the poll's flags,
   groups, capture,
   streams, busy attach and detach, prepare's order, stale completions,
@@ -688,7 +682,7 @@ finds nothing new.
   a view change, replicated flushes, and purity (`tests/lib/pure_executor`
   around every primitive).
 - `tests/integration/engine`: real engines, cores and stores on simulated
-  nodes. It covers attach modes, a group's life cycle, admission, close
+  nodes. It covers attach modes, a group's life cycle, the client limit, close
   ordering, the minimum pool, a stream of commits received with the
   pool at the rule's minimum, a lagging peer's hot LOG result kept in the
   log cache while the tail ring wraps, full node queues, a learner down, a
@@ -713,9 +707,8 @@ finds nothing new.
   (open/engine-refused-send-retry-delay).
 - A REQUEST the core refuses gets no REPLY
   (open/engine-refused-request-no-reply).
-- `vsr_io_run` drops `ELIMIT` events, so its caller cannot answer LIMIT
+- `vsr_io_run` drops a refused STREAM_OPEN, so its caller never hears of it
   (open/engine-run-drops-elimit).
-- A BUSY reply ends admission (open/engine-busy-reply-ends-admission).
 - A replica can reach STOPPED with caller events still queued, and detach
   drops their leases without a RELEASE
   (open/engine-stopped-queued-events).

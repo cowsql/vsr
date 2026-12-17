@@ -411,8 +411,12 @@ entries, a primary's requests wait without a reply, as does a linearizable read
 that needs the view's first NOOP, and a backup takes the part of a PREPARE that
 fits. A full replica without room for another entry also takes a checkpoint by
 itself, in any state, for as long as something is applied since the last one, so
-report room again once that let the log shrink. Without these events there is no
-limit.
+report room again once that let the log shrink. The core has taken what it emits
+off both numbers: give them again after each STORE, the same ones too. Without
+these events there is no limit. The io_uring host sends both events by itself:
+its store holds back what a checkpoint needs, reports the rest, shows it as `room`
+in its status, and refuses to attach to a log too small for that
+(`include/vsr-io.h`, "The smallest log").
 
 Recovery discards torn transactions and their dependents and exposes a complete
 prefix. Previously acknowledged durable transactions cannot be discarded.

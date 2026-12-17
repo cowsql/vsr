@@ -626,8 +626,8 @@ Two of the terms count as of the sequence on media, which is `flushed`, or
 - every byte packed into it is written;
 - no queued LOAD of the log, hot or cold, reads from it.
 
-The store tries to free slots when a STORE needs one and whenever
-`reclaim_apply` runs: at a RECLAIM, a flush's completion and an O_DSYNC
+The store tries to free slots when a STORE needs one, at every poll, and
+whenever `reclaim_apply` runs: at a RECLAIM, a flush's completion and an O_DSYNC
 write's completion. A freed slot's extents die, so
 `vsr_io_store_hot` no longer answers for its file range. The start segment
 becomes the live segment with the smallest number, and a superblock write
@@ -655,8 +655,9 @@ the free is on media:
    revision needs. For a floor term, when `written > flushed`, it asks for a
    flush.
 
-When none of these can help, the STORE fails `FAILED` and the store
-fences.
+When none of these can help, the STORE fails `FAILED` and the store fences. In
+normal work none comes to that: the store keeps room for a checkpoint, and grows
+ahead of need ([store-room.md](store-room.md)).
 
 ## Edges
 
@@ -743,9 +744,9 @@ fences.
   (open/store-foreign-base-uncovered-record).
 - The client-table merge compares an equal request number by its op only
   (open/store-client-equal-number-op-only).
-- A RECLAIM far ahead of the SYNCs makes the store flush for slots
-  (open/store-reclaim-flush-cadence).
-- A log that fills between two checkpoints fails the replica, and so does
-  every later start (open/store-full-log-fails-every-start).
+- A RECLAIM far ahead of the SYNCs is flushed for only once the log has no
+  room (open/store-reclaim-flush-cadence).
+- Records of a member that can't take a checkpoint can still fill its log
+  (open/store-full-log-fails-every-start).
 - Media corruption of the last flushed records, before their floor reaches
   the media, reads as a torn tail (the residual of decisions/durable-floor).

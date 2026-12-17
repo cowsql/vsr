@@ -88,14 +88,9 @@ struct vsr_io_lease {
  * from a link, or a caller event held under the caller's lease. */
 struct vsr_io_queued_event {
     struct vsr_event event;
-    uint32_t lease;    /* Engine lease index of a MESSAGE or of a completion
+    uint32_t lease; /* Engine lease index of a MESSAGE or of a completion
                        carrying one (a LOAD result), else NONE. */
-    uint32_t kind;     /* enum vsr_io_event_kind of the wrapper. */
-    uint32_t admitted; /* 1: a REQUEST holding the client-table place that
-                          its submit, or a dropped REQUEST ahead of it,
-                          took (decisions/admission-in-flight-flag); else
-                          0. */
-    uint32_t reserved;
+    uint32_t kind;  /* enum vsr_io_event_kind of the wrapper. */
 };
 
 /* A completion the routing decided at once (a SEND the link module
@@ -109,9 +104,6 @@ struct vsr_io_deferred {
     uint32_t reserved;
 };
 
-/* An in-flight incarnation admitted by vsr_io_submit lives in the store's
- * client table (inflight flag); the engine only routes. */
-
 struct vsr_io_replica {
     struct vsr_io *io;
     uint32_t index;
@@ -123,9 +115,9 @@ struct vsr_io_replica {
     char *path;                      /* The store directory, copied. */
     struct vsr_io_store store;
     struct vsr_io_snapshots snapshots;
-    /* Event queues, in the order vsr_io_poll feeds them: internal
-     * completions, then the caller's COMPLETE and STOP events, then
-     * MESSAGEs, then the caller's other events, then TIME. */
+    /* Event queues, in the order vsr_io_poll feeds them after what the store
+     * has room for: internal completions, then the caller's COMPLETE and STOP
+     * events, then MESSAGEs, then the caller's other events, then TIME. */
     struct vsr_io_queued_event *completions; /* [core.limits.operations]
                                                 ring of internal COMPLETEs
                                                 (store, SEND, snapshot):
@@ -150,11 +142,13 @@ struct vsr_io_replica {
     uint32_t messages_head;
     uint32_t messages_count;
     struct vsr_event *step_events; /* [step_events_capacity] scratch array
-                                      for vsr_step_many: every queue plus
-                                      TIME. */
+                                      for vsr_step_many: ROOM and
+                                      CLIENT_ROOM, every queue and TIME. */
     uint32_t step_events_capacity;
     struct vsr_op *step_ops; /* [step_capacity] */
     uint32_t step_capacity;
+    uint32_t step_more; /* 1: the last step left ops in the core, STOREs
+                           maybe, which the store's room doesn't count. */
     uint32_t regions_count;
     struct vsr_io_lease *leases; /* [regions_count] */
     uint32_t leases_free;

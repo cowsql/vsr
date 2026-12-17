@@ -12,7 +12,8 @@ answers `LIMIT` to a new client past the second.
 - **A number counts beyond every STORE emitted before its event**, completed or
   not. The host counts the STOREs it holds. The core subtracts the entries it
   accepted and has not emitted, which only it knows, and everything it emits
-  afterwards.
+  afterwards. So the host tells a number again after every STORE, even when it
+  comes out the same.
 - **The core never adds.** A TRUNCATE, a TRIM or a RESTORE raises no number: what
   they free, and when, is the store's to say.
 - **Entries already accepted are still stored** when a smaller number comes. They
@@ -27,8 +28,9 @@ answers `LIMIT` to a new client past the second.
   (decisions/full-log-takes-a-checkpoint). Nothing frees a client's place.
 - **A host that sends no event sets no limit**, for that number alone.
 
-The io_uring host sends neither event. It admits clients in `vsr_io_submit`
-(decisions/max-clients-admission).
+The io_uring host sends both events: its store keeps back what a checkpoint
+needs and reports the rest (decisions/log-room), and the places left of
+`max_clients` (decisions/core-admits-clients).
 
 Why: a log that is full can no longer take the checkpoint that would empty it,
 so new entries must stop before that, and only the core can stop them: it
@@ -44,5 +46,4 @@ Rejected:
 - A number tied to a store sequence or to a log position. Both sides would have
   to agree on what a TRUNCATE does to it.
 - A table of clients in the core. It would grow with the clients ever seen.
-- An admission flag for each client in the host, kept past a `BUSY` reply. It
-  needs a rule for the clients that never come back.
+- An admission flag for each client in the host (decisions/core-admits-clients).

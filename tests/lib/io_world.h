@@ -12,7 +12,7 @@
 
 /*
  * A world of engines for the integration tests (tests/integration/engine,
- * streams, snapshots, crash_points, restart, uring_faults) and
+ * streams, snapshots, crash_points, restart, log_room, uring_faults) and
  * tests/regression/compare_load_order
  * (docs/design/harnesses.md): up to IOW_NODES nodes, each one process-like
  * engine (struct vsr_io) over its own executor, running real cores
@@ -392,6 +392,9 @@ struct iow_world {
     uint64_t retry_ns;
     uint64_t transfer_timeout_ns;
     uint64_t checkpoint_interval;
+    uint32_t segments; /* Slots of every log, which then can't grow. 0: as few
+                          as an attach takes, and up to 8. */
+    uint32_t max_entries; /* Of every log; 0: 256. */
     /* Defaults for the engines opened next. */
     struct vsr_io_limits io_limits;
     uint32_t block_bytes;
@@ -405,7 +408,7 @@ struct iow_world {
     uint32_t authorizations_count;
     /* Oracles. */
     struct iow_history history[IOW_CLUSTERS];
-    struct iow_reply_record replies[1024];
+    struct iow_reply_record replies[4096];
     uint32_t replies_count;
     uint64_t rounds;
     bool trace;

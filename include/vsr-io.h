@@ -626,16 +626,13 @@ int vsr_io_complete(struct vsr_io *io, const struct vsr_io_cqe *cqes,
 int vsr_io_poll(struct vsr_io *io, uint64_t now_ns, struct vsr_io_op *ops,
                 uint32_t capacity, uint32_t *count, uint32_t *flags);
 /* Accepts a prefix of events in order; unconsumed events are resubmitted
- * after the next poll. Reasons for stopping mirror vsr_step_many, plus one of
- * the engine's own: a REQUEST from a client incarnation the store does not
- * know, while its client table (counting incarnations in flight) is full, is
- * left unconsumed with ELIMIT, and the caller answers LIMIT itself. With the
- * same max_clients on every replica, backups therefore never exceed theirs.
- * A full queue is AGAIN (checked before that admission). EINVAL: TIME,
- * MESSAGE, ROOM and CLIENT_ROOM events, a replica not attached or STOPPED, a
- * lease with VSR_IO_LEASE_ENGINE set, data without a lease or a lease without
- * data, and after a STOP every REQUEST, CLIENT_QUERY, READ and CHECKPOINT for
- * that replica. */
+ * after the next poll. Reasons for stopping mirror vsr_step_many. A full queue
+ * is AGAIN. EINVAL: TIME, MESSAGE, ROOM and CLIENT_ROOM events (the engine
+ * gives its cores those itself), a replica not attached or STOPPED, a lease
+ * with VSR_IO_LEASE_ENGINE set, data without a lease or a lease without data,
+ * and after a STOP every REQUEST, CLIENT_QUERY, READ and CHECKPOINT for that
+ * replica. A REQUEST of one client too many is taken like any other: the
+ * primary's core answers it with a REPLY of VSR_REPLY_LIMIT (max_clients). */
 int vsr_io_submit(struct vsr_io *io, const struct vsr_io_event *events,
                   uint32_t count, uint32_t *consumed);
 /* Fills at most capacity records (at least 5: EINVAL below); *deadline_ns
@@ -653,8 +650,8 @@ int vsr_io_prepare(struct vsr_io *io, uint64_t now_ns, struct vsr_io_sqe *sqes,
  * for a caller that owns no I/O. complete receives the caller's completions;
  * step receives forwarded ops and returns events to submit; prepare appends
  * the caller's records and returns its deadline. Events the engine refuses
- * with EINVAL or ELIMIT are dropped (a caller that answers LIMIT itself runs
- * its own loop); AGAIN keeps them for the next round. vsr_io_run returns OK
+ * with EINVAL or ELIMIT (a STREAM_OPEN without a free stream or link) are
+ * dropped; AGAIN keeps them for the next round. vsr_io_run returns OK
  * when every replica is detached and the engine is closed,
  * vsr_io_stats.failure once set, or the executor's negative errno.
  */
@@ -1015,13 +1012,49 @@ int vsr_io_slab_release(struct vsr_io *io, uint16_t id);
  * doesn't name and every `clients-<id>.tmp`. NEW and JOIN are REFUSED, with
  * nothing changed, over a log with a record, a `clients-<id>` or a file set
  * aside: a replica ran there.
- * An index overflow (more than max_entries ops in the log or
- * trimmed from it but retained by unreclaimed revisions, or more than
- * max_clients incarnations reached other than through vsr_io_submit) fails
- * the STORE with FAILED, which fences the replica. So does a full log: one
- * with every slot of max_segments in use, and nothing under way that frees
- * one. A STORE waits for a slot while a growth, a RECLAIM or checkpoint on
- * its way to the media, a running CAPTURE or a queued LOAD can give it one.
+ * A full log empties itself. The store tells the core how many entries it still
+ * takes (vsr_io_store_status.room), for as many bytes as the log surely has and
+ * for max_entries, and always keeps back what two checkpoints, a start and a
+ * few view changes store. Without room for an entry, a replica takes a
+ * checkpoint by itself, whatever checkpoint_interval is, and takes no entry
+ * meanwhile: a primary's requests wait without a reply, then go on once slots
+ * are free. While the log may have more slots, up to max_segments, the store
+ * allocates the next one before it comes to that, and goes on without it when
+ * the disk has no place for it. What an application stores between two
+ * checkpoints should therefore fit the log; a smaller one costs a checkpoint
+ * each time it is full, and the wait for it.
+ *
+ * The smallest log. vsr_io_replica_layout and vsr_io_attach return ELIMIT,
+ * before anything in the directory is opened or changed, unless
+ *
+ *     (segments - 1) * usable >= reserve + entry
+ *
+ * so that a log whose checkpoint has freed all it can takes one more entry of
+ * the largest size and the next checkpoint. With the limits of the core
+ * options, result_bytes and manifest_bytes rounded up to 8, and up(n) for n
+ * rounded up to block_bytes:
+ *
+ *     record  = up(2072)
+ *     entry   = up(2400 + command_bytes) + record + up(2112 + result_bytes)
+ *     reserve = 16 * record + 2 * up(manifest_bytes)
+ *     largest = 2072 + message_bytes + 2 * manifest_bytes +
+ *               batch_entries * (368 + result_bytes), rounded up to 8
+ *     usable  = segment_bytes - up(1316 + manifest_bytes) - largest -
+ *               block_bytes, or 0 if that is less
+ *
+ * With blocks of 4096 bytes, segments of 64 MiB, a message_bytes of 1 MiB, a
+ * batch_entries of 64, commands and results of 64 KiB and a manifest of 4 KiB,
+ * `usable` is 61819880 bytes, `reserve` 73728 and `entry` 143360: two segments
+ * are enough, and each surely takes 431 such entries. Only `segments` counts
+ * here, not what max_segments may add: the disk may be full.
+ *
+ * A STORE waits for a slot while a growth, a RECLAIM or checkpoint on its way
+ * to the media, a running CAPTURE or a queued LOAD can give it one. With none
+ * of them, or with more than max_entries ops in the log or trimmed from it but
+ * retained by unreclaimed revisions, it fails with FAILED, which fences the
+ * replica. What is kept back prevents that, but for a replica whose hard state
+ * changes again and again while it can't take a checkpoint, such as one cut off
+ * from its group with entries that aren't committed.
  *
  * A disk that is full or fails for now makes a running replica wait, in both
  * durability modes; it never ends it. A write, a flush, a growth, a read of
@@ -1049,15 +1082,16 @@ enum vsr_io_sync_mode {
 struct vsr_io_store_options {
     uint32_t block_bytes;        /* Power of two >= 512; 4096 is
                                     recommended. */
-    uint32_t segments;           /* Slots allocated at creation. */
+    uint32_t segments;           /* Slots allocated at creation, at least 2;
+                                    "The smallest log" says how many. */
     uint32_t max_segments;       /* Growth bound; equal to segments: fixed. */
     uint32_t max_entries;        /* Retained log entries the index can hold. */
-    uint32_t max_clients;        /* Distinct client incarnations the table
-                                    holds: a deployment-wide limit, identical
-                                    on every replica and enforced at
-                                    vsr_io_submit; an overflow reached any
-                                    other way fences, since the contract never
-                                    forgets one. */
+    uint32_t max_clients;        /* Distinct client incarnations the group
+                                    takes: a deployment-wide limit, identical
+                                    on every replica, since the contract never
+                                    forgets one. The primary's core answers
+                                    VSR_REPLY_LIMIT to a new one past it; the
+                                    others go on. */
     uint32_t inflight_writes;    /* Concurrent record writes, at least 1;
                                     2 is recommended. */
     uint64_t segment_bytes;      /* Nonzero multiple of block_bytes; 64 MiB
@@ -1122,6 +1156,11 @@ struct vsr_io_store_status {
     uint64_t unwritten_bytes;
     uint64_t used_bytes;
     uint64_t capacity_bytes;
+    uint64_t room; /* The entries that the log still takes, as last reported to
+                      the core. 0 while the store opens, and while the log
+                      waits for a checkpoint to empty it, or, with `waiting`,
+                      for the disk too. UINT64_MAX, no limit, once the store has
+                      failed. */
     uint32_t live_segments;
     uint32_t entries;
     uint32_t clients;

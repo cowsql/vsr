@@ -17,9 +17,6 @@ NORMAL in its view, so this can happen:
    `LIMIT`.
 3. The client reports a request that will never execute, though it did.
 
-The refusal in `vsr_io_submit` has the same weakness, on any replica
-(decisions/max-clients-admission).
-
 To close it: have the primary confirm its view with a quorum before it answers
 `LIMIT`, as a linearizable read does, or have the client take `LIMIT` as final
 only when no earlier attempt of the request can have been accepted.
