@@ -27,12 +27,16 @@ view timeout at a time. A read that hangs does the same.
 
 Each of these views stores a hard state, a block at least, on every member:
 
-- The two whose disks work free their logs again and again, as long as no entry
-  stays uncommitted. `tests/integration/full_disk.c` (`reads`) runs them through
-  twice the views that would fill their logs.
+- The two whose disks work don't fail of that as such: their logs are
+  checkpointed and freed. `tests/integration/full_disk.c` (`reads`) runs them,
+  without requests, through twice the views that would fill their logs. The
+  exception is two logs that fill up with uncommitted entries, of which one
+  member lacks some. These two block each other, and the views then use up their
+  reserve (open/store-views-fill-log). Requests during the fault can lead there.
 - The member that can't read frees nothing. Its captures fail, since they read
   the clients' records. Once its log is full it fails with
-  `VSR_FAILURE_STORAGE`.
+  `VSR_FAILURE_STORAGE`. That is the full log of open/store-views-fill-log, and
+  later starts fail too.
 
 To close it: answer the LOADs whose records are in the ring while a cold read
 is out or waits, send the heartbeat to a peer whose entries are being loaded,

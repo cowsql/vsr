@@ -15,12 +15,16 @@ full members there are. While one of them is away:
   log only fills;
 - once that is full the witness accepts no more entries, so nothing has a quorum,
   and the group answers no request;
-- nobody fails, and no answered request is lost. Once the member is back and has
-  a checkpoint too, the witness trims, and the requests that waited are answered.
+- no answered request is lost, and nobody fails as long as the view stays. Once
+  the member is back and has a checkpoint too, the witness trims, and the requests
+  that waited are answered;
+- each view change meanwhile stores a hard state out of the witness's reserve.
+  Once that is used up its store fails, as in open/store-views-fill-log.
 
 The same holds if the one that is away holds back its checkpoints for another
 reason, such as a disk that is full or fails. It was followed in the core's
-in-memory host, with the second full member down.
+in-memory host, with the second full member down and a steady view. That view
+changes use up the reserve is read in the code.
 
 An operator can meanwhile bring the member back, or replace it. A log of the
 witness with more segments (`max_segments`) lasts longer. It should take at least

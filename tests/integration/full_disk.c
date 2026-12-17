@@ -37,11 +37,13 @@
  * begin under a capture or the sync of its image), entries (the index of the
  * log is full), crash (a member whose disk refuses everything), restarts (with a
  * log close to full), behind (a member that can't capture restarts), donor (no
- * snapshot can be fetched for long), clients (more than the table takes), and
- * reads (those of the primary fail while a backup lags).
+ * snapshot can be fetched for long), clients (more than the table takes), reads
+ * (those of the primary fail while a backup lags), and smallest (the smallest
+ * log with a member away).
  *
  * IOW_TEST=name runs one case; IOW_SEED=n shifts every seed; IOW_TRACE=1
- * prints the simulation's trace. A failure names the case and its seed.
+ * prints the simulation's trace. IOW_VIEWS=n sets how many views `reads` with
+ * requests lasts. A failure names the case and its seed.
  */
 
 #define MEMBERS 3u
@@ -69,7 +71,8 @@ static const uint32_t every_op = VSR_SIM_DISK_READ | VSR_SIM_DISK_WRITE |
                                  VSR_SIM_DISK_PATH;
 
 static uint64_t seed_base;
-static char running[160]; /* The case under way. */
+static uint64_t asked_views = 50; /* IOW_VIEWS: of reads with requests. */
+static char running[160];         /* The case under way. */
 
 /* A client asks one request at a time, and the same one again until it is
  * answered as executed. */
@@ -354,6 +357,37 @@ static bool group_even(void *ctx)
            iow_group_applied(&group, core_status(primary).committed);
 }
 
+/* So many requests of the known clients, one after the other. */
+static void serve_one_by_one(uint32_t count)
+{
+    static uint64_t turn;
+
+    for (uint32_t i = 0; i < count; ++i) {
+        struct client *c = &clients[1 + turn++ % KNOWN];
+
+        c->next_ns = 0;
+        c->active = true;
+        while (!c->open) {
+            run_for(1000);
+        }
+        c->active = false;
+        wait_for(none_asks, NULL);
+    }
+}
+
+/* The clients stop, and the group gets even. A member without room, and with
+ * nothing to capture, is back only once the group goes on
+ * (decisions/full-log-takes-a-checkpoint): where one waits for that, a few more
+ * requests come. */
+static void settle(void)
+{
+    quiet();
+    for (uint32_t i = 0; !run_until(group_even, NULL, 1000 * IOW_MS); ++i) {
+        CHECK(i < 20);
+        serve_one_by_one(1);
+    }
+}
+
 /* -------------------------------------------------------------------------
  * The world
  * ---------------------------------------------------------------------- */
@@ -450,13 +484,13 @@ static void restart_all(void)
         for (uint32_t i = 0; i < group.count; ++i) {
             recover(group.apps[i]);
         }
-        wait_for(group_even, NULL);
+        settle();
         return;
     }
     for (uint32_t i = 0; i < group.count; ++i) {
         iow_crash(group.apps[i]->node);
         recover(group.apps[i]);
-        wait_for(group_even, NULL);
+        settle();
     }
 }
 
@@ -470,8 +504,7 @@ static void finish(void)
     }
     clients_active(1, KNOWN, true);
     serve_each(3);
-    quiet();
-    wait_for(group_even, NULL);
+    settle();
     for (uint32_t i = 0; i < group.count; ++i) {
         CHECK(group.apps[i]->node->incarnation == incarnations[i]);
         CHECK(store_status(group.apps[i]).waiting == 0);
@@ -481,8 +514,7 @@ static void finish(void)
     iow_check_answers(&group);
     clients_active(1, KNOWN, true);
     serve_each(2);
-    quiet();
-    wait_for(group_even, NULL);
+    settle();
     iow_check_answers(&group);
     iow.reply = NULL;
     iow_group_close(&group);
@@ -932,43 +964,33 @@ static void entries_case(const struct mode *m, const struct fault *fault,
                          uint32_t who)
 {
     uint32_t victims;
-    uint32_t fills = ALL; /* The members whose log does. */
+    uint32_t fills; /* The members whose log does. */
 
-    open_world(MEMBERS, m, "entries: %s of %s",
-               fault == NULL ? "no fault" : fault->name, victim_names[who]);
+    open_world(MEMBERS, m, "entries: %s of %s", fault->name, victim_names[who]);
     iow.segments = 8;
     iow.max_entries = 24;
     open_group(MEMBERS);
     victims = victims_of(who);
-    think_ns = 10 * IOW_MS;
     memset(dry, 0, sizeof(dry));
-    if (fault != NULL) {
-        fault_begin(victims, fault);
-        wait_waiting(victims);
-        think_ns = 25 * IOW_MS;
-        run_for(1500 * IOW_MS);
-        fault_end();
-    } else {
-        serve(300);
-    }
+    fault_begin(victims, fault);
+    wait_waiting(victims);
+    run_for(1500 * IOW_MS);
+    fault_end();
     /* Nothing is written to a disk that fails, nor without the primary's; one
      * that is full takes no checkpoint. */
+    fills = victims;
     if (fault == &all_fail) {
         fills = who == BACKUP ? ALL & ~victims : 0;
-    } else if (fault == &full) {
-        fills = victims;
     }
     for (uint32_t i = 0; i < MEMBERS; ++i) {
         CHECK((fills & 1u << i) == 0 || dry[i] > 0);
     }
-    think_ns = 25 * IOW_MS;
     finish();
 }
 
 static void test_entries(void)
 {
     for (uint32_t m = 0; m < 4; ++m) {
-        entries_case(&modes[m], NULL, EVERY);
         for (uint32_t who = 0; who < VICTIMS; ++who) {
             entries_case(&modes[m], &all_fail, who);
             entries_case(&modes[m], &full, who);
@@ -1011,24 +1033,6 @@ static void test_crash(void)
 /* -------------------------------------------------------------------------
  * 8: restarts of a log close to full
  * ---------------------------------------------------------------------- */
-
-/* So many requests of the known clients, one after the other. */
-static void serve_one_by_one(uint32_t count)
-{
-    static uint64_t turn;
-
-    for (uint32_t i = 0; i < count; ++i) {
-        struct client *c = &clients[1 + turn++ % KNOWN];
-
-        c->next_ns = 0;
-        c->active = true;
-        while (!c->open) {
-            run_for(1000);
-        }
-        c->active = false;
-        wait_for(none_asks, NULL);
-    }
-}
 
 static bool checkpoints_past(void *ctx)
 {
@@ -1325,17 +1329,22 @@ static bool left_view(void *ctx)
  * each view at its timeout and takes the others with it. Were member 3 there
  * all along, the two could settle in one view and nothing would fill up.
  *
- * No request is open meanwhile: with one that can't commit, two full logs may
- * wait for each other (open/store-full-logs-block-each-other). */
-static void reads_case(const struct mode *m)
+ * Without requests no entry stays uncommitted, and the two free their logs
+ * again and again, for twice the views whose hard states would fill them. With
+ * requests each of the two may end with a full log and an entry that the other
+ * lacks: they commit nothing, and each view takes a hard state more out of what
+ * their stores keep back, so the views are few
+ * (open/store-views-fill-log). */
+static void reads_case(const struct mode *m, bool asking)
 {
     const uint32_t lagging = 1;
     const uint32_t away = 2;
     uint64_t stored[MEMBERS];
     uint64_t fills;
+    uint64_t views;
     uint64_t want;
 
-    open_world(MEMBERS, m, "reads");
+    open_world(MEMBERS, m, "reads: %s requests", asking ? "with" : "without");
     iow.segments = 3;
     iow.limits.batch_entries = 2;
     iow.limits.message_bytes = 1024;
@@ -1348,6 +1357,7 @@ static void reads_case(const struct mode *m)
     CHECK(iow_group_primary(&group) == group.apps[0]);
     /* A hard state takes a block at least. */
     fills = iow.store.segment_bytes * iow.segments / iow.block_bytes;
+    views = asking ? asked_views : 2 * fills;
     quiet();
     vsr_sim_isolate(iow.sim, lagging, 1);
     serve_one_by_one(30);
@@ -1361,13 +1371,15 @@ static void reads_case(const struct mode *m)
     for (uint32_t i = 0; i < MEMBERS; ++i) {
         stored[i] = core_status(group.apps[i]).stored_sequence;
     }
-    want = last_view() + 2 * fills;
+    think_ns = 200 * IOW_MS;
+    clients_active(1, 8, asking);
+    want = last_view() + views;
     wait_for(view_past, &want);
     check_waiting(1u);
     for (uint32_t i = 1; i < MEMBERS; ++i) {
-        CHECK(core_status(group.apps[i]).stored_sequence - stored[i] >
-              2 * fills);
+        CHECK(core_status(group.apps[i]).stored_sequence - stored[i] > views);
     }
+    think_ns = 25 * IOW_MS;
     fault_end();
     finish();
 }
@@ -1375,7 +1387,56 @@ static void reads_case(const struct mode *m)
 static void test_reads(void)
 {
     for (uint32_t m = 0; m < 4; ++m) {
-        reads_case(&modes[m]);
+        reads_case(&modes[m], false);
+        reads_case(&modes[m], true);
+    }
+}
+
+/* -------------------------------------------------------------------------
+ * 12: the smallest log with a member away
+ * ---------------------------------------------------------------------- */
+
+/* Two members are left, so each request needs both. A member without room and
+ * with nothing to capture waits for the others to take a checkpoint, and here
+ * they may need that very member to get there. */
+static void smallest_case(const struct mode *m)
+{
+    struct vsr_io_store_options store;
+    struct iow_app *away;
+    uint64_t view;
+
+    open_world(MEMBERS, m, "smallest");
+    store = iow.store;
+    for (store.segments = 2;; store.segments++) {
+        store.max_segments = store.segments;
+        if (vsr_io_store_check(&store, &iow.limits, iow.io_limits.slab_bytes) ==
+            VSR_OK) {
+            break;
+        }
+        CHECK(store.segments < 64);
+    }
+    iow.segments = store.segments;
+    open_group(MEMBERS);
+    away = group.apps[__builtin_ctz(victims_of(BACKUP))];
+    iow_crash(away->node);
+    memset(dry, 0, sizeof(dry));
+    view = last_view();
+    think_ns = 0;
+    serve(300);
+    for (uint32_t i = 0; i < MEMBERS; ++i) {
+        CHECK(group.apps[i] == away ||
+              (dry[i] > 0 && group.apps[i]->captures > 1));
+    }
+    CHECK(last_view() == view);
+    think_ns = 25 * IOW_MS;
+    recover(away);
+    finish();
+}
+
+static void test_smallest(void)
+{
+    for (uint32_t m = 0; m < 4; ++m) {
+        smallest_case(&modes[m]);
     }
 }
 
@@ -1395,14 +1456,19 @@ int main(void)
         {"crash", test_crash},           {"restarts", test_restarts},
         {"behind", test_behind},         {"donor", test_donor},
         {"clients", test_clients},       {"reads", test_reads},
+        {"smallest", test_smallest},
     };
     const char *only = getenv("IOW_TEST");
     const char *seed_text = getenv("IOW_SEED");
+    const char *views_text = getenv("IOW_VIEWS");
 
     setvbuf(stdout, NULL, _IONBF, 0);
     CHECK(signal(SIGABRT, aborted) != SIG_ERR);
     if (seed_text != NULL) {
         seed_base = strtoull(seed_text, NULL, 10);
+    }
+    if (views_text != NULL) {
+        asked_views = strtoull(views_text, NULL, 10);
     }
     for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); ++i) {
         if (only == NULL || strcmp(only, tests[i].name) == 0) {

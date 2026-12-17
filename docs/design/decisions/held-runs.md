@@ -15,8 +15,8 @@ region sizes the table per link for it.
   only, so the bytes after it stay in place. The slab is released once the
   frame is consumed.
 - Without a free slab the runs stay held. Like a MESSAGE whose replica takes
-  no more (decisions/message-and-load-leases), they are retried at every `vsr_io_links_poll` (`retry`,
-  `retries_due`).
+  no more (decisions/message-and-load-leases), they are retried at every
+  `vsr_io_links_poll` (`retry`, `retries_due`).
 - A link that would need a further held run closes with `-ENOBUFS`.
 - Closing a link releases every run it holds.
 

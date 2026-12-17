@@ -271,9 +271,12 @@ uint64_t vsr_io_lease_id(const struct vsr_io_replica *replica, uint32_t lease);
 int vsr_io_lease_resolve(struct vsr_io *io, uint64_t lease,
                          struct vsr_io_replica **replica, uint32_t *index);
 void vsr_io_lease_release(struct vsr_io_replica *replica, uint32_t lease);
+/* Whether the replica takes one more MESSAGE now. */
+bool vsr_io_engine_takes_message(const struct vsr_io_replica *replica);
 /* MESSAGE delivery from the link module: decodes the body into a fresh
  * region and queues the event for the replica of message.cluster; false
- * when no region is free (the link keeps the bytes and retries). */
+ * when the replica takes no message now (the link keeps the bytes and
+ * retries). */
 bool vsr_io_engine_deliver(struct vsr_io *io, struct vsr_io_replica *replica,
                            const struct vsr_io_cursor *body, uint32_t slab);
 struct vsr_io_replica *vsr_io_engine_replica(struct vsr_io *io,

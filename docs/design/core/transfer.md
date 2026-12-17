@@ -285,7 +285,7 @@ The fetch server (`receive_fetch`, `server_poll`):
   take a checkpoint for each part that the source commits meanwhile
   ([open/transfer-checkpoints-unbounded](../open/transfer-checkpoints-unbounded.md)).
   If the source needs this member to commit them, both wait
-  ([open/store-full-logs-block-each-other](../open/store-full-logs-block-each-other.md)).
+  ([open/store-views-fill-log](../open/store-views-fill-log.md)).
 - A replica in a handoff refuses every fetch until it holds the history through
   the boundary. No completion or deadline lifts that refusal, so a host that
   hands over messages in order strands the replica

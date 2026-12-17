@@ -131,8 +131,8 @@ last number the core took.
 ## Failure handling
 
 A STORE that needs a slot when none can free still fails `FAILED`, which fences
-(decisions/freeing-floor). The reserve keeps normal work from getting there. Open
-cases are in open/store-views-fill-log and open/store-full-logs-block-each-other.
+(decisions/freeing-floor). The reserve keeps normal work from getting there. What
+gets there is in open/store-views-fill-log.
 
 ## Tests
 
@@ -150,7 +150,8 @@ cases are in open/store-views-fill-log and open/store-full-logs-block-each-other
   refuses every growth.
 - `tests/integration/full_disk.c`: an index that fills while a disk is full or
   fails, 120 restarts of a log with room for two entries, and 30 of a member that
-  can't capture while the others have.
+  can't capture while the others have, and the smallest log while a member of
+  three is away, for 300 of the largest requests.
 - `tests/integration/engine.c`: a ninth client gets `LIMIT` while eight go on,
   and a backup whose table is full answers `NOT_PRIMARY` and packs what comes
   (`admission_case`).
@@ -159,8 +160,12 @@ cases are in open/store-views-fill-log and open/store-full-logs-block-each-other
 
 - A member that stores record after record without any checkpoint uses up what is
   kept back (open/store-views-fill-log).
-- A log near the smallest takes a checkpoint for every few entries, and a member
-  without room and with nothing to capture waits for the next checkpoint of its
-  group (decisions/full-log-takes-a-checkpoint). Two such members can wait for
-  each other (open/store-full-logs-block-each-other), and a witness for a member
-  that is away (open/store-short-witness-waits).
+- A log near the smallest takes a checkpoint for every few entries. A NORMAL
+  member without room never waits long for one: it has acknowledged all it holds,
+  so its primary commits that, also when the group needs this very member, and
+  then there is something to capture. One that catches up acknowledges nothing
+  yet. With nothing to replay or capture it waits until its source commits more
+  (decisions/full-log-takes-a-checkpoint), for good if that source needs it
+  (open/store-views-fill-log).
+- A witness without room waits for the checkpoints of `f + 1` full members
+  (open/store-short-witness-waits).

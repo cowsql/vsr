@@ -3433,6 +3433,93 @@ static void mesh(uint32_t nodes, struct vsr_id cluster)
     }
 }
 
+/* As `pump`, with the links' own poll, which dials and retries. */
+static void pump_links(struct node *n)
+{
+    uint64_t now = n->ex.ops->now(n->ex.ctx);
+
+    PURE_VOID(n, vsr_io_links_poll(n->io, now));
+    pump(n);
+}
+
+/* Sends `count` MESSAGEs from node 1 to the replica of node 0, which never
+ * polls meanwhile: what its links got waits in its queue, or at its link. */
+static void send_messages(struct app *to, uint32_t count)
+{
+    struct vsr_message message;
+    struct node *n = node_open(1);
+    struct app *from;
+
+    mesh(2, to->options.core.cluster);
+    from = app_attach(n, 0, to->options.core.cluster, 2, 3, VSR_START_NEW);
+    memset(&message, 0, sizeof(message));
+    message.cluster = to->options.core.cluster;
+    message.from = 2;
+    message.type = VSR_MSG_PREPARE_OK;
+    for (uint64_t op = 1; op <= count; ++op) {
+        uint64_t sent = n->io->stats.messages_sent;
+
+        CHECK(vsr_io_links_send(n->io, from->replica->index, op, &message, 1) ==
+              VSR_OK);
+        for (uint32_t i = 0; n->io->stats.messages_sent == sent; ++i) {
+            CHECK(i < 2000);
+            pump_links(n);
+            pump(to->node);
+        }
+        CHECK(take_completion(n, from->replica, op, VSR_IO_OK) ==
+              VSR_IO_INDEX_NONE);
+    }
+    for (uint32_t i = 0; i < 100; ++i) {
+        pump(to->node);
+    }
+}
+
+/* At most `events` MESSAGEs wait for the core, so a LOAD finds a region
+ * whatever came in (decisions/message-and-load-leases). The link keeps the
+ * bytes of the rest, and the poll that consumed a queued one says MORE, for the
+ * next one to deliver them: no RELEASE and no receive has to come first. */
+static void test_queued_messages(void)
+{
+    struct node *n;
+    struct app *app;
+    struct vsr_store_read read = client_read(2, 1);
+    struct vsr_io_op ops[OPS];
+    uint32_t count = 0;
+    uint32_t flags = 0;
+    uint64_t now;
+
+    world_open(2, 34);
+    n = node_open(0);
+    app = seam_replica(n, 3);
+    send_messages(app, EVENTS + 4);
+    CHECK(app->replica->messages_count == EVENTS);
+    for (uint64_t op = 1; op <= core_limits.input_leases; ++op) {
+        struct vsr_op load = make_op(VSR_OP_LOAD, op, &read, 0);
+
+        route(app, &load, 1);
+        CHECK(take_completion(n, app->replica, op, VSR_IO_OK) !=
+              VSR_IO_INDEX_NONE);
+    }
+    CHECK(app->replica->leases_free == 0);
+    world_close();
+
+    world_open(2, 35);
+    n = node_open(0);
+    app = app_attach(n, 0, cluster_of(1), 1, 1, VSR_START_NEW);
+    CHECK(run_until(app_normal, app, 20000));
+    send_messages(app, EVENTS + 4);
+    CHECK(app->replica->messages_count == EVENTS);
+    CHECK(app->replica->messages_head == 0);
+    now = n->ex.ops->now(n->ex.ctx);
+    CHECK(PURE(n, vsr_io_poll(n->io, now, ops, OPS, &count, &flags)) == VSR_OK);
+    CHECK(count == 0 && app->replica->messages_head == EVENTS);
+    CHECK(flags == VSR_IO_POLL_MORE);
+    CHECK(PURE(n, vsr_io_poll(n->io, now, ops, OPS, &count, &flags)) == VSR_OK);
+    CHECK(count == 0 && app->replica->messages_head == EVENTS + 4);
+    CHECK(app->replica->messages_count == 0 && flags == 0);
+    world_close();
+}
+
 struct group {
     uint32_t count;
     struct app *apps[NODES];
@@ -4824,6 +4911,7 @@ int main(int argc, char **argv)
     RUN(test_image_once);
     RUN(test_image_completion);
     RUN(test_image_stop);
+    RUN(test_queued_messages);
     RUN(test_group);
     RUN(test_capture);
     RUN(test_stream);
