@@ -1998,6 +1998,25 @@ static void test_attach_errors(void)
     o = app->options;
     o.store.max_clients = 0;
     CHECK(vsr_io_attach(n->io, &o, &metadata, &tail, &out) == VSR_EINVAL);
+    /* A log too small for an entry beside a checkpoint (decisions/log-room),
+     * whatever it may grow to, is refused before its directory is opened: the
+     * attach itself calls no executor, and leaves nothing to run. */
+    o = app->options;
+    o.store.segment_bytes = 56832;
+    CHECK(o.store.segments == 2 && o.store.max_segments == 8);
+    CHECK(layout_status(n, &o) == VSR_ELIMIT);
+    {
+        char path[64];
+        uint64_t size = 0;
+
+        CHECK(PURE(n, vsr_io_attach(n->io, &o, &metadata, &tail, &out)) ==
+              VSR_ELIMIT);
+        CHECK(out == NULL && n->io->replicas_count == 0);
+        CHECK(n->io->replicas[0].state == VSR_IO_REPLICA_FREE);
+        run_for(5 * MS);
+        CHECK(snprintf(path, sizeof(path), "%s/log", app->path) > 0);
+        CHECK(vsr_sim_file_size(world.sim, n->index, path, &size) != 0);
+    }
     metadata.base = replica_memory[0][0] + 8;
     CHECK(vsr_io_attach(n->io, &app->options, &metadata, &tail, &out) ==
           VSR_EINVAL);
@@ -2505,30 +2524,36 @@ static void test_room_first(void)
     /* No place for a client: LIMIT, whatever the core knew before. */
     want.app = app;
     want.replies = 1;
-    store->options.max_clients = 0;
     make_request(app, 1, 1, &event);
-    queue_event(n, &event);
+    CHECK(submit_event(app, &event) == VSR_OK);
+    store->options.max_clients = 0;
     iterate(n);
     CHECK(store->client_room == 0);
     CHECK(app->replies == 1 && app->last_reply_status == VSR_REPLY_LIMIT);
     store->options.max_clients = 4;
 
     /* No room for an entry: the REQUEST waits in the core. */
-    store->options.max_entries = (uint32_t)(store->log_end - store->retained_begin);
-    end = store->log_end;
+    iterate(n);
     make_request(app, 2, 1, &event);
     queue_event(n, &event);
+    want.replies = 2;
+    CHECK(run_until(replies_reached, &want, 20000));
+    run_for(5 * MS);
+    make_request(app, 2, 2, &event);
+    CHECK(submit_event(app, &event) == VSR_OK);
+    store->options.max_entries = (uint32_t)(store->log_end - store->retained_begin);
+    end = store->log_end;
     iterate(n);
     CHECK(app->replica->events_count == 0);
     vsr_io_replica_status(app->replica, NULL, &status);
     CHECK(status.room == 0);
     CHECK(store->log_end == end && store->stores_count == 0);
-    CHECK(app->replies == 1);
+    CHECK(app->replies == 2);
     store->options.max_entries = store_options().max_entries;
     vsr_io_wake(n->io);
-    want.replies = 2;
+    want.replies = 3;
     CHECK(run_until(replies_reached, &want, 20000));
-    CHECK(app->replies_ok == 1 && app->applied_entries == 1);
+    CHECK(app->replies_ok == 2 && app->applied_entries == 2);
     vsr_io_replica_status(app->replica, NULL, &status);
     CHECK(status.room == store->room && status.room >= 1);
 
@@ -2539,7 +2564,7 @@ static void test_room_first(void)
     vsr_io_wake(n->io);
     run_for(5 * MS);
     CHECK(store->room == 1);
-    for (uint64_t number = 2; number <= 4; ++number) {
+    for (uint64_t number = 3; number <= 5; ++number) {
         make_request(app, 2, number, &event);
         queue_event(n, &event);
         want.replies++;

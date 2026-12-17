@@ -175,7 +175,7 @@ static void full_case(uint32_t limit, uint32_t durability)
         iow.segments = store.segments;
     } else {
         iow.segments = limit == LIMIT_SEGMENTS ? 4 : 8;
-        iow.max_entries = limit == LIMIT_SEGMENTS ? 256 : 64;
+        iow.max_entries = limit == LIMIT_SEGMENTS ? 256 : 24;
     }
     group = iow_group_open(3, iow_cluster(1));
     for (uint32_t i = 0; i < REQUESTS / CLIENTS; ++i) {

@@ -3187,9 +3187,9 @@ static uint64_t room_random(uint64_t *state, uint64_t below)
     return *state % below;
 }
 
-/* Whenever the room is 1 or more, one more entry with all its records fits,
- * after those that the log still owes and before a checkpoint's, in whatever
- * order, with no slot freed and none added. The records are the largest there
+/* Whenever the room is 1 or more, one more entry with all its records fits, and
+ * as many as the room says, with those that the log still owes and then a
+ * checkpoint's, with no slot freed and none added. The records are the largest there
  * are, or several in one, up to the largest record. */
 static void test_room_fits(void)
 {
@@ -3208,10 +3208,11 @@ static void test_room_fits(void)
                                     .role = VSR_MEMBER_FULL,
                                     .max_entries = 4096,
                                     .retained_begin = 1};
-            uint64_t records[128];
+            uint64_t records[160];
             uint32_t count = 0;
             uint32_t owed = (uint32_t)room_random(&state, 12);
             struct room_log log;
+            uint64_t room;
 
             now.count = 4;
             log.slots = (uint32_t)room_random(&state, 4);
@@ -3228,18 +3229,23 @@ static void test_room_fits(void)
                         : (uint32_t)VSR_IO_SEGMENT_SEALED;
             }
             room_set(&now);
-            if (vsr_io_store_entry_room(h.store) == 0) {
+            room = vsr_io_store_entry_room(h.store);
+            if (room == 0) {
                 continue;
             }
-            tight += vsr_io_store_entry_room(h.store) == 1 ? 1 : 0;
-            records[count++] = 2656;
-            for (uint32_t i = 0; i < owed + 1; ++i) {
+            tight += room == 1 ? 1 : 0;
+            room = room < 24 ? room : 24; /* 20 at most, says the first case. */
+            for (uint64_t i = 0; i < room; ++i) {
+                records[count++] = 2656;
+            }
+            for (uint64_t i = 0; i < owed + room; ++i) {
                 records[count++] = 2072;
                 records[count++] = 2176;
             }
             for (uint32_t i = 0; i < 16; ++i) {
                 records[count++] = i < 2 ? 2072 + 64 : 2072;
             }
+            CHECK(count <= ARRAY_COUNT(records));
             while (count > 0) {
                 uint32_t at = (uint32_t)room_random(&state, count);
                 uint64_t bytes = records[at];
@@ -12536,9 +12542,9 @@ static void test_refuse_used(void)
  * a CLIENTS record's or an entry's: refused. As many as there are fit. */
 static void test_refuse_counts(void)
 {
-    struct vsr_id ids[2] = {{0x31, 1}, {0x32, 1}};
-    uint64_t numbers[2] = {1, 1};
-    uint64_t ops[2] = {1, 1};
+    struct vsr_id ids[3] = {{0x31, 1}, {0x32, 1}, {0x33, 1}};
+    uint64_t numbers[3] = {1, 1, 1};
+    uint64_t ops[3] = {1, 1, 1};
     struct config c = plain_config();
     struct config tight = c;
 
@@ -12557,17 +12563,17 @@ static void test_refuse_counts(void)
         harness_open(&c);
         harness_start(VSR_START_NEW);
         store_run(txn_identity(1, VSR_MEMBER_FULL));
-        store_run(order == 0 ? txn_append(2, 2, 8)
-                             : txn_clients(2, 2, ids, numbers, ops, 8));
-        store_run(order == 0 ? txn_clients(3, 2, ids, numbers, ops, 8)
-                             : txn_append(3, 2, 8));
+        store_run(order == 0 ? txn_append(2, 1, 8)
+                             : txn_clients(2, 3, ids, numbers, ops, 8));
+        store_run(order == 0 ? txn_clients(3, 3, ids, numbers, ops, 8)
+                             : txn_append(3, 1, 8));
         CHECK(h.store->clients_count == 4);
-        /* Two have a record; the others are known from retained requests alone,
+        /* Three have a record; the fourth is known from a retained request alone,
          * which the core let in (decisions/core-admits-clients). */
-        tight.max_clients = 1;
+        tight.max_clients = 2;
         expect_refused(&tight, VSR_START_RECOVER,
                        VSR_IO_STORE_REFUSED_MAX_CLIENTS);
-        tight.max_clients = 2;
+        tight.max_clients = 3;
         expect_recovered(&tight, 3);
         CHECK(h.store->clients_count == 4);
         harness_close();
