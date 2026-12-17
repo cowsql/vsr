@@ -197,9 +197,12 @@ All sizes are worst cases from the core's limits.
   (its commitment, its result) and `result_bytes`.
 - `entry`: what a new entry costs: one record with one maximal entry, plus
   `apply`.
-- `reserve`: 16 `record`s and two manifests. It pays for two checkpoints
-  (PUBLISH and TRIM each) and for the records of a start, a recovery or a few
-  view changes between them.
+- `copy`: one record with the most entries that one STORE takes: the fixed part
+  and `message_bytes`, padded to a block. It pays for moving the tail
+  (section 5.1).
+- `reserve`: 16 `record`s, two manifests and one `copy`. The records pay for two
+  checkpoints (PUBLISH and TRIM each) and for those of a start, a recovery or a
+  few view changes between them.
 - `usable`: what a slot surely takes: `segment_bytes` less the segment header,
   one largest record (the next one may not fit) and a block.
 - **Guaranteed room**: what is left of the current segment if it still takes a
@@ -325,6 +328,53 @@ takes no entries until then. While short it publishes such a checkpoint as its
 remote anchor during a round too: one whose whole log is committed would
 otherwise go from round to round and never trim.
 
+### 5.1 A tail that nobody commits moves to the end of the log
+
+An uncommitted entry keeps its slot and every later one. With nothing to apply
+or checkpoint, each view change then stores a hard state that nothing frees.
+Two members whose logs are full can even block each other: one lacks an entry of
+the other's log and has no room for it, so it never gets to NORMAL, and without
+it nothing commits.
+
+So a short replica, full member or witness, stores its tail again: one STORE with
+TRUNCATE at the tail's first op, APPEND of the very same entries, and the hard
+state. The new record is at the log's end, and the slots behind it free once the
+RECLAIM has passed it.
+
+It does so when all of this holds, in whatever state it is:
+
+- it is short, and there is nothing to apply, capture, publish or trim: the log
+  holds only entries above the stored commitment, and at least one;
+- every entry of the log is written, no STORE is out, and no transfer is
+  comparing or storing a chunk;
+- the tail fits one STORE: `batch_entries` entries and `message_bytes`;
+- at least 8 STOREs were issued since the tail was last stored, by an append or
+  by a move. Otherwise it would repeat without freeing anything. 8 of the
+  reserve's 16 records are then spent, 4 more are the two checkpoints', and the
+  copy has its own room.
+
+Entries that the cache lacks are loaded first. A member that can't read waits
+there: its log can still fill (section 7).
+
+Why it is safe: the STORE is atomic, so each revision that a crash can bring back
+holds the whole tail, in the old record or the new one. The old slots free only
+once the new record is on media (the freeing floor). What the replica promised
+for those entries stays true: they, their views and the last normal view don't
+change.
+
+A tail that doesn't fit one STORE isn't moved. Splitting it would lose entries in
+a crash between the two STOREs.
+
+Rejected:
+
+- A backup that becomes NORMAL with the part of the tail that fits. Its shorter
+  log, with the newer last normal view, could win an election over an entry that
+  an earlier view committed.
+- An acknowledgement of that part before it is NORMAL. The primary would commit
+  with a vote that the next election doesn't rank by this view.
+- A change that moves single entries without a TRUNCATE. Every host's store would
+  have to learn it.
+
 ## 6. Clients
 
 Today `vsr_io_submit` admits clients into the table on any replica, with a flag
@@ -347,11 +397,10 @@ clients that never come back. The core's count needs none.
 
 ## 7. What stays out
 
-- **A member cut off with an uncommitted entry** stores a hard state at each
-  view timeout, and its entry keeps every slot since. Nothing frees them until
-  the entry is settled. It eats the reserve and then fails. This is recorded as
-  an open problem, not built here; the goal that lets a member stay in its view
-  while it can't store or reach others closes it.
+- **An uncommitted tail that doesn't fit one STORE**, or that can't be read, isn't
+  moved (section 5.1). In a member cut off from its group, or in two short ones
+  that wait for each other, each view change still spends the reserve then, and
+  the store fails in the end. Recorded as open.
 - **A witness with a smaller log than the full members** can wait long for their
   checkpoints. It needs those of `f + 1` full members. With `f = 1` and one
   witness those are all the full members, so while one of them is away the
