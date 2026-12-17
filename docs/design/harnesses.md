@@ -131,10 +131,16 @@ line and condition.
 - **W6 Idle replicas.** Where a test asks (`iow_check_idle_replica`), a
   replica has no outstanding operation or lease.
 - **W7 Images.** Each replica's application holds an image per snapshot id
-  from its CAPTURE or FETCH to its DROP. A crash loses the images that no
+  from its CAPTURE or FETCH to its DROP, or to the next CAPTURE when no
+  SNAPSHOT_SYNC came for a captured one. A crash loses the images that no
   forwarded SNAPSHOT_SYNC completed `OK` for, and no others. An INSTALL, and
   the checkpoint a full member's recovery names, find their image held,
   unless the test made it lost or damaged (`iow_image_fault`).
+- **W8 Answers.** Where a test asks (`iow_check_answers`), with one cluster in
+  the world: every request answered as executed is in the history at the op its
+  reply named, no request of a client is there twice or before an earlier one,
+  and every attached member has applied past the last answered op and has the
+  history's digest.
 
 **Executors** (`tests/integration/executor_conformance.c`,
 `tests/unit/faulty_executor.c`):
@@ -284,7 +290,7 @@ clusters, 4096 reply records and eight streams per node and role.
   `faulty_executor`; the simulation's handle or the ring.
 - *Application.* Each replica's caller is a digest application that answers
   every forwarded op, keeps each lease until its RELEASE, and is checked
-  by W1 to W4. Its commands and results are 8 bytes; READ_READY completes
+  by W1 to W4. A test may see every REPLY it gets (`iow.reply`). Its commands and results are 8 bytes; READ_READY completes
   at once. CAPTURE puts the digest in the manifest; FETCH may first pull
   the source's image over a caller stream. It records the images it holds
   and which of them a SNAPSHOT_SYNC made durable (W7).

@@ -229,6 +229,13 @@ lease, and the entry stays `WRITTEN`. Otherwise a file on disk is first
 discarded (closed and unlinked), then the op completes with the caller's
 status when it failed, else the library's, and the entry is freed.
 
+The caller hears nothing of a capture that the library's half failed, so it may
+hold an image that no op names again. While a disk is full the core takes one
+capture after another, and each could leave one. A capture that completed `OK` is
+followed by its SYNC before the core takes another, so the caller deletes an
+image that had no SYNC when the next CAPTURE comes (`include/vsr-io.h`, "Snapshot
+ops are joint").
+
 A caller that fails while the writer still runs sets `aborted`. The writer
 stops staging at its next idle step and ends `CANCELLED`, and the
 caller's status is the one reported. The core schedules captures; the

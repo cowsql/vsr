@@ -690,8 +690,11 @@ int vsr_io_run(struct vsr_io *io, const struct vsr_io_hooks *hooks);
  * carries a task whose checkpoint template already has the id, and the
  * caller returns that id with its manifest; the engine writes the
  * checkpoint's client table to clients-<id> meanwhile and completes to
- * the core only when both halves are done. SNAPSHOT_FETCH is forwarded
- * only after the engine pulled its clients file from the peer over its
+ * the core only when both halves are done. If the engine's half of a
+ * SNAPSHOT_CAPTURE fails, the caller isn't told, whatever its own half came to,
+ * and no later op names the id. So when a SNAPSHOT_CAPTURE comes, the caller
+ * deletes any image of an earlier one that no SNAPSHOT_SYNC asked for.
+ * SNAPSHOT_FETCH is forwarded only after the engine pulled its clients file from the peer over its
  * own stream (if that fails, the core op completes without involving the
  * caller: RETRY for a lost stream, FAILED for a local file error or bytes
  * that fail verification, else the source's END status, CORRUPT reading as

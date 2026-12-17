@@ -2,7 +2,7 @@
 
 Covers: nothing; [store.md](store.md) covers the store's files and links this doc.
 Contract: `include/vsr-io.h` "Replicas and the store"; `include/vsr.h` (ROOM and CLIENT_ROOM)
-Tests: `tests/unit/store.c`, `tests/unit/engine.c`, `tests/integration/log_room.c`, `tests/integration/engine.c`
+Tests: `tests/unit/store.c`, `tests/unit/engine.c`, `tests/integration/log_room.c`, `tests/integration/full_disk.c`, `tests/integration/engine.c`
 
 ## Purpose
 
@@ -132,7 +132,7 @@ last number the core took.
 
 A STORE that needs a slot when none can free still fails `FAILED`, which fences
 (decisions/freeing-floor). The reserve keeps normal work from getting there. Open
-cases are in open/store-full-log-fails-every-start.
+cases are in open/store-views-fill-log and open/store-full-logs-block-each-other.
 
 ## Tests
 
@@ -148,6 +148,9 @@ cases are in open/store-full-log-fails-every-start.
 - `tests/integration/log_room.c`: groups of three whose log or index fills by
   traffic, the smallest log among them, a growth that is held, and a disk that
   refuses every growth.
+- `tests/integration/full_disk.c`: an index that fills while a disk is full or
+  fails, 120 restarts of a log with room for two entries, and 30 of a member that
+  can't capture while the others have.
 - `tests/integration/engine.c`: a ninth client gets `LIMIT` while eight go on,
   and a backup whose table is full answers `NOT_PRIMARY` and packs what comes
   (`admission_case`).
@@ -155,7 +158,9 @@ cases are in open/store-full-log-fails-every-start.
 ## Known limits
 
 - A member that stores record after record without any checkpoint uses up what is
-  kept back (open/store-full-log-fails-every-start).
+  kept back (open/store-views-fill-log).
 - A log near the smallest takes a checkpoint for every few entries, and a member
   without room and with nothing to capture waits for the next checkpoint of its
-  group (decisions/full-log-takes-a-checkpoint).
+  group (decisions/full-log-takes-a-checkpoint). Two such members can wait for
+  each other (open/store-full-logs-block-each-other), and a witness for a member
+  that is away (open/store-short-witness-waits).

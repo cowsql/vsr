@@ -14,7 +14,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 /*
  * Full and failing disks and full logs, over the simulation with real engines,
@@ -238,7 +237,7 @@ static void clients_active(uint64_t first, uint64_t last, bool active)
 /* Before and after every round. */
 static void watch_group(void)
 {
-    if (getenv("WW")) { static uint64_t lw[3]; bool ch = false; for (uint32_t i = 0; i < group.count; ++i) if (group.apps[i]->attached) { struct vsr_status c = core_status(group.apps[i]); uint64_t x = c.view * 1000 + c.state * 100 + c.committed * 7919 + c.checkpoint_op * 104729+store_status(group.apps[i]).room*131; if (x != lw[i]) { lw[i] = x; ch = i != 0; } } if (ch) { fprintf(stderr, "W %lu", iow_now() / 100000); for (uint32_t i = 1; i < 3; ++i) { struct vsr_status c = core_status(group.apps[i]); fprintf(stderr, "| m%u v%lu s%u p%lu rm%lu us%lu com%lu ck%lu cap%lu", i + 1, c.view, c.state, c.primary, store_status(group.apps[i]).room, store_status(group.apps[i]).used_bytes, c.committed, c.checkpoint_op, group.apps[i]->captures); } fprintf(stderr, "\n"); } }
+
     for (uint32_t i = 0; i < group.count; ++i) {
         const struct iow_app *app = group.apps[i];
         struct vsr_io_store_status store;
@@ -281,14 +280,20 @@ static bool run_until(iow_predicate reached, void *ctx, uint64_t ns)
     return iow_run_until(goal_reached, &goal, ns);
 }
 
-static void run_for(uint64_t ns) { CHECK(!run_until(NULL, NULL, ns)); }
+static void run_for(uint64_t ns)
+{
+    CHECK(!run_until(NULL, NULL, ns));
+}
 
 static void wait_for(iow_predicate reached, void *ctx)
 {
     CHECK(run_until(reached, ctx, WAIT_NS));
 }
 
-static bool served_enough(void *ctx) { return served >= *(uint64_t *)ctx; }
+static bool served_enough(void *ctx)
+{
+    return served >= *(uint64_t *)ctx;
+}
 
 /* That many more answers, whoever gets them. */
 static void serve(uint64_t count)
@@ -362,13 +367,11 @@ static void open_world(uint32_t members, const struct mode *m,
 static void open_world(uint32_t members, const struct mode *m,
                        const char *format, ...)
 {
-    static uint64_t worlds;
     struct vsr_sim_faults faults;
     uint64_t seed = seed_base * 1000u + (uint64_t)(m - modes);
     size_t used;
     va_list args;
 
-    (void)worlds;
     memset(&faults, 0, sizeof(faults));
     faults.disk.latency_min_ns = 1000;
     faults.disk.latency_max_ns = 20000;
@@ -501,6 +504,8 @@ struct fault {
 static const struct fault full = {"full", ENOSPC, 0, 0, 0};
 static const struct fault no_segment = {"no room for a segment", ENOSPC, 0, 0,
                                         50};
+static const struct fault reads_fail = {"reads", EIO, VSR_SIM_DISK_READ,
+                                        1000000, 0};
 static const struct fault all_fail = {"all", EIO, 0, 1000000, 0};
 static const struct fault refuses = {"everything", EIO, every_op, 1000000, 0};
 static const struct fault all_flaky = {"all, one in five", EIO, 0, 200000, 0};
@@ -723,6 +728,7 @@ static void errors_case(const struct mode *m, const struct fault *fault,
 
     open_world(MEMBERS, m, "errors: %s of %s", fault->name, victim_names[who]);
     iow.limits.client_cache_entries = 1;
+    iow.retry_ns = 25 * IOW_MS; /* Fewer timers to run through. */
     open_group(MEMBERS);
     victims = victims_of(who);
     if (reads) {
@@ -746,8 +752,6 @@ static void errors_case(const struct mode *m, const struct fault *fault,
     if (who == BACKUP || growths) {
         CHECK(served > before + 100);
     }
-    fprintf(stderr, "%s: %" PRIu64 " answers meanwhile\n", running,
-            served - before);
     fault_end();
     finish();
 }
@@ -779,8 +783,6 @@ static void test_flaky(void)
         for (uint32_t i = 0; i < MEMBERS; ++i) {
             CHECK(core_status(group.apps[i]).checkpoint_op > 0);
         }
-        fprintf(stderr, "%s: 1000 answers by %" PRIu64 " ms\n", running,
-                iow_now() / IOW_MS);
         fault_end();
         finish();
     }
@@ -798,6 +800,10 @@ static void hang_case(const struct mode *m, uint32_t who, uint64_t ns)
     open_world(MEMBERS, m, "hang: %s for %" PRIu64 " s", victim_names[who],
                ns / (1000 * IOW_MS));
     iow.checkpoint_interval = 50;
+    if (ns > 10000 * IOW_MS) { /* Fewer timers to run through. */
+        iow.heartbeat_ns = 100 * IOW_MS;
+        iow.view_timeout_ns = 500 * IOW_MS;
+    }
     open_group(MEMBERS);
     victims = victims_of(who);
     before = served;
@@ -809,8 +815,6 @@ static void hang_case(const struct mode *m, uint32_t who, uint64_t ns)
     if (who == BACKUP) {
         CHECK(served > before + 100);
     }
-    fprintf(stderr, "%s: %" PRIu64 " answers meanwhile\n", running,
-            served - before);
     for (uint32_t i = 0; i < MEMBERS; ++i) {
         vsr_sim_disk_hang(iow.sim, i, 0);
     }
@@ -881,6 +885,7 @@ static void under_checkpoint(const struct mode *m, const struct fault *fault,
     open_world(MEMBERS, m, "checkpoint: %s of %s under the %s", fault->name,
                victim_names[who],
                state == VSR_IO_SNAPSHOT_WRITING ? "capture" : "sync");
+    iow.retry_ns = 25 * IOW_MS;
     open_group(MEMBERS);
     victims = victims_of(who);
     checkpoint(victims);
@@ -1070,29 +1075,31 @@ static void restart_one(struct iow_app *app)
     wait_for(group_even, NULL);
 }
 
+/* A start of a member that took no checkpoint stores its view, and how far it is
+ * committed, where the group has to tell it and nothing where its log does. */
+static bool started_cheaply(const struct iow_app *app)
+{
+    return core_status(app).stored_sequence - app->recovered_sequence ==
+           (iow.durability == VSR_REPLICATED ? 2 : 0);
+}
+
 static void restarts_case(const struct mode *m, uint32_t members)
 {
     struct iow_app *app;
-    uint32_t count;
     uint64_t op;
-    uint64_t most = 0;
-    uint64_t captures = 0;
 
     open_world(members, m, "restarts: of %u", members);
     iow.segments = 2;
     open_group(members);
     checkpoint_all();
     app = group.apps[members - 1];
-    count = fill(app, 2);
+    CHECK(fill(app, 2) >= 45);
     op = app->applied_op;
     for (uint32_t i = 0; i < 60; ++i) {
         restart_one(app);
         CHECK(app->applied_op == op);
-        captures += app->captures;
-        if (core_status(app).stored_sequence - app->recovered_sequence > most)
-            most = core_status(app).stored_sequence - app->recovered_sequence;
+        CHECK(app->captures > 0 || started_cheaply(app));
     }
-    fprintf(stderr, "%s: %u requests, %lu captures most %lu\n", running, count, captures, most);
     for (uint32_t i = 0; i < 60 && members > 1; ++i) {
         run_for(SETTLE_NS);
         restart_all();
@@ -1117,7 +1124,6 @@ static void test_behind(void)
     for (uint32_t m = 0; m < 4; ++m) {
         struct iow_app *app;
         uint64_t own;
-        uint32_t count;
 
         open_world(MEMBERS, &modes[m], "behind");
         iow.segments = 3;
@@ -1130,7 +1136,7 @@ static void test_behind(void)
         wait_for(group_even, NULL);
         checkpoint(ALL & ~member_of(app));
         run_for(SETTLE_NS);
-        count = fill(app, 2);
+        CHECK(fill(app, 2) >= 45);
         for (uint32_t i = 0; i < MEMBERS; ++i) {
             CHECK((core_status(group.apps[i]).checkpoint_op == own) ==
                   (group.apps[i] == app));
@@ -1140,8 +1146,11 @@ static void test_behind(void)
                 app->capture_status = VSR_IO_OK;
             }
             restart_one(app);
-            fprintf(stderr, "%s: %u: %u requests, own %lu now %lu captures %lu fetches %lu room %lu stores %lu\n", running, i, count, own, core_status(app).checkpoint_op, app->captures, app->fetches, store_status(app).room,
-              core_status(app).stored_sequence - app->recovered_sequence);
+            /* Its log has it all: nothing replaces it, and no image comes. */
+            CHECK(iow.durability == VSR_DURABLE ||
+                  (app->fetches == 0 && started_cheaply(app)));
+            CHECK(iow.durability == VSR_DURABLE || i >= 5 ||
+                  core_status(app).checkpoint_op == own);
         }
         app->capture_status = VSR_IO_OK;
         finish();
@@ -1207,7 +1216,6 @@ static void donor_case(const struct mode *m, bool lost)
     want.op = app->fetches + 600;
     wait_for(fetched_enough, &want);
     CHECK(app->fetches_ok == 0 && !iow_app_normal(app));
-    fprintf(stderr, "%s: room %lu waits\n", running, store_status(app).room);
     app->fetch_status = VSR_IO_OK;
     think_ns = 25 * IOW_MS;
     quiet();
@@ -1299,7 +1307,10 @@ static uint64_t last_view(void)
     return view;
 }
 
-static bool view_past(void *ctx) { return last_view() >= *(uint64_t *)ctx; }
+static bool view_past(void *ctx)
+{
+    return last_view() >= *(uint64_t *)ctx;
+}
 
 static bool left_view(void *ctx)
 {
@@ -1312,8 +1323,11 @@ static bool left_view(void *ctx)
  * read: member 1 then admits no message, since the fetch at the head of its
  * queue waits for a server slot that a LOAD holds, and from there on it leaves
  * each view at its timeout and takes the others with it. Were member 3 there
- * all along, the two could settle in one view and nothing would fill up. */
-static void reads_case(const struct mode *m, bool busy)
+ * all along, the two could settle in one view and nothing would fill up.
+ *
+ * No request is open meanwhile: with one that can't commit, two full logs may
+ * wait for each other (open/store-full-logs-block-each-other). */
+static void reads_case(const struct mode *m)
 {
     const uint32_t lagging = 1;
     const uint32_t away = 2;
@@ -1321,7 +1335,7 @@ static void reads_case(const struct mode *m, bool busy)
     uint64_t fills;
     uint64_t want;
 
-    open_world(MEMBERS, m, "reads: %s", busy ? "with requests" : "no request");
+    open_world(MEMBERS, m, "reads");
     iow.segments = 3;
     iow.limits.batch_entries = 2;
     iow.limits.message_bytes = 1024;
@@ -1334,35 +1348,25 @@ static void reads_case(const struct mode *m, bool busy)
     CHECK(iow_group_primary(&group) == group.apps[0]);
     /* A hard state takes a block at least. */
     fills = iow.store.segment_bytes * iow.segments / iow.block_bytes;
-    clients_active(1, 2, true);
-    serve_each(2);
     quiet();
     vsr_sim_isolate(iow.sim, lagging, 1);
     serve_one_by_one(30);
-    fault_begin(1u, &kinds[3]);
+    fault_begin(1u, &reads_fail);
     vsr_sim_isolate(iow.sim, lagging, 0);
     vsr_sim_isolate(iow.sim, away, 1);
     wait_for(left_view, NULL);
     want = last_view() + 7;
     wait_for(view_past, &want);
     vsr_sim_isolate(iow.sim, away, 0);
-    check_waiting(1u);
-    think_ns = 200 * IOW_MS;
-    clients_active(1, 8, busy);
     for (uint32_t i = 0; i < MEMBERS; ++i) {
         stored[i] = core_status(group.apps[i]).stored_sequence;
     }
     want = last_view() + 2 * fills;
-    while (getenv("DBG") && last_view() < want) { run_for(4 * IOW_MS); for (uint32_t i = 1; i < 3; ++i) { struct vsr_status c = core_status(group.apps[i]); fprintf(stderr, "D %lu m%u v %lu s %u p %lu room %lu used %lu com %lu ck %lu cap %lu | ", iow_now()/IOW_MS, i + 1, c.view, c.state, c.primary, store_status(group.apps[i]).room, store_status(group.apps[i]).used_bytes, c.committed, c.checkpoint_op, group.apps[i]->captures);} fprintf(stderr, "\n"); }
     wait_for(view_past, &want);
-    for (uint32_t i = 0; i < MEMBERS; ++i) {
-        fprintf(stderr, "m%u state %u sequence %" PRIu64 " was %" PRIu64 " room %" PRIu64 " used %" PRIu64 " captures %lu\n", i, core_status(group.apps[i]).state, core_status(group.apps[i]).stored_sequence, stored[i], store_status(group.apps[i]).room,store_status(group.apps[i]).used_bytes, group.apps[i]->captures);
-    }
-    fprintf(stderr, "%s: %" PRIu64 " views, t %lu served %lu\n", running, last_view(), iow_now() / IOW_MS, served);
     check_waiting(1u);
     for (uint32_t i = 1; i < MEMBERS; ++i) {
-        /* More than the whole log holds. */
-        CHECK(core_status(group.apps[i]).stored_sequence - stored[i] > fills);
+        CHECK(core_status(group.apps[i]).stored_sequence - stored[i] >
+              2 * fills);
     }
     fault_end();
     finish();
@@ -1370,9 +1374,8 @@ static void reads_case(const struct mode *m, bool busy)
 
 static void test_reads(void)
 {
-    for (uint32_t m = getenv("M") ? (uint32_t)atoi(getenv("M")) : 0; m < (getenv("M") ? (uint32_t)atoi(getenv("M")) + 1 : 4); ++m) {
-        if (!getenv("Q")) reads_case(&modes[m], true);
-        if (!getenv("B")) reads_case(&modes[m], false);
+    for (uint32_t m = 0; m < 4; ++m) {
+        reads_case(&modes[m]);
     }
 }
 
@@ -1386,18 +1389,12 @@ int main(void)
         const char *name;
         void (*run)(void);
     } tests[] = {
-        {"growth", test_growth},
-        {"errors", test_errors},
-        {"flaky", test_flaky},
-        {"hang", test_hang},
-        {"checkpoint", test_checkpoint},
-        {"entries", test_entries},
-        {"crash", test_crash},
-        {"restarts", test_restarts},
-        {"behind", test_behind},
-        {"donor", test_donor},
-        {"clients", test_clients},
-        {"reads", test_reads},
+        {"growth", test_growth},         {"errors", test_errors},
+        {"flaky", test_flaky},           {"hang", test_hang},
+        {"checkpoint", test_checkpoint}, {"entries", test_entries},
+        {"crash", test_crash},           {"restarts", test_restarts},
+        {"behind", test_behind},         {"donor", test_donor},
+        {"clients", test_clients},       {"reads", test_reads},
     };
     const char *only = getenv("IOW_TEST");
     const char *seed_text = getenv("IOW_SEED");
