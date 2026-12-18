@@ -196,19 +196,41 @@ completions (by owner tag) to `vsr_io_complete`; poll, step and submit
 until nothing moves; prepare, and add the caller's records; block in
 `submit_and_wait` until the deadline.
 
-`vsr_io_run` is that iteration with three optional hooks, `complete`,
-`step` and `prepare` (decisions/ready-made-loop). It reads `now` once per
-iteration from the executor, then reaps up to `batch` completions: those
+When `submit_and_wait` returns an errno, its class decides
+(decisions/errno-classes). A programming errno stops the loop. Any other
+refused the records from `*taken` on: the loop keeps them, in order, less
+the `PROVIDE` records when `*taken > 0` (those ran first). It then makes
+one call with no records, `want` 1 and the deadline `now +
+vsr_io_engine_backoff(n)` after the n-th refusal in a row, which ends at
+the first completion, a wake or the deadline. The iterations after it reap,
+poll, step and submit as usual but don't prepare, nor take the caller's
+records: each offers the kept records first and alone, with the deadline
+`now`, until a call takes them all. A prepare would rewrite
+`io->provide_buffers`, which a kept `PROVIDE` record points at. A record
+kept back is otherwise only delayed: every module waits for its record's
+completion before it reuses what the record names (link invariant 11,
+invariant 12), and a record no longer wanted is cancelled by the teardown a
+later prepare emits after it.
+
+`vsr_io_run` is that iteration with four optional hooks, `complete`,
+`step`, `prepare` and `refused` (decisions/ready-made-loop). It reads
+`now` once per iteration from the executor, then reaps up to `batch`
+completions: those
 with the engine's owner tag go to `vsr_io_complete` one at a time, the
 others to the `complete` hook. It repeats poll, the step hook and submit
 until the poll returns no op and no MORE, and the hook adds no event or
 submit takes none of them. Events the engine answers `AGAIN` wait, and the
-deadline becomes `now`. Events refused with `EINVAL` or `ELIMIT` are
-dropped and counted in `events_rejected`. The `prepare` hook fills what
-the engine left of the batch, and an earlier deadline it returns wins. The
-wait asks for `wait_min_complete` completions (1 when zero) and passes
-`wait_min_ns`. It returns `stats.failure` once set, the executor's error
-from `submit_and_wait`, or OK once the engine is closed with no replica
+deadline becomes `now`. Each event refused with `EINVAL` or `ELIMIT` goes
+to the `refused` hook with that status, then is dropped and counted in
+`events_rejected`. The `prepare` hook fills what the engine left of the
+batch, and an earlier deadline it returns wins. The wait asks for
+`wait_min_complete` completions (1 when zero) and passes `wait_min_ns`. A
+refused submission follows the rule above, its records kept at the front
+of `io->run_sqes`, where they always fit: they are a part of the batch.
+`io->submit_waiting` holds the errno of the last refusal while it is an
+environment one, and 0 once a call takes every record. A programming errno
+from `submit_and_wait` becomes `stats.failure`. It returns
+`stats.failure` once set, or OK once the engine is closed with no replica
 attached and an empty batch.
 
 ### vsr_io_complete
@@ -642,11 +664,13 @@ finds nothing new.
 
 ## Failure handling
 
-- **Fatal.** A failed `PROVIDE` sets `stats.failure`. `vsr_io_run`
-  returns it, as it returns an executor error from `submit_and_wait`.
+- **Fatal.** A failed `PROVIDE` sets `stats.failure`, as does a
+  programming errno from `submit_and_wait` in `vsr_io_run`, which returns
+  it.
 - **Errno classes.** Only a programming errno stops the engine. A shortage
   or an environment errno is retried after `vsr_io_engine_backoff`, and an
-  environment one is shown in `stats.waiting` (decisions/errno-classes).
+  environment one is shown in `stats.waiting` (decisions/errno-classes). A
+  submission it refuses has its records offered again ("The loop").
 - **Refused by the core.** An event the core refuses is dropped and
   counted, with its lease returned or freed. It is never retried for ever.
 - **Malformed ops.** A malformed op completes FAILED, and a refused or
@@ -690,7 +714,8 @@ finds nothing new.
   the INSTALL of a recovery (`test_image_*`), STATUS and the poll's flags,
   groups, capture,
   streams, busy attach and detach, prepare's order, stale completions,
-  EXTERNAL handshakes, `vsr_io_run`, a small ring, stream timers, redial,
+  EXTERNAL handshakes, `vsr_io_run` (a refused submission offered again,
+  the `refused` hook), a small ring, stream timers, redial,
   a view change, replicated flushes, and purity (`tests/lib/pure_executor`
   around every primitive).
 - `tests/integration/engine`: real engines, cores and stores on simulated
@@ -705,8 +730,6 @@ finds nothing new.
 
 - The file-slot minimum is below what a replica can hold, and a log that
   finds no slot keeps its store waiting (open/engine-file-slots-undercounted).
-- A failed submission loses its batch's records and slots
-  (open/engine-submit-failure).
 - A failed slot clear leaves its file registered
   (open/engine-failed-slot-clear).
 - The reserve does not cover slabs held past their purpose
@@ -719,8 +742,8 @@ finds nothing new.
   (open/engine-refused-send-retry-delay).
 - A REQUEST the core refuses gets no REPLY
   (open/engine-refused-request-no-reply).
-- `vsr_io_run` drops a refused STREAM_OPEN, so its caller never hears of it
-  (open/engine-run-drops-elimit).
+- A close that finds a requester's stream still dialing never finishes
+  (open/stream-close-while-dialing).
 - A replica can reach STOPPED with caller events still queued, and detach
   drops their leases without a RELEASE
   (open/engine-stopped-queued-events).

@@ -34,7 +34,8 @@
  * a full node send queue during an epoch transition and
  * a learner's node crashing (decisions/send-queue-rules); a backup's node
  * down for several batches of commits; a replicated backup whose disk fails
- * for a while; two groups on three engines through a crash.
+ * for a while; two groups on three engines through a crash; a node whose
+ * submissions are refused for a while (include/vsr-io.h's loop).
  *
  * IOW_TEST=name runs one test; IOW_SEED=n changes the simulation's seed
  * of every test (the default is the test's own); IOW_TRACE=1 prints the
@@ -1195,6 +1196,52 @@ static void test_read_errors(void)
 }
 
 /* -------------------------------------------------------------------------
+ * Refused submissions
+ * ---------------------------------------------------------------------- */
+
+static void check_running(const struct iow_group *g)
+{
+    for (uint32_t i = 0; i < g->count; ++i) {
+        struct vsr_io_stats stats;
+
+        CHECK(g->apps[i]->node->open);
+        vsr_io_get_stats(g->apps[i]->node->io, &stats);
+        CHECK(stats.failure == 0 && stats.closed == 0);
+    }
+}
+
+/* Every engine submission of the primary's node is refused ENOMEM, nothing
+ * taken, for a second; then, for another, refused after taking a prefix of
+ * three records. Its loop keeps what was not taken and offers it again
+ * after the engine's backoff (include/vsr-io.h): no engine stops, and once
+ * the fault ends the group answers a new request. */
+static void test_submit_refused(void)
+{
+    struct iow_group g;
+    struct iow_node *n;
+    uint32_t refused;
+
+    iow_open_sim(3, seed(12), NULL);
+    g = iow_group_open(3, iow_cluster(14));
+    iow_group_commit(&g, 2);
+    n = iow_group_primary(&g)->node;
+    iow_fail_submit(n, -ENOMEM, 0);
+    iow_run_for(1000 * IOW_MS);
+    refused = n->hook.refused;
+    CHECK(refused > 0 && n->kept_count > 0);
+    check_running(&g);
+    iow_fail_submit(n, -ENOMEM, 3);
+    iow_run_for(1000 * IOW_MS);
+    CHECK(n->hook.refused > refused);
+    check_running(&g);
+    iow_fail_submit(n, 0, 0);
+    iow_group_commit(&g, 2);
+    check_running(&g);
+    iow_group_close(&g);
+    iow_close();
+}
+
+/* -------------------------------------------------------------------------
  * Two groups on the same engines
  * ---------------------------------------------------------------------- */
 
@@ -1284,6 +1331,7 @@ int main(int argc, char **argv)
     RUN(test_queue_full);
     RUN(test_write_errors);
     RUN(test_read_errors);
+    RUN(test_submit_refused);
 #undef RUN
     return 0;
 }

@@ -160,10 +160,41 @@ struct app {
  * The executor wrapper
  * ---------------------------------------------------------------------- */
 
+/* A submit_and_wait as vsr_io_run's tests see it. */
+struct wrap_call {
+    uint32_t count;
+    uint32_t want;
+    uint64_t now; /* The executor's clock at the call. */
+    uint64_t deadline;
+    uint32_t prepares; /* The prepare hook's calls before this one. */
+    int32_t waiting;   /* vsr_io_stats.waiting at the call. */
+    int rc;
+    uint32_t taken;
+};
+
+#define WRAP_CALLS 16u
+
 struct wrap {
     struct vsr_io_executor inner;
     int fail_update_buffer; /* The next update_buffer returns it. */
-    int fail_submit;        /* The next submit_and_wait returns it. */
+    /* Calls with records return fail_submit while fail_calls counts them
+     * down, each after taking fail_take records, rounded up to a chain's
+     * end, with every PROVIDE when it takes any (include/vsr-io.h). */
+    int fail_submit;
+    uint32_t fail_calls;
+    uint32_t fail_take;
+    /* vsr_io_run's calls from the fault's arming on, and the batches of
+     * the first refused call and of the first call with records after the
+     * last refusal. */
+    struct wrap_call calls[WRAP_CALLS];
+    uint32_t calls_count;
+    struct vsr_io_sqe refused[BATCH];
+    uint32_t refused_count;
+    struct vsr_io_sqe offered[BATCH];
+    uint32_t offered_count;
+    bool tracing;
+    bool offering;     /* A refusal waits for its offered batch. */
+    uint32_t prepares; /* The prepare hook's calls, which it counts. */
     uint32_t provides;
     uint32_t provided;
     uint32_t submits;
@@ -328,17 +359,51 @@ static int wrap_submit(void *ctx, const struct vsr_io_sqe *sqes, uint32_t count,
     if (w->ordered) {
         check_order(w, sqes, count);
     }
-    if (w->fail_submit != 0) {
-        int rc = w->fail_submit;
+    if (w->fail_calls > 0 && count > 0) {
+        struct vsr_io_sqe part[BATCH];
+        uint32_t take = w->fail_take < count ? w->fail_take : count;
+        uint32_t n;
 
-        w->fail_submit = 0;
-        if (taken != NULL) {
-            *taken = 0; /* An injected failure takes nothing. */
+        CHECK(count <= BATCH);
+        while (take > 0 && take < count &&
+               (sqes[take - 1].flags & VSR_IO_SQE_LINK) != 0) {
+            take++;
         }
-        return rc;
+        memcpy(part, sqes, (size_t)take * sizeof(*sqes));
+        n = take;
+        for (uint32_t i = take; take > 0 && i < count; ++i) {
+            if (sqes[i].opcode == VSR_IO_SQE_PROVIDE) {
+                part[n++] = sqes[i];
+            }
+        }
+        if (n > 0) {
+            CHECK(w->inner.ops->submit_and_wait(w->inner.ctx, part, n, NULL, 0,
+                                                0, 0) == 0);
+        }
+        if (taken != NULL) {
+            *taken = take;
+        }
+        if (--w->fail_calls == 0) {
+            w->fail_take = 0;
+        }
+        return w->fail_submit;
     }
     return w->inner.ops->submit_and_wait(w->inner.ctx, sqes, count, taken, want,
                                          min_wait_ns, deadline_ns);
+}
+
+/* Refuses the next `calls` calls with records with `rc`, each taking `take`
+ * records first, and traces vsr_io_run's calls from now on. */
+static void wrap_fail(struct wrap *w, int rc, uint32_t calls, uint32_t take)
+{
+    w->fail_submit = rc;
+    w->fail_calls = calls;
+    w->fail_take = take;
+    w->calls_count = 0;
+    w->refused_count = 0;
+    w->offered_count = 0;
+    w->offering = false;
+    w->tracing = true;
 }
 
 static uint32_t wrap_reap(void *ctx, struct vsr_io_cqe *cqes, uint32_t capacity)
@@ -4345,7 +4410,8 @@ static void test_external(void)
  * the simulated clock until the node is ready, as a blocking wait would.
  * The hooks are the caller: it takes the ops, answers them, stops the
  * replica after three replies, detaches it, closes the engine; run
- * returns once closed. An executor error ends run with its errno. */
+ * returns once closed. A refused submission is offered again; a
+ * programming errno ends run (include/vsr-io.h). */
 struct run_ctx {
     struct node *n;
     struct app *app;
@@ -4353,22 +4419,68 @@ struct run_ctx {
     bool stopping;
     bool closing;
     uint32_t steps;
-    uint32_t prepares;
     uint32_t completes;
+    /* The refused hook's calls, and the last one's event and status. */
+    uint32_t refused;
+    struct vsr_io_event refused_event;
+    int refused_status;
 };
+
+/* Traces a call of vsr_io_run's, and keeps the batches of the first
+ * refusal and of the offer after the last. */
+static void trace_call(struct wrap *w, struct node *n,
+                       const struct vsr_io_sqe *sqes, uint32_t count,
+                       uint32_t want, uint64_t deadline_ns, int rc,
+                       uint32_t taken)
+{
+    struct vsr_io_stats stats;
+    struct wrap_call *call;
+
+    if (!w->tracing) {
+        return;
+    }
+    if (rc < 0 && count > 0) {
+        if (w->refused_count == 0) {
+            memcpy(w->refused, sqes, (size_t)count * sizeof(*sqes));
+            w->refused_count = count;
+        }
+        w->offering = true;
+    } else if (rc == 0 && count > 0 && w->offering) {
+        memcpy(w->offered, sqes, (size_t)count * sizeof(*sqes));
+        w->offered_count = count;
+        w->offering = false;
+    }
+    if (w->calls_count == WRAP_CALLS) {
+        return;
+    }
+    vsr_io_get_stats(n->io, &stats);
+    call = &w->calls[w->calls_count++];
+    call->count = count;
+    call->want = want;
+    call->now = wrap_now(w);
+    call->deadline = deadline_ns;
+    call->prepares = w->prepares;
+    call->waiting = stats.waiting;
+    call->rc = rc;
+    call->taken = taken;
+}
 
 static int blocking_submit(void *ctx, const struct vsr_io_sqe *sqes,
                            uint32_t count, uint32_t *taken, uint32_t want,
                            uint64_t min_wait_ns, uint64_t deadline_ns)
 {
     struct wrap *w = ctx;
-    uint32_t node =
-        (uint32_t)(((struct node *)(void *)((unsigned char *)w -
-                                            offsetof(struct node, wrap)))
-                       ->index);
+    struct node *n = (struct node *)(void *)((unsigned char *)w -
+                                             offsetof(struct node, wrap));
+    uint32_t node = n->index;
+    uint32_t took = 0;
     int rc =
-        wrap_submit(ctx, sqes, count, taken, want, min_wait_ns, deadline_ns);
+        wrap_submit(ctx, sqes, count, &took, want, min_wait_ns, deadline_ns);
 
+    trace_call(w, n, sqes, count, want, deadline_ns, rc, took);
+    if (taken != NULL) {
+        *taken = took;
+    }
     if (rc != 0) {
         return rc;
     }
@@ -4440,7 +4552,7 @@ static uint64_t run_prepare(void *ctx, struct vsr_io_sqe *sqes,
 
     (void)sqes;
     (void)capacity;
-    run->prepares++;
+    run->n->wrap.prepares++;
     *count = 0;
     return VSR_NO_DEADLINE;
 }
@@ -4453,51 +4565,283 @@ static void run_complete(void *ctx, const struct vsr_io_cqe *cqe)
     run->completes++;
 }
 
-static void test_run(void)
+static void run_refused(void *ctx, const struct vsr_io_event *event, int status)
 {
-    struct run_ctx run;
-    struct vsr_io_hooks hooks;
-    struct vsr_io_options options;
+    struct run_ctx *run = ctx;
+
+    run->refused++;
+    run->refused_event = *event;
+    run->refused_status = status;
+}
+
+/* One node, the blocking wrapper as its executor, one replica attached and
+ * the hooks of a run_ctx. */
+static struct node *run_open(struct run_ctx *run, struct vsr_io_hooks *hooks,
+                             uint64_t seed)
+{
     struct node *n;
 
-    world_open(1, 17);
+    world_open(1, seed);
     n = node_open(0);
     /* vsr_io_run calls the executor itself (the loop may): the blocking
      * wrapper, without the purity guard, is the engine's here. */
     n->ex.ops = &blocking_ops;
     n->ex.ctx = &n->wrap;
     n->io->ex = n->ex;
-    memset(&run, 0, sizeof(run));
-    run.n = n;
-    run.app = app_attach(n, 0, cluster_of(1), 1, 1, VSR_START_NEW);
-    hooks.ctx = &run;
-    hooks.complete = run_complete;
-    hooks.step = run_step;
-    hooks.prepare = run_prepare;
-    CHECK(vsr_io_run(n->io, &hooks) == VSR_OK);
-    CHECK(run.app->replies_ok == 3);
-    CHECK(run.stopping && run.closing && !run.app->attached);
-    CHECK(run.steps > 0 && run.prepares > 0 && run.completes == 0);
+    memset(run, 0, sizeof(*run));
+    run->n = n;
+    run->app = app_attach(n, 0, cluster_of(1), 1, 1, VSR_START_NEW);
+    memset(hooks, 0, sizeof(*hooks));
+    hooks->ctx = run;
+    hooks->complete = run_complete;
+    hooks->step = run_step;
+    hooks->prepare = run_prepare;
+    hooks->refused = run_refused;
+    return n;
+}
+
+/* Runs the node until the replica has answered its three requests and the
+ * engine is closed, then deinits it; the world stays for the checks. */
+static void run_close(struct run_ctx *run, struct vsr_io_hooks *hooks)
+{
+    struct node *n = run->n;
+    struct vsr_io_stats stats;
+
+    CHECK(vsr_io_run(n->io, hooks) == VSR_OK);
+    CHECK(run->app->replies_ok == 3);
+    CHECK(run->stopping && run->closing && !run->app->attached);
+    CHECK(run->steps > 0 && n->wrap.prepares > 0 && run->completes == 0);
+    CHECK(run->refused == 0);
+    vsr_io_get_stats(n->io, &stats);
+    CHECK(stats.failure == 0 && stats.waiting == 0);
     CHECK(node_closed(n));
     CHECK(vsr_io_deinit(n->io) == VSR_OK);
     n->open = false;
-    /* Without hooks: an executor error ends the loop with its errno (on
-     * an engine with nothing in flight: after a failed submission the
-     * engine cannot know which of its records the kernel took), and a
-     * closed engine returns at once. */
+}
+
+static void test_run(void)
+{
+    struct run_ctx run;
+    struct vsr_io_hooks hooks;
+    struct vsr_io_options options;
+    struct vsr_io_stats stats;
+    struct node *n;
+
+    n = run_open(&run, &hooks, 17);
+    run_close(&run, &hooks);
+    CHECK(n->wrap.calls_count == 0);
+    world_close();
+    /* Without hooks: a programming errno ends the loop and stays the
+     * engine's failure (on an engine with nothing in flight: after it the
+     * engine cannot know which of its records the kernel took). A closed
+     * engine returns it at once. */
+    world_open(1, 17);
     options = engine_options(&world.node[0]);
     options.listen_count = 0;
     n = node_open_with(0, &options);
     n->ex.ops = &blocking_ops;
     n->ex.ctx = &n->wrap;
     n->io->ex = n->ex;
-    n->wrap.fail_submit = -EIO;
-    CHECK(vsr_io_run(n->io, NULL) == -EIO);
+    wrap_fail(&n->wrap, -EINVAL, 1, 0);
+    CHECK(vsr_io_run(n->io, NULL) == -EINVAL);
+    vsr_io_get_stats(n->io, &stats);
+    CHECK(stats.failure == -EINVAL && stats.waiting == 0);
+    CHECK(n->wrap.calls_count == 1 && n->wrap.calls[0].rc == -EINVAL);
     CHECK(PURE(n, vsr_io_close(n->io)) == VSR_OK);
-    CHECK(vsr_io_run(n->io, NULL) == VSR_OK);
+    CHECK(vsr_io_run(n->io, NULL) == -EINVAL);
+    CHECK(n->wrap.calls_count == 1);
     CHECK(vsr_io_deinit(n->io) == VSR_OK);
     n->open = false;
     world_close();
+}
+
+/* The rule of include/vsr-io.h for a refused submission, over its first
+ * batch (the engine's PROVIDE last): ENOMEM three times in a row, nothing
+ * taken. Each refusal is followed by one call with no records, want 1 and
+ * the engine's backoff for that many refusals; the next call with records
+ * carries the same records in the same order, with neither prepare between
+ * them; a shortage is never shown; the replica answers as test_run's. */
+static void test_run_shortage(void)
+{
+    struct run_ctx run;
+    struct vsr_io_hooks hooks;
+    struct node *n = run_open(&run, &hooks, 41);
+    const struct wrap *w = &n->wrap;
+    uint64_t provide = vsr_io_engine_provide_user_data(n->io);
+    bool provided = false;
+
+    wrap_fail(&n->wrap, -ENOMEM, 3, 0);
+    run_close(&run, &hooks);
+    CHECK(w->calls_count >= 8);
+    for (uint32_t i = 0; i < 3; ++i) {
+        const struct wrap_call *refused = &w->calls[2 * i];
+        const struct wrap_call *wait = &w->calls[2 * i + 1];
+
+        CHECK(refused->count == w->refused_count);
+        CHECK(refused->rc == -ENOMEM && refused->taken == 0);
+        CHECK(wait->count == 0 && wait->want == 1 && wait->rc == 0);
+        CHECK(wait->deadline ==
+              refused->now + vsr_io_engine_backoff(n->io, i + 1));
+        CHECK(refused->waiting == 0 && wait->waiting == 0);
+        CHECK(refused->prepares == w->calls[0].prepares);
+        CHECK(wait->prepares == w->calls[0].prepares);
+    }
+    CHECK(w->calls[6].rc == 0 && w->calls[6].prepares == w->calls[0].prepares);
+    CHECK(w->calls[7].prepares > w->calls[0].prepares);
+    for (uint32_t i = 0; i < w->refused_count; ++i) {
+        provided = provided || w->refused[i].user_data == provide;
+    }
+    CHECK(provided);
+    CHECK(w->offered_count == w->refused_count);
+    CHECK(memcmp(w->offered, w->refused,
+                 (size_t)w->refused_count * sizeof(w->refused[0])) == 0);
+    world_close();
+}
+
+/* EAGAIN after a prefix that ends at a chain's end: the next call with
+ * records carries exactly those after it, less the PROVIDE, which ran. */
+static void test_run_prefix(void)
+{
+    struct run_ctx run;
+    struct vsr_io_hooks hooks;
+    struct node *n = run_open(&run, &hooks, 43);
+    const struct wrap *w = &n->wrap;
+    uint32_t taken;
+
+    wrap_fail(&n->wrap, -EAGAIN, 1, 1);
+    run_close(&run, &hooks);
+    CHECK(w->calls_count >= 3);
+    taken = w->calls[0].taken;
+    CHECK(w->calls[0].rc == -EAGAIN && taken >= 1);
+    CHECK((w->refused[taken - 1].flags & VSR_IO_SQE_LINK) == 0);
+    CHECK(w->refused[w->refused_count - 1].opcode == VSR_IO_SQE_PROVIDE);
+    CHECK(w->refused[w->refused_count - 1].user_data ==
+          vsr_io_engine_provide_user_data(n->io));
+    CHECK(taken + 1 < w->refused_count);
+    CHECK(w->calls[1].count == 0 && w->calls[2].rc == 0);
+    CHECK(w->offered_count == w->refused_count - taken - 1);
+    CHECK(memcmp(w->offered, w->refused + taken,
+                 (size_t)w->offered_count * sizeof(w->refused[0])) == 0);
+    world_close();
+}
+
+/* An environment errno is shown while calls are refused, and cleared by
+ * the call that takes every record. */
+static void test_run_environment(void)
+{
+    struct run_ctx run;
+    struct vsr_io_hooks hooks;
+    struct node *n = run_open(&run, &hooks, 47);
+    const struct wrap *w = &n->wrap;
+
+    wrap_fail(&n->wrap, -EADDRINUSE, 2, 0);
+    run_close(&run, &hooks);
+    CHECK(w->calls_count >= 6);
+    CHECK(w->calls[0].rc == -EADDRINUSE && w->calls[0].waiting == 0);
+    for (uint32_t i = 1; i <= 4; ++i) {
+        CHECK(w->calls[i].waiting == EADDRINUSE);
+    }
+    CHECK(w->calls[2].rc == -EADDRINUSE && w->calls[4].rc == 0);
+    CHECK(w->calls[4].count == w->refused_count);
+    CHECK(w->calls[5].waiting == 0);
+    world_close();
+}
+
+/* The refused hook over a node with one stream: of two STREAM_OPENs in one
+ * step, the second finds no free stream and reaches the hook with ELIMIT,
+ * then is dropped and counted. A NULL hook drops and counts it alike. */
+struct refusing {
+    struct node *n;
+    struct vsr_io_stream_open open;
+    uint32_t steps;
+    bool closing;
+    uint32_t refused;
+    struct vsr_io_event event;
+    int status;
+};
+
+static uint32_t refusing_step(void *ctx, const struct vsr_io_op *ops,
+                              uint32_t count, struct vsr_io_event *events,
+                              uint32_t capacity)
+{
+    struct refusing *r = ctx;
+
+    for (uint32_t i = 0; i < count; ++i) {
+        app_op(r->n, &ops[i]);
+    }
+    if (++r->steps == 1) {
+        CHECK(capacity >= 2);
+        for (uint32_t i = 0; i < 2; ++i) {
+            memset(&events[i], 0, sizeof(events[i]));
+            events[i].kind = VSR_IO_EVENT_STREAM_OPEN;
+            events[i].event.id = 11 + i;
+            events[i].event.data = &r->open;
+            events[i].event.lease = 1;
+        }
+        return 2;
+    }
+    /* The opened stream ends first (its node has no engine), so that the
+     * close finds nothing in flight. */
+    if (!r->closing && r->n->stream_ends > 0) {
+        r->closing = true;
+        CHECK(PURE(r->n, vsr_io_close(r->n->io)) == VSR_OK);
+    }
+    return 0;
+}
+
+static void refusing_refused(void *ctx, const struct vsr_io_event *event,
+                             int status)
+{
+    struct refusing *r = ctx;
+
+    r->refused++;
+    r->event = *event;
+    r->status = status;
+}
+
+static void test_run_refused_hook(void)
+{
+    static const unsigned char request[] = "limit";
+
+    for (uint32_t with_hook = 0; with_hook < 2; ++with_hook) {
+        struct refusing r;
+        struct vsr_io_hooks hooks;
+        struct vsr_io_options options;
+        struct vsr_io_address address;
+        struct node *n;
+
+        world_open(2, 53);
+        options = engine_options(&world.node[0]);
+        options.limits.streams = 1;
+        n = node_open_with(0, &options);
+        n->ex.ops = &blocking_ops;
+        n->ex.ctx = &n->wrap;
+        n->io->ex = n->ex;
+        address = node_address(1);
+        CHECK(PURE(n, vsr_io_node_set(n->io, 2, &address)) == VSR_OK);
+        memset(&r, 0, sizeof(r));
+        r.n = n;
+        r.open.node = 2;
+        r.open.request.data = request;
+        r.open.request.size = sizeof(request);
+        memset(&hooks, 0, sizeof(hooks));
+        hooks.ctx = &r;
+        hooks.step = refusing_step;
+        hooks.refused = with_hook != 0 ? refusing_refused : NULL;
+        CHECK(vsr_io_run(n->io, &hooks) == VSR_OK);
+        CHECK(n->io->events_rejected == 1);
+        if (with_hook != 0) {
+            CHECK(r.refused == 1 && r.status == VSR_ELIMIT);
+            CHECK(r.event.kind == VSR_IO_EVENT_STREAM_OPEN);
+            CHECK(r.event.event.id == 12 && r.event.event.data == &r.open);
+        } else {
+            CHECK(r.refused == 0);
+        }
+        CHECK(node_closed(n));
+        CHECK(vsr_io_deinit(n->io) == VSR_OK);
+        n->open = false;
+        world_close();
+    }
 }
 
 /* -------------------------------------------------------------------------
@@ -4932,6 +5276,10 @@ int main(int argc, char **argv)
     RUN(test_stale_completions);
     RUN(test_external);
     RUN(test_run);
+    RUN(test_run_shortage);
+    RUN(test_run_prefix);
+    RUN(test_run_environment);
+    RUN(test_run_refused_hook);
     RUN(test_small_ring);
     RUN(test_stream_timers);
     RUN(test_redial);
