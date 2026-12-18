@@ -33,7 +33,12 @@
 #define IOC_HARSH_SLICE (20 * IOC_HARSH_US)
 
 /* What crash_starting waits for before it crashes the member again. */
-enum harsh_at { HARSH_AT_SPAN, HARSH_AT_RECOVERING, HARSH_AT_FETCHING, HARSH_AT_COUNT };
+enum harsh_at {
+    HARSH_AT_SPAN,
+    HARSH_AT_RECOVERING,
+    HARSH_AT_FETCHING,
+    HARSH_AT_COUNT
+};
 
 static const char *state_name(uint32_t state)
 {
@@ -74,8 +79,7 @@ static bool in_window(uint32_t index)
     const struct iow_app *app = ioc.member[index].app;
     bool made;
 
-    if (!ioc_up(index) ||
-        app->replica->store.state != VSR_IO_STORE_READY) {
+    if (!ioc_up(index) || app->replica->store.state != VSR_IO_STORE_READY) {
         return false;
     }
     made = app->options.core.start_mode == VSR_START_NEW ||
@@ -117,9 +121,9 @@ static bool outage_allowed(void)
     }
     for (uint32_t i = 0; i < ioc.members; ++i) {
         const struct ioc_member *m = &ioc.member[i];
-        bool ready = m->ready_once ||
-                     (ioc_up(i) && m->app->replica->store.state ==
-                                       VSR_IO_STORE_READY);
+        bool ready =
+            m->ready_once ||
+            (ioc_up(i) && m->app->replica->store.state == VSR_IO_STORE_READY);
 
         up += ioc_up(i) ? 1u : 0u;
         owing += m->owes || (ioc_up(i) && !ready) ? 1u : 0u;
@@ -265,6 +269,5 @@ static void harsh_configure(void)
                ioc.faults.disk.unsynced_keep_ppm);
 }
 
-const struct ioc_family ioc_harsh = {"harsh",   IOC_HARSH, harsh_configure,
-                                     harsh_weight, harsh_act, NULL,
-                                     NULL};
+const struct ioc_family ioc_harsh = {
+    "harsh", IOC_HARSH, harsh_configure, harsh_weight, harsh_act, NULL, NULL};
