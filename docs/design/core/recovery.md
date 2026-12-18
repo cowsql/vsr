@@ -2,7 +2,7 @@
 
 Covers: nothing; [transition.md](transition.md) covers the module's files and links this doc.
 Contract: `include/vsr.h`; docs/protocol.md "Restart and persistence", "Messages from before a crash", "Epoch handoff and witnesses"
-Tests: `tests/integration/view_change_edges.c`, `tests/integration/full_log.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/admitted_recovery.c`, `tests/regression/witness_recovery.c`, `tests/regression/restart_without_refill.c`
+Tests: `tests/integration/view_change_edges.c`, `tests/integration/full_log.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/admitted_recovery.c`, `tests/regression/witness_recovery.c`, `tests/regression/restart_without_refill.c`, `tests/regression/recovery_below_view.c`
 
 ## Purpose
 

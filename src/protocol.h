@@ -195,6 +195,9 @@ struct vsr_protocol {
     bool application_busy;
     bool results_pending;
     bool replay;
+    /* A start from a recovered store whose move hasn't come yet: the store
+     * doesn't say whether truncate_sequence or a move was lost. */
+    bool start_move;
     bool checkpoint_requested;
     bool room_failed;
     bool stopped;

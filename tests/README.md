@@ -301,5 +301,4 @@ of `src/protocol.c` as a `known` set by every entry the merge takes, whatever
 its request number, is found by no seed from 1 to 200 of profile 268, 200
 actions (I8 would name the `INVALID`).
 `tests/regression/matching_retry_after_eviction`, which scripts the schedule,
-catches it. Of those seeds 29 and 79 fail I6, with the bug put back or not:
-`docs/design/open/recovery-refuses-lower-view.md`.
+catches it.

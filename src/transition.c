@@ -132,6 +132,8 @@ struct vsr_transition {
     struct vsr_nonce view_nonce;
     uint64_t best_source;
     uint64_t committed_floor;
+    /* The highest view of this epoch that a RECOVERY_RESPONSE told this run of,
+     * zero before any did. It outlives the round. */
     uint64_t highest_view;
     uint64_t retry_at;
     uint64_t election_at;
@@ -676,7 +678,6 @@ static void begin_recovery(struct vsr *v)
     t->enabled = true;
     t->round = ROUND_RECOVERY;
     t->quorum_recovery = true;
-    t->highest_view = v->status.view;
     v->status.state = VSR_STATE_RECOVERING;
     p->hard_dirty = true;
     t->retry_at = v->time_set ? v->now : VSR_NO_DEADLINE;
@@ -1838,6 +1839,14 @@ static bool recovery_poll(struct vsr *v)
         t->peers[index].recovered && t->best_present &&
         t->best_source == primary && t->best.view == t->highest_view &&
         prefix_held(v, t->best.checkpoint)) {
+        /* q members answered from below the stored view, so no vote cast there
+         * before the crash can count any more. */
+        if (t->highest_view < v->status.view) {
+            v->status.view = t->highest_view;
+            v->status.primary = primary;
+            p->hard_dirty = true;
+            vsr_changed(v);
+        }
         select_best(v, TARGET_RECOVERY, true);
         return true;
     }
@@ -2161,6 +2170,9 @@ static void receive_discovery(struct vsr *v, const struct vsr_message *message,
     }
 }
 
+/* Every response counted in a round is from the highest view told. That may be
+ * below the stored view, which this replica may have called alone, but not below
+ * its last normal view, which was established. */
 static void receive_recovery_response(struct vsr *v,
                                       const struct vsr_message *message,
                                       uint32_t sender, uint32_t lease)
@@ -2170,7 +2182,7 @@ static void receive_recovery_response(struct vsr *v,
     const struct vsr_recovery *response = message->body;
     if (t->round != ROUND_RECOVERY || t->target.active ||
         !vsr_nonce_equal(response->nonce, t->recovery_nonce) ||
-        message->view < v->status.view)
+        message->view < t->highest_view || message->view < p->last_normal_view)
         return;
     uint64_t primary = vsr_primary(&p->current, message->view);
     if ((message->from == primary) != (response->state != NULL))
@@ -2181,10 +2193,18 @@ static void receive_recovery_response(struct vsr *v,
          response->state->last_normal_view != message->view))
         return;
     if (message->view > t->highest_view) {
-        v->status.view = message->view;
-        v->status.primary = primary;
-        begin_recovery(v);
-        return;
+        bool restart = message->view > v->status.view;
+        for (uint32_t i = 0; i < p->current.count; i++)
+            restart |= t->peers[i].recovered;
+        t->highest_view = message->view;
+        if (message->view > v->status.view) {
+            v->status.view = message->view;
+            v->status.primary = primary;
+        }
+        if (restart) {
+            begin_recovery(v);
+            return;
+        }
     }
     t->peers[sender].recovered = true;
     t->peers[sender].stored = message->number;
@@ -2778,6 +2798,11 @@ bool vsr_transition_storing(const struct vsr *v)
     return target->active &&
            (target->phase == TARGET_COMPARE || target->phase == TARGET_APPEND ||
             target->compare_id != 0);
+}
+
+bool vsr_transition_starves(const struct vsr *v)
+{
+    return target_starves(v);
 }
 
 bool vsr_transition_recovery_owed(const struct vsr *v)
