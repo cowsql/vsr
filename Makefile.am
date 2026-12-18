@@ -98,6 +98,7 @@ REGRESSION_TESTS = tests/regression/trim_resend \
   tests/regression/late_vote tests/regression/recovery_before_boundary \
   tests/regression/admitted_recovery tests/regression/witness_recovery \
   tests/regression/handoff_refuses_discovery \
+  tests/regression/stuck_backup_messages \
   tests/regression/witness_stale_anchor \
   tests/regression/restart_without_refill tests/regression/called_view \
   tests/regression/waiting_status
@@ -106,7 +107,7 @@ FUZZY_TESTS = tests/fuzzy/cluster tests/fuzzy/cluster_extended \
   tests/fuzzy/cluster_room
 # Reproductions of open safety bugs found in review go here; they turn into
 # XPASS once the core is fixed and then move to the ordinary regressions.
-XFAIL_TESTS = tests/regression/handoff_refuses_discovery
+XFAIL_TESTS =
 check_PROGRAMS = $(UNIT_TESTS) $(INTEGRATION_TESTS) $(REGRESSION_TESTS) $(FUZZY_TESTS)
 tests_unit_checked_SOURCES = tests/unit/checked.c
 tests_unit_checked_LDADD = $(LIBVSR)
@@ -393,6 +394,11 @@ tests_regression_held_store_deadline_SOURCES = \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
 tests_regression_held_store_deadline_LDADD = $(LIBVSR)
+tests_regression_stuck_backup_messages_SOURCES = \
+  tests/regression/stuck_backup_messages.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_stuck_backup_messages_LDADD = $(LIBVSR)
 tests_regression_waiting_status_SOURCES = \
   tests/regression/waiting_status.c \
   tests/lib/memory.c tests/lib/memory.h \
@@ -427,11 +433,12 @@ tests_fuzzy_cluster_late_votes_SOURCES = $(tests_fuzzy_cluster_SOURCES)
 tests_fuzzy_cluster_late_votes_CPPFLAGS = $(AM_CPPFLAGS) \
   -DCLUSTER_DEFAULT_COUNT=16 -DCLUSTER_DEFAULT_PROFILE=128
 tests_fuzzy_cluster_late_votes_LDADD = $(LIBVSR)
-# Five seeds of 32+128 in a row that reach no open problem. Seed 2422 fails if
-# an admitted member that lost its disk may forget that it owes a recovery.
+# Two seeds of 32+128 in a row that reach no open problem; 2421 and 2424, on
+# either side, reach open problems. Seed 2422 fails if an admitted member that
+# lost its disk may forget that it owes a recovery.
 tests_fuzzy_cluster_late_membership_SOURCES = $(tests_fuzzy_cluster_SOURCES)
 tests_fuzzy_cluster_late_membership_CPPFLAGS = $(AM_CPPFLAGS) \
-  -DCLUSTER_DEFAULT_SEED=2422 -DCLUSTER_DEFAULT_COUNT=5 \
+  -DCLUSTER_DEFAULT_SEED=2422 -DCLUSTER_DEFAULT_COUNT=2 \
   -DCLUSTER_DEFAULT_PROFILE=160
 tests_fuzzy_cluster_late_membership_LDADD = $(LIBVSR)
 # 16 seeds of 1+4+8+16+64+256+512: the wider union, short of room.

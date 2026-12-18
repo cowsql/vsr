@@ -1434,18 +1434,23 @@ static int normal_message(struct vsr *v, const struct vsr_message *m,
     }
     if (m->type != VSR_MSG_PREPARE)
         return VSR_OK;
+    /* A PREPARE of the view's primary shows it alive, whatever this replica
+     * takes of it (decisions/messages-dropped-not-refused). */
+    p->election_at = vsr_after(v, v->options.view_timeout_ns);
     const struct vsr_prepare *prepare = m->body;
     uint64_t first = prepare->batch.entries[0].op;
     if (first > p->log_end)
         return VSR_OK;
-    /* Only the new entries that fit are taken. The primary sends the rest again
-     * after retry_ns, from the position this replica acknowledges. */
+    /* Only the new entries that fit are taken, in the store and in the cache.
+     * The primary sends the rest again after retry_ns, from the position this
+     * replica acknowledges. */
     const uint64_t room = entries_left(v), known_end = p->log_end;
     uint64_t end = first + prepare->batch.count;
-    const bool cut = end > known_end && end - known_end > room;
+    bool cut = end > known_end && end - known_end > room;
     if (cut)
         end = known_end + room;
-    /* Admission is atomic: verify every replacement and cache slot before pins. */
+    /* Verify every replacement before anything is pinned, and cut at the first
+     * new entry whose cache slot holds an entry not yet stored. */
     for (uint32_t i = 0; i < prepare->batch.count; ++i) {
         const struct vsr_entry *entry = &prepare->batch.entries[i];
         if (entry->op >= end)
@@ -1459,8 +1464,11 @@ static int normal_message(struct vsr *v, const struct vsr_message *m,
             continue;
         s = &p->log[(entry->op - 1) % v->options.limits.log_cache_entries];
         if (s->used &&
-            (s->sequence == 0 || s->sequence > v->status.stored_sequence))
-            return VSR_AGAIN;
+            (s->sequence == 0 || s->sequence > v->status.stored_sequence)) {
+            end = entry->op;
+            cut = true;
+            break;
+        }
     }
     for (uint32_t i = 0; i < prepare->batch.count; ++i) {
         const struct vsr_entry *entry = &prepare->batch.entries[i];
@@ -1485,7 +1493,6 @@ static int normal_message(struct vsr *v, const struct vsr_message *m,
     if (cut)
         p->cut_until = vsr_after(v, v->options.view_timeout_ns);
     p->peers[p->self].heartbeat = true;
-    p->election_at = vsr_after(v, v->options.view_timeout_ns);
     return VSR_OK;
 }
 

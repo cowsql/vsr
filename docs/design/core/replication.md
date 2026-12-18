@@ -2,7 +2,7 @@
 
 Covers: `src/protocol.c`, `src/protocol.h`
 Contract: `include/vsr.h`; docs/design/model.md "Replication and recovery", "Storage and application state", "Client and read semantics", "Memory, scheduling, and failure"; docs/protocol.md "Authority and quorums", "Preparation and view change", "Restart and persistence"; docs/vsr-api.md "Driving the core", "Requests, replies, and reads", "Indexed storage"
-Tests: `tests/unit/inline_members.c`, `tests/integration/replication.c`, `tests/integration/normal_contract.c`, `tests/integration/clients.c`, `tests/integration/room.c`, `tests/integration/failures.c`, `tests/integration/lifecycle.c`, `tests/regression/lagging_reload.c`, `tests/regression/load_across_epochs.c`, `tests/regression/pressure_reload.c`, `tests/regression/trim_resend.c`, `tests/regression/reply_restore.c`, `tests/regression/restore_client_load.c`, `tests/regression/view_change_minimum.c`, `tests/regression/dead_backup_apply.c`, `tests/regression/waiting_status.c`, `tests/fuzzy/cluster.c`
+Tests: `tests/unit/inline_members.c`, `tests/integration/replication.c`, `tests/integration/normal_contract.c`, `tests/integration/clients.c`, `tests/integration/room.c`, `tests/integration/failures.c`, `tests/integration/lifecycle.c`, `tests/regression/lagging_reload.c`, `tests/regression/load_across_epochs.c`, `tests/regression/pressure_reload.c`, `tests/regression/trim_resend.c`, `tests/regression/reply_restore.c`, `tests/regression/restore_client_load.c`, `tests/regression/view_change_minimum.c`, `tests/regression/dead_backup_apply.c`, `tests/regression/stuck_backup_messages.c`, `tests/regression/waiting_status.c`, `tests/fuzzy/cluster.c`
 
 ## Purpose
 
@@ -55,8 +55,9 @@ rules in [docs/vsr-api.md](../../vsr-api.md) "Indexed storage".
 2. **An unstored entry keeps its slot.** Entry `op` lives only in log slot
    `(op - 1) % log_cache_entries`. A slot whose entry has no transaction yet
    (`sequence == 0`) or whose transaction is not yet stored
-   (`sequence > stored_sequence`) is never evicted or replaced. A proposal,
-   an admitted PREPARE or a log load that needs such a slot waits. Three
+   (`sequence > stored_sequence`) is never evicted or replaced. A proposal
+   or a log load that needs such a slot waits; a PREPARE's entry that needs
+   one is not taken. Three
    releases do not ask whether an entry is stored: `vsr_protocol_log_clear`
    dropping a suffix the transition module discards, the checkpoint module
    dropping the prefix below a restored checkpoint, and `vsr_protocol_stop`.
@@ -222,13 +223,16 @@ position. A COMMIT does not move `retry_at`.
 
 A backup admits a PREPARE (`normal_message`) only in NORMAL, from the
 primary of its current epoch and view, and the cluster's; admission does not
-wait for readiness. A batch starting beyond `log_end` is ignored; the retry
-brings the gap. Admission is atomic: a cached entry that differs fences the
-replica (invariant 3), and an entry at or beyond `log_end` whose slot holds
-an unstored entry makes the whole message `VSR_AGAIN` before anything is
-pinned. Of the entries at or beyond `log_end` it takes only as many as there is
-room for, and drops the rest; its acknowledgment then makes the primary send
-them again. Admitted entries extend `log_end` and pin the message's lease, and
+wait for readiness. Every such PREPARE re-arms the election deadline, whatever
+the backup takes of it. A batch starting beyond `log_end` is then ignored; the
+retry brings the gap. A cached entry that differs fences the replica
+(invariant 3) before anything is pinned. Of the entries at or beyond `log_end`
+it takes only as many as there is room for, and only up to the first whose
+cache slot holds an unstored entry; it drops the rest, and the message is
+consumed all the same
+([decisions/messages-dropped-not-refused](../decisions/messages-dropped-not-refused.md)).
+Its acknowledgment then makes the primary send them again. Admitted entries
+extend `log_end` and pin the message's lease, and
 those that are not no-ops enter the client cache as known requests; entries
 below `log_end` are skipped. An
 admitted entry whose lease cannot be retained fences the replica
@@ -236,7 +240,7 @@ admitted entry whose lease cannot be retained fences the replica
 backup's APPEND does not wait for a batch. A higher `committed`, cut at
 `log_end - 1`, raises `desired_commit` and marks the hard state dirty, and every PREPARE that
 passes these checks, even one whose entries all lie below `log_end`,
-re-arms the election deadline and marks a PREPARE_OK due. Dropping entries sets
+marks a PREPARE_OK due. Dropping entries sets
 `cut_until` `view_timeout_ns` ahead. Until then a message past the log's end
 starts no catch-up (`vsr_protocol_cut`,
 [decisions/dropped-entries-are-no-gap](../decisions/dropped-entries-are-no-gap.md)).
@@ -482,8 +486,9 @@ Transient outcomes are retried, never fenced:
   next poll issues it again.
 - A refused emission, a full scoreboard slot, a missing operation slot or a
   hold refused for resources leaves the state unchanged; a later poll retries.
-- An input that cannot be admitted (no free route, an unstored slot for a
-  PREPARE) returns `VSR_AGAIN` before it is retained.
+- A REQUEST or CLIENT_QUERY with no free route returns `VSR_AGAIN` before it
+  is retained. A PREPARE whose new entries find no free cache slot is
+  consumed and cut there (decisions/messages-dropped-not-refused).
 
 `src/core.c` fences failed STORE and SYNC (STORAGE), failed APPLY
 (APPLICATION), a failed SNAPSHOT_INSTALL (SNAPSHOT if CORRUPT, APPLICATION

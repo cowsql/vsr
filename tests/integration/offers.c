@@ -301,11 +301,12 @@ static void eviction(uint32_t transfers)
     finish(&f);
 }
 
-/* "temporary resource pressure returns AGAIN without consuming it" and
- * "Unconsumed events transfer nothing": with one transfer slot busy serving
- * an indexed read, a second range request is not consumed and keeps its
- * lease; it is admitted once the first response is out. Likewise a discovery
- * cannot displace the only offer while a send still references it. */
+/* A fetch the server can't take now is consumed and dropped, never refused
+ * (decisions/messages-dropped-not-refused): with one transfer slot busy
+ * serving an indexed read, a second range request is consumed with no reply
+ * and its lease released; asked again once the first response is out, it is
+ * served. Likewise a discovery that can't displace the only offer while a send
+ * still references it is dropped, and served when asked again. */
 static void saturation(void)
 {
     struct fixture f = create(1, true);
@@ -318,9 +319,10 @@ static void saturation(void)
     const size_t leases = mem_node_leases(f.node);
     const struct vsr_revision revision = {{1, 1}, offer.sequence};
     struct mem_step step = fetch(&f, VSR_MSG_GET_STATE, revision, 1, 2);
-    CHECK(step.result == VSR_AGAIN && step.consumed == 0);
-    CHECK((step.flags & VSR_UPDATE_INPUT_BLOCKED) != 0);
+    CHECK(step.result == VSR_OK && step.consumed == 1);
+    CHECK((step.flags & VSR_UPDATE_INPUT_BLOCKED) == 0);
     CHECK(mem_node_leases(f.node) == leases);
+    CHECK(mem_cluster_messages(f.cluster) == 0);
     CHECK(mem_node_complete(f.node, find(f.node, VSR_OP_LOAD), VSR_IO_OK));
     const struct response first = take(&f);
     CHECK(first.type == VSR_MSG_NEW_STATE && first.nonce == f.nonce - 1);
@@ -342,9 +344,12 @@ static void saturation(void)
     drive(&f, VSR_OP_SEND);
     CHECK(status(f.node).committed == 2);
     const struct vsr_revision zero = {{0, 0}, 0};
+    const size_t pinned = mem_node_leases(f.node);
     step = fetch(&f, VSR_MSG_GET_STATE, zero, 0, 0);
-    CHECK(step.result == VSR_AGAIN && step.consumed == 0);
-    CHECK((step.flags & VSR_UPDATE_INPUT_BLOCKED) != 0);
+    CHECK(step.result == VSR_OK && step.consumed == 1);
+    CHECK((step.flags & VSR_UPDATE_INPUT_BLOCKED) == 0);
+    CHECK(mem_node_leases(f.node) == pinned);
+    CHECK(mem_cluster_messages(f.cluster) == 0);
     CHECK(mem_node_complete(f.node, find(f.node, VSR_OP_SEND), VSR_IO_OK));
     const struct response held = take(&f);
     CHECK(held.log_end == 2);

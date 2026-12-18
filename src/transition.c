@@ -800,8 +800,10 @@ static int receive_fetch(struct vsr *v, const struct vsr_message *message)
         if (t->servers[i].phase == SERVER_FREE)
             slot = i;
     }
+    /* A fetch this replica can't serve now is dropped: the fetching replica
+     * asks again after retry_ns (decisions/messages-dropped-not-refused). */
     if (slot == VSR_INDEX_NONE)
-        return VSR_AGAIN;
+        return VSR_OK;
     bool discovery = request->revision.sequence == 0;
     /* A discovery offer endorses the sender's history as a NORMAL one in the
      * offered view: a catch-up, warm-up, or epoch transfer installs it and
@@ -827,7 +829,7 @@ static int receive_fetch(struct vsr *v, const struct vsr_message *message)
     if (unavailable)
         offer = offer_current(v);
     if (offer == VSR_INDEX_NONE)
-        return VSR_AGAIN;
+        return VSR_OK;
     t->enabled = true;
     struct state_server *server = &t->servers[slot];
     server->request = *request;

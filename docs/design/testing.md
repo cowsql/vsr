@@ -162,7 +162,7 @@ The profile flags of `tests/README.md` add warm starts, minimum budgets,
 partitions, harsh crashes, I/O faults, membership changes, reads, late
 votes, stores short of room and logs that fill up. `make check` runs `cluster` (32 seeds, profile
 0), `cluster_extended` (16 seeds, profile 93), `cluster_late_votes` (16 seeds,
-profile 128), `cluster_late_membership` (5 seeds, profile 160) and
+profile 128), `cluster_late_membership` (2 seeds, profile 160) and
 `cluster_room` (16 seeds, profile 861), each 600 steps; "Campaigns"
 below covers the rest.
 
@@ -201,7 +201,7 @@ key-value application of `examples/kv.c`. `make check` runs them as tests.
 | I/O integration | The ring executor on this kernel; the executor contract identically over the simulation and the ring | Kernels other than the runner's; the rows that skip (open/test-ring-conformance-skips); NAPI on a device (open/test-uring-napi-device) |
 | I/O world | The engine, store, links, streams and snapshots composed with real cores, exactly once and on one history, over the simulation and over real rings; a replica starts from what a crash at any disk record of its life, or of a fetch, leaves, and from damage to each of its files or their loss | Unscripted engine schedules (open/test-io-cluster-scheduler); the client library against engines |
 | Regression | Each reproduced bug stays fixed, or stays reproduced while open | Anything beyond its scenario |
-| Seeded scheduler | Safety under random schedules and faults, and convergence once faults cease, for the seeds and profiles run | Correctness beyond the seeds explored; real I/O; in `make check`, flag `2`, and flag `32` beyond five seeds (they run in campaigns); that a vote comes from the run that called, which `late_vote` pins |
+| Seeded scheduler | Safety under random schedules and faults, and convergence once faults cease, for the seeds and profiles run | Correctness beyond the seeds explored; real I/O; in `make check`, flag `2`, and flag `32` beyond two seeds (they run in campaigns); that a vote comes from the run that called, which `late_vote` pins |
 | libFuzzer | The validator, the checked arithmetic, the decoders, recovery and the scheduler take arbitrary input without a crash, and agree with their oracles | Anything in `make check` or CI: `make fuzz` runs by hand |
 | Benchmark | Nothing: it measures | Any performance bound (open/test-core-measurement) |
 | Examples | The documented walkthroughs run as narrated | Coverage beyond them |

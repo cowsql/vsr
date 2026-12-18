@@ -35,8 +35,8 @@ source needs this very member for that. So neither commits or checkpoints.
 It takes views that a quorum keeps calling for and none wins, a record each,
 as when the third member hears the calls but can't read its disk
 (open/store-failing-read-churns-views). `tests/integration/full_disk.c` doesn't
-reach it: in `reads` the member that can't read admits no message, so the two
-others settle in one view.
+reach it: in `reads` the member that can't read hears the calls, but once the
+third member is back the two others are `NORMAL` in one view and serve.
 
 With a steady view the two stay so without failing, and answer nothing until the
 third member can take entries. That was run in the core's in-memory host only, in

@@ -5,15 +5,17 @@
 
 #include <stdint.h>
 
-/* Reproduces the cause of `tests/fuzzy/cluster 1 1 600 quiet 160`
- * (docs/design/open/handoff-refuses-discovery.md).
+/* A replica in a handoff that can make no offer drops a discovery.
  *
- * A replica that enters an epoch whose boundary it lacks has no offer to give
- * until that boundary is in its own log. It refuses the discovery of another
- * such replica with VSR_AGAIN instead of consuming it. No completion and no
- * deadline of its own lifts the refusal, only a later message: the answer to
- * its own discovery. A host that hands over the messages of a replica in
- * order, as the I/O engine does, never gets to that answer.
+ * Origin: `tests/fuzzy/cluster 1 1 600 quiet 160`. A replica that enters an
+ * epoch whose boundary it lacks has no offer to give until that boundary is in
+ * its own log. It refused the discovery of another such replica with VSR_AGAIN
+ * instead of consuming it. No completion and no deadline of its own lifted the
+ * refusal, only a later message: the answer to its own discovery. A host that
+ * hands over the messages of a replica in order, as the I/O engine does, never
+ * got to that answer. Now the discovery is consumed and dropped
+ * (decisions/messages-dropped-not-refused), and the asking replica's timer
+ * moves it on.
  *
  * Two of five members miss the RECONFIGURE that keeps the same members, and
  * learn the new epoch from its announcement. The network loses the answer to

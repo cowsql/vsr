@@ -172,6 +172,9 @@ completions and feed them back after dispatch; do not call into the core
 reentrantly. On `MORE`, drain before adding requests. If blocked without `MORE`,
 service completions and time rather than repeatedly offering the same request.
 Reorder an adapter queue when a blocked proposal precedes a needed completion.
+A peer MESSAGE that waits on the replica's disk or completions (PREPARE entries
+without a free cache slot, a fetch, a READ_PROBE) is dropped, not refused; its
+sender repeats it.
 Completions, STOP, and lease release retain progress capacity under saturation.
 
 Supply `TIME` regularly, including under sustained traffic. Its ID is monotonic
