@@ -1,6 +1,6 @@
 # Seeded I/O scheduler
 
-Covers: nothing; [testing.md](testing.md) links this doc.
+Covers: `tests/fuzzy/iocluster.c`, `tests/fuzzy/iocluster.h`
 Contract: `tests/README.md` (how to run it); this doc holds its arguments, flags and oracles
 Tests: the program checks itself; make check runs it with its defaults.
 
@@ -52,21 +52,28 @@ those.
 `./tests/fuzzy/iocluster SEED COUNT STEPS [trace|quiet] [PROFILE] [SEEDS]`
 reads as the core scheduler's (`tests/README.md` "Seeded cluster
 scheduler"): `COUNT` runs from `SEED` on, each of `STEPS` actions, under
-`PROFILE`, a sum of the flags below. `trace` prints every action on one line
-with stable node and client indices and the world's time. With `SEEDS`
-(`quiet` required) it runs seeds `SEED..SEED+SEEDS-1`, prints the header and
-replay command of each failing seed and a summary, and exits nonzero on any
-failure. Without arguments it runs what `make check` runs. Each run prints
-its header before it acts: the seed, the profile, the members, `f`, the mode
-and every drawn size, then the replay command
-`./tests/fuzzy/iocluster SEED 1 STEPS trace PROFILE`.
+`PROFILE`, a sum of the flags below. `COUNT` is 1, `STEPS` 200 and `PROFILE`
+0 when left out; the fourth argument is `trace` or `quiet`. `trace` prints
+every action on one line with stable member and client indices after the
+world's time in milliseconds. With `SEEDS` (`quiet` required) it runs seeds
+`SEED..SEED+SEEDS-1`, prints `FAIL` and the header of each failing seed and
+a summary, and exits 1 on any failure. Without arguments it runs what
+`make check` runs: seeds 1, 3, 12 and 14 under profile 0, then under
+profile 1, 200 actions each. A profile with a flag the program doesn't take
+is refused with exit status 2: `32`, `64` and `256` always, and each
+family's flag until its file is in the family table. Each run prints its
+header before it acts: the seed, the profile, the members, `f`, the mode,
+the clients and every drawn size, then the replay command
+`./tests/fuzzy/iocluster SEED 1 STEPS trace PROFILE`; and after its end
+phase a line with what it answered, its crashes and restarts, the highest
+`checkpoint_op` and the world's time.
 
 ### Profile flags
 
 | Flag | Adds |
 | --- | --- |
 | none | Always: requests from drawn clients at drawn members; checkpoints; crashes and restarts of one member at a time, while every other is available; both modes, drawn per seed; sizes drawn within ordinary ranges |
-| `1` | Warm start: 16 committed requests and a published checkpoint before the first action |
+| `1` | Warm start: 16 committed requests and a published checkpoint on every member before the first action, a `CHECKPOINT` hint to each member if the requests published none |
 | `2` | Extremes: block sizes from 512 bytes to 4 KiB, slabs of 16 to 64 KiB, and commands from 64 bytes to the largest one slab carries; one seed in four takes the smallest log, write-behind and limits that attach |
 | `4` | Partitions: cut or heal a pair of nodes, isolate a node, heal all |
 | `8` | Harsh crashes: unsynced blocks and names lost at a crash, crashes in any state and of several members within the budget, under `VSR_DURABLE` outages of the whole group, and crashes soon after a store was created |
@@ -83,20 +90,29 @@ the core scheduler's meanings where those carry over.
 
 1. **Configuration.** In this order: the mode, one each in two; three to
    five members, `f` two with five and one otherwise; the clients, one to
-   the store's `max_clients`; the core limits, the store options (slots,
-   growth, `max_entries`, write-behind, in-flight writes, sync mode, direct
-   I/O, flush interval), the engine limits, the timeouts and a
-   `checkpoint_interval` short enough for checkpoints to come often; then,
-   in flag order, each set flag's own draws. Every drawn configuration
-   attaches: a draw that `vsr_io_layout` or the store check refuses is
-   never made.
-2. **Start.** The world opens with the drawn faults, every node opens, the
+   the store's `max_clients`, 8; the core limits, the store options, the
+   engine limits, the timeouts, a `checkpoint_interval` short enough for
+   checkpoints to come often, and the world's latencies, in the ranges
+   below; then, in the family table's order, each set family's
+   `configure`. The ranges are such that every drawn configuration
+   attaches (`io_world` checks it): no draw is made again.
+2. **Start.** The world opens with `ioc.faults`, every node opens, the
    mesh is made, every member attaches with `VSR_START_NEW` and the group is
-   `NORMAL`; the directory of the stores is synced (`iow_sync_root`).
+   `NORMAL` within 60 s of world time; the directory of the stores is
+   synced (`iow_sync_root`).
 3. **Steps.** Each of `STEPS` actions draws a family, among the set ones
-   with something to do, by its weight, and takes one of its actions. The
-   world then runs for a drawn span of up to a few view timeouts, and the
-   oracles are checked.
+   with something to do, by its weight, and takes one of its actions; the
+   base's weight is 10. The world then runs for a drawn span of 1 ms to
+   three view timeouts, each set family's `tick` runs, and the oracles are
+   checked.
+
+| Draw | Range |
+| --- | --- |
+| Core limits | `input_leases` 16 to 24, `pending_requests` 4 to 16, `batch_entries` 2 to 16, `log_cache_entries` 32 to 64, `client_cache_entries` 8 to 32, `command_bytes` a multiple of 64 from 64 to 1024 (`IOW_COMMAND_MAX`), `message_bytes` from `command_bytes` + 64 to 4096; the others `io_world`'s |
+| Store | the log grows from the smallest to 8 slots, or one in two is fixed at the smallest plus 1 to 3, at most 8; `max_entries` 64 to 256; write-behind 4 to 32 blocks; 1 to 4 writes in flight; `FDATASYNC` or `DSYNC`; direct I/O or not; flush interval 5 to 50 ms; 512-byte blocks |
+| Engine limits | `links` 8 to 12, `link_queue` 4 to 16, `streams` 4 to 6, `stream_window` 2 to 3, `events` 16 to 24, `ops` 16 to 64; `slabs` from what the pool's shares and the replica's lease regions take, plus 4, to 128 slabs of 16 KiB |
+| Timeouts | heartbeat 5 to 20 ms, view timeout 3 to 8 heartbeats, retry 2 to 10 ms, transfer timeout 50 to 200 ms, `checkpoint_interval` 4 to 32 |
+| World | disk latency from 1 µs to 5 to 50 µs, fsync from 1 µs to 20 to 200 µs, network delay from 1 µs to 20 to 200 µs; a crash keeps every unsynced block and name |
 4. **End phase**, below.
 
 ### Clients
@@ -104,10 +120,15 @@ the core scheduler's meanings where those carry over.
 A client has at most one request outstanding. It sends its next number to a
 drawn member, as a command of a drawn size from 64 bytes to the drawn
 `command_bytes`, and sends the same request again, the same number and the
-same bytes, to a drawn member after `NOT_PRIMARY` or `BUSY`, after a drawn
-wait without a reply, and after the member it waits on crashes. An
-`EXECUTED` reply moves it to its next number. A reply status that
-`docs/vsr-api.md` rules out for such a client fails the run.
+same bytes, after `NOT_PRIMARY` or `BUSY` (once `retry_ns` has passed), after
+a wait without a reply, and after the member it waits on crashes. It sends
+to the primary the last reply named, if that member is up, else to a drawn
+member that is up. The wait is drawn at one to four view timeouts with each
+number, and doubles at each resend, up to 32 view timeouts, so that a
+member holding requests unanswered doesn't take every lease of its caller.
+An `EXECUTED` reply moves it to its next number. `OK`, `NOT_PRIMARY` and
+`BUSY` are the replies `docs/vsr-api.md` allows such a client: any other
+status fails the run.
 
 ### Failure budget
 
@@ -130,11 +151,14 @@ they take no state away.
 
 ### Actions
 
-- **Base.** Submit requests from idle clients and resend overdue ones; let
-  the world run for longer; crash a `NORMAL` member while every other is
-  available; restart a member that is down, or whose replica failed, with
-  `VSR_START_RECOVER`; each restarted node fetches checkpoints over a
-  caller stream or not, as drawn.
+- **Base.** By weight: submit requests (8), each idle client beginning one
+  with three chances in four and each client that is due sending its own
+  again; let the world run for two to ten view timeouts (1); crash a
+  member while every member is available, up, `NORMAL`, not failed and
+  owing nothing, and the budget allows it (2); restart a member that is
+  down, or whose replica failed (crashed first), with `VSR_START_RECOVER`
+  (3). Each restarted member fetches checkpoints over a caller stream or
+  not, as drawn.
 - **`4`.** Cut or heal a pair, isolate a node or heal everything
   (`vsr_sim_partition`, `vsr_sim_isolate`).
 - **`8`.** At open, the world's `unsynced_keep_ppm` is drawn below one
@@ -171,16 +195,20 @@ they take no state away.
 After every action:
 
 - **I1 Exactly once.** Every reply to one request carries the same op and
-  result (W3), and no request is executed at two ops of the history.
+  result (W3), no request is executed at two ops of the history (each
+  client's numbers rise along it), and each answer names the op that holds
+  its request.
 - **I2 One history.** Every replica applies in order (W1) and reaches the
-  same digest at every op (W2).
+  same digest at every op (W2), and each member that is up holds the
+  history's digest at the op it applied.
 - **I3 What was flushed survives.** A member started again with no damage
   drawn since its crash recovers its log whole: its store becomes `READY`
-  under `VSR_START_RECOVER` with nothing set aside, and recovers at least
-  the highest `durable` its store status reported at any crash since its
-  last damage. `durable` is the last transaction on media in both modes
-  (`include/vsr-io.h`). A member whose store was never `READY` may find no
-  log.
+  under `VSR_START_RECOVER` with nothing set aside (its store status's
+  `aside_files` is 0), and recovers at least the highest `durable` its
+  store status reported at any crash since its last damage. `durable` is
+  the last transaction on media in both modes (`include/vsr-io.h`). A
+  member whose store was never `READY` may find no log: I3 doesn't check
+  it.
 - **I4 Only damage fails a replica.** A replica's status reports a failure
   only on a member with damage drawn, and only with status `CORRUPT`. A
   start never fails, and no store reports a fatal errno.
@@ -191,9 +219,10 @@ At the end:
 
 - **I6 Convergence.** Within 60 s of world time after the faults stop and
   every member is started again, every member is `NORMAL` in one view and
-  epoch, a request of every client is answered, every member has applied
-  every answered request with the history's digest (W8), and no replica,
-  store or engine reports anything it waits for.
+  epoch, a request of every client is answered (its open one, or a new
+  one), every member has applied every answered request with the
+  history's digest (W8), and no replica, store or engine reports anything
+  it waits for.
 - **I7 One member down.** A drawn member crashes, and requests well over
   `batch_entries`, twice it plus two, are each answered within 60 s of
   world time. The member is started again and I6 holds once more.
@@ -204,7 +233,9 @@ Each set family undoes its faults: partitions heal, the network's faults
 return to none, every disk works with no capacity bound and no hang, and the
 hook's rules and refusals are cleared. Every member that is down, or whose
 replica failed, is started again. I6, then I7, then I6 are checked. A
-failed wait prints every node (`iow_dump_node`) and aborts.
+failed wait checks I1 to I5 first, so that one of them names a cause; else
+it prints every client, every member's status and every node
+(`iow_dump_node`), and aborts.
 
 ### What it finds
 
@@ -212,12 +243,13 @@ Each family is shown to bite by a bug its fixed area once had, put back:
 
 | Put back | Found by |
 | --- | --- |
-| A primary that applies nothing until every member was sent the commitment (decisions/boundary-final-commit) | I7 |
+| A primary that applies nothing until every member was sent the commitment (decisions/boundary-final-commit) | Nothing: a SEND to a crashed member ends with RETRY within `connect_timeout_ns` or `stall_reset_ns`, and the COMMIT sent next lets the primary go on, so I7 sees delay only |
 | A log made without the directory's flush before `READY` (decisions/log-created-aside) | I3, flag `8` |
 | A failed flush whose bytes are not written again (decisions/failed-flush-writes-again) | I3, flag `16` |
 | A shortage on an `ACCEPT` that stops the engine (decisions/errno-classes) | I5, flag `1024` |
 
-The first seed and profile that find each are in `tests/README.md`.
+The first seed and profile that find each, or the seeds that find none,
+are in `tests/README.md`.
 
 ## Edges
 
@@ -225,7 +257,8 @@ The first seed and profile that find each are in `tests/README.md`.
   `io_world`'s public header: its groups, crashes and restarts, its hook's
   rules and refusals, its application's history and reply table, and its
   checks. What it learns of a replica comes from STATUS ops and
-  `vsr_io_replica_status`; of an engine, from `vsr_io_get_stats`.
+  `vsr_io_replica_status`, and whether its store is `READY` from the
+  store's state; of an engine, from `vsr_io_get_stats`.
 - **Simulation** ([sim.md](sim.md)). Faults come from the world's network,
   disk and crash model: per-node disks (`vsr_sim_set_node_disk`), hangs,
   partitions, resets, file damage (`vsr_sim_file_corrupt`).
@@ -237,9 +270,9 @@ The first seed and profile that find each are in `tests/README.md`.
   names the seed and profile; a failed wait of the end phase dumps every
   node first.
 - In campaign mode a `SIGABRT` handler resumes at the next seed after
-  printing the failing seed's header and replay command; the abandoned
-  world leaks, and a campaign with a failure exits 1 without the leak
-  checker.
+  printing `FAIL` and the failing seed's header, whose last line is the
+  replay command; the abandoned world leaks, and a campaign with a failure
+  exits 1 without the leak checker.
 - A seed that fails on a product bug gets an open record naming the
   mechanism, the effect and the replay command
   ([README.md](README.md) "Open problems").
@@ -253,3 +286,8 @@ The first seed and profile that find each are in `tests/README.md`.
 - Only the simulation: real rings run the scripted I/O world tests alone.
 - The history checks the first 8192 ops (W2), and the reply table holds
   4096 requests, which bounds a run's requests.
+- Commands are at most 1024 bytes (`IOW_COMMAND_MAX`) and blocks 512
+  bytes, `io_world`'s.
+- A seed whose drawn `batch_entries` times `command_bytes` is above
+  `message_bytes` may fail I4 (open/core-store-batch-exceeds-record);
+  `make check` runs seeds that don't.

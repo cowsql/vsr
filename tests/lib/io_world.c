@@ -733,6 +733,7 @@ static void store_resize(void)
 
     store_sized(keep.write_behind_bytes);
     iow.store.max_clients = keep.max_clients;
+    iow.store.inflight_writes = keep.inflight_writes;
     iow.store.sync_mode = keep.sync_mode;
     iow.store.direct_io = keep.direct_io;
     iow.store.flush_interval_ns = keep.flush_interval_ns;
