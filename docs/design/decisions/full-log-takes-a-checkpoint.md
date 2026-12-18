@@ -33,8 +33,10 @@ and the bytes that every input leaves free (decisions/capture-deferral-under-pre
 **A transfer that doesn't fit and has nothing to replay or capture** waits
 `retry_ns` for the host and gives its selection up. What holds its log isn't
 committed at the source either. The next round asks after another `retry_ns`, and
-its offer tells what is committed by then. That doesn't end while the source
-needs this very member to commit (open/store-views-fill-log). A primary elect stays until its
+its offer tells what is committed by then. Meanwhile the member moves its
+uncommitted tail to the log's end, which frees the slots behind it, so a source
+that needs this very member to commit gets it in the end
+(decisions/uncommitted-tail-moves). A primary elect stays until its
 election timer runs out: each view it left sooner would cost every member a hard
 state.
 

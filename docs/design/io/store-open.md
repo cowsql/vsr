@@ -350,8 +350,8 @@ starts over, so the status follows an operator who makes room.
 
 ## Known limits
 
-- A replica whose log is whole but full, with nothing to free, fails at each
-  start (open/store-views-fill-log).
+- A replica whose log is whole but full, with nothing to free and a tail it
+  can't move, fails at each start (open/store-views-fill-log).
 - The residual of decisions/durable-floor: damage of the last flushed records
   before their floor is on media reads as a torn tail. The log is then kept
   in use without them, not set aside, and a clients file that only they

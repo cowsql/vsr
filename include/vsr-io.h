@@ -1033,12 +1033,16 @@ int vsr_io_slab_release(struct vsr_io *io, uint16_t id);
  *     (segments - 1) * usable >= reserve + entry
  *
  * so that a log whose checkpoint has freed all it can takes one more entry of
- * the largest size and the next checkpoint. With the limits of the core
- * options, result_bytes and manifest_bytes rounded up to 8, and up(n) for n
- * rounded up to block_bytes:
+ * the largest size and the next checkpoint. Each entry pays for its own record,
+ * for one that stores it again, and for its commitment and its result: a short
+ * replica whose log holds only entries nobody commits stores them again at the
+ * log's end, and the slots behind them free. The entries not yet applied are
+ * at most ((slots - 1) * usable - reserve) / entry, for the slots the file has.
+ * With the limits of the core options, result_bytes and manifest_bytes rounded
+ * up to 8, and up(n) for n rounded up to block_bytes:
  *
  *     record  = up(2072)
- *     entry   = up(2400 + command_bytes) + record + up(2112 + result_bytes)
+ *     entry   = 2 * up(2400 + command_bytes) + record + up(2112 + result_bytes)
  *     reserve = 16 * record + 2 * up(manifest_bytes)
  *     largest = 2072 + message_bytes + 2 * manifest_bytes +
  *               batch_entries * (368 + result_bytes), rounded up to 8
@@ -1047,17 +1051,18 @@ int vsr_io_slab_release(struct vsr_io *io, uint16_t id);
  *
  * With blocks of 4096 bytes, segments of 64 MiB, a message_bytes of 1 MiB, a
  * batch_entries of 64, commands and results of 64 KiB and a manifest of 4 KiB,
- * `usable` is 61819880 bytes, `reserve` 73728 and `entry` 143360: two segments
- * are enough, and each surely takes 431 such entries. Only `segments` counts
- * here, not what max_segments may add: the disk may be full.
+ * `usable` is 61819880 bytes, `reserve` 73728 and `entry` 212992: two segments
+ * are enough, each surely takes 290 such entries, and two hold 289 not yet
+ * applied. Only `segments` counts here, not what max_segments may add: the disk
+ * may be full.
  *
  * A STORE waits for a slot while a growth, a RECLAIM or checkpoint on its way
  * to the media, a running CAPTURE or a queued LOAD can give it one. With none
  * of them, or with more than max_entries ops in the log or trimmed from it but
  * retained by unreclaimed revisions, it fails with FAILED, which fences the
  * replica. What is kept back prevents that, but for a replica whose hard state
- * changes again and again while it can't take a checkpoint, such as one cut off
- * from its group with entries that aren't committed.
+ * changes again and again while it can neither take a checkpoint nor read the
+ * entries it would store again.
  *
  * A disk that is full or fails for now makes a running replica wait, in both
  * durability modes; it never ends it. A write, a flush, a growth, a read of

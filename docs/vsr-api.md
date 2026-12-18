@@ -329,7 +329,7 @@ and transactions in sequence order, regardless of physical write scheduling.
 | Change | Required fields and behavior |
 | --- | --- |
 | `IDENTITY` | `first=0, count=1`; immutable identity, only in transaction 1 |
-| `APPEND` | `first>=1, count>0`; consecutive entries at the current log end |
+| `APPEND` | `first>=1, count>0`; consecutive entries at the current log end, or held ones, unchanged and below the end, stored again: log, end and index stay |
 | `TRUNCATE` | `first>committed, count=0, data=NULL`; remove suffix starting there |
 | `CLIENTS` | `first=0, count>0`; update latest completed client records |
 | `HARD_STATE` | `first=0, count=1`; replace protocol metadata without weakening fences |

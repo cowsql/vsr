@@ -71,7 +71,8 @@ It is a sans-IO planner, like the rest of the I/O layer:
    completes only once `s` is on media.
 10. **The op ring holds the current version of every op in
     `[retained_begin, log_end)` that has one.** The ops a RESTORE skips
-    have none. The versions table holds every version a TRUNCATE removed,
+    have none. The versions table holds every version a TRUNCATE removed
+    or an APPEND of held entries replaced,
     until the applied RECLAIM passes it. A recovered store starts with
     `retained_begin` at `log_begin` and no version.
 11. **What the log brings has a place in the client table**, which takes
@@ -228,8 +229,9 @@ fences.
 The queue then drains from its head while the store is `READY`. A STORE
 is held at the first of these checks that fails:
 
-1. **Versions.** A TRUNCATE may remove more ops than the versions table
-   has free rows (decisions/truncate-waits-for-versions).
+1. **Versions.** A TRUNCATE may remove more ops, or an APPEND of held
+   entries replace more, than the versions table has free rows
+   (decisions/truncate-waits-for-versions).
 2. **Base file.** A RESTORE, or a PUBLISH of a snapshot that is neither
    the latest capture nor the current base, waits for its clients file.
    It does so only when the replica's role after the transaction is FULL
@@ -459,7 +461,7 @@ descriptor against the record's length first, then applies each change:
 
 | Change | Effect |
 | --- | --- |
-| APPEND | An empty change or a zero `first` is `CORRUPT`. Each entry must be the next op at `log_end`. Its op ring slot takes the version; a slot holding another op means an unreclaimed revision still names it: `FAILED`, or a refusal in a recovery. A client's entry links `previous` to the client's retained op, and becomes the retained op. The client entry is created when absent. |
+| APPEND | An empty change or a zero `first` is `CORRUPT`. Each entry must be the next op at `log_end`, or all lie in `[log_begin, log_end)`: then each is stored again (decisions/uncommitted-tail-moves). Its version must name the same client, else `CORRUPT`; it moves to the versions table, the ring takes the new one, and the end and `previous` links stay; `reindexed` is set. Its op ring slot takes the version; a slot holding another op means an unreclaimed revision still names it: `FAILED`, or a refusal in a recovery. A client's entry links `previous` to the client's retained op, and becomes the retained op. The client entry is created when absent. |
 | TRUNCATE | A zero `first`, or one below `log_begin`, is `CORRUPT`. From `log_end - 1` down to `first`, each version moves to the versions table, whose rows the STORE waited for, with `truncated` set to the sequence, and leaves the ring. A client whose retained op it was falls back to `previous` when that op is still current and at or above `log_begin`, else to none. |
 | CLIENTS | An empty change is `CORRUPT`. Per record: a zero id or number is `CORRUPT`. A greater number replaces the client's record; an equal number with another op is `CORRUPT`; a lower number is ignored. |
 | HARD_STATE | Decoded into the hard-state copy. |
@@ -550,7 +552,8 @@ FIXED_BUFFER` into a pool slab (decisions/max-record-bytes):
 - each replica has at most one cold read in flight, of the block-aligned
   range covering its records; it waits for a free slab and executor slot;
 - the batch is cut where the range would pass the slab, leave the
-  segment, or reach a record above the media floor, and a read whose first
+  segment, go back before its first record (an op stored again), or reach
+  a record above the media floor, and a read whose first
   record is above it waits;
 - a base-file read takes a whole slab from the record's block, through
   `base_slot`; it is resolved again when issued, since a PUBLISH or

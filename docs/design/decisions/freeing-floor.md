@@ -6,9 +6,10 @@ Formerly: 35, 78, 111, 112
 A sealed segment slot frees only when every record in it is below the
 freeing floor. The floor is the minimum of:
 
-- the record of the oldest retained entry;
-- the `appended` of every kept version (a version a TRUNCATE removed,
-  kept until RECLAIM passes it);
+- the oldest record of any retained entry: an APPEND of held entries
+  stores lower ops after higher ones (decisions/uncommitted-tail-moves);
+- the `appended` of every kept version (a version a TRUNCATE removed or
+  such an APPEND replaced, kept until RECLAIM passes it);
 - the RECLAIM revision;
 - the client base plus one, but only while a CLIENTS change is above the
   base (decisions/base-files says what the base is);
