@@ -278,8 +278,13 @@ exits nonzero on any failure. Replay one seed with `trace` in place of
 
 `make check` runs only profiles 0, 93, 128, 160 and 861. The campaigns below
 exercise flag `2`, and flag `32` and the others for more seeds and steps,
-outside `make check` to bound its time. Rerun them, from a build directory,
-after a change to the core (`src/*.c`):
+outside `make check` to bound its time. They run by hand, only when a person
+asks for one, and no change needs one to land: [CODING.md](../../CODING.md)
+"Before you finish" sets the limits. After a change to the core
+(`src/*.c`), run the tests that cover it and the scheduler runs of
+`make check` instead.
+
+These are the campaigns to choose from, run from a build directory:
 
 | Command (`./tests/fuzzy/cluster ...`) | Seeds |
 | --- | --- |
