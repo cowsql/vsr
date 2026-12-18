@@ -143,8 +143,9 @@ the log end prevents further old-epoch proposals, including internal NOOPs.
 While such a RECONFIGURE is pending, the primary answers every new request
 with BUSY. If log selection discards an uncommitted reconfiguration, ordinary
 proposals can resume. Once it commits, the old epoch accepts no further
-entries. A request whose uncommitted entry log selection discards is answered
-with NOT_PRIMARY, so its client retries it at the current primary.
+entries. A request whose uncommitted entry log selection or a restored
+checkpoint discards is answered with NOT_PRIMARY, so its client retries it at
+the current primary.
 
 ## Restart and persistence
 

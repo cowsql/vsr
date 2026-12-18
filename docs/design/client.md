@@ -223,11 +223,11 @@ request ID is the lane's incarnation and pending number. Otherwise:
 A `NOT_PRIMARY` is weighed against what the client knows
 (decisions/client-redirect-judgement). If, once weighed, the primary the
 client would hold is the attempt's own target in the attempt's routing
-epoch, the reply is a duplicate or comes from a primary not yet ready, and
-it is IGNORE: the attempt's deadline covers it. Otherwise the topology is
-adopted and the streak cleared; the lane then retries at the primary if
-one is known, and else waits `backoff_ns`, after which its retry goes to
-the next member.
+epoch, the reply is a duplicate or comes from a primary that isn't ready yet
+or has discarded the request's entry, and it is IGNORE: the attempt's
+deadline covers it. Otherwise the topology is adopted and the streak
+cleared; the lane then retries at the primary if one is known, and else
+waits `backoff_ns`, after which its retry goes to the next member.
 
 A `NEW_EPOCH` whose membership carries the attempt's own routing epoch is
 IGNORE: a replica in that epoch never answers the attempt with
