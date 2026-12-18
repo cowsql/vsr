@@ -58,11 +58,12 @@ redirects and client restarts.
   kv's images reach about 1.5 KiB.
 
 The base's own clients keep running under flag `256`. Their commands, an
-8-byte number followed by a pattern, never change the kv map. The text kv
-reads ends at the number's first zero byte, within its 8 bytes, and the
-base's numbers stay far below the 2^24 that a "verb key" form would need.
-So kv answers them with an error and leaves every key alone. The family's
-model relies on this and says so.
+8-byte little-endian number followed by a pattern, never change the kv
+map. The text kv reads ends at the number's first zero byte, which comes
+within its 8 bytes. The shortest command that changes the map, `del k`, is
+five bytes, so it would take a number of at least 2^32, and the base's
+numbers stay far below that. kv answers them with an error and leaves every
+key alone. The family's model relies on this and says so.
 
 ## 2. Client programs (flag 256)
 
