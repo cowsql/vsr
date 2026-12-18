@@ -324,6 +324,8 @@ struct vsr_io_listener {
     uint32_t file_slot;
     uint32_t slot;   /* Slot table index of the ACCEPT, or NONE. */
     uint32_t cancel; /* Slot of the CANCEL/CLOSE pair, or NONE. */
+    int32_t waiting; /* Errno, positive, of the environment failure the
+                        listener waits out (decisions/errno-classes), or 0. */
 };
 
 struct vsr_io_links {
@@ -425,9 +427,10 @@ void vsr_io_links_close(struct vsr_io *io, uint32_t link, int32_t error);
  * pool without a reassembly slab). Emits LINK_WANTED and HANDSHAKE ops
  * through the engine's forwarded-op queue. */
 void vsr_io_links_poll(struct vsr_io *io, uint64_t now);
-/* A popped LINK deadline (handshake or idle timeout of link `index`) or
- * DIAL deadline (backoff of node `index`), dispatched by the engine's poll
- * before vsr_io_links_poll. */
+/* A popped LINK deadline (handshake or idle timeout of link `index`), DIAL
+ * deadline (backoff of node `index`) or LISTEN deadline (retry of listener
+ * `index`; nothing arms it yet, and it is ignored), dispatched by the
+ * engine's poll before vsr_io_links_poll. */
 void vsr_io_links_deadline(struct vsr_io *io, uint16_t kind, uint32_t index,
                            uint64_t now);
 /* Prepare-time work: listener setup and re-arms, orphan closes, dials,

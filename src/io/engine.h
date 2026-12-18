@@ -208,7 +208,9 @@ struct vsr_io {
                                     never decreasing. */
     uint32_t wake_pending;       /* Set by vsr_io_wake; cleared by poll;
                                     read by nothing else. */
-    uint32_t reserved;
+    int32_t submit_waiting;      /* Errno, positive, of the ready-made loop's
+                                    last refused submission while it waits
+                                    (decisions/errno-classes), or 0. */
     struct vsr_io_stats stats;
     struct vsr_io_uring *uring; /* Always NULL: init leaves the executor
                                    opaque. */
@@ -217,7 +219,8 @@ struct vsr_io {
     uint32_t *clears;           /* [limits.file_slots] engine file slots whose
                                FILES_UPDATE (-1) is still to be issued. */
     uint32_t clears_count;
-    uint32_t reserved3;
+    int32_t clears_waiting; /* Errno, positive, of the failed slot clears'
+                               environment failure, or 0. */
     struct vsr_io_buffer *provide_buffers; /* [limits.slabs] the PROVIDE
                                               record's buffers, read when
                                               the batch is submitted. */
@@ -311,6 +314,17 @@ void vsr_io_engine_random(struct vsr_io *io, void *bytes, size_t size);
  * first moving the timers armed while completions were processed by the
  * time that passed since the last poll (decisions/engine-kernel-for-links). */
 void vsr_io_engine_advance(struct vsr_io *io, uint64_t now_ns);
+
+/* The wait before a retry after its `attempts`-th failure in a row
+ * (decisions/errno-classes): connect_backoff_ns << min(attempts - 1,
+ * VSR_IO_BACKOFF_MAX_SHIFT), saturating below VSR_NO_DEADLINE. */
+uint64_t vsr_io_engine_backoff(const struct vsr_io *io, uint32_t attempts);
+/* What vsr_io_get_stats puts in waiting: the first nonzero of the listeners'
+ * waiting (lowest index first), clears_waiting, submit_waiting. */
+int32_t vsr_io_engine_waiting(const struct vsr_io *io);
+/* The CLEAR deadline popped: the failed slot clears' retry. Nothing arms it
+ * yet, and it does nothing. */
+void vsr_io_engine_clears_deadline(struct vsr_io *io);
 
 /* The pool's reserve for the limits (decisions/pool-shares): one send slab per
  * link, the chunk reads of every stream window, per replica a cold-load

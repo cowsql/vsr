@@ -301,22 +301,6 @@ static bool address_equal(const struct vsr_io_address *a,
            memcmp(&a->sockaddr, &b->sockaddr, a->length) == 0;
 }
 
-/* Dial backoff after `attempts` consecutive failures: the initial delay,
- * doubling to 16x (VSR_IO_BACKOFF_MAX_SHIFT). */
-static uint64_t backoff_ns(const struct vsr_io *io, uint32_t attempts)
-{
-    uint64_t delay = io->options.connect_backoff_ns;
-    uint32_t shift = attempts > 0 ? attempts - 1 : 0;
-
-    if (shift > VSR_IO_BACKOFF_MAX_SHIFT) {
-        shift = VSR_IO_BACKOFF_MAX_SHIFT;
-    }
-    if (delay > (VSR_NO_DEADLINE - 1) >> shift) {
-        return (VSR_NO_DEADLINE - 1) >> shift << shift;
-    }
-    return delay << shift;
-}
-
 static uint32_t dial_handle(const struct vsr_io *io, uint32_t node_index)
 {
     /* DIAL handles follow the LINK handles (decisions/deadline-tie-break and
@@ -361,7 +345,7 @@ static void node_want(struct vsr_io *io, uint32_t index)
 }
 
 /* One more failed dial or unanswered LINK_WANTED: the next attempt waits
- * out the backoff. */
+ * out the engine's backoff, doubling to 16x (VSR_IO_BACKOFF_MAX_SHIFT). */
 static void node_backoff(struct vsr_io *io, uint32_t index, int32_t error)
 {
     struct vsr_io_node *node = &io->links.nodes[index];
@@ -369,7 +353,7 @@ static void node_backoff(struct vsr_io *io, uint32_t index, int32_t error)
     if (node->attempts < UINT32_MAX) {
         node->attempts++;
     }
-    node->next_dial_ns = io->now + backoff_ns(io, node->attempts);
+    node->next_dial_ns = io->now + vsr_io_engine_backoff(io, node->attempts);
     if (error != 0) {
         node->last_error = error;
     }
