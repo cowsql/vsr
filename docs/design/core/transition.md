@@ -2,7 +2,7 @@
 
 Covers: `src/transition.c`, `src/transition.h`
 Contract: `include/vsr.h`; docs/protocol.md "Authority and quorums", "Preparation and view change", "Restart and persistence", "Epoch handoff and witnesses", "Checkpoints and immutable offers"; docs/vsr-api.md "Log and checkpoint transfer"
-Tests: `tests/unit/inline_members.c`, `tests/integration/view_change_edges.c`, `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/lifecycle.c`, `tests/integration/transfer_audit.c`, `tests/integration/epochs.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/view_change_minimum.c`, `tests/regression/held_store_deadline.c`, `tests/regression/late_vote.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/admitted_recovery.c`, `tests/regression/witness_recovery.c`, `tests/regression/restart_without_refill.c`, `tests/regression/called_view.c`, `tests/regression/recovery_below_view.c`, `tests/regression/stuck_disk.c`, `tests/integration/full_log.c`, `tests/fuzzy/cluster.c`
+Tests: `tests/unit/inline_members.c`, `tests/integration/view_change_edges.c`, `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/lifecycle.c`, `tests/integration/transfer_audit.c`, `tests/integration/epochs.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/view_change_minimum.c`, `tests/regression/held_store_deadline.c`, `tests/regression/late_vote.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/admitted_recovery.c`, `tests/regression/witness_recovery.c`, `tests/regression/restart_without_refill.c`, `tests/regression/called_view.c`, `tests/regression/recovery_below_view.c`, `tests/regression/commit_before_start_view.c`, `tests/regression/stuck_disk.c`, `tests/integration/full_log.c`, `tests/fuzzy/cluster.c`
 
 ## Purpose
 
@@ -55,7 +55,7 @@ the fetch server are in [transfer.md](transfer.md).
 4. A local suffix is truncated only from its first entry proven different
    from the selected history, or past the selected log end. Each truncation
    goes in one store transaction with the hard state, and with the new
-   entries when it replaces some.
+   entries when it replaces some and there is room for them.
 5. A fetched chunk is taken only if it answers the outstanding fetch: same
    source, nonce and `first`; exactly the selected offer's metadata
    (`same_offer`); `first < next <= end`; consecutive ops; and within the
@@ -563,6 +563,10 @@ ID. Message bodies are those of docs/vsr-api.md.
   keeps the stored view while fewer than `q` answer, across another crash too;
   an answer from below its last normal view doesn't count, and answers from two
   views don't add up),
+  `commit_before_start_view` (a START_VIEW that a COMMIT of its view overtook
+  fails nobody: a catch-up goes on and completes, a NORMAL member acknowledges
+  what it holds; one whose log ends with the entry at the floor is taken; and
+  invariant 2: a later view's log that lacks that entry fails the replica),
   `stuck_disk` (invariant 15: a stuck primary is replaced, stuck backups
   elect no one until their STOREs complete, and no stuck member calls or
   votes).

@@ -19,7 +19,10 @@ every record of the tail is at the log's end, and the slots behind it free.
   the stored commitment, and at least one; a full member has applied everything
   and has no capture or results in hand; every entry is written, no STORE is out
   and no transfer compares or stores a chunk; and at least 8 STOREs went out
-  since the last one that stored an entry, or since the start.
+  since the last one that stored an entry, or since the start, or a TRUNCATE
+  without entries did. That one leaves dead records behind the tail, so the move
+  frees something at once. A group whose view stays may store nothing more that
+  would count to 8.
 - **How it goes on**: one piece is out at a time, and the move covers the ops the
   log held when it began. A view change doesn't begin it anew: it goes on at the
   next op once nothing is out again. It ends before an entry a transfer replaced,

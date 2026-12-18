@@ -106,7 +106,8 @@ REGRESSION_TESTS = tests/regression/trim_resend \
   tests/regression/primary_store_bytes \
   tests/regression/matching_retry_after_eviction \
   tests/regression/fence_before_normal \
-  tests/regression/recovery_below_view
+  tests/regression/recovery_below_view \
+  tests/regression/commit_before_start_view
 FUZZY_TESTS = tests/fuzzy/cluster tests/fuzzy/cluster_extended \
   tests/fuzzy/cluster_late_votes tests/fuzzy/cluster_late_membership \
   tests/fuzzy/cluster_room tests/fuzzy/iocluster
@@ -354,6 +355,11 @@ tests_regression_recovery_below_view_SOURCES = \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
 tests_regression_recovery_below_view_LDADD = $(LIBVSR)
+tests_regression_commit_before_start_view_SOURCES = \
+  tests/regression/commit_before_start_view.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_commit_before_start_view_LDADD = $(LIBVSR)
 tests_regression_stuck_disk_SOURCES = tests/regression/stuck_disk.c \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h

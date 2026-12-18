@@ -23,9 +23,13 @@ answers `LIMIT` to a new client past the second.
 - **Only a primary counts clients.** A backup takes every client its log brings,
   and can't tell which of them are new. The host does, and its next event says
   so; before a backup can lead, a STORE has completed and that event has come.
-- **`LIMIT` answers the new client at once, while a request short of entry room
-  waits.** A checkpoint frees room for entries, and the replica takes one itself
-  (decisions/full-log-takes-a-checkpoint). Nothing frees a client's place.
+- **`LIMIT` answers the new client once the primary has confirmed its view, while
+  a request short of entry room waits for room.** A checkpoint frees room for
+  entries, and the replica takes one itself
+  (decisions/full-log-takes-a-checkpoint). Nothing frees a client's place. The
+  answer is final, so a primary that may be deposed first asks a quorum, with the
+  probes of a linearizable read ([requests.md](../core/requests.md) "Client
+  routes").
 - **A host that sends no event sets no limit**, for that number alone.
 
 The io_uring host sends both events: its store keeps back what a checkpoint
