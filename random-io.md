@@ -110,9 +110,22 @@ it where the code shows it wrong. Shared names are in `contracts.md`.
   failing under flag 16. "Failure budget" corrected: under VSR_DURABLE a
   down member counts only if it owes a recovery, as `ioc_may_lose` does.
 - **Seed 59, profile 24 (harsh and disks), fails I6** (met by harsh): a
-  member stays VIEW_CHANGE in its primary's NORMAL view after faults end;
-  cause unconfirmed, perhaps open/catchup-abandoned-by-view-change-call.
-  A change of its own diagnoses it and fixes it or writes its record.
+  member stays VIEW_CHANGE in its primary's NORMAL view after faults end.
+  Fixed on g (pull #251, ccd2710), a harness bug, not a core one: io_world
+  sets `idle_timeout_ns` 0, so the duplicate links two members dial at once
+  never close; after a whole-group restart of five, each node held two links
+  to each peer, all 8 of `links`, and the lagging member's checkpoint FETCH
+  found no free link (ELIMIT, RETRY) and looped. iocluster now draws `links`
+  as 2 × (members − 1) + `streams` plus a spare of 0 to 4 (iocluster.md
+  "A run"). open/catchup-abandoned-by-view-change-call is a different
+  mechanism and stays open. Other io_world users keep `links` 8 with the
+  timeout off; not checked (outside the goal).
+- **Last check (after the links fix):** the links draw changes the runs the
+  three found bites were recorded on, so each is put back once more and only
+  its recorded seed run, no search (decided 2026-12-18, past the owner's
+  "once" by one seed each); a record that no longer holds is rewritten to
+  say so. The same change times make check's run and adds the sizing rule
+  for `links` with the idle timeout off to include/vsr-io.h.
 - **Missing rewrite** (disks): src/io/store.c `rewind_try` sets `issued`
   back to `flushed_floor` after a failed flush. Put back: it doesn't, so the
   bytes the failed flush lost are never written again. The simulation loses
