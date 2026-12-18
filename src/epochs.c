@@ -297,6 +297,11 @@ void vsr_epochs_recovered(struct vsr *v)
         epochs(v)->stage = EPOCH_CATCHUP;
 }
 
+bool vsr_epochs_waiting(const struct vsr *v)
+{
+    return epochs_const(v)->pending != NULL;
+}
+
 void vsr_epochs_normal(struct vsr *v)
 {
     struct vsr_protocol *p = vsr_protocol(v);

@@ -104,7 +104,8 @@ REGRESSION_TESTS = tests/regression/trim_resend \
   tests/regression/restart_without_refill tests/regression/called_view \
   tests/regression/waiting_status tests/regression/stuck_disk \
   tests/regression/primary_store_bytes \
-  tests/regression/matching_retry_after_eviction
+  tests/regression/matching_retry_after_eviction \
+  tests/regression/fence_before_normal
 FUZZY_TESTS = tests/fuzzy/cluster tests/fuzzy/cluster_extended \
   tests/fuzzy/cluster_late_votes tests/fuzzy/cluster_late_membership \
   tests/fuzzy/cluster_room tests/fuzzy/iocluster
@@ -386,6 +387,11 @@ tests_regression_next_epoch_before_steady_SOURCES = \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
 tests_regression_next_epoch_before_steady_LDADD = $(LIBVSR)
+tests_regression_fence_before_normal_SOURCES = \
+  tests/regression/fence_before_normal.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_fence_before_normal_LDADD = $(LIBVSR)
 tests_regression_boundary_from_view_change_SOURCES = \
   tests/regression/boundary_from_view_change.c \
   tests/lib/memory.c tests/lib/memory.h \
