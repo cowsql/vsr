@@ -20,8 +20,10 @@ stop, the group must converge and answer requests, also with one member
 down.
 
 It is the I/O world's counterpart of the core's seeded scheduler
-([testing.md](testing.md) "The layers"). It changes no membership
-(open/test-io-cluster-scheduler).
+([testing.md](testing.md) "The layers"). Under flag `32` its group changes
+its membership too: that family has a doc of its own,
+[iocluster-members.md](iocluster-members.md), which also says what becomes
+different here for a replica outside the group.
 
 ## Invariants
 
@@ -59,12 +61,11 @@ world's time in milliseconds. With `SEEDS` (`quiet` required) it runs seeds
 `SEED..SEED+SEEDS-1`, prints `FAIL` and the header of each failing seed and
 a summary, and exits 1 on any failure. Without arguments it runs what
 `make check` runs: seeds 3, 11 and 12 under profile 2, under profile 260 (`4`
-and `256`), then under profile 1951 (`1`, `2`, `4`, `8`, `16`, `128`, `256`,
-`512` and `1024`), 200 actions each, within a minute on one core. A profile with
-a flag the program doesn't take is refused with exit status 2: `32` and `64`
-always, and
-each family's flag until its file is in the family table. Each run prints its
-header before it acts: the seed, the profile, the members, `f`, the mode,
+and `256`) and under profile 1951 (`1`, `2`, `4`, `8`, `16`, `128`, `256`, `512`
+and `1024`), then seeds 4, 11 and 12 under profile 36 (`4` and `32`), 200 actions
+each, within a minute on one core. Flag `64`, a flag no family has, and `32` with
+`256` (open/test-io-cluster-scheduler) are refused with exit status 2. Each run prints
+its header before it acts: the seed, the profile, the members, `f`, the mode,
 the clients and every drawn size, then the replay command
 `./tests/fuzzy/iocluster SEED 1 STEPS trace PROFILE`; and after its end
 phase a line with what it answered, its crashes and restarts, the highest
@@ -76,14 +77,15 @@ Trace lines name programs and lanes by their indices from 1.
 
 ### Nodes and replicas
 
-A run has `ioc.nodes` nodes, as many as the `ioc.members` of the group it
-starts with, whose replica `i` is on node `i`. The families keep the two
-apart all the same. `ioc.member[i].replica` is the id of the replica that
+Without flag `32` a run has as many nodes, `ioc.nodes`, as members in the group
+it starts with, `ioc.members`, whose replica `i` is on node `i`; under it 7, some
+of them with no replica. `ioc.member[i].replica` is the id of the replica that
 node `i` holds, 0 for none; replica `r` is held by the node of index
 `(r - 1) % ioc.nodes` (`ioc_index`); and a restart attaches the replica its
-node holds. Crashes, damage, disk faults, kernel shortages and I7's victim
-are drawn among the nodes that hold a replica, and requests go only to a
-replica that its node holds. Partitions and resets are drawn among all nodes.
+node holds, with the latest membership known to be committed, `ioc.known`, as its
+seed. Crashes, damage, disk faults and kernel shortages are drawn among the nodes
+that hold a replica, I7's victim among the members of `ioc.known`, and the base's
+requests go only to those. Partitions and resets are drawn among all nodes.
 "Member `i`", in the trace and in "Actions", is node `i`.
 
 ### Profile flags
@@ -96,13 +98,13 @@ replica that its node holds. Partitions and resets are drawn among all nodes.
 | `4` | Partitions: cut or heal a pair of nodes, isolate a node, heal all |
 | `8` | Harsh crashes: unsynced blocks and names lost at a crash, crashes in any state and of several members within the budget, under `VSR_DURABLE` outages of the whole group, and crashes soon after a store was created |
 | `16` | Disks: one, several or every member's disk fills, fails or hangs, then recovers |
+| `32` | Membership changes: learners that join, additions, removals, and the replacement of a member that died ([iocluster-members.md](iocluster-members.md)); not with `256` |
 | `128` | Network faults: drawn drop, corrupt, reset, split and delay rates, and resets of a pair's connections |
 | `256` | Client programs: the client library's lanes, over requests of a key-value store, linearizable and causal reads, and program crashes with and without saved state ("Clients") |
 | `512` | Damage: damaged or lost files of a member that is down, bit rot on the reads of one that is up, on at most `f` members |
 | `1024` | Kernel shortages: link, listener and slot-clear records and engine submissions refused with errnos of the shortage and environment classes |
 
-Flag `32` is kept for membership changes, with the core scheduler's meaning
-(open/test-io-cluster-scheduler). Flag `64`, the core scheduler's read
+Flag `64`, the core scheduler's read
 barriers, is not used: the client programs of `256` ask them, since a read's
 barrier comes from the library and its value from the key-value state.
 
@@ -127,10 +129,11 @@ barrier comes from the library and its value from the key-value state.
 3. **Steps.** Each of `STEPS` actions draws a family, among the set ones
    with something to do, by its weight, and takes one of its actions; the
    base's weight is 10, that of `4` and of `128` 2 each, that of `1024` 3,
-   that of `256` the sum of what its programs can do, at most 10. The world
+   that of `32` the sum of what it can do, at most 6, and that of `256` the sum
+   of what its programs can do, at most 10. The world
    then runs for a drawn span of 1 ms to three view timeouts, each set family's
    `tick` runs, and the oracles are checked. A set family with a `drive` hook,
-   that of `256`, is driven between the world's rounds (`iow_run_until`);
+   those of `32` and `256`, is driven between the world's rounds (`iow_run_until`);
    without one the span is a plain `iow_run_for`, so that those schedules are
    what they were before the hook (invariant 2).
 
@@ -216,7 +219,9 @@ unrecovered safety state. A member *owes a recovery* from its peers:
   a crash before its store was `READY` for the first time;
 
 until a status after its next start reports it `NORMAL`. At most `f`
-members owe a recovery at once, and successive restarts don't reset it. So
+members owe a recovery at once, and successive restarts don't reset it. Under
+flag `32` that holds in each configuration in force
+([iocluster-members.md](iocluster-members.md) "Failure budget"). So
 under `VSR_REPLICATED` at most `f` members are down or recovering at once,
 while under `VSR_DURABLE` any number of members whose disks hold their
 state may be down, the whole group included: there a member that is down
@@ -256,9 +261,9 @@ they take no state away.
   `VSR_DURABLE`, one in eight takes every member that is up at once, if no
   more than `f` would then owe a recovery and no member's disk is full or
   failing under flag `16` (whose victims leave the fault only at its next
-  `tick`, before they can be started again), and starts every member again
-  together; else a drawn member that may be crashed goes. A member started
-  again is crashed after a drawn span of 1 µs to 2 ms, as likely within
+  `tick`, before they can be started again), and starts every member that can
+  be recovered again together; else a drawn member that may be crashed goes. A
+  member started again is crashed after a drawn span of 1 µs to 2 ms, as likely within
   each power of two and run in slices of 20 µs, or as soon as it is
   `RECOVERING` or fetches a checkpoint, or else as soon as it fetches one,
   within a view timeout, each one time in three; if the budget forbids it
@@ -382,6 +387,11 @@ As the programs of flag `256` run:
   the key, over the history's library requests up to that op, each with the body
   its program began.
 
+Of every membership, under flag `32` and without:
+
+- **I11 One membership per epoch** ([iocluster-members.md](iocluster-members.md)
+  "Oracles", which also says what I6 and I7 demand of a group that has changed).
+
 At the end:
 
 - **I6 Convergence.** Within 60 s of world time after the faults stop and
@@ -413,7 +423,9 @@ dropped, and the hook's rules and refusals are cleared. No program crashes,
 nothing more of theirs is lost or doubled, and every DETACHED lane is resumed.
 Flag `8`'s
 `unsynced_keep_ppm` stays: I7's crash may lose what was never flushed too.
-Every member that is down, or whose replica failed, is started again. I6,
+Every member that is down, or whose replica failed, is started again, but a
+replica outside the group that nobody can recover
+([iocluster-members.md](iocluster-members.md) "End phase"). I6,
 then I7, then I6 are checked, then I10. A failed wait checks I1 to I5 first, so
 that one of them names a cause; else it prints every client, every member's
 status, every program and every node (`iow_dump_node`), and aborts.
@@ -429,6 +441,7 @@ Each family is shown to bite by a bug its fixed area once had, put back:
 | A failed flush whose bytes are not written again (decisions/failed-flush-writes-again) | I3, flag `16` |
 | A shortage on an `ACCEPT` that stops the engine (decisions/errno-classes) | I5, flag `1024` |
 | A route compared with an older log entry of its client, which answers `INVALID` to a matching retry ([core/requests.md](core/requests.md) "Client routes") | Nothing, with flags `4`, `8` and `256`; I8 would name it. It needs a request's load held across a view change, and the request's own entry dropped from the log cache for want of payload while the one before it stays: these runs pin at most 1 KiB a command in a budget of 64 KiB. `tests/regression/matching_retry_after_eviction` scripts it |
+| A member that enters `NORMAL` while a later epoch waits for its fence ([core/epochs.md](core/epochs.md) invariant 3) | Nothing, with flag `32`: it needs a round that ends between two STOREs. `tests/regression/fence_before_normal` scripts it |
 
 The first seed and profile that find each, or the seeds that find none,
 are in `tests/README.md`.
@@ -465,8 +478,8 @@ are in `tests/README.md`.
 
 ## Known limits
 
-- No membership change (open/test-io-cluster-scheduler), so the client library
-  sees one epoch.
+- Flags `32` and `256` don't run together (open/test-io-cluster-scheduler), so
+  the client library sees one epoch.
 - Flag `1`'s warm start waits for a checkpoint that a member may defer for as
   long as the group is idle (open/test-iocluster-warm-checkpoint-deferred).
 - A causal read seldom finds a replica behind its `min_op`: backups apply within
