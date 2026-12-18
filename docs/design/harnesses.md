@@ -1,8 +1,8 @@
 # Oracles and harnesses
 
-Covers: `tests/lib/check.h`, `tests/lib/faulty_executor.c`, `tests/lib/faulty_executor.h`, `tests/lib/io_world.c`, `tests/lib/io_world.h`, `tests/lib/memory.c`, `tests/lib/memory.h`, `tests/lib/memory_cluster.c`, `tests/lib/memory_cluster.h`, `tests/lib/pure_executor.c`, `tests/lib/pure_executor.h`, `tests/lib/random.c`, `tests/lib/random.h`
+Covers: `tests/lib/check.h`, `tests/lib/faulty_executor.c`, `tests/lib/faulty_executor.h`, `tests/lib/io_world.c`, `tests/lib/io_world.h`, `tests/lib/linearize.c`, `tests/lib/linearize.h`, `tests/lib/memory.c`, `tests/lib/memory.h`, `tests/lib/memory_cluster.c`, `tests/lib/memory_cluster.h`, `tests/lib/pure_executor.c`, `tests/lib/pure_executor.h`, `tests/lib/random.c`, `tests/lib/random.h`
 Contract: `tests/README.md` (the layers, their conventions and the scheduler profiles)
-Tests: `tests/unit/memory.c`, `tests/unit/memory_watch.c`, `tests/unit/random.c`, `tests/unit/faulty_executor.c`, `tests/integration/executor_conformance.c`, `tests/unit/engine.c`, `tests/integration/kv_world.c`
+Tests: `tests/unit/memory.c`, `tests/unit/memory_watch.c`, `tests/unit/random.c`, `tests/unit/faulty_executor.c`, `tests/integration/executor_conformance.c`, `tests/unit/engine.c`, `tests/unit/linearize.c`, `tests/integration/kv_world.c`
 
 ## Purpose
 
@@ -190,6 +190,34 @@ the file, line and condition to standard error and aborts.
 `test_random_bounded` draws without bias by rejection. It serves the
 scheduler, the fault wrapper and the unit tests' random walks; no
 randomness enters the core.
+
+**`linearize`** checks a key-value history for linearizability, each key
+apart, against a sequential model of one key's value that the caller passes.
+`lin_check` answers 0 (linearizable), 1 (not) or -1 (refused, below), and
+names the key and an operation it could not place; `lin_print` prints a
+key's operations.
+
+- *Order.* An operation precedes another when it returned strictly before the
+  other was invoked; equal times are concurrent. One with no response
+  (`LIN_NEVER`) takes effect once after its invocation, or never. One that
+  completed with an unknown result is ordered like any other, and its result
+  isn't compared.
+- *Search.* It is Wing and Gong's, with Lowe's memoization of the operations
+  taken and the value. The earliest return among the completed operations not
+  yet taken is a state's limit: every completed operation that returned before
+  it is taken, and none invoked after it is. So the operations open at the
+  limit are the only ones in doubt and the only ones that can come next, and a
+  state is the limit, a bit for each operation open then, and the value.
+  States and values are numbered in hash tables, and each state is expanded
+  once. The history is linearizable when a state has no limit left; otherwise
+  the failure names the operation at the furthest limit reached.
+- *Bound.* A key with more than `LIN_WINDOW`, 16, operations open at one
+  instant, both ends included, is refused with -1, before any key is searched.
+  There is no bound on a key's operations or distinct values; time and memory
+  grow at worst exponentially with the operations open at once. An operation
+  with no response stays open to the end.
+- *No shortcut for an operation that changes nothing.* Taking it at once would
+  lose orders: a second `set` of the same value may be needed after a `del`.
 
 **`memory`** has two parts.
 
@@ -411,6 +439,12 @@ The harnesses have tests of their own:
   `tests/integration/executor_conformance.c` runs it at rate zero over both
   executors (E2) and at nonzero rates (E3).
 - `tests/unit/engine.c` (`test_purity`) checks the purity guard itself.
+- `tests/unit/linearize.c` checks the linearizability checker over a register
+  with kv's semantics: a history by hand for each rule of its header; small
+  random ones that a search with neither memo nor window judges too; and
+  seeded ones of 300 operations on one to three keys, made from a sequential
+  execution, which pass, and fail once one result is replaced by a value never
+  written.
 - `tests/integration/kv_world.c` checks `io_world`'s pluggable application
   with `examples/kv.c`: results in replies, retries and queries; the image of
   the right checkpoint after a crash, and after a fetch with and without a
