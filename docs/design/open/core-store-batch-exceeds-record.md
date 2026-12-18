@@ -43,4 +43,4 @@ What would close it: the primary's appending STORE stops at `message_bytes`
 of payload, as the follower's does, with a regression test of a primary
 that takes more than `message_bytes` of commands at once; or the record
 limit counts what the core may pack. `make check` runs iocluster's seeds 3,
-11 and 12 of profiles 2 and 135, which don't meet it.
+11 and 12 of profiles 2 and 151, which don't meet it.

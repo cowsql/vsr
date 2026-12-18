@@ -222,8 +222,9 @@ it doesn't take is refused with exit status 2. From a build directory:
 ```
 
 Without arguments it runs what `make check` runs: seeds 3, 11 and 12
-under profile 2, then under profile 135 (warm start, extreme sizes,
-partitions and network faults), 200 actions each. Flag 2 draws the block
+under profile 2, then under profile 151 (warm start, extreme sizes,
+partitions, disks and network faults), 200 actions each, within a minute on
+one core. Flag 2 draws the block
 size, the slab size and commands up to the largest one slab carries, and in
 one seed in four the smallest log, write-behind and limits that attach; its
 header line `extremes:` names them. Under profiles 0 and 1, seeds 4, 6, 10,
@@ -239,3 +240,10 @@ many requests: in the simulation a SEND to a crashed member ends with RETRY,
 and the COMMIT the primary sends next lets it go on.
 `tests/regression/dead_backup_apply`, whose SENDs to the dead member never
 end, catches it.
+
+A failed flush whose bytes are not written again
+(`docs/design/decisions/failed-flush-writes-again.md`), put back in
+`rewind_try` of `src/io/store.c` by leaving `issued` where it was, fails
+seed 1 of profile 17, 200 actions, the first seed tried: I3, a member whose
+flushes failed under flag 16 and that was crashed once the fault ended
+recovers transaction 0 of at least 273, with 2 files set aside.
