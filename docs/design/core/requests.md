@@ -2,7 +2,7 @@
 
 Covers: nothing; [replication.md](replication.md) covers the module's files and links this doc.
 Contract: `include/vsr.h`; docs/design/model.md "Client and read semantics"; docs/vsr-api.md "Requests, replies, and reads"
-Tests: `tests/integration/clients.c`, `tests/integration/room.c`, `tests/integration/replication.c`, `tests/regression/reply_restore.c`, `tests/regression/restore_client_load.c`, `tests/regression/view_change_minimum.c`, `tests/regression/restart_without_refill.c`, `tests/regression/matching_retry_after_eviction.c`, `tests/regression/covered_request_route.c`
+Tests: `tests/integration/clients.c`, `tests/integration/room.c`, `tests/integration/replication.c`, `tests/regression/reply_restore.c`, `tests/regression/restore_client_load.c`, `tests/regression/view_change_minimum.c`, `tests/regression/restart_without_refill.c`, `tests/regression/matching_retry_after_eviction.c`, `tests/regression/covered_request_route.c`, `tests/regression/limit_from_deposed_primary.c`
 
 ## Purpose
 
@@ -128,7 +128,10 @@ view was established when the request came, and what earlier views executed is i
 the primary's log or records. The route is then decided again from the start of
 the list, so it is proposed if there is a place by then. A confirmation counts
 only in the view and epoch it was asked in. A route whose round hasn't confirmed
-`view_timeout_ns` after it asked replies BUSY, which is not final.
+`view_timeout_ns` after it asked replies BUSY, which is not final. A new attempt
+that joins the route may come after its round started, or after it decided on a
+LIMIT not yet emitted. So the route asks for another round then, but keeps its
+deadline, which repeated attempts can't put off.
 
 Rule 3 compares contents only with a log-cache entry of the route's own
 request number. When the cache holds none, as after an eviction, it compares

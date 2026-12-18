@@ -106,6 +106,7 @@ REGRESSION_TESTS = tests/regression/trim_resend \
   tests/regression/primary_store_bytes \
   tests/regression/matching_retry_after_eviction \
   tests/regression/covered_request_route \
+  tests/regression/limit_from_deposed_primary \
   tests/regression/fence_before_normal tests/regression/called_catchup \
   tests/regression/commit_before_start_view
 FUZZY_TESTS = tests/fuzzy/cluster tests/fuzzy/cluster_extended \
@@ -323,6 +324,11 @@ tests_regression_covered_request_route_SOURCES = \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
 tests_regression_covered_request_route_LDADD = $(LIBVSR)
+tests_regression_limit_from_deposed_primary_SOURCES = \
+  tests/regression/limit_from_deposed_primary.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_limit_from_deposed_primary_LDADD = $(LIBVSR)
 tests_regression_load_across_epochs_SOURCES = \
   tests/regression/load_across_epochs.c \
   tests/lib/memory.c tests/lib/memory.h \

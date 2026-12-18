@@ -238,7 +238,8 @@ enum vsr_reply_status {
     VSR_REPLY_BUSY,
     VSR_REPLY_INVALID,
     VSR_REPLY_LIMIT, /* The store takes no more new clients, and this one is
-                        new (VSR_EVENT_CLIENT_ROOM); final in vsr-client.h.
+                        new (VSR_EVENT_CLIENT_ROOM); final in vsr-client.h, so
+                        a quorum has confirmed the primary's view first.
                         An oversized request gets no reply: it is left
                         unconsumed with VSR_ELIMIT. */
     VSR_REPLY_STALE_REQUEST,
@@ -574,9 +575,10 @@ enum vsr_event_type {
  * smaller number are still stored. A full replica without room takes a
  * checkpoint by itself, in any state, if it has applied anything since the last:
  * keep back what that stores. Without room for a client the primary answers
- * LIMIT to one with no completed record and no retained request; a log always
- * brings its clients. Both events are accepted in every state, also while
- * stopping, where they do nothing.
+ * LIMIT to one with no completed record and no retained request, once a quorum
+ * has confirmed its view with READ_PROBE and READ_ACK, or BUSY if none has
+ * within view_timeout_ns; a log always brings its clients. Both events are
+ * accepted in every state, also while stopping, where they do nothing.
  */
 
 /*

@@ -2,7 +2,7 @@
 
 Covers: `src/protocol.c`, `src/protocol.h`
 Contract: `include/vsr.h`; docs/design/model.md "Replication and recovery", "Storage and application state", "Client and read semantics", "Memory, scheduling, and failure"; docs/protocol.md "Authority and quorums", "Preparation and view change", "Restart and persistence"; docs/vsr-api.md "Driving the core", "Requests, replies, and reads", "Indexed storage"
-Tests: `tests/unit/inline_members.c`, `tests/integration/replication.c`, `tests/integration/normal_contract.c`, `tests/integration/clients.c`, `tests/integration/room.c`, `tests/integration/failures.c`, `tests/integration/lifecycle.c`, `tests/regression/lagging_reload.c`, `tests/regression/load_across_epochs.c`, `tests/regression/pressure_reload.c`, `tests/regression/trim_resend.c`, `tests/regression/reply_restore.c`, `tests/regression/restore_client_load.c`, `tests/regression/matching_retry_after_eviction.c`, `tests/regression/covered_request_route.c`, `tests/regression/view_change_minimum.c`, `tests/regression/dead_backup_apply.c`, `tests/regression/stuck_backup_messages.c`, `tests/regression/waiting_status.c`, `tests/regression/stuck_disk.c`, `tests/regression/primary_store_bytes.c`, `tests/fuzzy/cluster.c`
+Tests: `tests/unit/inline_members.c`, `tests/integration/replication.c`, `tests/integration/normal_contract.c`, `tests/integration/clients.c`, `tests/integration/room.c`, `tests/integration/failures.c`, `tests/integration/lifecycle.c`, `tests/regression/lagging_reload.c`, `tests/regression/load_across_epochs.c`, `tests/regression/pressure_reload.c`, `tests/regression/trim_resend.c`, `tests/regression/reply_restore.c`, `tests/regression/restore_client_load.c`, `tests/regression/matching_retry_after_eviction.c`, `tests/regression/covered_request_route.c`, `tests/regression/limit_from_deposed_primary.c`, `tests/regression/view_change_minimum.c`, `tests/regression/dead_backup_apply.c`, `tests/regression/stuck_backup_messages.c`, `tests/regression/waiting_status.c`, `tests/regression/stuck_disk.c`, `tests/regression/primary_store_bytes.c`, `tests/fuzzy/cluster.c`
 
 ## Purpose
 
@@ -312,7 +312,8 @@ A TIME event arms `heartbeat_at`, `election_at` and each peer's `retry_at` if
 unset. At `heartbeat_at` every peer's heartbeat is marked due; at a peer's
 `retry_at` its `sent` falls back to `prepared`. `vsr_protocol_normal` re-arms
 all of them. `vsr_protocol_deadline` reports the earliest of `heartbeat_at`,
-the peers' `retry_at`, `append_at`, the waiting onsets and the extension
+the peers' `retry_at`, `append_at`, `boundary_at`, the waiting onsets, the
+routes' deadlines and the extension
 modules' deadline, each only while something would act on it
 ([decisions/deadline-means-work](../decisions/deadline-means-work.md)):
 
@@ -327,6 +328,9 @@ modules' deadline, each only while something would act on it
   outstanding, and its entry is cached or could be loaded, so a host that
   wakes at the deadline waits for outstanding SENDs at most `retry_ns`.
   `vsr_protocol_normal` and `vsr_protocol_configuration` clear it.
+- A route's deadline, `view_timeout_ns` after it asked for a round of read
+  probes, counts while the route waits for that round before a LIMIT
+  ([requests.md](requests.md) "Client routes").
 - A waiting flag's onset counts while its cause holds and the flag isn't
   set: the TIME that reaches it sets the flag ("Waiting").
 - The backup's `election_at` is reported by the transition module, whose
@@ -479,10 +483,11 @@ completion once the replica is RETIRED.
   application per entry (`vsr_extension_apply_allowed`), answers
   `vsr_epochs_ready` for CHECK_EPOCH replies, and is told of each entry into
   NORMAL.
-- **`src/reads.c`**: uses `vsr_protocol_ready`, `vsr_protocol_noop` and
-  `vsr_protocol_nonce`, emits its effects through `vsr_protocol_emit`, sets
-  `application_busy` while its READ_READY is outstanding, and is told of
-  each entry into NORMAL (`vsr_extension_normal`).
+- **`src/reads.c`**: uses `vsr_protocol_ready`, `vsr_protocol_noop`,
+  `vsr_protocol_awaits` and `vsr_protocol_nonce`, confirms the view for a route
+  before a LIMIT (`vsr_reads_ask`, `vsr_reads_round`), emits its effects
+  through `vsr_protocol_emit`, sets `application_busy` while its READ_READY is
+  outstanding, and is told of each entry into NORMAL (`vsr_extension_normal`).
 - **The host** sees only effects: STORE, SYNC, LOAD, RECLAIM, APPLY,
   SNAPSHOT_INSTALL, SEND and REPLY, under
   [docs/vsr-api.md](../../vsr-api.md) "Indexed storage" and "Application
@@ -567,6 +572,10 @@ commitment is inconsistent storage.
 - `tests/regression/covered_request_route.c`: a route that gave up its
   request, and whose op a restored checkpoint covers, is never proposed or
   compared ([requests.md](requests.md) "Client routes").
+- `tests/regression/limit_from_deposed_primary.c`: a route is answered LIMIT
+  only once a round has confirmed the view, and BUSY at its deadline or while
+  the primary waits for its disk or its quorum ([requests.md](requests.md)
+  "Client routes").
 - `tests/regression/view_change_minimum.c`: a waiting route releases its
   payload once stored.
 - `tests/regression/dead_backup_apply.c`: a group with a dead member keeps

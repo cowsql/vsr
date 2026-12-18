@@ -963,6 +963,13 @@ static int request_event(struct vsr *v, const struct vsr_event *event,
                 continue;
             }
             r->route = event->id;
+            /* A round that started before this attempt came says nothing about
+             * it, not even in a LIMIT not yet emitted. The deadline stays the
+             * first attempt's, so that attempts can't put it off. */
+            if (r->round.number != 0)
+                vsr_reads_ask(v, &r->round);
+            if (r->state == VSR_ROUTE_REPLY && r->reply == VSR_REPLY_LIMIT)
+                r->state = VSR_ROUTE_DECIDE;
             return VSR_OK;
         }
         if (!query && r->state != VSR_ROUTE_FREE &&
@@ -1042,6 +1049,57 @@ static bool load_route(struct vsr *v, struct vsr_route *r, uint32_t type)
     return true;
 }
 
+/* view_timeout_ns after since, or after the first TIME for what came before
+ * it; VSR_NO_DEADLINE for a cause that doesn't hold. */
+static uint64_t waiting_onset(const struct vsr *v, uint64_t since)
+{
+    const uint64_t timeout = v->options.view_timeout_ns;
+    if (since == VSR_NO_DEADLINE)
+        return VSR_NO_DEADLINE;
+    if (since < v->origin)
+        since = v->origin;
+    return timeout >= VSR_NO_DEADLINE - since ? VSR_NO_DEADLINE
+                                              : since + timeout;
+}
+
+static bool awaits_round(const struct vsr *v, const struct vsr_route *r)
+{
+    return r->state == VSR_ROUTE_DECIDE &&
+           vsr_reads_round(v, &r->round) == VSR_ROUND_WAITING;
+}
+
+bool vsr_protocol_awaits(const struct vsr *v, uint64_t round)
+{
+    const struct vsr_protocol *p = vsr_protocol_const(v);
+    for (uint32_t i = 0; i < v->options.limits.pending_requests; ++i)
+        if (awaits_round(v, &p->routes[i]) &&
+            p->routes[i].round.number <= round)
+            return true;
+    return false;
+}
+
+/* LIMIT is final for the client, and a primary deposed without knowing it may
+ * lack a request that a later view executed. So the route first waits for a
+ * read round that starts after it asked; a quorum still in this view proves
+ * that no later one was established when the request came. */
+static bool limit_route(struct vsr *v, struct vsr_route *r)
+{
+    switch (vsr_reads_round(v, &r->round)) {
+    case VSR_ROUND_NONE:
+        vsr_reads_ask(v, &r->round);
+        r->asked_at = v->now;
+        return true;
+    case VSR_ROUND_CONFIRMED:
+        route_reply(r, VSR_REPLY_LIMIT);
+        return true;
+    default:
+        if (!v->time_set || waiting_onset(v, r->asked_at) > v->now)
+            return false;
+        route_reply(r, VSR_REPLY_BUSY);
+        return true;
+    }
+}
+
 static bool decide_route(struct vsr *v, struct vsr_route *r)
 {
     struct vsr_protocol *p = vsr_protocol(v);
@@ -1091,6 +1149,9 @@ static bool decide_route(struct vsr *v, struct vsr_route *r)
     }
     r->latest = latest;
     r->latest_op = latest_op;
+    const bool limited = latest == 0 && !another_client(v);
+    if (!limited) /* No LIMIT to confirm, and no deadline to keep. */
+        r->round = (struct vsr_read_round){0};
     if (r->query) {
         r->executed = latest != 0 && latest == r->completed.request.number;
         route_reply(r, latest == 0 ? VSR_REPLY_CLIENT_UNKNOWN
@@ -1148,10 +1209,10 @@ static bool decide_route(struct vsr *v, struct vsr_route *r)
                ((const struct vsr_check_epoch *)r->request.body)->epoch >
                    r->request.epoch) {
         route_reply(r, VSR_REPLY_INVALID);
-    } else if (latest == 0 && !another_client(v)) {
-        route_reply(r, VSR_REPLY_LIMIT);
     } else if (turns_away(v)) {
         route_reply(r, VSR_REPLY_BUSY);
+    } else if (limited) {
+        return limit_route(v, r);
     } else {
         if (!proposal_room(v))
             return false;
@@ -2173,19 +2234,6 @@ static bool boundary_possible(const struct vsr *v)
 
 enum { WAITING_KINDS = 4 };
 
-/* view_timeout_ns after since, or after the first TIME for what came before
- * it; VSR_NO_DEADLINE for a cause that doesn't hold. */
-static uint64_t waiting_onset(const struct vsr *v, uint64_t since)
-{
-    const uint64_t timeout = v->options.view_timeout_ns;
-    if (since == VSR_NO_DEADLINE)
-        return VSR_NO_DEADLINE;
-    if (since < v->origin)
-        since = v->origin;
-    return timeout >= VSR_NO_DEADLINE - since ? VSR_NO_DEADLINE
-                                              : since + timeout;
-}
-
 /* The onset of each flag, bit i of enum vsr_waiting, from what the trackers
  * hold. The oldest STORE not yet safe is the next one past safe_sequence, as
  * transactions turn safe in order; the oldest LOAD heads the runtime's list of
@@ -2287,6 +2335,12 @@ uint64_t vsr_protocol_deadline(const struct vsr *v)
     for (uint32_t i = 0; i < p->current.count; ++i)
         if (p->peers[i].retry_at < next)
             next = p->peers[i].retry_at;
+    for (uint32_t i = 0; i < v->options.limits.pending_requests; ++i)
+        if (awaits_round(v, &p->routes[i])) {
+            const uint64_t busy = waiting_onset(v, p->routes[i].asked_at);
+            if (busy < next)
+                next = busy;
+        }
     uint64_t extension = vsr_extension_deadline(v);
     return extension < next ? extension : next;
 }
