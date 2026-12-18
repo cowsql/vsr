@@ -27,7 +27,7 @@
  * sequence of actions over clients, crashes and restarts and the faults of
  * the profile's families. I1 to I5 are checked after every action; once the
  * faults stop, the end phase demands convergence (I6) and progress with one
- * member down (I7).
+ * member down (I7). Flag 256's client programs add I8 to I10.
  *
  * This file holds main, the base family (no flag, and flag 1), the
  * configuration and flag 2's sizes, the failure budget, the oracles and the
@@ -47,22 +47,23 @@
 #define IOC_SLAB_MAX 65536u /* Flag 2's slabs: 16, 32 or 64 KiB. */
 #define IOC_SEGMENTS_MAX 8u
 #define IOC_WAIT_MAX 32u /* A client's longest wait, in view timeouts. */
-/* Kept for membership changes, read barriers and clients
- * (open/test-io-cluster-scheduler): never taken. */
-#define IOC_KEPT (32u | 64u | 256u)
+/* Never taken: 32 is kept for membership changes
+ * (open/test-io-cluster-scheduler), and 64 has no family. */
+#define IOC_KEPT (32u | 64u)
 
 /* What make check runs: each of these seeds under each of these profiles,
  * IOC_DEFAULT_STEPS actions each, within a minute on one core. */
 static const uint64_t default_seeds[] = {3, 11, 12};
 static const uint32_t default_profiles[] = {
-    IOC_EXTREMES, IOC_WARM | IOC_EXTREMES | IOC_PARTITIONS | IOC_HARSH |
-                      IOC_DISKS | IOC_NETWORK | IOC_DAMAGE | IOC_KERNEL};
+    IOC_EXTREMES, IOC_PARTITIONS | IOC_LIBRARY,
+    IOC_WARM | IOC_EXTREMES | IOC_PARTITIONS | IOC_HARSH | IOC_DISKS |
+        IOC_NETWORK | IOC_LIBRARY | IOC_DAMAGE | IOC_KERNEL};
 
 /* The families, in this order: base, partitions, network, harsh, disks,
- * damage, kernel, as each is built. */
+ * damage, kernel, clients, as each is built. */
 static const struct ioc_family *const families[] = {
     &ioc_base,  &ioc_partitions, &ioc_network, &ioc_harsh,
-    &ioc_disks, &ioc_damage,     &ioc_kernel};
+    &ioc_disks, &ioc_damage,     &ioc_kernel,  &ioc_clients};
 
 #define FAMILIES (sizeof(families) / sizeof(families[0]))
 
@@ -136,6 +137,11 @@ void ioc_header(const char *format, ...)
     header_used += (size_t)written;
     header[header_used++] = '\n';
     header[header_used] = '\0';
+}
+
+static bool set(const struct ioc_family *family)
+{
+    return family->flag == 0 || (ioc.profile & family->flag) != 0;
 }
 
 static const char *mode_name(uint32_t durability)
@@ -412,6 +418,12 @@ static void replied(struct iow_app *app, uint64_t route,
     struct ioc_client *c;
     bool current;
 
+    for (uint32_t i = 0; i < FAMILIES; ++i) {
+        if (set(families[i]) && families[i]->reply != NULL &&
+            families[i]->reply(app, route, reply)) {
+            return;
+        }
+    }
     CHECK(reply->request.client.hi == expected.hi && index >= 1 &&
           index <= ioc.clients);
     c = &clients[index];
@@ -496,7 +508,7 @@ static bool answered(const uint64_t *want)
  * Oracles
  * ---------------------------------------------------------------------- */
 
-static const struct iow_history *history(void)
+const struct iow_history *ioc_history(void)
 {
     const struct vsr_id cluster = iow_cluster(1);
 
@@ -509,12 +521,16 @@ static const struct iow_history *history(void)
     return NULL;
 }
 
-/* I1: W3 checks each reply as it comes; no request is at two ops of the
- * history, and each answer names the op of its request. */
+/* I1: W3 checks each reply as it comes; no request of any client, the base's
+ * or flag 256's, is at two ops of the history, and each answer names the op of
+ * its request. */
 static void check_once(void)
 {
-    const struct iow_history *h = history();
-    uint64_t last[IOC_CLIENTS + 1] = {0};
+    const struct iow_history *h = ioc_history();
+    const uint32_t most = (ioc.profile & IOC_LIBRARY) != 0
+                              ? IOC_CLIENTS + IOC_INCARNATIONS
+                              : IOC_CLIENTS;
+    uint64_t last[IOC_CLIENTS + IOC_INCARNATIONS + 1] = {0};
 
     if (h == NULL) {
         return;
@@ -525,7 +541,7 @@ static void check_once(void)
         if (!h->known[op] || client == 0) {
             continue;
         }
-        CHECK(client <= IOC_CLIENTS);
+        CHECK(client <= most);
         if (h->number[op] <= last[client]) {
             fprintf(stderr,
                     "I1: client %" PRIu64 " request %" PRIu64 " at op %" PRIu64
@@ -693,6 +709,11 @@ static void wait_failed(const char *what)
             fprintf(stderr, "member %u: down\n", i + 1);
         }
     }
+    for (uint32_t i = 0; i < FAMILIES; ++i) {
+        if (set(families[i]) && families[i]->dump != NULL) {
+            families[i]->dump();
+        }
+    }
     dump_all();
     CHECK(false);
 }
@@ -734,15 +755,59 @@ static bool converged(void)
     return true;
 }
 
+static void drive_families(void)
+{
+    for (uint32_t i = 0; i < FAMILIES; ++i) {
+        if (set(families[i]) && families[i]->drive != NULL) {
+            families[i]->drive();
+        }
+    }
+}
+
+static bool families_settled(void)
+{
+    for (uint32_t i = 0; i < FAMILIES; ++i) {
+        if (set(families[i]) && families[i]->settled != NULL &&
+            !families[i]->settled()) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool goal_reached(void *ctx)
 {
     const struct goal *goal = ctx;
 
     drive();
+    drive_families();
     if (goal->answers != UINT64_MAX && ioc.answers > goal->answers) {
         return true;
     }
-    return answered(goal->want) && (!goal->converge || converged());
+    return answered(goal->want) &&
+           (!goal->converge || (families_settled() && converged()));
+}
+
+/* Never holds: the world runs its whole span. */
+static bool pump(void *ctx)
+{
+    (void)ctx;
+    drive_families();
+    return false;
+}
+
+/* Runs the world for a span of the steps, with the set families driven between
+ * its rounds. A profile with none to drive keeps iow_run_for and so its
+ * schedules (iocluster.md invariant 2). */
+static void run_span(uint64_t ns)
+{
+    for (uint32_t i = 0; i < FAMILIES; ++i) {
+        if (set(families[i]) && families[i]->drive != NULL) {
+            (void)iow_run_until(pump, NULL, ns);
+            return;
+        }
+    }
+    iow_run_for(ns);
 }
 
 /* -------------------------------------------------------------------------
@@ -855,7 +920,8 @@ static void world_sizes(void)
     iow.store.sync_mode = (uint8_t)s->sync_mode;
     iow.store.direct_io = (uint8_t)s->direct_io;
     iow.store.flush_interval_ns = s->flush_interval_ns;
-    iow.store.max_clients = IOC_CLIENTS;
+    iow.store.max_clients =
+        IOC_CLIENTS + ((ioc.profile & IOC_LIBRARY) != 0 ? IOC_INCARNATIONS : 0);
 }
 
 /* The least pinned_payload_bytes vsr_layout takes for these limits: one
@@ -977,6 +1043,11 @@ static void start(void)
 
     iow_open_sim_sized(ioc.members, ioc.seed, &ioc.faults, s->block_bytes);
     world_sizes();
+    for (uint32_t i = 0; i < FAMILIES; ++i) {
+        if (set(families[i]) && families[i]->open != NULL) {
+            families[i]->open();
+        }
+    }
     iow.segments = s->segments;
     if (s->extra_segments != 0) {
         uint32_t fixed = iow_smallest_segments() + s->extra_segments;
@@ -1038,11 +1109,6 @@ static void warm(void)
     ioc_trace("warm: %" PRIu64 " answered, checkpoints published", ioc.answers);
 }
 
-static bool set(const struct ioc_family *family)
-{
-    return family->flag == 0 || (ioc.profile & family->flag) != 0;
-}
-
 /* iocluster.md "A run", 3: one action of a family drawn by its weight. */
 static void step(void)
 {
@@ -1067,7 +1133,7 @@ static void step(void)
     span =
         IOW_MS +
         ioc_draw((uint32_t)(3 * ioc.sizes.view_timeout_ns / IOW_MS)) * IOW_MS;
-    iow_run_for(span);
+    run_span(span);
     for (uint32_t i = 0; i < FAMILIES; ++i) {
         if (set(families[i]) && families[i]->tick != NULL) {
             families[i]->tick();
@@ -1084,6 +1150,11 @@ static void converge(const char *what)
     struct goal goal = {want, UINT64_MAX, true};
 
     demand(0, want);
+    for (uint32_t i = 0; i < FAMILIES; ++i) {
+        if (set(families[i]) && families[i]->demand != NULL) {
+            families[i]->demand();
+        }
+    }
     for (uint32_t i = 1; i <= ioc.clients; ++i) {
         if (!clients[i].open) {
             clients[i].quota = 1;
@@ -1147,6 +1218,11 @@ static void end_phase(void)
     converge("I6");
     one_down();
     converge("I6 again");
+    for (uint32_t i = 0; i < FAMILIES; ++i) {
+        if (set(families[i]) && families[i]->finish != NULL) {
+            families[i]->finish();
+        }
+    }
 }
 
 static uint64_t highest_checkpoint(void)
@@ -1200,9 +1276,20 @@ static void run(uint64_t seed, uint32_t steps, bool trace, bool quiet,
     if (!quiet) {
         printf("seed %" PRIu64 " passed: %" PRIu64 " answered, %" PRIu64
                " crashes, %" PRIu64 " restarts, checkpoint op %" PRIu64
-               ", %" PRIu64 " ms\n",
+               ", %" PRIu64 " ms",
                seed, ioc.answers, ioc.crashes, ioc.restarts,
                highest_checkpoint(), iow_now() / IOW_MS);
+        if ((profile & IOC_LIBRARY) != 0) {
+            const struct ioc_library *l = &ioc.library;
+
+            printf("; library %" PRIu64 " answered, %" PRIu64
+                   " abandoned, reads %" PRIu64 " linearizable %" PRIu64
+                   " causal, program restarts %" PRIu64 " saved %" PRIu64
+                   " without",
+                   l->answers, l->abandoned, l->linearizable, l->causal,
+                   l->resumed, l->renewed);
+        }
+        putchar('\n');
         fflush(stdout);
     }
     iow.reply = NULL;
@@ -1287,7 +1374,7 @@ static void base_act(void)
         uint64_t span = draw_range(2, 10) * ioc.sizes.view_timeout_ns;
 
         ioc_trace("run for %" PRIu64 " ms", span / IOW_MS);
-        iow_run_for(span);
+        run_span(span);
     } else if ((pick -= weights[1]) < weights[2]) {
         base_crash(crashable, crash_count);
     } else {
@@ -1295,8 +1382,8 @@ static void base_act(void)
     }
 }
 
-const struct ioc_family ioc_base = {"base",   0,    NULL, base_weight,
-                                    base_act, NULL, NULL};
+const struct ioc_family ioc_base = {
+    .name = "base", .weight = base_weight, .act = base_act};
 
 /* -------------------------------------------------------------------------
  * Arguments and campaigns

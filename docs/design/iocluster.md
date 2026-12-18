@@ -1,6 +1,6 @@
 # Seeded I/O scheduler
 
-Covers: `tests/fuzzy/iocluster.c`, `tests/fuzzy/iocluster.h`, `tests/fuzzy/iocluster_disks.c`, `tests/fuzzy/iocluster_harsh.c`, `tests/fuzzy/iocluster_network.c`, `tests/fuzzy/iocluster_damage.c`, `tests/fuzzy/iocluster_kernel.c`
+Covers: `tests/fuzzy/iocluster.c`, `tests/fuzzy/iocluster.h`, `tests/fuzzy/iocluster_disks.c`, `tests/fuzzy/iocluster_harsh.c`, `tests/fuzzy/iocluster_network.c`, `tests/fuzzy/iocluster_damage.c`, `tests/fuzzy/iocluster_kernel.c`, `tests/fuzzy/iocluster_clients.c`
 Contract: `tests/README.md` (how to run it); this doc holds its arguments, flags and oracles
 Tests: the program checks itself; make check runs it with its defaults.
 
@@ -11,7 +11,8 @@ stack. From one seed, a run draws a group of three to five members, a
 durability mode, the sizes of its limits, logs and engines, and a sequence
 of actions: requests, checkpoints, crashes and restarts, partitions and
 network faults, disks that fill, fail or hang and recover, damaged files,
-and kernel shortages. Each member is a real engine, core and store of
+kernel shortages, and client programs that run the client library, read, and
+crash. Each member is a real engine, core and store of
 `tests/lib/io_world` ([harnesses.md](harnesses.md)) on its own node of one
 simulated world ([sim.md](sim.md)), driven through `include/vsr-io.h`'s loop
 as a caller would. Safety is checked after every action. Once the faults
@@ -19,9 +20,8 @@ stop, the group must converge and answer requests, also with one member
 down.
 
 It is the I/O world's counterpart of the core's seeded scheduler
-([testing.md](testing.md) "The layers"). It runs no client library, changes
-no membership and asks no read barrier: open/test-io-cluster-scheduler keeps
-those.
+([testing.md](testing.md) "The layers"). It changes no membership
+(open/test-io-cluster-scheduler).
 
 ## Invariants
 
@@ -58,16 +58,21 @@ every action on one line with stable member and client indices after the
 world's time in milliseconds. With `SEEDS` (`quiet` required) it runs seeds
 `SEED..SEED+SEEDS-1`, prints `FAIL` and the header of each failing seed and
 a summary, and exits 1 on any failure. Without arguments it runs what
-`make check` runs: seeds 3, 11 and 12 under profile 2, then under
-profile 1695 (`1`, `2`, `4`, `8`, `16`, `128`, `512` and `1024`), 200
-actions each, within a minute on one core. A profile with a flag the program
-doesn't take is refused with exit status 2: `32`, `64` and `256` always, and
+`make check` runs: seeds 3, 11 and 12 under profile 2, under profile 260 (`4`
+and `256`), then under profile 1951 (`1`, `2`, `4`, `8`, `16`, `128`, `256`,
+`512` and `1024`), 200 actions each, within a minute on one core. A profile with
+a flag the program doesn't take is refused with exit status 2: `32` and `64`
+always, and
 each family's flag until its file is in the family table. Each run prints its
 header before it acts: the seed, the profile, the members, `f`, the mode,
 the clients and every drawn size, then the replay command
 `./tests/fuzzy/iocluster SEED 1 STEPS trace PROFILE`; and after its end
 phase a line with what it answered, its crashes and restarts, the highest
-`checkpoint_op` and the world's time.
+`checkpoint_op` and the world's time. Under flag `256` the header adds the
+programs, lanes, keys, request timeout and the bound `IOC_OPEN_MAX`, and the
+line adds the library's requests answered, the requests abandoned, the reads
+answered of each kind, and the program restarts with and without saved state.
+Trace lines name programs and lanes by their indices from 1.
 
 ### Profile flags
 
@@ -80,18 +85,20 @@ phase a line with what it answered, its crashes and restarts, the highest
 | `8` | Harsh crashes: unsynced blocks and names lost at a crash, crashes in any state and of several members within the budget, under `VSR_DURABLE` outages of the whole group, and crashes soon after a store was created |
 | `16` | Disks: one, several or every member's disk fills, fails or hangs, then recovers |
 | `128` | Network faults: drawn drop, corrupt, reset, split and delay rates, and resets of a pair's connections |
+| `256` | Client programs: the client library's lanes, over requests of a key-value store, linearizable and causal reads, and program crashes with and without saved state ("Clients") |
 | `512` | Damage: damaged or lost files of a member that is down, bit rot on the reads of one that is up, on at most `f` members |
 | `1024` | Kernel shortages: link, listener and slot-clear records and engine submissions refused with errnos of the shortage and environment classes |
 
-Flags `32`, `64` and `256` are not used; they are kept for membership
-changes, read barriers and clients (open/test-io-cluster-scheduler), with
-the core scheduler's meanings where those carry over.
+Flag `32` is kept for membership changes, with the core scheduler's meaning
+(open/test-io-cluster-scheduler). Flag `64`, the core scheduler's read
+barriers, is not used: the client programs of `256` ask them, since a read's
+barrier comes from the library and its value from the key-value state.
 
 ### A run
 
 1. **Configuration.** In this order: the mode, one each in two; three to
    five members, `f` two with five and one otherwise; the clients, one to
-   the store's `max_clients`, 8; the core limits, the store options, the
+   `IOC_CLIENTS`, 8; the core limits, the store options, the
    engine limits, the timeouts, a `checkpoint_interval` short enough for
    checkpoints to come often, and the world's latencies, in the ranges
    below; then flag 2's sizes, which replace some of those; then, in the
@@ -100,15 +107,20 @@ the core scheduler's meanings where those carry over.
    draw is made again. Under flag 2 a slab that would carry no 64-byte
    command doubles until it does, with no draw.
 2. **Start.** The world opens with `ioc.faults` and the run's block size
-   (`iow_open_sim_sized`), every node opens, the
+   (`iow_open_sim_sized`), each set family sets the world's fields it needs
+   (its `open`), every node opens, the
    mesh is made, every member attaches with `VSR_START_NEW` and the group is
    `NORMAL` within 60 s of world time; the directory of the stores is
    synced (`iow_sync_root`).
 3. **Steps.** Each of `STEPS` actions draws a family, among the set ones
    with something to do, by its weight, and takes one of its actions; the
-   base's weight is 10, that of `4` and of `128` 2 each, that of `1024` 3. The world then runs for a drawn span of 1 ms to
-   three view timeouts, each set family's `tick` runs, and the oracles are
-   checked.
+   base's weight is 10, that of `4` and of `128` 2 each, that of `1024` 3,
+   that of `256` the sum of what its programs can do, at most 10. The world
+   then runs for a drawn span of 1 ms to three view timeouts, each set family's
+   `tick` runs, and the oracles are checked. A set family with a `drive` hook,
+   that of `256`, is driven between the world's rounds (`iow_run_until`);
+   without one the span is a plain `iow_run_for`, so that those schedules are
+   what they were before the hook (invariant 2).
 
 | Draw | Range |
 | --- | --- |
@@ -122,8 +134,11 @@ the core scheduler's meanings where those carry over.
 
 ### Clients
 
-A client has at most one request outstanding. It sends its next number to a
-drawn member, as a command of a drawn size from 64 bytes to the drawn
+The base's clients, `iow_client(1)` to `iow_client(8)`, run in every profile,
+and flag `256` adds programs beside them.
+
+**The base's.** A client has at most one request outstanding. It sends its next
+number to a drawn member, as a command of a drawn size from 64 bytes to the drawn
 `command_bytes` (under flag 2, one command in eight is `command_bytes`
 itself), and sends the same request again, the same number and the
 same bytes, after `NOT_PRIMARY` or `BUSY` (once `retry_ns` has passed), after
@@ -137,6 +152,47 @@ An `EXECUTED` reply moves it to its next number. `OK`, `NOT_PRIMARY` and
 `STALE_REQUEST` to a number below its current one: a member that held an
 earlier send answers so once the newer request is known. Any other status
 fails the run.
+
+**Programs (flag `256`).** A run draws, in this order: the programs, `P`, 1 to
+3; the lanes of each, `L`, 1 or 2; the keys, `K`, 2 to 6, named `k0` to `k5`;
+the request timeout, 1 to 4 view timeouts. The backoff is `retry_ns`, up to 8
+view timeouts. Every replica runs `examples/kv.c` (`iow.application`).
+
+- *A program* is one `vsr-client.h` arena, seeded with the group's membership,
+  and its saved state: the last image it exported and the bodies of its pending
+  requests. It saves after it opens its lanes, after every begin, before the
+  attempt is sent, and after a DONE one time in two.
+- *An incarnation* is `iow_client(n)`, `n` from 9 to 24. Every lane opened takes
+  a new one, never used again, and a run has at most `IOC_INCARNATIONS`, 16, of
+  them. The store's `max_clients` is then 24. It bounds the clients admitted and
+  sizes arenas, but no file, so the configurations that flag `2` draws attach
+  with it as with 8.
+- *A request* is a command on one drawn key: `set kN v<client>.<number>`, so
+  that every value set is unique (4 in 8), `incr kN` (2), `del kN` (1) or
+  `get kN` (1).
+- *The transport.* An attempt goes to the member the library names; if that
+  member is down, it is lost. One in 16 is lost besides, one in 16 also goes to
+  another member that is up, and one reply in 16 is lost. The library's
+  deadlines bring the retries. A member whose engine has left a quarter of its
+  `events` waiting takes nothing more from the programs, which keeps them clear
+  of open/run-loop-completion-behind-requests. The reply hook queues each reply
+  with its time, and the library gets it between two rounds of the world.
+- *A read* is one at a time for each program, linearizable or causal: the
+  library gives the barrier and the target, and a linearizable read with no
+  known primary becomes causal. Its deadline is 1 to 8 view timeouts ahead. At
+  READ_READY the program takes its key's value from the replica's state, and
+  gives `fence.applied` to `vsr_client_observe`. It drops the read on a refusal,
+  on a crash of the member or its own, and after 32 view timeouts. A read to a
+  member that takes nothing is never asked.
+- *The base's commands never change the map*, and the programs' model relies on
+  it: kv reads one as text that ends at the first zero byte of its 8-byte
+  number, while the shortest command that changes the map has five bytes, so it
+  would take a number of 2^32.
+
+At most `IOC_OPEN_MAX`, 12, operations are open at once: a request per lane
+(6), a read per program (3), and the requests that crashes without saved state
+abandon (`IOC_ABANDONED`, 3 a run), which stay open to the end. It is checked at
+each begin, and lies below the checker's window, `LIN_WINDOW`, 16.
 
 ### Failure budget
 
@@ -223,6 +279,16 @@ they take no state away.
   `connect_timeout_ns` stay the world's at open. Only `network` changes
   (`vsr_sim_set_faults` with `ioc.faults`' disk and clock faults), so the
   disk and clock faults other families drew stay.
+- **`256`.** By weight: begin a request on an idle lane (6), begin a read in a
+  program that has none open (2), crash a program and start it again with its
+  saved state (1), or without (1), while the budgets of abandoned requests and
+  of incarnations allow it. A crash takes the arena, the replies queued and
+  those still to come to what the process sent. With saved state, a new arena
+  imports the image; each lane that comes back DETACHED is resumed with its
+  saved body three times in four, else queried, and resumed when the query
+  settles nothing or goes unanswered for a request timeout. Without it, the
+  program opens new incarnations, and the old ones' requests are abandoned.
+  Replies, deadlines, resumes and queries move in the `drive` hook.
 - **`512`.** Weight 3 while a member that is down may have damage drawn,
   else 1 while one that is up may. On a member that is down, one of the
   kinds its files allow: a byte flipped (`vsr_sim_file_corrupt`) in one or
@@ -268,7 +334,9 @@ After every action:
 - **I1 Exactly once.** Every reply to one request carries the same op and
   result (W3), no request is executed at two ops of the history (each
   client's numbers rise along it), and each answer names the op that holds
-  its request.
+  its request. It covers every incarnation, the base's and the programs', so a
+  request executes at most once across retries, redirects and the restarts of a
+  program that kept its state.
 - **I2 One history.** Every replica applies in order (W1) and reaches the
   same digest at every op (W2), and each member that is up holds the
   history's digest at the op it applied.
@@ -287,6 +355,21 @@ After every action:
 - **I5 Engines run.** No open node's engine has stopped:
   `vsr_io_get_stats` reports no `failure`.
 
+As the programs of flag `256` run:
+
+- **I8 Lanes never fail.** No outcome of the library is FAILED, and every
+  status that answers a lane, a query or a read, its reply lost or not, is one
+  `docs/vsr-api.md` allows such a client. In one epoch, with room for every
+  incarnation, that rules out `NEW_EPOCH`, `INVALID` and `LIMIT` for requests,
+  and `STALE_REQUEST` but for an earlier number. A DONE's op holds the lane's
+  request in the history. A second DONE of a request, from a resume after a DONE
+  that wasn't saved, carries the same op, code and result.
+- **I9 Reads see the history.** Each READ_READY, that of a dropped read too, is
+  at or past its barrier's `min_op`, and the key's value at the replica is the
+  history's at that op: what kv's own `apply` leaves on a map that holds only
+  the key, over the history's library requests up to that op, each with the body
+  its program began.
+
 At the end:
 
 - **I6 Convergence.** Within 60 s of world time after the faults stop and
@@ -294,10 +377,19 @@ At the end:
   epoch, a request of every client is answered (its open one, or a new
   one), every member has applied every answered request with the
   history's digest (W8), and no replica, store or engine reports anything
-  it waits for.
+  it waits for. Under flag `256`, each lane's open request is answered too, and
+  one more of each lane.
 - **I7 One member down.** A drawn member crashes, and requests well over
   `batch_entries`, twice it plus two, are each answered within 60 s of
   world time. The member is started again and I6 holds once more.
+- **I10 Linearizable keys**, once after the last I6. The history of every key
+  is linearizable under kv's semantics (`lin_check`,
+  [harnesses.md](harnesses.md)), from what the programs observed alone: each
+  request from its begin to the arrival of its first answer, the abandoned ones
+  left open, and each linearizable read answered, as a `get`. A request that a
+  query settled without a result has an unknown one. A read never answered
+  constrains nothing, and causal reads, which aren't linearizable, are I9's
+  alone. On a failure it prints the key's operations.
 
 ### End phase
 
@@ -305,12 +397,14 @@ Each set family undoes its faults: partitions heal, the network's faults
 return to the world's at open, every disk works with no capacity bound, no
 hang and no rot, a member whose reads still rotted is crashed (it owes a
 recovery until a later start), a removal drawn for a member's next start is
-dropped, and the hook's rules and refusals are cleared. Flag `8`'s
+dropped, and the hook's rules and refusals are cleared. No program crashes,
+nothing more of theirs is lost or doubled, and every DETACHED lane is resumed.
+Flag `8`'s
 `unsynced_keep_ppm` stays: I7's crash may lose what was never flushed too.
 Every member that is down, or whose replica failed, is started again. I6,
-then I7, then I6 are checked. A failed wait checks I1 to I5 first, so that
-one of them names a cause; else it prints every client, every member's
-status and every node (`iow_dump_node`), and aborts.
+then I7, then I6 are checked, then I10. A failed wait checks I1 to I5 first, so
+that one of them names a cause; else it prints every client, every member's
+status, every program and every node (`iow_dump_node`), and aborts.
 
 ### What it finds
 
@@ -322,6 +416,7 @@ Each family is shown to bite by a bug its fixed area once had, put back:
 | A log made without the directory's flush before `READY` (decisions/log-created-aside) | I3, flag `8` without flag `1`: a crash before the first checkpoint, whose clients file flushes the directory, loses the log's name; with flag `1` the warm start's checkpoint comes before any crash, and no log is made again |
 | A failed flush whose bytes are not written again (decisions/failed-flush-writes-again) | I3, flag `16` |
 | A shortage on an `ACCEPT` that stops the engine (decisions/errno-classes) | I5, flag `1024` |
+| A route compared with an older log entry of its client, which answers `INVALID` to a matching retry ([core/requests.md](core/requests.md) "Client routes") | Nothing, with flags `4`, `8` and `256`; I8 would name it. It needs a request's load held across a view change, and the request's own entry dropped from the log cache for want of payload while the one before it stays: these runs pin at most 1 KiB a command in a budget of 64 KiB. `tests/regression/matching_retry_after_eviction` scripts it |
 
 The first seed and profile that find each, or the seeds that find none,
 are in `tests/README.md`.
@@ -333,7 +428,11 @@ are in `tests/README.md`.
   rules and refusals, its application's history and reply table, and its
   checks. What it learns of a replica comes from STATUS ops and
   `vsr_io_replica_status`, and whether its store is `READY` from the
-  store's state; of an engine, from `vsr_io_get_stats`.
+  store's state; of an engine, from `vsr_io_get_stats`. The client programs also read how many requests an
+  engine's queue holds (`events_count`).
+- **Client library** ([client.md](client.md)). Only the programs of flag `256`
+  use it, through `include/vsr-client.h`, over `examples/kv.c` as the group's
+  application.
 - **Simulation** ([sim.md](sim.md)). Faults come from the world's network,
   disk and crash model: per-node disks (`vsr_sim_set_node_disk`), hangs,
   partitions, resets, file damage (`vsr_sim_file_corrupt`).
@@ -354,8 +453,12 @@ are in `tests/README.md`.
 
 ## Known limits
 
-- No client library, membership change or read barrier
-  (open/test-io-cluster-scheduler).
+- No membership change (open/test-io-cluster-scheduler), so the client library
+  sees one epoch.
+- A causal read seldom finds a replica behind its `min_op`: backups apply within
+  a heartbeat, and a read begins after a drawn span. A core that ignores
+  `min_op` fails no seed from 1 to 15 of profile 268. `tests/integration/kv_world`
+  scripts a read that has to wait.
 - Under `VSR_REPLICATED` the whole group is never down at once: the mode
   promises nothing then ([model.md](model.md) "Replication and recovery").
 - Only the simulation: real rings run the scripted I/O world tests alone.

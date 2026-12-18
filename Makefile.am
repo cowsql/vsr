@@ -472,12 +472,16 @@ tests_fuzzy_cluster_room_CPPFLAGS = $(AM_CPPFLAGS) \
   -DCLUSTER_DEFAULT_COUNT=16 -DCLUSTER_DEFAULT_PROFILE=861
 tests_fuzzy_cluster_room_LDADD = $(LIBVSR)
 # The seeded I/O scheduler (docs/design/iocluster.md): one file per family of
-# faults behind iocluster.h. Without arguments, seeds 3, 11 and 12 of
-# profiles 2 and 1695 (1, 2, 4, 8, 16, 128, 512 and 1024), 200 actions each.
+# faults behind iocluster.h, and one of client programs that run examples/kv.c
+# and check it with tests/lib/linearize. Without arguments, seeds 3, 11 and 12
+# of profiles 2, 260 (4 and 256) and 1951 (1, 2, 4, 8, 16, 128, 256, 512 and
+# 1024), 200 actions each.
 tests_fuzzy_iocluster_SOURCES = tests/fuzzy/iocluster.c \
   tests/fuzzy/iocluster.h tests/fuzzy/iocluster_network.c \
   tests/fuzzy/iocluster_harsh.c tests/fuzzy/iocluster_disks.c \
-  tests/fuzzy/iocluster_damage.c tests/fuzzy/iocluster_kernel.c $(IO_WORLD)
+  tests/fuzzy/iocluster_damage.c tests/fuzzy/iocluster_kernel.c \
+  tests/fuzzy/iocluster_clients.c examples/kv.c examples/kv.h \
+  tests/lib/linearize.c tests/lib/linearize.h $(IO_WORLD)
 tests_fuzzy_iocluster_LDADD = $(LIBVSR)
 EXTRA_PROGRAMS = tests/benchmark/core
 tests_benchmark_core_SOURCES = tests/benchmark/core.c \

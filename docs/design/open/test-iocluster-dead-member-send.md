@@ -7,8 +7,7 @@ A primary that applies nothing until every member was sent the commitment
 (decisions/boundary-final-commit), put back as a wait for every member at
 every commit, fails no seed of `tests/fuzzy/iocluster`: none from 1 to 200
 of profile 0, 200 actions, nor with I7 asking eight times as many requests
-([iocluster.md](../iocluster.md), "What it finds"). The other three bugs put
-back each fail a seed.
+([iocluster.md](../iocluster.md), "What it finds").
 
 It hides because the simulated network gives up on a dead peer. A SEND to a
 crashed member ends with RETRY within `connect_timeout_ns` or
