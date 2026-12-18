@@ -597,12 +597,31 @@ void ioc_members_examples(void)
     ioc_propose(&next);
     CHECK(ioc_may_owe(0) && !ioc_may_owe(1u << 0) && !ioc_may_owe(1u << 1) &&
           ioc_may_owe(1u << 3));
-    /* 4 owes a recovery: the new group can lose no other. */
-    ioc.member[3].owes = true;
-    CHECK(ioc_may_owe(0) && !ioc_may_owe(1u << 1));
     /* A group that lacks more than its f members isn't proposed. */
+    ioc.member[0].down = true;
+    CHECK(tolerates(&next));
     ioc.member[1].down = true;
     CHECK(!tolerates(&next));
+
+    /* Once it is committed, the old group stays in force until the handoff is
+     * done: until then neither 1 nor 2 may owe a recovery, and then one may. 3
+     * is gone for good. */
+    ioc_commit();
+    CHECK(ioc.known.epoch == 1 && ioc.proposed.count == 0);
+    CHECK(ioc_may_owe(1u << 3) && !ioc_may_owe(1u << 0));
+    memset(&ioc.previous, 0, sizeof(ioc.previous));
+    CHECK(ioc_may_owe(1u << 0) && ioc_may_owe(1u << 2) &&
+          !ioc_may_owe(1u << 0 | 1u << 3) && ioc_gone(2));
+
+    /* With 3 alive and 4 owing a recovery, the old group can spare 1 or 2, but
+     * the new one, once proposed, can't. */
+    example_group(3);
+    ioc.member[3].owes = true;
+    CHECK(ioc_may_owe(1u << 0) && !ioc_gone(3));
+    next = successor(3, 4);
+    ioc_propose(&next);
+    CHECK(!ioc_may_owe(1u << 0) && !ioc_may_owe(1u << 1) &&
+          ioc_may_owe(1u << 2));
 
     /* Of {1, 2, 3, 4}, all alive, any may go, and three stay. */
     example_group(4);
