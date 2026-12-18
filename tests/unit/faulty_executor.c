@@ -140,7 +140,7 @@ static void submit(struct world *w, uint32_t node,
 {
     struct vsr_io_executor ex = w->ex[node];
 
-    CHECK(ex.ops->submit_and_wait(ex.ctx, sqes, count, 0, 0, 0) == 0);
+    CHECK(ex.ops->submit_and_wait(ex.ctx, sqes, count, NULL, 0, 0, 0) == 0);
 }
 
 static uint32_t reap(struct world *w, uint32_t node, struct vsr_io_cqe *cqes,
@@ -801,7 +801,7 @@ static void test_reserved(void)
     memset(&options, 0, sizeof(options));
     options.seed = seed;
     open_world(&w, &traces[0], &options);
-    CHECK(w.ex[0].ops->submit_and_wait(w.ex[0].ctx, &sqe, 1, 0, 0, 0) ==
+    CHECK(w.ex[0].ops->submit_and_wait(w.ex[0].ctx, &sqe, 1, NULL, 0, 0, 0) ==
           -EINVAL);
     CHECK(vsr_sim_inflight(w.sim, 0) == 0);
     close_world(&w);
@@ -1130,16 +1130,19 @@ static void test_wait(void)
 
     /* Two available, three wanted: blocks as the bare node would. */
     hold_nops(&w, 0x70, 3);
-    CHECK(ex.ops->submit_and_wait(ex.ctx, NULL, 0, 3, 0, VSR_NO_DEADLINE) == 0);
+    CHECK(ex.ops->submit_and_wait(ex.ctx, NULL, 0, NULL, 3, 0,
+                                  VSR_NO_DEADLINE) == 0);
     CHECK(!vsr_sim_ready(w.sim, 0));
     sqe = make_sqe(VSR_IO_SQE_NOP, -1, 0x73);
-    CHECK(ex.ops->submit_and_wait(ex.ctx, &sqe, 1, 3, 0, VSR_NO_DEADLINE) == 0);
+    CHECK(ex.ops->submit_and_wait(ex.ctx, &sqe, 1, NULL, 3, 0,
+                                  VSR_NO_DEADLINE) == 0);
     CHECK(vsr_sim_ready(w.sim, 0));
     CHECK(reap(&w, 0, cqes, 8) == 3);
 
     /* Two available, two wanted: returns at once. */
     hold_nops(&w, 0x74, 3);
-    CHECK(ex.ops->submit_and_wait(ex.ctx, NULL, 0, 2, 0, VSR_NO_DEADLINE) == 0);
+    CHECK(ex.ops->submit_and_wait(ex.ctx, NULL, 0, NULL, 2, 0,
+                                  VSR_NO_DEADLINE) == 0);
     CHECK(vsr_sim_ready(w.sim, 0));
     CHECK(reap(&w, 0, cqes, 8) == 2);
 
@@ -1147,7 +1150,7 @@ static void test_wait(void)
      * the window does, as it would with the completion in the ring. */
     hold_nops(&w, 0x77, 2);
     start = ex.ops->now(ex.ctx);
-    CHECK(ex.ops->submit_and_wait(ex.ctx, NULL, 0, 4, 10 * MS,
+    CHECK(ex.ops->submit_and_wait(ex.ctx, NULL, 0, NULL, 4, 10 * MS,
                                   VSR_NO_DEADLINE) == 0);
     CHECK(!vsr_sim_ready(w.sim, 0));
     for (uint32_t spin = 0; !vsr_sim_ready(w.sim, 0); ++spin) {
@@ -1160,7 +1163,8 @@ static void test_wait(void)
     /* One available, more wanted, a deadline: returns at the deadline. */
     hold_nops(&w, 0x79, 2);
     start = ex.ops->now(ex.ctx);
-    CHECK(ex.ops->submit_and_wait(ex.ctx, NULL, 0, 3, 0, start + 5 * MS) == 0);
+    CHECK(ex.ops->submit_and_wait(ex.ctx, NULL, 0, NULL, 3, 0,
+                                  start + 5 * MS) == 0);
     CHECK(!vsr_sim_ready(w.sim, 0));
     for (uint32_t spin = 0; !vsr_sim_ready(w.sim, 0); ++spin) {
         CHECK(spin < SPIN_MAX);
@@ -1176,7 +1180,8 @@ static void test_wait(void)
     sqe = make_sqe(VSR_IO_SQE_NOP, -1, 0x7B);
     submit(&w, 0, &sqe, 1);
     CHECK(reap(&w, 0, cqes, 8) == 0);
-    CHECK(ex.ops->submit_and_wait(ex.ctx, NULL, 0, 2, 0, VSR_NO_DEADLINE) == 0);
+    CHECK(ex.ops->submit_and_wait(ex.ctx, NULL, 0, NULL, 2, 0,
+                                  VSR_NO_DEADLINE) == 0);
     CHECK(vsr_sim_ready(w.sim, 0));
     for (uint32_t spin = 0; reap(&w, 0, cqes, 8) == 0; ++spin) {
         CHECK(spin < options.delay_reaps_max);
@@ -1206,10 +1211,10 @@ static void test_refused(void)
     batch[1].length = MESSAGE_BYTES;
     /* The inner executor's reserved value, then the wrapper's. */
     batch[2] = make_sqe(VSR_IO_SQE_NOP, -1, UINT64_MAX);
-    CHECK(w.ex[0].ops->submit_and_wait(w.ex[0].ctx, batch, 3, 0, 0, 0) ==
+    CHECK(w.ex[0].ops->submit_and_wait(w.ex[0].ctx, batch, 3, NULL, 0, 0, 0) ==
           -EINVAL);
     batch[2].user_data = FAULTY_EXECUTOR_USER_DATA;
-    CHECK(w.ex[0].ops->submit_and_wait(w.ex[0].ctx, batch, 3, 0, 0, 0) ==
+    CHECK(w.ex[0].ops->submit_and_wait(w.ex[0].ctx, batch, 3, NULL, 0, 0, 0) ==
           -EINVAL);
     CHECK(vsr_sim_inflight(w.sim, 0) == 0);
     faulty_executor_stats(w.faulty[0], &stats);
@@ -1629,6 +1634,104 @@ static void test_batches(void)
     close_world(&w);
 }
 
+/* An inner executor that takes the first `partial_limit` records of a batch
+ * and refuses the rest with -ENOMEM, as an executor short of memory may:
+ * the simulation's own ops, but for submit_and_wait. */
+static const struct vsr_io_executor_ops *partial_inner;
+static struct vsr_io_executor_ops partial_ops;
+static uint32_t partial_limit;
+static uint32_t partial_offered; /* Records of the last batch. */
+
+static int partial_submit(void *ctx, const struct vsr_io_sqe *sqes,
+                          uint32_t count, uint32_t *taken, uint32_t want,
+                          uint64_t min_wait_ns, uint64_t deadline_ns)
+{
+    partial_offered = count;
+    if (count <= partial_limit) {
+        return partial_inner->submit_and_wait(ctx, sqes, count, taken, want,
+                                              min_wait_ns, deadline_ns);
+    }
+    CHECK(partial_inner->submit_and_wait(ctx, sqes, partial_limit, taken, 0, 0,
+                                         0) == 0);
+    CHECK(*taken == partial_limit);
+    return -ENOMEM;
+}
+
+/* submit_and_wait's *taken counts the caller's records, faults on or off:
+ * the inner executor's count passes through, less the CANCELs the wrapper
+ * appends after the caller's records; a record shortened at submission
+ * keeps its place. Only the records taken count as shortened. NULL taken
+ * is allowed. */
+static void test_taken(void)
+{
+    static char buffer[MESSAGE_BYTES];
+    static const struct {
+        uint32_t limit;
+        int returned;
+        uint32_t taken;
+    } quiet_cases[] = {{2, -ENOMEM, 2}, {0, -ENOMEM, 0}, {UINT32_MAX, 0, 3}},
+      fault_cases[] = {{2, -ENOMEM, 2},
+                       {0, -ENOMEM, 0},
+                       {4, -ENOMEM, 3}, /* Took one CANCEL of three. */
+                       {UINT32_MAX, 0, 3}};
+    struct faulty_executor_options options = rates();
+    struct vsr_io_executor bare;
+    struct vsr_io_sqe batch[3];
+    struct world w;
+    int32_t listener;
+    int32_t client;
+    int32_t server;
+    uint64_t user_data = 0x6000;
+
+    open_world(&w, &traces[0], &options);
+    listener = listen_on(&w, 0x20);
+    connect_pair(&w, listener, 0x30, &client, &server);
+    bare = vsr_sim_executor(w.sim, 1);
+    partial_inner = bare.ops;
+    partial_ops = *bare.ops;
+    partial_ops.submit_and_wait = partial_submit;
+    bare.ops = &partial_ops;
+    faulty_executor_init(w.faulty[1], &bare, &options);
+    w.ex[1] = faulty_executor_handle(w.faulty[1]);
+    for (uint32_t on = 0; on < 2; ++on) {
+        uint32_t cases = on ? sizeof(fault_cases) / sizeof(fault_cases[0])
+                            : sizeof(quiet_cases) / sizeof(quiet_cases[0]);
+
+        if (on) {
+            options.short_ppm = PPM;
+            options.cancel_recv_ppm = PPM;
+            set_rates(&w, 1, &options);
+        }
+        for (uint32_t c = 0; c < cases; ++c) {
+            uint32_t limit = on ? fault_cases[c].limit : quiet_cases[c].limit;
+            int returned =
+                on ? fault_cases[c].returned : quiet_cases[c].returned;
+            uint32_t want = on ? fault_cases[c].taken : quiet_cases[c].taken;
+            struct faulty_executor_stats before;
+            struct faulty_executor_stats after;
+            uint32_t taken = UINT32_MAX;
+
+            for (uint32_t i = 0; i < 3; ++i) {
+                batch[i] = make_sqe(VSR_IO_SQE_RECV, server, user_data++);
+                batch[i].addr = buffer;
+                batch[i].length = MESSAGE_BYTES;
+            }
+            partial_limit = limit;
+            faulty_executor_stats(w.faulty[1], &before);
+            CHECK(w.ex[1].ops->submit_and_wait(w.ex[1].ctx, batch, 3, &taken, 0,
+                                               0, 0) == returned);
+            faulty_executor_stats(w.faulty[1], &after);
+            CHECK(partial_offered == (on ? 6u : 3u));
+            CHECK(taken == want);
+            CHECK(after.shortened - before.shortened == (on ? want : 0));
+        }
+    }
+    partial_limit = 1;
+    CHECK(w.ex[1].ops->submit_and_wait(w.ex[1].ctx, batch, 3, NULL, 0, 0, 0) ==
+          -ENOMEM);
+    close_world(&w);
+}
+
 /* Rates above 1,000,000 ppm saturate: the same trace as at 1,000,000. */
 static void test_saturated(void)
 {
@@ -1656,14 +1759,23 @@ struct unit {
 };
 
 static const struct unit units[] = {
-    {"reserved", test_reserved},         {"transparent", test_transparent},
-    {"each_fault", test_each_fault},     {"random_walk", test_random_walk},
-    {"refused", test_refused},           {"chains", test_chains},
-    {"capacity", test_capacity},         {"map", test_map},
-    {"cancel_held", test_cancel_held},   {"wait", test_wait},
-    {"direct_short", test_direct_short}, {"buffer_order", test_buffer_order},
-    {"chain_buffer", test_chain_buffer}, {"delay_bounds", test_delay_bounds},
-    {"batches", test_batches},           {"saturated", test_saturated},
+    {"reserved", test_reserved},
+    {"transparent", test_transparent},
+    {"each_fault", test_each_fault},
+    {"random_walk", test_random_walk},
+    {"refused", test_refused},
+    {"chains", test_chains},
+    {"capacity", test_capacity},
+    {"map", test_map},
+    {"cancel_held", test_cancel_held},
+    {"wait", test_wait},
+    {"direct_short", test_direct_short},
+    {"buffer_order", test_buffer_order},
+    {"chain_buffer", test_chain_buffer},
+    {"delay_bounds", test_delay_bounds},
+    {"batches", test_batches},
+    {"saturated", test_saturated},
+    {"taken", test_taken},
 };
 
 /* Usage: faulty_executor [SEED [TEST]]. */

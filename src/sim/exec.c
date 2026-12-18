@@ -1089,15 +1089,19 @@ void vsr_sim_exec_event(struct vsr_sim_node *node, uint32_t index)
     }
 }
 
+/* Takes the whole batch or, refusing it, nothing: *taken is count or 0. */
 static int submit_and_wait(void *ctx, const struct vsr_io_sqe *sqes,
-                           uint32_t count, uint32_t want, uint64_t min_wait_ns,
-                           uint64_t deadline_ns)
+                           uint32_t count, uint32_t *taken, uint32_t want,
+                           uint64_t min_wait_ns, uint64_t deadline_ns)
 {
     struct vsr_sim_node *node = handle_node(ctx);
     struct vsr_sim *sim = node->world;
     uint32_t *indices;
     uint32_t previous = VSR_SIM_NONE;
 
+    if (taken != NULL) {
+        *taken = 0;
+    }
     if (count > 0 && sqes == NULL) {
         return -EFAULT;
     }
@@ -1159,6 +1163,9 @@ static int submit_and_wait(void *ctx, const struct vsr_io_sqe *sqes,
         }
     }
     free(indices);
+    if (taken != NULL) {
+        *taken = count;
+    }
     node->waited = 1;
     node->want = want;
     node->min_wait_ns = min_wait_ns;

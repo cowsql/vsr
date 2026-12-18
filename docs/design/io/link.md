@@ -2,7 +2,7 @@
 
 Covers: `src/io/link.c`, `src/io/link.h`
 Contract: `include/vsr-io.h`
-Tests: `tests/unit/link.c`, `tests/integration/engine.c`
+Tests: `tests/unit/link.c`, `tests/integration/engine.c`, `tests/integration/kernel_refusals.c`
 
 ## Purpose
 
@@ -138,7 +138,7 @@ Addresses are raw socket addresses, `AF_INET`, `AF_INET6` or `AF_UNIX`
 ```
 dial:     FREE -> CONNECTING (SOCKET, then CONNECT on the raw fd)
           -> HELLO (TRUSTED) | EXTERNAL
-accept:   multishot ACCEPT -> FREE -> HELLO (TRUSTED) | EXTERNAL
+accept:   ACCEPT -> FREE -> HELLO (TRUSTED) | EXTERNAL
 adopt:    flags 0: FREE -> HELLO (takeover only) -> ESTABLISHED
           HANDSHAKE: FREE -> HELLO (TRUSTED) | EXTERNAL
 HELLO     -> takeover, then the HELLOs -> ESTABLISHED
@@ -148,12 +148,15 @@ any       -> error, timeout, revoke, close -> CLOSING
 CLOSING   -> teardown out, every slot completed -> FREE
 ```
 
-CONNECTING, EXTERNAL and HELLO are the pending states. Starting a
-handshake, TRUSTED or EXTERNAL, arms the handshake timeout
-(`handshake_timeout_ns`), which closes a link still pending with
-`-ETIMEDOUT`. A `CONNECT` has no timeout of its own
-(open/link-connect-no-timeout), and an adopt with flags 0 waits only for
-its takeover. `stage` tracks progress within a
+CONNECTING, EXTERNAL and HELLO are the pending states. A dial, peer or
+stream, arms the dial timeout (`dial_timeout_ns`, which 0 sets to
+`handshake_timeout_ns`) and records its deadline in `dial_deadline_ns`.
+Starting a handshake, TRUSTED or EXTERNAL, arms the handshake timeout
+(`handshake_timeout_ns`) from then, though never past a dialed link's
+dial deadline. Either closes a link still pending with `-ETIMEDOUT`. So a
+dialed link is pending at most `dial_timeout_ns`, and an accepted or
+adopted one `handshake_timeout_ns` from its handshake's start. An adopt
+with flags 0 waits only for its takeover. `stage` tracks progress within a
 state: the dial's two records, the `EXTERNAL` preamble send or receive,
 the `HANDSHAKE` op, and the tags of the `TCP_NODELAY` and takeover records
 on the connect slot.
@@ -165,16 +168,36 @@ into an engine file slot (`fd`), with a `FILES_UPDATE` LINKed to a `CLOSE`
 of the raw descriptor on the connect slot. The takeover, its triggers, its
 failure and the listener chain are decisions/link-descriptor-takeover.
 
-Each listen address is a listener: a chain of `SOCKET` (`DIRECT` into its
-own engine slot), `BIND`, `LISTEN` and a multishot `ACCEPT`, set up at the
-first prepare (decisions/executor-contract-conformance). A terminated
-accept is re-armed after `-ECANCELED`, `-EMFILE`, `-ENFILE`,
-`-ECONNABORTED` or an end without `MORE`; any other failure, like no free
-engine file slot for the listening socket (`-ENFILE`), is fatal for the
+Each listen address is a listener (decisions/one-accept-at-a-time): a
+chain of `SOCKET` (`DIRECT` into its own engine slot), `BIND`, `LISTEN` and
+its first single-shot `ACCEPT`, set up at the first prepare
+(decisions/executor-contract-conformance). A listener has one `ACCEPT` in
+flight, armed only at a prepare that finds a link entry free and no
+descriptor in `orphans`; a setup that finds none ends its chain at
+`LISTEN`, and the kernel's backlog holds the connections meanwhile. Its
+states:
+
+```
+SETUP     -> chain out -> STARTING
+STARTING  -> success -> REARM; failure -> WAITING (slot cleared)
+REARM     -> entry free, no orphan -> ACCEPT out -> ACCEPTING
+ACCEPTING -> success, -ECONNABORTED, -ECANCELED -> REARM;
+             failure -> WAITING (same socket)
+WAITING   -> LISTEN deadline -> SETUP (no socket) | REARM
+any       -> programming errno, shutdown -> CANCEL -> CLOSING -> FREE
+             (shutdown in SETUP, or in WAITING with no socket: FREE)
+```
+
+A failed setup (no free engine file slot counts as `-ENFILE`) clears its
+slot and is made again whole after the engine's backoff; a failed later
+`ACCEPT` goes out again on the same socket after it. An environment errno
+is the listener's `waiting` until a setup or `ACCEPT` succeeds, and a
+success starts the backoff over. Only a programming errno is fatal for the
 engine (`stats.failure`) and ends that listener. An accepted descriptor
 becomes an inbound PEER link with no node yet. When no link entry is free
-or the engine is closing, it is parked in `orphans` and closed by the next
-prepare.
+(a dial took the last one since the `ACCEPT` was armed) or the engine is
+closing, it is parked in `orphans`, one per listener at most, and closed by
+the next prepare.
 
 With `options.nodelay`, each taken-over socket gets one `TCP_NODELAY`
 record whose result is ignored, except a socket dialed to an `AF_UNIX`
@@ -197,9 +220,9 @@ same conditions again:
 
 - A node with an address is dialed: a CONNECTING peer link whose `SOCKET`
   and then `CONNECT` go out from prepare. With no free link entry the dial
-  counts as failed with `-ENFILE` and backs the node off, but no link
-  closes and the queue is not reviewed, so the node's messages keep
-  waiting (open/link-dial-no-entry-queue).
+  counts as failed with `-ENFILE` and backs the node off. No link closes,
+  but the node's queue is reviewed as after a failed dial's link: the node
+  is unlinked, so its unstarted messages complete RETRY.
 - A caller-dialed node gets a `LINK_WANTED` op carrying the attempt number
   (decisions/caller-owned-listeners). The op counts as an attempt at once,
   and its wait is a DIAL deadline at the backoff. If the forwarded ring is
@@ -212,6 +235,12 @@ ESTABLISHED, and `LINK_WANTED` ops. The next attempt waits
 established peer link resets `attempts`, `next_dial_ns` and `last_error`.
 The node's `last_error` is the last failure of a link identified as its,
 so an inbound link that failed before naming its node is nobody's.
+
+Once a fault ends, a wanted node with an address is linked again within
+`dial_timeout_ns + (connect_backoff_ns << 4)` plus one fault-free dial's
+round trips: a dial in flight when the fault ends fails within the dial
+timeout, the next waits at most the capped backoff, and that one meets no
+fault (`test_dial_recovery`; over real engines, `kernel_refusals`).
 
 ### TRUSTED handshake
 
@@ -443,13 +472,14 @@ schedules nothing for its node.
 
 ### Deadlines and poll
 
-Each link has a LINK deadline handle, used for the handshake timeout and
-then the idle timer; each node has a DIAL handle, numbered after the links'
-(decisions/deadline-tie-break). The engine dispatches a popped deadline to
-`vsr_io_links_deadline` before `vsr_io_links_poll`. The poll acts on due
-dials, `HANDSHAKE` ops still to emit, and links with `retry` set. Every
-time-based decision uses `io->now`, the last poll's time, since
-completions carry no clock (open/link-completion-recorded-times).
+Each link has a LINK deadline handle, used for the dial and handshake
+timeouts and then the idle timer; each node has a DIAL handle, numbered
+after the links' (decisions/deadline-tie-break). The engine dispatches a
+popped deadline to `vsr_io_links_deadline` before `vsr_io_links_poll`. The
+poll acts on due dials, `HANDSHAKE` ops still to emit, and links with
+`retry` set. Every time-based decision uses `io->now`, the last poll's
+time, since completions carry no clock
+(open/link-completion-recorded-times).
 
 ### Closing and shutdown
 
@@ -470,7 +500,7 @@ completed:
   `RECV`, then a `CLOSE` (decisions/closing-link-cancels).
 
 The entry frees by invariant 11. `vsr_io_links_shutdown` cancels the
-listeners, closes every link with `-ECANCELED`, completes every queue with
+listeners (one whose retry waits has its `LISTEN` deadline disarmed), closes every link with `-ECANCELED`, completes every queue with
 CANCELLED and clears the dial schedule. The engine's close waits until
 every link is FREE and every slot is free.
 
@@ -500,7 +530,7 @@ every link is FREE and every slot is free.
 - **Snapshots ([snapshot.md](snapshot.md)).** A fetch resolves its source
   node with `vsr_io_links_lookup`.
 - **Executor ([uring.md](uring.md)).** The records the module emits:
-  `SOCKET`, `BIND`, `LISTEN`, multishot `ACCEPT`, `CONNECT`, `RECV`
+  `SOCKET`, `BIND`, `LISTEN`, single-shot `ACCEPT`, `CONNECT`, `RECV`
   (multishot with `BUFFER_SELECT`, or plain for the preamble), vectored
   `SEND` with `ZERO_COPY` and `FIXED_BUFFER` and their NOTIFs,
   `FILES_UPDATE`, `SETSOCKOPT`, `SHUTDOWN`, `CANCEL` and `CLOSE`. The
@@ -509,11 +539,11 @@ every link is FREE and every slot is free.
 
 ## Failure handling
 
-- **Dial failures** (`SOCKET`, `CONNECT`, a refused handshake, the
-  handshake timeout, a failed takeover) close the link and back the node
-  off. The node's unstarted messages retry at once when no other peer link
-  is pending. A dial with no free link entry only backs the node off
-  (open/link-dial-no-entry-queue).
+- **Dial failures** (`SOCKET`, `CONNECT`, a refused handshake, the dial
+  or handshake timeout, a failed takeover) close the link and back the
+  node off. The node's unstarted messages retry at once when no other peer
+  link is pending. A dial with no free link entry backs the node off and
+  retries them the same way.
 - **Protocol errors** close the link and count in `frames_rejected`: a
   preamble mismatch or a refused HELLO (`-EPROTO`), a bad frame header,
   body CRC or HELLO body (`-EBADMSG`), a frame of the wrong kind for the
@@ -529,8 +559,10 @@ every link is FREE and every slot is free.
   through the review, never before their bytes are released.
 - **Link loss** by reset, end of stream or a failed receive closes the
   link with the error; a stream link's loss goes to its stream.
-- **Listener failures** other than the transient ones are fatal for the
-  engine.
+- **Listener failures** wait out the engine's backoff and are made again:
+  a whole setup, or the `ACCEPT` on the same socket; an environment errno
+  shows in `stats.waiting` meanwhile. Only a programming errno is fatal
+  for the engine (decisions/one-accept-at-a-time).
 
 ## Tests
 
@@ -547,8 +579,13 @@ sockets, and checks records, completions and pool references:
   8).
 - `test_election`: a simultaneous dial elects the same carrier on both
   ends, and the idle timeout closes the other link (invariant 3).
-- `test_listener_and_pressure` and `test_capacity`: listener failures,
-  accept re-arm, `-ENOBUFS`, and prepare under record and slot pressure.
+- `test_listener_setup`, `test_listener_accept` and
+  `test_listener_one_accept`: a failed setup and a failed `ACCEPT` by errno
+  class, their backoff and `waiting`, shutdown while one waits, no
+  `ACCEPT` with the link table full, the one orphan a racing dial leaves,
+  and a flood against a full table that leaks nothing.
+- `test_listener_and_pressure` and `test_capacity`: accept re-arm,
+  `-ENOBUFS`, and prepare under record and slot pressure.
 - `test_receive_splits`, `test_receive_fill`, `test_receive_pressure` and
   `test_receive_random`: frames split at every byte boundary across
   slabs, full and slab-sized frames, refused delivery retried at poll,
@@ -567,10 +604,20 @@ sockets, and checks records, completions and pool references:
 - `test_review_failed_send_closing`, `test_review_link_wanted_retiring`,
   `test_review_teardown_cancel` and `test_review_handshakes_due`: the
   closing paths (invariants 7, 11, 12).
+- `test_dial_options`, `test_dial_timeout`, `test_dial_handshake_deadline`,
+  `test_dial_timeout_not_accepted`, `test_dial_no_entry` and
+  `test_dial_recovery`: the dial timeout's option and default, a `CONNECT`
+  that never completes, the handshake's deadline capped by the dial's,
+  accepted and adopted links on the handshake timeout alone, a dial with
+  no free link entry, and the bound on relinking after a fault.
 
-`tests/integration/engine.c` runs the module inside real engines, and its
-`test_queue_full` checks the paced eviction. `tests/integration/streams.c`
-(`test_burst`) checks a stream link's held runs and pause, and
+`tests/integration/engine.c` runs the module inside real engines: its
+`test_queue_full` checks the paced eviction, and `test_listener_faults` a
+node whose listener fails for a while in a running group.
+`tests/integration/kernel_refusals.c` fails the module's records with each
+shortage and environment errno, and measures how soon every node is linked
+again once the dial side, the listeners or the network stop failing.
+`tests/integration/streams.c` (`test_burst`) checks a stream link's held runs and pause, and
 `tests/integration/executor_conformance.c` the `AF_UNIX` zero-copy refusal
 on both executors.
 
@@ -578,12 +625,8 @@ on both executors.
 
 - The `KEYED` handshake is not built, so a `TRUSTED` link's integrity is
   CRC32C alone (open/link-keyed-handshake).
-- A dial's `CONNECT` has no timeout, so a silent host holds the node
-  PENDING for the kernel's SYN retries (open/link-connect-no-timeout).
 - An `EXTERNAL` completion with OK and no node records `VSR_EINVAL` as
   the node's last error (open/link-handshake-no-node-error).
-- An accept flood past the orphan table leaks descriptors
-  (open/link-accept-flood-orphans).
 - An accepted link does not know its peer's address
   (open/link-accepted-peer-address).
 - An `EXTERNAL` inbound link cannot carry a stream
@@ -594,8 +637,6 @@ on both executors.
   (open/link-peer-blocked-message), and a paused stream link can still
   overflow its runs (open/link-paused-stream-runs).
 - A node's queue is scanned linearly (open/link-queue-scan-cost).
-- A dial that finds no free link entry leaves the node's unstarted
-  messages waiting (open/link-dial-no-entry-queue).
 - A MESSAGE body the decoder rejects, or a stream frame the stream module
   refuses, still updates the node's `last_received_ns`
   (open/link-rejected-message-received-time).

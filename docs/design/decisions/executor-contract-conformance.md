@@ -22,9 +22,10 @@ probing the kernel. The rules this record fixes:
   `FILES_UPDATE` records and slabs are provided by `PROVIDE` records, and
   the engine's primitives make no executor call
   (decisions/pure-engine-primitives).
-- A failure of that setup is fatal and reported through
-  `vsr_io_stats.failure`. A failed `PROVIDE` is fatal the same way
-  (decisions/pool-review-rules).
+- A failure of that setup is made again after the engine's backoff, or
+  is fatal and reported through `vsr_io_stats.failure` for a programming
+  errno (decisions/one-accept-at-a-time). A failed `PROVIDE` is always
+  fatal (decisions/pool-review-rules).
 - The ring's memory is the kernel's, mapped from the ring descriptor, not
   placed in the caller's region with `NO_MMAP`
   (decisions/ring-memory-is-the-kernels).

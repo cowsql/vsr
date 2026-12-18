@@ -8,7 +8,7 @@
 #include <stdint.h>
 
 /*
- * Slot table: the engine side of user_data (docs/design/io/engine.md,
+ * Slot table: the engine side of user_data (docs/design/io/engine-tables.md,
  * "Slots"). Every executor record the engine submits carries
  *
  *   user_data = owner (8) | kind (8) | index (24) | generation (24)
@@ -23,7 +23,7 @@
 
 enum vsr_io_slot_kind {
     VSR_IO_SLOT_FREE = 0,
-    VSR_IO_SLOT_LISTEN,   /* SOCKET/BIND/LISTEN chain and multishot ACCEPT */
+    VSR_IO_SLOT_LISTEN,   /* SOCKET/BIND/LISTEN(/ACCEPT) chain, or ACCEPT */
     VSR_IO_SLOT_CONNECT,  /* SOCKET then CONNECT of a dialed link */
     VSR_IO_SLOT_RECV,     /* Multishot receive of a link */
     VSR_IO_SLOT_PEEK,     /* Adopt-time peek is the caller's; unused */
