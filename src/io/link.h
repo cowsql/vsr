@@ -28,10 +28,10 @@
  * Sends are queued per NODE (vsr_io_limits.link_queue entries): a SEND op
  * waits while the node is pending and completes with RETRY when the node
  * becomes unlinked (no carrier and no peer dial in progress: a failed
- * dial's link, a lost carrier, an unanswered LINK_WANTED; not a dial that
- * found no link entry, open/link-dial-no-entry-queue), is unknown or
- * unauthorized, or when the queue is full (the oldest message not yet on
- * the wire is retried, or the new one when every queued message is). A
+ * dial's link, a dial that found no link entry, a lost carrier, an
+ * unanswered LINK_WANTED), is unknown or unauthorized, or when the queue
+ * is full (the oldest message not yet on the wire is retried, or the new
+ * one when every queued message is). A
  * message completes OK once the carrier's kernel no longer reads its
  * bytes; the messages handed to a carrier's stream are a prefix of the
  * queue, and a carrier change retires that prefix: each message completes
@@ -235,9 +235,12 @@ struct vsr_io_link {
     uint32_t stream;     /* Stream index for STREAM purpose. */
     uint32_t stage;      /* enum vsr_io_link_stage */
     uint64_t established_ns;
-    uint64_t last_active_ns; /* Last byte received or send completed. */
-    uint64_t nonce;          /* Own HELLO nonce. */
-    uint64_t handshake_op;   /* EXTERNAL: op id of the HANDSHAKE, or 0. */
+    uint64_t last_active_ns;   /* Last byte received or send completed. */
+    uint64_t dial_deadline_ns; /* A dialed link: its dial + dial_timeout_ns,
+                                  which the handshake's deadline never
+                                  passes; NO_DEADLINE otherwise. */
+    uint64_t nonce;            /* Own HELLO nonce. */
+    uint64_t handshake_op;     /* EXTERNAL: op id of the HANDSHAKE, or 0. */
     struct vsr_io_address peer;
     uint32_t connect_slot;  /* The slot of SOCKET, CONNECT, the EXTERNAL
                               preamble receive, TCP_NODELAY or the
@@ -425,9 +428,9 @@ void vsr_io_links_close(struct vsr_io *io, uint32_t link, int32_t error);
  * pool without a reassembly slab). Emits LINK_WANTED and HANDSHAKE ops
  * through the engine's forwarded-op queue. */
 void vsr_io_links_poll(struct vsr_io *io, uint64_t now);
-/* A popped LINK deadline (handshake or idle timeout of link `index`) or
- * DIAL deadline (backoff of node `index`), dispatched by the engine's poll
- * before vsr_io_links_poll. */
+/* A popped LINK deadline (dial, handshake or idle timeout of link `index`)
+ * or DIAL deadline (backoff of node `index`), dispatched by the engine's
+ * poll before vsr_io_links_poll. */
 void vsr_io_links_deadline(struct vsr_io *io, uint16_t kind, uint32_t index,
                            uint64_t now);
 /* Prepare-time work: listener setup and re-arms, orphan closes, dials,
