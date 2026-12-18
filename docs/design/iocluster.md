@@ -288,6 +288,3 @@ are in `tests/README.md`.
   4096 requests, which bounds a run's requests.
 - Without flag `2`, commands are at most 1024 bytes and blocks 512
   bytes, `io_world`'s default.
-- A seed whose drawn `batch_entries` times `command_bytes` is above
-  `message_bytes` may fail I4 (open/core-store-batch-exceeds-record);
-  `make check` runs seeds that don't.

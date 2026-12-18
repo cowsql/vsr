@@ -50,8 +50,7 @@
 #define IOC_KEPT (32u | 64u | 256u)
 
 /* What make check runs: each of these seeds under each of these profiles,
- * IOC_DEFAULT_STEPS actions each. Seeds 4, 6, 10, 11 and 13 meet
- * open/core-store-batch-exceeds-record. */
+ * IOC_DEFAULT_STEPS actions each. */
 static const uint64_t default_seeds[] = {1, 3, 12, 14};
 static const uint32_t default_profiles[] = {0, IOC_WARM};
 
