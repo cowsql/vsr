@@ -24,19 +24,22 @@ needs a cold one:
 A backup that still hears its primary stays in the view, though it is not
 `NORMAL`: the heartbeats renew its election timer
 (decisions/transfer-renews-election). The other two then serve. One that admits
-no message hears nothing. At each view timeout it goes to the next view, and the
-others follow it, for as long as the disk fails. They are `NORMAL` for about a
-view timeout at a time. A read that hangs does the same.
+no message hears nothing, so no quorum calls for its view: it goes at most one
+view on, and the other two settle in one view and serve
+(decisions/view-called-by-quorum). `tests/integration/full_disk.c` (`reads`)
+shows that, with requests and without. A member that hears the others' calls
+but never gets to `NORMAL` in a view change that needs its log is in a view a
+quorum called for: each such round ends at its timer, the next view's calls
+move the others, and the views go on changing while the disk fails. A read that
+hangs does the same.
 
 Each of these views stores a hard state, a block at least, on every member:
 
 - The two whose disks work don't fail of that as such: their logs are
-  checkpointed and freed. `tests/integration/full_disk.c` (`reads`) runs them,
-  with requests and without, through twice the views that would fill their
-  logs. Two logs that fill up with uncommitted entries, of which one member
-  lacks some, would block each other. Each member then moves its tail to its
-  log's end, which frees the slots behind it, and the one that lacks an entry
-  gets room for it (decisions/uncommitted-tail-moves).
+  checkpointed and freed. Two logs that fill up with uncommitted entries, of
+  which one member lacks some, would block each other. Each member then moves
+  its tail to its log's end, which frees the slots behind it, and the one that
+  lacks an entry gets room for it (decisions/uncommitted-tail-moves).
 - The member that can't read frees nothing. Its captures fail, since they read
   the clients' records. Once its log is full it fails with
   `VSR_FAILURE_STORAGE`. That is the full log of open/store-views-fill-log, and
