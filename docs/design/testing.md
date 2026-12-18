@@ -124,7 +124,8 @@ the public signatures and descriptor layouts.
 
 **I/O integration tests** check the io_uring executor on a real ring
 (`uring_smoke`, every opcode and flag), its refusal of kernels it cannot
-run on (`uring_refusals`, emulated under seccomp), and the executor
+run on and its answer to failing enter calls (`uring_refusals`, emulated
+under seccomp), and the executor
 contract over both executors (`executor_conformance`): one body of
 scenarios over the simulation, the ring as three columns (default, SQPOLL,
 NAPI), and both through the fault wrapper. Each conformance scenario runs

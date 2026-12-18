@@ -57,6 +57,10 @@
  * longer holds is only ever delayed. With every rate zero the wrapper is
  * transparent (the conformance suite runs through it over both executors)
  * but for the value it reserves.
+ * submit_and_wait's *taken is the inner executor's, counted over the
+ * caller's records alone: a record shortened at submission sits in its own
+ * place, and the injected CANCELs come after the caller's records. Only the
+ * records taken enter the map and the shortened count.
  * Completions it holds that are due count toward submit_and_wait's `want`
  * and end a batching window as the inner's own would; while it holds a
  * delayed one, submit_and_wait does not block (the caller sees an early

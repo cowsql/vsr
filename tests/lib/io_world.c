@@ -220,8 +220,11 @@ static void hook_random(void *ctx, void *bytes, size_t size)
     h->inner.ops->random(h->inner.ctx, bytes, size);
 }
 
+/* The batch reaches the inner executor whole and in place (a rewritten
+ * FILES_UPDATE keeps its position), so its *taken is the caller's. An
+ * injected failure takes nothing. */
 static int hook_submit(void *ctx, const struct vsr_io_sqe *sqes, uint32_t count,
-                       uint32_t want, uint64_t min_wait_ns,
+                       uint32_t *taken, uint32_t want, uint64_t min_wait_ns,
                        uint64_t deadline_ns)
 {
     struct iow_hook *h = ctx;
@@ -232,6 +235,9 @@ static int hook_submit(void *ctx, const struct vsr_io_sqe *sqes, uint32_t count,
         int rc = h->fail_submit;
 
         h->fail_submit = 0;
+        if (taken != NULL) {
+            *taken = 0;
+        }
         return rc;
     }
     for (uint32_t i = 0; i < count; ++i) {
@@ -265,7 +271,7 @@ static int hook_submit(void *ctx, const struct vsr_io_sqe *sqes, uint32_t count,
             break;
         }
     }
-    return h->inner.ops->submit_and_wait(h->inner.ctx, out, count, want,
+    return h->inner.ops->submit_and_wait(h->inner.ctx, out, count, taken, want,
                                          min_wait_ns, deadline_ns);
 }
 
@@ -2364,10 +2370,11 @@ void iow_iterate(struct iow_node *n)
     n->deadline = deadline;
     n->busy = busy;
     if (iow.backend == IOW_SIM) {
-        CHECK(n->ex.ops->submit_and_wait(n->ex.ctx, sqes, count, 1, 0,
+        CHECK(n->ex.ops->submit_and_wait(n->ex.ctx, sqes, count, NULL, 1, 0,
                                          deadline) == 0);
     } else {
-        int rc = n->ex.ops->submit_and_wait(n->ex.ctx, sqes, count, 0, 0, 0);
+        int rc =
+            n->ex.ops->submit_and_wait(n->ex.ctx, sqes, count, NULL, 0, 0, 0);
 
         if (rc != 0) {
             fprintf(stderr, "node %u: submit_and_wait %d\n", n->index, rc);
@@ -2485,7 +2492,8 @@ static void sim_stop_at(uint64_t ns)
         sqe.offset = ns;
         sqe.user_data =
             VSR_IO_USER_DATA(IOW_APP_OWNER, (UINT64_C(0x71) << 40) | counter++);
-        CHECK(n->ex.ops->submit_and_wait(n->ex.ctx, &sqe, 1, 0, 0, 0) == 0);
+        CHECK(n->ex.ops->submit_and_wait(n->ex.ctx, &sqe, 1, NULL, 0, 0, 0) ==
+              0);
         return;
     }
 }
@@ -2543,7 +2551,7 @@ static int32_t caller_record(struct iow_node *n, struct vsr_io_sqe *sqe)
     sqe->user_data = VSR_IO_USER_DATA(IOW_APP_OWNER, counter++);
     n->foreign_user_data = sqe->user_data;
     n->foreign_seen = false;
-    CHECK(n->ex.ops->submit_and_wait(n->ex.ctx, sqe, 1, 0, 0, 0) == 0);
+    CHECK(n->ex.ops->submit_and_wait(n->ex.ctx, sqe, 1, NULL, 0, 0, 0) == 0);
     for (uint32_t i = 0; i < 1000000 && !n->foreign_seen; ++i) {
         struct vsr_io_cqe cqes[CQES];
         uint32_t reaped = n->ex.ops->reap(n->ex.ctx, cqes, CQES);
@@ -2561,7 +2569,7 @@ static int32_t caller_record(struct iow_node *n, struct vsr_io_sqe *sqe)
         if (iow.backend == IOW_SIM) {
             (void)vsr_sim_advance(iow.sim);
         } else {
-            CHECK(n->ex.ops->submit_and_wait(n->ex.ctx, NULL, 0, 1, 0,
+            CHECK(n->ex.ops->submit_and_wait(n->ex.ctx, NULL, 0, NULL, 1, 0,
                                              monotonic() + IOW_MS) == 0);
         }
     }
