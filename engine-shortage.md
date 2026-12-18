@@ -46,7 +46,9 @@ At every place where an errno today stops the engine or loses records:
 Elsewhere nothing changes, and nothing else stops the engine:
 
 - A link's records close the link and back its node off, whatever the errno
-  (link.md "Failure handling").
+  (link.md "Failure handling"), except a RECV's `-ENOBUFS`, which waits for
+  the buffer pool (io/data-path.md), and an ACCEPT's `-ECONNABORTED`, which
+  is re-armed at once.
 - A stream's records end the stream.
 - The store's and the snapshot module's file records keep the store's classes
   (decisions/store-waits-for-disk): a store fails one replica at worst. The
@@ -318,3 +320,11 @@ sweep at the end:
   setup chain's errno lands on its ACCEPT, the one counted record, not on
   `SOCKET`, `BIND` or `LISTEN`; the unit tests in `tests/unit/link.c` pin
   those records' errnos.
+  As built (task 634): records fail in the kernel before they run
+  (`IOW_FAIL_CHAINED`, now for any record), so the setup's own records are
+  hit too. Three departures: a teardown's records (slot kind SHUTDOWN) and an
+  ACCEPT's `-ECONNABORTED` fail only after they ran, and `-ENOBUFS` leaves
+  RECVs out, since each refused before it ran is re-armed at once, forever;
+  a teardown whose SHUTDOWN and CANCEL are both refused leaves its link
+  CLOSING for good, recorded as `open/link-teardown-refused`. A third relink
+  case, every node isolated, pins the dial-timeout term of the bound.
