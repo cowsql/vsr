@@ -182,6 +182,7 @@ static void link_reset(struct vsr_io_link *link, struct vsr_io_vec *vecs,
         link->sends[i].slot = LINK_NONE;
     }
     link->encoding = LINK_NONE;
+    link->dial_deadline_ns = VSR_NO_DEADLINE;
     link->deadline = deadline; /* Bound by the engine after init. */
     link->shutdown_slot = LINK_NONE;
     link->vecs = vecs;
@@ -1551,10 +1552,16 @@ static void link_send_complete(struct vsr_io *io, struct vsr_io_link *link,
  * Handshake
  * ---------------------------------------------------------------------- */
 
+/* The handshake timeout from now; a dialed link's never passes its dial's
+ * deadline. */
 static void link_arm_handshake(struct vsr_io *io, struct vsr_io_link *link)
 {
-    vsr_io_deadlines_arm(&io->deadlines, link->deadline,
-                         io->now + io->options.handshake_timeout_ns);
+    uint64_t at = io->now + io->options.handshake_timeout_ns;
+
+    if (link->dial_deadline_ns < at) {
+        at = link->dial_deadline_ns;
+    }
+    vsr_io_deadlines_arm(&io->deadlines, link->deadline, at);
 }
 
 /* Takes the raw descriptor over into an engine file slot
@@ -2118,26 +2125,37 @@ static void link_received(struct vsr_io *io, struct vsr_io_link *link,
  * Dialing and accepting
  * ---------------------------------------------------------------------- */
 
-/* Starts a dial: a CONNECTING link whose SOCKET goes out at prepare. */
+/* Starts a dial, peer or stream: a CONNECTING link whose SOCKET goes out
+ * at prepare, closed with -ETIMEDOUT if still pending dial_timeout_ns from
+ * now (the handshake's deadline never passes it). */
+static void link_dial(struct vsr_io *io, struct vsr_io_link *link,
+                      const struct vsr_io_address *address)
+{
+    link->peer = *address;
+    link->stage = VSR_IO_STAGE_SOCKET;
+    link->dial_deadline_ns = io->now + io->options.dial_timeout_ns;
+    link_enter_pending(io, link, VSR_IO_LINK_CONNECTING);
+    vsr_io_deadlines_arm(&io->deadlines, link->deadline,
+                         link->dial_deadline_ns);
+}
+
 static void node_dial(struct vsr_io *io, uint32_t node_index)
 {
     struct vsr_io_node *node = &io->links.nodes[node_index];
     uint32_t index = link_alloc(io, VSR_IO_PURPOSE_PEER, VSR_IO_OUTBOUND,
                                 node_index, node->id);
-    struct vsr_io_link *link;
 
     if (index == LINK_NONE) {
-        /* No link entry: try again after a backoff. No link closes, so
-         * the queue is not reviewed (open/link-dial-no-entry-queue). */
+        /* No link entry: a failed dial, though no link closes. The node
+         * is unlinked, so its waiting messages retry, as after a failed
+         * dial's link, and it is dialed again after the backoff. */
         node_backoff(io, node_index, -ENFILE);
+        node_queue_review(io, node_index, node->carrier);
         node_want_dial(io, node_index);
         return;
     }
-    link = &io->links.links[index];
-    link->peer = node->address;
-    link->stage = VSR_IO_STAGE_SOCKET;
     node->dialing = true;
-    link_enter_pending(io, link, VSR_IO_LINK_CONNECTING);
+    link_dial(io, &io->links.links[index], &node->address);
 }
 
 /* A LINK_WANTED op for a caller-dialed node, counted as an attempt. */
@@ -2322,9 +2340,7 @@ int vsr_io_links_open_stream(struct vsr_io *io, uint64_t node, uint32_t stream,
     }
     entry = &links->links[index];
     entry->stream = stream;
-    entry->peer = links->nodes[node_index].address;
-    entry->stage = VSR_IO_STAGE_SOCKET;
-    link_enter_pending(io, entry, VSR_IO_LINK_CONNECTING);
+    link_dial(io, entry, &links->nodes[node_index].address);
     *link = index;
     return VSR_OK;
 }

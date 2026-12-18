@@ -199,6 +199,7 @@ static int check_options(const struct vsr_io_options *options)
         !duration_valid(options->connect_backoff_ns) ||
         !duration_valid(options->handshake_timeout_ns) ||
         options->handshake_timeout_ns == 0 ||
+        !duration_valid(options->dial_timeout_ns) ||
         !duration_valid(options->idle_timeout_ns) ||
         !duration_valid(options->wait_min_ns) ||
         options->send_coalesce_bytes == 0 || options->stream_chunk_bytes == 0 ||
@@ -616,6 +617,9 @@ int vsr_io_init(const struct vsr_io_options *options,
     io = (struct vsr_io *)(void *)(base + plan.io);
     memset(io, 0, sizeof(*io));
     io->options = *options;
+    if (io->options.dial_timeout_ns == 0) {
+        io->options.dial_timeout_ns = options->handshake_timeout_ns;
+    }
     io->listen_copy = NULL;
     if (options->listen_count > 0) {
         io->listen_copy = (struct vsr_io_address *)(void *)(base + plan.listen);
