@@ -6624,6 +6624,66 @@ static void test_again_recovers_later_first(void)
     harness_close();
 }
 
+/* With the longest tail the room allows, of the largest entries, a move of it
+ * after 8 hard states never fails a STORE, 20 times in a row: in the smallest
+ * log of two slots, where one op may be open, and in one of four slots of
+ * 57344, where 9 may. Each STORE is synced and reclaimed, as the core does once
+ * nothing reads an older revision. */
+static void test_move_room(void)
+{
+    static const struct {
+        uint64_t segment_bytes;
+        uint32_t segments;
+        uint32_t open;
+    } logs[] = {{60416, 2, 1}, {57344, 4, 9}};
+    static struct vsr_entry tail[16];
+
+    for (size_t k = 0; k < ARRAY_COUNT(logs); ++k) {
+        struct config c = base_config();
+        uint64_t sequence = 1;
+        uint32_t open = 0;
+
+        c.segment_bytes = logs[k].segment_bytes;
+        c.segments = c.max_segments = logs[k].segments;
+        {
+            struct vsr_io_store_options o = store_options(&c);
+
+            CHECK(check_of(&o) == VSR_OK);
+        }
+        harness_open(&c);
+        harness_start(VSR_START_NEW);
+        store_run_reclaimed(txn_identity(1, VSR_MEMBER_FULL));
+        while (vsr_io_store_entry_room(h.store) > 0) {
+            const struct txn *t =
+                txn_append(++sequence, 1, (size_t)limits.command_bytes);
+
+            store_run_reclaimed(t);
+            CHECK(open < ARRAY_COUNT(tail));
+            tail[open++] = t->entries[0];
+        }
+        CHECK(open == logs[k].open);
+        for (uint32_t round = 0; round < 20; ++round) {
+            for (uint32_t i = 0; i < 8; ++i) {
+                store_run_reclaimed(txn_hard(++sequence, VSR_MEMBER_FULL));
+            }
+            for (uint32_t first = 0; first < open;) {
+                struct txn *t = txn_begin(++sequence);
+                uint32_t count = open - first;
+
+                if (count > limits.batch_entries) {
+                    count = limits.batch_entries;
+                }
+                txn_add(t, VSR_STORE_APPEND, tail[first].op, count,
+                        &tail[first]);
+                store_run_reclaimed(txn_finish(t));
+                first += count;
+            }
+            CHECK(vsr_io_store_entry_room(h.store) == 0);
+        }
+        harness_close();
+    }
+}
+
 /* The one log set aside holds these bytes, and `log` is another one. */
 static void expect_log_aside(const unsigned char *image, uint64_t size)
 {
@@ -14361,6 +14421,7 @@ int VSR_STORE_TESTS_MAIN(int argc, char **argv)
     RUN(test_append_again_refused);
     RUN(test_again_recovers);
     RUN(test_again_recovers_later_first);
+    RUN(test_move_room);
     RUN(test_recover_prefixes);
     RUN(test_recover_prefixes_dsync);
     RUN(test_recover_torn);
