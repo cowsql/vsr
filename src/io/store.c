@@ -2526,6 +2526,7 @@ static bool versions_hold(struct vsr_io_store *store,
                           const struct vsr_io_pending_store *pending)
 {
     const struct vsr_store *transaction = pending->transaction;
+    uint64_t end = store->log_end;
     uint64_t rows = 0;
 
     for (uint32_t i = 0; i < transaction->count; ++i) {
@@ -2533,14 +2534,17 @@ static bool versions_hold(struct vsr_io_store *store,
 
         /* Below log_begin it is CORRUPT, which apply_truncate tells. */
         if (change->type == VSR_STORE_TRUNCATE &&
-            change->first >= store->log_begin &&
-            change->first < store->log_end) {
-            rows += store->log_end - change->first;
+            change->first >= store->log_begin && change->first < end) {
+            rows += end - change->first;
+            end = change->first;
         }
         /* Entries named again keep their old records as versions. */
-        if (change->type == VSR_STORE_APPEND &&
-            change->first < store->log_end) {
-            rows += change->count;
+        if (change->type == VSR_STORE_APPEND) {
+            if (change->first < end) {
+                rows += change->count;
+            } else if (change->first + change->count > end) {
+                end = change->first + change->count;
+            }
         }
     }
     if (rows <= store->options.max_entries - store->versions_count) {
