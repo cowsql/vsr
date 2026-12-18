@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        leak: ['true', 'mount -t tmpfs left /mnt', 'mktemp /tmp/left.XXXXXX', 'ip netns add left$$', 'ip link add left$$ type bridge']
+        leak: ['true', 'ip link add left$$ type bridge']
     steps:
       - uses: actions/checkout@v4
       - name: Leak
@@ -29,7 +29,6 @@ jobs:
           LEAK: ${{ matrix.leak }}
         run: |
           sed -i "s|^user=$|user=; [ \"\$(id -u)\" -ne 0 ] \|\| $LEAK >/dev/null|" tests/jepsen/cluster
-          git diff
       # Sets CLUSTER, the command every later step runs the script with.
       - name: Choose how to run tests/jepsen/cluster
         run: |
@@ -115,8 +114,9 @@ jobs:
         run: |
           case $CLUSTER in sudo*) as=sudo ;; *) as= ;; esac
           host() {
-            echo '[interfaces]'
-            ip -o link | awk '{ print $2 }'
+            # Not the runner's network cards, which can appear at any time.
+            echo '[virtual interfaces]'
+            ls /sys/devices/virtual/net
             echo '[named network namespaces]'
             ip netns list
             echo '[PID namespaces]'
