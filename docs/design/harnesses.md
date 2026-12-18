@@ -175,6 +175,9 @@ UBSan, and nothing may crash:
 
 **Examples:** **X1.** Each example `CHECK`s the protocol state it narrates.
 
+**Seeded I/O scheduler** (`tests/fuzzy/iocluster`): its I1 to I7 are in
+[iocluster.md](iocluster.md) "Oracles".
+
 ### The harnesses
 
 **`check.h`** defines `CHECK(condition)`: active under `NDEBUG`, it prints

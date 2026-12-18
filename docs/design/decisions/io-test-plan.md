@@ -20,8 +20,9 @@ The I/O layer's tests mirror the core's layers:
   over real files and sockets.
 
 The in-memory host in `tests/lib` and the seeded scheduler in `tests/fuzzy`
-remain the core-level layer. No seeded scheduler drives engines the way the
-core's drives cores (open/test-io-cluster-scheduler).
+remain the core-level layer. The seeded I/O scheduler, `tests/fuzzy/iocluster`,
+drives engines the way the core's drives cores
+([iocluster.md](../iocluster.md)).
 
 Why: it mirrors the core's layers. A run over the simulation replays from
 its seed. Over real rings the wrapper draws its faults from its seed in a
