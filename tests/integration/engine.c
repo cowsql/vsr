@@ -1134,6 +1134,9 @@ static void read_errors(bool stopped)
     uint32_t index;
 
     iow_open_sim(3, seed(stopped ? 16 : 15), NULL);
+    /* The backup takes entries it can't apply: open ops, which the slots
+     * bound (decisions/uncommitted-tail-moves). */
+    iow.segments = 16;
     g = iow_group_open(3, iow_cluster(stopped ? 16 : 15));
     iow_group_commit(&g, 4);
     primary = iow_group_primary(&g);

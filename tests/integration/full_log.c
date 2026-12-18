@@ -1351,10 +1351,10 @@ static void tail_block(uint32_t durability, bool witness, uint32_t crash)
           status(B).view != status(P).view);
     CHECK(g.issued[P].moves == 0);
     room(B, 2);
-    for (uint32_t k = 0; k < 40 * VIEW_TIMEOUT &&
-                         !(status(B).state == VSR_STATE_NORMAL &&
-                           status(P).committed == 76 &&
-                           status(B).committed == 76);
+    for (uint32_t k = 0;
+         k < 40 * VIEW_TIMEOUT &&
+         !(status(B).state == VSR_STATE_NORMAL && status(P).committed == 76 &&
+           status(B).committed == 76);
          k++)
         run(1);
     CHECK(status(B).state == VSR_STATE_NORMAL);

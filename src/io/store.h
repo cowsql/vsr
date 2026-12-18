@@ -424,8 +424,9 @@ struct vsr_io_store {
     uint64_t log_begin;
     uint64_t log_end;
     uint64_t retained_begin;
-    uint64_t again_end; /* Past the last op an APPEND named again: below it the
-                           records of the ops are in no order. */
+    /* Past the last op an APPEND named again: below it the records of the ops
+     * are in no order. */
+    uint64_t again_end;
     uint64_t readable;    /* Last packed sequence. */
     uint64_t written;     /* Last sequence whose write completed, in order; a
                              failed flush takes it back to `flushed`. */

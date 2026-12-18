@@ -74,7 +74,7 @@ static const uint32_t every_op = VSR_SIM_DISK_READ | VSR_SIM_DISK_WRITE |
 
 static uint64_t seed_base;
 static uint64_t asked_views; /* IOW_VIEWS: of reads with requests, or 0. */
-static char running[160];         /* The case under way. */
+static char running[160];    /* The case under way. */
 
 /* A client asks one request at a time, and the same one again until it is
  * answered as executed. */
@@ -695,6 +695,14 @@ static void growth_case(const struct mode *m, uint32_t who)
             CHECK(group.apps[i]->captures > 0);
         }
     }
+    /* Only the victims' logs must grow: the others may have grown ahead of
+     * their open ops' bound before the fault, as far as they need
+     * (decisions/uncommitted-tail-moves). */
+    for (uint32_t i = 0; i < MEMBERS; ++i) {
+        if ((victims & 1u << i) == 0) {
+            slots[i] = 0;
+        }
+    }
     fault_end();
     wait_for(logs_grown, slots);
     finish();
@@ -762,6 +770,11 @@ static void errors_case(const struct mode *m, const struct fault *fault,
 
     open_world(MEMBERS, m, "errors: %s of %s", fault->name, victim_names[who]);
     iow.limits.client_cache_entries = 1;
+    if (reads) {
+        /* Members that can't read take entries they can't apply: open ops,
+         * which the slots bound (decisions/uncommitted-tail-moves). */
+        iow.segments = 16;
+    }
     iow.retry_ns = 25 * IOW_MS; /* Fewer timers to run through. */
     open_group(MEMBERS);
     victims = victims_of(who);

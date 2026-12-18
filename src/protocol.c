@@ -1961,8 +1961,8 @@ static bool move_poll(struct vsr *v)
         vsr_fail(v, VSR_FAILURE_INVARIANT, NULL, VSR_IO_OK);
         return true;
     }
-    *t = (struct vsr_transaction){p->next_sequence, p->written_end, 0, 0, 0,
-                                  false,           false};
+    *t = (struct vsr_transaction){
+        p->next_sequence, p->written_end, 0, 0, 0, false, false};
     p->entry_sequence = p->next_sequence++;
     p->move_next = first + count;
     vsr_operation_publish(v, op);

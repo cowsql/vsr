@@ -3249,19 +3249,18 @@ static void test_room_cases(void)
  * the clients of those are the core's to count. */
 static void test_room_held(void)
 {
-    static const struct room_case log = {
-        {{VSR_IO_SEGMENT_OPEN, 1536},
-         {VSR_IO_SEGMENT_FREE, 0},
-         {VSR_IO_SEGMENT_SEALED, 57000},
-         {VSR_IO_SEGMENT_SEALED, 57000}},
-        4,
-        11,
-        10,
-        10,
-        VSR_MEMBER_FULL,
-        4096,
-        1,
-        1};
+    static const struct room_case log = {{{VSR_IO_SEGMENT_OPEN, 1536},
+                                          {VSR_IO_SEGMENT_FREE, 0},
+                                          {VSR_IO_SEGMENT_SEALED, 57000},
+                                          {VSR_IO_SEGMENT_SEALED, 57000}},
+                                         4,
+                                         11,
+                                         10,
+                                         10,
+                                         VSR_MEMBER_FULL,
+                                         4096,
+                                         1,
+                                         1};
     const struct config c = room_config();
     struct vsr_id client = {0xC, 1};
     uint64_t number = 1;
@@ -6427,8 +6426,7 @@ static struct again_index again_index(void)
 
 static void same_index(const struct again_index *x)
 {
-    CHECK(h.store->log_begin == x->log_begin &&
-          h.store->log_end == x->log_end);
+    CHECK(h.store->log_begin == x->log_begin && h.store->log_end == x->log_end);
     for (uint64_t op = 1; op < 5; ++op) {
         const struct vsr_io_op_ref *ref = op_ref(op);
 
@@ -12109,8 +12107,8 @@ static void test_slot_frees_alone(void)
         CHECK(h.store->syncs_count == 0);
         /* Its own at least: in this log what the ring holds asks for the flush
          * that covers slot 0 before the room is 0. */
-        CHECK(variant != FLUSH || (disk.flushes >= 1 &&
-                                   h.store->flushed >= sequence));
+        CHECK(variant != FLUSH ||
+              (disk.flushes >= 1 && h.store->flushed >= sequence));
         sequence = fill_slot(sequence + 1);
         CHECK(h.store->current == 0 && h.store->slots == 2);
         harness_close();

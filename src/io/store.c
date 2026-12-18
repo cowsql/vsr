@@ -2682,9 +2682,9 @@ static uint64_t log_owes(const struct vsr_io_store *store,
     const bool witness = ahead->role == VSR_MEMBER_WITNESS;
 
     return store->costs.reserve +
-           log_open(ahead) * ((witness ? store->costs.record
-                                       : store->costs.apply) +
-                              store->costs.copy);
+           log_open(ahead) *
+               ((witness ? store->costs.record : store->costs.apply) +
+                store->costs.copy);
 }
 
 /* The open ops that the allocated slots take at most: those that a move leaves
@@ -4249,10 +4249,10 @@ static void load_range(const struct vsr_io_store *store,
     for (; n < load->count; ++n) {
         uint64_t record_end = round_up(refs[n].offset + refs[n].length, block);
 
-        if (n > 0 && (segment_of(store, refs[n].offset) != segment ||
-                      refs[n].offset < begin ||
-                      record_end - begin > slab_bytes ||
-                      load_unwritten(store, refs[n].offset, refs[n].length))) {
+        if (n > 0 &&
+            (segment_of(store, refs[n].offset) != segment ||
+             refs[n].offset < begin || record_end - begin > slab_bytes ||
+             load_unwritten(store, refs[n].offset, refs[n].length))) {
             break;
         }
         if (record_end > end) {
