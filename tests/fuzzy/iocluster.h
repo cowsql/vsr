@@ -46,9 +46,14 @@ enum ioc_flag {
 #define IOC_OPEN_MAX 12u
 #define IOC_ABANDONED 3u
 
+/* A node, and the replica it holds, if any: the "member" of the trace and of
+ * the functions below is the node, by its index. */
 struct ioc_member {
-    struct iow_app *app;    /* Its replica, app->node its node; kept while
-                               down. */
+    struct iow_app *app;    /* Its node's application, app->node the node; set
+                               as soon as the world is open, and kept while
+                               down and while the node holds no replica. */
+    uint64_t replica;       /* The id of the replica the node holds; 0 when it
+                               holds none, and then only `disk` below is set. */
     bool down;              /* Crashed and not started again. */
     bool owes;              /* Owes a recovery from its peers
                                (iocluster.md "Failure budget"). */
@@ -108,13 +113,16 @@ struct ioc_run {
     uint32_t steps;
     bool trace;
     uint32_t durability;          /* VSR_DURABLE or VSR_REPLICATED */
-    uint32_t members;             /* 3..5 */
-    uint32_t f;                   /* 2 with five members, else 1 */
+    uint32_t members;             /* 3..5: the group the run starts with,
+                                     replicas 1 to members on the first nodes */
+    uint32_t f;                   /* Its f: 2 with five members, else 1 */
+    uint32_t nodes;               /* The world's, up to IOW_NODES: equal to
+                                     members without flag 32 */
     struct test_random random;    /* Stream 55, seeded with `seed`. */
     struct vsr_sim_faults faults; /* The world's at open: the base's draws,
                                      then each set family's configure. */
-    struct iow_group group;
-    struct ioc_member member[IOW_NODES]; /* Index i is node i, replica i+1. */
+    struct iow_group group;       /* Every node's application, in order. */
+    struct ioc_member member[IOW_NODES]; /* Index i is node i. */
     bool ending; /* The end phase has begun: nothing draws a fault. */
     /* Added to contracts.md's: */
     uint32_t clients; /* 1..IOC_CLIENTS */
@@ -141,14 +149,25 @@ void ioc_trace(const char *format, ...) __attribute__((format(printf, 1, 2)));
 /* Appends one line to the run's header, printed before the run acts and
  * again when it fails in campaign mode; a family's configure may call it. */
 void ioc_header(const char *format, ...) __attribute__((format(printf, 1, 2)));
+/* The node of replica `replica`, at least 1: (replica - 1) % ioc.nodes, so that
+ * an id above the nodes' comes to a node that another replica left. */
+uint32_t ioc_index(uint64_t replica);
+/* Whether the node of `replica` holds that very replica, up or down; false for
+ * VSR_NO_REPLICA. */
+bool ioc_holds(uint64_t replica);
+/* The indices of the nodes that hold a replica, up or down, in order, in `out`
+ * (IOW_NODES of them at most); returns how many. */
+uint32_t ioc_holders(uint32_t *out);
 /* Whether member `index` may now be crashed (damage false) or have damage
- * drawn on it (damage true) within the budget. */
+ * drawn on it (damage true) within the budget; a node that holds no replica
+ * never. */
 bool ioc_may_lose(uint32_t index, bool damage);
 /* Reads the store's `durable` into the floor when attached, sets what the
  * member owes, crashes its node (iow_crash). */
 void ioc_crash(uint32_t index);
-/* iow_restart, then attaches the member again with VSR_START_RECOVER and
- * the run's options; draws whether it fetches over a caller stream. */
+/* iow_restart, then attaches ioc.member[index].replica again with
+ * VSR_START_RECOVER and the run's options; draws whether it fetches over a
+ * caller stream. */
 void ioc_restart(uint32_t index);
 /* Call before making damage on member `index`: it owes a recovery, I3 and I4
  * relax for it until it is NORMAL after its next start, its floor is 0. */
@@ -164,7 +183,8 @@ void ioc_node_disk(uint32_t index);
  * started again only once the disk family has taken it out of the fault, at
  * its next tick. */
 bool ioc_disk_fails(uint32_t index);
-/* Member `index` is up: its node open, its replica attached. */
+/* Member `index` is up: its node open, its replica attached. False for a node
+ * that holds no replica. */
 bool ioc_up(uint32_t index);
 /* Member `index` is up, NORMAL, not failed, and owes nothing. */
 bool ioc_available(uint32_t index);

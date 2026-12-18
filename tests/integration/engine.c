@@ -27,6 +27,7 @@
  * directory; a three-replica group's life (crash and RECOVER of a backup
  * and of the primary, a lost disk recovered through the group with a
  * snapshot fetch, a JOIN learner warmed and admitted by RECONFIGURE);
+ * a dead member replaced by a new replica on a spare node;
  * the admission of clients at the primary and at a backup; STOP, detach and
  * close with work in flight; the minimum slab and file-slot counts with
  * caller_slabs = 0; a stream of commits received with the pool at the
@@ -409,6 +410,120 @@ static void test_group_lifecycle(void)
     for (uint32_t i = 0; i < 4; ++i) {
         wait_caught_up(g.apps[i], committed);
     }
+    iow_group_close(&g);
+    iow_close();
+}
+
+/* The route of the last reply, and its status. */
+static struct {
+    uint64_t route;
+    uint32_t status;
+} last_reply;
+
+static void note_reply(struct iow_app *app, uint64_t route,
+                       const struct vsr_reply *reply)
+{
+    (void)app;
+    last_reply.route = route;
+    last_reply.status = reply->status;
+}
+
+/* Every attached member is NORMAL in epoch 1, whose handoff has completed. */
+static bool group_steady(void *ctx)
+{
+    const struct iow_group *g = ctx;
+
+    for (uint32_t i = 0; i < g->count; ++i) {
+        const struct iow_app *app = g->apps[i];
+        struct vsr_status core;
+
+        if (!app->attached) {
+            continue;
+        }
+        vsr_io_replica_status(app->replica, &core, NULL);
+        if (core.epoch != 1 || core.configuration->phase != VSR_EPOCH_STEADY) {
+            return false;
+        }
+    }
+    return iow_group_normal(ctx);
+}
+
+/* A replica's id is not its node's: node 3 crashes for good, and replica 4, on
+ * the spare fourth node, takes its place. It JOINs with the group's membership
+ * of epoch 0 as its seed (iow_replica_seed), not one it is a member of, warms
+ * up from the two members left, and a RECONFIGURE names {1, 2, 4}
+ * (iow_reconfigure_to). The epoch's handoff completes without the dead member,
+ * replica 4 holds the group's state, and it counts in the new group's quorum:
+ * with node 1 crashed too, replicas 2 and 4 commit. */
+static void test_replace_member(void)
+{
+    struct vsr_member members[3] = {{1, VSR_MEMBER_FULL, 0},
+                                    {2, VSR_MEMBER_FULL, 0},
+                                    {3, VSR_MEMBER_FULL, 0}};
+    struct vsr_membership membership = {0, members, 3, 1};
+    struct iow_group g;
+    struct iow_app *primary;
+    struct iow_app *joiner;
+    uint64_t committed;
+    uint64_t route;
+
+    iow_open_sim(4, seed(17), NULL);
+    g = iow_group_open(3, iow_cluster(17));
+    iow_group_commit(&g, 8);
+    (void)checkpoint_group(&g);
+    iow_group_commit(&g, 4);
+    iow_crash(g.apps[2]->node);
+    iow_group_commit(&g, 4);
+
+    iow_authorize(iow_cluster(17), 4, 4);
+    joiner = &iow_node_open(3)->apps[0];
+    iow_replica_options(joiner, iow_cluster(17), 4, 1, VSR_START_JOIN, 0);
+    iow_replica_seed(joiner, &membership);
+    members[0].id = 9; /* The options hold a copy. */
+    CHECK(joiner->options.core.seed->count == 3 &&
+          joiner->options.core.seed->faults == 1 &&
+          joiner->options.core.seed->epoch == 0);
+    for (uint32_t i = 0; i < 3; ++i) {
+        CHECK(joiner->options.core.seed->members[i].id == i + 1);
+    }
+    CHECK(iow_attach_with(joiner->node, 0) == joiner);
+    committed = committed_of(iow_group_primary(&g));
+    wait_caught_up(joiner, committed);
+    CHECK(joiner->status.state == VSR_STATE_WARMING);
+
+    members[0].id = 1;
+    members[2].id = 4;
+    membership.epoch = 1;
+    iow.reply = note_reply;
+    primary = iow_group_primary(&g);
+    route = iow_reconfigure_to(primary, 9, 1, &membership);
+    members[0].id = 9; /* The request holds a copy. */
+    {
+        struct replies_seen seen = {primary, primary->replies + 1};
+
+        CHECK(iow_run_until(replies_seen, &seen, 5000 * IOW_MS));
+    }
+    CHECK(last_reply.route == route && last_reply.status == VSR_REPLY_OK);
+    g.apps[2] = joiner;
+    if (!iow_run_until(group_steady, &g, 20000 * IOW_MS)) {
+        for (uint32_t i = 0; i < g.count; ++i) {
+            iow_dump_node(g.apps[i]->node);
+        }
+        CHECK(false);
+    }
+    iow_group_commit(&g, 4);
+    committed = committed_of(iow_group_primary(&g));
+    for (uint32_t i = 0; i < g.count; ++i) {
+        wait_caught_up(g.apps[i], committed);
+    }
+    iow_check_answers(&g);
+
+    iow_crash(g.apps[0]->node);
+    iow_group_commit(&g, 1);
+    committed = committed_of(iow_group_primary(&g));
+    wait_caught_up(g.apps[1], committed);
+    wait_caught_up(joiner, committed);
+    iow_check_answers(&g);
     iow_group_close(&g);
     iow_close();
 }
@@ -1526,6 +1641,7 @@ int main(int argc, char **argv)
     setvbuf(stdout, NULL, _IONBF, 0);
     RUN(test_attach_modes);
     RUN(test_group_lifecycle);
+    RUN(test_replace_member);
     RUN(test_admission);
     RUN(test_close_ordering);
     RUN(test_minimum);

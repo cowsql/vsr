@@ -87,7 +87,7 @@
  * iteration.
  */
 
-#define IOW_NODES 5u
+#define IOW_NODES 7u
 #define IOW_REPLICAS 2u  /* Per node. */
 #define IOW_MEMBERS 5u   /* Per membership. */
 #define IOW_LEASES 192u  /* Caller leases per replica. */
@@ -576,6 +576,10 @@ void iow_watch_end(void);
 void iow_replica_options(struct iow_app *app, struct vsr_id cluster,
                          uint64_t replica, uint32_t members, uint32_t mode,
                          uint32_t generation);
+/* Between iow_replica_options and iow_attach_with: the options' seed is a copy
+ * of `seed` (any epoch, ids, roles and f; at most IOW_MEMBERS members) in place
+ * of members 1..members at epoch 0. The caller's may change at once. */
+void iow_replica_seed(struct iow_app *app, const struct vsr_membership *seed);
 struct iow_app *iow_attach(struct iow_node *n, uint32_t r,
                            struct vsr_id cluster, uint64_t replica,
                            uint32_t members, uint32_t mode);
@@ -615,7 +619,12 @@ uint64_t iow_read_barrier(struct iow_app *app,
 uint64_t iow_read(struct iow_app *app, uint64_t min_op, uint32_t consistency);
 void iow_make_request(struct iow_app *app, uint64_t client, uint64_t number,
                       struct vsr_io_event *out);
-/* A RECONFIGURE to members 1..count (all FULL, f = (count - 1) / 2) in
+/* A RECONFIGURE of client `client`, number `number`, to a copy of `to` (at most
+ * IOW_MEMBERS members), routed with the epoch before to->epoch; the caller's
+ * `to` may change at once. Returns its route. */
+uint64_t iow_reconfigure_to(struct iow_app *app, uint64_t client,
+                            uint64_t number, const struct vsr_membership *to);
+/* iow_reconfigure_to members 1..count (all FULL, f = (count - 1) / 2) in
  * `epoch`. */
 uint64_t iow_reconfigure(struct iow_app *app, uint64_t client, uint64_t number,
                          uint64_t epoch, uint32_t count);

@@ -425,7 +425,7 @@ static uint32_t damage_weight(void)
     if (ioc.ending) {
         return 0;
     }
-    for (uint32_t i = 0; i < ioc.members; ++i) {
+    for (uint32_t i = 0; i < ioc.nodes; ++i) {
         if (down_candidate(i)) {
             return 3;
         }
@@ -442,7 +442,7 @@ static void damage_act(void)
     uint32_t downs = 0;
     uint32_t ups = 0;
 
-    for (uint32_t i = 0; i < ioc.members; ++i) {
+    for (uint32_t i = 0; i < ioc.nodes; ++i) {
         if (down_candidate(i)) {
             down[downs++] = i;
         } else if (up_candidate(i)) {
@@ -493,7 +493,7 @@ static void damage_count(uint32_t index)
  * otherwise. */
 static void damage_tick(void)
 {
-    for (uint32_t i = 0; i < ioc.members; ++i) {
+    for (uint32_t i = 0; i < ioc.nodes; ++i) {
         struct damage_member *d = &members[i];
         const struct ioc_member *m = &ioc.member[i];
 
@@ -521,7 +521,7 @@ static void damage_tick(void)
  * it NORMAL: it is crashed, and the end phase starts it again. */
 static void damage_stop(void)
 {
-    for (uint32_t i = 0; i < ioc.members; ++i) {
+    for (uint32_t i = 0; i < ioc.nodes; ++i) {
         const struct ioc_member *m = &ioc.member[i];
 
         if (members[i].rotting && !m->down &&

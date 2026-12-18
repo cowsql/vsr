@@ -12,9 +12,9 @@
 
 /*
  * The seeded I/O scheduler's network families (docs/design/iocluster.md
- * "Actions", flags 4 and 128): partitions between the members' nodes, and
- * the world's network faults drawn anew, set back, or a pair's connections
- * reset. Neither takes state away, so neither counts in the failure budget;
+ * "Actions", flags 4 and 128): partitions between the nodes, those that hold no
+ * replica too, and the world's network faults drawn anew, set back, or a
+ * pair's connections reset. Neither takes state away, so neither counts in the failure budget;
  * each undoes what it made at the end phase.
  */
 
@@ -37,13 +37,13 @@ struct pair {
     uint32_t b;
 };
 
-/* The pairs of members that are cut (want true) or not; returns how many. */
+/* The pairs of nodes that are cut (want true) or not; returns how many. */
 static uint32_t pairs(bool want, struct pair *out)
 {
     uint32_t count = 0;
 
-    for (uint32_t a = 0; a < ioc.members; ++a) {
-        for (uint32_t b = a + 1; b < ioc.members; ++b) {
+    for (uint32_t a = 0; a < ioc.nodes; ++a) {
+        for (uint32_t b = a + 1; b < ioc.nodes; ++b) {
             if (cut[a][b] == want) {
                 out[count].a = a;
                 out[count].b = b;
@@ -75,8 +75,8 @@ static uint32_t partitions_weight(void)
 
 static void heal_all(void)
 {
-    for (uint32_t a = 0; a < ioc.members; ++a) {
-        for (uint32_t b = a + 1; b < ioc.members; ++b) {
+    for (uint32_t a = 0; a < ioc.nodes; ++a) {
+        for (uint32_t b = a + 1; b < ioc.nodes; ++b) {
             if (cut[a][b]) {
                 set_cut(a, b, false);
             }
@@ -96,8 +96,8 @@ static void partitions_act(void)
     uint32_t pick;
 
     /* A node that some other node still reaches may be isolated. */
-    for (uint32_t i = 0; i < ioc.members; ++i) {
-        for (uint32_t j = 0; j < ioc.members; ++j) {
+    for (uint32_t i = 0; i < ioc.nodes; ++i) {
+        for (uint32_t j = 0; j < ioc.nodes; ++j) {
             if (j != i && !cut[i][j]) {
                 joined[joined_count++] = i;
                 break;
@@ -118,7 +118,7 @@ static void partitions_act(void)
         const uint32_t node = joined[ioc_draw(joined_count)];
 
         vsr_sim_isolate(iow.sim, node, 1);
-        for (uint32_t j = 0; j < ioc.members; ++j) {
+        for (uint32_t j = 0; j < ioc.nodes; ++j) {
             if (j != node) {
                 cut[node][j] = true;
                 cut[j][node] = true;
@@ -219,8 +219,8 @@ static void network_act(void)
         faulted = false;
         ioc_trace("network: faults none");
     } else {
-        const uint32_t a = ioc_draw(ioc.members);
-        const uint32_t b = (a + 1 + ioc_draw(ioc.members - 1)) % ioc.members;
+        const uint32_t a = ioc_draw(ioc.nodes);
+        const uint32_t b = (a + 1 + ioc_draw(ioc.nodes - 1)) % ioc.nodes;
 
         vsr_sim_reset(iow.sim, a, b);
         ioc_trace("network: reset members %u and %u", a + 1, b + 1);
