@@ -733,7 +733,7 @@ static void configure(void)
     l->log_cache_entries = draw_range(32, 64);
     l->client_cache_entries = draw_range(8, 32);
     l->work_per_step = 64;
-    l->command_bytes = 64u * draw_range(1, IOW_COMMAND_MAX / 64);
+    l->command_bytes = 64u * draw_range(1, 1024 / 64);
     l->result_bytes = 64;
     l->manifest_bytes = 64;
     l->message_bytes = draw_range((uint32_t)(l->command_bytes + 64), 4096);
