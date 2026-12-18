@@ -206,11 +206,15 @@ static struct vsr_io_sqe rec(uint8_t opcode, uint64_t user_data)
     return r;
 }
 
-/* Submits without waiting. */
+/* Submits without waiting; every record is taken. */
 static void submit(struct fixture *f, const struct vsr_io_sqe *records,
                    uint32_t count)
 {
-    CHECK(f->ex.ops->submit_and_wait(f->ex.ctx, records, count, 0, 0, 0) == 0);
+    uint32_t taken = UINT32_MAX;
+
+    CHECK(f->ex.ops->submit_and_wait(f->ex.ctx, records, count, &taken, 0, 0,
+                                     0) == 0);
+    CHECK(taken == count);
 }
 
 static void submit1(struct fixture *f, struct vsr_io_sqe record)
@@ -585,8 +589,8 @@ static void sim_destroy(struct fixture *f)
 static int sim_wait(struct fixture *f, uint32_t want, uint64_t min_wait_ns,
                     uint64_t deadline_ns)
 {
-    CHECK(f->ex.ops->submit_and_wait(f->ex.ctx, NULL, 0, want, min_wait_ns,
-                                     deadline_ns) == 0);
+    CHECK(f->ex.ops->submit_and_wait(f->ex.ctx, NULL, 0, NULL, want,
+                                     min_wait_ns, deadline_ns) == 0);
     for (uint32_t step = 0; step < SIM_STEPS; ++step) {
         if (vsr_sim_ready(f->sim, 0)) {
             return 0;
@@ -655,8 +659,8 @@ static int32_t sim_peer_run(struct fixture *f, struct vsr_io_sqe record)
     struct vsr_io_cqe cqes[16];
 
     record.user_data = VSR_IO_USER_DATA(0x99, ++f->peer_sequence);
-    CHECK(f->peer_ex.ops->submit_and_wait(f->peer_ex.ctx, &record, 1, 1, 0,
-                                          VSR_NO_DEADLINE) == 0);
+    CHECK(f->peer_ex.ops->submit_and_wait(f->peer_ex.ctx, &record, 1, NULL, 1,
+                                          0, VSR_NO_DEADLINE) == 0);
     for (uint32_t step = 0; step < SIM_STEPS; ++step) {
         uint32_t n = f->peer_ex.ops->reap(f->peer_ex.ctx, cqes, 16);
 
@@ -884,15 +888,15 @@ static void ring_destroy(struct fixture *f)
 static int ring_wait(struct fixture *f, uint32_t want, uint64_t min_wait_ns,
                      uint64_t deadline_ns)
 {
-    return f->ex.ops->submit_and_wait(f->ex.ctx, NULL, 0, want, min_wait_ns,
-                                      deadline_ns);
+    return f->ex.ops->submit_and_wait(f->ex.ctx, NULL, 0, NULL, want,
+                                      min_wait_ns, deadline_ns);
 }
 
 /* Runs the ring's deferred work without waiting, so that the executor's
  * socket operations progress while the peer works in this thread. */
 static void ring_drain(struct fixture *f)
 {
-    CHECK(f->ex.ops->submit_and_wait(f->ex.ctx, NULL, 0, 0, 0, 0) == 0);
+    CHECK(f->ex.ops->submit_and_wait(f->ex.ctx, NULL, 0, NULL, 0, 0, 0) == 0);
     reap_into_stash(f);
 }
 
@@ -1258,7 +1262,7 @@ static void scenario_nop(struct fixture *f)
 
         if (f->faulty != NULL && values[i] == FAULTY_EXECUTOR_USER_DATA) {
             /* The wrapper's one reserved value, for its own CANCELs. */
-            CHECK(f->ex.ops->submit_and_wait(f->ex.ctx, &r, 1, 0, 0, 0) ==
+            CHECK(f->ex.ops->submit_and_wait(f->ex.ctx, &r, 1, NULL, 0, 0, 0) ==
                   -EINVAL);
             continue;
         }
@@ -1407,8 +1411,8 @@ static void scenario_submit_and_wait(struct fixture *f)
 
     /* want 0 with a past deadline never blocks; a deadline returns 0. */
     t0 = now(f);
-    CHECK(f->ex.ops->submit_and_wait(f->ex.ctx, NULL, 0, 0, 0, 0) == 0);
-    CHECK(f->ex.ops->submit_and_wait(f->ex.ctx, NULL, 0, 0, 0, t0) == 0);
+    CHECK(f->ex.ops->submit_and_wait(f->ex.ctx, NULL, 0, NULL, 0, 0, 0) == 0);
+    CHECK(f->ex.ops->submit_and_wait(f->ex.ctx, NULL, 0, NULL, 0, 0, t0) == 0);
     CHECK(f->ex.ops->reap(f->ex.ctx, f->stash, STASH) == 0);
     deadline = now(f) + 30 * MS;
     CHECK(f->factory->wait(f, 1, 0, deadline) == 0);
@@ -1418,7 +1422,8 @@ static void scenario_submit_and_wait(struct fixture *f)
     /* want counts completions. */
     records[0] = rec(VSR_IO_SQE_NOP, UD(1));
     records[1] = rec(VSR_IO_SQE_NOP, UD(2));
-    CHECK(f->ex.ops->submit_and_wait(f->ex.ctx, records, 2, 0, 0, 0) == 0);
+    CHECK(f->ex.ops->submit_and_wait(f->ex.ctx, records, 2, NULL, 0, 0, 0) ==
+          0);
     CHECK(f->factory->wait(f, 2, 0, now(f) + 2 * SECOND) == 0);
     CHECK(f->ex.ops->reap(f->ex.ctx, f->stash, STASH) == 2);
     CHECK(f->stash[0].result == 0 && f->stash[1].result == 0);
@@ -2770,6 +2775,70 @@ static void scenario_provide(struct fixture *f)
     free(pool);
 }
 
+/* submit_and_wait's *taken (engine-shortage section 3): a batch returning
+ * 0 took every record; a batch refused for the reserved user_data took
+ * none, and none of its records completes; a PROVIDE after a receive, in a
+ * batch taken whole, ran before the receive reached the kernel. A NULL
+ * taken is allowed (every other scenario passes one). */
+static void scenario_taken(struct fixture *f)
+{
+    struct link l;
+    struct buffer_ring ring;
+    struct vsr_io_region memory;
+    struct vsr_io_sqe batch[3];
+    struct vsr_io_cqe cqe;
+    uint32_t taken = UINT32_MAX;
+    unsigned char *ring_memory = page_alloc(4096);
+    unsigned char *pool = page_alloc(4096);
+
+    for (uint32_t i = 0; i < 3; ++i) {
+        batch[i] = rec(VSR_IO_SQE_NOP, UD(1 + i));
+    }
+    CHECK(f->ex.ops->submit_and_wait(f->ex.ctx, batch, 3, &taken, 0, 0, 0) ==
+          0);
+    CHECK(taken == 3);
+    for (uint32_t i = 0; i < 3; ++i) {
+        CHECK(take(f, UD(1 + i)).result == 0);
+    }
+
+    batch[0] = rec(VSR_IO_SQE_NOP, UD(10));
+    batch[1] = rec(VSR_IO_SQE_NOP, UINT64_MAX);
+    batch[2] = rec(VSR_IO_SQE_NOP, UD(11));
+    taken = UINT32_MAX;
+    CHECK(f->ex.ops->submit_and_wait(f->ex.ctx, batch, 3, &taken, 0, 0, 0) ==
+          -EINVAL);
+    CHECK(taken == 0);
+    CHECK(!arrives(f, UD(10), 30, &cqe));
+    CHECK(!arrives(f, UD(11), 1, &cqe));
+    /* Not kept: the next batch is taken. */
+    submit1(f, rec(VSR_IO_SQE_NOP, UD(12)));
+    CHECK(take(f, UD(12)).result == 0);
+
+    open_link(f, &l);
+    memory.base = ring_memory;
+    memory.size = 4096;
+    CHECK(f->ex.ops->buffer_ring(f->ex.ctx, 7, 4, 0, &memory) == 0);
+    ring_model(&ring, pool, 64, 20, false);
+    batch[0] = select_record(l.server, 7, true, UD(20));
+    batch[1] = rec(VSR_IO_SQE_PROVIDE, UD(21));
+    batch[1].buffer_group = 7;
+    batch[1].addr = ring.records;
+    batch[1].length = 2;
+    taken = UINT32_MAX;
+    CHECK(f->ex.ops->submit_and_wait(f->ex.ctx, batch, 2, &taken, 0, 0, 0) ==
+          0);
+    CHECK(taken == 2);
+    CHECK(f->factory->peer_send(f, l.peer, "abc", 3) == 0);
+    collect(f, UD(20), &ring, (const unsigned char *)"abc", 3);
+    CHECK(!arrives(f, UD(21), 30, &cqe)); /* No completion on success. */
+    CHECK(cancel_user_data(f, UD(20)) == 0);
+    CHECK(take(f, UD(20)).result == -ECANCELED);
+    CHECK(f->ex.ops->buffer_ring(f->ex.ctx, 7, 0, 0, NULL) == 0);
+    close_link(f, &l);
+    free(ring_memory);
+    free(pool);
+}
+
 /* RECV with BUFFER_SELECT on an INCREMENTAL ring whose buffers are smaller
  * than one delivery: BUFFER_MORE, buffers leaving the ring, -ENOBUFS
  * termination, re-arm after provide, -ENOSPC on a full ring. */
@@ -3855,6 +3924,7 @@ static const struct scenario scenarios[] = {
     {"recv_multishot_terminations", scenario_recv_multishot_terminations},
     {"buffer_ring_unregister_pending", scenario_buffer_ring_unregister_pending},
     {"provide", scenario_provide},
+    {"taken", scenario_taken},
     {"send_plain", scenario_send_plain},
     {"send_zero_copy", scenario_send_zero_copy},
     {"shutdown", scenario_shutdown},

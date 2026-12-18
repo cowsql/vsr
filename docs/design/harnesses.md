@@ -266,7 +266,9 @@ request's alignment, plain SENDs and RECVs shortened at submission),
 completions held for a few reaps, and CANCELs of receives. It never alters
 bytes, `user_data` or flags, never reorders what a caller relies on (one
 `user_data`, one provided buffer, a LINK chain), and never faults or
-delays a LINK chain. It reserves one `user_data`. Its tables are fixed: a
+delays a LINK chain. Its `*taken` is the inner executor's, counted over the
+caller's records alone, and only records taken enter its map. It reserves
+one `user_data`. Its tables are fixed: a
 batch over 256 records gets no submission faults, at most 1024
 completions are held, and a completion whose record has left its map of
 the last 4096 is only delayed. Its header states what a caller may assume
@@ -290,7 +292,7 @@ clusters, 4096 reply records and eight streams per node and role.
   the engine calls above (W5); a hook that applies the test's
   targeted rules (fail a matched record, make it fail in the kernel so its
   LINK chain is cancelled, or hold its completions and release them in
-  order or newest first) and can fail a submission; optionally
+  order or newest first) and can fail a submission, taking nothing; optionally
   `faulty_executor`; the simulation's handle or the ring.
 - *Application.* Each replica's caller is a digest application that answers
   every forwarded op, keeps each lease until its RELEASE, and is checked
@@ -349,8 +351,9 @@ The harnesses have tests of their own:
   a watched or frozen graph detects each kind of change.
 - `tests/unit/faulty_executor.c` checks the wrapper over a two-node
   simulated world: transparency at rate zero, each fault alone, a seeded
-  walk that keeps exactly-once delivery and an intact byte stream, and one
-  test per property its review named.
+  walk that keeps exactly-once delivery and an intact byte stream, one
+  test per property its review named, and `*taken` passed through, faults
+  on or off, over an inner executor that takes part of a batch.
   `tests/integration/executor_conformance.c` runs it at rate zero over both
   executors (E2) and at nonzero rates (E3).
 - `tests/unit/engine.c` (`test_purity`) checks the purity guard itself.

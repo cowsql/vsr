@@ -9,10 +9,9 @@ for the batch are lost, and the slots they took stay taken, so the engine
 cannot reach `closed` afterwards. A caller running its own loop is in the
 same place.
 
-The executor contract in `include/vsr-io.h` says that `submit_and_wait`
-submits every record, but not which records a failed call took, so the
-engine cannot tell what to build again.
+The executor reports what a failed call took: `submit_and_wait`'s
+`*taken`, the records taken from the batch's start (`include/vsr-io.h`).
+`vsr_io_run` does not use it: it passes NULL.
 
-A retry path would close it. The executor would report how many records it
-took, and the engine would rebuild the rest, or complete them, before the
-next prepare.
+A retry path would close it: the loop would keep the records not taken and
+offer them again before the next prepare.

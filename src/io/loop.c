@@ -1276,7 +1276,7 @@ int vsr_io_run(struct vsr_io *io, const struct vsr_io_hooks *hooks)
         }
         want = io->options.wait_min_complete > 0 ? io->options.wait_min_complete
                                                  : 1;
-        rc = ex->ops->submit_and_wait(ex->ctx, io->run_sqes, count, want,
+        rc = ex->ops->submit_and_wait(ex->ctx, io->run_sqes, count, NULL, want,
                                       io->options.wait_min_ns, deadline);
         if (rc < 0) {
             return rc;

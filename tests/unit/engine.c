@@ -318,7 +318,7 @@ static void count_files(struct wrap *w, const struct vsr_io_sqe *sqes,
 }
 
 static int wrap_submit(void *ctx, const struct vsr_io_sqe *sqes, uint32_t count,
-                       uint32_t want, uint64_t min_wait_ns,
+                       uint32_t *taken, uint32_t want, uint64_t min_wait_ns,
                        uint64_t deadline_ns)
 {
     struct wrap *w = ctx;
@@ -332,9 +332,12 @@ static int wrap_submit(void *ctx, const struct vsr_io_sqe *sqes, uint32_t count,
         int rc = w->fail_submit;
 
         w->fail_submit = 0;
+        if (taken != NULL) {
+            *taken = 0; /* An injected failure takes nothing. */
+        }
         return rc;
     }
-    return w->inner.ops->submit_and_wait(w->inner.ctx, sqes, count, want,
+    return w->inner.ops->submit_and_wait(w->inner.ctx, sqes, count, taken, want,
                                          min_wait_ns, deadline_ns);
 }
 
@@ -999,8 +1002,8 @@ static void iterate(struct node *n)
         fprintf(stderr, "  node %u prepared %u deadline %" PRIu64 " fwd %u\n",
                 n->index, count, deadline, n->io->forwarded_count);
     }
-    CHECK(n->ex.ops->submit_and_wait(n->ex.ctx, sqes, count, 1, 0, deadline) ==
-          0);
+    CHECK(n->ex.ops->submit_and_wait(n->ex.ctx, sqes, count, NULL, 1, 0,
+                                     deadline) == 0);
 }
 
 typedef bool (*predicate)(void *ctx);
@@ -1163,7 +1166,7 @@ static void make_directory(struct node *n, const char *path)
     sqe.length = 0755;
     sqe.user_data = user_data;
     foreign_count = 0;
-    CHECK(n->ex.ops->submit_and_wait(n->ex.ctx, &sqe, 1, 0, 0, 0) == 0);
+    CHECK(n->ex.ops->submit_and_wait(n->ex.ctx, &sqe, 1, NULL, 0, 0, 0) == 0);
     for (uint32_t i = 0; i < 1000; ++i) {
         struct vsr_io_cqe cqe;
 
@@ -1422,7 +1425,8 @@ static void pump(struct node *n)
     }
     CHECK(PURE(n, vsr_io_prepare(n->io, now, sqes, BATCH, &count, &deadline)) ==
           VSR_OK);
-    CHECK(n->ex.ops->submit_and_wait(n->ex.ctx, sqes, count, 0, 0, 0) == 0);
+    CHECK(n->ex.ops->submit_and_wait(n->ex.ctx, sqes, count, NULL, 0, 0, 0) ==
+          0);
     (void)vsr_sim_advance(world.sim);
     reaped = n->ex.ops->reap(n->ex.ctx, cqes, CQES);
     if (getenv("VSR_ENGINE_TRACE") != NULL) {
@@ -1795,7 +1799,8 @@ static void test_route_kinds(void)
         CHECK(PURE(n, vsr_io_prepare(n->io, now, sqes, BATCH, &count,
                                      &deadline)) == VSR_OK);
         CHECK(deadline <= rep->deferred[rep->deferred_head].due);
-        CHECK(n->ex.ops->submit_and_wait(n->ex.ctx, sqes, count, 0, 0, 0) == 0);
+        CHECK(n->ex.ops->submit_and_wait(n->ex.ctx, sqes, count, NULL, 0, 0,
+                                         0) == 0);
     }
     CHECK(take_completion(n, rep, 31, VSR_IO_RETRY) == VSR_IO_INDEX_NONE);
     /* REPLY: forwarded, whatever its status. */
@@ -3727,7 +3732,7 @@ static void test_capture(void)
 static int caller_record(struct node *n, struct vsr_io_sqe *sqe)
 {
     sqe->user_data = VSR_IO_USER_DATA(APP_OWNER, 0xF11E);
-    CHECK(n->ex.ops->submit_and_wait(n->ex.ctx, sqe, 1, 0, 0, 0) == 0);
+    CHECK(n->ex.ops->submit_and_wait(n->ex.ctx, sqe, 1, NULL, 0, 0, 0) == 0);
     for (uint32_t i = 0; i < 100000; ++i) {
         struct vsr_io_cqe cqe;
 
@@ -4161,7 +4166,8 @@ static void test_prepare(void)
     CHECK(sqes[4].addr == n->io->provide_buffers);
     CHECK(sqes[4].user_data == vsr_io_engine_provide_user_data(n->io));
     CHECK(n->io->pool.kernel_count == sqes[4].length);
-    CHECK(n->ex.ops->submit_and_wait(n->ex.ctx, sqes, count, 0, 0, 0) == 0);
+    CHECK(n->ex.ops->submit_and_wait(n->ex.ctx, sqes, count, NULL, 0, 0, 0) ==
+          0);
     /* Then the store's open, of its directory. */
     CHECK(PURE(n, vsr_io_poll(n->io, now, ops, OPS, &count, &flags)) == VSR_OK);
     CHECK(PURE(n, vsr_io_prepare(n->io, now, sqes, BATCH, &count, &deadline)) ==
@@ -4182,7 +4188,8 @@ static void test_prepare(void)
     CHECK(deadline == vsr_io_deadlines_earliest(&n->io->deadlines));
     CHECK(deadline > now && deadline != VSR_NO_DEADLINE);
     CHECK(deadline <= app->replica->core_deadline);
-    CHECK(n->ex.ops->submit_and_wait(n->ex.ctx, sqes, count, 0, 0, 0) == 0);
+    CHECK(n->ex.ops->submit_and_wait(n->ex.ctx, sqes, count, NULL, 0, 0, 0) ==
+          0);
     CHECK(run_until(app_normal, app, 20000));
     /* decisions/snapshot-fetch: an outcome the snapshot module decides arms the
      * replica's CAPTURE deadline at the engine's time; prepare's deadline
@@ -4198,7 +4205,8 @@ static void test_prepare(void)
         CHECK(PURE(n, vsr_io_prepare(n->io, at, sqes, BATCH, &count,
                                      &deadline)) == VSR_OK);
         CHECK(deadline == at);
-        CHECK(n->ex.ops->submit_and_wait(n->ex.ctx, sqes, count, 0, 0, 0) >= 0);
+        CHECK(n->ex.ops->submit_and_wait(n->ex.ctx, sqes, count, NULL, 0, 0,
+                                         0) >= 0);
         CHECK(PURE(n, vsr_io_poll(n->io, at, ops, OPS, &k, &flags)) == VSR_OK);
         CHECK(vsr_io_deadlines_earliest(&n->io->deadlines) > at);
     }
@@ -4350,15 +4358,16 @@ struct run_ctx {
 };
 
 static int blocking_submit(void *ctx, const struct vsr_io_sqe *sqes,
-                           uint32_t count, uint32_t want, uint64_t min_wait_ns,
-                           uint64_t deadline_ns)
+                           uint32_t count, uint32_t *taken, uint32_t want,
+                           uint64_t min_wait_ns, uint64_t deadline_ns)
 {
     struct wrap *w = ctx;
     uint32_t node =
         (uint32_t)(((struct node *)(void *)((unsigned char *)w -
                                             offsetof(struct node, wrap)))
                        ->index);
-    int rc = wrap_submit(ctx, sqes, count, want, min_wait_ns, deadline_ns);
+    int rc =
+        wrap_submit(ctx, sqes, count, taken, want, min_wait_ns, deadline_ns);
 
     if (rc != 0) {
         return rc;
@@ -4789,7 +4798,8 @@ static void test_replicated_flush(void)
     CHECK(PURE(n, vsr_io_prepare(n->io, n->io->now, sqes, BATCH, &count,
                                  &deadline)) == VSR_OK);
     CHECK(deadline <= flush_at);
-    CHECK(n->ex.ops->submit_and_wait(n->ex.ctx, sqes, count, 0, 0, 0) == 0);
+    CHECK(n->ex.ops->submit_and_wait(n->ex.ctx, sqes, count, NULL, 0, 0, 0) ==
+          0);
     run_for(150 * MS);
     vsr_io_replica_status(app->replica, NULL, &store);
     CHECK(store.durable == store.readable);

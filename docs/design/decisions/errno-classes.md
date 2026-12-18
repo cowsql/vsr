@@ -27,7 +27,8 @@ records:
 2. the clear of an engine file slot, the `FILES_UPDATE` of -1;
 3. a submission: `submit_and_wait` returning an errno;
 4. the io_uring executor's own enter calls, where only a programming errno
-   is sticky.
+   is sticky (but in a batch that outsizes the SQ, io/uring.md "Failure
+   handling").
 
 Elsewhere nothing changes, and nothing else stops the engine:
 

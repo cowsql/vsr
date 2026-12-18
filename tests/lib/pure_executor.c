@@ -41,14 +41,14 @@ static void pure_random(void *ctx, void *bytes, size_t size)
 }
 
 static int pure_submit(void *ctx, const struct vsr_io_sqe *sqes, uint32_t count,
-                       uint32_t want, uint64_t min_wait_ns,
+                       uint32_t *taken, uint32_t want, uint64_t min_wait_ns,
                        uint64_t deadline_ns)
 {
     struct pure_executor *pure = ctx;
 
     note(pure, "submit_and_wait");
-    return pure->inner.ops->submit_and_wait(pure->inner.ctx, sqes, count, want,
-                                            min_wait_ns, deadline_ns);
+    return pure->inner.ops->submit_and_wait(pure->inner.ctx, sqes, count, taken,
+                                            want, min_wait_ns, deadline_ns);
 }
 
 static uint32_t pure_reap(void *ctx, struct vsr_io_cqe *cqes, uint32_t capacity)

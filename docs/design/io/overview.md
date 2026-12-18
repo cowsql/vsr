@@ -196,7 +196,8 @@ ready-made loop built from them (decisions/ready-made-loop). One iteration:
    the caller appends its records; deadline = min(deadline, the caller's)
 
    ── 4. block once ─────────────────────────────────────────────────────
-   ex->submit_and_wait(ctx, batch, count, want, wait_min_ns, deadline)
+   ex->submit_and_wait(ctx, batch, count, &taken, want, wait_min_ns,
+                       deadline)  // taken: the records it took
  }
 ```
 
