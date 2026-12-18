@@ -111,7 +111,6 @@ struct selected_target {
     bool snapshot_started;
     bool snapshot_adopted;
     bool rebuild;
-    bool starved; /* The entries from next on replace local ones. */
 };
 
 /* Unanswered chunk fetches after which a transfer that may choose its donor
@@ -1089,24 +1088,24 @@ static bool append_chunk(struct vsr *v)
         return false;
     target->sequence = 0;
     uint32_t count = target->entry_count - target->append_offset;
+    const struct vsr_entry *entries =
+        count != 0 ? target->entries + target->append_offset : NULL;
+    const bool replace = count != 0 && entries[0].op < p->written_end;
     /* Only what fits is taken; the rest is fetched again once there is room. An
      * entry that replaces one takes room too, since only the host knows when
-     * the one it replaces gives any back. */
+     * the one it replaces gives any back. With room for none, the TRUNCATE
+     * goes alone: the host counts the replaced entries until they are gone, and
+     * may report no room before that (decisions/transfer-keeps-suffix). */
     while (count != 0 && !vsr_protocol_entry_room(v, count))
         count--;
-    target->starved =
-        count == 0 && target->append_offset != target->entry_count;
     const uint32_t taken = target->append_offset + count;
     uint64_t next = target->next + taken;
-    if (count != 0) {
-        const struct vsr_entry *entries =
-            target->entries + target->append_offset;
+    if (count != 0 || replace) {
         if (entries[0].op > p->written_end ||
             entries[0].op <= p->stable_commit) {
             vsr_fail(v, VSR_FAILURE_INVARIANT, NULL, VSR_IO_OK);
             return true;
         }
-        bool replace = entries[0].op < p->written_end;
         struct vsr_hard_state hard;
         vsr_protocol_hard(v, &hard);
         uint64_t committed = target->state.committed;
@@ -1116,14 +1115,19 @@ static bool append_chunk(struct vsr *v)
             committed = p->stable_commit;
         hard.committed = committed;
         vsr_transition_hard(v, &hard);
-        struct vsr_change changes[3] = {
-            {VSR_STORE_TRUNCATE, 0, entries[0].op, NULL},
-            {VSR_STORE_APPEND, count, entries[0].op, entries},
-            {VSR_STORE_HARD_STATE, 1, 0, &hard},
-        };
+        struct vsr_change changes[3];
+        uint32_t changed = 0;
+        if (replace)
+            changes[changed++] =
+                (struct vsr_change){VSR_STORE_TRUNCATE, 0, entries[0].op, NULL};
+        if (count != 0)
+            changes[changed++] = (struct vsr_change){VSR_STORE_APPEND, count,
+                                                     entries[0].op, entries};
+        changes[changed++] =
+            (struct vsr_change){VSR_STORE_HARD_STATE, 1, 0, &hard};
         uint64_t sequence;
-        if (!vsr_protocol_store(v, changes + (replace ? 0 : 1), replace ? 3 : 2,
-                                &target->entries_lease, 1, next, committed, 0,
+        if (!vsr_protocol_store(v, changes, changed, &target->entries_lease,
+                                count != 0 ? 1 : 0, next, committed, 0,
                                 &sequence))
             return false;
         if (replace)
@@ -1170,12 +1174,13 @@ static bool drain_phase(struct vsr *v)
      * would then advertise an incomplete log with its previous last normal
      * view. The divergent uncommitted tail goes in two places instead:
      * append_chunk replaces the suffix from the first differing uncommitted
-     * entry in one TRUNCATE+APPEND transaction, and fetch_phase truncates
-     * whatever extends past the selected log end once the fetch cursor
-     * reaches it. A RESTORE issued by snapshot_phase precedes both, so the
-     * suffix it retains is validated by that same comparison; the retained
-     * entries below the fetch cursor are committed or covered by an anchor
-     * this replica holds and are never divergent. */
+     * entry in one TRUNCATE+APPEND transaction, or by the TRUNCATE alone
+     * without room for that entry, and fetch_phase truncates whatever extends
+     * past the selected log end once the fetch cursor reaches it. A RESTORE
+     * issued by snapshot_phase precedes both, so the suffix it retains is
+     * validated by that same comparison; the retained entries
+     * below the fetch cursor are committed or covered by an anchor this
+     * replica holds and are never divergent. */
     target->phase = TARGET_SNAPSHOT;
     return true;
 }
@@ -1337,8 +1342,7 @@ static bool target_starves(const struct vsr *v)
     return target->active && target->phase == TARGET_FETCH &&
            (target->sequence == 0 || p->safe_sequence >= target->sequence) &&
            target->next < target->state.log_end &&
-           (target->starved || target->next >= p->written_end) &&
-           vsr_protocol_short(v);
+           target->next >= p->written_end && vsr_protocol_short(v);
 }
 
 /* Whether a transfer that doesn't fit still applies what it has proven. Only a
@@ -1457,7 +1461,6 @@ static bool fetch_phase(struct vsr *v)
         return false;
     if (target_starves(v))
         return starve(v);
-    target->starved = false;
     target->room_at = VSR_NO_DEADLINE;
     if (target->waiting && !expired(v, target->retry_at))
         return false;
