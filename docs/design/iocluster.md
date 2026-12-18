@@ -97,7 +97,8 @@ the core scheduler's meanings where those carry over.
    below; then flag 2's sizes, which replace some of those; then, in the
    family table's order, each set family's `configure`. The ranges are
    such that every drawn configuration attaches (`io_world` checks it): no
-   draw is made again.
+   draw is made again. Under flag 2 a slab that would carry no 64-byte
+   command doubles until it does, with no draw.
 2. **Start.** The world opens with `ioc.faults` and the run's block size
    (`iow_open_sim_sized`), every node opens, the
    mesh is made, every member attaches with `VSR_START_NEW` and the group is
