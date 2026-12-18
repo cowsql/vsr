@@ -524,12 +524,14 @@ static void fake_random(void *ctx, void *bytes, size_t size)
 }
 
 static int fake_submit_and_wait(void *ctx, const struct vsr_io_sqe *sqes,
-                                uint32_t count, uint32_t want,
+                                uint32_t count, uint32_t *taken, uint32_t want,
                                 uint64_t min_wait_ns, uint64_t deadline_ns)
 {
     (void)ctx;
     (void)sqes;
-    (void)count;
+    if (taken != NULL) {
+        *taken = count; /* Takes every record. */
+    }
     (void)want;
     (void)min_wait_ns;
     (void)deadline_ns;
@@ -3817,18 +3819,35 @@ static void test_recover_unsynced_name(void)
     harness_close();
 }
 
+/* Fills the engine's file slots but `left` of the stores' part: every slot
+ * the others may take, then the stores' (docs/design/io/engine.md, "Engine
+ * file slots"). Returns the last slot taken. */
+static uint32_t fill_slots(uint32_t left)
+{
+    uint32_t stores = 2 * h.io->options.limits.replicas;
+    uint32_t slot = NONE;
+
+    while (vsr_io_engine_slot_alloc(h.io) != NONE) {
+    }
+    for (uint32_t i = left; i < stores; ++i) {
+        slot = vsr_io_engine_store_slot_alloc(h.io);
+        CHECK(slot != NONE);
+    }
+    return slot;
+}
+
 /* The store opens two files at a time, the directory and the log under
- * either name: the two slots an engine keeps for each replica are enough. */
+ * either name: the two slots an engine keeps for each replica are enough,
+ * with every other slot taken. */
 static void test_create_two_slots(void)
 {
     struct config c = base_config();
 
     harness_open(&c);
     for (uint32_t open = 0; open < 2; ++open) { /* Created, recovered. */
-        for (uint32_t i = 2; i < h.io->options.limits.file_slots; ++i) {
-            CHECK(vsr_io_engine_slot_alloc(h.io) != NONE);
-        }
+        (void)fill_slots(2);
         harness_start(VSR_START_NEW);
+        CHECK(vsr_io_engine_store_slot_alloc(h.io) == NONE);
         CHECK(vsr_io_engine_slot_alloc(h.io) == NONE);
         disk_crash(false);
         harness_open_keep(&c, true);
@@ -3836,8 +3855,9 @@ static void test_create_two_slots(void)
     harness_close();
 }
 
-/* No slot for the directory, or none left for the log: the open waits, says
- * ENFILE, and goes on once the engine has one. */
+/* No slot for the directory, or none left for the log (the stores' part
+ * taken, as while a detached replica's are still being cleared): the open
+ * waits, says ENFILE, and goes on once the engine has one. */
 static void test_open_no_slot(void)
 {
     struct config c = base_config();
@@ -3848,10 +3868,7 @@ static void test_open_no_slot(void)
         uint64_t op;
 
         harness_open(&c);
-        for (uint32_t i = left; i < h.io->options.limits.file_slots; ++i) {
-            slot = vsr_io_engine_slot_alloc(h.io);
-            CHECK(slot != NONE);
-        }
+        slot = fill_slots(left);
         op = open_load(VSR_START_NEW);
         if (left == 1) {
             harness_complete(open_expect(VSR_IO_SQE_OPENAT));

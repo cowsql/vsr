@@ -328,12 +328,14 @@ static void fake_random(void *ctx, void *bytes, size_t size)
 }
 
 static int fake_submit_and_wait(void *ctx, const struct vsr_io_sqe *sqes,
-                                uint32_t count, uint32_t want,
+                                uint32_t count, uint32_t *taken, uint32_t want,
                                 uint64_t min_wait_ns, uint64_t deadline_ns)
 {
     (void)ctx;
     (void)sqes;
-    (void)count;
+    if (taken != NULL) {
+        *taken = count; /* Takes every record. */
+    }
     (void)want;
     (void)min_wait_ns;
     (void)deadline_ns;

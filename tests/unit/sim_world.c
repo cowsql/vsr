@@ -81,7 +81,7 @@ static struct vsr_io_sqe make_sqe(uint8_t opcode, int32_t fd,
 static void submit(struct vsr_io_executor ex, const struct vsr_io_sqe *sqes,
                    uint32_t count)
 {
-    CHECK(ex.ops->submit_and_wait(ex.ctx, sqes, count, 0, 0, 0) == 0);
+    CHECK(ex.ops->submit_and_wait(ex.ctx, sqes, count, NULL, 0, 0, 0) == 0);
 }
 
 static uint32_t reap(struct vsr_io_executor ex, struct vsr_io_cqe *cqes,
@@ -489,7 +489,7 @@ static void test_clock(void)
     before = ex[0].ops->now(ex[0].ctx);
     sqe = make_sqe(VSR_IO_SQE_TIMEOUT, -1, 1);
     sqe.offset = 10 * MS;
-    CHECK(ex[0].ops->submit_and_wait(ex[0].ctx, &sqe, 1, 1, 0,
+    CHECK(ex[0].ops->submit_and_wait(ex[0].ctx, &sqe, 1, NULL, 1, 0,
                                      VSR_NO_DEADLINE) == 0);
     CHECK(vsr_sim_ready(sim, 0) == 0);
     CHECK(vsr_sim_inflight(sim, 0) == 1);
@@ -521,7 +521,7 @@ static void test_clock(void)
 
     /* Waits: a deadline moves the clock; min_wait batches; wake. */
     before = vsr_sim_now(sim);
-    CHECK(ex[2].ops->submit_and_wait(ex[2].ctx, NULL, 0, 1, 0,
+    CHECK(ex[2].ops->submit_and_wait(ex[2].ctx, NULL, 0, NULL, 1, 0,
                                      ex[2].ops->now(ex[2].ctx) + 7 * MS) == 0);
     CHECK(vsr_sim_ready(sim, 2) == 0);
     CHECK(vsr_sim_advance(sim) == 0);
@@ -529,14 +529,14 @@ static void test_clock(void)
     CHECK(vsr_sim_ready(sim, 2) == 1);
     sqe = make_sqe(VSR_IO_SQE_NOP, -1, 3);
     before = vsr_sim_now(sim);
-    CHECK(ex[2].ops->submit_and_wait(ex[2].ctx, &sqe, 1, 2, 3 * MS,
+    CHECK(ex[2].ops->submit_and_wait(ex[2].ctx, &sqe, 1, NULL, 2, 3 * MS,
                                      VSR_NO_DEADLINE) == 0);
     CHECK(vsr_sim_ready(sim, 2) == 0); /* One of two, min_wait not over. */
     CHECK(vsr_sim_advance(sim) == 0);
     CHECK(vsr_sim_now(sim) == before + 3 * MS);
     CHECK(vsr_sim_ready(sim, 2) == 1);
     CHECK(reap(ex[2], &cqe, 1) == 1 && cqe.user_data == 3 && cqe.result == 0);
-    CHECK(ex[2].ops->submit_and_wait(ex[2].ctx, NULL, 0, 1, 0,
+    CHECK(ex[2].ops->submit_and_wait(ex[2].ctx, NULL, 0, NULL, 1, 0,
                                      VSR_NO_DEADLINE) == 0);
     CHECK(vsr_sim_ready(sim, 2) == 0);
     CHECK(vsr_sim_advance(sim) == -1);
@@ -3100,8 +3100,8 @@ static uint64_t run_scenario(uint64_t scenario_seed, struct trace_hash *hash)
                 server_complete(server, &cqes[i]);
             }
             CHECK(server->ex.ops->submit_and_wait(server->ex.ctx, server->batch,
-                                                  server->batch_count, 1, 0,
-                                                  VSR_NO_DEADLINE) == 0);
+                                                  server->batch_count, NULL, 1,
+                                                  0, VSR_NO_DEADLINE) == 0);
             server->batch_count = 0;
         }
         if (vsr_sim_alive(sim, 0) && vsr_sim_ready(sim, 0)) {
@@ -3111,8 +3111,8 @@ static uint64_t run_scenario(uint64_t scenario_seed, struct trace_hash *hash)
                 client_complete(client, &cqes[i]);
             }
             CHECK(client->ex.ops->submit_and_wait(client->ex.ctx, client->batch,
-                                                  client->batch_count, 1, 0,
-                                                  VSR_NO_DEADLINE) == 0);
+                                                  client->batch_count, NULL, 1,
+                                                  0, VSR_NO_DEADLINE) == 0);
             client->batch_count = 0;
         }
         (void)vsr_sim_advance(sim);
@@ -3358,7 +3358,7 @@ static void body_stale_handle_restarted(void)
 
     vsr_sim_crash(sim, 0);
     CHECK(vsr_sim_restart(sim, 0).ops != NULL);
-    (void)ex.ops->submit_and_wait(ex.ctx, &sqe, 1, 0, 0, 0);
+    (void)ex.ops->submit_and_wait(ex.ctx, &sqe, 1, NULL, 0, 0, 0);
 }
 
 static void test_aborts(void)
@@ -3444,7 +3444,7 @@ static void test_contract_details(void)
     /* user_data UINT64_MAX is reserved: the batch is refused whole. */
     sqes[0] = make_sqe(VSR_IO_SQE_NOP, -1, 0xA1);
     sqes[1] = make_sqe(VSR_IO_SQE_NOP, -1, UINT64_MAX);
-    CHECK(ex0.ops->submit_and_wait(ex0.ctx, sqes, 2, 0, 0, 0) == -EINVAL);
+    CHECK(ex0.ops->submit_and_wait(ex0.ctx, sqes, 2, NULL, 0, 0, 0) == -EINVAL);
     CHECK(reap(ex0, cqes, 2) == 0 && vsr_sim_inflight(sim, 0) == 0);
 
     /* GETSOCKOPT serves SOL_SOCKET only; SETSOCKOPT takes TCP_NODELAY. */

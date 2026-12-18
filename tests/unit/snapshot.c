@@ -883,12 +883,14 @@ static void fake_random(void *ctx, void *bytes, size_t size)
 }
 
 static int fake_submit_and_wait(void *ctx, const struct vsr_io_sqe *sqes,
-                                uint32_t count, uint32_t want,
+                                uint32_t count, uint32_t *taken, uint32_t want,
                                 uint64_t min_wait_ns, uint64_t deadline_ns)
 {
     (void)ctx;
     (void)sqes;
-    (void)count;
+    if (taken != NULL) {
+        *taken = count; /* Takes every record. */
+    }
     (void)want;
     (void)min_wait_ns;
     (void)deadline_ns;
@@ -5838,9 +5840,9 @@ static void test_recovery_waits(void)
         while (b->store->dir_slot == NONE || b->store->file_slot == NONE) {
             step_checked(b);
         }
-        while (b->io->file_slots_free_count > 0 ||
-               b->io->file_slot_next < FILE_SLOT_BASE + FILE_SLOTS) {
-            slots[count++] = vsr_io_engine_slot_alloc(b->io);
+        /* Every slot the stores leave (engine.md, "Engine file slots"). */
+        while ((slots[count] = vsr_io_engine_slot_alloc(b->io)) != NONE) {
+            count++;
         }
         while (!vsr_io_store_waiting(b->store)) {
             step_checked(b);

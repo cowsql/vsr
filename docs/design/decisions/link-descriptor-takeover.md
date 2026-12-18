@@ -38,9 +38,11 @@ entries; `vsr_io_layout` refuses more listen addresses with `ELIMIT`.
 An engine file slot given back while it may hold a file
 (`vsr_io_engine_slot_clear`: a failed takeover's slot, the snapshot
 module's dropped slots, the log's and the directory's at detach) is emptied by a `FILES_UPDATE`
-of -1 from the engine's next prepare, and returns to the free list at that
-record's completion, so no new file lands in it first. The closing engine
-waits for these records. The engine kernel has no install helper
+of -1 from the engine's next prepare, and returns to the free list when
+that record succeeds, so no new file lands in it first. A failed one is made
+again after the engine's backoff, or stops the engine for a programming
+errno (decisions/errno-classes). The closing engine waits for these records
+and their retries. The engine kernel has no install helper
 (decisions/engine-kernel-for-links).
 
 Why:

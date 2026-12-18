@@ -53,11 +53,13 @@ This document holds three things:
    completes with the errno (`IORING_NOP_INJECT_RESULT`). It keeps the
    record's `user_data` and `LINK` flag, so it fails its chain like a
    kernel failure. It completes once, with `MORE` clear and no `NOTIF`
-   (decisions/zero-copy-completion-count).
+   (decisions/zero-copy-completion-count). A record a refused call did
+   not take (`*taken`) has no effect and no completion.
 6. **A chain never spans batches.** The last record of a batch is submitted
    without `IOSQE_IO_LINK`, as is one before a `GETDENTS`. A chain is
-   placed in the SQ whole, after a flush if needed; a chain longer than the
-   whole SQ fails, each record alone with `-EINVAL`.
+   placed in the SQ whole, after a flush if needed, so a refused call's
+   `*taken` never ends inside one; a chain longer than the whole SQ fails,
+   each record alone with `-EINVAL`.
 7. **The contract's registration errors are the executor's own.** `-EBUSY`,
    `-EEXIST`, `-ENOENT` and the table-bounds `-EINVAL` are decided before
    any kernel call, so both executors give them alike.
@@ -66,10 +68,14 @@ This document holds three things:
    size with `-EINVAL` (decisions/executor-review-rules).
 9. **Wake completions never reach `reap`.** They carry the reserved
    `user_data` `UINT64_MAX`, which no record may carry.
-10. **A fatal ring error is sticky.** Once `submit_and_wait` or `reap` has
-    met one, every later `submit_and_wait` returns it, and `reap` makes no
-    more enter calls but still copies what the CQ holds. The registration
-    calls do not consult it.
+10. **Only a programming error is sticky.** A ring error of the
+    programming class (decisions/errno-classes) is fatal: once
+    `submit_and_wait` or `reap` has met one, every later `submit_and_wait`
+    returns it, and `reap` makes no more enter calls but still copies what
+    the CQ holds. A shortage or environment errno is returned once, with the
+    records taken, and the next call tries again; only a batch that
+    outsizes the SQ can make one fatal ("Failure handling"). The
+    registration calls do not consult it.
 
 ## How it works
 
@@ -239,22 +245,31 @@ do not give:
 
 ### Submitting and waiting
 
-`submit_and_wait` returns a sticky failure first (invariant 10). It refuses
-a batch holding `user_data` `UINT64_MAX`, or a `want` above the CQ size,
-with `-EINVAL` before writing anything. Then it:
+`submit_and_wait` sets `*taken` to 0 and returns a sticky failure first
+(invariant 10). It refuses a batch holding `user_data` `UINT64_MAX`, or a
+`want` above the CQ size, with `-EINVAL` before writing anything. Then it:
 
 1. re-arms the wake poll if its multishot ended;
-2. runs every valid `PROVIDE` record of the batch, so a receive armed in
+2. makes room in the SQ for a NOP per valid `PROVIDE` record, in case it
+   fails, and for the batch's first chain, at most the whole SQ: a call
+   that runs its `PROVIDE` records thus takes at least that chain;
+3. runs every valid `PROVIDE` record of the batch, so a receive armed in
    the same batch takes the buffers; a failed one gets an injected NOP;
-3. writes the other records chain by chain (invariants 5 and 6), running
-   each `GETDENTS` as it comes to it. When the SQ cannot take the next
-   chain, it flushes with an enter; under `SQPOLL` it waits for the SQ
-   thread with `IORING_ENTER_SQ_WAIT`;
-4. publishes the tail and enters once with `GETEVENTS` and no minimum,
+4. writes the other records chain by chain (invariants 5 and 6), running
+   each `GETDENTS` as it comes to it, and counts each placed chain in
+   `*taken`. When the SQ cannot take the next chain, it flushes with an
+   enter; under `SQPOLL` it waits for the SQ thread with
+   `IORING_ENTER_SQ_WAIT`, entering again on `-EINTR`. A flush or wait
+   that fails with a shortage or environment errno, or a flush that leaves
+   the SQ short without `SQPOLL` (`-EBUSY`), ends the call with that
+   errno: the records placed stay in the SQ and are taken, and the next
+   call's enter submits them;
+5. publishes the tail and enters once with `GETEVENTS` and no minimum,
    so deferred task work runs and completions already due are posted.
    Under `SQPOLL` the SQ thread takes the SQEs; the enter wakes it only
-   when it sleeps (`SQ_WAKEUP`, checked after a full fence);
-5. loops: it returns 0 when a wake completion is in the CQ, when `want`
+   when it sleeps (`SQ_WAKEUP`, checked after a full fence). `-EINTR`
+   enters again, and `-EAGAIN` and `-EBUSY` go on to the waits;
+6. loops: it returns 0 when a wake completion is in the CQ, when `want`
    completions are, when the deadline has passed, or when `min_wait_ns`
    has elapsed since the call and one completion exists. Otherwise it
    enters with `GETEVENTS | EXT_ARG` and a `struct io_uring_getevents_arg`
@@ -268,13 +283,15 @@ kernel's minimum alone would act as one; with a deadline inside the
 window, the deadline is the timeout. Outside a window, each wait asks for
 one completion more than are present, so a wake (a single completion)
 always ends it. `-ETIME` and `-EINTR` loop. `-EAGAIN` and `-EBUSY` return
-0, because completions must be reaped first.
+0, because completions must be reaped first. Any other errno of step 5 or
+a wait is returned with every record taken (invariant 10).
 
 ### Reaping
 
 `reap` first enters with `GETEVENTS` and no minimum when the SQ flags carry
 `IORING_SQ_TASKRUN` or `IORING_SQ_CQ_OVERFLOW`, so deferred task work and
-overflowed completions are posted without blocking. It then copies the
+overflowed completions are posted without blocking. A programming errno of
+that enter is kept (invariant 10); any other is ignored. It then copies the
 CQEs between head and tail, up to `capacity`, and advances the head once.
 A wake completion is consumed on the way: the eventfd is read to reset it,
 and a wake poll whose multishot ended is re-armed by the next
@@ -396,7 +413,7 @@ another thread:
 | `update_buffer(index, region)` | Installs or clears (`NULL`) a region; `-EINVAL` for an index outside the table or before registration. Replacing a region a pending record uses is a caller error: the simulation answers `-EBUSY`, the ring 0, and the kernel keeps the old registration alive until those records complete |
 | `buffer_ring(group, entries, flags, memory)` | Registers ring `group` of `entries` (a power of two, at most 32768) over `memory`: page-aligned, at least `16 * entries` bytes, the caller's again once the ring is unregistered by `entries == 0`. `INCREMENTAL` selects incremental consumption. A registered group: `-EEXIST`; unregistering an unknown group: `-ENOENT`; bad arguments: `-EINVAL`. The ring holds 8 groups and refuses a ninth with `-ENOSPC`. Unregistering with receives pending is allowed: the buffers are the caller's at once, and each pending receive ends with `-ENOBUFS` at its next delivery |
 | `provide(group, buffers, count)` | Appends buffers at the ring's tail; ids are the caller's, 16-bit. A full ring: `-ENOSPC`; an unknown group: `-ENOENT`. The engine provides through `PROVIDE` records; the call serves a caller's own rings |
-| `submit_and_wait(sqes, count, want, min_wait_ns, deadline_ns)` | Submits all `count` records, then waits as `include/vsr-io.h` states. Returns 0 on return by completions, deadline or wake: a timeout is a normal return, never `-ETIME`. Else a fatal negative errno. A record whose `user_data` is `UINT64_MAX` makes it return `-EINVAL` before anything is submitted. On the ring, so does a `want` above the CQ size; the simulation's completion queue has no size |
+| `submit_and_wait(sqes, count, taken, want, min_wait_ns, deadline_ns)` | Submits all `count` records, then waits as `include/vsr-io.h` states; `*taken` (`taken` may be NULL) is then `count`. Returns 0 on return by completions, deadline or wake: a timeout is a normal return, never `-ETIME`. Else a negative errno, without waiting, and `*taken` the records taken from the batch's start: they complete, the others had no effect. A chain is taken whole or not at all; every `PROVIDE` record has run when `*taken > 0`, none when it is 0. Only a programming errno is kept for later calls. A record whose `user_data` is `UINT64_MAX` makes it return `-EINVAL` before anything is submitted, `*taken` 0. On the ring, so does a `want` above the CQ size; the simulation's completion queue has no size, and the simulation takes a batch whole or refuses it |
 | `reap(cqes, capacity)` | Moves up to `capacity` completions; never blocks |
 | `now()` | Monotonic nanoseconds; the node clock in the simulation |
 | `random(bytes, size)` | Fills `bytes` |
@@ -405,7 +422,8 @@ another thread:
 The suite runs one scenario per row, over the simulation (node 0 is the
 executor, node 1 the peer) and over the ring (loopback sockets and a
 temporary directory). It covers `FILES_UPDATE`'s references, partial
-counts and refusals; `PROVIDE` taken by a receive in the same batch;
+counts and refusals; `PROVIDE` taken by a receive in the same batch,
+before or after it; `*taken` of a batch taken whole and of one refused;
 every way a multishot record ends; incremental consumption with buffers
 smaller than a delivery; `-ENOBUFS` and re-arming; both zero-copy
 completions with and without `FIXED_BUFFER`; short sends into a full
@@ -446,15 +464,19 @@ ring and from the same thread in the simulation.
   translation rejects completes through an injected NOP in its place
   (invariant 5). `PROVIDE` failures and `GETDENTS` results complete the same
   way, unchained.
-- **A ring failure** is fatal: in `submit_and_wait`, the batch's last
-  enter or a wait that fails with anything but `-EINTR`, `-ETIME`,
-  `-EAGAIN` or `-EBUSY`; a mid-batch flush that fails with any errno, or
-  leaves the SQ short of room without `SQPOLL` (`-EBUSY`); an SQ wait that
-  fails with anything but `-EINTR` (open/uring-midbatch-flush-errors); in
-  `reap`, an enter that fails with anything but `-EINTR`, `-EAGAIN` or
-  `-EBUSY`. It is kept for every later
-  call (invariant 10). `vsr_io_run` returns it; what the batch's records
-  became is open (open/engine-submit-failure).
+- **A ring error** in `submit_and_wait` ends the call, without waiting.
+  A shortage or environment errno (decisions/errno-classes) is returned
+  once: from a mid-batch flush or SQ wait, or a flush that leaves the SQ
+  short without `SQPOLL` (`-EBUSY`), with `*taken` the records placed so
+  far; from the batch's last enter or a wait, with every record taken.
+  There `-EINTR` and `-ETIME` loop and `-EAGAIN` and `-EBUSY` return 0. A
+  programming errno is fatal and kept for every later call (invariant
+  10). So is any errno that would leave `*taken` inside a chain longer
+  than the SQ, or at 0 after `PROVIDE` records ran because the room for
+  their NOPs and the first chain was more than the SQ: only a batch that
+  outsizes the SQ meets those. In `reap`, an enter's programming errno is
+  kept and any other ignored. `vsr_io_run` returns the errno, and the
+  records not taken are lost (open/engine-submit-failure).
 - **Registration calls** return their errno and leave the executor's
   tables unchanged on failure.
 - **`random`** aborts the process when `getrandom` fails with anything but
@@ -476,7 +498,12 @@ ring and from the same thread in the simulation.
 - `tests/integration/uring_refusals` emulates older kernels under a
   seccomp filter (Linux 6.1, 6.11, 6.14, and one without networking). Each
   must be refused with `-ENOSYS` with every descriptor closed, while a real
-  refusal of the options stays `-EINVAL`.
+  refusal of the options stays `-EINVAL`. Under another filter, a
+  supervisor thread fails a working ring's enters by kind: a mid-batch
+  flush, a batch's last enter, a wait and `reap`'s. It checks `*taken`,
+  which errnos are kept, that the records placed are submitted by the next
+  call, and that a call that took nothing ran no `PROVIDE`, on a ring
+  without `SQPOLL`; a failing `SQ_WAIT` is not tested.
 - `tests/integration/executor_conformance` runs the contract over the
   simulation and three ring columns, `uring`, `uring-sqpoll` and
   `uring-napi`, and through the fault-injecting wrapper at rate zero over
@@ -498,8 +525,6 @@ ring and from the same thread in the simulation.
   (open/uring-msg-ring; decisions/cross-engine-wakeup), no zero-copy
   receive (open/uring-zero-copy-receive), and no store-only IOPOLL
   executor (open/uring-store-iopoll).
-- A failed `submit_and_wait` does not say which records it took
-  (open/engine-submit-failure).
 - The contract leaves some record shapes open, and the two executors
   answer them differently (open/executor-unsettled-shapes).
 - The ring holds at most 8 buffer-ring groups (`VSR_IO_URING_GROUPS`).
@@ -507,5 +532,6 @@ ring and from the same thread in the simulation.
   the executor uses (open/uring-baseline-unchecked-features).
 - A `FILES_UPDATE` whose `offset + length` wraps 64 bits escapes the
   table check (open/uring-files-update-offset-wrap).
-- An enter error is transient at the end of a batch and fatal in its
-  middle (open/uring-midbatch-flush-errors).
+- A batch that outsizes the SQ (a chain longer than it, or `PROVIDE`
+  records that leave no room for the first chain) makes a flush's
+  shortage errno fatal ("Failure handling").
