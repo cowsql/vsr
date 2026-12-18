@@ -290,7 +290,17 @@ check").
 ## 6. Records
 
 - Closed: open/store-failing-read-churns-views, open/store-views-fill-log
-  (its cut-off member by 2.6, its member that can't read by 2.2).
+  (its cut-off member by 2.6, its member that can't read by 2.2), and
+  open/handoff-refuses-discovery (by 2.4: a fetch with no offer is dropped,
+  not held; its regression test passes and leaves XFAIL_TESTS).
+- Met, not fixed: dropping a fetch with no offer shifts
+  `cluster_late_membership`'s schedule, so seed 2424 reaches
+  open/removed-donor-left-behind (a removed witness waits in TRANSFERRING).
+  The seed becomes a second Replay of that record. Following the binary's own
+  rule ("five seeds in a row that reach no open problem", including 2422), the
+  default window starts earlier. The fix needs a change to the epoch protocol
+  in `src/epochs.c`, outside this goal (the owner's rules: record what a test
+  hits; don't go looking for unrelated bugs).
 - New decisions, one per rule, written by the change that builds it:
   `decisions/stuck-disk-stands-aside` (2.1 to 2.3),
   `decisions/messages-dropped-not-refused` (2.4),
