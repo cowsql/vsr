@@ -30,8 +30,9 @@
  * member down (I7).
  *
  * This file holds main, the base family (no flag, and flag 1), the
- * configuration, the failure budget, the oracles and the end phase. Each
- * other family is a file of its own and one line of `families`.
+ * configuration and flag 2's sizes, the failure budget, the oracles and the
+ * end phase. Each other family is a file of its own and one line of
+ * `families`.
  */
 
 #define IOC_DEFAULT_STEPS 200
@@ -43,6 +44,7 @@
 /* The base's largest command_bytes, within message_bytes' 4096; larger
  * commands, up to IOW_COMMAND_MAX, are flag 2's. */
 #define IOC_COMMAND_BASE_MAX 1024u
+#define IOC_SLAB_MAX 65536u /* Flag 2's slabs: 16, 32 or 64 KiB. */
 #define IOC_SEGMENTS_MAX 8u
 #define IOC_WAIT_MAX 32u /* A client's longest wait, in view timeouts. */
 /* Kept for membership changes, read barriers and clients
@@ -50,11 +52,15 @@
 #define IOC_KEPT (32u | 64u | 256u)
 
 /* What make check runs: each of these seeds under each of these profiles,
- * IOC_DEFAULT_STEPS actions each, within a minute on one core. Seeds 4, 6,
- * 10, 11 and 13 meet open/core-store-batch-exceeds-record. */
-static const uint64_t default_seeds[] = {1, 3, 12, 14};
+ * IOC_DEFAULT_STEPS actions each, within a minute on one core. Under flag 2
+ * a seed with batch_entries above 1 and several clients meets
+ * open/core-store-batch-exceeds-record, as seeds 1, 2, 5, 7, 8, 9, 10 and 14
+ * of profile 2 do: seeds 3 and 11 take the smallest sizes, seed 12 has one
+ * client. */
+static const uint64_t default_seeds[] = {3, 11, 12};
 static const uint32_t default_profiles[] = {
-    0, IOC_WARM | IOC_PARTITIONS | IOC_DISKS | IOC_NETWORK | IOC_DAMAGE};
+    IOC_EXTREMES, IOC_WARM | IOC_EXTREMES | IOC_PARTITIONS | IOC_DISKS |
+                      IOC_NETWORK | IOC_DAMAGE};
 
 /* The families, in this order: base, partitions, network, harsh, disks,
  * damage, kernel, as each is built. */
@@ -380,7 +386,12 @@ static void begin(uint32_t index)
     struct ioc_client *c = &clients[index];
 
     c->number++;
-    c->bytes = draw_range(IOC_COMMAND_MIN, command_max());
+    /* Flag 2: one command in eight is the largest the limits carry. */
+    if ((ioc.profile & IOC_EXTREMES) != 0 && ioc_draw(8) == 0) {
+        c->bytes = command_max();
+    } else {
+        c->bytes = draw_range(IOC_COMMAND_MIN, command_max());
+    }
     c->wait_ns = (1 + ioc_draw(4)) * ioc.sizes.view_timeout_ns;
     c->open = true;
     c->asked = false;
@@ -779,7 +790,7 @@ static void configure(void)
     s->flush_interval_ns = draw_range(5, 50) * IOW_MS;
     /* The engine's limits: io_world's defaults, some drawn; the pool holds
      * the reserve, the ring's share and every lease region, within the
-     * 128 slabs of 16 KiB an io_world payload bank holds. */
+     * 128 slabs of up to 64 KiB an io_world payload bank holds. */
     e->replicas = IOW_REPLICAS;
     e->nodes = IOW_NODES + 1;
     e->authorizations = 16;
@@ -815,6 +826,94 @@ static void configure(void)
     w->network.delay_max_ns = draw_range(20, 200) * 1000;
     w->network.stall_reset_ns = 100 * IOW_MS;
     w->network.connect_timeout_ns = 100 * IOW_MS;
+    s->block_bytes = 512;
+}
+
+/* The world's sizes from ioc.sizes, but the log's slots: what start and
+ * extremes give io_world before it sizes a store. */
+static void world_sizes(void)
+{
+    const struct ioc_sizes *s = &ioc.sizes;
+
+    iow.durability = ioc.durability;
+    iow.limits = s->limits;
+    iow.io_limits = s->io_limits;
+    iow.heartbeat_ns = s->heartbeat_ns;
+    iow.view_timeout_ns = s->view_timeout_ns;
+    iow.retry_ns = s->retry_ns;
+    iow.transfer_timeout_ns = s->transfer_timeout_ns;
+    iow.checkpoint_interval = s->checkpoint_interval;
+    iow.max_entries = s->max_entries;
+    /* io_world takes 0 for its default of eight blocks; one byte holds a
+     * STORE while any byte is unwritten, as the store's 0 would. */
+    iow.store.write_behind_bytes =
+        s->write_behind_blocks != 0
+            ? (uint64_t)s->write_behind_blocks * iow.block_bytes
+            : 1;
+    iow.store.inflight_writes = s->inflight_writes;
+    iow.store.sync_mode = (uint8_t)s->sync_mode;
+    iow.store.direct_io = (uint8_t)s->direct_io;
+    iow.store.flush_interval_ns = s->flush_interval_ns;
+    iow.store.max_clients = IOC_CLIENTS;
+}
+
+/* The least pinned_payload_bytes vsr_layout takes for these limits: one
+ * message, two commands, a manifest per transfer and three more, and a
+ * result. */
+static uint64_t pinned_least(const struct vsr_limits *l)
+{
+    return l->message_bytes + 2 * l->command_bytes +
+           (l->transfers + 3) * l->manifest_bytes + l->result_bytes;
+}
+
+/* Flag 2 (iocluster.md "Profile flags"), after the base's draws, which it
+ * overrides: a drawn block size and slab size, commands up to the largest a
+ * slab carries, and with one seed in four the smallest limits, write-behind
+ * and log that attach. */
+static void extremes(void)
+{
+    struct ioc_sizes *s = &ioc.sizes;
+    struct vsr_limits *l = &s->limits;
+    uint32_t message = 0;
+
+    s->block_bytes = 512u << ioc_draw(4);
+    s->io_limits.slab_bytes = 16384u << ioc_draw(3);
+    s->smallest = ioc_draw(4) == 0;
+    if (s->smallest) {
+        /* The least vsr_layout and vsr_io_store_check take. */
+        l->input_leases = l->transfers + 8;
+        l->pending_requests = 1;
+        l->batch_entries = 1;
+        l->log_cache_entries = l->batch_entries;
+        l->client_cache_entries = 1;
+        s->max_entries = l->batch_entries;
+        s->inflight_writes = 1;
+        s->write_behind_blocks = 0;
+        s->extra_segments = 0;
+    }
+    /* What io_world sizes for these limits needs a world of this block
+     * size: one is opened for it, and closed. */
+    iow_open_sim_sized(ioc.members, ioc.seed, &ioc.faults, s->block_bytes);
+    world_sizes();
+    /* A slab too small for a record of the drawn batch and a command of
+     * IOC_COMMAND_MIN, as 16 KiB with 4 KiB blocks and batch_entries from
+     * 14: the smallest slab that carries one. */
+    while ((l->command_bytes = iow_largest_command(&message)) <
+           IOC_COMMAND_MIN) {
+        CHECK(s->io_limits.slab_bytes < IOC_SLAB_MAX);
+        s->io_limits.slab_bytes *= 2;
+        iow.io_limits.slab_bytes = s->io_limits.slab_bytes;
+    }
+    l->message_bytes = message;
+    l->pinned_payload_bytes = pinned_least(l);
+    if (!s->smallest && l->pinned_payload_bytes < 65536) {
+        l->pinned_payload_bytes = 65536;
+    }
+    if (s->smallest) {
+        iow.limits = *l;
+        s->segments = iow_smallest_segments();
+    }
+    iow_close();
 }
 
 static void print_header(void)
@@ -836,8 +935,11 @@ static void print_header(void)
                l->client_cache_entries);
     ioc_header("  store: segments %s+%u max_entries %u write_behind %u blocks "
                "inflight %u sync %s direct %u flush %" PRIu64 " ms",
-               s->extra_segments == 0 ? "grow" : "fixed", s->extra_segments,
-               s->max_entries, s->write_behind_blocks, s->inflight_writes,
+               s->smallest              ? "smallest"
+               : s->extra_segments == 0 ? "grow"
+                                        : "fixed",
+               s->extra_segments, s->max_entries, s->write_behind_blocks,
+               s->inflight_writes,
                s->sync_mode == VSR_IO_SYNC_DSYNC ? "dsync" : "fdatasync",
                s->direct_io, s->flush_interval_ns / IOW_MS);
     ioc_header("  engine: links %u link_queue %u streams %u window %u events "
@@ -854,6 +956,17 @@ static void print_header(void)
                " us network %" PRIu64 " us",
                w->disk.latency_max_ns / 1000, w->disk.fsync_max_ns / 1000,
                w->network.delay_max_ns / 1000);
+    if ((ioc.profile & IOC_EXTREMES) != 0) {
+        ioc_header("  extremes: block %u slab %u command %" PRIu64
+                   " message %" PRIu64 " pinned %" PRIu64 " smallest %s",
+                   s->block_bytes, e->slab_bytes, l->command_bytes,
+                   l->message_bytes, l->pinned_payload_bytes,
+                   s->smallest ? "yes" : "no");
+        if (s->smallest) {
+            ioc_header("  smallest: log fixed at %u slots, write_behind 1 byte",
+                       s->segments);
+        }
+    }
 }
 
 /* iocluster.md "A run", 2: the world opens and the group is NORMAL. */
@@ -861,24 +974,9 @@ static void start(void)
 {
     const struct ioc_sizes *s = &ioc.sizes;
 
-    iow_open_sim(ioc.members, ioc.seed, &ioc.faults);
-    iow.durability = ioc.durability;
-    iow.limits = s->limits;
-    iow.io_limits = s->io_limits;
-    iow.heartbeat_ns = s->heartbeat_ns;
-    iow.view_timeout_ns = s->view_timeout_ns;
-    iow.retry_ns = s->retry_ns;
-    iow.transfer_timeout_ns = s->transfer_timeout_ns;
-    iow.checkpoint_interval = s->checkpoint_interval;
-    iow.max_entries = s->max_entries;
-    iow.store.write_behind_bytes =
-        (uint64_t)s->write_behind_blocks * iow.block_bytes;
-    iow.store.inflight_writes = s->inflight_writes;
-    iow.store.sync_mode = (uint8_t)s->sync_mode;
-    iow.store.direct_io = (uint8_t)s->direct_io;
-    iow.store.flush_interval_ns = s->flush_interval_ns;
-    iow.store.max_clients = IOC_CLIENTS;
-    iow.segments = 0;
+    iow_open_sim_sized(ioc.members, ioc.seed, &ioc.faults, s->block_bytes);
+    world_sizes();
+    iow.segments = s->segments;
     if (s->extra_segments != 0) {
         uint32_t fixed = iow_smallest_segments() + s->extra_segments;
 
@@ -1075,6 +1173,9 @@ static void run(uint64_t seed, uint32_t steps, bool trace, bool quiet,
     ioc.trace = trace;
     test_random_seed(&ioc.random, seed, IOC_STREAM);
     configure();
+    if ((profile & IOC_EXTREMES) != 0) {
+        extremes();
+    }
     print_header();
     for (uint32_t i = 0; i < FAMILIES; ++i) {
         if (set(families[i]) && families[i]->configure != NULL) {
@@ -1252,10 +1353,10 @@ static uint64_t number(const char *text)
     return (uint64_t)result;
 }
 
-/* The flags this build takes: flag 1 and every family's. */
+/* The flags this build takes: flags 1 and 2 and every family's. */
 static uint32_t accepted(void)
 {
-    uint32_t flags = IOC_WARM;
+    uint32_t flags = IOC_WARM | IOC_EXTREMES;
 
     for (uint32_t i = 0; i < FAMILIES; ++i) {
         flags |= families[i]->flag;

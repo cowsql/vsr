@@ -66,7 +66,7 @@ struct ioc_sizes {
                                 slots; else fixed at the smallest plus this,
                                 at most 8. */
     uint32_t max_entries;
-    uint32_t write_behind_blocks;
+    uint32_t write_behind_blocks; /* 0: flag 2's smallest, one byte. */
     uint32_t inflight_writes;
     uint32_t sync_mode; /* enum vsr_io_sync_mode */
     uint32_t direct_io;
@@ -76,6 +76,11 @@ struct ioc_sizes {
     uint64_t retry_ns;
     uint64_t transfer_timeout_ns;
     uint64_t checkpoint_interval;
+    /* Flag 2's (iocluster.md "Profile flags"): */
+    uint32_t block_bytes; /* The world's: 512 without flag 2. */
+    bool smallest;        /* The smallest log, write-behind and limits. */
+    uint32_t segments;    /* With `smallest`: the log fixed at this many
+                             slots, iow_smallest_segments; else 0. */
 };
 
 struct ioc_run {
