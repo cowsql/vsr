@@ -116,8 +116,8 @@ It needs a ring, and exits 77 without one.
 
 `lint` runs four targets that also run alone. `format-check` and `format` cover
 the C sources under `include/`, `src/`, `tests/` and `examples/`, except the
-vendored `src/io/uapi`; `shellcheck` checks `bootstrap`, `tools/docs` and
-`examples/kv-loopback`;
+vendored `src/io/uapi`; `shellcheck` checks `bootstrap`, `tools/docs`,
+`tests/jepsen/cluster` and `examples/kv-loopback`;
 `tidy` (clang-tidy) and `cppcheck` read `compile_commands.json`, so run
 `make compile-commands` first.
 
