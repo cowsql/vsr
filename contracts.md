@@ -159,7 +159,23 @@ tests/jepsen/cluster COMMAND [ARGUMENT...]
 It runs COMMAND in an outer network, mount and PID namespace and exits with
 its status. Run as root it makes just those; run by another user it makes a
 user namespace too. Where the system refuses that, it says in one line to use
-`sudo` and exits 77 without running COMMAND.
+`sudo` and exits 77 without running COMMAND. It exits 1 when its own set-up
+fails, and 2 for no COMMAND or one that starts with `-`.
+
+GitHub's runner refuses the user namespace, so there the script runs under
+`sudo`: COMMAND is the host's root, in the environment that `sudo` passes on.
+The job never relies on a variable getting through: what COMMAND needs (`PATH`,
+`JAVA_HOME`, `HOME`, `ASAN_OPTIONS`, `UBSAN_OPTIONS`) is set inside, or given
+as an absolute path or an argument. The job's `CLUSTER` variable holds the form
+to use, `tests/jepsen/cluster` or `sudo tests/jepsen/cluster`, relative to the
+checkout's root.
+
+A signal that ends the script ends COMMAND and all its processes with SIGKILL,
+at once. So whatever stops the servers with SIGTERM runs inside COMMAND.
+
+COMMAND has a new, empty `/dev/shm` of its own, which holds the directory of
+`VSR_NETNS` and is gone with COMMAND: nothing to be kept goes there. The rest
+of the file system is the host's.
 
 | Name | Address | Where |
 | --- | --- | --- |
