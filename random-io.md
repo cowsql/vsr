@@ -1,0 +1,77 @@
+# random-io: the plan
+
+The goal: `tests/fuzzy/iocluster`, a seeded program over real engines in the
+simulated world (goals.md "random-io"). The design that lasts is
+`docs/design/iocluster.md`, written on the goal's branch before the code
+(DESIGN.md allows it); each change makes the code agree with it and corrects
+it where the code shows it wrong. Shared names are in `contracts.md`.
+
+## Decisions
+
+1. **The design doc first.** iocluster.md holds the arguments, flags,
+   budget, actions, oracles I1 to I7 and the end phase. testing.md,
+   harnesses.md and tests/README.md only link it and name the program, so
+   nothing is said twice. testing.md is near its 40 KiB limit.
+2. **One file per family** behind `tests/fuzzy/iocluster.h`, so that six
+   changes build at once after the base, each adding its file and one table
+   line.
+3. **The budget is model.md's**: at most `f` members owe a recovery. That is
+   the request's "at most f down or recovering" under VSR_REPLICATED and lets
+   VSR_DURABLE lose the whole group, as production-readiness.md's notes ask.
+4. **Flags** follow open/test-io-cluster-scheduler's numbering where it
+   carries over; 32, 64 and 256 are kept for the later goals (membership,
+   reads, clients). A flag draws only when set, so a seed recorded for one
+   profile keeps replaying while other families change.
+5. **Commands from 64 bytes to one slab** (production-readiness.md
+   "random-io") need io_world's lease to stop holding the command: a change
+   of its own to io_world, in parallel with the base.
+6. **What was flushed** is read from `vsr_io_store_status.durable`, the last
+   transaction on media in both modes, at each crash.
+7. `open/store-status-durable-replicated` doesn't exist on main (7a4d42c) or
+   on the goal's branch, and nothing cites it: nothing to close. I3 checks
+   the store's `durable` under VSR_REPLICATED, which is what its name points
+   at.
+8. **The owner's limits on runs** (message 422) hold for every change: few
+   short seeds in make check, under a minute in all on one core; each old bug
+   put back once, at most 200 seeds, stop at the first that finds it, steer
+   the draw if none does, else say so; at most 2 jobs under nice -n 19; no
+   Campaigns table rerun and no new campaign; a failing seed met becomes an
+   open record, with no search for more.
+9. **A seed that fails on product code** becomes an open record (replay
+   command, mechanism, effect) and its flag stays out of make check's profile
+   unless make check's seeds pass. The coordinator cuts a fix change for each
+   record, as the request says ("a change of its own").
+
+## Changes
+
+| Name | Builds | After |
+| --- | --- | --- |
+| io_world sizes | contracts.md section 2; a case over engines with commands up to a slab | none |
+| base | iocluster.c and .h, base family, flag 1, I1 to I7, end phase, make check, docs, bite: the dead-backup wait | none |
+| network | flags 4 and 128 | base |
+| harsh | flag 8, bite: the unsynced directory | base |
+| disks | flag 16, bite: the missing rewrite | base |
+| damage | flag 512 | base |
+| kernel | flag 1024, bite: the fatal ACCEPT | base |
+| extremes | flag 2: block sizes, slabs, commands to one slab, smallest sizes | base, io_world sizes |
+
+## Bugs to put back (each once, in the change named, then restored)
+
+- **Dead-backup wait** (base): `boundary_waits` in src/protocol.c waits only
+  at a RECONFIGURE's boundary and lets a member with a SEND outstanding past
+  `boundary_at` go. Put back: it waits for every member at every commit, with
+  no exemption. Found by I7.
+- **Unsynced directory** (harsh): src/io/store.c, the creation's
+  `FILE_RENAME` completion moves to `CREATION_DIR_SYNC`. Put back: it calls
+  `creation_done` at once, skipping the directory's FSYNC. Found by I3 when a
+  crash lands after READY and a SYNC, before the next directory flush (the
+  first checkpoint's clients file), with unsynced names lost (flag 8).
+- **Missing rewrite** (disks): src/io/store.c `rewind_try` sets `issued`
+  back to `flushed_floor` after a failed flush. Put back: it doesn't, so the
+  bytes the failed flush lost are never written again. The simulation loses
+  them at a crash whatever `unsynced_keep_ppm` says (vsr-sim.h, disk faults),
+  so a crash after FSYNC errors (FDATASYNC sync mode, or VSR_REPLICATED's
+  flushes) shows it by I3.
+- **Fatal ACCEPT** (kernel): src/io/link.c `listener_complete`. Put back: an
+  ACCEPT that fails with any errno but ECANCELED and ECONNABORTED sets
+  `io->stats.failure`. Found by I5.
