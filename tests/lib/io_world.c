@@ -661,6 +661,20 @@ static void store_resize(void)
     iow.store.sync_delay_ns = keep.sync_delay_ns;
 }
 
+uint32_t iow_smallest_segments(void)
+{
+    const struct vsr_io_store_options keep = iow.store;
+    const uint32_t segments = iow.segments;
+    uint32_t smallest;
+
+    iow.segments = 0;
+    store_sized(keep.write_behind_bytes);
+    smallest = iow.store.segments;
+    iow.store = keep;
+    iow.segments = segments;
+    return smallest;
+}
+
 static void world_defaults(uint32_t nodes, uint64_t seed)
 {
     struct vsr_io_limits *l = &iow.io_limits;

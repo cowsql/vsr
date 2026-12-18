@@ -541,12 +541,14 @@ uint64_t mem_node_log_room(const struct mem_node *node)
             open = last->log_end - 1 - last->resolved;
     }
     need += (LOG_APPLY + LOG_COPY) * open;
-    /* The open entries that a move leaves room behind
+    /* No more open entries than a move of them all leaves room behind
      * (docs/design/decisions/uncommitted-tail-moves.md). */
     const uint64_t most = (log->bound - LOG_RESERVE) / LOG_ENTRY;
     const uint64_t room =
         need < log->bound ? (log->bound - need) / LOG_ENTRY : 0;
-    return most != 0 ? room : 0;
+    if (open >= most)
+        return 0;
+    return room < most - open ? room : most - open;
 }
 
 static void outputs_accept(struct mem_node *node,

@@ -54,6 +54,16 @@ struct issued {
     bool normal_first;    /* That came before any publication. */
     bool answers;         /* NORMAL since the start, and the checkpoint then. */
     uint64_t answers_at;
+    uint64_t end;         /* The log's end by its STOREs, once one went out. */
+    uint32_t since_entry; /* STOREs since the last that stored entries. */
+    uint32_t loads;       /* Of log entries. */
+    uint32_t moves;       /* Moves begun (observe_move). */
+    uint32_t pieces;      /* Their STOREs. */
+    uint64_t piece;       /* The operation of the last one. */
+    uint64_t moved;       /* Entries they named. */
+    uint64_t move_first;  /* The first op of the last move... */
+    uint64_t move_next;   /* ...and the op after the last piece. */
+    uint32_t loaded_by;   /* Loads when the last move began. */
 };
 
 static struct {
@@ -73,7 +83,16 @@ static struct {
     uint64_t held;         /* Bit per operation type that doesn't complete. */
     uint32_t failures;     /* So many CAPTUREs of L end RETRY. */
     uint64_t makes[NODES]; /* Room reported once a TRIM or RESTORE is in. */
+    uint32_t batch;        /* Entries an APPEND takes. */
+    uint32_t hold_piece;   /* This piece of a move, 1 the first, isn't done. */
+    bool piece_held;       /* It went out. */
 } g;
+
+/* What open_group gives each member, where not zero. */
+static struct {
+    uint32_t batch;
+    uint32_t cache;
+} tune;
 
 static uint32_t bit(uint32_t i)
 {
@@ -103,6 +122,65 @@ static const struct vsr_entry *entry(uint32_t i, uint64_t op)
 {
     const struct mem_store *store = mem_node_store(g.nodes[i]);
     return mem_store_entry(store, mem_store_readable(store), op);
+}
+
+/* An APPEND of entries the log holds is a piece of a move
+ * (docs/design/decisions/uncommitted-tail-moves.md): one APPEND alone, of no
+ * more entries than a batch, each as the store holds it, while no other STORE
+ * is out. A move begins at the first op of the log, which holds no committed
+ * entry, when nothing is left to apply and at least 8 STOREs went out since the
+ * last that stored entries; each further piece names the ops that follow. */
+static void observe_move(uint32_t i, const struct vsr_op *op,
+                         const struct vsr_change *change)
+{
+    struct issued *issued = &g.issued[i];
+    const struct vsr_store *store = op->data;
+    const struct vsr_entry *entries = change->data;
+    const struct vsr_status s = status(i);
+    size_t out = 0;
+    CHECK(store->count == 1);
+    CHECK(change->count <= g.batch);
+    for (size_t k = 0; k < mem_node_effects(g.nodes[i]); k++)
+        out += mem_node_effect(g.nodes[i], k)->type == VSR_OP_STORE;
+    CHECK(out == 1);
+    for (uint32_t k = 0; k < change->count; k++)
+        CHECK(mem_entry_equal(entry(i, change->first + k), &entries[k]));
+    /* A move goes on at the next op: one that begins lower is another. */
+    if (issued->moves == 0 || change->first < issued->move_next) {
+        CHECK(issued->since_entry >= 8);
+        CHECK(change->first == stored(i)->log_begin);
+        CHECK(stored(i)->log_begin > s.committed);
+        CHECK(s.role != VSR_MEMBER_FULL || s.applied == s.committed);
+        issued->moves++;
+        issued->move_first = change->first;
+        issued->loaded_by = issued->loads;
+    }
+    issued->pieces++;
+    issued->piece = op->id;
+    issued->moved += change->count;
+    issued->move_next = change->first + change->count;
+}
+
+static void observe_store(uint32_t i, const struct vsr_op *op)
+{
+    struct issued *issued = &g.issued[i];
+    const struct vsr_store *store = op->data;
+    bool entries = false;
+    if (issued->end == 0)
+        issued->end = stored(i) != NULL ? stored(i)->log_end : 1;
+    for (uint32_t k = 0; k < store->count; k++) {
+        const struct vsr_change *change = &store->changes[k];
+        if (change->type == VSR_STORE_TRUNCATE)
+            issued->end = change->first;
+        if (change->type != VSR_STORE_APPEND)
+            continue;
+        entries = true;
+        if (change->first < issued->end)
+            observe_move(i, op, change);
+        else
+            issued->end = change->first + change->count;
+    }
+    issued->since_entry = entries ? 0 : issued->since_entry + 1;
 }
 
 /* Notes one step of a transfer, and a repeated one once. */
@@ -140,8 +218,12 @@ static void observe_op(uint32_t i, const struct vsr_op *op)
             issued->rounds++;
             issued->asked_at = g.now;
         }
+    } else if (op->type == VSR_OP_LOAD) {
+        issued->loads +=
+            ((const struct vsr_store_read *)op->data)->type == VSR_LOAD_LOG;
     } else if (op->type == VSR_OP_STORE) {
         const struct vsr_store *store = op->data;
+        observe_store(i, op);
         issued->stores++;
         for (uint32_t k = 0; k < store->count; k++) {
             const struct vsr_change *change = &store->changes[k];
@@ -228,6 +310,11 @@ static bool complete(uint32_t i, size_t effect)
     int result = VSR_IO_OK;
     if ((g.held & (UINT64_C(1) << op->type)) != 0)
         return false;
+    if (g.hold_piece != 0 && op->id == g.issued[i].piece &&
+        g.issued[i].pieces == g.hold_piece) {
+        g.piece_held = true;
+        return false;
+    }
     if (op->type == VSR_OP_SNAPSHOT_CAPTURE && i == L && g.failures != 0)
         result = VSR_IO_RETRY;
     if (!mem_node_complete(g.nodes[i], effect, result))
@@ -330,6 +417,11 @@ static void open_group(uint32_t count, uint32_t durability, bool witness,
         CHECK(options.retry_ns == RETRY && options.checkpoint_interval == 0);
         CHECK(options.view_timeout_ns == VIEW_TIMEOUT);
         options.durability = durability;
+        if (tune.batch != 0)
+            options.limits.batch_entries = tune.batch;
+        if (tune.cache != 0)
+            options.limits.log_cache_entries = tune.cache;
+        g.batch = options.limits.batch_entries;
         g.nodes[i] = mem_cluster_add(g.cluster, &options);
         mem_node_bound_log(g.nodes[i], records);
     }
@@ -1185,6 +1277,109 @@ static void bounded_and_cut(uint32_t durability, bool witness)
     close_group();
 }
 
+/* The entries [first, end) of two members are the same. */
+static void same_entries(uint32_t a, uint32_t b, uint64_t first, uint64_t end)
+{
+    for (uint64_t op = first; op < end; op++)
+        CHECK(mem_entry_equal(entry(a, op), entry(b, op)));
+}
+
+/* Two members, the third away, hold checkpoint 71 and the uncommitted entries
+ * from 72, P five of them and B four, and B has no room for the fifth
+ * (docs/design/decisions/uncommitted-tail-moves.md). B stores its four again
+ * in two pieces of two, the first loaded since its cache holds two entries;
+ * one that waits across a view change is followed by the next ops. Once B has
+ * room again it takes the fifth entry and all five commit. Later, with room
+ * and an entry nobody commits, B moves nothing. With `crash`, B restarts while piece `crash` waits to be
+ * written: from before the first piece, between them, and after the last,
+ * once a second move begins; it recovers all four entries. */
+static void tail_block(uint32_t durability, bool witness, uint32_t crash)
+{
+    const uint32_t B = witness ? L : N;
+    const uint32_t away = witness ? N : L;
+    tune.batch = 2;
+    tune.cache = 2;
+    open_group(NODES, durability, witness, 0);
+    tune.batch = tune.cache = 0;
+    submit_many(100, 71);
+    run(12);
+    hint(P);
+    hint(N);
+    run(12);
+    CHECK(stored(P)->log_begin == 72 && stored(B)->log_begin == 72);
+    g.cut = bit(away);
+    g.mute = true;
+    room(B, 4);
+    submit_many(200, 5);
+    run(3);
+    CHECK(stored(P)->log_end == 77 && stored(B)->log_end == 76);
+    CHECK(status(P).committed == 71 && g.issued[B].moves == 0);
+    const uint32_t loads = g.issued[B].loads;
+    /* B leaves view after view, a record each. */
+    g.cut = bit(away) | bit(P);
+    g.hold_piece = crash != 0 ? crash : 1;
+    for (uint32_t k = 0; k < 40 * VIEW_TIMEOUT && !g.piece_held; k++)
+        run(1);
+    CHECK(g.piece_held && g.issued[B].move_first == 72);
+    CHECK(g.issued[B].loaded_by > loads);
+    if (crash != 0) {
+        stop(B);
+        g.hold_piece = 0;
+        g.piece_held = false;
+        restart(B);
+        CHECK(stored(B)->log_begin == 72 && stored(B)->log_end == 76);
+        same_entries(P, B, 72, 76);
+        room(B, 0);
+    } else {
+        const uint64_t view = status(B).view;
+        while (status(B).view == view)
+            run(1);
+        g.hold_piece = 0;
+        g.piece_held = false;
+    }
+    for (uint32_t k = 0; k < 40 * VIEW_TIMEOUT && g.issued[B].moved < 4; k++)
+        run(1);
+    CHECK(g.issued[B].moves == 1 && g.issued[B].pieces == 2);
+    CHECK(g.issued[B].move_next == 76);
+    same_entries(P, B, 72, 76);
+    /* Together again, they wait for B, which lacks entry 76. */
+    g.cut = bit(away);
+    g.mute = false;
+    run(4 * VIEW_TIMEOUT);
+    CHECK(status(P).committed == 71 && status(B).committed == 71);
+    CHECK(status(B).state != VSR_STATE_NORMAL ||
+          status(B).view != status(P).view);
+    CHECK(g.issued[P].moves == 0);
+    room(B, 2);
+    for (uint32_t k = 0; k < 40 * VIEW_TIMEOUT &&
+                         !(status(B).state == VSR_STATE_NORMAL &&
+                           status(P).committed == 76 &&
+                           status(B).committed == 76);
+         k++)
+        run(1);
+    CHECK(status(B).state == VSR_STATE_NORMAL);
+    CHECK(status(P).committed == 76 && status(B).committed == 76);
+    CHECK(stored(B)->log_end >= 77);
+    same_entries(P, B, 72, 77);
+    /* With room, B moves nothing, view after view. A witness keeps entries that
+     * others checkpointed (open/store-short-witness-waits). */
+    if (witness) {
+        close_group();
+        return;
+    }
+    hint(P);
+    hint(N);
+    CHECK(stored(B)->log_begin == 77);
+    room(B, 100);
+    g.mute = true;
+    submit_many(300, 1);
+    g.cut = bit(away) | bit(P);
+    const uint32_t stores = g.issued[B].stores, pieces = g.issued[B].pieces;
+    run(12 * VIEW_TIMEOUT);
+    CHECK(g.issued[B].stores >= stores + 8 && g.issued[B].pieces == pieces);
+    close_group();
+}
+
 int main(void)
 {
     for (uint32_t durability = 0; durability < 2; durability++) {
@@ -1211,7 +1406,11 @@ int main(void)
         bounded(durability);
         bounded_and_cut(durability, false);
         bounded_and_cut(durability, true);
+        tail_block(durability, false, 0);
+        tail_block(durability, true, 0);
     }
+    for (uint32_t crash = 1; crash <= 3; crash++)
+        tail_block(VSR_DURABLE, false, crash);
     for (uint32_t way = 0; way < 4; way++) {
         kept((way & 1) != 0, (way & 2) != 0, 0);
         with_epoch((way & 1) != 0, (way & 2) != 0);

@@ -436,6 +436,9 @@ void iow_open_sim(uint32_t nodes, uint64_t seed,
                   const struct vsr_sim_faults *faults);
 bool iow_open_uring(uint32_t nodes, uint64_t seed);
 void iow_close(void);
+/* The slots of the smallest log that an attach takes, at the world's limits
+ * and block size. */
+uint32_t iow_smallest_segments(void);
 
 /* Engines. iow_engine_options fills the defaults (world fields above);
  * iow_node_open_with takes the caller's (the executor is set by it). */
