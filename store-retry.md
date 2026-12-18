@@ -393,8 +393,10 @@ which is what lets two short members go on.
 
 **In the io_uring host's store:**
 
-- An older revision still finds the old record: it goes to the versions table
-  like one that a TRUNCATE removed, and waits for rows there like it.
+- A LOG load at an older revision still finds the old record: it goes to the
+  versions table like one that a TRUNCATE removed, and waits for rows there like
+  it. A REQUEST load at a revision older than a move gets RETRY instead (the
+  store marks its clients' index reindexed), as for a rebuilt index.
 - Sequences no longer rise along the op ring, so the freeing floor takes the
   least of all retained entries, not the first one's.
 - A recovery may begin at a segment whose first entries are from the tail's
@@ -403,6 +405,11 @@ which is what lets two short members go on.
   that no op is missing stays as it is. The clients' index must come out the same
   as if the entries had been read in order.
 - The stored form doesn't change.
+- Shown, not only argued (2026-12-18): the two blocked members of the
+  in-memory host's test go on, and crashes between pieces recover the whole
+  tail with the same clients' index. The block once seen over the whole library
+  at one seed no longer forms there once each entry pays for its copy, with or
+  without moves; no other seed was sought.
 
 Rejected:
 
