@@ -196,11 +196,15 @@ module's files, a store's read of a clients file) takes from the rest.
 - programming: `vsr_io_stats.failure`;
 - otherwise: the slot stays off the free list, still counted in use, and its
   clear is queued again. The queued clears wait for the engine's backoff (the
-  CLEAR deadline) before a prepare emits them. An environment errno is shown
-  in `vsr_io_stats.waiting`. Close waits for them (engine invariant 12).
+  CLEAR deadline) before a prepare emits them. The clears' `attempts` count
+  rounds in a row, not single failures: clears failing in one round wait one
+  backoff, armed when the round's first clear fails, and the count resets
+  once no failed clear is left. An environment errno is shown in
+  `vsr_io_stats.waiting`. Close waits for them (engine invariant 12).
 
-Engine invariant 11 becomes: a file slot returns to the free list only empty,
-when a `FILES_UPDATE` that empties it succeeds.
+Engine invariant 11 becomes: a file slot returns to the free list only empty:
+never installed, closed with `FIXED_FILE`, or, when it may still hold a file,
+once a `FILES_UPDATE` that empties it succeeds.
 
 ## 6. Listeners
 
