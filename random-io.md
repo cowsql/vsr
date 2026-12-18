@@ -99,8 +99,8 @@ it where the code shows it wrong. Shared names are in `contracts.md`.
   crash lands after READY and a SYNC, before the next directory flush (the
   first checkpoint's clients file), with unsynced names lost (flag 8).
   Found (harsh, 2026-12-18): seed 1, profile 8 (cold start, harsh), 200
-  steps, I3 ("member 1 recovered transaction 0 of at least 1, 0 files set
-  aside"), after one steer: under profile 9 no seed of 200 failed on it,
+  steps, I3 ("member 1 recovered transaction 0 of at least 1, damage 0
+  found" since 683's I3 change), after one steer: under profile 9 no seed of 200 failed on it,
   since the warm start's checkpoint flushes the directory before any action.
   Make check's profile can't reach it for the same reason.
 - **What the harsh change added, recorded on g** (iocluster.md "Actions" 8):
@@ -125,7 +125,14 @@ it where the code shows it wrong. Shared names are in `contracts.md`.
   its recorded seed run, no search (decided 2026-12-18, past the owner's
   "once" by one seed each); a record that no longer holds is rewritten to
   say so. The same change times make check's run and adds the sizing rule
-  for `links` with the idle timeout off to include/vsr-io.h.
+  for `links` with the idle timeout off to include/vsr-io.h. Done (pull
+  #252, 1811ee6): all three still fail on their recorded seed and invariant
+  (profile 8 I3, profile 17 I3, profile 1025 I5 ENOBUFS); tests/README.md's
+  profile 17 line now says "its log found damaged". make check's iocluster
+  run (seeds 3, 11, 12 under profiles 2 and 1695) takes 12.8 s on one core
+  under ASan, nothing cut. Left outside the goal: tests/integration
+  snapshots.c and engine.c run 4 nodes on io_world's default 8 links with
+  the timeout off, below the rule (2 × 3 + 4 = 10); not run.
 - **Missing rewrite** (disks): src/io/store.c `rewind_try` sets `issued`
   back to `flushed_floor` after a failed flush. Put back: it doesn't, so the
   bytes the failed flush lost are never written again. The simulation loses
