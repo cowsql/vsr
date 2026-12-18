@@ -104,6 +104,9 @@ struct ioc_run {
     uint64_t crashes;  /* ioc_crash calls. */
     uint64_t restarts; /* ioc_restart calls. */
     uint64_t answers;  /* Requests answered as executed. */
+    /* Called by ioc_restart between iow_restart and the attach, when set
+     * (by a family's configure): the damage family removes files there. */
+    void (*restarting)(uint32_t index);
 };
 
 extern struct ioc_run ioc;
@@ -134,6 +137,11 @@ void ioc_mark_damage(uint32_t index);
  * values back to them at its stop. Hangs (vsr_sim_disk_hang_ops) are the
  * disk family's alone. */
 void ioc_node_disk(uint32_t index);
+/* Whether node `index`'s disk fails records (its error_ppm or error_ops not
+ * the world's): an open must not meet it, so a member crashed under it is
+ * started again only once the disk family has taken it out of the fault, at
+ * its next tick. */
+bool ioc_disk_fails(uint32_t index);
 /* Member `index` is up: its node open, its replica attached. */
 bool ioc_up(uint32_t index);
 /* Member `index` is up, NORMAL, not failed, and owes nothing. */

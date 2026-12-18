@@ -55,13 +55,13 @@
  * IOC_DEFAULT_STEPS actions each, within a minute on one core. */
 static const uint64_t default_seeds[] = {3, 11, 12};
 static const uint32_t default_profiles[] = {
-    IOC_EXTREMES,
-    IOC_WARM | IOC_EXTREMES | IOC_PARTITIONS | IOC_DISKS | IOC_NETWORK};
+    IOC_EXTREMES, IOC_WARM | IOC_EXTREMES | IOC_PARTITIONS | IOC_DISKS |
+                      IOC_NETWORK | IOC_DAMAGE};
 
 /* The families, in this order: base, partitions, network, harsh, disks,
  * damage, kernel, as each is built. */
-static const struct ioc_family *const families[] = {&ioc_base, &ioc_partitions,
-                                                    &ioc_network, &ioc_disks};
+static const struct ioc_family *const families[] = {
+    &ioc_base, &ioc_partitions, &ioc_network, &ioc_disks, &ioc_damage};
 
 #define FAMILIES (sizeof(families) / sizeof(families[0]))
 
@@ -255,6 +255,9 @@ void ioc_restart(uint32_t index)
 
     CHECK(m->down);
     iow_restart(app->node);
+    if (ioc.restarting != NULL) {
+        ioc.restarting(index);
+    }
     iow_replica_options(app, iow_cluster(1), index + 1, ioc.members,
                         VSR_START_RECOVER, 0);
     CHECK(iow_attach_with(app->node, 0) == app);
@@ -280,6 +283,14 @@ void ioc_mark_damage(uint32_t index)
 void ioc_node_disk(uint32_t index)
 {
     vsr_sim_set_node_disk(iow.sim, index, &ioc.member[index].disk);
+}
+
+bool ioc_disk_fails(uint32_t index)
+{
+    const struct vsr_sim_disk_faults *disk = &ioc.member[index].disk;
+
+    return disk->error_ppm != ioc.faults.disk.error_ppm ||
+           disk->error_ops != ioc.faults.disk.error_ops;
 }
 
 /* What the members show now: a store READY, a replica that failed, a
@@ -574,14 +585,16 @@ static void check_recovered(void)
             continue;
         }
         m->recovering = false;
+        /* `damaged` is what this start found; `aside_files` counts the files
+         * earlier starts set aside too (store-open.md). */
         store = store_of(m->app);
-        if (store.aside_files != 0 ||
+        if (store.damaged != VSR_IO_STORE_NOT_DAMAGED ||
             m->app->recovered_sequence < m->durable_floor) {
             fprintf(stderr,
                     "I3: member %u recovered transaction %" PRIu64
-                    " of at least %" PRIu64 ", %u files set aside\n",
+                    " of at least %" PRIu64 ", damage %u found\n",
                     i + 1, m->app->recovered_sequence, m->durable_floor,
-                    store.aside_files);
+                    store.damaged);
             CHECK(false);
         }
     }
@@ -1227,6 +1240,9 @@ static void base_restart(const uint32_t *candidates, uint32_t count)
 
     if (!ioc.member[index].down) {
         ioc_crash(index); /* Its replica failed. */
+        if (ioc_disk_fails(index)) {
+            return; /* Started again once the disk family lets it go. */
+        }
     }
     ioc_restart(index);
 }
