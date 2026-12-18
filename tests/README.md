@@ -227,9 +227,7 @@ partitions, disks, network faults and kernel shortages), 200 actions each,
 within a minute on one core. Flag 2 draws the block
 size, the slab size and commands up to the largest one slab carries, and in
 one seed in four the smallest log, write-behind and limits that attach; its
-header line `extremes:` names them. Under profiles 0 and 1, seeds 4, 6, 10,
-11 and 13 fail I4; under profile 2, seeds 1, 2, 5, 7, 8, 9, 10 and 14 do
-(`docs/design/open/core-store-batch-exceeds-record.md`). One seed's trace
+header line `extremes:` names them. One seed's trace
 is the same, byte for byte, at every run.
 
 The primary that applies nothing until every member was sent the commitment

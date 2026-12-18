@@ -52,11 +52,7 @@
 #define IOC_KEPT (32u | 64u | 256u)
 
 /* What make check runs: each of these seeds under each of these profiles,
- * IOC_DEFAULT_STEPS actions each, within a minute on one core. Under flag 2
- * a seed with batch_entries above 1 and several clients meets
- * open/core-store-batch-exceeds-record, as seeds 1, 2, 5, 7, 8, 9, 10 and 14
- * of profile 2 do: seeds 3 and 11 take the smallest sizes, seed 12 has one
- * client. */
+ * IOC_DEFAULT_STEPS actions each, within a minute on one core. */
 static const uint64_t default_seeds[] = {3, 11, 12};
 static const uint32_t default_profiles[] = {
     IOC_EXTREMES, IOC_WARM | IOC_EXTREMES | IOC_PARTITIONS | IOC_DISKS |
