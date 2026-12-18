@@ -2,7 +2,7 @@
 
 Covers: nothing; [replication.md](replication.md) covers the module's files and links this doc.
 Contract: `include/vsr.h`; docs/design/model.md "Client and read semantics"; docs/vsr-api.md "Requests, replies, and reads"
-Tests: `tests/integration/clients.c`, `tests/integration/room.c`, `tests/integration/replication.c`, `tests/regression/reply_restore.c`, `tests/regression/restore_client_load.c`, `tests/regression/view_change_minimum.c`, `tests/regression/restart_without_refill.c`
+Tests: `tests/integration/clients.c`, `tests/integration/room.c`, `tests/integration/replication.c`, `tests/regression/reply_restore.c`, `tests/regression/restore_client_load.c`, `tests/regression/view_change_minimum.c`, `tests/regression/restart_without_refill.c`, `tests/regression/matching_retry_after_eviction.c`
 
 ## Purpose
 
@@ -112,10 +112,11 @@ Rule 6 subtracts the new clients proposed and not yet emitted
 every other refusal, so one of those takes no place. A route that waits for an
 entry's room reserves none either: it is decided again when there is room.
 
-Rule 3 compares contents with the last log-cache entry the merge found,
-even when the client cache has raised the latest known request past that
-entry
-([open/decide-route-compares-older-entry](../open/decide-route-compares-older-entry.md)).
+Rule 3 compares contents only with a log-cache entry of the route's own
+request number. When the cache holds none, as after an eviction, it compares
+nothing and the route waits for the op the merge found: a REQUEST load that
+returned the entry has compared it already, and if none did, the original
+isn't at hand ("Known limits").
 
 The client cache (`client_cache_entries`) remembers each client's latest
 known and completed request and op, evicting the least recently stamped.
@@ -139,6 +140,3 @@ request payload once the append carrying it is stored, cached or not
 - **Lookups scan.** Deciding a route scans the whole log cache and route
   table, and the client cache is searched linearly; each is bounded by its
   limit.
-- **A retry can be answered INVALID.** A decision may compare a request
-  with an older entry of the same client
-  ([open/decide-route-compares-older-entry](../open/decide-route-compares-older-entry.md)).
