@@ -222,10 +222,18 @@ it doesn't take is refused with exit status 2. From a build directory:
 ```
 
 Without arguments it runs what `make check` runs: seeds 1, 3, 12 and 14
-under profile 0, then under profile 1, 200 actions each. Seeds 4, 6, 10, 11
+under profile 0, then under profile 513 (warm start and damage), 200
+actions each. Seeds 4, 6, 10, 11
 and 13 fail I4
 (`docs/design/open/core-store-batch-exceeds-record.md`). One seed's trace
 is the same, byte for byte, at every run.
+
+Flag `512`'s action trace names each damage it draws, each start that found
+damage and came back `NORMAL`, and each replica that failed with `CORRUPT`;
+its line `damage: drawn ...` at the end phase counts them for the run.
+Without `ioc_mark_damage` on bit rot, seed 1 of profile 513 fails I4 once
+the rot is aimed at members whose store recovered since their last start,
+at 1000000 ppm for eight view timeouts.
 
 The primary that applies nothing until every member was sent the commitment
 (`docs/design/decisions/boundary-final-commit.md`), put back in

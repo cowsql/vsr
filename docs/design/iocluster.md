@@ -1,6 +1,6 @@
 # Seeded I/O scheduler
 
-Covers: `tests/fuzzy/iocluster.c`, `tests/fuzzy/iocluster.h`
+Covers: `tests/fuzzy/iocluster.c`, `tests/fuzzy/iocluster.h`, `tests/fuzzy/iocluster_damage.c`
 Contract: `tests/README.md` (how to run it); this doc holds its arguments, flags and oracles
 Tests: the program checks itself; make check runs it with its defaults.
 
@@ -59,7 +59,7 @@ world's time in milliseconds. With `SEEDS` (`quiet` required) it runs seeds
 `SEED..SEED+SEEDS-1`, prints `FAIL` and the header of each failing seed and
 a summary, and exits 1 on any failure. Without arguments it runs what
 `make check` runs: seeds 1, 3, 12 and 14 under profile 0, then under
-profile 1, 200 actions each. A profile with a flag the program doesn't take
+profile 513, 200 actions each. A profile with a flag the program doesn't take
 is refused with exit status 2: `32`, `64` and `256` always, and each
 family's flag until its file is in the family table. Each run prints its
 header before it acts: the seed, the profile, the members, `f`, the mode,
@@ -176,13 +176,26 @@ they take no state away.
   crash of that member once the fault has ended.
 - **`128`.** The world's network faults are drawn anew, or set back to
   none; a pair's connections are reset (`vsr_sim_reset`).
-- **`512`.** On a member that is down: bytes flipped in its log's
-  superblocks, a segment header or a record, in a clients file, or its
-  application image lost or damaged (`iow_image_fault`); or its log or a
-  clients file removed between the restart and the attach. On a member
-  that is up: bit rot on its reads for a drawn span. Damage is drawn only
-  where the budget allows its owing a recovery, and a member with damage on
-  its reads is started again once the span ends.
+- **`512`.** Weight 3 while a member that is down may have damage drawn,
+  else 1 while one that is up may. On a member that is down, one of the
+  kinds its files allow: a byte flipped (`vsr_sim_file_corrupt`) in one or
+  both of its log's superblocks, in the header of the start segment the
+  newer superblock names, in that segment's first record, or in a clients
+  file; every image its application holds on media lost or damaged
+  (`iow_image_fault`, `NOT_FOUND` or `CORRUPT`), the one its log names
+  among them; or its log or a clients file removed (`iow_unlink`) at its
+  next start, between the node's restart and the attach (`ioc.restarting`).
+  On a member that is up: its reads rot (`bitrot_ppm`, from 1000000 down to
+  1000000 >> 6, through `ioc_node_disk`) for one to eight view timeouts of
+  world time, after which it is crashed and started again; the rot ends
+  sooner if something else started it again. Damage is drawn only where the
+  budget allows its owing a recovery, after `ioc_mark_damage`. A start over
+  damage sets the log aside and recovers from the peers
+  ([io/store-open.md](io/store-open.md)); a damaged record above the
+  durable floor is a torn tail instead, and a superblock whose twin is whole
+  no damage. Rot an open reads is damage like the rest; a read of a
+  running replica that it spoils, a LOAD or a checkpoint's STORE of cold
+  client records, fails the replica with `CORRUPT`, which I4 allows.
 - **`1024`.** For a drawn span, a node's link, listener and slot-clear
   records fail with one errno of the shortage or environment class of
   decisions/errno-classes, in the kernel before they run or once they ran as
@@ -203,8 +216,9 @@ After every action:
   history's digest at the op it applied.
 - **I3 What was flushed survives.** A member started again with no damage
   drawn since its crash recovers its log whole: its store becomes `READY`
-  under `VSR_START_RECOVER` with nothing set aside (its store status's
-  `aside_files` is 0), and recovers at least the highest `durable` its
+  under `VSR_START_RECOVER` with nothing set aside by that start (its
+  store status's `damaged` is `NOT_DAMAGED`; `aside_files` counts the
+  files earlier starts set aside too), and recovers at least the highest `durable` its
   store status reported at any crash since its last damage. `durable` is
   the last transaction on media in both modes (`include/vsr-io.h`). A
   member whose store was never `READY` may find no log: I3 doesn't check
@@ -230,8 +244,9 @@ At the end:
 ### End phase
 
 Each set family undoes its faults: partitions heal, the network's faults
-return to none, every disk works with no capacity bound and no hang, and the
-hook's rules and refusals are cleared. Every member that is down, or whose
+return to none, every disk works with no capacity bound, no hang and no rot,
+a removal drawn for a member's next start is dropped, and the hook's rules
+and refusals are cleared. Every member that is down, or whose
 replica failed, is started again. I6, then I7, then I6 are checked. A
 failed wait checks I1 to I5 first, so that one of them names a cause; else
 it prints every client, every member's status and every node
