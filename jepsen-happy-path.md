@@ -1,17 +1,27 @@
-# Jepsen over real processes: the happy path
+# A key-value service, and Jepsen over its processes: the happy path
 
 ## What it is for
 
-Run a group of three real processes, on real rings and real TCP, under
-Jepsen, in a GitHub job. This goal puts the infrastructure in place: a
-server, a client, network namespaces, a Jepsen test and a workflow. It
-injects **no faults**. Faults come in later goals, one family at a time.
+Two things, the second on top of the first:
+
+1. `examples/kv`, a standalone key-value service on the io_uring host: the
+   first real application of the public API. It has nothing to do with
+   Jepsen, and a script tries it over loopback.
+2. A Jepsen test that runs three of these processes in network namespaces, in
+   a GitHub job.
+
+This goal puts the infrastructure in place. It injects **no faults**. Faults
+come in later goals, one family at a time.
 
 It fills a stated gap: `docs/design/testing.md` says the seeded I/O scheduler
 doesn't run real rings, and that no layer but the scripted I/O world does.
 
 ## Settled
 
+- `make examples/kv` builds the service. It is an example in its own right: it
+  links `src/libvsr.a`, includes only the public headers and its own, and uses
+  nothing from `tests/` or `src/`.
+- A script tries the service over loopback, without Jepsen.
 - The group has three full members and runs in `VSR_REPLICATED` mode, with
   `VSR_START_NEW` on empty directories for every run.
 - Jepsen drives a small C client built on `include/vsr-client.h`, one process
@@ -23,40 +33,60 @@ doesn't run real rings, and that no layer but the scripted I/O world does.
 
 The library: `src/` and `include/` stay as they are. If the work finds a bug
 in them, report it and give it a record in `docs/design/open/`; don't fix it
-here. The existing examples and tests stay too.
+here. What the existing examples and tests do stays too, the schedules of
+recorded seeds included.
 
 ## Layout
 
-Everything goes in `tests/jepsen/`, since `tests/README.md` keeps all tests
-and drivers under `tests/`.
-
 | File | Holds |
 | --- | --- |
-| `server.c` | the server process |
-| `client.c` | the client process |
-| `lists.c`, `lists.h` | the application: a map from integer keys to lists of integers |
-| `wire.c`, `wire.h` | the format between client and server |
-| `cluster` | shell script: makes and removes the namespaces, and runs a command inside |
-| `project.clj`, `src/`, `test/` | the Jepsen test |
-| `README.md` | how to run it, on a workstation and in CI |
+| `examples/kv.c` and its own files beside it, `examples/kv-*.c` | the program: `kv serve` is a node, `kv client` a client |
+| `examples/kv-loopback` | shell script: tries the service over loopback |
+| `tests/jepsen/cluster` | shell script: makes and removes the namespaces, and runs a command inside |
+| `tests/jepsen/project.clj`, `src/`, `test/` | the Jepsen test |
+| `tests/jepsen/README.md` | how to run it, on a workstation and in CI |
 
-**Trap:** the Test step of `.github/workflows/ci.yml` runs every executable
-it finds under `tests` and `examples` in the build tree. The two programs need
-arguments, so leave `tests/jepsen/` out of that `find`.
+One program with two commands, so that one target builds all a user needs.
+
+**Trap:** don't put the sources in a directory `examples/kv/`. The program has
+that path in the build tree, and Automake would want a directory of the same
+name there for its objects.
+
+**Trap:** the Test step of `.github/workflows/ci.yml` runs every executable it
+finds under `tests` and `examples` in the build tree, without arguments. Leave
+`examples/kv` out of that `find`, and have the step run `kv-loopback`, which is
+in the source tree, where the `find` doesn't look.
 
 ## Parts
 
+### 0. Free the name
+
+Today's `examples/kv.c` and `kv.h` are a fixture: a map of at most 32 keys that
+implements `struct mem_application` of `tests/lib/memory_cluster.h`. Six
+walkthroughs, `tests/integration/kv_world.c` and
+`tests/fuzzy/iocluster_clients.c` use it, and `tests/unit/linearize.c` follows
+its semantics.
+
+Move both files to `tests/lib/` under a name that says what they are, with
+their code unchanged, and correct every path that names them: `Makefile.am`,
+the includes, `examples/README.md`, `docs/design/harnesses.md` (its `Covers:`
+line must list them), `docs/design/iocluster.md`, `docs/design/testing.md` and
+`docs/design/open/test-maximum-size-results.md`. See "Open questions".
+
 ### 1. The application
 
-One command is a transaction of one to four operations, each an append of an
-integer to a key's list or a read of a key's list. It executes whole, in
-order, and its result holds the lists that its reads saw.
+A map from keys to lists of integers. One command is a transaction of one to
+four operations, each an `append KEY INTEGER` or a `get KEY`. It executes
+whole, in order, and its result holds the lists that its reads saw.
+
+Appends to lists, not plain values, because Elle then sees every lost, doubled
+or reordered write.
 
 It is deterministic, with fixed limits (keys, integers in a list, operations).
 A command that would pass a limit changes nothing and returns an error code
-as its result, the same on every replica.
+as its result, the same on every replica. It never aborts on a command.
 
-### 2. The server
+### 2. The server, `kv serve`
 
 One process, one engine, one replica, one thread, over `vsr_io_run` and its
 hooks. Its arguments give its node, its store directory, every node's peer
@@ -79,21 +109,21 @@ of state, view or primary, any `waiting` or failure, and its stop.
   one before its first APPLY.
 - **Snapshots aren't supported.** `checkpoint_interval` is 0 and the log is
   large enough for a run. Any other snapshot operation ends the process with
-  a message and a nonzero status, so that nobody takes it for covered.
+  a message and a nonzero status, so that nobody takes it for covered. The
+  README says so.
 - **SIGTERM** stops it in the documented order (STOP, detach, close, deinit)
   and it exits 0, so that ASan's leak check runs.
 - A failed replica or engine ends the process with a nonzero status.
 
 **Trap:** registered memory counts against `RLIMIT_MEMLOCK` per user, so the
 three nodes share one allowance, often 8 MiB. Keep the pool and the tail ring
-small enough for three to fit, or have `cluster` raise the limit. Say which in
-the README.
+small enough for three to fit.
 
 **Timeouts:** start from a heartbeat of 50 ms and a view timeout of 1 s. The
 CI runner is shared and the build has ASan, and a view change in a run without
 faults is noise.
 
-### 3. The client
+### 3. The client, `kv client`
 
 One process, one lane, one fresh 128-bit incarnation from `getrandom`. Its
 arguments give every node's client address. It reads one transaction per
@@ -115,28 +145,36 @@ line, and answers each with one line before it reads the next:
 - Set `max_clients` well above the client processes of a run: an incarnation is
   never forgotten.
 
-### 4. A smoke test without Jepsen
+### 4. The loopback script, `examples/kv-loopback`
 
-`tests/integration/processes.c`, in `make check`: start three servers and a
-client over loopback in a temporary directory, run a few transactions from two
-clients, check the results, send SIGTERM and check every exit status. It skips
-with 77 when there is no ring. It needs no namespaces and no Java, so it is
-the fast loop for parts 1 to 3, and every pull request runs it.
+It starts three servers on loopback in a temporary directory, runs a few
+transactions from two clients, checks the answers, sends SIGTERM and checks
+every exit status. It always stops what it started. It needs no privileges, no
+namespaces and no Java.
+
+It is the example's demonstration, the fast loop for parts 1 to 3, and a test
+that `make check` and every pull request run. It exits 77, a skip, when there
+is no ring. It waits for conditions, never for a fixed time.
 
 ### 5. The namespaces
 
-`cluster` runs a command inside one outer user, network and mount namespace.
-In there it makes a bridge, and for each node a network namespace with one
-veth pair on the bridge and a fixed address. The Jepsen process and the clients
+`cluster` runs a command inside one outer network and mount namespace. In
+there it makes a bridge, and for each node a network namespace with one veth
+pair on the bridge and a fixed address. The Jepsen process and the clients
 stay in the outer namespace, on the bridge. Everything disappears when the
 command ends, also after a failure.
 
-It takes no privileges where the system allows unprivileged user namespaces.
-Ubuntu may refuse them; CI then uses `sudo`, through the same script.
+Where the system allows it, the outer namespace is also a user namespace, and
+no privileges are needed. Otherwise the same script runs under `sudo`.
+
+The second form has a precedent: the workflow of `canonical/jepsen.dqlite` ran
+`unshare -p -n -m` and `nsenter` with `sudo`, in a `--privileged` container on
+`ubuntu-22.04`. It had no user namespace, so that form, and either on
+`ubuntu-26.04`, is still to be shown.
 
 **Prove this first**, on the runner, before the Jepsen code: three servers in
-namespaces, one client, one transaction. It is the part nobody has run yet.
-The chat's sandbox couldn't create a namespace.
+namespaces, one client, one transaction. The chat's sandbox couldn't create a
+namespace.
 
 ### 6. The Jepsen test
 
@@ -161,37 +199,44 @@ The chat's sandbox couldn't create a namespace.
 `.github/workflows/jepsen.yml`, one job on `ubuntu-26.04`, the runner of
 `ci.yml`:
 
-1. Build the library and the two programs, with ASan and UBSan as `ci.yml`
-   does.
+1. Build the library and `examples/kv`, with ASan and UBSan as `ci.yml` does.
 2. Get Leiningen at a pinned version with a checked hash, and cache the Maven
    packages. The downloads come before the namespace, which has no internet.
 3. Run `lein test`, then three runs of 30 s, each into a fresh directory.
 4. Keep Jepsen's `store/` and the servers' logs as an artifact, always.
 
-It runs nightly, by hand, and on pull requests that change `tests/jepsen/`
-or the workflow. The last is needed because GitHub offers a workflow by hand
-or on a schedule only once it is on the default branch, so nothing else could
-test this goal before it lands. Other pull requests don't wait for it.
-Give the job a limit of 20 minutes.
+It runs nightly, by hand, and on pull requests that change `examples/kv*`,
+`tests/jepsen/` or the workflow. The last is needed because GitHub offers a
+workflow by hand or on a schedule only once it is on the default branch, so
+nothing else could test this goal before it lands. Other pull requests don't
+wait for it. Give the job a limit of 20 minutes.
 
 ### 8. The documents
 
-- `docs/design/testing.md`: the new layer, what it proves and what it doesn't.
-- `tests/README.md`: the directory, and the smoke test.
-- `docs/development.md`: how to run it.
-- `Makefile.am`: the programs, and `EXTRA_DIST` for what `make dist` needs.
+- `examples/README.md` and `README.md`: the service, how to run it by hand with
+  three terminals, what it doesn't do, and that it, unlike the walkthroughs,
+  does real I/O.
+- `docs/design/testing.md`: the loopback script and the new layer, what each
+  proves and what it doesn't.
+- `tests/README.md`: `tests/jepsen/` and the moved fixture.
+- `docs/development.md`: how to run Jepsen.
+- `AGENTS.md`: `examples/` no longer holds only walkthroughs of the core.
+- `Makefile.am`: the program, the script in `TESTS`, and `EXTRA_DIST` for what
+  `make dist` needs. `make shellcheck` covers the new scripts.
 
 Decision records for what lasts: the C client under Jepsen, and nodes as
 namespaces.
 
 ## How to check the whole
 
-1. `make check` passes, the smoke test included, not skipped on the runner.
-2. `tools/docs check` passes.
-3. The workflow passes on the goal's own pull request, with three valid runs.
+1. `make examples/kv` in a fresh build directory builds the service.
+2. `make check` passes, with `kv-loopback` run, not skipped, on the runner.
+3. No file of the service includes anything from `tests/` or `src/`.
+4. `tools/docs check` passes.
+5. The workflow passes on the goal's own pull request, with three valid runs.
    The report gives the number of `:ok` transactions of each, and the job's
    duration.
-4. One run with the server broken on purpose (an APPLY that drops an append) is
+6. One run with the server broken on purpose (an APPLY that drops an append) is
    refused. This is done once by hand, reported, and not kept in the tree.
 
 ## Later goals, not part of this one
@@ -204,4 +249,7 @@ namespaces.
 
 ## Open questions
 
-None.
+**What becomes of today's `examples/kv.c`?** Recommended, and written as part
+0: move it to `tests/lib/`. The alternatives are to keep it and give the
+service another name, or to make one application serve the service and the
+tests.
