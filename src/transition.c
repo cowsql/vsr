@@ -2203,7 +2203,9 @@ static void receive_start_view_change(struct vsr *v,
         v->status.state == VSR_STATE_WARMING ||
         p->epoch.phase == VSR_EPOCH_TRANSFERRING)
         return;
-    if (message->view > v->status.view || t->round == ROUND_CATCHUP)
+    /* A call for its own view leaves a catch-up alone: that view has a primary
+     * already, and if it is gone the catch-up's election timer runs out. */
+    if (message->view > v->status.view)
         enter_view(v, message->view);
     if (t->round != ROUND_VIEW || t->target.active)
         return;
