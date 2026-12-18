@@ -24,6 +24,7 @@ They run one after the other, so one goal at a time uses the owner's machine.
 
 ## Settled by the owner
 
+- The recorded defects are fixed first, then the whole-group outage.
 - A replicated group comes back by itself from the best copy that survived.
 - Clients are told that the latest writes may be gone: every reply carries a restart number.
 - A durable group that lost more than `f` disks goes on only on an operator's word.
@@ -39,9 +40,3 @@ They run one after the other, so one goal at a time uses the owner's machine.
   kernel refusals.
 - TLS or any built-in authentication, planned primary handoff, retiring client records,
   SQLite tuning, and the other open records.
-
-## Open questions
-
-1. **Does the second milestone fix the recorded defects too, or only build `cold-start` and
-   `random-io-outages`?** *Recommendation:* fix them first. The random outages would fail on
-   them, and they touch the same code.
