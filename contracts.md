@@ -15,6 +15,12 @@ compiled into the same program, and is one line of the family table in
 that a family's change adds its file, its table line and its `Makefile.am`
 source, and nothing else to shared code.
 
+As built (base, bb87a78): the header also holds `ioc_member.owed_at` and
+`.recovering`, `struct ioc_sizes`, `ioc_run`'s `clients`, `sizes`, `step`,
+`crashes`, `restarts` and `answers`, `IOC_CLIENTS`, `ioc_header()`,
+`ioc_up()` and `ioc_available()`. Families may use them; the header on g is
+the reference where it and the block below differ.
+
 ```c
 #include "lib/io_world.h"
 #include "lib/random.h"

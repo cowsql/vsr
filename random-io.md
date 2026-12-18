@@ -60,7 +60,20 @@ it where the code shows it wrong. Shared names are in `contracts.md`.
 - **Dead-backup wait** (base): `boundary_waits` in src/protocol.c waits only
   at a RECONFIGURE's boundary and lets a member with a SEND outstanding past
   `boundary_at` go. Put back: it waits for every member at every commit, with
-  no exemption. Found by I7.
+  no exemption. Expected by I7; not found (base, 2026-12-18): seeds 1 to 200,
+  then steered once to eight times I7's requests, none failed on it. In the
+  simulation a SEND to a crashed member ends with RETRY within the connect or
+  stall timeout and the next COMMIT lets the primary go on, so I7 sees only
+  delay. `tests/regression/dead_backup_apply`, whose SENDs never end, still
+  catches it. Owner's bound (one put-back, 200 seeds, steer once) reached.
+- **Base's command bound:** the base draws `command_bytes` up to its own
+  `IOC_COMMAND_BASE_MAX` (1024) in `configure()`, since `IOW_COMMAND_MAX` is
+  65536; flag 2 draws larger commands in its own draws.
+- **Open record from the base:** `docs/design/open/core-store-batch-exceeds-record.md`
+  (the primary's appending STORE in `store_poll` ignores `message_bytes`;
+  about a third of seeds fail I4). A fix change of its own is cut; until it
+  lands, family changes keep make check on seeds that don't meet it and
+  write no second record for it.
 - **Unsynced directory** (harsh): src/io/store.c, the creation's
   `FILE_RENAME` completion moves to `CREATION_DIR_SYNC`. Put back: it calls
   `creation_done` at once, skipping the directory's FSYNC. Found by I3 when a
