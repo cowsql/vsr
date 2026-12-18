@@ -393,11 +393,13 @@ All of it is one archive, `src/libvsr.a` (decisions/one-library-archive).
   `vsr_io_deinit`, `vsr_io_run`), and in `vsr_io_stats.failure`,
   `vsr_io_node_status.last_error` and `vsr_io_store_status.error`.
 - **Fatal executor errors** set `vsr_io_stats.failure`, and `vsr_io_run`
-  then returns it before it submits its batch: a failed PROVIDE record, a
-  listener with no free file slot (`-ENFILE`), and a listener record that
-  fails other than by a cancel, a descriptor shortage or an aborted
-  connection. The engine keeps running after one; a caller-owned loop
-  reads `vsr_io_stats.failure` itself.
+  then returns it before it submits its batch: a failed PROVIDE record,
+  and a programming errno (decisions/errno-classes) from a listener's
+  setup or ACCEPT, a slot clear or `submit_and_wait`. A shortage or an
+  environment errno is retried after `vsr_io_engine_backoff`, and an
+  environment one is shown in `vsr_io_stats.waiting`. The engine keeps
+  running after a fatal error; a caller-owned loop reads
+  `vsr_io_stats.failure` itself.
 - **Foreign or stale completions** are dropped (invariant 5).
 - **Lost links** close. Their messages already on the wire complete
   RETRY; the others wait while the node is redialed, and complete RETRY
