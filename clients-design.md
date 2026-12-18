@@ -37,12 +37,14 @@ redirects and client restarts.
   carries the same op, code and result bytes. The reply record keeps a
   64-bit hash of the code and bytes. Comparing the result with the digest
   is the digest application's check only.
-- Snapshots: CAPTURE takes `capture`'s image, keeps it with the snapshot
-  the app holds, and registers it in the world under (cluster, checkpoint
-  id). FETCH gives the fetching app a copy of the registered image. A fetch
-  over a caller stream still carries its pattern, which stands for the
-  image's transfer, and copies the image once the stream has ended whole.
-  INSTALL calls `install` with the held image, or `reset` at genesis.
+- Snapshots: CAPTURE takes `capture`'s image and registers it in the world
+  under (cluster, checkpoint id), where it stays, unchanged, until
+  `iow_close`. No app has a copy of its own: the W7 record says which images
+  an app holds, and a CAPTURE or a FETCH marks them there. A fetch over a
+  caller stream still carries its pattern, which stands for the image's
+  transfer, and marks the image held once the stream has ended whole.
+  INSTALL checks the record, then calls `install` with the registered
+  image, or `reset` at genesis.
   Images follow W7 exactly as the digest does: a crash drops the ones that
   no SNAPSHOT_SYNC made durable, and `iow_image_fault` still fails an
   INSTALL. The manifest still carries the digest, and INSTALL still checks
