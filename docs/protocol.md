@@ -107,6 +107,20 @@ authorize changing the selected history. An expired revision forces renewed
 protocol validation. A view change can be retried at a higher view when its
 primary or required offers remain unavailable.
 
+A member raises its view by a timeout only once a quorum, itself included, has
+called for the view it is in: a view-change round's timer starts
+`view_timeout_ns` after the round first holds START_VIEW_CHANGE from `q`
+members, the member's own counted once its hard state for the view is stored.
+Until then the round stays in its view and repeats its call. A NORMAL backup
+that stops hearing its primary, and a catch-up or transfer whose source stops
+serving, still go to the next view at their timeout. So a member that hears
+nobody goes at most one view past the last view a quorum called for, and
+stores that view once, however long it is away; its return moves the group's
+view at most once. START_VIEW_CHANGE of a higher view moves its receiver to
+that view, so connected members meet in the highest view among them, and a
+view whose primary is dead is left at its timer once `q` members called for
+it. Witnesses call and count toward `q`.
+
 After a view change, the new primary re-proposes any inherited uncommitted
 suffix and collects current-view acknowledgments. An inherited RECONFIGURE at
 the log end prevents further old-epoch proposals, including internal NOOPs.

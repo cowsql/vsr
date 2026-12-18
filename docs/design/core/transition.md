@@ -2,7 +2,7 @@
 
 Covers: `src/transition.c`, `src/transition.h`
 Contract: `include/vsr.h`; docs/protocol.md "Authority and quorums", "Preparation and view change", "Restart and persistence", "Epoch handoff and witnesses", "Checkpoints and immutable offers"; docs/vsr-api.md "Log and checkpoint transfer"
-Tests: `tests/unit/inline_members.c`, `tests/integration/view_change_edges.c`, `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/lifecycle.c`, `tests/integration/transfer_audit.c`, `tests/integration/epochs.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/view_change_minimum.c`, `tests/regression/held_store_deadline.c`, `tests/regression/late_vote.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/admitted_recovery.c`, `tests/regression/witness_recovery.c`, `tests/regression/restart_without_refill.c`, `tests/integration/full_log.c`, `tests/fuzzy/cluster.c`
+Tests: `tests/unit/inline_members.c`, `tests/integration/view_change_edges.c`, `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/lifecycle.c`, `tests/integration/transfer_audit.c`, `tests/integration/epochs.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/view_change_minimum.c`, `tests/regression/held_store_deadline.c`, `tests/regression/late_vote.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/admitted_recovery.c`, `tests/regression/witness_recovery.c`, `tests/regression/restart_without_refill.c`, `tests/regression/called_view.c`, `tests/integration/full_log.c`, `tests/fuzzy/cluster.c`
 
 ## Purpose
 
@@ -161,9 +161,10 @@ first being ready, a round, a boot hook, a served fetch or a redirect. It
 stays enabled until `vsr_transition_stop`. In order:
 
 1. Once the host's TIME is known, arms every deadline set before it: a
-   round's retry, a whole `retry_ns` ahead when the round pauses, a view or
-   catch-up election, a target's fetch retry, an
-   offer's expiry.
+   round's retry, a whole `retry_ns` ahead when the round pauses, a catch-up's
+   election or that of a view round's transfer, a target's fetch retry, an
+   offer's expiry. A view round without a target arms its own election timer
+   (see "The view-change round").
 2. Sends a pending NEW_EPOCH redirect (see "Epoch hooks").
 3. Releases one idle expired offer.
 4. Runs boot restore, then the target's current phase.
@@ -206,7 +207,7 @@ expired now
 | --- | --- |
 | the round's `retry_at`, view or recovery round | no target is active and the hard state is safe |
 | the round's `retry_at`, discovery | no target is active, a request is out or the round pauses, the hard state is safe or `uninitialized_hint` is set, and a SEND could be issued |
-| the module's `election_at`, view round without a target | the hard state is safe |
+| the module's `election_at`, view round without a target | the hard state is safe; it is armed only once the round holds `q` calls, its own among them |
 | the module's `election_at`, catch-up round, or a primary or backup target | always |
 | replication's `election_at` | the replica is NORMAL, a member and not the primary, with no target |
 | the target's `retry_at` | a chunk request is out and a SEND could be issued |
@@ -225,8 +226,8 @@ hold is always an event: a completion, a message or a TIME.
 below `UINT64_MAX`, if the replica is a member of the current group;
 otherwise it does nothing. It ends the previous round, sets
 `VSR_STATE_VIEW_CHANGE`, the view and its primary, marks the hard state
-dirty, and arms the retry timer now and the election timer at
-`view_timeout_ns`. `next_view` enters
+dirty, and arms the retry timer now. The election timer stays unarmed until
+the round is called (below). `next_view` enters
 the view after the current one, and fails the replica with
 `VSR_FAILURE_EXHAUSTED` at the end of the view space.
 
@@ -236,9 +237,12 @@ is safe:
 1. **Start view change.** It counts its own START_VIEW_CHANGE and sends one
    to each other member, one per poll, with the nonce it drew on entering
    the view or, at the primary, for the last voting round. The retry timer
-   resends them and the DO_VIEW_CHANGE.
+   resends them and the DO_VIEW_CHANGE. The first time it holds
+   START_VIEW_CHANGE from `q = count - faults` members, itself among them, it
+   arms the election timer `view_timeout_ns` ahead, once per round
+   ([decisions/view-called-by-quorum](../decisions/view-called-by-quorum.md)).
 2. **Voting round.** The primary of the view starts one when it holds
-   START_VIEW_CHANGE from `q = count - faults` members, itself among them, and
+   START_VIEW_CHANGE from `q` members, itself among them, and
    again whenever it then records one from a further member or from another
    run. It forgets the votes counted and the best offer, draws a new nonce,
    and sends START_VIEW_CHANGE again with it. This comes before step 1's
@@ -257,7 +261,15 @@ is safe:
    (`offer_current`), once replication is ready.
 
 When the election timer expires before the round selects, or during its
-transfer, the replica moves to the next view. A backup's transfer renews
+transfer, the replica moves to the next view. A round that no quorum has
+called for has no election timer: it stays in its view, repeating its call
+every `retry_ns`, which stores nothing. Its own call counts only once its hard
+state is safe, so a replica that can't store never counts itself. A member that
+hears nobody therefore goes at most one view past the last view a quorum
+called for, by a NORMAL backup's or a catch-up's timer, and stores that view
+once. The timer starts at the q-th call, not on entering the view, so a quorum
+that forms late gets a whole `view_timeout_ns` to finish the view change it
+called. A backup's transfer renews
 the timer while it makes progress (see [transfer.md](transfer.md) "State
 transfer"); the new primary's does not, since the group has no primary
 until it ends.
@@ -522,7 +534,8 @@ ID. Message bodies are those of docs/vsr-api.md.
   leaves state as it was.
 - **Lost messages** are covered by retry timers on every request
   (START_VIEW_CHANGE, DO_VIEW_CHANGE, RECOVERY, discovery, fetch) and by
-  the election timer on view-change and catch-up rounds. START_VIEW, the
+  the election timer on catch-up rounds and on view-change rounds that a
+  quorum has called for. START_VIEW, the
   PREPARE_OK after a transfer, a RECOVERY_RESPONSE and a NEW_EPOCH
   redirect are sent once.
 - **Mismatched replies**: a chunk or discovery reply that does not answer
@@ -608,7 +621,12 @@ ID. Message bodies are those of docs/vsr-api.md.
   `view_change_minimum` (transfer under the minimum budget),
   `held_store_deadline` (each kind of round with its hard-state STORE held),
   `restart_without_refill` (the wait after a failed selection in each kind of
-  round, and that failing rounds and repeated starts store next to nothing).
+  round, and that failing rounds and repeated starts store next to nothing),
+  `called_view` (a backup or a primary cut off for 5,000 view timeouts goes at
+  most one view on and stores a bounded number of records, and its return
+  changes the others' view at most once; a round moves on `view_timeout_ns`
+  after its q-th call, not at once; a witness and a full member move past a dead
+  primary's view; a group of one).
 - `tests/fuzzy/cluster.c` runs whole clusters under seeded random
   schedules and faults; most regressions above came from its seeds.
 

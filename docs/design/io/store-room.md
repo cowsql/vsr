@@ -170,7 +170,8 @@ open/store-views-fill-log.
   fails, 120 restarts of a log with room for two entries, and 30 of a member that
   can't capture while the others have, and the smallest log while a member of
   three is away, for 300 of the largest requests, and a member cut off with an
-  uncommitted tail through many views (`cut`).
+  uncommitted tail for 2,000 view timeouts, which stores its next view once and
+  nothing more (`cut`).
 - `tests/integration/full_log.c`: two short members whose logs block each other
   go on once a tail moved (`tail_block`).
 - `tests/integration/engine.c`: a ninth client gets `LIMIT` while eight go on,

@@ -547,7 +547,8 @@ static void enter_view(struct vsr *v, uint64_t view)
     v->status.state = VSR_STATE_VIEW_CHANGE;
     p->hard_dirty = true;
     t->retry_at = v->time_set ? v->now : VSR_NO_DEADLINE;
-    t->election_at = vsr_after(v, v->options.view_timeout_ns);
+    /* Armed by view_poll once a quorum has called for the view. */
+    t->election_at = VSR_NO_DEADLINE;
     vsr_changed(v);
 }
 
@@ -1727,6 +1728,11 @@ static bool view_poll(struct vsr *v)
     }
     const bool primary = v->status.primary == v->options.replica;
     const uint32_t quorum = p->current.count - p->current.faults;
+    /* The called view: the round's election timer runs from its q-th call,
+     * its own among them, once per round, so a member that hears nobody
+     * stays in its view (decisions/view-called-by-quorum). */
+    if (svc >= quorum && t->election_at == VSR_NO_DEADLINE)
+        t->election_at = vsr_after(v, v->options.view_timeout_ns);
     if (primary && !t->voting && svc >= quorum) {
         begin_voting(v);
         return true;
@@ -1928,7 +1934,8 @@ static bool round_retries(const struct vsr *v)
 }
 
 /* A catch-up, and a transfer after a view change, elect at any time; a view
- * round that has selected nothing elects once its hard state is safe. */
+ * round that has selected nothing elects once its hard state is safe. A view
+ * round's timer is armed only once a quorum has called (view_poll). */
 static bool round_elects(const struct vsr *v)
 {
     const struct vsr_transition *t = transition_const(v);
@@ -2036,7 +2043,9 @@ bool vsr_transition_poll(struct vsr *v)
         if (t->round != ROUND_NONE && t->retry_at == VSR_NO_DEADLINE)
             t->retry_at =
                 t->pausing ? vsr_after(v, v->options.retry_ns) : v->now;
-        if ((t->round == ROUND_VIEW || t->round == ROUND_CATCHUP) &&
+        /* A view round without a target arms its own once called. */
+        if ((t->round == ROUND_CATCHUP ||
+             (t->round == ROUND_VIEW && t->target.active)) &&
             t->election_at == VSR_NO_DEADLINE)
             t->election_at = vsr_after(v, v->options.view_timeout_ns);
         if (t->target.active && t->target.retry_at == VSR_NO_DEADLINE)
