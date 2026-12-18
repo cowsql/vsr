@@ -793,8 +793,12 @@ static int apply_change(const struct mem_store *store,
             const struct vsr_epoch *old = recovered->hard.epoch;
             if (hard->epoch->current->epoch < old->current->epoch)
                 return VSR_IO_CORRUPT;
+            /* Within an epoch the view falls only in a RECOVERING record, and
+             * not below a view the member was NORMAL in. */
             if (hard->epoch->current->epoch == old->current->epoch &&
-                (hard->view < recovered->hard.view ||
+                ((hard->view < recovered->hard.view &&
+                  hard->state != VSR_HARD_RECOVERING) ||
+                 hard->view < recovered->hard.last_normal_view ||
                  !membership_equal(old->current, hard->epoch->current) ||
                  old->boundary != hard->epoch->boundary ||
                  ((old->previous == NULL) != (hard->epoch->previous == NULL)) ||
