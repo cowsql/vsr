@@ -41,6 +41,9 @@
 #define IOC_STREAM 55u
 #define IOC_WAIT_NS (60000 * IOW_MS) /* I6 and I7's bound of world time. */
 #define IOC_WARM_REQUESTS 16u
+/* Between the small requests of the warm start: over 60 s they stay within the
+ * 4096 that io_world's reply table holds. */
+#define IOC_WARM_GAP_NS (20 * IOW_MS)
 #define IOC_COMMAND_MIN 64u
 /* The base's largest command_bytes, within message_bytes' 4096; larger
  * commands, up to IOW_COMMAND_MAX, are flag 2's. */
@@ -592,21 +595,26 @@ static void client_send(uint32_t index)
               c->number, c->bytes, member + 1);
 }
 
-static void begin(uint32_t index)
+static void begin_sized(uint32_t index, uint32_t bytes)
 {
     struct ioc_client *c = &clients[index];
 
     c->number++;
-    /* Flag 2: one command in eight is the largest the limits carry. */
-    if ((ioc.profile & IOC_EXTREMES) != 0 && ioc_draw(8) == 0) {
-        c->bytes = command_max();
-    } else {
-        c->bytes = draw_range(IOC_COMMAND_MIN, command_max());
-    }
+    c->bytes = bytes;
     c->wait_ns = (1 + ioc_draw(4)) * ioc.sizes.view_timeout_ns;
     c->open = true;
     c->asked = false;
     c->hint = 0;
+}
+
+static void begin(uint32_t index)
+{
+    /* Flag 2: one command in eight is the largest the limits carry. */
+    if ((ioc.profile & IOC_EXTREMES) != 0 && ioc_draw(8) == 0) {
+        begin_sized(index, command_max());
+    } else {
+        begin_sized(index, draw_range(IOC_COMMAND_MIN, command_max()));
+    }
 }
 
 /* It has to send its request again: bounced, never sent, or overdue. */
@@ -1381,15 +1389,44 @@ static void start(void)
     ioc_trace("start: members NORMAL");
 }
 
-static bool checkpointed(void *ctx)
+static bool checkpointed(void)
 {
-    (void)ctx;
     for (uint32_t i = 0; i < ioc.members; ++i) {
         if (core_of(ioc.member[i].app).checkpoint_op == 0) {
             return false;
         }
     }
     return true;
+}
+
+/* Every member has published a checkpoint. Until then client 1 has one small
+ * request after another committed, none before `ctx`, the time of the next one.
+ *
+ * A member whose payload budget is short defers its capture, and the entries of
+ * one PREPARE pin its bytes until each of them has left the log's cache. An idle
+ * group overwrites none. A request alone makes a PREPARE of one entry, which the
+ * core can release on its own: once log_cache_entries of them are committed, the
+ * least budget that flag 2 draws lets a capture start. */
+static bool warmed(void *ctx)
+{
+    uint64_t *next_ns = ctx;
+    struct ioc_client *c = &clients[1];
+
+    if (c->open) {
+        if (due(c)) {
+            client_send(1);
+        }
+        *next_ns = iow_now() + IOC_WARM_GAP_NS;
+        return false;
+    }
+    if (checkpointed()) {
+        return true;
+    }
+    if (iow_now() >= *next_ns) {
+        begin_sized(1, IOC_COMMAND_MIN);
+        client_send(1);
+    }
+    return false;
 }
 
 /* Flag 1: committed requests and a published checkpoint on every member
@@ -1403,12 +1440,14 @@ static void warm(void)
     if (!iow_run_until(goal_reached, &goal, IOC_WAIT_NS)) {
         wait_failed("warm start: the requests answered");
     }
-    if (!checkpointed(NULL)) {
+    if (!checkpointed()) {
+        uint64_t next_ns = iow_now() + IOC_WARM_GAP_NS;
+
         for (uint32_t i = 0; i < ioc.members; ++i) {
             iow_core_event(ioc.member[i].app, VSR_EVENT_CHECKPOINT, 0, 0, NULL,
                            0);
         }
-        if (!iow_run_until(checkpointed, NULL, IOC_WAIT_NS)) {
+        if (!iow_run_until(warmed, &next_ns, IOC_WAIT_NS)) {
             wait_failed("warm start: a checkpoint published");
         }
     }

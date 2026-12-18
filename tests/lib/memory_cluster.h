@@ -120,7 +120,9 @@ size_t mem_node_reads(const struct mem_node *node);
 const struct vsr_read_fence *mem_node_read(const struct mem_node *node,
                                            size_t index);
 /* Checks agreement of all externally executed histories, and exposed core
- * progress against adapter frontiers. Historical execution survives crashes. */
+ * progress against adapter frontiers. Historical execution survives crashes.
+ * A core may report more than its application has applied only while a
+ * SNAPSHOT_INSTALL has run and its completion hasn't been consumed. */
 void mem_cluster_check(const struct mem_cluster *cluster);
 
 #endif /* VSR_TEST_MEMORY_CLUSTER_H */
