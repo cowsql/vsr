@@ -94,7 +94,8 @@ The H, S, W, E, F and X oracles that this doc cites are in
 | Integration, I/O | `uring_smoke`, `uring_refusals`, `executor_conformance` | `faulty_executor` | its own checks; E1 to E3 |
 | I/O world | `engine`, `streams`, `snapshots`, `crash_points`, `restart`, `log_room`, `full_disk`, `uring_faults`, `kernel_refusals`; `regression/compare_load_order` | `io_world` | W1 to W8 |
 | Regression | `REGRESSION_TESTS`, `tests/regression/` | `memory_cluster`, `io_world` or none | the harness's, plus the test's own |
-| Seeded scheduler | `FUZZY_TESTS`: `cluster`, `cluster_extended`, `cluster_late_votes`, `cluster_late_membership`, `cluster_room` | `tests/fuzzy/scenario.c` over `memory_cluster` | H1 to H11, S1 to S7 |
+| Seeded scheduler | `cluster`, `cluster_extended`, `cluster_late_votes`, `cluster_late_membership`, `cluster_room` of `FUZZY_TESTS` | `tests/fuzzy/scenario.c` over `memory_cluster` | H1 to H11, S1 to S7 |
+| Seeded I/O scheduler | `iocluster` of `FUZZY_TESTS` ([iocluster.md](iocluster.md)) | `tests/fuzzy/iocluster.c` over `io_world` | I1 to I7, W1 to W5, W7, W8 |
 | libFuzzer | `make fuzz`: `checked`, `validation`, `cluster_fuzz`, `frame`, `entry`, `recovery` | libFuzzer | F1 to F6 |
 | Benchmark | `make benchmark`: `tests/benchmark/core` | `memory_cluster` | H1 to H11, untimed; no thresholds |
 | Examples | `examples/*` in `TESTS` | `memory_cluster`, `examples/kv.c` | H1 to H11, X1 |
@@ -139,15 +140,18 @@ test scripts the scenario; the world's seed sets latencies and faults, and
 each of these tests reads `IOW_SEED` to pick another. `crash_points`
 scripts one run, then repeats it for each record one engine submits and
 each completion, and crashes the node there. `restart` crashes a member,
-damages or removes its files and starts it again. No seeded scheduler explores
-engine-level schedules (open/test-io-cluster-scheduler).
+damages or removes its files and starts it again. The seeded I/O scheduler,
+`tests/fuzzy/iocluster`, explores engine-level schedules from a seed
+([iocluster.md](iocluster.md)).
 
 `kernel_refusals` sweeps the shortage and environment errnos of
-decisions/errno-classes, written from that table, over a group of three
-engines in the simulation. For each, the hook fails every node's link,
-listener and slot-clear records for 300 ms of world time, then refuses the
-engine submissions of the primary's node and of every node, with nothing
-taken and with a prefix up to a chain's end. At every iteration no engine
+decisions/errno-classes, written from that table in `io_world`
+(`iow_shortage`, `iow_environment`), over a group of three engines in the
+simulation. For each, the hook fails every node's link, listener and
+slot-clear records for 300 ms of world time, with `io_world`'s
+`iow_fail_kinds`, which the seeded I/O scheduler's flag 1024 shares, then
+refuses the engine submissions of the primary's node and of every node,
+with nothing taken and with a prefix up to a chain's end. At every iteration no engine
 has stopped and `waiting` shows no shortage; after each span the group
 commits a new request and the answers match the history. With the dial
 side failing, with the listeners failing too, and with every node cut off,
@@ -221,7 +225,8 @@ key-value application of `examples/kv.c`. `make check` runs them as tests.
 | Core integration | The core's behaviour over scripted scenarios, with every operation it issues checked by the host's oracles | Behaviour on real storage, network or time; schedules no test scripted |
 | API conformance | The documented contract of `include/vsr.h`, independent of any host | Behaviour of a replicated group |
 | I/O integration | The ring executor on this kernel; the executor contract identically over the simulation and the ring | Kernels other than the runner's; the rows that skip (open/test-ring-conformance-skips); NAPI on a device (open/test-uring-napi-device) |
-| I/O world | The engine, store, links, streams and snapshots composed with real cores, exactly once and on one history, over the simulation and over real rings; a replica starts from what a crash at any disk record of its life, or of a fetch, leaves, and from damage to each of its files or their loss | Unscripted engine schedules (open/test-io-cluster-scheduler); the client library against engines |
+| I/O world | The engine, store, links, streams and snapshots composed with real cores, exactly once and on one history, over the simulation and over real rings; a replica starts from what a crash at any disk record of its life, or of a fetch, leaves, and from damage to each of its files or their loss | Schedules no test scripted; the client library against engines |
+| Seeded I/O scheduler | Safety of real engines, cores and stores under drawn configurations, requests, crashes and restarts within the failure budget, and convergence and progress with one member down once faults cease, for the seeds and profiles run ([iocluster.md](iocluster.md)) | Correctness beyond the seeds explored; real rings; the client library, membership changes and read barriers (open/test-io-cluster-scheduler) |
 | Regression | Each reproduced bug stays fixed, or stays reproduced while open | Anything beyond its scenario |
 | Seeded scheduler | Safety under random schedules and faults, and convergence once faults cease, for the seeds and profiles run | Correctness beyond the seeds explored; real I/O; in `make check`, flag `2`, and flag `32` beyond two seeds (they run in campaigns); that a vote comes from the run that called, which `late_vote` pins |
 | libFuzzer | The validator, the checked arithmetic, the decoders, recovery and the scheduler take arbitrary input without a crash, and agree with their oracles | Anything in `make check` or CI: `make fuzz` runs by hand |
@@ -387,8 +392,9 @@ don't converge once the faults cease, so the steps before them are checked.
 
 ## Known limits
 
-- No seeded scheduler drives engines, and no test runs the client library
-  against them (open/test-io-cluster-scheduler).
+- The seeded I/O scheduler runs no client library, changes no membership
+  and asks no read barrier, and no test runs the client library against
+  engines (open/test-io-cluster-scheduler, [iocluster.md](iocluster.md)).
 - Tests over real rings do not replay: their faults come from a seed, the
   kernel's timing does not.
 - Some conformance rows skip on the ring (open/test-ring-conformance-skips),

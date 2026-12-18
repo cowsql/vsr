@@ -2,7 +2,7 @@
 
 Covers: nothing; [replication.md](replication.md) covers the module's files and links this doc.
 Contract: `include/vsr.h`; docs/design/model.md "Storage and application state"; docs/protocol.md "Restart and persistence"; docs/vsr-api.md "Indexed storage"
-Tests: `tests/integration/normal_contract.c`, `tests/integration/failures.c`, `tests/integration/lifecycle.c`, `tests/regression/lagging_reload.c`, `tests/regression/pressure_reload.c`, `tests/regression/trim_resend.c`, `tests/regression/restart_without_refill.c`
+Tests: `tests/integration/normal_contract.c`, `tests/integration/failures.c`, `tests/integration/lifecycle.c`, `tests/regression/lagging_reload.c`, `tests/regression/pressure_reload.c`, `tests/regression/trim_resend.c`, `tests/regression/restart_without_refill.c`, `tests/regression/primary_store_bytes.c`
 
 ## Purpose
 
@@ -80,15 +80,18 @@ The module submits every STORE in the core, through two paths:
 
 - `store_poll` writes the normal case's own changes, at most one of each, in
   one transaction: IDENTITY while `identity_pending` is set (a store being
-  created), APPEND of up to `batch_entries` cached entries from
-  `written_end`, CLIENTS for the last application batch, and HARD_STATE
-  while `hard_dirty` or `identity_pending` is set. It issues once any of
-  these is pending.
-  An APPEND alone, shorter than a batch, waits until `append_at`, which a
-  proposal arms with `batch_delay_ns` (when nonzero) when it starts a new
-  batch, and which clears once every cached proposal has its APPEND. The
-  APPEND stops at the first entry whose lease cannot be held; if that is
-  the first, nothing is issued. It makes no progress either while the next
+  created), APPEND of cached entries from `written_end`, up to
+  `batch_entries` entries and `message_bytes` of command payload, CLIENTS
+  for the last application batch, and HARD_STATE while `hard_dirty` or
+  `identity_pending` is set. It issues once any of these is pending; the
+  entries an APPEND leaves go in the next.
+  An APPEND alone waits until `append_at` while it would take every cached
+  proposal and they are fewer than `batch_entries`: proposals that fill a
+  batch, or whose payload no longer fits in `message_bytes`, go at once.
+  A proposal arms `append_at` with `batch_delay_ns` (when nonzero) when it
+  starts a new batch, and it clears once every cached proposal has its
+  APPEND. The APPEND stops at the first entry whose lease cannot be held;
+  if that is the first, nothing is issued. It makes no progress either while the next
   sequence's scoreboard slot is held or no operation is free.
 - `vsr_protocol_store` submits a transaction another module builds: the
   checkpoint module's PUBLISH_CHECKPOINT, RESTORE_CHECKPOINT, TRIM and

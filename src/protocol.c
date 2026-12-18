@@ -569,6 +569,36 @@ bool vsr_protocol_cut(const struct vsr *v)
     return v->now < vsr_protocol_const(v)->cut_until;
 }
 
+/* The command bytes an entry adds to a batch's message_bytes. */
+static uint64_t entry_payload(const struct vsr_entry *entry)
+{
+    return entry->type == VSR_REQUEST_COMMAND
+               ? ((const struct vsr_blob *)entry->body)->size
+               : 0;
+}
+
+/* The entries the appending STORE from written_end can carry: consecutive and
+ * cached, within the batch and message limits. */
+static uint32_t append_count(const struct vsr *v)
+{
+    const struct vsr_protocol *p = vsr_protocol_const(v);
+    uint32_t count = 0;
+    uint64_t bytes = 0;
+    while (p->written_end + count < p->log_end &&
+           count < v->options.limits.batch_entries) {
+        const struct vsr_log_slot *s =
+            vsr_protocol_log_find(v, p->written_end + count);
+        if (s == NULL)
+            break;
+        uint64_t payload = entry_payload(&s->entry);
+        if (payload > v->options.limits.message_bytes - bytes)
+            break;
+        bytes += payload;
+        count++;
+    }
+    return count;
+}
+
 static bool store_poll(struct vsr *v)
 {
     struct vsr_protocol *p = vsr_protocol(v);
@@ -586,8 +616,12 @@ static bool store_poll(struct vsr *v)
     }
     if (!p->identity_pending && !p->hard_dirty && !append && !results)
         return false;
+    /* An APPEND alone waits for the batch delay while every pending entry
+     * fits in it and a full batch has not come. */
+    const uint32_t batch = append ? append_count(v) : 0;
     if (append && !p->identity_pending && !p->hard_dirty && !results &&
-        p->log_end - p->written_end < v->options.limits.batch_entries &&
+        batch == p->log_end - p->written_end &&
+        batch < v->options.limits.batch_entries &&
         p->append_at != VSR_NO_DEADLINE && v->now < p->append_at)
         return false;
     if (p->next_sequence == UINT64_MAX) {
@@ -608,10 +642,10 @@ static bool store_poll(struct vsr *v)
     if (p->identity_pending)
         changes[count++] =
             (struct vsr_change){VSR_STORE_IDENTITY, 1, 0, &identity};
-    for (uint64_t n = p->written_end;
-         n < p->log_end && appended < v->options.limits.batch_entries; ++n) {
-        struct vsr_log_slot *s = vsr_protocol_log_find(v, n);
-        if (s == NULL || !vsr_operation_hold(v, op, s->lease))
+    while (appended < batch) {
+        struct vsr_log_slot *s =
+            vsr_protocol_log_find(v, p->written_end + appended);
+        if (!vsr_operation_hold(v, op, s->lease))
             break;
         p->batch[appended++] = s->entry;
     }
@@ -1253,9 +1287,7 @@ static uint32_t prepare_count(struct vsr *v, uint64_t first)
         const struct vsr_log_slot *s = vsr_protocol_log_find(v, first + count);
         if (s == NULL)
             break;
-        uint64_t payload = s->entry.type == VSR_REQUEST_COMMAND
-                               ? ((const struct vsr_blob *)s->entry.body)->size
-                               : 0;
+        uint64_t payload = entry_payload(&s->entry);
         if (payload > v->options.limits.message_bytes - bytes)
             break;
         bytes += payload;
@@ -1985,9 +2017,7 @@ static bool move_poll(struct vsr *v)
         const struct vsr_log_slot *s = vsr_protocol_log_find(v, first + count);
         if (s == NULL)
             break;
-        uint64_t payload = s->entry.type == VSR_REQUEST_COMMAND
-                               ? ((const struct vsr_blob *)s->entry.body)->size
-                               : 0;
+        uint64_t payload = entry_payload(&s->entry);
         if (payload > v->options.limits.message_bytes - bytes ||
             !vsr_operation_hold(v, op, s->lease))
             break;

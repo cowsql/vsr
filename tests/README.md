@@ -203,3 +203,67 @@ Replay an artifact with `./tests/fuzzy/cluster_fuzz PATH_TO_ARTIFACT`, with
 An open failure found by the seeded scheduler that no regression test fixes yet
 gets an open record under `docs/design/open/` with its mechanism and one replay
 command (`docs/design/README.md` "Open problems").
+
+## Seeded I/O scheduler
+
+`tests/fuzzy/iocluster` draws a group of three to five real engines, cores
+and stores of `tests/lib/io_world` on one simulated world, its configuration
+and a sequence of actions from a seed, checks I1 to I5 after every action and
+demands convergence and progress with one member down once the faults stop
+(`docs/design/iocluster.md` holds its flags, budget and oracles). It takes the
+core scheduler's arguments, `SEED COUNT STEPS [trace|quiet] [PROFILE] [SEEDS]`,
+with `COUNT` 1, `STEPS` 200 and `PROFILE` 0 by default; a profile with a flag
+it doesn't take is refused with exit status 2. From a build directory:
+
+```sh
+./tests/fuzzy/iocluster
+./tests/fuzzy/iocluster 3 1 200 trace 1 > seed3.log
+./tests/fuzzy/iocluster 1 1 200 quiet 1 100
+```
+
+Without arguments it runs what `make check` runs: seeds 3, 11 and 12
+under profile 2, then under profile 1695 (warm start, extreme sizes,
+partitions, harsh crashes, disks, network faults, damage and kernel
+shortages), 200 actions each, within a minute on one core. Flag 2 draws the
+block size, the slab size and commands up to the largest one slab carries, and in
+one seed in four the smallest log, write-behind and limits that attach; its
+header line `extremes:` names them. One seed's trace
+is the same, byte for byte, at every run.
+
+Flag `512`'s action trace names each damage it draws, each start that found
+damage and came back `NORMAL`, and each replica that failed with `CORRUPT`;
+its line `damage: drawn ...` at the end phase counts them for the run.
+Without `ioc_mark_damage` on bit rot, seed 1 of profile 645 fails I4 once
+the rot is at 1000000 ppm for eight view timeouts.
+
+The primary that applies nothing until every member was sent the commitment
+(`docs/design/decisions/boundary-final-commit.md`), put back in
+`boundary_waits` as a wait for every member at every commit, fails no seed
+from 1 to 200 of profile 0, 200 actions, nor with I7 asking eight times as
+many requests: in the simulation a SEND to a crashed member ends with RETRY,
+and the COMMIT the primary sends next lets it go on.
+`tests/regression/dead_backup_apply`, whose SENDs to the dead member never
+end, catches it.
+
+A log made without the directory's flush before `READY`
+(`docs/design/decisions/log-created-aside.md`), put back in `src/io/store.c`
+as a `FILE_RENAME` completion that calls `creation_done` at once, fails seed
+1 of profile 8, 200 actions, on I3: member 1 crashes after its first SYNC and
+before the first checkpoint, the crash loses the log's name, and its next
+recovery finds no log. Under profile 9 no seed from 1 to 200 fails I3 (60
+of them stopped first on I4, at a store batch larger than a record, which
+the core no longer builds): the warm start's checkpoint flushes every
+store's directory before the first crash, and no log is made again.
+
+A failed flush whose bytes are not written again
+(`docs/design/decisions/failed-flush-writes-again.md`), put back in
+`rewind_try` of `src/io/store.c` by leaving `issued` where it was, fails
+seed 1 of profile 17, 200 actions, the first seed tried: I3, a member whose
+flushes failed under flag 16 and that was crashed once the fault ended
+recovers transaction 0 of at least 273, its log found damaged.
+
+A shortage on an `ACCEPT` that stops the engine
+(`docs/design/decisions/errno-classes.md`), put back in `src/io/link.c`'s
+`listener_complete` as a failure set by an `ACCEPT` that fails with any
+errno but `ECANCELED` and `ECONNABORTED`, fails seed 1 of profile 1025, 200
+actions, by I5: an engine stopped with `-ENOBUFS`.
