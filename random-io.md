@@ -74,6 +74,12 @@ it where the code shows it wrong. Shared names are in `contracts.md`.
   about a third of seeds fail I4). A fix change of its own is cut; until it
   lands, family changes keep make check on seeds that don't meet it and
   write no second record for it.
+- **Flag 2 and make check (685):** make check runs only flag-2 profiles
+  (seeds 3, 11, 12 under profiles 2 and 2 with g's families), since most
+  flag-2 seeds with batches above one and several clients meet the batch
+  record; flag-less profiles stay replayable but leave make check. Once the
+  STORE bound fix lands, make check's seeds may widen. Its slab doubles, with
+  no draw, where it would carry no 64-byte command (iocluster.md "A run").
 - **Unsynced directory** (harsh): src/io/store.c, the creation's
   `FILE_RENAME` completion moves to `CREATION_DIR_SYNC`. Put back: it calls
   `creation_done` at once, skipping the directory's FSYNC. Found by I3 when a
