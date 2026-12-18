@@ -5836,9 +5836,9 @@ static void test_recovery_waits(void)
         while (b->store->dir_slot == NONE || b->store->file_slot == NONE) {
             step_checked(b);
         }
-        while (b->io->file_slots_free_count > 0 ||
-               b->io->file_slot_next < FILE_SLOT_BASE + FILE_SLOTS) {
-            slots[count++] = vsr_io_engine_slot_alloc(b->io);
+        /* Every slot the stores leave (engine.md, "Engine file slots"). */
+        while ((slots[count] = vsr_io_engine_slot_alloc(b->io)) != NONE) {
+            count++;
         }
         while (!vsr_io_store_waiting(b->store)) {
             step_checked(b);

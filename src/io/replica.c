@@ -568,7 +568,8 @@ int vsr_io_detach(struct vsr_io_replica *replica)
     }
     /* The log's slot and the directory's (read before the close resets
      * them), emptied by the engine's next prepare
-     * (decisions/link-descriptor-takeover). */
+     * (decisions/link-descriptor-takeover); each goes back to the stores'
+     * part once its clear succeeds (the engine marks a slot's part). */
     if (file_slot != NONE) {
         vsr_io_engine_slot_clear(io, file_slot);
     }
