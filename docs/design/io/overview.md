@@ -27,7 +27,7 @@ the modules each have their own doc:
 | Doc | Holds |
 | --- | --- |
 | [data-path.md](data-path.md) | how bytes travel through the layer and who owns them: the ownership model, the receive and send paths, the memory model |
-| [engine.md](engine.md) | the engine, the loop entry points, replicas, the pool, the slot table and the deadline set |
+| [engine.md](engine.md) | the engine, the loop entry points and replicas; the pool, the slot table and the deadline set in [engine-tables.md](engine-tables.md) |
 | [uring.md](uring.md) | the platform baseline, the io_uring executor and the executor contract |
 | [link.md](link.md) | nodes, authorizations, links and the handshake |
 | [codec.md](codec.md) | the wire format, the cursor and CRC32C |
@@ -373,8 +373,9 @@ All of it is one archive, `src/libvsr.a` (decisions/one-library-archive).
 - **The executors.** [uring.md](uring.md) and [../sim.md](../sim.md)
   implement the seam; [uring.md](uring.md) holds the contract.
 - **The modules.** [engine.md](engine.md) holds the loop entry points in
-  detail: the step loop, op routing, replica life cycle, pool,
-  slots and deadlines. The table under "Purpose" names the others.
+  detail: the step loop, op routing and replica life cycle;
+  [engine-tables.md](engine-tables.md) the pool, slots and deadlines. The
+  table under "Purpose" names the others.
 - **The client** ([../client.md](../client.md)) shares CRC32C with this
   layer and nothing else.
 

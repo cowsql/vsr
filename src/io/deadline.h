@@ -8,8 +8,8 @@
 #include <stdint.h>
 
 /*
- * Deadline set (docs/design/io/engine.md, "Deadlines"). The engine arms no
- * TIMEOUT record for itself (decisions/deadline-set): every engine
+ * Deadline set (docs/design/io/engine-tables.md, "Deadlines"). The engine
+ * arms no TIMEOUT record for itself (decisions/deadline-set): every engine
  * deadline is an entry here, the earliest is what vsr_io_prepare reports in
  * *deadline_ns, and the loop's submit_and_wait returns by then. On the next
  * poll the engine asks which entries are due and dispatches them by kind.

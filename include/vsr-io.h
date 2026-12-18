@@ -455,9 +455,13 @@ struct vsr_io_limits {
  * clients files (base, latest capture, pending base) and the transient
  * clients files (a capture being written, a fetch or base load, a file
  * opened for its SYNC). The check requires only two per replica beyond the
- * first three terms, for the directory and the log: a store that finds no
- * free slot for either fails to open, while a snapshot step that finds none
- * retries later.
+ * first three terms: those 2 * replicas are the stores' own, for each
+ * replica's directory and log, and nothing else takes them. Everything else
+ * shares the rest, file_slots - 2 * replicas: a snapshot step that finds
+ * none free retries later, a link's takeover closes and redials, a served
+ * stream is refused with RETRY. A store waits (ENFILE in its status) for a
+ * slot of its own only while a detached replica's are still being
+ * emptied.
  * buffer_regions covers one region for the payload pool plus one per
  * attached replica for its tail buffers.
  */
@@ -468,8 +472,14 @@ struct vsr_io_options {
     const struct vsr_io_address *listen; /* Accept peers and streams here;
                                              copied by vsr_io_init; set up
                                              through the executor on the first
-                                             prepare, a bind or listen failure
-                                             is fatal: vsr_io_stats.failure. */
+                                             prepare. A failed setup or accept
+                                             is made again after the backoff
+                                             (an environment errno, such as
+                                             EADDRINUSE, shows in
+                                             vsr_io_stats.waiting meanwhile);
+                                             only a programming errno, such as
+                                             EINVAL, is fatal:
+                                             vsr_io_stats.failure. */
     uint32_t listen_count;               /* Zero: dial only; at most 8. */
     uint32_t handshake;                  /* enum vsr_io_handshake_mode */
     struct vsr_io_limits limits;

@@ -19,6 +19,8 @@ modules plan against:
 - the engine file slots, the forwarded-op ring, the leases and the
   generator.
 
+How the first three work is in [engine-tables.md](engine-tables.md).
+
 The four loop entry points, `vsr_io_complete`, `vsr_io_poll`,
 `vsr_io_submit` and `vsr_io_prepare`, and the ready-made loop `vsr_io_run`
 are in `loop.c`, with the op routing. The replica layout, attach, detach
@@ -73,13 +75,15 @@ docs: [io/link.md](link.md), [io/stream.md](stream.md),
 10. **Deadline order.** Due entries pop by time, then by handle, so by kind,
     then by index. An owner that re-arms from the drain arms strictly after
     `now` (decisions/deadline-tie-break).
-11. **A file slot is reused only empty.** An engine file slot that may still
-    hold a file returns to the free list only when the `FILES_UPDATE` that
-    empties it completes (decisions/link-descriptor-takeover).
+11. **A file slot is reused only empty.** An engine file slot returns to the
+    free list only empty: never installed, closed with `FIXED_FILE`, or, when
+    it may still hold a file, once a `FILES_UPDATE` that empties it succeeds.
+    A failed one is made again first (decisions/link-descriptor-takeover and
+    decisions/errno-classes).
 12. **Nothing is torn down under the kernel.** Detach waits for every
     record and every forwarded op of the replica, and close reports
-    `closed` only when every slot is free and no slot clear is queued
-    (decisions/detach-and-close).
+    `closed` only when every slot is free and no slot clear is queued or
+    waiting for its retry (decisions/detach-and-close).
 13. **Forwarded data lives one call.** A forwarded op's data (a rail
     descriptor, a STATUS copy) stays valid until the caller's next
     `vsr_io_complete`, `vsr_io_poll` or `vsr_io_submit`
@@ -100,7 +104,8 @@ capacities it can never meet with `ELIMIT`. The sizing rules are in
 - `slab_bytes` a multiple of the 4096-byte page, holding a stream chunk
   and its framing (decisions/engine-kernel-limits);
 - at least `2 * replicas + listen_count + links + streams` file slots,
-  ending at or below 2^31 (a slot is an `int32_t`), and `replicas + 1`
+  ending at or below 2^31 (a slot is an `int32_t`), the `2 * replicas` the
+  stores' own ("Engine file slots"), and `replicas + 1`
   buffer regions, ending at or below 2^16;
 - `batch` at least 5 (`VSR_IO_ENGINE_BATCH_MIN`), at most
   `VSR_IO_LISTENERS_MAX` (8) listen addresses and 2^23 replicas.
@@ -119,7 +124,8 @@ The engine's metadata region, page aligned, holds in order:
 3. the slot table and the deadline set;
 4. the link and stream tables;
 5. the forwarded-op ring (`limits.ops`) and the replica table;
-6. the engine file-slot free list;
+6. the engine file-slot free list and each slot's mark (its part, and
+   whether its last clear failed);
 7. `vsr_io_run`'s scratch: records and completions (`batch` each), ops
    (`ops`) and events (`ops + events`);
 8. the queued slot clears and the `PROVIDE` record's buffers.
@@ -377,7 +383,8 @@ batches, and the `PROVIDE` record. A smaller one, or `now_ns` at or above
 2. Provision: `vsr_io_pool_provide` moves the FREE slabs above the floor
    to KERNEL and lists them. When it lists any, the last place in the batch
    is set aside for their `PROVIDE` record.
-3. `vsr_io_links_prepare`: listener setup on the first call, dials,
+3. `vsr_io_links_prepare`: orphan closes, listener setups (on the first
+   call and at their retries) and accepts, dials,
    handshakes, coalesced sends, receives, teardowns
    ([io/link.md](link.md)).
 4. `vsr_io_streams_prepare`: file chunk reads.
@@ -521,105 +528,33 @@ clears', else the loop's submission's (decisions/errno-classes).
 `vsr_io_run` drops at submit), the replica's `rejected` and the slot
 table's `rejected` are internal counters the unit tests read.
 
-### Pool
-
-The payload region is `slabs` slabs of `slab_bytes`, registered as one
-buffer region, so a fixed-buffer record for any slab names that region.
-A slab id is also its provided-buffer id (16 bits). The pool is a planner:
-it decides, and the engine turns its decisions into records.
-
-- **States.** FREE (on the free list), KERNEL (provided to the ring) and
-  HELD (`refs > 0`). Holders are message and LOAD leases, in-flight send
-  vectors, stream DATA ops, cold and recovery reads, hot LOAD copies, link
-  send slabs, snapshot staging and the caller.
-- **Receives.** The executor reports no offset. The kernel consumes a
-  provided slab from its start, in order, until `BUFFER_MORE` is clear, so
-  `vsr_io_pool_recv_begin` returns the slab's `consumed` count as the
-  offset, advances it and takes one reference for the frames carved from
-  those bytes. `recv_end` records that the kernel left the slab, which is
-  FREE once its references drop.
-- **Shares.** The engine's reserve is `vsr_io_engine_reserve`: `links +
-  streams * stream_window + 4 * replicas + 1`. The caller's share is
-  `caller_slabs`. The leases' share is a slab per decode region of every
-  attached replica and, while a replica entry is free, everything the
-  other shares leave. The ring takes the rest, at least `links + streams +
-  4` (decisions/pool-shares, decisions/lease-slabs). `internal_taken`
-  counts the slabs internal users hold, and `caller_taken` the caller's. A
-  slab counts as a lease's once it is out of the ring with a lease on it,
-  until it is FREE.
-- **Acquire.** An internal acquire takes any FREE slab. A caller acquire
-  fails (`ELIMIT`) once `caller_taken == caller_slabs` or `free_count <=
-  max(reserve - internal_taken, 0)`. `vsr_io_slab_acquire` is `EINVAL`
-  once the engine is closing.
-- **Release.** `vsr_io_pool_caller_release` refuses an id the caller does
-  not hold (`EINVAL` from `vsr_io_slab_release`). Otherwise it returns the
-  share at once, while other holders keep the slab
-  (decisions/pool-review-rules).
-- **Starvation.** `starved` records a receive that ended `-ENOBUFS`.
-  `was_starved` reports it once the ring holds a buffer again, so the link
-  module re-arms its receives. The flag outlives a ring loss.
-- **Ring loss.** `vsr_io_pool_ring_lost` returns every KERNEL slab, FREE
-  or HELD by its references, and stops provision. The engine calls it at
-  `vsr_io_deinit`, after unregistering the ring.
-- **Order.** The free list is last in, first out; init hands out slab 0
-  first.
-
-### Slots
-
-Every record the engine submits carries `user_data = owner (8) | kind (8)
-| index (24) | generation (24)`. The slot table is a fixed array with a
-free list, so dispatch is an index, never a lookup.
-
-- A slot is allocated when a record is prepared, with the number of
-  completions it expects, and freed when the last one is consumed. A full
-  table makes prepare stop.
-- `vsr_io_slots_consumed` takes the record's MORE verbatim. A completion
-  with MORE never frees the slot; it counts only while more than one is
-  expected. A multishot record (one expected) and a zero-copy send (two:
-  the result with MORE, then the NOTIF) both free on their final
-  completion (decisions/zero-copy-completion-count).
-- A zero-copy send refused before the kernel took it completes once,
-  without MORE; its module frees the slot with `vsr_io_slots_free`.
-- A LINK chain sharing a slot expects one completion per record that
-  completes on success. After a failure, the chain's `-ECANCELED` rest may
-  find the slot freed, and is stale.
-- Freeing bumps the generation, modulo 2^24, so a late completion of a
-  recycled slot (a cancelled multishot's last CQE, say) is stale. The free
-  list is last in, first out.
-
-The table holds 8 spares, the listeners, 7 per link (receive, shutdown,
-connect, 4 sends held until their NOTIFs), `stream_window + 2` per stream
-and 16 per replica (8 record writes, flush, superblock, load, 4 file
-operations, a clients-file chunk), at most 2^24.
-
-### Deadlines
-
-Every engine timer is an entry of one deadline set (decisions/deadline-set).
-Handles are dense per kind, in `enum vsr_io_deadline_kind` order, and bound
-at init: LINK per link, DIAL per node, CORE, FLUSH and SYNC per replica,
-STREAM per stream, CAPTURE per replica, LISTEN per listen address and one
-CLEAR, after the others so that their handles stay. LISTEN, a listener's
-retry, goes to `vsr_io_links_deadline`, and CLEAR, the failed slot clears'
-retry, to `vsr_io_engine_clears_deadline`. A binary heap keyed by (time,
-handle) gives O(log n) arm and disarm and O(1) earliest. Arming
-`VSR_NO_DEADLINE` disarms. A pop disarms the entry.
-
-While `rebasing` is set, an arm marks its entry. A disarm, or an arm
-outside `rebasing`, unmarks it. `vsr_io_deadlines_rebase(delta)` moves each
-marked entry by `delta`, saturating below `VSR_NO_DEADLINE`, and clears
-the marks (decisions/engine-kernel-for-links).
-
 ### Engine file slots
 
 The engine owns the registered file slots `[file_slot_base, file_slot_base
-+ file_slots)`. `vsr_io_engine_slot_alloc` reuses the last freed slot
-first, then advances a high-water mark. A slot known to be empty (never
-installed, or closed with `FIXED_FILE`) goes back through
-`vsr_io_engine_slot_free`. A slot that may still hold a file goes through
-`vsr_io_engine_slot_clear`: the next prepare empties it with a
-`FILES_UPDATE` of -1 (slot kind FILES), and its completion frees the index,
-whatever its result. `vsr_io_engine_slot_clearing` tells a module that a
-clear is queued or in flight.
++ file_slots)`, reusing the last freed slot first, then advancing a
+high-water mark.
+
+Of `file_slots`, `2 * replicas` are the stores', for each replica's
+directory and log (`vsr_io_engine_store_slot_alloc`). Every other user
+(listeners, links, streams, snapshot files) takes from the rest through
+`vsr_io_engine_slot_alloc`, which returns none once the others hold
+`file_slots - 2 * replicas`. Each slot is marked with its part and counted
+in it until it is back on the free list, its clear included. So a store
+always finds a slot, except while a detached replica's are still being
+cleared (open/engine-snapshot-files-share-slots says what stays shared).
+
+A slot known to be empty (never installed, or closed with `FIXED_FILE`)
+goes back through `vsr_io_engine_slot_free`. One that may still hold a file
+goes through `vsr_io_engine_slot_clear`: the next prepare empties it with a
+`FILES_UPDATE` of -1 (slot kind FILES), and its success (result 1) frees
+the index. A failed clear (below 1; 0 counts as `-EINVAL`) is classified
+(decisions/errno-classes): a programming errno sets `stats.failure`;
+otherwise the slot stays off the free list and waits, with the round's
+other failed clears, for the CLEAR deadline, one `vsr_io_engine_backoff`
+away (attempts count the rounds in a row), which queues them again. An
+environment errno shows in `stats.waiting` until no failed clear is left.
+`vsr_io_engine_slot_clearing` is true while a clear is queued, in flight or
+waiting.
 
 ### Entropy and wake
 
@@ -692,27 +627,19 @@ finds nothing new.
 
 ## Tests
 
-- `tests/unit/pool`: state transitions, incremental consumption with many
-  frames per slab, the reserve, the caller's share and the leases' share,
-  starvation across a ring loss, the largest ring of 32768 ids, and a
-  randomized holder model checked after every step.
-- `tests/unit/slots`: exhaustion, generations, foreign and forged tags,
-  multishot, zero-copy counts and their order, refused zero-copy sends,
-  chains, and a randomized model.
-- `tests/unit/deadline`: the earliest entry against a linear scan of a
-  model, pop order and ties, re-arming, edges, and rebase (marked entries
-  only, once, saturating).
+- `tests/unit/pool`, `tests/unit/slots` and `tests/unit/deadline`:
+  [engine-tables.md](engine-tables.md) "Tests".
 - `tests/unit/engine_tables`: the metadata layout against an independent
   computation, init and registration over a fake executor, caller slabs,
-  the forwarded ring, leases, engine file slots, internal completions and
-  MESSAGE delivery.
+  the forwarded ring, leases, engine file slots and failed clears,
+  internal completions and MESSAGE delivery.
 - `tests/unit/engine`: the public loop over the simulated executor. It
   covers routing order and kinds, attach (the pool's rule: one slab short,
   a second replica, a STOPPED one, the leases' share), entry and submit
   errors, refused events, the store's room (`test_room_first`), the bound on
   queued MESSAGEs (`test_queued_messages`),
   the INSTALL of a recovery (`test_image_*`), STATUS and the poll's flags,
-  groups, capture,
+  groups, capture, the stores' file slots,
   streams, busy attach and detach, prepare's order, stale completions,
   EXTERNAL handshakes, `vsr_io_run` (a refused submission offered again,
   the `refused` hook), a small ring, stream timers, redial,
@@ -728,10 +655,9 @@ finds nothing new.
 
 ## Known limits
 
-- The file-slot minimum is below what a replica can hold, and a log that
-  finds no slot keeps its store waiting (open/engine-file-slots-undercounted).
-- A failed slot clear leaves its file registered
-  (open/engine-failed-slot-clear).
+- At the file-slot minimum, the snapshot module's files can take the slots
+  a link's takeover or a stream needs
+  (open/engine-snapshot-files-share-slots).
 - The reserve does not cover slabs held past their purpose
   (open/engine-pool-reserve-held-slabs).
 - A replica attached again with more leases can find too few FREE slabs

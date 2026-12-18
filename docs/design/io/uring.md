@@ -98,8 +98,8 @@ one-entry ring and returns `-ENOSYS` when its feature bits lack a required
 one, else `-EINVAL`. `-ENOSYS` and `-EPERM` from setup (no io_uring, or
 io_uring disabled for the caller) pass through unchanged.
 
-The design relies directly on these kernel features: multishot accept and
-receive, provided-buffer rings with incremental consumption, zero-copy send
+The design relies directly on these kernel features: multishot receive,
+provided-buffer rings with incremental consumption, zero-copy send
 from registered buffers, vectored fixed-buffer disk reads and writes, the
 extended wait argument with a minimum wait, bind and listen as ring
 operations, direct descriptors and peek receives. It also uses vectored

@@ -7,6 +7,7 @@
 #include "io/crc32c.h"
 #include "io/deadline.h"
 #include "io/engine.h"
+#include "io/errors.h"
 #include "io/pool.h"
 #include "io/slots.h"
 #include "io/stream.h"
@@ -230,6 +231,7 @@ void vsr_io_links_init(struct vsr_io_links *links, void *memory, size_t size,
         links->listener_table[i].file_slot = LINK_NONE;
         links->listener_table[i].slot = LINK_NONE;
         links->listener_table[i].cancel = LINK_NONE;
+        links->listener_table[i].deadline = LINK_NONE;
     }
     for (uint32_t i = 0; i < VSR_IO_LINK_ORPHANS; ++i) {
         links->orphans[i] = -1;
@@ -2182,7 +2184,11 @@ static void node_link_wanted(struct vsr_io *io, uint32_t node_index)
 }
 
 /* An accepted raw descriptor becomes an inbound link in the handshake, or
- * is closed when no link is free or the engine is closing. */
+ * is parked in `orphans` for the next prepare to close when no link is free
+ * (a dial took the last entry since the ACCEPT was armed) or the engine is
+ * closing. Each listener has one ACCEPT in flight, armed only while no
+ * orphan waits, so `orphans` holds one descriptor per listener at most
+ * (decisions/one-accept-at-a-time). */
 static void listener_accepted(struct vsr_io *io, int fd)
 {
     struct vsr_io_links *links = &io->links;
@@ -2197,6 +2203,7 @@ static void listener_accepted(struct vsr_io *io, int fd)
             return;
         }
     }
+    LINKS_ASSERT(links->orphans_count < io->options.listen_count);
     for (uint32_t i = 0; i < VSR_IO_LINK_ORPHANS; ++i) {
         if (links->orphans[i] < 0) {
             links->orphans[i] = fd;
@@ -2204,9 +2211,7 @@ static void listener_accepted(struct vsr_io *io, int fd)
             return;
         }
     }
-    /* No room to remember it either: the descriptor leaks. A listener
-     * delivers at most a batch of accepts between two prepares, and the
-     * link table is sized for the peers, so this needs a flood. */
+    LINKS_ASSERT(false);
 }
 
 int vsr_io_links_adopt(struct vsr_io *io, int fd, uint64_t node, uint32_t flags)
@@ -2511,6 +2516,22 @@ void vsr_io_links_deadline(struct vsr_io *io, uint16_t kind, uint32_t index,
         node_want_dial(io, index);
         return;
     }
+    if (kind == VSR_IO_DEADLINE_LISTEN) {
+        struct vsr_io_listener *listener;
+
+        if (index >= io->options.listen_count || links->closing) {
+            return;
+        }
+        listener = &links->listener_table[index];
+        if (listener->state == VSR_IO_LISTENER_WAITING) {
+            /* The backoff is over: a new setup after a failed one, else
+             * the ACCEPT again on the same socket. */
+            listener->state = listener->file_slot == LINK_NONE
+                                  ? VSR_IO_LISTENER_SETUP
+                                  : VSR_IO_LISTENER_REARM;
+        }
+        return;
+    }
     if (kind == VSR_IO_DEADLINE_LINK && index < links->links_count) {
         struct vsr_io_link *link = &links->links[index];
 
@@ -2568,10 +2589,72 @@ static bool batch_room(const struct batch *batch, uint32_t records)
     return batch->capacity - batch->count >= records;
 }
 
-/* The listener chain: SOCKET (DIRECT into its file slot), BIND and LISTEN
- * skip their success completions; the multishot ACCEPT owns the slot. */
+/* Each listener parks at most one accepted descriptor. */
+_Static_assert(VSR_IO_LISTENERS_MAX <= VSR_IO_LINK_ORPHANS,
+               "an orphan per listener");
+
+/* The LISTEN slot's sub: what its one counted completion answers. */
+enum listen_record {
+    LISTEN_ACCEPT,       /* A lone ACCEPT. */
+    LISTEN_CHAIN_ACCEPT, /* The setup chain, ended by its first ACCEPT. */
+    LISTEN_CHAIN         /* The setup chain, ended by LISTEN. */
+};
+
+/* An ACCEPT may be armed: a link entry is free for what it accepts and no
+ * accepted descriptor waits in `orphans` for its CLOSE
+ * (decisions/one-accept-at-a-time). Prepare runs the listeners only once
+ * orphans_prepare has closed every orphan. */
+static bool listener_may_accept(const struct vsr_io *io)
+{
+    const struct vsr_io_links *links = &io->links;
+
+    LINKS_ASSERT(links->orphans_count == 0);
+    for (uint32_t i = 0; i < links->links_count; ++i) {
+        if (links->links[i].state == VSR_IO_LINK_FREE) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* A setup or an ACCEPT failed with a shortage or an environment errno: the
+ * retry waits the engine's backoff on the listener's LISTEN deadline, with
+ * nothing in flight, and an environment errno is shown meanwhile
+ * (decisions/one-accept-at-a-time). A setup chain's -ECANCELED outside
+ * shutdown, which no cancel of the engine's asked for, waits unshown. */
+static void listener_wait(struct vsr_io *io, uint32_t index, int32_t result)
+{
+    struct vsr_io_listener *listener = &io->links.listener_table[index];
+    uint64_t delay;
+
+    if (listener->attempts < UINT32_MAX) {
+        listener->attempts++;
+    }
+    if (result != -ECANCELED &&
+        vsr_io_errno_class(result) == VSR_IO_ERRNO_ENVIRONMENT) {
+        listener->waiting = -result;
+    }
+    delay = vsr_io_engine_backoff(io, listener->attempts);
+    if (delay > VSR_NO_DEADLINE - 1 - io->now) {
+        delay = VSR_NO_DEADLINE - 1 - io->now;
+    }
+    listener->state = VSR_IO_LISTENER_WAITING;
+    vsr_io_deadlines_arm(&io->deadlines, listener->deadline, io->now + delay);
+}
+
+/* A setup or an ACCEPT succeeded: the backoff starts over. */
+static void listener_succeeded(struct vsr_io_listener *listener)
+{
+    listener->attempts = 0;
+    listener->waiting = 0;
+}
+
+/* The listener chain: SOCKET (DIRECT into a new file slot), BIND and LISTEN,
+ * then the first ACCEPT when one may be armed; every record but the last
+ * skips its success completion. Without a free file slot the setup waits,
+ * as for -ENFILE. */
 static bool listener_prepare_setup(struct vsr_io *io, uint32_t index,
-                                   struct batch *batch)
+                                   struct batch *batch, bool accept)
 {
     struct vsr_io_listener *listener = &io->links.listener_table[index];
     const struct vsr_io_address *address = &io->options.listen[index];
@@ -2580,20 +2663,19 @@ static bool listener_prepare_setup(struct vsr_io *io, uint32_t index,
     struct vsr_io_sqe *sqe;
     uint64_t user_data;
 
-    if (!batch_room(batch, LINK_CHAIN_MAX)) {
+    if (!batch_room(batch, accept ? LINK_CHAIN_MAX : LINK_CHAIN_MAX - 1)) {
         return false;
     }
     if (listener->file_slot == LINK_NONE) {
         listener->file_slot = vsr_io_engine_slot_alloc(io);
         if (listener->file_slot == LINK_NONE) {
-            io->stats.failure = -ENFILE;
-            listener->state = VSR_IO_LISTENER_FREE;
-            io->links.listeners--;
+            listener_wait(io, index, -ENFILE);
             return true;
         }
     }
     listener->slot =
-        vsr_io_slots_alloc(&io->slots, VSR_IO_SLOT_LISTEN, 1, index, 0, 0);
+        vsr_io_slots_alloc(&io->slots, VSR_IO_SLOT_LISTEN, 1, index,
+                           accept ? LISTEN_CHAIN_ACCEPT : LISTEN_CHAIN, 0);
     if (listener->slot == LINK_NONE) {
         return false;
     }
@@ -2617,25 +2699,30 @@ static bool listener_prepare_setup(struct vsr_io *io, uint32_t index,
     batch->count++;
     sqe = batch_next(batch);
     sqe->opcode = VSR_IO_SQE_LISTEN;
-    sqe->flags =
-        VSR_IO_SQE_LINK | VSR_IO_SQE_SKIP_SUCCESS | VSR_IO_SQE_FIXED_FILE;
+    sqe->flags = VSR_IO_SQE_FIXED_FILE;
+    if (accept) {
+        sqe->flags |= VSR_IO_SQE_LINK | VSR_IO_SQE_SKIP_SUCCESS;
+    }
     sqe->fd = (int32_t)listener->file_slot;
     sqe->user_data = user_data;
     sqe->length = VSR_IO_LISTEN_BACKLOG;
     batch->count++;
-    sqe = batch_next(batch);
-    sqe->opcode = VSR_IO_SQE_ACCEPT;
-    sqe->flags = VSR_IO_SQE_FIXED_FILE;
-    sqe->fd = (int32_t)listener->file_slot;
-    sqe->user_data = user_data;
-    sqe->op_flags = VSR_IO_ACCEPT_MULTISHOT;
-    batch->count++;
-    listener->state = VSR_IO_LISTENER_ACTIVE;
+    if (accept) {
+        sqe = batch_next(batch);
+        sqe->opcode = VSR_IO_SQE_ACCEPT;
+        sqe->flags = VSR_IO_SQE_FIXED_FILE;
+        sqe->fd = (int32_t)listener->file_slot;
+        sqe->user_data = user_data;
+        batch->count++;
+    }
+    listener->state = VSR_IO_LISTENER_STARTING;
     return true;
 }
 
-static bool listener_prepare_rearm(struct vsr_io *io, uint32_t index,
-                                   struct batch *batch)
+/* One single-shot ACCEPT on the listening socket, on a LISTEN slot of its
+ * own. */
+static bool listener_prepare_accept(struct vsr_io *io, uint32_t index,
+                                    struct batch *batch)
 {
     struct vsr_io_listener *listener = &io->links.listener_table[index];
     struct vsr_io_sqe *sqe = batch_next(batch);
@@ -2643,8 +2730,8 @@ static bool listener_prepare_rearm(struct vsr_io *io, uint32_t index,
     if (sqe == NULL) {
         return false;
     }
-    listener->slot =
-        vsr_io_slots_alloc(&io->slots, VSR_IO_SLOT_LISTEN, 1, index, 0, 0);
+    listener->slot = vsr_io_slots_alloc(&io->slots, VSR_IO_SLOT_LISTEN, 1,
+                                        index, LISTEN_ACCEPT, 0);
     if (listener->slot == LINK_NONE) {
         return false;
     }
@@ -2652,9 +2739,8 @@ static bool listener_prepare_rearm(struct vsr_io *io, uint32_t index,
     sqe->flags = VSR_IO_SQE_FIXED_FILE;
     sqe->fd = (int32_t)listener->file_slot;
     sqe->user_data = vsr_io_slots_user_data(&io->slots, listener->slot);
-    sqe->op_flags = VSR_IO_ACCEPT_MULTISHOT;
     batch->count++;
-    listener->state = VSR_IO_LISTENER_ACTIVE;
+    listener->state = VSR_IO_LISTENER_ACCEPTING;
     return true;
 }
 
@@ -2708,18 +2794,24 @@ static void listener_try_free(struct vsr_io *io, uint32_t index)
     io->links.listeners--;
 }
 
+/* Runs after orphans_prepare, so an orphan its CLOSE took no longer holds
+ * the ACCEPTs back. */
 static bool listeners_prepare(struct vsr_io *io, struct batch *batch)
 {
+    bool accept = listener_may_accept(io);
+
     for (uint32_t i = 0; i < io->options.listen_count; ++i) {
         struct vsr_io_listener *listener = &io->links.listener_table[i];
         bool ok = true;
 
         switch (listener->state) {
         case VSR_IO_LISTENER_SETUP:
-            ok = listener_prepare_setup(io, i, batch);
+            ok = listener_prepare_setup(io, i, batch, accept);
             break;
         case VSR_IO_LISTENER_REARM:
-            ok = listener_prepare_rearm(io, i, batch);
+            if (accept) {
+                ok = listener_prepare_accept(io, i, batch);
+            }
             break;
         case VSR_IO_LISTENER_CANCEL:
             ok = listener_prepare_cancel(io, i, batch);
@@ -3161,7 +3253,7 @@ void vsr_io_links_prepare(struct vsr_io *io, struct vsr_io_sqe *sqes,
             links->links[i].recv_starved = false;
         }
     }
-    if (!listeners_prepare(io, &batch) || !orphans_prepare(io, &batch)) {
+    if (!orphans_prepare(io, &batch) || !listeners_prepare(io, &batch)) {
         *count = batch.count;
         return;
     }
@@ -3177,22 +3269,19 @@ void vsr_io_links_prepare(struct vsr_io *io, struct vsr_io_sqe *sqes,
  * Completions
  * ---------------------------------------------------------------------- */
 
+/* The one completion of a setup chain or an ACCEPT (`record`, enum
+ * listen_record), classified (decisions/one-accept-at-a-time). */
 static void listener_complete(struct vsr_io *io, uint32_t index,
-                              const struct vsr_io_cqe *cqe)
+                              uint32_t record, const struct vsr_io_cqe *cqe)
 {
     struct vsr_io_listener *listener = &io->links.listener_table[index];
-    bool more = (cqe->flags & VSR_IO_CQE_MORE) != 0;
+    int32_t result = cqe->result;
 
-    if (cqe->result >= 0) {
-        listener_accepted(io, cqe->result);
-    }
-    if (more) {
-        return;
-    }
-    /* The ACCEPT terminated: cancelled at shutdown, failed in setup (fatal,
-     * decisions/executor-contract-conformance), or ended by the ring; the last
-     * is re-armed. */
+    LINKS_ASSERT((cqe->flags & VSR_IO_CQE_MORE) == 0);
     listener->slot = LINK_NONE;
+    if (result >= 0 && record != LISTEN_CHAIN) {
+        listener_accepted(io, result);
+    }
     if (listener->state == VSR_IO_LISTENER_CLOSING ||
         listener->state == VSR_IO_LISTENER_CANCEL || io->links.closing) {
         if (listener->state == VSR_IO_LISTENER_CANCEL) {
@@ -3202,14 +3291,31 @@ static void listener_complete(struct vsr_io *io, uint32_t index,
         listener_try_free(io, index);
         return;
     }
-    if (cqe->result < 0 && cqe->result != -ECANCELED &&
-        cqe->result != -EMFILE && cqe->result != -ENFILE &&
-        cqe->result != -ECONNABORTED) {
-        io->stats.failure = cqe->result;
+    if (result >= 0) {
+        listener_succeeded(listener);
+        listener->state = VSR_IO_LISTENER_REARM;
+        return;
+    }
+    if (record == LISTEN_ACCEPT &&
+        (result == -ECANCELED || result == -ECONNABORTED)) {
+        /* A peer gone before its accept, or the ring's own cancel: armed
+         * again by the next prepare. */
+        listener->state = VSR_IO_LISTENER_REARM;
+        return;
+    }
+    if (result != -ECANCELED &&
+        vsr_io_errno_class(result) == VSR_IO_ERRNO_PROGRAMMING) {
+        io->stats.failure = result;
         listener->state = VSR_IO_LISTENER_CANCEL;
         return;
     }
-    listener->state = VSR_IO_LISTENER_REARM;
+    if (record != LISTEN_ACCEPT) {
+        /* Which record of the chain failed is unknown: the whole setup is
+         * made again, from a new SOCKET into a new file slot. */
+        vsr_io_engine_slot_clear(io, listener->file_slot);
+        listener->file_slot = LINK_NONE;
+    }
+    listener_wait(io, index, result);
 }
 
 /* The records on a link's connect slot: SOCKET, CONNECT, the EXTERNAL
@@ -3336,7 +3442,7 @@ void vsr_io_links_complete(struct vsr_io *io, uint32_t slot,
 
     if (kind == VSR_IO_SLOT_LISTEN) {
         vsr_io_slots_consumed(&io->slots, slot, more);
-        listener_complete(io, owner, cqe);
+        listener_complete(io, owner, sub, cqe);
         return;
     }
     if (kind == VSR_IO_SLOT_SHUTDOWN && sub != TEARDOWN_LINK) {
@@ -3406,12 +3512,31 @@ void vsr_io_links_shutdown(struct vsr_io *io)
     for (uint32_t i = 0; i < io->options.listen_count; ++i) {
         struct vsr_io_listener *listener = &links->listener_table[i];
 
+        vsr_io_deadlines_arm(&io->deadlines, listener->deadline,
+                             VSR_NO_DEADLINE);
         switch (listener->state) {
         case VSR_IO_LISTENER_SETUP:
+            /* A file slot taken for a chain that never went out holds no
+             * file. */
+            if (listener->file_slot != LINK_NONE) {
+                vsr_io_engine_slot_free(io, listener->file_slot);
+                listener->file_slot = LINK_NONE;
+            }
             listener->state = VSR_IO_LISTENER_FREE;
             links->listeners--;
             break;
-        case VSR_IO_LISTENER_ACTIVE:
+        case VSR_IO_LISTENER_WAITING:
+            if (listener->file_slot == LINK_NONE) {
+                /* A failed setup's wait: its slot is already cleared. */
+                listener->state = VSR_IO_LISTENER_FREE;
+                links->listeners--;
+                break;
+            }
+            /* An ACCEPT's wait: the listening socket is closed. */
+            listener->state = VSR_IO_LISTENER_CANCEL;
+            break;
+        case VSR_IO_LISTENER_STARTING:
+        case VSR_IO_LISTENER_ACCEPTING:
         case VSR_IO_LISTENER_REARM:
             listener->state = VSR_IO_LISTENER_CANCEL;
             break;
