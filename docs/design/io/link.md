@@ -2,7 +2,7 @@
 
 Covers: `src/io/link.c`, `src/io/link.h`
 Contract: `include/vsr-io.h`
-Tests: `tests/unit/link.c`, `tests/integration/engine.c`
+Tests: `tests/unit/link.c`, `tests/integration/engine.c`, `tests/integration/kernel_refusals.c`
 
 ## Purpose
 
@@ -240,7 +240,7 @@ Once a fault ends, a wanted node with an address is linked again within
 `dial_timeout_ns + (connect_backoff_ns << 4)` plus one fault-free dial's
 round trips: a dial in flight when the fault ends fails within the dial
 timeout, the next waits at most the capped backoff, and that one meets no
-fault (`test_dial_recovery`).
+fault (`test_dial_recovery`; over real engines, `kernel_refusals`).
 
 ### TRUSTED handshake
 
@@ -614,6 +614,9 @@ sockets, and checks records, completions and pool references:
 `tests/integration/engine.c` runs the module inside real engines: its
 `test_queue_full` checks the paced eviction, and `test_listener_faults` a
 node whose listener fails for a while in a running group.
+`tests/integration/kernel_refusals.c` fails the module's records with each
+shortage and environment errno, and measures how soon every node is linked
+again once the dial side, the listeners or the network stop failing.
 `tests/integration/streams.c` (`test_burst`) checks a stream link's held runs and pause, and
 `tests/integration/executor_conformance.c` the `AF_UNIX` zero-copy refusal
 on both executors.

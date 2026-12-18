@@ -2,7 +2,7 @@
 
 Covers: `src/io/engine.c`, `src/io/engine.h`, `src/io/loop.c`, `src/io/replica.c`, `src/io/pool.c`, `src/io/pool.h`, `src/io/slots.c`, `src/io/slots.h`, `src/io/deadline.c`, `src/io/deadline.h`, `src/io/errors.h`
 Contract: `include/vsr-io.h`
-Tests: `tests/unit/engine.c`, `tests/unit/engine_tables.c`, `tests/unit/pool.c`, `tests/unit/slots.c`, `tests/unit/deadline.c`, `tests/integration/engine.c`
+Tests: `tests/unit/engine.c`, `tests/unit/engine_tables.c`, `tests/unit/pool.c`, `tests/unit/slots.c`, `tests/unit/deadline.c`, `tests/integration/engine.c`, `tests/integration/kernel_refusals.c`
 
 ## Purpose
 
@@ -652,6 +652,14 @@ finds nothing new.
   log cache while the tail ring wraps, full node queues, a learner down, a
   backup down for several batches of commits, write errors and two groups on
   one set of engines, each checked against the cluster's history.
+- `tests/integration/kernel_refusals`: the sweep of
+  decisions/errno-classes over a group of three engines. Each errno of the
+  shortage and environment lists fails the link, listener and slot-clear
+  records of every node for a span, then refuses the submissions of one
+  node and of every node; no engine stops, `waiting` never shows a
+  shortage, and the group answers again. Links come back within the bound
+  of [link.md](link.md) "Dialing and LINK_WANTED", and a programming errno
+  on a listener's setup stops its engine.
 
 ## Known limits
 

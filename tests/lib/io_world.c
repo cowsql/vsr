@@ -221,8 +221,30 @@ static void hook_random(void *ctx, void *bytes, size_t size)
     h->inner.ops->random(h->inner.ctx, bytes, size);
 }
 
+/* IOW_FAIL_CHAINED: the record is rewritten so that the kernel refuses it
+ * before it does anything (no buffer selected, no byte moved, no descriptor
+ * made), and cancels the rest of its LINK chain. */
+static void fail_in_kernel(struct vsr_io_sqe *sqe)
+{
+    switch (sqe->opcode) {
+    case VSR_IO_SQE_FILES_UPDATE:
+        sqe->offset = UINT64_C(0xFFFFFF); /* Beyond any table: -EINVAL. */
+        break;
+    case VSR_IO_SQE_SOCKET:
+        sqe->length = 0xFFFFu; /* No such family: -EAFNOSUPPORT. */
+        break;
+    case VSR_IO_SQE_CANCEL:
+        CHECK((sqe->op_flags & VSR_IO_CANCEL_BY_FD) == 0);
+        sqe->offset = 0; /* No record has user_data 0: -ENOENT. */
+        break;
+    default:
+        sqe->fd = -1; /* No descriptor, fixed or not: -EBADF. */
+        break;
+    }
+}
+
 /* The batch reaches the inner executor whole and in place (a rewritten
- * FILES_UPDATE keeps its position), so its *taken is the caller's. */
+ * record keeps its position), so its *taken is the caller's. */
 static int hook_pass(struct iow_hook *h, const struct vsr_io_sqe *sqes,
                      uint32_t count, uint32_t *taken, uint32_t want,
                      uint64_t min_wait_ns, uint64_t deadline_ns)
@@ -247,15 +269,12 @@ static int hook_pass(struct iow_hook *h, const struct vsr_io_sqe *sqes,
             h->marks[h->marks_count].result = rule->result;
             h->marks_count++;
             if (rule->action == IOW_FAIL_CHAINED) {
-                CHECK(sqes[i].opcode == VSR_IO_SQE_FILES_UPDATE);
                 CHECK(count <= sizeof(h->batch) / sizeof(h->batch[0]));
                 if (out == sqes) {
                     memcpy(h->batch, sqes, (size_t)count * sizeof(*sqes));
                     out = h->batch;
                 }
-                /* Beyond any table: the kernel fails it (-EINVAL) and
-                 * cancels the rest of its chain. */
-                h->batch[i].offset = UINT64_C(0xFFFFFF);
+                fail_in_kernel(&h->batch[i]);
             }
             break;
         }
@@ -354,9 +373,12 @@ static uint32_t hook_reap(void *ctx, struct vsr_io_cqe *cqes, uint32_t capacity)
                 }
                 break;
             case IOW_FAIL_CHAINED:
-                /* Its own completion; the chain's cancelled records share
-                 * the user_data and pass. */
-                cqe.result = mark->result;
+                /* Its own completion. A record of the chain that a failed
+                 * one before it cancelled never ran: its -ECANCELED passes,
+                 * marked or not. */
+                if (cqe.result != -ECANCELED) {
+                    cqe.result = mark->result;
+                }
                 mark_drop(h, mark);
                 break;
             case IOW_HOLD:
@@ -2540,6 +2562,9 @@ bool iow_round(void)
         if (iow.backend == IOW_SIM ? node_ready(n) : n->open) {
             iow_iterate(n);
             ran = true;
+            if (iow.iterated != NULL) {
+                iow.iterated(n);
+            }
         }
         if (iow.watch.halted) {
             return true;

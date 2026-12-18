@@ -290,8 +290,11 @@ clusters, 4096 reply records and eight streams per node and role.
   working directory, which `iow_close` removes, and real time.
 - *Executor stack*, from the engine down: `pure_executor`, armed around
   the engine calls above (W5); a hook that applies the test's
-  targeted rules (fail a matched record, make it fail in the kernel so its
-  LINK chain is cancelled, or hold its completions and release them in
+  targeted rules (fail a matched record's completions; make it fail in the
+  kernel before it runs, so that it takes no buffer, moves no byte and
+  cancels its LINK chain, by giving it no descriptor, a `SOCKET` no
+  family, a `CANCEL` no target or a `FILES_UPDATE` a slot beyond the
+  table; or hold its completions and release them in
   order or newest first) and can refuse the engine's submissions with an
   errno until the test clears it (`iow_fail_submit`), each refused call
   first taking a prefix the test sets, rounded up to a LINK chain's end,
@@ -336,7 +339,9 @@ clusters, 4096 reply records and eight streams per node and role.
   A programming errno aborts the test.
 - *Helpers* open groups, commit requests, reconfigure, and run the loop
   until a predicate holds or a span of world time passes (20 s for the
-  group helpers, which then dump the nodes and abort). `IOW_TRACE=1` prints
+  group helpers, which then dump the nodes and abort). A test may look at
+  each node right after each of its iterations (`iow.iterated`), to check
+  what must hold at every moment. `IOW_TRACE=1` prints
   the simulation's trace and every iteration; on a failure `iow_dump_node` prints an engine's state.
 
 ## Failure handling

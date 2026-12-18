@@ -12,8 +12,8 @@
 
 /*
  * A world of engines for the integration tests (tests/integration/engine,
- * streams, snapshots, crash_points, restart, log_room, full_disk, uring_faults)
- * and tests/regression/compare_load_order
+ * streams, snapshots, crash_points, restart, log_room, full_disk, uring_faults,
+ * kernel_refusals) and tests/regression/compare_load_order
  * (docs/design/harnesses.md): up to IOW_NODES nodes, each one process-like
  * engine (struct vsr_io) over its own executor, running real cores
  * (vsr_init) with real stores, driven through vsr-io.h's public loop
@@ -261,10 +261,13 @@ struct iow_sstream {
  * applies to the completions of the records it marked. */
 enum iow_action {
     IOW_FAIL,         /* Every completion of the record carries `result`. */
-    IOW_FAIL_CHAINED, /* The record is made to fail in the kernel (a
-                         FILES_UPDATE beyond the table), so its LINK chain
+    IOW_FAIL_CHAINED, /* The record is made to fail in the kernel before
+                         it does anything (a FILES_UPDATE beyond the table,
+                         a SOCKET of no family, a CANCEL of no record, any
+                         other record on descriptor -1), so its LINK chain
                          is cancelled as a real failure's is; its own
-                         completion then carries `result`. */
+                         completion then carries `result`, but a record
+                         its chain cancelled keeps -ECANCELED. */
     IOW_HOLD          /* Completions kept until iow_release_held. */
 };
 
@@ -390,6 +393,10 @@ typedef bool (*iow_event)(void *ctx, const struct vsr_sim_trace_event *event);
 typedef void (*iow_reply)(struct iow_app *app, uint64_t route,
                           const struct vsr_reply *reply);
 
+/* Sees a node right after each of its iterations in iow_round, so a test can
+ * check what must hold at every moment (an engine's stats). */
+typedef void (*iow_iterated)(struct iow_node *n);
+
 struct iow_watch {
     iow_event event; /* NULL: off. */
     void *ctx;
@@ -436,7 +443,8 @@ struct iow_world {
     uint64_t rounds;
     bool trace;
     struct iow_watch watch;
-    iow_reply reply; /* NULL: none. */
+    iow_reply reply;       /* NULL: none. */
+    iow_iterated iterated; /* NULL: none. */
 };
 
 extern struct iow_world iow;
