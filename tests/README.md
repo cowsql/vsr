@@ -221,10 +221,13 @@ it doesn't take is refused with exit status 2. From a build directory:
 ./tests/fuzzy/iocluster 1 1 200 quiet 1 100
 ```
 
-Without arguments it runs what `make check` runs: seeds 1, 3, 12 and 14
-under profile 0, then under profile 149 (warm start, partitions, disks and
-network faults), 200 actions each, within a minute on one core. One seed's
-trace
+Without arguments it runs what `make check` runs: seeds 3, 11 and 12
+under profile 2, then under profile 151 (warm start, extreme sizes,
+partitions, disks and network faults), 200 actions each, within a minute on
+one core. Flag 2 draws the block
+size, the slab size and commands up to the largest one slab carries, and in
+one seed in four the smallest log, write-behind and limits that attach; its
+header line `extremes:` names them. One seed's trace
 is the same, byte for byte, at every run.
 
 The primary that applies nothing until every member was sent the commitment
