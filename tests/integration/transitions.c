@@ -517,7 +517,10 @@ static void late_offer(enum origin origin)
 /* Pins that a source's death still ends the transfer, by the lagging
  * replica's own timer, and that the survivors go on in a later view. The
  * primary dies while a chunk request is out, or while a chunk's STORE is
- * held. A heartbeat of a later view does not stand in for the source. */
+ * held. A heartbeat of a later view does not stand in for the source. The
+ * STORE is held for longer than the view timeout: the replica waits for its
+ * disk and elects no one until the STORE completes, and its timer then acts at
+ * once (decisions/stuck-disk-stands-aside). */
 static void dead_source(enum held held)
 {
     struct group group = lagging_group(3, FEW, 1, false);
@@ -535,18 +538,23 @@ static void dead_source(enum held held)
     mem_node_crash(group.nodes[0]);
     /* The other survivor's election would move the lagging replica too, so
      * nothing reaches it until it has left the view by itself. */
-    const uint64_t crashed = now;
+    uint64_t limit = now + VIEW_TIMEOUT;
     const struct vsr_message later = {{1, 1},         0, 1, 2,
                                       VSR_MSG_COMMIT, 0, 0, NULL};
     const struct vsr_event heartbeat = {VSR_EVENT_MESSAGE, VSR_IO_OK, 0, &later,
                                         1};
     while (status(lagging(&group)).view == 0) {
-        CHECK(now <= crashed + VIEW_TIMEOUT);
+        if (now > limit && group.held != HOLD_NOTHING) {
+            CHECK((status(lagging(&group)).waiting & VSR_WAITING_STORE) != 0);
+            group.held = HOLD_NOTHING;
+            limit = now + TICK;
+        }
+        CHECK(now <= limit);
         CHECK(mem_node_event(lagging(&group), &heartbeat).consumed == 1);
         tick(&group, &now, ALONE);
     }
-    CHECK(holding(&group) == (held != HOLD_NOTHING));
-    group.held = HOLD_NOTHING;
+    /* Its timer ran out while its STORE was held. */
+    CHECK(group.held == HOLD_NOTHING && !holding(&group));
     converge(&group, now, FEW);
     const uint64_t view = status(group.nodes[1]).view;
     CHECK(view > 0);

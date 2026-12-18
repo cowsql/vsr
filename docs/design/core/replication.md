@@ -2,7 +2,7 @@
 
 Covers: `src/protocol.c`, `src/protocol.h`
 Contract: `include/vsr.h`; docs/design/model.md "Replication and recovery", "Storage and application state", "Client and read semantics", "Memory, scheduling, and failure"; docs/protocol.md "Authority and quorums", "Preparation and view change", "Restart and persistence"; docs/vsr-api.md "Driving the core", "Requests, replies, and reads", "Indexed storage"
-Tests: `tests/unit/inline_members.c`, `tests/integration/replication.c`, `tests/integration/normal_contract.c`, `tests/integration/clients.c`, `tests/integration/room.c`, `tests/integration/failures.c`, `tests/integration/lifecycle.c`, `tests/regression/lagging_reload.c`, `tests/regression/load_across_epochs.c`, `tests/regression/pressure_reload.c`, `tests/regression/trim_resend.c`, `tests/regression/reply_restore.c`, `tests/regression/restore_client_load.c`, `tests/regression/view_change_minimum.c`, `tests/regression/dead_backup_apply.c`, `tests/regression/stuck_backup_messages.c`, `tests/regression/waiting_status.c`, `tests/fuzzy/cluster.c`
+Tests: `tests/unit/inline_members.c`, `tests/integration/replication.c`, `tests/integration/normal_contract.c`, `tests/integration/clients.c`, `tests/integration/room.c`, `tests/integration/failures.c`, `tests/integration/lifecycle.c`, `tests/regression/lagging_reload.c`, `tests/regression/load_across_epochs.c`, `tests/regression/pressure_reload.c`, `tests/regression/trim_resend.c`, `tests/regression/reply_restore.c`, `tests/regression/restore_client_load.c`, `tests/regression/view_change_minimum.c`, `tests/regression/dead_backup_apply.c`, `tests/regression/stuck_backup_messages.c`, `tests/regression/waiting_status.c`, `tests/regression/stuck_disk.c`, `tests/fuzzy/cluster.c`
 
 ## Purpose
 
@@ -99,7 +99,8 @@ rules in [docs/vsr-api.md](../../vsr-api.md) "Indexed storage".
    epoch, no hard-state change pending, and the last HARD_STATE safe.
 10. **Only a ready full primary proposes, and nothing follows a boundary.** A
     proposal (a request or a no-op) needs readiness, the primary's identity,
-    the FULL role and a free or stored slot at `log_end`. No proposal follows
+    the FULL role, no waiting flag set ("Standing aside") and a free or stored
+    slot at `log_end`. No proposal follows
     a RECONFIGURE of the current epoch in the log (`proposed_boundary`), even
     when its slot has been evicted.
 11. **Application is ordered and serialized.** Only a FULL member applies.
@@ -203,13 +204,20 @@ whose next entry is `max(sent, prepared) + 1`:
   `stable_commit` capped at the batch's last entry. If the first entry is
   not cached, it loads from there up to `stable_end` and holds the cursor on
   that peer until the load completes
-  ([decisions/log-load-serves-its-peer-first](../decisions/log-load-serves-its-peer-first.md));
-  if that load is refused, it moves to the next peer. If only an operation
-  slot is missing, the cursor stays on that peer.
+  ([decisions/log-load-serves-its-peer-first](../decisions/log-load-serves-its-peer-first.md)).
+  While that load is out, or when it can't be issued, the peer gets a COMMIT
+  heartbeat instead, if its heartbeat is due or it has not been sent that
+  number: the lesser of `stable_commit` and the peer's `prepared`, which the
+  peer holds, so it sees no gap and its election timer is renewed. If only an
+  operation slot is missing, the cursor stays on that peer.
 - Otherwise, if the peer's heartbeat is due or it has not been sent the
   current `stable_commit`, it sends COMMIT. A peer acknowledged below
   `readable_begin` thus receives a COMMIT beyond its history and catches up
   through state transfer.
+
+A primary that waits for its disk sends neither ("Standing aside"), so a
+primary whose LOAD of a peer's entries hangs is replaced once that LOAD is
+`view_timeout_ns` old.
 
 While a boundary waits to be announced, the choice is narrower ("Commit
 notification").
@@ -357,7 +365,26 @@ onset costs constant time:
 In FAILED, STOPPING, STOPPED and RETIRED, and once quiesced, the flags are 0
 and `room_since` and `quorum_since` are reset. `vsr_protocol_aside` says
 whether STORE, LOAD or ROOM is set; modules read it and the flags, and none
-recomputes them. Nothing in this module acts on them.
+recomputes them.
+
+### Standing aside
+
+A NORMAL primary acts on the flags
+([decisions/stuck-disk-stands-aside](../decisions/stuck-disk-stands-aside.md)):
+
+- While it waits for its disk (`vsr_protocol_aside`) it falls silent:
+  `network_poll` sends no PREPARE or COMMIT, and the transition module no
+  START_VIEW. Its backups elect after their view timeout; it stays in its view
+  and state, and leads again once the wait ends if it still is the view's
+  primary. A backup that waits still acknowledges what it stores.
+- While it waits for its disk or for its quorum (QUORUM), it proposes nothing
+  (invariant 10), no-ops included, and answers `VSR_REPLY_BUSY` to each new
+  request, to a route in DECIDE that would propose or wait for an entry already
+  in the log, and to a route in WAIT whose op its stored results don't yet
+  cover. A route whose LOAD is out keeps waiting for it; a client query is
+  answered as before ([requests.md](requests.md) "Client routes"). Waiting for
+  its quorum alone, it goes on sending PREPAREs and heartbeats: its backups may
+  be the ones that can't store, and they elect no one.
 
 ### Emission and sends
 
@@ -543,6 +570,13 @@ commitment is inconsistent storage.
 - `tests/regression/waiting_status.c`: each waiting flag's onset, deadline,
   `STATE_CHANGED` and end, in both durability modes, and the states that
   report none.
+- `tests/regression/stuck_disk.c`: "Standing aside", in both durability
+  modes: a primary whose STOREs or client LOAD are held falls silent and
+  answers BUSY, every member's STOREs held, a primary that waits for its
+  quorum answers BUSY and goes on sending, and a lagging backup gets COMMITs
+  it holds while its entries load. Over the simulation,
+  `tests/integration/full_disk.c` (`reads`) keeps the views still while the
+  primary can't read.
 - `tests/fuzzy/cluster.c`: seeded and fuzzed clusters under faults, with the
   memory host's convergence and storage oracles.
 

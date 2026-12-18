@@ -241,7 +241,8 @@ bool vsr_protocol_entry_room(const struct vsr *v, uint32_t count);
 bool vsr_protocol_short(const struct vsr *v);
 /* Whether the primary is expected to send the entries past log_end again. */
 bool vsr_protocol_cut(const struct vsr *v);
-/* stuck-disk.md 2.1: STORE, LOAD or ROOM is set in v->status.waiting. */
+/* STORE, LOAD or ROOM is set in v->status.waiting: the replica stands aside
+ * (decisions/stuck-disk-stands-aside). */
 bool vsr_protocol_aside(const struct vsr *v);
 /* The checkpoint module reports a CAPTURE that failed or a SNAPSHOT_SYNC that
  * ended RETRY, and each checkpoint it publishes, for VSR_WAITING_ROOM. */

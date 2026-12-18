@@ -839,11 +839,22 @@ bool vsr_protocol_ready(const struct vsr *v)
            p->safe_sequence >= p->hard_sequence;
 }
 
+/* A NORMAL primary that waits for its disk or for its quorum proposes nothing
+ * and answers BUSY to what would wait for a proposal or its commitment
+ * (decisions/stuck-disk-stands-aside). */
+static bool turns_away(const struct vsr *v)
+{
+    return v->status.state == VSR_STATE_NORMAL &&
+           v->status.primary == v->options.replica &&
+           (vsr_protocol_aside(v) ||
+            (v->status.waiting & VSR_WAITING_QUORUM) != 0);
+}
+
 static bool proposal_room(struct vsr *v)
 {
     struct vsr_protocol *p = vsr_protocol(v);
     if (!vsr_protocol_ready(v) || v->status.primary != v->options.replica ||
-        v->status.role != VSR_MEMBER_FULL)
+        v->status.role != VSR_MEMBER_FULL || turns_away(v))
         return false;
     if (p->log_end >= UINT64_MAX - 1) {
         vsr_fail(v, VSR_FAILURE_EXHAUSTED, NULL, VSR_IO_OK);
@@ -946,7 +957,7 @@ static int request_event(struct vsr *v, const struct vsr_event *event,
     else if (v->status.role == VSR_MEMBER_WITNESS ||
              (!query && v->status.primary != v->options.replica))
         route_reply(r, VSR_REPLY_NOT_PRIMARY);
-    else if (v->status.state != VSR_STATE_NORMAL)
+    else if (v->status.state != VSR_STATE_NORMAL || (!query && turns_away(v)))
         route_reply(r, VSR_REPLY_BUSY);
     return VSR_OK;
 }
@@ -1059,6 +1070,10 @@ static bool decide_route(struct vsr *v, struct vsr_route *r)
                 return true;
             }
         }
+        if (turns_away(v)) {
+            route_reply(r, VSR_REPLY_BUSY);
+            return true;
+        }
         r->op = latest_op;
         r->state = VSR_ROUTE_WAIT;
     } else if (latest > r->completed.request.number) {
@@ -1082,6 +1097,8 @@ static bool decide_route(struct vsr *v, struct vsr_route *r)
         route_reply(r, VSR_REPLY_INVALID);
     } else if (latest == 0 && !another_client(v)) {
         route_reply(r, VSR_REPLY_LIMIT);
+    } else if (turns_away(v)) {
+        route_reply(r, VSR_REPLY_BUSY);
     } else {
         if (!proposal_room(v))
             return false;
@@ -1160,6 +1177,10 @@ static bool routes_poll(struct vsr *v)
             }
             if (r->op <= p->clients_stored) {
                 r->state = VSR_ROUTE_CLIENT;
+                return true;
+            }
+            if (turns_away(v)) {
+                route_reply(r, VSR_REPLY_BUSY);
                 return true;
             }
             break;
@@ -1243,6 +1264,48 @@ static uint32_t prepare_count(struct vsr *v, uint64_t first)
     return count;
 }
 
+/* Sends peer i a PREPARE of the cached entries from first. */
+static bool send_prepare(struct vsr *v, uint32_t i, uint64_t first)
+{
+    struct vsr_protocol *p = vsr_protocol(v);
+    struct vsr_peer *peer = &p->peers[i];
+    struct vsr_operation *op =
+        vsr_operation_acquire(v, VSR_OP_SEND, peer->id, VSR_TAG_SEND, 0);
+    if (op == NULL) {
+        /* Only an operation slot is missing. Keep the cursor here so that a
+         * freed slot sends the cached entries rather than loading another
+         * peer's, whose reservation would evict them under pressure before
+         * they were ever sent. */
+        p->peer_cursor = i;
+        return false;
+    }
+    uint32_t count = 0;
+    uint32_t maximum = prepare_count(v, first);
+    while (count < maximum) {
+        const struct vsr_log_slot *s = vsr_protocol_log_find(v, first + count);
+        if (!vsr_operation_hold(v, op, s->lease))
+            break;
+        p->batch[count++] = s->entry;
+    }
+    struct vsr_prepare prepare = {{p->batch, count, 0}, p->stable_commit};
+    if (prepare.committed >= first + count)
+        prepare.committed = first + count - 1;
+    struct vsr_message message = {v->options.cluster, v->status.epoch,
+                                  v->status.view,     v->options.replica,
+                                  VSR_MSG_PREPARE,    0,
+                                  first + count - 1,  &prepare};
+    if (count == 0 || vsr_operation_copy(op, &message) != VSR_OK) {
+        vsr_operation_abort(v, op);
+        return false;
+    }
+    peer->sent = message.number;
+    peer->commit_sent = prepare.committed;
+    peer->sending = true;
+    peer->retry_at = vsr_after(v, v->options.retry_ns);
+    vsr_operation_publish(v, op);
+    return true;
+}
+
 /* While a boundary waits to be announced, a PREPARE is sent only if it carries
  * the whole commitment, and nothing is loaded for one: a lagging or dead peer
  * would otherwise get batch after batch that ends below it. */
@@ -1265,6 +1328,10 @@ static bool network_poll(struct vsr *v, bool boundary)
         }
         return false;
     }
+    /* A primary that waits for its disk falls silent, so its backups elect
+     * (decisions/stuck-disk-stands-aside). */
+    if (vsr_protocol_aside(v))
+        return false;
     for (uint32_t n = 0; n < p->current.count; ++n) {
         uint32_t i = p->peer_cursor;
         p->peer_cursor = i + 1 == p->current.count ? 0 : i + 1;
@@ -1273,71 +1340,39 @@ static bool network_poll(struct vsr *v, bool boundary)
             continue;
         uint64_t first =
             (peer->sent > peer->prepared ? peer->sent : peer->prepared) + 1;
+        uint64_t number = p->stable_commit;
         /* PREPARE can only resume from the retained log. A peer acknowledged
          * below it falls through to COMMIT: the commit number is beyond its
          * history, so it discovers an offer and fetches state instead. */
         if (first < p->stable_end && first >= p->readable_begin &&
             (!boundary || first + prepare_count(v, first) > p->stable_commit)) {
-            struct vsr_log_slot *s = vsr_protocol_log_find(v, first);
-            if (s == NULL) {
-                if (vsr_protocol_load_log(v, first, p->stable_end)) {
-                    /* Serve this peer first once its entries arrive. A small
-                     * cache cannot hold every lagging peer's next entry at
-                     * once; rotating past it would evict the loaded entry
-                     * for another peer's load before it is ever sent. Polls
-                     * that run while the load is outstanding rotate past
-                     * this peer, so the completion restores the cursor. */
-                    p->peer_cursor = i;
-                    p->load_peer = i;
-                    return true;
-                }
-                continue;
-            }
-            struct vsr_operation *op = vsr_operation_acquire(
-                v, VSR_OP_SEND, peer->id, VSR_TAG_SEND, 0);
-            if (op == NULL) {
-                /* Only an operation slot is missing. Keep the cursor here so
-                 * that a freed slot sends the cached entries rather than
-                 * loading another peer's, whose reservation would evict them
-                 * under pressure before they were ever sent. */
+            if (vsr_protocol_log_find(v, first) != NULL)
+                return send_prepare(v, i, first);
+            if (vsr_protocol_load_log(v, first, p->stable_end)) {
+                /* Serve this peer first once its entries arrive. A small
+                 * cache cannot hold every lagging peer's next entry at once;
+                 * rotating past it would evict the loaded entry for another
+                 * peer's load before it is ever sent. Polls that run while
+                 * the load is outstanding rotate past this peer, so the
+                 * completion restores the cursor. */
                 p->peer_cursor = i;
-                return false;
+                p->load_peer = i;
+                return true;
             }
-            uint32_t count = 0;
-            uint32_t maximum = prepare_count(v, first);
-            while (count < maximum) {
-                s = vsr_protocol_log_find(v, first + count);
-                if (!vsr_operation_hold(v, op, s->lease))
-                    break;
-                p->batch[count++] = s->entry;
-            }
-            struct vsr_prepare prepare = {{p->batch, count, 0},
-                                          p->stable_commit};
-            if (prepare.committed >= first + count)
-                prepare.committed = first + count - 1;
-            struct vsr_message message = {
-                v->options.cluster, v->status.epoch, v->status.view,
-                v->options.replica, VSR_MSG_PREPARE, 0,
-                first + count - 1,  &prepare};
-            if (count == 0 || vsr_operation_copy(op, &message) != VSR_OK) {
-                vsr_operation_abort(v, op);
-                return false;
-            }
-            peer->sent = message.number;
-            peer->commit_sent = prepare.committed;
-            peer->sending = true;
-            peer->retry_at = vsr_after(v, v->options.retry_ns);
-            vsr_operation_publish(v, op);
-            return true;
+            /* Its entries load, or can't be loaded yet: the heartbeat goes on
+             * with what the peer holds, so it sees no gap and doesn't elect
+             * (decisions/stuck-disk-stands-aside). */
+            if (peer->prepared < number)
+                number = peer->prepared;
         }
-        if (peer->heartbeat || peer->commit_sent < p->stable_commit) {
-            if (!vsr_protocol_send(v, peer->id, VSR_MSG_COMMIT,
-                                   p->stable_commit, NULL, VSR_INDEX_NONE)) {
+        if (peer->heartbeat || peer->commit_sent < number) {
+            if (!vsr_protocol_send(v, peer->id, VSR_MSG_COMMIT, number, NULL,
+                                   VSR_INDEX_NONE)) {
                 p->peer_cursor = i;
                 return false;
             }
             peer->heartbeat = false;
-            peer->commit_sent = p->stable_commit;
+            peer->commit_sent = number;
             peer->sending = true;
             return true;
         }
@@ -2116,7 +2151,8 @@ static void waiting_onsets(const struct vsr *v, uint64_t onsets[WAITING_KINDS])
     onsets[3] = waiting_onset(v, p->quorum_since);
 }
 
-/* stuck-disk.md 2.1. A replica that does no protocol work waits for nothing. */
+/* Sets v->status.waiting (docs/vsr-api.md). A replica that does no protocol
+ * work waits for nothing. */
 void vsr_protocol_waiting(struct vsr *v)
 {
     struct vsr_protocol *p = vsr_protocol(v);

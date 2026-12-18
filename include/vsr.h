@@ -829,7 +829,9 @@ struct vsr_failure {
  * lasted view_timeout_ns. A flag is set at the first poll or TIME at or past
  * its onset and cleared as soon as its cause is gone; while the onset is ahead
  * and its cause holds, it is a deadline of the step. STORE, LOAD and ROOM say
- * that the replica waits for its disk.
+ * that the replica waits for its disk: it then stands aside, and a primary
+ * that waits for its disk or its quorum answers BUSY (docs/protocol.md
+ * "Preparation and view change").
  */
 enum vsr_waiting {
     VSR_WAITING_STORE = 1u << 0, /* The oldest STORE emitted is not yet safe

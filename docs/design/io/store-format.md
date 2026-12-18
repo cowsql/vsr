@@ -749,7 +749,10 @@ ahead of need ([store-room.md](store-room.md)).
   (open/store-client-equal-number-op-only).
 - A RECLAIM far ahead of the SYNCs is flushed for only once the log has no
   room (open/store-reclaim-flush-cadence).
-- Records of a member that can't take a checkpoint or move its tail can
-  still fill its log (open/store-views-fill-log).
+- A member that can't take a checkpoint or move its tail stores a hard state
+  for each view it goes to, and so fills its log if its group changes views
+  often enough meanwhile. It calls for none itself while it can't read
+  (decisions/stuck-disk-stands-aside), and one cut off goes at most one view on
+  (decisions/view-called-by-quorum).
 - Media corruption of the last flushed records, before their floor reaches
   the media, reads as a torn tail (the residual of decisions/durable-floor).

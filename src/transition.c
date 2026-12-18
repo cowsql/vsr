@@ -1706,7 +1706,11 @@ static bool view_poll(struct vsr *v)
 {
     struct vsr_protocol *p = vsr_protocol(v);
     struct vsr_transition *t = transition(v);
-    if (t->target.active || t->round != ROUND_VIEW || !hard_safe(v))
+    /* A member that waits for its disk calls and votes in no view change; it
+     * still records the calls it receives (decisions/stuck-disk-stands-aside).
+     */
+    if (t->target.active || t->round != ROUND_VIEW || !hard_safe(v) ||
+        vsr_protocol_aside(v))
         return false;
     if (t->retry_at == VSR_NO_DEADLINE && v->time_set)
         t->retry_at = v->now;
@@ -1920,6 +1924,7 @@ static bool round_retries(const struct vsr *v)
         return false;
     switch (t->round) {
     case ROUND_VIEW:
+        return hard_safe(v) && !vsr_protocol_aside(v);
     case ROUND_RECOVERY:
         return hard_safe(v);
     case ROUND_CATCHUP:
@@ -1935,10 +1940,14 @@ static bool round_retries(const struct vsr *v)
 
 /* A catch-up, and a transfer after a view change, elect at any time; a view
  * round that has selected nothing elects once its hard state is safe. A view
- * round's timer is armed only once a quorum has called (view_poll). */
+ * round's timer is armed only once a quorum has called (view_poll). No timer
+ * elects while the member waits for its disk: one that expired meanwhile acts
+ * once the wait ends (decisions/stuck-disk-stands-aside). */
 static bool round_elects(const struct vsr *v)
 {
     const struct vsr_transition *t = transition_const(v);
+    if (vsr_protocol_aside(v))
+        return false;
     if (t->target.active &&
         (t->target.goal == TARGET_PRIMARY || t->target.goal == TARGET_BACKUP))
         return true;
@@ -1946,11 +1955,12 @@ static bool round_elects(const struct vsr *v)
            (t->round == ROUND_VIEW && !t->target.active && hard_safe(v));
 }
 
-/* A NORMAL backup that stops hearing its primary starts the next view. */
+/* A NORMAL backup that stops hearing its primary starts the next view, unless
+ * it waits for its disk. */
 static bool backup_elects(const struct vsr *v)
 {
     const struct vsr_protocol *p = vsr_protocol_const(v);
-    return v->status.state == VSR_STATE_NORMAL &&
+    return v->status.state == VSR_STATE_NORMAL && !vsr_protocol_aside(v) &&
            !transition_const(v)->target.active && p->self != VSR_INDEX_NONE &&
            v->status.primary != v->options.replica;
 }
@@ -1968,7 +1978,9 @@ static bool start_view_poll(struct vsr *v)
         t->ack_pending = false;
         return true;
     }
-    if (!t->start_pending)
+    /* A primary that waits for its disk falls silent
+     * (decisions/stuck-disk-stands-aside). */
+    if (!t->start_pending || vsr_protocol_aside(v))
         return false;
     uint32_t offer = offer_current(v);
     if (offer == VSR_INDEX_NONE)
