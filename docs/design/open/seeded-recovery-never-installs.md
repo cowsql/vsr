@@ -28,7 +28,12 @@ Why it happens, read from the member's state in seed 52:
    installation (`learner_installs`).
 
 A START_EPOCH of the same epoch arms nothing either. By the code the next epoch
-does, and every such restart ends alike until then; seed 52 is the only run read.
+does, and every such restart ends alike until then.
+
+`./tests/fuzzy/iocluster 6 1 200 quiet 1727` fails I6 the same way: replica 9
+started with RECOVER, no store and the membership of epoch 9 as its seed, its
+recovery ended, and the epochs module's stage is `EPOCH_IDLE`. No other run was
+read.
 
 What would close it: the discovery arms the epochs module as a recovered
 TRANSFERRING configuration does, past the choice of `EPOCH_FENCE`, since the
