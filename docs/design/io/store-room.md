@@ -150,7 +150,8 @@ A STORE that needs a slot when none can free still fails `FAILED`, which fences
 uncommitted tail keep normal work from getting there
 (decisions/uncommitted-tail-moves). What gets there is a member that can't take
 a checkpoint or move its tail while its group goes from view to view: it calls
-for none itself (decisions/stuck-disk-stands-aside).
+for none itself (decisions/stuck-disk-stands-aside). So does one that crashes
+again and again, each time inside a move (open/tail-move-crash-loop).
 
 ## Tests
 
