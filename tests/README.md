@@ -222,9 +222,11 @@ it doesn't take is refused with exit status 2. From a build directory:
 ```
 
 Without arguments it runs what `make check` runs: seeds 1, 3, 12 and 14
-under profile 0, then under profile 1, 200 actions each. Seeds 4, 6, 10, 11
-and 13 fail I4
-(`docs/design/open/core-store-batch-exceeds-record.md`). One seed's trace
+under profile 0, then under profile 141 (warm start, partitions, harsh
+crashes and network faults), 200 actions each. Seeds 4, 6, 10, 11 and 13
+fail I4 under every profile
+(`docs/design/open/core-store-batch-exceeds-record.md`), as does any seed
+whose header shows `batch` times `command` above `message`. One seed's trace
 is the same, byte for byte, at every run.
 
 The primary that applies nothing until every member was sent the commitment
@@ -235,3 +237,12 @@ many requests: in the simulation a SEND to a crashed member ends with RETRY,
 and the COMMIT the primary sends next lets it go on.
 `tests/regression/dead_backup_apply`, whose SENDs to the dead member never
 end, catches it.
+
+A log made without the directory's flush before `READY`
+(`docs/design/decisions/log-created-aside.md`), put back in `src/io/store.c`
+as a `FILE_RENAME` completion that calls `creation_done` at once, fails seed
+1 of profile 8, 200 actions, on I3: member 1 crashes after its first SYNC and
+before the first checkpoint, the crash loses the log's name, and its next
+recovery finds no log. Under profile 9 it fails no seed from 1 to 200 (60
+fail only I4, above): the warm start's checkpoint flushes every store's
+directory before the first crash, and no log is made again.

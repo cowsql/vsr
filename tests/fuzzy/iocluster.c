@@ -40,6 +40,9 @@
 #define IOC_WAIT_NS (60000 * IOW_MS) /* I6 and I7's bound of world time. */
 #define IOC_WARM_REQUESTS 16u
 #define IOC_COMMAND_MIN 64u
+/* The base's largest command_bytes, within message_bytes' 4096; larger
+ * commands, up to IOW_COMMAND_MAX, are flag 2's. */
+#define IOC_COMMAND_BASE_MAX 1024u
 #define IOC_SEGMENTS_MAX 8u
 #define IOC_WAIT_MAX 32u /* A client's longest wait, in view timeouts. */
 /* Kept for membership changes, read barriers and clients
@@ -50,11 +53,13 @@
  * IOC_DEFAULT_STEPS actions each. Seeds 4, 6, 10, 11 and 13 meet
  * open/core-store-batch-exceeds-record. */
 static const uint64_t default_seeds[] = {1, 3, 12, 14};
-static const uint32_t default_profiles[] = {0, IOC_WARM | IOC_HARSH};
+static const uint32_t default_profiles[] = {0, IOC_WARM | IOC_PARTITIONS |
+                                                   IOC_HARSH | IOC_NETWORK};
 
 /* The families, in this order: base, partitions, network, harsh, disks,
  * damage, kernel, as each is built. */
-static const struct ioc_family *const families[] = {&ioc_base, &ioc_harsh};
+static const struct ioc_family *const families[] = {&ioc_base, &ioc_partitions,
+                                                    &ioc_network, &ioc_harsh};
 
 #define FAMILIES (sizeof(families) / sizeof(families[0]))
 
@@ -733,7 +738,7 @@ static void configure(void)
     l->log_cache_entries = draw_range(32, 64);
     l->client_cache_entries = draw_range(8, 32);
     l->work_per_step = 64;
-    l->command_bytes = 64u * draw_range(1, 1024 / 64);
+    l->command_bytes = 64u * draw_range(1, IOC_COMMAND_BASE_MAX / 64);
     l->result_bytes = 64;
     l->manifest_bytes = 64;
     l->message_bytes = draw_range((uint32_t)(l->command_bytes + 64), 4096);
