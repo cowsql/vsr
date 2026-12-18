@@ -98,6 +98,21 @@ it where the code shows it wrong. Shared names are in `contracts.md`.
   `creation_done` at once, skipping the directory's FSYNC. Found by I3 when a
   crash lands after READY and a SYNC, before the next directory flush (the
   first checkpoint's clients file), with unsynced names lost (flag 8).
+  Found (harsh, 2026-12-18): seed 1, profile 8 (cold start, harsh), 200
+  steps, I3 ("member 1 recovered transaction 0 of at least 1, 0 files set
+  aside"), after one steer: under profile 9 no seed of 200 failed on it,
+  since the warm start's checkpoint flushes the directory before any action.
+  Make check's profile can't reach it for the same reason.
+- **What the harsh change added, recorded on g** (iocluster.md "Actions" 8):
+  a restart-then-crash action (weight 1) that crashes a restarted member
+  after a drawn span, once it is RECOVERING or fetching, needed to reach
+  members mid-recovery; no whole-group outage while a disk is full or
+  failing under flag 16. "Failure budget" corrected: under VSR_DURABLE a
+  down member counts only if it owes a recovery, as `ioc_may_lose` does.
+- **Seed 59, profile 24 (harsh and disks), fails I6** (met by harsh): a
+  member stays VIEW_CHANGE in its primary's NORMAL view after faults end;
+  cause unconfirmed, perhaps open/catchup-abandoned-by-view-change-call.
+  A change of its own diagnoses it and fixes it or writes its record.
 - **Missing rewrite** (disks): src/io/store.c `rewind_try` sets `issued`
   back to `flushed_floor` after a failed flush. Put back: it doesn't, so the
   bytes the failed flush lost are never written again. The simulation loses
