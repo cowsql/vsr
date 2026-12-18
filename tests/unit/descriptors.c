@@ -81,6 +81,11 @@ void vsr_protocol_stop(struct vsr *v)
     (void)v;
 }
 
+void vsr_protocol_waiting(struct vsr *v)
+{
+    (void)v;
+}
+
 enum {
     MEMBERS = VSR_MAX_MEMBERS,
     BATCH = 4,
