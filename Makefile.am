@@ -1,7 +1,7 @@
 ACLOCAL_AMFLAGS = -I m4
 
 AM_CPPFLAGS = -I$(top_srcdir)/include -I$(top_srcdir)/src -I$(top_srcdir)/tests
-# For the tests and examples; the library sets its own below.
+# For the tests; the library sets its own below.
 AM_CFLAGS = $(VSR_CFLAGS) $(VSR_INSTRUMENT_CFLAGS) $(VSR_PROGRAM_OPT)
 AM_LDFLAGS = $(VSR_LDFLAGS) $(VSR_INSTRUMENT_LDFLAGS)
 
@@ -42,23 +42,6 @@ src_libvsr_a_SOURCES += src/io/cursor.h src/io/wire.h src/io/codec.h \
   src/io/errors.h src/io/uring.h src/io/uapi/io_uring.h src/io/uapi/io_uring/zcrx.h \
   src/sim/sim.h
 noinst_HEADERS = tests/lib/check.h
-noinst_PROGRAMS = examples/replication examples/failover examples/checkpoint \
-  examples/epochs examples/reads examples/witness
-EXAMPLE_HOST = tests/lib/memory.c tests/lib/memory.h \
-  tests/lib/memory_cluster.c tests/lib/memory_cluster.h \
-  examples/common.c examples/common.h examples/kv.c examples/kv.h
-examples_replication_SOURCES = examples/replication.c $(EXAMPLE_HOST)
-examples_replication_LDADD = $(LIBVSR)
-examples_failover_SOURCES = examples/failover.c $(EXAMPLE_HOST)
-examples_failover_LDADD = $(LIBVSR)
-examples_checkpoint_SOURCES = examples/checkpoint.c $(EXAMPLE_HOST)
-examples_checkpoint_LDADD = $(LIBVSR)
-examples_epochs_SOURCES = examples/epochs.c $(EXAMPLE_HOST)
-examples_epochs_LDADD = $(LIBVSR)
-examples_reads_SOURCES = examples/reads.c $(EXAMPLE_HOST)
-examples_reads_LDADD = $(LIBVSR)
-examples_witness_SOURCES = examples/witness.c $(EXAMPLE_HOST)
-examples_witness_LDADD = $(LIBVSR)
 
 UNIT_TESTS = tests/unit/checked tests/unit/objects tests/unit/random tests/unit/memory \
   tests/unit/validate tests/unit/runtime tests/unit/reads tests/unit/memory_watch
@@ -113,10 +96,15 @@ REGRESSION_TESTS = tests/regression/trim_resend \
 FUZZY_TESTS = tests/fuzzy/cluster tests/fuzzy/cluster_extended \
   tests/fuzzy/cluster_late_votes tests/fuzzy/cluster_late_membership \
   tests/fuzzy/cluster_room tests/fuzzy/iocluster
+WALKTHROUGH_TESTS = tests/walkthroughs/replication \
+  tests/walkthroughs/failover tests/walkthroughs/checkpoint \
+  tests/walkthroughs/epochs tests/walkthroughs/reads \
+  tests/walkthroughs/witness
 # Reproductions of open safety bugs found in review go here; they turn into
 # XPASS once the core is fixed and then move to the ordinary regressions.
 XFAIL_TESTS =
-check_PROGRAMS = $(UNIT_TESTS) $(INTEGRATION_TESTS) $(REGRESSION_TESTS) $(FUZZY_TESTS)
+check_PROGRAMS = $(UNIT_TESTS) $(INTEGRATION_TESTS) $(REGRESSION_TESTS) \
+  $(FUZZY_TESTS) $(WALKTHROUGH_TESTS)
 tests_unit_checked_SOURCES = tests/unit/checked.c
 tests_unit_checked_LDADD = $(LIBVSR)
 tests_unit_objects_SOURCES = tests/unit/objects.c
@@ -218,7 +206,7 @@ tests_integration_kernel_refusals_SOURCES = \
   tests/integration/kernel_refusals.c $(IO_WORLD)
 tests_integration_kernel_refusals_LDADD = $(LIBVSR)
 tests_integration_kv_world_SOURCES = tests/integration/kv_world.c $(IO_WORLD) \
-  examples/kv.c examples/kv.h
+  tests/lib/kv_application.c tests/lib/kv_application.h
 tests_integration_kv_world_LDADD = $(LIBVSR)
 tests_integration_replication_SOURCES = tests/integration/replication.c \
   tests/lib/memory.c tests/lib/memory.h \
@@ -506,33 +494,58 @@ tests_fuzzy_cluster_room_CPPFLAGS = $(AM_CPPFLAGS) \
   -DCLUSTER_DEFAULT_COUNT=16 -DCLUSTER_DEFAULT_PROFILE=861
 tests_fuzzy_cluster_room_LDADD = $(LIBVSR)
 # The seeded I/O scheduler (docs/design/iocluster.md): one file per family of
-# faults behind iocluster.h, and one of client programs that run examples/kv.c
-# and check it with tests/lib/linearize. Without arguments, seeds 3, 11 and 12
-# of profiles 2 and 260 (4 and 256), seeds 3, 13 and 15 of 1983 (every flag), and
-# seeds 4, 11 and 12 of 36 (4 and 32), 200 actions each.
+# faults behind iocluster.h, and one of client programs that run
+# tests/lib/kv_application and check it with tests/lib/linearize. Without
+# arguments, seeds 3, 11 and 12 of profiles 2 and 260 (4 and 256), seeds 3, 13
+# and 15 of 1983 (every flag), and seeds 4, 11 and 12 of 36 (4 and 32), 200
+# actions each.
 tests_fuzzy_iocluster_SOURCES = tests/fuzzy/iocluster.c \
   tests/fuzzy/iocluster.h tests/fuzzy/iocluster_network.c \
   tests/fuzzy/iocluster_harsh.c tests/fuzzy/iocluster_disks.c \
   tests/fuzzy/iocluster_damage.c tests/fuzzy/iocluster_kernel.c \
   tests/fuzzy/iocluster_members.c \
-  tests/fuzzy/iocluster_clients.c examples/kv.c examples/kv.h \
+  tests/fuzzy/iocluster_clients.c \
+  tests/lib/kv_application.c tests/lib/kv_application.h \
   tests/lib/linearize.c tests/lib/linearize.h $(IO_WORLD)
 tests_fuzzy_iocluster_LDADD = $(LIBVSR)
+# Narrated programs over the in-memory host, each also a test
+# (tests/walkthroughs/README.md).
+WALKTHROUGH_HOST = tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h \
+  tests/lib/kv_application.c tests/lib/kv_application.h \
+  tests/walkthroughs/common.c tests/walkthroughs/common.h
+tests_walkthroughs_replication_SOURCES = tests/walkthroughs/replication.c \
+  $(WALKTHROUGH_HOST)
+tests_walkthroughs_replication_LDADD = $(LIBVSR)
+tests_walkthroughs_failover_SOURCES = tests/walkthroughs/failover.c \
+  $(WALKTHROUGH_HOST)
+tests_walkthroughs_failover_LDADD = $(LIBVSR)
+tests_walkthroughs_checkpoint_SOURCES = tests/walkthroughs/checkpoint.c \
+  $(WALKTHROUGH_HOST)
+tests_walkthroughs_checkpoint_LDADD = $(LIBVSR)
+tests_walkthroughs_epochs_SOURCES = tests/walkthroughs/epochs.c \
+  $(WALKTHROUGH_HOST)
+tests_walkthroughs_epochs_LDADD = $(LIBVSR)
+tests_walkthroughs_reads_SOURCES = tests/walkthroughs/reads.c \
+  $(WALKTHROUGH_HOST)
+tests_walkthroughs_reads_LDADD = $(LIBVSR)
+tests_walkthroughs_witness_SOURCES = tests/walkthroughs/witness.c \
+  $(WALKTHROUGH_HOST)
+tests_walkthroughs_witness_LDADD = $(LIBVSR)
 EXTRA_PROGRAMS = tests/benchmark/core
 tests_benchmark_core_SOURCES = tests/benchmark/core.c \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
 tests_benchmark_core_LDADD = $(LIBVSR)
 tests_benchmark_core_LDFLAGS = $(AM_LDFLAGS) -Wl,--wrap=vsr_step
-TESTS = $(check_PROGRAMS) examples/replication examples/failover examples/checkpoint \
-  examples/epochs examples/reads examples/witness
+TESTS = $(check_PROGRAMS)
 
 # Keep the public signatures and descriptor layouts checked independently.
 check_LIBRARIES = tests/integration/libheader.a
 tests_integration_libheader_a_SOURCES = tests/integration/header.c
 
 if FUZZING
-noinst_PROGRAMS += tests/fuzzy/checked tests/fuzzy/validation tests/fuzzy/cluster_fuzz \
+noinst_PROGRAMS = tests/fuzzy/checked tests/fuzzy/validation tests/fuzzy/cluster_fuzz \
   tests/fuzzy/frame tests/fuzzy/entry tests/fuzzy/recovery
 tests_fuzzy_checked_SOURCES = tests/fuzzy/checked.c
 tests_fuzzy_checked_LDADD = $(LIBVSR)
@@ -559,9 +572,8 @@ EXTRA_DIST = \
   bootstrap vsr.pc.in .clang-format .clang-tidy .editorconfig .gitignore \
   .github/workflows/ci.yml \
   README.md docs/protocol.md docs/vsr-api.md docs/development.md \
-  examples/README.md \
   src/io/uapi/README.md tests/README.md tests/regression/README.md \
-  tests/benchmark/README.md \
+  tests/benchmark/README.md tests/walkthroughs/README.md \
   AGENTS.md CLAUDE.md CODING.md DESIGN.md tools/docs docs/design
 
 # Ask Clang for matching tools, including Debian's versioned installations.
@@ -572,14 +584,14 @@ SCAN_BUILD = $(shell $(CC) -print-prog-name=scan-build)
 LLVM_COV = $(shell $(CC) -print-prog-name=llvm-cov)
 LLVM_PROFDATA = $(shell $(CC) -print-prog-name=llvm-profdata)
 # The vendored kernel headers under src/io/uapi keep the kernel's style.
-FORMAT_FILES = find $(srcdir)/include $(srcdir)/src $(srcdir)/tests $(srcdir)/examples \
+FORMAT_FILES = find $(srcdir)/include $(srcdir)/src $(srcdir)/tests \
   -path '*/src/io/uapi' -prune -o -type f \( -name '*.c' -o -name '*.h' \) -print0
 # Overridable from the environment as well as the command line.
 FUZZ_RUNS ?= 10000
 FUZZ_ARGS ?=
 
 .PHONY: check-build check-unit check-integration check-regression check-fuzzy \
-  check-docs format format-check lint \
+  check-walkthroughs check-docs format format-check lint \
   compile-commands tidy cppcheck analyze shellcheck check-valgrind coverage fuzz
 
 .PHONY: benchmark
@@ -603,6 +615,9 @@ check-regression: check-build
 check-fuzzy: check-build
 	$(MAKE) check TESTS='$(FUZZY_TESTS)'
 
+check-walkthroughs: check-build
+	$(MAKE) check TESTS='$(WALKTHROUGH_TESTS)'
+
 # The design tree's sizes, links, coverage and records; see tools/docs.
 check-docs:
 	cd $(srcdir) && ./tools/docs check
@@ -624,8 +639,8 @@ compile-commands:
 compile_commands.json:
 	@echo 'Run make compile-commands first.' >&2; exit 1
 
-# Each source once, though many programs list the test libraries and the
-# example host. Every file is checked; the failing ones are named at the end.
+# Each source once, though many programs list the test libraries. Every file is
+# checked; the failing ones are named at the end.
 TIDY_FILES = $(sort $(filter %.c,$(SOURCES)))
 
 tidy: compile_commands.json

@@ -22,17 +22,16 @@ Work that does both needs both.
 | --- | --- |
 | `include/` | the public headers: `vsr.h` (core), `vsr-io.h` (io_uring host), `vsr-sim.h` (simulation), `vsr-client.h` (client) |
 | `src/` | the core; `src/io/`, `src/sim/` and `src/client/` hold the other parts |
-| `tests/` | `unit/`, `integration/`, `regression/`, `fuzzy/`, `benchmark/`, and shared harnesses in `lib/` |
-| `examples/` | runnable walkthroughs of the core |
+| `tests/` | `unit/`, `integration/`, `regression/`, `fuzzy/`, `benchmark/`, runnable walkthroughs of the core in `walkthroughs/`, and shared harnesses in `lib/` |
 | `docs/design/` | the internal design, its decisions and its open problems |
 | `docs/protocol.md`, `docs/vsr-api.md` | the public contract, with the headers |
 
 `tools/docs which PATH` names the design doc that covers a file, and the
 decisions and open problems that name it. Start there, not by browsing.
 
-`README.md`, `examples/README.md` and `docs/development.md` are written for
-people. Don't read them to get started; open one only when your change makes
-it false or a guide sends you there.
+`README.md`, `tests/walkthroughs/README.md` and `docs/development.md` are
+written for people. Don't read them to get started; open one only when your
+change makes it false or a guide sends you there.
 
 ## Rules for all work
 

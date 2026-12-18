@@ -171,11 +171,9 @@ cd build/asan
 make -j"$(nproc)" check
 ```
 
-The build produces `src/libvsr.a` and six runnable [in-memory examples](examples/README.md)
-in `examples/`, each a narrated walkthrough of one feature of the core over a
-small key-value store application. `make check` builds a compile-only check of
-the headers and runs the unit, integration, regression and fuzzy test
-layers and the examples:
+The build produces `src/libvsr.a`. `make check` builds a compile-only check of
+the headers and runs the unit, integration, regression, fuzzy and walkthrough
+test layers:
 
 - unit tests of the library's modules and the test harnesses;
 - integration tests: public protocol and adapter contract scenarios, an
@@ -187,7 +185,10 @@ layers and the examples:
 - five deterministic seeded fault simulations of a whole group
   (`tests/fuzzy/cluster`, `tests/fuzzy/cluster_extended`,
   `tests/fuzzy/cluster_late_votes`, `tests/fuzzy/cluster_late_membership` and
-  `tests/fuzzy/cluster_room`).
+  `tests/fuzzy/cluster_room`);
+- six runnable [walkthroughs](tests/walkthroughs/README.md), each a narrated
+  program that shows one feature of the core in memory, over a small key-value
+  store application.
 
 The seeded scheduler checks agreement, storage prerequisites, buffer
 immutability, read fences, and eventual progress after faults stop. Seeds,

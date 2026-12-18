@@ -456,12 +456,11 @@ greater of both. The read cursor is the client's own.
 - **The codec ([io/codec.md](io/codec.md)).** The image checksum is
   `vsr_io_crc32c` from `src/io/crc32c.h` (decisions/client-open-and-counter).
 - **The simulation and the tests ([sim.md](sim.md),
-  [testing.md](testing.md)).** The simulation and the examples leave this
-  module unused, and so does every test but two. `tests/unit/client.c` drives
-  it alone, with `tests/lib/check.h` and the generator in
-  `tests/lib/random.c`. The seeded I/O scheduler, `tests/fuzzy/iocluster`, runs
-  it in client programs against real engines, under its flag 256
-  ([iocluster.md](iocluster.md) "Clients").
+  [testing.md](testing.md)).** The simulation leaves this module unused,
+  and so does every test but two. `tests/unit/client.c` drives it alone, with
+  `tests/lib/check.h` and the generator in `tests/lib/random.c`. The seeded
+  I/O scheduler, `tests/fuzzy/iocluster`, runs it in client programs against
+  real engines, under its flag 256 ([iocluster.md](iocluster.md) "Clients").
 
 ## Failure handling
 

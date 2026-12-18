@@ -58,7 +58,7 @@ jobs:
         if: ${{ !cancelled() && steps.configure.outcome == 'success' }}
         working-directory: build
         run: |
-          tests=$(find tests examples -type f -executable)
+          tests=$(find tests -type f -executable)
           make -j"$(nproc)" test-suite.log TESTS="$(echo $tests)" VERBOSE=1
       - name: Check the design docs
         if: ${{ !cancelled() }}
