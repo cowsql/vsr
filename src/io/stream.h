@@ -277,6 +277,10 @@ void vsr_io_streams_deadline(struct vsr_io *io, uint32_t index, uint64_t now);
  * closed once `active` is zero. Either shutdown may come first
  * (decisions/stream-early-ends). */
 void vsr_io_streams_poll(struct vsr_io *io, uint64_t now);
+/* True while a stream waits for nothing but the next poll, which ends it: no
+ * record or deadline of its own would bring the loop back, so prepare's
+ * deadline must. */
+bool vsr_io_streams_poll_due(const struct vsr_io *io);
 void vsr_io_streams_prepare(struct vsr_io *io, struct vsr_io_sqe *sqes,
                             uint32_t capacity, uint32_t *count);
 void vsr_io_streams_complete(struct vsr_io *io, uint32_t slot,
