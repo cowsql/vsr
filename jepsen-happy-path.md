@@ -21,6 +21,11 @@ doesn't run real rings, and that no layer but the scripted I/O world does.
 - `make examples/kv` builds the service. It is an example in its own right: it
   links `src/libvsr.a`, includes only the public headers and its own, and uses
   nothing from `tests/` or `src/`.
+- `examples/` is for real-world examples only. They are not built or run by
+  `make`, `make check` or `ci.yml`; the Jepsen job builds and exercises them.
+  That one can break unseen by other pull requests is accepted.
+- What is in `examples/` today moves to `tests/` and keeps running under
+  `make check`.
 - A script tries the service over loopback, without Jepsen.
 - The group has three full members and runs in `VSR_REPLICATED` mode, with
   `VSR_START_NEW` on empty directories for every run.
@@ -33,13 +38,16 @@ doesn't run real rings, and that no layer but the scripted I/O world does.
 
 The library: `src/` and `include/` stay as they are. If the work finds a bug
 in them, report it and give it a record in `docs/design/open/`; don't fix it
-here. What the existing examples and tests do stays too, the schedules of
-recorded seeds included.
+here. The six walkthroughs and the tests keep doing what they do, the
+schedules of recorded seeds included.
 
 ## Layout
 
 | File | Holds |
 | --- | --- |
+| `tests/walkthroughs/` | the six programs of today's `examples/`, with `common.c`, `common.h` and their README |
+| `tests/lib/` | today's `examples/kv.c` and `kv.h`, under a clearer name |
+| `examples/README.md` | new: the real-world examples, and how to build and run them |
 | `examples/kv.c` and its own files beside it, `examples/kv-*.c` | the program: `kv serve` is a node, `kv client` a client |
 | `examples/kv-loopback` | shell script: tries the service over loopback |
 | `tests/jepsen/cluster` | shell script: makes and removes the namespaces, and runs a command inside |
@@ -52,26 +60,38 @@ One program with two commands, so that one target builds all a user needs.
 that path in the build tree, and Automake would want a directory of the same
 name there for its objects.
 
-**Trap:** the Test step of `.github/workflows/ci.yml` runs every executable it
-finds under `tests` and `examples` in the build tree, without arguments. Leave
-`examples/kv` out of that `find`, and have the step run `kv-loopback`, which is
-in the source tree, where the `find` doesn't look.
+**Build:** list the program in Automake's `EXTRA_PROGRAMS`: it is built only
+when named, and `make dist` still ships its sources. Keep it out of
+`noinst_PROGRAMS`, `check_PROGRAMS` and `TESTS`, and have `make clean` remove
+it.
 
 ## Parts
 
-### 0. Free the name
+### 0. Make room in `examples/`
 
-Today's `examples/kv.c` and `kv.h` are a fixture: a map of at most 32 keys that
-implements `struct mem_application` of `tests/lib/memory_cluster.h`. Six
-walkthroughs, `tests/integration/kv_world.c` and
-`tests/fuzzy/iocluster_clients.c` use it, and `tests/unit/linearize.c` follows
-its semantics.
+A move alone, with no change of behavior. It comes first, since the service
+takes the name of a file that is there today.
 
-Move both files to `tests/lib/` under a name that says what they are, with
-their code unchanged, and correct every path that names them: `Makefile.am`,
-the includes, `examples/README.md`, `docs/design/harnesses.md` (its `Covers:`
-line must list them), `docs/design/iocluster.md`, `docs/design/testing.md` and
-`docs/design/open/test-maximum-size-results.md`. See "Open questions".
+- The programs `replication`, `failover`, `checkpoint`, `epochs`, `reads` and
+  `witness`, with `common.c`, `common.h` and the README, go to
+  `tests/walkthroughs/`. `make check` builds and runs them as it does now:
+  they belong in `check_PROGRAMS`, and so in `TESTS`, as a layer of their own.
+  The six took under half a second together in a recent CI run.
+- `kv.c` and `kv.h` are a fixture, a map of at most 32 keys that implements
+  `struct mem_application` of `tests/lib/memory_cluster.h`. The walkthroughs,
+  `tests/integration/kv_world.c` and `tests/fuzzy/iocluster_clients.c` use it,
+  and `tests/unit/linearize.c` follows its semantics. They go to `tests/lib/`
+  under a name that says what they are. `docs/design/harnesses.md` lists them
+  in its `Covers:` line.
+- The Test step of `ci.yml` runs each executable that `find tests examples`
+  gives. Make that `find tests`.
+- Correct every mention. They are in `AGENTS.md`, `CODING.md`, `README.md`,
+  `Makefile.am`, `configure.ac`, `docs/development.md`, `tests/README.md`,
+  these files of `docs/design/`: `client.md`, `harnesses.md`, `iocluster.md`,
+  `iocluster-members.md`, `testing.md` and `open/test-maximum-size-results.md`,
+  and the comments and includes of `tests/fuzzy/iocluster*`,
+  `tests/integration/kv_world.c`, `tests/lib/io_world.h` and
+  `tests/unit/linearize.c`.
 
 ### 1. The application
 
@@ -152,9 +172,10 @@ transactions from two clients, checks the answers, sends SIGTERM and checks
 every exit status. It always stops what it started. It needs no privileges, no
 namespaces and no Java.
 
-It is the example's demonstration, the fast loop for parts 1 to 3, and a test
-that `make check` and every pull request run. It exits 77, a skip, when there
-is no ring. It waits for conditions, never for a fixed time.
+It is the example's demonstration and the fast loop for parts 1 to 3. `make
+check` doesn't run it; the Jepsen job runs it first, before Jepsen. It exits
+77 when there is no ring, which the job counts as a failure. It waits for
+conditions, never for a fixed time.
 
 ### 5. The namespaces
 
@@ -202,10 +223,11 @@ namespace.
 1. Build the library and `examples/kv`, with ASan and UBSan as `ci.yml` does.
 2. Get Leiningen at a pinned version with a checked hash, and cache the Maven
    packages. The downloads come before the namespace, which has no internet.
-3. Run `lein test`, then three runs of 30 s, each into a fresh directory.
-4. Keep Jepsen's `store/` and the servers' logs as an artifact, always.
+3. Run `examples/kv-loopback`.
+4. Run `lein test`, then three runs of 30 s, each into a fresh directory.
+5. Keep Jepsen's `store/` and the servers' logs as an artifact, always.
 
-It runs nightly, by hand, and on pull requests that change `examples/kv*`,
+It runs nightly, by hand, and on pull requests that change `examples/`,
 `tests/jepsen/` or the workflow. The last is needed because GitHub offers a
 workflow by hand or on a schedule only once it is on the default branch, so
 nothing else could test this goal before it lands. Other pull requests don't
@@ -214,23 +236,24 @@ wait for it. Give the job a limit of 20 minutes.
 ### 8. The documents
 
 - `examples/README.md` and `README.md`: the service, how to run it by hand with
-  three terminals, what it doesn't do, and that it, unlike the walkthroughs,
-  does real I/O.
-- `docs/design/testing.md`: the loopback script and the new layer, what each
-  proves and what it doesn't.
-- `tests/README.md`: `tests/jepsen/` and the moved fixture.
-- `docs/development.md`: how to run Jepsen.
-- `AGENTS.md`: `examples/` no longer holds only walkthroughs of the core.
-- `Makefile.am`: the program, the script in `TESTS`, and `EXTRA_DIST` for what
-  `make dist` needs. `make shellcheck` covers the new scripts.
+  three terminals, what it doesn't do, and that `make check` doesn't build it.
+- `docs/design/testing.md`: the walkthroughs as a test layer; the Jepsen layer
+  with the loopback script, what it proves and what it doesn't.
+- `tests/README.md`: `tests/walkthroughs/`, `tests/jepsen/` and the moved
+  fixture.
+- `docs/development.md`: how to build the example and run Jepsen.
+- `AGENTS.md`: what `examples/` and `tests/` hold now.
+- `Makefile.am`: `EXTRA_DIST` for what `make dist` needs. `make shellcheck`
+  covers the new scripts.
 
-Decision records for what lasts: the C client under Jepsen, and nodes as
-namespaces.
+Decision records for what lasts: the C client under Jepsen, nodes as
+namespaces, and examples outside `make check`.
 
 ## How to check the whole
 
-1. `make examples/kv` in a fresh build directory builds the service.
-2. `make check` passes, with `kv-loopback` run, not skipped, on the runner.
+1. `make examples/kv` in a fresh build directory builds the service; `make` and
+   `make check` there don't.
+2. `make check` passes and runs the six walkthroughs from their new place.
 3. No file of the service includes anything from `tests/` or `src/`.
 4. `tools/docs check` passes.
 5. The workflow passes on the goal's own pull request, with three valid runs.
@@ -249,7 +272,4 @@ namespaces.
 
 ## Open questions
 
-**What becomes of today's `examples/kv.c`?** Recommended, and written as part
-0: move it to `tests/lib/`. The alternatives are to keep it and give the
-service another name, or to make one application serve the service and the
-tests.
+None.
