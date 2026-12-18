@@ -148,12 +148,15 @@ any       -> error, timeout, revoke, close -> CLOSING
 CLOSING   -> teardown out, every slot completed -> FREE
 ```
 
-CONNECTING, EXTERNAL and HELLO are the pending states. Starting a
-handshake, TRUSTED or EXTERNAL, arms the handshake timeout
-(`handshake_timeout_ns`), which closes a link still pending with
-`-ETIMEDOUT`. A `CONNECT` has no timeout of its own
-(open/link-connect-no-timeout), and an adopt with flags 0 waits only for
-its takeover. `stage` tracks progress within a
+CONNECTING, EXTERNAL and HELLO are the pending states. A dial, peer or
+stream, arms the dial timeout (`dial_timeout_ns`, which 0 sets to
+`handshake_timeout_ns`) and records its deadline in `dial_deadline_ns`.
+Starting a handshake, TRUSTED or EXTERNAL, arms the handshake timeout
+(`handshake_timeout_ns`) from then, though never past a dialed link's
+dial deadline. Either closes a link still pending with `-ETIMEDOUT`. So a
+dialed link is pending at most `dial_timeout_ns`, and an accepted or
+adopted one `handshake_timeout_ns` from its handshake's start. An adopt
+with flags 0 waits only for its takeover. `stage` tracks progress within a
 state: the dial's two records, the `EXTERNAL` preamble send or receive,
 the `HANDSHAKE` op, and the tags of the `TCP_NODELAY` and takeover records
 on the connect slot.
@@ -197,9 +200,9 @@ same conditions again:
 
 - A node with an address is dialed: a CONNECTING peer link whose `SOCKET`
   and then `CONNECT` go out from prepare. With no free link entry the dial
-  counts as failed with `-ENFILE` and backs the node off, but no link
-  closes and the queue is not reviewed, so the node's messages keep
-  waiting (open/link-dial-no-entry-queue).
+  counts as failed with `-ENFILE` and backs the node off. No link closes,
+  but the node's queue is reviewed as after a failed dial's link: the node
+  is unlinked, so its unstarted messages complete RETRY.
 - A caller-dialed node gets a `LINK_WANTED` op carrying the attempt number
   (decisions/caller-owned-listeners). The op counts as an attempt at once,
   and its wait is a DIAL deadline at the backoff. If the forwarded ring is
@@ -212,6 +215,12 @@ ESTABLISHED, and `LINK_WANTED` ops. The next attempt waits
 established peer link resets `attempts`, `next_dial_ns` and `last_error`.
 The node's `last_error` is the last failure of a link identified as its,
 so an inbound link that failed before naming its node is nobody's.
+
+Once a fault ends, a wanted node with an address is linked again within
+`dial_timeout_ns + (connect_backoff_ns << 4)` plus one fault-free dial's
+round trips: a dial in flight when the fault ends fails within the dial
+timeout, the next waits at most the capped backoff, and that one meets no
+fault (`test_dial_recovery`).
 
 ### TRUSTED handshake
 
@@ -443,13 +452,14 @@ schedules nothing for its node.
 
 ### Deadlines and poll
 
-Each link has a LINK deadline handle, used for the handshake timeout and
-then the idle timer; each node has a DIAL handle, numbered after the links'
-(decisions/deadline-tie-break). The engine dispatches a popped deadline to
-`vsr_io_links_deadline` before `vsr_io_links_poll`. The poll acts on due
-dials, `HANDSHAKE` ops still to emit, and links with `retry` set. Every
-time-based decision uses `io->now`, the last poll's time, since
-completions carry no clock (open/link-completion-recorded-times).
+Each link has a LINK deadline handle, used for the dial and handshake
+timeouts and then the idle timer; each node has a DIAL handle, numbered
+after the links' (decisions/deadline-tie-break). The engine dispatches a
+popped deadline to `vsr_io_links_deadline` before `vsr_io_links_poll`. The
+poll acts on due dials, `HANDSHAKE` ops still to emit, and links with
+`retry` set. Every time-based decision uses `io->now`, the last poll's
+time, since completions carry no clock
+(open/link-completion-recorded-times).
 
 ### Closing and shutdown
 
@@ -509,11 +519,11 @@ every link is FREE and every slot is free.
 
 ## Failure handling
 
-- **Dial failures** (`SOCKET`, `CONNECT`, a refused handshake, the
-  handshake timeout, a failed takeover) close the link and back the node
-  off. The node's unstarted messages retry at once when no other peer link
-  is pending. A dial with no free link entry only backs the node off
-  (open/link-dial-no-entry-queue).
+- **Dial failures** (`SOCKET`, `CONNECT`, a refused handshake, the dial
+  or handshake timeout, a failed takeover) close the link and back the
+  node off. The node's unstarted messages retry at once when no other peer
+  link is pending. A dial with no free link entry backs the node off and
+  retries them the same way.
 - **Protocol errors** close the link and count in `frames_rejected`: a
   preamble mismatch or a refused HELLO (`-EPROTO`), a bad frame header,
   body CRC or HELLO body (`-EBADMSG`), a frame of the wrong kind for the
@@ -567,6 +577,12 @@ sockets, and checks records, completions and pool references:
 - `test_review_failed_send_closing`, `test_review_link_wanted_retiring`,
   `test_review_teardown_cancel` and `test_review_handshakes_due`: the
   closing paths (invariants 7, 11, 12).
+- `test_dial_options`, `test_dial_timeout`, `test_dial_handshake_deadline`,
+  `test_dial_timeout_not_accepted`, `test_dial_no_entry` and
+  `test_dial_recovery`: the dial timeout's option and default, a `CONNECT`
+  that never completes, the handshake's deadline capped by the dial's,
+  accepted and adopted links on the handshake timeout alone, a dial with
+  no free link entry, and the bound on relinking after a fault.
 
 `tests/integration/engine.c` runs the module inside real engines, and its
 `test_queue_full` checks the paced eviction. `tests/integration/streams.c`
@@ -578,8 +594,6 @@ on both executors.
 
 - The `KEYED` handshake is not built, so a `TRUSTED` link's integrity is
   CRC32C alone (open/link-keyed-handshake).
-- A dial's `CONNECT` has no timeout, so a silent host holds the node
-  PENDING for the kernel's SYN retries (open/link-connect-no-timeout).
 - An `EXTERNAL` completion with OK and no node records `VSR_EINVAL` as
   the node's last error (open/link-handshake-no-node-error).
 - An accept flood past the orphan table leaks descriptors
@@ -594,8 +608,6 @@ on both executors.
   (open/link-peer-blocked-message), and a paused stream link can still
   overflow its runs (open/link-paused-stream-runs).
 - A node's queue is scanned linearly (open/link-queue-scan-cost).
-- A dial that finds no free link entry leaves the node's unstarted
-  messages waiting (open/link-dial-no-entry-queue).
 - A MESSAGE body the decoder rejects, or a stream frame the stream module
   refuses, still updates the node's `last_received_ns`
   (open/link-rejected-message-received-time).
