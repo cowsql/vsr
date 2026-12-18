@@ -222,10 +222,10 @@ it doesn't take is refused with exit status 2. From a build directory:
 ```
 
 Without arguments it runs what `make check` runs: seeds 3, 11 and 12
-under profile 2, then under profile 671 (warm start, extreme sizes,
-partitions, harsh crashes, disks, network faults and damage), 200 actions
-each, within a minute on one core. Flag 2 draws the block
-size, the slab size and commands up to the largest one slab carries, and in
+under profile 2, then under profile 1695 (warm start, extreme sizes,
+partitions, harsh crashes, disks, network faults, damage and kernel
+shortages), 200 actions each, within a minute on one core. Flag 2 draws the
+block size, the slab size and commands up to the largest one slab carries, and in
 one seed in four the smallest log, write-behind and limits that attach; its
 header line `extremes:` names them. One seed's trace
 is the same, byte for byte, at every run.
@@ -261,3 +261,9 @@ A failed flush whose bytes are not written again
 seed 1 of profile 17, 200 actions, the first seed tried: I3, a member whose
 flushes failed under flag 16 and that was crashed once the fault ended
 recovers transaction 0 of at least 273, with 2 files set aside.
+
+A shortage on an `ACCEPT` that stops the engine
+(`docs/design/decisions/errno-classes.md`), put back in `src/io/link.c`'s
+`listener_complete` as a failure set by an `ACCEPT` that fails with any
+errno but `ECANCELED` and `ECONNABORTED`, fails seed 1 of profile 1025, 200
+actions, by I5: an engine stopped with `-ENOBUFS`.

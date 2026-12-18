@@ -178,6 +178,77 @@ bool iow_match_opcode(void *opcode, const struct vsr_io_sqe *sqe)
            sqe->opcode == (uint8_t)(uintptr_t)opcode;
 }
 
+#define NAMED(e) {e, #e}
+
+const struct iow_errno iow_shortage[IOW_SHORTAGES] = {
+    NAMED(ENOMEM), NAMED(ENOBUFS), NAMED(EAGAIN), NAMED(EBUSY),
+    NAMED(EINTR),  NAMED(EMFILE),  NAMED(ENFILE),
+};
+
+const struct iow_errno iow_environment[IOW_ENVIRONMENTS] = {
+    NAMED(EADDRINUSE),   NAMED(EADDRNOTAVAIL), NAMED(EACCES),
+    NAMED(EPERM),        NAMED(EROFS),         NAMED(ENOSPC),
+    NAMED(EDQUOT),       NAMED(EIO),           NAMED(ENODEV),
+    NAMED(ENOENT),       NAMED(ENETDOWN),      NAMED(ENETUNREACH),
+    NAMED(ENONET),       NAMED(EHOSTDOWN),     NAMED(EHOSTUNREACH),
+    NAMED(ECONNREFUSED), NAMED(ECONNRESET),    NAMED(ECONNABORTED),
+    NAMED(ETIMEDOUT),    NAMED(EPIPE),         NAMED(ESHUTDOWN),
+};
+
+#undef NAMED
+
+bool iow_is_shortage(int value)
+{
+    for (uint32_t i = 0; i < IOW_SHORTAGES; ++i) {
+        if (value == iow_shortage[i].value) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool kinds_runs_first(const struct iow_kinds *k,
+                             const struct vsr_io_sqe *sqe)
+{
+    return iow_slot_kind(sqe->user_data) == VSR_IO_SLOT_SHUTDOWN ||
+           (sqe->opcode == VSR_IO_SQE_ACCEPT && k->error == ECONNABORTED);
+}
+
+static bool kinds_match(struct iow_kinds *k, const struct vsr_io_sqe *sqe)
+{
+    uint8_t kind = iow_slot_kind(sqe->user_data);
+
+    if (VSR_IO_OWNER(sqe->user_data) != IOW_OWNER ||
+        (sqe->flags & VSR_IO_SQE_SKIP_SUCCESS) != 0 ||
+        kind >= VSR_IO_SLOT_KINDS || (k->kinds & IOW_KIND(kind)) == 0 ||
+        (sqe->opcode == VSR_IO_SQE_RECV && k->error == ENOBUFS)) {
+        return false;
+    }
+    k->hits[kind]++;
+    k->accepts += sqe->opcode == VSR_IO_SQE_ACCEPT ? 1u : 0u;
+    return true;
+}
+
+static bool kinds_in_kernel(void *ctx, const struct vsr_io_sqe *sqe)
+{
+    return !kinds_runs_first(ctx, sqe) && kinds_match(ctx, sqe);
+}
+
+static bool kinds_once_ran(void *ctx, const struct vsr_io_sqe *sqe)
+{
+    return kinds_runs_first(ctx, sqe) && kinds_match(ctx, sqe);
+}
+
+void iow_fail_kinds(struct iow_node *n, struct iow_kinds *k, uint32_t kinds,
+                    int error, uint32_t count)
+{
+    CHECK(error > 0);
+    k->kinds = kinds;
+    k->error = error;
+    iow_rule(n, kinds_in_kernel, k, IOW_FAIL_CHAINED, -error, count);
+    iow_rule(n, kinds_once_ran, k, IOW_FAIL, -error, count);
+}
+
 /* A call into the engine with the purity guard armed
  * (decisions/pure-engine-primitives). */
 #define PURE(node, call)                                                       \
