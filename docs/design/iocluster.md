@@ -1,0 +1,255 @@
+# Seeded I/O scheduler
+
+Covers: nothing; [testing.md](testing.md) links this doc.
+Contract: `tests/README.md` (how to run it); this doc holds its arguments, flags and oracles
+Tests: the program checks itself; make check runs it with its defaults.
+
+## Purpose
+
+`tests/fuzzy/iocluster` explores schedules of faults over the whole I/O
+stack. From one seed, a run draws a group of three to five members, a
+durability mode, the sizes of its limits, logs and engines, and a sequence
+of actions: requests, checkpoints, crashes and restarts, partitions and
+network faults, disks that fill, fail or hang and recover, damaged files,
+and kernel shortages. Each member is a real engine, core and store of
+`tests/lib/io_world` ([harnesses.md](harnesses.md)) on its own node of one
+simulated world ([sim.md](sim.md)), driven through `include/vsr-io.h`'s loop
+as a caller would. Safety is checked after every action. Once the faults
+stop, the group must converge and answer requests, also with one member
+down.
+
+It is the I/O world's counterpart of the core's seeded scheduler
+([testing.md](testing.md) "The layers"). It runs no client library, changes
+no membership and asks no read barrier: open/test-io-cluster-scheduler keeps
+those.
+
+## Invariants
+
+1. **One seed, one run.** A run is a function of its seed, step count and
+   profile. Every choice the program makes comes from `tests/lib/random`,
+   stream 55, seeded with the seed; the simulated world is seeded with it
+   too. Nothing reads a wall clock, an address or the environment but the
+   arguments, `IOW_TRACE` aside.
+2. **A flag draws only when it is set.** A family of faults consumes
+   choices, of the program's stream or of the world's, only when its flag is
+   in the profile. Adding or changing a family leaves the schedules of the
+   profiles without its flag as they were, so a recorded seed keeps
+   replaying.
+3. **Faults stay inside the failure model** ([model.md](model.md)
+   "Assumptions", [testing.md](testing.md) invariant 5): the budget below
+   holds at every moment, and every injected outcome is one the contract it
+   stands for allows.
+4. **Liveness only once faults stop.** Progress is demanded only in the end
+   phase, after every fault has ended and every member has been started
+   again.
+5. **Every action is checked.** The oracles below run after every action;
+   `io_world`'s W1 to W5 and W7 run as each operation arrives.
+
+## How it works
+
+### Arguments
+
+`./tests/fuzzy/iocluster SEED COUNT STEPS [trace|quiet] [PROFILE] [SEEDS]`
+reads as the core scheduler's (`tests/README.md` "Seeded cluster
+scheduler"): `COUNT` runs from `SEED` on, each of `STEPS` actions, under
+`PROFILE`, a sum of the flags below. `trace` prints every action on one line
+with stable node and client indices and the world's time. With `SEEDS`
+(`quiet` required) it runs seeds `SEED..SEED+SEEDS-1`, prints the header and
+replay command of each failing seed and a summary, and exits nonzero on any
+failure. Without arguments it runs what `make check` runs. Each run prints
+its header before it acts: the seed, the profile, the members, `f`, the mode
+and every drawn size, then the replay command
+`./tests/fuzzy/iocluster SEED 1 STEPS trace PROFILE`.
+
+### Profile flags
+
+| Flag | Adds |
+| --- | --- |
+| none | Always: requests from drawn clients at drawn members; checkpoints; crashes and restarts of one member at a time, while every other is available; both modes, drawn per seed; sizes drawn within ordinary ranges |
+| `1` | Warm start: 16 committed requests and a published checkpoint before the first action |
+| `2` | Extremes: block sizes from 512 bytes to 4 KiB, slabs of 16 to 64 KiB, and commands from 64 bytes to the largest one slab carries; one seed in four takes the smallest log, write-behind and limits that attach |
+| `4` | Partitions: cut or heal a pair of nodes, isolate a node, heal all |
+| `8` | Harsh crashes: unsynced blocks and names lost at a crash, crashes in any state and of several members within the budget, under `VSR_DURABLE` outages of the whole group, and crashes soon after a store was created |
+| `16` | Disks: one, several or every member's disk fills, fails or hangs, then recovers |
+| `128` | Network faults: drawn drop, corrupt, reset, split and delay rates, and resets of a pair's connections |
+| `512` | Damage: damaged or lost files of a member that is down, bit rot on the reads of one that is up, on at most `f` members |
+| `1024` | Kernel shortages: link, listener and slot-clear records and engine submissions refused with errnos of the shortage and environment classes |
+
+Flags `32`, `64` and `256` are not used; they are kept for membership
+changes, read barriers and clients (open/test-io-cluster-scheduler), with
+the core scheduler's meanings where those carry over.
+
+### A run
+
+1. **Configuration.** In this order: the mode, one each in two; three to
+   five members, `f` two with five and one otherwise; the clients, one to
+   the store's `max_clients`; the core limits, the store options (slots,
+   growth, `max_entries`, write-behind, in-flight writes, sync mode, direct
+   I/O, flush interval), the engine limits, the timeouts and a
+   `checkpoint_interval` short enough for checkpoints to come often; then,
+   in flag order, each set flag's own draws. Every drawn configuration
+   attaches: a draw that `vsr_io_layout` or the store check refuses is
+   never made.
+2. **Start.** The world opens with the drawn faults, every node opens, the
+   mesh is made, every member attaches with `VSR_START_NEW` and the group is
+   `NORMAL`; the directory of the stores is synced (`iow_sync_root`).
+3. **Steps.** Each of `STEPS` actions draws a family, among the set ones
+   with something to do, by its weight, and takes one of its actions. The
+   world then runs for a drawn span of up to a few view timeouts, and the
+   oracles are checked.
+4. **End phase**, below.
+
+### Clients
+
+A client has at most one request outstanding. It sends its next number to a
+drawn member, as a command of a drawn size from 64 bytes to the drawn
+`command_bytes`, and sends the same request again, the same number and the
+same bytes, to a drawn member after `NOT_PRIMARY` or `BUSY`, after a drawn
+wait without a reply, and after the member it waits on crashes. An
+`EXECUTED` reply moves it to its next number. A reply status that
+`docs/vsr-api.md` rules out for such a client fails the run.
+
+### Failure budget
+
+The budget is [model.md](model.md)'s: at most `f` members may have lost
+unrecovered safety state. A member *owes a recovery* from its peers:
+
+- from its crash, under `VSR_REPLICATED`;
+- in both modes, from damage drawn on it, from its replica failing, and from
+  a crash before its store was `READY` for the first time;
+
+until a status after its next start reports it `NORMAL`. At most `f`
+members owe a recovery at once, and successive restarts don't reset it. So
+under `VSR_REPLICATED` at most `f` members are down or recovering at once,
+while under `VSR_DURABLE` any number of members whose disks hold their
+state may be down, the whole group included. A member that is down counts
+from its crash whatever it owes. A fault the budget forbids is not drawn.
+
+Partitions, network faults, disk faults and kernel shortages don't count:
+they take no state away.
+
+### Actions
+
+- **Base.** Submit requests from idle clients and resend overdue ones; let
+  the world run for longer; crash a `NORMAL` member while every other is
+  available; restart a member that is down, or whose replica failed, with
+  `VSR_START_RECOVER`; each restarted node fetches checkpoints over a
+  caller stream or not, as drawn.
+- **`4`.** Cut or heal a pair, isolate a node or heal everything
+  (`vsr_sim_partition`, `vsr_sim_isolate`).
+- **`8`.** At open, the world's `unsynced_keep_ppm` is drawn below one
+  million. A crash may take a member in any state, recovering or
+  installing included, and several within the budget; under `VSR_DURABLE`,
+  every member at once, all of them started again together. One crash in
+  four is aimed at a member whose store became `READY` with a log made since
+  its last start and has published no checkpoint since: the window in
+  which only the log's own creation covers its name.
+- **`16`.** A member's disk, or several, or every one: fills (a capacity of
+  what it holds plus up to one segment, or no free byte), fails (`EIO` on a
+  drawn set of record kinds, one in five or always), or hangs (a drawn set
+  of kinds, `vsr_sim_disk_hang_ops`). Each fault ends after a drawn span or
+  at a drawn heal. A failed flush is followed, more often than chance, by a
+  crash of that member once the fault has ended.
+- **`128`.** The world's network faults are drawn anew, or set back to
+  none; a pair's connections are reset (`vsr_sim_reset`).
+- **`512`.** On a member that is down: bytes flipped in its log's
+  superblocks, a segment header or a record, in a clients file, or its
+  application image lost or damaged (`iow_image_fault`); or its log or a
+  clients file removed between the restart and the attach. On a member
+  that is up: bit rot on its reads for a drawn span. Damage is drawn only
+  where the budget allows its owing a recovery, and a member with damage on
+  its reads is started again once the span ends.
+- **`1024`.** For a drawn span, a node's link, listener and slot-clear
+  records fail with one errno of the shortage or environment class of
+  decisions/errno-classes, in the kernel before they run or once they ran as
+  Linux would have them, or its engine submissions are refused with a
+  shortage errno after a drawn prefix is taken. Connections to that node are
+  reset meanwhile, so that its peers dial it and its listener accepts.
+
+### Oracles
+
+After every action:
+
+- **I1 Exactly once.** Every reply to one request carries the same op and
+  result (W3), and no request is executed at two ops of the history.
+- **I2 One history.** Every replica applies in order (W1) and reaches the
+  same digest at every op (W2).
+- **I3 What was flushed survives.** A member started again with no damage
+  drawn since its crash recovers its log whole: its store becomes `READY`
+  under `VSR_START_RECOVER` with nothing set aside, and recovers at least
+  the highest `durable` its store status reported at any crash since its
+  last damage. `durable` is the last transaction on media in both modes
+  (`include/vsr-io.h`). A member whose store was never `READY` may find no
+  log.
+- **I4 Only damage fails a replica.** A replica's status reports a failure
+  only on a member with damage drawn, and only with status `CORRUPT`. A
+  start never fails, and no store reports a fatal errno.
+- **I5 Engines run.** No open node's engine has stopped:
+  `vsr_io_get_stats` reports no `failure`.
+
+At the end:
+
+- **I6 Convergence.** Within 60 s of world time after the faults stop and
+  every member is started again, every member is `NORMAL` in one view and
+  epoch, a request of every client is answered, every member has applied
+  every answered request with the history's digest (W8), and no replica,
+  store or engine reports anything it waits for.
+- **I7 One member down.** A drawn member crashes, and requests well over
+  `batch_entries`, twice it plus two, are each answered within 60 s of
+  world time. The member is started again and I6 holds once more.
+
+### End phase
+
+Each set family undoes its faults: partitions heal, the network's faults
+return to none, every disk works with no capacity bound and no hang, and the
+hook's rules and refusals are cleared. Every member that is down, or whose
+replica failed, is started again. I6, then I7, then I6 are checked. A
+failed wait prints every node (`iow_dump_node`) and aborts.
+
+### What it finds
+
+Each family is shown to bite by a bug its fixed area once had, put back:
+
+| Put back | Found by |
+| --- | --- |
+| A primary that applies nothing until every member was sent the commitment (decisions/boundary-final-commit) | I7 |
+| A log made without the directory's flush before `READY` (decisions/log-created-aside) | I3, flag `8` |
+| A failed flush whose bytes are not written again (decisions/failed-flush-writes-again) | I3, flag `16` |
+| A shortage on an `ACCEPT` that stops the engine (decisions/errno-classes) | I5, flag `1024` |
+
+The first seed and profile that find each are in `tests/README.md`.
+
+## Edges
+
+- **I/O world** ([harnesses.md](harnesses.md)). The program uses
+  `io_world`'s public header: its groups, crashes and restarts, its hook's
+  rules and refusals, its application's history and reply table, and its
+  checks. What it learns of a replica comes from STATUS ops and
+  `vsr_io_replica_status`; of an engine, from `vsr_io_get_stats`.
+- **Simulation** ([sim.md](sim.md)). Faults come from the world's network,
+  disk and crash model: per-node disks (`vsr_sim_set_node_disk`), hangs,
+  partitions, resets, file damage (`vsr_sim_file_corrupt`).
+- **The core's scheduler** shares only `tests/lib/random`; its stream is 54.
+
+## Failure handling
+
+- A failed check prints what failed and aborts. The header, printed first,
+  names the seed and profile; a failed wait of the end phase dumps every
+  node first.
+- In campaign mode a `SIGABRT` handler resumes at the next seed after
+  printing the failing seed's header and replay command; the abandoned
+  world leaks, and a campaign with a failure exits 1 without the leak
+  checker.
+- A seed that fails on a product bug gets an open record naming the
+  mechanism, the effect and the replay command
+  ([README.md](README.md) "Open problems").
+
+## Known limits
+
+- No client library, membership change or read barrier
+  (open/test-io-cluster-scheduler).
+- Under `VSR_REPLICATED` the whole group is never down at once: the mode
+  promises nothing then ([model.md](model.md) "Replication and recovery").
+- Only the simulation: real rings run the scripted I/O world tests alone.
+- The history checks the first 8192 ops (W2), and the reply table holds
+  4096 requests, which bounds a run's requests.
