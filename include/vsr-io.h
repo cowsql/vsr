@@ -673,10 +673,11 @@ int vsr_io_submit(struct vsr_io *io, const struct vsr_io_event *events,
                   uint32_t count, uint32_t *consumed);
 /* Fills at most capacity records (at least 5: EINVAL below); *deadline_ns
  * is the earliest engine deadline or VSR_NO_DEADLINE, or the engine's
- * current time when the records filled capacity, and must reach
- * submit_and_wait. Records left over stay queued. The four calls above
- * never call the executor: registration work goes out as FILES_UPDATE and
- * PROVIDE records (decisions/pure-engine-primitives). */
+ * current time when the records filled capacity or a stream waits for
+ * nothing but the next poll, and must reach submit_and_wait. Records left
+ * over stay queued. The four calls above never call the executor:
+ * registration work goes out as FILES_UPDATE and PROVIDE records
+ * (decisions/pure-engine-primitives). */
 int vsr_io_prepare(struct vsr_io *io, uint64_t now_ns, struct vsr_io_sqe *sqes,
                    uint32_t capacity, uint32_t *count, uint64_t *deadline_ns);
 

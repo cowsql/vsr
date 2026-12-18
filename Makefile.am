@@ -105,7 +105,7 @@ REGRESSION_TESTS = tests/regression/trim_resend \
   tests/regression/waiting_status tests/regression/stuck_disk \
   tests/regression/primary_store_bytes \
   tests/regression/matching_retry_after_eviction \
-  tests/regression/fence_before_normal \
+  tests/regression/fence_before_normal tests/regression/called_catchup \
   tests/regression/recovery_below_view \
   tests/regression/commit_before_start_view
 FUZZY_TESTS = tests/fuzzy/cluster tests/fuzzy/cluster_extended \
@@ -355,6 +355,10 @@ tests_regression_recovery_below_view_SOURCES = \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
 tests_regression_recovery_below_view_LDADD = $(LIBVSR)
+tests_regression_called_catchup_SOURCES = tests/regression/called_catchup.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_called_catchup_LDADD = $(LIBVSR)
 tests_regression_commit_before_start_view_SOURCES = \
   tests/regression/commit_before_start_view.c \
   tests/lib/memory.c tests/lib/memory.h \

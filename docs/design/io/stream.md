@@ -141,7 +141,10 @@ link's sends before the END op.
 - `stream_finish`, called from poll only, emits the END op once nothing of
   the stream is outstanding, and frees the stream once its link is gone
   too. A requester's link is gone by then. A source lingers on its link
-  after the END op (invariant 9).
+  after the END op (invariant 9). While a stream waits for nothing but that
+  poll, `vsr_io_streams_poll_due` makes prepare's deadline now
+  ([the engine](engine.md) "vsr_io_prepare"): a close made after the last
+  poll leaves a dialing stream no slot and no deadline.
 - `stream_lose` ends a stream early from this side: it closes the link,
   then applies the effects of a loss. It serves a timeout, a protocol
   error, a refused request frame and the shutdown. A loss the link module
