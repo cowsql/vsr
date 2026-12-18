@@ -262,7 +262,17 @@ enum vsr_io_buffer_ring_flags {
  * `deadline_ns` (executor clock; VSR_NO_DEADLINE never) passes. A positive
  * min_wait_ns batches: once at least one completion exists, waiting continues
  * only until min_wait_ns has elapsed since the call. want=0 with deadline_ns
- * <= now never blocks. reap moves up to capacity completions to the caller.
+ * <= now never blocks. *taken (taken may be NULL) is the records taken,
+ * counted from the batch's start: count when it returns 0. A negative errno
+ * comes with the prefix taken: those records complete as above, the others
+ * produce no completion and had no effect, and the call does not wait. A
+ * chain is taken whole or not at all. PROVIDE records run first wherever
+ * they sit: when *taken > 0 every one of the batch has run, when it is 0
+ * none has. An
+ * executor's own failure that it keeps, returning it from every later
+ * call, is a programming error (decisions/errno-classes: EINVAL, EBADF,
+ * EFAULT...); a shortage or environment errno is returned once, and the
+ * next call tries again. reap moves up to capacity completions to the caller.
  * now is the monotonic clock in nanoseconds, always below VSR_NO_DEADLINE.
  * random fills bytes from the executor's entropy source: getrandom in
  * production, the seeded generator in simulation.
@@ -273,8 +283,8 @@ struct vsr_io_executor_ops {
     uint64_t (*now)(void *ctx);
     void (*random)(void *ctx, void *bytes, size_t size);
     int (*submit_and_wait)(void *ctx, const struct vsr_io_sqe *sqes,
-                           uint32_t count, uint32_t want, uint64_t min_wait_ns,
-                           uint64_t deadline_ns);
+                           uint32_t count, uint32_t *taken, uint32_t want,
+                           uint64_t min_wait_ns, uint64_t deadline_ns);
     uint32_t (*reap)(void *ctx, struct vsr_io_cqe *cqes, uint32_t capacity);
     int (*register_files)(void *ctx, uint32_t slots);
     int (*update_file)(void *ctx, uint32_t slot, int fd); /* fd < 0 clears */
