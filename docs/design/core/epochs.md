@@ -2,7 +2,7 @@
 
 Covers: `src/epochs.c`, `src/epochs.h`
 Contract: `include/vsr.h`; docs/design/model.md "Membership and state availability"; docs/protocol.md "Authority and quorums", "Epoch handoff and witnesses"; docs/vsr-api.md "Initialization", "Requests, replies, and reads", "Log and checkpoint transfer"
-Tests: `tests/unit/inline_members.c`, `tests/integration/epochs.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/next_epoch_before_steady.c`, `tests/regression/fence_before_normal.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/admitted_recovery.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/dead_backup_apply.c`, `tests/fuzzy/cluster.c`
+Tests: `tests/unit/inline_members.c`, `tests/integration/epochs.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/next_epoch_before_steady.c`, `tests/regression/fence_before_normal.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/admitted_recovery.c`, `tests/regression/seeded_recovery.c`, `tests/regression/demoted_before_installed.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/dead_backup_apply.c`, `tests/fuzzy/cluster.c`
 
 ## Purpose
 
@@ -60,9 +60,10 @@ installed.
    pending, the last hard state safe, and the log committed and stored
    through the boundary). No transition round may be active. A member that
    the new membership makes full must already hold the full role. A replica
-   that is full in the new group, or was full in the old one, or is a
-   learner holding the full role, must have applied through the boundary
-   and stored completed-client state through it, with no results pending.
+   whose own role (`status.role`) is full, whether the new membership keeps,
+   demotes or omits it, must have applied through the boundary and stored
+   completed-client state through it, with no results pending. A witness has
+   no application to wait for, even if the previous membership made it full.
 6. **Only an installed current member promises.** EPOCH_STARTED is sent
    only for the replica's current epoch. The replica must be installed and
    a member of the current group, and its configuration durable. A learner
@@ -97,7 +98,11 @@ installed.
     `faults > 0`. A learner that restarted without its state owes one from
     then on, so this holds when a later group admits it. A learner, a removed
     donor, or a member of a group with `faults == 0` takes the single-donor
-    transfer instead, and still owes what it owed.
+    transfer instead, and still owes what it owed. A member that started
+    without a store in the epoch that its seed names has its recovery running
+    before this module is armed and never reaches `EPOCH_FENCE`, so with
+    `faults == 0` it stays `RECOVERING`
+    (open/faultless-primary-reuses-op).
 
 ## How it works
 
@@ -341,6 +346,16 @@ configuration is durable, with no transition round active. It moves the
 learner to `TRANSITIONING` and calls `arm`. A learner that restarts in
 that phase is armed by `vsr_epochs_recovered` instead (below).
 
+### A member without a store
+
+A replica that starts with RECOVER, no store and a seed past epoch 0 discovers
+its epoch through the transition module too, which records it as
+`TRANSFERRING` ([transfer.md](transfer.md) "Discovery, catch-up and warming").
+If that epoch names the replica, the transition module starts its quorum
+recovery and calls `vsr_epochs_discovered`. That calls `arm` and goes straight to
+`EPOCH_CATCHUP`: `EPOCH_FENCE` would only choose how the history arrives, and
+the recovery runs already. When it ends, the member installs like any other.
+
 ### Restart
 
 A new instance starts from a zeroed module. `vsr_epochs_recovered` runs
@@ -416,7 +431,7 @@ applied position.
 `vsr_transition_epoch_recover` and `vsr_transition_epoch` from
 `EPOCH_FENCE`, and `vsr_transition_busy` to tell whether a round is still
 active. The transition module sends the NEW_EPOCH redirects that this
-module consumes. It also restores the boot state before
+module consumes, and calls `vsr_epochs_discovered` for a member without a store. It also restores the boot state before
 `vsr_epochs_recovered` runs.
 
 **Checkpoint** ([checkpoint.md](checkpoint.md)). The module's only call is
@@ -497,6 +512,14 @@ these.
   and that restarted without its state recovers from a quorum, also when an
   epoch that doesn't name it or has `f = 0` comes first; a whole group of
   learners that owe nothing installs from one donor (invariant 11).
+- `tests/regression/seeded_recovery.c`: a member that starts without a store
+  and with the current membership as its seed recovers from a quorum, installs
+  the epoch and votes, and again after it loses its store once more; with
+  `f = 0` it stays `RECOVERING` (invariant 11).
+- `tests/regression/demoted_before_installed.c`: a witness that one epoch
+  makes full and the next demotes or removes before it installed the first
+  installs the next one, or retires; a full member that is demoted or removed
+  waits for its application and stored results first (invariant 5).
 - `tests/regression/learner_follows.c` and `learner_restart.c`: learners
   follow later epochs, collect promises, return to `WARMING` and survive
   restarts (invariant 10).
