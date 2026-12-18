@@ -55,13 +55,14 @@
  * IOC_DEFAULT_STEPS actions each, within a minute on one core. */
 static const uint64_t default_seeds[] = {3, 11, 12};
 static const uint32_t default_profiles[] = {
-    IOC_EXTREMES, IOC_WARM | IOC_EXTREMES | IOC_PARTITIONS | IOC_DISKS |
-                      IOC_NETWORK | IOC_DAMAGE};
+    IOC_EXTREMES, IOC_WARM | IOC_EXTREMES | IOC_PARTITIONS | IOC_HARSH |
+                      IOC_DISKS | IOC_NETWORK | IOC_DAMAGE};
 
 /* The families, in this order: base, partitions, network, harsh, disks,
  * damage, kernel, as each is built. */
 static const struct ioc_family *const families[] = {
-    &ioc_base, &ioc_partitions, &ioc_network, &ioc_disks, &ioc_damage};
+    &ioc_base,  &ioc_partitions, &ioc_network,
+    &ioc_harsh, &ioc_disks,      &ioc_damage};
 
 #define FAMILIES (sizeof(families) / sizeof(families[0]))
 
