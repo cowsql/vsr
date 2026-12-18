@@ -221,9 +221,10 @@ it doesn't take is refused with exit status 2. From a build directory:
 ./tests/fuzzy/iocluster 1 1 200 quiet 1 100
 ```
 
-Without arguments it runs what `make check` runs: seeds 1, 3 and 12 under
-profile 0, then under profile 17 (warm start and disks), 200 actions each,
-within a minute on one core. Seeds 4, 6, 10, 11 and 13 fail I4
+Without arguments it runs what `make check` runs: seeds 1, 3, 12 and 14
+under profile 0, then under profile 149 (warm start, partitions, disks and
+network faults), 200 actions each, within a minute on one core. Seeds 4, 6,
+10, 11 and 13 fail I4
 (`docs/design/open/core-store-batch-exceeds-record.md`). One seed's trace
 is the same, byte for byte, at every run.
 
