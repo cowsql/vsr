@@ -137,8 +137,8 @@ barrier comes from the library and its value from the key-value state.
 The base's clients, `iow_client(1)` to `iow_client(8)`, run in every profile,
 and flag `256` adds programs beside them.
 
-**The base's.** A client has at most one request outstanding. It sends its next number to a
-drawn member, as a command of a drawn size from 64 bytes to the drawn
+**The base's.** A client has at most one request outstanding. It sends its next
+number to a drawn member, as a command of a drawn size from 64 bytes to the drawn
 `command_bytes` (under flag 2, one command in eight is `command_bytes`
 itself), and sends the same request again, the same number and the
 same bytes, after `NOT_PRIMARY` or `BUSY` (once `retry_ns` has passed), after
@@ -164,8 +164,9 @@ view timeouts. Every replica runs `examples/kv.c` (`iow.application`).
   attempt is sent, and after a DONE one time in two.
 - *An incarnation* is `iow_client(n)`, `n` from 9 to 24. Every lane opened takes
   a new one, never used again, and a run has at most `IOC_INCARNATIONS`, 16, of
-  them. The store's `max_clients` is then 24. It sizes arenas alone, so every
-  configuration of flag `2` attaches with it.
+  them. The store's `max_clients` is then 24. It bounds the clients admitted and
+  sizes arenas, but no file, so the configurations that flag `2` draws attach
+  with it as with 8.
 - *A request* is a command on one drawn key: `set kN v<client>.<number>`, so
   that every value set is unique (4 in 8), `incr kN` (2), `del kN` (1) or
   `get kN` (1).
@@ -415,6 +416,7 @@ Each family is shown to bite by a bug its fixed area once had, put back:
 | A log made without the directory's flush before `READY` (decisions/log-created-aside) | I3, flag `8` without flag `1`: a crash before the first checkpoint, whose clients file flushes the directory, loses the log's name; with flag `1` the warm start's checkpoint comes before any crash, and no log is made again |
 | A failed flush whose bytes are not written again (decisions/failed-flush-writes-again) | I3, flag `16` |
 | A shortage on an `ACCEPT` that stops the engine (decisions/errno-classes) | I5, flag `1024` |
+| A route compared with an older log entry of its client, which answers `INVALID` to a matching retry ([core/requests.md](core/requests.md) "Client routes") | Nothing, with flags `4`, `8` and `256`; I8 would name it. It needs a request's load held across a view change, and the request's own entry dropped from the log cache for want of payload while the one before it stays: these runs pin at most 1 KiB a command in a budget of 64 KiB. `tests/regression/matching_retry_after_eviction` scripts it |
 
 The first seed and profile that find each, or the seeds that find none,
 are in `tests/README.md`.

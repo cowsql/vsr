@@ -3,7 +3,8 @@
 Kind: bug
 Affects: `src/transition.c`
 
-Replay: `./tests/fuzzy/iocluster 29 1 200 quiet 268`, which fails I6.
+Replay: `./tests/fuzzy/iocluster 29 1 200 quiet 268`, which fails I6. Seed 79
+ends alike, with five members.
 
 How it shows: under `VSR_REPLICATED`, member 2 stays RECOVERING in view 1 for
 good, while the two others are NORMAL in view 0, answer every request and have

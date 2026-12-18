@@ -275,3 +275,11 @@ A shortage on an `ACCEPT` that stops the engine
 `listener_complete` as a failure set by an `ACCEPT` that fails with any
 errno but `ECANCELED` and `ECONNABORTED`, fails seed 1 of profile 1025, 200
 actions, by I5: an engine stopped with `-ENOBUFS`.
+
+A route compared with an older entry of its client, put back in `decide_route`
+of `src/protocol.c` as a `known` set by every entry the merge takes, whatever
+its request number, is found by no seed from 1 to 200 of profile 268, 200
+actions (I8 would name the `INVALID`).
+`tests/regression/matching_retry_after_eviction`, which scripts the schedule,
+catches it. Of those seeds 29 and 79 fail I6, with the bug put back or not:
+`docs/design/open/recovery-refuses-lower-view.md`.
