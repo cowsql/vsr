@@ -583,7 +583,9 @@ int vsr_io_adopt(struct vsr_io *io, int fd, uint64_t node, uint32_t flags);
  * established links to one node are legal (both ends dialed at once): the
  * link dialed by the lower node identity, oldest first, carries the sends,
  * so both ends agree and the others go idle and are closed by the idle
- * timeout. */
+ * timeout. With idle_timeout_ns 0 they never close, so limits.links must
+ * count two per peer node plus one per stream, or a checkpoint FETCH can
+ * find no free link and retry for good. */
 enum vsr_io_node_state {
     VSR_IO_NODE_UNLINKED, /* No link and none in progress. */
     VSR_IO_NODE_PENDING,  /* Dialing, waiting for the caller, or handshaking. */

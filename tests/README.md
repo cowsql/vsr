@@ -260,7 +260,7 @@ A failed flush whose bytes are not written again
 `rewind_try` of `src/io/store.c` by leaving `issued` where it was, fails
 seed 1 of profile 17, 200 actions, the first seed tried: I3, a member whose
 flushes failed under flag 16 and that was crashed once the fault ended
-recovers transaction 0 of at least 273, with 2 files set aside.
+recovers transaction 0 of at least 273, its log found damaged.
 
 A shortage on an `ACCEPT` that stops the engine
 (`docs/design/decisions/errno-classes.md`), put back in `src/io/link.c`'s
