@@ -138,7 +138,7 @@ Addresses are raw socket addresses, `AF_INET`, `AF_INET6` or `AF_UNIX`
 ```
 dial:     FREE -> CONNECTING (SOCKET, then CONNECT on the raw fd)
           -> HELLO (TRUSTED) | EXTERNAL
-accept:   multishot ACCEPT -> FREE -> HELLO (TRUSTED) | EXTERNAL
+accept:   ACCEPT -> FREE -> HELLO (TRUSTED) | EXTERNAL
 adopt:    flags 0: FREE -> HELLO (takeover only) -> ESTABLISHED
           HANDSHAKE: FREE -> HELLO (TRUSTED) | EXTERNAL
 HELLO     -> takeover, then the HELLOs -> ESTABLISHED
@@ -168,16 +168,36 @@ into an engine file slot (`fd`), with a `FILES_UPDATE` LINKed to a `CLOSE`
 of the raw descriptor on the connect slot. The takeover, its triggers, its
 failure and the listener chain are decisions/link-descriptor-takeover.
 
-Each listen address is a listener: a chain of `SOCKET` (`DIRECT` into its
-own engine slot), `BIND`, `LISTEN` and a multishot `ACCEPT`, set up at the
-first prepare (decisions/executor-contract-conformance). A terminated
-accept is re-armed after `-ECANCELED`, `-EMFILE`, `-ENFILE`,
-`-ECONNABORTED` or an end without `MORE`; any other failure, like no free
-engine file slot for the listening socket (`-ENFILE`), is fatal for the
+Each listen address is a listener (decisions/one-accept-at-a-time): a
+chain of `SOCKET` (`DIRECT` into its own engine slot), `BIND`, `LISTEN` and
+its first single-shot `ACCEPT`, set up at the first prepare
+(decisions/executor-contract-conformance). A listener has one `ACCEPT` in
+flight, armed only at a prepare that finds a link entry free and no
+descriptor in `orphans`; a setup that finds none ends its chain at
+`LISTEN`, and the kernel's backlog holds the connections meanwhile. Its
+states:
+
+```
+SETUP     -> chain out -> STARTING
+STARTING  -> success -> REARM; failure -> WAITING (slot cleared)
+REARM     -> entry free, no orphan -> ACCEPT out -> ACCEPTING
+ACCEPTING -> success, -ECONNABORTED, -ECANCELED -> REARM;
+             failure -> WAITING (same socket)
+WAITING   -> LISTEN deadline -> SETUP (no socket) | REARM
+any       -> programming errno, shutdown -> CANCEL -> CLOSING -> FREE
+             (shutdown in SETUP, or in WAITING with no socket: FREE)
+```
+
+A failed setup (no free engine file slot counts as `-ENFILE`) clears its
+slot and is made again whole after the engine's backoff; a failed later
+`ACCEPT` goes out again on the same socket after it. An environment errno
+is the listener's `waiting` until a setup or `ACCEPT` succeeds, and a
+success starts the backoff over. Only a programming errno is fatal for the
 engine (`stats.failure`) and ends that listener. An accepted descriptor
 becomes an inbound PEER link with no node yet. When no link entry is free
-or the engine is closing, it is parked in `orphans` and closed by the next
-prepare.
+(a dial took the last one since the `ACCEPT` was armed) or the engine is
+closing, it is parked in `orphans`, one per listener at most, and closed by
+the next prepare.
 
 With `options.nodelay`, each taken-over socket gets one `TCP_NODELAY`
 record whose result is ignored, except a socket dialed to an `AF_UNIX`
@@ -480,7 +500,7 @@ completed:
   `RECV`, then a `CLOSE` (decisions/closing-link-cancels).
 
 The entry frees by invariant 11. `vsr_io_links_shutdown` cancels the
-listeners, closes every link with `-ECANCELED`, completes every queue with
+listeners (one whose retry waits has its `LISTEN` deadline disarmed), closes every link with `-ECANCELED`, completes every queue with
 CANCELLED and clears the dial schedule. The engine's close waits until
 every link is FREE and every slot is free.
 
@@ -510,7 +530,7 @@ every link is FREE and every slot is free.
 - **Snapshots ([snapshot.md](snapshot.md)).** A fetch resolves its source
   node with `vsr_io_links_lookup`.
 - **Executor ([uring.md](uring.md)).** The records the module emits:
-  `SOCKET`, `BIND`, `LISTEN`, multishot `ACCEPT`, `CONNECT`, `RECV`
+  `SOCKET`, `BIND`, `LISTEN`, single-shot `ACCEPT`, `CONNECT`, `RECV`
   (multishot with `BUFFER_SELECT`, or plain for the preamble), vectored
   `SEND` with `ZERO_COPY` and `FIXED_BUFFER` and their NOTIFs,
   `FILES_UPDATE`, `SETSOCKOPT`, `SHUTDOWN`, `CANCEL` and `CLOSE`. The
@@ -539,8 +559,10 @@ every link is FREE and every slot is free.
   through the review, never before their bytes are released.
 - **Link loss** by reset, end of stream or a failed receive closes the
   link with the error; a stream link's loss goes to its stream.
-- **Listener failures** other than the transient ones are fatal for the
-  engine.
+- **Listener failures** wait out the engine's backoff and are made again:
+  a whole setup, or the `ACCEPT` on the same socket; an environment errno
+  shows in `stats.waiting` meanwhile. Only a programming errno is fatal
+  for the engine (decisions/one-accept-at-a-time).
 
 ## Tests
 
@@ -557,8 +579,13 @@ sockets, and checks records, completions and pool references:
   8).
 - `test_election`: a simultaneous dial elects the same carrier on both
   ends, and the idle timeout closes the other link (invariant 3).
-- `test_listener_and_pressure` and `test_capacity`: listener failures,
-  accept re-arm, `-ENOBUFS`, and prepare under record and slot pressure.
+- `test_listener_setup`, `test_listener_accept` and
+  `test_listener_one_accept`: a failed setup and a failed `ACCEPT` by errno
+  class, their backoff and `waiting`, shutdown while one waits, no
+  `ACCEPT` with the link table full, the one orphan a racing dial leaves,
+  and a flood against a full table that leaks nothing.
+- `test_listener_and_pressure` and `test_capacity`: accept re-arm,
+  `-ENOBUFS`, and prepare under record and slot pressure.
 - `test_receive_splits`, `test_receive_fill`, `test_receive_pressure` and
   `test_receive_random`: frames split at every byte boundary across
   slabs, full and slab-sized frames, refused delivery retried at poll,
@@ -584,9 +611,10 @@ sockets, and checks records, completions and pool references:
   accepted and adopted links on the handshake timeout alone, a dial with
   no free link entry, and the bound on relinking after a fault.
 
-`tests/integration/engine.c` runs the module inside real engines, and its
-`test_queue_full` checks the paced eviction. `tests/integration/streams.c`
-(`test_burst`) checks a stream link's held runs and pause, and
+`tests/integration/engine.c` runs the module inside real engines: its
+`test_queue_full` checks the paced eviction, and `test_listener_faults` a
+node whose listener fails for a while in a running group.
+`tests/integration/streams.c` (`test_burst`) checks a stream link's held runs and pause, and
 `tests/integration/executor_conformance.c` the `AF_UNIX` zero-copy refusal
 on both executors.
 
@@ -596,8 +624,6 @@ on both executors.
   CRC32C alone (open/link-keyed-handshake).
 - An `EXTERNAL` completion with OK and no node records `VSR_EINVAL` as
   the node's last error (open/link-handshake-no-node-error).
-- An accept flood past the orphan table leaks descriptors
-  (open/link-accept-flood-orphans).
 - An accepted link does not know its peer's address
   (open/link-accepted-peer-address).
 - An `EXTERNAL` inbound link cannot carry a stream

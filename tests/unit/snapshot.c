@@ -1061,20 +1061,23 @@ static uint32_t find_listener(const struct vsr_io_address *address)
     return NONE;
 }
 
+/* Hands the first queued connection of a listener to its armed ACCEPT,
+ * which it ends (a single-shot accept). */
 static void listener_deliver(struct engine *e, uint32_t index)
 {
     struct sock *listener = &world.socks[index];
+    uint32_t child;
 
-    while (listener->accept_armed && listener->backlog_count > 0) {
-        uint32_t child = listener->backlog[0];
-
-        memmove(listener->backlog, listener->backlog + 1,
-                (listener->backlog_count - 1) * sizeof(listener->backlog[0]));
-        listener->backlog_count--;
-        world.socks[child].raw_fd = fd_alloc();
-        complete(e, listener->accept_ud, world.socks[child].raw_fd,
-                 VSR_IO_CQE_MORE, 0);
+    if (!listener->accept_armed || listener->backlog_count == 0) {
+        return;
     }
+    child = listener->backlog[0];
+    memmove(listener->backlog, listener->backlog + 1,
+            (listener->backlog_count - 1) * sizeof(listener->backlog[0]));
+    listener->backlog_count--;
+    listener->accept_armed = false;
+    world.socks[child].raw_fd = fd_alloc();
+    complete(e, listener->accept_ud, world.socks[child].raw_fd, 0, 0);
 }
 
 static uint32_t world_connect(uint32_t client, const struct vsr_io_address *to)
@@ -1782,7 +1785,8 @@ static void engine_step(struct engine *e)
         if (kind == VSR_IO_DEADLINE_STREAM) {
             vsr_io_streams_deadline(io, index, world.now);
         } else if (kind == VSR_IO_DEADLINE_LINK ||
-                   kind == VSR_IO_DEADLINE_DIAL) {
+                   kind == VSR_IO_DEADLINE_DIAL ||
+                   kind == VSR_IO_DEADLINE_LISTEN) {
             vsr_io_links_deadline(io, kind, index, world.now);
         }
     }

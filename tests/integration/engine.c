@@ -34,7 +34,9 @@
  * a full node send queue during an epoch transition and
  * a learner's node crashing (decisions/send-queue-rules); a backup's node
  * down for several batches of commits; a replicated backup whose disk fails
- * for a while; two groups on three engines through a crash.
+ * for a while; two groups on three engines through a crash; a node whose
+ * listener fails, its setup and its ACCEPTs, for a while
+ * (decisions/one-accept-at-a-time).
  *
  * IOW_TEST=name runs one test; IOW_SEED=n changes the simulation's seed
  * of every test (the default is the test's own); IOW_TRACE=1 prints the
@@ -1195,6 +1197,100 @@ static void test_read_errors(void)
 }
 
 /* -------------------------------------------------------------------------
+ * A listener's failures (decisions/one-accept-at-a-time)
+ * ---------------------------------------------------------------------- */
+
+static int32_t waiting_of(const struct iow_node *n)
+{
+    struct vsr_io_stats stats;
+
+    vsr_io_get_stats(n->io, &stats);
+    return stats.waiting;
+}
+
+static bool waits_addrinuse(void *ctx)
+{
+    return waiting_of(ctx) == EADDRINUSE;
+}
+
+/* The rules iow_rule placed second and third: the ACCEPTs' faults. */
+static uint32_t accept_hits(const struct iow_node *n)
+{
+    return n->hook.rules[1].hits + n->hook.rules[2].hits;
+}
+
+static bool listener_up(void *ctx)
+{
+    const struct iow_node *n = ctx;
+    struct vsr_io_stats stats;
+
+    vsr_io_get_stats(n->io, &stats);
+    return accept_hits(n) == 4 && stats.waiting == 0 && stats.links >= 2;
+}
+
+/* No engine of the world has stopped. */
+static void check_running(void)
+{
+    for (uint32_t i = 0; i < iow.nodes; ++i) {
+        struct vsr_io_stats stats;
+
+        if (!iow.node[i].open) {
+            continue;
+        }
+        vsr_io_get_stats(iow.node[i].io, &stats);
+        CHECK(stats.failure == 0);
+    }
+}
+
+/* A running group's backup comes back with a listener that fails: the
+ * hook makes its ACCEPTs complete -EADDRINUSE once, then -ENOMEM three
+ * times, and its own dials fail meanwhile, so that its links come from
+ * its peers' dials. The first ACCEPT ends its setup chain, so the setup is
+ * made again after the backoff and EADDRINUSE shows in `waiting`; the
+ * -ENOMEMs fail the next setups unshown. No engine stops, the group
+ * answers meanwhile, and once a setup succeeds `waiting` clears and the
+ * peers' dials link. */
+static void test_listener_faults(void)
+{
+    struct iow_group g;
+    struct iow_app *primary;
+    struct iow_node *n;
+    uint32_t index;
+
+    iow_open_sim(3, seed(17), NULL);
+    g = iow_group_open(3, iow_cluster(17));
+    iow_group_commit(&g, 4);
+    primary = iow_group_primary(&g);
+    CHECK(primary != NULL);
+    index = (index_of(&g, primary) + 1) % 3;
+    n = g.apps[index]->node;
+    iow_crash(n);
+    iow_group_commit(&g, 2);
+    iow_restart(n);
+    iow_rule(n, iow_match_opcode, (void *)(uintptr_t)VSR_IO_SQE_CONNECT,
+             IOW_FAIL, -ECONNREFUSED, 100000);
+    iow_rule(n, iow_match_opcode, (void *)(uintptr_t)VSR_IO_SQE_ACCEPT,
+             IOW_FAIL, -EADDRINUSE, 1);
+    iow_rule(n, iow_match_opcode, (void *)(uintptr_t)VSR_IO_SQE_ACCEPT,
+             IOW_FAIL, -ENOMEM, 3);
+    g.apps[index] = recover(n, iow_cluster(17), index + 1, 3, 0);
+    CHECK(iow_run_until(waits_addrinuse, n, 10000 * IOW_MS));
+    check_running();
+    iow_group_commit(&g, 2);
+    check_running();
+    CHECK(iow_run_until(listener_up, n, 20000 * IOW_MS));
+    check_running();
+    iow_rules_clear(n);
+    wait_caught_up(g.apps[index], committed_of(iow_group_primary(&g)));
+    iow_group_commit(&g, 2);
+    check_running();
+    CHECK(waiting_of(n) == 0);
+    CHECK(iow_run_until(iow_group_normal, &g, 20000 * IOW_MS));
+    iow_group_close(&g);
+    iow_close();
+}
+
+/* -------------------------------------------------------------------------
  * Two groups on the same engines
  * ---------------------------------------------------------------------- */
 
@@ -1284,6 +1380,7 @@ int main(int argc, char **argv)
     RUN(test_queue_full);
     RUN(test_write_errors);
     RUN(test_read_errors);
+    RUN(test_listener_faults);
 #undef RUN
     return 0;
 }

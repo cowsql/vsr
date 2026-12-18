@@ -7,10 +7,12 @@ A link's descriptor is raw until the link takes it over, then an engine
 file slot.
 
 - A dialed link issues `SOCKET`, then `CONNECT` on the raw descriptor.
-- A listener runs a plain multishot `ACCEPT`, which yields raw
-  descriptors. The listener's own socket is `DIRECT` into an explicit
-  engine slot: one chain per listen address, `SOCKET`, `BIND`, `LISTEN` and
-  `ACCEPT`, LINKed with `SKIP_SUCCESS` on all but the `ACCEPT`.
+- A listener runs plain single-shot `ACCEPT`s, one at a time
+  (decisions/one-accept-at-a-time), which yield raw descriptors. The
+  listener's own socket is `DIRECT` into an explicit engine slot: one
+  chain per listen address, `SOCKET`, `BIND`, `LISTEN` and the first
+  `ACCEPT`, LINKed with `SKIP_SUCCESS` on all but the last; it ends at
+  `LISTEN` when no link entry is free.
 - `vsr_io_adopt` brings a raw descriptor.
 
 The takeover is a `FILES_UPDATE` record installing the raw descriptor into

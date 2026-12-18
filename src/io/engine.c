@@ -448,6 +448,10 @@ static void bind_deadlines(struct vsr_io *io)
         io->links.links[i].deadline =
             deadline_base(options, VSR_IO_DEADLINE_LINK) + i;
     }
+    for (uint32_t i = 0; i < options->listen_count; ++i) {
+        io->links.listener_table[i].deadline =
+            deadline_base(options, VSR_IO_DEADLINE_LISTEN) + i;
+    }
     for (uint32_t i = 0; i < io->streams.count; ++i) {
         io->streams.streams[i].deadline =
             deadline_base(options, VSR_IO_DEADLINE_STREAM) + i;

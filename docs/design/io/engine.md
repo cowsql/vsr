@@ -355,7 +355,8 @@ batches, and the `PROVIDE` record. A smaller one, or `now_ns` at or above
 2. Provision: `vsr_io_pool_provide` moves the FREE slabs above the floor
    to KERNEL and lists them. When it lists any, the last place in the batch
    is set aside for their `PROVIDE` record.
-3. `vsr_io_links_prepare`: listener setup on the first call, dials,
+3. `vsr_io_links_prepare`: orphan closes, listener setups (on the first
+   call and at their retries) and accepts, dials,
    handshakes, coalesced sends, receives, teardowns
    ([io/link.md](link.md)).
 4. `vsr_io_streams_prepare`: file chunk reads.

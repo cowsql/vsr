@@ -101,7 +101,8 @@
  * Descriptors (decisions/link-descriptor-takeover): a link's socket is a RAW
  * descriptor until the engine takes it over, and an engine FILE SLOT from then
  * on. A dialed link issues SOCKET, then CONNECT on the raw descriptor; a
- * listener runs a plain multishot ACCEPT; vsr_io_adopt brings a raw descriptor.
+ * listener runs plain single-shot ACCEPTs, one at a time
+ * (decisions/one-accept-at-a-time); vsr_io_adopt brings a raw descriptor.
  * The takeover is a record (decisions/link-descriptor-takeover): a FILES_UPDATE
  * of the raw descriptor into an engine slot, LINKed to a CLOSE of the raw
  * descriptor (SKIP_SUCCESS), issued on the connect slot from prepare; the link
@@ -311,24 +312,35 @@ struct vsr_io_link {
 
 enum vsr_io_listener_state {
     VSR_IO_LISTENER_FREE,
-    VSR_IO_LISTENER_SETUP,  /* SOCKET/BIND/LISTEN/ACCEPT chain to emit. */
-    VSR_IO_LISTENER_ACTIVE, /* Multishot ACCEPT armed. */
-    VSR_IO_LISTENER_REARM,  /* ACCEPT terminated; to issue again. */
-    VSR_IO_LISTENER_CANCEL, /* Shutdown: CANCEL and CLOSE to emit. */
-    VSR_IO_LISTENER_CLOSING /* Waiting for the ACCEPT to terminate. */
+    VSR_IO_LISTENER_SETUP,     /* A new SOCKET/BIND/LISTEN chain to emit, the
+                                  ACCEPT ending it when it may be armed. */
+    VSR_IO_LISTENER_STARTING,  /* That chain in flight. */
+    VSR_IO_LISTENER_REARM,     /* Listening; the ACCEPT to arm at a prepare
+                                  that finds a link entry free and no
+                                  orphan. */
+    VSR_IO_LISTENER_ACCEPTING, /* One single-shot ACCEPT in flight. */
+    VSR_IO_LISTENER_WAITING,   /* A failure's backoff on the LISTEN deadline,
+                                  nothing in flight: then a new setup
+                                  (file_slot NONE) or the ACCEPT again. */
+    VSR_IO_LISTENER_CANCEL,    /* Shutdown: CANCEL and CLOSE to emit. */
+    VSR_IO_LISTENER_CLOSING    /* Waiting for the ACCEPT to terminate. */
 };
 
-/* One listen address (vsr_io_options.listen[i]). The listening socket is
- * DIRECT into an engine file slot; the chain shares one LISTEN slot whose
- * only counted completions are the ACCEPT's (SKIP_SUCCESS on the rest), so
- * a failed BIND or LISTEN completes it once with the error. */
+/* One listen address (vsr_io_options.listen[i]),
+ * decisions/one-accept-at-a-time. The listening socket is DIRECT into an
+ * engine file slot; the setup chain shares one LISTEN slot whose only
+ * counted completion is its last record's (SKIP_SUCCESS on the rest), so a
+ * failure anywhere in it completes the slot once with the error. Each later
+ * ACCEPT takes a LISTEN slot of its own. */
 struct vsr_io_listener {
     uint32_t state; /* enum vsr_io_listener_state */
     uint32_t file_slot;
-    uint32_t slot;   /* Slot table index of the ACCEPT, or NONE. */
-    uint32_t cancel; /* Slot of the CANCEL/CLOSE pair, or NONE. */
-    int32_t waiting; /* Errno, positive, of the environment failure the
-                        listener waits out (decisions/errno-classes), or 0. */
+    uint32_t slot;     /* Slot table index of the chain or ACCEPT, or NONE. */
+    uint32_t cancel;   /* Slot of the CANCEL/CLOSE pair, or NONE. */
+    uint32_t deadline; /* LISTEN deadline handle, bound at init. */
+    uint32_t attempts; /* Failures in a row, setup or ACCEPT. */
+    int32_t waiting;   /* Errno, positive, of the environment failure the
+                          listener waits out (decisions/errno-classes), or 0. */
 };
 
 struct vsr_io_links {
@@ -355,7 +367,8 @@ struct vsr_io_links {
     uint64_t reassembled;    /* Frames copied into a reassembly slab. */
     uint32_t listen_started; /* 1 once the first prepare set listeners up. */
     uint32_t orphans_count;  /* Accepted descriptors with no free link,
-                                closed by the next prepare. */
+                                closed by the next prepare: one per
+                                listener at most. */
     int32_t orphans[VSR_IO_LINK_ORPHANS];
     struct vsr_io_listener listener_table[VSR_IO_LISTENERS_MAX];
 };
@@ -431,9 +444,9 @@ void vsr_io_links_close(struct vsr_io *io, uint32_t link, int32_t error);
  * through the engine's forwarded-op queue. */
 void vsr_io_links_poll(struct vsr_io *io, uint64_t now);
 /* A popped LINK deadline (dial, handshake or idle timeout of link `index`),
- * DIAL deadline (backoff of node `index`) or LISTEN deadline (retry of
- * listener `index`; nothing arms it yet, and it is ignored), dispatched by
- * the engine's poll before vsr_io_links_poll. */
+ * DIAL deadline (backoff of node `index`) or LISTEN deadline (the retry of
+ * listener `index`: a new setup, or its ACCEPT again), dispatched by the
+ * engine's poll before vsr_io_links_poll. */
 void vsr_io_links_deadline(struct vsr_io *io, uint16_t kind, uint32_t index,
                            uint64_t now);
 /* Prepare-time work: listener setup and re-arms, orphan closes, dials,
