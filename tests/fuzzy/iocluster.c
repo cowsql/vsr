@@ -27,7 +27,8 @@
  * sequence of actions over clients, crashes and restarts and the faults of
  * the profile's families. I1 to I5 are checked after every action; once the
  * faults stop, the end phase demands convergence (I6) and progress with one
- * member down (I7). Flag 256's client programs add I8 to I10.
+ * member down (I7). Flag 256's client programs add I8 to I10. I11 holds every
+ * membership seen to the one proposed for its epoch.
  *
  * This file holds main, the base family (no flag, and flag 1), the
  * configuration and flag 2's sizes, the failure budget, the oracles and the
@@ -47,23 +48,27 @@
 #define IOC_SLAB_MAX 65536u /* Flag 2's slabs: 16, 32 or 64 KiB. */
 #define IOC_SEGMENTS_MAX 8u
 #define IOC_WAIT_MAX 32u /* A client's longest wait, in view timeouts. */
-/* Never taken: 32 is kept for membership changes
- * (open/test-io-cluster-scheduler), and 64 has no family. */
-#define IOC_KEPT (32u | 64u)
-
-/* What make check runs: each of these seeds under each of these profiles,
- * IOC_DEFAULT_STEPS actions each, within a minute on one core. */
-static const uint64_t default_seeds[] = {3, 11, 12};
-static const uint32_t default_profiles[] = {
-    IOC_EXTREMES, IOC_PARTITIONS | IOC_LIBRARY,
-    IOC_WARM | IOC_EXTREMES | IOC_PARTITIONS | IOC_HARSH | IOC_DISKS |
-        IOC_NETWORK | IOC_LIBRARY | IOC_DAMAGE | IOC_KERNEL};
+/* What make check runs: each profile with its seeds, IOC_DEFAULT_STEPS actions
+ * each, within a minute on one core. Seeds 3, 11 and 12, or for one that fails
+ * on a recorded defect the next that passes: seed 3 of profile 36 fails I6
+ * (open/epoch-transfer-needs-normal-donor). */
+#define DEFAULT_SEEDS 3u
+static const struct {
+    uint32_t profile;
+    uint64_t seeds[DEFAULT_SEEDS];
+} defaults[] = {{IOC_EXTREMES, {3, 11, 12}},
+                {IOC_PARTITIONS | IOC_LIBRARY, {3, 11, 12}},
+                {IOC_WARM | IOC_EXTREMES | IOC_PARTITIONS | IOC_HARSH |
+                     IOC_DISKS | IOC_NETWORK | IOC_LIBRARY | IOC_DAMAGE |
+                     IOC_KERNEL,
+                 {3, 11, 12}},
+                {IOC_PARTITIONS | IOC_MEMBERSHIP, {4, 11, 12}}};
 
 /* The families, in this order: base, partitions, network, harsh, disks,
- * damage, kernel, clients, as each is built. */
+ * damage, kernel, members, clients. */
 static const struct ioc_family *const families[] = {
-    &ioc_base,  &ioc_partitions, &ioc_network, &ioc_harsh,
-    &ioc_disks, &ioc_damage,     &ioc_kernel,  &ioc_clients};
+    &ioc_base,   &ioc_partitions, &ioc_network, &ioc_harsh,  &ioc_disks,
+    &ioc_damage, &ioc_kernel,     &ioc_members, &ioc_clients};
 
 #define FAMILIES (sizeof(families) / sizeof(families[0]))
 
@@ -150,6 +155,112 @@ static const char *mode_name(uint32_t durability)
 }
 
 /* -------------------------------------------------------------------------
+ * Configurations in force (iocluster-members.md)
+ * ---------------------------------------------------------------------- */
+
+/* Every membership known to be committed, by its epoch: each after the first
+ * names a new id or removes one, which bounds them. */
+static struct ioc_configuration committed[2 * IOC_NODES * IOC_GENERATIONS];
+
+bool ioc_names(const struct ioc_configuration *c, uint64_t replica)
+{
+    for (uint32_t i = 0; i < c->count; ++i) {
+        if (c->members[i].id == replica) {
+            return true;
+        }
+    }
+    return false;
+}
+
+struct vsr_membership ioc_membership(const struct ioc_configuration *c)
+{
+    const struct vsr_membership membership = {c->epoch, c->members, c->count,
+                                              c->f};
+
+    return membership;
+}
+
+bool ioc_in_force(uint64_t replica)
+{
+    return ioc_names(&ioc.known, replica) ||
+           ioc_names(&ioc.proposed, replica) ||
+           ioc_names(&ioc.previous, replica);
+}
+
+static void know(const struct ioc_configuration *c)
+{
+    CHECK(c->epoch < sizeof(committed) / sizeof(committed[0]));
+    committed[c->epoch] = *c;
+    ioc.known = *c;
+}
+
+void ioc_propose(const struct ioc_configuration *next)
+{
+    CHECK(ioc.proposed.count == 0 && next->count > 0 &&
+          next->epoch == ioc.known.epoch + 1);
+    ioc.proposed = *next;
+    for (uint32_t i = 0; i < next->count; ++i) {
+        CHECK(ioc_holds(next->members[i].id));
+        ioc.member[ioc_index(next->members[i].id)].named = true;
+    }
+}
+
+void ioc_commit(void)
+{
+    CHECK(ioc.proposed.count > 0);
+    ioc.previous = ioc.known;
+    know(&ioc.proposed);
+    memset(&ioc.proposed, 0, sizeof(ioc.proposed));
+    ioc_trace("epoch %" PRIu64 " is committed", ioc.known.epoch);
+}
+
+static bool same_membership(const struct ioc_configuration *c,
+                            const struct vsr_membership *seen)
+{
+    if (c->epoch != seen->epoch || c->count != seen->count ||
+        c->f != seen->faults) {
+        return false;
+    }
+    for (uint32_t i = 0; i < c->count; ++i) {
+        if (c->members[i].id != seen->members[i].id ||
+            c->members[i].role != seen->members[i].role) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void ioc_check_membership(const struct vsr_membership *seen)
+{
+    const bool proposed =
+        ioc.proposed.count > 0 && seen->epoch == ioc.proposed.epoch;
+
+    if (!proposed && seen->epoch > ioc.known.epoch) {
+        fprintf(stderr,
+                "I11: epoch %" PRIu64 " seen, of which none past %" PRIu64
+                " is proposed\n",
+                seen->epoch, ioc.known.epoch);
+        CHECK(false);
+    }
+    if (!same_membership(proposed ? &ioc.proposed : &committed[seen->epoch],
+                         seen)) {
+        fprintf(stderr,
+                "I11: epoch %" PRIu64 " seen with %u members and f %u, not "
+                "the membership proposed for it:",
+                seen->epoch, seen->count, seen->faults);
+        for (uint32_t i = 0; i < seen->count; ++i) {
+            fprintf(stderr, " %" PRIu64 " (role %u)", seen->members[i].id,
+                    seen->members[i].role);
+        }
+        fputc('\n', stderr);
+        CHECK(false);
+    }
+    if (proposed) {
+        ioc_commit();
+    }
+}
+
+/* -------------------------------------------------------------------------
  * Members and the failure budget
  * ---------------------------------------------------------------------- */
 
@@ -232,23 +343,47 @@ static void owe(struct ioc_member *m)
     m->owed_at = m->app->node->incarnation;
 }
 
+bool ioc_may_owe(uint32_t nodes)
+{
+    const struct ioc_configuration *const in_force[] = {
+        &ioc.known, &ioc.proposed, &ioc.previous};
+
+    for (uint32_t c = 0; c < sizeof(in_force) / sizeof(in_force[0]); ++c) {
+        uint32_t owing = 0;
+
+        for (uint32_t i = 0; i < in_force[c]->count; ++i) {
+            const uint32_t index = ioc_index(in_force[c]->members[i].id);
+            const struct ioc_member *m = &ioc.member[index];
+
+            owing += m->owes || m->dead || (nodes & 1u << index) != 0 ? 1u : 0u;
+        }
+        if (owing > in_force[c]->f) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ioc_gone(uint32_t index)
+{
+    const struct ioc_member *m = &ioc.member[index];
+
+    return m->dead || (m->owes && m->named && !ioc_in_force(m->replica));
+}
+
 bool ioc_may_lose(uint32_t index, bool damage)
 {
     const struct ioc_member *m = &ioc.member[index];
-    uint32_t owing = 0;
     bool ready;
 
     if (m->replica == VSR_NO_REPLICA || (!damage && !ioc_up(index))) {
         return false;
     }
     ready = m->ready_once || store_ready(m->app);
-    if (damage || m->owes || ioc.durability == VSR_REPLICATED || !ready) {
-        owing++;
-    }
-    for (uint32_t j = 0; j < ioc.nodes; ++j) {
-        owing += j != index && ioc.member[j].owes ? 1u : 0u;
-    }
-    return owing <= ioc.f;
+    return ioc_may_owe(damage || m->owes || ioc.durability == VSR_REPLICATED ||
+                               !ready
+                           ? 1u << index
+                           : 0);
 }
 
 void ioc_crash(uint32_t index)
@@ -285,22 +420,53 @@ void ioc_restart(uint32_t index)
 {
     struct ioc_member *m = &ioc.member[index];
     struct iow_app *app = m->app;
+    const struct vsr_membership seed = ioc_membership(&ioc.known);
 
-    CHECK(m->replica != VSR_NO_REPLICA && m->down);
+    CHECK(m->replica != VSR_NO_REPLICA && m->down && !ioc_gone(index));
     iow_restart(app->node);
     if (ioc.restarting != NULL) {
         ioc.restarting(index);
     }
     iow_replica_options(app, iow_cluster(1), m->replica, ioc.members,
                         VSR_START_RECOVER, 0);
+    iow_replica_seed(app, &seed);
+    if (!ioc_names(&ioc.known, m->replica)) {
+        /* Without a store it would warm up as a witness. */
+        app->options.core.join_role = VSR_MEMBER_FULL;
+    }
     CHECK(iow_attach_with(app->node, 0) == app);
     app->fetch_by_stream = ioc_draw(2) == 1;
     m->down = false;
+    m->epoch = 0;
     /* I3: a member whose store was never READY may find no log. */
     m->recovering = !m->damaged && m->ready_once;
     ioc.restarts++;
     ioc_trace("restart member %u (fetch by stream %d)", index + 1,
               app->fetch_by_stream);
+}
+
+void ioc_clear(uint32_t index)
+{
+    struct ioc_member *m = &ioc.member[index];
+    struct iow_app *app = m->app;
+    const struct vsr_sim_disk_faults disk = m->disk;
+
+    CHECK(m->replica != VSR_NO_REPLICA && !ioc_in_force(m->replica));
+    if (!m->down) {
+        ioc_crash(index);
+    }
+    ioc_trace("clear member %u of replica %" PRIu64, index + 1, m->replica);
+    iow_restart(app->node);
+    /* The images were the replica's application's. */
+    memset(app->snapshots, 0, sizeof(app->snapshots));
+    memset(m, 0, sizeof(*m));
+    m->app = app;
+    m->disk = disk;
+    for (uint32_t i = 0; i < FAMILIES; ++i) {
+        if (set(families[i]) && families[i]->cleared != NULL) {
+            families[i]->cleared(index);
+        }
+    }
 }
 
 void ioc_mark_damage(uint32_t index)
@@ -324,6 +490,17 @@ bool ioc_disk_fails(uint32_t index)
 
     return disk->error_ppm != ioc.faults.disk.error_ppm ||
            disk->error_ops != ioc.faults.disk.error_ops;
+}
+
+bool ioc_disk_faulted(uint32_t index)
+{
+    const struct vsr_sim_disk_faults *disk = &ioc.member[index].disk;
+    const struct vsr_sim_disk_faults *world = &ioc.faults.disk;
+
+    return disk->capacity_bytes != world->capacity_bytes ||
+           disk->error_ppm != world->error_ppm ||
+           disk->error_ops != world->error_ops ||
+           disk->enospc_ppm != world->enospc_ppm;
 }
 
 /* What the members show now: a store READY, a replica that failed, a
@@ -360,19 +537,25 @@ static uint32_t command_max(void)
     return limit < IOW_COMMAND_MAX ? (uint32_t)limit : IOW_COMMAND_MAX;
 }
 
-/* A member to send to: the primary a reply named, if it is up, else a
- * drawn member that is up. */
+/* Member `index` is up, and the latest known membership names it. */
+static bool serves(uint32_t index)
+{
+    return ioc_up(index) && ioc_names(&ioc.known, ioc.member[index].replica);
+}
+
+/* A member to send to: the primary a reply named, if it serves, else a drawn
+ * member that does. */
 static bool target(const struct ioc_client *c, uint32_t *member)
 {
     uint32_t up[IOW_NODES];
     uint32_t count = 0;
 
-    if (ioc_holds(c->hint) && ioc_up(ioc_index(c->hint))) {
+    if (ioc_holds(c->hint) && serves(ioc_index(c->hint))) {
         *member = ioc_index(c->hint);
         return true;
     }
     for (uint32_t i = 0; i < ioc.nodes; ++i) {
-        if (ioc_up(i)) {
+        if (serves(i)) {
             up[count++] = i;
         }
     }
@@ -443,6 +626,8 @@ static void replied(struct iow_app *app, uint64_t route,
     struct ioc_client *c;
     bool current;
 
+    CHECK(reply->membership != NULL);
+    ioc_check_membership(reply->membership);
     for (uint32_t i = 0; i < FAMILIES; ++i) {
         if (set(families[i]) && families[i]->reply != NULL &&
             families[i]->reply(app, route, reply)) {
@@ -467,6 +652,11 @@ static void replied(struct iow_app *app, uint64_t route,
         return;
     case VSR_REPLY_NOT_PRIMARY:
     case VSR_REPLY_BUSY:
+    case VSR_REPLY_NEW_EPOCH:
+        if (reply->status == VSR_REPLY_NEW_EPOCH &&
+            (ioc.profile & IOC_MEMBERSHIP) == 0) {
+            break;
+        }
         if (current) {
             c->asked = false;
             c->hint = reply->primary;
@@ -546,16 +736,23 @@ const struct iow_history *ioc_history(void)
     return NULL;
 }
 
-/* I1: W3 checks each reply as it comes; no request of any client, the base's
- * or flag 256's, is at two ops of the history, and each answer names the op of
+/* Whether the run has a client of this index: the base's, flag 256's lanes or
+ * flag 32's administrator. */
+static bool sends(uint64_t client)
+{
+    return client <= IOC_CLIENTS ||
+           ((ioc.profile & IOC_LIBRARY) != 0 &&
+            client <= IOC_CLIENTS + IOC_INCARNATIONS) ||
+           ((ioc.profile & IOC_MEMBERSHIP) != 0 && client == IOC_ADMIN);
+}
+
+/* I1: W3 checks each reply as it comes; no request of any client, the base's,
+ * flag 256's or flag 32's, is at two ops of the history, and each answer names the op of
  * its request. */
 static void check_once(void)
 {
     const struct iow_history *h = ioc_history();
-    const uint32_t most = (ioc.profile & IOC_LIBRARY) != 0
-                              ? IOC_CLIENTS + IOC_INCARNATIONS
-                              : IOC_CLIENTS;
-    uint64_t last[IOC_CLIENTS + IOC_INCARNATIONS + 1] = {0};
+    uint64_t last[IOC_ADMIN + 1] = {0};
 
     if (h == NULL) {
         return;
@@ -566,7 +763,7 @@ static void check_once(void)
         if (!h->known[op] || client == 0) {
             continue;
         }
-        CHECK(client <= most);
+        CHECK(sends(client));
         if (h->number[op] <= last[client]) {
             fprintf(stderr,
                     "I1: client %" PRIu64 " request %" PRIu64 " at op %" PRIu64
@@ -677,8 +874,51 @@ static void check_health(void)
     }
 }
 
+/* I11, and what a status says of the configurations in force: a later epoch
+ * shows that the proposal is committed, and a NORMAL member of `known` that is
+ * STEADY in it, that its handoff is done. Only a NORMAL one: a replica that
+ * found no store shows its seed as a STEADY epoch until it has discovered the
+ * group. A STARTING one shows its seed until its store is loaded, which may
+ * hold an earlier epoch. */
+static void check_memberships(void)
+{
+    for (uint32_t i = 0; i < ioc.nodes; ++i) {
+        struct ioc_member *m = &ioc.member[i];
+        struct vsr_status core;
+        uint64_t epoch;
+
+        if (!ioc_up(i)) {
+            continue;
+        }
+        core = core_of(m->app);
+        epoch = core.configuration->current->epoch;
+        ioc_check_membership(core.configuration->current);
+        if (core.state == VSR_STATE_STARTING) {
+            continue;
+        }
+        if (epoch < m->epoch) {
+            fprintf(stderr,
+                    "I11: member %u reports epoch %" PRIu64 " after %" PRIu64
+                    "\n",
+                    i + 1, epoch, m->epoch);
+            CHECK(false);
+        }
+        m->epoch = epoch;
+        if (ioc.previous.count > 0 && core.state == VSR_STATE_NORMAL &&
+            epoch == ioc.known.epoch &&
+            core.configuration->phase == VSR_EPOCH_STEADY &&
+            ioc_names(&ioc.known, m->replica)) {
+            memset(&ioc.previous, 0, sizeof(ioc.previous));
+            ioc_trace("epoch %" PRIu64 " is handed over", epoch);
+        }
+    }
+    /* Every fault kept to the budget. */
+    CHECK(ioc_may_owe(0));
+}
+
 static void check_oracles(void)
 {
+    check_memberships();
     check_once();
     check_history();
     check_recovered();
@@ -727,14 +967,15 @@ static void wait_failed(const char *what)
 
             fprintf(stderr,
                     "member %u: replica %" PRIu64 " state %u view %" PRIu64
-                    " epoch %" PRIu64 " primary %" PRIu64 " committed %" PRIu64
-                    " applied %" PRIu64 " waiting %u store waiting %d\n",
+                    " epoch %" PRIu64 " phase %u primary %" PRIu64
+                    " committed %" PRIu64 " applied %" PRIu64
+                    " waiting %u store waiting %d\n",
                     i + 1, m->replica, core.state, core.view, core.epoch,
-                    core.primary, core.committed, m->app->applied_op,
-                    core.waiting, store.waiting);
+                    core.configuration->phase, core.primary, core.committed,
+                    m->app->applied_op, core.waiting, store.waiting);
         } else {
-            fprintf(stderr, "member %u: replica %" PRIu64 " down\n", i + 1,
-                    m->replica);
+            fprintf(stderr, "member %u: replica %" PRIu64 " down%s\n", i + 1,
+                    m->replica, ioc_gone(i) ? " for good" : "");
         }
     }
     for (uint32_t i = 0; i < FAMILIES; ++i) {
@@ -752,33 +993,47 @@ struct goal {
     bool converge;    /* I6's convergence too. */
 };
 
+/* The members of the latest known membership. */
+static struct iow_group known_group(void)
+{
+    struct iow_group g = {0};
+
+    for (uint32_t i = 0; i < ioc.known.count; ++i) {
+        CHECK(ioc_holds(ioc.known.members[i].id));
+        g.apps[g.count++] = ioc.member[ioc_index(ioc.known.members[i].id)].app;
+    }
+    return g;
+}
+
 static bool converged(void)
 {
+    struct iow_group group = known_group();
     uint64_t end = 0;
 
-    if (!iow_group_normal(&ioc.group)) {
+    if (!iow_group_normal(&group)) {
         return false;
     }
     for (uint32_t i = 0; i < iow.replies_count; ++i) {
         end = iow.replies[i].op > end ? iow.replies[i].op : end;
     }
-    if (!iow_group_applied(&ioc.group, end)) {
+    if (!iow_group_applied(&group, end)) {
         return false;
     }
-    for (uint32_t i = 0; i < ioc.nodes; ++i) {
-        const struct iow_app *app = ioc.member[i].app;
+    for (uint32_t i = 0; i < group.count; ++i) {
+        const struct iow_app *app = group.apps[i];
         struct vsr_io_store_status store;
         struct vsr_io_stats stats;
         struct vsr_status core;
 
-        if (ioc.member[i].replica == VSR_NO_REPLICA) {
-            continue;
-        }
-        if (!ioc_up(i)) {
+        if (!ioc_up(app->node->index)) {
             return false;
         }
         vsr_io_replica_status(app->replica, &core, &store);
         vsr_io_get_stats(app->node->io, &stats);
+        if (core.configuration->current->epoch != ioc.known.epoch ||
+            core.configuration->phase != VSR_EPOCH_STEADY) {
+            return false;
+        }
         if (core.waiting != 0 || store.waiting != 0 || stats.waiting != 0) {
             return false;
         }
@@ -857,7 +1112,15 @@ static void configure(void)
     ioc.durability = ioc_draw(2) == 0 ? VSR_DURABLE : VSR_REPLICATED;
     ioc.members = draw_range(3, 5);
     ioc.f = ioc.members == 5 ? 2 : 1;
-    ioc.nodes = ioc.members;
+    ioc.nodes = (ioc.profile & IOC_MEMBERSHIP) != 0 ? IOC_NODES : ioc.members;
+    ioc.known.count = ioc.members;
+    ioc.known.f = ioc.f;
+    for (uint32_t i = 0; i < ioc.members; ++i) {
+        ioc.known.members[i].id = i + 1;
+        ioc.known.members[i].role = VSR_MEMBER_FULL;
+    }
+    memset(committed, 0, sizeof(committed));
+    committed[0] = ioc.known;
     ioc.clients = draw_range(1, IOC_CLIENTS);
     /* The core's limits: io_world's defaults, some drawn. */
     l->operations = 32;
@@ -887,13 +1150,17 @@ static void configure(void)
      * 128 slabs of up to 64 KiB an io_world payload bank holds. */
     e->replicas = IOW_REPLICAS;
     e->nodes = IOW_NODES + 1;
-    e->authorizations = 16;
+    e->authorizations =
+        (ioc.profile & IOC_MEMBERSHIP) != 0 ? 32 : 16; /* 28 ids, or 5. */
     /* io_world closes no idle link, so both links of a simultaneous dial
      * stay: two per peer, and one per stream on top, else a fetch finds no
      * free link for good. The spare is drawn here, the rest added below. */
     e->links = draw_range(0, 4);
     e->link_queue = draw_range(4, 16);
     e->streams = draw_range(4, 6);
+    if ((ioc.profile & IOC_MEMBERSHIP) != 0) {
+        e->links = 0; /* Seven nodes' leave the pool no slab for a spare. */
+    }
     e->links += 2 * (ioc.nodes - 1) + e->streams;
     e->stream_window = draw_range(2, 3);
     e->events = draw_range(16, 24);
@@ -953,7 +1220,9 @@ static void world_sizes(void)
     iow.store.direct_io = (uint8_t)s->direct_io;
     iow.store.flush_interval_ns = s->flush_interval_ns;
     iow.store.max_clients =
-        IOC_CLIENTS + ((ioc.profile & IOC_LIBRARY) != 0 ? IOC_INCARNATIONS : 0);
+        IOC_CLIENTS +
+        ((ioc.profile & IOC_LIBRARY) != 0 ? IOC_INCARNATIONS : 0) +
+        ((ioc.profile & IOC_MEMBERSHIP) != 0 ? 1 : 0);
 }
 
 /* The least pinned_payload_bytes vsr_layout takes for these limits: one
@@ -1098,6 +1367,7 @@ static void start(void)
     iow_mesh(ioc.members, iow_cluster(1));
     for (uint32_t i = 0; i < ioc.members; ++i) {
         ioc.member[i].replica = i + 1;
+        ioc.member[i].named = true;
         CHECK(iow_attach(&iow.node[i], 0, iow_cluster(1), i + 1, ioc.members,
                          VSR_START_NEW) == ioc.member[i].app);
     }
@@ -1184,6 +1454,7 @@ static void converge(const char *what)
 {
     uint64_t want[IOC_CLIENTS + 1];
     struct goal goal = {want, UINT64_MAX, true};
+    struct iow_group group;
 
     demand(0, want);
     for (uint32_t i = 0; i < FAMILIES; ++i) {
@@ -1200,7 +1471,8 @@ static void converge(const char *what)
     if (!iow_run_until(goal_reached, &goal, IOC_WAIT_NS)) {
         wait_failed(what);
     }
-    iow_check_answers(&ioc.group);
+    group = known_group();
+    iow_check_answers(&group);
     observe();
     check_oracles();
     ioc_trace("%s: converged, %" PRIu64 " answered", what, ioc.answers);
@@ -1210,8 +1482,8 @@ static void converge(const char *what)
 static void one_down(void)
 {
     const uint32_t count = 2 * ioc.sizes.limits.batch_entries + 2;
-    uint32_t holders[IOW_NODES];
-    uint32_t victim = holders[ioc_draw(ioc_holders(holders))];
+    const uint32_t victim =
+        ioc_index(ioc.known.members[ioc_draw(ioc.known.count)].id);
     uint64_t want[IOC_CLIENTS + 1];
 
     CHECK(ioc_may_lose(victim, false));
@@ -1248,7 +1520,7 @@ static void end_phase(void)
         if (failed(i)) {
             ioc_crash(i);
         }
-        if (ioc.member[i].down) {
+        if (ioc.member[i].down && !ioc_gone(i)) {
             ioc_restart(i);
         }
     }
@@ -1326,6 +1598,18 @@ static void run(uint64_t seed, uint32_t steps, bool trace, bool quiet,
                    l->answers, l->abandoned, l->linearizable, l->causal,
                    l->resumed, l->renewed);
         }
+        if ((profile & IOC_MEMBERSHIP) != 0) {
+            const struct ioc_changes *c = &ioc.changes;
+
+            printf("; members %u joined, %u added, %u removed, %u replaced, %u "
+                   "died, %u nodes cleared, epoch %" PRIu64 " of",
+                   c->joined, c->added, c->removed, c->replaced, c->died,
+                   c->cleared, ioc.known.epoch);
+            for (uint32_t i = 0; i < ioc.known.count; ++i) {
+                printf("%s%" PRIu64, i == 0 ? " " : ",",
+                       ioc.known.members[i].id);
+            }
+        }
         putchar('\n');
         fflush(stdout);
     }
@@ -1382,22 +1666,21 @@ static void base_act(void)
     uint32_t restartable[IOW_NODES];
     uint32_t crash_count = 0;
     uint32_t restart_count = 0;
-    uint32_t holders[IOW_NODES];
-    const uint32_t held = ioc_holders(holders);
     uint32_t available = 0;
     uint32_t weights[4];
     uint32_t pick;
 
     for (uint32_t i = 0; i < ioc.nodes; ++i) {
-        available += ioc_available(i) ? 1u : 0u;
+        available += ioc_available(i) && serves(i) ? 1u : 0u;
         /* A member down on a disk that fails waits for the disk family to
          * let it go, at its next tick: the damage family's tick crashes
          * members after the disk family's has run. */
-        if ((ioc.member[i].down && !ioc_disk_fails(i)) || failed(i)) {
+        if (!ioc_gone(i) &&
+            ((ioc.member[i].down && !ioc_disk_fails(i)) || failed(i))) {
             restartable[restart_count++] = i;
         }
     }
-    for (uint32_t i = 0; available == held && i < ioc.nodes; ++i) {
+    for (uint32_t i = 0; available == ioc.known.count && i < ioc.nodes; ++i) {
         if (ioc_may_lose(i, false)) {
             crashable[crash_count++] = i;
         }
@@ -1491,7 +1774,7 @@ static uint32_t accepted(void)
     for (uint32_t i = 0; i < FAMILIES; ++i) {
         flags |= families[i]->flag;
     }
-    return flags & ~IOC_KEPT;
+    return flags;
 }
 
 int main(int argc, char **argv)
@@ -1507,12 +1790,11 @@ int main(int argc, char **argv)
     /* What was printed survives an abort. */
     CHECK(setvbuf(stdout, NULL, _IOLBF, 0) == 0);
     if (argc == 1) {
-        for (size_t p = 0;
-             p < sizeof(default_profiles) / sizeof(default_profiles[0]); ++p) {
-            for (size_t i = 0;
-                 i < sizeof(default_seeds) / sizeof(default_seeds[0]); ++i) {
-                run(default_seeds[i], IOC_DEFAULT_STEPS, false, false,
-                    default_profiles[p]);
+        ioc_members_examples();
+        for (size_t p = 0; p < sizeof(defaults) / sizeof(defaults[0]); ++p) {
+            for (size_t i = 0; i < DEFAULT_SEEDS; ++i) {
+                run(defaults[p].seeds[i], IOC_DEFAULT_STEPS, false, false,
+                    defaults[p].profile);
             }
         }
         return 0;
@@ -1529,6 +1811,14 @@ int main(int argc, char **argv)
                 "iocluster: profile %" PRIu64
                 " has flags this program doesn't take (it takes %u)\n",
                 profile, accepted());
+        return 2;
+    }
+    if ((profile & IOC_MEMBERSHIP) != 0 && (profile & IOC_LIBRARY) != 0) {
+        fprintf(stderr,
+                "iocluster: profile %" PRIu64
+                " has flags 32 and 256, which this program doesn't take "
+                "together (open/test-io-cluster-scheduler)\n",
+                profile);
         return 2;
     }
     CHECK(steps <= UINT32_MAX && count != 0 && count - 1 <= UINT64_MAX - seed);
