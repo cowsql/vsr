@@ -105,7 +105,7 @@ REGRESSION_TESTS = tests/regression/trim_resend \
   tests/regression/waiting_status tests/regression/stuck_disk
 FUZZY_TESTS = tests/fuzzy/cluster tests/fuzzy/cluster_extended \
   tests/fuzzy/cluster_late_votes tests/fuzzy/cluster_late_membership \
-  tests/fuzzy/cluster_room
+  tests/fuzzy/cluster_room tests/fuzzy/iocluster
 # Reproductions of open safety bugs found in review go here; they turn into
 # XPASS once the core is fixed and then move to the ordinary regressions.
 XFAIL_TESTS =
@@ -454,6 +454,12 @@ tests_fuzzy_cluster_room_SOURCES = $(tests_fuzzy_cluster_SOURCES)
 tests_fuzzy_cluster_room_CPPFLAGS = $(AM_CPPFLAGS) \
   -DCLUSTER_DEFAULT_COUNT=16 -DCLUSTER_DEFAULT_PROFILE=861
 tests_fuzzy_cluster_room_LDADD = $(LIBVSR)
+# The seeded I/O scheduler (docs/design/iocluster.md): one file per family of
+# faults behind iocluster.h. Without arguments, seeds 1, 3, 12 and 14 of
+# profiles 0 and 1, 200 actions each.
+tests_fuzzy_iocluster_SOURCES = tests/fuzzy/iocluster.c \
+  tests/fuzzy/iocluster.h $(IO_WORLD)
+tests_fuzzy_iocluster_LDADD = $(LIBVSR)
 EXTRA_PROGRAMS = tests/benchmark/core
 tests_benchmark_core_SOURCES = tests/benchmark/core.c \
   tests/lib/memory.c tests/lib/memory.h \
