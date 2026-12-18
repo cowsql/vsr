@@ -318,7 +318,7 @@ Each family is shown to bite by a bug its fixed area once had, put back:
 
 | Put back | Found by |
 | --- | --- |
-| A primary that applies nothing until every member was sent the commitment (decisions/boundary-final-commit) | Nothing: a SEND to a crashed member ends with RETRY within `connect_timeout_ns` or `stall_reset_ns`, and the COMMIT sent next lets the primary go on, so I7 sees delay only |
+| A primary that applies nothing until every member was sent the commitment (decisions/boundary-final-commit) | Nothing: a SEND to a crashed member ends with RETRY within `connect_timeout_ns` or `stall_reset_ns`, and the COMMIT sent next lets the primary go on, so I7 sees delay only (open/test-iocluster-dead-member-send) |
 | A log made without the directory's flush before `READY` (decisions/log-created-aside) | I3, flag `8` without flag `1`: a crash before the first checkpoint, whose clients file flushes the directory, loses the log's name; with flag `1` the warm start's checkpoint comes before any crash, and no log is made again |
 | A failed flush whose bytes are not written again (decisions/failed-flush-writes-again) | I3, flag `16` |
 | A shortage on an `ACCEPT` that stops the engine (decisions/errno-classes) | I5, flag `1024` |
