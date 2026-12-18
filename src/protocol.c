@@ -1105,7 +1105,7 @@ static bool decide_route(struct vsr *v, struct vsr_route *r)
     } else if (latest > number || r->completed.request.number > number) {
         route_reply(r, VSR_REPLY_STALE_REQUEST);
     } else if (latest == number && latest_op != 0) {
-        if (known != NULL) {
+        if (known != NULL && r->lease != VSR_INDEX_NONE) {
             struct vsr_request old = {known->request, known->epoch, known->type,
                                       0, known->body};
             if (!vsr_request_equal(&old, &r->request)) {
@@ -1125,6 +1125,12 @@ static bool decide_route(struct vsr *v, struct vsr_route *r)
         route_reply(r, VSR_REPLY_NEW_EPOCH);
     } else if (v->status.state != VSR_STATE_NORMAL ||
                v->status.primary != v->options.replica) {
+        route_reply(r, VSR_REPLY_NOT_PRIMARY);
+    } else if (r->lease == VSR_INDEX_NONE) {
+        /* The route gave up its request once the entry was stored, and a
+         * restored checkpoint covers that op with another entry. No body is
+         * left to propose or, in the rules below, to read: the client sends
+         * the request again, as after reject_discarded_routes. */
         route_reply(r, VSR_REPLY_NOT_PRIMARY);
     } else if (r->request.type == VSR_REQUEST_RECONFIGURE &&
                ((const struct vsr_membership *)r->request.body)->epoch !=

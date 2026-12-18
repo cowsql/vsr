@@ -220,7 +220,7 @@ returns `VSR_AGAIN` with `INPUT_BLOCKED`, unconsumed.
 | Reply | Contract |
 | --- | --- |
 | `OK` | Request committed and completed; `EXECUTED` set; result and op valid |
-| `NOT_PRIMARY` | A request off the primary, or any request or query on a witness; retry using the advertised primary, if known |
+| `NOT_PRIMARY` | A request off the primary, one whose uncommitted entry was discarded, or any request or query on a witness; retry using the advertised primary, if known |
 | `NEW_EPOCH` | Routing epoch differs; use returned membership and retry |
 | `BUSY` | Not NORMAL, an earlier request of the client pending, a reconfiguration in progress, or a primary that waits for its disk or its quorum (`waiting`) |
 | `INVALID` | Same ID with another type or body, RECONFIGURE not targeting routing epoch + 1, or a future CHECK_EPOCH target |
