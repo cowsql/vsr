@@ -145,11 +145,13 @@ damages or removes its files and starts it again. The seeded I/O scheduler,
 ([iocluster.md](iocluster.md)).
 
 `kernel_refusals` sweeps the shortage and environment errnos of
-decisions/errno-classes, written from that table, over a group of three
-engines in the simulation. For each, the hook fails every node's link,
-listener and slot-clear records for 300 ms of world time, then refuses the
-engine submissions of the primary's node and of every node, with nothing
-taken and with a prefix up to a chain's end. At every iteration no engine
+decisions/errno-classes, written from that table in `io_world`
+(`iow_shortage`, `iow_environment`), over a group of three engines in the
+simulation. For each, the hook fails every node's link, listener and
+slot-clear records for 300 ms of world time, with `io_world`'s
+`iow_fail_kinds`, which the seeded I/O scheduler's flag 1024 shares, then
+refuses the engine submissions of the primary's node and of every node,
+with nothing taken and with a prefix up to a chain's end. At every iteration no engine
 has stopped and `waiting` shows no shortage; after each span the group
 commits a new request and the answers match the history. With the dial
 side failing, with the listeners failing too, and with every node cut off,

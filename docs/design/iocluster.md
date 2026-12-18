@@ -1,6 +1,6 @@
 # Seeded I/O scheduler
 
-Covers: `tests/fuzzy/iocluster.c`, `tests/fuzzy/iocluster.h`, `tests/fuzzy/iocluster_disks.c`, `tests/fuzzy/iocluster_harsh.c`, `tests/fuzzy/iocluster_network.c`, `tests/fuzzy/iocluster_damage.c`
+Covers: `tests/fuzzy/iocluster.c`, `tests/fuzzy/iocluster.h`, `tests/fuzzy/iocluster_disks.c`, `tests/fuzzy/iocluster_harsh.c`, `tests/fuzzy/iocluster_network.c`, `tests/fuzzy/iocluster_damage.c`, `tests/fuzzy/iocluster_kernel.c`
 Contract: `tests/README.md` (how to run it); this doc holds its arguments, flags and oracles
 Tests: the program checks itself; make check runs it with its defaults.
 
@@ -59,10 +59,10 @@ world's time in milliseconds. With `SEEDS` (`quiet` required) it runs seeds
 `SEED..SEED+SEEDS-1`, prints `FAIL` and the header of each failing seed and
 a summary, and exits 1 on any failure. Without arguments it runs what
 `make check` runs: seeds 3, 11 and 12 under profile 2, then under
-profile 671 (`1`, `2`, `4`, `8`, `16`, `128` and `512`), 200 actions each,
-within a minute on one core. A profile with a flag the program doesn't take
-is refused with exit status 2: `32`, `64` and `256` always, and each
-family's flag until its file is in the family table. Each run prints its
+profile 1695 (`1`, `2`, `4`, `8`, `16`, `128`, `512` and `1024`), 200
+actions each, within a minute on one core. A profile with a flag the program
+doesn't take is refused with exit status 2: `32`, `64` and `256` always, and
+each family's flag until its file is in the family table. Each run prints its
 header before it acts: the seed, the profile, the members, `f`, the mode,
 the clients and every drawn size, then the replay command
 `./tests/fuzzy/iocluster SEED 1 STEPS trace PROFILE`; and after its end
@@ -106,7 +106,7 @@ the core scheduler's meanings where those carry over.
    synced (`iow_sync_root`).
 3. **Steps.** Each of `STEPS` actions draws a family, among the set ones
    with something to do, by its weight, and takes one of its actions; the
-   base's weight is 10, that of `4` and of `128` 2 each. The world then runs for a drawn span of 1 ms to
+   base's weight is 10, that of `4` and of `128` 2 each, that of `1024` 3. The world then runs for a drawn span of 1 ms to
    three view timeouts, each set family's `tick` runs, and the oracles are
    checked.
 
@@ -168,8 +168,9 @@ they take no state away.
   down, or whose replica failed (crashed first), with `VSR_START_RECOVER`
   (3). Each restarted member fetches checkpoints over a caller stream or
   not, as drawn. A failed member whose disk flag `16` has failing
-  (`ioc_disk_fails`) is only crashed: an open must not meet that fault, and
-  a later restart finds the member out of it.
+  (`ioc_disk_fails`) is only crashed, and a member down on such a disk is
+  not drawn: an open must not meet that fault, and a later restart finds the
+  member out of it.
 - **`4`.** By weight: cut a pair of members that isn't cut (3), isolate a
   member that another still reaches (1), heal a pair that is cut (3), heal
   everything (1) (`vsr_sim_partition`, `vsr_sim_isolate`). A cut lasts
@@ -245,12 +246,20 @@ they take no state away.
   no damage. Rot an open reads is damage like the rest; a read of a
   running replica that it spoils, a LOAD or a checkpoint's STORE of cold
   client records, fails the replica with `CORRUPT`, which I4 allows.
-- **`1024`.** For a drawn span, a node's link, listener and slot-clear
-  records fail with one errno of the shortage or environment class of
-  decisions/errno-classes, in the kernel before they run or once they ran as
-  Linux would have them, or its engine submissions are refused with a
-  shortage errno after a drawn prefix is taken. Connections to that node are
-  reset meanwhile, so that its peers dial it and its listener accepts.
+- **`1024`.** On a drawn member that is up and has no span, for a span of
+  one to 16 view timeouts: in two cases of three, its node's link, listener
+  and slot-clear records fail with one errno, of the shortage or the
+  environment class of decisions/errno-classes one in two, in the kernel
+  before they run or once they ran as Linux would have them
+  (`iow_fail_kinds`: the teardown's records and an `ACCEPT`'s
+  `ECONNABORTED` once they ran, and no RECV with `ENOBUFS`); else its engine
+  submissions are refused with a shortage errno after a prefix of zero to
+  four records is taken, rounded up to a chain's end (`iow_fail_submit`).
+  The node's connections to its peers are reset as the span begins and,
+  one step in two, while it lasts, so that its peers dial it and its
+  listener accepts. A span ends at the first step's end past its time, or
+  once its node was started again, which gives it a new hook. No
+  programming errno is drawn: no engine may stop (I5).
 
 ### Oracles
 

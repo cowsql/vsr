@@ -56,13 +56,13 @@
 static const uint64_t default_seeds[] = {3, 11, 12};
 static const uint32_t default_profiles[] = {
     IOC_EXTREMES, IOC_WARM | IOC_EXTREMES | IOC_PARTITIONS | IOC_HARSH |
-                      IOC_DISKS | IOC_NETWORK | IOC_DAMAGE};
+                      IOC_DISKS | IOC_NETWORK | IOC_DAMAGE | IOC_KERNEL};
 
 /* The families, in this order: base, partitions, network, harsh, disks,
  * damage, kernel, as each is built. */
 static const struct ioc_family *const families[] = {
-    &ioc_base,  &ioc_partitions, &ioc_network,
-    &ioc_harsh, &ioc_disks,      &ioc_damage};
+    &ioc_base,  &ioc_partitions, &ioc_network, &ioc_harsh,
+    &ioc_disks, &ioc_damage,     &ioc_kernel};
 
 #define FAMILIES (sizeof(families) / sizeof(families[0]))
 
@@ -1264,7 +1264,10 @@ static void base_act(void)
 
     for (uint32_t i = 0; i < ioc.members; ++i) {
         available += ioc_available(i) ? 1u : 0u;
-        if (ioc.member[i].down || failed(i)) {
+        /* A member down on a disk that fails waits for the disk family to
+         * let it go, at its next tick: the damage family's tick crashes
+         * members after the disk family's has run. */
+        if ((ioc.member[i].down && !ioc_disk_fails(i)) || failed(i)) {
             restartable[restart_count++] = i;
         }
     }
