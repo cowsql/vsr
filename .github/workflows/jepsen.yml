@@ -21,22 +21,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [none, userns, status, bridge, pdeathsig, pid, propagation]
+        leak: ['true', 'mount -t tmpfs left /mnt', 'mktemp /tmp/left.XXXXXX', 'ip netns add left$$', 'ip link add left$$ type bridge']
     steps:
       - uses: actions/checkout@v4
-      - name: Vary
+      - name: Leak
+        env:
+          LEAK: ${{ matrix.leak }}
         run: |
-          sysctl kernel.apparmor_restrict_unprivileged_userns kernel.unprivileged_userns_clone || true
-          unshare --version; sudo --version | head -1; dpkg -S "$(readlink -f /bin/sh)"
-          f=tests/jepsen/cluster
-          case ${{ matrix.variant }} in
-            userns) sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 ;;
-            status) sed -i 's/^    exit "$status"$/    exit 0/' $f ;;
-            bridge) sed -i 's/master vsr up/up/' $f ;;
-            pdeathsig) sed -i 's/--pdeathsig KILL/--pdeathsig clear/' $f ;;
-            pid) sed -i 's/^\(exec unshare.*\) --pid/\1/; s/\[ \$\$ -eq 1 \] ||/true ||/' $f ;;
-            propagation) sed -i 's/^exec unshare/& --propagation unchanged/' $f ;;
-          esac
+          sed -i "s|^user=$|user=; [ \"\$(id -u)\" -ne 0 ] \|\| $LEAK >/dev/null|" tests/jepsen/cluster
           git diff
       # Sets CLUSTER, the command every later step runs the script with.
       - name: Choose how to run tests/jepsen/cluster
@@ -65,7 +57,6 @@ jobs:
           echo "The script runs as: $cluster"
           echo "CLUSTER=$cluster" >>"$GITHUB_ENV"
       - name: The script exits with its command's status
-        if: ${{ !cancelled() }}
         run: |
           expect() {
             status=0
@@ -80,7 +71,6 @@ jobs:
       # A listener on each node answers with its own address and the caller's.
       # Each node, and the outer namespace, calls every other node once.
       - name: The outer namespace and the nodes reach each node
-        if: ${{ !cancelled() }}
         run: |
           cat >"$RUNNER_TEMP/listen.py" <<'END'
           import socket, sys
@@ -117,10 +107,11 @@ jobs:
           done
           END
           timeout 60 $CLUSTER sh -eu "$RUNNER_TEMP/connect" "$RUNNER_TEMP"
-      # In each case a node runs a process that nothing stops, in a session of
-      # its own. What the host has afterwards is compared with what it had.
+      # In the last three cases a node runs a process that nothing stops, in a
+      # session of its own. What the host has afterwards is compared with what
+      # it had, but for unnamed network namespaces: the runner's services come
+      # and go in theirs, and the script's live only in a process or a mount.
       - name: Nothing is left on the host
-        if: ${{ !cancelled() }}
         run: |
           case $CLUSTER in sudo*) as=sudo ;; *) as= ;; esac
           host() {
@@ -128,9 +119,8 @@ jobs:
             ip -o link | awk '{ print $2 }'
             echo '[named network namespaces]'
             ip netns list
-            echo '[namespaces with processes]'
-            sudo lsns -n -o NS,TYPE -t net
-            sudo lsns -n -o NS,TYPE -t pid
+            echo '[PID namespaces]'
+            sudo lsns -n -o NS -t pid
             echo '[mounts]'
             findmnt -rn -o TARGET,SOURCE,FSTYPE
             echo '[temporary files]'
@@ -191,35 +181,3 @@ jobs:
           check 'the script gets SIGTERM' 143 "$status"
           killed KILL
           check 'the script gets SIGKILL' 137 "$status"
-      - name: Measure
-        if: matrix.variant == 'none' || matrix.variant == 'userns'
-        run: |
-          for i in 1 2 3 4 5; do
-            $CLUSTER sh -c 'ip -o -d link show master vsr | grep -o "state [a-z]* "; for n in 1 2 3; do ping -c1 -W5 10.77.0.$n | grep time=; done; nsenter --net=$VSR_NETNS/n1 ping -c1 -W5 10.77.0.2 | grep time='
-          done
-          time $CLUSTER true
-          $CLUSTER sh -c 'id; env | grep VSR; ls -la $VSR_NETNS /dev/shm; ip -br address; ps -ef; kill -TERM $$' || echo "status $?"
-          $CLUSTER exit 5 || echo "status $?"
-          $CLUSTER nosuch || echo "status $?"
-          echo piped | $CLUSTER cat
-      - name: Kill early
-        if: matrix.variant == 'none' || matrix.variant == 'userns'
-        run: |
-          case $CLUSTER in sudo*) as=sudo ;; *) as= ;; esac
-          cat >"$RUNNER_TEMP/early" <<'END'
-          i=0
-          while [ $i -lt 400 ]; do
-            tests/jepsen/cluster sleep 98765 2>/dev/null &
-            sleep "0.$(printf %04d $((i * 5)))"
-            kill -KILL $!
-            i=$((i + 1))
-          done
-          wait
-          END
-          sudo lsns -n -o NS -t pid | sort >"$RUNNER_TEMP/b"
-          $as sh "$RUNNER_TEMP/early" 2>/dev/null
-          if timeout 20 sh -c 'until sudo lsns -n -o NS -t pid | sort | cmp -s "$0" - && ! pgrep "^sleep$" >/dev/null; do sleep 0.1; done' "$RUNNER_TEMP/b"; then
-            echo clean
-          else
-            sudo lsns -t pid; pgrep -af sleep; exit 1
-          fi

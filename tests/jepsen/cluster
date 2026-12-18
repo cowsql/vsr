@@ -7,10 +7,10 @@
 # README.md beside this file gives the addresses, the environment COMMAND has
 # and the exit statuses; decisions/nodes-as-namespaces says why it is made so.
 #
-# The script runs as three processes or stages:
+# Three processes do the work:
 #
-#   1. The script itself, which unshares the outer namespaces in place: its
-#      process keeps its PID, and so receives the signals meant for it.
+#   1. The script itself, which enters the outer namespaces and waits. It
+#      keeps its PID throughout, so it gets the signals meant for it.
 #   2. Its only child, the first process of the PID namespace. It makes the
 #      network and waits for COMMAND. The kernel kills it when the script
 #      dies, however that happens, and with it all the namespace's processes.

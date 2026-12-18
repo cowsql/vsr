@@ -43,16 +43,13 @@ From the repository root, a shell in the outer namespace:
 tests/jepsen/cluster sh
 ```
 
-In that shell, start a listener on node 1 and connect to it from node 2:
+In that shell, node 1 reaches node 2 with:
 
 ```sh
-nsenter --net="$VSR_NETNS/n1" python3 -m http.server --bind 10.77.0.1 7000 &
-nsenter --net="$VSR_NETNS/n2" python3 -c \
-  'import urllib.request; print(urllib.request.urlopen("http://10.77.0.1:7000").status)'
+nsenter --net="$VSR_NETNS/n1" ping -c 1 10.77.0.2
 ```
 
-It prints 200, or an error when the listener isn't there yet. `exit` ends the
-listener too.
+`exit` ends the shell, and the network with it.
 
 ## When it needs `sudo`
 
@@ -82,6 +79,7 @@ when a signal ended COMMAND. Its own statuses are:
 | 1 | the namespaces or the network couldn't be made; the line before says why |
 | 2 | there was no COMMAND, or it starts with `-` |
 | 77 | the system doesn't allow user namespaces: use `sudo` |
+| 126, 127 | COMMAND couldn't be run or wasn't found, as in a shell |
 
 When COMMAND ends, so does every process it left behind, on every node. A
 signal that ends the script, SIGKILL included, ends COMMAND and the rest
@@ -90,7 +88,8 @@ COMMAND.
 
 ## In CI
 
-The job in `.github/workflows/jepsen.yml` checks all this on GitHub's runner:
-every night, by hand, and on pull requests that change `examples/`,
-`tests/jepsen/` or the workflow. Its first step finds out whether the runner
-needs `sudo`, and its later steps run the script with `$CLUSTER`.
+The job in `.github/workflows/jepsen.yml` checks the exit statuses, the
+connections and that nothing is left, on GitHub's runner. It runs every night,
+by hand, and on pull requests that change `examples/`, `tests/jepsen/` or the
+workflow. One step finds out whether the runner needs `sudo`, and the steps
+after it run the script with `$CLUSTER`.
