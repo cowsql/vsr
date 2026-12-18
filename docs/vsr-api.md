@@ -224,7 +224,7 @@ returns `VSR_AGAIN` with `INPUT_BLOCKED`, unconsumed.
 | `NEW_EPOCH` | Routing epoch differs; use returned membership and retry |
 | `BUSY` | Not NORMAL, an earlier request of the client pending, a reconfiguration in progress, or a primary that waits for its disk or its quorum (`waiting`) |
 | `INVALID` | Same ID with another type or body, RECONFIGURE not targeting routing epoch + 1, or a future CHECK_EPOCH target |
-| `LIMIT` | From the primary: a new client beyond `CLIENT_ROOM`; also free for an adapter's own rejection |
+| `LIMIT` | From the primary, once a quorum has confirmed its view: a new client beyond `CLIENT_ROOM`; also free for an adapter's own rejection |
 | `STALE_REQUEST` | A newer request is known; this request will not execute again |
 | `CLIENT_STATE` | Latest locally known request, with result only if `EXECUTED` |
 | `CLIENT_UNKNOWN` | No local completed or retained request; queried client, number/op zero |

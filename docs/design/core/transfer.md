@@ -167,7 +167,11 @@ anywhere in the chunk, the matching entries included, sets
 
 An append takes only as many entries as there is room for, those that replace
 local ones included, and drops the rest of the chunk. `next` moves past what it
-stored.
+stored. If there is room for none and the first one replaces a local entry, the
+append stores the TRUNCATE and the hard state alone. The entries it drops no
+longer count in the host's store, whose next number says what that gave back,
+and the fetch goes on from there
+([decisions/transfer-keeps-suffix](../decisions/transfer-keeps-suffix.md)).
 
 **No room.** While the host has no room for another entry and the next ones would
 have to be stored (`target_starves`), the fetch phase asks for nothing
