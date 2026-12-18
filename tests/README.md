@@ -222,8 +222,9 @@ it doesn't take is refused with exit status 2. From a build directory:
 ```
 
 Without arguments it runs what `make check` runs: seeds 1, 3, 12 and 14
-under profile 0, then under profile 133 (warm start, partitions and network
-faults), 200 actions each. One seed's trace
+under profile 0, then under profile 149 (warm start, partitions, disks and
+network faults), 200 actions each, within a minute on one core. One seed's
+trace
 is the same, byte for byte, at every run.
 
 The primary that applies nothing until every member was sent the commitment
@@ -234,3 +235,10 @@ many requests: in the simulation a SEND to a crashed member ends with RETRY,
 and the COMMIT the primary sends next lets it go on.
 `tests/regression/dead_backup_apply`, whose SENDs to the dead member never
 end, catches it.
+
+A failed flush whose bytes are not written again
+(`docs/design/decisions/failed-flush-writes-again.md`), put back in
+`rewind_try` of `src/io/store.c` by leaving `issued` where it was, fails
+seed 1 of profile 17, 200 actions, the first seed tried: I3, a member whose
+flushes failed under flag 16 and that was crashed once the fault ended
+recovers transaction 0 of at least 273, with 2 files set aside.
