@@ -16,7 +16,14 @@ build directory:
 
 (4 members, `VSR_DURABLE`, `batch_entries` 13, `command_bytes` 64,
 `message_bytes` 128, five clients). Seeds 6, 10, 11 and 13 of profiles 0
-and 1 fail the same way.
+and 1 fail the same way. Under flag 2 `message_bytes` is one command and its
+manifest (`iow_largest_command`), so a seed with `batch_entries` above 1 and
+several clients meets it, at any step: seeds 1, 2, 5, 7, 8, 9, 10 and 14 of
+profile 2 do, and seed 7 passes with `batch_entries` set to 1. Replay:
+
+```sh
+./tests/fuzzy/iocluster 7 1 200 trace 2
+```
 
 Why: the STORE that `src/protocol.c` builds for the entries it appends
 (the store poll that takes `written_end` up to `log_end`) packs up to
@@ -35,5 +42,5 @@ and 6 pass.
 What would close it: the primary's appending STORE stops at `message_bytes`
 of payload, as the follower's does, with a regression test of a primary
 that takes more than `message_bytes` of commands at once; or the record
-limit counts what the core may pack. `make check` runs iocluster's seeds 1,
-3, 12 and 14, which don't meet it.
+limit counts what the core may pack. `make check` runs iocluster's seeds 3,
+11 and 12 of profiles 2 and 1175, which don't meet it.
