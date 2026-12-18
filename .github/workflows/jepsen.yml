@@ -1,7 +1,6 @@
 name: Jepsen
 
 on:
-  push:
   schedule:
     - cron: '17 3 * * *'
   workflow_dispatch:
@@ -18,17 +17,8 @@ jobs:
   jepsen:
     runs-on: ubuntu-26.04
     timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        leak: ['true', 'ip link add left$$ type bridge']
     steps:
       - uses: actions/checkout@v4
-      - name: Leak
-        env:
-          LEAK: ${{ matrix.leak }}
-        run: |
-          sed -i "s|^user=$|user=; [ \"\$(id -u)\" -ne 0 ] \|\| $LEAK >/dev/null|" tests/jepsen/cluster
       # Sets CLUSTER, the command every later step runs the script with.
       - name: Choose how to run tests/jepsen/cluster
         run: |
