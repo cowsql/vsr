@@ -31,8 +31,9 @@
  * close with work in flight; the minimum slab and file-slot counts with
  * caller_slabs = 0; a stream of commits received with the pool at the
  * minimum for the leases of the attached replica (decisions/lease-slabs);
- * a full node send queue during an epoch transition and
- * a learner's node crashing (decisions/send-queue-rules); a backup's node
+ * commands up to the largest a slab carries, at blocks of 512 and 4096
+ * bytes and slabs of 16 and 64 KiB; a full node send queue during an epoch
+ * transition and a learner's node crashing (decisions/send-queue-rules); a backup's node
  * down for several batches of commits; a replicated backup whose disk fails
  * for a while; two groups on three engines through a crash; a node whose
  * listener fails, its setup and its ACCEPTs, for a while
@@ -880,6 +881,115 @@ static void test_hot_load_wrap(void)
 }
 
 /* -------------------------------------------------------------------------
+ * Commands up to a slab
+ * ---------------------------------------------------------------------- */
+
+/* The bytes of the COMMAND iow_make_request builds for (client, number),
+ * copied into `out`; the lease is the caller's again. */
+static uint32_t command_of(struct iow_app *app, uint64_t client,
+                           uint64_t number, unsigned char *out)
+{
+    struct vsr_io_event event;
+    const struct vsr_request *request;
+    const struct vsr_blob *body;
+    uint32_t size = 0;
+
+    iow_make_request(app, client, number, &event);
+    request = event.event.data;
+    body = request->body;
+    for (uint32_t i = 0; i < body->count; ++i) {
+        CHECK(size + body->spans[i].size <= IOW_COMMAND_MAX);
+        memcpy(out + size, body->spans[i].data, body->spans[i].size);
+        size += (uint32_t)body->spans[i].size;
+    }
+    CHECK(size == body->size && size == iow.request_bytes);
+    iow_lease_forget(app, event.event.lease);
+    return size;
+}
+
+/* Commands of `size` bytes of different requests differ past their 8-byte
+ * numbers, and one request's are the same each time it is built. */
+static void check_command_bytes(struct iow_app *app, uint32_t size)
+{
+    static unsigned char a[IOW_COMMAND_MAX];
+    static unsigned char b[IOW_COMMAND_MAX];
+
+    iow.request_bytes = size;
+    (void)command_of(app, 1, 5, a);
+    (void)command_of(app, 2, 5, b);
+    CHECK(memcmp(a, b, 8) == 0 && memcmp(a + 8, b + 8, size - 8) != 0);
+    (void)command_of(app, 1, 6, b);
+    CHECK(memcmp(a + 8, b + 8, size - 8) != 0);
+    (void)command_of(app, 1, 5, b);
+    CHECK(memcmp(a, b, size) == 0);
+}
+
+/* Commands from 64 bytes up to the largest one slab carries
+ * (iow_largest_command), for the seeded I/O scheduler's sizes
+ * (docs/design/iocluster.md): with blocks of 512 and 4096 bytes and slabs of
+ * 16 and 64 KiB, a group of three commits commands of both sizes, and every
+ * replica's digest, which folds every byte of each command, is the cluster's
+ * history (W2). A command one byte larger, with message_bytes one larger
+ * too, is refused by the attach's layout with ELIMIT: the largest is the
+ * largest. Two commands of one size from different requests differ past
+ * their numbers, and no lease holds a command's bytes (the _Static_assert of
+ * tests/lib/io_world.h bounds struct iow_lease at 1536 bytes). */
+static void test_large_commands(void)
+{
+    static const uint32_t blocks[] = {512, 4096};
+    static const uint32_t slabs[] = {16384, 65536};
+
+    CHECK(sizeof(struct iow_lease) <= 1536);
+    for (uint32_t b = 0; b < 2; ++b) {
+        for (uint32_t s = 0; s < 2; ++s) {
+            struct vsr_io_replica_layout layout;
+            struct iow_group g;
+            struct iow_app *probe;
+            uint32_t message = 0;
+            uint32_t largest;
+
+            iow_open_sim_sized(3, seed(12 + 2 * b + s), NULL, blocks[b]);
+            CHECK(iow.store.block_bytes == blocks[b]);
+            iow.io_limits.slab_bytes = slabs[s];
+            largest = iow_largest_command(&message);
+            printf("block %u, slab %u: largest command %u, message_bytes "
+                   "%u\n",
+                   blocks[b], slabs[s], largest, message);
+            CHECK(largest >= 64 && largest <= IOW_COMMAND_MAX);
+            CHECK(message >= largest + iow.limits.manifest_bytes);
+            iow.limits.command_bytes = largest;
+            iow.limits.message_bytes = message;
+            /* The core's rule: a message, two commands, manifests and a
+             * result; ample. */
+            iow.limits.pinned_payload_bytes = 4 * (uint64_t)message + 4096;
+            g = iow_group_open(3, iow_cluster(12));
+            check_command_bytes(g.apps[0], 64);
+            check_command_bytes(g.apps[0], largest);
+            iow.request_bytes = 64;
+            iow_group_commit(&g, 4);
+            iow.request_bytes = largest;
+            iow_group_commit(&g, 4);
+            for (uint32_t i = 0; i < 3; ++i) {
+                wait_caught_up(g.apps[i], committed_of(iow_group_primary(&g)));
+            }
+            iow_check_answers(&g);
+            /* One byte over, with the message_bytes it needs, at the second
+             * replica slot of a node. */
+            probe = &g.apps[0]->node->apps[1];
+            probe->node = g.apps[0]->node;
+            iow.limits.command_bytes = (uint64_t)largest + 1;
+            iow.limits.message_bytes =
+                iow.limits.command_bytes + iow.limits.manifest_bytes;
+            iow_replica_options(probe, iow_cluster(13), 1, 1, VSR_START_NEW, 0);
+            CHECK(vsr_io_replica_layout(probe->node->io, &probe->options,
+                                        &layout) == VSR_ELIMIT);
+            iow_group_close(&g);
+            iow_close();
+        }
+    }
+}
+
+/* -------------------------------------------------------------------------
  * A full send queue
  * ---------------------------------------------------------------------- */
 
@@ -1421,6 +1531,7 @@ int main(int argc, char **argv)
     RUN(test_minimum);
     RUN(test_receive_leases);
     RUN(test_hot_load_wrap);
+    RUN(test_large_commands);
     RUN(test_two_groups);
     RUN(test_learner_down);
     RUN(test_backup_down);

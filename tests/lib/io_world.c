@@ -34,7 +34,7 @@
  */
 
 #define ENGINE_BYTES (2u << 20)
-#define PAYLOAD_BYTES (2u << 20)
+#define PAYLOAD_BYTES (8u << 20) /* The default 128 slabs of 64 KiB. */
 #define REPLICA_BYTES (6u << 20)
 #define TAIL_BYTES (1u << 20)
 #define BANKS 2u
@@ -78,6 +78,11 @@ static unsigned char *bank(uint32_t kind, uint32_t node, uint32_t index,
 static unsigned char stream_memory[IOW_NODES][IOW_STREAMS][IOW_STREAM_BYTES];
 static unsigned char file_bytes[IOW_FILE_BYTES];
 static bool file_bytes_ready;
+/* The bytes of every command past its number: a window of this read-only
+ * pattern at an offset below IOW_COMMAND_MAX drawn from the command's client
+ * and number, so a lease holds only the number. */
+#define COMMAND_PATTERN_SEED UINT64_C(0xC0AA)
+static unsigned char command_pattern[2 * IOW_COMMAND_MAX];
 static struct faulty_executor faulty_memory[IOW_NODES];
 static uint64_t cookie_counter = 1;
 static uint64_t lease_counter = 1;
@@ -748,6 +753,57 @@ uint32_t iow_smallest_segments(void)
     return smallest;
 }
 
+/* Whether a replica with the world's limits, these command and message
+ * bytes, passes the slab rules (vsr-io.h: a frame fits one slab) and the
+ * check of the store iow_replica_options would size for it. */
+static bool command_fits(uint64_t command, uint64_t message)
+{
+    const struct vsr_io_store_options keep = iow.store;
+    const struct vsr_limits limits = iow.limits;
+    uint64_t frame = 0;
+    bool fits;
+
+    iow.limits.command_bytes = command;
+    iow.limits.message_bytes = message;
+    fits = vsr_io_codec_frame_limit(&iow.limits, &frame) == VSR_OK &&
+           frame <= iow.io_limits.slab_bytes;
+    if (fits) {
+        store_resize();
+        fits = vsr_io_store_check(&iow.store, &iow.limits,
+                                  iow.io_limits.slab_bytes) == VSR_OK;
+    }
+    iow.store = keep;
+    iow.limits = limits;
+    return fits;
+}
+
+uint32_t iow_largest_command(uint32_t *message_bytes)
+{
+    const uint64_t manifest = iow.limits.manifest_bytes;
+    uint32_t low = 8;
+    uint32_t high = IOW_COMMAND_MAX;
+
+    CHECK(message_bytes != NULL);
+    if (!command_fits(low, low + manifest)) {
+        *message_bytes = 0;
+        return 0;
+    }
+    /* Each rule grows with the command: the largest that fits is between
+     * low (fits) and high. */
+    while (low < high) {
+        uint32_t middle = low + (high - low + 1) / 2;
+
+        if (command_fits(middle, middle + manifest)) {
+            low = middle;
+        } else {
+            high = middle - 1;
+        }
+    }
+    CHECK(low + manifest <= UINT32_MAX);
+    *message_bytes = (uint32_t)(low + manifest);
+    return low;
+}
+
 static void world_defaults(uint32_t nodes, uint64_t seed)
 {
     struct vsr_io_limits *l = &iow.io_limits;
@@ -792,17 +848,32 @@ static void world_defaults(uint32_t nodes, uint64_t seed)
     for (uint32_t i = 0; !file_bytes_ready && i < IOW_FILE_BYTES; ++i) {
         file_bytes[i] = iow_pattern_byte(IOW_FILE_SEED, i);
     }
+    for (uint32_t i = 0; !file_bytes_ready && i < sizeof(command_pattern);
+         ++i) {
+        command_pattern[i] = iow_pattern_byte(COMMAND_PATTERN_SEED, i);
+    }
     file_bytes_ready = true;
 }
 
 void iow_open_sim(uint32_t nodes, uint64_t seed,
                   const struct vsr_sim_faults *faults)
 {
+    iow_open_sim_sized(nodes, seed, faults, 512);
+}
+
+void iow_open_sim_sized(uint32_t nodes, uint64_t seed,
+                        const struct vsr_sim_faults *faults,
+                        uint32_t block_bytes)
+{
     struct vsr_sim_options *options = &iow.sim_options;
 
     CHECK(nodes <= IOW_NODES);
+    CHECK(block_bytes >= 512 && block_bytes <= 4096 &&
+          (block_bytes & (block_bytes - 1)) == 0);
     world_defaults(nodes, seed);
     iow.backend = IOW_SIM;
+    iow.block_bytes = block_bytes;
+    default_store();
     memset(options, 0, sizeof(*options));
     options->seed = seed;
     options->nodes = nodes;
@@ -1256,15 +1327,26 @@ void iow_make_request(struct iow_app *app, uint64_t client, uint64_t number,
     struct iow_lease *slot = lease_take(app);
     uint64_t route = app->next_route++;
     uint32_t size = iow.request_bytes != 0 ? iow.request_bytes : 8;
+    struct vsr_id id = iow_client(client);
 
-    CHECK(size >= 8 && size <= IOW_COMMAND_MAX);
+    CHECK(size >= 8 && size <= IOW_COMMAND_MAX &&
+          size <= app->options.core.limits.command_bytes);
     put64(slot->bytes, number);
-    slot->span.data = slot->bytes;
-    slot->span.size = size;
-    slot->blob.spans = &slot->span;
+    slot->spans[0].data = slot->bytes;
+    slot->spans[0].size = 8;
+    slot->blob.spans = slot->spans;
     slot->blob.size = size;
     slot->blob.count = 1;
-    slot->request.id.client = iow_client(client);
+    if (size > 8) {
+        /* The rest: the pattern at an offset of the client and number. */
+        uint64_t offset =
+            mix(id.hi ^ mix(id.lo ^ mix(number))) % IOW_COMMAND_MAX;
+
+        slot->spans[1].data = command_pattern + offset;
+        slot->spans[1].size = size - 8;
+        slot->blob.count = 2;
+    }
+    slot->request.id.client = id;
     slot->request.id.number = number;
     slot->request.epoch = app->status.epoch;
     slot->request.type = VSR_REQUEST_COMMAND;
@@ -1667,9 +1749,9 @@ static void complete_checkpoint(struct iow_app *app, uint64_t id,
     if (manifest) {
         put64(slot->bytes, digest);
         put64(slot->bytes + 8, checkpoint->op);
-        slot->span.data = slot->bytes;
-        slot->span.size = 16;
-        slot->checkpoint.manifest.spans = &slot->span;
+        slot->spans[0].data = slot->bytes;
+        slot->spans[0].size = 16;
+        slot->checkpoint.manifest.spans = slot->spans;
         slot->checkpoint.manifest.size = 16;
         slot->checkpoint.manifest.count = 1;
     }
