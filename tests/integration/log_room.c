@@ -21,7 +21,8 @@
  * The log that no growth can enlarge takes a checkpoint by itself, whatever
  * runs out first, down to the smallest log an attach takes; one that can grow
  * asks for the slot while it still has room, and one whose disk is full goes
- * on in the slots it has.
+ * on in the slots it has. A backup whose log is full of an entry that nobody
+ * commits replaces it by the one of the next view's primary.
  *
  * IOW_TEST=name runs one test; IOW_SEED=n changes the simulation's seed;
  * IOW_TRACE=1 prints its trace.
@@ -207,6 +208,139 @@ static void test_full(void)
 }
 
 /* -------------------------------------------------------------------------
+ * A full log holds an entry that the next primary lacks
+ * ---------------------------------------------------------------------- */
+
+struct stale {
+    struct iow_app *member;
+    struct iow_app *other; /* Besides the member, for a new primary. */
+    uint64_t log_end;
+};
+
+static bool log_reaches(void *ctx)
+{
+    const struct stale *want = ctx;
+
+    return store_status(want->member).log_end >= want->log_end;
+}
+
+static bool all_applied(void *ctx)
+{
+    const struct iow_app *primary = iow_group_primary(&group);
+
+    (void)ctx;
+    return primary != NULL && iow_group_normal(&group) &&
+           iow_group_applied(&group, store_status(primary).log_end - 1);
+}
+
+static bool next_primary(void *ctx)
+{
+    const struct stale *want = ctx;
+    struct vsr_status member;
+    struct vsr_status other;
+
+    vsr_io_replica_status(want->member->replica, &member, NULL);
+    vsr_io_replica_status(want->other->replica, &other, NULL);
+    return member.state == VSR_STATE_NORMAL &&
+           member.primary == want->member->options.core.replica &&
+           other.state == VSR_STATE_NORMAL && other.view == member.view;
+}
+
+static bool went_on(void *ctx)
+{
+    const struct stale *want = ctx;
+
+    return iow_app_normal(want->member) &&
+           committed_of(want->member) + 1 >= want->log_end;
+}
+
+static bool executes(void *ctx)
+{
+    const struct answers *want = ctx;
+
+    return want->app->replies_executed >= want->replies;
+}
+
+/* The primary is cut off with as many entries that nobody else has as the
+ * smallest log takes. The next primary proposes another one at that op, and
+ * its backup dies before it gets it. The old primary, now a backup, is back: the
+ * group needs it, and it must replace them
+ * (decisions/transfer-keeps-suffix). Every wait ends by itself. */
+static void stale_case(uint32_t durability)
+{
+    struct iow_app *old;
+    struct iow_app *next;
+    struct iow_app *away;
+    struct stale want;
+    struct answers reply;
+    uint64_t end;
+    uint64_t stale;
+    uint64_t executed;
+
+    open_world(30, durability);
+    iow.segments = iow_smallest_segments();
+    group = iow_group_open(3, iow_cluster(1));
+    commit_round(1);
+    CHECK(iow_run_until(all_applied, NULL, 20000 * IOW_MS));
+    old = iow_group_primary(&group);
+    end = store_status(old).log_end;
+    stale = store_status(old).room;
+    CHECK(stale >= 1 && stale < CLIENTS);
+
+    vsr_sim_isolate(iow.sim, old->node->index, 1);
+    for (uint64_t client = 1; client <= stale; ++client) {
+        (void)iow_request(old, client, ++numbers[client]);
+    }
+    want = (struct stale){old, NULL, end + stale};
+    CHECK(iow_run_until(log_reaches, &want, 1000 * IOW_MS));
+
+    next = group.apps[(old->options.core.replica) % 3];
+    away = group.apps[(next->options.core.replica) % 3];
+    want = (struct stale){next, away, 0};
+    CHECK(iow_run_until(next_primary, &want, 20000 * IOW_MS));
+    CHECK(store_status(next).log_end == end);
+    vsr_sim_isolate(iow.sim, away->node->index, 1);
+    executed = next->replies_executed;
+    (void)iow_request(next, CLIENTS, ++numbers[CLIENTS]);
+    want = (struct stale){next, NULL, end + 1};
+    CHECK(iow_run_until(log_reaches, &want, 1000 * IOW_MS));
+    iow_crash(away->node);
+    CHECK(store_status(old).log_end == end + stale &&
+          store_status(old).room == 0);
+    CHECK(committed_of(old) == end - 1 && committed_of(next) == end - 1);
+
+    vsr_sim_isolate(iow.sim, old->node->index, 0);
+    want = (struct stale){old, NULL, end + 1};
+    if (!iow_run_until(went_on, &want, 5000 * IOW_MS)) {
+        iow_dump_node(old->node);
+        iow_dump_node(next->node);
+        fprintf(stderr, "stale: room %" PRIu64 ", log end %" PRIu64 "\n",
+                store_status(old).room, store_status(old).log_end);
+        CHECK(false);
+    }
+    CHECK(iow_group_primary(&group) == next);
+    reply = (struct answers){next, executed + 1};
+    /* Without the quorum it was told BUSY, and the client asks again. */
+    for (uint32_t i = 0; !iow_run_until(executes, &reply, 50 * IOW_MS); ++i) {
+        CHECK(i < 20);
+        (void)iow_request(next, CLIENTS, numbers[CLIENTS]);
+    }
+    for (uint32_t i = 0; i < 20; ++i) {
+        commit_round(1);
+    }
+    CHECK(old->failed_ns == 0 && store_status(old).error == 0);
+    CHECK(next->failed_ns == 0 && store_status(next).error == 0);
+    close_world();
+}
+
+static void test_stale_entry(void)
+{
+    for (uint32_t d = 0; d < 2; ++d) {
+        stale_case(durabilities[d]);
+    }
+}
+
+/* -------------------------------------------------------------------------
  * Growth
  * ---------------------------------------------------------------------- */
 
@@ -335,6 +469,7 @@ int main(void)
         void (*run)(void);
     } tests[] = {
         {"test_full", test_full},
+        {"test_stale_entry", test_stale_entry},
         {"test_growth_ahead", test_growth_ahead},
         {"test_growth_refused", test_growth_refused},
     };

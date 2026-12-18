@@ -2,7 +2,7 @@
 
 Covers: `src/transition.c`, `src/transition.h`
 Contract: `include/vsr.h`; docs/protocol.md "Authority and quorums", "Preparation and view change", "Restart and persistence", "Epoch handoff and witnesses", "Checkpoints and immutable offers"; docs/vsr-api.md "Log and checkpoint transfer"
-Tests: `tests/unit/inline_members.c`, `tests/integration/view_change_edges.c`, `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/lifecycle.c`, `tests/integration/transfer_audit.c`, `tests/integration/epochs.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/view_change_minimum.c`, `tests/regression/held_store_deadline.c`, `tests/regression/late_vote.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/admitted_recovery.c`, `tests/regression/witness_recovery.c`, `tests/regression/restart_without_refill.c`, `tests/regression/called_view.c`, `tests/regression/commit_before_start_view.c`, `tests/regression/stuck_disk.c`, `tests/integration/full_log.c`, `tests/fuzzy/cluster.c`
+Tests: `tests/unit/inline_members.c`, `tests/integration/view_change_edges.c`, `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/lifecycle.c`, `tests/integration/transfer_audit.c`, `tests/integration/epochs.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/view_change_minimum.c`, `tests/regression/held_store_deadline.c`, `tests/regression/late_vote.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/admitted_recovery.c`, `tests/regression/witness_recovery.c`, `tests/regression/restart_without_refill.c`, `tests/regression/called_view.c`, `tests/regression/called_catchup.c`, `tests/regression/commit_before_start_view.c`, `tests/regression/stuck_disk.c`, `tests/integration/full_log.c`, `tests/fuzzy/cluster.c`
 
 ## Purpose
 
@@ -387,7 +387,7 @@ from `hard_dirty`, unless the last record issued says the same
 
 | Issued by | Changes | Hard state |
 | --- | --- | --- |
-| `append_chunk` | TRUNCATE at the first differing op, when it replaces entries; APPEND | commitment held in `[stable_commit, last op]`, through `vsr_transition_hard` |
+| `append_chunk` | TRUNCATE at the first differing op, when it replaces entries; APPEND, unless there is room for none | commitment held in `[stable_commit, last op]`, through `vsr_transition_hard` |
 | `fetch_phase`, at the selected end | TRUNCATE at the selected log end | the selected commitment raised to the floor, through `vsr_transition_hard` |
 | `replay_phase` | none | NORMAL, `last_normal_view = view`, commitment `stable_commit`; `recovery_owed` 0 after a quorum recovery |
 | `vsr_transition_epoch_fence` | none | RECOVERING in the old epoch, commitment `stable_commit` |
@@ -524,7 +524,11 @@ ID. Message bodies are those of docs/vsr-api.md.
   (`blocked`). A recovery keeps its own checkpoint and results (`kept`,
   `with_epoch`), and takes the group's in a handoff (`in_handoff`), or when its log
   ends before that one or holds another entry there (`partial_recovery`,
-  `diverged`).
+  `diverged`). An entry that must be replaced without room goes by a TRUNCATE
+  alone, also across a crash before or after that STORE, and with room by one
+  STORE (`replaced`); the tail that stays moves at once (`replaced_after_tail`).
+  Every TRUNCATE of these tests is checked against invariants 3 and 4
+  (`observe_cut`).
 - `tests/integration/transfer_audit.c`: an offer made after a trim
   completes.
 - `tests/integration/epochs.c`: handoff through these hooks.
@@ -560,6 +564,10 @@ ID. Message bodies are those of docs/vsr-api.md.
   changes the others' view at most once; a round moves on `view_timeout_ns`
   after its q-th call, not at once; a witness and a full member move past a dead
   primary's view; a group of one),
+  `called_catchup` (a call for the view a member is catching up in leaves the
+  catch-up alone, and the primary's answer still makes the member NORMAL; a call
+  for a higher view ends it; with the primary dead, the catch-up's election timer
+  starts the next view however often its own is called for),
   `commit_before_start_view` (a START_VIEW that a COMMIT of its view overtook
   fails nobody: a catch-up goes on and completes, a NORMAL member acknowledges
   what it holds; one whose log ends with the entry at the floor is taken; and
