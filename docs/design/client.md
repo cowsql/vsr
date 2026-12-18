@@ -2,7 +2,7 @@
 
 Covers: `include/vsr-client.h`, `src/client/client.c`
 Contract: `include/vsr-client.h`; `docs/design/model.md` "Client and read semantics"; `docs/vsr-api.md` "Requests, replies, and reads"
-Tests: `tests/unit/client.c`
+Tests: `tests/unit/client.c`, `tests/fuzzy/iocluster.c`
 
 ## Purpose
 
@@ -456,10 +456,12 @@ greater of both. The read cursor is the client's own.
 - **The codec ([io/codec.md](io/codec.md)).** The image checksum is
   `vsr_io_crc32c` from `src/io/crc32c.h` (decisions/client-open-and-counter).
 - **The simulation and the tests ([sim.md](sim.md),
-  [testing.md](testing.md)).** The simulation, the examples and every test
-  but `tests/unit/client.c` leave this module unused.
-  `tests/unit/client.c` drives it alone, with `tests/lib/check.h` and the
-  generator in `tests/lib/random.c`.
+  [testing.md](testing.md)).** The simulation and the examples leave this
+  module unused, and so does every test but two. `tests/unit/client.c` drives
+  it alone, with `tests/lib/check.h` and the generator in
+  `tests/lib/random.c`. The seeded I/O scheduler, `tests/fuzzy/iocluster`, runs
+  it in client programs against real engines, under its flag 256
+  ([iocluster.md](iocluster.md) "Clients").
 
 ## Failure handling
 
@@ -531,6 +533,14 @@ contract:
   through export and import, and resolutions, checking lane states,
   numbers, targets, deadlines, `min_op` and the routing epoch after every
   step (invariants 1 to 11).
+
+`tests/fuzzy/iocluster`, under its flag 256, runs client programs on this module
+against a group of real engines that crash and lose messages: lanes, redirects,
+timeouts and backoff, export and import across program crashes, resumes and
+queries, and both kinds of read. Its I8 to I10 ([iocluster.md](iocluster.md)
+"Oracles") check that no lane fails, that a request resumed says the same again,
+that `min_op` bounds each causal read, and that what the programs observe is
+linearizable. One epoch only: no `NEW_EPOCH`.
 
 `tests/integration/header.c` compiles `vsr-client.h` under the strict
 flags.

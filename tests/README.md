@@ -209,8 +209,11 @@ command (`docs/design/README.md` "Open problems").
 `tests/fuzzy/iocluster` draws a group of three to five real engines, cores
 and stores of `tests/lib/io_world` on one simulated world, its configuration
 and a sequence of actions from a seed, checks I1 to I5 after every action and
-demands convergence and progress with one member down once the faults stop
-(`docs/design/iocluster.md` holds its flags, budget and oracles). It takes the
+demands convergence and progress with one member down once the faults stop.
+Under flag `256` it also runs client programs built on `include/vsr-client.h`,
+checks what they observe (I8 and I9), and at the end that every key is
+linearizable (I10). `docs/design/iocluster.md` holds its flags, budget and
+oracles. It takes the
 core scheduler's arguments, `SEED COUNT STEPS [trace|quiet] [PROFILE] [SEEDS]`,
 with `COUNT` 1, `STEPS` 200 and `PROFILE` 0 by default; a profile with a flag
 it doesn't take is refused with exit status 2. From a build directory:
@@ -222,13 +225,18 @@ it doesn't take is refused with exit status 2. From a build directory:
 ```
 
 Without arguments it runs what `make check` runs: seeds 3, 11 and 12
-under profile 2, then under profile 1695 (warm start, extreme sizes,
-partitions, harsh crashes, disks, network faults, damage and kernel
-shortages), 200 actions each, within a minute on one core. Flag 2 draws the
+under profile 2, under profile 260 (partitions and client programs), then under
+profile 1951 (warm start, extreme sizes, partitions, harsh crashes, disks,
+network faults, client programs, damage and kernel shortages), 200 actions
+each, within a minute on one core. Flag 2 draws the
 block size, the slab size and commands up to the largest one slab carries, and in
 one seed in four the smallest log, write-behind and limits that attach; its
 header line `extremes:` names them. One seed's trace
 is the same, byte for byte, at every run.
+
+Flag `256`'s action trace names programs and lanes by their indices, each
+request with its command, each attempt with the member it goes to, and each read
+with its barrier's `min_op`. The run's last line counts what the programs did.
 
 Flag `512`'s action trace names each damage it draws, each start that found
 damage and came back `NORMAL`, and each replica that failed with `CORRUPT`;

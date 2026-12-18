@@ -30,12 +30,21 @@ enum ioc_flag {
     IOC_HARSH = 8u,      /* iocluster_harsh.c */
     IOC_DISKS = 16u,     /* iocluster_disks.c */
     IOC_NETWORK = 128u,  /* iocluster_network.c */
+    IOC_LIBRARY = 256u,  /* iocluster_clients.c */
     IOC_DAMAGE = 512u,   /* iocluster_damage.c */
     IOC_KERNEL = 1024u   /* iocluster_kernel.c */
-}; /* 32, 64, 256: kept for later goals; refused. */
+}; /* 32: kept for membership changes; 64: not used. Both refused. */
 
-/* Clients a run may draw: the store's max_clients. */
+/* The base's clients, iow_client(1) to iow_client(IOC_CLIENTS), and those of
+ * flag 256's lanes, the next IOC_INCARNATIONS: the store's max_clients is
+ * their sum under that flag, else IOC_CLIENTS. */
 #define IOC_CLIENTS 8u
+#define IOC_INCARNATIONS 16u
+/* Flag 256: the most operations its history holds open at once, a request per
+ * lane (6), a read per program (3) and the requests abandoned by crashes
+ * without saved state (3). */
+#define IOC_OPEN_MAX 12u
+#define IOC_ABANDONED 3u
 
 struct ioc_member {
     struct iow_app *app;    /* Its replica, app->node its node; kept while
@@ -83,6 +92,16 @@ struct ioc_sizes {
                              slots, iow_smallest_segments; else 0. */
 };
 
+/* What flag 256's programs did, for the run's last line. */
+struct ioc_library {
+    uint64_t answers;      /* Requests answered, each once. */
+    uint64_t abandoned;    /* Requests a crash without saved state left open. */
+    uint64_t linearizable; /* Reads answered, of each kind. */
+    uint64_t causal;
+    uint64_t resumed; /* Program restarts with saved state. */
+    uint64_t renewed; /* Program restarts without. */
+};
+
 struct ioc_run {
     uint64_t seed;
     uint32_t profile;
@@ -103,7 +122,8 @@ struct ioc_run {
     uint32_t step;     /* The action under way, from 0. */
     uint64_t crashes;  /* ioc_crash calls. */
     uint64_t restarts; /* ioc_restart calls. */
-    uint64_t answers;  /* Requests answered as executed. */
+    uint64_t answers;  /* The base's requests answered as executed. */
+    struct ioc_library library;
     /* Called by ioc_restart between iow_restart and the attach, when set
      * (by a family's configure): the damage family removes files there. */
     void (*restarting)(uint32_t index);
@@ -111,6 +131,8 @@ struct ioc_run {
 
 extern struct ioc_run ioc;
 
+/* The group's history, NULL before the first op. */
+const struct iow_history *ioc_history(void);
 /* A choice in [0, bound) from the run's stream; 0 when bound is 0. */
 uint32_t ioc_draw(uint32_t bound);
 /* One line of the action trace, printed only under `trace`, after the
@@ -161,9 +183,23 @@ struct ioc_family {
                                  none. */
     void (*stop)(void);       /* End phase: undoes every fault it made.
                                  NULL: none. */
+    /* Hooks of a family that runs clients of its own, NULL in the others. */
+    void (*open)(void);  /* The world is open and no member attached: the
+                            world's fields it needs. */
+    void (*drive)(void); /* Moves its clients on. Called between the world's
+                            rounds, in every step's span and every wait for
+                            answers. */
+    /* Offered each reply before the base; true when it is its own. Runs
+     * inside the world's calls, so it only notes the reply. */
+    bool (*reply)(struct iow_app *app, uint64_t route,
+                  const struct vsr_reply *reply);
+    void (*demand)(void);  /* I6 begins: sets what its clients still ask. */
+    bool (*settled)(void); /* Whether all of that is answered. */
+    void (*finish)(void);  /* Once, after the last I6: its last oracles. */
+    void (*dump)(void);    /* Prints its clients when a wait failed. */
 };
 
 extern const struct ioc_family ioc_base, ioc_partitions, ioc_network, ioc_harsh,
-    ioc_disks, ioc_damage, ioc_kernel;
+    ioc_disks, ioc_damage, ioc_kernel, ioc_clients;
 
 #endif /* VSR_TEST_IOCLUSTER_H */

@@ -549,6 +549,10 @@ static void damage_stop(void)
               counts.back, counts.aside, counts.corrupt);
 }
 
-const struct ioc_family ioc_damage = {
-    "damage",   IOC_DAMAGE,  damage_configure, damage_weight,
-    damage_act, damage_tick, damage_stop};
+const struct ioc_family ioc_damage = {.name = "damage",
+                                      .flag = IOC_DAMAGE,
+                                      .configure = damage_configure,
+                                      .weight = damage_weight,
+                                      .act = damage_act,
+                                      .tick = damage_tick,
+                                      .stop = damage_stop};
