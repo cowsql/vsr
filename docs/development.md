@@ -1,9 +1,10 @@
 # Development
 
-Public headers go in `include/`, private C code in `src/`, runnable examples in
-`examples/`, and all tests in `tests/`. The library builds into `src/libvsr.a`,
-which `make install` installs with the four public headers (`vsr.h`,
-`vsr-io.h`, `vsr-sim.h` and `vsr-client.h`) and `vsr.pc` for `pkg-config`.
+Public headers go in `include/`, private C code in `src/`, and all tests in
+`tests/`, the runnable walkthroughs of the core included. The library builds
+into `src/libvsr.a`, which `make install` installs with the four public headers
+(`vsr.h`, `vsr-io.h`, `vsr-sim.h` and `vsr-client.h`) and `vsr.pc` for
+`pkg-config`.
 
 The core (`src/*.c`) depends on nothing beyond `memcpy`, `memmove`, `memset`,
 `memcmp`/`bcmp` and the stack protector; check with `nm -u src/*.o` in a
@@ -45,8 +46,8 @@ make -j"$(nproc)" check
 ```
 
 Defaults are `-g3`, strict warnings, frame pointers and supported stack/linker
-hardening. The library builds at `-O1`, and the tests and examples at `-O0`,
-which compiles them several times faster but runs a test's own code slower.
+hardening. The library builds at `-O1`, and the tests at `-O0`, which compiles
+them several times faster but runs a test's own code slower.
 Setting `CFLAGS` replaces `-g3` and both levels: for a long seeded campaign or
 `make fuzz`, configure a separate directory with `CFLAGS='-O1 -g3'`.
 
@@ -93,7 +94,7 @@ Run these in a Clang build directory. For `check-valgrind`, configure a separate
 directory with `--disable-sanitize` because Valgrind and ASan cannot be combined:
 
 ```sh
-make check-build           # build the library, examples and tests; run nothing
+make check-build           # build the library and the tests; run nothing
 make format-check
 make format                # apply the checked-in style
 make compile-commands      # clean rebuild through Bear
@@ -106,16 +107,16 @@ make benchmark             # tests/benchmark/core; use --disable-sanitize
 ```
 
 `lint` runs four targets that also run alone. `format-check` and `format` cover
-the C sources under `include/`, `src/`, `tests/` and `examples/`, except the
-vendored `src/io/uapi`; `shellcheck` checks `bootstrap` and `tools/docs`;
+the C sources under `include/`, `src/` and `tests/`, except the vendored
+`src/io/uapi`; `shellcheck` checks `bootstrap` and `tools/docs`;
 `tidy` (clang-tidy) and `cppcheck` read `compile_commands.json`, so run
 `make compile-commands` first.
 
-`make check-unit`, `make check-integration`, `make check-regression` and
-`make check-fuzzy` run one test layer; `check-fuzzy` runs the seeded scheduler,
-`tests/fuzzy/cluster`, `tests/fuzzy/cluster_extended`,
-`tests/fuzzy/cluster_late_votes`, `tests/fuzzy/cluster_late_membership` and
-`tests/fuzzy/cluster_room`. The examples run as part of `make check`.
+`make check-unit`, `make check-integration`, `make check-regression`,
+`make check-fuzzy` and `make check-walkthroughs` run one test layer;
+`check-fuzzy` runs the seeded scheduler, `tests/fuzzy/cluster`,
+`tests/fuzzy/cluster_extended`, `tests/fuzzy/cluster_late_votes`,
+`tests/fuzzy/cluster_late_membership` and `tests/fuzzy/cluster_room`.
 `make check TESTS='tests/unit/store'` runs the programs named. The tests in `XFAIL_TESTS` in `Makefile.am` reproduce open bugs and are
 expected to fail; one that passes is reported as `XPASS` and fails the run.
 A seeded fault campaign is `./tests/fuzzy/cluster SEED 1 STEPS quiet PROFILE
@@ -147,8 +148,8 @@ option to use.
 
 CI (`.github/workflows/ci.yml`) runs one job on every pull request. It installs
 the packages above, runs `./bootstrap`, builds with Clang configured with
-`--enable-werror` (so with ASan and UBSan), runs every test and example, and
-runs `tools/docs check`. For a pull request that changes only Markdown files or
+`--enable-werror` (so with ASan and UBSan), runs every test, and runs
+`tools/docs check`. For a pull request that changes only Markdown files or
 files under `docs/`, it runs `tools/docs check` alone.
 
 The job doesn't stop at the first failure, so one run reports all it can find:

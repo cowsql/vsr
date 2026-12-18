@@ -173,7 +173,8 @@ fails the run.
 **Programs (flag `256`).** A run draws, in this order: the programs, `P`, 1 to
 3; the lanes of each, `L`, 1 or 2; the keys, `K`, 2 to 6, named `k0` to `k5`;
 the request timeout, 1 to 4 view timeouts. The backoff is `retry_ns`, up to 8
-view timeouts. Every replica runs `examples/kv.c` (`iow.application`).
+view timeouts. Every replica runs `tests/lib/kv_application.c`
+(`iow.application`).
 
 - *A program* is one `vsr-client.h` arena with room for five members, and its
   saved state: the last image it exported and the bodies of its pending requests.
@@ -474,8 +475,8 @@ given there (`ioc_clients_examples`), before the runs that `make check` does.
   store's state; of an engine, from `vsr_io_get_stats`. The client programs also read how many requests an
   engine's queue holds (`events_count`).
 - **Client library** ([client.md](client.md)). Only the programs of flag `256`
-  use it, through `include/vsr-client.h`, over `examples/kv.c` as the group's
-  application.
+  use it, through `include/vsr-client.h`, over `tests/lib/kv_application.c`
+  as the group's application.
 - **Simulation** ([sim.md](sim.md)). Faults come from the world's network,
   disk and crash model: per-node disks (`vsr_sim_set_node_disk`), hangs,
   partitions, resets, file damage (`vsr_sim_file_corrupt`).

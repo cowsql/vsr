@@ -1,8 +1,8 @@
 #include "config.h"
 
-#include "../../examples/kv.h"
 #include "lib/check.h"
 #include "lib/io_world.h"
+#include "lib/kv_application.h"
 #include "vsr.h"
 
 #include <inttypes.h>
@@ -12,12 +12,12 @@
 
 /*
  * io_world's seam for an application (iow.application), over simulated groups
- * of three that run the key-value store of examples/kv.c: the results that
- * replies carry, the images that checkpoints carry through a crash and a
- * fetch, the state a READ_READY shows, and the submissions a remote client
- * needs (iow_submit_request, iow_client_query, iow_read_barrier). The
- * harness's own oracles (docs/design/harnesses.md, W1 to W5 and W7) run
- * beside it, and W8 at the end of each test.
+ * of three that run the key-value store of tests/lib/kv_application.c: the
+ * results that replies carry, the images that checkpoints carry through a
+ * crash and a fetch, the state a READ_READY shows, and the submissions a
+ * remote client needs (iow_submit_request, iow_client_query,
+ * iow_read_barrier). The harness's own oracles (docs/design/harnesses.md, W1
+ * to W5 and W7) run beside it, and W8 at the end of each test.
  *
  * IOW_TEST=name runs one test; IOW_SEED=n shifts every test's seed;
  * IOW_TRACE=1 prints the simulation's trace.

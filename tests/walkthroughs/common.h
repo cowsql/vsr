@@ -2,7 +2,7 @@
 #define VSR_EXAMPLE_COMMON_H
 
 /*
- * Shared driver for the example programs.
+ * Shared driver for the walkthroughs.
  *
  * The core performs no I/O: it consumes events (requests, peer messages, time,
  * completions) and returns effects (sends, replies, storage, APPLY, snapshots).
@@ -13,8 +13,8 @@
  * make each program a contract as well as a demonstration.
  */
 
-#include "kv.h"
 #include "lib/check.h"
+#include "lib/kv_application.h"
 #include "lib/memory_cluster.h"
 
 #include <inttypes.h>
