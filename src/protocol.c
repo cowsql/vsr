@@ -1043,7 +1043,10 @@ static bool decide_route(struct vsr *v, struct vsr_route *r)
     const struct vsr_entry *known = NULL;
     uint64_t latest = r->latest, latest_op = r->latest_op;
     /* Merge the immutable read revision with proposals and result transactions
-     * submitted while those reads were outstanding. */
+     * submitted while those reads were outstanding. Only an entry of the
+     * route's own request number can show contents that differ from it: the
+     * waiting routes or the client cache may still raise latest past an older
+     * entry found here. */
     for (uint32_t i = 0; i < v->options.limits.log_cache_entries; ++i) {
         struct vsr_log_slot *s = &p->log[i];
         if (s->used &&
@@ -1051,7 +1054,8 @@ static bool decide_route(struct vsr *v, struct vsr_route *r)
             s->entry.request.number >= latest) {
             latest = s->entry.request.number;
             latest_op = s->entry.op;
-            known = &s->entry;
+            if (s->entry.request.number == r->request.id.number)
+                known = &s->entry;
         }
     }
     for (uint32_t i = 0; i < v->options.limits.pending_requests; ++i) {
