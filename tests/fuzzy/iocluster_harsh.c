@@ -2,6 +2,7 @@
 
 #include "fuzzy/iocluster.h"
 
+#include "io/engine.h"
 #include "lib/check.h"
 #include "vsr-io.h"
 #include "vsr-sim.h"
@@ -18,11 +19,21 @@
  * (decisions/log-created-aside).
  */
 
-/* Of the crashes this family draws, one in IOC_HARSH_AIM is aimed at the
- * window after a log was made, one in IOC_HARSH_OUTAGE takes the whole group
- * under VSR_DURABLE. */
+/* Of the crashes of members that are up, one in IOC_HARSH_AIM is aimed at
+ * the window after a log was made, when a member is in it; of the others, one
+ * in IOC_HARSH_OUTAGE takes the whole group under VSR_DURABLE. */
 #define IOC_HARSH_AIM 4u
 #define IOC_HARSH_OUTAGE 8u
+#define IOC_HARSH_US UINT64_C(1000)
+/* A member started again crashes after at most 2^IOC_HARSH_SPAN_BITS us
+ * (a start takes about a millisecond), or once it is where it was aimed at:
+ * the world runs in slices of IOC_HARSH_SLICE, and a span is rounded up to
+ * a whole number of them. */
+#define IOC_HARSH_SPAN_BITS 11u
+#define IOC_HARSH_SLICE (20 * IOC_HARSH_US)
+
+/* What crash_starting waits for before it crashes the member again. */
+enum harsh_at { HARSH_AT_SPAN, HARSH_AT_RECOVERING, HARSH_AT_FETCHING, HARSH_AT_COUNT };
 
 static const char *state_name(uint32_t state)
 {
@@ -130,10 +141,56 @@ static void crash_one(uint32_t index, bool aimed)
 {
     const struct vsr_status core = core_of(index);
 
-    ioc_trace("harsh: crash member %u in state %s%s, %u down before",
+    ioc_trace("harsh: crash member %u in state %s%s%s, %u down before",
               index + 1, state_name(core.state),
+              ioc.member[index].app->fetch.active ? ", fetching" : "",
               aimed ? ", aimed: log made, no checkpoint" : "", down_count());
     ioc_crash(index);
+}
+
+/* Whether member `index` has reached what crash_starting aims at. */
+static bool reached(uint32_t index, uint32_t target)
+{
+    if (!ioc_up(index)) {
+        return true;
+    }
+    switch (target) {
+    case HARSH_AT_RECOVERING:
+        return core_of(index).state == VSR_STATE_RECOVERING ||
+               ioc.member[index].app->fetch.active;
+    case HARSH_AT_FETCHING:
+        return ioc.member[index].app->fetch.active;
+    default:
+        return false;
+    }
+}
+
+/* A member that is down starts again and crashes again, if the budget
+ * allows, after a drawn span, or as soon as it recovers from its peers or
+ * fetches a checkpoint within a view timeout: a crash while it starts,
+ * recovers, fetches or installs. */
+static void crash_starting(const uint32_t *down, uint32_t count)
+{
+    const uint32_t index = down[ioc_draw(count)];
+    const uint32_t target = ioc_draw(HARSH_AT_COUNT);
+    uint64_t span = ioc.sizes.view_timeout_ns;
+
+    if (target == HARSH_AT_SPAN) {
+        /* As likely within each power of two. */
+        const uint32_t bits = ioc_draw(IOC_HARSH_SPAN_BITS + 1);
+
+        span = (1 + ioc_draw(1u << bits)) * IOC_HARSH_US;
+    }
+    ioc_restart(index);
+    for (uint64_t ran = 0; ran < span && !reached(index, target);
+         ran += IOC_HARSH_SLICE) {
+        iow_run_for(IOC_HARSH_SLICE);
+    }
+    if (ioc_up(index) && ioc_may_lose(index, false)) {
+        crash_one(index, false);
+    } else {
+        ioc_trace("harsh: member %u stays up", index + 1);
+    }
 }
 
 /* Every member that is up crashes, then every member starts again. */
@@ -152,24 +209,44 @@ static void outage(void)
     ioc_trace("harsh: whole group started again");
 }
 
+/* Members that are down: harsh may start one again to crash it soon. */
+static uint32_t down_members(uint32_t *down)
+{
+    uint32_t count = 0;
+
+    for (uint32_t i = 0; i < ioc.members; ++i) {
+        if (ioc.member[i].down) {
+            down[count++] = i;
+        }
+    }
+    return count;
+}
+
 static uint32_t harsh_weight(void)
 {
     uint32_t crashable[IOW_NODES];
     uint32_t aimed[IOW_NODES];
+    uint32_t down[IOW_NODES];
     uint32_t aimed_count;
 
-    return candidates(crashable, aimed, &aimed_count) > 0 ? 2 : 0;
+    return (candidates(crashable, aimed, &aimed_count) > 0 ? 2u : 0u) +
+           (down_members(down) > 0 ? 1u : 0u);
 }
 
 static void harsh_act(void)
 {
     uint32_t crashable[IOW_NODES];
     uint32_t aimed[IOW_NODES];
+    uint32_t down[IOW_NODES];
     uint32_t aimed_count;
-    uint32_t count = candidates(crashable, aimed, &aimed_count);
+    const uint32_t count = candidates(crashable, aimed, &aimed_count);
+    const uint32_t downs = down_members(down);
+    const uint32_t crash_weight = count > 0 ? 2u : 0u;
 
-    CHECK(count > 0);
-    if (aimed_count > 0 && ioc_draw(IOC_HARSH_AIM) == 0) {
+    CHECK(crash_weight + (downs > 0 ? 1u : 0u) > 0);
+    if (ioc_draw(crash_weight + (downs > 0 ? 1u : 0u)) >= crash_weight) {
+        crash_starting(down, downs);
+    } else if (aimed_count > 0 && ioc_draw(IOC_HARSH_AIM) == 0) {
         crash_one(aimed[ioc_draw(aimed_count)], true);
     } else if (ioc.durability == VSR_DURABLE &&
                ioc_draw(IOC_HARSH_OUTAGE) == 0 && outage_allowed()) {

@@ -59,7 +59,7 @@ world's time in milliseconds. With `SEEDS` (`quiet` required) it runs seeds
 `SEED..SEED+SEEDS-1`, prints `FAIL` and the header of each failing seed and
 a summary, and exits 1 on any failure. Without arguments it runs what
 `make check` runs: seeds 1, 3, 12 and 14 under profile 0, then under
-profile 1, 200 actions each. A profile with a flag the program doesn't take
+profile 9 (flags `1` and `8`), 200 actions each. A profile with a flag the program doesn't take
 is refused with exit status 2: `32`, `64` and `256` always, and each
 family's flag until its file is in the family table. Each run prints its
 header before it acts: the seed, the profile, the members, `f`, the mode,
@@ -112,7 +112,7 @@ the core scheduler's meanings where those carry over.
 | Store | the log grows from the smallest to 8 slots, or one in two is fixed at the smallest plus 1 to 3, at most 8; `max_entries` 64 to 256; write-behind 4 to 32 blocks; 1 to 4 writes in flight; `FDATASYNC` or `DSYNC`; direct I/O or not; flush interval 5 to 50 ms; 512-byte blocks |
 | Engine limits | `links` 8 to 12, `link_queue` 4 to 16, `streams` 4 to 6, `stream_window` 2 to 3, `events` 16 to 24, `ops` 16 to 64; `slabs` from what the pool's shares and the replica's lease regions take, plus 4, to 128 slabs of 16 KiB |
 | Timeouts | heartbeat 5 to 20 ms, view timeout 3 to 8 heartbeats, retry 2 to 10 ms, transfer timeout 50 to 200 ms, `checkpoint_interval` 4 to 32 |
-| World | disk latency from 1 µs to 5 to 50 µs, fsync from 1 µs to 20 to 200 µs, network delay from 1 µs to 20 to 200 µs; a crash keeps every unsynced block and name |
+| World | disk latency from 1 µs to 5 to 50 µs, fsync from 1 µs to 20 to 200 µs, network delay from 1 µs to 20 to 200 µs; a crash keeps every unsynced block and name, but with flag `8` |
 4. **End phase**, below.
 
 ### Clients
@@ -161,13 +161,26 @@ they take no state away.
   not, as drawn.
 - **`4`.** Cut or heal a pair, isolate a node or heal everything
   (`vsr_sim_partition`, `vsr_sim_isolate`).
-- **`8`.** At open, the world's `unsynced_keep_ppm` is drawn below one
-  million. A crash may take a member in any state, recovering or
-  installing included, and several within the budget; under `VSR_DURABLE`,
-  every member at once, all of them started again together. One crash in
-  four is aimed at a member whose store became `READY` with a log made since
-  its last start and has published no checkpoint since: the window in
-  which only the log's own creation covers its name.
+- **`8`.** At open, the world's `unsynced_keep_ppm` is drawn from 0 to
+  999999, printed in the header, and kept to the end. By weight: crash a
+  member that is up, in any state, while others are down or recovering,
+  if the budget allows it (2); start a member that is down again and crash it once more
+  (1). Of the crashes, one in four, when there is one, is aimed at a member
+  whose store became `READY` with a log made since its last start (a
+  `VSR_START_NEW`, or a recovery that found an empty log with no
+  checkpoint) and whose core has published no checkpoint since: the window
+  in which only the log's own creation covers its name, until a
+  checkpoint's clients file flushes the directory again. Else, under
+  `VSR_DURABLE`, one in eight takes every member that is up at once, if no
+  more than `f` would then owe a recovery, and starts every member again
+  together; else a drawn member that may be crashed goes. A member started
+  again is crashed after a drawn span of 1 µs to 2 ms, as likely within
+  each power of two and run in slices of 20 µs, or as soon as it is
+  `RECOVERING` or fetches a checkpoint, or else as soon as it fetches one,
+  within a view timeout, each one time in three; if the budget forbids it
+  by then, it stays up. Each crash's trace
+  line names the member's state, whether it was fetching, whether it was
+  aimed and how many members were down.
 - **`16`.** A member's disk, or several, or every one: fills (a capacity of
   what it holds plus up to one segment, or no free byte), fails (`EIO` on a
   drawn set of record kinds, one in five or always), or hangs (a drawn set
@@ -231,8 +244,9 @@ At the end:
 
 Each set family undoes its faults: partitions heal, the network's faults
 return to none, every disk works with no capacity bound and no hang, and the
-hook's rules and refusals are cleared. Every member that is down, or whose
-replica failed, is started again. I6, then I7, then I6 are checked. A
+hook's rules and refusals are cleared. Flag `8`'s `unsynced_keep_ppm`
+stays: I7's crash may lose what was never flushed too. Every member that is
+down, or whose replica failed, is started again. I6, then I7, then I6 are checked. A
 failed wait checks I1 to I5 first, so that one of them names a cause; else
 it prints every client, every member's status and every node
 (`iow_dump_node`), and aborts.
