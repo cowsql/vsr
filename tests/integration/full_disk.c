@@ -1108,7 +1108,9 @@ static void restarts_case(const struct mode *m, uint32_t members)
     uint64_t op;
 
     open_world(members, m, "restarts: of %u", members);
-    iow.segments = 2;
+    /* With fewer slots the bound on open ops leaves room for two entries
+     * before the log fills (decisions/uncommitted-tail-moves). */
+    iow.segments = 3;
     open_group(members);
     checkpoint_all();
     app = group.apps[members - 1];
@@ -1275,7 +1277,9 @@ static void test_clients(void)
 
         open_world(MEMBERS, &modes[m], "clients");
         CHECK(iow.store.max_clients == table);
-        iow.segments = 3;
+        /* Room for more open ops than the clients ask for at once, so that
+         * room 0 means a full log (decisions/uncommitted-tail-moves). */
+        iow.segments = 4;
         iow.limits.pending_requests = 16;
         iow.limits.input_leases = 24;
         open_group(MEMBERS);
