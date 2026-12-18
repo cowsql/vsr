@@ -658,7 +658,8 @@ static uint32_t completion_failure(const struct vsr_operation *operation,
     case VSR_OP_SNAPSHOT_INSTALL:
         return VSR_FAILURE_APPLICATION;
     case VSR_OP_SNAPSHOT_SYNC:
-        return VSR_FAILURE_SNAPSHOT;
+        /* RETRY loses the image alone: the checkpoint module takes another. */
+        return status == VSR_IO_RETRY ? VSR_FAILURE_NONE : VSR_FAILURE_SNAPSHOT;
     case VSR_OP_LOAD:
         return status == VSR_IO_CORRUPT || status == VSR_IO_FAILED ||
                        status == VSR_IO_CANCELLED
@@ -677,6 +678,14 @@ static bool terminal(const struct vsr *v)
     return v->status.state == VSR_STATE_FAILED ||
            v->status.state == VSR_STATE_RETIRED ||
            v->status.state == VSR_STATE_STOPPED;
+}
+
+/* What an instance still takes after STOP. */
+static bool accepted_stopping(uint32_t type)
+{
+    return type == VSR_EVENT_TIME || type == VSR_EVENT_COMPLETE ||
+           type == VSR_EVENT_STOP || type == VSR_EVENT_ROOM ||
+           type == VSR_EVENT_CLIENT_ROOM;
 }
 
 static int admit_event(struct vsr *v, const struct vsr_event *event,
@@ -710,8 +719,7 @@ static int admit_event(struct vsr *v, const struct vsr_event *event,
     if (event->type == VSR_EVENT_TIME && v->time_set && event->id < v->now) {
         return VSR_EINVAL;
     }
-    if (v->stopping && event->type != VSR_EVENT_TIME &&
-        event->type != VSR_EVENT_COMPLETE && event->type != VSR_EVENT_STOP) {
+    if (v->stopping && !accepted_stopping(event->type)) {
         return VSR_EINVAL;
     }
     if (event->lease != 0 && lease_exists(v, event->lease)) {

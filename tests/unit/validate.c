@@ -642,6 +642,10 @@ static void test_event_envelopes(void)
         {VSR_EVENT_TIME, 0, UINT64_MAX - 1, NULL, 0},
         {VSR_EVENT_CHECKPOINT, 0, 0, NULL, 0},
         {VSR_EVENT_STOP, 0, 0, NULL, 0},
+        {VSR_EVENT_ROOM, 0, 0, NULL, 0},
+        {VSR_EVENT_ROOM, 0, UINT64_MAX, NULL, 0},
+        {VSR_EVENT_CLIENT_ROOM, 0, 0, NULL, 0},
+        {VSR_EVENT_CLIENT_ROOM, 0, UINT64_MAX, NULL, 0},
     };
 
     setup(&f);
@@ -652,6 +656,10 @@ static void test_event_envelopes(void)
         CHECK(event_result(&f, &event, NULL, NULL) == VSR_EINVAL);
         event.lease = 0;
         event.status = VSR_IO_RETRY;
+        CHECK(event_result(&f, &event, NULL, NULL) == VSR_EINVAL);
+        event = valid[i];
+        event.data = &read;
+        event.lease = 1;
         CHECK(event_result(&f, &event, NULL, NULL) == VSR_EINVAL);
     }
     event = (struct vsr_event){VSR_EVENT_TIME, 0, UINT64_MAX, NULL, 0};

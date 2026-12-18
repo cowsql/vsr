@@ -32,8 +32,11 @@
  * - no_room: a member whose disk can't hold a second log waits for room, says
  *   so, and goes on once the files set aside are gone.
  * - donor_refuses: no donor answers a member without its log, for more fetches
- *   than its new log has room for records. It keeps trying, its log stays
- *   small, and it is back once the donor serves.
+ *   than its new log has room for records. It keeps trying, stores nothing
+ *   after the first record, and is back once the donor serves.
+ * - restarts: a member with a log starts again and again while the group has
+ *   nothing to commit. What a start stores doesn't depend on the log, and the
+ *   results are still there for a request that comes again.
  * - two_of_five: two members of five lose their state at once. No request that
  *   was answered is lost, even when two of the other three crash next.
  *
@@ -678,7 +681,7 @@ static void change_option(struct vsr_io_replica_options *o, uint32_t refused)
         o->core.limits.manifest_bytes += 3 * (uint64_t)store->block_bytes / 4;
         break;
     case VSR_IO_STORE_REFUSED_MAX_SEGMENTS:
-        store->max_segments = 2; /* The log grew past them. */
+        store->max_segments = store->segments; /* The log grew past them. */
         break;
     case VSR_IO_STORE_REFUSED_MAX_ENTRIES:
         store->max_entries = o->core.limits.batch_entries;
@@ -745,12 +748,12 @@ static void option_case(struct iow_group *g, struct iow_app *app,
     /* A restart stores again what the group tells it: without a checkpoint
      * every few of them the log fills. */
     checkpoint_group(g);
-    CHECK(log_slots(app) >= 3);
+    CHECK(log_slots(app) > app->options.store.segments);
     free_files(&before);
 }
 
 /* One group for all of them: a checkpoint with four clients, then commands
- * enough for a third segment. */
+ * enough for the log to grow. */
 static void test_options(void)
 {
     for (uint32_t d = 0; d < 2; ++d) {
@@ -769,10 +772,11 @@ static void test_options(void)
         /* Each replicated start fetches: the harness has a node serve only
          * IOW_STREAMS streams. */
         app->fetch_by_stream = false;
-        for (uint32_t i = 0; i < 80 && log_slots(app) < 3; ++i) {
+        for (uint32_t i = 0; i < 80 && log_slots(app) <= iow.store.segments;
+             ++i) {
             iow_group_commit(&g, 4);
         }
-        CHECK(log_slots(app) >= 3);
+        CHECK(log_slots(app) > iow.store.segments);
         iow_run_for(SETTLE_NS);
         for (size_t i = 0; i < sizeof(option_cases) / sizeof(option_cases[0]);
              ++i) {
@@ -948,8 +952,8 @@ static void test_donor_refuses(void)
         read_files(app, &before);
         app->fetch_status = VSR_IO_RETRY;
         recover(app);
-        /* Each fetch that ends begins a recovery and stores a record, of a
-         * block at least: more of them than the whole log has blocks. */
+        /* Each fetch that ends begins the recovery again. There are more of
+         * them than the log has blocks, so a record for each would fill it. */
         store = &app->options.store;
         want.app = app;
         want.count =
@@ -957,6 +961,7 @@ static void test_donor_refuses(void)
         wait_for(fetched_or_failed, &want);
         CHECK(app->failed_ns == 0 && app->fetches_ok == 0);
         CHECK(core_status(app).state == VSR_STATE_RECOVERING);
+        CHECK(core_status(app).stored_sequence == 1);
         CHECK(log_slots(app) < store->max_segments);
         app->fetch_status = VSR_IO_OK;
         check_even(&g);
@@ -966,6 +971,83 @@ static void test_donor_refuses(void)
         free_files(&before);
         iow_group_close(&g);
         iow_close();
+    }
+}
+
+/* -------------------------------------------------------------------------
+ * Starts with nothing new
+ * ---------------------------------------------------------------------- */
+
+struct answered_more {
+    const struct iow_app *app;
+    uint64_t count;
+};
+
+static bool more_answers(void *ctx)
+{
+    const struct answered_more *want = ctx;
+
+    return want->app->replies_executed >= want->count;
+}
+
+/* The last request of each client again, at a primary that executed none of
+ * them as one: the world compares the answer with the first. */
+static void check_retries(struct iow_app *app)
+{
+    for (uint64_t client = 1; client <= 4; ++client) {
+        struct answered_more want = {app, app->replies_executed + 1};
+
+        (void)iow_request(app, client, iow_last_number(client));
+        wait_for(more_answers, &want);
+        CHECK(app->last_reply_status == VSR_REPLY_OK);
+    }
+}
+
+/* Starts a member ten times with `tail` operations since its checkpoint, and
+ * returns the STOREs of the last start. */
+static uint64_t restarts_case(uint32_t durability, uint32_t tail)
+{
+    struct iow_group g;
+    struct iow_app *app;
+    uint64_t stores = 0;
+    uint64_t op;
+
+    (void)snprintf(running, sizeof(running), "restarts: %s, %" PRIu32,
+                   durability_name(durability), tail);
+    open_world(3, 80 + tail, durability);
+    g = open_group(3);
+    app = g.apps[1];
+    checkpoint_group(&g);
+    set_primary(&g, app, false);
+    iow_group_commit(&g, tail);
+    check_even(&g);
+    op = app->applied_op;
+    for (uint32_t i = 0; i < 10; ++i) {
+        uint64_t last = stores;
+
+        iow_run_for(SETTLE_NS);
+        iow_crash(app->node);
+        iow_restart(app->node);
+        recover(app);
+        check_even(&g);
+        CHECK(app->recovered && app->applied_op == op);
+        stores = core_status(app).stored_sequence - app->recovered_sequence;
+        /* The first start can take the primary's checkpoint for its own. */
+        CHECK(i < 2 || stores == last);
+    }
+    set_primary(&g, app, true);
+    check_retries(app);
+    CHECK(app->applied_op == op);
+    iow_group_close(&g);
+    iow_close();
+    return stores;
+}
+
+static void test_restarts(void)
+{
+    for (uint32_t d = 0; d < 2; ++d) {
+        CHECK(restarts_case(durabilities[d], 0) ==
+              restarts_case(durabilities[d], 40));
     }
 }
 
@@ -1107,6 +1189,7 @@ int main(void)
     RUN(test_alone);
     RUN(test_no_room);
     RUN(test_donor_refuses);
+    RUN(test_restarts);
     RUN(test_two_of_five);
 #undef RUN
     return 0;

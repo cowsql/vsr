@@ -29,7 +29,7 @@ Why:
 - The store only reads through the slot (decisions/base-files) and cannot
   know which file backs which id.
 - A loaded file the store could not pack at once (write-behind, or the
-  written floor) was otherwise closed as neither base nor latest capture,
+  media floor) was otherwise closed as neither base nor latest capture,
   leaving the new base unreadable.
 - A slot switched under an in-flight cold read is safe, since the request
   holds its file; a slot closed under one could be reused before the read
@@ -53,4 +53,4 @@ Rejected:
   prepare issues its next read first, so the DROP could wait forever.
 - Settling ops from a RELEASE's completion: every job end would need to
   know every op's settle.
-- Refusing the op while a RELEASE runs: a `RETRY` fences a SYNC.
+- Refusing the op while a RELEASE runs: a `RETRY` costs a SYNC its image.

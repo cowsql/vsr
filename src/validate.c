@@ -796,6 +796,9 @@ int vsr_validate_event(struct vsr_validation *v, const struct vsr_event *event,
     case VSR_EVENT_CHECKPOINT:
     case VSR_EVENT_STOP:
         return event->id == 0 && event->data == NULL ? VSR_OK : VSR_EINVAL;
+    case VSR_EVENT_ROOM:
+    case VSR_EVENT_CLIENT_ROOM:
+        return event->data == NULL ? VSR_OK : VSR_EINVAL;
     default:
         return VSR_EINVAL;
     }

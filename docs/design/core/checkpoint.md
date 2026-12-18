@@ -2,7 +2,7 @@
 
 Covers: `src/checkpoint.c`, `src/checkpoint.h`
 Contract: `include/vsr.h`; docs/design/model.md "Storage and application state", "Membership and state availability"; docs/protocol.md "Checkpoints and immutable offers"; docs/vsr-api.md "Log and checkpoint transfer", "Application operations and failures"
-Tests: `tests/unit/inline_members.c`, `tests/integration/checkpoints.c`, `tests/integration/capture.c`, `tests/integration/snapshots.c`, `tests/integration/failures.c`, `tests/integration/lifecycle.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/recovery_coverage.c`, `tests/regression/transfer_anchor.c`, `tests/regression/trim_resend.c`, `tests/regression/witness_prefix.c`, `tests/regression/witness_stale_anchor.c`, `tests/regression/reply_restore.c`, `tests/regression/restore_client_load.c`
+Tests: `tests/unit/inline_members.c`, `tests/integration/checkpoints.c`, `tests/integration/capture.c`, `tests/integration/snapshots.c`, `tests/integration/failures.c`, `tests/integration/lifecycle.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/recovery_coverage.c`, `tests/regression/transfer_anchor.c`, `tests/regression/trim_resend.c`, `tests/regression/witness_prefix.c`, `tests/regression/witness_stale_anchor.c`, `tests/regression/reply_restore.c`, `tests/regression/restore_client_load.c`, `tests/regression/restart_without_refill.c`, `tests/integration/full_log.c`
 
 ## Purpose
 
@@ -10,7 +10,7 @@ The checkpoint module is the core's owner of snapshot images and of the
 replica's published recovery anchor. It:
 
 - captures a local checkpoint when a hint or `checkpoint_interval` asks for
-  one on a full replica;
+  one on a full replica, or when its log has no room left;
 - adopts a checkpoint that the transition engine selected (FETCH, SYNC,
   RESTORE, INSTALL), and installs the recovered or genesis checkpoint at
   boot;
@@ -41,13 +41,14 @@ module carries it out.
 3. **No FETCH or pin across a DROP.** While a slot's DROP is in flight,
    `vsr_checkpoint_pin` refuses it and `vsr_checkpoint_adopt` returns
    `VSR_AGAIN` for its ID.
-4. **What is in use is kept.** DROP never targets the candidate slot, a
-   pinned slot, or any slot while the epoch guard is set. It targets the
-   published slot only for a demoted anchor (invariant 9).
+4. **What is in use is kept.** DROP never targets the candidate slot or a
+   pinned slot. Unless the slot's image is lost (invariant 16), it targets
+   no slot while the epoch guard is set, and the published slot only for a
+   demoted anchor (invariant 9).
 5. **Publication follows a safe store revision.** `published` and
    `status.checkpoint_op` move only when `safe_sequence` reaches the
    sequence of the STORE that published or restored the checkpoint; only
-   recovery publishes at once, a checkpoint the store already holds. In
+   recovery at boot publishes at once, a checkpoint the store already holds. In
    both durability modes a fresh image is SNAPSHOT_SYNCed before that STORE
    is issued (decisions/checkpoint-media-order).
 6. **Trimming follows publication.** TRIM removes only entries at or below
@@ -65,8 +66,8 @@ module carries it out.
    anchor is always beyond `checkpoint_op`: a publication that moves
    `checkpoint_op` to or past it releases it. The witness publishes it only
    while its op is committed and covered by `f + 1` full members, with the
-   guard clear and no transition busy
-   (decisions/witness-remote-anchor-publication).
+   guard clear and no transition busy; when short of room, with no start or
+   transfer installing (decisions/witness-remote-anchor-publication).
 9. **A witness drops a local image only when it is covered.** A published
    slot that still holds a local image on a witness (such as a demoted
    full member's donor image) is dropped once `f + 1` full members cover its op
@@ -90,14 +91,20 @@ module carries it out.
     pending or outstanding; a genesis INSTALL, which has none, holds
     nothing.
 14. **Capture runs only on eligible progress.** CAPTURE is issued only on a
-    normal full replica whose applied position has reached the current
+    full replica whose applied position has reached the current
     epoch boundary, with the application fence free, no pending results,
     client records stored through `applied`, and the capture baseline available
-    (decisions/capture-deferral-under-pressure).
+    (decisions/capture-deferral-under-pressure). The replica is also NORMAL,
+    or short of room where `vsr_transition_capture_allowed` lets it
+    (decisions/full-log-takes-a-checkpoint).
 15. **Stopped means empty.** After `vsr_checkpoint_stop` the module holds
     no slot, lease, remote anchor or fence, polls nothing, sets no
     deadline, reports no published checkpoint and no reclaim floor, and
     ignores completions.
+16. **A lost image is only dropped.** An image whose SNAPSHOT_SYNC ended
+    `VSR_IO_RETRY` is never synced again, published or restored, and
+    `vsr_checkpoint_adopt` returns `VSR_AGAIN` for its ID until its DROP
+    has completed (decisions/snapshot-sync-and-drop).
 
 ## How it works
 
@@ -121,6 +128,7 @@ A slot (`struct checkpoint_slot`) holds:
   recovered full replica's image), so it must be dropped with DROP;
 - `durable`: the image needs no SNAPSHOT_SYNC: it has been synced, or it
   is the recovered anchor;
+- `lost`: its SNAPSHOT_SYNC ended RETRY, so only a DROP may follow;
 - `dropping`: a DROP is in flight.
 
 A slot without `local` is a descriptor only (a witness's remote anchor or a
@@ -155,9 +163,12 @@ completions belong to the replication engine and the module only watches
 In order:
 
 1. It resets coverage if `current.epoch` changed.
-2. While a retry is pending (after a failed CAPTURE or DROP), it does
-   nothing until `retry_at` passes. A retry scheduled before the core had
-   time gets its `retry_at`, `now + retry_ns`, at the first poll with time.
+2. While a retry is pending (after a failed CAPTURE or DROP, or a lost
+   capture), it does nothing until `retry_at` passes, but for one thing: when
+   idle, and unless a DROP is what failed, it issues a DROP, so that a lost
+   image frees its space before the next CAPTURE. A retry scheduled before the
+   core had time gets its `retry_at`, `now + retry_ns`, at the first poll with
+   time.
 3. A non-idle stage runs its step from the table above and the poll ends.
 4. When idle, it tries in turn: the TRIM step, one DROP, a witness's
    remote-anchor publication, the capture trigger, and the advertisement
@@ -170,11 +181,22 @@ nothing and returns false.
 
 ### Capture
 
-The trigger fires on a normal full replica with the application fence
-free, no pending results and client records stored through `applied`, when
-`checkpoint_requested` is set (by a CHECKPOINT event; witnesses ignore the
-event) or `applied` is `checkpoint_interval` past `checkpoint_op` (an
-interval of zero turns that off). If a published checkpoint already sits
+The trigger fires with the application fence free, no pending results and
+client records stored through `applied`, when a capture is due
+(`capture_due`), for one of two reasons:
+
+- The replica is full and normal, `applied` has reached the epoch boundary, and
+  `checkpoint_requested` is set (by a CHECKPOINT event; witnesses ignore the
+  event) or `applied` is `checkpoint_interval` past `checkpoint_op` (an
+  interval of zero turns that off).
+- A checkpoint would empty a log without room (`relief_due`,
+  [decisions/full-log-takes-a-checkpoint](../decisions/full-log-takes-a-checkpoint.md)):
+  `vsr_protocol_short` holds and something is applied past `checkpoint_op`
+  (`vsr_checkpoint_relief`), and the transition engine allows one now. In NORMAL
+  state `relieved` says that a checkpoint was already published in this short
+  period; then another is due only when the log holds nothing past `applied`.
+
+If a published checkpoint already sits
 at or above `applied`, the request is cleared and the poll goes on to the
 advertisement step. Otherwise:
 
@@ -187,10 +209,8 @@ advertisement step. Otherwise:
 - otherwise a free slot is taken as the candidate and the stage becomes
   `CAPTURE_PENDING`.
 
-The trigger does not check the epoch boundary; `capture_poll` does.
-
-`capture_poll` checks again. If the replica is no longer normal and full,
-or `applied` is below the epoch boundary, the slot is released and the
+`capture_poll` checks again. If no capture is due any more, because the replica
+has left NORMAL or the host has reported room, the slot is released and the
 module returns to idle, leaving `checkpoint_requested` as it was. While
 the application fence is held, results are pending or client records lag
 `applied`, it waits. If the baseline is gone it evicts one cache entry, or
@@ -210,6 +230,11 @@ is a `VSR_STORE_PUBLISH_CHECKPOINT` carrying the slot's lease, with
 `written_end` as the log end. Once safe, the slot becomes `published`, `checkpoint_op`
 moves, an advertisement round starts and the module returns to idle. The
 slot published before stays used; the DROP step releases it.
+
+A SNAPSHOT_SYNC that ends RETRY loses the image: its slot is marked `lost`,
+and the job ends as after a failed CAPTURE. The DROP step drops the image at
+once, and after `retry_ns` the trigger captures again, at the position applied
+by then.
 
 ### Adoption
 
@@ -231,7 +256,16 @@ picks the first stage:
 | none | full | genesis INSTALL |
 | given | witness | RESTORE, then publish |
 | given, not held locally | full | FETCH, SYNC, RESTORE, publish, INSTALL |
-| given, held locally | full | SYNC if not yet synced, RESTORE, publish, INSTALL |
+| given, held locally, not the next row | full | SYNC if not yet synced, RESTORE, publish, INSTALL |
+| given, held locally, synced and published, the role unchanged | full | INSTALL |
+
+The last row is a recovery that goes back to the checkpoint the replica started
+from or restored before: the offer has that one, an older one or none, or a newer
+one whose closing entry the replica's log holds
+([transfer.md](transfer.md) "State transfer"). The store's base is that checkpoint already, so a RESTORE
+would only drop the client records above it, which the replay would then store
+again ([decisions/replay-keeps-stored-results](../decisions/replay-keeps-stored-results.md)).
+The application goes back to the image and replays from there.
 
 FETCH names the peer, the candidate as target and the published
 checkpoint, if any, as basis, passes their leases, and reserves
@@ -258,7 +292,8 @@ takes the witness role with `applied = 0` and finishes; a full replica goes
 on to INSTALL.
 
 INSTALL names the candidate's op, descriptor and lease and the publication
-sequence, or op 0 and no descriptor at genesis. `install_poll` waits while
+sequence (`safe_sequence` when nothing had to be published), or op 0 and no
+descriptor at genesis. `install_poll` waits while
 another owner holds the application fence, and takes the fence when it
 emits. Its completion, always successful (see Edges), sets `applied` to the
 op and `applied_view` to the checkpoint's view (0 at genesis), raises the
@@ -270,23 +305,24 @@ and the publication sequence when it was lower, sets `replay` to whether
 Every job ends the same way, a capture and a witness's anchor publication
 included: it clears the candidate, the publication sequence and the fence,
 and leaves `adoption_status` at the status the job ended with:
-`VSR_IO_OK` (a capture that `capture_poll` abandons ends so too),
-`VSR_IO_CANCELLED`, or a failed CAPTURE's or FETCH's status. The
-transition engine reads it once `vsr_checkpoint_busy` turns false.
+`VSR_IO_OK`, `VSR_IO_CANCELLED`, or an adoption's failed FETCH's or SYNC's
+status. A capture always ends with `VSR_IO_OK`, also when it failed or
+`capture_poll` abandoned it: a start or a transfer may wait for one, and must not
+take its failure for that of an adoption. The
+transition engine reads the status once `vsr_checkpoint_busy` turns false.
 
 ### Cancellation
 
 `vsr_checkpoint_cancel_adoption` acts only on an adoption; a capture, a
 recovery INSTALL and a witness's anchor publication ignore it:
 
-- FETCH, SYNC or STORE not yet emitted, or a genesis INSTALL not yet
-  emitted: the adoption ends now with `VSR_IO_CANCELLED`.
+- FETCH, SYNC or STORE not yet emitted, or an INSTALL not yet emitted that
+  no RESTORE came before: the adoption ends now with `VSR_IO_CANCELLED`.
 - FETCH or SYNC outstanding: it is marked, and ends at that completion,
-  with `VSR_IO_CANCELLED`, or with the FETCH's status when the FETCH
-  failed.
+  with `VSR_IO_CANCELLED`, or with the operation's status when it failed.
 - Once a RESTORE STORE is emitted, the STORE, publication and INSTALL
   run to the end, so the store base and the application stay consistent;
-  a genesis INSTALL already emitted also runs to the end. `busy` stays
+  an INSTALL already emitted also runs to the end. `busy` stays
   true until then.
 
 A cancelled adoption releases the candidate slot only when it is a
@@ -325,18 +361,21 @@ TRIM's safety until then. While a TRIM is pending, adoption returns
 
 ### DROP
 
-The DROP step skips the whole pass while the epoch guard is set. Otherwise
-it takes the first slot that is used, not the candidate, not pinned, not
-being dropped, and not published (except a demoted anchor, invariant 9). A
-descriptor-only slot is released at once. A local image gets a DROP with
-the slot's lease and is marked `dropping`. The task's sequence is
-`safe_sequence`: from that revision on the store doesn't need the image,
-and the host deletes it only once the revision is on media
-(decisions/checkpoint-media-order). In replicated mode the DROP may
-therefore stay out for a flush interval; its slot is taken until then, and
-nothing else waits for it. On success the slot is released; for the demoted
-anchor it stays published with `local` and `durable` cleared. On failure
-the mark is cleared and a retry is scheduled.
+The DROP step takes the first slot that is used, not the candidate, not pinned
+and not being dropped. A slot whose image is not `lost` must also not be
+published (except a demoted anchor, invariant 9), and waits while the epoch
+guard is set. A lost image doesn't: it serves no donor and backs no anchor,
+even in the published slot of a promoted witness that fetched it, and the
+adoption that ends the handoff, and so clears the guard, may be waiting for
+the DROP. A descriptor-only slot is released at once. A local image gets a
+DROP with the slot's lease and is marked `dropping`. The task's sequence is
+`safe_sequence`: from that revision on the store doesn't need the image, and
+the host deletes it only once the revision is on media
+(decisions/checkpoint-media-order). In replicated mode the DROP may therefore
+stay out for a flush interval; its slot is taken until then, and nothing else
+waits for it but an adoption of the same ID. On success the slot is released;
+a published one stays, as a remote anchor, with `local`, `durable` and `lost`
+cleared. On failure the mark is cleared and a retry is scheduled.
 
 ### Advertisement and coverage
 
@@ -385,13 +424,16 @@ unreserved leases (three transient transfer leases and the ordinary
 three-slot reserve), seven with a new completion, and payload bytes for a
 new completion's manifest, two commands, a result, a manifest and a
 message.
+`capture_capacity` is what a capture asks: the baseline, or, when it is due for
+lack of room, two leases and `progress_bytes`, which no input takes
+([overview.md](overview.md)).
 A witness's remote anchor uses the same test without the new completion.
 
 `maintenance_evict` releases one cached log entry (the first in cache
 order) that is applied, whose commit has been announced
 (`notified_commit`), that is stored at or below `stored_sequence`, and
 whose lease nothing else references. It acts only when releasing every
-such entry would restore the baseline; otherwise it releases nothing. It
+such entry would satisfy `capture_capacity`; otherwise it releases nothing. It
 does not move `log_begin`: the entry stays in the store.
 
 ### Stop
@@ -405,22 +447,21 @@ later are ignored.
 ## Edges
 
 - **Overview and the extension allocator** ([overview.md](overview.md)).
-  `src/extension.c` sizes and places the module's block, routes
-  CHECKPOINT events and `VSR_MSG_CHECKPOINT` messages to it after the
-  epoch and transition modules have declined them (no message reaches it
-  while the replica is STARTING), polls it after them and before reads,
-  dispatches completions by tag range, takes the minimum of its deadline
-  with the others, stops it last, and feeds
-  `vsr_checkpoint_min_sequence` into the replication engine's RECLAIM
-  floor. `src/core.c` fences a non-OK SNAPSHOT_SYNC
-  (`VSR_FAILURE_SNAPSHOT`) or INSTALL (`VSR_FAILURE_APPLICATION`), and a
-  `VSR_IO_CORRUPT` from any snapshot operation (`VSR_FAILURE_SNAPSHOT`),
-  before the module sees the completion; so the module only sees
-  successful SYNC and INSTALL, and non-corrupt failures of CAPTURE, FETCH,
-  DROP and SEND. Once STOP quiesces the core, no event or completion
-  reaches the module. `src/validate.c` checks a CAPTURE or FETCH result
-  against its task before admission; the module repeats that match and
-  fences with `VSR_FAILURE_SNAPSHOT` if it fails.
+  `src/extension.c` sizes and places the module's block, routes CHECKPOINT
+  events and `VSR_MSG_CHECKPOINT` messages to it after the epoch and
+  transition modules have declined them (no message reaches it while the
+  replica is STARTING), polls it after them and before reads, dispatches
+  completions by tag range, takes the minimum of its deadline with the others,
+  stops it last, and feeds `vsr_checkpoint_min_sequence` into the replication
+  engine's RECLAIM floor. `src/core.c` fences a SNAPSHOT_SYNC that is neither
+  OK nor RETRY (`VSR_FAILURE_SNAPSHOT`), a non-OK INSTALL
+  (`VSR_FAILURE_APPLICATION`), and a `VSR_IO_CORRUPT` from any snapshot
+  operation (`VSR_FAILURE_SNAPSHOT`), before the module sees the completion;
+  so the module only sees successful INSTALL, SYNC that is OK or RETRY, and
+  non-corrupt failures of CAPTURE, FETCH, DROP and SEND. Once STOP quiesces
+  the core, no event or completion reaches the module. `src/validate.c` checks
+  a CAPTURE or FETCH result against its task before admission; the module
+  repeats that match and fences with `VSR_FAILURE_SNAPSHOT` if it fails.
 - **Replication** ([replication.md](replication.md)). The module issues
   every operation through `vsr_protocol_emit` and `vsr_protocol_store`,
   and reads and writes the protocol state that describes the log:
@@ -440,17 +481,20 @@ later are ignored.
   offers copy the published checkpoint, pin it on a full replica and unpin
   it when the offer is released; `vsr_checkpoint_revision_ready` gates new
   offers. The module calls `vsr_transition_hard` to shape a RESTORE's hard
-  state and `vsr_transition_busy` to hold remote-anchor publication. The
+  state and `vsr_transition_busy`, or `vsr_transition_installing` when short, to
+  hold remote-anchor publication, and asks `vsr_transition_capture_allowed`
+  before a capture for lack of room. The transition engine asks
+  `vsr_checkpoint_relief` whether to wait for that one. The
   transition engine passes `VSR_MSG_CHECKPOINT` through whatever view it
   carries, so advertisements reach the module during view change and
   recovery. `src/protocol.c` sets `checkpoint_requested` for a CHECKPOINT
   event only when the extensions leave it unhandled, which this module
   never does.
-- **Epochs** ([epochs.md](epochs.md)). The epoch module sets the guard
-  with `vsr_checkpoint_guard` while a donor obligation is outstanding and
-  clears it at handoff; the guard stops every DROP and a witness's TRIM and
-  anchor publication. The epoch boundary holds capture back until applied,
-  and a new `current.epoch` resets coverage.
+- **Epochs** ([epochs.md](epochs.md)). The epoch module sets the guard with
+  `vsr_checkpoint_guard` while a donor obligation is outstanding and clears it
+  at handoff; the guard stops every DROP but a lost image's, and a witness's
+  TRIM and anchor publication. The epoch boundary holds capture back until
+  applied, and a new `current.epoch` resets coverage.
 - **Reads** ([reads.md](reads.md)). A read fence holds
   `application_busy`; capture waits for it, and INSTALL waits for any fence
   the module does not own.
@@ -459,12 +503,18 @@ later are ignored.
 
 - **CAPTURE** that fails without corruption releases its slot, returns the
   module to idle, sets `checkpoint_requested` again and schedules a retry
-  after `retry_ns`; no other checkpoint work runs until then.
+  after `retry_ns`; no other checkpoint work but DROPs runs until then.
+- **SNAPSHOT_SYNC** that ends RETRY marks the slot `lost` and ends the job as
+  a failed CAPTURE or FETCH does: a capture is retried after `retry_ns`, and
+  an adoption finishes with the failure as `adoption_status`, after which the
+  transition engine waits the same time. The image gets one DROP, also when the
+  adoption was cancelled meanwhile.
 - **FETCH** that fails without corruption releases a descriptor-only
   candidate that is not published, and finishes the adoption with the
-  failure as `adoption_status`; the transition engine restarts selection.
+  failure as `adoption_status`; the transition engine restarts selection
+  after `retry_ns`.
 - **DROP** that fails without corruption leaves the slot in place and
-  schedules a retry after `retry_ns`.
+  schedules a retry after `retry_ns`; no checkpoint work runs until then.
 - **SEND** of an advertisement that fails sets the next round's deadline
   to `retry_ns` later, unless a round still in progress replaces it when
   it ends.
@@ -493,7 +543,11 @@ later are ignored.
   capture retry and STOP with a CAPTURE outstanding. In both durability
   modes: a delayed snapshot that must not rewind, with requests answered
   while its SNAPSHOT_SYNC is outstanding and no PUBLISH before that
-  completes; a SNAPSHOT_SYNC that fails; the revision a DROP names, first
+  completes; a SNAPSHOT_SYNC that fails; a SNAPSHOT_SYNC that ends RETRY, of
+  a capture (three in a row, with a DROP that fails, and while stopping) and
+  of a fetched snapshot (on a recovering and a lagging member, with a DROP
+  that fails, after the adoption was cancelled, and on a witness promoted
+  over its own anchor); the revision a DROP names, first
   issued, retried, and for a demoted anchor; a demoted member promoted
   again; distinct full-member coverage before a witness publishes and trims;
   a recovery FETCH with duplicated messages, synced before its RESTORE and
@@ -504,6 +558,11 @@ later are ignored.
   manifests at their limits, capture across an epoch boundary, deferral
   under capacity pressure, and advertisements that go on while a capture is
   deferred.
+- `tests/integration/full_log.c`: checkpoints that a full log asks for: one in
+  normal work, at most two in a short period, none with nothing applied or once
+  room is back; at the minimum budgets with requests waiting; a failed one at a
+  start; a short witness's remote anchor between two rounds. Groups on logs of
+  twenty entries through hundreds of requests and 60 restarts.
 - `tests/integration/snapshots.c`: the joint snapshot operations end to end
   with real engines on both sides of a FETCH.
 - `tests/integration/failures.c`: DROP retry, and FETCH unavailability
@@ -516,12 +575,17 @@ later are ignored.
   `tests/regression/transfer_anchor.c`, `tests/regression/trim_resend.c`,
   `tests/regression/witness_prefix.c`,
   `tests/regression/witness_stale_anchor.c`,
-  `tests/regression/reply_restore.c` and
-  `tests/regression/restore_client_load.c`. Each header says what it pins.
+  `tests/regression/reply_restore.c`,
+  `tests/regression/restore_client_load.c` and
+  `tests/regression/restart_without_refill.c`. Each header says what it pins.
 
 ## Known limits
 
-- A pending retry after a failed CAPTURE or DROP pauses all checkpoint
-  work, adoption steps included, for up to `retry_ns`.
+- A witness can neither take a checkpoint nor ask for one, so its full log waits
+  for `f + 1` full members
+  ([open/store-short-witness-waits](../open/store-short-witness-waits.md)).
+- A pending retry after a failed CAPTURE or DROP, or a lost capture, pauses
+  all checkpoint work but DROPs, adoption steps included, for up to
+  `retry_ns`. After a failed DROP it pauses DROPs too.
 - Capture and adoption need a free slot among the `transfers + 4`. When
   none is free, a hint waits and an adoption returns `VSR_AGAIN`.

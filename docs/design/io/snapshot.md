@@ -80,7 +80,8 @@ The file's byte layout is in [store-format.md](store-format.md), section
 13. A RELEASE of a kept slot never makes the module refuse a SNAPSHOT_SYNC
     or a DROP (decisions/snapshot-sync-and-drop).
 14. Neither half of a DROP deletes a file before the store revision the
-    DROP names is on media (decisions/checkpoint-media-order).
+    DROP names is on media, unless no revision names the snapshot
+    (decisions/checkpoint-media-order).
 
 ## How it works
 
@@ -228,6 +229,13 @@ lease, and the entry stays `WRITTEN`. Otherwise a file on disk is first
 discarded (closed and unlinked), then the op completes with the caller's
 status when it failed, else the library's, and the entry is freed.
 
+The caller hears nothing of a capture that the library's half failed, so it may
+hold an image that no op names again. While a disk is full the core takes one
+capture after another, and each could leave one. A capture that completed `OK` is
+followed by its SYNC before the core takes another, so the caller deletes an
+image that had no SYNC when the next CAPTURE comes (`include/vsr-io.h`, "Snapshot
+ops are joint").
+
 A caller that fails while the writer still runs sets `aborted`. The writer
 stops staging at its next idle step and ends `CANCELLED`, and the
 caller's status is the one reported. The core schedules captures; the
@@ -260,8 +268,13 @@ The directory is synced through `store.dir_slot`. The store opened it
 before its log, so it is open before any SYNC can come
 (decisions/log-created-aside).
 
-`sync_settle` completes with the caller's status when it failed, else the
-library's. The entry becomes `DURABLE` on `OK`, and `WRITTEN` otherwise.
+A half that fails for a reason that can pass answers `RETRY`: the image is
+lost, and the core drops it and takes another
+(decisions/snapshot-sync-and-drop). `sync_settle` completes `OK` only when both
+halves did. A half that fails for good wins over a `RETRY`, and the caller's
+status over the library's. The entry becomes `DURABLE` on `OK`, and `WRITTEN`
+otherwise. The `RETRY` of a busy entry costs the image too, but the core issues
+no other op on a snapshot that it syncs.
 
 ### FETCH
 
@@ -353,9 +366,16 @@ for the sequence:
   stay for the next run. While a served stream reads the file, the op
   completes at once and the job waits for the stream's end.
 
-No revision on media names a snapshot whose CAPTURE or transferring FETCH
-was taken once the store already wrote no more. Its entry is marked then,
-and its DROP is forwarded without asking.
+Two kinds of snapshot are named by no revision, on media or still to be
+written, and the DROP of such an entry is forwarded without asking
+(`unrecorded`):
+
+- one whose CAPTURE or transferring FETCH was taken once the store already
+  wrote no more;
+- a lost image: this run captured or transferred it, and its SNAPSHOT_SYNC
+  ended `RETRY`, so the core named it in no STORE (`unnamed`). One that an
+  earlier SYNC made durable, or whose file a later FETCH found here, isn't: a
+  revision may name it.
 
 On the caller's `OK` the entry becomes `DROPPING` with its unlink due. The
 poll starts the DROP job once the entry has no reader and no job, so the
@@ -371,8 +391,8 @@ runs between the two and may issue its next cold read, so a check there
 could wait forever. When the job starts on the base's entry,
 `store.base_slot` becomes -1 at once, so no read issued in the same
 submission goes through the slot being closed. A CLIENT load that still
-needs the dropped base then completes `FAILED`, as one does whenever no
-base file is open.
+needs the dropped base then completes `RETRY`, as one does whenever no
+base file is open, and the core asks again.
 
 A DROP of a file a served stream still reads completes `OK` at the
 caller's completion. Its unlink waits for the stream's end.
@@ -585,8 +605,9 @@ checks pass return `RETRY`, base loads return `RETRY`, serves answer
   peer to a node.
 - **Core contract**: `vsr.h` and `docs/vsr-api.md` give each op's
   completion rules. The module follows them: an `OK` CAPTURE or FETCH
-  carries its checkpoint under a lease, and every non-`OK` SNAPSHOT_SYNC
-  fences the replica.
+  carries its checkpoint under a lease, and a SNAPSHOT_SYNC that is
+  neither `OK` nor `RETRY` fences the replica. After a `RETRY` the core drops
+  the image and takes another (decisions/snapshot-sync-and-drop).
 
 ## Failure handling
 
@@ -609,14 +630,15 @@ status is decided as follows.
   - The caller's failure wins over the library's.
   - A failed capture's file is discarded before the completion. A
     discard's unlink failure is recorded in `error` only.
-- **SNAPSHOT_SYNC**: `FAILED` for any of these:
-  - an entry that cannot be synced;
-  - a failed transient open;
-  - a failed `fdatasync`, reported after the transient slot is closed;
-  - a failed directory `fsync`.
-
-  `RETRY` only for a closed module, or while another op or job (not a
-  RELEASE) is on the entry.
+  - A library half that failed for a reason that can pass shows its errno in
+    the store's `waiting`, until a CAPTURE or a FETCH writes a file whole. So
+    does a FETCH's.
+- **SNAPSHOT_SYNC**: the errno of a failed transient open, `fdatasync`
+  (reported after the transient slot is closed) or directory `fsync` decides
+  (`vsr_io_store_fault`): `RETRY` for one that can pass, which `waiting` shows
+  until a SYNC works, and `FAILED` for any other. `FAILED` also for an entry
+  that cannot be synced. `RETRY` also for a closed module, or while another op
+  or job (not a RELEASE) is on the entry.
 - **FETCH**:
   - The status of a library half that fails reaches the core without the
     caller: `RETRY` when the stream is lost (`CANCELLED` when the engine's
@@ -640,11 +662,13 @@ status is decided as follows.
     empty read before the file's size, a parse failure, a file that ends
     before its trailer, bytes after the trailer, or a record `base_record`
     refuses with any status but `ELIMIT`;
-  - `FAILED` for any other open error (a name that does not fit
-    included), a `STATX` or read error, a read longer than the slab's
-    room, or `ELIMIT`.
+  - `RETRY` for any other open error, a `STATX` or a read error that can pass:
+    the store asks for the file again after its delay ([store.md](store.md)
+    "Failed operations of a running store"), and it is loaded from its start;
+  - `FAILED` for one that can't (a name that does not fit included), a read
+    longer than the slab's room, or `ELIMIT`.
 
-  A recovery's load tells more apart, as [store-open.md](store-open.md)
+  A recovery's load tells them apart otherwise, as [store-open.md](store-open.md)
   "Refusals" and "Shortages and errors" say: `RETRY` for a shortage, after
   which the store asks for the file again; `CORRUPT` for a range that four
   reads could not bring, each after a wait of the store's
@@ -675,7 +699,12 @@ status is decided as follows.
     and under a cold read too; and one of a snapshot taken after that;
   - multi-chunk fetches, and every failure status on both sides of a
     library stream;
-  - base loads for RESTORE, PUBLISH and recovery, and their failures;
+  - base loads for RESTORE, PUBLISH and recovery, and their failures: those
+    that the store waits out (`test_load_again`), also while the replica stops
+    (`test_load_stop`), and those that end it;
+  - a SNAPSHOT_SYNC that ends `RETRY`, by either half (`test_sync_retry`), and
+    the DROP of a lost image before the media reach its revision
+    (`test_drop_lost`);
   - a recovery's load through shortages, unreadable ranges and other errors
     at each step (`test_recovery_waits`), and a stop while it waits
     (`test_recovery_stop`);
@@ -701,6 +730,9 @@ status is decided as follows.
   - `test_image_fault`: a member of three whose application lost or damaged
     its checkpoint's image gets the state from a peer
     ([store-open.md](store-open.md) "The application's image");
+  - `test_capture_sync_errors`, `test_fetch_errors`: a member's and a
+    learner's snapshots while every sync fails, or the application answers
+    `RETRY`, then a RESTORE whose clients file can't be read;
   - `test_prepare_wake`: a base load failed in prepare, for a name that
     does not fit, reaches the core at once.
 - `tests/integration/crash_points.c` crashes a replica at each record of

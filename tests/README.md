@@ -24,6 +24,7 @@ each layer's programs; a test file's header comment says what it checks and
 where it came from. Some programs read switches from the environment: the
 programs over `lib/io_world` run one test with `IOW_TEST=NAME`, take another
 world seed with `IOW_SEED=N` and print the world's trace with `IOW_TRACE=1`;
+`tests/integration/full_disk` also takes `IOW_VIEWS=N`, as its header says;
 `tests/integration/crash_points` repeats one crash when it is given the
 arguments that its failure prints; the store's are described below, and the
 header comments of `tests/unit/engine.c` and
@@ -59,9 +60,10 @@ encodings it builds when `VSR_CODEC_CORPUS` and `VSR_CODEC_ENTRY_CORPUS` name
 directories.
 
 `tests/fuzzy/recovery` drives the random walk of `tests/unit/store` from its
-input: STOREs, SYNCs, RECLAIMs, LOADs, captures and crashes with torn writes,
-lost unflushed blocks and flipped bytes, each recovery compared with an
-independent reading of the raw image and with a model of the log. The unit
+input: STOREs, SYNCs, RECLAIMs, LOADs, captures, writes, flushes and growths
+that fail, and crashes with torn writes, lost unflushed blocks and flipped
+bytes, each recovery compared with an independent reading of the raw image and
+with a model of the log. The unit
 test runs twelve seeded walks; `./tests/unit/store SEED [BYTES]` runs the walk
 of one seed instead of the tests (its input is SEED's splitmix64 stream, so
 seeds replay under every compiler), `VSR_WALK_TRACE=1` prints every step, I/O
@@ -129,12 +131,14 @@ scenario.
 | Flag | Behavior |
 | --- | --- |
 | `8` | Harsh crashes: a member may crash in any state (view change, recovering, transitioning, installing) and several may be down at once, within the failure budget below. |
-| `16` | I/O faults: transient `RETRY` on `LOAD`, and `RETRY`/`NOT_FOUND` on `SNAPSHOT_CAPTURE`, `SNAPSHOT_FETCH`, `SNAPSHOT_DROP`, and `RECLAIM`, at most one in eight of the chosen effects and at most `STEPS/4` in total, never on the fencing operations (`STORE`, `SYNC`, `APPLY`, `SNAPSHOT_INSTALL`, `SNAPSHOT_SYNC`) and never once faults have ceased. |
+| `16` | I/O faults: transient `RETRY` on `LOAD` and `SNAPSHOT_SYNC`, and `RETRY`/`NOT_FOUND` on `SNAPSHOT_CAPTURE`, `SNAPSHOT_FETCH`, `SNAPSHOT_DROP`, and `RECLAIM`, at most one in eight of the chosen effects and at most `STEPS/4` in total, never on the fencing operations (`STORE`, `SYNC`, `APPLY`, `SNAPSHOT_INSTALL`) and never once faults have ceased. |
 | `32` | Membership: nonvoting learners join (full or witness) with the latest known membership as their seed; random `RECONFIGURE` requests admit a warmed learner, remove a member, swap full and witness roles, change `f`, bump the epoch, or hand off to a fully disjoint group of learners, always keeping `n >= 2f + 1` with at least `f + 1` full members; `CHECK_EPOCH` requests target `0..current epoch` and are resubmitted with the same identity through redirects; a pending `RECONFIGURE` is retried with the same identity and body until it resolves. |
 | `64` | Reads under change: linearizable and causal read barriers issued right before crashes, partitions, and time advances (linearizable ones at the node that believes it is primary), checked as described above. |
 | `128` | Late votes: a member's START_VIEW_CHANGE and DO_VIEW_CHANGE messages outlive its crash. They are neither delivered, dropped nor duplicated until it is `NORMAL` again or faults cease, and then are messages like any other. Under `VSR_DURABLE` a crash may lose the disk. One event in three takes a step towards the loss that confirmed votes prevent (`docs/protocol.md` "Messages from before a crash"): a member times out alone, one that has just voted crashes, a member restarts, or members get a few rounds of fair progress. |
+| `256` | Room: some replicas' stores run short. One event in twelve tells a replica that its store takes zero to three more entries, or as many new clients, whatever it was told before. When faults cease, every replica is told of ample room. |
+| `512` | Small logs: some of the first members have a log of 64 records for the whole run, and their hosts report what is free in it (`mem_node_bound_log`), so flag `256` tells these only of clients. A STORE past the bound fails. |
 
-Profile `255` enables everything. Three more programs are the same one with
+Profile `1023` enables everything. Four more programs are the same one with
 other defaults and run under `make check` next to the profile `0` run:
 
 - `tests/fuzzy/cluster_extended` runs as `./tests/fuzzy/cluster 1 16 600 quiet
@@ -145,13 +149,15 @@ other defaults and run under `make check` next to the profile `0` run:
   quiet 128` does. If the primary of a view counts votes of earlier rounds
   (the nonce comparison in `receive_do_view_change` taken out), seeds 4 and
   14, under `VSR_DURABLE`, and 10, 11 and 13, under `VSR_REPLICATED`, fail.
-- `tests/fuzzy/cluster_late_membership` runs as `./tests/fuzzy/cluster 1582 5
+- `tests/fuzzy/cluster_late_membership` runs as `./tests/fuzzy/cluster 2422 5
   600 quiet 160` does: flags `32` and `128`. Many seeds of that profile reach
   open problems, and these five in a row don't. If a replica that starts with
   RECOVER and without a store outside its seed doesn't owe a quorum recovery
-  (`vsr_transition_boot_missing`), seed 1583, under `VSR_REPLICATED`, fails
+  (`vsr_transition_boot_missing`), seed 2422, under `VSR_DURABLE`, fails
   S3. A change that moves the schedules may bring an open problem into the
   range; then pick another one that passes and still has a seed that fails so.
+- `tests/fuzzy/cluster_room` runs as `./tests/fuzzy/cluster 1 16 600 quiet 861`
+  does: the flags of `cluster_extended`, `256` and `512`.
 
 Failure budget. At most `f` members of every configuration that may still need
 them can be unavailable at once, where unavailable means crashed or restarted
@@ -187,7 +193,7 @@ header and a failing check ends the process.
 `tests/fuzzy/cluster_fuzz` (a `--enable-fuzzing` build, run by `make fuzz` with
 `-max_len=512`) drives the same engine from libFuzzer input: the first byte is
 the seed label, the second the profile (masked to `127`, so that an artifact
-from before flag `128` replays the same schedule), the run takes one step per
+from before flag `128` replays the same schedule, so `256` and `512` are out of reach), the run takes one step per
 three further bytes, and every later byte (two bytes for a choice
 among more than 256) selects the next action or parameter; an exhausted input
 keeps choosing zero.

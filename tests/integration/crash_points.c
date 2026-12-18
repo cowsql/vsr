@@ -419,6 +419,11 @@ static void member_open(struct member *m)
     iow.io_limits.links = 1;
     iow.io_limits.streams = 1;
     iow.io_limits.slabs = 64;
+    /* As many slots as the log may grow to, from the start: with fewer, the
+     * bound on open ops leaves room for one entry at a time until the growth,
+     * and a short member takes checkpoints the script doesn't ask for
+     * (decisions/uncommitted-tail-moves). */
+    iow.segments = 8;
     m->n = iow_node_open(0);
     iow_mesh(1, iow_cluster(1));
     iow_replica_options(&m->n->apps[0], iow_cluster(1), 1, 1, VSR_START_NEW, 0);

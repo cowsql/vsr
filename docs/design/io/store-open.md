@@ -69,6 +69,9 @@ An open ends in one of four ways:
    written.
 8. Under RECOVER, list the directory and unlink the strays ("Strays").
 9. FSYNC the directory. The store is READY and the RECOVERY load completes.
+   Its row says how far the client table reaches, the clients file included
+   (`clients_through`, decisions/replay-keeps-stored-results). A witness's
+   says 0: what its table has is left from another role.
 
 Damage found in steps 3 to 6 leads to "Setting a log aside" under RECOVER,
 and to `CORRUPT` under NEW and JOIN. Nothing before step 7 writes to the
@@ -340,15 +343,15 @@ starts over, so the status follows an operator who makes room.
   member of three, twice in a row, and compares every file set aside with
   what the crash left. It also starts a member under each changed option, a
   group of one with a damaged log, a member whose disk has no room for a
-  second log, one whose donor refuses its fetches for a while, and two
-  members of five at once.
+  second log, one whose donor refuses its fetches for a while, one ten times in
+  a row with nothing new in its log, and two members of five at once.
 - `tests/fuzzy/recovery.c` compares the verdict on a damaged image with an
   independent reading of it.
 
 ## Known limits
 
-- A replica whose log is whole but full, with nothing to free, fails at each
-  start (open/store-full-log-fails-every-start).
+- A replica whose log is whole but full, with nothing to free and a tail it
+  can't move, fails at each start (open/store-views-fill-log).
 - The residual of decisions/durable-floor: damage of the last flushed records
   before their floor is on media reads as a torn tail. The log is then kept
   in use without them, not set aside, and a clients file that only they

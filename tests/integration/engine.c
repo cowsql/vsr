@@ -27,14 +27,14 @@
  * directory; a three-replica group's life (crash and RECOVER of a backup
  * and of the primary, a lost disk recovered through the group with a
  * snapshot fetch, a JOIN learner warmed and admitted by RECONFIGURE);
- * max_clients admission at the primary and at a backup; STOP, detach and
+ * the admission of clients at the primary and at a backup; STOP, detach and
  * close with work in flight; the minimum slab and file-slot counts with
  * caller_slabs = 0; a stream of commits received with the pool at the
  * minimum for the leases of the attached replica (decisions/lease-slabs);
  * a full node send queue during an epoch transition and
  * a learner's node crashing (decisions/send-queue-rules); a backup's node
- * down for several batches of commits; a replicated backup's write errors
- * under CONTINUE; two groups on three engines through a crash.
+ * down for several batches of commits; a replicated backup whose disk fails
+ * for a while; two groups on three engines through a crash.
  *
  * IOW_TEST=name runs one test; IOW_SEED=n changes the simulation's seed
  * of every test (the default is the test's own); IOW_TRACE=1 prints the
@@ -438,63 +438,69 @@ static uint32_t clients_of(const struct iow_app *app)
     return store.clients;
 }
 
-/* max_clients (4) is enforced at vsr_io_submit: at the primary a fifth
- * client incarnation is ELIMIT (the caller answers LIMIT), while known
- * clients, retries included, go on; a backup admits a new client while
- * its table has room, and the redirect it answers (a REPLY other than OK)
- * ends that admission, so backups hold only what the group replicated;
- * once the table is full everywhere, every replica refuses the fifth. */
-static void test_admission(void)
+/* One request of `client` at `app`, taken whatever the client table holds;
+ * returns the status it is answered with. */
+static uint32_t answer_of(struct iow_app *app, uint64_t client, uint64_t number)
+{
+    struct replies_seen want = {app, app->replies + 1};
+    uint64_t lease;
+
+    CHECK(submit_one(app, client, number, &lease) == VSR_OK);
+    CHECK(iow_run_until(replies_seen, &want, 1000 * IOW_MS));
+    return app->last_reply_status;
+}
+
+/* max_clients is 8, and the core admits (decisions/core-admits-clients): the
+ * primary answers a ninth client LIMIT, again and again, while the eight go on,
+ * retries included. Nothing that a backup is asked takes a place there: full of
+ * its log's clients, it answers NOT_PRIMARY and takes the next APPENDs. */
+static void admission_case(uint32_t durability)
 {
     struct iow_group g;
     struct iow_app *primary;
     struct iow_app *backup;
-    struct replies_seen want;
-    uint64_t lease;
 
     iow_open_sim(3, seed(3), NULL);
-    iow.store.max_clients = 4;
+    iow.durability = durability;
+    CHECK(iow.store.max_clients == 8);
     g = iow_group_open(3, iow_cluster(3));
     primary = iow_group_primary(&g);
     CHECK(primary != NULL);
     backup = g.apps[(index_of(&g, primary) + 1) % 3];
-    iow_group_commit(&g, 3); /* Clients 1, 2 and 3. */
-    CHECK(iow_run_until(iow_group_normal, &g, 1000 * IOW_MS));
-    iow_run_for(50 * IOW_MS);
-    CHECK(clients_of(primary) == 3 && clients_of(backup) == 3);
-
-    /* A backup admits client 7 and redirects it: the admission ends. */
-    want.app = backup;
-    want.replies = backup->replies + 1;
-    CHECK(submit_one(backup, 7, 1, &lease) == VSR_OK);
-    CHECK(clients_of(backup) == 4);
-    CHECK(iow_run_until(replies_seen, &want, 1000 * IOW_MS));
-    CHECK(backup->last_reply_status == VSR_REPLY_NOT_PRIMARY);
-    CHECK(clients_of(backup) == 3);
-
-    /* The fourth client fills every table. */
-    iow_group_commit(&g, 4); /* Clients 4, 1, 2, 3. */
+    for (uint64_t client = 1; client <= 8; ++client) {
+        CHECK(answer_of(backup, 20 + client, 1) == VSR_REPLY_NOT_PRIMARY);
+        CHECK(answer_of(primary, client, 1) == VSR_REPLY_OK);
+    }
     iow_run_for(50 * IOW_MS);
     for (uint32_t i = 0; i < 3; ++i) {
-        CHECK(clients_of(g.apps[i]) == 4);
+        CHECK(clients_of(g.apps[i]) == 8);
     }
-    primary = iow_group_primary(&g);
-    CHECK(submit_one(primary, 5, 1, &lease) == VSR_ELIMIT);
-    CHECK(submit_one(backup, 6, 1, &lease) == VSR_ELIMIT);
-    /* Known clients go on: a retry of client 2's last request is the
-     * recorded reply, a new request of client 2 is executed. */
-    want.app = primary;
-    want.replies = primary->replies + 1;
-    CHECK(submit_one(primary, 2, iow_last_number(2), &lease) == VSR_OK);
-    CHECK(iow_run_until(replies_seen, &want, 1000 * IOW_MS));
-    CHECK(primary->last_reply_status == VSR_REPLY_OK);
-    want.replies = primary->replies + 1;
-    CHECK(submit_one(primary, 2, 100, &lease) == VSR_OK);
-    CHECK(iow_run_until(replies_seen, &want, 1000 * IOW_MS));
-    CHECK(primary->last_reply_status == VSR_REPLY_OK);
-    CHECK(clients_of(primary) == 4);
+    for (uint64_t number = 2; number <= 5; ++number) {
+        CHECK(answer_of(primary, 9, number) == VSR_REPLY_LIMIT);
+        CHECK(answer_of(backup, 9, number) == VSR_REPLY_NOT_PRIMARY);
+        CHECK(answer_of(backup, 20 + number, 1) == VSR_REPLY_NOT_PRIMARY);
+        for (uint64_t client = 1; client <= 8; ++client) {
+            CHECK(answer_of(primary, client, number) == VSR_REPLY_OK);
+        }
+    }
+    /* A retry of client 2's last request is the recorded reply. */
+    CHECK(answer_of(primary, 2, 5) == VSR_REPLY_OK);
+    CHECK(primary->replies_executed == primary->replies_ok);
+    CHECK(iow_run_until(iow_group_normal, &g, 1000 * IOW_MS));
+    iow_run_for(50 * IOW_MS);
+    for (uint32_t i = 0; i < 3; ++i) {
+        CHECK(clients_of(g.apps[i]) == 8);
+        CHECK(g.apps[i]->commands == 40);
+        CHECK(g.apps[i]->failed_ns == 0);
+    }
     iow_group_close(&g);
     iow_close();
+}
+
+static void test_admission(void)
+{
+    admission_case(VSR_DURABLE);
+    admission_case(VSR_REPLICATED);
 }
 
 /* -------------------------------------------------------------------------
@@ -1042,10 +1048,29 @@ static bool write_record(void *ctx, const struct vsr_io_sqe *sqe)
            iow_slot_kind(sqe->user_data) == VSR_IO_SLOT_WRITE;
 }
 
-/* A replicated group whose members keep serving from memory after a failed
- * write (VSR_IO_WRITE_ERROR_CONTINUE): a backup's record writes fail; it
- * reports the error, applies everything the group commits, and the group
- * closes. */
+static bool store_waits(void *ctx)
+{
+    const struct iow_app *app = ctx;
+    struct vsr_io_store_status store;
+
+    vsr_io_replica_status(app->replica, NULL, &store);
+    CHECK(store.error == 0);
+    return store.waiting == EIO;
+}
+
+static bool store_flushed(void *ctx)
+{
+    const struct iow_app *app = ctx;
+    struct vsr_io_store_status store;
+
+    vsr_io_replica_status(app->replica, NULL, &store);
+    return store.waiting == 0 && store.unwritten_bytes == 0 &&
+           store.durable == store.readable;
+}
+
+/* A replicated group with a backup whose record writes fail for a while: it
+ * says that it waits, applies what the group commits meanwhile, writes it all
+ * once the disk works, and after a crash recovers it from its own log. */
 static void test_write_errors(void)
 {
     struct iow_group g;
@@ -1053,26 +1078,120 @@ static void test_write_errors(void)
     struct iow_node *n;
     struct vsr_io_store_status store;
     uint64_t committed;
+    uint64_t readable;
     uint32_t index;
 
     iow_open_sim(3, seed(9), NULL);
     iow.durability = VSR_REPLICATED;
-    iow.store.on_write_error = VSR_IO_WRITE_ERROR_CONTINUE;
     g = iow_group_open(3, iow_cluster(12));
     iow_group_commit(&g, 4);
     primary = iow_group_primary(&g);
     CHECK(primary != NULL);
     index = (index_of(&g, primary) + 1) % 3;
     n = g.apps[index]->node;
-    iow_rule(n, write_record, NULL, IOW_FAIL, -EIO, 3);
+    iow_rule(n, write_record, NULL, IOW_FAIL, -EIO, 8);
     iow_group_commit(&g, 6);
-    CHECK(iow_rule_hits(n) >= 1);
-    vsr_io_replica_status(g.apps[index]->replica, NULL, &store);
-    CHECK(store.error == -EIO);
+    CHECK(iow_run_until(store_waits, g.apps[index], 10000 * IOW_MS));
+    iow_group_commit(&g, 2);
     committed = committed_of(iow_group_primary(&g));
     wait_caught_up(g.apps[index], committed);
+    CHECK(iow_run_until(store_flushed, g.apps[index], 10000 * IOW_MS));
+    CHECK(iow_rule_hits(n) == 8);
+    vsr_io_replica_status(g.apps[index]->replica, NULL, &store);
+    readable = store.readable;
+    iow_crash(n);
+    iow_restart(n);
+    g.apps[index] = recover(n, iow_cluster(12), index + 1, 3, 0);
+    committed = committed_of(iow_group_primary(&g));
+    wait_caught_up(g.apps[index], committed);
+    vsr_io_replica_status(g.apps[index]->replica, NULL, &store);
+    CHECK(store.readable >= readable && store.error == 0);
+    CHECK(iow_run_until(iow_group_normal, &g, 20000 * IOW_MS));
     iow_group_close(&g);
     iow_close();
+}
+
+/* A backup whose application is slow has entries to apply that neither its ring
+ * nor its log cache holds, and its disk fails every read for a while, so the
+ * LOADs of them wait: it says so, stays NORMAL in the same view and applies no
+ * more. Its writes and flushes go on: the third member is down, so the group
+ * commits with the PREPARE_OKs of this backup or not at all. Once the disk
+ * works the LOADs complete and the backup applies every entry. `stopped`: its
+ * disk doesn't work again, and the backup is stopped and detached. */
+static void read_errors(bool stopped)
+{
+    enum { ENTRIES = 60 };
+    struct vsr_sim_disk_faults faults;
+    struct iow_group g;
+    struct iow_app *primary;
+    struct iow_app *backup;
+    struct iow_node *n;
+    struct vsr_io_store_status store;
+    struct vsr_status core;
+    uint64_t committed;
+    uint64_t behind;
+    uint64_t view;
+    uint32_t index;
+
+    iow_open_sim(3, seed(stopped ? 16 : 15), NULL);
+    /* The backup takes entries it can't apply: open ops, which the slots
+     * bound (decisions/uncommitted-tail-moves). */
+    iow.segments = 16;
+    g = iow_group_open(3, iow_cluster(stopped ? 16 : 15));
+    iow_group_commit(&g, 4);
+    primary = iow_group_primary(&g);
+    CHECK(primary != NULL);
+    index = (index_of(&g, primary) + 1) % 3;
+    backup = g.apps[index];
+    n = backup->node;
+    backup->hold_apply = true;
+    iow_group_commit(&g, ENTRIES);
+    committed = committed_of(primary);
+    CHECK(backup->held_apply != 0);
+    faults = iow.sim_options.faults.disk;
+    faults.error_ppm = 1000000;
+    faults.error_ops = VSR_SIM_DISK_READ;
+    vsr_sim_set_node_disk(iow.sim, n->index, &faults);
+    backup->hold_apply = false;
+    iow_complete_held_apply(backup);
+    CHECK(iow_run_until(store_waits, backup, 10000 * IOW_MS));
+    vsr_io_replica_status(backup->replica, &core, NULL);
+    view = core.view;
+    behind = backup->applied_op;
+    CHECK(behind < committed);
+    iow_crash(g.apps[(index_of(&g, primary) + 2) % 3]->node);
+    for (uint32_t i = 0; i < 4; ++i) {
+        iow_group_commit(&g, 2);
+        iow_run_for(500 * IOW_MS);
+        CHECK(store_waits(backup));
+        vsr_io_replica_status(backup->replica, &core, &store);
+        CHECK(core.state == VSR_STATE_NORMAL && core.view == view);
+        CHECK(store.durable == store.readable);
+    }
+    CHECK(backup->applied_op == behind);
+    committed = committed_of(primary);
+    CHECK(committed >= ENTRIES + 8);
+    if (stopped) {
+        iow_stop(backup);
+        iow_detach(backup);
+        iow_group_close(&g);
+        iow_close();
+        return;
+    }
+    vsr_sim_set_node_disk(iow.sim, n->index, NULL);
+    wait_caught_up(backup, committed);
+    CHECK(iow_run_until(store_flushed, backup, 10000 * IOW_MS));
+    vsr_io_replica_status(backup->replica, &core, &store);
+    CHECK(store.error == 0 && core.view == view);
+    iow_group_commit(&g, 2);
+    iow_group_close(&g);
+    iow_close();
+}
+
+static void test_read_errors(void)
+{
+    read_errors(false);
+    read_errors(true);
 }
 
 /* -------------------------------------------------------------------------
@@ -1164,6 +1283,7 @@ int main(int argc, char **argv)
     RUN(test_backup_down);
     RUN(test_queue_full);
     RUN(test_write_errors);
+    RUN(test_read_errors);
 #undef RUN
     return 0;
 }

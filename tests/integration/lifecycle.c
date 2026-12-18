@@ -265,7 +265,7 @@ static uint32_t failure_for(uint32_t type, int code)
         return code == VSR_IO_CORRUPT ? VSR_FAILURE_SNAPSHOT
                                       : VSR_FAILURE_APPLICATION;
     case VSR_OP_SNAPSHOT_SYNC:
-        return VSR_FAILURE_SNAPSHOT;
+        return code == VSR_IO_RETRY ? VSR_FAILURE_NONE : VSR_FAILURE_SNAPSHOT;
     case VSR_OP_LOAD: /* The RECOVERY load (pending). */
         if (code == VSR_IO_REFUSED)
             return VSR_FAILURE_IDENTITY;

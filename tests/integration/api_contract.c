@@ -239,6 +239,12 @@ static void store_apply(struct instance *in, const struct vsr_store *store)
             const struct vsr_entry *entries = change->data;
             for (uint32_t i = 0; i < change->count; i++) {
                 size_t slot = 0;
+                bool held = false;
+                /* An entry the log holds already is stored again. */
+                for (size_t j = 0; j < LOG_ENTRIES; j++)
+                    held |= in->log[j].used && in->log[j].op == entries[i].op;
+                if (held)
+                    continue;
                 while (slot < LOG_ENTRIES && in->log[slot].used)
                     slot++;
                 CHECK(slot < LOG_ENTRIES);
@@ -1169,7 +1175,9 @@ static void test_prefix_and_time(void)
         {VSR_EVENT_TIME, 0, 30, in->members, 0},
         {VSR_EVENT_TIME, 0, 30, NULL, 5},
         {VSR_EVENT_TIME, VSR_IO_RETRY, 30, NULL, 0},
-        {VSR_EVENT_STOP + 1, 0, 0, NULL, 0},
+        {VSR_EVENT_CLIENT_ROOM + 1, 0, 0, NULL, 0},
+        {VSR_EVENT_ROOM, VSR_IO_RETRY, 0, NULL, 0},
+        {VSR_EVENT_CLIENT_ROOM, 0, 0, in->members, 5},
         {VSR_EVENT_CHECKPOINT, 0, 1, NULL, 0},
         {VSR_EVENT_STOP, 0, 1, NULL, 0},
         {VSR_EVENT_REQUEST, 0, 0, NULL, 0},

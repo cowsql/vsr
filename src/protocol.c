@@ -1,9 +1,9 @@
 #include "protocol.h"
 #include "checked.h"
+#include "checkpoint.h"
 #include "config.h"
 #include "epochs.h"
 #include "extension.h"
-#include "shapes.h"
 #include "transition.h"
 
 #include <stdalign.h>
@@ -148,6 +148,7 @@ void vsr_protocol_init(struct vsr *v, void *memory, size_t size)
     p->results_lease = VSR_INDEX_NONE;
     p->heartbeat_at = p->election_at = p->retry_at = p->append_at =
         p->boundary_at = VSR_NO_DEADLINE;
+    p->entry_room = p->client_room = UINT64_MAX;
     for (uint32_t i = 0; i < v->options.limits.log_cache_entries; ++i)
         p->log[i].lease = VSR_INDEX_NONE;
     for (uint32_t i = 0; i < v->options.limits.pending_requests; ++i) {
@@ -294,6 +295,7 @@ bool vsr_protocol_log_put(struct vsr *v, const struct vsr_entry *entry,
     s->sequence = sequence;
     s->lease = lease;
     s->used = true;
+    s->new_client = false;
     if (entry->type == VSR_REQUEST_RECONFIGURE &&
         entry->epoch == v->status.epoch)
         p->proposed_boundary = entry->op;
@@ -305,6 +307,9 @@ void vsr_protocol_log_clear(struct vsr *v, uint64_t first)
     struct vsr_protocol *p = vsr_protocol(v);
     if (p->proposed_boundary >= first)
         p->proposed_boundary = 0;
+    /* Entries from first on are replaced, so at the log's end already. */
+    if (p->move_end > first)
+        p->move_end = first;
     for (uint32_t i = 0; i < v->options.limits.log_cache_entries; ++i)
         if (p->log[i].used && p->log[i].entry.op >= first)
             log_release(v, &p->log[i]);
@@ -399,6 +404,7 @@ void vsr_protocol_normal(struct vsr *v)
     p->heartbeat_at = vsr_after(v, v->options.heartbeat_ns);
     p->election_at = vsr_after(v, v->options.view_timeout_ns);
     p->boundary_at = VSR_NO_DEADLINE;
+    p->cut_until = 0;
     for (uint32_t i = 0; i < p->current.count; ++i) {
         p->peers[i].prepared = 0;
         p->peers[i].sent = 0;
@@ -486,11 +492,97 @@ static void advance_transactions(struct vsr *v)
         p->peers[p->self].prepared = p->stable_end - 1;
 }
 
+/* Every STORE of a hard state passes here, and so does the recovered one. */
+static void hard_issue(struct vsr *v, const struct vsr_hard_state *hard)
+{
+    struct vsr_protocol *p = vsr_protocol(v);
+    vsr_epoch_copy(&p->hard_epoch, hard->epoch);
+    p->hard_issued = *hard;
+    p->hard_issued.epoch = &p->hard_epoch.epoch;
+}
+
+/* The hard state of a STORE that leaves the log at end, its commitment within
+ * that log; false when the last one issued says the same. */
+static bool hard_next(struct vsr *v, uint64_t end, struct vsr_hard_state *hard)
+{
+    const struct vsr_hard_state *last = &vsr_protocol(v)->hard_issued;
+    vsr_protocol_hard(v, hard);
+    if (hard->committed >= end)
+        hard->committed = end - 1;
+    return hard->view != last->view ||
+           hard->last_normal_view != last->last_normal_view ||
+           hard->committed != last->committed || hard->state != last->state ||
+           hard->role != last->role ||
+           hard->recovery_owed != last->recovery_owed ||
+           !vsr_epoch_equal(hard->epoch, last->epoch);
+}
+
+/* An emitted STORE uses count of the room the host reported, or all of it: a
+ * transfer doesn't ask, and the host may have lowered its number meanwhile. */
+static void take_room(uint64_t *room, uint64_t count)
+{
+    if (*room != UINT64_MAX)
+        *room -= count < *room ? count : *room;
+}
+
+/* Entries accepted and not yet emitted whose client is new to the store. */
+static uint32_t new_clients(const struct vsr *v, uint64_t first, uint64_t end)
+{
+    uint32_t count = 0;
+    for (uint64_t n = first; n < end; ++n) {
+        const struct vsr_log_slot *s = vsr_protocol_log_find(v, n);
+        if (s != NULL && s->new_client)
+            ++count;
+    }
+    return count;
+}
+
+static uint64_t entries_left(const struct vsr *v)
+{
+    const struct vsr_protocol *p = vsr_protocol_const(v);
+    const uint64_t accepted = p->log_end - p->written_end;
+    if (p->entry_room == UINT64_MAX)
+        return UINT64_MAX;
+    return p->entry_room > accepted ? p->entry_room - accepted : 0;
+}
+
+bool vsr_protocol_entry_room(const struct vsr *v, uint32_t count)
+{
+    return entries_left(v) >= count;
+}
+
+bool vsr_protocol_short(const struct vsr *v)
+{
+    return !vsr_protocol_entry_room(v, 1);
+}
+
+static bool another_client(const struct vsr *v)
+{
+    const struct vsr_protocol *p = vsr_protocol_const(v);
+    return p->client_room == UINT64_MAX ||
+           p->client_room > new_clients(v, p->written_end, p->log_end);
+}
+
+bool vsr_protocol_cut(const struct vsr *v)
+{
+    return v->now < vsr_protocol_const(v)->cut_until;
+}
+
 static bool store_poll(struct vsr *v)
 {
     struct vsr_protocol *p = vsr_protocol(v);
     bool append = p->written_end < p->log_end;
     bool results = p->results_pending && p->results_sequence == 0;
+    struct vsr_hard_state hard;
+    if (p->hard_dirty && !p->identity_pending && !append &&
+        !hard_next(v, p->written_end, &hard)) {
+        /* One whose commitment waits for the log stays pending. */
+        p->hard_dirty = hard.committed < p->desired_commit;
+        if (!p->hard_dirty)
+            return true;
+        if (!results)
+            return false;
+    }
     if (!p->identity_pending && !p->hard_dirty && !append && !results)
         return false;
     if (append && !p->identity_pending && !p->hard_dirty && !results &&
@@ -512,7 +604,6 @@ static bool store_poll(struct vsr *v)
     uint32_t count = 0, appended = 0;
     struct vsr_store_identity identity = {
         v->options.cluster, v->options.replica, v->options.durability, 0};
-    struct vsr_hard_state hard;
     if (p->identity_pending)
         changes[count++] =
             (struct vsr_change){VSR_STORE_IDENTITY, 1, 0, &identity};
@@ -535,27 +626,16 @@ static bool store_poll(struct vsr *v)
             vsr_operation_abort(v, op);
             return false;
         }
-        if (p->results_count != 0)
-            changes[count++] = (struct vsr_change){
-                VSR_STORE_CLIENTS, p->results_count, 0, p->results};
+        changes[count++] = (struct vsr_change){VSR_STORE_CLIENTS,
+                                               p->results_count, 0, p->results};
     }
-    bool hard_changed = p->hard_dirty || p->identity_pending;
-    if (hard_changed) {
-        vsr_protocol_hard(v, &hard);
-        if (hard.committed >= p->written_end + appended)
-            hard.committed = p->written_end + appended - 1;
+    const bool hard_pending = p->hard_dirty || p->identity_pending;
+    const bool hard_changed =
+        hard_pending &&
+        (hard_next(v, p->written_end + appended, &hard) || p->identity_pending);
+    if (hard_changed)
         changes[count++] =
             (struct vsr_change){VSR_STORE_HARD_STATE, 1, 0, &hard};
-    }
-    if (count == 0) {
-        /* A NOOP-only result batch requires no result row. */
-        vsr_operation_abort(v, op);
-        p->clients_stored = p->results_through;
-        p->results_pending = false;
-        vsr_lease_release(v, p->results_lease);
-        p->results_lease = VSR_INDEX_NONE;
-        return true;
-    }
     struct vsr_store store = {p->next_sequence, changes, count, 0};
     if (vsr_operation_copy(op, &store) != VSR_OK) {
         vsr_operation_abort(v, op);
@@ -572,6 +652,11 @@ static bool store_poll(struct vsr *v)
     for (uint32_t i = 0; i < appended; ++i)
         vsr_protocol_log_find(v, p->written_end + i)->sequence =
             p->next_sequence;
+    if (appended != 0)
+        p->entry_sequence = p->next_sequence;
+    take_room(&p->entry_room, appended);
+    take_room(&p->client_room,
+              new_clients(v, p->written_end, p->written_end + appended));
     p->written_end += appended;
     if (p->written_end == p->log_end)
         p->append_at = VSR_NO_DEADLINE;
@@ -579,8 +664,10 @@ static bool store_poll(struct vsr *v)
         p->results_sequence = p->next_sequence;
     if (hard_changed) {
         p->hard_sequence = p->next_sequence;
-        p->hard_dirty = hard.committed < p->desired_commit;
+        hard_issue(v, &hard);
     }
+    if (hard_pending)
+        p->hard_dirty = hard.committed < p->desired_commit;
     p->identity_pending = false;
     p->next_sequence++;
     if (p->boot == BOOT_CREATE)
@@ -677,9 +764,21 @@ bool vsr_protocol_store(struct vsr *v, const struct vsr_change *changes,
     /* Mirror the store's retained range so the readable frontier can follow
      * this transaction the moment it is readable, before it is durable. */
     uint64_t begin = 0;
+    uint64_t appended = 0;
+    uint64_t end = p->written_end;
+    bool entries = false;
     bool restores = false;
     for (uint32_t i = 0; i < count; ++i) {
-        if (changes[i].type == VSR_STORE_TRIM) {
+        if (changes[i].type == VSR_STORE_APPEND) {
+            /* Entries the log holds already take no room: each one's copy
+             * was counted with it (decisions/uncommitted-tail-moves). */
+            if (changes[i].first >= end)
+                appended = changes[i].count;
+            entries = true;
+        } else if (changes[i].type == VSR_STORE_TRUNCATE) {
+            if (changes[i].first < end)
+                end = changes[i].first;
+        } else if (changes[i].type == VSR_STORE_TRIM) {
             begin = changes[i].first;
         } else if (changes[i].type == VSR_STORE_RESTORE_CHECKPOINT) {
             const struct vsr_checkpoint *checkpoint = changes[i].data;
@@ -690,6 +789,12 @@ bool vsr_protocol_store(struct vsr *v, const struct vsr_change *changes,
     if (!vsr_protocol_emit(v, VSR_OP_STORE, 0, VSR_TAG_STORE, &store, leases,
                            lease_count, 0))
         return false;
+    take_room(&p->entry_room, appended);
+    for (uint32_t i = 0; i < count; ++i)
+        if (changes[i].type == VSR_STORE_HARD_STATE)
+            hard_issue(v, changes[i].data);
+    if (entries)
+        p->entry_sequence = p->next_sequence;
     *sequence = p->next_sequence++;
     *t = (struct vsr_transaction){
         *sequence, append_end, committed, clients_through,
@@ -752,7 +857,7 @@ static bool proposal_room(struct vsr *v)
     /* This fence survives cache eviction of an uncommitted boundary. */
     if (p->proposed_boundary != 0)
         return false;
-    return true;
+    return vsr_protocol_entry_room(v, 1);
 }
 
 bool vsr_protocol_noop(struct vsr *v)
@@ -973,6 +1078,8 @@ static bool decide_route(struct vsr *v, struct vsr_route *r)
                ((const struct vsr_check_epoch *)r->request.body)->epoch >
                    r->request.epoch) {
         route_reply(r, VSR_REPLY_INVALID);
+    } else if (latest == 0 && !another_client(v)) {
+        route_reply(r, VSR_REPLY_LIMIT);
     } else {
         if (!proposal_room(v))
             return false;
@@ -984,6 +1091,7 @@ static bool decide_route(struct vsr *v, struct vsr_route *r)
             return false;
         if (p->log_end == p->written_end && v->options.batch_delay_ns != 0)
             p->append_at = vsr_after(v, v->options.batch_delay_ns);
+        vsr_protocol_log_find(v, entry.op)->new_client = latest == 0;
         p->log_end++;
         r->op = entry.op;
         r->state = VSR_ROUTE_WAIT;
@@ -1328,9 +1436,18 @@ static int normal_message(struct vsr *v, const struct vsr_message *m,
     uint64_t first = prepare->batch.entries[0].op;
     if (first > p->log_end)
         return VSR_OK;
+    /* Only the new entries that fit are taken. The primary sends the rest again
+     * after retry_ns, from the position this replica acknowledges. */
+    const uint64_t room = entries_left(v), known_end = p->log_end;
+    uint64_t end = first + prepare->batch.count;
+    const bool cut = end > known_end && end - known_end > room;
+    if (cut)
+        end = known_end + room;
     /* Admission is atomic: verify every replacement and cache slot before pins. */
     for (uint32_t i = 0; i < prepare->batch.count; ++i) {
         const struct vsr_entry *entry = &prepare->batch.entries[i];
+        if (entry->op >= end)
+            break;
         struct vsr_log_slot *s = vsr_protocol_log_find(v, entry->op);
         if (s != NULL && !vsr_entry_equal(&s->entry, entry)) {
             vsr_fail(v, VSR_FAILURE_INVARIANT, NULL, VSR_IO_OK);
@@ -1345,6 +1462,8 @@ static int normal_message(struct vsr *v, const struct vsr_message *m,
     }
     for (uint32_t i = 0; i < prepare->batch.count; ++i) {
         const struct vsr_entry *entry = &prepare->batch.entries[i];
+        if (entry->op >= end)
+            break;
         if (entry->op < p->log_end)
             continue;
         if (!vsr_protocol_log_put(v, entry, lease, 0)) {
@@ -1355,10 +1474,14 @@ static int normal_message(struct vsr *v, const struct vsr_message *m,
         if (entry->type != VSR_REQUEST_NOOP)
             remember(v, entry->request, entry->op, false);
     }
-    if (prepare->committed > p->desired_commit) {
-        p->desired_commit = prepare->committed;
+    const uint64_t committed =
+        prepare->committed < p->log_end ? prepare->committed : p->log_end - 1;
+    if (committed > p->desired_commit) {
+        p->desired_commit = committed;
         p->hard_dirty = true;
     }
+    if (cut)
+        p->cut_until = vsr_after(v, v->options.view_timeout_ns);
     p->peers[p->self].heartbeat = true;
     p->election_at = vsr_after(v, v->options.view_timeout_ns);
     return VSR_OK;
@@ -1400,6 +1523,12 @@ int vsr_protocol_event(struct vsr *v, const struct vsr_event *event,
         return normal_message(v, event->data, lease);
     case VSR_EVENT_CHECKPOINT:
         p->checkpoint_requested = true;
+        return VSR_OK;
+    case VSR_EVENT_ROOM:
+        p->entry_room = event->id;
+        return VSR_OK;
+    case VSR_EVENT_CLIENT_ROOM:
+        p->client_room = event->id;
         return VSR_OK;
     default:
         return VSR_OK;
@@ -1453,12 +1582,16 @@ static void boot_complete(struct vsr *v, struct vsr_operation *op,
     p->next_sequence = r->sequence + 1;
     p->safe_sequence = p->sync_requested = p->sync_completed = r->sequence;
     v->status.stored_sequence = v->status.durable_sequence = r->sequence;
-    p->hard_sequence = r->sequence;
+    p->hard_sequence = p->entry_sequence = r->sequence;
     p->log_begin = p->readable_begin = r->log_begin;
     p->log_end = p->written_end = p->stable_end = r->log_end;
     p->desired_commit = p->stable_commit = v->status.committed =
         r->hard.committed;
     p->last_normal_view = r->hard.last_normal_view;
+    p->clients_stored = r->clients_through < r->hard.committed
+                            ? r->clients_through
+                            : r->hard.committed;
+    hard_issue(v, &r->hard);
     p->boot = BOOT_RECOVER;
     if (!vsr_extension_boot_loaded(v, r, lease)) {
         p->boot = BOOT_INSTALL;
@@ -1634,13 +1767,6 @@ void vsr_protocol_complete(struct vsr *v, struct vsr_operation *op,
         const struct vsr_applied *applied = event->data;
         p->application_busy = false;
         p->results_count = 0;
-        p->results_through = apply->through;
-        p->results_sequence = 0;
-        p->results_pending = true;
-        /* A failed retain has failed the engine; the results are dropped. */
-        if (!vsr_lease_retain(v, lease))
-            break;
-        p->results_lease = lease;
         for (uint32_t i = 0; i < apply->batch.count; ++i) {
             const struct vsr_entry *entry = &apply->batch.entries[i];
             if (entry->type != VSR_REQUEST_NOOP) {
@@ -1651,6 +1777,21 @@ void vsr_protocol_complete(struct vsr *v, struct vsr_operation *op,
         }
         p->applied_view = apply->batch.entries[apply->batch.count - 1].view;
         v->status.applied = apply->through;
+        /* The store needs the batch only for a record it lacks: a NOOP has
+         * none, and a replay runs again what the log holds the results of. */
+        if (p->results_count == 0 ||
+            p->results[p->results_count - 1].op <= p->clients_stored) {
+            if (p->clients_stored < apply->through)
+                p->clients_stored = apply->through;
+            break;
+        }
+        /* A failed retain has failed the engine; the results are dropped. */
+        if (!vsr_lease_retain(v, lease))
+            break;
+        p->results_lease = lease;
+        p->results_through = apply->through;
+        p->results_sequence = 0;
+        p->results_pending = true;
         break;
     }
     case VSR_TAG_RECLAIM:
@@ -1716,6 +1857,118 @@ static bool reclaim_poll(struct vsr *v)
     return true;
 }
 
+/* STOREs since the last one that stored entries, before a tail moves: fewer
+ * would move it again and again without freeing anything. The reserve's other
+ * records pay for the two checkpoints (decisions/uncommitted-tail-moves). */
+enum { MOVE_AFTER = 8 };
+
+/* Whether a piece of a move may go out: every entry is written, no STORE is
+ * out, and no transfer compares or stores a chunk. */
+static bool move_ready(const struct vsr *v)
+{
+    const struct vsr_protocol *p = vsr_protocol_const(v);
+    return p->written_end == p->log_end &&
+           v->status.stored_sequence + 1 == p->next_sequence &&
+           !vsr_transition_storing(v);
+}
+
+/* Whether a short replica has nothing to apply, capture, publish or trim: its
+ * log holds only entries above the stored commitment, and at least one. */
+static bool move_due(const struct vsr *v)
+{
+    const struct vsr_protocol *p = vsr_protocol_const(v);
+    return (p->boot == BOOT_READY || p->boot == BOOT_RECOVER) &&
+           v->status.state != VSR_STATE_RETIRED && !p->stopped &&
+           vsr_protocol_short(v) && p->log_begin > p->stable_commit &&
+           p->desired_commit <= p->stable_commit &&
+           p->written_end > p->log_begin && !p->application_busy &&
+           !p->results_pending && !vsr_checkpoint_busy(v) &&
+           (v->status.role != VSR_MEMBER_FULL ||
+            v->status.applied >= p->stable_commit) &&
+           p->next_sequence - 1 - p->entry_sequence >= MOVE_AFTER;
+}
+
+/* A tail that nobody commits moves to the end of the log
+ * (decisions/uncommitted-tail-moves): each of its entries keeps the slot of its
+ * record and every later one, and with nothing to apply or capture only a
+ * second record of each lets those slots free. One STORE at a time names the
+ * next entries again, as many as one APPEND takes. A move covers the ops the
+ * log held when it began, and goes on where it stood after a view change. It
+ * ends before an entry that was replaced meanwhile, skips one that was
+ * committed, and stops once the replica has room. */
+static bool move_poll(struct vsr *v)
+{
+    struct vsr_protocol *p = vsr_protocol(v);
+    if (p->move_end != 0 && !vsr_protocol_short(v))
+        p->move_end = 0;
+    if (p->move_end == 0) {
+        if (!move_due(v) || !move_ready(v))
+            return false;
+        p->move_next = p->log_begin;
+        p->move_end = p->written_end;
+    }
+    uint64_t first = p->move_next;
+    if (first < p->log_begin)
+        first = p->log_begin;
+    if (first <= p->stable_commit)
+        first = p->stable_commit + 1;
+    if (p->move_end > p->written_end)
+        p->move_end = p->written_end;
+    if (first >= p->move_end) {
+        p->move_end = 0;
+        return false;
+    }
+    p->move_next = first;
+    if (!move_ready(v))
+        return false;
+    if (vsr_protocol_log_find(v, first) == NULL)
+        return vsr_protocol_load_log(v, first, p->move_end);
+    if (p->next_sequence == UINT64_MAX) {
+        vsr_fail(v, VSR_FAILURE_EXHAUSTED, NULL, VSR_IO_OK);
+        return true;
+    }
+    struct vsr_transaction *t = transaction(p, p->next_sequence);
+    if (t->sequence != 0)
+        return false;
+    struct vsr_operation *op =
+        vsr_operation_acquire(v, VSR_OP_STORE, 0, VSR_TAG_STORE, 0);
+    if (op == NULL)
+        return false;
+    uint32_t count = 0;
+    uint64_t bytes = 0;
+    while (first + count < p->move_end &&
+           count < v->options.limits.batch_entries) {
+        const struct vsr_log_slot *s = vsr_protocol_log_find(v, first + count);
+        if (s == NULL)
+            break;
+        uint64_t payload = s->entry.type == VSR_REQUEST_COMMAND
+                               ? ((const struct vsr_blob *)s->entry.body)->size
+                               : 0;
+        if (payload > v->options.limits.message_bytes - bytes ||
+            !vsr_operation_hold(v, op, s->lease))
+            break;
+        bytes += payload;
+        p->batch[count++] = s->entry;
+    }
+    if (count == 0) {
+        vsr_operation_abort(v, op);
+        return false;
+    }
+    struct vsr_change change = {VSR_STORE_APPEND, count, first, p->batch};
+    struct vsr_store store = {p->next_sequence, &change, 1, 0};
+    if (vsr_operation_copy(op, &store) != VSR_OK) {
+        vsr_operation_abort(v, op);
+        vsr_fail(v, VSR_FAILURE_INVARIANT, NULL, VSR_IO_OK);
+        return true;
+    }
+    *t = (struct vsr_transaction){
+        p->next_sequence, p->written_end, 0, 0, 0, false, false};
+    p->entry_sequence = p->next_sequence++;
+    p->move_next = first + count;
+    vsr_operation_publish(v, op);
+    return true;
+}
+
 bool vsr_protocol_poll(struct vsr *v)
 {
     struct vsr_protocol *p = vsr_protocol(v);
@@ -1776,6 +2029,8 @@ bool vsr_protocol_poll(struct vsr *v)
     if (apply_poll(v))
         return true;
     if (network_poll(v, boundary))
+        return true;
+    if (move_poll(v))
         return true;
     /* Cache pressure cannot consume the completion/proposal progress reserve.
      * Eviction is safe once the entry's STORE has completed and the indexed

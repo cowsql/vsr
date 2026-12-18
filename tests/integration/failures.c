@@ -687,7 +687,8 @@ static void drop_retry(int code)
 
 /* "FETCH | Retry unavailability or discover another valid offer": a
  * recovering member whose snapshot fetch fails with NOT_FOUND or RETRY
- * restarts discovery, fetches again and still rebuilds the full state. */
+ * restarts discovery after retry_ns, fetches again and still rebuilds the full
+ * state. */
 static void fetch_unavailable_rediscovers(void)
 {
     const struct hold fetch = {VSR_OP_SNAPSHOT_FETCH, UINT32_MAX};
@@ -715,13 +716,21 @@ static void fetch_unavailable_rediscovers(void)
         options.start_mode = VSR_START_RECOVER;
         f.nodes[2] = mem_cluster_add(f.cluster, &options);
         f.count = 3;
-        CHECK(mem_node_time(f.nodes[2], 0).consumed == 1);
+        CHECK(mem_node_time(f.nodes[2], 10).consumed == 1);
     }
     struct mem_node *node = f.nodes[2];
     const int codes[] = {VSR_IO_NOT_FOUND, VSR_IO_RETRY};
-    uint64_t previous = 0;
+    uint64_t previous = 0, now = 10;
     for (size_t i = 0; i < 2; i++) {
         drive(&f, fetch);
+        if (i != 0) {
+            /* The round after a failed one waits for retry_ns. */
+            time_all(&f, now += 4);
+            drive(&f, fetch);
+            CHECK(find(node, fetch) == SIZE_MAX);
+            time_all(&f, ++now);
+            drive(&f, fetch);
+        }
         const size_t index = find(node, fetch);
         CHECK(index != SIZE_MAX);
         const struct vsr_op *op = mem_node_effect(node, index);
@@ -732,8 +741,7 @@ static void fetch_unavailable_rediscovers(void)
         CHECK(status(node).failure.code == VSR_FAILURE_NONE);
         CHECK(status(node).state != VSR_STATE_NORMAL);
     }
-    for (uint64_t now = 10; now <= 200 && find(node, fetch) == SIZE_MAX;
-         now += 5) {
+    for (; now <= 200 && find(node, fetch) == SIZE_MAX; now += 5) {
         drive(&f, fetch);
         if (find(node, fetch) == SIZE_MAX)
             time_all(&f, now);

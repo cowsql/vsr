@@ -43,6 +43,7 @@ struct mem_snapshot {
     struct mem_store *source;
     const struct vsr_entry **history;
     uint64_t checksum;
+    uint64_t sequence; /* Of the client records that it holds. */
     void *image;
     size_t image_size;
 };
@@ -52,6 +53,7 @@ struct mem_snapshot_hold {
     uint64_t dropped; /* Revision the last DROP named; 0 when none stands. */
     bool durable;
     bool held;
+    bool lost; /* A SYNC of it ended RETRY: no later one can be believed. */
 };
 
 /* An admitted READ event, remembered until its fence is issued. */
@@ -73,6 +75,31 @@ struct mem_execution {
 struct mem_client_latest {
     struct vsr_id client;
     uint64_t number;
+};
+
+/* What one STORE put into a node's log, and what the log says after it. */
+struct mem_record {
+    uint64_t first; /* Of its APPEND, when count is not 0. */
+    uint64_t count;
+    uint64_t size; /* In records. */
+    uint64_t base; /* The client records through it are in a snapshot. */
+    uint64_t log_end;
+    uint64_t resolved; /* Every op through it has its result stored. */
+    uint32_t role;
+    bool clients; /* It brings client records. */
+};
+
+/* The log of a node as the space it takes: one item for each STORE emitted, by
+ * sequence, whatever became of it since. */
+struct mem_log {
+    struct mem_record *records;
+    size_t capacity;
+    uint64_t bound; /* Records that fit; 0 is no limit. */
+    uint64_t end;   /* Past the last STORE emitted. */
+    uint64_t floor; /* Everything below it is free again. */
+    uint64_t reclaimed;
+    uint64_t told; /* The last ROOM, less the entries emitted since. */
+    bool telling;  /* A ROOM was given to this incarnation. */
 };
 
 struct mem_node {
@@ -113,6 +140,7 @@ struct mem_node {
     uint64_t completed;  /* Completions it accepted. */
     uint64_t now;        /* Last TIME this incarnation consumed, if timed. */
     uint64_t deadline;   /* Reported by the last step, if that was idle. */
+    struct mem_log log;
     bool timed;
     bool idle;
 };
@@ -292,6 +320,7 @@ struct mem_node *mem_cluster_add(struct mem_cluster *cluster,
     node->history_graph = mem_graph_create();
     node->next_lease = 1;
     node->next_snapshot = 1;
+    node->log.end = node->log.floor = 1;
     if (cluster->application != NULL)
         node->application = cluster->application->create();
     mem_node_output_capacity(node, 16);
@@ -354,6 +383,174 @@ static void lease_remove(struct mem_node *node, uint64_t id, bool destroy)
     node->lease_count--;
 }
 
+enum {
+    LOG_RESERVE = 16, /* Records kept back for checkpoints and starts. */
+    LOG_APPLY = 2,    /* What an entry still costs: commitment and result. */
+    LOG_COPY = 1,     /* And the record that may store it again. */
+    LOG_ENTRY = 1 + LOG_COPY + LOG_APPLY
+};
+
+static struct mem_record *log_record(const struct mem_log *log,
+                                     uint64_t sequence)
+{
+    CHECK(sequence < log->capacity);
+    return &log->records[(size_t)sequence];
+}
+
+static uint64_t log_used(const struct mem_log *log)
+{
+    uint64_t used = 0;
+    for (uint64_t n = log->floor; n < log->end; n++)
+        used += log_record(log, n)->size;
+    return used;
+}
+
+/* The client revision that a snapshot of this node holds. A fetched one's is
+ * the RESTORE that names it. */
+static uint64_t log_base(const struct mem_node *node, struct vsr_id id,
+                         uint64_t restore)
+{
+    for (size_t i = 0; i < node->cluster->snapshot_count; i++) {
+        const struct mem_snapshot *snapshot = node->cluster->snapshots[i];
+        if (restore == 0 && same_id(snapshot->checkpoint->id, id))
+            return snapshot->sequence;
+    }
+    return restore;
+}
+
+static void log_emit(struct mem_node *node, const struct vsr_op *op)
+{
+    const struct vsr_store *store = op->data;
+    const uint64_t sequence = store->sequence;
+    struct mem_log *log = &node->log;
+    struct mem_record record = {.log_end = 1};
+    bool other = false;
+    CHECK(sequence == log->end && sequence < SIZE_MAX / 2);
+    if (sequence >= log->capacity) {
+        log->capacity = ((size_t)sequence + 1) * 2;
+        log->records =
+            resize(log->records, log->capacity, sizeof(*log->records));
+    }
+    if (sequence > 1)
+        record = *log_record(log, sequence - 1);
+    record.first = record.count = 0;
+    record.clients = false;
+    for (uint32_t i = 0; i < store->count; i++) {
+        const struct vsr_change *change = &store->changes[i];
+        other |= change->type != VSR_STORE_APPEND;
+        if (change->type == VSR_STORE_APPEND) {
+            record.first = change->first;
+            record.count = change->count;
+            /* One that stores held entries again leaves the end. */
+            if (change->first + change->count > record.log_end)
+                record.log_end = change->first + change->count;
+        } else if (change->type == VSR_STORE_TRUNCATE) {
+            record.log_end = change->first;
+        } else if (change->type == VSR_STORE_HARD_STATE) {
+            record.role = ((const struct vsr_hard_state *)change->data)->role;
+        } else if (change->type == VSR_STORE_CLIENTS) {
+            const struct vsr_client_record *clients = change->data;
+            record.clients = true;
+            record.resolved = clients[change->count - 1].op;
+        } else if (change->type == VSR_STORE_PUBLISH_CHECKPOINT ||
+                   change->type == VSR_STORE_RESTORE_CHECKPOINT) {
+            const bool restore = change->type == VSR_STORE_RESTORE_CHECKPOINT;
+            const struct vsr_checkpoint *checkpoint = change->data;
+            record.base =
+                log_base(node, checkpoint->id, restore ? sequence : 0);
+            if (restore || record.resolved < checkpoint->op)
+                record.resolved = checkpoint->op;
+            if (record.log_end <= checkpoint->op)
+                record.log_end = checkpoint->op + 1;
+        }
+    }
+    record.size = record.count + (other ? 1 : 0);
+    log->records[(size_t)sequence] = record;
+    log->end = sequence + 1;
+    log->told -= record.count < log->told ? record.count : log->told;
+    if (log->bound != 0)
+        ORACLE(node, op, log_used(log) <= log->bound,
+               "STORE %" PRIu64 " makes the log %" PRIu64
+               " records long and %" PRIu64 " fit",
+               sequence, log_used(log), log->bound);
+}
+
+/* Moves the floor (docs/design/decisions/freeing-floor.md): the least of the
+ * record of the oldest entry that the RECLAIM revision retains, that revision,
+ * and the client base while a later record brings clients. Both count as far as
+ * they are on media. */
+static void log_free(struct mem_node *node)
+{
+    struct mem_log *log = &node->log;
+    const uint64_t media = mem_store_durable(node->store);
+    uint64_t floor = log->reclaimed < media ? log->reclaimed : media;
+    const struct vsr_recovered *kept = mem_store_recovered(node->store, floor);
+    if (kept == NULL)
+        return;
+    /* The oldest record of an entry: an APPEND may have stored any of them
+     * again since (docs/design/decisions/uncommitted-tail-moves.md). */
+    const uint64_t top = floor;
+    for (uint64_t op = kept->log_begin; op < kept->log_end; op++) {
+        uint64_t n = top;
+        const struct mem_record *record = log_record(log, n);
+        while (op < record->first || op >= record->first + record->count)
+            record = log_record(log, --n);
+        if (n < floor)
+            floor = n;
+    }
+    const uint64_t base = log_record(log, media)->base;
+    for (uint64_t n = base + 1; n < log->end && n <= floor; n++)
+        if (log_record(log, n)->clients)
+            floor = base + 1;
+    if (floor > log->floor)
+        log->floor = floor;
+}
+
+/* A crash keeps what is on media, and so its space. */
+static void log_crash(struct mem_node *node)
+{
+    const uint64_t media = mem_store_durable(node->store);
+    log_free(node);
+    node->log.end = media + 1;
+    if (node->log.reclaimed > media)
+        node->log.reclaimed = media;
+    node->log.telling = false;
+}
+
+void mem_node_bound_log(struct mem_node *node, uint64_t records)
+{
+    CHECK(records == 0 || records >= LOG_RESERVE + LOG_ENTRY);
+    node->log.bound = records;
+}
+
+uint64_t mem_node_log_used(const struct mem_node *node)
+{
+    return log_used(&node->log);
+}
+
+uint64_t mem_node_log_room(const struct mem_node *node)
+{
+    const struct mem_log *log = &node->log;
+    uint64_t need = LOG_RESERVE + log_used(log);
+    if (log->bound == 0)
+        return UINT64_MAX;
+    uint64_t open = 0;
+    if (log->end > 1) {
+        const struct mem_record *last = log_record(log, log->end - 1);
+        if (last->role == VSR_MEMBER_FULL && last->log_end - 1 > last->resolved)
+            open = last->log_end - 1 - last->resolved;
+    }
+    need += (LOG_APPLY + LOG_COPY) * open;
+    /* No more open entries than a move of them all leaves room behind
+     * (docs/design/decisions/uncommitted-tail-moves.md). */
+    const uint64_t most = (log->bound - LOG_RESERVE) / LOG_ENTRY;
+    const uint64_t room =
+        need < log->bound ? (log->bound - need) / LOG_ENTRY : 0;
+    if (open >= most)
+        return 0;
+    return room < most - open ? room : most - open;
+}
+
 static void outputs_accept(struct mem_node *node,
                            const struct vsr_update *update)
 {
@@ -377,6 +574,8 @@ static void outputs_accept(struct mem_node *node,
         }
         CHECK(op->id != 0);
         action_prerequisites(node, op);
+        if (op->type == VSR_OP_STORE)
+            log_emit(node, op);
         for (size_t j = 0; j < node->effect_count; j++)
             CHECK(node->effects[j]->op.id != op->id);
         node->issued++;
@@ -502,6 +701,28 @@ static struct mem_step submit_graph(struct mem_node *node,
     return result;
 }
 
+/* A bounded log says what it has room for before each step, as a host does that
+ * gives ROOM whenever the number may have changed. One that the step doesn't
+ * take, because output waits, is given again before the next. */
+static void log_report(struct mem_node *node)
+{
+    struct mem_log *log = &node->log;
+    struct vsr_event event = {VSR_EVENT_ROOM, 0, 0, NULL, 0};
+    struct vsr_status status;
+    if (log->bound == 0 || node->core == NULL)
+        return;
+    log_free(node);
+    event.id = mem_node_log_room(node);
+    vsr_get_status(node->core, &status);
+    if ((log->telling && log->told == event.id) ||
+        status.state == VSR_STATE_STOPPED)
+        return;
+    log->told = event.id;
+    const struct mem_step step = submit_graph(node, &event, NULL);
+    CHECK(step.result == VSR_OK || step.result == VSR_AGAIN);
+    log->telling = step.consumed == 1;
+}
+
 static struct mem_client_latest *client_latest(struct mem_cluster *cluster,
                                                struct vsr_id client)
 {
@@ -544,6 +765,7 @@ struct mem_step mem_node_event(struct mem_node *node,
     struct vsr_event event;
     struct mem_graph *graph;
     struct mem_step step;
+    log_report(node);
     if (input == NULL || input->data == NULL) {
         step = submit_graph(node, input, NULL);
         check_stopped(node);
@@ -577,6 +799,8 @@ struct mem_step mem_node_event(struct mem_node *node,
     case VSR_EVENT_CHECKPOINT:
     case VSR_EVENT_COMPLETE:
     case VSR_EVENT_STOP:
+    case VSR_EVENT_ROOM:
+    case VSR_EVENT_CLIENT_ROOM:
     default:
         CHECK(false);
     }
@@ -590,6 +814,18 @@ struct mem_step mem_node_event(struct mem_node *node,
 struct mem_step mem_node_time(struct mem_node *node, uint64_t now)
 {
     const struct vsr_event event = {VSR_EVENT_TIME, 0, now, NULL, 0};
+    return mem_node_event(node, &event);
+}
+
+struct mem_step mem_node_room(struct mem_node *node, uint64_t entries)
+{
+    const struct vsr_event event = {VSR_EVENT_ROOM, 0, entries, NULL, 0};
+    return mem_node_event(node, &event);
+}
+
+struct mem_step mem_node_client_room(struct mem_node *node, uint64_t clients)
+{
+    const struct vsr_event event = {VSR_EVENT_CLIENT_ROOM, 0, clients, NULL, 0};
     return mem_node_event(node, &event);
 }
 
@@ -775,7 +1011,7 @@ static void snapshot_acquire(struct mem_node *node,
     node->snapshots = resize(node->snapshots, node->snapshot_count + 1,
                              sizeof(*node->snapshots));
     node->snapshots[node->snapshot_count++] =
-        (struct mem_snapshot_hold){snapshot, 0, false, true};
+        (struct mem_snapshot_hold){snapshot, 0, false, true, false};
 }
 
 static bool snapshot_available(struct mem_node *node,
@@ -801,7 +1037,7 @@ static bool snapshot_available(struct mem_node *node,
 static bool snapshot_secured(struct mem_node *node, struct vsr_id id)
 {
     struct mem_snapshot_hold *hold = snapshot_hold(node, id);
-    return snapshot_available(node, hold) && hold->durable;
+    return snapshot_available(node, hold) && hold->durable && !hold->lost;
 }
 
 static bool needs_snapshot(const struct vsr_recovered *recovered,
@@ -1157,6 +1393,14 @@ static void action_prerequisites(struct mem_node *node, const struct vsr_op *op)
         }
     } else if (op->type == VSR_OP_SNAPSHOT_DROP) {
         check_drop(node, op, sequence);
+    } else if (op->type == VSR_OP_SNAPSHOT_SYNC) {
+        const struct vsr_id id =
+            ((const struct vsr_snapshot_task *)op->data)->checkpoint->id;
+        const struct mem_snapshot_hold *hold = snapshot_hold(node, id);
+        ORACLE(node, op, hold != NULL && !hold->lost,
+               "SYNC of snapshot %" PRIu64 ":%" PRIu64
+               " whose earlier SYNC already lost it",
+               id.hi, id.lo);
     } else if (op->type == VSR_OP_READ_READY) {
         check_read_fence(node, op);
     } else if (op->type == VSR_OP_REPLY) {
@@ -1325,6 +1569,7 @@ snapshot_capture(struct mem_node *node, const struct vsr_snapshot_task *task)
     snapshot->checkpoint = checkpoint;
     snapshot->source = node->store;
     snapshot->checksum = node->checksum;
+    snapshot->sequence = task->sequence;
     if (node->cluster->application != NULL)
         snapshot->image = node->cluster->application->capture(
             node->application, &snapshot->image_size);
@@ -1396,6 +1641,7 @@ static int snapshot_execute(struct mem_node *node, struct mem_effect *effect)
                " that this incarnation does not hold",
                task->checkpoint->id.hi, task->checkpoint->id.lo);
         hold->held = false;
+        hold->lost = false;
         return VSR_IO_OK;
     }
     if (!snapshot_available(node, hold))
@@ -1434,13 +1680,17 @@ bool mem_node_execute(struct mem_node *node, size_t index, int status)
         effect->status = status;
         effect->result_graph = mem_graph_create();
         if (status != VSR_IO_OK) {
-            if (effect->op.type == VSR_OP_SNAPSHOT_DROP) {
-                /* The core keeps the snapshot, and may adopt it again. */
+            if (effect->op.type == VSR_OP_SNAPSHOT_DROP ||
+                effect->op.type == VSR_OP_SNAPSHOT_SYNC) {
                 const struct vsr_snapshot_task *task = effect->op.data;
                 struct mem_snapshot_hold *hold =
                     snapshot_hold(node, task->checkpoint->id);
-                if (hold != NULL)
+                /* After a failed DROP the core keeps the snapshot, and may
+                 * adopt it again. */
+                if (hold != NULL && effect->op.type == VSR_OP_SNAPSHOT_DROP)
                     hold->dropped = 0;
+                else if (hold != NULL)
+                    hold->lost = true;
             }
             effect->executed = true;
             return true;
@@ -1508,7 +1758,13 @@ bool mem_node_execute(struct mem_node *node, size_t index, int status)
         effect->status = mem_store_sync(node->store, effect->op.arg);
         break;
     case VSR_OP_RECLAIM:
+        /* Nothing is freed that a crash could bring back, so a log that must
+         * free flushes what the core, under VSR_REPLICATED, never asks for. */
+        if (node->log.bound != 0)
+            CHECK(mem_store_sync(node->store, effect->op.arg) == VSR_IO_OK);
         mem_store_reclaim(node->store, effect->op.arg);
+        if (effect->op.arg > node->log.reclaimed)
+            node->log.reclaimed = effect->op.arg;
         break;
     case VSR_OP_APPLY: {
         const struct vsr_apply *apply = effect->op.data;
@@ -1571,6 +1827,7 @@ struct mem_step mem_node_notify(struct mem_node *node, size_t index, int status,
     struct mem_graph *graph = NULL;
     struct vsr_event event;
     struct mem_step step;
+    log_report(node);
     CHECK(index < node->effect_count);
     effect = node->effects[index];
     event =
@@ -1742,6 +1999,7 @@ void mem_node_crash(struct mem_node *node)
     node->timed = false;
     node->idle = false;
     application_reset(node);
+    log_crash(node);
     mem_store_crash(node->store);
     for (size_t i = node->snapshot_count; i > 0; i--) {
         const size_t index = i - 1;
@@ -1751,6 +2009,7 @@ void mem_node_crash(struct mem_node *node)
         } else {
             node->snapshots[index].held = false;
             node->snapshots[index].dropped = 0;
+            node->snapshots[index].lost = false;
         }
     }
 }
@@ -1760,8 +2019,10 @@ void mem_node_flush(struct mem_node *node)
     CHECK(node->core != NULL);
     CHECK(mem_store_sync(node->store, mem_store_readable(node->store)) ==
           VSR_IO_OK);
-    for (size_t i = 0; i < node->snapshot_count; i++)
-        node->snapshots[i].durable = true;
+    for (size_t i = 0; i < node->snapshot_count; i++) {
+        if (!node->snapshots[i].lost)
+            node->snapshots[i].durable = true;
+    }
 }
 
 void mem_node_lose_disk(struct mem_node *node)
@@ -1769,6 +2030,8 @@ void mem_node_lose_disk(struct mem_node *node)
     CHECK(node->core == NULL);
     mem_store_lose(node->store);
     node->snapshot_count = 0;
+    node->log.reclaimed = 0;
+    node->log.end = node->log.floor = 1;
 }
 
 int mem_node_restart(struct mem_node *node, struct vsr_id incarnation)
@@ -1879,6 +2142,7 @@ void mem_cluster_destroy(struct mem_cluster *cluster)
         mem_store_destroy(node->store);
         if (cluster->application != NULL)
             cluster->application->destroy(node->application);
+        free(node->log.records);
         free(node->snapshots);
         free(node->admissions);
         free(node->reads);

@@ -103,7 +103,8 @@ int vsr_header_payload_check(const struct vsr *v,
     const struct vsr_hard_state hard = {
         0, 0, 0, &epoch, VSR_HARD_NORMAL, VSR_MEMBER_FULL, 0, 0};
     const struct vsr_recovered recovered = {
-        identity, UINT64_C(1), UINT64_C(1), UINT64_C(1), hard, NULL};
+        identity, UINT64_C(1), UINT64_C(1), UINT64_C(1),
+        hard,     NULL,        UINT64_C(0)};
     const struct vsr_loaded loaded = {&recovered, UINT64_C(1), 0, 1, 0};
     const struct vsr_event completion = {VSR_EVENT_COMPLETE, VSR_IO_OK,
                                          operation_id, &loaded, lease};

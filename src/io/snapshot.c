@@ -381,6 +381,14 @@ static bool store_stopped(const struct vsr_io_store *store)
     return vsr_io_store_media(store, UINT64_MAX) == VSR_IO_FAILED;
 }
 
+/* Records the failure of a CAPTURE's or a FETCH's file work, which the status
+ * names until one of either writes its file whole (vsr_io_store_file_failed). */
+static void write_failed(struct vsr_io_replica *rep, int32_t result)
+{
+    rep->snapshots.error = result;
+    vsr_io_store_file_failed(&rep->store, VSR_IO_STORE_WAIT_FILE_WRITE, result);
+}
+
 /* Builds "<dir>/clients-<id>[.tmp]" into buffer; false when it does not
  * fit. */
 static bool path_of(char *buffer, const char *dir, struct vsr_id id, bool tmp)
@@ -733,6 +741,7 @@ static void writer_finish(struct vsr_io *io, uint32_t replica, int32_t status)
         entry->file_slot = (int32_t)entry->tmp_slot;
         entry->tmp_slot = NONE;
         vsr_io_store_capture_end(&rep->store, entry->id, entry->sequence);
+        vsr_io_store_file_worked(&rep->store, VSR_IO_STORE_WAIT_FILE_WRITE);
     } else {
         vsr_io_store_capture_end(&rep->store, zero, 0);
         if (entry->tmp_slot != NONE) {
@@ -914,7 +923,7 @@ static void writer_done(struct vsr_io *io, uint32_t replica, uint32_t step,
     switch (step) {
     case STEP_OPEN:
         if (result < 0) {
-            s->error = result;
+            write_failed(rep, result);
             writer_finish(io, replica, VSR_IO_FAILED);
             return;
         }
@@ -922,7 +931,7 @@ static void writer_done(struct vsr_io *io, uint32_t replica, uint32_t step,
         return;
     case STEP_WRITE:
         if (result < 0 || (uint32_t)result != w->staged) {
-            s->error = result < 0 ? result : -EIO;
+            write_failed(rep, result < 0 ? result : -EIO);
             writer_finish(io, replica, VSR_IO_FAILED);
             return;
         }
@@ -932,7 +941,7 @@ static void writer_done(struct vsr_io *io, uint32_t replica, uint32_t step,
     case STEP_READ:
         e = &w->table[w->next];
         if (result < 0 || (uint32_t)result > io->pool.slab_bytes) {
-            s->error = result < 0 ? result : -EIO;
+            write_failed(rep, result < 0 ? result : -EIO);
             writer_finish(io, replica, VSR_IO_FAILED);
             return;
         }
@@ -1183,6 +1192,7 @@ static void reader_start(struct vsr_io_clients_reader *r, uint32_t snapshot,
     r->digest = 0;
     r->sequence = sequence;
     r->status = VSR_IO_OK;
+    r->error = 0;
     r->stream = NONE;
     r->reads = 0;
     r->range_reads = 0;
@@ -1206,20 +1216,21 @@ static uint32_t load_want(const struct vsr_io *io,
 }
 
 /* What an OPENAT, STATX or READ that failed with `result` makes of the load.
- * A recovery waits a shortage out (store-open.md, "Shortages and errors"): the
- * store asks for the file again after its delay. A held RESTORE or PUBLISH
- * fails. */
+ * RETRY: the store asks for the file again after a delay, from its start. A
+ * held RESTORE or PUBLISH waits out whatever can pass; a recovery only a
+ * shortage (store-open.md, "Shortages and errors"). */
 static int32_t load_fault(struct vsr_io_snapshots *s,
                           const struct vsr_io_store *store, int32_t result)
 {
     enum vsr_io_store_fault fault = vsr_io_store_fault(result);
 
     s->error = result;
-    return store->state == VSR_IO_STORE_RECOVERING &&
-                   (fault == VSR_IO_STORE_FAULT_SHORTAGE ||
-                    fault == VSR_IO_STORE_FAULT_ROOM)
-               ? VSR_IO_RETRY
-               : VSR_IO_FAILED;
+    s->reader.error = result;
+    return fault == VSR_IO_STORE_FAULT_ERROR ||
+                   (fault == VSR_IO_STORE_FAULT_RANGE &&
+                    store->state == VSR_IO_STORE_RECOVERING)
+               ? VSR_IO_FAILED
+               : VSR_IO_RETRY;
 }
 
 /* A read of a recovery's load that did not bring its range: the same range
@@ -1284,6 +1295,8 @@ static void load_finish(struct vsr_io *io, uint32_t replica, int32_t status)
     reader_release(io, s);
     if (status == VSR_IO_OK) {
         vsr_io_store_base_end(&rep->store, id, sequence);
+    } else if (status == VSR_IO_RETRY) {
+        s->error = r->error; /* Another job may have failed since. */
     }
     vsr_io_store_base_resume(&rep->store, status);
     base_track(io, replica);
@@ -1483,7 +1496,9 @@ static void fetch_finish(struct vsr_io *io, uint32_t replica, int32_t status)
         entry->state = VSR_IO_SNAPSHOT_WRITTEN;
         entry->on_disk = 1;
         entry->transferred = 1;
+        entry->unnamed = 1;
         entry->forward_due = 1;
+        vsr_io_store_file_worked(&rep->store, VSR_IO_STORE_WAIT_FILE_WRITE);
         return;
     }
     /* The caller never saw the op: the core hears the library's status.
@@ -1567,6 +1582,7 @@ int vsr_io_snapshots_fetch(struct vsr_io *io, uint32_t replica, uint64_t op,
         entry->caller_status = -1;
         entry->library_status = VSR_IO_OK;
         entry->forward_due = 1;
+        entry->unnamed = 0;
         return VSR_OK;
     }
     if (s->reader.snapshot != NONE) {
@@ -1691,7 +1707,7 @@ static void fetch_done(struct vsr_io *io, uint32_t replica, uint32_t step,
     switch (step) {
     case STEP_OPEN:
         if (result < 0) {
-            s->error = result;
+            write_failed(rep, result);
             vsr_io_engine_slot_free(io, entry->tmp_slot);
             entry->tmp_slot = NONE;
             reader_fail(r, VSR_IO_FAILED);
@@ -1708,7 +1724,7 @@ static void fetch_done(struct vsr_io *io, uint32_t replica, uint32_t step,
         chunk = &s->chunks[s->chunks_head];
         s->chunk_writing = 0;
         if (result < 0 || (uint32_t)result != chunk->length) {
-            s->error = result < 0 ? result : -EIO;
+            write_failed(rep, result < 0 ? result : -EIO);
             reader_fail(r, VSR_IO_FAILED);
         }
         /* The head chunk is on file; the others wait for their writes
@@ -1732,7 +1748,7 @@ static void fetch_done(struct vsr_io *io, uint32_t replica, uint32_t step,
         return;
     case STEP_RENAME:
         if (result < 0) {
-            s->error = result;
+            write_failed(rep, result);
             r->status = VSR_IO_FAILED;
             entry->step = STEP_UNLINK;
             return;
@@ -1997,6 +2013,11 @@ static void fetch_settle(struct vsr_io *io, uint32_t replica,
     }
 }
 
+/* OK needs both halves. A half that fails for good wins over one that only
+ * lost the image (RETRY), and the caller's over the library's. After RETRY the
+ * core names the image in no STORE, it drops it. When none did before either,
+ * no revision a crash brings back can need it, so the DROP waits for none
+ * (decisions/checkpoint-media-order). */
 static void sync_settle(struct vsr_io *io, uint32_t replica,
                         struct vsr_io_snapshot *entry)
 {
@@ -2007,10 +2028,20 @@ static void sync_settle(struct vsr_io *io, uint32_t replica,
         entry->job != VSR_IO_SNAPSHOT_JOB_NONE) {
         return;
     }
-    status = entry->caller_status != VSR_IO_OK ? entry->caller_status
-                                               : entry->library_status;
-    entry->state =
-        status == VSR_IO_OK ? VSR_IO_SNAPSHOT_DURABLE : VSR_IO_SNAPSHOT_WRITTEN;
+    status = entry->caller_status;
+    if (status == VSR_IO_OK ||
+        (status == VSR_IO_RETRY && entry->library_status != VSR_IO_OK)) {
+        status = entry->library_status;
+    }
+    if (status == VSR_IO_OK) {
+        entry->state = VSR_IO_SNAPSHOT_DURABLE;
+        entry->unnamed = 0; /* The next STORE may name it. */
+    } else {
+        entry->state = VSR_IO_SNAPSHOT_WRITTEN;
+        if (status == VSR_IO_RETRY && entry->unnamed != 0) {
+            entry->unrecorded = 1;
+        }
+    }
     op_complete(rep, entry, status);
 }
 
@@ -2134,6 +2165,7 @@ int vsr_io_snapshots_capture(struct vsr_io *io, uint32_t replica, uint64_t op,
     entry->op_type = VSR_OP_SNAPSHOT_CAPTURE;
     entry->task = task;
     entry->unrecorded = store_stopped(&rep->store) ? 1 : 0;
+    entry->unnamed = 1;
     entry->sequence = task->sequence;
     entry->forward_due = 1;
     entry->job = VSR_IO_SNAPSHOT_JOB_WRITE;
@@ -2184,8 +2216,8 @@ int vsr_io_snapshots_sync(struct vsr_io *io, uint32_t replica, uint64_t op,
         return VSR_IO_FAILED;
     }
     /* A RELEASE of the kept slot is housekeeping: a SYNC cancels it while
-     * its CLOSE is still to issue, or follows it (a RETRY would fence the
-     * replica). */
+     * its CLOSE is still to issue, or follows it. What else runs on the entry
+     * costs the image: the core drops it and takes another. */
     if (entry->op != 0 || (entry->job != VSR_IO_SNAPSHOT_JOB_NONE &&
                            entry->job != VSR_IO_SNAPSHOT_JOB_RELEASE)) {
         return VSR_IO_RETRY;
@@ -2333,10 +2365,20 @@ int vsr_io_snapshots_forwarded_done(struct vsr_io *io, uint32_t replica,
  * Job completions: sync, drop, discard, release
  * ---------------------------------------------------------------------- */
 
+/* The library's half failed with the negative errno `result`. After a failed
+ * fsync the system has dropped what it could not write, so the image is lost;
+ * the core takes another when the reason can pass
+ * (decisions/snapshot-sync-and-drop). */
 static void sync_fail(struct vsr_io *io, uint32_t replica,
-                      struct vsr_io_snapshot *entry)
+                      struct vsr_io_snapshot *entry, int32_t result)
 {
-    entry->library_status = VSR_IO_FAILED;
+    struct vsr_io_replica *rep = replica_of(io, replica);
+
+    rep->snapshots.error = result;
+    vsr_io_store_file_failed(&rep->store, VSR_IO_STORE_WAIT_FILE_SYNC, result);
+    entry->library_status =
+        vsr_io_store_fault(result) == VSR_IO_STORE_FAULT_ERROR ? VSR_IO_FAILED
+                                                               : VSR_IO_RETRY;
     entry->job = VSR_IO_SNAPSHOT_JOB_NONE;
     sync_settle(io, replica, entry);
 }
@@ -2345,30 +2387,23 @@ static void sync_done(struct vsr_io *io, uint32_t replica,
                       struct vsr_io_snapshot *entry, uint32_t step,
                       int32_t result)
 {
-    struct vsr_io_snapshots *s = snapshots_of(io, replica);
-
     entry->step = STEP_IDLE;
-    if (result < 0 && step != STEP_CLOSE) {
-        s->error = result;
-    }
     switch (step) {
     case STEP_OPEN:
         if (result < 0) {
             vsr_io_engine_slot_free(io, entry->tmp_slot);
             entry->tmp_slot = NONE;
-            sync_fail(io, replica, entry);
+            sync_fail(io, replica, entry, result);
             return;
         }
         entry->step = STEP_FSYNC;
         return;
     case STEP_FSYNC:
-        if (result < 0) {
-            entry->sync_failed = 1; /* Reported after the close. */
-        }
         if (entry->tmp_slot != NONE) {
+            entry->sync_error = result < 0 ? result : 0;
             entry->step = STEP_CLOSE;
         } else if (result < 0) {
-            sync_fail(io, replica, entry);
+            sync_fail(io, replica, entry, result);
         } else {
             entry->step = STEP_FSYNC_DIR;
         }
@@ -2376,18 +2411,20 @@ static void sync_done(struct vsr_io *io, uint32_t replica,
     case STEP_CLOSE:
         slot_drop(io, entry->tmp_slot);
         entry->tmp_slot = NONE;
-        if (entry->sync_failed != 0) {
-            entry->sync_failed = 0;
-            sync_fail(io, replica, entry);
+        if (entry->sync_error != 0) {
+            sync_fail(io, replica, entry, entry->sync_error);
+            entry->sync_error = 0;
             return;
         }
         entry->step = STEP_FSYNC_DIR;
         return;
     case STEP_FSYNC_DIR:
         if (result < 0) {
-            sync_fail(io, replica, entry);
+            sync_fail(io, replica, entry, result);
             return;
         }
+        vsr_io_store_file_worked(&replica_of(io, replica)->store,
+                                 VSR_IO_STORE_WAIT_FILE_SYNC);
         entry->library_status = VSR_IO_OK;
         entry->job = VSR_IO_SNAPSHOT_JOB_NONE;
         sync_settle(io, replica, entry);

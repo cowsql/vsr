@@ -3,6 +3,7 @@
 
 #include "internal.h"
 #include "objects.h"
+#include "shapes.h"
 
 /* Completion tags are partitioned so extension modules can own their effects. */
 enum vsr_protocol_tag {
@@ -46,6 +47,7 @@ struct vsr_log_slot {
     uint64_t sequence; /* zero before APPEND submission */
     uint32_t lease;
     bool used;
+    bool new_client; /* Proposed here for a client the store doesn't know. */
 };
 
 struct vsr_client_slot {
@@ -115,6 +117,8 @@ struct vsr_protocol {
     uint64_t stable_commit;
     uint64_t notified_commit;
     uint64_t proposed_boundary;
+    /* Every result through this op is stored: after a restart, those that the
+     * recovered store holds count before the replay reaches them. */
     uint64_t clients_stored;
     uint64_t clients_sequence;
     uint64_t applied_view;
@@ -122,7 +126,12 @@ struct vsr_protocol {
     uint64_t reclaim_sequence;
     uint64_t reclaimed_sequence;
     uint64_t last_normal_view;
-    uint64_t hard_sequence;
+    /* The last hard state issued, by whichever module, or the recovered one;
+     * its epoch is a copy, NULL before the first. The status can't tell: a
+     * recovery stores NORMAL while it is still RECOVERING. */
+    struct vsr_hard_state hard_issued;
+    struct vsr_shape_epoch hard_epoch;
+    uint64_t hard_sequence; /* The STORE that carried hard_issued. */
     uint64_t heartbeat_at;
     uint64_t election_at;
     uint64_t retry_at;
@@ -130,6 +139,22 @@ struct vsr_protocol {
     /* When the boundary waiting to be announced leaves out members whose SEND
      * is still outstanding; VSR_NO_DEADLINE until it is found waiting. */
     uint64_t boundary_at;
+    /* What the host last said the store takes beyond every STORE emitted, less
+     * what was emitted since; UINT64_MAX is no limit. Entries of [written_end,
+     * log_end) are accepted and not yet subtracted. */
+    uint64_t entry_room;
+    uint64_t client_room;
+    /* Until then a message past the log's end shows no gap: this backup dropped
+     * the end of a PREPARE for lack of room, and the primary sends it again. A
+     * primary that no longer retains those entries doesn't, so it expires. */
+    uint64_t cut_until;
+    /* The move of a tail that nobody commits (move_poll in protocol.c): the
+     * next op it stores again and the end of the ops it covers; move_end is 0
+     * while none is under way. */
+    uint64_t move_next;
+    uint64_t move_end;
+    /* The last STORE that stored entries, or the start's last sequence. */
+    uint64_t entry_sequence;
     uint64_t load_first;
     uint64_t load_end;
     uint64_t cache_stamp;
@@ -199,5 +224,11 @@ bool vsr_protocol_store(struct vsr *v, const struct vsr_change *changes,
 bool vsr_protocol_ready(const struct vsr *v);
 bool vsr_protocol_noop(struct vsr *v);
 bool vsr_protocol_nonce(struct vsr *v, struct vsr_nonce *nonce);
+/* Whether count more entries may be accepted now. */
+bool vsr_protocol_entry_room(const struct vsr *v, uint32_t count);
+/* Whether the host reported room and not one entry may be accepted. */
+bool vsr_protocol_short(const struct vsr *v);
+/* Whether the primary is expected to send the entries past log_end again. */
+bool vsr_protocol_cut(const struct vsr *v);
 
 #endif

@@ -16,11 +16,11 @@ number, and stages it there: its number, op and file offset.
 - Lower: the file's record is ignored, and the entry is not covered by the
   file.
 - No entry: one is inserted, which counts toward `max_clients` from then
-  on, since the group already has that client. A full table fails the load.
+  on, since the group already has that client. The table has place for the file's
+  clients next to those of the log it replaces (decisions/core-admits-clients).
 
 A staged record changes nothing else. LOADs are answered while the
-transaction is held, and they, a capture and the in-flight flag go by the
-entry's own record. No prune or sweep deletes an entry with a staged
+transaction is held, and they and a capture go by the entry's own record. No prune or sweep deletes an entry with a staged
 record. A new `base_begin` drops what was staged, with the entries that
 held nothing else.
 
@@ -29,7 +29,7 @@ Then the held transaction packs and applies the base; in recovery
 what was staged:
 
 - A staged number greater than the entry's replaces its record with the
-  file's, as a file-only version, and clears the in-flight flag.
+  file's, as a file-only version.
 - An entry whose record the transaction's own CLIENTS change took past the
   staged one keeps it, and is not covered by the file.
 
@@ -37,18 +37,18 @@ what was staged:
   record of any entry the file doesn't cover. So the floor term
   `client_base + 1` (decisions/freeing-floor) never frees a record only
   the log holds.
-- A RESTORE deletes the entries the file lacks, except those in flight
-  (decisions/admission-in-flight-flag), and rebuilds every client's
+- A RESTORE deletes the entries the file lacks, and rebuilds every client's
   retained entry. A RESTORE with no loaded file (a witness's, or one
-  recovery replays before it loads the anchor's file) covers no entry. An
-  entry kept for its flag alone has no record and no base offset.
+  recovery replays before it loads the anchor's file) covers no entry.
 - A PUBLISH of the latest capture applies the capture's offsets without a
   load; the base becomes the capture's sequence, lowered the same way.
 
 The base file is read through `base_slot`, which the snapshot module sets
-(decisions/snapshot-base-slot). A failed base load fails the held
-transaction with its status and fences. A base file the module can't
-find is `CORRUPT` whatever the store's current role: a missing file is
+(decisions/snapshot-base-slot). A base load that fails for a reason that can
+pass is made again, from the file's start, with the transaction still held
+(decisions/store-waits-for-disk). Any other failure fails the held transaction
+with its status and fences. A CLIENT load that needs the base file while none is
+open completes `RETRY`. A base file the module can't find is `CORRUPT` whatever the store's current role: a missing file is
 never an empty table.
 
 A completed record whose slot was freed under the base is served from the
@@ -68,9 +68,6 @@ Why:
 - Until the pack, the store's base is the older file, or none. A file's
   record put in place before it would be one that no base file holds: its
   LOAD would complete `CORRUPT` and fence a healthy replica.
-- A RESTORE replaces what the group completed, not what this replica
-  admitted: the request is still queued or held by the core, and will be
-  indexed or replied to.
 - The base term lets a completed record go once the base file holds it.
   A reused slot's ring extents cover its old file range with other bytes,
   so the log copy counts only while the slot is live.

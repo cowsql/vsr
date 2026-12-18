@@ -56,8 +56,8 @@ how the code meets it.
    clock, in (due, sequence) order, before the clock moves. It moves the
    clock only to a live event or to the wake time of a node that is not
    ready and is alive. A cancelled or superseded timer, a held segment, a
-   freed connection and the events of a crashed node neither count nor move
-   the clock. With nothing else left, it returns -1
+   freed connection, a record on a hung disk and the events of a crashed
+   node neither count nor move the clock. With nothing else left, it returns -1
    ([decisions/sim-errors-and-advance](decisions/sim-errors-and-advance.md)).
 5. **Clock.** A node's executor clock is the world clock plus an offset
    that is fixed for the node's incarnation, so it is monotonic while the
@@ -69,9 +69,11 @@ how the code meets it.
    immediate and fault-free.
 7. **Durability.** A crash takes a block back at most to its durable copy:
    the content that the last completed `FSYNC` captured, that an `O_DSYNC`
-   or `O_SYNC` write wrote, or that an earlier crash kept. It takes back a
-   create, a rename or a removal only while no `FSYNC` of the directory
-   that started after the change has completed
+   or `O_SYNC` write wrote, or that an earlier crash kept. No `FSYNC` makes
+   durable what a failed one lost
+   ([decisions/failed-flush-loses-data](decisions/failed-flush-loses-data.md)).
+   A crash takes back a create, a rename or a removal only while no
+   `FSYNC` of the directory that started after the change has completed
    ([decisions/sim-crash-loses-names](decisions/sim-crash-loses-names.md)).
    Truncation and file sizes take effect when their record completes, and
    every crash keeps them.
@@ -145,6 +147,10 @@ new model; a delay, latency or stall already scheduled keeps its time, and
 a node's clock offset changes only at its next restart. It checks
 nothing: a probability over 1000000 ppm acts as 1000000, and a range whose
 minimum exceeds its maximum yields its minimum.
+
+A node's disk meets the world's disk faults, or its own copy when
+`vsr_sim_set_node_disk` gave it one. That copy is replaced whole, unchecked,
+and neither `vsr_sim_set_faults` nor a crash touches it.
 
 ### Scheduling
 
@@ -428,7 +434,8 @@ or a crash may still bring the name back, and an array of blocks of
 - its current bytes;
 - its durable copy, which is what a crash keeps;
 - the version of its last write, and the version its durable copy holds;
-- whether it was written since its last covering sync.
+- whether it was written since its last covering sync, and the last version
+  that a failed `FSYNC` lost.
 
 A block never written reads as zeros, as does a hole. The disk's used
 bytes count the allocated blocks of the files that have a name or an open
@@ -475,7 +482,7 @@ removed one `-ENOENT`, and `FIXED_FILE` on a path record `-EINVAL`.
 A data record applies its effect when its latency elapses. The latency is
 drawn from `[latency_min_ns, latency_max_ns]`, or from the fsync range for
 `FSYNC`, so two records on one file may complete in either order. Path
-records wait the same latency and meet no fault.
+records wait the same latency, and of the faults meet only `error_ppm`.
 
 - **Checks at start.** A read on a write-only description, or a write on a
   read-only one, is `-EBADF`. A data record on a directory is `-EISDIR`
@@ -487,9 +494,15 @@ records wait the same latency and meet no fault.
   ([decisions/executor-conformance-cases](decisions/executor-conformance-cases.md)).
   `FSYNC` takes only `DATASYNC`, and is `-EINVAL` on a socket.
   `FALLOCATE` of 0 bytes or with a mode is `-EINVAL`.
-- **Errors.** With `error_ppm`, drawn when the latency elapses, a `READ`,
-  `WRITE`, their vectored forms, `FALLOCATE` or `FSYNC` completes `-EIO`
-  and changes nothing.
+- **Errors.** With `error_ppm`, drawn when the record completes, one of a
+  kind in `error_ops` completes `-EIO`, and changes nothing unless it is the
+  `FSYNC` of a file. 0 there stands for every kind but the path records. A
+  kind left out draws nothing.
+- **Hangs.** While `vsr_sim_disk_hang` holds a node's disk, the latency event
+  of each record waits on the node once it reaches the top of the queue. The
+  end of the hang puts them back with their due times and sequences, so those
+  already due complete at the current clock, in their order. Starts, and so
+  refusals, go on.
 - **Reads.** A read returns the bytes at completion time, short at the end
   of the file. With `bitrot_ppm`, per block read, one byte of the returned
   copy changes, and the result reports no error.
@@ -505,14 +518,19 @@ records wait the same latency and meet no fault.
   not covered, even one submitted before it: only a `LINK` orders them.
   `FSYNC` of a directory makes durable, when it completes, the name
   changes in it that had completed when it started.
+- **Failed sync.** An `FSYNC` of a file that fails loses the versions it
+  copied, but for those durable by then: reads still return them, and no
+  `FSYNC` makes them durable. A later write gives the block a new version,
+  which is not lost. One of a directory that fails changes nothing.
 - **Crash, names.** Each name change at risk, oldest first, is kept with
   `unsynced_keep_ppm` and becomes durable, or is undone. One that builds on
   an undone change is undone without a draw
   ([decisions/sim-crash-loses-names](decisions/sim-crash-loses-names.md)
   says which do).
 - **Crash, blocks.** Then each block written since its last covering sync
-  survives with `unsynced_keep_ppm`, and becomes durable; otherwise it
-  reverts to its durable copy, or to zeros. The size is not rolled back, so
+  survives with `unsynced_keep_ppm`, and becomes durable; otherwise, and
+  always without a draw when its last version is lost, it reverts to its
+  durable copy, or to zeros. The size is not rolled back, so
   a torn append leaves zeros inside the file. A record whose latency had
   not elapsed never reached the disk, and is lost whole. Inodes and
   directories with no name left are freed.
@@ -529,7 +547,7 @@ records wait the same latency and meet no fault.
    provided buffer of its rings;
 4. drops its operations, completions, descriptors, slots, regions and
    rings, without posting anything;
-5. applies the crash model to its disk.
+5. applies the crash model to its disk, and ends its hang.
 
 The memory of the node's records and provided buffers must therefore
 still be valid when the harness crashes it. The harness tears the engine
@@ -661,6 +679,8 @@ call back into the world.
     unsynced is kept, which `FSYNC` covers a change, the used bytes, and
     with a rate between, each rule of what builds on what, the order and
     the number of the draws, and replay;
+  - the disk faults of one node, the kinds `error_ops` names and the draws
+    they take, hangs, and what a failed `FSYNC` loses;
   - directory operations and inspection;
   - replay of a fault-heavy scenario across two worlds with one seed;
   - the single completion of a rejected zero-copy send, and other contract
@@ -690,8 +710,8 @@ call back into the world.
   complete in submission order. A caller may rely on neither.
 - Duplication and reordering within a connection are not modelled, since
   sockets are ordered byte streams. Reordering between connections comes
-  from their independent delays. A node's traffic with itself, and path
-  records, meet no faults.
+  from their independent delays. A node's traffic with itself meets no
+  faults.
 - Nothing bounds `offset_max_ns`, so a node clock can reach
   `VSR_NO_DEADLINE`, which `now` must stay below
   (open/sim-clock-offset-unbounded).
@@ -701,5 +721,6 @@ call back into the world.
   reports it (open/sim-corrupt-flips-cancel).
 - `SOCKET` refuses `AF_INET6`, which the real host accepts
   (open/sim-inet6-socket).
-- `vsr_sim_set_faults` checks nothing, so a model `vsr_sim_create` would
-  refuse takes effect as described under "The world and its nodes".
+- `vsr_sim_set_faults` and `vsr_sim_set_node_disk` check nothing, so a model
+  `vsr_sim_create` would refuse takes effect as described under "The world
+  and its nodes".

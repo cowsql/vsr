@@ -6,9 +6,10 @@ Formerly: 35, 78, 111, 112
 A sealed segment slot frees only when every record in it is below the
 freeing floor. The floor is the minimum of:
 
-- the record of the oldest retained entry;
-- the `appended` of every kept version (a version a TRUNCATE removed,
-  kept until RECLAIM passes it);
+- the oldest record of any retained entry: an APPEND of held entries
+  stores lower ops after higher ones (decisions/uncommitted-tail-moves);
+- the `appended` of every kept version (a version a TRUNCATE removed or
+  such an APPEND replaced, kept until RECLAIM passes it);
 - the RECLAIM revision;
 - the client base plus one, but only while a CLIENTS change is above the
   base (decisions/base-files says what the base is);
@@ -26,8 +27,6 @@ media: `flushed`, or `written` in DSYNC mode.
 - A base change above it keeps the older base in the floor until then, and
   it is the older base that a CLIENTS change must be above. A change that
   lowers the base lowers the floor at once.
-- In memory-only mode (CONTINUE after a write error) nothing is written
-  any more, so every term applies at once.
 
 A freed slot is reused only once the superblock naming the new start
 segment is on media.
@@ -37,21 +36,31 @@ segment is on media.
 - In FDATASYNC mode it is then `FLUSHING` until a flush issued after that
   completion completes. The store issues that flush on its own behalf, as
   soon as none is out, without waiting for a SYNC's target. A flush in
-  flight at the completion doesn't count.
-- An O_DSYNC write is on media at its completion. In memory-only mode the
-  slot is free at once, and the write error that enters that mode frees
-  the `FREEING` and `FLUSHING` slots.
+  flight at the completion doesn't count. When the flush fails the slot is
+  `FREEING` again: the superblock may be lost, and one is written again.
+- An O_DSYNC write is on media at its completion.
 
-A STORE that needs a slot frees first, then in memory-only mode takes a
-slot of the table beyond the file, then grows the file, then holds:
-while a slot is `FREEING` or `FLUSHING`, or while a RECLAIM or base term
-waits for the media (asking for a flush when one would advance it). It
-fails `FAILED` only when nothing can free. The code fails it sooner, while
-a capture or a queued load keeps the slot that would free
-(open/store-slot-fail-transient-holds).
+**Slots free without a STORE.** Every poll of a `READY` store frees what it can,
+so a slot that a load, a capture or a write kept is free once that has ended.
+While the log has no room for an entry (decisions/log-room), the poll also asks
+for the flush that a RECLAIM or a base term waits for.
 
-The client table is one table holding, per client, the completed record,
-the retained entry and the in-flight state. It is recovered from
+A STORE that needs a slot frees first, then grows the file, then holds while
+anything under way can free a slot without a later STORE:
+
+- a growth, one that waits for the disk included;
+- a slot that is `FREEING` or `FLUSHING`;
+- a RECLAIM or base term that waits for the media (the store asks for a flush
+  when one would advance it);
+- a capture, a queued load or unwritten bytes that keep a sealed slot below
+  the floor's other terms.
+
+It fails `FAILED` only when there is none of them: no STORE after it can
+run, so nothing would ever free a slot. What the store keeps back, and its growth
+ahead of need, keep normal work from getting there (decisions/log-room).
+
+The client table is one table holding, per client, the completed record
+and the retained entry. It is recovered from
 `clients-<anchor>` plus the CLIENTS records after the client base.
 
 Why:
@@ -61,8 +70,8 @@ Why:
 - The base term exists for the CLIENTS records that no base file holds.
   With none above the base it would keep slots that nobody reads. A new
   store's base is 0 until its first checkpoint, so a member that lost its
-  log, and whose donor keeps failing, would fill its new log with the
-  records of its recoveries and fail, at this start and at each later one.
+  log would keep every record of its recovery, hard states of passing views
+  among them, for as long as its donor fails.
 - A truncated version's record can be older than the oldest retained
   entry's, and a read in flight or queued must not see a rewritten slot.
 - A superblock must name a present start segment, even if a slot was freed
@@ -73,6 +82,16 @@ Why:
   another segment: `CORRUPT` with nothing acknowledged lost.
 - The store's flush can't wait for a SYNC's target: that SYNC may name the
   STORE held for this very slot.
+- A capture and a load end whatever the core does. Failing a STORE while one
+  of them keeps the slot would fence a replica that has room a moment later.
+- A STORE that waited with nothing under way would hang the replica for ever,
+  with no reason in its status. It fails, and `failure` says why.
+- A replica without room for an entry sends no STORE until it hears of some, and
+  its RECLAIM may come while a load or a capture still reads the slot, or before
+  the flush. If only a RECLAIM or a STORE freed slots, it would wait for ever
+  with a log that nothing needs.
+- With some room the next flush comes anyway, with a SYNC or the write-behind.
+  One more for each RECLAIM would cost all traffic.
 - A crash brings back any revision from the sequence on media on, and the
   recovered row must serve its whole log and every client's record. A
   RECLAIM or PUBLISH above that sequence would otherwise free the records
@@ -81,6 +100,7 @@ Why:
 Rejected:
 
 - Two client tables.
+- Freeing only at a RECLAIM and for a STORE (above).
 - Freeing by trim point and reclaim floor only, or by the retained entry
   alone: a truncated version's record or a queued read would lose its
   bytes.

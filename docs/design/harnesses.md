@@ -49,7 +49,9 @@ line and condition.
   hard state never going back in commitment, view or epoch, a checkpoint
   at or below the commitment, a client's result never changing. A full
   member publishes, restores or sends a CHECKPOINT only for a snapshot it
-  holds durably, under both policies, and recovers only such a one.
+  holds durably, under both policies, and recovers only such a one. A
+  snapshot whose SNAPSHOT_SYNC ended RETRY is never synced again and counts
+  as not durable until its DROP and another FETCH.
 - **H6 Prerequisites.** Each operation's dependencies are in the store at
   issue (the durable frontier under the durable policy, else the readable
   one): APPLY's entries committed and equal to the stored ones; a SEND's
@@ -129,10 +131,16 @@ line and condition.
 - **W6 Idle replicas.** Where a test asks (`iow_check_idle_replica`), a
   replica has no outstanding operation or lease.
 - **W7 Images.** Each replica's application holds an image per snapshot id
-  from its CAPTURE or FETCH to its DROP. A crash loses the images that no
+  from its CAPTURE or FETCH to its DROP, or to the next CAPTURE when no
+  SNAPSHOT_SYNC came for a captured one. A crash loses the images that no
   forwarded SNAPSHOT_SYNC completed `OK` for, and no others. An INSTALL, and
   the checkpoint a full member's recovery names, find their image held,
   unless the test made it lost or damaged (`iow_image_fault`).
+- **W8 Answers.** Where a test asks (`iow_check_answers`), with one cluster in
+  the world: every request answered as executed is in the history at the op its
+  reply named, no request of a client is there twice or before an earlier one,
+  and every attached member has applied past the last answered op and has the
+  history's digest.
 
 **Executors** (`tests/integration/executor_conformance.c`,
 `tests/unit/faulty_executor.c`):
@@ -203,6 +211,22 @@ effects and its accepted leases. The test selects every action
 explicitly: an event to a node (its input cloned and leased), an effect to
 execute and, separately, to complete, so a write can finish before its
 completion is reported; a message to deliver, drop or duplicate, by index.
+`mem_node_room` and `mem_node_client_room` report room to one node's core, which
+has no limit until a test sets one, nor after a restart.
+`mem_node_bound_log` instead gives a node a log of so many records, and the host
+then reports the room itself, before every step that may find it changed. An
+APPEND takes a record for each entry, the held entries it names again too, and
+whatever else its STORE changes one more. They are free again below the floor of
+decisions/freeing-floor, of which only the kept versions and the readers are left
+out. An op's record there is its newest one at that revision, so a tail stored
+again frees the older ones. The room is what is free,
+less 16 records kept back for checkpoints and starts, less 3 for each op whose
+result isn't stored, divided by 4, and no more than leaves (bound − 16) / 4 such
+ops: an entry's record, one to store it again, its commitment and its result
+(decisions/uncommitted-tail-moves). A STORE past the bound fails the test.
+Restarts keep the log, a crash what is on media, and a lost disk empties it. A
+RECLAIM on such a node syncs the store through its revision first, since under
+`VSR_REPLICATED` nothing else would let the log free.
 `mem_node_notify` injects a completion without executing its effect. An
 effect executed with a status other than OK fails without being
 performed; a STORE completes only once readable, and a SYNC or CAPTURE
@@ -250,10 +274,11 @@ of each fault. Which records it does not shorten is
 open/test-faulty-executor-coverage.
 
 **`io_world`** is a world of up to five nodes, each one engine over its own
-executor, with up to two replicas per node. Engine, payload, replica and
+executor, with up to two replicas per node. A store has the fewest slots that
+an attach takes, unless the test sets `segments`. Engine, payload, replica and
 tail memory sit in anonymous mappings, two banks per node, never unmapped;
 streams and fault wrappers in static arrays. It tracks up to eight
-clusters, 1024 reply records and eight streams per node and role.
+clusters, 4096 reply records and eight streams per node and role.
 
 - *Backends.* `IOW_SIM` puts every node on one simulated world
   ([sim.md](sim.md)), with virtual time and the world's network, disk and
@@ -269,8 +294,10 @@ clusters, 1024 reply records and eight streams per node and role.
   `faulty_executor`; the simulation's handle or the ring.
 - *Application.* Each replica's caller is a digest application that answers
   every forwarded op, keeps each lease until its RELEASE, and is checked
-  by W1 to W4. Its commands and results are 8 bytes; READ_READY completes
-  at once. CAPTURE puts the digest in the manifest; FETCH may first pull
+  by W1 to W4. A test may see every REPLY it gets (`iow.reply`). Its commands
+  and results are 8 bytes; READ_READY completes at once. An event that the
+  engine's full queue refuses is submitted again at a later iteration, and
+  doesn't by itself cause one. CAPTURE puts the digest in the manifest; FETCH may first pull
   the source's image over a caller stream. It records the images it holds
   and which of them a SNAPSHOT_SYNC made durable (W7).
 - *Crash and restart.* A crash closes the node's executor, abandons its
@@ -298,8 +325,8 @@ clusters, 1024 reply records and eight streams per node and role.
   CLOSE status or a refused SERVE); the requester checks every byte (W4).
 - *Helpers* open groups, commit requests, reconfigure, and run the loop
   until a predicate holds or a span of world time passes (20 s for the
-  group helpers, which then dump the nodes and abort). `IOW_TRACE=1` prints the simulation's trace and
-  every iteration; on a failure `iow_dump_node` prints an engine's state.
+  group helpers, which then dump the nodes and abort). `IOW_TRACE=1` prints
+  the simulation's trace and every iteration; on a failure `iow_dump_node` prints an engine's state.
 
 ## Failure handling
 

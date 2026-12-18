@@ -3,7 +3,7 @@
 Kind: bug
 Affects: `src/protocol.c`, `src/checkpoint.c`, `src/transition.c`
 
-Replay: `./tests/fuzzy/cluster 9410 1 600 quiet 132`. Seed 25699 fails alike.
+Replay: `./tests/fuzzy/cluster 9571 1 600 quiet 132`.
 
 How it shows: a healthy primary latches `VSR_FAILURE_INVARIANT` in
 `store_poll`, when it copies the APPEND it has built. The same route can crash

@@ -140,8 +140,9 @@ Revision retention, logical log trimming, and physical snapshot deletion have
 separate lifetimes.
 
 A full checkpoint binds application state, completed client records, and epoch
-metadata to one operation boundary. Only a normal full replica captures one, on
-a `CHECKPOINT` hint or every `checkpoint_interval` applied operations. A capture
+metadata to one operation boundary. Only a full replica captures one: a normal
+one on a `CHECKPOINT` hint or every `checkpoint_interval` applied operations, and
+one in any state when its store has no room for another entry. A capture
 that meets too few free resources is deferred until they return, and a failed
 capture is retried after `retry_ns`. Capture briefly fences application
 mutation; copying, transfer, and persistence proceed asynchronously afterwards.
@@ -209,9 +210,9 @@ restart, and reconfiguration. Only the latest completed result per client must
 be retained, but it is retained for every incarnation ever seen: nothing
 retires one
 ([open/core-retire-client-incarnation](open/core-retire-client-incarnation.md)).
-The io_uring host therefore bounds distinct incarnations with a deployment-wide
-`max_clients`; a request from a new incarnation beyond it is left unconsumed
-with `VSR_ELIMIT` for the caller to answer `LIMIT`.
+A host therefore tells the core how many more its store takes, and the primary
+answers `LIMIT` to a new incarnation beyond that. The io_uring host counts
+against a deployment-wide `max_clients`.
 
 The primary answers a retry of the latest completed request with its cached
 result, and attaches a retry of a pending one to it. Older requests receive a
@@ -269,15 +270,17 @@ in `vsr_status.failure`:
   `FAILED`, `CANCELLED`, or an unexpected absence;
 - `VSR_FAILURE_APPLICATION` on any unsuccessful `APPLY` or `SNAPSHOT_INSTALL`,
   or an `APPLY` result that does not match its batch;
-- `VSR_FAILURE_SNAPSHOT` on any unsuccessful `SNAPSHOT_SYNC`, a `CORRUPT`
-  snapshot completion, or a snapshot that does not match its request;
+- `VSR_FAILURE_SNAPSHOT` on any unsuccessful `SNAPSHOT_SYNC` but `RETRY`, a
+  `CORRUPT` snapshot completion, or a snapshot that does not match its
+  request;
 - `VSR_FAILURE_IDENTITY`, `VSR_FAILURE_EXHAUSTED`, and
   `VSR_FAILURE_INVARIANT` for a mismatched store, an exhausted counter, and
   inconsistent protocol state.
 
 Other failures are retried or abandoned: a failed `SEND` retries protocol work,
 a failed `REPLY` or `READ_READY` abandons that route, a failed `CAPTURE` is
-retried, and a failed `FETCH` restarts discovery. A `FAILED` replica consumes
+retried, a failed `FETCH` restarts discovery, and a `SNAPSHOT_SYNC` that ends
+`RETRY` costs its snapshot, which is dropped and taken again. A `FAILED` replica consumes
 well-formed events without admitting work. STOP disables protocol activity and
 drains ownership; it does not promise commitment or persistence of pending
 requests. No instance memory is reclaimed before outstanding accesses end:

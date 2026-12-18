@@ -7,6 +7,12 @@ Formerly: 42
   regions come from a per-replica pool of `input_leases + events` regions,
   sized from the core limits. The payload pool has a slab for each region
   (decisions/lease-slabs).
+- At most `events` MESSAGEs wait for the core; the link keeps the bytes of
+  the next one, as it does when no region is free, and the poll that makes
+  room reports MORE, so that the next one delivers it. The other
+  `input_leases` regions are what the core holds or has reserved for a
+  completion (a LOAD, a CAPTURE, a FETCH), so a completion always finds
+  one.
 - A LOAD lease is a load region plus a slab reference, or no slab for an
   empty result and the RECOVERY one. The slab holds a cold read, or the
   records copied from the tail ring (decisions/hot-load-copies). Every OK
@@ -26,7 +32,11 @@ Formerly: 42
 
 Why: Regions bound decoding memory without allocation, and one count per
 slab covers every holder. One shape of LOAD completion, always leased, is
-the one shape the engine turns into COMPLETE. Counting a lease-held slab
+the one shape the engine turns into COMPLETE. The core admits no MESSAGE
+while outstanding LOADs reserve the bytes it needs, so MESSAGEs that held
+every region would wait for LOADs that wait for a region, for good. Once a
+queued MESSAGE is consumed nothing else need wake the engine, so without MORE
+the bytes at the link could wait for a timer. Counting a lease-held slab
 against the reserve would let a few LOAD results starve the send slabs.
 
 Rejected:

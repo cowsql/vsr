@@ -4,6 +4,7 @@
 
 #include "checked.h"
 #include "checkpoint.h"
+#include "epochs.h"
 #include "extension.h"
 #include "shapes.h"
 
@@ -95,6 +96,7 @@ struct selected_target {
     uint64_t compare_id;
     uint64_t anchor_id;
     uint64_t retry_at;
+    uint64_t room_at; /* Until then a transfer without room waits for some. */
     uint32_t lease;
     uint32_t offer;
     uint32_t entries_lease;
@@ -109,6 +111,7 @@ struct selected_target {
     bool snapshot_started;
     bool snapshot_adopted;
     bool rebuild;
+    bool starved; /* The entries from next on replace local ones. */
 };
 
 /* Unanswered chunk fetches after which a transfer that may choose its donor
@@ -153,6 +156,9 @@ struct vsr_transition {
     bool voting;
     bool dvc_sent;
     bool discovery_waiting;
+    /* The round follows one that selected nothing it could install: it asks
+     * nobody until retry_at. */
+    bool pausing;
     bool start_pending;
     bool ack_pending;
     bool boot_restore;
@@ -170,6 +176,9 @@ struct vsr_transition {
     bool quorum_recovery;
     bool redirect_pending;
     bool warmed;
+    /* An earlier round of the recovery, warm-up or epoch transfer under way has
+     * installed its checkpoint, and the application runs on from there. */
+    bool rebuilt;
 };
 
 struct transition_plan {
@@ -293,6 +302,22 @@ static uint64_t applied_needed(const struct vsr *v)
     return p->stable_commit;
 }
 
+/* A full replica has replayed what a transfer or a restart needs, and the store
+ * holds the results. */
+static bool replayed(const struct vsr *v)
+{
+    return v->status.role != VSR_MEMBER_FULL ||
+           (v->status.applied >= applied_needed(v) &&
+            vsr_protocol_const(v)->clients_stored >= applied_needed(v));
+}
+
+static bool full_member(const struct vsr *v)
+{
+    const struct vsr_protocol *p = vsr_protocol_const(v);
+    return p->self != VSR_INDEX_NONE &&
+           p->current.members[p->self].role == VSR_MEMBER_FULL;
+}
+
 static bool send_tagged(struct vsr *v, uint64_t peer, uint32_t type,
                         uint64_t number, const void *body,
                         const uint32_t *leases, uint32_t count, uint64_t tag)
@@ -316,33 +341,12 @@ static bool send_control(struct vsr *v, uint64_t peer, uint32_t type,
     return send_tagged(v, peer, type, number, body, leases, count, TAG_CONTROL);
 }
 
-static void copy_membership(struct vsr_shape_membership *target,
-                            const struct vsr_membership *source)
-{
-    target->membership = *source;
-    memcpy(target->members, source->members,
-           vsr_shape_members_size(source->count));
-    target->membership.members = target->members;
-}
-
 /* The copy's pointers aim into the copy, never at the source. */
-static void copy_epoch(struct vsr_shape_epoch *target,
-                       const struct vsr_epoch *source)
-{
-    target->epoch = *source;
-    copy_membership(&target->current, source->current);
-    target->epoch.current = &target->current.membership;
-    if (source->previous != NULL) {
-        copy_membership(&target->previous, source->previous);
-        target->epoch.previous = &target->previous.membership;
-    }
-}
-
 static void copy_checkpoint(struct vsr_shape_checkpoint *target,
                             const struct vsr_checkpoint *source)
 {
     target->checkpoint = *source;
-    copy_epoch(&target->epoch, source->epoch);
+    vsr_epoch_copy(&target->epoch, source->epoch);
     target->checkpoint.epoch = &target->epoch.epoch;
     if (source->manifest.count != 0) {
         memcpy(target->manifest, source->manifest.spans,
@@ -431,7 +435,7 @@ static uint32_t offer_current(struct vsr *v)
         return free_index;
     struct retained_offer *offer = &t->offers[free_index];
     release_offer(v, free_index);
-    copy_epoch(&offer->epoch, &p->epoch);
+    vsr_epoch_copy(&offer->epoch, &p->epoch);
     offer->state = (struct vsr_log_state){
         .revision = {v->options.incarnation, p->safe_sequence},
         .view = v->status.view,
@@ -516,6 +520,7 @@ static void reset_round(struct vsr *v)
     t->voting = false;
     t->dvc_sent = false;
     t->discovery_waiting = false;
+    t->pausing = false;
     t->start_pending = false;
     t->ack_pending = false;
     t->warm_at = VSR_NO_DEADLINE;
@@ -648,6 +653,7 @@ static void select_best(struct vsr *v, uint32_t goal, bool rebuild)
     target->phase = TARGET_DRAIN;
     target->active = true;
     target->rebuild = rebuild;
+    target->room_at = VSR_NO_DEADLINE;
     t->best_lease = t->best_offer = VSR_INDEX_NONE;
     t->best_present = false;
     target->retry_at = v->time_set ? v->now : VSR_NO_DEADLINE;
@@ -740,20 +746,44 @@ static void begin_discovery(struct vsr *v, uint64_t peer, bool warming)
         vsr_changed(v);
 }
 
+/* Makes the round just begun ask nobody before retry_ns has passed. */
+static void pause_round(struct vsr *v)
+{
+    struct vsr_transition *t = transition(v);
+    t->pausing = true;
+    t->retry_at = vsr_after(v, v->options.retry_ns);
+}
+
+/* Whether the round still waits. The first time it doesn't ends the wait, and
+ * retry_at is then the timer of a round that has asked nobody. */
+static bool round_pauses(struct vsr *v)
+{
+    struct vsr_transition *t = transition(v);
+    if (t->pausing && expired(v, t->retry_at))
+        t->pausing = false;
+    return t->pausing;
+}
+
+/* The selected history couldn't be installed. Whatever refused it, a peer, the
+ * host's FETCH, is likely to refuse again at once, so the next round waits. The
+ * next view is another member's turn and doesn't. */
 static void restart_selection(struct vsr *v)
 {
     struct vsr_transition *t = transition(v);
     uint32_t goal = t->target.goal;
+    if (goal == TARGET_PRIMARY) {
+        (void)next_view(v);
+        return;
+    }
     if (goal == TARGET_EPOCH) {
         uint64_t boundary = t->epoch_boundary;
         (void)vsr_transition_epoch(v, epoch_peer(v), boundary);
-    } else if (goal == TARGET_PRIMARY) {
-        (void)next_view(v);
     } else if (goal == TARGET_RECOVERY) {
         begin_recovery(v);
     } else {
         begin_discovery(v, v->status.primary, goal == TARGET_WARM);
     }
+    pause_round(v);
 }
 
 static int receive_fetch(struct vsr *v, const struct vsr_message *message)
@@ -946,15 +976,15 @@ static bool target_load(struct vsr *v, uint64_t sequence, uint64_t first,
  * state and holds anything else at that op was never part of the quorum that
  * committed it, and such an unverifiable prefix must be replaced. This says
  * nothing of a replica that lost its state, which may have been in that
- * quorum: recovery_poll holds back a witness that recovers. */
-static bool anchor_retained(const struct vsr *v, const struct vsr_entry *entry,
+ * quorum: recovery_poll holds back a witness that recovers. The checkpoint
+ * names the epoch it was taken in, which can be older than this one. */
+static bool anchor_retained(const struct vsr_entry *entry,
                             const struct vsr_checkpoint *checkpoint)
 {
-    const struct vsr_protocol *p = vsr_protocol_const(v);
-    uint64_t epoch = p->current.epoch;
-    if (checkpoint->op != 0 && checkpoint->op == p->epoch.boundary &&
-        p->epoch.previous != NULL)
-        epoch = p->epoch.previous->epoch;
+    uint64_t epoch = checkpoint->epoch->current->epoch;
+    if (checkpoint->op != 0 && checkpoint->op == checkpoint->epoch->boundary &&
+        checkpoint->epoch->previous != NULL)
+        epoch = checkpoint->epoch->previous->epoch;
     return entry->op == checkpoint->op && entry->view == checkpoint->view &&
            entry->epoch == epoch;
 }
@@ -1048,7 +1078,15 @@ static bool append_chunk(struct vsr *v)
         return false;
     target->sequence = 0;
     uint32_t count = target->entry_count - target->append_offset;
-    uint64_t next = target->next + target->entry_count;
+    /* Only what fits is taken; the rest is fetched again once there is room. An
+     * entry that replaces one takes room too, since only the host knows when
+     * the one it replaces gives any back. */
+    while (count != 0 && !vsr_protocol_entry_room(v, count))
+        count--;
+    target->starved =
+        count == 0 && target->append_offset != target->entry_count;
+    const uint32_t taken = target->append_offset + count;
+    uint64_t next = target->next + taken;
     if (count != 0) {
         const struct vsr_entry *entries =
             target->entries + target->append_offset;
@@ -1090,7 +1128,7 @@ static bool append_chunk(struct vsr *v)
             (void)vsr_protocol_log_put(v, &entries[i], target->entries_lease,
                                        sequence);
     }
-    for (uint32_t i = 0; i < target->entry_count; i++)
+    for (uint32_t i = 0; i < taken; i++)
         if (target->entries[i].type == VSR_REQUEST_RECONFIGURE &&
             target->entries[i].epoch == v->status.epoch)
             p->proposed_boundary = target->entries[i].op;
@@ -1131,6 +1169,33 @@ static bool drain_phase(struct vsr *v)
     return true;
 }
 
+/* Whether a transfer that rebuilds may go back to this replica's own checkpoint
+ * and log where the offer has a newer checkpoint: a RESTORE of that one drops
+ * the client records above it, and the replay would store them all again. The
+ * replay can't get past a CHECK_EPOCH of an epoch that isn't STEADY here, which
+ * a handoff's newer checkpoint does. */
+static bool keeps_history(const struct vsr *v)
+{
+    return transition_const(v)->target.goal == TARGET_RECOVERY &&
+           full_member(v) && v->status.role == VSR_MEMBER_FULL &&
+           vsr_protocol_const(v)->epoch.phase == VSR_EPOCH_STEADY &&
+           vsr_checkpoint_rebuilds(v);
+}
+
+/* Whether the application has what a rebuilding transfer would install: an
+ * earlier round, or the replay after a start, has brought it from this replica's
+ * own checkpoint to there or past it, by entries known to be committed. */
+static bool application_ahead(const struct vsr *v,
+                              const struct vsr_checkpoint *existing,
+                              const struct vsr_checkpoint *chosen)
+{
+    return v->status.role == VSR_MEMBER_FULL && v->status.applied != 0 &&
+           (transition_const(v)->rebuilt || keeps_history(v)) &&
+           vsr_checkpoint_rebuilds(v) &&
+           (existing == NULL || v->status.applied >= existing->op) &&
+           (chosen == NULL || v->status.applied >= chosen->op);
+}
+
 static bool snapshot_phase(struct vsr *v)
 {
     struct vsr_protocol *p = vsr_protocol(v);
@@ -1145,12 +1210,11 @@ static bool snapshot_phase(struct vsr *v)
          * learned membership assigns: a promoted witness reconstructs
          * application state before it can vote as a full member. */
         if ((target->goal == TARGET_EPOCH || target->goal == TARGET_RECOVERY) &&
-            p->self != VSR_INDEX_NONE &&
-            p->current.members[p->self].role == VSR_MEMBER_FULL)
+            full_member(v))
             role = VSR_MEMBER_FULL;
-        bool adopt = target->rebuild ||
-                     (checkpoint != NULL &&
-                      (existing == NULL || checkpoint->op > existing->op));
+        const bool newer = checkpoint != NULL &&
+                           (existing == NULL || checkpoint->op > existing->op);
+        bool adopt = target->rebuild || newer;
         /* A full member whose application already reached the selected
          * checkpoint keeps its state: INSTALL establishes the application
          * boundary before suffix replay, never behind entries a running
@@ -1165,11 +1229,12 @@ static bool snapshot_phase(struct vsr *v)
          * The donor cannot resend entries behind its checkpoint, so that check
          * reads the local copy here rather than in the ordinary chunk
          * comparison. A full member then applies the prefix from its own log,
-         * which begins no later than past what it applied. It must not depend
-         * on the image: a witness can offer a checkpoint whose only image was
-         * lost with its owner. A replica that changes role always rebuilds, so
-         * a promoted witness still installs the image. */
-        if (adopt && !target->rebuild &&
+         * which begins no later than past what it applied, or past its own
+         * checkpoint when it rebuilds. It must not depend on the image: a
+         * witness can offer a checkpoint whose only image was lost with its
+         * owner. A replica that changes role takes the image, so a promoted
+         * witness still installs it. */
+        if (adopt && newer && (!target->rebuild || keeps_history(v)) &&
             (role == VSR_MEMBER_FULL || checkpoint->op > p->stable_commit) &&
             checkpoint->op >= p->readable_begin &&
             checkpoint->op < p->written_end &&
@@ -1183,27 +1248,33 @@ static bool snapshot_phase(struct vsr *v)
                                    checkpoint->op + 1, 1, TAG_ANCHOR_LOAD,
                                    &target->anchor_id);
             }
-            target->anchor = anchor_retained(v, &slot->entry, checkpoint)
+            target->anchor = anchor_retained(&slot->entry, checkpoint)
                                  ? ANCHOR_RETAINED
                                  : ANCHOR_MISSING;
             return true;
         }
-        if (target->anchor == ANCHOR_RETAINED ||
+        if ((target->anchor == ANCHOR_RETAINED && !target->rebuild) ||
             (role == VSR_MEMBER_WITNESS &&
              (checkpoint == NULL || checkpoint->op <= p->stable_commit)))
             adopt = false;
+        /* The replica's own checkpoint, or none at all, stands in for the
+         * selected one when the log holds what lies between them. A newer one
+         * covers an older selected checkpoint too, but never beyond the
+         * selected committed floor. */
+        uint32_t lease = target->lease;
+        uint64_t peer = target->source;
+        if (target->anchor == ANCHOR_RETAINED ||
+            (existing != NULL && v->status.role == VSR_MEMBER_FULL &&
+             (checkpoint == NULL || existing->op > checkpoint->op) &&
+             existing->op <= target->state.committed)) {
+            checkpoint = existing;
+            lease = existing_lease;
+            peer = v->options.replica;
+        }
+        if (adopt && role == VSR_MEMBER_FULL &&
+            application_ahead(v, existing, checkpoint))
+            adopt = false;
         if (adopt) {
-            /* A newer local anchor may cover an older selected checkpoint,
-             * but never beyond the selected committed floor. */
-            uint32_t lease = target->lease;
-            uint64_t peer = target->source;
-            if (existing != NULL && v->status.role == VSR_MEMBER_FULL &&
-                (checkpoint == NULL || existing->op > checkpoint->op) &&
-                existing->op <= target->state.committed) {
-                checkpoint = existing;
-                lease = existing_lease;
-                peer = v->options.replica;
-            }
             int result = vsr_checkpoint_adopt(v, checkpoint, lease, peer, role);
             if (result == VSR_AGAIN)
                 return false;
@@ -1224,6 +1295,8 @@ static bool snapshot_phase(struct vsr *v)
         restart_selection(v);
         return true;
     }
+    if (target->rebuild)
+        transition(v)->rebuilt = true;
     target->next = p->log_begin > target->state.log_begin
                        ? p->log_begin
                        : target->state.log_begin;
@@ -1242,6 +1315,85 @@ static bool snapshot_phase(struct vsr *v)
         return true;
     }
     target->phase = TARGET_FETCH;
+    return true;
+}
+
+/* The next entries to fetch would have to be stored, and there is no room. */
+static bool target_starves(const struct vsr *v)
+{
+    const struct vsr_protocol *p = vsr_protocol_const(v);
+    const struct selected_target *target = &transition_const(v)->target;
+    return target->active && target->phase == TARGET_FETCH &&
+           (target->sequence == 0 || p->safe_sequence >= target->sequence) &&
+           target->next < target->state.log_end &&
+           (target->starved || target->next >= p->written_end) &&
+           vsr_protocol_short(v);
+}
+
+/* Whether a transfer that doesn't fit still applies what it has proven. Only a
+ * CHECK_EPOCH stops that, until its epoch is STEADY here. */
+static bool target_replays(const struct vsr *v)
+{
+    const struct vsr_protocol *p = vsr_protocol_const(v);
+    const struct vsr_log_slot *slot;
+    if (v->status.role != VSR_MEMBER_FULL)
+        return false;
+    if (p->stable_commit < p->desired_commit)
+        return true;
+    if (replayed(v))
+        return false;
+    slot = vsr_protocol_log_find(v, v->status.applied + 1);
+    return p->application_busy || p->results_pending || slot == NULL ||
+           vsr_epochs_apply_allowed(v, &slot->entry);
+}
+
+/* Whether the wait for room ends by itself. A primary elect goes on until its
+ * election timer makes it the next member's turn: a view that ends sooner costs
+ * every member a record. */
+static bool target_gives_up(const struct vsr *v)
+{
+    return target_starves(v) && !target_replays(v) &&
+           !vsr_checkpoint_relief(v) && !vsr_checkpoint_busy(v) &&
+           transition_const(v)->target.goal != TARGET_PRIMARY;
+}
+
+/* A transfer that doesn't fit. Every entry below next is the source's, compared
+ * or vouched for by the retained anchor, so it is committed as far as the source
+ * says. This replica applies it through there and takes a checkpoint of it, and
+ * the fetch then goes on where it stands: past every committed entry, so past
+ * that checkpoint. If that makes no room, or nothing more is committed, the next
+ * round asks how far the source is by then. */
+static bool starve(struct vsr *v)
+{
+    struct vsr_protocol *p = vsr_protocol(v);
+    struct selected_target *target = &transition(v)->target;
+    target->waiting = false;
+    if (v->status.role == VSR_MEMBER_FULL) {
+        uint64_t proven = target->state.committed;
+        if (proven >= target->next)
+            proven = target->next - 1;
+        if (p->desired_commit < proven) {
+            p->desired_commit = proven;
+            p->hard_dirty = true;
+            p->replay = true;
+            return true;
+        }
+        if (!p->replay && !replayed(v)) {
+            p->replay = true;
+            return true;
+        }
+    }
+    if (!target_gives_up(v)) {
+        target->room_at = VSR_NO_DEADLINE;
+        return false;
+    }
+    if (target->room_at == VSR_NO_DEADLINE) {
+        target->room_at = vsr_after(v, v->options.retry_ns);
+        return v->time_set;
+    }
+    if (!expired(v, target->room_at))
+        return false;
+    restart_selection(v);
     return true;
 }
 
@@ -1292,6 +1444,10 @@ static bool fetch_phase(struct vsr *v)
     }
     if (target->load_id != 0)
         return false;
+    if (target_starves(v))
+        return starve(v);
+    target->starved = false;
+    target->room_at = VSR_NO_DEADLINE;
     if (target->waiting && !expired(v, target->retry_at))
         return false;
     /* A refused SEND asked the source nothing, so it cannot count as one more
@@ -1336,17 +1492,6 @@ static bool fetch_phase(struct vsr *v)
     return true;
 }
 
-/* Forget the history a recovery selected and ask for it again once the retry
- * timer expires: every request counts as sent until then. */
-static void repeat_recovery(struct vsr *v)
-{
-    struct vsr_transition *t = transition(v);
-    begin_recovery(v);
-    for (uint32_t i = 0; i < vsr_protocol(v)->current.count; i++)
-        t->peers[i].recovery_sent = true;
-    t->retry_at = vsr_after(v, v->options.retry_ns);
-}
-
 static bool replay_phase(struct vsr *v)
 {
     struct vsr_protocol *p = vsr_protocol(v);
@@ -1356,9 +1501,7 @@ static bool replay_phase(struct vsr *v)
         p->stable_commit < t->committed_floor || p->results_pending ||
         p->application_busy || vsr_checkpoint_busy(v))
         return false;
-    if (v->status.role == VSR_MEMBER_FULL &&
-        (v->status.applied < applied_needed(v) ||
-         p->clients_stored < applied_needed(v)))
+    if (!replayed(v) || vsr_checkpoint_relief(v))
         return false;
     /* The recovered log ends in a RECONFIGURE of this epoch. The boundary may
      * have been committed before the crash, and this replica may have voted in
@@ -1376,7 +1519,7 @@ static bool replay_phase(struct vsr *v)
     if (target->goal == TARGET_RECOVERY && p->proposed_boundary != 0) {
         if (p->proposed_boundary <= p->stable_commit)
             return false;
-        repeat_recovery(v);
+        restart_selection(v);
         return true;
     }
     bool handoff = target->goal == TARGET_EPOCH ||
@@ -1392,6 +1535,7 @@ static bool replay_phase(struct vsr *v)
         p->replay = false;
         clear_target(v);
         t->round = ROUND_NONE;
+        t->rebuilt = false;
         t->warmed = true;
         v->status.state = handoff ? VSR_STATE_TRANSITIONING : VSR_STATE_WARMING;
         return true;
@@ -1432,6 +1576,7 @@ static bool normal_phase(struct vsr *v)
     offer_unreference(v, t->local_offer);
     t->local_offer = VSR_INDEX_NONE;
     t->round = ROUND_NONE;
+    t->rebuilt = false;
     t->start_pending = primary;
     t->ack_pending = !primary;
     for (uint32_t i = 0; i < p->current.count; i++)
@@ -1657,7 +1802,8 @@ static bool recovery_poll(struct vsr *v)
 {
     struct vsr_protocol *p = vsr_protocol(v);
     struct vsr_transition *t = transition(v);
-    if (t->target.active || t->round != ROUND_RECOVERY || !hard_safe(v))
+    if (t->target.active || t->round != ROUND_RECOVERY || !hard_safe(v) ||
+        round_pauses(v))
         return false;
     uint32_t count = 0;
     for (uint32_t i = 0; i < p->current.count; i++)
@@ -1701,7 +1847,7 @@ static bool discovery_poll(struct vsr *v)
          t->round != ROUND_EPOCH) ||
         (!hard_safe(v) && !t->uninitialized_hint))
         return false;
-    if (t->discovery_waiting && !expired(v, t->retry_at))
+    if (round_pauses(v) || (t->discovery_waiting && !expired(v, t->retry_at)))
         return false;
     /* The donor rotates only when the request can go out: a refused SEND has
      * not asked the next one anything. */
@@ -1757,7 +1903,8 @@ static bool warm_poll(struct vsr *v)
 
 /* The round's retry timer counts while its poll would resend: the hard state
  * lets the round talk, nothing is selected yet, and, for a discovery, whose
- * retry is one SEND, a request is out and another could be issued. */
+ * retry is one SEND, a request is out or the round pauses, and another could be
+ * issued. */
 static bool round_retries(const struct vsr *v)
 {
     const struct vsr_transition *t = transition_const(v);
@@ -1770,7 +1917,7 @@ static bool round_retries(const struct vsr *v)
     case ROUND_CATCHUP:
     case ROUND_WARM:
     case ROUND_EPOCH:
-        return t->discovery_waiting &&
+        return (t->discovery_waiting || t->pausing) &&
                (hard_safe(v) || t->uninitialized_hint) &&
                vsr_operation_available(v, VSR_OP_SEND, 0);
     default:
@@ -1850,9 +1997,9 @@ static bool boot_restore_poll(struct vsr *v)
         return false;
     if (vsr_checkpoint_adoption_status(v) != VSR_OK)
         return false;
-    if (v->status.role == VSR_MEMBER_FULL &&
-        (v->status.applied < applied_needed(v) ||
-         p->clients_stored < applied_needed(v)))
+    /* A start that went on with a full log would eat what the host keeps for a
+     * checkpoint, and after enough of them none would fit. */
+    if (!replayed(v) || vsr_checkpoint_relief(v))
         return false;
     /* A durable restart preserves an uncommitted suffix. Its final entry can
      * fence all later proposals even though committed replay never loads it.
@@ -1885,7 +2032,8 @@ bool vsr_transition_poll(struct vsr *v)
      * intents when the host supplies its clock, including already sent fetches. */
     if (v->time_set) {
         if (t->round != ROUND_NONE && t->retry_at == VSR_NO_DEADLINE)
-            t->retry_at = v->now;
+            t->retry_at =
+                t->pausing ? vsr_after(v, v->options.retry_ns) : v->now;
         if ((t->round == ROUND_VIEW || t->round == ROUND_CATCHUP) &&
             t->election_at == VSR_NO_DEADLINE)
             t->election_at = vsr_after(v, v->options.view_timeout_ns);
@@ -2110,6 +2258,9 @@ static bool receive_normal_gap(struct vsr *v, const struct vsr_message *message)
             ? message->number >= p->log_end
             : ((const struct vsr_prepare *)message->body)->batch.entries[0].op >
                   p->log_end;
+    /* Entries this replica dropped for lack of room are no gap while the
+     * primary still sends them again. */
+    gap = gap && !vsr_protocol_cut(v);
     if (message->view > v->status.view || gap ||
         v->status.state != VSR_STATE_NORMAL) {
         bool new_round =
@@ -2310,7 +2461,7 @@ void vsr_transition_complete(struct vsr *v, struct vsr_operation *operation,
         const struct vsr_entry *entries = loaded->items;
         target->anchor =
             loaded->count == 1 &&
-                    anchor_retained(v, &entries[0], target->state.checkpoint)
+                    anchor_retained(&entries[0], target->state.checkpoint)
                 ? ANCHOR_RETAINED
                 : ANCHOR_MISSING;
     } else if (tag == TAG_COMPARE_LOAD &&
@@ -2368,6 +2519,7 @@ uint64_t vsr_transition_deadline(const struct vsr *v)
     earliest(&result, t->target.retry_at,
              t->target.active && t->target.waiting &&
                  vsr_operation_available(v, VSR_OP_SEND, 0));
+    earliest(&result, t->target.room_at, target_gives_up(v));
     earliest(&result, t->warm_at, warm_idle(v) && hard_safe(v));
     for (uint32_t i = 0; i < v->options.limits.transfers; i++) {
         const struct retained_offer *offer = &t->offers[i];
@@ -2478,10 +2630,22 @@ bool vsr_transition_apply_allowed(const struct vsr *v)
 {
     const struct vsr_transition *t = transition_const(v);
     if (t->target.active)
-        return t->target.phase >= TARGET_REPLAY;
+        return t->target.phase >= TARGET_REPLAY || target_starves(v);
     if (t->boot_restore)
         return t->boot_snapshot_started && !vsr_checkpoint_busy(v);
     return true;
+}
+
+bool vsr_transition_capture_allowed(const struct vsr *v)
+{
+    const struct vsr_transition *t = transition_const(v);
+    if (t->target.active)
+        return t->target.phase == TARGET_REPLAY
+                   ? replayed(v)
+                   : target_starves(v) && !target_replays(v);
+    if (t->boot_restore && !t->boot_snapshot_started)
+        return false;
+    return v->status.state == VSR_STATE_NORMAL || replayed(v);
 }
 
 uint64_t vsr_transition_min_sequence(const struct vsr *v)
@@ -2517,7 +2681,7 @@ bool vsr_transition_epoch_fence(struct vsr *v)
     vsr_protocol_hard(v, &t->old_hard);
     t->old_hard.state = VSR_HARD_RECOVERING;
     t->old_hard.committed = p->stable_commit;
-    copy_epoch(&t->old_epoch, &p->epoch);
+    vsr_epoch_copy(&t->old_epoch, &p->epoch);
     t->old_hard.epoch = &t->old_epoch.epoch;
     struct vsr_change change = {VSR_STORE_HARD_STATE, 1, 0, &t->old_hard};
     if (!vsr_protocol_store(v, &change, 1, NULL, 0, p->written_end,
@@ -2551,10 +2715,24 @@ bool vsr_transition_epoch(struct vsr *v, uint64_t peer, uint64_t boundary)
     return true;
 }
 
-bool vsr_transition_busy(const struct vsr *v)
+bool vsr_transition_installing(const struct vsr *v)
 {
     const struct vsr_transition *t = transition_const(v);
-    return t->target.active || t->boot_restore || t->round != ROUND_NONE;
+    return t->target.active || t->boot_restore;
+}
+
+bool vsr_transition_busy(const struct vsr *v)
+{
+    return vsr_transition_installing(v) ||
+           transition_const(v)->round != ROUND_NONE;
+}
+
+bool vsr_transition_storing(const struct vsr *v)
+{
+    const struct selected_target *target = &transition_const(v)->target;
+    return target->active &&
+           (target->phase == TARGET_COMPARE || target->phase == TARGET_APPEND ||
+            target->compare_id != 0);
 }
 
 bool vsr_transition_recovery_owed(const struct vsr *v)
@@ -2572,6 +2750,7 @@ void vsr_transition_epoch_entered(struct vsr *v)
      * floor survives because positions continue across the boundary. */
     reset_round(v);
     t->round = ROUND_NONE;
+    t->rebuilt = false;
     t->highest_view = 0;
     t->retry_at = VSR_NO_DEADLINE;
     t->election_at = VSR_NO_DEADLINE;

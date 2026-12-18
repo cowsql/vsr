@@ -240,8 +240,8 @@ input, finds nothing to do.
    For a completion it also compares the result with the issued operation.
    A result that is well formed but contradicts the operation sets a
    failure code instead of an error.
-3. TIME may not go backwards. After STOP, only TIME, COMPLETE and STOP are
-   accepted. A lease ID already live, even one queued for release, is
+3. TIME may not go backwards. After STOP, only TIME, COMPLETE, STOP, ROOM and
+   CLIENT_ROOM are accepted. A lease ID already live, even one queued for release, is
    `VSR_EINVAL`.
 4. An event with data takes a lease slot. A completion uses the slot its
    operation reserved; if it carries more bytes than reserved, the result
@@ -281,7 +281,7 @@ public contract ([docs/vsr-api.md](../../vsr-api.md) "Application
 operations and failures"). CORRUPT from any snapshot operation is
 `VSR_FAILURE_SNAPSHOT`. Otherwise, any non-OK STORE or SYNC is
 `VSR_FAILURE_STORAGE`; any non-OK APPLY or INSTALL is
-`VSR_FAILURE_APPLICATION`; any non-OK SNAPSHOT_SYNC is
+`VSR_FAILURE_APPLICATION`; any non-OK SNAPSHOT_SYNC but RETRY is
 `VSR_FAILURE_SNAPSHOT`. LOAD fails storage on CORRUPT, FAILED or CANCELLED,
 and RECLAIM on CORRUPT. REFUSED is `VSR_FAILURE_IDENTITY` for the RECOVERY
 load; admission takes it as FAILED for any other operation. Every other
@@ -383,9 +383,11 @@ them too. Checks on `uint64_t` values are written inline: the planner's
 payload sums fail with `VSR_ELIMIT`, and the operation generation and the
 clock fail with `VSR_FAILURE_EXHAUSTED`.
 
-### Logical equality and membership lookups
+### Logical equality, copies and membership lookups
 
-`src/objects.h` and `src/objects.c` compare validated objects. IDs,
+`src/objects.h` and `src/objects.c` compare validated objects, and copy a
+membership or an epoch into the fixed records of `src/shapes.h`, whose
+pointers then aim into the copy. IDs,
 request IDs, nonces and revisions compare by their fields. Blobs compare by
 size, then byte by byte across span boundaries; this relies on validation,
 which admits no empty span. Memberships compare by epoch, count, faults and
@@ -408,7 +410,7 @@ calls the `vsr_extension_*` hooks, and each hook fans out in a fixed order:
 
 | Hook | What it does |
 | --- | --- |
-| event | A MESSAGE in STARTING is consumed and ignored. Otherwise epochs, then transition, then checkpoint, then reads may claim the event; checkpoint claims the CHECKPOINT event and the CHECKPOINT message. An unclaimed event goes on to the protocol's normal path. |
+| event | A MESSAGE in STARTING is consumed and ignored. Otherwise epochs, then transition, then checkpoint, then reads may claim the event; checkpoint claims the CHECKPOINT event and the CHECKPOINT message. An unclaimed event, ROOM and CLIENT_ROOM among them, goes on to the protocol's normal path. |
 | poll | epochs, transition, checkpoint, reads; the first that makes a transition ends the poll |
 | complete | by tag: below 512 transition, below 768 checkpoint, below 1024 epochs, otherwise reads |
 | deadline | the earliest of the four modules' deadlines |
@@ -429,7 +431,7 @@ route, apply, network, cache eviction and reclaim steps
 
 | File | Role | Design |
 | --- | --- | --- |
-| `src/core.c`, `src/owned.c`, `src/objects.c`, `src/checked.c`, `src/extension.c`, `src/shapes.h` | runtime, descriptor copies, equality, checked sizes, module table, fixed storage records | this doc |
+| `src/core.c`, `src/owned.c`, `src/objects.c`, `src/checked.c`, `src/extension.c`, `src/shapes.h` | runtime, descriptor copies, equality and fixed copies, checked sizes, module table, fixed storage records | this doc |
 | `src/validate.c` | validation of options and of every input graph | [validate.md](validate.md) |
 | `src/protocol.c` | boot, normal replication, client table and request routes, store transactions and SYNC, log cache, APPLY, RECLAIM | [replication.md](replication.md), [log.md](log.md), [requests.md](requests.md) |
 | `src/transition.c` | view change, recovery, warm-up, catch-up and state transfer, log offers | [transition.md](transition.md), [transfer.md](transfer.md) |
@@ -445,7 +447,7 @@ through `extension.c`. Epoch announcements go to `epochs.c`. View change,
 recovery and transfer messages go to `transition.c`, which also drops
 messages that fail its cluster, epoch, sender and view screens. Checkpoint
 hints and messages go to `checkpoint.c`, and read barriers and read probes
-to `reads.c`. What is left (TIME, client requests, and the PREPARE,
+to `reads.c`. What is left (TIME, room, client requests, and the PREPARE,
 PREPARE_OK and COMMIT messages that pass those screens) is the normal path
 in `protocol.c`. Each poll then lets one owner make one transition, and
 each transition emits operations through the runtime. Each completion

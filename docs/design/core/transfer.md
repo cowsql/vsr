@@ -2,7 +2,7 @@
 
 Covers: nothing; [transition.md](transition.md) covers the module's files and links this doc.
 Contract: `include/vsr.h`; docs/protocol.md "Preparation and view change", "Restart and persistence", "Checkpoints and immutable offers"; docs/vsr-api.md "Log and checkpoint transfer"
-Tests: `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/transfer_audit.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/view_change_minimum.c`, `tests/integration/view_change_edges.c`, `tests/regression/held_store_deadline.c`, `tests/regression/witness_recovery.c`
+Tests: `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/transfer_audit.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/view_change_minimum.c`, `tests/integration/view_change_edges.c`, `tests/regression/held_store_deadline.c`, `tests/regression/witness_recovery.c`, `tests/regression/restart_without_refill.c`, `tests/integration/full_log.c`
 
 ## Purpose
 
@@ -32,7 +32,7 @@ epoch (`ROUND_EPOCH`).
 
 | Round | Started by | Peer, then on each retry | Goal | Rebuild |
 | --- | --- | --- | --- | --- |
-| catch-up | a PREPARE or COMMIT of a higher view, past the log end, or received outside NORMAL; a restarted backup or catch-up target | the primary, on every retry | `TARGET_CATCHUP` | no |
+| catch-up | a PREPARE or COMMIT of a higher view, past the log end (unless for lack of room, [decisions/dropped-entries-are-no-gap](../decisions/dropped-entries-are-no-gap.md)), or received outside NORMAL; a restarted backup or catch-up target | the primary, on every retry | `TARGET_CATCHUP` | no |
 | warm-up | a learner's boot, a boot with no store that cannot recover, `warm_poll`, a restarted warm-up target | the primary, then the current group's full members in turn | `TARGET_WARM` | until `warmed` |
 | epoch | the epoch module, a restarted epoch target | the given peer, then full members of both groups in turn | `TARGET_EPOCH` | yes |
 
@@ -81,15 +81,17 @@ epoch (`ROUND_EPOCH`).
 | --- | --- | --- | --- |
 | drain | no store in flight, application idle, no results pending, no log load | drops proposals past `written_end` not yet issued to the store, answering their routes NOT_PRIMARY; truncates nothing stored ([decisions/transfer-keeps-suffix](../decisions/transfer-keeps-suffix.md)) | snapshot |
 | snapshot | the checkpoint module | adopts a checkpoint if needed, then sets the fetch cursor | fetch |
-| fetch | the previous store safe; one fetch or load at a time | requests the next chunk; at the selected log end truncates any longer local tail, then sets the target commitment and turns replay on | compare, or replay |
+| fetch | the previous store safe; one fetch or load at a time | requests the next chunk if it may fit; at the selected log end truncates any longer local tail, then sets the target commitment and turns replay on | compare, or replay |
 | compare | an outstanding comparison load | compares the chunk with the local log | append |
-| append | the previous store safe | stores the chunk from its first differing entry | fetch |
-| replay | hard state safe, the selected log stable, the floor stable, application, results and checkpoint idle, a full member's application and stored client results through `applied_needed` | persists NORMAL with `last_normal_view = view`, or ends a warm-up or handoff | normal, or none |
+| append | the previous store safe | stores the chunk from its first differing entry, as far as there is room | fetch |
+| replay | hard state safe, the selected log stable, the floor stable, application, results and checkpoint idle, a full member's application and stored client results through `applied_needed`, and its checkpoint when it is short of room | persists NORMAL with `last_normal_view = view`, or ends a warm-up or handoff | normal, or none |
 | normal | that store safe | ends the round, releasing the best and local offers; marks START_VIEW (primary) or PREPARE_OK (others) pending; turns replay off; calls `vsr_protocol_normal` | none |
 
 **Snapshot.** The target adopts the offer's checkpoint when it is
 rebuilding, or when the checkpoint is newer than the local published one.
-These exceptions apply:
+A checkpoint names the epoch it was taken in, so the entry it closes with is
+known by its op, view and epoch, whatever epoch the replica is in now
+(`anchor_retained`). These exceptions apply:
 
 - Unless rebuilding, a full member whose application has already applied
   the checkpoint's op keeps its state; INSTALL never moves the application
@@ -98,15 +100,25 @@ These exceptions apply:
   checkpoint is at or below its `stable_commit`.
 - Unless rebuilding, a replica that adopts in the role it already has (so not
   a promoted witness) keeps its prefix when it holds the very entry the
-  checkpoint closes with (same op, view and epoch, the
-  previous group's epoch when the checkpoint is the boundary:
-  `anchor_retained`). It looks for that entry only when it lies in its
+  checkpoint closes with. It looks for that entry only when it lies in its
   readable written log (`readable_begin <= op < written_end`), from the
   cache or with one anchor LOAD; a NOT_FOUND, or a load returning other
   than that one entry, counts as not held. A full member then applies the
   prefix from its own log. It must not depend on the image, whose only copy
   may have been lost with its owner
   (decisions/witness-recovers-after-full-members).
+- A recovery of a full member in a STEADY epoch that holds that entry goes back to
+  its own checkpoint instead of the offered newer one, or to genesis if it has
+  none, and replays its own log (`keeps_history`). It needs that checkpoint's
+  image held and on media, or a log that begins at op 1
+  (`vsr_checkpoint_rebuilds`). So it issues no RESTORE, which would drop the
+  client records of results that the log holds
+  ([decisions/replay-keeps-stored-results](../decisions/replay-keeps-stored-results.md)).
+- A rebuilding target installs nothing on an application that already runs on
+  from the replica's own checkpoint, or from genesis, and has reached what it
+  would install (`application_ahead`). That holds in a further round of the same
+  recovery, warm-up or epoch transfer (`rebuilt`), and in a recovery that may keep
+  its own history as above. The first round of a handoff installs.
 - On a full member, a newer local checkpoint at or below the selected
   committed position replaces an older or absent selected one.
 - In an epoch transfer or a recovery, a replica that is a full member of
@@ -153,6 +165,36 @@ into the cache when it has room, and a RECONFIGURE of the current epoch
 anywhere in the chunk, the matching entries included, sets
 `proposed_boundary`.
 
+An append takes only as many entries as there is room for, those that replace
+local ones included, and drops the rest of the chunk. `next` moves past what it
+stored.
+
+**No room.** While the host has no room for another entry and the next ones would
+have to be stored (`target_starves`), the fetch phase asks for nothing
+([decisions/full-log-takes-a-checkpoint](../decisions/full-log-takes-a-checkpoint.md)).
+A full member replays what it has proven and captures that (`starve`). Every
+entry below the cursor was compared with the source's or is vouched for by the
+retained anchor, so the replica raises its commitment to the lesser of the
+selected one and the last op before the cursor, whatever the target's goal.
+Once that hard state is safe, the application runs through it, and a checkpoint
+follows if something is applied since the last one. No chunk is held meanwhile,
+and the cursor lies past `stable_commit`, so past what the checkpoint covers:
+TRIM moves the log's beginning at most up to it. Once the host reports room the
+application is fenced again and the fetch goes on where it stood.
+
+With nothing more to replay or to capture and still no room, the phase waits
+`retry_ns` (`room_at`) and restarts selection: the next offer tells how much more
+the source has committed. A primary target waits on for its election timer. One
+entry can stop the replay, a CHECK_EPOCH of an epoch that isn't STEADY here
+([epochs.md](epochs.md)). In a handoff the next round then finds a newer
+checkpoint of a donor and adopts it.
+
+With nothing to apply or capture either, the log holds only uncommitted
+entries. Between two chunks, with nothing out, the replica stores that tail
+again at the log's end, a piece at a time, so that the slots behind it free
+(decisions/uncommitted-tail-moves); the host then reports room for the entries
+the fetch lacks.
+
 **The election timer.** A catch-up and a backup's transfer after START_VIEW
 follow a primary that may be healthy, so progress renews their election
 timer, and only a transfer that has stopped moves the group to the next
@@ -173,13 +215,23 @@ the checkpoint module's, so it counts as the replica's own work.
 
 A catch-up or backup target that restarts selection, after
 STATE_UNAVAILABLE or a failed adoption, begins a new catch-up, whose timer
-starts afresh like any other's.
+starts afresh like any other's. While that catch-up waits to ask, no request
+is out, so the primary's heartbeats renew the timer.
 
 **Restarting selection.** `restart_selection` restarts the round that made
 the target: the next view for a primary target, a new recovery for a
 recovery target, a catch-up discovery at the primary for a backup or
 catch-up target, a warm-up for a warm-up target, or the epoch transfer at
 the next donor.
+
+But for the next view, which is another member's turn and starts at once, the
+new round asks nobody before `retry_ns` has passed (`pause_round`). What refused
+the selected history, a peer or the host's FETCH or SNAPSHOT_SYNC, is likely to
+refuse it again at once, and a round costs every member it asks a reply. One rule holds for every
+failure: STATE_UNAVAILABLE, an adoption that failed, entries that don't fit, an
+epoch or warm-up donor given up, and a recovery that must run again because its log ends in an undecided
+boundary. A round that fails over and over stores nothing new either
+([decisions/unchanged-hard-state-not-stored](../decisions/unchanged-hard-state-not-stored.md)).
 
 ### Offers and the fetch server
 
@@ -229,10 +281,20 @@ The fetch server (`receive_fetch`, `server_poll`):
 
 - A new primary's own transfer that outlasts `view_timeout_ns` starts the
   next view, however much it has progressed.
-- Nothing bounds how often a catch-up restarts selection. A primary that
+- Nothing bounds how many times a catch-up restarts selection, once in
+  `retry_ns` at most. A primary that
   answers every discovery but refuses every range with STATE_UNAVAILABLE, or
   whose checkpoint never installs, keeps the replica in its view, catching
   up, for as long as it goes on.
+- A transfer whose log is full of entries that its source hasn't committed
+  either asks again, after `retry_ns` each time, until the source has. It may
+  take a checkpoint for each part that the source commits meanwhile
+  ([open/transfer-checkpoints-unbounded](../open/transfer-checkpoints-unbounded.md)).
+  If the source needs this member to commit them, the member moves its tail
+  and then has room for what it lacks
+  ([decisions/uncommitted-tail-moves](../decisions/uncommitted-tail-moves.md)).
+  A tail it can't read doesn't move
+  ([open/store-views-fill-log](../open/store-views-fill-log.md)).
 - A replica in a handoff refuses every fetch until it holds the history through
   the boundary. No completion or deadline lifts that refusal, so a host that
   hands over messages in order strands the replica

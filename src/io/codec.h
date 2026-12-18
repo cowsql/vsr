@@ -103,6 +103,18 @@ int vsr_io_codec_frame_limit(const struct vsr_limits *limits, uint64_t *bytes);
  * each with a two-membership epoch and manifest_bytes, and an IDENTITY.
  */
 int vsr_io_codec_record_limit(const struct vsr_limits *limits, uint64_t *bytes);
+/* The bytes of the log's kinds of records at the worst, not padded to a block
+ * (decisions/log-room): `fixed`, what any record without entries, results and
+ * manifests fits; `entry`, with the largest entry besides, a command or a
+ * membership; `result`, with a client's result besides. A record with several
+ * entries or results takes no more than one for each. */
+struct vsr_io_codec_record_costs {
+    uint64_t fixed;
+    uint64_t entry;
+    uint64_t result;
+};
+int vsr_io_codec_record_costs(const struct vsr_limits *limits,
+                              struct vsr_io_codec_record_costs *costs);
 /* Meaningful bytes of the largest segment header (state included). */
 int vsr_io_codec_segment_limit(const struct vsr_limits *limits, size_t *bytes);
 

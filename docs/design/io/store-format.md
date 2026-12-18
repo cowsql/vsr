@@ -102,10 +102,8 @@ continues the CRC of the bytes before it.
 - **Slots.** The file holds `(size − 2 × block_bytes) / segment_bytes`
   slots. Creation allocates `segments` of them. Growth adds one slot at a
   time by FALLOCATE, up to `max_segments`, and then writes a superblock
-  naming it (decisions/files-only-store). A failed growth FALLOCATE fences
-  the store under either `on_write_error`
-  (open/store-growth-failure-fences). In memory-only mode a new slot is a
-  table entry past the file, with no FALLOCATE and no superblock.
+  naming it (decisions/files-only-store). Either is made again when it fails
+  ([store.md](store.md) "Failed operations of a running store").
 - **Segments.** Segments are numbered from 1 and a number is never reused.
   The next number is one above the greatest the store has seen. A segment
   occupies one slot, and a freed slot takes a later segment.
@@ -166,10 +164,13 @@ file's current slot count, the current start segment and the store's
 - after a slot frees, naming the new start segment (see "Freeing");
 - for the idle floor (decisions/durable-floor): `flush_interval_ns` (100 ms
   when zero) after `durable` rises above the floor last written, if no
-  record was packed since its last rise.
+  record was packed since its last rise;
+- after a failed flush, when one was written since the last good flush: the
+  new one goes into the same copy, since the other copy is the one on media
+  (decisions/failed-flush-writes-again).
 
-The store never writes a superblock per transaction, and it writes none
-once a write error has put it in memory-only mode.
+A superblock write that failed goes out again with the same bytes, into the
+same copy. The store never writes a superblock per transaction.
 
 **The run.** `vsr_io_store_open` starts at run 1, which creation writes.
 Recovery takes the recovered superblock's run plus one and writes that
@@ -507,6 +508,8 @@ it with `FAILED`.
    - A record the chain takes goes to the indexes through `index_apply`,
      the function a STORE uses (decisions/index-apply). The log is damaged
      when valid bytes contradict it, and refused when an index is full.
+     An APPEND of held entries fills in an op whose older record was in a
+     freed slot; the clients' retained entries are then rebuilt in op order.
    - After each such record the store names no older revision. It clears the
      op ring below `log_begin` and drops the versions, as a RECLAIM of the
      record's sequence would (decisions/truncate-waits-for-versions). Ops
@@ -599,8 +602,9 @@ A fence during recovery releases the slab when that read completes.
 
 **The floor.** `vsr_io_store_free_floor` is the minimum of these terms:
 
-- the sequence of the first op from `retained_begin` that has an entry, or
-  `readable + 1` when there is none (decisions/retained-begin);
+- the least sequence of the ops from `retained_begin` that have an entry, or
+  `readable + 1` when there is none (decisions/retained-begin). Past the
+  last op an APPEND stored again, sequences rise, so the first one ends it;
 - the `appended` sequence of every version a TRUNCATE replaced and the
   store still keeps;
 - `reclaimed`, the RECLAIM revision as far as it applies;
@@ -619,18 +623,15 @@ Two of the terms count as of the sequence on media, which is `flushed`, or
   base above it waits in `client_base_pending`, except that a change that
   lowers the base lowers the term at once.
 
-In memory-only mode nothing is written any more, so every term applies at
-once (`media_sequence`).
-
 **A slot frees** (`vsr_io_store_free_segments`) when all of these hold:
 
 - it is SEALED and its `last_sequence` is below the floor;
 - every byte packed into it is written;
 - no queued LOAD of the log, hot or cold, reads from it.
 
-The store tries to free slots when a STORE needs one and whenever
-`reclaim_apply` runs: at a RECLAIM, a flush's completion, an O_DSYNC
-write's completion and a write error. A freed slot's extents die, so
+The store tries to free slots when a STORE needs one, at every poll, and
+whenever `reclaim_apply` runs: at a RECLAIM, a flush's completion and an O_DSYNC
+write's completion. A freed slot's extents die, so
 `vsr_io_store_hot` no longer answers for its file range. The start segment
 becomes the live segment with the smallest number, and a superblock write
 becomes due.
@@ -643,23 +644,23 @@ the free is on media:
 - In FDATASYNC mode it is then FLUSHING, until a flush issued after that
   completion completes. The store asks for that flush itself, without
   waiting for a SYNC's target, and a flush already in flight at the
-  completion does not count.
-- With O_DSYNC the slot is FREE when the write completes. In memory-only
-  mode it is FREE at once, and the write error that enters that mode frees
-  every FREEING and FLUSHING slot.
+  completion does not count. When the flush fails, the superblock may be
+  lost: the slot is FREEING again, and waits for the one written again.
+- With O_DSYNC the slot is FREE when the write completes.
 
 **A STORE that needs a slot** tries each of these in turn:
 
 1. Free slots.
-2. In memory-only mode, take a table slot beyond the file.
-3. Grow the file by one slot.
-4. Hold, while a growth is under way, a slot is FREEING or FLUSHING, or
-   a floor term waits for the media. In that last case, when
-   `written > flushed`, it asks for a flush.
+2. Grow the file by one slot.
+3. Hold, while anything under way can free a slot (`slot_coming`): a growth,
+   a slot that is FREEING or FLUSHING, a floor term that waits for the media,
+   or a capture, a queued load or unwritten bytes that keep a SEALED slot no
+   revision needs. For a floor term, when `written > flushed`, it asks for a
+   flush.
 
-When none of these can help, the STORE fails `FAILED` and the store
-fences. It fails so even when a capture or a queued load is what keeps the
-slot (open/store-slot-fail-transient-holds).
+When none of these can help, the STORE fails `FAILED` and the store fences. In
+normal work none comes to that: the store keeps room for a checkpoint, and grows
+ahead of need ([store-room.md](store-room.md)).
 
 ## Edges
 
@@ -687,28 +688,24 @@ slot (open/store-slot-fail-transient-holds).
 
 - **During an open**, [store-open.md](store-open.md) says what each failure
   does: "Refusals", "Damage" and "Shortages and errors".
-- **A failed growth FALLOCATE** once the store is READY fences with
-  `FAILED`.
+- **A failed write, flush or growth** once the store is READY is made again
+  until it succeeds ([store.md](store.md) "Failed operations of a
+  running store"). A short superblock write is a failed one like a negative one.
 - **A torn tail** is not an error. A bad record above F ends the chain,
   and the transactions in it were never acknowledged durable.
-- **A write error** once the store is READY fences under
-  `VSR_IO_WRITE_ERROR_FENCE`. Under `VSR_IO_WRITE_ERROR_CONTINUE` it puts
-  the store in memory-only mode: no further writes, no superblock, and
-  freeing as described above. A short superblock write is a write error
-  like a negative one (decisions/no-split-writes).
 
 ## Tests
 
 - `tests/unit/store.c` drives the store over an in-memory disk model. The
   model checks O_DIRECT alignment, asserts that no segment block is
-  written twice, and can tear or lose writes and invert a byte a read
+  given other bytes, and can tear or lose writes and invert a byte a read
   returns. It knows the names `log` and `log.tmp`, and which of them are on
   media.
   - Creation: `test_create` (the records and their order, in both sync
     modes), `test_create_failures` (each record failed in turn with an
-    error that is no shortage, under both policies), `test_create_crash` (a crash after each record issued and
-    completed, losing what no flush covers, with the name changes kept and
-    lost), `test_create_leftover` (a `log.tmp` of an earlier crash) and
+    error that is no shortage), `test_create_crash` (a crash after each
+    record issued and completed, losing what no flush covers, with the name
+    changes kept and lost), `test_create_leftover` (a `log.tmp` of an earlier crash) and
     `test_recover_missing`.
   - Opening: `test_open_existing`, `test_create_two_slots`,
     `test_open_no_slot`, and the directory's FSYNC that ends every recovery
@@ -720,7 +717,7 @@ slot (open/store-slot-fail-transient-holds).
     `test_state_headers`, and the `test_short_superblock_*` cases.
   - Freeing: `test_free_segments`, `test_freeing_flush`,
     `test_reclaim_media`, `test_review_freeing_dirty`,
-    `test_review_memory_only_free`.
+    `test_freeing_flush_again`, `test_store_waits_for_slot`.
   - Recovery: `test_recover_prefixes` (every prefix of a scripted log with
     segments, wraps, growth and freeing, compared with the pre-crash
     indexes, then more STOREs and a second recovery), `test_recover_torn`,
@@ -730,8 +727,9 @@ slot (open/store-slot-fail-transient-holds).
     The `test_review_*` cases add crashes during recovery, unreplayed ops, scan gaps, the successor rules, header
     floors and short files.
 - `tests/fuzzy/recovery.c` runs the same harness's random walk under
-  libFuzzer. It builds logs through STOREs, SYNCs, RECLAIMs, LOADs and
-  crashes with torn writes, lost blocks or flipped bytes. It compares each
+  libFuzzer. It builds logs through STOREs, SYNCs, RECLAIMs, LOADs, writes,
+  flushes and growths that fail, and crashes with torn writes, lost blocks or
+  flipped bytes. It compares each
   recovery's verdict with an independent reading of the raw image.
 - `tests/integration/crash_points.c` crashes a real replica at every
   record of its engine, creation, checkpoints and a fetch included. Each
@@ -745,15 +743,13 @@ slot (open/store-slot-fail-transient-holds).
 - Recovery reads every slot of the file, not just the live data
   (open/store-recovery-reads-whole-log).
 - The log is a file, never a block device (open/store-block-devices).
-- A failed growth FALLOCATE fences the store even under
-  `VSR_IO_WRITE_ERROR_CONTINUE` (open/store-growth-failure-fences).
 - A foreign base file may lack a record freed under the previous base
   (open/store-foreign-base-uncovered-record).
 - The client-table merge compares an equal request number by its op only
   (open/store-client-equal-number-op-only).
-- A RECLAIM far ahead of the SYNCs makes the store flush for slots
-  (open/store-reclaim-flush-cadence).
-- A log that fills between two checkpoints fails the replica, and so does
-  every later start (open/store-full-log-fails-every-start).
+- A RECLAIM far ahead of the SYNCs is flushed for only once the log has no
+  room (open/store-reclaim-flush-cadence).
+- Records of a member that can't take a checkpoint or move its tail can
+  still fill its log (open/store-views-fill-log).
 - Media corruption of the last flushed records, before their floor reaches
   the media, reads as a torn tail (the residual of decisions/durable-floor).

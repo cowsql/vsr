@@ -92,9 +92,9 @@ The H, S, W, E, F and X oracles that this doc cites are in
 | Integration, core | `INTEGRATION_TESTS` over the in-memory host | `memory_cluster` | H1 to H11 |
 | Integration, API | `api_contract`; `libheader.a` | none | its own checks; compilation |
 | Integration, I/O | `uring_smoke`, `uring_refusals`, `executor_conformance` | `faulty_executor` | its own checks; E1 to E3 |
-| I/O world | `engine`, `streams`, `snapshots`, `crash_points`, `restart`, `uring_faults`; `regression/compare_load_order` | `io_world` | W1 to W7 |
+| I/O world | `engine`, `streams`, `snapshots`, `crash_points`, `restart`, `log_room`, `full_disk`, `uring_faults`; `regression/compare_load_order` | `io_world` | W1 to W8 |
 | Regression | `REGRESSION_TESTS`, `tests/regression/` | `memory_cluster`, `io_world` or none | the harness's, plus the test's own |
-| Seeded scheduler | `FUZZY_TESTS`: `cluster`, `cluster_extended`, `cluster_late_votes`, `cluster_late_membership` | `tests/fuzzy/scenario.c` over `memory_cluster` | H1 to H11, S1 to S7 |
+| Seeded scheduler | `FUZZY_TESTS`: `cluster`, `cluster_extended`, `cluster_late_votes`, `cluster_late_membership`, `cluster_room` | `tests/fuzzy/scenario.c` over `memory_cluster` | H1 to H11, S1 to S7 |
 | libFuzzer | `make fuzz`: `checked`, `validation`, `cluster_fuzz`, `frame`, `entry`, `recovery` | libFuzzer | F1 to F6 |
 | Benchmark | `make benchmark`: `tests/benchmark/core` | `memory_cluster` | H1 to H11, untimed; no thresholds |
 | Examples | `examples/*` in `TESTS` | `memory_cluster`, `examples/kv.c` | H1 to H11, X1 |
@@ -104,9 +104,9 @@ against a double: the core's runtime against a small protocol double
 (`tests/unit/runtime.c`), the read rounds without transport or storage, the
 link and stream planners in an in-memory world of modelled sockets that the
 test drives as engine and kernel (`tests/unit/link.c`, copied by
-`tests/unit/stream.c`), the store over a disk model that checks alignment,
-never rewrites a block and tears writes at block boundaries
-(`tests/unit/store.c`), and the snapshot module over a directory model whose
+`tests/unit/stream.c`), the store over a disk model that checks alignment and
+that no block gets other bytes, tears writes at block boundaries, and drops
+what a failed flush was to cover (`tests/unit/store.c`), and the snapshot module over a directory model whose
 crash keeps only what was synced (`tests/unit/snapshot.c`).
 `tests/unit/store` also runs twelve seeded walks of the store
 (`tests/README.md`), the walk `tests/fuzzy/recovery` drives from fuzz
@@ -159,10 +159,11 @@ RETRY whenever its destination is dead, and once in 32 otherwise; the fair
 runs of `mem_cluster_run`, in the warm start and the liveness check,
 complete every SEND OK. Every command it submits is 32 bytes in two spans.
 The profile flags of `tests/README.md` add warm starts, minimum budgets,
-partitions, harsh crashes, I/O faults, membership changes, reads and late
-votes. `make check` runs `cluster` (32 seeds, profile 0), `cluster_extended`
-(16 seeds, profile 93), `cluster_late_votes` (16 seeds, profile 128) and
-`cluster_late_membership` (5 seeds, profile 160), each 600 steps; "Campaigns"
+partitions, harsh crashes, I/O faults, membership changes, reads, late
+votes, stores short of room and logs that fill up. `make check` runs `cluster` (32 seeds, profile
+0), `cluster_extended` (16 seeds, profile 93), `cluster_late_votes` (16 seeds,
+profile 128), `cluster_late_membership` (5 seeds, profile 160) and
+`cluster_room` (16 seeds, profile 861), each 600 steps; "Campaigns"
 below covers the rest.
 
 A vote that outlives its sender's crash does harm only after a long and
@@ -237,14 +238,14 @@ run on every action of every scheduler run and of every test over
 | Message loss, duplication, reordering | Covered | Scheduler, every profile (`drop`, `duplicate`, `deliver` actions) |
 | Partitions | Covered | Scheduler flag `4` |
 | Concurrent view changes and recovery; recovery during view change | Covered | Scheduler flag `8` (crashes in VIEW_CHANGE, RECOVERING, TRANSITIONING, up to `f` down) and `128` (votes and calls that outlive their sender's state); `view_change_edges` (`recovering_primary`, `restart_while_recovering`, `skew_and_interrupt`); `transitions`; regressions `review_epoch_recovery_vote`, `epoch_announcement_recovery`, `late_vote` (votes and calls of runs that lost their state), `recovery_before_boundary` (recovery of a log that ends in a RECONFIGURE, undecided or committed) |
-| Restart without state of a replica that a RECONFIGURE admitted | Covered | Regression `admitted_recovery` (both policies, an outdated replicated store, a second restart, epochs in between, a crash after each effect of the handoff). With flags `32` and `128` the scheduler reaches it, and in about one seed in 30 of profile 160 the debt changes the schedule; without it, seed 1583 fails S3 |
-| A witness that loses its state while only the primary holds the committed prefix | Covered | Regression `witness_recovery` (both policies; three members and five, a demoted member, a lost image); scheduler seeds 2938 of profile 221 and 6453 and 9424 of 128, which fail S6 without the wait |
+| Restart without state of a replica that a RECONFIGURE admitted | Covered | Regression `admitted_recovery` (both policies, an outdated replicated store, a second restart, epochs in between, a crash after each effect of the handoff). With flags `32` and `128` the scheduler reaches it, and in about one seed in 30 of profile 160 the debt changes the schedule; without it, seed 2422 fails S3 |
+| A witness that loses its state while only the primary holds the committed prefix | Covered | Regression `witness_recovery` (both policies; three members and five, a demoted member, a lost image); scheduler seed 6453 of profile 128, which fails S6 without the wait |
 | Crash injection at transaction and checkpoint boundaries | Covered | `lifecycle` `append_crashes` (crash before the STORE executes, after it is readable but unacknowledged, after it is durable but unacknowledged) and `snapshot_crashes` (four stages around CAPTURE and SNAPSHOT_SYNC); scheduler crashes at any action, with the host discarding non-durable revisions and snapshots (`mem_store_crash`); on real stores, `integration/crash_points` (a crash at every record of a cluster of one, in each durability and sync mode, of a member's FETCH, and of its start over damaged files or strays, losing the writes and names no fsync covers) |
 | Reordered effect completions | Covered | Scheduler separates `execute` from `complete` and picks effects at random; `normal_contract` `reversed_stores` |
 | Deadlines that bring work, whatever is outstanding | Covered | H11 on every step, so in every scheduler profile; regression `held_store_deadline` (each kind of round with its STORE held, past `view_timeout_ns` too); `view_change_edges` (`held_load_deadline`, `silent_primary`); `offers` `retry_without_slot`; `clients` `batch_delay_without_slot`; `dead_backup_apply` (the boundary's wait) |
 | Transfers longer than the view timeout | Covered | `transitions` (a catch-up and a backup's transfer held in their chunks, FETCH, INSTALL and replay keep the view; one whose source dies does not) |
 | Stale read rounds and read probes | Covered | Scheduler flag `64` with oracles H4 and S4; `reads` (`quorum_and_application_fence`, `backup_causal_and_deadline`) |
-| I/O faults | Covered | Scheduler flag `16`; `lifecycle` `failure_matrix` (every operation with every status); `failures`; `checkpoints` `capture_retry_and_stop` and `failed_snapshot_sync_fences` |
+| I/O faults | Covered | Scheduler flag `16`; `lifecycle` `failure_matrix` (every operation with every status); `failures`; `checkpoints` `capture_retry_and_stop`, `failed_snapshot_sync_fences` and the `lost_` tests (a SNAPSHOT_SYNC that ends RETRY) |
 | Disjoint epoch handoff | Covered | `epochs` `disjoint`; `examples/epochs`; scheduler flag `32` (disjoint successor of warmed learners) |
 | Witness promotion and demotion | Covered | `epochs` `promotion` and `same_members` (the demoted member keeps its donor image and executes nothing as a witness); `checkpoints` `demoted_donor_drops_and_returns`; scheduler flag `32` role swap |
 | Demotion during disjoint handoff | Partially | Separate proposals only (open/test-demotion-in-disjoint-handoff) |
@@ -252,6 +253,9 @@ run on every action of every scheduler run and of every test over
 | Cache eviction | Covered | `client_cache_entries = 1` in `replication`, `normal_contract`, `epochs`, `clients`, `capture`, `checkpoints`, `failures`; scheduler varies client and log cache sizes; `offers` `eviction`; regressions `pressure_reload`, `lagging_reload` |
 | Maximum-size commands and manifests under completion backpressure | Covered | `clients` `payload_backpressure` (maximum commands with APPLY held); `audit` `exact_apply_reservation`; `capture` `manifest_at_limits`; scheduler flag `2` |
 | Maximum-size results | Partially | The planner reserves `batch_entries * result_bytes` (`api_contract`, `unit/layout`); no result fills `result_bytes` (open/test-maximum-size-results) |
+| A store short of room for entries or clients | Covered | `room`; scheduler flag `256` (safety and S6 only: what each number counts is `room`'s to check) |
+| A log that fills up, in normal work, at starts and in transfers | Covered | `full_log` (which checkpoint is taken when, whole groups on logs of twenty entries, and two short members whose uncommitted tails block each other until one moves, with crashes in the move and a witness); scheduler flag `512` (no STORE past the bound, and S6: hints checkpoint there too, so it doesn't show that a full log asks by itself); over the real store, `log_room` (groups whose log or index fills by traffic, the smallest log, a growth held or refused) and `full_disk` (restarts of a log close to full, of a member whose captures fail too, and 1200 snapshot fetches that are refused) |
+| Disks that are full, fail or hang | Covered | `full_disk`, in both durability and both sync modes (growth refused, each kind of record failing on one member and on all, one in five failing, hangs of up to a minute, a fault that begins under a capture or a SYNC, under a full index, a crash meanwhile, more clients than the table takes, reads that fail for 400 views with requests and without, the smallest log while a member is away, and a member cut off with an uncommitted tail through many views); `unit/store`, `unit/engine` and `unit/snapshot` for each operation alone |
 | Small capacities | Covered | `normal_contract` `minimum_capacity`, `lagging_peers_minimum_cache`; scheduler flag `2` (exact minimum lease and payload budgets), one to sixteen operations, `work_per_step` 1..16, output capacity 1..4 |
 | Numeric limits | Covered | `unit/validate`, `unit/layout`, `api_contract` (`UINT64_MAX` limits and timeouts); `view_change_edges` `view_domain_exhausted`; `failures` and `unit/runtime` (`VSR_FAILURE_EXHAUSTED`) |
 | Malformed input | Covered | `unit/validate`; `fuzzy/validation` under `make fuzz`; `api_contract`; `lifecycle` `completion_validation` |
@@ -272,7 +276,7 @@ header and replay command of each failing seed and a pass/fail summary, and
 exits nonzero on any failure. Replay one seed with `trace` in place of
 `quiet`.
 
-`make check` runs only profiles 0, 93, 128 and 160. The campaigns below
+`make check` runs only profiles 0, 93, 128, 160 and 861. The campaigns below
 exercise flag `2`, and flag `32` and the others for more seeds and steps,
 outside `make check` to bound its time. They run by hand, only when a person
 asks for one, and no change needs one to land: [CODING.md](../../CODING.md)
@@ -292,6 +296,7 @@ These are the campaigns to choose from, run from a build directory:
 | `1 1 600 quiet P 1000` for `P` in 128, 130, 221 | 1000 each |
 | `1000 1 600 quiet P 1000` for `P` in 2, 3, 6, 7 | 1000 each |
 | `1 1 2000 quiet P 150` for `P` in 6, 7 | 150 each |
+| `1 1 600 quiet P 200` for `P` in 256, 258, 349, 351 | 200 each |
 
 A failing seed becomes a regression test. Until one fixes it, it is an open
 record (`docs/design/README.md` "Open problems").

@@ -152,8 +152,27 @@ struct disk {
     uint32_t stats;     /* STATX calls. */
     uint64_t base_size; /* The base file image (base_image). */
     int32_t base_slot;
-    uint8_t once[DISK_BLOCKS];  /* A segment block written already. */
-    uint8_t dirty[DISK_BLOCKS]; /* Written since the last flush. */
+    uint8_t once[DISK_BLOCKS];    /* A segment block written already. */
+    uint8_t dirty[DISK_BLOCKS];   /* Written since the last flush. */
+    uint8_t covered[DISK_BLOCKS]; /* Of them, before the one out was issued:
+                                     the only ones it is sure to cover. */
+    /* A block of a write that failed, or that a failed flush may have lost:
+     * it may be written again, with the bytes of disk_written alone. */
+    uint8_t again[DISK_BLOCKS];
+    uint8_t lost[DISK_BLOCKS]; /* Dropped by a failed flush, and not written
+                                  again: no flush may succeed over it. */
+    uint64_t revisions[2]; /* Of the superblock last written to each copy. */
+    bool flush_failed;     /* No flush succeeded since one failed. */
+    /* The next `fail_times` operations of this opcode end with
+     * `fail_result`, or 8 bytes short when it is 0. The bits choose, in turn,
+     * the blocks that a failed flush spares and how much of a failed write
+     * persists; 0 spares and persists nothing. */
+    uint32_t fail_times;
+    int32_t fail_result;
+    uint32_t fail_bits;
+    uint8_t fail_opcode;
+    uint32_t failed_writes;
+    uint32_t failed_flushes;
     /* Faults: the next WRITE persists only `tear_blocks` blocks and its
      * completion is lost (a crash); `fail_write` makes it complete with
      * that errno instead. */
@@ -188,6 +207,8 @@ static bool disk_trace; /* The walk's trace: every WRITE and FSYNC. */
 static unsigned char base_image[65536];
 /* The image as of the last flush: what a crash is sure to keep. */
 static unsigned char disk_flushed[DISK_BYTES];
+/* The bytes last sent to each block of a segment. */
+static unsigned char disk_written[DISK_BYTES];
 
 /* The logs set aside. */
 #define ASIDE_IMAGES 4u
@@ -280,6 +301,7 @@ static void disk_reset(void)
     memset(&disk, 0, sizeof(disk));
     memset(disk_image, 0, sizeof(disk_image));
     memset(disk_flushed, 0, sizeof(disk_flushed));
+    memset(disk_written, 0, sizeof(disk_written));
     disk.slot = -1;
     disk.dir_slot = -1;
     disk.base_slot = -1;
@@ -328,6 +350,9 @@ static void disk_crash(bool lose_dirty)
         }
     }
     memset(disk.dirty, 0, sizeof(disk.dirty));
+    memset(disk.again, 0, sizeof(disk.again));
+    memset(disk.lost, 0, sizeof(disk.lost));
+    disk.flush_failed = false;
     disk_process_crash();
     disk.writes = 0;
     disk.flushes = 0;
@@ -342,6 +367,8 @@ static void disk_crash(bool lose_dirty)
     disk.short_read = 0;
     disk.flip_armed = 0;
     memset(disk.faults, 0, sizeof(disk.faults));
+    disk.fail_times = 0;
+    disk.fail_bits = 0;
 }
 
 /* Which names a crash keeps that no FSYNC of the directory covered. */
@@ -399,6 +426,73 @@ static void disk_lose_block(uint64_t at)
 static void disk_forget_slot(uint64_t offset, uint64_t segment_bytes)
 {
     memset(disk.once + offset / BLOCK, 0, segment_bytes / BLOCK);
+    memset(disk.again + offset / BLOCK, 0, segment_bytes / BLOCK);
+    memset(disk.lost + offset / BLOCK, 0, segment_bytes / BLOCK);
+}
+
+/* The next of the fault's choices. */
+static uint32_t disk_fail_bits(void)
+{
+    uint32_t bits = disk.fail_bits;
+
+    bits ^= bits << 13;
+    bits ^= bits >> 17;
+    bits ^= bits << 5;
+    disk.fail_bits = bits;
+    return bits >> 8;
+}
+
+/* A superblock went to copy `at`: the other one needn't be written again when
+ * it is older. */
+static void disk_supersede(const unsigned char *bytes, uint64_t at)
+{
+    struct vsr_io_wire_superblock written;
+
+    CHECK(vsr_io_codec_get_superblock(bytes, BLOCK, &written) == VSR_OK);
+    disk.revisions[at] = written.revision;
+    if (disk.revisions[1 - at] < written.revision) {
+        disk.lost[1 - at] = 0;
+    }
+}
+
+/* A flush failed. As Linux does, the disk drops what it was to cover, and
+ * takes the blocks for clean: the next flush succeeds and says nothing of
+ * them. fail_bits may spare some. */
+static void disk_fail_flush(void)
+{
+    for (uint64_t at = 0; at < DISK_BLOCKS; ++at) {
+        if (disk.dirty[at] != 0) {
+            disk.again[at] = 1;
+            if ((disk_fail_bits() & 1) == 0) {
+                disk_lose_block(at);
+                disk.lost[at] = 1;
+            }
+        }
+    }
+    disk.flush_failed = true;
+    disk.failed_flushes++;
+}
+
+/* A write failed, whatever of it persisted: it may come again, the same. */
+static void disk_fail_write(const struct vsr_io_sqe *sqe)
+{
+    disk.failed_writes++;
+    if (sqe->offset < 2 * BLOCK) {
+        return;
+    }
+    CHECK(sqe->offset % BLOCK == 0 && sqe->length % BLOCK == 0);
+    for (uint64_t b = 0; b < sqe->length / BLOCK; ++b) {
+        uint64_t at = sqe->offset / BLOCK + b;
+        const unsigned char *bytes =
+            (const unsigned char *)sqe->addr + b * BLOCK;
+
+        CHECK(disk.once[at] == 0 ||
+              (disk.again[at] != 0 &&
+               memcmp(disk_written + at * BLOCK, bytes, BLOCK) == 0));
+        disk.once[at] = 1;
+        disk.again[at] = 1;
+        memcpy(disk_written + at * BLOCK, bytes, BLOCK);
+    }
 }
 
 /* -------------------------------------------------------------------------
@@ -537,7 +631,6 @@ struct config {
     uint32_t max_entries;
     uint32_t max_clients;
     uint8_t sync_mode;
-    uint8_t on_write_error;
     uint8_t direct_io;
     uint32_t durability;
     uint32_t block_bytes;
@@ -563,6 +656,7 @@ struct harness {
     uint64_t max_record;
     size_t tail_bytes;
     uint32_t images; /* INSTALLs of a recovered anchor. */
+    bool lost;       /* A completion that never arrives. */
 };
 
 static struct harness h;
@@ -633,7 +727,6 @@ static struct vsr_io_store_options store_options(const struct config *c)
     o.cache_bytes = c->cache_bytes;
     o.direct_io = c->direct_io;
     o.sync_mode = c->sync_mode;
-    o.on_write_error = c->on_write_error;
     return o;
 }
 
@@ -663,12 +756,11 @@ static struct config base_config(void)
                                  2 * header_bytes + BLOCK,
                              BLOCK);
     c.segments = 2;
-    c.max_segments = 4;
+    c.max_segments = 2;
     c.inflight_writes = 2;
     c.max_entries = 4096; /* The write tests never reclaim. */
     c.max_clients = 8;
     c.sync_mode = VSR_IO_SYNC_FDATASYNC;
-    c.on_write_error = VSR_IO_WRITE_ERROR_FENCE;
     c.direct_io = 1;
     c.durability = VSR_DURABLE;
     c.block_bytes = (uint32_t)BLOCK;
@@ -677,6 +769,18 @@ static struct config base_config(void)
     c.identity.replica = 3;
     c.identity.durability = VSR_DURABLE;
     return c;
+}
+
+/* The attach's rules but for the number of slots (decisions/log-room): the
+ * cases here drive the store without a core that obeys its room, and most need
+ * slots to run out soon. */
+static void check_options(const struct vsr_io_store_options *options)
+{
+    struct vsr_io_store_options many = *options;
+
+    many.segments = many.max_segments = 256;
+    CHECK(options->segments >= 2 && options->max_segments >= options->segments);
+    CHECK(vsr_io_store_check(&many, &limits, SLAB_BYTES) == VSR_OK);
 }
 
 /* A fresh instance over the engine tables; `keep` leaves the disk image
@@ -730,7 +834,7 @@ static void harness_open_keep(const struct config *c, bool keep)
     h.store = &h.replica->store;
     h.options = store_options(c);
     h.identity = c->identity;
-    CHECK(vsr_io_store_check(&h.options, &limits, SLAB_BYTES) == VSR_OK);
+    check_options(&h.options);
     CHECK(vsr_io_store_size(&h.options, &limits, &bytes, &alignment,
                             &h.tail_bytes, &tail_alignment) == VSR_OK);
     CHECK(bytes <= sizeof(store_metadata) &&
@@ -794,6 +898,9 @@ static uint32_t harness_prepare(void)
         }
         CHECK(at != NONE);
         h.pending[at].sqe = sqes[i];
+        if (sqes[i].opcode == VSR_IO_SQE_FSYNC) {
+            memcpy(disk.covered, disk.dirty, sizeof(disk.covered));
+        }
         h.pending[at].state = 1;
         h.pending_count++;
     }
@@ -1072,6 +1179,10 @@ static bool disk_apply(const struct vsr_io_sqe *sqe, int32_t *result)
         CHECK(sqe->buffer_index == TAIL_REGION);
         CHECK(in_tail(sqe->addr, sqe->length));
         CHECK(sqe->length > 0);
+        /* What the write-behind hold leaves unissued at most, also when it is
+         * written again (decisions/no-split-writes). */
+        CHECK(sqe->length <=
+              h.options.write_behind_bytes + h.max_record + BLOCK);
         if (sqe->offset >= slot_offset(0)) {
             /* A segment's bytes come from the ring, contiguous in it (the
              * superblocks follow the ring in the tail region). */
@@ -1104,9 +1215,27 @@ static bool disk_apply(const struct vsr_io_sqe *sqe, int32_t *result)
             uint64_t to = from + BLOCK < end ? from + BLOCK : end;
 
             if (from >= slot_offset(0)) {
-                CHECK(disk.once[at] == 0); /* Never rewritten. */
+                /* Never rewritten, but with the same bytes after a failure. */
+                CHECK(disk.once[at] == 0 ||
+                      (disk.again[at] != 0 &&
+                       memcmp(disk_written + from,
+                              (const unsigned char *)sqe->addr +
+                                  (from - sqe->offset),
+                              to - from) == 0));
                 disk.once[at] = 1;
+                disk.again[at] =
+                    disk.flush_failed || disk.fail_times != 0 ? 1 : 0;
+                memcpy(disk_written + from,
+                       (const unsigned char *)sqe->addr + (from - sqe->offset),
+                       to - from);
             }
+            disk.lost[at] = 0;
+            if (at < 2) {
+                /* The newest superblock stands for the older one, whose copy
+                 * a failed flush may have lost too. */
+                disk_supersede((const unsigned char *)sqe->addr, at);
+            }
+            disk.covered[at] = 0;
             memcpy(disk_image + from,
                    (const unsigned char *)sqe->addr + (from - sqe->offset),
                    to - from);
@@ -1150,8 +1279,18 @@ static bool disk_apply(const struct vsr_io_sqe *sqe, int32_t *result)
             disk.fail_flush = 0;
             return true;
         }
-        memset(disk.dirty, 0, sizeof(disk.dirty));
-        memcpy(disk_flushed, disk_image, sizeof(disk_flushed));
+        CHECK(memchr(disk.lost, 1, sizeof(disk.lost)) == NULL);
+        disk.flush_failed = false;
+        for (uint64_t at = 0; at < DISK_BLOCKS; ++at) {
+            if (disk.dirty[at] != 0 && disk.covered[at] == 0) {
+                continue;
+            }
+            if (disk.dirty[at] != 0) {
+                disk.again[at] = 0;
+                disk.dirty[at] = 0;
+            }
+            memcpy(disk_flushed + at * BLOCK, disk_image + at * BLOCK, BLOCK);
+        }
         disk.size_media = disk.size;
         *result = 0;
         return true;
@@ -1223,7 +1362,8 @@ static bool disk_apply(const struct vsr_io_sqe *sqe, int32_t *result)
     }
 }
 
-/* Completes pending SQE `at` with `result`, the disk untouched. */
+/* Completes pending SQE `at` with `result`, the disk untouched but for what
+ * a failed flush drops. */
 static void harness_complete_with(uint32_t at, int32_t result)
 {
     struct pending *p = &h.pending[at];
@@ -1239,6 +1379,14 @@ static void harness_complete_with(uint32_t at, int32_t result)
     cqe.result = result;
     slot = vsr_io_slots_resolve(&h.io->slots, cqe.user_data, &index);
     CHECK(slot != NULL && slot->owner == REPLICA);
+    if (p->sqe.opcode == VSR_IO_SQE_WRITE && result != (int32_t)p->sqe.length &&
+        h.store->state == VSR_IO_STORE_READY) {
+        disk_fail_write(&p->sqe);
+    }
+    if (p->sqe.opcode == VSR_IO_SQE_FSYNC && result < 0 &&
+        h.store->state == VSR_IO_STORE_READY) {
+        disk_fail_flush();
+    }
     vsr_io_store_complete(h.io, REPLICA, index, &cqe);
 }
 
@@ -1299,9 +1447,23 @@ static void harness_complete(uint32_t at)
         }
     }
     disk_track_freeing();
+    if (disk.fail_times > 0 && h.pending[at].sqe.opcode == disk.fail_opcode &&
+        disk.tear_armed == 0) {
+        result = disk.fail_result != 0 ? disk.fail_result
+                                       : (int32_t)h.pending[at].sqe.length - 8;
+        if (disk.fail_opcode == VSR_IO_SQE_WRITE) {
+            disk.tear_armed = 1;
+            disk.tear_blocks = disk_fail_bits() % 4;
+            CHECK(!disk_apply(&h.pending[at].sqe, &result));
+        }
+        disk.fail_times--;
+        harness_complete_with(at, result);
+        return;
+    }
     if (!disk_apply(&h.pending[at].sqe, &result)) {
         h.pending[at].state = 0;
         h.pending_count--;
+        h.lost = true;
         return; /* Lost: the completion never arrives. */
     }
     harness_complete_with(at, result);
@@ -1342,7 +1504,7 @@ static uint32_t pending_last_of(uint8_t opcode)
 }
 
 /* Runs prepare and completes everything, in order, until quiescent; the
- * clock moves to the end of each wait of an open. */
+ * clock moves to the end of each wait for a failed operation. */
 static void harness_run(void)
 {
     for (unsigned rounds = 0; rounds < 1000; ++rounds) {
@@ -1351,9 +1513,10 @@ static void harness_run(void)
         harness_poll();
         harness_prepare();
         at = pending_first();
-        if (at == NONE && vsr_io_store_waiting(h.store)) {
+        if (at == NONE && h.store->waiting != 0 && !h.lost) {
             harness_poll();
             h.now = vsr_io_store_deadline(h.store);
+            CHECK(h.now != VSR_NO_DEADLINE);
             continue;
         }
         if (at == NONE) {
@@ -1510,7 +1673,9 @@ static uint64_t log_end_before(uint64_t sequence)
         for (uint32_t i = 0; i < t->store.count; ++i) {
             const struct vsr_change *change = &t->store.changes[i];
 
-            if (change->type == VSR_STORE_APPEND) {
+            /* An APPEND of held entries leaves the end. */
+            if (change->type == VSR_STORE_APPEND &&
+                change->first + change->count > end) {
                 end = change->first + change->count;
             } else if (change->type == VSR_STORE_TRUNCATE) {
                 end = change->first;
@@ -2192,6 +2357,7 @@ static void harness_capture(struct vsr_id id)
 static void disk_after_recovery(void)
 {
     memset(disk.once, 0, sizeof(disk.once));
+    memset(disk.again, 0, sizeof(disk.again));
     for (uint32_t slot = 0; slot < h.store->slots; ++slot) {
         const struct vsr_io_segment *segment = &h.store->segments[slot];
         uint64_t first = slot_offset(slot) / BLOCK;
@@ -2430,7 +2596,7 @@ static void snapshot_check(uint64_t sequence)
                 found = true;
             }
         }
-        CHECK(found && entry->inflight == 0);
+        CHECK(found);
         /* The base invariant: a record at or below the base is in the
          * file. */
         if (entry->current.number != 0 &&
@@ -2566,6 +2732,19 @@ static void script_run(uint64_t from, uint64_t to)
  * written on its own, so padded to a block), three of them at most (one
  * by growth), a ring that wraps every few records, a write-behind hold
  * of two blocks. */
+/* After harness_open: the store adds no slot before allow_growth. It would ask
+ * for one long before a STORE needs it (decisions/log-room). */
+static void hold_growth(const struct config *c)
+{
+    h.store->options.max_segments = c->segments;
+}
+
+static void allow_growth(const struct config *c)
+{
+    CHECK(h.store->growth == 0 && h.store->slots == c->segments);
+    h.store->options.max_segments = c->max_segments;
+}
+
 static struct config script_config(uint8_t sync_mode)
 {
     struct config c = base_config();
@@ -2574,7 +2753,7 @@ static struct config script_config(uint8_t sync_mode)
 
     derive(&header_bytes, &max_record);
     c.segment_bytes = round_up(header_bytes + 2 * max_record, BLOCK);
-    c.segments = 2;
+    c.segments = 3;
     c.max_segments = 3;
     c.write_behind_bytes = 2 * BLOCK;
     c.cache_bytes = round_up(c.write_behind_bytes + 2 * max_record +
@@ -2607,7 +2786,7 @@ static int check_of(const struct vsr_io_store_options *o)
 static void test_check(void)
 {
     struct config c = base_config();
-    struct vsr_io_store_options base = store_options(&c);
+    struct vsr_io_store_options base;
     struct vsr_io_store_options o;
     struct vsr_limits huge;
     struct vsr_limits smaller;
@@ -2624,6 +2803,8 @@ static void test_check(void)
     uint64_t exact_header;
     uint64_t minimum;
 
+    c.segments = c.max_segments = 256; /* test_check_room has the fewest. */
+    base = store_options(&c);
     derive(&header_bytes, &max_record);
     CHECK(check_of(&base) == VSR_OK);
     CHECK(vsr_io_store_check(NULL, &limits, SLAB_BYTES) == VSR_EINVAL);
@@ -2647,9 +2828,6 @@ static void test_check(void)
     CHECK(check_of(&o) == VSR_EINVAL);
     o = base;
     o.sync_mode = 2;
-    CHECK(check_of(&o) == VSR_EINVAL);
-    o = base;
-    o.on_write_error = 2;
     CHECK(check_of(&o) == VSR_EINVAL);
     o = base;
     o.reserved[3] = 1;
@@ -2684,10 +2862,12 @@ static void test_check(void)
     CHECK(vsr_io_store_check(&base, &limits,
                              (uint32_t)(max_record + 2 * BLOCK - 1)) ==
           VSR_ELIMIT);
-    /* A record fits a segment after its header. */
+    /* A record fits a segment after its header, and leaves some of it. */
     o = base;
-    o.segment_bytes = round_up(header_bytes + max_record, BLOCK);
+    o.segment_bytes = round_up(header_bytes + max_record, BLOCK) + 2 * BLOCK;
     CHECK(check_of(&o) == VSR_OK);
+    o.segment_bytes = round_up(header_bytes + max_record, BLOCK);
+    CHECK(check_of(&o) == VSR_ELIMIT);
     o.segment_bytes = round_up(header_bytes + max_record, BLOCK) - BLOCK;
     CHECK(check_of(&o) == VSR_ELIMIT);
     /* The ring rule of decisions/tail-ring, exactly: nothing else adds to
@@ -2751,6 +2931,485 @@ static void test_check(void)
     huge.manifest_bytes = UINT64_MAX; /* The state copies overflow. */
     CHECK(vsr_io_store_size(&base, &huge, &bytes, &alignment, &tail_bytes,
                             &tail_alignment) == VSR_ELIMIT);
+}
+
+/* -------------------------------------------------------------------------
+ * The log's room (decisions/log-room)
+ *
+ * With the limits and blocks of 512 bytes of these tests, worked out by hand
+ * from docs/design/io/store-format.md, "Record": a record without entries,
+ * results or manifest has at most 2072 bytes, 2560 in whole blocks; a
+ * command's entry 328 + 256 more, 2656, so 3072, which is also the copy that
+ * may store it again; a client's result 40 + 64 more, 2176, so 2560. So an
+ * entry costs 3072, a copy 3072, then 2560 for the commitment and 2560 for the
+ * result: 11264, and an open op owes the last three, 8192. Kept back are 16
+ * records and two manifests of 64 bytes: 40960 + 1024 = 41984. The largest
+ * record has 4952 bytes and the header 1536, so a slot surely takes its
+ * segment_bytes - 7000. Open are at most (slots - 1) * that, less 41984, over
+ * 11264: with 4 slots of 57344, 9.
+ * ---------------------------------------------------------------------- */
+
+/* The costs of those limits, as worked out above. */
+static void test_costs(void)
+{
+    struct config c = base_config();
+
+    c.segment_bytes = 57344;
+    c.segments = c.max_segments = 4;
+    harness_open(&c);
+    CHECK(h.store->costs.record == 2560);
+    CHECK(h.store->costs.copy == 3072);
+    CHECK(h.store->costs.apply == 5120);
+    CHECK(h.store->costs.entry == 11264);
+    CHECK(h.store->costs.reserve == 41984);
+    CHECK(h.store->costs.usable == 50344);
+    harness_close();
+}
+
+/* The fewest slots of an attach: those but one take an entry and what is kept
+ * back, 53248 bytes. A slot that only a growth would add doesn't count. */
+static void test_check_room(void)
+{
+    static const struct {
+        uint64_t segment_bytes;
+        uint32_t segments;
+        uint32_t max_segments;
+        int rc;
+    } cases[] = {
+        {60416, 2, 2, VSR_OK},     /* 53416 */
+        {59904, 2, 2, VSR_ELIMIT}, /* 52904 */
+        {59904, 2, 9, VSR_ELIMIT},
+        {59904, 3, 3, VSR_OK},
+        {33792, 3, 3, VSR_OK},     /* 2 * 26792 = 53584 */
+        {33280, 3, 3, VSR_ELIMIT}, /* 2 * 26280 = 52560 */
+        {33280, 4, 4, VSR_OK},
+        {7168, 318, 318, VSR_OK},       /* 317 * 168 = 53256 */
+        {7168, 317, 318, VSR_ELIMIT},   /* 316 * 168 = 53088 */
+        {6656, 1000, 1000, VSR_ELIMIT}, /* Less than nothing. */
+    };
+    struct config c = base_config();
+
+    for (size_t i = 0; i < ARRAY_COUNT(cases); ++i) {
+        c.segment_bytes = cases[i].segment_bytes;
+        c.segments = cases[i].segments;
+        c.max_segments = cases[i].max_segments;
+        {
+            struct vsr_io_store_options o = store_options(&c);
+
+            CHECK(check_of(&o) == cases[i].rc);
+        }
+    }
+}
+
+struct room_slot {
+    uint32_t phase;
+    uint64_t used;
+};
+
+struct room_case {
+    struct room_slot slots[4]; /* Of 57344 bytes; HEADER or OPEN: current. */
+    uint32_t count;
+    uint64_t log_end;
+    uint64_t results;
+    uint64_t committed;
+    uint32_t role;
+    uint32_t max_entries;
+    uint64_t retained_begin;
+    uint64_t room;
+};
+
+/* The store of `c`, READY, with its log as the case has it. */
+static void room_set(const struct room_case *c)
+{
+    struct vsr_io_store *store = h.store;
+
+    store->slots = c->count;
+    store->current = NONE;
+    for (uint32_t i = 0; i < c->count; ++i) {
+        store->segments[i].phase = c->slots[i].phase;
+        store->segments[i].used = c->slots[i].used;
+        if (c->slots[i].phase == VSR_IO_SEGMENT_OPEN ||
+            c->slots[i].phase == VSR_IO_SEGMENT_HEADER) {
+            store->current = i;
+        }
+    }
+    store->log_end = c->log_end;
+    store->results_through = c->results;
+    store->hard.committed = c->committed;
+    store->hard.role = c->role;
+    store->options.max_entries = c->max_entries;
+    store->retained_begin = c->retained_begin;
+}
+
+static struct config room_config(void)
+{
+    struct config c = base_config();
+
+    c.segment_bytes = 57344;
+    c.segments = c.max_segments = 4;
+    return c;
+}
+
+static void test_room_cases(void)
+{
+#define FULL VSR_MEMBER_FULL
+#define FREE {VSR_IO_SEGMENT_FREE, 0}
+#define SEALED {VSR_IO_SEGMENT_SEALED, 57000}
+    static const struct room_case cases[] = {
+        /* A new log: 55808 of the current slot and 3 * 50344, less 41984:
+         * 164856, which is 14.6 entries, but no more than 9 are open. */
+        {{{VSR_IO_SEGMENT_OPEN, 1536}, FREE, FREE, FREE},
+         4,
+         1,
+         0,
+         0,
+         FULL,
+         4096,
+         1,
+         9},
+        {{{VSR_IO_SEGMENT_HEADER, 1536}, FREE, FREE, FREE},
+         4,
+         1,
+         0,
+         0,
+         FULL,
+         4096,
+         1,
+         9},
+        /* Nothing but the current slot: 55808 - 41984 = 13824. */
+        {{{VSR_IO_SEGMENT_OPEN, 1536}, SEALED, SEALED, SEALED},
+         4,
+         1,
+         0,
+         0,
+         FULL,
+         4096,
+         1,
+         1},
+        /* 48640 - 41984 = 6656 is less than an entry. */
+        {{{VSR_IO_SEGMENT_OPEN, 8704}, SEALED, SEALED, SEALED},
+         4,
+         1,
+         0,
+         0,
+         FULL,
+         4096,
+         1,
+         0},
+        /* A slot being freed is as good as a free one, whatever it waits for:
+         * 2 * 50344 - 41984 = 58704. */
+        {{{VSR_IO_SEGMENT_OPEN, 57000},
+          {VSR_IO_SEGMENT_FREEING, 0},
+          {VSR_IO_SEGMENT_FLUSHING, 0},
+          SEALED},
+         4,
+         1,
+         0,
+         0,
+         FULL,
+         4096,
+         1,
+         5},
+        /* The rest of the current slot counts while the largest record fits
+         * behind the last block: 5632 do, and 5632 + 50344 - 41984 = 13992... */
+        {{{VSR_IO_SEGMENT_OPEN, 51700}, FREE, SEALED, SEALED},
+         4,
+         1,
+         0,
+         0,
+         FULL,
+         4096,
+         1,
+         1},
+        /* ...and 5120 don't: 50344 - 41984 = 8360. */
+        {{{VSR_IO_SEGMENT_OPEN, 51713}, FREE, SEALED, SEALED},
+         4,
+         1,
+         0,
+         0,
+         FULL,
+         4096,
+         1,
+         0},
+        /* A slot that the log hasn't got yet is none: 50344 - 41984 again. */
+        {{{VSR_IO_SEGMENT_OPEN, 57000}, FREE, SEALED},
+         3,
+         1,
+         0,
+         0,
+         FULL,
+         4096,
+         1,
+         0},
+        /* Ops 6 to 10 have no result yet, and owe 8192 each: 123896, which is
+         * 10.9 entries, but 9 - 5 more may be open... */
+        {{{VSR_IO_SEGMENT_OPEN, 1536}, FREE, FREE, FREE},
+         4,
+         11,
+         5,
+         10,
+         FULL,
+         4096,
+         1,
+         4},
+        /* ...and with one free slot, 55808 + 50344 - 41984 - 40960 = 23208. */
+        {{{VSR_IO_SEGMENT_OPEN, 1536}, FREE, SEALED, SEALED},
+         4,
+         11,
+         5,
+         10,
+         FULL,
+         4096,
+         1,
+         2},
+        /* A witness stores no result, but the commitment of ops 9 and 10 and
+         * a copy, 5632 each: 153592, 13.6 entries, and 9 - 2 open. */
+        {{{VSR_IO_SEGMENT_OPEN, 1536}, FREE, FREE, FREE},
+         4,
+         11,
+         5,
+         8,
+         VSR_MEMBER_WITNESS,
+         4096,
+         1,
+         7},
+        /* With 3 slots, (2 * 50344 - 41984) / 11264: 5 may be open, and ops 6
+         * to 10 are. */
+        {{{VSR_IO_SEGMENT_OPEN, 1536}, FREE, FREE},
+         3,
+         11,
+         5,
+         10,
+         FULL,
+         4096,
+         1,
+         0},
+        /* max_entries over those retained, not those of the log. */
+        {{{VSR_IO_SEGMENT_OPEN, 1536}, FREE, FREE, FREE},
+         4,
+         11,
+         10,
+         10,
+         FULL,
+         12,
+         1,
+         2},
+        {{{VSR_IO_SEGMENT_OPEN, 1536}, FREE, FREE, FREE},
+         4,
+         11,
+         10,
+         10,
+         FULL,
+         12,
+         5,
+         6},
+        {{{VSR_IO_SEGMENT_OPEN, 1536}, FREE, FREE, FREE},
+         4,
+         11,
+         10,
+         10,
+         FULL,
+         10,
+         1,
+         0},
+        /* What the log owes is more than it takes. */
+        {{{VSR_IO_SEGMENT_OPEN, 1536}, SEALED, SEALED, SEALED},
+         4,
+         11,
+         5,
+         10,
+         FULL,
+         4096,
+         1,
+         0},
+    };
+#undef FULL
+#undef FREE
+#undef SEALED
+    const struct config c = room_config();
+
+    for (size_t i = 0; i < ARRAY_COUNT(cases); ++i) {
+        uint64_t room;
+
+        harness_open(&c);
+        CHECK(vsr_io_store_entry_room(h.store) == 0); /* Not READY. */
+        CHECK(!vsr_io_store_client_room(h.store, &room));
+        harness_start(VSR_START_NEW);
+        room_set(&cases[i]);
+        room = vsr_io_store_entry_room(h.store);
+        if (room != cases[i].room) {
+            fprintf(stderr, "case %zu: room %" PRIu64 "\n", i, room);
+            CHECK(false);
+        }
+        harness_close();
+    }
+}
+
+/* The STOREs that wait are off the room, with what they leave to store, and
+ * the clients of those are the core's to count. */
+static void test_room_held(void)
+{
+    static const struct room_case log = {{{VSR_IO_SEGMENT_OPEN, 1536},
+                                          {VSR_IO_SEGMENT_FREE, 0},
+                                          {VSR_IO_SEGMENT_SEALED, 57000},
+                                          {VSR_IO_SEGMENT_SEALED, 57000}},
+                                         4,
+                                         11,
+                                         10,
+                                         10,
+                                         VSR_MEMBER_FULL,
+                                         4096,
+                                         1,
+                                         1};
+    const struct config c = room_config();
+    struct vsr_id client = {0xC, 1};
+    uint64_t number = 1;
+    uint64_t last = 12;
+    struct txn *t;
+    uint64_t room = 7;
+
+    harness_open(&c);
+    harness_start(VSR_START_NEW);
+    room_set(&log);
+    /* 55808 + 50344 - 41984 = 64168. */
+    CHECK(vsr_io_store_entry_room(h.store) == 5);
+    CHECK(vsr_io_store_client_room(h.store, &room) && room == 8);
+    /* Two small entries, 2 * 8192 that they owe, and their record in whole
+     * blocks. */
+    t = txn_begin(1);
+    txn_entries(t, 11, 2, 8, client, 1);
+    (void)txn_finish(t);
+    CHECK(t->bytes <= 512);
+    h.store->stores[0] =
+        (struct vsr_io_pending_store){90, &t->store, 1, t->bytes};
+    h.store->stores_head = 0;
+    h.store->stores_count = 1;
+    CHECK(vsr_io_store_entry_room(h.store) == 4); /* 47272 */
+    CHECK(!vsr_io_store_client_room(h.store, &room) && room == 8);
+    /* Their results: no op is left without one, and 63144 are left. */
+    t = txn_begin(2);
+    txn_clients(2, 1, &client, &number, &last, 16);
+    CHECK(txns[2].bytes <= 512);
+    h.store->stores[1] =
+        (struct vsr_io_pending_store){91, &txns[2].store, 2, txns[2].bytes};
+    h.store->stores_count = 2;
+    h.store->costs.entry = 63144 / 7; /* The sharper edge of the two. */
+    CHECK(vsr_io_store_entry_room(h.store) == 7);
+    h.store->costs.entry = 63144 / 7 + 1;
+    CHECK(vsr_io_store_entry_room(h.store) == 6);
+    h.store->stores_count = 0;
+    CHECK(vsr_io_store_client_room(h.store, &room) && room == 8);
+    /* One that failed holds no request back: the next STORE tells. */
+    h.store->state = VSR_IO_STORE_FAILED;
+    CHECK(vsr_io_store_entry_room(h.store) == UINT64_MAX);
+    h.store->state = VSR_IO_STORE_READY;
+    harness_close();
+}
+
+/* The model of the log that test_room_fits fills: each record behind the last
+ * whole block, or in the next slot. False once there is none. */
+struct room_log {
+    uint64_t used;
+    uint32_t slots; /* That may be taken yet. */
+};
+
+static bool room_pack(struct room_log *log, uint64_t bytes)
+{
+    const uint64_t at = round_up(log->used, 512);
+
+    if (at + bytes <= 57344) {
+        log->used = at + bytes;
+        return true;
+    }
+    if (log->slots == 0) {
+        return false;
+    }
+    log->slots--;
+    log->used = 1536 + bytes;
+    return true;
+}
+
+static uint64_t room_random(uint64_t *state, uint64_t below)
+{
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    return *state % below;
+}
+
+/* Whenever the room is 1 or more, one more entry with all its records fits, and
+ * as many as the room says, with those that the log still owes and then a
+ * checkpoint's, with no slot freed and none added. The records are the largest
+ * there are, or several in one, up to the largest record. */
+static void test_room_fits(void)
+{
+    static const uint64_t seeds[] = {1, 0x604, 0x9E3779B97F4A7C15};
+    const struct config c = room_config();
+    uint32_t tight = 0;
+
+    harness_open(&c);
+    harness_start(VSR_START_NEW);
+    for (size_t k = 0; k < ARRAY_COUNT(seeds); ++k) {
+        uint64_t state = seeds[k];
+
+        for (uint32_t run = 0; run < 20000; ++run) {
+            struct room_case now = {.log_end = 30,
+                                    .committed = 29,
+                                    .role = VSR_MEMBER_FULL,
+                                    .max_entries = 4096,
+                                    .retained_begin = 1};
+            uint64_t records[160];
+            uint32_t count = 0;
+            uint32_t owed = (uint32_t)room_random(&state, 12);
+            struct room_log log;
+            uint64_t room;
+
+            now.count = 4;
+            log.slots = (uint32_t)room_random(&state, 4);
+            log.used = 1536 + room_random(&state, 57344 - 1536 + 1);
+            now.results = 29 - owed;
+            now.slots[0] = (struct room_slot){VSR_IO_SEGMENT_OPEN, log.used};
+            for (uint32_t i = 1; i < 4; ++i) {
+                now.slots[i].phase =
+                    i <= log.slots
+                        ? (uint32_t[]){VSR_IO_SEGMENT_FREE,
+                                       VSR_IO_SEGMENT_FREEING,
+                                       VSR_IO_SEGMENT_FLUSHING}[i - 1]
+                        : (uint32_t)VSR_IO_SEGMENT_SEALED;
+            }
+            room_set(&now);
+            room = vsr_io_store_entry_room(h.store);
+            if (room == 0) {
+                continue;
+            }
+            tight += room == 1 ? 1 : 0;
+            room = room < 24 ? room : 24; /* 20 at most, says the first case. */
+            for (uint64_t i = 0; i < room; ++i) {
+                records[count++] = 2656;
+            }
+            for (uint64_t i = 0; i < owed + room; ++i) {
+                records[count++] = 2072;
+                records[count++] = 2176;
+            }
+            for (uint32_t i = 0; i < 16; ++i) {
+                records[count++] = i < 2 ? 2072 + 64 : 2072;
+            }
+            CHECK(count <= ARRAY_COUNT(records));
+            while (count > 0) {
+                uint32_t at = (uint32_t)room_random(&state, count);
+                uint64_t bytes = records[at];
+
+                records[at] = records[--count];
+                while (count > 0 && bytes + records[count - 1] <= 4952 &&
+                       room_random(&state, 3) == 0) {
+                    bytes += records[--count];
+                }
+                CHECK(room_pack(&log, bytes));
+            }
+        }
+    }
+    CHECK(tight > 1000);
+    harness_close();
 }
 
 /* Creation (decisions/log-created-aside): the directory, the probe of
@@ -2890,8 +3549,8 @@ static void store_run(const struct txn *t);
 static void expect_recovered(const struct config *c, uint64_t sequence);
 
 /* Every record of a creation, the directory's OPENAT first, fails in turn
- * with an error that is no shortage: the store is FAILED under both policies, and so is everything that
- * waits, the RECOVERY load or the STORE of a RECOVER's warm-up. */
+ * with an error that is no shortage: the store is FAILED, and so is everything
+ * that waits, the RECOVERY load or the STORE of a RECOVER's warm-up. */
 static void test_create_failures(void)
 {
     static const uint8_t sync_modes[2] = {VSR_IO_SYNC_FDATASYNC,
@@ -2900,16 +3559,14 @@ static void test_create_failures(void)
 
     static const int32_t errors[3] = {-EIO, -EACCES, -EROFS};
 
-    for (uint32_t variant = 0; variant < 24; ++variant) {
+    for (uint32_t variant = 0; variant < 12; ++variant) {
         struct config c = base_config();
-        int32_t error = errors[variant >> 3];
+        int32_t error = errors[variant >> 2];
         uint32_t mode = start_modes[variant & 1];
         uint32_t records = 0;
         bool failed = true;
 
         c.sync_mode = sync_modes[variant >> 1 & 1];
-        c.on_write_error = (variant >> 2 & 1) != 0 ? VSR_IO_WRITE_ERROR_CONTINUE
-                                                   : VSR_IO_WRITE_ERROR_FENCE;
         for (uint32_t fail = 0; failed; ++fail) {
             uint64_t op;
             uint32_t at;
@@ -2952,6 +3609,22 @@ static void test_create_failures(void)
         /* Three OPENATs, the FALLOCATEs, two WRITEs, two FSYNCs, the
          * RENAMEAT, and the two GETDENTS of an empty directory. */
         CHECK(records == 10 + c.segments);
+    }
+}
+
+/* Stores APPENDs from `*sequence` on until the next needs a slot that the log
+ * hasn't: returns that one, with `*sequence` after it. */
+static const struct txn *fill_log(uint64_t *sequence)
+{
+    for (;;) {
+        const struct txn *t = txn_append((*sequence)++, 4, 128);
+
+        if (h.store->current == h.store->slots - 1 &&
+            h.store->segments[h.store->current].used + t->bytes >
+                h.store->options.segment_bytes) {
+            return t;
+        }
+        store_run(t);
     }
 }
 
@@ -3074,13 +3747,13 @@ static void test_create_leftover(void)
 }
 
 /* Recovery in either sync mode ends with an FSYNC of the directory, after
- * every other record; its failure fences under both policies. */
+ * every other record; its failure fences. */
 static void test_recover_names(void)
 {
     static const uint8_t sync_modes[2] = {VSR_IO_SYNC_FDATASYNC,
                                           VSR_IO_SYNC_DSYNC};
 
-    for (uint32_t variant = 0; variant < 8; ++variant) {
+    for (uint32_t variant = 0; variant < 4; ++variant) {
         struct config c = base_config();
         bool fails = (variant & 1) != 0;
         bool last = false;
@@ -3088,8 +3761,6 @@ static void test_recover_names(void)
         uint32_t at;
 
         c.sync_mode = sync_modes[variant >> 1 & 1];
-        c.on_write_error = variant >> 2 != 0 ? VSR_IO_WRITE_ERROR_CONTINUE
-                                             : VSR_IO_WRITE_ERROR_FENCE;
         harness_open(&c);
         harness_start(VSR_START_NEW);
         disk_crash(false);
@@ -3566,9 +4237,9 @@ static void test_segments(void)
     uint32_t at;
     uint32_t record_write;
 
-    c.segments = 3;
+    c.segments = c.max_segments = 3;
     c.write_behind_bytes = c.segment_bytes;
-    c.cache_bytes += c.segment_bytes;
+    c.cache_bytes += 4 * c.segment_bytes; /* Less than half unflushed. */
     harness_open(&c);
     harness_start(VSR_START_NEW);
     /* Fill slot 0 up to its seal. */
@@ -3644,7 +4315,7 @@ static void test_growth(void)
     struct config c = base_config();
     struct vsr_io_wire_superblock superblock;
     uint64_t sequence = 1;
-    uint64_t held = 0;
+    uint64_t held;
     uint32_t at;
 
     c.segments = 2;
@@ -3652,19 +4323,11 @@ static void test_growth(void)
     c.write_behind_bytes = c.segment_bytes;
     c.cache_bytes += c.segment_bytes;
     harness_open(&c);
+    hold_growth(&c);
     harness_start(VSR_START_NEW);
-    while (h.store->stores_count == 0) {
-        uint64_t op = submit(txn_append(sequence, 4, 128));
-
-        if (h.store->stores_count == 0) {
-            expect_completion(op, VSR_IO_OK);
-            harness_run();
-        } else {
-            held = op;
-        }
-        sequence++;
-        CHECK(sequence < 128);
-    }
+    held = fill_log(&sequence)->store.sequence;
+    allow_growth(&c);
+    held = submit(&txns[held]);
     CHECK(h.store->growth != 0 && h.store->current == 1);
     CHECK(h.store->segments[1].phase == VSR_IO_SEGMENT_OPEN);
     expect_no_completion();
@@ -4101,138 +4764,77 @@ static void test_replicated_deadlines(void)
     harness_close();
 }
 
-/* Replicated mode after a write or a flush error under CONTINUE: nothing
- * reaches the disk any more, so `durable` stays where it was, though a flush
- * that was out completes, and no superblock is written. */
-static void test_replicated_write_error(void)
+/* An error that no wait ends, of a write or a flush, fences: queued ops and
+ * later ones complete FAILED, each once. */
+static void test_write_error(void)
 {
-    for (uint32_t variant = 0; variant < 3; ++variant) {
-        struct config c = replicated_config(
-            variant == 0 ? VSR_IO_SYNC_DSYNC : VSR_IO_SYNC_FDATASYNC);
-        uint64_t durable = variant == 0 ? 1 : 0;
-        uint32_t flush = NONE;
-        uint32_t writes;
+    static const int32_t errors[] = {-EBADF, -EINVAL, -EROFS};
 
-        c.on_write_error = VSR_IO_WRITE_ERROR_CONTINUE;
+    for (uint32_t variant = 0; variant < 3 * ARRAY_COUNT(errors); ++variant) {
+        int32_t error = errors[variant % ARRAY_COUNT(errors)];
+        uint32_t kind = variant / ARRAY_COUNT(errors);
+        struct config c = base_config();
+        struct vsr_io_store_status status;
+        uint64_t sync_op;
+        uint64_t held = 0;
+        uint64_t sequence = 1;
+
+        c.sync_mode = kind == 1 ? VSR_IO_SYNC_DSYNC : VSR_IO_SYNC_FDATASYNC;
+        c.write_behind_bytes = 2 * BLOCK;
         harness_open(&c);
         harness_start(VSR_START_NEW);
-        expect_completion(submit(txn_append(1, 1, 50)), VSR_IO_OK);
-        harness_run();
-        CHECK(status_durable() == durable);
-        if (variant != 0) {
-            h.now += INTERVAL;
-            harness_poll();
-            CHECK(harness_prepare() == 1);
-            flush = pending_of(VSR_IO_SQE_FSYNC);
+        if (kind == 2) {
+            store_run(txn_append(sequence++, 1, 50));
         }
-        writes = disk.writes;
-        if (variant == 2) {
-            harness_complete_with(flush, -EIO);
-        } else {
-            expect_completion(submit(txn_append(2, 1, 50)), VSR_IO_OK);
-            CHECK(harness_prepare() == 1);
-            harness_complete_with(pending_of(VSR_IO_SQE_WRITE), -EIO);
-            if (flush != NONE) {
-                harness_complete(flush);
+        while (h.store->stores_count == 0) {
+            uint64_t op = submit(txn_append(sequence, 4, 200));
+
+            if (h.store->stores_count == 0) {
+                expect_completion(op, VSR_IO_OK);
+            } else {
+                held = op;
             }
+            sequence++;
         }
-        CHECK(h.store->state == VSR_IO_STORE_READY && h.store->error == -EIO);
-        for (uint64_t sequence = h.store->readable + 1; sequence < 6;
-             ++sequence) {
-            expect_completion(submit(txn_append(sequence, 1, 50)), VSR_IO_OK);
-            check_ring_record(sequence, durable);
-            h.now += INTERVAL;
-            harness_poll();
-            CHECK(harness_prepare() == 0);
+        sync_op = submit_sync(1);
+        harness_poll();
+        CHECK(harness_prepare() == (kind == 2 ? 2 : 1));
+        harness_complete_with(
+            pending_of(kind == 2 ? VSR_IO_SQE_FSYNC : VSR_IO_SQE_WRITE), error);
+        CHECK(h.store->state == VSR_IO_STORE_FAILED);
+        CHECK(h.store->error == error && h.store->waiting == 0);
+        expect_completion(held, VSR_IO_FAILED);
+        expect_completion(sync_op, VSR_IO_FAILED);
+        expect_no_completion();
+        CHECK(vsr_io_store_store(h.store, 400,
+                                 &txn_append(sequence, 1, 8)->store) == VSR_OK);
+        expect_completion(400, VSR_IO_FAILED);
+        if (kind == 2) {
+            harness_complete(pending_of(VSR_IO_SQE_WRITE));
         }
-        expect_quiet();
-        CHECK(status_durable() == durable && disk.writes == writes);
-        CHECK(h.store->superblock_floor == 0);
+        h.now += UINT64_C(10000000000);
+        harness_poll();
+        CHECK(harness_prepare() == 0);
+        expect_no_completion();
+        vsr_io_store_status(h.store, &status);
+        CHECK(status.error == error && status.waiting == 0);
+        CHECK(vsr_io_store_close(h.store) == VSR_OK);
         harness_close();
     }
 }
 
-/* A failed write fences: queued ops and later ones complete FAILED; with
- * CONTINUE the store keeps serving from memory and stops writing. */
-static void test_write_error(void)
-{
-    struct config c = base_config();
-    struct vsr_io_store_status status;
-    uint64_t sync_op;
-    uint64_t held = 0;
-    uint64_t sequence = 1;
-    uint32_t at;
-
-    c.write_behind_bytes = 2 * BLOCK;
-    harness_open(&c);
-    harness_start(VSR_START_NEW);
-    while (h.store->stores_count == 0) {
-        uint64_t op = submit(txn_append(sequence, 4, 200));
-
-        if (h.store->stores_count == 0) {
-            expect_completion(op, VSR_IO_OK);
-        } else {
-            held = op;
-        }
-        sequence++;
-    }
-    sync_op = submit_sync(1);
-    CHECK(harness_prepare() == 1);
-    at = pending_of(VSR_IO_SQE_WRITE);
-    disk.fail_write = -EIO;
-    harness_complete(at);
-    CHECK(h.store->state == VSR_IO_STORE_FAILED && h.store->error == -EIO);
-    expect_completion(held, VSR_IO_FAILED);
-    expect_completion(sync_op, VSR_IO_FAILED);
-    expect_no_completion();
-    CHECK(vsr_io_store_store(h.store, 400,
-                             &txn_append(sequence, 1, 8)->store) == VSR_OK);
-    expect_completion(400, VSR_IO_FAILED);
-    harness_poll();
-    CHECK(harness_prepare() == 0);
-    vsr_io_store_status(h.store, &status);
-    CHECK(status.error == -EIO);
-    CHECK(vsr_io_store_close(h.store) == VSR_OK);
-    harness_close();
-
-    /* CONTINUE in replicated mode. */
-    c = base_config();
-    c.durability = VSR_REPLICATED;
-    c.on_write_error = VSR_IO_WRITE_ERROR_CONTINUE;
-    c.write_behind_bytes = 2 * BLOCK;
-    harness_open(&c);
-    harness_start(VSR_START_NEW);
-    expect_completion(submit(txn_append(1, 1, 50)), VSR_IO_OK);
-    CHECK(harness_prepare() == 1);
-    disk.fail_write = -EIO;
-    harness_complete(pending_of(VSR_IO_SQE_WRITE));
-    CHECK(h.store->state == VSR_IO_STORE_READY && h.store->error == -EIO);
-    for (sequence = 2; sequence < 60; ++sequence) {
-        expect_completion(submit(txn_append(sequence, 4, 200)), VSR_IO_OK);
-        harness_poll();
-        CHECK(harness_prepare() == 0); /* Writing stopped, growth too. */
-    }
-    CHECK(h.store->slots > c.segments); /* Slots of the table only. */
-    CHECK(disk.size == 2 * BLOCK + c.segments * c.segment_bytes);
-    vsr_io_store_status(h.store, &status);
-    CHECK(status.readable == 59 && status.unwritten_bytes == 0);
-    CHECK(status.error == -EIO);
-    harness_close();
-}
-
 /* vsr_io_store_media over transactions 1, flushed, and 2, whose write or
- * whose flush fails (`fail_flush`): a sequence is on media once its flush
- * completed, or its write in DSYNC mode, and stays so whatever the store's
- * state; a later one never gets there once the store writes no more, fenced
- * or memory-only. */
-static void media_case(uint8_t sync_mode, uint8_t on_write_error,
-                       bool fail_flush)
+ * whose flush ends with `error` (`fail_flush`): a sequence is on media once its
+ * flush completed, or its write in DSYNC mode, and stays so whatever the
+ * store's state. A later one gets there once the disk works again, and never
+ * when the store is fenced. */
+static void media_case(uint8_t sync_mode, int32_t error, bool fail_flush)
 {
+    bool fenced = vsr_io_store_fault(error) == VSR_IO_STORE_FAULT_ERROR;
     struct config c = base_config();
     uint64_t sync_op;
 
     c.sync_mode = sync_mode;
-    c.on_write_error = on_write_error;
     harness_open(&c);
     CHECK(vsr_io_store_media(h.store, 0) == VSR_IO_OK);
     harness_start(VSR_START_NEW);
@@ -4259,52 +4861,38 @@ static void media_case(uint8_t sync_mode, uint8_t on_write_error,
     if (fail_flush) {
         harness_run();
         CHECK(h.store->written == 2);
-        sync_op = submit_sync(2);
-        harness_poll();
-        CHECK(harness_prepare() == 1);
-        harness_complete_with(pending_of(VSR_IO_SQE_FSYNC), -EIO);
-        expect_completion(sync_op, VSR_IO_FAILED);
-    } else {
-        CHECK(harness_prepare() == 1);
-        harness_complete_with(pending_of(VSR_IO_SQE_WRITE), -EIO);
     }
-    CHECK(h.store->error == -EIO);
-    CHECK(h.store->state == (on_write_error == VSR_IO_WRITE_ERROR_CONTINUE
-                                 ? VSR_IO_STORE_READY
-                                 : VSR_IO_STORE_FAILED));
+    sync_op = submit_sync(2);
+    harness_poll();
+    CHECK(harness_prepare() == 1);
+    harness_complete_with(
+        pending_of(fail_flush ? VSR_IO_SQE_FSYNC : VSR_IO_SQE_WRITE), error);
+    CHECK(h.store->error == (fenced ? error : 0));
+    CHECK(h.store->waiting == (fenced ? 0 : -error));
+    CHECK(h.store->state ==
+          (fenced ? VSR_IO_STORE_FAILED : VSR_IO_STORE_READY));
     CHECK(vsr_io_store_media(h.store, 0) == VSR_IO_OK);
     CHECK(vsr_io_store_media(h.store, 1) == VSR_IO_OK);
-    CHECK(vsr_io_store_media(h.store, 2) == VSR_IO_FAILED);
-    CHECK(vsr_io_store_media(h.store, UINT64_MAX) == VSR_IO_FAILED);
+    CHECK(vsr_io_store_media(h.store, 2) ==
+          (fenced ? VSR_IO_FAILED : VSR_IO_RETRY));
+    CHECK(vsr_io_store_media(h.store, UINT64_MAX) ==
+          (fenced ? VSR_IO_FAILED : VSR_IO_RETRY));
+    harness_run();
+    expect_completion(sync_op, fenced ? VSR_IO_FAILED : VSR_IO_OK);
+    CHECK(vsr_io_store_media(h.store, 2) ==
+          (fenced ? VSR_IO_FAILED : VSR_IO_OK));
     harness_close();
 }
 
 static void test_media(void)
 {
-    static const uint8_t policies[2] = {VSR_IO_WRITE_ERROR_FENCE,
-                                        VSR_IO_WRITE_ERROR_CONTINUE};
+    static const int32_t errors[2] = {-EIO, -EBADF};
 
-    for (uint32_t p = 0; p < 2; ++p) {
-        media_case(VSR_IO_SYNC_FDATASYNC, policies[p], false);
-        media_case(VSR_IO_SYNC_FDATASYNC, policies[p], true);
-        media_case(VSR_IO_SYNC_DSYNC, policies[p], false);
+    for (uint32_t i = 0; i < 2; ++i) {
+        media_case(VSR_IO_SYNC_FDATASYNC, errors[i], false);
+        media_case(VSR_IO_SYNC_FDATASYNC, errors[i], true);
+        media_case(VSR_IO_SYNC_DSYNC, errors[i], false);
     }
-}
-
-/* A short write is an error too. */
-static void test_short_write(void)
-{
-    struct config c = base_config();
-    uint32_t at;
-
-    harness_open(&c);
-    harness_start(VSR_START_NEW);
-    expect_completion(submit(txn_append(1, 1, 50)), VSR_IO_OK);
-    CHECK(harness_prepare() == 1);
-    at = pending_of(VSR_IO_SQE_WRITE);
-    harness_complete_with(at, (int32_t)h.pending[at].sqe.length - 8);
-    CHECK(h.store->state == VSR_IO_STORE_FAILED && h.store->error == -EIO);
-    harness_close();
 }
 
 /* close is EBUSY while a write, a flush or a file operation is out. */
@@ -4340,7 +4928,7 @@ static void test_close(void)
 }
 
 /* The indexes on an empty store: a malformed LOAD is EINVAL, RECLAIM
- * completes, admission works, nothing waits for a base. */
+ * completes, nothing waits for a base. */
 static void test_empty_index(void)
 {
     struct config c = base_config();
@@ -4354,10 +4942,6 @@ static void test_empty_index(void)
     CHECK(vsr_io_store_load(h.store, 50, &read) == VSR_EINVAL);
     CHECK(vsr_io_store_reclaim(h.store, 51, 1) == VSR_OK);
     expect_completion(51, VSR_IO_OK);
-    CHECK(vsr_io_store_admit(h.store, id));
-    CHECK(h.store->clients_count == 1);
-    vsr_io_store_replied(h.store, id);
-    CHECK(h.store->clients_count == 0);
     CHECK(!vsr_io_store_base_wanted(h.store, &id, NULL));
     CHECK(vsr_io_store_free_floor(h.store) == 0); /* Nothing on media. */
     expect_no_completion();
@@ -4541,14 +5125,13 @@ static void test_index_ops(void)
     harness_close();
 }
 
-/* The op ring and the client table at capacity fail the STORE with
- * FAILED and fence (an invariant, decisions/admission-in-flight-flag). */
+/* The op ring at capacity fails the STORE with FAILED and fences, and so do a
+ * completed client past max_clients and one past the table's two histories (an
+ * invariant, decisions/core-admits-clients). Clients of entries alone may pass
+ * max_clients. */
 static void test_index_full(void)
 {
     struct config c = base_config();
-    struct vsr_id a = {0xA, 1};
-    struct vsr_id b = {0xB, 1};
-    struct vsr_id d = {0xD, 1};
     uint64_t op;
 
     c.max_entries = 8;
@@ -4563,20 +5146,41 @@ static void test_index_full(void)
     expect_completion(op, VSR_IO_FAILED);
     harness_close();
 
-    c = base_config();
-    c.max_clients = 2;
-    harness_open(&c);
-    harness_start(VSR_START_NEW);
-    expect_completion(submit(txn_append_client(1, 1, 8, a, 1)), VSR_IO_OK);
-    CHECK(vsr_io_store_admit(h.store, b)); /* In flight counts. */
-    CHECK(!vsr_io_store_admit(h.store, d));
-    CHECK(vsr_io_store_admit(h.store, a)); /* Known. */
-    expect_completion(submit(txn_append_client(2, 1, 8, b, 1)), VSR_IO_OK);
-    CHECK(client_of(b)->inflight == 0 && h.store->clients_count == 2);
-    op = submit(txn_append_client(3, 1, 8, d, 1));
-    expect_completion(op, VSR_IO_FAILED);
-    CHECK(h.store->state == VSR_IO_STORE_FAILED);
-    harness_close();
+    for (uint32_t completed = 0; completed < 2; ++completed) {
+        uint64_t number = 1;
+        uint64_t entry = 1;
+
+        c = base_config();
+        c.max_clients = 2;
+        harness_open(&c);
+        harness_start(VSR_START_NEW);
+        for (uint32_t i = 0; i < 4; ++i) {
+            struct vsr_id id = {0xA, i + 1};
+
+            expect_completion(submit(txn_append_client(i + 1, 1, 8, id, 1)),
+                              VSR_IO_OK);
+        }
+        CHECK(h.store->clients_count == 4);
+        if (completed == 0) {
+            struct vsr_id id = {0xA, 5};
+
+            op = submit(txn_append_client(5, 1, 8, id, 1));
+        } else {
+            for (uint32_t i = 0; i < 2; ++i, ++entry) {
+                struct vsr_id id = {0xA, i + 1};
+
+                expect_completion(
+                    submit(txn_clients(5 + i, 1, &id, &number, &entry, 8)),
+                    VSR_IO_OK);
+            }
+            struct vsr_id id = {0xA, 3};
+
+            op = submit(txn_clients(7, 1, &id, &number, &entry, 8));
+        }
+        expect_completion(op, VSR_IO_FAILED);
+        CHECK(h.store->state == VSR_IO_STORE_FAILED);
+        harness_close();
+    }
 }
 
 /* A LOG load at `sequence` returns ops `first` to `first + 3`, the i-th of
@@ -4655,8 +5259,7 @@ static void test_truncate_waits_for_versions(void)
 }
 
 /* Cold LOADs: one read at a time into a pool slab the lease then holds,
- * the batch cut to a slab, a short read, a read error, a fence with a
- * read in flight. */
+ * the batch cut to a slab, a short read, a fence with a read in flight. */
 static void test_load_cold(void)
 {
     struct config c = base_config();
@@ -4736,19 +5339,12 @@ static void test_load_cold(void)
     expect_loaded(op, VSR_IO_CORRUPT, &lease);
     CHECK(h.io->pool.free_count == free_slabs);
     CHECK(h.store->state == VSR_IO_STORE_READY);
-    op = load_log(sequence - 1, 1, 2, 1, limits.message_bytes);
-    CHECK(harness_prepare() == 1);
-    disk.fail_read = -EIO;
-    harness_complete(pending_of(VSR_IO_SQE_READ));
-    expect_loaded(op, VSR_IO_FAILED, &lease);
-    CHECK(h.io->pool.free_count == free_slabs);
-    CHECK(h.store->state == VSR_IO_STORE_READY);
     /* A fence with the read in flight: the load fails at once and the
      * slab returns when the read completes. */
     op = load_log(sequence - 1, 1, 2, 1, limits.message_bytes);
     expect_completion(submit(txn_append(sequence, 1, 8)), VSR_IO_OK);
     CHECK(harness_prepare() == 2);
-    disk.fail_write = -EIO;
+    disk.fail_write = -EBADF;
     harness_complete(pending_of(VSR_IO_SQE_WRITE));
     CHECK(h.store->state == VSR_IO_STORE_FAILED);
     expect_completion(op, VSR_IO_FAILED);
@@ -4983,7 +5579,7 @@ static void test_load_empty_no_slab(void)
 
 /* CLIENTS records and CLIENT loads: the latest completed record, RETRY
  * for a load behind it (decisions/one-client-record-version), older results
- * ignored, admission and replies, a contradicting record CORRUPT. */
+ * ignored, a contradicting record CORRUPT. */
 static void test_clients(void)
 {
     struct config c = base_config();
@@ -5035,18 +5631,9 @@ static void test_clients(void)
     expect_completion(submit(txn_clients(3, 1, ids, numbers, ops, 8)),
                       VSR_IO_OK); /* Replayed: ignored. */
     CHECK(client_of(ids[0])->current.number == 2);
-    /* Admission: known or room within max_clients; a reply to an
-     * incarnation with nothing else deletes it; an APPEND indexes it. */
-    CHECK(vsr_io_store_admit(h.store, ids[2]));
-    CHECK(client_of(ids[2])->inflight == 1 && h.store->clients_count == 3);
-    CHECK(!vsr_io_store_admit(h.store, ids[3]));
-    vsr_io_store_replied(h.store, ids[2]);
-    CHECK(client_of(ids[2]) == NULL && h.store->clients_count == 2);
-    vsr_io_store_replied(h.store, ids[0]); /* Has a record: stays. */
-    CHECK(client_of(ids[0]) != NULL);
-    CHECK(vsr_io_store_admit(h.store, ids[3]));
+    /* An APPEND indexes its client. */
     expect_completion(submit(txn_append_client(4, 1, 8, ids[3], 5)), VSR_IO_OK);
-    CHECK(client_of(ids[3])->inflight == 0 && client_of(ids[3])->retained == 1);
+    CHECK(client_of(ids[3])->retained == 1 && h.store->clients_count == 3);
     /* Same number, another op: CORRUPT, fenced. */
     numbers[0] = 2;
     ops[0] = 99;
@@ -5587,6 +6174,7 @@ static void test_full_state(void)
     check_full_epoch_copy(h.store->anchor.epoch, 2000);
     check_full_epoch_copy(row->hard.epoch, 1000);
     CHECK(row->hard.recovery_owed == 1 && row->hard.reserved == 0);
+    CHECK(row->clients_through == 0); /* A witness keeps no results. */
     CHECK(row->checkpoint != NULL && row->checkpoint->id.hi == 0x51);
     check_full_epoch_copy(row->checkpoint->epoch, 2000);
     CHECK(row->checkpoint->manifest.size == sizeof(bytes) &&
@@ -5774,6 +6362,266 @@ static void test_recovery_reclaims(void)
     }
 }
 
+/* -------------------------------------------------------------------------
+ * Entries stored again (decisions/uncommitted-tail-moves)
+ * ---------------------------------------------------------------------- */
+
+/* An APPEND that names `count` entries of the APPEND of `from` again, from its
+ * entry `index`: the same entries, bodies included. */
+static const struct txn *txn_again(uint64_t sequence, const struct txn *from,
+                                   uint32_t index, uint32_t count)
+{
+    struct txn *t = txn_begin(sequence);
+
+    txn_add(t, VSR_STORE_APPEND, from->entries[index].op, count,
+            &from->entries[index]);
+    return txn_finish(t);
+}
+
+/* A log of ops 1 to 4, two clients' entries 1 and 3 and 2 and 4, at
+ * sequences 2 and 3; then hard states until another slot is the current. */
+static uint64_t again_setup(const struct config *c)
+{
+    uint64_t sequence = 3;
+    uint32_t current;
+
+    harness_open(c);
+    harness_start(VSR_START_NEW);
+    store_run(txn_identity(1, VSR_MEMBER_FULL));
+    store_run(txn_append(2, 2, 100));
+    store_run(txn_append(3, 2, 100));
+    current = h.store->current;
+    while (h.store->current == current) {
+        store_run(txn_hard(++sequence, VSR_MEMBER_FULL));
+    }
+    return sequence;
+}
+
+/* What an APPEND of held entries leaves as it was: the log, its end, each op's
+ * client and link to the client's entry before, and each client's latest. */
+struct again_index {
+    uint64_t log_begin;
+    uint64_t log_end;
+    struct vsr_io_op_ref ops[5];
+    uint64_t retained[2];
+};
+
+static struct again_index again_index(void)
+{
+    struct again_index x;
+
+    memset(&x, 0, sizeof(x));
+    x.log_begin = h.store->log_begin;
+    x.log_end = h.store->log_end;
+    for (uint64_t op = 1; op < 5; ++op) {
+        x.ops[op] = *op_ref(op);
+    }
+    for (uint32_t i = 0; i < 2; ++i) {
+        struct vsr_id client = {0x1000 + i, 1};
+
+        x.retained[i] = client_of(client)->retained;
+    }
+    return x;
+}
+
+static void same_index(const struct again_index *x)
+{
+    CHECK(h.store->log_begin == x->log_begin && h.store->log_end == x->log_end);
+    for (uint64_t op = 1; op < 5; ++op) {
+        const struct vsr_io_op_ref *ref = op_ref(op);
+
+        CHECK(ref->op == op);
+        CHECK(ref->client.hi == x->ops[op].client.hi &&
+              ref->client.lo == x->ops[op].client.lo);
+        CHECK(ref->previous == x->ops[op].previous);
+    }
+    for (uint32_t i = 0; i < 2; ++i) {
+        struct vsr_id client = {0x1000 + i, 1};
+
+        CHECK(client_of(client)->retained == x->retained[i]);
+    }
+}
+
+/* Ops 1 to 4 as their APPENDs stored them, at revision `sequence`, and each
+ * client's latest entry; at an older revision than the last APPEND of held
+ * entries, a REQUEST load is told to try again, as after a TRUNCATE. */
+static void again_entries(uint64_t sequence)
+{
+    const bool older = sequence < h.store->reindexed;
+    const struct txn *const from[] = {&txns[2], &txns[2], &txns[3], &txns[3]};
+    const uint32_t index[] = {0, 1, 0, 1};
+    uint64_t first = 1;
+
+    /* A LOAD may end where the next op is in another record. */
+    while (first < 5) {
+        const struct vsr_loaded *loaded;
+        const struct vsr_entry *entries;
+        uint32_t lease = NONE;
+        uint64_t op = load_log(sequence, first, 5, 4, limits.message_bytes);
+
+        harness_run();
+        loaded = expect_loaded(op, VSR_IO_OK, &lease);
+        CHECK(loaded->count >= 1 && loaded->next == first + loaded->count);
+        entries = loaded->items;
+        for (uint32_t i = 0; i < loaded->count; ++i) {
+            check_entry(&entries[i], from[first - 1 + i], index[first - 1 + i]);
+        }
+        first = loaded->next;
+        release_lease(lease);
+    }
+    for (uint32_t i = 0; i < 2; ++i) {
+        struct vsr_id client = {0x1000 + i, 1};
+        const struct vsr_loaded *loaded;
+        uint32_t lease = NONE;
+        uint64_t op = load_request(sequence, client);
+
+        harness_run();
+        loaded = expect_loaded(op, older ? VSR_IO_RETRY : VSR_IO_OK, &lease);
+        if (!older) {
+            CHECK(loaded->count == 1);
+            check_entry(loaded->items, &txns[3], i);
+            release_lease(lease);
+        }
+    }
+}
+
+/* Held entries named again: the log, its end and the clients' index stay,
+ * each op's record is the new one, and the older revision still reads them
+ * where they were. */
+static void test_append_again(void)
+{
+    const struct config c = plain_config();
+    struct again_index before;
+    uint64_t sequence = again_setup(&c);
+    uint64_t moved;
+
+    before = again_index();
+    store_run(txn_again(moved = ++sequence, &txns[2], 1, 1));
+    store_run(txn_again(++sequence, &txns[3], 0, 2));
+    same_index(&before);
+    CHECK(op_ref(1)->sequence == 2 && op_ref(2)->sequence == moved);
+    CHECK(op_ref(3)->sequence == sequence && op_ref(4)->sequence == sequence);
+    CHECK(h.store->versions_count == 3);
+    again_entries(sequence);
+    again_entries(moved - 1);
+    harness_close();
+}
+
+/* Refused, the store failed: an APPEND that begins below log_begin, one that
+ * goes past the end from inside the log, a gap, and an op of another client. */
+static void test_append_again_refused(void)
+{
+    static struct vsr_entry entries[3];
+    const struct config c = plain_config();
+
+    for (uint32_t way = 0; way < 4; ++way) {
+        uint64_t sequence = again_setup(&c);
+        struct txn *t;
+        uint64_t first = 0;
+        uint32_t count = 0;
+
+        store_run(txn_trim(++sequence, 2));
+        entries[0] = txns[2].entries[0];
+        entries[1] = txns[2].entries[1];
+        entries[2] = txns[3].entries[0];
+        switch (way) {
+        case 0: /* Ops 1 to 3, log_begin 2. */
+            first = 1;
+            count = 3;
+            break;
+        case 1: /* Ops 3 to 5, log_end 5. */
+            entries[0] = txns[3].entries[0];
+            entries[1] = txns[3].entries[1];
+            entries[2] = txns[3].entries[1];
+            entries[2].op = 5;
+            first = 3;
+            count = 3;
+            break;
+        case 2: /* Op 6, log_end 5. */
+            entries[0] = txns[3].entries[1];
+            entries[0].op = 6;
+            first = 6;
+            count = 1;
+            break;
+        default: /* Op 3 of client 0x1001, which is 0x1000's. */
+            entries[0] = txns[3].entries[1];
+            entries[0].op = 3;
+            first = 3;
+            count = 1;
+            break;
+        }
+        t = txn_begin(++sequence);
+        txn_add(t, VSR_STORE_APPEND, first, count, entries);
+        expect_completion(submit(txn_finish(t)), VSR_IO_CORRUPT);
+        CHECK(h.store->state == VSR_IO_STORE_FAILED);
+        harness_close();
+    }
+}
+
+/* A crash in a move: a restart from each revision, before the first piece,
+ * between them and after the last, recovers ops 1 to 4 and the clients'
+ * index as they were. */
+static void test_again_recovers(void)
+{
+    const struct config c = plain_config();
+
+    for (uint32_t pieces = 0; pieces <= 2; ++pieces) {
+        uint64_t sequence = again_setup(&c);
+        struct again_index before = again_index();
+
+        if (pieces >= 1) {
+            store_run(txn_again(++sequence, &txns[2], 0, 2));
+        }
+        if (pieces >= 2) {
+            store_run(txn_again(++sequence, &txns[3], 0, 2));
+        }
+        expect_recovered(&c, sequence);
+        same_index(&before);
+        again_entries(sequence);
+        harness_close();
+    }
+}
+
+/* Once the slots behind a move have freed, recovery meets ops 3 and 4 before
+ * ops 1 and 2: their last records are in that order. It fills in what it
+ * meets, and rebuilds the clients' index as if it had read them in order. */
+static void test_again_recovers_later_first(void)
+{
+    struct config c = plain_config();
+    struct again_index before;
+    uint64_t sequence;
+    uint64_t op;
+    uint32_t current;
+
+    c.segments = c.max_segments = 4;
+    sequence = again_setup(&c);
+    before = again_index();
+    store_run(txn_again(++sequence, &txns[2], 0, 2));
+    current = h.store->current;
+    while (h.store->current == current) {
+        store_run(txn_hard(++sequence, VSR_MEMBER_FULL));
+    }
+    store_run(txn_again(++sequence, &txns[3], 0, 2));
+    const uint64_t later = sequence;
+    store_run(txn_again(++sequence, &txns[2], 0, 2));
+    op = submit_sync(sequence);
+    harness_run();
+    expect_completion(op, VSR_IO_OK);
+    expect_completion(submit_reclaim(sequence), VSR_IO_OK);
+    harness_run();
+    /* Nothing older than ops 3 and 4 is left. */
+    CHECK(vsr_io_store_free_floor(h.store) == later);
+    for (uint32_t i = 0; i < h.store->slots; ++i) {
+        CHECK(h.store->segments[i].phase == VSR_IO_SEGMENT_FREE ||
+              h.store->segments[i].first_sequence >= later - 1);
+    }
+    expect_recovered(&c, sequence);
+    same_index(&before);
+    CHECK(op_ref(3)->sequence == later && op_ref(1)->sequence == sequence);
+    again_entries(sequence);
+    harness_close();
+}
+
 /* The one log set aside holds these bytes, and `log` is another one. */
 static void expect_log_aside(const unsigned char *image, uint64_t size)
 {
@@ -5959,7 +6807,7 @@ static void expect_refused(const struct config *c, uint32_t mode,
                 ended, status.refused, refused);
     }
     CHECK(ended == VSR_IO_REFUSED && status.refused == refused);
-    CHECK(h.store->open_changed == 1); /* A STATUS op says so. */
+    CHECK(h.store->status_changed == 1); /* A STATUS op says so. */
     CHECK(status.error == 0 && h.store->state == VSR_IO_STORE_FAILED);
     CHECK(disk.writes == 0 && disk.fallocates == 0);
     CHECK(disk.flushes == 0 && disk.dir_flushes == 0);
@@ -5977,6 +6825,19 @@ static void image_fix_record(uint64_t offset)
     vsr_io_put_u32(record + 44, vsr_io_crc32c(0, record, 44));
 }
 
+/* The op of the newest completed record in the snapshot of `sequence`. */
+static uint64_t newest_result(uint64_t sequence)
+{
+    uint64_t op = 0;
+
+    for (uint32_t i = 0; i < snapshots[sequence].clients_count; ++i) {
+        const struct snap_client *client = &snapshots[sequence].clients[i];
+
+        op = client->op > op ? client->op : op;
+    }
+    return op;
+}
+
 /* Every prefix of the script: the crash after sequence n (every block
  * kept) recovers exactly n with the indexes, the state and the base of
  * its snapshot, in a superblock with run + 1 and the floor n; the script
@@ -5987,12 +6848,13 @@ static void recover_prefixes(uint8_t sync_mode)
 {
     struct config c = script_config(sync_mode);
     bool reused = false;
+    bool results = false;
     uint64_t header_bytes;
     uint64_t max_record;
 
-    /* The smallest segment, so the script wraps the segment table. */
+    /* About the smallest segment, so the script wraps the segment table. */
     derive(&header_bytes, &max_record);
-    c.segment_bytes = round_up(header_bytes + max_record, BLOCK);
+    c.segment_bytes = round_up(header_bytes + max_record, BLOCK) + 2 * BLOCK;
 
     for (uint64_t n = 1; n <= SCRIPT_LENGTH; ++n) {
         const struct vsr_loaded *loaded = NULL;
@@ -6022,6 +6884,8 @@ static void recover_prefixes(uint8_t sync_mode)
                   (snapshots[n].log_begin != 0 ? snapshots[n].log_begin : 1) &&
               row->log_end ==
                   (snapshots[n].log_end != 0 ? snapshots[n].log_end : 1));
+        CHECK(row->clients_through == newest_result(n));
+        results = results || row->clients_through != 0;
         CHECK(row->hard.role == VSR_MEMBER_FULL && row->hard.view == 1);
         CHECK(row->hard.epoch != NULL && row->hard.epoch->current != NULL &&
               row->hard.epoch->current->count == 1 &&
@@ -6058,7 +6922,7 @@ static void recover_prefixes(uint8_t sync_mode)
         expect_recovered(&c, n + 3);
         harness_close();
     }
-    CHECK(reused);
+    CHECK(reused && results);
 }
 
 static void test_recover_prefixes(void)
@@ -6328,6 +7192,7 @@ static void test_replicated_damage(void)
     for (uint32_t m = 0; m < 2; ++m) {
         struct config c = replicated_config(modes[m]);
 
+        c.segments = c.max_segments = 8; /* No flush for want of room. */
         for (uint32_t carried = 0; carried < 2; ++carried) {
             for (uint64_t record = 1; record <= 3; record += 2) {
                 replicated_log(&c, carried != 0);
@@ -6443,17 +7308,17 @@ static void test_recover_superblocks(void)
     struct config c = plain_config();
     struct vsr_io_wire_superblock superblock;
     uint64_t sequence = 2;
-    uint64_t held;
+    const struct txn *held;
 
     c.segments = 2;
     c.max_segments = 3;
     harness_open(&c);
+    hold_growth(&c);
     harness_start(VSR_START_NEW);
     plain_run(1, 1);
-    while (h.store->slots < 3) {
-        store_run(txn_append(sequence, 4, 128));
-        sequence++;
-    }
+    held = fill_log(&sequence);
+    allow_growth(&c);
+    store_run(held);
     /* Creation wrote revision 1 to both, the identity 2 to copy 0, the
      * growth 3 to copy 1. */
     read_superblock(0, &superblock);
@@ -6478,22 +7343,14 @@ static void test_recover_superblocks(void)
     harness_close();
     /* A crash between the growth's FALLOCATE and its superblock. */
     harness_open(&c);
+    hold_growth(&c);
     harness_start(VSR_START_NEW);
     plain_run(1, 1);
     sequence = 2;
-    while (h.store->growth == 0) {
-        uint64_t op = submit(txn_append(sequence, 4, 128));
-
-        if (h.store->growth == 0) {
-            expect_completion(op, VSR_IO_OK);
-            harness_run();
-            snapshot_take();
-        } else {
-            held = op;
-        }
-        sequence++;
-    }
-    (void)held;
+    held = fill_log(&sequence);
+    snapshot_take();
+    allow_growth(&c);
+    (void)submit(held);
     CHECK(harness_prepare() == 1);
     harness_complete(pending_of(VSR_IO_SQE_FALLOCATE));
     CHECK(harness_prepare() == 1);
@@ -6910,6 +7767,17 @@ static void test_recover_splice(void)
     harness_close();
 }
 
+/* Two slots at most, and a ring so long that the store asks for no flush to
+ * let it go round (decisions/tail-ring). */
+static struct config freeing_config(uint8_t sync_mode)
+{
+    struct config c = script_config(sync_mode);
+
+    c.segments = c.max_segments = 2;
+    c.cache_bytes += 8 * c.segment_bytes;
+    return c;
+}
+
 /* Records of four entries until the current slot changes: the sequence
  * that opened the new slot. */
 static uint64_t fill_slot(uint64_t sequence)
@@ -6922,21 +7790,21 @@ static uint64_t fill_slot(uint64_t sequence)
     return sequence - 1;
 }
 
-/* Slot 0 freed with the superblock write naming slot 1 as the start
- * dirty, slot 1 full: the transaction returned (at the next sequence)
- * needs slot 0. Slot 0 holds sequence 1 and the records up to the one
- * that opened slot 1; a TRIM, a capture and its PUBLISH, a SYNC and a
- * RECLAIM put every floor term above it; the records that filled slot 1
+/* Slot 1 full: the transaction returned (at the next sequence) needs another
+ * slot. Slot 0 holds sequence 1 and the records up to the one that opened
+ * slot 1; a TRIM, a capture and its PUBLISH, at *published, and a SYNC put
+ * every floor term above it but the RECLAIM's; the records that filled slot 1
  * after the SYNC are written, not flushed. */
-static const struct txn *freeing_setup(const struct config *c)
+static const struct txn *freeing_fill(const struct config *c,
+                                      uint64_t *published)
 {
     struct vsr_id x = {0x51, 1};
     const struct txn *t;
-    uint64_t published;
     uint64_t sequence;
     uint64_t op;
 
     harness_open(c);
+    hold_growth(c);
     harness_start(VSR_START_NEW);
     store_run(txn_identity(1, VSR_MEMBER_FULL));
     sequence = fill_slot(2); /* Opened slot 1. */
@@ -6947,7 +7815,7 @@ static const struct txn *freeing_setup(const struct config *c)
     op = submit_sync(sequence);
     harness_run();
     expect_completion(op, VSR_IO_OK);
-    published = sequence;
+    *published = sequence;
     for (;;) {
         t = txn_append(++sequence, 4, 250);
         CHECK(h.store->head % BLOCK == 0); /* No wrap padding to count. */
@@ -6957,6 +7825,16 @@ static const struct txn *freeing_setup(const struct config *c)
         store_run(t);
     }
     CHECK(h.store->written > h.store->flushed); /* Unflushed records. */
+    return t;
+}
+
+/* freeing_fill, then its RECLAIM: slot 0 freed with the superblock write
+ * naming slot 1 as the start dirty. */
+static const struct txn *freeing_setup(const struct config *c)
+{
+    uint64_t published;
+    const struct txn *t = freeing_fill(c, &published);
+
     expect_completion(submit_reclaim(published), VSR_IO_OK);
     CHECK(h.store->segments[0].phase == VSR_IO_SEGMENT_FREEING);
     CHECK(h.store->start_slot == 1 && h.store->superblock_dirty == 1);
@@ -6987,7 +7865,7 @@ static void complete_writes(void)
  * flush issued before the write completed, which does not count. */
 static void test_freeing_flush(void)
 {
-    struct config c = script_config(VSR_IO_SYNC_FDATASYNC);
+    struct config c = freeing_config(VSR_IO_SYNC_FDATASYNC);
     struct vsr_io_completion completion;
     const struct txn *t;
     uint64_t superblock_at;
@@ -6995,7 +7873,6 @@ static void test_freeing_flush(void)
     uint64_t op;
     uint32_t at;
 
-    c.max_segments = 2;
     /* The crash. */
     t = freeing_setup(&c);
     CHECK(harness_prepare() == 1);
@@ -7147,8 +8024,8 @@ static void test_reclaim_media(void)
     struct vsr_id x = {0x51, 1};
 
     for (uint32_t mode = 0; mode < 2; ++mode) {
-        struct config c = script_config(mode == 0 ? VSR_IO_SYNC_FDATASYNC
-                                                  : VSR_IO_SYNC_DSYNC);
+        struct config c = freeing_config(mode == 0 ? VSR_IO_SYNC_FDATASYNC
+                                                   : VSR_IO_SYNC_DSYNC);
         const struct txn *t;
         uint64_t reclaimed;
         uint64_t retained;
@@ -7158,7 +8035,6 @@ static void test_reclaim_media(void)
         uint64_t op;
         uint32_t phase;
 
-        c.max_segments = 2;
         /* The RECLAIM term: the base covers client 0xC's record, the
          * TRIM and its RECLAIM are above the media. */
         sequence = media_setup(&c);
@@ -7202,13 +8078,12 @@ static void test_reclaim_media(void)
         harness_close();
         CHECK(pending == sequence && floor == 1);
         CHECK(phase == VSR_IO_SEGMENT_SEALED);
-        /* The SYNC of the PUBLISH lets both terms through. */
+        /* The SYNC of the PUBLISH lets both terms through, or the flush that
+         * the store asks for while it has no room (decisions/log-room). */
         sequence = media_trim(media_setup(&c));
         harness_capture(x);
         store_run(txn_publish(++sequence, x, h.store->log_end - 1));
         expect_completion(submit_reclaim(sequence), VSR_IO_OK);
-        CHECK(h.store->segments[0].number == 1 ||
-              mode == 1); /* O_DSYNC: on media once written. */
         op = submit_sync(sequence);
         harness_run();
         expect_completion(op, VSR_IO_OK);
@@ -7221,21 +8096,23 @@ static void test_reclaim_media(void)
         if (mode == 1) {
             continue;
         }
-        /* A STORE that needs a slot while only a term waiting for the
-         * media keeps slot 0: held, and the store flushes on its own. */
+        /* Without room, and with no SYNC or STORE to come, the store flushes
+         * on its own, and slot 0 is there for the next STORE. */
         sequence = media_trim(media_setup(&c));
         expect_completion(submit_reclaim(sequence), VSR_IO_OK);
         harness_capture(x);
+        disk.flushes = 0;
         store_run(txn_publish(++sequence, x, h.store->log_end - 1));
         expect_completion(submit_reclaim(sequence), VSR_IO_OK);
-        CHECK(h.store->segments[0].number == 1);
-        CHECK(disk.flushes == 0 && h.store->syncs_count == 0);
+        harness_run();
+        CHECK(disk.flushes >= 1 && h.store->syncs_count == 0);
+        CHECK(h.store->segments[0].phase == VSR_IO_SEGMENT_FREE);
         while (h.store->current == 1) {
             op = submit(txn_append(++sequence, 4, 250));
             harness_run();
             expect_completion(op, VSR_IO_OK);
         }
-        CHECK(h.store->current == 0 && disk.flushes >= 2);
+        CHECK(h.store->current == 0);
         CHECK(h.store->client_base_floor == h.store->client_base);
         harness_close();
     }
@@ -7253,7 +8130,7 @@ static void test_base_pending(void)
     uint64_t sequence;
     uint64_t op;
 
-    c.max_segments = 2;
+    c.segments = c.max_segments = 24; /* No flush for want of room. */
     sequence = media_trim(media_setup(&c));
     op = submit_sync(sequence);
     harness_run();
@@ -7301,7 +8178,7 @@ static void test_client_freed(void)
     uint64_t sequence;
     uint64_t op;
 
-    c.max_segments = 2;
+    c.segments = c.max_segments = 2;
     sequence = media_setup(&c); /* Client 0xC's record at 2, in slot 0. */
     store_run(txn_trim(++sequence, h.store->log_end - 1));
     harness_capture(x);
@@ -7505,17 +8382,17 @@ static void expect_client(uint64_t sequence, struct vsr_id client,
 /* A base file's records wait in the client table until the transaction
  * held for the file packs: a CLIENT load meanwhile is answered from the
  * log alone (it found the file's record, which no base file of the store
- * held yet, and completed CORRUPT), a client admitted before the load
- * stays in flight, and the entry of a client only the file holds takes
- * its place at once and outlives a REPLY. A second base_begin drops what
- * the first load gave. Then a PUBLISH whose own CLIENTS change passes the
+ * held yet, and completed CORRUPT), and the entry of a client only the file
+ * holds takes its place at once. A second base_begin drops what the first load
+ * gave. Then a PUBLISH whose own CLIENTS change passes the
  * file's record: the file does not cover that client. */
 static void test_base_staged(void)
 {
     struct config c = base_config();
     struct vsr_id a = {0xA, 1}; /* The log's record 1, the file's 5. */
     struct vsr_id b = {0xB, 1}; /* Only the file holds it. */
-    struct vsr_id n = {0xC, 1}; /* Admitted; the file holds it too. */
+    struct vsr_id n = {
+        0xC, 1}; /* Its entry is in the log, its record in the file. */
     struct vsr_id d = {0xD, 1}; /* Only an abandoned load held it. */
     struct vsr_id z = {0x53, 1};
     struct vsr_id y = {0x52, 1};
@@ -7534,8 +8411,10 @@ static void test_base_staged(void)
     harness_open(&c);
     harness_start(VSR_START_NEW);
     store_run(txn_identity(1, VSR_MEMBER_FULL));
-    store_run(txn_clients(2, 1, &a, &number, &log_op, 8));
-    CHECK(vsr_io_store_admit(h.store, n));
+    (void)txn_clients(2, 1, &a, &number, &log_op, 8);
+    t = &txns[2];
+    txn_entries(t, 1, 1, 8, n, 6);
+    store_run(txn_finish(t));
     /* The file's records, composed in an unused transaction. */
     (void)txn_clients(TXN_MAX - 1, 3, ids, numbers, ops, 24);
     memcpy(records, txns[TXN_MAX - 1].records, sizeof(records));
@@ -7545,6 +8424,11 @@ static void test_base_staged(void)
     vsr_io_store_base_begin(h.store);
     CHECK(base_record_of(d, 9, 4, 64) == VSR_OK);
     CHECK(client_of(d) != NULL && h.store->clients_count == 3);
+    for (uint64_t i = 0; i < 3; ++i) { /* Two histories of three clients. */
+        struct vsr_id more = {0xE, i + 1};
+
+        CHECK(base_record_of(more, 1, 1, 64) == VSR_OK);
+    }
     CHECK(base_record_of(b, 4, 2, 64) == VSR_ELIMIT);
     vsr_io_store_base_begin(h.store);
     CHECK(client_of(d) == NULL && h.store->clients_count == 2);
@@ -7556,10 +8440,8 @@ static void test_base_staged(void)
     CHECK(base_record_of(a, 5, 2, 64) == VSR_EINVAL);
     expect_client(2, a, 1, 1);
     expect_client(2, b, 0, 0);
-    CHECK(client_of(n)->inflight == 1 && client_of(n)->current.number == 0);
-    CHECK(h.store->clients_count == 3 && !vsr_io_store_admit(h.store, d));
-    vsr_io_store_replied(h.store, b);
-    CHECK(client_of(b) != NULL && h.store->clients_count == 3);
+    CHECK(client_of(n)->retained == 1 && client_of(n)->current.number == 0);
+    CHECK(h.store->clients_count == 3);
     vsr_io_store_base_end(h.store, z, 3);
     vsr_io_store_base_resume(h.store, VSR_IO_OK);
     expect_completion(op, VSR_IO_OK);
@@ -7568,7 +8450,7 @@ static void test_base_staged(void)
         op = load_client(2, ids[i]);
         (void)expect_loaded(op, VSR_IO_RETRY, &lease);
     }
-    CHECK(client_of(n)->inflight == 0 && h.store->client_base == 3);
+    CHECK(client_of(n)->retained == 0 && h.store->client_base == 3);
     /* The held transaction itself completes a's request 7, past the
      * file's 6: the file covers only the two others. */
     number = 7;
@@ -7595,56 +8477,67 @@ static void test_base_staged(void)
     harness_close();
 }
 
-/* A client admitted before a RESTORE is still in flight after it, with
- * no record: with a file that does not cover it, and with none (a
- * witness). It still counts toward max_clients, and a REPLY forgets it.
- * The RESTORE deleted it, and admission let in one client too many. */
-static void test_restore_keeps_admissions(void)
+/* A RESTORE whose file brings max_clients clients, over a log whose entries
+ * name as many others: both have a place until the old suffix is cut, and the
+ * room for new clients follows (decisions/core-admits-clients). A recovery of
+ * that log takes them all again. */
+static void test_restore_two_histories(void)
 {
-    const uint32_t roles[2] = {VSR_MEMBER_FULL, VSR_MEMBER_WITNESS};
+    struct config c = base_config();
+    struct vsr_client_record records[4];
+    struct vsr_id z = {0x53, 1};
+    struct vsr_id ids[4];
+    uint64_t numbers[4];
+    uint64_t ops[4];
+    uint64_t offsets[4];
+    uint64_t room = 0;
+    struct txn *t;
+    uint64_t op;
 
-    for (uint32_t r = 0; r < 2; ++r) {
-        struct config c = base_config();
-        struct vsr_id a = {0xA, 1};
-        struct vsr_id n = {0xC, 1};
-        struct vsr_id d = {0xD, 1};
-        struct vsr_id z = {0x53, 1};
-        uint64_t number = 1;
-        uint64_t log_op = 1;
-        uint64_t op;
-
-        c.max_clients = roles[r] == VSR_MEMBER_FULL ? 2 : 1;
-        harness_open(&c);
-        harness_start(VSR_START_NEW);
-        store_run(txn_identity(1, roles[r]));
-        if (roles[r] == VSR_MEMBER_FULL) {
-            store_run(txn_clients(2, 1, &a, &number, &log_op, 8));
-        } else {
-            store_run(txn_hard(2, roles[r]));
-        }
-        CHECK(vsr_io_store_admit(h.store, n));
-        op = submit(txn_restore(3, z, 4, roles[r]));
-        if (roles[r] == VSR_MEMBER_FULL) {
-            CHECK(vsr_io_store_base_wanted(h.store, NULL, NULL));
-            vsr_io_store_base_begin(h.store);
-            CHECK(base_record_of(a, 5, 3, 64) == VSR_OK);
-            vsr_io_store_base_end(h.store, z, 3);
-            vsr_io_store_base_resume(h.store, VSR_IO_OK);
-        }
-        expect_completion(op, VSR_IO_OK);
-        CHECK(h.store->restored == 3 && h.store->client_base == 3);
-        CHECK(client_of(n) != NULL);
-        CHECK(client_of(n)->inflight == 1 &&
-              client_of(n)->current.number == 0 &&
-              client_of(n)->base_offset == UINT64_MAX);
-        CHECK(h.store->clients_count == c.max_clients);
-        CHECK(!vsr_io_store_admit(h.store, d));
-        vsr_io_store_replied(h.store, n);
-        CHECK(client_of(n) == NULL);
-        CHECK(vsr_io_store_admit(h.store, d));
-        expect_no_completion();
-        harness_close();
+    c.max_clients = 4;
+    harness_open(&c);
+    CHECK(!vsr_io_store_client_room(h.store, &room));
+    harness_start(VSR_START_NEW);
+    CHECK(vsr_io_store_client_room(h.store, &room) && room == 4);
+    store_run(txn_identity(1, VSR_MEMBER_FULL));
+    /* Ops 1 to 3 without a client of their own, then four that stay. */
+    expect_completion(
+        submit(txn_append_client(2, 3, 8, (struct vsr_id){0xA, 1}, 1)),
+        VSR_IO_OK);
+    for (uint32_t i = 0; i < 4; ++i) {
+        expect_completion(submit(txn_append_client(
+                              3 + i, 1, 8, (struct vsr_id){0xA, i + 1}, 9)),
+                          VSR_IO_OK);
+        harness_run();
+        ids[i] = (struct vsr_id){0xB, i + 1};
+        numbers[i] = 1;
+        ops[i] = i < 3 ? i + 1 : 3;
     }
+    CHECK(vsr_io_store_client_room(h.store, &room) && room == 0);
+    (void)txn_clients(TXN_MAX - 1, 4, ids, numbers, ops, 8);
+    memcpy(records, txns[TXN_MAX - 1].records, sizeof(records));
+    base_file_write(records, 4, offsets);
+    op = submit(txn_restore(7, z, 3, VSR_MEMBER_FULL));
+    vsr_io_store_base_begin(h.store);
+    for (uint32_t i = 0; i < 4; ++i) {
+        CHECK(base_record_of(ids[i], numbers[i], ops[i], offsets[i]) == VSR_OK);
+    }
+    vsr_io_store_base_end(h.store, z, 7);
+    vsr_io_store_base_resume(h.store, VSR_IO_OK);
+    expect_completion(op, VSR_IO_OK);
+    CHECK(h.store->clients_count == 8 && h.store->clients_completed == 4);
+    CHECK(vsr_io_store_client_room(h.store, &room) && room == 0);
+    /* The suffix goes: a held STORE with entries gives no number, since the
+     * core counts their clients itself. */
+    (void)txn_truncate(8, 4, 1, 8);
+    t = &txns[8];
+    t->entries[0].request.client = ids[0];
+    t->entries[0].request.number = 2;
+    expect_completion(submit(txn_finish(t)), VSR_IO_OK);
+    CHECK(h.store->clients_count == 4);
+    CHECK(vsr_io_store_client_room(h.store, &room) && room == 0);
+    expect_no_completion();
+    harness_close();
 }
 
 /* -------------------------------------------------------------------------
@@ -7830,7 +8723,9 @@ static void checked_change(struct checked *c, uint32_t type, uint32_t count,
             CHECK(op < CHECKED_OPS);
             c->appended[op] = 1;
         }
-        c->log_end = first + count;
+        if (first + count > c->log_end) {
+            c->log_end = first + count;
+        }
         break;
     case VSR_STORE_TRUNCATE:
         for (uint64_t op = first; op < c->log_end && op < CHECKED_OPS; ++op) {
@@ -8236,7 +9131,9 @@ static void walk_apply(uint64_t sequence)
                     walk.next_number[ci] = entry->request.number + 1;
                 }
             }
-            walk.log_end = change->first + change->count;
+            if (change->first + change->count > walk.log_end) {
+                walk.log_end = change->first + change->count;
+            }
             break;
         case VSR_STORE_TRUNCATE:
             if (change->first < walk.log_end) {
@@ -8853,6 +9750,22 @@ static void walk_crash(uint8_t arg)
     }
 }
 
+/* The disk fails for now: the next writes, flushes or growths end with an
+ * error a wait ends, or short, and keep what the fault's bits choose. */
+static void walk_fault(uint8_t arg)
+{
+    static const uint8_t opcodes[4] = {VSR_IO_SQE_WRITE, VSR_IO_SQE_WRITE,
+                                       VSR_IO_SQE_FSYNC, VSR_IO_SQE_FALLOCATE};
+    static const int32_t errors[4] = {-EIO, -ENOSPC, -ENOMEM, 0};
+    uint8_t opcode = opcodes[arg & 3];
+    int32_t error = errors[(arg >> 5) & 3];
+
+    disk.fail_opcode = opcode;
+    disk.fail_times = 1 + ((arg >> 2) & 7);
+    disk.fail_result = opcode != VSR_IO_SQE_WRITE && error == 0 ? -EIO : error;
+    disk.fail_bits = (arg & 0x80) != 0 ? arg : 0;
+}
+
 static void walk_step(uint8_t action, uint8_t arg)
 {
     uint32_t ci = arg % WALK_CLIENTS;
@@ -8870,6 +9783,9 @@ static void walk_step(uint8_t action, uint8_t arg)
     }
     h.now += (uint64_t)(action >> 4) * 10000000; /* Idle writes fire. */
     switch (action & 15) {
+    case 3:
+        walk_fault(arg);
+        break;
     case 9:
         walk_housekeep(); /* A PUBLISH is a record too. */
         if (!walk.exhausted) {
@@ -8905,10 +9821,7 @@ static void walk_step(uint8_t action, uint8_t arg)
         walk_check_request(ci);
         break;
     case 13:
-        CHECK(vsr_io_store_admit(h.store, walk_ids[ci]));
-        if ((arg & 4) != 0) {
-            vsr_io_store_replied(h.store, walk_ids[ci]);
-        }
+        harness_poll();
         break;
     case 14:
         walk_crash(arg);
@@ -9006,17 +9919,21 @@ static void walk_seeded(uint64_t seed, size_t size, uint32_t durability)
             " stores (%" PRIu64 " held), %" PRIu64 " syncs, %" PRIu64
             " reclaims, %" PRIu64 " loads (%" PRIu64 " cold), %" PRIu64
             " captures, %" PRIu64 " crashes (%" PRIu64 " torn, %" PRIu64
-            " blocks lost, %" PRIu64 " flips): %" PRIu64 " recovered, %" PRIu64
+            " blocks lost, %" PRIu64 " flips), %" PRIu32 " writes and %" PRIu32
+            " flushes failed: %" PRIu64 " recovered, %" PRIu64
             " not found, %" PRIu64 " set aside\n",
             seed, s->steps, s->stores, s->held, s->syncs, s->reclaims, s->loads,
             s->cold, s->captures, s->crashes, s->torn, s->lost, s->flips,
-            s->recovered, s->not_found, s->aside);
+            disk.failed_writes, disk.failed_flushes, s->recovered, s->not_found,
+            s->aside);
 }
 
 static void walk_all(uint32_t durability)
 {
-    static const uint64_t seeds[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    static const uint64_t seeds[] = {1, 3, 5, 7, 8, 12, 23, 25, 31, 51, 53, 76};
     struct walk_stats total;
+    uint64_t failed_writes = 0;
+    uint64_t failed_flushes = 0;
 
     memset(&total, 0, sizeof(total));
     for (size_t i = 0; i < sizeof(seeds) / sizeof(seeds[0]); ++i) {
@@ -9028,7 +9945,10 @@ static void walk_all(uint32_t durability)
         total.lost += walk.stats.lost;
         total.captures += walk.stats.captures;
         total.aside += walk.stats.aside;
+        failed_writes += disk.failed_writes;
+        failed_flushes += disk.failed_flushes;
     }
+    CHECK(failed_writes > 0 && failed_flushes > 0);
     CHECK(total.cold > 0 && total.held > 0 && total.recovered > 0);
     CHECK(total.torn > 0 && total.lost > 0 && total.captures > 0);
     CHECK(total.aside > 0);
@@ -9069,17 +9989,16 @@ static void test_walk_bounds(void)
      * them as before any STORE (the fuzzer's second crash: the slots
      * filled under a RECLAIM that never moved and a STORE failed). */
     n = 1;
-    for (uint32_t i = 0; i < 60; ++i) {
+    for (uint32_t i = 0; i < 100; ++i) {
         bytes[n++] = 9;
         bytes[n++] = 0;
     }
     walk_run(bytes, n);
-    CHECK(!walk.failed && walk.stats.captures >= 60);
+    CHECK(!walk.failed && walk.stats.captures >= 100);
 }
 
 /* -------------------------------------------------------------------------
- * Review: errors during creation and after a CONTINUE error, the idle
- * floor on media
+ * Review: errors during creation, the idle floor on media
  * ---------------------------------------------------------------------- */
 
 /* Starts an open without driving it: the RECOVERY load's op. */
@@ -9116,11 +10035,10 @@ static uint32_t run_until(uint8_t opcode)
     return NONE;
 }
 
-/* A write or flush error while the log is created fences the store
- * under CONTINUE too: there is no log to serve from memory, and the
- * RECOVERY load (or the STOREs RECOVER's warm-up held) must complete;
- * the store stayed CREATING forever instead. */
-static void test_review_create_continue(void)
+/* A write or flush error while the log is created fences the store: the
+ * RECOVERY load, or the STOREs RECOVER's warm-up held, complete FAILED
+ * rather than never. */
+static void test_review_create_error(void)
 {
     struct config c = base_config();
     uint64_t op;
@@ -9128,7 +10046,6 @@ static void test_review_create_continue(void)
     uint32_t at;
 
     c.durability = VSR_REPLICATED;
-    c.on_write_error = VSR_IO_WRITE_ERROR_CONTINUE;
     /* The first segment's header write fails. */
     harness_open(&c);
     op = open_load(VSR_START_NEW);
@@ -9172,50 +10089,6 @@ static void test_review_create_continue(void)
     expect_completion(op, VSR_IO_FAILED);
     expect_no_completion();
     harness_close();
-}
-
-/* After a write error under CONTINUE nothing reaches the disk, so no
- * SYNC can ever complete OK: a SYNC queued before the error, and one
- * submitted after it, complete FAILED rather than never (every op gets
- * exactly one completion). One already satisfied completes OK. */
-static void test_review_sync_continue(void)
-{
-    static const uint8_t modes[2] = {VSR_IO_SYNC_FDATASYNC, VSR_IO_SYNC_DSYNC};
-    struct config c = base_config();
-
-    c.durability = VSR_REPLICATED;
-    c.on_write_error = VSR_IO_WRITE_ERROR_CONTINUE;
-    for (uint32_t m = 0; m < 2; ++m) {
-        uint64_t sync_op;
-
-        c.sync_mode = modes[m];
-        harness_open(&c);
-        harness_start(VSR_START_NEW);
-        expect_completion(submit(txn_append(1, 1, 50)), VSR_IO_OK);
-        sync_op = submit_sync(1);
-        harness_run();
-        expect_completion(sync_op, VSR_IO_OK);
-        expect_completion(submit(txn_append(2, 1, 50)), VSR_IO_OK);
-        CHECK(harness_prepare() == 1);
-        expect_completion(submit(txn_append(3, 1, 50)), VSR_IO_OK);
-        CHECK(harness_prepare() == 1); /* Two writes out. */
-        sync_op = submit_sync(3);      /* Queued before the error. */
-        disk.fail_write = -EIO;
-        harness_complete(pending_of(VSR_IO_SQE_WRITE));
-        CHECK(h.store->state == VSR_IO_STORE_READY && h.store->error == -EIO);
-        expect_completion(sync_op, VSR_IO_FAILED);
-        harness_complete(pending_of(VSR_IO_SQE_WRITE)); /* The second. */
-        CHECK(h.store->written == 1); /* Nothing is known written since. */
-        expect_completion(submit(txn_append(4, 1, 50)), VSR_IO_OK);
-        sync_op = submit_sync(4); /* After it. */
-        expect_completion(sync_op, VSR_IO_FAILED);
-        sync_op = submit_sync(1); /* Satisfied before it. */
-        expect_completion(sync_op, VSR_IO_OK);
-        harness_run();
-        expect_no_completion();
-        CHECK(harness_prepare() == 0);
-        harness_close();
-    }
 }
 
 /* The idle superblock write persists the durable floor
@@ -9917,13 +10790,12 @@ static void image_fix_header(uint32_t slot)
  * start header's log names ops nothing holds. */
 static void test_review_unreplayed_op(void)
 {
-    struct config c = script_config(VSR_IO_SYNC_FDATASYNC);
+    struct config c = freeing_config(VSR_IO_SYNC_FDATASYNC);
     struct vsr_id x = {0x51, 1};
     const struct txn *t;
     uint64_t sequence;
     uint64_t trim;
 
-    c.max_segments = 2;
     harness_open(&c);
     harness_start(VSR_START_NEW);
     store_run(txn_identity(1, VSR_MEMBER_FULL));
@@ -9932,9 +10804,10 @@ static void test_review_unreplayed_op(void)
     store_run(txn_trim(trim, h.store->log_end - 1));
     harness_capture(x);
     store_run(txn_publish(++sequence, x, h.store->log_end - 1));
-    expect_completion(submit_reclaim(sequence), VSR_IO_OK);
-    CHECK(h.store->flushed == 0 && h.store->reclaimed == 0);
     CHECK(h.store->segments[0].phase == VSR_IO_SEGMENT_SEALED);
+    CHECK(h.store->durable == 0);
+    expect_completion(submit_reclaim(sequence), VSR_IO_OK);
+    harness_run(); /* Without room the store flushes, and frees slot 0. */
     for (;;) {
         t = txn_append(++sequence, 4, 250);
         if (h.store->segments[1].used + t->bytes > c.segment_bytes) {
@@ -9942,7 +10815,7 @@ static void test_review_unreplayed_op(void)
         }
         store_run(t);
     }
-    store_run(t); /* Held for a slot: the store flushes, frees slot 0. */
+    store_run(t);
     CHECK(h.store->current == 0 && h.store->segments[0].number == 3);
     CHECK(h.store->durable == 0 && h.store->start_slot == 1);
     CHECK(txns[trim].file_offset % BLOCK == 0);
@@ -10015,82 +10888,24 @@ static void test_review_base_lowering(void)
     harness_close();
 }
 
-/* Memory-only mode (a write error under CONTINUE): nothing is written
- * any more, so every floor term applies at once and freed slots are FREE
- * at once; the slots of the table keep turning over without the disk.
- * Then the error while a slot waits for its superblock write: the slot
- * is released and the STORE held for it proceeds. */
-static void test_review_memory_only_free(void)
-{
-    struct config c = base_config();
-    const struct txn *t;
-    uint64_t sequence = 2;
-    uint32_t captures = 0;
-
-    c.durability = VSR_REPLICATED;
-    c.on_write_error = VSR_IO_WRITE_ERROR_CONTINUE;
-    c.max_segments = 2;
-    harness_open(&c);
-    harness_start(VSR_START_NEW);
-    store_run(txn_identity(1, VSR_MEMBER_FULL));
-    expect_completion(submit(txn_append(sequence++, 1, 50)), VSR_IO_OK);
-    CHECK(harness_prepare() == 1);
-    disk.fail_write = -EIO;
-    harness_complete(pending_of(VSR_IO_SQE_WRITE));
-    CHECK(h.store->state == VSR_IO_STORE_READY && h.store->error == -EIO);
-    for (uint32_t cycle = 0; cycle < 4; ++cycle) {
-        struct vsr_id id = {0x70 + captures++, 1};
-        uint32_t current = h.store->current;
-
-        while (h.store->current == current) {
-            store_run(txn_append(sequence++, 4, 250));
-        }
-        store_run(txn_trim(sequence++, h.store->log_end - 1));
-        harness_capture(id);
-        store_run(txn_publish(sequence++, id, h.store->log_end - 1));
-        expect_completion(submit_reclaim(h.store->readable), VSR_IO_OK);
-        CHECK(h.store->segments[current].phase == VSR_IO_SEGMENT_FREE);
-        CHECK(harness_prepare() == 0);
-    }
-    harness_close();
-    /* The superblock write of a freeing fails (durable mode: the setup's
-     * SYNC would wait for the interval flush of replicated mode). */
-    c = script_config(VSR_IO_SYNC_FDATASYNC);
-    c.on_write_error = VSR_IO_WRITE_ERROR_CONTINUE;
-    c.max_segments = 2;
-    t = freeing_setup(&c);
-    CHECK(harness_prepare() == 1);
-    disk.fail_write = -EIO;
-    harness_complete(pending_of(VSR_IO_SQE_WRITE));
-    CHECK(h.store->state == VSR_IO_STORE_READY && h.store->error == -EIO);
-    CHECK(h.store->segments[0].phase == VSR_IO_SEGMENT_FREE);
-    expect_completion(submit(t), VSR_IO_OK);
-    CHECK(h.store->current == 0 && h.store->readable == t->store.sequence);
-    harness_close();
-}
-
-static const uint8_t write_policies[] = {VSR_IO_WRITE_ERROR_FENCE,
-                                         VSR_IO_WRITE_ERROR_CONTINUE};
-
 /* Creation writes both superblocks in one write: any result but two
- * blocks, one whole block included, fences the store under either policy,
- * and the RECOVERY load completes FAILED. */
+ * blocks, one whole block included, fences the store, and the RECOVERY load
+ * completes FAILED. */
 static void test_short_superblock_create(void)
 {
     static const int32_t results[] = {0, BLOCK, 2 * BLOCK - 1};
 
-    for (uint32_t i = 0; i < 2 * ARRAY_COUNT(results); ++i) {
+    for (uint32_t i = 0; i < ARRAY_COUNT(results); ++i) {
         struct config c = base_config();
         uint64_t op;
         uint32_t at;
 
-        c.on_write_error = write_policies[i % 2];
         harness_open(&c);
         op = open_load(VSR_START_NEW);
         at = run_until(VSR_IO_SQE_WRITE);
         CHECK(h.pending[at].sqe.offset == 0 &&
               h.pending[at].sqe.length == 2 * BLOCK);
-        harness_complete_with(at, results[i / 2]);
+        harness_complete_with(at, results[i]);
         CHECK(h.store->state == VSR_IO_STORE_FAILED && h.store->error == -EIO);
         expect_completion(op, VSR_IO_FAILED);
         harness_poll();
@@ -10100,18 +10915,17 @@ static void test_short_superblock_create(void)
     }
 }
 
-/* Recovery's superblock write comes back short: the recovery ends FAILED
- * under either policy, with no flush or other write after it. */
+/* Recovery's superblock write comes back short: the recovery ends FAILED,
+ * with no flush or other write after it. */
 static void test_short_superblock_recovery(void)
 {
     static const int32_t results[] = {0, BLOCK - 1};
 
-    for (uint32_t i = 0; i < 2 * ARRAY_COUNT(results); ++i) {
+    for (uint32_t i = 0; i < ARRAY_COUNT(results); ++i) {
         struct config c = plain_config();
         uint64_t op;
         uint32_t at;
 
-        c.on_write_error = write_policies[i % 2];
         harness_open(&c);
         harness_start(VSR_START_NEW);
         plain_run(6, 6);
@@ -10122,7 +10936,7 @@ static void test_short_superblock_recovery(void)
         CHECK(h.store->state == VSR_IO_STORE_RECOVERING);
         CHECK(h.pending[at].sqe.offset < 2 * BLOCK &&
               h.pending[at].sqe.length == BLOCK);
-        harness_complete_with(at, results[i / 2]);
+        harness_complete_with(at, results[i]);
         CHECK(harness_prepare() == 0);
         CHECK(h.store->state == VSR_IO_STORE_FAILED && h.store->error == -EIO);
         expect_completion(op, VSR_IO_FAILED);
@@ -10131,85 +10945,88 @@ static void test_short_superblock_recovery(void)
     }
 }
 
+/* The superblock write pending fails with `result`: it goes out again after
+ * the delay, into the same copy with the same bytes, and nothing counts
+ * before it succeeded. Returns its new index. */
+static uint32_t superblock_again(int32_t result)
+{
+    uint32_t at = pending_of(VSR_IO_SQE_WRITE);
+    uint64_t floor = h.store->superblock_floor;
+    unsigned char sent[BLOCK];
+    uint64_t offset;
+
+    CHECK(at != NONE && h.pending[at].sqe.offset < 2 * BLOCK);
+    CHECK(h.pending[at].sqe.length == BLOCK);
+    offset = h.pending[at].sqe.offset;
+    memcpy(sent, h.pending[at].sqe.addr, BLOCK);
+    harness_complete_with(at, result);
+    CHECK(h.store->state == VSR_IO_STORE_READY && h.store->error == 0);
+    CHECK(h.store->waiting == EIO && h.store->superblock_floor == floor);
+    harness_poll();
+    CHECK(harness_prepare() == 0);
+    h.now += UINT64_C(10000000);
+    harness_poll();
+    CHECK(harness_prepare() == 1);
+    at = pending_of(VSR_IO_SQE_WRITE);
+    CHECK(at != NONE && h.pending[at].sqe.offset == offset);
+    CHECK(h.pending[at].sqe.length == BLOCK);
+    CHECK(memcmp(sent, h.pending[at].sqe.addr, BLOCK) == 0);
+    return at;
+}
+
 /* The superblock write of a growth, carrying a floor too, comes back
- * short or fails. FENCE: the slot isn't counted, the floor doesn't rise
- * and the STORE held for the slot completes FAILED. CONTINUE: the floor
- * doesn't rise and nothing is issued again; the held STORE and the ones
- * after it take the table's slots, and the one that finds none left
- * completes FAILED rather than wait for the growth that ended. */
+ * short or fails: the slot isn't counted and the floor doesn't rise until it
+ * went out again, and then the STORE held for the slot has it. */
 static void test_short_superblock_growth(void)
 {
     static const int32_t results[] = {0, BLOCK - 1, -EIO};
 
-    for (uint32_t i = 0; i < 2 * ARRAY_COUNT(results); ++i) {
+    for (uint32_t i = 0; i < ARRAY_COUNT(results); ++i) {
         struct config c = plain_config();
         uint64_t sequence = 2;
+        const struct txn *t;
         uint64_t op;
         uint32_t at;
 
-        c.on_write_error = write_policies[i % 2];
         c.max_segments = 3;
         harness_open(&c);
+        hold_growth(&c);
         harness_start(VSR_START_NEW);
         expect_completion(submit(txn_append(1, 4, 128)), VSR_IO_OK);
         op = submit_sync(1);
         harness_run();
         expect_completion(op, VSR_IO_OK);
-        for (;;) {
-            op = submit(txn_append(sequence++, 4, 128));
-            if (h.store->stores_count != 0) {
-                break;
-            }
-            expect_completion(op, VSR_IO_OK);
-            harness_run();
-            CHECK(sequence < 128);
-        }
+        t = fill_log(&sequence);
+        allow_growth(&c);
+        op = submit(t);
         CHECK(harness_prepare() == 1);
         harness_complete(pending_of(VSR_IO_SQE_FALLOCATE));
         CHECK(harness_prepare() == 1);
-        at = pending_of(VSR_IO_SQE_WRITE);
-        CHECK(h.pending[at].sqe.offset == 0 &&
-              h.pending[at].sqe.length == BLOCK);
         CHECK(h.store->durable == 1 && h.store->superblock_floor == 0);
-        harness_complete_with(at, results[i / 2]);
-        CHECK(h.store->error == -EIO && h.store->superblock_floor == 0);
-        if (c.on_write_error == VSR_IO_WRITE_ERROR_FENCE) {
-            CHECK(h.store->state == VSR_IO_STORE_FAILED);
-            CHECK(h.store->slots == 2);
-            expect_completion(op, VSR_IO_FAILED);
-            CHECK(harness_prepare() == 0);
-            harness_close();
-            continue;
-        }
-        CHECK(h.store->state == VSR_IO_STORE_READY);
-        while (h.store->state == VSR_IO_STORE_READY) {
-            expect_completion(op, VSR_IO_OK);
-            op = submit(txn_append(sequence++, 4, 128));
-            h.now += UINT64_C(1000000000); /* Past every interval. */
-            harness_poll();
-            CHECK(harness_prepare() == 0);
-            CHECK(sequence < 128);
-        }
-        CHECK(h.store->slots == 3 && h.store->superblock_floor == 0);
-        expect_completion(op, VSR_IO_FAILED);
+        at = superblock_again(results[i]);
+        CHECK(h.store->slots == 2);
+        expect_no_completion();
+        harness_complete(at);
+        CHECK(h.store->waiting == 0);
+        CHECK(h.store->slots == 3 && h.store->superblock_floor == 1);
+        expect_completion(op, VSR_IO_OK);
+        harness_run();
         expect_no_completion();
         harness_close();
     }
 }
 
 /* The idle superblock write comes back short. The floor it carried is not
- * taken as written under either policy, and no superblock is issued again,
- * though under CONTINUE the store stays READY with the floor still behind. */
+ * taken as written before the same write succeeded. */
 static void test_short_superblock_idle(void)
 {
     static const int32_t results[] = {0, BLOCK - 1};
 
-    for (uint32_t i = 0; i < 2 * ARRAY_COUNT(results); ++i) {
+    for (uint32_t i = 0; i < ARRAY_COUNT(results); ++i) {
         struct config c = base_config();
         uint64_t op;
         uint32_t at;
 
-        c.on_write_error = write_policies[i % 2];
         harness_open(&c);
         harness_start(VSR_START_NEW);
         expect_completion(submit(txn_append(1, 1, 50)), VSR_IO_OK);
@@ -10219,39 +11036,1421 @@ static void test_short_superblock_idle(void)
         h.now = h.store->idle_deadline;
         harness_poll();
         CHECK(harness_prepare() == 1);
-        at = pending_of(VSR_IO_SQE_WRITE);
-        CHECK(at != NONE && h.pending[at].sqe.offset < 2 * BLOCK);
-        harness_complete_with(at, results[i / 2]);
-        CHECK(h.store->error == -EIO);
-        CHECK(h.store->state == (c.on_write_error == VSR_IO_WRITE_ERROR_FENCE
-                                     ? VSR_IO_STORE_FAILED
-                                     : VSR_IO_STORE_READY));
-        for (uint32_t round = 0; round < 3; ++round) {
-            h.now += UINT64_C(1000000000);
-            harness_poll();
-            CHECK(harness_prepare() == 0);
-        }
-        CHECK(h.store->superblock_floor == 0);
+        at = superblock_again(results[i]);
+        harness_complete(at);
+        CHECK(h.store->superblock_floor == 1 && h.store->waiting == 0);
+        harness_run();
+        expect_quiet();
         harness_close();
     }
 }
 
 /* The superblock write that would release a freed slot comes back short
- * (O_DSYNC, where a completed one releases it at once): under FENCE the
- * slot is not free, since the superblock on disk may still name it. */
+ * (O_DSYNC, where a completed one releases it at once): the slot is not free
+ * until it went out again, since the superblock on disk may still name it. The
+ * STORE that needs the slot waits for that. */
 static void test_short_superblock_freeing(void)
 {
-    struct config c = script_config(VSR_IO_SYNC_DSYNC);
+    struct config c = freeing_config(VSR_IO_SYNC_DSYNC);
+    const struct txn *t;
+    uint64_t op;
     uint32_t at;
 
-    c.max_segments = 2;
-    (void)freeing_setup(&c);
+    t = freeing_setup(&c);
     CHECK(harness_prepare() == 1);
-    at = pending_of(VSR_IO_SQE_WRITE);
-    CHECK(at != NONE && h.pending[at].sqe.offset < 2 * BLOCK);
-    harness_complete_with(at, BLOCK - 1);
-    CHECK(h.store->state == VSR_IO_STORE_FAILED && h.store->error == -EIO);
+    op = submit(t);
+    at = superblock_again(BLOCK - 1);
     CHECK(h.store->segments[0].phase == VSR_IO_SEGMENT_FREEING);
+    expect_no_completion();
+    harness_complete(at);
+    expect_completion(op, VSR_IO_OK);
+    CHECK(h.store->current == 0 && h.store->readable == t->store.sequence);
+    harness_run();
+    expect_no_completion();
+    harness_close();
+}
+
+/* -------------------------------------------------------------------------
+ * A disk that fails for now (decisions/store-waits-for-disk and
+ * decisions/failed-flush-writes-again)
+ * ---------------------------------------------------------------------- */
+
+#define WAIT_MIN UINT64_C(10000000)
+#define WAIT_MAX UINT64_C(1000000000)
+
+static int32_t status_waiting(void)
+{
+    struct vsr_io_store_status status;
+
+    vsr_io_store_status(h.store, &status);
+    CHECK(status.waiting == h.store->waiting);
+    return status.waiting;
+}
+
+static uint64_t next_delay(uint64_t delay)
+{
+    return delay * 2 < WAIT_MAX ? delay * 2 : WAIT_MAX;
+}
+
+/* Completes pending SQEs, preparing more, until only those of `opcode` are
+ * left. The clock stays. */
+static void run_but(uint8_t opcode)
+{
+    for (unsigned rounds = 0; rounds < 1000; ++rounds) {
+        uint32_t found = NONE;
+
+        harness_poll();
+        harness_prepare();
+        for (uint32_t i = 0; i < PENDING_MAX && found == NONE; ++i) {
+            if (h.pending[i].state == 1 && h.pending[i].sqe.opcode != opcode) {
+                found = i;
+            }
+        }
+        if (found == NONE) {
+            return;
+        }
+        harness_complete(found);
+    }
+    CHECK(false);
+}
+
+/* Rounds of a disk that goes on failing: all that is out completes, and the
+ * clock moves to the next deadline. */
+static void run_rounds(uint32_t rounds)
+{
+    for (uint32_t i = 0; i < rounds; ++i) {
+        uint64_t deadline;
+
+        harness_poll();
+        harness_prepare();
+        for (uint32_t at = pending_first(); at != NONE; at = pending_first()) {
+            harness_complete(at);
+        }
+        harness_poll();
+        deadline = vsr_io_store_deadline(h.store);
+        if (deadline != VSR_NO_DEADLINE && deadline > h.now) {
+            h.now = deadline;
+        }
+    }
+}
+
+/* The write `at`, alone in flight, fails `times` times with `result`: each
+ * time the same bytes go out again at the same offset after a delay that
+ * doubles up to a second, and never before the failed try completed. Then it
+ * succeeds. */
+static void write_fails(uint32_t at, int32_t result, uint32_t times)
+{
+    static unsigned char sent[DISK_BYTES];
+    struct vsr_io_sqe first = h.pending[at].sqe;
+    uint64_t delay = WAIT_MIN;
+
+    CHECK(h.pending_count == 1 && first.opcode == VSR_IO_SQE_WRITE);
+    memcpy(sent, first.addr, first.length);
+    for (uint32_t i = 0; i < times; ++i) {
+        h.now += 1000; /* However long the try takes. */
+        harness_poll();
+        CHECK(harness_prepare() == 0);
+        harness_complete_with(at, result < 0 ? result
+                                             : (int32_t)first.length - result);
+        CHECK(status_waiting() == (result < 0 ? -result : EIO));
+        CHECK(h.store->state == VSR_IO_STORE_READY && h.store->error == 0);
+        harness_poll();
+        CHECK(harness_prepare() == 0);
+        CHECK(vsr_io_deadlines_earliest(&h.io->deadlines) <= h.now + delay);
+        h.now += delay - 1;
+        harness_poll();
+        CHECK(harness_prepare() == 0);
+        h.now += 1;
+        harness_poll();
+        CHECK(harness_prepare() == 1);
+        at = pending_of(VSR_IO_SQE_WRITE);
+        CHECK(at != NONE && h.pending[at].sqe.offset == first.offset);
+        CHECK(h.pending[at].sqe.length == first.length);
+        CHECK(memcmp(h.pending[at].sqe.addr, sent, first.length) == 0);
+        CHECK(status_waiting() != 0); /* Until it succeeds. */
+        delay = next_delay(delay);
+    }
+    harness_complete(at);
+    CHECK(status_waiting() == 0);
+}
+
+/* A script of STOREs, each with its SYNC, over two slots, the idle superblock
+ * write after each. The first write at file offset `offset` after the creation
+ * fails `times` times with `result`, 0 of them for none. */
+static void retry_script(const struct config *c, uint64_t offset,
+                         int32_t result, uint32_t times)
+{
+    uint64_t last = 0;
+
+    harness_open(c);
+    harness_start(VSR_START_NEW);
+    for (uint64_t sequence = 1; last == 0 || sequence <= last; ++sequence) {
+        uint64_t op = submit(sequence == 1 ? txn_identity(1, VSR_MEMBER_FULL)
+                                           : txn_append(sequence, 4, 128));
+        uint64_t sync_op = submit_sync(sequence);
+
+        for (uint32_t pass = 0; pass < 2; ++pass) {
+            if (times != 0) {
+                run_except(offset);
+            }
+            if (times != 0 && h.pending_count == 1) {
+                write_fails(pending_of(VSR_IO_SQE_WRITE), result, times);
+                times = 0;
+            }
+            harness_run();
+            if (pass == 0) {
+                expect_completion(op, VSR_IO_OK);
+                expect_completion(sync_op, VSR_IO_OK);
+                CHECK(h.store->idle_deadline != VSR_NO_DEADLINE);
+                h.now = h.store->idle_deadline;
+            }
+            expect_no_completion();
+        }
+        snapshot_take();
+        if (last == 0 && h.store->current == 1) {
+            last = sequence + 1;
+        }
+    }
+    CHECK(times == 0 && status_waiting() == 0 && h.store->error == 0);
+    CHECK(disk.writes > 0);
+}
+
+/* A record write, a segment's header write and a superblock write that fail
+ * are made again until they succeed: the disk is then what it would have been,
+ * every op completed once, OK, and the log recovers. */
+static void test_write_again(void)
+{
+    static const int32_t results[] = {-ENOSPC, -EIO, -ENOMEM, 8};
+    static unsigned char expected[DISK_BYTES];
+
+    for (uint32_t variant = 0; variant < 24; ++variant) {
+        struct config c = plain_config();
+        int32_t result = results[variant % 4];
+        uint32_t kind = variant / 4 % 3;
+        uint64_t offset;
+        uint64_t size;
+        uint32_t start = starts;
+
+        c.sync_mode = variant < 12 ? VSR_IO_SYNC_FDATASYNC : VSR_IO_SYNC_DSYNC;
+        harness_open(&c);
+        offset = kind == 0   ? slot_offset(0) + h.header_bytes
+                 : kind == 1 ? slot_offset(1)
+                             : 0;
+        starts = start; /* The generation is the same in both runs. */
+        retry_script(&c, offset, 0, 0);
+        memcpy(expected, disk_image, sizeof(expected));
+        size = disk.size;
+        harness_close();
+        starts = start;
+        retry_script(&c, offset, result, 12);
+        CHECK(disk.failed_writes == 12);
+        CHECK(disk.size == size &&
+              memcmp(expected, disk_image, sizeof(expected)) == 0);
+        expect_recovered(&c, h.store->readable);
+        harness_close();
+    }
+}
+
+/* The write of two blocks, the first of the log's records, fails twelve times
+ * with ENOSPC while STOREs and a SYNC wait: no block of another write goes out
+ * before it did, and the delays add up as they should. */
+static void test_write_order(void)
+{
+    struct config c = base_config();
+    uint64_t start;
+    uint64_t sync_op;
+    uint32_t first;
+
+    c.inflight_writes = 4;
+    harness_open(&c);
+    harness_start(VSR_START_NEW);
+    expect_completion(submit(txn_append(1, 4, 128)), VSR_IO_OK);
+    CHECK(harness_prepare() == 1);
+    first = pending_of(VSR_IO_SQE_WRITE);
+    CHECK(h.pending[first].sqe.length == 2 * BLOCK);
+    expect_completion(submit(txn_append(2, 1, 50)), VSR_IO_OK);
+    CHECK(harness_prepare() == 1); /* Both writes are out. */
+    sync_op = submit_sync(2);
+    harness_complete_with(first, -ENOSPC);
+    CHECK(status_waiting() == ENOSPC);
+    /* A third is packed, and waits its turn. */
+    expect_completion(submit(txn_append(3, 1, 50)), VSR_IO_OK);
+    harness_complete(pending_of(VSR_IO_SQE_WRITE));
+    CHECK(status_waiting() == ENOSPC && h.store->written == 0);
+    start = h.now;
+    harness_poll();
+    CHECK(harness_prepare() == 0);
+    h.now += WAIT_MIN;
+    harness_poll();
+    CHECK(harness_prepare() == 1);
+    CHECK(harness_prepare() == 0); /* The third goes after it. */
+    write_fails(pending_of(VSR_IO_SQE_WRITE), -ENOSPC, 0);
+    CHECK(h.now == start + WAIT_MIN && h.store->written == 2);
+    harness_run();
+    expect_completion(sync_op, VSR_IO_OK);
+    expect_no_completion();
+    /* The delays started over. */
+    expect_completion(submit(txn_append(4, 1, 50)), VSR_IO_OK);
+    CHECK(harness_prepare() == 1);
+    write_fails(pending_of(VSR_IO_SQE_WRITE), -EIO, 3);
+    harness_close();
+}
+
+/* A flush fails with two writes out: none is issued before both completed,
+ * then everything since the last good flush is written again before the next
+ * one, and no SYNC completes before that succeeded. The disk drops what the
+ * failed flush was to cover. A crash at any point recovers what a SYNC
+ * acknowledged. */
+static void test_flush_again(void)
+{
+    for (uint32_t stop = 0; stop < 6; ++stop) {
+        struct config c = base_config();
+        uint64_t sync_op;
+        uint64_t first;
+        uint32_t flush;
+        uint32_t third;
+        uint32_t fourth;
+        uint32_t at;
+
+        c.inflight_writes = 3;
+        harness_open(&c);
+        harness_start(VSR_START_NEW);
+        store_run(txn_identity(1, VSR_MEMBER_FULL));
+        sync_op = submit_sync(1);
+        harness_run();
+        expect_completion(sync_op, VSR_IO_OK);
+        store_run(txn_append(2, 1, 50));
+        first = txns[2].file_offset / BLOCK * BLOCK;
+        sync_op = submit_sync(2);
+        harness_poll();
+        CHECK(harness_prepare() == 1);
+        flush = pending_of(VSR_IO_SQE_FSYNC);
+        expect_completion(submit(txn_append(3, 1, 50)), VSR_IO_OK);
+        CHECK(harness_prepare() == 1);
+        third = pending_of(VSR_IO_SQE_WRITE);
+        expect_completion(submit(txn_append(4, 1, 50)), VSR_IO_OK);
+        CHECK(harness_prepare() == 1);
+        fourth = pending_last_of(VSR_IO_SQE_WRITE);
+        if (fourth == third) {
+            third = pending_of(VSR_IO_SQE_WRITE);
+        }
+        harness_complete_with(flush, -EIO);
+        CHECK(status_waiting() == EIO && h.store->error == 0);
+        CHECK(h.store->written == 1);
+        expect_completion(submit(txn_append(5, 1, 50)), VSR_IO_OK);
+        snapshot_take();
+        for (uint32_t i = 0; i < 2; ++i) {
+            h.now += 2 * WAIT_MAX;
+            harness_poll();
+            CHECK(harness_prepare() == 0);
+            if (stop >= 1 + i) {
+                harness_complete(i == 0 ? third : fourth);
+                CHECK(h.store->written == 1);
+            }
+        }
+        if (stop >= 3) {
+            harness_poll();
+            CHECK(harness_prepare() == 1);
+            at = pending_of(VSR_IO_SQE_WRITE);
+            CHECK(at != NONE && h.pending[at].sqe.offset == first);
+            CHECK(h.pending[at].sqe.length == 4 * BLOCK);
+            harness_complete(at);
+            CHECK(h.store->written == 5 && status_waiting() == EIO);
+        }
+        expect_no_completion();
+        if (stop >= 4) {
+            harness_poll();
+            CHECK(harness_prepare() == 1);
+            at = pending_of(VSR_IO_SQE_FSYNC);
+            CHECK(at != NONE);
+            expect_no_completion();
+            if (stop >= 5) {
+                harness_complete(at);
+                CHECK(status_waiting() == 0 && h.store->flushed == 5);
+                expect_completion(sync_op, VSR_IO_OK);
+                expect_no_completion();
+            }
+        }
+        /* Every block no flush covered is lost. */
+        for (uint64_t sequence = 1; sequence < 5; ++sequence) {
+            CHECK(txns[sequence].bytes <= BLOCK);
+        }
+        disk_crash(true);
+        if (stop >= 5) {
+            expect_recovered(&c, 5);
+        } else {
+            const struct vsr_loaded *loaded = NULL;
+            uint32_t lease = NONE;
+
+            harness_open_keep(&c, true);
+            CHECK(harness_recover(VSR_START_RECOVER, &loaded, &lease) ==
+                  VSR_IO_OK);
+            CHECK(loaded->sequence == 1);
+            release_lease(lease);
+        }
+        harness_close();
+    }
+}
+
+/* Flushes that fail in a row wait longer each time, though every write between
+ * them succeeds, and each has everything written again. */
+static void test_flush_delays(void)
+{
+    struct config c = base_config();
+    uint64_t delay = WAIT_MIN;
+    uint64_t sync_op;
+    uint32_t writes;
+
+    harness_open(&c);
+    harness_start(VSR_START_NEW);
+    expect_completion(submit(txn_append(1, 1, 50)), VSR_IO_OK);
+    sync_op = submit_sync(1);
+    run_but(VSR_IO_SQE_FSYNC);
+    writes = disk.writes;
+    for (uint32_t i = 0; i < 10; ++i) {
+        uint64_t failed = h.now;
+
+        harness_complete_with(pending_of(VSR_IO_SQE_FSYNC), -ENOSPC);
+        CHECK(status_waiting() == ENOSPC);
+        harness_poll();
+        CHECK(harness_prepare() == 0);
+        h.now = failed + delay - 1;
+        harness_poll();
+        CHECK(harness_prepare() == 0);
+        h.now = failed + delay;
+        run_but(VSR_IO_SQE_FSYNC);
+        CHECK(pending_of(VSR_IO_SQE_FSYNC) != NONE);
+        CHECK(disk.writes == writes + i + 1);
+        CHECK(status_waiting() == ENOSPC);
+        expect_no_completion();
+        delay = next_delay(delay);
+    }
+    CHECK(delay == WAIT_MAX);
+    harness_complete(pending_of(VSR_IO_SQE_FSYNC));
+    CHECK(status_waiting() == 0);
+    expect_completion(sync_op, VSR_IO_OK);
+    harness_close();
+}
+
+/* The entry of transaction `sequence`, one per record from op 1 on at
+ * transaction 1, reads back; whether the disk was read. */
+static bool load_one(uint64_t sequence)
+{
+    const struct vsr_loaded *loaded;
+    uint32_t reads = disk.reads;
+    uint32_t lease = NONE;
+    uint64_t op = load_log(h.store->readable, sequence, sequence + 1, 1,
+                           limits.message_bytes);
+
+    run_but(0);
+    loaded = expect_loaded(op, VSR_IO_OK, &lease);
+    CHECK(loaded->count == 1);
+    check_entry(loaded->items, &txns[sequence], 0);
+    release_lease(lease);
+    return disk.reads > reads;
+}
+
+/* The flush that was to free a slot fails: the disk may have lost the
+ * superblock that names the new start segment, so the slot waits for that
+ * superblock to be written again, where it was, and flushed. Meanwhile a crash
+ * finds the older superblock and the log whole. */
+static void test_freeing_flush_again(void)
+{
+    for (uint32_t crash = 0; crash < 2; ++crash) {
+        struct config c = freeing_config(VSR_IO_SYNC_FDATASYNC);
+        const struct txn *t = freeing_setup(&c);
+        uint64_t superblock_at;
+        uint64_t op;
+        uint32_t at;
+
+        CHECK(harness_prepare() == 1);
+        at = pending_of(VSR_IO_SQE_WRITE);
+        superblock_at = h.pending[at].sqe.offset;
+        CHECK(superblock_at < 2 * BLOCK);
+        harness_complete(at);
+        op = submit(t);
+        CHECK(harness_prepare() == 1);
+        harness_complete_with(pending_of(VSR_IO_SQE_FSYNC), -EIO);
+        CHECK(h.store->segments[0].phase == VSR_IO_SEGMENT_FREEING);
+        CHECK(h.store->stores_count == 1);
+        if (crash != 0) {
+            disk_crash(true);
+            harness_open_keep(&c, true);
+            (void)open_load(VSR_START_RECOVER);
+            harness_run();
+            if (vsr_io_store_base_wanted(h.store, NULL, NULL)) {
+                feed_base();
+                harness_run();
+            }
+            CHECK(h.store->state == VSR_IO_STORE_READY);
+            CHECK(h.store->damaged == VSR_IO_STORE_NOT_DAMAGED);
+            CHECK(h.store->segments[0].number == 1);
+            harness_close();
+            continue;
+        }
+        harness_poll();
+        h.now = vsr_io_store_deadline(h.store);
+        run_but(VSR_IO_SQE_FSYNC);
+        CHECK(disk.dirty[superblock_at / BLOCK] != 0);
+        CHECK(h.store->segments[0].phase == VSR_IO_SEGMENT_FLUSHING);
+        expect_no_completion();
+        harness_run();
+        expect_completion(op, VSR_IO_OK);
+        CHECK(h.store->current == 0);
+        harness_close();
+    }
+}
+
+/* While no flush succeeds, the ring goes round no further than the last good
+ * one: a STORE that would overwrite a byte no flush covered is held, what no
+ * flush covered is read from the ring and the rest from the disk. The failed
+ * flushes go on until the ring is full to its last byte, and what is written
+ * again is cut into writes no longer than others. Then all of it reaches the
+ * media. */
+static void test_flush_ring(void)
+{
+    for (uint32_t variant = 0; variant < 4; ++variant) {
+        bool early = (variant & 2) != 0;
+        struct config c = base_config();
+        struct vsr_io_store *store;
+        uint64_t sequence = 1;
+        uint64_t flushed;
+        uint64_t held = 0;
+        uint64_t limit;
+        uint32_t cold = 0;
+        uint32_t at;
+
+        c.segment_bytes *= 4;
+        c.flush_interval_ns = INTERVAL;
+        if ((variant & 1) != 0) {
+            c.durability = VSR_REPLICATED;
+            c.identity.durability = VSR_REPLICATED;
+        }
+        harness_open(&c);
+        harness_start(VSR_START_NEW);
+        store = h.store;
+        while (store->head <
+               (early ? h.header_bytes + 2 * BLOCK : 2 * store->ring_size)) {
+            expect_completion(submit(txn_append(sequence++, 1, 50)), VSR_IO_OK);
+            harness_run(); /* The store flushes by itself... */
+        }
+        if (early) {
+            store->flush_own = 1; /* ...once half the ring is unflushed. */
+            harness_run();
+        }
+        CHECK(disk.flushes > 0 && store->current == 0);
+        flushed = store->flushed;
+        CHECK(flushed > 0);
+        disk.fail_opcode = VSR_IO_SQE_FSYNC;
+        disk.fail_times = UINT32_MAX;
+        disk.fail_result = -EIO;
+        while (store->stores_count == 0) {
+            held = submit(txn_append(sequence++, 1, 50));
+            run_rounds(4); /* Past a hold that the rewrites end. */
+            if (store->stores_count == 0) {
+                expect_completion(held, VSR_IO_OK);
+            }
+            CHECK(store->head - store->flushed_floor <= store->ring_size);
+        }
+        run_rounds(8);
+        expect_no_completion();
+        CHECK(store->flushed == flushed && status_waiting() == EIO);
+        CHECK(store->current == 0 && store->readable == sequence - 2);
+        CHECK(store->head - store->flushed_floor == store->ring_size);
+        for (uint64_t op = 1; op <= store->readable; ++op) {
+            bool read = load_one(op);
+
+            CHECK(!read || op <= flushed);
+            cold += read ? 1 : 0;
+        }
+        CHECK(cold > 0);
+        /* No write is longer than the hold allows. When the oldest bytes of
+         * the ring are the segment's first not flushed, they are records: its
+         * header was flushed and left the ring. */
+        limit = (c.write_behind_bytes + h.max_record + BLOCK) / BLOCK * BLOCK;
+        CHECK(store->ring_size > 2 * limit);
+        for (run_but(VSR_IO_SQE_FSYNC); h.pending_count == 0;
+             run_but(VSR_IO_SQE_FSYNC)) {
+            h.now = vsr_io_store_deadline(store);
+        }
+        if (early) {
+            /* A load of ops 1 to 4: the first left the ring. The third is
+             * written, but the flush that fails takes it from the disk
+             * before the read is served. */
+            const struct vsr_loaded *loaded;
+            uint32_t lease = NONE;
+            uint64_t op =
+                load_log(store->readable, 1, 5, 4, limits.message_bytes);
+
+            CHECK(store->written == store->readable && flushed == 2);
+            CHECK(harness_prepare() == 1);
+            harness_complete(pending_of(VSR_IO_SQE_FSYNC));
+            harness_complete(pending_of(VSR_IO_SQE_READ));
+            loaded = expect_loaded(op, VSR_IO_OK, &lease);
+            CHECK(loaded->count == 2 && loaded->next == 3);
+            release_lease(lease);
+        } else {
+            harness_complete(pending_of(VSR_IO_SQE_FSYNC));
+        }
+        harness_poll();
+        h.now = vsr_io_store_deadline(store);
+        harness_poll();
+        CHECK(harness_prepare() == 1);
+        at = pending_of(VSR_IO_SQE_WRITE);
+        CHECK(at != NONE && h.pending[at].sqe.length <= limit);
+        CHECK(!early || h.pending[at].sqe.length == limit);
+        harness_complete(at);
+        CHECK(!early || store->written == flushed); /* Its last is to come. */
+        disk.fail_times = 0;
+        harness_run();
+        expect_completion(held, VSR_IO_OK);
+        CHECK(status_waiting() == 0);
+        while (store->head < 5 * store->ring_size) {
+            expect_completion(submit(txn_append(sequence++, 1, 50)), VSR_IO_OK);
+            harness_run();
+        }
+        CHECK(load_one(1) && load_one(flushed + 1));
+        harness_close();
+    }
+}
+
+/* With the disk failing, a store of either mode packs nothing once more than
+ * write_behind_bytes are unwritten, and goes on when it works. */
+static void test_write_behind_failing(void)
+{
+    for (uint32_t variant = 0; variant < 8; ++variant) {
+        bool fails_flush = (variant & 4) != 0;
+        struct config c = base_config();
+        struct vsr_io_store_status status;
+        uint64_t sequence = 1;
+        uint64_t unwritten;
+        uint64_t readable;
+        uint64_t held = 0;
+        uint64_t last;
+
+        if (variant == 5 || variant == 7) {
+            continue; /* O_DSYNC flushes nothing. */
+        }
+        c.sync_mode =
+            (variant & 1) != 0 ? VSR_IO_SYNC_DSYNC : VSR_IO_SYNC_FDATASYNC;
+        if ((variant & 2) != 0) {
+            c.durability = VSR_REPLICATED;
+            c.identity.durability = VSR_REPLICATED;
+        }
+        c.flush_interval_ns = INTERVAL;
+        harness_open(&c);
+        harness_start(VSR_START_NEW);
+        disk.fail_opcode = fails_flush ? VSR_IO_SQE_FSYNC : VSR_IO_SQE_WRITE;
+        disk.fail_times = UINT32_MAX;
+        disk.fail_result = -ENOSPC;
+        while (h.store->stores_count == 0) {
+            vsr_io_store_status(h.store, &status);
+            unwritten = status.unwritten_bytes;
+            held = submit(txn_append(sequence++, 2, 200));
+            CHECK(h.store->stores_count != 0 ||
+                  unwritten <= c.write_behind_bytes);
+            run_rounds(4);
+            if (h.store->stores_count == 0) {
+                expect_completion(held, VSR_IO_OK);
+            }
+            CHECK(sequence < 256);
+        }
+        readable = h.store->readable;
+        CHECK(readable == sequence - 2 && readable > 1);
+        last = submit(txn_append(sequence, 1, 50));
+        run_rounds(20);
+        expect_no_completion();
+        CHECK(h.store->readable == readable && status_waiting() == ENOSPC);
+        CHECK(h.store->error == 0);
+        disk.fail_times = 0;
+        harness_run();
+        expect_completion(held, VSR_IO_OK);
+        expect_completion(last, VSR_IO_OK);
+        expect_no_completion();
+        CHECK(h.store->written == sequence && status_waiting() == 0);
+        harness_close();
+    }
+}
+
+/* A third slot is to be had. The block more per slot is the room for
+ * growth_setup's small record. */
+static struct config growth_config(void)
+{
+    struct config c = freeing_config(VSR_IO_SYNC_FDATASYNC);
+
+    c.max_segments = 3;
+    c.segment_bytes += BLOCK;
+    return c;
+}
+
+/* The log in two slots, slot 1 with no room for the transaction returned.
+ * Slot 0 is needed by no revision from *published on, which is on media; only
+ * the RECLAIM is missing. A small record before the one returned is packed
+ * and not written. */
+static const struct txn *growth_setup(const struct config *c,
+                                      uint64_t *published)
+{
+    const struct txn *t = freeing_fill(c, published);
+    uint64_t sequence = t->store.sequence;
+
+    expect_completion(submit(txn_append(sequence, 1, 8)), VSR_IO_OK);
+    CHECK(h.store->current == 1);
+    allow_growth(c);
+    return txn_append(sequence + 1, 4, 250);
+}
+
+/* A growth that fails with ENOSPC holds the STORE that needs the slot and
+ * nothing else: writes, flushes and loads go on. */
+static void test_growth_again(void)
+{
+    struct config c = growth_config();
+    const struct vsr_loaded *loaded;
+    const struct txn *t;
+    uint64_t delay = WAIT_MIN;
+    uint64_t published;
+    uint64_t store_op;
+    uint64_t op;
+    uint32_t lease = NONE;
+
+    t = growth_setup(&c, &published);
+    store_op = submit(t);
+    CHECK(h.store->stores_count == 1);
+    CHECK(harness_prepare() == 2);
+    for (uint32_t i = 0; i < 5; ++i) {
+        uint32_t at = pending_of(VSR_IO_SQE_FALLOCATE);
+
+        CHECK(at != NONE && h.pending[at].sqe.offset == slot_offset(2) &&
+              h.pending[at].sqe.length == c.segment_bytes);
+        harness_complete_with(at, -ENOSPC);
+        CHECK(status_waiting() == ENOSPC && h.store->error == 0);
+        harness_poll();
+        CHECK(pending_of(VSR_IO_SQE_FALLOCATE) == NONE);
+        if (i == 0) {
+            op = submit_sync(t->store.sequence - 1);
+            h.now += delay - 1;
+            run_but(VSR_IO_SQE_FALLOCATE); /* The write and the flush. */
+            CHECK(h.pending_count == 0);
+            expect_completion(op, VSR_IO_OK);
+            op = load_log(h.store->readable, h.store->log_end - 1,
+                          h.store->log_end, 1, limits.message_bytes);
+            loaded = expect_loaded(op, VSR_IO_OK, &lease);
+            check_entry(loaded->items, &txns[t->store.sequence - 1], 0);
+            release_lease(lease);
+            h.now -= delay - 1;
+        }
+        h.now += delay - 1;
+        run_but(VSR_IO_SQE_FALLOCATE); /* The idle superblock write. */
+        CHECK(h.pending_count == 0);
+        h.now += 1;
+        harness_poll();
+        CHECK(harness_prepare() == 1);
+        expect_no_completion();
+        delay = next_delay(delay);
+    }
+    harness_run();
+    expect_completion(store_op, VSR_IO_OK);
+    CHECK(h.store->slots == 3 && h.store->current == 2);
+    CHECK(status_waiting() == 0 && disk.fallocates == 3);
+    harness_close();
+}
+
+/* Slots that free while the growth waits, or while its FALLOCATE is out, take
+ * the STORE; with the room they give, nothing asks for the growth again. */
+static void test_growth_dropped(void)
+{
+    struct vsr_id client = {0xC, 1};
+    struct vsr_id x = {0x51, 1};
+
+    for (uint32_t variant = 0; variant < 3; ++variant) {
+        struct config c = freeing_config(VSR_IO_SYNC_FDATASYNC);
+        const struct txn *t;
+        uint64_t header_bytes;
+        uint64_t max_record;
+        uint64_t published;
+        uint64_t sequence = 2;
+        uint64_t last;
+        uint64_t store_op;
+
+        /* One slot takes an entry and the reserve. */
+        c.segments = 3;
+        c.max_segments = 4;
+        derive(&header_bytes, &max_record);
+        c.segment_bytes = round_up(header_bytes + 14 * max_record, BLOCK);
+        harness_open(&c);
+        hold_growth(&c);
+        harness_start(VSR_START_NEW);
+        store_run(txn_identity(1, VSR_MEMBER_FULL));
+        sequence = fill_slot(sequence);
+        store_run(txn_trim(++sequence, h.store->log_end - 1));
+        sequence = fill_slot(++sequence);
+        CHECK(h.store->current == 2);
+        last = h.store->log_end - 1;
+        ++sequence;
+        store_run(txn_clients(sequence, 1, &client, &sequence, &last, 16));
+        store_run(txn_trim(++sequence, last));
+        harness_capture(x);
+        published = ++sequence;
+        store_run(txn_publish(published, x, last));
+        store_op = submit_sync(published);
+        harness_run();
+        expect_completion(store_op, VSR_IO_OK);
+        for (;;) { /* Records that owe no result. */
+            ++sequence;
+            t = txn_clients(sequence, 1, &client, &sequence, &last, 64);
+            if (h.store->segments[2].used + t->bytes > c.segment_bytes) {
+                break;
+            }
+            store_run(t);
+        }
+        allow_growth(&c);
+        store_op = submit(t);
+        run_but(VSR_IO_SQE_FALLOCATE);
+        harness_complete_with(pending_of(VSR_IO_SQE_FALLOCATE), -ENOSPC);
+        harness_poll();
+        if (variant != 0) {
+            h.now += WAIT_MIN;
+            run_but(VSR_IO_SQE_FALLOCATE);
+            CHECK(h.pending_count == 1);
+        }
+        CHECK(status_waiting() == ENOSPC);
+        expect_completion(submit_reclaim(published), VSR_IO_OK);
+        run_but(VSR_IO_SQE_FALLOCATE);
+        expect_completion(store_op, VSR_IO_OK);
+        CHECK(h.store->current == 0);
+        if (variant == 1) {
+            harness_complete_with(pending_of(VSR_IO_SQE_FALLOCATE), -ENOSPC);
+        } else if (variant == 2) {
+            harness_complete(pending_of(VSR_IO_SQE_FALLOCATE));
+        }
+        CHECK(status_waiting() == 0);
+        run_rounds(10);
+        CHECK(h.store->growth == 0 && h.pending_count == 0);
+        CHECK(h.store->slots == (variant == 2 ? 4 : 3));
+        harness_close();
+    }
+}
+
+/* Every slot in use and no more to be had: a STORE waits while a running
+ * capture, or a queued load, keeps a slot no revision needs, and has it when
+ * that ends. With nothing under way it completes FAILED. */
+static void test_store_waits_for_slot(void)
+{
+    struct vsr_id x = {0x51, 1};
+
+    for (uint32_t variant = 0; variant < 3; ++variant) {
+        struct config c = freeing_config(VSR_IO_SYNC_FDATASYNC);
+        struct vsr_io_client_snapshot out[4];
+        uint64_t sequence;
+        uint64_t op;
+
+        if (variant == 1) {
+            /* The first records of slot 0 have left the ring. */
+            c.cache_bytes -= 8 * c.segment_bytes;
+            c.segment_bytes += 8 * BLOCK;
+        }
+        sequence = media_setup(&c);
+        harness_capture(x);
+        store_run(txn_publish(++sequence, x, h.store->log_end - 1));
+        if (variant == 0) {
+            /* The next checkpoint's capture: client 0xC's record is in
+             * slot 0. */
+            CHECK(vsr_io_store_snapshot_clients(h.store, out, 4) == 1);
+            CHECK(h.store->capture_floor == 2);
+        } else if (variant == 1) {
+            (void)load_log(h.store->readable, 1, 2, 1, limits.message_bytes);
+        }
+        op = submit(txn_trim(++sequence, h.store->log_end - 1));
+        run_but(VSR_IO_SQE_READ);
+        expect_completion(op, VSR_IO_OK);
+        op = submit_sync(sequence);
+        run_but(VSR_IO_SQE_READ);
+        expect_completion(op, VSR_IO_OK);
+        if (variant != 2) {
+            expect_completion(submit_reclaim(sequence), VSR_IO_OK);
+        }
+        CHECK(h.store->segments[0].phase == VSR_IO_SEGMENT_SEALED);
+        for (;;) {
+            op = submit(txn_append(++sequence, 4, 250));
+            run_but(VSR_IO_SQE_READ);
+            if (h.store->readable != sequence) {
+                break;
+            }
+            expect_completion(op, VSR_IO_OK);
+        }
+        if (variant == 2) {
+            expect_completion(op, VSR_IO_FAILED);
+            CHECK(h.store->state == VSR_IO_STORE_FAILED);
+            harness_close();
+            continue;
+        }
+        h.now += UINT64_C(60000000000);
+        run_but(VSR_IO_SQE_READ);
+        expect_no_completion();
+        CHECK(h.store->stores_count == 1 && status_waiting() == 0);
+        if (variant == 0) {
+            vsr_io_store_capture_end(h.store, x, h.store->readable);
+        } else {
+            struct vsr_io_completion completion;
+
+            CHECK(h.pending_count == 1 && h.store->loads_count == 1);
+            harness_complete(pending_of(VSR_IO_SQE_READ));
+            CHECK(next_completion(&completion));
+            CHECK(completion.status == VSR_IO_OK && completion.lease != NONE);
+            release_lease(completion.lease);
+        }
+        /* At once: nothing else may come. */
+        CHECK(h.store->segments[0].phase == VSR_IO_SEGMENT_FREEING);
+        harness_run();
+        expect_completion(op, VSR_IO_OK);
+        CHECK(h.store->current == 0 && h.store->slots == 2);
+        harness_close();
+    }
+}
+
+/* The status names the write path's errno before the growth's. */
+static void test_waiting_order(void)
+{
+    struct config c = growth_config();
+    uint64_t published;
+    uint64_t store_op;
+
+    store_op = submit(growth_setup(&c, &published));
+    CHECK(harness_prepare() == 2);
+    h.store->status_changed = 0;
+    harness_complete_with(pending_of(VSR_IO_SQE_FALLOCATE), -ENOSPC);
+    CHECK(status_waiting() == ENOSPC && h.store->status_changed == 1);
+    h.store->status_changed = 0;
+    harness_complete_with(pending_of(VSR_IO_SQE_WRITE), -EIO);
+    CHECK(status_waiting() == EIO && h.store->status_changed == 1);
+    harness_poll();
+    h.now += WAIT_MIN;
+    harness_poll();
+    CHECK(harness_prepare() == 2);
+    h.store->status_changed = 0;
+    harness_complete(pending_of(VSR_IO_SQE_WRITE));
+    CHECK(status_waiting() == ENOSPC && h.store->status_changed == 1);
+    h.store->status_changed = 0;
+    harness_complete_with(pending_of(VSR_IO_SQE_FALLOCATE), -ENOSPC);
+    CHECK(h.store->status_changed == 0); /* Nothing new. */
+    harness_run();
+    CHECK(status_waiting() == 0 && h.store->status_changed == 1);
+    expect_completion(store_op, VSR_IO_OK);
+    harness_close();
+}
+
+/* Every pending SQE of `opcode` ends with `result`. */
+static void fail_all(uint8_t opcode, int32_t result)
+{
+    CHECK(pending_of(opcode) != NONE);
+    for (uint32_t at = pending_of(opcode); at != NONE;
+         at = pending_of(opcode)) {
+        harness_complete_with(at, result);
+    }
+}
+
+/* A replica that stops sits out no delay: what failed is tried once more, at
+ * once, and the store fails when that does. When it works the store writes
+ * what is left. */
+static void test_stop_last_try(void)
+{
+    for (uint32_t variant = 0; variant < 6; ++variant) {
+        static const uint8_t opcodes[] = {VSR_IO_SQE_WRITE, VSR_IO_SQE_FSYNC,
+                                          VSR_IO_SQE_FALLOCATE};
+        uint8_t opcode = opcodes[variant / 2];
+        bool works = variant % 2 != 0;
+        struct config c = growth_config();
+        const struct txn *t;
+        uint64_t published;
+        uint64_t store_op;
+        uint64_t sync_op;
+
+        t = growth_setup(&c, &published);
+        store_op = submit(t);
+        sync_op = submit_sync(t->store.sequence);
+        if (opcode == VSR_IO_SQE_FSYNC) {
+            /* One the store wants itself: the SYNC's needs the STORE. */
+            h.store->flush_own = 1;
+        }
+        run_but(opcode);
+        if (opcode == VSR_IO_SQE_FSYNC) {
+            expect_completion(store_op, VSR_IO_OK); /* The growth worked. */
+        }
+        for (uint32_t i = 0; i < 3; ++i) {
+            fail_all(opcode, -ENOSPC);
+            CHECK(h.store->state == VSR_IO_STORE_READY);
+            harness_poll();
+            h.now = h.store
+                        ->waits[opcode == VSR_IO_SQE_FALLOCATE
+                                    ? VSR_IO_STORE_WAIT_GROWTH
+                                    : VSR_IO_STORE_WAIT_WRITE]
+                        .deadline;
+            run_but(opcode);
+        }
+        fail_all(opcode, -ENOSPC);
+        harness_poll();
+        CHECK(pending_of(opcode) == NONE && status_waiting() == ENOSPC);
+        h.replica->stopping = 1;
+        run_but(opcode); /* At the same time. */
+        CHECK(pending_of(opcode) != NONE);
+        expect_no_completion();
+        if (works) {
+            harness_run();
+            CHECK(h.store->state == VSR_IO_STORE_READY);
+            if (opcode != VSR_IO_SQE_FSYNC) {
+                expect_completion(store_op, VSR_IO_OK);
+            }
+            expect_completion(sync_op, VSR_IO_OK);
+            CHECK(status_waiting() == 0 && h.store->error == 0);
+        } else {
+            fail_all(opcode, -ENOSPC);
+            CHECK(h.store->state == VSR_IO_STORE_FAILED);
+            CHECK(h.store->error == -ENOSPC && status_waiting() == 0);
+            if (opcode != VSR_IO_SQE_FSYNC) {
+                expect_completion(store_op, VSR_IO_FAILED);
+            }
+            expect_completion(sync_op, VSR_IO_FAILED);
+            harness_run();
+            CHECK(h.pending_count == 0);
+        }
+        expect_no_completion();
+        CHECK(vsr_io_store_close(h.store) == VSR_OK);
+        harness_close();
+    }
+}
+
+/* A log without room, and no STORE held or to come: nothing but the end of what
+ * kept slot 0 past its RECLAIM frees it, and then there is room again. Kept by
+ * a cold read that is out, by a capture that reads the log, and, under
+ * FDATASYNC, by the flush that nobody else asks for (decisions/freeing-floor,
+ * decisions/log-room). */
+static void test_slot_frees_alone(void)
+{
+    enum { COLD_READ, CAPTURE, FLUSH, VARIANTS };
+    struct vsr_id x = {0x51, 1};
+
+    for (uint32_t run = 0; run < 4 * VARIANTS; ++run) {
+        const uint32_t variant = run / 4;
+        const bool replicated = (run & 2) != 0;
+        struct config c = room_config();
+        struct vsr_io_client_snapshot out[4];
+        uint64_t sequence;
+        uint64_t op;
+
+        c.sync_mode = run % 2 == 0 ? VSR_IO_SYNC_FDATASYNC : VSR_IO_SYNC_DSYNC;
+        if (replicated) {
+            c.durability = VSR_REPLICATED;
+            c.identity.durability = VSR_REPLICATED;
+        }
+        if (variant == FLUSH && c.sync_mode == VSR_IO_SYNC_DSYNC) {
+            continue; /* Written is on media. */
+        }
+        c.segment_bytes = 60416; /* The smallest log of two slots. */
+        c.segments = c.max_segments = 2;
+        sequence = media_setup(&c);
+        harness_capture(x);
+        store_run(txn_publish(++sequence, x, h.store->log_end - 1));
+        if (variant == COLD_READ) {
+            (void)load_log(h.store->readable, 1, 2, 1, limits.message_bytes);
+        } else if (variant == CAPTURE) {
+            /* Client 0xC's record is in slot 0. */
+            CHECK(vsr_io_store_snapshot_clients(h.store, out, 4) == 1);
+        }
+        op = submit(txn_trim(++sequence, h.store->log_end - 1));
+        do { /* Records that no checkpoint has kept room for. */
+            run_but(VSR_IO_SQE_READ);
+            expect_completion(op, VSR_IO_OK);
+            op = submit(txn_hard(++sequence, VSR_MEMBER_FULL));
+        } while (vsr_io_store_entry_room(h.store) > 0);
+        run_but(VSR_IO_SQE_READ);
+        expect_completion(op, VSR_IO_OK);
+        CHECK(h.store->current == 1 && h.store->stores_count == 0);
+        CHECK(h.store->segments[0].phase == VSR_IO_SEGMENT_SEALED);
+
+        if (variant == FLUSH) {
+            store_run(txn_hard(++sequence, VSR_MEMBER_FULL));
+            CHECK(h.store->written == sequence);
+            CHECK(h.store->flushed < sequence);
+        } else if (replicated) { /* The core sends no SYNC. */
+            for (uint32_t i = 0; i < 2; ++i) {
+                h.now += UINT64_C(100000000); /* flush_interval_ns is 0. */
+                run_but(VSR_IO_SQE_READ);
+            }
+            CHECK(vsr_io_store_media(h.store, sequence) == VSR_IO_OK);
+        } else {
+            op = submit_sync(sequence);
+            run_but(VSR_IO_SQE_READ);
+            expect_completion(op, VSR_IO_OK);
+        }
+        disk.flushes = 0;
+        expect_completion(submit_reclaim(sequence), VSR_IO_OK);
+        run_but(VSR_IO_SQE_READ);
+        if (variant != FLUSH) {
+            h.now += UINT64_C(60000000000);
+            run_but(VSR_IO_SQE_READ);
+            CHECK(vsr_io_store_entry_room(h.store) == 0);
+            CHECK(h.store->segments[0].phase == VSR_IO_SEGMENT_SEALED);
+        }
+        if (variant == COLD_READ) {
+            struct vsr_io_completion completion;
+
+            CHECK(h.pending_count == 1 && h.store->loads_count == 1);
+            harness_complete(pending_of(VSR_IO_SQE_READ));
+            CHECK(next_completion(&completion));
+            CHECK(completion.status == VSR_IO_OK && completion.lease != NONE);
+            release_lease(completion.lease);
+        } else if (variant == CAPTURE) {
+            vsr_io_store_capture_end(h.store, x, h.store->readable);
+        }
+        harness_run();
+        CHECK(h.store->segments[0].phase == VSR_IO_SEGMENT_FREE);
+        CHECK(vsr_io_store_entry_room(h.store) >= 1);
+        CHECK(h.store->syncs_count == 0);
+        /* Its own at least: in this log what the ring holds asks for the flush
+         * that covers slot 0 before the room is 0. */
+        CHECK(variant != FLUSH ||
+              (disk.flushes >= 1 && h.store->flushed >= sequence));
+        sequence = fill_slot(sequence + 1);
+        CHECK(h.store->current == 0 && h.store->slots == 2);
+        harness_close();
+    }
+}
+
+/* The store asks for that flush only while there is no room: with some, the
+ * floor waits for the next one that comes. */
+static void test_room_spares_flush(void)
+{
+    struct config c = room_config();
+    struct vsr_id x = {0x51, 1};
+    uint64_t sequence;
+
+    sequence = media_setup(&c);
+    harness_capture(x);
+    store_run(txn_publish(++sequence, x, h.store->log_end - 1));
+    store_run(txn_trim(++sequence, h.store->log_end - 1));
+    disk.flushes = 0;
+    expect_completion(submit_reclaim(sequence), VSR_IO_OK);
+    harness_run();
+    CHECK(vsr_io_store_entry_room(h.store) >= 1);
+    CHECK(h.store->segments[0].phase == VSR_IO_SEGMENT_SEALED);
+    CHECK(disk.flushes == 0 && h.store->reclaimed < sequence);
+    harness_close();
+}
+
+/* A slot more is asked for while the log still takes entries, and the STOREs go
+ * on behind its FALLOCATE. Without one, the disk being full, they go on in the
+ * slots there are, and the status says what is waited for. */
+static void test_growth_ahead(void)
+{
+    for (uint32_t refused = 0; refused < 2; ++refused) {
+        struct config c = room_config();
+        uint64_t sequence = 1;
+        uint32_t stores = 0;
+        uint64_t room;
+
+        c.segments = 3;
+        harness_open(&c);
+        harness_start(VSR_START_NEW);
+        CHECK(h.store->growth == 0);
+        store_run(txn_identity(sequence, VSR_MEMBER_FULL));
+        while (pending_of(VSR_IO_SQE_FALLOCATE) == NONE) {
+            uint64_t op = submit(txn_append(++sequence, 1, 250));
+
+            run_but(VSR_IO_SQE_FALLOCATE);
+            expect_completion(op, VSR_IO_OK);
+        }
+        room = vsr_io_store_entry_room(h.store);
+        CHECK(room >= 1 && h.store->stores_count == 0);
+        if (refused != 0) {
+            harness_complete_with(pending_of(VSR_IO_SQE_FALLOCATE), -ENOSPC);
+            CHECK(status_waiting() == ENOSPC);
+        }
+        while (vsr_io_store_entry_room(h.store) >= 1) {
+            uint64_t op = submit(txn_append(++sequence, 1, 250));
+
+            harness_poll();
+            CHECK(h.store->stores_count == 0);
+            run_but(VSR_IO_SQE_FALLOCATE);
+            expect_completion(op, VSR_IO_OK);
+            stores++;
+        }
+        CHECK(stores >= room && h.store->slots == 3);
+        harness_run(); /* The FALLOCATE ends, or works at last. */
+        CHECK(h.store->slots == 4 && status_waiting() == 0);
+        CHECK(vsr_io_store_entry_room(h.store) >= 1);
+        harness_close();
+    }
+}
+
+/* A store whose transaction 1, ops 1 to 4, left the ring; the sequence the
+ * next STORE takes. */
+static uint64_t cold_setup(void)
+{
+    struct config c = base_config();
+    uint64_t header_bytes;
+    uint64_t max_record;
+
+    derive(&header_bytes, &max_record);
+    c.segment_bytes = round_up(header_bytes + 64 * max_record, BLOCK);
+    harness_open(&c);
+    harness_start(VSR_START_NEW);
+    expect_completion(submit(txn_append(1, 4, 200)), VSR_IO_OK);
+    harness_run();
+    return evict_first(2);
+}
+
+/* A cold read that fails for a reason that can pass goes out again, the same
+ * range, after a delay that doubles up to a second and without its slab, and
+ * the LOAD completes once, when one works. Meanwhile the status says so, the
+ * loads behind it wait, and STOREs, writes and flushes go on. */
+static void test_load_again(void)
+{
+    static const int32_t errors[] = {-EIO, -ENOMEM};
+
+    for (uint32_t variant = 0; variant < ARRAY_COUNT(errors); ++variant) {
+        uint64_t sequence = cold_setup();
+        uint32_t free_slabs = h.io->pool.free_count;
+        uint64_t delay = WAIT_MIN;
+        const struct vsr_loaded *loaded;
+        struct vsr_io_sqe first;
+        uint32_t lease = NONE;
+        uint64_t behind;
+        uint64_t op;
+        uint32_t at;
+
+        op = load_log(sequence - 1, 1, 5, 4, limits.message_bytes);
+        behind =
+            load_log(sequence - 1, sequence - 1, 5 + sequence - 1, 1, 1024);
+        CHECK(harness_prepare() == 1);
+        at = pending_of(VSR_IO_SQE_READ);
+        first = h.pending[at].sqe;
+        for (uint32_t i = 0; i < 10; ++i) {
+            uint64_t failed = h.now;
+
+            h.store->status_changed = 0;
+            harness_complete_with(at, errors[variant]);
+            CHECK(status_waiting() == -errors[variant]);
+            CHECK(h.store->status_changed == (i == 0 ? 1u : 0u));
+            CHECK(h.store->error == 0 && h.io->pool.free_count == free_slabs);
+            harness_poll();
+            CHECK(harness_prepare() == 0);
+            if (i % 4 == 0) {
+                uint64_t flushed = h.store->flushed;
+                uint64_t sync_op;
+
+                expect_completion(submit(txn_append(sequence, 1, 50)),
+                                  VSR_IO_OK);
+                sync_op = submit_sync(sequence);
+                run_but(VSR_IO_SQE_READ);
+                CHECK(h.pending_count == 0);
+                expect_completion(sync_op, VSR_IO_OK);
+                CHECK(h.store->flushed > flushed);
+                sequence++;
+            }
+            h.now = failed + delay - 1;
+            run_but(VSR_IO_SQE_READ); /* The idle superblock write. */
+            CHECK(h.pending_count == 0);
+            expect_no_completion();
+            h.now = failed + delay;
+            run_but(VSR_IO_SQE_READ);
+            CHECK(h.pending_count == 1);
+            at = pending_of(VSR_IO_SQE_READ);
+            CHECK(at != NONE && h.pending[at].sqe.offset == first.offset &&
+                  h.pending[at].sqe.length == first.length &&
+                  h.pending[at].sqe.fd == first.fd);
+            delay = next_delay(delay);
+        }
+        CHECK(delay == WAIT_MAX);
+        h.replica->leases_free = 0; /* The LOAD waits for one: no failure. */
+        harness_complete(at);
+        CHECK(status_waiting() == 0);
+        expect_no_completion();
+        h.replica->leases_free = REGIONS;
+        harness_poll();
+        loaded = expect_loaded(op, VSR_IO_OK, &lease);
+        CHECK(loaded->count == 4 && loaded->next == 5);
+        for (uint32_t i = 0; i < 4; ++i) {
+            check_entry(&((const struct vsr_entry *)loaded->items)[i], &txns[1],
+                        i);
+        }
+        release_lease(lease);
+        (void)expect_loaded(behind, VSR_IO_OK, &lease);
+        release_lease(lease);
+        expect_no_completion();
+        /* The delays start over. */
+        op = load_log(h.store->readable, 1, 2, 1, limits.message_bytes);
+        CHECK(harness_prepare() == 1);
+        harness_complete_with(pending_of(VSR_IO_SQE_READ), errors[variant]);
+        harness_poll();
+        CHECK(h.store->waits[VSR_IO_STORE_WAIT_READ].deadline ==
+              h.now + WAIT_MIN);
+        h.now += WAIT_MIN;
+        harness_run();
+        (void)expect_loaded(op, VSR_IO_OK, &lease);
+        release_lease(lease);
+        harness_close();
+    }
+}
+
+/* What no wait mends: bytes that fail their checksum are CORRUPT, read once,
+ * and an error of the descriptor fails the LOAD and fences the store. */
+static void test_load_fails(void)
+{
+    uint64_t sequence = cold_setup();
+    uint32_t free_slabs = h.io->pool.free_count;
+    uint32_t lease = NONE;
+    uint32_t reads = disk.reads;
+    uint64_t op;
+
+    op = load_log(sequence - 1, 1, 2, 1, limits.message_bytes);
+    CHECK(harness_prepare() == 1);
+    disk.flip_armed = 1;
+    disk.flip_offset = txns[1].file_offset + 60;
+    harness_run();
+    (void)expect_loaded(op, VSR_IO_CORRUPT, &lease);
+    CHECK(disk.reads == reads + 1 && status_waiting() == 0);
+    CHECK(h.store->state == VSR_IO_STORE_READY);
+    op = load_log(sequence - 1, 1, 2, 1, limits.message_bytes);
+    CHECK(harness_prepare() == 1);
+    harness_complete_with(pending_of(VSR_IO_SQE_READ), -EBADF);
+    expect_completion(op, VSR_IO_FAILED);
+    expect_no_completion();
+    CHECK(h.store->state == VSR_IO_STORE_FAILED && status_waiting() == 0);
+    CHECK(h.store->error == -EBADF && h.io->pool.free_count == free_slabs);
+    harness_close();
+}
+
+/* A replica that stops sits out no delay of a read: it goes out once more at
+ * once, and the store fails when that does. */
+static void test_load_stop(void)
+{
+    for (uint32_t variant = 0; variant < 2; ++variant) {
+        bool works = variant != 0;
+        uint64_t sequence = cold_setup();
+        uint32_t lease = NONE;
+        uint64_t op;
+
+        op = load_log(sequence - 1, 1, 2, 1, limits.message_bytes);
+        for (uint32_t i = 0; i < 4; ++i) {
+            run_but(VSR_IO_SQE_READ);
+            harness_complete_with(pending_of(VSR_IO_SQE_READ), -EIO);
+            harness_poll();
+            CHECK(harness_prepare() == 0);
+            h.now = h.store->waits[VSR_IO_STORE_WAIT_READ].deadline;
+        }
+        h.now -= 1;
+        h.replica->stopping = 1;
+        harness_poll();
+        CHECK(harness_prepare() == 1);
+        expect_no_completion();
+        if (works) {
+            harness_run();
+            (void)expect_loaded(op, VSR_IO_OK, &lease);
+            release_lease(lease);
+            CHECK(h.store->state == VSR_IO_STORE_READY);
+        } else {
+            harness_complete_with(pending_of(VSR_IO_SQE_READ), -EIO);
+            expect_completion(op, VSR_IO_FAILED);
+            CHECK(h.store->state == VSR_IO_STORE_FAILED);
+            CHECK(h.store->error == -EIO);
+        }
+        CHECK(status_waiting() == 0);
+        expect_no_completion();
+        CHECK(vsr_io_store_close(h.store) == VSR_OK);
+        harness_close();
+    }
+}
+
+/* A CLIENT load that needs the base file while none is open completes RETRY,
+ * which the next poll, due soon, gives to the core. Asked again once the file
+ * is open, it has its answer. */
+static void test_load_no_base(void)
+{
+    struct config c = base_config();
+    struct vsr_id client = {0xC, 1};
+    struct vsr_id x = {0x51, 1};
+    const struct vsr_client_record *record;
+    const struct vsr_loaded *loaded;
+    struct vsr_io_piece piece;
+    uint32_t lease = NONE;
+    uint64_t number = 1;
+    uint64_t sequence = 4;
+    uint64_t op = 1;
+
+    harness_open(&c);
+    harness_start(VSR_START_NEW);
+    store_run(txn_identity(1, VSR_MEMBER_FULL));
+    store_run(txn_append(2, 1, 16));
+    store_run(txn_clients(3, 1, &client, &number, &op, 16));
+    harness_capture(x);
+    store_run(txn_publish(4, x, 1));
+    while (vsr_io_store_hot(h.store, txns[3].file_offset,
+                            (uint32_t)txns[3].bytes, &piece)) {
+        store_run(txn_append(++sequence, 4, 200));
+    }
+    CHECK(h.store->base_slot >= 0);
+    h.store->base_slot = -1;
+    op = load_client(h.store->readable, client);
+    harness_poll();
+    CHECK(harness_prepare() == 0);
+    CHECK(vsr_io_deadlines_earliest(&h.io->deadlines) <= h.io->now + WAIT_MIN);
+    expect_completion(op, VSR_IO_RETRY);
+    expect_no_completion();
+    CHECK(h.store->state == VSR_IO_STORE_READY && status_waiting() == 0);
+    h.store->base_slot = disk.base_slot;
+    op = load_client(h.store->readable, client);
+    harness_run();
+    loaded = expect_loaded(op, VSR_IO_OK, &lease);
+    CHECK(loaded->count == 1);
+    record = loaded->items;
+    CHECK(record->request.number == 1 && record->result.data.size == 16);
+    release_lease(lease);
+    harness_close();
+}
+
+/* After the growth's the status names the cold read's errno, then those of the
+ * clients files: the load of one, the writing of one, a sync. Each is there
+ * until its own kind succeeds. */
+static void test_waiting_order_reads(void)
+{
+    struct vsr_io_store *store;
+    uint32_t lease = NONE;
+    uint64_t sequence = cold_setup();
+    uint64_t op;
+
+    store = h.store;
+    vsr_io_store_file_failed(store, VSR_IO_STORE_WAIT_FILE_SYNC, -EBADF);
+    CHECK(status_waiting() == 0); /* Nothing to wait for. */
+    store->status_changed = 0;
+    vsr_io_store_file_failed(store, VSR_IO_STORE_WAIT_FILE_SYNC, -EDQUOT);
+    CHECK(status_waiting() == EDQUOT && store->status_changed == 1);
+    vsr_io_store_file_failed(store, VSR_IO_STORE_WAIT_FILE_WRITE, -ENOSPC);
+    CHECK(status_waiting() == ENOSPC);
+    op = load_log(sequence - 1, 1, 2, 1, limits.message_bytes);
+    expect_completion(submit(txn_append(sequence, 1, 50)), VSR_IO_OK);
+    CHECK(harness_prepare() == 2);
+    harness_complete_with(pending_of(VSR_IO_SQE_READ), -ENOMEM);
+    CHECK(status_waiting() == ENOMEM);
+    /* The errno of a growth, set by hand: no cold LOAD comes with one here. */
+    vsr_io_store_file_failed(store, VSR_IO_STORE_WAIT_GROWTH, -ENODATA);
+    CHECK(status_waiting() == ENODATA);
+    vsr_io_store_file_worked(store, VSR_IO_STORE_WAIT_GROWTH);
+    CHECK(status_waiting() == ENOMEM);
+    harness_complete_with(pending_of(VSR_IO_SQE_WRITE), -EIO);
+    CHECK(status_waiting() == EIO);
+    harness_poll();
+    h.now += WAIT_MIN;
+    harness_poll();
+    CHECK(harness_prepare() == 2); /* Neither holds the other. */
+    harness_complete(pending_of(VSR_IO_SQE_WRITE));
+    CHECK(status_waiting() == ENOMEM);
+    harness_complete(pending_of(VSR_IO_SQE_READ));
+    (void)expect_loaded(op, VSR_IO_OK, &lease);
+    release_lease(lease);
+    CHECK(status_waiting() == ENOSPC);
+    vsr_io_store_file_worked(store, VSR_IO_STORE_WAIT_FILE_WRITE);
+    CHECK(status_waiting() == EDQUOT);
+    vsr_io_store_file_worked(store, VSR_IO_STORE_WAIT_FILE_SYNC);
+    CHECK(status_waiting() == 0);
     harness_close();
 }
 
@@ -10297,7 +12496,7 @@ static void test_review_successor_rules(void)
     uint64_t sequence;
     uint64_t op;
 
-    c.segments = 3;
+    c.segments = c.max_segments = 3;
     harness_open(&c);
     harness_start(VSR_START_NEW);
     store_run(txn_identity(1, VSR_MEMBER_FULL));
@@ -10720,7 +12919,7 @@ static void test_refuse_identity(void)
         struct config c = script_config(VSR_IO_SYNC_FDATASYNC);
         uint64_t sequence = 4;
 
-        c.max_segments = 2;
+        c.segments = c.max_segments = 2;
         if (header != 0) {
             sequence = advanced_log(&c);
         } else {
@@ -10751,7 +12950,7 @@ static void test_refuse_used(void)
     unsigned char *record;
     uint64_t sequence;
 
-    c.max_segments = 2;
+    c.segments = c.max_segments = 2;
     sequence = advanced_log(&c);
     record = disk_image + slot_offset(1) + h.header_bytes;
     memcpy(first, record, BLOCK);
@@ -10772,9 +12971,9 @@ static void test_refuse_used(void)
  * a CLIENTS record's or an entry's: refused. As many as there are fit. */
 static void test_refuse_counts(void)
 {
-    struct vsr_id ids[2] = {{0x31, 1}, {0x32, 1}};
-    uint64_t numbers[2] = {1, 1};
-    uint64_t ops[2] = {1, 1};
+    struct vsr_id ids[3] = {{0x31, 1}, {0x32, 1}, {0x33, 1}};
+    uint64_t numbers[3] = {1, 1, 1};
+    uint64_t ops[3] = {1, 1, 1};
     struct config c = plain_config();
     struct config tight = c;
 
@@ -10793,16 +12992,19 @@ static void test_refuse_counts(void)
         harness_open(&c);
         harness_start(VSR_START_NEW);
         store_run(txn_identity(1, VSR_MEMBER_FULL));
-        store_run(order == 0 ? txn_append(2, 2, 8)
-                             : txn_clients(2, 2, ids, numbers, ops, 8));
-        store_run(order == 0 ? txn_clients(3, 2, ids, numbers, ops, 8)
-                             : txn_append(3, 2, 8));
+        store_run(order == 0 ? txn_append(2, 1, 8)
+                             : txn_clients(2, 3, ids, numbers, ops, 8));
+        store_run(order == 0 ? txn_clients(3, 3, ids, numbers, ops, 8)
+                             : txn_append(3, 1, 8));
         CHECK(h.store->clients_count == 4);
-        tight.max_clients = 3;
+        /* Three have a record; the fourth is known from a retained request
+         * alone, which the core let in (decisions/core-admits-clients). */
+        tight.max_clients = 2;
         expect_refused(&tight, VSR_START_RECOVER,
                        VSR_IO_STORE_REFUSED_MAX_CLIENTS);
-        tight.max_clients = 4;
+        tight.max_clients = 3;
         expect_recovered(&tight, 3);
+        CHECK(h.store->clients_count == 4);
         harness_close();
     }
 }
@@ -11032,7 +13234,7 @@ static void test_refuse_before_damage(void)
     /* The record of the TRIM is gone: the log as the start segment's header
      * has it names ops no record holds, and more than max_entries. */
     c = script_config(VSR_IO_SYNC_FDATASYNC);
-    c.max_segments = 2;
+    c.segments = c.max_segments = 2;
     sequence = advanced_log(&c);
     disk_image[txns[sequence - 1].file_offset] ^= 1;
     expect_damaged(&c, VSR_IO_STORE_DAMAGED_LOG, VSR_IO_REFUSED);
@@ -11178,10 +13380,10 @@ static void test_aside_records(void)
                 /* What the rename has done is in the status once it has. */
                 CHECK(h.store->aside_files == i / 5);
             }
-            h.store->open_changed = 0;
+            h.store->status_changed = 0;
             harness_complete(at);
             /* The whole pass and the log's rename say what they changed. */
-            CHECK(h.store->open_changed == (i == 3 || i == 5 ? 1u : 0u));
+            CHECK(h.store->status_changed == (i == 3 || i == 5 ? 1u : 0u));
             if (i == 6) {
                 expect_completion(op, VSR_IO_NOT_FOUND);
             } else {
@@ -11469,9 +13671,9 @@ static void test_aside_no_room(void)
               (int)sizeof(name));
         disk_unlink(name);
     }
-    h.store->open_changed = 0;
+    h.store->status_changed = 0;
     harness_run();
-    CHECK(h.store->state == VSR_IO_STORE_READY && h.store->open_changed == 1);
+    CHECK(h.store->state == VSR_IO_STORE_READY && h.store->status_changed == 1);
     vsr_io_store_status(h.store, &status);
     CHECK(status.waiting == 0 && status.error == 0);
     CHECK(status.aside_files == 1 && status.aside[0] == disk_suffix());
@@ -11614,7 +13816,8 @@ static void test_aside_errors(void)
             at = open_next();
             CHECK(record_equal(record, record_of(&h.pending[at].sqe)));
             harness_complete(at);
-            CHECK(h.store->waiting == 0 && h.store->wait_ns == 0);
+            CHECK(h.store->waiting == 0 &&
+                  h.store->waits[VSR_IO_STORE_WAIT_OPEN].delay_ns == 0);
             harness_run();
             expect_completion(op, VSR_IO_NOT_FOUND);
             CHECK(h.store->state == VSR_IO_STORE_READY);
@@ -11627,15 +13830,13 @@ static void test_aside_errors(void)
 
 /* All that a start read of a log it sets aside is forgotten, though it had
  * replayed the whole of it, its clients file damaged: the store is the one a
- * start without any log has, but for what the status says and the client of
- * a REQUEST admitted meanwhile. */
+ * start without any log has, but for what the status says. */
 static void test_aside_forgets(void)
 {
     static struct vsr_io_store empty;
     static struct vsr_io_segment segments[64];
     static struct vsr_io_op_ref ops[4096];
     static struct vsr_io_client clients[64];
-    const struct vsr_id admitted = {0xADAD, 1};
     struct config c = script_config(VSR_IO_SYNC_FDATASYNC);
     struct vsr_io_store *store;
 
@@ -11655,7 +13856,6 @@ static void test_aside_forgets(void)
             CHECK(vsr_io_store_base_wanted(store, NULL, NULL));
             CHECK(store->log_end > 1 && store->clients_count > 0);
         }
-        CHECK(vsr_io_store_admit(store, admitted));
         if (damaged != 0) {
             feed_base();
         }
@@ -11663,7 +13863,7 @@ static void test_aside_forgets(void)
         CHECK(store->state == VSR_IO_STORE_READY);
         CHECK(store->damaged == (damaged != 0 ? VSR_IO_STORE_DAMAGED_CLIENTS
                                               : VSR_IO_STORE_NOT_DAMAGED));
-        CHECK(store->clients_count == 1 && client_of(admitted)->inflight == 1);
+        CHECK(store->clients_count == 0 && store->clients_completed == 0);
         /* What tells the two starts apart. */
         store->damaged = 0;
         store->aside_files = 0;
@@ -11671,7 +13871,7 @@ static void test_aside_forgets(void)
         store->aside_suffix = 0;
         store->aside_stage = 0;
         memset(&store->listing, 0, sizeof(store->listing));
-        store->open_changed = 0;
+        store->status_changed = 0;
         store->generation = 0;
         /* Read only as far as a count or a state says, which are compared. */
         memset(store->trims, 0, sizeof(store->trims));
@@ -12060,7 +14260,7 @@ static void test_refuse_files(void)
             CHECK(ended == VSR_IO_REFUSED);
             CHECK(status.refused == VSR_IO_STORE_REFUSED_USED);
             CHECK(h.store->state == VSR_IO_STORE_FAILED);
-            CHECK(h.store->open_changed == 1);
+            CHECK(h.store->status_changed == 1);
             CHECK(disk.writes == 0 && disk.fallocates == 0);
             CHECK(disk.flushes == 0 && disk.dir_flushes == 0);
             CHECK(disk.exists == before.exists && disk.tmp == before.tmp);
@@ -12109,6 +14309,11 @@ int VSR_STORE_TESTS_MAIN(int argc, char **argv)
         return 0;
     }
     RUN(test_check);
+    RUN(test_costs);
+    RUN(test_check_room);
+    RUN(test_room_cases);
+    RUN(test_room_held);
+    RUN(test_room_fits);
     RUN(test_create);
     RUN(test_create_failures);
     RUN(test_create_crash);
@@ -12131,10 +14336,8 @@ int VSR_STORE_TESTS_MAIN(int argc, char **argv)
     RUN(test_idle_superblock);
     RUN(test_replicated_flush);
     RUN(test_replicated_deadlines);
-    RUN(test_replicated_write_error);
     RUN(test_write_error);
     RUN(test_media);
-    RUN(test_short_write);
     RUN(test_close);
     RUN(test_empty_index);
     RUN(test_index_ops);
@@ -12152,6 +14355,10 @@ int VSR_STORE_TESTS_MAIN(int argc, char **argv)
     RUN(test_full_state);
     RUN(test_bad_descriptor);
     RUN(test_recovery_reclaims);
+    RUN(test_append_again);
+    RUN(test_append_again_refused);
+    RUN(test_again_recovers);
+    RUN(test_again_recovers_later_first);
     RUN(test_recover_prefixes);
     RUN(test_recover_prefixes_dsync);
     RUN(test_recover_torn);
@@ -12171,11 +14378,10 @@ int VSR_STORE_TESTS_MAIN(int argc, char **argv)
     RUN(test_client_newer);
     RUN(test_client_base_moved);
     RUN(test_base_staged);
-    RUN(test_restore_keeps_admissions);
+    RUN(test_restore_two_histories);
     RUN(test_walk);
     RUN(test_walk_bounds);
-    RUN(test_review_create_continue);
-    RUN(test_review_sync_continue);
+    RUN(test_review_create_error);
     RUN(test_review_idle_flush);
     RUN(test_review_full_segment);
     RUN(test_open_shortages);
@@ -12187,12 +14393,31 @@ int VSR_STORE_TESTS_MAIN(int argc, char **argv)
     RUN(test_review_recovery_crash);
     RUN(test_review_unreplayed_op);
     RUN(test_review_base_lowering);
-    RUN(test_review_memory_only_free);
     RUN(test_short_superblock_create);
     RUN(test_short_superblock_recovery);
     RUN(test_short_superblock_growth);
     RUN(test_short_superblock_idle);
     RUN(test_short_superblock_freeing);
+    RUN(test_write_again);
+    RUN(test_write_order);
+    RUN(test_flush_again);
+    RUN(test_flush_delays);
+    RUN(test_freeing_flush_again);
+    RUN(test_flush_ring);
+    RUN(test_write_behind_failing);
+    RUN(test_growth_again);
+    RUN(test_growth_dropped);
+    RUN(test_store_waits_for_slot);
+    RUN(test_slot_frees_alone);
+    RUN(test_room_spares_flush);
+    RUN(test_growth_ahead);
+    RUN(test_waiting_order);
+    RUN(test_stop_last_try);
+    RUN(test_load_again);
+    RUN(test_load_fails);
+    RUN(test_load_stop);
+    RUN(test_load_no_base);
+    RUN(test_waiting_order_reads);
     RUN(test_review_scan_gap);
     RUN(test_review_successor_rules);
     RUN(test_review_header_floor);

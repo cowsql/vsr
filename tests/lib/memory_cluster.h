@@ -60,6 +60,20 @@ void mem_node_output_capacity(struct mem_node *node, uint32_t capacity);
 struct mem_step mem_node_event(struct mem_node *node,
                                const struct vsr_event *event);
 struct mem_step mem_node_time(struct mem_node *node, uint64_t now);
+/* Reports room to one replica's core, entries or new clients beyond the STOREs
+ * it has emitted. A restarted node has no limit until it is told again. */
+struct mem_step mem_node_room(struct mem_node *node, uint64_t entries);
+struct mem_step mem_node_client_room(struct mem_node *node, uint64_t clients);
+/* Gives a node a log that only so many records fit in, 0 for any number. An
+ * APPEND takes one for each entry, and whatever else its STORE changes one more.
+ * They are free again below the floor of docs/design/decisions/freeing-floor.md.
+ * Before each step the node then gives its core a ROOM: what is free, less 16,
+ * less 3 for each op whose result isn't stored, divided by 4, and no more than
+ * leaves (bound - 16) / 4 such ops: an entry's record, one to store it again,
+ * its commitment and its result. A STORE past the bound aborts. Restarts keep the log, and a lost disk empties it. */
+void mem_node_bound_log(struct mem_node *node, uint64_t records);
+uint64_t mem_node_log_used(const struct mem_node *node);
+uint64_t mem_node_log_room(const struct mem_node *node);
 size_t mem_node_leases(const struct mem_node *node);
 size_t mem_node_effects(const struct mem_node *node);
 const struct vsr_op *mem_node_effect(const struct mem_node *node, size_t index);

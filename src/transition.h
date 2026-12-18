@@ -20,11 +20,18 @@ bool vsr_transition_boot_loaded(struct vsr *v,
 bool vsr_transition_boot_missing(struct vsr *v);
 bool vsr_transition_apply_allowed(const struct vsr *v);
 uint64_t vsr_transition_min_sequence(const struct vsr *v);
+/* Whether a replica without room may capture now: not while a start or a
+ * transfer is under way, but where it waits for that checkpoint. */
+bool vsr_transition_capture_allowed(const struct vsr *v);
 
 bool vsr_transition_epoch_fence(struct vsr *v);
 bool vsr_transition_epoch(struct vsr *v, uint64_t peer, uint64_t boundary);
 bool vsr_transition_epoch_recover(struct vsr *v);
 bool vsr_transition_busy(const struct vsr *v);
+/* Less than busy: a start or a transfer, not a round that selects one. */
+bool vsr_transition_installing(const struct vsr *v);
+/* Whether a transfer compares or stores a chunk: a tail doesn't move then. */
+bool vsr_transition_storing(const struct vsr *v);
 /* What every hard state records as recovery_owed. */
 bool vsr_transition_recovery_owed(const struct vsr *v);
 void vsr_transition_epoch_entered(struct vsr *v);

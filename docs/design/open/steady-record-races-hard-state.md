@@ -3,13 +3,13 @@
 Kind: bug
 Affects: `src/epochs.c`, `src/transition.c`
 
-Replay: `./tests/fuzzy/cluster 508 1 600 quiet 160`.
+Replay: `./tests/fuzzy/cluster 249 1 600 quiet 160`.
 
 How it shows: a primary sends START_VIEW while its stored state is
-VIEW_CHANGE, which H6 refuses. In seed 828 the stored phase goes back from
+VIEW_CHANGE, which H6 refuses. In seed 851 the stored phase goes back from
 STEADY to INSTALLED and the stored role from witness to full, and H7 refuses
 the witness's DROP of its image, since a later revision than the DROP names
-says full and needs the image. In seed 962 a member answers a GET_STATE with a
+says full and needs the image. In seed 1517 a member answers a GET_STATE with a
 last normal view older than the one it has stored, which H8 refuses.
 
 Why it happens: a hard-state store carries the whole record, built from
@@ -18,13 +18,13 @@ store built in between undoes the change:
 
 - `normal_phase` waits for its NORMAL record to be safe. The epoch module is
   polled before it, finds nothing in flight, and `persist_phase` stores
-  STEADY from a status that still says VIEW_CHANGE (seed 508).
+  STEADY from a status that still says VIEW_CHANGE (seed 249).
 - `persist_phase` stores STEADY and the new role. Before the epoch module
   takes them up, a store of the commitment is built from the phase
-  INSTALLED and the old role (seed 828).
+  INSTALLED and the old role (seed 851).
 - `persist_phase` stores INSTALLED with the view as the last normal view.
   Until the epoch module takes it up, an offer still carries the older one
-  (seed 962). Nobody installs such an offer, so it is only refused.
+  (seed 1517). Nobody installs such an offer, so it is only refused.
 
 The later store wins, so a restart from the store finds the older state, and
 the replica acts in the meantime on a state its store doesn't have.

@@ -19,8 +19,8 @@
  *
  * Physical rules (decisions/blocks-never-rewritten and
  * decisions/freeing-floor):
- *   - a block that was written is never rewritten; every write starts at a
- *     block boundary, covers whole blocks, and pads its last block with a
+ *   - a block that was written is never given other bytes; every write starts
+ *     at a block boundary, covers whole blocks, and pads its last block with a
  *     PAD marker; the next write starts at the next block boundary;
  *   - records pack back to back inside a write; a record never crosses a
  *     segment boundary or a ring wrap;
@@ -31,12 +31,17 @@
  *   - a STORE completes when its record is packed and indexed; besides
  *     waiting for a base file, a segment slot, the log's creation or an
  *     earlier held STORE, it is held only when its record would overwrite
- *     ring bytes not yet written or when unwritten bytes exceed
+ *     ring bytes not yet on media or when unwritten bytes exceed
  *     write_behind_bytes. The layout rule cache_bytes >= write_behind_bytes
  *     + 2 * max_record_bytes + 2 * header_bytes + block_bytes, checked at
  *     attach, guarantees this wait always ends (a
  *     seal packs a segment header at the next block boundary, possibly
- *     after a ring wrap, before the record; decisions/tail-ring);
+ *     after a ring wrap, before the record; decisions/tail-ring), once the
+ *     disk works;
+ *   - a write, a flush, a growth or a cold read that fails is made again until
+ *     it succeeds (decisions/store-waits-for-disk), and a failed flush has the
+ *     bytes it was to cover written again first, from the ring
+ *     (decisions/failed-flush-writes-again);
  *   - every record carries `flushed`, the store's `durable` when it was
  *     packed, and every superblock and segment header a durable_floor;
  *     recovery's floor F is the maximum over all of them and a scan that
@@ -55,10 +60,11 @@
  *     table holds max_entries rows too, and a STORE that needs more than
  *     are free is held (decisions/truncate-waits-for-versions);
  *   - the CLIENT TABLE holds one entry per incarnation the store knows:
- *     its latest completed record, its latest retained entry, its offset
- *     in the current base file, and an in-flight flag for admitted
- *     requests not yet indexed; entries count against max_clients
- *     together. One version suffices because the engine routes the LOADs
+ *     its latest completed record, its latest retained entry and its offset
+ *     in the current base file. The core admits new ones up to max_clients, and
+ *     the table has twice that many entries, for a log that replaces another
+ *     (decisions/core-admits-clients); a completed record past max_clients
+ *     fails. One version suffices because the engine routes the LOADs
  *     of a core update before its STOREs and never queues a LOAD behind a
  *     held STORE, so a CLIENT or REQUEST load is processed with `readable`
  *     equal to the sequence it names (decisions/one-client-record-version);
@@ -66,7 +72,10 @@
  *     a slot is freed when its last sequence is below every floor: the
  *     record of the oldest retained entry, every kept version, the RECLAIM
  *     revision as far as it applies, the client base plus one while a
- *     CLIENTS change is above it, and any capture still reading from it.
+ *     CLIENTS change is above it, and any capture still reading from it;
+ *   - the store counts the entries that the log still takes once it has kept
+ *     back what a checkpoint needs (decisions/log-room); the engine gives the
+ *     number to the core.
  */
 
 #define VSR_IO_TRIM_HISTORY 64u /* TRIM/RESTORE events kept for RECLAIM. */
@@ -173,8 +182,6 @@ struct vsr_io_client {
     uint64_t next_number;    /* ...its request number... */
     uint64_t next_op;        /* ...and its op. */
     uint64_t retained;       /* Latest retained entry op; 0 none. */
-    uint8_t inflight;        /* Admitted REQUEST, not yet indexed. */
-    uint8_t reserved[7];
 };
 
 /* Ring <-> file mapping; a FIFO of extents in packing order. An extent
@@ -192,13 +199,16 @@ struct vsr_io_extent {
 /* One physical write of whole blocks from the ring. */
 struct vsr_io_write {
     uint32_t slot;       /* Slot table index or NONE. */
-    uint32_t state;      /* 0 free, 1 pending issue, 2 in flight, 3 complete. */
+    uint32_t state;      /* 0 free, 1 failed, to be issued again, 2 in flight,
+                            3 complete. */
     uint64_t ring_begin; /* Unwrapped ring range. */
     uint64_t ring_end;
     uint64_t file_offset;
     uint64_t last_sequence; /* Last record ending inside it; 0 none. */
     uint32_t segment;       /* Slot written. */
     uint32_t header;        /* 1 when it carries a segment header. */
+    uint32_t failed;        /* Private: whether it goes out again. */
+    uint32_t reserved;
 };
 
 /* A held STORE completion. */
@@ -297,6 +307,9 @@ struct vsr_io_recovery {
                                block boundary at which the chain resumes; 0
                                when not. */
     uint64_t load_op;       /* The RECOVERY load op to complete. */
+    uint32_t refilled;      /* 1 once an APPEND named again an op that no
+                               record replayed so far held: the clients'
+                               retained entries are rebuilt at the end. */
 };
 
 /* One pass over the directory (store-open.md, "Listing the directory"): a run
@@ -314,8 +327,10 @@ struct vsr_io_listing {
 
 struct vsr_io_replica;
 
-/* The class of a failed operation of an open, by its negative errno
- * (store-open.md, "Shortages and errors"). */
+/* The class of a failed operation, by its negative errno. An open treats each
+ * as store-open.md says ("Shortages and errors"). A READY store makes a write,
+ * a flush, a growth or a cold read that failed with any but the last again,
+ * without limit (store.md, "Failed operations of a running store"). */
 enum vsr_io_store_fault {
     VSR_IO_STORE_FAULT_SHORTAGE, /* ENOMEM, EAGAIN, EMFILE, ENFILE */
     VSR_IO_STORE_FAULT_ROOM,     /* ENOSPC, EDQUOT */
@@ -323,6 +338,47 @@ enum vsr_io_store_fault {
     VSR_IO_STORE_FAULT_ERROR     /* anything else */
 };
 enum vsr_io_store_fault vsr_io_store_fault(int32_t result);
+
+/* What the store waits for before it makes a failed operation again, each with
+ * a delay of its own. The status names the errno of the first that has one. The
+ * last three are the snapshot module's clients files: the store paces the
+ * loads, and only keeps the errno of the other two for the status
+ * (vsr_io_store_file_failed). */
+enum vsr_io_store_wait_kind {
+    VSR_IO_STORE_WAIT_OPEN,       /* The record of an open. */
+    VSR_IO_STORE_WAIT_WRITE,      /* Record, header and superblock writes, and
+                                 flushes. */
+    VSR_IO_STORE_WAIT_GROWTH,     /* The FALLOCATE of a growth. */
+    VSR_IO_STORE_WAIT_READ,       /* The cold read of the LOAD at the head. */
+    VSR_IO_STORE_WAIT_FILE_LOAD,  /* The load of the clients file that a held
+                                     RESTORE or PUBLISH needs. */
+    VSR_IO_STORE_WAIT_FILE_WRITE, /* A CAPTURE or FETCH, taken again by the
+                                     core. */
+    VSR_IO_STORE_WAIT_FILE_SYNC,  /* A SNAPSHOT_SYNC, the same. */
+    VSR_IO_STORE_WAITS
+};
+
+struct vsr_io_store_delay {
+    uint32_t state;    /* Private stage. */
+    int32_t error;     /* Positive errno, from the failure until what failed
+                          succeeds; or zero. */
+    uint64_t delay_ns; /* The last delay; 0 after a success. */
+    uint64_t deadline; /* Its end, once a poll started it. */
+};
+
+/* What the log pays for the core's records, worst cases in whole blocks
+ * (decisions/log-room). */
+struct vsr_io_store_costs {
+    uint64_t record;  /* One without entries, results or a manifest. */
+    uint64_t apply;   /* What an entry in the log still costs: its commitment
+                         and its result. */
+    uint64_t copy;    /* A record with one entry: what each entry in the log
+                         owes for being stored again
+                         (decisions/uncommitted-tail-moves). */
+    uint64_t entry;   /* A new entry: its record, its `copy` and `apply`. */
+    uint64_t reserve; /* Kept back for checkpoints, starts and view changes. */
+    uint64_t usable;  /* What a slot takes for sure. */
+};
 
 struct vsr_io_store {
     struct vsr_io_replica *replica; /* The replica embedding the store (set
@@ -342,6 +398,13 @@ struct vsr_io_store {
     uint64_t header_bytes;
     uint64_t max_record_bytes;
     uint64_t data_bytes; /* segment_bytes - header_bytes. */
+    struct vsr_io_store_costs costs;
+    uint64_t room;        /* The entries last reported to the core... */
+    uint64_t client_room; /* ...and the new clients. */
+    uint8_t room_given;   /* 1: the core has the first, and no STORE came since
+                             (it takes each one off)... */
+    uint8_t client_room_given; /* ...and the second. */
+    uint8_t reserved_room[6];
     /* Logical state, as the segment header records it. */
     struct vsr_store_identity identity;
     bool identity_set;
@@ -361,11 +424,14 @@ struct vsr_io_store {
     uint64_t log_begin;
     uint64_t log_end;
     uint64_t retained_begin;
+    /* Past the last op an APPEND named again: below it the records of the ops
+     * are in no order. */
+    uint64_t again_end;
     uint64_t readable;    /* Last packed sequence. */
-    uint64_t written;     /* Last sequence whose write completed, in order. */
+    uint64_t written;     /* Last sequence whose write completed, in order; a
+                             failed flush takes it back to `flushed`. */
     uint64_t durable;     /* Last sequence acknowledged by SYNC; in replicated
-                             mode, which has none, the last one on media,
-                             until a write error. */
+                             mode, which has none, the last one on media. */
     uint64_t flushed;     /* Last sequence covered by a completed flush. */
     uint64_t reclaim;     /* RECLAIM floor: oldest revision still needed. */
     uint64_t reclaimed;   /* The part of it applied: a crash brings back
@@ -380,6 +446,8 @@ struct vsr_io_store {
                                      above the media sequence; 0 none. */
     struct vsr_id client_base_id;
     uint64_t clients_sequence;  /* Last CLIENTS change applied. */
+    uint64_t results_through;   /* The op through which the results are stored,
+                                   in the log or in the checkpoint. */
     struct vsr_id last_capture; /* Snapshot whose offsets capture_offset
                                    holds. */
     uint64_t last_capture_sequence;
@@ -392,8 +460,10 @@ struct vsr_io_store {
      * the current base, is held before it is packed until its clients file
      * was loaded (decisions/joint-snapshot-ops; FULL role only): base_wanted reports it,
      * base_begin/record/end load it, base_resume packs it or fails it. */
-    uint32_t base_state; /* Private stage. */
-    uint32_t base_kind;  /* 1 when the held transaction is a RESTORE. */
+    uint32_t base_state;  /* Private stage. */
+    uint32_t base_failed; /* Private: whether the load of the clients file a
+                             held transaction needs is made again. */
+    uint32_t base_kind;   /* 1 when the held transaction is a RESTORE. */
     uint64_t base_op;
     struct vsr_id base_id;
     uint64_t base_sequence;
@@ -413,6 +483,12 @@ struct vsr_io_store {
     uint32_t superblock_next;    /* Copy (0 or 1) to write next. */
     uint32_t superblock_slot;
     uint64_t superblock_revision;
+    uint64_t superblock_flushed;    /* The revision the last good flush
+                                       covered. */
+    uint64_t superblock_sent_floor; /* durable_floor of the last one issued. */
+    uint32_t superblock_failed;     /* Private: whether that write goes out
+                                       again, with the same bytes. */
+    uint32_t reserved_superblock;
     /* Tail ring. */
     unsigned char *ring;
     uint64_t ring_size;         /* cache_bytes */
@@ -420,6 +496,12 @@ struct vsr_io_store {
     uint64_t file_head;         /* File offset of the next packed byte. */
     uint64_t issued;            /* Unwrapped offset up to which writes were
                                 planned (block aligned). */
+    uint64_t flushed_floor;     /* Unwrapped offset up to which a flush that
+                                   succeeded covers every byte; FDATASYNC mode
+                                   alone keeps it. Nothing above is
+                                   overwritten. */
+    uint64_t rewritten;         /* After a failed flush: the offset up to which
+                                   all is written again before the next. */
     uint64_t retained_floor;    /* Oldest unwrapped byte still mirrored. */
     unsigned char *superblocks; /* Two blocks after the ring. */
     uint32_t region_index;      /* Executor region of the tail. */
@@ -442,6 +524,12 @@ struct vsr_io_store {
     uint32_t flush_own;        /* 1 when the store wants a flush of its own
                                   (decisions/freeing-floor), issued without
                                   waiting for flush_target. */
+    uint32_t flush_failed;     /* Private: whether the last flush failed. */
+    uint32_t rewinding;        /* 1 from a failed flush until the writes out
+                                  then completed: none is issued. */
+    uint64_t flush_end;        /* What the flush out covers: the ring up to
+                                  this offset... */
+    uint64_t flush_revision;   /* ...and superblocks up to this revision. */
     uint64_t flush_target;     /* Sequence the pending flush must cover. */
     uint64_t flush_deadline;   /* sync_delay / flush_interval expiry. */
     uint64_t superblock_floor; /* durable_floor of the newest superblock. */
@@ -451,26 +539,26 @@ struct vsr_io_store {
                                   (100 ms when zero); fires only if no
                                   record was packed meanwhile. */
     uint32_t packed_since_durable;
-    int32_t error;
-    /* The wait of an open before it makes a failed operation again
-     * (store-open.md, "Shortages and errors"), on the FLUSH deadline handle
-     * too: nothing else of the store's uses it before READY. */
-    int32_t waiting;           /* Positive errno it waits for, from the failure
-                               until the operation succeeds; or zero. */
-    uint32_t wait;             /* Private stage of the delay. */
-    uint64_t wait_ns;          /* The last delay; 0 after a success. */
-    uint64_t wait_deadline;    /* Its end, once a poll started it. */
+    int32_t error;           /* Negative errno that failed the store, or 0. */
+    int32_t waiting;         /* Positive errno of the first of the waits, or
+                               zero: what the status says. */
+    uint32_t status_changed; /* 1 when what the status says of an open or of
+                                `waiting` changed; the replica's poll turns it
+                                into a STATUS op and clears it. */
+    /* Delays before failed operations are made again, on the FLUSH deadline
+     * handle. */
+    struct vsr_io_store_delay waits[VSR_IO_STORE_WAITS];
     uint64_t open_records;     /* Records that succeeded since the open, or
                                since the creation last started. A creation's
                                listing isn't counted: its length changes as
                                files come and go, and the record that failed
                                would no longer be the same one. */
     uint64_t wait_record;      /* Of them, those before the one that failed. */
-    uint32_t open_changed;     /* 1 when what the status says of the open
-                               changed; the replica's poll turns it into a
-                               STATUS op and clears it. */
     uint32_t superblock_dirty; /* 1 when the superblock must be rewritten. */
-    uint32_t growth;           /* Private stage of a slot growth in flight. */
+    uint32_t growth;           /* Private stage of a slot growth. */
+    uint32_t growth_failed;    /* Private: whether its FALLOCATE goes out
+                                  again. */
+    uint32_t growth_wanted;    /* 1 while the head STORE is held for a slot. */
     char *log_path;            /* "<path>/log"; NULL: too long. */
     char *tmp_path;            /* "<path>/log.tmp"; NULL: too long. */
     char *aside_from;          /* Path buffers of the RENAMEAT that sets a file
@@ -481,9 +569,10 @@ struct vsr_io_store {
     struct vsr_io_op_ref *ops;       /* [max_entries] */
     struct vsr_io_version *versions; /* [max_entries] */
     uint32_t versions_count;
-    uint32_t clients_capacity; /* Power of two >= 2 * max_clients. */
+    uint32_t clients_capacity; /* Power of two > 2 * max_clients. */
     struct vsr_io_client *clients;
-    uint32_t clients_count; /* Live entries, in-flight included. */
+    uint32_t clients_count;     /* Live entries... */
+    uint32_t clients_completed; /* ...and those with a completed record. */
     struct vsr_io_trim_event trims[VSR_IO_TRIM_HISTORY];
     uint32_t trims_head;
     uint32_t trims_count;
@@ -498,6 +587,8 @@ struct vsr_io_store {
     struct vsr_io_load_ref *load_refs; /* [operations * batch_entries] */
     uint32_t loads_head;
     uint32_t loads_count;
+    uint32_t load_failed; /* Private: whether the head LOAD's cold read goes
+                             out again. */
     uint32_t cold_active; /* 1 while a cold read is in flight. */
     uint32_t cold_slab;   /* Its slab: released at its completion
                                      when no lease took it (the store was
@@ -529,9 +620,11 @@ struct vsr_io_store {
  * max_record_bytes (vsr_io_codec_record_limit) <= slab_bytes - 2 *
  * block_bytes and <= segment_bytes - header_bytes; cache_bytes a nonzero
  * multiple of block_bytes and >= write_behind_bytes + 2 * max_record_bytes +
- * 2 * header_bytes + block_bytes (decisions/tail-ring); segments >= 2, max_segments >=
- * segments; inflight_writes >= 1; max_entries >= batch_entries; max_clients
- * >= 1; segment_bytes + 2 * block_bytes fits the executor's 32-bit lengths
+ * 2 * header_bytes + block_bytes (decisions/tail-ring); segments >= 2,
+ * max_segments >= segments; inflight_writes >= 1; max_entries >= batch_entries;
+ * max_clients >= 1; the slots after a checkpoint, (segments - 1) * what a slot
+ * takes for sure, hold an entry and what is kept back (decisions/log-room);
+ * segment_bytes + 2 * block_bytes fits the executor's 32-bit lengths
  * and write_behind_bytes + max_record_bytes + block_bytes (the largest
  * single write) is at most 1 GiB (decisions/no-split-writes); the enums,
  * direct_io and the delays in range and the reserved bytes zero. Returns
@@ -609,6 +702,16 @@ void vsr_io_store_wait(struct vsr_io_store *store, int32_t result);
 bool vsr_io_store_waiting(const struct vsr_io_store *store);
 void vsr_io_store_resumed(struct vsr_io_store *store);
 
+/* A clients file could not be written or synced, with the negative errno
+ * `result`: when the reason can pass, the status says so as what the store
+ * waits for until `worked` reports that one of that kind (WAIT_FILE_WRITE or
+ * WAIT_FILE_SYNC) succeeded. Nothing is delayed: the core takes the snapshot
+ * again. */
+void vsr_io_store_file_failed(struct vsr_io_store *store,
+                              enum vsr_io_store_wait_kind kind, int32_t result);
+void vsr_io_store_file_worked(struct vsr_io_store *store,
+                              enum vsr_io_store_wait_kind kind);
+
 /* Core ops. Within one core update the engine calls load for every LOAD
  * first, then store for every STORE, then sync and reclaim
  * (decisions/one-client-record-version); a LOAD is answered against the current
@@ -633,14 +736,16 @@ bool vsr_io_store_next_completion(struct vsr_io_store *store,
                                   struct vsr_io_completion *out);
 
 /*
- * Client admission (decisions/max-clients-admission and
- * decisions/joint-snapshot-ops): true when the incarnation is known (any field
- * set) or a free entry exists within max_clients, in which case an in-flight
- * entry is created. replied clears the in-flight flag; an entry with nothing
- * else set is deleted.
+ * What the store still takes beyond every STORE it accepted, held ones
+ * included, for the core's ROOM and CLIENT_ROOM events (decisions/log-room,
+ * decisions/core-admits-clients). entry_room is 0 until the store is READY, and
+ * UINT64_MAX once it is fenced: the core then learns it from the next STORE
+ * instead of waiting for room. client_room is false while there is no number:
+ * until READY, when fenced, and while a STORE with entries is held, whose
+ * clients the core has counted itself.
  */
-bool vsr_io_store_admit(struct vsr_io_store *store, struct vsr_id client);
-void vsr_io_store_replied(struct vsr_io_store *store, struct vsr_id client);
+uint64_t vsr_io_store_entry_room(const struct vsr_io_store *store);
+bool vsr_io_store_client_room(const struct vsr_io_store *store, uint64_t *room);
 
 /*
  * Capture support. snapshot copies the completed record of every entry
@@ -678,10 +783,10 @@ void vsr_io_store_base_set(struct vsr_io_store *store, struct vsr_id id,
  * per file record, then base_end. base_record compares request numbers (an
  * equal one must name the same op, else EINVAL; a lower one is ignored) and
  * stages the record in the client's entry, where no LOAD or capture sees it.
- * A client only the file holds takes its entry at once (a full table is
- * ELIMIT), which no prune deletes. Applying the file makes it the base and
- * gives each entry with a lower number the file's record, sequence 0
- * (decisions/base-files): once base_resume packs the RESTORE or PUBLISH held
+ * A client only the file holds takes its entry at once (ELIMIT past two
+ * histories of max_clients), which no prune deletes. Applying the file makes
+ * it the base and gives each entry with a lower number the file's record,
+ * sequence 0 (decisions/base-files): once base_resume packs the RESTORE or PUBLISH held
  * for it (below), otherwise (recovery) at base_end, as base_set. base_begin
  * drops what an earlier load staged. Zero ids or numbers and a file_offset
  * of UINT64_MAX are EINVAL. */
@@ -696,11 +801,12 @@ void vsr_io_store_base_end(struct vsr_io_store *store, struct vsr_id id,
  * file is read (decisions/joint-snapshot-ops; FULL role only): true while one
  * waits for the snapshot module to start the load, with its id and the
  * transaction's sequence. base_resume(OK) packs it, which merges the file
- * into the table; a RESTORE also drops the entries the file lacks, but for
- * those in flight, and rebuilds the retained index. Any other status fails
- * it with that status and fences the store. For a recovery's load RETRY
- * says that a shortage ended it: base_wanted asks for the file again after
- * the open's delay. REFUSED ends a recovery as a refusal and counts as FAILED
+ * into the table; a RESTORE also drops the entries the file lacks and rebuilds
+ * the retained index. RETRY says that the file
+ * could not be read for a reason that can pass, the errno in the module's
+ * `error`: base_wanted asks for it again, from its start, after a delay (the
+ * open's for a recovery's load). Any other status fails the transaction with
+ * that status and fences the store. REFUSED ends a recovery as a refusal and counts as FAILED
  * for a held transaction. store_refuse gives the status of checksummed content
  * that needs more than a limit: REFUSED during a recovery, whose first
  * `refusal` (enum vsr_io_store_refusal) the status then names, FAILED
@@ -724,16 +830,17 @@ bool vsr_io_store_hot(const struct vsr_io_store *store, uint64_t offset,
  * sequence any reader still needs; free_segments frees every SEALED slot whose
  * records are all below it and completely written, marks the freed slots
  * FREEING until the superblock naming the new start segment completed, and
- * never frees a slot a queued load of the log, hot or cold, reads from. */
+ * never frees a slot a queued load of the log, hot or cold, reads from. Every
+ * poll calls it, since the end of a load, a capture or a write may free one. */
 uint64_t vsr_io_store_free_floor(const struct vsr_io_store *store);
 void vsr_io_store_free_segments(struct vsr_io_store *store);
 
-/* Poll: the wait of an open (deadline kind FLUSH), which a stopping replica
- * ends; due flush interval or sync delay (deadline kinds FLUSH, SYNC), the
- * idle superblock write, held STOREs and SYNCs that can now proceed, queued
- * loads a lease can now answer. Prepare: file setup, header writes, record
- * writes, superblock writes, flushes, cold reads, recovery reads. Complete:
- * dispatch by slot kind. */
+/* Poll: the delays before failed operations are made again (deadline kind
+ * FLUSH), which a stopping replica cuts short; due flush interval or sync
+ * delay (deadline kinds FLUSH, SYNC), the idle superblock write, held STOREs
+ * and SYNCs that can now proceed, queued loads a lease can now answer.
+ * Prepare: file setup, header writes, record writes, superblock writes,
+ * flushes, cold reads, recovery reads. Complete: dispatch by slot kind. */
 void vsr_io_store_poll(struct vsr_io *io, uint32_t replica, uint64_t now);
 void vsr_io_store_prepare(struct vsr_io *io, uint32_t replica,
                           struct vsr_io_sqe *sqes, uint32_t capacity,
@@ -753,8 +860,8 @@ void vsr_io_store_status(const struct vsr_io_store *store,
 
 /* Whether `sequence` is on media, so that no crash brings back an older
  * revision: VSR_IO_OK once it is, VSR_IO_RETRY while it is not yet, and
- * VSR_IO_FAILED when it never will be, since the store writes no more
- * (fenced, or memory-only after a write error). UINT64_MAX is never on
+ * VSR_IO_FAILED when it never will be, since the store is fenced and writes no
+ * more. UINT64_MAX is never on
  * media: it asks whether the store still writes. */
 int32_t vsr_io_store_media(const struct vsr_io_store *store, uint64_t sequence);
 

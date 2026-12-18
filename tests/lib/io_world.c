@@ -621,9 +621,9 @@ static void store_sized(uint64_t write_behind)
     header_bytes = round_up(segment_limit, block);
     memset(o, 0, sizeof(*o));
     o->block_bytes = block;
-    o->segments = 2;
-    o->max_segments = 8;
-    o->max_entries = 256;
+    o->segments = iow.segments != 0 ? iow.segments : 2;
+    o->max_segments = iow.segments != 0 ? iow.segments : 8;
+    o->max_entries = iow.max_entries != 0 ? iow.max_entries : 256;
     o->max_clients = 8;
     o->inflight_writes = 2;
     o->segment_bytes = round_up(header_bytes + 8 * max_record, block);
@@ -634,7 +634,12 @@ static void store_sized(uint64_t write_behind)
                               block);
     o->direct_io = 1;
     o->sync_mode = VSR_IO_SYNC_FDATASYNC;
-    o->on_write_error = VSR_IO_WRITE_ERROR_FENCE;
+    /* As few slots as an attach takes (decisions/log-room). */
+    while (o->segments < o->max_segments &&
+           vsr_io_store_check(o, &iow.limits, iow.io_limits.slab_bytes) ==
+               VSR_ELIMIT) {
+        o->segments++;
+    }
 }
 
 static void default_store(void)
@@ -651,10 +656,23 @@ static void store_resize(void)
     store_sized(keep.write_behind_bytes);
     iow.store.max_clients = keep.max_clients;
     iow.store.sync_mode = keep.sync_mode;
-    iow.store.on_write_error = keep.on_write_error;
     iow.store.direct_io = keep.direct_io;
     iow.store.flush_interval_ns = keep.flush_interval_ns;
     iow.store.sync_delay_ns = keep.sync_delay_ns;
+}
+
+uint32_t iow_smallest_segments(void)
+{
+    const struct vsr_io_store_options keep = iow.store;
+    const uint32_t segments = iow.segments;
+    uint32_t smallest;
+
+    iow.segments = 0;
+    store_sized(keep.write_behind_bytes);
+    smallest = iow.store.segments;
+    iow.store = keep;
+    iow.segments = segments;
+    return smallest;
 }
 
 static void world_defaults(uint32_t nodes, uint64_t seed)
@@ -1260,6 +1278,17 @@ static struct iow_history *history_of(const struct iow_app *app)
     return NULL;
 }
 
+/* The request that `op` executes, as its first replica sees it. */
+static void history_request(struct iow_app *app, const struct vsr_entry *entry)
+{
+    struct iow_history *h = history_of(app);
+
+    if (app->check_history && entry->op < IOW_HISTORY && !h->known[entry->op]) {
+        h->client[entry->op] = entry->request.client.lo;
+        h->number[entry->op] = entry->request.number;
+    }
+}
+
 /* The digest after `op` is the same on every replica that reaches it. */
 static void history_check(struct iow_app *app, uint64_t op, uint64_t digest)
 {
@@ -1332,6 +1361,7 @@ static void complete_apply(struct iow_app *app, uint64_t id,
             value->data.size = 8;
             value->data.count = 1;
         }
+        history_request(app, entry);
         history_check(app, entry->op, app->digest);
     }
     slot->applied.results = apply->batch.count > 0 ? slot->values : NULL;
@@ -1499,7 +1529,7 @@ static void snapshot_keep(struct iow_app *app, struct vsr_id id, uint64_t op,
     for (uint32_t i = 0; s == NULL && i < IOW_SNAPSHOTS; ++i) {
         if (!app->snapshots[i].used) {
             s = &app->snapshots[i];
-            s->synced = false;
+            s->captured = s->synced = false;
             s->fault = VSR_IO_OK;
         }
     }
@@ -1559,6 +1589,12 @@ static void app_capture(struct iow_app *app, const struct vsr_op *op)
     CHECK(task != NULL && task->checkpoint != NULL);
     CHECK(task->checkpoint->id.hi != 0 || task->checkpoint->id.lo != 0);
     app->captures++;
+    /* The engine's half of the last CAPTURE failed (vsr-io.h). */
+    for (uint32_t i = 0; i < IOW_SNAPSHOTS; ++i) {
+        if (app->snapshots[i].captured) {
+            app->snapshots[i].used = app->snapshots[i].captured = false;
+        }
+    }
     if (app->capture_status != VSR_IO_OK) {
         complete_op(app, op->id, app->capture_status);
         return;
@@ -1566,6 +1602,7 @@ static void app_capture(struct iow_app *app, const struct vsr_op *op)
     /* The core fences APPLY around CAPTURE: the application is at op. */
     CHECK(app->applied_op == task->checkpoint->op);
     snapshot_keep(app, task->checkpoint->id, task->checkpoint->op, app->digest);
+    snapshot_find(app, task->checkpoint->id)->captured = true;
     complete_checkpoint(app, op->id, task->checkpoint, true, app->digest);
 }
 
@@ -1687,8 +1724,9 @@ static void app_sync(struct iow_app *app, const struct vsr_op *op)
     app->sync_ns = iow_now();
     s = snapshot_find(app, task->checkpoint->id);
     CHECK(s != NULL);
-    s->synced = true;
-    complete_op(app, op->id, VSR_IO_OK);
+    s->captured = false;
+    s->synced = app->sync_status == VSR_IO_OK;
+    complete_op(app, op->id, app->sync_status);
 }
 
 static void app_drop(struct iow_app *app, const struct vsr_op *op)
@@ -1738,6 +1776,9 @@ static void app_core_op(struct iow_app *app, const struct vsr_op *op)
             app->replies_executed++;
         }
         reply_check(app, reply);
+        if (iow.reply != NULL) {
+            iow.reply(app, op->arg, reply);
+        }
         complete_op(app, op->id, VSR_IO_OK);
         return;
     case VSR_OP_SNAPSHOT_CAPTURE:
@@ -1863,21 +1904,30 @@ void iow_release_data(struct iow_node *n)
     n->held_data_count = 0;
 }
 
+/* A record that nobody uses, else that of an application's image served: an
+ * ended pattern's stays for the test to look at. */
 static struct iow_sstream *sstream_take(struct iow_node *n)
 {
-    for (uint32_t i = 0; i < IOW_STREAMS; ++i) {
-        if (!n->sstreams[i].used) {
-            struct iow_sstream *s = &n->sstreams[i];
-            unsigned char *buffer = s->buffer;
+    struct iow_sstream *s = NULL;
+    unsigned char *buffer;
 
-            memset(s, 0, sizeof(*s));
-            s->buffer = buffer;
-            s->used = true;
-            return s;
+    for (uint32_t i = 0; i < IOW_STREAMS; ++i) {
+        struct iow_sstream *r = &n->sstreams[i];
+
+        if (!r->used) {
+            s = r;
+            break;
+        }
+        if (s == NULL && r->ended && r->kind == IOW_STREAM_APPSNAP) {
+            s = r;
         }
     }
-    CHECK(false);
-    return NULL;
+    CHECK(s != NULL);
+    buffer = s->buffer;
+    memset(s, 0, sizeof(*s));
+    s->buffer = buffer;
+    s->used = true;
+    return s;
 }
 
 /* The source of a harness stream: decides from the request's bytes. */
@@ -2182,7 +2232,9 @@ static void app_op(struct iow_node *n, const struct vsr_io_op *op)
  * ---------------------------------------------------------------------- */
 
 /* Submits the pending events in order; AGAIN keeps the rest for the next
- * poll, anything else is a harness failure. */
+ * poll, anything else is a harness failure. What the engine still refuses when
+ * an iteration ends waits for the next one: only something else that happens
+ * on the node can make room for it. */
 static void submit_pending(struct iow_node *n)
 {
     uint32_t consumed = 0;
@@ -2287,9 +2339,6 @@ void iow_iterate(struct iow_node *n)
     }
     CHECK(PURE(n, vsr_io_prepare(n->io, now, sqes, BATCH, &count, &deadline)) ==
           VSR_OK);
-    if (n->pending_count > 0) {
-        deadline = now;
-    }
     if (count > 0) {
         busy = true;
     }
@@ -2300,7 +2349,7 @@ void iow_iterate(struct iow_node *n)
     /* An iteration that did nothing and asks to run again at once (its
      * deadline already past) is a busy loop in the code under test when it
      * repeats: a real loop would spin at full CPU. */
-    if (!busy && n->pending_count == 0 && deadline <= now) {
+    if (!busy && deadline <= now) {
         if (++n->spins >= 1000) {
             fprintf(stderr,
                     "node %u spins: nothing to do, deadline %" PRIu64
@@ -3037,6 +3086,40 @@ bool iow_history_at(struct vsr_id cluster, uint64_t op, uint64_t *digest)
     return false;
 }
 
+void iow_check_answers(const struct iow_group *g)
+{
+    const struct iow_history *h = history_of(g->apps[0]);
+    uint64_t last[64] = {0};
+    uint64_t end = 0;
+
+    for (uint64_t op = 0; op < IOW_HISTORY; ++op) {
+        uint64_t client = h->client[op];
+
+        if (h->known[op] && client != 0) {
+            CHECK(client < 64);
+            CHECK(h->number[op] > last[client]);
+            last[client] = h->number[op];
+        }
+    }
+    for (uint32_t i = 0; i < iow.replies_count; ++i) {
+        const struct iow_reply_record *r = &iow.replies[i];
+
+        CHECK(r->op < IOW_HISTORY && h->known[r->op]);
+        CHECK(h->client[r->op] == r->client.lo);
+        CHECK(h->number[r->op] == r->number);
+        end = r->op > end ? r->op : end;
+    }
+    for (uint32_t i = 0; i < g->count; ++i) {
+        const struct iow_app *app = g->apps[i];
+
+        if (app != NULL && app->attached) {
+            CHECK(app->applied_op >= end && app->applied_op < IOW_HISTORY);
+            CHECK(app->applied_op == 0 ||
+                  h->digest[app->applied_op] == app->digest);
+        }
+    }
+}
+
 void iow_check_idle_replica(const struct iow_app *app)
 {
     struct vsr_status core;
@@ -3176,12 +3259,12 @@ void iow_dump_node(const struct iow_node *n)
                 " checkpoint %" PRIu64
                 " ops %u leases %u failure %u/%d op %" PRIu64
                 " type %u store readable %" PRIu64 " written %" PRIu64
-                " durable %" PRIu64 " error %d\n",
+                " durable %" PRIu64 " error %d waiting %d room %" PRIu64 "\n",
                 app->options.core.replica, core.state, core.view, core.primary,
                 core.committed, core.applied, core.checkpoint_op,
                 core.outstanding_ops, core.outstanding_leases,
                 core.failure.code, core.failure.status, core.failure.operation,
                 core.failure.operation_type, store.readable, store.written,
-                store.durable, store.error);
+                store.durable, store.error, store.waiting, store.room);
     }
 }

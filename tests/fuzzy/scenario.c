@@ -17,6 +17,8 @@ enum {
     COMMAND_CLIENT = 100,
     ADMIN_CLIENT = 200, /* RECONFIGURE requests. */
     CHECK_CLIENT = 201, /* CHECK_EPOCH requests. */
+    ROOM_ODDS = 12,     /* One event in so many reports room. */
+    SMALL_LOG = 64,     /* Records: the reserve and 16 entries. */
     HEAL_CLIENT = 999
 };
 
@@ -81,6 +83,8 @@ struct simulation {
     uint32_t profile;
     uint32_t durability;
     uint32_t partition;
+    uint32_t limited;     /* Bit per replica that hears of its room. */
+    uint32_t bounded;     /* Bit per replica whose log has a bound. */
     uint32_t faults_left; /* Remaining injected I/O faults. */
     int crashed;          /* Profiles without HARSH: the one crashed node. */
     bool proposing;
@@ -426,6 +430,8 @@ static void check(struct simulation *s)
             uint64_t route;
             const struct vsr_reply *reply =
                 mem_node_reply(s->nodes[i], s->replies[i], &route);
+            /* Only a host that reports room can run out of it. */
+            CHECK(reply->status != VSR_REPLY_LIMIT || flag(s, SCENARIO_ROOM));
             if (reply->request.client.hi == ADMIN_CLIENT) {
                 admin_reply(s, reply);
                 continue;
@@ -973,8 +979,8 @@ static void read_before(struct simulation *s, uint32_t index)
 static bool retryable(uint32_t type)
 {
     return type == VSR_OP_LOAD || type == VSR_OP_SNAPSHOT_CAPTURE ||
-           type == VSR_OP_SNAPSHOT_FETCH || type == VSR_OP_SNAPSHOT_DROP ||
-           type == VSR_OP_RECLAIM;
+           type == VSR_OP_SNAPSHOT_FETCH || type == VSR_OP_SNAPSHOT_SYNC ||
+           type == VSR_OP_SNAPSHOT_DROP || type == VSR_OP_RECLAIM;
 }
 
 /* The host stands in for a transport that cannot reach a stopped peer. */
@@ -1205,10 +1211,46 @@ static void membership_step(struct simulation *s)
         propose(s, index);
 }
 
+/* Either number replaces the last one, so a replica may also be told of less
+ * than it had, with entries accepted on the strength of the old number. */
+static void report_room(struct simulation *s, uint32_t index, uint32_t type,
+                        uint64_t number)
+{
+    const struct vsr_event event = {type, 0, number, NULL, 0};
+    record(s, type == VSR_EVENT_ROOM ? "room" : "client_room", index, number);
+    for (unsigned attempt = 0; attempt < 10000; ++attempt) {
+        struct mem_step result = mem_node_event(s->nodes[index], &event);
+        CHECK(result.result == VSR_OK || result.result == VSR_AGAIN);
+        if (result.consumed == 1)
+            return;
+    }
+    CHECK(false);
+}
+
+/* The node of a small log says itself how many entries fit. */
+static bool tells_room(const struct simulation *s, uint32_t index)
+{
+    return (s->bounded & (UINT32_C(1) << index)) != 0;
+}
+
+static void room_step(struct simulation *s)
+{
+    uint32_t index = choose(s, s->count);
+    uint32_t type = choose(s, 2) == 0 ? VSR_EVENT_ROOM : VSR_EVENT_CLIENT_ROOM;
+    uint32_t number = choose(s, 4);
+    if (alive(s, index) && (s->limited & (UINT32_C(1) << index)) != 0 &&
+        (type != VSR_EVENT_ROOM || !tells_room(s, index)))
+        report_room(s, index, type, number);
+}
+
 static void random_event(struct simulation *s)
 {
     if (flag(s, SCENARIO_MEMBERSHIP) && choose(s, 8) == 0) {
         membership_step(s);
+        return;
+    }
+    if (flag(s, SCENARIO_ROOM) && choose(s, ROOM_ODDS) == 0) {
+        room_step(s);
         return;
     }
     if (flag(s, SCENARIO_LATE_VOTES) && choose(s, LATE_ODDS) == 0) {
@@ -1288,9 +1330,12 @@ static void random_event(struct simulation *s)
             if (flag(s, SCENARIO_IO_FAULTS) && !s->healing &&
                 s->faults_left != 0 && retryable(op->type) &&
                 choose(s, 8) == 0) {
-                /* Only LOAD absence would be unexpected; the others may
-                 * retry or rediscover after both transient statuses. */
-                result = op->type != VSR_OP_LOAD && choose(s, 2) == 0
+                /* Absence would be unexpected from a LOAD and fences a
+                 * SNAPSHOT_SYNC; the others may retry or rediscover after
+                 * both transient statuses. */
+                result = op->type != VSR_OP_LOAD &&
+                                 op->type != VSR_OP_SNAPSHOT_SYNC &&
+                                 choose(s, 2) == 0
                              ? VSR_IO_NOT_FOUND
                              : VSR_IO_RETRY;
                 --s->faults_left;
@@ -1407,6 +1452,13 @@ static void heal(struct simulation *s)
     for (uint32_t i = 0; i < s->count; ++i)
         if (!alive(s, i) && restartable(s, i))
             restart(s, i);
+    if (flag(s, SCENARIO_ROOM))
+        for (uint32_t i = 0; i < s->count; ++i)
+            if (alive(s, i)) {
+                if (!tells_room(s, i))
+                    report_room(s, i, VSR_EVENT_ROOM, 1u << 20);
+                report_room(s, i, VSR_EVENT_CLIENT_ROOM, 1u << 20);
+            }
     /* A stable network, available members, and fair effect completions must
      * eventually admit and execute a new request on every full replica of the
      * current membership; removed members retire and reachable learners warm
@@ -1565,6 +1617,14 @@ void scenario_run(const struct scenario_options *options,
         s.incarnation[i] = 1;
         mem_node_output_capacity(s.nodes[i], 1 + choose(&s, 4));
         time_event(s.nodes[i], 0);
+    }
+    if (flag(&s, SCENARIO_ROOM))
+        s.limited = choose(&s, UINT32_C(1) << s.count);
+    if (flag(&s, SCENARIO_SMALL_LOG)) {
+        s.bounded = choose(&s, UINT32_C(1) << s.count);
+        for (uint32_t i = 0; i < s.count; ++i)
+            if (tells_room(&s, i))
+                mem_node_bound_log(s.nodes[i], SMALL_LOG);
     }
     for (uint32_t i = 0; i < CLIENTS; ++i)
         s.requests[i] = 1;

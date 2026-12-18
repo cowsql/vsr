@@ -87,16 +87,11 @@ no more writes. Nothing in the core refuses it. Count the learners that
 restarted without durable state among them. To keep a learner out of that
 number, start it with `JOIN` and an empty store before the RECONFIGURE, if it
 never voted in any group.
-A learned later epoch can be persisted before its boundary is locally present:
-only `HARD_RECOVERING` or `HARD_TRANSITIONING` with epoch phase `TRANSFERRING`
-permits `epoch.boundary > committed`. This records authenticated configuration
-knowledge and fences the previous epoch; it does not assert possession of that
-history. Restart preserves this nonvoting state until installation completes.
-NORMAL state, INSTALLED/STEADY phases, and every advertised log offer retain the
-ordinary complete-history bounds. A later-epoch seed is only a membership hint;
-JOIN first discovers the full committed epoch descriptor before initializing
-its store, rather than inventing its predecessor or transition boundary.
 
+Only a `HARD_RECOVERING` or `HARD_TRANSITIONING` record with epoch phase
+`TRANSFERRING` may have `epoch.boundary > committed` (docs/protocol.md
+"Authority and quorums"). A later-epoch seed is only a membership hint: JOIN
+first discovers the full committed epoch descriptor, then initializes its store.
 
 Transaction 1 of a previously empty store contains `STORE_IDENTITY` and initial
 hard state. Identity is immutable, independent of process incarnation, and
@@ -265,7 +260,7 @@ returns `VSR_AGAIN` with `INPUT_BLOCKED`, unconsumed.
 | `NEW_EPOCH` | Routing epoch differs; use returned membership and retry |
 | `BUSY` | Not NORMAL, an earlier request of the client pending, or a reconfiguration in progress |
 | `INVALID` | Same ID with another type or body, RECONFIGURE not targeting routing epoch + 1, or a future CHECK_EPOCH target |
-| `LIMIT` | Never emitted by the core; available to an adapter rejecting a request itself |
+| `LIMIT` | From the primary: a new client beyond `CLIENT_ROOM`; also free for an adapter's own rejection |
 | `STALE_REQUEST` | A newer request is known; this request will not execute again |
 | `CLIENT_STATE` | Latest locally known request, with result only if `EXECUTED` |
 | `CLIENT_UNKNOWN` | No local completed or retained request; queried client, number/op zero |
@@ -302,23 +297,16 @@ no completed client record or successful duplicate reply before readiness. Since
 successive reconfigurations require the preceding handoff to complete, a target
 older than the current epoch is already safe. RECONFIGURE similarly preserves
 its target membership on retry; a fresh proposal must target routing epoch + 1.
-The adapter also owns the availability of what it proposes: a membership that
-tolerates fewer failures than the number of its members currently without
-recoverable state can never complete its handoff, because those members rejoin
-only through the new epoch's quorum recovery (docs/protocol.md "Epoch handoff
-and witnesses"); the core does not reject such a proposal.
+The adapter also owns the availability of what it proposes: the core does not
+reject a membership whose handoff can never complete (docs/protocol.md "Epoch
+handoff and witnesses").
 
 `READ` carries an applied minimum and an absolute deadline, or
 `VSR_NO_DEADLINE`. A zero deadline is already expired once time is established.
-Linearizable reads require a normal, established primary and a fresh quorum
-round begun after admission. Reads admitted after a probe starts cannot share
-that probe. Causal reads require a normal full replica and only the applied
-minimum. Waiting reads occupy `pending_reads`; with all in use a READ returns
-`VSR_AGAIN` unconsumed, and a cookie already outstanding returns `VSR_EINVAL`.
-A read this replica cannot serve is rejected with `NOT_PRIMARY` in NORMAL state
-and `BUSY` otherwise; view changes reject unfinished reads with `BUSY` or
-`NOT_PRIMARY`, and epoch changes with `NEW_EPOCH`, without reusing old
-acknowledgments.
+What a linearizable and a causal read require, and which reply rejects a read,
+is in docs/protocol.md "Read barriers". Waiting reads occupy `pending_reads`;
+with all in use a READ returns `VSR_AGAIN` unconsumed, and a cookie already
+outstanding returns `VSR_EINVAL`.
 
 A successful barrier emits `READ_READY`, freezing application mutation at
 `fence.applied >= min_op`. Capture a snapshot or finish the read, then complete
@@ -341,7 +329,7 @@ and transactions in sequence order, regardless of physical write scheduling.
 | Change | Required fields and behavior |
 | --- | --- |
 | `IDENTITY` | `first=0, count=1`; immutable identity, only in transaction 1 |
-| `APPEND` | `first>=1, count>0`; consecutive entries at the current log end |
+| `APPEND` | `first>=1, count>0`; consecutive entries at the current log end, or held ones, unchanged and below the end, stored again: log, end and index stay |
 | `TRUNCATE` | `first>committed, count=0, data=NULL`; remove suffix starting there |
 | `CLIENTS` | `first=0, count>0`; update latest completed client records |
 | `HARD_STATE` | `first=0, count=1`; replace protocol metadata without weakening fences |
@@ -385,7 +373,12 @@ RECOVERY ignores the requested sequence. Other loads read exactly that sequence.
 For LOG, obey both byte and count bounds, return `next=end` when complete, and
 never return empty nonterminal success. Empty ranges are valid. For other loads,
 `next=0`; absent client/index records are successful count-zero results with
-NULL items. Entirely uninitialized storage returns RECOVERY/NOT_FOUND. The only
+NULL items. The recovered row's `clients_through` is the op of the newest
+completed client record of that revision, the checkpoint's table included. A
+replay doesn't store the results through it again, so none may be missing. The
+core uses it up to the recovered commitment; 0 is always allowed and costs only
+records.
+Entirely uninitialized storage returns RECOVERY/NOT_FOUND. The only
 other expected NOT_FOUND is a one-entry LOG load at a selected checkpoint's op,
 which the core issues to learn whether that entry is retained; NOT_FOUND on any
 other load, like a hole in retained history, fences `VSR_FAILURE_STORAGE`.
@@ -411,6 +404,19 @@ SYNC(42) can share physical writes and one flush, but each receives a completion
 SYNC may be issued before earlier STORE completions; the adapter enforces that
 dependency. The core accounts for out-of-order completions before advancing its
 readable and durable prefixes.
+
+`ROOM` and `CLIENT_ROOM` report how many entries and new clients the store still
+takes; `include/vsr.h` says how they count. Short of
+entries, a primary's requests wait without a reply, as does a linearizable read
+that needs the view's first NOOP, and a backup takes the part of a PREPARE that
+fits. A full replica without room for another entry also takes a checkpoint by
+itself, in any state, for as long as something is applied since the last one, so
+report room again once that let the log shrink. The core has taken what it emits
+off both numbers: give them again after each STORE, the same ones too. Without
+these events there is no limit. The io_uring host sends both events by itself:
+its store holds back what a checkpoint needs, reports the rest, shows it as `room`
+in its status, and refuses to attach to a log too small for that
+(`include/vsr-io.h`, "The smallest log").
 
 Recovery discards torn transactions and their dependents and exposes a complete
 prefix. Previously acknowledged durable transactions cannot be discarded.
@@ -465,7 +471,7 @@ capture. A CAPTURE or FETCH result whose op, view or epoch differs from the
 task's checkpoint, a FETCH result with another ID, or a CAPTURE ID the core
 already holds for another snapshot is consumed and fences
 `VSR_FAILURE_SNAPSHOT`. In `vsr_snapshot_task`, `op` is the checkpoint's op,
-`sequence` is the client revision on CAPTURE, the restored base on INSTALL, the
+`sequence` is the client revision on CAPTURE, one with this base on INSTALL, the
 revision from which the store no longer needs the snapshot on DROP and 0
 otherwise, `peer` is the FETCH source and 0 otherwise, and only FETCH sets
 `basis`. Completion releases the mutation fence; later copying/flushing is free
@@ -480,28 +486,23 @@ A witness cannot serve a full snapshot; the core chooses a full source.
 
 Epoch descriptors retain the current and immediate previous membership plus the
 committed transition boundary. Their phase is the owner's local progress, not
-evidence that the receiver has caught up. EPOCH_STARTED is sent to both old and
-new groups only after the sender has recoverable state through the boundary;
-full members have also rebuilt application/client state. A member that has
-promised retransmits it unicast to an authenticated learner's START_EPOCH.
-Handoff completion, for members and learners alike, combines distinct
-current-member acknowledgments under the quorum and full-member retention rule
-of [docs/design/model.md](design/model.md); a learner's STEADY grants it no vote and obliges no one further.
-A JOIN replica whose seed is stale learns the committed epoch from a seed
-member's NEW_EPOCH, installs through the boundary, collects the same promises,
-and returns to WARMING rather than RETIRED; it is admitted by a later
-RECONFIGURE like a learner that joined at epoch 0. The epoch metadata remains
+evidence that the receiver has caught up. How a handoff completes, for members
+and learners, and what a demoted full member keeps until then, is in
+docs/protocol.md "Epoch handoff and witnesses". The epoch metadata remains
 after handoff so a restart can recover the configuration and removal boundary.
-A demoted full member keeps its donor image and materialized FULL role until
-handoff permits release, even though voting and primary eligibility use the new
-membership.
 
 The order is SNAPSHOT_SYNC, STORE publication/restoration, in durable mode SYNC
 of that store revision, then dependent trimming or participation. Delete a
 dropped snapshot only once the DROP's `sequence` is on media: an earlier
-revision that a crash brings back may still name it. PUBLISH does
+revision that a crash brings back may still name it. A host whose disk is full
+or fails for now completes SNAPSHOT_SYNC with `VSR_IO_RETRY`: that snapshot is
+never published, restored or synced again, since an fsync after a failed one
+proves nothing about what the failed one lost. If this run captured or
+transferred it, no revision names it, and its DROP need not wait. PUBLISH does
 not rewind the running application or client table. RESTORE selects the indexed
 base; INSTALL then establishes the application boundary before suffix replay.
+At boot, or when a recovery goes back to the base that the store has, INSTALL comes
+alone, and the client records above that base stay.
 A failed INSTALL cannot be reported as partial success. Successful CAPTURE/FETCH
 objects remain available until DROP or STOPPED, including when a subsequent
 transition makes their original purpose obsolete. References from retained store
@@ -515,7 +516,7 @@ partial CAPTURE/FETCH objects after failure. Corruption reported by any snapshot
 operation fences the instance with `VSR_FAILURE_SNAPSHOT`.
 
 CHECKPOINT events and `checkpoint_interval` are coalescible scheduling hints,
-not completion promises. They capture only eligible applied progress, and may
+not completion promises. They capture only in NORMAL and only eligible applied progress, and may
 be deferred while replay, transfer, or another application fence is active, or
 while retained inputs leave less than the capture baseline; deferral releases
 only applied cache entries whose release restores that baseline and never
@@ -524,17 +525,12 @@ Witnesses ignore local capture hints. Observe `checkpoint_op` to track published
 coverage; snapshot capture alone does not advance it.
 
 For witnesses, a published checkpoint is a remote recovery anchor only; no local
-application image or completed-client table is implied. Such anchors may be
-published and trimmed against only with the retention guarantees in
-[docs/design/model.md](design/model.md).
-They are rediscovered from full replicas when needed; witnesses do not issue
-CAPTURE, SNAPSHOT_SYNC, or INSTALL for them. Coverage by `f + 1` full members
-is required only for retained entries a TRIM discards and for publishing an
-advertised remote anchor; a witness's RESTORE of a donor's anchor needs none,
-and neither does adopting an anchor beyond an empty or shorter retained
-range. Promotion must
-first materialize a full checkpoint or replay the complete log. DROP releases only locally owned
-snapshot objects after adapter readers drain, never another replica's anchor.
+application image or completed-client table is implied. Such anchors are
+rediscovered from full replicas when needed; witnesses do not issue CAPTURE,
+SNAPSHOT_SYNC, or INSTALL for them. When a witness may publish, install or trim
+against one, and what its promotion needs first, is in docs/protocol.md "Epoch
+handoff and witnesses". DROP releases only locally owned snapshot objects after
+adapter readers drain, never another replica's anchor.
 
 ## Application operations and failures
 
@@ -561,12 +557,12 @@ obligation; independent adapter readers can delay physical reclamation.
 | --- | --- |
 | SEND | Retry/coalesce protocol work |
 | REPLY / READ_READY | Abandon local delivery; client may retry |
-| LOAD | Retry transient unavailability; expected absence follows load rules; corruption, unexpected absence, `FAILED`, and `CANCELLED` all fence storage; `REFUSED` of the RECOVERY load latches identity |
-| STORE / SYNC | Fence storage on every non-success, including cancellation/retry |
+| LOAD | Retry transient unavailability; expected absence follows load rules; corruption, unexpected absence, `FAILED`, and `CANCELLED` all fence storage; `REFUSED` of the RECOVERY load latches identity. An adapter whose disk fails a read for now leaves the LOAD uncompleted until it works, or completes it `RETRY` |
+| STORE / SYNC | Fence storage on every non-success, including cancellation/retry. An adapter whose disk is full or fails for now leaves them uncompleted until it works; the core takes requests only within its limits meanwhile |
 | APPLY / INSTALL | Fence application on every non-success; INSTALL corruption latches snapshot failure |
 | CAPTURE | Retry ordinary failures; corruption fences snapshot state; no partial object is adopted |
-| FETCH | Retry unavailability or discover another valid offer; corruption fences snapshot state |
-| SNAPSHOT_SYNC | Fence snapshot durability on every non-success |
+| FETCH | Retry unavailability or discover another valid offer, after `retry_ns`; corruption fences snapshot state |
+| SNAPSHOT_SYNC | `RETRY`: the snapshot is not on media and will not be; drop it and take another, by a CAPTURE after `retry_ns` or a FETCH in a later round. Fence snapshot durability on every other non-success |
 | RECLAIM / DROP | Retry cleanup; reported corruption fences the affected storage or snapshot state |
 | Identity mismatch / exhausted counter / invariant violation | Fence immediately and latch the corresponding diagnostic |
 
@@ -588,8 +584,8 @@ available through STOPPED.
 STOP is idempotent, disables deadlines, stops new protocol work, and abandons
 unissued requests. STOP and a fatal failure discard operations not yet emitted
 and free pending reply routes and read cookies without a REPLY. Only TIME,
-COMPLETE, STOP, and drain calls are then accepted; any other event returns `VSR_EINVAL` and stays unconsumed, in STOPPING and in
-STOPPED alike. Finish or cancel every emitted operation and continue draining
+COMPLETE, STOP, ROOM, CLIENT_ROOM and drain calls are then accepted; any other
+event returns `VSR_EINVAL` unconsumed, in STOPPING and in STOPPED alike. Finish or cancel every emitted operation and continue draining
 RELEASE outputs; STOPPING starts no retries. FAILED and RETIRED also permit
 draining and STOP but, until STOP, consume other well-formed inputs without new
 protocol work. Recovery metadata retains its protocol state, not the transient

@@ -2,7 +2,7 @@
 
 Covers: `src/transition.c`, `src/transition.h`
 Contract: `include/vsr.h`; docs/protocol.md "Authority and quorums", "Preparation and view change", "Restart and persistence", "Epoch handoff and witnesses", "Checkpoints and immutable offers"; docs/vsr-api.md "Log and checkpoint transfer"
-Tests: `tests/unit/inline_members.c`, `tests/integration/view_change_edges.c`, `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/lifecycle.c`, `tests/integration/transfer_audit.c`, `tests/integration/epochs.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/view_change_minimum.c`, `tests/regression/held_store_deadline.c`, `tests/regression/late_vote.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/admitted_recovery.c`, `tests/regression/witness_recovery.c`, `tests/fuzzy/cluster.c`
+Tests: `tests/unit/inline_members.c`, `tests/integration/view_change_edges.c`, `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/lifecycle.c`, `tests/integration/transfer_audit.c`, `tests/integration/epochs.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/view_change_minimum.c`, `tests/regression/held_store_deadline.c`, `tests/regression/late_vote.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/admitted_recovery.c`, `tests/regression/witness_recovery.c`, `tests/regression/restart_without_refill.c`, `tests/integration/full_log.c`, `tests/fuzzy/cluster.c`
 
 ## Purpose
 
@@ -84,10 +84,16 @@ transfer and the fetch server are in [transfer.md](transfer.md).
 10. A replica becomes NORMAL after a transfer only once the selected log is
     stable to its end, the committed floor is stable, a full member has
     applied and stored client results through `applied_needed`, and a
-    NORMAL hard state with `last_normal_view = view` is safe.
+    NORMAL hard state with `last_normal_view = view` is safe. A full member
+    short of room has first published a checkpoint of what it applied
+    (decisions/full-log-takes-a-checkpoint).
 11. Application is fenced during a transfer until its replay phase, and
     during boot restore until the snapshot install has started and the
-    checkpoint module is idle (`vsr_transition_apply_allowed`).
+    checkpoint module is idle (`vsr_transition_apply_allowed`). The one
+    exception is a fetch that stops for lack of room (`target_starves`). It may
+    apply through `stable_commit`, which is below the fetch position then, so
+    nothing that the transfer may still replace is ever applied. Once there is
+    room the fence is back.
 12. Entering an epoch ends every round of the old one: votes, the best
     and local offers, the target, and pending START_VIEW and PREPARE_OK
     sends are dropped; the committed floor carries over.
@@ -133,10 +139,12 @@ per-member array and every descriptor it keeps is inline, sized by
 - the committed floor, the highest view a recovery has seen, the recovery
   and discovery nonces, the replica's own view-change nonce and the last one
   its view's primary sent, the discovery peer and the warm-up and epoch donor
-  cursors, timers (`retry_at`, `election_at`, `warm_at`), the boot-restore
+  cursors, timers (`retry_at`, `election_at`, `warm_at`), whether the round
+  waits before it asks anybody (`pausing`), the boot-restore
   state, the old-epoch fence (a hard state and a `struct vsr_shape_epoch`
   copy of the old epoch) and the flags `quorum_recovery`,
-  `uninitialized_hint`, `warmed` and `redirect_pending`.
+  `uninitialized_hint`, `warmed`, `rebuilt` (an earlier round of the transfer
+  under way has installed its checkpoint) and `redirect_pending`.
 
 `reset_round` ends a round. It cancels an adopted snapshot, clears the best
 offer and the target, drops the local offer reference, the voting round and
@@ -153,7 +161,8 @@ first being ready, a round, a boot hook, a served fetch or a redirect. It
 stays enabled until `vsr_transition_stop`. In order:
 
 1. Once the host's TIME is known, arms every deadline set before it: a
-   round's retry, a view or catch-up election, a target's fetch retry, an
+   round's retry, a whole `retry_ns` ahead when the round pauses, a view or
+   catch-up election, a target's fetch retry, an
    offer's expiry.
 2. Sends a pending NEW_EPOCH redirect (see "Epoch hooks").
 3. Releases one idle expired offer.
@@ -196,11 +205,12 @@ expired now
 | Timer | Counts while |
 | --- | --- |
 | the round's `retry_at`, view or recovery round | no target is active and the hard state is safe |
-| the round's `retry_at`, discovery | no target is active, a request is out, the hard state is safe or `uninitialized_hint` is set, and a SEND could be issued |
+| the round's `retry_at`, discovery | no target is active, a request is out or the round pauses, the hard state is safe or `uninitialized_hint` is set, and a SEND could be issued |
 | the module's `election_at`, view round without a target | the hard state is safe |
 | the module's `election_at`, catch-up round, or a primary or backup target | always |
 | replication's `election_at` | the replica is NORMAL, a member and not the primary, with no target |
 | the target's `retry_at` | a chunk request is out and a SEND could be issued |
+| the target's `room_at` | the next entries don't fit, nothing is left to replay or capture, and the target isn't a primary's |
 | `warm_at` | the replica is WARMING with its hard state safe, and no round, target or boot restore is active |
 | an offer's expiry | nothing references the offer |
 | a server slot's `retry_at` | the slot waits to load, and a LOAD of at least one command could be issued |
@@ -282,7 +292,8 @@ Receiving:
 the highest seen, and marks the hard state dirty. It has no election timer.
 
 - **Requests.** `recovery_poll` sends RECOVERY to each other member, one
-  per poll, and resends on the retry timer.
+  per poll, and resends on the retry timer. A round that follows a failed
+  selection waits first ([transfer.md](transfer.md) "Restarting selection").
 - **Answering.** A ready NORMAL member (`vsr_protocol_ready`) records the
   request's nonce, a later request from the same peer replacing it, and
   answers in `recover_response_poll`, one reply per poll: the primary with
@@ -313,8 +324,8 @@ transfer does; otherwise it becomes NORMAL and acknowledges.
 A recovery whose replay ends with an uncommitted RECONFIGURE of the current
 epoch at the log's end (`proposed_boundary`) does not complete: the replica may
 have voted in the epoch that entry starts (docs/protocol.md "Epoch handoff and
-witnesses"). It stays RECOVERING, still owed the recovery, and starts another
-round when the retry timer next expires, whether or not it is a member of the
+witnesses"). It stays RECOVERING, still owed the recovery, and restarts its
+selection as after a failure, whether or not it is a member of the
 next group. It leaves either through the epoch module, once it learns that the
 boundary committed, or by completing a round whose history no longer holds the
 entry.
@@ -354,7 +365,10 @@ recovery.
 was recovered (`vsr_checkpoint_adopt` with none: genesis on a full member,
 nothing on a witness). It waits for the checkpoint module, application and
 results to be idle, the adoption to have succeeded, and a full member's
-application and stored client results to reach `applied_needed`. It loads
+application and stored client results to reach `applied_needed`. If the host has
+no room for another entry, it then waits until a checkpoint of what is applied is
+published, or room is reported
+(decisions/full-log-takes-a-checkpoint). It loads
 the last log entry when an uncommitted suffix's tail is not cached, then
 sets `warmed`, turns replay off and enters the recorded state: NORMAL,
 VIEW_CHANGE in the recorded view, or TRANSITIONING.
@@ -392,7 +406,14 @@ The epoch module drives the handoff (see [epochs.md](epochs.md)). It calls:
   nothing yet also marks its identity for writing.
 - `vsr_transition_busy`: a target, a boot restore or a round is running.
   The epoch module installs only when it is false; the checkpoint module
-  defers a witness's adoption of an advertised anchor while it is true.
+  defers a witness's publication of an advertised anchor while it is true.
+- `vsr_transition_installing`: a target or a boot restore is running, the same
+  without the rounds. It is what defers that publication on a witness short of
+  room, whose rounds might not end before its log is compacted.
+- `vsr_transition_capture_allowed`: whether a full replica short of room may
+  capture now. A transfer allows it between two chunks when the next doesn't
+  fit and what it has proven is replayed, and once its last replay is over; a
+  start once its replay is over.
 - `vsr_transition_hard`: adjusts a hard state built here or by the
   checkpoint module. A RECOVERING record stays RECOVERING while the replica
   recovers; otherwise a TRANSFERRING epoch whose boundary is past the
@@ -415,8 +436,10 @@ it.
 
 Each row is one `vsr_protocol_store` transaction this module issues. Every
 other hard state on these paths (a view fence, a catch-up's VIEW_CHANGE,
-RECOVERING when recovery starts, TRANSITIONING) is written by replication
-from `hard_dirty`.
+RECOVERING when recovery starts, TRANSITIONING, the commitment that a transfer
+without room raises) is written by replication
+from `hard_dirty`, unless the last record issued says the same
+(decisions/unchanged-hard-state-not-stored).
 
 | Issued by | Changes | Hard state |
 | --- | --- | --- |
@@ -457,8 +480,8 @@ ID. Message bodies are those of docs/vsr-api.md.
   `vsr_protocol_emit`, `vsr_protocol_log_*`, `vsr_protocol_load_log`,
   `vsr_protocol_hard`, `vsr_protocol_configuration`,
   `vsr_protocol_history_changed`, `vsr_protocol_nonce`,
-  `vsr_protocol_ready`, `vsr_protocol_available_bytes` and
-  `vsr_protocol_normal`. Replication persists a dirty hard state, applies
+  `vsr_protocol_ready`, `vsr_protocol_cut`, `vsr_protocol_available_bytes`
+  and `vsr_protocol_normal`. Replication persists a dirty hard state, applies
   committed entries (before it is ready only while `replay` is on, and
   only while application is allowed), and receives only the messages this
   module leaves unconsumed.
@@ -466,11 +489,15 @@ ID. Message bodies are those of docs/vsr-api.md.
   `vsr_checkpoint_published` for offers and local anchors;
   `vsr_checkpoint_pin`/`unpin` for offer images; `vsr_checkpoint_adopt`,
   `cancel_adoption`, `busy` and `adoption_status` in the snapshot phase and
-  boot restore; `vsr_checkpoint_recover` at boot;
+  boot restore; `vsr_checkpoint_rebuilds` before a transfer goes back to the
+  replica's own checkpoint; `vsr_checkpoint_recover` at boot;
   `vsr_checkpoint_revision_ready` before an offer. The checkpoint module
-  calls `vsr_transition_hard`, and consults `vsr_transition_busy` before a
-  witness adopts an advertised anchor.
-- **Epochs** (`src/epochs.c`, [epochs.md](epochs.md)): the hooks above.
+  calls `vsr_transition_hard`, consults `vsr_transition_busy` or
+  `vsr_transition_installing` before a witness publishes an advertised anchor,
+  and `vsr_transition_capture_allowed` before a capture for lack of room, which
+  this module waits for with `vsr_checkpoint_relief`.
+- **Epochs** (`src/epochs.c`, [epochs.md](epochs.md)): the hooks above, and
+  `vsr_epochs_apply_allowed` for an entry that stops a replay without room.
   The epoch module handles a later epoch's messages before this one sees
   them.
 
@@ -505,9 +532,10 @@ ID. Message bodies are those of docs/vsr-api.md.
   leaves the step undone, and the next poll tries it again. A retry whose
   send is refused neither moves a discovery to its next peer nor counts as
   an unanswered fetch.
-- **Stale offers**: STATE_UNAVAILABLE, an adoption failure, or an
-  exhausted epoch or warm-up donor restart selection rather than
-  substituting another history.
+- **Stale offers**: STATE_UNAVAILABLE, an adoption failure, entries that don't
+  fit, or an exhausted epoch or warm-up donor restart selection rather than
+  substituting another history. The next round waits `retry_ns` before it
+  asks, but for a primary elect, which moves to the next view at once.
 - `vsr_transition_stop` ends the round and releases every server slot and
   offer.
 
@@ -541,6 +569,16 @@ ID. Message bodies are those of docs/vsr-api.md.
 - `tests/integration/lifecycle.c`: stop and failure matrices, completion
   validation, crashes during append and snapshot, a late fetch after the
   source's offer timed out.
+- `tests/integration/full_log.c`: a start, a recovery and a transfer with a full
+  log: the checkpoint before NORMAL, also after five failed CAPTUREs
+  (`start`, `recovery`), and between two chunks (`transfer`,
+  `transfer_by_steps`), also of entries that only the source knew to be
+  committed (`partial_recovery`, `unheard_of`), without a second INSTALL in the
+  next round (`renewed`), and as far as a handoff lets them be applied
+  (`blocked`). A recovery keeps its own checkpoint and results (`kept`,
+  `with_epoch`), and takes the group's in a handoff (`in_handoff`), or when its log
+  ends before that one or holds another entry there (`partial_recovery`,
+  `diverged`).
 - `tests/integration/transfer_audit.c`: an offer made after a trim
   completes.
 - `tests/integration/epochs.c`: handoff through these hooks.
@@ -568,7 +606,9 @@ ID. Message bodies are those of docs/vsr-api.md.
   votes of runs that lost their state, with three and five members, and
   elections after every member has restarted),
   `view_change_minimum` (transfer under the minimum budget),
-  `held_store_deadline` (each kind of round with its hard-state STORE held).
+  `held_store_deadline` (each kind of round with its hard-state STORE held),
+  `restart_without_refill` (the wait after a failed selection in each kind of
+  round, and that failing rounds and repeated starts store next to nothing).
 - `tests/fuzzy/cluster.c` runs whole clusters under seeded random
   schedules and faults; most regressions above came from its seeds.
 

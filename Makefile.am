@@ -74,12 +74,14 @@ INTEGRATION_TESTS += tests/integration/lifecycle tests/integration/transitions \
   tests/integration/audit tests/integration/transfer_audit \
   tests/integration/api_contract
 INTEGRATION_TESTS += tests/integration/failures tests/integration/view_change_edges \
-  tests/integration/offers tests/integration/capture tests/integration/clients
+  tests/integration/offers tests/integration/capture tests/integration/clients \
+  tests/integration/room tests/integration/full_log
 INTEGRATION_TESTS += tests/integration/uring_smoke \
   tests/integration/uring_refusals tests/integration/executor_conformance
 INTEGRATION_TESTS += tests/integration/engine tests/integration/streams \
   tests/integration/snapshots tests/integration/crash_points \
-  tests/integration/restart tests/integration/uring_faults
+  tests/integration/restart tests/integration/uring_faults \
+  tests/integration/log_room tests/integration/full_disk
 REGRESSION_TESTS = tests/regression/trim_resend \
   tests/regression/recovery_coverage tests/regression/transfer_anchor \
   tests/regression/witness_prefix tests/regression/boundary_from_view_change \
@@ -96,9 +98,11 @@ REGRESSION_TESTS = tests/regression/trim_resend \
   tests/regression/late_vote tests/regression/recovery_before_boundary \
   tests/regression/admitted_recovery tests/regression/witness_recovery \
   tests/regression/handoff_refuses_discovery \
-  tests/regression/witness_stale_anchor
+  tests/regression/witness_stale_anchor \
+  tests/regression/restart_without_refill
 FUZZY_TESTS = tests/fuzzy/cluster tests/fuzzy/cluster_extended \
-  tests/fuzzy/cluster_late_votes tests/fuzzy/cluster_late_membership
+  tests/fuzzy/cluster_late_votes tests/fuzzy/cluster_late_membership \
+  tests/fuzzy/cluster_room
 # Reproductions of open safety bugs found in review go here; they turn into
 # XPASS once the core is fixed and then move to the ordinary regressions.
 XFAIL_TESTS = tests/regression/handoff_refuses_discovery
@@ -191,6 +195,10 @@ tests_integration_crash_points_SOURCES = tests/integration/crash_points.c \
 tests_integration_crash_points_LDADD = $(LIBVSR)
 tests_integration_restart_SOURCES = tests/integration/restart.c $(IO_WORLD)
 tests_integration_restart_LDADD = $(LIBVSR)
+tests_integration_log_room_SOURCES = tests/integration/log_room.c $(IO_WORLD)
+tests_integration_log_room_LDADD = $(LIBVSR)
+tests_integration_full_disk_SOURCES = tests/integration/full_disk.c $(IO_WORLD)
+tests_integration_full_disk_LDADD = $(LIBVSR)
 tests_integration_uring_faults_SOURCES = tests/integration/uring_faults.c \
   $(IO_WORLD)
 tests_integration_uring_faults_LDADD = $(LIBVSR)
@@ -252,6 +260,14 @@ tests_integration_clients_SOURCES = tests/integration/clients.c \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
 tests_integration_clients_LDADD = $(LIBVSR)
+tests_integration_room_SOURCES = tests/integration/room.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_integration_room_LDADD = $(LIBVSR)
+tests_integration_full_log_SOURCES = tests/integration/full_log.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_integration_full_log_LDADD = $(LIBVSR)
 tests_regression_trim_resend_SOURCES = tests/regression/trim_resend.c \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
@@ -314,6 +330,11 @@ tests_regression_recovery_before_boundary_SOURCES = \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
 tests_regression_recovery_before_boundary_LDADD = $(LIBVSR)
+tests_regression_restart_without_refill_SOURCES = \
+  tests/regression/restart_without_refill.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_restart_without_refill_LDADD = $(LIBVSR)
 tests_regression_admitted_recovery_SOURCES = \
   tests/regression/admitted_recovery.c \
   tests/lib/memory.c tests/lib/memory.h \
@@ -396,13 +417,18 @@ tests_fuzzy_cluster_late_votes_SOURCES = $(tests_fuzzy_cluster_SOURCES)
 tests_fuzzy_cluster_late_votes_CPPFLAGS = $(AM_CPPFLAGS) \
   -DCLUSTER_DEFAULT_COUNT=16 -DCLUSTER_DEFAULT_PROFILE=128
 tests_fuzzy_cluster_late_votes_LDADD = $(LIBVSR)
-# Five seeds of 32+128 in a row that reach no open problem. Seed 1583 fails if
+# Five seeds of 32+128 in a row that reach no open problem. Seed 2422 fails if
 # an admitted member that lost its disk may forget that it owes a recovery.
 tests_fuzzy_cluster_late_membership_SOURCES = $(tests_fuzzy_cluster_SOURCES)
 tests_fuzzy_cluster_late_membership_CPPFLAGS = $(AM_CPPFLAGS) \
-  -DCLUSTER_DEFAULT_SEED=1582 -DCLUSTER_DEFAULT_COUNT=5 \
+  -DCLUSTER_DEFAULT_SEED=2422 -DCLUSTER_DEFAULT_COUNT=5 \
   -DCLUSTER_DEFAULT_PROFILE=160
 tests_fuzzy_cluster_late_membership_LDADD = $(LIBVSR)
+# 16 seeds of 1+4+8+16+64+256+512: the wider union, short of room.
+tests_fuzzy_cluster_room_SOURCES = $(tests_fuzzy_cluster_SOURCES)
+tests_fuzzy_cluster_room_CPPFLAGS = $(AM_CPPFLAGS) \
+  -DCLUSTER_DEFAULT_COUNT=16 -DCLUSTER_DEFAULT_PROFILE=861
+tests_fuzzy_cluster_room_LDADD = $(LIBVSR)
 EXTRA_PROGRAMS = tests/benchmark/core
 tests_benchmark_core_SOURCES = tests/benchmark/core.c \
   tests/lib/memory.c tests/lib/memory.h \

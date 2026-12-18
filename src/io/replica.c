@@ -28,7 +28,8 @@
  *   5. the caller's COMPLETE/STOP ring [operations + 1]
  *   6. the caller's other events [limits.events]
  *   7. the MESSAGE ring [regions]
- *   8. the step scratch: events [every ring + TIME], ops [operations]
+ *   8. the step scratch: events [every ring, the two ROOMs and TIME], ops
+ *      [operations]
  *   9. the lease table [regions] and the decode regions [regions] of
  *      max(message region, load region, snapshot checkpoint copy) bytes
  *  10. the store's bookkeeping (vsr_io_store_size)
@@ -170,11 +171,11 @@ static int replica_plan(const struct vsr_io *io,
     }
     plan->regions = (uint32_t)count;
     plan->priority_capacity = limits->operations + 1;
-    /* Every queue plus TIME, so one step can take all of them. */
+    /* ROOM, CLIENT_ROOM, every queue and TIME: one step can take them all. */
     if (!vsr_size_add(plan->operations, plan->priority_capacity, &count) ||
         !vsr_size_add(count, io->options.limits.events, &count) ||
         !vsr_size_add(count, plan->regions, &count) ||
-        !vsr_size_add(count, 1, &count) || count > UINT32_MAX) {
+        !vsr_size_add(count, 3, &count) || count > UINT32_MAX) {
         return VSR_ELIMIT;
     }
     plan->step_events_count = (uint32_t)count;
@@ -498,14 +499,14 @@ static bool forwarded_names(const struct vsr_io *io,
     return false;
 }
 
-/* Write-behind bytes packed but not written yet: the next prepare issues
- * them, so detach waits unless the store no longer writes (not READY, or
- * an error latched). */
+/* Write-behind bytes packed but not written yet: the next prepares issue
+ * them, so detach waits unless the store no longer writes (not READY). A
+ * store whose disk fails ends FAILED here, after one more try of each write. */
 static bool store_unwritten(const struct vsr_io_store *store)
 {
     struct vsr_io_store_status status;
 
-    if (store->state != VSR_IO_STORE_READY || store->error != 0) {
+    if (store->state != VSR_IO_STORE_READY) {
         return false;
     }
     vsr_io_store_status(store, &status);
