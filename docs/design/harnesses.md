@@ -48,7 +48,8 @@ line and condition.
   revision before it: appends contiguous, truncation above the commitment,
   hard state never going back in commitment or epoch, nor within an epoch in
   view, except in a RECOVERING record that stays at or above the last normal
-  view (decisions/recovery-takes-the-told-view), a checkpoint
+  view (decisions/recovery-takes-the-told-view), nor within an epoch in phase,
+  nor in role once STEADY (decisions/hard-state-continues-the-last), a checkpoint
   at or below the commitment, a client's result never changing. A full
   member publishes, restores or sends a CHECKPOINT only for a snapshot it
   holds durably, under both policies, and recovers only such a one. A

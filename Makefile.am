@@ -108,6 +108,7 @@ REGRESSION_TESTS = tests/regression/trim_resend \
   tests/regression/covered_request_route \
   tests/regression/limit_from_deposed_primary \
   tests/regression/fence_before_normal tests/regression/called_catchup \
+  tests/regression/hard_state_continues \
   tests/regression/recovery_below_view \
   tests/regression/commit_before_start_view
 FUZZY_TESTS = tests/fuzzy/cluster tests/fuzzy/cluster_extended \
@@ -420,6 +421,11 @@ tests_regression_fence_before_normal_SOURCES = \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
 tests_regression_fence_before_normal_LDADD = $(LIBVSR)
+tests_regression_hard_state_continues_SOURCES = \
+  tests/regression/hard_state_continues.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_hard_state_continues_LDADD = $(LIBVSR)
 tests_regression_boundary_from_view_change_SOURCES = \
   tests/regression/boundary_from_view_change.c \
   tests/lib/memory.c tests/lib/memory.h \

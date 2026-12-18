@@ -2,7 +2,7 @@
 
 Covers: `src/epochs.c`, `src/epochs.h`
 Contract: `include/vsr.h`; docs/design/model.md "Membership and state availability"; docs/protocol.md "Authority and quorums", "Epoch handoff and witnesses"; docs/vsr-api.md "Initialization", "Requests, replies, and reads", "Log and checkpoint transfer"
-Tests: `tests/unit/inline_members.c`, `tests/integration/epochs.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/next_epoch_before_steady.c`, `tests/regression/fence_before_normal.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/admitted_recovery.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/dead_backup_apply.c`, `tests/fuzzy/cluster.c`
+Tests: `tests/unit/inline_members.c`, `tests/integration/epochs.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/next_epoch_before_steady.c`, `tests/regression/fence_before_normal.c`, `tests/regression/hard_state_continues.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/admitted_recovery.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/dead_backup_apply.c`, `tests/fuzzy/cluster.c`
 
 ## Purpose
 
@@ -54,7 +54,10 @@ installed.
 4. **Phase changes are durable before they take effect.** `INSTALLED` and
    `STEADY` are each written as a hard state first (`persist_phase`). The
    in-memory phase changes only once that transaction is safe under the
-   durability policy (`safe_sequence >= sequence`).
+   durability policy (`safe_sequence >= sequence`). Every hard state built
+   until then says the new phase and what came with it, so within an epoch the
+   stored phase never goes back
+   ([decisions/hard-state-continues-the-last](../decisions/hard-state-continues-the-last.md)).
 5. **`INSTALLED` requires local installation** (`locally_installed`). The
    configuration must be durable (`stable_configuration`: no hard state
    pending, the last hard state safe, and the log committed and stored
@@ -126,6 +129,7 @@ The other fields:
 | `pending`, `pending_peer` | The descriptor waiting for its fence, and its sender |
 | `peer` | The donor for a single-donor transfer |
 | `sequence` | The store transaction of the last `persist_phase` |
+| `issued`, `record` | That transaction's phase isn't in memory yet, and the epoch with that phase |
 | `retry_at` | When announcement rounds restart |
 | `cursor`, `announce`, `promise` | The position and kind of the current send round |
 | `learner` | One learner owed a unicast promise |
@@ -148,11 +152,11 @@ send round, except `EPOCH_NEW_FENCE`, which returns:
 | `EPOCH_FENCE` | A started quorum recovery or transfer, or a durable configuration | `EPOCH_CATCHUP` |
 | `EPOCH_CATCHUP` | `locally_installed` | `persist_phase(v, false)` |
 | `EPOCH_INSTALL_WAIT` | The `INSTALLED` hard state to be safe | Phase `INSTALLED`, `EPOCH_INSTALLED` |
-| `EPOCH_INSTALLED` | The promise quorum, or `successor`, and a durable configuration | `persist_phase(v, true)` |
+| `EPOCH_INSTALLED` | The promise quorum, or `successor`, a durable configuration, and no adoption of a checkpoint under way | `persist_phase(v, true)` |
 | `EPOCH_STEADY_WAIT` | The `STEADY` hard state to be safe | Phase `STEADY`, `EPOCH_IDLE` |
 
 `arm` starts a handoff in the current epoch. It clears `started`, records
-the epoch, and picks the default donor. It clears `installed`,
+the epoch, and picks the default donor. It clears `issued`, `installed`,
 `transferring`, `successor`, `promise` and the learner slot, and starts an
 announcement round. It sets `EPOCH_FENCE`, schedules the first retry, drops
 any waiting descriptor, and takes the checkpoint guard. `donor` picks the
@@ -203,9 +207,8 @@ promises (below). One for a later epoch is checked against invariant 1:
 A transition round can have its `NORMAL` record in the store when the
 descriptor arrives. The fence waits for that record and is stored after it.
 The round then ends, but the state stays as it is (invariant 3). No `NORMAL`
-record follows the fence's: a round issues its own only once the hard state is
-safe, and by then this module, which is polled first, has entered the epoch.
-Entering it resets what the round left.
+record follows the fence's: no round issues its own while a descriptor waits.
+Entering the epoch resets what the round left.
 
 A PREPARE, COMMIT or START_VIEW of the old epoch that arrives while the fence
 is outstanding can still start a round and have VIEW_CHANGE stored after the
@@ -216,6 +219,10 @@ boundary is still ahead of the stable commit. That call sets the state to
 `RECOVERING`. Once no store transaction, application batch or result is
 outstanding, it records the old configuration as a `RECOVERING` hard state
 with the stable commit as its commit, and reports when that record is safe.
+A phase record of the old epoch that this module hasn't taken up by then never
+is: the stage has moved on. The fence still says its phase, the role that
+`STEADY` settled, and a removed donor's `RETIRED`. The next epoch ends them and
+starts its own phases.
 A hinted replica that has stored nothing needs no fence, and the call
 reports at once. `begin` runs with the waiting descriptor once the fence is
 safe or the boundary has become committed; entering the epoch consumes the
@@ -248,11 +255,17 @@ needs no state check.
    configuration is durable.
 
 `EPOCH_CATCHUP` waits for `locally_installed` (invariant 5), then writes the
-`INSTALLED` hard state. `persist_phase` builds it from the current hard
-state with the new phase. A member records `VSR_HARD_NORMAL` with its last
-normal view equal to its view. `persist_phase` refuses while a store
-transaction is outstanding or the hard state is dirty, and the poll retries
-it.
+`INSTALLED` hard state. `persist_phase` sets `issued`, with the new phase in
+`record`, and lets `vsr_protocol_hard` build the record, which asks
+`vsr_epochs_issued` what the phase brings. A member records `VSR_HARD_NORMAL`
+with its last normal view equal to its view. Memory takes that view at once,
+since an offer waits until the record is safe. `persist_phase` refuses while a
+store transaction is outstanding or the hard state is dirty, and the poll
+retries it.
+
+Every other hard state built while `issued` is set says the same. A waiting
+descriptor ends the `NORMAL` of it, since the old epoch is over, and a later
+epoch ends all of it (`arm`).
 
 When the `INSTALLED` record is safe, the phase becomes `INSTALLED`.
 `installed` and `announce` are set, and a member also sets `promise`. A
@@ -316,7 +329,11 @@ group are ignored, and so is the message's view.
 
 In `EPOCH_INSTALLED`, once `quorum_ready` holds or `successor` is set, and
 the configuration is durable, `persist_phase(v, true)` writes the `STEADY`
-hard state:
+hard state. It waits while the checkpoint module adopts a checkpoint
+(`vsr_checkpoint_adopting`): an adoption leaves the replica in the role it began
+with, in its RESTORE record and in memory, and would undo the role that `STEADY`
+settles. Nor does one begin while a `STEADY` record isn't taken up
+(`vsr_epochs_settling`). The record says:
 
 - A replica outside the new group records `VSR_HARD_RECOVERING` if it is a
   learner and `VSR_HARD_RETIRED` otherwise.
@@ -403,6 +420,9 @@ boot it calls `vsr_epochs_recovered` right after
 - holds a `CHECK_EPOCH` duplicate's reply until `vsr_epochs_ready` holds.
 - answers RECONFIGURE with `BUSY` until the phase is `STEADY`.
 
+- asks `vsr_epochs_issued`, from `vsr_protocol_hard`, what a phase record that
+  isn't in memory yet says.
+
 The module calls back into `vsr_protocol_configuration`,
 `vsr_protocol_hard`, `vsr_protocol_store`, `vsr_protocol_emit` and
 `vsr_protocol_normal`. It reads the protocol's frontiers. It writes the
@@ -415,12 +435,14 @@ applied position.
 `vsr_transition_epoch_fence` for a waiting descriptor,
 `vsr_transition_epoch_recover` and `vsr_transition_epoch` from
 `EPOCH_FENCE`, and `vsr_transition_busy` to tell whether a round is still
-active. The transition module sends the NEW_EPOCH redirects that this
+active. The transition module asks `vsr_epochs_waiting` before it records
+`NORMAL`, and `vsr_epochs_settling` before it adopts a checkpoint. The transition module sends the NEW_EPOCH redirects that this
 module consumes. It also restores the boot state before
 `vsr_epochs_recovered` runs.
 
-**Checkpoint** ([checkpoint.md](checkpoint.md)). The module's only call is
-`vsr_checkpoint_guard` (invariant 8). While it is set, the checkpoint
+**Checkpoint** ([checkpoint.md](checkpoint.md)). The module asks
+`vsr_checkpoint_adopting` before it records `STEADY`, and calls
+`vsr_checkpoint_guard` (invariant 8). While the guard is set, the checkpoint
 module drops no image, a witness trims nothing, and a witness publishes no
 remote anchor.
 
@@ -486,6 +508,12 @@ these.
   that completes while a descriptor waits for its fence doesn't enter `NORMAL`,
   in epoch 0 and in a `STEADY` epoch 1. The member then enters the next epoch,
   follows one more, and drops a replaced checkpoint (invariants 3 and 8).
+- `tests/regression/hard_state_continues.c`: a record built while one of
+  `NORMAL`, `INSTALLED` or `STEADY` isn't taken up keeps what it said: `STEADY`
+  after `NORMAL`, a commitment after `STEADY`, the fence after any of them, and
+  an offer after `INSTALLED`. A later view and a later epoch end it. `STEADY`
+  and the RESTORE of a transfer, in either order, leave a demoted member a
+  witness (invariants 4 and 10).
 - `tests/regression/recovery_into_handoff.c`: a lost-state member recovers
   into an `INSTALLED` group and lets it reach `STEADY`.
 - `tests/regression/recovery_before_boundary.c`: a lost-state member that
