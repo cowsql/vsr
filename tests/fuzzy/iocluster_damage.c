@@ -5,6 +5,7 @@
 #include "io/codec.h"
 #include "io/wire.h"
 #include "lib/check.h"
+#include "sim/sim.h"
 #include "vsr-io.h"
 #include "vsr-sim.h"
 #include "vsr.h"
@@ -346,7 +347,10 @@ static void damage_down(uint32_t index)
     ioc_trace("damage member %u: %s", index + 1, kind_names[kind]);
 }
 
-/* ioc.restarting: the file drawn for removal goes before the attach. */
+/* ioc.restarting: the file drawn for removal goes before the attach; not
+ * while the disk family hangs the node's path records, which the unlink, a
+ * record that waits for its answer, would wait on for ever. The member keeps
+ * the damage it was marked with, which only relaxes I3 and I4. */
 static void damage_restarting(uint32_t index)
 {
     struct damage_member *d = &members[index];
@@ -358,7 +362,10 @@ static void damage_restarting(uint32_t index)
         return;
     }
     file_path(app, d->remove, path, sizeof(path));
-    if (vsr_sim_file_size(iow.sim, app->node->index, path, &size) == 0) {
+    if ((iow.sim->nodes[app->node->index].disk_hung & VSR_SIM_DISK_PATH) != 0) {
+        ioc_trace("damage member %u: %s kept, its disk hangs", index + 1,
+                  d->remove);
+    } else if (vsr_sim_file_size(iow.sim, app->node->index, path, &size) == 0) {
         iow_unlink(app->node, path);
         ioc_trace("damage member %u: %s unlinked", index + 1, d->remove);
     }
@@ -481,8 +488,9 @@ static void damage_count(uint32_t index)
     }
 }
 
-/* A rot ends after its span, with a crash and a start; or once the member was
- * started again otherwise. */
+/* A rot ends after its span, with a crash and a start, the start left to the
+ * base while the member's disk fails; or once the member was started again
+ * otherwise. */
 static void damage_tick(void)
 {
     for (uint32_t i = 0; i < ioc.members; ++i) {
@@ -501,7 +509,9 @@ static void damage_tick(void)
             ioc_trace("damage member %u: bit rot ends", i + 1);
             ioc_crash(i);
             rot_end(i);
-            ioc_restart(i);
+            if (!ioc_disk_fails(i)) {
+                ioc_restart(i);
+            }
         }
     }
 }

@@ -50,16 +50,16 @@
 #define IOC_KEPT (32u | 64u | 256u)
 
 /* What make check runs: each of these seeds under each of these profiles,
- * IOC_DEFAULT_STEPS actions each. Seeds 4, 6, 10, 11 and 13 meet
- * open/core-store-batch-exceeds-record. */
+ * IOC_DEFAULT_STEPS actions each, within a minute on one core. Seeds 4, 6,
+ * 10, 11 and 13 meet open/core-store-batch-exceeds-record. */
 static const uint64_t default_seeds[] = {1, 3, 12, 14};
-static const uint32_t default_profiles[] = {0, IOC_WARM | IOC_PARTITIONS |
-                                                   IOC_NETWORK | IOC_DAMAGE};
+static const uint32_t default_profiles[] = {
+    0, IOC_WARM | IOC_PARTITIONS | IOC_DISKS | IOC_NETWORK | IOC_DAMAGE};
 
 /* The families, in this order: base, partitions, network, harsh, disks,
  * damage, kernel, as each is built. */
-static const struct ioc_family *const families[] = {&ioc_base, &ioc_partitions,
-                                                    &ioc_network, &ioc_damage};
+static const struct ioc_family *const families[] = {
+    &ioc_base, &ioc_partitions, &ioc_network, &ioc_disks, &ioc_damage};
 
 #define FAMILIES (sizeof(families) / sizeof(families[0]))
 
@@ -283,6 +283,14 @@ void ioc_node_disk(uint32_t index)
     vsr_sim_set_node_disk(iow.sim, index, &ioc.member[index].disk);
 }
 
+bool ioc_disk_fails(uint32_t index)
+{
+    const struct vsr_sim_disk_faults *disk = &ioc.member[index].disk;
+
+    return disk->error_ppm != ioc.faults.disk.error_ppm ||
+           disk->error_ops != ioc.faults.disk.error_ops;
+}
+
 /* What the members show now: a store READY, a replica that failed, a
  * recovery owed that a NORMAL status after a later start ends. */
 static void observe(void)
@@ -420,13 +428,21 @@ static void replied(struct iow_app *app, uint64_t route,
             c->next_ns = iow_now() + ioc.sizes.retry_ns;
         }
         return;
+    case VSR_REPLY_STALE_REQUEST:
+        /* A member that held an earlier send of this request, once a newer
+         * one of its client is known. */
+        if (reply->request.number < c->number) {
+            return;
+        }
+        break;
     default:
-        fprintf(stderr,
-                "client %" PRIu64 " request %" PRIu64
-                ": reply status %u, which vsr-api.md rules out\n",
-                index, reply->request.number, reply->status);
-        CHECK(false);
+        break;
     }
+    fprintf(stderr,
+            "client %" PRIu64 " request %" PRIu64
+            ": reply status %u, which vsr-api.md rules out\n",
+            index, reply->request.number, reply->status);
+    CHECK(false);
 }
 
 /* The end phase's clients: each sends what its quota and its open request
@@ -1127,6 +1143,9 @@ static void base_restart(const uint32_t *candidates, uint32_t count)
 
     if (!ioc.member[index].down) {
         ioc_crash(index); /* Its replica failed. */
+        if (ioc_disk_fails(index)) {
+            return; /* Started again once the disk family lets it go. */
+        }
     }
     ioc_restart(index);
 }
