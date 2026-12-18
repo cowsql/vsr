@@ -61,9 +61,11 @@ Transitions:
   uncommitted proposal never introduces an epoch (`docs/protocol.md` "Epoch
   handoff and witnesses"). Then `previous` becomes `known`, `known` becomes
   `proposed`, and `proposed` is empty.
-- The *handoff is done* once a member of `known` reports phase STEADY in that
-  epoch, or any replica a later epoch: a quorum has promised to keep the
+- The *handoff is done* once a NORMAL member of `known` reports phase STEADY in
+  that epoch, or any replica a later epoch: a quorum has promised to keep the
   history, which is what a CHECK_EPOCH would certify. Then `previous` is empty.
+  NORMAL matters: a replica that found no store shows its seed, which is
+  `known`, as a STEADY epoch until it has discovered the group.
 
 ## Failure budget
 
@@ -90,7 +92,10 @@ handoff is unfinished) and NEW_EPOCH, after a wait with no reply, and after the
 member it waits on crashes. The routing epoch stays the one before the
 proposal's. It sends to the primary a reply named, else to a drawn replica that
 is up and that `known` or `proposed` names. It is moved on between the world's
-rounds (the `drive` hook). A proposal is never given up.
+rounds (the `drive` hook). A proposal is never given up, but while it isn't
+known to be committed no send, a resend included, goes out to a group that lacks
+more than its `f` members: if no earlier send reached the log, this one would
+propose it. The next proposal waits until the last one is answered.
 
 Any other status but STALE_REQUEST to an earlier number fails the run.
 
@@ -99,8 +104,8 @@ Any other status but STALE_REQUEST to an earlier number fails the run.
 | Action | Weight, when possible | What it does |
 | --- | --- | --- |
 | join | 2, while fewer than two learners are there and a node is free, has an id left and a disk with no fault drawn on it | Starts a full learner with `VSR_START_JOIN` on a drawn such node, its directory made durable (`iow_sync_root`), fetching over a caller stream or not as drawn |
-| propose | 2, with no proposal open and one of its kinds possible | Sends one of: replace a member by a ready learner (3), add a ready learner (2, below five members), remove a member (2, above three) |
-| kill | 1, with no member dead, the budget allowing it and a learner or a free node there | A drawn member, in any state, crashes and is not started again; it counts in the budget, under `VSR_DURABLE` too |
+| propose | 2, with no proposal open, the last one answered, and one of its kinds possible | Sends one of: replace a member by a ready learner (3), add a ready learner (2, below five members), remove a member (2, above three) |
+| kill | 1, with no member dead, the budget allowing it and a learner or a free node there | A drawn member that is up, in any state, crashes and is not started again; it counts in the budget, under `VSR_DURABLE` too, and its files take no damage |
 | clear | 1, when there is a candidate | Clears the node of a removed replica, or of a learner that isn't ready |
 
 - A learner is *ready* when it is up, not failed, WARMING in the known epoch
@@ -150,7 +155,9 @@ administrator's requests are in I1. Changed and new:
   current configuration, and whatever membership a reply carries, is for its
   epoch the membership proposed for that epoch (the first group for epoch 0):
   the same ids, roles and `f`. The epoch a replica reports never goes back
-  while it runs.
+  while it runs, from the moment it has left STARTING: until its store is loaded
+  it shows its seed, which may be of a later epoch than the store's. No seed or
+  example is known to need that exemption.
 
 ## End phase
 
@@ -189,6 +196,7 @@ record has no iocluster replay yet, add the line.
 | Installed members climb through views, the others stay TRANSITIONING in TRANSFERRING | open/epoch-transfer-needs-normal-donor |
 | A member stays WARMING or TRANSFERRING in an old epoch, and everyone it knows has retired or is gone | open/discovery-sources-all-retired |
 | Under `VSR_REPLICATED`, a member stays RECOVERING in a view above its group's | open/recovery-refuses-lower-view |
+| A backup stays VIEW_CHANGE in its primary's view with no room in its log: it holds another uncommitted entry at an op than the primary | open/full-log-keeps-a-stale-tail |
 | A member holds the whole history and waits in TRANSFERRING with entries unapplied | open/check-epoch-blocks-transfer is the same wait, with a CHECK_EPOCH, which no run sends: without one it is new |
 | A NORMAL member never takes an epoch it has learned | None: fixed by this goal (`vsr_protocol_normal` leaves the state alone while a descriptor waits, `tests/regression/fence_before_normal.c`) and its record deleted. A seed that shows it is new |
 
@@ -203,10 +211,13 @@ is cleared in the end; a removed replica that warms as a learner
 
 ## What make check runs
 
-Profile 36 (flags 4 and 32) joins the defaults, and profile 1983 takes the place
-of 1951 (1983 is 1951 and 32), seeds 3, 11 and 12, within a minute on one core
+Profile 36 (flags 4 and 32) joins the defaults, with seeds 4, 11 and 12 (3 fails
+on open/epoch-transfer-needs-normal-donor), and profile 1983 takes the place of
+1951 (1983 is 1951 and 32), with seeds 3, 11 and 12, within a minute on one core
 for the whole program. A seed that fails on a recorded defect is replaced, for
-that profile, by the next one that passes.
+that profile, by the next one that passes. Under profile 1727, which is 1983
+without the client programs, 6 of seeds 1 to 8 fail on recorded defects, so 1983
+may pass over several.
 
 ## Names shared by the changes
 
@@ -234,3 +245,10 @@ bool ioc_may_owe(uint32_t nodes);
 /* I11 for a membership seen in a status or a reply. */
 void ioc_check_membership(const struct vsr_membership *seen);
 ```
+
+Built besides, in the same header: `ioc_membership`, `ioc_in_force`,
+`ioc_propose`, `ioc_commit`, `ioc_gone`, `ioc_clear`, `ioc_disk_faulted`,
+`ioc_members_examples`, `IOC_GENERATIONS`, `struct ioc_changes` (the last line's
+counts), `named`, `dead` and `epoch` in `ioc_member`, and the family hook
+`cleared`. Where this plan and `docs/design/iocluster-members.md` differ about
+what is built, that document holds.
