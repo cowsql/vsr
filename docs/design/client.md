@@ -540,7 +540,9 @@ timeouts and backoff, export and import across program crashes, resumes and
 queries, and both kinds of read. Its I8 to I10 ([iocluster.md](iocluster.md)
 "Oracles") check that no lane fails, that a request resumed says the same again,
 that `min_op` bounds each causal read, and that what the programs observe is
-linearizable. One epoch only: no `NEW_EPOCH`.
+linearizable. With flag 32 the group changes its membership meanwhile: the module
+follows it by the replies alone as long as one member it knows is left, and is
+given a hint only when none is.
 
 `tests/integration/header.c` compiles `vsr-client.h` under the strict
 flags.

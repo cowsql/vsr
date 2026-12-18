@@ -4,6 +4,10 @@ Kind: question
 Affects: `src/transition.c`, `src/epochs.c`, `tests/fuzzy/scenario.c`
 
 Replay: `./tests/fuzzy/cluster 625 1 600 quiet 160`, which fails S6.
+Replay: `./tests/fuzzy/iocluster 103 1 200 quiet 188`, which fails I6: replica 10,
+a learner that knows epoch 4, {1, 2, 6}, is down when epoch 5 that admits it is
+committed, and starts again in epoch 10, {10, 11, 14}. It stays WARMING in epoch 4:
+replicas 1 and 6 are gone, and 2 has retired.
 
 How it shows: a member of the current group stays WARMING in an earlier
 epoch, mostly 0, and sends GET_STATE, without an answer, to members that have

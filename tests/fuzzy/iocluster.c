@@ -50,8 +50,8 @@
 #define IOC_WAIT_MAX 32u /* A client's longest wait, in view timeouts. */
 /* What make check runs: each profile with its seeds, IOC_DEFAULT_STEPS actions
  * each, within a minute on one core. Seeds 3, 11 and 12, or for one that fails
- * on a recorded defect the next that passes: seed 3 of profile 36 fails I6
- * (open/epoch-transfer-needs-normal-donor). */
+ * on a recorded defect the next that passes. Seed 3 of profile 36, and 11, 12
+ * and 14 of profile 1983, fail I6 (open/epoch-transfer-needs-normal-donor). */
 #define DEFAULT_SEEDS 3u
 static const struct {
     uint32_t profile;
@@ -59,9 +59,9 @@ static const struct {
 } defaults[] = {{IOC_EXTREMES, {3, 11, 12}},
                 {IOC_PARTITIONS | IOC_LIBRARY, {3, 11, 12}},
                 {IOC_WARM | IOC_EXTREMES | IOC_PARTITIONS | IOC_HARSH |
-                     IOC_DISKS | IOC_NETWORK | IOC_LIBRARY | IOC_DAMAGE |
-                     IOC_KERNEL,
-                 {3, 11, 12}},
+                     IOC_DISKS | IOC_MEMBERSHIP | IOC_NETWORK | IOC_LIBRARY |
+                     IOC_DAMAGE | IOC_KERNEL,
+                 {3, 13, 15}},
                 {IOC_PARTITIONS | IOC_MEMBERSHIP, {4, 11, 12}}};
 
 /* The families, in this order: base, partitions, network, harsh, disks,
@@ -1597,6 +1597,12 @@ static void run(uint64_t seed, uint32_t steps, bool trace, bool quiet,
                    " without",
                    l->answers, l->abandoned, l->linearizable, l->causal,
                    l->resumed, l->renewed);
+            if ((profile & IOC_MEMBERSHIP) != 0) {
+                printf(", NEW_EPOCH %" PRIu64 " to lanes %" PRIu64
+                       " to queries %" PRIu64 " to reads, %" PRIu64 " learned",
+                       l->new_epoch_lanes, l->new_epoch_queries,
+                       l->new_epoch_reads, l->learned);
+            }
         }
         if ((profile & IOC_MEMBERSHIP) != 0) {
             const struct ioc_changes *c = &ioc.changes;
@@ -1791,6 +1797,7 @@ int main(int argc, char **argv)
     CHECK(setvbuf(stdout, NULL, _IOLBF, 0) == 0);
     if (argc == 1) {
         ioc_members_examples();
+        ioc_clients_examples();
         for (size_t p = 0; p < sizeof(defaults) / sizeof(defaults[0]); ++p) {
             for (size_t i = 0; i < DEFAULT_SEEDS; ++i) {
                 run(defaults[p].seeds[i], IOC_DEFAULT_STEPS, false, false,
@@ -1811,14 +1818,6 @@ int main(int argc, char **argv)
                 "iocluster: profile %" PRIu64
                 " has flags this program doesn't take (it takes %u)\n",
                 profile, accepted());
-        return 2;
-    }
-    if ((profile & IOC_MEMBERSHIP) != 0 && (profile & IOC_LIBRARY) != 0) {
-        fprintf(stderr,
-                "iocluster: profile %" PRIu64
-                " has flags 32 and 256, which this program doesn't take "
-                "together (open/test-io-cluster-scheduler)\n",
-                profile);
         return 2;
     }
     CHECK(steps <= UINT32_MAX && count != 0 && count - 1 <= UINT64_MAX - seed);

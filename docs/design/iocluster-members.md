@@ -196,8 +196,9 @@ about.
 A failed wait also prints the three configurations and the administrator's
 request. A seed that fails on a recorded defect is that record's: the ones a run
 meets are open/epoch-transfer-needs-normal-donor,
-open/discovery-sources-all-retired, open/recovery-refuses-lower-view and
-open/full-log-keeps-a-stale-tail. A replica stuck outside the group
+open/discovery-sources-all-retired, open/recovery-refuses-lower-view,
+open/full-log-keeps-a-stale-tail, open/seeded-recovery-never-installs and
+open/learner-cannot-prove-it-never-voted. A replica stuck outside the group
 (open/removed-donor-left-behind, open/removed-member-warms-as-learner) breaks no
 oracle: a learner that is never ready is cleared in the end.
 
@@ -206,16 +207,23 @@ oracle: a learner that is never ready is cleared in the end.
 `make check` runs profile 36 (flags `4` and `32`) with seeds 4, 11 and 12. In each
 of them learners join, and members are added, removed, replaced, die and have
 their nodes cleared. Seed 3 fails I6 by open/epoch-transfer-needs-normal-donor.
+It also runs profile 1983, every flag, with seeds 3, 13 and 15, whose client
+programs follow the group through its epochs ([iocluster.md](iocluster.md)
+"Clients"). Seeds 11, 12 and 14 fail I6 by the same record, and the warm start of
+seed 16 ends in open/test-iocluster-warm-checkpoint-deferred.
 
 `ioc_members_examples` works the example of "Failure budget" without a world, and
 one for each configuration in force that only that one refuses.
 
 ## Known limits
 
-- Flags `32` and `256` are refused together, so no client program sees an epoch
-  change (open/test-io-cluster-scheduler).
+- Under `VSR_DURABLE` the budget counts a learner that crashed as owing nothing
+  once its store was `READY`, though the store may hold nothing durable yet and the
+  core then has it recover from a quorum. So a proposal may name more than `f` such
+  learners (open/learner-cannot-prove-it-never-voted).
 - Not drawn: witnesses and role changes, an `f` below the greatest, a disjoint
   group, CHECK_EPOCH, and a group below three members. The core's scheduler draws
   them (`tests/README.md`, flag `32`).
-- With every other family's faults (profile 1727) many seeds end in
-  open/epoch-transfer-needs-normal-donor: 2, 4, 7 and 8 of seeds 1 to 8.
+- With other families' faults many seeds end in
+  open/epoch-transfer-needs-normal-donor: 2, 4, 7 and 8 of seeds 1 to 8 under
+  profile 1727, and 61 of seeds 1 to 170 under profile 188.

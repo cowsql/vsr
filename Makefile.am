@@ -480,8 +480,8 @@ tests_fuzzy_cluster_room_LDADD = $(LIBVSR)
 # The seeded I/O scheduler (docs/design/iocluster.md): one file per family of
 # faults behind iocluster.h, and one of client programs that run examples/kv.c
 # and check it with tests/lib/linearize. Without arguments, seeds 3, 11 and 12
-# of profiles 2, 260 (4 and 256) and 1951 (1, 2, 4, 8, 16, 128, 256, 512 and
-# 1024), and seeds 4, 11 and 12 of profile 36 (4 and 32), 200 actions each.
+# of profiles 2 and 260 (4 and 256), seeds 3, 13 and 15 of 1983 (every flag), and
+# seeds 4, 11 and 12 of 36 (4 and 32), 200 actions each.
 tests_fuzzy_iocluster_SOURCES = tests/fuzzy/iocluster.c \
   tests/fuzzy/iocluster.h tests/fuzzy/iocluster_network.c \
   tests/fuzzy/iocluster_harsh.c tests/fuzzy/iocluster_disks.c \
