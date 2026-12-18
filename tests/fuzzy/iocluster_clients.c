@@ -2,9 +2,9 @@
 
 #include "fuzzy/iocluster.h"
 
-#include "../../examples/kv.h"
 #include "io/engine.h"
 #include "lib/check.h"
+#include "lib/kv_application.h"
 #include "lib/linearize.h"
 #include "vsr-client.h"
 
@@ -18,13 +18,14 @@
 /*
  * The seeded I/O scheduler's client programs (docs/design/iocluster.md
  * "Clients", "Actions" and "Oracles", flag 256). Each program is one
- * vsr-client.h arena with a few lanes. It sends examples/kv.c commands to the
- * group and reads through linearizable and causal barriers, over a transport
- * that loses and doubles what it carries, and it crashes with and without its
- * saved state. A program learns of the group only what the library and the
- * replies tell it, through membership changes too (flag 32); it is told the
- * membership, as a deployment's discovery would, only once its library holds
- * no member of the group any more.
+ * vsr-client.h arena with a few lanes. It sends the commands of
+ * tests/lib/kv_application.c to the group and reads through linearizable and
+ * causal barriers, over a transport that loses and doubles what it carries,
+ * and it crashes with and without its saved state. A program learns of the
+ * group only what the library and the replies tell it, through membership
+ * changes too (flag 32); it is told the membership, as a deployment's
+ * discovery would, only once its library holds no member of the group any
+ * more.
  *
  * What the programs observe is checked apart from the library: I8 (no lane
  * fails), I9 (a read shows the history's value) and I10 (every key is
