@@ -179,12 +179,54 @@ In the namespaces a server's peer port is 7000 and its client port 7100.
 
 ## 7. The Jepsen test
 
-Cut once three servers have answered one client in namespaces on the runner.
-What is fixed already:
+Its code is cut once three servers have answered one client in namespaces on
+the runner.
 
-- Nodes `n1`, `n2`, `n3` of section 6; the programs and lines of sections 3
-  and 4. A Jepsen read `[:r k nil]` is `get k`, an append `[:append k v]` is
-  `append k v`.
-- 32 writes per key at most, below the 50 of section 2.
-- The servers have stopped before the checker runs, since it judges their
-  exit statuses and logs too.
+**The command**, run in `tests/jepsen` inside `cluster`:
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--kv PATH` | none, required | the program |
+| `--time-limit N` | 30 | seconds of load |
+| `--rate N` | 200 | transactions a second, at most, over all clients |
+| `--min-ok N` | 1000 | fewer `:ok` transactions than this fail the run |
+
+Status 0 for a valid run, else not 0.
+
+**Nodes** are `n1`, `n2`, `n3` of section 6. The remote runs a node's command
+with `nsenter --net="$VSR_NETNS/<node>"` and copies files on the one file
+system they all share.
+
+**Servers.** Each run gives every server a new empty directory. A server's
+stderr and its exit status go to files that end up in the run's directory
+under `store/`, one pair per node. Set-up ends when a `kv client` gets an `ok`.
+At the end a server that is no longer running is noted as dead before its
+stop; the others get SIGTERM, and are waited for within a bound. All of that is
+over before the checker runs, since it judges it.
+
+**Clients.** One `kv client` per Jepsen client, started in the outer namespace
+with the three client addresses, its stderr kept like a server's. An append
+`[:append k v]` is `append k v`, a read `[:r k nil]` is `get k`. `ok`, `fail`
+and `info` become the types of the same names, with the reason as `:error`. A
+client that ends or stays silent for 10 s is `:info`. After an `:info` Jepsen
+opens a client again, which is a new process and so a new incarnation.
+
+**Load.** Elle's list-append generator: 1 to 4 operations a transaction, at
+most 32 writes per key (below the 50 of section 2), ten clients. At 200 a
+second for 30 s a run makes about 6,000 transactions, far below the 60,000
+that a log holds and the 4096 keys.
+
+**The check.** A run is valid when every part is:
+
+| Part | Valid when |
+| --- | --- |
+| `:elle` | the history is strictly serializable for list-append |
+| `:outcomes` | no client operation is `:fail` or `:info`, and at least `--min-ok` are `:ok`; it counts all three |
+| `:servers` | every server ran until its SIGTERM and then exited 0, and no log of a server or a client holds a sanitizer's report |
+
+`lein test` needs no namespace, no service and no network once the packages
+are there. It gives the same checker written histories and expects: one good
+history valid, with an empty read in it; a lost append, a doubled append and a
+stale read each refused by `:elle`; a `:fail`, an `:info` and too few `:ok`
+each refused by `:outcomes`; a dead server, a status other than 0 and a
+sanitizer's report each refused by `:servers`.
