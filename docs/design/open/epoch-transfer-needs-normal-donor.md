@@ -5,6 +5,9 @@ Affects: `src/transition.c`, `src/epochs.c`
 
 Replay: `./tests/fuzzy/cluster 420 1 600 quiet 160`, which fails S6. The
 schedule has no crash.
+Replay: `./tests/fuzzy/cluster_late_membership 2421 1 600 quiet 160`, which
+fails S6 under `VSR_REPLICATED`: the installed members stay in VIEW_CHANGE
+(view 101) and the others TRANSFERRING in epoch 2.
 
 How it shows: the members that installed the epoch stay in VIEW_CHANGE and
 climb through views for ever, and the others stay TRANSITIONING in phase

@@ -41,5 +41,4 @@ Each of these views stores a hard state, a block at least, on every member:
 
 To close it: answer the LOADs whose records are in the ring while a cold read
 is out or waits, send the heartbeat to a peer whose entries are being loaded,
-drop a fetch that finds no server slot, and let a member that can't read stay in
-its view.
+and let a member that can't read stay in its view.

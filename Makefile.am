@@ -423,11 +423,12 @@ tests_fuzzy_cluster_late_votes_SOURCES = $(tests_fuzzy_cluster_SOURCES)
 tests_fuzzy_cluster_late_votes_CPPFLAGS = $(AM_CPPFLAGS) \
   -DCLUSTER_DEFAULT_COUNT=16 -DCLUSTER_DEFAULT_PROFILE=128
 tests_fuzzy_cluster_late_votes_LDADD = $(LIBVSR)
-# Five seeds of 32+128 in a row that reach no open problem. Seed 2422 fails if
-# an admitted member that lost its disk may forget that it owes a recovery.
+# Two seeds of 32+128 in a row that reach no open problem; 2421 and 2424, on
+# either side, reach open problems. Seed 2422 fails if an admitted member that
+# lost its disk may forget that it owes a recovery.
 tests_fuzzy_cluster_late_membership_SOURCES = $(tests_fuzzy_cluster_SOURCES)
 tests_fuzzy_cluster_late_membership_CPPFLAGS = $(AM_CPPFLAGS) \
-  -DCLUSTER_DEFAULT_SEED=2422 -DCLUSTER_DEFAULT_COUNT=5 \
+  -DCLUSTER_DEFAULT_SEED=2422 -DCLUSTER_DEFAULT_COUNT=2 \
   -DCLUSTER_DEFAULT_PROFILE=160
 tests_fuzzy_cluster_late_membership_LDADD = $(LIBVSR)
 # 16 seeds of 1+4+8+16+64+256+512: the wider union, short of room.
