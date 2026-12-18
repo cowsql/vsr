@@ -85,7 +85,7 @@ epoch (`ROUND_EPOCH`).
 | compare | an outstanding comparison load | compares the chunk with the local log | append |
 | append | the previous store safe | stores the chunk from its first differing entry, as far as there is room | fetch |
 | replay | hard state safe, the selected log stable, the floor stable, application, results and checkpoint idle, a full member's application and stored client results through `applied_needed`, and its checkpoint when it is short of room | persists NORMAL with `last_normal_view = view`, or ends a warm-up or handoff | normal, or none |
-| normal | that store safe | ends the round, releasing the best and local offers; marks START_VIEW (primary) or PREPARE_OK (others) pending; turns replay off; calls `vsr_protocol_normal` | none |
+| normal | that store safe | ends the round, releasing the best and local offers; marks START_VIEW (primary) or PREPARE_OK (others) pending; turns replay off; calls `vsr_protocol_normal`, which doesn't enter NORMAL while a later epoch's descriptor waits for its fence ([epochs.md](epochs.md) invariant 3) | none |
 
 **Snapshot.** The target adopts the offer's checkpoint when it is
 rebuilding, or when the checkpoint is newer than the local published one.

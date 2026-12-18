@@ -399,6 +399,11 @@ void vsr_protocol_normal(struct vsr *v)
 {
     struct vsr_protocol *p = vsr_protocol(v);
     p->boot = BOOT_READY;
+    /* A round that began before this replica learned a later epoch can end
+     * while the fence of the old one is on its way to the store. The old epoch
+     * is over here: entering the next one resets what the round left. */
+    if (vsr_epochs_waiting(v))
+        return;
     v->status.state = VSR_STATE_NORMAL;
     p->last_normal_view = v->status.view;
     v->status.primary = vsr_primary(&p->current, v->status.view);

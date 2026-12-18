@@ -412,10 +412,11 @@ primary) and resets every peer: its id, a heartbeat due, no `retry_at`, and
 all progress and `sending` cleared, with the cursor at the first and no
 longer due back at the peer of an outstanding log load. A new epoch clears
 `proposed_boundary` and changes the history generation.
-`vsr_protocol_normal` enters NORMAL: it
-marks boot READY, sets `last_normal_view` to the view, finds the primary,
-resets the peers' progress and re-arms the timers, sets the replica's own
-`prepared` to `stable_end - 1` when it is a member, and calls
+`vsr_protocol_normal` marks boot READY and, unless a later epoch's
+descriptor waits for its fence (`vsr_epochs_waiting`, [epochs.md](epochs.md)
+invariant 3), enters NORMAL: it sets `last_normal_view` to the view, finds
+the primary, resets the peers' progress and re-arms the timers, sets the
+replica's own `prepared` to `stable_end - 1` when it is a member, and calls
 `vsr_extension_normal`. Each safe transaction in NORMAL moves that own
 `prepared` with `stable_end`.
 

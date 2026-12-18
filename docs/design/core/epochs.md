@@ -2,7 +2,7 @@
 
 Covers: `src/epochs.c`, `src/epochs.h`
 Contract: `include/vsr.h`; docs/design/model.md "Membership and state availability"; docs/protocol.md "Authority and quorums", "Epoch handoff and witnesses"; docs/vsr-api.md "Initialization", "Requests, replies, and reads", "Log and checkpoint transfer"
-Tests: `tests/unit/inline_members.c`, `tests/integration/epochs.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/next_epoch_before_steady.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/admitted_recovery.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/dead_backup_apply.c`, `tests/fuzzy/cluster.c`
+Tests: `tests/unit/inline_members.c`, `tests/integration/epochs.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/next_epoch_before_steady.c`, `tests/regression/fence_before_normal.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/admitted_recovery.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/dead_backup_apply.c`, `tests/fuzzy/cluster.c`
 
 ## Purpose
 
@@ -48,6 +48,9 @@ installed.
    `EPOCH_NEW_FENCE` stage. It is adopted only once
    `vsr_transition_epoch_fence` reports the fence safe, or once the boundary
    is committed locally after all. At most one descriptor waits at a time.
+   While one does, the replica doesn't enter `NORMAL`: `vsr_protocol_normal`
+   leaves the state alone when `vsr_epochs_waiting` holds, so a round that
+   was already running ends without a `NORMAL` member of the old epoch.
 4. **Phase changes are durable before they take effect.** `INSTALLED` and
    `STEADY` are each written as a hard state first (`persist_phase`). The
    in-memory phase changes only once that transaction is safe under the
@@ -197,6 +200,17 @@ promises (below). One for a later epoch is checked against invariant 1:
   whose boundary is committed and stored locally still runs `begin` at
   once, and `arm` drops the waiting one.
 
+A transition round can have its `NORMAL` record in the store when the
+descriptor arrives. The fence waits for that record and is stored after it.
+The round then ends, but the state stays as it is (invariant 3). No `NORMAL`
+record follows the fence's: a round issues its own only once the hard state is
+safe, and by then this module, which is polled first, has entered the epoch.
+Entering it resets what the round left.
+
+A PREPARE, COMMIT or START_VIEW of the old epoch that arrives while the fence
+is outstanding can still start a round and have VIEW_CHANGE stored after the
+fence. That round sends nothing: it waits for the same stores.
+
 The `EPOCH_NEW_FENCE` stage calls `vsr_transition_epoch_fence` while the
 boundary is still ahead of the stable commit. That call sets the state to
 `RECOVERING`. Once no store transaction, application batch or result is
@@ -340,10 +354,11 @@ persisted. Promises are collected again. Commit notification replays the
 committed entries still in the log, so a next-epoch RECONFIGURE among them
 sets `successor` again for a removed donor.
 
-`vsr_epochs_normal` runs each time the replica enters `NORMAL`. It does
-nothing in epoch 0. In a `STEADY` epoch it puts the module in `EPOCH_IDLE`
-and marks a member as installed in this epoch, so a restarted `STEADY`
-member answers START_EPOCH again. Otherwise:
+`vsr_epochs_normal` runs each time the replica enters `NORMAL`, so never
+while a descriptor waits for its fence (invariant 3). It does nothing in
+epoch 0. In a `STEADY` epoch it puts the module in `EPOCH_IDLE` and marks a
+member as installed in this epoch, so a restarted `STEADY` member answers
+START_EPOCH again. Otherwise:
 
 - It arms a handoff the module has not armed for this epoch.
 - When the phase is `INSTALLED` and the replica is locally installed, it
@@ -383,7 +398,8 @@ boot it calls `vsr_epochs_recovered` right after
 - calls `vsr_epochs_apply_allowed`, through `vsr_extension_apply_allowed`,
   for each entry it batches for application.
 - calls `vsr_epochs_normal`, through `vsr_extension_normal`, from
-  `vsr_protocol_normal`.
+  `vsr_protocol_normal`, which first asks `vsr_epochs_waiting` whether the
+  replica may enter `NORMAL` at all.
 - holds a `CHECK_EPOCH` duplicate's reply until `vsr_epochs_ready` holds.
 - answers RECONFIGURE with `BUSY` until the phase is `STEADY`.
 
@@ -466,6 +482,10 @@ these.
   from one donor (invariants 3 and 11).
 - `tests/regression/next_epoch_before_steady.c`: an `INSTALLED` backup that
   commits the next boundary finishes its handoff (invariant 7).
+- `tests/regression/fence_before_normal.c`: a view change or a quorum recovery
+  that completes while a descriptor waits for its fence doesn't enter `NORMAL`,
+  in epoch 0 and in a `STEADY` epoch 1. The member then enters the next epoch,
+  follows one more, and drops a replaced checkpoint (invariants 3 and 8).
 - `tests/regression/recovery_into_handoff.c`: a lost-state member recovers
   into an `INSTALLED` group and lets it reach `STEADY`.
 - `tests/regression/recovery_before_boundary.c`: a lost-state member that
@@ -489,10 +509,6 @@ these.
 
 ## Known limits
 
-- Entering `NORMAL` while a later descriptor waits for its fence leaves the
-  descriptor pending. In a `STEADY` epoch that strands the descriptor and
-  the checkpoint guard
-  ([open/epoch-fence-stranded-by-normal](../open/epoch-fence-stranded-by-normal.md)).
 - Readiness can wait on an unavailable full member, and a membership that
   names more lost-state members than its `f` never reaches `STEADY`. Both
   follow from the contract
