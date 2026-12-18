@@ -459,6 +459,10 @@ are in `tests/README.md`.
   a heartbeat, and a read begins after a drawn span. A core that ignores
   `min_op` fails no seed from 1 to 15 of profile 268. `tests/integration/kv_world`
   scripts a read that has to wait.
+- I10 is weak against a read barrier that confirms nothing: a core that serves
+  linearizable reads as causal ones fails no seed from 1 to 8 of profile 260.
+  `tests/unit/reads.c` and `tests/integration/reads.c` script the confirmation
+  round.
 - Under `VSR_REPLICATED` the whole group is never down at once: the mode
   promises nothing then ([model.md](model.md) "Replication and recovery").
 - Only the simulation: real rings run the scripted I/O world tests alone.
