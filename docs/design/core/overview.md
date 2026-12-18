@@ -1,7 +1,7 @@
 # Core overview
 
 Covers: `include/vsr.h`, `src/core.c`, `src/internal.h`, `src/owned.c`, `src/objects.c`, `src/objects.h`, `src/checked.c`, `src/checked.h`, `src/extension.c`, `src/extension.h`, `src/shapes.h`
-Contract: `include/vsr.h`; docs/design/model.md "Deterministic execution", "Memory, scheduling, and failure"; docs/vsr-api.md "Initialization", "Driving the core", "Ownership and resource accounting", "Application operations and failures"; docs/protocol.md "Authority and quorums"
+Contract: `include/vsr.h`; docs/design/model.md "Deterministic execution", "Memory, scheduling, and failure"; docs/vsr-api.md "Initialization", "Driving the core", "Application operations and failures"; docs/vsr-api-ownership.md; docs/protocol.md "Authority and quorums"
 Tests: `tests/unit/runtime.c`, `tests/unit/layout.c`, `tests/unit/descriptors.c`, `tests/unit/objects.c`, `tests/unit/checked.c`, `tests/fuzzy/checked.c`, `tests/integration/api_contract.c`, `tests/integration/lifecycle.c`, `tests/integration/failures.c`, `tests/integration/header.c`, `tests/regression/pressure_reload.c`, `tests/regression/api_init_out.c`
 
 ## Purpose
@@ -191,10 +191,12 @@ budget. Each turn does the first of these that applies:
    and the loop goes on: output and polling continue, but neither that
    event nor any later one is offered again in this call, and the call
    returns `VSR_AGAIN`. Any other error stops the loop with that result.
-   Success counts the event and clears any pending relief request.
+   Success brings the waiting flags up to date (`vsr_protocol_waiting`),
+   counts the event and clears any pending relief request.
 3. **Stop.** If the protocol is quiesced, or the state is FAILED, RETIRED or
    STOPPED, stop.
-4. **Poll.** Call `vsr_protocol_poll` for one transition. If it made none
+4. **Poll.** Call `vsr_protocol_poll` for one transition, then
+   `vsr_protocol_waiting`. If the poll made none
    and a refused input asked for relief, clear the request and call
    `vsr_protocol_relieve_pressure`; if that released a readable cache pin,
    go round again. Otherwise the instance is idle and the loop stops.
@@ -203,8 +205,10 @@ After the loop, a spent budget that did not end idle or in error returns
 `VSR_AGAIN` with `MORE`, unless the protocol is quiesced with no input and
 no output left. `INPUT_BLOCKED` is set if an input was refused with
 `VSR_AGAIN`, `MORE` if output is still queued, and `OUTPUT_FULL` if it is
-and the array is full. The step then checks for STOPPED and sets
-`STATE_CHANGED` if anything called `vsr_changed` or if the state, role,
+and the array is full. The step then checks for STOPPED, brings the waiting
+flags up to date once more, and sets
+`STATE_CHANGED` if anything called `vsr_changed` (a change of the waiting
+flags does) or if the state, role,
 epoch, view, failure code or configuration phase differs from the copy.
 Last, it recomputes the deadline.
 
@@ -326,9 +330,16 @@ The protocol and the modules mostly build one through `vsr_protocol_emit`
 - `vsr_operation_publish` appends the slot to the ready queue. Abort
   instead recycles it at once.
 
+Publishing a LOAD also stamps it with `now` and appends it to the list of
+LOADs (`load_first`, `load_last`, linked through each slot's `load_prev` and
+`load_next`), which is therefore in the order of the stamps;
+`vsr_operation_oldest_load` reads the head in constant time, for
+`VSR_WAITING_LOAD` ([replication.md](replication.md) "Waiting"). The first
+TIME admitted is kept as `origin`, from which a cause dated before it counts.
 Emitting the operation makes it ACTIVE and counts it in
 `outstanding_ops`. When its completion is admitted, `recycle_operation`
-gives back any reservation still held, releases its holds, clears its ID
+gives back any reservation still held, takes a LOAD off the list of LOADs,
+releases its holds, clears its ID
 and data and puts the slot back on the free list.
 `vsr_operation_last_id` names the most recently published operation still
 queued, or zero; modules record it to match a completion to the intent it

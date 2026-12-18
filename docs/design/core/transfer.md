@@ -2,7 +2,7 @@
 
 Covers: nothing; [transition.md](transition.md) covers the module's files and links this doc.
 Contract: `include/vsr.h`; docs/protocol.md "Preparation and view change", "Restart and persistence", "Checkpoints and immutable offers"; docs/vsr-api.md "Log and checkpoint transfer"
-Tests: `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/transfer_audit.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/view_change_minimum.c`, `tests/integration/view_change_edges.c`, `tests/regression/held_store_deadline.c`, `tests/regression/witness_recovery.c`, `tests/regression/restart_without_refill.c`, `tests/integration/full_log.c`
+Tests: `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/transfer_audit.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/view_change_minimum.c`, `tests/integration/view_change_edges.c`, `tests/regression/held_store_deadline.c`, `tests/regression/witness_recovery.c`, `tests/regression/restart_without_refill.c`, `tests/integration/full_log.c`, `tests/regression/handoff_refuses_discovery.c`, `tests/regression/stuck_backup_messages.c`
 
 ## Purpose
 
@@ -259,8 +259,9 @@ The fetch server (`receive_fetch`, `server_poll`):
 1. A request is served if the module is enabled, the replica is ready, or
    it is TRANSITIONING with a safe hard state; otherwise it is consumed and
    dropped. A duplicate of a request still held in a slot (same peer and
-   nonce) is dropped. With no free slot, or no offer to give, the request
-   is not consumed (`VSR_AGAIN`) and the core reports input blocked.
+   nonce) is dropped. With no free slot, or no offer to give, the request is
+   consumed and dropped; the fetching replica asks again after `retry_ns`
+   ([decisions/messages-dropped-not-refused](../decisions/messages-dropped-not-refused.md)).
 2. A RECOVERING replica drops discovery requests. A discovery gets the
    current offer. A range request gets its named revision if live and the
    range lies inside it; otherwise STATE_UNAVAILABLE with the current offer.
@@ -293,12 +294,9 @@ The fetch server (`receive_fetch`, `server_poll`):
   If the source needs this member to commit them, the member moves its tail
   and then has room for what it lacks
   ([decisions/uncommitted-tail-moves](../decisions/uncommitted-tail-moves.md)).
-  A tail it can't read doesn't move
-  ([open/store-views-fill-log](../open/store-views-fill-log.md)).
-- A replica in a handoff refuses every fetch until it holds the history through
-  the boundary. No completion or deadline lifts that refusal, so a host that
-  hands over messages in order strands the replica
-  ([open/handoff-refuses-discovery](../open/handoff-refuses-discovery.md)).
+  A tail it can't read doesn't move: its LOAD stays out, and the member
+  stands aside
+  ([decisions/stuck-disk-stands-aside](../decisions/stuck-disk-stands-aside.md)).
 - A promoted witness rebuilds from its donor's checkpoint even when its own
   anchor is newer and its log no longer reaches back to the donor's
   ([open/promoted-witness-restores-older-checkpoint](../open/promoted-witness-restores-older-checkpoint.md)).

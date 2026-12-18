@@ -148,8 +148,9 @@ last number the core took.
 A STORE that needs a slot when none can free still fails `FAILED`, which fences
 (decisions/freeing-floor). The reserve, the copies and the move of an
 uncommitted tail keep normal work from getting there
-(decisions/uncommitted-tail-moves). What gets there is in
-open/store-views-fill-log.
+(decisions/uncommitted-tail-moves). What gets there is a member that can't take
+a checkpoint or move its tail while its group goes from view to view: it calls
+for none itself (decisions/stuck-disk-stands-aside).
 
 ## Tests
 
@@ -170,7 +171,8 @@ open/store-views-fill-log.
   fails, 120 restarts of a log with room for two entries, and 30 of a member that
   can't capture while the others have, and the smallest log while a member of
   three is away, for 300 of the largest requests, and a member cut off with an
-  uncommitted tail through many views (`cut`).
+  uncommitted tail for 2,000 view timeouts, which stores its next view once and
+  nothing more (`cut`).
 - `tests/integration/full_log.c`: two short members whose logs block each other
   go on once a tail moved (`tail_block`).
 - `tests/integration/engine.c`: a ninth client gets `LIMIT` while eight go on,
@@ -180,8 +182,9 @@ open/store-views-fill-log.
 ## Known limits
 
 - A member that stores record after record without any checkpoint and can't move
-  its tail, because it can't read it, uses up what is kept back
-  (open/store-views-fill-log).
+  its tail, because it can't read it, uses up what is kept back. It stores one
+  for each view its group goes to, and calls for none itself
+  (decisions/stuck-disk-stands-aside).
 - A log near the smallest takes a checkpoint for every few entries. A NORMAL
   member without room never waits long for one: it has acknowledged all it holds,
   so its primary commits that, also when the group needs this very member, and

@@ -2869,9 +2869,13 @@ static void test_stop_waiting(void)
 }
 
 /* A running store whose disk is full waits too: one STATUS op when the wait
- * starts, none for the tries after it, and one when it ends. The replica stays
- * NORMAL and answers nothing that isn't on media; then every request that
- * waited is answered. */
+ * starts, none for the tries after it, and one when it ends. Under VSR_DURABLE
+ * the SYNC waits with it, and the core says so (VSR_WAITING_STORE) in one more
+ * once its STORE is view_timeout_ns old, and in one when that STORE is safe.
+ * The replica stays NORMAL and answers nothing as executed that isn't on media.
+ * Under VSR_DURABLE it then waits for its disk and answers the request that
+ * waits BUSY (decisions/stuck-disk-stands-aside), and the request asked again
+ * is answered once the disk works; under VSR_REPLICATED it was answered. */
 static void test_running_store_waits(void)
 {
     for (uint32_t variant = 0; variant < 2; ++variant) {
@@ -2880,6 +2884,7 @@ static void test_running_store_waits(void)
         struct replies_at_least want;
         struct vsr_io_store_status store;
         uint32_t statuses;
+        const uint32_t core = variant == 0 ? 1 : 0;
 
         world_open(1, 51 + variant);
         world.durability = variant == 0 ? VSR_DURABLE : VSR_REPLICATED;
@@ -2899,17 +2904,27 @@ static void test_running_store_waits(void)
         CHECK(store.waiting == ENOSPC && store.error == 0);
         CHECK(app->statuses == statuses + 1);
         run_for(10000 * MS);
-        CHECK(app->statuses == statuses + 1 && app_waiting(app));
+        CHECK(app->statuses == statuses + 1 + core && app_waiting(app));
+        CHECK(app->status.waiting == (core != 0 ? VSR_WAITING_STORE : 0));
         CHECK(app->status.state == VSR_STATE_NORMAL);
-        CHECK(app->replies == (variant == 0 ? 1 : 2));
+        CHECK(app->replies == 2 && app->replies_ok == 2 - core);
+        CHECK(core == 0 || app->last_reply_status == VSR_REPLY_BUSY);
         world_full(false);
         while (app->replica->store.waiting != 0) {
-            CHECK(app->statuses == statuses + 1);
+            CHECK(app->statuses == statuses + 1 + core);
             CHECK(run_round());
         }
-        CHECK(app->statuses == statuses + 2);
-        want.replies = 2;
-        CHECK(run_until(replies_reached, &want, 20000));
+        CHECK(app->statuses == statuses + 2 + core);
+        if (core != 0) {
+            while (app->status.waiting != 0) {
+                CHECK(run_round());
+            }
+            (void)submit_request(app, 2, 1);
+            want.replies = 3;
+            CHECK(run_until(replies_reached, &want, 20000));
+        }
+        CHECK(app->statuses == statuses + 2 + 2 * core);
+        CHECK(app->status.waiting == 0);
         CHECK(app->replies_ok == 2);
         vsr_io_replica_status(app->replica, NULL, &store);
         CHECK(store.waiting == 0 && store.error == 0);

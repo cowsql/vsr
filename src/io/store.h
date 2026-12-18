@@ -238,16 +238,20 @@ struct vsr_io_load_ref {
 };
 
 /* A LOAD not yet completed: its records are in load_refs; hot ones wait
- * only for a lease and a slab, cold ones for the one read in flight per
- * replica. */
+ * only for a lease and a slab, whatever is ahead of them, cold ones, in their
+ * order, for the one read in flight per replica. */
 struct vsr_io_pending_load {
     uint64_t op;
     struct vsr_store_read read;
-    uint32_t state; /* 0 queued, 1 reading, 2 read, waiting for a lease. */
-    uint32_t count; /* Records resolved (load_refs). */
-    uint32_t slab;  /* Cold read slab or NONE. */
-    uint32_t slot;  /* Its executor slot while reading. */
-    uint32_t base;  /* 1: the record is read from the base file. */
+    uint32_t state;  /* 0 queued, 1 reading, 2 read, waiting for a lease. */
+    uint32_t count;  /* Records resolved (load_refs). */
+    uint32_t slab;   /* Cold read slab or NONE. */
+    uint32_t slot;   /* Its executor slot while reading. */
+    uint32_t base;   /* 1: the record is read from the base file. */
+    uint32_t refs;   /* Its block of load_refs, which moves with it when the
+                        queue closes up behind a load answered past others. */
+    uint32_t failed; /* 1: its last cold read failed; its end settles the
+                        reads' wait. */
     uint32_t reserved;
     uint64_t offset; /* Cold read: file range read into the slab. */
     uint64_t length;
@@ -350,7 +354,7 @@ enum vsr_io_store_wait_kind {
     VSR_IO_STORE_WAIT_WRITE,      /* Record, header and superblock writes, and
                                  flushes. */
     VSR_IO_STORE_WAIT_GROWTH,     /* The FALLOCATE of a growth. */
-    VSR_IO_STORE_WAIT_READ,       /* The cold read of the LOAD at the head. */
+    VSR_IO_STORE_WAIT_READ,       /* The cold read of the first cold LOAD. */
     VSR_IO_STORE_WAIT_FILE_LOAD,  /* The load of the clients file that a held
                                      RESTORE or PUBLISH needs. */
     VSR_IO_STORE_WAIT_FILE_WRITE, /* A CAPTURE or FETCH, taken again by the
@@ -588,8 +592,8 @@ struct vsr_io_store {
     struct vsr_io_load_ref *load_refs; /* [operations * batch_entries] */
     uint32_t loads_head;
     uint32_t loads_count;
-    uint32_t load_failed; /* Private: whether the head LOAD's cold read goes
-                             out again. */
+    uint32_t load_failed; /* Private: whether the next cold read goes out
+                             again. */
     uint32_t cold_active; /* 1 while a cold read is in flight. */
     uint32_t cold_slab;   /* Its slab: released at its completion
                                      when no lease took it (the store was

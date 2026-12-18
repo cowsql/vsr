@@ -4,6 +4,8 @@ Kind: bug
 Affects: `src/epochs.c`
 
 Replay: `./tests/fuzzy/cluster 10 1 600 quiet 160`, which fails S6.
+Replay: `./tests/fuzzy/cluster_late_membership 2424 1 600 quiet 160`, which
+fails S6 with a removed witness, node 5, waiting in phase TRANSFERRING.
 
 How it shows: a learner, or a member that an epoch removed, stays
 TRANSITIONING in phase INSTALLED. The learner doesn't go back to WARMING and

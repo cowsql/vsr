@@ -714,7 +714,7 @@ enum vsr_update_flags {
                              << 1, /* More output needs slots; implies MORE. */
     VSR_UPDATE_INPUT_BLOCKED = 1u << 2, /* Head event needs freed resources. */
     VSR_UPDATE_STATE_CHANGED =
-        1u << 3 /* State/role/epoch/phase/view/failure changed. */
+        1u << 3 /* State/role/epoch/phase/view/waiting/failure changed. */
 };
 
 struct vsr_update {
@@ -824,6 +824,32 @@ struct vsr_failure {
     uint32_t reserved;
 };
 
+/*
+ * What keeps a replica from its work (vsr_status.waiting), each once it has
+ * lasted view_timeout_ns. A flag is set at the first poll or TIME at or past
+ * its onset and cleared as soon as its cause is gone; while the onset is ahead
+ * and its cause holds, it is a deadline of the step. STORE, LOAD and ROOM say
+ * that the replica waits for its disk: it then stands aside, and a primary
+ * that waits for its disk or its quorum answers BUSY (docs/protocol.md
+ * "Preparation and view change").
+ */
+enum vsr_waiting {
+    VSR_WAITING_STORE = 1u << 0, /* The oldest STORE emitted is not yet safe
+                                    (stored; under VSR_DURABLE, synced too),
+                                    counted from its emission. */
+    VSR_WAITING_LOAD = 1u << 1,  /* A LOAD outstanding, counted from its
+                                    emission; one emitted again after RETRY
+                                    counts afresh. */
+    VSR_WAITING_ROOM = 1u << 2,  /* No room for an entry, counted from when the
+                                    room went to 0 or a checkpoint was last
+                                    published, and a CAPTURE failed or a
+                                    SNAPSHOT_SYNC ended RETRY meanwhile. */
+    VSR_WAITING_QUORUM = 1u << 3 /* NORMAL primary: a stable entry above its
+                                    commitment, which hasn't advanced, counted
+                                    from the later of its last advance and
+                                    that entry becoming stable. */
+};
+
 struct vsr_status {
     uint64_t epoch;
     uint64_t view;
@@ -839,6 +865,10 @@ struct vsr_status {
     uint32_t role;  /* Materialized role; membership governs voting. */
     uint32_t outstanding_ops;
     uint32_t outstanding_leases;
+    uint32_t waiting; /* enum vsr_waiting flags; 0 while it waits for
+                         nothing, before the first TIME, and in FAILED,
+                         STOPPING, STOPPED and RETIRED. */
+    uint32_t reserved;
     const struct vsr_epoch *configuration; /* Never NULL once initialized:
                                               the seed as a STEADY epoch until
                                               a recovered or learned descriptor

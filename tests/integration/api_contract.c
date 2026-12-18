@@ -14,8 +14,8 @@
 #include <unistd.h>
 
 /* Conformance checks for the driver-facing contract of include/vsr.h and
- * docs/vsr-api.md ("Initialization", "Driving the core", "Ownership and
- * resource accounting", "Application operations and failures"). One instance
+ * docs/vsr-api.md ("Initialization", "Driving the core", "Application
+ * operations and failures") and docs/vsr-api-ownership.md. One instance
  * is driven directly through vsr_step_many with hand-built events, so every
  * expectation follows from the documented semantics, not from a host. */
 

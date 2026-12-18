@@ -152,7 +152,7 @@ Each return, including an event error, reports:
 | `MORE` | Runnable work remains; drain without new input |
 | `OUTPUT_FULL` | Additional output needs slots; implies `MORE` |
 | `INPUT_BLOCKED` | The next event needs resources released by other work |
-| `STATE_CHANGED` | State, role, epoch, transition phase, view, or latched failure changed |
+| `STATE_CHANGED` | State, role, epoch, transition phase, view, `waiting` or latched failure changed |
 
 `VSR_OK` means all input was consumed and no immediately runnable work remains;
 external operations may still be outstanding. `VSR_AGAIN` indicates a work budget
@@ -172,6 +172,9 @@ completions and feed them back after dispatch; do not call into the core
 reentrantly. On `MORE`, drain before adding requests. If blocked without `MORE`,
 service completions and time rather than repeatedly offering the same request.
 Reorder an adapter queue when a blocked proposal precedes a needed completion.
+A peer MESSAGE that waits on the replica's disk or completions (PREPARE entries
+without a free cache slot, a fetch, a READ_PROBE) is dropped, not refused; its
+sender repeats it.
 Completions, STOP, and lease release retain progress capacity under saturation.
 
 Supply `TIME` regularly, including under sustained traffic. Its ID is monotonic
@@ -195,47 +198,8 @@ generation.
 
 ## Ownership and resource accounting
 
-An accepted event with non-NULL data transfers an immutable lease over every
-reachable record, array, span descriptor, and payload byte. The event descriptor
-itself is borrowed only for the call. The adapter keeps the graph alive until
-`RELEASE(lease)`, even if a request has already completed or one send has finished.
-Unconsumed events transfer nothing. Shared allocations use distinct lease IDs
-and adapter-side reference counts. IDs may be reused only after release is
-processed; an event naming an outstanding lease returns `VSR_EINVAL`. Input
-graphs may not point into the core arena. RELEASE carries the lease in `arg`,
-with zero `id` and NULL `data`.
-
-An emitted operation pins its entire data graph until its matching COMPLETE is
-accepted. Overwriting the caller's output array does not invalidate that graph.
-Finish every access relying on the pin, including deferred zero-copy send
-notifications, before completing. Storage may acquire its own references to
-adapter-owned payload buffers; it must consume or copy core-owned descriptors
-before completion. A completion carrying data is itself a new leased input;
-its metadata must not retain pointers into the operation's core-owned records.
-For example, a CAPTURE result copies the template's epoch/member descriptors
-into adapter-owned storage instead of returning their arena pointers.
-
-Every operation except RELEASE receives exactly one completion, including failed
-submission and cancellation. A COMPLETE naming an unknown or already completed
-operation ID returns `VSR_EINVAL`.
-Cancellation means accesses have ended; it cannot undo an operation already
-performed or certify successful persistence. A rejected completion still owns
-its operation pin and transfers no new lease. Correct it or replace it with a
-failure completion after external accesses end.
-
-Limits count logical blob bytes, not encoded framing or host structure padding.
-`command_bytes`, `result_bytes`, and `manifest_bytes` bound individual objects;
-`message_bytes` bounds their aggregate in a message or log load. Typed array
-counts separately bound metadata. `pinned_payload_bytes` counts payload bytes
-once per occurrence in each admitted graph, including duplicate references;
-sharing across leases counts again. Core-generated references to an existing
-lease add no charge. Reserved completion capacity is unavailable to new input.
-Adapters separately account for backing allocation sizes and external queues.
-Admission also reserves the resources needed to make accepted input releasable:
-an input queue cannot consume the final slots needed for its own LOAD, STORE,
-APPLY, or result. Peer control traffic and bounded completions retain a path to
-progress while proposal traffic is throttled. A permanently inadmissible graph
-returns `ELIMIT`; temporary resource pressure returns `AGAIN` without consuming it.
+Leases over input graphs, operation pins, completions and the limits that
+admission counts are in [Ownership and resource accounting](vsr-api-ownership.md).
 
 ## Requests, replies, and reads
 
@@ -258,7 +222,7 @@ returns `VSR_AGAIN` with `INPUT_BLOCKED`, unconsumed.
 | `OK` | Request committed and completed; `EXECUTED` set; result and op valid |
 | `NOT_PRIMARY` | A request off the primary, or any request or query on a witness; retry using the advertised primary, if known |
 | `NEW_EPOCH` | Routing epoch differs; use returned membership and retry |
-| `BUSY` | Not NORMAL, an earlier request of the client pending, or a reconfiguration in progress |
+| `BUSY` | Not NORMAL, an earlier request of the client pending, a reconfiguration in progress, or a primary that waits for its disk or its quorum (`waiting`) |
 | `INVALID` | Same ID with another type or body, RECONFIGURE not targeting routing epoch + 1, or a future CHECK_EPOCH target |
 | `LIMIT` | From the primary: a new client beyond `CLIENT_ROOM`; also free for an adapter's own rejection |
 | `STALE_REQUEST` | A newer request is known; this request will not execute again |
@@ -570,8 +534,10 @@ obligation; independent adapter readers can delay physical reclamation.
 view, primary, `committed`, `applied` (0 on witnesses), `stored_sequence` (the
 contiguous completed STORE prefix), `durable_sequence` (the completed SYNC
 prefix), `checkpoint_op`, `transition_op` (the epoch boundary),
-`outstanding_ops`, `outstanding_leases`, `configuration` (borrowed until the
-next step) and `failure`. `failure` holds the first fatal failure, its triggering
+`outstanding_ops`, `outstanding_leases`, `waiting` (the `VSR_WAITING_*` causes,
+as `include/vsr.h` defines them, that have kept the replica from its work for
+`view_timeout_ns`; 0 in FAILED, STOPPING, STOPPED and RETIRED; an onset ahead
+is a deadline), `configuration` (borrowed until the next step) and `failure`. `failure` holds the first fatal failure, its triggering
 operation and completion status when applicable: `IDENTITY` (store identity or
 mode mismatch), `STORAGE`, `APPLICATION`, `SNAPSHOT`, `EXHAUSTED` (a counter or
 the clock would wrap) or `INVARIANT` (internally inconsistent state, including a

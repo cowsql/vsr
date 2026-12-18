@@ -2259,6 +2259,119 @@ static void test_disk_hang(void)
     vsr_sim_destroy(sim);
 }
 
+static void start_read(struct vsr_io_executor ex, int fd, uint32_t b,
+                       void *bytes, uint64_t user_data)
+{
+    struct vsr_io_sqe sqe = make_sqe(VSR_IO_SQE_READ, fd, user_data);
+
+    sqe.offset = b * BLOCK;
+    sqe.addr = bytes;
+    sqe.length = BLOCK;
+    submit(ex, &sqe, 1);
+}
+
+/* A hang of some kinds of record only. */
+static void test_disk_hang_ops(void)
+{
+    static unsigned char bytes[2][BLOCK];
+    struct vsr_sim_faults faults;
+    struct vsr_sim *sim;
+    struct vsr_io_executor ex;
+    struct vsr_io_sqe sqe;
+    struct vsr_io_cqe cqes[4];
+    int fd;
+    uint64_t start;
+
+    memset(&faults, 0, sizeof(faults));
+    faults.disk.latency_min_ns = faults.disk.latency_max_ns = 2 * MS;
+    faults.disk.fsync_min_ns = faults.disk.fsync_max_ns = 10 * MS;
+    sim = make_world(seed, 1, &faults);
+    ex = vsr_sim_executor(sim, 0);
+    fd = open_at(sim, ex, VSR_SIM_ROOT, "f", O_CREAT | O_RDWR);
+    fsync_dir(sim, ex, "/");
+    CHECK(write_block(sim, ex, fd, 0, 0x11) == (int32_t)BLOCK);
+
+    /* A READ hangs; a WRITE and an FSYNC of the same file go on, and the READ
+     * is no pending event. */
+    start = vsr_sim_now(sim);
+    vsr_sim_disk_hang_ops(sim, 0, VSR_SIM_DISK_READ);
+    vsr_sim_disk_hang_ops(sim, 1, VSR_SIM_DISK_READ);
+    start_read(ex, fd, 0, bytes[0], 0x80);
+    CHECK(write_block(sim, ex, fd, 1, 0x22) == (int32_t)BLOCK);
+    CHECK(vsr_sim_now(sim) == start + 2 * MS);
+    CHECK(fsync_fd(sim, ex, fd) == 0 && vsr_sim_now(sim) == start + 12 * MS);
+    CHECK(vsr_sim_advance(sim) == -1 && reap(ex, cqes, 4) == 0);
+    CHECK(vsr_sim_inflight(sim, 0) == 1 && block_is(sim, 0, "f", 1, 0x22));
+
+    /* Its end completes the READ, whose latency has elapsed, at once. */
+    vsr_sim_disk_hang_ops(sim, 0, 0);
+    CHECK(vsr_sim_advance(sim) == 1 && vsr_sim_now(sim) == start + 12 * MS);
+    CHECK(reap(ex, cqes, 4) == 1);
+    CHECK(cqes[0].user_data == 0x80 && cqes[0].result == (int32_t)BLOCK);
+    CHECK(all_bytes(bytes[0], BLOCK, 0x11));
+
+    /* One ended before the latency has elapsed delays nothing. */
+    start = vsr_sim_now(sim);
+    vsr_sim_disk_hang_ops(sim, 0, VSR_SIM_DISK_READ);
+    start_read(ex, fd, 1, bytes[1], 0x81);
+    CHECK(vsr_sim_advance(sim) == -1);
+    vsr_sim_disk_hang_ops(sim, 0, 0);
+    cqes[0] = wait_one(sim, ex);
+    CHECK(cqes[0].user_data == 0x81 && cqes[0].result == (int32_t)BLOCK);
+    CHECK(vsr_sim_now(sim) == start + 2 * MS &&
+          all_bytes(bytes[1], BLOCK, 0x22));
+
+    /* vsr_sim_disk_hang hangs every kind. A new set lets go of the held
+     * records whose kind leaves it, and keeps the others; vsr_sim_disk_hang
+     * ends a hang that vsr_sim_disk_hang_ops set. */
+    start = vsr_sim_now(sim);
+    vsr_sim_disk_hang(sim, 0, 1);
+    start_read(ex, fd, 0, bytes[0], 0x82);
+    start_write(ex, fd, 2, bytes[1], 0x83);
+    sqe = make_sqe(VSR_IO_SQE_FSYNC, fd, 0x84);
+    submit(ex, &sqe, 1);
+    sqe = make_sqe(VSR_IO_SQE_MKDIRAT, VSR_SIM_ROOT, 0x85);
+    sqe.addr = "d";
+    submit(ex, &sqe, 1);
+    CHECK(timeout_ns(sim, ex, 3 * MS) == -ETIME);
+    CHECK(vsr_sim_advance(sim) == -1 && vsr_sim_inflight(sim, 0) == 4);
+    vsr_sim_disk_hang_ops(sim, 0, VSR_SIM_DISK_READ | VSR_SIM_DISK_FSYNC);
+    CHECK(vsr_sim_advance(sim) == 2 && vsr_sim_now(sim) == start + 3 * MS);
+    CHECK(reap(ex, cqes, 4) == 2);
+    CHECK(cqes[0].user_data == 0x83 && cqes[0].result == (int32_t)BLOCK);
+    CHECK(cqes[1].user_data == 0x85 && cqes[1].result == 0);
+    vsr_sim_disk_hang_ops(sim, 0, VSR_SIM_DISK_READ);
+    CHECK(settle(sim) == 1 && vsr_sim_now(sim) == start + 10 * MS);
+    CHECK(reap(ex, cqes, 4) == 1);
+    CHECK(cqes[0].user_data == 0x84 && cqes[0].result == 0);
+    CHECK(vsr_sim_inflight(sim, 0) == 1);
+    vsr_sim_disk_hang(sim, 0, 0);
+    CHECK(settle(sim) == 1 && reap(ex, cqes, 4) == 1);
+    CHECK(cqes[0].user_data == 0x82 && cqes[0].result == (int32_t)BLOCK);
+
+    /* A crash loses the held records, and ends the hang. */
+    vsr_sim_disk_hang_ops(sim, 0, VSR_SIM_DISK_READ);
+    start_read(ex, fd, 0, bytes[0], 0x86);
+    vsr_sim_crash(sim, 0);
+    ex = vsr_sim_restart(sim, 0);
+    CHECK(settle(sim) == 0 && reap(ex, cqes, 4) == 0);
+    fd = open_at(sim, ex, VSR_SIM_ROOT, "f", O_RDWR);
+    CHECK(read_at(sim, ex, fd, 0, bytes[0], BLOCK) == (int32_t)BLOCK);
+
+    /* One set while the node is down holds when it restarts. A bad node index
+     * changes nothing. */
+    vsr_sim_crash(sim, 0);
+    vsr_sim_disk_hang_ops(sim, 0, VSR_SIM_DISK_READ);
+    vsr_sim_disk_hang_ops(sim, 1, 0);
+    ex = vsr_sim_restart(sim, 0);
+    fd = open_at(sim, ex, VSR_SIM_ROOT, "f", O_RDWR);
+    CHECK(fd >= 0);
+    start_read(ex, fd, 0, bytes[0], 0x87);
+    CHECK(write_block(sim, ex, fd, 3, 0x33) == (int32_t)BLOCK);
+    CHECK(settle(sim) == 0 && vsr_sim_inflight(sim, 0) == 1);
+    vsr_sim_destroy(sim);
+}
+
 /* Makes the node's FSYNCs, and nothing else, complete -EIO or not. */
 static void fail_fsync(struct vsr_sim *sim, bool fail, uint32_t keep_ppm)
 {
@@ -3567,6 +3680,7 @@ int main(int argc, char **argv)
     test_node_disk();
     test_error_ops();
     test_disk_hang();
+    test_disk_hang_ops();
     test_failed_fsync();
     test_disk_draws();
     test_directories();

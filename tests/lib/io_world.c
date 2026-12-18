@@ -1287,6 +1287,25 @@ uint64_t iow_request(struct iow_app *app, uint64_t client, uint64_t number)
     return event.event.id;
 }
 
+uint64_t iow_read(struct iow_app *app, uint64_t min_op, uint32_t consistency)
+{
+    struct iow_lease *slot = lease_take(app);
+    struct vsr_io_event event;
+
+    slot->barrier.min_op = min_op;
+    slot->barrier.deadline_ns = VSR_NO_DEADLINE;
+    slot->barrier.consistency = consistency;
+    memset(&event, 0, sizeof(event));
+    event.replica = app->replica;
+    event.kind = VSR_IO_EVENT_CORE;
+    event.event.type = VSR_EVENT_READ;
+    event.event.id = app->next_route++;
+    event.event.data = &slot->barrier;
+    event.event.lease = slot->id;
+    iow_queue(app->node, &event);
+    return event.event.id;
+}
+
 uint64_t iow_reconfigure(struct iow_app *app, uint64_t client, uint64_t number,
                          uint64_t epoch, uint32_t count)
 {

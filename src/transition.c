@@ -547,7 +547,8 @@ static void enter_view(struct vsr *v, uint64_t view)
     v->status.state = VSR_STATE_VIEW_CHANGE;
     p->hard_dirty = true;
     t->retry_at = v->time_set ? v->now : VSR_NO_DEADLINE;
-    t->election_at = vsr_after(v, v->options.view_timeout_ns);
+    /* Armed by view_poll once a quorum has called for the view. */
+    t->election_at = VSR_NO_DEADLINE;
     vsr_changed(v);
 }
 
@@ -799,8 +800,10 @@ static int receive_fetch(struct vsr *v, const struct vsr_message *message)
         if (t->servers[i].phase == SERVER_FREE)
             slot = i;
     }
+    /* A fetch this replica can't serve now is dropped: the fetching replica
+     * asks again after retry_ns (decisions/messages-dropped-not-refused). */
     if (slot == VSR_INDEX_NONE)
-        return VSR_AGAIN;
+        return VSR_OK;
     bool discovery = request->revision.sequence == 0;
     /* A discovery offer endorses the sender's history as a NORMAL one in the
      * offered view: a catch-up, warm-up, or epoch transfer installs it and
@@ -826,7 +829,7 @@ static int receive_fetch(struct vsr *v, const struct vsr_message *message)
     if (unavailable)
         offer = offer_current(v);
     if (offer == VSR_INDEX_NONE)
-        return VSR_AGAIN;
+        return VSR_OK;
     t->enabled = true;
     struct state_server *server = &t->servers[slot];
     server->request = *request;
@@ -1703,7 +1706,11 @@ static bool view_poll(struct vsr *v)
 {
     struct vsr_protocol *p = vsr_protocol(v);
     struct vsr_transition *t = transition(v);
-    if (t->target.active || t->round != ROUND_VIEW || !hard_safe(v))
+    /* A member that waits for its disk calls and votes in no view change; it
+     * still records the calls it receives (decisions/stuck-disk-stands-aside).
+     */
+    if (t->target.active || t->round != ROUND_VIEW || !hard_safe(v) ||
+        vsr_protocol_aside(v))
         return false;
     if (t->retry_at == VSR_NO_DEADLINE && v->time_set)
         t->retry_at = v->now;
@@ -1725,6 +1732,11 @@ static bool view_poll(struct vsr *v)
     }
     const bool primary = v->status.primary == v->options.replica;
     const uint32_t quorum = p->current.count - p->current.faults;
+    /* The called view: the round's election timer runs from its q-th call,
+     * its own among them, once per round, so a member that hears nobody
+     * stays in its view (decisions/view-called-by-quorum). */
+    if (svc >= quorum && t->election_at == VSR_NO_DEADLINE)
+        t->election_at = vsr_after(v, v->options.view_timeout_ns);
     if (primary && !t->voting && svc >= quorum) {
         begin_voting(v);
         return true;
@@ -1912,6 +1924,7 @@ static bool round_retries(const struct vsr *v)
         return false;
     switch (t->round) {
     case ROUND_VIEW:
+        return hard_safe(v) && !vsr_protocol_aside(v);
     case ROUND_RECOVERY:
         return hard_safe(v);
     case ROUND_CATCHUP:
@@ -1926,10 +1939,15 @@ static bool round_retries(const struct vsr *v)
 }
 
 /* A catch-up, and a transfer after a view change, elect at any time; a view
- * round that has selected nothing elects once its hard state is safe. */
+ * round that has selected nothing elects once its hard state is safe. A view
+ * round's timer is armed only once a quorum has called (view_poll). No timer
+ * elects while the member waits for its disk: one that expired meanwhile acts
+ * once the wait ends (decisions/stuck-disk-stands-aside). */
 static bool round_elects(const struct vsr *v)
 {
     const struct vsr_transition *t = transition_const(v);
+    if (vsr_protocol_aside(v))
+        return false;
     if (t->target.active &&
         (t->target.goal == TARGET_PRIMARY || t->target.goal == TARGET_BACKUP))
         return true;
@@ -1937,11 +1955,12 @@ static bool round_elects(const struct vsr *v)
            (t->round == ROUND_VIEW && !t->target.active && hard_safe(v));
 }
 
-/* A NORMAL backup that stops hearing its primary starts the next view. */
+/* A NORMAL backup that stops hearing its primary starts the next view, unless
+ * it waits for its disk. */
 static bool backup_elects(const struct vsr *v)
 {
     const struct vsr_protocol *p = vsr_protocol_const(v);
-    return v->status.state == VSR_STATE_NORMAL &&
+    return v->status.state == VSR_STATE_NORMAL && !vsr_protocol_aside(v) &&
            !transition_const(v)->target.active && p->self != VSR_INDEX_NONE &&
            v->status.primary != v->options.replica;
 }
@@ -1959,7 +1978,9 @@ static bool start_view_poll(struct vsr *v)
         t->ack_pending = false;
         return true;
     }
-    if (!t->start_pending)
+    /* A primary that waits for its disk falls silent
+     * (decisions/stuck-disk-stands-aside). */
+    if (!t->start_pending || vsr_protocol_aside(v))
         return false;
     uint32_t offer = offer_current(v);
     if (offer == VSR_INDEX_NONE)
@@ -2034,7 +2055,9 @@ bool vsr_transition_poll(struct vsr *v)
         if (t->round != ROUND_NONE && t->retry_at == VSR_NO_DEADLINE)
             t->retry_at =
                 t->pausing ? vsr_after(v, v->options.retry_ns) : v->now;
-        if ((t->round == ROUND_VIEW || t->round == ROUND_CATCHUP) &&
+        /* A view round without a target arms its own once called. */
+        if ((t->round == ROUND_CATCHUP ||
+             (t->round == ROUND_VIEW && t->target.active)) &&
             t->election_at == VSR_NO_DEADLINE)
             t->election_at = vsr_after(v, v->options.view_timeout_ns);
         if (t->target.active && t->target.retry_at == VSR_NO_DEADLINE)

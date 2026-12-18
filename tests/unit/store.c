@@ -5332,7 +5332,7 @@ static void test_load_cold(void)
     release_lease(lease);
     CHECK(h.io->pool.free_count == free_slabs);
     /* Two cold loads: the second reads only after the first completed;
-     * a hot one behind them waits its turn. */
+     * a hot one passes them (test_load_hot_passes_reading). */
     op = load_log(sequence - 1, 1, 2, 1, limits.message_bytes);
     op2 = load_log(sequence - 1, 3, 4, 1, limits.message_bytes);
     CHECK(harness_prepare() == 1);
@@ -5476,9 +5476,9 @@ static void test_load_hot_copy(void)
     harness_close();
 }
 
-/* A hot LOAD that finds no FREE slab, or no free lease, stays at the head of
- * its queue: nothing completes and no cold read is issued, though the bytes
- * are in the ring. It completes at the poll after one is freed. When its
+/* A hot LOAD that finds no FREE slab, or no free lease, stays in its queue:
+ * nothing completes and no cold read is issued, though the bytes are in the
+ * ring. It completes at the poll after one is freed. When its
  * records left the ring meanwhile it is read cold. */
 static void test_load_hot_waits(void)
 {
@@ -12258,7 +12258,7 @@ static uint64_t cold_setup(void)
 /* A cold read that fails for a reason that can pass goes out again, the same
  * range, after a delay that doubles up to a second and without its slab, and
  * the LOAD completes once, when one works. Meanwhile the status says so, the
- * loads behind it wait, and STOREs, writes and flushes go on. */
+ * cold loads behind it wait, and STOREs, writes and flushes go on. */
 static void test_load_again(void)
 {
     static const int32_t errors[] = {-EIO, -ENOMEM};
@@ -12275,8 +12275,7 @@ static void test_load_again(void)
         uint32_t at;
 
         op = load_log(sequence - 1, 1, 5, 4, limits.message_bytes);
-        behind =
-            load_log(sequence - 1, sequence - 1, 5 + sequence - 1, 1, 1024);
+        behind = load_log(sequence - 1, 2, 3, 1, limits.message_bytes);
         CHECK(harness_prepare() == 1);
         at = pending_of(VSR_IO_SQE_READ);
         first = h.pending[at].sqe;
@@ -12330,7 +12329,11 @@ static void test_load_again(void)
                         i);
         }
         release_lease(lease);
-        (void)expect_loaded(behind, VSR_IO_OK, &lease);
+        expect_no_completion();
+        run_but(VSR_IO_SQE_READ);
+        harness_complete(pending_of(VSR_IO_SQE_READ));
+        loaded = expect_loaded(behind, VSR_IO_OK, &lease);
+        check_entry(loaded->items, &txns[1], 1);
         release_lease(lease);
         expect_no_completion();
         /* The delays start over. */
@@ -12461,6 +12464,242 @@ static void test_load_no_base(void)
     record = loaded->items;
     CHECK(record->request.number == 1 && record->result.data.size == 16);
     release_lease(lease);
+    harness_close();
+}
+
+/* -------------------------------------------------------------------------
+ * Hot loads pass a cold read (store.md "Loads")
+ *
+ * Over cold_setup: record 1 (ops 1 to 4) left the ring, the newest record is
+ * in it. C1 loads ops 1 and 2, C2 ops 3 and 4, each by a read of its own; H
+ * loads the four entries of the newest record. The core matches completions
+ * by op and needs no order between LOADs, so H completes first, whatever cold
+ * read is ahead of it; the cold ones complete in their order.
+ * ---------------------------------------------------------------------- */
+
+/* The READs pending: the store has at most one cold read out. */
+static uint32_t reads_pending(void)
+{
+    uint32_t n = 0;
+
+    for (uint32_t i = 0; i < PENDING_MAX; ++i) {
+        if (h.pending[i].state == 1 &&
+            h.pending[i].sqe.opcode == VSR_IO_SQE_READ) {
+            n++;
+        }
+    }
+    return n;
+}
+
+/* A LOG load at `sequence` of the four entries of record `s`, which are in the
+ * ring. */
+static uint64_t load_record(uint64_t sequence, uint64_t s)
+{
+    uint64_t first = txns[s].entries[0].op;
+
+    return load_log(sequence, first, first + 4, 4, limits.message_bytes);
+}
+
+/* The completion of a load_record of record `s`: the four entries. */
+static void expect_record(uint64_t op, uint64_t s)
+{
+    const struct vsr_loaded *loaded;
+    uint32_t lease = NONE;
+
+    loaded = expect_loaded(op, VSR_IO_OK, &lease);
+    CHECK(loaded->count == 4 && loaded->next == txns[s].entries[0].op + 4);
+    for (uint32_t i = 0; i < 4; ++i) {
+        check_entry(&((const struct vsr_entry *)loaded->items)[i], &txns[s], i);
+    }
+    release_lease(lease);
+}
+
+/* H, at once: it completes in the call that queues it, copied from the ring. */
+static void load_hot_now(uint64_t sequence)
+{
+    const struct vsr_loaded *loaded;
+    uint32_t lease = NONE;
+    uint64_t op = load_record(sequence, sequence);
+
+    loaded = expect_loaded(op, VSR_IO_OK, &lease);
+    CHECK(loaded->count == 4);
+    for (uint32_t i = 0; i < 4; ++i) {
+        const struct vsr_entry *entry =
+            &((const struct vsr_entry *)loaded->items)[i];
+
+        check_entry(entry, &txns[sequence], i);
+        check_copied(entry, lease);
+    }
+    release_lease(lease);
+}
+
+/* The completion of a cold load of ops `first` and `first + 1` of record 1. */
+static void expect_cold(uint64_t op, uint64_t first)
+{
+    const struct vsr_loaded *loaded;
+    const struct vsr_entry *entries;
+    uint32_t lease = NONE;
+
+    loaded = expect_loaded(op, VSR_IO_OK, &lease);
+    CHECK(loaded->count == 2 && loaded->next == first + 2);
+    entries = loaded->items;
+    check_entry(&entries[0], &txns[1], (uint32_t)first - 1);
+    check_entry(&entries[1], &txns[1], (uint32_t)first);
+    release_lease(lease);
+}
+
+/* Queue [C1, H, C2] with C1's read failing with EIO again and again: the store
+ * waits it out, and its status says EIO. H completes at once, before C1, and so
+ * does every hot LOAD while C1 waits or its next try is out. C2's read waits
+ * for C1's: one read is out at a time. Once reads work again C1 completes, then
+ * C2. */
+static void test_load_hot_passes_failing(void)
+{
+    uint64_t sequence = cold_setup();
+    uint64_t readable = sequence - 1;
+    uint32_t free_slabs = h.io->pool.free_count;
+    uint64_t c1;
+    uint64_t c2;
+
+    c1 = load_log(readable, 1, 3, 2, limits.message_bytes);
+    CHECK(harness_prepare() == 1 && reads_pending() == 1);
+    harness_complete_with(pending_of(VSR_IO_SQE_READ), -EIO);
+    CHECK(status_waiting() == EIO);
+    load_hot_now(readable);
+    c2 = load_log(readable, 3, 5, 2, limits.message_bytes);
+    expect_no_completion();
+    for (uint32_t i = 0; i < 5; ++i) {
+        harness_poll();
+        CHECK(harness_prepare() == 0); /* The delay runs, for C2 too. */
+        load_hot_now(readable);
+        h.now = h.store->waits[VSR_IO_STORE_WAIT_READ].deadline;
+        harness_poll();
+        CHECK(harness_prepare() == 1 && reads_pending() == 1);
+        load_hot_now(readable);
+        harness_complete_with(pending_of(VSR_IO_SQE_READ), -EIO);
+        CHECK(status_waiting() == EIO);
+        expect_no_completion();
+    }
+    harness_poll();
+    h.now = h.store->waits[VSR_IO_STORE_WAIT_READ].deadline;
+    harness_poll();
+    CHECK(harness_prepare() == 1 && reads_pending() == 1);
+    harness_complete(pending_of(VSR_IO_SQE_READ));
+    CHECK(status_waiting() == 0);
+    expect_cold(c1, 1);
+    expect_no_completion();
+    CHECK(harness_prepare() == 1 && reads_pending() == 1);
+    harness_complete(pending_of(VSR_IO_SQE_READ));
+    expect_cold(c2, 3);
+    expect_no_completion();
+    CHECK(h.store->loads_count == 0 && h.io->pool.free_count == free_slabs);
+    harness_close();
+}
+
+/* Queue [C1, H, C2] with C1's read out and not completing: H completes at once,
+ * and a hot LOAD that waits for a lease completes at the poll after one is
+ * freed, the read still out. C2's read goes out neither while C1's is out nor
+ * while C1, read, waits for a lease: C1 completes first, then C2. */
+static void test_load_hot_passes_reading(void)
+{
+    uint64_t sequence = cold_setup();
+    uint64_t readable = sequence - 1;
+    uint32_t free_slabs = h.io->pool.free_count;
+    uint32_t leases_held[REGIONS];
+    uint32_t taken = 0;
+    uint32_t lease;
+    uint64_t c1;
+    uint64_t c2;
+    uint64_t op;
+
+    c1 = load_log(readable, 1, 3, 2, limits.message_bytes);
+    CHECK(harness_prepare() == 1 && reads_pending() == 1);
+    load_hot_now(readable);
+    c2 = load_log(readable, 3, 5, 2, limits.message_bytes);
+    for (uint32_t i = 0; i < 3; ++i) {
+        harness_poll();
+        CHECK(harness_prepare() == 0 && reads_pending() == 1);
+        load_hot_now(readable);
+    }
+    while ((lease = vsr_io_lease_alloc(h.replica, NONE)) != NONE) {
+        leases_held[taken++] = lease;
+    }
+    op = load_record(readable, readable);
+    harness_poll();
+    expect_no_completion();
+    vsr_io_lease_release(h.replica, leases_held[--taken]);
+    harness_poll();
+    expect_record(op, readable);
+    CHECK(reads_pending() == 1);
+    /* C1's read completes with no lease free: C2 still waits. */
+    leases_held[taken++] = vsr_io_lease_alloc(h.replica, NONE);
+    CHECK(h.replica->leases_free == 0);
+    harness_complete(pending_of(VSR_IO_SQE_READ));
+    harness_poll();
+    CHECK(harness_prepare() == 0);
+    expect_no_completion();
+    while (taken > 0) {
+        vsr_io_lease_release(h.replica, leases_held[--taken]);
+    }
+    harness_poll();
+    expect_cold(c1, 1);
+    CHECK(harness_prepare() == 1 && reads_pending() == 1);
+    harness_complete(pending_of(VSR_IO_SQE_READ));
+    expect_cold(c2, 3);
+    expect_no_completion();
+    CHECK(h.store->loads_count == 0 && h.io->pool.free_count == free_slabs);
+    harness_close();
+}
+
+/* Queue [C1, H, C2] with C1's read out and no FREE slab for H, whose records
+ * then leave the ring: H is read cold, in the cold order, after C1 and before
+ * C2, from its record's place in the file, and completes with its entries. */
+static void test_load_hot_turns_cold(void)
+{
+    uint64_t sequence = cold_setup();
+    uint64_t readable = sequence - 1;
+    uint64_t s = readable;
+    uint32_t held[SLABS];
+    struct vsr_io_piece piece;
+    struct vsr_io_sqe read;
+    uint32_t slabs;
+    uint64_t c1;
+    uint64_t c2;
+    uint64_t op;
+
+    c1 = load_log(readable, 1, 3, 2, limits.message_bytes);
+    CHECK(harness_prepare() == 1 && reads_pending() == 1);
+    slabs = slabs_take(held);
+    op = load_record(readable, s);
+    c2 = load_log(readable, 3, 5, 2, limits.message_bytes);
+    expect_no_completion();
+    while (vsr_io_store_hot(h.store, txns[s].file_offset,
+                            (uint32_t)txns[s].bytes, &piece)) {
+        expect_completion(submit(txn_append(sequence, 4, 200)), VSR_IO_OK);
+        run_but(VSR_IO_SQE_READ);
+        sequence++;
+        CHECK(sequence < 256);
+    }
+    expect_no_completion();
+    CHECK(reads_pending() == 1);
+    while (slabs > 0) {
+        vsr_io_pool_release(&h.io->pool, held[--slabs]);
+    }
+    harness_complete(pending_of(VSR_IO_SQE_READ));
+    expect_cold(c1, 1);
+    expect_no_completion();
+    CHECK(harness_prepare() == 1 && reads_pending() == 1);
+    read = h.pending[pending_of(VSR_IO_SQE_READ)].sqe;
+    CHECK(read.offset <= txns[s].file_offset &&
+          read.offset + read.length >= txns[s].file_offset + txns[s].bytes);
+    harness_complete(pending_of(VSR_IO_SQE_READ));
+    expect_record(op, s);
+    expect_no_completion();
+    CHECK(harness_prepare() == 1 && reads_pending() == 1);
+    harness_complete(pending_of(VSR_IO_SQE_READ));
+    expect_cold(c2, 3);
+    expect_no_completion();
+    harness_run();
     harness_close();
 }
 
@@ -14475,6 +14714,9 @@ int VSR_STORE_TESTS_MAIN(int argc, char **argv)
     RUN(test_load_fails);
     RUN(test_load_stop);
     RUN(test_load_no_base);
+    RUN(test_load_hot_passes_failing);
+    RUN(test_load_hot_passes_reading);
+    RUN(test_load_hot_turns_cold);
     RUN(test_waiting_order_reads);
     RUN(test_review_scan_gap);
     RUN(test_review_successor_rules);

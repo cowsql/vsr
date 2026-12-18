@@ -302,7 +302,8 @@ clusters, 4096 reply records and eight streams per node and role.
   `faulty_executor`; the simulation's handle or the ring.
 - *Application.* Each replica's caller is a digest application that answers
   every forwarded op, keeps each lease until its RELEASE, and is checked
-  by W1 to W4. A test may see every REPLY it gets (`iow.reply`). Its commands
+  by W1 to W4. A test may see every REPLY it gets (`iow.reply`), and ask a
+  READ barrier (`iow_read`), whose READ_READY it counts. Its commands
   and results are 8 bytes; READ_READY completes at once. An event that the
   engine's full queue refuses is submitted again at a later iteration, and
   doesn't by itself cause one. CAPTURE puts the digest in the manifest; FETCH may first pull

@@ -509,6 +509,10 @@ later are ignored.
   an adoption finishes with the failure as `adoption_status`, after which the
   transition engine waits the same time. The image gets one DROP, also when the
   adoption was cancelled meanwhile.
+- Both, and each publication, are reported to the protocol module
+  (`vsr_protocol_checkpoint_failed`, `vsr_protocol_checkpoint_published`),
+  which counts `VSR_WAITING_ROOM` from them ([replication.md](replication.md)
+  "Waiting").
 - **FETCH** that fails without corruption releases a descriptor-only
   candidate that is not published, and finishes the adoption with the
   failure as `adoption_status`; the transition engine restarts selection

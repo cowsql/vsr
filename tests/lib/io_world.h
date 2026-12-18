@@ -114,6 +114,7 @@ struct iow_lease {
     struct vsr_checkpoint checkpoint;
     struct vsr_membership membership;
     struct vsr_member members[IOW_MEMBERS];
+    struct vsr_read_barrier barrier;
 };
 
 /* An image the application holds. */
@@ -523,6 +524,11 @@ void iow_core_event(struct iow_app *app, uint32_t type, int32_t status,
                     uint64_t id, const void *data, uint64_t lease);
 /* A COMMAND of client `client`, number `number`; returns its route. */
 uint64_t iow_request(struct iow_app *app, uint64_t client, uint64_t number);
+/* A READ with no deadline that waits for `min_op` to be applied, of
+ * `consistency` (enum vsr_read_consistency); returns its cookie. READ_READY
+ * counts in read_ready, and a reply that turns it away reaches iow.reply with
+ * the cookie as its route. */
+uint64_t iow_read(struct iow_app *app, uint64_t min_op, uint32_t consistency);
 void iow_make_request(struct iow_app *app, uint64_t client, uint64_t number,
                       struct vsr_io_event *out);
 /* A RECONFIGURE to members 1..count (all FULL, f = (count - 1) / 2) in

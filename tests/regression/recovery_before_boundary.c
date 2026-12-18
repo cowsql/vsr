@@ -373,6 +373,10 @@ static void vote_and_recover(bool watch)
     reconfigure(members, NODES, 2);
     g.undecided = false;
     pump();
+    /* A discovery that P can't answer before it holds the boundary is dropped
+     * (decisions/messages-dropped-not-refused): A asks again after retry_ns. */
+    for (uint32_t k = 0; k < 20 && !(normal(P, next) && normal(A, next)); k++)
+        run(1, bit(A));
     CHECK(normal(P, next) && normal(A, next));
     CHECK(stored_boundary(Q) && normal(Q, epoch));
     CHECK(stored(C, g.boundary) == NULL && stored(D, g.boundary) == NULL);
@@ -459,6 +463,9 @@ static void enter_next(void)
         break;
     }
     pump();
+    /* P told the client BUSY while its commitment waited for a quorum
+     * (decisions/stuck-disk-stands-aside), so the client asks again. */
+    write_text(P, 60, "PRECIOUS");
     CHECK(answered(P, 60));
     CHECK(holds(mem_node_history(g.nodes[P], write), "PRECIOUS"));
 

@@ -349,17 +349,21 @@ static const struct vsr_sim_op *event_op(const struct vsr_sim *sim,
     return op;
 }
 
-/* Whether the event is the latency of a record on a hung disk. */
+/* Whether the event is the latency of a record whose kind the node's disk
+ * hangs. */
 static bool on_hung_disk(const struct vsr_sim *sim,
                          const struct vsr_sim_event *event)
 {
     const struct vsr_sim_op *op;
 
-    if (event->kind != VSR_SIM_EVENT_OP || !sim->nodes[event->node].disk_hung) {
+    if (event->kind != VSR_SIM_EVENT_OP ||
+        sim->nodes[event->node].disk_hung == 0) {
         return false;
     }
     op = event_op(sim, event);
-    return op != NULL && op->action == VSR_SIM_ACTION_DISK;
+    return op != NULL && op->action == VSR_SIM_ACTION_DISK &&
+           (sim->nodes[event->node].disk_hung &
+            vsr_sim_disk_kind(op->sqe.opcode)) != 0;
 }
 
 /* Takes the first event off the queue. One on a hung disk waits with its node
@@ -383,22 +387,31 @@ static bool take_event(struct vsr_sim *sim, struct vsr_sim_event *event)
     return false;
 }
 
-void vsr_sim_disk_hang(struct vsr_sim *sim, uint32_t index, int hung)
+void vsr_sim_disk_hang_ops(struct vsr_sim *sim, uint32_t index, uint32_t ops)
 {
     struct vsr_sim_node *node;
+    uint32_t kept = 0;
 
     if (index >= sim->nodes_count) {
         return;
     }
     node = &sim->nodes[index];
-    node->disk_hung = hung != 0;
-    if (hung == 0) {
-        /* With their own due times and sequences, so in their own order. */
-        for (uint32_t i = 0; i < node->held_count; ++i) {
+    node->disk_hung = ops;
+    /* Those the set lets go, with their own due times and sequences, so in
+     * their own order. */
+    for (uint32_t i = 0; i < node->held_count; ++i) {
+        if (on_hung_disk(sim, &node->held[i])) {
+            node->held[kept++] = node->held[i];
+        } else {
             push_event(sim, &node->held[i]);
         }
-        node->held_count = 0;
     }
+    node->held_count = kept;
+}
+
+void vsr_sim_disk_hang(struct vsr_sim *sim, uint32_t index, int hung)
+{
+    vsr_sim_disk_hang_ops(sim, index, hung != 0 ? VSR_SIM_DISK_EVERY : 0);
 }
 
 static bool dispatch(struct vsr_sim *sim, const struct vsr_sim_event *event)

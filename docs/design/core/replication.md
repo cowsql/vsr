@@ -2,7 +2,7 @@
 
 Covers: `src/protocol.c`, `src/protocol.h`
 Contract: `include/vsr.h`; docs/design/model.md "Replication and recovery", "Storage and application state", "Client and read semantics", "Memory, scheduling, and failure"; docs/protocol.md "Authority and quorums", "Preparation and view change", "Restart and persistence"; docs/vsr-api.md "Driving the core", "Requests, replies, and reads", "Indexed storage"
-Tests: `tests/unit/inline_members.c`, `tests/integration/replication.c`, `tests/integration/normal_contract.c`, `tests/integration/clients.c`, `tests/integration/room.c`, `tests/integration/failures.c`, `tests/integration/lifecycle.c`, `tests/regression/lagging_reload.c`, `tests/regression/load_across_epochs.c`, `tests/regression/pressure_reload.c`, `tests/regression/trim_resend.c`, `tests/regression/reply_restore.c`, `tests/regression/restore_client_load.c`, `tests/regression/view_change_minimum.c`, `tests/regression/dead_backup_apply.c`, `tests/fuzzy/cluster.c`
+Tests: `tests/unit/inline_members.c`, `tests/integration/replication.c`, `tests/integration/normal_contract.c`, `tests/integration/clients.c`, `tests/integration/room.c`, `tests/integration/failures.c`, `tests/integration/lifecycle.c`, `tests/regression/lagging_reload.c`, `tests/regression/load_across_epochs.c`, `tests/regression/pressure_reload.c`, `tests/regression/trim_resend.c`, `tests/regression/reply_restore.c`, `tests/regression/restore_client_load.c`, `tests/regression/view_change_minimum.c`, `tests/regression/dead_backup_apply.c`, `tests/regression/stuck_backup_messages.c`, `tests/regression/waiting_status.c`, `tests/regression/stuck_disk.c`, `tests/fuzzy/cluster.c`
 
 ## Purpose
 
@@ -18,7 +18,8 @@ in normal operation and the work it issues from that state. It owns:
 - client request routes, the client cache and replies;
 - boot from the store, up to the point where `src/transition.c` takes over;
 - the emission helpers every core module uses to issue an effect or send a
-  message, nonces, internal no-ops and the readiness test.
+  message, nonces, internal no-ops and the readiness test;
+- what the replica waits for, `vsr_status.waiting`.
 
 Of these, [log.md](log.md) holds the log cache and frontiers, the storage
 transactions, the hard state and boot, and [requests.md](requests.md) holds
@@ -30,7 +31,7 @@ handling and the tests that prove it.
 and the helpers the other core modules call (all but `vsr_protocol_send`,
 which only this module calls). Its public entry points
 (`vsr_protocol_size`, `_init`, `_event`, `_complete`, `_poll`,
-`_relieve_pressure`, `_deadline`, `_stop`) are declared in `src/internal.h`
+`_relieve_pressure`, `_deadline`, `_stop`, `_waiting`) are declared in `src/internal.h`
 and called by `src/core.c`.
 
 View change, recovery, discovery, state transfer and boot restore are the
@@ -54,8 +55,9 @@ rules in [docs/vsr-api.md](../../vsr-api.md) "Indexed storage".
 2. **An unstored entry keeps its slot.** Entry `op` lives only in log slot
    `(op - 1) % log_cache_entries`. A slot whose entry has no transaction yet
    (`sequence == 0`) or whose transaction is not yet stored
-   (`sequence > stored_sequence`) is never evicted or replaced. A proposal,
-   an admitted PREPARE or a log load that needs such a slot waits. Three
+   (`sequence > stored_sequence`) is never evicted or replaced. A proposal
+   or a log load that needs such a slot waits; a PREPARE's entry that needs
+   one is not taken. Three
    releases do not ask whether an entry is stored: `vsr_protocol_log_clear`
    dropping a suffix the transition module discards, the checkpoint module
    dropping the prefix below a restored checkpoint, and `vsr_protocol_stop`.
@@ -97,7 +99,8 @@ rules in [docs/vsr-api.md](../../vsr-api.md) "Indexed storage".
    epoch, no hard-state change pending, and the last HARD_STATE safe.
 10. **Only a ready full primary proposes, and nothing follows a boundary.** A
     proposal (a request or a no-op) needs readiness, the primary's identity,
-    the FULL role and a free or stored slot at `log_end`. No proposal follows
+    the FULL role, no waiting flag set ("Standing aside") and a free or stored
+    slot at `log_end`. No proposal follows
     a RECONFIGURE of the current epoch in the log (`proposed_boundary`), even
     when its slot has been evicted.
 11. **Application is ordered and serialized.** Only a FULL member applies.
@@ -201,13 +204,20 @@ whose next entry is `max(sent, prepared) + 1`:
   `stable_commit` capped at the batch's last entry. If the first entry is
   not cached, it loads from there up to `stable_end` and holds the cursor on
   that peer until the load completes
-  ([decisions/log-load-serves-its-peer-first](../decisions/log-load-serves-its-peer-first.md));
-  if that load is refused, it moves to the next peer. If only an operation
-  slot is missing, the cursor stays on that peer.
+  ([decisions/log-load-serves-its-peer-first](../decisions/log-load-serves-its-peer-first.md)).
+  While that load is out, or when it can't be issued, the peer gets a COMMIT
+  heartbeat instead, if its heartbeat is due or it has not been sent that
+  number: the lesser of `stable_commit` and the peer's `prepared`, which the
+  peer holds, so it sees no gap and its election timer is renewed. If only an
+  operation slot is missing, the cursor stays on that peer.
 - Otherwise, if the peer's heartbeat is due or it has not been sent the
   current `stable_commit`, it sends COMMIT. A peer acknowledged below
   `readable_begin` thus receives a COMMIT beyond its history and catches up
   through state transfer.
+
+A primary that waits for its disk sends neither ("Standing aside"), so a
+primary whose LOAD of a peer's entries hangs is replaced once that LOAD is
+`view_timeout_ns` old.
 
 While a boundary waits to be announced, the choice is narrower ("Commit
 notification").
@@ -221,13 +231,16 @@ position. A COMMIT does not move `retry_at`.
 
 A backup admits a PREPARE (`normal_message`) only in NORMAL, from the
 primary of its current epoch and view, and the cluster's; admission does not
-wait for readiness. A batch starting beyond `log_end` is ignored; the retry
-brings the gap. Admission is atomic: a cached entry that differs fences the
-replica (invariant 3), and an entry at or beyond `log_end` whose slot holds
-an unstored entry makes the whole message `VSR_AGAIN` before anything is
-pinned. Of the entries at or beyond `log_end` it takes only as many as there is
-room for, and drops the rest; its acknowledgment then makes the primary send
-them again. Admitted entries extend `log_end` and pin the message's lease, and
+wait for readiness. Every such PREPARE re-arms the election deadline, whatever
+the backup takes of it. A batch starting beyond `log_end` is then ignored; the
+retry brings the gap. A cached entry that differs fences the replica
+(invariant 3) before anything is pinned. Of the entries at or beyond `log_end`
+it takes only as many as there is room for, and only up to the first whose
+cache slot holds an unstored entry; it drops the rest, and the message is
+consumed all the same
+([decisions/messages-dropped-not-refused](../decisions/messages-dropped-not-refused.md)).
+Its acknowledgment then makes the primary send them again. Admitted entries
+extend `log_end` and pin the message's lease, and
 those that are not no-ops enter the client cache as known requests; entries
 below `log_end` are skipped. An
 admitted entry whose lease cannot be retained fences the replica
@@ -235,7 +248,7 @@ admitted entry whose lease cannot be retained fences the replica
 backup's APPEND does not wait for a batch. A higher `committed`, cut at
 `log_end - 1`, raises `desired_commit` and marks the hard state dirty, and every PREPARE that
 passes these checks, even one whose entries all lie below `log_end`,
-re-arms the election deadline and marks a PREPARE_OK due. Dropping entries sets
+marks a PREPARE_OK due. Dropping entries sets
 `cut_until` `view_timeout_ns` ahead. Until then a message past the log's end
 starts no catch-up (`vsr_protocol_cut`,
 [decisions/dropped-entries-are-no-gap](../decisions/dropped-entries-are-no-gap.md)).
@@ -299,8 +312,8 @@ A TIME event arms `heartbeat_at`, `election_at` and each peer's `retry_at` if
 unset. At `heartbeat_at` every peer's heartbeat is marked due; at a peer's
 `retry_at` its `sent` falls back to `prepared`. `vsr_protocol_normal` re-arms
 all of them. `vsr_protocol_deadline` reports the earliest of `heartbeat_at`,
-the peers' `retry_at`, `append_at` and the extension modules' deadline, each
-only while something would act on it
+the peers' `retry_at`, `append_at`, the waiting onsets and the extension
+modules' deadline, each only while something would act on it
 ([decisions/deadline-means-work](../decisions/deadline-means-work.md)):
 
 - `heartbeat_at` and the peers' `retry_at` count in every state, since every
@@ -314,8 +327,64 @@ only while something would act on it
   outstanding, and its entry is cached or could be loaded, so a host that
   wakes at the deadline waits for outstanding SENDs at most `retry_ns`.
   `vsr_protocol_normal` and `vsr_protocol_configuration` clear it.
+- A waiting flag's onset counts while its cause holds and the flag isn't
+  set: the TIME that reaches it sets the flag ("Waiting").
 - The backup's `election_at` is reported by the transition module, whose
   poll acts on it.
+
+### Waiting
+
+`vsr_protocol_waiting` keeps `vsr_status.waiting`. `src/core.c` calls it after
+every admitted event and every poll, and once more before a step ends, so the
+flags are current at each poll and after each TIME; a change calls
+`vsr_changed`, so the step reports `STATE_CHANGED`. A flag is set once its
+onset, `view_timeout_ns` after its cause began, is at or before `now`, and is
+cleared when the cause is gone or its onset moves ahead
+([decisions/waiting-counts-op-age](../decisions/waiting-counts-op-age.md)).
+A cause dated before the first TIME counts from that TIME (`origin`). Each
+onset costs constant time:
+
+- **STORE**: the transaction past `safe_sequence`, if one is out, is the
+  oldest STORE not yet safe, since transactions turn safe in sequence order;
+  each records `now` when it is emitted (`emitted`).
+- **LOAD**: the runtime keeps its published LOADs in a list in publication
+  order, so the head is the oldest (`vsr_operation_oldest_load`). A LOAD
+  leaves it when its completion is admitted, `RETRY` included, or when a stop
+  recycles it unissued.
+- **ROOM**: `room_since` is when `entries_left` went to 0, `VSR_NO_DEADLINE`
+  while there is room. The checkpoint module reports a failed CAPTURE or a
+  SNAPSHOT_SYNC that ended `RETRY` (`vsr_protocol_checkpoint_failed`, which
+  sets `room_failed` while the room is 0) and each publication
+  (`vsr_protocol_checkpoint_published`, which restarts `room_since` and
+  clears `room_failed`). The cause holds only with `room_failed`.
+- **QUORUM**: `quorum_since` is when this NORMAL primary began to hold a
+  stable entry above `desired_commit` (invariant 7's commitment) or when that
+  commitment last changed while it did; `quorum_commit` holds the commitment
+  it was then.
+
+In FAILED, STOPPING, STOPPED and RETIRED, and once quiesced, the flags are 0
+and `room_since` and `quorum_since` are reset. `vsr_protocol_aside` says
+whether STORE, LOAD or ROOM is set; modules read it and the flags, and none
+recomputes them.
+
+### Standing aside
+
+A NORMAL primary acts on the flags
+([decisions/stuck-disk-stands-aside](../decisions/stuck-disk-stands-aside.md)):
+
+- While it waits for its disk (`vsr_protocol_aside`) it falls silent:
+  `network_poll` sends no PREPARE or COMMIT, and the transition module no
+  START_VIEW. Its backups elect after their view timeout; it stays in its view
+  and state, and leads again once the wait ends if it still is the view's
+  primary. A backup that waits still acknowledges what it stores.
+- While it waits for its disk or for its quorum (QUORUM), it proposes nothing
+  (invariant 10), no-ops included, and answers `VSR_REPLY_BUSY` to each new
+  request, to a route in DECIDE that would propose or wait for an entry already
+  in the log, and to a route in WAIT whose op its stored results don't yet
+  cover. A route whose LOAD is out keeps waiting for it; a client query is
+  answered as before ([requests.md](requests.md) "Client routes"). Waiting for
+  its quorum alone, it goes on sending PREPAREs and heartbeats: its backups may
+  be the ones that can't store, and they elect no one.
 
 ### Emission and sends
 
@@ -444,8 +513,9 @@ Transient outcomes are retried, never fenced:
   next poll issues it again.
 - A refused emission, a full scoreboard slot, a missing operation slot or a
   hold refused for resources leaves the state unchanged; a later poll retries.
-- An input that cannot be admitted (no free route, an unstored slot for a
-  PREPARE) returns `VSR_AGAIN` before it is retained.
+- A REQUEST or CLIENT_QUERY with no free route returns `VSR_AGAIN` before it
+  is retained. A PREPARE whose new entries find no free cache slot is
+  consumed and cut there (decisions/messages-dropped-not-refused).
 
 `src/core.c` fences failed STORE and SYNC (STORAGE), failed APPLY
 (APPLICATION), a failed SNAPSHOT_INSTALL (SNAPSHOT if CORRUPT, APPLICATION
@@ -497,6 +567,18 @@ commitment is inconsistent storage.
   dead member's SEND no longer than "Commit notification" allows. Over real
   engines, `test_backup_down` in `tests/integration/engine.c` proves the
   first with a crashed backup, which then recovers and catches up.
+- `tests/regression/waiting_status.c`: each waiting flag's onset, deadline,
+  `STATE_CHANGED` and end, in both durability modes, and the states that
+  report none.
+- `tests/regression/stuck_disk.c`: "Standing aside", in both durability
+  modes: a primary whose STOREs or client LOAD are held falls silent and
+  answers BUSY, every member's STOREs held, a primary that waits for its
+  quorum answers BUSY and goes on sending, and a lagging backup gets COMMITs
+  it holds while its entries load. Over the simulation,
+  `tests/integration/full_disk.c` holds a hang, a full disk and failed writes
+  on a backup, on the primary and on all members to what standing aside
+  promises (`hang`, `full`, `errors`), and keeps the views still while the
+  primary can't read (`reads`).
 - `tests/fuzzy/cluster.c`: seeded and fuzzed clusters under faults, with the
   memory host's convergence and storage oracles.
 

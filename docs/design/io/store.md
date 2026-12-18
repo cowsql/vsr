@@ -438,10 +438,9 @@ the replica's poll turns into a STATUS op.
   keeps its phase.
 - **A growth.** It is mostly asked for ahead ([store-room.md](store-room.md)
   "Growth ahead"), and then nothing waits but a STORE that does need the slot.
-- **A cold read.** The LOAD stays at the head of its queue, without its slab,
-  and is resolved and read again after the delay. The LOADs behind it wait, hot
-  ones too, as behind any cold read. The core loads the client's record for
-  every request, so a primary takes none meanwhile.
+- **A cold read.** The LOAD stays first of the cold ones, without its slab,
+  and is resolved and read again after the delay. The cold LOADs behind it
+  wait; hot ones are answered meanwhile ("Loads").
 - **A clients file.** `base_resume(RETRY)` makes the store want the file again,
   which the module then loads from its start. The RESTORE or PUBLISH stays held,
   and the STOREs behind it.
@@ -538,19 +537,21 @@ that resolves to a status completes with it at once:
   takes the retained op, walking `previous` while the version is newer
   than the load.
 
-Loads queue in FIFO order and are answered from the head. A load whose
-records are all in the ring is built as soon as it reaches the head and a
-lease and a slab are free. The store copies each record once into the
-slab, cuts a batch before the record that would not fit, and takes the
-lease over it (`vsr_io_lease_alloc`). The result is a `vsr_loaded` graph
-in the lease's region, with spans into the slab (decisions/hot-load-copies).
-An empty result takes no slab.
+Loads queue in FIFO order. A load whose records are all in the ring when it
+is looked at is built as soon as a lease and a slab are free, past any cold
+load ahead of it (decisions/hot-loads-pass-cold-reads). The store copies
+each record once into the slab, cuts a batch before the record that would
+not fit, and takes the lease over it (`vsr_io_lease_alloc`). The result is
+a `vsr_loaded` graph in the lease's region, with spans into the slab
+(decisions/hot-load-copies). An empty result takes no slab.
 
-When the queue's head is cold, it is read with one `READ | FIXED_FILE |
+The cold loads, those resolved hot whose records left the ring included,
+are read in their order, the first with one `READ | FIXED_FILE |
 FIXED_BUFFER` into a pool slab (decisions/max-record-bytes):
 
 - each replica has at most one cold read in flight, of the block-aligned
-  range covering its records; it waits for a free slab and executor slot;
+  range covering its records, and none while the cold load ahead waits for a
+  lease; it waits for a free slab and executor slot;
 - the batch is cut where the range would pass the slab, leave the
   segment, go back before its first record (an op stored again), or reach
   a record above the media floor, and a read whose first
@@ -679,7 +680,8 @@ A CLIENT record whose id is not the load's is `CORRUPT`.
   - what `vsr_io_store_media` answers in both modes, before and after a
     flush and once the store is fenced;
   - every change type, the index limits, hot loads (the copy, the cut, the
-    wait for a slab or a lease) and cold ones, and `RETRY`;
+    wait for a slab or a lease, passing a cold read out or failing) and cold
+    ones (their order), and `RETRY`;
   - captures, base files, freeing, recovery, and the failed operations of
     an open (`test_open_*`).
 
@@ -705,7 +707,10 @@ A CLIENT record whose id is not the load's is `CORRUPT`.
 - `tests/integration/full_disk.c` runs groups of three whose disks are full, fail
   or hang, on one member and on all, in both durability and both sync modes. No
   replica fails or is restarted for it, and every answered request is on every
-  member afterwards, also once all have crashed and started again.
+  member afterwards, also once all have crashed and started again. Its `hot`
+  case hangs the primary's reads while every record it loads is in the tail
+  ring: the group goes on answering, also past a client's cold read that hangs
+  (decisions/hot-loads-pass-cold-reads).
 
 ## Known limits
 
@@ -713,8 +718,11 @@ A CLIENT record whose id is not the load's is `CORRUPT`.
   (open/store-client-equal-number-op-only).
 - A SYNC's flush waits for the latest SYNC's target
   (open/store-sync-waits-for-latest-target).
-- A cold read that fails for longer than the view timeout upsets the whole
-  group (open/store-failing-read-churns-views).
+- A cold read that fails holds the cold loads behind it. Once one has been
+  out for the view timeout the member waits for its disk and stands aside: as
+  primary it falls silent and the others lead, and it calls for no view, so
+  the group answers again after a view change and its views then stand
+  (decisions/stuck-disk-stands-aside).
 - A RECLAIM far ahead of the SYNCs is flushed for only once the log has no
   room (open/store-reclaim-flush-cadence).
 - A PUBLISH of the latest capture relies on no capture overlapping it

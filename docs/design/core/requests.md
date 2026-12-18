@@ -54,7 +54,9 @@ route still holds its request or its proposal is cached; otherwise the
 attempt shares the route. A request from a client with a different request
 pending (on a route not yet replying) gets BUSY if newer, STALE_REQUEST if
 older. A witness answers NOT_PRIMARY to everything, a backup to requests,
-and a replica not in NORMAL answers BUSY. With no free route the event is
+and a replica not in NORMAL answers BUSY, as does a NORMAL primary to a
+request while it waits for its disk or its quorum ([replication.md](replication.md)
+"Standing aside"). With no free route the event is
 `VSR_AGAIN`. A route keeps loading and deciding after the replica leaves
 NORMAL, except that it issues no load during a restoration (below).
 
@@ -65,7 +67,7 @@ A route then moves through these states:
 | CLIENT | load the client's completed record (CLIENT load) |
 | REQUEST | load the client's latest retained entry (REQUEST load); skipped for a request whose completed record already reaches it |
 | DECIDE | merge the loads with the cache and in-flight proposals, then reply, wait or propose |
-| WAIT | proposed or known pending; wait until `clients_stored` reaches its op, then reload |
+| WAIT | proposed or known pending; wait until `clients_stored` reaches its op, then reload; BUSY while the primary waits for its disk or its quorum |
 | REPLY | emit the reply and free the route |
 
 A CLIENT load keeps the record's result (its lease) only for a query or for
@@ -94,13 +96,15 @@ replies, and reads"), checked in this order:
 1. a completed match replies OK and EXECUTED; a CHECK_EPOCH match first
    waits for `vsr_epochs_ready`;
 2. a newer known or completed request replies STALE_REQUEST;
-3. a known pending match waits, or replies INVALID if its contents differ;
+3. a known pending match waits, or replies INVALID if its contents differ,
+   or BUSY while the primary waits for its disk or its quorum;
 4. a known request newer than the completed one replies BUSY;
 5. the epoch, primary, RECONFIGURE target, boundary and CHECK_EPOCH target
    checks;
 6. a client with no known request at all replies LIMIT when the host's
    CLIENT_ROOM has no place for another, whatever the request's type;
-7. a new proposal, which waits in DECIDE while there is no room for an entry.
+7. BUSY while the primary waits for its disk or its quorum;
+8. a new proposal, which waits in DECIDE while there is no room for an entry.
 
 Rule 6 subtracts the new clients proposed and not yet emitted
 ([replication.md](replication.md) "Room",

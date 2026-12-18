@@ -107,6 +107,36 @@ authorize changing the selected history. An expired revision forces renewed
 protocol validation. A view change can be retried at a higher view when its
 primary or required offers remain unavailable.
 
+A member raises its view by a timeout only once a quorum, itself included, has
+called for the view it is in: a view-change round's timer starts
+`view_timeout_ns` after the round first holds START_VIEW_CHANGE from `q`
+members, the member's own counted once its hard state for the view is stored.
+Until then the round stays in its view and repeats its call. A NORMAL backup
+that stops hearing its primary, and a catch-up or transfer whose source stops
+serving, still go to the next view at their timeout. So a member that hears
+nobody goes at most one view past the last view a quorum called for, and
+stores that view once, however long it is away; its return moves the group's
+view at most once. START_VIEW_CHANGE of a higher view moves its receiver to
+that view, so connected members meet in the highest view among them, and a
+view whose primary is dead is left at its timer once `q` members called for
+it. Witnesses call and count toward `q`.
+
+A member that waits for its disk (`vsr_status.waiting` names STORE, LOAD or
+ROOM) stands aside: no timer of it starts a view, it sends no
+START_VIEW_CHANGE or DO_VIEW_CHANGE, and as the view's primary it neither
+votes nor selects. It still records calls and follows a higher view. As a
+NORMAL primary it falls silent: it sends no PREPARE, COMMIT or START_VIEW,
+proposes nothing and answers BUSY to every request that would wait for a
+proposal or its commitment, so its backups elect after their view timeout. It
+stays in its view, and once the wait ends its timers act and it leads again if
+it still is that view's primary. A NORMAL primary that waits for its quorum
+(QUORUM) answers such requests BUSY and proposes nothing until its commitment
+advances, and goes on sending PREPARE and COMMIT. Falling silent is safe at
+any moment: what a vote or an acknowledgement needs to have stored is
+unchanged, and BUSY is no final answer. A primary loading a peer's next
+entries sends it COMMIT with the lesser of its commitment and what that peer
+acknowledged, which the peer holds.
+
 After a view change, the new primary re-proposes any inherited uncommitted
 suffix and collects current-view acknowledgments. An inherited RECONFIGURE at
 the log end prevents further old-epoch proposals, including internal NOOPs.

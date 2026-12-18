@@ -63,14 +63,15 @@ static void offer_after_trim_completion(void)
                                         VSR_MSG_GET_STATE, 0, 0, &fetch};
     const struct vsr_event discover = {VSR_EVENT_MESSAGE, VSR_IO_OK, 0,
                                        &message, 1};
+    /* A discovery the replica can make no offer for yet is dropped
+     * (decisions/messages-dropped-not-refused); the learner asks again until
+     * one is answered. */
     bool admitted = false;
     bool verified = false;
     for (uint32_t turn = 0; turn < 100000 && !verified; turn++) {
-        if (!admitted) {
-            admitted = mem_node_event(node, &discover).consumed == 1;
-            if (!admitted)
-                (void)mem_node_event(node, NULL);
-        } else
+        if (mem_node_event(node, &discover).consumed == 1)
+            admitted = true;
+        else
             (void)mem_node_event(node, NULL);
         for (size_t i = 0; i < mem_node_effects(node); i++) {
             const struct vsr_op *operation = mem_node_effect(node, i);

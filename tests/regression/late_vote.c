@@ -164,7 +164,8 @@ static void run(uint32_t ticks, uint32_t members)
 }
 
 /* A member stops hearing from the others and times out until it is in a view,
- * whose messages are held from then on. */
+ * whose messages are held from then on. Alone it goes no further than the view
+ * after the last one a quorum called for (decisions/view-called-by-quorum). */
 static void time_out(uint32_t i, uint64_t view)
 {
     g.held = view;
@@ -329,17 +330,17 @@ static void check_kept(uint32_t primary)
     }
 }
 
-/* OLD is the primary of view 0, NEW that of view 4. */
+/* OLD is the primary of view 0, NEW that of view 1. */
 static void three_members(enum mode mode)
 {
     enum { OLD, NEW, VOTER };
     start(3, mode);
-    g.held = 4;
-    time_out(NEW, 4);
+    g.held = 1;
+    time_out(NEW, 1);
 
     crash_below(NEW, UINT32_MAX);
     take(NEW, VOTER, VSR_MSG_START_VIEW_CHANGE);
-    CHECK(status(VOTER).view == 4);
+    CHECK(status(VOTER).view == 1);
     crash_below(VOTER, UINT32_MAX);
 
     g.misses = bit(NEW);
@@ -351,7 +352,7 @@ static void three_members(enum mode mode)
     pump();
     for (uint32_t k = 0; k < 200 && status(NEW).state != VSR_STATE_NORMAL; k++)
         run(1, bit(NEW));
-    CHECK(status(NEW).state == VSR_STATE_NORMAL && status(NEW).view >= 4);
+    CHECK(status(NEW).state == VSR_STATE_NORMAL && status(NEW).view >= 1);
     check_kept(elect());
     CHECK(status(NEW).state == VSR_STATE_NORMAL);
     mem_cluster_destroy(g.cluster);
@@ -364,25 +365,29 @@ static void three_members_kept(void)
 {
     enum { OLD, NEW, VOTER };
     start(3, DISK_KEPT);
-    g.held = 4;
-    time_out(NEW, 4);
+    g.held = 1;
+    time_out(NEW, 1);
     mem_node_crash(g.nodes[NEW]);
     CHECK(mem_node_restart(g.nodes[NEW], (struct vsr_id){++g.incarnation, 1}) ==
           VSR_OK);
     pump();
-    CHECK(status(NEW).view == 4);
+    CHECK(status(NEW).view == 1);
     take(NEW, VOTER, VSR_MSG_START_VIEW_CHANGE);
-    CHECK(status(VOTER).view == 4);
+    CHECK(status(VOTER).view == 1);
     mem_node_crash(g.nodes[VOTER]);
     CHECK(mem_node_restart(g.nodes[VOTER],
                            (struct vsr_id){++g.incarnation, 1}) == VSR_OK);
     pump();
-    CHECK(status(VOTER).view == 4);
+    CHECK(status(VOTER).view == 1);
 
-    /* Two members are in view 4, so view 0 answers nothing more. The group
-     * meets in a later view, while view 4 stays in the network. */
+    /* Two members are in view 1, so view 0 answers nothing more. Each takes
+     * the other's call, so a quorum has called for view 1 and its timer runs.
+     * The group meets in a later view, while view 1's votes stay in the
+     * network. */
+    take(NEW, VOTER, VSR_MSG_START_VIEW_CHANGE);
+    take(VOTER, NEW, VSR_MSG_START_VIEW_CHANGE);
     uint32_t primary = elect();
-    CHECK(status(primary).view > 4);
+    CHECK(status(primary).view > 1);
     CHECK(request(primary, 60, 1, "PRECIOUS", UINT32_MAX));
     g.held = NONE;
     g.cut = bit(primary);
