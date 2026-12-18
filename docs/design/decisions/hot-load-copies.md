@@ -12,9 +12,9 @@ copy:
 - A LOG batch is cut before the record that would not fit the slab, never
   before the first: the largest record fits a slab
   (decisions/max-record-bytes).
-- Without a free lease or a FREE slab the LOAD stays at the head of its
-  queue, and every poll tries it again. Its records may leave the ring
-  meanwhile; it is then read cold.
+- Without a free lease or a FREE slab the LOAD stays in its queue, and
+  every poll tries it again. Its records may leave the ring meanwhile; it is
+  then read cold, in the cold order (decisions/hot-loads-pass-cold-reads).
 - An empty result takes a lease and no slab.
 - The payload CRC of a hot record is not checked: the store wrote these
   bytes itself.

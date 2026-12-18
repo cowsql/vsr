@@ -25,6 +25,9 @@ struct vsr_operation {
     unsigned char *memory; /* The slab: struct vsr_shape_operation, then
                               batch records; see src/shapes.h. */
     uint32_t *leases;
+    uint64_t emitted; /* LOAD: now when published, in the list of LOADs. */
+    uint32_t load_prev;
+    uint32_t load_next;
     uint32_t batch_entries; /* Entry and client records in the slab. */
     uint32_t lease_count;
     uint32_t lease_capacity;
@@ -32,6 +35,7 @@ struct vsr_operation {
     uint32_t next;
     uint32_t state;
     bool reserves_lease;
+    bool loading; /* A published LOAD in the list of LOADs. */
 };
 
 struct vsr_lease {
@@ -52,6 +56,7 @@ struct vsr {
     struct vsr_lease *leases;
     uint32_t *lease_buckets;
     uint64_t now;
+    uint64_t origin; /* The first TIME: what came before it dates from it. */
     uint64_t payload_bytes;
     uint64_t reserved_bytes;
     uint64_t progress_bytes;
@@ -64,6 +69,10 @@ struct vsr {
     uint32_t release_first;
     uint32_t release_last;
     uint32_t reserved_leases;
+    /* Published LOADs not yet completed, oldest first: in publication order,
+     * so in the order of their stamps. */
+    uint32_t load_first;
+    uint32_t load_last;
     bool time_set;
     bool initialized;
     bool stopping;
@@ -91,6 +100,10 @@ bool vsr_protocol_poll(struct vsr *v);
  * failed. The unconsumed input remains entirely caller-owned. */
 bool vsr_protocol_relieve_pressure(struct vsr *v);
 uint64_t vsr_protocol_deadline(const struct vsr *v);
+/* Bring status.waiting up to date (src/protocol.h vsr_protocol_aside). The
+ * runtime calls it after every admitted event and every poll, so the flags are
+ * current at each poll. */
+void vsr_protocol_waiting(struct vsr *v);
 /* Release every protocol-owned lease/reference. Already issued effects drain. */
 void vsr_protocol_stop(struct vsr *v);
 
@@ -125,6 +138,9 @@ struct vsr_operation *vsr_operation_find(struct vsr *v, uint64_t id);
 /* The id of the most recently published operation, or zero when none is
  * queued: modules record it to match a completion to the intent it serves. */
 uint64_t vsr_operation_last_id(const struct vsr *v);
+/* When the oldest LOAD still outstanding was published, VSR_NO_DEADLINE when
+ * none is: constant time, from the list of LOADs. */
+uint64_t vsr_operation_oldest_load(const struct vsr *v);
 
 /* Event callbacks borrow one reference. Retain anything needed after return.
  * Index NONE represents an event with no data and retain/release are no-ops.

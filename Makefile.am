@@ -99,7 +99,8 @@ REGRESSION_TESTS = tests/regression/trim_resend \
   tests/regression/admitted_recovery tests/regression/witness_recovery \
   tests/regression/handoff_refuses_discovery \
   tests/regression/witness_stale_anchor \
-  tests/regression/restart_without_refill tests/regression/called_view
+  tests/regression/restart_without_refill tests/regression/called_view \
+  tests/regression/waiting_status
 FUZZY_TESTS = tests/fuzzy/cluster tests/fuzzy/cluster_extended \
   tests/fuzzy/cluster_late_votes tests/fuzzy/cluster_late_membership \
   tests/fuzzy/cluster_room
@@ -392,6 +393,11 @@ tests_regression_held_store_deadline_SOURCES = \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
 tests_regression_held_store_deadline_LDADD = $(LIBVSR)
+tests_regression_waiting_status_SOURCES = \
+  tests/regression/waiting_status.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_waiting_status_LDADD = $(LIBVSR)
 tests_regression_handoff_refuses_discovery_SOURCES = \
   tests/regression/handoff_refuses_discovery.c \
   tests/lib/memory.c tests/lib/memory.h \

@@ -1418,8 +1418,7 @@ static int finish_getdents(struct vsr_sim_node *node,
     return error != 0 ? error : (int)used;
 }
 
-/* The record's kind, as error_ops names it. */
-static uint32_t disk_kind(uint8_t opcode)
+uint32_t vsr_sim_disk_kind(uint8_t opcode)
 {
     switch (opcode) {
     case VSR_IO_SQE_READ:
@@ -1462,7 +1461,7 @@ void vsr_sim_disk_finish(struct vsr_sim_node *node, uint32_t index)
     if (object != NULL && object->kind == VSR_SIM_OBJECT_FILE) {
         inode = node->disk.inodes[object->inode];
     }
-    if (draw_error(node, disk_kind(sqe->opcode))) {
+    if (draw_error(node, vsr_sim_disk_kind(sqe->opcode))) {
         if (sqe->opcode == VSR_IO_SQE_FSYNC && inode != NULL) {
             finish_fsync(op, inode, true);
         }

@@ -4,11 +4,14 @@ Kind: gap
 Affects: `src/io/store.c`, `src/protocol.c`, `src/transition.c`
 
 A cold read that fails for a reason that can pass is made again without
-limit (decisions/store-waits-for-disk), and every LOAD behind it waits. So
-does everything in the core that needs one:
+limit (decisions/store-waits-for-disk), and every cold LOAD behind it waits;
+one whose records are in the ring is answered meanwhile
+(decisions/hot-loads-pass-cold-reads). So does everything in the core that
+needs a cold one:
 
-- a primary takes no request, since it loads the client's record for each;
-- a primary sends nothing to a peer whose next PREPARE it still loads, not
+- a primary takes no request whose client's record left the ring, since it
+  loads that record for each;
+- a primary sends nothing to a peer whose next PREPARE it still reads, not
   even a COMMIT as heartbeat (`network_poll`), so that peer starts a view
   change after its view timeout;
 - in a view change that needs an entry of its log the member never gets to
@@ -42,7 +45,6 @@ Each of these views stores a hard state, a block at least, on every member:
   `VSR_FAILURE_STORAGE`. That is the full log of open/store-views-fill-log, and
   later starts fail too.
 
-To close it: answer the LOADs whose records are in the ring while a cold read
-is out or waits, send the heartbeat to a peer whose entries are being loaded,
-drop a fetch that finds no server slot, and let a member that can't read stay in
-its view.
+To close it: send the heartbeat to a peer whose entries are being loaded, drop
+a fetch that finds no server slot, and let a member that can't read stay in its
+view.

@@ -149,6 +149,7 @@ void vsr_protocol_init(struct vsr *v, void *memory, size_t size)
     p->heartbeat_at = p->election_at = p->retry_at = p->append_at =
         p->boundary_at = VSR_NO_DEADLINE;
     p->entry_room = p->client_room = UINT64_MAX;
+    p->room_since = p->quorum_since = VSR_NO_DEADLINE;
     for (uint32_t i = 0; i < v->options.limits.log_cache_entries; ++i)
         p->log[i].lease = VSR_INDEX_NONE;
     for (uint32_t i = 0; i < v->options.limits.pending_requests; ++i) {
@@ -647,6 +648,7 @@ static bool store_poll(struct vsr *v)
                                   hard_changed ? hard.committed : 0,
                                   results ? p->results_through : 0,
                                   0,
+                                  v->now,
                                   false,
                                   false};
     for (uint32_t i = 0; i < appended; ++i)
@@ -796,9 +798,9 @@ bool vsr_protocol_store(struct vsr *v, const struct vsr_change *changes,
     if (entries)
         p->entry_sequence = p->next_sequence;
     *sequence = p->next_sequence++;
-    *t = (struct vsr_transaction){
-        *sequence, append_end, committed, clients_through,
-        begin,     restores,   false};
+    *t = (struct vsr_transaction){*sequence,       append_end, committed,
+                                  clients_through, begin,      v->now,
+                                  restores,        false};
     return true;
 }
 
@@ -1961,8 +1963,8 @@ static bool move_poll(struct vsr *v)
         vsr_fail(v, VSR_FAILURE_INVARIANT, NULL, VSR_IO_OK);
         return true;
     }
-    *t = (struct vsr_transaction){
-        p->next_sequence, p->written_end, 0, 0, 0, false, false};
+    *t = (struct vsr_transaction){p->next_sequence, p->written_end, 0,    0, 0,
+                                  v->now,           false,          false};
     p->entry_sequence = p->next_sequence++;
     p->move_next = first + count;
     vsr_operation_publish(v, op);
@@ -2074,13 +2076,114 @@ static bool boundary_possible(const struct vsr *v)
             log_read(v, next, p->stable_commit + 1, &read));
 }
 
+enum { WAITING_KINDS = 4 };
+
+/* view_timeout_ns after since, or after the first TIME for what came before
+ * it; VSR_NO_DEADLINE for a cause that doesn't hold. */
+static uint64_t waiting_onset(const struct vsr *v, uint64_t since)
+{
+    const uint64_t timeout = v->options.view_timeout_ns;
+    if (since == VSR_NO_DEADLINE)
+        return VSR_NO_DEADLINE;
+    if (since < v->origin)
+        since = v->origin;
+    return timeout >= VSR_NO_DEADLINE - since ? VSR_NO_DEADLINE
+                                              : since + timeout;
+}
+
+/* The onset of each flag, bit i of enum vsr_waiting, from what the trackers
+ * hold. The oldest STORE not yet safe is the next one past safe_sequence, as
+ * transactions turn safe in order; the oldest LOAD heads the runtime's list of
+ * LOADs. Both are constant time. */
+static void waiting_onsets(const struct vsr *v, uint64_t onsets[WAITING_KINDS])
+{
+    const struct vsr_protocol *p = vsr_protocol_const(v);
+    const uint64_t unsafe = p->safe_sequence + 1;
+    onsets[0] = waiting_onset(
+        v, unsafe < p->next_sequence
+               ? p->transactions[unsafe % p->transaction_capacity].emitted
+               : VSR_NO_DEADLINE);
+    onsets[1] = waiting_onset(v, vsr_operation_oldest_load(v));
+    onsets[2] =
+        waiting_onset(v, p->room_failed ? p->room_since : VSR_NO_DEADLINE);
+    onsets[3] = waiting_onset(v, p->quorum_since);
+}
+
+/* stuck-disk.md 2.1. A replica that does no protocol work waits for nothing. */
+void vsr_protocol_waiting(struct vsr *v)
+{
+    struct vsr_protocol *p = vsr_protocol(v);
+    uint32_t waiting = 0;
+    const uint32_t state = v->status.state;
+    if (v->protocol_quiesced || v->stopping || state == VSR_STATE_FAILED ||
+        state == VSR_STATE_RETIRED || state == VSR_STATE_STOPPING ||
+        state == VSR_STATE_STOPPED) {
+        p->room_since = p->quorum_since = VSR_NO_DEADLINE;
+        p->room_failed = false;
+    } else {
+        if (entries_left(v) != 0) {
+            p->room_since = VSR_NO_DEADLINE;
+            p->room_failed = false;
+        } else if (p->room_since == VSR_NO_DEADLINE) {
+            p->room_since = v->now;
+            p->room_failed = false;
+        }
+        if (state != VSR_STATE_NORMAL ||
+            v->status.primary != v->options.replica ||
+            p->stable_end - 1 <= p->desired_commit) {
+            p->quorum_since = VSR_NO_DEADLINE;
+        } else if (p->quorum_since == VSR_NO_DEADLINE ||
+                   p->quorum_commit != p->desired_commit) {
+            p->quorum_since = v->now;
+            p->quorum_commit = p->desired_commit;
+        }
+        uint64_t onsets[WAITING_KINDS];
+        waiting_onsets(v, onsets);
+        for (uint32_t i = 0; i < WAITING_KINDS; ++i)
+            if (v->time_set && onsets[i] <= v->now)
+                waiting |= 1u << i;
+    }
+    if (waiting != v->status.waiting) {
+        v->status.waiting = waiting;
+        vsr_changed(v);
+    }
+}
+
+bool vsr_protocol_aside(const struct vsr *v)
+{
+    return (v->status.waiting &
+            (VSR_WAITING_STORE | VSR_WAITING_LOAD | VSR_WAITING_ROOM)) != 0;
+}
+
+void vsr_protocol_checkpoint_failed(struct vsr *v)
+{
+    struct vsr_protocol *p = vsr_protocol(v);
+    if (p->room_since != VSR_NO_DEADLINE)
+        p->room_failed = true;
+}
+
+void vsr_protocol_checkpoint_published(struct vsr *v)
+{
+    struct vsr_protocol *p = vsr_protocol(v);
+    if (p->room_since != VSR_NO_DEADLINE)
+        p->room_since = v->now;
+    p->room_failed = false;
+}
+
 /* Each timer counts only while something would act on it, were it to expire
  * now (docs/design/decisions/deadline-means-work.md). Every TIME past the
- * heartbeat and the peers' retries re-arms them, in any state. */
+ * heartbeat and the peers' retries re-arms them, in any state. A waiting
+ * flag's onset counts while its cause holds and the flag isn't set: reaching
+ * it changes the status. */
 uint64_t vsr_protocol_deadline(const struct vsr *v)
 {
     const struct vsr_protocol *p = vsr_protocol_const(v);
     uint64_t next = p->heartbeat_at;
+    uint64_t onsets[WAITING_KINDS];
+    waiting_onsets(v, onsets);
+    for (uint32_t i = 0; i < WAITING_KINDS; ++i)
+        if ((v->status.waiting & (1u << i)) == 0 && onsets[i] < next)
+            next = onsets[i];
     if (p->append_at < next && append_possible(v))
         next = p->append_at;
     if (p->boundary_at < next && boundary_possible(v))
