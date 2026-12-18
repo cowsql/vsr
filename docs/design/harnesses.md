@@ -303,7 +303,11 @@ clusters, 4096 reply records and eight streams per node and role.
   errno until the test clears it (`iow_fail_submit`), each refused call
   first taking a prefix the test sets, rounded up to a LINK chain's end,
   with every `PROVIDE` of the batch when it takes any; optionally
-  `faulty_executor`; the simulation's handle or the ring.
+  `faulty_executor`; the simulation's handle or the ring. Of the hook's
+  rules, `iow_fail_kinds` fails an engine's records of chosen slot kinds
+  with an errno, before they run or, where Linux would have it so, once
+  they ran, and counts them; `iow_shortage` and `iow_environment` list the
+  errnos of decisions/errno-classes' shortage and environment classes.
 - *Application.* Each replica's caller is a digest application that answers
   every forwarded op, keeps each lease until its RELEASE, and is checked
   by W1 to W4. A test may see every REPLY it gets (`iow.reply`), and ask a

@@ -222,8 +222,8 @@ it doesn't take is refused with exit status 2. From a build directory:
 ```
 
 Without arguments it runs what `make check` runs: seeds 1, 3, 12 and 14
-under profile 0, then under profile 1, 200 actions each. Seeds 4, 6, 10, 11
-and 13 fail I4
+under profile 0, then under profile 1025 (flags 1 and 1024), 200 actions
+each. Seeds 4, 6, 10, 11 and 13 fail I4
 (`docs/design/open/core-store-batch-exceeds-record.md`). One seed's trace
 is the same, byte for byte, at every run.
 
@@ -235,3 +235,9 @@ many requests: in the simulation a SEND to a crashed member ends with RETRY,
 and the COMMIT the primary sends next lets it go on.
 `tests/regression/dead_backup_apply`, whose SENDs to the dead member never
 end, catches it.
+
+A shortage on an `ACCEPT` that stops the engine
+(`docs/design/decisions/errno-classes.md`), put back in `src/io/link.c`'s
+`listener_complete` as a failure set by an `ACCEPT` that fails with any
+errno but `ECANCELED` and `ECONNABORTED`, fails seed 1 of profile 1025, 200
+actions, by I5: an engine stopped with `-ENOBUFS`.

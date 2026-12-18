@@ -47,14 +47,15 @@
 #define IOC_KEPT (32u | 64u | 256u)
 
 /* What make check runs: each of these seeds under each of these profiles,
- * IOC_DEFAULT_STEPS actions each. Seeds 4, 6, 10, 11 and 13 meet
+ * IOC_DEFAULT_STEPS actions each: no flag, then flag 1 with every family
+ * whose make check seeds pass. Seeds 4, 6, 10, 11 and 13 meet
  * open/core-store-batch-exceeds-record. */
 static const uint64_t default_seeds[] = {1, 3, 12, 14};
-static const uint32_t default_profiles[] = {0, IOC_WARM};
+static const uint32_t default_profiles[] = {0, IOC_WARM | IOC_KERNEL};
 
 /* The families, in this order: base, partitions, network, harsh, disks,
  * damage, kernel, as each is built. */
-static const struct ioc_family *const families[] = {&ioc_base};
+static const struct ioc_family *const families[] = {&ioc_base, &ioc_kernel};
 
 #define FAMILIES (sizeof(families) / sizeof(families[0]))
 

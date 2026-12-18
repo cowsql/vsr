@@ -40,37 +40,16 @@
  * shortage. After each span the group commits a new request and the answers
  * check against the history.
  *
- * The errnos are written here from the decision's table, not taken from
- * src/io/errors.h, so that the sweep holds the classification to it.
+ * The errnos are io_world's iow_shortage and iow_environment, written from
+ * the decision's table, not taken from src/io/errors.h, so that the sweep
+ * holds the classification to it; the records' rules are iow_fail_kinds,
+ * which says which records fail before they run and which once they ran.
  *
  * IOW_TEST=name runs one test; IOW_ERRNO=name (ENOMEM, ...) sweeps one
  * errno; IOW_SEED=n changes every test's seed; IOW_TRACE=1 prints the
  * simulation's trace and every iteration.
  */
 
-struct named_errno {
-    int value;
-    const char *name;
-};
-
-#define NAMED(e) {e, #e}
-
-static const struct named_errno shortage[] = {
-    NAMED(ENOMEM), NAMED(ENOBUFS), NAMED(EAGAIN), NAMED(EBUSY),
-    NAMED(EINTR),  NAMED(EMFILE),  NAMED(ENFILE),
-};
-
-static const struct named_errno environment[] = {
-    NAMED(EADDRINUSE),   NAMED(EADDRNOTAVAIL), NAMED(EACCES),
-    NAMED(EPERM),        NAMED(EROFS),         NAMED(ENOSPC),
-    NAMED(EDQUOT),       NAMED(EIO),           NAMED(ENODEV),
-    NAMED(ENOENT),       NAMED(ENETDOWN),      NAMED(ENETUNREACH),
-    NAMED(ENONET),       NAMED(EHOSTDOWN),     NAMED(EHOSTUNREACH),
-    NAMED(ECONNREFUSED), NAMED(ECONNRESET),    NAMED(ECONNABORTED),
-    NAMED(ETIMEDOUT),    NAMED(EPIPE),         NAMED(ESHUTDOWN),
-};
-
-#define COUNT(a) (sizeof(a) / sizeof((a)[0]))
 #define SPAN_NS (300 * IOW_MS)
 #define FOREVER 1000000u /* A rule's count: more than any span marks. */
 
@@ -82,21 +61,11 @@ static uint64_t seed(uint64_t own)
 }
 
 /* IOW_ERRNO=name sweeps that errno alone. */
-static bool swept(const struct named_errno *e)
+static bool swept(const struct iow_errno *e)
 {
     const char *only = getenv("IOW_ERRNO");
 
     return only == NULL || strcmp(only, e->name) == 0;
-}
-
-static bool is_shortage(int32_t waiting)
-{
-    for (uint32_t i = 0; i < COUNT(shortage); ++i) {
-        if (waiting == shortage[i].value) {
-            return true;
-        }
-    }
-    return false;
 }
 
 /* -------------------------------------------------------------------------
@@ -118,7 +87,7 @@ static void check_iteration(struct iow_node *n)
         iow_dump_node(n);
         CHECK(false);
     }
-    if (is_shortage(stats.waiting)) {
+    if (iow_is_shortage(stats.waiting)) {
         fprintf(stderr, "node %u shows a shortage: %d\n", n->index,
                 stats.waiting);
         CHECK(false);
@@ -173,76 +142,11 @@ static void answers_again(struct iow_group *g)
  * Records
  * ---------------------------------------------------------------------- */
 
-/* The engine's records of the slot kinds in `kinds` whose completion counts:
- * a record with SKIP_SUCCESS completes only when it fails, so a setup
- * chain's errno lands on its last record. Each is made to fail in the
- * kernel before it runs (IOW_FAIL_CHAINED): a RECV takes no buffer, a SEND
- * moves no byte, a SOCKET makes no descriptor. Some fail only once they ran
- * (IOW_FAIL), as Linux would have them:
- *
- * - the teardown's records (slot kind SHUTDOWN: CANCEL, SHUTDOWN, CLOSE):
- *   Linux closes a descriptor whatever close returns, and a teardown whose
- *   CANCEL and SHUTDOWN both never ran leaves its link closing for good
- *   (open/link-teardown-refused);
- * - an ACCEPT's ECONNABORTED: it says that a connection left the backlog,
- *   and is re-armed at once (io/link.md), so it fails a real accept.
- *
- * A RECV's ENOBUFS says that the provided-buffer ring is empty: the link
- * waits for the pool, and re-arms at once when the pool holds buffers, so
- * the hook can't give it without a ring that is empty. RECVs are left out
- * of that errno's span. */
-struct kinds {
-    uint32_t kinds;
-    int error;
-    uint64_t hits[VSR_IO_SLOT_KINDS];
-};
-
-#define KIND(k) (1u << (k))
-#define LINK_KINDS                                                             \
-    (KIND(VSR_IO_SLOT_LISTEN) | KIND(VSR_IO_SLOT_CONNECT) |                    \
-     KIND(VSR_IO_SLOT_RECV) | KIND(VSR_IO_SLOT_SEND) |                         \
-     KIND(VSR_IO_SLOT_SHUTDOWN) | KIND(VSR_IO_SLOT_FILES))
-
-static bool runs_first(const struct kinds *k, const struct vsr_io_sqe *sqe)
-{
-    return iow_slot_kind(sqe->user_data) == VSR_IO_SLOT_SHUTDOWN ||
-           (sqe->opcode == VSR_IO_SQE_ACCEPT && k->error == ECONNABORTED);
-}
-
-static bool match_kinds(struct kinds *k, const struct vsr_io_sqe *sqe)
-{
-    uint8_t kind = iow_slot_kind(sqe->user_data);
-
-    if (VSR_IO_OWNER(sqe->user_data) != IOW_OWNER ||
-        (sqe->flags & VSR_IO_SQE_SKIP_SUCCESS) != 0 ||
-        kind >= VSR_IO_SLOT_KINDS || (k->kinds & KIND(kind)) == 0 ||
-        (sqe->opcode == VSR_IO_SQE_RECV && k->error == ENOBUFS)) {
-        return false;
-    }
-    k->hits[kind]++;
-    return true;
-}
-
-static bool match_in_kernel(void *ctx, const struct vsr_io_sqe *sqe)
-{
-    return !runs_first(ctx, sqe) && match_kinds(ctx, sqe);
-}
-
-static bool match_once_ran(void *ctx, const struct vsr_io_sqe *sqe)
-{
-    return runs_first(ctx, sqe) && match_kinds(ctx, sqe);
-}
-
 /* Rules on every node, each counting its own hits in k[node]. */
-static void fail_records(struct kinds *k, uint32_t kinds, int error)
+static void fail_records(struct iow_kinds *k, uint32_t kinds, int error)
 {
     for (uint32_t i = 0; i < iow.nodes; ++i) {
-        k[i].kinds = kinds;
-        k[i].error = error;
-        iow_rule(&iow.node[i], match_in_kernel, &k[i], IOW_FAIL_CHAINED, -error,
-                 FOREVER);
-        iow_rule(&iow.node[i], match_once_ran, &k[i], IOW_FAIL, -error,
-                 FOREVER);
+        iow_fail_kinds(&iow.node[i], &k[i], kinds, error, FOREVER);
     }
 }
 
@@ -253,7 +157,7 @@ static void records_clear(void)
     }
 }
 
-static uint64_t hits_of(const struct kinds *k, uint32_t kind)
+static uint64_t hits_of(const struct iow_kinds *k, uint32_t kind)
 {
     uint64_t hits = 0;
 
@@ -263,7 +167,7 @@ static uint64_t hits_of(const struct kinds *k, uint32_t kind)
     return hits;
 }
 
-static uint64_t node_hits(const struct kinds *k)
+static uint64_t node_hits(const struct iow_kinds *k)
 {
     uint64_t hits = 0;
 
@@ -274,7 +178,7 @@ static uint64_t node_hits(const struct kinds *k)
 }
 
 struct listeners_hit {
-    const struct kinds *k;
+    const struct iow_kinds *k;
     uint64_t before[IOW_NODES];
 };
 
@@ -293,8 +197,8 @@ static bool listeners_hit(void *ctx)
 /* A listener's record fails only once one is armed under the rule, which
  * takes a connection: the dials go out whole until every listener has
  * failed, then they fail too, for the span. */
-static void records_case(struct iow_group *g, struct kinds *k,
-                         const struct named_errno *e)
+static void records_case(struct iow_group *g, struct iow_kinds *k,
+                         const struct iow_errno *e)
 {
     struct listeners_hit listening;
     uint64_t before[IOW_NODES];
@@ -310,10 +214,10 @@ static void records_case(struct iow_group *g, struct kinds *k,
     }
     shown_errno = e->value;
     shown = false;
-    fail_records(k, LINK_KINDS & ~KIND(VSR_IO_SLOT_CONNECT), e->value);
+    fail_records(k, IOW_LINK_KINDS & ~IOW_KIND(VSR_IO_SLOT_CONNECT), e->value);
     CHECK(iow_run_until(listeners_hit, &listening, SPAN_NS));
     for (uint32_t i = 0; i < iow.nodes; ++i) {
-        k[i].kinds = LINK_KINDS;
+        k[i].kinds = IOW_LINK_KINDS;
     }
     iow_run_for(SPAN_NS);
     records_clear();
@@ -326,7 +230,7 @@ static void records_case(struct iow_group *g, struct kinds *k,
     /* A shortage is never shown (check_iteration). An environment errno
      * is, unless a listener still shows an earlier span's: a listener's
      * comes first and stays until its next ACCEPT succeeds. */
-    CHECK(!shown || !is_shortage(e->value));
+    CHECK(!shown || !iow_is_shortage(e->value));
     shown_count += shown ? 1u : 0u;
     answers_again(g);
     printf("  records %s: %" PRIu64 " failed%s\n", e->name, failed,
@@ -337,27 +241,28 @@ static void records_case(struct iow_group *g, struct kinds *k,
  * the group answered again from the last one's. */
 static void test_records(void)
 {
-    struct kinds k[IOW_NODES];
+    struct iow_kinds k[IOW_NODES];
     struct iow_group g;
 
     memset(k, 0, sizeof(k));
     open_world(1);
     g = iow_group_open(3, iow_cluster(1));
     iow_group_commit(&g, 2);
-    for (uint32_t i = 0; i < COUNT(shortage); ++i) {
-        if (swept(&shortage[i])) {
-            records_case(&g, k, &shortage[i]);
+    for (uint32_t i = 0; i < IOW_SHORTAGES; ++i) {
+        if (swept(&iow_shortage[i])) {
+            records_case(&g, k, &iow_shortage[i]);
         }
     }
-    for (uint32_t i = 0; i < COUNT(environment); ++i) {
-        if (swept(&environment[i])) {
-            records_case(&g, k, &environment[i]);
+    for (uint32_t i = 0; i < IOW_ENVIRONMENTS; ++i) {
+        if (swept(&iow_environment[i])) {
+            records_case(&g, k, &iow_environment[i]);
         }
     }
     CHECK(shown_count > 0 || getenv("IOW_ERRNO") != NULL);
     /* Every kind was failed in the sweep. */
     for (uint32_t i = 0; i < VSR_IO_SLOT_KINDS; ++i) {
-        if ((LINK_KINDS & KIND(i)) != 0 && getenv("IOW_ERRNO") == NULL) {
+        if ((IOW_LINK_KINDS & IOW_KIND(i)) != 0 &&
+            getenv("IOW_ERRNO") == NULL) {
             printf("  slot kind %u: %" PRIu64 " failed\n", i, hits_of(k, i));
             CHECK(hits_of(k, i) > 0);
         }
@@ -372,7 +277,7 @@ static void test_records(void)
 
 #define PREFIX 3u /* Records a refused call takes, up to a chain's end. */
 
-static void submissions_case(struct iow_group *g, const struct named_errno *e,
+static void submissions_case(struct iow_group *g, const struct iow_errno *e,
                              bool every, uint32_t take)
 {
     struct iow_node *one = iow_group_primary(g)->node;
@@ -408,8 +313,8 @@ static void test_submissions(void)
     g = iow_group_open(3, iow_cluster(2));
     iow_group_commit(&g, 2);
     for (uint32_t l = 0; l < 2; ++l) {
-        const struct named_errno *list = l == 0 ? shortage : environment;
-        uint32_t count = l == 0 ? COUNT(shortage) : COUNT(environment);
+        const struct iow_errno *list = l == 0 ? iow_shortage : iow_environment;
+        uint32_t count = l == 0 ? IOW_SHORTAGES : IOW_ENVIRONMENTS;
 
         for (uint32_t i = 0; i < count; ++i) {
             if (!swept(&list[i])) {
@@ -505,7 +410,7 @@ static bool every_peer_linked(void *ctx)
 
 static bool listeners_capped(void *ctx)
 {
-    const struct kinds *k = ctx;
+    const struct iow_kinds *k = ctx;
 
     for (uint32_t i = 0; i < iow.nodes; ++i) {
         if (k[i].hits[VSR_IO_SLOT_LISTEN] < CAP_FAILURES) {
@@ -518,7 +423,7 @@ static bool listeners_capped(void *ctx)
 /* Counts the dials' CONNECTs, and fails none. */
 static bool count_dials(void *ctx, const struct vsr_io_sqe *sqe)
 {
-    struct kinds *k = ctx;
+    struct iow_kinds *k = ctx;
 
     if (VSR_IO_OWNER(sqe->user_data) == IOW_OWNER &&
         sqe->opcode == VSR_IO_SQE_CONNECT) {
@@ -535,11 +440,11 @@ enum dial_fault {
 
 static void links_case(uint64_t own, enum dial_fault fault)
 {
-    struct kinds k[IOW_NODES];
+    struct iow_kinds k[IOW_NODES];
     struct relink r;
     struct iow_group g;
-    uint32_t dial = KIND(VSR_IO_SLOT_CONNECT) | KIND(VSR_IO_SLOT_RECV) |
-                    KIND(VSR_IO_SLOT_SEND);
+    uint32_t dial = IOW_KIND(VSR_IO_SLOT_CONNECT) | IOW_KIND(VSR_IO_SLOT_RECV) |
+                    IOW_KIND(VSR_IO_SLOT_SEND);
     uint64_t bound = DIAL_TIMEOUT_NS + (BACKOFF_NS << 4) + MARGIN_NS;
 
     memset(k, 0, sizeof(k));
@@ -555,8 +460,8 @@ static void links_case(uint64_t own, enum dial_fault fault)
          * they fail from their first record. */
         bound += BACKOFF_NS << 4;
         fail_records(k,
-                     KIND(VSR_IO_SLOT_LISTEN) | KIND(VSR_IO_SLOT_RECV) |
-                         KIND(VSR_IO_SLOT_SEND),
+                     IOW_KIND(VSR_IO_SLOT_LISTEN) | IOW_KIND(VSR_IO_SLOT_RECV) |
+                         IOW_KIND(VSR_IO_SLOT_SEND),
                      ECONNRESET);
         CHECK(iow_run_until(listeners_capped, k, 20000 * IOW_MS));
         for (uint32_t i = 0; i < iow.nodes; ++i) {
@@ -634,21 +539,19 @@ static bool engine_failed(void *ctx)
  * at once. The others keep running, and the two answer as a group. */
 static void test_programming(void)
 {
-    struct kinds k;
+    struct iow_kinds k;
     struct iow_group g;
     struct iow_node *n;
     struct vsr_io_stats stats;
 
     memset(&k, 0, sizeof(k));
-    k.kinds = KIND(VSR_IO_SLOT_LISTEN);
-    k.error = EINVAL;
     open_world(5);
     for (uint32_t i = 0; i < 3; ++i) {
         iow_node_open(i);
     }
     n = &iow.node[2];
     may_fail = n;
-    iow_rule(n, match_in_kernel, &k, IOW_FAIL_CHAINED, -EINVAL, 1);
+    iow_fail_kinds(n, &k, IOW_KIND(VSR_IO_SLOT_LISTEN), EINVAL, 1);
     iow_mesh(3, iow_cluster(5));
     memset(&g, 0, sizeof(g));
     g.count = 3;

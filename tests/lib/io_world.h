@@ -1,6 +1,7 @@
 #ifndef VSR_TEST_IO_WORLD_H
 #define VSR_TEST_IO_WORLD_H
 
+#include "io/slots.h"
 #include "lib/faulty_executor.h"
 #include "lib/pure_executor.h"
 #include "vsr-io.h"
@@ -664,6 +665,62 @@ uint32_t iow_rule_hits(const struct iow_node *n);
 /* Matchers over the engine's user_data (slot kind in bits 48..55). */
 uint8_t iow_slot_kind(uint64_t user_data);
 bool iow_match_opcode(void *opcode, const struct vsr_io_sqe *sqe);
+
+/* The errnos of decisions/errno-classes' shortage and environment lists,
+ * written from its table, not taken from src/io/errors.h, so that the tests
+ * that draw them hold the classification to it. */
+struct iow_errno {
+    int value; /* Positive. */
+    const char *name;
+};
+
+#define IOW_SHORTAGES 7u
+#define IOW_ENVIRONMENTS 21u
+
+extern const struct iow_errno iow_shortage[IOW_SHORTAGES];
+extern const struct iow_errno iow_environment[IOW_ENVIRONMENTS];
+bool iow_is_shortage(int value);
+
+/* The engine's records of the slot kinds in `kinds` whose completion
+ * counts: a record with SKIP_SUCCESS completes only when it fails, so a
+ * setup chain's errno lands on its last record. Each is made to fail in the
+ * kernel before it runs (IOW_FAIL_CHAINED): a RECV takes no buffer, a SEND
+ * moves no byte, a SOCKET makes no descriptor. Some fail only once they ran
+ * (IOW_FAIL), as Linux would have them:
+ *
+ * - the teardown's records (slot kind SHUTDOWN: CANCEL, SHUTDOWN, CLOSE):
+ *   Linux closes a descriptor whatever close returns, and a teardown whose
+ *   CANCEL and SHUTDOWN both never ran leaves its link closing for good
+ *   (open/link-teardown-refused);
+ * - an ACCEPT's ECONNABORTED: it says that a connection left the backlog,
+ *   and is re-armed at once (io/link.md), so it fails a real accept.
+ *
+ * A RECV's ENOBUFS says that the provided-buffer ring is empty: the link
+ * waits for the pool, and re-arms at once when the pool holds buffers, so
+ * the hook can't give it without a ring that is empty. RECVs are left out
+ * of that errno's rules. */
+#define IOW_KIND(k) (1u << (k))
+/* The link module's records, the listeners' and the slot clears'. The
+ * store's and the snapshot module's keep their own classes, and PROVIDE
+ * stays fatal. */
+#define IOW_LINK_KINDS                                                         \
+    (IOW_KIND(VSR_IO_SLOT_LISTEN) | IOW_KIND(VSR_IO_SLOT_CONNECT) |            \
+     IOW_KIND(VSR_IO_SLOT_RECV) | IOW_KIND(VSR_IO_SLOT_SEND) |                 \
+     IOW_KIND(VSR_IO_SLOT_SHUTDOWN) | IOW_KIND(VSR_IO_SLOT_FILES))
+
+struct iow_kinds {
+    uint32_t kinds; /* IOW_KIND bits; the test may change them while its
+                       rules stand. */
+    int error;      /* Positive. */
+    uint64_t hits[VSR_IO_SLOT_KINDS]; /* Records the rules marked. */
+    uint64_t accepts;                 /* ACCEPTs among them. */
+};
+
+/* Two rules on n, over k (which must outlive them): one fails the matched
+ * records in the kernel, the other once they ran, as above, each with
+ * -error for `count` records. k counts what they mark. */
+void iow_fail_kinds(struct iow_node *n, struct iow_kinds *k, uint32_t kinds,
+                    int error, uint32_t count);
 
 /* Oracles: the digest history of every cluster, the exactly-once reply
  * table and the held images are checked as ops arrive; these check the
