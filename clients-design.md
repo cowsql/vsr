@@ -95,7 +95,10 @@ becomes `IOC_CLIENTS + IOC_INCARNATIONS`, 8 + 16.
   up (`iow_submit_request`); otherwise it is lost. `VSR_NO_REPLICA` sends
   to a drawn member that is up. One send in 16 is lost; one in 16 also goes
   to another drawn member that is up; one reply in 16 is lost. The
-  library's deadlines bring the retries. Replies are queued, with their
+  library's deadlines bring the retries. A member whose engine has a quarter
+  of its `events` waiting takes nothing from the programs, so their sends are
+  lost: the world's loop can otherwise hold a COMPLETE behind a request that
+  waits for it (open/run-loop-completion-behind-requests). Replies are queued, with their
   arrival time, as the `iow.reply` hook sees them, and fed to the library
   between rounds, never inside the hook.
 - **Reads**: a program has at most one read open. It draws linearizable or
@@ -108,8 +111,9 @@ becomes `IOC_CLIENTS + IOC_INCARNATIONS`, 8 + 16.
   BUSY, NEW_EPOCH, TIMEOUT), on a crash of its member or of the program, or
   after 32 view timeouts with no answer. A read never answered constrains
   nothing.
-- **A program crash with saved state** drops the arena and every queued
-  reply; a new arena imports the saved image. Each DETACHED lane is resumed
+- **A program crash with saved state** drops the arena, every queued reply
+  and every reply still to come to what the dead process sent, as on a closed
+  connection; a new arena imports the saved image. Each DETACHED lane is resumed
   with its saved body three times in four, and otherwise queried
   (`vsr_client_query`, `iow_client_query`). A query's IGNORE leads to a
   resume next. An open operation stays the same operation in the history.
@@ -187,7 +191,9 @@ seeded generator.
   the program's minute on one core.
 - The route bug (open/decide-route-compares-older-entry) is fixed first, by
   its own change. The clients family puts it back once and reports the
-  first seed that finds it (I8, INVALID), trying at most 200 seeds.
+  first seed that finds it (I8, INVALID), trying at most 200 seeds. As built,
+  no seed from 1 to 200 of profile 268 finds it;
+  `tests/regression/matching_retry_after_eviction` scripts it.
 - A failing seed the family meets on a product bug becomes an open record
   (docs/design/README.md "Open problems"). Nobody searches for more.
 
