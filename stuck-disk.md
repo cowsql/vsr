@@ -236,7 +236,11 @@ flight, or one that waits out a failure. Cold loads keep their FIFO order among
 themselves, and still at most one cold read is in flight. A load resolved hot
 whose records left the ring before it is built waits in the cold order like
 any cold load. The core matches each completion by operation ID and relies on
-no order between LOADs.
+no order between LOADs. As built (decisions/hot-loads-pass-cold-reads): no cold
+read goes out while the first cold load, already read, waits for a lease (the
+behaviour before, kept); a cold read may go out while a hot load ahead of it
+waits for a slab; the reads' failure delay ends only on a successful read or
+when the load whose read failed ends, not when a hot load passes it.
 
 Why: the core loads a client's record for every request and log entries for
 every lagging peer; with the records in memory none of that needs the disk.
@@ -290,8 +294,13 @@ check").
 - New decisions, one per rule, written by the change that builds it:
   `decisions/stuck-disk-stands-aside` (2.1 to 2.3),
   `decisions/messages-dropped-not-refused` (2.4),
-  `decisions/view-called-by-quorum` (2.6), and an amendment of
-  `decisions/hot-load-copies` or a new record for section 3.
+  `decisions/view-called-by-quorum` (2.6), and for section 3 the new
+  `decisions/hot-loads-pass-cold-reads` (written; `hot-load-copies` changed by
+  one sentence).
+- Section 3's change already narrowed open/store-failing-read-churns-views to
+  the core's part, and narrowed the "Known limits" of docs/design/io/store.md
+  to "a cold read that fails for longer than the view timeout holds the cold
+  loads, and upsets the whole group"; the standing-aside change closes both.
 - Rejected, for the decisions' `Rejected:` lines:
   - Standing aside by moving to the next view: that needs a stored hard state,
     which a member that can't store doesn't have.
