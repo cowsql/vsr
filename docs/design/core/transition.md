@@ -313,9 +313,11 @@ Receiving:
   One of the replica's own view whose log lacks the entry at the committed
   floor is never selected: the view has committed more since it was made, and
   a later COMMIT overtook it. A NORMAL replica owes a PREPARE_OK for it; any
-  other drops it and keeps its catch-up. Otherwise the backup enters the view
-  if needed and selects the offer with goal `TARGET_BACKUP`, unless a transfer
-  is already running in that view.
+  other drops it and keeps its catch-up. The replica doesn't check that the
+  floor is of this view: a view's log starts with every entry committed before
+  it, and a log that broke this would be dropped too, not latched as a failure.
+  Otherwise the backup enters the view if needed and selects the offer with
+  goal `TARGET_BACKUP`, unless a transfer is already running in that view.
 - After the transfer the backup sends PREPARE_OK for `stable_end - 1`
   (`ack_pending`).
 
