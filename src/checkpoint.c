@@ -390,6 +390,7 @@ bool vsr_checkpoint_recover(struct vsr *v, const struct vsr_checkpoint *object,
     checkpoint->slots[index].durable = true;
     checkpoint->published = index;
     v->status.checkpoint_op = object->op;
+    vsr_protocol_checkpoint_published(v);
     checkpoint->advertise = role == VSR_MEMBER_FULL;
     checkpoint->advertise_cursor = 0;
     if (role == VSR_MEMBER_FULL) {
@@ -845,6 +846,7 @@ static bool publication_poll(struct vsr *v)
         return false;
     checkpoint->published = checkpoint->candidate;
     v->status.checkpoint_op = slot->checkpoint.op;
+    vsr_protocol_checkpoint_published(v);
     /* An anchor this one reached can no longer be published, and would keep
      * every newer advertisement from replacing it. */
     if (checkpoint->remote_present &&
@@ -1175,6 +1177,7 @@ void vsr_checkpoint_complete(struct vsr *v, struct vsr_operation *operation,
             /* After a failed fsync the system has discarded what it couldn't
              * write, so that a second one of this image would prove nothing. */
             checkpoint->slots[checkpoint->candidate].lost = true;
+            vsr_protocol_checkpoint_failed(v);
             finish_failed(v, event->status);
             return;
         }
@@ -1194,6 +1197,8 @@ void vsr_checkpoint_complete(struct vsr *v, struct vsr_operation *operation,
         if (event->status != VSR_IO_OK) {
             if (!slot->local && checkpoint->candidate != checkpoint->published)
                 release_slot(v, checkpoint->candidate);
+            if (operation->tag == CHECKPOINT_CAPTURE)
+                vsr_protocol_checkpoint_failed(v);
             finish_failed(v, event->status);
             return;
         }

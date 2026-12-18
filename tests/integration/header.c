@@ -39,6 +39,7 @@ CHECK_LAYOUT(sizeof(struct vsr_member) == 16, member_is_16_bytes);
 CHECK_LAYOUT(sizeof(struct vsr_client_record) == 64, client_record_is_64_bytes);
 CHECK_LAYOUT(sizeof(struct vsr_read_barrier) == 24, read_barrier_is_24_bytes);
 CHECK_LAYOUT(sizeof(struct vsr_failure) == 24, failure_is_24_bytes);
+CHECK_LAYOUT(sizeof(struct vsr_status) == 128, status_is_128_bytes);
 CHECK_LAYOUT(sizeof(struct vsr_check_epoch) == 8, epoch_target_is_8_bytes);
 CHECK_LAYOUT(offsetof(struct vsr_event, data) == 16, event_body_offset);
 CHECK_LAYOUT(offsetof(struct vsr_op, data) == 16, operation_body_offset);
