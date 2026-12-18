@@ -399,7 +399,9 @@ batches, and the `PROVIDE` record. A smaller one, or `now_ns` at or above
 Each step stops when the batch or a table is full, and leaves the rest
 queued. `*deadline_ns` is the earliest of the deadline set and every
 replica's first deferred completion, or `io->now` when the batch filled,
-so the loop comes straight back.
+so the loop comes straight back. It is also `io->now` while a stream waits for
+nothing but the next poll, which ends it: a close made after the poll, from the
+step hook say, leaves no slot or deadline that would bring the loop back.
 
 ### Leases
 

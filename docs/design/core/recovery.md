@@ -1,0 +1,134 @@
+# Quorum recovery and boot restore
+
+Covers: nothing; [transition.md](transition.md) covers the module's files and links this doc.
+Contract: `include/vsr.h`; docs/protocol.md "Restart and persistence", "Messages from before a crash", "Epoch handoff and witnesses"
+Tests: `tests/integration/view_change_edges.c`, `tests/integration/full_log.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/admitted_recovery.c`, `tests/regression/witness_recovery.c`, `tests/regression/restart_without_refill.c`
+
+## Purpose
+
+This doc says how the transition module brings a restarted replica back:
+
+- quorum recovery, after state loss or a replicated-mode restart, which asks
+  the other members for the group's history;
+- boot restore, which brings a durable restart back to the state its hard
+  state records.
+
+[transition.md](transition.md) holds the rest of the module: its numbered
+invariants, its state and how it is driven, the other rounds, the stored and
+wire forms, the edges, the failure handling and what each test proves.
+
+## How it works
+
+### Recovery
+
+`begin_recovery` starts a round with a fresh nonce, sets
+`VSR_STATE_RECOVERING`, sets `quorum_recovery`, and marks the hard state dirty.
+It has no election timer.
+
+The replica also keeps the highest view that a response has told it of. That
+starts at zero, not at the replica's own view, and outlives the round: only
+entering an epoch clears it.
+
+- **Requests.** `recovery_poll` sends RECOVERY to each other member, one
+  per poll, and resends on the retry timer. A round that follows a failed
+  selection waits first ([transfer.md](transfer.md) "Restarting selection").
+- **Answering.** A ready NORMAL member (`vsr_protocol_ready`) records the
+  request's nonce, a later request from the same peer replacing it, and
+  answers in `recover_response_poll`, one reply per poll: the primary with
+  a current offer and number `log_end - 1` (it waits while it can make no
+  offer), others with no state and number `stable_end - 1`. A reply is sent
+  once; a round reset drops replies not yet sent, and the requester's retry
+  asks again.
+- **Responses.** A response counts if it echoes the nonce, is from a view no
+  lower than the highest told and than `last_normal_view`, carries state exactly
+  when it comes from that view's primary, and its offer is compatible and in that
+  view. It may be from below the replica's own view, which the replica may have
+  called alone
+  ([decisions/recovery-takes-the-told-view](../decisions/recovery-takes-the-told-view.md)).
+  A response that raises the highest view told restarts the recovery with a new
+  nonce if others were already counted, so counted responses all share one view.
+  It also does if it is from above the replica's own view, which the replica then
+  adopts at once with its primary.
+- **Selection.** With `q` responses from other members, the primary of the
+  highest view told among them and its offer the best, the replica selects with
+  goal `TARGET_RECOVERY` and `rebuild` set. If that view is below its own, it
+  first takes that view and its primary and marks the hard state dirty. Until
+  then it keeps the stored view, which may fence a vote. A replica that is itself
+  the primary of the highest view told waits until its peers move to another view.
+- **Witness.** When the offer has a checkpoint and the current group names
+  the replica as a witness, it selects only once the numbers of `f + 1` full
+  members' counted responses, the primary's among them, reach the
+  checkpoint's op. Until then the round stays open, the retry timer asks
+  every member again, and a later response replaces its sender's number.
+
+On completion the replica clears `quorum_recovery`, and the NORMAL record it
+stores for that already says that nothing is owed. If the epoch is
+TRANSFERRING it hands the installation to the epoch module, as an epoch
+transfer does; otherwise it becomes NORMAL and acknowledges.
+
+A recovery whose replay ends with an uncommitted RECONFIGURE of the current
+epoch at the log's end (`proposed_boundary`) does not complete: the replica may
+have voted in the epoch that entry starts (docs/protocol.md "Epoch handoff and
+witnesses"). It stays RECOVERING, still owed the recovery, and restarts its
+selection as after a failure, whether or not it is a member of the
+next group. It leaves either through the epoch module, once it learns that the
+boundary committed, or by completing a round whose history no longer holds the
+entry.
+
+If the recovered history shows that boundary committed, the replay phase waits
+without starting another round: it stores no NORMAL record and keeps
+`quorum_recovery`. Commit notification reaches the entry, the epoch module enters
+the next epoch, and the recovery starts again there. A full member can't get past
+the phase anyway, because it must apply the entry first. A witness applies nothing,
+so the rule is what holds it.
+
+### Boot restore
+
+`vsr_transition_boot_loaded` runs once a store is recovered:
+
+1. A recovered checkpoint is handed to `vsr_checkpoint_recover`, which
+   starts its install on a full member; refusal fails the replica.
+2. RETIRED stays RETIRED, with replay off.
+3. `quorum_recovery` is set under replicated durability, or when the record
+   says that a recovery is owed.
+4. A learner in a STEADY epoch starts a warm-up; a learner in an unfinished
+   installation restores toward TRANSITIONING. Either keeps what step 3 set.
+   This comes before step 5 because a learner's WARMING state is recorded as
+   a RECOVERING hard state (`vsr_protocol_hard`).
+5. Replicated durability, or a RECOVERING record, starts quorum recovery.
+6. Otherwise boot restore runs toward the recorded state, with replay on.
+
+`vsr_transition_boot_missing` runs when there is no store and marks the
+identity and hard state for writing. A RECOVER start sets `quorum_recovery`,
+a JOIN start doesn't. A seed epoch above zero instead
+starts the hinted warm-up (see [transfer.md](transfer.md) "Discovery,
+catch-up and warming"), writing nothing yet; a JOIN start or a replica
+absent from its seed starts a warm-up; any other member starts quorum
+recovery.
+
+`boot_restore_poll` first starts the snapshot install when no checkpoint
+was recovered (`vsr_checkpoint_adopt` with none: genesis on a full member,
+nothing on a witness). It waits for the checkpoint module, application and
+results to be idle, the adoption to have succeeded, and a full member's
+application and stored client results to reach `applied_needed`. If the host has
+no room for another entry, it then waits until a checkpoint of what is applied is
+published, or room is reported
+(decisions/full-log-takes-a-checkpoint). It loads
+the last log entry when an uncommitted suffix's tail is not cached, then
+sets `warmed`, turns replay off and enters the recorded state: NORMAL,
+VIEW_CHANGE in the recorded view, or TRANSITIONING.
+
+`applied_needed` is `stable_commit`, except for a replica that is not a
+full member of the current group but is a witness there or was a full
+member of the previous group: it needs only through the epoch boundary.
+
+## Known limits
+
+- A recovering replica that is the primary of the highest view its peers
+  report waits, with no timer of its own, until they move to another view.
+- A witness that lost its state stays RECOVERING while fewer than `f + 1`
+  full members can answer that they hold the checkpoint's prefix
+  (decisions/witness-recovers-after-full-members).
+- With `f = 0` a replica that lost its state cannot recover: `n`
+  responses from `n - 1` peers never form ([model.md](../model.md)
+  "Replication and recovery").
