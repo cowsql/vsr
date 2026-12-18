@@ -111,7 +111,6 @@ struct selected_target {
     bool snapshot_started;
     bool snapshot_adopted;
     bool rebuild;
-    bool starved; /* The entries from next on replace local ones. */
 };
 
 /* Unanswered chunk fetches after which a transfer that may choose its donor
@@ -133,6 +132,8 @@ struct vsr_transition {
     struct vsr_nonce view_nonce;
     uint64_t best_source;
     uint64_t committed_floor;
+    /* The highest view of this epoch that a RECOVERY_RESPONSE told this run of,
+     * zero before any did. It outlives the round. */
     uint64_t highest_view;
     uint64_t retry_at;
     uint64_t election_at;
@@ -507,6 +508,16 @@ static void clear_target(struct vsr *v)
     target->entries_lease = target->lease = target->offer = VSR_INDEX_NONE;
 }
 
+/* The committed floor takes in what this replica itself knows committed. */
+static void raise_floor(struct vsr *v)
+{
+    struct vsr_transition *t = transition(v);
+    if (t->committed_floor < vsr_protocol(v)->desired_commit)
+        t->committed_floor = vsr_protocol(v)->desired_commit;
+    if (t->committed_floor < v->status.committed)
+        t->committed_floor = v->status.committed;
+}
+
 static void reset_round(struct vsr *v)
 {
     struct vsr_transition *t = transition(v);
@@ -524,10 +535,7 @@ static void reset_round(struct vsr *v)
     t->start_pending = false;
     t->ack_pending = false;
     t->warm_at = VSR_NO_DEADLINE;
-    if (t->committed_floor < vsr_protocol(v)->desired_commit)
-        t->committed_floor = vsr_protocol(v)->desired_commit;
-    if (t->committed_floor < v->status.committed)
-        t->committed_floor = v->status.committed;
+    raise_floor(v);
 }
 
 static void enter_view(struct vsr *v, uint64_t view)
@@ -670,7 +678,6 @@ static void begin_recovery(struct vsr *v)
     t->enabled = true;
     t->round = ROUND_RECOVERY;
     t->quorum_recovery = true;
-    t->highest_view = v->status.view;
     v->status.state = VSR_STATE_RECOVERING;
     p->hard_dirty = true;
     t->retry_at = v->time_set ? v->now : VSR_NO_DEADLINE;
@@ -1081,24 +1088,24 @@ static bool append_chunk(struct vsr *v)
         return false;
     target->sequence = 0;
     uint32_t count = target->entry_count - target->append_offset;
+    const struct vsr_entry *entries =
+        count != 0 ? target->entries + target->append_offset : NULL;
+    const bool replace = count != 0 && entries[0].op < p->written_end;
     /* Only what fits is taken; the rest is fetched again once there is room. An
      * entry that replaces one takes room too, since only the host knows when
-     * the one it replaces gives any back. */
+     * the one it replaces gives any back. With room for none, the TRUNCATE
+     * goes alone: the host counts the replaced entries until they are gone, and
+     * may report no room before that (decisions/transfer-keeps-suffix). */
     while (count != 0 && !vsr_protocol_entry_room(v, count))
         count--;
-    target->starved =
-        count == 0 && target->append_offset != target->entry_count;
     const uint32_t taken = target->append_offset + count;
     uint64_t next = target->next + taken;
-    if (count != 0) {
-        const struct vsr_entry *entries =
-            target->entries + target->append_offset;
+    if (count != 0 || replace) {
         if (entries[0].op > p->written_end ||
             entries[0].op <= p->stable_commit) {
             vsr_fail(v, VSR_FAILURE_INVARIANT, NULL, VSR_IO_OK);
             return true;
         }
-        bool replace = entries[0].op < p->written_end;
         struct vsr_hard_state hard;
         vsr_protocol_hard(v, &hard);
         uint64_t committed = target->state.committed;
@@ -1108,14 +1115,19 @@ static bool append_chunk(struct vsr *v)
             committed = p->stable_commit;
         hard.committed = committed;
         vsr_transition_hard(v, &hard);
-        struct vsr_change changes[3] = {
-            {VSR_STORE_TRUNCATE, 0, entries[0].op, NULL},
-            {VSR_STORE_APPEND, count, entries[0].op, entries},
-            {VSR_STORE_HARD_STATE, 1, 0, &hard},
-        };
+        struct vsr_change changes[3];
+        uint32_t changed = 0;
+        if (replace)
+            changes[changed++] =
+                (struct vsr_change){VSR_STORE_TRUNCATE, 0, entries[0].op, NULL};
+        if (count != 0)
+            changes[changed++] = (struct vsr_change){VSR_STORE_APPEND, count,
+                                                     entries[0].op, entries};
+        changes[changed++] =
+            (struct vsr_change){VSR_STORE_HARD_STATE, 1, 0, &hard};
         uint64_t sequence;
-        if (!vsr_protocol_store(v, changes + (replace ? 0 : 1), replace ? 3 : 2,
-                                &target->entries_lease, 1, next, committed, 0,
+        if (!vsr_protocol_store(v, changes, changed, &target->entries_lease,
+                                count != 0 ? 1 : 0, next, committed, 0,
                                 &sequence))
             return false;
         if (replace)
@@ -1162,12 +1174,13 @@ static bool drain_phase(struct vsr *v)
      * would then advertise an incomplete log with its previous last normal
      * view. The divergent uncommitted tail goes in two places instead:
      * append_chunk replaces the suffix from the first differing uncommitted
-     * entry in one TRUNCATE+APPEND transaction, and fetch_phase truncates
-     * whatever extends past the selected log end once the fetch cursor
-     * reaches it. A RESTORE issued by snapshot_phase precedes both, so the
-     * suffix it retains is validated by that same comparison; the retained
-     * entries below the fetch cursor are committed or covered by an anchor
-     * this replica holds and are never divergent. */
+     * entry in one TRUNCATE+APPEND transaction, or by the TRUNCATE alone
+     * without room for that entry, and fetch_phase truncates whatever extends
+     * past the selected log end once the fetch cursor reaches it. A RESTORE
+     * issued by snapshot_phase precedes both, so the suffix it retains is
+     * validated by that same comparison; the retained entries
+     * below the fetch cursor are committed or covered by an anchor this
+     * replica holds and are never divergent. */
     target->phase = TARGET_SNAPSHOT;
     return true;
 }
@@ -1329,8 +1342,7 @@ static bool target_starves(const struct vsr *v)
     return target->active && target->phase == TARGET_FETCH &&
            (target->sequence == 0 || p->safe_sequence >= target->sequence) &&
            target->next < target->state.log_end &&
-           (target->starved || target->next >= p->written_end) &&
-           vsr_protocol_short(v);
+           target->next >= p->written_end && vsr_protocol_short(v);
 }
 
 /* Whether a transfer that doesn't fit still applies what it has proven. Only a
@@ -1449,7 +1461,6 @@ static bool fetch_phase(struct vsr *v)
         return false;
     if (target_starves(v))
         return starve(v);
-    target->starved = false;
     target->room_at = VSR_NO_DEADLINE;
     if (target->waiting && !expired(v, target->retry_at))
         return false;
@@ -1828,6 +1839,14 @@ static bool recovery_poll(struct vsr *v)
         t->peers[index].recovered && t->best_present &&
         t->best_source == primary && t->best.view == t->highest_view &&
         prefix_held(v, t->best.checkpoint)) {
+        /* q members answered from below the stored view, so no vote cast there
+         * before the crash can count any more. */
+        if (t->highest_view < v->status.view) {
+            v->status.view = t->highest_view;
+            v->status.primary = primary;
+            p->hard_dirty = true;
+            vsr_changed(v);
+        }
         select_best(v, TARGET_RECOVERY, true);
         return true;
     }
@@ -2151,6 +2170,9 @@ static void receive_discovery(struct vsr *v, const struct vsr_message *message,
     }
 }
 
+/* Every response counted in a round is from the highest view told. That may be
+ * below the stored view, which this replica may have called alone, but not below
+ * its last normal view, which was established. */
 static void receive_recovery_response(struct vsr *v,
                                       const struct vsr_message *message,
                                       uint32_t sender, uint32_t lease)
@@ -2160,7 +2182,7 @@ static void receive_recovery_response(struct vsr *v,
     const struct vsr_recovery *response = message->body;
     if (t->round != ROUND_RECOVERY || t->target.active ||
         !vsr_nonce_equal(response->nonce, t->recovery_nonce) ||
-        message->view < v->status.view)
+        message->view < t->highest_view || message->view < p->last_normal_view)
         return;
     uint64_t primary = vsr_primary(&p->current, message->view);
     if ((message->from == primary) != (response->state != NULL))
@@ -2171,10 +2193,18 @@ static void receive_recovery_response(struct vsr *v,
          response->state->last_normal_view != message->view))
         return;
     if (message->view > t->highest_view) {
-        v->status.view = message->view;
-        v->status.primary = primary;
-        begin_recovery(v);
-        return;
+        bool restart = message->view > v->status.view;
+        for (uint32_t i = 0; i < p->current.count; i++)
+            restart |= t->peers[i].recovered;
+        t->highest_view = message->view;
+        if (message->view > v->status.view) {
+            v->status.view = message->view;
+            v->status.primary = primary;
+        }
+        if (restart) {
+            begin_recovery(v);
+            return;
+        }
     }
     t->peers[sender].recovered = true;
     t->peers[sender].stored = message->number;
@@ -2193,7 +2223,9 @@ static void receive_start_view_change(struct vsr *v,
         v->status.state == VSR_STATE_WARMING ||
         p->epoch.phase == VSR_EPOCH_TRANSFERRING)
         return;
-    if (message->view > v->status.view || t->round == ROUND_CATCHUP)
+    /* A call for its own view leaves a catch-up alone: that view has a primary
+     * already, and if it is gone the catch-up's election timer runs out. */
+    if (message->view > v->status.view)
         enter_view(v, message->view);
     if (t->round != ROUND_VIEW || t->target.active)
         return;
@@ -2245,6 +2277,16 @@ static void receive_start_view(struct vsr *v, const struct vsr_message *message,
         state->log_end <= p->stable_end &&
         state->committed <= p->stable_commit) {
         t->ack_pending = true;
+        return;
+    }
+    /* The view has committed more since its primary made this offer: a COMMIT
+     * overtook it. A NORMAL replica acknowledges what it holds; any other goes
+     * on with the round that will bring it the rest. */
+    raise_floor(v);
+    if (message->view == v->status.view &&
+        state->log_end <= t->committed_floor) {
+        if (v->status.state == VSR_STATE_NORMAL)
+            t->ack_pending = true;
         return;
     }
     if (message->view > v->status.view)
@@ -2756,6 +2798,11 @@ bool vsr_transition_storing(const struct vsr *v)
     return target->active &&
            (target->phase == TARGET_COMPARE || target->phase == TARGET_APPEND ||
             target->compare_id != 0);
+}
+
+bool vsr_transition_starves(const struct vsr *v)
+{
+    return target_starves(v);
 }
 
 bool vsr_transition_recovery_owed(const struct vsr *v)

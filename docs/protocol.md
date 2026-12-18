@@ -143,8 +143,9 @@ the log end prevents further old-epoch proposals, including internal NOOPs.
 While such a RECONFIGURE is pending, the primary answers every new request
 with BUSY. If log selection discards an uncommitted reconfiguration, ordinary
 proposals can resume. Once it commits, the old epoch accepts no further
-entries. A request whose uncommitted entry log selection discards is answered
-with NOT_PRIMARY, so its client retries it at the current primary.
+entries. A request whose uncommitted entry log selection or a restored
+checkpoint discards is answered with NOT_PRIMARY, so its client retries it at
+the current primary.
 
 ## Restart and persistence
 
@@ -192,6 +193,13 @@ op the sender has stored; the highest-view primary supplies the authoritative
 complete log offer. Responses from different epochs are never combined. A newly learned
 view or epoch invalidates incompatible responses and restarts validation.
 
+The view that a recovering member stored refuses no response: the member may
+have called that view alone, while its group stayed below. It recovers in the
+highest view that its run is told of, even one below the stored view, and takes
+a lower view only once it holds `q` responses from it. A response from below its
+last normal view doesn't count, since that view was established ("Messages from
+before a crash").
+
 The recovering member installs the selected checkpoint/log and restores client
 and application state before participation. If its log holds the entry that the
 checkpoint closes with, it may rebuild from its own older checkpoint and log. A recovering would-be primary
@@ -238,7 +246,8 @@ run completes a quorum that the later run does not support.
 
 **A view is established.** Let a primary select in view `v`, and let `T` be the
 moment it drew that round's nonce. Each voter had called before `T` and voted
-after it, in the same run, and a run never lowers its view. So at `T` the `q`
+after it, in the same run, and a run that takes part never lowers its view: only
+a recovery does, before it completes. So at `T` the `q`
 voters were in view `v` together, and at most `n - q = f` members were below it.
 From then on that set only shrinks. A member outside it that loses its state
 needs `q` answers made after its restart; since `q > f`, one of them comes from a
@@ -253,10 +262,20 @@ at some time, not all at once: with five members, one can vote, crash, recover
 below the view from the three others, and help commit there before the last of them
 votes.
 
+**A view that a member stored.** A member may have stored view `v`, because it
+called `v` or voted in it, and recover after a crash from `q` members that answer
+from below `v`. Then no vote of its earlier run counts in a round of `v`, neither
+before nor later. If one did, the moment `T` of that round would precede the vote,
+and so the crash, and from `T` on at most `f` members would be below `v`. But `q`
+members answered from below it after the restart, and `q > f`. Fewer answers prove
+nothing, so until it holds `q` of them the member keeps the view it stored. Its
+last normal view is different: that view was established, so no quorum answers
+from below it, and the member refuses a response that does.
+
 **DO_VIEW_CHANGE.** The history selected for `v` holds every entry that `q`
 members ever acknowledged in a lower view `w`. Some voter `X` is among them. It
-acknowledged before it called, because from its call on it was never again below
-`v`. From that acknowledgment to its vote, each history `X` held was of view `w`
+acknowledged before the run that voted called, because from that call on it was
+never again below `v`. From that acknowledgment to its vote, each history `X` held was of view `w`
 or a higher one: its own log, one it installed, or one it recovered, and `w` was
 established before `X` acknowledged in it. A history of view `w` that `X`
 recovered was sent after the restart by the primary of `w`, which had the entry

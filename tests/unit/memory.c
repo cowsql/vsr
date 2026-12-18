@@ -266,6 +266,9 @@ static void test_storage_rejects_regressions(void)
     hard.last_normal_view = 1;
     CHECK(mem_store_submit(store, &transaction) == VSR_IO_CORRUPT);
     CHECK(mem_store_recovered(store, 2)->hard.view == 2);
+    /* Nor does a RECOVERING record go below the last normal view. */
+    hard.state = VSR_HARD_RECOVERING;
+    CHECK(mem_store_submit(store, &transaction) == VSR_IO_CORRUPT);
     {
         const struct vsr_member replacement_member = {9, VSR_MEMBER_FULL, 0};
         const struct vsr_membership replacement = {0, &replacement_member, 1,
@@ -278,6 +281,29 @@ static void test_storage_rejects_regressions(void)
         hard.epoch = &replacement_epoch;
         CHECK(mem_store_submit(store, &transaction) == VSR_IO_CORRUPT);
     }
+    mem_store_destroy(store);
+}
+
+/* A view that was stored but never normal falls in a RECOVERING record only. */
+static void test_recovery_lowers_view(void)
+{
+    struct mem_store *store = mem_store_create();
+    struct vsr_hard_state hard = hard_state(0);
+    const struct vsr_change change = {VSR_STORE_HARD_STATE, 1, 0, &hard};
+    struct vsr_store transaction = {2, &change, 1, 0};
+    initialize(store);
+    hard.state = VSR_HARD_RECOVERING;
+    hard.view = 2;
+    hard.last_normal_view = 1;
+    CHECK(mem_store_submit(store, &transaction) == VSR_IO_OK);
+    transaction.sequence = 3;
+    hard.view = 1;
+    hard.state = VSR_HARD_NORMAL;
+    CHECK(mem_store_submit(store, &transaction) == VSR_IO_CORRUPT);
+    hard.state = VSR_HARD_VIEW_CHANGE;
+    CHECK(mem_store_submit(store, &transaction) == VSR_IO_CORRUPT);
+    hard.state = VSR_HARD_RECOVERING;
+    CHECK(mem_store_submit(store, &transaction) == VSR_IO_OK);
     mem_store_destroy(store);
 }
 
@@ -341,6 +367,7 @@ int main(void)
     test_atomicity_and_indexes();
     test_checkpoint_restore_suffix();
     test_storage_rejects_regressions();
+    test_recovery_lowers_view();
     test_conflicting_client_result();
     test_witness_remote_restore();
     return 0;

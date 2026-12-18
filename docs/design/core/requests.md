@@ -2,7 +2,7 @@
 
 Covers: nothing; [replication.md](replication.md) covers the module's files and links this doc.
 Contract: `include/vsr.h`; docs/design/model.md "Client and read semantics"; docs/vsr-api.md "Requests, replies, and reads"
-Tests: `tests/integration/clients.c`, `tests/integration/room.c`, `tests/integration/replication.c`, `tests/regression/reply_restore.c`, `tests/regression/restore_client_load.c`, `tests/regression/view_change_minimum.c`, `tests/regression/restart_without_refill.c`, `tests/regression/matching_retry_after_eviction.c`
+Tests: `tests/integration/clients.c`, `tests/integration/room.c`, `tests/integration/replication.c`, `tests/regression/reply_restore.c`, `tests/regression/restore_client_load.c`, `tests/regression/view_change_minimum.c`, `tests/regression/restart_without_refill.c`, `tests/regression/matching_retry_after_eviction.c`, `tests/regression/covered_request_route.c`, `tests/regression/limit_from_deposed_primary.c`
 
 ## Purpose
 
@@ -99,18 +99,39 @@ replies, and reads"), checked in this order:
 3. a known pending match waits, or replies INVALID if its contents differ,
    or BUSY while the primary waits for its disk or its quorum;
 4. a known request newer than the completed one replies BUSY;
-5. the epoch, primary, RECONFIGURE target, boundary and CHECK_EPOCH target
+5. the epoch and primary checks; then NOT_PRIMARY if the route gave up its
+   request; then the RECONFIGURE target, boundary and CHECK_EPOCH target
    checks;
-6. a client with no known request at all replies LIMIT when the host's
-   CLIENT_ROOM has no place for another, whatever the request's type;
-7. BUSY while the primary waits for its disk or its quorum;
+6. BUSY while the primary waits for its disk or its quorum;
+7. a client with no known request at all replies LIMIT when the host's
+   CLIENT_ROOM has no place for another, whatever the request's type, once the
+   primary has confirmed its view;
 8. a new proposal, which waits in DECIDE while there is no room for an entry.
 
-Rule 6 subtracts the new clients proposed and not yet emitted
+A route that gave up its request (WAIT, below) has no body left to propose. It
+gets to rule 5 when a restored checkpoint covers its op with another entry, so
+its proposal was discarded. It is answered like the waiting routes of entries
+that a transfer replaces, and the client sends the request again. No rule reads
+the body of such a route: rule 3 compares nothing for it.
+
+Rule 7 subtracts the new clients proposed and not yet emitted
 ([replication.md](replication.md) "Room",
 [decisions/host-reports-room](../decisions/host-reports-room.md)). It comes after
 every other refusal, so one of those takes no place. A route that waits for an
 entry's room reserves none either: it is decided again when there is room.
+
+LIMIT is final for the client, and a primary deposed without knowing it may lack
+a request that a later view executed. So the route first waits in DECIDE for a
+round of read probes that starts after it asked ([reads.md](reads.md) "Rounds
+for a LIMIT"). A quorum still in the primary's view then proves that no later
+view was established when the request came, and what earlier views executed is in
+the primary's log or records. The route is then decided again from the start of
+the list, so it is proposed if there is a place by then. A confirmation counts
+only in the view and epoch it was asked in. A route whose round hasn't confirmed
+`view_timeout_ns` after it asked replies BUSY, which is not final. A new attempt
+that joins the route may come after its round started, or after it decided on a
+LIMIT not yet emitted. So the route asks for another round then, but keeps its
+deadline, which repeated attempts can't put off.
 
 Rule 3 compares contents only with a log-cache entry of the route's own
 request number. When the cache holds none, as after an eviction, it compares
@@ -130,9 +151,9 @@ request payload once the append carrying it is stored, cached or not
 
 ## Known limits
 
-- **LIMIT is local knowledge.** A primary deposed without knowing it can answer
-  it to a request executed in a later view
-  ([open/limit-from-deposed-primary](../open/limit-from-deposed-primary.md)).
+- **LIMIT speaks for the moment it is confirmed.** An earlier attempt of the same
+  request that is still in the network then can reach a later primary that has a
+  place for the client, and execute there.
 - **Conflicting retries are caught only while the original is at hand**: a
   route still holding its request, the cached entry, or the client's latest
   entry in the retained log. Completed records keep no body, as the contract

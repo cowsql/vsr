@@ -46,7 +46,9 @@ line and condition.
   position.
 - **H5 Storage shape.** Each STORE is a well-formed transaction on the
   revision before it: appends contiguous, truncation above the commitment,
-  hard state never going back in commitment, view or epoch, a checkpoint
+  hard state never going back in commitment or epoch, nor within an epoch in
+  view, except in a RECOVERING record that stays at or above the last normal
+  view (decisions/recovery-takes-the-told-view), a checkpoint
   at or below the commitment, a client's result never changing. A full
   member publishes, restores or sends a CHECKPOINT only for a snapshot it
   holds durably, under both policies, and recovers only such a one. A

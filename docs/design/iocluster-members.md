@@ -197,8 +197,7 @@ about.
 A failed wait also prints the three configurations and the administrator's
 request. A seed that fails on a recorded defect is that record's: the ones a run
 meets are open/epoch-transfer-needs-normal-donor,
-open/discovery-sources-all-retired, open/recovery-refuses-lower-view,
-open/full-log-keeps-a-stale-tail, open/seeded-recovery-never-installs and
+open/discovery-sources-all-retired, open/seeded-recovery-never-installs and
 open/learner-cannot-prove-it-never-voted. A replica stuck outside the group
 (open/removed-donor-left-behind, open/removed-member-warms-as-learner) breaks no
 oracle: a learner that is never ready is cleared in the end.

@@ -167,7 +167,11 @@ anywhere in the chunk, the matching entries included, sets
 
 An append takes only as many entries as there is room for, those that replace
 local ones included, and drops the rest of the chunk. `next` moves past what it
-stored.
+stored. If there is room for none and the first one replaces a local entry, the
+append stores the TRUNCATE and the hard state alone. The entries it drops no
+longer count in the host's store, whose next number says what that gave back,
+and the fetch goes on from there
+([decisions/transfer-keeps-suffix](../decisions/transfer-keeps-suffix.md)).
 
 **No room.** While the host has no room for another entry and the next ones would
 have to be stored (`target_starves`), the fetch phase asks for nothing
@@ -193,7 +197,10 @@ With nothing to apply or capture either, the log holds only uncommitted
 entries. Between two chunks, with nothing out, the replica stores that tail
 again at the log's end, a piece at a time, so that the slots behind it free
 (decisions/uncommitted-tail-moves); the host then reports room for the entries
-the fetch lacks.
+the fetch lacks. A crash between a TRUNCATE that went alone and the end of that
+move loses the reason for it. So the first move after a start needs no other one
+than this lack of room (`vsr_transition_starves`), and it stores the whole tail
+again.
 
 **The election timer.** A catch-up and a backup's transfer after START_VIEW
 follow a primary that may be healthy, so progress renews their election

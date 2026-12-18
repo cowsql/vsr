@@ -3,6 +3,7 @@
 
 #include "internal.h"
 #include "objects.h"
+#include "reads.h"
 #include "shapes.h"
 
 /* Completion tags are partitioned so extension modules can own their effects. */
@@ -69,6 +70,8 @@ struct vsr_route {
     uint64_t latest;
     uint64_t latest_op;
     uint64_t check_epoch;
+    struct vsr_read_round round; /* Confirms the view before a LIMIT. */
+    uint64_t asked_at;           /* When it first asked for one. */
     uint32_t lease;
     uint32_t result_lease;
     uint32_t state;
@@ -156,6 +159,8 @@ struct vsr_protocol {
     uint64_t move_end;
     /* The last STORE that stored entries, or the start's last sequence. */
     uint64_t entry_sequence;
+    /* The last STORE with a TRUNCATE and no entries, 0 before the first. */
+    uint64_t truncate_sequence;
     uint64_t load_first;
     uint64_t load_end;
     uint64_t cache_stamp;
@@ -190,6 +195,9 @@ struct vsr_protocol {
     bool application_busy;
     bool results_pending;
     bool replay;
+    /* A start from a recovered store whose move hasn't come yet: the store
+     * doesn't say whether truncate_sequence or a move was lost. */
+    bool start_move;
     bool checkpoint_requested;
     bool room_failed;
     bool stopped;
@@ -235,6 +243,9 @@ bool vsr_protocol_store(struct vsr *v, const struct vsr_change *changes,
 bool vsr_protocol_ready(const struct vsr *v);
 bool vsr_protocol_noop(struct vsr *v);
 bool vsr_protocol_nonce(struct vsr *v, struct vsr_nonce *nonce);
+/* Whether a client route waits for this read round, or for an earlier one, to
+ * confirm the view before it answers LIMIT. */
+bool vsr_protocol_awaits(const struct vsr *v, uint64_t round);
 /* Whether count more entries may be accepted now. */
 bool vsr_protocol_entry_room(const struct vsr *v, uint32_t count);
 /* Whether the host reported room and not one entry may be accepted. */

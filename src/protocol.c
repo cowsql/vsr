@@ -808,6 +808,7 @@ bool vsr_protocol_store(struct vsr *v, const struct vsr_change *changes,
     uint64_t appended = 0;
     uint64_t end = p->written_end;
     bool entries = false;
+    bool truncates = false;
     bool restores = false;
     for (uint32_t i = 0; i < count; ++i) {
         if (changes[i].type == VSR_STORE_APPEND) {
@@ -817,6 +818,7 @@ bool vsr_protocol_store(struct vsr *v, const struct vsr_change *changes,
                 appended = changes[i].count;
             entries = true;
         } else if (changes[i].type == VSR_STORE_TRUNCATE) {
+            truncates = true;
             if (changes[i].first < end)
                 end = changes[i].first;
         } else if (changes[i].type == VSR_STORE_TRIM) {
@@ -836,6 +838,8 @@ bool vsr_protocol_store(struct vsr *v, const struct vsr_change *changes,
             hard_issue(v, changes[i].data);
     if (entries)
         p->entry_sequence = p->next_sequence;
+    else if (truncates)
+        p->truncate_sequence = p->next_sequence;
     *sequence = p->next_sequence++;
     *t = (struct vsr_transaction){*sequence,       append_end, committed,
                                   clients_through, begin,      v->now,
@@ -959,6 +963,13 @@ static int request_event(struct vsr *v, const struct vsr_event *event,
                 continue;
             }
             r->route = event->id;
+            /* A round that started before this attempt came says nothing about
+             * it, not even in a LIMIT not yet emitted. The deadline stays the
+             * first attempt's, so that attempts can't put it off. */
+            if (r->round.number != 0)
+                vsr_reads_ask(v, &r->round);
+            if (r->state == VSR_ROUTE_REPLY && r->reply == VSR_REPLY_LIMIT)
+                r->state = VSR_ROUTE_DECIDE;
             return VSR_OK;
         }
         if (!query && r->state != VSR_ROUTE_FREE &&
@@ -1038,6 +1049,57 @@ static bool load_route(struct vsr *v, struct vsr_route *r, uint32_t type)
     return true;
 }
 
+/* view_timeout_ns after since, or after the first TIME for what came before
+ * it; VSR_NO_DEADLINE for a cause that doesn't hold. */
+static uint64_t waiting_onset(const struct vsr *v, uint64_t since)
+{
+    const uint64_t timeout = v->options.view_timeout_ns;
+    if (since == VSR_NO_DEADLINE)
+        return VSR_NO_DEADLINE;
+    if (since < v->origin)
+        since = v->origin;
+    return timeout >= VSR_NO_DEADLINE - since ? VSR_NO_DEADLINE
+                                              : since + timeout;
+}
+
+static bool awaits_round(const struct vsr *v, const struct vsr_route *r)
+{
+    return r->state == VSR_ROUTE_DECIDE &&
+           vsr_reads_round(v, &r->round) == VSR_ROUND_WAITING;
+}
+
+bool vsr_protocol_awaits(const struct vsr *v, uint64_t round)
+{
+    const struct vsr_protocol *p = vsr_protocol_const(v);
+    for (uint32_t i = 0; i < v->options.limits.pending_requests; ++i)
+        if (awaits_round(v, &p->routes[i]) &&
+            p->routes[i].round.number <= round)
+            return true;
+    return false;
+}
+
+/* LIMIT is final for the client, and a primary deposed without knowing it may
+ * lack a request that a later view executed. So the route first waits for a
+ * read round that starts after it asked; a quorum still in this view proves
+ * that no later one was established when the request came. */
+static bool limit_route(struct vsr *v, struct vsr_route *r)
+{
+    switch (vsr_reads_round(v, &r->round)) {
+    case VSR_ROUND_NONE:
+        vsr_reads_ask(v, &r->round);
+        r->asked_at = v->now;
+        return true;
+    case VSR_ROUND_CONFIRMED:
+        route_reply(r, VSR_REPLY_LIMIT);
+        return true;
+    default:
+        if (!v->time_set || waiting_onset(v, r->asked_at) > v->now)
+            return false;
+        route_reply(r, VSR_REPLY_BUSY);
+        return true;
+    }
+}
+
 static bool decide_route(struct vsr *v, struct vsr_route *r)
 {
     struct vsr_protocol *p = vsr_protocol(v);
@@ -1087,6 +1149,9 @@ static bool decide_route(struct vsr *v, struct vsr_route *r)
     }
     r->latest = latest;
     r->latest_op = latest_op;
+    const bool limited = latest == 0 && !another_client(v);
+    if (!limited) /* No LIMIT to confirm, and no deadline to keep. */
+        r->round = (struct vsr_read_round){0};
     if (r->query) {
         r->executed = latest != 0 && latest == r->completed.request.number;
         route_reply(r, latest == 0 ? VSR_REPLY_CLIENT_UNKNOWN
@@ -1105,7 +1170,7 @@ static bool decide_route(struct vsr *v, struct vsr_route *r)
     } else if (latest > number || r->completed.request.number > number) {
         route_reply(r, VSR_REPLY_STALE_REQUEST);
     } else if (latest == number && latest_op != 0) {
-        if (known != NULL) {
+        if (known != NULL && r->lease != VSR_INDEX_NONE) {
             struct vsr_request old = {known->request, known->epoch, known->type,
                                       0, known->body};
             if (!vsr_request_equal(&old, &r->request)) {
@@ -1126,6 +1191,12 @@ static bool decide_route(struct vsr *v, struct vsr_route *r)
     } else if (v->status.state != VSR_STATE_NORMAL ||
                v->status.primary != v->options.replica) {
         route_reply(r, VSR_REPLY_NOT_PRIMARY);
+    } else if (r->lease == VSR_INDEX_NONE) {
+        /* The route gave up its request once the entry was stored, and a
+         * restored checkpoint covers that op with another entry. No body is
+         * left to propose or, in the rules below, to read: the client sends
+         * the request again, as after reject_discarded_routes. */
+        route_reply(r, VSR_REPLY_NOT_PRIMARY);
     } else if (r->request.type == VSR_REQUEST_RECONFIGURE &&
                ((const struct vsr_membership *)r->request.body)->epoch !=
                    v->status.epoch + 1) {
@@ -1138,10 +1209,10 @@ static bool decide_route(struct vsr *v, struct vsr_route *r)
                ((const struct vsr_check_epoch *)r->request.body)->epoch >
                    r->request.epoch) {
         route_reply(r, VSR_REPLY_INVALID);
-    } else if (latest == 0 && !another_client(v)) {
-        route_reply(r, VSR_REPLY_LIMIT);
     } else if (turns_away(v)) {
         route_reply(r, VSR_REPLY_BUSY);
+    } else if (limited) {
+        return limit_route(v, r);
     } else {
         if (!proposal_room(v))
             return false;
@@ -1668,6 +1739,7 @@ static void boot_complete(struct vsr *v, struct vsr_operation *op,
     p->safe_sequence = p->sync_requested = p->sync_completed = r->sequence;
     v->status.stored_sequence = v->status.durable_sequence = r->sequence;
     p->hard_sequence = p->entry_sequence = r->sequence;
+    p->start_move = true;
     p->log_begin = p->readable_begin = r->log_begin;
     p->log_end = p->written_end = p->stable_end = r->log_end;
     p->desired_commit = p->stable_commit = v->status.committed =
@@ -1944,7 +2016,13 @@ static bool reclaim_poll(struct vsr *v)
 
 /* STOREs since the last one that stored entries, before a tail moves: fewer
  * would move it again and again without freeing anything. The reserve's other
- * records pay for the two checkpoints (decisions/uncommitted-tail-moves). */
+ * records pay for the two checkpoints. A TRUNCATE without entries needs none of
+ * them: it leaves the records of those it removed behind the tail, so a move
+ * frees something at once, and the move's own STOREs use it up. Nor does the
+ * first move after a start, which may have lost such a TRUNCATE, but only a
+ * transfer that lacks room for the next entry begins that one: it stores
+ * nothing that would count to 8, and any other replica needn't pay for a move
+ * that a crash cuts short (decisions/uncommitted-tail-moves). */
 enum { MOVE_AFTER = 8 };
 
 /* Whether a piece of a move may go out: every entry is written, no STORE is
@@ -1970,7 +2048,9 @@ static bool move_due(const struct vsr *v)
            !p->results_pending && !vsr_checkpoint_busy(v) &&
            (v->status.role != VSR_MEMBER_FULL ||
             v->status.applied >= p->stable_commit) &&
-           p->next_sequence - 1 - p->entry_sequence >= MOVE_AFTER;
+           (p->truncate_sequence > p->entry_sequence ||
+            (p->start_move && vsr_transition_starves(v)) ||
+            p->next_sequence - 1 - p->entry_sequence >= MOVE_AFTER);
 }
 
 /* A tail that nobody commits moves to the end of the log
@@ -2047,6 +2127,7 @@ static bool move_poll(struct vsr *v)
     *t = (struct vsr_transaction){p->next_sequence, p->written_end, 0,    0, 0,
                                   v->now,           false,          false};
     p->entry_sequence = p->next_sequence++;
+    p->start_move = false;
     p->move_next = first + count;
     vsr_operation_publish(v, op);
     return true;
@@ -2159,19 +2240,6 @@ static bool boundary_possible(const struct vsr *v)
 
 enum { WAITING_KINDS = 4 };
 
-/* view_timeout_ns after since, or after the first TIME for what came before
- * it; VSR_NO_DEADLINE for a cause that doesn't hold. */
-static uint64_t waiting_onset(const struct vsr *v, uint64_t since)
-{
-    const uint64_t timeout = v->options.view_timeout_ns;
-    if (since == VSR_NO_DEADLINE)
-        return VSR_NO_DEADLINE;
-    if (since < v->origin)
-        since = v->origin;
-    return timeout >= VSR_NO_DEADLINE - since ? VSR_NO_DEADLINE
-                                              : since + timeout;
-}
-
 /* The onset of each flag, bit i of enum vsr_waiting, from what the trackers
  * hold. The oldest STORE not yet safe is the next one past safe_sequence, as
  * transactions turn safe in order; the oldest LOAD heads the runtime's list of
@@ -2273,6 +2341,12 @@ uint64_t vsr_protocol_deadline(const struct vsr *v)
     for (uint32_t i = 0; i < p->current.count; ++i)
         if (p->peers[i].retry_at < next)
             next = p->peers[i].retry_at;
+    for (uint32_t i = 0; i < v->options.limits.pending_requests; ++i)
+        if (awaits_round(v, &p->routes[i])) {
+            const uint64_t busy = waiting_onset(v, p->routes[i].asked_at);
+            if (busy < next)
+                next = busy;
+        }
     uint64_t extension = vsr_extension_deadline(v);
     return extension < next ? extension : next;
 }

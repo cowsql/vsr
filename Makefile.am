@@ -105,7 +105,11 @@ REGRESSION_TESTS = tests/regression/trim_resend \
   tests/regression/waiting_status tests/regression/stuck_disk \
   tests/regression/primary_store_bytes \
   tests/regression/matching_retry_after_eviction \
-  tests/regression/fence_before_normal
+  tests/regression/covered_request_route \
+  tests/regression/limit_from_deposed_primary \
+  tests/regression/fence_before_normal tests/regression/called_catchup \
+  tests/regression/recovery_below_view \
+  tests/regression/commit_before_start_view
 FUZZY_TESTS = tests/fuzzy/cluster tests/fuzzy/cluster_extended \
   tests/fuzzy/cluster_late_votes tests/fuzzy/cluster_late_membership \
   tests/fuzzy/cluster_room tests/fuzzy/iocluster
@@ -316,6 +320,16 @@ tests_regression_matching_retry_after_eviction_SOURCES = \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
 tests_regression_matching_retry_after_eviction_LDADD = $(LIBVSR)
+tests_regression_covered_request_route_SOURCES = \
+  tests/regression/covered_request_route.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_covered_request_route_LDADD = $(LIBVSR)
+tests_regression_limit_from_deposed_primary_SOURCES = \
+  tests/regression/limit_from_deposed_primary.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_limit_from_deposed_primary_LDADD = $(LIBVSR)
 tests_regression_load_across_epochs_SOURCES = \
   tests/regression/load_across_epochs.c \
   tests/lib/memory.c tests/lib/memory.h \
@@ -348,6 +362,20 @@ tests_regression_called_view_SOURCES = tests/regression/called_view.c \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
 tests_regression_called_view_LDADD = $(LIBVSR)
+tests_regression_recovery_below_view_SOURCES = \
+  tests/regression/recovery_below_view.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_recovery_below_view_LDADD = $(LIBVSR)
+tests_regression_called_catchup_SOURCES = tests/regression/called_catchup.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_called_catchup_LDADD = $(LIBVSR)
+tests_regression_commit_before_start_view_SOURCES = \
+  tests/regression/commit_before_start_view.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_commit_before_start_view_LDADD = $(LIBVSR)
 tests_regression_stuck_disk_SOURCES = tests/regression/stuck_disk.c \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h

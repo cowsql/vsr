@@ -150,7 +150,8 @@ A STORE that needs a slot when none can free still fails `FAILED`, which fences
 uncommitted tail keep normal work from getting there
 (decisions/uncommitted-tail-moves). What gets there is a member that can't take
 a checkpoint or move its tail while its group goes from view to view: it calls
-for none itself (decisions/stuck-disk-stands-aside).
+for none itself (decisions/stuck-disk-stands-aside). So does one that crashes
+again and again, each time inside a move (open/tail-move-crash-loop).
 
 ## Tests
 
@@ -166,7 +167,9 @@ for none itself (decisions/stuck-disk-stands-aside).
   small.
 - `tests/integration/log_room.c`: groups of three whose log or index fills by
   traffic, the smallest log among them, a growth that is held, and a disk that
-  refuses every growth.
+  refuses every growth. On the smallest log, a backup whose uncommitted entries
+  fill the bound on open ops replaces them by the next primary's
+  (`test_stale_entry`).
 - `tests/integration/full_disk.c`: an index that fills while a disk is full or
   fails, 120 restarts of a log with room for two entries, and 30 of a member that
   can't capture while the others have, and the smallest log while a member of

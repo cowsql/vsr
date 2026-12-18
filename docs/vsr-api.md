@@ -220,11 +220,11 @@ returns `VSR_AGAIN` with `INPUT_BLOCKED`, unconsumed.
 | Reply | Contract |
 | --- | --- |
 | `OK` | Request committed and completed; `EXECUTED` set; result and op valid |
-| `NOT_PRIMARY` | A request off the primary, or any request or query on a witness; retry using the advertised primary, if known |
+| `NOT_PRIMARY` | A request off the primary, one whose uncommitted entry was discarded, or any request or query on a witness; retry using the advertised primary, if known |
 | `NEW_EPOCH` | Routing epoch differs; use returned membership and retry |
-| `BUSY` | Not NORMAL, an earlier request of the client pending, a reconfiguration in progress, or a primary that waits for its disk or its quorum (`waiting`) |
+| `BUSY` | Not NORMAL, an earlier request of the client pending, a reconfiguration in progress, a primary that waits for its disk or its quorum (`waiting`), or one whose view no quorum confirmed within `view_timeout_ns` before a `LIMIT` |
 | `INVALID` | Same ID with another type or body, RECONFIGURE not targeting routing epoch + 1, or a future CHECK_EPOCH target |
-| `LIMIT` | From the primary: a new client beyond `CLIENT_ROOM`; also free for an adapter's own rejection |
+| `LIMIT` | From the primary, once a quorum has confirmed its view: a new client beyond `CLIENT_ROOM`; also free for an adapter's own rejection |
 | `STALE_REQUEST` | A newer request is known; this request will not execute again |
 | `CLIENT_STATE` | Latest locally known request, with result only if `EXECUTED` |
 | `CLIENT_UNKNOWN` | No local completed or retained request; queried client, number/op zero |
@@ -313,7 +313,8 @@ ends at the greater of that position and the previous log end. Its transaction
 holds RESTORE and HARD_STATE only, without reducing known commitment or
 view/epoch fences. The core then compares the retained suffix with the selected
 history: a later TRUNCATE+APPEND replaces it from the first divergent
-uncommitted entry, and a TRUNCATE removes entries past the selected log end.
+uncommitted entry, a TRUNCATE alone without room for the APPEND, which follows
+once there is some, and a TRUNCATE removes entries past the selected log end.
 Missing suffix entries arrive through bounded later APPENDs;
 no voting or normal service resumes before the selected history is installed.
 RESTORE neither installs the application nor resets local identity or storage

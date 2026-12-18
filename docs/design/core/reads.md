@@ -2,7 +2,7 @@
 
 Covers: `src/reads.c`, `src/reads.h`
 Contract: `include/vsr.h`; docs/design/model.md "Client and read semantics"; docs/protocol.md "Read barriers"; docs/vsr-api.md "Requests, replies, and reads"
-Tests: `tests/unit/reads.c`, `tests/integration/reads.c`, `tests/integration/failures.c`, `tests/integration/capture.c`, `tests/integration/lifecycle.c`, `tests/regression/stuck_backup_messages.c`, `tests/fuzzy/scenario.c`
+Tests: `tests/unit/reads.c`, `tests/integration/reads.c`, `tests/integration/failures.c`, `tests/integration/capture.c`, `tests/integration/lifecycle.c`, `tests/regression/stuck_backup_messages.c`, `tests/regression/limit_from_deposed_primary.c`, `tests/fuzzy/scenario.c`
 
 ## Purpose
 
@@ -35,9 +35,9 @@ logs a read.
    Stopping the protocol, at STOP or at a latched failure, is the only
    exception: it frees every slot without output.
 3. **Established before probing.** A round starts only on a full normal
-   primary that is ready for protocol work (`vsr_protocol_ready`) and whose
-   stable commit has passed the last op it inherited at its NORMAL
-   installation.
+   primary that is ready for protocol work (`vsr_protocol_ready`). A read joins
+   one only if the primary's stable commit has passed the last op it inherited
+   at its NORMAL installation; a round for a LIMIT needs no such commit.
 4. **Fresh rounds.** A round's nonce is drawn when the round starts. Only
    linearizable reads waiting at that moment join it. A read admitted later
    waits for a later round, with a new nonce.
@@ -102,6 +102,7 @@ The module state holds one round and the view it was established in:
 | `inherited_end` | `log_end - 1` at the latest NORMAL installation: the last inherited op |
 | `established` | Set by `start_round` once the stable commit has passed `inherited_end` |
 | `noop_op` | Nonzero once a NOOP was proposed for establishment; only its being nonzero is read |
+| `started`, `confirmed` | Numbers of the last round started and of the last one confirmed, for the routes that wait for one |
 | `active` | A round is in progress |
 | `nonce`, `floor` | The round's nonce and committed floor |
 | `confirmations` | Distinct acknowledgments counted, the primary's own included |
@@ -157,8 +158,9 @@ probes (the comment in `src/reads.h`; the contract requires it).
 NORMAL installation and clears `established` and `noop_op`.
 
 `start_round` acts only when no round is active, the replica is the primary
-and ready for protocol work, and a linearizable read is `READ_WAITING`. If
-the view is not established it checks `stable_commit > inherited_end`: the
+and ready for protocol work, and a linearizable read is `READ_WAITING` or a
+client route waits for a round ("Rounds for a LIMIT"). For the read, if
+the view is not established, it checks `stable_commit > inherited_end`: the
 commit position this replica has made safe has passed the inherited log,
 so an entry of the current view has committed, whether a client command
 or a NOOP. If not, and no NOOP was proposed yet, it proposes one
@@ -168,11 +170,12 @@ the log cache or, as the host reported it, in the store; a proposed epoch
 boundary not yet committed; the primary waits for its disk or its quorum,
 [replication.md](replication.md) "Standing aside"); a declined NOOP is tried
 again on a later poll, and the read waits. Commit progress then drives the next
-poll, which finds the view established.
+poll, which finds the view established. A round that a route waits for starts
+meanwhile, without the read.
 
 ### Rounds
 
-Once established, `start_round`:
+Once established, or for a route, `start_round`:
 
 1. draws a fresh nonce (`vsr_protocol_nonce`); if that fails, no round
    starts;
@@ -181,8 +184,8 @@ Once established, `start_round`:
    one `retry_ns` ahead (`VSR_NO_DEADLINE` before the first `TIME` event);
 4. clears `acknowledged` and `sent`, then marks the primary's own entry in
    both and counts it as the first confirmation;
-5. moves every `READ_WAITING` linearizable slot to `READ_ROUND` and stamps
-   it with the floor.
+5. in an established view, moves every `READ_WAITING` linearizable slot to
+   `READ_ROUND` and stamps it with the floor.
 
 With `count - faults == 1` (one member, no faults) the round confirms at
 once and sends nothing.
@@ -198,8 +201,34 @@ round started then has no `retry_at`, and the first poll with time set
 treats its retry as due. A failed
 SEND completion is not acted on: the retry deadline covers it, like a lost
 probe or a lost acknowledgment (decisions/read-probe-retry-deadline). When
-no slot is in `READ_ROUND` any more (all timed out), the round ends without
-confirming.
+no slot is in `READ_ROUND` any more (all timed out) and no route waits for the
+round, it ends without confirming.
+
+### Rounds for a LIMIT
+
+A client route asks for a round before it answers LIMIT
+([requests.md](requests.md) "Client routes"). It holds no read slot. The module
+tells it which round to wait for, the next one to start, and whether that one has
+confirmed. Such a round:
+
+- starts under the same conditions as one for reads, but doesn't need the view
+  established. Its floor grants no read, and what earlier views executed is in
+  the log the primary inherited. So it proposes no NOOP, which a store without
+  room couldn't take;
+- carries along the linearizable reads waiting then only if the view is
+  established;
+- is needed while a route that asked for it waits, like one with a slot in
+  `READ_ROUND`;
+- ends unconfirmed with the round, at a change of view or epoch or on leaving
+  NORMAL. The route is then decided again.
+
+`vsr_reads_ask` gives the route the number of the next round, with the epoch and
+view. `vsr_reads_round` says whether that round or a later one has confirmed, and
+forgets it once the epoch or view has changed. `vsr_protocol_awaits`, in
+`src/protocol.c`, tells the module whether a route still waits. The route's own
+deadline is the protocol module's ([requests.md](requests.md) "Client routes").
+
+### Answering a probe
 
 A backup receiving a `READ_PROBE` drops it unless:
 
@@ -339,9 +368,9 @@ longer calls the module.
   [core/replication.md](replication.md)).** It owns what this module reads and calls:
   - `vsr_protocol_emit` copies each emitted message, nonce, reply and fence
     (`src/owned.c`), so the module emits values from its stack;
-  - `vsr_protocol_ready`, `vsr_protocol_noop` and `vsr_protocol_nonce`; a
-    nonce counter or a log end near exhaustion fails the replica there with
-    `VSR_FAILURE_EXHAUSTED`;
+  - `vsr_protocol_ready`, `vsr_protocol_noop`, `vsr_protocol_awaits` and
+    `vsr_protocol_nonce`; a nonce counter or a log end near exhaustion fails the
+    replica there with `VSR_FAILURE_EXHAUSTED`;
   - `log_end`, `stable_end` and `stable_commit`, the current membership,
     this replica's index in it (`self`) and the epoch phase;
   - `application_busy`, the fence shared with APPLY and INSTALL.
@@ -380,11 +409,12 @@ longer calls the module.
   rejection.
 - **Lost probes, lost acknowledgments and failed SENDs** are all repaired by
   the round's retry, which re-probes the members that have not answered.
-  The round itself has no timeout; each read's own deadline ends it.
+  The round itself has no timeout; the deadline of each read and route it serves
+  ends it.
 - **A failed acknowledgment emission** drops the probe; the round's retry
   probes again.
-- **No quorum.** The round retries until every member read has timed out,
-  the view or epoch changes, or the replica leaves NORMAL.
+- **No quorum.** The round retries until every member read has timed out and no
+  route waits for it, the view or epoch changes, or the replica leaves NORMAL.
 - **View, epoch or state change.** Pending unfenced reads are rejected
   (invariant 9), and the next round needs a new establishment.
 - **Deadline.** `TIMEOUT` before the fence; nothing after it.
@@ -405,6 +435,10 @@ longer calls the module.
 
 - `tests/unit/reads.c` drives the module alone against doubles of the
   replication functions:
+  - `rounds_for_routes`: a round for a route without an established view, which
+    takes no read along and proposes nothing; only a round that started after the
+    route asked counts, and only in the same view and epoch (invariants 3, 4
+    and 9);
   - `quorum_and_fence`: duplicate, foreign, wrong-floor and wrong-nonce
     acknowledgments do not count; the fence waits for `min_op`; a fence
     survives a view change and its own deadline, and its completion
@@ -434,6 +468,10 @@ longer calls the module.
 - `tests/integration/lifecycle.c`: `stop_matrix` stops a replica with a
   `READ_READY` outstanding and drains it to STOPPED; `failure_matrix`
   completes one with every failure status and sees no failure latched.
+- `tests/regression/limit_from_deposed_primary.c`: a primary cut off from its
+  group never answers LIMIT; one that leads does after one round, without an
+  entry; acknowledgments from before a change of view count for nothing; a read
+  waiting on an unestablished view isn't granted by the round.
 - `tests/fuzzy/scenario.c`, run by `tests/fuzzy/cluster`,
   `tests/fuzzy/cluster_extended`, `tests/fuzzy/cluster_late_votes`,
   `tests/fuzzy/cluster_late_membership` and `tests/fuzzy/cluster_room`: the
@@ -448,8 +486,8 @@ longer calls the module.
 ## Known limits
 
 - One round at a time. A round that cannot reach a quorum holds every later
-  linearizable read in `READ_WAITING` until its own reads time out or the
-  view changes. A read with no deadline waits until then.
+  linearizable read in `READ_WAITING` until its own reads time out and its routes
+  are answered, or the view changes. A read with no deadline waits until then.
 - One fence at a time per replica, shared with APPLY, CAPTURE and INSTALL.
   A slow fence holds application progress, and busy application work
   delays fences; a confirmed read can time out waiting.

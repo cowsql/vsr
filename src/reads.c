@@ -39,6 +39,8 @@ struct vsr_reads {
     uint64_t floor;
     uint64_t retry_at;
     uint64_t noop_op;
+    uint64_t started;   /* Number of the last round started, from 1. */
+    uint64_t confirmed; /* Number of the last round confirmed. */
     uint32_t confirmations;
     uint32_t cursor;
     bool established;
@@ -186,8 +188,25 @@ static void confirm_round(struct vsr *v)
             state->slots[i].state = READ_CONFIRMED;
         }
     }
+    state->confirmed = state->started;
     state->active = false;
     state->retry_at = VSR_NO_DEADLINE;
+}
+
+void vsr_reads_ask(const struct vsr *v, struct vsr_read_round *round)
+{
+    *round = (struct vsr_read_round){reads_const(v)->started + 1,
+                                     v->status.epoch, v->status.view};
+}
+
+uint32_t vsr_reads_round(const struct vsr *v,
+                         const struct vsr_read_round *round)
+{
+    if (round->number == 0 || round->epoch != v->status.epoch ||
+        round->view != v->status.view)
+        return VSR_ROUND_NONE;
+    return round->number <= reads_const(v)->confirmed ? VSR_ROUND_CONFIRMED
+                                                      : VSR_ROUND_WAITING;
 }
 
 int vsr_reads_event(struct vsr *v, const struct vsr_event *event,
@@ -316,22 +335,24 @@ static bool start_round(struct vsr *v)
             break;
         }
     }
-    if (!waiting) {
-        return false;
-    }
-    if (!state->established) {
+    if (waiting && !state->established) {
         if (p->stable_commit > state->inherited_end) {
             state->established = true;
         } else if (state->noop_op == 0 && vsr_protocol_noop(v)) {
             state->noop_op = p->log_end - 1;
             return true;
         } else {
-            return false;
+            waiting = false;
         }
+    }
+    /* A route that waits to answer LIMIT needs no established view. */
+    if (!waiting && !vsr_protocol_awaits(v, state->started + 1)) {
+        return false;
     }
     if (!vsr_protocol_nonce(v, &state->nonce)) {
         return false;
     }
+    ++state->started;
     state->floor = v->status.committed;
     state->epoch = v->status.epoch;
     state->view = v->status.view;
@@ -344,7 +365,7 @@ static bool start_round(struct vsr *v)
     state->sent[p->self] = 1;
     for (uint32_t i = 0; i < v->options.limits.pending_reads; ++i) {
         struct read_slot *slot = &state->slots[i];
-        if (slot->state == READ_WAITING &&
+        if (waiting && slot->state == READ_WAITING &&
             slot->barrier.consistency == VSR_READ_LINEARIZABLE) {
             slot->state = READ_ROUND;
             slot->floor = state->floor;
@@ -360,10 +381,10 @@ static bool poll_round(struct vsr *v)
 {
     struct vsr_reads *state = reads(v);
     struct vsr_protocol *p = vsr_protocol(v);
-    bool needed = false;
     if (!state->active) {
         return false;
     }
+    bool needed = vsr_protocol_awaits(v, state->started);
     for (uint32_t i = 0; i < v->options.limits.pending_reads; ++i) {
         needed = needed || state->slots[i].state == READ_ROUND;
     }

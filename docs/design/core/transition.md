@@ -2,7 +2,7 @@
 
 Covers: `src/transition.c`, `src/transition.h`
 Contract: `include/vsr.h`; docs/protocol.md "Authority and quorums", "Preparation and view change", "Restart and persistence", "Epoch handoff and witnesses", "Checkpoints and immutable offers"; docs/vsr-api.md "Log and checkpoint transfer"
-Tests: `tests/unit/inline_members.c`, `tests/integration/view_change_edges.c`, `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/lifecycle.c`, `tests/integration/transfer_audit.c`, `tests/integration/epochs.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/view_change_minimum.c`, `tests/regression/held_store_deadline.c`, `tests/regression/late_vote.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/admitted_recovery.c`, `tests/regression/witness_recovery.c`, `tests/regression/restart_without_refill.c`, `tests/regression/called_view.c`, `tests/regression/stuck_disk.c`, `tests/integration/full_log.c`, `tests/fuzzy/cluster.c`
+Tests: `tests/unit/inline_members.c`, `tests/integration/view_change_edges.c`, `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/lifecycle.c`, `tests/integration/transfer_audit.c`, `tests/integration/epochs.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/view_change_minimum.c`, `tests/regression/held_store_deadline.c`, `tests/regression/late_vote.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/admitted_recovery.c`, `tests/regression/witness_recovery.c`, `tests/regression/restart_without_refill.c`, `tests/regression/called_view.c`, `tests/regression/called_catchup.c`, `tests/regression/recovery_below_view.c`, `tests/regression/commit_before_start_view.c`, `tests/regression/stuck_disk.c`, `tests/integration/full_log.c`, `tests/fuzzy/cluster.c`
 
 ## Purpose
 
@@ -29,8 +29,9 @@ and persistence", "Epoch handoff and witnesses" and "Checkpoints and
 immutable offers"; [vsr-api.md](../../vsr-api.md) "Log and checkpoint
 transfer" gives the message forms; [model.md](../model.md)
 "Replication and recovery" gives the durability policies. This doc says how
-the code keeps those promises, except on three paths: discovery, state
-transfer and the fetch server are in [transfer.md](transfer.md).
+the code keeps those promises, except on five paths: quorum recovery and
+boot restore are in [recovery.md](recovery.md); discovery, state transfer and
+the fetch server are in [transfer.md](transfer.md).
 
 ## Invariants
 
@@ -54,7 +55,7 @@ transfer and the fetch server are in [transfer.md](transfer.md).
 4. A local suffix is truncated only from its first entry proven different
    from the selected history, or past the selected log end. Each truncation
    goes in one store transaction with the hard state, and with the new
-   entries when it replaces some.
+   entries when it replaces some and there is room for them.
 5. A fetched chunk is taken only if it answers the outstanding fetch: same
    source, nonce and `first`; exactly the selected offer's metadata
    (`same_offer`); `first < next <= end`; consecutive ops; and within the
@@ -73,7 +74,9 @@ transfer and the fetch server are in [transfer.md](transfer.md).
    response carries an offer. A RECOVERING replica answers no discovery.
 9. Recovery selects only when `q` other members of the current membership
    have answered in one view, the primary of that view among them, and the
-   best offer is that primary's. The replica stays owed a quorum recovery
+   best offer is that primary's. The view is at or above the replica's
+   `last_normal_view`, but may be below its stored view, which it keeps until
+   then (decisions/recovery-takes-the-told-view). The replica stays owed a quorum recovery
    (`quorum_recovery`) until such a recovery completes. None completes in an
    epoch whose recovered log ends in a RECONFIGURE of that epoch, committed
    or not. A replica that the current group names as a witness also waits until
@@ -141,8 +144,8 @@ per-member array and every descriptor it keeps is inline, sized by
   when it is a local offer, its slot.
 - `round`: what the replica is doing, one of `ROUND_NONE`, `ROUND_VIEW`,
   `ROUND_RECOVERY`, `ROUND_CATCHUP`, `ROUND_WARM`, `ROUND_EPOCH`.
-- the committed floor, the highest view a recovery has seen, the recovery
-  and discovery nonces, the replica's own view-change nonce and the last one
+- the committed floor, the highest view that this run's recoveries in the
+  epoch were told of, the recovery and discovery nonces, the replica's own view-change nonce and the last one
   its view's primary sent, the discovery peer and the warm-up and epoch donor
   cursors, timers (`retry_at`, `election_at`, `warm_at`), whether the round
   waits before it asks anybody (`pausing`), the boot-restore
@@ -290,8 +293,10 @@ raises no view by itself. As primary it falls silent
 Receiving:
 
 - START_VIEW_CHANGE is ignored while RECOVERING, WARMING or while the epoch
-  is TRANSFERRING. One of a higher view, or of any view during a catch-up,
-  enters that view. While the view round has no target, the sender is
+  is TRANSFERRING. Only one of a higher view enters that view. One of the
+  replica's own view leaves a catch-up alone: that view has a primary already,
+  and if it is gone the catch-up's election timer runs out. While the view
+  round has no target, the sender is
   counted with the incarnation of its nonce, which replaces an earlier run's,
   and a backup keeps the nonce of the view's primary.
 - DO_VIEW_CHANGE never moves the replica. It is dropped unless the replica
@@ -305,102 +310,16 @@ Receiving:
   and needs a compatible offer whose view and last normal view are the
   message's. A ready replica in that view whose stable log end and
   commitment already reach the offer's only owes the primary a PREPARE_OK.
+  One of the replica's own view whose log lacks the entry at the committed
+  floor is never selected: the view has committed more since it was made, and
+  a later COMMIT overtook it. A NORMAL replica owes a PREPARE_OK for it; any
+  other drops it and keeps its catch-up. The replica doesn't check that the
+  floor is of this view: a view's log starts with every entry committed before
+  it, and a log that broke this would be dropped too, not latched as a failure.
   Otherwise the backup enters the view if needed and selects the offer with
   goal `TARGET_BACKUP`, unless a transfer is already running in that view.
 - After the transfer the backup sends PREPARE_OK for `stable_end - 1`
   (`ack_pending`).
-
-### Recovery
-
-`begin_recovery` starts a round with a fresh nonce, sets
-`VSR_STATE_RECOVERING`, sets `quorum_recovery`, records the current view as
-the highest seen, and marks the hard state dirty. It has no election timer.
-
-- **Requests.** `recovery_poll` sends RECOVERY to each other member, one
-  per poll, and resends on the retry timer. A round that follows a failed
-  selection waits first ([transfer.md](transfer.md) "Restarting selection").
-- **Answering.** A ready NORMAL member (`vsr_protocol_ready`) records the
-  request's nonce, a later request from the same peer replacing it, and
-  answers in `recover_response_poll`, one reply per poll: the primary with
-  a current offer and number `log_end - 1` (it waits while it can make no
-  offer), others with no state and number `stable_end - 1`. A reply is sent
-  once; a round reset drops replies not yet sent, and the requester's retry
-  asks again.
-- **Responses.** A response counts if it echoes the nonce, is not from a
-  lower view, carries state exactly when it comes from that view's primary,
-  and its offer is compatible and in that view. A response from a higher
-  view adopts that view and primary and restarts the recovery with a new
-  nonce, so counted responses all share one view.
-- **Selection.** With `q` responses from other members, the primary of the
-  highest view among them and its offer the best, the replica selects with
-  goal `TARGET_RECOVERY` and `rebuild` set. A replica that is itself the
-  primary of that view waits until its peers move to another view.
-- **Witness.** When the offer has a checkpoint and the current group names
-  the replica as a witness, it selects only once the numbers of `f + 1` full
-  members' counted responses, the primary's among them, reach the
-  checkpoint's op. Until then the round stays open, the retry timer asks
-  every member again, and a later response replaces its sender's number.
-
-On completion the replica clears `quorum_recovery`, and the NORMAL record it
-stores for that already says that nothing is owed. If the epoch is
-TRANSFERRING it hands the installation to the epoch module, as an epoch
-transfer does; otherwise it becomes NORMAL and acknowledges.
-
-A recovery whose replay ends with an uncommitted RECONFIGURE of the current
-epoch at the log's end (`proposed_boundary`) does not complete: the replica may
-have voted in the epoch that entry starts (docs/protocol.md "Epoch handoff and
-witnesses"). It stays RECOVERING, still owed the recovery, and restarts its
-selection as after a failure, whether or not it is a member of the
-next group. It leaves either through the epoch module, once it learns that the
-boundary committed, or by completing a round whose history no longer holds the
-entry.
-
-If the recovered history shows that boundary committed, the replay phase waits
-without starting another round: it stores no NORMAL record and keeps
-`quorum_recovery`. Commit notification reaches the entry, the epoch module enters
-the next epoch, and the recovery starts again there. A full member can't get past
-the phase anyway, because it must apply the entry first. A witness applies nothing,
-so the rule is what holds it.
-
-### Boot restore
-
-`vsr_transition_boot_loaded` runs once a store is recovered:
-
-1. A recovered checkpoint is handed to `vsr_checkpoint_recover`, which
-   starts its install on a full member; refusal fails the replica.
-2. RETIRED stays RETIRED, with replay off.
-3. `quorum_recovery` is set under replicated durability, or when the record
-   says that a recovery is owed.
-4. A learner in a STEADY epoch starts a warm-up; a learner in an unfinished
-   installation restores toward TRANSITIONING. Either keeps what step 3 set.
-   This comes before step 5 because a learner's WARMING state is recorded as
-   a RECOVERING hard state (`vsr_protocol_hard`).
-5. Replicated durability, or a RECOVERING record, starts quorum recovery.
-6. Otherwise boot restore runs toward the recorded state, with replay on.
-
-`vsr_transition_boot_missing` runs when there is no store and marks the
-identity and hard state for writing. A RECOVER start sets `quorum_recovery`,
-a JOIN start doesn't. A seed epoch above zero instead
-starts the hinted warm-up (see [transfer.md](transfer.md) "Discovery,
-catch-up and warming"), writing nothing yet; a JOIN start or a replica
-absent from its seed starts a warm-up; any other member starts quorum
-recovery.
-
-`boot_restore_poll` first starts the snapshot install when no checkpoint
-was recovered (`vsr_checkpoint_adopt` with none: genesis on a full member,
-nothing on a witness). It waits for the checkpoint module, application and
-results to be idle, the adoption to have succeeded, and a full member's
-application and stored client results to reach `applied_needed`. If the host has
-no room for another entry, it then waits until a checkpoint of what is applied is
-published, or room is reported
-(decisions/full-log-takes-a-checkpoint). It loads
-the last log entry when an uncommitted suffix's tail is not cached, then
-sets `warmed`, turns replay off and enters the recorded state: NORMAL,
-VIEW_CHANGE in the recorded view, or TRANSITIONING.
-
-`applied_needed` is `stable_commit`, except for a replica that is not a
-full member of the current group but is a witness there or was a full
-member of the previous group: it needs only through the epoch boundary.
 
 ### Epoch hooks
 
@@ -439,6 +358,10 @@ The epoch module drives the handoff (see [epochs.md](epochs.md)). It calls:
   capture now. A transfer allows it between two chunks when the next doesn't
   fit and what it has proven is replayed, and once its last replay is over; a
   start once its replay is over.
+- `vsr_transition_storing` and `vsr_transition_starves`: whether a transfer
+  compares or stores a chunk, and whether it stands still for lack of room.
+  Replication moves no tail during the first, and the second lets the first move
+  after a start begin (decisions/uncommitted-tail-moves).
 - `vsr_transition_hard`: adjusts a hard state built here or by the
   checkpoint module. A RECOVERING record stays RECOVERING while the replica
   recovers; otherwise a TRANSFERRING epoch whose boundary is past the
@@ -468,7 +391,7 @@ from `hard_dirty`, unless the last record issued says the same
 
 | Issued by | Changes | Hard state |
 | --- | --- | --- |
-| `append_chunk` | TRUNCATE at the first differing op, when it replaces entries; APPEND | commitment held in `[stable_commit, last op]`, through `vsr_transition_hard` |
+| `append_chunk` | TRUNCATE at the first differing op, when it replaces entries; APPEND, unless there is room for none | commitment held in `[stable_commit, last op]`, through `vsr_transition_hard` |
 | `fetch_phase`, at the selected end | TRUNCATE at the selected log end | the selected commitment raised to the floor, through `vsr_transition_hard` |
 | `replay_phase` | none | NORMAL, `last_normal_view = view`, commitment `stable_commit`; `recovery_owed` 0 after a quorum recovery |
 | `vsr_transition_epoch_fence` | none | RECOVERING in the old epoch, commitment `stable_commit` |
@@ -605,7 +528,13 @@ ID. Message bodies are those of docs/vsr-api.md.
   (`blocked`). A recovery keeps its own checkpoint and results (`kept`,
   `with_epoch`), and takes the group's in a handoff (`in_handoff`), or when its log
   ends before that one or holds another entry there (`partial_recovery`,
-  `diverged`).
+  `diverged`). An entry that must be replaced without room goes by a TRUNCATE
+  alone, also across a crash before or after that STORE, and with room by one
+  STORE (`replaced`); the tail that stays moves at once, and once more as a whole
+  after a crash that cuts its move short (`replaced_after_tail`). A start moves
+  no tail while no transfer lacks room (`start_alone`).
+  Every TRUNCATE of these tests is checked against invariants 3 and 4
+  (`observe_cut`).
 - `tests/integration/transfer_audit.c`: an offer made after a trim
   completes.
 - `tests/integration/epochs.c`: handoff through these hooks.
@@ -641,6 +570,19 @@ ID. Message bodies are those of docs/vsr-api.md.
   changes the others' view at most once; a round moves on `view_timeout_ns`
   after its q-th call, not at once; a witness and a full member move past a dead
   primary's view; a group of one),
+  `recovery_below_view` (invariant 9: a member that called a view alone and
+  crashed recovers in its group's lower view, with three members and five; it
+  keeps the stored view while fewer than `q` answer, across another crash too;
+  an answer from below its last normal view doesn't count, and answers from two
+  views don't add up),
+  `called_catchup` (a call for the view a member is catching up in leaves the
+  catch-up alone, and the primary's answer still makes the member NORMAL; a call
+  for a higher view ends it; with the primary dead, the catch-up's election timer
+  starts the next view however often its own is called for),
+  `commit_before_start_view` (a START_VIEW that a COMMIT of its view overtook
+  fails nobody: a catch-up goes on and completes, a NORMAL member acknowledges
+  what it holds; one whose log ends with the entry at the floor is taken; and
+  invariant 2: a later view's log that lacks that entry fails the replica),
   `stuck_disk` (invariant 15: a stuck primary is replaced, stuck backups
   elect no one until their STOREs complete, and no stuck member calls or
   votes).
@@ -649,11 +591,5 @@ ID. Message bodies are those of docs/vsr-api.md.
 
 ## Known limits
 
-- A recovering replica that is the primary of the highest view its peers
-  report waits, with no timer of its own, until they move to another view.
-- A witness that lost its state stays RECOVERING while fewer than `f + 1`
-  full members can answer that they hold the checkpoint's prefix
-  (decisions/witness-recovers-after-full-members).
-- With `f = 0` a replica that lost its state cannot recover: `n`
-  responses from `n - 1` peers never form ([model.md](../model.md)
-  "Replication and recovery").
+None in the view change itself. [recovery.md](recovery.md) and
+[transfer.md](transfer.md) list those of their paths.
