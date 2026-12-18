@@ -1,44 +1,28 @@
-# No seeded scheduler drives the I/O layer's engines
+# The seeded I/O scheduler runs no client library, membership change or read barrier
 
 Kind: gap
-Affects: `tests/lib/io_world.c`, `tests/lib/io_world.h`
+Affects: `tests/fuzzy/iocluster.c`, `tests/fuzzy/iocluster.h`
 
-The core has a seeded scheduler (`tests/fuzzy/cluster`) that picks every
-action from a seed and checks safety after each one. The engines, stores
-and links have no counterpart. The tests over `tests/lib/io_world`
-(`tests/integration/engine`, `streams`, `snapshots`, `crash_points`,
-`restart`, `uring_faults` and `tests/regression/compare_load_order`) are scripted
-scenarios: the seed varies the simulated world's latencies and faults, but
-the test chooses every crash, request and membership change. Nothing explores schedules of
-engine-level faults, and nothing runs the client library (`vsr-client.h`)
-against real engines.
+`tests/fuzzy/iocluster` ([iocluster.md](../iocluster.md)) explores schedules
+of real engines, cores and stores from a seed. Three things a deployment
+does are outside what it draws:
 
-What would close it is a seeded program over engines, for example a
-`tests/fuzzy/iocluster` taking the core scheduler's arguments (`SEED COUNT
-STEPS [trace|quiet] [PROFILE] [SEEDS]`), with:
+- **Clients.** Its clients are its own: each submits through a node's
+  local API with one request outstanding, and keeps nothing across a
+  crash. Nothing runs the client library (`vsr-client.h`) against real
+  engines: its lanes, its routing by advertised primary and epoch, its
+  retries and its own crashes with and without persisted state. Flag
+  `256` is kept for them.
+- **Membership changes.** Every run keeps its seed membership in epoch 0:
+  no RECONFIGURE, learner, witness or replaced member. Flag `32` is kept for
+  them, with the core scheduler's meaning.
+- **Read barriers.** No READ is asked, so no `READ_READY` fence is checked
+  against the history. Flag `64` is kept for them.
 
-- three to five replicas and, with flag `32`, up to two learners, each an
-  engine on its own node of one simulated world, running the examples'
-  key-value application (`examples/kv.c`) through the forwarded ops;
-- client nodes built on `vsr-client.h` that submit through each node's
-  local API, with simulated latency;
-- the profile flags of `tests/README.md` where their meaning carries over
-  (`1`, `2`, `4`, `8` with torn writes at block granularity, `16` as disk
-  faults, `32`, `64`), plus `128` for network faults (drop, corrupt,
-  reset, split, delay) and `256` for client crashes with and without
-  persisted state.
+Its oracles would grow with them: exactly once per client lane, the
+key-value state of `examples/kv.c` showing each command once,
+linearizability of what the clients observe, and every READ fence
+satisfying its barrier.
 
-Its oracles, after every harness action:
-
-- exactly once per client lane: every EXECUTED reply's op is unique per
-  lane, and the key-value state shows each command once;
-- linearizability of the history the clients observe, checked against the
-  key-value model;
-- every replica's state identical at equal applied positions;
-- after a crash with torn writes, every transaction the engine reported
-  durable to the core before the crash is recovered;
-- once faults stop, every member converges, as the core scheduler defines
-  it.
-
-That program, run under `make check` with a small default seed count,
-would close this record.
+What would close it: each of these as a family of iocluster, under its kept
+flag, in `make check` with a small default seed count.
