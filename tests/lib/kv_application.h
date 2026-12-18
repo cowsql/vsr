@@ -1,5 +1,5 @@
-#ifndef VSR_EXAMPLE_KV_H
-#define VSR_EXAMPLE_KV_H
+#ifndef VSR_TEST_KV_APPLICATION_H
+#define VSR_TEST_KV_APPLICATION_H
 
 /*
  * The sample application: a tiny deterministic in-memory key-value store.
@@ -16,7 +16,7 @@
  * every replica's store holds the same map. A checkpoint image is the map
  * serialized as text; installing an image replaces the map wholesale. The
  * store also counts how many commands it executed itself, which tells replay
- * apart from snapshot installation in the examples.
+ * apart from snapshot installation in the walkthroughs.
  */
 
 #include "lib/memory_cluster.h"

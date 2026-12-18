@@ -69,8 +69,8 @@ that loops over them.
    the names and behavior you changed, the ones written for people included.
 3. Run the tests that cover your change once more.
 4. Optionally, run `nice -n 19 make -j2 check` once, at the end of the
-   session. It runs every test layer and the examples. CI runs the same
-   programs on each pull request that changes code.
+   session. It runs every test layer. CI runs the same programs on each pull
+   request that changes code.
 
 Don't run anything that costs more unless a person asks for it; a document,
 a plan or a review doesn't count. That covers `make fuzz`, seeded campaigns,

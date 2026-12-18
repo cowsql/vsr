@@ -1,4 +1,4 @@
-# Runnable protocol examples
+# Walkthroughs
 
 These programs use the real library and a deterministic in-memory host. Each
 one is a narrated walkthrough of one feature: it prints what is happening in
@@ -9,17 +9,18 @@ From a source checkout:
 
 ```sh
 ./bootstrap
-mkdir -p build/examples
-cd build/examples
+mkdir -p build/walkthroughs
+cd build/walkthroughs
 ../../configure
-make examples/replication examples/failover examples/checkpoint \
-     examples/epochs examples/reads examples/witness
-./examples/replication
+make tests/walkthroughs/replication tests/walkthroughs/failover \
+     tests/walkthroughs/checkpoint tests/walkthroughs/epochs \
+     tests/walkthroughs/reads tests/walkthroughs/witness
+./tests/walkthroughs/replication
 ```
 
-`make` builds all six programs, and `make check` runs them as tests next to the
-[test layers](../tests/README.md), under the default ASan and UBSan; a failed
-`CHECK` fails the run.
+They are one of the [test layers](../README.md): `make check-walkthroughs` runs
+the six, and `make check` runs them with the other layers, under the default
+ASan and UBSan; a failed `CHECK` fails the run.
 
 Read a program top to bottom: the header comment states the scenario and what
 to look for in the output, and the body follows the same steps. Sample output
@@ -47,11 +48,12 @@ client A sends "incr counter" to replica 1 -> OK "8" (op 2)
 
 ## The sample application
 
-The core treats commands and results as opaque bytes. The examples plug a tiny
-deterministic key-value store, [kv.c](kv.c), into the host through the
+The core treats commands and results as opaque bytes. The walkthroughs plug a
+tiny deterministic key-value store,
+[tests/lib/kv_application.c](../lib/kv_application.c), into the host through the
 `mem_application` callbacks in
-[tests/lib/memory_cluster.h](../tests/lib/memory_cluster.h). Commands are short
-text and so are results:
+[tests/lib/memory_cluster.h](../lib/memory_cluster.h). Commands are short text
+and so are results:
 
 | Command | Result |
 | --- | --- |
@@ -65,7 +67,7 @@ checkpoint image; `SNAPSHOT_INSTALL` parses it back. The store also counts the
 commands it executed itself, which is how the programs tell state rebuilt by
 replay (`failover`) from state installed from an image (`checkpoint`). Without
 a registered application the host falls back to a checksum of every command,
-which is what the test suite uses.
+which is what the other tests over it use.
 
 ## The shared driver
 
@@ -74,14 +76,14 @@ the programs narrate: `example_start` builds a group and reports its primary,
 `example_call` submits a command as a named client and prints the reply,
 `example_elapse` advances the logical clock, and `example_crash`,
 `example_restart`, `example_join`, and `example_checkpoint` do what their names
-say. The host itself is shared with the tests:
+say. The host itself is shared with the other tests:
 
-- [tests/lib/memory_cluster.c](../tests/lib/memory_cluster.c) drives event and
+- [tests/lib/memory_cluster.c](../lib/memory_cluster.c) drives event and
   completion queues, delivers peer messages, supplies logical time, simulates
   crashes, and implements the application/snapshot effects.
-- [tests/lib/memory.c](../tests/lib/memory.c) implements immutable logical store
+- [tests/lib/memory.c](../lib/memory.c) implements immutable logical store
   revisions, client/request indexes, and object graph cloning.
-- [tests/lib/memory_cluster.h](../tests/lib/memory_cluster.h) exposes the host
+- [tests/lib/memory_cluster.h](../lib/memory_cluster.h) exposes the host
   controls used by these programs.
 
 This is a reference/testing host. It deliberately clones input/output graphs and
@@ -114,7 +116,7 @@ or replies. Replicated mode uses readable storage for normal operation and a
 fresh recovery quorum after restart. The host implements both paths and checks
 their prerequisites when effects are issued.
 
-The examples keep assertions enabled even in release builds. An assertion
+The walkthroughs keep assertions enabled even in release builds. An assertion
 failure identifies a violated demonstration expectation or adapter invariant;
 production integrations should handle application delivery and I/O failures
-according to [the adapter contract](../docs/vsr-api.md).
+according to [the adapter contract](../../docs/vsr-api.md).

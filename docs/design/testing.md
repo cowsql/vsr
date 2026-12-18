@@ -24,8 +24,9 @@ Other documents hold the rest:
 - [tests/regression/README.md](../../tests/regression/README.md) gives the
   conventions of regression tests,
   [tests/benchmark/README.md](../../tests/benchmark/README.md) the
-  benchmark's, and [examples/README.md](../../examples/README.md) the
-  examples'.
+  benchmark's, and
+  [tests/walkthroughs/README.md](../../tests/walkthroughs/README.md) the
+  walkthroughs'.
 - The area docs (`core/`, `io/`, [sim.md](sim.md),
   [client.md](client.md)) name the tests that prove each area.
 
@@ -34,9 +35,9 @@ Other documents hold the rest:
 1. **Checks stay on.** Tests check with `CHECK` from `tests/lib/check.h`,
    never `assert`, so a `-DNDEBUG` build still tests. A failed check prints
    its file, line and condition and aborts.
-2. **Instrumented everywhere.** `make check` builds the library, the tests
-   and the examples with the same `AM_CFLAGS` and `AM_LDFLAGS`, ASan and
-   UBSan on by default. Any sanitizer report fails the test.
+2. **Instrumented everywhere.** `make check` builds the library and the
+   tests with the same `AM_CFLAGS` and `AM_LDFLAGS`, ASan and UBSan on by
+   default. Any sanitizer report fails the test.
 3. **Independent oracles.** An oracle compares the code with a model it
    keeps itself: an in-memory store's revisions, a cluster-wide execution
    table, a digest history, a seeded byte pattern, or the bytes before a
@@ -59,9 +60,9 @@ Other documents hold the rest:
    than the failure budget of `tests/README.md` unavailable. A scenario
    outside that model checks safety alone.
 7. **Harnesses stay out of the library.** Nothing in `tests/lib/` is part
-   of `src/libvsr.a`; tests and examples compile the harness sources they
-   use. A test that calls the library links it (`unit/random`,
-   `unit/memory`, `unit/memory_watch` and `unit/linearize` link only harnesses). No test
+   of `src/libvsr.a`; tests compile the harness sources they use. A test
+   that calls the library links it (`unit/random`, `unit/memory`,
+   `unit/memory_watch` and `unit/linearize` link only harnesses). No test
    includes a `.c` file of `src/`; unit tests of private modules include
    their `src/` headers.
 8. **An open bug has one failing test.** A test in `XFAIL_TESTS` reproduces
@@ -75,9 +76,9 @@ Other documents hold the rest:
 ### The layers
 
 `make check` runs `TESTS`: every program of `check_PROGRAMS` (the unit,
-integration, regression and seeded fuzzy layers) and the six examples. It
-also builds `tests/integration/libheader.a`. `make check-unit`,
-`check-integration`, `check-regression` and `check-fuzzy` run one layer.
+integration, regression, seeded fuzzy and walkthrough layers). It also builds
+`tests/integration/libheader.a`. `make check-unit`, `check-integration`,
+`check-regression`, `check-fuzzy` and `check-walkthroughs` run one layer.
 CI runs `tools/docs check` on every pull request and, unless the pull
 request changes only Markdown or `docs/`, the same programs in one Clang
 build with `--enable-werror`. It runs the programs that were built even
@@ -98,7 +99,7 @@ The H, S, W, E, F and X oracles that this doc cites are in
 | Seeded I/O scheduler | `iocluster` of `FUZZY_TESTS` ([iocluster.md](iocluster.md)) | `tests/fuzzy/iocluster.c` over `io_world`; `linearize` | I1 to I11, W1 to W5, W7, W8 |
 | libFuzzer | `make fuzz`: `checked`, `validation`, `cluster_fuzz`, `frame`, `entry`, `recovery` | libFuzzer | F1 to F6 |
 | Benchmark | `make benchmark`: `tests/benchmark/core` | `memory_cluster` | H1 to H11, untimed; no thresholds |
-| Examples | `examples/*` in `TESTS` | `memory_cluster`, `examples/kv.c` | H1 to H11, X1 |
+| Walkthroughs | `WALKTHROUGH_TESTS`, `tests/walkthroughs/` | `memory_cluster`, `kv_application` | H1 to H11, X1 |
 
 **Unit tests** check one private module at a time. Some run the module
 against a double: the core's runtime against a small protocol double
@@ -214,8 +215,9 @@ the in-memory host and times only `vsr_step`, wrapped at link time
 (`-Wl,--wrap=vsr_step`); the host's cloning, copies and oracles fall
 outside the timed interval. It has no thresholds.
 
-**The examples** are narrated walkthroughs over the in-memory host with the
-key-value application of `examples/kv.c`. `make check` runs them as tests.
+**The walkthroughs** are narrated programs over the in-memory host with the
+key-value application of `tests/lib/kv_application.c`. Each shows one feature
+of the core to a reader and checks the state it narrates.
 
 ### What each layer proves
 
@@ -231,7 +233,7 @@ key-value application of `examples/kv.c`. `make check` runs them as tests.
 | Seeded scheduler | Safety under random schedules and faults, and convergence once faults cease, for the seeds and profiles run | Correctness beyond the seeds explored; real I/O; in `make check`, flag `2`, and flag `32` beyond two seeds (they run in campaigns); that a vote comes from the run that called, which `late_vote` pins |
 | libFuzzer | The validator, the checked arithmetic, the decoders, recovery and the scheduler take arbitrary input without a crash, and agree with their oracles | Anything in `make check` or CI: `make fuzz` runs by hand |
 | Benchmark | Nothing: it measures | Any performance bound (open/test-core-measurement) |
-| Examples | The documented walkthroughs run as narrated | Coverage beyond them |
+| Walkthroughs | The documented walkthroughs run as narrated | Coverage beyond them |
 
 ### Validation obligations
 
@@ -273,7 +275,7 @@ run on every action of every scheduler run and of every test over
 | Transfers longer than the view timeout | Covered | `transitions` (a catch-up and a backup's transfer held in their chunks, FETCH, INSTALL and replay keep the view; one whose source dies does not) |
 | Stale read rounds and read probes | Covered | Scheduler flag `64` with oracles H4 and S4; `reads` (`quorum_and_application_fence`, `backup_causal_and_deadline`) |
 | I/O faults | Covered | Scheduler flag `16`; `lifecycle` `failure_matrix` (every operation with every status); `failures`; `checkpoints` `capture_retry_and_stop`, `failed_snapshot_sync_fences` and the `lost_` tests (a SNAPSHOT_SYNC that ends RETRY) |
-| Disjoint epoch handoff | Covered | `epochs` `disjoint`; `examples/epochs`; scheduler flag `32` (disjoint successor of warmed learners) |
+| Disjoint epoch handoff | Covered | `epochs` `disjoint`; `walkthroughs/epochs`; scheduler flag `32` (disjoint successor of warmed learners) |
 | Witness promotion and demotion | Covered | `epochs` `promotion` and `same_members` (the demoted member keeps its donor image and executes nothing as a witness); `checkpoints` `demoted_donor_drops_and_returns`; scheduler flag `32` role swap |
 | Demotion during disjoint handoff | Partially | Separate proposals only (open/test-demotion-in-disjoint-handoff) |
 | Duplicate CHECK_EPOCH requests across redirects | Covered | Scheduler flag `32` (`CHECK_EPOCH` resubmitted with the same identity through redirects, oracle S5); `epochs` `same_members`; `clients` `routing` |
@@ -361,8 +363,8 @@ don't converge once the faults cease, so the steps before them are checked.
   links, replicas and snapshots when a test fails.
 - **Client** ([client.md](client.md)). `tests/unit/client.c` tests the
   client bookkeeping alone; no harness in `tests/lib/` drives it.
-- **Examples.** The examples link the in-memory host and plug
-  `examples/kv.c` into it through `struct mem_application`.
+- **Walkthroughs.** The walkthroughs link the in-memory host and plug
+  `tests/lib/kv_application.c` into it through `struct mem_application`.
 - **Build.** `Makefile.am` lists each layer's programs, the harness
   sources each one compiles and `XFAIL_TESTS`;
   [development.md](../development.md) gives the other checks (lint,
