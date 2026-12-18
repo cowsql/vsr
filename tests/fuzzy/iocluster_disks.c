@@ -343,6 +343,15 @@ static void disk_tick(void)
     }
 }
 
+static void disk_cleared(uint32_t index)
+{
+    disk_reset(index);
+    vsr_sim_disk_hang_ops(iow.sim, index, 0);
+    fault.victims &= ~(1u << index);
+    fault.on = fault.on && fault.victims != 0;
+    after[index].due = false;
+}
+
 static void disk_stop(void)
 {
     for (uint32_t i = 0; i < ioc.nodes; ++i) {
@@ -359,4 +368,5 @@ const struct ioc_family ioc_disks = {.name = "disks",
                                      .weight = disk_weight,
                                      .act = disk_act,
                                      .tick = disk_tick,
+                                     .cleared = disk_cleared,
                                      .stop = disk_stop};

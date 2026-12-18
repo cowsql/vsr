@@ -109,27 +109,14 @@ static uint32_t candidates(uint32_t *crashable, uint32_t *aimed,
     return count;
 }
 
-/* Whether the disk family (flag 16) holds the member's disk full or failing:
- * a crash ends a hang, but not these, which a crashed member leaves only at
- * that family's next tick, before it can be started again. */
-static bool disk_faulted(uint32_t index)
-{
-    const struct vsr_sim_disk_faults *disk = &ioc.member[index].disk;
-    const struct vsr_sim_disk_faults *world = &ioc.faults.disk;
-
-    return disk->capacity_bytes != world->capacity_bytes ||
-           disk->error_ppm != world->error_ppm ||
-           disk->error_ops != world->error_ops ||
-           disk->enospc_ppm != world->enospc_ppm;
-}
-
-/* Under VSR_DURABLE, every member may go down at once when no more than f of
- * them would owe a recovery afterwards: those that owe one already and those
- * whose store was never READY; and when no disk is full or failing, since
- * every member starts again in the same action. */
+/* Under VSR_DURABLE, every member may go down at once when the budget holds
+ * with those whose store was never READY owing a recovery too; and when no disk
+ * is full or failing, since every member starts again in the same action, and
+ * one that crashed leaves such a fault of flag 16 only at that family's next
+ * tick. */
 static bool outage_allowed(void)
 {
-    uint32_t owing = 0;
+    uint32_t unready = 0;
     uint32_t up = 0;
 
     if (ioc.durability != VSR_DURABLE) {
@@ -144,13 +131,13 @@ static bool outage_allowed(void)
         if (m->replica == VSR_NO_REPLICA) {
             continue;
         }
-        if (disk_faulted(i)) {
+        if (ioc_disk_faulted(i)) {
             return false;
         }
         up += ioc_up(i) ? 1u : 0u;
-        owing += m->owes || (ioc_up(i) && !ready) ? 1u : 0u;
+        unready |= ioc_up(i) && !ready ? 1u << i : 0u;
     }
-    return up > 0 && owing <= ioc.f;
+    return up > 0 && ioc_may_owe(unready);
 }
 
 static uint32_t down_count(void)
@@ -219,7 +206,8 @@ static void crash_starting(const uint32_t *down, uint32_t count)
     }
 }
 
-/* Every member that is up crashes, then every member starts again. */
+/* Every member that is up crashes, then every member starts again but those
+ * that nobody does. */
 static void outage(void)
 {
     ioc_trace("harsh: whole group down");
@@ -230,7 +218,7 @@ static void outage(void)
         }
     }
     for (uint32_t i = 0; i < ioc.nodes; ++i) {
-        if (ioc.member[i].down) {
+        if (ioc.member[i].down && !ioc_gone(i)) {
             ioc_restart(i);
         }
     }
@@ -243,7 +231,7 @@ static uint32_t down_members(uint32_t *down)
     uint32_t count = 0;
 
     for (uint32_t i = 0; i < ioc.nodes; ++i) {
-        if (ioc.member[i].down) {
+        if (ioc.member[i].down && !ioc_gone(i)) {
             down[count++] = i;
         }
     }

@@ -481,11 +481,12 @@ tests_fuzzy_cluster_room_LDADD = $(LIBVSR)
 # faults behind iocluster.h, and one of client programs that run examples/kv.c
 # and check it with tests/lib/linearize. Without arguments, seeds 3, 11 and 12
 # of profiles 2, 260 (4 and 256) and 1951 (1, 2, 4, 8, 16, 128, 256, 512 and
-# 1024), 200 actions each.
+# 1024), and seeds 4, 11 and 12 of profile 36 (4 and 32), 200 actions each.
 tests_fuzzy_iocluster_SOURCES = tests/fuzzy/iocluster.c \
   tests/fuzzy/iocluster.h tests/fuzzy/iocluster_network.c \
   tests/fuzzy/iocluster_harsh.c tests/fuzzy/iocluster_disks.c \
   tests/fuzzy/iocluster_damage.c tests/fuzzy/iocluster_kernel.c \
+  tests/fuzzy/iocluster_members.c \
   tests/fuzzy/iocluster_clients.c examples/kv.c examples/kv.h \
   tests/lib/linearize.c tests/lib/linearize.h $(IO_WORLD)
 tests_fuzzy_iocluster_LDADD = $(LIBVSR)

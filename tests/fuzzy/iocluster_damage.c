@@ -400,13 +400,20 @@ static void rot_end(uint32_t index)
 
 static bool down_candidate(uint32_t index)
 {
-    return ioc.member[index].down && ioc_may_lose(index, true);
+    return ioc.member[index].down && !ioc_gone(index) &&
+           ioc_may_lose(index, true);
 }
 
 static bool up_candidate(uint32_t index)
 {
     return ioc_up(index) && !members[index].rotting &&
            ioc_may_lose(index, true);
+}
+
+static void damage_cleared(uint32_t index)
+{
+    rot_end(index);
+    memset(&members[index], 0, sizeof(members[index]));
 }
 
 static void damage_configure(void)
@@ -509,7 +516,7 @@ static void damage_tick(void)
             ioc_trace("damage member %u: bit rot ends", i + 1);
             ioc_crash(i);
             rot_end(i);
-            if (!ioc_disk_fails(i)) {
+            if (!ioc_disk_fails(i) && !ioc_gone(i)) {
                 ioc_restart(i);
             }
         }
@@ -555,4 +562,5 @@ const struct ioc_family ioc_damage = {.name = "damage",
                                       .weight = damage_weight,
                                       .act = damage_act,
                                       .tick = damage_tick,
+                                      .cleared = damage_cleared,
                                       .stop = damage_stop};
