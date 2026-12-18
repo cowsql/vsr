@@ -707,7 +707,10 @@ A CLIENT record whose id is not the load's is `CORRUPT`.
 - `tests/integration/full_disk.c` runs groups of three whose disks are full, fail
   or hang, on one member and on all, in both durability and both sync modes. No
   replica fails or is restarted for it, and every answered request is on every
-  member afterwards, also once all have crashed and started again.
+  member afterwards, also once all have crashed and started again. Its `hot`
+  case hangs the primary's reads while every record it loads is in the tail
+  ring: the group goes on answering, also past a client's cold read that hangs
+  (decisions/hot-loads-pass-cold-reads).
 
 ## Known limits
 

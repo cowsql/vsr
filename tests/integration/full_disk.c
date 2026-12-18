@@ -28,19 +28,25 @@
  * - while a disk fails, the status of its store names the errno, and 0 after;
  * - once the fault is over every client is answered again, and no replica was
  *   restarted for it;
+ * - once the group is even again, no core waits for anything;
  * - every request answered as executed is applied on every member, once and in
  *   the order of its client, and still is after each member crashed and
  *   started again (iow_check_answers).
  *
+ * A member whose disk is stuck stands aside (decisions/stuck-disk-stands-aside):
+ * where a case says so, stuck_check holds it to what the group does meanwhile,
+ * on a backup, on the primary and on all.
+ *
  * The cases: growth (no room for another segment), errors (each kind of record
- * fails with EIO), flaky (one in five fails), hang, checkpoint (the faults
- * begin under a capture or the sync of its image), entries (the index of the
- * log is full), crash (a member whose disk refuses everything), restarts (with a
- * log close to full), behind (a member that can't capture restarts), donor (no
- * snapshot can be fetched for long), clients (more than the table takes), reads
- * (those of the primary fail while a backup lags), smallest (the smallest
- * log with a member away), and cut (a member cut off with entries nobody
- * commits).
+ * fails with EIO, or reads hang), flaky (one in five fails), hang (every record
+ * hangs), full (no free byte), checkpoint (the faults begin under a capture or
+ * the sync of its image), entries (the index of the log is full), crash (a
+ * member whose disk refuses everything), restarts (with a log close to full),
+ * behind (a member that can't capture restarts), donor (no snapshot can be
+ * fetched for long), clients (more than the table takes), reads (those of the
+ * primary fail or hang while a backup lags), smallest (the smallest log with a
+ * member away), cut (a member cut off with entries nobody commits), and hot
+ * (the primary's reads hang while what it loads is in its tail ring).
  *
  * IOW_TEST=name runs one case; IOW_SEED=n shifts every seed; IOW_TRACE=1
  * prints the simulation's trace. IOW_VIEWS=n sets for how many view timeouts
@@ -55,6 +61,7 @@
 #define WAIT_NS (30000 * IOW_MS)
 #define FLUSH_NS (20 * IOW_MS)
 #define SETTLE_NS (5 * FLUSH_NS) /* All is on media, the durable floor too. */
+#define WRITE_BEHIND_BYTES 4096u /* Of 512-byte blocks. */
 
 struct mode {
     uint32_t durability;
@@ -150,9 +157,20 @@ static uint64_t disk_bytes(const struct iow_app *app)
  * The clients
  * ---------------------------------------------------------------------- */
 
+/* The causal read under way, and whether a reply turned it away. */
+static struct {
+    struct iow_app *app;
+    uint64_t cookie;
+    bool replied;
+} reading;
+
 static void replied(struct iow_app *app, uint64_t route,
                     const struct vsr_reply *reply)
 {
+    if (app == reading.app && route == reading.cookie) {
+        reading.replied = true;
+        return;
+    }
     for (uint64_t i = 1; i <= CLIENTS; ++i) {
         struct client *c = &clients[i];
 
@@ -239,6 +257,101 @@ static void clients_active(uint64_t first, uint64_t last, bool active)
     }
 }
 
+static uint64_t busy_replies(void)
+{
+    uint64_t busy = 0;
+
+    for (uint64_t i = 1; i <= CLIENTS; ++i) {
+        busy += clients[i].busy;
+    }
+    return busy;
+}
+
+/* -------------------------------------------------------------------------
+ * What the cores do while disks are stuck (stuck-disk.md 5)
+ * ---------------------------------------------------------------------- */
+
+/* A member that reports either can't store. */
+#define STUCK (VSR_WAITING_STORE | VSR_WAITING_ROOM)
+/* Fewer than a quorum can store once this many can't: count - q + 1. */
+#define SHORT ((MEMBERS - 1u) / 2u + 1u)
+
+/* What the rounds saw from stuck_begin on. */
+static struct {
+    bool on;
+    uint32_t victims;
+    uint32_t flag;          /* Of enum vsr_waiting, that the victims show. */
+    uint64_t view[MEMBERS]; /* At the start. */
+    uint64_t high[MEMBERS]; /* The highest since. */
+    uint64_t moved_ns;      /* When a view first changed; 0: none did. */
+    uint32_t flagged;       /* The victims seen with `flag`. */
+    bool onset;             /* Every victim was. */
+    uint64_t onset_served;  /* `served` then. */
+    uint32_t leaders;       /* The members seen as NORMAL primary. */
+    /* From the first round at which SHORT members couldn't store. */
+    bool few;
+    uint64_t from[MEMBERS]; /* Their views then. */
+    uint64_t top[MEMBERS];  /* The highest since. */
+    uint64_t busy;          /* BUSY replies then. */
+    bool read;              /* A causal read got READ_READY meanwhile. */
+    bool still;             /* finish checks that no view changed. */
+} stuck;
+
+static void stuck_watch(void)
+{
+    uint32_t stores = 0;
+
+    if (!stuck.on) {
+        return;
+    }
+    for (uint32_t i = 0; i < group.count; ++i) {
+        const struct iow_app *app = group.apps[i];
+        struct vsr_status core;
+
+        if (!app->attached) {
+            continue;
+        }
+        core = core_status(app);
+        stuck.high[i] = core.view > stuck.high[i] ? core.view : stuck.high[i];
+        if (core.view != stuck.view[i] && stuck.moved_ns == 0) {
+            stuck.moved_ns = iow_now();
+        }
+        if ((core.waiting & stuck.flag) != 0) {
+            stuck.flagged |= 1u << i;
+        }
+        if (core.state == VSR_STATE_NORMAL &&
+            core.primary == app->options.core.replica) {
+            stuck.leaders |= 1u << i;
+        }
+        stores += (core.waiting & STUCK) != 0 ? 1u : 0u;
+        stuck.top[i] = core.view > stuck.top[i] ? core.view : stuck.top[i];
+    }
+    if (!stuck.onset && (stuck.victims & ~stuck.flagged) == 0) {
+        stuck.onset = true;
+        stuck.onset_served = served;
+    }
+    if (!stuck.few && stores >= SHORT) {
+        stuck.few = true;
+        stuck.busy = busy_replies();
+        for (uint32_t i = 0; i < group.count; ++i) {
+            stuck.from[i] = stuck.top[i] = core_status(group.apps[i]).view;
+        }
+    }
+}
+
+/* Before the fault: the victims will show `flag` (0: no flag is looked
+ * for). */
+static void stuck_begin(uint32_t victims, uint32_t flag)
+{
+    memset(&stuck, 0, sizeof(stuck));
+    stuck.victims = victims;
+    stuck.flag = flag;
+    for (uint32_t i = 0; i < group.count; ++i) {
+        stuck.view[i] = stuck.high[i] = core_status(group.apps[i]).view;
+    }
+    stuck.on = true;
+}
+
 /* -------------------------------------------------------------------------
  * The loop
  * ---------------------------------------------------------------------- */
@@ -246,7 +359,7 @@ static void clients_active(uint64_t first, uint64_t last, bool active)
 /* Before and after every round. */
 static void watch_group(void)
 {
-
+    stuck_watch();
     for (uint32_t i = 0; i < group.count; ++i) {
         const struct iow_app *app = group.apps[i];
         struct vsr_io_store_status store;
@@ -433,7 +546,13 @@ static void open_world(uint32_t members, const struct mode *m,
     used = strlen(running);
     (void)snprintf(running + used, sizeof(running) - used,
                    ", %s (seed %" PRIu64 ")", mode_name(m), seed);
+    /* Small, so that a member whose disk is stuck holds its STOREs soon under
+     * VSR_REPLICATED too: eight blocks, about a dozen entries (stuck-disk.md 5,
+     * decisions/store-waits-for-disk). */
+    iow.store.write_behind_bytes = WRITE_BEHIND_BYTES;
     memset(clients, 0, sizeof(clients));
+    memset(&reading, 0, sizeof(reading));
+    memset(&stuck, 0, sizeof(stuck));
     memset(expected, 0, sizeof(expected));
     memset(dry, 0, sizeof(dry));
     memset(segments, 0, sizeof(segments));
@@ -512,9 +631,15 @@ static void finish(void)
     serve_each(3);
     settle();
     for (uint32_t i = 0; i < group.count; ++i) {
+        const struct vsr_status core = core_status(group.apps[i]);
+
         CHECK(group.apps[i]->node->incarnation == incarnations[i]);
         CHECK(store_status(group.apps[i]).waiting == 0);
+        CHECK(core.waiting == 0);
+        CHECK(!stuck.still ||
+              (core.view == stuck.view[i] && stuck.high[i] == stuck.view[i]));
     }
+    stuck.on = false;
     iow_check_answers(&group);
     restart_all();
     iow_check_answers(&group);
@@ -537,22 +662,30 @@ struct fault {
     uint32_t ops;     /* Set of enum vsr_sim_disk_op that fail with EIO. */
     uint32_t ppm;     /* How often. */
     uint32_t percent; /* ENOSPC: free, of a segment. */
+    uint32_t hung;    /* Set of enum vsr_sim_disk_op that hang instead. */
 };
 
-static const struct fault full = {"full", ENOSPC, 0, 0, 0};
-static const struct fault no_segment = {"no room for a segment", ENOSPC, 0, 0,
-                                        50};
+/* No free byte: the log can't grow and no clients file can be written. */
+static const struct fault full = {"full", ENOSPC, 0, 0, 0, 0};
+static const struct fault no_segment = {
+    "no room for a segment", ENOSPC, 0, 0, 50, 0};
 static const struct fault reads_fail = {"reads", EIO, VSR_SIM_DISK_READ,
-                                        1000000, 0};
-static const struct fault all_fail = {"all", EIO, 0, 1000000, 0};
-static const struct fault refuses = {"everything", EIO, every_op, 1000000, 0};
-static const struct fault all_flaky = {"all, one in five", EIO, 0, 200000, 0};
+                                        1000000, 0,   0};
+static const struct fault reads_hang = {"hung reads",     0, 0, 0, 0,
+                                        VSR_SIM_DISK_READ};
+static const struct fault hang = {"hang", 0, 0, 0, 0, every_op};
+static const struct fault all_fail = {"all", EIO, 0, 1000000, 0, 0};
+static const struct fault refuses = {"everything", EIO, every_op,
+                                     1000000,      0,   0};
+static const struct fault all_flaky = {
+    "all, one in five", EIO, 0, 200000, 0, 0};
 static const struct fault kinds[] = {
-    {"writes", EIO, VSR_SIM_DISK_WRITE, 1000000, 0},
-    {"fsyncs", EIO, VSR_SIM_DISK_FSYNC, 1000000, 0},
-    {"growths", EIO, VSR_SIM_DISK_FALLOCATE, 1000000, 0},
-    {"reads", EIO, VSR_SIM_DISK_READ, 1000000, 0},
-    {"all", EIO, 0, 1000000, 0},
+    {"writes", EIO, VSR_SIM_DISK_WRITE, 1000000, 0, 0},
+    {"fsyncs", EIO, VSR_SIM_DISK_FSYNC, 1000000, 0, 0},
+    {"growths", EIO, VSR_SIM_DISK_FALLOCATE, 1000000, 0, 0},
+    {"reads", EIO, VSR_SIM_DISK_READ, 1000000, 0, 0},
+    {"all", EIO, 0, 1000000, 0, 0},
+    {"hung reads", 0, 0, 0, 0, VSR_SIM_DISK_READ},
 };
 
 /* Members as a set: bit i is group.apps[i]. */
@@ -563,6 +696,22 @@ static uint32_t member_of(const struct iow_app *app)
     return 1u << app->node->index;
 }
 
+/* Which members a fault hits. */
+enum victims { BACKUP, PRIMARY, EVERY, VICTIMS };
+
+static const char *const victim_names[VICTIMS] = {"a backup", "the primary",
+                                                  "all"};
+
+static uint32_t victims_of(uint32_t who)
+{
+    const struct iow_app *primary = iow_group_primary(&group);
+
+    CHECK(primary != NULL);
+    return who == EVERY     ? ALL
+           : who == PRIMARY ? member_of(primary)
+                            : 1u << (primary->node->index + 1) % MEMBERS;
+}
+
 static void fault_begin(uint32_t members, const struct fault *fault)
 {
     for (uint32_t i = 0; i < group.count; ++i) {
@@ -571,7 +720,9 @@ static void fault_begin(uint32_t members, const struct fault *fault)
         if ((members & 1u << i) == 0) {
             continue;
         }
-        if (fault->error == ENOSPC) {
+        if (fault->hung != 0) {
+            vsr_sim_disk_hang_ops(iow.sim, i, fault->hung);
+        } else if (fault->error == ENOSPC) {
             disk.capacity_bytes =
                 disk_bytes(group.apps[i]) +
                 iow.store.segment_bytes * fault->percent / 100;
@@ -601,9 +752,79 @@ static void fault_end(void)
 {
     for (uint32_t i = 0; i < group.count; ++i) {
         vsr_sim_set_node_disk(iow.sim, i, NULL);
+        vsr_sim_disk_hang_ops(iow.sim, i, 0);
     }
     wait_for(none_waits, NULL);
     memset(expected, 0, sizeof(expected));
+}
+
+/* While the fault lasts, after stuck_begin (stuck-disk.md 5):
+ * - on a backup, the group answers more than 100 requests once the backup
+ *   shows its flag, and finish finds every view where it was at the start;
+ * - on the primary, it shows its flag, another member becomes primary, and
+ *   the group answers more than 100 requests from then;
+ * - on all, from the first round at which fewer than a quorum could store
+ *   every view rose by at most one, requests were answered BUSY, and a causal
+ *   read was answered (causal_read). */
+static void stuck_check(uint32_t who)
+{
+    CHECK(stuck.on && stuck.onset);
+    if (who == BACKUP || who == PRIMARY) {
+        CHECK(served > stuck.onset_served + 100);
+    }
+    if (who == BACKUP) {
+        stuck.still = true;
+    }
+    if (who == PRIMARY) {
+        CHECK((stuck.leaders & ~stuck.victims) != 0);
+    }
+    if (who == EVERY) {
+        CHECK(stuck.few && stuck.read);
+        CHECK(busy_replies() > stuck.busy);
+        for (uint32_t i = 0; i < group.count; ++i) {
+            CHECK(stuck.top[i] <= stuck.from[i] + 1);
+        }
+    }
+}
+
+static bool few_can_store(void *ctx)
+{
+    (void)ctx;
+    return stuck.few;
+}
+
+static bool flags_shown(void *ctx)
+{
+    (void)ctx;
+    return stuck.onset;
+}
+
+static bool read_answered(void *ctx)
+{
+    return reading.replied || reading.app->read_ready > *(uint64_t *)ctx;
+}
+
+/* Once fewer than a quorum can store: a NORMAL member answers a causal read
+ * of what it has applied, with READ_READY. */
+static void causal_read(void)
+{
+    uint64_t before;
+
+    wait_for(few_can_store, NULL);
+    reading.app = NULL;
+    for (uint32_t i = 0; i < group.count && reading.app == NULL; ++i) {
+        if (core_status(group.apps[i]).state == VSR_STATE_NORMAL) {
+            reading.app = group.apps[i];
+        }
+    }
+    CHECK(reading.app != NULL);
+    before = reading.app->read_ready;
+    reading.replied = false;
+    reading.cookie = iow_read(reading.app, core_status(reading.app).applied,
+                              VSR_READ_CAUSAL);
+    wait_for(read_answered, &before);
+    CHECK(!reading.replied && reading.app->read_ready == before + 1);
+    stuck.read = true;
 }
 
 /* Each of `members` has been seen to wait since `seen` was empty. */
@@ -643,22 +864,6 @@ static void check_waiting(uint32_t members)
 /* -------------------------------------------------------------------------
  * 1: no room for another segment
  * ---------------------------------------------------------------------- */
-
-/* Which members a fault hits. */
-enum victims { BACKUP, PRIMARY, EVERY, VICTIMS };
-
-static const char *const victim_names[VICTIMS] = {"a backup", "the primary",
-                                                  "all"};
-
-static uint32_t victims_of(uint32_t who)
-{
-    const struct iow_app *primary = iow_group_primary(&group);
-
-    CHECK(primary != NULL);
-    return who == EVERY     ? ALL
-           : who == PRIMARY ? member_of(primary)
-                            : 1u << (primary->node->index + 1) % MEMBERS;
-}
 
 static uint64_t slots_of(const struct iow_app *app)
 {
@@ -764,11 +969,19 @@ static void checkpoint(uint32_t members)
     }
 }
 
+/* Failed writes make the victims wait for their STOREs, and reads that fail or
+ * hang for their LOADs. Each is checked as stuck_check says, reads on a backup
+ * only: those of the primary are the case `reads`. */
 static void errors_case(const struct mode *m, const struct fault *fault,
                         uint32_t who)
 {
-    const bool reads = (fault->ops & VSR_SIM_DISK_READ) != 0;
+    const bool reads = ((fault->ops | fault->hung) & VSR_SIM_DISK_READ) != 0;
     const bool growths = (fault->ops & VSR_SIM_DISK_FALLOCATE) != 0;
+    const bool writes = fault->error == EIO &&
+                        (fault->ops == 0 || fault->ops == VSR_SIM_DISK_WRITE);
+    const uint32_t flag = writes  ? VSR_WAITING_STORE
+                          : reads ? VSR_WAITING_LOAD
+                                  : 0;
     uint32_t victims;
     uint64_t before;
 
@@ -787,6 +1000,7 @@ static void errors_case(const struct mode *m, const struct fault *fault,
     }
     think_ns = 5 * IOW_MS;
     before = served;
+    stuck_begin(victims, flag);
     fault_begin(victims, fault);
     if (reads) {
         thaw();
@@ -794,7 +1008,14 @@ static void errors_case(const struct mode *m, const struct fault *fault,
     if (fault->ops == VSR_SIM_DISK_FSYNC) {
         checkpoint(ALL); /* The flushes there are with O_DSYNC writes. */
     }
-    wait_waiting(victims);
+    if (fault->hung != 0) {
+        wait_for(flags_shown, NULL); /* A hang has no errno. */
+    } else {
+        wait_waiting(victims);
+    }
+    if (writes && who == EVERY) {
+        causal_read();
+    }
     think_ns = 100 * IOW_MS;
     run_for(3000 * IOW_MS);
     if (!growths) {
@@ -802,6 +1023,9 @@ static void errors_case(const struct mode *m, const struct fault *fault,
     }
     if (who == BACKUP || growths) {
         CHECK(served > before + 100);
+    }
+    if (writes || (reads && who == BACKUP)) {
+        stuck_check(who);
     }
     fault_end();
     finish();
@@ -840,13 +1064,15 @@ static void test_flaky(void)
 }
 
 /* -------------------------------------------------------------------------
- * 4: a disk hangs
+ * 4: a disk hangs, or has no free byte
  * ---------------------------------------------------------------------- */
 
+/* Every record of the victims' disks hangs for `ns`: their STOREs wait, and
+ * the group goes on as stuck_check says. */
 static void hang_case(const struct mode *m, uint32_t who, uint64_t ns)
 {
     uint32_t victims;
-    uint64_t before;
+    uint64_t end;
 
     open_world(MEMBERS, m, "hang: %s for %" PRIu64 " s", victim_names[who],
                ns / (1000 * IOW_MS));
@@ -857,18 +1083,17 @@ static void hang_case(const struct mode *m, uint32_t who, uint64_t ns)
     }
     open_group(MEMBERS);
     victims = victims_of(who);
-    before = served;
-    for (uint32_t i = 0; i < MEMBERS; ++i) {
-        vsr_sim_disk_hang(iow.sim, i, (victims & 1u << i) != 0);
-    }
     think_ns = ns / 200;
-    run_for(ns);
-    if (who == BACKUP) {
-        CHECK(served > before + 100);
+    end = iow_now() + ns;
+    stuck_begin(victims, VSR_WAITING_STORE);
+    fault_begin(victims, &hang);
+    if (who == EVERY) {
+        causal_read();
     }
-    for (uint32_t i = 0; i < MEMBERS; ++i) {
-        vsr_sim_disk_hang(iow.sim, i, 0);
-    }
+    CHECK(iow_now() < end);
+    run_for(end - iow_now());
+    stuck_check(who);
+    fault_end();
     think_ns = 25 * IOW_MS;
     finish();
 }
@@ -881,6 +1106,39 @@ static void test_hang(void)
         hang_case(&modes[m], BACKUP, 60000 * IOW_MS);
         hang_case(&modes[m], PRIMARY, 60000 * IOW_MS);
         hang_case(&modes[m], EVERY, 10000 * IOW_MS);
+    }
+}
+
+/* The victims' disks have no free byte: their logs fill, and their checkpoints
+ * fail for want of a clients file, so they wait for room (stuck-disk.md 2.1)
+ * and the group goes on as stuck_check says. */
+static void full_case(const struct mode *m, uint32_t who)
+{
+    uint32_t victims;
+
+    open_world(MEMBERS, m, "full: %s", victim_names[who]);
+    open_group(MEMBERS);
+    victims = victims_of(who);
+    think_ns = 5 * IOW_MS;
+    stuck_begin(victims, VSR_WAITING_ROOM);
+    fault_begin(victims, &full);
+    wait_for(flags_shown, NULL);
+    check_waiting(victims);
+    if (who == EVERY) {
+        causal_read();
+    }
+    run_for(1000 * IOW_MS);
+    stuck_check(who);
+    fault_end();
+    finish();
+}
+
+static void test_full(void)
+{
+    for (uint32_t m = 0; m < 4; ++m) {
+        for (uint32_t who = 0; who < VICTIMS; ++who) {
+            full_case(&modes[m], who);
+        }
     }
 }
 
@@ -1335,7 +1593,7 @@ static void test_clients(void)
 }
 
 /* -------------------------------------------------------------------------
- * 11: the primary's reads fail for very long
+ * 11: the primary's reads fail or hang for very long
  * ---------------------------------------------------------------------- */
 
 static uint64_t last_view(void)
@@ -1368,10 +1626,10 @@ static bool left_view(void *ctx)
     return core_status(group.apps[0]).view != 0;
 }
 
-/* Member 1 is the primary whose reads fail, member 2 lags. Member 3 is away
- * while member 2 asks member 1 for entries it can't read. Member 1 sends
- * member 2 heartbeats while their LOAD is young, then stands aside: it falls
- * silent, and calls and votes in no view change
+/* Member 1 is the primary whose reads fail with EIO or hang, member 2 lags.
+ * Member 3 is away while member 2 asks member 1 for entries it can't read.
+ * Member 1 sends member 2 heartbeats while their LOAD is young, then stands
+ * aside: it falls silent, and calls and votes in no view change
  * (decisions/stuck-disk-stands-aside). Member 2 calls alone, so the views
  * stand (decisions/view-called-by-quorum). Once member 3 is back, it and
  * member 2 are NORMAL in one view within a few view timeouts, after at most
@@ -1379,8 +1637,10 @@ static bool left_view(void *ctx)
  * requests. The views then stay still while the fault lasts, for twice as many
  * view timeouts as hard states would fill a log of the two and at least
  * READS_STILL, and the two store at most READS_STORES times, and
- * READS_PER_ANSWER more for each answer. */
-static void reads_case(const struct mode *m, bool asking)
+ * READS_PER_ANSWER more for each answer. Member 1 still waits for its LOAD
+ * then. */
+static void reads_case(const struct mode *m, const struct fault *fault,
+                       bool asking)
 {
     enum {
         READS_VIEWS = 3,
@@ -1397,7 +1657,8 @@ static void reads_case(const struct mode *m, bool asking)
     uint64_t answers;
     uint64_t stored[MEMBERS];
 
-    open_world(MEMBERS, m, "reads: %s requests", asking ? "with" : "without");
+    open_world(MEMBERS, m, "reads: %s, %s requests", fault->name,
+               asking ? "with" : "without");
     iow.segments = 3;
     iow.limits.batch_entries = 2;
     iow.limits.message_bytes = 1024;
@@ -1416,7 +1677,7 @@ static void reads_case(const struct mode *m, bool asking)
     vsr_sim_isolate(iow.sim, lagging, 1);
     serve_one_by_one(30);
     begun = last_view();
-    fault_begin(1u, &reads_fail);
+    fault_begin(1u, fault);
     vsr_sim_isolate(iow.sim, lagging, 0);
     vsr_sim_isolate(iow.sim, away, 1);
     wait_for(left_view, NULL);
@@ -1442,6 +1703,7 @@ static void reads_case(const struct mode *m, bool asking)
               READS_STORES + READS_PER_ANSWER * (served - answers));
     }
     check_waiting(1u);
+    CHECK((core_status(group.apps[0]).waiting & VSR_WAITING_LOAD) != 0);
     think_ns = 25 * IOW_MS;
     fault_end();
     finish();
@@ -1450,8 +1712,9 @@ static void reads_case(const struct mode *m, bool asking)
 static void test_reads(void)
 {
     for (uint32_t m = 0; m < 4; ++m) {
-        reads_case(&modes[m], false);
-        reads_case(&modes[m], true);
+        reads_case(&modes[m], &reads_fail, false);
+        reads_case(&modes[m], &reads_fail, true);
+        reads_case(&modes[m], &reads_hang, true);
     }
 }
 
@@ -1612,6 +1875,86 @@ static void test_cut(void)
 }
 
 /* -------------------------------------------------------------------------
+ * 14: the primary's reads hang while all it loads is in memory
+ * ---------------------------------------------------------------------- */
+
+/* Notes in *ctx, a bool, that the watched node's disk was given a read. */
+static bool cold_read(void *ctx, const struct vsr_sim_trace_event *event)
+{
+    if (event->kind == VSR_SIM_TRACE_SUBMIT &&
+        vsr_sim_disk_kind((uint8_t)event->opcode) == VSR_SIM_DISK_READ) {
+        *(bool *)ctx = true;
+    }
+    return false;
+}
+
+static bool cold_seen(void *ctx)
+{
+    return *(const bool *)ctx;
+}
+
+/* The primary loads a client's record for every request, as its cache holds
+ * one, and no backup lags: every LOAD of the known clients is of records in the
+ * tail ring. The primary's reads hang. Its log was emptied by a checkpoint just
+ * before, so none falls due meanwhile.
+ * - The group answers HOT_ANSWERS requests with no view change, and the disk is
+ *   given no read: nothing the known clients ask needs one.
+ * - Then a client whose record left the ring asks: its LOAD is cold, and its
+ *   read hangs. The LOADs of the known clients pass it
+ *   (decisions/hot-loads-pass-cold-reads): the group answers HOT_ANSWERS more
+ *   with no view change, all before the primary's LOAD is view_timeout_ns old
+ *   and it stands aside, which a longer view timeout leaves room for. */
+static void hot_case(const struct mode *m)
+{
+    enum { HOT_ANSWERS = 200 };
+    const uint64_t late = KNOWN + 1; /* The client whose record is cold. */
+    struct iow_app *primary;
+    bool cold = false;
+    uint64_t want;
+
+    open_world(MEMBERS, m, "hot");
+    iow.limits.client_cache_entries = 1;
+    iow.segments = 16;
+    iow.max_entries = 1024;
+    iow.heartbeat_ns = 100 * IOW_MS;
+    iow.view_timeout_ns = 1000 * IOW_MS;
+    open_group(MEMBERS);
+    clients_active(late, late, true);
+    serve_each(1);
+    checkpoint_all();
+    clients_active(1, KNOWN, true);
+    serve(100); /* The late client's record leaves the ring. */
+    serve_each(2);
+    primary = primary_of();
+    CHECK(primary != NULL);
+    think_ns = 5 * IOW_MS;
+    want = served + HOT_ANSWERS;
+    stuck_begin(0, 0);
+    iow_watch(primary->node, cold_read, &cold);
+    fault_begin(member_of(primary), &reads_hang);
+    wait_for(served_enough, &want);
+    CHECK(!cold && stuck.moved_ns == 0);
+    CHECK(core_status(primary).waiting == 0);
+    clients[late].next_ns = 0;
+    clients_active(late, late, true);
+    wait_for(cold_seen, &cold);
+    want = served + HOT_ANSWERS;
+    CHECK(run_until(served_enough, &want, iow.view_timeout_ns));
+    CHECK(stuck.moved_ns == 0 && clients[late].open);
+    CHECK(primary_of() == primary);
+    iow_watch_end();
+    fault_end();
+    finish();
+}
+
+static void test_hot(void)
+{
+    for (uint32_t m = 0; m < 4; ++m) {
+        hot_case(&modes[m]);
+    }
+}
+
+/* -------------------------------------------------------------------------
  * Main
  * ---------------------------------------------------------------------- */
 
@@ -1621,13 +1964,14 @@ int main(void)
         const char *name;
         void (*run)(void);
     } tests[] = {
-        {"growth", test_growth},         {"errors", test_errors},
-        {"flaky", test_flaky},           {"hang", test_hang},
-        {"checkpoint", test_checkpoint}, {"entries", test_entries},
-        {"crash", test_crash},           {"restarts", test_restarts},
-        {"behind", test_behind},         {"donor", test_donor},
-        {"clients", test_clients},       {"reads", test_reads},
-        {"smallest", test_smallest},     {"cut", test_cut},
+        {"growth", test_growth},     {"errors", test_errors},
+        {"flaky", test_flaky},       {"hang", test_hang},
+        {"full", test_full},         {"checkpoint", test_checkpoint},
+        {"entries", test_entries},   {"crash", test_crash},
+        {"restarts", test_restarts}, {"behind", test_behind},
+        {"donor", test_donor},       {"clients", test_clients},
+        {"reads", test_reads},       {"smallest", test_smallest},
+        {"cut", test_cut},           {"hot", test_hot},
     };
     const char *only = getenv("IOW_TEST");
     const char *seed_text = getenv("IOW_SEED");

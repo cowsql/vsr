@@ -1,6 +1,6 @@
 # A LOAD whose records are in the tail ring passes a cold read
 
-Governs: `src/io/store.c`, `src/io/store.h`, `include/vsr-io.h`, `tests/unit/store.c`
+Governs: `src/io/store.c`, `src/io/store.h`, `include/vsr-io.h`, `tests/unit/store.c`, `tests/integration/full_disk.c`
 
 A LOAD whose records are all in the tail ring when the store looks at it is
 answered as soon as a lease and a slab are free, whatever is ahead of it in
