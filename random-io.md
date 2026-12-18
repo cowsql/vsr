@@ -84,7 +84,17 @@ it where the code shows it wrong. Shared names are in `contracts.md`.
   bytes the failed flush lost are never written again. The simulation loses
   them at a crash whatever `unsynced_keep_ppm` says (vsr-sim.h, disk faults),
   so a crash after FSYNC errors (FDATASYNC sync mode, or VSR_REPLICATED's
-  flushes) shows it by I3.
+  flushes) shows it by I3. Found (disks, 2026-12-18): seed 1, profile 17
+  (warm and disks), 200 steps, I3 ("member 3 recovered transaction 0 of at
+  least 273"), with no steering.
+- **What the disks change departed from, and recorded on g:** EIO is drawn only
+  on a READY store and never on PATH ops, since a store's open fails on an EIO
+  other than a read's (io/store-open.md "Shortages and errors"); a member
+  that crashes leaves its disk fault at the next `tick`, before any restart.
+  A family that crashes and restarts a member within one action (harsh) must
+  keep that true. The client oracle accepts STALE_REQUEST for a number below
+  the client's current one (vsr-api.md). iocluster.md "Actions" 16 and
+  "Clients" say both.
 - **Fatal ACCEPT** (kernel): src/io/link.c `listener_complete`. Put back: an
   ACCEPT that fails with any errno but ECANCELED and ECONNABORTED sets
   `io->stats.failure`. Found by I5.
