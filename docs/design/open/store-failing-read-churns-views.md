@@ -26,12 +26,15 @@ A backup that still hears its primary stays in the view, though it is not
 (decisions/transfer-renews-election). The other two then serve. One that admits
 no message hears nothing, so no quorum calls for its view: it goes at most one
 view on, and the other two settle in one view and serve
-(decisions/view-called-by-quorum). `tests/integration/full_disk.c` (`reads`)
-shows that, with requests and without. A member that hears the others' calls
+(decisions/view-called-by-quorum). A member that hears the others' calls
 but never gets to `NORMAL` in a view change that needs its log is in a view a
 quorum called for: each such round ends at its timer, the next view's calls
 move the others, and the views go on changing while the disk fails. A read that
-hangs does the same.
+hangs does the same. `tests/integration/full_disk.c` (`reads`) has such a
+member: a primary that can't read drops the fetches of a lagging backup and
+hears its calls, and the views change while the third member is away. Once the
+third is back, the two others are `NORMAL` in one view and serve, with requests
+and without; the case doesn't check that the views stand.
 
 Each of these views stores a hard state, a block at least, on every member:
 
