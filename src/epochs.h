@@ -16,6 +16,8 @@ uint64_t vsr_epochs_deadline(const struct vsr *v);
 void vsr_epochs_stop(struct vsr *v);
 void vsr_epochs_recovered(struct vsr *v);
 void vsr_epochs_normal(struct vsr *v);
+/* A later epoch's descriptor waits for the old epoch's fence. */
+bool vsr_epochs_waiting(const struct vsr *v);
 void vsr_epochs_committed(struct vsr *v, const struct vsr_entry *entry);
 bool vsr_epochs_apply_allowed(const struct vsr *v,
                               const struct vsr_entry *entry);
