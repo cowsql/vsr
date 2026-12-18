@@ -644,8 +644,9 @@ finds nothing new.
   groups, capture, the stores' file slots,
   streams, busy attach and detach, prepare's order, stale completions,
   EXTERNAL handshakes, `vsr_io_run` (a refused submission offered again,
-  the `refused` hook), a small ring, stream timers, redial,
-  a view change, replicated flushes, and purity (`tests/lib/pure_executor`
+  the `refused` hook, a close while a stream dials), prepare's deadline
+  after that close (`test_close_deadline`), a small ring, stream timers,
+  redial, a view change, replicated flushes, and purity (`tests/lib/pure_executor`
   around every primitive).
 - `tests/integration/engine`: real engines, cores and stores on simulated
   nodes. It covers attach modes, a group's life cycle, the client limit, close
@@ -678,8 +679,6 @@ finds nothing new.
   (open/engine-refused-send-retry-delay).
 - A REQUEST the core refuses gets no REPLY
   (open/engine-refused-request-no-reply).
-- A close that finds a requester's stream still dialing never finishes
-  (open/stream-close-while-dialing).
 - A replica can reach STOPPED with caller events still queued, and detach
   drops their leases without a RELEASE
   (open/engine-stopped-queued-events).

@@ -8,12 +8,12 @@ The engine never arms a kernel timer for itself. Every engine deadline
 interval, the sync delay, stream inactivity, the snapshot module's step
 retry) is an entry of one deadline set. `vsr_io_prepare` reports the
 earliest entry as its deadline, unless a deferred completion is due
-sooner (decisions/step-loop) or its batch filled, which makes the
-deadline now. The loop passes it to the executor's wait. `vsr_io_poll`
-drains the entries that are due. It dispatches the link, dial and stream
-entries to their modules. The core, flush, sync and
-snapshot entries need no dispatch, since the poll's TIME event and the
-store's and snapshot module's polls check them.
+sooner (decisions/step-loop), its batch filled, or a stream waits for
+nothing but the next poll. The last two make the deadline now. The loop
+passes it to the executor's wait. `vsr_io_poll` drains the entries that are
+due. It dispatches the link, dial and stream entries to their modules. The
+core, flush, sync and snapshot entries need no dispatch, since the poll's
+TIME event and the store's and snapshot module's polls check them.
 
 How handles are numbered and ties break: decisions/deadline-tie-break.
 How entries armed while completions are processed are moved to the next
