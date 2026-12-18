@@ -239,6 +239,12 @@ static void store_apply(struct instance *in, const struct vsr_store *store)
             const struct vsr_entry *entries = change->data;
             for (uint32_t i = 0; i < change->count; i++) {
                 size_t slot = 0;
+                bool held = false;
+                /* An entry the log holds already is stored again. */
+                for (size_t j = 0; j < LOG_ENTRIES; j++)
+                    held |= in->log[j].used && in->log[j].op == entries[i].op;
+                if (held)
+                    continue;
                 while (slot < LOG_ENTRIES && in->log[slot].used)
                     slot++;
                 CHECK(slot < LOG_ENTRIES);

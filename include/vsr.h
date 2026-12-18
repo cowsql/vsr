@@ -452,6 +452,9 @@ struct vsr_loaded {
     uint32_t reserved;
 };
 
+/* An APPEND names entries at the log's end, or entries the log holds, all below
+ * its end and unchanged: those are stored again, and the log, its end and the
+ * clients' index stay as they are. One APPEND never does both. */
 enum vsr_change_type {
     VSR_STORE_APPEND,     /* first/count/data: consecutive vsr_entry[]. */
     VSR_STORE_TRUNCATE,   /* Remove uncommitted suffix at first; no data. */

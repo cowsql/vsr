@@ -215,11 +215,15 @@ completion is reported; a message to deliver, drop or duplicate, by index.
 has no limit until a test sets one, nor after a restart.
 `mem_node_bound_log` instead gives a node a log of so many records, and the host
 then reports the room itself, before every step that may find it changed. An
-APPEND takes a record for each entry, and whatever else its STORE changes one
-more. They are free again below the floor of decisions/freeing-floor, of which
-only the kept versions and the readers are left out. The room is what is free,
-less 16 records kept back for checkpoints and starts, less 2 for each op whose
-result isn't stored, divided by 3. A STORE past the bound fails the test.
+APPEND takes a record for each entry, the held entries it names again too, and
+whatever else its STORE changes one more. They are free again below the floor of
+decisions/freeing-floor, of which only the kept versions and the readers are left
+out. An op's record there is its newest one at that revision, so a tail stored
+again frees the older ones. The room is what is free,
+less 16 records kept back for checkpoints and starts, less 3 for each op whose
+result isn't stored, divided by 4, and no more than leaves (bound − 16) / 4 such
+ops: an entry's record, one to store it again, its commitment and its result
+(decisions/uncommitted-tail-moves). A STORE past the bound fails the test.
 Restarts keep the log, a crash what is on media, and a lost disk empties it. A
 RECLAIM on such a node syncs the store through its revision first, since under
 `VSR_REPLICATED` nothing else would let the log free.

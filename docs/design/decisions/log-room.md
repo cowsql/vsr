@@ -11,7 +11,11 @@ arithmetic.
   a TRIM each, and the hard states of a start, a recovery or a few view changes
   between them. Records without an entry are never held back: it is theirs.
 - **An entry is paid for whole when it is accepted**, with the commitment and the
-  result that follow, at the largest size, in whole blocks.
+  result that follow and a second record of itself, at the largest size, in whole
+  blocks. The second record pays for storing it again if nobody commits it
+  (decisions/uncommitted-tail-moves).
+- **The open ops are bounded** by what the allocated slots but one take after the
+  reserve, so that a moved tail always leaves room behind it.
 - **Only slots that exist count**, free or on their way to it. One that only a
   growth would add doesn't: the disk may be full.
 - **The growth comes ahead**, when less than one slot and one entry is left.
@@ -31,6 +35,9 @@ Why:
   (decisions/full-log-takes-a-checkpoint).
 - Worst cases cost a checkpoint that comes a little early. An average would be
   wrong for a log of the largest records, and the replica would fail.
+- A tail that nobody commits frees its slots only by moving to the log's end. Its
+  copies must fit in the slots the rest of the log leaves, wherever the current
+  segment stands.
 - A slot loses its tail to a record that doesn't fit, by less than the largest
   record. Counted slot by slot, the number holds however the records fall.
 - A growth takes as long as the disk does. Asked for only when a STORE needs the

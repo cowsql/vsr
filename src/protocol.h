@@ -148,6 +148,13 @@ struct vsr_protocol {
      * the end of a PREPARE for lack of room, and the primary sends it again. A
      * primary that no longer retains those entries doesn't, so it expires. */
     uint64_t cut_until;
+    /* The move of a tail that nobody commits (move_poll in protocol.c): the
+     * next op it stores again and the end of the ops it covers; move_end is 0
+     * while none is under way. */
+    uint64_t move_next;
+    uint64_t move_end;
+    /* The last STORE that stored entries, or the start's last sequence. */
+    uint64_t entry_sequence;
     uint64_t load_first;
     uint64_t load_end;
     uint64_t cache_stamp;

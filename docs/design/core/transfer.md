@@ -189,6 +189,12 @@ entry can stop the replay, a CHECK_EPOCH of an epoch that isn't STEADY here
 ([epochs.md](epochs.md)). In a handoff the next round then finds a newer
 checkpoint of a donor and adopts it.
 
+With nothing to apply or capture either, the log holds only uncommitted
+entries. Between two chunks, with nothing out, the replica stores that tail
+again at the log's end, a piece at a time, so that the slots behind it free
+(decisions/uncommitted-tail-moves); the host then reports room for the entries
+the fetch lacks.
+
 **The election timer.** A catch-up and a backup's transfer after START_VIEW
 follow a primary that may be healthy, so progress renews their election
 timer, and only a transfer that has stopped moves the group to the next
@@ -284,7 +290,10 @@ The fetch server (`receive_fetch`, `server_poll`):
   either asks again, after `retry_ns` each time, until the source has. It may
   take a checkpoint for each part that the source commits meanwhile
   ([open/transfer-checkpoints-unbounded](../open/transfer-checkpoints-unbounded.md)).
-  If the source needs this member to commit them, both wait
+  If the source needs this member to commit them, the member moves its tail
+  and then has room for what it lacks
+  ([decisions/uncommitted-tail-moves](../decisions/uncommitted-tail-moves.md)).
+  A tail it can't read doesn't move
   ([open/store-views-fill-log](../open/store-views-fill-log.md)).
 - A replica in a handoff refuses every fetch until it holds the history through
   the boundary. No completion or deadline lifts that refusal, so a host that

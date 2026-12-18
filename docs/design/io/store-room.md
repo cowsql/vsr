@@ -2,7 +2,7 @@
 
 Covers: nothing; [store.md](store.md) covers the store's files and links this doc.
 Contract: `include/vsr-io.h` "Replicas and the store"; `include/vsr.h` (ROOM and CLIENT_ROOM)
-Tests: `tests/unit/store.c`, `tests/unit/engine.c`, `tests/integration/log_room.c`, `tests/integration/full_disk.c`, `tests/integration/engine.c`
+Tests: `tests/unit/store.c`, `tests/unit/engine.c`, `tests/integration/log_room.c`, `tests/integration/full_disk.c`, `tests/integration/engine.c`, `tests/integration/full_log.c`
 
 ## Purpose
 
@@ -40,7 +40,8 @@ record:
 | --- | --- |
 | `record` | a record without entries, results or manifest |
 | `apply` | what an entry in the log still costs: a record with its commitment, and one with its result |
-| `entry` | a new entry: a record with one maximal entry, and `apply` |
+| `copy` | a record with one maximal entry: what storing an entry again costs (decisions/uncommitted-tail-moves) |
+| `entry` | a new entry: its own record, the `copy` it owes, and `apply` |
 | `reserve` | 16 `record`s and two manifests: two checkpoints, and a start, a recovery or a few view changes between them |
 | `usable` | what a slot takes for sure: `segment_bytes` less the segment header, one largest record and a block |
 
@@ -49,8 +50,10 @@ record:
 ```text
 takes = rest of the current segment, if it still takes a largest record
         + usable for each slot that is FREE, FREEING or FLUSHING
-owes  = held STOREs + reserve + apply for each entry without a stored result
-room  = (takes - owes) / entry, at least 0
+open  = ops of the log without a stored result
+owes  = held STOREs + reserve + (apply + copy) for each open op
+most  = ((allocated slots - 1) * usable - reserve) / entry
+room  = (takes - owes) / entry, at least 0, and at most most - open
 ```
 
 and never more than the op ring has rows for: `max_entries` less the ops from
@@ -62,8 +65,12 @@ and never more than the op ring has rows for: `max_entries` less the ops from
 - An entry is paid for whole when it is accepted. Its result and commitment are
   owed until they are stored, so an entry that is appended lowers the number by
   one at the most.
-- A witness stores no results. It owes one `record` for each op above the
-  commitment it stored.
+- A witness stores no results. It owes one `record` and one `copy` for each op
+  above the commitment it stored.
+- `most` bounds the open ops so that a move of the whole tail always leaves room
+  behind it for the next move and the reserve: once every other slot has freed,
+  the open ops' records take at most `open * copy`. The rest of the current
+  segment doesn't count there, since a move doesn't give it back.
 - It is 0 until the store is `READY`. A fenced store gives `UINT64_MAX`, no
   limit: the next STORE tells the core, which would otherwise wait for room that
   never comes.
@@ -83,8 +90,9 @@ come from a replica with another limit (`clients_check`), and are refused.
 ### Growth ahead
 
 While the file has fewer than `max_segments` slots, the store asks for the next
-one as soon as less than `usable + entry` is left of `takes - owes`
-(`growth_due`), so about one slot before the room is 0. Traffic goes on
+one as soon as less than `usable + entry` is left of `takes - owes`, or the open
+ops come within `usable / entry` of `most`, which a slot more raises
+(`growth_due`): about one slot before the room is 0. Traffic goes on
 meanwhile. A growth that fails waits like any other
 ([store.md](store.md) "Failed operations of a running store"), and the log goes
 on in the slots it has. One that is not out is dropped once no STORE waits for it
@@ -97,6 +105,13 @@ that a LOAD, a capture or a write kept is free at the poll after that ended, and
 asks for a growth that is due. While the room is 0 it also asks for the flush
 that a RECLAIM or a base term waits for (decisions/freeing-floor). With some room
 it leaves that to the store's own cadence, and no traffic pays for it.
+
+### A tail that nobody commits
+
+A short replica with nothing to apply or checkpoint stores its uncommitted tail
+again at the log's end, a piece at a time, and the slots behind it free
+(decisions/uncommitted-tail-moves). An APPEND that names held entries again
+raises no end and takes no room: each one's `copy` was counted with it.
 
 ### The smallest log
 
@@ -131,17 +146,20 @@ last number the core took.
 ## Failure handling
 
 A STORE that needs a slot when none can free still fails `FAILED`, which fences
-(decisions/freeing-floor). The reserve keeps normal work from getting there. What
-gets there is in open/store-views-fill-log.
+(decisions/freeing-floor). The reserve, the copies and the move of an
+uncommitted tail keep normal work from getting there
+(decisions/uncommitted-tail-moves). What gets there is in
+open/store-views-fill-log.
 
 ## Tests
 
-- `tests/unit/store.c`: the rule of the smallest log (`test_check_room`), a table
-  worked out by hand (`test_room_cases`), held STOREs (`test_room_held`), random
+- `tests/unit/store.c`: the costs (`test_costs`), the rule of the smallest log
+  (`test_check_room`), a table worked out by hand (`test_room_cases`), held STOREs (`test_room_held`), random
   runs of the largest records that must fit (`test_room_fits`), slots that free
   without a STORE (`test_slot_frees_alone`, `test_room_spares_flush`), the growth
-  (`test_growth_ahead`) and two histories of clients
-  (`test_restore_two_histories`).
+  (`test_growth_ahead`), two histories of clients
+  (`test_restore_two_histories`), and moves of the longest tail of the largest
+  entries that never fail a STORE (`test_move_room`).
 - `tests/unit/engine.c`: the events' order and repetition (`test_room_first`),
   requests refused and accepted at the client limit, and an attach to a log too
   small.
@@ -151,21 +169,26 @@ gets there is in open/store-views-fill-log.
 - `tests/integration/full_disk.c`: an index that fills while a disk is full or
   fails, 120 restarts of a log with room for two entries, and 30 of a member that
   can't capture while the others have, and the smallest log while a member of
-  three is away, for 300 of the largest requests.
+  three is away, for 300 of the largest requests, and a member cut off with an
+  uncommitted tail through many views (`cut`).
+- `tests/integration/full_log.c`: two short members whose logs block each other
+  go on once a tail moved (`tail_block`).
 - `tests/integration/engine.c`: a ninth client gets `LIMIT` while eight go on,
   and a backup whose table is full answers `NOT_PRIMARY` and packs what comes
   (`admission_case`).
 
 ## Known limits
 
-- A member that stores record after record without any checkpoint uses up what is
-  kept back (open/store-views-fill-log).
+- A member that stores record after record without any checkpoint and can't move
+  its tail, because it can't read it, uses up what is kept back
+  (open/store-views-fill-log).
 - A log near the smallest takes a checkpoint for every few entries. A NORMAL
   member without room never waits long for one: it has acknowledged all it holds,
   so its primary commits that, also when the group needs this very member, and
   then there is something to capture. One that catches up acknowledges nothing
-  yet. With nothing to replay or capture it waits until its source commits more
-  (decisions/full-log-takes-a-checkpoint), for good if that source needs it
-  (open/store-views-fill-log).
+  yet. With nothing to replay or capture it moves its uncommitted tail, and then
+  has room for the entry it lacks (decisions/uncommitted-tail-moves).
+- The bound on open ops is a little lower than the room alone: a log of a few
+  slots takes few open ops, perhaps one.
 - A witness without room waits for the checkpoints of `f + 1` full members
   (open/store-short-witness-waits).

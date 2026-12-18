@@ -227,6 +227,9 @@ static void test_growth_ahead(void)
         iow.max_entries = 1024; /* Not what runs out. */
         group = iow_group_open(1, iow_cluster(1));
         app = group.apps[0];
+        /* Two slots bound the open ops to fewer than a slot takes, so the
+         * third is due at once (decisions/uncommitted-tail-moves). */
+        iow_run_for(5 * IOW_MS);
         CHECK(slots_of(app) < iow.store.max_segments);
         for (uint64_t slots = slots_of(app); slots < iow.store.max_segments;
              ++slots) {
@@ -255,22 +258,28 @@ static uint64_t disk_bytes(const struct iow_app *app)
     return iow.sim->nodes[app->node->index].disk.used_bytes;
 }
 
-/* Runs rounds until every replica has been seen to wait for the disk, or to
- * have more than `slots`. */
-static void run_until_grown(int32_t waiting, uint64_t slots)
+/* Runs rounds until each replica of `who` has been seen to wait for the disk,
+ * or to have more than `slots`, and returns those seen. A replica whose open
+ * ops stay well below their bound in the slots it has asks for no growth
+ * (decisions/uncommitted-tail-moves), so with no `who` it runs `rounds` and
+ * wants one at least. */
+static uint32_t run_until_grown(int32_t waiting, uint64_t slots, uint32_t who,
+                                uint32_t rounds)
 {
-    bool seen[3] = {false, false, false};
+    uint32_t seen = 0;
 
-    for (uint32_t i = 0; !seen[0] || !seen[1] || !seen[2]; ++i) {
+    for (uint32_t i = 0; who != 0 ? (seen & who) != who : i < rounds; ++i) {
         CHECK(i < 200);
         commit_round(CLIENTS);
         for (uint32_t k = 0; k < 3; ++k) {
-            seen[k] =
-                seen[k] ||
-                (waiting != 0 ? store_status(group.apps[k]).waiting == waiting
-                              : slots_of(group.apps[k]) > slots);
+            if (waiting != 0 ? store_status(group.apps[k]).waiting == waiting
+                             : slots_of(group.apps[k]) > slots) {
+                seen |= 1u << k;
+            }
         }
     }
+    CHECK(seen != 0);
+    return seen;
 }
 
 /* A disk without room for a slot: the status says so, and the log goes on in
@@ -281,6 +290,7 @@ static void test_growth_refused(void)
         struct vsr_sim_faults faults;
         uint64_t slots;
         uint64_t used = 0;
+        uint32_t waited;
 
         open_world(20 + d, durabilities[d]);
         group = iow_group_open(3, iow_cluster(1));
@@ -296,7 +306,7 @@ static void test_growth_refused(void)
         faults = iow.sim_options.faults;
         faults.disk.capacity_bytes = used + iow.store.segment_bytes / 2;
         vsr_sim_set_faults(iow.sim, &faults);
-        run_until_grown(ENOSPC, 0);
+        waited = run_until_grown(ENOSPC, 0, 0, 100);
         for (uint32_t i = 0; i < 100; ++i) {
             commit_round(CLIENTS);
         }
@@ -308,7 +318,7 @@ static void test_growth_refused(void)
         /* The disk has room again, and the log takes it. */
         faults.disk.capacity_bytes = 0;
         vsr_sim_set_faults(iow.sim, &faults);
-        run_until_grown(0, slots);
+        run_until_grown(0, slots, waited, 0);
         check_group();
         close_world();
     }

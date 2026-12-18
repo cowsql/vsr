@@ -29,10 +29,11 @@ Each of these views stores a hard state, a block at least, on every member:
 
 - The two whose disks work don't fail of that as such: their logs are
   checkpointed and freed. `tests/integration/full_disk.c` (`reads`) runs them,
-  without requests, through twice the views that would fill their logs. The
-  exception is two logs that fill up with uncommitted entries, of which one
-  member lacks some. These two block each other, and the views then use up their
-  reserve (open/store-views-fill-log). Requests during the fault can lead there.
+  with requests and without, through twice the views that would fill their
+  logs. Two logs that fill up with uncommitted entries, of which one member
+  lacks some, would block each other. Each member then moves its tail to its
+  log's end, which frees the slots behind it, and the one that lacks an entry
+  gets room for it (decisions/uncommitted-tail-moves).
 - The member that can't read frees nothing. Its captures fail, since they read
   the clients' records. Once its log is full it fails with
   `VSR_FAILURE_STORAGE`. That is the full log of open/store-views-fill-log, and

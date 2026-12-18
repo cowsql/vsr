@@ -1673,7 +1673,9 @@ static uint64_t log_end_before(uint64_t sequence)
         for (uint32_t i = 0; i < t->store.count; ++i) {
             const struct vsr_change *change = &t->store.changes[i];
 
-            if (change->type == VSR_STORE_APPEND) {
+            /* An APPEND of held entries leaves the end. */
+            if (change->type == VSR_STORE_APPEND &&
+                change->first + change->count > end) {
                 end = change->first + change->count;
             } else if (change->type == VSR_STORE_TRUNCATE) {
                 end = change->first;
@@ -2937,15 +2939,35 @@ static void test_check(void)
  * With the limits and blocks of 512 bytes of these tests, worked out by hand
  * from docs/design/io/store-format.md, "Record": a record without entries,
  * results or manifest has at most 2072 bytes, 2560 in whole blocks; a
- * command's entry 328 + 256 more, 2656, so 3072; a client's result 40 +
- * 64 more, 2176, so 2560. So an entry costs 3072, then 2560 for the commitment
- * and 2560 for the result: 8192. Kept back are 16 records and two manifests of
- * 64 bytes: 40960 + 1024 = 41984. The largest record has 4952 bytes and the
- * header 1536, so a slot surely takes its segment_bytes - 7000.
+ * command's entry 328 + 256 more, 2656, so 3072, which is also the copy that
+ * may store it again; a client's result 40 + 64 more, 2176, so 2560. So an
+ * entry costs 3072, a copy 3072, then 2560 for the commitment and 2560 for the
+ * result: 11264, and an open op owes the last three, 8192. Kept back are 16
+ * records and two manifests of 64 bytes: 40960 + 1024 = 41984. The largest
+ * record has 4952 bytes and the header 1536, so a slot surely takes its
+ * segment_bytes - 7000. Open are at most (slots - 1) * that, less 41984, over
+ * 11264: with 4 slots of 57344, 9.
  * ---------------------------------------------------------------------- */
 
+/* The costs of those limits, as worked out above. */
+static void test_costs(void)
+{
+    struct config c = base_config();
+
+    c.segment_bytes = 57344;
+    c.segments = c.max_segments = 4;
+    harness_open(&c);
+    CHECK(h.store->costs.record == 2560);
+    CHECK(h.store->costs.copy == 3072);
+    CHECK(h.store->costs.apply == 5120);
+    CHECK(h.store->costs.entry == 11264);
+    CHECK(h.store->costs.reserve == 41984);
+    CHECK(h.store->costs.usable == 50344);
+    harness_close();
+}
+
 /* The fewest slots of an attach: those but one take an entry and what is kept
- * back, 50176 bytes. A slot that only a growth would add doesn't count. */
+ * back, 53248 bytes. A slot that only a growth would add doesn't count. */
 static void test_check_room(void)
 {
     static const struct {
@@ -2954,15 +2976,15 @@ static void test_check_room(void)
         uint32_t max_segments;
         int rc;
     } cases[] = {
-        {57344, 2, 2, VSR_OK},     /* 50344 */
-        {56832, 2, 2, VSR_ELIMIT}, /* 49832 */
-        {56832, 2, 9, VSR_ELIMIT},
-        {56832, 3, 3, VSR_OK},
-        {32256, 3, 3, VSR_OK},     /* 2 * 25256 = 50512 */
-        {31744, 3, 3, VSR_ELIMIT}, /* 2 * 24744 = 49488 */
-        {31744, 4, 4, VSR_OK},
-        {7168, 300, 300, VSR_OK},       /* 299 * 168 = 50232 */
-        {7168, 299, 300, VSR_ELIMIT},   /* 298 * 168 = 50064 */
+        {60416, 2, 2, VSR_OK},     /* 53416 */
+        {59904, 2, 2, VSR_ELIMIT}, /* 52904 */
+        {59904, 2, 9, VSR_ELIMIT},
+        {59904, 3, 3, VSR_OK},
+        {33792, 3, 3, VSR_OK},     /* 2 * 26792 = 53584 */
+        {33280, 3, 3, VSR_ELIMIT}, /* 2 * 26280 = 52560 */
+        {33280, 4, 4, VSR_OK},
+        {7168, 318, 318, VSR_OK},       /* 317 * 168 = 53256 */
+        {7168, 317, 318, VSR_ELIMIT},   /* 316 * 168 = 53088 */
         {6656, 1000, 1000, VSR_ELIMIT}, /* Less than nothing. */
     };
     struct config c = base_config();
@@ -3035,7 +3057,7 @@ static void test_room_cases(void)
 #define SEALED {VSR_IO_SEGMENT_SEALED, 57000}
     static const struct room_case cases[] = {
         /* A new log: 55808 of the current slot and 3 * 50344, less 41984:
-         * 164856, which is 20.1 entries. */
+         * 164856, which is 14.6 entries, but no more than 9 are open. */
         {{{VSR_IO_SEGMENT_OPEN, 1536}, FREE, FREE, FREE},
          4,
          1,
@@ -3044,7 +3066,7 @@ static void test_room_cases(void)
          FULL,
          4096,
          1,
-         20},
+         9},
         {{{VSR_IO_SEGMENT_HEADER, 1536}, FREE, FREE, FREE},
          4,
          1,
@@ -3053,7 +3075,7 @@ static void test_room_cases(void)
          FULL,
          4096,
          1,
-         20},
+         9},
         /* Nothing but the current slot: 55808 - 41984 = 13824. */
         {{{VSR_IO_SEGMENT_OPEN, 1536}, SEALED, SEALED, SEALED},
          4,
@@ -3087,30 +3109,29 @@ static void test_room_cases(void)
          FULL,
          4096,
          1,
-         7},
+         5},
         /* The rest of the current slot counts while the largest record fits
-         * behind the last block: 5632 do, and 5632 + 50344 - 41984 less the
-         * result of one op, 5120, are 8872... */
+         * behind the last block: 5632 do, and 5632 + 50344 - 41984 = 13992... */
         {{{VSR_IO_SEGMENT_OPEN, 51700}, FREE, SEALED, SEALED},
          4,
-         2,
+         1,
          0,
          0,
          FULL,
          4096,
          1,
          1},
-        /* ...and 5120 don't: 50344 - 41984 - 5120 = 3240. */
+        /* ...and 5120 don't: 50344 - 41984 = 8360. */
         {{{VSR_IO_SEGMENT_OPEN, 51713}, FREE, SEALED, SEALED},
          4,
-         2,
+         1,
          0,
          0,
          FULL,
          4096,
          1,
          0},
-        /* A slot that the log hasn't got yet is none: 50344 - 41984. */
+        /* A slot that the log hasn't got yet is none: 50344 - 41984 again. */
         {{{VSR_IO_SEGMENT_OPEN, 57000}, FREE, SEALED},
          3,
          1,
@@ -3119,8 +3140,9 @@ static void test_room_cases(void)
          FULL,
          4096,
          1,
-         1},
-        /* Ops 6 to 10 have no result yet, 5120 each: 139256. */
+         0},
+        /* Ops 6 to 10 have no result yet, and owe 8192 each: 123896, which is
+         * 10.9 entries, but 9 - 5 more may be open... */
         {{{VSR_IO_SEGMENT_OPEN, 1536}, FREE, FREE, FREE},
          4,
          11,
@@ -3129,8 +3151,19 @@ static void test_room_cases(void)
          FULL,
          4096,
          1,
-         16},
-        /* A witness stores none, but the commitment of ops 9 and 10: 159736. */
+         4},
+        /* ...and with one free slot, 55808 + 50344 - 41984 - 40960 = 23208. */
+        {{{VSR_IO_SEGMENT_OPEN, 1536}, FREE, SEALED, SEALED},
+         4,
+         11,
+         5,
+         10,
+         FULL,
+         4096,
+         1,
+         2},
+        /* A witness stores no result, but the commitment of ops 9 and 10 and
+         * a copy, 5632 each: 153592, 13.6 entries, and 9 - 2 open. */
         {{{VSR_IO_SEGMENT_OPEN, 1536}, FREE, FREE, FREE},
          4,
          11,
@@ -3139,7 +3172,18 @@ static void test_room_cases(void)
          VSR_MEMBER_WITNESS,
          4096,
          1,
-         19},
+         7},
+        /* With 3 slots, (2 * 50344 - 41984) / 11264: 5 may be open, and ops 6
+         * to 10 are. */
+        {{{VSR_IO_SEGMENT_OPEN, 1536}, FREE, FREE},
+         3,
+         11,
+         5,
+         10,
+         FULL,
+         4096,
+         1,
+         0},
         /* max_entries over those retained, not those of the log. */
         {{{VSR_IO_SEGMENT_OPEN, 1536}, FREE, FREE, FREE},
          4,
@@ -3205,16 +3249,18 @@ static void test_room_cases(void)
  * the clients of those are the core's to count. */
 static void test_room_held(void)
 {
-    static const struct room_case log = {
-        {{VSR_IO_SEGMENT_OPEN, 1536}, {VSR_IO_SEGMENT_FREE, 0}},
-        2,
-        11,
-        10,
-        10,
-        VSR_MEMBER_FULL,
-        4096,
-        1,
-        1};
+    static const struct room_case log = {{{VSR_IO_SEGMENT_OPEN, 1536},
+                                          {VSR_IO_SEGMENT_FREE, 0},
+                                          {VSR_IO_SEGMENT_SEALED, 57000},
+                                          {VSR_IO_SEGMENT_SEALED, 57000}},
+                                         4,
+                                         11,
+                                         10,
+                                         10,
+                                         VSR_MEMBER_FULL,
+                                         4096,
+                                         1,
+                                         1};
     const struct config c = room_config();
     struct vsr_id client = {0xC, 1};
     uint64_t number = 1;
@@ -3226,10 +3272,10 @@ static void test_room_held(void)
     harness_start(VSR_START_NEW);
     room_set(&log);
     /* 55808 + 50344 - 41984 = 64168. */
-    CHECK(vsr_io_store_entry_room(h.store) == 7);
+    CHECK(vsr_io_store_entry_room(h.store) == 5);
     CHECK(vsr_io_store_client_room(h.store, &room) && room == 8);
-    /* Two small entries, 2 * 5120 to store after them, and their record in
-     * whole blocks. */
+    /* Two small entries, 2 * 8192 that they owe, and their record in whole
+     * blocks. */
     t = txn_begin(1);
     txn_entries(t, 11, 2, 8, client, 1);
     (void)txn_finish(t);
@@ -3238,7 +3284,7 @@ static void test_room_held(void)
         (struct vsr_io_pending_store){90, &t->store, 1, t->bytes};
     h.store->stores_head = 0;
     h.store->stores_count = 1;
-    CHECK(vsr_io_store_entry_room(h.store) == 6); /* 53416 */
+    CHECK(vsr_io_store_entry_room(h.store) == 4); /* 47272 */
     CHECK(!vsr_io_store_client_room(h.store, &room) && room == 8);
     /* Their results: no op is left without one, and 63144 are left. */
     t = txn_begin(2);
@@ -6316,6 +6362,266 @@ static void test_recovery_reclaims(void)
     }
 }
 
+/* -------------------------------------------------------------------------
+ * Entries stored again (decisions/uncommitted-tail-moves)
+ * ---------------------------------------------------------------------- */
+
+/* An APPEND that names `count` entries of the APPEND of `from` again, from its
+ * entry `index`: the same entries, bodies included. */
+static const struct txn *txn_again(uint64_t sequence, const struct txn *from,
+                                   uint32_t index, uint32_t count)
+{
+    struct txn *t = txn_begin(sequence);
+
+    txn_add(t, VSR_STORE_APPEND, from->entries[index].op, count,
+            &from->entries[index]);
+    return txn_finish(t);
+}
+
+/* A log of ops 1 to 4, two clients' entries 1 and 3 and 2 and 4, at
+ * sequences 2 and 3; then hard states until another slot is the current. */
+static uint64_t again_setup(const struct config *c)
+{
+    uint64_t sequence = 3;
+    uint32_t current;
+
+    harness_open(c);
+    harness_start(VSR_START_NEW);
+    store_run(txn_identity(1, VSR_MEMBER_FULL));
+    store_run(txn_append(2, 2, 100));
+    store_run(txn_append(3, 2, 100));
+    current = h.store->current;
+    while (h.store->current == current) {
+        store_run(txn_hard(++sequence, VSR_MEMBER_FULL));
+    }
+    return sequence;
+}
+
+/* What an APPEND of held entries leaves as it was: the log, its end, each op's
+ * client and link to the client's entry before, and each client's latest. */
+struct again_index {
+    uint64_t log_begin;
+    uint64_t log_end;
+    struct vsr_io_op_ref ops[5];
+    uint64_t retained[2];
+};
+
+static struct again_index again_index(void)
+{
+    struct again_index x;
+
+    memset(&x, 0, sizeof(x));
+    x.log_begin = h.store->log_begin;
+    x.log_end = h.store->log_end;
+    for (uint64_t op = 1; op < 5; ++op) {
+        x.ops[op] = *op_ref(op);
+    }
+    for (uint32_t i = 0; i < 2; ++i) {
+        struct vsr_id client = {0x1000 + i, 1};
+
+        x.retained[i] = client_of(client)->retained;
+    }
+    return x;
+}
+
+static void same_index(const struct again_index *x)
+{
+    CHECK(h.store->log_begin == x->log_begin && h.store->log_end == x->log_end);
+    for (uint64_t op = 1; op < 5; ++op) {
+        const struct vsr_io_op_ref *ref = op_ref(op);
+
+        CHECK(ref->op == op);
+        CHECK(ref->client.hi == x->ops[op].client.hi &&
+              ref->client.lo == x->ops[op].client.lo);
+        CHECK(ref->previous == x->ops[op].previous);
+    }
+    for (uint32_t i = 0; i < 2; ++i) {
+        struct vsr_id client = {0x1000 + i, 1};
+
+        CHECK(client_of(client)->retained == x->retained[i]);
+    }
+}
+
+/* Ops 1 to 4 as their APPENDs stored them, at revision `sequence`, and each
+ * client's latest entry; at an older revision than the last APPEND of held
+ * entries, a REQUEST load is told to try again, as after a TRUNCATE. */
+static void again_entries(uint64_t sequence)
+{
+    const bool older = sequence < h.store->reindexed;
+    const struct txn *const from[] = {&txns[2], &txns[2], &txns[3], &txns[3]};
+    const uint32_t index[] = {0, 1, 0, 1};
+    uint64_t first = 1;
+
+    /* A LOAD may end where the next op is in another record. */
+    while (first < 5) {
+        const struct vsr_loaded *loaded;
+        const struct vsr_entry *entries;
+        uint32_t lease = NONE;
+        uint64_t op = load_log(sequence, first, 5, 4, limits.message_bytes);
+
+        harness_run();
+        loaded = expect_loaded(op, VSR_IO_OK, &lease);
+        CHECK(loaded->count >= 1 && loaded->next == first + loaded->count);
+        entries = loaded->items;
+        for (uint32_t i = 0; i < loaded->count; ++i) {
+            check_entry(&entries[i], from[first - 1 + i], index[first - 1 + i]);
+        }
+        first = loaded->next;
+        release_lease(lease);
+    }
+    for (uint32_t i = 0; i < 2; ++i) {
+        struct vsr_id client = {0x1000 + i, 1};
+        const struct vsr_loaded *loaded;
+        uint32_t lease = NONE;
+        uint64_t op = load_request(sequence, client);
+
+        harness_run();
+        loaded = expect_loaded(op, older ? VSR_IO_RETRY : VSR_IO_OK, &lease);
+        if (!older) {
+            CHECK(loaded->count == 1);
+            check_entry(loaded->items, &txns[3], i);
+            release_lease(lease);
+        }
+    }
+}
+
+/* Held entries named again: the log, its end and the clients' index stay,
+ * each op's record is the new one, and the older revision still reads them
+ * where they were. */
+static void test_append_again(void)
+{
+    const struct config c = plain_config();
+    struct again_index before;
+    uint64_t sequence = again_setup(&c);
+    uint64_t moved;
+
+    before = again_index();
+    store_run(txn_again(moved = ++sequence, &txns[2], 1, 1));
+    store_run(txn_again(++sequence, &txns[3], 0, 2));
+    same_index(&before);
+    CHECK(op_ref(1)->sequence == 2 && op_ref(2)->sequence == moved);
+    CHECK(op_ref(3)->sequence == sequence && op_ref(4)->sequence == sequence);
+    CHECK(h.store->versions_count == 3);
+    again_entries(sequence);
+    again_entries(moved - 1);
+    harness_close();
+}
+
+/* Refused, the store failed: an APPEND that begins below log_begin, one that
+ * goes past the end from inside the log, a gap, and an op of another client. */
+static void test_append_again_refused(void)
+{
+    static struct vsr_entry entries[3];
+    const struct config c = plain_config();
+
+    for (uint32_t way = 0; way < 4; ++way) {
+        uint64_t sequence = again_setup(&c);
+        struct txn *t;
+        uint64_t first = 0;
+        uint32_t count = 0;
+
+        store_run(txn_trim(++sequence, 2));
+        entries[0] = txns[2].entries[0];
+        entries[1] = txns[2].entries[1];
+        entries[2] = txns[3].entries[0];
+        switch (way) {
+        case 0: /* Ops 1 to 3, log_begin 2. */
+            first = 1;
+            count = 3;
+            break;
+        case 1: /* Ops 3 to 5, log_end 5. */
+            entries[0] = txns[3].entries[0];
+            entries[1] = txns[3].entries[1];
+            entries[2] = txns[3].entries[1];
+            entries[2].op = 5;
+            first = 3;
+            count = 3;
+            break;
+        case 2: /* Op 6, log_end 5. */
+            entries[0] = txns[3].entries[1];
+            entries[0].op = 6;
+            first = 6;
+            count = 1;
+            break;
+        default: /* Op 3 of client 0x1001, which is 0x1000's. */
+            entries[0] = txns[3].entries[1];
+            entries[0].op = 3;
+            first = 3;
+            count = 1;
+            break;
+        }
+        t = txn_begin(++sequence);
+        txn_add(t, VSR_STORE_APPEND, first, count, entries);
+        expect_completion(submit(txn_finish(t)), VSR_IO_CORRUPT);
+        CHECK(h.store->state == VSR_IO_STORE_FAILED);
+        harness_close();
+    }
+}
+
+/* A crash in a move: a restart from each revision, before the first piece,
+ * between them and after the last, recovers ops 1 to 4 and the clients'
+ * index as they were. */
+static void test_again_recovers(void)
+{
+    const struct config c = plain_config();
+
+    for (uint32_t pieces = 0; pieces <= 2; ++pieces) {
+        uint64_t sequence = again_setup(&c);
+        struct again_index before = again_index();
+
+        if (pieces >= 1) {
+            store_run(txn_again(++sequence, &txns[2], 0, 2));
+        }
+        if (pieces >= 2) {
+            store_run(txn_again(++sequence, &txns[3], 0, 2));
+        }
+        expect_recovered(&c, sequence);
+        same_index(&before);
+        again_entries(sequence);
+        harness_close();
+    }
+}
+
+/* Once the slots behind a move have freed, recovery meets ops 3 and 4 before
+ * ops 1 and 2: their last records are in that order. It fills in what it
+ * meets, and rebuilds the clients' index as if it had read them in order. */
+static void test_again_recovers_later_first(void)
+{
+    struct config c = plain_config();
+    struct again_index before;
+    uint64_t sequence;
+    uint64_t op;
+    uint32_t current;
+
+    c.segments = c.max_segments = 4;
+    sequence = again_setup(&c);
+    before = again_index();
+    store_run(txn_again(++sequence, &txns[2], 0, 2));
+    current = h.store->current;
+    while (h.store->current == current) {
+        store_run(txn_hard(++sequence, VSR_MEMBER_FULL));
+    }
+    store_run(txn_again(++sequence, &txns[3], 0, 2));
+    const uint64_t later = sequence;
+    store_run(txn_again(++sequence, &txns[2], 0, 2));
+    op = submit_sync(sequence);
+    harness_run();
+    expect_completion(op, VSR_IO_OK);
+    expect_completion(submit_reclaim(sequence), VSR_IO_OK);
+    harness_run();
+    /* Nothing older than ops 3 and 4 is left. */
+    CHECK(vsr_io_store_free_floor(h.store) == later);
+    for (uint32_t i = 0; i < h.store->slots; ++i) {
+        CHECK(h.store->segments[i].phase == VSR_IO_SEGMENT_FREE ||
+              h.store->segments[i].first_sequence >= later - 1);
+    }
+    expect_recovered(&c, sequence);
+    same_index(&before);
+    CHECK(op_ref(3)->sequence == later && op_ref(1)->sequence == sequence);
+    again_entries(sequence);
+    harness_close();
+}
+
 /* The one log set aside holds these bytes, and `log` is another one. */
 static void expect_log_aside(const unsigned char *image, uint64_t size)
 {
@@ -7824,7 +8130,7 @@ static void test_base_pending(void)
     uint64_t sequence;
     uint64_t op;
 
-    c.segments = c.max_segments = 12; /* No flush for want of room. */
+    c.segments = c.max_segments = 24; /* No flush for want of room. */
     sequence = media_trim(media_setup(&c));
     op = submit_sync(sequence);
     harness_run();
@@ -8417,7 +8723,9 @@ static void checked_change(struct checked *c, uint32_t type, uint32_t count,
             CHECK(op < CHECKED_OPS);
             c->appended[op] = 1;
         }
-        c->log_end = first + count;
+        if (first + count > c->log_end) {
+            c->log_end = first + count;
+        }
         break;
     case VSR_STORE_TRUNCATE:
         for (uint64_t op = first; op < c->log_end && op < CHECKED_OPS; ++op) {
@@ -8823,7 +9131,9 @@ static void walk_apply(uint64_t sequence)
                     walk.next_number[ci] = entry->request.number + 1;
                 }
             }
-            walk.log_end = change->first + change->count;
+            if (change->first + change->count > walk.log_end) {
+                walk.log_end = change->first + change->count;
+            }
             break;
         case VSR_STORE_TRUNCATE:
             if (change->first < walk.log_end) {
@@ -11734,6 +12044,7 @@ static void test_slot_frees_alone(void)
         if (variant == FLUSH && c.sync_mode == VSR_IO_SYNC_DSYNC) {
             continue; /* Written is on media. */
         }
+        c.segment_bytes = 60416; /* The smallest log of two slots. */
         c.segments = c.max_segments = 2;
         sequence = media_setup(&c);
         harness_capture(x);
@@ -11794,7 +12105,10 @@ static void test_slot_frees_alone(void)
         CHECK(h.store->segments[0].phase == VSR_IO_SEGMENT_FREE);
         CHECK(vsr_io_store_entry_room(h.store) >= 1);
         CHECK(h.store->syncs_count == 0);
-        CHECK(variant != FLUSH || disk.flushes >= 2); /* And its own. */
+        /* Its own at least: in this log what the ring holds asks for the flush
+         * that covers slot 0 before the room is 0. */
+        CHECK(variant != FLUSH ||
+              (disk.flushes >= 1 && h.store->flushed >= sequence));
         sequence = fill_slot(sequence + 1);
         CHECK(h.store->current == 0 && h.store->slots == 2);
         harness_close();
@@ -13995,6 +14309,7 @@ int VSR_STORE_TESTS_MAIN(int argc, char **argv)
         return 0;
     }
     RUN(test_check);
+    RUN(test_costs);
     RUN(test_check_room);
     RUN(test_room_cases);
     RUN(test_room_held);
@@ -14040,6 +14355,10 @@ int VSR_STORE_TESTS_MAIN(int argc, char **argv)
     RUN(test_full_state);
     RUN(test_bad_descriptor);
     RUN(test_recovery_reclaims);
+    RUN(test_append_again);
+    RUN(test_append_again_refused);
+    RUN(test_again_recovers);
+    RUN(test_again_recovers_later_first);
     RUN(test_recover_prefixes);
     RUN(test_recover_prefixes_dsync);
     RUN(test_recover_torn);

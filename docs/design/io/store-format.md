@@ -508,6 +508,8 @@ it with `FAILED`.
    - A record the chain takes goes to the indexes through `index_apply`,
      the function a STORE uses (decisions/index-apply). The log is damaged
      when valid bytes contradict it, and refused when an index is full.
+     An APPEND of held entries fills in an op whose older record was in a
+     freed slot; the clients' retained entries are then rebuilt in op order.
    - After each such record the store names no older revision. It clears the
      op ring below `log_begin` and drops the versions, as a RECLAIM of the
      record's sequence would (decisions/truncate-waits-for-versions). Ops
@@ -600,8 +602,9 @@ A fence during recovery releases the slab when that read completes.
 
 **The floor.** `vsr_io_store_free_floor` is the minimum of these terms:
 
-- the sequence of the first op from `retained_begin` that has an entry, or
-  `readable + 1` when there is none (decisions/retained-begin);
+- the least sequence of the ops from `retained_begin` that have an entry, or
+  `readable + 1` when there is none (decisions/retained-begin). Past the
+  last op an APPEND stored again, sequences rise, so the first one ends it;
 - the `appended` sequence of every version a TRUNCATE replaced and the
   store still keeps;
 - `reclaimed`, the RECLAIM revision as far as it applies;
@@ -746,7 +749,7 @@ ahead of need ([store-room.md](store-room.md)).
   (open/store-client-equal-number-op-only).
 - A RECLAIM far ahead of the SYNCs is flushed for only once the log has no
   room (open/store-reclaim-flush-cadence).
-- Records of a member that can't take a checkpoint can still fill its log
-  (open/store-views-fill-log).
+- Records of a member that can't take a checkpoint or move its tail can
+  still fill its log (open/store-views-fill-log).
 - Media corruption of the last flushed records, before their floor reaches
   the media, reads as a torn tail (the residual of decisions/durable-floor).

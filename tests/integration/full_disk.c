@@ -38,12 +38,14 @@
  * log is full), crash (a member whose disk refuses everything), restarts (with a
  * log close to full), behind (a member that can't capture restarts), donor (no
  * snapshot can be fetched for long), clients (more than the table takes), reads
- * (those of the primary fail while a backup lags), and smallest (the smallest
- * log with a member away).
+ * (those of the primary fail while a backup lags), smallest (the smallest
+ * log with a member away), and cut (a member cut off with entries nobody
+ * commits).
  *
  * IOW_TEST=name runs one case; IOW_SEED=n shifts every seed; IOW_TRACE=1
  * prints the simulation's trace. IOW_VIEWS=n sets how many views `reads` with
- * requests lasts. A failure names the case and its seed.
+ * requests lasts, by default as many as without. A failure names the case and
+ * its seed.
  */
 
 #define MEMBERS 3u
@@ -71,8 +73,8 @@ static const uint32_t every_op = VSR_SIM_DISK_READ | VSR_SIM_DISK_WRITE |
                                  VSR_SIM_DISK_PATH;
 
 static uint64_t seed_base;
-static uint64_t asked_views = 50; /* IOW_VIEWS: of reads with requests. */
-static char running[160];         /* The case under way. */
+static uint64_t asked_views; /* IOW_VIEWS: of reads with requests, or 0. */
+static char running[160];    /* The case under way. */
 
 /* A client asks one request at a time, and the same one again until it is
  * answered as executed. */
@@ -693,6 +695,14 @@ static void growth_case(const struct mode *m, uint32_t who)
             CHECK(group.apps[i]->captures > 0);
         }
     }
+    /* Only the victims' logs must grow: the others may have grown ahead of
+     * their open ops' bound before the fault, as far as they need
+     * (decisions/uncommitted-tail-moves). */
+    for (uint32_t i = 0; i < MEMBERS; ++i) {
+        if ((victims & 1u << i) == 0) {
+            slots[i] = 0;
+        }
+    }
     fault_end();
     wait_for(logs_grown, slots);
     finish();
@@ -760,6 +770,11 @@ static void errors_case(const struct mode *m, const struct fault *fault,
 
     open_world(MEMBERS, m, "errors: %s of %s", fault->name, victim_names[who]);
     iow.limits.client_cache_entries = 1;
+    if (reads) {
+        /* Members that can't read take entries they can't apply: open ops,
+         * which the slots bound (decisions/uncommitted-tail-moves). */
+        iow.segments = 16;
+    }
     iow.retry_ns = 25 * IOW_MS; /* Fewer timers to run through. */
     open_group(MEMBERS);
     victims = victims_of(who);
@@ -1093,7 +1108,9 @@ static void restarts_case(const struct mode *m, uint32_t members)
     uint64_t op;
 
     open_world(members, m, "restarts: of %u", members);
-    iow.segments = 2;
+    /* With fewer slots the bound on open ops leaves room for two entries
+     * before the log fills (decisions/uncommitted-tail-moves). */
+    iow.segments = 3;
     open_group(members);
     checkpoint_all();
     app = group.apps[members - 1];
@@ -1260,7 +1277,9 @@ static void test_clients(void)
 
         open_world(MEMBERS, &modes[m], "clients");
         CHECK(iow.store.max_clients == table);
-        iow.segments = 3;
+        /* Room for more open ops than the clients ask for at once, so that
+         * room 0 means a full log (decisions/uncommitted-tail-moves). */
+        iow.segments = 4;
         iow.limits.pending_requests = 16;
         iow.limits.input_leases = 24;
         open_group(MEMBERS);
@@ -1332,9 +1351,9 @@ static bool left_view(void *ctx)
  * Without requests no entry stays uncommitted, and the two free their logs
  * again and again, for twice the views whose hard states would fill them. With
  * requests each of the two may end with a full log and an entry that the other
- * lacks: they commit nothing, and each view takes a hard state more out of what
- * their stores keep back, so the views are few
- * (open/store-views-fill-log). */
+ * lacks, and commit nothing: each then stores its tail again at the end of its
+ * log, which lets the slots behind it free (decisions/uncommitted-tail-moves),
+ * so they last as many views. */
 static void reads_case(const struct mode *m, bool asking)
 {
     const uint32_t lagging = 1;
@@ -1357,7 +1376,7 @@ static void reads_case(const struct mode *m, bool asking)
     CHECK(iow_group_primary(&group) == group.apps[0]);
     /* A hard state takes a block at least. */
     fills = iow.store.segment_bytes * iow.segments / iow.block_bytes;
-    views = asking ? asked_views : 2 * fills;
+    views = asking && asked_views != 0 ? asked_views : 2 * fills;
     quiet();
     vsr_sim_isolate(iow.sim, lagging, 1);
     serve_one_by_one(30);
@@ -1441,6 +1460,97 @@ static void test_smallest(void)
 }
 
 /* -------------------------------------------------------------------------
+ * 13: a member cut off with entries nobody commits
+ * ---------------------------------------------------------------------- */
+
+static struct iow_app *cut_member;
+
+static bool cut_view_past(void *ctx)
+{
+    return core_status(cut_member).view >= *(uint64_t *)ctx;
+}
+
+static bool all_asked(void *ctx)
+{
+    (void)ctx;
+    for (uint64_t i = 1; i <= KNOWN; ++i) {
+        if (!clients[i].asked) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* The cut member holds more entries above its commitment than one STORE
+ * takes. */
+static bool cut_open(void)
+{
+    return store_status(cut_member).log_end - 1 -
+               core_status(cut_member).committed >
+           iow.limits.batch_entries;
+}
+
+/* A backup holds entries whose commitment it never heard of, more than one
+ * STORE takes: the primary that sent them crashed. Its log has two slots more
+ * than the smallest, whose bound on open entries would allow only one. The
+ * backup is cut off from the other two, which go on, and leaves view after
+ * view, a hard state each, for twice the views whose hard states would fill
+ * its log. Each time its log is full it stores those entries again at the end
+ * (decisions/uncommitted-tail-moves), so it never fails, and it catches up once
+ * it is back. */
+static void cut_case(const struct mode *m)
+{
+    struct iow_app *primary;
+    uint32_t away = 0;
+    uint64_t fills;
+    uint64_t want;
+
+    open_world(MEMBERS, m, "cut");
+    iow.limits.batch_entries = 2;
+    iow.limits.message_bytes = 1024;
+    iow.limits.log_cache_entries = 8;
+    iow.limits.client_cache_entries = 1;
+    iow.view_timeout_ns = 20 * IOW_MS;
+    iow.heartbeat_ns = 4 * IOW_MS;
+    iow.segments = iow_smallest_segments() + 2;
+    open_group(MEMBERS);
+    checkpoint_all();
+    primary = primary_of();
+    cut_member = group.apps[primary == group.apps[0] ? 1 : 0];
+    while (group.apps[away] == primary || group.apps[away] == cut_member) {
+        away++;
+    }
+    vsr_sim_isolate(iow.sim, away, 1);
+    for (uint64_t i = 1; i <= KNOWN; ++i) {
+        clients[i].next_ns = 0;
+    }
+    clients_active(1, KNOWN, true);
+    wait_for(all_asked, NULL);
+    clients_active(1, KNOWN, false);
+    for (uint32_t k = 0; k < 400 && !cut_open(); ++k) {
+        run_for(5000);
+    }
+    iow_crash(primary->node);
+    CHECK(cut_open());
+    vsr_sim_isolate(iow.sim, away, 0);
+    vsr_sim_isolate(iow.sim, cut_member->node->index, 1);
+    recover(primary);
+    fills = cut_member->options.store.segment_bytes *
+            cut_member->options.store.segments / iow.block_bytes;
+    want = core_status(cut_member).view + 2 * fills;
+    wait_for(cut_view_past, &want);
+    CHECK(dry[cut_member->node->index] > 0);
+    vsr_sim_isolate(iow.sim, cut_member->node->index, 0);
+    finish();
+}
+
+static void test_cut(void)
+{
+    cut_case(&modes[0]);
+    cut_case(&modes[2]);
+}
+
+/* -------------------------------------------------------------------------
  * Main
  * ---------------------------------------------------------------------- */
 
@@ -1456,7 +1566,7 @@ int main(void)
         {"crash", test_crash},           {"restarts", test_restarts},
         {"behind", test_behind},         {"donor", test_donor},
         {"clients", test_clients},       {"reads", test_reads},
-        {"smallest", test_smallest},
+        {"smallest", test_smallest},     {"cut", test_cut},
     };
     const char *only = getenv("IOW_TEST");
     const char *seed_text = getenv("IOW_SEED");
