@@ -2089,6 +2089,19 @@ const struct vsr_read_fence *mem_node_read(const struct mem_node *node,
     return &node->reads[index];
 }
 
+/* Whether a SNAPSHOT_INSTALL has run whose completion the core doesn't have: it
+ * may have taken the application back behind what the core still reports. */
+static bool installed_untold(const struct mem_node *node)
+{
+    for (size_t i = 0; i < node->effect_count; i++) {
+        const struct mem_effect *effect = node->effects[i];
+        if (effect->op.type == VSR_OP_SNAPSHOT_INSTALL && effect->executed &&
+            effect->status == VSR_IO_OK)
+            return true;
+    }
+    return false;
+}
+
 void mem_cluster_check(const struct mem_cluster *cluster)
 {
     for (size_t i = 0; i < cluster->node_count; i++) {
@@ -2097,7 +2110,8 @@ void mem_cluster_check(const struct mem_cluster *cluster)
         if (mem_node_alive(node)) {
             struct vsr_status status;
             vsr_get_status(node->core, &status);
-            CHECK(status.applied <= node->applied);
+            if (!installed_untold(node))
+                CHECK(status.applied <= node->applied);
             CHECK(status.stored_sequence <= mem_store_readable(node->store));
             CHECK(status.durable_sequence <= mem_store_durable(node->store));
             CHECK(status.durable_sequence <= status.stored_sequence);
