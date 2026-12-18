@@ -222,7 +222,7 @@ A capacity that can never be met is `VSR_ELIMIT`.
 | Tail region | `cache_bytes + 2 * block_bytes`; `cache_bytes >= write_behind_bytes + 2 * record limit + 2 * header bytes + block_bytes` | `store.c`, decisions/tail-ring |
 | Single write | `write_behind_bytes + record limit + block_bytes <= 1 GiB`; `segment_bytes + 2 * block_bytes <= UINT32_MAX` | `store.c`, decisions/no-split-writes |
 | Slots | `listeners + 7 * links + streams * (stream_window + 2) + replicas * 16 + 8`. Per link a receive, a shutdown, a connect and 4 sends awaiting NOTIF; per replica 8 writes (the most `inflight_writes` may be; attach refuses more), a flush, a superblock, a load, four file operations and a clients-file chunk | `slots.c`, `engine.c` |
-| Deadlines | `links + nodes + 4 * replicas + streams` | `engine.c` |
+| Deadlines | `links + nodes + 4 * replicas + streams + listeners + 1` | `engine.c` |
 | Pool reserve | `links + streams * stream_window + 4 * replicas + 1` slabs | `engine.c`, decisions/pool-shares |
 | Minimum slabs | `2 * links + streams * (stream_window + 1) + 4 * replicas + 5 + caller_slabs`: the reserve, the ring's `links + streams + 4`, the caller's share | `engine.c` |
 | Minimum slabs at attach | the minimum slabs, plus `input_leases + events` of every attached replica, the new one included | `replica.c`, decisions/lease-slabs |

@@ -2,6 +2,7 @@
 
 #include "io/codec.h"
 #include "io/engine.h"
+#include "io/errors.h"
 #include "lib/check.h"
 #include "vsr-io.h"
 
@@ -23,7 +24,8 @@
  * registration, close and deinit (the minimum slab count and the
  * reserve), the caller's slabs, the forwarded ring, the lease, completion
  * and delivery helpers on a replica shell, the engine's file slots and its
- * internal completions. tests/unit/engine runs the loop itself.
+ * internal completions, the errno classes, the waiting status, the backoff
+ * and the retry deadlines' handlers. tests/unit/engine runs the loop itself.
  */
 
 #define PAGE 4096u
@@ -102,13 +104,15 @@ static void fake_random(void *ctx, void *bytes, size_t size)
 }
 
 static int fake_submit_and_wait(void *ctx, const struct vsr_io_sqe *sqes,
-                                uint32_t count, uint32_t want,
+                                uint32_t count, uint32_t *taken, uint32_t want,
                                 uint64_t min_wait_ns, uint64_t deadline_ns)
 {
     struct fake *self = ctx;
 
     (void)sqes;
-    (void)count;
+    if (taken != NULL) {
+        *taken = count; /* Takes every record. */
+    }
     (void)want;
     (void)min_wait_ns;
     (void)deadline_ns;
@@ -303,7 +307,7 @@ static size_t place(size_t *offset, size_t bytes, size_t alignment)
 /* The metadata layout re-derived from the module size functions, in the
  * order engine.c documents: pool (ring memory first, page aligned), struct
  * vsr_io, listen copies, slots, deadlines, links, streams, forwarded ring,
- * replica table, file-slot free list. */
+ * replica table, file-slot free list and marks. */
 static size_t expected_metadata(const struct vsr_io_options *o)
 {
     const struct vsr_io_limits *l = &o->limits;
@@ -322,7 +326,9 @@ static size_t expected_metadata(const struct vsr_io_options *o)
     CHECK(vsr_io_slots_size(l, o->listen_count, INFLIGHT_WRITES_MAX, &bytes,
                             &count) == VSR_OK);
     place(&offset, bytes, alignof(struct vsr_io_slot));
-    deadlines = l->links + l->nodes + 4 * l->replicas + l->streams;
+    /* A listener's retry each, and the slot clears' one. */
+    deadlines = l->links + l->nodes + 4 * l->replicas + l->streams +
+                o->listen_count + 1;
     CHECK(vsr_io_deadlines_size(deadlines, &bytes) == VSR_OK);
     place(&offset, bytes, alignof(struct vsr_io_deadline_entry));
     CHECK(vsr_io_links_size(l, &bytes, &alignment) == VSR_OK);
@@ -334,6 +340,7 @@ static size_t expected_metadata(const struct vsr_io_options *o)
     place(&offset, (size_t)l->replicas * sizeof(struct vsr_io_replica),
           alignof(struct vsr_io_replica));
     place(&offset, (size_t)l->file_slots * sizeof(uint32_t), alignof(uint32_t));
+    place(&offset, l->file_slots, alignof(uint8_t));
     /* vsr_io_run's scratch. */
     place(&offset, (size_t)l->batch * sizeof(struct vsr_io_sqe),
           alignof(struct vsr_io_sqe));
@@ -733,7 +740,7 @@ static void test_init(void)
           8 + 2 + 7 * 4 + 2 * (2 + 2) + 2 * (INFLIGHT_WRITES_MAX + 8));
     CHECK(io->slots.free_count == io->slots.count);
     CHECK(io->deadlines.capacity ==
-          l->links + l->nodes + 4 * l->replicas + l->streams);
+          l->links + l->nodes + 4 * l->replicas + l->streams + 2 + 1);
     CHECK(io->deadlines.count == 0);
     CHECK(io->links.nodes_count == l->nodes);
     CHECK(io->links.authorizations_count == l->authorizations);
@@ -776,7 +783,8 @@ static void test_init(void)
     }
     /* Deadline handles are dense per kind, kinds in enum order
      * (decisions/deadline-tie-break): LINK, DIAL, CORE, FLUSH, SYNC, STREAM,
-     * CAPTURE. */
+     * CAPTURE, then LISTEN per listen address and one CLEAR, so that the
+     * kinds before them keep their handles. */
     base = 0;
     for (uint32_t i = 0; i < l->links; ++i) {
         CHECK(io->links.links[i].deadline == base + i);
@@ -808,7 +816,16 @@ static void test_init(void)
         CHECK(io->deadlines.entries[base + i].kind == VSR_IO_DEADLINE_CAPTURE);
         CHECK(io->deadlines.entries[base + i].index == i);
     }
-    CHECK(base + l->replicas == io->deadlines.capacity);
+    base += l->replicas;
+    CHECK(base == l->links + l->nodes + 4 * l->replicas + l->streams);
+    for (uint32_t i = 0; i < 2; ++i) {
+        CHECK(io->deadlines.entries[base + i].kind == VSR_IO_DEADLINE_LISTEN);
+        CHECK(io->deadlines.entries[base + i].index == i);
+    }
+    base += 2;
+    CHECK(io->deadlines.entries[base].kind == VSR_IO_DEADLINE_CLEAR);
+    CHECK(io->deadlines.entries[base].index == 0);
+    CHECK(base + 1 == io->deadlines.capacity);
     /* Replicas, file slots, the forwarded ring and the stats start empty. */
     CHECK(io->replicas_count == 0);
     for (uint32_t i = 0; i < l->replicas; ++i) {
@@ -946,6 +963,190 @@ static void test_init(void)
     CHECK(vsr_io_init(&options, &region, &pool, &io) == VSR_EINVAL);
     CHECK(fake.count == 0);
     CHECK(io == NULL);
+}
+
+/* -------------------------------------------------------------------------
+ * Errno classes, the waiting status, the backoff and the deadlines that use
+ * them (decisions/errno-classes)
+ * ---------------------------------------------------------------------- */
+
+/* The lists of decisions/errno-classes, written out here; then errnos in no
+ * list, which are environment, and the Linux aliases of listed ones. */
+static void test_errno_classes(void)
+{
+    static const struct {
+        int32_t errno_value;
+        enum vsr_io_errno_class class;
+    } table[] = {
+        {ENOMEM, VSR_IO_ERRNO_SHORTAGE},
+        {ENOBUFS, VSR_IO_ERRNO_SHORTAGE},
+        {EAGAIN, VSR_IO_ERRNO_SHORTAGE},
+        {EBUSY, VSR_IO_ERRNO_SHORTAGE},
+        {EINTR, VSR_IO_ERRNO_SHORTAGE},
+        {EMFILE, VSR_IO_ERRNO_SHORTAGE},
+        {ENFILE, VSR_IO_ERRNO_SHORTAGE},
+        {EADDRINUSE, VSR_IO_ERRNO_ENVIRONMENT},
+        {EADDRNOTAVAIL, VSR_IO_ERRNO_ENVIRONMENT},
+        {EACCES, VSR_IO_ERRNO_ENVIRONMENT},
+        {EPERM, VSR_IO_ERRNO_ENVIRONMENT},
+        {EROFS, VSR_IO_ERRNO_ENVIRONMENT},
+        {ENOSPC, VSR_IO_ERRNO_ENVIRONMENT},
+        {EDQUOT, VSR_IO_ERRNO_ENVIRONMENT},
+        {EIO, VSR_IO_ERRNO_ENVIRONMENT},
+        {ENODEV, VSR_IO_ERRNO_ENVIRONMENT},
+        {ENOENT, VSR_IO_ERRNO_ENVIRONMENT},
+        {ENETDOWN, VSR_IO_ERRNO_ENVIRONMENT},
+        {ENETUNREACH, VSR_IO_ERRNO_ENVIRONMENT},
+        {ENONET, VSR_IO_ERRNO_ENVIRONMENT},
+        {EHOSTDOWN, VSR_IO_ERRNO_ENVIRONMENT},
+        {EHOSTUNREACH, VSR_IO_ERRNO_ENVIRONMENT},
+        {ECONNREFUSED, VSR_IO_ERRNO_ENVIRONMENT},
+        {ECONNRESET, VSR_IO_ERRNO_ENVIRONMENT},
+        {ECONNABORTED, VSR_IO_ERRNO_ENVIRONMENT},
+        {ETIMEDOUT, VSR_IO_ERRNO_ENVIRONMENT},
+        {EPIPE, VSR_IO_ERRNO_ENVIRONMENT},
+        {ESHUTDOWN, VSR_IO_ERRNO_ENVIRONMENT},
+        {EINVAL, VSR_IO_ERRNO_PROGRAMMING},
+        {EBADF, VSR_IO_ERRNO_PROGRAMMING},
+        {EBADFD, VSR_IO_ERRNO_PROGRAMMING},
+        {EFAULT, VSR_IO_ERRNO_PROGRAMMING},
+        {ENOTSOCK, VSR_IO_ERRNO_PROGRAMMING},
+        {EOPNOTSUPP, VSR_IO_ERRNO_PROGRAMMING},
+        {ENOSYS, VSR_IO_ERRNO_PROGRAMMING},
+        {EAFNOSUPPORT, VSR_IO_ERRNO_PROGRAMMING},
+        {EPROTONOSUPPORT, VSR_IO_ERRNO_PROGRAMMING},
+        {ESOCKTNOSUPPORT, VSR_IO_ERRNO_PROGRAMMING},
+        {EPROTOTYPE, VSR_IO_ERRNO_PROGRAMMING},
+        {EDESTADDRREQ, VSR_IO_ERRNO_PROGRAMMING},
+        {EISCONN, VSR_IO_ERRNO_PROGRAMMING},
+        {EEXIST, VSR_IO_ERRNO_PROGRAMMING},
+        {ENXIO, VSR_IO_ERRNO_PROGRAMMING},
+        {ENAMETOOLONG, VSR_IO_ERRNO_PROGRAMMING},
+        {E2BIG, VSR_IO_ERRNO_PROGRAMMING},
+        {EOVERFLOW, VSR_IO_ERRNO_PROGRAMMING},
+        {ERANGE, VSR_IO_ERRNO_PROGRAMMING},
+        /* In no list. */
+        {EDOM, VSR_IO_ERRNO_ENVIRONMENT},
+        {ECANCELED, VSR_IO_ERRNO_ENVIRONMENT},
+        {ENODATA, VSR_IO_ERRNO_ENVIRONMENT},
+        {EUCLEAN, VSR_IO_ERRNO_ENVIRONMENT},
+        {ETIME, VSR_IO_ERRNO_ENVIRONMENT},
+        {4095, VSR_IO_ERRNO_ENVIRONMENT},
+        /* One value each with a listed errno on Linux. */
+        {EWOULDBLOCK, VSR_IO_ERRNO_SHORTAGE},
+        {ENOTSUP, VSR_IO_ERRNO_PROGRAMMING},
+    };
+
+    for (size_t i = 0; i < sizeof(table) / sizeof(table[0]); ++i) {
+        CHECK(vsr_io_errno_class(-table[i].errno_value) == table[i].class);
+    }
+}
+
+/* vsr_io_get_stats shows the first source that waits: the listeners by index,
+ * then the slot clears, then the ready-made loop's submission. */
+static void test_waiting(void)
+{
+    struct vsr_io_options options = base_options();
+    struct vsr_io_stats stats;
+    struct vsr_io *io;
+
+    with_listeners(&options);
+    io = open_engine(&options);
+    vsr_io_get_stats(io, &stats);
+    CHECK(stats.waiting == 0 && vsr_io_engine_waiting(io) == 0);
+    /* A listener past listen_count is no source. */
+    io->links.listener_table[2].waiting = EACCES;
+    CHECK(vsr_io_engine_waiting(io) == 0);
+    io->submit_waiting = ENETDOWN;
+    CHECK(vsr_io_engine_waiting(io) == ENETDOWN);
+    io->clears_waiting = EIO;
+    CHECK(vsr_io_engine_waiting(io) == EIO);
+    io->links.listener_table[1].waiting = EADDRNOTAVAIL;
+    CHECK(vsr_io_engine_waiting(io) == EADDRNOTAVAIL);
+    io->links.listener_table[0].waiting = EADDRINUSE;
+    vsr_io_get_stats(io, &stats);
+    CHECK(stats.waiting == EADDRINUSE);
+    io->links.listener_table[0].waiting = 0;
+    CHECK(vsr_io_engine_waiting(io) == EADDRNOTAVAIL);
+    io->links.listener_table[1].waiting = 0;
+    CHECK(vsr_io_engine_waiting(io) == EIO);
+    io->clears_waiting = 0;
+    vsr_io_get_stats(io, &stats);
+    CHECK(stats.waiting == ENETDOWN);
+    io->submit_waiting = 0;
+    vsr_io_get_stats(io, &stats);
+    CHECK(stats.waiting == 0);
+    io->links.listener_table[2].waiting = 0;
+    CHECK(vsr_io_close(io) == VSR_OK);
+    CHECK(vsr_io_deinit(io) == VSR_OK);
+}
+
+/* connect_backoff_ns doubles from the first failure to the fifth, then
+ * stays at 16 times, and saturates below VSR_NO_DEADLINE. */
+static void test_backoff(void)
+{
+    struct vsr_io_options options = base_options();
+    struct vsr_io *io = open_engine(&options);
+    uint64_t base = options.connect_backoff_ns;
+
+    CHECK(vsr_io_engine_backoff(io, 1) == base);
+    CHECK(vsr_io_engine_backoff(io, 2) == 2 * base);
+    CHECK(vsr_io_engine_backoff(io, 5) == 16 * base);
+    CHECK(vsr_io_engine_backoff(io, 9) == 16 * base);
+    CHECK(vsr_io_engine_backoff(io, UINT32_MAX) == 16 * base);
+    io->options.connect_backoff_ns = VSR_NO_DEADLINE / 8;
+    CHECK(vsr_io_engine_backoff(io, 3) == VSR_NO_DEADLINE / 8 * 4);
+    CHECK(vsr_io_engine_backoff(io, 5) < VSR_NO_DEADLINE);
+    CHECK(vsr_io_engine_backoff(io, 5) > VSR_NO_DEADLINE - 16);
+    io->options.connect_backoff_ns = VSR_NO_DEADLINE - 1;
+    CHECK(vsr_io_engine_backoff(io, 1) == VSR_NO_DEADLINE - 1);
+    CHECK(vsr_io_engine_backoff(io, 9) < VSR_NO_DEADLINE);
+    CHECK(vsr_io_close(io) == VSR_OK);
+    CHECK(vsr_io_deinit(io) == VSR_OK);
+}
+
+/* A LISTEN and the CLEAR deadline pop at the first poll past them, into
+ * handlers that find nothing to retry: no listener started, no clear
+ * failed. */
+static void test_retry_deadlines(void)
+{
+    struct vsr_io_options options = base_options();
+    const struct vsr_io_limits *l = &options.limits;
+    uint32_t listen;
+    uint32_t clear;
+    uint32_t count;
+    uint32_t flags;
+    struct vsr_io *io;
+
+    with_listeners(&options);
+    io = open_engine(&options);
+    listen = l->links + l->nodes + 4 * l->replicas + l->streams;
+    clear = listen + 2;
+    CHECK(io->deadlines.entries[listen + 1].kind == VSR_IO_DEADLINE_LISTEN);
+    CHECK(io->deadlines.entries[clear].kind == VSR_IO_DEADLINE_CLEAR);
+    vsr_io_deadlines_arm(&io->deadlines, listen + 1, 500);
+    vsr_io_deadlines_arm(&io->deadlines, clear, 700);
+    CHECK(vsr_io_poll(io, 499, NULL, 0, &count, &flags) == VSR_OK);
+    CHECK(io->deadlines.count == 2);
+    CHECK(vsr_io_deadlines_earliest(&io->deadlines) == 500);
+    CHECK(vsr_io_poll(io, 600, NULL, 0, &count, &flags) == VSR_OK);
+    CHECK(io->deadlines.count == 1);
+    CHECK(io->deadlines.entries[listen + 1].when == VSR_NO_DEADLINE);
+    CHECK(vsr_io_deadlines_earliest(&io->deadlines) == 700);
+    CHECK(vsr_io_poll(io, 800, NULL, 0, &count, &flags) == VSR_OK);
+    CHECK(io->deadlines.count == 0);
+    CHECK(io->deadlines.entries[clear].when == VSR_NO_DEADLINE);
+    CHECK(count == 0 && flags == 0);
+    /* Neither handler did anything. */
+    for (uint32_t i = 0; i < 2; ++i) {
+        CHECK(io->links.listener_table[i].state == VSR_IO_LISTENER_FREE);
+        CHECK(io->links.listener_table[i].slot == NONE);
+    }
+    CHECK(io->links.listen_started == 0 && io->clears_count == 0);
+    CHECK(io->slots.free_count == io->slots.count);
+    CHECK(fake.submits == 0);
+    CHECK(vsr_io_close(io) == VSR_OK);
+    CHECK(vsr_io_deinit(io) == VSR_OK);
 }
 
 /* -------------------------------------------------------------------------
@@ -1261,17 +1462,37 @@ static void test_leases(void)
  * Engine file slots
  * ---------------------------------------------------------------------- */
 
+/* Of file_slots, 2 * replicas are the stores' (docs/design/io/engine.md,
+ * "Engine file slots"): the others' allocations stop at the rest, the
+ * stores' still get theirs, and a slot counts in the part that took it
+ * until it is back on the free list, its clear included. */
 static void test_slots(void)
 {
     struct vsr_io_options options = base_options();
     struct vsr_io *io = open_engine(&options);
     uint32_t count = options.limits.file_slots;
+    uint32_t stores = 2 * options.limits.replicas;
+    uint32_t rest = count - stores;
+    struct vsr_io_sqe sqe;
+    struct vsr_io_cqe cqe;
+    uint32_t emitted = 0;
+    uint32_t index;
 
-    for (uint32_t i = 0; i < count; ++i) {
+    CHECK(rest > 6);
+    for (uint32_t i = 0; i < rest; ++i) {
         CHECK(vsr_io_engine_slot_alloc(io) == FILE_SLOT_BASE + i);
     }
     CHECK(vsr_io_engine_slot_alloc(io) == NONE);
-    CHECK(io->file_slot_next == FILE_SLOT_BASE + count);
+    CHECK(io->file_slot_next == FILE_SLOT_BASE + rest);
+    for (uint32_t i = 0; i < stores; ++i) {
+        CHECK(vsr_io_engine_store_slot_alloc(io) == FILE_SLOT_BASE + rest + i);
+    }
+    CHECK(vsr_io_engine_store_slot_alloc(io) == NONE);
+    CHECK(vsr_io_engine_slot_alloc(io) == NONE);
+    /* A store's freed slot doesn't let the others past the rest. */
+    vsr_io_engine_slot_free(io, FILE_SLOT_BASE + rest);
+    CHECK(vsr_io_engine_slot_alloc(io) == NONE);
+    CHECK(vsr_io_engine_store_slot_alloc(io) == FILE_SLOT_BASE + rest);
     /* Freed slots are reused most recently freed first, before the
      * high-water mark advances. */
     vsr_io_engine_slot_free(io, FILE_SLOT_BASE + 5);
@@ -1280,13 +1501,30 @@ static void test_slots(void)
     CHECK(vsr_io_engine_slot_alloc(io) == FILE_SLOT_BASE + 3);
     CHECK(vsr_io_engine_slot_alloc(io) == FILE_SLOT_BASE + 5);
     CHECK(vsr_io_engine_slot_alloc(io) == NONE);
-    for (uint32_t i = 0; i < count; ++i) {
-        vsr_io_engine_slot_free(io, FILE_SLOT_BASE + i);
-    }
-    CHECK(io->file_slots_free_count == count);
-    for (uint32_t i = 0; i < count; ++i) {
-        CHECK(vsr_io_engine_slot_alloc(io) == FILE_SLOT_BASE + count - 1 - i);
-    }
+    /* The part follows the allocation, not the index: a store takes the
+     * others' freed slot, and the others the store's. */
+    vsr_io_engine_slot_free(io, FILE_SLOT_BASE + rest + 1);
+    vsr_io_engine_slot_free(io, FILE_SLOT_BASE);
+    CHECK(vsr_io_engine_store_slot_alloc(io) == FILE_SLOT_BASE);
+    CHECK(vsr_io_engine_slot_alloc(io) == FILE_SLOT_BASE + rest + 1);
+    CHECK(vsr_io_engine_slot_alloc(io) == NONE);
+    vsr_io_engine_slot_free(io, FILE_SLOT_BASE);
+    CHECK(vsr_io_engine_slot_alloc(io) == NONE);
+    CHECK(vsr_io_engine_store_slot_alloc(io) == FILE_SLOT_BASE);
+    /* A slot being cleared still counts, until its clear succeeds. */
+    vsr_io_engine_slot_clear(io, FILE_SLOT_BASE + 1);
+    vsr_io_engine_slot_free(io, FILE_SLOT_BASE + 2);
+    CHECK(vsr_io_engine_slot_alloc(io) == FILE_SLOT_BASE + 2);
+    CHECK(vsr_io_engine_slot_alloc(io) == NONE);
+    vsr_io_engine_prepare_files(io, &sqe, 1, &emitted);
+    CHECK(emitted == 1 && sqe.offset == FILE_SLOT_BASE + 1);
+    CHECK(vsr_io_engine_slot_alloc(io) == NONE);
+    CHECK(vsr_io_slots_resolve(&io->slots, sqe.user_data, &index) != NULL);
+    memset(&cqe, 0, sizeof(cqe));
+    cqe.user_data = sqe.user_data;
+    cqe.result = 1;
+    vsr_io_engine_files_complete(io, index, &cqe);
+    CHECK(vsr_io_engine_slot_alloc(io) == FILE_SLOT_BASE + 1);
     CHECK(vsr_io_engine_slot_alloc(io) == NONE);
     close_engine(io);
     /* The high-water mark comes before any reuse on a fresh engine. */
@@ -1297,6 +1535,143 @@ static void test_slots(void)
     CHECK(vsr_io_engine_slot_alloc(io) == FILE_SLOT_BASE);
     CHECK(vsr_io_engine_slot_alloc(io) == FILE_SLOT_BASE + 2);
     close_engine(io);
+}
+
+/* Emits the queued clears, checking each is the FILES_UPDATE of -1 of its
+ * slot; returns how many. */
+static uint32_t emit_clears(struct vsr_io *io, struct vsr_io_sqe *sqes,
+                            uint32_t capacity)
+{
+    uint32_t count = 0;
+
+    vsr_io_engine_prepare_files(io, sqes, capacity, &count);
+    for (uint32_t i = 0; i < count; ++i) {
+        CHECK(sqes[i].opcode == VSR_IO_SQE_FILES_UPDATE);
+        CHECK(sqes[i].length == 1 && *(const int32_t *)sqes[i].addr == -1);
+    }
+    return count;
+}
+
+/* Completes the clear of `file` among the `count` emitted with `result`. */
+static void complete_clear(struct vsr_io *io, const struct vsr_io_sqe *sqes,
+                           uint32_t count, uint32_t file, int32_t result)
+{
+    struct vsr_io_cqe cqe;
+    uint32_t index;
+
+    for (uint32_t i = 0; i < count; ++i) {
+        if (sqes[i].offset == file) {
+            CHECK(vsr_io_slots_resolve(&io->slots, sqes[i].user_data, &index) !=
+                  NULL);
+            memset(&cqe, 0, sizeof(cqe));
+            cqe.user_data = sqes[i].user_data;
+            cqe.result = result;
+            vsr_io_engine_files_complete(io, index, &cqe);
+            return;
+        }
+    }
+    CHECK(false);
+}
+
+/* A clear that fails with a programming errno, or 0, stops the engine; the
+ * slot is never handed out again. */
+static void check_clear_stops(int32_t result, int32_t failure)
+{
+    struct vsr_io_options options = base_options();
+    struct vsr_io *io = open_engine(&options);
+    struct vsr_io_stats stats;
+    struct vsr_io_sqe sqe;
+    uint32_t slot = vsr_io_engine_slot_alloc(io);
+
+    vsr_io_engine_slot_clear(io, slot);
+    CHECK(emit_clears(io, &sqe, 1) == 1);
+    complete_clear(io, &sqe, 1, slot, result);
+    vsr_io_get_stats(io, &stats);
+    CHECK(stats.failure == failure && stats.waiting == 0);
+    CHECK(!vsr_io_engine_slot_clearing(io, slot));
+    CHECK(io->deadlines.count == 0);
+    CHECK(io->file_slots_free_count == 0);
+    CHECK(vsr_io_engine_slot_alloc(io) == slot + 1);
+    close_engine(io);
+}
+
+/* A failed clear (docs/design/io/engine.md, "Engine file slots", and
+ * decisions/errno-classes): a
+ * shortage or environment errno keeps the slot off the free list and sends
+ * the clear again after the engine's backoff, one CLEAR deadline for every
+ * clear that failed in a round; an environment errno is shown until no
+ * clear stays failed; close waits for them. */
+static void test_failed_clears(void)
+{
+    struct vsr_io_options options = base_options();
+    const struct vsr_io_limits *l = &options.limits;
+    uint32_t handle = l->links + l->nodes + 4 * l->replicas + l->streams;
+    uint64_t backoff = options.connect_backoff_ns;
+    struct vsr_io_sqe sqes[4];
+    struct vsr_io_stats stats;
+    uint32_t count;
+    uint32_t flags;
+    uint32_t a;
+    uint32_t b;
+    struct vsr_io *io;
+
+    io = open_engine(&options);
+    CHECK(io->deadlines.entries[handle].kind == VSR_IO_DEADLINE_CLEAR);
+    a = vsr_io_engine_slot_alloc(io);
+    b = vsr_io_engine_store_slot_alloc(io);
+    vsr_io_engine_slot_clear(io, a);
+    vsr_io_engine_slot_clear(io, b);
+    CHECK(emit_clears(io, sqes, 4) == 2);
+    /* -ENOMEM: a shortage, retried and not shown; both clears wait for one
+     * backoff. */
+    complete_clear(io, sqes, 2, a, -ENOMEM);
+    complete_clear(io, sqes, 2, b, -ENOMEM);
+    vsr_io_get_stats(io, &stats);
+    CHECK(stats.waiting == 0 && stats.failure == 0);
+    CHECK(vsr_io_engine_slot_clearing(io, a));
+    CHECK(vsr_io_engine_slot_clearing(io, b));
+    CHECK(io->deadlines.entries[handle].when == io->now + backoff);
+    CHECK(emit_clears(io, sqes, 4) == 0);
+    /* Neither is handed out again meanwhile. */
+    for (uint32_t i = 1; i < l->file_slots - 2 * l->replicas; ++i) {
+        uint32_t other = vsr_io_engine_slot_alloc(io);
+
+        CHECK(other != NONE && other != a && other != b);
+    }
+    CHECK(vsr_io_engine_slot_alloc(io) == NONE);
+    CHECK(vsr_io_poll(io, backoff - 1, NULL, 0, &count, &flags) == VSR_OK);
+    CHECK(emit_clears(io, sqes, 4) == 0);
+    CHECK(vsr_io_poll(io, backoff, NULL, 0, &count, &flags) == VSR_OK);
+    CHECK(emit_clears(io, sqes, 4) == 2);
+    /* -EACCES: an environment errno, retried after twice the backoff and
+     * shown while a clear stays failed. */
+    complete_clear(io, sqes, 2, a, -EACCES);
+    vsr_io_get_stats(io, &stats);
+    CHECK(stats.waiting == EACCES && stats.failure == 0);
+    CHECK(io->deadlines.entries[handle].when == backoff + 2 * backoff);
+    complete_clear(io, sqes, 2, b, 1);
+    CHECK(!vsr_io_engine_slot_clearing(io, b));
+    CHECK(io->file_slots_free_count == 1);
+    vsr_io_get_stats(io, &stats);
+    CHECK(stats.waiting == EACCES);
+    /* Close waits for the clear. */
+    CHECK(vsr_io_close(io) == VSR_OK);
+    vsr_io_get_stats(io, &stats);
+    CHECK(stats.closed == 0);
+    CHECK(vsr_io_deinit(io) == VSR_EBUSY);
+    CHECK(vsr_io_poll(io, 3 * backoff, NULL, 0, &count, &flags) == VSR_OK);
+    CHECK(emit_clears(io, sqes, 4) == 1 && sqes[0].offset == a);
+    complete_clear(io, sqes, 1, a, 1);
+    vsr_io_get_stats(io, &stats);
+    CHECK(stats.waiting == 0 && stats.failure == 0);
+    CHECK(!vsr_io_engine_slot_clearing(io, a));
+    CHECK(io->file_slots_free_count == 2);
+    CHECK(vsr_io_engine_slot_alloc(io) == a);
+    CHECK(vsr_io_engine_store_slot_alloc(io) == b);
+    close_engine(io);
+    /* -EBADF and 0 (as -EINVAL): programming errnos. */
+    check_clear_stops(-EBADF, -EBADF);
+    check_clear_stops(0, -EINVAL);
 }
 
 /* -------------------------------------------------------------------------
@@ -1519,10 +1894,15 @@ int main(void)
 {
     test_layout();
     test_init();
+    test_errno_classes();
+    test_waiting();
+    test_backoff();
+    test_retry_deadlines();
     test_slabs();
     test_forward();
     test_leases();
     test_slots();
+    test_failed_clears();
     test_complete_core();
     test_deliver();
     printf("engine_tables: ok\n");

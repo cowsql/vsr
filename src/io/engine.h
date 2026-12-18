@@ -198,6 +198,15 @@ struct vsr_io {
     uint32_t file_slot_next;   /* Next unallocated engine file slot. */
     uint32_t *file_slots_free; /* Free list of engine file slots. */
     uint32_t file_slots_free_count;
+    uint8_t *file_slot_marks;   /* [limits.file_slots] per slot from
+                                    file_slot_base: its part while off the
+                                    free list (0 free, 1 the others', 2 the
+                                    stores'), and 4 while its last clear
+                                    failed. */
+    uint32_t file_slots_stores; /* Slots off the free list in the stores'
+                                    part, their clears included. */
+    uint32_t file_slots_others; /* Likewise in the others' part, at most
+                                    file_slots - 2 * replicas. */
     /* Forwarded ops queued for vsr_io_poll. */
     struct vsr_io_forwarded *forwarded; /* [limits.ops] ring */
     uint32_t forwarded_head;
@@ -208,16 +217,27 @@ struct vsr_io {
                                     never decreasing. */
     uint32_t wake_pending;       /* Set by vsr_io_wake; cleared by poll;
                                     read by nothing else. */
-    uint32_t reserved;
+    int32_t submit_waiting;      /* Errno, positive, of the ready-made loop's
+                                    last refused submission while it waits
+                                    (decisions/errno-classes), or 0. */
     struct vsr_io_stats stats;
     struct vsr_io_uring *uring; /* Always NULL: init leaves the executor
                                    opaque. */
     uint64_t random_state[4];   /* xoshiro256**, seeded at init
                                    (decisions/engine-entropy). */
     uint32_t *clears;           /* [limits.file_slots] engine file slots whose
-                               FILES_UPDATE (-1) is still to be issued. */
+                               FILES_UPDATE (-1) is still to be issued:
+                               [0, clears_count) queued for the next
+                               prepare, the last clears_retry failed and
+                               waiting for the CLEAR deadline. */
     uint32_t clears_count;
-    uint32_t reserved3;
+    uint32_t clears_retry;
+    uint32_t clears_failed;   /* Slots whose last clear failed. */
+    uint32_t clears_attempts; /* Rounds of failed clears in a row: the
+                                 engine's backoff. */
+    int32_t clears_waiting;   /* Errno, positive, of the failed slot clears'
+                                 environment failure until no clear stays
+                                 failed, or 0. */
     struct vsr_io_buffer *provide_buffers; /* [limits.slabs] the PROVIDE
                                               record's buffers, read when
                                               the batch is submitted. */
@@ -281,16 +301,24 @@ bool vsr_io_engine_deliver(struct vsr_io *io, struct vsr_io_replica *replica,
                            const struct vsr_io_cursor *body, uint32_t slab);
 struct vsr_io_replica *vsr_io_engine_replica(struct vsr_io *io,
                                              struct vsr_id cluster);
-/* Engine file slots (the executor range reserved for the engine). free
- * returns an index that holds no file (never installed, or emptied by a
- * CLOSE with FIXED_FILE or a FILES_UPDATE); clear returns one that may
- * still hold a file: the engine empties it with a FILES_UPDATE of -1 from
- * its next prepare and frees the index at that record's completion, so a
- * new file never lands in it before (decisions/link-descriptor-takeover). */
+/* Engine file slots (the executor range reserved for the engine). Of
+ * limits.file_slots, 2 * limits.replicas are the stores' part: store_alloc,
+ * for a store's directory and log, takes any free slot; alloc, for every
+ * other user, returns NONE once the others hold file_slots - 2 * replicas
+ * (docs/design/io/engine.md, "Engine file slots"). free returns an index
+ * that holds no file (never installed, or emptied by a CLOSE with
+ * FIXED_FILE or a FILES_UPDATE) to the part it came from; clear returns
+ * one that may still hold a file: the engine empties it with a FILES_UPDATE
+ * of -1 from its next prepare and frees the index when that record
+ * succeeds, so a new file never lands in it before
+ * (decisions/link-descriptor-takeover). A clear that fails goes out again
+ * after the engine's backoff, or stops the engine for a programming errno
+ * (decisions/errno-classes). */
 uint32_t vsr_io_engine_slot_alloc(struct vsr_io *io);
+uint32_t vsr_io_engine_store_slot_alloc(struct vsr_io *io);
 void vsr_io_engine_slot_free(struct vsr_io *io, uint32_t slot);
 void vsr_io_engine_slot_clear(struct vsr_io *io, uint32_t slot);
-/* True while slot's clear is queued or in flight. */
+/* True while slot's clear is queued, in flight or waiting for its retry. */
 bool vsr_io_engine_slot_clearing(const struct vsr_io *io, uint32_t slot);
 /* The engine's own records: the FILES_UPDATE of every queued clear
  * (continuing *count), and the completion of one (slot kind FILES).
@@ -312,6 +340,17 @@ void vsr_io_engine_random(struct vsr_io *io, void *bytes, size_t size);
  * time that passed since the last poll (decisions/engine-kernel-for-links). */
 void vsr_io_engine_advance(struct vsr_io *io, uint64_t now_ns);
 
+/* The wait before a retry after its `attempts`-th failure in a row
+ * (decisions/errno-classes): connect_backoff_ns << min(attempts - 1,
+ * VSR_IO_BACKOFF_MAX_SHIFT), saturating below VSR_NO_DEADLINE. */
+uint64_t vsr_io_engine_backoff(const struct vsr_io *io, uint32_t attempts);
+/* What vsr_io_get_stats puts in waiting: the first nonzero of the listeners'
+ * waiting (lowest index first), clears_waiting, submit_waiting. */
+int32_t vsr_io_engine_waiting(const struct vsr_io *io);
+/* The CLEAR deadline popped: the failed slot clears are queued again for
+ * the next prepare. A failed clear arms it, one backoff from io->now. */
+void vsr_io_engine_clears_deadline(struct vsr_io *io);
+
 /* The pool's reserve for the limits (decisions/pool-shares): one send slab per
  * link, the chunk reads of every stream window, per replica a cold-load
  * or recovery read slab and the snapshot module's writer, writer-cold and
@@ -328,7 +367,8 @@ uint64_t vsr_io_engine_lease_regions(const struct vsr_io *io);
  * an entry is free, else their regions. Called at init, attach and detach. */
 void vsr_io_engine_lease_share(struct vsr_io *io);
 /* Closing completes once every slot is free, every link FREE, no stream
- * active and no slot clear queued (decisions/detach-and-close,
+ * active and no slot clear queued or waiting for its retry
+ * (decisions/detach-and-close,
  * decisions/stream-close-order and
  * decisions/stream-early-ends); run after every completion batch, poll and
  * prepare. */

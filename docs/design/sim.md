@@ -158,8 +158,9 @@ and neither `vsr_sim_set_faults` nor a crash touches it.
 `UINT64_MAX` with `-EINVAL`, before anything runs, because the ring
 reserves that value for its wake poll
 ([decisions/executor-conformance-cases](decisions/executor-conformance-cases.md)).
-A null array with a nonzero count is `-EFAULT`. Neither records a wait.
-Otherwise it:
+A null array with a nonzero count is `-EFAULT`. Neither records a wait,
+and `*taken` is 0. Otherwise it takes the whole batch, `*taken` is
+`count`, and it:
 
 1. applies the batch's `PROVIDE` records;
 2. allocates one operation for each other record, with the next world

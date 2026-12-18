@@ -6,6 +6,7 @@
 #include "internal.h"
 #include "io/codec.h"
 #include "io/engine.h"
+#include "io/errors.h"
 #include "lib/check.h"
 
 #include <errno.h>
@@ -37,7 +38,7 @@
 #define REPLICA_BYTES (6u << 20)
 #define TAIL_BYTES (1u << 20)
 #define BANKS 2u
-#define BATCH 64u
+#define BATCH IOW_BATCH
 #define OPS_MAX 64u
 #define CQES 256u
 #define PORT 7000u
@@ -220,20 +221,36 @@ static void hook_random(void *ctx, void *bytes, size_t size)
     h->inner.ops->random(h->inner.ctx, bytes, size);
 }
 
-static int hook_submit(void *ctx, const struct vsr_io_sqe *sqes, uint32_t count,
-                       uint32_t want, uint64_t min_wait_ns,
-                       uint64_t deadline_ns)
+/* IOW_FAIL_CHAINED: the record is rewritten so that the kernel refuses it
+ * before it does anything (no buffer selected, no byte moved, no descriptor
+ * made), and cancels the rest of its LINK chain. */
+static void fail_in_kernel(struct vsr_io_sqe *sqe)
 {
-    struct iow_hook *h = ctx;
+    switch (sqe->opcode) {
+    case VSR_IO_SQE_FILES_UPDATE:
+        sqe->offset = UINT64_C(0xFFFFFF); /* Beyond any table: -EINVAL. */
+        break;
+    case VSR_IO_SQE_SOCKET:
+        sqe->length = 0xFFFFu; /* No such family: -EAFNOSUPPORT. */
+        break;
+    case VSR_IO_SQE_CANCEL:
+        CHECK((sqe->op_flags & VSR_IO_CANCEL_BY_FD) == 0);
+        sqe->offset = 0; /* No record has user_data 0: -ENOENT. */
+        break;
+    default:
+        sqe->fd = -1; /* No descriptor, fixed or not: -EBADF. */
+        break;
+    }
+}
+
+/* The batch reaches the inner executor whole and in place (a rewritten
+ * record keeps its position), so its *taken is the caller's. */
+static int hook_pass(struct iow_hook *h, const struct vsr_io_sqe *sqes,
+                     uint32_t count, uint32_t *taken, uint32_t want,
+                     uint64_t min_wait_ns, uint64_t deadline_ns)
+{
     const struct vsr_io_sqe *out = sqes;
 
-    h->submits++;
-    if (h->fail_submit != 0) {
-        int rc = h->fail_submit;
-
-        h->fail_submit = 0;
-        return rc;
-    }
     for (uint32_t i = 0; i < count; ++i) {
         if (sqes[i].opcode == VSR_IO_SQE_PROVIDE) {
             h->provides++;
@@ -252,21 +269,67 @@ static int hook_submit(void *ctx, const struct vsr_io_sqe *sqes, uint32_t count,
             h->marks[h->marks_count].result = rule->result;
             h->marks_count++;
             if (rule->action == IOW_FAIL_CHAINED) {
-                CHECK(sqes[i].opcode == VSR_IO_SQE_FILES_UPDATE);
                 CHECK(count <= sizeof(h->batch) / sizeof(h->batch[0]));
                 if (out == sqes) {
                     memcpy(h->batch, sqes, (size_t)count * sizeof(*sqes));
                     out = h->batch;
                 }
-                /* Beyond any table: the kernel fails it (-EINVAL) and
-                 * cancels the rest of its chain. */
-                h->batch[i].offset = UINT64_C(0xFFFFFF);
+                fail_in_kernel(&h->batch[i]);
             }
             break;
         }
     }
-    return h->inner.ops->submit_and_wait(h->inner.ctx, out, count, want,
+    return h->inner.ops->submit_and_wait(h->inner.ctx, out, count, taken, want,
                                          min_wait_ns, deadline_ns);
+}
+
+static bool engine_batch(const struct vsr_io_sqe *sqes, uint32_t count)
+{
+    for (uint32_t i = 0; i < count; ++i) {
+        if (VSR_IO_OWNER(sqes[i].user_data) == IOW_OWNER) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* The submission fault takes its prefix, rounded up to a chain's end, and
+ * with it every PROVIDE of the batch, then refuses the rest; the call does
+ * not wait. */
+static int hook_submit(void *ctx, const struct vsr_io_sqe *sqes, uint32_t count,
+                       uint32_t *taken, uint32_t want, uint64_t min_wait_ns,
+                       uint64_t deadline_ns)
+{
+    struct iow_hook *h = ctx;
+    struct vsr_io_sqe part[IOW_BATCH];
+    uint32_t take;
+    uint32_t n;
+
+    h->submits++;
+    if (h->fail_submit == 0 || !engine_batch(sqes, count)) {
+        return hook_pass(h, sqes, count, taken, want, min_wait_ns, deadline_ns);
+    }
+    CHECK(count <= IOW_BATCH);
+    take = h->fail_take < count ? h->fail_take : count;
+    while (take > 0 && take < count &&
+           (sqes[take - 1].flags & VSR_IO_SQE_LINK) != 0) {
+        take++;
+    }
+    memcpy(part, sqes, (size_t)take * sizeof(*sqes));
+    n = take;
+    for (uint32_t i = take; take > 0 && i < count; ++i) {
+        if (sqes[i].opcode == VSR_IO_SQE_PROVIDE) {
+            part[n++] = sqes[i];
+        }
+    }
+    if (n > 0) {
+        CHECK(hook_pass(h, part, n, NULL, 0, 0, 0) == 0);
+    }
+    h->refused++;
+    if (taken != NULL) {
+        *taken = take;
+    }
+    return h->fail_submit;
 }
 
 static uint32_t hook_reap(void *ctx, struct vsr_io_cqe *cqes, uint32_t capacity)
@@ -310,9 +373,12 @@ static uint32_t hook_reap(void *ctx, struct vsr_io_cqe *cqes, uint32_t capacity)
                 }
                 break;
             case IOW_FAIL_CHAINED:
-                /* Its own completion; the chain's cancelled records share
-                 * the user_data and pass. */
-                cqe.result = mark->result;
+                /* Its own completion. A record of the chain that a failed
+                 * one before it cancelled never ran: its -ECANCELED passes,
+                 * marked or not. */
+                if (cqe.result != -ECANCELED) {
+                    cqe.result = mark->result;
+                }
                 mark_drop(h, mark);
                 break;
             case IOW_HOLD:
@@ -438,6 +504,13 @@ void iow_rule(struct iow_node *n, iow_match match, void *ctx, uint32_t action,
 void iow_rules_clear(struct iow_node *n)
 {
     memset(n->hook.rules, 0, sizeof(n->hook.rules));
+}
+
+void iow_fail_submit(struct iow_node *n, int error, uint32_t take)
+{
+    CHECK(error <= 0);
+    n->hook.fail_submit = error;
+    n->hook.fail_take = take;
 }
 
 uint32_t iow_rule_hits(const struct iow_node *n)
@@ -858,6 +931,9 @@ static void node_reset(struct iow_node *n)
     n->held_data_count = 0;
     n->busy = true;
     n->deadline = 0;
+    n->kept_count = 0;
+    n->refusals = 0;
+    n->retry_at = 0;
     n->file_ready = false;
     for (uint32_t r = 0; r < IOW_REPLICAS; ++r) {
         struct iow_app *app = &n->apps[r];
@@ -2284,6 +2360,33 @@ static void foreign_complete(struct iow_node *n, const struct vsr_io_cqe *cqe)
     }
 }
 
+/* vsr-io.h's rule for a refused submission: keep the records not taken,
+ * less the PROVIDE records when any was taken (they ran), then wait the
+ * engine's backoff with no records, ended early by a completion. */
+static void iterate_refused(struct iow_node *n, const struct vsr_io_sqe *sqes,
+                            uint32_t count, uint32_t taken, uint64_t now)
+{
+    uint64_t backoff;
+
+    CHECK(taken <= count);
+    n->kept_count = 0;
+    for (uint32_t i = taken; i < count; ++i) {
+        if (taken > 0 && sqes[i].opcode == VSR_IO_SQE_PROVIDE) {
+            continue;
+        }
+        n->kept[n->kept_count++] = sqes[i];
+    }
+    n->refusals++;
+    backoff = vsr_io_engine_backoff(n->io, n->refusals);
+    n->retry_at = now + backoff;
+    n->deadline = n->retry_at;
+    n->busy = false;
+    if (iow.backend == IOW_SIM) {
+        CHECK(n->ex.ops->submit_and_wait(n->ex.ctx, NULL, 0, NULL, 1, 0,
+                                         n->retry_at) == 0);
+    }
+}
+
 void iow_iterate(struct iow_node *n)
 {
     struct vsr_io_cqe cqes[CQES];
@@ -2295,9 +2398,11 @@ void iow_iterate(struct iow_node *n)
     uint64_t now = n->ex.ops->now(n->ex.ctx);
     uint32_t reaped = n->ex.ops->reap(n->ex.ctx, cqes, CQES);
     uint32_t count = 0;
+    uint32_t taken = 0;
     uint64_t deadline = 0;
     uint32_t rounds = 0;
     bool busy = reaped > 0;
+    int rc;
 
     if (iow.trace) {
         fprintf(stderr, "iterate node %u at %" PRIu64 " reaped %u\n", n->index,
@@ -2356,8 +2461,19 @@ void iow_iterate(struct iow_node *n)
         }
         CHECK(rounds < 10000);
     }
-    CHECK(PURE(n, vsr_io_prepare(n->io, now, sqes, BATCH, &count, &deadline)) ==
-          VSR_OK);
+    if (n->kept_count > 0 && (iow.backend == IOW_SIM || now >= n->retry_at)) {
+        /* A refused submission's records go out first and alone, with no
+         * prepare until they are taken (vsr-io.h's loop). */
+        memcpy(sqes, n->kept, (size_t)n->kept_count * sizeof(sqes[0]));
+        count = n->kept_count;
+        deadline = now;
+    } else if (n->kept_count > 0) {
+        /* Rings: the backoff is the idle wait's. */
+        deadline = n->retry_at;
+    } else {
+        CHECK(PURE(n, vsr_io_prepare(n->io, now, sqes, BATCH, &count,
+                                     &deadline)) == VSR_OK);
+    }
     if (count > 0) {
         busy = true;
     }
@@ -2383,16 +2499,22 @@ void iow_iterate(struct iow_node *n)
     n->deadline = deadline;
     n->busy = busy;
     if (iow.backend == IOW_SIM) {
-        CHECK(n->ex.ops->submit_and_wait(n->ex.ctx, sqes, count, 1, 0,
-                                         deadline) == 0);
+        rc = n->ex.ops->submit_and_wait(n->ex.ctx, sqes, count, &taken, 1, 0,
+                                        deadline);
     } else {
-        int rc = n->ex.ops->submit_and_wait(n->ex.ctx, sqes, count, 0, 0, 0);
-
-        if (rc != 0) {
-            fprintf(stderr, "node %u: submit_and_wait %d\n", n->index, rc);
-            CHECK(false);
-        }
+        rc =
+            n->ex.ops->submit_and_wait(n->ex.ctx, sqes, count, &taken, 0, 0, 0);
     }
+    if (rc == 0) {
+        n->kept_count = 0;
+        n->refusals = 0;
+        return;
+    }
+    if (vsr_io_errno_class(rc) == VSR_IO_ERRNO_PROGRAMMING) {
+        fprintf(stderr, "node %u: submit_and_wait %d\n", n->index, rc);
+        CHECK(false);
+    }
+    iterate_refused(n, sqes, count, taken, now);
 }
 
 static bool node_ready(const struct iow_node *n)
@@ -2459,6 +2581,9 @@ bool iow_round(void)
         if (iow.backend == IOW_SIM ? node_ready(n) : n->open) {
             iow_iterate(n);
             ran = true;
+            if (iow.iterated != NULL) {
+                iow.iterated(n);
+            }
         }
         if (iow.watch.halted) {
             return true;
@@ -2504,7 +2629,8 @@ static void sim_stop_at(uint64_t ns)
         sqe.offset = ns;
         sqe.user_data =
             VSR_IO_USER_DATA(IOW_APP_OWNER, (UINT64_C(0x71) << 40) | counter++);
-        CHECK(n->ex.ops->submit_and_wait(n->ex.ctx, &sqe, 1, 0, 0, 0) == 0);
+        CHECK(n->ex.ops->submit_and_wait(n->ex.ctx, &sqe, 1, NULL, 0, 0, 0) ==
+              0);
         return;
     }
 }
@@ -2562,7 +2688,7 @@ static int32_t caller_record(struct iow_node *n, struct vsr_io_sqe *sqe)
     sqe->user_data = VSR_IO_USER_DATA(IOW_APP_OWNER, counter++);
     n->foreign_user_data = sqe->user_data;
     n->foreign_seen = false;
-    CHECK(n->ex.ops->submit_and_wait(n->ex.ctx, sqe, 1, 0, 0, 0) == 0);
+    CHECK(n->ex.ops->submit_and_wait(n->ex.ctx, sqe, 1, NULL, 0, 0, 0) == 0);
     for (uint32_t i = 0; i < 1000000 && !n->foreign_seen; ++i) {
         struct vsr_io_cqe cqes[CQES];
         uint32_t reaped = n->ex.ops->reap(n->ex.ctx, cqes, CQES);
@@ -2580,7 +2706,7 @@ static int32_t caller_record(struct iow_node *n, struct vsr_io_sqe *sqe)
         if (iow.backend == IOW_SIM) {
             (void)vsr_sim_advance(iow.sim);
         } else {
-            CHECK(n->ex.ops->submit_and_wait(n->ex.ctx, NULL, 0, 1, 0,
+            CHECK(n->ex.ops->submit_and_wait(n->ex.ctx, NULL, 0, NULL, 1, 0,
                                              monotonic() + IOW_MS) == 0);
         }
     }

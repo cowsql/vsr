@@ -187,7 +187,7 @@ by one rule in every start mode (decisions/an-open-waits-for-resources):
 
 | Result | Class | The open |
 | --- | --- | --- |
-| `ENOMEM`, `EAGAIN`, `EMFILE`, `ENFILE`, or no free file slot of the engine | shortage | makes the same operation again, without limit |
+| An errno of the engine's shortage list (decisions/errno-classes), or no free file slot of the engine | shortage | makes the same operation again, without limit |
 | `ENOSPC`, `EDQUOT` | no room | the same |
 | `EIO`, `ENODATA`, `EILSEQ`, `EBADMSG`, `EUCLEAN` or a short count, from a read inside the file | unreadable range | reads the same range 4 times in all; then it is damage |
 | anything else | error | fails ("Failure handling"); the unlink of a stray is given up instead |
@@ -209,7 +209,9 @@ by one rule in every start mode (decisions/an-open-waits-for-resources):
   segment's header and the clients file are judged at once.
 - From its failure until it succeeds, `waiting` in the status holds the
   operation's errno as a positive number: `ENFILE` when the engine has no
-  free file slot, and the read's own error, or `EIO` for a short count, while
+  free file slot (for the directory and the log, only while a detached
+  replica's are still being cleared: engine.md, "Engine file slots"), and
+  the read's own error, or `EIO` for a short count, while
   an unreadable range is read again. A replica that waits for room therefore
   says so, and names the files set aside, whose removal may give the room.
 - A superblock write of a recovery is made again into the same copy, so the

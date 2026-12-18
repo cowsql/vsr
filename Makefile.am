@@ -39,7 +39,7 @@ src_libvsr_a_SOURCES += src/io/crc32c.c src/io/crc32c.h src/io/cursor.c \
 src_libvsr_a_SOURCES += src/io/cursor.h src/io/wire.h src/io/codec.h \
   src/io/pool.h src/io/slots.h src/io/deadline.h src/io/link.h \
   src/io/stream.h src/io/store.h src/io/snapshot.h src/io/engine.h \
-  src/io/uring.h src/io/uapi/io_uring.h src/io/uapi/io_uring/zcrx.h \
+  src/io/errors.h src/io/uring.h src/io/uapi/io_uring.h src/io/uapi/io_uring/zcrx.h \
   src/sim/sim.h
 noinst_HEADERS = tests/lib/check.h
 noinst_PROGRAMS = examples/replication examples/failover examples/checkpoint \
@@ -81,7 +81,8 @@ INTEGRATION_TESTS += tests/integration/uring_smoke \
 INTEGRATION_TESTS += tests/integration/engine tests/integration/streams \
   tests/integration/snapshots tests/integration/crash_points \
   tests/integration/restart tests/integration/uring_faults \
-  tests/integration/log_room tests/integration/full_disk
+  tests/integration/log_room tests/integration/full_disk \
+  tests/integration/kernel_refusals
 REGRESSION_TESTS = tests/regression/trim_resend \
   tests/regression/recovery_coverage tests/regression/transfer_anchor \
   tests/regression/witness_prefix tests/regression/boundary_from_view_change \
@@ -204,6 +205,9 @@ tests_integration_full_disk_LDADD = $(LIBVSR)
 tests_integration_uring_faults_SOURCES = tests/integration/uring_faults.c \
   $(IO_WORLD)
 tests_integration_uring_faults_LDADD = $(LIBVSR)
+tests_integration_kernel_refusals_SOURCES = \
+  tests/integration/kernel_refusals.c $(IO_WORLD)
+tests_integration_kernel_refusals_LDADD = $(LIBVSR)
 tests_integration_replication_SOURCES = tests/integration/replication.c \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h

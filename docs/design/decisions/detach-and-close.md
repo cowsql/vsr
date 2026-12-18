@@ -20,7 +20,8 @@ the streams down in either order: a stream whose link the close shuts
 ends CANCELLED like one the stream shutdown ends
 (decisions/stream-early-ends). An engine file slot given back while it may
 hold a file is free only once a `FILES_UPDATE` emptied it, and the closing
-engine waits for those records (decisions/link-descriptor-takeover).
+engine waits for those records, a failed one's retry included
+(decisions/link-descriptor-takeover).
 
 Why: Nothing is torn down under an in-flight kernel operation.
 

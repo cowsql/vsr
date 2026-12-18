@@ -21,9 +21,9 @@ Two arrangements are covered without a second listener mechanism.
 `vsr_io_adopt` hands the engine a raw descriptor, which the link takes over
 into an engine file slot like a dialed or accepted one; an adopted link
 without the `HANDSHAKE` flag establishes when that takeover completes
-(decisions/link-descriptor-takeover). The engine's own listeners run a plain
-multishot accept from a fixed table of `VSR_IO_LISTENERS_MAX` entries, as
-that record states.
+(decisions/link-descriptor-takeover). The engine's own listeners run plain
+single-shot accepts from a fixed table of `VSR_IO_LISTENERS_MAX` entries, as
+that record and decisions/one-accept-at-a-time state.
 
 Why: one port serving peers and clients, and dialing through the
 application's own channel, are both existing deployments. A magic at the

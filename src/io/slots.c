@@ -21,9 +21,9 @@
 #define SLOTS_ASSERT(condition) ((condition) ? (void)0 : __builtin_trap())
 #endif
 
-/* Fixed per-record counts of docs/design/io/engine.md, "Slots". A link
- * holds a receive, a shutdown, a connect and up to VSR_IO_LINK_SENDS (4,
- * src/io/link.h, a level above) sends, each until its NOTIF. */
+/* Fixed per-record counts of docs/design/io/engine-tables.md, "Slots". A
+ * link holds a receive, a shutdown, a connect and up to VSR_IO_LINK_SENDS
+ * (4, src/io/link.h, a level above) sends, each until its NOTIF. */
 #define SLOTS_LINK_SENDS 4u
 #define SLOTS_PER_LINK (3u + SLOTS_LINK_SENDS)
 #define SLOTS_STREAM_EXTRA 2u

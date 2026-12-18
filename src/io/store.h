@@ -336,7 +336,8 @@ struct vsr_io_replica;
  * a flush, a growth or a cold read that failed with any but the last again,
  * without limit (store.md, "Failed operations of a running store"). */
 enum vsr_io_store_fault {
-    VSR_IO_STORE_FAULT_SHORTAGE, /* ENOMEM, EAGAIN, EMFILE, ENFILE */
+    VSR_IO_STORE_FAULT_SHORTAGE, /* The engine's shortage list:
+                                    vsr_io_errno_class (io/errors.h) */
     VSR_IO_STORE_FAULT_ROOM,     /* ENOSPC, EDQUOT */
     VSR_IO_STORE_FAULT_RANGE,    /* EIO, ENODATA, EILSEQ, EBADMSG, EUCLEAN */
     VSR_IO_STORE_FAULT_ERROR     /* anything else */

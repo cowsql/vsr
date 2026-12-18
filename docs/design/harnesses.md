@@ -266,7 +266,9 @@ request's alignment, plain SENDs and RECVs shortened at submission),
 completions held for a few reaps, and CANCELs of receives. It never alters
 bytes, `user_data` or flags, never reorders what a caller relies on (one
 `user_data`, one provided buffer, a LINK chain), and never faults or
-delays a LINK chain. It reserves one `user_data`. Its tables are fixed: a
+delays a LINK chain. Its `*taken` is the inner executor's, counted over the
+caller's records alone, and only records taken enter its map. It reserves
+one `user_data`. Its tables are fixed: a
 batch over 256 records gets no submission faults, at most 1024
 completions are held, and a completion whose record has left its map of
 the last 4096 is only delayed. Its header states what a caller may assume
@@ -288,9 +290,15 @@ clusters, 4096 reply records and eight streams per node and role.
   working directory, which `iow_close` removes, and real time.
 - *Executor stack*, from the engine down: `pure_executor`, armed around
   the engine calls above (W5); a hook that applies the test's
-  targeted rules (fail a matched record, make it fail in the kernel so its
-  LINK chain is cancelled, or hold its completions and release them in
-  order or newest first) and can fail a submission; optionally
+  targeted rules (fail a matched record's completions; make it fail in the
+  kernel before it runs, so that it takes no buffer, moves no byte and
+  cancels its LINK chain, by giving it no descriptor, a `SOCKET` no
+  family, a `CANCEL` no target or a `FILES_UPDATE` a slot beyond the
+  table; or hold its completions and release them in
+  order or newest first) and can refuse the engine's submissions with an
+  errno until the test clears it (`iow_fail_submit`), each refused call
+  first taking a prefix the test sets, rounded up to a LINK chain's end,
+  with every `PROVIDE` of the batch when it takes any; optionally
   `faulty_executor`; the simulation's handle or the ring.
 - *Application.* Each replica's caller is a digest application that answers
   every forwarded op, keeps each lease until its RELEASE, and is checked
@@ -324,9 +332,17 @@ clusters, 4096 reply records and eight streams per node and role.
 - *Streams.* A request starting with `IOW_STREAM_MAGIC` names a pattern the
   source writes (seed, length, piece size, BUFFERS or FILE writes, an early
   CLOSE status or a refused SERVE); the requester checks every byte (W4).
+- *The loop.* Each iteration is `include/vsr-io.h`'s, with its rule for a
+  refused submission: the records not taken are kept, less the `PROVIDE`
+  records when any was taken, and offered first and alone, with no
+  prepare, after the engine's backoff (`vsr_io_engine_backoff`). In a
+  simulation a call with no records waits it; on rings the idle wait does.
+  A programming errno aborts the test.
 - *Helpers* open groups, commit requests, reconfigure, and run the loop
   until a predicate holds or a span of world time passes (20 s for the
-  group helpers, which then dump the nodes and abort). `IOW_TRACE=1` prints
+  group helpers, which then dump the nodes and abort). A test may look at
+  each node right after each of its iterations (`iow.iterated`), to check
+  what must hold at every moment. `IOW_TRACE=1` prints
   the simulation's trace and every iteration; on a failure `iow_dump_node` prints an engine's state.
 
 ## Failure handling
@@ -350,8 +366,9 @@ The harnesses have tests of their own:
   a watched or frozen graph detects each kind of change.
 - `tests/unit/faulty_executor.c` checks the wrapper over a two-node
   simulated world: transparency at rate zero, each fault alone, a seeded
-  walk that keeps exactly-once delivery and an intact byte stream, and one
-  test per property its review named.
+  walk that keeps exactly-once delivery and an intact byte stream, one
+  test per property its review named, and `*taken` passed through, faults
+  on or off, over an inner executor that takes part of a batch.
   `tests/integration/executor_conformance.c` runs it at rate zero over both
   executors (E2) and at nonzero rates (E3).
 - `tests/unit/engine.c` (`test_purity`) checks the purity guard itself.

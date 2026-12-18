@@ -92,7 +92,7 @@ The H, S, W, E, F and X oracles that this doc cites are in
 | Integration, core | `INTEGRATION_TESTS` over the in-memory host | `memory_cluster` | H1 to H11 |
 | Integration, API | `api_contract`; `libheader.a` | none | its own checks; compilation |
 | Integration, I/O | `uring_smoke`, `uring_refusals`, `executor_conformance` | `faulty_executor` | its own checks; E1 to E3 |
-| I/O world | `engine`, `streams`, `snapshots`, `crash_points`, `restart`, `log_room`, `full_disk`, `uring_faults`; `regression/compare_load_order` | `io_world` | W1 to W8 |
+| I/O world | `engine`, `streams`, `snapshots`, `crash_points`, `restart`, `log_room`, `full_disk`, `uring_faults`, `kernel_refusals`; `regression/compare_load_order` | `io_world` | W1 to W8 |
 | Regression | `REGRESSION_TESTS`, `tests/regression/` | `memory_cluster`, `io_world` or none | the harness's, plus the test's own |
 | Seeded scheduler | `FUZZY_TESTS`: `cluster`, `cluster_extended`, `cluster_late_votes`, `cluster_late_membership`, `cluster_room` | `tests/fuzzy/scenario.c` over `memory_cluster` | H1 to H11, S1 to S7 |
 | libFuzzer | `make fuzz`: `checked`, `validation`, `cluster_fuzz`, `frame`, `entry`, `recovery` | libFuzzer | F1 to F6 |
@@ -124,7 +124,8 @@ the public signatures and descriptor layouts.
 
 **I/O integration tests** check the io_uring executor on a real ring
 (`uring_smoke`, every opcode and flag), its refusal of kernels it cannot
-run on (`uring_refusals`, emulated under seccomp), and the executor
+run on and its answer to failing enter calls (`uring_refusals`, emulated
+under seccomp), and the executor
 contract over both executors (`executor_conformance`): one body of
 scenarios over the simulation, the ring as three columns (default, SQPOLL,
 NAPI), and both through the fault wrapper. Each conformance scenario runs
@@ -140,6 +141,27 @@ scripts one run, then repeats it for each record one engine submits and
 each completion, and crashes the node there. `restart` crashes a member,
 damages or removes its files and starts it again. No seeded scheduler explores
 engine-level schedules (open/test-io-cluster-scheduler).
+
+`kernel_refusals` sweeps the shortage and environment errnos of
+decisions/errno-classes, written from that table, over a group of three
+engines in the simulation. For each, the hook fails every node's link,
+listener and slot-clear records for 300 ms of world time, then refuses the
+engine submissions of the primary's node and of every node, with nothing
+taken and with a prefix up to a chain's end. At every iteration no engine
+has stopped and `waiting` shows no shortage; after each span the group
+commits a new request and the answers match the history. With the dial
+side failing, with the listeners failing too, and with every node cut off,
+each held until the backoff reaches its cap, every node is linked to every
+peer again within `dial_timeout_ns + (connect_backoff_ns << 4)` plus one
+fault-free dial's round trips (plus the listener's own capped backoff when
+listeners failed), and the program prints the times. A programming errno on
+a listener's setup stops that engine alone. It leaves unproved: the store's
+and the snapshot module's records and `PROVIDE`, which keep their own
+classes; refusals on a real ring; a RECV refused `ENOBUFS` while the
+buffer ring holds buffers, an `ACCEPT` refused `ECONNABORTED` before it
+ran, and a teardown whose `SHUTDOWN` and `CANCEL` both never ran
+(open/link-teardown-refused), which the hook can make but Linux is not
+known to; other span lengths, seeds and group sizes.
 
 **Regression tests** each reproduce one bug found by review, a campaign or
 a fuzzer, in a minimal scenario, under the harness that found it. Their
@@ -255,6 +277,7 @@ run on every action of every scheduler run and of every test over
 | Maximum-size results | Partially | The planner reserves `batch_entries * result_bytes` (`api_contract`, `unit/layout`); no result fills `result_bytes` (open/test-maximum-size-results) |
 | A store short of room for entries or clients | Covered | `room`; scheduler flag `256` (safety and S6 only: what each number counts is `room`'s to check) |
 | A log that fills up, in normal work, at starts and in transfers | Covered | `full_log` (which checkpoint is taken when, whole groups on logs of twenty entries, and two short members whose uncommitted tails block each other until one moves, with crashes in the move and a witness); scheduler flag `512` (no STORE past the bound, and S6: hints checkpoint there too, so it doesn't show that a full log asks by itself); over the real store, `log_room` (groups whose log or index fills by traffic, the smallest log, a growth held or refused) and `full_disk` (restarts of a log close to full, of a member whose captures fail too, and 1200 snapshot fetches that are refused) |
+| A kernel that refuses memory, files or network | Covered | `kernel_refusals` (every shortage and environment errno on the engine's link, listener and slot-clear records and on its submissions; links back within the dial bound); `unit/engine_tables`, `unit/engine` and `unit/link` for each rule alone |
 | Disks that are full, fail or hang | Covered | `full_disk`, in both durability and both sync modes (growth refused, each kind of record failing on one member and on all, reads that hang, one in five failing, hangs of up to a minute, a disk with no free byte, a fault that begins under a capture or a SYNC, under a full index, a crash meanwhile, more clients than the table takes, reads that fail or hang on the primary while a backup lags, with requests and without, after which the other two serve in one view and the views stand, the smallest log while a member is away, a member cut off with an uncommitted tail for 2,000 view timeouts, which goes one view on at most, and the primary's reads hanging while all it loads is in its tail ring; a hang, a full disk and failed writes are held to standing aside: on a backup the group answers and no view changes, on the primary another leads, on all the views move by at most one from when fewer than a quorum can store, requests get BUSY and causal reads READ_READY); regression `stuck_disk` (in the core: a primary whose STOREs or LOADs hang is replaced, backups whose STOREs hang elect no one, BUSY while fewer than a quorum can store); `unit/store`, `unit/engine` and `unit/snapshot` for each operation alone |
 | Small capacities | Covered | `normal_contract` `minimum_capacity`, `lagging_peers_minimum_cache`; scheduler flag `2` (exact minimum lease and payload budgets), one to sixteen operations, `work_per_step` 1..16, output capacity 1..4 |
 | Numeric limits | Covered | `unit/validate`, `unit/layout`, `api_contract` (`UINT64_MAX` limits and timeouts); `view_change_edges` `view_domain_exhausted`; `failures` and `unit/runtime` (`VSR_FAILURE_EXHAUSTED`) |

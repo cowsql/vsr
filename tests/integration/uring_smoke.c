@@ -128,7 +128,8 @@ static struct vsr_io_sqe rec(uint8_t opcode, uint64_t user_data)
 static void submit(struct fixture *f, const struct vsr_io_sqe *records,
                    uint32_t count)
 {
-    CHECK(f->ex.ops->submit_and_wait(f->ex.ctx, records, count, 0, 0, 0) == 0);
+    CHECK(f->ex.ops->submit_and_wait(f->ex.ctx, records, count, NULL, 0, 0,
+                                     0) == 0);
 }
 
 static void submit1(struct fixture *f, struct vsr_io_sqe record)
@@ -138,7 +139,8 @@ static void submit1(struct fixture *f, struct vsr_io_sqe record)
 
 static void pump(struct fixture *f, uint64_t deadline)
 {
-    CHECK(f->ex.ops->submit_and_wait(f->ex.ctx, NULL, 0, 1, 0, deadline) == 0);
+    CHECK(f->ex.ops->submit_and_wait(f->ex.ctx, NULL, 0, NULL, 1, 0,
+                                     deadline) == 0);
     stashed += f->ex.ops->reap(f->ex.ctx, stash + stashed, STASH - stashed);
 }
 
@@ -291,17 +293,17 @@ static void test_basics(void)
     CHECK(run(&f, r) == -EINVAL);
     /* The wake poll's user_data is reserved: nothing is submitted. */
     r = rec(VSR_IO_SQE_NOP, UINT64_MAX);
-    CHECK(f.ex.ops->submit_and_wait(f.ex.ctx, &r, 1, 0, 0, 0) == -EINVAL);
+    CHECK(f.ex.ops->submit_and_wait(f.ex.ctx, &r, 1, NULL, 0, 0, 0) == -EINVAL);
 
     /* A wait never blocks with want 0 and a past deadline; a deadline is
      * a normal return. */
     t0 = now(&f);
-    CHECK(f.ex.ops->submit_and_wait(f.ex.ctx, NULL, 0, 0, 0, 0) == 0);
-    CHECK(f.ex.ops->submit_and_wait(f.ex.ctx, NULL, 0, 0, 0, t0) == 0);
+    CHECK(f.ex.ops->submit_and_wait(f.ex.ctx, NULL, 0, NULL, 0, 0, 0) == 0);
+    CHECK(f.ex.ops->submit_and_wait(f.ex.ctx, NULL, 0, NULL, 0, 0, t0) == 0);
     CHECK(now(&f) - t0 < 20 * MS);
     t0 = now(&f);
-    CHECK(f.ex.ops->submit_and_wait(f.ex.ctx, NULL, 0, 1, 0, t0 + 30 * MS) ==
-          0);
+    CHECK(f.ex.ops->submit_and_wait(f.ex.ctx, NULL, 0, NULL, 1, 0,
+                                    t0 + 30 * MS) == 0);
     CHECK(now(&f) - t0 >= 29 * MS);
     CHECK(f.ex.ops->reap(f.ex.ctx, stash, STASH) == 0);
 
@@ -312,12 +314,12 @@ static void test_basics(void)
                                     rec(VSR_IO_SQE_NOP, 8)};
 
         t0 = now(&f);
-        CHECK(f.ex.ops->submit_and_wait(f.ex.ctx, two, 2, 2, 0,
+        CHECK(f.ex.ops->submit_and_wait(f.ex.ctx, two, 2, NULL, 2, 0,
                                         t0 + 2000 * MS) == 0);
         CHECK(now(&f) - t0 < 500 * MS);
         CHECK(f.ex.ops->reap(f.ex.ctx, stash, STASH) == 2);
         t0 = now(&f);
-        CHECK(f.ex.ops->submit_and_wait(f.ex.ctx, two, 1, 4, 20 * MS,
+        CHECK(f.ex.ops->submit_and_wait(f.ex.ctx, two, 1, NULL, 4, 20 * MS,
                                         t0 + 2000 * MS) == 0);
         t1 = now(&f) - t0;
         CHECK(t1 >= 19 * MS && t1 < 1000 * MS);
@@ -325,7 +327,7 @@ static void test_basics(void)
         CHECK(stash[0].user_data == 7);
         /* Same without a deadline. */
         t0 = now(&f);
-        CHECK(f.ex.ops->submit_and_wait(f.ex.ctx, two, 1, 4, 20 * MS,
+        CHECK(f.ex.ops->submit_and_wait(f.ex.ctx, two, 1, NULL, 4, 20 * MS,
                                         VSR_NO_DEADLINE) == 0);
         t1 = now(&f) - t0;
         CHECK(t1 >= 19 * MS && t1 < 1000 * MS);
@@ -1516,7 +1518,7 @@ static void wake_during(struct fixture *f, uint32_t want, uint64_t min_wait)
     w.delay_ms = 50;
     CHECK(pthread_create(&thread, NULL, wake_later, &w) == 0);
     t0 = now(f);
-    CHECK(f->ex.ops->submit_and_wait(f->ex.ctx, NULL, 0, want, min_wait,
+    CHECK(f->ex.ops->submit_and_wait(f->ex.ctx, NULL, 0, NULL, want, min_wait,
                                      VSR_NO_DEADLINE) == 0);
     CHECK(now(f) - t0 < 3000 * MS);
     CHECK(pthread_join(thread, NULL) == 0);
@@ -1540,14 +1542,14 @@ static void test_wake(void)
     f.ex.ops->wake(f.ex.ctx);
     f.ex.ops->wake(f.ex.ctx);
     t0 = now(&f);
-    CHECK(f.ex.ops->submit_and_wait(f.ex.ctx, NULL, 0, 1, 0, VSR_NO_DEADLINE) ==
-          0);
+    CHECK(f.ex.ops->submit_and_wait(f.ex.ctx, NULL, 0, NULL, 1, 0,
+                                    VSR_NO_DEADLINE) == 0);
     CHECK(now(&f) - t0 < 1000 * MS);
     CHECK(f.ex.ops->reap(f.ex.ctx, stash, STASH) == 0);
     /* Consumed: the following wait blocks until its deadline. */
     t0 = now(&f);
-    CHECK(f.ex.ops->submit_and_wait(f.ex.ctx, NULL, 0, 1, 0, t0 + 30 * MS) ==
-          0);
+    CHECK(f.ex.ops->submit_and_wait(f.ex.ctx, NULL, 0, NULL, 1, 0,
+                                    t0 + 30 * MS) == 0);
     CHECK(now(&f) - t0 >= 29 * MS);
     close_fixture(&f);
 }
@@ -1664,7 +1666,7 @@ static void test_pressure(void)
     while (seen < 3000) {
         uint32_t n;
 
-        CHECK(f.ex.ops->submit_and_wait(f.ex.ctx, NULL, 0, 1, 0,
+        CHECK(f.ex.ops->submit_and_wait(f.ex.ctx, NULL, 0, NULL, 1, 0,
                                         now(&f) + 5000 * MS) == 0);
         n = f.ex.ops->reap(f.ex.ctx, stash, 37);
         CHECK(n > 0);
@@ -1681,9 +1683,10 @@ static void test_pressure(void)
     wake_during(&f, 1, 0);
 
     /* want beyond the CQ can never be satisfied: refused, not blocked. */
-    CHECK(f.ex.ops->submit_and_wait(f.ex.ctx, NULL, 0, 129, 0,
+    CHECK(f.ex.ops->submit_and_wait(f.ex.ctx, NULL, 0, NULL, 129, 0,
                                     VSR_NO_DEADLINE) == -EINVAL);
-    CHECK(f.ex.ops->submit_and_wait(f.ex.ctx, NULL, 0, 128, 0, now(&f)) == 0);
+    CHECK(f.ex.ops->submit_and_wait(f.ex.ctx, NULL, 0, NULL, 128, 0, now(&f)) ==
+          0);
 
     /* A direct open with O_CLOEXEC, which the kernel alone refuses. */
     listener = make_socket(&f, 4000);
@@ -1725,7 +1728,7 @@ static void test_pressure(void)
     r = rec(VSR_IO_SQE_TIMEOUT, 4012);
     r.offset = 60000 * MS;
     submit1(&f, r);
-    CHECK(f.ex.ops->submit_and_wait(f.ex.ctx, NULL, 0, 0, 0, 0) == 0);
+    CHECK(f.ex.ops->submit_and_wait(f.ex.ctx, NULL, 0, NULL, 0, 0, 0) == 0);
     close_fixture(&f);
     CHECK(close(listener) == 0);
     /* Idempotent. */

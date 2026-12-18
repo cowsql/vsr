@@ -524,12 +524,14 @@ static void fake_random(void *ctx, void *bytes, size_t size)
 }
 
 static int fake_submit_and_wait(void *ctx, const struct vsr_io_sqe *sqes,
-                                uint32_t count, uint32_t want,
+                                uint32_t count, uint32_t *taken, uint32_t want,
                                 uint64_t min_wait_ns, uint64_t deadline_ns)
 {
     (void)ctx;
     (void)sqes;
-    (void)count;
+    if (taken != NULL) {
+        *taken = count; /* Takes every record. */
+    }
     (void)want;
     (void)min_wait_ns;
     (void)deadline_ns;
@@ -3817,18 +3819,35 @@ static void test_recover_unsynced_name(void)
     harness_close();
 }
 
+/* Fills the engine's file slots but `left` of the stores' part: every slot
+ * the others may take, then the stores' (docs/design/io/engine.md, "Engine
+ * file slots"). Returns the last slot taken. */
+static uint32_t fill_slots(uint32_t left)
+{
+    uint32_t stores = 2 * h.io->options.limits.replicas;
+    uint32_t slot = NONE;
+
+    while (vsr_io_engine_slot_alloc(h.io) != NONE) {
+    }
+    for (uint32_t i = left; i < stores; ++i) {
+        slot = vsr_io_engine_store_slot_alloc(h.io);
+        CHECK(slot != NONE);
+    }
+    return slot;
+}
+
 /* The store opens two files at a time, the directory and the log under
- * either name: the two slots an engine keeps for each replica are enough. */
+ * either name: the two slots an engine keeps for each replica are enough,
+ * with every other slot taken. */
 static void test_create_two_slots(void)
 {
     struct config c = base_config();
 
     harness_open(&c);
     for (uint32_t open = 0; open < 2; ++open) { /* Created, recovered. */
-        for (uint32_t i = 2; i < h.io->options.limits.file_slots; ++i) {
-            CHECK(vsr_io_engine_slot_alloc(h.io) != NONE);
-        }
+        (void)fill_slots(2);
         harness_start(VSR_START_NEW);
+        CHECK(vsr_io_engine_store_slot_alloc(h.io) == NONE);
         CHECK(vsr_io_engine_slot_alloc(h.io) == NONE);
         disk_crash(false);
         harness_open_keep(&c, true);
@@ -3836,8 +3855,9 @@ static void test_create_two_slots(void)
     harness_close();
 }
 
-/* No slot for the directory, or none left for the log: the open waits, says
- * ENFILE, and goes on once the engine has one. */
+/* No slot for the directory, or none left for the log (the stores' part
+ * taken, as while a detached replica's are still being cleared): the open
+ * waits, says ENFILE, and goes on once the engine has one. */
 static void test_open_no_slot(void)
 {
     struct config c = base_config();
@@ -3848,10 +3868,7 @@ static void test_open_no_slot(void)
         uint64_t op;
 
         harness_open(&c);
-        for (uint32_t i = left; i < h.io->options.limits.file_slots; ++i) {
-            slot = vsr_io_engine_slot_alloc(h.io);
-            CHECK(slot != NONE);
-        }
+        slot = fill_slots(left);
         op = open_load(VSR_START_NEW);
         if (left == 1) {
             harness_complete(open_expect(VSR_IO_SQE_OPENAT));
@@ -10226,6 +10243,44 @@ static void test_review_full_segment(void)
  * Failed operations of an open (store-open.md, "Shortages and errors")
  * ---------------------------------------------------------------------- */
 
+/* The store's classes: a shortage is every errno of the engine's shortage
+ * list (decisions/errno-classes), and no room, an unreadable range and an
+ * error are what store-open.md's table says. */
+static void test_fault_classes(void)
+{
+    static const struct {
+        int32_t result;
+        enum vsr_io_store_fault fault;
+    } table[] = {
+        {-ENOMEM, VSR_IO_STORE_FAULT_SHORTAGE},
+        {-ENOBUFS, VSR_IO_STORE_FAULT_SHORTAGE},
+        {-EAGAIN, VSR_IO_STORE_FAULT_SHORTAGE},
+        {-EBUSY, VSR_IO_STORE_FAULT_SHORTAGE},
+        {-EINTR, VSR_IO_STORE_FAULT_SHORTAGE},
+        {-EMFILE, VSR_IO_STORE_FAULT_SHORTAGE},
+        {-ENFILE, VSR_IO_STORE_FAULT_SHORTAGE},
+        {-ENOSPC, VSR_IO_STORE_FAULT_ROOM},
+        {-EDQUOT, VSR_IO_STORE_FAULT_ROOM},
+        {-EIO, VSR_IO_STORE_FAULT_RANGE},
+        {-ENODATA, VSR_IO_STORE_FAULT_RANGE},
+        {-EILSEQ, VSR_IO_STORE_FAULT_RANGE},
+        {-EBADMSG, VSR_IO_STORE_FAULT_RANGE},
+        {-EUCLEAN, VSR_IO_STORE_FAULT_RANGE},
+        {-EINVAL, VSR_IO_STORE_FAULT_ERROR},
+        {-EACCES, VSR_IO_STORE_FAULT_ERROR},
+        {-EROFS, VSR_IO_STORE_FAULT_ERROR},
+        {-ENOENT, VSR_IO_STORE_FAULT_ERROR},
+        {-EADDRINUSE, VSR_IO_STORE_FAULT_ERROR},
+        {-ECANCELED, VSR_IO_STORE_FAULT_ERROR},
+        {-EDOM, VSR_IO_STORE_FAULT_ERROR},
+        {-4095, VSR_IO_STORE_FAULT_ERROR},
+    };
+
+    for (size_t i = 0; i < ARRAY_COUNT(table); ++i) {
+        CHECK(vsr_io_store_fault(table[i].result) == table[i].fault);
+    }
+}
+
 #define WAIT_MS UINT64_C(1000000)
 #define OPEN_RECORDS 32u
 
@@ -11217,21 +11272,23 @@ static void retry_script(const struct config *c, uint64_t offset,
 
 /* A record write, a segment's header write and a superblock write that fail
  * are made again until they succeed: the disk is then what it would have been,
- * every op completed once, OK, and the log recovers. */
+ * every op completed once, OK, and the log recovers. ENOBUFS is waited out
+ * like ENOMEM: both are of the engine's shortage list
+ * (decisions/errno-classes). */
 static void test_write_again(void)
 {
-    static const int32_t results[] = {-ENOSPC, -EIO, -ENOMEM, 8};
+    static const int32_t results[] = {-ENOSPC, -EIO, -ENOMEM, -ENOBUFS, 8};
     static unsigned char expected[DISK_BYTES];
 
-    for (uint32_t variant = 0; variant < 24; ++variant) {
+    for (uint32_t variant = 0; variant < 30; ++variant) {
         struct config c = plain_config();
-        int32_t result = results[variant % 4];
-        uint32_t kind = variant / 4 % 3;
+        int32_t result = results[variant % 5];
+        uint32_t kind = variant / 5 % 3;
         uint64_t offset;
         uint64_t size;
         uint32_t start = starts;
 
-        c.sync_mode = variant < 12 ? VSR_IO_SYNC_FDATASYNC : VSR_IO_SYNC_DSYNC;
+        c.sync_mode = variant < 15 ? VSR_IO_SYNC_FDATASYNC : VSR_IO_SYNC_DSYNC;
         harness_open(&c);
         offset = kind == 0   ? slot_offset(0) + h.header_bytes
                  : kind == 1 ? slot_offset(1)
@@ -14623,6 +14680,7 @@ int VSR_STORE_TESTS_MAIN(int argc, char **argv)
     RUN(test_review_create_error);
     RUN(test_review_idle_flush);
     RUN(test_review_full_segment);
+    RUN(test_fault_classes);
     RUN(test_open_shortages);
     RUN(test_open_delays);
     RUN(test_open_unreadable);
