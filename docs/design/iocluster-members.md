@@ -29,7 +29,8 @@ started again.
 2. **The budget holds in every configuration in force** ("Failure budget"), for
    every family's crash and damage. It is checked after every action.
 3. **No proposal is beyond its own `f`.** A RECONFIGURE is sent only while at
-   most `f` members of the group it names are down or owe a recovery.
+   most `f` members of the group it names are down or owe a recovery, as the
+   budget counts them: "Known limits" names a debt it misses.
 4. **The group keeps three to five members**, all full, with
    `f = (n - 1) / 2`.
 
@@ -226,4 +227,5 @@ one for each configuration in force that only that one refuses.
   them (`tests/README.md`, flag `32`).
 - With other families' faults many seeds end in
   open/epoch-transfer-needs-normal-donor: 2, 4, 7 and 8 of seeds 1 to 8 under
-  profile 1727, and 61 of seeds 1 to 170 under profile 188.
+  profile 1727, and 61 of seeds 1 to 170 under profile 188, these told by the
+  members' final states alone.
