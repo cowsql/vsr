@@ -28,6 +28,7 @@
  * - replaced and replaced_after_tail: a backup whose full log holds an entry that
  *   the next view's primary lacks
  *   (docs/design/decisions/transfer-keeps-suffix.md).
+ * - start_alone: a member without room whose uncommitted tail stays in place.
  * - bounded and bounded_and_cut: whole groups that run on small logs. */
 
 enum { NODES = 3, RETRY = 5, VIEW_TIMEOUT = 50, EFFECTS = 128, ORDER = 64 };
@@ -35,6 +36,7 @@ enum { P, N, L }; /* P leads view 0. */
 
 /* What a member issued since its last start. */
 struct issued {
+    bool restarted;         /* It had a start before. */
     uint64_t seen[EFFECTS]; /* The operations out when it was last observed. */
     size_t seen_count;
     uint32_t stores;
@@ -91,6 +93,7 @@ static struct {
     uint64_t held;         /* Bit per operation type that doesn't complete. */
     uint32_t failures;     /* So many CAPTUREs of L end RETRY. */
     uint64_t makes[NODES]; /* Room reported once a TRIM or RESTORE is in. */
+    uint64_t says[NODES];  /* What room() reported last. */
     uint32_t batch;        /* Entries an APPEND takes. */
     uint32_t hold_piece;   /* This piece of a move, 1 the first, isn't done. */
     bool piece_held;       /* It went out. */
@@ -134,13 +137,30 @@ static const struct vsr_entry *entry(uint32_t i, uint64_t op)
     return mem_store_entry(store, mem_store_readable(store), op);
 }
 
+/* A member that isn't NORMAL, has no room, and lacks the next entry of a log
+ * that it can fetch. */
+static bool starves(uint32_t i)
+{
+    uint64_t entries = mem_node_log_room(g.nodes[i]);
+    if (entries == UINT64_MAX)
+        entries = g.says[i];
+    if (entries != 0 || status(i).state == VSR_STATE_NORMAL)
+        return false;
+    for (uint32_t k = 0; k < g.count; k++)
+        if (k != i && alive(k) && (g.cut & (bit(i) | bit(k))) == 0 &&
+            stored(k)->log_end > stored(i)->log_end)
+            return true;
+    return false;
+}
+
 /* An APPEND of entries the log holds is a piece of a move
  * (docs/design/decisions/uncommitted-tail-moves.md): one APPEND alone, of no
  * more entries than a batch, each as the store holds it, while no other STORE
  * is out. A move begins at the first op of the log, which holds no committed
  * entry, when nothing is left to apply and at least 8 STOREs went out since the
- * last that stored entries, or a TRUNCATE without entries did; each further piece
- * names the ops that follow. */
+ * last that stored entries, or a TRUNCATE without entries did, or it is the first
+ * since a restart and a transfer lacks room; each further piece names the ops
+ * that follow. */
 static void observe_move(uint32_t i, const struct vsr_op *op,
                          const struct vsr_change *change)
 {
@@ -158,7 +178,8 @@ static void observe_move(uint32_t i, const struct vsr_op *op,
         CHECK(mem_entry_equal(entry(i, change->first + k), &entries[k]));
     /* A move goes on at the next op: one that begins lower is another. */
     if (issued->moves == 0 || change->first < issued->move_next) {
-        CHECK(issued->since_entry >= 8 || issued->cut_since);
+        CHECK(issued->since_entry >= 8 || issued->cut_since ||
+              (issued->restarted && issued->moves == 0 && starves(i)));
         CHECK(change->first == stored(i)->log_begin);
         CHECK(stored(i)->log_begin > s.committed);
         CHECK(s.role != VSR_MEMBER_FULL || s.applied == s.committed);
@@ -320,6 +341,7 @@ static void observe(uint32_t i)
 static void room(uint32_t i, uint64_t entries)
 {
     uint32_t tries = 0;
+    g.says[i] = entries;
     while (mem_node_room(g.nodes[i], entries).consumed == 0) {
         observe(i);
         CHECK(++tries < 1000);
@@ -457,6 +479,8 @@ static void open_group(uint32_t count, uint32_t durability, bool witness,
     g.count = count;
     g.durability = durability;
     g.incarnation = 900;
+    for (uint32_t i = 0; i < NODES; i++)
+        g.says[i] = UINT64_MAX;
     g.cluster = mem_cluster_create();
     for (uint32_t i = 0; i < count; i++)
         members[i] = (struct vsr_member){
@@ -495,7 +519,8 @@ static void stop(uint32_t i)
 
 static void restart(uint32_t i)
 {
-    g.issued[i] = (struct issued){0};
+    g.issued[i] = (struct issued){.restarted = true};
+    g.says[i] = UINT64_MAX;
     CHECK(mem_node_restart(g.nodes[i], (struct vsr_id){++g.incarnation, 1}) ==
           VSR_OK);
 }
@@ -1568,12 +1593,14 @@ static void replaced(uint32_t durability, uint64_t entries, uint32_t crash)
  * more than four. They stay, and once the TRUNCATE is in they move at once, in
  * two pieces, though fewer than 8 STOREs went out: only that gives P room. A
  * host that reports none even then sees no second move. With `crash`, P stops
- * while piece `crash` waits to be written; main runs none of those, since P then
- * stays without room (docs/design/open/restart-forgets-a-lone-truncate.md). */
+ * while piece `crash` waits to be written. Started again it lacks room for N's
+ * entry, so the whole tail moves once more. The next move needs 8 STOREs, which
+ * a recovery under VSR_REPLICATED doesn't come to. */
 static void replaced_after_tail(uint32_t durability, bool bounded,
                                 uint32_t crash)
 {
     const struct issued *issued = &g.issued[P];
+    const bool again = crash != 0 && !bounded && durability == VSR_DURABLE;
     tune.batch = 2;
     const uint64_t op = stale_tail(durability, 3);
     tune.batch = 0;
@@ -1594,19 +1621,81 @@ static void replaced_after_tail(uint32_t durability, bool bounded,
     if (bounded)
         CHECK(mem_node_log_room(g.nodes[P]) == 0);
     g.hold_piece = 0;
-    if (crash != 0)
+    if (crash != 0) {
+        /* L may have to be back for that, and nobody commits the tail before P
+         * has N's entry: P would apply it and take a checkpoint instead. */
+        g.mute = true;
         restart_stale(durability);
+    }
     if (!bounded) {
         run(20 * RETRY);
         CHECK(issued->moves == 1 && issued->pieces == 2);
         CHECK(issued->move_next == op && stored(P)->log_end == op);
         CHECK(status(P).state != VSR_STATE_NORMAL);
         same_entries(P, N, 72, op);
+        if (again) {
+            /* P hears only L's calls, and stores a view after the other. */
+            const uint32_t cut = g.cut;
+            g.cut = bit(N) | bit(L);
+            g.calling = bit(P) | bit(L);
+            for (uint32_t k = 0; k < 40 * VIEW_TIMEOUT && issued->moves == 1;
+                 k++)
+                run(1);
+            CHECK(issued->moves == 2 && issued->move_first == 72);
+            g.cut = cut;
+            g.calling = 0;
+        }
         room(P, 1);
+    }
+    if (crash != 0) {
+        for (uint32_t k = 0;
+             k < 40 * VIEW_TIMEOUT && status(P).state != VSR_STATE_NORMAL; k++)
+            run(1);
+        CHECK(status(P).state == VSR_STATE_NORMAL);
+        CHECK(status(P).committed == 71 && stored(P)->log_end == op + 1);
+        CHECK(issued->moves == (again ? 2 : 1) && issued->captures == 0);
+        g.mute = false;
+        g.cut = bit(L);
     }
     goes_on(op);
     if (crash == 0)
         CHECK(issued->cuts == 1 && issued->replaces == 0);
+    close_group();
+}
+
+/* N holds three uncommitted entries that the others have too, and no room. It
+ * starts again and again, first cut off, so without a transfer, and then with the
+ * one that makes it NORMAL, which brings nothing N lacks. A start alone moves
+ * nothing (docs/design/decisions/uncommitted-tail-moves.md). */
+static void start_alone(uint32_t durability)
+{
+    const struct issued *issued = &g.issued[N];
+    open_group(NODES, durability, false, 0);
+    submit_many(100, 71);
+    run(12);
+    for (uint32_t i = 0; i < NODES; i++)
+        hint(i);
+    run(12);
+    g.mute = true;
+    submit_many(200, 3);
+    run(3);
+    CHECK(stored(N)->log_begin == 72 && stored(N)->log_end == 75);
+    for (uint32_t k = 0; k < 20; k++) {
+        const bool transfers = k >= 10;
+        g.cut = transfers ? 0 : bit(N);
+        stop(N);
+        restart(N);
+        room(N, 0);
+        run(3 * VIEW_TIMEOUT);
+        CHECK((status(N).state == VSR_STATE_NORMAL) == transfers);
+        CHECK(issued->moves == 0 && issued->stores < 8);
+        CHECK(status(N).committed == 71 && stored(N)->log_end == 75);
+    }
+    same_entries(P, N, 72, 75);
+    room(N, UINT64_MAX);
+    g.mute = false;
+    run(4 * VIEW_TIMEOUT);
+    CHECK(status(N).committed >= 74);
     close_group();
 }
 
@@ -1642,8 +1731,11 @@ int main(void)
         replaced(durability, 0, 0);
         replaced(durability, 0, 1);
         replaced(durability, 0, 2);
-        replaced_after_tail(durability, false, 0);
-        replaced_after_tail(durability, true, 0);
+        for (uint32_t crash = 0; crash <= 2; crash++) {
+            replaced_after_tail(durability, false, crash);
+            replaced_after_tail(durability, true, crash);
+        }
+        start_alone(durability);
     }
     for (uint32_t crash = 1; crash <= 3; crash++)
         tail_block(VSR_DURABLE, false, crash);
