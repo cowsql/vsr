@@ -839,7 +839,11 @@ static void dispatch_deadlines(struct vsr_io *io, uint64_t now)
         switch ((enum vsr_io_deadline_kind)kind) {
         case VSR_IO_DEADLINE_LINK:
         case VSR_IO_DEADLINE_DIAL:
+        case VSR_IO_DEADLINE_LISTEN:
             vsr_io_links_deadline(io, kind, index, now);
+            break;
+        case VSR_IO_DEADLINE_CLEAR:
+            vsr_io_engine_clears_deadline(io);
             break;
         case VSR_IO_DEADLINE_STREAM:
             vsr_io_streams_deadline(io, index, now);

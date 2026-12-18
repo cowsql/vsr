@@ -10226,6 +10226,44 @@ static void test_review_full_segment(void)
  * Failed operations of an open (store-open.md, "Shortages and errors")
  * ---------------------------------------------------------------------- */
 
+/* The store's classes: a shortage is every errno of the engine's shortage
+ * list (decisions/errno-classes), and no room, an unreadable range and an
+ * error are what store-open.md's table says. */
+static void test_fault_classes(void)
+{
+    static const struct {
+        int32_t result;
+        enum vsr_io_store_fault fault;
+    } table[] = {
+        {-ENOMEM, VSR_IO_STORE_FAULT_SHORTAGE},
+        {-ENOBUFS, VSR_IO_STORE_FAULT_SHORTAGE},
+        {-EAGAIN, VSR_IO_STORE_FAULT_SHORTAGE},
+        {-EBUSY, VSR_IO_STORE_FAULT_SHORTAGE},
+        {-EINTR, VSR_IO_STORE_FAULT_SHORTAGE},
+        {-EMFILE, VSR_IO_STORE_FAULT_SHORTAGE},
+        {-ENFILE, VSR_IO_STORE_FAULT_SHORTAGE},
+        {-ENOSPC, VSR_IO_STORE_FAULT_ROOM},
+        {-EDQUOT, VSR_IO_STORE_FAULT_ROOM},
+        {-EIO, VSR_IO_STORE_FAULT_RANGE},
+        {-ENODATA, VSR_IO_STORE_FAULT_RANGE},
+        {-EILSEQ, VSR_IO_STORE_FAULT_RANGE},
+        {-EBADMSG, VSR_IO_STORE_FAULT_RANGE},
+        {-EUCLEAN, VSR_IO_STORE_FAULT_RANGE},
+        {-EINVAL, VSR_IO_STORE_FAULT_ERROR},
+        {-EACCES, VSR_IO_STORE_FAULT_ERROR},
+        {-EROFS, VSR_IO_STORE_FAULT_ERROR},
+        {-ENOENT, VSR_IO_STORE_FAULT_ERROR},
+        {-EADDRINUSE, VSR_IO_STORE_FAULT_ERROR},
+        {-ECANCELED, VSR_IO_STORE_FAULT_ERROR},
+        {-EDOM, VSR_IO_STORE_FAULT_ERROR},
+        {-4095, VSR_IO_STORE_FAULT_ERROR},
+    };
+
+    for (size_t i = 0; i < ARRAY_COUNT(table); ++i) {
+        CHECK(vsr_io_store_fault(table[i].result) == table[i].fault);
+    }
+}
+
 #define WAIT_MS UINT64_C(1000000)
 #define OPEN_RECORDS 32u
 
@@ -11217,21 +11255,23 @@ static void retry_script(const struct config *c, uint64_t offset,
 
 /* A record write, a segment's header write and a superblock write that fail
  * are made again until they succeed: the disk is then what it would have been,
- * every op completed once, OK, and the log recovers. */
+ * every op completed once, OK, and the log recovers. ENOBUFS is waited out
+ * like ENOMEM: both are of the engine's shortage list
+ * (decisions/errno-classes). */
 static void test_write_again(void)
 {
-    static const int32_t results[] = {-ENOSPC, -EIO, -ENOMEM, 8};
+    static const int32_t results[] = {-ENOSPC, -EIO, -ENOMEM, -ENOBUFS, 8};
     static unsigned char expected[DISK_BYTES];
 
-    for (uint32_t variant = 0; variant < 24; ++variant) {
+    for (uint32_t variant = 0; variant < 30; ++variant) {
         struct config c = plain_config();
-        int32_t result = results[variant % 4];
-        uint32_t kind = variant / 4 % 3;
+        int32_t result = results[variant % 5];
+        uint32_t kind = variant / 5 % 3;
         uint64_t offset;
         uint64_t size;
         uint32_t start = starts;
 
-        c.sync_mode = variant < 12 ? VSR_IO_SYNC_FDATASYNC : VSR_IO_SYNC_DSYNC;
+        c.sync_mode = variant < 15 ? VSR_IO_SYNC_FDATASYNC : VSR_IO_SYNC_DSYNC;
         harness_open(&c);
         offset = kind == 0   ? slot_offset(0) + h.header_bytes
                  : kind == 1 ? slot_offset(1)
@@ -14384,6 +14424,7 @@ int VSR_STORE_TESTS_MAIN(int argc, char **argv)
     RUN(test_review_create_error);
     RUN(test_review_idle_flush);
     RUN(test_review_full_segment);
+    RUN(test_fault_classes);
     RUN(test_open_shortages);
     RUN(test_open_delays);
     RUN(test_open_unreadable);

@@ -39,7 +39,7 @@ src_libvsr_a_SOURCES += src/io/crc32c.c src/io/crc32c.h src/io/cursor.c \
 src_libvsr_a_SOURCES += src/io/cursor.h src/io/wire.h src/io/codec.h \
   src/io/pool.h src/io/slots.h src/io/deadline.h src/io/link.h \
   src/io/stream.h src/io/store.h src/io/snapshot.h src/io/engine.h \
-  src/io/uring.h src/io/uapi/io_uring.h src/io/uapi/io_uring/zcrx.h \
+  src/io/errors.h src/io/uring.h src/io/uapi/io_uring.h src/io/uapi/io_uring/zcrx.h \
   src/sim/sim.h
 noinst_HEADERS = tests/lib/check.h
 noinst_PROGRAMS = examples/replication examples/failover examples/checkpoint \

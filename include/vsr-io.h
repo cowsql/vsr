@@ -1070,8 +1070,8 @@ int vsr_io_slab_release(struct vsr_io *io, uint16_t id);
  * A disk that is full or fails for now makes a running replica wait, in both
  * durability modes; it never ends it. A write, a flush, a growth, a read of
  * the log, or a read of the clients file that a checkpoint needs, that fails
- * with ENOMEM, EAGAIN, EMFILE, ENFILE, ENOSPC, EDQUOT, EIO, ENODATA, EILSEQ,
- * EBADMSG or EUCLEAN, or a write that comes back short, is made again after
+ * with ENOMEM, ENOBUFS, EAGAIN, EBUSY, EINTR, EMFILE, ENFILE, ENOSPC, EDQUOT,
+ * EIO, ENODATA, EILSEQ, EBADMSG or EUCLEAN, or a write that comes back short, is made again after
  * 10 ms, then after twice as long each time, up to 1 s, without limit. After a
  * failed flush everything since the last good one is written again first. The
  * store keeps every byte that is not on media and drops nothing: meanwhile it
@@ -1263,7 +1263,14 @@ struct vsr_io_stats {
     uint32_t slabs_free;
     uint32_t closed; /* 1 once vsr_io_close has finished. */
     int32_t failure; /* Negative errno of a fatal executor error. */
-    uint32_t reserved;
+    /* Positive errno of an environment failure the engine waits out and
+     * retries after its backoff (an errno that is neither a shortage nor a
+     * programming error, such as EADDRINUSE), or 0: a listener's, lowest
+     * index first, else a failed clear of an engine file slot, else
+     * vsr_io_run's last refused submission. It stays until what failed
+     * succeeds. A shortage (ENOMEM, ENOBUFS, EAGAIN, EBUSY, EINTR, EMFILE,
+     * ENFILE) is retried too, and never shown. */
+    int32_t waiting;
     uint64_t bytes_sent;
     uint64_t bytes_received;
     uint64_t sends; /* Kernel send operations issued. */

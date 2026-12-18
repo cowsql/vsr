@@ -28,8 +28,8 @@
  *   3. listen address copies [listen_count]
  *   4. slot table (vsr_io_slots_size)
  *   5. deadline set (vsr_io_deadlines_size): links + nodes + 4 * replicas
- *      + streams handles, dense per kind in enum vsr_io_deadline_kind
- *      order (decisions/deadline-tie-break)
+ *      + streams + listen_count + 1 handles, dense per kind in enum
+ *      vsr_io_deadline_kind order (decisions/deadline-tie-break)
  *   6. link tables (vsr_io_links_size)
  *   7. stream tables (vsr_io_streams_size)
  *   8. forwarded-op ring [limits.ops]
@@ -141,9 +141,11 @@ static bool duration_valid(uint64_t ns)
 }
 
 /* Deadline handles per kind, in enum order (decisions/deadline-tie-break). */
-static uint32_t deadline_count(const struct vsr_io_limits *limits,
+static uint32_t deadline_count(const struct vsr_io_options *options,
                                uint16_t kind)
 {
+    const struct vsr_io_limits *limits = &options->limits;
+
     switch ((enum vsr_io_deadline_kind)kind) {
     case VSR_IO_DEADLINE_LINK:
         return limits->links;
@@ -156,18 +158,23 @@ static uint32_t deadline_count(const struct vsr_io_limits *limits,
         return limits->replicas;
     case VSR_IO_DEADLINE_STREAM:
         return limits->streams;
+    case VSR_IO_DEADLINE_LISTEN:
+        return options->listen_count;
+    case VSR_IO_DEADLINE_CLEAR:
+        return 1;
     case VSR_IO_DEADLINE_KINDS:
     default:
         return 0;
     }
 }
 
-static uint32_t deadline_base(const struct vsr_io_limits *limits, uint16_t kind)
+static uint32_t deadline_base(const struct vsr_io_options *options,
+                              uint16_t kind)
 {
     uint32_t base = 0;
 
     for (uint16_t k = 0; k < kind; ++k) {
-        base += deadline_count(limits, k);
+        base += deadline_count(options, k);
     }
     return base;
 }
@@ -293,10 +300,11 @@ static int engine_plan(const struct vsr_io_options *options,
     if (!vsr_size_mul(limits->slabs, limits->slab_bytes, &plan->payload)) {
         return VSR_ELIMIT;
     }
-    /* Deadline handles: links + nodes + 4 * replicas + streams. */
+    /* Deadline handles: links + nodes + 4 * replicas + streams +
+     * listen_count + 1. */
     capacity = 0;
     for (uint16_t kind = 0; kind < (uint16_t)VSR_IO_DEADLINE_KINDS; ++kind) {
-        if (!vsr_size_add(capacity, deadline_count(limits, kind), &capacity)) {
+        if (!vsr_size_add(capacity, deadline_count(options, kind), &capacity)) {
             return VSR_ELIMIT;
         }
     }
@@ -425,11 +433,12 @@ static bool misaligned(const void *pointer, size_t alignment)
  * replica's handles are base + index (decisions/deadline-tie-break). */
 static void bind_deadlines(struct vsr_io *io)
 {
-    const struct vsr_io_limits *limits = &io->options.limits;
+    const struct vsr_io_options *options = &io->options;
+    const struct vsr_io_limits *limits = &options->limits;
 
     for (uint16_t kind = 0; kind < (uint16_t)VSR_IO_DEADLINE_KINDS; ++kind) {
-        uint32_t base = deadline_base(limits, kind);
-        uint32_t count = deadline_count(limits, kind);
+        uint32_t base = deadline_base(options, kind);
+        uint32_t count = deadline_count(options, kind);
 
         for (uint32_t index = 0; index < count; ++index) {
             vsr_io_deadlines_bind(&io->deadlines, base + index, kind, index);
@@ -437,23 +446,23 @@ static void bind_deadlines(struct vsr_io *io)
     }
     for (uint32_t i = 0; i < io->links.links_count; ++i) {
         io->links.links[i].deadline =
-            deadline_base(limits, VSR_IO_DEADLINE_LINK) + i;
+            deadline_base(options, VSR_IO_DEADLINE_LINK) + i;
     }
     for (uint32_t i = 0; i < io->streams.count; ++i) {
         io->streams.streams[i].deadline =
-            deadline_base(limits, VSR_IO_DEADLINE_STREAM) + i;
+            deadline_base(options, VSR_IO_DEADLINE_STREAM) + i;
     }
     for (uint32_t i = 0; i < limits->replicas; ++i) {
         struct vsr_io_replica *replica = &io->replicas[i];
 
         replica->deadline_core =
-            deadline_base(limits, VSR_IO_DEADLINE_CORE) + i;
+            deadline_base(options, VSR_IO_DEADLINE_CORE) + i;
         replica->deadline_flush =
-            deadline_base(limits, VSR_IO_DEADLINE_FLUSH) + i;
+            deadline_base(options, VSR_IO_DEADLINE_FLUSH) + i;
         replica->deadline_sync =
-            deadline_base(limits, VSR_IO_DEADLINE_SYNC) + i;
+            deadline_base(options, VSR_IO_DEADLINE_SYNC) + i;
         replica->deadline_capture =
-            deadline_base(limits, VSR_IO_DEADLINE_CAPTURE) + i;
+            deadline_base(options, VSR_IO_DEADLINE_CAPTURE) + i;
     }
 }
 
@@ -761,6 +770,39 @@ void vsr_io_get_stats(const struct vsr_io *io, struct vsr_io_stats *stats)
     stats->streams = io->streams.active;
     stats->slabs_free = io->pool.free_count;
     stats->closed = io->state == ENGINE_CLOSED ? 1 : 0;
+    stats->waiting = vsr_io_engine_waiting(io);
+}
+
+int32_t vsr_io_engine_waiting(const struct vsr_io *io)
+{
+    for (uint32_t i = 0; i < io->options.listen_count; ++i) {
+        if (io->links.listener_table[i].waiting != 0) {
+            return io->links.listener_table[i].waiting;
+        }
+    }
+    if (io->clears_waiting != 0) {
+        return io->clears_waiting;
+    }
+    return io->submit_waiting;
+}
+
+uint64_t vsr_io_engine_backoff(const struct vsr_io *io, uint32_t attempts)
+{
+    uint64_t delay = io->options.connect_backoff_ns;
+    uint32_t shift = attempts > 0 ? attempts - 1 : 0;
+
+    if (shift > VSR_IO_BACKOFF_MAX_SHIFT) {
+        shift = VSR_IO_BACKOFF_MAX_SHIFT;
+    }
+    if (delay > (VSR_NO_DEADLINE - 1) >> shift) {
+        return (VSR_NO_DEADLINE - 1) >> shift << shift;
+    }
+    return delay << shift;
+}
+
+void vsr_io_engine_clears_deadline(struct vsr_io *io)
+{
+    (void)io; /* Nothing arms the CLEAR deadline yet. */
 }
 
 /* -------------------------------------------------------------------------
