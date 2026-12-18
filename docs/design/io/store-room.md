@@ -166,7 +166,9 @@ for none itself (decisions/stuck-disk-stands-aside).
   small.
 - `tests/integration/log_room.c`: groups of three whose log or index fills by
   traffic, the smallest log among them, a growth that is held, and a disk that
-  refuses every growth.
+  refuses every growth. On the smallest log, a backup whose uncommitted entries
+  fill the bound on open ops replaces them by the next primary's
+  (`test_stale_entry`).
 - `tests/integration/full_disk.c`: an index that fills while a disk is full or
   fails, 120 restarts of a log with room for two entries, and 30 of a member that
   can't capture while the others have, and the smallest log while a member of
