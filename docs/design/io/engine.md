@@ -400,8 +400,10 @@ Each step stops when the batch or a table is full, and leaves the rest
 queued. `*deadline_ns` is the earliest of the deadline set and every
 replica's first deferred completion, or `io->now` when the batch filled,
 so the loop comes straight back. It is also `io->now` while a stream waits for
-nothing but the next poll, which ends it: a close made after the poll, from the
-step hook say, leaves no slot or deadline that would bring the loop back.
+nothing but the next poll, which emits its last ops: a close made after the
+poll, from the step hook say, leaves no slot or deadline that would bring the
+loop back. A source that then lingers on its link (decisions/stream-close-order)
+no longer counts.
 
 ### Leases
 
