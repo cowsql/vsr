@@ -104,7 +104,8 @@ REGRESSION_TESTS = tests/regression/trim_resend \
   tests/regression/restart_without_refill tests/regression/called_view \
   tests/regression/waiting_status tests/regression/stuck_disk \
   tests/regression/primary_store_bytes \
-  tests/regression/matching_retry_after_eviction
+  tests/regression/matching_retry_after_eviction \
+  tests/regression/fence_before_normal
 FUZZY_TESTS = tests/fuzzy/cluster tests/fuzzy/cluster_extended \
   tests/fuzzy/cluster_late_votes tests/fuzzy/cluster_late_membership \
   tests/fuzzy/cluster_room tests/fuzzy/iocluster
@@ -386,6 +387,11 @@ tests_regression_next_epoch_before_steady_SOURCES = \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
 tests_regression_next_epoch_before_steady_LDADD = $(LIBVSR)
+tests_regression_fence_before_normal_SOURCES = \
+  tests/regression/fence_before_normal.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_fence_before_normal_LDADD = $(LIBVSR)
 tests_regression_boundary_from_view_change_SOURCES = \
   tests/regression/boundary_from_view_change.c \
   tests/lib/memory.c tests/lib/memory.h \
@@ -474,12 +480,13 @@ tests_fuzzy_cluster_room_LDADD = $(LIBVSR)
 # The seeded I/O scheduler (docs/design/iocluster.md): one file per family of
 # faults behind iocluster.h, and one of client programs that run examples/kv.c
 # and check it with tests/lib/linearize. Without arguments, seeds 3, 11 and 12
-# of profiles 2, 260 (4 and 256) and 1951 (1, 2, 4, 8, 16, 128, 256, 512 and
-# 1024), 200 actions each.
+# of profiles 2 and 260 (4 and 256), seeds 3, 13 and 15 of 1983 (every flag), and
+# seeds 4, 11 and 12 of 36 (4 and 32), 200 actions each.
 tests_fuzzy_iocluster_SOURCES = tests/fuzzy/iocluster.c \
   tests/fuzzy/iocluster.h tests/fuzzy/iocluster_network.c \
   tests/fuzzy/iocluster_harsh.c tests/fuzzy/iocluster_disks.c \
   tests/fuzzy/iocluster_damage.c tests/fuzzy/iocluster_kernel.c \
+  tests/fuzzy/iocluster_members.c \
   tests/fuzzy/iocluster_clients.c examples/kv.c examples/kv.h \
   tests/lib/linearize.c tests/lib/linearize.h $(IO_WORLD)
 tests_fuzzy_iocluster_LDADD = $(LIBVSR)

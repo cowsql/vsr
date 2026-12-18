@@ -3,6 +3,11 @@
 Kind: gap
 Affects: `src/transition.c`
 
+Replay: `./tests/fuzzy/iocluster 170 1 200 quiet 188`, which fails I6 under
+`VSR_DURABLE`. Epoch 5 is {2, 11, 19} with `f` 1. Replicas 11 and 19 both crashed
+as learners with nothing durable yet; both stay RECOVERING, and 2, the only NORMAL
+member, is one answer short of their quorum of two.
+
 A learner that restarts with RECOVER and no durable state owes a quorum recovery
 in the first group that names it, even when no RECONFIGURE ever named it
 (decisions/lost-learner-recovers-by-quorum). It is safe, but such learners count

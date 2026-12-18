@@ -41,7 +41,7 @@ struct kernel_span {
     struct iow_kinds k;   /* KERNEL_RECORDS: the rules' context and hits. */
 };
 
-/* Index i is member i's node. */
+/* Index i is node i. */
 static struct kernel_span spans[IOW_NODES];
 
 /* The run's, traced at stop. */
@@ -58,10 +58,10 @@ static struct iow_node *node_of(uint32_t index)
     return ioc.member[index].app->node;
 }
 
-/* Every open connection between the member's node and its peers. */
+/* Every open connection between the member's node and the others. */
 static void kernel_reset(uint32_t index)
 {
-    for (uint32_t j = 0; j < ioc.members; ++j) {
+    for (uint32_t j = 0; j < ioc.nodes; ++j) {
         if (j != index) {
             vsr_sim_reset(iow.sim, index, j);
         }
@@ -118,7 +118,7 @@ static uint32_t candidates(uint32_t *out)
 {
     uint32_t count = 0;
 
-    for (uint32_t i = 0; i < ioc.members; ++i) {
+    for (uint32_t i = 0; i < ioc.nodes; ++i) {
         if (ioc_up(i) && spans[i].kind == KERNEL_NONE) {
             out[count++] = i;
         }
@@ -176,7 +176,7 @@ static void kernel_act(void)
 
 static void kernel_tick(void)
 {
-    for (uint32_t i = 0; i < ioc.members; ++i) {
+    for (uint32_t i = 0; i < ioc.nodes; ++i) {
         const struct kernel_span *span = &spans[i];
 
         if (span->kind == KERNEL_NONE) {
@@ -193,7 +193,7 @@ static void kernel_tick(void)
 
 static void kernel_stop(void)
 {
-    for (uint32_t i = 0; i < ioc.members; ++i) {
+    for (uint32_t i = 0; i < ioc.nodes; ++i) {
         kernel_end(i);
     }
     for (uint32_t i = 0; i < iow.nodes; ++i) {

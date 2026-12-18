@@ -212,8 +212,11 @@ and a sequence of actions from a seed, checks I1 to I5 after every action and
 demands convergence and progress with one member down once the faults stop.
 Under flag `256` it also runs client programs built on `include/vsr-client.h`,
 checks what they observe (I8 and I9), and at the end that every key is
-linearizable (I10). `docs/design/iocluster.md` holds its flags, budget and
-oracles. It takes the
+linearizable (I10). Under flag `32` the group changes its membership: learners
+join and are admitted, members are removed, and one that dies is replaced
+(`docs/design/iocluster-members.md`); every membership a replica or a reply shows
+is the one proposed for its epoch (I11). `docs/design/iocluster.md` holds its
+flags, budget and oracles. It takes the
 core scheduler's arguments, `SEED COUNT STEPS [trace|quiet] [PROFILE] [SEEDS]`,
 with `COUNT` 1, `STEPS` 200 and `PROFILE` 0 by default; a profile with a flag
 it doesn't take is refused with exit status 2. From a build directory:
@@ -225,10 +228,11 @@ it doesn't take is refused with exit status 2. From a build directory:
 ```
 
 Without arguments it runs what `make check` runs: seeds 3, 11 and 12
-under profile 2, under profile 260 (partitions and client programs), then under
-profile 1951 (warm start, extreme sizes, partitions, harsh crashes, disks,
-network faults, client programs, damage and kernel shortages), 200 actions
-each, within a minute on one core. Flag 2 draws the
+under profile 2 and under profile 260 (partitions and client programs), then
+seeds 3, 13 and 15 under profile 1983 (warm start, extreme sizes, partitions, harsh
+crashes, disks, membership changes, network faults, client programs, damage and
+kernel shortages) and seeds 4, 11 and 12 under profile 36 (partitions and
+membership changes), 200 actions each, within a minute on one core. Flag 2 draws the
 block size, the slab size and commands up to the largest one slab carries, and in
 one seed in four the smallest log, write-behind and limits that attach; its
 header line `extremes:` names them. One seed's trace
@@ -237,6 +241,22 @@ is the same, byte for byte, at every run.
 Flag `256`'s action trace names programs and lanes by their indices, each
 request with its command, each attempt with the member it goes to, and each read
 with its barrier's `min_op`. The run's last line counts what the programs did.
+With flag `32` too, the trace names each `NEW_EPOCH` that moves a lane on and each
+program that is told the membership, and the last line counts the `NEW_EPOCH`
+replies that lanes, queries and reads took and the calls of `vsr_client_learn`.
+
+Flag `32`'s action trace names each replica that joins and the node it is on,
+each proposal with its members, each send of it, when its epoch is known to be
+committed and when its handoff is done. The run's last line counts the learners
+started, the members added, removed, replaced and dead and the nodes cleared, and
+gives the last epoch and group. Seed 3 of profile 36 fails I6:
+`docs/design/open/epoch-transfer-needs-normal-donor.md`. A member that enters
+`NORMAL` while a later epoch waits for its fence, put back in
+`vsr_protocol_normal` of `src/protocol.c`, is found by no seed tried, 200 actions
+each: seeds 1 to 10 of profiles 36, 52 and 308 and 1 to 170 of profile 188, in none
+of which a member reached `NORMAL` with a descriptor waiting, nor seeds 11 and 12 of
+profile 36 and 1 to 6 of profiles 32 and 44.
+`tests/regression/fence_before_normal` scripts it.
 
 Flag `512`'s action trace names each damage it draws, each start that found
 damage and came back `NORMAL`, and each replica that failed with `CORRUPT`;

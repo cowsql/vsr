@@ -109,7 +109,7 @@ static uint32_t crash_count(void)
 {
     uint32_t count = 0;
 
-    for (uint32_t i = 0; i < ioc.members; ++i) {
+    for (uint32_t i = 0; i < ioc.nodes; ++i) {
         count += crash_ready(i) ? 1u : 0u;
     }
     return count;
@@ -138,27 +138,29 @@ static uint32_t disk_weight(void)
     return disk_weights(weights);
 }
 
-/* One member, several (two to all but one) or every one. */
+/* One member, several (two to all but one) or every one, of the nodes that
+ * hold a replica. */
 static uint32_t draw_victims(void)
 {
     uint32_t order[IOW_NODES];
+    const uint32_t held = ioc_holders(order);
     uint32_t victims = 0;
     uint32_t count;
 
     switch (ioc_draw(3)) {
     case 0:
-        return 1u << ioc_draw(ioc.members);
+        return 1u << order[ioc_draw(held)];
     case 1:
-        count = 2 + ioc_draw(ioc.members - 2);
+        count = held < 3 ? held : 2 + ioc_draw(held - 2);
         break;
     default:
-        return (1u << ioc.members) - 1u;
-    }
-    for (uint32_t i = 0; i < ioc.members; ++i) {
-        order[i] = i;
+        for (uint32_t i = 0; i < held; ++i) {
+            victims |= 1u << order[i];
+        }
+        return victims;
     }
     for (uint32_t i = 0; i < count; ++i) {
-        uint32_t pick = i + ioc_draw(ioc.members - i);
+        uint32_t pick = i + ioc_draw(held - i);
         uint32_t chosen = order[pick];
 
         order[pick] = order[i];
@@ -170,9 +172,12 @@ static uint32_t draw_victims(void)
 
 static const char *scope_of(uint32_t victims)
 {
+    uint32_t holders[IOW_NODES];
     uint32_t count = (uint32_t)__builtin_popcount(victims);
 
-    return count == ioc.members ? "every" : count == 1 ? "one" : "several";
+    return count == ioc_holders(holders) ? "every"
+           : count == 1                  ? "one"
+                                         : "several";
 }
 
 static void disk_begin(void)
@@ -204,7 +209,7 @@ static void disk_begin(void)
                : (1 + ioc_draw(DISK_SPAN_MAX)) * ioc.sizes.view_timeout_ns;
     fault.until_ns = span == 0 ? 0 : iow_now() + span;
     fault.flushes = fault.kind == DISK_FAIL && (ops & VSR_SIM_DISK_FSYNC) != 0;
-    for (uint32_t i = 0; i < ioc.members; ++i) {
+    for (uint32_t i = 0; i < ioc.nodes; ++i) {
         struct vsr_sim_disk_faults *disk = &ioc.member[i].disk;
 
         if (fault.kind == DISK_FAIL && !store_ready(i)) {
@@ -245,7 +250,7 @@ static void disk_begin(void)
  * that fails. */
 static void disk_leave(void)
 {
-    for (uint32_t i = 0; fault.on && i < ioc.members; ++i) {
+    for (uint32_t i = 0; fault.on && i < ioc.nodes; ++i) {
         const uint32_t incarnation = ioc.member[i].app->node->incarnation;
 
         if ((fault.victims & 1u << i) == 0 ||
@@ -267,7 +272,7 @@ static void disk_leave(void)
 
 static void disk_end(const char *how)
 {
-    for (uint32_t i = 0; i < ioc.members; ++i) {
+    for (uint32_t i = 0; i < ioc.nodes; ++i) {
         if ((fault.victims & 1u << i) == 0) {
             continue;
         }
@@ -291,7 +296,7 @@ static void disk_crash(void)
 {
     uint32_t pick = ioc_draw(crash_count());
 
-    for (uint32_t i = 0; i < ioc.members; ++i) {
+    for (uint32_t i = 0; i < ioc.nodes; ++i) {
         if (!crash_ready(i)) {
             continue;
         }
@@ -329,7 +334,7 @@ static void disk_tick(void)
     if (fault.on && fault.until_ns != 0 && iow_now() >= fault.until_ns) {
         disk_end("span");
     }
-    for (uint32_t i = 0; i < ioc.members; ++i) {
+    for (uint32_t i = 0; i < ioc.nodes; ++i) {
         if (after[i].due &&
             (!ioc_up(i) ||
              ioc.member[i].app->node->incarnation != after[i].incarnation)) {
@@ -338,9 +343,18 @@ static void disk_tick(void)
     }
 }
 
+static void disk_cleared(uint32_t index)
+{
+    disk_reset(index);
+    vsr_sim_disk_hang_ops(iow.sim, index, 0);
+    fault.victims &= ~(1u << index);
+    fault.on = fault.on && fault.victims != 0;
+    after[index].due = false;
+}
+
 static void disk_stop(void)
 {
-    for (uint32_t i = 0; i < ioc.members; ++i) {
+    for (uint32_t i = 0; i < ioc.nodes; ++i) {
         disk_reset(i);
         vsr_sim_disk_hang_ops(iow.sim, i, 0);
     }
@@ -354,4 +368,5 @@ const struct ioc_family ioc_disks = {.name = "disks",
                                      .weight = disk_weight,
                                      .act = disk_act,
                                      .tick = disk_tick,
+                                     .cleared = disk_cleared,
                                      .stop = disk_stop};

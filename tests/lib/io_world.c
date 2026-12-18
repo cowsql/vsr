@@ -1541,36 +1541,63 @@ uint64_t iow_read(struct iow_app *app, uint64_t min_op, uint32_t consistency)
     return iow_read_barrier(app, &barrier);
 }
 
+/* `to` is a copy of `from`, its members in `members`, an array of
+ * IOW_MEMBERS. */
+static void membership_copy(struct vsr_membership *to,
+                            struct vsr_member *members,
+                            const struct vsr_membership *from)
+{
+    CHECK(from->count >= 1 && from->count <= IOW_MEMBERS);
+    memcpy(members, from->members, from->count * sizeof(members[0]));
+    *to = *from;
+    to->members = members;
+}
+
+/* Members 1..count in `members`, an array of IOW_MEMBERS: all FULL, f =
+ * (count - 1) / 2, in `epoch`. */
+static struct vsr_membership membership_first(struct vsr_member *members,
+                                              uint64_t epoch, uint32_t count)
+{
+    struct vsr_membership first;
+
+    CHECK(count <= IOW_MEMBERS);
+    memset(&first, 0, sizeof(first));
+    for (uint32_t i = 0; i < count; ++i) {
+        members[i].id = i + 1;
+        members[i].role = VSR_MEMBER_FULL;
+        members[i].reserved = 0;
+    }
+    first.epoch = epoch;
+    first.members = members;
+    first.count = count;
+    first.faults = (count - 1) / 2;
+    return first;
+}
+
+uint64_t iow_reconfigure_to(struct iow_app *app, uint64_t client,
+                            uint64_t number, const struct vsr_membership *to)
+{
+    struct iow_lease *slot = lease_take(app);
+    uint64_t route = app->next_route++;
+
+    CHECK(to->epoch >= 1);
+    membership_copy(&slot->membership, slot->members, to);
+    slot->request.id.client = iow_client(client);
+    slot->request.id.number = number;
+    slot->request.epoch = to->epoch - 1;
+    slot->request.type = VSR_REQUEST_RECONFIGURE;
+    slot->request.body = &slot->membership;
+    iow_core_event(app, VSR_EVENT_REQUEST, 0, route, &slot->request, slot->id);
+    return route;
+}
+
 uint64_t iow_reconfigure(struct iow_app *app, uint64_t client, uint64_t number,
                          uint64_t epoch, uint32_t count)
 {
-    struct iow_lease *slot = lease_take(app);
-    struct vsr_io_event event;
+    struct vsr_member members[IOW_MEMBERS];
+    const struct vsr_membership to = membership_first(members, epoch, count);
 
-    CHECK(count <= IOW_MEMBERS);
-    for (uint32_t i = 0; i < count; ++i) {
-        slot->members[i].id = i + 1;
-        slot->members[i].role = VSR_MEMBER_FULL;
-        slot->members[i].reserved = 0;
-    }
-    slot->membership.epoch = epoch;
-    slot->membership.members = slot->members;
-    slot->membership.count = count;
-    slot->membership.faults = (count - 1) / 2;
-    slot->request.id.client = iow_client(client);
-    slot->request.id.number = number;
-    slot->request.epoch = epoch - 1;
-    slot->request.type = VSR_REQUEST_RECONFIGURE;
-    slot->request.body = &slot->membership;
-    memset(&event, 0, sizeof(event));
-    event.replica = app->replica;
-    event.kind = VSR_IO_EVENT_CORE;
-    event.event.type = VSR_EVENT_REQUEST;
-    event.event.id = app->next_route++;
-    event.event.data = &slot->request;
-    event.event.lease = slot->id;
-    iow_queue(app->node, &event);
-    return event.event.id;
+    return iow_reconfigure_to(app, client, number, &to);
 }
 
 /* -------------------------------------------------------------------------
@@ -3166,17 +3193,8 @@ void iow_replica_options(struct iow_app *app, struct vsr_id cluster,
     char suffix[16] = "";
     int written;
 
-    CHECK(members <= IOW_MEMBERS);
     memset(&app->options, 0, sizeof(app->options));
-    for (uint32_t i = 0; i < members; ++i) {
-        app->members[i].id = i + 1;
-        app->members[i].role = VSR_MEMBER_FULL;
-        app->members[i].reserved = 0;
-    }
-    app->seed.epoch = 0;
-    app->seed.members = app->members;
-    app->seed.count = members;
-    app->seed.faults = (members - 1) / 2;
+    app->seed = membership_first(app->members, 0, members);
     core->cluster = cluster;
     core->incarnation.hi = 0x1Cu;
     core->incarnation.lo = iow.incarnation++;
@@ -3208,6 +3226,11 @@ void iow_replica_options(struct iow_app *app, struct vsr_id cluster,
     }
     CHECK(written > 0 && (size_t)written < sizeof(app->path));
     app->options.path = app->path;
+}
+
+void iow_replica_seed(struct iow_app *app, const struct vsr_membership *seed)
+{
+    membership_copy(&app->seed, app->members, seed);
 }
 
 struct iow_app *iow_attach_with(struct iow_node *n, uint32_t r)

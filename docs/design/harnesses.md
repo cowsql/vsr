@@ -178,7 +178,8 @@ UBSan, and nothing may crash:
 **Examples:** **X1.** Each example `CHECK`s the protocol state it narrates.
 
 **Seeded I/O scheduler** (`tests/fuzzy/iocluster`): its I1 to I10 are in
-[iocluster.md](iocluster.md) "Oracles".
+[iocluster.md](iocluster.md) "Oracles", and I11 in
+[iocluster-members.md](iocluster-members.md) "Oracles".
 
 ### The harnesses
 
@@ -308,7 +309,7 @@ the last 4096 is only delayed. Its header states what a caller may assume
 of each fault. Which records it does not shorten is
 open/test-faulty-executor-coverage.
 
-**`io_world`** is a world of up to five nodes, each one engine over its own
+**`io_world`** is a world of up to seven nodes, each one engine over its own
 executor, with up to two replicas per node. A store has the fewest slots that
 an attach takes, unless the test sets `segments`. Engine, payload, replica and
 tail memory sit in anonymous mappings, two banks per node, never unmapped;
@@ -370,6 +371,13 @@ clusters, 4096 reply records and eight streams per node and role.
   whole. That stream still carries the digest's pattern, which stands for
   the image's transfer. INSTALL gives the application the image of its
   checkpoint's id; at genesis, as at a crash, the state is reset.
+- *Memberships.* `iow_attach` takes a replica of members 1 to a count, all
+  full, at epoch 0, and `iow_reconfigure` proposes such a membership. A
+  replica's id need not be its node's: for any other membership, of at most
+  `IOW_MEMBERS`, 5, `iow_replica_seed` gives a replica's options a copy of it
+  as their seed, between `iow_replica_options` and `iow_attach_with`, and
+  `iow_reconfigure_to` proposes one. `iow_authorize` says which node speaks
+  for a replica.
 - *Submissions.* For requests that a client outside the harness builds,
   `iow_submit_request` copies a COMMAND with a body of at most
   `IOW_BODY_MAX` bytes and submits it, and `iow_client_query` submits a

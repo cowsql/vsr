@@ -22,7 +22,9 @@
  * group and reads through linearizable and causal barriers, over a transport
  * that loses and doubles what it carries, and it crashes with and without its
  * saved state. A program learns of the group only what the library and the
- * replies tell it.
+ * replies tell it, through membership changes too (flag 32); it is told the
+ * membership, as a deployment's discovery would, only once its library holds
+ * no member of the group any more.
  *
  * What the programs observe is checked apart from the library: I8 (no lane
  * fails), I9 (a read shows the history's value) and I10 (every key is
@@ -125,8 +127,6 @@ static struct {
     uint32_t lanes;    /* L */
     uint32_t keys;     /* K */
     uint64_t timeout_ns;
-    struct vsr_membership seed;
-    struct vsr_member members[IOW_MEMBERS];
 } drawn;
 
 static struct program programs[PROGRAMS];
@@ -234,7 +234,8 @@ static struct lin_value step_model(const struct lin_value *before,
 }
 
 /* A key's value at `applied`, from the history's library requests alone, each
- * with the body its program began. */
+ * with the body its program began. The base's and the administrator's entries
+ * never change the map. */
 static struct lin_value value_at(uint32_t key, uint64_t applied)
 {
     const struct iow_history *h = ioc_history();
@@ -249,7 +250,7 @@ static struct lin_value value_at(uint32_t key, uint64_t applied)
         int32_t code;
 
         CHECK(h->known[op]);
-        if (h->client[op] <= IOC_CLIENTS) {
+        if (h->client[op] <= IOC_CLIENTS || h->client[op] == IOC_ADMIN) {
             continue; /* A control entry, or the base's (above). */
         }
         CHECK(h->client[op] <= IOC_CLIENTS + incarnations_count);
@@ -273,16 +274,17 @@ static void save(struct program *p)
                             &p->image_size) == VSR_OK);
 }
 
-/* A new process: an empty arena that knows the group's membership. */
-static void boot(struct program *p)
+/* A new process: an empty arena, with room for the largest group, that knows
+ * the membership `seed`, or none when NULL. */
+static void boot(struct program *p, const struct vsr_membership *seed)
 {
     struct vsr_client_options options;
     struct vsr_layout layout;
 
     memset(&options, 0, sizeof(options));
-    options.seed = &drawn.seed;
+    options.seed = seed;
     options.lanes = drawn.lanes;
-    options.members = drawn.seed.count;
+    options.members = IOW_MEMBERS;
     options.request_timeout_ns = drawn.timeout_ns;
     options.backoff_ns = ioc.sizes.retry_ns;
     options.backoff_max_ns = 8 * ioc.sizes.view_timeout_ns;
@@ -315,6 +317,37 @@ static void open_lanes(struct program *p)
     save(p);
 }
 
+/* A process with no saved state: it knows the group as it is now. */
+static void boot_afresh(struct program *p)
+{
+    const struct vsr_membership seed = ioc_membership(&ioc.known);
+
+    boot(p, &seed);
+    open_lanes(p);
+}
+
+/* Gives a program the known membership if its library holds no member of it:
+ * nobody is left that it could ask. With one left it gets no help, and must
+ * follow the group by the replies alone. */
+static void discover(struct program *p)
+{
+    const struct vsr_membership known = ioc_membership(&ioc.known);
+    struct vsr_client_status status;
+
+    vsr_client_get_status(p->client, &status);
+    CHECK(status.membership != NULL);
+    for (uint32_t i = 0; i < status.membership->count; ++i) {
+        if (ioc_names(&ioc.known, status.membership->members[i].id)) {
+            return;
+        }
+    }
+    ioc_trace("program %u holds no member of the group, learns epoch %" PRIu64
+              " after %" PRIu64,
+              index_of(p) + 1, known.epoch, status.epoch);
+    CHECK(vsr_client_learn(p->client, &known, VSR_NO_REPLICA) == VSR_OK);
+    ioc.library.learned++;
+}
+
 static void clients_configure(void)
 {
     for (uint32_t i = 0; i < PROGRAMS; ++i) {
@@ -327,16 +360,8 @@ static void clients_configure(void)
     drawn.lanes = draw_range(1, LANES);
     drawn.keys = draw_range(2, KEYS);
     drawn.timeout_ns = draw_range(1, 4) * ioc.sizes.view_timeout_ns;
-    for (uint32_t i = 0; i < ioc.members; ++i) {
-        drawn.members[i].id = i + 1;
-        drawn.members[i].role = VSR_MEMBER_FULL;
-    }
-    drawn.seed.members = drawn.members;
-    drawn.seed.count = ioc.members;
-    drawn.seed.faults = ioc.f;
     for (uint32_t i = 0; i < drawn.programs; ++i) {
-        boot(&programs[i]);
-        open_lanes(&programs[i]);
+        boot_afresh(&programs[i]);
     }
     ioc_header(
         "  library: programs %u lanes %u keys %u request_timeout %" PRIu64
@@ -382,13 +407,31 @@ static bool takes(uint32_t member)
                ioc.sizes.io_limits.events / 4;
 }
 
+/* The node to send to for a replica the library names, which is always one of
+ * the membership it holds. False when that node no longer holds the replica,
+ * or takes nothing: what is sent is then lost. */
+static bool reaches(const struct program *p, uint64_t replica, uint32_t *member)
+{
+    struct vsr_client_status status;
+    bool held = false;
+
+    vsr_client_get_status(p->client, &status);
+    CHECK(status.membership != NULL);
+    for (uint32_t i = 0; i < status.membership->count; ++i) {
+        held = held || status.membership->members[i].id == replica;
+    }
+    CHECK(held);
+    *member = ioc_index(replica);
+    return ioc_holds(replica) && takes(*member);
+}
+
 /* A drawn member that is up, other than `except`. */
 static bool draw_up(uint32_t except, uint32_t *member)
 {
     uint32_t up[IOW_NODES];
     uint32_t count = 0;
 
-    for (uint32_t i = 0; i < ioc.members; ++i) {
+    for (uint32_t i = 0; i < ioc.nodes; ++i) {
         if (i != except && ioc_up(i)) {
             up[count++] = i;
         }
@@ -410,16 +453,19 @@ static void transmit(struct program *p, const struct lane *lane,
                      const struct vsr_client_attempt *attempt)
 {
     const uint64_t number = attempt->request.id.number;
-    uint32_t member = (uint32_t)attempt->replica - 1;
+    uint32_t member = 0;
     uint32_t other;
     bool known = true;
+    bool reached;
 
     CHECK(attempt->request.id.client.lo == client_of(lane));
     if (attempt->replica == VSR_NO_REPLICA) {
         known = draw_up(UINT32_MAX, &member);
+        reached = known && takes(member);
+    } else {
+        reached = reaches(p, attempt->replica, &member);
     }
-    CHECK(!known || member < ioc.members);
-    if (!known || !takes(member) || misfortune()) {
+    if (!reached || misfortune()) {
         ioc_trace("program %u lane %u request %" PRIu64 " attempt %u lost",
                   index_of(p) + 1, lane->handle + 1, number, attempt->attempt);
     } else {
@@ -439,8 +485,9 @@ static void transmit(struct program *p, const struct lane *lane,
 }
 
 /* I8: a reply to a request or a query of this incarnation has a status that
- * vsr-api.md allows it. One epoch rules out NEW_EPOCH, one body per number
- * INVALID, and a store with room for every incarnation LIMIT. */
+ * vsr-api.md allows it. One epoch, without flag 32, rules out NEW_EPOCH, one
+ * body per number INVALID, and a store with room for every incarnation LIMIT.
+ * I11 has checked the membership that came with it. */
 static void check_status(const struct incarnation *i,
                          const struct vsr_reply *reply)
 {
@@ -459,6 +506,11 @@ static void check_status(const struct incarnation *i,
     case VSR_REPLY_NOT_PRIMARY:
     case VSR_REPLY_BUSY:
         return;
+    case VSR_REPLY_NEW_EPOCH:
+        if ((ioc.profile & IOC_MEMBERSHIP) != 0) {
+            return;
+        }
+        break;
     case VSR_REPLY_STALE_REQUEST:
         /* A late answer to an earlier number of its lane. */
         if (number < i->last) {
@@ -523,6 +575,9 @@ static void refused(const struct iow_app *app, uint64_t route,
     CHECK(read->state == READ_OPEN || read->state == READ_DROPPED);
     if (read->state == READ_OPEN) {
         read->state = READ_DROPPED;
+        if (reply->status == VSR_REPLY_NEW_EPOCH) {
+            ioc.library.new_epoch_reads++;
+        }
         ioc_trace("program %u read refused with status %u", read->program + 1,
                   reply->status);
     }
@@ -720,6 +775,9 @@ static void feed(struct arrival *a)
         lane->query_route == a->route && lane->query_member == a->member) {
         CHECK(vsr_client_queried(p->client, lane->handle, &a->reply, iow_now(),
                                  &outcome) == VSR_OK);
+        if (a->reply.status == VSR_REPLY_NEW_EPOCH) {
+            ioc.library.new_epoch_queries++;
+        }
         /* A query that settles nothing leads to a resume. */
         lane->resume = outcome.action == VSR_CLIENT_IGNORE;
         ioc_trace("program %u lane %u query answered with status %u",
@@ -727,6 +785,12 @@ static void feed(struct arrival *a)
     } else {
         CHECK(vsr_client_reply(p->client, lane->handle, &a->reply, iow_now(),
                                &outcome) == VSR_OK);
+        if (a->reply.status == VSR_REPLY_NEW_EPOCH &&
+            outcome.action != VSR_CLIENT_IGNORE) {
+            ioc.library.new_epoch_lanes++;
+            ioc_trace("program %u lane %u takes NEW_EPOCH of epoch %" PRIu64,
+                      i->program + 1, i->lane + 1, a->membership.epoch);
+        }
     }
     act_on(p, lane, &outcome, a);
 }
@@ -748,15 +812,18 @@ static void query(struct program *p, struct lane *lane)
 {
     struct vsr_id client;
     uint64_t replica = VSR_NO_REPLICA;
-    uint32_t member;
+    uint32_t member = 0;
     bool sent;
 
     CHECK(vsr_client_query(p->client, lane->handle, &client, &replica) ==
           VSR_OK);
     CHECK(client.lo == client_of(lane));
-    member = (uint32_t)replica - 1;
-    sent = replica != VSR_NO_REPLICA || draw_up(UINT32_MAX, &member);
-    sent = sent && takes(member) && !misfortune();
+    if (replica != VSR_NO_REPLICA) {
+        sent = reaches(p, replica, &member);
+    } else {
+        sent = draw_up(UINT32_MAX, &member) && takes(member);
+    }
+    sent = sent && !misfortune();
     incarnations[lane->identity].queried = true;
     lane->query_member = member;
     lane->query_route =
@@ -780,6 +847,7 @@ static void begin_read(struct program *p)
         iow_now() + (uint64_t)draw_range(1, 8) * ioc.sizes.view_timeout_ns;
     struct vsr_read_barrier barrier;
     uint64_t replica = VSR_NO_REPLICA;
+    uint32_t member;
     struct read *read;
 
     CHECK(vsr_client_read(p->client, consistency, deadline, &barrier,
@@ -789,8 +857,7 @@ static void begin_read(struct program *p)
         CHECK(vsr_client_read(p->client, consistency, deadline, &barrier,
                               &replica) == VSR_OK);
     }
-    CHECK(replica >= 1 && replica <= ioc.members);
-    if (!takes((uint32_t)replica - 1)) {
+    if (!reaches(p, replica, &member)) {
         ioc_trace("program %u read of k%u at member %" PRIu64 " lost",
                   index_of(p) + 1, key, replica);
         return;
@@ -804,7 +871,7 @@ static void begin_read(struct program *p)
     snprintf(read->lin.command, sizeof(read->lin.command), "get k%u", key);
     read->program = index_of(p);
     read->consistency = consistency;
-    read->member = (uint32_t)replica - 1;
+    read->member = member;
     read->incarnation = ioc.member[read->member].app->node->incarnation;
     read->min_op = barrier.min_op;
     read->give_up_ns = iow_now() + READ_WAIT * ioc.sizes.view_timeout_ns;
@@ -910,17 +977,19 @@ static void end_process(struct program *p)
         }
     }
     arrivals_count = kept;
-    for (uint32_t i = 0; i < ioc.members; ++i) {
+    for (uint32_t i = 0; i < ioc.nodes; ++i) {
         p->first_route[i] = ioc.member[i].app->next_route;
     }
 }
 
+/* The membership it knows is its image's: a later seed would win over it, and
+ * be a help that the process doesn't need (`discover`). */
 static void restart_saved(struct program *p)
 {
     uint32_t detached = 0;
 
     end_process(p);
-    boot(p);
+    boot(p, NULL);
     CHECK(vsr_client_import(p->client, p->image, p->image_size) == VSR_OK);
     for (uint32_t i = 0; i < drawn.lanes; ++i) {
         const struct vsr_client_lane_status status = status_of(p, &p->lanes[i]);
@@ -960,8 +1029,7 @@ static void restart_afresh(struct program *p)
 
     ioc.library.abandoned += abandoned;
     end_process(p);
-    boot(p);
-    open_lanes(p);
+    boot_afresh(p);
     ioc.library.renewed++;
     ioc_trace("program %u crashes and restarts without its state, %u requests "
               "abandoned",
@@ -1074,6 +1142,7 @@ static void clients_drive(void)
         struct vsr_client_outcome outcome;
         int due;
 
+        discover(p);
         drive_read(p);
         for (uint32_t j = 0; j < drawn.lanes; ++j) {
             drive_lane(p, &p->lanes[j]);
@@ -1163,9 +1232,15 @@ static void clients_dump(void)
 
         vsr_client_get_status(p->client, &client);
         fprintf(stderr,
-                "program %u: primary %" PRIu64 " min_op %" PRIu64
-                " read open %d\n",
-                i + 1, client.primary, client.min_op, p->read != NULL);
+                "program %u: epoch %" PRIu64 " primary %" PRIu64
+                " min_op %" PRIu64 " read open %d members",
+                i + 1, client.epoch, client.primary, client.min_op,
+                p->read != NULL);
+        for (uint32_t j = 0;
+             client.membership != NULL && j < client.membership->count; ++j) {
+            fprintf(stderr, " %" PRIu64, client.membership->members[j].id);
+        }
+        fputc('\n', stderr);
         for (uint32_t j = 0; j < drawn.lanes; ++j) {
             const struct vsr_client_lane_status s = status_of(p, &p->lanes[j]);
 
@@ -1191,3 +1266,83 @@ const struct ioc_family ioc_clients = {.name = "clients",
                                        .settled = clients_settled,
                                        .finish = clients_finish,
                                        .dump = clients_dump};
+
+/* -------------------------------------------------------------------------
+ * The examples
+ * ---------------------------------------------------------------------- */
+
+static struct ioc_configuration example_group(uint64_t epoch, uint64_t a,
+                                              uint64_t b, uint64_t c)
+{
+    const struct ioc_configuration group = {
+        .epoch = epoch,
+        .count = 3,
+        .f = 1,
+        .members = {{a, VSR_MEMBER_FULL, 0},
+                    {b, VSR_MEMBER_FULL, 0},
+                    {c, VSR_MEMBER_FULL, 0}}};
+
+    return group;
+}
+
+/* A program that knew {1, 2, 3} restarts with its saved state once the group is
+ * at `known`, and begins a request on its one lane. */
+static struct vsr_client_attempt example_begin(struct program *p,
+                                               const struct vsr_blob *body)
+{
+    const struct ioc_configuration first = example_group(0, 1, 2, 3);
+    const struct vsr_membership seed = ioc_membership(&first);
+    struct vsr_client_attempt attempt;
+
+    boot(p, &seed);
+    open_lanes(p);
+    restart_saved(p);
+    discover(p);
+    CHECK(vsr_client_begin(p->client, p->lanes[0].handle, VSR_REQUEST_COMMAND,
+                           body, 1, &attempt) == VSR_OK);
+    return attempt;
+}
+
+void ioc_clients_examples(void)
+{
+    struct program *p = &programs[0];
+    const struct vsr_span span = {"get k0", 6};
+    const struct vsr_blob body = {&span, 6, 1, 0};
+    struct vsr_client_attempt attempt;
+    struct vsr_client_outcome outcome;
+    struct vsr_membership now;
+    struct vsr_reply reply = {0};
+
+    memset(&ioc, 0, sizeof(ioc));
+    drawn.lanes = 1;
+    drawn.timeout_ns = ioc.sizes.retry_ns = ioc.sizes.view_timeout_ns = IOW_MS;
+
+    /* Idle while {1, 2, 3} becomes {1, 2, 4} and then {1, 4, 5}, it gets no
+     * help: it sends to 1 in epoch 0, and follows its NEW_EPOCH to 4. */
+    ioc.known = example_group(2, 1, 4, 5);
+    attempt = example_begin(p, &body);
+    CHECK(ioc.library.learned == 0);
+    CHECK(attempt.replica == 1 && attempt.request.epoch == 0);
+    now = ioc_membership(&ioc.known);
+    reply.request = attempt.request.id;
+    reply.status = VSR_REPLY_NEW_EPOCH;
+    reply.primary = 4;
+    reply.membership = &now;
+    CHECK(vsr_client_reply(p->client, p->lanes[0].handle, &reply, 2,
+                           &outcome) == VSR_OK);
+    CHECK(outcome.action == VSR_CLIENT_RETRY && outcome.attempt.replica == 4 &&
+          outcome.attempt.request.epoch == 2);
+    free(p->arena);
+
+    /* Idle until the group is {4, 5, 6}, it is told, once. */
+    ioc.known = example_group(3, 4, 5, 6);
+    attempt = example_begin(p, &body);
+    CHECK(ioc.library.learned == 1);
+    CHECK(attempt.replica == 4 && attempt.request.epoch == 3);
+    discover(p);
+    CHECK(ioc.library.learned == 1);
+    free(p->arena);
+    memset(programs, 0, sizeof(programs));
+    incarnations_count = 0;
+    memset(&ioc, 0, sizeof(ioc));
+}
