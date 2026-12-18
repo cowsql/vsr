@@ -104,6 +104,11 @@ keep their numbers (decisions/deadline-tie-break):
 - **Sticky failures** (uring invariant 10) are programming-class errnos only.
   A shortage or environment errno is returned once, with what was taken, and
   the next call tries again.
+  As built, one exception: in a batch that outsizes the SQ (a chain longer
+  than the SQ, or PROVIDE NOPs plus the first chain more than it), a flush's
+  shortage errno is kept, since only that keeps `*taken` true. It is a known
+  limit in `io/uring.md`; a loop meeting it retries with backoff and never
+  stops.
 
 The io_uring executor:
 
@@ -126,6 +131,13 @@ The io_uring executor:
 
 The simulation's executor takes all or nothing: `*taken` is `count`, or 0
 when it refuses the batch.
+
+The faulty wrapper reports `min(inner taken, count)` and remembers, and
+counts as shortened, only the records taken.
+
+As built, an `SQ_WAIT` failing under `SQPOLL` follows the rule above but has
+no test: the SQ fills there only when the SQ thread falls behind, which no
+test can make happen reliably.
 
 ## 4. The loop offers the rest again
 
