@@ -43,6 +43,9 @@
  *   world.hold_notifs         NOTIFs are queued until released
  *   world.short_send          sends complete with at most this many bytes
  *   world.reject_send         the next zero-copy sends fail at translation
+ *   world.hold_connects       CONNECTs stay in flight, as to a host that
+ *                             drops SYNs, until connect_release or a CANCEL
+ *   world.dial_timeout        options.dial_timeout_ns of the next engine_open
  *   engine_connect(e, to)     an engine-owned raw socket to a listener
  *   link_reset(e, link)       the connection of a link is reset
  */
@@ -98,6 +101,9 @@ struct sock {
     uint32_t recv_len;
     bool accept_armed;
     uint64_t accept_ud;
+    bool connect_armed; /* A held CONNECT (world.hold_connects). */
+    uint64_t connect_ud;
+    struct vsr_io_address connect_to;
     uint32_t backlog[8];
     uint32_t backlog_count;
 };
@@ -145,9 +151,11 @@ struct world {
     uint32_t slice_max;
     bool hold_notifs;
     uint32_t short_send;
-    uint32_t reject_send; /* Zero-copy sends to refuse with -EINVAL. */
-    uint32_t link_queue;  /* limits.link_queue of the next engine_open. */
-    uint32_t slab_bytes;  /* limits.slab_bytes of the next engine_open. */
+    uint32_t reject_send;  /* Zero-copy sends to refuse with -EINVAL. */
+    bool hold_connects;    /* CONNECTs stay in flight. */
+    uint64_t dial_timeout; /* options.dial_timeout_ns of the next open. */
+    uint32_t link_queue;   /* limits.link_queue of the next engine_open. */
+    uint32_t slab_bytes;   /* limits.slab_bytes of the next engine_open. */
     struct vsr_io_cqe held[CQ_CAP]; /* NOTIFs held back, with the engine. */
     uint32_t held_engine[CQ_CAP];
     uint32_t held_count;
@@ -223,7 +231,7 @@ static void sock_drop(uint32_t index)
     struct sock *sock = &world.socks[index];
 
     if (sock->raw_fd >= 0 || sock->slot >= 0 || sock->recv_armed ||
-        sock->accept_armed) {
+        sock->accept_armed || sock->connect_armed) {
         return;
     }
     if (sock->peer != NONE) {
@@ -532,6 +540,24 @@ static uint32_t world_connect(uint32_t client, const struct vsr_io_address *to)
     return child;
 }
 
+/* The engine's held CONNECTs complete now: connected, or refused when no
+ * listener is bound at their address. */
+static void connect_release(struct engine *e)
+{
+    for (uint32_t i = 0; i < SOCKETS; ++i) {
+        struct sock *sock = &world.socks[i];
+
+        if (!sock->used || sock->owner != e->index || !sock->connect_armed) {
+            continue;
+        }
+        sock->connect_armed = false;
+        complete(e, sock->connect_ud,
+                 world_connect(i, &sock->connect_to) == NONE ? -ECONNREFUSED
+                                                             : 0,
+                 0, 0);
+    }
+}
+
 static void cancel_record(struct engine *e, uint64_t user_data, int *result)
 {
     for (uint32_t i = 0; i < SOCKETS; ++i) {
@@ -549,6 +575,13 @@ static void cancel_record(struct engine *e, uint64_t user_data, int *result)
         }
         if (sock->accept_armed && sock->accept_ud == user_data) {
             sock->accept_armed = false;
+            complete(e, user_data, -ECANCELED, 0, 0);
+            sock_drop(i);
+            *result = 0;
+            return;
+        }
+        if (sock->connect_armed && sock->connect_ud == user_data) {
+            sock->connect_armed = false;
             complete(e, user_data, -ECANCELED, 0, 0);
             sock_drop(i);
             *result = 0;
@@ -622,6 +655,13 @@ static void execute(struct engine *e, const struct vsr_io_sqe *sqe,
         memset(&to, 0, sizeof(to));
         to.length = sqe->length;
         memcpy(&to.sockaddr, sqe->addr, sqe->length);
+        if (world.hold_connects) {
+            sock = &world.socks[index];
+            sock->connect_armed = true;
+            sock->connect_ud = sqe->user_data;
+            sock->connect_to = to;
+            return;
+        }
         if (world_connect(index, &to) == NONE) {
             result = -ECONNREFUSED;
         }
@@ -917,6 +957,7 @@ static struct vsr_io_options engine_options(struct engine *e, uint64_t node,
     options.nodelay = 1;
     options.connect_backoff_ns = BACKOFF_NS;
     options.handshake_timeout_ns = HANDSHAKE_NS;
+    options.dial_timeout_ns = world.dial_timeout;
     options.idle_timeout_ns = IDLE_NS;
     options.send_coalesce_bytes = 65536;
     options.zero_copy_bytes = 4096;
@@ -971,6 +1012,7 @@ static void engine_forget(struct engine *e)
             sock->slot = -1;
             sock->recv_armed = false;
             sock->accept_armed = false;
+            sock->connect_armed = false;
             sock->listening = false;
             sock_drop(i);
         }
@@ -5218,6 +5260,332 @@ static void test_review_handshakes_due(void)
     engine_forget(a);
 }
 
+/* -------------------------------------------------------------------------
+ * Dial timeout, and a dial without a link entry
+ * ---------------------------------------------------------------------- */
+
+#define MS UINT64_C(1000000)
+
+/* dial_timeout_ns is checked as the other durations are, at layout and at
+ * init; 0 takes handshake_timeout_ns. */
+static void test_dial_options(void)
+{
+    struct engine *e;
+    struct vsr_io_options options;
+    struct vsr_io_layout layout;
+    struct vsr_io_region region;
+    struct vsr_io_region pool;
+    struct vsr_io *io = NULL;
+
+    world_reset(47);
+    e = &world.engines[0];
+    address_of(&e->listen, 'A');
+    options = engine_options(e, 1, VSR_IO_HANDSHAKE_TRUSTED);
+    CHECK(vsr_io_layout(&options, &layout) == VSR_OK);
+    region.base = metadata[0];
+    region.size = layout.metadata.size;
+    pool.base = payload[0];
+    pool.size = layout.payload.size;
+    options.dial_timeout_ns = VSR_NO_DEADLINE;
+    CHECK(vsr_io_layout(&options, &layout) == VSR_EINVAL);
+    CHECK(vsr_io_init(&options, &region, &pool, &io) == VSR_EINVAL);
+    options.dial_timeout_ns = VSR_NO_DEADLINE - 1;
+    CHECK(vsr_io_layout(&options, &layout) == VSR_OK);
+    e = engine_open(0, 1, VSR_IO_HANDSHAKE_TRUSTED);
+    CHECK(e->io->options.dial_timeout_ns == HANDSHAKE_NS);
+    engine_forget(e);
+    world.dial_timeout = 3 * HANDSHAKE_NS;
+    e = engine_open(0, 1, VSR_IO_HANDSHAKE_TRUSTED);
+    CHECK(e->io->options.dial_timeout_ns == 3 * HANDSHAKE_NS);
+    engine_forget(e);
+}
+
+/* A dial whose CONNECT never completes, as to a host that drops SYNs: the
+ * link closes with -ETIMEDOUT dial_timeout_ns after the dial (here the
+ * handshake timeout, the default), its teardown cancels the CONNECT
+ * (decisions/closing-link-cancels), the node is unlinked and backs off,
+ * its waiting SENDs complete RETRY, and the next dial goes out at the
+ * backoff. A stream dial ends the same way, without backing the node off. */
+static void test_dial_timeout(void)
+{
+    struct engine *a;
+    struct vsr_io_replica *ra;
+    struct vsr_io_node_status status;
+    struct vsr_io_address nowhere;
+    const struct vsr_io_link *link;
+    uint64_t dial_at;
+    uint32_t stream = NONE;
+
+    world_reset(48);
+    world.hold_connects = true;
+    a = engine_open(0, 1, VSR_IO_HANDSHAKE_TRUSTED);
+    world_settle();
+    ra = open_replica(a, 0, cluster);
+    address_of(&nowhere, 'B');
+    CHECK(vsr_io_links_node_set(a->io, 2, &nowhere) == VSR_OK);
+    CHECK(vsr_io_links_authorize(a->io, cluster, 2, 2) == VSR_OK);
+    CHECK(send_fresh(a, 0, 1, 16, 2) == VSR_OK);
+    CHECK(send_fresh(a, 0, 2, 16, 2) == VSR_OK);
+    dial_at = world.now;
+    log_clear(a);
+    world_settle();
+    CHECK(log_count(a, VSR_IO_SQE_SOCKET) == 1);
+    CHECK(log_count(a, VSR_IO_SQE_CONNECT) == 1);
+    link = link_to(a, 2, VSR_IO_OUTBOUND, VSR_IO_LINK_CONNECTING);
+    CHECK(link != NULL && link->stage == VSR_IO_STAGE_CONNECT);
+    CHECK(node_state(a, 2) == VSR_IO_NODE_PENDING);
+    /* Just before the deadline the dial still holds its SENDs. */
+    world.now = dial_at + HANDSHAKE_NS - 1;
+    world_settle();
+    CHECK(node_state(a, 2) == VSR_IO_NODE_PENDING);
+    CHECK(ra->completions_count == 0);
+    CHECK(log_count(a, VSR_IO_SQE_CANCEL) == 0);
+    world.now = dial_at + HANDSHAKE_NS;
+    world_settle();
+    CHECK(log_count(a, VSR_IO_SQE_CANCEL) == 1);
+    CHECK(log_count(a, VSR_IO_SQE_CLOSE) == 1);
+    CHECK(vsr_io_links_node_status(a->io, 2, &status) == VSR_OK);
+    CHECK(status.state == VSR_IO_NODE_UNLINKED);
+    CHECK(status.last_error == -ETIMEDOUT);
+    CHECK(status.next_dial_ns == world.now + BACKOFF_NS);
+    CHECK(a->io->links.nodes[0].attempts == 1);
+    expect_completion(ra, 2, VSR_IO_RETRY);
+    expect_completion(ra, 1, VSR_IO_RETRY);
+    CHECK(ra->completions_count == 0);
+    check_quiet(a);
+    /* The next dial goes out at the backoff, not before. */
+    world.now = status.next_dial_ns - 1;
+    log_clear(a);
+    world_settle();
+    CHECK(log_count(a, VSR_IO_SQE_SOCKET) == 0);
+    world.now = status.next_dial_ns;
+    world_settle();
+    CHECK(log_count(a, VSR_IO_SQE_SOCKET) == 1);
+    CHECK(log_count(a, VSR_IO_SQE_CONNECT) == 1);
+    CHECK(node_state(a, 2) == VSR_IO_NODE_PENDING);
+    /* A stream dialed now times out with it; only the peer dial counts as
+     * the node's attempt. Stream 0 of a is free: the module ignores its
+     * link_lost. */
+    CHECK(vsr_io_links_open_stream(a->io, 2, 0, &stream) == VSR_OK);
+    dial_at = world.now;
+    world_settle();
+    CHECK(a->io->links.links[stream].state == VSR_IO_LINK_CONNECTING);
+    CHECK(a->io->links.links[stream].stage == VSR_IO_STAGE_CONNECT);
+    world.now = dial_at + HANDSHAKE_NS;
+    log_clear(a);
+    world_settle();
+    CHECK(log_count(a, VSR_IO_SQE_CANCEL) == 2);
+    CHECK(a->io->links.links[stream].state == VSR_IO_LINK_FREE);
+    CHECK(a->io->links.nodes[0].attempts == 2);
+    check_quiet(a);
+    engine_forget(a);
+}
+
+/* The handshake's start arms the deadline at the earlier of the dial's and
+ * handshake_timeout_ns on: with a dial timeout of 100 ms and a handshake
+ * timeout of 50 ms, a CONNECT done at 80 ms whose handshake never ends
+ * closes at 100 ms, not 130; one done at 10 ms, at 60 ms. */
+static void test_dial_handshake_deadline(void)
+{
+    static const uint64_t connected[] = {80 * MS, 10 * MS};
+    static const uint64_t closed[] = {100 * MS, 60 * MS};
+    unsigned char bytes[VSR_IO_PREAMBLE_BYTES + HELLO_BYTES];
+
+    CHECK(HANDSHAKE_NS == 50 * MS);
+    for (uint32_t i = 0; i < 2; ++i) {
+        struct engine *a;
+        struct vsr_io_address address;
+        struct vsr_io_node_status status;
+        const struct vsr_io_link *link;
+        uint64_t dial_at;
+        uint32_t listener;
+        uint32_t peer;
+
+        world_reset(49 + i);
+        world.hold_connects = true;
+        world.dial_timeout = 100 * MS;
+        a = engine_open(0, 1, VSR_IO_HANDSHAKE_TRUSTED);
+        listener = peer_listen('B', &address);
+        CHECK(vsr_io_links_node_set(a->io, 2, &address) == VSR_OK);
+        CHECK(vsr_io_links_authorize(a->io, cluster, 2, 2) == VSR_OK);
+        dial_at = world.now;
+        world_settle();
+        CHECK(link_to(a, 2, VSR_IO_OUTBOUND, VSR_IO_LINK_CONNECTING) != NULL);
+        /* The loop's clock reaches the CONNECT's completion first. */
+        world.now = dial_at + connected[i];
+        world_settle();
+        connect_release(a);
+        world_settle();
+        link = link_to(a, 2, VSR_IO_OUTBOUND, VSR_IO_LINK_HELLO);
+        CHECK(link != NULL);
+        /* The peer reads the preamble and HELLO, and stays silent. */
+        peer = peer_accept(listener);
+        CHECK(peer_read(peer, bytes, sizeof(bytes)) == sizeof(bytes));
+        world.now = dial_at + closed[i] - 1;
+        world_settle();
+        CHECK(link->state == VSR_IO_LINK_HELLO);
+        world.now = dial_at + closed[i];
+        world_settle();
+        CHECK(link->state == VSR_IO_LINK_FREE);
+        CHECK(peer_eof(peer));
+        CHECK(vsr_io_links_node_status(a->io, 2, &status) == VSR_OK);
+        CHECK(status.state == VSR_IO_NODE_UNLINKED);
+        CHECK(status.last_error == -ETIMEDOUT);
+        check_quiet(a);
+        peer_close(peer);
+        engine_forget(a);
+    }
+}
+
+/* Accepted and adopted links keep the handshake timeout from the
+ * handshake's start, whatever the dial timeout: with a dial timeout of
+ * 10 ms, a silent peer's accepted link and a link adopted with HANDSHAKE
+ * close at 50 ms. */
+static void test_dial_timeout_not_accepted(void)
+{
+    struct engine *a;
+    struct vsr_io_address address;
+    uint64_t start;
+    uint32_t inbound;
+    int fd;
+
+    world_reset(51);
+    world.dial_timeout = 10 * MS;
+    a = engine_open(0, 1, VSR_IO_HANDSHAKE_TRUSTED);
+    (void)peer_listen('B', &address);
+    CHECK(vsr_io_links_node_set(a->io, 2, &address) == VSR_OK);
+    world_settle();
+    start = world.now;
+    inbound = peer_connect(a);
+    fd = engine_connect(a, &address);
+    CHECK(vsr_io_links_adopt(a->io, fd, 2,
+                             VSR_IO_ADOPT_HANDSHAKE | VSR_IO_ADOPT_OUTBOUND) ==
+          VSR_OK);
+    world_settle();
+    CHECK(links_in_state(a, VSR_IO_LINK_HELLO) == 2);
+    world.now = start + HANDSHAKE_NS - 1;
+    world_settle();
+    CHECK(links_in_state(a, VSR_IO_LINK_HELLO) == 2);
+    world.now = start + HANDSHAKE_NS;
+    world_settle();
+    CHECK(links_in_state(a, VSR_IO_LINK_HELLO) == 0);
+    CHECK(peer_eof(inbound));
+    check_quiet(a);
+    peer_close(inbound);
+    engine_forget(a);
+}
+
+/* A dial to an addressed node that finds the link table full backs the
+ * node off with -ENFILE; the node is unlinked, so its waiting SENDs
+ * complete RETRY, at that dial and at each later one while the table stays
+ * full. Once an entry frees, the next dial links it. */
+static void test_dial_no_entry(void)
+{
+    struct engine *a;
+    struct engine *b;
+    struct vsr_io_replica *ra;
+    struct vsr_io_node_status status;
+    uint32_t peers[LINKS];
+    uint32_t node;
+
+    world_reset(52);
+    two_engines(VSR_IO_HANDSHAKE_TRUSTED);
+    a = &world.engines[0];
+    b = &world.engines[1];
+    ra = open_replica(a, 0, cluster);
+    world_settle();
+    /* Silent peers fill a's table with links in their handshake. */
+    for (uint32_t i = 0; i < LINKS; ++i) {
+        peers[i] = peer_connect(a);
+    }
+    world_settle();
+    CHECK(links_in_state(a, VSR_IO_LINK_HELLO) == LINKS);
+    CHECK(vsr_io_links_authorize(a->io, cluster, 2, 2) == VSR_OK);
+    CHECK(send_fresh(a, 0, 1, 16, 2) == VSR_OK);
+    CHECK(send_fresh(a, 0, 2, 16, 2) == VSR_OK);
+    node = vsr_io_links_node_index(&a->io->links, 2);
+    log_clear(a);
+    world_settle();
+    CHECK(log_count(a, VSR_IO_SQE_SOCKET) == 0);
+    CHECK(vsr_io_links_node_status(a->io, 2, &status) == VSR_OK);
+    CHECK(status.state == VSR_IO_NODE_UNLINKED);
+    CHECK(status.last_error == -ENFILE);
+    CHECK(status.next_dial_ns == world.now + BACKOFF_NS);
+    expect_completion(ra, 2, VSR_IO_RETRY);
+    expect_completion(ra, 1, VSR_IO_RETRY);
+    CHECK(ra->completions_count == 0);
+    CHECK(a->io->links.nodes[node].queue_count == 0);
+    /* A SEND meanwhile waits for the next dial, which finds the table
+     * still full. */
+    CHECK(send_fresh(a, 0, 3, 16, 2) == VSR_OK);
+    world_settle();
+    CHECK(ra->completions_count == 0);
+    world.now = status.next_dial_ns;
+    world_settle();
+    expect_completion(ra, 3, VSR_IO_RETRY);
+    CHECK(vsr_io_links_node_status(a->io, 2, &status) == VSR_OK);
+    CHECK(status.state == VSR_IO_NODE_UNLINKED);
+    CHECK(status.next_dial_ns == world.now + 2 * BACKOFF_NS);
+    /* The peers go: the next dial links the node. */
+    for (uint32_t i = 0; i < LINKS; ++i) {
+        peer_close(peers[i]);
+    }
+    world_settle();
+    CHECK(links_in_state(a, VSR_IO_LINK_FREE) == LINKS);
+    world.now = status.next_dial_ns;
+    world_settle();
+    CHECK(node_state(a, 2) == VSR_IO_NODE_LINKED);
+    engine_forget(a);
+    engine_forget(b);
+}
+
+/* Once a fault ends, the node is linked again within dial_timeout_ns +
+ * (connect_backoff_ns << 4), plus a fault-free dial's round trips (no time
+ * in this world). During the fault no CONNECT completes, for long enough
+ * that the backoff reaches its 16x cap; the fault ends just after a dial
+ * went out, whose CONNECT stays lost: the worst case. The loop wakes at
+ * each deadline. */
+static void test_dial_recovery(void)
+{
+    struct engine *a;
+    const struct vsr_io_node *node;
+    uint64_t bound;
+    uint64_t ended;
+    uint64_t next;
+
+    world_reset(53);
+    world.hold_connects = true;
+    world.dial_timeout = 20 * MS;
+    two_engines(VSR_IO_HANDSHAKE_TRUSTED);
+    a = &world.engines[0];
+    CHECK(vsr_io_links_authorize(a->io, cluster, 2, 2) == VSR_OK);
+    world_settle();
+    node = &a->io->links.nodes[vsr_io_links_node_index(&a->io->links, 2)];
+    /* The fault: every dial times out, past the backoff's cap. */
+    while (node->attempts <= VSR_IO_BACKOFF_MAX_SHIFT + 1 ||
+           node_state(a, 2) != VSR_IO_NODE_PENDING) {
+        next = vsr_io_deadlines_earliest(&a->io->deadlines);
+        CHECK(next != VSR_NO_DEADLINE && node->attempts < 16);
+        world.now = next;
+        world_settle();
+    }
+    CHECK(node->last_error == -ETIMEDOUT);
+    CHECK(link_to(a, 2, VSR_IO_OUTBOUND, VSR_IO_LINK_CONNECTING) != NULL);
+    /* The fault ends; the CONNECT in flight stays lost. */
+    world.hold_connects = false;
+    ended = world.now;
+    bound = world.dial_timeout + (BACKOFF_NS << VSR_IO_BACKOFF_MAX_SHIFT);
+    while (node_state(a, 2) != VSR_IO_NODE_LINKED) {
+        next = vsr_io_deadlines_earliest(&a->io->deadlines);
+        CHECK(next != VSR_NO_DEADLINE && next - ended <= bound);
+        world.now = next;
+        world_settle();
+    }
+    CHECK(world.now - ended <= bound);
+    engine_forget(a);
+    engine_forget(&world.engines[1]);
+}
+
 int main(int argc, char **argv)
 {
     uint64_t seed = 0x5EED2u;
@@ -5256,6 +5624,12 @@ int main(int argc, char **argv)
     test_review_link_wanted_retiring();
     test_review_teardown_cancel();
     test_review_handshakes_due();
+    test_dial_options();
+    test_dial_timeout();
+    test_dial_handshake_deadline();
+    test_dial_timeout_not_accepted();
+    test_dial_no_entry();
+    test_dial_recovery();
     printf("link: ok\n");
     return 0;
 }
