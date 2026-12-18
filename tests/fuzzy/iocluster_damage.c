@@ -506,9 +506,20 @@ static void damage_tick(void)
     }
 }
 
+/* Every rot ends. A member whose rot was still on, in the incarnation it
+ * began in, owes the recovery ioc_mark_damage set until a later start reports
+ * it NORMAL: it is crashed, and the end phase starts it again. */
 static void damage_stop(void)
 {
     for (uint32_t i = 0; i < ioc.members; ++i) {
+        const struct ioc_member *m = &ioc.member[i];
+
+        if (members[i].rotting && !m->down &&
+            m->app->node->incarnation == members[i].rot_incarnation &&
+            ioc_may_lose(i, false)) {
+            ioc_trace("damage member %u: bit rot ends at the end", i + 1);
+            ioc_crash(i);
+        }
         members[i].rotting = false;
         members[i].remove[0] = '\0';
         ioc.member[i].disk.bitrot_ppm = ioc.faults.disk.bitrot_ppm;
