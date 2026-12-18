@@ -41,6 +41,11 @@ struct ioc_member {
     bool ready_once;        /* Its store has been READY at least once. */
     uint64_t durable_floor; /* I3: the highest store `durable` read at any
                                crash since its last damage. */
+    struct vsr_sim_disk_faults disk; /* The node's own disk faults: the
+                               world's (ioc.faults.disk) at open; the disk
+                               family owns capacity_bytes, error_ppm,
+                               error_ops and enospc_ppm, the damage family
+                               bitrot_ppm. Applied by ioc_node_disk. */
 };
 
 struct ioc_run {
@@ -78,6 +83,12 @@ void ioc_restart(uint32_t index);
 /* Call before making damage on member `index`: it owes a recovery, I3 and I4
  * relax for it until it is NORMAL after its next start, its floor is 0. */
 void ioc_mark_damage(uint32_t index);
+/* Gives node `index` ioc.member[index].disk (vsr_sim_set_node_disk): the
+ * only way a family changes a node's disk faults, so that two families'
+ * fields compose. Each family sets only its own fields, from the world's
+ * values back to them at its stop. Hangs (vsr_sim_disk_hang_ops) are the
+ * disk family's alone. */
+void ioc_node_disk(uint32_t index);
 
 struct ioc_family {
     const char *name;
