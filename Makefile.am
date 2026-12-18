@@ -102,7 +102,8 @@ REGRESSION_TESTS = tests/regression/trim_resend \
   tests/regression/stuck_backup_messages \
   tests/regression/witness_stale_anchor \
   tests/regression/restart_without_refill tests/regression/called_view \
-  tests/regression/waiting_status tests/regression/stuck_disk
+  tests/regression/waiting_status tests/regression/stuck_disk \
+  tests/regression/primary_store_bytes
 FUZZY_TESTS = tests/fuzzy/cluster tests/fuzzy/cluster_extended \
   tests/fuzzy/cluster_late_votes tests/fuzzy/cluster_late_membership \
   tests/fuzzy/cluster_room tests/fuzzy/iocluster
@@ -417,6 +418,11 @@ tests_regression_handoff_refuses_discovery_SOURCES = \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
 tests_regression_handoff_refuses_discovery_LDADD = $(LIBVSR)
+tests_regression_primary_store_bytes_SOURCES = \
+  tests/regression/primary_store_bytes.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_primary_store_bytes_LDADD = $(LIBVSR)
 tests_regression_compare_load_order_SOURCES = \
   tests/regression/compare_load_order.c $(IO_WORLD)
 tests_regression_compare_load_order_LDADD = $(LIBVSR)
@@ -455,11 +461,12 @@ tests_fuzzy_cluster_room_CPPFLAGS = $(AM_CPPFLAGS) \
   -DCLUSTER_DEFAULT_COUNT=16 -DCLUSTER_DEFAULT_PROFILE=861
 tests_fuzzy_cluster_room_LDADD = $(LIBVSR)
 # The seeded I/O scheduler (docs/design/iocluster.md): one file per family of
-# faults behind iocluster.h. Without arguments, seeds 1, 3, 12 and 14 of
-# profiles 0 and 157 (1, 4, 8, 16 and 128), 200 actions each.
+# faults behind iocluster.h. Without arguments, seeds 3, 11 and 12 of
+# profiles 2 and 671 (1, 2, 4, 8, 16, 128 and 512), 200 actions each.
 tests_fuzzy_iocluster_SOURCES = tests/fuzzy/iocluster.c \
   tests/fuzzy/iocluster.h tests/fuzzy/iocluster_network.c \
-  tests/fuzzy/iocluster_harsh.c tests/fuzzy/iocluster_disks.c $(IO_WORLD)
+  tests/fuzzy/iocluster_harsh.c tests/fuzzy/iocluster_disks.c \
+  tests/fuzzy/iocluster_damage.c $(IO_WORLD)
 tests_fuzzy_iocluster_LDADD = $(LIBVSR)
 EXTRA_PROGRAMS = tests/benchmark/core
 tests_benchmark_core_SOURCES = tests/benchmark/core.c \

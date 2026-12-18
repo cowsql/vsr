@@ -1,6 +1,6 @@
 # Seeded I/O scheduler
 
-Covers: `tests/fuzzy/iocluster.c`, `tests/fuzzy/iocluster.h`, `tests/fuzzy/iocluster_disks.c`, `tests/fuzzy/iocluster_harsh.c`, `tests/fuzzy/iocluster_network.c`
+Covers: `tests/fuzzy/iocluster.c`, `tests/fuzzy/iocluster.h`, `tests/fuzzy/iocluster_disks.c`, `tests/fuzzy/iocluster_harsh.c`, `tests/fuzzy/iocluster_network.c`, `tests/fuzzy/iocluster_damage.c`
 Contract: `tests/README.md` (how to run it); this doc holds its arguments, flags and oracles
 Tests: the program checks itself; make check runs it with its defaults.
 
@@ -58,9 +58,9 @@ every action on one line with stable member and client indices after the
 world's time in milliseconds. With `SEEDS` (`quiet` required) it runs seeds
 `SEED..SEED+SEEDS-1`, prints `FAIL` and the header of each failing seed and
 a summary, and exits 1 on any failure. Without arguments it runs what
-`make check` runs: seeds 1, 3, 12 and 14 under profile 0, then under
-profile 157 (`1`, `4`, `8`, `16` and `128`), 200 actions each, within a
-minute on one core. A profile with a flag the program doesn't take
+`make check` runs: seeds 3, 11 and 12 under profile 2, then under
+profile 671 (`1`, `2`, `4`, `8`, `16`, `128` and `512`), 200 actions each,
+within a minute on one core. A profile with a flag the program doesn't take
 is refused with exit status 2: `32`, `64` and `256` always, and each
 family's flag until its file is in the family table. Each run prints its
 header before it acts: the seed, the profile, the members, `f`, the mode,
@@ -75,7 +75,7 @@ phase a line with what it answered, its crashes and restarts, the highest
 | --- | --- |
 | none | Always: requests from drawn clients at drawn members; checkpoints; crashes and restarts of one member at a time, while every other is available; both modes, drawn per seed; sizes drawn within ordinary ranges |
 | `1` | Warm start: 16 committed requests and a published checkpoint on every member before the first action, a `CHECKPOINT` hint to each member if the requests published none |
-| `2` | Extremes: block sizes from 512 bytes to 4 KiB, slabs of 16 to 64 KiB, and commands from 64 bytes to the largest one slab carries; one seed in four takes the smallest log, write-behind and limits that attach |
+| `2` | Extremes: block sizes from 512 bytes to 4 KiB, slabs of 16 to 64 KiB, and commands from 64 bytes to the largest one slab carries; one seed in four takes the smallest log, write-behind and limits that attach (ranges below) |
 | `4` | Partitions: cut or heal a pair of nodes, isolate a node, heal all |
 | `8` | Harsh crashes: unsynced blocks and names lost at a crash, crashes in any state and of several members within the budget, under `VSR_DURABLE` outages of the whole group, and crashes soon after a store was created |
 | `16` | Disks: one, several or every member's disk fills, fails or hangs, then recovers |
@@ -94,10 +94,13 @@ the core scheduler's meanings where those carry over.
    the store's `max_clients`, 8; the core limits, the store options, the
    engine limits, the timeouts, a `checkpoint_interval` short enough for
    checkpoints to come often, and the world's latencies, in the ranges
-   below; then, in the family table's order, each set family's
-   `configure`. The ranges are such that every drawn configuration
-   attaches (`io_world` checks it): no draw is made again.
-2. **Start.** The world opens with `ioc.faults`, every node opens, the
+   below; then flag 2's sizes, which replace some of those; then, in the
+   family table's order, each set family's `configure`. The ranges are
+   such that every drawn configuration attaches (`io_world` checks it): no
+   draw is made again. Under flag 2 a slab that would carry no 64-byte
+   command doubles until it does, with no draw.
+2. **Start.** The world opens with `ioc.faults` and the run's block size
+   (`iow_open_sim_sized`), every node opens, the
    mesh is made, every member attaches with `VSR_START_NEW` and the group is
    `NORMAL` within 60 s of world time; the directory of the stores is
    synced (`iow_sync_root`).
@@ -111,7 +114,8 @@ the core scheduler's meanings where those carry over.
 | --- | --- |
 | Core limits | `input_leases` 16 to 24, `pending_requests` 4 to 16, `batch_entries` 2 to 16, `log_cache_entries` 32 to 64, `client_cache_entries` 8 to 32, `command_bytes` a multiple of 64 from 64 to 1024, `message_bytes` from `command_bytes` + 64 to 4096; the others `io_world`'s |
 | Store | the log grows from the smallest to 8 slots, or one in two is fixed at the smallest plus 1 to 3, at most 8; `max_entries` 64 to 256; write-behind 4 to 32 blocks; 1 to 4 writes in flight; `FDATASYNC` or `DSYNC`; direct I/O or not; flush interval 5 to 50 ms; 512-byte blocks |
-| Engine limits | `links` 8 to 12, `link_queue` 4 to 16, `streams` 4 to 6, `stream_window` 2 to 3, `events` 16 to 24, `ops` 16 to 64; `slabs` from what the pool's shares and the replica's lease regions take, plus 4, to 128 slabs of 16 KiB |
+| Engine limits | `links` 8 to 12, `link_queue` 4 to 16, `streams` 4 to 6, `stream_window` 2 to 3, `events` 16 to 24, `ops` 16 to 64; `slabs` from what the pool's shares and the replica's lease regions take, plus 4, to 128; slabs of 16 KiB |
+| Flag 2 | blocks of 512, 1024, 2048 or 4096 bytes; `slab_bytes` 16, 32 or 64 KiB, doubled while the slab carries no 64-byte command (16 KiB with 4 KiB blocks and `batch_entries` from 14); `command_bytes` the largest command one slab carries and `message_bytes` that command plus `manifest_bytes` (`iow_largest_command`), up to 64 KiB (`IOW_COMMAND_MAX`); `pinned_payload_bytes` the least `vsr_layout` takes, at least 64 KiB. One seed in four, the smallest the core and store take: `input_leases` `transfers` + 8, so 10; `pending_requests`, `batch_entries`, `log_cache_entries`, `client_cache_entries`, `max_entries` and writes in flight 1; `pinned_payload_bytes` the least; write-behind one byte (`io_world` takes 0 for its default, and one byte holds a STORE while any byte is unwritten, as 0 does); the log fixed at its fewest slots (`iow_smallest_segments`) |
 | Timeouts | heartbeat 5 to 20 ms, view timeout 3 to 8 heartbeats, retry 2 to 10 ms, transfer timeout 50 to 200 ms, `checkpoint_interval` 4 to 32 |
 | World | disk latency from 1 µs to 5 to 50 µs, fsync from 1 µs to 20 to 200 µs, network delay from 1 µs to 20 to 200 µs, `stall_reset_ns` and `connect_timeout_ns` 100 ms, no network fault; a crash keeps every unsynced block and name, but with flag `8` |
 4. **End phase**, below.
@@ -120,7 +124,8 @@ the core scheduler's meanings where those carry over.
 
 A client has at most one request outstanding. It sends its next number to a
 drawn member, as a command of a drawn size from 64 bytes to the drawn
-`command_bytes`, and sends the same request again, the same number and the
+`command_bytes` (under flag 2, one command in eight is `command_bytes`
+itself), and sends the same request again, the same number and the
 same bytes, after `NOT_PRIMARY` or `BUSY` (once `retry_ns` has passed), after
 a wait without a reply, and after the member it waits on crashes. It sends
 to the primary the last reply named, if that member is up, else to a drawn
@@ -161,7 +166,9 @@ they take no state away.
   owing nothing, and the budget allows it (2); restart a member that is
   down, or whose replica failed (crashed first), with `VSR_START_RECOVER`
   (3). Each restarted member fetches checkpoints over a caller stream or
-  not, as drawn.
+  not, as drawn. A failed member whose disk flag `16` has failing
+  (`ioc_disk_fails`) is only crashed: an open must not meet that fault, and
+  a later restart finds the member out of it.
 - **`4`.** By weight: cut a pair of members that isn't cut (3), isolate a
   member that another still reaches (1), heal a pair that is cut (3), heal
   everything (1) (`vsr_sim_partition`, `vsr_sim_isolate`). A cut lasts
@@ -214,13 +221,29 @@ they take no state away.
   `connect_timeout_ns` stay the world's at open. Only `network` changes
   (`vsr_sim_set_faults` with `ioc.faults`' disk and clock faults), so the
   disk and clock faults other families drew stay.
-- **`512`.** On a member that is down: bytes flipped in its log's
-  superblocks, a segment header or a record, in a clients file, or its
-  application image lost or damaged (`iow_image_fault`); or its log or a
-  clients file removed between the restart and the attach. On a member
-  that is up: bit rot on its reads for a drawn span. Damage is drawn only
-  where the budget allows its owing a recovery, and a member with damage on
-  its reads is started again once the span ends.
+- **`512`.** Weight 3 while a member that is down may have damage drawn,
+  else 1 while one that is up may. On a member that is down, one of the
+  kinds its files allow: a byte flipped (`vsr_sim_file_corrupt`) in one or
+  both of its log's superblocks, in the header of the start segment the
+  newer superblock names, in that segment's first record, or in a clients
+  file; every image its application holds on media lost or damaged
+  (`iow_image_fault`, `NOT_FOUND` or `CORRUPT`), the one its log names
+  among them; or its log or a clients file removed (`iow_unlink`) at its
+  next start, between the node's restart and the attach (`ioc.restarting`);
+  not while flag `16` hangs its path records, which the removal would wait
+  on for ever: the file stays and the member keeps the damage it was marked
+  with. On a member that is up: its reads rot (`bitrot_ppm`, from 1000000
+  down to 1000000 >> 6, through `ioc_node_disk`) for one to eight view
+  timeouts of world time, after which it is crashed and started again, by
+  the base's restart instead while flag `16` has its disk failing; the rot ends
+  sooner if something else started it again. Damage is drawn only where the
+  budget allows its owing a recovery, after `ioc_mark_damage`. A start over
+  damage sets the log aside and recovers from the peers
+  ([io/store-open.md](io/store-open.md)); a damaged record above the
+  durable floor is a torn tail instead, and a superblock whose twin is whole
+  no damage. Rot an open reads is damage like the rest; a read of a
+  running replica that it spoils, a LOAD or a checkpoint's STORE of cold
+  client records, fails the replica with `CORRUPT`, which I4 allows.
 - **`1024`.** For a drawn span, a node's link, listener and slot-clear
   records fail with one errno of the shortage or environment class of
   decisions/errno-classes, in the kernel before they run or once they ran as
@@ -241,8 +264,9 @@ After every action:
   history's digest at the op it applied.
 - **I3 What was flushed survives.** A member started again with no damage
   drawn since its crash recovers its log whole: its store becomes `READY`
-  under `VSR_START_RECOVER` with nothing set aside (its store status's
-  `aside_files` is 0), and recovers at least the highest `durable` its
+  under `VSR_START_RECOVER` with nothing set aside by that start (its
+  store status's `damaged` is `NOT_DAMAGED`; `aside_files` counts the
+  files earlier starts set aside too), and recovers at least the highest `durable` its
   store status reported at any crash since its last damage. `durable` is
   the last transaction on media in both modes (`include/vsr-io.h`). A
   member whose store was never `READY` may find no log: I3 doesn't check
@@ -268,14 +292,15 @@ At the end:
 ### End phase
 
 Each set family undoes its faults: partitions heal, the network's faults
-return to the world's at open, every disk works with no capacity bound and
-no hang, and the hook's rules and refusals are cleared. Flag `8`'s
+return to the world's at open, every disk works with no capacity bound, no
+hang and no rot, a member whose reads still rotted is crashed (it owes a
+recovery until a later start), a removal drawn for a member's next start is
+dropped, and the hook's rules and refusals are cleared. Flag `8`'s
 `unsynced_keep_ppm` stays: I7's crash may lose what was never flushed too.
 Every member that is down, or whose replica failed, is started again. I6,
-then I7, then I6 are checked. A
-failed wait checks I1 to I5 first, so that one of them names a cause; else
-it prints every client, every member's status and every node
-(`iow_dump_node`), and aborts.
+then I7, then I6 are checked. A failed wait checks I1 to I5 first, so that
+one of them names a cause; else it prints every client, every member's
+status and every node (`iow_dump_node`), and aborts.
 
 ### What it finds
 
@@ -326,8 +351,6 @@ are in `tests/README.md`.
 - Only the simulation: real rings run the scripted I/O world tests alone.
 - The history checks the first 8192 ops (W2), and the reply table holds
   4096 requests, which bounds a run's requests.
-- Without flag `2`, commands are at most 1024 bytes and blocks 512
-  bytes, `io_world`'s default.
-- A seed whose drawn `batch_entries` times `command_bytes` is above
-  `message_bytes` may fail I4 (open/core-store-batch-exceeds-record);
-  `make check` runs seeds that don't.
+- Commands are at most 64 KiB (`IOW_COMMAND_MAX`) and blocks 4 KiB,
+  `io_world`'s bounds; without flag `2`, 1024 bytes and 512 bytes,
+  `io_world`'s default block.

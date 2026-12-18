@@ -221,13 +221,20 @@ it doesn't take is refused with exit status 2. From a build directory:
 ./tests/fuzzy/iocluster 1 1 200 quiet 1 100
 ```
 
-Without arguments it runs what `make check` runs: seeds 1, 3, 12 and 14
-under profile 0, then under profile 157 (warm start, partitions, harsh
-crashes, disks and network faults), 200 actions each, within a minute on one
-core. Seeds 4, 6, 10, 11 and 13 fail I4 under every profile
-(`docs/design/open/core-store-batch-exceeds-record.md`), as does any seed
-whose header shows `batch` times `command` above `message`. One seed's trace
+Without arguments it runs what `make check` runs: seeds 3, 11 and 12
+under profile 2, then under profile 671 (warm start, extreme sizes,
+partitions, harsh crashes, disks, network faults and damage), 200 actions
+each, within a minute on one core. Flag 2 draws the block
+size, the slab size and commands up to the largest one slab carries, and in
+one seed in four the smallest log, write-behind and limits that attach; its
+header line `extremes:` names them. One seed's trace
 is the same, byte for byte, at every run.
+
+Flag `512`'s action trace names each damage it draws, each start that found
+damage and came back `NORMAL`, and each replica that failed with `CORRUPT`;
+its line `damage: drawn ...` at the end phase counts them for the run.
+Without `ioc_mark_damage` on bit rot, seed 1 of profile 645 fails I4 once
+the rot is at 1000000 ppm for eight view timeouts.
 
 The primary that applies nothing until every member was sent the commitment
 (`docs/design/decisions/boundary-final-commit.md`), put back in
@@ -243,9 +250,10 @@ A log made without the directory's flush before `READY`
 as a `FILE_RENAME` completion that calls `creation_done` at once, fails seed
 1 of profile 8, 200 actions, on I3: member 1 crashes after its first SYNC and
 before the first checkpoint, the crash loses the log's name, and its next
-recovery finds no log. Under profile 9 it fails no seed from 1 to 200 (60
-fail only I4, above): the warm start's checkpoint flushes every store's
-directory before the first crash, and no log is made again.
+recovery finds no log. Under profile 9 no seed from 1 to 200 fails I3 (60
+of them stopped first on I4, at a store batch larger than a record, which
+the core no longer builds): the warm start's checkpoint flushes every
+store's directory before the first crash, and no log is made again.
 
 A failed flush whose bytes are not written again
 (`docs/design/decisions/failed-flush-writes-again.md`), put back in
