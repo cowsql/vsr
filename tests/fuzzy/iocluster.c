@@ -41,9 +41,9 @@
 #define IOC_WAIT_NS (60000 * IOW_MS) /* I6 and I7's bound of world time. */
 #define IOC_WARM_REQUESTS 16u
 #define IOC_COMMAND_MIN 64u
-/* The largest command_bytes the base draws without flag 2: its messages are
- * at most 4096 bytes. */
-#define IOC_COMMAND_ORDINARY 1024u
+/* The base's largest command_bytes, within message_bytes' 4096; larger
+ * commands, up to IOW_COMMAND_MAX, are flag 2's. */
+#define IOC_COMMAND_BASE_MAX 1024u
 #define IOC_SLAB_MAX 65536u /* Flag 2's slabs: 16, 32 or 64 KiB. */
 #define IOC_SEGMENTS_MAX 8u
 #define IOC_WAIT_MAX 32u /* A client's longest wait, in view timeouts. */
@@ -54,15 +54,16 @@
 /* What make check runs: each of these seeds under each of these profiles,
  * IOC_DEFAULT_STEPS actions each. Under flag 2 a seed with batch_entries
  * above 1 and several clients meets open/core-store-batch-exceeds-record,
- * as seeds 1, 2, 5, 7, 8, 9, 10 and 14 do: seeds 3 and 11 take the smallest
- * sizes, seed 12 has one client. */
+ * as seeds 1, 2, 5, 7, 8, 9, 10 and 14 of profile 2 do: seeds 3 and 11 take
+ * the smallest sizes, seed 12 has one client. */
 static const uint64_t default_seeds[] = {3, 11, 12};
-static const uint32_t default_profiles[] = {IOC_EXTREMES,
-                                            IOC_WARM | IOC_EXTREMES};
+static const uint32_t default_profiles[] = {
+    IOC_EXTREMES, IOC_WARM | IOC_EXTREMES | IOC_PARTITIONS | IOC_NETWORK};
 
 /* The families, in this order: base, partitions, network, harsh, disks,
  * damage, kernel, as each is built. */
-static const struct ioc_family *const families[] = {&ioc_base};
+static const struct ioc_family *const families[] = {&ioc_base, &ioc_partitions,
+                                                    &ioc_network};
 
 #define FAMILIES (sizeof(families) / sizeof(families[0]))
 
@@ -746,7 +747,7 @@ static void configure(void)
     l->log_cache_entries = draw_range(32, 64);
     l->client_cache_entries = draw_range(8, 32);
     l->work_per_step = 64;
-    l->command_bytes = 64u * draw_range(1, IOC_COMMAND_ORDINARY / 64);
+    l->command_bytes = 64u * draw_range(1, IOC_COMMAND_BASE_MAX / 64);
     l->result_bytes = 64;
     l->manifest_bytes = 64;
     l->message_bytes = draw_range((uint32_t)(l->command_bytes + 64), 4096);

@@ -222,12 +222,12 @@ it doesn't take is refused with exit status 2. From a build directory:
 ```
 
 Without arguments it runs what `make check` runs: seeds 3, 11 and 12
-under profile 2, then under profile 3, 200 actions each. Flag 2 draws the
-block size, the slab size and commands up to the largest one slab carries,
-and in one seed in four the smallest log, write-behind and limits that
-attach; its header line `extremes:` names them. Under profiles 0 and 1,
-seeds 4, 6, 10, 11 and 13 fail I4; under profile 2, seeds 1, 2, 5, 7, 8,
-9, 10 and 14 do
+under profile 2, then under profile 135 (warm start, extreme sizes,
+partitions and network faults), 200 actions each. Flag 2 draws the block
+size, the slab size and commands up to the largest one slab carries, and in
+one seed in four the smallest log, write-behind and limits that attach; its
+header line `extremes:` names them. Under profiles 0 and 1, seeds 4, 6, 10,
+11 and 13 fail I4; under profile 2, seeds 1, 2, 5, 7, 8, 9, 10 and 14 do
 (`docs/design/open/core-store-batch-exceeds-record.md`). One seed's trace
 is the same, byte for byte, at every run.
 
