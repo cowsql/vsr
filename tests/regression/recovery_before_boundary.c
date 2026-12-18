@@ -373,6 +373,10 @@ static void vote_and_recover(bool watch)
     reconfigure(members, NODES, 2);
     g.undecided = false;
     pump();
+    /* A discovery that P can't answer before it holds the boundary is dropped
+     * (decisions/messages-dropped-not-refused): A asks again after retry_ns. */
+    for (uint32_t k = 0; k < 20 && !(normal(P, next) && normal(A, next)); k++)
+        run(1, bit(A));
     CHECK(normal(P, next) && normal(A, next));
     CHECK(stored_boundary(Q) && normal(Q, epoch));
     CHECK(stored(C, g.boundary) == NULL && stored(D, g.boundary) == NULL);

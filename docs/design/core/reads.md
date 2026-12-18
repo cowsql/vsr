@@ -2,7 +2,7 @@
 
 Covers: `src/reads.c`, `src/reads.h`
 Contract: `include/vsr.h`; docs/design/model.md "Client and read semantics"; docs/protocol.md "Read barriers"; docs/vsr-api.md "Requests, replies, and reads"
-Tests: `tests/unit/reads.c`, `tests/integration/reads.c`, `tests/integration/failures.c`, `tests/integration/capture.c`, `tests/integration/lifecycle.c`, `tests/fuzzy/scenario.c`
+Tests: `tests/unit/reads.c`, `tests/integration/reads.c`, `tests/integration/failures.c`, `tests/integration/capture.c`, `tests/integration/lifecycle.c`, `tests/regression/stuck_backup_messages.c`, `tests/fuzzy/scenario.c`
 
 ## Purpose
 
@@ -209,9 +209,10 @@ A backup receiving a `READ_PROBE` drops it unless:
 - the floor is below `stable_end`, so the backup's stable log covers it.
 
 It then emits a `READ_ACK` to the primary, echoing the floor and nonce. If
-that emission fails the event returns `VSR_AGAIN`: the probe is not
-consumed, and the host offers it again later. Witnesses acknowledge like
-full backups: the check needs no applied state.
+that emission fails the probe is consumed and dropped: the primary probes
+again at its `retry_at`
+([decisions/messages-dropped-not-refused](../decisions/messages-dropped-not-refused.md)).
+Witnesses acknowledge like full backups: the check needs no applied state.
 
 On the primary, a `READ_ACK` counts under invariant 6. A duplicate, an
 acknowledgment from a non-member, one with another nonce or floor, and one
@@ -379,7 +380,8 @@ longer calls the module.
 - **Lost probes, lost acknowledgments and failed SENDs** are all repaired by
   the round's retry, which re-probes the members that have not answered.
   The round itself has no timeout; each read's own deadline ends it.
-- **A failed acknowledgment emission** returns `VSR_AGAIN` for the probe.
+- **A failed acknowledgment emission** drops the probe; the round's retry
+  probes again.
 - **No quorum.** The round retries until every member read has timed out,
   the view or epoch changes, or the replica leaves NORMAL.
 - **View, epoch or state change.** Pending unfenced reads are rejected

@@ -245,10 +245,11 @@ int vsr_reads_event(struct vsr *v, const struct vsr_event *event,
             message->number >= p->stable_end) {
             return VSR_OK;
         }
-        return send_nonce(v, message->from, VSR_MSG_READ_ACK, message->number,
-                          nonce, VSR_INDEX_NONE)
-                   ? VSR_OK
-                   : VSR_AGAIN;
+        /* An acknowledgment that can't be emitted now is dropped with its
+         * probe: the primary probes again at its retry_at. */
+        (void)send_nonce(v, message->from, VSR_MSG_READ_ACK, message->number,
+                         nonce, VSR_INDEX_NONE);
+        return VSR_OK;
     }
     if (!primary(v) || !state->active || state->epoch != message->epoch ||
         state->view != message->view || message->number != state->floor ||
