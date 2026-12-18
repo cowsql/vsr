@@ -502,7 +502,10 @@ records wait the same latency, and of the faults meet only `error_ppm`.
   of each record waits on the node once it reaches the top of the queue. The
   end of the hang puts them back with their due times and sequences, so those
   already due complete at the current clock, in their order. Starts, and so
-  refusals, go on.
+  refusals, go on. `vsr_sim_disk_hang_ops` hangs only the kinds in its set,
+  as `error_ops` names them; `vsr_sim_disk_hang` is it with every kind or
+  none. A new set puts back the waiting events whose kind left it, as the end
+  of a hang does, and keeps the others waiting.
 - **Reads.** A read returns the bytes at completion time, short at the end
   of the file. With `bitrot_ppm`, per block read, one byte of the returned
   copy changes, and the result reports no error.
