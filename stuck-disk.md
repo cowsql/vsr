@@ -338,6 +338,13 @@ check").
   is neither cached nor loadable. `start_view_poll`'s aside guard is defensive:
   no test bites it. docs/vsr-api.md's "Ownership and resource accounting" body
   moved to docs/vsr-api-ownership.md to stay under 40 KiB.
+- As built, the end-to-end checks (section 5) passed against the code with no
+  code fix, and found no disagreement with this design. They stay in
+  `tests/integration/full_disk.c` (`stuck_check`, the `full` and `hot` cases,
+  hung reads), not a new file: a split would copy its clients and world
+  helpers. Answers during a fault count from the member's first waiting flag,
+  not the fault's start. The backup-stillness check has no single code break
+  that fails it; it was shown to run by inverting it once.
 - Rejected, for the decisions' `Rejected:` lines:
   - Standing aside by moving to the next view: that needs a stored hard state,
     which a member that can't store doesn't have.
