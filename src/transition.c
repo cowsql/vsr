@@ -1110,8 +1110,8 @@ static bool append_chunk(struct vsr *v)
         struct vsr_change changes[3];
         uint32_t changed = 0;
         if (replace)
-            changes[changed++] = (struct vsr_change){VSR_STORE_TRUNCATE, 0,
-                                                     entries[0].op, NULL};
+            changes[changed++] =
+                (struct vsr_change){VSR_STORE_TRUNCATE, 0, entries[0].op, NULL};
         if (count != 0)
             changes[changed++] = (struct vsr_change){VSR_STORE_APPEND, count,
                                                      entries[0].op, entries};
@@ -1167,11 +1167,12 @@ static bool drain_phase(struct vsr *v)
      * view. The divergent uncommitted tail goes in two places instead:
      * append_chunk replaces the suffix from the first differing uncommitted
      * entry in one TRUNCATE+APPEND transaction, or by the TRUNCATE alone
-     * without room for that entry, and fetch_phase truncates whatever extends past the selected log end once the fetch cursor
-     * reaches it. A RESTORE issued by snapshot_phase precedes both, so the
-     * suffix it retains is validated by that same comparison; the retained
-     * entries below the fetch cursor are committed or covered by an anchor
-     * this replica holds and are never divergent. */
+     * without room for that entry, and fetch_phase truncates whatever extends
+     * past the selected log end once the fetch cursor reaches it. A RESTORE
+     * issued by snapshot_phase precedes both, so the suffix it retains is
+     * validated by that same comparison; the retained entries
+     * below the fetch cursor are committed or covered by an anchor this
+     * replica holds and are never divergent. */
     target->phase = TARGET_SNAPSHOT;
     return true;
 }
@@ -1333,8 +1334,7 @@ static bool target_starves(const struct vsr *v)
     return target->active && target->phase == TARGET_FETCH &&
            (target->sequence == 0 || p->safe_sequence >= target->sequence) &&
            target->next < target->state.log_end &&
-           target->next >= p->written_end &&
-           vsr_protocol_short(v);
+           target->next >= p->written_end && vsr_protocol_short(v);
 }
 
 /* Whether a transfer that doesn't fit still applies what it has proven. Only a

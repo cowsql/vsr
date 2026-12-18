@@ -385,7 +385,7 @@ from `hard_dirty`, unless the last record issued says the same
 
 | Issued by | Changes | Hard state |
 | --- | --- | --- |
-| `append_chunk` | TRUNCATE at the first differing op, when it replaces entries; APPEND | commitment held in `[stable_commit, last op]`, through `vsr_transition_hard` |
+| `append_chunk` | TRUNCATE at the first differing op, when it replaces entries; APPEND, unless there is room for none | commitment held in `[stable_commit, last op]`, through `vsr_transition_hard` |
 | `fetch_phase`, at the selected end | TRUNCATE at the selected log end | the selected commitment raised to the floor, through `vsr_transition_hard` |
 | `replay_phase` | none | NORMAL, `last_normal_view = view`, commitment `stable_commit`; `recovery_owed` 0 after a quorum recovery |
 | `vsr_transition_epoch_fence` | none | RECOVERING in the old epoch, commitment `stable_commit` |

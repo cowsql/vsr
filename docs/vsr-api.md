@@ -313,7 +313,8 @@ ends at the greater of that position and the previous log end. Its transaction
 holds RESTORE and HARD_STATE only, without reducing known commitment or
 view/epoch fences. The core then compares the retained suffix with the selected
 history: a later TRUNCATE+APPEND replaces it from the first divergent
-uncommitted entry, and a TRUNCATE removes entries past the selected log end.
+uncommitted entry, a TRUNCATE alone without room for the APPEND, which follows
+once there is some, and a TRUNCATE removes entries past the selected log end.
 Missing suffix entries arrive through bounded later APPENDs;
 no voting or normal service resumes before the selected history is installed.
 RESTORE neither installs the application nor resets local identity or storage

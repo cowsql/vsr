@@ -1466,9 +1466,9 @@ static uint64_t stale_tail(uint32_t durability, uint32_t tail)
     g.cut = bit(P);
     CHECK(submit(P, 300, 1) != 0);
     pump();
-    for (uint32_t k = 0; k < 8 * VIEW_TIMEOUT && leader() != N &&
-                         !(status(N).state == VSR_STATE_NORMAL &&
-                           status(N).primary == N + 1);
+    for (uint32_t k = 0;
+         k < 8 * VIEW_TIMEOUT && leader() != N &&
+         !(status(N).state == VSR_STATE_NORMAL && status(N).primary == N + 1);
          k++)
         run(1);
     g.cut = bit(P) | bit(L);
@@ -1494,8 +1494,8 @@ static void goes_on(uint64_t op)
 {
     uint64_t number = 1;
     for (uint32_t k = 0;
-         k < 40 * VIEW_TIMEOUT && !(status(P).state == VSR_STATE_NORMAL &&
-                                    status(P).committed >= op);
+         k < 40 * VIEW_TIMEOUT &&
+         !(status(P).state == VSR_STATE_NORMAL && status(P).committed >= op);
          k++)
         run(1);
     CHECK(status(P).state == VSR_STATE_NORMAL && status(P).committed >= op);
@@ -1568,7 +1568,8 @@ static void replaced(uint32_t durability, uint64_t entries, uint32_t crash)
  * more than four. They stay, and once the TRUNCATE is in they move at once, in
  * two pieces, though fewer than 8 STOREs went out: only that gives P room. A
  * host that reports none even then sees no second move. With `crash`, P stops
- * while piece `crash` waits to be written. */
+ * while piece `crash` waits to be written; main runs none of those, since P then
+ * stays without room (docs/design/open/restart-forgets-a-lone-truncate.md). */
 static void replaced_after_tail(uint32_t durability, bool bounded,
                                 uint32_t crash)
 {
