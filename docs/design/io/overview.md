@@ -17,7 +17,8 @@ host for the core, not an application.
 and latency conflict, the choice is an option the caller sets, not a fixed
 policy. The engine applies no defaults: only the zero values the header
 names have a meaning of their own (`flush_interval_ns` 0 is 100 ms,
-`wait_min_complete` 0 is 1, `idle_timeout_ns` 0 is never).
+`wait_min_complete` 0 is 1, `idle_timeout_ns` 0 is never,
+`dial_timeout_ns` 0 is `handshake_timeout_ns`).
 
 This doc holds the layer's architecture: the executor seam in outline,
 the loop, engines and threads, and the source layout. The data path and

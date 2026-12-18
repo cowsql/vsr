@@ -482,6 +482,9 @@ struct vsr_io_options {
                                     link); 0: none. No default. */
     uint64_t connect_backoff_ns; /* Initial redial delay; doubles to 16x. */
     uint64_t handshake_timeout_ns;
+    uint64_t dial_timeout_ns;     /* Close a dialed link still pending this
+                                     long after its dial, -ETIMEDOUT; 0:
+                                     handshake_timeout_ns. */
     uint64_t idle_timeout_ns;     /* Close a link idle this long; 0 never. */
     uint64_t wait_min_ns;         /* vsr_io_run: completion batching. */
     uint32_t wait_min_complete;   /* vsr_io_run: completions to batch for. */
