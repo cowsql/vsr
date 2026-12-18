@@ -35,9 +35,9 @@ logs a read.
    Stopping the protocol, at STOP or at a latched failure, is the only
    exception: it frees every slot without output.
 3. **Established before probing.** A round starts only on a full normal
-   primary that is ready for protocol work (`vsr_protocol_ready`) and whose
-   stable commit has passed the last op it inherited at its NORMAL
-   installation.
+   primary that is ready for protocol work (`vsr_protocol_ready`). A read joins
+   one only if the primary's stable commit has passed the last op it inherited
+   at its NORMAL installation; a round for a LIMIT needs no such commit.
 4. **Fresh rounds.** A round's nonce is drawn when the round starts. Only
    linearizable reads waiting at that moment join it. A read admitted later
    waits for a later round, with a new nonce.
@@ -200,6 +200,26 @@ SEND completion is not acted on: the retry deadline covers it, like a lost
 probe or a lost acknowledgment (decisions/read-probe-retry-deadline). When
 no slot is in `READ_ROUND` any more (all timed out), the round ends without
 confirming.
+
+### Rounds for a LIMIT
+
+A client route asks for a round before it answers LIMIT
+([requests.md](requests.md) "Client routes"). It holds no read slot. The module
+tells it which round to wait for, the next one to start, and whether that one has
+confirmed. Such a round:
+
+- starts under the same conditions as one for reads, but doesn't need the view
+  established. Its floor grants no read, and what earlier views executed is in
+  the log the primary inherited. So it proposes no NOOP, which a store without
+  room couldn't take;
+- carries along the linearizable reads waiting then only if the view is
+  established;
+- is needed while a route that asked for it waits, like one with a slot in
+  `READ_ROUND`;
+- ends unconfirmed with the round, at a change of view or epoch or on leaving
+  NORMAL. The route is then decided again.
+
+### Answering a probe
 
 A backup receiving a `READ_PROBE` drops it unless:
 
