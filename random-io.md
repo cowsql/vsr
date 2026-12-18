@@ -131,4 +131,13 @@ it where the code shows it wrong. Shared names are in `contracts.md`.
   "Clients" say both.
 - **Fatal ACCEPT** (kernel): src/io/link.c `listener_complete`. Put back: an
   ACCEPT that fails with any errno but ECANCELED and ECONNABORTED sets
-  `io->stats.failure`. Found by I5.
+  `io->stats.failure`. Found (kernel, 2026-12-18): seed 1, profile 1025
+  (warm and kernel shortages), 200 steps, I5 ("node 4's engine stopped:
+  -105", ENOBUFS), with no steering. Not run again under make check's merged
+  profile 1695; tests/README.md records profile 1025, which stays true.
+- **What the kernel merge fixed, recorded on g** (iocluster.md "Actions"
+  Base and 16): the base's restart no longer draws a down member whose disk
+  fails under flag 16. The damage family crashes in its tick, after the disks
+  family's tick, so a member could be opened on a failing disk (seed 3,
+  profile 1687, I4). With this, "a member that crashes leaves the fault at
+  the next tick, before it can be started again" holds again.
