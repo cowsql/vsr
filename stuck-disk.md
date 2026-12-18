@@ -201,7 +201,13 @@ What it bounds: a member that hears nobody goes at most one view past the
 last view a quorum called for, and stores the hard state of that one view.
 Nothing else it does stores anything while it hears nobody. A cut-off member
 therefore stores a bounded number of records however long it is away, needs
-no tail move and never fills its log.
+no tail move and never fills its log. A cut-off NORMAL primary has no election
+timer: it stays NORMAL in its view and stores nothing, while the others move
+once past it; healed, it follows their view. As built (tests/regression/
+called_view.c, 5,000 view timeouts cut off): a backup ends exactly one view
+up with 1 STORE, a primary in its view with none; over the simulation
+(`full_disk` cut, 2,000 view timeouts) +1 view and +1 `stored_sequence` in
+both modes; the others' view rose at most once in every case.
 
 Liveness, case by case (the cases goal 441's requester asked to check):
 
@@ -300,9 +306,12 @@ check").
 - Met, not fixed: dropping a fetch with no offer shifts
   `cluster_late_membership`'s schedule, so seed 2424 reaches
   open/removed-donor-left-behind (a removed witness waits in TRANSFERRING).
-  The seed becomes a second Replay of that record. Following the binary's own
-  rule ("five seeds in a row that reach no open problem", including 2422), the
-  default window starts earlier. The fix needs a change to the epoch protocol
+  The seed becomes a second Replay of that record. No window of five seeds in
+  2418..2422 reaches no open problem (2421 under `VSR_REPLICATED` meets
+  open/epoch-transfer-needs-normal-donor, also before this goal, and becomes
+  its second Replay), so the default run is two seeds from 2422 (2422 durable,
+  2423 replicated), still one that fails without `vsr_transition_boot_missing`
+  as tests/README asks. The fix needs a change to the epoch protocol
   in `src/epochs.c`, outside this goal (the owner's rules: record what a test
   hits; don't go looking for unrelated bugs).
 - New decisions, one per rule, written by the change that builds it:
@@ -311,6 +320,12 @@ check").
   `decisions/view-called-by-quorum` (2.6), and for section 3 the new
   `decisions/hot-loads-pass-cold-reads` (written; `hot-load-copies` changed by
   one sentence).
+- The called view's change (2.6) already removed the cut-off member from
+  open/store-views-fill-log and rewrote `full_disk` `reads_case`: a member that
+  can't read and hears nobody no longer drives views, so that case no longer
+  churns, and the record's "two short members" has no reproducing test. The
+  standing-aside change deletes the record if 2.1's ROOM rule and 2.2 close
+  what is left, and otherwise keeps that part and says why.
 - Section 3's change already narrowed open/store-failing-read-churns-views to
   the core's part, and narrowed the "Known limits" of docs/design/io/store.md
   to "a cold read that fails for longer than the view timeout holds the cold
