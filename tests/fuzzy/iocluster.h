@@ -52,6 +52,10 @@ struct ioc_member {
                                or had damage drawn: `owes` and `damaged` end
                                at NORMAL in a later one. */
     bool recovering;        /* I3 waits for the READY of this start. */
+    /* The node's own disk faults: the world's (ioc.faults.disk) at open; the
+     * disk family owns capacity_bytes, error_ppm, error_ops and enospc_ppm,
+     * the damage family bitrot_ppm. Applied by ioc_node_disk. */
+    struct vsr_sim_disk_faults disk;
 };
 
 /* What the base draws before the world opens (iocluster.md "A run"). */
@@ -119,6 +123,12 @@ void ioc_restart(uint32_t index);
 /* Call before making damage on member `index`: it owes a recovery, I3 and I4
  * relax for it until it is NORMAL after its next start, its floor is 0. */
 void ioc_mark_damage(uint32_t index);
+/* Gives node `index` ioc.member[index].disk (vsr_sim_set_node_disk): the
+ * only way a family changes a node's disk faults, so that two families'
+ * fields compose. Each family sets only its own fields, from the world's
+ * values back to them at its stop. Hangs (vsr_sim_disk_hang_ops) are the
+ * disk family's alone. */
+void ioc_node_disk(uint32_t index);
 /* Member `index` is up: its node open, its replica attached. */
 bool ioc_up(uint32_t index);
 /* Member `index` is up, NORMAL, not failed, and owes nothing. */

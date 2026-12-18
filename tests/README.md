@@ -221,9 +221,9 @@ it doesn't take is refused with exit status 2. From a build directory:
 ./tests/fuzzy/iocluster 1 1 200 quiet 1 100
 ```
 
-Without arguments it runs what `make check` runs: seeds 1, 3, 12 and 14
-under profile 0, then under profile 1, 200 actions each. Seeds 4, 6, 10, 11
-and 13 fail I4
+Without arguments it runs what `make check` runs: seeds 1, 3 and 12 under
+profile 0, then under profile 17 (warm start and disks), 200 actions each,
+within a minute on one core. Seeds 4, 6, 10, 11 and 13 fail I4
 (`docs/design/open/core-store-batch-exceeds-record.md`). One seed's trace
 is the same, byte for byte, at every run.
 
@@ -235,3 +235,10 @@ many requests: in the simulation a SEND to a crashed member ends with RETRY,
 and the COMMIT the primary sends next lets it go on.
 `tests/regression/dead_backup_apply`, whose SENDs to the dead member never
 end, catches it.
+
+A failed flush whose bytes are not written again
+(`docs/design/decisions/failed-flush-writes-again.md`), put back in
+`rewind_try` of `src/io/store.c` by leaving `issued` where it was, fails
+seed 1 of profile 17, 200 actions, the first seed tried: I3, a member whose
+flushes failed under flag 16 and that was crashed once the fault ended
+recovers transaction 0 of at least 273, with 2 files set aside.
