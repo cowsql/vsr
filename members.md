@@ -184,7 +184,7 @@ record has no iocluster replay yet, add the line.
 | A member stays WARMING or TRANSFERRING in an old epoch, and everyone it knows has retired or is gone | open/discovery-sources-all-retired |
 | Under `VSR_REPLICATED`, a member stays RECOVERING in a view above its group's | open/recovery-refuses-lower-view |
 | A member holds the whole history and waits in TRANSFERRING with entries unapplied | open/check-epoch-blocks-transfer is the same wait, with a CHECK_EPOCH, which no run sends: without one it is new |
-| A NORMAL member never takes an epoch it has learned | open/epoch-fence-stranded-by-normal, fixed by this goal |
+| A NORMAL member never takes an epoch it has learned | None: fixed by this goal (`vsr_protocol_normal` leaves the state alone while a descriptor waits, `tests/regression/fence_before_normal.c`) and its record deleted. A seed that shows it is new |
 
 A learner stuck in INSTALLED (open/removed-donor-left-behind) is never ready and
 is cleared in the end; a removed replica that warms as a learner
