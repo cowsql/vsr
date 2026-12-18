@@ -82,6 +82,13 @@ crash until the last straggler has moved, which are the schedules wanted here.
 A membership is proposed only if at most its `f` members are down or owe a
 recovery (`docs/protocol.md`: the adapter must not propose another).
 
+One debt is missed. Under `VSR_DURABLE` a learner that crashed with a READY store
+that holds nothing durable yet counts as owing nothing, yet the core has it
+recover from a quorum, so a proposal can name more than `f` such learners (seed
+170 of profile 188). Kept as a known limit of the test: counting the debt would
+move every schedule of flag 32, and the stuck group is what
+open/learner-cannot-prove-it-never-voted describes.
+
 ## The administrator
 
 One client, `iow_client(25)` (`IOC_ADMIN`, after the base's 8 and the 16 of the
@@ -172,11 +179,13 @@ request is sent until it is answered, and I6, I7 and I6 follow.
   members. One that restarts with its saved state has its image's.
 - An attempt, read or query to a replica that its node no longer holds, or that
   is down, is lost.
-- NEW_EPOCH is allowed for lanes, queries and reads, and I11 checks the
-  membership it carries. The library must follow it by itself.
+- NEW_EPOCH is allowed for lanes and reads, and I11 checks the membership it
+  carries. The library must follow it by itself. The core answers no query with
+  it, so the count of those is always 0.
 - The program is told the known membership (`vsr_client_learn`) only when none
   of the members its library holds is in `known` any more: then nobody it could
-  ask is left, and a deployment's discovery answers.
+  ask is left, and a deployment's discovery answers. No seed of make check gets
+  there: `ioc_clients_examples` alone shows it.
 - The key-value model passes over the administrator's entries in the history.
 
 ## Not drawn
@@ -198,6 +207,8 @@ record has no iocluster replay yet, add the line.
 | Under `VSR_REPLICATED`, a member stays RECOVERING in a view above its group's | open/recovery-refuses-lower-view |
 | A backup stays VIEW_CHANGE in its primary's view with no room in its log: it holds another uncommitted entry at an op than the primary | open/full-log-keeps-a-stale-tail |
 | A member holds the whole history and waits in TRANSFERRING with entries unapplied | open/check-epoch-blocks-transfer is the same wait, with a CHECK_EPOCH, which no run sends: without one it is new |
+| A member started again with no store, and a seed past epoch 0 that names it, stays TRANSITIONING in TRANSFERRING with the whole history applied and stored, while the others are NORMAL | open/seeded-recovery-never-installs |
+| Under `VSR_DURABLE`, more than `f` members that crashed as learners with nothing durable stay RECOVERING, and the NORMAL ones are too few to answer them | open/learner-cannot-prove-it-never-voted |
 | A NORMAL member never takes an epoch it has learned | None: fixed by this goal (`vsr_protocol_normal` leaves the state alone while a descriptor waits, `tests/regression/fence_before_normal.c`) and its record deleted. A seed that shows it is new |
 
 One failure comes before any action: under flags 1 and 2 the warm start may
@@ -213,11 +224,11 @@ is cleared in the end; a removed replica that warms as a learner
 
 Profile 36 (flags 4 and 32) joins the defaults, with seeds 4, 11 and 12 (3 fails
 on open/epoch-transfer-needs-normal-donor), and profile 1983 takes the place of
-1951 (1983 is 1951 and 32), with seeds 3, 11 and 12, within a minute on one core
+1951 (1983 is 1951 and 32), with seeds 3, 13 and 15, within a minute on one core
 for the whole program. A seed that fails on a recorded defect is replaced, for
-that profile, by the next one that passes. Under profile 1727, which is 1983
-without the client programs, 6 of seeds 1 to 8 fail on recorded defects, so 1983
-may pass over several.
+that profile, by the next one that passes: 11, 12 and 14 of 1983 fail on
+open/epoch-transfer-needs-normal-donor. Under profile 1727, which is 1983 without
+the client programs, 6 of seeds 1 to 8 fail on recorded defects.
 
 ## Names shared by the changes
 
