@@ -570,10 +570,11 @@ endif
 
 EXTRA_DIST = \
   bootstrap vsr.pc.in .clang-format .clang-tidy .editorconfig .gitignore \
-  .github/workflows/ci.yml \
+  .github/workflows/ci.yml .github/workflows/jepsen.yml \
   README.md docs/protocol.md docs/vsr-api.md docs/development.md \
   src/io/uapi/README.md tests/README.md tests/regression/README.md \
-  tests/benchmark/README.md tests/walkthroughs/README.md \
+  tests/benchmark/README.md tests/jepsen/README.md tests/jepsen/cluster \
+  tests/walkthroughs/README.md \
   AGENTS.md CLAUDE.md CODING.md DESIGN.md tools/docs docs/design
 
 # Ask Clang for matching tools, including Debian's versioned installations.
@@ -629,7 +630,8 @@ format-check:
 	$(FORMAT_FILES) | xargs -0 $(CLANG_FORMAT) --dry-run --Werror
 
 shellcheck:
-	shellcheck $(srcdir)/bootstrap $(srcdir)/tools/docs
+	shellcheck $(srcdir)/bootstrap $(srcdir)/tools/docs \
+	  $(srcdir)/tests/jepsen/cluster
 
 # Clean first: an incremental/no-op Bear build produces an incomplete database.
 compile-commands:

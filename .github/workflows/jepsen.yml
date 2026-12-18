@@ -1,0 +1,173 @@
+name: Jepsen
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'examples/**'
+      - 'tests/jepsen/**'
+      - '.github/workflows/jepsen.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  jepsen:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      # Sets CLUSTER, the command every later step runs the script with.
+      - name: Choose how to run tests/jepsen/cluster
+        run: |
+          uname -r
+          status=0
+          tests/jepsen/cluster touch "$RUNNER_TEMP/ran" \
+            2>"$RUNNER_TEMP/refusal" || status=$?
+          cat "$RUNNER_TEMP/refusal"
+          case $status in
+            0)
+              cluster=tests/jepsen/cluster
+              test -e "$RUNNER_TEMP/ran"
+              ;;
+            77)
+              cluster='sudo tests/jepsen/cluster'
+              # One line, which names sudo, and the command didn't run.
+              test "$(wc -l <"$RUNNER_TEMP/refusal")" -eq 1
+              grep -q sudo "$RUNNER_TEMP/refusal"
+              test ! -e "$RUNNER_TEMP/ran"
+              ;;
+            *)
+              exit "$status"
+              ;;
+          esac
+          echo "The script runs as: $cluster"
+          echo "CLUSTER=$cluster" >>"$GITHUB_ENV"
+      - name: The script exits with its command's status
+        run: |
+          expect() {
+            status=0
+            "${@:2}" || status=$?
+            echo "$status, expected $1: ${*:2}"
+            test "$status" -eq "$1"
+          }
+          expect 0 $CLUSTER true
+          expect 7 $CLUSTER sh -c 'exit 7'
+          # Root needs no user namespace, whatever a user may have.
+          expect 7 sudo tests/jepsen/cluster sh -c 'exit 7'
+      # A listener on each node answers with its own address and the caller's.
+      # Each node, and the outer namespace, calls every other node once.
+      - name: The outer namespace and the nodes reach each node
+        run: |
+          cat >"$RUNNER_TEMP/listen.py" <<'END'
+          import socket, sys
+          server = socket.create_server((sys.argv[1], 7000))
+          while True:
+              connection, caller = server.accept()
+              connection.sendall(f"{sys.argv[1]} to {caller[0]}".encode())
+              connection.close()
+          END
+          cat >"$RUNNER_TEMP/call.py" <<'END'
+          import socket, sys, time
+          source, target = sys.argv[1:]
+          # Refused only until the listener is there; the step has a deadline.
+          while True:
+              try:
+                  connection = socket.create_connection((target, 7000))
+                  break
+              except ConnectionRefusedError:
+                  time.sleep(0.05)
+          answer = connection.makefile().read()
+          print(answer, flush=True)
+          sys.exit(answer != f"{target} to {source}")
+          END
+          cat >"$RUNNER_TEMP/connect" <<'END'
+          for n in 1 2 3; do
+            nsenter --net="$VSR_NETNS/n$n" python3 "$1/listen.py" "10.77.0.$n" &
+          done
+          for to in 1 2 3; do
+            python3 "$1/call.py" 10.77.0.254 "10.77.0.$to"
+            for from in 1 2 3; do
+              test "$from" -eq "$to" || nsenter --net="$VSR_NETNS/n$from" \
+                python3 "$1/call.py" "10.77.0.$from" "10.77.0.$to"
+            done
+          done
+          END
+          timeout 60 $CLUSTER sh -eu "$RUNNER_TEMP/connect" "$RUNNER_TEMP"
+      # In the last three cases a node runs a process that nothing stops, in a
+      # session of its own. What the host has afterwards is compared with what
+      # it had, but for unnamed network namespaces: the runner's services come
+      # and go in theirs, and the script's live only in a process or a mount.
+      - name: Nothing is left on the host
+        run: |
+          case $CLUSTER in sudo*) as=sudo ;; *) as= ;; esac
+          host() {
+            # Not the runner's network cards, which can appear at any time.
+            echo '[virtual interfaces]'
+            ls /sys/devices/virtual/net
+            echo '[named network namespaces]'
+            ip netns list
+            echo '[PID namespaces]'
+            sudo lsns -n -o NS -t pid
+            echo '[mounts]'
+            findmnt -rn -o TARGET,SOURCE,FSTYPE
+            echo '[temporary files]'
+            sudo find /tmp /var/tmp /dev/shm /run/netns -maxdepth 1 \
+              ! -name 'systemd-private-*' 2>/dev/null | sort
+            echo '[processes]'
+            pgrep -af 'jepsen/cluster|sleep 98765' || true
+          }
+          cat >"$RUNNER_TEMP/leave" <<'END'
+          nsenter --net="$VSR_NETNS/n1" setsid \
+            sh -c 'echo >"$VSR_NETNS/started"; exec sleep 98765' &
+          until [ -e "$VSR_NETNS/started" ]; do sleep 0.05; done
+          echo started
+          eval "$1"
+          END
+          # The script's PID is the one this shell writes before it becomes it.
+          cat >"$RUNNER_TEMP/start" <<'END'
+          echo $$ >"$1/pid"
+          exec tests/jepsen/cluster sh "$1/leave" "$2"
+          END
+          # check CASE EXPECTED-STATUS ACTUAL-STATUS. A killed script's
+          # processes go just after it, so this waits for them, 10 s at most.
+          check() {
+            echo "$1: exit status $3, expected $2"
+            test "$3" -eq "$2"
+            for _ in $(seq 100); do
+              host >"$RUNNER_TEMP/after"
+              if cmp -s "$RUNNER_TEMP/before" "$RUNNER_TEMP/after"; then
+                echo "$1: the host is as it was"
+                return
+              fi
+              sleep 0.1
+            done
+            diff "$RUNNER_TEMP/before" "$RUNNER_TEMP/after"
+          }
+          run() {
+            status=0
+            $as sh "$RUNNER_TEMP/start" "$RUNNER_TEMP" "$1" || status=$?
+          }
+          killed() {
+            $as sh "$RUNNER_TEMP/start" "$RUNNER_TEMP" 'sleep 98765' &
+            # The case would prove nothing if its two processes weren't there.
+            timeout 30 sh -c \
+              'until [ "$(pgrep -cf "^sleep 98765")" -eq 2 ]; do sleep 0.05; done'
+            $as kill "-$1" "$(cat "$RUNNER_TEMP/pid")"
+            status=0
+            wait $! || status=$?
+          }
+          host >"$RUNNER_TEMP/before"
+          cat "$RUNNER_TEMP/before"
+          status=0; $CLUSTER true || status=$?
+          check 'the command succeeds' 0 "$status"
+          status=0; $CLUSTER sh -c 'exit 7' || status=$?
+          check 'the command fails' 7 "$status"
+          run 'exit 0'
+          check 'it leaves a process on a node' 0 "$status"
+          killed TERM
+          check 'the script gets SIGTERM' 143 "$status"
+          killed KILL
+          check 'the script gets SIGKILL' 137 "$status"
