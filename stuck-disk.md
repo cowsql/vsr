@@ -323,13 +323,21 @@ check").
 - The called view's change (2.6) already removed the cut-off member from
   open/store-views-fill-log and rewrote `full_disk` `reads_case`: a member that
   can't read and hears nobody no longer drives views, so that case no longer
-  churns, and the record's "two short members" has no reproducing test. The
-  standing-aside change deletes the record if 2.1's ROOM rule and 2.2 close
-  what is left, and otherwise keeps that part and says why.
-- Section 3's change already narrowed open/store-failing-read-churns-views to
-  the core's part, and narrowed the "Known limits" of docs/design/io/store.md
-  to "a cold read that fails for longer than the view timeout holds the cold
-  loads, and upsets the whole group"; the standing-aside change closes both.
+  churns, and the record's "two short members" has no reproducing test.
+- As built, the standing-aside change deleted both open records. What stays is
+  a limit, not a disagreement: a member that can't checkpoint or read stores
+  one record per view the group moves to. Since views now stand while it waits,
+  that is bounded by the group's view changes. It is stated in the "Known
+  limits" of docs/design/io/store.md, io/store-room.md and io/store-format.md,
+  with no open record. The io/store.md bullet now reads: failing cold reads
+  hold cold loads; after the view timeout the member stands aside; the others
+  lead after one view change, and views stand.
+- As built, 2.2 also: client queries are not turned away (they propose
+  nothing); a linearizable read waiting for its NOOP keeps waiting (the NOOP
+  is declined, no BUSY); the 2.5 cap applies only while the peer's next entry
+  is neither cached nor loadable. `start_view_poll`'s aside guard is defensive:
+  no test bites it. docs/vsr-api.md's "Ownership and resource accounting" body
+  moved to docs/vsr-api-ownership.md to stay under 40 KiB.
 - Rejected, for the decisions' `Rejected:` lines:
   - Standing aside by moving to the next view: that needs a stored hard state,
     which a member that can't store doesn't have.
