@@ -82,7 +82,17 @@ it where the code shows it wrong. Shared names are in `contracts.md`.
   the batch record was open. Now that it is fixed, families merging after
   may widen make check's seeds or profiles, within its minute. Its slab
   doubles, with no draw, where it would carry no 64-byte command
-  (iocluster.md "A run").
+  (iocluster.md "A run"). After damage (683) merged, make check runs seeds
+  3, 11, 12 under profiles 2 and 663 (warm, extremes, partitions, disks,
+  network, damage), 26.6 s on one core (ASan).
+- **What the damage change corrected (683, on g):** I3 said a clean start
+  has `aside_files` 0, but io/store-open.md counts files earlier starts set
+  aside, so a member that recovered from damage and restarted cleanly
+  failed it; I3 now requires the store status's `damaged` NOT_DAMAGED, in
+  iocluster.md and the code. A removal drawn while flag 16 hangs path
+  records is dropped; a rotted member under a failing disk is restarted by
+  the base later (iocluster.md "Actions" 512). No product bug found; one
+  CORRUPT failure seen, after drawn damage.
 - **Unsynced directory** (harsh): src/io/store.c, the creation's
   `FILE_RENAME` completion moves to `CREATION_DIR_SYNC`. Put back: it calls
   `creation_done` at once, skipping the directory's FSYNC. Found by I3 when a

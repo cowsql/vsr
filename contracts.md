@@ -68,6 +68,9 @@ struct ioc_run {
     struct iow_group group;
     struct ioc_member member[IOW_NODES]; /* Index i is node i, replica i+1. */
     bool ending; /* The end phase has begun: nothing draws a fault. */
+    /* Set by the damage family's configure (683, on g): ioc_restart calls
+     * it between iow_restart and the attach. NULL: none. */
+    void (*restarting)(uint32_t index);
 };
 
 extern struct ioc_run ioc;
@@ -95,6 +98,9 @@ void ioc_mark_damage(uint32_t index);
  * values back to them at its stop. Hangs (vsr_sim_disk_hang_ops) are the
  * disk family's alone. */
 void ioc_node_disk(uint32_t index);
+/* Whether the disk family now fails node `index`'s disk (on g): the base
+ * leaves a failed replica down while it does, and restarts it later. */
+bool ioc_disk_fails(uint32_t index);
 
 struct ioc_family {
     const char *name;
