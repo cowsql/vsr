@@ -193,7 +193,8 @@ ready-made loop built from them (decisions/ready-made-loop). One iteration:
            // pending), receives and accepts re-armed, descriptors
            // installed (FILES_UPDATE), freed slabs provided (one PROVIDE
            // record); returns the earliest engine deadline, or now
-           // when the records filled the batch
+           // when the records filled the batch or a stream waits for
+           // nothing but the next poll
    the caller appends its records; deadline = min(deadline, the caller's)
 
    ── 4. block once ─────────────────────────────────────────────────────

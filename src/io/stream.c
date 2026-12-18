@@ -867,6 +867,29 @@ static void stream_drive(struct vsr_io *io, struct vsr_io_stream *stream)
     source_written(io, stream);
 }
 
+/* An ending stream for which neither the caller nor the kernel owes anything
+ * more: only its WRITTEN ops can still stand before its END op. */
+static bool stream_settled(const struct vsr_io *io,
+                           const struct vsr_io_stream *stream)
+{
+    if (stream->state != VSR_IO_STREAM_ENDING || stream->units_used != 0 ||
+        stream->serve_op != 0) {
+        return false;
+    }
+    if (stream->direction == VSR_IO_INBOUND && !stream->end_sent &&
+        !stream->link_gone) {
+        return false; /* The END frame is still to queue (EBUSY). */
+    }
+    return link_quiet(io, stream);
+}
+
+/* A source whose END op is out, waiting for the requester's close. */
+static bool stream_lingers(const struct vsr_io_stream *stream)
+{
+    return stream->ended && stream->direction == VSR_IO_INBOUND &&
+           !stream->link_gone;
+}
+
 /* Poll only: a stream with nothing outstanding emits its END op and is
  * released. The requester closed its link at the END frame; the source
  * lingers on its link until the requester's close reaches it (a source
@@ -874,15 +897,7 @@ static void stream_drive(struct vsr_io *io, struct vsr_io_stream *stream)
  * link) or the inactivity timer closes it. */
 static void stream_finish(struct vsr_io *io, struct vsr_io_stream *stream)
 {
-    if (stream->state != VSR_IO_STREAM_ENDING || stream->units_used != 0 ||
-        stream->writes_count != 0 || stream->serve_op != 0) {
-        return;
-    }
-    if (stream->direction == VSR_IO_INBOUND && !stream->end_sent &&
-        !stream->link_gone) {
-        return; /* The END frame is still to queue (EBUSY). */
-    }
-    if (!link_quiet(io, stream)) {
+    if (!stream_settled(io, stream) || stream->writes_count != 0) {
         return;
     }
     if (!stream->ended) {
@@ -892,8 +907,8 @@ static void stream_finish(struct vsr_io *io, struct vsr_io_stream *stream)
         }
         stream->ended = 1;
     }
-    if (stream->direction == VSR_IO_INBOUND && !stream->link_gone) {
-        return; /* Lingering for the requester's close. */
+    if (stream_lingers(stream)) {
+        return;
     }
     drop_link(io, stream, 0);
     stream_free(io, stream);
@@ -1448,6 +1463,20 @@ void vsr_io_streams_poll(struct vsr_io *io, uint64_t now)
         stream_drive(io, stream);
         stream_finish(io, stream);
     }
+}
+
+bool vsr_io_streams_poll_due(const struct vsr_io *io)
+{
+    for (uint32_t i = 0; i < io->streams.count; ++i) {
+        const struct vsr_io_stream *stream = &io->streams.streams[i];
+
+        /* A settled stream's writes are all chunked, with no unit left: the
+         * poll emits their WRITTEN ops, then the END op. */
+        if (stream_settled(io, stream) && !stream_lingers(stream)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void vsr_io_streams_prepare(struct vsr_io *io, struct vsr_io_sqe *sqes,

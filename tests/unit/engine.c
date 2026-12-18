@@ -40,7 +40,7 @@
  * and a STOP meanwhile too, and poll flags, the INSTALL of a recovered
  * checkpoint before its row, a three-replica group committing,
  * capture and fetch, streams and their timers, prepare's order, capacity
- * and deadline, stale and duplicate
+ * and deadline, a close that finds a stream dialing, stale and duplicate
  * completions, EXTERNAL handshakes, vsr_io_run, redials, a view change
  * and a replicated replica's interval flush. tests/unit/engine_tables
  * covers the metadata layout, the reserves and the minimum-slab
@@ -4841,7 +4841,11 @@ static void test_run_environment(void)
 
 /* The refused hook over a node with one stream: of two STREAM_OPENs in one
  * step, the second finds no free stream and reaches the hook with ELIMIT,
- * then is dropped and counted. A NULL hook drops and counts it alike. */
+ * then is dropped and counted. A NULL hook drops and counts it alike. The
+ * next step closes the engine while the first one's stream still dials: no
+ * record or deadline of the stream's is left to wake the loop, which must
+ * still end it and return. */
+#define REFUSING_STEPS 1000u /* Far more than the run takes. */
 struct refusing {
     struct node *n;
     struct vsr_io_stream_open open;
@@ -4861,6 +4865,7 @@ static uint32_t refusing_step(void *ctx, const struct vsr_io_op *ops,
     for (uint32_t i = 0; i < count; ++i) {
         app_op(r->n, &ops[i]);
     }
+    CHECK(r->steps < REFUSING_STEPS);
     if (++r->steps == 1) {
         CHECK(capacity >= 2);
         for (uint32_t i = 0; i < 2; ++i) {
@@ -4872,10 +4877,10 @@ static uint32_t refusing_step(void *ctx, const struct vsr_io_op *ops,
         }
         return 2;
     }
-    /* The opened stream ends first (its node has no engine), so that the
-     * close finds nothing in flight. */
-    if (!r->closing && r->n->stream_ends > 0) {
+    if (!r->closing) {
         r->closing = true;
+        CHECK(r->n->io->streams.active == 1 && r->n->stream_ends == 0);
+        CHECK(r->n->io->streams.streams[0].state == VSR_IO_STREAM_DIALING);
         CHECK(PURE(r->n, vsr_io_close(r->n->io)) == VSR_OK);
     }
     return 0;
@@ -4929,11 +4934,103 @@ static void test_run_refused_hook(void)
         } else {
             CHECK(r.refused == 0);
         }
+        CHECK(n->stream_ends == 1);
+        CHECK(n->stream_end_status == VSR_IO_CANCELLED);
+        CHECK(n->stream_end_bytes == 0);
         CHECK(node_closed(n));
         CHECK(vsr_io_deinit(n->io) == VSR_OK);
         n->open = false;
         world_close();
     }
+}
+
+/* prepare's deadline for a caller with its own loop: the engine's own while a
+ * stream dials, the engine's time once a close made after the poll left the
+ * stream nothing to wait for but the next poll, and the engine's own again (here
+ * none) once that poll ended it. */
+static void test_close_deadline(void)
+{
+    static const unsigned char request[] = "close";
+    struct vsr_io_options options;
+    struct vsr_io_address address;
+    struct vsr_io_stream_open open;
+    struct vsr_io_event event;
+    struct vsr_io_sqe sqes[BATCH];
+    struct vsr_io_op ops[OPS];
+    struct node *n;
+    uint32_t count = 0;
+    uint32_t flags = 0;
+    uint64_t deadline = 0;
+    uint64_t own;
+    uint64_t now;
+
+    world_open(2, 59);
+    options = engine_options(&world.node[0]);
+    options.listen_count = 0;
+    n = node_open_with(0, &options);
+    address = node_address(1);
+    CHECK(PURE(n, vsr_io_node_set(n->io, 2, &address)) == VSR_OK);
+    now = n->ex.ops->now(n->ex.ctx);
+    /* No stream: no deadline, nothing to come back for. */
+    CHECK(PURE(n, vsr_io_poll(n->io, now, ops, OPS, &count, &flags)) == VSR_OK);
+    CHECK(count == 0 && flags == 0);
+    CHECK(PURE(n, vsr_io_prepare(n->io, now, sqes, BATCH, &count, &deadline)) ==
+          VSR_OK);
+    CHECK(count < BATCH && deadline == VSR_NO_DEADLINE);
+    CHECK(n->ex.ops->submit_and_wait(n->ex.ctx, sqes, count, NULL, 0, 0, 0) ==
+          0);
+    /* A stream that dials: its inactivity timer. */
+    memset(&open, 0, sizeof(open));
+    open.node = 2;
+    open.request.data = request;
+    open.request.size = sizeof(request);
+    memset(&event, 0, sizeof(event));
+    event.kind = VSR_IO_EVENT_STREAM_OPEN;
+    event.event.id = 21;
+    event.event.data = &open;
+    event.event.lease = 1;
+    CHECK(PURE(n, vsr_io_submit(n->io, &event, 1, &count)) == VSR_OK);
+    CHECK(PURE(n, vsr_io_poll(n->io, now, ops, OPS, &count, &flags)) == VSR_OK);
+    CHECK(count == 0 && flags == 0);
+    own = now + options.handshake_timeout_ns;
+    CHECK(PURE(n, vsr_io_prepare(n->io, now, sqes, BATCH, &count, &deadline)) ==
+          VSR_OK);
+    CHECK(count > 0 && count < BATCH && deadline == own);
+    CHECK(n->ex.ops->submit_and_wait(n->ex.ctx, sqes, count, NULL, 0, 0, 0) ==
+          0);
+    /* Its node runs no engine: it ends, and its records with it. */
+    CHECK(run_until(stream_ended, n, 100000));
+    run_for(MS);
+    CHECK(n->stream_ends == 1 && n->io->streams.active == 0);
+    CHECK(n->io->slots.free_count == n->io->slots.count);
+    /* The next one is closed after the poll, before any record of its dial. */
+    now = n->ex.ops->now(n->ex.ctx);
+    event.event.id = 22;
+    CHECK(PURE(n, vsr_io_submit(n->io, &event, 1, &count)) == VSR_OK);
+    CHECK(PURE(n, vsr_io_poll(n->io, now, ops, OPS, &count, &flags)) == VSR_OK);
+    CHECK(count == 0 && flags == 0);
+    CHECK(PURE(n, vsr_io_close(n->io)) == VSR_OK);
+    CHECK(n->io->streams.active == 1);
+    CHECK(vsr_io_deadlines_earliest(&n->io->deadlines) == VSR_NO_DEADLINE);
+    now += MS;
+    CHECK(PURE(n, vsr_io_prepare(n->io, now, sqes, BATCH, &count, &deadline)) ==
+          VSR_OK);
+    CHECK(count == 0 && deadline == now);
+    CHECK(!node_closed(n));
+    /* The poll it asks for ends the stream, once, and closes the engine. */
+    CHECK(PURE(n, vsr_io_poll(n->io, now, ops, OPS, &count, &flags)) == VSR_OK);
+    CHECK(count == 1 && ops[0].kind == VSR_IO_OP_STREAM_END);
+    app_op(n, &ops[0]);
+    CHECK(n->stream_ends == 2 && n->stream_end_status == VSR_IO_CANCELLED);
+    CHECK(node_closed(n));
+    CHECK(PURE(n, vsr_io_poll(n->io, now, ops, OPS, &count, &flags)) == VSR_OK);
+    CHECK(count == 0 && flags == 0);
+    CHECK(PURE(n, vsr_io_prepare(n->io, now, sqes, BATCH, &count, &deadline)) ==
+          VSR_OK);
+    CHECK(count == 0 && deadline == VSR_NO_DEADLINE);
+    CHECK(vsr_io_deinit(n->io) == VSR_OK);
+    n->open = false;
+    world_close();
 }
 
 /* -------------------------------------------------------------------------
@@ -4973,7 +5070,8 @@ static void test_small_ring(void)
  * sides RETRY at the inactivity timer (the STREAM deadline dispatched by
  * the poll); a requester's DATA op the caller holds keeps the stream, and
  * so the closing engine, alive until it is completed (the engine is not
- * closed while a stream is active). */
+ * closed while a stream is active). Neither it nor a source that lingers
+ * makes prepare's deadline now, which would spin the loop. */
 static void test_stream_timers(void)
 {
     struct node *a;
@@ -4983,6 +5081,9 @@ static void test_stream_timers(void)
     struct vsr_io_stream_open open;
     struct vsr_io_stream_write write;
     struct vsr_span span;
+    struct vsr_io_sqe sqes[BATCH];
+    uint32_t count = 0;
+    uint64_t deadline = 0;
     static const unsigned char request[] = "timer";
 
     world_open(2, 19);
@@ -5050,6 +5151,17 @@ static void test_stream_timers(void)
     event.kind = VSR_IO_EVENT_STREAM_CLOSE;
     event.event.id = b->served_handle;
     queue_event(b, &event);
+    /* The source alone runs: its END op is out, and it lingers on its link
+     * until the requester, which has not read the END, closes it. Only its
+     * inactivity timer is due: the loop may block. */
+    for (uint32_t i = 0; i < 1000 && b->stream_ends == 0; ++i) {
+        iterate(b);
+        (void)vsr_sim_advance(world.sim);
+    }
+    CHECK(b->stream_ends == 1 && b->io->streams.active == 1);
+    CHECK(PURE(b, vsr_io_prepare(b->io, b->io->now, sqes, BATCH, &count,
+                                 &deadline)) == VSR_OK);
+    CHECK(count == 0 && deadline > b->io->now && deadline != VSR_NO_DEADLINE);
     for (uint32_t i = 0; i < 100000 && a->held_data_count == 0; ++i) {
         CHECK(run_round());
     }
@@ -5058,6 +5170,10 @@ static void test_stream_timers(void)
     run_for(500 * MS);
     CHECK(!node_closed(a));
     CHECK(a->io->streams.active == 1);
+    /* It waits for its caller, not for a poll: the loop may block. */
+    CHECK(PURE(a, vsr_io_prepare(a->io, a->io->now, sqes, BATCH, &count,
+                                 &deadline)) == VSR_OK);
+    CHECK(count == 0 && deadline == VSR_NO_DEADLINE);
     /* The caller completes its DATA op: the stream ends, the engine
      * closes. */
     memset(&event, 0, sizeof(event));
@@ -5373,6 +5489,7 @@ int main(int argc, char **argv)
     RUN(test_run_prefix);
     RUN(test_run_environment);
     RUN(test_run_refused_hook);
+    RUN(test_close_deadline);
     RUN(test_small_ring);
     RUN(test_stream_timers);
     RUN(test_redial);
