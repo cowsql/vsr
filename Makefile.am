@@ -67,7 +67,7 @@ UNIT_TESTS += tests/unit/crc32c tests/unit/cursor tests/unit/codec \
   tests/unit/pool tests/unit/slots tests/unit/deadline tests/unit/client \
   tests/unit/uring_translate tests/unit/sim_world tests/unit/engine_tables \
   tests/unit/faulty_executor tests/unit/link tests/unit/store tests/unit/stream \
-  tests/unit/snapshot tests/unit/engine
+  tests/unit/snapshot tests/unit/engine tests/unit/linearize
 INTEGRATION_TESTS = tests/integration/replication tests/integration/normal_contract \
   tests/integration/reads tests/integration/checkpoints tests/integration/epochs
 INTEGRATION_TESTS += tests/integration/lifecycle tests/integration/transitions \
@@ -82,7 +82,7 @@ INTEGRATION_TESTS += tests/integration/engine tests/integration/streams \
   tests/integration/snapshots tests/integration/crash_points \
   tests/integration/restart tests/integration/uring_faults \
   tests/integration/log_room tests/integration/full_disk \
-  tests/integration/kernel_refusals
+  tests/integration/kernel_refusals tests/integration/kv_world
 REGRESSION_TESTS = tests/regression/trim_resend \
   tests/regression/recovery_coverage tests/regression/transfer_anchor \
   tests/regression/witness_prefix tests/regression/boundary_from_view_change \
@@ -103,7 +103,8 @@ REGRESSION_TESTS = tests/regression/trim_resend \
   tests/regression/witness_stale_anchor \
   tests/regression/restart_without_refill tests/regression/called_view \
   tests/regression/waiting_status tests/regression/stuck_disk \
-  tests/regression/primary_store_bytes
+  tests/regression/primary_store_bytes \
+  tests/regression/matching_retry_after_eviction
 FUZZY_TESTS = tests/fuzzy/cluster tests/fuzzy/cluster_extended \
   tests/fuzzy/cluster_late_votes tests/fuzzy/cluster_late_membership \
   tests/fuzzy/cluster_room tests/fuzzy/iocluster
@@ -168,6 +169,8 @@ tests_unit_stream_SOURCES = tests/unit/stream.c tests/lib/random.c tests/lib/ran
 tests_unit_stream_LDADD = $(LIBVSR)
 tests_unit_snapshot_SOURCES = tests/unit/snapshot.c tests/lib/random.c tests/lib/random.h
 tests_unit_snapshot_LDADD = $(LIBVSR)
+tests_unit_linearize_SOURCES = tests/unit/linearize.c tests/lib/linearize.c \
+  tests/lib/linearize.h tests/lib/random.c tests/lib/random.h
 tests_integration_uring_smoke_SOURCES = tests/integration/uring_smoke.c
 tests_integration_uring_smoke_LDADD = $(LIBVSR)
 tests_integration_uring_smoke_CFLAGS = $(AM_CFLAGS) -pthread
@@ -209,6 +212,9 @@ tests_integration_uring_faults_LDADD = $(LIBVSR)
 tests_integration_kernel_refusals_SOURCES = \
   tests/integration/kernel_refusals.c $(IO_WORLD)
 tests_integration_kernel_refusals_LDADD = $(LIBVSR)
+tests_integration_kv_world_SOURCES = tests/integration/kv_world.c $(IO_WORLD) \
+  examples/kv.c examples/kv.h
+tests_integration_kv_world_LDADD = $(LIBVSR)
 tests_integration_replication_SOURCES = tests/integration/replication.c \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
@@ -304,6 +310,11 @@ tests_regression_lagging_reload_SOURCES = tests/regression/lagging_reload.c \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
 tests_regression_lagging_reload_LDADD = $(LIBVSR)
+tests_regression_matching_retry_after_eviction_SOURCES = \
+  tests/regression/matching_retry_after_eviction.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_matching_retry_after_eviction_LDADD = $(LIBVSR)
 tests_regression_load_across_epochs_SOURCES = \
   tests/regression/load_across_epochs.c \
   tests/lib/memory.c tests/lib/memory.h \
@@ -461,12 +472,16 @@ tests_fuzzy_cluster_room_CPPFLAGS = $(AM_CPPFLAGS) \
   -DCLUSTER_DEFAULT_COUNT=16 -DCLUSTER_DEFAULT_PROFILE=861
 tests_fuzzy_cluster_room_LDADD = $(LIBVSR)
 # The seeded I/O scheduler (docs/design/iocluster.md): one file per family of
-# faults behind iocluster.h. Without arguments, seeds 3, 11 and 12 of
-# profiles 2 and 1695 (1, 2, 4, 8, 16, 128, 512 and 1024), 200 actions each.
+# faults behind iocluster.h, and one of client programs that run examples/kv.c
+# and check it with tests/lib/linearize. Without arguments, seeds 3, 11 and 12
+# of profiles 2, 260 (4 and 256) and 1951 (1, 2, 4, 8, 16, 128, 256, 512 and
+# 1024), 200 actions each.
 tests_fuzzy_iocluster_SOURCES = tests/fuzzy/iocluster.c \
   tests/fuzzy/iocluster.h tests/fuzzy/iocluster_network.c \
   tests/fuzzy/iocluster_harsh.c tests/fuzzy/iocluster_disks.c \
-  tests/fuzzy/iocluster_damage.c tests/fuzzy/iocluster_kernel.c $(IO_WORLD)
+  tests/fuzzy/iocluster_damage.c tests/fuzzy/iocluster_kernel.c \
+  tests/fuzzy/iocluster_clients.c examples/kv.c examples/kv.h \
+  tests/lib/linearize.c tests/lib/linearize.h $(IO_WORLD)
 tests_fuzzy_iocluster_LDADD = $(LIBVSR)
 EXTRA_PROGRAMS = tests/benchmark/core
 tests_benchmark_core_SOURCES = tests/benchmark/core.c \

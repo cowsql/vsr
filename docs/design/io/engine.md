@@ -683,6 +683,9 @@ finds nothing new.
   (open/engine-stopped-queued-events).
 - No test reaches the skip after a blocked MESSAGE
   (open/test-engine-input-blocked-skip).
+- A COMPLETE that waits in the ready-made loop's array behind a request the
+  engine can't take is not offered to it
+  (open/run-loop-completion-behind-requests).
 - No public atomic-publish helper (open/engine-atomic-publish-helper), and
   no tuning for the motivating SQLite application
   (open/engine-sqlite-tuning).

@@ -348,6 +348,10 @@ static void disk_stop(void)
     memset(after, 0, sizeof(after));
 }
 
-const struct ioc_family ioc_disks = {"disks",     IOC_DISKS, disk_configure,
-                                     disk_weight, disk_act,  disk_tick,
-                                     disk_stop};
+const struct ioc_family ioc_disks = {.name = "disks",
+                                     .flag = IOC_DISKS,
+                                     .configure = disk_configure,
+                                     .weight = disk_weight,
+                                     .act = disk_act,
+                                     .tick = disk_tick,
+                                     .stop = disk_stop};

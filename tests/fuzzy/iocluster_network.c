@@ -142,9 +142,12 @@ static void partitions_stop(void)
     ioc_trace("partition: healed at the end");
 }
 
-const struct ioc_family ioc_partitions = {
-    "partitions",   IOC_PARTITIONS, partitions_configure, partitions_weight,
-    partitions_act, NULL,           partitions_stop};
+const struct ioc_family ioc_partitions = {.name = "partitions",
+                                          .flag = IOC_PARTITIONS,
+                                          .configure = partitions_configure,
+                                          .weight = partitions_weight,
+                                          .act = partitions_act,
+                                          .stop = partitions_stop};
 
 /* -------------------------------------------------------------------------
  * Flag 128: network faults
@@ -231,6 +234,9 @@ static void network_stop(void)
     ioc_trace("network: faults none at the end");
 }
 
-const struct ioc_family ioc_network = {
-    "network",   IOC_NETWORK, network_configure, network_weight,
-    network_act, NULL,        network_stop};
+const struct ioc_family ioc_network = {.name = "network",
+                                       .flag = IOC_NETWORK,
+                                       .configure = network_configure,
+                                       .weight = network_weight,
+                                       .act = network_act,
+                                       .stop = network_stop};

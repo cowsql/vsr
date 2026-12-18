@@ -207,7 +207,10 @@ static void kernel_stop(void)
               totals.refused);
 }
 
-const struct ioc_family ioc_kernel = {
-    "kernel",   IOC_KERNEL,  kernel_configure, kernel_weight,
-    kernel_act, kernel_tick, kernel_stop,
-};
+const struct ioc_family ioc_kernel = {.name = "kernel",
+                                      .flag = IOC_KERNEL,
+                                      .configure = kernel_configure,
+                                      .weight = kernel_weight,
+                                      .act = kernel_act,
+                                      .tick = kernel_tick,
+                                      .stop = kernel_stop};

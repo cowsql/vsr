@@ -24,8 +24,10 @@ the call returns `AGAIN` while the forwarded ring has no room for it, and
 
 Why: The core accepts a COMPLETE only for an op it emitted, so the
 priority ring's bound is the core's own: a caller within the core's
-contract never finds it full, and a completion is never stuck behind
-requests. Queuing completions behind a caller's burst of requests would
+contract never finds it full, and a completion the engine has taken is never
+stuck behind requests. One still in the caller's own array can be, since a
+call takes a prefix of it (open/run-loop-completion-behind-requests).
+Queuing completions behind a caller's burst of requests would
 stall the core's pipeline while its budget is spent on the burst.
 The module copies the
 caller's checkpoint during the call, so holding the lease further would

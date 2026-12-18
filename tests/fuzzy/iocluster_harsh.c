@@ -288,5 +288,8 @@ static void harsh_configure(void)
                ioc.faults.disk.unsynced_keep_ppm);
 }
 
-const struct ioc_family ioc_harsh = {
-    "harsh", IOC_HARSH, harsh_configure, harsh_weight, harsh_act, NULL, NULL};
+const struct ioc_family ioc_harsh = {.name = "harsh",
+                                     .flag = IOC_HARSH,
+                                     .configure = harsh_configure,
+                                     .weight = harsh_weight,
+                                     .act = harsh_act};

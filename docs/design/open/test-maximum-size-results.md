@@ -10,8 +10,8 @@ completion backpressure. The planner's reservation of
 
 - without an application, `application_apply` in
   `tests/lib/memory_cluster.c` returns no result data;
-- the one application plugged into it, the key-value store of
-  `examples/kv.c`, returns short strings;
+- the one application plugged into it, and into `tests/lib/io_world.c`, the
+  key-value store of `examples/kv.c`, returns short strings;
 - the digest application of `tests/lib/io_world.c` returns an 8-byte
   digest under a 64-byte `result_bytes`.
 
