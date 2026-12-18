@@ -101,7 +101,7 @@ REGRESSION_TESTS = tests/regression/trim_resend \
   tests/regression/stuck_backup_messages \
   tests/regression/witness_stale_anchor \
   tests/regression/restart_without_refill tests/regression/called_view \
-  tests/regression/waiting_status
+  tests/regression/waiting_status tests/regression/stuck_disk
 FUZZY_TESTS = tests/fuzzy/cluster tests/fuzzy/cluster_extended \
   tests/fuzzy/cluster_late_votes tests/fuzzy/cluster_late_membership \
   tests/fuzzy/cluster_room
@@ -331,6 +331,10 @@ tests_regression_called_view_SOURCES = tests/regression/called_view.c \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
 tests_regression_called_view_LDADD = $(LIBVSR)
+tests_regression_stuck_disk_SOURCES = tests/regression/stuck_disk.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_stuck_disk_LDADD = $(LIBVSR)
 tests_regression_recovery_before_boundary_SOURCES = \
   tests/regression/recovery_before_boundary.c \
   tests/lib/memory.c tests/lib/memory.h \

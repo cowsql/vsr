@@ -463,6 +463,9 @@ static void enter_next(void)
         break;
     }
     pump();
+    /* P told the client BUSY while its commitment waited for a quorum
+     * (decisions/stuck-disk-stands-aside), so the client asks again. */
+    write_text(P, 60, "PRECIOUS");
     CHECK(answered(P, 60));
     CHECK(holds(mem_node_history(g.nodes[P], write), "PRECIOUS"));
 

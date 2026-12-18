@@ -474,15 +474,21 @@ static uint64_t submit(uint32_t at, uint64_t client, uint64_t number)
     return ask(at, client, number, VSR_REQUEST_COMMAND, &body);
 }
 
-static bool executed(uint32_t at, uint64_t route)
+/* The status the route was answered with, or UINT32_MAX. */
+static uint32_t answer(uint32_t at, uint64_t route)
 {
     for (size_t i = mem_node_replies(g.nodes[at]); i > 0; i--) {
         uint64_t found;
         const struct vsr_reply *r = mem_node_reply(g.nodes[at], i - 1, &found);
         if (found == route)
-            return r->status == VSR_REPLY_OK;
+            return r->status;
     }
-    return false;
+    return UINT32_MAX;
+}
+
+static bool executed(uint32_t at, uint64_t route)
+{
+    return answer(at, route) == VSR_REPLY_OK;
 }
 
 /* Each write is the only one of its client. */
@@ -1190,7 +1196,9 @@ static void settle(void)
     CHECK(settled());
 }
 
-/* So many requests of eight clients, each answered. */
+/* So many requests of eight clients, each answered. A client asks again when
+ * it is told BUSY, as a primary whose commitment waits for a quorum tells it
+ * (decisions/stuck-disk-stands-aside). */
 static void serve(uint64_t *number, uint32_t count)
 {
     for (uint32_t done = 0; done < count; done += 8, ++*number) {
@@ -1204,6 +1212,10 @@ static void serve(uint64_t *number, uint32_t count)
         for (uint64_t client = 0; client < 8; client++) {
             uint32_t ticks = 0;
             while (!executed(at, routes[client])) {
+                if (answer(at, routes[client]) == VSR_REPLY_BUSY) {
+                    routes[client] = submit(at, client, *number);
+                    CHECK(routes[client] != 0);
+                }
                 CHECK(++ticks < 400);
                 run(1);
             }

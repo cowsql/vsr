@@ -1,7 +1,7 @@
 # Core overview
 
 Covers: `include/vsr.h`, `src/core.c`, `src/internal.h`, `src/owned.c`, `src/objects.c`, `src/objects.h`, `src/checked.c`, `src/checked.h`, `src/extension.c`, `src/extension.h`, `src/shapes.h`
-Contract: `include/vsr.h`; docs/design/model.md "Deterministic execution", "Memory, scheduling, and failure"; docs/vsr-api.md "Initialization", "Driving the core", "Ownership and resource accounting", "Application operations and failures"; docs/protocol.md "Authority and quorums"
+Contract: `include/vsr.h`; docs/design/model.md "Deterministic execution", "Memory, scheduling, and failure"; docs/vsr-api.md "Initialization", "Driving the core", "Application operations and failures"; docs/vsr-api-ownership.md; docs/protocol.md "Authority and quorums"
 Tests: `tests/unit/runtime.c`, `tests/unit/layout.c`, `tests/unit/descriptors.c`, `tests/unit/objects.c`, `tests/unit/checked.c`, `tests/fuzzy/checked.c`, `tests/integration/api_contract.c`, `tests/integration/lifecycle.c`, `tests/integration/failures.c`, `tests/integration/header.c`, `tests/regression/pressure_reload.c`, `tests/regression/api_init_out.c`
 
 ## Purpose
