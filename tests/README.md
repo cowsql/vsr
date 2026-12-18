@@ -222,9 +222,9 @@ it doesn't take is refused with exit status 2. From a build directory:
 ```
 
 Without arguments it runs what `make check` runs: seeds 1, 3, 12 and 14
-under profile 0, then under profile 141 (warm start, partitions, harsh
-crashes and network faults), 200 actions each. Seeds 4, 6, 10, 11 and 13
-fail I4 under every profile
+under profile 0, then under profile 157 (warm start, partitions, harsh
+crashes, disks and network faults), 200 actions each, within a minute on one
+core. Seeds 4, 6, 10, 11 and 13 fail I4 under every profile
 (`docs/design/open/core-store-batch-exceeds-record.md`), as does any seed
 whose header shows `batch` times `command` above `message`. One seed's trace
 is the same, byte for byte, at every run.
@@ -246,3 +246,10 @@ before the first checkpoint, the crash loses the log's name, and its next
 recovery finds no log. Under profile 9 it fails no seed from 1 to 200 (60
 fail only I4, above): the warm start's checkpoint flushes every store's
 directory before the first crash, and no log is made again.
+
+A failed flush whose bytes are not written again
+(`docs/design/decisions/failed-flush-writes-again.md`), put back in
+`rewind_try` of `src/io/store.c` by leaving `issued` where it was, fails
+seed 1 of profile 17, 200 actions, the first seed tried: I3, a member whose
+flushes failed under flag 16 and that was crashed once the fault ended
+recovers transaction 0 of at least 273, with 2 files set aside.

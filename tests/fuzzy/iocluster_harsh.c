@@ -109,9 +109,24 @@ static uint32_t candidates(uint32_t *crashable, uint32_t *aimed,
     return count;
 }
 
+/* Whether the disk family (flag 16) holds the member's disk full or failing:
+ * a crash ends a hang, but not these, which a crashed member leaves only at
+ * that family's next tick, before it can be started again. */
+static bool disk_faulted(uint32_t index)
+{
+    const struct vsr_sim_disk_faults *disk = &ioc.member[index].disk;
+    const struct vsr_sim_disk_faults *world = &ioc.faults.disk;
+
+    return disk->capacity_bytes != world->capacity_bytes ||
+           disk->error_ppm != world->error_ppm ||
+           disk->error_ops != world->error_ops ||
+           disk->enospc_ppm != world->enospc_ppm;
+}
+
 /* Under VSR_DURABLE, every member may go down at once when no more than f of
  * them would owe a recovery afterwards: those that owe one already and those
- * whose store was never READY. */
+ * whose store was never READY; and when no disk is full or failing, since
+ * every member starts again in the same action. */
 static bool outage_allowed(void)
 {
     uint32_t owing = 0;
@@ -126,6 +141,9 @@ static bool outage_allowed(void)
             m->ready_once ||
             (ioc_up(i) && m->app->replica->store.state == VSR_IO_STORE_READY);
 
+        if (disk_faulted(i)) {
+            return false;
+        }
         up += ioc_up(i) ? 1u : 0u;
         owing += m->owes || (ioc_up(i) && !ready) ? 1u : 0u;
     }
