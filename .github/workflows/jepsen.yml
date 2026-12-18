@@ -210,7 +210,7 @@ jobs:
           i=0
           while [ $i -lt 400 ]; do
             tests/jepsen/cluster sleep 98765 2>/dev/null &
-            sleep "0.$(printf %04d $((i * 3)))"
+            sleep "0.$(printf %04d $((i * 5)))"
             kill -KILL $!
             i=$((i + 1))
           done
@@ -218,6 +218,8 @@ jobs:
           END
           sudo lsns -n -o NS -t pid | sort >"$RUNNER_TEMP/b"
           $as sh "$RUNNER_TEMP/early" 2>/dev/null
-          sleep 3
-          sudo lsns -n -o NS -t pid | sort | diff "$RUNNER_TEMP/b" - && echo clean
-          pgrep -af 'sleep 98765|cluster' && exit 1 || echo "no process"
+          if timeout 20 sh -c 'until sudo lsns -n -o NS -t pid | sort | cmp -s "$0" - && ! pgrep "^sleep$" >/dev/null; do sleep 0.1; done' "$RUNNER_TEMP/b"; then
+            echo clean
+          else
+            sudo lsns -t pid; pgrep -af sleep; exit 1
+          fi
