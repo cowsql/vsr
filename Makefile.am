@@ -102,7 +102,8 @@ REGRESSION_TESTS = tests/regression/trim_resend \
   tests/regression/stuck_backup_messages \
   tests/regression/witness_stale_anchor \
   tests/regression/restart_without_refill tests/regression/called_view \
-  tests/regression/waiting_status tests/regression/stuck_disk
+  tests/regression/waiting_status tests/regression/stuck_disk \
+  tests/regression/primary_store_bytes
 FUZZY_TESTS = tests/fuzzy/cluster tests/fuzzy/cluster_extended \
   tests/fuzzy/cluster_late_votes tests/fuzzy/cluster_late_membership \
   tests/fuzzy/cluster_room tests/fuzzy/iocluster
@@ -417,6 +418,11 @@ tests_regression_handoff_refuses_discovery_SOURCES = \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
 tests_regression_handoff_refuses_discovery_LDADD = $(LIBVSR)
+tests_regression_primary_store_bytes_SOURCES = \
+  tests/regression/primary_store_bytes.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_primary_store_bytes_LDADD = $(LIBVSR)
 tests_regression_compare_load_order_SOURCES = \
   tests/regression/compare_load_order.c $(IO_WORLD)
 tests_regression_compare_load_order_LDADD = $(LIBVSR)
