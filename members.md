@@ -119,14 +119,20 @@ changes for them:
   from, so its node is only cleared.
 - The base's clients send to replicas that `known` names. NEW_EPOCH is a reply
   they are allowed, and they send again after it.
+- Flag 8's aimed crash counts a log made by `VSR_START_JOIN` too: until the
+  learner publishes a checkpoint, only the log's own creation covers its name,
+  as after a `VSR_START_NEW`.
 - What a family keeps about a node (a file to remove at its next start, a crash
   to come) ends when the node is cleared.
 
 ## Engine sizes
 
 Under flag 32, `links` is 2 x 6 + `streams` with no spare (its draw is still
-made), `authorizations` 32, and the pool's share follows, which is at most the
-127 slabs of a group of five today.
+made, and its value dropped), `authorizations` 32, and the pool's share
+follows. At most 18 links, the figure of a group of five without its spare:
+the reserve plus 4 is then at most 127 slabs, within the 128 of the draw and of
+`io_world`'s payload bank. With the spare kept it would reach 135 and the draw
+would abort.
 
 ## Oracles
 
@@ -185,6 +191,11 @@ record has no iocluster replay yet, add the line.
 | Under `VSR_REPLICATED`, a member stays RECOVERING in a view above its group's | open/recovery-refuses-lower-view |
 | A member holds the whole history and waits in TRANSFERRING with entries unapplied | open/check-epoch-blocks-transfer is the same wait, with a CHECK_EPOCH, which no run sends: without one it is new |
 | A NORMAL member never takes an epoch it has learned | None: fixed by this goal (`vsr_protocol_normal` leaves the state alone while a descriptor waits, `tests/regression/fence_before_normal.c`) and its record deleted. A seed that shows it is new |
+
+One failure comes before any action: under flags 1 and 2 the warm start may
+wait for a checkpoint that an idle member defers for good
+(open/test-iocluster-warm-checkpoint-deferred). It is the test's defect, not the
+core's; its seed is replaced like the others.
 
 A learner stuck in INSTALLED (open/removed-donor-left-behind) is never ready and
 is cleared in the end; a removed replica that warms as a learner
