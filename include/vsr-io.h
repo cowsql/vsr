@@ -1241,6 +1241,8 @@ int vsr_io_attach(struct vsr_io *io,
  * keep driving the loop. The regions are the caller's again;
  * vsr_io_replica_core still returns the core, for vsr_deinit. */
 int vsr_io_detach(struct vsr_io_replica *replica);
+/* The core's status says what the replica waits for (its `waiting`, enum
+ * vsr_waiting), the store's the errno it waits out (its `waiting`). */
 void vsr_io_replica_status(const struct vsr_io_replica *replica,
                            struct vsr_status *core,
                            struct vsr_io_store_status *store);

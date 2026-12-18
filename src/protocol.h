@@ -83,7 +83,8 @@ struct vsr_transaction {
     uint64_t committed;
     uint64_t clients_through;
     uint64_t begin; /* retained log begin after TRIM/RESTORE; zero otherwise */
-    bool restores;  /* replaces the indexed client base (RESTORE) */
+    uint64_t emitted; /* now when published: VSR_WAITING_STORE dates it */
+    bool restores;    /* replaces the indexed client base (RESTORE) */
     bool completed;
 };
 
@@ -161,6 +162,15 @@ struct vsr_protocol {
     uint64_t history_generation;
     uint64_t results_through;
     uint64_t results_sequence;
+    /* VSR_WAITING_ROOM: since when entries_left has been 0, or a checkpoint
+     * was last published while it was (VSR_NO_DEADLINE while there is room),
+     * and whether a CAPTURE failed or a SNAPSHOT_SYNC ended RETRY since. */
+    uint64_t room_since;
+    /* VSR_WAITING_QUORUM: since when this NORMAL primary has held a stable
+     * entry above desired_commit, which was quorum_commit then and hasn't
+     * changed; VSR_NO_DEADLINE while it holds none or isn't such a primary. */
+    uint64_t quorum_since;
+    uint64_t quorum_commit;
     uint32_t self;
     uint32_t transaction_capacity;
     uint32_t results_count;
@@ -181,6 +191,7 @@ struct vsr_protocol {
     bool results_pending;
     bool replay;
     bool checkpoint_requested;
+    bool room_failed;
     bool stopped;
     void *checkpoint;
     void *reads;
@@ -230,5 +241,11 @@ bool vsr_protocol_entry_room(const struct vsr *v, uint32_t count);
 bool vsr_protocol_short(const struct vsr *v);
 /* Whether the primary is expected to send the entries past log_end again. */
 bool vsr_protocol_cut(const struct vsr *v);
+/* stuck-disk.md 2.1: STORE, LOAD or ROOM is set in v->status.waiting. */
+bool vsr_protocol_aside(const struct vsr *v);
+/* The checkpoint module reports a CAPTURE that failed or a SNAPSHOT_SYNC that
+ * ended RETRY, and each checkpoint it publishes, for VSR_WAITING_ROOM. */
+void vsr_protocol_checkpoint_failed(struct vsr *v);
+void vsr_protocol_checkpoint_published(struct vsr *v);
 
 #endif

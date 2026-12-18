@@ -233,6 +233,8 @@ int vsr_init(void *memory, size_t size, const struct vsr_options *options,
     v->lease_free_count = options->limits.input_leases;
     v->release_first = VSR_INDEX_NONE;
     v->release_last = VSR_INDEX_NONE;
+    v->load_first = VSR_INDEX_NONE;
+    v->load_last = VSR_INDEX_NONE;
     uint32_t *holds = (void *)(base + plan.holds);
     for (uint32_t i = 0; i < options->limits.operations; i++) {
         struct vsr_operation *operation = &v->operations[i];
@@ -396,6 +398,40 @@ void vsr_operation_publish(struct vsr *v, struct vsr_operation *operation)
         v->operations[v->operation_ready_last].next = operation->index;
     }
     v->operation_ready_last = operation->index;
+    if (operation->output.type == VSR_OP_LOAD) {
+        operation->emitted = v->now;
+        operation->loading = true;
+        operation->load_next = VSR_INDEX_NONE;
+        operation->load_prev = v->load_last;
+        if (v->load_last == VSR_INDEX_NONE) {
+            v->load_first = operation->index;
+        } else {
+            v->operations[v->load_last].load_next = operation->index;
+        }
+        v->load_last = operation->index;
+    }
+}
+
+static void unlist_load(struct vsr *v, struct vsr_operation *operation)
+{
+    if (operation->load_prev == VSR_INDEX_NONE) {
+        v->load_first = operation->load_next;
+    } else {
+        v->operations[operation->load_prev].load_next = operation->load_next;
+    }
+    if (operation->load_next == VSR_INDEX_NONE) {
+        v->load_last = operation->load_prev;
+    } else {
+        v->operations[operation->load_next].load_prev = operation->load_prev;
+    }
+    operation->loading = false;
+}
+
+uint64_t vsr_operation_oldest_load(const struct vsr *v)
+{
+    return v->load_first == VSR_INDEX_NONE
+               ? VSR_NO_DEADLINE
+               : v->operations[v->load_first].emitted;
 }
 
 static void unreserve_operation(struct vsr *v, struct vsr_operation *operation)
@@ -411,6 +447,9 @@ static void unreserve_operation(struct vsr *v, struct vsr_operation *operation)
 static void recycle_operation(struct vsr *v, struct vsr_operation *operation)
 {
     unreserve_operation(v, operation);
+    if (operation->loading) {
+        unlist_load(v, operation);
+    }
     for (uint32_t i = 0; i < operation->lease_count; i++) {
         vsr_lease_release(v, operation->leases[i]);
     }
@@ -797,6 +836,9 @@ static int admit_event(struct vsr *v, const struct vsr_event *event,
             quiesce(v);
         }
     } else if (event->type == VSR_EVENT_TIME) {
+        if (!v->time_set) {
+            v->origin = event->id;
+        }
         v->now = event->id;
         v->time_set = true;
         if (!terminal(v) && !v->protocol_quiesced) {
@@ -888,6 +930,7 @@ int vsr_step_many(struct vsr *v, const struct vsr_event *events, uint32_t count,
             if (result != VSR_OK) {
                 break;
             }
+            vsr_protocol_waiting(v);
             v->relief_pending = false;
             update->consumed++;
             continue;
@@ -896,7 +939,9 @@ int vsr_step_many(struct vsr *v, const struct vsr_event *events, uint32_t count,
             break;
         }
         budget--;
-        if (!vsr_protocol_poll(v)) {
+        const bool polled = vsr_protocol_poll(v);
+        vsr_protocol_waiting(v);
+        if (!polled) {
             /* Idle: no poll will consume a readable cache pin before the
              * blocked input is retried, so one may be released for it. */
             if (v->relief_pending) {
@@ -925,6 +970,7 @@ int vsr_step_many(struct vsr *v, const struct vsr_event *events, uint32_t count,
         update->flags |= VSR_UPDATE_MORE;
     }
     maybe_stopped(v);
+    vsr_protocol_waiting(v);
     if (v->state_changed ||
         observed_change(&before, before_phase, &v->status)) {
         update->flags |= VSR_UPDATE_STATE_CHANGED;

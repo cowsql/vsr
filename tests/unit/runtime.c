@@ -120,6 +120,11 @@ void vsr_protocol_stop(struct vsr *v)
     mock->stops++;
 }
 
+void vsr_protocol_waiting(struct vsr *v)
+{
+    (void)v; /* This double waits for nothing. */
+}
+
 struct fixture {
     struct vsr_member member;
     struct vsr_membership membership;
