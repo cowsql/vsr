@@ -222,7 +222,8 @@ it doesn't take is refused with exit status 2. From a build directory:
 ```
 
 Without arguments it runs what `make check` runs: seeds 1, 3, 12 and 14
-under profile 0, then under profile 1, 200 actions each. One seed's trace
+under profile 0, then under profile 133 (warm start, partitions and network
+faults), 200 actions each. One seed's trace
 is the same, byte for byte, at every run.
 
 The primary that applies nothing until every member was sent the commitment

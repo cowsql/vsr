@@ -52,11 +52,13 @@
 /* What make check runs: each of these seeds under each of these profiles,
  * IOC_DEFAULT_STEPS actions each. */
 static const uint64_t default_seeds[] = {1, 3, 12, 14};
-static const uint32_t default_profiles[] = {0, IOC_WARM};
+static const uint32_t default_profiles[] = {0, IOC_WARM | IOC_PARTITIONS |
+                                                   IOC_NETWORK};
 
 /* The families, in this order: base, partitions, network, harsh, disks,
  * damage, kernel, as each is built. */
-static const struct ioc_family *const families[] = {&ioc_base};
+static const struct ioc_family *const families[] = {&ioc_base, &ioc_partitions,
+                                                    &ioc_network};
 
 #define FAMILIES (sizeof(families) / sizeof(families[0]))
 

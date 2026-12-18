@@ -462,9 +462,9 @@ tests_fuzzy_cluster_room_CPPFLAGS = $(AM_CPPFLAGS) \
 tests_fuzzy_cluster_room_LDADD = $(LIBVSR)
 # The seeded I/O scheduler (docs/design/iocluster.md): one file per family of
 # faults behind iocluster.h. Without arguments, seeds 1, 3, 12 and 14 of
-# profiles 0 and 1, 200 actions each.
+# profiles 0 and 133 (1, 4 and 128), 200 actions each.
 tests_fuzzy_iocluster_SOURCES = tests/fuzzy/iocluster.c \
-  tests/fuzzy/iocluster.h $(IO_WORLD)
+  tests/fuzzy/iocluster.h tests/fuzzy/iocluster_network.c $(IO_WORLD)
 tests_fuzzy_iocluster_LDADD = $(LIBVSR)
 EXTRA_PROGRAMS = tests/benchmark/core
 tests_benchmark_core_SOURCES = tests/benchmark/core.c \
