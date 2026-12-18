@@ -445,9 +445,13 @@ struct vsr_io_limits {
  * clients files (base, latest capture, pending base) and the transient
  * clients files (a capture being written, a fetch or base load, a file
  * opened for its SYNC). The check requires only two per replica beyond the
- * first three terms, for the directory and the log: a store that finds no
- * free slot for either fails to open, while a snapshot step that finds none
- * retries later.
+ * first three terms: those 2 * replicas are the stores' own, for each
+ * replica's directory and log, and nothing else takes them. Everything else
+ * shares the rest, file_slots - 2 * replicas: a snapshot step that finds
+ * none free retries later, a link's takeover closes and redials, a served
+ * stream is refused with RETRY. A store waits (ENFILE in its status) for a
+ * slot of its own only while a detached replica's are still being
+ * emptied.
  * buffer_regions covers one region for the payload pool plus one per
  * attached replica for its tail buffers.
  */

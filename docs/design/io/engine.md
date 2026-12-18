@@ -73,13 +73,15 @@ docs: [io/link.md](link.md), [io/stream.md](stream.md),
 10. **Deadline order.** Due entries pop by time, then by handle, so by kind,
     then by index. An owner that re-arms from the drain arms strictly after
     `now` (decisions/deadline-tie-break).
-11. **A file slot is reused only empty.** An engine file slot that may still
-    hold a file returns to the free list only when the `FILES_UPDATE` that
-    empties it completes (decisions/link-descriptor-takeover).
+11. **A file slot is reused only empty.** An engine file slot returns to the
+    free list only empty: never installed, closed with `FIXED_FILE`, or, when
+    it may still hold a file, once a `FILES_UPDATE` that empties it succeeds.
+    A failed one is made again first (decisions/link-descriptor-takeover and
+    decisions/errno-classes).
 12. **Nothing is torn down under the kernel.** Detach waits for every
     record and every forwarded op of the replica, and close reports
-    `closed` only when every slot is free and no slot clear is queued
-    (decisions/detach-and-close).
+    `closed` only when every slot is free and no slot clear is queued or
+    waiting for its retry (decisions/detach-and-close).
 13. **Forwarded data lives one call.** A forwarded op's data (a rail
     descriptor, a STATUS copy) stays valid until the caller's next
     `vsr_io_complete`, `vsr_io_poll` or `vsr_io_submit`
@@ -100,7 +102,8 @@ capacities it can never meet with `ELIMIT`. The sizing rules are in
 - `slab_bytes` a multiple of the 4096-byte page, holding a stream chunk
   and its framing (decisions/engine-kernel-limits);
 - at least `2 * replicas + listen_count + links + streams` file slots,
-  ending at or below 2^31 (a slot is an `int32_t`), and `replicas + 1`
+  ending at or below 2^31 (a slot is an `int32_t`), the `2 * replicas` the
+  stores' own ("Engine file slots"), and `replicas + 1`
   buffer regions, ending at or below 2^16;
 - `batch` at least 5 (`VSR_IO_ENGINE_BATCH_MIN`), at most
   `VSR_IO_LISTENERS_MAX` (8) listen addresses and 2^23 replicas.
@@ -119,7 +122,8 @@ The engine's metadata region, page aligned, holds in order:
 3. the slot table and the deadline set;
 4. the link and stream tables;
 5. the forwarded-op ring (`limits.ops`) and the replica table;
-6. the engine file-slot free list;
+6. the engine file-slot free list and each slot's mark (its part, and
+   whether its last clear failed);
 7. `vsr_io_run`'s scratch: records and completions (`batch` each), ops
    (`ops`) and events (`ops + events`);
 8. the queued slot clears and the `PROVIDE` record's buffers.
@@ -590,14 +594,30 @@ the marks (decisions/engine-kernel-for-links).
 ### Engine file slots
 
 The engine owns the registered file slots `[file_slot_base, file_slot_base
-+ file_slots)`. `vsr_io_engine_slot_alloc` reuses the last freed slot
-first, then advances a high-water mark. A slot known to be empty (never
-installed, or closed with `FIXED_FILE`) goes back through
-`vsr_io_engine_slot_free`. A slot that may still hold a file goes through
-`vsr_io_engine_slot_clear`: the next prepare empties it with a
-`FILES_UPDATE` of -1 (slot kind FILES), and its completion frees the index,
-whatever its result. `vsr_io_engine_slot_clearing` tells a module that a
-clear is queued or in flight.
++ file_slots)`, reusing the last freed slot first, then advancing a
+high-water mark.
+
+Of `file_slots`, `2 * replicas` are the stores', for each replica's
+directory and log (`vsr_io_engine_store_slot_alloc`). Every other user
+(listeners, links, streams, snapshot files) takes from the rest through
+`vsr_io_engine_slot_alloc`, which returns none once the others hold
+`file_slots - 2 * replicas`. Each slot is marked with its part and counted
+in it until it is back on the free list, its clear included. So a store
+always finds a slot, except while a detached replica's are still being
+cleared (open/engine-snapshot-files-share-slots says what stays shared).
+
+A slot known to be empty (never installed, or closed with `FIXED_FILE`)
+goes back through `vsr_io_engine_slot_free`. One that may still hold a file
+goes through `vsr_io_engine_slot_clear`: the next prepare empties it with a
+`FILES_UPDATE` of -1 (slot kind FILES), and its success (result 1) frees
+the index. A failed clear (below 1; 0 counts as `-EINVAL`) is classified
+(decisions/errno-classes): a programming errno sets `stats.failure`;
+otherwise the slot stays off the free list and waits, with the round's
+other failed clears, for the CLEAR deadline, one `vsr_io_engine_backoff`
+away (attempts count the rounds in a row), which queues them again. An
+environment errno shows in `stats.waiting` until no failed clear is left.
+`vsr_io_engine_slot_clearing` is true while a clear is queued, in flight or
+waiting.
 
 ### Entropy and wake
 
@@ -680,15 +700,15 @@ finds nothing new.
   only, once, saturating).
 - `tests/unit/engine_tables`: the metadata layout against an independent
   computation, init and registration over a fake executor, caller slabs,
-  the forwarded ring, leases, engine file slots, internal completions and
-  MESSAGE delivery.
+  the forwarded ring, leases, engine file slots and failed clears,
+  internal completions and MESSAGE delivery.
 - `tests/unit/engine`: the public loop over the simulated executor. It
   covers routing order and kinds, attach (the pool's rule: one slab short,
   a second replica, a STOPPED one, the leases' share), entry and submit
   errors, refused events, the store's room (`test_room_first`), the bound on
   queued MESSAGEs (`test_queued_messages`),
   the INSTALL of a recovery (`test_image_*`), STATUS and the poll's flags,
-  groups, capture,
+  groups, capture, the stores' file slots,
   streams, busy attach and detach, prepare's order, stale completions,
   EXTERNAL handshakes, `vsr_io_run`, a small ring, stream timers, redial,
   a view change, replicated flushes, and purity (`tests/lib/pure_executor`
@@ -703,12 +723,11 @@ finds nothing new.
 
 ## Known limits
 
-- The file-slot minimum is below what a replica can hold, and a log that
-  finds no slot keeps its store waiting (open/engine-file-slots-undercounted).
+- At the file-slot minimum, the snapshot module's files can take the slots
+  a link's takeover or a stream needs
+  (open/engine-snapshot-files-share-slots).
 - A failed submission loses its batch's records and slots
   (open/engine-submit-failure).
-- A failed slot clear leaves its file registered
-  (open/engine-failed-slot-clear).
 - The reserve does not cover slabs held past their purpose
   (open/engine-pool-reserve-held-slabs).
 - A replica attached again with more leases can find too few FREE slabs

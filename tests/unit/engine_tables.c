@@ -305,7 +305,7 @@ static size_t place(size_t *offset, size_t bytes, size_t alignment)
 /* The metadata layout re-derived from the module size functions, in the
  * order engine.c documents: pool (ring memory first, page aligned), struct
  * vsr_io, listen copies, slots, deadlines, links, streams, forwarded ring,
- * replica table, file-slot free list. */
+ * replica table, file-slot free list and marks. */
 static size_t expected_metadata(const struct vsr_io_options *o)
 {
     const struct vsr_io_limits *l = &o->limits;
@@ -338,6 +338,7 @@ static size_t expected_metadata(const struct vsr_io_options *o)
     place(&offset, (size_t)l->replicas * sizeof(struct vsr_io_replica),
           alignof(struct vsr_io_replica));
     place(&offset, (size_t)l->file_slots * sizeof(uint32_t), alignof(uint32_t));
+    place(&offset, l->file_slots, alignof(uint8_t));
     /* vsr_io_run's scratch. */
     place(&offset, (size_t)l->batch * sizeof(struct vsr_io_sqe),
           alignof(struct vsr_io_sqe));
@@ -1103,7 +1104,8 @@ static void test_backoff(void)
 }
 
 /* A LISTEN and the CLEAR deadline pop at the first poll past them, into
- * handlers that do nothing yet. */
+ * handlers that find nothing to retry: no listener started, no clear
+ * failed. */
 static void test_retry_deadlines(void)
 {
     struct vsr_io_options options = base_options();
@@ -1458,17 +1460,37 @@ static void test_leases(void)
  * Engine file slots
  * ---------------------------------------------------------------------- */
 
+/* Of file_slots, 2 * replicas are the stores' (docs/design/io/engine.md,
+ * "Engine file slots"): the others' allocations stop at the rest, the
+ * stores' still get theirs, and a slot counts in the part that took it
+ * until it is back on the free list, its clear included. */
 static void test_slots(void)
 {
     struct vsr_io_options options = base_options();
     struct vsr_io *io = open_engine(&options);
     uint32_t count = options.limits.file_slots;
+    uint32_t stores = 2 * options.limits.replicas;
+    uint32_t rest = count - stores;
+    struct vsr_io_sqe sqe;
+    struct vsr_io_cqe cqe;
+    uint32_t emitted = 0;
+    uint32_t index;
 
-    for (uint32_t i = 0; i < count; ++i) {
+    CHECK(rest > 6);
+    for (uint32_t i = 0; i < rest; ++i) {
         CHECK(vsr_io_engine_slot_alloc(io) == FILE_SLOT_BASE + i);
     }
     CHECK(vsr_io_engine_slot_alloc(io) == NONE);
-    CHECK(io->file_slot_next == FILE_SLOT_BASE + count);
+    CHECK(io->file_slot_next == FILE_SLOT_BASE + rest);
+    for (uint32_t i = 0; i < stores; ++i) {
+        CHECK(vsr_io_engine_store_slot_alloc(io) == FILE_SLOT_BASE + rest + i);
+    }
+    CHECK(vsr_io_engine_store_slot_alloc(io) == NONE);
+    CHECK(vsr_io_engine_slot_alloc(io) == NONE);
+    /* A store's freed slot doesn't let the others past the rest. */
+    vsr_io_engine_slot_free(io, FILE_SLOT_BASE + rest);
+    CHECK(vsr_io_engine_slot_alloc(io) == NONE);
+    CHECK(vsr_io_engine_store_slot_alloc(io) == FILE_SLOT_BASE + rest);
     /* Freed slots are reused most recently freed first, before the
      * high-water mark advances. */
     vsr_io_engine_slot_free(io, FILE_SLOT_BASE + 5);
@@ -1477,13 +1499,30 @@ static void test_slots(void)
     CHECK(vsr_io_engine_slot_alloc(io) == FILE_SLOT_BASE + 3);
     CHECK(vsr_io_engine_slot_alloc(io) == FILE_SLOT_BASE + 5);
     CHECK(vsr_io_engine_slot_alloc(io) == NONE);
-    for (uint32_t i = 0; i < count; ++i) {
-        vsr_io_engine_slot_free(io, FILE_SLOT_BASE + i);
-    }
-    CHECK(io->file_slots_free_count == count);
-    for (uint32_t i = 0; i < count; ++i) {
-        CHECK(vsr_io_engine_slot_alloc(io) == FILE_SLOT_BASE + count - 1 - i);
-    }
+    /* The part follows the allocation, not the index: a store takes the
+     * others' freed slot, and the others the store's. */
+    vsr_io_engine_slot_free(io, FILE_SLOT_BASE + rest + 1);
+    vsr_io_engine_slot_free(io, FILE_SLOT_BASE);
+    CHECK(vsr_io_engine_store_slot_alloc(io) == FILE_SLOT_BASE);
+    CHECK(vsr_io_engine_slot_alloc(io) == FILE_SLOT_BASE + rest + 1);
+    CHECK(vsr_io_engine_slot_alloc(io) == NONE);
+    vsr_io_engine_slot_free(io, FILE_SLOT_BASE);
+    CHECK(vsr_io_engine_slot_alloc(io) == NONE);
+    CHECK(vsr_io_engine_store_slot_alloc(io) == FILE_SLOT_BASE);
+    /* A slot being cleared still counts, until its clear succeeds. */
+    vsr_io_engine_slot_clear(io, FILE_SLOT_BASE + 1);
+    vsr_io_engine_slot_free(io, FILE_SLOT_BASE + 2);
+    CHECK(vsr_io_engine_slot_alloc(io) == FILE_SLOT_BASE + 2);
+    CHECK(vsr_io_engine_slot_alloc(io) == NONE);
+    vsr_io_engine_prepare_files(io, &sqe, 1, &emitted);
+    CHECK(emitted == 1 && sqe.offset == FILE_SLOT_BASE + 1);
+    CHECK(vsr_io_engine_slot_alloc(io) == NONE);
+    CHECK(vsr_io_slots_resolve(&io->slots, sqe.user_data, &index) != NULL);
+    memset(&cqe, 0, sizeof(cqe));
+    cqe.user_data = sqe.user_data;
+    cqe.result = 1;
+    vsr_io_engine_files_complete(io, index, &cqe);
+    CHECK(vsr_io_engine_slot_alloc(io) == FILE_SLOT_BASE + 1);
     CHECK(vsr_io_engine_slot_alloc(io) == NONE);
     close_engine(io);
     /* The high-water mark comes before any reuse on a fresh engine. */
@@ -1494,6 +1533,143 @@ static void test_slots(void)
     CHECK(vsr_io_engine_slot_alloc(io) == FILE_SLOT_BASE);
     CHECK(vsr_io_engine_slot_alloc(io) == FILE_SLOT_BASE + 2);
     close_engine(io);
+}
+
+/* Emits the queued clears, checking each is the FILES_UPDATE of -1 of its
+ * slot; returns how many. */
+static uint32_t emit_clears(struct vsr_io *io, struct vsr_io_sqe *sqes,
+                            uint32_t capacity)
+{
+    uint32_t count = 0;
+
+    vsr_io_engine_prepare_files(io, sqes, capacity, &count);
+    for (uint32_t i = 0; i < count; ++i) {
+        CHECK(sqes[i].opcode == VSR_IO_SQE_FILES_UPDATE);
+        CHECK(sqes[i].length == 1 && *(const int32_t *)sqes[i].addr == -1);
+    }
+    return count;
+}
+
+/* Completes the clear of `file` among the `count` emitted with `result`. */
+static void complete_clear(struct vsr_io *io, const struct vsr_io_sqe *sqes,
+                           uint32_t count, uint32_t file, int32_t result)
+{
+    struct vsr_io_cqe cqe;
+    uint32_t index;
+
+    for (uint32_t i = 0; i < count; ++i) {
+        if (sqes[i].offset == file) {
+            CHECK(vsr_io_slots_resolve(&io->slots, sqes[i].user_data, &index) !=
+                  NULL);
+            memset(&cqe, 0, sizeof(cqe));
+            cqe.user_data = sqes[i].user_data;
+            cqe.result = result;
+            vsr_io_engine_files_complete(io, index, &cqe);
+            return;
+        }
+    }
+    CHECK(false);
+}
+
+/* A clear that fails with a programming errno, or 0, stops the engine; the
+ * slot is never handed out again. */
+static void check_clear_stops(int32_t result, int32_t failure)
+{
+    struct vsr_io_options options = base_options();
+    struct vsr_io *io = open_engine(&options);
+    struct vsr_io_stats stats;
+    struct vsr_io_sqe sqe;
+    uint32_t slot = vsr_io_engine_slot_alloc(io);
+
+    vsr_io_engine_slot_clear(io, slot);
+    CHECK(emit_clears(io, &sqe, 1) == 1);
+    complete_clear(io, &sqe, 1, slot, result);
+    vsr_io_get_stats(io, &stats);
+    CHECK(stats.failure == failure && stats.waiting == 0);
+    CHECK(!vsr_io_engine_slot_clearing(io, slot));
+    CHECK(io->deadlines.count == 0);
+    CHECK(io->file_slots_free_count == 0);
+    CHECK(vsr_io_engine_slot_alloc(io) == slot + 1);
+    close_engine(io);
+}
+
+/* A failed clear (docs/design/io/engine.md, "Engine file slots", and
+ * decisions/errno-classes): a
+ * shortage or environment errno keeps the slot off the free list and sends
+ * the clear again after the engine's backoff, one CLEAR deadline for every
+ * clear that failed in a round; an environment errno is shown until no
+ * clear stays failed; close waits for them. */
+static void test_failed_clears(void)
+{
+    struct vsr_io_options options = base_options();
+    const struct vsr_io_limits *l = &options.limits;
+    uint32_t handle = l->links + l->nodes + 4 * l->replicas + l->streams;
+    uint64_t backoff = options.connect_backoff_ns;
+    struct vsr_io_sqe sqes[4];
+    struct vsr_io_stats stats;
+    uint32_t count;
+    uint32_t flags;
+    uint32_t a;
+    uint32_t b;
+    struct vsr_io *io;
+
+    io = open_engine(&options);
+    CHECK(io->deadlines.entries[handle].kind == VSR_IO_DEADLINE_CLEAR);
+    a = vsr_io_engine_slot_alloc(io);
+    b = vsr_io_engine_store_slot_alloc(io);
+    vsr_io_engine_slot_clear(io, a);
+    vsr_io_engine_slot_clear(io, b);
+    CHECK(emit_clears(io, sqes, 4) == 2);
+    /* -ENOMEM: a shortage, retried and not shown; both clears wait for one
+     * backoff. */
+    complete_clear(io, sqes, 2, a, -ENOMEM);
+    complete_clear(io, sqes, 2, b, -ENOMEM);
+    vsr_io_get_stats(io, &stats);
+    CHECK(stats.waiting == 0 && stats.failure == 0);
+    CHECK(vsr_io_engine_slot_clearing(io, a));
+    CHECK(vsr_io_engine_slot_clearing(io, b));
+    CHECK(io->deadlines.entries[handle].when == io->now + backoff);
+    CHECK(emit_clears(io, sqes, 4) == 0);
+    /* Neither is handed out again meanwhile. */
+    for (uint32_t i = 1; i < l->file_slots - 2 * l->replicas; ++i) {
+        uint32_t other = vsr_io_engine_slot_alloc(io);
+
+        CHECK(other != NONE && other != a && other != b);
+    }
+    CHECK(vsr_io_engine_slot_alloc(io) == NONE);
+    CHECK(vsr_io_poll(io, backoff - 1, NULL, 0, &count, &flags) == VSR_OK);
+    CHECK(emit_clears(io, sqes, 4) == 0);
+    CHECK(vsr_io_poll(io, backoff, NULL, 0, &count, &flags) == VSR_OK);
+    CHECK(emit_clears(io, sqes, 4) == 2);
+    /* -EACCES: an environment errno, retried after twice the backoff and
+     * shown while a clear stays failed. */
+    complete_clear(io, sqes, 2, a, -EACCES);
+    vsr_io_get_stats(io, &stats);
+    CHECK(stats.waiting == EACCES && stats.failure == 0);
+    CHECK(io->deadlines.entries[handle].when == backoff + 2 * backoff);
+    complete_clear(io, sqes, 2, b, 1);
+    CHECK(!vsr_io_engine_slot_clearing(io, b));
+    CHECK(io->file_slots_free_count == 1);
+    vsr_io_get_stats(io, &stats);
+    CHECK(stats.waiting == EACCES);
+    /* Close waits for the clear. */
+    CHECK(vsr_io_close(io) == VSR_OK);
+    vsr_io_get_stats(io, &stats);
+    CHECK(stats.closed == 0);
+    CHECK(vsr_io_deinit(io) == VSR_EBUSY);
+    CHECK(vsr_io_poll(io, 3 * backoff, NULL, 0, &count, &flags) == VSR_OK);
+    CHECK(emit_clears(io, sqes, 4) == 1 && sqes[0].offset == a);
+    complete_clear(io, sqes, 1, a, 1);
+    vsr_io_get_stats(io, &stats);
+    CHECK(stats.waiting == 0 && stats.failure == 0);
+    CHECK(!vsr_io_engine_slot_clearing(io, a));
+    CHECK(io->file_slots_free_count == 2);
+    CHECK(vsr_io_engine_slot_alloc(io) == a);
+    CHECK(vsr_io_engine_store_slot_alloc(io) == b);
+    close_engine(io);
+    /* -EBADF and 0 (as -EINVAL): programming errnos. */
+    check_clear_stops(-EBADF, -EBADF);
+    check_clear_stops(0, -EINVAL);
 }
 
 /* -------------------------------------------------------------------------
@@ -1724,6 +1900,7 @@ int main(void)
     test_forward();
     test_leases();
     test_slots();
+    test_failed_clears();
     test_complete_core();
     test_deliver();
     printf("engine_tables: ok\n");

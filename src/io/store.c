@@ -6037,11 +6037,13 @@ static bool prepare_openat(struct vsr_io *io, uint32_t replica,
 }
 
 /* The directory opens first and keeps its slot until the detach: the FSYNC
- * that ends an open goes through it, and the snapshot module's. */
+ * that ends an open goes through it, and the snapshot module's. Its slot
+ * and the log's come from the stores' part of the engine's file slots
+ * (docs/design/io/engine.md, "Engine file slots"). */
 static bool prepare_dir(struct vsr_io *io, uint32_t replica,
                         struct vsr_io_store *store, struct vsr_io_sqe *sqe)
 {
-    uint32_t file = vsr_io_engine_slot_alloc(io);
+    uint32_t file = vsr_io_engine_store_slot_alloc(io);
     uint32_t slot;
 
     if (file == NONE) {
@@ -6237,7 +6239,7 @@ static bool prepare_open(struct vsr_io *io, uint32_t replica,
         return prepare_dir(io, replica, store, sqe);
     }
     if (store->file_slot == NONE) {
-        store->file_slot = vsr_io_engine_slot_alloc(io);
+        store->file_slot = vsr_io_engine_store_slot_alloc(io);
         if (store->file_slot == NONE) {
             vsr_io_store_wait(store, -ENFILE);
             return false;
