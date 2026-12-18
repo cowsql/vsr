@@ -3723,6 +3723,83 @@ static void test_capture(void)
     world_close();
 }
 
+/* The second replica of an engine at the minimum file_slots opens while
+ * the first holds its capture's file and every other slot the others may
+ * take is in use: RUNNING, never waiting ENFILE. */
+static bool running_without_enfile(void *ctx)
+{
+    const struct app *app = ctx;
+    struct vsr_io_store_status store;
+
+    vsr_io_replica_status(app->replica, NULL, &store);
+    CHECK(store.waiting != ENFILE);
+    return app->replica->state == VSR_IO_REPLICA_RUNNING && app->statuses > 0 &&
+           app->status.state == VSR_STATE_NORMAL;
+}
+
+/* Of file_slots, 2 * replicas are the stores' (docs/design/io/engine.md,
+ * "Engine file slots"), so snapshot files, listeners, links and streams
+ * can't leave an attaching store waiting without end: the case two
+ * replicas at the minimum used to fail. */
+static void test_store_slots_set_aside(void)
+{
+    struct vsr_io_options options;
+    struct node *n = &world.node[0];
+    struct replies_at_least want;
+    struct vsr_status core;
+    uint32_t held[FILE_SLOTS];
+    uint32_t count = 0;
+    uint32_t kept = 0;
+    uint32_t tries = 0;
+    struct app *first;
+    struct app *second;
+
+    world_open(1, 17);
+    node_executor(n);
+    options = engine_options(n);
+    /* The minimum: per replica two, the listener, links and streams. */
+    options.limits.file_slots = 2 * REPLICAS + 1 + LINKS + STREAMS;
+    n = node_open_with(0, &options);
+    first = app_attach(n, 0, cluster_of(1), 1, 1, VSR_START_NEW);
+    CHECK(run_until(app_normal, first, 20000));
+    for (uint64_t i = 1; i <= 4; ++i) {
+        submit_request(first, i, 1);
+    }
+    want.app = first;
+    want.replies = 4;
+    CHECK(run_until(replies_reached, &want, 20000));
+    do {
+        core_event(first, VSR_EVENT_CHECKPOINT, 0, 0, NULL, 0);
+        run_for(50 * MS);
+        vsr_io_replica_status(first->replica, &core, NULL);
+    } while (core.checkpoint_op == 0 && ++tries < 20);
+    CHECK(core.checkpoint_op >= 1);
+    run_for(50 * MS);
+    for (uint32_t i = 0; i < first->replica->snapshots.count; ++i) {
+        kept += first->replica->snapshots.entries[i].file_slot >= 0 ? 1 : 0;
+    }
+    CHECK(kept >= 1);
+    /* Every slot left to the others, as links and streams would take them. */
+    while ((held[count] = vsr_io_engine_slot_alloc(n->io)) !=
+           VSR_IO_INDEX_NONE) {
+        count++;
+    }
+    CHECK(count > 0);
+    second = app_attach(n, 1, cluster_of(2), 1, 1, VSR_START_NEW);
+    CHECK(run_until(running_without_enfile, second, 20000));
+    CHECK(second->replica->store.dir_slot != VSR_IO_INDEX_NONE);
+    CHECK(second->replica->store.log_slot >= 0);
+    while (count > 0) {
+        vsr_io_engine_slot_free(n->io, held[--count]);
+    }
+    stop_app(first);
+    stop_app(second);
+    detach_app(first);
+    detach_app(second);
+    close_node(n);
+    world_close();
+}
+
 /* The caller's own file, through its executor with its owner tag. */
 static int caller_record(struct node *n, struct vsr_io_sqe *sqe)
 {
@@ -4914,6 +4991,7 @@ int main(int argc, char **argv)
     RUN(test_queued_messages);
     RUN(test_group);
     RUN(test_capture);
+    RUN(test_store_slots_set_aside);
     RUN(test_stream);
     RUN(test_busy_attach_detach);
     RUN(test_attach_slabs);

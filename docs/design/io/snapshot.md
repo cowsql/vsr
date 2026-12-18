@@ -510,7 +510,9 @@ once.
 ### Waits and deadlines
 
 A step that finds no slab, engine file slot, file operation or executor
-slot free waits. `retry_later` arms the replica's CAPTURE deadline a
+slot free waits. The module's file slots come from what the stores' own
+leave (engine.md, "Engine file slots"), shared with the listeners, links
+and streams (open/engine-snapshot-files-share-slots). `retry_later` arms the replica's CAPTURE deadline a
 millisecond ahead (`SNAPSHOT_RETRY_NS`), and every later wait arms it
 again. The popped deadline needs no dispatch: the poll that follows
 retries.
