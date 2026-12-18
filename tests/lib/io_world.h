@@ -14,7 +14,7 @@
 /*
  * A world of engines for the integration tests (tests/integration/engine,
  * streams, snapshots, crash_points, restart, log_room, full_disk, uring_faults,
- * kernel_refusals) and tests/regression/compare_load_order
+ * kernel_refusals, kv_world) and tests/regression/compare_load_order
  * (docs/design/harnesses.md): up to IOW_NODES nodes, each one process-like
  * engine (struct vsr_io) over its own executor, running real cores
  * (vsr_init) with real stores, driven through vsr-io.h's public loop
@@ -37,8 +37,8 @@
  *   faulty_executor (optional, seeded rates, tests/lib/faulty_executor.h)
  *   base          (the sim handle or the ring)
  *
- * The caller of each replica (struct iow_app) is an application with a
- * deterministic state. Its COMMANDs are from 8 bytes (the request's number)
+ * The caller of each replica (struct iow_app) is the digest application, whose
+ * state is deterministic. Its COMMANDs are from 8 bytes (the request's number)
  * up to IOW_COMMAND_MAX (iow.request_bytes, within the replica's
  * command_bytes; iow_largest_command gives the largest a slab carries); the
  * bytes past the number are a window of one shared read-only pattern at an
@@ -58,14 +58,23 @@
  * (oracle W7), but for one that the test took with
  * iow_image_fault.
  *
+ * iow.application runs a struct mem_application (tests/lib/memory_cluster.h)
+ * on top, such as examples/kv.c's: every entry goes to its apply, whose code
+ * and bytes are the entry's result in place of the digest, while the digest
+ * still folds every COMMAND and the manifest still carries it. CAPTURE keeps
+ * the application's image in the world under its snapshot id; whether a
+ * replica holds that image is oracle W7's, as above, and an INSTALL gives it
+ * back to the application, or resets it at genesis.
+ *
  * Crashes: iow_crash abandons the node's engine memory after vsr_sim_crash
  * (or the ring's deinit), never calling the engine again, as a process
- * crash would, and drops the images that no SNAPSHOT_SYNC completed OK
- * for; iow_restart gives the node a new executor and engine (on the
- * other memory bank, so a ring still tearing down never shares pages with
- * the new one) with the world's node table and authorizations, and the
- * test re-attaches its replicas with RECOVER. iow_watch stops the loop at
- * a record of one node's engine, so a test can crash it there.
+ * crash would, resets the application's state, and drops the images that no
+ * SNAPSHOT_SYNC completed OK for; iow_restart gives the node a new executor
+ * and engine (on the other memory bank, so a ring still tearing down never
+ * shares pages with the new one) with the world's node table and
+ * authorizations, and the test re-attaches its replicas with RECOVER.
+ * iow_watch stops the loop at a record of one node's engine, so a test can
+ * crash it there.
  *
  * Streams: a request that starts with IOW_STREAM_MAGIC names a pattern the
  * source writes (seeded bytes, BUFFERS or FILE writes of `piece` bytes,
@@ -95,6 +104,8 @@
 #define IOW_MARKS 64u
 #define IOW_HELD 256u
 #define IOW_COMMAND_MAX 65536u /* Largest command iow.request_bytes may ask. */
+#define IOW_BODY_MAX 256u      /* Bytes iow_submit_request's body may have. */
+#define IOW_RESULT_MAX 64u     /* Bytes of an application's result per entry. */
 #define IOW_OWNER 0x5Au
 #define IOW_APP_OWNER 0x33u
 #define IOW_FILE_SLOT_BASE 8u
@@ -113,7 +124,8 @@ enum iow_backend { IOW_SIM, IOW_URING };
  * COMMAND's body is spans[0] over `bytes`, its 8-byte number, and spans[1]
  * into the world's one read-only command pattern: the lease holds none of
  * the command's other bytes, whatever IOW_COMMAND_MAX is. A CAPTURE's
- * manifest is spans[0] over the 16 `bytes`. */
+ * manifest is spans[0] over the 16 `bytes`. The body that iow_submit_request
+ * copies and an APPLY's results are in a table of io_world.c, by lease. */
 struct iow_lease {
     uint64_t id; /* 0: free. */
     struct vsr_request request;
@@ -123,7 +135,6 @@ struct iow_lease {
     struct vsr_applied applied;
     struct vsr_value values[16];
     struct vsr_span result_spans[16];
-    unsigned char results[16][8];
     struct vsr_checkpoint checkpoint;
     struct vsr_membership membership;
     struct vsr_member members[IOW_MEMBERS];
@@ -133,6 +144,14 @@ struct iow_lease {
 /* A lease holds no command bytes: its size doesn't follow IOW_COMMAND_MAX. */
 _Static_assert(sizeof(struct iow_lease) <= 1536,
                "a lease holds no command bytes");
+
+/* The image that iow.application captured under an id, kept until iow_close. */
+struct iow_image {
+    struct vsr_id cluster;
+    struct vsr_id id;
+    void *bytes;
+    size_t size;
+};
 
 /* An image the application holds. */
 struct iow_snapshot {
@@ -155,6 +174,7 @@ struct iow_fetch {
 };
 
 struct iow_node;
+struct mem_application; /* tests/lib/memory_cluster.h */
 
 struct iow_app {
     struct iow_node *node;
@@ -199,6 +219,11 @@ struct iow_app {
     uint64_t digest;
     uint64_t applied_op;
     uint64_t commands; /* Executed by this incarnation. */
+    const struct mem_application *application; /* iow.application at the
+                                                  attach. */
+    void *state; /* iow.application's state of this replica; NULL with the
+                    digest application. Valid while the replica is attached,
+                    and at genesis after a crash. */
     struct iow_snapshot snapshots[IOW_SNAPSHOTS];
     struct iow_fetch fetch;
     /* Behaviour. */
@@ -398,7 +423,7 @@ struct iow_reply_record {
     struct vsr_id client;
     uint64_t number;
     uint64_t op;
-    uint64_t result;
+    uint64_t result; /* A hash of its code and bytes. */
 };
 
 /* Sees each record event of the watched node's engine: a SUBMIT or a
@@ -410,6 +435,11 @@ typedef bool (*iow_event)(void *ctx, const struct vsr_sim_trace_event *event);
  * iow_request returned) and the reply, borrowed for the call. */
 typedef void (*iow_reply)(struct iow_app *app, uint64_t route,
                           const struct vsr_reply *reply);
+
+/* Sees each READ_READY, with the application at fence->applied, before the
+ * op completes; the fence is borrowed for the call. */
+typedef void (*iow_read_ready)(struct iow_app *app,
+                               const struct vsr_read_fence *fence);
 
 /* Sees a node right after each of its iterations in iow_round, so a test can
  * check what must hold at every moment (an engine's stats). */
@@ -440,6 +470,8 @@ struct iow_world {
     uint64_t retry_ns;
     uint64_t transfer_timeout_ns;
     uint64_t checkpoint_interval;
+    const struct mem_application *application; /* NULL: the digest application.
+        Read at each attach: a replica attached while it is set runs it. */
     uint32_t segments; /* Slots of every log, which then can't grow. 0: as few
                           as an attach takes, and up to 8. */
     uint32_t max_entries; /* Of every log; 0: 256. */
@@ -460,11 +492,14 @@ struct iow_world {
     struct iow_history history[IOW_CLUSTERS];
     struct iow_reply_record replies[4096];
     uint32_t replies_count;
+    struct iow_image *images;
+    uint32_t images_count;
     uint64_t rounds;
     bool trace;
     struct iow_watch watch;
-    iow_reply reply;       /* NULL: none. */
-    iow_iterated iterated; /* NULL: none. */
+    iow_reply reply;           /* NULL: none. */
+    iow_read_ready read_ready; /* NULL: none. */
+    iow_iterated iterated;     /* NULL: none. */
 };
 
 extern struct iow_world iow;
@@ -562,10 +597,21 @@ void iow_core_event(struct iow_app *app, uint32_t type, int32_t status,
  * returns its route. iow_make_request builds the event without queueing
  * it (its lease is the caller's until the engine takes the event). */
 uint64_t iow_request(struct iow_app *app, uint64_t client, uint64_t number);
-/* A READ with no deadline that waits for `min_op` to be applied, of
- * `consistency` (enum vsr_read_consistency); returns its cookie. READ_READY
- * counts in read_ready, and a reply that turns it away reaches iow.reply with
- * the cookie as its route. */
+/* Submits `request`, a COMMAND whose body is a struct vsr_blob of at most
+ * IOW_BODY_MAX bytes, to app's replica. The request and every byte of its
+ * body are copied into a lease, so the caller's may change at once. Returns
+ * its route: each REPLY to it reaches iow.reply with that route. */
+uint64_t iow_submit_request(struct iow_app *app,
+                            const struct vsr_request *request);
+/* Submits a VSR_EVENT_CLIENT_QUERY for `client`; returns its route. */
+uint64_t iow_client_query(struct iow_app *app, struct vsr_id client);
+/* Submits a VSR_EVENT_READ of a copy of `barrier`; returns its cookie, which
+ * the READ_READY's fence names and a refusing REPLY's route is. READ_READY
+ * counts in read_ready and reaches iow.read_ready. */
+uint64_t iow_read_barrier(struct iow_app *app,
+                          const struct vsr_read_barrier *barrier);
+/* iow_read_barrier with no deadline, for `min_op` and `consistency` (enum
+ * vsr_read_consistency). */
 uint64_t iow_read(struct iow_app *app, uint64_t min_op, uint32_t consistency);
 void iow_make_request(struct iow_app *app, uint64_t client, uint64_t number,
                       struct vsr_io_event *out);

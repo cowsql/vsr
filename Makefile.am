@@ -82,7 +82,7 @@ INTEGRATION_TESTS += tests/integration/engine tests/integration/streams \
   tests/integration/snapshots tests/integration/crash_points \
   tests/integration/restart tests/integration/uring_faults \
   tests/integration/log_room tests/integration/full_disk \
-  tests/integration/kernel_refusals
+  tests/integration/kernel_refusals tests/integration/kv_world
 REGRESSION_TESTS = tests/regression/trim_resend \
   tests/regression/recovery_coverage tests/regression/transfer_anchor \
   tests/regression/witness_prefix tests/regression/boundary_from_view_change \
@@ -210,6 +210,9 @@ tests_integration_uring_faults_LDADD = $(LIBVSR)
 tests_integration_kernel_refusals_SOURCES = \
   tests/integration/kernel_refusals.c $(IO_WORLD)
 tests_integration_kernel_refusals_LDADD = $(LIBVSR)
+tests_integration_kv_world_SOURCES = tests/integration/kv_world.c $(IO_WORLD) \
+  examples/kv.c examples/kv.h
+tests_integration_kv_world_LDADD = $(LIBVSR)
 tests_integration_replication_SOURCES = tests/integration/replication.c \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
