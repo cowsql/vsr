@@ -19,7 +19,9 @@ enum vsr_waiting {
 
 `struct vsr_status` gains `uint32_t waiting;`, a set of these flags, 0 when
 the replica waits for nothing, also in every state where it does no protocol
-work (STARTING before boot, FAILED, STOPPING, STOPPED, RETIRED). Its place in
+work (before the first TIME, FAILED, STOPPING, STOPPED, RETIRED; in STARTING a
+boot LOAD or STORE outstanding `view_timeout_ns` past the first TIME reports
+LOAD or STORE, as built). Its place in
 the struct is the implementer's, keeping natural alignment with no hole the
 compiler adds (a `uint32_t` pad named `reserved` if one is needed);
 `tests/integration/header.c` pins the new size. Meaning: stuck-disk.md 2.1.

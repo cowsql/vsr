@@ -64,13 +64,17 @@ A replica **waits for its disk** while one of these has lasted at least
 - **ROOM**: it has had no room for an entry (`entries_left` is 0, ROOM of
   `include/vsr.h`) all along, and its checkpoint can't be taken: since the
   start of that time no checkpoint was published and a CAPTURE failed or a
-  SNAPSHOT_SYNC ended `RETRY`. It counts from when the room went to 0.
+  SNAPSHOT_SYNC ended `RETRY`. It counts from when the room went to 0, and
+  afresh from each publication while the room stays 0 (as built;
+  decisions/waiting-counts-op-age).
 
 These are the flags `VSR_WAITING_STORE`, `_LOAD` and `_ROOM`. A fourth,
 `VSR_WAITING_QUORUM`, is the primary's own: it is NORMAL and primary, it holds
 a stable entry above its commitment, and its commitment hasn't advanced for
 `view_timeout_ns` (counted from the later of the commitment's last advance and
-the moment that entry became stable).
+the moment that entry became stable). Its commitment is the quorum-chosen
+`desired_commit` (replication invariant 7), as built; a primary whose own hard
+state isn't stored shows STORE instead.
 
 A flag is set at the first poll or TIME at or past its onset and cleared as
 soon as its cause is gone: the STORE is safe, the LOAD completed, room came
