@@ -108,7 +108,7 @@ the core scheduler's meanings where those carry over.
 
 | Draw | Range |
 | --- | --- |
-| Core limits | `input_leases` 16 to 24, `pending_requests` 4 to 16, `batch_entries` 2 to 16, `log_cache_entries` 32 to 64, `client_cache_entries` 8 to 32, `command_bytes` a multiple of 64 from 64 to 1024 (the program's bound, below `IOW_COMMAND_MAX`), `message_bytes` from `command_bytes` + 64 to 4096; the others `io_world`'s |
+| Core limits | `input_leases` 16 to 24, `pending_requests` 4 to 16, `batch_entries` 2 to 16, `log_cache_entries` 32 to 64, `client_cache_entries` 8 to 32, `command_bytes` a multiple of 64 from 64 to 1024, `message_bytes` from `command_bytes` + 64 to 4096; the others `io_world`'s |
 | Store | the log grows from the smallest to 8 slots, or one in two is fixed at the smallest plus 1 to 3, at most 8; `max_entries` 64 to 256; write-behind 4 to 32 blocks; 1 to 4 writes in flight; `FDATASYNC` or `DSYNC`; direct I/O or not; flush interval 5 to 50 ms; 512-byte blocks |
 | Engine limits | `links` 8 to 12, `link_queue` 4 to 16, `streams` 4 to 6, `stream_window` 2 to 3, `events` 16 to 24, `ops` 16 to 64; `slabs` from what the pool's shares and the replica's lease regions take, plus 4, to 128 slabs of 16 KiB |
 | Timeouts | heartbeat 5 to 20 ms, view timeout 3 to 8 heartbeats, retry 2 to 10 ms, transfer timeout 50 to 200 ms, `checkpoint_interval` 4 to 32 |
@@ -295,9 +295,8 @@ are in `tests/README.md`.
 - Only the simulation: real rings run the scripted I/O world tests alone.
 - The history checks the first 8192 ops (W2), and the reply table holds
   4096 requests, which bounds a run's requests.
-- Commands are at most 1024 bytes, the program's bound on `command_bytes`
-  (`io_world` takes up to `IOW_COMMAND_MAX`, 64 KiB), and blocks 512 bytes,
-  `io_world`'s default.
+- Without flag `2`, commands are at most 1024 bytes and blocks 512
+  bytes, `io_world`'s default.
 - A seed whose drawn `batch_entries` times `command_bytes` is above
   `message_bytes` may fail I4 (open/core-store-batch-exceeds-record);
   `make check` runs seeds that don't.

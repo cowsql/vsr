@@ -40,9 +40,9 @@
 #define IOC_WAIT_NS (60000 * IOW_MS) /* I6 and I7's bound of world time. */
 #define IOC_WARM_REQUESTS 16u
 #define IOC_COMMAND_MIN 64u
-/* The largest drawn command_bytes: message_bytes is drawn above it, up to
- * 4096. */
-#define IOC_COMMAND_BYTES_MAX 1024u
+/* The base's largest command_bytes, within message_bytes' 4096; larger
+ * commands, up to IOW_COMMAND_MAX, are flag 2's. */
+#define IOC_COMMAND_BASE_MAX 1024u
 #define IOC_SEGMENTS_MAX 8u
 #define IOC_WAIT_MAX 32u /* A client's longest wait, in view timeouts. */
 /* Kept for membership changes, read barriers and clients
@@ -738,7 +738,7 @@ static void configure(void)
     l->log_cache_entries = draw_range(32, 64);
     l->client_cache_entries = draw_range(8, 32);
     l->work_per_step = 64;
-    l->command_bytes = 64u * draw_range(1, IOC_COMMAND_BYTES_MAX / 64);
+    l->command_bytes = 64u * draw_range(1, IOC_COMMAND_BASE_MAX / 64);
     l->result_bytes = 64;
     l->manifest_bytes = 64;
     l->message_bytes = draw_range((uint32_t)(l->command_bytes + 64), 4096);
