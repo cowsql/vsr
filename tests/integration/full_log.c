@@ -1116,7 +1116,9 @@ static void serve(uint64_t *number, uint32_t count)
     }
 }
 
-enum { SMALL_LOG = 16 + 3 * 20 }; /* The reserve and twenty entries. */
+/* The reserve and twenty entries, each with its own record, a copy, its
+ * commitment and its result. */
+enum { SMALL_LOG = 16 + 4 * 20 };
 
 /* A group whose logs hold about twenty entries. No start stores a record more
  * than the log takes, though nothing is written in between. All members of a
@@ -1160,9 +1162,10 @@ static void bounded(uint32_t durability)
     close_group();
 }
 
-/* A member misses more than its log takes, again and again. A witness has no
+/* A backup misses more than its log takes, again and again. A witness has no
  * checkpoint of its own: its log empties by those of the others, also while it
- * catches up. */
+ * catches up. The member cut off may start views meanwhile, and lead after;
+ * then the other backup is cut off next. */
 static void bounded_and_cut(uint32_t durability, bool witness)
 {
     uint64_t number = 1;
@@ -1170,8 +1173,9 @@ static void bounded_and_cut(uint32_t durability, bool witness)
     for (uint32_t k = 0; k < 6; k++) {
         serve(&number, 24);
         settle();
-        CHECK(leader() != L);
-        g.cut = bit(L);
+        const uint32_t away = leader() != L ? L : N;
+        CHECK(!witness || away == L);
+        g.cut = bit(away);
         serve(&number, 40);
         g.cut = 0;
         settle();

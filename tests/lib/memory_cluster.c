@@ -386,7 +386,8 @@ static void lease_remove(struct mem_node *node, uint64_t id, bool destroy)
 enum {
     LOG_RESERVE = 16, /* Records kept back for checkpoints and starts. */
     LOG_APPLY = 2,    /* What an entry still costs: commitment and result. */
-    LOG_ENTRY = 1 + LOG_APPLY
+    LOG_COPY = 1,     /* And the record that may store it again. */
+    LOG_ENTRY = 1 + LOG_COPY + LOG_APPLY
 };
 
 static struct mem_record *log_record(const struct mem_log *log,
@@ -440,7 +441,9 @@ static void log_emit(struct mem_node *node, const struct vsr_op *op)
         if (change->type == VSR_STORE_APPEND) {
             record.first = change->first;
             record.count = change->count;
-            record.log_end = change->first + change->count;
+            /* One that stores held entries again leaves the end. */
+            if (change->first + change->count > record.log_end)
+                record.log_end = change->first + change->count;
         } else if (change->type == VSR_STORE_TRUNCATE) {
             record.log_end = change->first;
         } else if (change->type == VSR_STORE_HARD_STATE) {
@@ -484,11 +487,16 @@ static void log_free(struct mem_node *node)
     const struct vsr_recovered *kept = mem_store_recovered(node->store, floor);
     if (kept == NULL)
         return;
-    if (kept->log_begin < kept->log_end) {
-        const struct mem_record *record = log_record(log, floor);
-        while (kept->log_begin < record->first ||
-               kept->log_begin >= record->first + record->count)
-            record = log_record(log, --floor);
+    /* The oldest record of an entry: an APPEND may have stored any of them
+     * again since (docs/design/decisions/uncommitted-tail-moves.md). */
+    const uint64_t top = floor;
+    for (uint64_t op = kept->log_begin; op < kept->log_end; op++) {
+        uint64_t n = top;
+        const struct mem_record *record = log_record(log, n);
+        while (op < record->first || op >= record->first + record->count)
+            record = log_record(log, --n);
+        if (n < floor)
+            floor = n;
     }
     const uint64_t base = log_record(log, media)->base;
     for (uint64_t n = base + 1; n < log->end && n <= floor; n++)
@@ -526,12 +534,19 @@ uint64_t mem_node_log_room(const struct mem_node *node)
     uint64_t need = LOG_RESERVE + log_used(log);
     if (log->bound == 0)
         return UINT64_MAX;
+    uint64_t open = 0;
     if (log->end > 1) {
         const struct mem_record *last = log_record(log, log->end - 1);
         if (last->role == VSR_MEMBER_FULL && last->log_end - 1 > last->resolved)
-            need += LOG_APPLY * (last->log_end - 1 - last->resolved);
+            open = last->log_end - 1 - last->resolved;
     }
-    return need < log->bound ? (log->bound - need) / LOG_ENTRY : 0;
+    need += (LOG_APPLY + LOG_COPY) * open;
+    /* The open entries that a move leaves room behind
+     * (docs/design/decisions/uncommitted-tail-moves.md). */
+    const uint64_t most = (log->bound - LOG_RESERVE) / LOG_ENTRY;
+    const uint64_t room =
+        need < log->bound ? (log->bound - need) / LOG_ENTRY : 0;
+    return most != 0 ? room : 0;
 }
 
 static void outputs_accept(struct mem_node *node,

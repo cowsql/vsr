@@ -307,6 +307,9 @@ struct vsr_io_recovery {
                                block boundary at which the chain resumes; 0
                                when not. */
     uint64_t load_op;       /* The RECOVERY load op to complete. */
+    uint32_t refilled;      /* 1 once an APPEND named again an op that no
+                               record replayed so far held: the clients'
+                               retained entries are rebuilt at the end. */
 };
 
 /* One pass over the directory (store-open.md, "Listing the directory"): a run
@@ -369,7 +372,10 @@ struct vsr_io_store_costs {
     uint64_t record;  /* One without entries, results or a manifest. */
     uint64_t apply;   /* What an entry in the log still costs: its commitment
                          and its result. */
-    uint64_t entry;   /* A new entry, with `apply`. */
+    uint64_t copy;    /* A record with one entry: what each entry in the log
+                         owes for being stored again
+                         (decisions/uncommitted-tail-moves). */
+    uint64_t entry;   /* A new entry: its record, its `copy` and `apply`. */
     uint64_t reserve; /* Kept back for checkpoints, starts and view changes. */
     uint64_t usable;  /* What a slot takes for sure. */
 };
@@ -418,6 +424,8 @@ struct vsr_io_store {
     uint64_t log_begin;
     uint64_t log_end;
     uint64_t retained_begin;
+    uint64_t again_end; /* Past the last op an APPEND named again: below it the
+                           records of the ops are in no order. */
     uint64_t readable;    /* Last packed sequence. */
     uint64_t written;     /* Last sequence whose write completed, in order; a
                              failed flush takes it back to `flushed`. */

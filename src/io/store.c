@@ -334,7 +334,10 @@ static bool store_costs(const struct vsr_io_store_options *options,
     }
     costs->record = round_up(bytes.fixed, block);
     costs->apply = costs->record + round_up(bytes.result, block);
-    costs->entry = round_up(bytes.entry, block) + costs->apply;
+    /* An entry's own record, and the one that stores it again
+     * (decisions/uncommitted-tail-moves). */
+    costs->copy = round_up(bytes.entry, block);
+    costs->entry = 2 * costs->copy + costs->apply;
     costs->reserve = STORE_RESERVE_RECORDS * costs->record +
                      2 * round_up(limits->manifest_bytes, block);
     /* A slot is sealed when the next record may not fit, so it always takes all
@@ -1921,6 +1924,11 @@ static void base_apply(struct vsr_io_store *store, struct vsr_id id,
                 client_unstage(store, entry) ? entry->next_offset : UINT64_MAX;
             entry->next_offset = UINT64_MAX;
         }
+        /* A record only the file has is read where this file holds it. */
+        if (entry->current.number != 0 && entry->current.sequence == 0 &&
+            entry->base_offset != UINT64_MAX) {
+            entry->current.offset = entry->base_offset;
+        }
         if (entry->current.number != 0 && entry->base_offset == UINT64_MAX &&
             entry->current.sequence <= base) {
             base =
@@ -1936,17 +1944,72 @@ static void base_apply(struct vsr_io_store *store, struct vsr_id id,
  * Index application (store.md, "Indexes")
  * ---------------------------------------------------------------------- */
 
+/* An APPEND of entries the log holds already (decisions/uncommitted-tail-moves):
+ * each op's record is this one from now on, and the one before goes to the
+ * versions table, as a TRUNCATE's would, for the revisions that still name it.
+ * The log, its end and the clients' retained entries stay. The store checks
+ * the op and the client, which it has at hand, not the bytes. In a recovery an
+ * op that no record replayed so far held is filled in: its earlier records were
+ * in slots freed since, and the retained entries are rebuilt at the end. */
+static int32_t append_again(struct vsr_io_store *store, uint64_t sequence,
+                            uint64_t op, struct vsr_id client, uint64_t offset,
+                            uint32_t length, uint32_t change, uint32_t index)
+{
+    struct vsr_io_op_ref *ref = op_slot(store, op);
+    struct vsr_io_op_ref old = *ref;
+
+    if (ref->op == op) {
+        if (!id_equal(ref->client, client)) {
+            return VSR_IO_CORRUPT;
+        }
+        if (!version_add(store, ref, sequence)) {
+            return vsr_io_store_refuse(store, VSR_IO_STORE_REFUSED_MAX_ENTRIES);
+        }
+    } else if (ref->op != 0) {
+        return vsr_io_store_refuse(store, VSR_IO_STORE_REFUSED_MAX_ENTRIES);
+    } else if (store->state != VSR_IO_STORE_RECOVERING) {
+        return VSR_IO_CORRUPT;
+    } else {
+        memset(&old, 0, sizeof(old));
+        old.client = client;
+        store->recovery.refilled = 1;
+    }
+    memset(ref, 0, sizeof(*ref));
+    ref->op = op;
+    ref->sequence = sequence;
+    ref->offset = offset;
+    ref->length = length;
+    ref->change = change;
+    ref->index = index;
+    ref->client = old.client;
+    ref->previous = old.previous;
+    if (op + 1 > store->again_end) {
+        store->again_end = op + 1;
+    }
+    /* A REQUEST load of an older revision can't follow the previous links past
+     * a record that is newer than the entry. */
+    store->reindexed = sequence;
+    return VSR_IO_OK;
+}
+
 static int32_t apply_append(struct vsr_io_store *store, uint64_t sequence,
                             uint64_t offset, uint32_t length, uint32_t index,
                             const struct vsr_io_wire_change *change,
                             struct vsr_io_cursor *payload)
 {
+    bool again;
+
     if (change->count == 0 || change->first == 0) {
         return VSR_IO_CORRUPT;
     }
     log_start(store, change->first);
-    if (change->first != store->log_end) {
-        return VSR_IO_CORRUPT; /* Not at the log end. */
+    /* At the log's end, or wholly inside the log: no gap, and no APPEND that
+     * does both. */
+    again = change->first < store->log_end;
+    if (again ? change->first < store->log_begin ||
+                    change->count > store->log_end - change->first
+              : change->first != store->log_end) {
+        return VSR_IO_CORRUPT;
     }
     for (uint32_t i = 0; i < change->count; ++i) {
         struct vsr_io_op_ref *ref;
@@ -1973,7 +2036,7 @@ static int32_t apply_append(struct vsr_io_store *store, uint64_t sequence,
         }
         blob = *payload;
         if (!vsr_io_cursor_skip(payload, body) || op != change->first + i ||
-            op != store->log_end) {
+            (!again && op != store->log_end)) {
             return VSR_IO_CORRUPT;
         }
         if (type == VSR_REQUEST_COMMAND) {
@@ -1983,6 +2046,15 @@ static int32_t apply_append(struct vsr_io_store *store, uint64_t sequence,
             if (size > store->limits.command_bytes) {
                 return vsr_io_store_refuse(store, VSR_IO_STORE_REFUSED_LIMITS);
             }
+        }
+        if (again) {
+            int32_t status = append_again(store, sequence, op, client, offset,
+                                          length, index, i);
+
+            if (status != VSR_IO_OK) {
+                return status;
+            }
+            continue;
         }
         ref = op_slot(store, op);
         if (ref->op != 0 && ref->op != op) {
@@ -2463,7 +2535,12 @@ static bool versions_hold(struct vsr_io_store *store,
         if (change->type == VSR_STORE_TRUNCATE &&
             change->first >= store->log_begin &&
             change->first < store->log_end) {
-            rows = store->log_end - change->first; /* One per transaction. */
+            rows += store->log_end - change->first;
+        }
+        /* Entries named again keep their old records as versions. */
+        if (change->type == VSR_STORE_APPEND &&
+            change->first < store->log_end) {
+            rows += change->count;
         }
     }
     if (rows <= store->options.max_entries - store->versions_count) {
@@ -2489,7 +2566,10 @@ static void change_ahead(const struct vsr_change *change,
 {
     switch ((enum vsr_change_type)change->type) {
     case VSR_STORE_APPEND:
-        ahead->end = change->first + change->count;
+        /* One that names held entries again leaves the end where it is. */
+        if (change->first + change->count > ahead->end) {
+            ahead->end = change->first + change->count;
+        }
         return;
     case VSR_STORE_TRUNCATE:
         if (change->first < ahead->end) {
@@ -2578,18 +2658,43 @@ static uint64_t log_takes(const struct vsr_io_store *store)
     return bytes;
 }
 
+/* The ops of the log that still owe records: those whose result isn't stored,
+ * and in a witness, which stores none, those above the commitment it stored. */
+static uint64_t log_open(const struct log_ahead *ahead)
+{
+    const uint64_t done =
+        ahead->role == VSR_MEMBER_WITNESS ? ahead->committed : ahead->results;
+
+    return ahead->end > done + 1 ? ahead->end - 1 - done : 0;
+}
+
 /* What the log still has to take without one new entry: the records kept back,
- * and those of the entries it holds. A full member stores a commitment and a
- * result for each, a witness the commitment alone. */
+ * and those of the open ops. A full member stores a commitment and a result for
+ * each, a witness the commitment alone, and either may store each one again
+ * (decisions/uncommitted-tail-moves). */
 static uint64_t log_owes(const struct vsr_io_store *store,
                          const struct log_ahead *ahead)
 {
     const bool witness = ahead->role == VSR_MEMBER_WITNESS;
-    const uint64_t done = witness ? ahead->committed : ahead->results;
-    uint64_t open = ahead->end > done + 1 ? ahead->end - 1 - done : 0;
 
     return store->costs.reserve +
-           open * (witness ? store->costs.record : store->costs.apply);
+           log_open(ahead) * ((witness ? store->costs.record
+                                       : store->costs.apply) +
+                              store->costs.copy);
+}
+
+/* The open ops that the allocated slots take at most: those that a move leaves
+ * room behind, once every other slot freed (decisions/uncommitted-tail-moves).
+ * The rest of the current segment doesn't count, since a move doesn't give it
+ * back. */
+static uint64_t log_open_max(const struct vsr_io_store *store)
+{
+    uint64_t slots = store->slots > 0 ? store->slots - 1 : 0;
+    uint64_t bytes = slots * store->costs.usable;
+
+    return bytes > store->costs.reserve
+               ? (bytes - store->costs.reserve) / store->costs.entry
+               : 0;
 }
 
 /* The bytes of `log_takes` that nothing claims yet. */
@@ -2607,6 +2712,7 @@ uint64_t vsr_io_store_entry_room(const struct vsr_io_store *store)
     struct log_ahead ahead;
     uint64_t rows;
     uint64_t room;
+    uint64_t open;
 
     if (store->state == VSR_IO_STORE_FAILED) {
         return UINT64_MAX; /* The next STORE says so. */
@@ -2622,7 +2728,12 @@ uint64_t vsr_io_store_entry_room(const struct vsr_io_store *store)
     }
     rows = store->options.max_entries - rows;
     room = log_left(store, &ahead) / store->costs.entry;
-    return room < rows ? room : rows;
+    if (room > rows) {
+        room = rows;
+    }
+    open = log_open(&ahead);
+    open = open < log_open_max(store) ? log_open_max(store) - open : 0;
+    return room < open ? room : open;
 }
 
 bool vsr_io_store_client_room(const struct vsr_io_store *store, uint64_t *room)
@@ -2650,7 +2761,8 @@ bool vsr_io_store_client_room(const struct vsr_io_store *store, uint64_t *room)
 }
 
 /* Whether the log is to grow before a STORE waits for it: it will take no entry
- * once another slot's worth is gone, and it may have more slots. */
+ * once another slot's worth is gone, or its open ops come within a slot's worth
+ * of their bound, and it may have more slots. */
 static bool growth_due(const struct vsr_io_store *store)
 {
     struct log_ahead ahead;
@@ -2660,7 +2772,10 @@ static bool growth_due(const struct vsr_io_store *store)
         return false;
     }
     ahead = log_ahead(store);
-    return log_left(store, &ahead) < store->costs.usable + store->costs.entry;
+    /* A slot more raises the bound on the open ops by this many. */
+    return log_left(store, &ahead) < store->costs.usable + store->costs.entry ||
+           log_open(&ahead) + store->costs.usable / store->costs.entry >=
+               log_open_max(store);
 }
 
 /* Fails the head STORE (which `pending` is) with `status` and fences the
@@ -4578,6 +4693,7 @@ static void log_forget(struct vsr_io_store *store)
     store->log_begin = 0;
     store->log_end = 0;
     store->retained_begin = 0;
+    store->again_end = 0;
     store->readable = 0;
     store->written = 0;
     store->durable = 0;
@@ -5191,6 +5307,16 @@ static void recovery_scan_end(struct vsr_io_store *store)
     for (uint64_t op = store->log_begin; op < store->log_end; ++op) {
         if (op_current(store, op) == NULL) {
             recovery_damaged(store, VSR_IO_STORE_DAMAGED_LOG);
+            return;
+        }
+    }
+    /* Ops filled in out of order: the clients' retained entries as if the
+     * entries had been read in order (decisions/uncommitted-tail-moves). */
+    if (r->refilled != 0) {
+        int32_t status = retained_rebuild(store);
+
+        if (status != VSR_IO_OK) {
+            recovery_fail(store, status);
             return;
         }
     }
@@ -6605,9 +6731,10 @@ static uint64_t readers_floor(const struct vsr_io_store *store)
 {
     uint64_t floor;
 
-    /* The record of the oldest retained entry: the first live op from
-     * retained_begin (sequences never decrease along the ring), or every
-     * record when the log is empty; then every truncated version kept. */
+    /* The oldest record of a retained entry, or every record when the log is
+     * empty; then every truncated version kept. Sequences never decrease along
+     * the ring from again_end on, so the first live op there is the last to
+     * look at; below it ops that an APPEND named again are in no order. */
     floor = store->readable + 1;
     for (uint64_t op = store->retained_begin; op < store->log_end; ++op) {
         const struct vsr_io_op_ref *ref = op_current(store, op);
@@ -6616,7 +6743,9 @@ static uint64_t readers_floor(const struct vsr_io_store *store)
             if (ref->sequence < floor) {
                 floor = ref->sequence;
             }
-            break;
+            if (op >= store->again_end) {
+                break;
+            }
         }
     }
     for (uint32_t i = 0; i < store->versions_count; ++i) {

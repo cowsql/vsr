@@ -2228,7 +2228,9 @@ static uint64_t log_end_before(const struct engine *e, uint64_t sequence)
         for (uint32_t i = 0; i < t->store.count; ++i) {
             const struct vsr_change *change = &t->store.changes[i];
 
-            if (change->type == VSR_STORE_APPEND) {
+            /* An APPEND of held entries leaves the end. */
+            if (change->type == VSR_STORE_APPEND &&
+                change->first + change->count > end) {
                 end = change->first + change->count;
             } else if (change->type == VSR_STORE_TRUNCATE) {
                 end = change->first;

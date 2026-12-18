@@ -43,7 +43,7 @@
  *
  * IOW_TEST=name runs one case; IOW_SEED=n shifts every seed; IOW_TRACE=1
  * prints the simulation's trace. IOW_VIEWS=n sets how many views `reads` with
- * requests lasts. A failure names the case and its seed.
+ * requests lasts (by default, as many as without). A failure names the case and its seed.
  */
 
 #define MEMBERS 3u
@@ -71,7 +71,7 @@ static const uint32_t every_op = VSR_SIM_DISK_READ | VSR_SIM_DISK_WRITE |
                                  VSR_SIM_DISK_PATH;
 
 static uint64_t seed_base;
-static uint64_t asked_views = 50; /* IOW_VIEWS: of reads with requests. */
+static uint64_t asked_views; /* IOW_VIEWS: of reads with requests, or 0. */
 static char running[160];         /* The case under way. */
 
 /* A client asks one request at a time, and the same one again until it is
@@ -1332,9 +1332,9 @@ static bool left_view(void *ctx)
  * Without requests no entry stays uncommitted, and the two free their logs
  * again and again, for twice the views whose hard states would fill them. With
  * requests each of the two may end with a full log and an entry that the other
- * lacks: they commit nothing, and each view takes a hard state more out of what
- * their stores keep back, so the views are few
- * (open/store-views-fill-log). */
+ * lacks, and commit nothing: each then stores its tail again at the end of its
+ * log, which lets the slots behind it free (decisions/uncommitted-tail-moves),
+ * so they last as many views. */
 static void reads_case(const struct mode *m, bool asking)
 {
     const uint32_t lagging = 1;
@@ -1357,7 +1357,7 @@ static void reads_case(const struct mode *m, bool asking)
     CHECK(iow_group_primary(&group) == group.apps[0]);
     /* A hard state takes a block at least. */
     fills = iow.store.segment_bytes * iow.segments / iow.block_bytes;
-    views = asking ? asked_views : 2 * fills;
+    views = asking && asked_views != 0 ? asked_views : 2 * fills;
     quiet();
     vsr_sim_isolate(iow.sim, lagging, 1);
     serve_one_by_one(30);

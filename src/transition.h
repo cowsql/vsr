@@ -30,6 +30,8 @@ bool vsr_transition_epoch_recover(struct vsr *v);
 bool vsr_transition_busy(const struct vsr *v);
 /* Less than busy: a start or a transfer, not a round that selects one. */
 bool vsr_transition_installing(const struct vsr *v);
+/* Whether a transfer compares or stores a chunk: a tail doesn't move then. */
+bool vsr_transition_storing(const struct vsr *v);
 /* What every hard state records as recovery_owed. */
 bool vsr_transition_recovery_owed(const struct vsr *v);
 void vsr_transition_epoch_entered(struct vsr *v);

@@ -2727,6 +2727,14 @@ bool vsr_transition_busy(const struct vsr *v)
            transition_const(v)->round != ROUND_NONE;
 }
 
+bool vsr_transition_storing(const struct vsr *v)
+{
+    const struct selected_target *target = &transition_const(v)->target;
+    return target->active && (target->phase == TARGET_COMPARE ||
+                              target->phase == TARGET_APPEND ||
+                              target->compare_id != 0);
+}
+
 bool vsr_transition_recovery_owed(const struct vsr *v)
 {
     return transition_const(v)->quorum_recovery;

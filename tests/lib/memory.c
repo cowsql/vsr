@@ -734,6 +734,20 @@ static int apply_change(const struct mem_store *store,
     case VSR_STORE_APPEND: {
         const struct vsr_entry *entries = change->data;
         struct vsr_entry *combined;
+        /* Entries the log holds already are stored again, the same in every
+         * field; nothing changes (decisions/uncommitted-tail-moves). */
+        if (change->first < recovered->log_end) {
+            if (change->first < recovered->log_begin ||
+                change->count > recovered->log_end - change->first)
+                return VSR_IO_CORRUPT;
+            for (uint32_t i = 0; i < change->count; i++) {
+                const uint64_t at = change->first + i - recovered->log_begin;
+                if (entries[i].op != change->first + i ||
+                    !mem_entry_equal(&revision->entries[at], &entries[i]))
+                    return VSR_IO_CORRUPT;
+            }
+            return VSR_IO_OK;
+        }
         if (change->first != recovered->log_end ||
             change->count > UINT32_MAX - revision->entry_count ||
             change->count > UINT64_MAX - change->first)

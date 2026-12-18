@@ -1673,7 +1673,9 @@ static uint64_t log_end_before(uint64_t sequence)
         for (uint32_t i = 0; i < t->store.count; ++i) {
             const struct vsr_change *change = &t->store.changes[i];
 
-            if (change->type == VSR_STORE_APPEND) {
+            /* An APPEND of held entries leaves the end. */
+            if (change->type == VSR_STORE_APPEND &&
+                change->first + change->count > end) {
                 end = change->first + change->count;
             } else if (change->type == VSR_STORE_TRUNCATE) {
                 end = change->first;
@@ -8417,7 +8419,9 @@ static void checked_change(struct checked *c, uint32_t type, uint32_t count,
             CHECK(op < CHECKED_OPS);
             c->appended[op] = 1;
         }
-        c->log_end = first + count;
+        if (first + count > c->log_end) {
+            c->log_end = first + count;
+        }
         break;
     case VSR_STORE_TRUNCATE:
         for (uint64_t op = first; op < c->log_end && op < CHECKED_OPS; ++op) {
@@ -8823,7 +8827,9 @@ static void walk_apply(uint64_t sequence)
                     walk.next_number[ci] = entry->request.number + 1;
                 }
             }
-            walk.log_end = change->first + change->count;
+            if (change->first + change->count > walk.log_end) {
+                walk.log_end = change->first + change->count;
+            }
             break;
         case VSR_STORE_TRUNCATE:
             if (change->first < walk.log_end) {

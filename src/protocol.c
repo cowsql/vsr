@@ -1,5 +1,6 @@
 #include "protocol.h"
 #include "checked.h"
+#include "checkpoint.h"
 #include "config.h"
 #include "epochs.h"
 #include "extension.h"
@@ -306,6 +307,9 @@ void vsr_protocol_log_clear(struct vsr *v, uint64_t first)
     struct vsr_protocol *p = vsr_protocol(v);
     if (p->proposed_boundary >= first)
         p->proposed_boundary = 0;
+    /* Entries from first on are replaced, so at the log's end already. */
+    if (p->move_end > first)
+        p->move_end = first;
     for (uint32_t i = 0; i < v->options.limits.log_cache_entries; ++i)
         if (p->log[i].used && p->log[i].entry.op >= first)
             log_release(v, &p->log[i]);
@@ -648,6 +652,8 @@ static bool store_poll(struct vsr *v)
     for (uint32_t i = 0; i < appended; ++i)
         vsr_protocol_log_find(v, p->written_end + i)->sequence =
             p->next_sequence;
+    if (appended != 0)
+        p->entry_sequence = p->next_sequence;
     take_room(&p->entry_room, appended);
     take_room(&p->client_room,
               new_clients(v, p->written_end, p->written_end + appended));
@@ -759,10 +765,19 @@ bool vsr_protocol_store(struct vsr *v, const struct vsr_change *changes,
      * this transaction the moment it is readable, before it is durable. */
     uint64_t begin = 0;
     uint64_t appended = 0;
+    uint64_t end = p->written_end;
+    bool entries = false;
     bool restores = false;
     for (uint32_t i = 0; i < count; ++i) {
         if (changes[i].type == VSR_STORE_APPEND) {
-            appended = changes[i].count;
+            /* Entries the log holds already take no room: each one's copy
+             * was counted with it (decisions/uncommitted-tail-moves). */
+            if (changes[i].first >= end)
+                appended = changes[i].count;
+            entries = true;
+        } else if (changes[i].type == VSR_STORE_TRUNCATE) {
+            if (changes[i].first < end)
+                end = changes[i].first;
         } else if (changes[i].type == VSR_STORE_TRIM) {
             begin = changes[i].first;
         } else if (changes[i].type == VSR_STORE_RESTORE_CHECKPOINT) {
@@ -778,6 +793,8 @@ bool vsr_protocol_store(struct vsr *v, const struct vsr_change *changes,
     for (uint32_t i = 0; i < count; ++i)
         if (changes[i].type == VSR_STORE_HARD_STATE)
             hard_issue(v, changes[i].data);
+    if (entries)
+        p->entry_sequence = p->next_sequence;
     *sequence = p->next_sequence++;
     *t = (struct vsr_transaction){
         *sequence, append_end, committed, clients_through,
@@ -1565,7 +1582,7 @@ static void boot_complete(struct vsr *v, struct vsr_operation *op,
     p->next_sequence = r->sequence + 1;
     p->safe_sequence = p->sync_requested = p->sync_completed = r->sequence;
     v->status.stored_sequence = v->status.durable_sequence = r->sequence;
-    p->hard_sequence = r->sequence;
+    p->hard_sequence = p->entry_sequence = r->sequence;
     p->log_begin = p->readable_begin = r->log_begin;
     p->log_end = p->written_end = p->stable_end = r->log_end;
     p->desired_commit = p->stable_commit = v->status.committed =
@@ -1840,6 +1857,118 @@ static bool reclaim_poll(struct vsr *v)
     return true;
 }
 
+/* STOREs since the last one that stored entries, before a tail moves: fewer
+ * would move it again and again without freeing anything. The reserve's other
+ * records pay for the two checkpoints (decisions/uncommitted-tail-moves). */
+enum { MOVE_AFTER = 8 };
+
+/* Whether a piece of a move may go out: every entry is written, no STORE is
+ * out, and no transfer compares or stores a chunk. */
+static bool move_ready(const struct vsr *v)
+{
+    const struct vsr_protocol *p = vsr_protocol_const(v);
+    return p->written_end == p->log_end &&
+           v->status.stored_sequence + 1 == p->next_sequence &&
+           !vsr_transition_storing(v);
+}
+
+/* Whether a short replica has nothing to apply, capture, publish or trim: its
+ * log holds only entries above the stored commitment, and at least one. */
+static bool move_due(const struct vsr *v)
+{
+    const struct vsr_protocol *p = vsr_protocol_const(v);
+    return (p->boot == BOOT_READY || p->boot == BOOT_RECOVER) &&
+           v->status.state != VSR_STATE_RETIRED && !p->stopped &&
+           vsr_protocol_short(v) && p->log_begin > p->stable_commit &&
+           p->desired_commit <= p->stable_commit &&
+           p->written_end > p->log_begin && !p->application_busy &&
+           !p->results_pending && !vsr_checkpoint_busy(v) &&
+           (v->status.role != VSR_MEMBER_FULL ||
+            v->status.applied >= p->stable_commit) &&
+           p->next_sequence - 1 - p->entry_sequence >= MOVE_AFTER;
+}
+
+/* A tail that nobody commits moves to the end of the log
+ * (decisions/uncommitted-tail-moves): each of its entries keeps the slot of its
+ * record and every later one, and with nothing to apply or capture only a
+ * second record of each lets those slots free. One STORE at a time names the
+ * next entries again, as many as one APPEND takes. A move covers the ops the
+ * log held when it began, and goes on where it stood after a view change. It
+ * ends before an entry that was replaced meanwhile, skips one that was
+ * committed, and stops once the replica has room. */
+static bool move_poll(struct vsr *v)
+{
+    struct vsr_protocol *p = vsr_protocol(v);
+    if (p->move_end != 0 && !vsr_protocol_short(v))
+        p->move_end = 0;
+    if (p->move_end == 0) {
+        if (!move_due(v) || !move_ready(v))
+            return false;
+        p->move_next = p->log_begin;
+        p->move_end = p->written_end;
+    }
+    uint64_t first = p->move_next;
+    if (first < p->log_begin)
+        first = p->log_begin;
+    if (first <= p->stable_commit)
+        first = p->stable_commit + 1;
+    if (p->move_end > p->written_end)
+        p->move_end = p->written_end;
+    if (first >= p->move_end) {
+        p->move_end = 0;
+        return false;
+    }
+    p->move_next = first;
+    if (!move_ready(v))
+        return false;
+    if (vsr_protocol_log_find(v, first) == NULL)
+        return vsr_protocol_load_log(v, first, p->move_end);
+    if (p->next_sequence == UINT64_MAX) {
+        vsr_fail(v, VSR_FAILURE_EXHAUSTED, NULL, VSR_IO_OK);
+        return true;
+    }
+    struct vsr_transaction *t = transaction(p, p->next_sequence);
+    if (t->sequence != 0)
+        return false;
+    struct vsr_operation *op =
+        vsr_operation_acquire(v, VSR_OP_STORE, 0, VSR_TAG_STORE, 0);
+    if (op == NULL)
+        return false;
+    uint32_t count = 0;
+    uint64_t bytes = 0;
+    while (first + count < p->move_end &&
+           count < v->options.limits.batch_entries) {
+        const struct vsr_log_slot *s = vsr_protocol_log_find(v, first + count);
+        if (s == NULL)
+            break;
+        uint64_t payload = s->entry.type == VSR_REQUEST_COMMAND
+                               ? ((const struct vsr_blob *)s->entry.body)->size
+                               : 0;
+        if (payload > v->options.limits.message_bytes - bytes ||
+            !vsr_operation_hold(v, op, s->lease))
+            break;
+        bytes += payload;
+        p->batch[count++] = s->entry;
+    }
+    if (count == 0) {
+        vsr_operation_abort(v, op);
+        return false;
+    }
+    struct vsr_change change = {VSR_STORE_APPEND, count, first, p->batch};
+    struct vsr_store store = {p->next_sequence, &change, 1, 0};
+    if (vsr_operation_copy(op, &store) != VSR_OK) {
+        vsr_operation_abort(v, op);
+        vsr_fail(v, VSR_FAILURE_INVARIANT, NULL, VSR_IO_OK);
+        return true;
+    }
+    *t = (struct vsr_transaction){p->next_sequence, p->written_end, 0, 0, 0,
+                                  false,           false};
+    p->entry_sequence = p->next_sequence++;
+    p->move_next = first + count;
+    vsr_operation_publish(v, op);
+    return true;
+}
+
 bool vsr_protocol_poll(struct vsr *v)
 {
     struct vsr_protocol *p = vsr_protocol(v);
@@ -1900,6 +2029,8 @@ bool vsr_protocol_poll(struct vsr *v)
     if (apply_poll(v))
         return true;
     if (network_poll(v, boundary))
+        return true;
+    if (move_poll(v))
         return true;
     /* Cache pressure cannot consume the completion/proposal progress reserve.
      * Eviction is safe once the entry's STORE has completed and the indexed
