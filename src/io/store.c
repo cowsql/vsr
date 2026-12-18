@@ -6,6 +6,7 @@
 
 #include "checked.h"
 #include "io/engine.h"
+#include "io/errors.h"
 #include "shapes.h"
 #include "validate.h"
 
@@ -934,12 +935,11 @@ static void store_fail(struct vsr_io_store *store, int32_t status)
 
 enum vsr_io_store_fault vsr_io_store_fault(int32_t result)
 {
-    switch (result) {
-    case -ENOMEM:
-    case -EAGAIN:
-    case -EMFILE:
-    case -ENFILE:
+    /* The engine's shortage list (decisions/errno-classes). */
+    if (vsr_io_errno_class(result) == VSR_IO_ERRNO_SHORTAGE) {
         return VSR_IO_STORE_FAULT_SHORTAGE;
+    }
+    switch (result) {
     case -ENOSPC:
     case -EDQUOT:
         return VSR_IO_STORE_FAULT_ROOM;

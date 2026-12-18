@@ -17,8 +17,9 @@
  * Entries have fixed handles, one per possible timer (a link's handshake or
  * idle timer, a node's dial backoff, a replica's core deadline, flush
  * interval, sync delay and clients-file step retry, a stream's
- * inactivity), so arming and cancelling never allocate. A binary heap keyed by deadline with a position index per
- * handle gives O(log n) arm/cancel and O(1) earliest.
+ * inactivity, a listener's retry, the failed slot clears' retry), so arming
+ * and cancelling never allocate. A binary heap keyed by deadline with a
+ * position index per handle gives O(log n) arm/cancel and O(1) earliest.
  */
 
 enum vsr_io_deadline_kind {
@@ -30,6 +31,8 @@ enum vsr_io_deadline_kind {
     VSR_IO_DEADLINE_SYNC,    /* sync_delay_ns hold; index = replica. */
     VSR_IO_DEADLINE_STREAM,  /* Stream inactivity; index = stream. */
     VSR_IO_DEADLINE_CAPTURE, /* Clients-file step retry; index = replica. */
+    VSR_IO_DEADLINE_LISTEN,  /* A listener's retry; index = listener. */
+    VSR_IO_DEADLINE_CLEAR,   /* The failed slot clears' retry; index 0. */
     VSR_IO_DEADLINE_KINDS
 };
 

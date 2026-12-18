@@ -1,6 +1,6 @@
 # Engine
 
-Covers: `src/io/engine.c`, `src/io/engine.h`, `src/io/loop.c`, `src/io/replica.c`, `src/io/pool.c`, `src/io/pool.h`, `src/io/slots.c`, `src/io/slots.h`, `src/io/deadline.c`, `src/io/deadline.h`
+Covers: `src/io/engine.c`, `src/io/engine.h`, `src/io/loop.c`, `src/io/replica.c`, `src/io/pool.c`, `src/io/pool.h`, `src/io/slots.c`, `src/io/slots.h`, `src/io/deadline.c`, `src/io/deadline.h`, `src/io/errors.h`
 Contract: `include/vsr-io.h`
 Tests: `tests/unit/engine.c`, `tests/unit/engine_tables.c`, `tests/unit/pool.c`, `tests/unit/slots.c`, `tests/unit/deadline.c`, `tests/integration/engine.c`
 
@@ -492,10 +492,12 @@ pending and the poll reports MORE.
 
 `vsr_io_get_stats` copies `io->stats`, which the modules count into
 directly, and fills `replicas`, `links`, `links_pending`, `streams`,
-`slabs_free` and `closed` from the tables. `releases_rejected`,
-`events_rejected` (the core's refusals and the events `vsr_io_run` drops
-at submit), the replica's `rejected` and the slot table's `rejected` are
-internal counters the unit tests read.
+`slabs_free` and `closed` from the tables, and `waiting` from
+`vsr_io_engine_waiting`: a listener's environment errno, else the slot
+clears', else the loop's submission's (decisions/errno-classes).
+`releases_rejected`, `events_rejected` (the core's refusals and the events
+`vsr_io_run` drops at submit), the replica's `rejected` and the slot
+table's `rejected` are internal counters the unit tests read.
 
 ### Pool
 
@@ -573,7 +575,10 @@ operations, a clients-file chunk), at most 2^24.
 Every engine timer is an entry of one deadline set (decisions/deadline-set).
 Handles are dense per kind, in `enum vsr_io_deadline_kind` order, and bound
 at init: LINK per link, DIAL per node, CORE, FLUSH and SYNC per replica,
-STREAM per stream, CAPTURE per replica. A binary heap keyed by (time,
+STREAM per stream, CAPTURE per replica, LISTEN per listen address and one
+CLEAR, after the others so that their handles stay. LISTEN, a listener's
+retry, goes to `vsr_io_links_deadline`, and CLEAR, the failed slot clears'
+retry, to `vsr_io_engine_clears_deadline`. A binary heap keyed by (time,
 handle) gives O(log n) arm and disarm and O(1) earliest. Arming
 `VSR_NO_DEADLINE` disarms. A pop disarms the entry.
 
@@ -639,6 +644,9 @@ finds nothing new.
 
 - **Fatal.** A failed `PROVIDE` sets `stats.failure`. `vsr_io_run`
   returns it, as it returns an executor error from `submit_and_wait`.
+- **Errno classes.** Only a programming errno stops the engine. A shortage
+  or an environment errno is retried after `vsr_io_engine_backoff`, and an
+  environment one is shown in `stats.waiting` (decisions/errno-classes).
 - **Refused by the core.** An event the core refuses is dropped and
   counted, with its lease returned or freed. It is never retried for ever.
 - **Malformed ops.** A malformed op completes FAILED, and a refused or
