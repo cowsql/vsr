@@ -4226,7 +4226,9 @@ static bool load_unwritten(const struct vsr_io_store *store, uint64_t offset,
 
 /* The block-aligned file range covering the records one read brings in
  * one slab: the batch is cut where the range would exceed the slab or
- * leave the segment, or before a record not on media yet. A base file
+ * leave the segment, before a record not on media yet, or before one that
+ * lies before the first: an APPEND of held entries stored a lower op later
+ * (decisions/uncommitted-tail-moves). A base file
  * record's length is not known: the read takes a slab from its offset and
  * is short at the file's end. */
 static void load_range(const struct vsr_io_store *store,
@@ -4248,6 +4250,7 @@ static void load_range(const struct vsr_io_store *store,
         uint64_t record_end = round_up(refs[n].offset + refs[n].length, block);
 
         if (n > 0 && (segment_of(store, refs[n].offset) != segment ||
+                      refs[n].offset < begin ||
                       record_end - begin > slab_bytes ||
                       load_unwritten(store, refs[n].offset, refs[n].length))) {
             break;

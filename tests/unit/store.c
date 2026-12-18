@@ -6363,6 +6363,267 @@ static void test_recovery_reclaims(void)
     }
 }
 
+/* -------------------------------------------------------------------------
+ * Entries stored again (decisions/uncommitted-tail-moves)
+ * ---------------------------------------------------------------------- */
+
+/* An APPEND that names `count` entries of the APPEND of `from` again, from its
+ * entry `index`: the same entries, bodies included. */
+static const struct txn *txn_again(uint64_t sequence, const struct txn *from,
+                                   uint32_t index, uint32_t count)
+{
+    struct txn *t = txn_begin(sequence);
+
+    txn_add(t, VSR_STORE_APPEND, from->entries[index].op, count,
+            &from->entries[index]);
+    return txn_finish(t);
+}
+
+/* A log of ops 1 to 4, two clients' entries 1 and 3 and 2 and 4, at
+ * sequences 2 and 3; then hard states until another slot is the current. */
+static uint64_t again_setup(const struct config *c)
+{
+    uint64_t sequence = 3;
+    uint32_t current;
+
+    harness_open(c);
+    harness_start(VSR_START_NEW);
+    store_run(txn_identity(1, VSR_MEMBER_FULL));
+    store_run(txn_append(2, 2, 100));
+    store_run(txn_append(3, 2, 100));
+    current = h.store->current;
+    while (h.store->current == current) {
+        store_run(txn_hard(++sequence, VSR_MEMBER_FULL));
+    }
+    return sequence;
+}
+
+/* What an APPEND of held entries leaves as it was: the log, its end, each op's
+ * client and link to the client's entry before, and each client's latest. */
+struct again_index {
+    uint64_t log_begin;
+    uint64_t log_end;
+    struct vsr_io_op_ref ops[5];
+    uint64_t retained[2];
+};
+
+static struct again_index again_index(void)
+{
+    struct again_index x;
+
+    memset(&x, 0, sizeof(x));
+    x.log_begin = h.store->log_begin;
+    x.log_end = h.store->log_end;
+    for (uint64_t op = 1; op < 5; ++op) {
+        x.ops[op] = *op_ref(op);
+    }
+    for (uint32_t i = 0; i < 2; ++i) {
+        struct vsr_id client = {0x1000 + i, 1};
+
+        x.retained[i] = client_of(client)->retained;
+    }
+    return x;
+}
+
+static void same_index(const struct again_index *x)
+{
+    CHECK(h.store->log_begin == x->log_begin &&
+          h.store->log_end == x->log_end);
+    for (uint64_t op = 1; op < 5; ++op) {
+        const struct vsr_io_op_ref *ref = op_ref(op);
+
+        CHECK(ref->op == op);
+        CHECK(ref->client.hi == x->ops[op].client.hi &&
+              ref->client.lo == x->ops[op].client.lo);
+        CHECK(ref->previous == x->ops[op].previous);
+    }
+    for (uint32_t i = 0; i < 2; ++i) {
+        struct vsr_id client = {0x1000 + i, 1};
+
+        CHECK(client_of(client)->retained == x->retained[i]);
+    }
+}
+
+/* Ops 1 to 4 as their APPENDs stored them, at revision `sequence`, and each
+ * client's latest entry; at an older revision than the last APPEND of held
+ * entries, a REQUEST load is told to try again, as after a TRUNCATE. */
+static void again_entries(uint64_t sequence)
+{
+    const bool older = sequence < h.store->reindexed;
+    const struct txn *const from[] = {&txns[2], &txns[2], &txns[3], &txns[3]};
+    const uint32_t index[] = {0, 1, 0, 1};
+    uint64_t first = 1;
+
+    /* A LOAD may end where the next op is in another record. */
+    while (first < 5) {
+        const struct vsr_loaded *loaded;
+        const struct vsr_entry *entries;
+        uint32_t lease = NONE;
+        uint64_t op = load_log(sequence, first, 5, 4, limits.message_bytes);
+
+        harness_run();
+        loaded = expect_loaded(op, VSR_IO_OK, &lease);
+        CHECK(loaded->count >= 1 && loaded->next == first + loaded->count);
+        entries = loaded->items;
+        for (uint32_t i = 0; i < loaded->count; ++i) {
+            check_entry(&entries[i], from[first - 1 + i], index[first - 1 + i]);
+        }
+        first = loaded->next;
+        release_lease(lease);
+    }
+    for (uint32_t i = 0; i < 2; ++i) {
+        struct vsr_id client = {0x1000 + i, 1};
+        const struct vsr_loaded *loaded;
+        uint32_t lease = NONE;
+        uint64_t op = load_request(sequence, client);
+
+        harness_run();
+        loaded = expect_loaded(op, older ? VSR_IO_RETRY : VSR_IO_OK, &lease);
+        if (!older) {
+            CHECK(loaded->count == 1);
+            check_entry(loaded->items, &txns[3], i);
+            release_lease(lease);
+        }
+    }
+}
+
+/* Held entries named again: the log, its end and the clients' index stay,
+ * each op's record is the new one, and the older revision still reads them
+ * where they were. */
+static void test_append_again(void)
+{
+    const struct config c = plain_config();
+    struct again_index before;
+    uint64_t sequence = again_setup(&c);
+    uint64_t moved;
+
+    before = again_index();
+    store_run(txn_again(moved = ++sequence, &txns[2], 1, 1));
+    store_run(txn_again(++sequence, &txns[3], 0, 2));
+    same_index(&before);
+    CHECK(op_ref(1)->sequence == 2 && op_ref(2)->sequence == moved);
+    CHECK(op_ref(3)->sequence == sequence && op_ref(4)->sequence == sequence);
+    CHECK(h.store->versions_count == 3);
+    again_entries(sequence);
+    again_entries(moved - 1);
+    harness_close();
+}
+
+/* Refused, the store failed: an APPEND that begins below log_begin, one that
+ * goes past the end from inside the log, a gap, and an op of another client. */
+static void test_append_again_refused(void)
+{
+    static struct vsr_entry entries[3];
+    const struct config c = plain_config();
+
+    for (uint32_t way = 0; way < 4; ++way) {
+        uint64_t sequence = again_setup(&c);
+        struct txn *t;
+        uint64_t first = 0;
+        uint32_t count = 0;
+
+        store_run(txn_trim(++sequence, 2));
+        entries[0] = txns[2].entries[0];
+        entries[1] = txns[2].entries[1];
+        entries[2] = txns[3].entries[0];
+        switch (way) {
+        case 0: /* Ops 1 to 3, log_begin 2. */
+            first = 1;
+            count = 3;
+            break;
+        case 1: /* Ops 3 to 5, log_end 5. */
+            entries[0] = txns[3].entries[0];
+            entries[1] = txns[3].entries[1];
+            entries[2] = txns[3].entries[1];
+            entries[2].op = 5;
+            first = 3;
+            count = 3;
+            break;
+        case 2: /* Op 6, log_end 5. */
+            entries[0] = txns[3].entries[1];
+            entries[0].op = 6;
+            first = 6;
+            count = 1;
+            break;
+        default: /* Op 3 of client 0x1001, which is 0x1000's. */
+            entries[0] = txns[3].entries[1];
+            entries[0].op = 3;
+            first = 3;
+            count = 1;
+            break;
+        }
+        t = txn_begin(++sequence);
+        txn_add(t, VSR_STORE_APPEND, first, count, entries);
+        expect_completion(submit(txn_finish(t)), VSR_IO_CORRUPT);
+        CHECK(h.store->state == VSR_IO_STORE_FAILED);
+        harness_close();
+    }
+}
+
+/* A crash in a move: a restart from each revision, before the first piece,
+ * between them and after the last, recovers ops 1 to 4 and the clients'
+ * index as they were. */
+static void test_again_recovers(void)
+{
+    const struct config c = plain_config();
+
+    for (uint32_t pieces = 0; pieces <= 2; ++pieces) {
+        uint64_t sequence = again_setup(&c);
+        struct again_index before = again_index();
+
+        if (pieces >= 1) {
+            store_run(txn_again(++sequence, &txns[2], 0, 2));
+        }
+        if (pieces >= 2) {
+            store_run(txn_again(++sequence, &txns[3], 0, 2));
+        }
+        expect_recovered(&c, sequence);
+        same_index(&before);
+        again_entries(sequence);
+        harness_close();
+    }
+}
+
+/* Once the slots behind a move have freed, recovery meets ops 3 and 4 before
+ * ops 1 and 2: their last records are in that order. It fills in what it
+ * meets, and rebuilds the clients' index as if it had read them in order. */
+static void test_again_recovers_later_first(void)
+{
+    struct config c = plain_config();
+    struct again_index before;
+    uint64_t sequence;
+    uint64_t op;
+    uint32_t current;
+
+    c.segments = c.max_segments = 4;
+    sequence = again_setup(&c);
+    before = again_index();
+    store_run(txn_again(++sequence, &txns[2], 0, 2));
+    current = h.store->current;
+    while (h.store->current == current) {
+        store_run(txn_hard(++sequence, VSR_MEMBER_FULL));
+    }
+    store_run(txn_again(++sequence, &txns[3], 0, 2));
+    const uint64_t later = sequence;
+    store_run(txn_again(++sequence, &txns[2], 0, 2));
+    op = submit_sync(sequence);
+    harness_run();
+    expect_completion(op, VSR_IO_OK);
+    expect_completion(submit_reclaim(sequence), VSR_IO_OK);
+    harness_run();
+    /* Nothing older than ops 3 and 4 is left. */
+    CHECK(vsr_io_store_free_floor(h.store) == later);
+    for (uint32_t i = 0; i < h.store->slots; ++i) {
+        CHECK(h.store->segments[i].phase == VSR_IO_SEGMENT_FREE ||
+              h.store->segments[i].first_sequence >= later - 1);
+    }
+    expect_recovered(&c, sequence);
+    same_index(&before);
+    CHECK(op_ref(3)->sequence == later && op_ref(1)->sequence == sequence);
+    again_entries(sequence);
+    harness_close();
+}
+
 /* The one log set aside holds these bytes, and `log` is another one. */
 static void expect_log_aside(const unsigned char *image, uint64_t size)
 {
@@ -14096,6 +14357,10 @@ int VSR_STORE_TESTS_MAIN(int argc, char **argv)
     RUN(test_full_state);
     RUN(test_bad_descriptor);
     RUN(test_recovery_reclaims);
+    RUN(test_append_again);
+    RUN(test_append_again_refused);
+    RUN(test_again_recovers);
+    RUN(test_again_recovers_later_first);
     RUN(test_recover_prefixes);
     RUN(test_recover_prefixes_dsync);
     RUN(test_recover_torn);
