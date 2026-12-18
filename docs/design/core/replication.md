@@ -2,7 +2,7 @@
 
 Covers: `src/protocol.c`, `src/protocol.h`
 Contract: `include/vsr.h`; docs/design/model.md "Replication and recovery", "Storage and application state", "Client and read semantics", "Memory, scheduling, and failure"; docs/protocol.md "Authority and quorums", "Preparation and view change", "Restart and persistence"; docs/vsr-api.md "Driving the core", "Requests, replies, and reads", "Indexed storage"
-Tests: `tests/unit/inline_members.c`, `tests/integration/replication.c`, `tests/integration/normal_contract.c`, `tests/integration/clients.c`, `tests/integration/room.c`, `tests/integration/failures.c`, `tests/integration/lifecycle.c`, `tests/regression/lagging_reload.c`, `tests/regression/load_across_epochs.c`, `tests/regression/pressure_reload.c`, `tests/regression/trim_resend.c`, `tests/regression/reply_restore.c`, `tests/regression/restore_client_load.c`, `tests/regression/view_change_minimum.c`, `tests/regression/dead_backup_apply.c`, `tests/regression/stuck_backup_messages.c`, `tests/fuzzy/cluster.c`
+Tests: `tests/unit/inline_members.c`, `tests/integration/replication.c`, `tests/integration/normal_contract.c`, `tests/integration/clients.c`, `tests/integration/room.c`, `tests/integration/failures.c`, `tests/integration/lifecycle.c`, `tests/regression/lagging_reload.c`, `tests/regression/load_across_epochs.c`, `tests/regression/pressure_reload.c`, `tests/regression/trim_resend.c`, `tests/regression/reply_restore.c`, `tests/regression/restore_client_load.c`, `tests/regression/view_change_minimum.c`, `tests/regression/dead_backup_apply.c`, `tests/regression/stuck_backup_messages.c`, `tests/regression/waiting_status.c`, `tests/fuzzy/cluster.c`
 
 ## Purpose
 
@@ -18,7 +18,8 @@ in normal operation and the work it issues from that state. It owns:
 - client request routes, the client cache and replies;
 - boot from the store, up to the point where `src/transition.c` takes over;
 - the emission helpers every core module uses to issue an effect or send a
-  message, nonces, internal no-ops and the readiness test.
+  message, nonces, internal no-ops and the readiness test;
+- what the replica waits for, `vsr_status.waiting`.
 
 Of these, [log.md](log.md) holds the log cache and frontiers, the storage
 transactions, the hard state and boot, and [requests.md](requests.md) holds
@@ -30,7 +31,7 @@ handling and the tests that prove it.
 and the helpers the other core modules call (all but `vsr_protocol_send`,
 which only this module calls). Its public entry points
 (`vsr_protocol_size`, `_init`, `_event`, `_complete`, `_poll`,
-`_relieve_pressure`, `_deadline`, `_stop`) are declared in `src/internal.h`
+`_relieve_pressure`, `_deadline`, `_stop`, `_waiting`) are declared in `src/internal.h`
 and called by `src/core.c`.
 
 View change, recovery, discovery, state transfer and boot restore are the
@@ -303,8 +304,8 @@ A TIME event arms `heartbeat_at`, `election_at` and each peer's `retry_at` if
 unset. At `heartbeat_at` every peer's heartbeat is marked due; at a peer's
 `retry_at` its `sent` falls back to `prepared`. `vsr_protocol_normal` re-arms
 all of them. `vsr_protocol_deadline` reports the earliest of `heartbeat_at`,
-the peers' `retry_at`, `append_at` and the extension modules' deadline, each
-only while something would act on it
+the peers' `retry_at`, `append_at`, the waiting onsets and the extension
+modules' deadline, each only while something would act on it
 ([decisions/deadline-means-work](../decisions/deadline-means-work.md)):
 
 - `heartbeat_at` and the peers' `retry_at` count in every state, since every
@@ -318,8 +319,45 @@ only while something would act on it
   outstanding, and its entry is cached or could be loaded, so a host that
   wakes at the deadline waits for outstanding SENDs at most `retry_ns`.
   `vsr_protocol_normal` and `vsr_protocol_configuration` clear it.
+- A waiting flag's onset counts while its cause holds and the flag isn't
+  set: the TIME that reaches it sets the flag ("Waiting").
 - The backup's `election_at` is reported by the transition module, whose
   poll acts on it.
+
+### Waiting
+
+`vsr_protocol_waiting` keeps `vsr_status.waiting`. `src/core.c` calls it after
+every admitted event and every poll, and once more before a step ends, so the
+flags are current at each poll and after each TIME; a change calls
+`vsr_changed`, so the step reports `STATE_CHANGED`. A flag is set once its
+onset, `view_timeout_ns` after its cause began, is at or before `now`, and is
+cleared when the cause is gone or its onset moves ahead
+([decisions/waiting-counts-op-age](../decisions/waiting-counts-op-age.md)).
+A cause dated before the first TIME counts from that TIME (`origin`). Each
+onset costs constant time:
+
+- **STORE**: the transaction past `safe_sequence`, if one is out, is the
+  oldest STORE not yet safe, since transactions turn safe in sequence order;
+  each records `now` when it is emitted (`emitted`).
+- **LOAD**: the runtime keeps its published LOADs in a list in publication
+  order, so the head is the oldest (`vsr_operation_oldest_load`). A LOAD
+  leaves it when its completion is admitted, `RETRY` included, or when a stop
+  recycles it unissued.
+- **ROOM**: `room_since` is when `entries_left` went to 0, `VSR_NO_DEADLINE`
+  while there is room. The checkpoint module reports a failed CAPTURE or a
+  SNAPSHOT_SYNC that ended `RETRY` (`vsr_protocol_checkpoint_failed`, which
+  sets `room_failed` while the room is 0) and each publication
+  (`vsr_protocol_checkpoint_published`, which restarts `room_since` and
+  clears `room_failed`). The cause holds only with `room_failed`.
+- **QUORUM**: `quorum_since` is when this NORMAL primary began to hold a
+  stable entry above `desired_commit` (invariant 7's commitment) or when that
+  commitment last changed while it did; `quorum_commit` holds the commitment
+  it was then.
+
+In FAILED, STOPPING, STOPPED and RETIRED, and once quiesced, the flags are 0
+and `room_since` and `quorum_since` are reset. `vsr_protocol_aside` says
+whether STORE, LOAD or ROOM is set; modules read it and the flags, and none
+recomputes them. Nothing in this module acts on them.
 
 ### Emission and sends
 
@@ -502,6 +540,9 @@ commitment is inconsistent storage.
   dead member's SEND no longer than "Commit notification" allows. Over real
   engines, `test_backup_down` in `tests/integration/engine.c` proves the
   first with a crashed backup, which then recovers and catches up.
+- `tests/regression/waiting_status.c`: each waiting flag's onset, deadline,
+  `STATE_CHANGED` and end, in both durability modes, and the states that
+  report none.
 - `tests/fuzzy/cluster.c`: seeded and fuzzed clusters under faults, with the
   memory host's convergence and storage oracles.
 

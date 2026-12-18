@@ -39,6 +39,10 @@
 #define VSR_SIM_MAX_RING 32768u
 #define VSR_SIM_MAX_VECS 1024u
 #define VSR_SIM_PATH_BYTES 4096u
+/* Every kind of disk record, as vsr_sim_disk_hang hangs them. */
+#define VSR_SIM_DISK_EVERY                                                     \
+    (VSR_SIM_DISK_READ | VSR_SIM_DISK_WRITE | VSR_SIM_DISK_FALLOCATE |         \
+     VSR_SIM_DISK_FSYNC | VSR_SIM_DISK_PATH)
 /* Bytes one direction of a connection holds (in flight plus unread) before
  * a SEND waits for space; a SEND takes what fits, so results are short. */
 #define VSR_SIM_SOCKET_BUFFER (UINT64_C(256) * 1024)
@@ -388,8 +392,8 @@ struct vsr_sim_node {
     struct vsr_sim_disk disk;
     struct vsr_sim_disk_faults own_faults; /* In force with has_own_faults. */
     uint32_t has_own_faults;
-    uint32_t disk_hung;
-    /* Due events of records on the hung disk, until the hang ends. */
+    uint32_t disk_hung; /* Set of enum vsr_sim_disk_op the disk hangs. */
+    /* Due events of hung records, until the hang lets them go. */
     struct vsr_sim_event *held;
     uint32_t held_count;
     uint32_t held_capacity;
@@ -560,6 +564,9 @@ int vsr_sim_disk_init(struct vsr_sim_disk *disk, uint64_t block_bytes);
 void vsr_sim_disk_free(struct vsr_sim_disk *disk);
 void vsr_sim_disk_start(struct vsr_sim_node *node, uint32_t op);
 void vsr_sim_disk_finish(struct vsr_sim_node *node, uint32_t op);
+/* The record's kind, a bit of enum vsr_sim_disk_op, as error_ops and
+ * vsr_sim_disk_hang_ops name it. */
+uint32_t vsr_sim_disk_kind(uint8_t opcode);
 /* The last reference to a file or directory object went away. */
 void vsr_sim_disk_close(struct vsr_sim_node *node, uint32_t object);
 /* Applies the crash model: the name changes at risk, then the unsynced blocks,

@@ -687,6 +687,9 @@ void vsr_io_store_init(struct vsr_io_store *store, void *metadata,
     store->stores = (struct vsr_io_pending_store *)(void *)(base + plan.stores);
     store->syncs = (struct vsr_io_pending_sync *)(void *)(base + plan.syncs);
     store->loads = (struct vsr_io_pending_load *)(void *)(base + plan.loads);
+    for (uint32_t i = 0; i < limits->operations; ++i) {
+        store->loads[i].refs = i;
+    }
     store->load_refs =
         (struct vsr_io_load_ref *)(void *)(base + plan.load_refs);
     store->base_slot = -1;
@@ -794,31 +797,43 @@ static struct vsr_io_pending_load *loads_at(struct vsr_io_store *store,
                                    store->limits.operations)];
 }
 
-/* The record references of a queued load: batch_entries per queue slot. */
-static struct vsr_io_load_ref *load_refs(struct vsr_io_store *store,
+/* The record references of a queued load: its block of batch_entries. */
+static struct vsr_io_load_ref *load_refs(const struct vsr_io_store *store,
                                          const struct vsr_io_pending_load *load)
 {
-    size_t slot = (size_t)(load - store->loads);
-
-    return &store->load_refs[slot * store->limits.batch_entries];
+    return &store->load_refs[(size_t)load->refs * store->limits.batch_entries];
 }
 
 static void read_settled(struct vsr_io_store *store);
 
-/* Drops the head load, releasing the slab of a cold read that is not
- * handed to a lease. */
-static void loads_pop(struct vsr_io_store *store, bool release_slab)
+/* Drops the load at position `i` of the queue, releasing the slab of a cold
+ * read that is not handed to a lease. The loads behind it close up, in their
+ * order, and its slot, with its block of refs, goes to the free end. The end of
+ * a load whose read failed settles the reads' wait. */
+static void loads_remove(struct vsr_io_store *store, uint32_t i,
+                         bool release_slab)
 {
-    struct vsr_io_pending_load *load = loads_at(store, 0);
+    struct vsr_io_pending_load *load = loads_at(store, i);
+    struct vsr_io_pending_load gone;
 
     if (release_slab && load->slab != NONE) {
         vsr_io_pool_release(&store_replica(store)->io->pool, load->slab);
     }
     load->slab = NONE;
-    store->loads_head =
-        ring_slot(store->loads_head, 1, store->limits.operations);
+    gone = *load;
+    if (i == 0) {
+        store->loads_head =
+            ring_slot(store->loads_head, 1, store->limits.operations);
+    } else {
+        for (; i + 1 < store->loads_count; ++i) {
+            *loads_at(store, i) = *loads_at(store, i + 1);
+        }
+        *loads_at(store, i) = gone;
+    }
     store->loads_count--;
-    read_settled(store);
+    if (gone.failed != 0) {
+        read_settled(store);
+    }
 }
 
 /* The sequence the next STORE must carry: after the newest held one. */
@@ -855,7 +870,7 @@ static void wait_clear(struct vsr_io_store *store,
     waiting_update(store);
 }
 
-/* The cold read of the head load worked, or that load is over: nothing is left
+/* A cold read worked, or the load whose read failed is over: nothing is left
  * of one that failed. */
 static void read_settled(struct vsr_io_store *store)
 {
@@ -915,7 +930,7 @@ static void store_fail(struct vsr_io_store *store, int32_t status)
         struct vsr_io_pending_load *load = loads_at(store, 0);
 
         complete(store, load->op, VSR_IO_FAILED, NONE, NULL);
-        loads_pop(store, load->state != LOAD_READING);
+        loads_remove(store, 0, load->state != LOAD_READING);
     }
     store->base_state = BASE_NONE;
     store->flush_pending = FLUSH_NONE;
@@ -4111,7 +4126,7 @@ static int32_t build_client(const struct vsr_io_store *store,
     return VSR_IO_OK;
 }
 
-/* Builds the result of the head load from `source` in a fresh lease and
+/* Builds the result of `load` from `source` in a fresh lease and
  * completes it. The lease takes `slab`: a cold read's, or the copy of a
  * hot result; NONE for an empty one. */
 static void load_finish(struct vsr_io_store *store,
@@ -4154,39 +4169,45 @@ static void load_finish(struct vsr_io_store *store,
     complete(store, load->op, VSR_IO_OK, lease, loaded);
 }
 
-/* Answers queued loads from the head while leases are free: a read one, a
- * hot one (copied into a FREE slab), an empty one; stops at a cold one,
- * which prepare reads, and at a hot one that finds no slab: it stays at the
- * head and the next poll tries it again (decisions/hot-load-copies). */
+/* Answers the queued loads it can, from the head, while leases are free: a read
+ * one, a hot one (copied into a FREE slab), an empty one. It passes over the
+ * cold ones, which prepare reads in their order, and a hot one that finds no
+ * slab: that one stays in the queue and the next poll tries it again
+ * (decisions/hot-load-copies). */
 static void loads_drain(struct vsr_io_store *store)
 {
     struct vsr_io_replica *replica = store_replica(store);
     struct vsr_io_pool *pool = &replica->io->pool;
+    uint32_t i = 0;
 
-    while (store->loads_count > 0 && store->state != VSR_IO_STORE_FAILED) {
-        struct vsr_io_pending_load *load = loads_at(store, 0);
+    while (i < store->loads_count && store->state != VSR_IO_STORE_FAILED &&
+           replica->leases_free > 0) {
+        struct vsr_io_pending_load *load = loads_at(store, i);
         struct vsr_io_load_ref *refs = load_refs(store, load);
         struct load_source source = {NULL, 0, 0, false};
         uint32_t slab = NONE;
 
-        if (load->state == LOAD_READING || replica->leases_free == 0) {
-            return;
+        if (load->state == LOAD_READING) {
+            i++;
+            continue;
         }
         if (load->state == LOAD_READ) {
             source.base = vsr_io_pool_slab(pool, load->slab);
             source.offset = load->offset;
             source.length = load->got;
             load_finish(store, load, refs, &source, load->slab);
-            loads_pop(store, false); /* The lease has the slab. */
+            loads_remove(store, i, false); /* The lease has the slab. */
             continue;
         }
         if (load->count > 0) {
             if (!load_hot(store, load, refs)) {
-                return;
+                i++;
+                continue;
             }
             slab = vsr_io_pool_acquire(pool, false);
             if (slab == NONE) {
-                return;
+                i++;
+                continue;
             }
             source.base = vsr_io_pool_slab(pool, slab);
             source.hot = true;
@@ -4194,7 +4215,7 @@ static void loads_drain(struct vsr_io_store *store)
                       pool->slab_bytes);
         }
         load_finish(store, load, refs, &source, slab);
-        loads_pop(store, false);
+        loads_remove(store, i, false);
     }
 }
 
@@ -4265,22 +4286,43 @@ static void load_range(const struct vsr_io_store *store,
     load->length = end - begin;
 }
 
-/* The head load ends with `status` in a prepare, after this round's last poll:
- * the next one, which nothing else need bring soon, gives it to the core. The
- * delay keeps a load that the core asks again at once from spinning. */
-static void load_refuse(struct vsr_io_store *store, int32_t status)
+/* The load at position `i` ends with `status` in a prepare, after this round's
+ * last poll: the next one, which nothing else need bring soon, gives it to the
+ * core. The delay keeps a load that the core asks again at once from
+ * spinning. */
+static void load_refuse(struct vsr_io_store *store, uint32_t i, int32_t status)
 {
     struct vsr_io_replica *replica = store_replica(store);
 
-    complete(store, loads_at(store, 0)->op, status, NONE, NULL);
-    loads_pop(store, true);
+    complete(store, loads_at(store, i)->op, status, NONE, NULL);
+    loads_remove(store, i, true);
     vsr_io_deadlines_arm(&replica->io->deadlines, replica->deadline_flush,
                          earlier(replica->io->now + STORE_WAIT_MIN_NS,
                                  vsr_io_store_deadline(store)));
 }
 
-/* Issues the cold read of the head load into a slab, unless the last try
- * failed and its delay still runs. */
+/* The position of the first cold load in the queue: one whose read is out or
+ * done, or one with a record that is not in the ring. The hot loads ahead of it
+ * don't count; loads_count when there is none. */
+static uint32_t loads_cold_first(struct vsr_io_store *store)
+{
+    uint32_t i = 0;
+
+    for (; i < store->loads_count; ++i) {
+        struct vsr_io_pending_load *load = loads_at(store, i);
+
+        if (load->state != LOAD_QUEUED ||
+            (load->count > 0 &&
+             !load_hot(store, load, load_refs(store, load)))) {
+            break;
+        }
+    }
+    return i;
+}
+
+/* Issues the cold read of the first cold load into a slab, unless the last try
+ * failed and its delay still runs. The cold loads are read one at a time, in
+ * their order: none while the one ahead is out or waits for a lease. */
 static bool prepare_load(struct vsr_io *io, uint32_t replica,
                          struct vsr_io_store *store, struct vsr_io_sqe *sqe)
 {
@@ -4288,13 +4330,18 @@ static bool prepare_load(struct vsr_io *io, uint32_t replica,
     struct vsr_io_load_ref *refs;
     uint32_t slab;
     uint32_t slot;
+    uint32_t i;
     int32_t fd;
 
     if (store->loads_count == 0 || store->cold_active != 0 ||
         store->waits[VSR_IO_STORE_WAIT_READ].state != WAIT_NONE) {
         return false;
     }
-    load = loads_at(store, 0);
+    i = loads_cold_first(store);
+    if (i == store->loads_count) {
+        return false; /* Answered from poll. */
+    }
+    load = loads_at(store, i);
     refs = load_refs(store, load);
     if (load->state == LOAD_QUEUED && load->base != 0) {
         /* A base file read resolved when accepted: a PUBLISH or RESTORE
@@ -4306,7 +4353,7 @@ static bool prepare_load(struct vsr_io *io, uint32_t replica,
         load->base = 0;
         status = resolve_client(store, load, refs);
         if (status != VSR_IO_OK) {
-            load_refuse(store, status);
+            load_refuse(store, i, status);
             return false;
         }
     }
@@ -4318,7 +4365,7 @@ static bool prepare_load(struct vsr_io *io, uint32_t replica,
     if (fd < 0) {
         /* The base's file is closed, or not open yet: the core asks again. */
         STORE_ASSERT(load->base != 0);
-        load_refuse(store, VSR_IO_RETRY);
+        load_refuse(store, i, VSR_IO_RETRY);
         return false;
     }
     if (load->base == 0 &&
@@ -4353,26 +4400,31 @@ static bool prepare_load(struct vsr_io *io, uint32_t replica,
     return true;
 }
 
-/* The cold read completed: the head load decodes once a lease is free. One
- * that failed goes out again after the reads' delay, the load at the head
- * until then, or fences the store (try_failed).
+/* The cold read completed: its load decodes once a lease is free. One that
+ * failed goes out again after the reads' delay, the load first among the cold
+ * ones until then, or fences the store (try_failed).
  * When the store was fenced meanwhile the load is gone and the slab is
  * only now safe to release. */
 static void load_done(struct vsr_io_store *store, int32_t result)
 {
-    struct vsr_io_pending_load *load;
+    struct vsr_io_pending_load *load = NULL;
 
     store->cold_active = 0;
-    if (store->loads_count == 0 || loads_at(store, 0)->state != LOAD_READING) {
+    for (uint32_t i = 0; i < store->loads_count && load == NULL; ++i) {
+        if (loads_at(store, i)->state == LOAD_READING) {
+            load = loads_at(store, i);
+        }
+    }
+    if (load == NULL) {
         vsr_io_pool_release(&store_replica(store)->io->pool, store->cold_slab);
         return;
     }
-    load = loads_at(store, 0);
     load->slot = NONE;
     if (result < 0) {
         vsr_io_pool_release(&store_replica(store)->io->pool, load->slab);
         load->slab = NONE;
         load->state = LOAD_QUEUED;
+        load->failed = 1;
         try_failed(store, VSR_IO_STORE_WAIT_READ, &store->load_failed, result);
         return;
     }
@@ -4385,6 +4437,7 @@ int vsr_io_store_load(struct vsr_io_store *store, uint64_t op,
                       const struct vsr_store_read *read)
 {
     struct vsr_io_pending_load *load;
+    uint32_t refs;
     int32_t status;
 
     if (store == NULL || op == 0 || read == NULL) {
@@ -4409,7 +4462,9 @@ int vsr_io_store_load(struct vsr_io_store *store, uint64_t op,
     }
     load = loads_at(store, store->loads_count);
     store->loads_count++;
+    refs = load->refs;
     memset(load, 0, sizeof(*load));
+    load->refs = refs;
     load->op = op;
     load->read = *read;
     load->state = LOAD_QUEUED;
@@ -6806,9 +6861,7 @@ static bool segment_loading(const struct vsr_io_store *store, uint32_t slot)
     for (uint32_t i = 0; i < store->loads_count; ++i) {
         const struct vsr_io_pending_load *load = &store->loads[ring_slot(
             store->loads_head, i, store->limits.operations)];
-        const struct vsr_io_load_ref *refs =
-            &store->load_refs[(size_t)(load - store->loads) *
-                              store->limits.batch_entries];
+        const struct vsr_io_load_ref *refs = load_refs(store, load);
 
         if (load->base != 0) {
             continue;

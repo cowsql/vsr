@@ -152,7 +152,7 @@ Each return, including an event error, reports:
 | `MORE` | Runnable work remains; drain without new input |
 | `OUTPUT_FULL` | Additional output needs slots; implies `MORE` |
 | `INPUT_BLOCKED` | The next event needs resources released by other work |
-| `STATE_CHANGED` | State, role, epoch, transition phase, view, or latched failure changed |
+| `STATE_CHANGED` | State, role, epoch, transition phase, view, `waiting` or latched failure changed |
 
 `VSR_OK` means all input was consumed and no immediately runnable work remains;
 external operations may still be outstanding. `VSR_AGAIN` indicates a work budget
@@ -172,11 +172,9 @@ completions and feed them back after dispatch; do not call into the core
 reentrantly. On `MORE`, drain before adding requests. If blocked without `MORE`,
 service completions and time rather than repeatedly offering the same request.
 Reorder an adapter queue when a blocked proposal precedes a needed completion.
-A peer MESSAGE that waits on the replica's disk or completions is consumed, not
-refused: a backup takes no PREPARE entry whose cache slot holds one not yet
-stored, a fetch finding no free transfer slot or no offer gets no answer, and a
-READ_PROBE whose acknowledgment can't be emitted gets none. Each sender repeats
-on its own timer, so messages behind it keep moving.
+A peer MESSAGE that waits on the replica's disk or completions (PREPARE entries
+without a free cache slot, a fetch, a READ_PROBE) is dropped, not refused; its
+sender repeats it.
 Completions, STOP, and lease release retain progress capacity under saturation.
 
 Supply `TIME` regularly, including under sustained traffic. Its ID is monotonic
@@ -575,8 +573,10 @@ obligation; independent adapter readers can delay physical reclamation.
 view, primary, `committed`, `applied` (0 on witnesses), `stored_sequence` (the
 contiguous completed STORE prefix), `durable_sequence` (the completed SYNC
 prefix), `checkpoint_op`, `transition_op` (the epoch boundary),
-`outstanding_ops`, `outstanding_leases`, `configuration` (borrowed until the
-next step) and `failure`. `failure` holds the first fatal failure, its triggering
+`outstanding_ops`, `outstanding_leases`, `waiting` (the `VSR_WAITING_*` causes,
+as `include/vsr.h` defines them, that have kept the replica from its work for
+`view_timeout_ns`; 0 in FAILED, STOPPING, STOPPED and RETIRED; an onset ahead
+is a deadline), `configuration` (borrowed until the next step) and `failure`. `failure` holds the first fatal failure, its triggering
 operation and completion status when applicable: `IDENTITY` (store identity or
 mode mismatch), `STORAGE`, `APPLICATION`, `SNAPSHOT`, `EXHAUSTED` (a counter or
 the clock would wrap) or `INVARIANT` (internally inconsistent state, including a

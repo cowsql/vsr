@@ -247,6 +247,15 @@ void vsr_sim_set_node_disk(struct vsr_sim *sim, uint32_t node,
  * when the node restarts. A bad node index is a no-op.
  */
 void vsr_sim_disk_hang(struct vsr_sim *sim, uint32_t node, int hung);
+/*
+ * Hangs the records of the node's disk whose op is in ops, a set of
+ * enum vsr_sim_disk_op; 0 ends the hang. Otherwise as vsr_sim_disk_hang,
+ * which is this call with every op or none. A record whose op is not in the
+ * set completes as on a disk that doesn't hang. A call replaces the set: a
+ * held record whose op leaves it completes as at the end of a hang, and one
+ * whose op stays in it stays held.
+ */
+void vsr_sim_disk_hang_ops(struct vsr_sim *sim, uint32_t node, uint32_t ops);
 
 /*
  * The node's current executor handle. Its now is the node's skewed clock;

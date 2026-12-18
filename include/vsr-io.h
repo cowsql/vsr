@@ -1074,12 +1074,14 @@ int vsr_io_slab_release(struct vsr_io *io, uint16_t id);
  * store keeps every byte that is not on media and drops nothing: meanwhile it
  * takes STOREs up to write_behind_bytes unwritten, then holds them, so that
  * the core takes no more writes, and it goes on by itself once the disk works.
- * While a read fails, the loads behind it wait too: a primary takes no
- * request, and applies nothing that it must read. A snapshot whose clients
- * file can't be written or synced is taken again ("Application boundary").
- * vsr_io_store_status.waiting says what it waits for. Any other errno, such as
- * EBADF or EROFS, fails the store, and with it the replica: only a new start
- * helps. Bytes read back that fail their checksum fail the replica too.
+ * While a read fails, the other loads that must read wait too, and what the
+ * core needs them for; a load whose records are all still in memory, such as
+ * the client's record a primary loads for a request, is answered meanwhile.
+ * A snapshot whose clients file can't be written or synced is taken again
+ * ("Application boundary"). vsr_io_store_status.waiting says what it waits
+ * for. Any other errno, such as EBADF or EROFS, fails the store, and with it
+ * the replica: only a new start helps. Bytes read back that fail their
+ * checksum fail the replica too.
  * ---------------------------------------------------------------------- */
 
 enum vsr_io_sync_mode {
@@ -1241,6 +1243,8 @@ int vsr_io_attach(struct vsr_io *io,
  * keep driving the loop. The regions are the caller's again;
  * vsr_io_replica_core still returns the core, for vsr_deinit. */
 int vsr_io_detach(struct vsr_io_replica *replica);
+/* The core's status says what the replica waits for (its `waiting`, enum
+ * vsr_waiting), the store's the errno it waits out (its `waiting`). */
 void vsr_io_replica_status(const struct vsr_io_replica *replica,
                            struct vsr_status *core,
                            struct vsr_io_store_status *store);
