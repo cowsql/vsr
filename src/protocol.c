@@ -1678,6 +1678,7 @@ static void boot_complete(struct vsr *v, struct vsr_operation *op,
     p->safe_sequence = p->sync_requested = p->sync_completed = r->sequence;
     v->status.stored_sequence = v->status.durable_sequence = r->sequence;
     p->hard_sequence = p->entry_sequence = r->sequence;
+    p->start_move = true;
     p->log_begin = p->readable_begin = r->log_begin;
     p->log_end = p->written_end = p->stable_end = r->log_end;
     p->desired_commit = p->stable_commit = v->status.committed =
@@ -1956,8 +1957,11 @@ static bool reclaim_poll(struct vsr *v)
  * would move it again and again without freeing anything. The reserve's other
  * records pay for the two checkpoints. A TRUNCATE without entries needs none of
  * them: it leaves the records of those it removed behind the tail, so a move
- * frees something at once, and the move's own STOREs use it up
- * (decisions/uncommitted-tail-moves). */
+ * frees something at once, and the move's own STOREs use it up. Nor does the
+ * first move after a start, which may have lost such a TRUNCATE, but only a
+ * transfer that lacks room for the next entry begins that one: it stores
+ * nothing that would count to 8, and any other replica needn't pay for a move
+ * that a crash cuts short (decisions/uncommitted-tail-moves). */
 enum { MOVE_AFTER = 8 };
 
 /* Whether a piece of a move may go out: every entry is written, no STORE is
@@ -1984,6 +1988,7 @@ static bool move_due(const struct vsr *v)
            (v->status.role != VSR_MEMBER_FULL ||
             v->status.applied >= p->stable_commit) &&
            (p->truncate_sequence > p->entry_sequence ||
+            (p->start_move && vsr_transition_starves(v)) ||
             p->next_sequence - 1 - p->entry_sequence >= MOVE_AFTER);
 }
 
@@ -2061,6 +2066,7 @@ static bool move_poll(struct vsr *v)
     *t = (struct vsr_transaction){p->next_sequence, p->written_end, 0,    0, 0,
                                   v->now,           false,          false};
     p->entry_sequence = p->next_sequence++;
+    p->start_move = false;
     p->move_next = first + count;
     vsr_operation_publish(v, op);
     return true;

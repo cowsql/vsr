@@ -2800,6 +2800,11 @@ bool vsr_transition_storing(const struct vsr *v)
             target->compare_id != 0);
 }
 
+bool vsr_transition_starves(const struct vsr *v)
+{
+    return target_starves(v);
+}
+
 bool vsr_transition_recovery_owed(const struct vsr *v)
 {
     return transition_const(v)->quorum_recovery;

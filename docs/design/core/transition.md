@@ -358,6 +358,10 @@ The epoch module drives the handoff (see [epochs.md](epochs.md)). It calls:
   capture now. A transfer allows it between two chunks when the next doesn't
   fit and what it has proven is replayed, and once its last replay is over; a
   start once its replay is over.
+- `vsr_transition_storing` and `vsr_transition_starves`: whether a transfer
+  compares or stores a chunk, and whether it stands still for lack of room.
+  Replication moves no tail during the first, and the second lets the first move
+  after a start begin (decisions/uncommitted-tail-moves).
 - `vsr_transition_hard`: adjusts a hard state built here or by the
   checkpoint module. A RECOVERING record stays RECOVERING while the replica
   recovers; otherwise a TRANSFERRING epoch whose boundary is past the
@@ -526,7 +530,9 @@ ID. Message bodies are those of docs/vsr-api.md.
   ends before that one or holds another entry there (`partial_recovery`,
   `diverged`). An entry that must be replaced without room goes by a TRUNCATE
   alone, also across a crash before or after that STORE, and with room by one
-  STORE (`replaced`); the tail that stays moves at once (`replaced_after_tail`).
+  STORE (`replaced`); the tail that stays moves at once, and once more as a whole
+  after a crash that cuts its move short (`replaced_after_tail`). A start moves
+  no tail while no transfer lacks room (`start_alone`).
   Every TRUNCATE of these tests is checked against invariants 3 and 4
   (`observe_cut`).
 - `tests/integration/transfer_audit.c`: an offer made after a trim
