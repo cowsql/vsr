@@ -1164,8 +1164,9 @@ int vsr_io_prepare(struct vsr_io *io, uint64_t now_ns, struct vsr_io_sqe *sqes,
             *deadline_ns = replica->deferred[replica->deferred_head].due;
         }
     }
-    if (*count == capacity) {
-        /* Records may be left over: the loop comes straight back. */
+    if (*count == capacity || vsr_io_streams_poll_due(io)) {
+        /* Records may be left over, or a stream was marked to end after the
+         * last poll: the loop comes straight back. */
         *deadline_ns = io->now;
     }
     vsr_io_engine_check_closed(io);
