@@ -43,9 +43,9 @@
  * commits).
  *
  * IOW_TEST=name runs one case; IOW_SEED=n shifts every seed; IOW_TRACE=1
- * prints the simulation's trace. IOW_VIEWS=n sets how many views `reads` with
- * requests lasts, by default as many as without. A failure names the case and
- * its seed.
+ * prints the simulation's trace. IOW_VIEWS=n sets for how many view timeouts
+ * `reads` with requests keeps its views still, by default as many as without.
+ * A failure names the case and its seed.
  */
 
 #define MEMBERS 3u
@@ -1330,9 +1330,16 @@ static uint64_t last_view(void)
     return view;
 }
 
-static bool view_past(void *ctx)
+/* Members 2 and 3 are NORMAL in one view, which one of them leads. */
+static bool two_serve(void *ctx)
 {
-    return last_view() >= *(uint64_t *)ctx;
+    const struct vsr_status lagging = core_status(group.apps[1]);
+    const struct vsr_status away = core_status(group.apps[2]);
+
+    (void)ctx;
+    return lagging.state == VSR_STATE_NORMAL &&
+           away.state == VSR_STATE_NORMAL && lagging.view == away.view &&
+           lagging.primary != group.apps[0]->options.core.replica;
 }
 
 static bool left_view(void *ctx)
@@ -1342,26 +1349,21 @@ static bool left_view(void *ctx)
 }
 
 /* Member 1 is the primary whose reads fail, member 2 lags. Member 3 is away
- * until member 2 has asked member 1, in view after view, for entries it can't
- * read: member 1 then admits no message, since the fetch at the head of its
- * queue waits for a server slot that a LOAD holds, and from there on it leaves
- * each view at its timeout and takes the others with it. Were member 3 there
- * all along, the two could settle in one view and nothing would fill up.
- *
- * Without requests no entry stays uncommitted, and the two free their logs
- * again and again, for twice the views whose hard states would fill them. With
- * requests each of the two may end with a full log and an entry that the other
- * lacks, and commit nothing: each then stores its tail again at the end of its
- * log, which lets the slots behind it free (decisions/uncommitted-tail-moves),
- * so they last as many views. */
+ * until member 2 has asked member 1 for entries it can't read: member 1 then
+ * admits no message, since the fetch at the head of its queue waits for a
+ * server slot that a LOAD holds. Neither hears a quorum call for its view, so
+ * the views stand (decisions/view-called-by-quorum). Once member 3 is back, it
+ * and member 2 are NORMAL in one view within a few view timeouts, and serve
+ * when there are requests. The views then stay still for twice as many view
+ * timeouts as hard states would fill a log of the two. */
 static void reads_case(const struct mode *m, bool asking)
 {
     const uint32_t lagging = 1;
     const uint32_t away = 2;
-    uint64_t stored[MEMBERS];
     uint64_t fills;
     uint64_t views;
-    uint64_t want;
+    uint64_t view;
+    uint64_t answers;
 
     open_world(MEMBERS, m, "reads: %s requests", asking ? "with" : "without");
     iow.segments = 3;
@@ -1384,20 +1386,20 @@ static void reads_case(const struct mode *m, bool asking)
     vsr_sim_isolate(iow.sim, lagging, 0);
     vsr_sim_isolate(iow.sim, away, 1);
     wait_for(left_view, NULL);
-    want = last_view() + 7;
-    wait_for(view_past, &want);
+    run_for(7 * iow.view_timeout_ns);
+    view = last_view();
+    run_for(7 * iow.view_timeout_ns);
+    CHECK(last_view() == view);
     vsr_sim_isolate(iow.sim, away, 0);
-    for (uint32_t i = 0; i < MEMBERS; ++i) {
-        stored[i] = core_status(group.apps[i]).stored_sequence;
-    }
     think_ns = 200 * IOW_MS;
     clients_active(1, 8, asking);
-    want = last_view() + views;
-    wait_for(view_past, &want);
+    CHECK(run_until(two_serve, NULL, 4 * iow.view_timeout_ns));
+    view = last_view();
+    answers = served;
+    run_for(views * iow.view_timeout_ns);
+    CHECK(last_view() == view && two_serve(NULL));
+    CHECK(!asking || served > answers);
     check_waiting(1u);
-    for (uint32_t i = 1; i < MEMBERS; ++i) {
-        CHECK(core_status(group.apps[i]).stored_sequence - stored[i] > views);
-    }
     think_ns = 25 * IOW_MS;
     fault_end();
     finish();
@@ -1465,11 +1467,6 @@ static void test_smallest(void)
 
 static struct iow_app *cut_member;
 
-static bool cut_view_past(void *ctx)
-{
-    return core_status(cut_member).view >= *(uint64_t *)ctx;
-}
-
 static bool all_asked(void *ctx)
 {
     (void)ctx;
@@ -1490,20 +1487,33 @@ static bool cut_open(void)
            iow.limits.batch_entries;
 }
 
+static bool cut_caught_up(void *ctx)
+{
+    const struct iow_app *primary = primary_of();
+    const struct vsr_status cut = core_status(cut_member);
+
+    (void)ctx;
+    return primary != NULL && cut.state == VSR_STATE_NORMAL &&
+           cut.view == core_status(primary).view &&
+           cut.committed >= core_status(primary).committed;
+}
+
 /* A backup holds entries whose commitment it never heard of, more than one
  * STORE takes: the primary that sent them crashed. Its log has two slots more
  * than the smallest, whose bound on open entries would allow only one. The
- * backup is cut off from the other two, which go on, and leaves view after
- * view, a hard state each, for twice the views whose hard states would fill
- * its log. Each time its log is full it stores those entries again at the end
- * (decisions/uncommitted-tail-moves), so it never fails, and it catches up once
- * it is back. */
+ * backup is cut off from the other two, which go on, for CUT_VIEWS view
+ * timeouts. No quorum calls for a view it can reach, so it goes at most one
+ * view on and stores at most CUT_STORES times (decisions/view-called-by-quorum):
+ * it never fails, and its log never fills. It catches up once it is back, and
+ * the others' view moves at most once from then. */
 static void cut_case(const struct mode *m)
 {
+    enum { CUT_VIEWS = 2000, CUT_STORES = 4 };
     struct iow_app *primary;
     uint32_t away = 0;
-    uint64_t fills;
-    uint64_t want;
+    uint64_t views[MEMBERS];
+    uint64_t view;
+    uint64_t stored;
 
     open_world(MEMBERS, m, "cut");
     iow.limits.batch_entries = 2;
@@ -1534,13 +1544,22 @@ static void cut_case(const struct mode *m)
     CHECK(cut_open());
     vsr_sim_isolate(iow.sim, away, 0);
     vsr_sim_isolate(iow.sim, cut_member->node->index, 1);
+    view = core_status(cut_member).view;
+    stored = core_status(cut_member).stored_sequence;
     recover(primary);
-    fills = cut_member->options.store.segment_bytes *
-            cut_member->options.store.segments / iow.block_bytes;
-    want = core_status(cut_member).view + 2 * fills;
-    wait_for(cut_view_past, &want);
-    CHECK(dry[cut_member->node->index] > 0);
+    run_for(CUT_VIEWS * iow.view_timeout_ns);
+    CHECK(core_status(cut_member).view <= view + 1);
+    CHECK(core_status(cut_member).stored_sequence - stored <= CUT_STORES);
+    CHECK(cut_open());
+    for (uint32_t i = 0; i < MEMBERS; ++i) {
+        views[i] = core_status(group.apps[i]).view;
+    }
     vsr_sim_isolate(iow.sim, cut_member->node->index, 0);
+    wait_for(cut_caught_up, NULL);
+    for (uint32_t i = 0; i < MEMBERS; ++i) {
+        CHECK(group.apps[i] == cut_member ||
+              core_status(group.apps[i]).view <= views[i] + 1);
+    }
     finish();
 }
 

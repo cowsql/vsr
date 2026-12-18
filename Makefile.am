@@ -99,7 +99,7 @@ REGRESSION_TESTS = tests/regression/trim_resend \
   tests/regression/admitted_recovery tests/regression/witness_recovery \
   tests/regression/handoff_refuses_discovery \
   tests/regression/witness_stale_anchor \
-  tests/regression/restart_without_refill
+  tests/regression/restart_without_refill tests/regression/called_view
 FUZZY_TESTS = tests/fuzzy/cluster tests/fuzzy/cluster_extended \
   tests/fuzzy/cluster_late_votes tests/fuzzy/cluster_late_membership \
   tests/fuzzy/cluster_room
@@ -325,6 +325,10 @@ tests_regression_late_vote_SOURCES = tests/regression/late_vote.c \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
 tests_regression_late_vote_LDADD = $(LIBVSR)
+tests_regression_called_view_SOURCES = tests/regression/called_view.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_called_view_LDADD = $(LIBVSR)
 tests_regression_recovery_before_boundary_SOURCES = \
   tests/regression/recovery_before_boundary.c \
   tests/lib/memory.c tests/lib/memory.h \

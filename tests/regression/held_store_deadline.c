@@ -23,7 +23,10 @@
  * and reads the ones it sends. It holds the round's STORE while TIME goes one
  * by one, then completes it: the timers that expired meanwhile are acted on
  * there and then (decisions/deadline-means-work). The round sends its first
- * request, or, once its election timer has expired, enters the next view. */
+ * request, or, once its election timer has expired, enters the next view. A
+ * view round has no election timer until a quorum, itself among them, has
+ * called for its view, and its own call counts only once its hard state is
+ * safe (decisions/view-called-by-quorum): it stays in its view. */
 
 enum { VIEW_TIMEOUT = 50, SHORT = 40, LONG = 2 * VIEW_TIMEOUT + 10 };
 
@@ -187,15 +190,15 @@ static void hold(const struct round *round)
 int main(int argc, char **argv)
 {
     /* A catch-up's own election timer acts while the STORE is held, so a long
-     * one ends as a view round whose timer expires in its turn. */
+     * one ends as a view round, which only the replica itself calls for. */
     static const struct round rounds[] = {
         {"recovery", RECOVERY, VSR_STATE_RECOVERING, VSR_MSG_RECOVERY, LONG, 0},
         {"view", VIEW, VSR_STATE_VIEW_CHANGE, VSR_MSG_START_VIEW_CHANGE, LONG,
-         2},
+         1},
         {"catch-up", CATCHUP, VSR_STATE_VIEW_CHANGE, VSR_MSG_GET_STATE, SHORT,
          0},
         {"catch-up, then view", CATCHUP, VSR_STATE_VIEW_CHANGE,
-         VSR_MSG_START_VIEW_CHANGE, LONG, 2},
+         VSR_MSG_START_VIEW_CHANGE, LONG, 1},
         {"epoch", EPOCH, VSR_STATE_TRANSITIONING, VSR_MSG_GET_STATE, LONG, 0},
         {"warm-up", WARMUP, VSR_STATE_WARMING, VSR_MSG_GET_STATE, LONG, 0}};
 

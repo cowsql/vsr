@@ -19,15 +19,11 @@ fails with `VSR_FAILURE_STORAGE` though its disk works. Every later start
 recovers the same log, and the first record that needs a slot fails it again.
 Only an operator who moves the log away ends that.
 
-There are two ways there.
-
-**A member cut off from its group** with an uncommitted entry. It hears no
-primary and goes to the next view at each view timeout. With segments of 64 MiB
-and blocks of 4 KiB each segment takes 16,384 views. A reading of the code and a run in
-the core's in-memory host agree: one record a view, one checkpoint on the way,
-then none. If the group is back in reach before the log is full, the entry is
-settled and the log frees. A witness does the same with any entry above its
-checkpoint, committed or not, since it takes no checkpoint of its own.
+A member cut off from its group doesn't get there: it goes at most one view
+past the last view a quorum called for, and stores that one
+(decisions/view-called-by-quorum). Views go on only while a quorum calls for
+them, as when a member that can't read keeps the view changes failing
+(open/store-failing-read-churns-views).
 
 **Two short members that need each other**: the only two able to work, each with a
 full log and uncommitted entries, one of them without an entry that the other
@@ -36,18 +32,11 @@ entry that the primary had when the view began. Without room for one it waits fo
 the source to commit something (decisions/full-log-takes-a-checkpoint), and the
 source needs this very member for that. So neither commits or checkpoints.
 
-`tests/integration/full_disk.c` shows it: `reads` with requests, where the third
-member can't read its disk and keeps the views changing
-(open/store-failing-read-churns-views). With `IOW_TEST=reads IOW_VIEWS=402`,
-durable with fdatasync and seed 0, logs of 3 segments of 34,304 bytes and blocks
-of 512 bytes:
-
-- both have applied, committed and checkpointed op 156, and have room 0;
-- one holds the entries 157 to 161, the other 157 to 162;
-- that begins at view 170, with one or two records a view. At view 293 the second
-  one fails.
-
-By default the test stops after 50 views, before that.
+It takes views that a quorum keeps calling for and none wins, a record each,
+as when the third member hears the calls but can't read its disk
+(open/store-failing-read-churns-views). `tests/integration/full_disk.c` doesn't
+reach it: in `reads` the member that can't read admits no message, so the two
+others settle in one view.
 
 With a steady view the two stay so without failing, and answer nothing until the
 third member can take entries. That was run in the core's in-memory host only, in

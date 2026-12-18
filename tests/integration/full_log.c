@@ -76,6 +76,7 @@ static struct {
     uint64_t incarnation;
     uint64_t route;
     uint32_t cut;          /* Members that no message reaches or leaves. */
+    uint32_t calling;      /* But their START_VIEW_CHANGE reach each other. */
     bool mute;             /* No PREPARE_OK arrives. */
     bool unheard;          /* No COMMIT reaches L. */
     bool unprepared;       /* No PREPARE does, so that L catches up. */
@@ -329,8 +330,10 @@ static bool complete(uint32_t i, size_t effect)
 
 static bool dropped(const struct vsr_message *m, uint64_t to)
 {
-    return (g.cut & (bit((uint32_t)m->from - 1) | bit((uint32_t)to - 1))) !=
-               0 ||
+    const uint32_t ends = bit((uint32_t)m->from - 1) | bit((uint32_t)to - 1);
+    const bool called =
+        m->type == VSR_MSG_START_VIEW_CHANGE && (ends & ~g.calling) == 0;
+    return ((g.cut & ends) != 0 && !called) ||
            (g.mute && m->type == VSR_MSG_PREPARE_OK) ||
            (g.unheard && m->type == VSR_MSG_COMMIT && to == L + 1) ||
            (g.unprepared && m->type == VSR_MSG_PREPARE && to == L + 1);
@@ -1286,9 +1289,11 @@ static void same_entries(uint32_t a, uint32_t b, uint64_t first, uint64_t end)
 
 /* Two members, the third away, hold checkpoint 71 and the uncommitted entries
  * from 72, P five of them and B four, and B has no room for the fifth
- * (docs/design/decisions/uncommitted-tail-moves.md). B stores its four again
- * in two pieces of two, the first loaded since its cache holds two entries;
- * one that waits across a view change is followed by the next ops. Once B has
+ * (docs/design/decisions/uncommitted-tail-moves.md). Cut off from P, B hears
+ * the calls of the member away, and the two go from view to view, a record
+ * each, with no view won. B stores its four again in two pieces of two, the
+ * first loaded since its cache holds two entries; one that waits across a view
+ * change is followed by the next ops. Once B has
  * room again it takes the fifth entry and all five commit. Later, with room
  * and an entry nobody commits, B moves nothing. With `crash`, B restarts while piece `crash` waits to be
  * written: from before the first piece, between them, and after the last,
@@ -1315,8 +1320,11 @@ static void tail_block(uint32_t durability, bool witness, uint32_t crash)
     CHECK(stored(P)->log_end == 77 && stored(B)->log_end == 76);
     CHECK(status(P).committed == 71 && g.issued[B].moves == 0);
     const uint32_t loads = g.issued[B].loads;
-    /* B leaves view after view, a record each. */
+    /* B leaves view after view, a record each: it hears only the calls of the
+     * member away, so a quorum calls for each view but none can win one
+     * (decisions/view-called-by-quorum). */
     g.cut = bit(away) | bit(P);
+    g.calling = bit(away) | bit(B);
     g.hold_piece = crash != 0 ? crash : 1;
     for (uint32_t k = 0; k < 40 * VIEW_TIMEOUT && !g.piece_held; k++)
         run(1);
@@ -1344,6 +1352,7 @@ static void tail_block(uint32_t durability, bool witness, uint32_t crash)
     same_entries(P, B, 72, 76);
     /* Together again, they wait for B, which lacks entry 76. */
     g.cut = bit(away);
+    g.calling = 0;
     g.mute = false;
     run(4 * VIEW_TIMEOUT);
     CHECK(status(P).committed == 71 && status(B).committed == 71);
@@ -1374,6 +1383,7 @@ static void tail_block(uint32_t durability, bool witness, uint32_t crash)
     g.mute = true;
     submit_many(300, 1);
     g.cut = bit(away) | bit(P);
+    g.calling = bit(away) | bit(B);
     const uint32_t stores = g.issued[B].stores, pieces = g.issued[B].pieces;
     run(12 * VIEW_TIMEOUT);
     CHECK(g.issued[B].stores >= stores + 8 && g.issued[B].pieces == pieces);
