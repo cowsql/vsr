@@ -187,7 +187,7 @@ by one rule in every start mode (decisions/an-open-waits-for-resources):
 
 | Result | Class | The open |
 | --- | --- | --- |
-| `ENOMEM`, `EAGAIN`, `EMFILE`, `ENFILE`, or no free file slot of the engine | shortage | makes the same operation again, without limit |
+| An errno of the engine's shortage list (decisions/errno-classes), or no free file slot of the engine | shortage | makes the same operation again, without limit |
 | `ENOSPC`, `EDQUOT` | no room | the same |
 | `EIO`, `ENODATA`, `EILSEQ`, `EBADMSG`, `EUCLEAN` or a short count, from a read inside the file | unreadable range | reads the same range 4 times in all; then it is damage |
 | anything else | error | fails ("Failure handling"); the unlink of a stray is given up instead |
