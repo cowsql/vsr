@@ -174,11 +174,37 @@ static bool store_ready(const struct iow_app *app)
     return app->attached && app->replica->store.state == VSR_IO_STORE_READY;
 }
 
+uint32_t ioc_index(uint64_t replica)
+{
+    CHECK(replica >= 1);
+    return (uint32_t)((replica - 1) % ioc.nodes);
+}
+
+bool ioc_holds(uint64_t replica)
+{
+    return replica != VSR_NO_REPLICA &&
+           ioc.member[ioc_index(replica)].replica == replica;
+}
+
+uint32_t ioc_holders(uint32_t *out)
+{
+    uint32_t count = 0;
+
+    for (uint32_t i = 0; i < ioc.nodes; ++i) {
+        if (ioc.member[i].replica != VSR_NO_REPLICA) {
+            out[count++] = i;
+        }
+    }
+    return count;
+}
+
 bool ioc_up(uint32_t index)
 {
     const struct ioc_member *m = &ioc.member[index];
 
-    return !m->down && m->app->node->open && m->app->attached;
+    /* app->node is NULL until the node opens. */
+    return m->replica != VSR_NO_REPLICA && !m->down && m->app->attached &&
+           m->app->node->open;
 }
 
 bool ioc_available(uint32_t index)
@@ -212,14 +238,14 @@ bool ioc_may_lose(uint32_t index, bool damage)
     uint32_t owing = 0;
     bool ready;
 
-    if (!damage && !ioc_up(index)) {
+    if (m->replica == VSR_NO_REPLICA || (!damage && !ioc_up(index))) {
         return false;
     }
     ready = m->ready_once || store_ready(m->app);
     if (damage || m->owes || ioc.durability == VSR_REPLICATED || !ready) {
         owing++;
     }
-    for (uint32_t j = 0; j < ioc.members; ++j) {
+    for (uint32_t j = 0; j < ioc.nodes; ++j) {
         owing += j != index && ioc.member[j].owes ? 1u : 0u;
     }
     return owing <= ioc.f;
@@ -231,7 +257,7 @@ void ioc_crash(uint32_t index)
     struct iow_app *app = m->app;
     uint64_t durable = 0;
 
-    CHECK(!m->down && app->node->open);
+    CHECK(m->replica != VSR_NO_REPLICA && !m->down && app->node->open);
     if (app->attached) {
         durable = store_of(app).durable;
         m->ready_once = m->ready_once || store_ready(app);
@@ -260,12 +286,12 @@ void ioc_restart(uint32_t index)
     struct ioc_member *m = &ioc.member[index];
     struct iow_app *app = m->app;
 
-    CHECK(m->down);
+    CHECK(m->replica != VSR_NO_REPLICA && m->down);
     iow_restart(app->node);
     if (ioc.restarting != NULL) {
         ioc.restarting(index);
     }
-    iow_replica_options(app, iow_cluster(1), index + 1, ioc.members,
+    iow_replica_options(app, iow_cluster(1), m->replica, ioc.members,
                         VSR_START_RECOVER, 0);
     CHECK(iow_attach_with(app->node, 0) == app);
     app->fetch_by_stream = ioc_draw(2) == 1;
@@ -304,7 +330,7 @@ bool ioc_disk_fails(uint32_t index)
  * recovery owed that a NORMAL status after a later start ends. */
 static void observe(void)
 {
-    for (uint32_t i = 0; i < ioc.members; ++i) {
+    for (uint32_t i = 0; i < ioc.nodes; ++i) {
         struct ioc_member *m = &ioc.member[i];
         struct vsr_status core;
 
@@ -341,12 +367,11 @@ static bool target(const struct ioc_client *c, uint32_t *member)
     uint32_t up[IOW_NODES];
     uint32_t count = 0;
 
-    if (c->hint >= 1 && c->hint <= ioc.members &&
-        ioc_up((uint32_t)c->hint - 1)) {
-        *member = (uint32_t)c->hint - 1;
+    if (ioc_holds(c->hint) && ioc_up(ioc_index(c->hint))) {
+        *member = ioc_index(c->hint);
         return true;
     }
-    for (uint32_t i = 0; i < ioc.members; ++i) {
+    for (uint32_t i = 0; i < ioc.nodes; ++i) {
         if (ioc_up(i)) {
             up[count++] = i;
         }
@@ -572,7 +597,7 @@ static void check_once(void)
  * history's at the op it reached. */
 static void check_history(void)
 {
-    for (uint32_t i = 0; i < ioc.members; ++i) {
+    for (uint32_t i = 0; i < ioc.nodes; ++i) {
         const struct iow_app *app = ioc.member[i].app;
         uint64_t digest;
 
@@ -594,7 +619,7 @@ static void check_history(void)
 /* I3: a member started again with no damage recovers its log whole. */
 static void check_recovered(void)
 {
-    for (uint32_t i = 0; i < ioc.members; ++i) {
+    for (uint32_t i = 0; i < ioc.nodes; ++i) {
         struct ioc_member *m = &ioc.member[i];
         struct vsr_io_store_status store;
 
@@ -621,7 +646,7 @@ static void check_recovered(void)
  * reports a fatal errno; no engine has stopped. */
 static void check_health(void)
 {
-    for (uint32_t i = 0; i < ioc.members; ++i) {
+    for (uint32_t i = 0; i < ioc.nodes; ++i) {
         const struct ioc_member *m = &ioc.member[i];
         struct vsr_io_store_status store;
         struct vsr_io_stats stats;
@@ -691,22 +716,25 @@ static void wait_failed(const char *what)
                 i, c->number, c->open, c->asked, c->member + 1, c->answers,
                 c->quota);
     }
-    for (uint32_t i = 0; i < ioc.members; ++i) {
+    for (uint32_t i = 0; i < ioc.nodes; ++i) {
         const struct ioc_member *m = &ioc.member[i];
 
-        if (ioc_up(i)) {
+        if (ioc.member[i].replica == VSR_NO_REPLICA) {
+            fprintf(stderr, "member %u: holds no replica\n", i + 1);
+        } else if (ioc_up(i)) {
             const struct vsr_status core = core_of(m->app);
             const struct vsr_io_store_status store = store_of(m->app);
 
             fprintf(stderr,
-                    "member %u: state %u view %" PRIu64 " epoch %" PRIu64
-                    " primary %" PRIu64 " committed %" PRIu64
+                    "member %u: replica %" PRIu64 " state %u view %" PRIu64
+                    " epoch %" PRIu64 " primary %" PRIu64 " committed %" PRIu64
                     " applied %" PRIu64 " waiting %u store waiting %d\n",
-                    i + 1, core.state, core.view, core.epoch, core.primary,
-                    core.committed, m->app->applied_op, core.waiting,
-                    store.waiting);
+                    i + 1, m->replica, core.state, core.view, core.epoch,
+                    core.primary, core.committed, m->app->applied_op,
+                    core.waiting, store.waiting);
         } else {
-            fprintf(stderr, "member %u: down\n", i + 1);
+            fprintf(stderr, "member %u: replica %" PRIu64 " down\n", i + 1,
+                    m->replica);
         }
     }
     for (uint32_t i = 0; i < FAMILIES; ++i) {
@@ -737,12 +765,15 @@ static bool converged(void)
     if (!iow_group_applied(&ioc.group, end)) {
         return false;
     }
-    for (uint32_t i = 0; i < ioc.members; ++i) {
+    for (uint32_t i = 0; i < ioc.nodes; ++i) {
         const struct iow_app *app = ioc.member[i].app;
         struct vsr_io_store_status store;
         struct vsr_io_stats stats;
         struct vsr_status core;
 
+        if (ioc.member[i].replica == VSR_NO_REPLICA) {
+            continue;
+        }
         if (!ioc_up(i)) {
             return false;
         }
@@ -826,6 +857,7 @@ static void configure(void)
     ioc.durability = ioc_draw(2) == 0 ? VSR_DURABLE : VSR_REPLICATED;
     ioc.members = draw_range(3, 5);
     ioc.f = ioc.members == 5 ? 2 : 1;
+    ioc.nodes = ioc.members;
     ioc.clients = draw_range(1, IOC_CLIENTS);
     /* The core's limits: io_world's defaults, some drawn. */
     l->operations = 32;
@@ -862,7 +894,7 @@ static void configure(void)
     e->links = draw_range(0, 4);
     e->link_queue = draw_range(4, 16);
     e->streams = draw_range(4, 6);
-    e->links += 2 * (ioc.members - 1) + e->streams;
+    e->links += 2 * (ioc.nodes - 1) + e->streams;
     e->stream_window = draw_range(2, 3);
     e->events = draw_range(16, 24);
     e->ops = draw_range(16, 64);
@@ -960,7 +992,7 @@ static void extremes(void)
     }
     /* What io_world sizes for these limits needs a world of this block
      * size: one is opened for it, and closed. */
-    iow_open_sim_sized(ioc.members, ioc.seed, &ioc.faults, s->block_bytes);
+    iow_open_sim_sized(ioc.nodes, ioc.seed, &ioc.faults, s->block_bytes);
     world_sizes();
     /* A slab too small for a record of the drawn batch and a command of
      * IOC_COMMAND_MIN, as 16 KiB with 4 KiB blocks and batch_entries from
@@ -1041,8 +1073,13 @@ static void start(void)
 {
     const struct ioc_sizes *s = &ioc.sizes;
 
-    iow_open_sim_sized(ioc.members, ioc.seed, &ioc.faults, s->block_bytes);
+    iow_open_sim_sized(ioc.nodes, ioc.seed, &ioc.faults, s->block_bytes);
     world_sizes();
+    ioc.group.count = ioc.nodes;
+    for (uint32_t i = 0; i < ioc.nodes; ++i) {
+        ioc.member[i].app = &iow.node[i].apps[0];
+        ioc.group.apps[i] = ioc.member[i].app;
+    }
     for (uint32_t i = 0; i < FAMILIES; ++i) {
         if (set(families[i]) && families[i]->open != NULL) {
             families[i]->open();
@@ -1054,16 +1091,15 @@ static void start(void)
 
         iow.segments = fixed < IOC_SEGMENTS_MAX ? fixed : IOC_SEGMENTS_MAX;
     }
-    for (uint32_t i = 0; i < ioc.members; ++i) {
+    for (uint32_t i = 0; i < ioc.nodes; ++i) {
         ioc.member[i].disk = ioc.faults.disk;
         iow_node_open(i);
     }
     iow_mesh(ioc.members, iow_cluster(1));
-    ioc.group.count = ioc.members;
     for (uint32_t i = 0; i < ioc.members; ++i) {
-        ioc.member[i].app = iow_attach(&iow.node[i], 0, iow_cluster(1), i + 1,
-                                       ioc.members, VSR_START_NEW);
-        ioc.group.apps[i] = ioc.member[i].app;
+        ioc.member[i].replica = i + 1;
+        CHECK(iow_attach(&iow.node[i], 0, iow_cluster(1), i + 1, ioc.members,
+                         VSR_START_NEW) == ioc.member[i].app);
     }
     if (!iow_run_until(iow_group_normal, &ioc.group, IOC_WAIT_NS)) {
         wait_failed("start: the group NORMAL");
@@ -1174,7 +1210,8 @@ static void converge(const char *what)
 static void one_down(void)
 {
     const uint32_t count = 2 * ioc.sizes.limits.batch_entries + 2;
-    uint32_t victim = ioc_draw(ioc.members);
+    uint32_t holders[IOW_NODES];
+    uint32_t victim = holders[ioc_draw(ioc_holders(holders))];
     uint64_t want[IOC_CLIENTS + 1];
 
     CHECK(ioc_may_lose(victim, false));
@@ -1207,7 +1244,7 @@ static void end_phase(void)
             families[i]->stop();
         }
     }
-    for (uint32_t i = 0; i < ioc.members; ++i) {
+    for (uint32_t i = 0; i < ioc.nodes; ++i) {
         if (failed(i)) {
             ioc_crash(i);
         }
@@ -1229,8 +1266,8 @@ static uint64_t highest_checkpoint(void)
 {
     uint64_t highest = 0;
 
-    for (uint32_t i = 0; i < ioc.members; ++i) {
-        uint64_t op = core_of(ioc.member[i].app).checkpoint_op;
+    for (uint32_t i = 0; i < ioc.nodes; ++i) {
+        uint64_t op = ioc_up(i) ? core_of(ioc.member[i].app).checkpoint_op : 0;
 
         highest = op > highest ? op : highest;
     }
@@ -1345,11 +1382,13 @@ static void base_act(void)
     uint32_t restartable[IOW_NODES];
     uint32_t crash_count = 0;
     uint32_t restart_count = 0;
+    uint32_t holders[IOW_NODES];
+    const uint32_t held = ioc_holders(holders);
     uint32_t available = 0;
     uint32_t weights[4];
     uint32_t pick;
 
-    for (uint32_t i = 0; i < ioc.members; ++i) {
+    for (uint32_t i = 0; i < ioc.nodes; ++i) {
         available += ioc_available(i) ? 1u : 0u;
         /* A member down on a disk that fails waits for the disk family to
          * let it go, at its next tick: the damage family's tick crashes
@@ -1358,7 +1397,7 @@ static void base_act(void)
             restartable[restart_count++] = i;
         }
     }
-    for (uint32_t i = 0; available == ioc.members && i < ioc.members; ++i) {
+    for (uint32_t i = 0; available == held && i < ioc.nodes; ++i) {
         if (ioc_may_lose(i, false)) {
             crashable[crash_count++] = i;
         }

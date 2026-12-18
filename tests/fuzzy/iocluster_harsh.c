@@ -97,7 +97,7 @@ static uint32_t candidates(uint32_t *crashable, uint32_t *aimed,
     uint32_t count = 0;
 
     *aimed_count = 0;
-    for (uint32_t i = 0; i < ioc.members; ++i) {
+    for (uint32_t i = 0; i < ioc.nodes; ++i) {
         if (!ioc_up(i) || !ioc_may_lose(i, false)) {
             continue;
         }
@@ -135,12 +135,15 @@ static bool outage_allowed(void)
     if (ioc.durability != VSR_DURABLE) {
         return false;
     }
-    for (uint32_t i = 0; i < ioc.members; ++i) {
+    for (uint32_t i = 0; i < ioc.nodes; ++i) {
         const struct ioc_member *m = &ioc.member[i];
         bool ready =
             m->ready_once ||
             (ioc_up(i) && m->app->replica->store.state == VSR_IO_STORE_READY);
 
+        if (m->replica == VSR_NO_REPLICA) {
+            continue;
+        }
         if (disk_faulted(i)) {
             return false;
         }
@@ -154,7 +157,7 @@ static uint32_t down_count(void)
 {
     uint32_t down = 0;
 
-    for (uint32_t i = 0; i < ioc.members; ++i) {
+    for (uint32_t i = 0; i < ioc.nodes; ++i) {
         down += ioc.member[i].down ? 1u : 0u;
     }
     return down;
@@ -220,14 +223,16 @@ static void crash_starting(const uint32_t *down, uint32_t count)
 static void outage(void)
 {
     ioc_trace("harsh: whole group down");
-    for (uint32_t i = 0; i < ioc.members; ++i) {
+    for (uint32_t i = 0; i < ioc.nodes; ++i) {
         if (ioc_up(i)) {
             CHECK(ioc_may_lose(i, false));
             crash_one(i, in_window(i));
         }
     }
-    for (uint32_t i = 0; i < ioc.members; ++i) {
-        ioc_restart(i);
+    for (uint32_t i = 0; i < ioc.nodes; ++i) {
+        if (ioc.member[i].down) {
+            ioc_restart(i);
+        }
     }
     ioc_trace("harsh: whole group started again");
 }
@@ -237,7 +242,7 @@ static uint32_t down_members(uint32_t *down)
 {
     uint32_t count = 0;
 
-    for (uint32_t i = 0; i < ioc.members; ++i) {
+    for (uint32_t i = 0; i < ioc.nodes; ++i) {
         if (ioc.member[i].down) {
             down[count++] = i;
         }

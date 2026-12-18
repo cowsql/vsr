@@ -15,7 +15,7 @@ kernel shortages, and client programs that run the client library, read, and
 crash. Each member is a real engine, core and store of
 `tests/lib/io_world` ([harnesses.md](harnesses.md)) on its own node of one
 simulated world ([sim.md](sim.md)), driven through `include/vsr-io.h`'s loop
-as a caller would. Safety is checked after every action. Once the faults
+as a caller would ("Nodes and replicas"). Safety is checked after every action. Once the faults
 stop, the group must converge and answer requests, also with one member
 down.
 
@@ -74,6 +74,18 @@ line adds the library's requests answered, the requests abandoned, the reads
 answered of each kind, and the program restarts with and without saved state.
 Trace lines name programs and lanes by their indices from 1.
 
+### Nodes and replicas
+
+A run has `ioc.nodes` nodes, as many as the `ioc.members` of the group it
+starts with, whose replica `i` is on node `i`. The families keep the two
+apart all the same. `ioc.member[i].replica` is the id of the replica that
+node `i` holds, 0 for none; replica `r` is held by the node of index
+`(r - 1) % ioc.nodes` (`ioc_index`); and a restart attaches the replica its
+node holds. Crashes, damage, disk faults, kernel shortages and I7's victim
+are drawn among the nodes that hold a replica, and requests go only to a
+replica that its node holds. Partitions and resets are drawn among all nodes.
+"Member `i`", in the trace and in "Actions", is node `i`.
+
 ### Profile flags
 
 | Flag | Adds |
@@ -126,7 +138,7 @@ barrier comes from the library and its value from the key-value state.
 | --- | --- |
 | Core limits | `input_leases` 16 to 24, `pending_requests` 4 to 16, `batch_entries` 2 to 16, `log_cache_entries` 32 to 64, `client_cache_entries` 8 to 32, `command_bytes` a multiple of 64 from 64 to 1024, `message_bytes` from `command_bytes` + 64 to 4096; the others `io_world`'s |
 | Store | the log grows from the smallest to 8 slots, or one in two is fixed at the smallest plus 1 to 3, at most 8; `max_entries` 64 to 256; write-behind 4 to 32 blocks; 1 to 4 writes in flight; `FDATASYNC` or `DSYNC`; direct I/O or not; flush interval 5 to 50 ms; 512-byte blocks |
-| Engine limits | `links` 2 × (members − 1) + `streams`, plus 0 to 4 (`io_world` closes no idle link, so both links of a simultaneous dial stay, two per peer, and each stream takes one more; with fewer, a member whose peers hold every link can fetch no checkpoint and never leaves its view change), `link_queue` 4 to 16, `streams` 4 to 6, `stream_window` 2 to 3, `events` 16 to 24, `ops` 16 to 64; `slabs` from what the pool's shares and the replica's lease regions take, plus 4, to 128; slabs of 16 KiB |
+| Engine limits | `links` 2 × (nodes − 1) + `streams`, plus 0 to 4 (`io_world` closes no idle link, so both links of a simultaneous dial stay, two per peer, and each stream takes one more; with fewer, a member whose peers hold every link can fetch no checkpoint and never leaves its view change), `link_queue` 4 to 16, `streams` 4 to 6, `stream_window` 2 to 3, `events` 16 to 24, `ops` 16 to 64; `slabs` from what the pool's shares and the replica's lease regions take, plus 4, to 128; slabs of 16 KiB |
 | Flag 2 | blocks of 512, 1024, 2048 or 4096 bytes; `slab_bytes` 16, 32 or 64 KiB, doubled while the slab carries no 64-byte command (16 KiB with 4 KiB blocks and `batch_entries` from 14); `command_bytes` the largest command one slab carries and `message_bytes` that command plus `manifest_bytes` (`iow_largest_command`), up to 64 KiB (`IOW_COMMAND_MAX`); `pinned_payload_bytes` the least `vsr_layout` takes, at least 64 KiB. One seed in four, the smallest the core and store take: `input_leases` `transfers` + 8, so 10; `pending_requests`, `batch_entries`, `log_cache_entries`, `client_cache_entries`, `max_entries` and writes in flight 1; `pinned_payload_bytes` the least; write-behind one byte (`io_world` takes 0 for its default, and one byte holds a STORE while any byte is unwritten, as 0 does); the log fixed at its fewest slots (`iow_smallest_segments`) |
 | Timeouts | heartbeat 5 to 20 ms, view timeout 3 to 8 heartbeats, retry 2 to 10 ms, transfer timeout 50 to 200 ms, `checkpoint_interval` 4 to 32 |
 | World | disk latency from 1 µs to 5 to 50 µs, fsync from 1 µs to 20 to 200 µs, network delay from 1 µs to 20 to 200 µs, `stall_reset_ns` and `connect_timeout_ns` 100 ms, no network fault; a crash keeps every unsynced block and name, but with flag `8` |
@@ -455,6 +467,8 @@ are in `tests/README.md`.
 
 - No membership change (open/test-io-cluster-scheduler), so the client library
   sees one epoch.
+- Flag `1`'s warm start waits for a checkpoint that a member may defer for as
+  long as the group is idle (open/test-iocluster-warm-checkpoint-deferred).
 - A causal read seldom finds a replica behind its `min_op`: backups apply within
   a heartbeat, and a read begins after a drawn span. A core that ignores
   `min_op` fails no seed from 1 to 15 of profile 268. `tests/integration/kv_world`

@@ -388,7 +388,7 @@ static bool draw_up(uint32_t except, uint32_t *member)
     uint32_t up[IOW_NODES];
     uint32_t count = 0;
 
-    for (uint32_t i = 0; i < ioc.members; ++i) {
+    for (uint32_t i = 0; i < ioc.nodes; ++i) {
         if (i != except && ioc_up(i)) {
             up[count++] = i;
         }
@@ -410,16 +410,23 @@ static void transmit(struct program *p, const struct lane *lane,
                      const struct vsr_client_attempt *attempt)
 {
     const uint64_t number = attempt->request.id.number;
-    uint32_t member = (uint32_t)attempt->replica - 1;
+    uint32_t member = 0;
     uint32_t other;
-    bool known = true;
+    bool known;
+    bool held;
 
     CHECK(attempt->request.id.client.lo == client_of(lane));
     if (attempt->replica == VSR_NO_REPLICA) {
         known = draw_up(UINT32_MAX, &member);
+        held = known;
+    } else {
+        /* The library knows the group the run started with. */
+        CHECK(attempt->replica <= ioc.members);
+        known = true;
+        member = ioc_index(attempt->replica);
+        held = ioc_holds(attempt->replica);
     }
-    CHECK(!known || member < ioc.members);
-    if (!known || !takes(member) || misfortune()) {
+    if (!held || !takes(member) || misfortune()) {
         ioc_trace("program %u lane %u request %" PRIu64 " attempt %u lost",
                   index_of(p) + 1, lane->handle + 1, number, attempt->attempt);
     } else {
@@ -748,14 +755,18 @@ static void query(struct program *p, struct lane *lane)
 {
     struct vsr_id client;
     uint64_t replica = VSR_NO_REPLICA;
-    uint32_t member;
+    uint32_t member = 0;
     bool sent;
 
     CHECK(vsr_client_query(p->client, lane->handle, &client, &replica) ==
           VSR_OK);
     CHECK(client.lo == client_of(lane));
-    member = (uint32_t)replica - 1;
-    sent = replica != VSR_NO_REPLICA || draw_up(UINT32_MAX, &member);
+    if (replica != VSR_NO_REPLICA) {
+        member = ioc_index(replica);
+        sent = ioc_holds(replica);
+    } else {
+        sent = draw_up(UINT32_MAX, &member);
+    }
     sent = sent && takes(member) && !misfortune();
     incarnations[lane->identity].queried = true;
     lane->query_member = member;
@@ -790,7 +801,7 @@ static void begin_read(struct program *p)
                               &replica) == VSR_OK);
     }
     CHECK(replica >= 1 && replica <= ioc.members);
-    if (!takes((uint32_t)replica - 1)) {
+    if (!ioc_holds(replica) || !takes(ioc_index(replica))) {
         ioc_trace("program %u read of k%u at member %" PRIu64 " lost",
                   index_of(p) + 1, key, replica);
         return;
@@ -804,7 +815,7 @@ static void begin_read(struct program *p)
     snprintf(read->lin.command, sizeof(read->lin.command), "get k%u", key);
     read->program = index_of(p);
     read->consistency = consistency;
-    read->member = (uint32_t)replica - 1;
+    read->member = ioc_index(replica);
     read->incarnation = ioc.member[read->member].app->node->incarnation;
     read->min_op = barrier.min_op;
     read->give_up_ns = iow_now() + READ_WAIT * ioc.sizes.view_timeout_ns;
@@ -910,7 +921,7 @@ static void end_process(struct program *p)
         }
     }
     arrivals_count = kept;
-    for (uint32_t i = 0; i < ioc.members; ++i) {
+    for (uint32_t i = 0; i < ioc.nodes; ++i) {
         p->first_route[i] = ioc.member[i].app->next_route;
     }
 }
