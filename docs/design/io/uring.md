@@ -475,8 +475,9 @@ ring and from the same thread in the simulation.
   than the SQ, or at 0 after `PROVIDE` records ran because the room for
   their NOPs and the first chain was more than the SQ: only a batch that
   outsizes the SQ meets those. In `reap`, an enter's programming errno is
-  kept and any other ignored. `vsr_io_run` returns the errno, and the
-  records not taken are lost (open/engine-submit-failure).
+  kept and any other ignored. `vsr_io_run` keeps the records not taken
+  and offers them again after its backoff, and stops on a programming
+  errno ([engine.md](engine.md), "The loop").
 - **Registration calls** return their errno and leave the executor's
   tables unchanged on failure.
 - **`random`** aborts the process when `getrandom` fails with anything but

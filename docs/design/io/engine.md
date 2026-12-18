@@ -19,6 +19,8 @@ modules plan against:
 - the engine file slots, the forwarded-op ring, the leases and the
   generator.
 
+How the first three work is in [engine-tables.md](engine-tables.md).
+
 The four loop entry points, `vsr_io_complete`, `vsr_io_poll`,
 `vsr_io_submit` and `vsr_io_prepare`, and the ready-made loop `vsr_io_run`
 are in `loop.c`, with the op routing. The replica layout, attach, detach
@@ -200,19 +202,41 @@ completions (by owner tag) to `vsr_io_complete`; poll, step and submit
 until nothing moves; prepare, and add the caller's records; block in
 `submit_and_wait` until the deadline.
 
-`vsr_io_run` is that iteration with three optional hooks, `complete`,
-`step` and `prepare` (decisions/ready-made-loop). It reads `now` once per
-iteration from the executor, then reaps up to `batch` completions: those
+When `submit_and_wait` returns an errno, its class decides
+(decisions/errno-classes). A programming errno stops the loop. Any other
+refused the records from `*taken` on: the loop keeps them, in order, less
+the `PROVIDE` records when `*taken > 0` (those ran first). It then makes
+one call with no records, `want` 1 and the deadline `now +
+vsr_io_engine_backoff(n)` after the n-th refusal in a row, which ends at
+the first completion, a wake or the deadline. The iterations after it reap,
+poll, step and submit as usual but don't prepare, nor take the caller's
+records: each offers the kept records first and alone, with the deadline
+`now`, until a call takes them all. A prepare would rewrite
+`io->provide_buffers`, which a kept `PROVIDE` record points at. A record
+kept back is otherwise only delayed: every module waits for its record's
+completion before it reuses what the record names (link invariant 11,
+invariant 12), and a record no longer wanted is cancelled by the teardown a
+later prepare emits after it.
+
+`vsr_io_run` is that iteration with four optional hooks, `complete`,
+`step`, `prepare` and `refused` (decisions/ready-made-loop). It reads
+`now` once per iteration from the executor, then reaps up to `batch`
+completions: those
 with the engine's owner tag go to `vsr_io_complete` one at a time, the
 others to the `complete` hook. It repeats poll, the step hook and submit
 until the poll returns no op and no MORE, and the hook adds no event or
 submit takes none of them. Events the engine answers `AGAIN` wait, and the
-deadline becomes `now`. Events refused with `EINVAL` or `ELIMIT` are
-dropped and counted in `events_rejected`. The `prepare` hook fills what
-the engine left of the batch, and an earlier deadline it returns wins. The
-wait asks for `wait_min_complete` completions (1 when zero) and passes
-`wait_min_ns`. It returns `stats.failure` once set, the executor's error
-from `submit_and_wait`, or OK once the engine is closed with no replica
+deadline becomes `now`. Each event refused with `EINVAL` or `ELIMIT` goes
+to the `refused` hook with that status, then is dropped and counted in
+`events_rejected`. The `prepare` hook fills what the engine left of the
+batch, and an earlier deadline it returns wins. The wait asks for
+`wait_min_complete` completions (1 when zero) and passes `wait_min_ns`. A
+refused submission follows the rule above, its records kept at the front
+of `io->run_sqes`, where they always fit: they are a part of the batch.
+`io->submit_waiting` holds the errno of the last refusal while it is an
+environment one, and 0 once a call takes every record. A programming errno
+from `submit_and_wait` becomes `stats.failure`. It returns
+`stats.failure` once set, or OK once the engine is closed with no replica
 attached and an empty batch.
 
 ### vsr_io_complete
@@ -504,94 +528,6 @@ clears', else the loop's submission's (decisions/errno-classes).
 `vsr_io_run` drops at submit), the replica's `rejected` and the slot
 table's `rejected` are internal counters the unit tests read.
 
-### Pool
-
-The payload region is `slabs` slabs of `slab_bytes`, registered as one
-buffer region, so a fixed-buffer record for any slab names that region.
-A slab id is also its provided-buffer id (16 bits). The pool is a planner:
-it decides, and the engine turns its decisions into records.
-
-- **States.** FREE (on the free list), KERNEL (provided to the ring) and
-  HELD (`refs > 0`). Holders are message and LOAD leases, in-flight send
-  vectors, stream DATA ops, cold and recovery reads, hot LOAD copies, link
-  send slabs, snapshot staging and the caller.
-- **Receives.** The executor reports no offset. The kernel consumes a
-  provided slab from its start, in order, until `BUFFER_MORE` is clear, so
-  `vsr_io_pool_recv_begin` returns the slab's `consumed` count as the
-  offset, advances it and takes one reference for the frames carved from
-  those bytes. `recv_end` records that the kernel left the slab, which is
-  FREE once its references drop.
-- **Shares.** The engine's reserve is `vsr_io_engine_reserve`: `links +
-  streams * stream_window + 4 * replicas + 1`. The caller's share is
-  `caller_slabs`. The leases' share is a slab per decode region of every
-  attached replica and, while a replica entry is free, everything the
-  other shares leave. The ring takes the rest, at least `links + streams +
-  4` (decisions/pool-shares, decisions/lease-slabs). `internal_taken`
-  counts the slabs internal users hold, and `caller_taken` the caller's. A
-  slab counts as a lease's once it is out of the ring with a lease on it,
-  until it is FREE.
-- **Acquire.** An internal acquire takes any FREE slab. A caller acquire
-  fails (`ELIMIT`) once `caller_taken == caller_slabs` or `free_count <=
-  max(reserve - internal_taken, 0)`. `vsr_io_slab_acquire` is `EINVAL`
-  once the engine is closing.
-- **Release.** `vsr_io_pool_caller_release` refuses an id the caller does
-  not hold (`EINVAL` from `vsr_io_slab_release`). Otherwise it returns the
-  share at once, while other holders keep the slab
-  (decisions/pool-review-rules).
-- **Starvation.** `starved` records a receive that ended `-ENOBUFS`.
-  `was_starved` reports it once the ring holds a buffer again, so the link
-  module re-arms its receives. The flag outlives a ring loss.
-- **Ring loss.** `vsr_io_pool_ring_lost` returns every KERNEL slab, FREE
-  or HELD by its references, and stops provision. The engine calls it at
-  `vsr_io_deinit`, after unregistering the ring.
-- **Order.** The free list is last in, first out; init hands out slab 0
-  first.
-
-### Slots
-
-Every record the engine submits carries `user_data = owner (8) | kind (8)
-| index (24) | generation (24)`. The slot table is a fixed array with a
-free list, so dispatch is an index, never a lookup.
-
-- A slot is allocated when a record is prepared, with the number of
-  completions it expects, and freed when the last one is consumed. A full
-  table makes prepare stop.
-- `vsr_io_slots_consumed` takes the record's MORE verbatim. A completion
-  with MORE never frees the slot; it counts only while more than one is
-  expected. A multishot record (one expected) and a zero-copy send (two:
-  the result with MORE, then the NOTIF) both free on their final
-  completion (decisions/zero-copy-completion-count).
-- A zero-copy send refused before the kernel took it completes once,
-  without MORE; its module frees the slot with `vsr_io_slots_free`.
-- A LINK chain sharing a slot expects one completion per record that
-  completes on success. After a failure, the chain's `-ECANCELED` rest may
-  find the slot freed, and is stale.
-- Freeing bumps the generation, modulo 2^24, so a late completion of a
-  recycled slot (a cancelled multishot's last CQE, say) is stale. The free
-  list is last in, first out.
-
-The table holds 8 spares, the listeners, 7 per link (receive, shutdown,
-connect, 4 sends held until their NOTIFs), `stream_window + 2` per stream
-and 16 per replica (8 record writes, flush, superblock, load, 4 file
-operations, a clients-file chunk), at most 2^24.
-
-### Deadlines
-
-Every engine timer is an entry of one deadline set (decisions/deadline-set).
-Handles are dense per kind, in `enum vsr_io_deadline_kind` order, and bound
-at init: LINK per link, DIAL per node, CORE, FLUSH and SYNC per replica,
-STREAM per stream, CAPTURE per replica, LISTEN per listen address and one
-CLEAR, after the others so that their handles stay. LISTEN, a listener's
-retry, goes to `vsr_io_links_deadline`, and CLEAR, the failed slot clears'
-retry, to `vsr_io_engine_clears_deadline`. A binary heap keyed by (time,
-handle) gives O(log n) arm and disarm and O(1) earliest. Arming
-`VSR_NO_DEADLINE` disarms. A pop disarms the entry.
-
-While `rebasing` is set, an arm marks its entry. A disarm, or an arm
-outside `rebasing`, unmarks it. `vsr_io_deadlines_rebase(delta)` moves each
-marked entry by `delta`, saturating below `VSR_NO_DEADLINE`, and clears
-the marks (decisions/engine-kernel-for-links).
-
 ### Engine file slots
 
 The engine owns the registered file slots `[file_slot_base, file_slot_base
@@ -663,11 +599,13 @@ finds nothing new.
 
 ## Failure handling
 
-- **Fatal.** A failed `PROVIDE` sets `stats.failure`. `vsr_io_run`
-  returns it, as it returns an executor error from `submit_and_wait`.
+- **Fatal.** A failed `PROVIDE` sets `stats.failure`, as does a
+  programming errno from `submit_and_wait` in `vsr_io_run`, which returns
+  it.
 - **Errno classes.** Only a programming errno stops the engine. A shortage
   or an environment errno is retried after `vsr_io_engine_backoff`, and an
-  environment one is shown in `stats.waiting` (decisions/errno-classes).
+  environment one is shown in `stats.waiting` (decisions/errno-classes). A
+  submission it refuses has its records offered again ("The loop").
 - **Refused by the core.** An event the core refuses is dropped and
   counted, with its lease returned or freed. It is never retried for ever.
 - **Malformed ops.** A malformed op completes FAILED, and a refused or
@@ -689,16 +627,8 @@ finds nothing new.
 
 ## Tests
 
-- `tests/unit/pool`: state transitions, incremental consumption with many
-  frames per slab, the reserve, the caller's share and the leases' share,
-  starvation across a ring loss, the largest ring of 32768 ids, and a
-  randomized holder model checked after every step.
-- `tests/unit/slots`: exhaustion, generations, foreign and forged tags,
-  multishot, zero-copy counts and their order, refused zero-copy sends,
-  chains, and a randomized model.
-- `tests/unit/deadline`: the earliest entry against a linear scan of a
-  model, pop order and ties, re-arming, edges, and rebase (marked entries
-  only, once, saturating).
+- `tests/unit/pool`, `tests/unit/slots` and `tests/unit/deadline`:
+  [engine-tables.md](engine-tables.md) "Tests".
 - `tests/unit/engine_tables`: the metadata layout against an independent
   computation, init and registration over a fake executor, caller slabs,
   the forwarded ring, leases, engine file slots and failed clears,
@@ -711,7 +641,8 @@ finds nothing new.
   the INSTALL of a recovery (`test_image_*`), STATUS and the poll's flags,
   groups, capture, the stores' file slots,
   streams, busy attach and detach, prepare's order, stale completions,
-  EXTERNAL handshakes, `vsr_io_run`, a small ring, stream timers, redial,
+  EXTERNAL handshakes, `vsr_io_run` (a refused submission offered again,
+  the `refused` hook), a small ring, stream timers, redial,
   a view change, replicated flushes, and purity (`tests/lib/pure_executor`
   around every primitive).
 - `tests/integration/engine`: real engines, cores and stores on simulated
@@ -727,8 +658,6 @@ finds nothing new.
 - At the file-slot minimum, the snapshot module's files can take the slots
   a link's takeover or a stream needs
   (open/engine-snapshot-files-share-slots).
-- A failed submission loses its batch's records and slots
-  (open/engine-submit-failure).
 - The reserve does not cover slabs held past their purpose
   (open/engine-pool-reserve-held-slabs).
 - A replica attached again with more leases can find too few FREE slabs
@@ -739,8 +668,8 @@ finds nothing new.
   (open/engine-refused-send-retry-delay).
 - A REQUEST the core refuses gets no REPLY
   (open/engine-refused-request-no-reply).
-- `vsr_io_run` drops a refused STREAM_OPEN, so its caller never hears of it
-  (open/engine-run-drops-elimit).
+- A close that finds a requester's stream still dialing never finishes
+  (open/stream-close-while-dialing).
 - A replica can reach STOPPED with caller events still queued, and detach
   drops their leases without a RELEASE
   (open/engine-stopped-queued-events).

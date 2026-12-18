@@ -621,6 +621,17 @@ int vsr_io_node_status(const struct vsr_io *io, uint64_t node,
  *   3. prepare:  vsr_io_prepare() into the batch; caller appends its own
  *                records; deadline = min(engine, caller)
  *   4. block:    ex->submit_and_wait(batch, want, min_wait, deadline)
+ * When submit_and_wait returns an errno (decisions/errno-classes):
+ *   - a programming one (EINVAL, EBADF, EFAULT...) stops the loop: the
+ *     engine cannot know what became of its records;
+ *   - any other refused the records from *taken on. Keep them, in order,
+ *     less the PROVIDE records when *taken > 0 (those ran). Then make one
+ *     call with no records, want 1 and the deadline now + the backoff:
+ *     connect_backoff_ns << min(n - 1, 4) after the n-th refusal in a row.
+ *     The iterations after it reap and run as usual but skip step 3, the
+ *     caller's records included: each offers the kept records first and
+ *     alone, until a call takes them all. A PROVIDE record points at
+ *     buffers that the next vsr_io_prepare rewrites.
  * vsr_io_complete only translates and queues. vsr_io_poll steps every core
  * with its queued events plus one TIME(now) event, coalescing through
  * vsr_step_many, executes what the engine owns into internal link and store
@@ -668,15 +679,19 @@ int vsr_io_prepare(struct vsr_io *io, uint64_t now_ns, struct vsr_io_sqe *sqes,
                    uint32_t capacity, uint32_t *count, uint64_t *deadline_ns);
 
 /*
- * Ready-made loop for callers without one. It is the iteration above with
- * three hooks; these are the only callbacks in this header and are optional
- * for a caller that owns no I/O. complete receives the caller's completions;
- * step receives forwarded ops and returns events to submit; prepare appends
- * the caller's records and returns its deadline. Events the engine refuses
- * with EINVAL or ELIMIT (a STREAM_OPEN without a free stream or link) are
- * dropped; AGAIN keeps them for the next round. vsr_io_run returns OK
- * when every replica is detached and the engine is closed,
- * vsr_io_stats.failure once set, or the executor's negative errno.
+ * Ready-made loop for callers without one. It is the iteration above, with
+ * its rule for a refused submission, and four hooks; these are the only
+ * callbacks in this header and are optional for a caller that owns no I/O.
+ * complete receives the caller's completions; step receives forwarded ops
+ * and returns events to submit; prepare appends the caller's records and
+ * returns its deadline; refused receives each event the engine refuses
+ * with EINVAL or ELIMIT (a STREAM_OPEN without a free stream or link) and
+ * that status, before the event is dropped. AGAIN keeps events for the next
+ * round. vsr_io_stats.waiting shows the errno of a refused submission while
+ * it is neither a shortage nor a programming error, until a call takes
+ * every record. vsr_io_run returns OK when every replica is detached and
+ * the engine is closed, or vsr_io_stats.failure once set: a programming
+ * errno from submit_and_wait sets it.
  */
 struct vsr_io_hooks {
     void *ctx;
@@ -685,6 +700,7 @@ struct vsr_io_hooks {
                      struct vsr_io_event *events, uint32_t capacity);
     uint64_t (*prepare)(void *ctx, struct vsr_io_sqe *sqes, uint32_t capacity,
                         uint32_t *count);
+    void (*refused)(void *ctx, const struct vsr_io_event *event, int status);
 };
 
 int vsr_io_run(struct vsr_io *io, const struct vsr_io_hooks *hooks);

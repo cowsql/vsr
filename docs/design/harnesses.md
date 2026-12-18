@@ -292,7 +292,10 @@ clusters, 4096 reply records and eight streams per node and role.
   the engine calls above (W5); a hook that applies the test's
   targeted rules (fail a matched record, make it fail in the kernel so its
   LINK chain is cancelled, or hold its completions and release them in
-  order or newest first) and can fail a submission, taking nothing; optionally
+  order or newest first) and can refuse the engine's submissions with an
+  errno until the test clears it (`iow_fail_submit`), each refused call
+  first taking a prefix the test sets, rounded up to a LINK chain's end,
+  with every `PROVIDE` of the batch when it takes any; optionally
   `faulty_executor`; the simulation's handle or the ring.
 - *Application.* Each replica's caller is a digest application that answers
   every forwarded op, keeps each lease until its RELEASE, and is checked
@@ -325,6 +328,12 @@ clusters, 4096 reply records and eight streams per node and role.
 - *Streams.* A request starting with `IOW_STREAM_MAGIC` names a pattern the
   source writes (seed, length, piece size, BUFFERS or FILE writes, an early
   CLOSE status or a refused SERVE); the requester checks every byte (W4).
+- *The loop.* Each iteration is `include/vsr-io.h`'s, with its rule for a
+  refused submission: the records not taken are kept, less the `PROVIDE`
+  records when any was taken, and offered first and alone, with no
+  prepare, after the engine's backoff (`vsr_io_engine_backoff`). In a
+  simulation a call with no records waits it; on rings the idle wait does.
+  A programming errno aborts the test.
 - *Helpers* open groups, commit requests, reconfigure, and run the loop
   until a predicate holds or a span of world time passes (20 s for the
   group helpers, which then dump the nodes and abort). `IOW_TRACE=1` prints

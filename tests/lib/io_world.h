@@ -79,6 +79,7 @@
 #define IOW_STREAM_BYTES 262144u /* 256 KiB */
 #define IOW_STREAM_WRITES 64u
 #define IOW_FILE_BYTES 65536u /* 64 KiB */
+#define IOW_BATCH 64u         /* Records per iteration. */
 #define IOW_HISTORY 8192u     /* Ops tracked per cluster. */
 #define IOW_CLUSTERS 8u
 #define IOW_RULES 8u
@@ -293,7 +294,11 @@ struct iow_hook {
     uint32_t held_count;
     bool holding; /* Keep matching completions back. */
     bool reverse; /* Release the held completions newest first. */
+    /* While nonzero, refuses every call that carries an engine record
+     * with this errno, after taking fail_take records (iow_fail_submit). */
     int fail_submit;
+    uint32_t fail_take;
+    uint32_t refused; /* Calls the fault refused. */
     uint32_t submits;
     uint32_t provides; /* PROVIDE records submitted. */
     struct vsr_io_sqe batch[256];
@@ -323,6 +328,13 @@ struct iow_node {
     uint32_t hold_ops; /* Poll with capacity 0 while set. */
     uint64_t deadline; /* The last prepare's, for the ring's idle wait. */
     uint32_t spins;    /* Idle iterations in a row with a past deadline. */
+    /* Records a refused submission left, offered again first and alone
+     * (vsr-io.h's loop), the refusals in a row, and on rings the time
+     * the backoff ends. */
+    struct vsr_io_sqe kept[IOW_BATCH];
+    uint32_t kept_count;
+    uint32_t refusals;
+    uint64_t retry_at;
     /* Rails. */
     uint32_t held_data_count;
     struct iow_rstream rstreams[IOW_STREAMS];
@@ -584,6 +596,12 @@ void iow_caller_file(struct iow_node *n);
 void iow_rule(struct iow_node *n, iow_match match, void *ctx, uint32_t action,
               int32_t result, uint32_t count);
 void iow_rules_clear(struct iow_node *n);
+/* Refuses each of the node's engine submissions with `error` (negative)
+ * until cleared with 0: a refused call first takes `take` records, rounded
+ * up to a LINK chain's end, and with any of them every PROVIDE of its
+ * batch (vsr-io.h's executor contract). The node's loop offers the rest
+ * again after the backoff. */
+void iow_fail_submit(struct iow_node *n, int error, uint32_t take);
 void iow_release_held(struct iow_node *n);
 /* Holds matching completions again once a release has been reaped. */
 void iow_hold(struct iow_node *n);

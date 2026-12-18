@@ -27,7 +27,7 @@ the modules each have their own doc:
 | Doc | Holds |
 | --- | --- |
 | [data-path.md](data-path.md) | how bytes travel through the layer and who owns them: the ownership model, the receive and send paths, the memory model |
-| [engine.md](engine.md) | the engine, the loop entry points, replicas, the pool, the slot table and the deadline set |
+| [engine.md](engine.md) | the engine, the loop entry points and replicas; the pool, the slot table and the deadline set in [engine-tables.md](engine-tables.md) |
 | [uring.md](uring.md) | the platform baseline, the io_uring executor and the executor contract |
 | [link.md](link.md) | nodes, authorizations, links and the handshake |
 | [codec.md](codec.md) | the wire format, the cursor and CRC32C |
@@ -199,8 +199,17 @@ ready-made loop built from them (decisions/ready-made-loop). One iteration:
    ── 4. block once ─────────────────────────────────────────────────────
    ex->submit_and_wait(ctx, batch, count, &taken, want, wait_min_ns,
                        deadline)  // taken: the records it took
+   on an errno: programming → stop
+                otherwise → keep [taken, count) less PROVIDE (if taken),
+                            wait the backoff with no records; the next
+                            iterations skip 3 and offer the kept records
+                            alone until a call takes them all
  }
 ```
+
+A refused submission is so only delayed: the records not taken produced
+nothing, and no prepare rewrites the buffers a kept `PROVIDE` names
+([engine.md](engine.md), "The loop").
 
 `vsr_io_complete` steps no core. It hands each completion to the module
 that owns its slot kind: links, store, snapshots, streams or the engine's
@@ -234,13 +243,16 @@ time reaches the core by the same path as real time.
 - The batch is `limits.batch` records. The `prepare` hook is called only
   when the engine left room, and what it reports beyond the room is cut.
 - An event the engine refuses with any code but `AGAIN` (`EINVAL`,
-  `ELIMIT`) is dropped and counted internally; `vsr_io_stats` has no
-  counter for it. `AGAIN` keeps it and the events after it for the next
+  `ELIMIT`) goes to the `refused` hook with its code, then is dropped and
+  counted internally; `vsr_io_stats` has no counter for it. `AGAIN` keeps it and the events after it for the next
   round. While events wait, the deadline is `now`, so the wait does not
   block.
+- A submission refused with a shortage or an environment errno follows
+  the rule above; `vsr_io_stats.waiting` shows an environment one until a
+  call takes every record. A programming errno becomes
+  `vsr_io_stats.failure`.
 - It returns `VSR_OK` once the engine is closed, no replica is attached and
-  nothing is left to submit; `vsr_io_stats.failure` once that is set; or
-  the executor's negative errno from `submit_and_wait`.
+  nothing is left to submit, or `vsr_io_stats.failure` once that is set.
 
 ### Three loop forms
 
@@ -361,8 +373,9 @@ All of it is one archive, `src/libvsr.a` (decisions/one-library-archive).
 - **The executors.** [uring.md](uring.md) and [../sim.md](../sim.md)
   implement the seam; [uring.md](uring.md) holds the contract.
 - **The modules.** [engine.md](engine.md) holds the loop entry points in
-  detail: the step loop, op routing, replica life cycle, pool,
-  slots and deadlines. The table under "Purpose" names the others.
+  detail: the step loop, op routing and replica life cycle;
+  [engine-tables.md](engine-tables.md) the pool, slots and deadlines. The
+  table under "Purpose" names the others.
 - **The client** ([../client.md](../client.md)) shares CRC32C with this
   layer and nothing else.
 
@@ -396,8 +409,8 @@ All of it is one archive, `src/libvsr.a` (decisions/one-library-archive).
   wait ends fences the replica ([store.md](store.md) "Failed operations
   of a running store").
 - **Refused events.** `vsr_io_submit` leaves a refused event unconsumed
-  with its code; the ready-made loop drops every code but `AGAIN` and
-  keeps `AGAIN`. An event the core itself refuses with `EINVAL` at a
+  with its code; the ready-made loop gives every code but `AGAIN` to its
+  `refused` hook and drops the event, and keeps `AGAIN`. An event the core itself refuses with `EINVAL` at a
   step is dropped and counted: a caller lease goes back through a RELEASE
   op, a MESSAGE's engine lease is freed.
 
@@ -422,10 +435,6 @@ All of it is one archive, `src/libvsr.a` (decisions/one-library-archive).
 
 ## Known limits
 
-- `vsr_io_run` drops events refused with `ELIMIT`, so its caller cannot
-  answer `LIMIT` (open/engine-run-drops-elimit).
-- A failed `submit_and_wait` loses the records the engine built
-  (open/engine-submit-failure).
 - Deferred additions behind existing seams (decisions/deferred-features):
   `MSG_RING` for cross-engine completions (open/uring-msg-ring),
   zero-copy receive (open/uring-zero-copy-receive), a store-only IOPOLL
