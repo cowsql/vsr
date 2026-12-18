@@ -55,7 +55,7 @@ the fetch server are in [transfer.md](transfer.md).
 4. A local suffix is truncated only from its first entry proven different
    from the selected history, or past the selected log end. Each truncation
    goes in one store transaction with the hard state, and with the new
-   entries when it replaces some.
+   entries when it replaces some and there is room for them.
 5. A fetched chunk is taken only if it answers the outstanding fetch: same
    source, nonce and `first`; exactly the selected offer's metadata
    (`same_offer`); `first < next <= end`; consecutive ops; and within the

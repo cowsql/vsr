@@ -14,6 +14,14 @@ is removed in two places:
 A RESTORE issued by the snapshot phase comes before both, so the suffix it
 keeps is checked by the same comparison.
 
+With no room for the first entry that replaces one, `append_chunk` stores the
+TRUNCATE and the hard state alone. A full log whose open entries are at their
+bound would otherwise hold the stale entry for good: the host counts it until it
+is gone, and reports no room while it counts it. What is dropped is proven
+different, so no quorum committed it, and the log left is the one that a longer
+replacement leaves after its first chunk. So an interruption there is safe for
+the same reason.
+
 Why: a transfer can be interrupted by another view. Had it truncated a
 matching, quorum-endorsed prefix before fetching, the replica would then
 advertise an incomplete log under its previous last normal view, and a
