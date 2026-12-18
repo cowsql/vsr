@@ -156,6 +156,8 @@ struct vsr_protocol {
     uint64_t move_end;
     /* The last STORE that stored entries, or the start's last sequence. */
     uint64_t entry_sequence;
+    /* The last STORE with a TRUNCATE and no entries, 0 before the first. */
+    uint64_t truncate_sequence;
     uint64_t load_first;
     uint64_t load_end;
     uint64_t cache_stamp;

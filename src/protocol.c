@@ -808,6 +808,7 @@ bool vsr_protocol_store(struct vsr *v, const struct vsr_change *changes,
     uint64_t appended = 0;
     uint64_t end = p->written_end;
     bool entries = false;
+    bool truncates = false;
     bool restores = false;
     for (uint32_t i = 0; i < count; ++i) {
         if (changes[i].type == VSR_STORE_APPEND) {
@@ -817,6 +818,7 @@ bool vsr_protocol_store(struct vsr *v, const struct vsr_change *changes,
                 appended = changes[i].count;
             entries = true;
         } else if (changes[i].type == VSR_STORE_TRUNCATE) {
+            truncates = true;
             if (changes[i].first < end)
                 end = changes[i].first;
         } else if (changes[i].type == VSR_STORE_TRIM) {
@@ -836,6 +838,8 @@ bool vsr_protocol_store(struct vsr *v, const struct vsr_change *changes,
             hard_issue(v, changes[i].data);
     if (entries)
         p->entry_sequence = p->next_sequence;
+    else if (truncates)
+        p->truncate_sequence = p->next_sequence;
     *sequence = p->next_sequence++;
     *t = (struct vsr_transaction){*sequence,       append_end, committed,
                                   clients_through, begin,      v->now,
@@ -1944,7 +1948,10 @@ static bool reclaim_poll(struct vsr *v)
 
 /* STOREs since the last one that stored entries, before a tail moves: fewer
  * would move it again and again without freeing anything. The reserve's other
- * records pay for the two checkpoints (decisions/uncommitted-tail-moves). */
+ * records pay for the two checkpoints. A TRUNCATE without entries needs none of
+ * them: it leaves the records of those it removed behind the tail, so a move
+ * frees something at once, and the move's own STOREs use it up
+ * (decisions/uncommitted-tail-moves). */
 enum { MOVE_AFTER = 8 };
 
 /* Whether a piece of a move may go out: every entry is written, no STORE is
@@ -1970,7 +1977,8 @@ static bool move_due(const struct vsr *v)
            !p->results_pending && !vsr_checkpoint_busy(v) &&
            (v->status.role != VSR_MEMBER_FULL ||
             v->status.applied >= p->stable_commit) &&
-           p->next_sequence - 1 - p->entry_sequence >= MOVE_AFTER;
+           (p->truncate_sequence > p->entry_sequence ||
+            p->next_sequence - 1 - p->entry_sequence >= MOVE_AFTER);
 }
 
 /* A tail that nobody commits moves to the end of the log

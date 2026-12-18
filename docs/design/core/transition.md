@@ -387,7 +387,7 @@ from `hard_dirty`, unless the last record issued says the same
 
 | Issued by | Changes | Hard state |
 | --- | --- | --- |
-| `append_chunk` | TRUNCATE at the first differing op, when it replaces entries; APPEND | commitment held in `[stable_commit, last op]`, through `vsr_transition_hard` |
+| `append_chunk` | TRUNCATE at the first differing op, when it replaces entries; APPEND, unless there is room for none | commitment held in `[stable_commit, last op]`, through `vsr_transition_hard` |
 | `fetch_phase`, at the selected end | TRUNCATE at the selected log end | the selected commitment raised to the floor, through `vsr_transition_hard` |
 | `replay_phase` | none | NORMAL, `last_normal_view = view`, commitment `stable_commit`; `recovery_owed` 0 after a quorum recovery |
 | `vsr_transition_epoch_fence` | none | RECOVERING in the old epoch, commitment `stable_commit` |
@@ -524,7 +524,11 @@ ID. Message bodies are those of docs/vsr-api.md.
   (`blocked`). A recovery keeps its own checkpoint and results (`kept`,
   `with_epoch`), and takes the group's in a handoff (`in_handoff`), or when its log
   ends before that one or holds another entry there (`partial_recovery`,
-  `diverged`).
+  `diverged`). An entry that must be replaced without room goes by a TRUNCATE
+  alone, also across a crash before or after that STORE, and with room by one
+  STORE (`replaced`); the tail that stays moves at once (`replaced_after_tail`).
+  Every TRUNCATE of these tests is checked against invariants 3 and 4
+  (`observe_cut`).
 - `tests/integration/transfer_audit.c`: an offer made after a trim
   completes.
 - `tests/integration/epochs.c`: handoff through these hooks.
