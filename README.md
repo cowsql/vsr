@@ -89,6 +89,9 @@ of the in-memory cache.
 
 ### The io_uring host
 
+[examples/](examples/README.md) has a whole application on it, a replicated
+key-value service.
+
 [include/vsr-io.h](include/vsr-io.h) runs cores on Linux 6.18 or later. It
 drives io_uring through the raw system calls and depends on libc alone, with
 no liburing. `vsr_io_uring_init` creates the ring executor and fails with
@@ -194,7 +197,9 @@ The seeded scheduler checks agreement, storage prerequisites, buffer
 immutability, read fences, and eventual progress after faults stop. Seeds,
 profiles, and optional action traces make failures replayable; a campaign mode
 runs many seeds in one process and prints the replay command of each failure.
-The libFuzzer harnesses and the benchmark run only on request.
+The libFuzzer harnesses and the benchmark run only on request. `make examples/kv`
+builds the [key-value service](examples/README.md), which neither `make` nor
+`make check` does.
 
 For an uninstrumented installation, configure a separate build with
 `CFLAGS='-O2 -g' ../../configure --disable-sanitize --prefix=/your/prefix`, then

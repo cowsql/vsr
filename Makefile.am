@@ -532,12 +532,22 @@ tests_walkthroughs_reads_LDADD = $(LIBVSR)
 tests_walkthroughs_witness_SOURCES = tests/walkthroughs/witness.c \
   $(WALKTHROUGH_HOST)
 tests_walkthroughs_witness_LDADD = $(LIBVSR)
-EXTRA_PROGRAMS = tests/benchmark/core
+EXTRA_PROGRAMS = tests/benchmark/core examples/kv
 tests_benchmark_core_SOURCES = tests/benchmark/core.c \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
 tests_benchmark_core_LDADD = $(LIBVSR)
 tests_benchmark_core_LDFLAGS = $(AM_LDFLAGS) -Wl,--wrap=vsr_step
+# A real-world example (examples/README.md), which only `make examples/kv`
+# builds (decisions/examples-outside-make-check). It sees the public headers
+# alone, so that an include of src/ or tests/ doesn't compile.
+examples_kv_SOURCES = examples/kv.c examples/kv.h examples/kv-app.c \
+  examples/kv-app.h examples/kv-client.c examples/kv-connections.c \
+  examples/kv-connections.h examples/kv-server.c examples/kv-wire.c \
+  examples/kv-wire.h
+examples_kv_CPPFLAGS = -I$(top_srcdir)/include
+examples_kv_LDADD = $(LIBVSR)
+CLEANFILES = examples/kv
 TESTS = $(check_PROGRAMS)
 
 # Keep the public signatures and descriptor layouts checked independently.
@@ -574,6 +584,7 @@ EXTRA_DIST = \
   README.md docs/protocol.md docs/vsr-api.md docs/development.md \
   src/io/uapi/README.md tests/README.md tests/regression/README.md \
   tests/benchmark/README.md tests/walkthroughs/README.md \
+  examples/README.md examples/kv-loopback \
   AGENTS.md CLAUDE.md CODING.md DESIGN.md tools/docs docs/design
 
 # Ask Clang for matching tools, including Debian's versioned installations.
@@ -584,7 +595,7 @@ SCAN_BUILD = $(shell $(CC) -print-prog-name=scan-build)
 LLVM_COV = $(shell $(CC) -print-prog-name=llvm-cov)
 LLVM_PROFDATA = $(shell $(CC) -print-prog-name=llvm-profdata)
 # The vendored kernel headers under src/io/uapi keep the kernel's style.
-FORMAT_FILES = find $(srcdir)/include $(srcdir)/src $(srcdir)/tests \
+FORMAT_FILES = find $(srcdir)/include $(srcdir)/src $(srcdir)/tests $(srcdir)/examples \
   -path '*/src/io/uapi' -prune -o -type f \( -name '*.c' -o -name '*.h' \) -print0
 # Overridable from the environment as well as the command line.
 FUZZ_RUNS ?= 10000
@@ -629,7 +640,7 @@ format-check:
 	$(FORMAT_FILES) | xargs -0 $(CLANG_FORMAT) --dry-run --Werror
 
 shellcheck:
-	shellcheck $(srcdir)/bootstrap $(srcdir)/tools/docs
+	shellcheck $(srcdir)/bootstrap $(srcdir)/tools/docs $(srcdir)/examples/kv-loopback
 
 # Clean first: an incremental/no-op Bear build produces an incomplete database.
 compile-commands:
