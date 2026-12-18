@@ -2,7 +2,7 @@
 
 Covers: `tests/lib/check.h`, `tests/lib/faulty_executor.c`, `tests/lib/faulty_executor.h`, `tests/lib/io_world.c`, `tests/lib/io_world.h`, `tests/lib/memory.c`, `tests/lib/memory.h`, `tests/lib/memory_cluster.c`, `tests/lib/memory_cluster.h`, `tests/lib/pure_executor.c`, `tests/lib/pure_executor.h`, `tests/lib/random.c`, `tests/lib/random.h`
 Contract: `tests/README.md` (the layers, their conventions and the scheduler profiles)
-Tests: `tests/unit/memory.c`, `tests/unit/memory_watch.c`, `tests/unit/random.c`, `tests/unit/faulty_executor.c`, `tests/integration/executor_conformance.c`, `tests/unit/engine.c`
+Tests: `tests/unit/memory.c`, `tests/unit/memory_watch.c`, `tests/unit/random.c`, `tests/unit/faulty_executor.c`, `tests/integration/executor_conformance.c`, `tests/unit/engine.c`, `tests/integration/kv_world.c`
 
 ## Purpose
 
@@ -116,11 +116,12 @@ line and condition.
 - **W2 One history.** Every COMMAND folds into the application's 64-bit
   digest. For each cluster the digest after an op below 8192 is the same
   on every replica that reaches it, at APPLY and at INSTALL; CAPTURE finds
-  the application at the checkpoint's op.
-- **W3 Exactly once.** An EXECUTED reply with an 8-byte result carries the
-  digest at its op (an empty one, a control entry's, is not compared), and
-  every reply to one (cluster, client, number) carries the same op and
-  result.
+  the application at the checkpoint's op, and READ_READY at its fence's
+  `applied`.
+- **W3 Exactly once.** Every EXECUTED reply to one (cluster, client, number)
+  carries the same op, result code and result bytes, compared by a 64-bit
+  hash of the code and bytes. With the digest application, a result is the
+  digest at the reply's op, or empty for a control entry.
 - **W4 Stream bytes.** A DATA op that breaks its stream's offset or the
   seeded pattern marks the requester's stream (`mismatch`), which the test
   checks; WRITTEN ops arrive in write order; an application's FETCH
@@ -135,7 +136,8 @@ line and condition.
   SNAPSHOT_SYNC came for a captured one. A crash loses the images that no
   forwarded SNAPSHOT_SYNC completed `OK` for, and no others. An INSTALL, and
   the checkpoint a full member's recovery names, find their image held,
-  unless the test made it lost or damaged (`iow_image_fault`).
+  unless the test made it lost or damaged (`iow_image_fault`). This holds
+  for the images of `iow.application` as for the digest's.
 - **W8 Answers.** Where a test asks (`iow_check_answers`), with one cluster in
   the world: every request answered as executed is in the history at the op its
   reply named, no request of a client is there twice or before an earlier one,
@@ -282,7 +284,8 @@ open/test-faulty-executor-coverage.
 executor, with up to two replicas per node. A store has the fewest slots that
 an attach takes, unless the test sets `segments`. Engine, payload, replica and
 tail memory sit in anonymous mappings, two banks per node, never unmapped;
-streams, fault wrappers and the commands' pattern in static arrays. It tracks up to eight
+streams, fault wrappers, the commands' pattern, and each lease's copied body
+or results in static arrays. It tracks up to eight
 clusters, 4096 reply records and eight streams per node and role.
 
 - *Backends.* `IOW_SIM` puts every node on one simulated world
@@ -311,20 +314,42 @@ clusters, 4096 reply records and eight streams per node and role.
 - *Application.* Each replica's caller is a digest application that answers
   every forwarded op, keeps each lease until its RELEASE, and is checked
   by W1 to W4. A test may see every REPLY it gets (`iow.reply`), and ask a
-  READ barrier (`iow_read`), whose READ_READY it counts. Its results are 8
+  READ barrier (`iow_read`, or `iow_read_barrier` with a barrier of its own),
+  whose READ_READY it counts. Its results are 8
   bytes. Its commands are 8 bytes, the request's number, unless the test
   sets `iow.request_bytes`, up to 64 KiB and the replica's `command_bytes`
   (`iow_largest_command` gives the largest one slab carries, with the
   `message_bytes` it needs): the bytes past the number are a window of one
   shared read-only pattern at an offset drawn from the client and number,
   so they differ from request to request, every one of them folds into the
-  digest, and a lease holds none of them. READ_READY completes at once. An event that the
+  digest, and a lease holds none of them. READ_READY checks that the
+  application is at `fence.applied`, shows the fence to the test
+  (`iow.read_ready`), and completes at once. An event that the
   engine's full queue refuses is submitted again at a later iteration, and
   doesn't by itself cause one. CAPTURE puts the digest in the manifest; FETCH may first pull
   the source's image over a caller stream. It records the images it holds
   and which of them a SNAPSHOT_SYNC made durable (W7).
+- *A pluggable application.* `iow.application`, a `struct mem_application`
+  such as `examples/kv.c`'s, runs on each replica attached while it is set,
+  with a state of its own (`app->state`) from the attach to the detach or
+  `iow_close`. Every entry goes to its `apply`, with room for `result_bytes`
+  and at most `IOW_RESULT_MAX` bytes, and the code and bytes it gives are
+  the entry's result. The digest still folds every COMMAND and is still
+  what the manifest carries, so W1, W2 and W8 hold as before. CAPTURE keeps
+  the application's image in the world, under the cluster and the snapshot
+  id, until `iow_close`. A replica holds an image by the record W7 checks,
+  which a CAPTURE makes, or a FETCH once its stream, if any, has ended
+  whole. That stream still carries the digest's pattern, which stands for
+  the image's transfer. INSTALL gives the application the image of its
+  checkpoint's id; at genesis, as at a crash, the state is reset.
+- *Submissions.* For requests that a client outside the harness builds,
+  `iow_submit_request` copies a COMMAND with a body of at most
+  `IOW_BODY_MAX` bytes and submits it, and `iow_client_query` submits a
+  CLIENT_QUERY. Each returns the route of its replies in `iow.reply`. A
+  refused read's reply has the cookie of `iow_read_barrier` as its route.
 - *Crash and restart.* A crash closes the node's executor, abandons its
-  engine without another call, as a process crash would, and drops the
+  engine without another call, as a process crash would, resets the
+  application's state and drops the
   images that no SNAPSHOT_SYNC made durable (W7). While the node is down
   `iow_image_fault` can lose or damage a durable one: every INSTALL of it
   answers `NOT_FOUND` or `CORRUPT`, after another crash too, and it isn't held
@@ -386,9 +411,14 @@ The harnesses have tests of their own:
   `tests/integration/executor_conformance.c` runs it at rate zero over both
   executors (E2) and at nonzero rates (E3).
 - `tests/unit/engine.c` (`test_purity`) checks the purity guard itself.
+- `tests/integration/kv_world.c` checks `io_world`'s pluggable application
+  with `examples/kv.c`: results in replies, retries and queries; the image of
+  the right checkpoint after a crash, and after a fetch with and without a
+  stream; the state at a READ_READY; and the submission helpers.
 
 No test checks that the in-memory host's oracles fire on a violation,
-nor tests `tests/lib/io_world.c` apart from the tests that use it.
+nor tests the rest of `tests/lib/io_world.c` apart from the tests that use
+it.
 
 ## Known limits
 
