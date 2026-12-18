@@ -35,7 +35,7 @@ enum ioc_flag {
     IOC_LIBRARY = 256u,   /* iocluster_clients.c */
     IOC_DAMAGE = 512u,    /* iocluster_damage.c */
     IOC_KERNEL = 1024u    /* iocluster_kernel.c */
-}; /* 64: not used, and refused; 32 with 256 is refused too. */
+}; /* 64: not used, and refused. */
 
 /* The base's clients, iow_client(1) to iow_client(IOC_CLIENTS), and those of
  * flag 256's lanes, the next IOC_INCARNATIONS. The store's max_clients is
@@ -128,6 +128,12 @@ struct ioc_library {
     uint64_t causal;
     uint64_t resumed; /* Program restarts with saved state. */
     uint64_t renewed; /* Program restarts without. */
+    /* With flag 32: the NEW_EPOCH replies that moved a lane on, settled a
+     * query and dropped a read, and the memberships the programs were told. */
+    uint64_t new_epoch_lanes;
+    uint64_t new_epoch_queries;
+    uint64_t new_epoch_reads;
+    uint64_t learned;
 };
 
 /* What flag 32 did, for the run's last line. */
@@ -291,5 +297,9 @@ extern const struct ioc_family ioc_base, ioc_partitions, ioc_network, ioc_harsh,
 /* The examples of iocluster-members.md "Failure budget", checked without a
  * world. Leaves `ioc` zeroed. */
 void ioc_members_examples(void);
+/* Who is told the membership (iocluster.md "Clients"), checked without a world:
+ * one program that follows the group by a reply, one that can't. Leaves `ioc`
+ * zeroed. */
+void ioc_clients_examples(void);
 
 #endif /* VSR_TEST_IOCLUSTER_H */

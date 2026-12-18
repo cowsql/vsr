@@ -226,7 +226,7 @@ key-value application of `examples/kv.c`. `make check` runs them as tests.
 | API conformance | The documented contract of `include/vsr.h`, independent of any host | Behaviour of a replicated group |
 | I/O integration | The ring executor on this kernel; the executor contract identically over the simulation and the ring | Kernels other than the runner's; the rows that skip (open/test-ring-conformance-skips); NAPI on a device (open/test-uring-napi-device) |
 | I/O world | The engine, store, links, streams and snapshots composed with real cores, exactly once and on one history, over the simulation and over real rings; a replica starts from what a crash at any disk record of its life, or of a fetch, leaves, and from damage to each of its files or their loss | Schedules no test scripted; the client library against engines, which the seeded I/O scheduler runs |
-| Seeded I/O scheduler | Safety of real engines, cores and stores under drawn configurations, requests, crashes and restarts within the failure budget, learners that join, members added, removed and replaced ([iocluster-members.md](iocluster-members.md)), and convergence and progress with one member down once faults cease; the client library against engines, across retries, redirects and client crashes, with linearizable keys, and read barriers against the history; all for the seeds and profiles run ([iocluster.md](iocluster.md)) | Correctness beyond the seeds explored; real rings; the client library across a membership change (open/test-io-cluster-scheduler); witnesses, role changes and disjoint groups, which the core's scheduler draws |
+| Seeded I/O scheduler | Safety of real engines, cores and stores under drawn configurations, requests, crashes and restarts within the failure budget, learners that join, members added, removed and replaced ([iocluster-members.md](iocluster-members.md)), and convergence and progress with one member down once faults cease; the client library against engines, across retries, redirects, membership changes and client crashes, with linearizable keys, and read barriers against the history; all for the seeds and profiles run ([iocluster.md](iocluster.md)) | Correctness beyond the seeds explored; real rings; witnesses, role changes and disjoint groups, which the core's scheduler draws |
 | Regression | Each reproduced bug stays fixed, or stays reproduced while open | Anything beyond its scenario |
 | Seeded scheduler | Safety under random schedules and faults, and convergence once faults cease, for the seeds and profiles run | Correctness beyond the seeds explored; real I/O; in `make check`, flag `2`, and flag `32` beyond two seeds (they run in campaigns); that a vote comes from the run that called, which `late_vote` pins |
 | libFuzzer | The validator, the checked arithmetic, the decoders, recovery and the scheduler take arbitrary input without a crash, and agree with their oracles | Anything in `make check` or CI: `make fuzz` runs by hand |
@@ -392,9 +392,6 @@ don't converge once the faults cease, so the steps before them are checked.
 
 ## Known limits
 
-- The seeded I/O scheduler runs no client program while its group changes its
-  membership, so no test runs the client library against engines through an epoch
-  change (open/test-io-cluster-scheduler, [iocluster.md](iocluster.md)).
 - Tests over real rings do not replay: their faults come from a seed, the
   kernel's timing does not.
 - Some conformance rows skip on the ring (open/test-ring-conformance-skips),
