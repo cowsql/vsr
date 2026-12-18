@@ -61,7 +61,7 @@ Other documents hold the rest:
 7. **Harnesses stay out of the library.** Nothing in `tests/lib/` is part
    of `src/libvsr.a`; tests and examples compile the harness sources they
    use. A test that calls the library links it (`unit/random`,
-   `unit/memory` and `unit/memory_watch` link only their harness). No test
+   `unit/memory`, `unit/memory_watch` and `unit/linearize` link only harnesses). No test
    includes a `.c` file of `src/`; unit tests of private modules include
    their `src/` headers.
 8. **An open bug has one failing test.** A test in `XFAIL_TESTS` reproduces
@@ -88,7 +88,7 @@ The H, S, W, E, F and X oracles that this doc cites are in
 
 | Layer | Programs | Harness | Oracles |
 | --- | --- | --- | --- |
-| Unit | `UNIT_TESTS`, `tests/unit/` | each its own; `random`, `memory`, `pure_executor`, `faulty_executor` | its own checks; W5 in `tests/unit/engine` |
+| Unit | `UNIT_TESTS`, `tests/unit/` | each its own; `random`, `memory`, `pure_executor`, `faulty_executor`, `linearize` | its own checks; W5 in `tests/unit/engine` |
 | Integration, core | `INTEGRATION_TESTS` over the in-memory host | `memory_cluster` | H1 to H11 |
 | Integration, API | `api_contract`; `libheader.a` | none | its own checks; compilation |
 | Integration, I/O | `uring_smoke`, `uring_refusals`, `executor_conformance` | `faulty_executor` | its own checks; E1 to E3 |
