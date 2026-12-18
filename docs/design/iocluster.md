@@ -151,8 +151,9 @@ until a status after its next start reports it `NORMAL`. At most `f`
 members owe a recovery at once, and successive restarts don't reset it. So
 under `VSR_REPLICATED` at most `f` members are down or recovering at once,
 while under `VSR_DURABLE` any number of members whose disks hold their
-state may be down, the whole group included. A member that is down counts
-from its crash whatever it owes. A fault the budget forbids is not drawn.
+state may be down, the whole group included: there a member that is down
+counts only if it owes a recovery, and one whose store had been `READY`
+owes none by its crash. A fault the budget forbids is not drawn.
 
 Partitions, network faults, disk faults and kernel shortages don't count:
 they take no state away.
