@@ -23,6 +23,10 @@ every record of the tail is at the log's end, and the slots behind it free.
   without entries did. That one leaves dead records behind the tail, so the move
   frees something at once. A group whose view stays may store nothing more that
   would count to 8.
+- **After a start** a move is also due once without the 8 STOREs, but only while
+  a transfer lacks room for the next entry (`target_starves`). The replica may
+  have crashed between such a TRUNCATE and the end of its move, and what it
+  recovers doesn't say so.
 - **How it goes on**: one piece is out at a time, and the move covers the ops the
   log held when it began. A view change doesn't begin it anew: it goes on at the
   next op once nothing is out again. It ends before an entry a transfer replaced,
@@ -57,6 +61,11 @@ Why:
   lets two short members go on.
 - 8 STOREs keep a move from repeating without freeing anything: half the
   reserve's records are then spent, and 4 more pay for the two checkpoints.
+- A starved replica stores nothing that would count to 8. Without the move after
+  a start, one crash would leave a group that needs this member stuck. A move
+  that a crash cuts short frees nothing, though, and its copies are spent
+  (open/tail-move-crash-loop). So a start alone doesn't begin one: a member that
+  isn't starved spends nothing, however often it restarts.
 
 Rejected:
 
