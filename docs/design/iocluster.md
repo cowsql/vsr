@@ -1,6 +1,6 @@
 # Seeded I/O scheduler
 
-Covers: `tests/fuzzy/iocluster.c`, `tests/fuzzy/iocluster.h`, `tests/fuzzy/iocluster_disks.c`, `tests/fuzzy/iocluster_network.c`, `tests/fuzzy/iocluster_damage.c`, `tests/fuzzy/iocluster_kernel.c`
+Covers: `tests/fuzzy/iocluster.c`, `tests/fuzzy/iocluster.h`, `tests/fuzzy/iocluster_disks.c`, `tests/fuzzy/iocluster_harsh.c`, `tests/fuzzy/iocluster_network.c`, `tests/fuzzy/iocluster_damage.c`, `tests/fuzzy/iocluster_kernel.c`
 Contract: `tests/README.md` (how to run it); this doc holds its arguments, flags and oracles
 Tests: the program checks itself; make check runs it with its defaults.
 
@@ -59,10 +59,10 @@ world's time in milliseconds. With `SEEDS` (`quiet` required) it runs seeds
 `SEED..SEED+SEEDS-1`, prints `FAIL` and the header of each failing seed and
 a summary, and exits 1 on any failure. Without arguments it runs what
 `make check` runs: seeds 3, 11 and 12 under profile 2, then under
-profile 1687 (`1`, `2`, `4`, `16`, `128`, `512` and `1024`), 200 actions
-each, within a minute on one core. A profile with a flag the program doesn't
-take is refused with exit status 2: `32`, `64` and `256` always, and each
-family's flag until its file is in the family table. Each run prints its
+profile 1695 (`1`, `2`, `4`, `8`, `16`, `128`, `512` and `1024`), 200
+actions each, within a minute on one core. A profile with a flag the program
+doesn't take is refused with exit status 2: `32`, `64` and `256` always, and
+each family's flag until its file is in the family table. Each run prints its
 header before it acts: the seed, the profile, the members, `f`, the mode,
 the clients and every drawn size, then the replay command
 `./tests/fuzzy/iocluster SEED 1 STEPS trace PROFILE`; and after its end
@@ -117,7 +117,7 @@ the core scheduler's meanings where those carry over.
 | Engine limits | `links` 8 to 12, `link_queue` 4 to 16, `streams` 4 to 6, `stream_window` 2 to 3, `events` 16 to 24, `ops` 16 to 64; `slabs` from what the pool's shares and the replica's lease regions take, plus 4, to 128; slabs of 16 KiB |
 | Flag 2 | blocks of 512, 1024, 2048 or 4096 bytes; `slab_bytes` 16, 32 or 64 KiB, doubled while the slab carries no 64-byte command (16 KiB with 4 KiB blocks and `batch_entries` from 14); `command_bytes` the largest command one slab carries and `message_bytes` that command plus `manifest_bytes` (`iow_largest_command`), up to 64 KiB (`IOW_COMMAND_MAX`); `pinned_payload_bytes` the least `vsr_layout` takes, at least 64 KiB. One seed in four, the smallest the core and store take: `input_leases` `transfers` + 8, so 10; `pending_requests`, `batch_entries`, `log_cache_entries`, `client_cache_entries`, `max_entries` and writes in flight 1; `pinned_payload_bytes` the least; write-behind one byte (`io_world` takes 0 for its default, and one byte holds a STORE while any byte is unwritten, as 0 does); the log fixed at its fewest slots (`iow_smallest_segments`) |
 | Timeouts | heartbeat 5 to 20 ms, view timeout 3 to 8 heartbeats, retry 2 to 10 ms, transfer timeout 50 to 200 ms, `checkpoint_interval` 4 to 32 |
-| World | disk latency from 1 µs to 5 to 50 µs, fsync from 1 µs to 20 to 200 µs, network delay from 1 µs to 20 to 200 µs, `stall_reset_ns` and `connect_timeout_ns` 100 ms, no network fault; a crash keeps every unsynced block and name |
+| World | disk latency from 1 µs to 5 to 50 µs, fsync from 1 µs to 20 to 200 µs, network delay from 1 µs to 20 to 200 µs, `stall_reset_ns` and `connect_timeout_ns` 100 ms, no network fault; a crash keeps every unsynced block and name, but with flag `8` |
 4. **End phase**, below.
 
 ### Clients
@@ -174,13 +174,28 @@ they take no state away.
   member that another still reaches (1), heal a pair that is cut (3), heal
   everything (1) (`vsr_sim_partition`, `vsr_sim_isolate`). A cut lasts
   until a heal or the end phase.
-- **`8`.** At open, the world's `unsynced_keep_ppm` is drawn below one
-  million. A crash may take a member in any state, recovering or
-  installing included, and several within the budget; under `VSR_DURABLE`,
-  every member at once, all of them started again together. One crash in
-  four is aimed at a member whose store became `READY` with a log made since
-  its last start and has published no checkpoint since: the window in
-  which only the log's own creation covers its name.
+- **`8`.** At open, the world's `unsynced_keep_ppm` is drawn from 0 to
+  999999, printed in the header, and kept to the end. By weight: crash a
+  member that is up, in any state, while others are down or recovering, if
+  the budget allows it (2); start a member that is down again and crash it
+  once more (1). Of the crashes, one in four, when there is one, is aimed
+  at a member whose store became `READY` with a log made since its last
+  start (a `VSR_START_NEW`, or a recovery that found an empty log with no
+  checkpoint) and whose core has published no checkpoint since: the window
+  in which only the log's own creation covers its name, until a
+  checkpoint's clients file flushes the directory again. Else, under
+  `VSR_DURABLE`, one in eight takes every member that is up at once, if no
+  more than `f` would then owe a recovery and no member's disk is full or
+  failing under flag `16` (whose victims leave the fault only at its next
+  `tick`, before they can be started again), and starts every member again
+  together; else a drawn member that may be crashed goes. A member started
+  again is crashed after a drawn span of 1 µs to 2 ms, as likely within
+  each power of two and run in slices of 20 µs, or as soon as it is
+  `RECOVERING` or fetches a checkpoint, or else as soon as it fetches one,
+  within a view timeout, each one time in three; if the budget forbids it
+  by then, it stays up. Each crash's trace line names the member's state,
+  whether it was fetching, whether it was aimed and how many members were
+  down.
 - **`16`.** One fault at a time, on one member's disk, several (two to all
   but one) or every one, through `ioc_node_disk`: it fills (a capacity of
   what it holds plus 1 to 100 % of a segment, or no free byte), fails
@@ -289,11 +304,12 @@ Each set family undoes its faults: partitions heal, the network's faults
 return to the world's at open, every disk works with no capacity bound, no
 hang and no rot, a member whose reads still rotted is crashed (it owes a
 recovery until a later start), a removal drawn for a member's next start is
-dropped, and the hook's rules and refusals are cleared. Every member that is
-down, or whose replica failed, is started again. I6, then I7, then I6 are
-checked. A failed wait checks I1 to I5 first, so that one of them names a cause; else
-it prints every client, every member's status and every node
-(`iow_dump_node`), and aborts.
+dropped, and the hook's rules and refusals are cleared. Flag `8`'s
+`unsynced_keep_ppm` stays: I7's crash may lose what was never flushed too.
+Every member that is down, or whose replica failed, is started again. I6,
+then I7, then I6 are checked. A failed wait checks I1 to I5 first, so that
+one of them names a cause; else it prints every client, every member's
+status and every node (`iow_dump_node`), and aborts.
 
 ### What it finds
 
@@ -302,7 +318,7 @@ Each family is shown to bite by a bug its fixed area once had, put back:
 | Put back | Found by |
 | --- | --- |
 | A primary that applies nothing until every member was sent the commitment (decisions/boundary-final-commit) | Nothing: a SEND to a crashed member ends with RETRY within `connect_timeout_ns` or `stall_reset_ns`, and the COMMIT sent next lets the primary go on, so I7 sees delay only |
-| A log made without the directory's flush before `READY` (decisions/log-created-aside) | I3, flag `8` |
+| A log made without the directory's flush before `READY` (decisions/log-created-aside) | I3, flag `8` without flag `1`: a crash before the first checkpoint, whose clients file flushes the directory, loses the log's name; with flag `1` the warm start's checkpoint comes before any crash, and no log is made again |
 | A failed flush whose bytes are not written again (decisions/failed-flush-writes-again) | I3, flag `16` |
 | A shortage on an `ACCEPT` that stops the engine (decisions/errno-classes) | I5, flag `1024` |
 

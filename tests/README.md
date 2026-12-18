@@ -222,10 +222,10 @@ it doesn't take is refused with exit status 2. From a build directory:
 ```
 
 Without arguments it runs what `make check` runs: seeds 3, 11 and 12
-under profile 2, then under profile 1687 (warm start, extreme sizes,
-partitions, disks, network faults, damage and kernel shortages), 200 actions
-each, within a minute on one core. Flag 2 draws the block
-size, the slab size and commands up to the largest one slab carries, and in
+under profile 2, then under profile 1695 (warm start, extreme sizes,
+partitions, harsh crashes, disks, network faults, damage and kernel
+shortages), 200 actions each, within a minute on one core. Flag 2 draws the
+block size, the slab size and commands up to the largest one slab carries, and in
 one seed in four the smallest log, write-behind and limits that attach; its
 header line `extremes:` names them. One seed's trace
 is the same, byte for byte, at every run.
@@ -244,6 +244,16 @@ many requests: in the simulation a SEND to a crashed member ends with RETRY,
 and the COMMIT the primary sends next lets it go on.
 `tests/regression/dead_backup_apply`, whose SENDs to the dead member never
 end, catches it.
+
+A log made without the directory's flush before `READY`
+(`docs/design/decisions/log-created-aside.md`), put back in `src/io/store.c`
+as a `FILE_RENAME` completion that calls `creation_done` at once, fails seed
+1 of profile 8, 200 actions, on I3: member 1 crashes after its first SYNC and
+before the first checkpoint, the crash loses the log's name, and its next
+recovery finds no log. Under profile 9 no seed from 1 to 200 fails I3 (60
+of them stopped first on I4, at a store batch larger than a record, which
+the core no longer builds): the warm start's checkpoint flushes every
+store's directory before the first crash, and no log is made again.
 
 A failed flush whose bytes are not written again
 (`docs/design/decisions/failed-flush-writes-again.md`), put back in
