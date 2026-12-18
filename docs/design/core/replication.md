@@ -575,8 +575,10 @@ commitment is inconsistent storage.
   answers BUSY, every member's STOREs held, a primary that waits for its
   quorum answers BUSY and goes on sending, and a lagging backup gets COMMITs
   it holds while its entries load. Over the simulation,
-  `tests/integration/full_disk.c` (`reads`) keeps the views still while the
-  primary can't read.
+  `tests/integration/full_disk.c` holds a hang, a full disk and failed writes
+  on a backup, on the primary and on all members to what standing aside
+  promises (`hang`, `full`, `errors`), and keeps the views still while the
+  primary can't read (`reads`).
 - `tests/fuzzy/cluster.c`: seeded and fuzzed clusters under faults, with the
   memory host's convergence and storage oracles.
 
