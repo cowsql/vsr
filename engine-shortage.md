@@ -234,6 +234,10 @@ A listener's failure is classified (section 1):
   the ACCEPT again after the backoff, on the same socket. `ECONNABORTED` (a
   peer gone before the accept) and `ECANCELED` re-arm without a backoff, as
   today. Programming stops the engine.
+- As built (task 632): any error of a setup chain, its ACCEPT's included, is
+  a setup failure; so `ECONNABORTED` on the chain's first ACCEPT makes the
+  whole setup again after the backoff and shows in `waiting`. Only a later
+  ACCEPT re-arms at once on it.
 - An environment errno is the listener's `waiting` until its next setup or
   ACCEPT succeeds. A success resets its backoff.
 - The LISTEN deadline (section 2) ends the wait. While it runs the listener
@@ -310,3 +314,7 @@ sweep at the end:
   within `dial_timeout_ns + (connect_backoff_ns << 4)`, plus a stated margin
   for one dial's round trips, from the fault's end. With every listener
   failing too, a listener's own backoff comes first and the bound adds it.
+  `io_world`'s record faults change only counted completions (task 632): a
+  setup chain's errno lands on its ACCEPT, the one counted record, not on
+  `SOCKET`, `BIND` or `LISTEN`; the unit tests in `tests/unit/link.c` pin
+  those records' errnos.
