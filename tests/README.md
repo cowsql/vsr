@@ -203,3 +203,35 @@ Replay an artifact with `./tests/fuzzy/cluster_fuzz PATH_TO_ARTIFACT`, with
 An open failure found by the seeded scheduler that no regression test fixes yet
 gets an open record under `docs/design/open/` with its mechanism and one replay
 command (`docs/design/README.md` "Open problems").
+
+## Seeded I/O scheduler
+
+`tests/fuzzy/iocluster` draws a group of three to five real engines, cores
+and stores of `tests/lib/io_world` on one simulated world, its configuration
+and a sequence of actions from a seed, checks I1 to I5 after every action and
+demands convergence and progress with one member down once the faults stop
+(`docs/design/iocluster.md` holds its flags, budget and oracles). It takes the
+core scheduler's arguments, `SEED COUNT STEPS [trace|quiet] [PROFILE] [SEEDS]`,
+with `COUNT` 1, `STEPS` 200 and `PROFILE` 0 by default; a profile with a flag
+it doesn't take is refused with exit status 2. From a build directory:
+
+```sh
+./tests/fuzzy/iocluster
+./tests/fuzzy/iocluster 3 1 200 trace 1 > seed3.log
+./tests/fuzzy/iocluster 1 1 200 quiet 1 100
+```
+
+Without arguments it runs what `make check` runs: seeds 1, 3, 12 and 14
+under profile 0, then under profile 1, 200 actions each. Seeds 4, 6, 10, 11
+and 13 fail I4
+(`docs/design/open/core-store-batch-exceeds-record.md`). One seed's trace
+is the same, byte for byte, at every run.
+
+The primary that applies nothing until every member was sent the commitment
+(`docs/design/decisions/boundary-final-commit.md`), put back in
+`boundary_waits` as a wait for every member at every commit, fails no seed
+from 1 to 200 of profile 0, 200 actions, nor with I7 asking eight times as
+many requests: in the simulation a SEND to a crashed member ends with RETRY,
+and the COMMIT the primary sends next lets it go on.
+`tests/regression/dead_backup_apply`, whose SENDs to the dead member never
+end, catches it.
