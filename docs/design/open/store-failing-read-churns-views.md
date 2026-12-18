@@ -14,9 +14,9 @@ does everything in the core that needs one:
 - in a view change that needs an entry of its log the member never gets to
   `NORMAL`;
 - once its LOADs hold all that a message could take, the member admits none.
-  The `transfers` server slots go first: `receive_fetch` refuses one more fetch
-  with `VSR_AGAIN`, and everything behind it in the queue waits. The leases that
-  the LOADs reserve do the same.
+  The `transfers` server slots go first, though a fetch that finds none is
+  dropped (decisions/messages-dropped-not-refused); the leases that the LOADs
+  reserve refuse every message, and everything behind it in the queue waits.
 
 A backup that still hears its primary stays in the view, though it is not
 `NORMAL`: the heartbeats renew its election timer
@@ -41,5 +41,4 @@ Each of these views stores a hard state, a block at least, on every member:
 
 To close it: answer the LOADs whose records are in the ring while a cold read
 is out or waits, send the heartbeat to a peer whose entries are being loaded,
-drop a fetch that finds no server slot, and let a member that can't read stay in
-its view.
+and let a member that can't read stay in its view.
