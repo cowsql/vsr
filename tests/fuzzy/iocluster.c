@@ -791,9 +791,13 @@ static void configure(void)
     e->replicas = IOW_REPLICAS;
     e->nodes = IOW_NODES + 1;
     e->authorizations = 16;
-    e->links = draw_range(8, 12);
+    /* io_world closes no idle link, so both links of a simultaneous dial
+     * stay: two per peer, and one per stream on top, else a fetch finds no
+     * free link for good. The spare is drawn here, the rest added below. */
+    e->links = draw_range(0, 4);
     e->link_queue = draw_range(4, 16);
     e->streams = draw_range(4, 6);
+    e->links += 2 * (ioc.members - 1) + e->streams;
     e->stream_window = draw_range(2, 3);
     e->events = draw_range(16, 24);
     e->ops = draw_range(16, 64);
