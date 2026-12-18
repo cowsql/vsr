@@ -20,10 +20,12 @@
  * exactly as a caller would.
  *
  * Backends. IOW_SIM: one simulated world (vsr-sim.h); every node's executor
- * is its handle, time is virtual, runs replay from the seed. IOW_URING: one
- * io_uring per node in this thread, abstract AF_UNIX addresses, a temporary
- * directory for the stores, real time; each iteration submits without
- * blocking and an idle round sleeps at most a millisecond.
+ * is its handle, time is virtual, runs replay from the seed; its blocks are
+ * of 512 bytes, or of any power of two up to 4096 with iow_open_sim_sized.
+ * IOW_URING: one io_uring per node in this thread, abstract AF_UNIX
+ * addresses, a temporary directory for the stores with 4096-byte blocks,
+ * real time; each iteration submits without blocking and an idle round
+ * sleeps at most a millisecond.
  *
  * Executor stack of a node, from the engine down:
  *   pure_executor (armed around vsr_io_complete, poll, submit, prepare and
@@ -35,8 +37,14 @@
  *   base          (the sim handle or the ring)
  *
  * The caller of each replica (struct iow_app) is an application with a
- * deterministic state: every COMMAND folds into a 64-bit digest whose value
- * after the command is its result, so replies, applies and installs can be
+ * deterministic state. Its COMMANDs are from 8 bytes (the request's number)
+ * up to IOW_COMMAND_MAX (iow.request_bytes, within the replica's
+ * command_bytes; iow_largest_command gives the largest a slab carries); the
+ * bytes past the number are a window of one shared read-only pattern at an
+ * offset drawn from the client and number, so they differ from request to
+ * request and no lease holds them. Every COMMAND, all of its bytes, folds
+ * into a 64-bit digest whose value after the command is its result, and its
+ * results are 8 bytes, so replies, applies and installs can be
  * checked against one history per cluster (the digest at every op, the
  * first time any replica reaches it). It answers every forwarded op: APPLY,
  * READ_READY, REPLY, the snapshot ops (CAPTURE puts the digest in the
@@ -85,7 +93,7 @@
 #define IOW_RULES 8u
 #define IOW_MARKS 64u
 #define IOW_HELD 256u
-#define IOW_COMMAND_MAX 1024u /* Largest command iow.request_bytes may ask. */
+#define IOW_COMMAND_MAX 65536u /* Largest command iow.request_bytes may ask. */
 #define IOW_OWNER 0x5Au
 #define IOW_APP_OWNER 0x33u
 #define IOW_FILE_SLOT_BASE 8u
@@ -100,13 +108,17 @@
 
 enum iow_backend { IOW_SIM, IOW_URING };
 
-/* A caller lease and the graph it covers, kept until the RELEASE op. */
+/* A caller lease and the graph it covers, kept until the RELEASE op. A
+ * COMMAND's body is spans[0] over `bytes`, its 8-byte number, and spans[1]
+ * into the world's one read-only command pattern: the lease holds none of
+ * the command's other bytes, whatever IOW_COMMAND_MAX is. A CAPTURE's
+ * manifest is spans[0] over the 16 `bytes`. */
 struct iow_lease {
     uint64_t id; /* 0: free. */
     struct vsr_request request;
     struct vsr_blob blob;
-    struct vsr_span span;
-    unsigned char bytes[IOW_COMMAND_MAX];
+    struct vsr_span spans[2];
+    unsigned char bytes[16];
     struct vsr_applied applied;
     struct vsr_value values[16];
     struct vsr_span result_spans[16];
@@ -116,6 +128,10 @@ struct iow_lease {
     struct vsr_member members[IOW_MEMBERS];
     struct vsr_read_barrier barrier;
 };
+
+/* A lease holds no command bytes: its size doesn't follow IOW_COMMAND_MAX. */
+_Static_assert(sizeof(struct iow_lease) <= 1536,
+               "a lease holds no command bytes");
 
 /* An image the application holds. */
 struct iow_snapshot {
@@ -433,7 +449,9 @@ struct iow_world {
     uint32_t stream_chunk_bytes;
     uint32_t request_bytes; /* Bytes of every COMMAND iow_make_request builds:
                                8 (the number) when 0, else up to
-                               IOW_COMMAND_MAX, the rest zero. */
+                               IOW_COMMAND_MAX and up to the replica's
+                               command_bytes, the rest a pattern drawn from
+                               the client and number. */
     /* The mesh, re-applied at every restart. */
     struct iow_authorization authorizations[32];
     uint32_t authorizations_count;
@@ -451,15 +469,32 @@ struct iow_world {
 extern struct iow_world iow;
 
 /* The world. iow_open_sim takes the network, disk and clock faults of the
- * simulation (NULL: small latencies, no faults); iow_open_uring returns
- * false when no ring can be made (the caller skips). */
+ * simulation (NULL: small latencies, no faults), with 512-byte blocks;
+ * iow_open_uring returns false when no ring can be made (the caller
+ * skips). */
 void iow_open_sim(uint32_t nodes, uint64_t seed,
                   const struct vsr_sim_faults *faults);
+/* As iow_open_sim, with the world's block size (a power of two from 512 to
+ * 4096) in place of 512. */
+void iow_open_sim_sized(uint32_t nodes, uint64_t seed,
+                        const struct vsr_sim_faults *faults,
+                        uint32_t block_bytes);
 bool iow_open_uring(uint32_t nodes, uint64_t seed);
 void iow_close(void);
 /* The slots of the smallest log that an attach takes, at the world's limits
  * and block size. */
 uint32_t iow_smallest_segments(void);
+/* The largest command a request may carry with the world's current
+ * io_limits.slab_bytes, block size and limits, and in *message_bytes the
+ * message_bytes that it needs; changes nothing. The command and
+ * message_bytes, which must hold the command and a manifest, are raised
+ * together: the command is the largest for which a frame of that
+ * message_bytes fits one slab and the store's check passes (its record
+ * within the slab less two blocks, the log room), at most IOW_COMMAND_MAX;
+ * a slab's bytes go to the message as well as the command, so this is the
+ * largest that fits both. 0 when not even an 8-byte command fits.
+ * pinned_payload_bytes is the caller's to raise. */
+uint32_t iow_largest_command(uint32_t *message_bytes);
 
 /* Engines. iow_engine_options fills the defaults (world fields above);
  * iow_node_open_with takes the caller's (the executor is set by it). */
@@ -522,7 +557,9 @@ struct vsr_id iow_client(uint64_t n);
 void iow_queue(struct iow_node *n, const struct vsr_io_event *event);
 void iow_core_event(struct iow_app *app, uint32_t type, int32_t status,
                     uint64_t id, const void *data, uint64_t lease);
-/* A COMMAND of client `client`, number `number`; returns its route. */
+/* A COMMAND of client `client`, number `number`, of iow.request_bytes;
+ * returns its route. iow_make_request builds the event without queueing
+ * it (its lease is the caller's until the engine takes the event). */
 uint64_t iow_request(struct iow_app *app, uint64_t client, uint64_t number);
 /* A READ with no deadline that waits for `min_op` to be applied, of
  * `consistency` (enum vsr_read_consistency); returns its cookie. READ_READY

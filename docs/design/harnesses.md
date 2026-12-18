@@ -279,12 +279,13 @@ open/test-faulty-executor-coverage.
 executor, with up to two replicas per node. A store has the fewest slots that
 an attach takes, unless the test sets `segments`. Engine, payload, replica and
 tail memory sit in anonymous mappings, two banks per node, never unmapped;
-streams and fault wrappers in static arrays. It tracks up to eight
+streams, fault wrappers and the commands' pattern in static arrays. It tracks up to eight
 clusters, 4096 reply records and eight streams per node and role.
 
 - *Backends.* `IOW_SIM` puts every node on one simulated world
   ([sim.md](sim.md)), with virtual time and the world's network, disk and
-  clock faults, and 512-byte blocks. `IOW_URING` gives each node its own
+  clock faults, and 512-byte blocks, or blocks of any power of two up to
+  4096 bytes with `iow_open_sim_sized`. `IOW_URING` gives each node its own
   ring in this thread, abstract `AF_UNIX` addresses, stores with 4096-byte
   blocks and O_DIRECT in a temporary directory `iow.<pid>.XXXXXX` of the
   working directory, which `iow_close` removes, and real time.
@@ -303,8 +304,14 @@ clusters, 4096 reply records and eight streams per node and role.
 - *Application.* Each replica's caller is a digest application that answers
   every forwarded op, keeps each lease until its RELEASE, and is checked
   by W1 to W4. A test may see every REPLY it gets (`iow.reply`), and ask a
-  READ barrier (`iow_read`), whose READ_READY it counts. Its commands
-  and results are 8 bytes; READ_READY completes at once. An event that the
+  READ barrier (`iow_read`), whose READ_READY it counts. Its results are 8
+  bytes. Its commands are 8 bytes, the request's number, unless the test
+  sets `iow.request_bytes`, up to 64 KiB and the replica's `command_bytes`
+  (`iow_largest_command` gives the largest one slab carries, with the
+  `message_bytes` it needs): the bytes past the number are a window of one
+  shared read-only pattern at an offset drawn from the client and number,
+  so they differ from request to request, every one of them folds into the
+  digest, and a lease holds none of them. READ_READY completes at once. An event that the
   engine's full queue refuses is submitted again at a later iteration, and
   doesn't by itself cause one. CAPTURE puts the digest in the manifest; FETCH may first pull
   the source's image over a caller stream. It records the images it holds
