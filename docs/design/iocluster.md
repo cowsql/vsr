@@ -317,8 +317,3 @@ are in `tests/README.md`.
 - Commands are at most 64 KiB (`IOW_COMMAND_MAX`) and blocks 4 KiB,
   `io_world`'s bounds; without flag `2`, 1024 bytes and 512 bytes,
   `io_world`'s default block.
-- A seed whose drawn `batch_entries` times `command_bytes` is above
-  `message_bytes` may fail I4 (open/core-store-batch-exceeds-record).
-  Under flag 2 `message_bytes` holds one command, so every seed with
-  `batch_entries` above 1 and several clients may: `make check` runs
-  seeds that don't, two of the three with the smallest sizes.
