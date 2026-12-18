@@ -4,7 +4,7 @@ Kind: gap
 Affects: `src/io/link.c`, `include/vsr-io.h`
 
 Only a dialed link and a stream link copy their node's address into
-`link->peer`. The listener's multishot ACCEPT passes no address buffer, and
+`link->peer`. The listener's ACCEPT passes no address buffer, and
 `vsr_io_links_adopt` records none, so `link->peer` stays zeroed on every
 accepted and every adopted link. This has two effects:
 
