@@ -507,6 +507,16 @@ static void clear_target(struct vsr *v)
     target->entries_lease = target->lease = target->offer = VSR_INDEX_NONE;
 }
 
+/* The committed floor takes in what this replica itself knows committed. */
+static void raise_floor(struct vsr *v)
+{
+    struct vsr_transition *t = transition(v);
+    if (t->committed_floor < vsr_protocol(v)->desired_commit)
+        t->committed_floor = vsr_protocol(v)->desired_commit;
+    if (t->committed_floor < v->status.committed)
+        t->committed_floor = v->status.committed;
+}
+
 static void reset_round(struct vsr *v)
 {
     struct vsr_transition *t = transition(v);
@@ -524,10 +534,7 @@ static void reset_round(struct vsr *v)
     t->start_pending = false;
     t->ack_pending = false;
     t->warm_at = VSR_NO_DEADLINE;
-    if (t->committed_floor < vsr_protocol(v)->desired_commit)
-        t->committed_floor = vsr_protocol(v)->desired_commit;
-    if (t->committed_floor < v->status.committed)
-        t->committed_floor = v->status.committed;
+    raise_floor(v);
 }
 
 static void enter_view(struct vsr *v, uint64_t view)
@@ -2247,6 +2254,16 @@ static void receive_start_view(struct vsr *v, const struct vsr_message *message,
         state->log_end <= p->stable_end &&
         state->committed <= p->stable_commit) {
         t->ack_pending = true;
+        return;
+    }
+    /* The view has committed more since its primary made this offer: a COMMIT
+     * overtook it. A NORMAL replica acknowledges what it holds; any other goes
+     * on with the round that will bring it the rest. */
+    raise_floor(v);
+    if (message->view == v->status.view &&
+        state->log_end <= t->committed_floor) {
+        if (v->status.state == VSR_STATE_NORMAL)
+            t->ack_pending = true;
         return;
     }
     if (message->view > v->status.view)
