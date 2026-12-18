@@ -1,6 +1,6 @@
 # Seeded I/O scheduler
 
-Covers: `tests/fuzzy/iocluster.c`, `tests/fuzzy/iocluster.h`, `tests/fuzzy/iocluster_disks.c`, `tests/fuzzy/iocluster_kernel.c`, `tests/fuzzy/iocluster_network.c`
+Covers: `tests/fuzzy/iocluster.c`, `tests/fuzzy/iocluster.h`, `tests/fuzzy/iocluster_disks.c`, `tests/fuzzy/iocluster_network.c`, `tests/fuzzy/iocluster_damage.c`, `tests/fuzzy/iocluster_kernel.c`
 Contract: `tests/README.md` (how to run it); this doc holds its arguments, flags and oracles
 Tests: the program checks itself; make check runs it with its defaults.
 
@@ -59,9 +59,9 @@ world's time in milliseconds. With `SEEDS` (`quiet` required) it runs seeds
 `SEED..SEED+SEEDS-1`, prints `FAIL` and the header of each failing seed and
 a summary, and exits 1 on any failure. Without arguments it runs what
 `make check` runs: seeds 3, 11 and 12 under profile 2, then under
-profile 1175 (`1`, `2`, `4`, `16`, `128` and `1024`), 200 actions each,
-within a minute on one core. A profile with a flag the program doesn't take
-is refused with exit status 2: `32`, `64` and `256` always, and each
+profile 1687 (`1`, `2`, `4`, `16`, `128`, `512` and `1024`), 200 actions
+each, within a minute on one core. A profile with a flag the program doesn't
+take is refused with exit status 2: `32`, `64` and `256` always, and each
 family's flag until its file is in the family table. Each run prints its
 header before it acts: the seed, the profile, the members, `f`, the mode,
 the clients and every drawn size, then the replay command
@@ -166,7 +166,10 @@ they take no state away.
   owing nothing, and the budget allows it (2); restart a member that is
   down, or whose replica failed (crashed first), with `VSR_START_RECOVER`
   (3). Each restarted member fetches checkpoints over a caller stream or
-  not, as drawn.
+  not, as drawn. A failed member whose disk flag `16` has failing
+  (`ioc_disk_fails`) is only crashed, and a member down on such a disk is
+  not drawn: an open must not meet that fault, and a later restart finds the
+  member out of it.
 - **`4`.** By weight: cut a pair of members that isn't cut (3), isolate a
   member that another still reaches (1), heal a pair that is cut (3), heal
   everything (1) (`vsr_sim_partition`, `vsr_sim_isolate`). A cut lasts
@@ -204,13 +207,29 @@ they take no state away.
   `connect_timeout_ns` stay the world's at open. Only `network` changes
   (`vsr_sim_set_faults` with `ioc.faults`' disk and clock faults), so the
   disk and clock faults other families drew stay.
-- **`512`.** On a member that is down: bytes flipped in its log's
-  superblocks, a segment header or a record, in a clients file, or its
-  application image lost or damaged (`iow_image_fault`); or its log or a
-  clients file removed between the restart and the attach. On a member
-  that is up: bit rot on its reads for a drawn span. Damage is drawn only
-  where the budget allows its owing a recovery, and a member with damage on
-  its reads is started again once the span ends.
+- **`512`.** Weight 3 while a member that is down may have damage drawn,
+  else 1 while one that is up may. On a member that is down, one of the
+  kinds its files allow: a byte flipped (`vsr_sim_file_corrupt`) in one or
+  both of its log's superblocks, in the header of the start segment the
+  newer superblock names, in that segment's first record, or in a clients
+  file; every image its application holds on media lost or damaged
+  (`iow_image_fault`, `NOT_FOUND` or `CORRUPT`), the one its log names
+  among them; or its log or a clients file removed (`iow_unlink`) at its
+  next start, between the node's restart and the attach (`ioc.restarting`);
+  not while flag `16` hangs its path records, which the removal would wait
+  on for ever: the file stays and the member keeps the damage it was marked
+  with. On a member that is up: its reads rot (`bitrot_ppm`, from 1000000
+  down to 1000000 >> 6, through `ioc_node_disk`) for one to eight view
+  timeouts of world time, after which it is crashed and started again, by
+  the base's restart instead while flag `16` has its disk failing; the rot ends
+  sooner if something else started it again. Damage is drawn only where the
+  budget allows its owing a recovery, after `ioc_mark_damage`. A start over
+  damage sets the log aside and recovers from the peers
+  ([io/store-open.md](io/store-open.md)); a damaged record above the
+  durable floor is a torn tail instead, and a superblock whose twin is whole
+  no damage. Rot an open reads is damage like the rest; a read of a
+  running replica that it spoils, a LOAD or a checkpoint's STORE of cold
+  client records, fails the replica with `CORRUPT`, which I4 allows.
 - **`1024`.** On a drawn member that is up and has no span, for a span of
   one to 16 view timeouts: in two cases of three, its node's link, listener
   and slot-clear records fail with one errno, of the shortage or the
@@ -239,8 +258,9 @@ After every action:
   history's digest at the op it applied.
 - **I3 What was flushed survives.** A member started again with no damage
   drawn since its crash recovers its log whole: its store becomes `READY`
-  under `VSR_START_RECOVER` with nothing set aside (its store status's
-  `aside_files` is 0), and recovers at least the highest `durable` its
+  under `VSR_START_RECOVER` with nothing set aside by that start (its
+  store status's `damaged` is `NOT_DAMAGED`; `aside_files` counts the
+  files earlier starts set aside too), and recovers at least the highest `durable` its
   store status reported at any crash since its last damage. `durable` is
   the last transaction on media in both modes (`include/vsr-io.h`). A
   member whose store was never `READY` may find no log: I3 doesn't check
@@ -266,10 +286,12 @@ At the end:
 ### End phase
 
 Each set family undoes its faults: partitions heal, the network's faults
-return to the world's at open, every disk works with no capacity bound and no hang, and the
-hook's rules and refusals are cleared. Every member that is down, or whose
-replica failed, is started again. I6, then I7, then I6 are checked. A
-failed wait checks I1 to I5 first, so that one of them names a cause; else
+return to the world's at open, every disk works with no capacity bound, no
+hang and no rot, a member whose reads still rotted is crashed (it owes a
+recovery until a later start), a removal drawn for a member's next start is
+dropped, and the hook's rules and refusals are cleared. Every member that is
+down, or whose replica failed, is started again. I6, then I7, then I6 are
+checked. A failed wait checks I1 to I5 first, so that one of them names a cause; else
 it prints every client, every member's status and every node
 (`iow_dump_node`), and aborts.
 

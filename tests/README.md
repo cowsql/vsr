@@ -222,13 +222,19 @@ it doesn't take is refused with exit status 2. From a build directory:
 ```
 
 Without arguments it runs what `make check` runs: seeds 3, 11 and 12
-under profile 2, then under profile 1175 (warm start, extreme sizes,
-partitions, disks, network faults and kernel shortages), 200 actions each,
-within a minute on one core. Flag 2 draws the block
+under profile 2, then under profile 1687 (warm start, extreme sizes,
+partitions, disks, network faults, damage and kernel shortages), 200 actions
+each, within a minute on one core. Flag 2 draws the block
 size, the slab size and commands up to the largest one slab carries, and in
 one seed in four the smallest log, write-behind and limits that attach; its
 header line `extremes:` names them. One seed's trace
 is the same, byte for byte, at every run.
+
+Flag `512`'s action trace names each damage it draws, each start that found
+damage and came back `NORMAL`, and each replica that failed with `CORRUPT`;
+its line `damage: drawn ...` at the end phase counts them for the run.
+Without `ioc_mark_damage` on bit rot, seed 1 of profile 645 fails I4 once
+the rot is at 1000000 ppm for eight view timeouts.
 
 The primary that applies nothing until every member was sent the commitment
 (`docs/design/decisions/boundary-final-commit.md`), put back in
