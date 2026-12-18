@@ -1,7 +1,7 @@
 # Validation
 
 Covers: `src/validate.c`, `src/validate.h`
-Contract: `include/vsr.h`; docs/design/model.md "Memory, scheduling, and failure"; docs/protocol.md "Authority and quorums", "Checkpoints and immutable offers"; docs/vsr-api.md "Initialization", "Driving the core", "Ownership and resource accounting", "Indexed storage", "Application operations and failures"
+Contract: `include/vsr.h`; docs/design/model.md "Memory, scheduling, and failure"; docs/protocol.md "Authority and quorums", "Checkpoints and immutable offers"; docs/vsr-api.md "Initialization", "Driving the core", "Indexed storage", "Application operations and failures"; docs/vsr-api-ownership.md
 Tests: `tests/unit/validate.c`, `tests/fuzzy/validation.c`, `tests/unit/descriptors.c`, `tests/unit/layout.c`, `tests/integration/api_contract.c`
 
 ## Purpose
@@ -352,9 +352,8 @@ Validation never fails the instance itself. It reports in two ways:
   the result of `vsr_step_many`, with `consumed` pointing at the event. The
   event transfers nothing and changes nothing; the adapter corrects or
   replaces it, as the adapter reference's
-  [Driving the core](../../vsr-api.md#driving-the-core) and
-  [Ownership](../../vsr-api.md#ownership-and-resource-accounting) sections
-  describe. `vsr_layout` and `vsr_init` return the code unchanged.
+  [Driving the core](../../vsr-api.md#driving-the-core) section and its
+  [Ownership](../../vsr-api-ownership.md) page describe. `vsr_layout` and `vsr_init` return the code unchanged.
 - **A latched failure.** `failure_code` makes the core consume the
   completion and fence with that code, as above.
 

@@ -100,6 +100,10 @@ static void stale_request_lookup(uint32_t durability, bool replace)
     for (uint32_t n = 0; n < 3; n++) {
         struct vsr_options options = mem_options(n + 1, &group);
         options.durability = durability;
+        /* The held lookup must not make the old primary stand aside
+         * (decisions/stuck-disk-stands-aside) before it leads view 3. */
+        if (n == 0)
+            options.view_timeout_ns = 1000;
         fixture.nodes[n] = mem_cluster_add(fixture.cluster, &options);
         CHECK(mem_node_time(fixture.nodes[n], 0).consumed == 1);
     }

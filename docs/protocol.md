@@ -121,6 +121,22 @@ that view, so connected members meet in the highest view among them, and a
 view whose primary is dead is left at its timer once `q` members called for
 it. Witnesses call and count toward `q`.
 
+A member that waits for its disk (`vsr_status.waiting` names STORE, LOAD or
+ROOM) stands aside: no timer of it starts a view, it sends no
+START_VIEW_CHANGE or DO_VIEW_CHANGE, and as the view's primary it neither
+votes nor selects. It still records calls and follows a higher view. As a
+NORMAL primary it falls silent: it sends no PREPARE, COMMIT or START_VIEW,
+proposes nothing and answers BUSY to every request that would wait for a
+proposal or its commitment, so its backups elect after their view timeout. It
+stays in its view, and once the wait ends its timers act and it leads again if
+it still is that view's primary. A NORMAL primary that waits for its quorum
+(QUORUM) answers such requests BUSY and proposes nothing until its commitment
+advances, and goes on sending PREPARE and COMMIT. Falling silent is safe at
+any moment: what a vote or an acknowledgement needs to have stored is
+unchanged, and BUSY is no final answer. A primary loading a peer's next
+entries sends it COMMIT with the lesser of its commitment and what that peer
+acknowledged, which the peer holds.
+
 After a view change, the new primary re-proposes any inherited uncommitted
 suffix and collects current-view acknowledgments. An inherited RECONFIGURE at
 the log end prevents further old-epoch proposals, including internal NOOPs.

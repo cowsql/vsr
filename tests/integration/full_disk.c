@@ -44,8 +44,8 @@
  *
  * IOW_TEST=name runs one case; IOW_SEED=n shifts every seed; IOW_TRACE=1
  * prints the simulation's trace. IOW_VIEWS=n sets for how many view timeouts
- * `reads` with requests runs before its last check, by default as many as
- * without.
+ * `reads` with requests keeps its views still, by default as many as without,
+ * and at least 50.
  * A failure names the case and its seed.
  */
 
@@ -91,6 +91,7 @@ struct client {
     uint64_t next_ns; /* It asks no sooner. */
     uint64_t answers;
     uint64_t limits; /* LIMIT replies. */
+    uint64_t busy;   /* BUSY replies. */
 };
 
 /* Of the world that is open. */
@@ -171,8 +172,10 @@ static void replied(struct iow_app *app, uint64_t route,
         case VSR_REPLY_LIMIT:
             c->limits++;
             return;
-        case VSR_REPLY_NOT_PRIMARY:
         case VSR_REPLY_BUSY:
+            c->busy++;
+            return;
+        case VSR_REPLY_NOT_PRIMARY:
             return;
         default:
             fprintf(stderr, "client %" PRIu64 ": reply status %u\n", i,
@@ -1269,9 +1272,24 @@ static bool known_wait(void *ctx)
     return true;
 }
 
+/* Every client past the table that asks has been told LIMIT. */
+static bool extra_limited(void *ctx)
+{
+    for (uint32_t i = *(const uint32_t *)ctx + 1; i <= CLIENTS; ++i) {
+        if (clients[i].limits == 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* The table is full before the disks are. While they are, the primary waits
+ * for its disk and turns every request away BUSY, those of clients past the
+ * table too (decisions/stuck-disk-stands-aside); once they work, those get
+ * LIMIT and the table stays as it was. */
 static void test_clients(void)
 {
-    const uint32_t table = 8; /* iow.store.max_clients */
+    uint32_t table = 8; /* iow.store.max_clients */
 
     for (uint32_t m = 0; m < 4; ++m) {
         uint64_t before;
@@ -1295,13 +1313,14 @@ static void test_clients(void)
         clients_active(table + 1, CLIENTS, true);
         run_for(2000 * IOW_MS);
         for (uint32_t i = 1; i <= CLIENTS; ++i) {
-            CHECK(clients[i].open);
-            CHECK((clients[i].limits > 0) == (i > table));
+            CHECK(clients[i].open && clients[i].limits == 0);
+            CHECK(i <= table || clients[i].busy > 0);
         }
         CHECK(served == before);
         check_waiting(ALL);
         think_ns = 25 * IOW_MS;
         fault_end();
+        wait_for(extra_limited, &table);
         clients_active(table + 1, CLIENTS, false);
         for (uint32_t i = table + 1; i <= CLIENTS; ++i) {
             CHECK(clients[i].answers == 0);
@@ -1350,24 +1369,33 @@ static bool left_view(void *ctx)
 }
 
 /* Member 1 is the primary whose reads fail, member 2 lags. Member 3 is away
- * while member 2 asks member 1 for entries it can't read. Member 1 drops each
- * such fetch, since LOADs hold its server slots, and goes on taking messages
- * (decisions/messages-dropped-not-refused). It hears member 2's calls, the two
- * are a quorum, and member 1 never gets to NORMAL in a view change that needs
- * its log, so the views go on changing
- * (open/store-failing-read-churns-views). Once member 3 is back, it and member
- * 2 are NORMAL in one view within a few view timeouts, serve when there are
- * requests, and are NORMAL in one view again after twice as many view
- * timeouts as hard states would fill a log of the two. The views stand again, while member 3 is away
- * and after it returns, once a member that can't read stands aside and calls
- * for no view. */
+ * while member 2 asks member 1 for entries it can't read. Member 1 sends
+ * member 2 heartbeats while their LOAD is young, then stands aside: it falls
+ * silent, and calls and votes in no view change
+ * (decisions/stuck-disk-stands-aside). Member 2 calls alone, so the views
+ * stand (decisions/view-called-by-quorum). Once member 3 is back, it and
+ * member 2 are NORMAL in one view within a few view timeouts, after at most
+ * READS_VIEWS view changes since the fault began, and serve when there are
+ * requests. The views then stay still while the fault lasts, for twice as many
+ * view timeouts as hard states would fill a log of the two and at least
+ * READS_STILL, and the two store at most READS_STORES times, and
+ * READS_PER_ANSWER more for each answer. */
 static void reads_case(const struct mode *m, bool asking)
 {
+    enum {
+        READS_VIEWS = 3,
+        READS_STILL = 50,
+        READS_STORES = 4,
+        READS_PER_ANSWER = 6
+    };
     const uint32_t lagging = 1;
     const uint32_t away = 2;
     uint64_t fills;
     uint64_t views;
+    uint64_t begun;
+    uint64_t view;
     uint64_t answers;
+    uint64_t stored[MEMBERS];
 
     open_world(MEMBERS, m, "reads: %s requests", asking ? "with" : "without");
     iow.segments = 3;
@@ -1383,22 +1411,36 @@ static void reads_case(const struct mode *m, bool asking)
     /* A hard state takes a block at least. */
     fills = iow.store.segment_bytes * iow.segments / iow.block_bytes;
     views = asking && asked_views != 0 ? asked_views : 2 * fills;
+    views = views < READS_STILL ? READS_STILL : views;
     quiet();
     vsr_sim_isolate(iow.sim, lagging, 1);
     serve_one_by_one(30);
+    begun = last_view();
     fault_begin(1u, &reads_fail);
     vsr_sim_isolate(iow.sim, lagging, 0);
     vsr_sim_isolate(iow.sim, away, 1);
     wait_for(left_view, NULL);
-    run_for(14 * iow.view_timeout_ns);
+    run_for(7 * iow.view_timeout_ns);
+    view = last_view();
+    run_for(7 * iow.view_timeout_ns);
+    CHECK(last_view() == view);
     vsr_sim_isolate(iow.sim, away, 0);
     think_ns = 200 * IOW_MS;
     clients_active(1, 8, asking);
-    CHECK(run_until(two_serve, NULL, 8 * iow.view_timeout_ns));
+    CHECK(run_until(two_serve, NULL, 4 * iow.view_timeout_ns));
+    CHECK(last_view() <= begun + READS_VIEWS);
+    view = last_view();
     answers = served;
+    for (uint32_t i = lagging; i <= away; ++i) {
+        stored[i] = core_status(group.apps[i]).stored_sequence;
+    }
     run_for(views * iow.view_timeout_ns);
-    CHECK(two_serve(NULL));
+    CHECK(last_view() == view && two_serve(NULL));
     CHECK(!asking || served > answers);
+    for (uint32_t i = lagging; i <= away; ++i) {
+        CHECK(core_status(group.apps[i]).stored_sequence - stored[i] <=
+              READS_STORES + READS_PER_ANSWER * (served - answers));
+    }
     check_waiting(1u);
     think_ns = 25 * IOW_MS;
     fault_end();

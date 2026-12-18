@@ -294,8 +294,9 @@ The fetch server (`receive_fetch`, `server_poll`):
   If the source needs this member to commit them, the member moves its tail
   and then has room for what it lacks
   ([decisions/uncommitted-tail-moves](../decisions/uncommitted-tail-moves.md)).
-  A tail it can't read doesn't move
-  ([open/store-views-fill-log](../open/store-views-fill-log.md)).
+  A tail it can't read doesn't move: its LOAD stays out, and the member
+  stands aside
+  ([decisions/stuck-disk-stands-aside](../decisions/stuck-disk-stands-aside.md)).
 - A promoted witness rebuilds from its donor's checkpoint even when its own
   anchor is newer and its log no longer reaches back to the donor's
   ([open/promoted-witness-restores-older-checkpoint](../open/promoted-witness-restores-older-checkpoint.md)).

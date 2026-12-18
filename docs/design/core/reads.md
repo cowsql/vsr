@@ -165,8 +165,9 @@ or a NOOP. If not, and no NOOP was proposed yet, it proposes one
 through `vsr_protocol_noop` and records its op in `noop_op`. The proposal
 is declined under the same conditions as a client request's (no room in
 the log cache or, as the host reported it, in the store; a proposed epoch
-boundary not yet committed); a declined NOOP is tried again on a later poll, and
-the read waits. Commit progress then drives the next
+boundary not yet committed; the primary waits for its disk or its quorum,
+[replication.md](replication.md) "Standing aside"); a declined NOOP is tried
+again on a later poll, and the read waits. Commit progress then drives the next
 poll, which finds the view established.
 
 ### Rounds

@@ -198,47 +198,8 @@ generation.
 
 ## Ownership and resource accounting
 
-An accepted event with non-NULL data transfers an immutable lease over every
-reachable record, array, span descriptor, and payload byte. The event descriptor
-itself is borrowed only for the call. The adapter keeps the graph alive until
-`RELEASE(lease)`, even if a request has already completed or one send has finished.
-Unconsumed events transfer nothing. Shared allocations use distinct lease IDs
-and adapter-side reference counts. IDs may be reused only after release is
-processed; an event naming an outstanding lease returns `VSR_EINVAL`. Input
-graphs may not point into the core arena. RELEASE carries the lease in `arg`,
-with zero `id` and NULL `data`.
-
-An emitted operation pins its entire data graph until its matching COMPLETE is
-accepted. Overwriting the caller's output array does not invalidate that graph.
-Finish every access relying on the pin, including deferred zero-copy send
-notifications, before completing. Storage may acquire its own references to
-adapter-owned payload buffers; it must consume or copy core-owned descriptors
-before completion. A completion carrying data is itself a new leased input;
-its metadata must not retain pointers into the operation's core-owned records.
-For example, a CAPTURE result copies the template's epoch/member descriptors
-into adapter-owned storage instead of returning their arena pointers.
-
-Every operation except RELEASE receives exactly one completion, including failed
-submission and cancellation. A COMPLETE naming an unknown or already completed
-operation ID returns `VSR_EINVAL`.
-Cancellation means accesses have ended; it cannot undo an operation already
-performed or certify successful persistence. A rejected completion still owns
-its operation pin and transfers no new lease. Correct it or replace it with a
-failure completion after external accesses end.
-
-Limits count logical blob bytes, not encoded framing or host structure padding.
-`command_bytes`, `result_bytes`, and `manifest_bytes` bound individual objects;
-`message_bytes` bounds their aggregate in a message or log load. Typed array
-counts separately bound metadata. `pinned_payload_bytes` counts payload bytes
-once per occurrence in each admitted graph, including duplicate references;
-sharing across leases counts again. Core-generated references to an existing
-lease add no charge. Reserved completion capacity is unavailable to new input.
-Adapters separately account for backing allocation sizes and external queues.
-Admission also reserves the resources needed to make accepted input releasable:
-an input queue cannot consume the final slots needed for its own LOAD, STORE,
-APPLY, or result. Peer control traffic and bounded completions retain a path to
-progress while proposal traffic is throttled. A permanently inadmissible graph
-returns `ELIMIT`; temporary resource pressure returns `AGAIN` without consuming it.
+Leases over input graphs, operation pins, completions and the limits that
+admission counts are in [Ownership and resource accounting](vsr-api-ownership.md).
 
 ## Requests, replies, and reads
 
@@ -261,7 +222,7 @@ returns `VSR_AGAIN` with `INPUT_BLOCKED`, unconsumed.
 | `OK` | Request committed and completed; `EXECUTED` set; result and op valid |
 | `NOT_PRIMARY` | A request off the primary, or any request or query on a witness; retry using the advertised primary, if known |
 | `NEW_EPOCH` | Routing epoch differs; use returned membership and retry |
-| `BUSY` | Not NORMAL, an earlier request of the client pending, or a reconfiguration in progress |
+| `BUSY` | Not NORMAL, an earlier request of the client pending, a reconfiguration in progress, or a primary that waits for its disk or its quorum (`waiting`) |
 | `INVALID` | Same ID with another type or body, RECONFIGURE not targeting routing epoch + 1, or a future CHECK_EPOCH target |
 | `LIMIT` | From the primary: a new client beyond `CLIENT_ROOM`; also free for an adapter's own rejection |
 | `STALE_REQUEST` | A newer request is known; this request will not execute again |

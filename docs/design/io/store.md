@@ -715,8 +715,11 @@ A CLIENT record whose id is not the load's is `CORRUPT`.
   (open/store-client-equal-number-op-only).
 - A SYNC's flush waits for the latest SYNC's target
   (open/store-sync-waits-for-latest-target).
-- A cold read that fails for longer than the view timeout holds the cold
-  loads, and upsets the whole group (open/store-failing-read-churns-views).
+- A cold read that fails holds the cold loads behind it. Once one has been
+  out for the view timeout the member waits for its disk and stands aside: as
+  primary it falls silent and the others lead, and it calls for no view, so
+  the group answers again after a view change and its views then stand
+  (decisions/stuck-disk-stands-aside).
 - A RECLAIM far ahead of the SYNCs is flushed for only once the log has no
   room (open/store-reclaim-flush-cadence).
 - A PUBLISH of the latest capture relies on no capture overlapping it
