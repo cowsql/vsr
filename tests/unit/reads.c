@@ -27,6 +27,7 @@ struct fixture {
     struct emitted output[64];
     size_t count;
     uint32_t noops;
+    struct vsr_read_round route; /* What a client route waits for. */
     void *memory;
 };
 
@@ -78,6 +79,13 @@ bool vsr_protocol_nonce(struct vsr *v, struct vsr_nonce *nonce)
     ++p->nonce_counter;
     *nonce = (struct vsr_nonce){v->options.incarnation, p->nonce_counter};
     return true;
+}
+
+bool vsr_protocol_awaits(const struct vsr *v, uint64_t round)
+{
+    const struct fixture *f = (const void *)v;
+    return vsr_reads_round(v, &f->route) == VSR_ROUND_WAITING &&
+           f->route.number <= round;
 }
 
 void vsr_fail(struct vsr *v, uint32_t code,
@@ -366,8 +374,81 @@ static void retry_and_view_change(void)
     destroy(&f);
 }
 
+/* A round that a route asked for before a LIMIT: it needs no established view,
+ * takes no read along without one, and speaks only for what came before it
+ * started, in its own view and epoch. */
+static void rounds_for_routes(void)
+{
+    struct fixture f;
+    initialize(&f, 3, 1, 0, false);
+    CHECK(vsr_reads_round(&f.core, &f.route) == VSR_ROUND_NONE);
+    vsr_reads_ask(&f.core, &f.route);
+    drain(&f);
+    CHECK(effects(&f, VSR_OP_SEND) == 2 && f.noops == 0);
+    CHECK(vsr_reads_deadline(&f.core) == 10);
+    const struct vsr_nonce first = last(&f, VSR_OP_SEND)->nonce;
+    const struct vsr_read_round early = f.route;
+    admit(&f, 1, VSR_READ_LINEARIZABLE, 0, VSR_NO_DEADLINE);
+    drain(&f);
+    CHECK(f.noops == 0); /* One round at a time. */
+    vsr_reads_ask(&f.core, &f.route);
+    const struct vsr_read_round late = f.route;
+    f.route = early;
+    ack(&f, 2, &first, 5);
+    CHECK(vsr_reads_round(&f.core, &early) == VSR_ROUND_CONFIRMED);
+    CHECK(vsr_reads_round(&f.core, &late) == VSR_ROUND_WAITING);
+
+    /* The read waits for the NOOP, also while another round confirms. */
+    f.route = late;
+    drain(&f);
+    CHECK(f.noops == 1 && effects(&f, VSR_OP_SEND) == 4);
+    const struct vsr_nonce second = last(&f, VSR_OP_SEND)->nonce;
+    ack(&f, 2, &first, 5);
+    CHECK(vsr_reads_round(&f.core, &late) == VSR_ROUND_WAITING);
+    ack(&f, 2, &second, 5);
+    CHECK(vsr_reads_round(&f.core, &late) == VSR_ROUND_CONFIRMED);
+    drain(&f);
+    CHECK(effects(&f, VSR_OP_READ_READY) == 0);
+    CHECK(effects(&f, VSR_OP_SEND) == 4);
+
+    /* Nobody waits any more: the round ends and probes nobody again. */
+    vsr_reads_ask(&f.core, &f.route);
+    drain(&f);
+    CHECK(effects(&f, VSR_OP_SEND) == 6);
+    f.route = (struct vsr_read_round){0};
+    drain(&f);
+    CHECK(vsr_reads_deadline(&f.core) == VSR_NO_DEADLINE);
+
+    /* Neither a confirmation from before a change nor a later round counts
+     * for a route that asked before it. */
+    for (uint32_t i = 0; i < 2; ++i) {
+        f.count = 0;
+        vsr_reads_ask(&f.core, &f.route);
+        const struct vsr_read_round old = f.route;
+        drain(&f);
+        const struct vsr_nonce before = last(&f, VSR_OP_SEND)->nonce;
+        ack(&f, 2, &before, 5);
+        CHECK(vsr_reads_round(&f.core, &old) == VSR_ROUND_CONFIRMED);
+        if (i == 0)
+            f.core.status.view = 3;
+        else
+            f.core.status.epoch = 1;
+        vsr_reads_normal(&f.core);
+        CHECK(vsr_reads_round(&f.core, &old) == VSR_ROUND_NONE);
+        vsr_reads_ask(&f.core, &f.route);
+        drain(&f);
+        ack(&f, 2, &before, 5);
+        CHECK(vsr_reads_round(&f.core, &f.route) == VSR_ROUND_WAITING);
+        ack(&f, 2, &last(&f, VSR_OP_SEND)->nonce, 5);
+        CHECK(vsr_reads_round(&f.core, &f.route) == VSR_ROUND_CONFIRMED);
+        CHECK(vsr_reads_round(&f.core, &old) == VSR_ROUND_NONE);
+    }
+    destroy(&f);
+}
+
 int main(void)
 {
+    rounds_for_routes();
     quorum_and_fence();
     full_membership();
     fresh_cohorts();

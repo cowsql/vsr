@@ -222,7 +222,7 @@ returns `VSR_AGAIN` with `INPUT_BLOCKED`, unconsumed.
 | `OK` | Request committed and completed; `EXECUTED` set; result and op valid |
 | `NOT_PRIMARY` | A request off the primary, one whose uncommitted entry was discarded, or any request or query on a witness; retry using the advertised primary, if known |
 | `NEW_EPOCH` | Routing epoch differs; use returned membership and retry |
-| `BUSY` | Not NORMAL, an earlier request of the client pending, a reconfiguration in progress, or a primary that waits for its disk or its quorum (`waiting`) |
+| `BUSY` | Not NORMAL, an earlier request of the client pending, a reconfiguration in progress, a primary that waits for its disk or its quorum (`waiting`), or one whose view no quorum confirmed within `view_timeout_ns` before a `LIMIT` |
 | `INVALID` | Same ID with another type or body, RECONFIGURE not targeting routing epoch + 1, or a future CHECK_EPOCH target |
 | `LIMIT` | From the primary, once a quorum has confirmed its view: a new client beyond `CLIENT_ROOM`; also free for an adapter's own rejection |
 | `STALE_REQUEST` | A newer request is known; this request will not execute again |
