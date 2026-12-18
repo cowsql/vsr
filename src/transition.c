@@ -1110,8 +1110,8 @@ static bool append_chunk(struct vsr *v)
         struct vsr_change changes[3];
         uint32_t changed = 0;
         if (replace)
-            changes[changed++] = (struct vsr_change){VSR_STORE_TRUNCATE, 0,
-                                                     entries[0].op, NULL};
+            changes[changed++] =
+                (struct vsr_change){VSR_STORE_TRUNCATE, 0, entries[0].op, NULL};
         if (count != 0)
             changes[changed++] = (struct vsr_change){VSR_STORE_APPEND, count,
                                                      entries[0].op, entries};
@@ -1333,8 +1333,7 @@ static bool target_starves(const struct vsr *v)
     return target->active && target->phase == TARGET_FETCH &&
            (target->sequence == 0 || p->safe_sequence >= target->sequence) &&
            target->next < target->state.log_end &&
-           target->next >= p->written_end &&
-           vsr_protocol_short(v);
+           target->next >= p->written_end && vsr_protocol_short(v);
 }
 
 /* Whether a transfer that doesn't fit still applies what it has proven. Only a
