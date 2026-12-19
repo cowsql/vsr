@@ -33,7 +33,9 @@ Why:
 - The group may need the promoted witness for its view change, which is why the
   checkpoint can't wait for NORMAL.
 - It costs at most one checkpoint for each full member and epoch, and only if a full
-  member has to copy a history. That copy then starts at the boundary.
+  member asks for a history, whose copy then starts at the boundary, or asks its seed
+  for a later epoch (decisions/restarted-replica-asks-its-seed), which is the same
+  request and copies nothing.
 
 If a capture is deferred for lack of memory
 (decisions/capture-deferral-under-pressure), the witness waits as long as the capture

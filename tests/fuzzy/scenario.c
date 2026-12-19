@@ -69,9 +69,11 @@ struct simulation {
     uint64_t skew[MAX_NODES];      /* How far its clock runs ahead of now. */
     bool owes[MAX_NODES];          /* A quorum recovery; see owes_after. */
     bool was_member[MAX_NODES];
-    bool named[MAX_NODES];    /* A configuration of this run named it. */
-    uint32_t role[MAX_NODES]; /* Genesis or join role. */
-    struct group known;       /* Latest membership observed at any node. */
+    bool named[MAX_NODES];        /* A configuration of this run named it. */
+    uint32_t role[MAX_NODES];     /* Genesis or join role. */
+    struct group known;           /* Latest membership observed at any node. */
+    struct group hint[MAX_NODES]; /* The seed of its run. */
+    bool reseeded[MAX_NODES];     /* heal started it again; see cut_off. */
     struct group proposed;
     struct read_record reads[READS];
     struct epoch_record epochs[EPOCHS];
@@ -165,6 +167,13 @@ static bool partitioned(const struct simulation *s, uint64_t from, uint64_t to)
 }
 
 /* Membership bookkeeping. */
+
+/* The members stay the group's. */
+static struct vsr_membership membership_of(const struct group *group)
+{
+    return (struct vsr_membership){group->epoch, group->members, group->count,
+                                   group->faults};
+}
 
 static const struct vsr_member *group_member(const struct group *group,
                                              uint64_t id)
@@ -560,11 +569,16 @@ static bool owes_after(const struct simulation *s, uint32_t index)
     return names(durable->hard.epoch->current, index + 1);
 }
 
+/* The host starts a replica again with the group it knows as the seed
+ * (vsr-api.md "Initialization"). */
 static void restart(struct simulation *s, uint32_t index)
 {
+    const struct vsr_membership seed = membership_of(&s->known);
     if (flag(s, SCENARIO_MEMBERSHIP) && owes_after(s, index))
         s->owes[index] = true;
     ++s->incarnation[index];
+    s->hint[index] = s->known;
+    mem_node_seed(s->nodes[index], &seed);
     CHECK(mem_node_restart(s->nodes[index],
                            (struct vsr_id){index + 1, s->incarnation[index]}) ==
           VSR_OK);
@@ -615,15 +629,13 @@ static uint64_t quorum_known(struct simulation *s, uint32_t index)
     return 0;
 }
 
-/* With late votes a durable member loses its disk too, except one time in
- * kept. It then stands where a replicated one does: its recovery owes only what
- * f + 1 others know, whatever its disk had told it before. */
-static void crash(struct simulation *s, uint32_t index, uint32_t kept)
+/* A durable member that loses its disk too stands where a replicated one does:
+ * its recovery owes only what f + 1 others know, whatever its disk had told it
+ * before. */
+static void take_down(struct simulation *s, uint32_t index, bool lose)
 {
     struct mem_node *node = s->nodes[index];
     const bool durable = s->durability == VSR_DURABLE;
-    const bool lose =
-        durable && flag(s, SCENARIO_LATE_VOTES) && choose(s, kept) != 0;
     const bool gone = s->lost[index];
     uint64_t floor = 0;
     if (durable && !lose && !gone) {
@@ -645,6 +657,14 @@ static void crash(struct simulation *s, uint32_t index, uint32_t kept)
     s->unrecovered[index] = true;
     s->late[index] = flag(s, SCENARIO_LATE_VOTES);
     record(s, lose ? "lose_disk" : "crash", index, 0);
+}
+
+/* With late votes a durable member keeps its disk one time in kept only. */
+static void crash(struct simulation *s, uint32_t index, uint32_t kept)
+{
+    take_down(s, index,
+              s->durability == VSR_DURABLE && flag(s, SCENARIO_LATE_VOTES) &&
+                  choose(s, kept) != 0);
 }
 
 /* At most f members of every configuration that may still need them can be
@@ -1029,8 +1049,7 @@ static bool send_to_dead(const struct simulation *s, const struct vsr_op *op)
 
 static void spawn_learner(struct simulation *s)
 {
-    const struct vsr_membership seed = {s->known.epoch, s->known.members,
-                                        s->known.count, s->known.faults};
+    const struct vsr_membership seed = membership_of(&s->known);
     struct vsr_options options = s->base;
     uint32_t index = s->count;
     uint32_t role;
@@ -1047,6 +1066,7 @@ static void spawn_learner(struct simulation *s)
     s->nodes[index] = mem_cluster_add(s->cluster, &options);
     s->incarnation[index] = 1;
     s->role[index] = role;
+    s->hint[index] = s->known;
     s->count = index + 1;
     mem_node_output_capacity(s->nodes[index], 1 + choose(s, 4));
     tick(s, index);
@@ -1421,63 +1441,65 @@ static void random_event(struct simulation *s)
 
 /* Liveness after faults cease. */
 
-/* A learner rediscovers the group through the members it knows. Once every
- * one of them has retired or stopped, nothing can redirect it to the current
- * epoch: RETIRED is terminal and answers no discovery. */
-static bool learner_reachable(struct simulation *s, uint32_t index)
+/* Whether some member of a group but the replica itself still answers. A RETIRED
+ * one doesn't. */
+static bool answers(const struct simulation *s,
+                    const struct vsr_membership *membership, uint32_t index)
 {
-    struct vsr_status current = state(s->nodes[index]);
-    if (current.configuration == NULL)
-        return false;
-    for (uint32_t i = 0; i < current.configuration->current->count; ++i) {
-        uint64_t id = current.configuration->current->members[i].id;
-        uint32_t peer = (uint32_t)(id - 1);
-        if (id == 0 || id > s->count || !alive(s, peer))
-            continue;
-        if (state(s->nodes[peer]).state != VSR_STATE_RETIRED)
+    for (uint32_t i = 0; i < membership->count; ++i) {
+        const uint32_t peer = (uint32_t)(membership->members[i].id - 1);
+        CHECK(peer < s->count);
+        if (peer != index && alive(s, peer) &&
+            state(s->nodes[peer]).state != VSR_STATE_RETIRED)
             return true;
     }
     return false;
 }
 
-static bool converged(struct simulation *s, uint64_t target)
+/* Every member that a running replica would take a later epoch from, those of its
+ * configuration and of its seed, has retired or stopped. It can't find the group
+ * by itself, so the host starts it again (vsr-api.md "Initialization"). */
+static bool cut_off(const struct simulation *s, uint32_t index)
 {
-    for (uint32_t i = 0; i < s->count; ++i) {
-        const struct vsr_member *member = group_member(&s->known, i + 1);
-        struct vsr_status current;
-        if (!alive(s, i)) {
-            if (removed(s, i))
-                continue;
+    const struct vsr_status current = state(s->nodes[index]);
+    const struct vsr_membership seed = membership_of(&s->hint[index]);
+    return current.epoch < s->known.epoch &&
+           !answers(s, current.configuration->current, index) &&
+           !answers(s, &seed, index);
+}
+
+/* Whether nothing is left for this replica to do once the new request has
+ * committed. */
+static bool done(const struct simulation *s, uint32_t index, uint64_t target)
+{
+    const struct vsr_member *member = group_member(&s->known, index + 1);
+    struct vsr_status current;
+    if (!alive(s, index))
+        return removed(s, index);
+    current = state(s->nodes[index]);
+    if (current.state == VSR_STATE_RETIRED)
+        return member == NULL && removed(s, index);
+    /* A removed member retires. One that was admitted and removed while it was
+     * away can't know that, and goes on as a learner. A learner follows the group
+     * into the current epoch and keeps up with what it commits. */
+    if (current.state !=
+        (member != NULL ? VSR_STATE_NORMAL : VSR_STATE_WARMING))
+        return false;
+    if (member == NULL && s->named[index])
+        return false;
+    if (current.epoch != s->known.epoch ||
+        current.configuration->phase != VSR_EPOCH_STEADY ||
+        current.committed < target)
+        return false;
+    return member == NULL || member->role != VSR_MEMBER_FULL ||
+           current.applied >= target;
+}
+
+static bool converged(const struct simulation *s, uint64_t target)
+{
+    for (uint32_t i = 0; i < s->count; ++i)
+        if (!done(s, i, target))
             return false;
-        }
-        current = state(s->nodes[i]);
-        if (member != NULL) {
-            if (current.state != VSR_STATE_NORMAL ||
-                current.epoch != s->known.epoch ||
-                current.configuration == NULL ||
-                current.configuration->phase != VSR_EPOCH_STEADY ||
-                current.committed < target)
-                return false;
-            if (member->role == VSR_MEMBER_FULL && current.applied < target)
-                return false;
-        } else if (current.state == VSR_STATE_RETIRED) {
-            if (!removed(s, i))
-                return false;
-        } else if (s->named[i] || current.state != VSR_STATE_WARMING) {
-            /* A removed member retires. One that was admitted and removed while
-             * it was away can't know that, and goes on as a learner. */
-            return false;
-        } else if (learner_reachable(s, i) &&
-                   (current.epoch != s->known.epoch ||
-                    current.configuration == NULL ||
-                    current.configuration->phase != VSR_EPOCH_STEADY ||
-                    current.committed < target)) {
-            /* Warm-up is continuous: a learner that can still reach a live
-             * member follows the group into the current epoch and keeps up
-             * with what it commits. */
-            return false;
-        }
-    }
     return true;
 }
 
@@ -1498,8 +1520,8 @@ static void heal(struct simulation *s)
             }
     /* A stable network, available members, and fair effect completions must
      * eventually admit and execute a new request on every full replica of the
-     * current membership; removed members retire and reachable learners warm
-     * up to that request in the current epoch. */
+     * current membership; removed members retire and learners warm up to that
+     * request in the current epoch. */
     for (unsigned round = 0; round < 1000; ++round) {
         s->now += 5;
         record(s, "heal", round, s->now);
@@ -1508,6 +1530,16 @@ static void heal(struct simulation *s)
                 tick(s, i);
         CHECK(mem_cluster_run(s->cluster, 100000) < 100000);
         observe(s);
+        for (uint32_t i = 0; i < s->count; ++i) {
+            if (!alive(s, i) || s->reseeded[i] || done(s, i, committed) ||
+                !cut_off(s, i))
+                continue;
+            /* It stops in good order, so a replicated store survives too. */
+            s->reseeded[i] = true;
+            mem_node_flush(s->nodes[i]);
+            take_down(s, i, false);
+            restart(s, i);
+        }
         for (uint32_t i = 0; i < s->count; ++i) {
             struct vsr_status current;
             if (!alive(s, i))
@@ -1652,6 +1684,7 @@ void scenario_run(const struct scenario_options *options,
         node_options.limits.work_per_step = 1 + choose(&s, 16);
         s.nodes[i] = mem_cluster_add(s.cluster, &node_options);
         s.incarnation[i] = 1;
+        s.hint[i] = s.known;
         mem_node_output_capacity(s.nodes[i], 1 + choose(&s, 4));
         time_event(s.nodes[i], 0);
     }

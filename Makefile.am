@@ -94,6 +94,7 @@ REGRESSION_TESTS = tests/regression/trim_resend \
   tests/regression/restore_client_load \
   tests/regression/next_epoch_before_steady \
   tests/regression/stranded_handoff tests/regression/skipped_removal \
+  tests/regression/restart_seed \
   tests/regression/recovery_into_handoff tests/regression/view_change_minimum \
   tests/regression/lagging_reload tests/regression/load_across_epochs \
   tests/regression/check_epoch_in_handoff \
@@ -451,6 +452,11 @@ tests_regression_skipped_removal_SOURCES = \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
 tests_regression_skipped_removal_LDADD = $(LIBVSR)
+tests_regression_restart_seed_SOURCES = \
+  tests/regression/restart_seed.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_restart_seed_LDADD = $(LIBVSR)
 tests_regression_fence_before_normal_SOURCES = \
   tests/regression/fence_before_normal.c \
   tests/lib/memory.c tests/lib/memory.h \
@@ -547,12 +553,12 @@ tests_fuzzy_cluster_late_votes_SOURCES = $(tests_fuzzy_cluster_SOURCES)
 tests_fuzzy_cluster_late_votes_CPPFLAGS = $(AM_CPPFLAGS) \
   -DCLUSTER_DEFAULT_COUNT=16 -DCLUSTER_DEFAULT_PROFILE=128
 tests_fuzzy_cluster_late_votes_LDADD = $(LIBVSR)
-# Two seeds of 32+128 in a row that reach no open problem; some others do, 2389
-# among them. In seed 2403 a replica that starts without its store owes a
-# recovery, and the schedule changes if it forgets that.
+# Two seeds of 32+128 in a row that reach no open problem; some others do, 40
+# among them. Seed 3 fails if a member that lost its disk may forget that it
+# owes a recovery.
 tests_fuzzy_cluster_late_membership_SOURCES = $(tests_fuzzy_cluster_SOURCES)
 tests_fuzzy_cluster_late_membership_CPPFLAGS = $(AM_CPPFLAGS) \
-  -DCLUSTER_DEFAULT_SEED=2403 -DCLUSTER_DEFAULT_COUNT=2 \
+  -DCLUSTER_DEFAULT_SEED=3 -DCLUSTER_DEFAULT_COUNT=2 \
   -DCLUSTER_DEFAULT_PROFILE=160
 tests_fuzzy_cluster_late_membership_LDADD = $(LIBVSR)
 # 16 seeds of 1+4+8+16+64+256+512: the wider union, short of room.
