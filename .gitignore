@@ -33,5 +33,9 @@
 /vsr.pc
 /tests/unit/checked
 /tests/fuzzy/checked
+# Leiningen's and Jepsen's.
+/tests/jepsen/target/
+/tests/jepsen/store/
+/tests/jepsen/.lein-failures
 __pycache__/
 /.claude/
