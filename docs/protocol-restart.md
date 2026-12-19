@@ -1,16 +1,11 @@
 # Restart of a whole group
 
-This document describes the planned whole-group restart round. The handoff
-persistence and recovery rules in "An outage in the middle of a membership
-change" apply already; the core does not yet run the round or join a later
-restart number. `n`, `f` and `q = n - f` are those of the
-[protocol contract](protocol.md).
-
-The restart number, the message and storage formats, and the read-barrier checks described
-here are implemented. The core accepts restart orders and messages but does not yet run
-the round. The rules below for the survey and round, screening traffic by restart number,
-joining a later number, and replicated flushes during a membership change describe the full
-protocol; those behaviors are not yet active.
+`n`, `f` and `q = n - f` are those of the [protocol contract](protocol.md).
+The restart number, message and storage formats, and read-barrier checks apply
+already, as do the handoff flushes and recovery rules in “An outage in the
+middle of a membership change”. The core accepts restart orders and messages.
+It does not yet run the survey or round, screen traffic by restart number, or
+join a later number.
 
 ## What it is for
 
