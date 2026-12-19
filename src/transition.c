@@ -3134,9 +3134,11 @@ bool vsr_transition_epoch_recover(struct vsr *v)
      * With f = 0 the quorum of n responses from n - 1 peers can never form,
      * and every quorum of the learned epoch is its whole membership: any
      * other member took part in every decision this replica could have
-     * voted in, so one such member's whole log is authoritative and the
-     * single-donor transfer is the recovery. It pays nothing for a later
-     * epoch with f > 0, in which this replica may have voted too. */
+     * voted in, so the single-donor transfer from one such member brings
+     * everything that was committed. It can lack what this replica proposed
+     * as a primary and nobody decided (open/faultless-primary-reuses-op). The
+     * transfer pays nothing for a later epoch with f > 0, in which this
+     * replica may have voted too. */
     if (!t->quorum_recovery || p->self == VSR_INDEX_NONE ||
         p->current.faults == 0)
         return false;

@@ -52,23 +52,22 @@ are stable across membership changes and independent of transport addresses.
 | `JOIN` | Known membership excluding this replica, which never voted in any group; empty store | Warm as `join_role` without voting; await logged admission |
 
 The first step starts asynchronous `LOAD_RECOVERY`. `NOT_FOUND` means no
-initialized store. `NEW` and `JOIN` latch `VSR_FAILURE_IDENTITY` on an
-existing store, as does `RECOVER` on a cluster, replica or durability mismatch,
-and any mode on `VSR_IO_REFUSED`: a store that the adapter's options don't fit.
+initialized store. `NEW` and `JOIN` latch `VSR_FAILURE_IDENTITY` on an existing
+store, as does `RECOVER` on a cluster, replica or durability mismatch, and any
+mode on `VSR_IO_REFUSED`: a store that the adapter's options don't fit.
 Corruption latches `VSR_FAILURE_STORAGE`. Under `RECOVER` an adapter may take a
 damaged store out of use and complete the load `NOT_FOUND`; once the load has
-completed, it never swaps the store. Under `RECOVER` an absent store
-requires quorum recovery, never automatic bootstrap. Stale but internally
-valid state in replicated mode is only a recovery hint.
-The persisted hard-state role records whether application state is being
-maintained; it does not grant a vote to a replica absent from the membership.
-A restarted learner resumes nonvoting warm-up in that role. When no store
-survives (replicated mode, or a durable crash before
-the first SYNC), a replica in the seed starts in its seed role; one absent from
-the seed warms up as `join_role`, or as a witness under `MEMBER_NONE`. A
-surviving store's persisted role takes precedence. Warm-up is continuous: a
-WARMING learner rediscovers the members it knows every heartbeat and catches up, or follows a later epoch, until a
-reconfiguration admits it.
+completed, it never swaps the store. Under `RECOVER` an absent store requires
+quorum recovery, never automatic bootstrap. Stale but internally valid state in
+replicated mode is only a recovery hint. The persisted hard-state role records
+whether application state is being maintained; it does not grant a vote to a
+replica absent from the membership. A restarted learner resumes nonvoting
+warm-up in that role. When no store survives (replicated mode, or a durable
+crash before the first SYNC), a replica in the seed starts in its seed role; one
+absent from the seed warms up as `join_role`, or as a witness under
+`MEMBER_NONE`. A surviving store's persisted role takes precedence. Warm-up is
+continuous: a WARMING learner rediscovers the members it knows every heartbeat
+and catches up, or follows a later epoch, until a reconfiguration admits it.
 
 Start a replica again with a seed that names at least one current member of the
 group, also when its store survives. Every member that the store names may have been
