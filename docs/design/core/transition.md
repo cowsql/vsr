@@ -2,7 +2,7 @@
 
 Covers: `src/transition.c`, `src/transition.h`
 Contract: `include/vsr.h`; docs/protocol.md "Authority and quorums", "Preparation and view change", "Restart and persistence", "Epoch handoff and witnesses", "Checkpoints and immutable offers"; docs/vsr-api.md "Log and checkpoint transfer"
-Tests: `tests/unit/inline_members.c`, `tests/integration/view_change_edges.c`, `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/lifecycle.c`, `tests/integration/transfer_audit.c`, `tests/integration/epochs.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/donor_changes_view.c`, `tests/regression/view_change_minimum.c`, `tests/regression/held_store_deadline.c`, `tests/regression/late_vote.c`, `tests/regression/stranded_handoff.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/admitted_recovery.c`, `tests/regression/learner_settles.c`, `tests/regression/seeded_recovery.c`, `tests/regression/witness_recovery.c`, `tests/regression/restart_without_refill.c`, `tests/regression/called_view.c`, `tests/regression/called_catchup.c`, `tests/regression/recovery_below_view.c`, `tests/regression/commit_before_start_view.c`, `tests/regression/hard_state_continues.c`, `tests/regression/stuck_disk.c`, `tests/regression/check_epoch_in_handoff.c`, `tests/integration/full_log.c`, `tests/fuzzy/cluster.c`
+Tests: `tests/unit/inline_members.c`, `tests/integration/view_change_edges.c`, `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/lifecycle.c`, `tests/integration/transfer_audit.c`, `tests/integration/epochs.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/donor_changes_view.c`, `tests/regression/promoted_witness.c`, `tests/regression/view_change_minimum.c`, `tests/regression/held_store_deadline.c`, `tests/regression/late_vote.c`, `tests/regression/stranded_handoff.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/admitted_recovery.c`, `tests/regression/learner_settles.c`, `tests/regression/seeded_recovery.c`, `tests/regression/witness_recovery.c`, `tests/regression/restart_without_refill.c`, `tests/regression/called_view.c`, `tests/regression/called_catchup.c`, `tests/regression/recovery_below_view.c`, `tests/regression/commit_before_start_view.c`, `tests/regression/hard_state_continues.c`, `tests/regression/stuck_disk.c`, `tests/regression/check_epoch_in_handoff.c`, `tests/integration/full_log.c`, `tests/fuzzy/cluster.c`
 
 ## Purpose
 
@@ -460,7 +460,8 @@ ID. Message bodies are those of docs/vsr-api.md.
   calls `vsr_transition_hard`, consults `vsr_transition_busy` or
   `vsr_transition_installing` before a witness publishes an advertised anchor,
   and `vsr_transition_capture_allowed` before a capture for lack of room, which
-  this module waits for with `vsr_checkpoint_relief`.
+  this module waits for with `vsr_checkpoint_relief`, or for a full peer
+  (`vsr_checkpoint_ask`).
 - **Epochs** (`src/epochs.c`, [epochs.md](epochs.md)): the hooks above, and
   `vsr_epochs_apply_allowed` for an entry that stops a replay without room,
   `vsr_epochs_waiting` before a NORMAL record, `vsr_epochs_settling` before an
@@ -588,6 +589,7 @@ ID. Message bodies are those of docs/vsr-api.md.
   `donor_changes_view` (an epoch transfer from a donor in VIEW_CHANGE, its
   view until and after it ends, a crash at each step of it, and a first donor
   that dies at each step; what a catch-up, a warm-up and a recovery refuse),
+  `promoted_witness` (a promoted witness selects no checkpoint short of its log),
   `late_vote` (invariant 14:
   votes of runs that lost their state, with three and five members, and
   elections after every member has restarted),
@@ -595,20 +597,17 @@ ID. Message bodies are those of docs/vsr-api.md.
   `held_store_deadline` (each kind of round with its hard-state STORE held),
   `restart_without_refill` (the wait after a failed selection in each kind of
   round, and that failing rounds and repeated starts store next to nothing),
-  `called_view` (a backup or a primary cut off for 5,000 view timeouts goes at
-  most one view on and stores a bounded number of records, and its return
-  changes the others' view at most once; a round moves on `view_timeout_ns`
-  after its q-th call, not at once; a witness and a full member move past a dead
-  primary's view; a group of one),
+  `called_view` (a member cut off for 5,000 view timeouts goes at most one view on
+  and stores a bounded number of records, and its return changes the others' view at
+  most once; a round moves on `view_timeout_ns` after its q-th call; a dead primary's
+  view is passed; a group of one),
   `recovery_below_view` (invariant 9: a member that called a view alone and
   crashed recovers in its group's lower view, with three members and five; it
   keeps the stored view while fewer than `q` answer, across another crash too;
   an answer from below its last normal view doesn't count, and answers from two
   views don't add up),
-  `called_catchup` (a call for the view a member is catching up in leaves the
-  catch-up alone, and the primary's answer still makes the member NORMAL; a call
-  for a higher view ends it; with the primary dead, the catch-up's election timer
-  starts the next view however often its own is called for),
+  `called_catchup` (a call for a catch-up's own view leaves it alone, one for a
+  higher view ends it; with the primary dead, its election timer still runs out),
   `commit_before_start_view` (a START_VIEW that a COMMIT of its view overtook
   fails nobody: a catch-up goes on and completes, a NORMAL member acknowledges
   what it holds; one whose log ends with the entry at the floor is taken; and

@@ -494,6 +494,9 @@ be deferred while replay, transfer, or another application fence is active, or
 while retained inputs leave less than the capture baseline; deferral releases
 only applied cache entries whose release restores that baseline and never
 blocks a transition.
+A full replica also captures without a hint, in any state, when a full member asks
+for its history and its newest checkpoint is older than the epoch's boundary: once
+for an epoch at most, and deferred for the same baseline.
 Witnesses ignore local capture hints. Observe `checkpoint_op` to track published
 coverage; snapshot capture alone does not advance it.
 

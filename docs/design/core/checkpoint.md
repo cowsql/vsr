@@ -2,15 +2,16 @@
 
 Covers: `src/checkpoint.c`, `src/checkpoint.h`
 Contract: `include/vsr.h`; docs/design/model.md "Storage and application state", "Membership and state availability"; docs/protocol.md "Checkpoints and immutable offers"; docs/vsr-api.md "Log and checkpoint transfer", "Application operations and failures"
-Tests: `tests/unit/inline_members.c`, `tests/integration/checkpoints.c`, `tests/integration/capture.c`, `tests/integration/snapshots.c`, `tests/integration/failures.c`, `tests/integration/lifecycle.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/recovery_coverage.c`, `tests/regression/transfer_anchor.c`, `tests/regression/trim_resend.c`, `tests/regression/witness_prefix.c`, `tests/regression/witness_stale_anchor.c`, `tests/regression/reply_restore.c`, `tests/regression/restore_client_load.c`, `tests/regression/restart_without_refill.c`, `tests/regression/hard_state_continues.c`, `tests/integration/full_log.c`
+Tests: `tests/unit/inline_members.c`, `tests/integration/checkpoints.c`, `tests/integration/capture.c`, `tests/integration/snapshots.c`, `tests/integration/failures.c`, `tests/integration/lifecycle.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/recovery_coverage.c`, `tests/regression/transfer_anchor.c`, `tests/regression/trim_resend.c`, `tests/regression/witness_prefix.c`, `tests/regression/witness_stale_anchor.c`, `tests/regression/promoted_witness.c`, `tests/regression/reply_restore.c`, `tests/regression/restore_client_load.c`, `tests/regression/restart_without_refill.c`, `tests/regression/hard_state_continues.c`, `tests/integration/full_log.c`
 
 ## Purpose
 
 The checkpoint module is the core's owner of snapshot images and of the
 replica's published recovery anchor. It:
 
-- captures a local checkpoint when a hint or `checkpoint_interval` asks for
-  one on a full replica, or when its log has no room left;
+- captures a local checkpoint on a full replica when a hint or
+  `checkpoint_interval` asks for one, when a full member that copies a history does,
+  or when its log has no room left;
 - adopts a checkpoint that the transition engine selected (FETCH, SYNC,
   RESTORE, INSTALL), and installs the recovered or genesis checkpoint at
   boot;
@@ -96,8 +97,9 @@ module carries it out.
     client records stored through `applied` and none past it, and the capture
     baseline available
     (decisions/capture-deferral-under-pressure). The replica is also NORMAL,
-    or short of room where `vsr_transition_capture_allowed` lets it
-    (decisions/full-log-takes-a-checkpoint).
+    or `vsr_transition_capture_allowed` lets it and it is short of room
+    (decisions/full-log-takes-a-checkpoint) or a full member has asked for its
+    history (decisions/promoted-witness-waits-for-checkpoint).
 15. **Stopped means empty.** After `vsr_checkpoint_stop` the module holds
     no slot, lease, remote anchor or fence, polls nothing, sets no
     deadline, reports no published checkpoint and no reclaim floor, and
@@ -184,7 +186,7 @@ nothing and returns false.
 
 The trigger fires with the application fence free, no pending results and
 client records stored through exactly `applied`, when a capture is due
-(`capture_due`), for one of two reasons. A replica that restarted inside a handoff
+(`capture_due`), for one of three reasons. A replica that restarted inside a handoff
 can be NORMAL with records past `applied` that its replay has yet to reach: an image
 then would hold them.
 
@@ -198,6 +200,16 @@ then would hold them.
   (`vsr_checkpoint_relief`), and the transition engine allows one now. In NORMAL
   state `relieved` says that a checkpoint was already published in this short
   period; then another is due only when the log holds nothing past `applied`.
+- A full member has asked for this replica's history and may need a checkpoint that
+  covers the epoch's boundary (`asked_due`,
+  [decisions/promoted-witness-waits-for-checkpoint](../decisions/promoted-witness-waits-for-checkpoint.md)).
+  The transition engine tells of each discovery GET_STATE and each RECOVERY
+  (`vsr_checkpoint_ask`). One from a peer that the current group names full, once the
+  epoch is at least INSTALLED here, is noted for that epoch (`asked_epoch`). The
+  replica is full and not RETIRED, `checkpoint_op` is below the boundary, `applied`
+  has reached it, and the transition engine allows a checkpoint now. So there is at
+  most one for each epoch, and none in the first, whose boundary is 0. It needs the
+  whole capture baseline, like a hint's.
 
 If a published checkpoint already sits
 at or above `applied`, the request is cleared and the poll goes on to the
@@ -213,7 +225,7 @@ advertisement step. Otherwise:
   `CAPTURE_PENDING`.
 
 `capture_poll` checks again. If no capture is due any more, because the replica
-has left NORMAL or the host has reported room, the slot is released and the
+has left NORMAL, a transfer has begun or the host has reported room, the slot is released and the
 module returns to idle, leaving `checkpoint_requested` as it was. While
 the application fence is held, results are pending or client records don't end at
 `applied`, it waits. If the baseline is gone it evicts one cache entry, or
@@ -499,8 +511,11 @@ later are ignored.
   offers. The module calls `vsr_transition_hard` to shape a RESTORE's hard
   state and `vsr_transition_busy`, or `vsr_transition_installing` when short, to
   hold remote-anchor publication, and asks `vsr_transition_capture_allowed`
-  before a capture for lack of room. The transition engine asks
-  `vsr_checkpoint_relief` whether to wait for that one. The
+  before a capture for lack of room or for a full member that asked, which the
+  transition engine reports with `vsr_checkpoint_ask`. It asks
+  `vsr_checkpoint_relief` whether to wait for the former, and
+  `vsr_checkpoint_settled` before a promoted witness compares an offer with its log:
+  no job runs and no TRIM is out. The
   transition engine passes `VSR_MSG_CHECKPOINT` through whatever view it
   carries, so advertisements reach the module during view change and
   recovery. `src/protocol.c` sets `checkpoint_requested` for a CHECKPOINT
@@ -596,6 +611,7 @@ later are ignored.
   `tests/regression/transfer_anchor.c`, `tests/regression/trim_resend.c`,
   `tests/regression/witness_prefix.c`,
   `tests/regression/witness_stale_anchor.c`,
+  `tests/regression/promoted_witness.c`,
   `tests/regression/reply_restore.c`,
   `tests/regression/restore_client_load.c`,
   `tests/regression/restart_without_refill.c` and

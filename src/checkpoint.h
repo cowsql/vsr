@@ -11,6 +11,11 @@ int vsr_checkpoint_size(const struct vsr_options *options, size_t *size,
 void vsr_checkpoint_init(struct vsr *v, void *memory, size_t size);
 int vsr_checkpoint_event(struct vsr *v, const struct vsr_event *event,
                          uint32_t lease);
+/* A peer asks for this replica's history. If the group names the peer full and
+ * the published checkpoint is older than the epoch's boundary, an installed full
+ * member takes one, changing view or not: the peer's own log may begin past what
+ * an older one covers. */
+void vsr_checkpoint_ask(struct vsr *v, uint64_t peer);
 bool vsr_checkpoint_poll(struct vsr *v);
 void vsr_checkpoint_complete(struct vsr *v, struct vsr_operation *operation,
                              const struct vsr_event *event, uint32_t lease);
@@ -52,6 +57,9 @@ int vsr_checkpoint_adopt(struct vsr *v, const struct vsr_checkpoint *checkpoint,
  * consistent. busy() therefore may remain true after cancellation. */
 void vsr_checkpoint_cancel_adoption(struct vsr *v);
 bool vsr_checkpoint_busy(const struct vsr *v);
+/* Nothing under way moves the published checkpoint or the log's beginning. Under
+ * the guard that stays so on a witness until an adoption. */
+bool vsr_checkpoint_settled(const struct vsr *v);
 /* An adoption is under way. Its RESTORE and its INSTALL leave the replica in the
  * role it began with. */
 bool vsr_checkpoint_adopting(const struct vsr *v);

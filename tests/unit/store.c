@@ -6575,6 +6575,28 @@ static void test_append_again_refused(void)
     }
 }
 
+/* A RESTORE of a checkpoint that ends short of the log's beginning would leave a
+ * gap between the two. It is refused, the store failed. One that ends right
+ * before the log, as a transfer that keeps the log brings, is taken. */
+static void test_restore_gap(void)
+{
+    const struct config c = plain_config();
+    const struct vsr_id z = {0x54, 1};
+
+    for (uint64_t op = 1; op <= 2; ++op) {
+        uint64_t sequence = again_setup(&c); /* Ops 1 to 4. */
+
+        store_run(txn_trim(++sequence, 3));
+        expect_completion(
+            submit(txn_restore(++sequence, z, op, VSR_MEMBER_WITNESS)),
+            op == 1 ? VSR_IO_CORRUPT : VSR_IO_OK);
+        CHECK((h.store->state == VSR_IO_STORE_FAILED) == (op == 1));
+        CHECK(h.store->log_begin == 3 && h.store->log_end == 5);
+        CHECK(op == 1 || h.store->anchor.op == 2);
+        harness_close();
+    }
+}
+
 /* A crash in a move: a restart from each revision, before the first piece,
  * between them and after the last, recovers ops 1 to 4 and the clients'
  * index as they were. */
@@ -14653,6 +14675,7 @@ int VSR_STORE_TESTS_MAIN(int argc, char **argv)
     RUN(test_recovery_reclaims);
     RUN(test_append_again);
     RUN(test_append_again_refused);
+    RUN(test_restore_gap);
     RUN(test_again_recovers);
     RUN(test_again_recovers_later_first);
     RUN(test_recover_prefixes);

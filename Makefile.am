@@ -102,7 +102,7 @@ REGRESSION_TESTS = tests/regression/trim_resend \
   tests/regression/late_vote tests/regression/recovery_before_boundary \
   tests/regression/admitted_recovery tests/regression/witness_recovery \
   tests/regression/handoff_refuses_discovery \
-  tests/regression/donor_changes_view \
+  tests/regression/donor_changes_view tests/regression/promoted_witness \
   tests/regression/stuck_backup_messages \
   tests/regression/witness_stale_anchor \
   tests/regression/restart_without_refill tests/regression/called_view \
@@ -513,6 +513,11 @@ tests_regression_donor_changes_view_SOURCES = \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
 tests_regression_donor_changes_view_LDADD = $(LIBVSR)
+tests_regression_promoted_witness_SOURCES = \
+  tests/regression/promoted_witness.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_promoted_witness_LDADD = $(LIBVSR)
 tests_regression_primary_store_bytes_SOURCES = \
   tests/regression/primary_store_bytes.c \
   tests/lib/memory.c tests/lib/memory.h \

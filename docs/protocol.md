@@ -407,7 +407,10 @@ reselects its history from the next member, since a removed donor retires once
 the new group is ready and a crashed one may never return. An epoch installation
 asks no other member if what it has copied is committed through the boundary and
 the replica owes no recovery: it goes on with that, in view 0. A recovery keeps
-its highest-view primary as the sole authoritative source.
+its highest-view primary as the sole authoritative source. In either, a witness that
+the epoch makes a full member selects no history whose checkpoint ends short of its
+own log, and an installed full member that is asked takes one at the boundary or
+later, also while it changes view.
 
 These quorums bound what a reconfiguration may propose. A member of the new
 group without recoverable state when the boundary commits, because it crashed,
