@@ -17,7 +17,8 @@ This doc says how the transition module brings a restarted replica back:
 
 [transition.md](transition.md) holds the rest of the module: its numbered
 invariants, its state and how it is driven, the other rounds, the stored and
-wire forms, the edges, the failure handling and what each test proves.
+wire forms, the edges, the failure handling and what the module's other tests
+prove. The invariants named below are its.
 
 ## How it works
 
@@ -166,6 +167,36 @@ full member of the current group but is a witness there or was a full
 member of the previous group: it applies only through the epoch boundary.
 In an unfinished handoff a replay is over at the boundary already, and the rest
 is applied after the restart ([transfer.md](transfer.md) "State transfer").
+
+## Tests that prove it
+
+Regressions of invariant 9. [transition.md](transition.md) "Tests that prove it"
+has the module's other tests.
+
+- `recovery_into_handoff`, `epoch_announcement_recovery` and
+  `review_epoch_recovery_vote`: a recovery across epochs.
+- `recovery_before_boundary`: no recovery completes under an undecided boundary,
+  whether it then commits or is discarded, in a steady epoch or inside a handoff,
+  across a durable restart, and for a member that the next group leaves out; nor
+  does a witness's under a committed one that it hasn't been notified of; and a
+  discarded boundary that the group has trimmed holds nobody back.
+- `admitted_recovery`: a replica that a RECONFIGURE admitted and that lost its
+  state recovers from a quorum in the first group that names it and has `f > 0`;
+  the debt is stored, survives further restarts and epochs, and is cleared once
+  paid; learners that owe nothing need one donor.
+- `learner_settles` (invariant 8 too): a learner settles its debt with `q` answers
+  from one view, the primary's among them, and a history without a RECONFIGURE, and
+  with nothing less; it follows the group meanwhile, stores only the record that ends
+  the debt, owes until that is durable, and shares the members' one slot.
+- `seeded_recovery`: a member without a store whose seed names it.
+- `witness_recovery`: a witness that lost its state waits for `f + 1` full members
+  to hold the prefix, whatever role it restarts with, and no longer; a full member
+  keeps a prefix that closes with the checkpoint's entry though its image is lost,
+  and no other.
+- `recovery_below_view`: a member that called a view alone and crashed recovers in
+  its group's lower view, with three members and five; it keeps the stored view
+  while fewer than `q` answer, across another crash too; an answer from below its
+  last normal view doesn't count, and answers from two views don't add up.
 
 ## Known limits
 
