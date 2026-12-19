@@ -8,8 +8,8 @@
 
 /* A replica with a store asked only the groups of that store for the way to a
  * later epoch. While it was down all of them can have retired, and a retired
- * member answers nothing, so it never found its group (the scheduler's seeds 27
- * and 625 with profile 160). The host starts it again with a seed that names a
+ * member answers nothing, so it never found its group (the scheduler's seed 27
+ * with profile 160). The host starts it again with a seed that names a
  * current member, and it asks the members of that seed
  * (docs/vsr-api.md "Initialization",
  * docs/design/decisions/restarted-replica-asks-its-seed.md).
@@ -18,6 +18,10 @@
  *
  * - learner: replica 6 knows epoch 1. While it is down, a disjoint group takes
  *   over that names it. Also with the first member of its seed stopped.
+ * - late: replica 6 misses epoch 1, a disjoint group that doesn't name it, and the
+ *   next group names it. That group tolerates one such member
+ *   (docs/design/decisions/late-learner-counts-as-unavailable.md): it serves without
+ *   replica 6, which still runs and hears of nothing until it is started again.
  * - replaced: replica 3 is in every group while all the others are replaced one
  *   by one.
  * - left_out: epoch 1 removes replica 3, and epoch 2 everyone else that it knew.
@@ -46,6 +50,8 @@ static const struct vsr_member m234[] = {
     {2, VSR_MEMBER_FULL, 0}, {3, VSR_MEMBER_FULL, 0}, {4, VSR_MEMBER_FULL, 0}};
 static const struct vsr_member m345[] = {
     {3, VSR_MEMBER_FULL, 0}, {4, VSR_MEMBER_FULL, 0}, {5, VSR_MEMBER_FULL, 0}};
+static const struct vsr_member m45[] = {{4, VSR_MEMBER_FULL, 0},
+                                        {5, VSR_MEMBER_FULL, 0}};
 static const struct vsr_member m456[] = {
     {4, VSR_MEMBER_FULL, 0}, {5, VSR_MEMBER_FULL, 0}, {6, VSR_MEMBER_FULL, 0}};
 
@@ -228,11 +234,18 @@ static bool settled(void)
     return leader() != 0;
 }
 
-static void reconfigure(const struct vsr_member *members)
+static void change(const struct vsr_member *members, uint32_t count,
+                   uint32_t faults)
 {
-    const struct vsr_membership next = {g.group.epoch + 1, members, 3, 1};
+    const struct vsr_membership next = {g.group.epoch + 1, members, count,
+                                        faults};
     submit(VSR_REQUEST_RECONFIGURE, &next);
     g.group = next;
+}
+
+static void reconfigure(const struct vsr_member *members)
+{
+    change(members, 3, 1);
     UNTIL(settled());
     write_some(1);
 }
@@ -342,6 +355,35 @@ static void learner(bool stopped)
 
     if (stopped)
         mem_node_crash(g.nodes[4]);
+    restart(&g.group);
+    UNTIL(in(6, VSR_STATE_NORMAL, 2, VSR_EPOCH_STEADY) && caught_up(6));
+    write_some(1);
+    UNTIL(caught_up(6));
+    asks_no_more();
+    finish();
+}
+
+static void late(void)
+{
+    start(6, 64);
+    g.cut = bit(6);
+    change(m45, 2, 0);
+    UNTIL(settled());
+    write_some(1);
+    for (uint64_t i = 1; i <= 3; i++)
+        CHECK(status(i).state == VSR_STATE_RETIRED);
+    g.cut = 0;
+    run(20 * RETRY);
+    CHECK(in(6, VSR_STATE_WARMING, 0, VSR_EPOCH_STEADY));
+
+    change(m456, 3, 1);
+    UNTIL(in(4, VSR_STATE_NORMAL, 2, VSR_EPOCH_STEADY) &&
+          in(5, VSR_STATE_NORMAL, 2, VSR_EPOCH_STEADY));
+    write_some(1);
+    run(20 * RETRY);
+    CHECK(in(6, VSR_STATE_WARMING, 0, VSR_EPOCH_STEADY));
+
+    mem_node_crash(g.nodes[6]);
     restart(&g.group);
     UNTIL(in(6, VSR_STATE_NORMAL, 2, VSR_EPOCH_STEADY) && caught_up(6));
     write_some(1);
@@ -487,6 +529,7 @@ int main(void)
                                        VSR_HARD_RECOVERING};
     learner(false);
     learner(true);
+    late();
     for (uint32_t i = 0; i < 3; i++) {
         replaced(records[i]);
         left_out(records[i]);
