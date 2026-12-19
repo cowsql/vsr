@@ -127,8 +127,9 @@ STOP moves every slot, in any state, to `READ_FREE`.
 
 `vsr_reads_event` handles a `READ` event. The core has already validated it
 (`src/validate.c`: a barrier of the right size, nonzero cookie, `min_op`
-below `UINT64_MAX`, zero `reserved`, a known consistency). The module scans
-every slot:
+below `UINT64_MAX`, `restart` at most `VSR_MAX_RESTART`, a known consistency).
+Admission checks the range of `restart`, but the reads module does not compare
+it with the local history. The module scans every slot:
 
 - a slot that is not free with the same cookie makes the event
   `VSR_EINVAL`;

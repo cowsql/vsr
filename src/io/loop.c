@@ -1008,6 +1008,7 @@ static int submit_core(struct vsr_io *io, const struct vsr_io_event *wrapper)
                            wrapper);
     case VSR_EVENT_CLIENT_QUERY:
     case VSR_EVENT_READ:
+    case VSR_EVENT_RESTART:
     case VSR_EVENT_CHECKPOINT:
         if (replica->stopping != 0) {
             return VSR_EINVAL;

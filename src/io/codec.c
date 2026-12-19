@@ -176,11 +176,16 @@ int vsr_io_codec_message_region(const struct vsr_limits *limits, size_t *bytes)
         !add64(sizeof(struct vsr_prepare), entries, &prepare)) {
         return VSR_ELIMIT;
     }
-    /* The largest body holding a log state is the state chunk: the chunk,
-     * the epoch, the entries and the checkpoint with its own epoch. */
-    chunk = sizeof(struct vsr_state_chunk) + sizeof(struct vsr_shape_epoch) +
-            sizeof(struct vsr_shape_checkpoint);
-    if (!add64(chunk, entries, &chunk)) {
+    /* A chunk can include entries; an answer carries only the log offer. */
+    if (!add64(sizeof(struct vsr_state_chunk), entries, &chunk)) {
+        return VSR_ELIMIT;
+    }
+    chunk = max64(chunk, sizeof(struct vsr_restart_answer) +
+                             sizeof(struct vsr_log_state));
+    if (!add64(chunk,
+               sizeof(struct vsr_shape_epoch) +
+                   sizeof(struct vsr_shape_checkpoint),
+               &chunk)) {
         return VSR_ELIMIT;
     }
     /* One alignment of slack lets the region start at any address. */
@@ -243,10 +248,13 @@ int vsr_io_codec_frame_limit(const struct vsr_limits *limits, uint64_t *bytes)
         !add64(prepare, limits->message_bytes, &prepare)) {
         return VSR_ELIMIT;
     }
-    /* State chunk: its fixed part, the entries, and the aggregate blob bytes
-     * of commands and manifest. */
+    /* The state header and entries, then the aggregate blob bytes. An answer
+     * has a larger header but no entries. */
     chunk = VSR_IO_WIRE_STATE_CHUNK_FIXED;
-    if (!add64(chunk, entries, &chunk) ||
+    if (!add64(chunk,
+               max64(entries, sizeof(struct vsr_io_wire_restart_answer) -
+                                  sizeof(struct vsr_io_wire_state_chunk)),
+               &chunk) ||
         !add64(chunk, limits->message_bytes, &chunk)) {
         return VSR_ELIMIT;
     }
@@ -865,6 +873,9 @@ static int walk_log_state(struct walker *walker,
     put_u64(&put, state->committed);
     put_u64(&put, state->log_begin);
     put_u64(&put, state->log_end);
+    put_u64(&put, state->survived);
+    put_u32(&put, state->origin);
+    put_u32(&put, state->partial);
     put_u32(&put, state->checkpoint != NULL ? VSR_IO_WIRE_LOG_CHECKPOINT : 0);
     put_u32(&put, 0);
     TRY(emit(walker, header, sizeof(header), false));
@@ -919,6 +930,38 @@ static int walk_message(struct walker *walker,
         return message->body == NULL ? VSR_OK : VSR_EINVAL;
     case VSR_MSG_START_VIEW:
         return walk_log_state(walker, message->body);
+    case VSR_MSG_RESTART_CALL: {
+        const struct vsr_restart_call *call = message->body;
+
+        if (call == NULL) {
+            return VSR_EINVAL;
+        }
+        put_nonce(&put, &call->nonce);
+        put_u64(&put, call->ballot);
+        put_u64(&put, call->leader);
+        put_u32(&put, call->gone);
+        put_u32(&put, call->flags);
+        TRY(emit(walker, header, sizeof(struct vsr_io_wire_restart_call),
+                 false));
+        return walk_epoch(walker, call->epoch);
+    }
+    case VSR_MSG_RESTART_ANSWER: {
+        const struct vsr_restart_answer *answer = message->body;
+
+        if (answer == NULL || answer->reserved != 0 ||
+            (answer->state != NULL && answer->state->entries.count != 0)) {
+            return VSR_EINVAL;
+        }
+        put_nonce(&put, &answer->nonce);
+        put_nonce(&put, &answer->hold);
+        put_u64(&put, answer->promised);
+        put_u32(&put, answer->flags);
+        put_u32(&put, answer->state != NULL ? VSR_IO_WIRE_ANSWER_STATE : 0);
+        TRY(emit(walker, header, sizeof(struct vsr_io_wire_restart_answer),
+                 false));
+        return answer->state != NULL ? walk_log_state(walker, answer->state)
+                                     : VSR_OK;
+    }
     case VSR_MSG_DO_VIEW_CHANGE:
     case VSR_MSG_RECOVERY:
     case VSR_MSG_RECOVERY_RESPONSE: {
@@ -1002,9 +1045,13 @@ static int walk_hard_state(struct walker *walker,
     put_u64(&put, hard->view);
     put_u64(&put, hard->last_normal_view);
     put_u64(&put, hard->committed);
+    put_u64(&put, hard->promised);
+    put_u64(&put, hard->survived);
     put_u32(&put, hard->state);
     put_u32(&put, hard->role);
     put_u32(&put, hard->recovery_owed);
+    put_u32(&put, hard->origin);
+    put_u32(&put, hard->partial);
     put_u32(&put, 0);
     TRY(emit(walker, header, sizeof(header), false));
     return walk_epoch(walker, hard->epoch);
@@ -1607,13 +1654,17 @@ static int decode_entry_array(struct decoder *decoder, uint32_t count,
     return VSR_OK;
 }
 
-static int decode_entries(struct decoder *decoder, struct vsr_entries *entries)
+static int decode_entries(struct decoder *decoder, struct vsr_entries *entries,
+                          bool empty)
 {
     struct vsr_entry *array;
     uint32_t count;
 
     TRY(read_u32(decoder, &count));
     TRY(read_reserved(decoder));
+    if (empty && count != 0) {
+        return VSR_EINVAL;
+    }
     TRY(decode_entry_array(decoder, count, &array));
     entries->entries = array;
     entries->count = count;
@@ -1622,7 +1673,7 @@ static int decode_entries(struct decoder *decoder, struct vsr_entries *entries)
 }
 
 static int decode_log_state(struct decoder *decoder,
-                            struct vsr_log_state *state)
+                            struct vsr_log_state *state, bool offer_only)
 {
     struct vsr_epoch *epoch;
     struct vsr_checkpoint *checkpoint = NULL;
@@ -1636,6 +1687,9 @@ static int decode_log_state(struct decoder *decoder,
     TRY(read_u64(decoder, &state->committed));
     TRY(read_u64(decoder, &state->log_begin));
     TRY(read_u64(decoder, &state->log_end));
+    TRY(read_u64(decoder, &state->survived));
+    TRY(read_u32(decoder, &state->origin));
+    TRY(read_u32(decoder, &state->partial));
     TRY(read_u32(decoder, &flags));
     TRY(read_reserved(decoder));
     if ((flags & ~VSR_IO_WIRE_LOG_CHECKPOINT) != 0) {
@@ -1643,7 +1697,7 @@ static int decode_log_state(struct decoder *decoder,
     }
     TRY(decode_epoch(decoder, &epoch));
     state->epoch = epoch;
-    TRY(decode_entries(decoder, &state->entries));
+    TRY(decode_entries(decoder, &state->entries, offer_only));
     if ((flags & VSR_IO_WIRE_LOG_CHECKPOINT) != 0) {
         TRY(decode_checkpoint(decoder, &checkpoint));
     }
@@ -1694,7 +1748,7 @@ int vsr_io_codec_decode_message(struct vsr_io_cursor *cursor,
             return VSR_ELIMIT;
         }
         TRY(read_u64(&decoder, &prepare->committed));
-        TRY(decode_entries(&decoder, &prepare->batch));
+        TRY(decode_entries(&decoder, &prepare->batch, false));
         message->body = prepare;
         break;
     }
@@ -1702,13 +1756,59 @@ int vsr_io_codec_decode_message(struct vsr_io_cursor *cursor,
     case VSR_MSG_COMMIT:
     case VSR_MSG_EPOCH_STARTED:
         break;
+    case VSR_MSG_RESTART_CALL: {
+        struct vsr_restart_call *call = NEW(&decoder, struct vsr_restart_call);
+        struct vsr_epoch *epoch;
+
+        if (call == NULL) {
+            return VSR_ELIMIT;
+        }
+        TRY(decode_nonce(&decoder, &call->nonce));
+        TRY(read_u64(&decoder, &call->ballot));
+        TRY(read_u64(&decoder, &call->leader));
+        TRY(read_u32(&decoder, &call->gone));
+        TRY(read_u32(&decoder, &call->flags));
+        TRY(decode_epoch(&decoder, &epoch));
+        call->epoch = epoch;
+        message->body = call;
+        break;
+    }
+    case VSR_MSG_RESTART_ANSWER: {
+        struct vsr_restart_answer *answer =
+            NEW(&decoder, struct vsr_restart_answer);
+        struct vsr_log_state *state = NULL;
+        uint32_t flags;
+
+        if (answer == NULL) {
+            return VSR_ELIMIT;
+        }
+        TRY(decode_nonce(&decoder, &answer->nonce));
+        TRY(decode_nonce(&decoder, &answer->hold));
+        TRY(read_u64(&decoder, &answer->promised));
+        TRY(read_u32(&decoder, &answer->flags));
+        TRY(read_u32(&decoder, &flags));
+        if ((flags & ~VSR_IO_WIRE_ANSWER_STATE) != 0) {
+            return VSR_EINVAL;
+        }
+        if ((flags & VSR_IO_WIRE_ANSWER_STATE) != 0) {
+            state = NEW(&decoder, struct vsr_log_state);
+            if (state == NULL) {
+                return VSR_ELIMIT;
+            }
+            TRY(decode_log_state(&decoder, state, true));
+        }
+        answer->state = state;
+        answer->reserved = 0;
+        message->body = answer;
+        break;
+    }
     case VSR_MSG_START_VIEW: {
         struct vsr_log_state *state = NEW(&decoder, struct vsr_log_state);
 
         if (state == NULL) {
             return VSR_ELIMIT;
         }
-        TRY(decode_log_state(&decoder, state));
+        TRY(decode_log_state(&decoder, state, false));
         message->body = state;
         break;
     }
@@ -1733,7 +1833,7 @@ int vsr_io_codec_decode_message(struct vsr_io_cursor *cursor,
             if (state == NULL) {
                 return VSR_ELIMIT;
             }
-            TRY(decode_log_state(&decoder, state));
+            TRY(decode_log_state(&decoder, state, false));
         }
         recovery->state = state;
         message->body = recovery;
@@ -1770,7 +1870,7 @@ int vsr_io_codec_decode_message(struct vsr_io_cursor *cursor,
         TRY(decode_nonce(&decoder, &chunk->nonce));
         TRY(read_u64(&decoder, &chunk->first));
         TRY(read_u64(&decoder, &chunk->next));
-        TRY(decode_log_state(&decoder, &chunk->state));
+        TRY(decode_log_state(&decoder, &chunk->state, false));
         message->body = chunk;
         break;
     }
@@ -2223,9 +2323,13 @@ int vsr_io_codec_get_hard_state(struct vsr_io_cursor *cursor,
     TRY(read_u64(&decoder, &hard->view));
     TRY(read_u64(&decoder, &hard->last_normal_view));
     TRY(read_u64(&decoder, &hard->committed));
+    TRY(read_u64(&decoder, &hard->promised));
+    TRY(read_u64(&decoder, &hard->survived));
     TRY(read_u32(&decoder, &hard->state));
     TRY(read_u32(&decoder, &hard->role));
     TRY(read_u32(&decoder, &hard->recovery_owed));
+    TRY(read_u32(&decoder, &hard->origin));
+    TRY(read_u32(&decoder, &hard->partial));
     TRY(read_u32(&decoder, &hard->reserved));
     if (hard->reserved != 0) {
         return VSR_EINVAL;

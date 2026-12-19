@@ -25,7 +25,8 @@ prove. The invariants named below are its.
 ### Recovery
 
 `begin_recovery` starts a round with a fresh nonce, sets
-`VSR_STATE_RECOVERING`, sets `quorum_recovery`, and marks the hard state dirty.
+`VSR_STATE_RECOVERING`, and marks the hard state dirty. It keeps any
+existing `recovery_owed`; if there is none, it sets `VSR_OWED_RESTART`.
 It has no election timer.
 
 The replica also keeps the highest view that a response has told it of. That
@@ -75,8 +76,8 @@ entering an epoch clears it.
   open in the same way until the primary has taken a checkpoint that does
   ([decisions/promoted-witness-waits-for-checkpoint](../decisions/promoted-witness-waits-for-checkpoint.md)).
 
-On completion the replica clears `quorum_recovery`, and the NORMAL record it
-stores for that already says that nothing is owed. If the epoch is
+On completion the replica clears `recovery_owed` to `VSR_OWED_NONE`. The
+NORMAL record it stores for that already says that nothing is owed. If the epoch is
 TRANSFERRING it hands the installation to the epoch module, as an epoch
 transfer does; otherwise it becomes NORMAL and acknowledges.
 
@@ -91,7 +92,7 @@ entry.
 
 If the recovered history shows that boundary committed, the replay phase waits
 without starting another round: it stores no NORMAL record and keeps
-`quorum_recovery`. Commit notification reaches the entry, the epoch module enters
+`recovery_owed`. Commit notification reaches the entry, the epoch module enters
 the next epoch, and the recovery starts again there. A full member can't get past
 the phase before that notification anyway. A witness's replay waits for none, so the
 rule is what holds it.
@@ -102,8 +103,9 @@ A learner that owes a recovery can prove that no earlier run of it voted in a la
 epoch than the one it follows
 ([decisions/learner-settles-its-debt](../decisions/learner-settles-its-debt.md)).
 `warm_poll` starts the round (`ROUND_SETTLE`, `begin_settling`) in place of a warm-up
-discovery when the learner is idle, `quorum_recovery` is set, the epoch is STEADY and
-the replica is in neither of its groups. The round differs from a recovery in this:
+discovery when the learner is idle, `recovery_owed` is not `VSR_OWED_NONE`,
+the epoch is STEADY and the replica is in neither of its groups. The round
+differs from a recovery in this:
 
 - **State.** The learner stays WARMING and the hard state isn't marked dirty, so a
   round that settles nothing stores nothing.
@@ -120,7 +122,7 @@ the replica is in neither of its groups. The round differs from a recovery in th
   until commit notification has reached the commitment. A committed RECONFIGURE takes
   it into the next epoch there, still owing. If `proposed_boundary` is set, the
   history ends in an undecided RECONFIGURE, and the debt stays. Otherwise the
-  learner clears `quorum_recovery` and marks the hard state dirty. A crash before
+  learner clears `recovery_owed` and marks the hard state dirty. A crash before
   that record is safe leaves it owing.
 
 ### Boot restore
@@ -130,8 +132,8 @@ the replica is in neither of its groups. The round differs from a recovery in th
 1. A recovered checkpoint is handed to `vsr_checkpoint_recover`, which
    starts its install on a full member; refusal fails the replica.
 2. RETIRED stays RETIRED, with replay off, whatever its phase.
-3. `quorum_recovery` is set under replicated durability, or when the record
-   says that a recovery is owed.
+3. It takes `recovery_owed` from the record. Under replicated durability
+   it replaces `VSR_OWED_NONE` with `VSR_OWED_RESTART`, not an existing debt.
 4. A learner in a STEADY epoch starts a warm-up; a learner in an unfinished
    installation restores toward TRANSITIONING. Either keeps what step 3 set, until
    it settles.
@@ -141,8 +143,8 @@ the replica is in neither of its groups. The round differs from a recovery in th
 6. Otherwise boot restore runs toward the recorded state, with replay on.
 
 `vsr_transition_boot_missing` runs when there is no store and marks the
-identity and hard state for writing. A RECOVER start sets `quorum_recovery`,
-a JOIN start doesn't. A seed epoch above zero instead
+identity and hard state for writing. A RECOVER start sets `VSR_OWED_STORE`;
+a JOIN start has `VSR_OWED_NONE`. A seed epoch above zero instead
 starts the hinted warm-up (see [transfer.md](transfer.md) "Discovery,
 catch-up and warming"), writing nothing yet; a JOIN start or a replica
 absent from its seed starts a warm-up; any other member starts quorum

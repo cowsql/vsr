@@ -101,9 +101,9 @@ The core's principles carry over one level down:
    forwarded ops:        │                   │ caller events:    │ the caller's
    APPLY, READ_READY,    │                   │ COMPLETE, REQUEST │ own records
    SNAPSHOT_*, REPLY,    │                   │ CLIENT_QUERY,     │ (its owner
-   RELEASE(caller lease) │                   │ READ, CHECKPOINT, │  tag)
-   + rails: HANDSHAKE,   │                   │ STOP, STREAM_*    │
-   STREAM_*, STATUS,     │                   │                   │
+   RELEASE(caller lease) │                   │ READ, RESTART,    │  tag)
+   + rails: HANDSHAKE,   │                   │ CHECKPOINT, STOP, │
+   STREAM_*, STATUS,     │                   │ STREAM_*          │
    LINK_WANTED           │                   │                   │
 ┌────────────────────────┴───────────────────▼─────────────────┐ │
 │ engine: struct vsr_io (one per thread)                       │ │

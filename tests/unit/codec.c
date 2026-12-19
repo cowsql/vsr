@@ -21,7 +21,8 @@
  * under several limit sets; the vectored encoder against a one-shot
  * encoding under random and extreme resource bounds; decoding through
  * cursors split at random positions; truncated and corrupted inputs; and
- * the sizing functions as bounds on the largest legal graphs.
+ * the sizing functions as bounds on the largest legal graphs. Fixed wire
+ * layouts pin version 3 restart messages and durable restart metadata.
  */
 
 #define ARENA_BYTES (8u << 20)
@@ -358,7 +359,8 @@ static void build_nonce(struct builder *b, struct vsr_nonce *nonce)
     nonce->counter = pick64(b);
 }
 
-static void build_log_state(struct builder *b, struct vsr_log_state *state)
+static void build_log_state(struct builder *b, struct vsr_log_state *state,
+                            bool offer_only)
 {
     state->revision.incarnation.hi = pick64(b);
     state->revision.incarnation.lo = pick64(b);
@@ -368,8 +370,15 @@ static void build_log_state(struct builder *b, struct vsr_log_state *state)
     state->committed = pick64(b);
     state->log_begin = pick64(b);
     state->log_end = pick64(b);
+    state->survived = pick64(b);
+    state->origin = pick(b, UINT32_MAX - 1);
+    state->partial = pick(b, 1);
     state->epoch = build_epoch(b);
-    build_entries(b, &state->entries);
+    if (offer_only) {
+        state->entries = (struct vsr_entries){0};
+    } else {
+        build_entries(b, &state->entries);
+    }
     state->checkpoint = b->mode == 1 || (b->mode == 2 && below(2) == 0)
                             ? build_checkpoint(b)
                             : NULL;
@@ -400,7 +409,7 @@ static struct vsr_message *build_message(struct builder *b, uint32_t type)
     case VSR_MSG_START_VIEW: {
         struct vsr_log_state *state = NEW(struct vsr_log_state);
 
-        build_log_state(b, state);
+        build_log_state(b, state, false);
         message->body = state;
         break;
     }
@@ -415,10 +424,42 @@ static struct vsr_message *build_message(struct builder *b, uint32_t type)
             (b->mode == 2 && below(2) == 0)) {
             struct vsr_log_state *state = NEW(struct vsr_log_state);
 
-            build_log_state(b, state);
+            build_log_state(b, state, false);
             recovery->state = state;
         }
         message->body = recovery;
+        break;
+    }
+    case VSR_MSG_RESTART_CALL: {
+        struct vsr_restart_call *call = NEW(struct vsr_restart_call);
+
+        build_nonce(b, &call->nonce);
+        call->ballot = pick64(b);
+        call->leader = pick64(b);
+        call->epoch = build_epoch(b);
+        call->gone = pick(b, (1u << VSR_MAX_MEMBERS) - 1);
+        call->flags = pick(b, VSR_RESTART_LOSSY);
+        message->number = 0;
+        message->body = call;
+        break;
+    }
+    case VSR_MSG_RESTART_ANSWER: {
+        struct vsr_restart_answer *answer = NEW(struct vsr_restart_answer);
+
+        build_nonce(b, &answer->nonce);
+        build_nonce(b, &answer->hold);
+        answer->promised = pick64(b);
+        answer->flags = pick(b, VSR_RESTART_STUCK | VSR_RESTART_LOST);
+        answer->reserved = 0;
+        answer->state = NULL;
+        if (b->mode == 1 || (b->mode == 2 && below(2) == 0)) {
+            struct vsr_log_state *state = NEW(struct vsr_log_state);
+
+            build_log_state(b, state, true);
+            answer->state = state;
+        }
+        message->number = 0;
+        message->body = answer;
         break;
     }
     case VSR_MSG_GET_STATE:
@@ -443,7 +484,7 @@ static struct vsr_message *build_message(struct builder *b, uint32_t type)
         struct vsr_state_chunk *chunk = NEW(struct vsr_state_chunk);
 
         build_nonce(b, &chunk->nonce);
-        build_log_state(b, &chunk->state);
+        build_log_state(b, &chunk->state, false);
         chunk->first = pick64(b);
         chunk->next = pick64(b);
         message->body = chunk;
@@ -478,10 +519,14 @@ static struct vsr_hard_state *build_hard_state(struct builder *b)
     hard->view = pick64(b);
     hard->last_normal_view = pick64(b);
     hard->committed = pick64(b);
+    hard->promised = pick64(b);
+    hard->survived = pick64(b);
     hard->epoch = build_epoch(b);
     hard->state = pick(b, VSR_HARD_RETIRED);
     hard->role = b->mode == 0 ? VSR_MEMBER_FULL : 1 + below(2);
-    hard->recovery_owed = pick(b, 1);
+    hard->recovery_owed = pick(b, VSR_OWED_STORE);
+    hard->origin = pick(b, UINT32_MAX - 1);
+    hard->partial = pick(b, 1);
     hard->reserved = 0;
     return hard;
 }
@@ -633,7 +678,9 @@ static bool same_log_state(const struct vsr_log_state *a,
            a->revision.sequence == b->revision.sequence && a->view == b->view &&
            a->last_normal_view == b->last_normal_view &&
            a->committed == b->committed && a->log_begin == b->log_begin &&
-           a->log_end == b->log_end && same_epoch(a->epoch, b->epoch) &&
+           a->log_end == b->log_end && a->survived == b->survived &&
+           a->origin == b->origin && a->partial == b->partial &&
+           same_epoch(a->epoch, b->epoch) &&
            same_entries(&a->entries, &b->entries) &&
            same_checkpoint(a->checkpoint, b->checkpoint);
 }
@@ -664,6 +711,23 @@ static bool same_message(const struct vsr_message *a,
         const struct vsr_recovery *y = b->body;
 
         return same_nonce(&x->nonce, &y->nonce) &&
+               same_log_state(x->state, y->state);
+    }
+    case VSR_MSG_RESTART_CALL: {
+        const struct vsr_restart_call *x = a->body;
+        const struct vsr_restart_call *y = b->body;
+
+        return same_nonce(&x->nonce, &y->nonce) && x->ballot == y->ballot &&
+               x->leader == y->leader && x->gone == y->gone &&
+               x->flags == y->flags && same_epoch(x->epoch, y->epoch);
+    }
+    case VSR_MSG_RESTART_ANSWER: {
+        const struct vsr_restart_answer *x = a->body;
+        const struct vsr_restart_answer *y = b->body;
+
+        return same_nonce(&x->nonce, &y->nonce) &&
+               same_nonce(&x->hold, &y->hold) && x->promised == y->promised &&
+               x->flags == y->flags && x->reserved == 0 && y->reserved == 0 &&
                same_log_state(x->state, y->state);
     }
     case VSR_MSG_GET_STATE:
@@ -709,7 +773,9 @@ static bool same_hard_state(const struct vsr_hard_state *a,
 {
     return a->view == b->view && a->last_normal_view == b->last_normal_view &&
            a->committed == b->committed && a->state == b->state &&
-           a->role == b->role && a->recovery_owed == b->recovery_owed &&
+           a->role == b->role && a->promised == b->promised &&
+           a->survived == b->survived && a->recovery_owed == b->recovery_owed &&
+           a->origin == b->origin && a->partial == b->partial &&
            a->reserved == 0 && b->reserved == 0 &&
            same_epoch(a->epoch, b->epoch);
 }
@@ -889,6 +955,14 @@ static void collect_ranges(struct ranges *ranges,
         }
         break;
     }
+    case VSR_MSG_RESTART_ANSWER: {
+        const struct vsr_restart_answer *answer = message->body;
+
+        if (answer->state != NULL) {
+            collect_log_state(ranges, answer->state, body);
+        }
+        break;
+    }
     case VSR_MSG_NEW_STATE:
     case VSR_MSG_LOG:
     case VSR_MSG_STATE_UNAVAILABLE: {
@@ -1054,7 +1128,7 @@ static void test_messages(void)
         for (int mode = 0; mode < 3; ++mode) {
             unsigned rounds = mode == 2 ? 6 : 1;
 
-            for (uint32_t type = 0; type <= VSR_MSG_READ_ACK; ++type) {
+            for (uint32_t type = 0; type <= VSR_MSG_RESTART_ANSWER; ++type) {
                 for (unsigned round = 0; round < rounds; ++round) {
                     struct builder b;
 
@@ -1121,7 +1195,7 @@ static void test_layout(void)
     /* The frame header: magic, version, kind, length, CRCs, reserved. */
     CHECK(memcmp(reference_frame, "FRM1", 4) == 0);
     CHECK(vsr_io_get_u32(reference_frame + 4) ==
-          (VSR_IO_WIRE_VERSION | (uint32_t)VSR_IO_FRAME_MESSAGE << 16));
+          (3u | (uint32_t)VSR_IO_FRAME_MESSAGE << 16));
     CHECK(vsr_io_get_u32(reference_frame + 8) == 80);
     CHECK(vsr_io_get_u32(reference_frame + 12) == digest_crc);
     CHECK(vsr_io_get_u32(reference_frame + 16) ==
@@ -1208,6 +1282,174 @@ static void test_layout(void)
     }
 }
 
+static void check_restart_layout(const struct vsr_message *message,
+                                 const struct vsr_limits *limits,
+                                 const unsigned char *expected, size_t size)
+{
+    uint32_t length;
+    uint32_t crc;
+
+    CHECK(vsr_io_codec_message_digest(message, limits, &length, &crc) ==
+          VSR_OK);
+    CHECK(length == size && crc == vsr_io_crc32c(0, expected, size));
+    CHECK(encode_reference(message, length, crc, reference_frame) == 24 + size);
+    CHECK(memcmp(reference_frame + 24, expected, size) == 0);
+    seed_corpus(5, expected, size); /* tests/fuzzy/frame's bare MESSAGE */
+    check_message(message, limits, true);
+}
+
+/* The version 3 fixed bodies and all restart fields at their wire offsets.
+ * The answer's protocol flags and its wire state-presence bit are separate. */
+static void test_restart_layout(void)
+{
+    const struct vsr_limits *limits = &limit_sets[1];
+    const struct vsr_member member = {19, VSR_MEMBER_FULL, 0};
+    const struct vsr_membership membership = {7, &member, 1, 0};
+    const struct vsr_epoch epoch = {&membership, NULL, 0, VSR_EPOCH_STEADY, 0};
+    const struct vsr_restart_call call = {.nonce = {{7, 8}, 9},
+                                          .ballot = VSR_VIEW_FIRST(4) + 1,
+                                          .leader = 19,
+                                          .epoch = &epoch,
+                                          .gone = 1,
+                                          .flags = VSR_RESTART_LOSSY};
+    struct vsr_restart_answer answer = {.nonce = {{7, 8}, 9},
+                                        .hold = {{10, 11}, 12},
+                                        .promised = VSR_VIEW_FIRST(4) + 5,
+                                        .flags = VSR_RESTART_STUCK |
+                                                 VSR_RESTART_LOST};
+    struct vsr_log_state state = {.revision = {{13, 14}, 15},
+                                  .view = VSR_VIEW_FIRST(3) + 17,
+                                  .last_normal_view = VSR_VIEW_FIRST(3) + 16,
+                                  .committed = 18,
+                                  .log_begin = 1,
+                                  .log_end = 19,
+                                  .survived = 11,
+                                  .origin = 2,
+                                  .partial = 1,
+                                  .epoch = &epoch};
+    struct vsr_message message = {.cluster = {1, 2},
+                                  .epoch = 7,
+                                  .view = VSR_VIEW_FIRST(3) + 17,
+                                  .from = 19,
+                                  .type = VSR_MSG_RESTART_CALL,
+                                  .body = &call};
+    const struct vsr_entry noop = {.type = VSR_REQUEST_NOOP};
+    enum {
+        envelope = 56,
+        call_header = 48,
+        answer_header = 64,
+        log_header = 88,
+        epoch_bytes = 16 + 16 + 16,
+        entries_header = 8,
+        answer_size = envelope + answer_header,
+        entries_at = answer_size + log_header + epoch_bytes,
+        offer_size = entries_at + entries_header,
+    };
+    unsigned char expected[offer_size + 56] = {0};
+    unsigned char epoch_wire[epoch_bytes] = {0};
+    unsigned char *body = expected + envelope;
+    unsigned char *log = expected + answer_size;
+    struct vsr_io_cursor cursor;
+    struct vsr_io_bump region;
+    struct vsr_message *decoded = NULL;
+    uint32_t length;
+    uint32_t crc;
+
+    vsr_io_put_u64(expected, 1);
+    vsr_io_put_u64(expected + 8, 2);
+    vsr_io_put_u64(expected + 16, 7);
+    vsr_io_put_u64(expected + 24, VSR_VIEW_FIRST(3) + 17);
+    vsr_io_put_u64(expected + 32, 19);
+    vsr_io_put_u32(expected + 40, VSR_MSG_RESTART_CALL);
+    vsr_io_put_u32(epoch_wire + 8, VSR_EPOCH_STEADY);
+    vsr_io_put_u64(epoch_wire + 16, 7);
+    vsr_io_put_u32(epoch_wire + 24, 1);
+    vsr_io_put_u64(epoch_wire + 32, 19);
+    vsr_io_put_u32(epoch_wire + 40, VSR_MEMBER_FULL);
+
+    vsr_io_put_u64(body, 7);
+    vsr_io_put_u64(body + 8, 8);
+    vsr_io_put_u64(body + 16, 9);
+    vsr_io_put_u64(body + 24, VSR_VIEW_FIRST(4) + 1);
+    vsr_io_put_u64(body + 32, 19);
+    vsr_io_put_u32(body + 40, 1);
+    vsr_io_put_u32(body + 44, VSR_RESTART_LOSSY);
+    memcpy(body + call_header, epoch_wire, epoch_bytes);
+    check_restart_layout(&message, limits, expected,
+                         envelope + call_header + epoch_bytes);
+    message.body = NULL;
+    CHECK(vsr_io_codec_message_digest(&message, limits, &length, &crc) ==
+          VSR_EINVAL);
+
+    message.type = VSR_MSG_RESTART_ANSWER;
+    message.body = &answer;
+    vsr_io_put_u32(expected + 40, VSR_MSG_RESTART_ANSWER);
+    memset(body + 24, 0, sizeof(expected) - envelope - 24);
+    vsr_io_put_u64(body + 24, 10);
+    vsr_io_put_u64(body + 32, 11);
+    vsr_io_put_u64(body + 40, 12);
+    vsr_io_put_u64(body + 48, VSR_VIEW_FIRST(4) + 5);
+    vsr_io_put_u32(body + 56, VSR_RESTART_STUCK | VSR_RESTART_LOST);
+    check_restart_layout(&message, limits, expected, answer_size);
+
+    answer.state = &state;
+    vsr_io_put_u32(body + 60, 1);
+    vsr_io_put_u64(log, 13);
+    vsr_io_put_u64(log + 8, 14);
+    vsr_io_put_u64(log + 16, 15);
+    vsr_io_put_u64(log + 24, VSR_VIEW_FIRST(3) + 17);
+    vsr_io_put_u64(log + 32, VSR_VIEW_FIRST(3) + 16);
+    vsr_io_put_u64(log + 40, 18);
+    vsr_io_put_u64(log + 48, 1);
+    vsr_io_put_u64(log + 56, 19);
+    vsr_io_put_u64(log + 64, 11);
+    vsr_io_put_u32(log + 72, 2);
+    vsr_io_put_u32(log + 76, 1);
+    memcpy(log + log_header, epoch_wire, epoch_bytes);
+    check_restart_layout(&message, limits, expected, offer_size);
+
+    /* A state flag without a body, a body without a state flag, or an
+     * unknown wire flag, including one alongside the known flag. */
+    region = make_region(limits);
+    vsr_io_cursor_init_one(&cursor, expected, answer_size);
+    CHECK(vsr_io_codec_decode_message(&cursor, limits, &region, &decoded) ==
+          VSR_EINVAL);
+    for (uint32_t flags = 0; flags <= 3; ++flags) {
+        if (flags == 1) {
+            continue;
+        }
+        vsr_io_put_u32(body + 60, flags);
+        region = make_region(limits);
+        /* Unknown bits must not be accepted even without trailing bytes. */
+        vsr_io_cursor_init_one(&cursor, expected,
+                               flags == 2 ? answer_size : offer_size);
+        CHECK(vsr_io_codec_decode_message(&cursor, limits, &region, &decoded) ==
+              VSR_EINVAL);
+    }
+    vsr_io_put_u32(body + 60, 1);
+    vsr_io_put_u32(log + 80, 2); /* unknown LOG_STATE presence bit */
+    region = make_region(limits);
+    vsr_io_cursor_init_one(&cursor, expected, offer_size);
+    CHECK(vsr_io_codec_decode_message(&cursor, limits, &region, &decoded) ==
+          VSR_EINVAL);
+    vsr_io_put_u32(log + 80, 0);
+
+    /* The offer must have an empty batch, even when a complete entry fits. */
+    vsr_io_put_u32(expected + entries_at, 1);
+    vsr_io_put_u32(expected + offer_size + 48, VSR_REQUEST_NOOP);
+    region = make_region(limits);
+    vsr_io_cursor_init_one(&cursor, expected, sizeof(expected));
+    CHECK(vsr_io_codec_decode_message(&cursor, limits, &region, &decoded) ==
+          VSR_EINVAL);
+    state.entries = (struct vsr_entries){&noop, 1, 0};
+    CHECK(vsr_io_codec_message_digest(&message, limits, &length, &crc) ==
+          VSR_EINVAL);
+    state.entries = (struct vsr_entries){0};
+    answer.reserved = 1;
+    CHECK(vsr_io_codec_message_digest(&message, limits, &length, &crc) ==
+          VSR_EINVAL);
+}
+
 /* Rejections of frame headers and the small fixed bodies. */
 static void test_frames(void)
 {
@@ -1245,7 +1487,7 @@ static void test_frames(void)
         CHECK(vsr_io_codec_get_frame(&cursor, 32, &frame) == VSR_EINVAL);
     }
     /* A valid CRC over a bad kind, version or length still fails. */
-    for (unsigned variant = 0; variant < 5; ++variant) {
+    for (unsigned variant = 0; variant < 6; ++variant) {
         unsigned char copy[24];
 
         memcpy(copy, bytes, 24);
@@ -1262,6 +1504,10 @@ static void test_frames(void)
             vsr_io_put_u32(copy + 4, 1u | 1u << 16);
             break;
         case 3:
+            /* Version 2 has no restart fields in LOG_STATE. */
+            vsr_io_put_u32(copy + 4, 2u | 1u << 16);
+            break;
+        case 4:
             vsr_io_put_u32(copy + 8, 36); /* not a multiple of 8 */
             break;
         default:
@@ -1679,8 +1925,6 @@ static void test_records(void)
     }
 }
 
-/* PAD, zero fill and foreign magic; the rejections of get_change and of
- * malformed transactions. */
 /* The bytes of a hard state (docs/design/io/store-format.md, "Segment
  * header"), and its reserved field, which neither side lets pass. */
 static void test_hard_state(void)
@@ -1689,8 +1933,17 @@ static void test_hard_state(void)
     const struct vsr_member member = {7, VSR_MEMBER_FULL, 0};
     const struct vsr_membership membership = {0, &member, 1, 0};
     const struct vsr_epoch epoch = {&membership, NULL, 0, VSR_EPOCH_STEADY, 0};
-    struct vsr_hard_state hard = {
-        3, 2, 9, &epoch, VSR_HARD_TRANSITIONING, VSR_MEMBER_WITNESS, 1, 0};
+    struct vsr_hard_state hard = {.view = VSR_VIEW_FIRST(3) + 3,
+                                  .last_normal_view = VSR_VIEW_FIRST(3) + 2,
+                                  .committed = 9,
+                                  .promised = VSR_VIEW_FIRST(4) + 7,
+                                  .survived = 8,
+                                  .epoch = &epoch,
+                                  .state = VSR_HARD_TRANSITIONING,
+                                  .role = VSR_MEMBER_WITNESS,
+                                  .recovery_owed = VSR_OWED_STORE,
+                                  .origin = 2,
+                                  .partial = 1};
     const struct vsr_change change = {VSR_STORE_HARD_STATE, 1, 0, &hard};
     const struct vsr_store store = {2, &change, 1, 0};
     unsigned char *bytes = reference_frame + 48 + 24;
@@ -1701,15 +1954,20 @@ static void test_hard_state(void)
 
     CHECK(vsr_io_codec_put_record(&store, 1, 1, 0, reference_frame,
                                   sizeof(reference_frame), &written) == VSR_OK);
-    /* 40 bytes, then the EPOCH: 16, its membership's 16 and one member's. */
-    CHECK(written == 48 + 24 + 40 + 16 + 16 + 16);
-    CHECK(vsr_io_get_u64(bytes) == 3 && vsr_io_get_u64(bytes + 8) == 2 &&
+    /* 64 bytes, then the EPOCH: 16, its membership's 16 and one member's. */
+    CHECK(written == 48 + 24 + 64 + 16 + 16 + 16);
+    CHECK(vsr_io_get_u64(bytes) == VSR_VIEW_FIRST(3) + 3 &&
+          vsr_io_get_u64(bytes + 8) == VSR_VIEW_FIRST(3) + 2 &&
           vsr_io_get_u64(bytes + 16) == 9 &&
-          vsr_io_get_u32(bytes + 24) == VSR_HARD_TRANSITIONING &&
-          vsr_io_get_u32(bytes + 28) == VSR_MEMBER_WITNESS &&
-          vsr_io_get_u32(bytes + 32) == 1 && vsr_io_get_u32(bytes + 36) == 0);
-    for (uint32_t owed = 0; owed < 2; ++owed) {
-        vsr_io_put_u32(bytes + 32, owed);
+          vsr_io_get_u64(bytes + 24) == VSR_VIEW_FIRST(4) + 7 &&
+          vsr_io_get_u64(bytes + 32) == 8 &&
+          vsr_io_get_u32(bytes + 40) == VSR_HARD_TRANSITIONING &&
+          vsr_io_get_u32(bytes + 44) == VSR_MEMBER_WITNESS &&
+          vsr_io_get_u32(bytes + 48) == VSR_OWED_STORE &&
+          vsr_io_get_u32(bytes + 52) == 2 && vsr_io_get_u32(bytes + 56) == 1 &&
+          vsr_io_get_u32(bytes + 60) == 0);
+    for (uint32_t owed = VSR_OWED_NONE; owed <= VSR_OWED_STORE; ++owed) {
+        vsr_io_put_u32(bytes + 48, owed);
         vsr_io_bump_init(&region, region_memory, REGION_BYTES);
         vsr_io_cursor_init_one(&cursor, bytes, written - 72);
         CHECK(vsr_io_codec_get_hard_state(&cursor, limits, &region, &decoded) ==
@@ -1718,7 +1976,7 @@ static void test_hard_state(void)
         hard.recovery_owed = owed;
         CHECK(same_hard_state(&hard, &decoded));
     }
-    vsr_io_put_u32(bytes + 36, 1);
+    vsr_io_put_u32(bytes + 60, 1);
     vsr_io_bump_init(&region, region_memory, REGION_BYTES);
     vsr_io_cursor_init_one(&cursor, bytes, written - 72);
     CHECK(vsr_io_codec_get_hard_state(&cursor, limits, &region, &decoded) ==
@@ -1727,6 +1985,8 @@ static void test_hard_state(void)
     CHECK(vsr_io_codec_record_bytes(&store, limits, &written) == VSR_EINVAL);
 }
 
+/* PAD, zero fill and foreign magic; the rejections of get_change and of
+ * malformed transactions. */
 static void test_scanning(void)
 {
     unsigned char bytes[64];
@@ -1894,11 +2154,12 @@ static void test_superblock(void)
                                         5, 4,           9,      123456,   0, 0};
     struct vsr_io_wire_superblock out;
     unsigned char block[4096];
+    static const uint32_t other_formats[] = {1, 2, 4};
 
     memset(block, 0xff, sizeof(block));
     vsr_io_codec_put_superblock(&in, block, sizeof(block));
     CHECK(vsr_io_codec_get_superblock(block, sizeof(block), &out) == VSR_OK);
-    CHECK(out.magic == VSR_IO_SUPERBLOCK_MAGIC && out.format == 2 &&
+    CHECK(out.magic == VSR_IO_SUPERBLOCK_MAGIC && out.format == 3 &&
           out.generation == 0x1111 && out.revision == 7 &&
           out.cluster_hi == 1 && out.cluster_lo == 2 && out.replica == 3 &&
           out.durability == VSR_DURABLE && out.block_bytes == 4096 &&
@@ -1930,7 +2191,12 @@ static void test_superblock(void)
     CHECK(vsr_io_codec_get_superblock(block, sizeof(block), &out) ==
           VSR_EINVAL);
     /* Another format is told by its CRC, whatever follows it. */
-    for (uint32_t format = 1; format <= 3; format += 2) {
+    for (size_t i = 0; i < sizeof(other_formats) / sizeof(other_formats[0]);
+         ++i) {
+        uint32_t format = other_formats[i];
+
+        vsr_io_codec_put_superblock(&in, block, 2048);
+        block[2047] = 1;
         vsr_io_put_u32(block + 4, format);
         CHECK(vsr_io_codec_get_superblock(block, sizeof(block), &out) ==
               VSR_EINVAL);
@@ -1992,7 +2258,7 @@ static void check_segment(const struct vsr_limits *limits, int mode,
     CHECK(vsr_io_codec_get_segment(reference_frame, header_bytes, limits,
                                    &region, &decoded, &identity, &hard,
                                    &checkpoint) == VSR_OK);
-    CHECK(decoded.magic == VSR_IO_SEGMENT_MAGIC && decoded.format == 2 &&
+    CHECK(decoded.magic == VSR_IO_SEGMENT_MAGIC && decoded.format == 3 &&
           decoded.generation == 0x2222 && decoded.segment == 3 &&
           decoded.length == written && decoded.run == 4 &&
           decoded.reserved == 0 &&
@@ -2057,9 +2323,9 @@ static void check_segment(const struct vsr_limits *limits, int mode,
     CHECK(vsr_io_codec_get_segment(reference_frame, written, limits, &region,
                                    &decoded, &identity, &hard,
                                    &checkpoint) == VSR_OK);
-    /* The format before this one, with a valid CRC. */
+    /* Format 2 had a shorter hard state; refuse it even with a valid CRC. */
     memcpy(random_frame, reference_frame, header_bytes);
-    vsr_io_put_u32(random_frame + 4, 1);
+    vsr_io_put_u32(random_frame + 4, 2);
     vsr_io_put_u32(random_frame + written - 4,
                    vsr_io_crc32c(0, random_frame, written - 4));
     vsr_io_bump_init(&region, region_memory, limit);
@@ -2363,13 +2629,13 @@ static void test_sizing(void)
         CHECK(record_limit % 8 == 0);
         /* Known values, so that a change of any shape shows. */
         if (set == 1) {
-            CHECK(frame_limit == 2935);
-            CHECK(record_limit == 4056);
-            CHECK(segment_limit == 1348);
+            CHECK(frame_limit == 2951);
+            CHECK(record_limit == 4080);
+            CHECK(segment_limit == 1372);
         } else if (set == 3) {
-            CHECK(frame_limit == 38743);
-            CHECK(record_limit == 78872);
-            CHECK(segment_limit == 3364);
+            CHECK(frame_limit == 38759);
+            CHECK(record_limit == 78896);
+            CHECK(segment_limit == 3388);
         }
         for (unsigned i = 0; i < 3; ++i) {
             struct builder b;
@@ -2572,16 +2838,16 @@ static void check_full_checkpoint(const struct vsr_checkpoint *checkpoint,
     CHECK(checkpoint->manifest.size == limits->manifest_bytes);
 }
 
-/* The largest frames of both bodies that hold entries decode within a
- * message region of exactly the computed size, at every alignment of its
- * start, and encode within the frame limit. Every entry is a RECONFIGURE of
- * VSR_MAX_MEMBERS members; the state chunk also holds an epoch of two such
- * memberships and a checkpoint with manifest_bytes of manifest. */
+/* The largest PREPARE, state chunk and restart answer graphs fit the frame
+ * limit and the computed message region at every alignment. Entries are
+ * full RECONFIGUREs, and both forms of log state hold a full epoch and a
+ * checkpoint with its own full epoch and manifest. */
 static void test_maximal_frames(void)
 {
     for (size_t set = 0; set < LIMIT_SETS; ++set) {
         const struct vsr_limits *limits = &limit_sets[set];
-        static const uint32_t types[2] = {VSR_MSG_PREPARE, VSR_MSG_NEW_STATE};
+        static const uint32_t types[] = {VSR_MSG_PREPARE, VSR_MSG_NEW_STATE,
+                                         VSR_MSG_RESTART_ANSWER};
         uint64_t frame_limit;
         size_t region_bytes;
         uint64_t entries_wire =
@@ -2590,7 +2856,7 @@ static void test_maximal_frames(void)
         CHECK(vsr_io_codec_frame_limit(limits, &frame_limit) == VSR_OK);
         CHECK(vsr_io_codec_message_region(limits, &region_bytes) == VSR_OK);
         CHECK(region_bytes + 8 <= REGION_BYTES);
-        for (unsigned i = 0; i < 2; ++i) {
+        for (size_t i = 0; i < sizeof(types) / sizeof(types[0]); ++i) {
             struct builder b;
             struct vsr_message *message;
             uint32_t length;
@@ -2604,7 +2870,7 @@ static void test_maximal_frames(void)
                   VSR_OK);
             total = encode_reference(message, length, crc, reference_frame);
             CHECK(total <= frame_limit);
-            if (i == 0) {
+            if (message->type == VSR_MSG_PREPARE) {
                 const struct vsr_prepare *prepare = message->body;
 
                 check_full_entries(&prepare->batch, limits);
@@ -2612,15 +2878,28 @@ static void test_maximal_frames(void)
                  * and membership. */
                 CHECK(length == 56 + 8 + 8 + entries_wire);
             } else {
-                const struct vsr_state_chunk *chunk = message->body;
+                const struct vsr_log_state *state;
+                uint64_t body_bytes;
 
-                check_full_epoch(chunk->state.epoch);
-                check_full_entries(&chunk->state.entries, limits);
-                check_full_checkpoint(chunk->state.checkpoint, limits);
-                /* Envelope, chunk, log state, epoch, ENTRIES header and
-                 * entries, checkpoint with its epoch and manifest. */
-                CHECK(length == 56 + 40 + 72 + (16 + 2 * 272) + 8 +
-                                    entries_wire + 32 + (16 + 2 * 272) + 8 +
+                if (message->type == VSR_MSG_RESTART_ANSWER) {
+                    const struct vsr_restart_answer *answer = message->body;
+
+                    state = answer->state;
+                    CHECK(state != NULL && state->entries.count == 0);
+                    body_bytes = 64;
+                } else {
+                    const struct vsr_state_chunk *chunk = message->body;
+
+                    state = &chunk->state;
+                    check_full_entries(&state->entries, limits);
+                    body_bytes = 40 + entries_wire;
+                }
+                check_full_epoch(state->epoch);
+                check_full_checkpoint(state->checkpoint, limits);
+                /* Envelope, body-specific bytes, LOG_STATE, EPOCH,
+                 * ENTRIES header, checkpoint with epoch and manifest. */
+                CHECK(length == 56 + body_bytes + 88 + (16 + 2 * 272) + 8 + 32 +
+                                    (16 + 2 * 272) + 8 +
                                     ((limits->manifest_bytes + 7) & ~7u));
             }
             for (unsigned offset = 0; offset < 8; ++offset) {
@@ -2773,7 +3052,7 @@ static void test_malformed(void)
     CHECK(vsr_io_codec_message_digest(&message, limits, &length, &crc) ==
           VSR_EINVAL);
     message.flags = 0;
-    message.type = VSR_MSG_READ_ACK + 1;
+    message.type = VSR_MSG_RESTART_ANSWER + 1;
     CHECK(vsr_io_codec_message_digest(&message, limits, &length, &crc) ==
           VSR_EINVAL);
     message.type = VSR_MSG_COMMIT;
@@ -2921,7 +3200,7 @@ static void test_differential(void)
         size_t region_bytes;
 
         CHECK(vsr_io_codec_message_region(limits, &region_bytes) == VSR_OK);
-        for (uint32_t type = 0; type <= VSR_MSG_READ_ACK; ++type) {
+        for (uint32_t type = 0; type <= VSR_MSG_RESTART_ANSWER; ++type) {
             for (unsigned round = 0; round < 4; ++round) {
                 struct builder b;
                 struct vsr_message *message;
@@ -3336,14 +3615,15 @@ int main(void)
     test_random_seed(&rng, 0x5eed, 7);
     test_bump();
     test_layout();
+    test_restart_layout();
     test_frames();
     test_malformed();
     test_sizing();
     test_maximal_frames();
     test_maximal_loads();
     test_messages();
-    test_records();
     test_hard_state();
+    test_records();
     test_scanning();
     test_superblock();
     test_segments();

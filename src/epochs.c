@@ -34,6 +34,7 @@ struct vsr_epochs {
      * while issued is set. */
     struct vsr_epoch record;
     uint64_t pending_peer;
+    uint64_t pending_view;
     uint64_t learner;
     uint64_t sequence;
     uint64_t peer;
@@ -220,7 +221,7 @@ static void settle(struct vsr *v)
     vsr_changed(v);
 }
 
-static void enter(struct vsr *v, const struct vsr_epoch *epoch)
+static void enter(struct vsr *v, const struct vsr_epoch *epoch, uint64_t view)
 {
     struct vsr_protocol *p = vsr_protocol(v);
     /* The boundary has been authenticated as committed, but local catch-up
@@ -230,8 +231,10 @@ static void enter(struct vsr *v, const struct vsr_epoch *epoch)
      * that already holds the complete history through the boundary then
      * installs directly, exactly as it would from NORMAL. */
     v->status.state = VSR_STATE_TRANSITIONING;
-    v->status.view = 0;
-    p->last_normal_view = 0;
+    const uint64_t latest = view > v->status.view ? view : v->status.view;
+    const uint32_t restart = VSR_VIEW_RESTART(latest);
+    v->status.view = VSR_VIEW_FIRST(restart);
+    p->last_normal_view = VSR_VIEW_FIRST(VSR_VIEW_RESTART(p->last_normal_view));
     vsr_transition_epoch_entered(v);
     vsr_protocol_configuration(v, epoch);
     p->epoch.phase = VSR_EPOCH_TRANSFERRING;
@@ -239,10 +242,11 @@ static void enter(struct vsr *v, const struct vsr_epoch *epoch)
     vsr_changed(v);
 }
 
-static void begin(struct vsr *v, const struct vsr_epoch *epoch, uint64_t peer)
+static void begin(struct vsr *v, const struct vsr_epoch *epoch, uint64_t peer,
+                  uint64_t view)
 {
     struct vsr_protocol *p = vsr_protocol(v);
-    enter(v, epoch);
+    enter(v, epoch, view);
     p->replay = v->status.role == VSR_MEMBER_FULL;
     if (peer != 0 && (member_role(&p->current, peer) == VSR_MEMBER_FULL ||
                       member_role(p->epoch.previous, peer) == VSR_MEMBER_FULL))
@@ -253,11 +257,11 @@ static void begin(struct vsr *v, const struct vsr_epoch *epoch, uint64_t peer)
 
 /* Records the epoch that left this replica out. It copies none of its history:
  * every record from here on says RETIRED, whatever the local commitment. */
-static void leave(struct vsr *v, const struct vsr_epoch *epoch)
+static void leave(struct vsr *v, const struct vsr_epoch *epoch, uint64_t view)
 {
     struct vsr_protocol *p = vsr_protocol(v);
     struct vsr_epochs *e = epochs(v);
-    enter(v, epoch);
+    enter(v, epoch, view);
     p->replay = false;
     p->hard_dirty = true;
     /* A replica without a store learned this with only its seed. */
@@ -307,7 +311,7 @@ void vsr_epochs_committed(struct vsr *v, const struct vsr_entry *entry)
     p->previous.members = p->previous_members;
     struct vsr_epoch epoch = {next, &p->previous, entry->op,
                               VSR_EPOCH_TRANSFERRING, 0};
-    begin(v, &epoch, 0);
+    begin(v, &epoch, 0, v->status.view);
 }
 
 bool vsr_epochs_ready(const struct vsr *v, uint64_t target)
@@ -513,12 +517,13 @@ int vsr_epochs_event(struct vsr *v, const struct vsr_event *event,
         e->pending_epoch.previous = &e->pending_previous;
         e->pending = &e->pending_epoch;
         e->pending_peer = message->from;
+        e->pending_view = message->view;
         e->stage = EPOCH_NEW_FENCE;
         v->status.state = VSR_STATE_RECOVERING;
         protect(v);
         vsr_changed(v);
     } else
-        begin(v, epoch, message->from);
+        begin(v, epoch, message->from, message->view);
     return VSR_OK;
 }
 
@@ -642,9 +647,9 @@ bool vsr_epochs_poll(struct vsr *v)
         uint64_t peer = e->pending_peer;
         e->pending = NULL;
         if (left_out(v, epoch))
-            leave(v, epoch);
+            leave(v, epoch, e->pending_view);
         else
-            begin(v, epoch, peer);
+            begin(v, epoch, peer, e->pending_view);
         return true;
     }
     if (e->stage == EPOCH_LEAVE) {

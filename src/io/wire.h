@@ -184,6 +184,9 @@ struct vsr_io_wire_log_state {
     uint64_t committed;
     uint64_t log_begin;
     uint64_t log_end;
+    uint64_t survived;
+    uint32_t origin;
+    uint32_t partial;
     uint32_t flags;
     uint32_t reserved;
 };
@@ -200,6 +203,9 @@ struct vsr_io_wire_log_state {
  *   START_EPOCH, NEW_EPOCH: EPOCH
  *   CHECKPOINT:         CHECKPOINT
  *   START_VIEW_CHANGE, READ_PROBE, READ_ACK: vsr_io_wire_nonce
+ *   RESTART_CALL:       vsr_io_wire_restart_call, then EPOCH
+ *   RESTART_ANSWER:     vsr_io_wire_restart_answer, then LOG_STATE when
+ *                       VSR_IO_WIRE_ANSWER_STATE is set
  */
 struct vsr_io_wire_prepare {
     uint64_t committed;
@@ -227,6 +233,24 @@ struct vsr_io_wire_state_chunk {
     struct vsr_io_wire_nonce nonce;
     uint64_t first;
     uint64_t next;
+};
+
+struct vsr_io_wire_restart_call {
+    struct vsr_io_wire_nonce nonce;
+    uint64_t ballot;
+    uint64_t leader;
+    uint32_t gone;
+    uint32_t flags; /* enum vsr_restart_flags */
+};
+
+#define VSR_IO_WIRE_ANSWER_STATE 1u
+
+struct vsr_io_wire_restart_answer {
+    struct vsr_io_wire_nonce nonce;
+    struct vsr_io_wire_nonce hold;
+    uint64_t promised;
+    uint32_t answer; /* enum vsr_restart_answer_flags */
+    uint32_t flags;  /* VSR_IO_WIRE_ANSWER_STATE */
 };
 
 /*
@@ -361,9 +385,13 @@ struct vsr_io_wire_hard_state {
     uint64_t view;
     uint64_t last_normal_view;
     uint64_t committed;
-    uint32_t state; /* enum vsr_hard_state_type */
-    uint32_t role;  /* enum vsr_member_role */
-    uint32_t recovery_owed;
+    uint64_t promised;
+    uint64_t survived;
+    uint32_t state;         /* enum vsr_hard_state_type */
+    uint32_t role;          /* enum vsr_member_role */
+    uint32_t recovery_owed; /* enum vsr_recovery_owed */
+    uint32_t origin;
+    uint32_t partial;
     uint32_t reserved;
 };
 
@@ -575,13 +603,17 @@ _Static_assert(sizeof(struct vsr_io_wire_entry) == 56, "entry header is 56");
 _Static_assert(sizeof(struct vsr_io_wire_entries) == 8, "entries header is 8");
 _Static_assert(sizeof(struct vsr_io_wire_nonce) == 24, "nonce is 24");
 _Static_assert(sizeof(struct vsr_io_wire_revision) == 24, "revision is 24");
-_Static_assert(sizeof(struct vsr_io_wire_log_state) == 72,
-               "log state header is 72");
+_Static_assert(sizeof(struct vsr_io_wire_log_state) == 88,
+               "log state header is 88");
 _Static_assert(sizeof(struct vsr_io_wire_prepare) == 8, "prepare is 8");
 _Static_assert(sizeof(struct vsr_io_wire_recovery) == 32, "recovery is 32");
 _Static_assert(sizeof(struct vsr_io_wire_fetch) == 80, "fetch is 80");
 _Static_assert(sizeof(struct vsr_io_wire_state_chunk) == 40,
                "state chunk header is 40");
+_Static_assert(sizeof(struct vsr_io_wire_restart_call) == 48,
+               "restart call header is 48");
+_Static_assert(sizeof(struct vsr_io_wire_restart_answer) == 64,
+               "restart answer header is 64");
 _Static_assert(sizeof(struct vsr_io_wire_stream_request) == 8,
                "stream request header is 8");
 _Static_assert(sizeof(struct vsr_io_wire_stream_chunk) == 16,
@@ -594,7 +626,7 @@ _Static_assert(sizeof(struct vsr_io_wire_superblock) == 104,
 _Static_assert(sizeof(struct vsr_io_wire_segment) == 80,
                "segment header is 80");
 _Static_assert(sizeof(struct vsr_io_wire_identity) == 32, "identity is 32");
-_Static_assert(sizeof(struct vsr_io_wire_hard_state) == 40, "hard state is 40");
+_Static_assert(sizeof(struct vsr_io_wire_hard_state) == 64, "hard state is 64");
 _Static_assert(sizeof(struct vsr_io_wire_record) == 48, "record header is 48");
 _Static_assert(sizeof(struct vsr_io_wire_pad) == 8, "pad is 8");
 _Static_assert(sizeof(struct vsr_io_wire_change) == 24, "change is 24");
@@ -613,8 +645,8 @@ _Static_assert(VSR_IO_WIRE_EPOCH_MAX == 560, "epoch maximum");
 _Static_assert(VSR_IO_WIRE_ENTRY_MAX == 328, "entry maximum");
 _Static_assert(VSR_IO_WIRE_CHECKPOINT_MAX == 600, "checkpoint maximum");
 _Static_assert(VSR_IO_WIRE_PREPARE_FIXED == 16, "prepare fixed part");
-_Static_assert(VSR_IO_WIRE_STATE_CHUNK_FIXED == 1287, "state chunk fixed part");
-_Static_assert(VSR_IO_WIRE_RECORD_FIXED == 2072, "record fixed part");
-_Static_assert(VSR_IO_WIRE_SEGMENT_FIXED == 1316, "segment fixed part");
+_Static_assert(VSR_IO_WIRE_STATE_CHUNK_FIXED == 1303, "state chunk fixed part");
+_Static_assert(VSR_IO_WIRE_RECORD_FIXED == 2096, "record fixed part");
+_Static_assert(VSR_IO_WIRE_SEGMENT_FIXED == 1340, "segment fixed part");
 
 #endif /* VSR_IO_WIRE_H */

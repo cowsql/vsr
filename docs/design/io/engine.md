@@ -173,7 +173,7 @@ a `struct vsr_event` plus the same.
   entry, so `op.data` points into the ring (invariant 13).
 
 Submission is local (decisions/no-client-facing-surface). REQUEST,
-CLIENT_QUERY, READ, CHECKPOINT and STOP go in under the caller's leases;
+CLIENT_QUERY, READ, RESTART, CHECKPOINT and STOP go in under the caller's leases;
 REPLY, READ_READY and RELEASE of those leases come out. A read is a local
 event: the caller submits READ with its barrier and its own cookie, gets
 READ_READY with the fence, evaluates at `fence.applied`, completes the op
@@ -368,7 +368,7 @@ Events are taken in order. The first refusal stops the call with
 | CORE COMPLETE of the engine's own INSTALL | the store takes it during the call; `EINVAL` with data, or when no such INSTALL is out |
 | CORE COMPLETE, STOP | the priority ring (`operations + 1`, so a caller within the core's contract never finds it full); a STOP also marks the replica stopping |
 | CORE REQUEST | `EINVAL` after a STOP, without data or with a zero client id; else queued, `AGAIN` when full. The core admits its client (decisions/core-admits-clients) |
-| CORE CLIENT_QUERY, READ, CHECKPOINT | `EINVAL` after a STOP; else queued, `AGAIN` when full |
+| CORE CLIENT_QUERY, READ, RESTART, CHECKPOINT | `EINVAL` after a STOP; else queued, `AGAIN` when full |
 | COMPLETE (rail) | by `vsr_io_streams_op_kind(id)`: SERVE to `vsr_io_streams_served`, DATA to `vsr_io_streams_data_done`, else `vsr_io_links_handshake_done`; a stale id is `EINVAL` (decisions/stream-handles-and-op-ids) |
 | STREAM_OPEN, STREAM_WRITE, STREAM_CLOSE | `EINVAL` for an OPEN or WRITE without data; else the stream module, whose status stops the call; no RELEASE follows these leases (decisions/stream-op-leases) |
 | any other kind | `EINVAL` |
@@ -466,7 +466,7 @@ core with them and TIME. Its RECOVERY LOAD opens the store
 (decisions/replica-life-cycle).
 
 A submitted STOP marks the replica stopping. From then on submit refuses
-its REQUEST, CLIENT_QUERY, READ and CHECKPOINT, and
+its REQUEST, CLIENT_QUERY, READ, RESTART and CHECKPOINT, and
 `vsr_io_engine_replica` no longer resolves it: inbound MESSAGEs are
 dropped and counted by the link module, and its files are not served.
 The caller's other events still queued meet the stopping core's refusal

@@ -104,6 +104,8 @@ uint64_t vsr_protocol_deadline(const struct vsr *v);
  * runtime calls it after every admitted event and every poll, so the flags are
  * current at each poll. */
 void vsr_protocol_waiting(struct vsr *v);
+/* Publish the restart number and surviving position of the local history. */
+void vsr_protocol_history_status(struct vsr *v);
 /* Release every protocol-owned lease/reference. Already issued effects drain. */
 void vsr_protocol_stop(struct vsr *v);
 
