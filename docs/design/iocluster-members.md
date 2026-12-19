@@ -197,7 +197,7 @@ about.
 A failed wait also prints the three configurations and the administrator's
 request. A seed that fails on a recorded defect is that record's: the ones a run
 meets are open/epoch-transfer-needs-normal-donor,
-open/discovery-sources-all-retired, open/seeded-recovery-never-installs and
+open/discovery-sources-all-retired and
 open/learner-cannot-prove-it-never-voted. A replica stuck outside the group
 (open/removed-donor-left-behind, open/removed-member-warms-as-learner) breaks no
 oracle: a learner that is never ready is cleared in the end.
@@ -224,6 +224,5 @@ one for each configuration in force that only that one refuses.
   group, CHECK_EPOCH, and a group below three members. The core's scheduler draws
   them (`tests/README.md`, flag `32`).
 - With other families' faults many seeds end in
-  open/epoch-transfer-needs-normal-donor: 2, 4, 5, 7 and 8 of seeds 1 to 8 under
-  profile 1727, and 61 of seeds 1 to 170 under profile 188, these told by the
-  members' final states alone.
+  open/epoch-transfer-needs-normal-donor: 2, 4, 5, 6 and 8 of seeds 1 to 8 under
+  profile 1727, told by the members' final states alone.
