@@ -141,7 +141,11 @@ caller.
 Under `VSR_REPLICATED` `safe_sequence` is the stored prefix, but stays below a record of
 `decisions/few-records-are-flushed` until `durable_sequence` has reached it. `sync_poll`
 issues a SYNC through that record. The four kinds are recognised in one place, where a hard
-state is issued (`hard_issue`), by comparison with the last one.
+state is issued (`hard_issue`), by comparison with the last one. The final old-epoch
+announcement of commitment (COMMIT, or a PREPARE carrying that commitment) waits for the
+full old primary's new descriptor and committed boundary to pass the existing new-epoch
+flush. It must be able to donate the full history through that boundary after reboot; a
+witness with a durable descriptor alone is not enough. This is not a fifth flush point.
 
 ## 7. Client library (`include/vsr-client.h`)
 
