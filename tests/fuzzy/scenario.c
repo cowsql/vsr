@@ -63,12 +63,14 @@ struct simulation {
     size_t reads_seen[MAX_NODES];
     uint64_t floor[MAX_NODES];     /* Commitment a restart must not lose. */
     uint64_t committed[MAX_NODES]; /* Last observation in this incarnation. */
-    bool unrecovered[MAX_NODES];   /* Restarted, recovery not yet finished. */
-    bool lost[MAX_NODES];          /* Durable, and without its disk since. */
-    bool late[MAX_NODES];          /* Its earlier runs' votes wait; see held. */
-    uint64_t skew[MAX_NODES];      /* How far its clock runs ahead of now. */
-    bool owes[MAX_NODES];          /* A quorum recovery; see owes_after. */
-    uint64_t behind[MAX_NODES];    /* The epoch a late learner that a proposal
+    uint32_t floor_restart[MAX_NODES];
+    uint32_t committed_restart[MAX_NODES];
+    bool unrecovered[MAX_NODES]; /* Restarted, recovery not yet finished. */
+    bool lost[MAX_NODES];        /* Durable, and without its disk since. */
+    bool late[MAX_NODES];        /* Its earlier runs' votes wait; see held. */
+    uint64_t skew[MAX_NODES];    /* How far its clock runs ahead of now. */
+    bool owes[MAX_NODES];        /* A quorum recovery; see owes_after. */
+    uint64_t behind[MAX_NODES];  /* The epoch a late learner that a proposal
                                       named has yet to reach, or 0. */
     bool was_member[MAX_NODES];
     bool named[MAX_NODES];        /* A configuration of this run named it. */
@@ -299,7 +301,10 @@ static void observe(struct simulation *s)
             s->owes[i] = false;
         if (settled(s, i, &current))
             s->owes[i] = false;
-        CHECK(current.committed >= s->committed[i]);
+        CHECK(current.restart >= s->committed_restart[i]);
+        if (current.restart == s->committed_restart[i])
+            CHECK(current.committed >= s->committed[i]);
+        s->committed_restart[i] = current.restart;
         s->committed[i] = current.committed;
         if (s->unrecovered[i]) {
             /* A replicated restart that learns a later epoch passes through
@@ -320,8 +325,11 @@ static void observe(struct simulation *s)
              * recovery restores at least what f + 1 other members knew
              * committed at the crash (see quorum_known). */
             if (group_member(&s->known, i + 1) != NULL &&
-                current.state != VSR_STATE_RETIRED)
-                CHECK(current.committed >= s->floor[i]);
+                current.state != VSR_STATE_RETIRED) {
+                CHECK(current.restart >= s->floor_restart[i]);
+                if (current.restart == s->floor_restart[i])
+                    CHECK(current.committed >= s->floor[i]);
+            }
         }
     }
 }
@@ -591,6 +599,7 @@ static void restart(struct simulation *s, uint32_t index)
     s->unrecovered[index] = true;
     s->named[index] = false; /* What its store says, it runs on again. */
     s->committed[index] = 0;
+    s->committed_restart[index] = 0;
     tick(s, index);
     s->crashed = -1;
     record(s, "restart", index, s->incarnation[index]);
@@ -609,7 +618,8 @@ static void restart(struct simulation *s, uint32_t index)
  * other members of the known group, alive and recovered, report committed.
  * mem_cluster_check separately keeps the committed entries of every
  * incarnation and compares them across nodes. */
-static uint64_t quorum_known(struct simulation *s, uint32_t index)
+static uint64_t quorum_known(struct simulation *s, uint32_t index,
+                             uint32_t number)
 {
     uint64_t values[MAX_NODES];
     uint32_t count = 0;
@@ -618,7 +628,9 @@ static uint64_t quorum_known(struct simulation *s, uint32_t index)
         if (i == index || !alive(s, i) || s->unrecovered[i] || s->owes[i] ||
             group_member(&s->known, i + 1) == NULL)
             continue;
-        values[count++] = state(s->nodes[i]).committed;
+        const struct vsr_status current = state(s->nodes[i]);
+        if (current.restart == number)
+            values[count++] = current.committed;
     }
     if (count < needed)
         return 0;
@@ -644,17 +656,24 @@ static void take_down(struct simulation *s, uint32_t index, bool lose)
     const bool durable = s->durability == VSR_DURABLE;
     const bool gone = s->lost[index];
     uint64_t floor = 0;
+    uint32_t number = state(node).restart;
     if (durable && !lose && !gone) {
         struct mem_store *store = mem_node_store(node);
         const struct vsr_recovered *recovered =
             mem_store_recovered(store, mem_store_durable(store));
-        if (recovered != NULL)
+        if (recovered != NULL) {
             floor = recovered->hard.committed;
+            number = VSR_VIEW_RESTART(recovered->hard.last_normal_view);
+        }
     } else if (!gone) {
-        floor = quorum_known(s, index);
+        floor = quorum_known(s, index, number);
     }
-    if (floor > s->floor[index] || (lose && !gone))
+    if (!gone && (number > s->floor_restart[index] ||
+                  (number == s->floor_restart[index] &&
+                   (floor > s->floor[index] || lose)))) {
+        s->floor_restart[index] = number;
         s->floor[index] = floor;
+    }
     mem_node_crash(node);
     if (lose) {
         mem_node_lose_disk(node);

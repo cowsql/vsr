@@ -8,7 +8,9 @@
 #include "io/engine.h"
 #include "io/errors.h"
 #include "lib/check.h"
+#include "lib/history.h"
 #include "lib/memory_cluster.h"
+#include "protocol.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -1022,6 +1024,13 @@ static int remove_entry(const char *path, const struct stat *st, int flag,
     return remove(path);
 }
 
+struct iow_histories {
+    struct iow_histories *next;
+    struct vsr_id cluster;
+    struct history_lineage lineage;
+    struct iow_history *numbers;
+};
+
 /* Destroys the state that a replica's iow.application created. */
 static void state_drop(struct iow_app *app)
 {
@@ -1053,6 +1062,17 @@ void iow_close(void)
         free(iow.images[i].bytes);
     }
     free(iow.images);
+    while (iow.histories != NULL) {
+        struct iow_histories *cluster = iow.histories;
+        iow.histories = cluster->next;
+        while (cluster->numbers != NULL) {
+            struct iow_history *number = cluster->numbers;
+            cluster->numbers = number->next;
+            free(number);
+        }
+        free(cluster->lineage.reports);
+        free(cluster);
+    }
     memset(&iow, 0, sizeof(iow));
 }
 
@@ -1615,58 +1635,187 @@ static struct iow_app *app_of(struct iow_node *n,
     return NULL;
 }
 
-static struct iow_history *history_of(const struct iow_app *app)
+static struct iow_histories *histories_find(struct vsr_id cluster)
 {
-    struct vsr_id cluster = app->options.core.cluster;
-
-    for (uint32_t i = 0; i < IOW_CLUSTERS; ++i) {
-        if (iow.history[i].used && id_equal(iow.history[i].cluster, cluster)) {
-            return &iow.history[i];
-        }
+    for (struct iow_histories *h = iow.histories; h != NULL; h = h->next) {
+        if (id_equal(h->cluster, cluster))
+            return h;
     }
-    for (uint32_t i = 0; i < IOW_CLUSTERS; ++i) {
-        if (!iow.history[i].used) {
-            iow.history[i].used = true;
-            iow.history[i].cluster = cluster;
-            return &iow.history[i];
-        }
-    }
-    CHECK(false);
     return NULL;
 }
 
-/* The request that `op` executes, as its first replica sees it. */
-static void history_request(struct iow_app *app, const struct vsr_entry *entry)
+static struct iow_history *history_find(const struct iow_histories *cluster,
+                                        uint32_t restart)
 {
-    struct iow_history *h = history_of(app);
+    for (struct iow_history *h = cluster->numbers; h != NULL; h = h->next) {
+        if (h->restart == restart)
+            return h;
+    }
+    return NULL;
+}
 
-    if (app->check_history && entry->op < IOW_HISTORY && !h->known[entry->op]) {
-        h->client[entry->op] = entry->request.client.lo;
-        h->number[entry->op] = entry->request.number;
+static bool same_reply_request(const struct iow_reply_record *a,
+                               const struct iow_reply_record *b)
+{
+    return id_equal(a->cluster, b->cluster) && id_equal(a->client, b->client) &&
+           a->number == b->number;
+}
+
+static void reply_agrees(const struct iow_histories *cluster,
+                         const struct iow_reply_record *a,
+                         const struct iow_reply_record *b)
+{
+    const uint64_t shared =
+        history_prefix(&cluster->lineage, a->restart, b->restart);
+    if (a->op > shared && b->op > shared)
+        return;
+    if (a->op != b->op || a->result != b->result) {
+        fprintf(stderr,
+                "request %" PRIu64 "/%" PRIu64 " replied op %" PRIu64
+                " result hash %" PRIx64 " in restart %" PRIu32
+                ", against op %" PRIu64 " result hash %" PRIx64
+                " in restart %" PRIu32 "\n",
+                a->client.lo, a->number, a->op, a->result, a->restart, b->op,
+                b->result, b->restart);
+        CHECK(false);
     }
 }
 
-/* The digest after `op` is the same on every replica that reaches it. */
-static void history_check(struct iow_app *app, uint64_t op, uint64_t digest)
+/* Compare the observations after an op, and fill any gaps in either copy.
+ * An INSTALL can supply a digest without the identity of the request. */
+static void history_copy(struct iow_history *a, struct iow_history *b,
+                         uint64_t op)
 {
-    struct iow_history *h = history_of(app);
-
-    if (!app->check_history || op >= IOW_HISTORY) {
-        return;
+    if (a->known[op] && b->known[op]) {
+        CHECK(a->digest[op] == b->digest[op]);
+    } else if (a->known[op]) {
+        b->known[op] = 1;
+        b->digest[op] = a->digest[op];
+    } else if (b->known[op]) {
+        a->known[op] = 1;
+        a->digest[op] = b->digest[op];
     }
-    if (h->known[op]) {
-        if (h->digest[op] != digest) {
-            fprintf(stderr,
-                    "node %u replica %" PRIu64 ": digest at op %" PRIu64
-                    " is %" PRIx64 ", the history says %" PRIx64 "\n",
-                    app->node->index, app->options.core.replica, op, digest,
-                    h->digest[op]);
-            CHECK(false);
+    if (a->request_known[op] && b->request_known[op]) {
+        CHECK(a->client[op] == b->client[op] && a->number[op] == b->number[op]);
+    } else if (a->request_known[op]) {
+        b->request_known[op] = 1;
+        b->client[op] = a->client[op];
+        b->number[op] = a->number[op];
+    } else if (b->request_known[op]) {
+        a->request_known[op] = 1;
+        a->client[op] = b->client[op];
+        a->number[op] = b->number[op];
+    }
+}
+
+static struct iow_history *history_of(const struct iow_app *app)
+{
+    const struct vsr_id id = app->options.core.cluster;
+    struct iow_histories *cluster = histories_find(id);
+    if (cluster == NULL) {
+        cluster = calloc(1, sizeof(*cluster));
+        CHECK(cluster != NULL);
+        cluster->cluster = id;
+        cluster->next = iow.histories;
+        iow.histories = cluster;
+    }
+    struct vsr_status status;
+    vsr_io_replica_status(app->replica, &status, NULL);
+    /* Origin comes from the hard state for this number, not from the
+     * current view or number - 1. A STORE issued by this step can still
+     * be waiting to be packed by the engine. */
+    const struct vsr_hard_state *hard = &app->replica->store.hard;
+    if (VSR_VIEW_RESTART(hard->last_normal_view) != status.restart) {
+        hard = &vsr_protocol_const(app->replica->core)->hard_issued;
+    }
+    const uint32_t origin = status.restart == 0 ? 0 : hard->origin;
+    if (status.restart != 0) {
+        CHECK(VSR_VIEW_RESTART(hard->last_normal_view) == status.restart);
+        CHECK(hard->survived == status.survived);
+    }
+    if (!history_report_add(
+            &cluster->lineage,
+            (struct history_report){status.restart, origin, status.survived}))
+        return history_find(cluster, status.restart);
+
+    struct iow_history *history = calloc(1, sizeof(*history));
+    CHECK(history != NULL);
+    history->restart = status.restart;
+    history->next = cluster->numbers;
+    cluster->numbers = history;
+    /* A first report may connect earlier observations made by isolated
+     * replicas in either order. The shared relation includes transitive
+     * links, so one pass fills all copies and detects all contradictions. */
+    for (struct iow_history *a = cluster->numbers; a != NULL; a = a->next) {
+        for (struct iow_history *b = a->next; b != NULL; b = b->next) {
+            const uint64_t through =
+                history_prefix(&cluster->lineage, a->restart, b->restart);
+            for (uint64_t op = 1; op <= through && op < IOW_HISTORY; op++)
+                history_copy(a, b, op);
         }
+    }
+    for (uint32_t i = 0; i < iow.replies_count; i++) {
+        const struct iow_reply_record *a = &iow.replies[i];
+        if (!id_equal(a->cluster, id))
+            continue;
+        for (uint32_t j = i + 1; j < iow.replies_count; j++) {
+            const struct iow_reply_record *b = &iow.replies[j];
+            if (same_reply_request(a, b))
+                reply_agrees(cluster, a, b);
+        }
+    }
+    return history;
+}
+
+/* The request an entry executes, and the digest after it, agree wherever the
+ * position is shared. On INSTALL only the digest is supplied. */
+static void history_check(struct iow_app *app, struct iow_history *h,
+                          uint64_t op, uint64_t digest,
+                          const struct vsr_entry *entry)
+{
+    if (!app->check_history || op >= IOW_HISTORY)
         return;
+    if (h->known[op] && h->digest[op] != digest) {
+        fprintf(stderr,
+                "node %u replica %" PRIu64 " restart %" PRIu32
+                ": digest at op %" PRIu64 " is %" PRIx64
+                ", the history says %" PRIx64 "\n",
+                app->node->index, app->options.core.replica, h->restart, op,
+                digest, h->digest[op]);
+        CHECK(false);
     }
     h->known[op] = 1;
     h->digest[op] = digest;
+    if (entry != NULL) {
+        if (h->request_known[op]) {
+            CHECK(h->client[op] == entry->request.client.lo);
+            CHECK(h->number[op] == entry->request.number);
+        }
+        h->request_known[op] = 1;
+        h->client[op] = entry->request.client.lo;
+        h->number[op] = entry->request.number;
+    }
+    const struct iow_histories *cluster =
+        histories_find(app->options.core.cluster);
+    for (struct iow_history *b = cluster->numbers; b != NULL; b = b->next) {
+        if (b != h &&
+            op <= history_prefix(&cluster->lineage, h->restart, b->restart))
+            history_copy(h, b, op);
+    }
+}
+
+/* An APPLY can continue an existing application across a change of number
+ * only if its prefix survived; otherwise INSTALL must have supplied a base. */
+static void application_history(struct iow_app *app, struct iow_history *h)
+{
+    if (app->application_restart == h->restart)
+        return;
+    const struct iow_histories *cluster =
+        histories_find(app->options.core.cluster);
+    CHECK(app->applied_op <= history_prefix(&cluster->lineage,
+                                            app->application_restart,
+                                            h->restart));
+    app->application_restart = h->restart;
 }
 
 static uint64_t fold_entry(uint64_t digest, const struct vsr_entry *entry)
@@ -1694,6 +1843,9 @@ static void complete_apply(struct iow_app *app, uint64_t id,
     const uint64_t limit = app->options.core.limits.result_bytes;
     const size_t capacity = limit < IOW_RESULT_MAX ? limit : IOW_RESULT_MAX;
 
+    struct iow_history *h = history_of(app);
+
+    application_history(app, h);
     CHECK(apply->batch.count <= 16);
     for (uint32_t i = 0; i < apply->batch.count; ++i) {
         const struct vsr_entry *entry = &apply->batch.entries[i];
@@ -1731,8 +1883,7 @@ static void complete_apply(struct iow_app *app, uint64_t id,
             value->data.size = length;
             value->data.count = 1;
         }
-        history_request(app, entry);
-        history_check(app, entry->op, app->digest);
+        history_check(app, h, entry->op, app->digest, entry);
     }
     slot->applied.results = apply->batch.count > 0 ? slot->values : NULL;
     slot->applied.count = apply->batch.count;
@@ -1744,7 +1895,7 @@ static void complete_apply(struct iow_app *app, uint64_t id,
 
 /* The digest application's result is the digest after the reply's op, the
  * same on every replica. */
-static void digest_check(const struct iow_app *app,
+static void digest_check(const struct iow_app *app, const struct iow_history *h,
                          const struct vsr_reply *reply)
 {
     const struct vsr_blob *blob = &reply->result.data;
@@ -1763,9 +1914,8 @@ static void digest_check(const struct iow_app *app,
         filled += take;
     }
     CHECK(filled == sizeof(bytes));
-    if (app->check_history && reply->op < IOW_HISTORY &&
-        history_of(app)->known[reply->op]) {
-        CHECK(history_of(app)->digest[reply->op] == get64(bytes));
+    if (app->check_history && reply->op < IOW_HISTORY && h->known[reply->op]) {
+        CHECK(h->digest[reply->op] == get64(bytes));
     }
 }
 
@@ -1775,47 +1925,36 @@ static void reply_check(const struct iow_app *app,
                         const struct vsr_reply *reply)
 {
     const struct vsr_value *value = &reply->result;
-    struct iow_reply_record *record = NULL;
-    uint64_t result;
+    if ((reply->flags & VSR_REPLY_EXECUTED) == 0)
+        return;
+    const struct iow_history *h = history_of(app);
+    if (app->application == NULL)
+        digest_check(app, h, reply);
 
-    if ((reply->flags & VSR_REPLY_EXECUTED) == 0) {
-        return;
-    }
-    if (app->application == NULL) {
-        digest_check(app, reply);
-    }
-    result = fnv(FNV_BASIS, &value->code, sizeof(value->code));
-    for (uint32_t i = 0; i < value->data.count; ++i) {
-        result =
-            fnv(result, value->data.spans[i].data, value->data.spans[i].size);
-    }
+    struct iow_reply_record record = {
+        .cluster = app->options.core.cluster,
+        .client = reply->request.client,
+        .number = reply->request.number,
+        .op = reply->op,
+        .result = fnv(FNV_BASIS, &value->code, sizeof(value->code)),
+        .restart = h->restart,
+    };
+    for (uint32_t i = 0; i < value->data.count; ++i)
+        record.result = fnv(record.result, value->data.spans[i].data,
+                            value->data.spans[i].size);
+    const struct iow_histories *cluster = histories_find(record.cluster);
+    bool known = false;
     for (uint32_t i = 0; i < iow.replies_count; ++i) {
-        if (id_equal(iow.replies[i].cluster, app->options.core.cluster) &&
-            id_equal(iow.replies[i].client, reply->request.client) &&
-            iow.replies[i].number == reply->request.number) {
-            record = &iow.replies[i];
-            break;
-        }
+        const struct iow_reply_record *earlier = &iow.replies[i];
+        if (!same_reply_request(&record, earlier))
+            continue;
+        reply_agrees(cluster, &record, earlier);
+        known |= record.restart == earlier->restart;
     }
-    if (record != NULL) {
-        if (record->op != reply->op || record->result != result) {
-            fprintf(stderr,
-                    "request %" PRIu64 "/%" PRIu64 " replied op %" PRIu64
-                    " result hash %" PRIx64 ", earlier op %" PRIu64
-                    " result hash %" PRIx64 "\n",
-                    reply->request.client.lo, reply->request.number, reply->op,
-                    result, record->op, record->result);
-            CHECK(false);
-        }
-        return;
+    if (!known) {
+        CHECK(iow.replies_count < sizeof(iow.replies) / sizeof(iow.replies[0]));
+        iow.replies[iow.replies_count++] = record;
     }
-    CHECK(iow.replies_count < sizeof(iow.replies) / sizeof(iow.replies[0]));
-    record = &iow.replies[iow.replies_count++];
-    record->cluster = app->options.core.cluster;
-    record->client = reply->request.client;
-    record->number = reply->request.number;
-    record->op = reply->op;
-    record->result = result;
 }
 
 static struct iow_snapshot *snapshot_find(struct iow_app *app, struct vsr_id id)
@@ -2106,6 +2245,7 @@ static void app_install(struct iow_app *app, const struct vsr_op *op)
 
     CHECK(task != NULL);
     app->installs++;
+    struct iow_history *h = history_of(app);
     if (task->checkpoint == NULL) {
         CHECK(task->op == 0);
         app->digest = 0;
@@ -2124,7 +2264,7 @@ static void app_install(struct iow_app *app, const struct vsr_op *op)
         }
         manifest_read(task->checkpoint, &digest, &at);
         CHECK(at == task->checkpoint->op);
-        history_check(app, at, digest);
+        history_check(app, h, at, digest, NULL);
         CHECK(image_held(app, task->checkpoint->id, at, "INSTALL")->digest ==
               digest);
         app->digest = digest;
@@ -2137,6 +2277,7 @@ static void app_install(struct iow_app *app, const struct vsr_op *op)
             app->application->install(app->state, image->bytes, image->size);
         }
     }
+    app->application_restart = h->restart;
     complete_op(app, op->id, VSR_IO_OK);
 }
 
@@ -2622,6 +2763,7 @@ static void app_op(struct iow_node *n, const struct vsr_io_op *op)
         app = app_of(n, op->replica);
         CHECK(app != NULL);
         app->status = *(const struct vsr_status *)op->op.data;
+        (void)history_of(app);
         app->statuses++;
         if (app->status.state == VSR_STATE_STOPPED) {
             app->stopped_statuses++;
@@ -3260,6 +3402,7 @@ struct iow_app *iow_attach_with(struct iow_node *n, uint32_t r)
     app->held_apply = 0;
     app->digest = 0;
     app->applied_op = 0;
+    app->application_restart = 0;
     app->commands = 0;
     app->check_history = true;
     /* A crash left a state at genesis. */
@@ -3561,30 +3704,31 @@ bool iow_group_applied(const struct iow_group *g, uint64_t op)
  * Checks and dumps
  * ---------------------------------------------------------------------- */
 
-bool iow_history_at(struct vsr_id cluster, uint64_t op, uint64_t *digest)
+const struct iow_history *iow_history(struct vsr_id cluster, uint32_t restart)
 {
-    for (uint32_t i = 0; i < IOW_CLUSTERS; ++i) {
-        const struct iow_history *h = &iow.history[i];
-
-        if (h->used && id_equal(h->cluster, cluster) && op < IOW_HISTORY &&
-            h->known[op]) {
-            *digest = h->digest[op];
-            return true;
-        }
-    }
-    return false;
+    const struct iow_histories *h = histories_find(cluster);
+    return h == NULL ? NULL : history_find(h, restart);
 }
 
-void iow_check_answers(const struct iow_group *g)
+bool iow_history_at(struct vsr_id cluster, uint32_t restart, uint64_t op,
+                    uint64_t *digest)
 {
-    const struct iow_history *h = history_of(g->apps[0]);
+    const struct iow_history *h = iow_history(cluster, restart);
+    if (h == NULL || op >= IOW_HISTORY || !h->known[op])
+        return false;
+    *digest = h->digest[op];
+    return true;
+}
+
+static uint64_t history_answers(const struct iow_histories *cluster,
+                                const struct iow_history *h)
+{
     uint64_t last[64] = {0};
     uint64_t end = 0;
 
-    for (uint64_t op = 0; op < IOW_HISTORY; ++op) {
+    for (uint64_t op = 1; op < IOW_HISTORY; ++op) {
         uint64_t client = h->client[op];
-
-        if (h->known[op] && client != 0) {
+        if (h->request_known[op] && client != 0) {
             CHECK(client < 64);
             CHECK(h->number[op] > last[client]);
             last[client] = h->number[op];
@@ -3592,20 +3736,32 @@ void iow_check_answers(const struct iow_group *g)
     }
     for (uint32_t i = 0; i < iow.replies_count; ++i) {
         const struct iow_reply_record *r = &iow.replies[i];
-
-        CHECK(r->op < IOW_HISTORY && h->known[r->op]);
+        if (!id_equal(r->cluster, cluster->cluster) ||
+            r->op > history_prefix(&cluster->lineage, h->restart, r->restart))
+            continue;
+        CHECK(r->op < IOW_HISTORY && h->known[r->op] &&
+              h->request_known[r->op]);
         CHECK(h->client[r->op] == r->client.lo);
         CHECK(h->number[r->op] == r->number);
         end = r->op > end ? r->op : end;
     }
+    return end;
+}
+
+void iow_check_answers(const struct iow_group *g)
+{
     for (uint32_t i = 0; i < g->count; ++i) {
         const struct iow_app *app = g->apps[i];
-
-        if (app != NULL && app->attached) {
-            CHECK(app->applied_op >= end && app->applied_op < IOW_HISTORY);
-            CHECK(app->applied_op == 0 ||
-                  h->digest[app->applied_op] == app->digest);
-        }
+        if (app == NULL || !app->attached)
+            continue;
+        const struct iow_history *h = history_of(app);
+        const struct iow_histories *cluster =
+            histories_find(app->options.core.cluster);
+        CHECK(app->applied_op >= history_answers(cluster, h));
+        CHECK(app->applied_op < IOW_HISTORY);
+        CHECK(app->applied_op == 0 ||
+              (h->known[app->applied_op] &&
+               h->digest[app->applied_op] == app->digest));
     }
 }
 

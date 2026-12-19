@@ -49,7 +49,8 @@
  *
  * Two isolated durable replicas replay hand-built stores (H9 and H10).
  * Their histories may diverge after S across restart numbers, but never
- * through S, nor at any op within the same number. */
+ * through S, nor at any op within the same number. A discarded request can
+ * also execute at a new op and with a different result. */
 
 enum { NODES = 3, LAST = 4 };
 enum { P, N, L }; /* P leads view 0 of both epochs. */
@@ -595,7 +596,7 @@ static void keep_refused(void)
 }
 
 static void seed_history(uint32_t index, uint32_t number, uint64_t survived,
-                         uint64_t different)
+                         uint64_t different, bool moved)
 {
     const struct vsr_membership seed = {0, members, NODES, 1};
     struct vsr_options options = mem_options(index + 1, &seed);
@@ -603,12 +604,12 @@ static void seed_history(uint32_t index, uint32_t number, uint64_t survived,
     const struct vsr_store_identity identity = {options.cluster, index + 1,
                                                 VSR_DURABLE, 0};
     const uint64_t view = VSR_VIEW_FIRST(number);
-    const struct vsr_hard_state initial = {.epoch = &epoch,
-                                           .state = VSR_HARD_NORMAL,
-                                           .role = VSR_MEMBER_FULL};
+    const uint32_t through = moved ? LAST + 1 : LAST;
+    const struct vsr_hard_state initial = {
+        .epoch = &epoch, .state = VSR_HARD_NORMAL, .role = VSR_MEMBER_FULL};
     const struct vsr_hard_state final = {.view = view,
                                          .last_normal_view = view,
-                                         .committed = LAST,
+                                         .committed = through,
                                          .survived = survived,
                                          .epoch = &epoch,
                                          .state = VSR_HARD_NORMAL,
@@ -616,20 +617,26 @@ static void seed_history(uint32_t index, uint32_t number, uint64_t survived,
     const struct vsr_span spans[] = {{"same", 4}, {"different", 9}};
     const struct vsr_blob bodies[] = {{&spans[0], 4, 1, 0},
                                       {&spans[1], 9, 1, 0}};
-    struct vsr_entry entries[LAST];
-    for (uint64_t op = 1; op <= LAST; op++) {
+    struct vsr_entry entries[LAST + 1];
+    for (uint64_t op = 1; op <= through; op++) {
         const bool changed = op == different;
-        entries[op - 1] = (struct vsr_entry){
-            op, 0, changed ? view : 0, {{changed ? 2 : 1, 1}, op},
-            VSR_REQUEST_COMMAND, 0, &bodies[changed]};
+        entries[op - 1] =
+            (struct vsr_entry){op,
+                               0,
+                               changed || op > LAST ? view : 0,
+                               {{changed ? 2 : 1, 1}, op > LAST ? LAST : op},
+                               VSR_REQUEST_COMMAND,
+                               0,
+                               &bodies[changed]};
     }
     const struct vsr_change first[] = {{VSR_STORE_IDENTITY, 1, 0, &identity},
                                        {VSR_STORE_HARD_STATE, 1, 0, &initial}};
-    const struct vsr_change second[] = {{VSR_STORE_APPEND, LAST, 1, entries},
+    const struct vsr_change second[] = {{VSR_STORE_APPEND, through, 1, entries},
                                         {VSR_STORE_HARD_STATE, 1, 0, &final}};
     const struct vsr_store tx1 = {1, first, 2, 0};
     const struct vsr_store tx2 = {2, second, 2, 0};
-    struct mem_node *node = g.nodes[index] = mem_cluster_add(g.cluster, &options);
+    struct mem_node *node = g.nodes[index] =
+        mem_cluster_add(g.cluster, &options);
     mem_node_crash(node);
     mem_node_seed_store(node, &tx1);
     mem_node_seed_store(node, &tx2);
@@ -638,7 +645,7 @@ static void seed_history(uint32_t index, uint32_t number, uint64_t survived,
     /* Run this replica alone without delivering any of its messages. */
     for (uint32_t k = 0; k < 100; k++) {
         const struct vsr_status s = status(index);
-        if (s.state == VSR_STATE_NORMAL && s.applied == LAST) {
+        if (s.state == VSR_STATE_NORMAL && s.applied == through) {
             CHECK(s.restart == number && s.survived == survived);
             return;
         }
@@ -651,16 +658,25 @@ static void seed_history(uint32_t index, uint32_t number, uint64_t survived,
     CHECK(false);
 }
 
-enum history_case { DIFFERENT_TAIL, DIFFERENT_PREFIX, SAME_RESTART, DIFFERENT_S };
+enum history_case {
+    DIFFERENT_TAIL,
+    MOVED_TAIL,
+    DIFFERENT_PREFIX,
+    SAME_RESTART,
+    DIFFERENT_S
+};
 
 static void restart_histories(uint64_t which)
 {
     memset(&g, 0, sizeof(g));
     g.cluster = mem_cluster_create();
     const bool same = which == SAME_RESTART || which == DIFFERENT_S;
-    seed_history(P, same ? 1 : 0, same ? 3 : 0, 0);
+    seed_history(P, same ? 1 : 0, same ? 3 : 0, 0, false);
     seed_history(N, 1, which == DIFFERENT_S ? 2 : 3,
-                 which == DIFFERENT_PREFIX ? 3 : which == DIFFERENT_S ? 0 : 4);
+                 which == DIFFERENT_PREFIX ? 3
+                 : which == DIFFERENT_S    ? 0
+                                           : 4,
+                 which == MOVED_TAIL);
     mem_cluster_check(g.cluster);
     mem_cluster_destroy(g.cluster);
 }
@@ -680,6 +696,7 @@ int main(void)
     kept_before_a_drop();
     keep_refused();
     restart_histories(DIFFERENT_TAIL);
+    restart_histories(MOVED_TAIL);
     expect_abort(restart_histories, DIFFERENT_PREFIX, "mem_entry_equal");
     expect_abort(restart_histories, SAME_RESTART, "mem_entry_equal");
     expect_abort(restart_histories, DIFFERENT_S, "survived");
