@@ -17,7 +17,9 @@ the repository cites it.
 ```
 
 `next_view` fails with `VSR_FAILURE_EXHAUSTED` where the next view would be of another
-number. A new epoch begins in `VSR_VIEW_FIRST(number)`; see section 5.
+number. On epoch entry `number` is the greater of the replica's restart number and the
+one in the view accompanying the epoch descriptor. The new view is `VSR_VIEW_FIRST(number)`;
+the last normal view keeps its own number, with count zero. See section 5 for status.
 
 ## 2. Stored and offered state (`include/vsr.h`)
 
