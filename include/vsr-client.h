@@ -45,16 +45,17 @@
  */
 
 #define VSR_CLIENT_API_VERSION 1u
-#define VSR_CLIENT_STATE_VERSION 1u /* Export format, see vsr_client_export. */
+#define VSR_CLIENT_STATE_VERSION 2u /* Export format, see vsr_client_export. */
 #define VSR_CLIENT_NO_LANE UINT32_MAX
 
 struct vsr_client;
 
 /*
  * Positive fixed capacities. members, at most VSR_MAX_MEMBERS, bounds the
- * copied membership; a reply carrying a larger one within the cap is still
- * interpreted but its membership is not copied (its epoch, view and primary
- * still are), and vsr_client_reply reports ELIMIT after filling the outcome.
+ * copied membership. A reply carrying a larger one within the cap is still
+ * interpreted, but its membership is not copied. If acted on, the reply can
+ * still update the topology and restart number, and vsr_client_reply
+ * reports ELIMIT with a valid outcome.
  * A membership above VSR_MAX_MEMBERS is malformed: EINVAL. seed, when
  * non-NULL, is copied as the initial topology hint with an unknown primary.
  * Backoff after BUSY is deterministic: backoff_ns doubled per consecutive BUSY
@@ -183,24 +184,30 @@ enum vsr_client_action {
 struct vsr_client_outcome {
     uint32_t action; /* enum vsr_client_action */
     uint32_t lane;
-    uint32_t status; /* FAILED: enum vsr_reply_status of the reply. */
-    uint32_t reserved;
-    uint64_t deadline_ns;              /* WAIT: when to call vsr_client_time. */
+    uint32_t status;      /* FAILED: enum vsr_reply_status of the reply. */
+    uint32_t restart;     /* Newly learned restart number, or zero. */
+    uint64_t deadline_ns; /* WAIT: when to call vsr_client_time. */
     struct vsr_client_attempt attempt; /* RETRY: the next attempt. */
 };
 
 /*
  * Interprets a reply for a lane. OK with EXECUTED completes the request and
- * raises the client's observed position to reply.op. NOT_PRIMARY records the
- * advertised primary and membership and yields RETRY there. NEW_EPOCH adopts
- * the returned membership and its epoch, then RETRY with the new routing
- * epoch. BUSY yields WAIT with the lane's backoff. INVALID, LIMIT and
+ * records (VSR_VIEW_RESTART(reply.view), reply.op) as an observed position.
+ * NOT_PRIMARY records the advertised primary and membership and yields
+ * RETRY there. NEW_EPOCH adopts the returned membership and its epoch,
+ * then RETRY with the new routing epoch. BUSY yields WAIT with the lane's backoff. INVALID, LIMIT and
  * STALE_REQUEST are FAILED; after STALE_REQUEST the lane's counter is behind
  * a number the cluster already saw, so the caller should close the lane and
  * open a fresh incarnation. A reply for another incarnation or number than
  * the pending one, or for a lane that is neither PENDING nor WAITING, is
  * IGNORE. CLIENT_STATE and CLIENT_UNKNOWN belong to vsr_client_queried;
- * TIMEOUT belongs to reads and is IGNORE here.
+ * TIMEOUT and RESTARTED belong to reads and are IGNORE here.
+ * Every reply acted on, including a retry, wait or failure, reports a
+ * newly learned restart number in outcome.restart if its view carries a
+ * greater one than the client knew. This means earlier writes may be gone.
+ * IGNORE and subsequent replies with that or an earlier number report zero.
+ * An earlier restart's op is not recorded, even if the client has yet to
+ * see a position in the latest restart.
  * A NOT_PRIMARY is weighed against what the client knows: one from an older
  * view than the client's does not move the primary. It yields WAIT for
  * backoff_ns when afterwards no primary is known, and IGNORE, left to the
@@ -244,9 +251,11 @@ uint64_t vsr_client_deadline(const struct vsr_client *client);
  * CLIENT_UNKNOWN reply: DONE if it reports the pending number as EXECUTED
  * (result in reply.result), FAILED with STALE_REQUEST if a later number is
  * known, otherwise RETRY-less IGNORE with the lane back to DETACHED, since a
- * query is local knowledge only and cannot prove the request never ran. A
- * caller that cannot supply the body and gets IGNORE must treat the outcome
- * as unknown, close nothing, and open a fresh incarnation for new work.
+ * query is local knowledge only and cannot prove the request never ran.
+ * DONE records the position and DONE and FAILED report a newly learned
+ * restart just as vsr_client_reply does. A caller that cannot supply the
+ * body and gets IGNORE must treat the outcome as unknown, close nothing,
+ * and open a fresh incarnation for new work.
  * resume and query return EINVAL unless the lane is DETACHED or QUERYING.
  */
 int vsr_client_resume(struct vsr_client *client, uint32_t lane,
@@ -263,11 +272,13 @@ int vsr_client_queried(struct vsr_client *client, uint32_t lane,
  * ---------------------------------------------------------------------- */
 
 struct vsr_client_status {
-    uint64_t epoch;   /* Routing epoch used for new requests. */
-    uint64_t primary; /* Advertised primary, or VSR_NO_REPLICA. */
-    uint64_t min_op;  /* Greatest position observed; see vsr_client_min_op. */
-    uint32_t lanes;   /* Open lanes. */
-    uint32_t busy;    /* Lanes not IDLE. */
+    uint64_t epoch;       /* Routing epoch used for new requests. */
+    uint64_t primary;     /* Advertised primary, or VSR_NO_REPLICA. */
+    uint64_t min_op;      /* Op of the greatest position observed. */
+    uint32_t restart;     /* Latest restart number known. */
+    uint32_t min_restart; /* Restart number under which min_op was seen. */
+    uint32_t lanes;       /* Open lanes. */
+    uint32_t busy;        /* Lanes not IDLE. */
     const struct vsr_membership *membership; /* Copy in the arena, or NULL;
                                                 borrowed until the next
                                                 mutating call. */
@@ -296,25 +307,37 @@ int vsr_client_learn(struct vsr_client *client,
  * bookkeeping supplies the barrier and the target. LINEARIZABLE targets the
  * primary (VSR_NO_REPLICA when unknown, in which case the caller must first
  * learn it, for example through any request's reply). CAUSAL targets full
- * members round-robin in ID order and sets min_op to the greatest position
- * this client has observed, which gives it read-your-writes and monotonic
- * reads but not linearizability across clients. deadline_ns is copied into
- * the barrier. After the node answers, feed the fence's applied position to
- * vsr_client_observe so later causal reads do not travel back in time.
+ * members round-robin in ID order and sets (restart, min_op) to the greatest
+ * position observed, comparing restart numbers before ops. This gives it
+ * read-your-writes and monotonic reads as long as that history survives, but
+ * not linearizability across clients. Learning a restart number alone does
+ * not replace the position. deadline_ns is copied into the barrier.
+ *
+ * After a successful read, pass the fence's view and applied position to
+ * vsr_client_observe. On VSR_REPLY_RESTARTED, inform the user that the
+ * requested position may be gone. Read again once an observation or a
+ * completed request gives a position in the new history, or explicitly
+ * retry with barrier.min_op set to zero to read without that dependency.
  */
 int vsr_client_read(struct vsr_client *client, uint32_t consistency,
                     uint64_t deadline_ns, struct vsr_read_barrier *barrier,
                     uint64_t *replica);
-void vsr_client_observe(struct vsr_client *client, uint64_t applied);
-/* Greatest of completed requests' op, observed applied positions and an
- * imported image's min_op. */
+/* Records an applied position under the fence's restart number, unless it
+ * is from an earlier restart than the client knows. Returns the new restart
+ * number if it is greater than the latest known, otherwise zero. A NULL
+ * client or a view or applied value of UINT64_MAX has no effect. */
+uint32_t vsr_client_observe(struct vsr_client *client, uint64_t view,
+                            uint64_t applied);
+/* Op of the greatest observed or imported (restart number, op) pair.
+ * Use status.min_restart for its restart number. */
 uint64_t vsr_client_min_op(const struct vsr_client *client);
 
 /* -------------------------------------------------------------------------
  * Persistence
  *
  * Export writes an opaque, versioned image of the bookkeeping: lanes with
- * incarnations, counters and pending identities, the topology, and min_op.
+ * incarnations, counters and pending identities, the topology, the latest
+ * restart number, and the (min_restart, min_op) position.
  * Pending bodies are not included; they are the caller's. Persisting this
  * image after every vsr_client_begin, and importing it on restart, is what
  * allows resuming an incarnation and resolving a request that was in flight
@@ -335,10 +358,11 @@ int vsr_client_export(const struct vsr_client *client, void *bytes, size_t size,
  * the image's lane indexes and enough members for its membership. Lanes with
  * a pending request come back DETACHED, at their exported lane indexes. The
  * image's topology replaces the client's unless the client already holds a
- * newer epoch; min_op is the greater of both. Returns OK, EINVAL for a
- * malformed or newer image (even one that would not fit either), ELIMIT when
- * capacities do not fit, EBUSY when lanes are open; on error nothing
- * changes. */
+ * newer epoch. The latest known restart number and the position pair each
+ * become the greater of the two, independently. Returns OK, EINVAL for a
+ * malformed image or any other version (even one that would not fit),
+ * ELIMIT when capacities do not fit, or EBUSY when lanes are open. On error
+ * nothing changes. */
 int vsr_client_import(struct vsr_client *client, const void *bytes,
                       size_t size);
 

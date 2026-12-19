@@ -38,6 +38,13 @@ An unknown primary is `VSR_NO_REPLICA`. A malformed request returns `VSR_EINVAL`
 and one over a configured limit, such as a body above `command_bytes`, returns
 `VSR_ELIMIT`, both unconsumed and without a reply.
 
+Every reply carries a view; `VSR_VIEW_RESTART(reply.view)` gives its restart
+number. The [client library](../include/vsr-client.h) reports a newly learned
+number in `outcome.restart` on any reply it acts on, not just `OK`. A notice
+means earlier writes may be lost, not that the reply supplied a position in the
+new history. The library keeps the observed position separately and orders it
+by restart number before op.
+
 `CLIENT_QUERY` is local observation and may reveal an uncommitted request that
 later disappears. `CLIENT_UNKNOWN` does not prove global absence. A client that
 keeps an incarnation must durably preserve its issued sequence and unresolved
@@ -87,3 +94,8 @@ Fences are serialized; each READY describes the exact captured boundary, not a
 promise that the live application will remain there after completion. Causal
 reads provide dependency ordering only when the caller propagates committed
 positions from this cluster. They do not establish cross-cluster causality.
+Pass `fence.view` and `fence.applied` to `vsr_client_observe` to record the
+position and detect any newly learned restart. Handle `RESTARTED` as a read
+rejection, not as a request reply: tell the user the requested position may be
+gone, then retry with a position from the new history or explicitly set
+`min_op` to zero to read without the old dependency.

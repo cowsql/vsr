@@ -8,6 +8,7 @@
 #include "vsr-client.h"
 
 #include <errno.h>
+#include <inttypes.h>
 #include <poll.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -22,6 +23,7 @@
  * A client: one transaction for each line of stdin, one answer for each on
  * stdout. vsr-client.h decides whom to ask, when to try again and when an answer
  * is final. This file connects, sends, receives and tells it the time.
+ * A group restart is a warning on stderr, not a transaction answer.
  *
  * A process is one client of the group: it draws an incarnation once and
  * numbers its transactions, so that the servers execute each of them once,
@@ -288,6 +290,12 @@ static const char *transact(struct client *c, const struct vsr_blob *command,
         if (receive_reply(c, reply, span, wake < deadline ? wake : deadline)) {
             /* What isn't an answer to this request changes nothing. */
             (void)vsr_client_reply(c->logic, c->lane, reply, now(), &outcome);
+            if (outcome.restart != 0) {
+                fprintf(stderr,
+                        "kv: group restarted (number %" PRIu32
+                        "); earlier writes may be lost\n",
+                        outcome.restart);
+            }
         } else if (now() >= deadline) {
             return "info timeout";
         } else {
