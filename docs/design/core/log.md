@@ -130,7 +130,15 @@ floor rises, one at a time.
 `last_normal_view`, `desired_commit`, the configuration, the role, whether the
 replica owes a quorum recovery (`vsr_transition_recovery_owed`), and a
 state mapped from the replica's state (VIEW_CHANGE; RECOVERING for
-RECOVERING and WARMING; TRANSITIONING; RETIRED; NORMAL otherwise). Any module
+RECOVERING and WARMING; TRANSITIONING; RETIRED; NORMAL otherwise). Every hard
+state is built there, whichever module stores it. Some changes are stored first
+and reach the status only once they are safe, and a record built from the status
+alone would undo them. So the modules that issue them add them to each record
+until then: `vsr_transition_issued` a transfer's NORMAL and the end of a quorum
+recovery, `vsr_epochs_issued` the phase of an epoch, with the role or the state
+that comes with it
+([decisions/hard-state-continues-the-last](../decisions/hard-state-continues-the-last.md)).
+Any module
 that changes one of these sets `hard_dirty`; `store_poll` writes the record,
 clamping its commitment to the log the same transaction leaves appended, and
 records the transaction as `hard_sequence`. `hard_dirty` stays set while the

@@ -2,7 +2,7 @@
 
 Covers: `src/checkpoint.c`, `src/checkpoint.h`
 Contract: `include/vsr.h`; docs/design/model.md "Storage and application state", "Membership and state availability"; docs/protocol.md "Checkpoints and immutable offers"; docs/vsr-api.md "Log and checkpoint transfer", "Application operations and failures"
-Tests: `tests/unit/inline_members.c`, `tests/integration/checkpoints.c`, `tests/integration/capture.c`, `tests/integration/snapshots.c`, `tests/integration/failures.c`, `tests/integration/lifecycle.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/recovery_coverage.c`, `tests/regression/transfer_anchor.c`, `tests/regression/trim_resend.c`, `tests/regression/witness_prefix.c`, `tests/regression/witness_stale_anchor.c`, `tests/regression/reply_restore.c`, `tests/regression/restore_client_load.c`, `tests/regression/restart_without_refill.c`, `tests/integration/full_log.c`
+Tests: `tests/unit/inline_members.c`, `tests/integration/checkpoints.c`, `tests/integration/capture.c`, `tests/integration/snapshots.c`, `tests/integration/failures.c`, `tests/integration/lifecycle.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/recovery_coverage.c`, `tests/regression/transfer_anchor.c`, `tests/regression/trim_resend.c`, `tests/regression/witness_prefix.c`, `tests/regression/witness_stale_anchor.c`, `tests/regression/reply_restore.c`, `tests/regression/restore_client_load.c`, `tests/regression/restart_without_refill.c`, `tests/regression/hard_state_continues.c`, `tests/integration/full_log.c`
 
 ## Purpose
 
@@ -294,6 +294,19 @@ client base current (`clients_stored`, `clients_sequence`). A witness then
 takes the witness role with `applied = 0` and finishes; a full replica goes
 on to INSTALL.
 
+The target role reaches the status only there, or when INSTALL completes. No
+other hard state is built meanwhile that could say the old one:
+
+- It differs from the status only when a witness is promoted, in a transfer or a
+  recovery of a `TRANSFERRING` epoch. Such a replica takes no PREPARE or COMMIT
+  and no call for a view, and it installs the epoch only after the transfer.
+- The fence of that epoch waits for the application, which the adoption holds.
+- A later epoch isn't entered directly: its boundary lies past the RESTORE's
+  commitment.
+
+The epoch's own `STEADY` record, which settles a role, excludes an adoption
+([epochs.md](epochs.md) "Reaching `STEADY`").
+
 INSTALL names the candidate's op, descriptor and lease and the publication
 sequence (`safe_sequence` when nothing had to be published), or op 0 and no
 descriptor at genesis. `install_poll` waits while
@@ -496,7 +509,8 @@ later are ignored.
 - **Epochs** ([epochs.md](epochs.md)). The epoch module sets the guard with
   `vsr_checkpoint_guard` while a donor obligation is outstanding and clears it
   at handoff; the guard stops every DROP but a lost image's, and a witness's
-  TRIM and anchor publication. The epoch boundary holds capture back until
+  TRIM and anchor publication. It asks `vsr_checkpoint_adopting` before it
+  records `STEADY`. The epoch boundary holds capture back until
   applied, and a new `current.epoch` resets coverage.
 - **Reads** ([reads.md](reads.md)). A read fence holds
   `application_busy`; capture waits for it, and INSTALL waits for any fence
@@ -583,8 +597,9 @@ later are ignored.
   `tests/regression/witness_prefix.c`,
   `tests/regression/witness_stale_anchor.c`,
   `tests/regression/reply_restore.c`,
-  `tests/regression/restore_client_load.c` and
-  `tests/regression/restart_without_refill.c`. Each header says what it pins.
+  `tests/regression/restore_client_load.c`,
+  `tests/regression/restart_without_refill.c` and
+  `tests/regression/hard_state_continues.c` (`steady_and_restore`). Each header says what it pins.
 
 ## Known limits
 

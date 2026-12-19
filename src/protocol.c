@@ -241,6 +241,10 @@ void vsr_protocol_hard(struct vsr *v, struct vsr_hard_state *h)
                                  v->status.role,
                                  vsr_transition_recovery_owed(v),
                                  0};
+    /* What memory doesn't have yet of the records already issued: without it
+     * this one would undo them (decisions/hard-state-continues-the-last). */
+    vsr_transition_issued(v, h);
+    vsr_epochs_issued(v, h);
 }
 
 struct vsr_log_slot *vsr_protocol_log_find(const struct vsr *v, uint64_t op)

@@ -2,7 +2,7 @@
 
 Covers: `src/transition.c`, `src/transition.h`
 Contract: `include/vsr.h`; docs/protocol.md "Authority and quorums", "Preparation and view change", "Restart and persistence", "Epoch handoff and witnesses", "Checkpoints and immutable offers"; docs/vsr-api.md "Log and checkpoint transfer"
-Tests: `tests/unit/inline_members.c`, `tests/integration/view_change_edges.c`, `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/lifecycle.c`, `tests/integration/transfer_audit.c`, `tests/integration/epochs.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/view_change_minimum.c`, `tests/regression/held_store_deadline.c`, `tests/regression/late_vote.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/admitted_recovery.c`, `tests/regression/seeded_recovery.c`, `tests/regression/witness_recovery.c`, `tests/regression/restart_without_refill.c`, `tests/regression/called_view.c`, `tests/regression/called_catchup.c`, `tests/regression/recovery_below_view.c`, `tests/regression/commit_before_start_view.c`, `tests/regression/stuck_disk.c`, `tests/regression/check_epoch_in_handoff.c`, `tests/integration/full_log.c`, `tests/fuzzy/cluster.c`
+Tests: `tests/unit/inline_members.c`, `tests/integration/view_change_edges.c`, `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/lifecycle.c`, `tests/integration/transfer_audit.c`, `tests/integration/epochs.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/view_change_minimum.c`, `tests/regression/held_store_deadline.c`, `tests/regression/late_vote.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/admitted_recovery.c`, `tests/regression/seeded_recovery.c`, `tests/regression/witness_recovery.c`, `tests/regression/restart_without_refill.c`, `tests/regression/called_view.c`, `tests/regression/called_catchup.c`, `tests/regression/recovery_below_view.c`, `tests/regression/commit_before_start_view.c`, `tests/regression/hard_state_continues.c`, `tests/regression/stuck_disk.c`, `tests/regression/check_epoch_in_handoff.c`, `tests/integration/full_log.c`, `tests/fuzzy/cluster.c`
 
 ## Purpose
 
@@ -149,8 +149,8 @@ per-member array and every descriptor it keeps is inline, sized by
   its view's primary sent, the discovery peer and the warm-up and epoch donor
   cursors, timers (`retry_at`, `election_at`, `warm_at`), whether the round
   waits before it asks anybody (`pausing`), the boot-restore
-  state, the old-epoch fence (a hard state and a `struct vsr_shape_epoch`
-  copy of the old epoch) and the flags `quorum_recovery`,
+  state, the sequence of the old-epoch fence's STORE and the flags
+  `quorum_recovery`,
   `uninitialized_hint`, `warmed`, `rebuilt` (an earlier round of the transfer
   under way has installed its checkpoint) and `redirect_pending`.
 
@@ -329,8 +329,10 @@ The epoch module drives the handoff (see [epochs.md](epochs.md)). It calls:
   boundary is past local commitment, persist the old epoch as a RECOVERING
   hard state once no store, application or result is in flight. It sets
   the state RECOVERING on its first call, before that store, and returns
-  true once the store is safe. The record holds the old epoch, copied into
-  `old_epoch`, and `stable_commit` as commitment. A hinted replica with
+  true once the store is safe. The record holds the old epoch, in the last
+  phase that was recorded for it, and `stable_commit` as commitment. One of a
+  removed donor whose RETIRED record isn't taken up yet stays RETIRED. A hinted
+  replica with
   nothing stored needs no fence; that call clears the hint.
 - `vsr_transition_epoch_entered`: entering an epoch ends the round
   (invariant 12), clears the round's timers and highest view, and consumes
@@ -370,6 +372,11 @@ The epoch module drives the handoff (see [epochs.md](epochs.md)). It calls:
   record's commitment is recorded TRANSITIONING.
 - `vsr_transition_recovery_owed`: `quorum_recovery`, which
   `vsr_protocol_hard` records in every hard state.
+- `vsr_transition_issued`: adds to a hard state what this module's NORMAL record
+  says, from its STORE until the replica enters NORMAL (`TARGET_NORMAL`): the
+  state, and no owed recovery if the record ends one. A new round ends it, and
+  so does, for the state, a later epoch's descriptor that waits for the fence
+  (decisions/hard-state-continues-the-last).
 
 A transfer for an epoch, or a recovery inside a TRANSFERRING epoch, ends at
 replay with the state TRANSITIONING and no round; the epoch module then
@@ -396,7 +403,7 @@ from `hard_dirty`, unless the last record issued says the same
 | `append_chunk` | TRUNCATE at the first differing op, when it replaces entries; APPEND, unless there is room for none | commitment held in `[stable_commit, last op]`, through `vsr_transition_hard` |
 | `fetch_phase`, at the selected end | TRUNCATE at the selected log end | the selected commitment raised to the floor, through `vsr_transition_hard` |
 | `replay_phase` | none | NORMAL, `last_normal_view = view`, commitment `stable_commit`; `recovery_owed` 0 after a quorum recovery |
-| `vsr_transition_epoch_fence` | none | RECOVERING in the old epoch, commitment `stable_commit` |
+| `vsr_transition_epoch_fence` | none | RECOVERING in the old epoch, or RETIRED if the last record said so, commitment `stable_commit` |
 
 Each message's header carries the cluster, the replica's epoch, view and
 ID. Message bodies are those of docs/vsr-api.md.
@@ -447,8 +454,10 @@ ID. Message bodies are those of docs/vsr-api.md.
   and `vsr_transition_capture_allowed` before a capture for lack of room, which
   this module waits for with `vsr_checkpoint_relief`.
 - **Epochs** (`src/epochs.c`, [epochs.md](epochs.md)): the hooks above, and
-  `vsr_epochs_apply_allowed` for an entry that stops a replay without room, and
-  `vsr_epochs_discovered` when a discovery starts a member's quorum recovery.
+  `vsr_epochs_apply_allowed` for an entry that stops a replay without room,
+  `vsr_epochs_waiting` before a NORMAL record, `vsr_epochs_settling` before an
+  adoption, and `vsr_epochs_discovered` when a discovery starts a member's quorum
+  recovery.
   The epoch module handles a later epoch's messages before this one sees
   them.
 
@@ -588,6 +597,10 @@ ID. Message bodies are those of docs/vsr-api.md.
   fails nobody: a catch-up goes on and completes, a NORMAL member acknowledges
   what it holds; one whose log ends with the entry at the floor is taken; and
   invariant 2: a later view's log that lacks that entry fails the replica),
+  `hard_state_continues` (a hard state built while the NORMAL record isn't taken
+  up says NORMAL, and no owed recovery if that record ended one; a later view or a
+  waiting descriptor ends it; a transfer's RESTORE doesn't undo the role that
+  STEADY settles),
   `stuck_disk` (invariant 15: a stuck primary is replaced, stuck backups
   elect no one until their STOREs complete, and no stuck member calls or
   votes),

@@ -361,6 +361,11 @@ bool vsr_checkpoint_busy(const struct vsr *v)
     return checkpoint != NULL && checkpoint->stage != CHECKPOINT_IDLE;
 }
 
+bool vsr_checkpoint_adopting(const struct vsr *v)
+{
+    return const_state(v)->adopting;
+}
+
 int vsr_checkpoint_adoption_status(const struct vsr *v)
 {
     return const_state(v)->adoption_status;

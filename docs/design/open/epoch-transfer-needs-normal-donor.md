@@ -7,7 +7,7 @@ Replay: `./tests/fuzzy/cluster 420 1 600 quiet 160`, which fails S6. The
 schedule has no crash.
 Replay: `./tests/fuzzy/cluster_late_membership 2421 1 600 quiet 160`, which
 fails S6 under `VSR_REPLICATED`: the installed members stay in VIEW_CHANGE
-(view 101) and the others TRANSFERRING in epoch 2.
+(view 1) and the others TRANSFERRING in epoch 2.
 Replay: `./tests/fuzzy/iocluster 3 1 200 quiet 36`, which fails I6: of four
 members, two that installed epoch 6 stay in VIEW_CHANGE in view 1, one stays
 TRANSFERRING, and the fourth, which crashed under `VSR_REPLICATED`, finds no

@@ -110,6 +110,7 @@ REGRESSION_TESTS = tests/regression/trim_resend \
   tests/regression/covered_request_route \
   tests/regression/limit_from_deposed_primary \
   tests/regression/fence_before_normal tests/regression/called_catchup \
+  tests/regression/hard_state_continues \
   tests/regression/recovery_below_view \
   tests/regression/commit_before_start_view \
   tests/regression/seeded_recovery tests/regression/demoted_before_installed
@@ -442,6 +443,11 @@ tests_regression_fence_before_normal_SOURCES = \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
 tests_regression_fence_before_normal_LDADD = $(LIBVSR)
+tests_regression_hard_state_continues_SOURCES = \
+  tests/regression/hard_state_continues.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_hard_state_continues_LDADD = $(LIBVSR)
 tests_regression_boundary_from_view_change_SOURCES = \
   tests/regression/boundary_from_view_change.c \
   tests/lib/memory.c tests/lib/memory.h \
@@ -514,8 +520,8 @@ tests_fuzzy_cluster_late_votes_SOURCES = $(tests_fuzzy_cluster_SOURCES)
 tests_fuzzy_cluster_late_votes_CPPFLAGS = $(AM_CPPFLAGS) \
   -DCLUSTER_DEFAULT_COUNT=16 -DCLUSTER_DEFAULT_PROFILE=128
 tests_fuzzy_cluster_late_votes_LDADD = $(LIBVSR)
-# Two seeds of 32+128 in a row that reach no open problem; 2421, before them,
-# reaches one. Seed 2422 fails if an admitted member that lost its disk may
+# Two seeds of 32+128 in a row that reach no open problem; many others do, 2421
+# among them. Seed 2422 fails if an admitted member that lost its disk may
 # forget that it owes a recovery.
 tests_fuzzy_cluster_late_membership_SOURCES = $(tests_fuzzy_cluster_SOURCES)
 tests_fuzzy_cluster_late_membership_CPPFLAGS = $(AM_CPPFLAGS) \
