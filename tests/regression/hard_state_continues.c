@@ -567,11 +567,10 @@ static void installed_then_offer(uint32_t durability)
     release(&s);
     while (mem_cluster_messages(s.cluster) != 0)
         mem_cluster_drop(s.cluster, 0);
-    const struct mem_store *store = mem_node_store(s.nodes[THIRD]);
-    for (unsigned i = 0; (durability == VSR_DURABLE
-                              ? mem_store_durable(store)
-                              : mem_store_readable(store)) < installed.sequence;
-         i++) {
+    /* INSTALLED waits for a SYNC completion under either policy. Stop before
+     * the poll that takes the safe record into memory. */
+    for (unsigned i = 0;
+         status(&s, THIRD).durable_sequence < installed.sequence; i++) {
         CHECK(i < 64);
         if (!complete(&s, THIRD))
             (void)step(&s, THIRD);

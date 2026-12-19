@@ -367,7 +367,7 @@ static void install_from_view_change(uint32_t durability, uint64_t view)
  * without the donor's log. */
 static void crash_in_transfer(void)
 {
-    uint64_t resumed = 0, transferred = 0;
+    uint64_t resumed = 0, transferred = 0, fenced = 0;
     for (uint64_t at = 1;; at++) {
         struct world w;
         (void)strand(&w, VSR_DURABLE, 1);
@@ -385,13 +385,11 @@ static void crash_in_transfer(void)
             mem_cluster_destroy(w.cluster);
             break;
         }
-        /* The fence of epoch 0 is a RECOVERING record: a member that crashes
-         * before it has stored anything for epoch 1 owes a quorum recovery,
-         * which two members that aren't NORMAL can't give it. */
-        if (stored(&w, LATE)->hard.state == VSR_HARD_RECOVERING) {
-            mem_cluster_destroy(w.cluster);
-            continue;
-        }
+        /* Also cut after the old fence and before the new descriptor. The
+         * member is still fenced in the old epoch but owes nothing in the
+         * new one, so two other NORMAL members are not required. */
+        if (stored(&w, LATE)->hard.state == VSR_HARD_RECOVERING)
+            fenced++;
         const bool before = !w.arrival.seen;
         CHECK(mem_node_restart(w.nodes[LATE], (struct vsr_id){LATE, 2}) ==
               VSR_OK);
@@ -409,7 +407,7 @@ static void crash_in_transfer(void)
         else
             transferred++;
     }
-    CHECK(resumed != 0 && transferred != 0);
+    CHECK(resumed != 0 && transferred != 0 && fenced != 0);
 }
 
 /* The first donor, member 1, is NORMAL and knows everything to be committed.

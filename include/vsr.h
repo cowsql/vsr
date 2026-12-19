@@ -100,7 +100,7 @@ enum vsr_io_status {
 
 enum vsr_durability {
     VSR_DURABLE,   /* Persist safety state before relying on it. */
-    VSR_REPLICATED /* VR recovery quorum required after restart. */
+    VSR_REPLICATED /* Ordinary writes need no SYNC; epoch handoff fences do. */
 };
 
 enum vsr_member_role {
@@ -367,7 +367,9 @@ struct vsr_prepare {
  * committed and log_begin <= checkpoint.op+1 <= log_end. log_begin > 1
  * requires a checkpoint. At genesis log_begin=log_end=1, committed=0.
  * A witness's checkpoint is a remote anchor, not evidence of local ownership.
- * survived, origin and partial are those of struct vsr_hard_state.
+ * survived, origin and partial normally describe the stored history. A
+ * recovering INSTALLED replica may instead offer just the epoch boundary
+ * prefix, marked partial, for epoch installation only.
  */
 struct vsr_log_state {
     struct vsr_revision revision;
@@ -459,8 +461,8 @@ enum vsr_hard_state_type {
  * state, or some of it, and votes in a group with f > 0 only once it has paid. */
 enum vsr_recovery_owed {
     VSR_OWED_NONE,
-    VSR_OWED_RESTART, /* A restart of a replicated store that is there. */
-    VSR_OWED_STORE    /* The store was missing or set aside at a start. */
+    VSR_OWED_RESTART, /* Recovery debt for the stored epoch only. */
+    VSR_OWED_STORE    /* Lost-store debt, retained across epochs until paid. */
 };
 
 /*
@@ -786,11 +788,11 @@ enum vsr_op_type {
  * DROP: releases the named local snapshot, after the adapter's own readers drain.
  *        The core emits DROP only when its recovery/transfer obligations permit.
  *        From store revision task.sequence on, the store no longer needs the
- *        snapshot. That revision is durable under VSR_DURABLE, but only readable
- *        under VSR_REPLICATED: delete the snapshot once it is on media, since a
- *        crash can bring back an earlier revision that names it. No revision
- *        names one that this run captured or transferred and whose SYNC ended
- *        RETRY: delete it at once.
+ *        snapshot. That revision is durable under VSR_DURABLE; under
+ *        VSR_REPLICATED it need not be. Delete the snapshot only once the
+ *        revision is on media, since a crash can bring back an earlier
+ *        revision that names it. No revision names one that this run captured
+ *        or transferred and whose SYNC ended RETRY: delete it at once.
  * On witnesses, PUBLISH may record a remote recovery anchor without a local
  * snapshot; no SYNC/INSTALL/DROP snapshot operation is issued for that anchor.
  * Such publication/trimming requires retained full-member checkpoint coverage.
@@ -841,11 +843,12 @@ struct vsr_update {
  * A replica that may have voted in any group restarts with RECOVER, whatever its
  * seed, and never with JOIN: the core believes that a JOIN replica never voted,
  * and a false JOIN can lose a write that a client was told is OK. RECOVER with
- * an empty store, or with any store under VSR_REPLICATED, owes a quorum
- * recovery: in the first group that names the replica and has f > 0, it votes
- * only after n - f other members have answered it. A learner can settle that debt
- * before any group names it (docs/vsr-api.md "Initialization"), and then owes
- * nothing there.
+ * no usable store owes quorum recovery. In the first epoch that names the
+ * replica and has f > 0, it votes only after n - f other members have answered,
+ * unless it has settled the debt as a learner (docs/vsr-api.md
+ * "Initialization"). An intact VSR_REPLICATED store incurs restart debt only
+ * in its recorded epoch, if the current group names the replica and the phase
+ * is INSTALLED or STEADY. Any outstanding lost-store debt still applies.
  */
 enum vsr_start_mode {
     VSR_START_NEW,     /* Explicit new cluster, never lost-state reset. */
@@ -973,7 +976,8 @@ struct vsr_status {
     uint64_t applied; /* 0 for witnesses. */
     uint64_t
         stored_sequence; /* Contiguous successfully completed STORE prefix. */
-    uint64_t durable_sequence; /* Completed SYNC prefix, <= stored_sequence. */
+    uint64_t durable_sequence; /* Recovered or SYNC-confirmed prefix,
+                                  <= stored_sequence. */
     uint64_t checkpoint_op; /* Published recovery anchor (remote on witness). */
     uint64_t transition_op;
     uint64_t survived; /* Survived position of the last restart of the group;
@@ -1011,9 +1015,10 @@ int vsr_layout(const struct vsr_options *options, struct vsr_layout *layout);
  * A zero-event step starts boot operations; TIME establishes the clock origin.
  * All participants use the same durability policy, immutable across epochs.
  * NEW requires an empty store and a common epoch-0 seed configuration. RECOVER
- * loads metadata/log lazily; missing/stale state requires quorum recovery,
- * never bootstrap. JOIN cannot vote or execute as primary before admission, and
- * is only for a replica that never voted in any group (enum vsr_start_mode).
+ * loads metadata/log lazily; missing state requires quorum recovery, never
+ * bootstrap. With an intact store recovery depends on the recorded state and
+ * durability policy. JOIN cannot vote or execute as primary before admission,
+ * and is only for a replica that never voted in any group (enum vsr_start_mode).
  * NEW requires replica in seed; JOIN requires it absent. Only one live instance
  * may use a replica identity/store. NEW/JOIN require an empty store verified by
  * LOAD_RECOVERY; missing store returns NOT_FOUND, not an invented recovered row.

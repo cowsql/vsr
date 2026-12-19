@@ -1030,11 +1030,12 @@ int vsr_io_slab_release(struct vsr_io *io, uint16_t id);
  * has room to keep for the revisions not yet reclaimed, while the log is
  * being created, and behind an earlier held STORE; on a FULL replica, a
  * RESTORE, or a PUBLISH of a snapshot that is neither the latest capture
- * nor the current base, also waits for its clients file to be read. Those
- * are the only times storage latency reaches the core. In replicated mode
- * the core never issues SYNC, so the log is write-behind: flushed every
- * flush_interval_ns, and its only role is recovery and catch-up. Recovery
- * scans live segments from the newer superblock. A record that is short,
+ * nor the current base, also waits for its clients file to be read. In
+ * replicated mode the ordinary log is write-behind, flushed on the
+ * flush_interval_ns cadence. The core also issues SYNC for handoff fences:
+ * one before announcing the committed boundary of a new epoch, and one
+ * before voting or promising installation in that epoch. Recovery scans
+ * live segments from the newer superblock. A record that is short,
  * fails its CRC, or breaks the sequence inside a block ends only that
  * block, and the chain of records resumes at the next block boundary; such
  * a verdict at a block boundary ends the walk of that segment, and the
@@ -1201,9 +1202,9 @@ struct vsr_io_store_status {
     uint64_t written;  /* Last transaction whose write completed. A failed
                           flush takes it back to the last flushed one, until
                           the rest is written again. */
-    uint64_t durable;  /* Last transaction that a SYNC acknowledged or
-                          recovery found; in replicated mode, the last one on
-                          media. */
+    uint64_t durable;  /* Durable mode: through the last acknowledged SYNC
+                          or recovered transaction. Replicated mode: through
+                          the last transaction on media. */
     uint64_t log_begin;
     uint64_t log_end;
     uint64_t unwritten_bytes;

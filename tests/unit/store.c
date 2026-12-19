@@ -9921,8 +9921,8 @@ static void walk_reclaim(uint64_t oldest)
     walk.stats.reclaims++;
 }
 
-/* A SYNC of `sequence`; in replicated mode the core issues none, and the
- * time passes that a flush or an idle write waits for. */
+/* A SYNC of `sequence`; the replicated walk models ordinary write-behind
+ * and advances time for the store's periodic flush instead. */
 static void walk_sync(uint64_t sequence)
 {
     if (walk.c.durability == VSR_REPLICATED) {
@@ -12655,7 +12655,7 @@ static void test_slot_frees_alone(void)
             store_run(txn_hard(++sequence, VSR_MEMBER_FULL));
             CHECK(h.store->written == sequence);
             CHECK(h.store->flushed < sequence);
-        } else if (replicated) { /* The core sends no SYNC. */
+        } else if (replicated) { /* Ordinary writes flush on the interval. */
             for (uint32_t i = 0; i < 2; ++i) {
                 h.now += UINT64_C(100000000); /* flush_interval_ns is 0. */
                 run_but(VSR_IO_SQE_READ);

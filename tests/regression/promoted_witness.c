@@ -45,7 +45,7 @@ static struct {
     uint64_t held;     /* The member whose CAPTURE doesn't end, or 0. */
     bool hold_trim;    /* The heir's TRIM doesn't end. */
     uint64_t unheard;  /* The member whose CHECKPOINT the heir never gets. */
-    bool deaf;         /* Nothing reaches the heir but a PREPARE. */
+    bool deaf;         /* Only PREPAREs without the boundary commitment pass. */
     uint64_t restored; /* The op of the heir's last RESTORE. */
     uint32_t captures[NODES + 1];
     uint32_t captured_in[NODES + 1]; /* The member's state at the last one. */
@@ -132,6 +132,20 @@ static void watch_offer(const struct vsr_message *message)
         g.short_offers[message->from]++;
 }
 
+/* The old primary can announce the boundary in either envelope. A PREPARE
+ * that merely carries the boundary entry is not that announcement. */
+static bool boundary_commit(const struct vsr_message *message)
+{
+    if (message->epoch != 0)
+        return false;
+    if (message->type == VSR_MSG_COMMIT)
+        return message->number == ANCHOR + 1;
+    if (message->type == VSR_MSG_PREPARE)
+        return ((const struct vsr_prepare *)message->body)->committed ==
+               ANCHOR + 1;
+    return false;
+}
+
 static bool step_messages(void)
 {
     for (size_t i = 0; i < mem_cluster_messages(g.cluster); i++) {
@@ -144,7 +158,8 @@ static bool step_messages(void)
             mem_cluster_drop(g.cluster, i);
             return true;
         }
-        if (to == HEIR && g.deaf && message->type != VSR_MSG_PREPARE)
+        if (to == HEIR && g.deaf &&
+            (message->type != VSR_MSG_PREPARE || boundary_commit(message)))
             continue;
         if (to == HEIR)
             watch_offer(message);
@@ -479,7 +494,8 @@ static bool queued(uint64_t to, uint32_t type)
     return false;
 }
 
-/* Hands the heir the oldest message of this type that waits for it. */
+/* Hands the heir the oldest matching message. COMMIT means the final
+ * boundary commitment, in either envelope. */
 static void hand(uint64_t from, uint32_t type)
 {
     size_t i = 0;
@@ -488,7 +504,9 @@ static void hand(uint64_t from, uint32_t type)
         CHECK(i < mem_cluster_messages(g.cluster));
         const struct vsr_message *message =
             mem_cluster_message(g.cluster, i, &to);
-        if (to == HEIR && message->from == from && message->type == type)
+        if (to == HEIR && message->from == from &&
+            (type == VSR_MSG_COMMIT ? boundary_commit(message)
+                                    : message->type == type))
             break;
     }
     watch_offer(mem_cluster_message(g.cluster, i, &to));

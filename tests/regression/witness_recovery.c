@@ -30,7 +30,8 @@
  * - demoted: the member was full in the group it restarts with and is a witness
  *   in the current one, which is what counts.
  *
- * Each runs for both ways to lose the state.
+ * Each runs under both durability policies. The demoted case loses the disk
+ * in both: the handoff flushed epoch 1 even under VSR_REPLICATED.
  * docs/design/decisions/witness-recovers-after-full-members.md gives the rule. */
 
 enum { MAX = 5, COMMANDS = 16 };
@@ -41,7 +42,6 @@ static struct {
     struct mem_node *nodes[MAX];
     uint32_t count;
     uint32_t witness; /* The member that loses its state first. */
-    enum mode mode;
     uint64_t now;
     uint64_t incarnation;
     uint32_t cut[MAX]; /* Members whose messages don't reach this one. */
@@ -228,10 +228,10 @@ static void publish(uint32_t i, uint64_t op)
     CHECK(readable(i)->log_begin == op + 1);
 }
 
-static void lose(uint32_t i)
+static void lose(uint32_t i, enum mode loss)
 {
     mem_node_crash(g.nodes[i]);
-    if (g.mode == DISK_LOST)
+    if (loss == DISK_LOST)
         mem_node_lose_disk(g.nodes[i]);
     CHECK(mem_store_durable(mem_node_store(g.nodes[i])) == 0);
 }
@@ -302,7 +302,6 @@ static void start(const struct vsr_member *members, uint32_t count,
     memset(&g, 0, sizeof(g));
     g.count = count;
     g.witness = witness;
-    g.mode = mode;
     g.incarnation = 900;
     g.cluster = mem_cluster_create();
     for (uint32_t i = 0; i < count; i++) {
@@ -329,7 +328,7 @@ static void one_image(enum mode mode)
 
     /* 2. W loses its state. Both others answer it, O that it has nothing. O's
      * clock stands still, so it doesn't change view. */
-    lose(W);
+    lose(W, mode);
     restart(W);
     check_waits(bit(P) | bit(W), bit(P) | bit(O));
     CHECK(g.number[P] == 3 && g.number[O] == 0);
@@ -343,7 +342,7 @@ static void one_image(enum mode mode)
     check_recovered(3);
 
     /* 4. P loses its state. */
-    lose(P);
+    lose(P, mode);
     CHECK(elect(bit(O) | bit(W)) == O);
     commit(O, 4, 4);
     restart(P);
@@ -375,7 +374,7 @@ static void kept_prefix(enum mode mode)
     publish(P, 3);
 
     /* 2. W recovers at once: P and O hold the prefix. */
-    lose(W);
+    lose(W, mode);
     restart(W);
     await_normal(W, bit(P) | bit(W));
     CHECK(g.number[O] == 3);
@@ -383,7 +382,7 @@ static void kept_prefix(enum mode mode)
     CHECK(status(O).applied == 2);
 
     /* 3. The only image is lost with P. */
-    lose(P);
+    lose(P, mode);
     CHECK(elect(bit(O) | bit(W)) == O);
     CHECK(g.fetches[O] == 0);
     CHECK(status(O).view == 1 && status(O).checkpoint_op == 0);
@@ -440,7 +439,7 @@ static void spare_member(enum mode mode)
     mem_node_crash(g.nodes[DOWN]);
     commit(P, 1, 3);
     publish(P, 3);
-    lose(W);
+    lose(W, mode);
     restart(W);
     await_normal(W, bit(P) | bit(W));
     CHECK(g.number[P] == 3 && g.number[A] == 3 && g.number[B] == 3);
@@ -457,7 +456,7 @@ static void short_answer(enum mode mode)
     cut(P, LATE);
     commit(P, 1, 3);
     publish(P, 3);
-    lose(W);
+    lose(W, mode);
     restart(W);
     /* The clocks of A and LATE stand still, so neither changes view. */
     check_waits(bit(P) | bit(W), bit(P) | bit(A) | bit(LATE));
@@ -494,8 +493,9 @@ static void demoted(enum mode mode)
     publish(P, 2);
 
     /* W starts again as a full member of the first group, and keeps that role
-     * while it recovers in the second. */
-    lose(W);
+     * while it recovers in the second. Lose the disk so the epoch 1 flush
+     * cannot preserve the demotion. */
+    lose(W, DISK_LOST);
     restart(W);
     check_waits(bit(P) | bit(W), bit(P) | bit(O));
     CHECK(status(W).epoch == 1 && status(W).role == VSR_MEMBER_FULL);

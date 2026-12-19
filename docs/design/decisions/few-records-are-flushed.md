@@ -2,13 +2,12 @@
 
 Governs: `src/protocol.c`, `src/epochs.c`, `src/transition.c`
 
-Under `VSR_REPLICATED` the core issues a SYNC for four kinds of hard state, and nothing
-counts as safe past such a record until it is durable:
-
-- one that raises the promised ballot;
-- the first one whose last normal view is of a later restart number;
-- the first one that holds the boundary of its epoch as committed;
-- one that records the phase INSTALLED.
+Under `VSR_REPLICATED` nothing counts as safe past a marked hard state until
+SYNC covers it. An epoch handoff marks two records: the first one that holds
+the boundary of its non-genesis epoch as committed, and the one that enters
+INSTALLED. The same internal check marks a rise in the promised ballot or in
+the restart number of the last normal view. The whole-group restart round
+that uses those two checks is not implemented.
 
 In return a restart with an intact store owes a quorum recovery only in the epoch that its
 store names, and only if the store says INSTALLED or STEADY there and the group names the
@@ -28,11 +27,13 @@ Why:
 - A vote in a restart number or in an epoch must not be forgotten by a replica whose store
   is there. Then "my store names an earlier one" proves that it never voted in the later
   one.
-- These records are rare: a flush or two for each membership change and each restart of a
-  group. No request waits for one otherwise.
+- Ordinary replicated writes still need only readable storage. Only an
+  outstanding marked record stalls the safe prefix for a flush.
 
 A SYNC covers everything stored before it, so the history that the record speaks of is
-durable with it.
+durable with it. The full old primary waits for that existing boundary flush
+even for the last old-view COMMIT or PREPARE (decisions/boundary-final-commit),
+so a witness cannot leave the new epoch without a full donor after reboot.
 
 Rejected:
 

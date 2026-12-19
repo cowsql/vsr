@@ -213,9 +213,9 @@ one for each configuration in force that only that one refuses.
 
 ## Known limits
 
-- Under `VSR_REPLICATED` a learner that has settled counts as owing until it is
-  `NORMAL`. Its store can't tell: a surviving one may record no debt from before the
-  crash, and one that records none already isn't written again.
+- The scheduler conservatively counts a restarted `VSR_REPLICATED` learner
+  as owing until it is `NORMAL`. It does not use a replicated learner's
+  store to release that budget, even if the core finds no lost-store debt.
 - Not drawn: witnesses and role changes, an `f` below the greatest, a disjoint
   group, CHECK_EPOCH, and a group below three members. The core's scheduler draws
   them (`tests/README.md`, flag `32`).

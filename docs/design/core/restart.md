@@ -6,9 +6,9 @@ Tests: see “Tests that prove it” for the distinction between format checks a
 
 ## Purpose
 
-This doc says how the core carries out docs/protocol-restart.md: the survey, the round and
-its outcome, how a member joins a later restart number, and which fences that relaxes. The
-protocol's rules and why they are safe are there and not repeated here.
+"Handoff and restart" below describes the implemented handoff rules. The
+survey, round, and joining a later restart number are still the design in
+[Restart of a whole group](../../protocol-restart.md), not current behavior.
 
 ## Invariants
 
@@ -144,20 +144,20 @@ of a later number, this changes:
 Both stores accept a RESTORE below the beginning of the log. When the log does not
 continue the new base, the RESTORE discards it. See [Indexed storage](../../vsr-api.md#indexed-storage).
 
-`docs/design/harnesses.md` H5, H9, H10, S3, W2 and W3 are the same fences in the tests: each
-compares histories within one restart number, and across a restart through the survived
-position.
+The oracles in `docs/design/harnesses.md` (H5, H9, H10, S3, W2 and W3)
+compare histories within one restart number and across a restart through
+the survived position.
 
 ### Handoff and restart
 
-- The debt of a restart ends when the replica enters another epoch than the one its store
-  named, and is never taken on by a learner, by a replica that the current group doesn't
-  name, or in phase TRANSFERRING. Such a replica restores what its record says, as under
-  `VSR_DURABLE`.
-- A RECOVERING replica in phase INSTALLED answers the discovery of an epoch round with its
-  history through the boundary, if its checkpoint isn't past that. The offer is partial,
-  with the first view of the epoch as its last normal view, and only an epoch round takes a
-  partial offer. The round then ends in that view.
+Under `VSR_REPLICATED`, the safe prefix stops before a marked boundary or
+INSTALLED record until it is durable ([log.md](log.md) "Hard state"). An
+intact store therefore scopes restart debt to the epoch it records, and
+only creates it for a current member in INSTALLED or STEADY. Lost-store
+recovery debt is separate and persists when the epoch changes
+([recovery.md](recovery.md) "Boot restore"). A recovering INSTALLED replica
+can offer its boundary for epoch installation, without endorsing its
+pre-crash view or tail ([transfer.md](transfer.md) "Offers and the fetch server").
 
 ## Edges
 
@@ -186,6 +186,17 @@ messages, orders and hard state. `tests/unit/memory.c` checks stored restart fie
 `tests/integration/epochs.c` checks epoch entry with a restart number in the descriptor's
 message. These tests establish what can be stored and exchanged. They do not exercise a
 round, installation of a later number or recovery of a whole group.
+
+- `full_group_outage` cuts power at successive handoff steps and checks the
+  disk prefixes at announcement and vote. Its witness case also cuts around
+  the full primary's boundary flush and both final old-view message forms,
+  then retrieves that primary's checkpoint image after reboot.
+- `learner_settles` distinguishes an intact replicated learner's restart
+  from a restart that finds a recorded lost-store debt.
+
+`tests/unit/protocol.c` issues the four kinds of hard record directly and
+checks their STORE and SYNC frontiers. None of these tests needs the
+whole-group restart round.
 
 `tests/unit/memory_cluster.c` and `tests/integration/restart.c` boot separate histories.
 They check that the harnesses accept a changed tail but still reject disagreement within a

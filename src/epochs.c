@@ -10,7 +10,7 @@
 #include <stdalign.h>
 #include <string.h>
 
-enum { EPOCH_SEND = VSR_TAG_EPOCH_FIRST };
+enum { EPOCH_SEND = VSR_TAG_EPOCH_FIRST, EPOCH_FINAL_SEND };
 enum epoch_stage {
     EPOCH_IDLE,
     EPOCH_NEW_FENCE,
@@ -41,6 +41,13 @@ struct vsr_epochs {
     uint64_t retry_at;
     uint64_t epoch;
     uint64_t cursor;
+    /* The old primary's final notices, indexed by the previous membership.
+     * These are best effort and need not be reconstructed on restart. */
+    uint64_t final_view;
+    uint64_t final_at;
+    uint64_t final_first[VSR_MAX_MEMBERS];
+    uint32_t final_wait;
+    uint32_t final_busy;
     uint32_t stage;
     uint32_t sends;
     bool issued;
@@ -198,6 +205,8 @@ static void arm(struct vsr *v)
     e->promise = false;
     e->learner = 0;
     e->cursor = 0;
+    e->final_wait = e->final_busy = 0;
+    e->final_at = VSR_NO_DEADLINE;
     e->peer = donor(v);
     e->stage = EPOCH_FENCE;
     e->successor = false;
@@ -303,6 +312,25 @@ void vsr_epochs_committed(struct vsr *v, const struct vsr_entry *entry)
                 v->status.applied = 0;
         }
     }
+    /* The old primary will still send this commitment in the old envelope,
+     * but not until the new descriptor and history are safe. Save what the
+     * send needs before enter discards the old peer table. */
+    const uint64_t old_view = v->status.view;
+    uint64_t first[VSR_MAX_MEMBERS];
+    uint32_t wait = 0, busy = 0;
+    if (v->status.state == VSR_STATE_NORMAL &&
+        v->status.primary == v->options.replica) {
+        for (uint32_t i = 0; i < p->current.count; ++i) {
+            if (i == p->self)
+                continue;
+            const uint32_t bit = UINT32_C(1) << i;
+            const struct vsr_peer *peer = &p->peers[i];
+            first[i] = peer->prepared + 1;
+            wait |= bit;
+            if (peer->sending)
+                busy |= bit;
+        }
+    }
     /* Configuration copying must preserve the old current array before it is
      * overwritten. The caller's entry graph remains pinned through this hook. */
     p->previous = p->current;
@@ -311,7 +339,14 @@ void vsr_epochs_committed(struct vsr *v, const struct vsr_entry *entry)
     p->previous.members = p->previous_members;
     struct vsr_epoch epoch = {next, &p->previous, entry->op,
                               VSR_EPOCH_TRANSFERRING, 0};
-    begin(v, &epoch, 0, v->status.view);
+    begin(v, &epoch, 0, old_view);
+    struct vsr_epochs *e = epochs(v);
+    e->final_view = old_view;
+    e->final_wait = wait;
+    e->final_busy = busy;
+    for (uint32_t i = 0; i < p->previous.count; ++i)
+        if ((wait & (UINT32_C(1) << i)) != 0)
+            e->final_first[i] = first[i];
 }
 
 bool vsr_epochs_ready(const struct vsr *v, uint64_t target)
@@ -331,6 +366,8 @@ bool vsr_epochs_apply_allowed(const struct vsr *v,
     if (role != VSR_MEMBER_FULL &&
         (role == VSR_MEMBER_WITNESS || previous == VSR_MEMBER_FULL) &&
         entry->op > p->epoch.boundary)
+        return false;
+    if (entry->op == p->epoch.boundary && epochs_const(v)->final_wait != 0)
         return false;
     if (entry->type == VSR_REQUEST_CHECK_EPOCH &&
         !vsr_epochs_ready(v,
@@ -518,6 +555,8 @@ int vsr_epochs_event(struct vsr *v, const struct vsr_event *event,
         e->pending = &e->pending_epoch;
         e->pending_peer = message->from;
         e->pending_view = message->view;
+        /* A later committed epoch makes the old notices unnecessary. */
+        e->final_wait = 0;
         e->stage = EPOCH_NEW_FENCE;
         v->status.state = VSR_STATE_RECOVERING;
         protect(v);
@@ -631,12 +670,42 @@ static bool send_announcements(struct vsr *v)
     return true;
 }
 
+/* Keep one old normal SEND per peer. A stuck SEND gives way at the one
+ * shared deadline; a peer merely waiting for a slot is not skipped. */
+static bool send_final_commits(struct vsr *v)
+{
+    const struct vsr_protocol *p = vsr_protocol_const(v);
+    struct vsr_epochs *e = epochs(v);
+    if (!stable_configuration(v))
+        return false;
+    if (e->final_at == VSR_NO_DEADLINE)
+        e->final_at = vsr_after(v, v->options.retry_ns);
+    for (uint32_t i = 0; i < p->previous.count; ++i) {
+        const uint32_t bit = UINT32_C(1) << i;
+        if ((e->final_wait & bit) == 0)
+            continue;
+        if ((e->final_busy & bit) != 0) {
+            if (e->final_at > v->now)
+                continue;
+        } else if (!vsr_protocol_final_commit(v, p->previous.members[i].id,
+                                              e->final_view, e->final_first[i],
+                                              EPOCH_FINAL_SEND)) {
+            return false;
+        }
+        e->final_wait &= ~bit;
+        return true;
+    }
+    return false;
+}
+
 bool vsr_epochs_poll(struct vsr *v)
 {
     struct vsr_protocol *p = vsr_protocol(v);
     struct vsr_epochs *e = epochs(v);
     if (v->status.state == VSR_STATE_RETIRED)
         return false;
+    if (e->final_wait != 0)
+        return send_final_commits(v);
     if (e->stage == EPOCH_IDLE)
         return learner_installs(v) || send_announcements(v);
     if (e->stage == EPOCH_NEW_FENCE) {
@@ -748,9 +817,24 @@ void vsr_epochs_complete(struct vsr *v, struct vsr_operation *operation,
     }
 }
 
+void vsr_epochs_old_send_complete(struct vsr *v, uint64_t epoch, uint64_t peer)
+{
+    const struct vsr_protocol *p = vsr_protocol_const(v);
+    struct vsr_epochs *e = epochs(v);
+    if (e->final_wait == 0 || p->epoch.previous == NULL ||
+        epoch != p->previous.epoch)
+        return;
+    const uint32_t i = vsr_member_index(&p->previous, peer);
+    if (i != VSR_INDEX_NONE)
+        e->final_busy &= ~(UINT32_C(1) << i);
+}
+
 uint64_t vsr_epochs_deadline(const struct vsr *v)
 {
     const struct vsr_epochs *e = epochs_const(v);
+    if (e->final_wait != 0 && e->final_at < e->retry_at &&
+        (e->final_wait & ~e->final_busy) == 0 && stable_configuration(v))
+        return e->final_at;
     return e->stage == EPOCH_IDLE || e->stage == EPOCH_LEAVE ? VSR_NO_DEADLINE
                                                              : e->retry_at;
 }
@@ -762,4 +846,5 @@ void vsr_epochs_stop(struct vsr *v)
     e->retry_at = VSR_NO_DEADLINE;
     e->pending = NULL;
     e->learner = 0;
+    e->final_wait = 0;
 }

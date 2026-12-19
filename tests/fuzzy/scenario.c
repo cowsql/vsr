@@ -565,12 +565,11 @@ static void submit(struct simulation *s, uint32_t index, uint32_t client)
     CHECK(result.result == VSR_OK || result.result == VSR_AGAIN);
 }
 
-/* Whether a replica that restarts may have voted and forgotten it, so that it
- * votes again only after a quorum recovery (protocol.md "Restart and
- * persistence"): no store that it can trust survived, or its own group is in
- * the middle of one. A learner owes it through every epoch that doesn't name
- * it, until it settles it there (see settled). Only reconfiguration makes this
- * differ from unrecovered. */
+/* Conservative restart budget for the scheduler. Count every replicated
+ * restart, rather than distinguishing vote eligibility and epoch-scoped
+ * restart debt from persistent lost-store debt. A learner that lost its store
+ * can settle while it follows a group that doesn't name it (see settled).
+ * Only reconfiguration makes this budget differ from unrecovered. */
 static bool owes_after(const struct simulation *s, uint32_t index)
 {
     const struct mem_store *store = mem_node_store(s->nodes[index]);

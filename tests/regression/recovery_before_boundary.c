@@ -51,7 +51,7 @@
 
 enum { NODES = 5 };
 enum { P, Q, A, C, D }; /* P leads view 0 of each epoch, Q view 1. */
-/* What the first crash takes: the unflushed state, or the disk. */
+/* The policy of the disk that the first crash loses. */
 enum mode { REPLICATED, DISK_LOST };
 enum fate { DELIVER, HOLD, LOSE };
 
@@ -78,11 +78,11 @@ static struct {
     uint32_t unaware; /* What the next epoch sends them waits. */
     uint32_t misses;  /* They miss the RECONFIGURE as P proposed it. */
     bool silent;      /* P's old epoch says nothing of the commitment. */
-    bool quiet;       /* Nor does Q's, but for the offer in an answer. */
-    bool stalled;     /* A send from Q to P doesn't complete. */
-    bool unread;      /* Nor does A's reading of its committed log. */
-    bool undecided;   /* Acknowledgments from the open op on wait. */
-    bool vote_held;   /* A's acknowledgments in the next epoch wait. */
+    bool
+        committed_offer; /* The receiver sees a committed boundary in Q's offer. */
+    bool unread;         /* Nor does A's reading of its committed log. */
+    bool undecided;      /* Acknowledgments from the open op on wait. */
+    bool vote_held;      /* A's acknowledgments in the next epoch wait. */
     uint32_t watched; /* Never NORMAL in the old epoch; NODES watches none. */
 } g;
 
@@ -128,7 +128,7 @@ static enum fate fate(const struct vsr_message *m, uint32_t to)
         return DELIVER;
     if (m->type == VSR_MSG_PREPARE_OK)
         return g.undecided && m->number >= g.open ? HOLD : DELIVER;
-    const bool silent = m->view == 0 ? g.silent : g.quiet;
+    const bool silent = m->view == 0 && g.silent;
     if (m->type == VSR_MSG_PREPARE) {
         const struct vsr_prepare *prepare = m->body;
         if (m->view == 0 && m->number >= g.boundary &&
@@ -143,8 +143,6 @@ static enum fate fate(const struct vsr_message *m, uint32_t to)
 /* True for an effect that the schedule keeps outstanding. */
 static bool outstanding(uint32_t i, const struct vsr_op *op)
 {
-    if (g.stalled && i == Q && op->type == VSR_OP_SEND && op->arg == P + 1)
-        return true;
     if (!g.unread || i != A || op->type != VSR_OP_LOAD)
         return false;
     const struct vsr_store_read *read = op->data;
@@ -180,8 +178,19 @@ static void pump(void)
             const enum fate f = fate(m, (uint32_t)to - 1);
             if (f == LOSE)
                 mem_cluster_drop(g.cluster, i);
-            else if (f == HOLD || !mem_cluster_deliver(g.cluster, i))
+            else if (f == HOLD)
                 continue;
+            else {
+                const bool fixture = g.committed_offer && m->from == Q + 1 &&
+                                     to == A + 1 && m->epoch == g.epoch &&
+                                     m->number >= g.boundary &&
+                                     (m->type == VSR_MSG_RECOVERY_RESPONSE ||
+                                      m->type == VSR_MSG_NEW_STATE);
+                if (!(fixture ? mem_cluster_deliver_offer_as_committed(
+                                    g.cluster, i, g.boundary)
+                              : mem_cluster_deliver(g.cluster, i)))
+                    continue;
+            }
             progress = true;
             break;
         }
@@ -299,7 +308,7 @@ static void check_write(uint32_t at, uint64_t client, const char *text)
 static void restart(uint32_t i, bool lose)
 {
     mem_node_crash(g.nodes[i]);
-    if (lose && g.mode == DISK_LOST)
+    if (lose)
         mem_node_lose_disk(g.nodes[i]);
     if (!lose)
         CHECK(stored_boundary(i) == (g.mode == DISK_LOST));
@@ -503,22 +512,19 @@ static void voted_in_next(enum mode mode, uint64_t epoch, bool watch,
     enter_next();
 }
 
-/* A is a witness. Q commits the boundary before anyone else in the old epoch
- * hears of it, and answers A's next RECOVERY with that commitment. Q's stalled
- * send to P keeps Q from entering the next epoch for a moment, so A can still
- * fetch the history. A stores all it wants to while it hasn't read the log
- * through the boundary, so it hasn't entered the next epoch either. */
+/* A is a witness. Feed it the real history from Q with a commitment through
+ * the boundary. The receiver fixture is needed because a primary that commits
+ * the boundary now enters the next epoch instead of waiting in the old one
+ * for a stalled final SEND. A can store that commitment while its LOAD of the
+ * entry is held. Until it reads the entry it has not entered the next epoch. */
 static void witness(enum mode mode, uint64_t epoch, bool watch, bool again)
 {
     start(mode, epoch, VSR_MEMBER_WITNESS);
     vote_and_recover(watch);
 
     const uint32_t others = ~bit(P);
-    g.stalled = g.quiet = g.unread = true;
-    run(12, others); /* Q's heartbeat to P stalls. */
-    g.undecided = false;
-    pump();
-    CHECK(normal(Q, epoch) && status(Q).committed == g.boundary);
+    g.committed_offer = g.unread = true;
+    CHECK(normal(Q, epoch) && stored_boundary(Q));
     for (uint32_t k = 0; k < 20 && status(A).committed < g.boundary; k++)
         run(1, others);
     CHECK(status(A).committed == g.boundary && stored_boundary(A));
@@ -536,7 +542,7 @@ static void witness(enum mode mode, uint64_t epoch, bool watch, bool again)
     CHECK(status(A).epoch == epoch + 1);
     if (watch) /* It owes the recovery there too. */
         CHECK(status(A).state == VSR_STATE_RECOVERING);
-    g.stalled = g.quiet = false;
+    g.committed_offer = false;
     enter_next();
 }
 

@@ -227,9 +227,11 @@ each begin, and lies below the checker's window, `LIN_WINDOW`, 16.
 ### Failure budget
 
 The budget is [model.md](model.md)'s: at most `f` members may have lost
-unrecovered safety state. A member *owes a recovery* from its peers:
+unrecovered safety state. The scheduler conservatively charges a member
+against this budget:
 
-- from its crash, under `VSR_REPLICATED`;
+- from its crash, under `VSR_REPLICATED`, even if it can resume an unfinished
+  handoff without quorum recovery;
 - in both modes, from damage drawn on it, from its replica failing, and from
   a crash before its store was `READY` for the first time or while that holds
   nothing durable yet (`ioc_forgets`);
@@ -511,8 +513,9 @@ given there (`ioc_clients_examples`), before the runs that `make check` does.
   linearizable reads as causal ones fails no seed from 1 to 8 of profile 260.
   `tests/unit/reads.c` and `tests/integration/reads.c` script the confirmation
   round.
-- Under `VSR_REPLICATED` the whole group is never down at once: the mode
-  promises nothing then ([model.md](model.md) "Replication and recovery").
+- The scheduler never draws a whole-group outage under `VSR_REPLICATED`.
+  The scripted `full_group_outage` regression covers an interrupted handoff
+  when the new group can still furnish an ordinary recovery quorum.
 - Only the simulation: real rings run the scripted I/O world tests alone.
 - The history checks the first 8192 ops (W2), and the reply table holds
   4096 requests, which bounds a run's requests.

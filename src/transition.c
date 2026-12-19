@@ -172,15 +172,10 @@ struct vsr_transition {
     bool boot_snapshot_started;
     bool enabled;
     bool uninitialized_hint;
-    /* This replica may have voted in a group and forgotten it, so its local
-     * state doesn't qualify it to vote: it started with RECOVER and had no
-     * store, or one kept under replicated durability, whether or not its
-     * configuration names it, or it restored a member's RECOVERING record.
-     * Every hard state records it (recovery_owed), and a durable store that
-     * says so sets it again. A completed quorum recovery clears it, or a
-     * learner's proof that it never voted in a later epoch (ROUND_SETTLE); until
-     * then each learned epoch that names the replica and has f > 0 starts that
-     * recovery instead of installing one donor's history. */
+    /* Lost-store debt follows the replica into later epochs until a quorum
+     * recovery or a learner's proof (ROUND_SETTLE) pays it. An intact store
+     * can owe a restart recovery only in the epoch it records: that store
+     * could not have forgotten an INSTALLED record of a later epoch. */
     uint32_t recovery_owed; /* enum vsr_recovery_owed */
     bool redirect_pending;
     bool warmed;
@@ -457,9 +452,19 @@ static uint32_t offer_current(struct vsr *v)
 {
     struct vsr_protocol *p = vsr_protocol(v);
     struct vsr_transition *t = transition(v);
+    const bool recovering = v->status.state == VSR_STATE_RECOVERING;
     if (p->epoch.boundary > p->stable_commit || !hard_safe(v) ||
+        (v->status.role == VSR_MEMBER_FULL &&
+         vsr_protocol_boundary_pending(v)) ||
         !vsr_checkpoint_revision_ready(v) || p->stable_end != p->written_end ||
-        p->written_end != p->log_end)
+        p->written_end != p->log_end ||
+        (recovering &&
+         (p->epoch.phase != VSR_EPOCH_INSTALLED || t->round != ROUND_RECOVERY)))
+        return VSR_INDEX_NONE;
+    uint32_t lease = VSR_INDEX_NONE;
+    const struct vsr_checkpoint *checkpoint =
+        vsr_checkpoint_published(v, &lease);
+    if (recovering && checkpoint != NULL && checkpoint->op > p->epoch.boundary)
         return VSR_INDEX_NONE;
     uint32_t free_index = VSR_INDEX_NONE;
     uint32_t victim = VSR_INDEX_NONE;
@@ -500,9 +505,17 @@ static uint32_t offer_current(struct vsr *v)
         .partial = p->partial,
         .epoch = &offer->epoch.epoch,
     };
-    uint32_t lease = VSR_INDEX_NONE;
-    const struct vsr_checkpoint *checkpoint =
-        vsr_checkpoint_published(v, &lease);
+    /* Installation alone may use this prefix. Do not endorse a pre-crash
+     * view or any operation after the epoch boundary. */
+    if (recovering) {
+        offer->state.last_normal_view =
+            VSR_VIEW_FIRST(VSR_VIEW_RESTART(p->last_normal_view));
+        offer->state.committed = p->epoch.boundary;
+        offer->state.log_end = p->epoch.boundary + 1;
+        if (offer->state.survived > p->epoch.boundary)
+            offer->state.survived = p->epoch.boundary;
+        offer->state.partial = 1;
+    }
     if (checkpoint != NULL) {
         copy_checkpoint(&offer->checkpoint, checkpoint);
         /* A failed retain has failed the engine; leave the slot unused. */
@@ -944,20 +957,9 @@ static int receive_fetch(struct vsr *v, const struct vsr_message *message)
     bool discovery = request->revision.sequence == 0;
     if (discovery)
         vsr_checkpoint_ask(v, message->from);
-    /* A discovery offer endorses the sender's history as a NORMAL one in its
-     * last normal view: an epoch transfer installs it and enters that view,
-     * and a catch-up or a warm-up does when that is also the offered view. A
-     * recovering replica's view and last normal view are pre-crash metadata it
-     * has not validated with a quorum, so it does not offer them, just as it
-     * answers no recovery request. A range fetch names a revision this
-     * incarnation already published; that revision's metadata and contents are
-     * fixed, so serving it endorses nothing new.
-     * Liveness is unaffected: discovery targets a NORMAL primary (catch-up),
-     * the NEW_EPOCH sender and then the full members of either group
-     * (handoff), or the primary and then the current group's full members
-     * (warm-up), and the requester retries on its timer. */
-    if (discovery && v->status.state == VSR_STATE_RECOVERING)
-        return VSR_OK;
+    /* Discovery can give a partial offer while recovering in INSTALLED. The
+     * requester knows which round it is running and decides whether to take
+     * that offer. A range fetch endorses nothing new: its offer is fixed. */
     uint32_t offer =
         discovery ? offer_current(v) : offer_find(v, request->revision);
     bool unavailable = offer == VSR_INDEX_NONE;
@@ -2354,10 +2356,15 @@ static void receive_discovery(struct vsr *v, const struct vsr_message *message,
     struct vsr_protocol *p = vsr_protocol(v);
     struct vsr_transition *t = transition(v);
     const bool epoch = t->round == ROUND_EPOCH;
+    /* A lost-store member in an f=0 group also takes the single-donor
+     * path. Unlike a new member, it still needs the donor's whole log. */
+    const bool accepts_partial = epoch && (t->recovery_owed == VSR_OWED_NONE ||
+                                           p->self == VSR_INDEX_NONE);
     const uint64_t view = epoch ? chunk->state.last_normal_view : message->view;
     if (!t->target.active && t->discovery_waiting &&
         message->from == t->discovery_peer &&
-        message->type == VSR_MSG_NEW_STATE && chunk->first == 0 &&
+        message->type == VSR_MSG_NEW_STATE &&
+        (accepts_partial || chunk->state.partial == 0) && chunk->first == 0 &&
         chunk->next == 0 && chunk->state.entries.count == 0 &&
         vsr_nonce_equal(chunk->nonce, t->discovery_nonce) &&
         (t->uninitialized_hint
@@ -2432,7 +2439,8 @@ static void receive_recovery_response(struct vsr *v,
     if ((message->from == primary) != (response->state != NULL))
         return;
     if (response->state != NULL &&
-        (!compatible_offer(v, response->state) ||
+        (response->state->partial != 0 ||
+         !compatible_offer(v, response->state) ||
          response->state->view != message->view ||
          response->state->last_normal_view != message->view ||
          (settles && response->state->committed < t->committed_floor)))
@@ -2504,7 +2512,7 @@ static void receive_do_view_change(struct vsr *v,
     struct round_peer *peer = &t->peers[sender];
     if (t->round != ROUND_VIEW || t->target.active || !t->voting ||
         message->view != v->status.view || state->view != message->view ||
-        !compatible_offer(v, state) ||
+        state->partial != 0 || !compatible_offer(v, state) ||
         !vsr_nonce_equal(vote->nonce, t->view_nonce) ||
         !vsr_id_equal(state->revision.incarnation, peer->call.incarnation))
         return;
@@ -2519,7 +2527,7 @@ static void receive_start_view(struct vsr *v, const struct vsr_message *message,
     struct vsr_transition *t = transition(v);
     const struct vsr_log_state *state = message->body;
     if (t->round == ROUND_RECOVERY ||
-        p->epoch.phase == VSR_EPOCH_TRANSFERRING ||
+        p->epoch.phase == VSR_EPOCH_TRANSFERRING || state->partial != 0 ||
         !compatible_offer(v, state) || state->view != message->view ||
         state->last_normal_view != message->view)
         return;
@@ -2910,9 +2918,11 @@ bool vsr_transition_boot_loaded(struct vsr *v,
         return true;
     }
     t->recovery_owed = recovered->hard.recovery_owed;
-    if (t->recovery_owed == VSR_OWED_NONE &&
-        v->options.durability == VSR_REPLICATED)
-        t->recovery_owed = VSR_OWED_RESTART;
+    const bool voted =
+        p->self != VSR_INDEX_NONE && p->epoch.phase != VSR_EPOCH_TRANSFERRING;
+    if (v->options.durability == VSR_REPLICATED &&
+        t->recovery_owed != VSR_OWED_STORE)
+        t->recovery_owed = voted ? VSR_OWED_RESTART : VSR_OWED_NONE;
     /* A learner belongs to neither group of its persisted configuration.
      * Quorum recovery is for members; a learner resumes the nonvoting
      * warm-up its hard state records, in the role it recorded. In a STEADY
@@ -2929,14 +2939,19 @@ bool vsr_transition_boot_loaded(struct vsr *v,
         p->replay = true;
         return true;
     }
-    if (v->options.durability == VSR_REPLICATED ||
-        recovered->hard.state == VSR_HARD_RECOVERING) {
+    if (p->self != VSR_INDEX_NONE &&
+        (v->options.durability == VSR_REPLICATED
+             ? t->recovery_owed != VSR_OWED_NONE
+             : recovered->hard.state == VSR_HARD_RECOVERING)) {
         begin_recovery(v);
         return true;
     }
-    t->restore_state = recovered->hard.state;
-    t->boot_restore = recovered->hard.state != VSR_HARD_RETIRED;
-    p->replay = t->boot_restore;
+    t->restore_state = p->self == VSR_INDEX_NONE ||
+                               recovered->hard.state == VSR_HARD_RECOVERING
+                           ? VSR_HARD_TRANSITIONING
+                           : recovered->hard.state;
+    t->boot_restore = true;
+    p->replay = true;
     return true;
 }
 
@@ -3121,27 +3136,20 @@ void vsr_transition_epoch_entered(struct vsr *v)
     /* The fence that preceded this entry, if any, is consumed: a later
      * handoff must establish its own rather than reuse a completed one. */
     t->epoch_fence_sequence = 0;
+    if (t->recovery_owed == VSR_OWED_RESTART)
+        t->recovery_owed = VSR_OWED_NONE;
 }
 
 bool vsr_transition_epoch_recover(struct vsr *v)
 {
     struct vsr_transition *t = transition(v);
     struct vsr_protocol *p = vsr_protocol(v);
-    /* Membership knowledge never establishes voting readiness. A replica
-     * that owes a quorum recovery, and would vote in the learned epoch,
-     * restarts that recovery there: responses now come from NORMAL members
-     * of the learned membership, its quorum applies, and the highest-view
-     * primary's complete history replaces whatever one donor could offer.
-     * Every further epoch learned meanwhile restarts it the same way. The
-     * single-donor transfer stays reserved for a replica whose own state is
-     * authoritative through its committed prefix and that cast no vote in
-     * the learned epoch: an old-epoch member learning the boundary, an
-     * unfinished durable installation, or a learner that owes nothing. A
-     * learner that restarted without its state may have voted in this epoch
-     * before, so it owes one too. A replica that the learned epoch doesn't
-     * name can't vote there: a removed member only needs the history through
-     * the boundary in order to retire, and a learner only follows. Either
-     * still owes what it owed.
+    /* Membership knowledge never establishes voting readiness. Lost-store
+     * debt carries into a learned epoch: a new quorum of NORMAL members and
+     * the highest-view primary's complete history are needed. Intact-store
+     * debt doesn't carry (vsr_transition_epoch_entered). A replica outside
+     * the learned group can install from one donor and still owe a lost-store
+     * recovery if a later group names it.
      *
      * With f = 0 the quorum of n responses from n - 1 peers can never form,
      * and every quorum of the learned epoch is its whole membership: any
