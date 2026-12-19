@@ -19,7 +19,10 @@ Why:
 
 - An outage in the middle of a membership change could leave the old group and the new one
   each unable to tell that the other exists. Whoever is told of an epoch must be able to
-  rely on a disk that holds its boundary.
+  rely on a disk that holds its boundary. If the full primary reports the boundary committed
+  in the old epoch before its own new-epoch record is durable, a witness might be the only
+  replica to flush that descriptor before power goes. Its disk cannot supply the payloads.
+  The primary therefore uses the existing boundary flush as the barrier for that report too.
 - After such an outage no member of the new group is NORMAL. If each restarted learner and
   donor owed a quorum recovery, they would all wait for each other.
 - A vote in a restart number or in an epoch must not be forgotten by a replica whose store

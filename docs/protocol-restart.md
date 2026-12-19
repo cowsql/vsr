@@ -318,8 +318,12 @@ that it is the right one, also under `VSR_REPLICATED`:
 
 1. **A record that another member may rely on is flushed first.** A replica flushes the
    record with which it first holds a new epoch's boundary as committed, before it sends
-   START_EPOCH or NEW_EPOCH for it. It flushes its INSTALLED record before it votes in the
-   epoch or sends EPOCH_STARTED.
+   START_EPOCH or NEW_EPOCH for it. The old primary waits for that same flush before it
+   tells any old member that the RECONFIGURE committed, whether by COMMIT or in a PREPARE.
+   At that point the primary's disk has both the new descriptor and full history through
+   the committed boundary. A witness can therefore learn the commitment first without
+   becoming the only donor after a power cut: the witness need not supply payloads.
+   A replica flushes its INSTALLED record before it votes in the epoch or sends EPOCH_STARTED.
 2. **A restart with an intact store owes a recovery only where the replica may have
    voted.** That is the epoch of its store, if the store says INSTALLED or STEADY there and
    the group names the replica. Otherwise it resumes what it was doing, as a durable restart
