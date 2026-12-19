@@ -1,0 +1,280 @@
+#include "config.h"
+
+#include "kv-connections.h"
+
+#include "kv.h"
+
+#include <errno.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+/* user_data: a place's index, or this. */
+#define ACCEPT_RECORD KV_CONNECTIONS
+
+#define ACCEPT_RETRY_NS UINT64_C(100000000)
+
+int kv_connections_open(struct kv_connections *c, uint8_t owner, uint64_t node,
+                        const struct sockaddr_in *address)
+{
+    int on = 1;
+
+    memset(c, 0, sizeof(*c));
+    c->owner = owner;
+    c->node = node;
+    for (uint32_t i = 0; i < KV_CONNECTIONS; ++i) {
+        c->places[i].fd = -1;
+    }
+    /* Nothing runs yet, so these calls may block the thread. */
+    c->listener = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (c->listener < 0 ||
+        setsockopt(c->listener, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)) !=
+            0 ||
+        bind(c->listener, (const struct sockaddr *)(const void *)address,
+             sizeof(*address)) != 0 ||
+        listen(c->listener, SOMAXCONN) != 0) {
+        return -errno;
+    }
+    return 0;
+}
+
+/* Only a connection without a record in flight is closed, so nothing of the
+ * kernel's still uses the place. */
+static void hang_up(struct kv_connection *connection)
+{
+    (void)close(connection->fd);
+    connection->fd = -1;
+    connection->phase = KV_FREE;
+}
+
+static void receive_next(struct kv_connection *connection)
+{
+    connection->phase = KV_RECEIVING;
+    connection->route = 0;
+    connection->received = 0;
+}
+
+static void send_frame(struct kv_connection *connection, size_t size)
+{
+    connection->phase = KV_SENDING;
+    connection->route = 0;
+    connection->sent = 0;
+    connection->to_send = size;
+}
+
+static void accepted(struct kv_connections *c, int32_t result, uint64_t now_ns)
+{
+    c->accepting = false;
+    if (result < 0) {
+        kv_log("can't accept a client: %s", strerror(-result));
+        c->accept_at = now_ns + ACCEPT_RETRY_NS;
+        return;
+    }
+    /* An ACCEPT goes out only while a place is free, one at a time. */
+    for (uint32_t i = 0; i < KV_CONNECTIONS; ++i) {
+        struct kv_connection *connection = &c->places[i];
+
+        if (connection->phase == KV_FREE) {
+            connection->fd = result;
+            send_frame(connection, kv_write_hello(connection->out, c->node));
+            return;
+        }
+    }
+}
+
+void kv_connections_complete(struct kv_connections *c,
+                             const struct vsr_io_cqe *cqe, uint64_t now_ns)
+{
+    uint32_t record = (uint32_t)(cqe->user_data & UINT32_MAX);
+    struct kv_connection *connection;
+    struct kv_request request;
+
+    if (record == ACCEPT_RECORD) {
+        accepted(c, cqe->result, now_ns);
+        return;
+    }
+    connection = &c->places[record];
+    connection->in_flight = false;
+    if (cqe->result <= 0) {
+        hang_up(connection); /* The client's end, or an error. */
+        return;
+    }
+    if (connection->phase == KV_SENDING) {
+        connection->sent += (size_t)cqe->result;
+        if (connection->sent == connection->to_send) {
+            receive_next(connection);
+        }
+        return;
+    }
+    connection->received += (size_t)cqe->result;
+    switch (kv_read_request(connection->in, connection->received, &request)) {
+    case KV_FRAME_WHOLE:
+        connection->phase = KV_READY;
+        break;
+    case KV_FRAME_BROKEN:
+        hang_up(connection);
+        break;
+    case KV_FRAME_PARTIAL:
+    default:
+        break;
+    }
+}
+
+uint64_t kv_connections_prepare(struct kv_connections *c, uint64_t now_ns,
+                                struct vsr_io_sqe *sqes, uint32_t capacity,
+                                uint32_t *count)
+{
+    uint64_t deadline = VSR_NO_DEADLINE;
+    bool place = false;
+
+    for (uint32_t i = 0; i < KV_CONNECTIONS; ++i) {
+        struct kv_connection *connection = &c->places[i];
+        struct vsr_io_sqe *sqe = &sqes[*count];
+        bool sending = connection->phase == KV_SENDING;
+
+        place = place || connection->phase == KV_FREE;
+        if (connection->in_flight ||
+            !(sending || (connection->phase == KV_RECEIVING && !c->closing))) {
+            continue;
+        }
+        if (*count == capacity) {
+            return now_ns; /* The next iteration has room again. */
+        }
+        memset(sqe, 0, sizeof(*sqe));
+        sqe->fd = connection->fd;
+        sqe->user_data = VSR_IO_USER_DATA(c->owner, i);
+        if (sending) {
+            sqe->opcode = VSR_IO_SQE_SEND;
+            sqe->addr = connection->out + connection->sent;
+            sqe->length = (uint32_t)(connection->to_send - connection->sent);
+        } else {
+            sqe->opcode = VSR_IO_SQE_RECV;
+            sqe->addr = connection->in + connection->received;
+            sqe->length =
+                (uint32_t)(sizeof(connection->in) - connection->received);
+        }
+        connection->in_flight = true;
+        (*count)++;
+    }
+    /* Without a place, further clients wait in the listener's backlog. */
+    if (place && !c->accepting && !c->closing) {
+        if (now_ns < c->accept_at) {
+            deadline = c->accept_at;
+        } else if (*count == capacity) {
+            deadline = now_ns;
+        } else {
+            struct vsr_io_sqe *sqe = &sqes[(*count)++];
+
+            memset(sqe, 0, sizeof(*sqe));
+            sqe->opcode = VSR_IO_SQE_ACCEPT;
+            sqe->fd = c->listener;
+            sqe->user_data = VSR_IO_USER_DATA(c->owner, ACCEPT_RECORD);
+            c->accepting = true;
+        }
+    }
+    return deadline;
+}
+
+/* The connection whose request of the same client and number the core has yet to
+ * answer, or NULL. */
+static struct kv_connection *find_waiting(struct kv_connections *c,
+                                          const struct kv_request *request,
+                                          struct kv_request *waiting)
+{
+    for (uint32_t i = 0; i < KV_CONNECTIONS; ++i) {
+        struct kv_connection *connection = &c->places[i];
+
+        if (connection->phase == KV_WAITING &&
+            kv_read_request(connection->in, connection->received, waiting) ==
+                KV_FRAME_WHOLE &&
+            waiting->id.client.hi == request->id.client.hi &&
+            waiting->id.client.lo == request->id.client.lo &&
+            waiting->id.number == request->id.number) {
+            return connection;
+        }
+    }
+    return NULL;
+}
+
+/* Whether the core can take the request and answer it. No client of ours sends
+ * one that fails this. The engine or the core would drop an ID or an epoch out
+ * of range without a REPLY. And of two requests with one ID and other bytes, the
+ * core refuses the second and keeps the route of the first, where a retry would
+ * have taken it over (kv_connections_submitted). */
+static bool acceptable(struct kv_connections *c,
+                       const struct kv_request *request)
+{
+    struct kv_request waiting;
+
+    return (request->id.client.hi != 0 || request->id.client.lo != 0) &&
+           request->id.number != 0 && request->id.number != UINT64_MAX &&
+           request->epoch != UINT64_MAX &&
+           (find_waiting(c, request, &waiting) == NULL ||
+            (waiting.command_size == request->command_size &&
+             memcmp(waiting.command, request->command, request->command_size) ==
+                 0));
+}
+
+struct kv_connection *kv_connections_ready(struct kv_connections *c,
+                                           struct kv_request *request)
+{
+    for (uint32_t i = 0; i < KV_CONNECTIONS; ++i) {
+        struct kv_connection *connection = &c->places[i];
+
+        if (connection->phase != KV_READY) {
+            continue;
+        }
+        (void)kv_read_request(connection->in, connection->received, request);
+        if (acceptable(c, request)) {
+            return connection;
+        }
+        hang_up(connection);
+    }
+    return NULL;
+}
+
+void kv_connections_submitted(struct kv_connections *c,
+                              struct kv_connection *connection, uint64_t route)
+{
+    struct kv_request request;
+    struct kv_request waiting;
+    struct kv_connection *older;
+
+    (void)kv_read_request(connection->in, connection->received, &request);
+    older = find_waiting(c, &request, &waiting);
+    if (older != NULL) {
+        /* A retry: the core moves its reply to the new route and forgets the
+         * older one, which would hold its place for good. */
+        receive_next(older);
+    }
+    connection->phase = KV_WAITING;
+    connection->route = route;
+}
+
+void kv_connections_reply(struct kv_connections *c, uint64_t route,
+                          const struct vsr_reply *reply)
+{
+    for (uint32_t i = 0; i < KV_CONNECTIONS; ++i) {
+        struct kv_connection *connection = &c->places[i];
+
+        if (connection->phase == KV_WAITING && connection->route == route) {
+            send_frame(connection, kv_write_reply(connection->out, reply));
+            return;
+        }
+    }
+    /* Emitted before the core saw the retry that took the route's place here.
+     * The retry gets a reply of its own. */
+}
+
+void kv_connections_close(struct kv_connections *c)
+{
+    for (uint32_t i = 0; i < KV_CONNECTIONS; ++i) {
+        if (c->places[i].phase != KV_FREE) {
+            hang_up(&c->places[i]);
+        }
+    }
+    if (c->listener >= 0) {
+        (void)close(c->listener);
+        c->listener = -1;
+    }
+}

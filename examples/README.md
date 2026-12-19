@@ -1,0 +1,137 @@
+# Examples
+
+Real-world examples of the public API: programs to read before you write your
+own, and to run. There is one, a replicated key-value service.
+
+`make` and `make check` don't build them, and neither does the pull requests'
+CI. Each is built by its name.
+
+## A key-value service
+
+`kv` is a map from keys to lists of integers, kept by three servers. `kv serve`
+is one of them, on the io_uring host of [vsr-io.h](../include/vsr-io.h); `kv
+client` talks to them, with [vsr-client.h](../include/vsr-client.h). As long as
+two servers run and reach each other, the group answers, and no answered
+transaction is lost.
+
+| File | Holds |
+| --- | --- |
+| `kv.c` | the two commands and their arguments |
+| `kv-app.c` | the replicated application: transactions, the map and its limits |
+| `kv-server.c` | the node: the sizes, the start, the loop's hooks and the stop |
+| `kv-connections.c` | the server's client connections, on the engine's ring |
+| `kv-client.c` | the client: lines from stdin, answers to stdout |
+| `kv-wire.c` | the bytes between client and server, which are the application's own |
+| `kv-loopback` | a script that tries all of it |
+
+Start with `kv-app.c`, which knows nothing of replication, then the hooks in
+`kv-server.c`.
+
+### Build
+
+It needs Linux 6.18 or later, with io_uring allowed, and the tools that
+[development.md](../docs/development.md) lists.
+
+```sh
+./bootstrap
+mkdir -p build/asan
+cd build/asan
+../../configure --enable-werror
+make examples/kv
+../../examples/kv-loopback
+```
+
+The last line starts three servers on loopback addresses, tries them with a few
+clients, stops them, and says that all is right. It takes about 6 seconds. It
+exits 77 where the machine can't make a ring.
+
+### Run it by hand
+
+In the build directory, in three terminals, one server in each:
+
+```sh
+mkdir -p /tmp/kv/1
+./examples/kv serve 1 /tmp/kv/1 127.0.0.1:7100 127.0.0.1:7000 127.0.0.2:7000 127.0.0.3:7000
+```
+
+```sh
+mkdir -p /tmp/kv/2
+./examples/kv serve 2 /tmp/kv/2 127.0.0.2:7100 127.0.0.1:7000 127.0.0.2:7000 127.0.0.3:7000
+```
+
+```sh
+mkdir -p /tmp/kv/3
+./examples/kv serve 3 /tmp/kv/3 127.0.0.3:7100 127.0.0.1:7000 127.0.0.2:7000 127.0.0.3:7000
+```
+
+The arguments are the node's number, the directory of its log, the address where
+it listens for clients, and the addresses where the nodes reach each other: the
+same three, in the same order, on every node. The directory has to exist and to
+be empty. Remove `/tmp/kv` before you start the group anew.
+
+In a fourth terminal, a client. It takes the servers' client addresses in any
+order:
+
+```sh
+./examples/kv client 127.0.0.1:7100 127.0.0.2:7100 127.0.0.3:7100
+```
+
+Type a transaction, and it answers with what happened:
+
+```text
+append x 1; get x; append y -7; get z
+ok append x 1; get x 1; append y -7; get z
+append x 2
+ok append x 2
+get x; get y
+ok get x 1 2; get y -7
+```
+
+End the client with Ctrl-D, and a server with Ctrl-C. Stop one server, and the
+other two go on: after a second or so without the primary they elect another, and
+the client finds it.
+
+### Transactions
+
+A line is one to four operations, separated by `; `:
+
+- `append KEY INTEGER` adds an integer to the end of the key's list.
+- `get KEY` reads the list, oldest integer first. An absent key has none.
+
+A key is 1 to 32 letters, digits, `-`, `_` or `.`. An integer is a signed 64-bit
+decimal in its shortest form: no `+`, no leading zero, no `-0`. All separators
+are exactly as shown.
+
+A transaction executes whole, in order, with none of another in between; a `get`
+sees the appends before it. It is refused whole if it would make more than 4096
+keys or a list of more than 50 integers.
+
+| Answer | Meaning |
+| --- | --- |
+| `ok` and the operations, reads filled in | executed, once |
+| `fail syntax`, `fail limit`, `fail invalid` | not executed: no transaction, a limit passed, or refused by the group |
+| `info timeout`, `info clients`, `info stale` | the client gives up, and exits with status 1 |
+
+`info timeout` says that no answer came for 5 seconds. Whether the transaction
+executed, or still will, is unknown. `info clients` says that 4096 clients came
+before this one, which is as many as the group takes: it remembers each of them
+for good, to execute a transaction only once however often it is sent.
+
+### What it doesn't do
+
+- **Snapshots.** Nothing ever empties the log. It is full after about 65,000
+  transactions, reads included: 64,500 at the least. A server whose log is full
+  ends with status 1. The others follow, except that the last one alone is no
+  group and waits for one: stop it. A log takes up to 1.25 GiB of disk.
+- **Restarts.** A server starts with an empty directory, as a member of a new
+  group. One that has stopped can't come back.
+- **Membership changes.** The three nodes are the group, for good.
+- **Read barriers.** Every transaction is an entry of the log, also one that only
+  reads.
+- **Authentication.** Servers and clients believe whatever reaches their ports,
+  and nothing is encrypted.
+
+A server takes 16 client connections at a time; others wait until one closes. It
+locks 2.3 MiB of memory for the ring. That counts against `RLIMIT_MEMLOCK`
+(`ulimit -l`), which is often 8 MiB for all processes of a user together: enough
+for one group of three, and not for two.

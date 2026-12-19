@@ -1,7 +1,8 @@
 # Development
 
 Public headers go in `include/`, private C code in `src/`, and all tests in
-`tests/`, the runnable walkthroughs of the core included. The library builds
+`tests/`, the runnable walkthroughs of the core included. `examples/` holds
+applications of the public API. The library builds
 into `src/libvsr.a`, which `make install` installs with the four public headers
 (`vsr.h`, `vsr-io.h`, `vsr-sim.h` and `vsr-client.h`) and `vsr.pc` for
 `pkg-config`.
@@ -104,11 +105,19 @@ make analyze               # clean rebuild with Clang Static Analyzer
 make check-valgrind        # full leak and origin checks; no sanitizers
 make distcheck             # build/test/clean a source distribution
 make benchmark             # tests/benchmark/core; use --disable-sanitize
+make examples/kv           # the key-value service; nothing else builds it
 ```
 
+`make examples/kv` is the only target that builds the service of
+[examples/README.md](../examples/README.md), so a change to the library can
+break it unseen (decisions/examples-outside-make-check). From the build
+directory, `../../examples/kv-loopback` tries it with three servers on loopback.
+It needs a ring, and exits 77 without one.
+
 `lint` runs four targets that also run alone. `format-check` and `format` cover
-the C sources under `include/`, `src/` and `tests/`, except the vendored
-`src/io/uapi`; `shellcheck` checks `bootstrap` and `tools/docs`;
+the C sources under `include/`, `src/`, `tests/` and `examples/`, except the
+vendored `src/io/uapi`; `shellcheck` checks `bootstrap`, `tools/docs`,
+`tests/jepsen/cluster` and `examples/kv-loopback`;
 `tidy` (clang-tidy) and `cppcheck` read `compile_commands.json`, so run
 `make compile-commands` first.
 
