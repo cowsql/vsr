@@ -2,7 +2,7 @@
 
 Covers: nothing; [transition.md](transition.md) covers the module's files and links this doc.
 Contract: `include/vsr.h`; docs/protocol.md "Restart and persistence", "Messages from before a crash", "Epoch handoff and witnesses"
-Tests: `tests/integration/view_change_edges.c`, `tests/integration/full_log.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/admitted_recovery.c`, `tests/regression/witness_recovery.c`, `tests/regression/restart_without_refill.c`, `tests/regression/recovery_below_view.c`
+Tests: `tests/integration/view_change_edges.c`, `tests/integration/full_log.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/admitted_recovery.c`, `tests/regression/seeded_recovery.c`, `tests/regression/witness_recovery.c`, `tests/regression/restart_without_refill.c`, `tests/regression/recovery_below_view.c`
 
 ## Purpose
 
@@ -104,7 +104,9 @@ a JOIN start doesn't. A seed epoch above zero instead
 starts the hinted warm-up (see [transfer.md](transfer.md) "Discovery,
 catch-up and warming"), writing nothing yet; a JOIN start or a replica
 absent from its seed starts a warm-up; any other member starts quorum
-recovery.
+recovery. The hinted warm-up of a RECOVER start turns into a quorum recovery once
+it has discovered the epoch, if that names the replica, and the epoch module
+installs what it brings ([epochs.md](epochs.md) "A member without a store").
 
 `boot_restore_poll` first starts the snapshot install when no checkpoint
 was recovered (`vsr_checkpoint_adopt` with none: genesis on a full member,

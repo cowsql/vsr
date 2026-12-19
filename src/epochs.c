@@ -144,15 +144,12 @@ static bool locally_installed(const struct vsr *v)
     const struct vsr_protocol *p = vsr_protocol_const(v);
     if (!stable_configuration(v) || vsr_transition_busy(v))
         return false;
-    uint32_t role = member_role(&p->current, v->options.replica);
-    uint32_t previous = member_role(p->epoch.previous, v->options.replica);
-    if (role == VSR_MEMBER_FULL && v->status.role != VSR_MEMBER_FULL)
-        return false;
-    if (role == VSR_MEMBER_FULL || previous == VSR_MEMBER_FULL ||
-        (learner(v) && v->status.role == VSR_MEMBER_FULL))
+    if (v->status.role == VSR_MEMBER_FULL)
         return v->status.applied >= p->epoch.boundary &&
                p->clients_stored >= p->epoch.boundary && !p->results_pending;
-    return true;
+    /* Whatever the previous epoch made of it, this replica has no application
+     * state that could reach the boundary. The new group may ask for one. */
+    return member_role(&p->current, v->options.replica) != VSR_MEMBER_FULL;
 }
 
 static bool quorum_ready(const struct vsr *v)
@@ -295,6 +292,13 @@ void vsr_epochs_recovered(struct vsr *v)
     arm(v);
     if (p->epoch.phase == VSR_EPOCH_INSTALLED)
         epochs(v)->stage = EPOCH_CATCHUP;
+}
+
+void vsr_epochs_discovered(struct vsr *v)
+{
+    arm(v);
+    epochs(v)->transferring = true;
+    epochs(v)->stage = EPOCH_CATCHUP;
 }
 
 bool vsr_epochs_waiting(const struct vsr *v)

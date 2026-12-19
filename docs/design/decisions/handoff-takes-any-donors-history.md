@@ -42,7 +42,9 @@ Why:
   make the group wait for a member that isn't coming back.
 - With `f = 0` a replica that lost its state uses this transfer too, and may have
   voted. It needs the donor's whole log: every commit needed that donor, so the log
-  has it, perhaps past what the donor knows to be committed.
+  has it, perhaps past what the donor knows to be committed. That covers what was
+  committed, not what the replica proposed as a primary and nobody decided
+  (open/faultless-primary-reuses-op).
 
 Rejected:
 

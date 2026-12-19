@@ -2177,9 +2177,13 @@ static void receive_discovery(struct vsr *v, const struct vsr_message *message,
             v->status.view = message->view;
             p->last_normal_view = 0;
             /* A replica absent from the discovered membership cannot
-             * recover from it; it resumes warm-up as a learner. */
+             * recover from it; it resumes warm-up as a learner. With f = 0
+             * the recovery never completes. The discovered offer can't stand
+             * in for it: this replica may lead the offered view, and the donor
+             * may lack an entry that it proposed there. */
             if (recover && p->self != VSR_INDEX_NONE) {
                 begin_recovery(v);
+                vsr_epochs_discovered(v);
                 return;
             }
         }
