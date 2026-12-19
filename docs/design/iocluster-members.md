@@ -197,18 +197,16 @@ about.
 A failed wait also prints the three configurations and the administrator's
 request. A seed that fails on a recorded defect is that record's: the ones a run
 meets are open/discovery-sources-all-retired and
-open/learner-cannot-prove-it-never-voted. A replica stuck outside the group
-(open/removed-donor-left-behind, open/removed-member-warms-as-learner) breaks no
-oracle: a learner that is never ready is cleared in the end.
+open/learner-cannot-prove-it-never-voted. A learner that is never ready breaks no
+oracle: it is cleared in the end.
 
 ## Tests
 
 `make check` runs profile 36 (flags `4` and `32`) with seeds 3, 11 and 12. In each
 of them learners join, and members are added, removed, replaced, die and have
 their nodes cleared. It also runs profile 1983, every flag, with seeds 3, 11 and
-13, whose client programs follow the group through its epochs
-([iocluster.md](iocluster.md) "Clients"). Seed 12 fails I6 by
-open/learner-cannot-prove-it-never-voted.
+12, whose client programs follow the group through its epochs
+([iocluster.md](iocluster.md) "Clients").
 
 `ioc_members_examples` works the example of "Failure budget" without a world, and
 one for each configuration in force that only that one refuses.

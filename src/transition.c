@@ -2394,6 +2394,17 @@ static bool receive_normal_gap(struct vsr *v, const struct vsr_message *message)
     return false;
 }
 
+void vsr_transition_redirect(struct vsr *v, uint64_t peer)
+{
+    struct vsr_transition *t = transition(v);
+    /* A seed past epoch 0 is no descriptor that could be told. */
+    if (vsr_protocol(v)->epoch.previous == NULL)
+        return;
+    t->redirect_peer = peer;
+    t->redirect_pending = true;
+    t->enabled = true;
+}
+
 int vsr_transition_event(struct vsr *v, const struct vsr_event *event,
                          uint32_t lease, bool *handled)
 {
@@ -2416,11 +2427,8 @@ int vsr_transition_event(struct vsr *v, const struct vsr_event *event,
              message->type == VSR_MSG_GET_LOG ||
              vsr_member_index(&p->current, message->from) != VSR_INDEX_NONE ||
              vsr_member_index(p->epoch.previous, message->from) !=
-                 VSR_INDEX_NONE)) {
-            t->redirect_peer = message->from;
-            t->redirect_pending = true;
-            t->enabled = true;
-        }
+                 VSR_INDEX_NONE))
+            vsr_transition_redirect(v, message->from);
         *handled = true;
         return VSR_OK;
     }

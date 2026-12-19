@@ -53,8 +53,7 @@
 #define IOC_WAIT_MAX 32u /* A client's longest wait, in view timeouts. */
 /* What make check runs: each profile with its seeds, IOC_DEFAULT_STEPS actions
  * each, within a minute on one core. Seeds 3, 11 and 12, or for one that fails
- * on a recorded defect the next that passes. Seed 12 of profile 1983 fails I6
- * (open/learner-cannot-prove-it-never-voted). */
+ * on a recorded defect the next that passes. */
 #define DEFAULT_SEEDS 3u
 static const struct {
     uint32_t profile;
@@ -64,7 +63,7 @@ static const struct {
                 {IOC_WARM | IOC_EXTREMES | IOC_PARTITIONS | IOC_HARSH |
                      IOC_DISKS | IOC_MEMBERSHIP | IOC_NETWORK | IOC_LIBRARY |
                      IOC_DAMAGE | IOC_KERNEL,
-                 {3, 11, 13}},
+                 {3, 11, 12}},
                 {IOC_PARTITIONS | IOC_MEMBERSHIP, {3, 11, 12}}};
 
 /* The families, in this order: base, partitions, network, harsh, disks,

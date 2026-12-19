@@ -61,7 +61,7 @@ world's time in milliseconds. With `SEEDS` (`quiet` required) it runs seeds
 `SEED..SEED+SEEDS-1`, prints `FAIL` and the header of each failing seed and
 a summary, and exits 1 on any failure. Without arguments it runs what
 `make check` runs: seeds 3, 11 and 12 under profile 2 and under profile 260
-(`4` and `256`), then seeds 3, 11 and 13 under profile 1983 (every flag: `1`, `2`,
+(`4` and `256`), then seeds 3, 11 and 12 under profile 1983 (every flag: `1`, `2`,
 `4`, `8`, `16`, `32`, `128`, `256`, `512` and `1024`) and seeds 3, 11 and 12 under
 profile 36 (`4` and `32`), 200 actions each, within a minute on one core. Flag
 `64` and a flag no family has are refused with exit status 2. Each run prints
