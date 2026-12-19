@@ -44,7 +44,8 @@ Why:
   voted. It needs the donor's whole log: every commit needed that donor, so the log
   has it, perhaps past what the donor knows to be committed. That covers what was
   committed, not what the replica proposed as a primary and nobody decided
-  (open/faultless-primary-reuses-op).
+  (open/faultless-primary-reuses-op). Nor does it hold for a donor that the epoch
+  removed, or after a second crash (open/lost-state-installs-partial-log).
 
 Rejected:
 
