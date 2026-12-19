@@ -13,13 +13,17 @@ removes it and `make dist` ships its sources. `make`, `make check`,
 `examples/kv-loopback`, builds nothing and tries it on request. `make format` and
 `make shellcheck` cover the directory like any other.
 
+One job builds and runs it, that of `.github/workflows/jepsen.yml`: the script,
+then the Jepsen test of `tests/jepsen/`. It runs every night, and on pull
+requests that change `examples/`, `tests/jepsen/` or the workflow.
+
 Why: an example shows a whole process, with real sockets, files and signals. The
 tests show the library's parts, over harnesses that see inside them, and that is
 what each pull request has to prove. An example would add to every build and
 prove little more.
 
 The price: a pull request that changes the library can break an example and
-nobody sees it there. That is accepted.
+nobody sees it there, but only in the next night's run. That is accepted.
 
 Rejected:
 

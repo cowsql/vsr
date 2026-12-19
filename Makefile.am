@@ -584,6 +584,11 @@ EXTRA_DIST = \
   README.md docs/protocol.md docs/vsr-api.md docs/development.md \
   src/io/uapi/README.md tests/README.md tests/regression/README.md \
   tests/benchmark/README.md tests/jepsen/README.md tests/jepsen/cluster \
+  tests/jepsen/project.clj tests/jepsen/src/vsr/kv.clj \
+  tests/jepsen/src/vsr/kv/checker.clj tests/jepsen/src/vsr/kv/client.clj \
+  tests/jepsen/src/vsr/kv/db.clj tests/jepsen/src/vsr/kv/nodes.clj \
+  tests/jepsen/test/vsr/kv/checker_test.clj \
+  tests/jepsen/test/vsr/kv/client_test.clj \
   tests/walkthroughs/README.md \
   examples/README.md examples/kv-loopback \
   AGENTS.md CLAUDE.md CODING.md DESIGN.md tools/docs docs/design

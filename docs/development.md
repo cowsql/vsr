@@ -114,6 +114,22 @@ break it unseen (decisions/examples-outside-make-check). From the build
 directory, `../../examples/kv-loopback` tries it with three servers on loopback.
 It needs a ring, and exits 77 without one.
 
+The Jepsen test runs the same service on three network namespaces and checks
+that its history is strictly serializable. It needs Java 21 or later, Leiningen
+and Graphviz. From the repository root, with the service built:
+
+```sh
+cd tests/jepsen
+lein test                  # the checker alone, on written histories
+classpath=$(lein classpath)
+./cluster "$(command -v java)" -Djava.awt.headless=true \
+  -Dclojure.compile.path=/dev/shm/classes -cp "$classpath" \
+  clojure.main -m vsr.kv test --kv ../../build/asan/examples/kv
+```
+
+[tests/jepsen/README.md](../tests/jepsen/README.md) says when that needs `sudo`,
+what the options are and what a run leaves behind.
+
 `lint` runs four targets that also run alone. `format-check` and `format` cover
 the C sources under `include/`, `src/`, `tests/` and `examples/`, except the
 vendored `src/io/uapi`; `shellcheck` checks `bootstrap`, `tools/docs`,
@@ -123,9 +139,10 @@ vendored `src/io/uapi`; `shellcheck` checks `bootstrap`, `tools/docs`,
 
 `make check-unit`, `make check-integration`, `make check-regression`,
 `make check-fuzzy` and `make check-walkthroughs` run one test layer;
-`check-fuzzy` runs the seeded scheduler, `tests/fuzzy/cluster`,
+`check-fuzzy` runs the seeded scheduler of the core, `tests/fuzzy/cluster`,
 `tests/fuzzy/cluster_extended`, `tests/fuzzy/cluster_late_votes`,
-`tests/fuzzy/cluster_late_membership` and `tests/fuzzy/cluster_room`.
+`tests/fuzzy/cluster_late_membership` and `tests/fuzzy/cluster_room`, and that
+of the io_uring host, `tests/fuzzy/iocluster`.
 `make check TESTS='tests/unit/store'` runs the programs named. The tests in `XFAIL_TESTS` in `Makefile.am` reproduce open bugs and are
 expected to fail; one that passes is reported as `XPASS` and fails the run.
 A seeded fault campaign is `./tests/fuzzy/cluster SEED 1 STEPS quiet PROFILE
@@ -155,8 +172,8 @@ option to use.
 
 ## Continuous integration
 
-CI (`.github/workflows/ci.yml`) runs one job on every pull request. It installs
-the packages above, runs `./bootstrap`, builds with Clang configured with
+Two workflows run on GitHub. The first, `.github/workflows/ci.yml`, runs one job
+on every pull request. It installs the packages that `make check` needs, runs `./bootstrap`, builds with Clang configured with
 `--enable-werror` (so with ASan and UBSan), runs every test, and runs
 `tools/docs check`. For a pull request that changes only Markdown files or
 files under `docs/`, it runs `tools/docs check` alone.
@@ -170,6 +187,20 @@ The job doesn't stop at the first failure, so one run reports all it can find:
   every test whose program was built and prints `test-suite.log` if one fails.
   An error in a library file leaves almost no test to run.
 - `tools/docs check` runs whatever failed before it.
+
+The second, `.github/workflows/jepsen.yml`, tests real processes. It runs every
+night, when someone starts it, and on pull requests that change `examples/`,
+`tests/jepsen/` or the workflow itself; other pull requests don't wait for it.
+Its one job, of 20 minutes at most, stops at the first failure. It:
+
+1. checks the script that makes the nodes, `tests/jepsen/cluster`;
+2. builds the library and `examples/kv` as `ci.yml` builds, with ASan and UBSan;
+3. runs `examples/kv-loopback`, for which a status of 77 is a failure too;
+4. runs `lein test` in `tests/jepsen`;
+5. runs the Jepsen test three times, with 30 seconds of load each.
+
+The histories and the logs of the servers and clients are the artifact
+`jepsen-store`, also when the job fails.
 
 Temper also runs `tools/docs check` at each delivery, through
 `.temper/hooks/deliver`. The other checks above run by hand.

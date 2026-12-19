@@ -171,14 +171,15 @@ jobs:
           check 'the script gets SIGTERM' 143 "$status"
           killed KILL
           check 'the script gets SIGKILL' 137 "$status"
-      # The packages and the build of ci.yml, for the one program it leaves out.
+      # The packages and the build of ci.yml, for the one program it leaves out,
+      # and Graphviz, with which Elle draws the cycles it finds.
       - name: Install dependencies
         # The runner image also lists Microsoft's repository, which nothing here
         # comes from; an error there would fail the update.
         run: |
           grep -rlF packages.microsoft.com /etc/apt/sources.list.d | xargs -r sudo rm -f
           sudo apt-get update
-          sudo apt-get install -y autoconf automake make clang libclang-rt-dev
+          sudo apt-get install -y autoconf automake make clang libclang-rt-dev graphviz
       - name: Build the library and the service with ASan and UBSan
         run: |
           ./bootstrap
@@ -190,77 +191,57 @@ jobs:
       - name: The service works over loopback
         working-directory: build
         run: ../examples/kv-loopback
-      - name: Three servers on the nodes answer a client
+      # The Jepsen test. All it needs from elsewhere is here once `lein test` has
+      # run: the network of the nodes reaches nothing outside.
+      - name: Cache the Maven packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: maven-${{ hashFiles('tests/jepsen/project.clj') }}
+      - name: Install Leiningen
+        env:
+          VERSION: 2.13.1
+          SHA256: 2e4c36cbaef717d0fa589a1f95e4c526a1cb6c35b48dc92e6dbb30d6f8595b5c
         run: |
-          cat >"$RUNNER_TEMP/environment" <<'END'
-          echo "PATH: ${PATH-unset}"
-          echo "HOME: ${HOME-unset}"
-          echo "JAVA_HOME: ${JAVA_HOME-unset}"
-          echo "java: $(command -v java || echo 'not found')"
-          echo "RLIMIT_MEMLOCK: $(ulimit -l) KiB"
+          jar=$RUNNER_TEMP/leiningen.jar
+          curl -fsSL --retry 5 -o "$jar" "https://github.com/technomancy/leiningen/releases/download/$VERSION/leiningen-$VERSION-standalone.jar"
+          echo "$SHA256  $jar" | sha256sum -c
+          mkdir "$RUNNER_TEMP/bin"
+          cat >"$RUNNER_TEMP/bin/lein" <<END
+          #!/bin/sh
+          exec java -cp "$jar" clojure.main -m leiningen.core.main "\$@"
           END
-          # serve PROGRAM DIRECTORY. What it leaves running dies with it.
-          cat >"$RUNNER_TEMP/serve" <<'END'
-          set -eu
-          # Root may make the logs, and the step after this one reads them.
-          umask 022
-          # Set here, since sudo may drop what the job has.
-          export ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1
-          program=$1 logs=$2 servers=
-          for n in 1 2 3; do
-            nsenter --net="$VSR_NETNS/n$n" "$program" serve "$n" "$logs/$n" \
-              "10.77.0.$n:7100" 10.77.0.1:7000 10.77.0.2:7000 10.77.0.3:7000 \
-              2>"$logs/server-$n.log" &
-            servers="$servers $!"
+          chmod +x "$RUNNER_TEMP/bin/lein"
+          echo "$RUNNER_TEMP/bin" >>"$GITHUB_PATH"
+      - name: The checker refuses what it must
+        working-directory: tests/jepsen
+        run: lein test
+      # Root may run it, with another PATH and HOME, so Leiningen stays outside
+      # and java gets its path and the class path. A run stops its servers
+      # itself, which gives the next one the memory they locked.
+      - name: Three runs are valid
+        working-directory: tests/jepsen
+        run: |
+          java=$(command -v java)
+          classpath=$(lein classpath)
+          cd ../..
+          for run in 1 2 3; do
+            echo "Run $run"
+            $CLUSTER sh -c 'cd tests/jepsen && exec "$@"' sh \
+              "$java" -Djava.awt.headless=true \
+              -Dclojure.compile.path=/dev/shm/classes -cp "$classpath" \
+              clojure.main -m vsr.kv test --kv "$PWD/build/examples/kv"
           done
-          ask() {
-            echo "$1" | "$program" client \
-              10.77.0.1:7100 10.77.0.2:7100 10.77.0.3:7100 2>>"$logs/client.log"
-          }
-          running() {
-            for server in $servers; do kill -0 "$server"; done
-          }
-          # Two servers are a group. The third has to run too before its stop.
-          for n in 1 2 3; do
-            until (: <"/dev/tcp/10.77.0.$n/7100") 2>/dev/null; do
-              running
-              sleep 0.05
-            done
-          done
-          # A transaction without an answer may still execute, so what asks
-          # again only reads.
-          until answer=$(ask 'get x'); do
-            echo "$answer"
-            test "$answer" = 'info timeout'
-            running
-          done
-          answer=$(ask 'append x 1; get x')
-          echo "$answer"
-          test "$answer" = 'ok append x 1; get x 1'
-          kill -TERM $servers
-          for server in $servers; do
-            status=0
-            wait "$server" || status=$?
-            echo "server $server: exit status $status"
-            test "$status" -eq 0
-          done
-          if grep -E 'Sanitizer|runtime error' "$logs"/*.log; then
-            exit 1
-          fi
-          END
-          echo '[outside]'
-          bash "$RUNNER_TEMP/environment"
-          echo '[inside]'
-          $CLUSTER bash "$RUNNER_TEMP/environment"
-          mkdir -p "$RUNNER_TEMP"/kv/{1,2,3}
-          status=0
-          $CLUSTER timeout 60 bash "$RUNNER_TEMP/serve" \
-            "$PWD/build/examples/kv" "$RUNNER_TEMP/kv" || status=$?
-          tail -n +1 "$RUNNER_TEMP"/kv/*.log
-          exit "$status"
-      - name: Keep the servers' logs
+      # An archive, since the names in there have colons, which the artifact
+      # doesn't take, and root may own the files.
+      - name: Pack what the runs left
+        if: always()
+        run: |
+          test ! -d tests/jepsen/store ||
+            sudo tar -C tests/jepsen -cz store >"$RUNNER_TEMP/jepsen-store.tar.gz"
+      - name: Keep it
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: kv-logs
-          path: ${{ runner.temp }}/kv/*.log
+          name: jepsen-store
+          path: ${{ runner.temp }}/jepsen-store.tar.gz

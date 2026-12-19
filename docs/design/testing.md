@@ -26,7 +26,8 @@ Other documents hold the rest:
   [tests/benchmark/README.md](../../tests/benchmark/README.md) the
   benchmark's, and
   [tests/walkthroughs/README.md](../../tests/walkthroughs/README.md) the
-  walkthroughs'.
+  walkthroughs', and [tests/jepsen/README.md](../../tests/jepsen/README.md)
+  says how to run the Jepsen test and what it needs.
 - The area docs (`core/`, `io/`, [sim.md](sim.md),
   [client.md](client.md)) name the tests that prove each area.
 
@@ -47,8 +48,10 @@ Other documents hold the rest:
    `tests/README.md`). The in-memory host and the simulation have no wall
    clock, no threads and no hidden random choice, so a run over them is a
    function of its seed; traces name nodes, queues and effects by stable
-   indices. Tests over real rings are the exception: their faults come from
-   a seed, the kernel's timing does not.
+   indices. Tests over real rings are one exception: their faults come from
+   a seed, the kernel's timing does not. The Jepsen layer is the other: its
+   load is random and no seed replays a run, so it keeps the history and the
+   logs instead.
 5. **Faults stay inside the contract.** A harness injects only outcomes the
    contract it stands for allows: the scheduler fails only retryable
    operations, never the fencing ones (`tests/README.md` flag `16`), and
@@ -83,6 +86,8 @@ CI runs `tools/docs check` on every pull request and, unless the pull
 request changes only Markdown or `docs/`, the same programs in one Clang
 build with `--enable-werror`. It runs the programs that were built even
 when others don't compile ([development.md](../development.md)).
+A workflow of its own, `.github/workflows/jepsen.yml`, runs the Jepsen layer
+every night and on pull requests that change it or `examples/`.
 
 The H, S, W, E, F and X oracles that this doc cites are in
 [harnesses.md](harnesses.md) "Oracles".
@@ -100,6 +105,7 @@ The H, S, W, E, F and X oracles that this doc cites are in
 | libFuzzer | `make fuzz`: `checked`, `validation`, `cluster_fuzz`, `frame`, `entry`, `recovery` | libFuzzer | F1 to F6 |
 | Benchmark | `make benchmark`: `tests/benchmark/core` | `memory_cluster` | H1 to H11, untimed; no thresholds |
 | Walkthroughs | `WALKTHROUGH_TESTS`, `tests/walkthroughs/` | `memory_cluster`, `kv_application` | H1 to H11, X1 |
+| Jepsen | `examples/kv-loopback`; `tests/jepsen/` | `examples/kv` as real processes; `tests/jepsen/cluster` | the script's expected answers; Elle's list-append, and the run's own checks |
 
 **Unit tests** check one private module at a time. Some run the module
 against a double: the core's runtime against a small protocol double
@@ -219,6 +225,23 @@ outside the timed interval. It has no thresholds.
 key-value application of `tests/lib/kv_application.c`. Each shows one feature
 of the core to a reader and checks the state it narrates.
 
+**The Jepsen layer** runs `examples/kv`, an application of the public API, as
+the processes a user would run, built with ASan and UBSan. `make check` has no
+part of it (decisions/examples-outside-make-check).
+
+- `examples/kv-loopback` starts three servers on loopback addresses, gives a few
+  clients transactions whose answers it knows, limits and syntax errors among
+  them, and stops the servers. It needs neither privileges nor Java.
+- `tests/jepsen/` starts each server in a network namespace of its own
+  (decisions/nodes-as-namespaces), and Jepsen drives ten `kv client` processes
+  (decisions/c-client-under-jepsen). Elle generates the load, transactions of
+  appends to lists and reads of them, and checks the history for strict
+  serializability. Nothing is made to fail, so a run is also refused for an
+  operation without success, for too few of them, for a server that ends before
+  its SIGTERM or not with status 0, and for a sanitizer's report. `lein test`
+  shows that the checker bites: the same checker gets a written valid run, and
+  runs with one defect each, which it must refuse.
+
 ### What each layer proves
 
 | Layer | Proves | Does not prove |
@@ -234,6 +257,7 @@ of the core to a reader and checks the state it narrates.
 | libFuzzer | The validator, the checked arithmetic, the decoders, recovery and the scheduler take arbitrary input without a crash, and agree with their oracles | Anything in `make check` or CI: `make fuzz` runs by hand |
 | Benchmark | Nothing: it measures | Any performance bound (open/test-core-measurement) |
 | Walkthroughs | The documented walkthroughs run as narrated | Coverage beyond them |
+| Jepsen | Real processes, on real rings and over a real network stack, give strictly serializable histories when nothing fails, to clients built on `vsr-client.h`; they start, stop and exit without a sanitizer's report | Anything about faults, restarts, snapshots, membership changes or read barriers; the schedules of another run, since none can be replayed; a real network between machines |
 
 ### Validation obligations
 
@@ -362,7 +386,11 @@ don't converge once the faults cease, so the steps before them are checked.
   `src/io/engine.h` it prints a core's operation slots and an engine's
   links, replicas and snapshots when a test fails.
 - **Client** ([client.md](client.md)). `tests/unit/client.c` tests the
-  client bookkeeping alone; no harness in `tests/lib/` drives it.
+  client bookkeeping alone; no harness in `tests/lib/` drives it. The Jepsen
+  layer's clients are processes built on it.
+- **Examples** ([examples/README.md](../../examples/README.md)). The Jepsen
+  layer knows the service by its command lines, the text of a transaction and
+  its exit statuses alone.
 - **Walkthroughs.** The walkthroughs link the in-memory host and plug
   `tests/lib/kv_application.c` into it through `struct mem_application`.
 - **Build.** `Makefile.am` lists each layer's programs, the harness
@@ -391,11 +419,19 @@ don't converge once the faults cease, so the steps before them are checked.
   be made, `uring_refusals` without seccomp user notification.
 - libFuzzer writes a crashing input to `tests/fuzzy/artifacts/`; the
   target that produced it replays it.
+- A Jepsen run that isn't valid exits with a status other than 0 and names the
+  part of the check that refused it. Its directory under `tests/jepsen/store/`
+  holds the history, Elle's account of each anomaly, and every server's and
+  client's log; the job keeps it as an artifact. When a run throws, its servers
+  are stopped as after any other.
 
 ## Known limits
 
 - Tests over real rings do not replay: their faults come from a seed, the
-  kernel's timing does not.
+  kernel's timing does not. A Jepsen run has no seed at all.
+- The Jepsen layer injects no faults. The service it runs has no restarts,
+  snapshots, membership changes or read barriers. A pull request that changes
+  only the library doesn't run it.
 - Some conformance rows skip on the ring (open/test-ring-conformance-skips),
   and NAPI is never polled on a device (open/test-uring-napi-device).
 - The step loop's skip after a blocked MESSAGE is never reached
