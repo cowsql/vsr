@@ -21,7 +21,7 @@
 #define BACKOFF UINT64_C(10)
 #define BACKOFF_MAX UINT64_C(50)
 /* Pinned trailer of the image_checksum() image. */
-#define IMAGE_CRC UINT32_C(0x6b9859d9)
+#define IMAGE_CRC UINT32_C(0x49139b5b)
 
 struct fixture {
     struct vsr_member members[3];
@@ -554,8 +554,11 @@ static void not_primary(void)
     CHECK(lane_status(c, lane).replica == 3);
     CHECK(lane_status(c, lane).attempts == 2);
 
-    /* A duplicate redirect to the current target: IGNORE, nothing changes. */
-    CHECK(reply(c, lane, &r, 6, &o) == VSR_CLIENT_IGNORE);
+    /* A redirect to the current target: IGNORE, even in a later restart. */
+    struct vsr_reply same_target = r;
+    same_target.view = VSR_VIEW_FIRST(1);
+    CHECK(reply(c, lane, &same_target, 6, &o) == VSR_CLIENT_IGNORE);
+    CHECK(o.restart == 0 && client_status(c).restart == 0);
     CHECK(lane_status(c, lane).attempts == 2);
     CHECK(lane_status(c, lane).deadline_ns == 5 + TIMEOUT);
 
@@ -641,7 +644,9 @@ static void new_epoch(void)
     struct vsr_membership epoch2 = {2, big, 4, 1};
     r.membership = &epoch2;
     r.primary = 5;
+    r.view = VSR_VIEW_FIRST(1);
     CHECK(vsr_client_reply(c, lane, &r, 3, &o) == VSR_ELIMIT);
+    CHECK(o.restart == 1 && client_status(c).restart == 1);
     CHECK(o.action == VSR_CLIENT_RETRY && o.attempt.request.epoch == 2);
     CHECK(o.attempt.replica == 5);
     s = client_status(c);
@@ -650,7 +655,9 @@ static void new_epoch(void)
     /* A malformed membership is EINVAL and changes nothing. */
     struct vsr_membership broken = {3, big, 4, 2};
     r.membership = &broken;
+    r.view = VSR_VIEW_FIRST(2);
     CHECK(vsr_client_reply(c, lane, &r, 4, &o) == VSR_EINVAL);
+    CHECK(o.restart == 0 && client_status(c).restart == 1);
     CHECK(client_status(c).epoch == 2);
 
     /* A well-formed membership above VSR_MAX_MEMBERS is malformed too: no
@@ -860,6 +867,7 @@ static void detached(void)
     q.request.client = who;
     q.request.number = 100;
     q.op = 30;
+    q.view = VSR_VIEW_FIRST(1);
     q.status = VSR_REPLY_CLIENT_STATE;
     q.flags = VSR_REPLY_EXECUTED;
     CHECK(vsr_client_queried(c, lanes[1], &q, 7, NULL) == VSR_EINVAL);
@@ -867,25 +875,29 @@ static void detached(void)
     struct vsr_reply foreign = q;
     foreign.request.client.lo = 99;
     CHECK(vsr_client_queried(c, lanes[1], &foreign, 7, &o) == VSR_OK);
-    CHECK(o.action == VSR_CLIENT_IGNORE);
+    CHECK(o.action == VSR_CLIENT_IGNORE && o.restart == 0);
+    CHECK(client_status(c).restart == 0);
     CHECK(lane_status(c, lanes[1]).state == VSR_CLIENT_LANE_QUERYING);
     CHECK(vsr_client_queried(c, lanes[1], &q, 7, &o) == VSR_OK);
     CHECK(o.action == VSR_CLIENT_DONE && o.lane == lanes[1]);
-    CHECK(o.status == VSR_REPLY_CLIENT_STATE);
-    CHECK(vsr_client_min_op(c) == 30);
+    CHECK(o.status == VSR_REPLY_CLIENT_STATE && o.restart == 1);
+    CHECK(vsr_client_min_op(c) == 30 && client_status(c).min_restart == 1);
     CHECK(lane_status(c, lanes[1]).state == VSR_CLIENT_LANE_IDLE);
     CHECK(lane_status(c, lanes[1]).next_number == 101);
     /* Once IDLE, a duplicate answer is IGNORE. */
     CHECK(vsr_client_queried(c, lanes[1], &q, 7, &o) == VSR_OK);
-    CHECK(o.action == VSR_CLIENT_IGNORE);
+    CHECK(o.action == VSR_CLIENT_IGNORE && o.restart == 0);
 
     /* Lane 2: a later number is known, so this one will never execute. */
     CHECK(vsr_client_query(c, lanes[2], &who, &replica) == VSR_OK);
     q.request.client = who;
     q.request.number = 101;
     q.flags = 0;
+    q.view = VSR_VIEW_FIRST(2);
     CHECK(vsr_client_queried(c, lanes[2], &q, 8, &o) == VSR_OK);
     CHECK(o.action == VSR_CLIENT_FAILED && o.status == VSR_REPLY_STALE_REQUEST);
+    CHECK(o.restart == 2 && client_status(c).restart == 2);
+    CHECK(vsr_client_min_op(c) == 30 && client_status(c).min_restart == 1);
     CHECK(lane_status(c, lanes[2]).state == VSR_CLIENT_LANE_IDLE);
 
     /* Lane 3: local knowledge that cannot prove anything. */
@@ -893,8 +905,10 @@ static void detached(void)
     q.request.client = who;
     q.request.number = 100;
     q.flags = 0; /* Known but not executed. */
+    q.view = VSR_VIEW_FIRST(3);
     CHECK(vsr_client_queried(c, lanes[3], &q, 9, &o) == VSR_OK);
-    CHECK(o.action == VSR_CLIENT_IGNORE);
+    CHECK(o.action == VSR_CLIENT_IGNORE && o.restart == 0);
+    CHECK(client_status(c).restart == 2);
     CHECK(lane_status(c, lanes[3]).state == VSR_CLIENT_LANE_DETACHED);
     CHECK(vsr_client_query(c, lanes[3], &who, &replica) == VSR_OK);
     q.request.number = 99;
@@ -1009,8 +1023,8 @@ static void reads(void)
                                     {4, VSR_MEMBER_FULL, 0}};
     struct vsr_membership group = {0, members, 4, 1};
     CHECK(vsr_client_learn(c, &group, 3) == VSR_OK);
-    vsr_client_observe(c, 12);
-    vsr_client_observe(c, 8);
+    CHECK(vsr_client_observe(c, 0, 12) == 0);
+    CHECK(vsr_client_observe(c, 0, 8) == 0);
     CHECK(vsr_client_min_op(c) == 12);
     CHECK(vsr_client_read(c, VSR_READ_LINEARIZABLE, VSR_NO_DEADLINE, &barrier,
                           &replica) == VSR_OK);
@@ -1024,11 +1038,125 @@ static void reads(void)
         CHECK(barrier.min_op == 12 && barrier.deadline_ns == 100 + i);
         CHECK(barrier.consistency == VSR_READ_CAUSAL);
     }
-    vsr_client_observe(c, 40);
+    CHECK(vsr_client_observe(c, 0, 40) == 0);
     CHECK(vsr_client_read(c, VSR_READ_CAUSAL, 0, &barrier, &replica) == VSR_OK);
     CHECK(barrier.min_op == 40 && replica == 4);
     CHECK(vsr_client_min_op(NULL) == 0);
+    CHECK(vsr_client_observe(NULL, VSR_VIEW_FIRST(1), 5) == 0);
     teardown(&f);
+}
+
+static void check_position(struct vsr_client *c, uint32_t known,
+                           uint32_t number, uint64_t op)
+{
+    struct vsr_client_status s = client_status(c);
+    CHECK(s.restart == known && s.min_restart == number && s.min_op == op);
+    CHECK(vsr_client_min_op(c) == op);
+    struct vsr_read_barrier barrier;
+    uint64_t replica;
+    CHECK(vsr_client_read(c, VSR_READ_CAUSAL, 0, &barrier, &replica) == VSR_OK);
+    CHECK(barrier.restart == number && barrier.min_op == op);
+}
+
+/* Learning of a restart is not proof of a position in the new history.
+ * Old observations cannot strengthen the dependency, even if it is still
+ * from their history. A new position replaces it, not just its number. */
+static void restart_position(void)
+{
+    struct fixture f;
+    struct vsr_client_outcome o;
+    setup(&f, 2, 3);
+    struct vsr_client *c = f.client;
+    uint32_t lane = open_lane(c, 1, 1);
+    uint32_t old = open_lane(c, 2, 1);
+    struct vsr_client_attempt a = begin(c, lane, 0);
+    struct vsr_client_attempt b = begin(c, old, 0);
+    CHECK(vsr_client_observe(c, 1, 90) == 0);
+    check_position(c, 0, 0, 90);
+    struct vsr_reply r = answer(&a, VSR_REPLY_BUSY);
+    r.view = VSR_VIEW_FIRST(1) + 2;
+    CHECK(reply(c, lane, &r, 1, &o) == VSR_CLIENT_WAIT && o.restart == 1);
+    check_position(c, 1, 0, 90);
+
+    struct vsr_reply late = answer(&b, VSR_REPLY_OK);
+    late.op = 200;
+    CHECK(reply(c, old, &late, 2, &o) == VSR_CLIENT_DONE && o.restart == 0);
+    CHECK(vsr_client_observe(c, 10, 300) == 0);
+    check_position(c, 1, 0, 90);
+
+    r.status = VSR_REPLY_OK;
+    r.flags = VSR_REPLY_EXECUTED;
+    r.op = 41;
+    CHECK(reply(c, lane, &r, 3, &o) == VSR_CLIENT_DONE && o.restart == 0);
+    check_position(c, 1, 1, 41);
+
+    CHECK(vsr_client_observe(c, VSR_VIEW_FIRST(2), UINT64_MAX) == 0);
+    CHECK(vsr_client_observe(c, UINT64_MAX, 11) == 0);
+    check_position(c, 1, 1, 41);
+    CHECK(vsr_client_observe(c, VSR_VIEW_FIRST(2), 11) == 2);
+    CHECK(vsr_client_observe(c, VSR_VIEW_FIRST(2) + 1, 10) == 0);
+    check_position(c, 2, 2, 11);
+    CHECK(vsr_client_observe(c, VSR_VIEW_FIRST(2), 12) == 0);
+    CHECK(vsr_client_observe(c, VSR_VIEW_FIRST(1) + 3, 300) == 0);
+    check_position(c, 2, 2, 12);
+    struct vsr_read_barrier barrier;
+    uint64_t replica;
+    CHECK(vsr_client_read(c, VSR_READ_LINEARIZABLE, 0, &barrier, &replica) ==
+          VSR_OK);
+    CHECK(barrier.restart == 0 && barrier.min_op == 0);
+    teardown(&f);
+}
+
+/* Every accepted status can report a restart, independently of topology.
+ * IGNORE (including read rejections) must not consume the notification. */
+static void restart_replies(void)
+{
+    const struct {
+        uint32_t status, action;
+    } cases[] = {
+        {VSR_REPLY_OK, VSR_CLIENT_DONE},
+        {VSR_REPLY_BUSY, VSR_CLIENT_WAIT},
+        {VSR_REPLY_NOT_PRIMARY, VSR_CLIENT_RETRY},
+        {VSR_REPLY_NEW_EPOCH, VSR_CLIENT_RETRY},
+        {VSR_REPLY_INVALID, VSR_CLIENT_FAILED},
+        {VSR_REPLY_LIMIT, VSR_CLIENT_FAILED},
+        {VSR_REPLY_STALE_REQUEST, VSR_CLIENT_FAILED},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        struct fixture f;
+        struct vsr_client_outcome o;
+        setup(&f, 2, 3);
+        struct vsr_client *c = f.client;
+        uint32_t lane = open_lane(c, 1, 1);
+        uint32_t other = open_lane(c, 2, 1);
+        struct vsr_client_attempt a = begin(c, lane, 0);
+        struct vsr_client_attempt b = begin(c, other, 0);
+        struct vsr_reply r = answer(&a, VSR_REPLY_RESTARTED);
+        r.view = VSR_VIEW_FIRST(8) + 7;
+        r.primary = 2;
+        r.op = 4;
+        CHECK(reply(c, lane, &r, 1, &o) == VSR_CLIENT_IGNORE && o.restart == 0);
+        CHECK(client_status(c).restart == 0);
+        struct vsr_membership next = f.seed;
+        next.epoch++;
+        r.status = cases[i].status;
+        r.flags = r.status == VSR_REPLY_OK ? VSR_REPLY_EXECUTED : 0;
+        if (r.status == VSR_REPLY_NEW_EPOCH) {
+            r.membership = &next;
+        }
+        CHECK(reply(c, other, &r, 1, &o) == VSR_CLIENT_IGNORE &&
+              o.restart == 0);
+        CHECK(client_status(c).restart == 0);
+        CHECK(reply(c, lane, &r, 2, &o) == cases[i].action && o.restart == 8);
+        if (o.action == VSR_CLIENT_DONE) {
+            check_position(c, 8, 8, 4);
+        } else {
+            check_position(c, 8, 0, 0);
+        }
+        r.request = b.request.id;
+        CHECK(reply(c, other, &r, 3, &o) == cases[i].action && o.restart == 0);
+        teardown(&f);
+    }
 }
 
 /* Export and import round-trip lanes, counters, pending identities, the
@@ -1051,18 +1179,18 @@ static void persistence(void)
     CHECK(vsr_client_close(c, l0) == VSR_OK);
     struct vsr_client_attempt a1 = begin(c, l1, 0);
     struct vsr_client_attempt a2 = begin(c, l2, 0);
+    CHECK(vsr_client_observe(c, VSR_VIEW_FIRST(1), 42) == 1);
     struct vsr_reply r = answer(&a2, VSR_REPLY_BUSY);
-    r.view = 3;
+    r.view = VSR_VIEW_FIRST(2) + 3;
     r.primary = 2;
     r.membership = &f.seed;
-    CHECK(reply(c, l2, &r, 1, &o) == VSR_CLIENT_WAIT);
-    vsr_client_observe(c, 42);
+    CHECK(reply(c, l2, &r, 1, &o) == VSR_CLIENT_WAIT && o.restart == 2);
     struct vsr_client_attempt a3 = begin(c, l3, 0);
     r = answer(&a3, VSR_REPLY_OK);
     CHECK(reply(c, l3, &r, 1, &o) == VSR_CLIENT_DONE);
 
     size_t size = vsr_client_export_size(c);
-    CHECK(size == 72 + 3 * 48 + 3 * 16 + 4);
+    CHECK(size == 80 + 3 * 48 + 3 * 16 + 4);
     CHECK(vsr_client_export(c, image, size - 1, &written) == VSR_ELIMIT);
     CHECK(written == size);
     CHECK(vsr_client_export(c, NULL, 0, &written) == VSR_ELIMIT);
@@ -1082,17 +1210,17 @@ static void persistence(void)
         image[i] ^= 0x10;
     }
     /* A newer version, even well checksummed, is rejected. */
+    image[4] = 3;
+    reseal(image, size);
+    CHECK(vsr_client_import(g.client, image, size) == VSR_EINVAL);
     image[4] = 2;
-    reseal(image, size);
-    CHECK(vsr_client_import(g.client, image, size) == VSR_EINVAL);
-    image[4] = 1;
     /* A structurally wrong lane, well checksummed. */
-    unsigned char saved = image[72 + 24];
+    unsigned char saved = image[80 + 24];
     CHECK(saved == 51); /* next_number of the first lane record. */
-    image[72 + 24] = 0;
+    image[80 + 24] = 0;
     reseal(image, size);
     CHECK(vsr_client_import(g.client, image, size) == VSR_EINVAL);
-    image[72 + 24] = saved;
+    image[80 + 24] = saved;
     reseal(image, size);
     CHECK(client_status(g.client).lanes == 0);
 
@@ -1109,7 +1237,8 @@ static void persistence(void)
     CHECK(s.state == VSR_CLIENT_LANE_IDLE && s.next_number == 10);
     struct vsr_client_status cs = client_status(c);
     struct vsr_client_status ds = client_status(d);
-    CHECK(ds.epoch == cs.epoch && ds.primary == 2 && ds.min_op == 42);
+    CHECK(ds.epoch == cs.epoch && ds.primary == 2);
+    check_position(d, 2, 1, 42);
     CHECK(ds.lanes == 3 && ds.busy == 2);
     CHECK(ds.membership != NULL && ds.membership->count == 3);
     CHECK(ds.membership->faults == 1 && ds.membership->members[1].id == 2);
@@ -1149,14 +1278,38 @@ static void persistence(void)
     CHECK(vsr_client_import(g.client, image, size) == VSR_OK);
     ds = client_status(g.client);
     CHECK(ds.epoch == 5 && ds.membership->members[0].id == 7);
-    CHECK(ds.primary == VSR_NO_REPLICA && ds.min_op == 42);
+    CHECK(ds.primary == VSR_NO_REPLICA);
+    check_position(g.client, 2, 1, 42);
     teardown(&g);
+
+    /* Compare the positions independently of the latest known number. */
+    const struct {
+        uint32_t number;
+        uint64_t op;
+    } held[] = {
+        {0, 900},
+        {1, 50},
+        {3, 3},
+    };
+    for (size_t i = 0; i < sizeof(held) / sizeof(held[0]); i++) {
+        setup(&g, 4, 3);
+        uint32_t number = held[i].number;
+        CHECK(vsr_client_observe(g.client, VSR_VIEW_FIRST(number),
+                                 held[i].op) == number);
+        CHECK(vsr_client_import(g.client, image, size) == VSR_OK);
+        if (number == 0) {
+            check_position(g.client, 2, 1, 42);
+        } else {
+            check_position(g.client, number == 1 ? 2 : 3, number, held[i].op);
+        }
+        teardown(&g);
+    }
 
     /* An empty client round-trips too. */
     setup_options(&g, 1, 1);
     g.options.seed = NULL;
     create(&g);
-    CHECK(vsr_client_export_size(g.client) == 76);
+    CHECK(vsr_client_export_size(g.client) == 84);
     CHECK(vsr_client_export(g.client, again, sizeof(again), &written) ==
           VSR_OK);
     CHECK(vsr_client_import(g.client, again, written) == VSR_OK);
@@ -1204,9 +1357,9 @@ static void independent_lanes(void)
     teardown(&f);
 }
 
-/* Randomized: many lanes driven through random replies, timeouts, restarts
- * and resolutions, checking the lane invariants after every step. Earlier
- * replies are replayed, late or duplicated, to their lane or another. */
+/* Randomized: many lanes driven through replies, timeouts, group restarts,
+ * client restarts and resolutions. Earlier replies, including those from lost
+ * histories, are replayed late or duplicated to their lane or another. */
 #define RANDOM_LANES 6u
 #define RANDOM_BODIES 3u
 #define RANDOM_SENT 16u
@@ -1243,6 +1396,10 @@ struct world {
     uint64_t serial;
     uint64_t view;
     uint64_t op;
+    uint64_t past_op; /* The last position before the latest group restart. */
+    uint32_t group_restart;
+    uint32_t known_restart;
+    uint32_t min_restart;
     struct sent sent[RANDOM_SENT];
     uint32_t sent_count;
 };
@@ -1320,6 +1477,27 @@ static void check_outcome(struct world *w, uint32_t lane,
     }
 }
 
+/* Account for evidence the program accepted, independently of client state. */
+static uint32_t model_observation(struct world *w, uint64_t view, uint64_t op,
+                                  bool has_position)
+{
+    uint32_t number = VSR_VIEW_RESTART(view);
+    if (number < w->known_restart) {
+        return 0;
+    }
+    uint32_t notice = number > w->known_restart ? number : 0;
+    w->known_restart = number;
+    if (has_position) {
+        if (number != w->min_restart) {
+            w->min_restart = number;
+            w->min_op = op;
+        } else if (op > w->min_op) {
+            w->min_op = op;
+        }
+    }
+    return notice;
+}
+
 static void check_world(struct world *w)
 {
     struct vsr_client *c = w->fixture.client;
@@ -1327,9 +1505,9 @@ static void check_world(struct world *w)
     uint64_t deadline = VSR_NO_DEADLINE;
     uint32_t open = 0;
     uint32_t busy = 0;
-    CHECK(cs.min_op >= w->min_op);
+    CHECK(cs.restart == w->known_restart);
+    CHECK(cs.min_restart == w->min_restart && cs.min_op == w->min_op);
     CHECK(cs.epoch >= w->epoch);
-    w->min_op = cs.min_op;
     w->epoch = cs.epoch;
     CHECK(cs.membership == NULL || cs.membership->epoch <= cs.epoch);
     for (uint32_t i = 0; i < RANDOM_LANES; i++) {
@@ -1417,6 +1595,18 @@ static void deliver(struct world *w, uint32_t lane, const struct vsr_reply *r)
     if (!matches) {
         CHECK(o.action == VSR_CLIENT_IGNORE);
     }
+    if (matches) {
+        if (r->status == VSR_REPLY_OK) {
+            CHECK(o.action == VSR_CLIENT_DONE);
+        } else if (r->status == VSR_REPLY_INVALID ||
+                   r->status == VSR_REPLY_LIMIT ||
+                   r->status == VSR_REPLY_STALE_REQUEST) {
+            CHECK(o.action == VSR_CLIENT_FAILED);
+        } else if (r->status == VSR_REPLY_BUSY &&
+                   s.state == VSR_CLIENT_LANE_PENDING) {
+            CHECK(o.action == VSR_CLIENT_WAIT);
+        }
+    }
     /* A NEW_EPOCH in the attempt's own routing epoch answered another. */
     if (r->status == VSR_REPLY_NEW_EPOCH && r->membership != NULL &&
         r->membership->epoch == m->last_epoch) {
@@ -1426,7 +1616,7 @@ static void deliver(struct world *w, uint32_t lane, const struct vsr_reply *r)
     struct vsr_client_status ct = client_status(c);
     switch (o.action) {
     case VSR_CLIENT_IGNORE:
-        CHECK(result == VSR_OK);
+        CHECK(result == VSR_OK && o.restart == 0);
         CHECK(memcmp(&s, &t, sizeof(s)) == 0);
         CHECK(ct.epoch == cs.epoch && ct.primary == cs.primary);
         CHECK(ct.min_op == cs.min_op && ct.membership == cs.membership);
@@ -1435,7 +1625,6 @@ static void deliver(struct world *w, uint32_t lane, const struct vsr_reply *r)
         break;
     case VSR_CLIENT_DONE:
         CHECK(r->status == VSR_REPLY_OK);
-        CHECK(vsr_client_min_op(c) >= r->op);
         break;
     case VSR_CLIENT_FAILED:
         CHECK(o.status == r->status);
@@ -1468,6 +1657,10 @@ static void deliver(struct world *w, uint32_t lane, const struct vsr_reply *r)
               r->status == VSR_REPLY_NEW_EPOCH);
         CHECK(o.attempt.attempt == s.attempts + 1);
         break;
+    }
+    if (o.action != VSR_CLIENT_IGNORE) {
+        CHECK(o.restart == model_observation(w, r->view, r->op,
+                                             o.action == VSR_CLIENT_DONE));
     }
     check_outcome(w, lane, &o);
 }
@@ -1503,14 +1696,14 @@ static void random_reply(struct world *w, uint32_t lane)
     } else if (skew == 1) {
         r.request.number++;
     }
-    r.status = test_random_bounded(&w->random, VSR_REPLY_TIMEOUT + 1);
+    r.status = test_random_bounded(&w->random, VSR_REPLY_RESTARTED + 1);
     if (r.status == VSR_REPLY_OK || (r.status == VSR_REPLY_CLIENT_STATE &&
                                      test_random_bounded(&w->random, 2) == 0)) {
         r.flags = VSR_REPLY_EXECUTED;
         r.op = ++w->op;
     }
     w->view += test_random_bounded(&w->random, 2);
-    r.view = w->view;
+    r.view = VSR_VIEW_FIRST(w->group_restart) + w->view;
     r.membership = random_membership(w);
     r.primary = test_random_bounded(&w->random, 7);
     deliver(w, lane, record(w, lane, &r));
@@ -1595,6 +1788,7 @@ static void random_resolve(struct world *w, uint32_t lane)
     struct vsr_reply q;
     memset(&q, 0, sizeof(q));
     q.request.client = who;
+    q.view = VSR_VIEW_FIRST(w->group_restart) + w->view;
     q.status = test_random_bounded(&w->random, 4) == 0
                    ? VSR_REPLY_CLIENT_UNKNOWN
                    : VSR_REPLY_CLIENT_STATE;
@@ -1607,14 +1801,17 @@ static void random_resolve(struct world *w, uint32_t lane)
         }
     }
     CHECK(vsr_client_queried(c, lane, &q, w->now, &o) == VSR_OK);
-    if (o.action == VSR_CLIENT_DONE) {
-        CHECK(q.request.number == m->request.id.number && q.flags != 0);
-    } else if (o.action == VSR_CLIENT_FAILED) {
-        CHECK(q.request.number > m->request.id.number);
-        CHECK(o.status == VSR_REPLY_STALE_REQUEST);
-        m->stale = true;
+    if (q.status == VSR_REPLY_CLIENT_STATE &&
+        q.request.number == m->request.id.number && q.flags != 0) {
+        CHECK(o.action == VSR_CLIENT_DONE);
+        CHECK(o.restart == model_observation(w, q.view, q.op, true));
+    } else if (q.status == VSR_REPLY_CLIENT_STATE &&
+               q.request.number > m->request.id.number) {
+        CHECK(o.action == VSR_CLIENT_FAILED &&
+              o.status == VSR_REPLY_STALE_REQUEST);
+        CHECK(o.restart == model_observation(w, q.view, q.op, false));
     } else {
-        CHECK(o.action == VSR_CLIENT_IGNORE);
+        CHECK(o.action == VSR_CLIENT_IGNORE && o.restart == 0);
         CHECK(lane_status(c, lane).state == VSR_CLIENT_LANE_DETACHED);
     }
     check_outcome(w, lane, &o);
@@ -1635,7 +1832,9 @@ static void random_restart(struct world *w)
     struct vsr_client_status before = client_status(c);
     struct vsr_client_status after = client_status(next.client);
     CHECK(before.epoch == after.epoch && before.primary == after.primary);
-    CHECK(before.min_op == after.min_op && before.lanes == after.lanes);
+    CHECK(before.min_op == after.min_op &&
+          before.min_restart == after.min_restart);
+    CHECK(before.restart == after.restart && before.lanes == after.lanes);
     CHECK(before.busy == after.busy);
     /* What was imported exports byte for byte. */
     unsigned char again[1024];
@@ -1663,7 +1862,7 @@ static void random_step(struct world *w)
     struct model *m = &w->lanes[lane];
     struct vsr_client_attempt a;
     struct vsr_client_outcome o;
-    switch (test_random_bounded(&w->random, 18)) {
+    switch (test_random_bounded(&w->random, 19)) {
     case 0:
         if (!m->open) {
             uint32_t got;
@@ -1737,7 +1936,7 @@ static void random_step(struct world *w)
         uint32_t fired = 0;
         int result;
         while ((result = vsr_client_time(c, w->now, &o)) == 1) {
-            CHECK(o.action == VSR_CLIENT_RETRY);
+            CHECK(o.action == VSR_CLIENT_RETRY && o.restart == 0);
             check_outcome(w, o.lane, &o);
             CHECK(++fired <= RANDOM_LANES);
         }
@@ -1763,15 +1962,26 @@ static void random_step(struct world *w)
     case 16:
         random_learn(w);
         break;
-    default: {
-        struct vsr_read_barrier barrier;
-        uint64_t replica;
-        vsr_client_observe(c, w->op);
-        CHECK(vsr_client_read(c, VSR_READ_CAUSAL, w->now, &barrier, &replica) ==
-              VSR_OK);
-        CHECK(barrier.min_op == vsr_client_min_op(c));
+    case 17: {
+        uint64_t view = VSR_VIEW_FIRST(w->group_restart) + w->view;
+        uint64_t op = w->op;
+        if (w->group_restart != 0 && test_random_bounded(&w->random, 3) == 0) {
+            view = VSR_VIEW_FIRST(w->group_restart - 1);
+            op = w->past_op;
+        }
+        CHECK(vsr_client_observe(c, view, op) ==
+              model_observation(w, view, op, true));
+        check_position(c, w->known_restart, w->min_restart, w->min_op);
         break;
     }
+    default:
+        if (test_random_bounded(&w->random, 4) == 0) {
+            w->group_restart++;
+            w->view = 0;
+            w->past_op = w->op;
+            w->op = 0;
+        }
+        break;
     }
     check_world(w);
 }
@@ -1833,9 +2043,10 @@ static void stale_new_epoch(void)
     CHECK(after.attempts == before.attempts && after.replica == 4);
     CHECK(client_status(c).primary == 4 && client_status(c).epoch == 1);
     /* Also when the epoch's primary moved in a newer view meanwhile. */
-    redirect.view = 5;
+    redirect.view = VSR_VIEW_FIRST(1) + 5;
     redirect.primary = 3;
     CHECK(reply(c, lane, &redirect, 3, &o) == VSR_CLIENT_IGNORE);
+    CHECK(o.restart == 0 && client_status(c).restart == 0);
     CHECK(client_status(c).primary == 4);
     CHECK(lane_status(c, lane).deadline_ns == before.deadline_ns);
 
@@ -1994,12 +2205,13 @@ static void image_checksum(void)
     struct vsr_client_attempt a = begin(c, pending, 0);
     struct vsr_reply r = answer(&a, VSR_REPLY_NOT_PRIMARY);
     r.membership = &f.seed;
-    r.view = 4;
+    CHECK(vsr_client_observe(c, VSR_VIEW_FIRST(0x10203),
+                             UINT64_C(0x0102030405060708)) == 0x10203);
+    r.view = VSR_VIEW_FIRST(0x40506) + 4;
     r.primary = 2;
     CHECK(reply(c, pending, &r, 1, &o) == VSR_CLIENT_RETRY);
-    vsr_client_observe(c, 0x0102030405060708u);
     CHECK(vsr_client_export(c, image, sizeof(image), &written) == VSR_OK);
-    CHECK(written == 72 + 2 * 48 + 3 * 16 + 4);
+    CHECK(written == 80 + 2 * 48 + 3 * 16 + 4);
     uint32_t trailer =
         (uint32_t)image[written - 4] | (uint32_t)image[written - 3] << 8 |
         (uint32_t)image[written - 2] << 16 | (uint32_t)image[written - 1] << 24;
@@ -2034,7 +2246,8 @@ static void check_untouched(struct vsr_client *client,
     struct vsr_client_status s = client_status(client);
     CHECK(s.lanes == 0 && s.busy == 0);
     CHECK(s.epoch == expected->epoch && s.primary == expected->primary);
-    CHECK(s.min_op == expected->min_op);
+    CHECK(s.min_op == expected->min_op && s.restart == expected->restart &&
+          s.min_restart == expected->min_restart);
     CHECK(s.membership == expected->membership);
     CHECK(s.membership == NULL ||
           s.membership->epoch == expected->membership->epoch);
@@ -2063,13 +2276,13 @@ static void image_rejections(void)
     CHECK(idle == 0 && gap == 1 && busy == 2);
     CHECK(vsr_client_close(c, gap) == VSR_OK);
     (void)begin(c, busy, 0);
-    vsr_client_observe(c, 11);
+    CHECK(vsr_client_observe(c, VSR_VIEW_FIRST(1), 11) == 1);
     CHECK(vsr_client_export(c, image, sizeof(image), &size) == VSR_OK);
-    CHECK(size == 72 + 2 * 48 + 3 * 16 + 4);
+    CHECK(size == 80 + 2 * 48 + 3 * 16 + 4);
 
     /* The target knows another topology, which must survive. */
     setup(&g, 3, 3);
-    vsr_client_observe(g.client, 3);
+    CHECK(vsr_client_observe(g.client, VSR_VIEW_FIRST(2), 3) == 2);
     struct vsr_client_status expected = client_status(g.client);
     CHECK(expected.membership != NULL);
 
@@ -2087,39 +2300,52 @@ static void image_rejections(void)
     }
     check_untouched(g.client, &expected);
 
-    const size_t L0 = 72;      /* The IDLE lane record. */
-    const size_t L1 = 72 + 48; /* The pending lane record. */
-    const size_t M0 = 72 + 96; /* The first member record. */
+    /* A version 1 image has no restart fields and its own valid checksum. */
+    memcpy(bad, image, 72);
+    memcpy(bad + 72, image + 80, size - 80);
+    put_field(bad, &(struct corruption){4, 4, 1});
+    put_field(bad, &(struct corruption){16, 8, size - 8});
+    reseal(bad, size - 8);
+    CHECK(vsr_client_import(g.client, bad, size - 8) == VSR_EINVAL);
+    check_untouched(g.client, &expected);
+
+    const size_t L0 = 80;      /* The IDLE lane record. */
+    const size_t L1 = 80 + 48; /* The pending lane record. */
+    const size_t M0 = 80 + 96; /* The first member record. */
     const struct corruption fields[] = {
-        {0, 4, 0x43525357},        /* magic */
-        {4, 4, 0},                 /* version */
-        {4, 4, 2},                 /* newer version */
-        {8, 4, 1},                 /* lane records vs size */
-        {8, 4, 3},                 /* lane records vs size */
-        {12, 4, 2},                /* member records vs size */
-        {12, 4, 4},                /* member records vs size */
-        {16, 8, 72 + 96 + 48 + 3}, /* image bytes */
-        {16, 8, 72 + 96 + 48 + 5}, /* image bytes */
-        {24, 8, UINT64_MAX},       /* epoch */
-        {24, 8, 1},                /* epoch below the membership's */
-        {32, 8, UINT64_MAX},       /* view */
-        {48, 8, UINT64_MAX},       /* min_op */
-        {56, 8, 3},                /* membership epoch above epoch */
-        {56, 8, UINT64_MAX},       /* membership epoch */
-        {64, 4, 2},                /* faults: 2 * 2 + 1 > 3 */
-        {68, 4, 0},                /* members without the known flag */
-        {68, 4, 4 | 1},            /* unknown topology flag */
-        {L0, 4, 2},                /* lane indexes not increasing */
-        {L0 + 4, 4, 2},            /* unknown lane flag */
-        {L0 + 24, 8, 0},           /* next_number */
-        {L0 + 32, 8, 4},           /* pending number while IDLE */
-        {L0 + 40, 4, 1},           /* type while IDLE */
-        {L0 + 44, 4, 1},           /* attempts while IDLE */
-        {L1, 4, 0},                /* lane indexes not increasing */
-        {L1 + 16, 8, 1},           /* incarnation of the other lane */
-        {L1 + 24, 8, 9},           /* pending != next - 1 */
-        {L1 + 32, 8, 0},           /* pending flag without a number */
-        {L1 + 32, 8, 8},           /* pending == next */
+        {0, 4, 0x43525357},           /* magic */
+        {4, 4, 0},                    /* version */
+        {4, 4, 1},                    /* older version */
+        {4, 4, 3},                    /* newer version */
+        {8, 4, 1},                    /* lane records vs size */
+        {8, 4, 3},                    /* lane records vs size */
+        {12, 4, 2},                   /* member records vs size */
+        {12, 4, 4},                   /* member records vs size */
+        {16, 8, 80 + 96 + 48 + 3},    /* image bytes */
+        {16, 8, 80 + 96 + 48 + 5},    /* image bytes */
+        {24, 8, UINT64_MAX},          /* epoch */
+        {24, 8, 1},                   /* epoch below the membership's */
+        {32, 8, UINT64_MAX},          /* view */
+        {48, 8, UINT64_MAX},          /* min_op */
+        {56, 8, 3},                   /* membership epoch above epoch */
+        {56, 8, UINT64_MAX},          /* membership epoch */
+        {64, 4, 2},                   /* faults: 2 * 2 + 1 > 3 */
+        {68, 4, 0},                   /* members without the known flag */
+        {68, 4, 4 | 1},               /* unknown topology flag */
+        {72, 4, VSR_MAX_RESTART + 1}, /* latest restart out of range */
+        {76, 4, 2},                   /* position from an unknown restart */
+        {32, 8, VSR_VIEW_FIRST(2)},   /* view from an unknown restart */
+        {L0, 4, 2},                   /* lane indexes not increasing */
+        {L0 + 4, 4, 2},               /* unknown lane flag */
+        {L0 + 24, 8, 0},              /* next_number */
+        {L0 + 32, 8, 4},              /* pending number while IDLE */
+        {L0 + 40, 4, 1},              /* type while IDLE */
+        {L0 + 44, 4, 1},              /* attempts while IDLE */
+        {L1, 4, 0},                   /* lane indexes not increasing */
+        {L1 + 16, 8, 1},              /* incarnation of the other lane */
+        {L1 + 24, 8, 9},              /* pending != next - 1 */
+        {L1 + 32, 8, 0},              /* pending flag without a number */
+        {L1 + 32, 8, 8},              /* pending == next */
         {L1 + 40, 4, VSR_REQUEST_NOOP},
         {L1 + 40, 4, 99}, /* type */
         {M0, 8, 0},       /* member id zero */
@@ -2157,7 +2383,7 @@ static void image_rejections(void)
         unsigned char empty[128];
         size_t n;
         CHECK(vsr_client_export(e.client, empty, sizeof(empty), &n) == VSR_OK);
-        CHECK(n == 76);
+        CHECK(n == 84);
         const struct corruption unknown[] = {{56, 8, 1}, {64, 4, 1}};
         for (size_t i = 0; i < 2; i++) {
             memcpy(bad, empty, n);
@@ -2205,7 +2431,7 @@ static void image_rejections(void)
     CHECK(vsr_client_import(g.client, image, size) == VSR_OK);
     CHECK(client_status(g.client).epoch == 2);
     CHECK(client_status(g.client).primary == 2);
-    CHECK(client_status(g.client).min_op == 11);
+    check_position(g.client, 1, 1, 11);
     teardown(&g);
     teardown(&f);
 }
@@ -2233,6 +2459,8 @@ int main(int argc, char **argv)
     detached();
     learn();
     reads();
+    restart_position();
+    restart_replies();
     persistence();
     independent_lanes();
     stale_new_epoch();

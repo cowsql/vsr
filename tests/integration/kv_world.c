@@ -37,6 +37,7 @@ static struct {
     uint32_t status;
     uint32_t flags;
     struct vsr_request_id request;
+    uint64_t view;
     uint64_t op;
     int32_t code;
     char text[IOW_RESULT_MAX + 1];
@@ -61,6 +62,7 @@ static void on_reply(struct iow_app *app, uint64_t route,
     answer.status = reply->status;
     answer.flags = reply->flags;
     answer.request = reply->request;
+    answer.view = reply->view;
     answer.op = reply->op;
     answer.code = reply->result.code;
     CHECK(data->size <= IOW_RESULT_MAX);
@@ -308,6 +310,7 @@ static void test_reads(void)
     run(&g, 1, 3, "set k1 c", "c");
     CHECK(backup->applied_op < answer.op);
     barrier.min_op = answer.op;
+    barrier.restart = VSR_VIEW_RESTART(answer.view);
     barrier.consistency = VSR_READ_CAUSAL;
     cookie = iow_read_barrier(backup, &barrier);
     memset(&barrier, 0, sizeof(barrier)); /* The world took a copy. */
