@@ -185,10 +185,11 @@ test layers:
   without a usable io_uring;
 - regression reproducers of bugs (`tests/regression`); the ones listed in
   `XFAIL_TESTS` in `Makefile.am` reproduce open bugs and are expected to fail;
-- five deterministic seeded fault simulations of a whole group
+- six deterministic seeded fault simulations of a whole group: five of the core
   (`tests/fuzzy/cluster`, `tests/fuzzy/cluster_extended`,
   `tests/fuzzy/cluster_late_votes`, `tests/fuzzy/cluster_late_membership` and
-  `tests/fuzzy/cluster_room`);
+  `tests/fuzzy/cluster_room`) and one of the io_uring host
+  (`tests/fuzzy/iocluster`);
 - six runnable [walkthroughs](tests/walkthroughs/README.md), each a narrated
   program that shows one feature of the core in memory, over a small key-value
   store application.
@@ -199,7 +200,9 @@ profiles, and optional action traces make failures replayable; a campaign mode
 runs many seeds in one process and prints the replay command of each failure.
 The libFuzzer harnesses and the benchmark run only on request. `make examples/kv`
 builds the [key-value service](examples/README.md), which neither `make` nor
-`make check` does.
+`make check` does. A [Jepsen test](tests/jepsen/README.md) runs three of its
+servers as real processes, on a network of their own, and checks that what its
+clients see is strictly serializable.
 
 For an uninstrumented installation, configure a separate build with
 `CFLAGS='-O2 -g' ../../configure --disable-sanitize --prefix=/your/prefix`, then
@@ -219,4 +222,4 @@ See [development](docs/development.md) for dependencies, compiler options,
 formatting, static analysis, Valgrind, coverage, fuzzing, distribution checks,
 and what CI runs.
 The [test layout](tests/README.md) has unit, integration, fuzzing and fault
-simulation, regression, and benchmark layers.
+simulation, regression, benchmark and Jepsen layers.

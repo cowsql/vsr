@@ -13,11 +13,13 @@
 
 (def names (vec (keys addresses)))
 
+(def client-port 7100)
+
 (defn peer-address [node]
   (str (addresses node) ":7000"))
 
 (defn client-address [node]
-  (str (addresses node) ":7100"))
+  (str (addresses node) ":" client-port))
 
 (defn enter
   "The words of a command that runs another one on a node."

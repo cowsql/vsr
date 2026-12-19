@@ -16,7 +16,8 @@
                     [store :as store]]
             [vsr.kv.client :as kv-client]
             [vsr.kv.nodes :as nodes])
-  (:import (java.io File)))
+  (:import (java.io File IOException)
+           (java.net Socket)))
 
 (def start-ms "The group answers within this." 60000)
 (def stop-ms "A server ends this soon after SIGTERM." 30000)
@@ -72,6 +73,16 @@
     (when-not (await-number (file test node "server.pid") start-ms)
       (throw (ex-info "The server doesn't start" {:node node})))))
 
+(defn- listens?
+  "Whether a node's server takes clients. Two servers are a group, so an answer
+  alone says nothing of the third."
+  [node]
+  (try
+    (with-open [_ (Socket. ^String (nodes/addresses node)
+                           (int nodes/client-port))]
+      true)
+    (catch IOException _ false)))
+
 (defn- answers? [test node]
   (let [client (client/open! (:client test) test node)]
     (try
@@ -80,8 +91,7 @@
         (client/close! client test)))))
 
 (defn- await-group!
-  "Until a client has its transaction committed. A client itself goes on trying
-  for 5 s."
+  "Until the node's server listens and a client has its transaction committed."
   [test node]
   (let [deadline (+ (System/nanoTime) (* start-ms 1000000))]
     (loop []
@@ -90,9 +100,10 @@
                              " while the group was starting:\n"
                              (slurp (file test node "server.log")))
                         {:node node, :status status})))
-      (when-not (answers? test node)
+      (when-not (and (listens? node) (answers? test node))
         (when (neg? (- deadline (System/nanoTime)))
           (throw (ex-info "The group doesn't answer" {:node node})))
+        (Thread/sleep 20)
         (recur)))))
 
 (defn- signal!
