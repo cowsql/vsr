@@ -279,7 +279,8 @@ budget is spent, and never advances time. A crash discards the arena, the
 effects, the leases, the non-durable revisions and snapshots and resets
 the application; a restart brings up a new incarnation with RECOVER.
 Between the two, `mem_node_lose_disk` also discards the synced revisions and
-snapshots, so the restart finds no store. Before a crash, `mem_node_flush`
+snapshots, so the restart finds no store, and `mem_node_seed` gives the node the
+seed of its later starts, which otherwise repeat the last one. Before a crash, `mem_node_flush`
 makes the crash keep what the node has written so far, as a store that outlives
 a replicated-mode crash does.
 Snapshots are images captured from the application, kept per cluster and

@@ -108,6 +108,9 @@ void mem_node_flush(struct mem_node *node);
  * applied and committed stays, so the oracles still compare it. Call it
  * between mem_node_crash and mem_node_restart; it aborts on a live node. */
 void mem_node_lose_disk(struct mem_node *node);
+/* Gives a crashed node the seed of its later starts. Without one a restart
+ * repeats the seed of the last start. It aborts on a live node. */
+void mem_node_seed(struct mem_node *node, const struct vsr_membership *seed);
 int mem_node_restart(struct mem_node *node, struct vsr_id incarnation);
 uint64_t mem_node_applied(const struct mem_node *node);
 uint64_t mem_node_checksum(const struct mem_node *node);

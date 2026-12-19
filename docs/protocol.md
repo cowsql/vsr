@@ -452,6 +452,13 @@ That replica answers with NEW_EPOCH:
 So a RECOVERY from a member that only older groups name, or from a learner, which no
 group names, gets no answer. A RETIRED replica answers nothing.
 
+So a replica can't find its group through members that have all left it. While its
+epoch is older than its seed's, it sends that GET_STATE to the members of its seed in
+turn, one each `retry_ns`, in any state but STARTING, RETIRED and FAILED and beside
+whatever round it runs. An answer from its own epoch matches no discovery and is
+dropped. The host starts a replica again with a seed that names a current member
+([vsr-api.md](vsr-api.md) "Initialization").
+
 `vsr_epoch.phase` is local materialization/retention progress, independent of
 NORMAL or VIEW_CHANGE. TRANSFERRING prohibits voting. Once installed, a new
 member can enter NORMAL with phase INSTALLED and contribute to new-epoch

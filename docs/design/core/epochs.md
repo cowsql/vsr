@@ -564,6 +564,10 @@ these.
   promises were lost hear of the next epoch when they ask. The learner follows,
   and the removed member retires, also when it lacks epoch 1's boundary or holds
   epoch 2's (invariant 12).
+- `tests/regression/restart_seed.c`: a replica whose known members have all
+  retired while it was down learns the later epoch from a member of its seed
+  (invariant 1). One that the epoch names ends `NORMAL`, and a member that it leaves
+  out retires.
 - `tests/regression/skipped_removal.c`: a member that missed its removal and
   learns a later epoch directly retires, also without a store and when one more
   epoch comes before its record is stored. A learner that skips the same epochs

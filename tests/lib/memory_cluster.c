@@ -2034,6 +2034,12 @@ void mem_node_lose_disk(struct mem_node *node)
     node->log.end = node->log.floor = 1;
 }
 
+void mem_node_seed(struct mem_node *node, const struct vsr_membership *seed)
+{
+    CHECK(node->core == NULL);
+    node->options.seed = mem_clone(node->metadata, MEM_MEMBERSHIP, seed);
+}
+
 int mem_node_restart(struct mem_node *node, struct vsr_id incarnation)
 {
     CHECK(node->core == NULL &&

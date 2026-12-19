@@ -2,7 +2,7 @@
 
 Covers: `src/transition.c`, `src/transition.h`
 Contract: `include/vsr.h`; docs/protocol.md "Authority and quorums", "Preparation and view change", "Restart and persistence", "Epoch handoff and witnesses", "Checkpoints and immutable offers"; docs/vsr-api.md "Log and checkpoint transfer"
-Tests: `tests/unit/inline_members.c`, `tests/integration/view_change_edges.c`, `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/lifecycle.c`, `tests/integration/transfer_audit.c`, `tests/integration/epochs.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/donor_changes_view.c`, `tests/regression/view_change_minimum.c`, `tests/regression/held_store_deadline.c`, `tests/regression/late_vote.c`, `tests/regression/stranded_handoff.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/admitted_recovery.c`, `tests/regression/learner_settles.c`, `tests/regression/seeded_recovery.c`, `tests/regression/witness_recovery.c`, `tests/regression/restart_without_refill.c`, `tests/regression/called_view.c`, `tests/regression/called_catchup.c`, `tests/regression/recovery_below_view.c`, `tests/regression/commit_before_start_view.c`, `tests/regression/hard_state_continues.c`, `tests/regression/stuck_disk.c`, `tests/integration/full_log.c`, `tests/fuzzy/cluster.c`
+Tests: `tests/unit/inline_members.c`, `tests/integration/view_change_edges.c`, `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/lifecycle.c`, `tests/integration/transfer_audit.c`, `tests/integration/epochs.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/restart_seed.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/donor_changes_view.c`, `tests/regression/view_change_minimum.c`, `tests/regression/held_store_deadline.c`, `tests/regression/late_vote.c`, `tests/regression/stranded_handoff.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/admitted_recovery.c`, `tests/regression/learner_settles.c`, `tests/regression/seeded_recovery.c`, `tests/regression/witness_recovery.c`, `tests/regression/restart_without_refill.c`, `tests/regression/called_view.c`, `tests/regression/called_catchup.c`, `tests/regression/recovery_below_view.c`, `tests/regression/commit_before_start_view.c`, `tests/regression/hard_state_continues.c`, `tests/regression/stuck_disk.c`, `tests/integration/full_log.c`, `tests/fuzzy/cluster.c`
 
 ## Purpose
 
@@ -30,9 +30,9 @@ and persistence", "Epoch handoff and witnesses" and "Checkpoints and
 immutable offers"; [vsr-api.md](../../vsr-api.md) "Log and checkpoint
 transfer" gives the message forms; [model.md](../model.md)
 "Replication and recovery" gives the durability policies. This doc says how
-the code keeps those promises, except on five paths: quorum recovery and
-boot restore are in [recovery.md](recovery.md); discovery, state transfer and
-the fetch server are in [transfer.md](transfer.md).
+the code keeps those promises. Quorum recovery and boot restore are in
+[recovery.md](recovery.md); discovery, state transfer and the fetch server are
+in [transfer.md](transfer.md).
 
 ## Invariants
 
@@ -187,9 +187,9 @@ stays enabled until `vsr_transition_stop`. In order:
    (invariant 15).
 6. Runs the view round, warm-up's timer, the recovery round or a learner's
    round that settles one, discovery, the
-   START_VIEW and acknowledgment sends, recovery replies and the fetch
-   server, the first that does something. The view round and START_VIEW
-   do nothing aside.
+   START_VIEW and acknowledgment sends, recovery replies, the fetch server
+   and the question to the seed ([transfer.md](transfer.md)), the first that
+   does something. The view round and START_VIEW do nothing aside.
 
 `vsr_transition_event` sees every MESSAGE after the epoch module (the
 extension consumes one received while STARTING first). In order:
@@ -231,12 +231,12 @@ expired now
 | the target's `retry_at` | a chunk request is out and a SEND could be issued |
 | the target's `room_at` | the next entries don't fit, nothing is left to replay or capture, and the target isn't a primary's |
 | `warm_at` | the replica is WARMING with its hard state safe, and no round, target or boot restore is active |
+| `seed_at`, the question to the seed | the epoch is older than the seed's, the replica isn't STARTING, the hard state is safe, and a SEND could be issued |
 | an offer's expiry | nothing references the offer |
 | a server slot's `retry_at` | the slot waits to load, and a LOAD of at least one command could be issued |
 
 A timer that expires while its row does not hold stays expired, and the
-poll acts on it in the first step where the row holds. What makes a row
-hold is always an event: a completion, a message or a TIME.
+poll acts on it in the first step where the row holds.
 
 ### The view-change round
 
@@ -584,6 +584,7 @@ ID. Message bodies are those of docs/vsr-api.md.
   longer; a full member keeps a prefix that closes with the checkpoint's entry
   though its image is lost, and no other),
   `learner_follows` and `learner_restart` (warming),
+  `restart_seed` (the question to the seed),
   `boundary_from_view_change` (invariant 12),
   `donor_changes_view` (an epoch transfer from a donor in VIEW_CHANGE, its
   view until and after it ends, a crash at each step of it, and a first donor
@@ -620,8 +621,7 @@ ID. Message bodies are those of docs/vsr-api.md.
   `stuck_disk` (invariant 15: a stuck primary is replaced, stuck backups
   elect no one until their STOREs complete, and no stuck member calls or
   votes).
-- `tests/fuzzy/cluster.c` runs whole clusters under seeded random
-  schedules and faults; most regressions above came from its seeds.
+- `tests/fuzzy/cluster.c` runs whole clusters under seeded random faults.
 
 ## Known limits
 
