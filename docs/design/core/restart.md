@@ -130,8 +130,10 @@ of a later number, this changes:
 | no recovery completes under an undecided RECONFIGURE | `proposed_boundary` | one that joined does |
 | a later epoch's boundary below the commitment fails the replica; one at or below it needs no transfer | `vsr_epochs_event` | the replica goes through the fence of its old epoch and a transfer |
 | a promise of coverage, or of having installed an epoch, counts for good | `vsr_checkpoint_event`, `vsr_epochs_event` | counts only in its number |
-| a RESTORE below the beginning of the log is corrupt | `apply_restore` in `src/io/store.c` | the log goes with it |
-| PUBLISH of an older checkpoint is corrupt | the stores | unchanged: going back is a RESTORE |
+| PUBLISH of an older checkpoint is corrupt | H5, the memory oracle | unchanged: going back is a RESTORE |
+
+Both stores accept a RESTORE below the beginning of the log. When the log does not
+continue the new base, the RESTORE discards it. See [Indexed storage](../../vsr-api.md#indexed-storage).
 
 `docs/design/harnesses.md` H5, H9, H10, S3, W2 and W3 are the same fences in the tests: each
 compares histories within one restart number, and across a restart through the survived

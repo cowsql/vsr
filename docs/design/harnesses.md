@@ -46,13 +46,18 @@ line and condition.
   position.
 - **H5 Storage shape.** Each STORE is a well-formed transaction on the
   revision before it: appends contiguous, truncation above the commitment,
-  hard state never going back in commitment or epoch, nor within an epoch in
-  view, except in a RECOVERING record that stays at or above the last normal
-  view (decisions/recovery-takes-the-told-view), nor within an epoch in phase,
-  nor in role once STEADY (decisions/hard-state-continues-the-last), a checkpoint
-  at or below the commitment, a client's result never changing. A full
-  member publishes, restores or sends a CHECKPOINT only for a snapshot it
-  holds durably, under both policies, and recovers only such a one. A
+  hard state never going back in epoch, nor within an epoch in view, except
+  in a RECOVERING record that stays at or above the last normal view
+  (decisions/recovery-takes-the-told-view), nor within an epoch in phase,
+  nor in role once STEADY (decisions/hard-state-continues-the-last). A
+  checkpoint is at or below the commitment and a CLIENTS update never
+  changes a completed result. A RESTORE with just HARD_STATE replaces
+  the checkpoint and client table, possibly with an empty base, and
+  keeps entries only when they continue that base. Commitment goes back
+  only in a RESTORE whose hard state's view carries a later restart number
+  than its last normal view. A full member publishes, restores or sends a
+  named CHECKPOINT only for a snapshot it holds durably, under both
+  policies, and recovers only such a one. A
   snapshot whose SNAPSHOT_SYNC ended RETRY is never synced again and counts
   as not durable until its DROP and another FETCH.
 - **H6 Prerequisites.** Each operation's dependencies are in the store at

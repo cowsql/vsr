@@ -428,7 +428,8 @@ struct vsr_io_wire_hard_state {
  *   CLIENTS:  count vsr_io_wire_client_record objects, each followed by its
  *             result bytes padded to 8
  *   HARD_STATE: vsr_io_wire_hard_state, then EPOCH
- *   PUBLISH_CHECKPOINT, RESTORE_CHECKPOINT: CHECKPOINT
+ *   PUBLISH_CHECKPOINT: CHECKPOINT
+ *   RESTORE_CHECKPOINT: CHECKPOINT when count is 1, none when count is 0
  *   IDENTITY: vsr_io_wire_identity
  */
 struct vsr_io_wire_record {

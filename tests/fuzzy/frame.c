@@ -316,8 +316,9 @@ static bool decode_change(const struct vsr_io_wire_change *wire,
     case VSR_STORE_RESTORE_CHECKPOINT: {
         struct vsr_checkpoint *checkpoint = NULL;
 
-        rc =
-            vsr_io_codec_get_checkpoint(&cursor, &limits, &region, &checkpoint);
+        rc = wire->count == 0 ? VSR_OK
+                              : vsr_io_codec_get_checkpoint(
+                                    &cursor, &limits, &region, &checkpoint);
         change->data = checkpoint;
         break;
     }
