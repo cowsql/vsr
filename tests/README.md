@@ -10,15 +10,17 @@ Fuzzing and seeded fault simulation share one directory.
 | `fuzzy/` | Coverage-guided fuzzing with libFuzzer harnesses, built only with `--enable-fuzzing` and run by `make fuzz`, and the seeded cluster/fault simulation described below, which `make check` runs |
 | `regression/` | Minimal reproducers of bugs, one per program; a reproducer of an open bug is listed in `XFAIL_TESTS` and expected to fail. Each header comment gives its origin; `regression/README.md` gives the conventions |
 | `benchmark/` | Measurements of the core: arena bytes, step counts and `vsr_step` timings over a small configuration matrix, run by `make benchmark` outside `TESTS`; copying and cache behavior are not measured. `benchmark/README.md` describes the output |
-| `lib/` | Shared test-only assertions (`check.h`) and harnesses: the in-memory store and cluster host (`memory`, `memory_cluster`) that check every step against the host oracles; the seeded PCG generator (`random`); the per-key linearizability checker (`linearize`); the executor wrappers (`faulty_executor`, `pure_executor`); and `io_world`, engines over the simulation or real rings with a digest application checked against one history per cluster, and a pluggable one such as `examples/kv.c` on top. [docs/design/harnesses.md](../docs/design/harnesses.md) describes their oracles |
+| `jepsen/` | A Jepsen test of real processes: three servers of the service in `examples/` on three nodes, and ten clients, whose history must be strictly serializable. `cluster` makes the nodes, network namespaces on one host; `lein test` checks the checker alone. `.github/workflows/jepsen.yml` runs all of it, after `examples/kv-loopback`, a script that tries the same service on loopback addresses without Jepsen or Java; `make check` runs none of it. [jepsen/README.md](jepsen/README.md) describes it |
+| `walkthroughs/` | Narrated programs over the in-memory host of `lib/`, each a demonstration of one feature of the core and a test of it. [walkthroughs/README.md](walkthroughs/README.md) describes them |
+| `lib/` | Shared test-only assertions (`check.h`) and harnesses: the in-memory store and cluster host (`memory`, `memory_cluster`) that check every step against the host oracles; the seeded PCG generator (`random`); the per-key linearizability checker (`linearize`); the executor wrappers (`faulty_executor`, `pure_executor`); and `io_world`, engines over the simulation or real rings with a digest application checked against one history per cluster, and a pluggable one such as `kv_application`, a small key-value store, on top. [docs/design/harnesses.md](../docs/design/harnesses.md) describes their oracles |
 
 `make check` builds the header-check archive and runs every program in
-`TESTS` (the unit, integration, regression and fuzzy layers' programs and the
-[examples](../examples/README.md)) using Automake's parallel test harness.
+`TESTS` (the unit, integration, regression, fuzzy and walkthrough layers'
+programs) using Automake's parallel test harness.
 Failures appear in `test-suite.log` and per-test `.log` files in the build
-tree. `make check-unit`, `make check-integration`, `make check-regression`, and
-`make check-fuzzy` run one layer each, and `make check TESTS='PROGRAM ...'` runs
-the programs named. The programs in `XFAIL_TESTS` reproduce open bugs and are
+tree. `make check-unit`, `make check-integration`, `make check-regression`,
+`make check-fuzzy`, and `make check-walkthroughs` run one layer each, and
+`make check TESTS='PROGRAM ...'` runs the programs named. The programs in `XFAIL_TESTS` reproduce open bugs and are
 expected to fail; one that passes fails the run as `XPASS`. `Makefile.am` lists
 each layer's programs; a test file's header comment says what it checks and
 where it came from. Some programs read switches from the environment: the
@@ -35,9 +37,9 @@ shared `AM_CFLAGS` and `AM_LDFLAGS` when adding a target so every executable
 layer retains instrumentation. Any sanitizer violation must fail the test.
 
 Register a new test program explicitly in the top-level `Makefile.am`: add it
-to its layer's list (`UNIT_TESTS`, `INTEGRATION_TESTS`, `REGRESSION_TESTS` or
-`FUZZY_TESTS`), which `check_PROGRAMS` and `TESTS` include, and give it
-`_SOURCES` and `_LDADD`. Add private sources to `src_libvsr_a_SOURCES`; link
+to its layer's list (`UNIT_TESTS`, `INTEGRATION_TESTS`, `REGRESSION_TESTS`,
+`FUZZY_TESTS` or `WALKTHROUGH_TESTS`), which `check_PROGRAMS` and `TESTS`
+include, and give it `_SOURCES` and `_LDADD`. Add private sources to `src_libvsr_a_SOURCES`; link
 tests against `src/libvsr.a`. Do not include the library's `.c` files in tests.
 
 Use `lib/check.h` instead of `assert()` for test expectations so release builds

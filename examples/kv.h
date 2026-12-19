@@ -1,54 +1,43 @@
-#ifndef VSR_EXAMPLE_KV_H
-#define VSR_EXAMPLE_KV_H
+#ifndef KV_H
+#define KV_H
 
-/*
- * The sample application: a tiny deterministic in-memory key-value store.
- *
- * The core never looks inside commands or results; both are opaque bytes. This
- * store interprets short text commands and answers with short text results:
- *
- *   set KEY VALUE   -> VALUE
- *   get KEY         -> VALUE, or "(nil)" when the key is absent
- *   del KEY         -> "1" when a key was removed, else "0"
- *   incr KEY        -> the incremented integer (an absent key counts as 0)
- *
- * Every replica executes the same committed commands in the same order, so
- * every replica's store holds the same map. A checkpoint image is the map
- * serialized as text; installing an image replaces the map wholesale. The
- * store also counts how many commands it executed itself, which tells replay
- * apart from snapshot installation in the examples.
- */
-
-#include "lib/memory_cluster.h"
-
-#include <stddef.h>
+#include <netinet/in.h>
 #include <stdint.h>
 
-enum {
-    KV_KEYS = 32,
-    KV_KEY_BYTES = 16,
-    KV_VALUE_BYTES = 32,
-    KV_RESULT_OK = 0, /* Result code of an executed command. */
-    KV_RESULT_ERROR = -1
+/*
+ * A replicated key-value service on the io_uring host of vsr. See README.md for
+ * what it does and how to run it.
+ *
+ *   kv.c              the two commands and their arguments
+ *   kv-app.c          the replicated application: a map from keys to lists
+ *   kv-server.c       `kv serve`: the engine, the replica and the loop's hooks
+ *   kv-connections.c  the server's client connections, on the engine's ring
+ *   kv-client.c       `kv client`: lines from stdin, answers to stdout
+ *   kv-wire.c         the bytes between a client and a server
+ */
+
+#define KV_NODES 3u
+
+/* Exit statuses. */
+enum kv_status {
+    KV_DONE = 0,
+    KV_FAILED = 1,
+    KV_USAGE = 2,
+    KV_NO_RING = 77 /* This machine can't make a ring. */
 };
 
-struct kv_entry {
-    char key[KV_KEY_BYTES];
-    char value[KV_VALUE_BYTES];
+struct kv_server_options {
+    uint32_t node; /* 1 to KV_NODES; it hosts the replica of that number. */
+    const char *directory;
+    struct sockaddr_in clients; /* Where this node listens for clients. */
+    struct sockaddr_in peers[KV_NODES]; /* Every node's, its own included. */
 };
 
-struct kv {
-    struct kv_entry entries[KV_KEYS];
-    uint32_t count;
-    uint64_t commands; /* Executed here since genesis or the last install. */
-};
+/* Both run until they are done and return an exit status. */
+int kv_serve(const struct kv_server_options *options);
+int kv_client(const struct sockaddr_in servers[KV_NODES]);
 
-/* Host callbacks; pass to mem_cluster_set_application before adding nodes. */
-extern const struct mem_application kv_application;
+/* A line of a server's log, on stderr. */
+__attribute__((format(printf, 1, 2))) void kv_log(const char *format, ...);
 
-/* The value stored under key, or NULL. */
-const char *kv_get(const struct kv *store, const char *key);
-/* Renders the whole map as "a=1 b=2", or "(empty)". */
-const char *kv_format(const struct kv *store, char *buffer, size_t size);
-
-#endif
+#endif /* KV_H */

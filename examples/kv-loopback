@@ -1,0 +1,239 @@
+#!/bin/sh
+# Tries the key-value service over loopback: three servers, a few clients, then
+# a clean stop. See examples/README.md.
+#
+#     kv-loopback [PROGRAM]
+#
+# PROGRAM is ./examples/kv by default, so it runs from a build directory. Exits
+# 0 when all is right, 77 when this machine can't make a ring, else 1 after it
+# printed the servers' logs. It always stops what it started.
+set -u
+
+program=${1:-./examples/kv}
+# In a build with ASan, every process also checks for leaks as it ends.
+ASAN_OPTIONS="${ASAN_OPTIONS:+$ASAN_OPTIONS:}detect_leaks=1"
+export ASAN_OPTIONS
+# A client that died shows in its answer, not as a signal to this script.
+trap '' PIPE
+
+directory=$(mktemp -d "${TMPDIR:-/tmp}/kv-loopback.XXXXXX") || exit 1
+servers=
+running= # What was started and not yet collected with `wait`.
+
+# Runs at every exit. No other process can have the number of one that wasn't
+# collected.
+clean_up() {
+    for pid in $running; do
+        kill -KILL "$pid" 2>/dev/null
+        wait "$pid" 2>/dev/null
+    done
+    rm -rf "$directory"
+}
+trap clean_up EXIT
+trap 'exit 1' HUP INT TERM
+
+fail() {
+    echo "kv-loopback: $*" >&2
+    for log in "$directory"/server-*.log "$directory"/*.err; do
+        if [ -s "$log" ]; then
+            echo "--- ${log##*/}" >&2
+            cat "$log" >&2
+        fi
+    done
+    exit 1
+}
+
+# Waits until a process ended, at most about 30 seconds, and collects its status.
+ended() {
+    tries=0
+    while kill -0 "$1" 2>/dev/null &&
+        ! grep -q '^State:[[:space:]]*Z' "/proc/$1/status" 2>/dev/null; do
+        tries=$((tries + 1))
+        if [ "$tries" -gt 300 ]; then
+            fail "process $1 doesn't end"
+        fi
+        sleep 0.1
+    done
+    others=
+    for pid in $running; do
+        if [ "$pid" != "$1" ]; then
+            others="$others $pid"
+        fi
+    done
+    running=$others
+    wait "$1"
+}
+
+# ---------------------------------------------------------------------------
+# Servers
+# ---------------------------------------------------------------------------
+
+# Three addresses out of 127.0.0.0/8, so that two runs don't meet.
+# shellcheck disable=SC2046 # Two numbers, two words.
+set -- $(od -An -N2 -tu1 /dev/urandom)
+net=127.$(($1 % 254 + 1)).$(($2 % 254 + 1))
+one=$net.1:7100
+two=$net.2:7100
+three=$net.3:7100
+
+for node in 1 2 3; do
+    mkdir "$directory/$node" || exit 1
+    "$program" serve "$node" "$directory/$node" "$net.$node:7100" \
+        "$net.1:7000" "$net.2:7000" "$net.3:7000" \
+        2>"$directory/server-$node.log" &
+    servers="$servers $!"
+    running="$running $!"
+done
+echo "servers on $net.1, $net.2 and $net.3"
+
+# A client says `info` after 5 seconds without an answer, so this ends.
+tries=0
+until [ "$(echo 'get ready' | "$program" client "$one" "$two" "$three" \
+    2>"$directory/ready.err")" = 'ok get ready' ]; do
+    for pid in $servers; do
+        if ! kill -0 "$pid" 2>/dev/null; then
+            ended "$pid"
+            status=$?
+            if [ "$status" -eq 77 ]; then
+                cat "$directory"/server-*.log >&2
+                echo 'kv-loopback: skipped, there is no ring' >&2
+                exit 77
+            fi
+            fail "a server ended with status $status"
+        fi
+    done
+    tries=$((tries + 1))
+    if [ "$tries" -ge 10 ]; then
+        fail 'no transaction commits'
+    fi
+done
+echo 'the group answers'
+
+# ---------------------------------------------------------------------------
+# Clients
+# ---------------------------------------------------------------------------
+
+# Nobody listens there. It takes 5 seconds, so it runs beside the rest.
+echo 'get x' >"$directory/alone.in"
+start=$(date +%s)
+"$program" client "$net.4:7100" "$net.5:7100" "$net.6:7100" \
+    <"$directory/alone.in" >"$directory/alone.out" 2>"$directory/alone.err" &
+alone=$!
+running="$running $alone"
+
+# Two clients that live through all that follows, each behind a pair of pipes.
+mkfifo "$directory/a.in" "$directory/a.out" "$directory/b.in" \
+    "$directory/b.out" || exit 1
+"$program" client "$one" "$two" "$three" \
+    <"$directory/a.in" >"$directory/a.out" 2>"$directory/a.err" &
+a=$!
+running="$running $a"
+exec 3>"$directory/a.in" 4<"$directory/a.out"
+# The second must not hold the first one's pipes, or that never sees its end.
+"$program" client "$three" "$two" "$one" 3>&- 4<&- \
+    <"$directory/b.in" >"$directory/b.out" 2>"$directory/b.err" &
+b=$!
+running="$running $b"
+exec 5>"$directory/b.in" 6<"$directory/b.out"
+
+# expect CLIENT LINE ANSWER: the client answers the line so.
+expect() {
+    answer='(nothing)'
+    case $1 in
+    a)
+        printf '%s\n' "$2" >&3
+        IFS= read -r answer <&4
+        ;;
+    b)
+        printf '%s\n' "$2" >&5
+        IFS= read -r answer <&6
+        ;;
+    esac
+    if [ "$answer" != "$3" ]; then
+        fail "client $1, '$2': expected '$3', got '$answer'"
+    fi
+}
+
+expect a 'append x 1; get x; append y -7; get z' \
+    'ok append x 1; get x 1; append y -7; get z'
+echo 'a transaction answers with what it read'
+
+expect b 'get x; get y' 'ok get x 1; get y -7'
+expect b 'append x 2; append x 9223372036854775807' \
+    'ok append x 2; append x 9223372036854775807'
+expect a 'append x -9223372036854775808; get x' \
+    'ok append x -9223372036854775808; get x 1 2 9223372036854775807 -9223372036854775808'
+expect b 'get x' \
+    'ok get x 1 2 9223372036854775807 -9223372036854775808'
+echo 'two clients see what the other appended, in order'
+
+long=$(printf '%0300d' 0)
+for line in 'append x 01' 'get' '' 'get x; get x; get x; get x; get x' \
+    'append x -0' 'append x +1' 'append x 9223372036854775808' \
+    'append x -9223372036854775809' 'append x 1 ' 'append x' 'get x;get y' \
+    'get x; ' ' get x' 'get a/b' 'get 123456789012345678901234567890123' \
+    'GET x' "get $long"; do
+    expect a "$line" 'fail syntax'
+done
+expect b 'get x' \
+    'ok get x 1 2 9223372036854775807 -9223372036854775808'
+echo 'what is no transaction fails and changes nothing'
+
+list=
+i=1
+while [ "$i" -le 50 ]; do
+    expect a "append full $i" "ok append full $i"
+    list="$list $i"
+    i=$((i + 1))
+done
+expect a 'append full 51' 'fail limit'
+expect b 'get full' "ok get full$list"
+expect a 'append w 1; append x 3; get x; append full 51' 'fail limit'
+expect b 'get w; get x; get full' \
+    "ok get w; get x 1 2 9223372036854775807 -9223372036854775808; get full$list"
+echo 'a transaction past a limit leaves nothing behind'
+
+for order in "$one $two $three" "$one $three $two" "$two $one $three" \
+    "$two $three $one" "$three $one $two" "$three $two $one"; do
+    # shellcheck disable=SC2086 # Three addresses, three words.
+    answer=$(echo 'append orders 1' | "$program" client $order \
+        2>"$directory/order.err") || fail "client $order: status $?"
+    if [ "$answer" != 'ok append orders 1' ]; then
+        fail "client $order: $answer"
+    fi
+done
+expect a 'get orders' 'ok get orders 1 1 1 1 1 1'
+echo 'a client takes the addresses in any order'
+
+exec 3>&- 5>&-
+ended "$a" || fail "client a ended with status $?"
+ended "$b" || fail "client b ended with status $?"
+exec 4<&- 6<&-
+echo 'a client exits 0 at the end of its input'
+
+ended "$alone"
+status=$?
+seconds=$(($(stat -c %Y "$directory/alone.out") - start)) # When it answered.
+answer=$(cat "$directory/alone.out")
+if [ "$answer" != 'info timeout' ] || [ "$status" -ne 1 ] ||
+    [ "$seconds" -lt 4 ] || [ "$seconds" -gt 15 ]; then
+    fail "a client alone: '$answer', status $status after $seconds s"
+fi
+echo 'a client without a server gives up after 5 s and exits 1'
+
+# ---------------------------------------------------------------------------
+# The stop
+# ---------------------------------------------------------------------------
+
+for pid in $servers; do
+    kill -TERM "$pid" || fail "server $pid ended early"
+done
+for pid in $servers; do
+    ended "$pid" || fail "server $pid ended with status $?"
+done
+if grep -E 'Sanitizer|runtime error' "$directory"/server-*.log \
+    "$directory"/*.err; then
+    fail 'a sanitizer reported something'
+fi
+echo 'the servers exit 0 at SIGTERM'
+echo 'kv-loopback: all is right'

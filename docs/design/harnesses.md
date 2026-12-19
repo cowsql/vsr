@@ -1,6 +1,6 @@
 # Oracles and harnesses
 
-Covers: `tests/lib/check.h`, `tests/lib/faulty_executor.c`, `tests/lib/faulty_executor.h`, `tests/lib/io_world.c`, `tests/lib/io_world.h`, `tests/lib/linearize.c`, `tests/lib/linearize.h`, `tests/lib/memory.c`, `tests/lib/memory.h`, `tests/lib/memory_cluster.c`, `tests/lib/memory_cluster.h`, `tests/lib/pure_executor.c`, `tests/lib/pure_executor.h`, `tests/lib/random.c`, `tests/lib/random.h`
+Covers: `tests/lib/check.h`, `tests/lib/faulty_executor.c`, `tests/lib/faulty_executor.h`, `tests/lib/io_world.c`, `tests/lib/io_world.h`, `tests/lib/kv_application.c`, `tests/lib/kv_application.h`, `tests/lib/linearize.c`, `tests/lib/linearize.h`, `tests/lib/memory.c`, `tests/lib/memory.h`, `tests/lib/memory_cluster.c`, `tests/lib/memory_cluster.h`, `tests/lib/pure_executor.c`, `tests/lib/pure_executor.h`, `tests/lib/random.c`, `tests/lib/random.h`
 Contract: `tests/README.md` (the layers, their conventions and the scheduler profiles)
 Tests: `tests/unit/memory.c`, `tests/unit/memory_watch.c`, `tests/unit/memory_cluster.c`, `tests/unit/random.c`, `tests/unit/faulty_executor.c`, `tests/integration/executor_conformance.c`, `tests/unit/engine.c`, `tests/unit/linearize.c`, `tests/integration/kv_world.c`
 
@@ -181,7 +181,8 @@ UBSan, and nothing may crash:
 - **F6** `cluster_fuzz`: H1 to H11 and S1 to S7 under schedules the fuzzer
   chooses.
 
-**Examples:** **X1.** Each example `CHECK`s the protocol state it narrates.
+**Walkthroughs:** **X1.** Each walkthrough `CHECK`s the protocol state it
+narrates.
 
 **Seeded I/O scheduler** (`tests/fuzzy/iocluster`): its I1 to I10 are in
 [iocluster.md](iocluster.md) "Oracles", and I11 in
@@ -197,6 +198,12 @@ the file, line and condition to standard error and aborts.
 `test_random_bounded` draws without bias by rejection. It serves the
 scheduler, the fault wrapper and the unit tests' random walks; no
 randomness enters the core.
+
+**`kv_application`** is a small deterministic key-value store with the
+callbacks of `struct mem_application`: text commands (`set`, `get`, `del` and
+`incr`), short text results, and the map as text for its image. The
+walkthroughs plug it into `memory_cluster`; `tests/integration/kv_world` and
+the client programs of `tests/fuzzy/iocluster` plug it into `io_world`.
 
 **`linearize`** checks a key-value history for linearizability, each key
 apart, against a sequential model of one key's value that the caller passes.
@@ -366,9 +373,9 @@ clusters, 4096 reply records and eight streams per node and role.
   the source's image over a caller stream. It records the images it holds
   and which of them a SNAPSHOT_SYNC made durable (W7).
 - *A pluggable application.* `iow.application`, a `struct mem_application`
-  such as `examples/kv.c`'s, runs on each replica attached while it is set,
-  with a state of its own (`app->state`) from the attach to the detach or
-  `iow_close`. Every entry goes to its `apply`, with room for `result_bytes`
+  such as `tests/lib/kv_application.c`'s, runs on each replica attached
+  while it is set, with a state of its own (`app->state`) from the attach to
+  the detach or `iow_close`. Every entry goes to its `apply`, with room for `result_bytes`
   and at most `IOW_RESULT_MAX` bytes, and the code and bytes it gives are
   the entry's result. The digest still folds every COMMAND and is still
   what the manifest carries, so W1, W2 and W8 hold as before. CAPTURE keeps
@@ -464,9 +471,9 @@ The harnesses have tests of their own:
   execution, which pass, and fail once one result is replaced by a value never
   written.
 - `tests/integration/kv_world.c` checks `io_world`'s pluggable application
-  with `examples/kv.c`: results in replies, retries and queries; the image of
-  the right checkpoint after a crash, and after a fetch with and without a
-  stream; the state at a READ_READY; and the submission helpers.
+  with `tests/lib/kv_application.c`: results in replies, retries and queries;
+  the image of the right checkpoint after a crash, and after a fetch with and
+  without a stream; the state at a READ_READY; and the submission helpers.
 
 No test checks that the in-memory host's other oracles fire on a violation,
 nor tests the rest of `tests/lib/io_world.c` apart from the tests that use

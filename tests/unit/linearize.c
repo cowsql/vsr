@@ -16,9 +16,10 @@
 
 /*
  * The linearizability checker of tests/lib/linearize, over a register with
- * the semantics of examples/kv.c: histories written by hand, one for each
- * rule of its header; small random histories that a search with no shortcut
- * judges too; and long ones made from a sequential execution, then spoilt.
+ * the semantics of tests/lib/kv_application.c: histories written by hand, one
+ * for each rule of its header; small random histories that a search with no
+ * shortcut judges too; and long ones made from a sequential execution, then
+ * spoilt.
  *
  * Arguments: SEED [OPERATIONS], the first seed of the random histories
  * (default 1) and the length of the long ones (default 300).
