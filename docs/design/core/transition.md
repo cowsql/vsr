@@ -562,28 +562,7 @@ ID. Message bodies are those of docs/vsr-api.md.
 - Regressions: `anchor_behind_applied` (the snapshot phase's applied
   exception), `compare_load_order` (one comparison load),
   `witness_prefix`, `transfer_anchor` and `recovery_coverage` (witness
-  anchors), `recovery_into_handoff`, `epoch_announcement_recovery` and
-  `review_epoch_recovery_vote` (invariant 9 across epochs),
-  `recovery_before_boundary` (invariant 9: no recovery completes under an
-  undecided boundary, whether it then commits or is discarded, in a steady
-  epoch or inside a handoff, across a durable restart, and for a member that
-  the next group leaves out; nor does a witness's under a committed one that it
-  hasn't been notified of; and a discarded boundary that the group has trimmed
-  holds nobody back),
-  `admitted_recovery` (invariant 9: a replica that a RECONFIGURE admitted and
-  that lost its state recovers from a quorum in the first group that names it
-  and has `f > 0`; the debt is stored, survives further restarts and epochs, and
-  is cleared once paid; learners that owe nothing need one donor),
-  `learner_settles` (invariants 8 and 9: a learner settles its debt with `q` answers
-  from one view, the primary's among them, and a history without a RECONFIGURE, and
-  with nothing less; it follows the group meanwhile, stores only the record that ends
-  the debt, owes until that is durable, and shares the members' one slot),
-  `seeded_recovery` (invariant 9: a member without a store whose seed names it),
-  `witness_recovery` (invariant 9: a witness that lost its state waits for
-  `f + 1` full members to hold the prefix, whatever role it restarts with, and no
-  longer; a full member keeps a prefix that closes with the checkpoint's entry
-  though its image is lost, and no other),
-  `learner_follows` and `learner_restart` (warming),
+  anchors), `learner_follows` and `learner_restart` (warming),
   `boundary_from_view_change` (invariant 12),
   `donor_changes_view` (an epoch transfer from a donor in VIEW_CHANGE, its
   view until and after it ends, a crash at each step of it, and a first donor
@@ -600,11 +579,6 @@ ID. Message bodies are those of docs/vsr-api.md.
   changes the others' view at most once; a round moves on `view_timeout_ns`
   after its q-th call, not at once; a witness and a full member move past a dead
   primary's view; a group of one),
-  `recovery_below_view` (invariant 9: a member that called a view alone and
-  crashed recovers in its group's lower view, with three members and five; it
-  keeps the stored view while fewer than `q` answer, across another crash too;
-  an answer from below its last normal view doesn't count, and answers from two
-  views don't add up),
   `called_catchup` (a call for the view a member is catching up in leaves the
   catch-up alone, and the primary's answer still makes the member NORMAL; a call
   for a higher view ends it; with the primary dead, the catch-up's election timer
@@ -623,6 +597,7 @@ ID. Message bodies are those of docs/vsr-api.md.
   `check_epoch_in_handoff` (invariant 10: a transfer and a restart inside a
   handoff end at the boundary, as a replay of the rest, and in a steady epoch
   only once everything is applied and its results are stored).
+  [recovery.md](recovery.md) "Tests that prove it" has those of invariant 9.
 - `tests/fuzzy/cluster.c` runs whole clusters under seeded random
   schedules and faults; most regressions above came from its seeds.
 
