@@ -209,8 +209,7 @@ of them learners join, and members are added, removed, replaced, die and have
 their nodes cleared. Seed 3 fails I6 by open/epoch-transfer-needs-normal-donor.
 It also runs profile 1983, every flag, with seeds 3, 13 and 15, whose client
 programs follow the group through its epochs ([iocluster.md](iocluster.md)
-"Clients"). Seeds 11, 12 and 14 fail I6 by the same record, and the warm start of
-seed 16 ends in open/test-iocluster-warm-checkpoint-deferred.
+"Clients"). Seeds 11, 12, 14 and 16 fail I6 by the same record.
 
 `ioc_members_examples` works the example of "Failure budget" without a world, and
 one for each configuration in force that only that one refuses.
@@ -225,6 +224,6 @@ one for each configuration in force that only that one refuses.
   group, CHECK_EPOCH, and a group below three members. The core's scheduler draws
   them (`tests/README.md`, flag `32`).
 - With other families' faults many seeds end in
-  open/epoch-transfer-needs-normal-donor: 2, 4, 7 and 8 of seeds 1 to 8 under
+  open/epoch-transfer-needs-normal-donor: 2, 4, 5, 7 and 8 of seeds 1 to 8 under
   profile 1727, and 61 of seeds 1 to 170 under profile 188, these told by the
   members' final states alone.

@@ -2,7 +2,7 @@
 
 Covers: `tests/lib/check.h`, `tests/lib/faulty_executor.c`, `tests/lib/faulty_executor.h`, `tests/lib/io_world.c`, `tests/lib/io_world.h`, `tests/lib/linearize.c`, `tests/lib/linearize.h`, `tests/lib/memory.c`, `tests/lib/memory.h`, `tests/lib/memory_cluster.c`, `tests/lib/memory_cluster.h`, `tests/lib/pure_executor.c`, `tests/lib/pure_executor.h`, `tests/lib/random.c`, `tests/lib/random.h`
 Contract: `tests/README.md` (the layers, their conventions and the scheduler profiles)
-Tests: `tests/unit/memory.c`, `tests/unit/memory_watch.c`, `tests/unit/random.c`, `tests/unit/faulty_executor.c`, `tests/integration/executor_conformance.c`, `tests/unit/engine.c`, `tests/unit/linearize.c`, `tests/integration/kv_world.c`
+Tests: `tests/unit/memory.c`, `tests/unit/memory_watch.c`, `tests/unit/memory_cluster.c`, `tests/unit/random.c`, `tests/unit/faulty_executor.c`, `tests/integration/executor_conformance.c`, `tests/unit/engine.c`, `tests/unit/linearize.c`, `tests/integration/kv_world.c`
 
 ## Purpose
 
@@ -83,7 +83,10 @@ line and condition.
   their common prefix and with each other; neither history is ever
   truncated, so a replay after a crash must repeat it. Each live core's
   status agrees with the host: applied, stored and durable positions within
-  the host's, outstanding operations and leases equal to its counts.
+  the host's, outstanding operations and leases equal to its counts. The
+  applied positions aren't compared while a SNAPSHOT_INSTALL has run whose
+  completion the core doesn't have: it may have taken the application back
+  behind what the core still reports.
 - **H11 Deadlines.** Once an incarnation has consumed a TIME, a step that
   returns without `MORE` and without an event error reports a deadline
   later than the last TIME, or none. After such a step, a step whose only
@@ -442,6 +445,9 @@ The harnesses have tests of their own:
   revisions, out-of-order submission, crash, reclaim, checkpoint restore
   and the transactions it refuses. `tests/unit/memory_watch.c` checks that
   a watched or frozen graph detects each kind of change.
+- `tests/unit/memory_cluster.c` checks H10's comparison of the applied
+  positions: accepted while an install that took the application back awaits
+  its completion, and refused at every other time.
 - `tests/unit/faulty_executor.c` checks the wrapper over a two-node
   simulated world: transparency at rate zero, each fault alone, a seeded
   walk that keeps exactly-once delivery and an intact byte stream, one
@@ -461,7 +467,7 @@ The harnesses have tests of their own:
   the right checkpoint after a crash, and after a fetch with and without a
   stream; the state at a READ_READY; and the submission helpers.
 
-No test checks that the in-memory host's oracles fire on a violation,
+No test checks that the in-memory host's other oracles fire on a violation,
 nor tests the rest of `tests/lib/io_world.c` apart from the tests that use
 it.
 
