@@ -90,8 +90,9 @@ They are numbered V1 to V10 so that tests and comments can cite them.
    a zero request ID and a NULL body.
 10. **V10, boundary ahead of history.** Only recovered hard state may hold
     an epoch boundary above its committed position, and only in
-    `VSR_HARD_RECOVERING` or `VSR_HARD_TRANSITIONING` with phase
-    `VSR_EPOCH_TRANSFERRING`. A log state in a message never may.
+    `VSR_HARD_RECOVERING`, `VSR_HARD_TRANSITIONING` or `VSR_HARD_RETIRED` with
+    phase `VSR_EPOCH_TRANSFERRING`. The last is a member that a later epoch left
+    out, which needs none of its history. A log state in a message never may.
 
 ## How it works
 

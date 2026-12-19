@@ -88,7 +88,7 @@ rule is what holds it.
 
 1. A recovered checkpoint is handed to `vsr_checkpoint_recover`, which
    starts its install on a full member; refusal fails the replica.
-2. RETIRED stays RETIRED, with replay off.
+2. RETIRED stays RETIRED, with replay off, whatever its phase.
 3. `quorum_recovery` is set under replicated durability, or when the record
    says that a recovery is owed.
 4. A learner in a STEADY epoch starts a warm-up; a learner in an unfinished

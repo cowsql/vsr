@@ -870,29 +870,30 @@ static void test_transferring_metadata_precedes_history(void)
     struct vsr_epoch epoch = {&next, &f.membership, 9, VSR_EPOCH_TRANSFERRING,
                               0};
     f.recovered.hard.epoch = &epoch;
-    const uint32_t allowed[] = {VSR_HARD_RECOVERING, VSR_HARD_TRANSITIONING};
+    const uint32_t allowed[] = {VSR_HARD_RECOVERING, VSR_HARD_TRANSITIONING,
+                                VSR_HARD_RETIRED};
     for (size_t i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++) {
         struct vsr_validation validation = context(&f);
         f.recovered.hard.state = allowed[i];
         CHECK(vsr_validate_recovered(&validation, &f.recovered) == VSR_OK);
         CHECK(validation.failure_code == VSR_FAILURE_NONE);
     }
-    const uint32_t denied[] = {VSR_HARD_NORMAL, VSR_HARD_VIEW_CHANGE,
-                               VSR_HARD_RETIRED};
+    const uint32_t denied[] = {VSR_HARD_NORMAL, VSR_HARD_VIEW_CHANGE};
     for (size_t i = 0; i < sizeof(denied) / sizeof(denied[0]); i++) {
         struct vsr_validation validation = context(&f);
         f.recovered.hard.state = denied[i];
         CHECK(vsr_validate_recovered(&validation, &f.recovered) == VSR_OK);
         CHECK(validation.failure_code == VSR_FAILURE_STORAGE);
     }
-    f.recovered.hard.state = VSR_HARD_RECOVERING;
     const uint32_t phases[] = {VSR_EPOCH_INSTALLED, VSR_EPOCH_STEADY};
-    for (size_t i = 0; i < sizeof(phases) / sizeof(phases[0]); i++) {
-        struct vsr_validation validation = context(&f);
-        epoch.phase = phases[i];
-        CHECK(vsr_validate_recovered(&validation, &f.recovered) == VSR_OK);
-        CHECK(validation.failure_code == VSR_FAILURE_STORAGE);
-    }
+    for (size_t i = 0; i < sizeof(phases) / sizeof(phases[0]); i++)
+        for (size_t j = 0; j < sizeof(allowed) / sizeof(allowed[0]); j++) {
+            struct vsr_validation validation = context(&f);
+            epoch.phase = phases[i];
+            f.recovered.hard.state = allowed[j];
+            CHECK(vsr_validate_recovered(&validation, &f.recovered) == VSR_OK);
+            CHECK(validation.failure_code == VSR_FAILURE_STORAGE);
+        }
     epoch.phase = VSR_EPOCH_TRANSFERRING;
     f.state.epoch = &epoch;
     struct vsr_message message = {.cluster = f.options.cluster,

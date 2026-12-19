@@ -93,6 +93,7 @@ REGRESSION_TESTS = tests/regression/trim_resend \
   tests/regression/anchor_behind_applied tests/regression/reply_restore \
   tests/regression/restore_client_load \
   tests/regression/next_epoch_before_steady \
+  tests/regression/stranded_handoff tests/regression/skipped_removal \
   tests/regression/recovery_into_handoff tests/regression/view_change_minimum \
   tests/regression/lagging_reload tests/regression/load_across_epochs \
   tests/regression/check_epoch_in_handoff \
@@ -439,6 +440,16 @@ tests_regression_next_epoch_before_steady_SOURCES = \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
 tests_regression_next_epoch_before_steady_LDADD = $(LIBVSR)
+tests_regression_stranded_handoff_SOURCES = \
+  tests/regression/stranded_handoff.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_stranded_handoff_LDADD = $(LIBVSR)
+tests_regression_skipped_removal_SOURCES = \
+  tests/regression/skipped_removal.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_skipped_removal_LDADD = $(LIBVSR)
 tests_regression_fence_before_normal_SOURCES = \
   tests/regression/fence_before_normal.c \
   tests/lib/memory.c tests/lib/memory.h \
@@ -526,12 +537,12 @@ tests_fuzzy_cluster_late_votes_SOURCES = $(tests_fuzzy_cluster_SOURCES)
 tests_fuzzy_cluster_late_votes_CPPFLAGS = $(AM_CPPFLAGS) \
   -DCLUSTER_DEFAULT_COUNT=16 -DCLUSTER_DEFAULT_PROFILE=128
 tests_fuzzy_cluster_late_votes_LDADD = $(LIBVSR)
-# Two seeds of 32+128 in a row that reach no open problem; many others do, 2400
-# among them. In seed 2401 a replica that starts without its store owes a
+# Two seeds of 32+128 in a row that reach no open problem; some others do, 2389
+# among them. In seed 2403 a replica that starts without its store owes a
 # recovery, and the schedule changes if it forgets that.
 tests_fuzzy_cluster_late_membership_SOURCES = $(tests_fuzzy_cluster_SOURCES)
 tests_fuzzy_cluster_late_membership_CPPFLAGS = $(AM_CPPFLAGS) \
-  -DCLUSTER_DEFAULT_SEED=2401 -DCLUSTER_DEFAULT_COUNT=2 \
+  -DCLUSTER_DEFAULT_SEED=2403 -DCLUSTER_DEFAULT_COUNT=2 \
   -DCLUSTER_DEFAULT_PROFILE=160
 tests_fuzzy_cluster_late_membership_LDADD = $(LIBVSR)
 # 16 seeds of 1+4+8+16+64+256+512: the wider union, short of room.
@@ -542,8 +553,8 @@ tests_fuzzy_cluster_room_LDADD = $(LIBVSR)
 # The seeded I/O scheduler (docs/design/iocluster.md): one file per family of
 # faults behind iocluster.h, and one of client programs that run examples/kv.c
 # and check it with tests/lib/linearize. Without arguments, seeds 3, 11 and 12
-# of profiles 2 and 260 (4 and 256), seeds 3, 11 and 12 of 1983 (every flag), and
-# seeds 3, 11 and 12 of 36 (4 and 32), 200 actions each.
+# of profiles 2 and 260 (4 and 256), of 1983 (every flag) and of 36 (4 and 32), 200
+# actions each.
 tests_fuzzy_iocluster_SOURCES = tests/fuzzy/iocluster.c \
   tests/fuzzy/iocluster.h tests/fuzzy/iocluster_network.c \
   tests/fuzzy/iocluster_harsh.c tests/fuzzy/iocluster_disks.c \

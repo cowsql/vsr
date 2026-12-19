@@ -25,9 +25,10 @@ Why:
 - A backup can commit that boundary before it has the promises. Promise
   collection is independent of the view, and a transfer can copy the
   boundary from a donor whose own notification lags.
-- Once peers enter the next epoch they ignore START_EPOCH for the earlier
-  one (`vsr_epochs_event` drops descriptors below the current epoch). The
-  missing promises might then never arrive.
+- Once peers enter the next epoch they no longer give the earlier one's
+  promises. They answer its START_EPOCH with NEW_EPOCH
+  (decisions/left-out-member-retires). That ends the wait too, but a replica
+  that holds the next boundary needn't ask.
 - A removed donor belongs to no later group. This evidence lets it retire
   without following that group.
 
@@ -41,5 +42,5 @@ Rejected:
   backup whose promises were lost
   (`tests/regression/next_epoch_before_steady.c`).
 - Waiting for the outstanding promises before entering the next epoch. The
-  peers that owe them have moved on and no longer answer START_EPOCH for
-  the earlier epoch.
+  peers that owe them have moved on and answer a START_EPOCH of the earlier
+  epoch only with NEW_EPOCH.

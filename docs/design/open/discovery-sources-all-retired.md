@@ -4,10 +4,9 @@ Kind: question
 Affects: `src/transition.c`, `src/epochs.c`, `tests/fuzzy/scenario.c`
 
 Replay: `./tests/fuzzy/cluster 625 1 600 quiet 160`, which fails S6.
-Replay: `./tests/fuzzy/iocluster 103 1 200 quiet 188`, which fails I6: replica 10,
-a learner that knows epoch 4, {1, 2, 6}, is down when epoch 5 that admits it is
-committed, and starts again in epoch 10, {10, 11, 14}. It stays WARMING in epoch 4:
-replicas 1 and 6 are gone, and 2 has retired.
+Replay: `./tests/fuzzy/cluster 27 1 600 quiet 160`, which fails S6: member 8 of
+epoch 2, {6, 8}, joined as a learner that knows epoch 0, {1, 2, 3, 4, 5}, and never
+restarted. It stays WARMING in epoch 0: those five have all retired.
 
 How it shows: a member of the current group stays WARMING in an earlier
 epoch, mostly 0, and sends GET_STATE, without an answer, to members that have
@@ -16,7 +15,7 @@ all along.
 
 Why it happens: a member that lost its state restarts with the seed it was
 started with. One that lost nothing can be as far behind: the group of seed
-103 admits a learner that knows only epoch 4. Either one asks only
+27 admits a learner that still knows only epoch 0. Either one asks only
 the members that seed names, and takes a later epoch only from a member of
 its seed or its current membership. After a disjoint handoff, or enough
 single changes, all of them have retired, and a retired member doesn't

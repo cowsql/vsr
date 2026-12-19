@@ -51,7 +51,9 @@ A persisted RECOVERING/TRANSITIONING hard state may record that later descriptor
 with phase TRANSFERRING even when its boundary exceeds local commitment. Such a
 record grants no vote. A durable restart resumes a TRANSITIONING record as an
 unfinished installation and a member's RECOVERING one as quorum recovery in
-the recorded epoch. Only this explicit nonvoting combination permits the local
+the recorded epoch. A RETIRED record may hold such a descriptor too: a member that
+the later epoch left out needs none of its history ("Epoch handoff and
+witnesses"). Only these explicit nonvoting combinations permit the local
 history to lag the known epoch boundary; log offers always describe an
 actually available complete history. Epoch discovery can skip obsolete
 configurations using authenticated committed state, but membership hints alone
@@ -417,9 +419,20 @@ not yet locally committed, a receiver with local state first persists a
 RECOVERING record in its own epoch, which ends its votes there, then adopts
 the descriptor in phase TRANSFERRING and stays nonvoting until it verifies and
 installs the required history. Locally proposed RECONFIGURE requests name
-exactly the next epoch; the primary answers any other with INVALID. Surviving
-peers answer stale-epoch traffic, including authorized learner discovery, with
-NEW_EPOCH so loss of earlier handoff announcements does not strand a seed.
+exactly the next epoch; the primary answers any other with INVALID.
+
+A lost handoff announcement strands nobody who asks a replica of a later epoch.
+That replica answers with NEW_EPOCH:
+
+- a GET_STATE or GET_LOG of an earlier epoch, which is what discovery sends,
+  whoever sent it;
+- a START_EPOCH of an earlier epoch, whoever sent it: the sender still waits for
+  that epoch's promises or history, and those who owed them have moved on;
+- any other message of an earlier epoch but EPOCH_STARTED and NEW_EPOCH, if its
+  sender is in the replica's current or previous group.
+
+So a RECOVERY from a member that only older groups name gets no answer. A RETIRED
+replica answers nothing.
 
 `vsr_epoch.phase` is local materialization/retention progress, independent of
 NORMAL or VIEW_CHANGE. TRANSFERRING prohibits voting. Once installed, a new
@@ -454,19 +467,27 @@ bypass the retention fence. A CHECK_EPOCH whose target exceeds its request's
 epoch is answered with INVALID.
 
 Removed members serve as donors while TRANSITIONING, then persist retirement
-and become RETIRED. A learner that installs through the boundary is never
-retired: at STEADY it resumes nonvoting warm-up in the learned epoch and awaits
-logged admission. Warm-up is continuous: an idle learner periodically
-rediscovers the members it knows, catches up to their latest committed
-position, follows a later committed epoch it learns of, and establishes STEADY
-there by collecting the same promises, so the transfer required at admission
-stays small. A learner never votes, acknowledges preparation, or answers
-recovery or read probes. A full member demoted to witness retains its full donor
-state through handoff; its materialized `status.role` can therefore remain FULL
-while the new membership permits only witness voting. It cannot lead or serve
-application reads in that epoch. A promoted witness cannot vote as a new full
-member or become primary before reconstruction. No role change or restart
-permits dropping coverage still promised to the old or new group.
+and become RETIRED. A member that learns a later committed epoch which names it in
+neither group, though its own configuration does, has no handoff left to serve:
+an epoch is proposed only after the handoff into the one before it finished, so
+some group without this member holds the whole history. It ends its own epoch as
+above, records its retirement with the learned epoch in phase TRANSFERRING,
+copies none of that epoch's history, and becomes RETIRED. A replica that was
+admitted and removed while it was away knows no configuration that names it: it
+goes on as a learner, and the host stops it. A learner that installs through
+the boundary is never retired: at STEADY it resumes nonvoting warm-up in the
+learned epoch and awaits logged admission. Warm-up is continuous: an idle
+learner periodically rediscovers the members it knows, catches up to their
+latest committed position, follows a later committed epoch it learns of, and
+establishes STEADY there by collecting the same promises, so the transfer
+required at admission stays small. A learner never votes, acknowledges
+preparation, or answers recovery or read probes. A full member demoted to
+witness retains its full donor state through handoff; its materialized
+`status.role` can therefore remain FULL while the new membership permits only
+witness voting. It cannot lead or serve application reads in that epoch. A
+promoted witness cannot vote as a new full member or become primary before
+reconstruction. No role change or restart permits dropping coverage still
+promised to the old or new group.
 
 Full members retain an application/client checkpoint and all subsequent needed
 log entries. A witness can trim through position `k` only after `f + 1` full
