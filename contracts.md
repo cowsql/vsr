@@ -86,24 +86,34 @@ people; no script reads it.
 Rules:
 
 1. At most 16 client connections. `pending_requests` and `limits.events` are
-   at least that, and the core never knows of more routes than that: a
-   connection's place is taken again only once the core can't answer its
-   route any more. So a REQUEST is never refused with `AGAIN`, and a COMPLETE
-   never waits behind one (open/run-loop-completion-behind-requests). Within
-   one step the COMPLETEs come first too.
+   at least that. Connections alone don't bound the engine's queue: a retry
+   frees the place of an attempt that may still be queued. So the server also
+   counts the requests the core may not have taken yet, and submits one only
+   while they are fewer than `limits.events` (`take_request` in
+   `examples/kv-server.c`). So a REQUEST is never refused with `AGAIN`, and a
+   COMPLETE never waits behind one (open/run-loop-completion-behind-requests).
+   Within one step the COMPLETEs come first too.
 2. A route is generation-qualified. A retry of a pending request moves its
    reply to the retry's route and the older one hears nothing (docs/vsr-api.md
    "Requests, replies, and reads"), so a server that submits a client and
-   number again forgets the older route.
+   number again forgets the older route. A request that repeats a waiting ID
+   with other bytes gets its connection closed, not the core's `INVALID`: the
+   core would keep the older route. `kv client` never sends one.
 3. A request's bytes, and an APPLY's results, stay as they are until the
    RELEASE of their lease, which may come long after the reply: the core's
    caches hold them. They need places of their own, not the connection's.
 4. `checkpoint_interval` is 0. A full log still makes the core ask for a
    checkpoint, which ends the process with status 1 and a message that says
-   so. The log and `max_entries` hold at least 60,000 transactions.
+   so. The log and `max_entries` hold at least 60,000 transactions. Not every
+   server ends this way: the last one can stay behind without a quorum, and
+   runs until it is stopped.
 5. `max_clients` is at least 1024.
 6. Registered memory, the pool and the tail ring together, is at most
-   2.5 MiB a node.
+   2.5 MiB a node; as built it is 2280 KiB. Where `RLIMIT_MEMLOCK` is 8 MiB,
+   one user has room for one group, not two. After a server was killed the
+   kernel returns its memory a little later, so a group started at once can
+   end with status 1 and a message that names `RLIMIT_MEMLOCK`. After a clean
+   stop that wasn't seen.
 7. Heartbeat 50 ms, view timeout 1 s.
 
 ## 4. `kv client`
