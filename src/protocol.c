@@ -233,14 +233,19 @@ void vsr_protocol_hard(struct vsr *v, struct vsr_hard_state *h)
     default:
         break;
     }
-    *h = (struct vsr_hard_state){v->status.view,
-                                 p->last_normal_view,
-                                 p->desired_commit,
-                                 &p->epoch,
-                                 state,
-                                 v->status.role,
-                                 vsr_transition_recovery_owed(v),
-                                 0};
+    *h = (struct vsr_hard_state){
+        .view = v->status.view,
+        .last_normal_view = p->last_normal_view,
+        .committed = p->desired_commit,
+        .promised = p->promised,
+        .survived = p->survived,
+        .epoch = &p->epoch,
+        .state = state,
+        .role = v->status.role,
+        .recovery_owed = vsr_transition_recovery_owed(v),
+        .origin = p->origin,
+        .partial = p->partial,
+    };
     /* What memory doesn't have yet of the records already issued: without it
      * this one would undo them (decisions/hard-state-continues-the-last). */
     vsr_transition_issued(v, h);
@@ -524,6 +529,9 @@ static bool hard_next(struct vsr *v, uint64_t end, struct vsr_hard_state *hard)
            hard->committed != last->committed || hard->state != last->state ||
            hard->role != last->role ||
            hard->recovery_owed != last->recovery_owed ||
+           hard->promised != last->promised ||
+           hard->survived != last->survived || hard->origin != last->origin ||
+           hard->partial != last->partial ||
            !vsr_epoch_equal(hard->epoch, last->epoch);
 }
 
@@ -1652,6 +1660,15 @@ int vsr_protocol_event(struct vsr *v, const struct vsr_event *event,
                        uint32_t lease)
 {
     struct vsr_protocol *p = vsr_protocol(v);
+    /* The restart shapes are admitted but do not participate in any round yet. */
+    if (event->type == VSR_EVENT_RESTART)
+        return VSR_OK;
+    if (event->type == VSR_EVENT_MESSAGE) {
+        const struct vsr_message *message = event->data;
+        if (message->type == VSR_MSG_RESTART_CALL ||
+            message->type == VSR_MSG_RESTART_ANSWER)
+            return VSR_OK;
+    }
     bool handled = false;
     int result = vsr_extension_event(v, event, lease, &handled);
     if (handled || result != VSR_OK)
@@ -1750,6 +1767,10 @@ static void boot_complete(struct vsr *v, struct vsr_operation *op,
     p->desired_commit = p->stable_commit = v->status.committed =
         r->hard.committed;
     p->last_normal_view = r->hard.last_normal_view;
+    p->promised = r->hard.promised;
+    p->survived = r->hard.survived;
+    p->origin = r->hard.origin;
+    p->partial = r->hard.partial;
     p->clients_stored = r->clients_through < r->hard.committed
                             ? r->clients_through
                             : r->hard.committed;
@@ -2261,6 +2282,13 @@ static void waiting_onsets(const struct vsr *v, uint64_t onsets[WAITING_KINDS])
     onsets[2] =
         waiting_onset(v, p->room_failed ? p->room_since : VSR_NO_DEADLINE);
     onsets[3] = waiting_onset(v, p->quorum_since);
+}
+
+void vsr_protocol_history_status(struct vsr *v)
+{
+    const struct vsr_protocol *p = vsr_protocol_const(v);
+    v->status.restart = VSR_VIEW_RESTART(p->last_normal_view);
+    v->status.survived = p->survived;
 }
 
 /* Sets v->status.waiting (docs/vsr-api.md). A replica that does no protocol

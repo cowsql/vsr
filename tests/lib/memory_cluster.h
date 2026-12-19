@@ -124,6 +124,10 @@ void mem_node_lose_disk(struct mem_node *node);
 /* Gives a crashed node the seed of its later starts. Without one a restart
  * repeats the seed of the last start. It aborts on a live node. */
 void mem_node_seed(struct mem_node *node, const struct vsr_membership *seed);
+/* Adds one synthetic hard-state record to a crashed node's store
+ * and its log accounting, then persists it. For synthetic recovery fixtures. */
+void mem_node_seed_hard(struct mem_node *node,
+                        const struct vsr_hard_state *hard);
 int mem_node_restart(struct mem_node *node, struct vsr_id incarnation);
 uint64_t mem_node_applied(const struct mem_node *node);
 uint64_t mem_node_checksum(const struct mem_node *node);

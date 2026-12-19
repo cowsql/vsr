@@ -93,6 +93,15 @@ struct vsr_shape_operation {
                     struct vsr_state_chunk chunk; /* .state -> log */
                     struct vsr_shape_log log;
                 } chunk;
+                struct {
+                    struct vsr_restart_call call; /* .epoch -> epoch */
+                    struct vsr_shape_epoch epoch;
+                } restart_call;
+                struct {
+                    struct vsr_restart_answer answer; /* .state -> state */
+                    struct vsr_log_state state;
+                    struct vsr_shape_log log;
+                } restart_answer;
                 struct vsr_shape_epoch epoch;           /* START/NEW_EPOCH */
                 struct vsr_shape_checkpoint checkpoint; /* CHECKPOINT */
                 struct vsr_nonce nonce;

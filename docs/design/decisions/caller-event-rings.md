@@ -11,7 +11,7 @@ Every other CORE event queues in the `events` ring.
 1. `EINVAL` for a replica not attached or STOPPED, an engine lease id,
    data without a lease or a lease without data, TIME, MESSAGE, ROOM and
    CLIENT_ROOM, a REQUEST without data or with a zero client id, and after a STOP every
-   REQUEST, CLIENT_QUERY, READ and CHECKPOINT.
+   REQUEST, CLIENT_QUERY, READ, RESTART and CHECKPOINT.
 2. `AGAIN` for a full ring.
 
 It never asks whether the store takes a REQUEST's client: the core does

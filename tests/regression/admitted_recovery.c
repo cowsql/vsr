@@ -457,7 +457,7 @@ static bool later(const struct vsr_member *between, uint32_t count,
         role == VSR_MEMBER_NONE ? VSR_STATE_WARMING : VSR_STATE_NORMAL;
     CHECK(steady(L, state, 1));
     mem_node_crash(g.nodes[L]);
-    CHECK(durable(L)->hard.recovery_owed == 1);
+    CHECK(durable(L)->hard.recovery_owed == VSR_OWED_STORE);
     restart(L);
     run(30, UINT32_MAX);
     CHECK(steady(L, state, 1));

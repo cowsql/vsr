@@ -5,10 +5,15 @@ This page belongs to the [protocol contract](protocol.md): how a membership chan
 RECONFIGURE is an ordinary client request whose body names the next membership.
 Its boundary is committed by the old group. START_EPOCH and NEW_EPOCH describe
 that committed boundary; an uncommitted proposal cannot introduce an epoch.
-The next epoch starts at view zero and the next log position after the boundary.
-Its membership may be disjoint and may change `f` or member roles. Commitment
-of the boundary can be learned in any state, including VIEW_CHANGE or during
-log selection, because its quorum was collected in the old epoch. Entering the
+The next epoch starts at the next log position after the boundary. Its
+initial view is `VSR_VIEW_FIRST(number)`, where `number` is the larger of
+the local view's restart number and the one in the view announcing the
+committed boundary. For a locally committed boundary the local view supplies
+the number. The last normal view resets its count but keeps its own restart
+number until installation. The new membership may be disjoint and may change
+`f` or member roles. Commitment of the boundary can be learned in any state,
+including VIEW_CHANGE or during log selection, because its quorum was
+collected in the old epoch. Entering the
 epoch abandons every old-epoch round: no old-epoch vote, offer, or pending
 acknowledgment carries over. A replica that already holds the complete history
 through the boundary installs directly, exactly as it would from NORMAL, with
@@ -60,14 +65,15 @@ offers the history through the boundary, a removed donor still TRANSITIONING
 and a donor that is changing view included. The replica copies the donor's whole
 log and enters the donor's last normal view, never the one the donor is changing
 to. It records that view only once it has the whole log; until then its view in
-the new epoch is 0. Warm-up rotates through the full members of the membership it
-knows, and takes only a NORMAL one's history. Neither is bound to the peer that
+the new epoch is its initial view. Warm-up rotates through the full members
+of the membership it knows, and takes only a NORMAL one's history. Neither is bound to the peer that
 announced the epoch, and after a bounded number of unanswered chunk fetches each
 reselects its history from the next member, since a removed donor retires once
 the new group is ready and a crashed one may never return. An epoch installation
 asks no other member if what it has copied is committed through the boundary and
-the replica owes no recovery: it goes on with that, in view 0. A recovery keeps
-its highest-view primary as the sole authoritative source. In either, a witness that
+the replica owes no recovery: it goes on with that, in the epoch's initial
+view. A recovery keeps its highest-view primary as the sole authoritative
+source. In either, a witness that
 the epoch makes a full member selects no history whose checkpoint ends short of its
 own log, and an installed full member that is asked takes one at the boundary or
 later, also while it changes view.

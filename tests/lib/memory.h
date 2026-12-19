@@ -29,6 +29,7 @@ enum mem_kind {
     MEM_APPLY,
     MEM_APPLIED,
     MEM_READ_BARRIER,
+    MEM_RESTART_ORDER,
     MEM_READ_FENCE,
     MEM_SNAPSHOT_TASK
 };

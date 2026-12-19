@@ -369,7 +369,7 @@ onset costs constant time:
 In FAILED, STOPPING, STOPPED and RETIRED, and once quiesced, the flags are 0
 and `room_since` and `quorum_since` are reset. `vsr_protocol_aside` says
 whether STORE, LOAD or ROOM is set; modules read it and the flags, and none
-recomputes them.
+recomputes them. The protocol does not set `VSR_WAITING_OPERATOR`.
 
 ### Standing aside
 
@@ -448,8 +448,9 @@ completion once the replica is RETIRED.
 - **`src/validate.c`**: a PREPARE reaching `normal_message` is nonempty, ends
   at `number` and commits no further; requests and entries are structurally
   valid.
-- **[transition.md](transition.md)**: every event goes first to the
-  extension modules, which handle what is theirs, and completions tagged at
+- **[transition.md](transition.md)**: RESTART events and restart messages
+  are consumed without action. Other events go first to the extension modules,
+  which handle what is theirs, and completions tagged at
   or above `VSR_TAG_EXTENSION` are theirs alone. The transition
   module reads `election_at` to start a view change, and on leaving view
   change or recovery calls `vsr_protocol_normal`. It uses

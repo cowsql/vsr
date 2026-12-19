@@ -51,7 +51,7 @@ static void borrowed_store_arrays(void)
     struct vsr_membership membership = {0, &member, 1, 0};
     struct vsr_epoch epoch = {&membership, NULL, 0, VSR_EPOCH_STEADY, 0};
     struct vsr_hard_state hard = {
-        0, 0, 0, &epoch, VSR_HARD_NORMAL, VSR_MEMBER_FULL, 0, 0};
+        .epoch = &epoch, .state = VSR_HARD_NORMAL, .role = VSR_MEMBER_FULL};
     struct vsr_change change = {VSR_STORE_HARD_STATE, 1, 0, &hard};
     struct vsr_store store = {1, &change, 1, 0};
     const struct vsr_op operation = {VSR_OP_STORE, 0, 1, &store, 0};
