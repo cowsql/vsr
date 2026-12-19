@@ -57,6 +57,12 @@ int main(void)
     say("-> OK: the reconfiguration committed as op %" PRIu64,
         example_reply(old_primary, reconfigure)->op);
 
+    /* Draining ready work does not advance the handoff's retry timer. */
+    const struct vsr_membership seed = example_seed(&cluster);
+    say("let the handoff retry timers run so replicas can finish installing "
+        "and exchange promises");
+    example_elapse(&cluster, mem_options(1, &seed).transfer_timeout_ns);
+
     for (uint32_t i = 0; i < cluster.count; ++i) {
         struct vsr_status status = example_status(cluster.nodes[i]);
         const bool old = i < OLD_REPLICAS;
