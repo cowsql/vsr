@@ -93,10 +93,13 @@ primary among them, and no RECONFIGURE was under way. One that never voted in an
 group can also be started with `JOIN` and an empty store before the RECONFIGURE, and
 then owes nothing from the start.
 
-Only a `HARD_RECOVERING` or `HARD_TRANSITIONING` record with epoch phase
-`TRANSFERRING` may have `epoch.boundary > committed` (docs/protocol.md
-"Authority and quorums"). A later-epoch seed is only a membership hint: JOIN
-first discovers the full committed epoch descriptor, then initializes its store.
+Only a `HARD_RECOVERING`, `HARD_TRANSITIONING` or `HARD_RETIRED` record with
+epoch phase `TRANSFERRING` may have `epoch.boundary > committed`
+(docs/protocol.md "Authority and quorums"). A `HARD_RETIRED` one belongs to a
+member that a later epoch left out: it retired without that epoch's history, and
+its status shows the same epoch, phase and commitment. A later-epoch seed is
+only a membership hint: JOIN first discovers the full committed epoch
+descriptor, then initializes its store.
 
 Transaction 1 of a previously empty store contains `STORE_IDENTITY` and initial
 hard state. Identity is immutable, independent of process incarnation, and

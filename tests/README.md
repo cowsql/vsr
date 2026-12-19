@@ -151,9 +151,9 @@ other defaults and run under `make check` next to the profile `0` run:
   14, under `VSR_DURABLE`, and 10, 11 and 13, under `VSR_REPLICATED`, fail.
 - `tests/fuzzy/cluster_late_membership` runs as `./tests/fuzzy/cluster 2422 2
   600 quiet 160` does: flags `32` and `128`. Many seeds of that profile reach
-  open problems, and these two in a row don't; 2421, before them, does
-  (open/removed-donor-left-behind). If a replica that starts with RECOVER
-  and without a store outside its seed doesn't owe a quorum recovery
+  open problems, 420 among them (open/check-epoch-blocks-transfer), and these
+  two in a row don't. If a replica that starts with RECOVER and without a store
+  outside its seed doesn't owe a quorum recovery
   (`vsr_transition_boot_missing`), seed 2422, under `VSR_DURABLE`, fails
   S3. A change that moves the schedules may bring an open problem into the
   range; then pick another one that passes and still has a seed that fails so.
@@ -180,7 +180,9 @@ crashes at a time may belong to a group with `f = 0`.
 With flag `32`, liveness after faults cease is judged against the current
 membership: every current member must be `NORMAL` and `STEADY` in that epoch
 with the new request committed and, for full members, applied; removed members
-must be `RETIRED` or stopped; a learner that can still reach a live,
+must be `RETIRED` or stopped, except that one which no configuration of its
+current run ever named, nor its store, can't know of its removal and counts as a
+learner; a learner that can still reach a live,
 unretired member of the membership it knows must be `WARMING` and `STEADY` in
 the current epoch with the new request committed, and any other learner need
 only be `WARMING`.

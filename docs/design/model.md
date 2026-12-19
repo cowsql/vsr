@@ -180,7 +180,8 @@ of zero, or of an epoch before the current one, is ready at once. Readiness
 requires a new-group quorum and at least `f + 1` new full members with
 recoverable state through the boundary, or a later boundary committed in the
 new epoch. Removed replicas serve transfer until this condition holds, then
-become `RETIRED`. With witnesses, this conservative retention rule can delay
+become `RETIRED`. One that learns of its removal only from a still later epoch
+retires at once, since that handoff is over. With witnesses, this conservative retention rule can delay
 retirement while a full member is unavailable, even when normal commands can
 commit.
 `CHECK_EPOCH` has an immutable target independent of its routing epoch. Its

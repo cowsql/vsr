@@ -198,9 +198,8 @@ about.
 
 A failed wait also prints the three configurations and the administrator's
 request. A seed that fails on a recorded defect is that record's: the one a run
-meets is open/discovery-sources-all-retired. A replica stuck outside the group
-(open/removed-donor-left-behind, open/removed-member-warms-as-learner) breaks no
-oracle: a learner that is never ready is cleared in the end.
+meets is open/discovery-sources-all-retired. A learner that is never ready breaks no
+oracle: it is cleared in the end.
 
 ## Tests
 

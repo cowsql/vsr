@@ -24,6 +24,9 @@ uint64_t vsr_transition_min_sequence(const struct vsr *v);
  * transfer is under way, but where it waits for that checkpoint. */
 bool vsr_transition_capture_allowed(const struct vsr *v);
 
+/* Answers a peer of an earlier epoch with this one's NEW_EPOCH. One answer waits
+ * at a time, and a later one replaces it: the peer asks again. */
+void vsr_transition_redirect(struct vsr *v, uint64_t peer);
 bool vsr_transition_epoch_fence(struct vsr *v);
 bool vsr_transition_epoch(struct vsr *v, uint64_t peer, uint64_t boundary);
 bool vsr_transition_epoch_recover(struct vsr *v);

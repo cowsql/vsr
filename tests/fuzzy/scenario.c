@@ -69,6 +69,7 @@ struct simulation {
     uint64_t skew[MAX_NODES];      /* How far its clock runs ahead of now. */
     bool owes[MAX_NODES];          /* A quorum recovery; see owes_after. */
     bool was_member[MAX_NODES];
+    bool named[MAX_NODES];    /* A configuration of this run named it. */
     uint32_t role[MAX_NODES]; /* Genesis or join role. */
     struct group known;       /* Latest membership observed at any node. */
     struct group proposed;
@@ -184,6 +185,25 @@ static bool learner(const struct simulation *s, uint32_t index)
     return !s->was_member[index];
 }
 
+static bool names(const struct vsr_membership *membership, uint64_t id)
+{
+    for (uint32_t i = 0; i < membership->count; ++i)
+        if (membership->members[i].id == id)
+            return true;
+    return false;
+}
+
+/* Whether a replica in this state ran on a configuration that names it. While it
+ * starts, its configuration may still be the seed, which its store overrules. */
+static bool named_now(const struct vsr_status *current, uint64_t id)
+{
+    const struct vsr_epoch *own = current->configuration;
+    if (own == NULL || current->state == VSR_STATE_STARTING)
+        return false;
+    return names(own->current, id) ||
+           (own->previous != NULL && names(own->previous, id));
+}
+
 static void adopt(struct simulation *s, const struct vsr_membership *membership)
 {
     if (membership->epoch <= s->known.epoch && s->known.count != 0)
@@ -249,6 +269,8 @@ static void observe(struct simulation *s)
         if (!alive(s, i))
             continue;
         current = state(s->nodes[i]);
+        if (named_now(&current, i + 1))
+            s->named[i] = true;
         if (current.state == VSR_STATE_NORMAL)
             s->late[i] = false;
         if (current.configuration != NULL) {
@@ -535,11 +557,7 @@ static bool owes_after(const struct simulation *s, uint32_t index)
         return true;
     if (durable->hard.state != VSR_HARD_RECOVERING)
         return false;
-    const struct vsr_membership *own = durable->hard.epoch->current;
-    for (uint32_t i = 0; i < own->count; ++i)
-        if (own->members[i].id == index + 1)
-            return true;
-    return false;
+    return names(durable->hard.epoch->current, index + 1);
 }
 
 static void restart(struct simulation *s, uint32_t index)
@@ -551,6 +569,7 @@ static void restart(struct simulation *s, uint32_t index)
                            (struct vsr_id){index + 1, s->incarnation[index]}) ==
           VSR_OK);
     s->unrecovered[index] = true;
+    s->named[index] = false; /* What its store says, it runs on again. */
     s->committed[index] = 0;
     tick(s, index);
     s->crashed = -1;
@@ -1441,10 +1460,12 @@ static bool converged(struct simulation *s, uint64_t target)
                 return false;
             if (member->role == VSR_MEMBER_FULL && current.applied < target)
                 return false;
-        } else if (removed(s, i)) {
-            if (current.state != VSR_STATE_RETIRED)
+        } else if (current.state == VSR_STATE_RETIRED) {
+            if (!removed(s, i))
                 return false;
-        } else if (current.state != VSR_STATE_WARMING) {
+        } else if (s->named[i] || current.state != VSR_STATE_WARMING) {
+            /* A removed member retires. One that was admitted and removed while
+             * it was away can't know that, and goes on as a learner. */
             return false;
         } else if (learner_reachable(s, i) &&
                    (current.epoch != s->known.epoch ||
