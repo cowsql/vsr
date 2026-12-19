@@ -420,10 +420,15 @@ in the new epoch, which needs `q` responses from that epoch's other members,
 and handoff readiness needs `q` promises. A new membership that tolerates
 fewer failures than the number of such members it names can therefore never
 recover them or reach STEADY, and by then the old group takes no more writes.
-The adapter that authorizes RECONFIGURE must not
-propose a membership while more of its members than its `f` are unavailable;
-the core cannot tell a slow member from one that lost its state and does not
-reject such a proposal. A member without state whose group tolerates it, even
+
+A learner that, at the proposal, isn't in the epoch the RECONFIGURE ends is as bad:
+every member that it would take a later epoch from may have retired, so it may never
+promise.
+
+The adapter that authorizes RECONFIGURE must not propose a membership while more of
+its members than its `f` are unavailable: down, without recoverable state, or such a
+late learner ([vsr-api.md](vsr-api.md) "Initialization"). The core cannot tell a slow
+member from one that lost its state and does not reject such a proposal. A member without state whose group tolerates it, even
 the designated primary of the new epoch, recovers once the installed members,
 which are NORMAL, answer it; when it is that primary they change view first,
 since only the primary of the highest view supplies the offer.

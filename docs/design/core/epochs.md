@@ -622,7 +622,8 @@ these.
 ## Known limits
 
 - Readiness can wait on an unavailable full member, and a membership that
-  names more lost-state members than its `f` never reaches `STEADY`. Both
-  follow from the contract
+  names more members than its `f` that lost their state, or are learners of an
+  earlier epoch (decisions/late-learner-counts-as-unavailable), may never reach
+  `STEADY`. Both follow from the contract
   ([docs/protocol.md "Epoch handoff and witnesses"](../../protocol.md#epoch-handoff-and-witnesses));
   the core does not detect either.

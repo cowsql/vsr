@@ -102,6 +102,15 @@ primary among them, and no RECONFIGURE was under way. One that never voted in an
 group can also be started with `JOIN` and an empty store before the RECONFIGURE, and
 then owes nothing from the start.
 
+A learner that is behind counts too. Before you propose a RECONFIGURE, read
+`vsr_status.epoch` of each learner that it names. One that isn't yet in the epoch
+which the RECONFIGURE ends, the request's routing epoch, is unavailable. Together
+with the members that are down or lost their state, at most `f` of the new group may
+be. A learner that is in that epoch then is still in it when the handoff starts, since
+only one handoff runs at a time. One that was named while it was behind may know only
+members that have retired, and then it never hears of its group by itself: start it
+again with its store and a seed that names a current member, as above.
+
 Only a `HARD_RECOVERING`, `HARD_TRANSITIONING` or `HARD_RETIRED` record with
 epoch phase `TRANSFERRING` may have `epoch.boundary > committed`
 (docs/protocol.md "Authority and quorums"). A `HARD_RETIRED` one belongs to a
@@ -280,7 +289,8 @@ older than the current epoch is already safe. RECONFIGURE similarly preserves
 its target membership on retry; a fresh proposal must target routing epoch + 1.
 The adapter also owns the availability of what it proposes: the core does not
 reject a membership whose handoff can never complete (docs/protocol.md "Epoch
-handoff and witnesses").
+handoff and witnesses"). At most `f` of its members may be down, lack their state, or
+be learners that aren't yet in the routing epoch ("Initialization").
 
 `READ` carries an applied minimum and an absolute deadline, or
 `VSR_NO_DEADLINE`. A zero deadline is already expired once time is established.
