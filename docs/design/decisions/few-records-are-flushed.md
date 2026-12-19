@@ -28,7 +28,9 @@ Why:
   outstanding marked record stalls the safe prefix for a flush.
 
 A SYNC covers everything stored before it, so the history that the record speaks of is
-durable with it.
+durable with it. The full old primary waits for that existing boundary flush
+even for the last old-view COMMIT or PREPARE (decisions/boundary-final-commit),
+so a witness cannot leave the new epoch without a full donor after reboot.
 
 Rejected:
 

@@ -145,8 +145,11 @@ differs from a recovery in this:
    it settles.
    This comes before step 5 because a learner's WARMING state is recorded as
    a RECOVERING hard state (`vsr_protocol_hard`).
-5. A current member with recovery debt starts quorum recovery. In durable
-   mode a current member also does so for a RECOVERING record.
+5. A current member with recovery debt starts quorum recovery in replicated
+   mode. In durable mode a current member resumes a RECOVERING record, but
+   can restore a faultless NORMAL record that still owes a lost-store debt
+   in later epochs. A durable old-epoch fence resumes RECOVERING until the
+   new epoch is learned; that epoch clears the restart debt.
 6. Otherwise boot restore runs with replay on, toward the recorded state
    for a current member or TRANSITIONING for a removed donor.
 

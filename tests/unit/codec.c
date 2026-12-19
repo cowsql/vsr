@@ -1782,6 +1782,10 @@ static void check_change(const struct transaction *t,
     case VSR_STORE_RESTORE_CHECKPOINT: {
         struct vsr_checkpoint *checkpoint = NULL;
 
+        if (change->data == NULL) {
+            CHECK(wire->length == 0 && wire->count == 0 && wire->first == 0);
+            break;
+        }
         CHECK(vsr_io_codec_get_checkpoint(&cursor, limits, &region,
                                           &checkpoint) == VSR_OK);
         CHECK(vsr_io_cursor_remaining(&cursor) == 0);
@@ -1908,6 +1912,19 @@ static void check_record(const struct transaction *t,
 
 static void test_records(void)
 {
+    /* The empty RESTORE is a real change, with no payload bytes. */
+    {
+        const struct vsr_limits *limits = &limit_sets[0];
+        struct builder b;
+        struct transaction t;
+
+        arena_reset();
+        builder_init(&b, limits, 0, -1);
+        build_transaction(&b, 16u, &t);
+        t.changes[t.store.count++] =
+            (struct vsr_change){VSR_STORE_RESTORE_CHECKPOINT, 0, 0, NULL};
+        check_record(&t, limits);
+    }
     for (size_t set = 0; set < LIMIT_SETS; ++set) {
         const struct vsr_limits *limits = &limit_sets[set];
 
@@ -2027,9 +2044,10 @@ static void test_scanning(void)
     CHECK(kind == VSR_IO_SCAN_END);
 
     /* Change descriptors: type, alignment and shape. */
-    for (unsigned variant = 0; variant < 12; ++variant) {
+    for (unsigned variant = 0; variant < 15; ++variant) {
         uint32_t type = VSR_STORE_APPEND;
         uint32_t count = 1;
+        uint64_t first = 5;
         uint32_t offset = 72;
         uint32_t length = 64;
         int expected = VSR_OK;
@@ -2072,6 +2090,29 @@ static void test_scanning(void)
             break;
         case 9:
             type = VSR_STORE_RESTORE_CHECKPOINT;
+            first = 0;
+            break;
+        case 11: /* A RESTORE with no checkpoint. */
+            type = VSR_STORE_RESTORE_CHECKPOINT;
+            count = 0;
+            first = 0;
+            length = 0;
+            break;
+        case 12:
+            type = VSR_STORE_RESTORE_CHECKPOINT;
+            count = 0;
+            first = 0;
+            expected = VSR_EINVAL; /* Payload encoded for count 0. */
+            break;
+        case 13:
+            type = VSR_STORE_RESTORE_CHECKPOINT;
+            first = 0;
+            length = 0;
+            expected = VSR_EINVAL; /* No payload for count 1. */
+            break;
+        case 14:
+            type = VSR_STORE_RESTORE_CHECKPOINT;
+            expected = VSR_EINVAL; /* Nonzero first. */
             break;
         case 10:
             offset = UINT32_MAX - 7;
@@ -2082,14 +2123,14 @@ static void test_scanning(void)
         }
         vsr_io_put_u32(bytes, type);
         vsr_io_put_u32(bytes + 4, count);
-        vsr_io_put_u64(bytes + 8, 5);
+        vsr_io_put_u64(bytes + 8, first);
         vsr_io_put_u32(bytes + 16, offset);
         vsr_io_put_u32(bytes + 20, length);
         vsr_io_cursor_init_one(&cursor, bytes, 24);
         CHECK(vsr_io_codec_get_change(&cursor, &change) == expected);
         if (expected == VSR_OK) {
             CHECK(change.type == type && change.count == count &&
-                  change.first == 5 && change.offset == offset &&
+                  change.first == first && change.offset == offset &&
                   change.length == length && cursor.position == 24);
         } else {
             CHECK(cursor.position == 0);

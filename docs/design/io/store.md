@@ -2,7 +2,7 @@
 
 Covers: `src/io/store.c`, `src/io/store.h`
 Contract: `include/vsr-io.h`; `docs/vsr-api.md` "Indexed storage"
-Tests: `tests/unit/store.c`, `tests/integration/crash_points.c`, `tests/integration/full_disk.c`, `tests/integration/uring_faults.c`, `tests/fuzzy/recovery.c`
+Tests: `tests/unit/store.c`, `tests/unit/snapshot.c`, `tests/integration/crash_points.c`, `tests/integration/full_disk.c`, `tests/integration/uring_faults.c`, `tests/fuzzy/recovery.c`
 
 The on-disk format (superblocks, segment headers, records, clients files),
 recovery of an existing log and the freeing of segment slots are in
@@ -70,15 +70,15 @@ It is a sans-IO planner, like the rest of the I/O layer:
    completed writes in issue order only, and a SYNC of sequence `s`
    completes only once `s` is on media.
 10. **The op ring holds the current version of every op in
-    `[retained_begin, log_end)` that has one.** The ops a RESTORE skips
-    have none. The versions table holds every version a TRUNCATE removed
-    or an APPEND of held entries replaced,
+    `[retained_begin, log_end)` that has one.** The versions table holds
+    each version a TRUNCATE or a rewinding RESTORE removed or an APPEND of
+    held entries replaced,
     until the applied RECLAIM passes it. A recovered store starts with
     `retained_begin` at `log_begin` and no version.
 11. **What the log brings has a place in the client table**, which takes
     two histories of `max_clients` (decisions/core-admits-clients). Completed
     records are at most `max_clients`. A client's completed record never moves
-    back to a lower request number.
+    back to a lower request number within one base; RESTORE replaces it.
 12. **A CLIENT or REQUEST load whose answer a later change rewrote
     completes `RETRY`**, never with another revision's answer, except as
     open/store-load-answers-another-revision says. A LOG load reads the
@@ -229,13 +229,13 @@ fences.
 The queue then drains from its head while the store is `READY`. A STORE
 is held at the first of these checks that fails:
 
-1. **Versions.** A TRUNCATE may remove more ops, or an APPEND of held
-   entries replace more, than the versions table has free rows
-   (decisions/truncate-waits-for-versions).
-2. **Base file.** A RESTORE, or a PUBLISH of a snapshot that is neither
-   the latest capture nor the current base, waits for its clients file.
-   It does so only when the replica's role after the transaction is FULL
-   (decisions/base-files).
+1. **Versions.** A TRUNCATE or rewinding RESTORE may remove more ops, or
+   an APPEND of held entries replace more, than the versions table has
+   free rows (decisions/truncate-waits-for-versions).
+2. **Base file.** A RESTORE of a named checkpoint, or a PUBLISH of a
+   snapshot that is neither the latest capture nor the current base, waits
+   for its clients file. It does so only when the replica's role after the
+   transaction is FULL (decisions/base-files).
 3. **Segment fit.** The record, with the pad that closes the ring's last
    block before a wrap, may not fit the current segment. The segment is
    then sealed, and the store looks for a slot in this order:
@@ -466,9 +466,20 @@ descriptor against the record's length first, then applies each change:
 | CLIENTS | An empty change is `CORRUPT`. Per record: a zero id or number is `CORRUPT`. A greater number replaces the client's record; an equal number with another op is `CORRUPT`; a lower number is ignored. |
 | HARD_STATE | Decoded into the hard-state copy. Invalid restart fields and decreases in `promised` are `CORRUPT`. |
 | PUBLISH | The anchor is replaced, its manifest copied out of the ring. The latest capture becomes the base at the capture's sequence, through the capture's offsets, and a loaded base file at this sequence, through its own. Any other snapshot than the current base becomes the base at this sequence, the entries' offsets unchanged: a witness keeps no records, and recovery loads the file after its scan. |
-| RESTORE | An op of `UINT64_MAX`, or one whose `op + 1` is below `log_begin`, which would leave a gap, is `CORRUPT`. The anchor is replaced. When `op + 1` is above `log_begin`, `log_begin` becomes it, recorded in the trim history, and `log_end` is raised to at least that; the ring keeps the older ops for older revisions. The table keeps only the entries its loaded file covers, none when no file was loaded. The retained ops are then rebuilt over `[log_begin, log_end)`, which creates an entry for each client that has one. |
+| RESTORE | Sets the anchor and replaces the completed-client table with its staged file. With no checkpoint it sets neither an anchor nor a base file, uses op 0, and empties the table. The new start is base op + 1. Below the old start the log becomes empty there. Otherwise the prefix through the base leaves as by TRIM; later ops stay and the end is at least the new start. The retained-request index is rebuilt from the surviving range. |
 | TRIM | A zero `first` is `CORRUPT`. Clamped to `log_end`; at or below `log_begin` it does nothing. Clients whose retained op it passes lose it; `log_begin` moves, and the trim history records it. |
 | IDENTITY | Only once, in sequence 1, else `CORRUPT`. The superblock is rewritten to carry it. |
+
+A RESTORE below the old log start moves its occupied rows to the versions
+table in a running store. It resets `retained_begin` to the new beginning
+and clears the old trim events so they cannot erase new entries reusing
+those positions. Recovery serves no older revisions and drops the rows
+directly. The entry-room projection applies the same bounds to held STOREs.
+
+A RESTORE record contains exactly one HARD_STATE alongside it. Its
+commitment must cover the base and fit the resulting log. `index_apply`
+also refuses any record that decreases commitment without a RESTORE and a
+hard-state view of a later restart number than its last normal view.
 
 A change that contradicts the log, or of an unknown type, is `CORRUPT`,
 and an index at capacity is `FAILED`, or a refusal in a recovery
@@ -503,8 +514,8 @@ The indexes are fixed arrays:
 completes `OK` at once. It applies only as far as the sequence on media
 (`reclaimed`, decisions/freeing-floor):
 
-- `retained_begin` moves to `log_begin` as of that revision, and the op
-  ring is cleared below it;
+- `retained_begin` follows the ring's trim events through that revision,
+  and the op ring is cleared below it;
 - versions truncated at or below it are dropped;
 - slots are freed ([store-format.md](store-format.md) "Freeing").
 
@@ -527,16 +538,17 @@ that resolves to a status completes with it at once:
   the current version when its sequence is at or below the load's, else
   the version valid at it, else it stops. Nothing found for a nonempty
   range is `NOT_FOUND`.
-- **CLIENT**: no entry or no record is an empty result. It is `RETRY`
-  when the record is newer than the load's sequence, or a RESTORE came
-  after it. The record is read from the ring when still there. Else it is
+- **CLIENT**: `RETRY` if a RESTORE came after the load's sequence,
+  or the current record is newer than that sequence. Otherwise no entry
+  or no record is an empty result. The record is read from the ring when
+  still there. Else it is
   read from the base file when the base holds it. Else it is read from
   the log while its slot still holds its segment (`record_live`). Else it
   is `CORRUPT`.
-- **REQUEST**: no entry or no retained op is an empty result. It is
-  `RETRY` when `reindexed` is after the load's sequence. Otherwise it
-  takes the retained op, walking `previous` while the version is newer
-  than the load.
+- **REQUEST**: `RETRY` if a RESTORE came after the load's sequence.
+  Otherwise no entry or no retained op is an empty result; a retained op
+  gives `RETRY` if `reindexed` is after the sequence. Otherwise the load
+  takes the retained op, walking `previous` while the version is newer.
 
 Loads queue in FIFO order. A load whose records are all in the ring when it
 is looked at is built as soon as a lease and a slab are free, past any cold
@@ -575,36 +587,7 @@ A CLIENT record whose id is not the load's is `CORRUPT`.
 
 ### Clients, captures and base files
 
-- **Capture.** `vsr_io_store_snapshot_clients` lists every completed
-  record, as the log's or, when its slot was freed under the base, as the
-  base file's (sequence 0, the base offset). It resets the capture
-  offsets and sets `capture_floor` to the oldest log record listed.
-  `capture_offset` records each client's offset in the new file.
-  `capture_end` makes the file the latest capture and lifts the floor; a
-  zero id only abandons the capture.
-- **Base file.** `base_wanted` reports the file a held transaction waits
-  for. The snapshot module loads it with `base_begin`, one `base_record`
-  per file record and `base_end`, then calls `base_resume`.
-  `base_record` compares request numbers and stages the record in the
-  client's entry (decisions/base-files), where no LOAD sees it:
-  - a zero id or number, or an offset of `UINT64_MAX`, is `EINVAL`;
-  - an equal number must name the same op, else `EINVAL`;
-  - a lower number is ignored, and the file doesn't cover that entry;
-  - a client only the file holds takes an entry at once, which nothing
-    deletes while its record is staged; a table full with two histories is
-    `ELIMIT`.
-
-  `base_resume(OK)` packs the held transaction, which applies the file;
-  if no load began, the file counts as empty. When no transaction waits,
-  `base_end` applies the file at once. `vsr_io_store_base_set` makes a
-  snapshot the base directly, through the latest capture's offsets when
-  it is the latest capture, else through what is staged; only the unit
-  tests call it.
-
-  Applying a base replaces each record of a lower number than the staged
-  one with a file-only record (sequence 0, the file offset). It points each entry at its file offset, and sets
-  `client_base` to the sequence, lowered below the record of any entry the
-  file doesn't cover (decisions/base-files).
+See [Store client bases](store-clients.md#clients-captures-and-base-files).
 
 ## Edges
 
@@ -660,6 +643,12 @@ A CLIENT record whose id is not the load's is `CORRUPT`.
 
 ## Tests
 
+- `test_restore_bases` checks the log, both client indexes and the recovery
+  row across base positions, including no checkpoint. `test_restore_guards`
+  rejects malformed or unsafe rewinds. `test_restore_reuses_positions` pins
+  older LOG revisions and admission room while the op ring starts afresh.
+- `test_lower_restore_crash` in `tests/unit/snapshot.c` cuts power around
+  the base load, record writes, flush and DROP, with a lower and an empty base.
 - `tests/unit/store.c` drives one store over a fake executor and an
   in-memory disk. The disk checks alignment and registered regions, and
   asserts that no block gets other bytes and that no write is longer than

@@ -761,7 +761,7 @@ static int update_clients(struct mem_revision *revision,
 static int apply_change(const struct mem_store *store,
                         struct mem_revision *revision,
                         const struct vsr_change *change, uint64_t sequence,
-                        uint32_t final_role)
+                        uint32_t final_role, bool restoring)
 {
     struct vsr_recovered *recovered = &revision->recovered;
     switch (change->type) {
@@ -828,7 +828,9 @@ static int apply_change(const struct mem_store *store,
                                             [VSR_EPOCH_INSTALLED] = 1,
                                             [VSR_EPOCH_STEADY] = 2};
         const struct vsr_hard_state *hard = change->data;
-        if (change->count != 1 || hard->committed < recovered->hard.committed ||
+        if ((hard->committed < recovered->hard.committed &&
+             (!restoring || VSR_VIEW_RESTART(hard->view) <=
+                                VSR_VIEW_RESTART(hard->last_normal_view))) ||
             hard->last_normal_view > hard->view || hard->epoch == NULL ||
             hard->recovery_owed > VSR_OWED_STORE || hard->reserved != 0 ||
             hard->partial > 1 || hard->promised < recovered->hard.promised ||
@@ -874,21 +876,24 @@ static int apply_change(const struct mem_store *store,
     case VSR_STORE_RESTORE_CHECKPOINT: {
         const struct vsr_checkpoint *checkpoint = change->data;
         const struct mem_checkpoint *base =
-            checkpoint_get(store, checkpoint->id);
-        uint32_t drop = 0;
-        if ((base == NULL && final_role != VSR_MEMBER_WITNESS) ||
-            change->count != 1 || checkpoint->op == UINT64_MAX)
+            checkpoint == NULL ? NULL : checkpoint_get(store, checkpoint->id);
+        const uint64_t op = checkpoint == NULL ? 0 : checkpoint->op;
+        if ((checkpoint != NULL && base == NULL &&
+             final_role != VSR_MEMBER_WITNESS) ||
+            op == UINT64_MAX)
             return VSR_IO_CORRUPT;
-        while (drop < revision->entry_count &&
-               revision->entries[drop].op <= checkpoint->op)
-            drop++;
-        if (drop != 0) {
+        const uint64_t begin = op + 1;
+        if (begin < recovered->log_begin || begin >= recovered->log_end) {
+            /* A gap means none of the old log continues this base. */
+            revision->entries = NULL;
+            revision->entry_count = 0;
+            recovered->log_end = begin;
+        } else {
+            const uint32_t drop = (uint32_t)(begin - recovered->log_begin);
             revision->entries += drop;
             revision->entry_count -= drop;
         }
-        recovered->log_begin = checkpoint->op + 1;
-        if (recovered->log_end < recovered->log_begin)
-            recovered->log_end = recovered->log_begin;
+        recovered->log_begin = begin;
         revision->clients = base == NULL
                                 ? NULL
                                 : clone_clients(revision->graph, base->clients,
@@ -924,17 +929,31 @@ static int revision_build(const struct mem_store *store,
                           const struct vsr_store *transaction,
                           uint64_t sequence, struct mem_revision **out)
 {
-    struct mem_revision *revision = revision_clone(base);
-    uint32_t final_role = revision->recovered.hard.role;
+    uint32_t final_role =
+        base == NULL ? VSR_MEMBER_NONE : base->recovered.hard.role;
+    bool restoring = false;
     *out = NULL;
     for (uint32_t i = 0; i < transaction->count; i++) {
         const struct vsr_change *change = &transaction->changes[i];
-        if (change->type == VSR_STORE_HARD_STATE)
+        if (change->type == VSR_STORE_HARD_STATE) {
+            if (change->count != 1 || change->data == NULL ||
+                change->first != 0)
+                return VSR_IO_CORRUPT;
             final_role = ((const struct vsr_hard_state *)change->data)->role;
+        } else if (change->type == VSR_STORE_RESTORE_CHECKPOINT) {
+            if (change->first != 0 ||
+                change->count != (change->data == NULL ? 0u : 1u) ||
+                transaction->count != 2 ||
+                transaction->changes[1 - i].type != VSR_STORE_HARD_STATE)
+                return VSR_IO_CORRUPT;
+            restoring = true;
+        }
     }
+    struct mem_revision *revision = revision_clone(base);
     for (uint32_t i = 0; i < transaction->count; i++) {
-        const int result = apply_change(
-            store, revision, &transaction->changes[i], sequence, final_role);
+        const int result =
+            apply_change(store, revision, &transaction->changes[i], sequence,
+                         final_role, restoring);
         if (result != VSR_IO_OK) {
             revision_destroy(revision);
             return result;

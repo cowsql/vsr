@@ -5387,7 +5387,7 @@ static void test_view_change(void)
  * (decisions/pure-engine-primitives)
  * ---------------------------------------------------------------------- */
 
-/* In replicated mode the core never SYNCs: the store flushes its writes
+/* Ordinary replicated writes need no core SYNC. The store flushes them
  * every flush_interval_ns (100 ms at zero) on the replica's FLUSH
  * deadline. Nothing else asks for that flush, so prepare's deadline must
  * cover it and the next poll must let the store issue it; the log then

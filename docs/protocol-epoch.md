@@ -120,7 +120,12 @@ exactly the next epoch; the primary answers any other with INVALID. Under
 both durability policies, START_EPOCH and NEW_EPOCH wait for a flush of the
 first local record of the new epoch with its boundary committed. This lets a
 replica that later asks about the old epoch learn of the new one even after
-power loss, if the store holding that record survives.
+power loss, if the store holding that record survives. The old primary also
+waits for its new descriptor and committed boundary to pass the same flush
+before it sends the final old-view COMMIT or a PREPARE carrying the final
+commitment. These messages still name the old epoch and view. A witness can
+learn and persist the new epoch from either, so a full donor must be able to
+restart from its own disk already.
 
 A lost handoff announcement strands nobody who asks a replica of a later epoch.
 That replica answers with NEW_EPOCH:

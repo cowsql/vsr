@@ -2,7 +2,7 @@
 
 Covers: nothing; [transition.md](transition.md) covers the module that installs histories and links this doc.
 Contract: `include/vsr.h`; docs/protocol-restart.md
-Tests: `tests/regression/full_group_outage.c`, `tests/regression/learner_settles.c`
+Tests: see “Tests that prove it” for the distinction between format checks and protocol tests.
 
 ## Purpose
 
@@ -33,7 +33,9 @@ survey, round, and joining a later restart number are still the design in
 
 ### The stored state
 
-The hard state has four fields for this. Each record that any module builds carries them
+The hard state adds `promised`, `survived`, `origin` and `partial`. Its existing
+`recovery_owed` field distinguishes the reasons a member owes recovery. Each hard-state
+record carries all five
 (`vsr_protocol_hard`, decisions/hard-state-continues-the-last).
 
 | Field | Meaning |
@@ -43,9 +45,10 @@ The hard state has four fields for this. Each record that any module builds carr
 | `partial` | the log above the commitment hasn't been compared with the history that its base belongs to |
 | `recovery_owed` | why a quorum recovery is owed: not at all, for a restart, or for a lost store |
 
-`partial` is set with a RESTORE that leaves entries above its base, and cleared with the
-NORMAL record. A log offer carries `survived`, `origin` and `partial` too, so whoever
-installs an offer takes the report from it.
+A log offer carries `survived`, `origin` and `partial` too. Carrying these fields does
+not install a history. The installation described under “Joining a later number” must
+take the report from the offer, set `partial` with a RESTORE that leaves entries above
+its base, and clear it with the NORMAL record.
 
 A restart in which nothing was known to be committed since the last one, so that the
 survived position is the old one, keeps the old `origin`. Otherwise `origin` is the restart
@@ -130,8 +133,10 @@ of a later number, this changes:
 | no recovery completes under an undecided RECONFIGURE | `proposed_boundary` | one that joined does |
 | a later epoch's boundary below the commitment fails the replica; one at or below it needs no transfer | `vsr_epochs_event` | the replica goes through the fence of its old epoch and a transfer |
 | a promise of coverage, or of having installed an epoch, counts for good | `vsr_checkpoint_event`, `vsr_epochs_event` | counts only in its number |
-| a RESTORE below the beginning of the log is corrupt | `apply_restore` in `src/io/store.c` | the log goes with it |
-| PUBLISH of an older checkpoint is corrupt | the stores | unchanged: going back is a RESTORE |
+| PUBLISH of an older checkpoint is corrupt | H5, the memory oracle | unchanged: going back is a RESTORE |
+
+Both stores accept a RESTORE below the beginning of the log. When the log does not
+continue the new base, the RESTORE discards it. See [Indexed storage](../../vsr-api.md#indexed-storage).
 
 The round requires updating the oracles in `docs/design/harnesses.md`
 (H5, H9, H10, S3, W2 and W3) to compare histories within one restart number
@@ -169,13 +174,23 @@ pre-crash view or tail ([transfer.md](transfer.md) "Offers and the fetch server"
 
 ## Tests that prove it
 
-- `full_group_outage` cuts power at successive handoff steps and checks
-  the disk prefixes at announcement and vote, plus ordinary recovery of
-  the handoff within the new group's recovery budget.
+`tests/unit/codec.c` pins the restart message layouts; `tests/unit/validate.c` checks
+messages, orders and hard state. `tests/unit/memory.c` checks stored restart fields and
+`tests/unit/store.c` recovers them from disk. `epoch_restart_number` in
+`tests/integration/epochs.c` checks epoch entry with a restart number in the descriptor's
+message. These tests establish what can be stored and exchanged. They do not exercise a
+round, installation of a later number or recovery of a whole group.
+
+- `full_group_outage` cuts power at successive handoff steps and checks the
+  disk prefixes at announcement and vote. Its witness case also cuts around
+  the full primary's boundary flush and both final old-view message forms,
+  then retrieves that primary's checkpoint image after reboot.
 - `learner_settles` distinguishes an intact replicated learner's restart
   from a restart that finds a recorded lost-store debt.
 
-Neither test requires the whole-group restart round.
+`tests/unit/protocol.c` issues the four kinds of hard record directly and
+checks their STORE and SYNC frontiers. None of these tests needs the
+whole-group restart round.
 
 ## Known limits
 

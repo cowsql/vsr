@@ -6,6 +6,12 @@ change" apply already; the core does not yet run the round or join a later
 restart number. `n`, `f` and `q = n - f` are those of the
 [protocol contract](protocol.md).
 
+The restart number, the message and storage formats, and the read-barrier checks described
+here are implemented. The core accepts restart orders and messages but does not yet run
+the round. The rules below for the survey and round, screening traffic by restart number,
+joining a later number, and replicated flushes during a membership change describe the full
+protocol; those behaviors are not yet active.
+
 ## What it is for
 
 A recovering member needs answers from `q` other members that are NORMAL. Once more than
@@ -58,9 +64,11 @@ view = restart number × 2^40 + count within it
 So it orders before the view wherever views are compared, and everything that carries a
 view carries it: each message, hard state, entry, checkpoint, offer, fence and reply.
 `VSR_VIEW_RESTART(view)` in `include/vsr.h` gives it. The primary of a view is the full
-member at `view % full_count`, as always. A new epoch begins in view
-`restart number × 2^40`, the restart number being that of the group which committed the
-boundary. A group uses at most 2^40 views in one restart number and 2^24 restart
+member at `view % full_count`, as always. On entry to a new epoch the replica takes the
+greater of its current restart number and the one in the view accompanying the epoch
+descriptor. Its view count starts at zero. Its last normal view also starts at count zero,
+but keeps its own restart number: learning an epoch does not install a history.
+A group uses at most 2^40 views in one restart number and 2^24 restart
 numbers; a member that would pass either latches `VSR_FAILURE_EXHAUSTED`.
 
 An entry is named by epoch, view and op. No restart number is ever given to two
@@ -314,16 +322,19 @@ already apply under `VSR_REPLICATED` and make sure that it is the right one
 
 1. **A record that another member may rely on is flushed first.** A replica flushes the
    record with which it first holds a new epoch's boundary as committed, before it sends
-   START_EPOCH or NEW_EPOCH for it. It flushes its INSTALLED record before it votes in the
-   epoch or sends EPOCH_STARTED.
+   START_EPOCH or NEW_EPOCH for it. The full old primary also waits for this same
+   flush before the final old-view COMMIT or PREPARE carrying the boundary's
+   commitment. A witness may learn the epoch from either, so there must already be
+   an intact full donor after reboot. A member flushes its INSTALLED record before
+   it votes in the epoch or sends EPOCH_STARTED.
 2. **A restart with an intact store owes a recovery only where the replica may have
    voted.** That is the epoch of its store, if the store says INSTALLED or STEADY there and
    the group names the replica. Otherwise it resumes what it was doing, as a durable restart
    does: it goes on installing the epoch, serving as a donor, or warming up. A replica that
    lost its store owes the recovery in every epoch, as before.
 
-So whoever was told of an epoch has been told by a replica whose disk holds its boundary.
-What follows:
+So whoever was told of an epoch can rely on a disk that holds its boundary and
+on the old primary's full history through that boundary. What follows:
 
 - **No surviving store records the new epoch's commitment.** With intact disks, nobody
   could have announced it. The old group needs the restart round. Its winning history may end
@@ -356,17 +367,21 @@ Every reply carries the view, and so the restart number. `vsr_status` reports th
 and the survived position; operations after that position, from before the restart, may be
 gone.
 
-A read barrier carries the restart number under which its `min_op` was seen. A replica
-grants it
+A read barrier carries the restart number under which its `min_op` was seen. After the
+usual state and role checks, a replica compares it with the number of its last normal view:
 
-- as before, if the number is its own;
-- through the survived position, if the number is an earlier one that the report covers: a
-  `min_op` at or below that position has survived;
-- not yet, if the number is later than its own: that position is still ahead of it.
+- A zero `min_op` names no dependency, so its number is ignored. A position from the
+  replica's own number is also served as usual.
+- An earlier position is served as usual only if its number is at least the local report's
+  `origin` and `min_op` is at most `survived`. Otherwise the replica replies
+  `VSR_REPLY_RESTARTED` at once, even if the new history has already applied past `min_op`.
+- A later number is still ahead, even when `min_op` is already applied in the replica's
+  history. The read waits as for an unapplied position.
 
-In any other case the position may be lost. The read is answered with
-`VSR_REPLY_RESTARTED` at once, and never succeeds, also after the new history has grown
-past that position. `min_op = 0` asks for nothing and is never refused.
+The ordinary rules for granting a read still apply. The restart checks apply to both
+causal and linearizable reads, at admission and again before emitting a read fence. A
+pending read is rejected with `VSR_REPLY_BUSY` when the replica leaves NORMAL to join a
+later number; it does not carry over to the new history.
 
 A request whose outcome was unknown at the outage is retried as always. If its operation
 was lost, it executes once in the new history.

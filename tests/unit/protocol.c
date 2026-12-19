@@ -92,12 +92,20 @@ int main(void)
         .incarnation = {1, 2},
         .replica = 1,
         .seed = &group0,
-        .limits = {.operations = 8, .input_leases = 16,
-                   .pending_requests = 4, .pending_reads = 4, .transfers = 4,
-                   .log_cache_entries = 8, .client_cache_entries = 8,
-                   .batch_entries = 4, .work_per_step = 64,
-                   .command_bytes = 64, .result_bytes = 32, .manifest_bytes = 64,
-                   .message_bytes = 256, .pinned_payload_bytes = 2048},
+        .limits = {.operations = 8,
+                   .input_leases = 16,
+                   .pending_requests = 4,
+                   .pending_reads = 4,
+                   .transfers = 4,
+                   .log_cache_entries = 8,
+                   .client_cache_entries = 8,
+                   .batch_entries = 4,
+                   .work_per_step = 64,
+                   .command_bytes = 64,
+                   .result_bytes = 32,
+                   .manifest_bytes = 64,
+                   .message_bytes = 256,
+                   .pinned_payload_bytes = 2048},
         .heartbeat_ns = 10,
         .view_timeout_ns = 30,
         .retry_ns = 5,
@@ -111,8 +119,8 @@ int main(void)
     CHECK(memory != NULL);
     struct fixture f = {0};
     CHECK(vsr_init(memory, layout.size, &options, &f.core) == VSR_OK);
-    struct vsr_hard_state hard = {.epoch = &epoch0, .role = VSR_MEMBER_FULL,
-                                  .state = VSR_HARD_NORMAL};
+    struct vsr_hard_state hard = {
+        .epoch = &epoch0, .role = VSR_MEMBER_FULL, .state = VSR_HARD_NORMAL};
     issue(&f, &hard, false);
     hard.committed = 2;
     issue(&f, &hard, false); /* An ordinary commitment. */

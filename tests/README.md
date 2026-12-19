@@ -276,7 +276,7 @@ the rot is at 1000000 ppm for eight view timeouts.
 
 The primary that applies nothing until every member was sent the commitment
 (`docs/design/decisions/boundary-final-commit.md`), put back in
-`boundary_waits` as a wait for every member at every commit, fails no seed
+a wait for every member at every commit, fails no seed
 from 1 to 200 of profile 0, 200 actions, nor with I7 asking eight times as
 many requests: in the simulation a SEND to a crashed member ends with RETRY,
 and the COMMIT the primary sends next lets it go on.

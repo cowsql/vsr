@@ -221,9 +221,6 @@ A primary that waits for its disk sends neither ("Standing aside"), so a
 primary whose LOAD of a peer's entries hangs is replaced once that LOAD is
 `view_timeout_ns` old.
 
-While a boundary waits to be announced, the choice is narrower ("Commit
-notification").
-
 Only entries below `stable_end`, that is safely stored on the primary, are
 sent. `sent` records the last entry sent, and `commit_sent` the commitment
 the PREPARE or COMMIT carried. Each PREPARE sets the peer's `retry_at`
@@ -285,28 +282,13 @@ committed entry, in order, to the extension modules
 entry but a boundary waits for a peer, so a dead member never holds back
 application or replies.
 
-Announcing the current epoch's RECONFIGURE (`proposed_boundary`) changes the
-membership at once, and no COMMIT of the old epoch can follow it. A NORMAL
-primary therefore first runs the network until each other member either
-
-- has been sent `stable_commit` in a PREPARE or COMMIT (`commit_sent`), or
-- still has a SEND outstanding (`sending`) once `boundary_at` has passed. The
-  poll that first finds the boundary waiting sets `boundary_at` `retry_ns`
-  ahead.
-
-Issuing the message is enough: a SEND that ends RETRY rewinds `sent`, not
-`commit_sent`. While the boundary waits, a peer gets a PREPARE only if that
-PREPARE carries `stable_commit`, and nothing is loaded for it; any other peer
-gets a plain COMMIT, since a lagging or dead one would otherwise be sent batch
-after batch that ends below the commitment. A member left out learns the
-epoch from START_EPOCH or NEW_EPOCH
-([decisions/boundary-final-commit](../decisions/boundary-final-commit.md)).
-
-These are the primary's own rules for ending the wait. It often ends sooner: a
-live backup that receives the final commitment enters the new epoch and
-announces it, and its START_EPOCH takes the waiting primary in at once
-([epochs.md](epochs.md) "From a message"), even with a SEND to a dead member
-outstanding.
+Once a RECONFIGURE is committed, `vsr_protocol_boundary_pending` keeps
+ordinary primary traffic from telling the old group that commitment. Commit
+notification enters the next epoch. The epoch module retains the old primary's
+view and pending peers and, once the new descriptor and boundary are safe,
+issues the final old-group PREPARE or COMMIT through `vsr_protocol_final_commit`.
+The old SEND wait and its deadline are part of the epoch module
+([epochs.md](epochs.md) "Announcements and promises").
 
 ### Timers
 
@@ -314,7 +296,7 @@ A TIME event arms `heartbeat_at`, `election_at` and each peer's `retry_at` if
 unset. At `heartbeat_at` every peer's heartbeat is marked due; at a peer's
 `retry_at` its `sent` falls back to `prepared`. `vsr_protocol_normal` re-arms
 all of them. `vsr_protocol_deadline` reports the earliest of `heartbeat_at`,
-the peers' `retry_at`, `append_at`, `boundary_at`, the waiting onsets, the
+the peers' `retry_at`, `append_at`, the waiting onsets, the
 routes' deadlines and the extension
 modules' deadline, each only while something would act on it
 ([decisions/deadline-means-work](../decisions/deadline-means-work.md)):
@@ -326,10 +308,6 @@ modules' deadline, each only while something would act on it
 - `append_at` counts while entries past `written_end` wait for it and the
   STORE could be issued: its transaction slot is free and an operation is
   available.
-- `boundary_at` counts while a boundary waits only for members whose SEND is
-  outstanding, and its entry is cached or could be loaded, so a host that
-  wakes at the deadline waits for outstanding SENDs at most `retry_ns`.
-  `vsr_protocol_normal` and `vsr_protocol_configuration` clear it.
 - A route's deadline, `view_timeout_ns` after it asked for a round of read
   probes, counts while the route waits for that round before a LIMIT
   ([requests.md](requests.md) "Client routes").
@@ -632,5 +610,5 @@ commitment is inconsistent storage.
   CHECKPOINT event case and fields that are never read
   ([open/protocol-unreachable-state](../open/protocol-unreachable-state.md)).
 - **One rule of the boundary's wait is untested**: that a member with no SEND
-  outstanding is waited for after `boundary_at` too
+  outstanding is waited for after the old SEND deadline too
   ([open/test-boundary-wait-no-slot](../open/test-boundary-wait-no-slot.md)).

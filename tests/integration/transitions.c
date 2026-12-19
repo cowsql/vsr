@@ -19,11 +19,11 @@ struct group {
     struct mem_cluster *cluster;
     struct mem_node *nodes[5];
     uint32_t count;
-    uint32_t fetches; /* GET_LOG and range GET_STATE messages delivered. */
-    uint64_t lagging; /* The replica LAG and the schedules after it slow. */
-    uint32_t answers; /* Offers and chunks delivered to it. */
-    enum held held;   /* Applies under every schedule, as does: */
-    bool gap;         /* PREPAREs to the lagging replica are lost. */
+    uint32_t fetches;  /* GET_LOG and range GET_STATE messages delivered. */
+    uint64_t lagging;  /* The replica LAG and the schedules after it slow. */
+    uint32_t answers;  /* Offers and chunks delivered to it. */
+    enum held held;    /* Applies under every schedule, as does: */
+    bool gap;          /* PREPAREs to the lagging replica are lost. */
     bool mark_partial; /* Mark discovery/recovery offers to lagging partial. */
     unsigned partial_offers;
     unsigned syncs;
@@ -158,7 +158,8 @@ static void drive(struct group *group, enum schedule schedule)
                 progress = true;
             } else if (group->mark_partial && to == group->lagging &&
                        message->type == VSR_MSG_NEW_STATE &&
-                       ((const struct vsr_state_chunk *)message->body)->first == 0) {
+                       ((const struct vsr_state_chunk *)message->body)->first ==
+                           0) {
                 struct vsr_state_chunk chunk =
                     *(const struct vsr_state_chunk *)message->body;
                 chunk.state.partial = 1;
@@ -172,7 +173,8 @@ static void drive(struct group *group, enum schedule schedule)
                 progress = true;
             } else if (group->mark_partial && to == group->lagging &&
                        message->type == VSR_MSG_RECOVERY_RESPONSE &&
-                       ((const struct vsr_recovery *)message->body)->state != NULL) {
+                       ((const struct vsr_recovery *)message->body)->state !=
+                           NULL) {
                 struct vsr_recovery recovery =
                     *(const struct vsr_recovery *)message->body;
                 struct vsr_log_state state = *recovery.state;
@@ -706,11 +708,18 @@ static void replicated_without_sync(void)
     drive(&g, FAIR);
     CHECK(status(g.nodes[0]).committed == 1);
     mem_node_crash(g.nodes[0]);
-    converge(&g, 30, 1);
-    CHECK(status(g.nodes[1]).view != 0 && status(g.nodes[1]).primary == 2);
+    uint64_t now = 0;
+    for (unsigned i = 0; status(g.nodes[1]).view == 0 ||
+                         status(g.nodes[1]).state != VSR_STATE_NORMAL ||
+                         status(g.nodes[2]).state != VSR_STATE_NORMAL;
+         i++) {
+        CHECK(i < 100);
+        tick(&g, &now, FAIR);
+    }
+    CHECK(status(g.nodes[1]).primary == 2);
     CHECK(mem_node_restart(g.nodes[0], (struct vsr_id){1, 2}) == VSR_OK);
-    converge(&g, 1030, 1);
-    CHECK(status(g.nodes[0]).primary == 2 && status(g.nodes[0]).view == 1);
+    converge(&g, now + 1, 1);
+    CHECK(status(g.nodes[0]).view == status(g.nodes[1]).view);
     CHECK(g.syncs == 0);
     mem_cluster_destroy(g.cluster);
 }

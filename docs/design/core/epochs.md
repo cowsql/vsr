@@ -52,7 +52,7 @@ installed.
    While one does, the replica doesn't enter `NORMAL`: `vsr_protocol_normal`
    leaves the state alone when `vsr_epochs_waiting` holds, so a round that
    was already running ends without a `NORMAL` member of the old epoch.
-4. **Phase changes are durable before they take effect.** `INSTALLED` and
+4. **Phase changes are safe before they take effect.** `INSTALLED` and
    `STEADY` are each written as a hard state first (`persist_phase`). The
    in-memory phase changes only once that transaction is safe under the
    durability policy (`safe_sequence >= sequence`). Every hard state built
@@ -320,6 +320,19 @@ learner or a removed donor stays `TRANSITIONING`.
 
 ### Announcements and promises
 
+On entry from a committed RECONFIGURE, the NORMAL old primary saves the old
+view and the old peers' prepared positions and outstanding SEND flags. The
+first new-epoch hard record includes the boundary as committed. Once it is
+safe, `send_final_commits` issues a COMMIT or a cached PREPARE in the old
+envelope to each old peer. It does not reload the log for this notice. A
+peer with an outstanding SEND is skipped once `final_at` (`retry_ns` from the
+start of the wait) passes; a missing operation slot alone cannot skip a peer.
+The deadline counts when all remaining peers have such outstanding SENDs.
+Boundary application and local installation wait for this best-effort pass,
+not for completion of its sends. The pass is not replayed after boot; the
+recovered full donor announces the new epoch normally
+(decisions/boundary-final-commit).
+
 `send_announcements` sends nothing until `stable_configuration` holds.
 Even under `VSR_REPLICATED`, the safe prefix cannot reach the first record
 of this epoch with its boundary committed until SYNC covers that record.
@@ -472,12 +485,10 @@ boot it calls `vsr_epochs_recovered` right after
 **Replication** ([replication.md](replication.md)). `src/protocol.c`:
 
 - calls `vsr_epochs_committed`, through `vsr_extension_committed`, as
-  commit notification advances. Before the current epoch's boundary, and
-  only then, a `NORMAL` primary first sends its commitment to every peer, so
-  the final old-group COMMIT leaves before the boundary changes the
-  membership. A peer whose SEND stays outstanding for `retry_ns` is left out
-  and learns the epoch from START_EPOCH or NEW_EPOCH
-  ([decisions/boundary-final-commit](../decisions/boundary-final-commit.md)).
+  commit notification advances. The old primary then makes the final
+  old-group sends after it has a safe new epoch and boundary, as above.
+  Old normal SEND completions release old-peer flags instead of changing
+  the new epoch's peer table.
 - calls `vsr_epochs_apply_allowed`, through `vsr_extension_apply_allowed`,
   for each entry it batches for application.
 - calls `vsr_epochs_normal`, through `vsr_extension_normal`, from
@@ -542,7 +553,7 @@ these.
 - **Failed sends.** A failed EPOCH_SEND completion restarts the rounds in
   any stage but `EPOCH_IDLE`. In `EPOCH_IDLE` the requester's
   retransmission covers it.
-- **Crash and restart.** Every phase change is durable first (invariant 4),
+- **Crash and restart.** Every phase change is safe first (invariant 4),
   so `vsr_epochs_recovered` and `vsr_epochs_normal` rebuild the stage from
   the recovered phase. A waiting descriptor is not persisted; the
   persisted fence and the peers' redirects bring it back. Promises are

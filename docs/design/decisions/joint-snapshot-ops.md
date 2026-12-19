@@ -20,9 +20,9 @@ application for the other. The core's completion follows both halves.
   decisions/snapshot-fetch). A FETCH of an id the module already holds
   transfers nothing, and keeps the file whatever its caller answers.
 - DROP: the module unlinks `clients-<id>`.
-- A RESTORE, or a PUBLISH of an id that is neither the latest capture nor
-  the current base, waits for its file to be read when the replica's role
-  is FULL (decisions/base-files).
+- A RESTORE with a checkpoint, or a PUBLISH of an id that is neither the
+  latest capture nor the current base, waits for its file to be read when
+  the replica's role is FULL (decisions/base-files).
 
 The clients file is format 2:
 

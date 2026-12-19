@@ -89,7 +89,7 @@ struct vsr_transaction {
     uint64_t emitted; /* now when published: VSR_WAITING_STORE dates it */
     bool restores;    /* replaces the indexed client base (RESTORE) */
     bool completed;
-    bool flush;       /* Must be durable even under VSR_REPLICATED. */
+    bool flush; /* Must be durable even under VSR_REPLICATED. */
 };
 
 struct vsr_protocol {
@@ -149,9 +149,6 @@ struct vsr_protocol {
     uint64_t election_at;
     uint64_t retry_at;
     uint64_t append_at;
-    /* When the boundary waiting to be announced leaves out members whose SEND
-     * is still outstanding; VSR_NO_DEADLINE until it is found waiting. */
-    uint64_t boundary_at;
     /* What the host last said the store takes beyond every STORE emitted, less
      * what was emitted since; UINT64_MAX is no limit. Entries of [written_end,
      * log_end) are accepted and not yet subtracted. */
@@ -253,6 +250,11 @@ bool vsr_protocol_store(struct vsr *v, const struct vsr_change *changes,
                         uint64_t committed, uint64_t clients_through,
                         uint64_t *sequence);
 bool vsr_protocol_ready(const struct vsr *v);
+bool vsr_protocol_boundary_pending(const struct vsr *v);
+/* The epoch module queues the old-view announcement once the new boundary
+ * is durable. It supplies the retained old view and the peer's log position. */
+bool vsr_protocol_final_commit(struct vsr *v, uint64_t peer, uint64_t view,
+                               uint64_t first, uint64_t tag);
 bool vsr_protocol_noop(struct vsr *v);
 bool vsr_protocol_nonce(struct vsr *v, struct vsr_nonce *nonce);
 /* Whether a client route waits for this read round, or for an earlier one, to

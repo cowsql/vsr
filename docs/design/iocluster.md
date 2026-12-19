@@ -210,9 +210,9 @@ view timeouts. Every replica runs `tests/lib/kv_application.c`
   library gives the barrier and the target, and a linearizable read with no
   known primary becomes causal. Its deadline is 1 to 8 view timeouts ahead. At
   READ_READY the program takes its key's value from the replica's state, and
-  gives `fence.applied` to `vsr_client_observe`. It drops the read on a refusal,
-  on a crash of the member or its own, and after 32 view timeouts. A read to a
-  member that takes nothing is never asked.
+  gives `fence.view` and `fence.applied` to `vsr_client_observe`. It drops the
+  read on a refusal, on a crash of the member or its own, and after 32 view
+  timeouts. A read to a member that takes nothing is never asked.
 - *The base's commands never change the map*, and the programs' model relies on
   it: kv reads one as text that ends at the first zero byte of its 8-byte
   number, while the shortest command that changes the map has five bytes, so it

@@ -454,10 +454,12 @@ static uint32_t offer_current(struct vsr *v)
     struct vsr_transition *t = transition(v);
     const bool recovering = v->status.state == VSR_STATE_RECOVERING;
     if (p->epoch.boundary > p->stable_commit || !hard_safe(v) ||
+        (v->status.role == VSR_MEMBER_FULL &&
+         vsr_protocol_boundary_pending(v)) ||
         !vsr_checkpoint_revision_ready(v) || p->stable_end != p->written_end ||
         p->written_end != p->log_end ||
-        (recovering && (p->epoch.phase != VSR_EPOCH_INSTALLED ||
-                        t->round != ROUND_RECOVERY)))
+        (recovering &&
+         (p->epoch.phase != VSR_EPOCH_INSTALLED || t->round != ROUND_RECOVERY)))
         return VSR_INDEX_NONE;
     uint32_t lease = VSR_INDEX_NONE;
     const struct vsr_checkpoint *checkpoint =
@@ -2356,8 +2358,8 @@ static void receive_discovery(struct vsr *v, const struct vsr_message *message,
     const bool epoch = t->round == ROUND_EPOCH;
     /* A lost-store member in an f=0 group also takes the single-donor
      * path. Unlike a new member, it still needs the donor's whole log. */
-    const bool accepts_partial =
-        epoch && (t->recovery_owed == VSR_OWED_NONE || p->self == VSR_INDEX_NONE);
+    const bool accepts_partial = epoch && (t->recovery_owed == VSR_OWED_NONE ||
+                                           p->self == VSR_INDEX_NONE);
     const uint64_t view = epoch ? chunk->state.last_normal_view : message->view;
     if (!t->target.active && t->discovery_waiting &&
         message->from == t->discovery_peer &&
@@ -2437,7 +2439,8 @@ static void receive_recovery_response(struct vsr *v,
     if ((message->from == primary) != (response->state != NULL))
         return;
     if (response->state != NULL &&
-        (response->state->partial != 0 || !compatible_offer(v, response->state) ||
+        (response->state->partial != 0 ||
+         !compatible_offer(v, response->state) ||
          response->state->view != message->view ||
          response->state->last_normal_view != message->view ||
          (settles && response->state->committed < t->committed_floor)))
@@ -2524,9 +2527,8 @@ static void receive_start_view(struct vsr *v, const struct vsr_message *message,
     struct vsr_transition *t = transition(v);
     const struct vsr_log_state *state = message->body;
     if (t->round == ROUND_RECOVERY ||
-        p->epoch.phase == VSR_EPOCH_TRANSFERRING ||
-        state->partial != 0 || !compatible_offer(v, state) ||
-        state->view != message->view ||
+        p->epoch.phase == VSR_EPOCH_TRANSFERRING || state->partial != 0 ||
+        !compatible_offer(v, state) || state->view != message->view ||
         state->last_normal_view != message->view)
         return;
     if (message->view == v->status.view && vsr_protocol_ready(v) &&
@@ -2916,8 +2918,8 @@ bool vsr_transition_boot_loaded(struct vsr *v,
         return true;
     }
     t->recovery_owed = recovered->hard.recovery_owed;
-    const bool voted = p->self != VSR_INDEX_NONE &&
-                       p->epoch.phase != VSR_EPOCH_TRANSFERRING;
+    const bool voted =
+        p->self != VSR_INDEX_NONE && p->epoch.phase != VSR_EPOCH_TRANSFERRING;
     if (v->options.durability == VSR_REPLICATED &&
         t->recovery_owed != VSR_OWED_STORE)
         t->recovery_owed = voted ? VSR_OWED_RESTART : VSR_OWED_NONE;

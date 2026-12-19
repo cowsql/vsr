@@ -64,12 +64,11 @@ static struct {
     uint64_t now[NODES]; /* Each replica's clock. */
     uint64_t incarnation;
     uint64_t writes;
-    uint32_t cut;     /* Nothing reaches them or leaves them. */
-    uint32_t mute;    /* Members whose answers to a RECOVERY are lost. */
-    uint32_t busy;    /* Members whose STOREs don't run. */
-    uint32_t sending; /* Members whose SENDs to O don't complete. */
-    bool unprepared;  /* P's PREPAREs are lost. */
-    bool silent;      /* And its COMMITs. */
+    uint32_t cut;  /* Nothing reaches them or leaves them. */
+    uint32_t mute; /* Members whose answers to a RECOVERY are lost. */
+    uint32_t busy; /* Members whose STOREs don't run. */
+    uint64_t committed_offer; /* Boundary presented by the old-epoch fixture. */
+    bool unprepared;          /* PREPAREs are lost. */
     uint32_t answers; /* RECOVERY_RESPONSEs delivered to L, by sender. */
     uint32_t replies; /* And how many P has sent to any learner. */
     uint32_t asked;   /* The learners whose RECOVERY reached P. */
@@ -144,9 +143,7 @@ static bool crashes(size_t effect)
 static bool held(uint32_t i, size_t effect)
 {
     const struct vsr_op *op = mem_node_effect(g.nodes[i], effect);
-    return ((g.busy & bit(i)) != 0 && op->type == VSR_OP_STORE) ||
-           ((g.sending & bit(i)) != 0 && op->type == VSR_OP_SEND &&
-            op->arg == O + 1);
+    return (g.busy & bit(i)) != 0 && op->type == VSR_OP_STORE;
 }
 
 static bool lost(const struct vsr_message *m, uint32_t to)
@@ -155,7 +152,8 @@ static bool lost(const struct vsr_message *m, uint32_t to)
     return (g.cut & (bit(from) | bit(to))) != 0 ||
            (m->type == VSR_MSG_RECOVERY_RESPONSE && (g.mute & bit(from))) ||
            (m->type == VSR_MSG_PREPARE && g.unprepared) ||
-           (m->type == VSR_MSG_COMMIT && g.silent);
+           (m->type == VSR_MSG_PREPARE_OK && to == P && m->epoch == 0 &&
+            g.committed_offer != 0 && m->number >= g.committed_offer);
 }
 
 static bool deliver(size_t index)
@@ -168,8 +166,16 @@ static bool deliver(size_t index)
     const bool drop = lost(m, to);
     if (drop)
         mem_cluster_drop(g.cluster, index);
-    else if (!mem_cluster_deliver(g.cluster, index))
-        return false;
+    else {
+        const bool fixture =
+            g.committed_offer != 0 && m->epoch == 0 && from == P && to == L &&
+            m->number >= g.committed_offer &&
+            (type == VSR_MSG_RECOVERY_RESPONSE || type == VSR_MSG_NEW_STATE);
+        if (!(fixture ? mem_cluster_deliver_offer_as_committed(
+                            g.cluster, index, g.committed_offer)
+                      : mem_cluster_deliver(g.cluster, index)))
+            return false;
+    }
     g.asks += type == VSR_MSG_RECOVERY && from == L;
     g.follows += type == VSR_MSG_GET_STATE && from == L;
     if (drop)
@@ -383,9 +389,12 @@ static void check_recovers(void)
     check_write(P);
 }
 
-/* P and N answer L in epoch 0, P with a history that ends in the RECONFIGURE.
- * Time stands still for them. So P doesn't ask for the boundary's votes again,
- * and once it is committed P goes on waiting to tell O, in its old epoch. */
+/* P and N answer L in epoch 0, P with a history ending in RECONFIGURE.
+ * A primary now enters the new epoch when it commits that entry, so it
+ * cannot be kept NORMAL in the old epoch by stalling a final SEND. Exercise
+ * the committed-offer receive path by presenting the boundary in the
+ * commitment of P's real old-epoch offer and chunks. Keep the actual old
+ * quorum's votes from P until L has processed them. */
 static void boundary(uint32_t durability, bool committed, uint32_t witness)
 {
     start(durability);
@@ -393,13 +402,11 @@ static void boundary(uint32_t durability, bool committed, uint32_t witness)
     const uint64_t op = status(P).committed + 1;
     CHECK(owes(L));
     g.answers = 0;
-    if (committed)
-        g.sending = bit(P), g.silent = true;
-    else
-        g.unprepared = true;
+    g.committed_offer = committed ? op : 0;
+    g.unprepared = !committed;
     reconfigure(witness == L ? with_witness : with_l, 3, 1);
     CHECK(status(P).state == VSR_STATE_NORMAL && status(P).epoch == 0);
-    CHECK(status(P).committed == (committed ? op : op - 1));
+    CHECK(status(P).committed == op - 1);
     CHECK(status(N).state == VSR_STATE_NORMAL && status(N).epoch == 0);
     run(60, bit(L));
     CHECK((g.answers & (bit(P) | bit(N))) == (bit(P) | bit(N)));
@@ -410,8 +417,8 @@ static void boundary(uint32_t durability, bool committed, uint32_t witness)
     CHECK(owes(L));
     CHECK(status(L).epoch == (committed ? 1 : 0));
     g.mute = bit(N);
-    g.sending = 0;
-    g.unprepared = g.silent = false;
+    g.committed_offer = 0;
+    g.unprepared = false;
     check_recovers();
     mem_cluster_destroy(g.cluster);
 }
@@ -592,6 +599,7 @@ static void intact(void)
     run(30, everyone);
     CHECK(warm(L) && !owes(L));
     CHECK(warm(X) && owes(X));
+    g.asks = g.asked = 0;
 
     for (uint32_t i = L; i < NODES; i++) {
         mem_node_flush(g.nodes[i]);
@@ -602,6 +610,7 @@ static void intact(void)
     run(40, everyone);
     CHECK(warm(L) && !owes(L));
     CHECK(warm(X) && owes(X));
+    CHECK(g.asks == 0 && (g.asked & bit(X)) != 0);
 
     reconfigure(group, 3, 1);
     run(100, everyone);

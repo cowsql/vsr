@@ -82,7 +82,8 @@ struct mem_record {
     uint64_t first; /* Of its APPEND, when count is not 0. */
     uint64_t count;
     uint64_t size; /* In records. */
-    uint64_t base; /* The client records through it are in a snapshot. */
+    uint64_t base; /* The revision of the restored or captured client base. */
+    uint64_t log_begin;
     uint64_t log_end;
     uint64_t resolved; /* Every op through it has its result stored. */
     uint32_t role;
@@ -405,17 +406,15 @@ static uint64_t log_used(const struct mem_log *log)
     return used;
 }
 
-/* The client revision that a snapshot of this node holds. A fetched one's is
- * the RESTORE that names it. */
-static uint64_t log_base(const struct mem_node *node, struct vsr_id id,
-                         uint64_t restore)
+/* The client revision that a published snapshot of this node holds. */
+static uint64_t log_base(const struct mem_node *node, struct vsr_id id)
 {
     for (size_t i = 0; i < node->cluster->snapshot_count; i++) {
         const struct mem_snapshot *snapshot = node->cluster->snapshots[i];
-        if (restore == 0 && same_id(snapshot->checkpoint->id, id))
+        if (same_id(snapshot->checkpoint->id, id))
             return snapshot->sequence;
     }
-    return restore;
+    return 0;
 }
 
 static void log_emit(struct mem_node *node, const struct vsr_op *op)
@@ -423,7 +422,7 @@ static void log_emit(struct mem_node *node, const struct vsr_op *op)
     const struct vsr_store *store = op->data;
     const uint64_t sequence = store->sequence;
     struct mem_log *log = &node->log;
-    struct mem_record record = {.log_end = 1};
+    struct mem_record record = {.log_begin = 1, .log_end = 1};
     bool other = false;
     CHECK(sequence == log->end && sequence < SIZE_MAX / 2);
     if (sequence >= log->capacity) {
@@ -446,6 +445,8 @@ static void log_emit(struct mem_node *node, const struct vsr_op *op)
                 record.log_end = change->first + change->count;
         } else if (change->type == VSR_STORE_TRUNCATE) {
             record.log_end = change->first;
+        } else if (change->type == VSR_STORE_TRIM) {
+            record.log_begin = change->first;
         } else if (change->type == VSR_STORE_HARD_STATE) {
             record.role = ((const struct vsr_hard_state *)change->data)->role;
         } else if (change->type == VSR_STORE_CLIENTS) {
@@ -456,12 +457,15 @@ static void log_emit(struct mem_node *node, const struct vsr_op *op)
                    change->type == VSR_STORE_RESTORE_CHECKPOINT) {
             const bool restore = change->type == VSR_STORE_RESTORE_CHECKPOINT;
             const struct vsr_checkpoint *checkpoint = change->data;
-            record.base =
-                log_base(node, checkpoint->id, restore ? sequence : 0);
-            if (restore || record.resolved < checkpoint->op)
-                record.resolved = checkpoint->op;
-            if (record.log_end <= checkpoint->op)
-                record.log_end = checkpoint->op + 1;
+            const uint64_t base = checkpoint == NULL ? 0 : checkpoint->op;
+            record.base = restore ? sequence : log_base(node, checkpoint->id);
+            if (restore || record.resolved < base)
+                record.resolved = base;
+            if (record.log_end <= base ||
+                (restore && record.log_begin > base + 1))
+                record.log_end = base + 1;
+            if (restore)
+                record.log_begin = base + 1;
         }
     }
     record.size = record.count + (other ? 1 : 0);
@@ -1194,10 +1198,11 @@ static void check_offer(const struct mem_node *node, const struct vsr_op *op,
     uint64_t last_normal = stored->hard.last_normal_view;
     if (state->partial != 0 && stored->hard.state == VSR_HARD_RECOVERING) {
         const struct vsr_epoch *epoch = stored->hard.epoch;
-        ORACLE(node, op, epoch->phase == VSR_EPOCH_INSTALLED &&
-                             committed >= epoch->boundary &&
-                             (stored->checkpoint == NULL ||
-                              stored->checkpoint->op <= epoch->boundary),
+        ORACLE(node, op,
+               epoch->phase == VSR_EPOCH_INSTALLED &&
+                   committed >= epoch->boundary &&
+                   (stored->checkpoint == NULL ||
+                    stored->checkpoint->op <= epoch->boundary),
                "recovering donor has no installed boundary to offer");
         committed = epoch->boundary;
         end = committed + 1;
@@ -1352,7 +1357,7 @@ static void action_prerequisites(struct mem_node *node, const struct vsr_op *op)
         }
         for (uint32_t i = 0; i < transaction->count; i++) {
             const struct vsr_change *change = &transaction->changes[i];
-            if (role == VSR_MEMBER_FULL &&
+            if (role == VSR_MEMBER_FULL && change->data != NULL &&
                 (change->type == VSR_STORE_PUBLISH_CHECKPOINT ||
                  change->type == VSR_STORE_RESTORE_CHECKPOINT)) {
                 const struct vsr_checkpoint *checkpoint = change->data;
@@ -1930,6 +1935,42 @@ bool mem_cluster_deliver(struct mem_cluster *cluster, size_t index)
     event = (struct vsr_event){VSR_EVENT_MESSAGE, 0, 0,
                                cluster->messages[index].message, 0};
     step = mem_node_event(node, &event);
+    CHECK(step.result == VSR_OK || step.result == VSR_AGAIN);
+    if (step.consumed == 0)
+        return false;
+    mem_cluster_drop(cluster, index);
+    return true;
+}
+
+bool mem_cluster_deliver_offer_as_committed(struct mem_cluster *cluster,
+                                            size_t index, uint64_t committed)
+{
+    uint64_t to;
+    struct vsr_message message = *mem_cluster_message(cluster, index, &to);
+    struct mem_node *node = mem_cluster_find(cluster, to);
+    if (node == NULL || !mem_node_alive(node))
+        return false;
+    struct vsr_recovery response;
+    struct vsr_log_state state;
+    struct vsr_state_chunk chunk;
+    if (message.type == VSR_MSG_RECOVERY_RESPONSE) {
+        response = *(const struct vsr_recovery *)message.body;
+        CHECK(response.state != NULL);
+        state = *response.state;
+        CHECK(committed >= state.committed && committed < state.log_end);
+        state.committed = committed;
+        response.state = &state;
+        message.body = &response;
+    } else {
+        CHECK(message.type == VSR_MSG_NEW_STATE || message.type == VSR_MSG_LOG);
+        chunk = *(const struct vsr_state_chunk *)message.body;
+        CHECK(committed >= chunk.state.committed &&
+              committed < chunk.state.log_end);
+        chunk.state.committed = committed;
+        message.body = &chunk;
+    }
+    struct vsr_event event = {VSR_EVENT_MESSAGE, 0, 0, &message, 0};
+    struct mem_step step = mem_node_event(node, &event);
     CHECK(step.result == VSR_OK || step.result == VSR_AGAIN);
     if (step.consumed == 0)
         return false;

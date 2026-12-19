@@ -91,6 +91,12 @@ size_t mem_cluster_messages(const struct mem_cluster *cluster);
 const struct vsr_message *mem_cluster_message(const struct mem_cluster *cluster,
                                               size_t index, uint64_t *to);
 bool mem_cluster_deliver(struct mem_cluster *cluster, size_t index);
+/* Exercise a receiver against a committed boundary in an old-epoch offer.
+ * Retain the queued offer's actual history and nonce, but supply the stated
+ * commitment to the receiver in the offer and each chunk. This is a fixture,
+ * not a claim that the source has emitted that commitment. */
+bool mem_cluster_deliver_offer_as_committed(struct mem_cluster *cluster,
+                                            size_t index, uint64_t committed);
 void mem_cluster_drop(struct mem_cluster *cluster, size_t index);
 void mem_cluster_duplicate(struct mem_cluster *cluster, size_t index);
 /* Rounds: each live node drains if runnable and executes/completes one effect
@@ -112,9 +118,8 @@ void mem_node_crash_keep(struct mem_node *node, uint64_t sequence);
  * long run under VSR_REPLICATED grows large. A RECLAIM on a node with a bounded
  * log syncs, so there a crash leaves nothing below the last RECLAIM. */
 void mem_node_keep_unflushed(struct mem_node *node);
-/* Flushes what a live node has written so far, though the core didn't ask for
- * it, as it never does under VSR_REPLICATED: a later crash leaves at least this
- * in its store and its snapshots. */
+/* Flushes what a live node has written so far, independently of any core
+ * SYNC. A later crash leaves at least this in its store and its snapshots. */
 void mem_node_flush(struct mem_node *node);
 /* The disk of a crashed node is lost: its store and its snapshots are empty
  * at the next restart, synced or not. The cluster's record of what the node

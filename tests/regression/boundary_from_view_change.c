@@ -47,13 +47,15 @@ static struct vsr_status status(struct mem_node *node)
     return result;
 }
 
-/* Only PREPARE from the old primary flows while the schedule is closed:
- * everything else stays queued until the scenario delivers it explicitly. */
+/* Only the old primary's initial PREPAREs flow while the schedule is closed.
+ * Hold both forms of the final commitment for explicit delivery. */
 static bool allowed(const struct schedule *schedule,
                     const struct vsr_message *message)
 {
     return schedule->open ||
-           (message->from == PRIMARY + 1 && message->type == VSR_MSG_PREPARE);
+           (message->from == PRIMARY + 1 && message->epoch == 0 &&
+            message->type == VSR_MSG_PREPARE &&
+            ((const struct vsr_prepare *)message->body)->committed == 0);
 }
 
 static void observe(struct schedule *schedule,

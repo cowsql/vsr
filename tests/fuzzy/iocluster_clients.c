@@ -76,6 +76,7 @@ struct read {
     uint64_t cookie;
     uint64_t min_op;
     uint64_t applied;
+    uint64_t view;
     uint64_t give_up_ns;
 };
 
@@ -917,6 +918,7 @@ static void clients_read_ready(struct iow_app *app,
     }
     read->state = READ_ANSWERED;
     read->applied = fence->applied;
+    read->view = fence->view;
     read->lin.returned = iow_now();
     read->lin.known = true;
     /* What a `get` of this value answers. */
@@ -935,7 +937,7 @@ static void drive_read(struct program *p)
     app = ioc.member[read->member].app;
     if (read->state == READ_ANSWERED) {
         read->state = READ_OBSERVED;
-        vsr_client_observe(p->client, read->applied);
+        (void)vsr_client_observe(p->client, read->view, read->applied);
         if (read->consistency == VSR_READ_LINEARIZABLE) {
             ioc.library.linearizable++;
         } else {

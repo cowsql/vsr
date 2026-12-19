@@ -22,13 +22,15 @@ enum { MEMBERS = 3, NODES = 6, BOUNDARY = 2, MAX_STEPS = 10000 };
 static const struct vsr_member members[NODES] = {
     {1, VSR_MEMBER_FULL, 0}, {2, VSR_MEMBER_FULL, 0}, {3, VSR_MEMBER_FULL, 0},
     {4, VSR_MEMBER_FULL, 0}, {5, VSR_MEMBER_FULL, 0}, {6, VSR_MEMBER_FULL, 0}};
-static const struct vsr_member shared[] = {
-    {1, VSR_MEMBER_FULL, 0}, {2, VSR_MEMBER_FULL, 0}, {3, VSR_MEMBER_WITNESS, 0}};
+static const struct vsr_member shared[] = {{1, VSR_MEMBER_FULL, 0},
+                                           {2, VSR_MEMBER_FULL, 0},
+                                           {3, VSR_MEMBER_WITNESS, 0}};
 static const struct vsr_membership seed = {0, members, MEMBERS, 1};
 static const struct vsr_membership overlap = {1, shared, MEMBERS, 1};
-static const struct vsr_membership disjoint = {1, members + MEMBERS, MEMBERS, 1};
+static const struct vsr_membership disjoint = {1, members + MEMBERS, MEMBERS,
+                                               1};
 
-enum network { OPEN, PIN_INSTALL, PIN_DONOR };
+enum network { OPEN, PIN_INSTALL, PIN_DONOR, ISOLATED };
 
 struct world {
     struct mem_cluster *cluster;
@@ -39,7 +41,22 @@ struct world {
     uint64_t clocked; /* Next replica to tick when the scheduler is idle. */
     uint64_t executed[NODES + 1]; /* Effect awaiting completion, or 0. */
     bool partial_seen;
-    bool hold_full_sync;
+    uint32_t hold_sync;     /* Bits by replica ID. */
+    uint32_t witness_teach; /* Which old message may teach member 3. */
+    uint64_t teaching_view;
+    uint64_t sends;
+    uint32_t donor_phase[NODES + 1];
+    uint32_t donated;
+    bool pin_witness;
+    bool taught;
+    bool cold_learners;
+    bool restarted;
+    bool fetched_full_image;
+    bool kept_unflushed;
+    bool replaced_primary;
+    bool noticed_in_view_one;
+    bool hold_primary_promises;
+    unsigned probe_replies;
 };
 
 static bool in_group(const struct vsr_membership *group, uint64_t id)
@@ -81,15 +98,31 @@ static bool installed(const struct world *w, uint64_t id, uint64_t seq)
            record->hard.epoch->phase != VSR_EPOCH_TRANSFERRING;
 }
 
-static void check_send(const struct world *w, const struct vsr_message *m)
+static void check_send(struct world *w, const struct vsr_message *m)
 {
-    if (m->epoch != w->next->epoch)
-        return;
     const uint64_t durable =
         mem_store_durable(mem_node_store(w->nodes[m->from]));
+    if (m->epoch == 0) {
+        if ((m->type == VSR_MSG_COMMIT && m->number >= BOUNDARY) ||
+            (m->type == VSR_MSG_PREPARE &&
+             ((const struct vsr_prepare *)m->body)->committed >= BOUNDARY)) {
+            CHECK(knows_boundary(w, m->from, durable));
+            if (w->replaced_primary) {
+                CHECK(m->view == 1 && m->from == 2);
+                w->noticed_in_view_one = true;
+            }
+        }
+        return;
+    }
+    if (m->epoch != w->next->epoch)
+        return;
+    if (m->type == VSR_MSG_NEW_STATE &&
+        ((const struct vsr_state_chunk *)m->body)->nonce.incarnation.hi == 900)
+        ++w->probe_replies;
     switch (m->type) {
     case VSR_MSG_START_EPOCH:
     case VSR_MSG_NEW_EPOCH:
+        w->sends |= UINT64_C(1) << m->type;
         CHECK(knows_boundary(w, m->from, durable));
         break;
     case VSR_MSG_EPOCH_STARTED:
@@ -100,6 +133,7 @@ static void check_send(const struct world *w, const struct vsr_message *m)
     case VSR_MSG_PREPARE_OK:
     case VSR_MSG_COMMIT:
     case VSR_MSG_RECOVERY_RESPONSE:
+        w->sends |= UINT64_C(1) << m->type;
         CHECK(installed(w, m->from, durable));
         CHECK(knows_boundary(w, m->from, durable));
         break;
@@ -108,7 +142,7 @@ static void check_send(const struct world *w, const struct vsr_message *m)
     }
 }
 
-static void check(const struct world *w)
+static void check(struct world *w)
 {
     mem_cluster_check(w->cluster);
     for (uint64_t id = 1; id <= NODES; id++) {
@@ -126,16 +160,33 @@ static void check(const struct world *w)
     }
 }
 
+static bool teaches_boundary(const struct vsr_message *m)
+{
+    return m->epoch == 0 && m->number >= BOUNDARY &&
+           (m->type == VSR_MSG_COMMIT ||
+            (m->type == VSR_MSG_PREPARE &&
+             ((const struct vsr_prepare *)m->body)->committed >= BOUNDARY));
+}
+
 static bool deliver(struct world *w, size_t index)
 {
     uint64_t to;
     const struct vsr_message *m = mem_cluster_message(w->cluster, index, &to);
-    if (w->nodes[to] == NULL ||
+    const bool witness_cut = w->pin_witness;
+    const bool teach = witness_cut && to == 3 && teaches_boundary(m);
+    if (w->nodes[to] == NULL || w->network == ISOLATED ||
+        (w->hold_primary_promises && to == 1 &&
+         m->type == VSR_MSG_EPOCH_STARTED) ||
+        (w->cold_learners && m->epoch == 0 && (m->from >= 4 || to >= 4)) ||
+        (witness_cut && m->epoch != 0) ||
+        (witness_cut && w->witness_teach == VSR_MSG_PREPARE && to == 3 &&
+         m->type == VSR_MSG_PREPARE && m->number >= BOUNDARY && !teach) ||
+        (witness_cut && w->witness_teach == VSR_MSG_COMMIT && m->from == 2 &&
+         m->type == VSR_MSG_PREPARE_OK && m->number >= BOUNDARY) ||
         (w->network == PIN_INSTALL &&
          ((m->epoch == 1 && m->type != VSR_MSG_START_EPOCH &&
            m->type != VSR_MSG_NEW_EPOCH) ||
-          (m->epoch == 0 && m->type == VSR_MSG_COMMIT &&
-           m->number >= BOUNDARY))) ||
+          teaches_boundary(m))) ||
         (w->network == PIN_DONOR &&
          (!in_group(w->next, m->from) || !in_group(w->next, to)))) {
         mem_cluster_drop(w->cluster, index);
@@ -152,8 +203,18 @@ static bool deliver(struct world *w, size_t index)
         CHECK(chunk->state.last_normal_view == VSR_VIEW_FIRST(0));
         partial = m->type == VSR_MSG_NEW_STATE && chunk->first == 0;
     }
+    if (teach) {
+        CHECK(m->type == w->witness_teach && m->view == w->teaching_view);
+        CHECK(m->number == BOUNDARY && m->from == 1);
+    }
+    const uint32_t donated =
+        m->type == VSR_MSG_NEW_STATE && m->epoch == w->next->epoch
+            ? w->donor_phase[m->from]
+            : 0;
     if (!mem_cluster_deliver(w->cluster, index))
         return false;
+    w->donated |= donated;
+    w->taught |= teach;
     w->partial_seen |= partial;
     return true;
 }
@@ -169,7 +230,8 @@ static void step(struct world *w)
             continue;
         for (size_t j = 0; j < mem_node_effects(node); j++) {
             const struct vsr_op *op = mem_node_effect(node, j);
-            if (op->type == VSR_OP_SYNC && w->hold_full_sync && id != 3)
+            if (op->type == VSR_OP_SYNC &&
+                (w->hold_sync & (UINT32_C(1) << id)) != 0)
                 continue;
             if (op->type == VSR_OP_STORE || op->type == VSR_OP_SYNC) {
                 if (w->executed[id] == 0) {
@@ -185,8 +247,13 @@ static void step(struct world *w)
                 w->executed[id] = 0;
                 goto done;
             }
-            if (mem_node_complete(node, j, VSR_IO_OK))
+            const bool image =
+                w->restarted && id >= 4 && op->type == VSR_OP_SNAPSHOT_FETCH &&
+                ((const struct vsr_snapshot_task *)op->data)->peer == 1;
+            if (mem_node_complete(node, j, VSR_IO_OK)) {
+                w->fetched_full_image |= image;
                 goto done;
+            }
         }
         const struct mem_step s = mem_node_event(node, NULL);
         if (s.emitted != 0 || (s.flags & VSR_UPDATE_MORE) != 0)
@@ -240,9 +307,11 @@ static bool answered(const struct world *w, uint64_t id, uint64_t client,
 }
 
 static void build(struct world *w, const struct vsr_membership *old,
-                  const struct vsr_membership *next)
+                  const struct vsr_membership *next, bool cold_learners)
 {
-    *w = (struct world){.cluster = mem_cluster_create(), .next = next};
+    *w = (struct world){.cluster = mem_cluster_create(),
+                        .next = next,
+                        .cold_learners = cold_learners};
     for (uint64_t id = 1; id <= NODES; id++) {
         if (!in_group(old, id) && !in_group(next, id))
             continue;
@@ -262,12 +331,21 @@ static void build(struct world *w, const struct vsr_membership *old,
     while (w->now < 30)
         step(w);
     CHECK(answered(w, 1, 100, 1));
+    if (cold_learners) {
+        const struct vsr_event capture = {.type = VSR_EVENT_CHECKPOINT};
+        CHECK(mem_node_event(w->nodes[1], &capture).consumed == 1);
+        for (unsigned i = 0; status(w, 1).checkpoint_op != 1; ++i) {
+            CHECK(i < MAX_STEPS);
+            step(w);
+        }
+    }
     for (uint64_t id = 1; id <= NODES; id++) {
         if (w->nodes[id] == NULL)
             continue;
-        CHECK(status(w, id).committed == 1);
+        const uint64_t expected = cold_learners && id >= 4 ? 0 : 1;
+        CHECK(status(w, id).committed == expected);
         if (status(w, id).role == VSR_MEMBER_FULL)
-            CHECK(status(w, id).applied == 1);
+            CHECK(status(w, id).applied == expected);
         /* Give every node an intact initial disk, including the learners.
          * All later durability in the matrix comes from the core's SYNCs. */
         mem_node_flush(w->nodes[id]);
@@ -316,6 +394,13 @@ static void outage(struct world *w, bool mixed, unsigned cut)
             }
         }
         CHECK(keep != 0);
+        w->kept_unflushed |= keep > durable;
+        if (!in_group(w->next, id) && knows_boundary(w, id, keep)) {
+            const struct vsr_recovered *record =
+                mem_store_recovered(store, keep);
+            if (record->hard.role == VSR_MEMBER_FULL)
+                w->donor_phase[id] = UINT32_C(1) << record->hard.epoch->phase;
+        }
         mem_node_crash_keep(w->nodes[id], keep);
         CHECK(mem_store_durable(store) == keep);
         w->executed[id] = 0;
@@ -327,6 +412,7 @@ static void outage(struct world *w, bool mixed, unsigned cut)
             CHECK(mem_node_restart(w->nodes[id], (struct vsr_id){id, 2}) ==
                   VSR_OK);
     w->clocked = NODES;
+    w->restarted = true;
 }
 
 /* The current members must agree on one NORMAL group; the removed ones must
@@ -371,7 +457,8 @@ static void check_history(const struct world *w, uint64_t id, uint64_t op,
         CHECK(mem_blob_equal(entry->body, &body));
     } else {
         const struct vsr_membership *group = entry->body;
-        CHECK(group->epoch == 1 && group->count == MEMBERS && group->faults == 1);
+        CHECK(group->epoch == 1 && group->count == MEMBERS &&
+              group->faults == 1);
         for (uint32_t i = 0; i < MEMBERS; i++) {
             CHECK(group->members[i].id == w->next->members[i].id);
             CHECK(group->members[i].role == w->next->members[i].role);
@@ -384,8 +471,8 @@ static void finish(struct world *w, unsigned cut, bool readable)
     uint64_t primary;
     for (unsigned i = 0; (primary = converged(w)) == 0; i++) {
         if (i == MAX_STEPS)
-            fprintf(stderr, "epoch 1 did not converge: cut %u, %s prefix\n", cut,
-                    readable ? "mixed" : "durable");
+            fprintf(stderr, "epoch 1 did not converge: cut %u, %s prefix\n",
+                    cut, readable ? "mixed" : "durable");
         CHECK(i < MAX_STEPS);
         step(w);
     }
@@ -415,10 +502,13 @@ static void matrix(const struct vsr_membership *next, bool mixed)
 {
     unsigned covered[2] = {0};
     unsigned too_early = 0;
+    uint32_t donated = 0;
+    uint64_t sends = 0;
+    bool kept_unflushed = false;
     for (unsigned cut = 0;; cut++) {
         CHECK(cut < MAX_STEPS);
         struct world w;
-        build(&w, &seed, next);
+        build(&w, &seed, next, false);
         submit(&w, 1, 101, VSR_REQUEST_RECONFIGURE, next);
         for (unsigned i = 0; i < cut; i++)
             step(&w);
@@ -433,6 +523,9 @@ static void matrix(const struct vsr_membership *next, bool mixed)
             covered[disk.installed]++;
             outage(&w, mixed, cut);
             finish(&w, cut, mixed);
+            donated |= w.donated;
+            sends |= w.sends;
+            kept_unflushed |= w.kept_unflushed;
         } else {
             /* An outage here needs the round in the old epoch instead. */
             too_early++;
@@ -440,18 +533,29 @@ static void matrix(const struct vsr_membership *next, bool mixed)
         mem_cluster_destroy(w.cluster);
     }
     CHECK(too_early != 0 && covered[0] != 0 && covered[1] != 0);
+    CHECK(kept_unflushed == mixed);
+    const uint64_t required = (UINT64_C(1) << VSR_MSG_START_EPOCH) |
+                              (UINT64_C(1) << VSR_MSG_NEW_EPOCH) |
+                              (UINT64_C(1) << VSR_MSG_EPOCH_STARTED) |
+                              (UINT64_C(1) << VSR_MSG_PREPARE_OK);
+    CHECK((sends & required) == required);
+    if (next == &disjoint) {
+        CHECK((donated & (UINT32_C(1) << VSR_EPOCH_TRANSFERRING)) != 0);
+        CHECK((donated & (UINT32_C(1) << VSR_EPOCH_INSTALLED)) != 0);
+    }
     printf("cuts: %u before the boundary flush; %u with no installed member; "
-           "%u with one; stop at two\n", too_early, covered[0], covered[1]);
+           "%u with one; stop at two\n",
+           too_early, covered[0], covered[1]);
 }
 
 static void partial(void)
 {
     struct world w;
-    build(&w, &seed, &overlap);
+    build(&w, &seed, &overlap, false);
     w.network = PIN_INSTALL;
     submit(&w, 1, 101, VSR_REQUEST_RECONFIGURE, w.next);
-    for (unsigned i = 0; status(&w, 1).state != VSR_STATE_NORMAL ||
-                         status(&w, 1).epoch != 1;
+    for (unsigned i = 0;
+         status(&w, 1).state != VSR_STATE_NORMAL || status(&w, 1).epoch != 1;
          i++) {
         CHECK(i < MAX_STEPS);
         step(&w);
@@ -474,7 +578,7 @@ static void partial(void)
     command(&w, 1, 103, "uncommitted tail");
     const struct mem_store *store = mem_node_store(w.nodes[1]);
     for (unsigned i = 0; mem_store_entry(store, mem_store_readable(store),
-                                        BOUNDARY + 1) == NULL;
+                                         BOUNDARY + 1) == NULL;
          i++) {
         CHECK(i < MAX_STEPS);
         step(&w);
@@ -482,35 +586,145 @@ static void partial(void)
     CHECK(status(&w, 1).committed == BOUNDARY);
     CHECK(!answered(&w, 1, 103, BOUNDARY + 1));
     outage(&w, true, 0);
-    CHECK(mem_store_entry(store, mem_store_durable(store), BOUNDARY + 1) != NULL);
+    CHECK(mem_store_entry(store, mem_store_durable(store), BOUNDARY + 1) !=
+          NULL);
     w.network = PIN_DONOR;
     finish(&w, 0, true);
     CHECK(w.partial_seen);
     mem_cluster_destroy(w.cluster);
 }
 
-/* The old primary told its witness that the boundary committed, but only
- * the witness completed its flush before the outage. */
-static void witness_first(void)
+/* The witness is the first follower that can flush the new epoch, but cannot
+ * learn the commitment until the primary's disk is a full donor. Cut just as
+ * that disk becomes durable, or after the witness also flushes the boundary
+ * it learned from the final old COMMIT or PREPARE. Before any such flush
+ * only the primary is crashed: its old quorum must still be able to finish
+ * the old epoch in another view without its help. */
+enum witness_cut { PRIMARY_ONLY_CRASH, PRIMARY_FLUSHED, WITNESS_FLUSHED };
+static void witness_first(uint32_t message, enum witness_cut cut)
 {
     const struct vsr_membership old = {0, shared, MEMBERS, 1};
     struct world w;
-    build(&w, &old, &disjoint);
-    w.hold_full_sync = true;
+    build(&w, &old, &disjoint, true);
+    const struct mem_store *primary = mem_node_store(w.nodes[1]);
+    const struct mem_store *witness = mem_node_store(w.nodes[3]);
+    w.hold_sync = (UINT32_C(1) << 1) | (UINT32_C(1) << 2);
+    w.pin_witness = true;
+    w.witness_teach = message;
+    w.teaching_view = status(&w, 1).view;
     submit(&w, 1, 101, VSR_REQUEST_RECONFIGURE, w.next);
-    const struct mem_store *store = mem_node_store(w.nodes[3]);
-    for (unsigned i = 0; !knows_boundary(&w, 3, mem_store_durable(store)); i++) {
+    for (unsigned i = 0; !knows_boundary(&w, 1, mem_store_readable(primary));
+         ++i) {
         CHECK(i < MAX_STEPS);
         step(&w);
     }
+    CHECK(!knows_boundary(&w, 1, mem_store_durable(primary)));
+    CHECK(status(&w, 3).epoch == 0 && status(&w, 3).committed < BOUNDARY);
+    CHECK(!w.taught);
+
+    if (cut == PRIMARY_ONLY_CRASH) {
+        struct mem_node *former = w.nodes[1];
+        mem_node_crash_keep(former, mem_store_durable(primary));
+        w.nodes[1] = NULL;
+        w.executed[1] = 0;
+        w.hold_sync = 0;
+        w.pin_witness = false;
+        w.replaced_primary = true;
+        const struct mem_store *backup = mem_node_store(w.nodes[2]);
+        for (unsigned i = 0; !knows_boundary(&w, 2, mem_store_durable(backup));
+             ++i) {
+            CHECK(i < MAX_STEPS);
+            step(&w);
+        }
+        w.nodes[1] = former;
+        CHECK(mem_node_restart(former, (struct vsr_id){1, 2}) == VSR_OK);
+        w.cold_learners = false;
+        finish(&w, 0, false);
+        CHECK(w.noticed_in_view_one);
+        mem_cluster_destroy(w.cluster);
+        return;
+    }
+
+    w.hold_sync = UINT32_C(1) << 2;
+    for (unsigned i = 0; !knows_boundary(&w, 1, mem_store_durable(primary));
+         ++i) {
+        CHECK(i < MAX_STEPS);
+        step(&w);
+    }
+    CHECK(status(&w, 1).durable_sequence < mem_store_durable(primary));
+    CHECK(!w.taught);
+    if (cut == WITNESS_FLUSHED) {
+        for (unsigned i = 0; !knows_boundary(&w, 3, mem_store_durable(witness));
+             ++i) {
+            CHECK(i < MAX_STEPS);
+            step(&w);
+        }
+        CHECK(w.taught);
+    }
     CHECK(retained(&w, false).installed == 0);
-    for (uint64_t id = 1; id <= NODES; ++id)
-        if (id != 3)
-            CHECK(!knows_boundary(&w, id,
-                                  mem_store_durable(mem_node_store(w.nodes[id]))));
+    CHECK(
+        !knows_boundary(&w, 2, mem_store_durable(mem_node_store(w.nodes[2]))));
     outage(&w, false, 0);
-    w.hold_full_sync = false;
+    w.hold_sync = 0;
+    w.pin_witness = false;
+    w.cold_learners = false;
     finish(&w, 0, false);
+    CHECK(w.fetched_full_image);
+    mem_cluster_destroy(w.cluster);
+}
+
+/* With a live quorum, an INSTALLED primary can commit a later operation
+ * while still waiting for its own handoff promises. If it restarts with a
+ * checkpoint of that operation, it cannot offer a boundary-only history. */
+static void checkpoint_past_boundary(void)
+{
+    struct world w;
+    build(&w, &seed, &overlap, false);
+    w.hold_primary_promises = true;
+    submit(&w, 1, 101, VSR_REQUEST_RECONFIGURE, w.next);
+    for (unsigned i = 0;
+         status(&w, 1).epoch == 0 || status(&w, 1).state != VSR_STATE_NORMAL ||
+         status(&w, 2).state != VSR_STATE_NORMAL || status(&w, 2).epoch == 0;
+         ++i) {
+        CHECK(i < MAX_STEPS);
+        step(&w);
+    }
+    CHECK(status(&w, 1).configuration->phase == VSR_EPOCH_INSTALLED);
+    command(&w, 1, 102, "past the boundary");
+    for (unsigned i = 0; !answered(&w, 1, 102, BOUNDARY + 1); ++i) {
+        CHECK(i < MAX_STEPS);
+        step(&w);
+    }
+    const struct vsr_event capture = {.type = VSR_EVENT_CHECKPOINT};
+    CHECK(mem_node_event(w.nodes[1], &capture).consumed == 1);
+    for (unsigned i = 0; status(&w, 1).checkpoint_op != BOUNDARY + 1; ++i) {
+        CHECK(i < MAX_STEPS);
+        step(&w);
+    }
+    CHECK(status(&w, 1).configuration->phase == VSR_EPOCH_INSTALLED);
+    mem_node_flush(w.nodes[1]);
+    mem_node_crash(w.nodes[1]);
+    w.executed[1] = 0;
+    w.network = ISOLATED;
+    CHECK(mem_node_restart(w.nodes[1], (struct vsr_id){1, 2}) == VSR_OK);
+    const uint64_t until = w.now + 20;
+    while (w.now < until)
+        step(&w);
+    CHECK(status(&w, 1).state == VSR_STATE_RECOVERING);
+    CHECK(status(&w, 1).configuration->phase == VSR_EPOCH_INSTALLED);
+    const struct vsr_fetch request = {
+        .nonce = {{900, 1}, 1}, .max_bytes = 2048, .max_entries = 1};
+    const struct vsr_message discovery = {.cluster = {1, 1},
+                                          .epoch = 1,
+                                          .from = 2,
+                                          .type = VSR_MSG_GET_STATE,
+                                          .body = &request};
+    const struct vsr_event event = {VSR_EVENT_MESSAGE, 0, 0, &discovery, 1};
+    CHECK(mem_node_event(w.nodes[1], &event).consumed == 1);
+    check(&w);
+    while (w.now < until + 10)
+        step(&w);
+    CHECK(w.probe_replies == 0);
     mem_cluster_destroy(w.cluster);
 }
 
@@ -539,7 +753,14 @@ int main(int argc, char **argv)
     }
     if (strncmp("witness first", only, strlen(only)) == 0) {
         puts("witness first");
-        witness_first();
+        witness_first(VSR_MSG_PREPARE, PRIMARY_ONLY_CRASH);
+        witness_first(VSR_MSG_COMMIT, PRIMARY_FLUSHED);
+        witness_first(VSR_MSG_COMMIT, WITNESS_FLUSHED);
+        witness_first(VSR_MSG_PREPARE, WITNESS_FLUSHED);
+    }
+    if (strncmp("checkpoint past boundary", only, strlen(only)) == 0) {
+        puts("checkpoint past boundary");
+        checkpoint_past_boundary();
     }
     return 0;
 }

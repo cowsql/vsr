@@ -6595,28 +6595,6 @@ static void test_append_again_refused(void)
     }
 }
 
-/* A RESTORE of a checkpoint that ends short of the log's beginning would leave a
- * gap between the two. It is refused, the store failed. One that ends right
- * before the log, as a transfer that keeps the log brings, is taken. */
-static void test_restore_gap(void)
-{
-    const struct config c = plain_config();
-    const struct vsr_id z = {0x54, 1};
-
-    for (uint64_t op = 1; op <= 2; ++op) {
-        uint64_t sequence = again_setup(&c); /* Ops 1 to 4. */
-
-        store_run(txn_trim(++sequence, 3));
-        expect_completion(
-            submit(txn_restore(++sequence, z, op, VSR_MEMBER_WITNESS)),
-            op == 1 ? VSR_IO_CORRUPT : VSR_IO_OK);
-        CHECK((h.store->state == VSR_IO_STORE_FAILED) == (op == 1));
-        CHECK(h.store->log_begin == 3 && h.store->log_end == 5);
-        CHECK(op == 1 || h.store->anchor.op == 2);
-        harness_close();
-    }
-}
-
 /* A crash in a move: a restart from each revision, before the first piece,
  * between them and after the last, recovers ops 1 to 4 and the clients'
  * index as they were. */
@@ -8507,6 +8485,349 @@ static void expect_client(uint64_t sequence, struct vsr_id client,
     release_lease(lease);
 }
 
+/* The hand-built restart records stand in for a member joining a later
+ * history (protocol-restart.md). A base at op zero names no checkpoint. */
+static struct txn *txn_rebase(uint64_t sequence, struct vsr_id id, uint64_t b)
+{
+    struct txn *t = txn_begin(sequence);
+
+    if (b == 0) {
+        txn_add(t, VSR_STORE_RESTORE_CHECKPOINT, 0, 0, NULL);
+    } else {
+        txn_checkpoint(t, id, b);
+        txn_add(t, VSR_STORE_RESTORE_CHECKPOINT, 0, 1, &t->checkpoint);
+    }
+    txn_hard_state(t, VSR_MEMBER_FULL);
+    t->hard.state = VSR_HARD_RECOVERING;
+    t->hard.view = VSR_VIEW_FIRST(1);
+    t->hard.committed = b;
+    return t;
+}
+
+static void expect_restore_request(uint64_t sequence, struct vsr_id client,
+                                   uint64_t last)
+{
+    uint32_t lease = NONE;
+    uint64_t op = load_request(sequence, client);
+    const struct vsr_loaded *loaded;
+
+    harness_run();
+    loaded = expect_loaded(op, VSR_IO_OK, &lease);
+    CHECK(loaded->count == (last != 0 ? 1u : 0u));
+    if (last != 0) {
+        check_entry(loaded->items, &txns[2], (uint32_t)last - 1);
+    }
+    release_lease(lease);
+}
+
+/* A late member replaces completed results, but keeps the log for comparison
+ * wherever it continues the new base. The suffix entries' bodies and both
+ * client indexes are checked live and after recovering the transaction. */
+static void test_restore_bases(void)
+{
+    static const struct {
+        bool trimmed;
+        uint64_t base;
+        uint64_t end;
+        uint64_t latest_a;
+        uint64_t latest_b;
+    } cases[] = {
+        {true, 1, 2, 0, 0},  /* Gap before retained op 3. */
+        {true, 2, 5, 3, 4},  /* Exactly before it. */
+        {true, 3, 5, 0, 4},  /* Base includes op 3. */
+        {true, 5, 6, 0, 0},  /* Base beyond the end. */
+        {true, 0, 1, 0, 0},  /* Empty base with a gap. */
+        {false, 0, 5, 3, 4}, /* Empty base with a contiguous suffix. */
+    };
+    const struct config c = plain_config();
+    const struct vsr_id a = {0x1000, 1};
+    const struct vsr_id b = {0x1001, 1};
+    const struct vsr_id old = {0x55, 1};
+    const struct vsr_id next = {0x56, 1};
+    const uint64_t old_number = 4;
+    const uint64_t old_op = 4;
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+        const uint64_t base = cases[i].base;
+        const uint64_t begin = base + 1;
+        const uint64_t end = cases[i].end;
+        /* Also cover an equal request with a different op (base 3) or
+         * result bytes (base 5). Neither record can be merged with the old. */
+        const uint64_t result_number = base >= 3 ? old_number : base;
+        const uint64_t result_op = base >= old_op ? old_op : base;
+        uint64_t sequence = 3;
+        const struct vsr_loaded *loaded = NULL;
+        const struct vsr_recovered *row;
+        uint32_t lease = NONE;
+        struct txn *t;
+
+        harness_open(&c);
+        harness_start(VSR_START_NEW);
+        store_run(txn_identity(1, VSR_MEMBER_FULL));
+        store_run(txn_append(2, 4, 24));
+        if (cases[i].trimmed) {
+            harness_capture(old);
+            store_run(txn_publish(sequence++, old, 2));
+            store_run(txn_trim(sequence++, 3));
+        }
+        (void)txn_clients(sequence, 1, &b, &old_number, &old_op, 8);
+        t = &txns[sequence++];
+        txn_committed(t, old_op, VSR_MEMBER_FULL);
+        store_run(txn_finish(t));
+        expect_client(sequence - 1, b, old_number, old_op);
+
+        if (base != 0) {
+            struct base_feed *file = feed_of(next, true);
+
+            (void)txn_clients(TXN_MAX - 1, 1, &b, &result_number, &result_op,
+                              16);
+            file->count = 1;
+            file->records[0] = txns[TXN_MAX - 1].records[0];
+            base_file_write(file->records, 1, file->offsets);
+        }
+        store_run(txn_finish(txn_rebase(sequence, next, base)));
+        for (unsigned recovered = 0; recovered < 2; ++recovered) {
+            CHECK(h.store->log_begin == begin && h.store->log_end == end);
+            CHECK(h.store->results_through == base);
+            CHECK(h.store->hard.committed == base);
+            CHECK(h.store->client_base_id.hi == (base != 0 ? next.hi : 0));
+            {
+                const uint64_t op = load_client(sequence, b);
+
+                harness_run();
+                loaded = expect_loaded(op, VSR_IO_OK, &lease);
+                CHECK(loaded->count == (base != 0 ? 1u : 0u));
+                if (base != 0) {
+                    const struct vsr_client_record *result = loaded->items;
+
+                    CHECK(result->op == result_op &&
+                          result->request.number == result_number);
+                    CHECK(result->result.data.size == 16 &&
+                          result->result.data.count == 1 &&
+                          memcmp(result->result.data.spans[0].data,
+                                 txns[TXN_MAX - 1].results[0], 16) == 0);
+                }
+                release_lease(lease);
+            }
+            expect_client(sequence, a, 0, 0);
+            expect_restore_request(sequence, a, cases[i].latest_a);
+            expect_restore_request(sequence, b, cases[i].latest_b);
+            for (uint64_t p = begin; p < end; ++p) {
+                uint64_t op =
+                    load_log(sequence, p, p + 1, 1, limits.message_bytes);
+
+                harness_run();
+                loaded = expect_loaded(op, VSR_IO_OK, &lease);
+                CHECK(loaded->count == 1);
+                check_entry(loaded->items, &txns[2], (uint32_t)p - 1);
+                release_lease(lease);
+            }
+            if (recovered == 0) {
+                disk_crash(false);
+                harness_open_keep(&c, true);
+                CHECK(harness_recover(VSR_START_RECOVER, &loaded, &lease) ==
+                      VSR_IO_OK);
+                row = loaded->items;
+                CHECK(row->sequence == sequence && row->log_begin == begin &&
+                      row->log_end == end && row->hard.committed == base &&
+                      row->clients_through == result_op);
+                CHECK((row->checkpoint == NULL) == (base == 0));
+                if (row->checkpoint != NULL) {
+                    CHECK(row->checkpoint->id.hi == next.hi &&
+                          row->checkpoint->id.lo == next.lo &&
+                          row->checkpoint->op == base);
+                }
+                CHECK(feed.fed == (base != 0));
+                if (base != 0) {
+                    struct base_feed *file = feed_of(next, false);
+
+                    CHECK(file != NULL);
+                    base_file_write(file->records, file->count, file->offsets);
+                }
+                release_lease(lease);
+            }
+        }
+        harness_close();
+    }
+}
+
+/* The old commitment fences ordinary STOREs and same-number RESTOREs.
+ * RESTORE needs exactly one HARD_STATE that commits at least its base. */
+static void test_restore_guards(void)
+{
+    const struct config c = plain_config();
+    const struct vsr_id next = {0x56, 1};
+
+    for (unsigned fault = 0; fault < 5; ++fault) {
+        struct txn *t;
+
+        harness_open(&c);
+        harness_start(VSR_START_NEW);
+        store_run(txn_identity(1, VSR_MEMBER_FULL));
+        store_run(txn_append(2, 4, 24));
+        t = txn_begin(3);
+        txn_committed(t, 4, VSR_MEMBER_FULL);
+        store_run(txn_finish(t));
+        t = txn_rebase(4, next, fault == 4 ? 2 : 0);
+        switch (fault) {
+        case 0: /* A later restart number, but no RESTORE. */
+            t->changes[0] = t->changes[1];
+            t->store.count = 1;
+            break;
+        case 1: /* A higher view in the same restart number. */
+            t->hard.last_normal_view = VSR_VIEW_FIRST(1);
+            t->hard.view = t->hard.last_normal_view + 1;
+            break;
+        case 2: /* Only RESTORE. */
+            t->store.count = 1;
+            break;
+        case 3: /* Neither a TRIM nor any other third change belongs here. */
+            txn_add(t, VSR_STORE_TRIM, 1, 0, NULL);
+            break;
+        default: /* RESTORE's base must itself be committed. */
+            t->hard.committed = 1;
+            (void)feed_of(next, true);
+            break;
+        }
+        {
+            uint64_t op = submit(txn_finish(t));
+
+            if (vsr_io_store_base_wanted(h.store, NULL, NULL)) {
+                feed_base();
+            }
+            expect_completion(op, VSR_IO_CORRUPT);
+        }
+        CHECK(h.store->state == VSR_IO_STORE_FAILED);
+        harness_close();
+    }
+}
+
+/* The gap discards old ops from the new log, not older LOAD revisions.
+ * Hold the RESTORE while its versions do not fit. Reusing the numbers
+ * cannot make old reads see the new entries, nor can a RECLAIM of the old
+ * TRIM erase new entries at those positions. */
+static void test_restore_reuses_positions(void)
+{
+    struct config c = plain_config();
+    const struct vsr_id id = {0x54, 1};
+    const struct vsr_id a = {0x1000, 1};
+    uint32_t lease = NONE;
+    uint64_t op;
+    uint64_t restore;
+    struct txn *t;
+    const struct vsr_loaded *loaded;
+
+    c.max_entries = 4;
+    c.segments = c.max_segments = 6;
+    harness_open(&c);
+    harness_start(VSR_START_NEW);
+    store_run(txn_identity(1, VSR_MEMBER_FULL));
+    store_run(txn_append(2, 4, 24));
+    t = txn_begin(3); /* The earlier encoding of op 1 uses a version row. */
+    txn_add(t, VSR_STORE_APPEND, 1, 1, txns[2].entries);
+    store_run(txn_finish(t));
+    harness_capture(id);
+    store_run(txn_publish(4, id, 2));
+    store_run(txn_trim(5, 3));
+    op = submit_sync(5);
+    harness_run();
+    expect_completion(op, VSR_IO_OK);
+    CHECK(vsr_io_store_entry_room(h.store) == 0);
+    restore = submit(txn_finish(txn_rebase(6, id, 0)));
+    expect_no_completion(); /* The ring's four rows cannot all move yet. */
+    CHECK(h.store->readable == 5 && vsr_io_store_entry_room(h.store) > 0);
+    expect_completion(submit_reclaim(3), VSR_IO_OK);
+    expect_completion(restore, VSR_IO_OK);
+    t = txn_begin(7);
+    txn_entries(t, 1, 3, 32, a, 10);
+    store_run(txn_finish(t));
+    op = load_log(3, 1, 5, 4, limits.message_bytes);
+    harness_run();
+    loaded = expect_loaded(op, VSR_IO_OK, &lease);
+    CHECK(loaded->count == 4 && loaded->next == 5);
+    for (uint32_t i = 0; i < 4; ++i) {
+        check_entry(&((const struct vsr_entry *)loaded->items)[i], &txns[2], i);
+    }
+    release_lease(lease);
+    op = load_request(4, a);
+    harness_run();
+    (void)expect_loaded(op, VSR_IO_RETRY, &lease);
+
+    op = submit_sync(7);
+    harness_run();
+    expect_completion(op, VSR_IO_OK);
+    expect_completion(submit_reclaim(7), VSR_IO_OK);
+    CHECK(h.store->versions_count == 0 && h.store->retained_begin == 1);
+    op = load_log(7, 1, 4, 3, limits.message_bytes);
+    harness_run();
+    loaded = expect_loaded(op, VSR_IO_OK, &lease);
+    CHECK(loaded->count == 3 && loaded->next == 4);
+    for (uint32_t i = 0; i < 3; ++i) {
+        check_entry(&((const struct vsr_entry *)loaded->items)[i], &txns[7], i);
+    }
+    release_lease(lease);
+    expect_recovered(&c, 7);
+    harness_close();
+}
+
+/* With no base file and no live ops, a following segment carries the
+ * empty bounds and no anchor. Recover with either superblock while the
+ * older segment is freed: both must agree with the RESTORE that is on media. */
+static void test_empty_restore_superblock(void)
+{
+    const struct config c = plain_config();
+    const struct vsr_id id = {0x54, 1};
+
+    for (unsigned cut = 0; cut < 3; ++cut) {
+        uint64_t sequence = 5;
+        uint64_t op;
+        uint32_t at;
+        struct vsr_io_wire_segment header;
+
+        harness_open(&c);
+        harness_start(VSR_START_NEW);
+        store_run(txn_identity(1, VSR_MEMBER_FULL));
+        store_run(txn_append(2, 4, 24));
+        harness_capture(id);
+        store_run(txn_publish(3, id, 2));
+        store_run(txn_trim(4, 3));
+        store_run(txn_finish(txn_rebase(sequence, id, 0)));
+        CHECK(h.store->current == 0);
+        while (h.store->current == 0) {
+            store_run(txn_trim(++sequence, 1)); /* An empty log stays empty. */
+        }
+        CHECK(h.store->current == 1);
+        op = submit_sync(sequence);
+        harness_run();
+        expect_completion(op, VSR_IO_OK);
+        read_header(1, &header);
+        CHECK((header.flags & VSR_IO_SEGMENT_ANCHOR) == 0);
+        CHECK(header.log_begin == 1 && header.log_end == 1 &&
+              header.client_base == 5);
+        expect_completion(submit_reclaim(sequence), VSR_IO_OK);
+        CHECK(h.store->segments[0].phase == VSR_IO_SEGMENT_FREEING);
+        CHECK(harness_prepare() == 1);
+        at = pending_of(VSR_IO_SQE_WRITE);
+        CHECK(at != NONE && h.pending[at].sqe.offset < 2 * BLOCK);
+        if (cut > 0) {
+            harness_complete(at);
+            CHECK(h.store->segments[0].phase == VSR_IO_SEGMENT_FLUSHING);
+        }
+        if (cut > 1) {
+            CHECK(harness_prepare() == 1);
+            at = pending_of(VSR_IO_SQE_FSYNC);
+            CHECK(at != NONE);
+            harness_complete(at);
+            CHECK(h.store->segments[0].phase == VSR_IO_SEGMENT_FREE);
+        }
+        disk_crash(true);
+        expect_recovered(&c, sequence);
+        CHECK(h.store->start_slot == (cut < 2 ? 0u : 1u));
+        CHECK(!feed.fed && h.store->base_slot == -1);
+        harness_close();
+    }
+}
+
 static void check_restart_hard(const struct vsr_hard_state *hard)
 {
     CHECK(hard->promised == VSR_VIEW_FIRST(3) + 5);
@@ -9600,8 +9921,8 @@ static void walk_reclaim(uint64_t oldest)
     walk.stats.reclaims++;
 }
 
-/* A SYNC of `sequence`; in replicated mode the core issues none, and the
- * time passes that a flush or an idle write waits for. */
+/* A SYNC of `sequence`; the replicated walk models ordinary write-behind
+ * and advances time for the store's periodic flush instead. */
 static void walk_sync(uint64_t sequence)
 {
     if (walk.c.durability == VSR_REPLICATED) {
@@ -12334,7 +12655,7 @@ static void test_slot_frees_alone(void)
             store_run(txn_hard(++sequence, VSR_MEMBER_FULL));
             CHECK(h.store->written == sequence);
             CHECK(h.store->flushed < sequence);
-        } else if (replicated) { /* The core sends no SYNC. */
+        } else if (replicated) { /* Ordinary writes flush on the interval. */
             for (uint32_t i = 0; i < 2; ++i) {
                 h.now += UINT64_C(100000000); /* flush_interval_ns is 0. */
                 run_but(VSR_IO_SQE_READ);
@@ -14863,7 +15184,10 @@ int VSR_STORE_TESTS_MAIN(int argc, char **argv)
     RUN(test_recovery_reclaims);
     RUN(test_append_again);
     RUN(test_append_again_refused);
-    RUN(test_restore_gap);
+    RUN(test_restore_bases);
+    RUN(test_restore_guards);
+    RUN(test_restore_reuses_positions);
+    RUN(test_empty_restore_superblock);
     RUN(test_again_recovers);
     RUN(test_again_recovers_later_first);
     RUN(test_recover_prefixes);

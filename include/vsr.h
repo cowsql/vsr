@@ -263,8 +263,9 @@ enum vsr_reply_status {
     VSR_REPLY_CLIENT_UNKNOWN,
     VSR_REPLY_CLIENT_STATE,
     VSR_REPLY_TIMEOUT,  /* Local read deadline expired before readiness. */
-    VSR_REPLY_RESTARTED /* The read's min_op belongs to an earlier restart
-                           number and may be gone. */
+    VSR_REPLY_RESTARTED /* Nonzero min_op from an earlier restart not covered
+                           by the local survival report: restart < origin or
+                           min_op > survived. */
 };
 
 enum vsr_reply_flags {
@@ -546,8 +547,9 @@ enum vsr_change_type {
     VSR_STORE_CLIENTS,    /* count/data: completed vsr_client_record[]. */
     VSR_STORE_HARD_STATE, /* count=1, data: vsr_hard_state. */
     VSR_STORE_PUBLISH_CHECKPOINT, /* count=1, data: vsr_checkpoint. */
-    VSR_STORE_RESTORE_CHECKPOINT, /* count=1, data: vsr_checkpoint; reset base. */
-    VSR_STORE_TRIM,               /* Remove prefix < first; no data. */
+    /* first=0; a vsr_checkpoint (count=1), or no checkpoint (count=0, NULL). */
+    VSR_STORE_RESTORE_CHECKPOINT,
+    VSR_STORE_TRIM,    /* Remove prefix < first; no data. */
     VSR_STORE_IDENTITY /* count=1, data: vsr_store_identity; only once. */
 };
 
@@ -570,12 +572,15 @@ struct vsr_change {
  * APPEND/TRUNCATE/TRIM/RESTORE also update the per-client retained-request
  * index. CLIENTS updates latest completed results monotonically by request
  * number; replay of older completed requests must not move that index back.
- * RESTORE replaces the checkpoint/client base and removes entries <= its op;
- * entries above it remain by reference. The same transaction includes
- * HARD_STATE; retained entries need not be resubmitted. The core then compares
- * that retained suffix with the selected history: later transactions truncate
- * any divergent uncommitted tail and append missing entries in bounded batches.
- * RESTORE is not application I/O and cannot discard a known committed suffix.
+ * RESTORE replaces the checkpoint and completed-client table with the base's,
+ * or with no checkpoint and an empty table (base op 0). The log begins at
+ * base op + 1. If this precedes the old beginning, the log is empty there.
+ * Otherwise entries above the base stay and the end is at least base op + 1.
+ * The retained-request index names only that suffix. A RESTORE transaction
+ * also contains HARD_STATE and nothing else, and commits at least the base op.
+ * Commitment may decrease only in such a transaction, and only if
+ * VSR_VIEW_RESTART(view) > VSR_VIEW_RESTART(last_normal_view) in its hard state.
+ * RESTORE does not install or delete an application image.
  */
 struct vsr_store {
     uint64_t sequence;
@@ -602,6 +607,11 @@ enum vsr_read_consistency {
     VSR_READ_CAUSAL        /* Full backup allowed; caller propagates min_op. */
 };
 
+/* For nonzero min_op, the restart number qualifies the position. After role
+ * and state checks, a barrier from the local history proceeds as usual. An
+ * earlier one does so only if restart >= origin and min_op <= survived in the
+ * local report; otherwise it gets VSR_REPLY_RESTARTED. A later one waits as
+ * for an unapplied min_op. Zero min_op ignores the restart number. */
 struct vsr_read_barrier {
     uint64_t min_op;      /* Committed position in this cluster, or zero. */
     uint64_t deadline_ns; /* Absolute TIME domain; NO_DEADLINE disables. */

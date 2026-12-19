@@ -40,9 +40,9 @@ struct group {
     uint64_t now;
     uint64_t number; /* of the last request */
     uint64_t dead;   /* the crashed member, or 0 */
-    bool silent;     /* SENDs to the dead member never complete */
-    uint64_t alone;  /* member whose epoch announcements are late, or 0 */
-    bool voteless;   /* PREPARE_OKs are late */
+    uint32_t policy;
+    bool silent;   /* SENDs to the dead member never complete */
+    bool voteless; /* PREPARE_OKs are late */
 };
 
 static struct vsr_status status(struct mem_node *node)
@@ -94,18 +94,10 @@ static void fail_dead_sends(struct group *group)
     }
 }
 
-/* A live backup that heard the final commit enters the new epoch first, and
- * its START_EPOCH takes the primary along at once, before the wait under test
- * ends. These messages stay queued while the primary must get there alone, and
- * PREPARE_OKs while the boundary must not commit yet. */
-static bool late(const struct group *group, const struct vsr_message *message,
-                 uint64_t to)
+/* The schedule controls when the boundary gets its last vote. */
+static bool late(const struct group *group, const struct vsr_message *message)
 {
-    if (group->voteless && message->type == VSR_MSG_PREPARE_OK)
-        return true;
-    return group->alone != 0 && to == group->alone &&
-           (message->type == VSR_MSG_START_EPOCH ||
-            message->type == VSR_MSG_NEW_EPOCH);
+    return group->voteless && message->type == VSR_MSG_PREPARE_OK;
 }
 
 /* Steps every live node, completes its effects (OK, but SENDs to the dead
@@ -142,7 +134,7 @@ static void drive(struct group *group)
                 progress = true;
                 break;
             }
-            if (late(group, message, to))
+            if (late(group, message))
                 continue;
             if (mem_cluster_deliver(group->cluster, i)) {
                 progress = true;
@@ -255,12 +247,14 @@ static void commands(struct group *group, uint64_t epoch, unsigned count)
     }
 }
 
-static void start(struct group *group, bool silent)
+static void start(struct group *group, bool silent, uint32_t policy)
 {
-    *group = (struct group){.cluster = mem_cluster_create(), .silent = silent};
+    *group = (struct group){
+        .cluster = mem_cluster_create(), .policy = policy, .silent = silent};
     for (uint32_t i = 0; i < MEMBERS; i++) {
         struct vsr_options options = mem_options((uint64_t)i + 1, &membership);
 
+        options.durability = policy;
         CHECK(options.limits.batch_entries < REQUESTS);
         CHECK(options.retry_ns == RETRY);
         group->nodes[i] = mem_cluster_add(group->cluster, &options);
@@ -281,7 +275,7 @@ static void dead_backup(void)
 {
     struct group group;
 
-    start(&group, false);
+    start(&group, false, VSR_DURABLE);
     crash(&group, 3);
     commands(&group, 0, REQUESTS);
     mem_cluster_destroy(group.cluster);
@@ -291,7 +285,7 @@ static void dead_old_primary(void)
 {
     struct group group;
 
-    start(&group, false);
+    start(&group, false, VSR_DURABLE);
     command(&group, 0);
     CHECK(leader(&group) == group.nodes[0]);
     crash(&group, 1);
@@ -309,6 +303,7 @@ static void join(struct group *group)
     struct vsr_options options = mem_options(LEARNER, &membership);
 
     options.start_mode = VSR_START_JOIN;
+    options.durability = group->policy;
     options.join_role = VSR_MEMBER_FULL;
     group->nodes[LEARNER - 1] = mem_cluster_add(group->cluster, &options);
     tick(group);
@@ -345,7 +340,7 @@ static bool sending_to_dead(const struct group *group, struct mem_node *node)
  * up retry_ns later: the primary reports no later deadline while it waits, so
  * a host that sleeps until then brings the TIME that ends the wait
  * (docs/design/decisions/deadline-means-work.md). */
-static void replace_dead_member(bool silent)
+static void replace_dead_member(bool silent, uint32_t policy)
 {
     const struct vsr_member replacement[MEMBERS] = {{1, VSR_MEMBER_FULL, 0},
                                                     {2, VSR_MEMBER_FULL, 0},
@@ -353,7 +348,7 @@ static void replace_dead_member(bool silent)
     const struct vsr_membership next = {1, replacement, MEMBERS, 1};
     struct group group;
 
-    start(&group, silent);
+    start(&group, silent, policy);
     crash(&group, 3);
     commands(&group, 0, REQUESTS);
     join(&group);
@@ -368,7 +363,6 @@ static void replace_dead_member(bool silent)
     const uint64_t number = ++group.number;
 
     CHECK(leader(&group) == primary);
-    group.alone = mem_node_id(primary);
     group.voteless = true;
     submit(primary, number, 0, VSR_REQUEST_RECONFIGURE, &next);
     drive(&group);
@@ -384,12 +378,14 @@ static void replace_dead_member(bool silent)
     const uint64_t committed_at = group.now;
 
     CHECK(status(primary).committed == boundary);
-    CHECK(status(primary).epoch == 0);
+    CHECK(status(primary).epoch == 1);
+    CHECK(status(primary).configuration->phase == VSR_EPOCH_TRANSFERRING);
+    CHECK(status(primary).applied < boundary);
     CHECK(sending_to_dead(&group, primary));
     /* The wait is for the dead member only: the live backup has already been
      * issued the final commit. */
     CHECK(status(group.nodes[1]).committed == boundary);
-    while (status(primary).epoch == 0) {
+    while (status(primary).applied < boundary) {
         CHECK(group.now < committed_at + RETRY);
         if (silent)
             CHECK(mem_node_event(primary, NULL).deadline <=
@@ -400,7 +396,6 @@ static void replace_dead_member(bool silent)
         CHECK(group.now == committed_at + RETRY);
     else
         CHECK(group.now < committed_at + RETRY);
-    group.alone = 0;
 
     for (unsigned round = 0; !replied(primary, number) || !steady(&group, 1) ||
                              !steady(&group, 2) || !steady(&group, 4);
@@ -419,7 +414,9 @@ int main(int argc, char **argv)
     CHECK(argc == 1);
     dead_backup();
     dead_old_primary();
-    replace_dead_member(false);
-    replace_dead_member(true);
+    replace_dead_member(false, VSR_DURABLE);
+    replace_dead_member(true, VSR_DURABLE);
+    replace_dead_member(false, VSR_REPLICATED);
+    replace_dead_member(true, VSR_REPLICATED);
     return 0;
 }

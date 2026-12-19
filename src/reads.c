@@ -18,6 +18,12 @@ enum read_state {
     READ_FENCED
 };
 
+enum read_position {
+    READ_POSITION_COVERED,
+    READ_POSITION_AHEAD,
+    READ_POSITION_LOST
+};
+
 enum read_tag { READ_SEND = VSR_TAG_READ_FIRST, READ_READY, READ_REPLY };
 
 struct read_slot {
@@ -125,6 +131,22 @@ static uint32_t rejection(const struct vsr *v)
 {
     return v->status.state == VSR_STATE_NORMAL ? VSR_REPLY_NOT_PRIMARY
                                                : VSR_REPLY_BUSY;
+}
+
+static enum read_position read_position(const struct vsr_protocol *p,
+                                        const struct vsr_read_barrier *barrier)
+{
+    /* Use the installed history, not the view of a transition. */
+    const uint32_t restart = VSR_VIEW_RESTART(p->last_normal_view);
+    if (barrier->min_op == 0 || barrier->restart == restart) {
+        return READ_POSITION_COVERED;
+    }
+    if (barrier->restart > restart) {
+        return READ_POSITION_AHEAD;
+    }
+    return barrier->restart >= p->origin && barrier->min_op <= p->survived
+               ? READ_POSITION_COVERED
+               : READ_POSITION_LOST;
 }
 
 static bool reject_pending(struct vsr *v, uint32_t reason)
@@ -240,6 +262,9 @@ int vsr_reads_event(struct vsr *v, const struct vsr_event *event,
             (barrier->consistency == VSR_READ_LINEARIZABLE && !primary(v))) {
             slot->state = READ_REJECTED;
             slot->rejection = rejection(v);
+        } else if (read_position(p, barrier) == READ_POSITION_LOST) {
+            slot->state = READ_REJECTED;
+            slot->rejection = VSR_REPLY_RESTARTED;
         }
         return VSR_OK;
     }
@@ -305,6 +330,16 @@ static bool emit_rejection(struct vsr *v, struct read_slot *slot)
 static bool emit_fence(struct vsr *v, struct read_slot *slot, uint32_t index)
 {
     struct vsr_protocol *p = vsr_protocol(v);
+    switch (read_position(p, &slot->barrier)) {
+    case READ_POSITION_LOST:
+        slot->state = READ_REJECTED;
+        slot->rejection = VSR_REPLY_RESTARTED;
+        return true;
+    case READ_POSITION_AHEAD:
+        return false;
+    case READ_POSITION_COVERED:
+        break;
+    }
     if (p->application_busy || v->status.applied < slot->barrier.min_op ||
         v->status.applied < slot->floor) {
         return false;

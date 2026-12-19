@@ -27,6 +27,7 @@ bool vsr_epochs_settling(const struct vsr *v);
  * until memory takes it or a later epoch begins. */
 void vsr_epochs_issued(const struct vsr *v, struct vsr_hard_state *hard);
 void vsr_epochs_committed(struct vsr *v, const struct vsr_entry *entry);
+void vsr_epochs_old_send_complete(struct vsr *v, uint64_t epoch, uint64_t peer);
 bool vsr_epochs_apply_allowed(const struct vsr *v,
                               const struct vsr_entry *entry);
 bool vsr_epochs_ready(const struct vsr *v, uint64_t target);

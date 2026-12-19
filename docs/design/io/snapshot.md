@@ -27,8 +27,8 @@ The manifest bytes that peers see in CHECKPOINT messages and log offers
 are the application's alone: the library finds its own half by the
 snapshot id.
 
-The file's byte layout is in [store-format.md](store-format.md), section
-"Clients file". This doc does not repeat it.
+The file's byte layout is in [store-clients.md](store-clients.md#clients-file).
+This doc does not repeat it.
 
 ## Invariants
 
@@ -596,7 +596,7 @@ checks pass return `RETRY`, base loads return `RETRY`, serves answer
     `dir_slot`, `dir_fd` and `path`, and it alone writes `base_slot`.
   - The store's CLIENT loads read records of the base file by offset
     through `base_slot`.
-- **Format** ([store-format.md](store-format.md), "Clients file"): the
+- **Format** ([store-clients.md](store-clients.md#clients-file)): the
   layout the writer emits and the reader checks. The codec
   ([codec.md](codec.md)) encodes the header, trailer, library request and
   file name, and walks client records.
@@ -696,6 +696,8 @@ status is decided as follows.
     RELEASE;
   - DROP of unknown ids, under a reader, of the base, and under a store
     cold read of the dropped file (`test_drop_cold_read`);
+  - DROP after a lower or empty RESTORE, and recovery on either side of
+    the media boundary (`test_lower_restore_crash`);
   - a DROP held until the media reach its revision, its file served
     meanwhile; one given up when the store stops writing, under a reader
     and under a cold read too; and one of a snapshot taken after that;
