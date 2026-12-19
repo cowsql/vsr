@@ -108,6 +108,9 @@ void mem_node_flush(struct mem_node *node);
  * applied and committed stays, so the oracles still compare it. Call it
  * between mem_node_crash and mem_node_restart; it aborts on a live node. */
 void mem_node_lose_disk(struct mem_node *node);
+/* Gives a crashed node the seed of its later starts. Without one a restart
+ * repeats the seed of the last start. It aborts on a live node. */
+void mem_node_seed(struct mem_node *node, const struct vsr_membership *seed);
 int mem_node_restart(struct mem_node *node, struct vsr_id incarnation);
 uint64_t mem_node_applied(const struct mem_node *node);
 uint64_t mem_node_checksum(const struct mem_node *node);
@@ -120,7 +123,9 @@ size_t mem_node_reads(const struct mem_node *node);
 const struct vsr_read_fence *mem_node_read(const struct mem_node *node,
                                            size_t index);
 /* Checks agreement of all externally executed histories, and exposed core
- * progress against adapter frontiers. Historical execution survives crashes. */
+ * progress against adapter frontiers. Historical execution survives crashes.
+ * A core may report more than its application has applied only while a
+ * SNAPSHOT_INSTALL has run and its completion hasn't been consumed. */
 void mem_cluster_check(const struct mem_cluster *cluster);
 
 #endif /* VSR_TEST_MEMORY_CLUSTER_H */

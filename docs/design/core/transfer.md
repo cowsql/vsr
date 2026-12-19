@@ -2,7 +2,7 @@
 
 Covers: nothing; [transition.md](transition.md) covers the module's files and links this doc.
 Contract: `include/vsr.h`; docs/protocol.md "Preparation and view change", "Restart and persistence", "Checkpoints and immutable offers"; docs/vsr-api.md "Log and checkpoint transfer"
-Tests: `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/transfer_audit.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/view_change_minimum.c`, `tests/integration/view_change_edges.c`, `tests/regression/held_store_deadline.c`, `tests/regression/witness_recovery.c`, `tests/regression/restart_without_refill.c`, `tests/integration/full_log.c`, `tests/regression/handoff_refuses_discovery.c`, `tests/regression/stuck_backup_messages.c`
+Tests: `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/transfer_audit.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/seeded_recovery.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/learner_settles.c`, `tests/regression/view_change_minimum.c`, `tests/integration/view_change_edges.c`, `tests/regression/held_store_deadline.c`, `tests/regression/witness_recovery.c`, `tests/regression/restart_without_refill.c`, `tests/integration/full_log.c`, `tests/regression/handoff_refuses_discovery.c`, `tests/regression/donor_changes_view.c`, `tests/regression/promoted_witness.c`, `tests/regression/stuck_backup_messages.c`, `tests/regression/restart_seed.c`, `tests/regression/check_epoch_in_handoff.c`
 
 ## Purpose
 
@@ -33,7 +33,7 @@ epoch (`ROUND_EPOCH`).
 | Round | Started by | Peer, then on each retry | Goal | Rebuild |
 | --- | --- | --- | --- | --- |
 | catch-up | a PREPARE or COMMIT of a higher view, past the log end (unless for lack of room, [decisions/dropped-entries-are-no-gap](../decisions/dropped-entries-are-no-gap.md)), or received outside NORMAL; a restarted backup or catch-up target | the primary, on every retry | `TARGET_CATCHUP` | no |
-| warm-up | a learner's boot, a boot with no store that cannot recover, `warm_poll`, a restarted warm-up target | the primary, then the current group's full members in turn | `TARGET_WARM` | until `warmed` |
+| warm-up | a learner's boot, a boot with no store that cannot recover, `warm_poll`, a restarted warm-up target, also one that was to settle a debt | the primary, then the current group's full members in turn | `TARGET_WARM` | until `warmed` |
 | epoch | the epoch module, a restarted epoch target | the given peer, then full members of both groups in turn | `TARGET_EPOCH` | yes |
 
 - A catch-up marks the hard state dirty, persisting a VIEW_CHANGE fence:
@@ -46,14 +46,31 @@ epoch (`ROUND_EPOCH`).
   have none.
 - A reply is accepted only while no target is active and the discovery is
   outstanding, as NEW_STATE from the asked peer, with the discovery nonce,
-  no entries, `first = next = 0`, a compatible offer whose view and last
-  normal view are the message's view, and a committed position at or above
-  the floor. A reply from a lower view is dropped. It sets the view and
-  primary and, except in a warm-up or epoch round, whose peers are chosen
-  among full members, needs the reply to come from that primary. It then
-  selects the offer and, outside a warm-up, marks the hard state dirty so
+  no entries, `first = next = 0`, a compatible offer whose view is the
+  message's view, and a committed position at or above the floor. Outside an
+  epoch round the offer's last normal view must be the message's view too, so
+  a sender that isn't NORMAL is refused. A reply from a lower view is dropped.
+  It sets the view and primary and, except in a warm-up round, whose peers are
+  chosen among full members, needs the reply to come from that primary. It
+  then selects the offer and, outside a warm-up, marks the hard state dirty so
   the adopted view is persisted. Any other reply is dropped; the retry
   timer asks again.
+- An epoch round takes the offer of any full member of either group, also of
+  one that is changing view
+  ([decisions/handoff-takes-any-donors-history](../decisions/handoff-takes-any-donors-history.md)).
+  The view it would stand in is the offer's last normal view, and only an offer
+  with a lower one than its own view is dropped. It leaves its own view, which
+  is 0 since it entered the epoch, until it has the whole history (see "State
+  transfer").
+- A witness that the epoch makes a full member needs a donor's checkpoint for the
+  application's state, and it may have trimmed its own log up to an anchor that this
+  donor is behind. It drops an offer whose checkpoint doesn't reach the beginning of
+  its log (`offer_reaches`), and the next retry asks the next full member. An offer
+  without any checkpoint counts only if the witness has no anchor, since a full
+  member trims its log up to what it has published. No offer counts while a TRIM or
+  an anchor from before the epoch is still under way. Whoever it asks takes a
+  checkpoint that reaches (see "Offers and the fetch server")
+  ([decisions/promoted-witness-waits-for-checkpoint](../decisions/promoted-witness-waits-for-checkpoint.md)).
 - **Warming.** A learner is WARMING. `warm_poll` starts a warm-up discovery
   once a heartbeat while it is idle, its hard state safe, and no boot
   restore runs. Until `warmed` is set a warm-up rebuilds: it installs a
@@ -61,7 +78,10 @@ epoch (`ROUND_EPOCH`).
   an epoch transfer or a recovery inside a handoff reaches replay, and when
   boot restore completes. Later warm-ups do not rebuild, and fetch from
   past the learner's committed prefix. A completed warm-up leaves the
-  replica WARMING with no round.
+  replica WARMING with no round. While the learner owes a quorum recovery, every
+  other idle heartbeat starts a round that asks the whole group instead. Its warm-up
+  comes from the primary's offer and can settle the debt
+  ([recovery.md](recovery.md) "Settling a learner's debt").
 - **No store, later seed.** If the seed names an epoch above zero,
   `vsr_transition_boot_missing` starts a warm-up with
   `uninitialized_hint`. Discovery then runs without a safe hard state, and
@@ -69,8 +89,27 @@ epoch (`ROUND_EPOCH`).
   the offered epoch as TRANSFERRING and the offered view, with last normal
   view zero, and only then marks its identity and hard state for writing.
   A replica started with RECOVER that is a member of that epoch then
-  begins a quorum recovery there instead of transferring. One that isn't
-  goes on warming up, still owing the recovery.
+  begins a quorum recovery there instead of transferring, and tells the epoch
+  module (`vsr_epochs_discovered`), which installs the epoch. One that isn't
+  goes on warming up, and owes the recovery until it settles it.
+
+### The question to the seed
+
+A replica whose epoch is older than its seed's asks the seed's members for the way to
+the group
+([decisions/restarted-replica-asks-its-seed](../decisions/restarted-replica-asks-its-seed.md)).
+`seed_poll` sends the GET_STATE of a discovery, at once when the replica has a clock and
+then every `retry_ns` (`seed_at`), to each member of the seed but itself in turn
+(`seed_cursor`). Like a discovery it needs a safe hard state and a free SEND, and it
+doesn't ask while STARTING, when the answer would be dropped (`asks_seed`).
+
+It belongs to no round, and no round's end touches it. The answer it is after is the
+NEW_EPOCH of a member in a later epoch, which the epoch module takes from any member of
+the seed ([epochs.md](epochs.md) invariant 1). A member of the replica's own epoch
+answers with an offer instead. The question's nonce is kept nowhere, so that offer
+matches neither a discovery nor a target and is dropped. To that member the question is
+a discovery like any other, so it may take a checkpoint for a full member that asks
+([checkpoint.md](checkpoint.md) "Capture").
 
 ### State transfer
 
@@ -84,7 +123,7 @@ epoch (`ROUND_EPOCH`).
 | fetch | the previous store safe; one fetch or load at a time | requests the next chunk if it may fit; at the selected log end truncates any longer local tail, then sets the target commitment and turns replay on | compare, or replay |
 | compare | an outstanding comparison load | compares the chunk with the local log | append |
 | append | the previous store safe | stores the chunk from its first differing entry, as far as there is room | fetch |
-| replay | hard state safe, the selected log stable, the floor stable, application, results and checkpoint idle, a full member's application and stored client results through `applied_needed`, and its checkpoint when it is short of room | persists NORMAL with `last_normal_view = view`, or ends a warm-up or handoff | normal, or none |
+| replay | hard state safe, the selected log stable, the floor stable, application, results and checkpoint idle, no later epoch's descriptor waiting for its fence, a full member's replay (`replayed`, below), and its checkpoint when it is short of room | persists NORMAL with `last_normal_view = view`, or ends a warm-up or handoff; an epoch transfer then takes the offer's last normal view and its primary, and marks the hard state dirty | normal, or none |
 | normal | that store safe | ends the round, releasing the best and local offers; marks START_VIEW (primary) or PREPARE_OK (others) pending; turns replay off; calls `vsr_protocol_normal`, which doesn't enter NORMAL while a later epoch's descriptor waits for its fence ([epochs.md](epochs.md) invariant 3) | none |
 
 **Snapshot.** The target adopts the offer's checkpoint when it is
@@ -107,23 +146,28 @@ known by its op, view and epoch, whatever epoch the replica is in now
   prefix from its own log. It must not depend on the image, whose only copy
   may have been lost with its owner
   (decisions/witness-recovers-after-full-members).
-- A recovery of a full member in a STEADY epoch that holds that entry goes back to
-  its own checkpoint instead of the offered newer one, or to genesis if it has
-  none, and replays its own log (`keeps_history`). It needs that checkpoint's
-  image held and on media, or a log that begins at op 1
-  (`vsr_checkpoint_rebuilds`). So it issues no RESTORE, which would drop the
-  client records of results that the log holds
+- A recovery of a full member that holds that entry goes back to its own
+  checkpoint instead of the offered newer one, or to genesis if it has none, and
+  replays its own log (`keeps_history`). It needs that checkpoint's image held
+  and on media, or a log that begins at op 1 (`vsr_checkpoint_rebuilds`). So it
+  issues no RESTORE, which would drop the client records of results that the log
+  holds. A further round takes the newer one after all if a CHECK_EPOCH holds the
+  application (`held`): the round before lacked the room to end
   ([decisions/replay-keeps-stored-results](../decisions/replay-keeps-stored-results.md)).
 - A rebuilding target installs nothing on an application that already runs on
   from the replica's own checkpoint, or from genesis, and has reached what it
   would install (`application_ahead`). That holds in a further round of the same
   recovery, warm-up or epoch transfer (`rebuilt`), and in a recovery that may keep
-  its own history as above. The first round of a handoff installs.
+  its own history as above. The first round of an epoch transfer installs.
 - On a full member, a newer local checkpoint at or below the selected
   committed position replaces an older or absent selected one.
 - In an epoch transfer or a recovery, a replica that is a full member of
   the current group adopts as a full member, so a promoted witness rebuilds
-  application state.
+  application state. What it selected reaches its log, so the RESTORE leaves no gap.
+
+The phase waits while a STEADY record isn't taken into memory
+(`vsr_epochs_settling`): the role that the adoption would leave the replica in is
+about to change.
 
 `vsr_checkpoint_adopt` returning AGAIN waits; an error, or a failed
 adoption seen once the module is idle, restarts selection. The fetch
@@ -140,7 +184,8 @@ source is the replica itself (the primary selected its own offer) it loads
 the range from its own store instead, with no retry timer. An epoch or
 warm-up transfer from another replica gives its source up when
 `TARGET_PATIENCE` (3) fetches in a row expire unanswered, and restarts
-selection: an epoch transfer asks the next full member of either group, a
+selection: an epoch transfer asks the next full member of either group, or ends
+with the history it has (see "Restarting selection"); a
 warm-up asks the primary again and then rotates on its retries. Other
 transfers keep their source. STATE_UNAVAILABLE restarts selection. A reply
 that fails invariant 5 of [transition.md](transition.md) goes on to
@@ -190,8 +235,11 @@ With nothing more to replay or to capture and still no room, the phase waits
 `retry_ns` (`room_at`) and restarts selection: the next offer tells how much more
 the source has committed. A primary target waits on for its election timer. One
 entry can stop the replay, a CHECK_EPOCH of an epoch that isn't STEADY here
-([epochs.md](epochs.md)). In a handoff the next round then finds a newer
-checkpoint of a donor and adopts it.
+([epochs.md](epochs.md)). In a handoff, an epoch transfer ends here with the
+replica's own history if that is enough (see "Restarting selection"), and the
+entry is applied once the epoch is STEADY. Otherwise, as in a recovery, the rounds
+go on until one finds a newer checkpoint of a donor, past that entry, and adopts
+it.
 
 With nothing to apply or capture either, the log holds only uncommitted
 entries. Between two chunks, with nothing out, the replica stores that tail
@@ -201,6 +249,16 @@ the fetch lacks. A crash between a TRUNCATE that went alone and the end of that
 move loses the reason for it. So the first move after a start needs no other one
 than this lack of room (`vsr_transition_starves`), and it stores the whole tail
 again.
+
+**Replay.** A full member's replay is over once it has applied every committed
+entry that it may, through `applied_limit` ([recovery.md](recovery.md) "Boot
+restore"), and stored the results. Inside a handoff, while the epoch's phase here
+isn't STEADY, it is over at the boundary if that is lower: a CHECK_EPOCH of the
+epoch past it waits for STEADY, which needs the transfer to have ended. Commit
+notification has then also reached `applied_limit`, so a later boundary among the
+rest has been met first. `end_replay` records the commitment as `replay_through`,
+and the entries up to there are applied afterwards, with the replay flag
+([requests.md](requests.md) "Application and results").
 
 **The election timer.** A catch-up and a backup's transfer after START_VIEW
 follow a primary that may be healthy, so progress renews their election
@@ -230,6 +288,19 @@ the target: the next view for a primary target, a new recovery for a
 recovery target, a catch-up discovery at the primary for a backup or
 catch-up target, a warm-up for a warm-up target, or the epoch transfer at
 the next donor.
+
+Each epoch transfer starts with a committed floor of the boundary and what the
+replica's own log knows to be committed. What an earlier donor said doesn't
+count any more: it may be gone, and the one left may know less.
+
+An epoch transfer that gives its donor up asks no other if the replica's own
+history is enough (`installs_own_history`). The fetch phase has been reached, so
+the checkpoint is installed. The log is committed and stored through the
+boundary, and the replica holds the full role if the epoch makes it full. The
+round then ends like one that has the whole history, with its replay (see
+"State transfer"), and the epoch module, which waits in `EPOCH_CATCHUP`, installs
+that history in view 0. A member that owes a quorum recovery goes on asking. With
+`f = 0` it may have voted in the epoch, so it needs a donor's whole log.
 
 But for the next view, which is another member's turn and starts at once, the
 new round asks nobody before `retry_ns` has passed (`pause_round`). What refused
@@ -269,8 +340,10 @@ The fetch server (`receive_fetch`, `server_poll`):
    nonce) is dropped. With no free slot, or no offer to give, the request is
    consumed and dropped; the fetching replica asks again after `retry_ns`
    ([decisions/messages-dropped-not-refused](../decisions/messages-dropped-not-refused.md)).
-2. A RECOVERING replica drops discovery requests. A discovery gets the
-   current offer. A range request gets its named revision if live and the
+2. A discovery from a peer that the group names full may make this replica take a
+   checkpoint (`vsr_checkpoint_ask`, [checkpoint.md](checkpoint.md) "Capture"). It
+   gets the current offer at once all the same, and a later one brings the new
+   checkpoint. A RECOVERING replica makes no offer for a discovery. A range request gets its named revision if live and the
    range lies inside it; otherwise STATE_UNAVAILABLE with the current offer.
 3. A nonempty range is loaded from the offer's revision, bounded by the
    request's byte limit less the manifest, its entry limit, and the free
@@ -304,9 +377,10 @@ The fetch server (`receive_fetch`, `server_poll`):
   A tail it can't read doesn't move: its LOAD stays out, and the member
   stands aside
   ([decisions/stuck-disk-stands-aside](../decisions/stuck-disk-stands-aside.md)).
-- A promoted witness rebuilds from its donor's checkpoint even when its own
-  anchor is newer and its log no longer reaches back to the donor's
-  ([open/promoted-witness-restores-older-checkpoint](../open/promoted-witness-restores-older-checkpoint.md)).
+- A promoted witness whose donors are all behind its log waits for one of them to
+  take a checkpoint. A donor that lacks the memory defers it
+  ([decisions/capture-deferral-under-pressure](../decisions/capture-deferral-under-pressure.md)),
+  and the witness waits as long.
 - One target, one discovery peer and one redirect at a time; up to
   `limits.transfers` offers and server slots. A catch-up asks only the
   primary it learned; only epoch and warm-up transfers change donors.

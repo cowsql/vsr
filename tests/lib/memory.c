@@ -784,6 +784,9 @@ static int apply_change(const struct mem_store *store,
     case VSR_STORE_CLIENTS:
         return update_clients(revision, change->data, change->count);
     case VSR_STORE_HARD_STATE: {
+        static const unsigned progress[] = {[VSR_EPOCH_TRANSFERRING] = 0,
+                                            [VSR_EPOCH_INSTALLED] = 1,
+                                            [VSR_EPOCH_STEADY] = 2};
         const struct vsr_hard_state *hard = change->data;
         if (change->count != 1 || hard->committed < recovered->hard.committed ||
             hard->last_normal_view > hard->view || hard->epoch == NULL ||
@@ -794,11 +797,15 @@ static int apply_change(const struct mem_store *store,
             if (hard->epoch->current->epoch < old->current->epoch)
                 return VSR_IO_CORRUPT;
             /* Within an epoch the view falls only in a RECOVERING record, and
-             * not below a view the member was NORMAL in. */
+             * not below a view the member was NORMAL in. The phase never goes
+             * back, and STEADY settles the role. */
             if (hard->epoch->current->epoch == old->current->epoch &&
                 ((hard->view < recovered->hard.view &&
                   hard->state != VSR_HARD_RECOVERING) ||
                  hard->view < recovered->hard.last_normal_view ||
+                 progress[hard->epoch->phase] < progress[old->phase] ||
+                 (old->phase == VSR_EPOCH_STEADY &&
+                  hard->role != recovered->hard.role) ||
                  !membership_equal(old->current, hard->epoch->current) ||
                  old->boundary != hard->epoch->boundary ||
                  ((old->previous == NULL) != (hard->epoch->previous == NULL)) ||

@@ -2,7 +2,7 @@
 
 Covers: `src/protocol.c`, `src/protocol.h`
 Contract: `include/vsr.h`; docs/design/model.md "Replication and recovery", "Storage and application state", "Client and read semantics", "Memory, scheduling, and failure"; docs/protocol.md "Authority and quorums", "Preparation and view change", "Restart and persistence"; docs/vsr-api.md "Driving the core", "Requests, replies, and reads", "Indexed storage"
-Tests: `tests/unit/inline_members.c`, `tests/integration/replication.c`, `tests/integration/normal_contract.c`, `tests/integration/clients.c`, `tests/integration/room.c`, `tests/integration/failures.c`, `tests/integration/lifecycle.c`, `tests/regression/lagging_reload.c`, `tests/regression/load_across_epochs.c`, `tests/regression/pressure_reload.c`, `tests/regression/trim_resend.c`, `tests/regression/reply_restore.c`, `tests/regression/restore_client_load.c`, `tests/regression/matching_retry_after_eviction.c`, `tests/regression/covered_request_route.c`, `tests/regression/limit_from_deposed_primary.c`, `tests/regression/view_change_minimum.c`, `tests/regression/dead_backup_apply.c`, `tests/regression/stuck_backup_messages.c`, `tests/regression/waiting_status.c`, `tests/regression/stuck_disk.c`, `tests/regression/primary_store_bytes.c`, `tests/fuzzy/cluster.c`
+Tests: `tests/unit/inline_members.c`, `tests/integration/replication.c`, `tests/integration/normal_contract.c`, `tests/integration/clients.c`, `tests/integration/room.c`, `tests/integration/failures.c`, `tests/integration/lifecycle.c`, `tests/regression/lagging_reload.c`, `tests/regression/load_across_epochs.c`, `tests/regression/pressure_reload.c`, `tests/regression/trim_resend.c`, `tests/regression/reply_restore.c`, `tests/regression/restore_client_load.c`, `tests/regression/matching_retry_after_eviction.c`, `tests/regression/covered_request_route.c`, `tests/regression/limit_from_deposed_primary.c`, `tests/regression/view_change_minimum.c`, `tests/regression/dead_backup_apply.c`, `tests/regression/stuck_backup_messages.c`, `tests/regression/waiting_status.c`, `tests/regression/stuck_disk.c`, `tests/regression/primary_store_bytes.c`, `tests/regression/hard_state_continues.c`, `tests/fuzzy/cluster.c`
 
 ## Purpose
 
@@ -458,8 +458,8 @@ completion once the replica is RETIRED.
   persist it, `vsr_protocol_history_changed`, `vsr_protocol_configuration`,
   `vsr_protocol_available_bytes`, `vsr_protocol_nonce`,
   `vsr_protocol_ready`, `vsr_protocol_cut` and `vsr_protocol_emit`, and writes the frontiers,
-  `hard_sequence`, `hard_dirty`, `identity_pending`, `proposed_boundary` and
-  `replay` directly. When it discards a log suffix it also moves each WAIT
+  `hard_sequence`, `hard_dirty`, `identity_pending`, `proposed_boundary`,
+  `replay` and `replay_through` directly. When it discards a log suffix it also moves each WAIT
   route at or beyond it to REPLY with NOT_PRIMARY. It owns boot from the
   RECOVER step (`vsr_extension_boot_loaded`, `_boot_missing`) and gates
   application with `vsr_extension_apply_ready`.
@@ -477,7 +477,9 @@ completion once the replica is RETIRED.
   `vsr_protocol_configuration`, persists epoch records through
   `vsr_protocol_hard` and `vsr_protocol_store`, sends through
   `vsr_protocol_emit`, and calls `vsr_protocol_normal` when a member
-  finishes installing an epoch. It also writes the epoch's phase, the
+  finishes installing an epoch. `vsr_protocol_hard` asks it and the transition
+  module what they have issued that memory doesn't have yet
+  (`vsr_epochs_issued`, `vsr_transition_issued`). It also writes the epoch's phase, the
   previous membership, `last_normal_view`, `hard_sequence`, `hard_dirty` and
   `replay` directly. It receives commit notifications, vetoes
   application per entry (`vsr_extension_apply_allowed`), answers
@@ -598,6 +600,9 @@ commitment is inconsistent storage.
 - `tests/regression/primary_store_bytes.c`: a primary that takes more than
   `message_bytes` of commands at once stores them in STOREs of at most
   `message_bytes` of APPEND payload, the first before its batch delay ends.
+- `tests/regression/hard_state_continues.c`: no hard state undoes a change that
+  an earlier one stored and memory doesn't have yet ([log.md](log.md) "Hard
+  state").
 - `tests/fuzzy/cluster.c`: seeded and fuzzed clusters under faults, with the
   memory host's convergence and storage oracles.
 

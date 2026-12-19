@@ -45,7 +45,8 @@ noinst_HEADERS = tests/lib/check.h
 
 UNIT_TESTS = tests/unit/checked tests/unit/objects tests/unit/random tests/unit/memory \
   tests/unit/validate tests/unit/runtime tests/unit/reads tests/unit/memory_watch
-UNIT_TESTS += tests/unit/descriptors tests/unit/layout tests/unit/inline_members
+UNIT_TESTS += tests/unit/descriptors tests/unit/layout tests/unit/inline_members \
+  tests/unit/memory_cluster
 UNIT_TESTS += tests/unit/crc32c tests/unit/cursor tests/unit/codec \
   tests/unit/pool tests/unit/slots tests/unit/deadline tests/unit/client \
   tests/unit/uring_translate tests/unit/sim_world tests/unit/engine_tables \
@@ -75,13 +76,17 @@ REGRESSION_TESTS = tests/regression/trim_resend \
   tests/regression/anchor_behind_applied tests/regression/reply_restore \
   tests/regression/restore_client_load \
   tests/regression/next_epoch_before_steady \
+  tests/regression/stranded_handoff tests/regression/skipped_removal \
+  tests/regression/restart_seed \
   tests/regression/recovery_into_handoff tests/regression/view_change_minimum \
   tests/regression/lagging_reload tests/regression/load_across_epochs \
+  tests/regression/check_epoch_in_handoff \
   tests/regression/dead_backup_apply \
   tests/regression/held_store_deadline tests/regression/compare_load_order \
   tests/regression/late_vote tests/regression/recovery_before_boundary \
   tests/regression/admitted_recovery tests/regression/witness_recovery \
   tests/regression/handoff_refuses_discovery \
+  tests/regression/donor_changes_view tests/regression/promoted_witness \
   tests/regression/stuck_backup_messages \
   tests/regression/witness_stale_anchor \
   tests/regression/restart_without_refill tests/regression/called_view \
@@ -91,8 +96,11 @@ REGRESSION_TESTS = tests/regression/trim_resend \
   tests/regression/covered_request_route \
   tests/regression/limit_from_deposed_primary \
   tests/regression/fence_before_normal tests/regression/called_catchup \
+  tests/regression/hard_state_continues \
   tests/regression/recovery_below_view \
-  tests/regression/commit_before_start_view
+  tests/regression/commit_before_start_view \
+  tests/regression/seeded_recovery tests/regression/demoted_before_installed \
+  tests/regression/learner_settles
 FUZZY_TESTS = tests/fuzzy/cluster tests/fuzzy/cluster_extended \
   tests/fuzzy/cluster_late_votes tests/fuzzy/cluster_late_membership \
   tests/fuzzy/cluster_room tests/fuzzy/iocluster
@@ -126,6 +134,10 @@ tests_unit_inline_members_SOURCES = tests/unit/inline_members.c \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
 tests_unit_inline_members_LDADD = $(LIBVSR)
+tests_unit_memory_cluster_SOURCES = tests/unit/memory_cluster.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_unit_memory_cluster_LDADD = $(LIBVSR)
 tests_unit_crc32c_SOURCES = tests/unit/crc32c.c tests/lib/random.c tests/lib/random.h
 tests_unit_crc32c_LDADD = $(LIBVSR)
 tests_unit_cursor_SOURCES = tests/unit/cursor.c
@@ -323,6 +335,11 @@ tests_regression_load_across_epochs_SOURCES = \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
 tests_regression_load_across_epochs_LDADD = $(LIBVSR)
+tests_regression_check_epoch_in_handoff_SOURCES = \
+  tests/regression/check_epoch_in_handoff.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_check_epoch_in_handoff_LDADD = $(LIBVSR)
 tests_regression_anchor_behind_applied_SOURCES = \
   tests/regression/anchor_behind_applied.c \
   tests/lib/memory.c tests/lib/memory.h \
@@ -383,6 +400,16 @@ tests_regression_admitted_recovery_SOURCES = \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
 tests_regression_admitted_recovery_LDADD = $(LIBVSR)
+tests_regression_seeded_recovery_SOURCES = \
+  tests/regression/seeded_recovery.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_seeded_recovery_LDADD = $(LIBVSR)
+tests_regression_demoted_before_installed_SOURCES = \
+  tests/regression/demoted_before_installed.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_demoted_before_installed_LDADD = $(LIBVSR)
 tests_regression_witness_recovery_SOURCES = \
   tests/regression/witness_recovery.c \
   tests/lib/memory.c tests/lib/memory.h \
@@ -403,11 +430,31 @@ tests_regression_next_epoch_before_steady_SOURCES = \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
 tests_regression_next_epoch_before_steady_LDADD = $(LIBVSR)
+tests_regression_stranded_handoff_SOURCES = \
+  tests/regression/stranded_handoff.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_stranded_handoff_LDADD = $(LIBVSR)
+tests_regression_skipped_removal_SOURCES = \
+  tests/regression/skipped_removal.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_skipped_removal_LDADD = $(LIBVSR)
+tests_regression_restart_seed_SOURCES = \
+  tests/regression/restart_seed.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_restart_seed_LDADD = $(LIBVSR)
 tests_regression_fence_before_normal_SOURCES = \
   tests/regression/fence_before_normal.c \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
 tests_regression_fence_before_normal_LDADD = $(LIBVSR)
+tests_regression_hard_state_continues_SOURCES = \
+  tests/regression/hard_state_continues.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_hard_state_continues_LDADD = $(LIBVSR)
 tests_regression_boundary_from_view_change_SOURCES = \
   tests/regression/boundary_from_view_change.c \
   tests/lib/memory.c tests/lib/memory.h \
@@ -417,6 +464,10 @@ tests_regression_learner_restart_SOURCES = tests/regression/learner_restart.c \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
 tests_regression_learner_restart_LDADD = $(LIBVSR)
+tests_regression_learner_settles_SOURCES = tests/regression/learner_settles.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_learner_settles_LDADD = $(LIBVSR)
 tests_regression_learner_follows_SOURCES = tests/regression/learner_follows.c \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
@@ -451,6 +502,16 @@ tests_regression_handoff_refuses_discovery_SOURCES = \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
 tests_regression_handoff_refuses_discovery_LDADD = $(LIBVSR)
+tests_regression_donor_changes_view_SOURCES = \
+  tests/regression/donor_changes_view.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_donor_changes_view_LDADD = $(LIBVSR)
+tests_regression_promoted_witness_SOURCES = \
+  tests/regression/promoted_witness.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_promoted_witness_LDADD = $(LIBVSR)
 tests_regression_primary_store_bytes_SOURCES = \
   tests/regression/primary_store_bytes.c \
   tests/lib/memory.c tests/lib/memory.h \
@@ -480,12 +541,11 @@ tests_fuzzy_cluster_late_votes_SOURCES = $(tests_fuzzy_cluster_SOURCES)
 tests_fuzzy_cluster_late_votes_CPPFLAGS = $(AM_CPPFLAGS) \
   -DCLUSTER_DEFAULT_COUNT=16 -DCLUSTER_DEFAULT_PROFILE=128
 tests_fuzzy_cluster_late_votes_LDADD = $(LIBVSR)
-# Two seeds of 32+128 in a row that reach no open problem; 2421 and 2424, on
-# either side, reach open problems. Seed 2422 fails if an admitted member that
-# lost its disk may forget that it owes a recovery.
+# Two seeds of 32+128 in a row. Seed 3 fails if a member that lost its disk may
+# forget that it owes a recovery.
 tests_fuzzy_cluster_late_membership_SOURCES = $(tests_fuzzy_cluster_SOURCES)
 tests_fuzzy_cluster_late_membership_CPPFLAGS = $(AM_CPPFLAGS) \
-  -DCLUSTER_DEFAULT_SEED=2422 -DCLUSTER_DEFAULT_COUNT=2 \
+  -DCLUSTER_DEFAULT_SEED=3 -DCLUSTER_DEFAULT_COUNT=2 \
   -DCLUSTER_DEFAULT_PROFILE=160
 tests_fuzzy_cluster_late_membership_LDADD = $(LIBVSR)
 # 16 seeds of 1+4+8+16+64+256+512: the wider union, short of room.
@@ -496,9 +556,8 @@ tests_fuzzy_cluster_room_LDADD = $(LIBVSR)
 # The seeded I/O scheduler (docs/design/iocluster.md): one file per family of
 # faults behind iocluster.h, and one of client programs that run
 # tests/lib/kv_application and check it with tests/lib/linearize. Without
-# arguments, seeds 3, 11 and 12 of profiles 2 and 260 (4 and 256), seeds 3, 13
-# and 15 of 1983 (every flag), and seeds 4, 11 and 12 of 36 (4 and 32), 200
-# actions each.
+# arguments, seeds 3, 11 and 12 of profiles 2 and 260 (4 and 256), of 1983
+# (every flag) and of 36 (4 and 32), 200 actions each.
 tests_fuzzy_iocluster_SOURCES = tests/fuzzy/iocluster.c \
   tests/fuzzy/iocluster.h tests/fuzzy/iocluster_network.c \
   tests/fuzzy/iocluster_harsh.c tests/fuzzy/iocluster_disks.c \

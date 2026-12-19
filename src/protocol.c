@@ -241,6 +241,10 @@ void vsr_protocol_hard(struct vsr *v, struct vsr_hard_state *h)
                                  v->status.role,
                                  vsr_transition_recovery_owed(v),
                                  0};
+    /* What memory doesn't have yet of the records already issued: without it
+     * this one would undo them (decisions/hard-state-continues-the-last). */
+    vsr_transition_issued(v, h);
+    vsr_epochs_issued(v, h);
 }
 
 struct vsr_log_slot *vsr_protocol_log_find(const struct vsr *v, uint64_t op)
@@ -1495,12 +1499,12 @@ static bool network_poll(struct vsr *v, bool boundary)
 static bool apply_poll(struct vsr *v)
 {
     struct vsr_protocol *p = vsr_protocol(v);
+    const uint64_t first = v->status.applied + 1;
+    const bool replay = p->replay || first <= p->replay_through;
     if (p->application_busy || p->results_pending ||
-        v->status.role != VSR_MEMBER_FULL ||
-        v->status.applied >= p->stable_commit ||
-        (p->boot != BOOT_READY && !p->replay))
+        v->status.role != VSR_MEMBER_FULL || first > p->stable_commit ||
+        (p->boot != BOOT_READY && !replay))
         return false;
-    uint64_t first = v->status.applied + 1;
     /* A transition that forbids application must not load entries it cannot
      * use: the pinned cache entry would only be evicted under input pressure
      * and reloaded here, starving the input that ends the transition. */
@@ -1519,6 +1523,7 @@ static bool apply_poll(struct vsr *v)
     for (uint64_t n = first; n <= p->stable_commit && count < maximum; ++n) {
         struct vsr_log_slot *s = vsr_protocol_log_find(v, n);
         if (s == NULL || n > p->notified_commit ||
+            (replay && !p->replay && n > p->replay_through) ||
             !vsr_extension_apply_allowed(v, &s->entry))
             break;
         p->batch[count++] = s->entry;
@@ -1540,7 +1545,7 @@ static bool apply_poll(struct vsr *v)
         }
     }
     struct vsr_apply apply = {
-        {p->batch, count, 0}, first + count - 1, p->replay ? 1u : 0u, 0};
+        {p->batch, count, 0}, first + count - 1, replay ? 1u : 0u, 0};
     if (vsr_operation_copy(op, &apply) != VSR_OK) {
         vsr_operation_abort(v, op);
         vsr_fail(v, VSR_FAILURE_INVARIANT, NULL, VSR_IO_OK);

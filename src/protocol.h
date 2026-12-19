@@ -126,6 +126,9 @@ struct vsr_protocol {
     uint64_t clients_stored;
     uint64_t clients_sequence;
     uint64_t applied_view;
+    /* The commitment that the last transfer or restart ended with. What is
+     * applied through there belongs to its replay, though replay is off. */
+    uint64_t replay_through;
     uint64_t nonce_counter;
     uint64_t reclaim_sequence;
     uint64_t reclaimed_sequence;
@@ -223,6 +226,9 @@ bool vsr_protocol_emit(struct vsr *v, uint32_t type, uint64_t arg, uint64_t tag,
                        uint64_t completion_bytes);
 bool vsr_protocol_send(struct vsr *v, uint64_t peer, uint32_t type,
                        uint64_t number, const void *body, uint32_t lease);
+/* Every hard state is built here: memory, and what is issued and not yet taken
+ * into memory. Its epoch may aim into a module's state, so hand it to a STORE,
+ * which copies it, before anything changes. */
 void vsr_protocol_hard(struct vsr *v, struct vsr_hard_state *hard);
 void vsr_protocol_configuration(struct vsr *v, const struct vsr_epoch *epoch);
 /* Invalidate client indexes and in-flight route reads after history rebasing. */

@@ -291,7 +291,10 @@ run on every action of every scheduler run and of every test over
 | Message loss, duplication, reordering | Covered | Scheduler, every profile (`drop`, `duplicate`, `deliver` actions) |
 | Partitions | Covered | Scheduler flag `4` |
 | Concurrent view changes and recovery; recovery during view change | Covered | Scheduler flag `8` (crashes in VIEW_CHANGE, RECOVERING, TRANSITIONING, up to `f` down) and `128` (votes and calls that outlive their sender's state); `view_change_edges` (`recovering_primary`, `restart_while_recovering`, `skew_and_interrupt`); `transitions`; regressions `review_epoch_recovery_vote`, `epoch_announcement_recovery`, `late_vote` (votes and calls of runs that lost their state), `recovery_below_view` (a recovery below the view that the member stored), `recovery_before_boundary` (recovery of a log that ends in a RECONFIGURE, undecided or committed) |
-| Restart without state of a replica that a RECONFIGURE admitted | Covered | Regression `admitted_recovery` (both policies, an outdated replicated store, a second restart, epochs in between, a crash after each effect of the handoff). With flags `32` and `128` the scheduler reaches it, and in about one seed in 30 of profile 160 the debt changes the schedule; without it, seed 2422 fails S3 |
+| Restart without state of a replica that a RECONFIGURE admitted | Covered | Regression `admitted_recovery` (both policies, an outdated replicated store, a second restart, epochs in between, a crash after each effect of the handoff). With flags `32` and `128` the scheduler reaches it: without the debt, seed 3 of profile 160 fails S3 |
+| Restart of a replica whose known members have all retired | Covered | Regression `restart_seed` (a learner, one that missed an epoch and is named by a group that tolerates it, a member that stayed and one left out, from NORMAL, VIEW_CHANGE and RECOVERING records); the scheduler restarts with the group it knows as the seed, and seed 27 of profile 160 fails S6 without the question to the seed |
+| Restart without state of a learner that never voted | Covered | Regression `learner_settles` (both policies: it settles the recovery it owes before it is admitted, and not under a RECONFIGURE or with too few answers); `iocluster` with membership changes and crashes reaches it, in its default seeds 3 and 11 of profile 36 among others, but both pass without it too |
+| Restart without state of a member whose seed names it | Covered | Regression `seeded_recovery` (both policies, a second loss, `f = 0`); `iocluster` with membership changes and crashes reaches it |
 | A witness that loses its state while only the primary holds the committed prefix | Covered | Regression `witness_recovery` (both policies; three members and five, a demoted member, a lost image); scheduler seed 6453 of profile 128, which fails S6 without the wait |
 | Crash injection at transaction and checkpoint boundaries | Covered | `lifecycle` `append_crashes` (crash before the STORE executes, after it is readable but unacknowledged, after it is durable but unacknowledged) and `snapshot_crashes` (four stages around CAPTURE and SNAPSHOT_SYNC); scheduler crashes at any action, with the host discarding non-durable revisions and snapshots (`mem_store_crash`); on real stores, `integration/crash_points` (a crash at every record of a cluster of one, in each durability and sync mode, of a member's FETCH, and of its start over damaged files or strays, losing the writes and names no fsync covers) |
 | Reordered effect completions | Covered | Scheduler separates `execute` from `complete` and picks effects at random; `normal_contract` `reversed_stores` |
@@ -300,7 +303,7 @@ run on every action of every scheduler run and of every test over
 | Stale read rounds and read probes | Covered | Scheduler flag `64` with oracles H4 and S4; `reads` (`quorum_and_application_fence`, `backup_causal_and_deadline`) |
 | I/O faults | Covered | Scheduler flag `16`; `lifecycle` `failure_matrix` (every operation with every status); `failures`; `checkpoints` `capture_retry_and_stop`, `failed_snapshot_sync_fences` and the `lost_` tests (a SNAPSHOT_SYNC that ends RETRY) |
 | Disjoint epoch handoff | Covered | `epochs` `disjoint`; `walkthroughs/epochs`; scheduler flag `32` (disjoint successor of warmed learners) |
-| Witness promotion and demotion | Covered | `epochs` `promotion` and `same_members` (the demoted member keeps its donor image and executes nothing as a witness); `checkpoints` `demoted_donor_drops_and_returns`; scheduler flag `32` role swap |
+| Witness promotion and demotion | Covered | `promoted_witness` (donors behind the witness's own log, with each kind of transfer); `epochs` `promotion` and `same_members` (the demoted member keeps its donor image and executes nothing as a witness); `checkpoints` `demoted_donor_drops_and_returns`; regression `demoted_before_installed` (a witness demoted or removed before its promotion is installed); scheduler flag `32` role swap |
 | Demotion during disjoint handoff | Partially | Separate proposals only (open/test-demotion-in-disjoint-handoff) |
 | Duplicate CHECK_EPOCH requests across redirects | Covered | Scheduler flag `32` (`CHECK_EPOCH` resubmitted with the same identity through redirects, oracle S5); `epochs` `same_members`; `clients` `routing` |
 | Cache eviction | Covered | `client_cache_entries = 1` in `replication`, `normal_contract`, `epochs`, `clients`, `capture`, `checkpoints`, `failures`; scheduler varies client and log cache sizes; `offers` `eviction`; regressions `pressure_reload`, `lagging_reload`, `matching_retry_after_eviction` |
@@ -355,10 +358,8 @@ These are the campaigns to choose from, run from a build directory:
 A failing seed becomes a regression test. Until one fixes it, it is an open
 record (`docs/design/README.md` "Open problems").
 
-Flags `32` and `128` together are not in the table: about two fifths of
-their seeds at profile 160, and a quarter at 255, reach open problems of the epoch
-handoff, whose records name a replay. Nearly all of those are groups that
-don't converge once the faults cease, so the steps before them are checked.
+Flags `32` and `128` together are not in the table. Seeds 1 to 40 at profile 160 pass,
+600 steps each, which says nothing of other seeds.
 
 ## Edges
 

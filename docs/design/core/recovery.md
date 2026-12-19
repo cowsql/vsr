@@ -2,7 +2,7 @@
 
 Covers: nothing; [transition.md](transition.md) covers the module's files and links this doc.
 Contract: `include/vsr.h`; docs/protocol.md "Restart and persistence", "Messages from before a crash", "Epoch handoff and witnesses"
-Tests: `tests/integration/view_change_edges.c`, `tests/integration/full_log.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/admitted_recovery.c`, `tests/regression/witness_recovery.c`, `tests/regression/restart_without_refill.c`, `tests/regression/recovery_below_view.c`
+Tests: `tests/integration/view_change_edges.c`, `tests/integration/full_log.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/admitted_recovery.c`, `tests/regression/learner_settles.c`, `tests/regression/seeded_recovery.c`, `tests/regression/witness_recovery.c`, `tests/regression/promoted_witness.c`, `tests/regression/restart_without_refill.c`, `tests/regression/recovery_below_view.c`, `tests/regression/restart_seed.c`
 
 ## Purpose
 
@@ -10,12 +10,15 @@ This doc says how the transition module brings a restarted replica back:
 
 - quorum recovery, after state loss or a replicated-mode restart, which asks
   the other members for the group's history;
+- the round in which a learner settles the recovery it owes, which asks the same of
+  a group that doesn't name it;
 - boot restore, which brings a durable restart back to the state its hard
   state records.
 
 [transition.md](transition.md) holds the rest of the module: its numbered
 invariants, its state and how it is driven, the other rounds, the stored and
-wire forms, the edges, the failure handling and what each test proves.
+wire forms, the edges, the failure handling and what the module's other tests
+prove. The invariants named below are its.
 
 ## How it works
 
@@ -36,9 +39,14 @@ entering an epoch clears it.
   request's nonce, a later request from the same peer replacing it, and
   answers in `recover_response_poll`, one reply per poll: the primary with
   a current offer and number `log_end - 1` (it waits while it can make no
-  offer), others with no state and number `stable_end - 1`. A reply is sent
+  offer), others with no state and number `stable_end - 1`. A sender that the
+  group doesn't name is a learner that settles. It is answered in the same way,
+  after the members, from one slot (`learner_peer`), which a later learner's request
+  takes over. A reply is sent
   once; a round reset drops replies not yet sent, and the requester's retry
-  asks again.
+  asks again. A RECOVERY from a peer that the group names full may also make a full
+  member take a checkpoint, whatever state it is in (`vsr_checkpoint_ask`,
+  [checkpoint.md](checkpoint.md) "Capture").
 - **Responses.** A response counts if it echoes the nonce, is from a view no
   lower than the highest told and than `last_normal_view`, carries state exactly
   when it comes from that view's primary, and its offer is compatible and in that
@@ -60,6 +68,12 @@ entering an epoch clears it.
   members' counted responses, the primary's among them, reach the
   checkpoint's op. Until then the round stays open, the retry timer asks
   every member again, and a later response replaces its sender's number.
+- **Promoted witness.** A witness that the current group names as a full member, as
+  after a restart in a handoff, counts the primary's response but doesn't consider an
+  offer whose checkpoint doesn't reach its own log (`offer_reaches`,
+  [transfer.md](transfer.md) "Discovery, catch-up and warming"). So the round stays
+  open in the same way until the primary has taken a checkpoint that does
+  ([decisions/promoted-witness-waits-for-checkpoint](../decisions/promoted-witness-waits-for-checkpoint.md)).
 
 On completion the replica clears `quorum_recovery`, and the NORMAL record it
 stores for that already says that nothing is owed. If the epoch is
@@ -79,8 +93,35 @@ If the recovered history shows that boundary committed, the replay phase waits
 without starting another round: it stores no NORMAL record and keeps
 `quorum_recovery`. Commit notification reaches the entry, the epoch module enters
 the next epoch, and the recovery starts again there. A full member can't get past
-the phase anyway, because it must apply the entry first. A witness applies nothing,
-so the rule is what holds it.
+the phase before that notification anyway. A witness's replay waits for none, so the
+rule is what holds it.
+
+### Settling a learner's debt
+
+A learner that owes a recovery can prove that no earlier run of it voted in a later
+epoch than the one it follows
+([decisions/learner-settles-its-debt](../decisions/learner-settles-its-debt.md)).
+`warm_poll` starts the round (`ROUND_SETTLE`, `begin_settling`) in place of a warm-up
+discovery when the learner is idle, `quorum_recovery` is set, the epoch is STEADY and
+the replica is in neither of its groups. The round differs from a recovery in this:
+
+- **State.** The learner stays WARMING and the hard state isn't marked dirty, so a
+  round that settles nothing stores nothing.
+- **Turns.** The round has one heartbeat, from when it last drew its nonce. If it
+  has selected nothing by then, `warm_poll` goes on with a discovery at a single
+  member, and the next idle heartbeat starts another round. So a learner whose group
+  can't answer still follows it.
+- **Responses.** They are counted as in a recovery, but none from below the
+  learner's own view counts: it has that view from a NORMAL member, so it was
+  established. The primary's offer must reach the committed floor, as in a discovery.
+- **Selection.** The offer becomes a warm-up target (`TARGET_WARM`) marked `settles`.
+  A transfer that fails restarts as a plain warm-up.
+- **The end.** When the replay ends, the learner holds the offer to its end. It waits
+  until commit notification has reached the commitment. A committed RECONFIGURE takes
+  it into the next epoch there, still owing. If `proposed_boundary` is set, the
+  history ends in an undecided RECONFIGURE, and the debt stays. Otherwise the
+  learner clears `quorum_recovery` and marks the hard state dirty. A crash before
+  that record is safe leaves it owing.
 
 ### Boot restore
 
@@ -88,11 +129,12 @@ so the rule is what holds it.
 
 1. A recovered checkpoint is handed to `vsr_checkpoint_recover`, which
    starts its install on a full member; refusal fails the replica.
-2. RETIRED stays RETIRED, with replay off.
+2. RETIRED stays RETIRED, with replay off, whatever its phase.
 3. `quorum_recovery` is set under replicated durability, or when the record
    says that a recovery is owed.
 4. A learner in a STEADY epoch starts a warm-up; a learner in an unfinished
-   installation restores toward TRANSITIONING. Either keeps what step 3 set.
+   installation restores toward TRANSITIONING. Either keeps what step 3 set, until
+   it settles.
    This comes before step 5 because a learner's WARMING state is recorded as
    a RECOVERING hard state (`vsr_protocol_hard`).
 5. Replicated durability, or a RECOVERING record, starts quorum recovery.
@@ -104,23 +146,57 @@ a JOIN start doesn't. A seed epoch above zero instead
 starts the hinted warm-up (see [transfer.md](transfer.md) "Discovery,
 catch-up and warming"), writing nothing yet; a JOIN start or a replica
 absent from its seed starts a warm-up; any other member starts quorum
-recovery.
+recovery. The hinted warm-up of a RECOVER start turns into a quorum recovery once
+it has discovered the epoch, if that names the replica, and the epoch module
+installs what it brings ([epochs.md](epochs.md) "A member without a store").
 
 `boot_restore_poll` first starts the snapshot install when no checkpoint
 was recovered (`vsr_checkpoint_adopt` with none: genesis on a full member,
 nothing on a witness). It waits for the checkpoint module, application and
 results to be idle, the adoption to have succeeded, and a full member's
-application and stored client results to reach `applied_needed`. If the host has
-no room for another entry, it then waits until a checkpoint of what is applied is
-published, or room is reported
+replay to be over (`replayed`). If the host has no room for another entry, it
+then waits until a checkpoint of what is applied is published, or room is reported
 (decisions/full-log-takes-a-checkpoint). It loads
 the last log entry when an uncommitted suffix's tail is not cached, then
 sets `warmed`, turns replay off and enters the recorded state: NORMAL,
 VIEW_CHANGE in the recorded view, or TRANSITIONING.
 
-`applied_needed` is `stable_commit`, except for a replica that is not a
+A replay is over once the application and the stored client results reach
+`applied_limit`. That is `stable_commit`, except for a replica that is not a
 full member of the current group but is a witness there or was a full
-member of the previous group: it needs only through the epoch boundary.
+member of the previous group: it applies only through the epoch boundary.
+In an unfinished handoff a replay is over at the boundary already, and the rest
+is applied after the restart ([transfer.md](transfer.md) "State transfer").
+
+## Tests that prove it
+
+Regressions of invariant 9. [transition.md](transition.md) "Tests that prove it"
+has the module's other tests.
+
+- `recovery_into_handoff`, `epoch_announcement_recovery` and
+  `review_epoch_recovery_vote`: a recovery across epochs.
+- `recovery_before_boundary`: no recovery completes under an undecided boundary,
+  whether it then commits or is discarded, in a steady epoch or inside a handoff,
+  across a durable restart, and for a member that the next group leaves out; nor
+  does a witness's under a committed one that it hasn't been notified of; and a
+  discarded boundary that the group has trimmed holds nobody back.
+- `admitted_recovery`: a replica that a RECONFIGURE admitted and that lost its
+  state recovers from a quorum in the first group that names it and has `f > 0`;
+  the debt is stored, survives further restarts and epochs, and is cleared once
+  paid; learners that owe nothing need one donor.
+- `learner_settles` (invariant 8 too): a learner settles its debt with `q` answers
+  from one view, the primary's among them, and a history without a RECONFIGURE, and
+  with nothing less; it follows the group meanwhile, stores only the record that ends
+  the debt, owes until that is durable, and shares the members' one slot.
+- `seeded_recovery`: a member without a store whose seed names it.
+- `witness_recovery`: a witness that lost its state waits for `f + 1` full members
+  to hold the prefix, whatever role it restarts with, and no longer; a full member
+  keeps a prefix that closes with the checkpoint's entry though its image is lost,
+  and no other.
+- `recovery_below_view`: a member that called a view alone and crashed recovers in
+  its group's lower view, with three members and five; it keeps the stored view
+  while fewer than `q` answer, across another crash too; an answer from below its
+  last normal view doesn't count, and answers from two views don't add up.
 
 ## Known limits
 

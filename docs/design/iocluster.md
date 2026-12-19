@@ -61,8 +61,8 @@ world's time in milliseconds. With `SEEDS` (`quiet` required) it runs seeds
 `SEED..SEED+SEEDS-1`, prints `FAIL` and the header of each failing seed and
 a summary, and exits 1 on any failure. Without arguments it runs what
 `make check` runs: seeds 3, 11 and 12 under profile 2 and under profile 260
-(`4` and `256`), then seeds 3, 13 and 15 under profile 1983 (every flag: `1`, `2`,
-`4`, `8`, `16`, `32`, `128`, `256`, `512` and `1024`) and seeds 4, 11 and 12 under
+(`4` and `256`), then seeds 3, 11 and 12 under profile 1983 (every flag: `1`, `2`,
+`4`, `8`, `16`, `32`, `128`, `256`, `512` and `1024`) and seeds 3, 11 and 12 under
 profile 36 (`4` and `32`), 200 actions each, within a minute on one core. Flag
 `64` and a flag no family has are refused with exit status 2. Each run prints
 its header before it acts: the seed, the profile, the members, `f`, the mode,
@@ -95,7 +95,7 @@ requests go only to those. Partitions and resets are drawn among all nodes.
 | Flag | Adds |
 | --- | --- |
 | none | Always: requests from drawn clients at drawn members; checkpoints; crashes and restarts of one member at a time, while every other is available; both modes, drawn per seed; sizes drawn within ordinary ranges |
-| `1` | Warm start: 16 committed requests and a published checkpoint on every member before the first action, a `CHECKPOINT` hint to each member if the requests published none |
+| `1` | Warm start: 16 committed requests and a published checkpoint on every member before the first action. If the requests left a member without one, each member gets a `CHECKPOINT` hint, and client 1 commits 64-byte requests, one at a time and 20 ms apart, until every member has published, within 60 s of world time. Such a request makes a PREPARE of one entry, so once `log_cache_entries` of them are committed the cache pins no batch of large commands, and a capture deferred for its payload bytes (decisions/capture-deferral-under-pressure) starts even at flag `2`'s least budget |
 | `2` | Extremes: block sizes from 512 bytes to 4 KiB, slabs of 16 to 64 KiB, and commands from 64 bytes to the largest one slab carries; one seed in four takes the smallest log, write-behind and limits that attach (ranges below) |
 | `4` | Partitions: cut or heal a pair of nodes, isolate a node, heal all |
 | `8` | Harsh crashes: unsynced blocks and names lost at a crash, crashes in any state and of several members within the budget, under `VSR_DURABLE` outages of the whole group, and crashes soon after a store was created |
@@ -231,16 +231,18 @@ unrecovered safety state. A member *owes a recovery* from its peers:
 
 - from its crash, under `VSR_REPLICATED`;
 - in both modes, from damage drawn on it, from its replica failing, and from
-  a crash before its store was `READY` for the first time;
+  a crash before its store was `READY` for the first time or while that holds
+  nothing durable yet (`ioc_forgets`);
 
-until a status after its next start reports it `NORMAL`. At most `f`
+until a status after its next start reports it `NORMAL`, or a learner has settled it
+([iocluster-members.md](iocluster-members.md) "Failure budget"). At most `f`
 members owe a recovery at once, and successive restarts don't reset it. Under
 flag `32` that holds in each configuration in force
 ([iocluster-members.md](iocluster-members.md) "Failure budget"). So
 under `VSR_REPLICATED` at most `f` members are down or recovering at once,
 while under `VSR_DURABLE` any number of members whose disks hold their
 state may be down, the whole group included: there a member that is down
-counts only if it owes a recovery, and one whose store had been `READY`
+counts only if it owes a recovery, and one whose store holds something durable
 owes none by its crash. A fault the budget forbids is not drawn.
 
 Partitions, network faults, disk faults and kernel shortages don't count:
@@ -501,8 +503,6 @@ given there (`ioc_clients_examples`), before the runs that `make check` does.
   no query with one, and a read only if the epoch changes while it waits.
 - Nor does a program of those runs lose every member it knows, so only
   `ioc_clients_examples` calls `vsr_client_learn` there.
-- Flag `1`'s warm start waits for a checkpoint that a member may defer for as
-  long as the group is idle (open/test-iocluster-warm-checkpoint-deferred).
 - A causal read seldom finds a replica behind its `min_op`: backups apply within
   a heartbeat, and a read begins after a drawn span. A core that ignores
   `min_op` fails no seed from 1 to 15 of profile 268. `tests/integration/kv_world`

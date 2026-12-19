@@ -1920,6 +1920,10 @@ static void scenario_list_directory(struct fixture *f)
      * entry and no two entries. The directory is named by a path, or by its
      * descriptor and ".". */
     last = check_names(f, f->dir, "d/..", 4096, built, 3, &most);
+    /* The kernel may cut any one read short, but not every time. */
+    for (uint32_t i = 0; i < 100 && most < 3; ++i) {
+        last = check_names(f, f->dir, "d/..", 4096, built, 3, &most);
+    }
     CHECK(most >= 3);
     CHECK(list_at(f, f->dir, "d/..", buffer, 4096, last) == 0);
     last = check_names(f, dir, ".", 32, built, 3, &most);

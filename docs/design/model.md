@@ -142,7 +142,9 @@ separate lifetimes.
 A full checkpoint binds application state, completed client records, and epoch
 metadata to one operation boundary. Only a full replica captures one: a normal
 one on a `CHECKPOINT` hint or every `checkpoint_interval` applied operations, and
-one in any state when its store has no room for another entry. A capture
+one in any state when its store has no room for another entry, or when a full member
+asks for its history and its newest checkpoint is older than the epoch's boundary
+(decisions/promoted-witness-waits-for-checkpoint). A capture
 that meets too few free resources is deferred until they return, and a failed
 capture is retried after `retry_ns`. Capture briefly fences application
 mutation; copying, transfer, and persistence proceed asynchronously afterwards.
@@ -180,7 +182,8 @@ of zero, or of an epoch before the current one, is ready at once. Readiness
 requires a new-group quorum and at least `f + 1` new full members with
 recoverable state through the boundary, or a later boundary committed in the
 new epoch. Removed replicas serve transfer until this condition holds, then
-become `RETIRED`. With witnesses, this conservative retention rule can delay
+become `RETIRED`. One that learns of its removal only from a still later epoch
+retires at once, since that handoff is over. With witnesses, this conservative retention rule can delay
 retirement while a full member is unavailable, even when normal commands can
 commit.
 `CHECK_EPOCH` has an immutable target independent of its routing epoch. Its

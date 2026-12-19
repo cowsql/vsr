@@ -24,6 +24,9 @@ uint64_t vsr_transition_min_sequence(const struct vsr *v);
  * transfer is under way, but where it waits for that checkpoint. */
 bool vsr_transition_capture_allowed(const struct vsr *v);
 
+/* Answers a peer of an earlier epoch with this one's NEW_EPOCH. One answer waits
+ * at a time, and a later one replaces it: the peer asks again. */
+void vsr_transition_redirect(struct vsr *v, uint64_t peer);
 bool vsr_transition_epoch_fence(struct vsr *v);
 bool vsr_transition_epoch(struct vsr *v, uint64_t peer, uint64_t boundary);
 bool vsr_transition_epoch_recover(struct vsr *v);
@@ -36,6 +39,9 @@ bool vsr_transition_storing(const struct vsr *v);
 bool vsr_transition_starves(const struct vsr *v);
 /* What every hard state records as recovery_owed. */
 bool vsr_transition_recovery_owed(const struct vsr *v);
+/* Adds to a hard state what the NORMAL record of this module says, from its
+ * STORE until the replica enters NORMAL or another round begins. */
+void vsr_transition_issued(const struct vsr *v, struct vsr_hard_state *hard);
 void vsr_transition_epoch_entered(struct vsr *v);
 void vsr_transition_hard(struct vsr *v, struct vsr_hard_state *hard);
 

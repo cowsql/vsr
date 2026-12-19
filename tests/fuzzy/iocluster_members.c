@@ -68,7 +68,9 @@ static bool learner(uint32_t index)
     return m->replica != VSR_NO_REPLICA && !m->named;
 }
 
-/* A learner that a proposal may name: it follows the latest known group. */
+/* A learner that a proposal may name: it follows the latest known group. One that
+ * is behind would count as unavailable
+ * (docs/design/decisions/late-learner-counts-as-unavailable.md). */
 static bool ready(uint32_t index)
 {
     struct vsr_status core;
@@ -213,9 +215,10 @@ static bool tolerates(const struct ioc_configuration *c)
     uint32_t lacking = 0;
 
     for (uint32_t i = 0; i < c->count; ++i) {
-        const struct ioc_member *m = &ioc.member[ioc_index(c->members[i].id)];
+        const uint32_t index = ioc_index(c->members[i].id);
+        const struct ioc_member *m = &ioc.member[index];
 
-        lacking += m->down || m->owes ? 1u : 0u;
+        lacking += m->down || m->owes || ioc_records_debt(index) ? 1u : 0u;
     }
     return lacking <= c->f;
 }
@@ -564,12 +567,15 @@ const struct ioc_family ioc_members = {.name = "members",
  * `count` + 1 on the next. */
 static void example_group(uint32_t count)
 {
+    static struct iow_app none; /* Attached to nothing. */
+
     memset(&ioc, 0, sizeof(ioc));
     ioc.nodes = IOC_NODES;
     ioc.durability = VSR_REPLICATED;
     ioc.known.count = count;
     ioc.known.f = (count - 1) / 2;
     for (uint32_t i = 0; i <= count; ++i) {
+        ioc.member[i].app = &none;
         ioc.member[i].replica = i + 1;
         ioc.member[i].named = i < count;
         if (i < count) {

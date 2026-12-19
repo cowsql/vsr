@@ -8,10 +8,12 @@ it collects the same distinct EPOCH_STARTED promises a member needs:
 them with START_EPOCH. A current member that has already promised answers
 it with a unicast EPOCH_STARTED. The member keeps one learner reply slot
 (`learner` in `struct vsr_epochs`), and the learner retransmits START_EPOCH
-until it is `STEADY`. At `STEADY` the learner persists
+until it is `STEADY`. A member that has moved on to a later epoch answers it with
+NEW_EPOCH, and the learner follows (decisions/left-out-member-retires). At `STEADY` the learner persists
 `VSR_HARD_RECOVERING` and returns to `WARMING`, never `RETIRED`. A later
 RECONFIGURE admits it like a learner that joined at epoch 0. If it owed a
-quorum recovery, it still does (decisions/lost-learner-recovers-by-quorum).
+quorum recovery (decisions/lost-learner-recovers-by-quorum), it still does, and can
+settle that from then on (decisions/learner-settles-its-debt).
 
 Why:
 

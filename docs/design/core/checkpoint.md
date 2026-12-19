@@ -2,15 +2,16 @@
 
 Covers: `src/checkpoint.c`, `src/checkpoint.h`
 Contract: `include/vsr.h`; docs/design/model.md "Storage and application state", "Membership and state availability"; docs/protocol.md "Checkpoints and immutable offers"; docs/vsr-api.md "Log and checkpoint transfer", "Application operations and failures"
-Tests: `tests/unit/inline_members.c`, `tests/integration/checkpoints.c`, `tests/integration/capture.c`, `tests/integration/snapshots.c`, `tests/integration/failures.c`, `tests/integration/lifecycle.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/recovery_coverage.c`, `tests/regression/transfer_anchor.c`, `tests/regression/trim_resend.c`, `tests/regression/witness_prefix.c`, `tests/regression/witness_stale_anchor.c`, `tests/regression/reply_restore.c`, `tests/regression/restore_client_load.c`, `tests/regression/restart_without_refill.c`, `tests/integration/full_log.c`
+Tests: `tests/unit/inline_members.c`, `tests/integration/checkpoints.c`, `tests/integration/capture.c`, `tests/integration/snapshots.c`, `tests/integration/failures.c`, `tests/integration/lifecycle.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/recovery_coverage.c`, `tests/regression/transfer_anchor.c`, `tests/regression/trim_resend.c`, `tests/regression/witness_prefix.c`, `tests/regression/witness_stale_anchor.c`, `tests/regression/promoted_witness.c`, `tests/regression/reply_restore.c`, `tests/regression/restore_client_load.c`, `tests/regression/restart_without_refill.c`, `tests/regression/hard_state_continues.c`, `tests/integration/full_log.c`
 
 ## Purpose
 
 The checkpoint module is the core's owner of snapshot images and of the
 replica's published recovery anchor. It:
 
-- captures a local checkpoint when a hint or `checkpoint_interval` asks for
-  one on a full replica, or when its log has no room left;
+- captures a local checkpoint on a full replica when a hint or
+  `checkpoint_interval` asks for one, when a full member that copies a history does,
+  or when its log has no room left;
 - adopts a checkpoint that the transition engine selected (FETCH, SYNC,
   RESTORE, INSTALL), and installs the recovered or genesis checkpoint at
   boot;
@@ -93,10 +94,12 @@ module carries it out.
 14. **Capture runs only on eligible progress.** CAPTURE is issued only on a
     full replica whose applied position has reached the current
     epoch boundary, with the application fence free, no pending results,
-    client records stored through `applied`, and the capture baseline available
+    client records stored through `applied` and none past it, and the capture
+    baseline available
     (decisions/capture-deferral-under-pressure). The replica is also NORMAL,
-    or short of room where `vsr_transition_capture_allowed` lets it
-    (decisions/full-log-takes-a-checkpoint).
+    or `vsr_transition_capture_allowed` lets it and it is short of room
+    (decisions/full-log-takes-a-checkpoint) or a full member has asked for its
+    history (decisions/promoted-witness-waits-for-checkpoint).
 15. **Stopped means empty.** After `vsr_checkpoint_stop` the module holds
     no slot, lease, remote anchor or fence, polls nothing, sets no
     deadline, reports no published checkpoint and no reclaim floor, and
@@ -182,8 +185,10 @@ nothing and returns false.
 ### Capture
 
 The trigger fires with the application fence free, no pending results and
-client records stored through `applied`, when a capture is due
-(`capture_due`), for one of two reasons:
+client records stored through exactly `applied`, when a capture is due
+(`capture_due`), for one of three reasons. A replica that restarted inside a handoff
+can be NORMAL with records past `applied` that its replay has yet to reach: an image
+then would hold them.
 
 - The replica is full and normal, `applied` has reached the epoch boundary, and
   `checkpoint_requested` is set (by a CHECKPOINT event; witnesses ignore the
@@ -195,6 +200,16 @@ client records stored through `applied`, when a capture is due
   (`vsr_checkpoint_relief`), and the transition engine allows one now. In NORMAL
   state `relieved` says that a checkpoint was already published in this short
   period; then another is due only when the log holds nothing past `applied`.
+- A full member has asked for this replica's history and may need a checkpoint that
+  covers the epoch's boundary (`asked_due`,
+  [decisions/promoted-witness-waits-for-checkpoint](../decisions/promoted-witness-waits-for-checkpoint.md)).
+  The transition engine tells of each discovery GET_STATE and each RECOVERY
+  (`vsr_checkpoint_ask`). One from a peer that the current group names full, once the
+  epoch is at least INSTALLED here, is noted for that epoch (`asked_epoch`). The
+  replica is full and not RETIRED, `checkpoint_op` is below the boundary, `applied`
+  has reached it, and the transition engine allows a checkpoint now. So there is at
+  most one for each epoch, and none in the first, whose boundary is 0. It needs the
+  whole capture baseline, like a hint's.
 
 If a published checkpoint already sits
 at or above `applied`, the request is cleared and the poll goes on to the
@@ -210,9 +225,9 @@ advertisement step. Otherwise:
   `CAPTURE_PENDING`.
 
 `capture_poll` checks again. If no capture is due any more, because the replica
-has left NORMAL or the host has reported room, the slot is released and the
+has left NORMAL, a transfer has begun or the host has reported room, the slot is released and the
 module returns to idle, leaving `checkpoint_requested` as it was. While
-the application fence is held, results are pending or client records lag
+the application fence is held, results are pending or client records don't end at
 `applied`, it waits. If the baseline is gone it evicts one cache entry, or
 releases the slot and returns to idle. Otherwise it
 emits CAPTURE with a template (op `applied`, view `applied_view`, the
@@ -290,6 +305,19 @@ that applies a committed one has left the epoch), moves `log_begin` to
 client base current (`clients_stored`, `clients_sequence`). A witness then
 takes the witness role with `applied = 0` and finishes; a full replica goes
 on to INSTALL.
+
+The target role reaches the status only there, or when INSTALL completes. No
+other hard state is built meanwhile that could say the old one:
+
+- It differs from the status only when a witness is promoted, in a transfer or a
+  recovery of a `TRANSFERRING` epoch. Such a replica takes no PREPARE or COMMIT
+  and no call for a view, and it installs the epoch only after the transfer.
+- The fence of that epoch waits for the application, which the adoption holds.
+- A later epoch isn't entered directly: its boundary lies past the RESTORE's
+  commitment.
+
+The epoch's own `STEADY` record, which settles a role, excludes an adoption
+([epochs.md](epochs.md) "Reaching `STEADY`").
 
 INSTALL names the candidate's op, descriptor and lease and the publication
 sequence (`safe_sequence` when nothing had to be published), or op 0 and no
@@ -483,8 +511,11 @@ later are ignored.
   offers. The module calls `vsr_transition_hard` to shape a RESTORE's hard
   state and `vsr_transition_busy`, or `vsr_transition_installing` when short, to
   hold remote-anchor publication, and asks `vsr_transition_capture_allowed`
-  before a capture for lack of room. The transition engine asks
-  `vsr_checkpoint_relief` whether to wait for that one. The
+  before a capture for lack of room or for a full member that asked, which the
+  transition engine reports with `vsr_checkpoint_ask`. It asks
+  `vsr_checkpoint_relief` whether to wait for the former, and
+  `vsr_checkpoint_settled` before a promoted witness compares an offer with its log:
+  no job runs and no TRIM is out. The
   transition engine passes `VSR_MSG_CHECKPOINT` through whatever view it
   carries, so advertisements reach the module during view change and
   recovery. `src/protocol.c` sets `checkpoint_requested` for a CHECKPOINT
@@ -493,7 +524,8 @@ later are ignored.
 - **Epochs** ([epochs.md](epochs.md)). The epoch module sets the guard with
   `vsr_checkpoint_guard` while a donor obligation is outstanding and clears it
   at handoff; the guard stops every DROP but a lost image's, and a witness's
-  TRIM and anchor publication. The epoch boundary holds capture back until
+  TRIM and anchor publication. It asks `vsr_checkpoint_adopting` before it
+  records `STEADY`. The epoch boundary holds capture back until
   applied, and a new `current.epoch` resets coverage.
 - **Reads** ([reads.md](reads.md)). A read fence holds
   `application_busy`; capture waits for it, and INSTALL waits for any fence
@@ -579,9 +611,11 @@ later are ignored.
   `tests/regression/transfer_anchor.c`, `tests/regression/trim_resend.c`,
   `tests/regression/witness_prefix.c`,
   `tests/regression/witness_stale_anchor.c`,
+  `tests/regression/promoted_witness.c`,
   `tests/regression/reply_restore.c`,
-  `tests/regression/restore_client_load.c` and
-  `tests/regression/restart_without_refill.c`. Each header says what it pins.
+  `tests/regression/restore_client_load.c`,
+  `tests/regression/restart_without_refill.c` and
+  `tests/regression/hard_state_continues.c` (`steady_and_restore`). Each header says what it pins.
 
 ## Known limits
 

@@ -2,7 +2,7 @@
 
 Covers: `tests/lib/check.h`, `tests/lib/faulty_executor.c`, `tests/lib/faulty_executor.h`, `tests/lib/io_world.c`, `tests/lib/io_world.h`, `tests/lib/kv_application.c`, `tests/lib/kv_application.h`, `tests/lib/linearize.c`, `tests/lib/linearize.h`, `tests/lib/memory.c`, `tests/lib/memory.h`, `tests/lib/memory_cluster.c`, `tests/lib/memory_cluster.h`, `tests/lib/pure_executor.c`, `tests/lib/pure_executor.h`, `tests/lib/random.c`, `tests/lib/random.h`
 Contract: `tests/README.md` (the layers, their conventions and the scheduler profiles)
-Tests: `tests/unit/memory.c`, `tests/unit/memory_watch.c`, `tests/unit/random.c`, `tests/unit/faulty_executor.c`, `tests/integration/executor_conformance.c`, `tests/unit/engine.c`, `tests/unit/linearize.c`, `tests/integration/kv_world.c`
+Tests: `tests/unit/memory.c`, `tests/unit/memory_watch.c`, `tests/unit/memory_cluster.c`, `tests/unit/random.c`, `tests/unit/faulty_executor.c`, `tests/integration/executor_conformance.c`, `tests/unit/engine.c`, `tests/unit/linearize.c`, `tests/integration/kv_world.c`
 
 ## Purpose
 
@@ -48,7 +48,8 @@ line and condition.
   revision before it: appends contiguous, truncation above the commitment,
   hard state never going back in commitment or epoch, nor within an epoch in
   view, except in a RECOVERING record that stays at or above the last normal
-  view (decisions/recovery-takes-the-told-view), a checkpoint
+  view (decisions/recovery-takes-the-told-view), nor within an epoch in phase,
+  nor in role once STEADY (decisions/hard-state-continues-the-last), a checkpoint
   at or below the commitment, a client's result never changing. A full
   member publishes, restores or sends a CHECKPOINT only for a snapshot it
   holds durably, under both policies, and recovers only such a one. A
@@ -82,7 +83,10 @@ line and condition.
   their common prefix and with each other; neither history is ever
   truncated, so a replay after a crash must repeat it. Each live core's
   status agrees with the host: applied, stored and durable positions within
-  the host's, outstanding operations and leases equal to its counts.
+  the host's, outstanding operations and leases equal to its counts. The
+  applied positions aren't compared while a SNAPSHOT_INSTALL has run whose
+  completion the core doesn't have: it may have taken the application back
+  behind what the core still reports.
 - **H11 Deadlines.** Once an incarnation has consumed a TIME, a step that
   returns without `MORE` and without an event error reports a deadline
   later than the last TIME, or none. After such a step, a step whose only
@@ -282,7 +286,8 @@ budget is spent, and never advances time. A crash discards the arena, the
 effects, the leases, the non-durable revisions and snapshots and resets
 the application; a restart brings up a new incarnation with RECOVER.
 Between the two, `mem_node_lose_disk` also discards the synced revisions and
-snapshots, so the restart finds no store. Before a crash, `mem_node_flush`
+snapshots, so the restart finds no store, and `mem_node_seed` gives the node the
+seed of its later starts, which otherwise repeat the last one. Before a crash, `mem_node_flush`
 makes the crash keep what the node has written so far, as a store that outlives
 a replicated-mode crash does.
 Snapshots are images captured from the application, kept per cluster and
@@ -448,6 +453,9 @@ The harnesses have tests of their own:
   revisions, out-of-order submission, crash, reclaim, checkpoint restore
   and the transactions it refuses. `tests/unit/memory_watch.c` checks that
   a watched or frozen graph detects each kind of change.
+- `tests/unit/memory_cluster.c` checks H10's comparison of the applied
+  positions: accepted while an install that took the application back awaits
+  its completion, and refused at every other time.
 - `tests/unit/faulty_executor.c` checks the wrapper over a two-node
   simulated world: transparency at rate zero, each fault alone, a seeded
   walk that keeps exactly-once delivery and an intact byte stream, one
@@ -467,7 +475,7 @@ The harnesses have tests of their own:
   the image of the right checkpoint after a crash, and after a fetch with and
   without a stream; the state at a READ_READY; and the submission helpers.
 
-No test checks that the in-memory host's oracles fire on a violation,
+No test checks that the in-memory host's other oracles fire on a violation,
 nor tests the rest of `tests/lib/io_world.c` apart from the tests that use
 it.
 

@@ -60,6 +60,7 @@ struct vsr_checkpoint_state {
     uint64_t advertise_at;
     uint64_t peer;
     uint64_t capture_sequence;
+    uint64_t asked_epoch; /* The last one in which a full peer asked. */
     uint32_t slot_count;
     uint32_t coverage_count;
     uint32_t candidate;
@@ -361,6 +362,16 @@ bool vsr_checkpoint_busy(const struct vsr *v)
     return checkpoint != NULL && checkpoint->stage != CHECKPOINT_IDLE;
 }
 
+bool vsr_checkpoint_settled(const struct vsr *v)
+{
+    return !vsr_checkpoint_busy(v) && const_state(v)->trim_sequence == 0;
+}
+
+bool vsr_checkpoint_adopting(const struct vsr *v)
+{
+    return const_state(v)->adopting;
+}
+
 int vsr_checkpoint_adoption_status(const struct vsr *v)
 {
     return const_state(v)->adoption_status;
@@ -623,6 +634,16 @@ static bool maintenance_evict(struct vsr *v)
     return true;
 }
 
+void vsr_checkpoint_ask(struct vsr *v, uint64_t peer)
+{
+    const struct vsr_protocol *protocol = vsr_protocol(v);
+    const uint32_t member = vsr_member_index(&protocol->current, peer);
+    if (member != VSR_INDEX_NONE &&
+        protocol->current.members[member].role == VSR_MEMBER_FULL &&
+        protocol->epoch.phase != VSR_EPOCH_TRANSFERRING)
+        state(v)->asked_epoch = protocol->current.epoch;
+}
+
 int vsr_checkpoint_event(struct vsr *v, const struct vsr_event *event,
                          uint32_t lease)
 {
@@ -679,6 +700,20 @@ static bool emit_snapshot(struct vsr *v, uint32_t type, uint64_t tag,
                              completion_bytes);
 }
 
+/* A full peer may wait for a checkpoint that covers the boundary, and the group
+ * for that peer's vote, so this one is taken in any state. Once it is published
+ * none is due until the next epoch. */
+static bool asked_due(const struct vsr *v)
+{
+    const struct vsr_protocol *protocol = vsr_protocol_const(v);
+    const uint64_t boundary = protocol->epoch.boundary;
+    return const_state(v)->asked_epoch == protocol->current.epoch &&
+           v->status.role == VSR_MEMBER_FULL &&
+           v->status.state != VSR_STATE_RETIRED &&
+           v->status.checkpoint_op < boundary &&
+           v->status.applied >= boundary && vsr_transition_capture_allowed(v);
+}
+
 /* Hints and the interval count in normal work alone. */
 static bool capture_due(const struct vsr *v)
 {
@@ -691,7 +726,7 @@ static bool capture_due(const struct vsr *v)
          (interval != 0 && v->status.applied >= v->status.checkpoint_op &&
           v->status.applied - v->status.checkpoint_op >= interval)))
         return true;
-    return relief_due(v);
+    return relief_due(v) || asked_due(v);
 }
 
 static bool capture_poll(struct vsr *v)
@@ -711,7 +746,7 @@ static bool capture_poll(struct vsr *v)
     const struct vsr_snapshot_task task = {object.op, v->status.stored_sequence,
                                            0, &object, NULL};
     if (protocol->application_busy || protocol->results_pending ||
-        protocol->clients_stored < v->status.applied)
+        protocol->clients_stored != v->status.applied)
         return false;
     if (!capture_capacity(v, 0, 0)) {
         if (maintenance_evict(v))
@@ -1092,8 +1127,10 @@ bool vsr_checkpoint_poll(struct vsr *v)
             return true;
         }
     }
+    /* A replay that goes on in NORMAL has the store ahead of the application: an
+     * image now would hold client records past its own op. */
     if (!protocol->application_busy && !protocol->results_pending &&
-        protocol->clients_stored >= v->status.applied && capture_due(v)) {
+        protocol->clients_stored == v->status.applied && capture_due(v)) {
         if (checkpoint->published != VSR_INDEX_NONE &&
             v->status.applied <= v->status.checkpoint_op) {
             protocol->checkpoint_requested = false;

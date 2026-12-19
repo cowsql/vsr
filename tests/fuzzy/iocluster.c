@@ -41,6 +41,9 @@
 #define IOC_STREAM 55u
 #define IOC_WAIT_NS (60000 * IOW_MS) /* I6 and I7's bound of world time. */
 #define IOC_WARM_REQUESTS 16u
+/* Between the small requests of the warm start: over 60 s they stay within the
+ * 4096 that io_world's reply table holds. */
+#define IOC_WARM_GAP_NS (20 * IOW_MS)
 #define IOC_COMMAND_MIN 64u
 /* The base's largest command_bytes, within message_bytes' 4096; larger
  * commands, up to IOW_COMMAND_MAX, are flag 2's. */
@@ -50,8 +53,7 @@
 #define IOC_WAIT_MAX 32u /* A client's longest wait, in view timeouts. */
 /* What make check runs: each profile with its seeds, IOC_DEFAULT_STEPS actions
  * each, within a minute on one core. Seeds 3, 11 and 12, or for one that fails
- * on a recorded defect the next that passes. Seed 3 of profile 36, and 11, 12
- * and 14 of profile 1983, fail I6 (open/epoch-transfer-needs-normal-donor). */
+ * on a recorded defect the next that passes. */
 #define DEFAULT_SEEDS 3u
 static const struct {
     uint32_t profile;
@@ -61,8 +63,8 @@ static const struct {
                 {IOC_WARM | IOC_EXTREMES | IOC_PARTITIONS | IOC_HARSH |
                      IOC_DISKS | IOC_MEMBERSHIP | IOC_NETWORK | IOC_LIBRARY |
                      IOC_DAMAGE | IOC_KERNEL,
-                 {3, 13, 15}},
-                {IOC_PARTITIONS | IOC_MEMBERSHIP, {4, 11, 12}}};
+                 {3, 11, 12}},
+                {IOC_PARTITIONS | IOC_MEMBERSHIP, {3, 11, 12}}};
 
 /* The families, in this order: base, partitions, network, harsh, disks,
  * damage, kernel, members, clients. */
@@ -285,6 +287,29 @@ static bool store_ready(const struct iow_app *app)
     return app->attached && app->replica->store.state == VSR_IO_STORE_READY;
 }
 
+bool ioc_records_debt(uint32_t index)
+{
+    const struct ioc_member *m = &ioc.member[index];
+    const struct vsr_io_store *store;
+
+    if (!ioc_up(index) || !store_ready(m->app)) {
+        return false;
+    }
+    store = &m->app->replica->store;
+    return store->hard.epoch != NULL && store->hard.recovery_owed != 0;
+}
+
+/* The learner's store says that it owes nothing, on media too. Only under
+ * VSR_DURABLE does a start believe its store. */
+static bool settled(const struct iow_app *app)
+{
+    const struct vsr_io_store *store = &app->replica->store;
+
+    return ioc.durability == VSR_DURABLE && store_ready(app) &&
+           store->hard.epoch != NULL && store->hard.recovery_owed == 0 &&
+           store->durable == store->readable;
+}
+
 uint32_t ioc_index(uint64_t replica)
 {
     CHECK(replica >= 1);
@@ -336,7 +361,8 @@ static bool failed(uint32_t index)
            core_of(ioc.member[index].app).failure.code != VSR_FAILURE_NONE;
 }
 
-/* From now until a status after its next start reports it NORMAL. */
+/* From now until a status after its next start reports it NORMAL, or its store
+ * that it settled as a learner. */
 static void owe(struct ioc_member *m)
 {
     m->owes = true;
@@ -364,6 +390,16 @@ bool ioc_may_owe(uint32_t nodes)
     return true;
 }
 
+bool ioc_forgets(uint32_t index)
+{
+    const struct ioc_member *m = &ioc.member[index];
+
+    if (ioc.durability == VSR_REPLICATED) {
+        return true;
+    }
+    return store_ready(m->app) ? store_of(m->app).durable == 0 : !m->ready_once;
+}
+
 bool ioc_gone(uint32_t index)
 {
     const struct ioc_member *m = &ioc.member[index];
@@ -374,16 +410,12 @@ bool ioc_gone(uint32_t index)
 bool ioc_may_lose(uint32_t index, bool damage)
 {
     const struct ioc_member *m = &ioc.member[index];
-    bool ready;
 
     if (m->replica == VSR_NO_REPLICA || (!damage && !ioc_up(index))) {
         return false;
     }
-    ready = m->ready_once || store_ready(m->app);
-    return ioc_may_owe(damage || m->owes || ioc.durability == VSR_REPLICATED ||
-                               !ready
-                           ? 1u << index
-                           : 0);
+    return ioc_may_owe(damage || m->owes || ioc_forgets(index) ? 1u << index
+                                                               : 0);
 }
 
 void ioc_crash(uint32_t index)
@@ -399,7 +431,7 @@ void ioc_crash(uint32_t index)
         m->durable_floor =
             durable > m->durable_floor ? durable : m->durable_floor;
     }
-    if (m->owes || ioc.durability == VSR_REPLICATED || !m->ready_once) {
+    if (m->owes || ioc_forgets(index)) {
         owe(m);
     }
     for (uint32_t i = 1; i <= ioc.clients; ++i) {
@@ -504,7 +536,8 @@ bool ioc_disk_faulted(uint32_t index)
 }
 
 /* What the members show now: a store READY, a replica that failed, a
- * recovery owed that a NORMAL status after a later start ends. */
+ * recovery owed that a NORMAL status after a later start ends, or that a learner
+ * settles. */
 static void observe(void)
 {
     for (uint32_t i = 0; i < ioc.nodes; ++i) {
@@ -522,6 +555,9 @@ static void observe(void)
                    m->app->node->incarnation > m->owed_at) {
             m->owes = false;
             m->damaged = false;
+        } else if (core.state == VSR_STATE_WARMING &&
+                   m->app->node->incarnation > m->owed_at && settled(m->app)) {
+            m->owes = false;
         }
     }
 }
@@ -592,21 +628,26 @@ static void client_send(uint32_t index)
               c->number, c->bytes, member + 1);
 }
 
-static void begin(uint32_t index)
+static void begin_sized(uint32_t index, uint32_t bytes)
 {
     struct ioc_client *c = &clients[index];
 
     c->number++;
-    /* Flag 2: one command in eight is the largest the limits carry. */
-    if ((ioc.profile & IOC_EXTREMES) != 0 && ioc_draw(8) == 0) {
-        c->bytes = command_max();
-    } else {
-        c->bytes = draw_range(IOC_COMMAND_MIN, command_max());
-    }
+    c->bytes = bytes;
     c->wait_ns = (1 + ioc_draw(4)) * ioc.sizes.view_timeout_ns;
     c->open = true;
     c->asked = false;
     c->hint = 0;
+}
+
+static void begin(uint32_t index)
+{
+    /* Flag 2: one command in eight is the largest the limits carry. */
+    if ((ioc.profile & IOC_EXTREMES) != 0 && ioc_draw(8) == 0) {
+        begin_sized(index, command_max());
+    } else {
+        begin_sized(index, draw_range(IOC_COMMAND_MIN, command_max()));
+    }
 }
 
 /* It has to send its request again: bounced, never sent, or overdue. */
@@ -1381,15 +1422,44 @@ static void start(void)
     ioc_trace("start: members NORMAL");
 }
 
-static bool checkpointed(void *ctx)
+static bool checkpointed(void)
 {
-    (void)ctx;
     for (uint32_t i = 0; i < ioc.members; ++i) {
         if (core_of(ioc.member[i].app).checkpoint_op == 0) {
             return false;
         }
     }
     return true;
+}
+
+/* Every member has published a checkpoint. Until then client 1 has one small
+ * request after another committed, none before `ctx`, the time of the next one.
+ *
+ * A member whose payload budget is short defers its capture, and the entries of
+ * one PREPARE pin its bytes until each of them has left the log's cache. An idle
+ * group overwrites none. A request alone makes a PREPARE of one entry, which the
+ * core can release on its own: once log_cache_entries of them are committed, the
+ * least budget that flag 2 draws lets a capture start. */
+static bool warmed(void *ctx)
+{
+    uint64_t *next_ns = ctx;
+    struct ioc_client *c = &clients[1];
+
+    if (c->open) {
+        if (due(c)) {
+            client_send(1);
+        }
+        *next_ns = iow_now() + IOC_WARM_GAP_NS;
+        return false;
+    }
+    if (checkpointed()) {
+        return true;
+    }
+    if (iow_now() >= *next_ns) {
+        begin_sized(1, IOC_COMMAND_MIN);
+        client_send(1);
+    }
+    return false;
 }
 
 /* Flag 1: committed requests and a published checkpoint on every member
@@ -1403,12 +1473,14 @@ static void warm(void)
     if (!iow_run_until(goal_reached, &goal, IOC_WAIT_NS)) {
         wait_failed("warm start: the requests answered");
     }
-    if (!checkpointed(NULL)) {
+    if (!checkpointed()) {
+        uint64_t next_ns = iow_now() + IOC_WARM_GAP_NS;
+
         for (uint32_t i = 0; i < ioc.members; ++i) {
             iow_core_event(ioc.member[i].app, VSR_EVENT_CHECKPOINT, 0, 0, NULL,
                            0);
         }
-        if (!iow_run_until(checkpointed, NULL, IOC_WAIT_NS)) {
+        if (!iow_run_until(warmed, &next_ns, IOC_WAIT_NS)) {
             wait_failed("warm start: a checkpoint published");
         }
     }

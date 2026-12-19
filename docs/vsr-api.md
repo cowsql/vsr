@@ -48,27 +48,36 @@ are stable across membership changes and independent of transport addresses.
 | Start mode | Seed and store | Startup behavior |
 | --- | --- | --- |
 | `NEW` | Common epoch-0 membership containing this replica; empty store | Establish the agreed genesis state and initialize storage |
-| `RECOVER` | A discovery seed; matching local store if available | Restore local state and perform quorum recovery when required; a replica absent from its group resumes warm-up |
+| `RECOVER` | A seed that names a current member; matching local store if available | Restore local state and perform quorum recovery when required; a replica absent from its group resumes warm-up |
 | `JOIN` | Known membership excluding this replica, which never voted in any group; empty store | Warm as `join_role` without voting; await logged admission |
 
 The first step starts asynchronous `LOAD_RECOVERY`. `NOT_FOUND` means no
-initialized store. `NEW` and `JOIN` latch `VSR_FAILURE_IDENTITY` on an
-existing store, as does `RECOVER` on a cluster, replica or durability mismatch,
-and any mode on `VSR_IO_REFUSED`: a store that the adapter's options don't fit.
+initialized store. `NEW` and `JOIN` latch `VSR_FAILURE_IDENTITY` on an existing
+store, as does `RECOVER` on a cluster, replica or durability mismatch, and any
+mode on `VSR_IO_REFUSED`: a store that the adapter's options don't fit.
 Corruption latches `VSR_FAILURE_STORAGE`. Under `RECOVER` an adapter may take a
 damaged store out of use and complete the load `NOT_FOUND`; once the load has
-completed, it never swaps the store. Under `RECOVER` an absent store
-requires quorum recovery, never automatic bootstrap. Stale but internally
-valid state in replicated mode is only a recovery hint.
-The persisted hard-state role records whether application state is being
-maintained; it does not grant a vote to a replica absent from the membership.
-A restarted learner resumes nonvoting warm-up in that role. When no store
-survives (replicated mode, or a durable crash before
-the first SYNC), a replica in the seed starts in its seed role; one absent from
-the seed warms up as `join_role`, or as a witness under `MEMBER_NONE`. A
-surviving store's persisted role takes precedence. Warm-up is continuous: a
-WARMING learner rediscovers the members it knows every heartbeat and catches up, or follows a later epoch, until a
-reconfiguration admits it.
+completed, it never swaps the store. Under `RECOVER` an absent store requires
+quorum recovery, never automatic bootstrap. Stale but internally valid state in
+replicated mode is only a recovery hint. The persisted hard-state role records
+whether application state is being maintained; it does not grant a vote to a
+replica absent from the membership. A restarted learner resumes nonvoting
+warm-up in that role. When no store survives (replicated mode, or a durable
+crash before the first SYNC), a replica in the seed starts in its seed role; one
+absent from the seed warms up as `join_role`, or as a witness under
+`MEMBER_NONE`. A surviving store's persisted role takes precedence. Warm-up is
+continuous: a WARMING learner rediscovers the members it knows every heartbeat
+and catches up, or follows a later epoch, until a reconfiguration admits it.
+
+Start a replica again with a seed that names at least one current member of the
+group, also when its store survives. Every member that the store names may have been
+removed while the replica was down, and a RETIRED one answers nothing and redirects
+nobody. While the replica's epoch is older than its seed's, it asks the members of the
+seed for the later one, beside its other work (docs/protocol.md "Epoch handoff and
+witnesses"). With a store, a seed that isn't newer than it adds nothing. A running
+replica can fall as far behind: every member in its `vsr_status.configuration` and in
+its seed has left the group. It can't find the group by itself. Stop it, and start it
+again with its store and such a seed.
 
 A replica that may have voted in any group restarts with `RECOVER`, whatever
 its seed, and never with `JOIN`. `JOIN` states that the replica never voted.
@@ -77,21 +86,38 @@ is OK. `RECOVER` without durable state states nothing, so the replica owes a
 quorum recovery: in the first group that names it and has `f > 0`, it votes only
 after `q` other members have answered it. Without durable state means an empty
 store, or any store under `VSR_REPLICATED`. `recovery_owed` in the hard state
-carries the debt across restarts. This holds for a learner restarted during warm-up too, even if
-no RECONFIGURE ever named it, because the core can't tell
-([open/learner-cannot-prove-it-never-voted](design/open/learner-cannot-prove-it-never-voted.md)).
+carries the debt across restarts. A learner restarted during warm-up owes one too,
+even if no RECONFIGURE ever named it, because the core can't tell. It settles the
+debt by itself while it warms up, once `q` members of the group it follows have
+answered it and their history shows no RECONFIGURE that ends their epoch
+(docs/protocol.md "Restart and persistence").
 
 A RECONFIGURE that names more than `f` replicas owing a quorum recovery, with
 `f` of the new group, never finishes its handoff, and by then the old group takes
-no more writes. Nothing in the core refuses it. Count the learners that
-restarted without durable state among them. To keep a learner out of that
-number, start it with `JOIN` and an empty store before the RECONFIGURE, if it
-never voted in any group.
+no more writes. Nothing in the core refuses it. Count a learner that restarted
+without durable state among them until it has settled. The status doesn't show that.
+A learner has settled once it has been `WARMING` in the group's epoch, with phase
+`STEADY`, for a few heartbeats while `q` members of the group were `NORMAL`, the
+primary among them, and no RECONFIGURE was under way. One that never voted in any
+group can also be started with `JOIN` and an empty store before the RECONFIGURE, and
+then owes nothing from the start.
 
-Only a `HARD_RECOVERING` or `HARD_TRANSITIONING` record with epoch phase
-`TRANSFERRING` may have `epoch.boundary > committed` (docs/protocol.md
-"Authority and quorums"). A later-epoch seed is only a membership hint: JOIN
-first discovers the full committed epoch descriptor, then initializes its store.
+A learner that is behind counts too. Before you propose a RECONFIGURE, read
+`vsr_status.epoch` of each learner that it names. One that isn't yet in the epoch
+which the RECONFIGURE ends, the request's routing epoch, is unavailable. Together
+with the members that are down or lost their state, at most `f` of the new group may
+be. A learner that is in that epoch then is still in it when the handoff starts, since
+only one handoff runs at a time. One that was named while it was behind may know only
+members that have retired, and then it never hears of its group by itself: start it
+again with its store and a seed that names a current member, as above.
+
+Only a `HARD_RECOVERING`, `HARD_TRANSITIONING` or `HARD_RETIRED` record with
+epoch phase `TRANSFERRING` may have `epoch.boundary > committed`
+(docs/protocol.md "Authority and quorums"). A `HARD_RETIRED` one belongs to a
+member that a later epoch left out: it retired without that epoch's history, and
+its status shows the same epoch, phase and commitment. A later-epoch seed is
+only a membership hint: JOIN first discovers the full committed epoch
+descriptor, then initializes its store.
 
 Transaction 1 of a previously empty store contains `STORE_IDENTITY` and initial
 hard state. Identity is immutable, independent of process incarnation, and
@@ -263,7 +289,8 @@ older than the current epoch is already safe. RECONFIGURE similarly preserves
 its target membership on retry; a fresh proposal must target routing epoch + 1.
 The adapter also owns the availability of what it proposes: the core does not
 reject a membership whose handoff can never complete (docs/protocol.md "Epoch
-handoff and witnesses").
+handoff and witnesses"). At most `f` of its members may be down, lack their state, or
+be learners that aren't yet in the routing epoch ("Initialization").
 
 `READ` carries an applied minimum and an absolute deadline, or
 `VSR_NO_DEADLINE`. A zero deadline is already expired once time is established.
@@ -430,8 +457,8 @@ CAPTURE supplies a checkpoint template containing the exact op, view, and epoch,
 and a readable store sequence with the matching completed client table. Return
 the same logical boundary with a fresh snapshot ID and local manifest. Capture
 must freeze both application state and that indexed client revision; it must not
-read a moving current table. The core issues it only when replay is complete and
-client records through that boundary are stored. APPLY and INSTALL cannot overlap
+read a moving current table. The core issues it only when client records through
+that boundary are stored, and none past it. APPLY and INSTALL cannot overlap
 capture. A CAPTURE or FETCH result whose op, view or epoch differs from the
 task's checkpoint, a FETCH result with another ID, or a CAPTURE ID the core
 already holds for another snapshot is consumed and fences
@@ -486,6 +513,9 @@ be deferred while replay, transfer, or another application fence is active, or
 while retained inputs leave less than the capture baseline; deferral releases
 only applied cache entries whose release restores that baseline and never
 blocks a transition.
+A full replica also captures without a hint, in any state, when a full member asks
+for its history and its newest checkpoint is older than the epoch's boundary: once
+for an epoch at most, and deferred for the same baseline.
 Witnesses ignore local capture hints. Observe `checkpoint_op` to track published
 coverage; snapshot capture alone does not advance it.
 
