@@ -419,7 +419,6 @@ boot it calls `vsr_epochs_recovered` right after
   replica may enter `NORMAL` at all.
 - holds a `CHECK_EPOCH` duplicate's reply until `vsr_epochs_ready` holds.
 - answers RECONFIGURE with `BUSY` until the phase is `STEADY`.
-
 - asks `vsr_epochs_issued`, from `vsr_protocol_hard`, what a phase record that
   isn't in memory yet says.
 

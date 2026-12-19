@@ -452,7 +452,9 @@ ID. Message bodies are those of docs/vsr-api.md.
   and `vsr_transition_capture_allowed` before a capture for lack of room, which
   this module waits for with `vsr_checkpoint_relief`.
 - **Epochs** (`src/epochs.c`, [epochs.md](epochs.md)): the hooks above, and
-  `vsr_epochs_apply_allowed` for an entry that stops a replay without room.
+  `vsr_epochs_apply_allowed` for an entry that stops a replay without room,
+  `vsr_epochs_waiting` before a NORMAL record and `vsr_epochs_settling` before an
+  adoption.
   The epoch module handles a later epoch's messages before this one sees
   them.
 
@@ -590,6 +592,10 @@ ID. Message bodies are those of docs/vsr-api.md.
   fails nobody: a catch-up goes on and completes, a NORMAL member acknowledges
   what it holds; one whose log ends with the entry at the floor is taken; and
   invariant 2: a later view's log that lacks that entry fails the replica),
+  `hard_state_continues` (a hard state built while the NORMAL record isn't taken
+  up says NORMAL, and no owed recovery if that record ended one; a later view or a
+  waiting descriptor ends it; a transfer's RESTORE doesn't undo the role that
+  STEADY settles),
   `stuck_disk` (invariant 15: a stuck primary is replaced, stuck backups
   elect no one until their STOREs complete, and no stuck member calls or
   votes).

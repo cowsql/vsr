@@ -50,10 +50,10 @@ struct record {
 };
 
 enum traffic {
-    OPEN,      /* Everything is delivered. */
+    OPEN,        /* Everything is delivered. */
     PROMISELESS, /* EPOCH_STARTED to the subject stays queued. */
-    LOGLESS,   /* PREPARE and COMMIT to the subject are lost. */
-    CUT        /* Everything to and from member `cut` is lost. */
+    LOGLESS,     /* PREPARE and COMMIT to the subject are lost. */
+    CUT          /* Everything to and from member `cut` is lost. */
 };
 
 struct schedule {
@@ -84,9 +84,7 @@ static struct vsr_status status(const struct schedule *s, uint32_t node)
 
 static unsigned rank(uint32_t phase)
 {
-    return phase == VSR_EPOCH_STEADY      ? 2
-           : phase == VSR_EPOCH_INSTALLED ? 1
-                                          : 0;
+    return phase == VSR_EPOCH_STEADY ? 2 : phase == VSR_EPOCH_INSTALLED ? 1 : 0;
 }
 
 /* What every record must keep of the one before it. */
@@ -572,8 +570,7 @@ static void installed_then_offer(uint32_t durability)
     const struct mem_store *store = mem_node_store(s.nodes[THIRD]);
     for (unsigned i = 0; (durability == VSR_DURABLE
                               ? mem_store_durable(store)
-                              : mem_store_readable(store)) <
-                         installed.sequence;
+                              : mem_store_readable(store)) < installed.sequence;
          i++) {
         CHECK(i < 64);
         if (!complete(&s, THIRD))
@@ -642,8 +639,8 @@ static bool steady_and_restore(uint32_t durability, unsigned steps)
     tick(&s, FIRST);
     tick(&s, SECOND);
     for (unsigned taken = 0; taken < steps;) {
-        while (complete(&s, FIRST) || step(&s, FIRST) ||
-               complete(&s, SECOND) || step(&s, SECOND))
+        while (complete(&s, FIRST) || step(&s, FIRST) || complete(&s, SECOND) ||
+               step(&s, SECOND))
             ;
         const bool moved = deliver(&s);
         if (!step(&s, THIRD) && !complete(&s, THIRD) && !moved) {
@@ -656,9 +653,14 @@ static bool steady_and_restore(uint32_t durability, unsigned steps)
     const bool running = status(&s, THIRD).committed == before.committed ||
                          status(&s, THIRD).state != VSR_STATE_NORMAL;
     for (uint32_t i = FIRST; i <= SECOND; i++) {
-        const struct vsr_message promise = {
-            {1, 1}, 1,   0, i + 1u, VSR_MSG_EPOCH_STARTED, 0,
-            before.configuration->boundary, NULL};
+        const struct vsr_message promise = {{1, 1},
+                                            1,
+                                            0,
+                                            i + 1u,
+                                            VSR_MSG_EPOCH_STARTED,
+                                            0,
+                                            before.configuration->boundary,
+                                            NULL};
         const struct vsr_event event = {VSR_EVENT_MESSAGE, 0, 0, &promise, 0};
         for (unsigned attempt = 0;
              mem_node_event(s.nodes[THIRD], &event).consumed == 0; attempt++) {
