@@ -145,8 +145,11 @@ struct vsr_transition {
     uint64_t learner_peer; /* A learner owed a recovery response, or 0. */
     /* An idle learner's next round, or the end of its ROUND_SETTLE's turn. */
     uint64_t warm_at;
+    /* The next question to a member of the seed. Unset, it is due. */
+    uint64_t seed_at;
     uint32_t warm_cursor;
     uint32_t epoch_cursor;
+    uint32_t seed_cursor;
     uint32_t best_lease;
     uint32_t best_offer;
     uint32_t local_offer;
@@ -256,7 +259,7 @@ void vsr_transition_init(struct vsr *v, void *memory, size_t size)
     t->best_lease = t->best_offer = t->local_offer = VSR_INDEX_NONE;
     t->target.lease = t->target.offer = t->target.entries_lease =
         VSR_INDEX_NONE;
-    t->retry_at = t->election_at = t->warm_at = VSR_NO_DEADLINE;
+    t->retry_at = t->election_at = t->warm_at = t->seed_at = VSR_NO_DEADLINE;
 }
 
 static bool expired(const struct vsr *v, uint64_t at)
@@ -2007,6 +2010,17 @@ static bool recovery_poll(struct vsr *v)
     return false;
 }
 
+/* Fills in a GET_STATE that asks for the current offer. */
+static bool discovery_request(struct vsr *v, struct vsr_fetch *request)
+{
+    *request = (struct vsr_fetch){
+        .max_bytes =
+            v->options.limits.command_bytes + v->options.limits.manifest_bytes,
+        .max_entries = 1,
+    };
+    return vsr_protocol_nonce(v, &request->nonce);
+}
+
 static bool discovery_poll(struct vsr *v)
 {
     struct vsr_transition *t = transition(v);
@@ -2025,12 +2039,8 @@ static bool discovery_poll(struct vsr *v)
         t->discovery_peer = warm_peer(v);
     if (t->discovery_waiting && t->round == ROUND_EPOCH)
         t->discovery_peer = epoch_peer(v);
-    struct vsr_fetch request = {
-        .max_bytes =
-            v->options.limits.command_bytes + v->options.limits.manifest_bytes,
-        .max_entries = 1,
-    };
-    if (!vsr_protocol_nonce(v, &request.nonce))
+    struct vsr_fetch request;
+    if (!discovery_request(v, &request))
         return true;
     if (!send_control(v, t->discovery_peer, VSR_MSG_GET_STATE, 0, &request,
                       NULL, 0))
@@ -2038,6 +2048,45 @@ static bool discovery_poll(struct vsr *v)
     t->discovery_nonce = request.nonce;
     t->discovery_waiting = true;
     t->retry_at = vsr_after(v, v->options.retry_ns);
+    return true;
+}
+
+/* Whether the replica could now ask a member of its seed for the way to a later
+ * epoch. An epoch older than the seed's is one that the group has left, and
+ * everyone in it may have retired. While STARTING it would drop the answer, and
+ * the runtime polls no RETIRED or FAILED replica. */
+static bool asks_seed(const struct vsr *v)
+{
+    const struct vsr_membership *seed = v->options.seed;
+    return v->status.epoch < seed->epoch &&
+           (seed->count > 1 || seed->members[0].id != v->options.replica) &&
+           v->status.state != VSR_STATE_STARTING && hard_safe(v) &&
+           vsr_operation_available(v, VSR_OP_SEND, 0);
+}
+
+/* One question beside whatever else the replica does
+ * (decisions/restarted-replica-asks-its-seed). A member of a later epoch answers
+ * a GET_STATE with NEW_EPOCH, whoever sent it. The nonce is kept nowhere, so an
+ * offer, which a member of this replica's own epoch answers with, matches
+ * nothing. */
+static bool seed_poll(struct vsr *v)
+{
+    struct vsr_transition *t = transition(v);
+    const struct vsr_membership *seed = v->options.seed;
+    if (!v->time_set || !asks_seed(v) ||
+        (t->seed_at != VSR_NO_DEADLINE && !expired(v, t->seed_at)))
+        return false;
+    uint32_t index = t->seed_cursor % seed->count;
+    if (seed->members[index].id == v->options.replica)
+        index = (index + 1) % seed->count;
+    struct vsr_fetch request;
+    if (!discovery_request(v, &request))
+        return true;
+    if (!send_control(v, seed->members[index].id, VSR_MSG_GET_STATE, 0,
+                      &request, NULL, 0))
+        return false;
+    t->seed_cursor = index + 1;
+    t->seed_at = vsr_after(v, v->options.retry_ns);
     return true;
 }
 
@@ -2260,7 +2309,7 @@ bool vsr_transition_poll(struct vsr *v)
         return next_view(v);
     return view_poll(v) || warm_poll(v) || recovery_poll(v) ||
            discovery_poll(v) || start_view_poll(v) ||
-           recover_response_poll(v) || server_poll(v);
+           recover_response_poll(v) || server_poll(v) || seed_poll(v);
 }
 
 /* A discovery reply that is not a chunk for a selected transfer: an offer
@@ -2773,6 +2822,7 @@ uint64_t vsr_transition_deadline(const struct vsr *v)
     earliest(&result, t->target.room_at, target_gives_up(v));
     earliest(&result, t->warm_at,
              (warm_idle(v) || settling(v)) && hard_safe(v));
+    earliest(&result, t->seed_at, asks_seed(v));
     for (uint32_t i = 0; i < v->options.limits.transfers; i++) {
         const struct retained_offer *offer = &t->offers[i];
         const struct state_server *server = &t->servers[i];

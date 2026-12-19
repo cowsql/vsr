@@ -48,7 +48,7 @@ are stable across membership changes and independent of transport addresses.
 | Start mode | Seed and store | Startup behavior |
 | --- | --- | --- |
 | `NEW` | Common epoch-0 membership containing this replica; empty store | Establish the agreed genesis state and initialize storage |
-| `RECOVER` | A discovery seed; matching local store if available | Restore local state and perform quorum recovery when required; a replica absent from its group resumes warm-up |
+| `RECOVER` | A seed that names a current member; matching local store if available | Restore local state and perform quorum recovery when required; a replica absent from its group resumes warm-up |
 | `JOIN` | Known membership excluding this replica, which never voted in any group; empty store | Warm as `join_role` without voting; await logged admission |
 
 The first step starts asynchronous `LOAD_RECOVERY`. `NOT_FOUND` means no
@@ -69,6 +69,16 @@ the seed warms up as `join_role`, or as a witness under `MEMBER_NONE`. A
 surviving store's persisted role takes precedence. Warm-up is continuous: a
 WARMING learner rediscovers the members it knows every heartbeat and catches up, or follows a later epoch, until a
 reconfiguration admits it.
+
+Start a replica again with a seed that names at least one current member of the
+group, also when its store survives. Every member that the store names may have been
+removed while the replica was down, and a RETIRED one answers nothing and redirects
+nobody. While the replica's epoch is older than its seed's, it asks the members of the
+seed for the later one, beside its other work (docs/protocol.md "Epoch handoff and
+witnesses"). With a store, a seed that isn't newer than it adds nothing. A running
+replica can fall as far behind: every member in its `vsr_status.configuration` and in
+its seed has left the group. It can't find the group by itself. Stop it, and start it
+again with its store and such a seed.
 
 A replica that may have voted in any group restarts with `RECOVER`, whatever
 its seed, and never with `JOIN`. `JOIN` states that the replica never voted.
