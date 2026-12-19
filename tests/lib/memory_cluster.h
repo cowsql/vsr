@@ -131,6 +131,8 @@ void mem_node_lose_disk(struct mem_node *node);
 void mem_node_seed(struct mem_node *node, const struct vsr_membership *seed);
 /* Adds one synthetic hard-state record to a crashed node's store
  * and its log accounting, then persists it. For synthetic recovery fixtures. */
+/* Adds and flushes a hand-built revision while the node is down. */
+void mem_node_seed_store(struct mem_node *node, const struct vsr_store *store);
 void mem_node_seed_hard(struct mem_node *node,
                         const struct vsr_hard_state *hard);
 int mem_node_restart(struct mem_node *node, struct vsr_id incarnation);

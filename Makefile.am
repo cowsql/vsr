@@ -41,7 +41,7 @@ src_libvsr_a_SOURCES += src/io/cursor.h src/io/wire.h src/io/codec.h \
   src/io/stream.h src/io/store.h src/io/snapshot.h src/io/engine.h \
   src/io/errors.h src/io/uring.h src/io/uapi/io_uring.h src/io/uapi/io_uring/zcrx.h \
   src/sim/sim.h
-noinst_HEADERS = tests/lib/check.h
+noinst_HEADERS = tests/lib/check.h tests/lib/history.h
 
 UNIT_TESTS = tests/unit/checked tests/unit/objects tests/unit/random tests/unit/memory \
   tests/unit/validate tests/unit/runtime tests/unit/reads tests/unit/protocol tests/unit/memory_watch

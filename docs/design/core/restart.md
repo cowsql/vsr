@@ -115,6 +115,12 @@ applied, the stored clients and the floor of the selection become the base's. Fe
 append, replay and normal then run as for any target. A RESTORE that leaves entries above its
 base marks them partial.
 
+The stored RESTORE and a status observation have different fences. RESTORE may lower the
+stored commitment while the last normal view still names the old history. Within one run,
+`vsr_status` must not show a lower `committed` until it reports the later `restart`. The
+host must not see the new base's commitment paired with the old history's number, even
+between RESTORE and NORMAL (S3 in [the harnesses](../harnesses.md)).
+
 ### Fences that a later number relaxes
 
 Each of them holds unchanged within one restart number. For a foreign target, or a message
@@ -138,9 +144,9 @@ of a later number, this changes:
 Both stores accept a RESTORE below the beginning of the log. When the log does not
 continue the new base, the RESTORE discards it. See [Indexed storage](../../vsr-api.md#indexed-storage).
 
-The round requires updating the oracles in `docs/design/harnesses.md`
-(H5, H9, H10, S3, W2 and W3) to compare histories within one restart number
-and across a restart through the survived position.
+The oracles in `docs/design/harnesses.md` (H5, H9, H10, S3, W2 and W3)
+compare histories within one restart number and across a restart through
+the survived position.
 
 ### Handoff and restart
 
@@ -191,6 +197,11 @@ round, installation of a later number or recovery of a whole group.
 `tests/unit/protocol.c` issues the four kinds of hard record directly and
 checks their STORE and SYNC frontiers. None of these tests needs the
 whole-group restart round.
+
+`tests/unit/memory_cluster.c` and `tests/integration/restart.c` boot separate histories.
+They check that the harnesses accept a changed tail but still reject disagreement within a
+number or across a reported shared prefix. They do not prove that the round chose the best
+history or reported the greatest valid survived position.
 
 ## Known limits
 

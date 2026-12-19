@@ -3,6 +3,8 @@
 #include "lib/memory_cluster.h"
 
 #include "lib/check.h"
+#include "lib/history.h"
+#include "protocol.h"
 
 #include <inttypes.h>
 #include <stdarg.h>
@@ -65,11 +67,12 @@ struct mem_admission {
     bool fenced;
 };
 
-/* Cluster-wide execution record of one client request number. */
+/* Execution record of one client request number in one history. */
 struct mem_execution {
     struct vsr_request_id request;
     uint64_t op;
     struct vsr_value result;
+    uint32_t restart;
 };
 
 struct mem_client_latest {
@@ -103,6 +106,15 @@ struct mem_log {
     bool telling;  /* A ROOM was given to this incarnation. */
 };
 
+struct mem_history {
+    struct mem_history *next;
+    const struct vsr_entry **applied;
+    size_t applied_count;
+    const struct vsr_entry **committed;
+    size_t committed_count;
+    uint32_t restart;
+};
+
 struct mem_node {
     struct mem_cluster *cluster;
     struct mem_graph *metadata;
@@ -124,10 +136,8 @@ struct mem_node {
     uint64_t checksum;
     void *application;
     struct mem_graph *history_graph;
-    const struct vsr_entry **history;
-    size_t history_count;
-    const struct vsr_entry **committed_history;
-    size_t committed_count;
+    struct mem_history *histories;
+    uint32_t application_restart;
     struct mem_answer *answers;
     size_t answer_count;
     struct vsr_read_fence *reads;
@@ -158,6 +168,7 @@ struct mem_cluster {
     const struct mem_application *application;
     uint32_t manifest_spans;
     struct mem_graph *oracle;
+    struct history_lineage lineage;
     struct mem_execution *executions;
     size_t execution_count;
     struct mem_client_latest *clients;
@@ -167,6 +178,7 @@ struct mem_cluster {
 static void action_prerequisites(struct mem_node *node,
                                  const struct vsr_op *op);
 static void observe_store(struct mem_node *node, uint64_t first);
+static uint32_t reported_restart(struct mem_node *node);
 
 /* Contract violations name the node, the operation, and the observed values
  * so a failing seed or test explains itself without a debugger. */
@@ -688,6 +700,7 @@ static struct mem_step submit_graph(struct mem_node *node,
                                update.consumed == 1
                            ? event.id
                            : 0;
+    (void)reported_restart(node);
     outputs_accept(node, &update);
     check_deadline(node, input, &update, result.result);
     /* A successfully completed effect may already have had its operation
@@ -881,19 +894,107 @@ static struct mem_delivery *message_append(struct mem_cluster *cluster,
     return messages;
 }
 
-static void history_record(struct mem_node *node, const struct vsr_entry *entry)
+static struct mem_history *find_history(const struct mem_node *node,
+                                        uint32_t number)
+{
+    for (struct mem_history *h = node->histories; h != NULL; h = h->next)
+        if (h->restart == number)
+            return h;
+    return NULL;
+}
+
+static struct mem_history *node_history(struct mem_node *node, uint32_t number)
+{
+    struct mem_history *h = find_history(node, number);
+    if (h == NULL) {
+        h = calloc(1, sizeof(*h));
+        CHECK(h != NULL);
+        h->restart = number;
+        h->next = node->histories;
+        node->histories = h;
+    }
+    return h;
+}
+
+static void record_entry(struct mem_node *node, const struct vsr_entry *entry,
+                         const struct vsr_entry ***entries, size_t *count)
 {
     CHECK(entry->op != 0 && entry->op < SIZE_MAX);
-    if (entry->op <= node->history_count) {
-        CHECK(mem_entry_equal(node->history[(size_t)entry->op - 1], entry));
+    if (entry->op <= *count) {
+        CHECK(mem_entry_equal((*entries)[(size_t)entry->op - 1], entry));
         return;
     }
-    CHECK(entry->op == node->history_count + 1);
-    /* This independent history is never truncated, including on crash/replay. */
-    node->history = resize(node->history, node->history_count + 1,
-                           sizeof(const struct vsr_entry *));
-    node->history[node->history_count++] =
-        mem_clone(node->history_graph, MEM_ENTRY, entry);
+    CHECK(entry->op == *count + 1);
+    *entries = resize(*entries, *count + 1, sizeof(**entries));
+    (*entries)[(*count)++] = mem_clone(node->history_graph, MEM_ENTRY, entry);
+}
+
+static bool same_request(struct vsr_request_id a, struct vsr_request_id b)
+{
+    return same_id(a.client, b.client) && a.number == b.number;
+}
+
+static bool same_execution(const struct mem_execution *known, uint64_t at,
+                           const struct vsr_value *value)
+{
+    return known->op == at && known->result.code == value->code &&
+           mem_blob_equal(&known->result.data, &value->data);
+}
+
+static void report_history(struct mem_node *node, struct history_report report)
+{
+    struct mem_cluster *cluster = node->cluster;
+    if (!history_report_add(&cluster->lineage, report))
+        return;
+    /* A late report can connect two histories we already observed. */
+    for (size_t i = 0; i < cluster->execution_count; i++) {
+        const struct mem_execution *a = &cluster->executions[i];
+        for (size_t j = i + 1; j < cluster->execution_count; j++) {
+            const struct mem_execution *b = &cluster->executions[j];
+            if (!same_request(a->request, b->request))
+                continue;
+            const uint64_t shared =
+                history_prefix(&cluster->lineage, a->restart, b->restart);
+            if (a->op <= shared || b->op <= shared)
+                CHECK(same_execution(a, b->op, &b->result));
+        }
+    }
+}
+
+static uint32_t reported_restart(struct mem_node *node)
+{
+    struct vsr_status status;
+    vsr_get_status(node->core, &status);
+    report_history(
+        node, (struct history_report){status.restart,
+                                      vsr_protocol_const(node->core)->origin,
+                                      status.survived});
+    return status.restart;
+}
+
+static void history_record(struct mem_node *node, const struct vsr_entry *entry)
+{
+    struct mem_history *h = node_history(node, node->application_restart);
+    record_entry(node, entry, &h->applied, &h->applied_count);
+}
+
+/* A change of history can carry an already-applied common prefix forward.
+ * INSTALL instead supplies the application and its history from the image. */
+static void application_history(struct mem_node *node)
+{
+    const uint32_t restart = reported_restart(node);
+    if (node->application_restart == restart)
+        return;
+    const struct mem_history *old =
+        find_history(node, node->application_restart);
+    const uint64_t shared = history_prefix(&node->cluster->lineage,
+                                           node->application_restart, restart);
+    CHECK(node->applied == 0 ||
+          (old != NULL && node->applied <= old->applied_count &&
+           node->applied <= shared));
+    node->application_restart = restart;
+    for (uint64_t i = 0; i < node->applied; i++)
+        history_record(node, old->applied[i]);
 }
 
 static uint64_t checksum_byte(uint64_t checksum, unsigned char byte)
@@ -901,48 +1002,50 @@ static uint64_t checksum_byte(uint64_t checksum, unsigned char byte)
     return (((checksum & (UINT64_MAX >> 7)) << 7) | (checksum >> 57)) ^ byte;
 }
 
-static const struct mem_execution *
-execution_find(const struct mem_cluster *cluster, struct vsr_request_id request)
+/* Results are unique in each history; an executed request in the shared
+ * prefix must also keep its op and result, including after a crash. */
+static bool execution_known(const struct mem_node *node,
+                            const struct vsr_op *op, uint32_t restart,
+                            struct vsr_request_id request, uint64_t at,
+                            const struct vsr_value *value)
 {
+    const struct mem_cluster *cluster = node->cluster;
+    bool found = false;
     for (size_t i = 0; i < cluster->execution_count; i++) {
-        const struct mem_execution *execution = &cluster->executions[i];
-        if (same_id(execution->request.client, request.client) &&
-            execution->request.number == request.number)
-            return execution;
+        const struct mem_execution *known = &cluster->executions[i];
+        if (!same_request(known->request, request))
+            continue;
+        const uint64_t shared =
+            history_prefix(&cluster->lineage, restart, known->restart);
+        if (at > shared && known->op > shared)
+            continue;
+        ORACLE(node, op, same_execution(known, at, value),
+               "client %" PRIu64 ":%" PRIu64 " number %" PRIu64
+               " at op %" PRIu64 " code %" PRId32 " size %" PRIu64
+               " differs from restart %" PRIu32 " op %" PRIu64 " code %" PRId32
+               " size %" PRIu64,
+               request.client.hi, request.client.lo, request.number, at,
+               value->code, value->data.size, known->restart, known->op,
+               known->result.code, known->result.data.size);
+        found |= known->restart == restart || op->type == VSR_OP_REPLY;
     }
-    return NULL;
+    return found;
 }
 
-/* Every replica executes a request number at one op with one result. The
- * cluster-wide table outlives crashes, so replays are compared as well. */
 static void execution_record(struct mem_node *node, const struct vsr_op *op,
                              const struct vsr_entry *entry,
                              const struct vsr_value *value)
 {
     struct mem_cluster *cluster = node->cluster;
-    const struct mem_execution *known = execution_find(cluster, entry->request);
-    struct mem_execution *execution;
-    if (known != NULL) {
-        ORACLE(node, op, known->op == entry->op,
-               "client %" PRIu64 ":%" PRIu64 " number %" PRIu64
-               " executes at op %" PRIu64 " after op %" PRIu64,
-               entry->request.client.hi, entry->request.client.lo,
-               entry->request.number, entry->op, known->op);
-        ORACLE(node, op,
-               known->result.code == value->code &&
-                   mem_blob_equal(&known->result.data, &value->data),
-               "client %" PRIu64 ":%" PRIu64 " number %" PRIu64
-               " at op %" PRIu64 " produced code %" PRId32 " size %" PRIu64
-               " after code %" PRId32 " size %" PRIu64,
-               entry->request.client.hi, entry->request.client.lo,
-               entry->request.number, entry->op, value->code, value->data.size,
-               known->result.code, known->result.data.size);
+    if (execution_known(node, op, node->application_restart, entry->request,
+                        entry->op, value))
         return;
-    }
     cluster->executions =
         resize(cluster->executions, cluster->execution_count + 1,
                sizeof(*cluster->executions));
-    execution = &cluster->executions[cluster->execution_count++];
+    struct mem_execution *execution =
+        &cluster->executions[cluster->execution_count++];
+    execution->restart = node->application_restart;
     execution->request = entry->request;
     execution->op = entry->op;
     execution->result = *value;
@@ -1091,20 +1194,19 @@ static void observe_store(struct mem_node *node, uint64_t first)
                    " whose DROP named revision %" PRIu64,
                    sequence, id.hi, id.lo, hold->dropped);
         }
-        for (uint64_t op = 1; op <= recovered->hard.committed; op++) {
+        const struct vsr_hard_state *hard = &recovered->hard;
+        const struct vsr_recovered *previous =
+            mem_store_recovered(node->store, sequence - 1);
+        const uint32_t number = VSR_VIEW_RESTART(hard->last_normal_view);
+        CHECK(previous == NULL ||
+              number >= VSR_VIEW_RESTART(previous->hard.last_normal_view));
+        report_history(node, (struct history_report){number, hard->origin,
+                                                     hard->survived});
+        struct mem_history *h = node_history(node, number);
+        for (uint64_t op = 1; op <= hard->committed; op++) {
             const struct vsr_entry *entry = revision_entry(node, sequence, op);
             CHECK(entry != NULL);
-            if (op <= node->committed_count) {
-                CHECK(mem_entry_equal(node->committed_history[(size_t)op - 1],
-                                      entry));
-            } else {
-                CHECK(op == node->committed_count + 1);
-                node->committed_history =
-                    resize(node->committed_history, node->committed_count + 1,
-                           sizeof(const struct vsr_entry *));
-                node->committed_history[node->committed_count++] =
-                    mem_clone(node->history_graph, MEM_ENTRY, entry);
-            }
+            record_entry(node, entry, &h->committed, &h->committed_count);
         }
     }
 }
@@ -1440,25 +1542,14 @@ static void action_prerequisites(struct mem_node *node, const struct vsr_op *op)
             CHECK(mem_blob_equal(&client->result.data, &reply->result.data));
         }
         if ((reply->flags & VSR_REPLY_EXECUTED) != 0) {
-            const struct mem_execution *known =
-                execution_find(node->cluster, reply->request);
-            ORACLE(node, op, known != NULL,
+            const uint32_t restart = reported_restart(node);
+            ORACLE(node, op,
+                   execution_known(node, op, restart, reply->request, reply->op,
+                                   &reply->result),
                    "EXECUTED reply for client %" PRIu64 ":%" PRIu64
                    " number %" PRIu64 " that no replica executed",
                    reply->request.client.hi, reply->request.client.lo,
                    reply->request.number);
-            ORACLE(node, op,
-                   known->op == reply->op &&
-                       known->result.code == reply->result.code &&
-                       mem_blob_equal(&known->result.data, &reply->result.data),
-                   "EXECUTED reply for client %" PRIu64 ":%" PRIu64
-                   " number %" PRIu64 " reports op %" PRIu64 " code %" PRId32
-                   " size %" PRIu64 " but it executed at op %" PRIu64
-                   " code %" PRId32 " size %" PRIu64,
-                   reply->request.client.hi, reply->request.client.lo,
-                   reply->request.number, reply->op, reply->result.code,
-                   reply->result.data.size, known->op, known->result.code,
-                   known->result.data.size);
         }
         if (reply->status == VSR_REPLY_STALE_REQUEST) {
             const struct mem_client_latest *latest =
@@ -1598,8 +1689,8 @@ snapshot_capture(struct mem_node *node, const struct vsr_snapshot_task *task)
     snapshot->history = mem_graph_alloc(snapshot->graph, (size_t)task->op,
                                         sizeof(const struct vsr_entry *));
     for (uint64_t i = 0; i < task->op; i++)
-        snapshot->history[(size_t)i] =
-            mem_clone(snapshot->graph, MEM_ENTRY, node->history[(size_t)i]);
+        snapshot->history[(size_t)i] = mem_clone(snapshot->graph, MEM_ENTRY,
+                                                 mem_node_history(node, i + 1));
     mem_store_checkpoint_from_revision(node->store, checkpoint, task->sequence);
     struct mem_cluster *cluster = node->cluster;
     const size_t count = cluster->snapshot_count;
@@ -1619,6 +1710,7 @@ static int snapshot_execute(struct mem_node *node, struct mem_effect *effect)
     if (effect->op.type == VSR_OP_SNAPSHOT_CAPTURE) {
         if (mem_store_readable(node->store) < task->sequence)
             return VSR_IO_RETRY;
+        application_history(node);
         effect->result = mem_clone(effect->result_graph, MEM_CHECKPOINT,
                                    snapshot_capture(node, task));
         return VSR_IO_OK;
@@ -1674,6 +1766,7 @@ static int snapshot_execute(struct mem_node *node, struct mem_effect *effect)
         return VSR_IO_OK;
     case VSR_OP_SNAPSHOT_INSTALL:
         CHECK(task->op == hold->snapshot->checkpoint->op);
+        node->application_restart = reported_restart(node);
         for (uint64_t i = 0; i < task->op; i++)
             history_record(node, hold->snapshot->history[(size_t)i]);
         node->applied = task->op;
@@ -1795,6 +1888,7 @@ bool mem_node_execute(struct mem_node *node, size_t index, int status)
         struct vsr_value *results = mem_graph_alloc(
             effect->result_graph, apply->batch.count, sizeof(*results));
         CHECK(apply->batch.count != 0);
+        application_history(node);
         for (uint32_t i = 0; i < apply->batch.count; i++) {
             results[i].reserved = 0;
             results[i].code =
@@ -2108,18 +2202,23 @@ void mem_node_seed(struct mem_node *node, const struct vsr_membership *seed)
     node->options.seed = mem_clone(node->metadata, MEM_MEMBERSHIP, seed);
 }
 
+void mem_node_seed_store(struct mem_node *node, const struct vsr_store *store)
+{
+    CHECK(node->core == NULL);
+    const struct vsr_op op = {.type = VSR_OP_STORE, .data = store};
+    CHECK(mem_store_submit(node->store, store) == VSR_IO_OK);
+    log_emit(node, &op);
+    CHECK(mem_store_sync(node->store, store->sequence) == VSR_IO_OK);
+}
+
 void mem_node_seed_hard(struct mem_node *node,
                         const struct vsr_hard_state *hard)
 {
-    CHECK(node->core == NULL);
     uint64_t sequence = mem_store_readable(node->store) + 1;
     CHECK(sequence > 1);
     const struct vsr_change change = {VSR_STORE_HARD_STATE, 1, 0, hard};
     const struct vsr_store tx = {sequence, &change, 1, 0};
-    const struct vsr_op op = {.type = VSR_OP_STORE, .data = &tx};
-    CHECK(mem_store_submit(node->store, &tx) == VSR_IO_OK);
-    log_emit(node, &op);
-    CHECK(mem_store_sync(node->store, sequence) == VSR_IO_OK);
+    mem_node_seed_store(node, &tx);
 }
 
 int mem_node_restart(struct mem_node *node, struct vsr_id incarnation)
@@ -2146,9 +2245,10 @@ uint64_t mem_node_checksum(const struct mem_node *node)
 const struct vsr_entry *mem_node_history(const struct mem_node *node,
                                          uint64_t op)
 {
-    if (op == 0 || op > node->history_count)
+    const struct mem_history *h = find_history(node, node->application_restart);
+    if (h == NULL || op == 0 || op > h->applied_count)
         return NULL;
-    return node->history[(size_t)op - 1];
+    return h->applied[(size_t)op - 1];
 }
 
 size_t mem_node_replies(const struct mem_node *node)
@@ -2190,6 +2290,17 @@ static bool installed_untold(const struct mem_node *node)
     return false;
 }
 
+static void compare_entries(const struct vsr_entry *const *a, size_t a_count,
+                            const struct vsr_entry *const *b, size_t b_count,
+                            uint64_t through)
+{
+    size_t common = a_count < b_count ? a_count : b_count;
+    if (through < common)
+        common = (size_t)through;
+    for (size_t k = 0; k < common; k++)
+        CHECK(mem_entry_equal(a[k], b[k]));
+}
+
 void mem_cluster_check(const struct mem_cluster *cluster)
 {
     for (size_t i = 0; i < cluster->node_count; i++) {
@@ -2206,24 +2317,29 @@ void mem_cluster_check(const struct mem_cluster *cluster)
             CHECK(status.outstanding_ops == node->effect_count);
             CHECK(status.outstanding_leases == node->lease_count);
         }
-        for (size_t j = i + 1; j < cluster->node_count; j++) {
-            const struct mem_node *other = cluster->nodes[j];
-            size_t common = node->history_count < other->history_count
-                                ? node->history_count
-                                : other->history_count;
-            for (size_t k = 0; k < common; k++)
-                CHECK(mem_entry_equal(node->history[k], other->history[k]));
-            common = node->committed_count < other->committed_count
-                         ? node->committed_count
-                         : other->committed_count;
-            for (size_t k = 0; k < common; k++)
-                CHECK(mem_entry_equal(node->committed_history[k],
-                                      other->committed_history[k]));
+        for (const struct mem_history *a = node->histories; a != NULL;
+             a = a->next) {
+            for (size_t j = i; j < cluster->node_count; j++) {
+                const struct mem_history *b =
+                    j == i ? a : cluster->nodes[j]->histories;
+                for (; b != NULL; b = b->next) {
+                    const uint64_t through = history_prefix(
+                        &cluster->lineage, a->restart, b->restart);
+                    if (a != b) {
+                        compare_entries(a->applied, a->applied_count,
+                                        b->applied, b->applied_count, through);
+                        compare_entries(a->committed, a->committed_count,
+                                        b->committed, b->committed_count,
+                                        through);
+                    }
+                    compare_entries(a->applied, a->applied_count, b->committed,
+                                    b->committed_count, through);
+                    if (a != b)
+                        compare_entries(a->committed, a->committed_count,
+                                        b->applied, b->applied_count, through);
+                }
+            }
         }
-        for (size_t k = 0; k < node->history_count && k < node->committed_count;
-             k++)
-            CHECK(
-                mem_entry_equal(node->history[k], node->committed_history[k]));
     }
 }
 
@@ -2249,8 +2365,13 @@ void mem_cluster_destroy(struct mem_cluster *cluster)
         free(node->admissions);
         free(node->reads);
         free(node->answers);
-        free(node->history);
-        free(node->committed_history);
+        while (node->histories != NULL) {
+            struct mem_history *h = node->histories;
+            node->histories = h->next;
+            free(h->applied);
+            free(h->committed);
+            free(h);
+        }
         free(node->output);
         free(node->leases);
         free(node->effects);
@@ -2263,6 +2384,7 @@ void mem_cluster_destroy(struct mem_cluster *cluster)
     }
     free(cluster->snapshots);
     free(cluster->executions);
+    free(cluster->lineage.reports);
     free(cluster->clients);
     mem_graph_destroy(cluster->oracle);
     free(cluster->nodes);
