@@ -31,8 +31,8 @@ immutable offers"; [vsr-api.md](../../vsr-api.md) "Log and checkpoint
 transfer" gives the message forms; [model.md](../model.md)
 "Replication and recovery" gives the durability policies. This doc says how
 the code keeps those promises; [recovery.md](recovery.md) has quorum recovery
-and boot restore, and [transfer.md](transfer.md) discovery, state transfer and
-the fetch server.
+and boot restore, [transfer.md](transfer.md) discovery, state transfer and
+the fetch server, and [restart.md](restart.md) the restart of a whole group.
 
 ## Invariants
 

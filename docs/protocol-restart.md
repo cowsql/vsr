@@ -1,0 +1,317 @@
+# Restart of a whole group
+
+This document is part of the [protocol contract](protocol.md). It says how a group
+goes on after more members than its `f` lost what ordinary recovery needs, what may be
+gone then, and how that is reported. [The adapter reference](vsr-api.md) says how a host
+uses it. `n`, `f` and `q = n - f` are those of the protocol contract.
+
+## What it is for
+
+A recovering member needs answers from `q` other members that are NORMAL. Once more than
+`f` members recover at the same time there are fewer than `q` others left, and no
+recovery of that group ever ends. Under `VSR_REPLICATED` every restart recovers, so one
+power cut does this to a whole group, with every disk intact. Under `VSR_DURABLE` it
+takes the loss of more than `f` disks.
+
+Such a group goes on from the best history that its disks kept. This gives up
+durability, never agreement: all members end with one history, the surviving history of
+one of them. Operations that were answered shortly before the outage may be gone, and
+every member, every reply and the client library say so.
+
+What is kept for certain:
+
+- every committed operation through the survived position, which is reported;
+- every committed operation that a member which never went down had acknowledged, if
+  that member took part. Not more than that: an operation is committed once `q` members
+  hold it, so up to `f` members that stay up may lack it, and if all who had it lost it
+  with the power, no copy is left.
+
+Recovery with at most `f` members down is untouched: the round below never starts then.
+
+## The restart number
+
+Every group has a restart number, 0 at first. It grows each time the group restarts from
+what its disks kept. It is the high part of the view number:
+
+```text
+view = restart number × 2^40 + count within it
+```
+
+So it orders before the view wherever views are compared, and everything that carries a
+view carries it: each message, hard state, entry, checkpoint, offer, fence and reply.
+`VSR_VIEW_RESTART(view)` in `include/vsr.h` gives it. The primary of a view is the full
+member at `view % full_count`, as always. A new epoch begins in view
+`restart number × 2^40`, the restart number being that of the group which committed the
+boundary. A group uses at most 2^40 views in one restart number and 2^24 restart
+numbers; a member that would pass either latches `VSR_FAILURE_EXHAUSTED`.
+
+An entry is named by epoch, view and op. No restart number is ever given to two
+histories, so this name stays unique: two logs that hold the same entry hold the same
+entries before it, whatever was lost in between. The limits are under "What this does
+not cover".
+
+Restart numbers order first, then epochs, then views. A message of an earlier restart
+number than its receiver's is dropped, unless it asks for something: a RECOVERY, a
+discovery, a RESTART_CALL, or a message of an earlier epoch, which is answered with
+NEW_EPOCH. The answer tells the sender the later number.
+
+## When a group restarts
+
+A member is *stuck* while it is RECOVERING and lacks the answers it needs. One that has
+them will finish. All of this must hold:
+
+1. Every member of the group has answered, except those that an operator named as gone
+   for good. At least `q` take part.
+2. The stuck members and the gone ones that didn't answer are more than `f`.
+3. At most `f` members lost their store, or an operator's order says to go on.
+4. The group is `VSR_REPLICATED`, or an operator's order says to go on.
+
+A member whose store was missing or set aside at its start, and that hasn't recovered
+since, has lost its store. It says so and offers no history.
+
+With 1 and 2 true, the old number is dead: see "Why the old number is over". Two parts
+of a divided group can't both have `q` members, so an order to one member is enough and
+can't start two groups.
+
+An **operator's order** (`VSR_EVENT_RESTART`) names members that are gone for good, and
+may carry `VSR_RESTART_LOSSY`: go on although the members that are left may lack writes
+that only lost disks held. A durable group never restarts without that flag. A group in
+which every store is missing restarts with it too, in epoch 0, with an empty history. An
+order is kept in memory until the member that got it is NORMAL in a later restart number,
+stops, or gets another one. A member that waits for an order reports
+`VSR_WAITING_OPERATOR`.
+
+## The round
+
+Two messages carry it.
+
+| Message | Body |
+| --- | --- |
+| RESTART_CALL | a nonce; a ballot, or 0; the member that should lead, or 0; the operator's order as far as the caller knows it; the caller's epoch descriptor |
+| RESTART_ANSWER | the call's nonce; the nonce of the hold, or zero; the highest ballot promised; whether the member is stuck and whether it lost its store; its history as an offer, or none |
+
+**The survey.** A call with ballot 0 only asks, and binds nobody. A stuck member that
+got no quorum within `view_timeout_ns` sends one to every member of its group, and again
+each `view_timeout_ns`. So does a member that has an operator's order. When the answers
+meet the conditions above, the member that should lead is the full member with the best
+offer, the lowest ID among equals; if no full member offers anything, the full member
+with the lowest ID. A member that finds itself calls a ballot. One that finds another
+tells it, by a call that names it, and that member surveys for itself. A member that is
+installing an epoch never leads.
+
+**The ballot.** The leader picks the restart number after the highest one in any view or
+promise it was told of. The ballot is the first view of that number whose primary the
+leader is. It stores and flushes its own promise before it calls.
+
+**The promise.** A member that gets a ballot promises it if the ballot's restart number
+is higher than that of its own view and of every ballot it has promised, or if it is the
+very ballot that it promised last. It stores and flushes the promise, then answers.
+Otherwise it answers with the highest ballot it promised, and the leader starts over above
+that. So no number is promised to two leaders.
+
+A member that has promised *holds*. It sends no vote, no acknowledgment and no answer to
+a recovery, counts none, and finishes no recovery and no installation of an epoch. It
+answers requests with BUSY. Its history stands still, and it serves the history that it
+offered. The hold ends with
+
+- the outcome: any message of a restart number that is at or above the ballot's;
+- a higher ballot that it promises;
+- a call with ballot 0 from the member that it holds for: that round is given up;
+- `view_timeout_ns` without a call for its ballot: the leader is gone.
+- its own crash.
+
+Then a member that was NORMAL or changing view goes on as before, and a recovering one
+starts its recovery anew, with a fresh nonce. The promise itself stays in the store.
+
+**The decision.** The leader repeats its call every `heartbeat_ns`. Once every member
+that counts has promised the ballot, it asks them all once more, with a fresh nonce, and
+decides on those answers alone. An answer counts only if it names the same hold as that
+member's answer before the question was sent. So there was one moment, the one at which
+the last question was drawn, when all of them held. If the conditions still hold then, the
+leader decides. If not, if a full member now offers a better history than its own, if it
+hears of a restart number that it didn't know when it chose the ballot, or if a member
+stays silent for `view_timeout_ns`, it gives the round up: it sends a call with ballot 0 to
+every member. Then it joins the later number, or the survey goes on.
+
+**What wins.** Offers rank by last normal view, which the restart number leads, then by
+log end, then by the lower ID. Two kinds of history count for less:
+
+- An *unfinished* history: an installation has restored a checkpoint below a log that it
+  hasn't compared yet. It is marked as partial, and offers itself only through its
+  commitment. Any other interrupted installation leaves the beginning of a real history
+  and ranks as it is.
+- A witness's history counts only if the leader can install it. The witness's checkpoint
+  is a remote anchor, so the leader's own log must hold the entry that it closes with, or
+  the witness's log must begin at op 1. Otherwise the leader takes its own history.
+
+**The survived position** is the highest commitment among the answers whose last normal
+view equals the winner's and that aren't partial. Everything committed up to there is in
+the winning history. What comes after it may be there too, but nobody can tell whether it
+was what clients were told, so it counts as possibly gone.
+
+**The outcome.** The leader installs the winning history, stores a NORMAL record with the
+ballot as its view and last normal view and the survived position as its commitment, and
+flushes it. Only then does it lead, send
+START_VIEW, re-propose the rest of its log and take requests. Commitment needs `q` members
+as always, and each has flushed the new number before its first acknowledgment in it.
+
+## Members that join a later number
+
+Nobody but the leader installs anything in the round. Every other member, whether it took
+part, restarted later or was only cut off, joins the new number in the same way. Learners
+do too.
+
+A member that gets a message of a later restart number from a member of its group leaves
+what it was doing and becomes RECOVERING. It asks all members as in any recovery. The
+answer of the primary alone is enough, if
+
+- the member's store didn't lose anything it can't name: its last normal view is of an
+  earlier number, so it never voted in the new one, since it would have flushed that
+  first; and it has promised no ballot above that primary's view, or only ballots of its
+  own or ones that were given up;
+- or it lost its store and has itself promised a ballot of that very number since.
+
+Any other member needs `q` answers, as in every recovery. A learner goes on with its
+warm-up, at a NORMAL member of the later number. A member of an older epoch learns the
+later one from NEW_EPOCH and takes its history from a donor. None of them takes an offer
+of an earlier number than the highest it knows.
+
+**Nothing from an earlier number counts as committed** until it has been compared. A
+member may hold operations that are gone, also ones that it applied and knew to be
+committed. It keeps its data until the comparison shows what to drop, so that a second
+crash doesn't leave the leader as the only copy. It starts from one of three bases:
+
+1. Its own checkpoint, if the new history vouches for it: both logs hold the entry that
+   one of the two checkpoints closes with.
+2. Otherwise the checkpoint of the new history.
+3. Otherwise, if the new history has none, the empty state.
+
+It stores that base, with the base's op as its commitment, and the log above it stays as
+far as it continues the base. The client table becomes the base's: an answer to an
+operation that is gone must not be repeated. The application is installed from the base.
+Then the rest of the log is compared, replaced from the first entry that differs, and
+replayed, as in every state transfer. A later crash starts this over.
+
+A witness that joins doesn't wait for `f + 1` full members to hold the prefix. It has
+prepared nothing in the new number that it could forget.
+
+## Why the old number is over
+
+At the moment at which all members held, more than `f` of them were RECOVERING and had
+dropped every answer they had been given.
+
+- No quorum can act in an earlier number again. To vote or acknowledge, one of the
+  recovering members must recover first. For that it needs `q` NORMAL members of that
+  number, and fewer than `q` members are left that aren't recovering. A crash changes
+  nothing: such a member starts RECOVERING again. A member that installs an epoch isn't
+  counted among the recovering ones, so it may become NORMAL later without harm.
+- The shorter way, by the answer of a primary alone, is closed for them: they have
+  promised a ballot above every number that they know.
+- So everything that was ever committed was committed before that moment, and the answers
+  come after it. A committed operation is in the offer of each member that acknowledged
+  it, unless it was lost with the power.
+
+A history of last normal view `v` holds everything committed in a lower view, because
+the NORMAL record is stored after it, and a crash keeps a prefix of what was stored. Two
+histories of the same last normal view are prefixes of one another. So the highest rank
+loses nothing that another answer could have saved, except what an unfinished installation
+had already replaced.
+
+Two leaders can't both decide the same number, since the members that promised it to one
+refuse the other, and any two sets of `q` members share one. If two decide different
+numbers, the later one's answers include a member that promised the earlier number. Either
+that member had joined it, and then its history wins, or it can't join it any more, and
+then fewer than `q` members ever will.
+
+## A crash during the round
+
+- **A member crashes before its promise is flushed.** It has answered nothing.
+- **A member crashes after it.** The leader misses it in the last question and gives up
+  after `view_timeout_ns`, or meets a hold with another nonce and asks again. The member
+  starts RECOVERING and answers the next call.
+- **The leader crashes before its NORMAL record is flushed.** It has told nobody. The
+  members stop holding after `view_timeout_ns`, and the next round uses a higher number.
+  The promise that the leader flushed keeps it from calling the same ballot again.
+- **The leader crashes after it.** Its history has the highest last normal view of all.
+  It wins the next round, or the members that joined it win with the same history.
+- **A member crashes while it joins.** Its last normal view is still the old one, so it
+  joins again in the same way. What it has stored by then is marked partial or is the
+  beginning of the new history.
+- **Everything goes down again at any point.** The members answer once more, and the
+  history of the highest number wins.
+
+A restart after which nothing was known to be committed keeps the report of the one before
+it: the same survived position, for the same earlier numbers.
+
+## An outage in the middle of a membership change
+
+The round runs in one epoch, among the members of that epoch's group. Two rules make sure
+that it is the right one, also under `VSR_REPLICATED`:
+
+1. **A record that another member may rely on is flushed first.** A replica flushes the
+   record with which it first holds a new epoch's boundary as committed, before it sends
+   START_EPOCH or NEW_EPOCH for it. It flushes its INSTALLED record before it votes in the
+   epoch or sends EPOCH_STARTED.
+2. **A restart with an intact store owes a recovery only where the replica may have
+   voted.** That is the epoch of its store, if the store says INSTALLED or STEADY there and
+   the group names the replica. Otherwise it resumes what it was doing, as a durable restart
+   does: it goes on installing the epoch, serving as a donor, or warming up. A replica that
+   lost its store owes the recovery in every epoch, as before.
+
+So whoever was told of an epoch has been told by a replica whose disk holds its boundary.
+What follows:
+
+- **Nobody had flushed the new epoch.** Nobody was told of it. The old group restarts. Its
+  winning history may end in the RECONFIGURE, which the leader then commits, or may lack it,
+  and then the change is gone with the other lost operations.
+- **Some had.** They answer the members of the old epoch with NEW_EPOCH, also while they
+  recover, so everybody reaches the new epoch before any round of the old one can have all
+  its answers.
+- **In the new epoch, at most `f` members had installed it.** The others never voted there.
+  They install it from any replica that has the boundary. A replica that recovers in phase
+  INSTALLED serves them its history, but only through the boundary, marked partial: what
+  comes after it was never committed, since fewer than `q` members could vote.
+- **More than `f` had installed it and recover.** They are stuck, and the round runs in the
+  new epoch. A member that is still installing takes part: it promises and holds, but
+  offers nothing until it has the boundary, and isn't counted as stuck.
+
+A member without a store whose seed names an epoch past 0 knows no descriptor of it. It
+takes the one that the call brings, if the call's group is the one its seed names, stores it
+with its promise, and takes part as a member that lost its store.
+
+A member that joins a later number isn't kept waiting by a RECONFIGURE at the end of the
+history it takes, as a recovery is: it never voted in an epoch of that number.
+
+## What clients see
+
+Every reply carries the view, and so the restart number. `vsr_status` reports the number
+and the survived position; operations after that position, from before the restart, may be
+gone.
+
+A read barrier carries the restart number under which its `min_op` was seen. A replica
+grants it
+
+- as before, if the number is its own;
+- through the survived position, if the number is an earlier one that the report covers: a
+  `min_op` at or below that position has survived;
+- not yet, if the number is later than its own: that position is still ahead of it.
+
+In any other case the position may be lost. The read is answered with
+`VSR_REPLY_RESTARTED` at once, and never succeeds, also after the new history has grown
+past that position. `min_op = 0` asks for nothing and is never refused.
+
+A request whose outcome was unknown at the outage is retried as always. If its operation
+was lost, it executes once in the new history.
+
+## What this does not cover
+
+- An operator who names a member as gone that still runs, or that comes back, can lose
+  operations that only this member and others outside the round committed. The member
+  follows the group when it is back.
+- If every disk that knew a restart number is lost, the number can be used again.
+- If the only members of the old group that had flushed a membership change lose their
+  disks, or are named as gone, while the rest lose it with the power, the old group can
+  restart beside the new one. A member whose store names a later epoch than the one in which
+  its group restarted doesn't follow: it must be started again without its store.
+- A member that is cut off counts as one that hasn't answered. The group waits for it, or
+  for an operator's word that it is gone.

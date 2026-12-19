@@ -1,0 +1,40 @@
+# Replicated mode flushes the few records that others rely on after an outage
+
+Governs: `src/protocol.c`, `src/epochs.c`, `src/transition.c`
+
+Under `VSR_REPLICATED` the core issues a SYNC for four kinds of hard state, and nothing
+counts as safe past such a record until it is durable:
+
+- one that raises the promised ballot;
+- the first one whose last normal view is of a later restart number;
+- the first one that holds the boundary of its epoch as committed;
+- one that records the phase INSTALLED.
+
+In return a restart with an intact store owes a quorum recovery only in the epoch that its
+store names, and only if the store says INSTALLED or STEADY there and the group names the
+replica. `recovery_owed` in the hard state says why a recovery is owed: for a restart, or
+for a lost store. The second goes from epoch to epoch until it is paid, the first doesn't.
+
+Why:
+
+- An outage in the middle of a membership change could leave the old group and the new one
+  each unable to tell that the other exists. Whoever is told of an epoch must be able to
+  rely on a disk that holds its boundary.
+- After such an outage no member of the new group is NORMAL. If each restarted learner and
+  donor owed a quorum recovery, they would all wait for each other.
+- A vote in a restart number or in an epoch must not be forgotten by a replica whose store
+  is there. Then "my store names an earlier one" proves that it never voted in the later
+  one.
+- These records are rare: a flush or two for each membership change and each restart of a
+  group. No request waits for one otherwise.
+
+A SYNC covers everything stored before it, so the history that the record speaks of is
+durable with it.
+
+Rejected:
+
+- **No flush at all, as before.** The round would need the members of every later epoch
+  that may exist, which nobody can name.
+- **A flush of the restart number only.** It leaves the membership change open.
+- **Keeping the debt of every restart.** It is safe, but after an outage in a handoff
+  nobody could pay it.
