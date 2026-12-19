@@ -111,7 +111,8 @@ REGRESSION_TESTS = tests/regression/trim_resend \
   tests/regression/fence_before_normal tests/regression/called_catchup \
   tests/regression/hard_state_continues \
   tests/regression/recovery_below_view \
-  tests/regression/commit_before_start_view
+  tests/regression/commit_before_start_view \
+  tests/regression/seeded_recovery tests/regression/demoted_before_installed
 FUZZY_TESTS = tests/fuzzy/cluster tests/fuzzy/cluster_extended \
   tests/fuzzy/cluster_late_votes tests/fuzzy/cluster_late_membership \
   tests/fuzzy/cluster_room tests/fuzzy/iocluster
@@ -401,6 +402,16 @@ tests_regression_admitted_recovery_SOURCES = \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
 tests_regression_admitted_recovery_LDADD = $(LIBVSR)
+tests_regression_seeded_recovery_SOURCES = \
+  tests/regression/seeded_recovery.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_seeded_recovery_LDADD = $(LIBVSR)
+tests_regression_demoted_before_installed_SOURCES = \
+  tests/regression/demoted_before_installed.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_demoted_before_installed_LDADD = $(LIBVSR)
 tests_regression_witness_recovery_SOURCES = \
   tests/regression/witness_recovery.c \
   tests/lib/memory.c tests/lib/memory.h \
@@ -503,9 +514,9 @@ tests_fuzzy_cluster_late_votes_SOURCES = $(tests_fuzzy_cluster_SOURCES)
 tests_fuzzy_cluster_late_votes_CPPFLAGS = $(AM_CPPFLAGS) \
   -DCLUSTER_DEFAULT_COUNT=16 -DCLUSTER_DEFAULT_PROFILE=128
 tests_fuzzy_cluster_late_votes_LDADD = $(LIBVSR)
-# Two seeds of 32+128 in a row that reach no open problem; 2421 and 2424, on
-# either side, reach open problems. Seed 2422 fails if an admitted member that
-# lost its disk may forget that it owes a recovery.
+# Two seeds of 32+128 in a row that reach no open problem; many others do, 2421
+# among them. Seed 2422 fails if an admitted member that lost its disk may
+# forget that it owes a recovery.
 tests_fuzzy_cluster_late_membership_SOURCES = $(tests_fuzzy_cluster_SOURCES)
 tests_fuzzy_cluster_late_membership_CPPFLAGS = $(AM_CPPFLAGS) \
   -DCLUSTER_DEFAULT_SEED=2422 -DCLUSTER_DEFAULT_COUNT=2 \

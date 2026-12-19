@@ -15,6 +15,9 @@ void vsr_epochs_complete(struct vsr *v, struct vsr_operation *operation,
 uint64_t vsr_epochs_deadline(const struct vsr *v);
 void vsr_epochs_stop(struct vsr *v);
 void vsr_epochs_recovered(struct vsr *v);
+/* A discovery adopted an epoch as TRANSFERRING for a member that owes a quorum
+ * recovery, and started that recovery: what it brings is left to install. */
+void vsr_epochs_discovered(struct vsr *v);
 void vsr_epochs_normal(struct vsr *v);
 /* A later epoch's descriptor waits for the old epoch's fence. */
 bool vsr_epochs_waiting(const struct vsr *v);
