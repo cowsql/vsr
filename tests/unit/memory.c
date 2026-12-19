@@ -1,15 +1,23 @@
+/* fork, pipe, dup2 and waitpid under -std=c11. */
+#define _POSIX_C_SOURCE 200809L
+
 #include "config.h"
 
 #include "lib/check.h"
 #include "lib/memory.h"
 
+#include <signal.h>
 #include <string.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 /*
  * The in-memory storage oracle and graph cloning of tests/lib/memory, the
  * reference every in-memory host test trusts: complete copies of borrowed
  * graphs, segmented blobs, the readable and durable frontiers with
- * out-of-order submission, crash and loss of the medium, atomic revisions and their indexes,
+ * out-of-order submission, crash, a crash that keeps a part of what wasn't
+ * synced, loss of the medium, atomic revisions and their indexes,
  * restore of a checkpoint with its suffix, a witness's restore of a
  * remote anchor, and the transactions it refuses as CORRUPT (a view,
  * phase or membership regression, a role that changes once STEADY, a
@@ -403,6 +411,185 @@ static void test_remote_restore(uint32_t role)
     mem_store_destroy(store);
 }
 
+enum { DURABLE = 2, READABLE = 7 };
+
+/* Transaction n, from 2 on, appends op n - 1, commits op n - 2 and stores that
+ * one's result, so that every revision differs in each of these. */
+static int extend(struct mem_store *store, uint64_t n,
+                  int (*take)(struct mem_store *, const struct vsr_store *))
+{
+    const struct vsr_blob command = {0};
+    const struct vsr_entry entry = {
+        n - 1, 0, 0, {client_id, n - 1}, VSR_REQUEST_COMMAND, 0, &command};
+    const struct vsr_hard_state hard = hard_state(n - 2);
+    const struct vsr_client_record client = {
+        {client_id, n - 2}, n - 2, {{0}, (int32_t)n, 0}};
+    const struct vsr_change changes[] = {{VSR_STORE_APPEND, 1, n - 1, &entry},
+                                         {VSR_STORE_HARD_STATE, 1, 0, &hard},
+                                         {VSR_STORE_CLIENTS, 1, 0, &client}};
+    const struct vsr_store transaction = {n, changes, n == 2 ? 2 : 3, 0};
+    return take(store, &transaction);
+}
+
+static void expect_revision(const struct mem_store *store, uint64_t n)
+{
+    const struct vsr_recovered *recovered = mem_store_recovered(store, n);
+    const struct vsr_client_record *client =
+        mem_store_client(store, n, client_id);
+    CHECK(recovered != NULL && recovered->sequence == n);
+    CHECK(recovered->log_begin == 1 && recovered->log_end == n);
+    CHECK(recovered->hard.committed == (n < 2 ? 0 : n - 2));
+    CHECK(recovered->clients_through == recovered->hard.committed);
+    CHECK((client == NULL) == (n < 3));
+    if (client != NULL) {
+        CHECK(client->request.number == n - 2 && client->op == n - 2);
+        CHECK(client->result.code == (int32_t)n);
+    }
+    for (uint64_t op = 1; op < n; op++)
+        CHECK(mem_store_entry(store, n, op)->request.number == op);
+    CHECK(mem_store_entry(store, n, n) == NULL);
+}
+
+/* What a restart reads, and whether the store finds revision n for others. */
+static int load(const struct mem_store *store, uint32_t type, uint64_t n,
+                uint64_t *sequence)
+{
+    const struct vsr_store_read read = {n, 0, 0, client_id, 8, type, 1};
+    struct mem_graph *graph = mem_graph_create();
+    struct vsr_loaded *loaded = NULL;
+    const int result = mem_store_load(store, &read, graph, &loaded);
+    if (result == VSR_IO_OK)
+        *sequence = loaded->sequence;
+    mem_graph_destroy(graph);
+    return result;
+}
+
+/* Revisions up to READABLE, the first DURABLE synced, and transaction
+ * READABLE + 2 waiting for the one before it. */
+static struct mem_store *unflushed(void)
+{
+    struct mem_store *store = mem_store_create();
+    initialize(store);
+    for (uint64_t n = 2; n <= READABLE; n++)
+        CHECK(extend(store, n, mem_store_submit) == VSR_IO_OK);
+    CHECK(mem_store_sync(store, DURABLE) == VSR_IO_OK);
+    CHECK(extend(store, READABLE + 1, mem_store_validate) == VSR_IO_OK);
+    CHECK(extend(store, READABLE + 2, mem_store_validate) == VSR_IO_OK);
+    CHECK(extend(store, READABLE + 2, mem_store_submit) == VSR_IO_OK);
+    CHECK(mem_store_readable(store) == READABLE);
+    return store;
+}
+
+/* The store ends at kept, and goes on from there as if it had never had more:
+ * a projection or a waiting transaction that stayed would refuse one of the
+ * next ones, or make more than one of them readable at once. */
+static void expect_end(struct mem_store *store, uint64_t kept)
+{
+    uint64_t sequence = 0;
+    CHECK(mem_store_readable(store) == kept);
+    CHECK(mem_store_durable(store) == kept);
+    expect_revision(store, kept);
+    CHECK(load(store, VSR_LOAD_RECOVERY, 0, &sequence) == VSR_IO_OK);
+    CHECK(sequence == kept);
+    for (uint64_t n = kept + 1; n <= READABLE + 2; n++)
+        CHECK(mem_store_recovered(store, n) == NULL);
+    for (uint64_t n = kept + 1; n <= READABLE + 3; n++) {
+        CHECK(extend(store, n, mem_store_validate) == VSR_IO_OK);
+        CHECK(extend(store, n, mem_store_submit) == VSR_IO_OK);
+        CHECK(mem_store_readable(store) == n);
+        CHECK(mem_store_durable(store) == kept);
+        expect_revision(store, n);
+    }
+}
+
+static void test_crash_keeps(uint64_t kept)
+{
+    struct mem_store *store = unflushed();
+    mem_store_crash_keep(store, kept);
+    for (uint64_t n = 1; n <= kept; n++)
+        expect_revision(store, n);
+    expect_end(store, kept);
+    mem_store_destroy(store);
+    /* Keeping no more than was synced is the crash that names no revision. */
+    if (kept == DURABLE) {
+        store = unflushed();
+        mem_store_crash(store);
+        expect_end(store, DURABLE);
+        mem_store_destroy(store);
+    }
+}
+
+/* A reclaim takes the revisions below it from every reader, but not from a
+ * crash of a store that was told to keep them. */
+static void test_crash_keeps_reclaimed(uint64_t kept)
+{
+    struct mem_store *store = unflushed();
+    uint64_t sequence = 0;
+    mem_store_keep_unflushed(store);
+    mem_store_reclaim(store, READABLE);
+    for (uint64_t n = 1; n < READABLE; n++) {
+        if (n == DURABLE)
+            continue;
+        CHECK(mem_store_recovered(store, n) == NULL);
+        CHECK(mem_store_entry(store, n, 1) == NULL);
+        CHECK(mem_store_client(store, n, client_id) == NULL);
+        CHECK(load(store, VSR_LOAD_CLIENT, n, &sequence) == VSR_IO_NOT_FOUND);
+    }
+    expect_revision(store, READABLE);
+    mem_store_crash_keep(store, kept);
+    for (uint64_t n = DURABLE + 1; n < kept; n++)
+        CHECK(mem_store_recovered(store, n) == NULL);
+    expect_end(store, kept);
+    /* The store goes on keeping, and a sync below the readable revision moves
+     * what a crash leaves. */
+    mem_store_reclaim(store, READABLE + 3);
+    if (kept < READABLE) {
+        CHECK(mem_store_sync(store, READABLE) == VSR_IO_OK);
+        CHECK(mem_store_recovered(store, READABLE) == NULL);
+        mem_store_crash(store);
+        expect_end(store, READABLE);
+    }
+    mem_store_destroy(store);
+}
+
+/* Whether the crash aborts on a CHECK of this text, in a child process. */
+static void expect_refusal(struct mem_store *store, uint64_t kept,
+                           const char *condition)
+{
+    char text[512];
+    size_t length = 0;
+    ssize_t got;
+    int ends[2];
+    int result;
+    CHECK(pipe(ends) == 0);
+    const pid_t child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        CHECK(dup2(ends[1], STDERR_FILENO) == STDERR_FILENO);
+        mem_store_crash_keep(store, kept);
+        _exit(0);
+    }
+    CHECK(close(ends[1]) == 0);
+    while ((got = read(ends[0], text + length, sizeof(text) - 1 - length)) > 0)
+        length += (size_t)got;
+    CHECK(got == 0 && close(ends[0]) == 0);
+    text[length] = '\0';
+    CHECK(waitpid(child, &result, 0) == child);
+    CHECK(WIFSIGNALED(result) && WTERMSIG(result) == SIGABRT);
+    CHECK(strstr(text, condition) != NULL);
+}
+
+static void test_crash_refuses(void)
+{
+    struct mem_store *store = unflushed();
+    expect_refusal(store, DURABLE - 1, "sequence >= store->durable");
+    expect_refusal(store, READABLE + 1, "sequence <= store->readable");
+    /* Nor does a crash find a revision that a reclaim has freed. */
+    mem_store_reclaim(store, READABLE);
+    expect_refusal(store, 5, "!= NULL");
+    mem_store_destroy(store);
+}
+
 int main(void)
 {
     test_graph_copy();
@@ -416,5 +603,10 @@ int main(void)
     test_conflicting_client_result();
     test_remote_restore(VSR_MEMBER_FULL);
     test_remote_restore(VSR_MEMBER_WITNESS);
+    for (uint64_t kept = DURABLE; kept <= READABLE; kept++) {
+        test_crash_keeps(kept);
+        test_crash_keeps_reclaimed(kept);
+    }
+    test_crash_refuses();
     return 0;
 }

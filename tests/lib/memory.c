@@ -547,6 +547,8 @@ struct mem_revision {
     uint32_t entry_count;
     struct vsr_client_record *clients;
     uint32_t client_count;
+    /* Reclaimed, and kept only because a crash could still leave it. */
+    bool reclaimed;
 };
 
 struct mem_pending {
@@ -570,6 +572,7 @@ struct mem_store {
     size_t capacity;
     uint64_t readable;
     uint64_t durable;
+    bool keep_unflushed;
     struct mem_checkpoint *checkpoints;
     size_t checkpoint_count;
 };
@@ -607,12 +610,30 @@ void mem_store_destroy(struct mem_store *store)
     free(store);
 }
 
+/* A reclaimed revision is gone for every reader, kept for a crash or not. */
 static struct mem_revision *revision_get(const struct mem_store *store,
                                          uint64_t sequence)
 {
+    struct mem_revision *revision;
     if (sequence == 0 || sequence >= store->capacity)
         return NULL;
-    return store->revisions[(size_t)sequence];
+    revision = store->revisions[(size_t)sequence];
+    return revision == NULL || revision->reclaimed ? NULL : revision;
+}
+
+static void revision_free(struct mem_store *store, size_t sequence)
+{
+    revision_destroy(store->revisions[sequence]);
+    store->revisions[sequence] = NULL;
+}
+
+/* Frees the reclaimed revisions that a crash can't leave any more. */
+static void store_trim(struct mem_store *store)
+{
+    for (size_t i = 1; i < store->capacity && i < store->durable; i++) {
+        if (store->revisions[i] != NULL && store->revisions[i]->reclaimed)
+            revision_free(store, i);
+    }
 }
 
 static void store_grow(struct mem_store *store, uint64_t sequence)
@@ -991,24 +1012,41 @@ int mem_store_sync(struct mem_store *store, uint64_t sequence)
 {
     if (sequence > store->readable)
         return VSR_IO_RETRY;
-    if (sequence > store->durable)
+    if (sequence > store->durable) {
         store->durable = sequence;
+        store_trim(store);
+    }
     return VSR_IO_OK;
 }
 
 void mem_store_crash(struct mem_store *store)
 {
+    mem_store_crash_keep(store, store->durable);
+}
+
+void mem_store_crash_keep(struct mem_store *store, uint64_t sequence)
+{
+    CHECK(sequence >= store->durable && sequence <= store->readable);
+    /* Gone only if a RECLAIM passed it before mem_store_keep_unflushed. */
+    CHECK(sequence == store->durable ||
+          store->revisions[(size_t)sequence] != NULL);
     for (size_t i = 0; i < store->capacity; i++) {
-        if (i > store->durable) {
-            revision_destroy(store->revisions[i]);
-            store->revisions[i] = NULL;
-        }
+        if (i > sequence)
+            revision_free(store, i);
         revision_destroy(store->projected[i]);
         store->projected[i] = NULL;
         mem_graph_destroy(store->pending[i].graph);
         store->pending[i] = (struct mem_pending){0};
     }
-    store->readable = store->durable;
+    store->readable = store->durable = sequence;
+    if (sequence != 0 && store->revisions[(size_t)sequence] != NULL)
+        store->revisions[(size_t)sequence]->reclaimed = false;
+    store_trim(store);
+}
+
+void mem_store_keep_unflushed(struct mem_store *store)
+{
+    store->keep_unflushed = true;
 }
 
 void mem_store_lose(struct mem_store *store)
@@ -1025,10 +1063,12 @@ void mem_store_lose(struct mem_store *store)
 void mem_store_reclaim(struct mem_store *store, uint64_t oldest)
 {
     for (size_t i = 1; i < store->capacity && i < oldest; i++) {
-        if (i != store->readable && i != store->durable) {
-            revision_destroy(store->revisions[i]);
-            store->revisions[i] = NULL;
-        }
+        if (i == store->readable || i == store->durable)
+            continue;
+        if (!store->keep_unflushed || i < store->durable)
+            revision_free(store, i);
+        else if (store->revisions[i] != NULL)
+            store->revisions[i]->reclaimed = true;
     }
 }
 
