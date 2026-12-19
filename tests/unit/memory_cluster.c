@@ -30,10 +30,39 @@
  *   hasn't run or has failed, on one member while another's install has run,
  *   and after an install that completed or that a crash ended.
  *
- * A refusal aborts, so a child process runs the check. */
+ * A refusal aborts, so a child process runs the check.
+ *
+ * And a crash that keeps a part of what a node hadn't flushed
+ * (mem_node_crash_keep), as a power cut leaves it under VSR_REPLICATED, which
+ * never syncs. L notes what its store says at each revision as that becomes
+ * readable, and the records that each STORE takes.
+ *
+ * - crash_keeps crashes L at its durable revision, between that and its
+ *   readable one, and there, checks the store against the notes, and has L
+ *   recover from the two others and end with their history. A RECLAIM has
+ *   passed the revision, or the log is bounded, where a RECLAIM would sync: so
+ *   none runs, and the notes say what the log must count.
+ * - kept_before_a_drop has the revision name a checkpoint that L has dropped
+ *   since, for a later one: a crash brings the snapshot back with it.
+ * - keep_refused expects the refusal of a revision outside the range, and of
+ *   one that a RECLAIM freed on a node that wasn't told to keep it. */
 
 enum { NODES = 3, LAST = 4 };
 enum { P, N, L }; /* P leads view 0 of both epochs. */
+enum { NOTES = 64, BOUND = 100 };
+
+/* What L's store said at one revision, and what its STORE took of the log. */
+struct note {
+    uint64_t log_end;
+    uint64_t committed;
+    uint64_t view;
+    uint64_t last_normal_view;
+    uint64_t clients_through;
+    uint64_t checkpoint_op; /* 0: it names none. */
+    uint64_t records;
+    uint32_t state;
+    uint32_t clients; /* How many of the test's have a record. */
+};
 
 static struct {
     struct mem_cluster *cluster;
@@ -43,6 +72,10 @@ static struct {
     bool cut;        /* No message reaches or leaves L. */
     uint32_t
         held[NODES]; /* Operations of this type don't complete; 0: all do. */
+    bool noting;
+    bool dropped;             /* L ran a SNAPSHOT_DROP while noting. */
+    struct note notes[NOTES]; /* By revision. */
+    uint64_t noted;           /* The last one. */
 } g;
 
 static const struct vsr_member members[NODES] = {
@@ -75,6 +108,57 @@ static bool deliver(size_t index)
     return mem_cluster_deliver(g.cluster, index);
 }
 
+static struct note look(uint64_t sequence)
+{
+    struct mem_store *store = mem_node_store(g.nodes[L]);
+    const struct vsr_recovered *r = mem_store_recovered(store, sequence);
+    CHECK(r != NULL && r->sequence == sequence);
+    struct note note = {0};
+    note.log_end = r->log_end;
+    note.committed = r->hard.committed;
+    note.view = r->hard.view;
+    note.last_normal_view = r->hard.last_normal_view;
+    note.clients_through = r->clients_through;
+    note.checkpoint_op = r->checkpoint == NULL ? 0 : r->checkpoint->op;
+    note.state = r->hard.state;
+    for (uint64_t client = 1; client <= g.client; client++) {
+        const struct vsr_client_record *record =
+            mem_store_client(store, sequence, (struct vsr_id){client, 1});
+        if (record != NULL) {
+            CHECK(record->op <= r->clients_through);
+            note.clients++;
+        }
+    }
+    return note;
+}
+
+/* Runs L's operation k, and notes the revision that it made readable. */
+static void note(size_t k)
+{
+    const struct vsr_op *op = mem_node_effect(g.nodes[L], k);
+    uint64_t records = 0;
+    if (op->type == VSR_OP_STORE) {
+        const struct vsr_store *store = op->data;
+        bool other = false;
+        for (uint32_t i = 0; i < store->count; i++) {
+            if (store->changes[i].type == VSR_STORE_APPEND)
+                records += store->changes[i].count;
+            else
+                other = true;
+        }
+        records += other ? 1 : 0;
+        if (store->sequence != g.noted + 1)
+            return;
+    }
+    g.dropped |= op->type == VSR_OP_SNAPSHOT_DROP;
+    if (!mem_node_execute(g.nodes[L], k, VSR_IO_OK) || records == 0)
+        return;
+    CHECK(mem_store_readable(mem_node_store(g.nodes[L])) == g.noted + 1);
+    CHECK(++g.noted < NOTES);
+    g.notes[g.noted] = look(g.noted);
+    g.notes[g.noted].records = records;
+}
+
 /* Steps every member and the network until nothing is left. Checks nothing:
  * the tests do. */
 static void pump(void)
@@ -89,6 +173,8 @@ static void pump(void)
                 if (g.held[i] != 0 &&
                     mem_node_effect(g.nodes[i], k)->type == g.held[i])
                     continue;
+                if (g.noting && i == L)
+                    note(k);
                 if (mem_node_complete(g.nodes[i], k, VSR_IO_OK)) {
                     progress = true;
                     break;
@@ -165,16 +251,23 @@ static void overstate(uint32_t i)
     CHECK(mem_node_applied(g.nodes[i]) == before);
 }
 
-/* A group whose applications are all at LAST. */
-static void start(void)
+/* A group whose members have nothing yet. */
+static void open_group(uint32_t durability)
 {
     const struct vsr_membership seed = {0, members, NODES, 1};
     memset(&g, 0, sizeof(g));
     g.cluster = mem_cluster_create();
     for (uint32_t i = 0; i < NODES; i++) {
-        const struct vsr_options options = mem_options(i + 1, &seed);
+        struct vsr_options options = mem_options(i + 1, &seed);
+        options.durability = durability;
         g.nodes[i] = mem_cluster_add(g.cluster, &options);
     }
+}
+
+/* A group whose applications are all at LAST. */
+static void start(void)
+{
+    open_group(VSR_DURABLE);
     tick();
     for (uint32_t i = 0; i < LAST; i++)
         command();
@@ -226,8 +319,9 @@ static void caught_up(void)
     CHECK(false);
 }
 
-/* Whether mem_cluster_check aborts on the applied positions. */
-static void expect_refusal(void)
+/* Whether a call aborts on a CHECK of this text. */
+static void expect_abort(void (*call)(uint64_t), uint64_t argument,
+                         const char *condition)
 {
     char text[512];
     size_t length = 0;
@@ -239,7 +333,7 @@ static void expect_refusal(void)
     CHECK(child >= 0);
     if (child == 0) {
         CHECK(dup2(ends[1], STDERR_FILENO) == STDERR_FILENO);
-        mem_cluster_check(g.cluster);
+        call(argument);
         _exit(0);
     }
     CHECK(close(ends[1]) == 0);
@@ -249,7 +343,19 @@ static void expect_refusal(void)
     text[length] = '\0';
     CHECK(waitpid(child, &result, 0) == child);
     CHECK(WIFSIGNALED(result) && WTERMSIG(result) == SIGABRT);
-    CHECK(strstr(text, "status.applied <= node->applied") != NULL);
+    CHECK(strstr(text, condition) != NULL);
+}
+
+static void check(uint64_t unused)
+{
+    (void)unused;
+    mem_cluster_check(g.cluster);
+}
+
+/* Whether mem_cluster_check aborts on the applied positions. */
+static void expect_refusal(void)
+{
+    expect_abort(check, 0, "status.applied <= node->applied");
 }
 
 static void install_takes_back(void)
@@ -313,6 +419,177 @@ static void refused_after_the_install(bool crash)
     mem_cluster_destroy(g.cluster);
 }
 
+/* A replicated group that has committed 2 * LAST commands, and of them L has
+ * flushed LAST. L was told to keep the rest, or its RECLAIMs never run. */
+static void start_unflushed(bool keep, uint64_t bound)
+{
+    open_group(VSR_REPLICATED);
+    if (keep)
+        mem_node_keep_unflushed(g.nodes[L]);
+    mem_node_bound_log(g.nodes[L], bound);
+    if (bound != 0)
+        g.held[L] = VSR_OP_RECLAIM;
+    g.noting = true;
+    tick();
+    for (uint32_t i = 0; i < LAST; i++)
+        command();
+    mem_node_flush(g.nodes[L]);
+    for (uint32_t i = 0; i < LAST; i++)
+        command();
+    for (uint32_t k = 0; k < 10; k++)
+        tick();
+    CHECK(status(L).applied == 2 * LAST);
+    g.noting = false;
+}
+
+static uint64_t durable(void)
+{
+    return mem_store_durable(mem_node_store(g.nodes[L]));
+}
+
+static uint64_t readable(void)
+{
+    return mem_store_readable(mem_node_store(g.nodes[L]));
+}
+
+/* L crashed keeping a revision: its store says what it said there, and holds
+ * nothing of the later ones. */
+static void expect_kept(uint64_t kept)
+{
+    struct note expected = g.notes[kept];
+    expected.records = 0;
+    CHECK(!mem_node_alive(g.nodes[L]));
+    CHECK(durable() == kept && readable() == kept);
+    const struct note found = look(kept);
+    CHECK(memcmp(&found, &expected, sizeof(found)) == 0);
+    for (uint64_t n = kept + 1; n <= g.noted; n++)
+        CHECK(mem_store_recovered(mem_node_store(g.nodes[L]), n) == NULL);
+    mem_cluster_check(g.cluster);
+}
+
+/* The members have executed the same ops, with the same results. */
+static void expect_one_history(void)
+{
+    for (uint32_t i = 0; i < NODES; i++) {
+        CHECK(status(i).applied == status(P).applied);
+        CHECK(mem_node_checksum(g.nodes[i]) == mem_node_checksum(g.nodes[P]));
+        for (uint64_t op = 1; op <= status(P).applied; op++) {
+            const struct vsr_entry *entry = mem_node_history(g.nodes[i], op);
+            CHECK(entry != NULL);
+            CHECK(mem_entry_equal(entry, mem_node_history(g.nodes[P], op)));
+        }
+    }
+    mem_cluster_check(g.cluster);
+}
+
+/* How far into the unflushed revisions the crash is. */
+enum where { AT_DURABLE, BETWEEN, AT_READABLE, PLAIN };
+
+static void crash_keeps(enum where where, uint64_t bound)
+{
+    start_unflushed(true, bound);
+    struct mem_node *node = g.nodes[L];
+    const uint64_t d = durable();
+    const uint64_t r = readable();
+    const uint64_t kept = where == AT_READABLE ? r
+                          : where == BETWEEN   ? d + (r - d) / 2
+                                               : d;
+    CHECK(d > 1 && r > d + 3 && r == g.noted);
+    CHECK(g.notes[d].committed < g.notes[r].committed);
+    /* Without a bound, RECLAIMs passed every revision but these two. */
+    for (uint64_t n = d + 1; n < r; n++)
+        CHECK((mem_store_recovered(mem_node_store(node), n) == NULL) ==
+              (bound == 0));
+    if (where == PLAIN)
+        mem_node_crash(node);
+    else
+        mem_node_crash_keep(node, kept);
+    expect_kept(kept);
+    if (bound != 0) {
+        uint64_t records = 0;
+        for (uint64_t n = 1; n <= kept; n++)
+            records += g.notes[n].records;
+        CHECK(mem_node_log_used(node) == records);
+    }
+
+    /* The next STORE is kept + 1, or the store refuses it. */
+    g.held[L] = VSR_OP_STORE;
+    CHECK(mem_node_restart(node, (struct vsr_id){9, 1}) == VSR_OK);
+    command();
+    await(L, VSR_OP_STORE);
+    const struct vsr_store *next =
+        mem_node_effect(node, find(L, VSR_OP_STORE))->data;
+    CHECK(next->sequence == kept + 1);
+    caught_up();
+    for (uint32_t i = 0; i < LAST; i++)
+        command();
+    caught_up();
+    CHECK(status(L).applied == 3 * LAST + 1);
+    expect_one_history();
+    /* RECLAIMs run again, and a bounded log frees what they pass. */
+    if (bound != 0) {
+        CHECK(durable() > kept);
+        CHECK(mem_node_log_room(node) > 0);
+    }
+    mem_cluster_destroy(g.cluster);
+}
+
+/* Has L take a checkpoint of all that it applied. */
+static void checkpoint(void)
+{
+    const struct vsr_event event = {VSR_EVENT_CHECKPOINT, 0, 0, NULL, 0};
+    CHECK(mem_node_event(g.nodes[L], &event).consumed == 1);
+    pump();
+    CHECK(status(L).checkpoint_op == status(L).applied);
+}
+
+static void kept_before_a_drop(void)
+{
+    open_group(VSR_REPLICATED);
+    mem_node_keep_unflushed(g.nodes[L]);
+    g.noting = true;
+    tick();
+    for (uint32_t i = 0; i < LAST; i++)
+        command();
+    tick();
+    checkpoint();
+    const uint64_t first = status(L).checkpoint_op;
+    CHECK(first != 0 && !g.dropped);
+    for (uint32_t i = 0; i < LAST; i++)
+        command();
+    tick();
+    checkpoint();
+    for (uint32_t k = 0; k < 10; k++)
+        tick();
+    CHECK(status(L).checkpoint_op > first && g.dropped);
+    g.noting = false;
+    uint64_t kept = g.noted;
+    while (kept > 0 && g.notes[kept].checkpoint_op != first)
+        kept--;
+    CHECK(kept > durable() && kept < readable());
+    mem_node_crash_keep(g.nodes[L], kept);
+    expect_kept(kept);
+    CHECK(mem_node_restart(g.nodes[L], (struct vsr_id){9, 1}) == VSR_OK);
+    command();
+    caught_up();
+    expect_one_history();
+    mem_cluster_destroy(g.cluster);
+}
+
+static void crash_keep(uint64_t sequence)
+{
+    mem_node_crash_keep(g.nodes[L], sequence);
+}
+
+static void keep_refused(void)
+{
+    start_unflushed(false, 0);
+    expect_abort(crash_keep, durable() - 1, "sequence >= store->durable");
+    expect_abort(crash_keep, readable() + 1, "sequence <= store->readable");
+    expect_abort(crash_keep, durable() + 1, "!= NULL");
+    mem_cluster_destroy(g.cluster);
+}
+
 int main(void)
 {
     install_takes_back();
@@ -321,5 +598,11 @@ int main(void)
     refused_on_another_member();
     refused_after_the_install(false);
     refused_after_the_install(true);
+    for (enum where where = AT_DURABLE; where <= PLAIN; where++) {
+        crash_keeps(where, 0);
+        crash_keeps(where, BOUND);
+    }
+    kept_before_a_drop();
+    keep_refused();
     return 0;
 }

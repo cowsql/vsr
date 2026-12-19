@@ -506,7 +506,8 @@ static void log_free(struct mem_node *node)
         log->floor = floor;
 }
 
-/* A crash keeps what is on media, and so its space. */
+/* A crash keeps what is on media, and so its space. The store has crashed, so
+ * its durable revision is the one that the crash left. */
 static void log_crash(struct mem_node *node)
 {
     const uint64_t media = mem_store_durable(node->store);
@@ -1981,6 +1982,11 @@ size_t mem_cluster_run(struct mem_cluster *cluster, size_t budget)
 
 void mem_node_crash(struct mem_node *node)
 {
+    mem_node_crash_keep(node, mem_store_durable(node->store));
+}
+
+void mem_node_crash_keep(struct mem_node *node, uint64_t sequence)
+{
     check_graphs(node, 0);
     for (size_t i = 0; i < node->effect_count; i++)
         effect_destroy(node->effects[i]);
@@ -1999,8 +2005,8 @@ void mem_node_crash(struct mem_node *node)
     node->timed = false;
     node->idle = false;
     application_reset(node);
+    mem_store_crash_keep(node->store, sequence);
     log_crash(node);
-    mem_store_crash(node->store);
     for (size_t i = node->snapshot_count; i > 0; i--) {
         const size_t index = i - 1;
         if (!node->snapshots[index].durable) {
@@ -2012,6 +2018,11 @@ void mem_node_crash(struct mem_node *node)
             node->snapshots[index].lost = false;
         }
     }
+}
+
+void mem_node_keep_unflushed(struct mem_node *node)
+{
+    mem_store_keep_unflushed(node->store);
 }
 
 void mem_node_flush(struct mem_node *node)

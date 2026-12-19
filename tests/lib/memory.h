@@ -53,7 +53,8 @@ bool mem_entry_equal(const struct vsr_entry *a, const struct vsr_entry *b);
 
 /* A deliberately simple independent storage oracle. Each transaction produces
  * a complete immutable revision. Out-of-order submissions become readable only
- * as a contiguous prefix. Crash discards every revision after the last sync.
+ * as a contiguous prefix. Crash discards every revision after the last sync, or
+ * after a later one that the test chooses.
  * Borrowed pointers survive until reclaim/crash/destroy. */
 struct mem_store;
 struct mem_store *mem_store_create(void);
@@ -67,8 +68,17 @@ int mem_store_validate(struct mem_store *store,
                        const struct vsr_store *transaction);
 int mem_store_sync(struct mem_store *store, uint64_t sequence);
 void mem_store_crash(struct mem_store *store);
+/* A crash that finds every revision through this one on the medium, synced or
+ * not. It lies between the durable and the readable one, and both are it
+ * afterwards. */
+void mem_store_crash_keep(struct mem_store *store, uint64_t sequence);
+/* From now on a reclaim keeps the revisions above the durable one for
+ * mem_store_crash_keep. No other call finds them: they are reclaimed. They go
+ * once a sync or a crash leaves them below the durable one. */
+void mem_store_keep_unflushed(struct mem_store *store);
 /* A crash that loses the medium: every revision and snapshot registration,
- * synced ones included. The store is then as it was created. */
+ * synced ones included. The store is then as it was created, except that
+ * mem_store_keep_unflushed still holds. */
 void mem_store_lose(struct mem_store *store);
 void mem_store_reclaim(struct mem_store *store, uint64_t oldest);
 uint64_t mem_store_readable(const struct mem_store *store);

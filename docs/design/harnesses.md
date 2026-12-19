@@ -246,8 +246,12 @@ key's operations.
   (H5) and becomes readable only as part of a contiguous prefix, so
   out-of-order submissions wait for the ones before them. A sync makes a
   readable prefix durable (RETRY beyond it); a crash discards every
-  revision and pending transaction after the last sync; a reclaim frees
-  revisions below its bound but the readable and durable ones. Loads honour
+  revision after the last sync, or after a later readable one that the test
+  names (`mem_store_crash_keep`), and every pending transaction; a reclaim frees
+  revisions below its bound but the readable and durable ones. A store told to
+  (`mem_store_keep_unflushed`) holds the reclaimed ones above the durable one
+  for such a crash, hidden from every other call, until a sync or a crash
+  leaves them below the durable one. Loads honour
   the read's count and byte bounds (FAILED when nothing fits) and copy into
   the caller's graph, so what they return outlives reclaim and crash.
   Checkpoints register the client table of their snapshot.
@@ -289,7 +293,18 @@ Between the two, `mem_node_lose_disk` also discards the synced revisions and
 snapshots, so the restart finds no store, and `mem_node_seed` gives the node the
 seed of its later starts, which otherwise repeat the last one. Before a crash, `mem_node_flush`
 makes the crash keep what the node has written so far, as a store that outlives
-a replicated-mode crash does.
+a replicated-mode crash does. `mem_node_crash_keep` crashes a node with a part of
+that: its store ends at a revision that the test chooses, from the durable to the
+readable one, as a power cut under `VSR_REPLICATED` leaves it. The snapshots
+follow the rule of every crash: the durable ones stay, dropped ones too, which is
+enough since no revision of a full member names one that isn't durable (H5).
+Under that policy a RECLAIM follows the readable revision, so a test first has
+the node keep what a crash could leave (`mem_node_keep_unflushed`, off by default,
+and it outlives restarts); without it, a crash that names a revision a RECLAIM
+freed aborts. The oracles still take a reclaimed revision for gone. Each one kept
+is a whole copy of the log and the client table, and only a sync bounds their
+number. On a node with a bounded log each RECLAIM syncs, so a crash there leaves
+nothing older than the last RECLAIM's revision.
 Snapshots are images captured from the application, kept per cluster and
 held per node until DROP or crash. The application is pluggable through
 `struct mem_application`; the default folds each command into a rolling
@@ -450,12 +465,17 @@ The harnesses have tests of their own:
 - `tests/unit/random.c` checks the generator against the published PCG32
   reference output, and its bounded draws.
 - `tests/unit/memory.c` checks the store oracle: frontiers, atomic
-  revisions, out-of-order submission, crash, reclaim, checkpoint restore
+  revisions, out-of-order submission, crash, a crash that keeps each revision
+  from the durable to the readable one, reclaim, checkpoint restore
   and the transactions it refuses. `tests/unit/memory_watch.c` checks that
   a watched or frozen graph detects each kind of change.
 - `tests/unit/memory_cluster.c` checks H10's comparison of the applied
   positions: accepted while an install that took the application back awaits
-  its completion, and refused at every other time.
+  its completion, and refused at every other time. It also crashes a member of a
+  replicated group that keeps a part of its unflushed revisions: reclaimed ones,
+  those of a bounded log, and one whose snapshot it has dropped since. It checks
+  the store and the log's space against notes taken before, and has the member
+  recover to the others' history.
 - `tests/unit/faulty_executor.c` checks the wrapper over a two-node
   simulated world: transparency at rate zero, each fault alone, a seeded
   walk that keeps exactly-once delivery and an intact byte stream, one
