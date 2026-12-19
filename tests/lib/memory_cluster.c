@@ -2054,18 +2054,23 @@ void mem_node_seed(struct mem_node *node, const struct vsr_membership *seed)
     node->options.seed = mem_clone(node->metadata, MEM_MEMBERSHIP, seed);
 }
 
+void mem_node_seed_store(struct mem_node *node, const struct vsr_store *store)
+{
+    CHECK(node->core == NULL);
+    const struct vsr_op op = {.type = VSR_OP_STORE, .data = store};
+    CHECK(mem_store_submit(node->store, store) == VSR_IO_OK);
+    log_emit(node, &op);
+    CHECK(mem_store_sync(node->store, store->sequence) == VSR_IO_OK);
+}
+
 void mem_node_seed_hard(struct mem_node *node,
                         const struct vsr_hard_state *hard)
 {
-    CHECK(node->core == NULL);
     uint64_t sequence = mem_store_readable(node->store) + 1;
     CHECK(sequence > 1);
     const struct vsr_change change = {VSR_STORE_HARD_STATE, 1, 0, hard};
     const struct vsr_store tx = {sequence, &change, 1, 0};
-    const struct vsr_op op = {.type = VSR_OP_STORE, .data = &tx};
-    CHECK(mem_store_submit(node->store, &tx) == VSR_IO_OK);
-    log_emit(node, &op);
-    CHECK(mem_store_sync(node->store, sequence) == VSR_IO_OK);
+    mem_node_seed_store(node, &tx);
 }
 
 int mem_node_restart(struct mem_node *node, struct vsr_id incarnation)
