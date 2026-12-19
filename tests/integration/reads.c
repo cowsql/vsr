@@ -32,13 +32,21 @@ static struct fixture create(uint32_t count, bool witness)
     return f;
 }
 
+static void read_at_restart(struct mem_node *node, uint64_t cookie,
+                            uint32_t consistency, uint64_t minimum,
+                            uint64_t deadline, uint32_t restart)
+{
+    const struct vsr_read_barrier barrier = {minimum, deadline, consistency,
+                                             restart};
+    const struct vsr_event event = {VSR_EVENT_READ, 0, cookie, &barrier, 1};
+    CHECK(mem_node_event(node, &event).consumed == 1);
+}
+
 static void read_event(struct mem_node *node, uint64_t cookie,
                        uint32_t consistency, uint64_t minimum,
                        uint64_t deadline)
 {
-    const struct vsr_read_barrier barrier = {minimum, deadline, consistency, 0};
-    const struct vsr_event event = {VSR_EVENT_READ, 0, cookie, &barrier, 1};
-    CHECK(mem_node_event(node, &event).consumed == 1);
+    read_at_restart(node, cookie, consistency, minimum, deadline, 0);
 }
 
 static void command(struct mem_node *node, uint64_t number)
@@ -216,10 +224,93 @@ static void backup_causal_and_deadline(void)
     mem_cluster_destroy(f.cluster);
 }
 
+static void expect_restarted(struct fixture *f, struct mem_node *node,
+                             uint64_t cookie, uint32_t consistency)
+{
+    const size_t replies = mem_node_replies(node);
+    const size_t reads = mem_node_reads(node);
+    read_at_restart(node, cookie, consistency, 2, VSR_NO_DEADLINE, 0);
+    CHECK(mem_cluster_run(f->cluster, 100000) < 100000);
+    CHECK(mem_node_reads(node) == reads);
+    CHECK(mem_node_replies(node) == replies + 1);
+    uint64_t route = 0;
+    const struct vsr_reply *reply = mem_node_reply(node, replies, &route);
+    CHECK(route == cookie && reply->status == VSR_REPLY_RESTARTED);
+    CHECK(VSR_VIEW_RESTART(reply->view) == 1);
+}
+
+/* The durable stores start in restart 1 with only op 1 carried across.
+ * Seed the report by hand: this test is about reads, not how the group
+ * installs a restart. In the new history a different command uses op 2. */
+static void reused_position_after_restart(void)
+{
+    struct fixture f = create(3, false); /* mem_options uses VSR_DURABLE. */
+    command(f.nodes[0], 1);
+    CHECK(mem_cluster_run(f.cluster, 100000) < 100000);
+    for (uint32_t i = 0; i < f.count; ++i) {
+        struct mem_node *node = f.nodes[i];
+        mem_node_crash(node);
+        struct mem_store *store = mem_node_store(node);
+        const struct vsr_recovered *saved =
+            mem_store_recovered(store, mem_store_durable(store));
+        CHECK(saved != NULL && saved->hard.committed == 1);
+        struct vsr_hard_state hard = saved->hard;
+        hard.view = hard.last_normal_view = hard.promised = VSR_VIEW_FIRST(1);
+        hard.survived = 1;
+        hard.origin = 0;
+        mem_node_seed_hard(node, &hard);
+    }
+    for (uint32_t i = 0; i < f.count; ++i) {
+        CHECK(mem_node_restart(f.nodes[i], (struct vsr_id){i + 1, 2}) ==
+              VSR_OK);
+        CHECK(mem_node_time(f.nodes[i], 0).consumed == 1);
+    }
+    CHECK(mem_cluster_run(f.cluster, 100000) < 100000);
+    for (uint32_t i = 0; i < f.count; ++i) {
+        struct vsr_status s = status(f.nodes[i]);
+        CHECK(s.state == VSR_STATE_NORMAL && s.restart == 1 && s.survived == 1);
+        CHECK(s.applied == 1);
+    }
+    struct mem_node *primary =
+        mem_cluster_find(f.cluster, status(f.nodes[0]).primary);
+    CHECK(primary != NULL);
+    struct mem_node *backup = f.nodes[0] == primary ? f.nodes[1] : f.nodes[0];
+    expect_restarted(&f, backup, 101, VSR_READ_CAUSAL);
+
+    command(primary, 3);
+    CHECK(mem_cluster_run(f.cluster, 100000) < 100000);
+    CHECK(status(primary).applied == 2);
+    command(primary, 4);
+    CHECK(mem_cluster_run(f.cluster, 100000) < 100000);
+    /* Push the primary's latest commit to the backups. */
+    for (uint32_t i = 0; i < f.count; ++i)
+        CHECK(mem_node_time(f.nodes[i], 10).consumed == 1);
+    CHECK(mem_cluster_run(f.cluster, 100000) < 100000);
+    CHECK(status(primary).applied == 3 && status(backup).applied == 3);
+    const struct vsr_entry *replacement = mem_node_history(backup, 2);
+    CHECK(replacement != NULL && replacement->request.number == 3 &&
+          VSR_VIEW_RESTART(replacement->view) == 1);
+    expect_restarted(&f, backup, 102, VSR_READ_CAUSAL);
+    expect_restarted(&f, primary, 103, VSR_READ_LINEARIZABLE);
+
+    read_at_restart(backup, 104, VSR_READ_CAUSAL, 1, VSR_NO_DEADLINE, 0);
+    read_at_restart(primary, 105, VSR_READ_LINEARIZABLE, 1, VSR_NO_DEADLINE, 0);
+    read_at_restart(backup, 106, VSR_READ_CAUSAL, 2, VSR_NO_DEADLINE, 1);
+    CHECK(mem_cluster_run(f.cluster, 100000) < 100000);
+    CHECK(mem_node_reads(backup) == 2 && mem_node_reads(primary) == 1);
+    const struct vsr_read_fence *causal = mem_node_read(backup, 0);
+    CHECK(causal->cookie == 104 && causal->applied == 3);
+    CHECK(mem_node_read(backup, 1)->cookie == 106);
+    const struct vsr_read_fence *linear = mem_node_read(primary, 0);
+    CHECK(linear->cookie == 105 && linear->applied == 3);
+    mem_cluster_destroy(f.cluster);
+}
+
 int main(void)
 {
     empty_log_establishment();
     quorum_and_application_fence();
     backup_causal_and_deadline();
+    reused_position_after_restart();
     return 0;
 }

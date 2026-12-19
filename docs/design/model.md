@@ -246,9 +246,11 @@ is answered `TIMEOUT`.
 A causal read can use a normal full backup and guarantees only its requested
 applied minimum within this cluster. A witness, or a backup asked for a
 linearizable read, answers `NOT_PRIMARY`. Clients carry operation positions
-from completed writes and read fences to preserve their dependencies. The
-barrier has a restart field for that position; the core checks its range but
-does not use it to qualify `min_op`. Reads that mutate application state must
+from completed writes and read fences to preserve their dependencies. For
+both kinds of read, the barrier carries the restart number of the position.
+A nonzero minimum from an earlier number is rejected with `RESTARTED` unless
+covered by the survival report, and one from a later number waits even if
+its numeric position is applied. Reads that mutate application state must
 be logged commands.
 
 ## Memory, scheduling, and failure
