@@ -2,7 +2,7 @@
 
 Covers: nothing; [transition.md](transition.md) covers the module's files and links this doc.
 Contract: `include/vsr.h`; docs/protocol.md "Preparation and view change", "Restart and persistence", "Checkpoints and immutable offers"; docs/vsr-api.md "Log and checkpoint transfer"
-Tests: `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/transfer_audit.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/view_change_minimum.c`, `tests/integration/view_change_edges.c`, `tests/regression/held_store_deadline.c`, `tests/regression/witness_recovery.c`, `tests/regression/restart_without_refill.c`, `tests/integration/full_log.c`, `tests/regression/handoff_refuses_discovery.c`, `tests/regression/stuck_backup_messages.c`
+Tests: `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/transfer_audit.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/view_change_minimum.c`, `tests/integration/view_change_edges.c`, `tests/regression/held_store_deadline.c`, `tests/regression/witness_recovery.c`, `tests/regression/restart_without_refill.c`, `tests/integration/full_log.c`, `tests/regression/handoff_refuses_discovery.c`, `tests/regression/donor_changes_view.c`, `tests/regression/stuck_backup_messages.c`
 
 ## Purpose
 
@@ -46,14 +46,22 @@ epoch (`ROUND_EPOCH`).
   have none.
 - A reply is accepted only while no target is active and the discovery is
   outstanding, as NEW_STATE from the asked peer, with the discovery nonce,
-  no entries, `first = next = 0`, a compatible offer whose view and last
-  normal view are the message's view, and a committed position at or above
-  the floor. A reply from a lower view is dropped. It sets the view and
-  primary and, except in a warm-up or epoch round, whose peers are chosen
-  among full members, needs the reply to come from that primary. It then
-  selects the offer and, outside a warm-up, marks the hard state dirty so
+  no entries, `first = next = 0`, a compatible offer whose view is the
+  message's view, and a committed position at or above the floor. Outside an
+  epoch round the offer's last normal view must be the message's view too, so
+  a sender that isn't NORMAL is refused. A reply from a lower view is dropped.
+  It sets the view and primary and, except in a warm-up round, whose peers are
+  chosen among full members, needs the reply to come from that primary. It
+  then selects the offer and, outside a warm-up, marks the hard state dirty so
   the adopted view is persisted. Any other reply is dropped; the retry
   timer asks again.
+- An epoch round takes the offer of any full member of either group, also of
+  one that is changing view
+  ([decisions/handoff-takes-any-donors-history](../decisions/handoff-takes-any-donors-history.md)).
+  The view it would stand in is the offer's last normal view, and only an offer
+  with a lower one than its own view is dropped. It leaves its own view, which
+  is 0 since it entered the epoch, until it has the whole history (see "State
+  transfer").
 - **Warming.** A learner is WARMING. `warm_poll` starts a warm-up discovery
   once a heartbeat while it is idle, its hard state safe, and no boot
   restore runs. Until `warmed` is set a warm-up rebuilds: it installs a
@@ -84,7 +92,7 @@ epoch (`ROUND_EPOCH`).
 | fetch | the previous store safe; one fetch or load at a time | requests the next chunk if it may fit; at the selected log end truncates any longer local tail, then sets the target commitment and turns replay on | compare, or replay |
 | compare | an outstanding comparison load | compares the chunk with the local log | append |
 | append | the previous store safe | stores the chunk from its first differing entry, as far as there is room | fetch |
-| replay | hard state safe, the selected log stable, the floor stable, application, results and checkpoint idle, a full member's application and stored client results through `applied_needed`, and its checkpoint when it is short of room | persists NORMAL with `last_normal_view = view`, or ends a warm-up or handoff | normal, or none |
+| replay | hard state safe, the selected log stable, the floor stable, application, results and checkpoint idle, a full member's application and stored client results through `applied_needed`, and its checkpoint when it is short of room | persists NORMAL with `last_normal_view = view`, or ends a warm-up or handoff; an epoch transfer then takes the offer's last normal view and its primary, and marks the hard state dirty | normal, or none |
 | normal | that store safe | ends the round, releasing the best and local offers; marks START_VIEW (primary) or PREPARE_OK (others) pending; turns replay off; calls `vsr_protocol_normal`, which doesn't enter NORMAL while a later epoch's descriptor waits for its fence ([epochs.md](epochs.md) invariant 3) | none |
 
 **Snapshot.** The target adopts the offer's checkpoint when it is
@@ -140,7 +148,8 @@ source is the replica itself (the primary selected its own offer) it loads
 the range from its own store instead, with no retry timer. An epoch or
 warm-up transfer from another replica gives its source up when
 `TARGET_PATIENCE` (3) fetches in a row expire unanswered, and restarts
-selection: an epoch transfer asks the next full member of either group, a
+selection: an epoch transfer asks the next full member of either group, or ends
+with the history it has (see "Restarting selection"); a
 warm-up asks the primary again and then rotates on its retries. Other
 transfers keep their source. STATE_UNAVAILABLE restarts selection. A reply
 that fails invariant 5 of [transition.md](transition.md) goes on to
@@ -190,8 +199,10 @@ With nothing more to replay or to capture and still no room, the phase waits
 `retry_ns` (`room_at`) and restarts selection: the next offer tells how much more
 the source has committed. A primary target waits on for its election timer. One
 entry can stop the replay, a CHECK_EPOCH of an epoch that isn't STEADY here
-([epochs.md](epochs.md)). In a handoff the next round then finds a newer
-checkpoint of a donor and adopts it.
+([epochs.md](epochs.md)). In a handoff, an epoch transfer ends here with the
+replica's own history if that is enough (see "Restarting selection"), and the
+entry is applied once the epoch is STEADY. Otherwise, as in a recovery, the rounds
+go on until one finds a newer checkpoint of a donor and adopts it.
 
 With nothing to apply or capture either, the log holds only uncommitted
 entries. Between two chunks, with nothing out, the replica stores that tail
@@ -230,6 +241,19 @@ the target: the next view for a primary target, a new recovery for a
 recovery target, a catch-up discovery at the primary for a backup or
 catch-up target, a warm-up for a warm-up target, or the epoch transfer at
 the next donor.
+
+Each epoch transfer starts with a committed floor of the boundary and what the
+replica's own log knows to be committed. What an earlier donor said doesn't
+count any more: it may be gone, and the one left may know less.
+
+An epoch transfer that gives its donor up asks no other if the replica's own
+history is enough (`installs_own_history`). The fetch phase has been reached, so
+the checkpoint is installed. The log is committed and stored through the
+boundary, and the replica holds the full role if the epoch makes it full. The
+round then ends with replay on, and the epoch module, which waits in
+`EPOCH_CATCHUP`, installs that history in view 0. A member that owes a quorum
+recovery goes on asking. With `f = 0` it may have voted in the epoch, so it needs
+a donor's whole log.
 
 But for the next view, which is another member's turn and starts at once, the
 new round asks nobody before `retry_ns` has passed (`pause_round`). What refused

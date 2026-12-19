@@ -24,7 +24,9 @@ store built in between undoes the change:
   INSTALLED and the old role (seed 851).
 - `persist_phase` stores INSTALLED with the view as the last normal view.
   Until the epoch module takes it up, an offer still carries the older one
-  (seed 1517). Nobody installs such an offer, so it is only refused.
+  (seed 1517). A catch-up, a warm-up and a recovery refuse such an offer. An
+  epoch transfer that takes it ends in the older view, which claims less than
+  the sender could.
 
 The later store wins, so a restart from the store finds the older state, and
 the replica acts in the meantime on a state its store doesn't have.
