@@ -419,12 +419,20 @@ not yet locally committed, a receiver with local state first persists a
 RECOVERING record in its own epoch, which ends its votes there, then adopts
 the descriptor in phase TRANSFERRING and stays nonvoting until it verifies and
 installs the required history. Locally proposed RECONFIGURE requests name
-exactly the next epoch; the primary answers any other with INVALID. Surviving
-peers answer stale-epoch traffic, including authorized learner discovery, with
-NEW_EPOCH so loss of earlier handoff announcements does not strand a seed. They
-answer a START_EPOCH of an earlier epoch so too, whoever sent it: the sender
-still waits for that epoch's promises or history, and those who owed them have
-moved on. A RETIRED replica answers nothing.
+exactly the next epoch; the primary answers any other with INVALID.
+
+A lost handoff announcement strands nobody who asks a replica of a later epoch.
+That replica answers with NEW_EPOCH:
+
+- a GET_STATE or GET_LOG of an earlier epoch, which is what discovery sends,
+  whoever sent it;
+- a START_EPOCH of an earlier epoch, whoever sent it: the sender still waits for
+  that epoch's promises or history, and those who owed them have moved on;
+- any other message of an earlier epoch but EPOCH_STARTED and NEW_EPOCH, if its
+  sender is in the replica's current or previous group.
+
+So a RECOVERY from a member that only older groups name gets no answer. A RETIRED
+replica answers nothing.
 
 `vsr_epoch.phase` is local materialization/retention progress, independent of
 NORMAL or VIEW_CHANGE. TRANSFERRING prohibits voting. Once installed, a new
