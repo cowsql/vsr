@@ -26,6 +26,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -429,10 +430,40 @@ static uint32_t open_descriptors(void)
     return count;
 }
 
-/* GETDENTS, which the executor runs itself: what the kernel's getdents64
- * gives, more of them in one batch than the SQ holds, and no descriptor left
- * open by a listing that succeeds, that cannot open the directory, that
- * cannot seek in it, or that cannot read it. */
+/* Reads on from a GETDENTS that gave `result` bytes, to the end of the
+ * directory, and returns the bytes of all its entries. One read may give only
+ * some of them: getdents64 stops after an entry when the thread has a signal
+ * or task work pending, such as what the kernel sends it while it tears down
+ * the ring of the test before. The whole listing fits r.length. */
+static int32_t list_rest(struct fixture *f, struct vsr_io_sqe r, int32_t result)
+{
+    const unsigned char *bytes = r.addr2;
+    int32_t total = 0;
+
+    while (result > 0) {
+        uint32_t at = 0;
+
+        CHECK((uint32_t)result <= r.length - (uint32_t)total);
+        while (at < (uint32_t)result) {
+            struct vsr_io_dirent entry;
+
+            memcpy(&entry, bytes + at, offsetof(struct vsr_io_dirent, name));
+            CHECK(entry.length > offsetof(struct vsr_io_dirent, name) &&
+                  entry.length <= (uint32_t)result - at);
+            at += entry.length;
+            r.offset = (uint64_t)entry.position;
+        }
+        total += result;
+        result = run(f, r);
+    }
+    CHECK(result == 0);
+    return total;
+}
+
+/* GETDENTS, which the executor runs itself: every entry the kernel's
+ * getdents64 gives, more of them in one batch than the SQ holds, and no
+ * descriptor left open by a listing that succeeds, that cannot open the
+ * directory, that cannot seek in it, or that cannot read it. */
 static void test_list_directory(void)
 {
     struct vsr_io_uring_options o = options();
@@ -441,6 +472,7 @@ static void test_list_directory(void)
     struct vsr_io_sqe batch[40];
     struct vsr_io_sqe r;
     uint64_t buffer[64];
+    uint64_t buffers[40][64];
     int32_t whole;
     uint32_t before;
     int fd;
@@ -455,15 +487,18 @@ static void test_list_directory(void)
     r.addr = ".";
     r.addr2 = buffer;
     r.length = sizeof(buffer);
-    whole = run(&f, r);
+    whole = list_rest(&f, r, run(&f, r));
     CHECK(whole > 0);
     for (uint32_t i = 0; i < 40; ++i) {
         batch[i] = r;
+        batch[i].addr2 = buffers[i];
         batch[i].user_data = 100 + i;
     }
     submit(&f, batch, 40);
     for (uint32_t i = 0; i < 40; ++i) {
-        CHECK(take(&f, 100 + i).result == whole);
+        int32_t result = take(&f, 100 + i).result;
+
+        CHECK(result > 0 && list_rest(&f, batch[i], result) == whole);
     }
     CHECK(open_descriptors() == before);
     r.addr = "missing";
