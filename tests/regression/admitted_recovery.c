@@ -27,9 +27,10 @@
  *   NORMAL while member 1, which holds the write, is away.
  * - twice restarts replica 4 once more while it warms up, after it stored that.
  *   What it owes must be in its store.
- * - later admits it only in epoch 2. It must still owe the recovery after epoch
- *   1, which either doesn't name it or tolerates no fault, and after a restart
- *   there. A last crash takes every effect that it runs while epoch 2 starts.
+ * - later admits it only in epoch 2. No answer reaches it before, so it can't
+ *   settle what it owes as a learner (learner_settles.c). It must still owe the
+ *   recovery after epoch 1, which either doesn't name it or tolerates no fault,
+ *   and after a restart there. A last crash takes every effect that it runs while epoch 2 starts.
  * - fresh admits learners that owe nothing, as the whole next group: a donor is
  *   enough for them.
  * - settled crashes a replica as soon as the record that ends its quorum
@@ -445,6 +446,7 @@ static bool later(const struct vsr_member *between, uint32_t count,
 {
     start(DISK_LOST);
     join(L);
+    g.mute = UINT32_MAX;
     lose_state(L);
     run(30, UINT32_MAX);
     CHECK(warm(L, 0));

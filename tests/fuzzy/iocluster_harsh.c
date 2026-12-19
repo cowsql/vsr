@@ -110,34 +110,29 @@ static uint32_t candidates(uint32_t *crashable, uint32_t *aimed,
 }
 
 /* Under VSR_DURABLE, every member may go down at once when the budget holds
- * with those whose store was never READY owing a recovery too; and when no disk
+ * with those that have nothing durable owing a recovery too; and when no disk
  * is full or failing, since every member starts again in the same action, and
  * one that crashed leaves such a fault of flag 16 only at that family's next
  * tick. */
 static bool outage_allowed(void)
 {
-    uint32_t unready = 0;
+    uint32_t forgetting = 0;
     uint32_t up = 0;
 
     if (ioc.durability != VSR_DURABLE) {
         return false;
     }
     for (uint32_t i = 0; i < ioc.nodes; ++i) {
-        const struct ioc_member *m = &ioc.member[i];
-        bool ready =
-            m->ready_once ||
-            (ioc_up(i) && m->app->replica->store.state == VSR_IO_STORE_READY);
-
-        if (m->replica == VSR_NO_REPLICA) {
+        if (ioc.member[i].replica == VSR_NO_REPLICA) {
             continue;
         }
         if (ioc_disk_faulted(i)) {
             return false;
         }
         up += ioc_up(i) ? 1u : 0u;
-        unready |= ioc_up(i) && !ready ? 1u << i : 0u;
+        forgetting |= ioc_up(i) && ioc_forgets(i) ? 1u << i : 0u;
     }
-    return up > 0 && ioc_may_owe(unready);
+    return up > 0 && ioc_may_owe(forgetting);
 }
 
 static uint32_t down_count(void)
