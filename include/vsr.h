@@ -22,9 +22,9 @@
  * arena. Object graphs must be acyclic. Object equality is fieldwise, never
  * memcmp over padding or pointers. See docs/protocol.md for message validation.
  * All operation-number ranges are [first, end); operation numbers start at 1
- * and do not reset across epochs. Epochs start at 0; views restart at 0 in each
- * epoch. Only committed positions are permanent; an uncommitted suffix can be
- * replaced. UINT64_MAX is reserved for exclusive range ends and disabled
+ * and do not reset across epochs. Epochs start at 0; each begins in the first
+ * view of a restart number, which is view 0 in a group that never restarted.
+ * Only committed positions are permanent; an uncommitted suffix can be replaced. UINT64_MAX is reserved for exclusive range ends and disabled
  * deadlines, never a numeric counter (including request/nonce numbers) or time.
  * Opaque replica/client/lease/route IDs may use all their nonzero bits. Counters
  * never wrap. Zero op means no progress.
@@ -38,6 +38,21 @@ struct vsr;
 /* Compile-time caps, the same in every build of this header. */
 #define VSR_MAX_MEMBERS 16u /* Members per membership. */
 #define VSR_MAX_SPANS 8u    /* Spans per blob, every blob kind. */
+
+/*
+ * The high part of a view is the group's restart number: 0 at first, and higher
+ * each time the group goes on from what its disks kept after an outage
+ * (docs/protocol-restart.md). So it orders first wherever views are compared. A
+ * view change stays within its number, and a replica that would leave the last
+ * view of one fails with VSR_FAILURE_EXHAUSTED.
+ */
+#define VSR_VIEW_COUNT_BITS 40u
+/* The restart number of a view. */
+#define VSR_VIEW_RESTART(view)                                                 \
+    ((uint32_t)((uint64_t)(view) >> VSR_VIEW_COUNT_BITS))
+/* The first view of a restart number, which is at most VSR_MAX_RESTART. */
+#define VSR_VIEW_FIRST(restart) ((uint64_t)(restart) << VSR_VIEW_COUNT_BITS)
+#define VSR_MAX_RESTART UINT32_C(0xFFFFFF)
 
 /* Equality compares both words. The all-zero ID is reserved for absence. */
 struct vsr_id {
@@ -246,7 +261,9 @@ enum vsr_reply_status {
     VSR_REPLY_STALE_REQUEST,
     VSR_REPLY_CLIENT_UNKNOWN,
     VSR_REPLY_CLIENT_STATE,
-    VSR_REPLY_TIMEOUT /* Local read deadline expired before readiness. */
+    VSR_REPLY_TIMEOUT,  /* Local read deadline expired before readiness. */
+    VSR_REPLY_RESTARTED /* The read's min_op belongs to an earlier restart
+                           number and may be gone. */
 };
 
 enum vsr_reply_flags {
@@ -315,7 +332,9 @@ enum vsr_message_type {
     VSR_MSG_NEW_EPOCH,     /* number: boundary; body: vsr_epoch */
     VSR_MSG_CHECKPOINT,    /* number: checkpoint.op; body: vsr_checkpoint */
     VSR_MSG_READ_PROBE,    /* number: commit floor; body: vsr_nonce */
-    VSR_MSG_READ_ACK       /* number: commit floor; body: vsr_nonce */
+    VSR_MSG_READ_ACK,      /* number: commit floor; body: vsr_nonce */
+    VSR_MSG_RESTART_CALL,  /* number: 0; body: vsr_restart_call */
+    VSR_MSG_RESTART_ANSWER /* number: 0; body: vsr_restart_answer */
 };
 
 /* A 64-byte hot envelope on common 64-bit ABIs. flags must be zero. */
@@ -346,6 +365,7 @@ struct vsr_prepare {
  * committed and log_begin <= checkpoint.op+1 <= log_end. log_begin > 1
  * requires a checkpoint. At genesis log_begin=log_end=1, committed=0.
  * A witness's checkpoint is a remote anchor, not evidence of local ownership.
+ * survived, origin and partial are those of struct vsr_hard_state.
  */
 struct vsr_log_state {
     struct vsr_revision revision;
@@ -354,6 +374,9 @@ struct vsr_log_state {
     uint64_t committed;
     uint64_t log_begin;
     uint64_t log_end;
+    uint64_t survived; /* < log_end */
+    uint32_t origin;
+    uint32_t partial; /* 0/1 */
     const struct vsr_epoch *epoch;
     struct vsr_entries entries;
     const struct vsr_checkpoint *checkpoint;
@@ -382,6 +405,44 @@ struct vsr_state_chunk {
     uint64_t next;  /* Next missing op; fetch.end if done; discovery=0. */
 };
 
+enum vsr_restart_flags {
+    VSR_RESTART_LOSSY = 1u << 0 /* An operator: go on without the lost stores. */
+};
+
+/*
+ * A question of the round that restarts a group (docs/protocol-restart.md "The
+ * round"). message.view is the sender's view. A ballot is a view of a later
+ * restart number, so it is at least VSR_VIEW_FIRST(1).
+ */
+struct vsr_restart_call {
+    struct vsr_nonce nonce; /* Of this question. */
+    uint64_t ballot; /* 0: asks only, and frees who holds for the sender. */
+    uint64_t leader; /* The FULL member of epoch->current that should lead; 0
+                        names none. */
+    const struct vsr_epoch *epoch; /* The sender's. */
+    uint32_t gone;  /* Bit i: member i of epoch->current, by an order. */
+    uint32_t flags; /* enum vsr_restart_flags, by an order. */
+};
+
+enum vsr_restart_answer_flags {
+    VSR_RESTART_STUCK = 1u << 0, /* RECOVERING without the answers it needs. */
+    VSR_RESTART_LOST = 1u << 1   /* Owes a recovery for a lost store. */
+};
+
+/*
+ * The answer to a vsr_restart_call. message.view is the sender's view. state
+ * describes a retained revision of the sender's store, without entries; if that
+ * is partial, log_end is committed + 1.
+ */
+struct vsr_restart_answer {
+    struct vsr_nonce nonce; /* The call's. */
+    struct vsr_nonce hold;  /* Zero: doesn't hold for the caller. */
+    uint64_t promised;      /* The highest ballot promised; 0 for none. */
+    const struct vsr_log_state *state; /* NULL: offers nothing. */
+    uint32_t flags;                    /* enum vsr_restart_answer_flags */
+    uint32_t reserved;
+};
+
 /* Only these protocol states may be persisted; runtime stop/failure is local. */
 enum vsr_hard_state_type {
     VSR_HARD_NORMAL,
@@ -391,18 +452,36 @@ enum vsr_hard_state_type {
     VSR_HARD_RETIRED
 };
 
-/* Logical recovery metadata; no physical WAL/file format is implied. */
+/* Why a replica owes a quorum recovery: it may have voted before it lost its
+ * state, or some of it, and votes in a group with f > 0 only once it has paid. */
+enum vsr_recovery_owed {
+    VSR_OWED_NONE,
+    VSR_OWED_RESTART, /* A restart of a replicated store that is there. */
+    VSR_OWED_STORE    /* The store was missing or set aside at a start. */
+};
+
+/*
+ * Logical recovery metadata; no physical WAL/file format is implied. A host
+ * stores and returns every field unchanged: a further restart must forget
+ * neither what is owed nor what was promised. survived and origin are the report
+ * of the last restart of the group: what was seen at or below survived, under a
+ * restart number from origin on, has survived.
+ */
 struct vsr_hard_state {
     uint64_t view;
     uint64_t last_normal_view; /* <= view; equal in HARD_NORMAL. */
     uint64_t committed;
+    uint64_t promised; /* Last restart ballot promised, at least
+                          VSR_VIEW_FIRST(1); 0 for none. Never goes back. */
+    uint64_t survived; /* At most the log's last op. */
     const struct vsr_epoch *epoch;
-    uint32_t state; /* enum vsr_hard_state_type */
-    uint32_t role;  /* Local materialized/warming role; survives restart. */
-    /* 1: the replica may have voted before it lost its state, and votes in a
-     * group with f > 0 only after a quorum recovery; else 0. A host stores and
-     * returns it unchanged, so that a further restart doesn't forget it. */
-    uint32_t recovery_owed;
+    uint32_t state;         /* enum vsr_hard_state_type */
+    uint32_t role;          /* Local materialized/warming role; survives restart. */
+    uint32_t recovery_owed; /* enum vsr_recovery_owed */
+    uint32_t origin; /* Below VSR_VIEW_RESTART(last_normal_view); before any
+                        restart 0, and survived too. */
+    uint32_t partial; /* 0/1: the log above committed hasn't been compared with
+                         the history that its base belongs to. */
     uint32_t reserved;
 };
 
@@ -523,7 +602,8 @@ struct vsr_read_barrier {
     uint64_t min_op;      /* Committed position in this cluster, or zero. */
     uint64_t deadline_ns; /* Absolute TIME domain; NO_DEADLINE disables. */
     uint32_t consistency;
-    uint32_t reserved;
+    uint32_t restart; /* Restart number under which min_op was seen, at most
+                         VSR_MAX_RESTART. */
 };
 
 struct vsr_read_fence {
@@ -554,7 +634,21 @@ enum vsr_event_type {
     VSR_EVENT_COMPLETE,     /* id: operation ID; status: vsr_io_status. */
     VSR_EVENT_STOP,         /* Stop protocol work and drain; id=0, data=NULL. */
     VSR_EVENT_ROOM,         /* id: entries the store still takes; see below. */
-    VSR_EVENT_CLIENT_ROOM   /* id: new clients the store still takes. */
+    VSR_EVENT_CLIENT_ROOM,  /* id: new clients the store still takes. */
+    VSR_EVENT_RESTART       /* data: vsr_restart_order; id: 0. */
+};
+
+/*
+ * An operator's order for a group that can't recover by itself
+ * (docs/protocol-restart.md "When a group restarts"): the members that are gone
+ * for good, and whether to go on without the lost stores. EINVAL for a malformed
+ * one and for one that names the replica itself. It is consumed in every state
+ * that takes a READ. The core doesn't act on it yet.
+ */
+struct vsr_restart_order {
+    uint64_t gone[VSR_MAX_MEMBERS]; /* gone_count IDs, increasing; the rest 0. */
+    uint32_t gone_count;
+    uint32_t flags; /* enum vsr_restart_flags */
 };
 
 /*
@@ -849,10 +943,12 @@ enum vsr_waiting {
                                     room went to 0 or a checkpoint was last
                                     published, and a CAPTURE failed or a
                                     SNAPSHOT_SYNC ended RETRY meanwhile. */
-    VSR_WAITING_QUORUM = 1u << 3 /* NORMAL primary: a stable entry above its
+    VSR_WAITING_QUORUM = 1u << 3, /* NORMAL primary: a stable entry above its
                                     commitment, which hasn't advanced, counted
                                     from the later of its last advance and
                                     that entry becoming stable. */
+    VSR_WAITING_OPERATOR = 1u << 4 /* RECOVERING, and only an operator's order
+                                      lets the group go on. Never set yet. */
 };
 
 struct vsr_status {
@@ -866,6 +962,8 @@ struct vsr_status {
     uint64_t durable_sequence; /* Completed SYNC prefix, <= stored_sequence. */
     uint64_t checkpoint_op; /* Published recovery anchor (remote on witness). */
     uint64_t transition_op;
+    uint64_t survived; /* Survived position of the last restart of the group;
+                          0 before any. */
     uint32_t state; /* enum vsr_state */
     uint32_t role;  /* Materialized role; membership governs voting. */
     uint32_t outstanding_ops;
@@ -873,7 +971,8 @@ struct vsr_status {
     uint32_t waiting; /* enum vsr_waiting flags; 0 while it waits for
                          nothing, before the first TIME, and in FAILED,
                          STOPPING, STOPPED and RETIRED. */
-    uint32_t reserved;
+    uint32_t restart; /* Restart number of the last normal view, so it changes
+                         when the replica's history does. */
     const struct vsr_epoch *configuration; /* Never NULL once initialized:
                                               the seed as a STEADY epoch until
                                               a recovered or learned descriptor

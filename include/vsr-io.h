@@ -49,8 +49,8 @@
  */
 
 #define VSR_IO_API_VERSION 1u  /* Source API of this header. */
-#define VSR_IO_WIRE_VERSION 2u /* Frame and handshake format between nodes. */
-#define VSR_IO_STORE_FORMAT 2u /* On-disk log format. */
+#define VSR_IO_WIRE_VERSION 3u /* Frame and handshake format between nodes. */
+#define VSR_IO_STORE_FORMAT 3u /* On-disk log format. */
 #define VSR_IO_NO_NODE UINT64_C(0)
 /* "VSRIO" little-endian: the first eight bytes a dialing engine sends on
  * every peer or stream connection, so a caller-owned listener can tell peers
@@ -666,9 +666,9 @@ int vsr_io_poll(struct vsr_io *io, uint64_t now_ns, struct vsr_io_op *ops,
  * is AGAIN. EINVAL: TIME, MESSAGE, ROOM and CLIENT_ROOM events (the engine
  * gives its cores those itself), a replica not attached or STOPPED, a lease
  * with VSR_IO_LEASE_ENGINE set, data without a lease or a lease without data,
- * and after a STOP every REQUEST, CLIENT_QUERY, READ and CHECKPOINT for that
- * replica. A REQUEST of one client too many is taken like any other: the
- * primary's core answers it with a REPLY of VSR_REPLY_LIMIT (max_clients). */
+ * and after a STOP every REQUEST, CLIENT_QUERY, READ, CHECKPOINT and RESTART
+ * for that replica. A REQUEST of one client too many is taken like any other:
+ * the primary's core answers it with a REPLY of VSR_REPLY_LIMIT (max_clients). */
 int vsr_io_submit(struct vsr_io *io, const struct vsr_io_event *events,
                   uint32_t count, uint32_t *consumed);
 /* Fills at most capacity records (at least 5: EINVAL below); *deadline_ns

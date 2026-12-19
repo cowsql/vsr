@@ -331,12 +331,29 @@ static int log_bounds(struct vsr_validation *v, uint64_t first, uint64_t end,
     return VSR_OK;
 }
 
+/* A restart ballot: 0 for none, else a view of a later restart number than 0. */
+static bool ballot(uint64_t view)
+{
+    return view == 0 || (view >= VSR_VIEW_FIRST(1) && counter(view));
+}
+
+/* The report of the last restart: it names an earlier number than the history's
+ * own, and in number 0 there is none. */
+static bool report(uint64_t survived, uint32_t origin,
+                   uint64_t last_normal_view)
+{
+    return origin < VSR_VIEW_RESTART(last_normal_view) ||
+           (origin == 0 && survived == 0);
+}
+
 static int log_state(struct vsr_validation *v,
                      const struct vsr_log_state *state)
 {
     TRY(OBJECT(v, state, struct vsr_log_state));
     if (!revision_present(state->revision) || !counter(state->view) ||
-        state->last_normal_view > state->view) {
+        state->last_normal_view > state->view || state->partial > 1 ||
+        state->survived >= state->log_end ||
+        !report(state->survived, state->origin, state->last_normal_view)) {
         return VSR_EINVAL;
     }
     TRY(vsr_validate_epoch(v, state->epoch));
@@ -436,6 +453,60 @@ static int chunk_message(struct vsr_validation *v,
     return VSR_OK;
 }
 
+static int restart_call(struct vsr_validation *v,
+                        const struct vsr_message *message)
+{
+    const struct vsr_restart_call *call = message->body;
+    TRY(OBJECT(v, call, struct vsr_restart_call));
+    TRY(nonce(call->nonce));
+    if (message->number != 0 || !ballot(call->ballot) ||
+        (call->flags & ~(uint32_t)VSR_RESTART_LOSSY) != 0) {
+        return VSR_EINVAL;
+    }
+    TRY(vsr_validate_epoch(v, call->epoch));
+    const struct vsr_membership *group = call->epoch->current;
+    if (call->gone >> group->count != 0) {
+        return VSR_EINVAL;
+    }
+    if (call->leader == 0) {
+        return VSR_OK;
+    }
+    for (uint32_t i = 0; i < group->count; ++i) {
+        if (group->members[i].id == call->leader) {
+            return group->members[i].role == VSR_MEMBER_FULL ? VSR_OK
+                                                             : VSR_EINVAL;
+        }
+    }
+    return VSR_EINVAL;
+}
+
+static int restart_answer(struct vsr_validation *v,
+                          const struct vsr_message *message)
+{
+    const struct vsr_restart_answer *answer = message->body;
+    TRY(OBJECT(v, answer, struct vsr_restart_answer));
+    TRY(nonce(answer->nonce));
+    if (id_present(answer->hold.incarnation) || answer->hold.counter != 0) {
+        TRY(nonce(answer->hold));
+    }
+    if (message->number != 0 || !ballot(answer->promised) ||
+        (answer->flags & ~(uint32_t)(VSR_RESTART_STUCK | VSR_RESTART_LOST)) !=
+            0 ||
+        answer->reserved != 0) {
+        return VSR_EINVAL;
+    }
+    const struct vsr_log_state *state = answer->state;
+    if (state == NULL) {
+        return VSR_OK;
+    }
+    TRY(log_state(v, state));
+    return state->entries.count == 0 &&
+                   (state->partial == 0 ||
+                    state->log_end == state->committed + 1)
+               ? VSR_OK
+               : VSR_EINVAL;
+}
+
 int vsr_validate_message(struct vsr_validation *v,
                          const struct vsr_message *message)
 {
@@ -510,6 +581,12 @@ int vsr_validate_message(struct vsr_validation *v,
         }
         break;
     }
+    case VSR_MSG_RESTART_CALL:
+        TRY(restart_call(v, message));
+        break;
+    case VSR_MSG_RESTART_ANSWER:
+        TRY(restart_answer(v, message));
+        break;
     case VSR_MSG_START_VIEW_CHANGE:
     case VSR_MSG_READ_PROBE:
     case VSR_MSG_READ_ACK: {
@@ -544,14 +621,17 @@ int vsr_validate_recovered(struct vsr_validation *v,
     }
     hard = &recovered->hard;
     if (!counter(hard->view) || !counter(hard->last_normal_view) ||
-        hard->state > VSR_HARD_RETIRED || hard->recovery_owed > 1 ||
+        !ballot(hard->promised) || hard->state > VSR_HARD_RETIRED ||
+        hard->recovery_owed > VSR_OWED_STORE || hard->partial > 1 ||
         hard->reserved != 0 ||
         (hard->role != VSR_MEMBER_FULL && hard->role != VSR_MEMBER_WITNESS)) {
         return VSR_EINVAL;
     }
     if (hard->last_normal_view > hard->view ||
         (hard->state == VSR_HARD_NORMAL &&
-         hard->last_normal_view != hard->view)) {
+         hard->last_normal_view != hard->view) ||
+        hard->survived >= recovered->log_end ||
+        !report(hard->survived, hard->origin, hard->last_normal_view)) {
         TRY(inconsistent(v, VSR_FAILURE_STORAGE));
     }
     TRY(vsr_validate_epoch(v, hard->epoch));
@@ -764,6 +844,26 @@ static int complete(struct vsr_validation *v, const struct vsr_event *event,
     }
 }
 
+static int restart_order(const struct vsr_validation *v,
+                         const struct vsr_restart_order *order)
+{
+    uint64_t previous = 0;
+
+    TRY(OBJECT(v, order, struct vsr_restart_order));
+    if (order->gone_count > VSR_MAX_MEMBERS ||
+        (order->flags & ~(uint32_t)VSR_RESTART_LOSSY) != 0) {
+        return VSR_EINVAL;
+    }
+    for (uint32_t i = 0; i < VSR_MAX_MEMBERS; ++i) {
+        if (i < order->gone_count ? order->gone[i] <= previous
+                                  : order->gone[i] != 0) {
+            return VSR_EINVAL;
+        }
+        previous = order->gone[i];
+    }
+    return VSR_OK;
+}
+
 int vsr_validate_event(struct vsr_validation *v, const struct vsr_event *event,
                        const struct vsr_op *completion)
 {
@@ -789,11 +889,14 @@ int vsr_validate_event(struct vsr_validation *v, const struct vsr_event *event,
     case VSR_EVENT_READ: {
         const struct vsr_read_barrier *read = event->data;
         TRY(OBJECT(v, read, struct vsr_read_barrier));
-        return event->id != 0 && counter(read->min_op) && read->reserved == 0 &&
+        return event->id != 0 && counter(read->min_op) &&
+                       read->restart <= VSR_MAX_RESTART &&
                        read->consistency <= VSR_READ_CAUSAL
                    ? VSR_OK
                    : VSR_EINVAL;
     }
+    case VSR_EVENT_RESTART:
+        return event->id == 0 ? restart_order(v, event->data) : VSR_EINVAL;
     case VSR_EVENT_COMPLETE:
         return complete(v, event, completion);
     case VSR_EVENT_CHECKPOINT:
