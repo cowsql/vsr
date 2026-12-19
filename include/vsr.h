@@ -156,9 +156,10 @@ struct vsr_request_id {
  * The core doesn't refuse a RECONFIGURE that names more than f replicas owing a
  * quorum recovery, with f of the new group (see enum vsr_start_mode). Its
  * handoff never finishes, and by then the old group takes no more writes.
- * Learners that restarted without durable state count among them. To avoid it,
- * start a learner that never voted with JOIN and an empty store before the
- * RECONFIGURE.
+ * A learner that restarted without durable state counts among them until it has
+ * settled (docs/vsr-api.md "Initialization"). One that never voted can also
+ * start with JOIN and an empty store before the RECONFIGURE, and then owes
+ * nothing.
  */
 enum vsr_request_type {
     VSR_REQUEST_COMMAND,     /* body: vsr_blob, including an empty command. */
@@ -734,7 +735,9 @@ struct vsr_update {
  * and a false JOIN can lose a write that a client was told is OK. RECOVER with
  * an empty store, or with any store under VSR_REPLICATED, owes a quorum
  * recovery: in the first group that names the replica and has f > 0, it votes
- * only after n - f other members have answered it.
+ * only after n - f other members have answered it. A learner can settle that debt
+ * before any group names it (docs/vsr-api.md "Initialization"), and then owes
+ * nothing there.
  */
 enum vsr_start_mode {
     VSR_START_NEW,     /* Explicit new cluster, never lost-state reset. */
