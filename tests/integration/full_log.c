@@ -22,7 +22,8 @@
  *   (docs/design/decisions/replay-keeps-stored-results.md).
  * - partial_recovery, unheard_of and renewed: a transfer that learns from its
  *   source that what it holds is committed, applies that and captures it.
- * - blocked, blocked_recovery: one in a handoff, which can't apply all of that.
+ * - blocked, blocked_recovery: one in a handoff, which can't apply all of that
+ *   before it has installed the epoch.
  * - diverged: one whose log holds another entry where the checkpoint closes.
  * - witness_transfer: one of a witness, which has no checkpoint of its own.
  * - replaced and replaced_after_tail: a backup whose full log holds an entry that
@@ -53,6 +54,7 @@ struct issued {
     uint32_t discoveries;
     uint32_t fetches;     /* Of log ranges. */
     uint64_t published;   /* The op of the last publication. */
+    uint64_t replayed;    /* The last op applied as a replay. */
     uint64_t appended;    /* Entries. */
     uint64_t appended_by; /* As many when it last published. */
     bool normal;          /* A NORMAL record. */
@@ -262,6 +264,9 @@ static void observe_op(uint32_t i, const struct vsr_op *op)
     } else if (op->type == VSR_OP_SNAPSHOT_FETCH) {
         issued->snapshots++;
     } else if (op->type == VSR_OP_APPLY) {
+        const struct vsr_apply *apply = op->data;
+        if (apply->replay != 0)
+            issued->replayed = apply->through;
         did(issued, 'a');
     } else if (op->type == VSR_OP_SEND) {
         const struct vsr_message *message = op->data;
@@ -1110,7 +1115,8 @@ static void unheard_of(uint32_t durability, bool hinted)
 
 /* The source lets go of its offer after the member has applied what it holds,
  * while the CAPTURE is out, and the host finds room without it. The next round
- * goes on from the application as it is. */
+ * goes on from the application as it is. In a handoff there is none: what the
+ * member holds passes the boundary, so it installs that. */
 static void renewed(uint32_t durability, bool handoff)
 {
     open_group(NODES, durability, false, 0);
@@ -1143,7 +1149,10 @@ static void renewed(uint32_t durability, bool handoff)
     g.held = 0;
     run(6 * RETRY);
     CHECK(g.failures == 0);
-    CHECK(issued->discoveries + issued->rounds > discoveries + rounds);
+    if (handoff)
+        CHECK(issued->discoveries == discoveries && issued->rounds == rounds);
+    else
+        CHECK(issued->discoveries + issued->rounds > discoveries + rounds);
     CHECK(status(L).state == VSR_STATE_NORMAL && issued->normal_first);
     CHECK(issued->installs == 0 && issued->restores == 0);
     same_state(P, L);
@@ -1152,10 +1161,12 @@ static void renewed(uint32_t durability, bool handoff)
 }
 
 /* L learns of an epoch that the others have installed, and its log fills with a
- * CHECK_EPOCH of that epoch. It can't apply it before its own handoff ends, nor
- * go on without room. It applies and captures the two entries past the boundary
- * that it may, and asks again until a donor has a checkpoint past the rest. */
-static void blocked(uint32_t durability)
+ * CHECK_EPOCH of that epoch, which it can't apply before its own handoff ends. It
+ * applies and captures the two entries past the boundary that it may, gives the
+ * donor up, installs what it holds, and applies the CHECK_EPOCH then. If it has
+ * lost its state it may not do that: it asks again until a source has a
+ * checkpoint past the entry. */
+static void blocked(uint32_t durability, bool lost)
 {
     const struct vsr_check_epoch check = {1};
     tune.batch = 1; /* The application stands at the boundary once. */
@@ -1170,17 +1181,36 @@ static void blocked(uint32_t durability)
     submit_many(200, 10);
     run(12);
     CHECK(status(P).applied == 18 && status(L).applied == 4);
-    room(L, 4);
+    if (lost) {
+        mem_node_crash(g.nodes[L]);
+        mem_node_lose_disk(g.nodes[L]);
+        restart(L);
+    }
+    room(L, lost ? 8 : 4);
     g.cut = 0;
     run(20 * RETRY);
     const struct issued *issued = &g.issued[L];
-    CHECK(status(L).state == VSR_STATE_TRANSITIONING);
-    CHECK(status(L).epoch == 1 && status(L).applied == 7);
+    CHECK(status(L).epoch == 1);
+    if (!lost) {
+        CHECK(status(L).state == VSR_STATE_NORMAL && status(L).view == 0);
+        CHECK(stored(L)->log_end == 9 && issued->appended == 8);
+        CHECK(issued->captures == 2 && issued->published == 8);
+        CHECK(issued->discoveries == 1);
+        room(L, 100);
+        run(10 * RETRY);
+        CHECK(status(L).applied == 18 && issued->restores == 0);
+        /* The transfer ended with eight entries known to be committed. */
+        CHECK(issued->replayed == 8);
+        same_state(P, L);
+        close_group();
+        return;
+    }
+    CHECK(status(L).state == VSR_STATE_RECOVERING && status(L).applied == 7);
     CHECK(stored(L)->log_end == 9 && issued->appended == 8);
     CHECK(issued->captures == 1 && issued->published == 7);
-    const uint32_t stores = issued->stores, fetches = issued->fetches;
+    const uint32_t stores = issued->stores, rounds = issued->rounds;
     run(20 * RETRY);
-    CHECK(issued->stores == stores && issued->fetches >= fetches + 5);
+    CHECK(issued->stores == stores && issued->rounds >= rounds + 5);
     g.makes[L] = 100;
     hint(P);
     hint(N);
@@ -1779,7 +1809,8 @@ int main(void)
         unheard_of(durability, true);
         renewed(durability, false);
         renewed(durability, true);
-        blocked(durability);
+        blocked(durability, false);
+        blocked(durability, true);
         diverged(durability);
         witness_transfer(durability);
         bounded(durability);

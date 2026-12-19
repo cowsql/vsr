@@ -2,7 +2,7 @@
 
 Covers: `src/transition.c`, `src/transition.h`
 Contract: `include/vsr.h`; docs/protocol.md "Authority and quorums", "Preparation and view change", "Restart and persistence", "Epoch handoff and witnesses", "Checkpoints and immutable offers"; docs/vsr-api.md "Log and checkpoint transfer"
-Tests: `tests/unit/inline_members.c`, `tests/integration/view_change_edges.c`, `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/lifecycle.c`, `tests/integration/transfer_audit.c`, `tests/integration/epochs.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/view_change_minimum.c`, `tests/regression/held_store_deadline.c`, `tests/regression/late_vote.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/admitted_recovery.c`, `tests/regression/seeded_recovery.c`, `tests/regression/witness_recovery.c`, `tests/regression/restart_without_refill.c`, `tests/regression/called_view.c`, `tests/regression/called_catchup.c`, `tests/regression/recovery_below_view.c`, `tests/regression/commit_before_start_view.c`, `tests/regression/hard_state_continues.c`, `tests/regression/stuck_disk.c`, `tests/regression/check_epoch_in_handoff.c`, `tests/integration/full_log.c`, `tests/fuzzy/cluster.c`
+Tests: `tests/unit/inline_members.c`, `tests/integration/view_change_edges.c`, `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/lifecycle.c`, `tests/integration/transfer_audit.c`, `tests/integration/epochs.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/donor_changes_view.c`, `tests/regression/view_change_minimum.c`, `tests/regression/held_store_deadline.c`, `tests/regression/late_vote.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/admitted_recovery.c`, `tests/regression/seeded_recovery.c`, `tests/regression/witness_recovery.c`, `tests/regression/restart_without_refill.c`, `tests/regression/called_view.c`, `tests/regression/called_catchup.c`, `tests/regression/recovery_below_view.c`, `tests/regression/commit_before_start_view.c`, `tests/regression/hard_state_continues.c`, `tests/regression/stuck_disk.c`, `tests/regression/check_epoch_in_handoff.c`, `tests/integration/full_log.c`, `tests/fuzzy/cluster.c`
 
 ## Purpose
 
@@ -45,7 +45,8 @@ the fetch server are in [transfer.md](transfer.md).
    view fence or RECOVERING record is safe before the first vote.
 2. Selection ranks offers by `last_normal_view`, then `log_end`, then the
    lower source ID, and tracks a committed floor: the greatest committed
-   position seen in any offer, gap message, epoch boundary or local state.
+   position seen in any offer, gap message, epoch boundary or local state. Each
+   epoch transfer forgets what earlier offers said.
    A selected log whose end does not pass the floor fails the replica with
    `VSR_FAILURE_INVARIANT` (`select_best`).
 3. A committed entry is never truncated or replaced. Drain truncates no
@@ -346,8 +347,9 @@ The epoch module drives the handoff (see [epochs.md](epochs.md)). It calls:
   recorded state. It returns false otherwise, and the single-donor transfer
   applies; that transfer doesn't clear the debt, which waits for a later epoch.
 - `vsr_transition_epoch(peer, boundary)`: start an epoch discovery at
-  `peer`, state TRANSITIONING, floor at least the boundary, replay off, no
-  election timer. It marks the hard state dirty and resets the fence.
+  `peer`, state TRANSITIONING, replay off, no election timer. The floor is the
+  boundary or, if higher, what the replica itself knows to be committed. It
+  marks the hard state dirty and resets the fence.
   Here and in `vsr_transition_epoch_recover`, a replica that has stored
   nothing yet also marks its identity for writing.
 - `vsr_transition_busy`: a target, a boot restore or a round is running.
@@ -380,7 +382,8 @@ The epoch module drives the handoff (see [epochs.md](epochs.md)). It calls:
 
 A transfer for an epoch, or a recovery inside a TRANSFERRING epoch, ends at
 replay with the state TRANSITIONING and no round; the epoch module then
-installs.
+installs. An epoch transfer whose donor is given up can end the same way with the
+replica's own history ([transfer.md](transfer.md) "Restarting selection").
 
 When the replica's epoch has a previous group, a message from an older
 epoch that is a fetch, or comes from a member of either group, sets a
@@ -495,7 +498,8 @@ ID. Message bodies are those of docs/vsr-api.md.
   an unanswered fetch.
 - **Stale offers**: STATE_UNAVAILABLE, an adoption failure, entries that don't
   fit, or an exhausted epoch or warm-up donor restart selection rather than
-  substituting another history. The next round waits `retry_ns` before it
+  substituting another history. An epoch transfer ends instead if the replica's
+  own history is enough. The next round waits `retry_ns` before it
   asks, but for a primary elect, which moves to the next view at once.
 - `vsr_transition_stop` ends the round and releases every server slot and
   offer.
@@ -537,11 +541,11 @@ ID. Message bodies are those of docs/vsr-api.md.
   `transfer_by_steps`), also of entries that only the source knew to be
   committed (`partial_recovery`, `unheard_of`), without a second INSTALL in the
   next round (`renewed`), and as far as a handoff lets them be applied
-  (`blocked`). A recovery keeps its own checkpoint and results (`kept`,
-  `with_epoch`), in a handoff too (`in_handoff`). It takes the group's when a
-  CHECK_EPOCH holds it up without room (`blocked_recovery`), or when its log ends
-  before that one or holds another entry there (`partial_recovery`,
-  `diverged`). An entry that must be replaced without room goes by a TRUNCATE
+  (`blocked`); an epoch transfer ends there with what it holds. A recovery keeps
+  its own checkpoint and results (`kept`, `with_epoch`), in a handoff too
+  (`in_handoff`). It takes the group's when a CHECK_EPOCH holds it up without room
+  (`blocked_recovery`, `blocked`), or when its log ends before that one or holds
+  another entry there (`partial_recovery`, `diverged`). An entry that must be replaced without room goes by a TRUNCATE
   alone, also across a crash before or after that STORE, and with room by one
   STORE (`replaced`); the tail that stays moves at once, and once more as a whole
   after a crash that cuts its move short (`replaced_after_tail`). A start moves
@@ -572,7 +576,11 @@ ID. Message bodies are those of docs/vsr-api.md.
   longer; a full member keeps a prefix that closes with the checkpoint's entry
   though its image is lost, and no other),
   `learner_follows` and `learner_restart` (warming),
-  `boundary_from_view_change` (invariant 12), `late_vote` (invariant 14:
+  `boundary_from_view_change` (invariant 12),
+  `donor_changes_view` (an epoch transfer from a donor in VIEW_CHANGE, its
+  view until and after it ends, a crash at each step of it, and a first donor
+  that dies at each step; what a catch-up, a warm-up and a recovery refuse),
+  `late_vote` (invariant 14:
   votes of runs that lost their state, with three and five members, and
   elections after every member has restarted),
   `view_change_minimum` (transfer under the minimum budget),

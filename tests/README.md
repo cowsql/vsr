@@ -149,14 +149,16 @@ other defaults and run under `make check` next to the profile `0` run:
   quiet 128` does. If the primary of a view counts votes of earlier rounds
   (the nonce comparison in `receive_do_view_change` taken out), seeds 4 and
   14, under `VSR_DURABLE`, and 10, 11 and 13, under `VSR_REPLICATED`, fail.
-- `tests/fuzzy/cluster_late_membership` runs as `./tests/fuzzy/cluster 2422 2
+- `tests/fuzzy/cluster_late_membership` runs as `./tests/fuzzy/cluster 2401 2
   600 quiet 160` does: flags `32` and `128`. Many seeds of that profile reach
-  open problems, and these two in a row don't; 2421, before them, does
-  (open/epoch-transfer-needs-normal-donor). If a replica that starts with
-  RECOVER and without a store outside its seed doesn't owe a quorum recovery
-  (`vsr_transition_boot_missing`), seed 2422, under `VSR_DURABLE`, fails
-  S3. A change that moves the schedules may bring an open problem into the
-  range; then pick another one that passes and still has a seed that fails so.
+  open problems, and these two in a row don't; 2400, before them, does
+  (open/removed-donor-left-behind). If a replica that starts with RECOVER and
+  without a store outside its seed doesn't owe a quorum recovery
+  (`vsr_transition_boot_missing`), the schedule of seed 2401 changes, but no
+  seed of 2381 to 2470 fails for it: `tests/regression/admitted_recovery`
+  scripts the failure. A change that moves the schedules may bring an open
+  problem into the range; then pick another one that passes and has a seed which
+  that debt changes or, better, one that fails S3 without it.
 - `tests/fuzzy/cluster_room` runs as `./tests/fuzzy/cluster 1 16 600 quiet 861`
   does: the flags of `cluster_extended`, `256` and `512`.
 
@@ -229,9 +231,9 @@ it doesn't take is refused with exit status 2. From a build directory:
 
 Without arguments it runs what `make check` runs: seeds 3, 11 and 12
 under profile 2 and under profile 260 (partitions and client programs), then
-seeds 3, 13 and 15 under profile 1983 (warm start, extreme sizes, partitions, harsh
+seeds 3, 11 and 12 under profile 1983 (warm start, extreme sizes, partitions, harsh
 crashes, disks, membership changes, network faults, client programs, damage and
-kernel shortages) and seeds 4, 11 and 12 under profile 36 (partitions and
+kernel shortages) and seeds 3, 11 and 12 under profile 36 (partitions and
 membership changes), 200 actions each, within a minute on one core. Flag 2 draws the
 block size, the slab size and commands up to the largest one slab carries, and in
 one seed in four the smallest log, write-behind and limits that attach; its
@@ -249,13 +251,12 @@ Flag `32`'s action trace names each replica that joins and the node it is on,
 each proposal with its members, each send of it, when its epoch is known to be
 committed and when its handoff is done. The run's last line counts the learners
 started, the members added, removed, replaced and dead and the nodes cleared, and
-gives the last epoch and group. Seed 3 of profile 36 fails I6:
-`docs/design/open/epoch-transfer-needs-normal-donor.md`. A member that enters
-`NORMAL` while a later epoch waits for its fence, put back in
-`vsr_protocol_normal` of `src/protocol.c`, is found by no seed tried, 200 actions
-each: seeds 1 to 10 of profiles 36, 52 and 308 and 1 to 170 of profile 188, in none
-of which a member reached `NORMAL` with a descriptor waiting, nor seeds 11 and 12 of
-profile 36 and 1 to 6 of profiles 32 and 44.
+gives the last epoch and group. A member that enters `NORMAL` while a later epoch
+waits for its fence, put back in `vsr_protocol_normal` of `src/protocol.c`, is
+found by no seed tried, 200 actions each: seeds 1 to 10 of profiles 36, 52 and 308
+and 1 to 170 of profile 188, in none of which a member reached `NORMAL` with a
+descriptor waiting, nor seeds 11 and 12 of profile 36 and 1 to 6 of profiles 32
+and 44.
 `tests/regression/fence_before_normal` scripts it.
 
 Flag `512`'s action trace names each damage it draws, each start that found
