@@ -115,6 +115,12 @@ applied, the stored clients and the floor of the selection become the base's. Fe
 append, replay and normal then run as for any target. A RESTORE that leaves entries above its
 base marks them partial.
 
+The stored RESTORE and a status observation have different fences. RESTORE may lower the
+stored commitment while the last normal view still names the old history. Within one run,
+`vsr_status` must not show a lower `committed` until it reports the later `restart`. The
+host must not see the new base's commitment paired with the old history's number, even
+between RESTORE and NORMAL (S3 in [the harnesses](../harnesses.md)).
+
 ### Fences that a later number relaxes
 
 Each of them holds unchanged within one restart number. For a foreign target, or a message
@@ -180,6 +186,11 @@ messages, orders and hard state. `tests/unit/memory.c` checks stored restart fie
 `tests/integration/epochs.c` checks epoch entry with a restart number in the descriptor's
 message. These tests establish what can be stored and exchanged. They do not exercise a
 round, installation of a later number or recovery of a whole group.
+
+`tests/unit/memory_cluster.c` and `tests/integration/restart.c` boot separate histories.
+They check that the harnesses accept a changed tail but still reject disagreement within a
+number or across a reported shared prefix. They do not prove that the round chose the best
+history or reported the greatest valid survived position.
 
 ## Known limits
 
