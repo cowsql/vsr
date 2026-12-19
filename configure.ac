@@ -9,9 +9,9 @@ AM_SILENT_RULES([yes])
 
 # Respect explicit compiler/flag choices, but make Clang the default.
 AS_IF([test -z "$CC"], [CC=clang])
-# By default the tests and examples build at -O0, which compiles them several
-# times faster, and the library at -O1, without which the tests run slower than
-# that saves. The user's CFLAGS replace all of it.
+# By default the tests build at -O0, which compiles them several times faster,
+# and the library at -O1, without which the tests run slower than that saves.
+# The user's CFLAGS replace all of it.
 VSR_LIBRARY_OPT=""
 VSR_PROGRAM_OPT=""
 AS_IF([test "${CFLAGS+set}" != set], [

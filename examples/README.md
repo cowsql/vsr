@@ -1,120 +1,138 @@
-# Runnable protocol examples
+# Examples
 
-These programs use the real library and a deterministic in-memory host. Each
-one is a narrated walkthrough of one feature: it prints what is happening in
-plain lines and asserts the expected protocol state with `CHECK`, so the same
-program is both a demonstration and a test. They perform no socket or disk I/O.
+Real-world examples of the public API: programs to read before you write your
+own, and to run. There is one, a replicated key-value service.
 
-From a source checkout:
+`make` and `make check` don't build them, and neither does `ci.yml`. Each is
+built by its name, which `.github/workflows/jepsen.yml` does every night and on
+pull requests that change this directory.
+
+## A key-value service
+
+`kv` is a map from keys to lists of integers, kept by three servers. `kv serve`
+is one of them, on the io_uring host of [vsr-io.h](../include/vsr-io.h); `kv
+client` talks to them, with [vsr-client.h](../include/vsr-client.h). As long as
+two servers run and reach each other, the group answers, and no answered
+transaction is lost.
+
+| File | Holds |
+| --- | --- |
+| `kv.c` | the two commands and their arguments |
+| `kv-app.c` | the replicated application: transactions, the map and its limits |
+| `kv-server.c` | the node: the sizes, the start, the loop's hooks and the stop |
+| `kv-connections.c` | the server's client connections, on the engine's ring |
+| `kv-client.c` | the client: lines from stdin, answers to stdout |
+| `kv-wire.c` | the bytes between client and server, which are the application's own |
+| `kv-loopback` | a script that tries all of it |
+
+Start with `kv-app.c`, which knows nothing of replication, then the hooks in
+`kv-server.c`.
+
+### Build
+
+It needs Linux 6.18 or later, with io_uring allowed, and the tools that
+[development.md](../docs/development.md) lists.
 
 ```sh
 ./bootstrap
-mkdir -p build/examples
-cd build/examples
-../../configure
-make examples/replication examples/failover examples/checkpoint \
-     examples/epochs examples/reads examples/witness
-./examples/replication
+mkdir -p build/asan
+cd build/asan
+../../configure --enable-werror
+make examples/kv
+../../examples/kv-loopback
 ```
 
-`make` builds all six programs, and `make check` runs them as tests next to the
-[test layers](../tests/README.md), under the default ASan and UBSan; a failed
-`CHECK` fails the run.
+The last line starts three servers on loopback addresses, tries them with a few
+clients, stops them, and says that all is right. It takes about 6 seconds. It
+exits 77 where the machine can't make a ring.
 
-Read a program top to bottom: the header comment states the scenario and what
-to look for in the output, and the body follows the same steps. Sample output
-from `replication`:
+### Run it by hand
+
+In the build directory, in three terminals, one server in each:
+
+```sh
+mkdir -p /tmp/kv/1
+./examples/kv serve 1 /tmp/kv/1 127.0.0.1:7100 127.0.0.1:7000 127.0.0.2:7000 127.0.0.3:7000
+```
+
+```sh
+mkdir -p /tmp/kv/2
+./examples/kv serve 2 /tmp/kv/2 127.0.0.2:7100 127.0.0.1:7000 127.0.0.2:7000 127.0.0.3:7000
+```
+
+```sh
+mkdir -p /tmp/kv/3
+./examples/kv serve 3 /tmp/kv/3 127.0.0.3:7100 127.0.0.1:7000 127.0.0.2:7000 127.0.0.3:7000
+```
+
+The arguments are the node's number, the directory of its log, the address where
+it listens for clients, and the addresses where the nodes reach each other: the
+same three, in the same order, on every node. The directory has to exist and to
+be empty. Remove `/tmp/kv` before you start the group anew.
+
+In a fourth terminal, a client. It takes the servers' client addresses in any
+order:
+
+```sh
+./examples/kv client 127.0.0.1:7100 127.0.0.2:7100 127.0.0.3:7100
+```
+
+Type a transaction, and it answers with what happened:
 
 ```text
-== replication (durable storage) ==
-group: replica 1 (full), replica 2 (full), replica 3 (full); f = 1, quorum = 2, durable storage
-replica 1 is primary in view 0
-client A sends "set counter 7" to replica 1 -> OK "7" (op 1)
-all 3 replicas now hold counter=7
-client A retries "set counter 7" to replica 1 -> OK "7" (op 1)
-the retry was answered from the client table: op 1 again, nothing re-executed
-client A sends "incr counter" to replica 1 -> OK "8" (op 2)
+append x 1; get x; append y -7; get z
+ok append x 1; get x 1; append y -7; get z
+append x 2
+ok append x 2
+get x; get y
+ok get x 1 2; get y -7
 ```
 
-| Program | Behavior demonstrated |
+End the client with Ctrl-D, and a server with Ctrl-C. Stop one server, and the
+other two go on: after a second or so without the primary they elect another, and
+the client finds it.
+
+### Transactions
+
+A line is one to four operations, separated by `; `:
+
+- `append KEY INTEGER` adds an integer to the end of the key's list.
+- `get KEY` reads the list, oldest integer first. An absent key has none.
+
+A key is 1 to 32 letters, digits, `-`, `_` or `.`. An integer is a signed 64-bit
+decimal in its shortest form: no `+`, no leading zero, no `-0`. All separators
+are exactly as shown.
+
+A transaction executes whole, in order, with none of another in between; a `get`
+sees the appends before it. It is refused whole if it would make more than 4096
+keys or a list of more than 50 integers.
+
+| Answer | Meaning |
 | --- | --- |
-| [replication.c](replication.c) | Three replicas commit commands in order. A client retry with the same client ID and request number gets the cached reply without re-execution. Runs under both durability policies and prints their readable/durable storage frontiers. |
-| [failover.c](failover.c) | The primary crashes; once logical time passes the view timeout the backups elect replica 2, which commits the next command. The crashed replica restarts with a fresh incarnation, recovers, and rebuilds its store by replaying the log. |
-| [checkpoint.c](checkpoint.c) | The primary captures and publishes a checkpoint whose image is the serialized store. A new nonvoting learner fetches and installs that image, and the primary itself reinstalls it after a crash, both without executing a command. |
-| [epochs.c](epochs.c) | Three learners replace a completely disjoint old group (two full replicas and a witness each). The old donors retire after the new group's handoff promises; a logged `CHECK_EPOCH` certifies readiness, and the state written in epoch 0 is readable in epoch 1. |
-| [reads.c](reads.c) | A linearizable read barrier yields `READ_READY`. While the host holds that effect, a newer command commits but is not applied, so the state being read cannot move. Completing it releases `APPLY`; a backup then serves a causal read at the caller's minimum op. |
-| [witness.c](witness.c) | Two full replicas and one witness. The witness votes (its `PREPARE_OK` messages are counted while a full replica is down) but never receives `APPLY` and holds no application state. |
+| `ok` and the operations, reads filled in | executed, once |
+| `fail syntax`, `fail limit`, `fail invalid` | not executed: no transaction, a limit passed, or refused by the group |
+| `info timeout`, `info clients`, `info stale` | the client gives up, and exits with status 1 |
 
-## The sample application
+`info timeout` says that no answer came for 5 seconds. Whether the transaction
+executed, or still will, is unknown. `info clients` says that 4096 clients came
+before this one, which is as many as the group takes: it remembers each of them
+for good, to execute a transaction only once however often it is sent.
 
-The core treats commands and results as opaque bytes. The examples plug a tiny
-deterministic key-value store, [kv.c](kv.c), into the host through the
-`mem_application` callbacks in
-[tests/lib/memory_cluster.h](../tests/lib/memory_cluster.h). Commands are short
-text and so are results:
+### What it doesn't do
 
-| Command | Result |
-| --- | --- |
-| `set counter 7` | `7` |
-| `get counter` | `7`, or `(nil)` when absent |
-| `del counter` | `1` if a key was removed, else `0` |
-| `incr counter` | the incremented integer; an absent key counts as `0` |
+- **Snapshots.** Nothing ever empties the log. It is full after about 65,000
+  transactions, reads included: 64,500 at the least. A server whose log is full
+  ends with status 1. The others follow, except that the last one alone is no
+  group and waits for one: stop it. A log takes up to 1.25 GiB of disk.
+- **Restarts.** A server starts with an empty directory, as a member of a new
+  group. One that has stopped can't come back.
+- **Membership changes.** The three nodes are the group, for good.
+- **Read barriers.** Every transaction is an entry of the log, also one that only
+  reads.
+- **Authentication.** Servers and clients believe whatever reaches their ports,
+  and nothing is encrypted.
 
-`SNAPSHOT_CAPTURE` serializes the map as `key=value` lines and that text is the
-checkpoint image; `SNAPSHOT_INSTALL` parses it back. The store also counts the
-commands it executed itself, which is how the programs tell state rebuilt by
-replay (`failover`) from state installed from an image (`checkpoint`). Without
-a registered application the host falls back to a checksum of every command,
-which is what the test suite uses.
-
-## The shared driver
-
-[common.h](common.h) and [common.c](common.c) turn host calls into the steps
-the programs narrate: `example_start` builds a group and reports its primary,
-`example_call` submits a command as a named client and prints the reply,
-`example_elapse` advances the logical clock, and `example_crash`,
-`example_restart`, `example_join`, and `example_checkpoint` do what their names
-say. The host itself is shared with the tests:
-
-- [tests/lib/memory_cluster.c](../tests/lib/memory_cluster.c) drives event and
-  completion queues, delivers peer messages, supplies logical time, simulates
-  crashes, and implements the application/snapshot effects.
-- [tests/lib/memory.c](../tests/lib/memory.c) implements immutable logical store
-  revisions, client/request indexes, and object graph cloning.
-- [tests/lib/memory_cluster.h](../tests/lib/memory_cluster.h) exposes the host
-  controls used by these programs.
-
-This is a reference/testing host. It deliberately clones input/output graphs and
-retains execution history for agreement checks. Those oracle and copying costs
-are not required by the core, and these programs are not performance benchmarks.
-The core itself continues to use the caller-provided fixed arena and borrowed
-payload leases.
-
-`mem_node_event` copies its input graph and substitutes a fresh lease ID. That is
-why a stack-local request and the placeholder lease `1` are valid in
-`common.c`. A production adapter instead supplies a unique lease covering an
-immutable graph and preserves it until the corresponding `VSR_OP_RELEASE`.
-
-A production driver's loop follows the same public contract:
-
-1. Submit events with `vsr_step_many`, retaining the unconsumed suffix.
-2. Dispatch every returned effect. `SEND` delivers a peer message; `LOAD`,
-   `STORE`, `SYNC`, and snapshot effects use the indexed persistence adapter;
-   `APPLY` calls the deterministic application.
-3. Complete each effect exactly once, after all accesses to its borrowed data
-   finish. Transport completion does not count as a replication acknowledgment.
-4. Consume `RELEASE` outputs without issuing completions for them. Drain when
-   `MORE` is set, and supply monotonic `TIME` events at the returned deadline.
-5. On shutdown, submit `STOP`, finish/cancel outstanding effects, drain releases,
-   and deinitialize only after `STOPPED`.
-
-`STORE` completion makes a transaction readable. In durable mode, `SYNC` must
-also establish the necessary durable prefix before dependent votes, execution,
-or replies. Replicated mode uses readable storage for normal operation and a
-fresh recovery quorum after restart. The host implements both paths and checks
-their prerequisites when effects are issued.
-
-The examples keep assertions enabled even in release builds. An assertion
-failure identifies a violated demonstration expectation or adapter invariant;
-production integrations should handle application delivery and I/O failures
-according to [the adapter contract](../docs/vsr-api.md).
+A server takes 16 client connections at a time; others wait until one closes. It
+locks 2.3 MiB of memory for the ring. That counts against `RLIMIT_MEMLOCK`
+(`ulimit -l`), which is often 8 MiB for all processes of a user together: enough
+for one group of three, and not for two.

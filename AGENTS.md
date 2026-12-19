@@ -22,17 +22,18 @@ Work that does both needs both.
 | --- | --- |
 | `include/` | the public headers: `vsr.h` (core), `vsr-io.h` (io_uring host), `vsr-sim.h` (simulation), `vsr-client.h` (client) |
 | `src/` | the core; `src/io/`, `src/sim/` and `src/client/` hold the other parts |
-| `tests/` | `unit/`, `integration/`, `regression/`, `fuzzy/`, `benchmark/`, and shared harnesses in `lib/` |
-| `examples/` | runnable walkthroughs of the core |
+| `tests/` | `unit/`, `integration/`, `regression/`, `fuzzy/`, `benchmark/`, runnable walkthroughs of the core in `walkthroughs/`, shared harnesses in `lib/`, and `jepsen/`, a Jepsen test of `examples/kv` that only its own CI job runs |
+| `examples/` | real-world applications of the public API, which `make check` doesn't build: a key-value service, `examples/kv` |
 | `docs/design/` | the internal design, its decisions and its open problems |
 | `docs/protocol.md`, `docs/vsr-api.md` | the public contract, with the headers |
 
 `tools/docs which PATH` names the design doc that covers a file, and the
 decisions and open problems that name it. Start there, not by browsing.
 
-`README.md`, `examples/README.md` and `docs/development.md` are written for
-people. Don't read them to get started; open one only when your change makes
-it false or a guide sends you there.
+`README.md`, `examples/README.md`, `tests/jepsen/README.md`,
+`tests/walkthroughs/README.md` and `docs/development.md` are written for
+people. Don't read them to get started; open one only when your change makes it
+false or a guide sends you there.
 
 ## Rules for all work
 

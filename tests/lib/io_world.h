@@ -59,12 +59,12 @@
  * iow_image_fault.
  *
  * iow.application runs a struct mem_application (tests/lib/memory_cluster.h)
- * on top, such as examples/kv.c's: every entry goes to its apply, whose code
- * and bytes are the entry's result in place of the digest, while the digest
- * still folds every COMMAND and the manifest still carries it. CAPTURE keeps
- * the application's image in the world under its snapshot id; whether a
- * replica holds that image is oracle W7's, as above, and an INSTALL gives it
- * back to the application, or resets it at genesis.
+ * on top, such as tests/lib/kv_application.c's: every entry goes to its
+ * apply, whose code and bytes are the entry's result in place of the digest,
+ * while the digest still folds every COMMAND and the manifest still carries
+ * it. CAPTURE keeps the application's image in the world under its snapshot
+ * id; whether a replica holds that image is oracle W7's, as above, and an
+ * INSTALL gives it back to the application, or resets it at genesis.
  *
  * Crashes: iow_crash abandons the node's engine memory after vsr_sim_crash
  * (or the ring's deinit), never calling the engine again, as a process
