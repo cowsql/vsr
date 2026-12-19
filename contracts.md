@@ -220,12 +220,17 @@ the runner.
 Status 0 for a valid run, else not 0.
 
 **Nodes** are `n1`, `n2`, `n3` of section 6. The remote runs a node's command
-with `nsenter --net="$VSR_NETNS/<node>"` and copies files on the one file
-system they all share.
+with `nsenter --net="$VSR_NETNS/<node>"`. It can copy files on the one file
+system they all share, as the protocol asks, but nothing calls or tests that.
 
-**Servers.** Each run gives every server a new empty directory. A server's
-stderr and its exit status go to files that end up in the run's directory
-under `store/`, one pair per node. Set-up ends when a `kv client` gets an `ok`.
+**Needs.** Java 21 or later, Leiningen, and Graphviz: without `dot` Elle's
+verdict on a cycle is `:unknown` and not false. The run fails either way.
+
+**Servers.** Each run gives every server a new empty directory. A server
+writes its stderr and its exit status straight into the run's directory under
+`store/`, one pair per node. Set-up ends when every node's server takes
+connections and a `kv client` gets an `ok`: two servers are enough for that
+answer, so it alone would hide a third that failed at its start.
 At the end a server that is no longer running is noted as dead before its
 stop; the others get SIGTERM, and are waited for within a bound. All of that is
 over before the checker runs, since it judges it.
