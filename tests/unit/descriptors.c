@@ -81,6 +81,11 @@ void vsr_protocol_stop(struct vsr *v)
     (void)v;
 }
 
+void vsr_protocol_history_status(struct vsr *v)
+{
+    (void)v;
+}
+
 void vsr_protocol_waiting(struct vsr *v)
 {
     (void)v;
@@ -158,8 +163,17 @@ static void graph_init(struct graph *g)
     for (uint32_t i = 0; i < BATCH; i++)
         g->clients[i] = (struct vsr_client_record){
             {{9, i + 1}, i + 1}, 11 + i, {g->command, (int32_t)i, 0}};
-    g->hard = (struct vsr_hard_state){
-        2, 2, 10, &g->epoch, VSR_HARD_NORMAL, VSR_MEMBER_FULL, 1, 0};
+    g->hard = (struct vsr_hard_state){.view = VSR_VIEW_FIRST(2) + 2,
+                                      .last_normal_view = VSR_VIEW_FIRST(2) + 2,
+                                      .committed = 10,
+                                      .promised = VSR_VIEW_FIRST(3),
+                                      .survived = 7,
+                                      .epoch = &g->epoch,
+                                      .state = VSR_HARD_NORMAL,
+                                      .role = VSR_MEMBER_FULL,
+                                      .recovery_owed = VSR_OWED_STORE,
+                                      .origin = 1,
+                                      .partial = 1};
     g->identity = (struct vsr_store_identity){{1, 1}, 1, VSR_DURABLE, 0};
 }
 
@@ -382,7 +396,10 @@ static void check_log_state(const struct vsr_operation *op,
           copied->last_normal_view == source->last_normal_view &&
           copied->committed == source->committed &&
           copied->log_begin == source->log_begin &&
-          copied->log_end == source->log_end);
+          copied->log_end == source->log_end &&
+          copied->survived == source->survived &&
+          copied->origin == source->origin &&
+          copied->partial == source->partial);
     check_epoch(op, copied->epoch, source->epoch);
     check_entries(op, &copied->entries, &source->entries);
     if (source->checkpoint == NULL)
@@ -492,7 +509,11 @@ static void store_changes(void)
             CHECK(hard->view == g->hard.view &&
                   hard->committed == g->hard.committed &&
                   hard->state == g->hard.state && hard->role == g->hard.role &&
-                  hard->recovery_owed == 1 && hard->reserved == 0);
+                  hard->last_normal_view == g->hard.last_normal_view &&
+                  hard->recovery_owed == VSR_OWED_STORE &&
+                  hard->reserved == 0 && hard->promised == VSR_VIEW_FIRST(3) &&
+                  hard->survived == 7 && hard->origin == 1 &&
+                  hard->partial == 1);
             check_epoch(op, hard->epoch, &g->epoch);
             break;
         }
@@ -571,15 +592,43 @@ static void send_messages(void)
     fixture_start(&f);
     struct graph *g = &f.graph;
     const struct vsr_prepare prepare = {{g->entries, BATCH, 0}, 12};
-    const struct vsr_log_state state = {
-        {{2, 1}, 7},   2, 2, 12, 11, 15, &g->epoch, {g->entries, BATCH, 0},
-        &g->checkpoint};
+    const struct vsr_log_state state = {.revision = {{2, 1}, 7},
+                                        .view = 2,
+                                        .last_normal_view = 2,
+                                        .committed = 12,
+                                        .log_begin = 11,
+                                        .log_end = 15,
+                                        .epoch = &g->epoch,
+                                        .entries = {g->entries, BATCH, 0},
+                                        .checkpoint = &g->checkpoint};
     const struct vsr_recovery response = {{{2, 1}, 3}, &state};
     const struct vsr_recovery request = {{{2, 1}, 4}, NULL};
     const struct vsr_fetch fetch = {{{2, 1}, 5}, {{2, 1}, 7}, 11, 15,
                                     128,         4,           0};
     const struct vsr_state_chunk chunk = {{{2, 1}, 5}, state, 11, 15};
     const struct vsr_nonce nonce = {{2, 1}, 6};
+    const struct vsr_restart_call call = {.nonce = nonce,
+                                          .ballot = VSR_VIEW_FIRST(3),
+                                          .epoch = &g->epoch,
+                                          .gone = 1,
+                                          .flags = VSR_RESTART_LOSSY};
+    const struct vsr_log_state offer = {.revision = state.revision,
+                                        .view = VSR_VIEW_FIRST(2),
+                                        .last_normal_view = VSR_VIEW_FIRST(2),
+                                        .committed = 12,
+                                        .log_begin = 11,
+                                        .log_end = 13,
+                                        .survived = 7,
+                                        .origin = 1,
+                                        .partial = 1,
+                                        .epoch = &g->epoch,
+                                        .checkpoint = &g->checkpoint};
+    const struct vsr_restart_answer answer = {.nonce = nonce,
+                                              .hold = {{3, 1}, 1},
+                                              .promised = call.ballot,
+                                              .state = &offer,
+                                              .flags = VSR_RESTART_STUCK};
+    const struct vsr_restart_answer no_offer = {.nonce = nonce};
     const struct {
         uint32_t type;
         const void *body;
@@ -604,6 +653,9 @@ static void send_messages(void)
         {VSR_MSG_CHECKPOINT, &g->checkpoint},
         {VSR_MSG_READ_PROBE, &nonce},
         {VSR_MSG_READ_ACK, &nonce},
+        {VSR_MSG_RESTART_CALL, &call},
+        {VSR_MSG_RESTART_ANSWER, &answer},
+        {VSR_MSG_RESTART_ANSWER, &no_offer},
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         const struct vsr_message message = {
@@ -669,6 +721,31 @@ static void send_messages(void)
         case VSR_MSG_READ_ACK:
             CHECK(vsr_nonce_equal(*(const struct vsr_nonce *)m->body, nonce));
             break;
+        case VSR_MSG_RESTART_CALL: {
+            const struct vsr_restart_call *copied = m->body;
+            CHECK(vsr_nonce_equal(copied->nonce, nonce) &&
+                  copied->ballot == call.ballot &&
+                  copied->leader == call.leader && copied->gone == call.gone &&
+                  copied->flags == call.flags);
+            check_epoch(op, copied->epoch, call.epoch);
+            break;
+        }
+        case VSR_MSG_RESTART_ANSWER: {
+            const struct vsr_restart_answer *copied = m->body;
+            const struct vsr_restart_answer *source = cases[i].body;
+            CHECK(vsr_nonce_equal(copied->nonce, source->nonce) &&
+                  vsr_nonce_equal(copied->hold, source->hold) &&
+                  copied->promised == source->promised &&
+                  copied->flags == source->flags && copied->reserved == 0);
+            if (source->state == NULL) {
+                CHECK(copied->state == NULL);
+            } else {
+                CHECK(copied->state != source->state &&
+                      owned(op, copied->state));
+                check_log_state(op, copied->state, source->state);
+            }
+            break;
+        }
         default:
             break;
         }
@@ -676,7 +753,7 @@ static void send_messages(void)
     }
     {
         const struct vsr_message unknown = {
-            {1, 1}, 1, 2, 1, VSR_MSG_READ_ACK + 1, 0, 0, NULL};
+            {1, 1}, 1, 2, 1, VSR_MSG_RESTART_ANSWER + 1, 0, 0, NULL};
         struct vsr_operation *op = acquire(&f, VSR_OP_SEND);
         CHECK(vsr_operation_copy(op, &unknown) == VSR_ELIMIT);
         check_untouched(op);
@@ -1121,9 +1198,15 @@ static void slabs_do_not_overlap(void)
     fixture_start(&f);
     struct graph *g = &f.graph;
     const struct vsr_prepare prepare = {{g->entries, BATCH, 0}, 12};
-    const struct vsr_log_state state = {
-        {{2, 1}, 7},   2, 2, 12, 11, 15, &g->epoch, {g->entries, BATCH, 0},
-        &g->checkpoint};
+    const struct vsr_log_state state = {.revision = {{2, 1}, 7},
+                                        .view = 2,
+                                        .last_normal_view = 2,
+                                        .committed = 12,
+                                        .log_begin = 11,
+                                        .log_end = 15,
+                                        .epoch = &g->epoch,
+                                        .entries = {g->entries, BATCH, 0},
+                                        .checkpoint = &g->checkpoint};
     const struct vsr_state_chunk chunk = {{{2, 1}, 5}, state, 11, 15};
     const struct vsr_message send_prepare = {{1, 1},          1, 2,  1,
                                              VSR_MSG_PREPARE, 0, 14, &prepare};
@@ -1283,8 +1366,14 @@ static void counts_past_caps(void)
     /* An epoch with either membership past the cap, in a log state. */
     {
         struct vsr_epoch epoch = {&fits, &fits, 5, VSR_EPOCH_STEADY, 0};
-        struct vsr_log_state state = {
-            {{2, 1}, 7}, 2, 2, 12, 11, 15, &epoch, {entries, 1, 0}, NULL};
+        struct vsr_log_state state = {.revision = {{2, 1}, 7},
+                                      .view = 2,
+                                      .last_normal_view = 2,
+                                      .committed = 12,
+                                      .log_begin = 11,
+                                      .log_end = 15,
+                                      .epoch = &epoch,
+                                      .entries = {entries, 1, 0}};
         const struct vsr_message message = {
             {1, 1}, 1, 2, 1, VSR_MSG_START_VIEW, 0, 15, &state};
         op = acquire(&f, VSR_OP_SEND);

@@ -206,10 +206,11 @@ After the loop, a spent budget that did not end idle or in error returns
 no output left. `INPUT_BLOCKED` is set if an input was refused with
 `VSR_AGAIN`, `MORE` if output is still queued, and `OUTPUT_FULL` if it is
 and the array is full. The step then checks for STOPPED, brings the waiting
-flags up to date once more, and sets
-`STATE_CHANGED` if anything called `vsr_changed` (a change of the waiting
-flags does) or if the state, role,
-epoch, view, failure code or configuration phase differs from the copy.
+flags up to date once more, and reports the restart number of the last
+normal view and its survived position. It sets `STATE_CHANGED` if anything
+called `vsr_changed` (a change of the waiting flags does) or if the state,
+role, epoch, view, restart number, survived position, failure code or
+configuration phase differs from the copy.
 Last, it recomputes the deadline.
 
 No event is admitted while output is queued, so queued output reaches the

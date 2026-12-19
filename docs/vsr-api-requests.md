@@ -28,6 +28,7 @@ returns `VSR_AGAIN` with `INPUT_BLOCKED`, unconsumed.
 | `CLIENT_STATE` | Latest locally known request, with result only if `EXECUTED` |
 | `CLIENT_UNKNOWN` | No local completed or retained request; queried client, number/op zero |
 | `TIMEOUT` | Read deadline expired before a read fence was emitted |
+| `RESTARTED` | Defined for a read whose `min_op` belongs to an earlier restart number and may be gone; the core does not emit it |
 
 Ordinary replies echo the submitted request ID. Client queries instead report
 the latest locally known ID for the queried client. Read rejections use an
@@ -65,8 +66,12 @@ reject a membership whose handoff can never complete (docs/protocol.md "Epoch
 handoff and witnesses"). At most `f` of its members may be down, lack their state, or
 be learners that aren't yet in the routing epoch ([vsr-api.md](vsr-api.md) "Initialization").
 
-`READ` carries an applied minimum and an absolute deadline, or
-`VSR_NO_DEADLINE`. A zero deadline is already expired once time is established.
+`READ` carries an applied minimum, the restart number under which the caller
+saw it, and an absolute deadline or `VSR_NO_DEADLINE`. The 24-byte
+`vsr_read_barrier` has `restart` in place of its reserved word. It must not
+exceed `VSR_MAX_RESTART`. Use zero for positions in the initial history;
+the core validates the field but still compares only `min_op` to application
+progress. A zero deadline is already expired once time is established.
 What a linearizable and a causal read require, and which reply rejects a read,
 is in docs/protocol.md "Read barriers". Waiting reads occupy `pending_reads`;
 with all in use a READ returns `VSR_AGAIN` unconsumed, and a cookie already

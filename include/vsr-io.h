@@ -913,8 +913,9 @@ struct vsr_io_stream_written {
 enum vsr_io_event_kind {
     VSR_IO_EVENT_CORE,         /* event: vsr_event verbatim; replica set.
                                   Accepted types: REQUEST, CLIENT_QUERY, READ,
-                                  CHECKPOINT, COMPLETE, STOP. The other types
-                                  are the engine's and return EINVAL. */
+                                  CHECKPOINT, RESTART, COMPLETE, STOP. The
+                                  other types are the engine's and return
+                                  EINVAL. */
     VSR_IO_EVENT_COMPLETE,     /* Completion of a HANDSHAKE, STREAM_SERVE or
                                   STREAM_DATA op: event.id = op id and
                                   event.status; data is a vsr_io_handshake_done
@@ -1266,8 +1267,8 @@ int vsr_io_replica_layout(const struct vsr_io *io,
  * is reached (checked before the pool), or a negative errno from
  * registering the tail. The cluster's authorizations should be in
  * place first; peers that are not yet authorized are dialed once they are.
- * After a STOP event the replica refuses REQUEST, CLIENT_QUERY, READ and
- * CHECKPOINT with EINVAL and takes no more MESSAGEs or served files.
+ * After a STOP event the replica refuses REQUEST, CLIENT_QUERY, READ,
+ * CHECKPOINT and RESTART with EINVAL and takes no more MESSAGEs or served files.
  */
 int vsr_io_attach(struct vsr_io *io,
                   const struct vsr_io_replica_options *options,

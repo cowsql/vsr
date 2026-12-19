@@ -43,9 +43,12 @@ Duplicate senders count once. A conflicting peer message cannot overwrite a
 committed entry; irreconcilable authoritative histories fence the replica with
 `VSR_FAILURE_INVARIANT`.
 
-The primary is the full member at `view % full_count` in sorted-ID order.
-No message can appoint another primary. Learning a higher view fences the old
-view before any response endorsing the new one. Learning a committed later
+A 64-bit view has a 24-bit restart number above its 40-bit count.
+`VSR_VIEW_RESTART(view)` extracts the number, and `VSR_VIEW_FIRST(number)`
+starts its view range. The primary is the full member at `view % full_count`
+in sorted-ID order, using the whole view. No message can appoint another
+primary. Learning a higher view fences the old view before any response
+endorsing the new one. Learning a committed later
 epoch fences the earlier epoch; it does not establish local catch-up.
 A persisted RECOVERING/TRANSITIONING hard state may record that later descriptor
 with phase TRANSFERRING even when its boundary exceeds local commitment. Such a
@@ -104,10 +107,13 @@ replica fences itself with `VSR_FAILURE_INVARIANT`.
 The primary fetches the complete selected history before entering NORMAL and
 sending START_VIEW; a backup does the same before acknowledging START_VIEW.
 `last_normal_view` advances only at that point; it equals `view` in NORMAL and
-never exceeds it. Both reset to zero on entering a new epoch. Missing chunks do not
-authorize changing the selected history. An expired revision forces renewed
-protocol validation. A view change can be retried at a higher view when its
-primary or required offers remain unavailable.
+never exceeds it. On entering a new epoch the counters within the restart
+numbers reset (see [Epoch handoff and witnesses](protocol-epoch.md)). A local
+view increment that would enter another restart number fails with
+`VSR_FAILURE_EXHAUSTED`; `UINT64_MAX` remains reserved even in the final
+number. Missing chunks do not authorize changing the selected history.
+An expired revision forces renewed protocol validation. A view change can be
+retried at a higher view when its primary or required offers remain unavailable.
 
 A member raises its view by a timeout only once a quorum, itself included, has
 called for the view it is in: a view-change round's timer starts
@@ -151,6 +157,12 @@ the current primary.
 
 ## Restart and persistence
 
+The core does not start a whole-group restart or allocate a new restart
+number. It carries the restart metadata in views, hard states and offers, and
+admits valid RESTART_CALL and RESTART_ANSWER messages without acting on them.
+The [whole-group restart design](protocol-restart.md) describes the round
+and the behavior for joining a later number, not current recovery guarantees.
+
 A durable restart restores the complete acknowledged storage prefix, including
 identity, view fences, last normal view, commitment, and epoch metadata. Recovery
 does not downgrade VIEW_CHANGE to NORMAL, undo RETIRED, or turn TRANSFERRING into
@@ -178,10 +190,11 @@ no store, or only one kept in replicated mode, owes a quorum recovery, also when
 neither its seed nor its stored group names it. Outside every group it knows it
 warms up as any learner does. It pays with a quorum recovery in the first learned
 epoch that names it, unless it has settled the debt before. The hard state records
-the debt, so that a durable store written since doesn't hide it at the next
-restart. A learner owes nothing in three cases: its durable store survived and
-records no debt, it started with JOIN, which states that it never voted, or it has
-settled.
+the debt as `VSR_OWED_STORE` for a missing store or `VSR_OWED_RESTART` for
+an intact replicated restart, so that a store written since doesn't hide it
+at the next restart. No debt is `VSR_OWED_NONE`. A learner owes nothing in
+three cases: its durable store survived and records no debt, it started with
+JOIN, which states that it never voted, or it has settled.
 
 A learner can settle the debt before any group names it. In a STEADY epoch that
 doesn't name it, it sends RECOVERY with a fresh nonce to every member, and counts
@@ -277,7 +290,10 @@ A nonempty retained log is contiguous. In both recovered state and log offers,
 `log_begin <= committed + 1`. If `log_begin > 1`, a checkpoint is required with
 `log_begin <= checkpoint.op + 1 <= log_end` and `checkpoint.op <= committed`.
 An optional checkpoint at an untrimmed base obeys the same bounds. Entry chunks
-lie entirely inside this range. Witness offers may name a remote anchor;
+lie entirely inside this range. Offers carry the restart report and `partial`
+flag with their revision. A RESTART_ANSWER holds no entry chunk, and only its
+optional partial offer is limited to `log_end == committed + 1`; ordinary
+offers use the store's retained log end. Witness offers may name a remote anchor;
 fetching the actual application snapshot requires a full donor.
 
 One revision fixes its metadata, checkpoint identity, and complete logical log,
@@ -322,6 +338,8 @@ gets NEW_EPOCH, and one whose deadline passes before READ_READY gets TIMEOUT.
 
 A causal barrier runs only on a NORMAL full member and waits for `min_op`.
 The caller supplies committed positions from this cluster and carries the
-returned applied position into later dependent reads. Logging a read as a
-COMMAND remains available when the read must participate in duplicate suppression
-or update application state.
+returned applied position into later dependent reads. The barrier carries the
+restart number of that position as well. The core validates its range but has
+no restart-dependent read checks; it does not emit `VSR_REPLY_RESTARTED`.
+Logging a read as a COMMAND remains available when the read must participate
+in duplicate suppression or update application state.

@@ -500,9 +500,8 @@ static int restart_answer(struct vsr_validation *v,
         return VSR_OK;
     }
     TRY(log_state(v, state));
-    return state->entries.count == 0 &&
-                   (state->partial == 0 ||
-                    state->log_end == state->committed + 1)
+    return state->entries.count == 0 && (state->partial == 0 ||
+                                         state->log_end == state->committed + 1)
                ? VSR_OK
                : VSR_EINVAL;
 }
@@ -606,6 +605,19 @@ int vsr_validate_message(struct vsr_validation *v,
                                                                  : VSR_ELIMIT;
 }
 
+bool vsr_hard_restart_fields_valid(const struct vsr_hard_state *hard)
+{
+    return ballot(hard->promised) && hard->recovery_owed <= VSR_OWED_STORE &&
+           hard->partial <= 1;
+}
+
+bool vsr_hard_restart_report_valid(const struct vsr_hard_state *hard,
+                                   uint64_t log_end)
+{
+    return hard->survived < log_end &&
+           report(hard->survived, hard->origin, hard->last_normal_view);
+}
+
 int vsr_validate_recovered(struct vsr_validation *v,
                            const struct vsr_recovered *recovered)
 {
@@ -621,17 +633,15 @@ int vsr_validate_recovered(struct vsr_validation *v,
     }
     hard = &recovered->hard;
     if (!counter(hard->view) || !counter(hard->last_normal_view) ||
-        !ballot(hard->promised) || hard->state > VSR_HARD_RETIRED ||
-        hard->recovery_owed > VSR_OWED_STORE || hard->partial > 1 ||
-        hard->reserved != 0 ||
+        hard->state > VSR_HARD_RETIRED ||
+        !vsr_hard_restart_fields_valid(hard) || hard->reserved != 0 ||
         (hard->role != VSR_MEMBER_FULL && hard->role != VSR_MEMBER_WITNESS)) {
         return VSR_EINVAL;
     }
     if (hard->last_normal_view > hard->view ||
         (hard->state == VSR_HARD_NORMAL &&
          hard->last_normal_view != hard->view) ||
-        hard->survived >= recovered->log_end ||
-        !report(hard->survived, hard->origin, hard->last_normal_view)) {
+        !vsr_hard_restart_report_valid(hard, recovered->log_end)) {
         TRY(inconsistent(v, VSR_FAILURE_STORAGE));
     }
     TRY(vsr_validate_epoch(v, hard->epoch));

@@ -496,7 +496,8 @@ static void stored(enum moment moment)
     const struct vsr_recovered *record =
         mem_store_recovered(store, mem_store_durable(store));
     CHECK(record != NULL);
-    CHECK(record->hard.recovery_owed == (moment != AFTER_SYNC));
+    CHECK(record->hard.recovery_owed ==
+          (moment == AFTER_SYNC ? VSR_OWED_NONE : VSR_OWED_STORE));
     g.mute = everyone;
     restart(L);
     run(50, everyone);

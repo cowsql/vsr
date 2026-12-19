@@ -24,8 +24,9 @@
  * All operation-number ranges are [first, end); operation numbers start at 1
  * and do not reset across epochs. Epochs start at 0; each begins in the first
  * view of a restart number, which is view 0 in a group that never restarted.
- * Only committed positions are permanent; an uncommitted suffix can be replaced. UINT64_MAX is reserved for exclusive range ends and disabled
- * deadlines, never a numeric counter (including request/nonce numbers) or time.
+ * Only committed positions are permanent; an uncommitted suffix can be replaced.
+ * UINT64_MAX is reserved for exclusive range ends and disabled deadlines,
+ * never a numeric counter (including request/nonce numbers) or time.
  * Opaque replica/client/lease/route IDs may use all their nonzero bits. Counters
  * never wrap. Zero op means no progress.
  */
@@ -406,7 +407,8 @@ struct vsr_state_chunk {
 };
 
 enum vsr_restart_flags {
-    VSR_RESTART_LOSSY = 1u << 0 /* An operator: go on without the lost stores. */
+    VSR_RESTART_LOSSY =
+        1u << 0 /* An operator: go on without the lost stores. */
 };
 
 /*
@@ -475,10 +477,10 @@ struct vsr_hard_state {
                           VSR_VIEW_FIRST(1); 0 for none. Never goes back. */
     uint64_t survived; /* At most the log's last op. */
     const struct vsr_epoch *epoch;
-    uint32_t state;         /* enum vsr_hard_state_type */
-    uint32_t role;          /* Local materialized/warming role; survives restart. */
+    uint32_t state; /* enum vsr_hard_state_type */
+    uint32_t role;  /* Local materialized/warming role; survives restart. */
     uint32_t recovery_owed; /* enum vsr_recovery_owed */
-    uint32_t origin; /* Below VSR_VIEW_RESTART(last_normal_view); before any
+    uint32_t origin;  /* Below VSR_VIEW_RESTART(last_normal_view); before any
                         restart 0, and survived too. */
     uint32_t partial; /* 0/1: the log above committed hasn't been compared with
                          the history that its base belongs to. */
@@ -646,7 +648,8 @@ enum vsr_event_type {
  * that takes a READ. The core doesn't act on it yet.
  */
 struct vsr_restart_order {
-    uint64_t gone[VSR_MAX_MEMBERS]; /* gone_count IDs, increasing; the rest 0. */
+    uint64_t
+        gone[VSR_MAX_MEMBERS]; /* gone_count IDs, increasing; the rest 0. */
     uint32_t gone_count;
     uint32_t flags; /* enum vsr_restart_flags */
 };
@@ -811,7 +814,8 @@ enum vsr_update_flags {
                              << 1, /* More output needs slots; implies MORE. */
     VSR_UPDATE_INPUT_BLOCKED = 1u << 2, /* Head event needs freed resources. */
     VSR_UPDATE_STATE_CHANGED =
-        1u << 3 /* State/role/epoch/phase/view/waiting/failure changed. */
+        1u << 3 /* State/role/epoch/phase/view/restart/survived/waiting/failure
+                   changed. */
 };
 
 struct vsr_update {
@@ -933,13 +937,13 @@ struct vsr_failure {
  * "Preparation and view change").
  */
 enum vsr_waiting {
-    VSR_WAITING_STORE = 1u << 0, /* The oldest STORE emitted is not yet safe
+    VSR_WAITING_STORE = 1u << 0,  /* The oldest STORE emitted is not yet safe
                                     (stored; under VSR_DURABLE, synced too),
                                     counted from its emission. */
-    VSR_WAITING_LOAD = 1u << 1,  /* A LOAD outstanding, counted from its
+    VSR_WAITING_LOAD = 1u << 1,   /* A LOAD outstanding, counted from its
                                     emission; one emitted again after RETRY
                                     counts afresh. */
-    VSR_WAITING_ROOM = 1u << 2,  /* No room for an entry, counted from when the
+    VSR_WAITING_ROOM = 1u << 2,   /* No room for an entry, counted from when the
                                     room went to 0 or a checkpoint was last
                                     published, and a CAPTURE failed or a
                                     SNAPSHOT_SYNC ended RETRY meanwhile. */
@@ -964,8 +968,8 @@ struct vsr_status {
     uint64_t transition_op;
     uint64_t survived; /* Survived position of the last restart of the group;
                           0 before any. */
-    uint32_t state; /* enum vsr_state */
-    uint32_t role;  /* Materialized role; membership governs voting. */
+    uint32_t state;    /* enum vsr_state */
+    uint32_t role;     /* Materialized role; membership governs voting. */
     uint32_t outstanding_ops;
     uint32_t outstanding_leases;
     uint32_t waiting; /* enum vsr_waiting flags; 0 while it waits for

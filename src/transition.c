@@ -181,7 +181,7 @@ struct vsr_transition {
      * learner's proof that it never voted in a later epoch (ROUND_SETTLE); until
      * then each learned epoch that names the replica and has f > 0 starts that
      * recovery instead of installing one donor's history. */
-    bool quorum_recovery;
+    uint32_t recovery_owed; /* enum vsr_recovery_owed */
     bool redirect_pending;
     bool warmed;
     /* An earlier round of the recovery, warm-up or epoch transfer under way has
@@ -495,6 +495,9 @@ static uint32_t offer_current(struct vsr *v)
         .committed = p->stable_commit,
         .log_begin = p->log_begin,
         .log_end = p->stable_end,
+        .survived = p->survived,
+        .origin = p->origin,
+        .partial = p->partial,
         .epoch = &offer->epoch.epoch,
     };
     uint32_t lease = VSR_INDEX_NONE;
@@ -614,11 +617,13 @@ static void enter_view(struct vsr *v, uint64_t view)
 
 static bool next_view(struct vsr *v)
 {
-    if (v->status.view >= UINT64_MAX - 1) {
+    const uint64_t view = v->status.view;
+    if (view >= UINT64_MAX - 1 ||
+        VSR_VIEW_RESTART(view + 1) != VSR_VIEW_RESTART(view)) {
         vsr_fail(v, VSR_FAILURE_EXHAUSTED, NULL, VSR_IO_OK);
         return false;
     }
-    enter_view(v, v->status.view + 1);
+    enter_view(v, view + 1);
     return true;
 }
 
@@ -685,6 +690,8 @@ static bool same_offer(const struct vsr_log_state *left,
            left->committed == right->committed &&
            left->log_begin == right->log_begin &&
            left->log_end == right->log_end &&
+           left->survived == right->survived && left->origin == right->origin &&
+           left->partial == right->partial &&
            vsr_epoch_equal(left->epoch, right->epoch) &&
            same_checkpoint(left->checkpoint, right->checkpoint);
 }
@@ -750,7 +757,8 @@ static void begin_recovery(struct vsr *v)
         return;
     t->enabled = true;
     t->round = ROUND_RECOVERY;
-    t->quorum_recovery = true;
+    if (t->recovery_owed == VSR_OWED_NONE)
+        t->recovery_owed = VSR_OWED_RESTART;
     v->status.state = VSR_STATE_RECOVERING;
     p->hard_dirty = true;
     t->retry_at = v->time_set ? v->now : VSR_NO_DEADLINE;
@@ -887,7 +895,7 @@ static bool installs_own_history(const struct vsr *v)
            p->stable_commit >= p->epoch.boundary &&
            p->stable_end > p->epoch.boundary &&
            (!full_member(v) || v->status.role == VSR_MEMBER_FULL) &&
-           (!t->quorum_recovery || p->self == VSR_INDEX_NONE);
+           (t->recovery_owed == VSR_OWED_NONE || p->self == VSR_INDEX_NONE);
 }
 
 /* The selected history couldn't be installed. Whatever refused it, a peer, the
@@ -1667,7 +1675,7 @@ static bool replay_phase(struct vsr *v)
         if (p->notified_commit < p->stable_commit)
             return false;
         if (p->proposed_boundary == 0) {
-            t->quorum_recovery = false;
+            t->recovery_owed = VSR_OWED_NONE;
             p->hard_dirty = true;
         }
     }
@@ -1680,7 +1688,7 @@ static bool replay_phase(struct vsr *v)
          * to vote and hands the epoch module the installation, which
          * persists NORMAL together with phase INSTALLED. */
         if (target->goal == TARGET_RECOVERY)
-            t->quorum_recovery = false;
+            t->recovery_owed = VSR_OWED_NONE;
         /* Only with the whole history does the replica stand where the donor
          * last was NORMAL (decisions/handoff-takes-any-donors-history). */
         if (target->goal == TARGET_EPOCH) {
@@ -1718,7 +1726,7 @@ static bool normal_phase(struct vsr *v)
         return false;
     bool primary = target->goal == TARGET_PRIMARY;
     if (target->goal == TARGET_RECOVERY)
-        t->quorum_recovery = false;
+        t->recovery_owed = VSR_OWED_NONE;
     end_replay(v);
     clear_target(v);
     clear_best(v);
@@ -2124,7 +2132,7 @@ static bool warm_idle(const struct vsr *v)
 /* Only a STEADY epoch can end, and only a learner outside it can settle. */
 static bool can_settle(const struct vsr *v)
 {
-    return transition_const(v)->quorum_recovery && learner(v) &&
+    return transition_const(v)->recovery_owed != VSR_OWED_NONE && learner(v) &&
            vsr_protocol_const(v)->epoch.phase == VSR_EPOCH_STEADY;
 }
 
@@ -2362,7 +2370,7 @@ static void receive_discovery(struct vsr *v, const struct vsr_message *message,
         if (view < v->status.view)
             return;
         if (t->uninitialized_hint) {
-            bool recover = t->quorum_recovery;
+            bool recover = t->recovery_owed != VSR_OWED_NONE;
             vsr_protocol_configuration(v, chunk->state.epoch);
             p->epoch.phase = VSR_EPOCH_TRANSFERRING;
             t->uninitialized_hint = false;
@@ -2901,8 +2909,10 @@ bool vsr_transition_boot_loaded(struct vsr *v,
         vsr_changed(v);
         return true;
     }
-    t->quorum_recovery = v->options.durability == VSR_REPLICATED ||
-                         recovered->hard.recovery_owed != 0;
+    t->recovery_owed = recovered->hard.recovery_owed;
+    if (t->recovery_owed == VSR_OWED_NONE &&
+        v->options.durability == VSR_REPLICATED)
+        t->recovery_owed = VSR_OWED_RESTART;
     /* A learner belongs to neither group of its persisted configuration.
      * Quorum recovery is for members; a learner resumes the nonvoting
      * warm-up its hard state records, in the role it recorded. In a STEADY
@@ -2936,7 +2946,9 @@ bool vsr_transition_boot_missing(struct vsr *v)
     struct vsr_transition *t = transition(v);
     /* JOIN states that this replica never voted. RECOVER states nothing, and
      * the seed proves nothing: a later group may have admitted the replica. */
-    t->quorum_recovery = v->options.start_mode == VSR_START_RECOVER;
+    t->recovery_owed = v->options.start_mode == VSR_START_RECOVER
+                           ? VSR_OWED_STORE
+                           : VSR_OWED_NONE;
     p->identity_pending = true;
     p->hard_dirty = true;
     if (v->options.seed->epoch != 0) {
@@ -3072,9 +3084,9 @@ bool vsr_transition_starves(const struct vsr *v)
     return target_starves(v);
 }
 
-bool vsr_transition_recovery_owed(const struct vsr *v)
+uint32_t vsr_transition_recovery_owed(const struct vsr *v)
 {
-    return transition_const(v)->quorum_recovery;
+    return transition_const(v)->recovery_owed;
 }
 
 /* A later view or a new round ends the NORMAL record by resetting the target. A
@@ -3089,7 +3101,7 @@ void vsr_transition_issued(const struct vsr *v, struct vsr_hard_state *hard)
     if (!vsr_epochs_waiting(v))
         hard->state = VSR_HARD_NORMAL;
     if (target->goal == TARGET_RECOVERY)
-        hard->recovery_owed = 0;
+        hard->recovery_owed = VSR_OWED_NONE;
 }
 
 void vsr_transition_epoch_entered(struct vsr *v)
@@ -3098,8 +3110,8 @@ void vsr_transition_epoch_entered(struct vsr *v)
     /* The committed boundary closes the old epoch. A view change or
      * catch-up still running for it has nothing left to select: its offers,
      * votes, and pending acknowledgments describe old-epoch views and must
-     * not carry into the new epoch, which starts at view zero. The committed
-     * floor survives because positions continue across the boundary. */
+     * not carry into the new epoch, which starts at the first view of its
+     * restart number. The committed floor survives the boundary. */
     reset_round(v);
     t->round = ROUND_NONE;
     t->rebuilt = false;
@@ -3139,7 +3151,7 @@ bool vsr_transition_epoch_recover(struct vsr *v)
      * as a primary and nobody decided (open/faultless-primary-reuses-op). The
      * transfer pays nothing for a later epoch with f > 0, in which this
      * replica may have voted too. */
-    if (!t->quorum_recovery || p->self == VSR_INDEX_NONE ||
+    if (t->recovery_owed == VSR_OWED_NONE || p->self == VSR_INDEX_NONE ||
         p->current.faults == 0)
         return false;
     t->epoch_boundary = p->epoch.boundary;

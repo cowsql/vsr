@@ -16,6 +16,30 @@ static void submit(struct mem_node *node, struct vsr_request request,
     CHECK(mem_node_event(node, &event).consumed == 1);
 }
 
+/* These types must be recognized before the old-epoch redirect path: accepting
+ * either message may release the input lease, but cannot emit a reply yet. */
+static void no_restart_actions(struct mem_node *node,
+                               const struct vsr_membership *previous)
+{
+    const struct vsr_epoch epoch = {.current = previous};
+    const struct vsr_restart_call call = {
+        .nonce = {{2, 1}, 7}, .ballot = VSR_VIEW_FIRST(1), .epoch = &epoch};
+    const struct vsr_restart_answer answer = {.nonce = call.nonce,
+                                              .promised = call.ballot};
+    struct vsr_message message = {.cluster = {1, 1},
+                                  .from = 2,
+                                  .type = VSR_MSG_RESTART_CALL,
+                                  .body = &call};
+    const struct vsr_event event = {VSR_EVENT_MESSAGE, 0, 0, &message, 1};
+    const size_t leases = mem_node_leases(node);
+    CHECK(mem_node_event(node, &event).consumed == 1);
+    CHECK(mem_node_effects(node) == 0 && mem_node_leases(node) == leases);
+    message.type = VSR_MSG_RESTART_ANSWER;
+    message.body = &answer;
+    CHECK(mem_node_event(node, &event).consumed == 1);
+    CHECK(mem_node_effects(node) == 0 && mem_node_leases(node) == leases);
+}
+
 static void same_members(uint32_t count, uint32_t policy)
 {
     struct vsr_member members[] = {{1, VSR_MEMBER_FULL, 0},
@@ -52,6 +76,8 @@ static void same_members(uint32_t count, uint32_t policy)
         CHECK(status.committed == 1);
     }
 
+    if (count > 1)
+        no_restart_actions(nodes[0], &group);
     struct vsr_check_epoch check = {1};
     struct vsr_request request = {
         {{7, 2}, 1}, 1, VSR_REQUEST_CHECK_EPOCH, 0, &check};
@@ -443,6 +469,66 @@ static void epoch_report_authority(uint32_t policy)
     mem_cluster_destroy(cluster);
 }
 
+/* Entering from a descriptor keeps the greater restart number, but even a
+ * later announcement does not change the number of the history we last held.
+ * The new epoch retires this member, so we can inspect the entry hard state
+ * without a subsequent installation raising the last normal view. */
+static void epoch_restart_number(uint32_t reported)
+{
+    const struct vsr_member members[] = {{1, VSR_MEMBER_FULL, 0},
+                                         {2, VSR_MEMBER_FULL, 0},
+                                         {3, VSR_MEMBER_FULL, 0},
+                                         {4, VSR_MEMBER_FULL, 0}};
+    const struct vsr_membership original = {0, members, 3, 1};
+    const struct vsr_membership previous = {1, members + 1, 3, 1};
+    const struct vsr_membership next = {2, members + 1, 3, 1};
+    const struct vsr_epoch descriptor = {&next, &previous, 2,
+                                         VSR_EPOCH_TRANSFERRING, 0};
+    struct mem_cluster *cluster = mem_cluster_create();
+    const struct vsr_options options = mem_options(1, &original);
+    struct mem_node *node = mem_cluster_add(cluster, &options);
+    CHECK(mem_node_time(node, 0).consumed == 1);
+    run(cluster);
+    mem_node_crash(node);
+    struct mem_store *store = mem_node_store(node);
+    const struct vsr_recovered *saved =
+        mem_store_recovered(store, mem_store_durable(store));
+    CHECK(saved != NULL);
+    struct vsr_hard_state hard = saved->hard;
+    hard.view = hard.last_normal_view = VSR_VIEW_FIRST(2) + 7;
+    hard.promised = VSR_VIEW_FIRST(3);
+    hard.origin = 1;
+    mem_node_seed_hard(node, &hard);
+    CHECK(mem_node_restart(node, (struct vsr_id){1, 2}) == VSR_OK);
+    CHECK(mem_node_time(node, 0).consumed == 1);
+    run(cluster);
+    struct vsr_status s;
+    vsr_get_status(mem_node_core(node), &s);
+    CHECK(s.state == VSR_STATE_NORMAL && s.view == hard.view && s.restart == 2);
+
+    const struct vsr_message message = {{1, 1},
+                                        2,
+                                        VSR_VIEW_FIRST(reported) + 13,
+                                        2,
+                                        VSR_MSG_NEW_EPOCH,
+                                        0,
+                                        2,
+                                        &descriptor};
+    const struct vsr_event event = {VSR_EVENT_MESSAGE, 0, 0, &message, 1};
+    CHECK(mem_node_event(node, &event).consumed == 1);
+    run(cluster);
+    vsr_get_status(mem_node_core(node), &s);
+    const uint64_t expected = VSR_VIEW_FIRST(reported > 2 ? reported : 2);
+    CHECK(s.state == VSR_STATE_RETIRED && s.epoch == 2 && s.view == expected);
+    CHECK(s.restart == 2);
+    saved = mem_store_recovered(store, mem_store_durable(store));
+    CHECK(saved != NULL && saved->hard.state == VSR_HARD_RETIRED);
+    CHECK(saved->hard.view == expected &&
+          saved->hard.last_normal_view == VSR_VIEW_FIRST(2));
+    CHECK(saved->hard.origin == 1 && saved->hard.promised == VSR_VIEW_FIRST(3));
+    mem_cluster_destroy(cluster);
+}
+
 int main(void)
 {
     same_members(1, VSR_DURABLE);
@@ -462,5 +548,7 @@ int main(void)
     late_admission(VSR_REPLICATED);
     epoch_report_authority(VSR_DURABLE);
     epoch_report_authority(VSR_REPLICATED);
+    epoch_restart_number(1);
+    epoch_restart_number(3);
     return 0;
 }
