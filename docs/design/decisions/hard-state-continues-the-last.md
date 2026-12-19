@@ -12,9 +12,15 @@ record that any module builds says what that one said.
 memory, and the module that issued such a change adds it until memory has it, or
 until something newer ends it:
 
-- a later view or a new round ends a NORMAL that wasn't taken;
-- a later epoch ends a phase and the role that came with it. Within an epoch the
-  stored phase never goes back.
+- a later view, a new round or the descriptor of a later epoch that waits to be
+  entered ends a NORMAL that wasn't taken;
+- entering a later epoch ends a phase and the role that came with it. Within an epoch
+  the stored phase never goes back. Until then the retirement of a removed donor
+  stands, also in the record that fences its old epoch; no test reaches that.
+
+`STEADY` and a checkpoint adoption both settle the role, so they exclude each other:
+`STEADY` waits for a running adoption, and none starts while a `STEADY` record isn't
+taken.
 
 The last normal view needs no such care: memory takes it when the record is issued,
 since a vote or an offer waits until that record is safe.
@@ -34,5 +40,8 @@ Rejected:
   one more flush, and each of five places would need the same wait.
 - Copying the last record issued and changing single fields. Most fields are newest in
   memory, so each builder would have to know which ones.
+- Adding the role of `STEADY` to the record of an adoption that runs. The adoption
+  began for the old role and ends in it, in memory too, so only one of the two can be
+  right.
 - Taking the change into memory as it is issued. Every reader of the phase, the role
   and the state would have to ask whether it is safe.
