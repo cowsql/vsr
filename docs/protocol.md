@@ -316,8 +316,10 @@ advertised a position, at least one holds it at any time.
 **RECOVERY_RESPONSE** echoes a nonce of the recovering run. **START_VIEW**,
 **PREPARE** and **COMMIT** state facts about an established view that stay true
 after their sender crashed; a primary that lost its state never leads the same
-view again, because only that view's primary could restore it. **NEW_STATE** and
-**LOG** answer one fetch by nonce and name a revision of one run.
+view again, because only that view's primary could restore it. The exception is
+an epoch with `f = 0` that it learns after the loss ("Epoch handoff and
+witnesses"). **NEW_STATE** and **LOG** answer one fetch by nonce and name a
+revision of one run.
 
 ## Epoch handoff and witnesses
 
@@ -349,9 +351,15 @@ history through the boundary in order to retire, and a learner only follows the
 group. In a learned epoch with `f = 0` the recovery quorum of `n` responses from
 `n - 1` peers can never form, and every quorum of that epoch is its whole
 membership: any other member took part in every decision of that epoch in which
-the replica could have voted, so one such member's whole log is authoritative.
-Either still owes the recovery in the next epoch that names it and tolerates a
-fault.
+the replica could have voted, so one such member's whole log holds every entry
+that was committed there. It can lack an entry that the replica proposed, as the
+primary of the same view, and that was never decided. Leading that view again,
+the replica can propose another entry at that position, and members can then
+commit different entries
+([open/faultless-primary-reuses-op](design/open/faultless-primary-reuses-op.md)).
+A group with `f = 0` doesn't tolerate the loss of a member's state, and this
+transfer doesn't change that. Either still owes the recovery in the next epoch
+that names it and tolerates a fault.
 
 A quorum recovery doesn't complete in an epoch while the recovered history ends
 in an uncommitted RECONFIGURE. That boundary may have been committed before the

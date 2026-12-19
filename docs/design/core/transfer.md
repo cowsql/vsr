@@ -2,7 +2,7 @@
 
 Covers: nothing; [transition.md](transition.md) covers the module's files and links this doc.
 Contract: `include/vsr.h`; docs/protocol.md "Preparation and view change", "Restart and persistence", "Checkpoints and immutable offers"; docs/vsr-api.md "Log and checkpoint transfer"
-Tests: `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/transfer_audit.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/view_change_minimum.c`, `tests/integration/view_change_edges.c`, `tests/regression/held_store_deadline.c`, `tests/regression/witness_recovery.c`, `tests/regression/restart_without_refill.c`, `tests/integration/full_log.c`, `tests/regression/handoff_refuses_discovery.c`, `tests/regression/donor_changes_view.c`, `tests/regression/stuck_backup_messages.c`
+Tests: `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/transfer_audit.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/seeded_recovery.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/view_change_minimum.c`, `tests/integration/view_change_edges.c`, `tests/regression/held_store_deadline.c`, `tests/regression/witness_recovery.c`, `tests/regression/restart_without_refill.c`, `tests/integration/full_log.c`, `tests/regression/handoff_refuses_discovery.c`, `tests/regression/donor_changes_view.c`, `tests/regression/stuck_backup_messages.c`
 
 ## Purpose
 
@@ -77,7 +77,8 @@ epoch (`ROUND_EPOCH`).
   the offered epoch as TRANSFERRING and the offered view, with last normal
   view zero, and only then marks its identity and hard state for writing.
   A replica started with RECOVER that is a member of that epoch then
-  begins a quorum recovery there instead of transferring. One that isn't
+  begins a quorum recovery there instead of transferring, and tells the epoch
+  module (`vsr_epochs_discovered`), which installs the epoch. One that isn't
   goes on warming up, still owing the recovery.
 
 ### State transfer
@@ -92,7 +93,7 @@ epoch (`ROUND_EPOCH`).
 | fetch | the previous store safe; one fetch or load at a time | requests the next chunk if it may fit; at the selected log end truncates any longer local tail, then sets the target commitment and turns replay on | compare, or replay |
 | compare | an outstanding comparison load | compares the chunk with the local log | append |
 | append | the previous store safe | stores the chunk from its first differing entry, as far as there is room | fetch |
-| replay | hard state safe, the selected log stable, the floor stable, application, results and checkpoint idle, a full member's application and stored client results through `applied_needed`, and its checkpoint when it is short of room | persists NORMAL with `last_normal_view = view`, or ends a warm-up or handoff; an epoch transfer then takes the offer's last normal view and its primary, and marks the hard state dirty | normal, or none |
+| replay | hard state safe, the selected log stable, the floor stable, application, results and checkpoint idle, no later epoch's descriptor waiting for its fence, a full member's application and stored client results through `applied_needed`, and its checkpoint when it is short of room | persists NORMAL with `last_normal_view = view`, or ends a warm-up or handoff; an epoch transfer then takes the offer's last normal view and its primary, and marks the hard state dirty | normal, or none |
 | normal | that store safe | ends the round, releasing the best and local offers; marks START_VIEW (primary) or PREPARE_OK (others) pending; turns replay off; calls `vsr_protocol_normal`, which doesn't enter NORMAL while a later epoch's descriptor waits for its fence ([epochs.md](epochs.md) invariant 3) | none |
 
 **Snapshot.** The target adopts the offer's checkpoint when it is
@@ -132,6 +133,10 @@ known by its op, view and epoch, whatever epoch the replica is in now
 - In an epoch transfer or a recovery, a replica that is a full member of
   the current group adopts as a full member, so a promoted witness rebuilds
   application state.
+
+The phase waits while a STEADY record isn't taken into memory
+(`vsr_epochs_settling`): the role that the adoption would leave the replica in is
+about to change.
 
 `vsr_checkpoint_adopt` returning AGAIN waits; an error, or a failed
 adoption seen once the module is idle, restarts selection. The fetch

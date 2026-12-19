@@ -151,7 +151,7 @@ other defaults and run under `make check` next to the profile `0` run:
   14, under `VSR_DURABLE`, and 10, 11 and 13, under `VSR_REPLICATED`, fail.
 - `tests/fuzzy/cluster_late_membership` runs as `./tests/fuzzy/cluster 2422 2
   600 quiet 160` does: flags `32` and `128`. Many seeds of that profile reach
-  open problems, and these two in a row don't; 2421 and 2424 do
+  open problems, and these two in a row don't; 2421, before them, does
   (open/removed-donor-left-behind). If a replica that starts with RECOVER
   and without a store outside its seed doesn't owe a quorum recovery
   (`vsr_transition_boot_missing`), seed 2422, under `VSR_DURABLE`, fails

@@ -147,8 +147,6 @@ struct vsr_transition {
     uint32_t local_offer;
     uint32_t round;
     uint32_t restore_state;
-    struct vsr_hard_state old_hard;
-    struct vsr_shape_epoch old_epoch;
     uint64_t epoch_fence_sequence;
     uint64_t epoch_boundary;
     bool best_present;
@@ -1252,6 +1250,10 @@ static bool snapshot_phase(struct vsr *v)
     struct vsr_protocol *p = vsr_protocol(v);
     struct selected_target *target = &transition(v)->target;
     if (!target->snapshot_started) {
+        /* The adoption below ends in the role it begins with, and that one is
+         * about to change. */
+        if (vsr_epochs_settling(v))
+            return false;
         uint32_t existing_lease;
         const struct vsr_checkpoint *existing =
             vsr_checkpoint_published(v, &existing_lease);
@@ -1552,6 +1554,9 @@ static bool replay_phase(struct vsr *v)
         return false;
     if (!replayed(v) || vsr_checkpoint_relief(v))
         return false;
+    /* The old epoch is over, and entering the next one ends this round. */
+    if (vsr_epochs_waiting(v))
+        return false;
     /* The recovered log ends in a RECONFIGURE of this epoch. The boundary may
      * have been committed before the crash, and this replica may have voted in
      * the epoch it starts. Completing here would let the replica enter that
@@ -1593,23 +1598,20 @@ static bool replay_phase(struct vsr *v)
         end_transfer(v, handoff ? VSR_STATE_TRANSITIONING : VSR_STATE_WARMING);
         return true;
     }
+    target->phase = TARGET_NORMAL; /* vsr_transition_issued says the rest. */
     struct vsr_hard_state hard;
     vsr_protocol_hard(v, &hard);
-    hard.state = VSR_HARD_NORMAL;
     hard.last_normal_view = v->status.view;
     hard.committed = p->stable_commit;
-    /* This record ends the quorum recovery, and once it is safe nothing is
-     * owed: a restart from it needs no other. The flag waits for that. */
-    if (target->goal == TARGET_RECOVERY)
-        hard.recovery_owed = 0;
     struct vsr_change change = {VSR_STORE_HARD_STATE, 1, 0, &hard};
     if (!vsr_protocol_store(v, &change, 1, NULL, 0, p->written_end,
-                            p->stable_commit, 0, &target->sequence))
+                            p->stable_commit, 0, &target->sequence)) {
+        target->phase = TARGET_REPLAY;
         return false;
+    }
     p->last_normal_view = v->status.view;
     p->hard_sequence = target->sequence;
     p->hard_dirty = false;
-    target->phase = TARGET_NORMAL;
     return true;
 }
 
@@ -2186,9 +2188,13 @@ static void receive_discovery(struct vsr *v, const struct vsr_message *message,
             v->status.view = message->view;
             p->last_normal_view = 0;
             /* A replica absent from the discovered membership cannot
-             * recover from it; it resumes warm-up as a learner. */
+             * recover from it; it resumes warm-up as a learner. With f = 0
+             * the recovery never completes. The discovered offer can't stand
+             * in for it: this replica may lead the offered view, and the donor
+             * may lack an entry that it proposed there. */
             if (recover && p->self != VSR_INDEX_NONE) {
                 begin_recovery(v);
+                vsr_epochs_discovered(v);
                 return;
             }
         }
@@ -2786,12 +2792,10 @@ bool vsr_transition_epoch_fence(struct vsr *v)
     if (p->safe_sequence + 1 != p->next_sequence || p->application_busy ||
         p->results_pending)
         return false;
-    vsr_protocol_hard(v, &t->old_hard);
-    t->old_hard.state = VSR_HARD_RECOVERING;
-    t->old_hard.committed = p->stable_commit;
-    vsr_epoch_copy(&t->old_epoch, &p->epoch);
-    t->old_hard.epoch = &t->old_epoch.epoch;
-    struct vsr_change change = {VSR_STORE_HARD_STATE, 1, 0, &t->old_hard};
+    struct vsr_hard_state hard;
+    vsr_protocol_hard(v, &hard);
+    hard.committed = p->stable_commit;
+    struct vsr_change change = {VSR_STORE_HARD_STATE, 1, 0, &hard};
     if (!vsr_protocol_store(v, &change, 1, NULL, 0, p->written_end,
                             p->stable_commit, 0, &t->epoch_fence_sequence))
         return false;
@@ -2853,6 +2857,21 @@ bool vsr_transition_starves(const struct vsr *v)
 bool vsr_transition_recovery_owed(const struct vsr *v)
 {
     return transition_const(v)->quorum_recovery;
+}
+
+/* A later view or a new round ends the NORMAL record by resetting the target. A
+ * later epoch's descriptor does too: vsr_protocol_normal won't enter NORMAL. The
+ * record also ends a quorum recovery: once it is safe nothing is owed, and a
+ * restart from it needs no other. */
+void vsr_transition_issued(const struct vsr *v, struct vsr_hard_state *hard)
+{
+    const struct selected_target *target = &transition_const(v)->target;
+    if (!target->active || target->phase != TARGET_NORMAL)
+        return;
+    if (!vsr_epochs_waiting(v))
+        hard->state = VSR_HARD_NORMAL;
+    if (target->goal == TARGET_RECOVERY)
+        hard->recovery_owed = 0;
 }
 
 void vsr_transition_epoch_entered(struct vsr *v)

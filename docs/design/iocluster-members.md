@@ -196,8 +196,8 @@ about.
 
 A failed wait also prints the three configurations and the administrator's
 request. A seed that fails on a recorded defect is that record's: the ones a run
-meets are open/discovery-sources-all-retired, open/seeded-recovery-never-installs
-and open/learner-cannot-prove-it-never-voted. A replica stuck outside the group
+meets are open/discovery-sources-all-retired and
+open/learner-cannot-prove-it-never-voted. A replica stuck outside the group
 (open/removed-donor-left-behind, open/removed-member-warms-as-learner) breaks no
 oracle: a learner that is never ready is cleared in the end.
 
@@ -208,9 +208,7 @@ of them learners join, and members are added, removed, replaced, die and have
 their nodes cleared. It also runs profile 1983, every flag, with seeds 3, 11 and
 13, whose client programs follow the group through its epochs
 ([iocluster.md](iocluster.md) "Clients"). Seed 12 fails I6 by
-open/learner-cannot-prove-it-never-voted, seed 14 fails it by
-open/seeded-recovery-never-installs, and the warm start of seed 16 ends in
-open/test-iocluster-warm-checkpoint-deferred.
+open/learner-cannot-prove-it-never-voted.
 
 `ioc_members_examples` works the example of "Failure budget" without a world, and
 one for each configuration in force that only that one refuses.
@@ -224,6 +222,3 @@ one for each configuration in force that only that one refuses.
 - Not drawn: witnesses and role changes, an `f` below the greatest, a disjoint
   group, CHECK_EPOCH, and a group below three members. The core's scheduler draws
   them (`tests/README.md`, flag `32`).
-- With other families' faults too, a seed can end in a recorded defect: of seeds 1
-  to 8 under profile 1727, 5 ends in open/test-iocluster-warm-checkpoint-deferred
-  and 6 in open/seeded-recovery-never-installs.

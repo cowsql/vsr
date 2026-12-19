@@ -95,7 +95,7 @@ requests go only to those. Partitions and resets are drawn among all nodes.
 | Flag | Adds |
 | --- | --- |
 | none | Always: requests from drawn clients at drawn members; checkpoints; crashes and restarts of one member at a time, while every other is available; both modes, drawn per seed; sizes drawn within ordinary ranges |
-| `1` | Warm start: 16 committed requests and a published checkpoint on every member before the first action, a `CHECKPOINT` hint to each member if the requests published none |
+| `1` | Warm start: 16 committed requests and a published checkpoint on every member before the first action. If the requests left a member without one, each member gets a `CHECKPOINT` hint, and client 1 commits 64-byte requests, one at a time and 20 ms apart, until every member has published, within 60 s of world time. Such a request makes a PREPARE of one entry, so once `log_cache_entries` of them are committed the cache pins no batch of large commands, and a capture deferred for its payload bytes (decisions/capture-deferral-under-pressure) starts even at flag `2`'s least budget |
 | `2` | Extremes: block sizes from 512 bytes to 4 KiB, slabs of 16 to 64 KiB, and commands from 64 bytes to the largest one slab carries; one seed in four takes the smallest log, write-behind and limits that attach (ranges below) |
 | `4` | Partitions: cut or heal a pair of nodes, isolate a node, heal all |
 | `8` | Harsh crashes: unsynced blocks and names lost at a crash, crashes in any state and of several members within the budget, under `VSR_DURABLE` outages of the whole group, and crashes soon after a store was created |
@@ -500,8 +500,6 @@ given there (`ioc_clients_examples`), before the runs that `make check` does.
   no query with one, and a read only if the epoch changes while it waits.
 - Nor does a program of those runs lose every member it knows, so only
   `ioc_clients_examples` calls `vsr_client_learn` there.
-- Flag `1`'s warm start waits for a checkpoint that a member may defer for as
-  long as the group is idle (open/test-iocluster-warm-checkpoint-deferred).
 - A causal read seldom finds a replica behind its `min_op`: backups apply within
   a heartbeat, and a read begins after a drawn span. A core that ignores
   `min_op` fails no seed from 1 to 15 of profile 268. `tests/integration/kv_world`
