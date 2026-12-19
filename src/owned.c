@@ -381,6 +381,15 @@ static bool copy_change(const struct slab *slab, struct vsr_change *change)
         return true;
     case VSR_STORE_PUBLISH_CHECKPOINT:
     case VSR_STORE_RESTORE_CHECKPOINT:
+        if (change->type == VSR_STORE_RESTORE_CHECKPOINT) {
+            if (change->first != 0 ||
+                change->count != (source != NULL ? 1u : 0u)) {
+                return false;
+            }
+            if (source == NULL) {
+                return true;
+            }
+        }
         if (!copy_checkpoint(&root->store.checkpoint, source)) {
             return false;
         }

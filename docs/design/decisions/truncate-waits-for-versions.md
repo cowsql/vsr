@@ -1,12 +1,13 @@
-# A TRUNCATE waits for room in the versions table, and recovery keeps no older revision
+# A STORE waits for room for the versions it displaces
 
 Governs: `src/io/store.c`, `tests/unit/store.c`
 
-The versions table keeps the entries a TRUNCATE removed until a RECLAIM
-passes that TRUNCATE. It has `max_entries` rows, like the op ring.
+The versions table keeps entries that a TRUNCATE or rewinding RESTORE
+removed, or an APPEND of held entries replaced, until a RECLAIM passes
+that STORE. It has `max_entries` rows, like the op ring.
 
-- **Running.** A STORE whose TRUNCATE removes more ops than the table has
-  free rows is held, and tried again like the other holds
+- **Running.** A STORE that needs more rows than the table has free
+  is held, and tried again like the other holds
   (docs/design/io/store.md "Packing"). It is the first check, so nothing has
   begun for a STORE held here: no base file load and no growth. While an
   accepted RECLAIM waits for the media, the store asks for its own flush, as
@@ -26,8 +27,8 @@ Why:
   pinned. A full table is a schedule of a healthy group, and failing the
   STORE fences the replica.
 - The hold ends:
-  - One TRUNCATE removes at most the ops of the op ring, and a transaction
-    holds at most one TRUNCATE, so its rows fit an empty table.
+  - One TRUNCATE or a rewinding RESTORE removes at most the ops of the ring,
+    so its rows fit an empty table.
   - Every row goes at a RECLAIM past its truncation. The core truncates at
     most once in a round, and a round starts only once every transaction
     before it is safe (`drain_phase`). The truncations that filled the table

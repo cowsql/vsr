@@ -2752,36 +2752,42 @@ static void expect_checkpoint(struct engine *e, uint64_t op, struct vsr_id id,
 
 /* Runs a CAPTURE at the store's readable sequence to the point where the
  * op is forwarded; returns the generated id. */
-static struct vsr_id capture_begin(struct engine *e, struct task_holder *h,
-                                   uint64_t *op)
+static struct vsr_id capture_begin_at(struct engine *e, struct task_holder *h,
+                                      uint64_t *op, uint64_t at)
 {
     struct vsr_id zero = {0, 0};
     const struct vsr_op *forwarded;
     const struct vsr_snapshot_task *task;
 
-    task_init(h, zero, 5, e->store->readable, 0);
+    task_init(h, zero, at, e->store->readable, 0);
     *op = next_op(e);
     CHECK(vsr_io_snapshots_capture(e->io, REPLICA, *op, &h->task) == VSR_OK);
     settle();
     forwarded = forwarded_core(e, VSR_OP_SNAPSHOT_CAPTURE, *op);
     CHECK(forwarded != NULL);
     task = forwarded->data;
-    CHECK(task->op == 5 && task->sequence == h->task.sequence);
+    CHECK(task->op == at && task->sequence == h->task.sequence);
     CHECK(task->checkpoint != NULL &&
           (task->checkpoint->id.hi != 0 || task->checkpoint->id.lo != 0));
-    CHECK(task->checkpoint->op == 5 && task->checkpoint->epoch != NULL &&
+    CHECK(task->checkpoint->op == at && task->checkpoint->epoch != NULL &&
           task->checkpoint->epoch->current->count == 1 &&
           task->checkpoint->manifest.size == 0);
     return task->checkpoint->id;
 }
 
+static struct vsr_id capture_begin(struct engine *e, struct task_holder *h,
+                                   uint64_t *op)
+{
+    return capture_begin_at(e, h, op, 5);
+}
+
 /* A whole CAPTURE: forwarded, the caller completes OK, the core hears OK
  * with the caller's checkpoint. */
-static struct vsr_id capture(struct engine *e)
+static struct vsr_id capture_at(struct engine *e, uint64_t at)
 {
     struct task_holder h;
     uint64_t op;
-    struct vsr_id id = capture_begin(e, &h, &op);
+    struct vsr_id id = capture_begin_at(e, &h, &op, at);
 
     task_result(&h, id);
     CHECK(vsr_io_snapshots_forwarded_done(e->io, REPLICA, op, VSR_IO_OK,
@@ -2792,6 +2798,11 @@ static struct vsr_id capture(struct engine *e)
           entry_of(e, id)->state == VSR_IO_SNAPSHOT_WRITTEN);
     CHECK(e->store->last_capture.hi == id.hi);
     return id;
+}
+
+static struct vsr_id capture(struct engine *e)
+{
+    return capture_at(e, 5);
 }
 
 /* The trailer's crc of a clients file image up to its trailer: the header
@@ -4075,6 +4086,270 @@ static void drop_finish(struct engine *e, struct vsr_id id, uint64_t op)
     CHECK(clients_file(e, id, false) == NULL && entry_of(e, id) == NULL);
 }
 
+/* Commits and applies one request of client A: request number equals op. */
+static uint64_t lower_restore_apply(struct engine *e, uint64_t sequence,
+                                    uint64_t op)
+{
+    struct txn *t = txn_begin(e, sequence++);
+
+    txn_entries(t, op, 1, 8);
+    t->entries[0].request.client = client_a;
+    t->entries[0].request.number = op;
+    store_run(e, txn_finish(t));
+    t = txn_begin(e, sequence++);
+    txn_hard_state(t, VSR_MEMBER_FULL);
+    t->hard.committed = op;
+    store_run(e, txn_finish(t));
+    store_run(e, txn_clients(e, sequence++, 1, &client_a, &op, &op, 8));
+    return sequence;
+}
+
+static void expect_lower_result(struct engine *e, uint64_t sequence,
+                                uint64_t base_op)
+{
+    uint64_t op = load_client(e, sequence, client_a);
+    uint32_t lease;
+    const struct vsr_loaded *loaded;
+    const struct vsr_client_record *result;
+    const unsigned char *bytes;
+
+    settle();
+    loaded = expect_loaded(e, op, VSR_IO_OK, &lease);
+    CHECK(loaded->count == (base_op == 0 ? 0u : 1u));
+    if (base_op == 0) {
+        release_lease(e, lease);
+        return;
+    }
+    result = loaded->items;
+    CHECK(result->op == base_op && result->request.number == base_op &&
+          result->request.client.hi == client_a.hi &&
+          result->request.client.lo == client_a.lo &&
+          result->result.code == 1 && result->result.data.size == 8 &&
+          result->result.data.count == 1);
+    bytes = result->result.data.spans[0].data;
+    for (size_t i = 0; i < 8; ++i) {
+        CHECK(bytes[i] == (unsigned char)(base_op * 13 + i + client_a.hi));
+    }
+    release_lease(e, lease);
+}
+
+/* The script's two possible histories after a crash. Check the recovery
+ * row and read the actual client result and log through their LOADs. */
+static void expect_lower_recovery(struct engine *e, uint64_t sequence,
+                                  struct vsr_id base, uint64_t base_op,
+                                  bool restored)
+{
+    uint64_t op = store_start(e, VSR_START_RECOVER);
+    uint32_t lease;
+    const struct vsr_loaded *loaded = expect_loaded(e, op, VSR_IO_OK, &lease);
+    const struct vsr_recovered *row = loaded->items;
+    struct vsr_store_read read = {
+        .sequence = sequence,
+        .first = 3,
+        .end = 5,
+        .max_bytes = limits.message_bytes,
+        .type = VSR_LOAD_LOG,
+        .max_count = 2,
+    };
+
+    CHECK(loaded->count == 1 && loaded->sequence == sequence);
+    CHECK(row->sequence == sequence && row->log_begin == base_op + 1 &&
+          row->log_end == (restored ? base_op + 1 : 5));
+    CHECK(row->hard.role == VSR_MEMBER_FULL && row->hard.committed == base_op &&
+          row->hard.last_normal_view == 1);
+    CHECK(row->hard.view == (restored ? VSR_VIEW_FIRST(1) : 1) &&
+          row->hard.promised == (restored ? VSR_VIEW_FIRST(1) : 0) &&
+          row->hard.state ==
+              (restored ? VSR_HARD_RECOVERING : VSR_HARD_NORMAL));
+    if (base_op == 0) {
+        CHECK(row->checkpoint == NULL && e->store->base_slot == -1);
+    } else {
+        CHECK(row->checkpoint != NULL && row->checkpoint->op == base_op &&
+              row->checkpoint->view == 1 && row->checkpoint->id.hi == base.hi &&
+              row->checkpoint->id.lo == base.lo);
+        CHECK(clients_file(e, base, false) != NULL);
+        CHECK(entry_of(e, base) != NULL && entry_of(e, base)->file_slot >= 0 &&
+              e->store->base_slot == entry_of(e, base)->file_slot);
+    }
+    release_lease(e, lease);
+
+    expect_lower_result(e, sequence, base_op);
+
+    op = next_op(e);
+    CHECK(vsr_io_store_load(e->store, op, &read) == VSR_OK);
+    settle();
+    if (restored) {
+        expect_store(e, op, VSR_IO_NOT_FOUND);
+    } else {
+        const struct vsr_entry *entries;
+
+        loaded = expect_loaded(e, op, VSR_IO_OK, &lease);
+        entries = loaded->items;
+        CHECK(loaded->count == 2 && loaded->next == 5);
+        CHECK(entries[0].op == 3 && entries[1].op == 4 &&
+              entries[0].request.client.hi == client_b.hi &&
+              entries[0].request.client.lo == client_b.lo);
+        release_lease(e, lease);
+    }
+    expect_no_store(e);
+    expect_idle(e);
+}
+
+/* Restore a different checkpoint at op 1 or no checkpoint over the
+ * checkpoint at op 2 and its retained ops 3..4 (protocol-restart.md,
+ * joining a later number). The gap discards the suffix and the client
+ * answer goes back with the base. Crash during the base file read, if any,
+ * on both sides of each log write and flush, and around the DROP unlink. */
+static bool lower_restore_crash_at(uint32_t cut, bool empty)
+{
+    struct engine *e;
+    uint64_t sequence = fresh_store(&e, 209, 0);
+    struct vsr_id lower = {0};
+    const uint64_t base_op = empty ? 0 : 1;
+    struct vsr_id old;
+    struct txn *t;
+    struct task_holder h;
+    uint64_t op;
+    uint64_t drop_op;
+    uint64_t sync_op;
+    uint32_t point = 0;
+    bool restored = false;
+    bool dropped = false;
+
+    sequence = lower_restore_apply(e, sequence, 1);
+    if (!empty) {
+        lower = capture_at(e, 1);
+        joint_run(e, VSR_OP_SNAPSHOT_SYNC, lower, VSR_IO_OK, VSR_IO_OK);
+    }
+    sequence = lower_restore_apply(e, sequence, 2);
+    old = capture_at(e, 2);
+    joint_run(e, VSR_OP_SNAPSHOT_SYNC, old, VSR_IO_OK, VSR_IO_OK);
+    t = txn_begin(e, sequence++);
+    txn_checkpoint(t, old, 2);
+    txn_add(t, VSR_STORE_PUBLISH_CHECKPOINT, 0, 1, &t->checkpoint);
+    txn_add(t, VSR_STORE_TRIM, 3, 0, NULL);
+    store_run(e, txn_finish(t));
+    t = txn_begin(e, sequence++);
+    txn_entries(t, 3, 2, 8);
+    t->entries[0].request.client = client_b;
+    store_run(e, txn_finish(t));
+    op = submit_sync(e, sequence - 1);
+    settle();
+    expect_store(e, op, VSR_IO_OK);
+
+    t = txn_begin(e, sequence);
+    if (empty) {
+        txn_add(t, VSR_STORE_RESTORE_CHECKPOINT, 0, 0, NULL);
+    } else {
+        txn_checkpoint(t, lower, base_op);
+        txn_add(t, VSR_STORE_RESTORE_CHECKPOINT, 0, 1, &t->checkpoint);
+    }
+    txn_hard_state(t, VSR_MEMBER_FULL);
+    t->hard.view = VSR_VIEW_FIRST(1);
+    t->hard.promised = t->hard.view;
+    t->hard.committed = base_op;
+    t->hard.state = VSR_HARD_RECOVERING;
+    e->hold_log_writes = true;
+    e->hold_fsync = true;
+    e->hold_reads = !empty;
+    op = submit(e, txn_finish(t));
+    settle();
+    if (!empty) {
+        expect_no_store(e);
+        CHECK(held_count(e) == 1 && e->store->readable == sequence - 1);
+        if (++point == cut) {
+            goto crash;
+        }
+        e->hold_reads = false;
+        world_release_held(e);
+        settle();
+    }
+    expect_store(e, op, VSR_IO_OK);
+    CHECK(held_count(e) != 0);
+    CHECK(clients_file(e, old, false) != NULL); /* No implicit DROP. */
+    CHECK(!empty || e->store->base_slot == -1);
+    expect_lower_result(e, sequence, base_op);
+    task_init(&h, old, 2, sequence, 0);
+    drop_op = next_op(e);
+    CHECK(vsr_io_snapshots_drop(e->io, REPLICA, drop_op, &h.task) == VSR_OK);
+    sync_op = submit_sync(e, sequence);
+    settle();
+
+    while (held_count(e) != 0) {
+        uint32_t i = 0;
+        struct vsr_io_sqe sqe;
+        bool chain_failed = false;
+
+        while (!e->held[i].used) {
+            i++;
+        }
+        sqe = e->held[i].sqe;
+        CHECK(sqe.fd == e->store->log_slot && (sqe.opcode == VSR_IO_SQE_WRITE ||
+                                               sqe.opcode == VSR_IO_SQE_FSYNC));
+        CHECK(clients_file(e, old, false) != NULL);
+        if (!restored) {
+            CHECK(forwarded_count(e, VSR_IO_OP_CORE) == 0);
+            expect_no_core(e);
+            expect_no_store(e);
+        }
+        CHECK(point < 2 * HELD_MAX + 1);
+        if (++point == cut) {
+            goto crash;
+        }
+        e->held[i].used = false;
+        e->hold_log_writes = false;
+        e->hold_fsync = false;
+        execute(e, &sqe, &chain_failed);
+        e->hold_log_writes = true;
+        e->hold_fsync = true;
+        if (sqe.opcode == VSR_IO_SQE_FSYNC) {
+            /* In this script the only flush is the requested SYNC, after
+             * the RESTORE was written. It reaches media before its CQE
+             * is reaped. The model loses every unflushed write. */
+            CHECK(e->store->written == sequence);
+            restored = true;
+        }
+        if (++point == cut) {
+            goto crash;
+        }
+        settle();
+    }
+    CHECK(restored);
+    expect_store(e, sync_op, VSR_IO_OK);
+    CHECK(forwarded_count(e, VSR_IO_OP_CORE) == 1);
+    expect_no_core(e);
+    if (++point != cut) {
+        drop_finish(e, old, drop_op);
+        expect_no_core(e);
+        dropped = true;
+    }
+
+crash:
+    CHECK((clients_file(e, old, false) == NULL) == dropped);
+    CHECK(empty || clients_file(e, lower, false) != NULL);
+    engine_crash(e);
+    e = engine_open_keep(0, true);
+    expect_lower_recovery(e, restored ? sequence : sequence - 1,
+                          restored ? lower : old, restored ? base_op : 2,
+                          restored);
+    /* On open, only the recovered anchor's clients file is kept. */
+    if (restored || !empty) {
+        CHECK(clients_file(e, restored ? old : lower, false) == NULL);
+    }
+    engine_crash(e);
+    return dropped;
+}
+
+static void test_lower_restore_crash(void)
+{
+    for (uint32_t empty = 0; empty <= 1; ++empty) {
+        for (uint32_t cut = 1; !lower_restore_crash_at(cut, empty != 0);
+             ++cut) {
+            CHECK(cut <= 2 * HELD_MAX + 2);
+        }
+    }
+}
+
 /* Stores one more transaction, written but not flushed (the store is in
  * FDATASYNC mode and flushes at a SYNC alone); returns its sequence. The one
  * before it is on media. */
@@ -5308,7 +5583,8 @@ static void test_base_loads(void)
  * record longer than result_bytes or past the file's end, a bad CRC, a
  * wrong trailer count, bytes after the trailer, a file shorter than its
  * header (CORRUPT); at any step an error that no wait ends (FAILED); a
- * record contradicting the table (CORRUPT). Nothing stays open. */
+ * record contradicting another record in the file (CORRUPT). Nothing stays
+ * open. */
 static void test_load_failures(void)
 {
     for (uint32_t fault = 0; fault < 15; ++fault) {
@@ -5380,16 +5656,11 @@ static void test_load_failures(void)
         case 11: /* Nine records: above max_clients, refused as a file. */
             craft_file(&craft, id, 9, 8);
             break;
-        default: /* The table knows client 0x60's request 4 at another op. */
-        {
-            struct vsr_id ids[1] = {{0x60, 1}};
-            uint64_t numbers[1] = {4};
-            uint64_t ops[1] = {99};
-
-            store_run(e, txn_clients(e, sequence, 1, ids, numbers, ops, 8));
-            sequence++;
+        default: /* The file names request 4 at two ops for the same client. */
+            craft.bytes[craft.record_at[1]] = 0x60;
+            craft_seal(&craft, 1);
+            craft_digest(&craft, 3);
             break;
-        }
         }
         if (fault != 0) {
             (void)file_install(e, id, false, craft.bytes, craft.size);
@@ -7011,6 +7282,7 @@ int main(void)
     test_sync();
     test_drop();
     test_drop_held();
+    test_lower_restore_crash();
     test_drop_held_served();
     test_drop_given_up();
     test_drop_given_up_reader();

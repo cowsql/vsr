@@ -19,7 +19,8 @@ received from a local replica. It keeps:
   decisions/stale-request-closes-lane);
 - attempt timeouts and BUSY backoff, from times the caller passes in;
 - a topology cache: routing epoch, view, primary and membership;
-- `min_op`, the greatest operation position observed, for causal reads;
+- the latest known restart number and the greatest observed position
+  `(min_restart, min_op)`, for causal reads;
 - an export image of all this, and its import after a restart.
 
 It has no sockets, framing, clock, randomness or allocation
@@ -55,9 +56,9 @@ carries it out.
    `VSR_NO_DEADLINE`. `vsr_client_deadline` is the minimum over the timed
    lanes.
 5. **IGNORE changes nothing.** A reply to `vsr_client_reply` whose outcome
-   is IGNORE leaves the lane and the topology as they were. A
+   is IGNORE leaves the client unchanged and reports no restart. A
    `vsr_client_queried` IGNORE changes nothing but the state of a QUERYING
-   lane, which goes back to DETACHED.
+   lane, which goes back to DETACHED; it also reports no restart.
 6. **Replies never move the topology back.** A reply whose membership
    epoch is older than the routing epoch copies no membership and moves
    neither the routing epoch nor the view. Within one epoch, a reply's view
@@ -71,9 +72,13 @@ carries it out.
    starts that epoch afresh.
 8. **The held membership never runs ahead.** The membership copy fits the
    `members` capacity, and its epoch is never above the routing epoch.
-9. **`min_op` only grows.** It is raised by completed requests, observed
-   applied positions and imports, never lowered, and never set to
-   `UINT64_MAX`.
+9. **The restart number and position only advance.** The client tracks
+   the latest known restart and a position `(min_restart, min_op)` ordered
+   by restart number first. A reply can advance the known number without
+   advancing the position. Only DONE replies and valid observations in the
+   latest known restart can advance the position, apart from import, which
+   merges the number and the position independently. `min_restart` never
+   exceeds `restart`, and `min_op` is never `UINT64_MAX`.
 10. **Terminal actions free the lane.** DONE and FAILED return the lane to
     IDLE with no pending number, body, type, attempts, backoff streak or
     deadline.
@@ -87,7 +92,9 @@ carries it out.
     before it changes the client; `vsr_client_import` checks the whole image
     before it writes anything. On error only the outputs the contract names
     are written: `*layout` zeroed, `*out` set to NULL, `*written`, and an
-    outcome set to IGNORE.
+    outcome set to IGNORE. A reply with a membership that cannot be copied
+    for lack of capacity can still be applied: ELIMIT then carries a valid
+    outcome, including any restart notice.
 
 ## How it works
 
@@ -200,7 +207,7 @@ core judges those.
 `vsr_client_reply` returns EINVAL for a NULL outcome, and otherwise first
 sets the outcome to IGNORE. It returns EINVAL for a NULL client or reply,
 a closed or out-of-range lane, `now_ns` equal to `VSR_NO_DEADLINE`, and a
-malformed reply, whatever the lane's state: a status past `TIMEOUT`, a
+malformed reply, whatever the lane's state: a status past `RESTARTED`, a
 flag other than `VSR_REPLY_EXECUTED`, a view or op of `UINT64_MAX`, a
 membership that fails `vsr_validate_membership` (one above
 `VSR_MAX_MEMBERS` members included, which no replica can hold) or overlaps the
@@ -213,12 +220,19 @@ request ID is the lane's incarnation and pending number. Otherwise:
 
 | Status | PENDING lane | WAITING lane |
 | --- | --- | --- |
-| `OK` | adopt the topology, raise `min_op` to `op`, DONE | same |
+| `OK` | adopt the topology, record the reply's position, DONE | same |
 | `INVALID`, `LIMIT`, `STALE_REQUEST` | adopt the topology, FAILED with the status; `STALE_REQUEST` marks the lane stale | same |
 | `NOT_PRIMARY` | see below | IGNORE |
 | `NEW_EPOCH` | see below | IGNORE |
 | `BUSY` | adopt the topology, raise the streak, WAIT for the backoff | IGNORE |
-| `CLIENT_STATE`, `CLIENT_UNKNOWN`, `TIMEOUT` | IGNORE | IGNORE |
+| `CLIENT_STATE`, `CLIENT_UNKNOWN`, `TIMEOUT`, `RESTARTED` | IGNORE | IGNORE |
+
+Every non-IGNORE reply is evidence of its view's restart number, given by
+`VSR_VIEW_RESTART`. If it advances the latest known number, the outcome's
+`restart` reports the new number once; otherwise it is zero. This applies
+regardless of what routing topology the reply can supply. Only a DONE
+reply can establish an operation position, and its number must not be
+older than the latest known one.
 
 A `NOT_PRIMARY` is weighed against what the client knows
 (decisions/client-redirect-judgement). If, once weighed, the primary the
@@ -320,14 +334,15 @@ type and attempt count but without its body, which is the caller's.
   that it accepts `OK` without `EXECUTED`, and never returns ELIMIT. It
   ignores a reply for another incarnation or a lane that is neither
   DETACHED nor QUERYING. A `CLIENT_STATE` for the pending number with
-  `EXECUTED` is DONE with status `CLIENT_STATE`, raising `min_op` to the
-  reply's `op`. A `CLIENT_STATE` for a later number is FAILED with
+  `EXECUTED` is DONE with status `CLIENT_STATE` and records its position
+  as `vsr_client_reply` does. A `CLIENT_STATE` for a later number is FAILED with
   `STALE_REQUEST`, which marks the lane stale. Anything else, including
   `CLIENT_UNKNOWN`, a `CLIENT_STATE` for the pending number without
   `EXECUTED` (known but not completed) and a witness's `NOT_PRIMARY`,
   returns the lane to DETACHED with IGNORE: a query reports one node's
   local knowledge and cannot prove the request never ran. A query reply
-  never changes the topology.
+  never changes the topology. DONE and FAILED can report a restart as
+  `vsr_client_reply` does.
 
 A DETACHED lane cannot be closed. A caller that has neither the body nor a
 conclusive query leaves the lane as it is and opens a fresh incarnation for
@@ -342,18 +357,23 @@ caller's deadline, copied as it is, and the consistency, and names a
 target:
 
 - LINEARIZABLE: the primary, or `VSR_NO_REPLICA` when it is unknown; the
-  barrier's `min_op` is zero;
+  barrier's `min_op` and `restart` are zero;
 - CAUSAL: the next full member after the client's read cursor in ID order,
   wrapping, which becomes the cursor; `VSR_NO_REPLICA`, leaving the cursor,
-  when no full member is known. The barrier's `min_op` is the client's.
+  when no full member is known. The barrier's `min_op` and `restart` come
+  from the client's position pair, not the latest restart number known.
 
-The client interprets no read reply: the caller handles a read's
-rejection itself, and a read reply never changes the topology.
+The library interprets no read rejection. On `RESTARTED`, the caller tells
+its user that the requested position may be gone. The caller can retry
+once it has a position in the new history, or explicitly retry with
+`min_op` zero to read without the old dependency. The library never drops
+the position on its own.
 
-`vsr_client_observe` raises `min_op` to an applied position the caller saw,
-such as a read fence's. `min_op` also rises to the `op` of each DONE
-request and to an imported image's `min_op`. A value of `UINT64_MAX` is
-never taken.
+`vsr_client_observe` takes the fence's view and applied op. It ignores a
+fence from an earlier restart than the latest known one, and ignores
+`UINT64_MAX` for either argument. Otherwise it advances the position if
+the pair is greater, and returns a newly learned restart number just as a
+reply's outcome does. Observing a fence does not change the topology.
 
 ### Export and import
 
@@ -361,11 +381,11 @@ The image layout, with every offset, is in the comment above the
 persistence functions in `src/client/client.c`. All integers are
 little-endian with no padding:
 
-- a 72-byte header: the magic `0x43525356` (`VSRC` in byte order),
-  `VSR_CLIENT_STATE_VERSION` (1), the lane and member record counts, the
+- an 80-byte header: the magic `0x43525356` (`VSRC` in byte order),
+  `VSR_CLIENT_STATE_VERSION` (2), the lane and member record counts, the
   image size with the trailer, the routing epoch, view, primary, `min_op`,
-  the membership's epoch and faults, and a flags word: 1 membership known,
-  2 primary witnessed;
+  the membership's epoch and faults, a flags word (1 membership known,
+  2 primary witnessed), and two 32-bit numbers, `restart` and `min_restart`;
 - one 48-byte record per open lane, in lane index order: index, a flags
   word (1 pending), the incarnation's `hi` then `lo`, `next_number`,
   `pending_number`, and the type and attempt count of a pending request;
@@ -373,7 +393,7 @@ little-endian with no padding:
 - a trailing 4-byte CRC32C (`vsr_io_crc32c` from `src/io/crc32c.h`, from
   zero) of every byte before it.
 
-The image is `76 + 48 × lanes + 16 × members` bytes. With no membership
+The image is `84 + 48 × lanes + 16 × members` bytes. With no membership
 known, the member count, membership epoch and faults are zero. An idle lane
 has zero pending number, type and attempts; an exhausted one has
 `next_number` `UINT64_MAX`. A lane that is not IDLE (PENDING, WAITING,
@@ -397,8 +417,10 @@ with `*written` zero. Export changes nothing in the client.
 2. EBUSY when any lane is open;
 3. EINVAL for a bad magic or version, a size other than the one the
    record counts give or the header states, or a bad checksum;
-4. EINVAL for bad topology fields: unknown flags; an epoch, view or
-   `min_op` of `UINT64_MAX`; membership fields without the known flag, or
+4. EINVAL for bad topology or position fields: unknown flags; an epoch,
+   view or `min_op` of `UINT64_MAX`; `restart` above `VSR_MAX_RESTART`;
+   `min_restart` or the view's restart number above `restart`;
+   membership fields without the known flag, or
    no members with it; a membership epoch above the routing epoch; a
    membership that is not strictly ordered, has a zero ID, an unknown role
    or a nonzero reserved word, or has too few members or full members for
@@ -418,8 +440,9 @@ epoch, streak, stale mark or deadline. The image's topology (epoch, view,
 primary, `witnessed`) replaces the client's unless the client's routing
 epoch is newer, so an image of the same epoch replaces a newer view the
 client holds; its membership is copied only when the image has one, and
-otherwise the client keeps the membership it held. `min_op` becomes the
-greater of both. The read cursor is the client's own.
+otherwise the client keeps the membership it held. The latest known
+restart and the position each become the greater of both, independently.
+The read cursor is the client's own.
 
 ## Edges
 
@@ -444,8 +467,8 @@ greater of both. The read cursor is the client's own.
   arithmetic of `src/checked.h` and the ID and member helpers of
   `src/objects.h`. `VSR_NO_REPLICA` is zero, so member IDs are nonzero.
 - **Reads ([core/reads.md](core/reads.md)).** The barrier the client fills
-  is the one a replica admits as a `READ` event; its fence's applied
-  position is what the caller passes to `vsr_client_observe`.
+  is the one a replica admits as a `READ` event; the caller passes its
+  fence's view and applied op to `vsr_client_observe`.
 - **The engine's local submission ([io/engine.md](io/engine.md)).** The
   application's server decodes its own protocol and submits
   `VSR_EVENT_REQUEST`, `VSR_EVENT_CLIENT_QUERY` and `VSR_EVENT_READ` to its
@@ -521,6 +544,9 @@ contract:
 - `detached`: resume, query and queried after import.
 - `learn`, `reads`: hints against replies, read targets and `min_op`
   (invariants 7, 9).
+- `restart_position`, `restart_replies`: accepted replies and fences report
+  a newly known restart once; a position can lag that number and cannot
+  advance on late replies or fences of an older restart (invariants 5, 9).
 - `persistence`, `image_checksum`, `image_rejections`: round trips, the
   pinned trailer, and rejection of every truncation, extension, single-bit
   flip and inconsistent field, leaving the client unchanged (invariant 13).
@@ -528,10 +554,10 @@ contract:
   numbering.
 - `randomized`: eight consecutive seeds, from 1 or the first argument, of
   six lanes over 20000 steps each (or the second argument), driven through
-  random replies, late and duplicated replays, hints, timeouts, restarts
-  through export and import, and resolutions, checking lane states,
-  numbers, targets, deadlines, `min_op` and the routing epoch after every
-  step (invariants 1 to 11).
+  random replies, late and duplicated replays, hints, timeouts, group
+  restarts, client restarts through export and import, and resolutions,
+  checking lane states, numbers, targets, deadlines, the latest restart,
+  the position pair and the routing epoch after every step (invariants 1 to 11).
 
 `tests/fuzzy/iocluster`, under its flag 256, runs client programs on this module
 against a group of real engines that crash and lose messages: lanes, redirects,

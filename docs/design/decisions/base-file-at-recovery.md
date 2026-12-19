@@ -3,10 +3,11 @@
 Governs: `src/io/snapshot.c`, `src/io/store.c`, `src/io/store.h`, `tests/integration/snapshots.c`, `tests/unit/snapshot.c`
 Formerly: 90
 
-- At recovery the store asks for the anchor's clients file through
+- At recovery a full member with a named anchor asks for its clients file through
   `base_wanted`, kind RECOVERY. The snapshot module feeds the file through
   `base_begin`, `base_record` and `base_end`, which applies the merge at
   once, then calls `base_resume`.
+  No file is expected after a RESTORE that cleared the anchor.
 - A base file the module cannot find is `CORRUPT`, never an empty table:
   the store asks for one only for a FULL replica's recovery or a held
   transaction whose role is FULL (decisions/base-files).

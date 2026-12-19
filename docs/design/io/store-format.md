@@ -2,7 +2,7 @@
 
 Covers: nothing; [store.md](store.md) covers the store's files and links this doc.
 Contract: `include/vsr-io.h`; `docs/vsr-api.md` "Indexed storage"
-Tests: `tests/unit/store.c`, `tests/integration/crash_points.c`, `tests/fuzzy/recovery.c`
+Tests: `tests/unit/store.c`, `tests/unit/snapshot.c`, `tests/integration/crash_points.c`, `tests/fuzzy/recovery.c`
 
 ## Purpose
 
@@ -208,8 +208,9 @@ A u32 CRC over bytes [0, `length` − 4) follows. The bytes from `length` to
 the end of the header blocks are zero.
 
 STATE is set once transaction 1 has given the store its identity and a
-hard state. ANCHOR is set once a checkpoint has been published or restored
-(a nonzero anchor id). A fresh store's first segment has STATE clear.
+hard state. ANCHOR is set if the current anchor id is nonzero; a RESTORE
+of no checkpoint clears it in subsequent headers. A fresh store's first
+segment has STATE clear.
 
 A header is not valid (`vsr_io_codec_get_segment`) when:
 
@@ -257,13 +258,14 @@ descriptors. Zeros then pad the record to a multiple of 8.
 | TRUNCATE (1), TRIM (6) | 0 | None; `first` names the op |
 | CLIENTS (2) | records, at least 1 | `count` client records, each followed by its result bytes padded to 8 |
 | HARD_STATE (3) | 1 | the same 64-byte hard state as in the segment header, then its EPOCH |
-| PUBLISH_CHECKPOINT (4), RESTORE_CHECKPOINT (5) | 1 | CHECKPOINT, with its EPOCH and manifest blob |
+| PUBLISH_CHECKPOINT (4) | 1 | CHECKPOINT, with its EPOCH and manifest blob |
+| RESTORE_CHECKPOINT (5) | 0 or 1 | `first=0`; CHECKPOINT as above for count 1, no bytes for count 0 |
 | IDENTITY (7) | 1 | `vsr_io_wire_identity`, in transaction 1 only |
 
 A client record, `struct vsr_io_wire_client_record`, is 40 bytes:
 `client_hi`, `client_lo`, `number` and `op` (u64 each), then i32 `code`
 and u32 `length`, the count of result bytes that follow before their
-padding. A clients file repeats these bytes (see "Clients file").
+padding. A [clients file](store-clients.md#clients-file) repeats these bytes.
 
 **Reading a record.** `vsr_io_codec_get_record` and
 `vsr_io_codec_check_record` read a record; the store's `record_changes`
@@ -314,98 +316,7 @@ end.
 
 ## Clients file
 
-A checkpoint's `clients-<id>` file holds client records, not hard state
-(decisions/client-table-files). Its 32 lowercase hex digits are `hi` then
-`lo` (`vsr_io_codec_clients_name`; `VSR_IO_CLIENTS_NAME_BYTES` is 41
-including the NUL).
-
-```
- |header 64|record|record|...|trailer 16|
- record:  |client record 40|result bytes, zeros to a multiple of 8|u32 crc|
-```
-
-The header, `struct vsr_io_wire_clients_header`, is 64 bytes:
-
-| Offset | Field | Bytes | Meaning |
-| --- | --- | --- | --- |
-| 0 | `magic` | 4 | `0x31544C43`, "CLT1" |
-| 4 | `format` | 4 | `VSR_IO_CLIENTS_FORMAT`, 2 |
-| 8 | `cluster_hi` | 8 | The cluster |
-| 16 | `cluster_lo` | 8 | |
-| 24 | `snapshot_hi` | 8 | The file's snapshot id |
-| 32 | `snapshot_lo` | 8 | |
-| 40 | `op` | 8 | The captured checkpoint's op |
-| 48 | `sequence` | 8 | The CAPTURE task's `sequence`, the client revision it captures |
-| 56 | `count` | 4 | Records in the file |
-| 60 | `crc` | 4 | Over bytes [0, 60) |
-
-**Records.** A record is a `vsr_io_wire_client_record` (the 40 bytes of a
-CLIENTS payload), its result bytes padded to 8 with zeros, then a u32 CRC
-over the record and its padded bytes. The file has one record for each
-client with a completed record, in client-table order.
-
-**Trailer.** `struct vsr_io_wire_clients_trailer` is 16 bytes: `magic`
-("CLT1"), `count` (the records written, equal to the header's), `crc` and
-a zero `reserved`. The `crc` is a single CRC32C run over three things in
-order:
-
-1. the whole 64-byte header, its CRC included;
-2. each record's bytes without the record's own CRC, in file order;
-3. the trailer's `magic` and `count`.
-
-A record's own CRC lets the store read one record by its offset, for a
-CLIENT load or for a capture that copies a record only the base file
-holds. The trailer's CRC binds every record to this file and to its place
-in it. The record CRCs stay out of the trailer's: a CRC run over bytes
-followed by their own CRC ends in a constant whatever the bytes
-(decisions/joint-snapshot-ops).
-
-**Writing.** The snapshot module writes the file at CAPTURE. It creates
-the file with `O_CREAT | O_EXCL` and writes it once, sequentially, from a
-pool slab. It never modifies the file afterwards, and it unlinks the file
-at DROP.
-
-- A record that a live log record holds is copied from that record's
-  CLIENTS payload: from the ring when hot, otherwise read from the log.
-- A record that only the base file holds is copied from the current base
-  file. That covers a record whose slot freed under the client base and a
-  record the base file's merge put in the table.
-- The store keeps each record's offset in the new file
-  (`vsr_io_store_capture_offset`).
-- A source record that fails its checks (CRC, client, number) fails the
-  capture `CORRUPT`, a failed read or write `FAILED`. A discard job then
-  unlinks the partial file.
-
-A FETCH writes `clients-<id>.tmp` (`O_CREAT | O_TRUNC`), checks it as it
-streams in, and renames it to `clients-<id>`. A fetch that fails unlinks
-the `.tmp` file.
-
-**On media.** A clients file and its name are synced before the PUBLISH or
-RESTORE that names it is written. The file is unlinked only once the log
-on media no longer needs it (decisions/checkpoint-media-order). Whatever
-revision a crash brings back, the file its anchor names is whole.
-
-**Reading.** A base load or a fetch reads the file in order and checks
-each part:
-
-- The header must have the right magic, format and CRC. It must name this
-  snapshot and this cluster, and at most `max_clients` records. No reader
-  checks its `op` or `sequence`.
-- A record's `length` must be at most `result_bytes`. When the file's size
-  is known (a load, not a fetch), the record's whole extent must fit in the
-  bytes left before the trailer. Only then does the reader wait for the
-  record's bytes. It checks their CRC before it decodes the fixed part
-  (`vsr_io_codec_skip_client_record`) over exactly those bytes, so no
-  length makes it read past what it holds.
-- The trailer must have the right magic, a zero `reserved`, the right CRC
-  and the header's count, and no byte may follow it.
-
-A failed check is `CORRUPT`, and so is a file shorter than its size. A fetch
-reports `CORRUPT` as `FAILED`, because the damage is the source's
-(decisions/snapshot-fetch). A file that a base load wants but cannot find
-is `CORRUPT`, never an empty table (decisions/base-files). A recovery tells
-more than `max_clients` records, or a result longer than `result_bytes`,
-from damage: [store-open.md](store-open.md) "Refusals".
+See [Store client bases](store-clients.md#clients-file).
 
 ## Recovery
 
@@ -569,10 +480,13 @@ it with `FAILED`.
    rebuilt. The log is damaged when the file is damaged or missing, and
    refused when the table is full. A WITNESS loads no file.
 
-   During the replay itself, a CLIENTS record updates the table whatever
-   its sequence. A RESTORE deletes every entry but those in flight and
-   makes its id the base at its own sequence. A PUBLISH of an id other than
-   the current base makes that id the base at its own sequence.
+   Replay uses each complete RESTORE record with its HARD_STATE to
+   replace the bounds and discard old results before replaying later
+   CLIENTS. This sets the base at the record's sequence even when count 0
+   clears the anchor and no file is loaded. A start header past that
+   record carries the new bounds and anchor presence; the superblock may
+   advance to it only under the media and freeing rules. A PUBLISH of an
+   id other than the current base makes that id the base at its own sequence.
 9. **Durable.** In FDATASYNC mode the log is flushed first, because the
    records read may still be only in the page cache. Then the superblock
    is written with the new run, the file's slot count, the unchanged start
@@ -600,12 +514,11 @@ A fence during recovery releases the slab when that read completes.
 - the least sequence of the ops from `retained_begin` that have an entry, or
   `readable + 1` when there is none (decisions/retained-begin). Past the
   last op an APPEND stored again, sequences rise, so the first one ends it;
-- the `appended` sequence of every version a TRUNCATE replaced and the
-  store still keeps;
+- the `appended` sequence of every version the store still keeps;
 - `reclaimed`, the RECLAIM revision as far as it applies;
 - `client_base_floor + 1`, only while `clients_sequence`, the sequence of the
   last CLIENTS change, is above `client_base_floor`: with none above it, the
-  base file holds every client's record;
+  base covers or supersedes every client's record;
 - `capture_floor`: while a capture runs, the oldest sequence among the log
   records it copies.
 
@@ -691,6 +604,9 @@ ahead of need ([store-room.md](store-room.md)).
 
 ## Tests
 
+- `test_empty_restore_superblock` cuts power around the superblock write
+  and flush when the start moves past an empty RESTORE. Recovery must agree
+  whether it replays the record or starts at the newer header.
 - `tests/unit/store.c` drives the store over an in-memory disk model. The
   model checks O_DIRECT alignment, asserts that no segment block is
   given other bytes, and can tear or lose writes and invert a byte a read

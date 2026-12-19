@@ -21,7 +21,9 @@
  * always replaces it. Within one epoch a reply's (view, primary) replaces an
  * older view's, or the same view's when it names a primary, and a hint
  * (vsr_client_learn, the seed) only fills a primary that no reply has
- * reported yet in that epoch ("witnessed").
+ * reported yet in that epoch ("witnessed"). The latest known restart is
+ * tracked separately: neither routing hints nor a new number alone replace
+ * the observed position used by reads.
  */
 
 struct client_lane {
@@ -52,6 +54,8 @@ struct vsr_client {
     uint64_t primary;
     uint64_t min_op;
     uint64_t read_cursor; /* ID of the last causal read target. */
+    uint32_t restart;
+    uint32_t min_restart;
     uint32_t open;
     bool known;
     bool witnessed;
@@ -460,11 +464,33 @@ static void finish(struct vsr_client *client, uint32_t index, uint32_t action,
     outcome->status = status;
 }
 
-static void raise_min_op(struct vsr_client *client, uint64_t op)
+static void raise_position(struct vsr_client *client, uint32_t restart,
+                           uint64_t op)
 {
-    if (op > client->min_op && op != UINT64_MAX) {
+    if (restart > client->min_restart ||
+        (restart == client->min_restart && op > client->min_op)) {
+        client->min_restart = restart;
         client->min_op = op;
     }
+}
+
+static uint32_t note_restart(struct vsr_client *client, uint32_t restart)
+{
+    if (restart <= client->restart) {
+        return 0;
+    }
+    client->restart = restart;
+    return restart;
+}
+
+/* Called only after interpreting a reply that was not ignored. */
+static void note_reply(struct vsr_client *client, const struct vsr_reply *reply,
+                       struct vsr_client_outcome *outcome)
+{
+    outcome->restart =
+        outcome->action == VSR_CLIENT_DONE
+            ? vsr_client_observe(client, reply->view, reply->op)
+            : note_restart(client, VSR_VIEW_RESTART(reply->view));
 }
 
 /* Validates a body as vsr_validate_request would: within VSR_MAX_SPANS and
@@ -615,7 +641,6 @@ int vsr_client_reply(struct vsr_client *client, uint32_t lane,
     switch (reply->status) {
     case VSR_REPLY_OK:
         apply(client, reply, &next);
-        raise_min_op(client, reply->op);
         finish(client, lane, VSR_CLIENT_DONE, reply->status, outcome);
         break;
     case VSR_REPLY_INVALID:
@@ -674,6 +699,7 @@ int vsr_client_reply(struct vsr_client *client, uint32_t lane,
     default: /* CLIENT_STATE, CLIENT_UNKNOWN, TIMEOUT, RESTARTED. */
         return VSR_OK;
     }
+    note_reply(client, reply, outcome);
     return shape;
 }
 
@@ -794,7 +820,6 @@ int vsr_client_queried(struct vsr_client *client, uint32_t lane,
     if (reply->status == VSR_REPLY_CLIENT_STATE &&
         reply->request.number == slot->pending_number &&
         (reply->flags & VSR_REPLY_EXECUTED) != 0) {
-        raise_min_op(client, reply->op);
         finish(client, lane, VSR_CLIENT_DONE, reply->status, outcome);
     } else if (reply->status == VSR_REPLY_CLIENT_STATE &&
                reply->request.number > slot->pending_number) {
@@ -803,7 +828,9 @@ int vsr_client_queried(struct vsr_client *client, uint32_t lane,
     } else {
         /* Local knowledge cannot prove the request never ran. */
         slot->state = VSR_CLIENT_LANE_DETACHED;
+        return VSR_OK;
     }
+    note_reply(client, reply, outcome);
     return VSR_OK;
 }
 
@@ -825,6 +852,8 @@ void vsr_client_get_status(const struct vsr_client *client,
     status->epoch = client->epoch;
     status->primary = client->primary;
     status->min_op = client->min_op;
+    status->restart = client->restart;
+    status->min_restart = client->min_restart;
     status->lanes = client->open;
     for (uint32_t i = 0; i < client->options.lanes; i++) {
         uint32_t state = client->lanes[i].state;
@@ -900,15 +929,21 @@ int vsr_client_read(struct vsr_client *client, uint32_t consistency,
         client->read_cursor = target;
     }
     barrier->min_op = client->min_op;
+    barrier->restart = client->min_restart;
     *replica = target;
     return VSR_OK;
 }
 
-void vsr_client_observe(struct vsr_client *client, uint64_t applied)
+uint32_t vsr_client_observe(struct vsr_client *client, uint64_t view,
+                            uint64_t applied)
 {
-    if (client != NULL) {
-        raise_min_op(client, applied);
+    uint32_t restart = VSR_VIEW_RESTART(view);
+    if (client == NULL || view == UINT64_MAX || applied == UINT64_MAX ||
+        restart < client->restart) {
+        return 0;
     }
+    raise_position(client, restart, applied);
+    return note_restart(client, restart);
 }
 
 uint64_t vsr_client_min_op(const struct vsr_client *client)
@@ -921,7 +956,7 @@ uint64_t vsr_client_min_op(const struct vsr_client *client)
  *
  * Image layout, every integer little-endian, no padding:
  *
- *   header, 72 bytes
+ *   header, 80 bytes
  *     0  u32 magic 0x43525356 ("VSRC")
  *     4  u32 VSR_CLIENT_STATE_VERSION
  *     8  u32 lane records
@@ -934,6 +969,8 @@ uint64_t vsr_client_min_op(const struct vsr_client *client)
  *    56  u64 membership epoch
  *    64  u32 membership faults
  *    68  u32 flags: 1 membership known, 2 primary reported by a reply
+ *    72  u32 latest known restart number
+ *    76  u32 restart number of min_op
  *   lane records, 48 bytes each, in increasing lane index
  *     0  u32 lane index
  *     4  u32 flags: 1 a request is pending
@@ -950,7 +987,7 @@ uint64_t vsr_client_min_op(const struct vsr_client *client)
  * ---------------------------------------------------------------------- */
 
 #define IMAGE_MAGIC UINT32_C(0x43525356)
-#define IMAGE_HEADER 72u
+#define IMAGE_HEADER 80u
 #define IMAGE_LANE 48u
 #define IMAGE_MEMBER 16u
 #define IMAGE_TRAILER 4u
@@ -1044,6 +1081,8 @@ int vsr_client_export(const struct vsr_client *client, void *bytes, size_t size,
     put32(p + 64, client->known ? client->membership.faults : 0);
     put32(p + 68, (client->known ? IMAGE_KNOWN : 0u) |
                       (client->witnessed ? IMAGE_WITNESSED : 0u));
+    put32(p + 72, client->restart);
+    put32(p + 76, client->min_restart);
     p += IMAGE_HEADER;
     for (uint32_t i = 0; i < client->options.lanes; i++) {
         const struct client_lane *lane = &client->lanes[i];
@@ -1083,6 +1122,8 @@ struct image {
     uint64_t membership_epoch;
     uint32_t faults;
     uint32_t flags;
+    uint32_t restart;
+    uint32_t min_restart;
 };
 
 static int parse_header(const unsigned char *p, size_t size,
@@ -1108,6 +1149,8 @@ static int parse_header(const unsigned char *p, size_t size,
     image->membership_epoch = get64(p + 56);
     image->faults = get32(p + 64);
     image->flags = get32(p + 68);
+    image->restart = get32(p + 72);
+    image->min_restart = get32(p + 76);
     image->lanes = p + IMAGE_HEADER;
     image->members = image->lanes + (size_t)image->lane_count * IMAGE_LANE;
     return VSR_OK;
@@ -1119,7 +1162,9 @@ static int check_image_topology(const struct vsr_client *client,
     bool known = (image->flags & IMAGE_KNOWN) != 0;
     if ((image->flags & ~(IMAGE_KNOWN | IMAGE_WITNESSED)) != 0 ||
         image->epoch == UINT64_MAX || image->view == UINT64_MAX ||
-        image->min_op == UINT64_MAX ||
+        image->min_op == UINT64_MAX || image->restart > VSR_MAX_RESTART ||
+        image->min_restart > image->restart ||
+        VSR_VIEW_RESTART(image->view) > image->restart ||
         (!known && (image->member_count != 0 || image->membership_epoch != 0 ||
                     image->faults != 0)) ||
         (known &&
@@ -1245,6 +1290,7 @@ int vsr_client_import(struct vsr_client *client, const void *bytes, size_t size)
         client->primary = image.primary;
         client->witnessed = (image.flags & IMAGE_WITNESSED) != 0;
     }
-    raise_min_op(client, image.min_op);
+    (void)note_restart(client, image.restart);
+    raise_position(client, image.min_restart, image.min_op);
     return VSR_OK;
 }

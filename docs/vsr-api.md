@@ -252,8 +252,8 @@ admission counts are in [Ownership and resource accounting](vsr-api-ownership.md
 
 ## Requests, replies, and reads
 
-Request identity and retries, replies, and the admission and answering of reads
-are in [Requests, replies, and reads](vsr-api-requests.md).
+Request identity and retries, reply handling (including restart notices), and
+read barriers are in [Requests, replies, and reads](vsr-api-requests.md).
 
 ## Indexed storage
 
@@ -270,27 +270,36 @@ and transactions in sequence order, regardless of physical write scheduling.
 | `CLIENTS` | `first=0, count>0`; update latest completed client records |
 | `HARD_STATE` | `first=0, count=1`; replace protocol metadata without weakening fences or decreasing `promised` |
 | `PUBLISH_CHECKPOINT` | `first=0, count=1`; replace recovery anchor without resetting live state |
-| `RESTORE_CHECKPOINT` | `first=0, count=1`; replace checkpoint/client base, retaining log entries above its op |
+| `RESTORE_CHECKPOINT` | `first=0`; replace the base with `count=1, data=checkpoint`, or with `count=0, data=NULL` for the empty state at op 0 |
 | `TRIM` | `first>=1, count=0, data=NULL`; remove covered log entries below first |
 
 APPEND and CLIENTS arrays each contain at most `batch_entries` items. Every
 transaction has at most `VSR_MAX_STORE_CHANGES` changes, each change type at
 most once and PUBLISH and RESTORE never together; TRUNCATE comes with
-HARD_STATE. TRUNCATE followed by APPEND replaces an uncommitted suffix. RESTORE
-replaces the completed-client
-table with the checkpoint's table and removes log entries through checkpoint.op.
-Entries above it remain by reference; the retained-request index is rebuilt
-logically from that suffix. The resulting range begins at checkpoint.op + 1 and
-ends at the greater of that position and the previous log end. Its transaction
-holds RESTORE and HARD_STATE only, without reducing known commitment or
-view/epoch fences. The core then compares the retained suffix with the selected
-history: a later TRUNCATE+APPEND replaces it from the first divergent
+HARD_STATE. TRUNCATE followed by APPEND replaces an uncommitted suffix.
+
+RESTORE replaces the checkpoint and completed-client table with the base's,
+or leaves no checkpoint and an empty table if the base is empty. With base op
+`b`, the log begins at `b + 1`. If the old `log_begin` was at or below `b + 1`,
+entries through `b` go and those above it stay by reference. Otherwise the
+entire old log goes: it does not continue the base. The new end is the greater
+of `b + 1` and the old end if any entries stay, and `b + 1` otherwise. The
+retained-request index is rebuilt from the surviving entries.
+
+A RESTORE transaction holds only RESTORE and HARD_STATE, which commits at
+least `b`. Commitment may go back only in such a transaction and only if
+`VSR_VIEW_RESTART(view) > VSR_VIEW_RESTART(last_normal_view)` in its hard
+state. Other view and epoch fences still apply. The core then compares the
+retained suffix with the selected history: a later TRUNCATE+APPEND replaces
+it from the first divergent
 uncommitted entry, a TRUNCATE alone without room for the APPEND, which follows
 once there is some, and a TRUNCATE removes entries past the selected log end.
 Missing suffix entries arrive through bounded later APPENDs;
 no voting or normal service resumes before the selected history is installed.
-RESTORE neither installs the application nor resets local identity or storage
-sequence. On witnesses it installs only the remote anchor and protocol indexes.
+RESTORE neither installs nor deletes an application image, nor does it reset
+local identity or storage sequence. An old image is deleted only by its DROP,
+after the RESTORE that displaced it is on media. On witnesses RESTORE installs
+only the anchor, if any, and protocol indexes.
 
 Store and return every hard-state field, including `promised`, `survived`,
 `origin`, `partial` and `recovery_owed`. `promised` is zero or a view at least
@@ -299,8 +308,7 @@ older histories are known to survive: `survived < log_end` in the resulting
 revision and `origin < VSR_VIEW_RESTART(last_normal_view)`, except that both
 report fields are zero before any group restart. `partial` is 0 or 1; when
 set, the suffix above commitment has not been compared with the history of
-the installed base. Neither this metadata nor RESTORE currently authorizes
-lowering commitment.
+the installed base.
 
 Maintain an index from client ID to its latest retained log entry. APPEND,
 TRUNCATE, RESTORE, and TRIM update that index atomically with the log. Completed

@@ -1,16 +1,19 @@
-# A transaction that changes the base file is held until the file is loaded and merged
+# A transaction waits for the file that supplies its new client base
 
 Governs: `src/io/store.c`, `src/io/store.h`, `src/io/snapshot.c`
 Formerly: 80, 113, 121
 
-A RESTORE, or a PUBLISH of a snapshot that is neither the latest capture
-nor the current base, is held before packing while its base file loads.
-The store wants a file only when the transaction's role is FULL, or for a
-FULL replica's recovery (decisions/base-file-at-recovery). A witness's
-RESTORE loads nothing.
+A RESTORE of a named checkpoint, or a PUBLISH of a snapshot that is
+neither the latest capture nor the current base, is held before packing
+while its base file loads. The store wants a file only when the
+transaction's role is FULL, or for a FULL replica's recovery with an
+anchor (decisions/base-file-at-recovery). A witness's RESTORE or an
+empty RESTORE loads nothing.
 
-`base_record` compares each file record with the client's entry by request
-number, and stages it there: its number, op and file offset.
+`base_record` compares each file record by request number, and stages
+its number, op and file offset in the client's entry. The comparison
+is with a previously staged record if there is one, otherwise with the
+current entry except during RESTORE.
 
 - Equal: the two must agree on the op.
 - Lower: the file's record is ignored, and the entry is not covered by the
@@ -28,6 +31,8 @@ Then the held transaction packs and applies the base; in recovery
 `base_end` applies it (decisions/base-file-at-recovery). Applying uses up
 what was staged:
 
+For PUBLISH and recovery the file merges into the client table:
+
 - A staged number greater than the entry's replaces its record with the
   file's, as a file-only version.
 - An entry whose record the transaction's own CLIENTS change took past the
@@ -37,11 +42,14 @@ what was staged:
   record of any entry the file doesn't cover. So the floor term
   `client_base + 1` (decisions/freeing-floor) never frees a record only
   the log holds.
-- A RESTORE deletes the entries the file lacks, and rebuilds every client's
-  retained entry. A RESTORE with no loaded file (a witness's, or one
-  recovery replays before it loads the anchor's file) covers no entry.
 - A PUBLISH of the latest capture applies the capture's offsets without a
   load; the base becomes the capture's sequence, lowered the same way.
+
+A RESTORE instead takes exactly the staged records, even with numbers at
+or below the live ones, and rebuilds the retained-request index. Without
+a loaded file it empties the completed records. The base at the RESTORE
+sequence supersedes every old record, so the floor follows it once the
+RESTORE is on media.
 
 The base file is read through `base_slot`, which the snapshot module sets
 (decisions/snapshot-base-slot). A base load that fails for a reason that can
@@ -60,9 +68,9 @@ never read from the base file.
 
 Why:
 
-- The floor rule `client_base + 1` is safe only when the file covers every
-  record at or below the base. A foreign file's sequence means nothing
-  locally.
+- The floor rule `client_base + 1` is safe only when the base covers or
+  supersedes every record at or below it. A foreign file's sequence means
+  nothing locally.
 - Packing after the load keeps the log free of a transaction whose file
   never came.
 - Until the pack, the store's base is the older file, or none. A file's

@@ -10,7 +10,7 @@ stays where it continues it, and is then compared like the suffix of any transfe
 (docs/protocol-restart.md "Members that join a later number").
 
 A RESTORE may therefore name a checkpoint below the beginning of the log, or no checkpoint
-at all. Then the log doesn't continue the base, and goes with it.
+at all. If that leaves a gap before the log's beginning, the old log goes with the base.
 
 Why:
 
