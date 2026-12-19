@@ -3,8 +3,9 @@
 Real-world examples of the public API: programs to read before you write your
 own, and to run. There is one, a replicated key-value service.
 
-`make` and `make check` don't build them, and neither does the pull requests'
-CI. Each is built by its name.
+`make` and `make check` don't build them, and neither does `ci.yml`. Each is
+built by its name, which `.github/workflows/jepsen.yml` does every night and on
+pull requests that change this directory.
 
 ## A key-value service
 

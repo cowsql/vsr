@@ -93,3 +93,9 @@ connections and that nothing is left, on GitHub's runner. It runs every night,
 by hand, and on pull requests that change `examples/`, `tests/jepsen/` or the
 workflow. One step finds out whether the runner needs `sudo`, and the steps
 after it run the script with `$CLUSTER`.
+
+The job then builds the key-value service of
+[examples/README.md](../../examples/README.md) with ASan and UBSan, tries it
+with `examples/kv-loopback`, and runs a server on each node, which answer a
+client in the outer namespace. The servers' logs are the run's artifact
+`kv-logs`.
