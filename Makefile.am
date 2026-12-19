@@ -553,9 +553,8 @@ tests_fuzzy_cluster_late_votes_SOURCES = $(tests_fuzzy_cluster_SOURCES)
 tests_fuzzy_cluster_late_votes_CPPFLAGS = $(AM_CPPFLAGS) \
   -DCLUSTER_DEFAULT_COUNT=16 -DCLUSTER_DEFAULT_PROFILE=128
 tests_fuzzy_cluster_late_votes_LDADD = $(LIBVSR)
-# Two seeds of 32+128 in a row that reach no open problem; some others do, 40
-# among them. Seed 3 fails if a member that lost its disk may forget that it
-# owes a recovery.
+# Two seeds of 32+128 in a row. Seed 3 fails if a member that lost its disk may
+# forget that it owes a recovery.
 tests_fuzzy_cluster_late_membership_SOURCES = $(tests_fuzzy_cluster_SOURCES)
 tests_fuzzy_cluster_late_membership_CPPFLAGS = $(AM_CPPFLAGS) \
   -DCLUSTER_DEFAULT_SEED=3 -DCLUSTER_DEFAULT_COUNT=2 \
