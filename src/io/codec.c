@@ -1928,7 +1928,8 @@ static int check_transaction(const struct vsr_store *transaction)
 /* The shape a change's descriptor must have for its type: single-object
  * changes carry exactly one object, TRUNCATE and TRIM none, APPEND and
  * CLIENTS a nonempty array. */
-static bool change_shape(uint32_t type, uint32_t count, bool present)
+static bool change_shape(uint32_t type, uint32_t count, uint64_t first,
+                         bool present)
 {
     switch (type) {
     case VSR_STORE_APPEND:
@@ -1939,9 +1940,10 @@ static bool change_shape(uint32_t type, uint32_t count, bool present)
         return count == 0 && !present;
     case VSR_STORE_HARD_STATE:
     case VSR_STORE_PUBLISH_CHECKPOINT:
-    case VSR_STORE_RESTORE_CHECKPOINT:
     case VSR_STORE_IDENTITY:
         return count == 1 && present;
+    case VSR_STORE_RESTORE_CHECKPOINT:
+        return first == 0 && count == (present ? 1u : 0u);
     default:
         return false;
     }
@@ -1949,7 +1951,8 @@ static bool change_shape(uint32_t type, uint32_t count, bool present)
 
 static int walk_change(struct walker *walker, const struct vsr_change *change)
 {
-    if (!change_shape(change->type, change->count, change->data != NULL)) {
+    if (!change_shape(change->type, change->count, change->first,
+                      change->data != NULL)) {
         return VSR_EINVAL;
     }
     walker->payload = 0;
@@ -1978,8 +1981,10 @@ static int walk_change(struct walker *walker, const struct vsr_change *change)
     case VSR_STORE_HARD_STATE:
         return walk_hard_state(walker, change->data);
     case VSR_STORE_PUBLISH_CHECKPOINT:
-    case VSR_STORE_RESTORE_CHECKPOINT:
         return walk_checkpoint(walker, change->data);
+    case VSR_STORE_RESTORE_CHECKPOINT:
+        return change->count != 0 ? walk_checkpoint(walker, change->data)
+                                  : VSR_OK;
     case VSR_STORE_IDENTITY:
         return walk_identity(walker, change->data);
     default:
@@ -2203,7 +2208,8 @@ int vsr_io_codec_get_change(struct vsr_io_cursor *cursor,
     }
     /* A payload is present exactly when the descriptor has bytes: the
      * changes with data encode to at least one header. */
-    if (!change_shape(change.type, change.count, change.length != 0) ||
+    if (!change_shape(change.type, change.count, change.first,
+                      change.length != 0) ||
         change.offset < sizeof(struct vsr_io_wire_record) ||
         change.offset % VSR_IO_WIRE_ALIGN != 0 ||
         change.length % VSR_IO_WIRE_ALIGN != 0 ||

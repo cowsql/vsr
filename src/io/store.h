@@ -52,10 +52,11 @@
  *
  * Index rules:
  *   - the OP RING maps every op in [retained_begin, log_end) to its record;
- *     retained_begin is the oldest op any unreclaimed revision can still
- *     name, which RECLAIM advances; the ring holds max_entries and a STORE
- *     that would exceed it fails with FAILED (fenced, an invariant);
- *   - a version removed by TRUNCATE moves to the VERSIONS table with its
+ *     retained_begin is the ring's lower bound, which RECLAIM advances and
+ *     a rewinding RESTORE resets; the ring holds max_entries and a STORE that
+ *     would exceed it fails with FAILED (fenced, an invariant);
+ *   - a version removed by TRUNCATE or rewinding RESTORE, or replaced by an
+ *     APPEND of held entries, moves to the VERSIONS table with its
  *     validity range [appended, truncated) until RECLAIM passes it; the
  *     table holds max_entries rows too, and a STORE that needs more than
  *     are free is held (decisions/truncate-waits-for-versions);
@@ -443,7 +444,7 @@ struct vsr_io_store {
                              any revision from the sequence on media on,
                              so RECLAIM applies as far as that sequence
                              (decisions/freeing-floor). */
-    uint64_t client_base; /* Sequence of the current base file. */
+    uint64_t client_base; /* Client history covered by the current base. */
     uint64_t client_base_floor;   /* The client base as of the sequence
                                      on media: the floor's base term,
                                      while clients_sequence is above. */

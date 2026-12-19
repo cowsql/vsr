@@ -541,6 +541,21 @@ static void store_changes(void)
         vsr_operation_abort(f.v, o);
     }
 
+    /* An empty base has no checkpoint graph to claim in the slab. */
+    {
+        const struct vsr_change restore[] = {
+            {VSR_STORE_RESTORE_CHECKPOINT, 0, 0, NULL},
+            {VSR_STORE_HARD_STATE, 1, 0, &g->hard},
+        };
+        const struct vsr_store transaction = {4, restore, 2, 0};
+        struct vsr_operation *o = acquire(&f, VSR_OP_STORE);
+        const struct vsr_store *r = copy(o, &transaction);
+        CHECK(r->changes[0].type == VSR_STORE_RESTORE_CHECKPOINT &&
+              r->changes[0].count == 0 && r->changes[0].first == 0 &&
+              r->changes[0].data == NULL);
+        vsr_operation_abort(f.v, o);
+    }
+
     /* Rejected shapes leave the operation untouched and reusable. */
     struct vsr_operation *o = acquire(&f, VSR_OP_STORE);
     {

@@ -19,7 +19,8 @@
  * out-of-order submission, crash, a crash that keeps a part of what wasn't
  * synced, loss of the medium, atomic revisions and their indexes,
  * restore of a checkpoint with its suffix, a witness's restore of a
- * remote anchor, and the transactions it refuses as CORRUPT (a view,
+ * remote anchor, and a later restart's restore to a lower or empty base.
+ * It also checks the transactions the store refuses as CORRUPT (a view,
  * phase or membership regression, a role that changes once STEADY, a
  * client result that changes) without making them readable.
  */
@@ -268,6 +269,222 @@ static void test_checkpoint_restore_suffix(void)
     CHECK(mem_store_entry(store, 3, 4) == NULL);
     initialize(store);
     CHECK(mem_store_entry(store, 1, 4) == NULL);
+    mem_store_destroy(store);
+}
+
+/* The old history has committed through 4, kept an uncommitted op 5, and
+ * published a checkpoint at 2. A trim can make the old log start at 3. */
+static const struct vsr_blob empty_command = {0};
+static const struct vsr_entry old_entries[] = {
+    {1, 0, 0, {{10, 20}, 1}, VSR_REQUEST_COMMAND, 0, &empty_command},
+    {2, 0, 0, {{10, 20}, 2}, VSR_REQUEST_COMMAND, 0, &empty_command},
+    {3, 0, 0, {{10, 20}, 3}, VSR_REQUEST_COMMAND, 0, &empty_command},
+    {4, 0, 0, {{30, 40}, 1}, VSR_REQUEST_COMMAND, 0, &empty_command},
+    {5, 0, 0, {{10, 20}, 4}, VSR_REQUEST_COMMAND, 0, &empty_command}};
+static const struct vsr_client_record old_results[] = {
+    {{{10, 20}, 1}, 1, {{0}, 41, 0}}, {{{30, 40}, 1}, 4, {{0}, 44, 0}}};
+static const struct vsr_checkpoint old_anchor = {{70, 2}, 2, 0, &epoch, {0}};
+
+static struct mem_store *before_restore(bool trimmed)
+{
+    struct mem_store *store = mem_store_create();
+    const struct vsr_hard_state hard = hard_state(4);
+    const struct vsr_change append[] = {{VSR_STORE_APPEND, 5, 1, old_entries},
+                                        {VSR_STORE_HARD_STATE, 1, 0, &hard},
+                                        {VSR_STORE_CLIENTS, 2, 0, old_results}};
+    const struct vsr_store second = {2, append, 3, 0};
+    const struct vsr_change publish[] = {
+        {VSR_STORE_PUBLISH_CHECKPOINT, 1, 0, &old_anchor},
+        {VSR_STORE_TRIM, 0, 3, NULL}};
+    const struct vsr_store third = {3, publish, trimmed ? 2 : 1, 0};
+    initialize(store);
+    CHECK(mem_store_submit(store, &second) == VSR_IO_OK);
+    mem_store_checkpoint(store, &old_anchor, old_results, 1);
+    CHECK(mem_store_submit(store, &third) == VSR_IO_OK);
+    CHECK(mem_store_sync(store, 3) == VSR_IO_OK);
+    return store;
+}
+
+static void expect_latest_request(const struct mem_store *store,
+                                  uint64_t sequence, struct vsr_id id,
+                                  const struct vsr_entry *expected)
+{
+    struct mem_graph *graph = mem_graph_create();
+    const struct vsr_store_read read = {.sequence = sequence,
+                                        .client = id,
+                                        .type = VSR_LOAD_REQUEST,
+                                        .max_count = 1,
+                                        .max_bytes = 8};
+    struct vsr_loaded *loaded;
+    CHECK(mem_store_load(store, &read, graph, &loaded) == VSR_IO_OK);
+    CHECK(loaded->sequence == sequence);
+    if (expected == NULL)
+        CHECK(loaded->count == 0 && loaded->items == NULL);
+    else
+        CHECK(loaded->count == 1 && mem_entry_equal(loaded->items, expected));
+    mem_graph_destroy(graph);
+}
+
+static void test_restore_bases(void)
+{
+    /* On either side of the old start/end and on the boundaries. A
+     * checkpoint at zero and the empty base are distinct. */
+    static const struct {
+        uint64_t begin, end;
+        bool trimmed, checkpoint;
+    } cases[] = {
+        {2, 2, true, true},  {3, 6, true, true},   {4, 6, true, true},
+        {6, 6, true, true},  {7, 7, true, true},   {8, 8, true, true},
+        {1, 1, true, false}, {1, 6, false, false}, {1, 6, false, true}};
+    /* Same client, request number, and op as the first old result, but a
+     * different result; neither keeping nor merging with the old table works. */
+    const struct vsr_client_record restored = {{{10, 20}, 1}, 1, {{0}, 91, 0}};
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        const uint64_t begin = cases[i].begin;
+        const uint64_t end = cases[i].end;
+        const uint64_t base = begin - 1;
+        struct mem_store *store = before_restore(cases[i].trimmed);
+        struct mem_graph *graph = mem_graph_create();
+        const struct vsr_checkpoint checkpoint = {
+            {71, base}, base, 0, &epoch, {0}};
+        const bool has_clients = cases[i].checkpoint && base != 0;
+        struct vsr_hard_state hard = hard_state(base);
+        hard.view = VSR_VIEW_FIRST(1);
+        hard.state = VSR_HARD_RECOVERING;
+        const struct vsr_change changes[] = {
+            {VSR_STORE_RESTORE_CHECKPOINT, cases[i].checkpoint ? 1 : 0, 0,
+             cases[i].checkpoint ? &checkpoint : NULL},
+            {VSR_STORE_HARD_STATE, 1, 0, &hard}};
+        const struct vsr_store transaction = {4, changes, 2, 0};
+        if (cases[i].checkpoint)
+            mem_store_checkpoint(store, &checkpoint,
+                                 has_clients ? &restored : NULL,
+                                 has_clients ? 1 : 0);
+        CHECK(mem_store_validate(store, &transaction) == VSR_IO_OK);
+        CHECK(mem_store_readable(store) == 3 && mem_store_durable(store) == 3);
+        CHECK(mem_store_submit(store, &transaction) == VSR_IO_OK);
+
+        const struct vsr_recovered *prior = mem_store_recovered(store, 3);
+        CHECK(prior != NULL && prior->checkpoint != NULL);
+        CHECK(prior->checkpoint->id.hi == 70 && prior->checkpoint->op == 2);
+        CHECK(prior->hard.committed == 4 && prior->clients_through == 4);
+        CHECK(prior->log_begin == (cases[i].trimmed ? 3 : 1));
+        CHECK(prior->log_end == 6);
+        for (uint64_t op = prior->log_begin; op < 6; op++) {
+            const struct vsr_entry *entry = mem_store_entry(store, 3, op);
+            CHECK(entry != NULL &&
+                  mem_entry_equal(entry, &old_entries[op - 1]));
+        }
+        CHECK(mem_store_client(store, 3, client_id)->result.code == 41);
+        CHECK(mem_store_client(store, 3, old_results[1].request.client)
+                  ->result.code == 44);
+        expect_latest_request(store, 3, client_id, &old_entries[4]);
+
+        CHECK(mem_store_sync(store, 4) == VSR_IO_OK);
+        mem_store_crash(store);
+        const struct vsr_store_read recover = {.type = VSR_LOAD_RECOVERY,
+                                               .max_count = 1};
+        struct vsr_loaded *loaded;
+        CHECK(mem_store_load(store, &recover, graph, &loaded) == VSR_IO_OK);
+        CHECK(loaded->sequence == 4 && loaded->count == 1);
+        const struct vsr_recovered *saved = loaded->items;
+        CHECK(saved->log_begin == begin && saved->log_end == end);
+        CHECK(saved->hard.committed == base && saved->hard.view == hard.view);
+        CHECK(saved->hard.last_normal_view == 0);
+        CHECK((saved->checkpoint != NULL) == cases[i].checkpoint);
+        if (saved->checkpoint != NULL) {
+            CHECK(saved->checkpoint->id.hi == 71);
+            CHECK(saved->checkpoint->id.lo == base);
+            CHECK(saved->checkpoint->op == base);
+        }
+        CHECK(saved->clients_through == (has_clients ? 1 : 0));
+        const struct vsr_client_record *client =
+            mem_store_client(store, 4, client_id);
+        CHECK((client != NULL) == has_clients);
+        if (client != NULL) {
+            CHECK(client->op == 1 && client->request.number == 1);
+            CHECK(client->result.code == 91);
+        }
+        CHECK(mem_store_client(store, 4, old_results[1].request.client) ==
+              NULL);
+        for (uint64_t op = 1; op <= 8; op++) {
+            const struct vsr_entry *entry = mem_store_entry(store, 4, op);
+            if (op >= begin && op < end) {
+                CHECK(entry != NULL &&
+                      mem_entry_equal(entry, &old_entries[op - 1]));
+            } else {
+                CHECK(entry == NULL);
+            }
+        }
+        expect_latest_request(store, 4, client_id,
+                              begin < end ? &old_entries[4] : NULL);
+        expect_latest_request(store, 4, old_results[1].request.client,
+                              begin <= 4 && 4 < end ? &old_entries[3] : NULL);
+        mem_graph_destroy(graph);
+        mem_store_destroy(store);
+    }
+}
+
+static void expect_bad_restore(struct mem_store *store,
+                               const struct vsr_change *changes, uint32_t count)
+{
+    const struct vsr_store transaction = {4, changes, count, 0};
+    CHECK(mem_store_validate(store, &transaction) == VSR_IO_CORRUPT);
+    CHECK(mem_store_submit(store, &transaction) == VSR_IO_CORRUPT);
+    CHECK(mem_store_readable(store) == 3 && mem_store_durable(store) == 3);
+    CHECK(mem_store_recovered(store, 4) == NULL);
+    CHECK(mem_store_recovered(store, 3)->hard.committed == 4);
+    CHECK(mem_store_client(store, 3, client_id)->result.code == 41);
+}
+
+static void test_restore_guards(void)
+{
+    struct mem_store *store = before_restore(false);
+    struct vsr_hard_state hard = hard_state(4);
+    struct vsr_change changes[] = {
+        {VSR_STORE_RESTORE_CHECKPOINT, 1, 0, &old_anchor},
+        {VSR_STORE_HARD_STATE, 1, 0, &hard},
+        {VSR_STORE_CLIENTS, 1, 0, old_results}};
+    expect_bad_restore(store, changes, 1); /* No hard state. */
+    expect_bad_restore(store, changes, 3); /* Additional change. */
+    changes[1] = changes[0];
+    expect_bad_restore(store, changes, 2); /* Two RESTOREs, no hard state. */
+    changes[1] = (struct vsr_change){VSR_STORE_HARD_STATE, 1, 0, &hard};
+    changes[0].first = 1;
+    expect_bad_restore(store, changes, 2);
+    changes[0].first = 0;
+    changes[1].first = 1;
+    expect_bad_restore(store, changes, 2);
+    changes[1].first = 0;
+    changes[0].count = 0;
+    expect_bad_restore(store, changes, 2); /* Empty base with data. */
+    changes[0].count = 1;
+    changes[0].data = NULL;
+    expect_bad_restore(store, changes, 2); /* Missing checkpoint data. */
+    changes[0].data = &old_anchor;
+    changes[0].count = 2;
+    expect_bad_restore(store, changes, 2);
+    changes[0].count = 1;
+
+    hard.committed = 2;
+    hard.state = VSR_HARD_RECOVERING;
+    hard.view = 7;
+    expect_bad_restore(store, changes, 2); /* Greater view, same restart. */
+    hard.view = VSR_VIEW_FIRST(1) + 1;
+    hard.last_normal_view = VSR_VIEW_FIRST(1);
+    expect_bad_restore(store, changes, 2); /* Both in a nonzero restart. */
+    hard.last_normal_view = 0;
+    expect_bad_restore(store, changes + 1, 1); /* No RESTORE. */
+    hard.committed = 1;
+    expect_bad_restore(store, changes, 2); /* Commitment below the base. */
+
+    hard.committed = 2;
+    const struct vsr_change reversed[] = {changes[1], changes[0]};
+    const struct vsr_store valid = {4, reversed, 2, 0};
+    CHECK(mem_store_submit(store, &valid) == VSR_IO_OK);
+    CHECK(mem_store_recovered(store, 4)->hard.committed == 2);
+    CHECK(mem_store_recovered(store, 4)->log_begin == 3);
+    CHECK(mem_store_recovered(store, 4)->log_end == 6);
     mem_store_destroy(store);
 }
 
@@ -652,6 +869,8 @@ int main(void)
     test_transaction_frontiers();
     test_atomicity_and_indexes();
     test_checkpoint_restore_suffix();
+    test_restore_bases();
+    test_restore_guards();
     test_storage_rejects_regressions();
     test_restart_hard_state();
     test_recovery_lowers_view();

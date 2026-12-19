@@ -600,7 +600,7 @@ static bool result_copy(struct vsr_io_replica *rep,
  * A record is a 40-byte header, result bytes padded to 8 and a CRC32C of both.
  * The reader bounds the announced length by the limits (and by the bytes left
  * before the trailer when the file size is known) before it checksums anything
- * (docs/design/io/store-format.md, "Clients file"), then verifies the CRC
+ * (docs/design/io/store-clients.md, "Clients file"), then verifies the CRC
  * itself.
  * ---------------------------------------------------------------------- */
 

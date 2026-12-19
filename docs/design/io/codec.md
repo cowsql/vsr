@@ -301,7 +301,8 @@ much with them:
   descriptor's offset and length, and stamps the generation, run and
   flushed sequence that the store passes. It checks the transaction's
   shape (1 to `VSR_MAX_STORE_CHANGES` changes, each with the count and
-  data its type needs), not the limits. It returns `VSR_ELIMIT` when the
+  data its type needs, including a count-zero, payload-free RESTORE),
+  not the limits. It returns `VSR_ELIMIT` when the
   record does not fit the buffer or 32 bits.
 - `vsr_io_codec_get_record` reads a header and reports a record, a PAD, or
   the end (zero fill, a foreign magic, or too few bytes for a header). For
@@ -313,7 +314,8 @@ much with them:
   a PAD. `vsr_io_codec_check_record` checks the payload CRC over the rest
   of the record.
 - `vsr_io_codec_get_change` checks one descriptor's shape: a known type
-  with the count and presence of data that the type needs, an offset past
+  with the count and presence of data that the type needs, zero `first`
+  for RESTORE, an offset past
   the record header, and an offset and length that are multiples of 8 and
   sum within 32 bits. It does not check that the payload lies after the
   descriptors and inside the record; the store and the snapshot reader
