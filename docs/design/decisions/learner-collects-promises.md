@@ -12,7 +12,8 @@ until it is `STEADY`. A member that has moved on to a later epoch answers it wit
 NEW_EPOCH, and the learner follows (decisions/left-out-member-retires). At `STEADY` the learner persists
 `VSR_HARD_RECOVERING` and returns to `WARMING`, never `RETIRED`. A later
 RECONFIGURE admits it like a learner that joined at epoch 0. If it owed a
-quorum recovery, it still does (decisions/lost-learner-recovers-by-quorum).
+quorum recovery (decisions/lost-learner-recovers-by-quorum), it still does, and can
+settle that from then on (decisions/learner-settles-its-debt).
 
 Why:
 

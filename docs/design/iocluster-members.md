@@ -29,8 +29,8 @@ started again.
 2. **The budget holds in every configuration in force** ("Failure budget"), for
    every family's crash and damage. It is checked after every action.
 3. **No proposal is beyond its own `f`.** A RECONFIGURE is sent only while at
-   most `f` members of the group it names are down or owe a recovery, as the
-   budget counts them: "Known limits" names a debt it misses.
+   most `f` members of the group it names are down or owe a recovery, by the
+   budget's count or by what their stores record (`recovery_owed`).
 4. **The group keeps three to five members**, all full, with
    `f = (n - 1) / 2`.
 
@@ -89,7 +89,9 @@ may be held in force a little longer than it is, never shorter.
 
 In each configuration in force, at most its `f` members owe a recovery or are
 dead (`ioc_may_owe`). A member *owes a recovery* as [iocluster.md](iocluster.md)
-"Failure budget" says. A learner's debt lasts until it is `NORMAL` as a member.
+"Failure budget" says. A learner's debt ends when it is `NORMAL` as a member, or,
+under `VSR_DURABLE`, once its store says so: its latest hard state, on media, records
+no debt (decisions/learner-settles-its-debt).
 A replica that no configuration in force names may be lost at any time.
 
 With a group {1, 2, 3} whose member 3 is dead and a ready learner 4, the proposal
@@ -195,9 +197,8 @@ about.
 ## Failure handling
 
 A failed wait also prints the three configurations and the administrator's
-request. A seed that fails on a recorded defect is that record's: the ones a run
-meets are open/discovery-sources-all-retired and
-open/learner-cannot-prove-it-never-voted. A learner that is never ready breaks no
+request. A seed that fails on a recorded defect is that record's: the one a run
+meets is open/discovery-sources-all-retired. A learner that is never ready breaks no
 oracle: it is cleared in the end.
 
 ## Tests
@@ -213,10 +214,9 @@ one for each configuration in force that only that one refuses.
 
 ## Known limits
 
-- Under `VSR_DURABLE` the budget counts a learner that crashed as owing nothing
-  once its store was `READY`, though the store may hold nothing durable yet and the
-  core then has it recover from a quorum. So a proposal may name more than `f` such
-  learners (open/learner-cannot-prove-it-never-voted).
+- Under `VSR_REPLICATED` a learner that has settled counts as owing until it is
+  `NORMAL`. Its store can't tell: a surviving one may record no debt from before the
+  crash, and one that records none already isn't written again.
 - Not drawn: witnesses and role changes, an `f` below the greatest, a disjoint
   group, CHECK_EPOCH, and a group below three members. The core's scheduler draws
   them (`tests/README.md`, flag `32`).

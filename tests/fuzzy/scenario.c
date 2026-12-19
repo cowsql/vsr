@@ -248,6 +248,19 @@ static const struct epoch_record *epoch_lookup(const struct simulation *s,
     return NULL;
 }
 
+/* A learner has settled what it owed (protocol.md "Restart and persistence")
+ * once its durable store says so: a crash then loses nothing of it. */
+static bool settled(const struct simulation *s, uint32_t index,
+                    const struct vsr_status *current)
+{
+    const struct mem_store *store = mem_node_store(s->nodes[index]);
+    const struct vsr_recovered *durable =
+        mem_store_recovered(store, mem_store_durable(store));
+    return s->durability == VSR_DURABLE &&
+           current->state == VSR_STATE_WARMING && durable != NULL &&
+           durable->hard.recovery_owed == 0;
+}
+
 /* Learn memberships and recovery progress from every live node. */
 static void observe(struct simulation *s)
 {
@@ -268,6 +281,8 @@ static void observe(struct simulation *s)
         }
         if (current.state == VSR_STATE_NORMAL &&
             current.configuration->current->faults != 0)
+            s->owes[i] = false;
+        if (settled(s, i, &current))
             s->owes[i] = false;
         CHECK(current.committed >= s->committed[i]);
         s->committed[i] = current.committed;
@@ -531,7 +546,8 @@ static void submit(struct simulation *s, uint32_t index, uint32_t client)
  * votes again only after a quorum recovery (protocol.md "Restart and
  * persistence"): no store that it can trust survived, or its own group is in
  * the middle of one. A learner owes it through every epoch that doesn't name
- * it. Only reconfiguration makes this differ from unrecovered. */
+ * it, until it settles it there (see settled). Only reconfiguration makes this
+ * differ from unrecovered. */
 static bool owes_after(const struct simulation *s, uint32_t index)
 {
     const struct mem_store *store = mem_node_store(s->nodes[index]);

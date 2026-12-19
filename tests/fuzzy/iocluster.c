@@ -287,6 +287,29 @@ static bool store_ready(const struct iow_app *app)
     return app->attached && app->replica->store.state == VSR_IO_STORE_READY;
 }
 
+bool ioc_records_debt(uint32_t index)
+{
+    const struct ioc_member *m = &ioc.member[index];
+    const struct vsr_io_store *store;
+
+    if (!ioc_up(index) || !store_ready(m->app)) {
+        return false;
+    }
+    store = &m->app->replica->store;
+    return store->hard.epoch != NULL && store->hard.recovery_owed != 0;
+}
+
+/* The learner's store says that it owes nothing, on media too. Only under
+ * VSR_DURABLE does a start believe its store. */
+static bool settled(const struct iow_app *app)
+{
+    const struct vsr_io_store *store = &app->replica->store;
+
+    return ioc.durability == VSR_DURABLE && store_ready(app) &&
+           store->hard.epoch != NULL && store->hard.recovery_owed == 0 &&
+           store->durable == store->readable;
+}
+
 uint32_t ioc_index(uint64_t replica)
 {
     CHECK(replica >= 1);
@@ -338,7 +361,8 @@ static bool failed(uint32_t index)
            core_of(ioc.member[index].app).failure.code != VSR_FAILURE_NONE;
 }
 
-/* From now until a status after its next start reports it NORMAL. */
+/* From now until a status after its next start reports it NORMAL, or its store
+ * that it settled as a learner. */
 static void owe(struct ioc_member *m)
 {
     m->owes = true;
@@ -366,6 +390,16 @@ bool ioc_may_owe(uint32_t nodes)
     return true;
 }
 
+bool ioc_forgets(uint32_t index)
+{
+    const struct ioc_member *m = &ioc.member[index];
+
+    if (ioc.durability == VSR_REPLICATED) {
+        return true;
+    }
+    return store_ready(m->app) ? store_of(m->app).durable == 0 : !m->ready_once;
+}
+
 bool ioc_gone(uint32_t index)
 {
     const struct ioc_member *m = &ioc.member[index];
@@ -376,16 +410,12 @@ bool ioc_gone(uint32_t index)
 bool ioc_may_lose(uint32_t index, bool damage)
 {
     const struct ioc_member *m = &ioc.member[index];
-    bool ready;
 
     if (m->replica == VSR_NO_REPLICA || (!damage && !ioc_up(index))) {
         return false;
     }
-    ready = m->ready_once || store_ready(m->app);
-    return ioc_may_owe(damage || m->owes || ioc.durability == VSR_REPLICATED ||
-                               !ready
-                           ? 1u << index
-                           : 0);
+    return ioc_may_owe(damage || m->owes || ioc_forgets(index) ? 1u << index
+                                                               : 0);
 }
 
 void ioc_crash(uint32_t index)
@@ -401,7 +431,7 @@ void ioc_crash(uint32_t index)
         m->durable_floor =
             durable > m->durable_floor ? durable : m->durable_floor;
     }
-    if (m->owes || ioc.durability == VSR_REPLICATED || !m->ready_once) {
+    if (m->owes || ioc_forgets(index)) {
         owe(m);
     }
     for (uint32_t i = 1; i <= ioc.clients; ++i) {
@@ -506,7 +536,8 @@ bool ioc_disk_faulted(uint32_t index)
 }
 
 /* What the members show now: a store READY, a replica that failed, a
- * recovery owed that a NORMAL status after a later start ends. */
+ * recovery owed that a NORMAL status after a later start ends, or that a learner
+ * settles. */
 static void observe(void)
 {
     for (uint32_t i = 0; i < ioc.nodes; ++i) {
@@ -524,6 +555,9 @@ static void observe(void)
                    m->app->node->incarnation > m->owed_at) {
             m->owes = false;
             m->damaged = false;
+        } else if (core.state == VSR_STATE_WARMING &&
+                   m->app->node->incarnation > m->owed_at && settled(m->app)) {
+            m->owes = false;
         }
     }
 }

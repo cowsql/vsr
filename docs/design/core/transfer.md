@@ -2,7 +2,7 @@
 
 Covers: nothing; [transition.md](transition.md) covers the module's files and links this doc.
 Contract: `include/vsr.h`; docs/protocol.md "Preparation and view change", "Restart and persistence", "Checkpoints and immutable offers"; docs/vsr-api.md "Log and checkpoint transfer"
-Tests: `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/transfer_audit.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/seeded_recovery.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/view_change_minimum.c`, `tests/integration/view_change_edges.c`, `tests/regression/held_store_deadline.c`, `tests/regression/witness_recovery.c`, `tests/regression/restart_without_refill.c`, `tests/integration/full_log.c`, `tests/regression/handoff_refuses_discovery.c`, `tests/regression/donor_changes_view.c`, `tests/regression/stuck_backup_messages.c`
+Tests: `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/transfer_audit.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/seeded_recovery.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/learner_settles.c`, `tests/regression/view_change_minimum.c`, `tests/integration/view_change_edges.c`, `tests/regression/held_store_deadline.c`, `tests/regression/witness_recovery.c`, `tests/regression/restart_without_refill.c`, `tests/integration/full_log.c`, `tests/regression/handoff_refuses_discovery.c`, `tests/regression/donor_changes_view.c`, `tests/regression/stuck_backup_messages.c`
 
 ## Purpose
 
@@ -33,7 +33,7 @@ epoch (`ROUND_EPOCH`).
 | Round | Started by | Peer, then on each retry | Goal | Rebuild |
 | --- | --- | --- | --- | --- |
 | catch-up | a PREPARE or COMMIT of a higher view, past the log end (unless for lack of room, [decisions/dropped-entries-are-no-gap](../decisions/dropped-entries-are-no-gap.md)), or received outside NORMAL; a restarted backup or catch-up target | the primary, on every retry | `TARGET_CATCHUP` | no |
-| warm-up | a learner's boot, a boot with no store that cannot recover, `warm_poll`, a restarted warm-up target | the primary, then the current group's full members in turn | `TARGET_WARM` | until `warmed` |
+| warm-up | a learner's boot, a boot with no store that cannot recover, `warm_poll`, a restarted warm-up target, also one that was to settle a debt | the primary, then the current group's full members in turn | `TARGET_WARM` | until `warmed` |
 | epoch | the epoch module, a restarted epoch target | the given peer, then full members of both groups in turn | `TARGET_EPOCH` | yes |
 
 - A catch-up marks the hard state dirty, persisting a VIEW_CHANGE fence:
@@ -69,7 +69,10 @@ epoch (`ROUND_EPOCH`).
   an epoch transfer or a recovery inside a handoff reaches replay, and when
   boot restore completes. Later warm-ups do not rebuild, and fetch from
   past the learner's committed prefix. A completed warm-up leaves the
-  replica WARMING with no round.
+  replica WARMING with no round. While the learner owes a quorum recovery, every
+  other idle heartbeat starts a round that asks the whole group instead. Its warm-up
+  comes from the primary's offer and can settle the debt
+  ([recovery.md](recovery.md) "Settling a learner's debt").
 - **No store, later seed.** If the seed names an epoch above zero,
   `vsr_transition_boot_missing` starts a warm-up with
   `uninitialized_hint`. Discovery then runs without a safe hard state, and
@@ -79,7 +82,7 @@ epoch (`ROUND_EPOCH`).
   A replica started with RECOVER that is a member of that epoch then
   begins a quorum recovery there instead of transferring, and tells the epoch
   module (`vsr_epochs_discovered`), which installs the epoch. One that isn't
-  goes on warming up, still owing the recovery.
+  goes on warming up, and owes the recovery until it settles it.
 
 ### State transfer
 
