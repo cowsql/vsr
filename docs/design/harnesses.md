@@ -1,8 +1,8 @@
 # Oracles and harnesses
 
-Covers: `tests/lib/check.h`, `tests/lib/faulty_executor.c`, `tests/lib/faulty_executor.h`, `tests/lib/io_world.c`, `tests/lib/io_world.h`, `tests/lib/kv_application.c`, `tests/lib/kv_application.h`, `tests/lib/linearize.c`, `tests/lib/linearize.h`, `tests/lib/memory.c`, `tests/lib/memory.h`, `tests/lib/memory_cluster.c`, `tests/lib/memory_cluster.h`, `tests/lib/pure_executor.c`, `tests/lib/pure_executor.h`, `tests/lib/random.c`, `tests/lib/random.h`
+Covers: `tests/lib/check.h`, `tests/lib/faulty_executor.c`, `tests/lib/faulty_executor.h`, `tests/lib/history.h`, `tests/lib/io_world.c`, `tests/lib/io_world.h`, `tests/lib/kv_application.c`, `tests/lib/kv_application.h`, `tests/lib/linearize.c`, `tests/lib/linearize.h`, `tests/lib/memory.c`, `tests/lib/memory.h`, `tests/lib/memory_cluster.c`, `tests/lib/memory_cluster.h`, `tests/lib/pure_executor.c`, `tests/lib/pure_executor.h`, `tests/lib/random.c`, `tests/lib/random.h`
 Contract: `tests/README.md` (the layers, their conventions and the scheduler profiles)
-Tests: `tests/unit/memory.c`, `tests/unit/memory_watch.c`, `tests/unit/memory_cluster.c`, `tests/unit/random.c`, `tests/unit/faulty_executor.c`, `tests/integration/executor_conformance.c`, `tests/unit/engine.c`, `tests/unit/linearize.c`, `tests/integration/kv_world.c`
+Tests: `tests/unit/memory.c`, `tests/unit/memory_watch.c`, `tests/unit/memory_cluster.c`, `tests/unit/random.c`, `tests/unit/faulty_executor.c`, `tests/integration/executor_conformance.c`, `tests/unit/engine.c`, `tests/unit/linearize.c`, `tests/integration/kv_world.c`, `tests/integration/restart.c`
 
 ## Purpose
 
@@ -19,6 +19,17 @@ what each layer proves, the validation matrix and the edges.
 
 Oracles are numbered by harness so tests and comments can cite them, for
 example "oracle H4".
+
+**Histories across a restart.** A replica's history is named by its last
+normal view's restart number (`vsr_status.restart`), not by its current
+view. The number's first report fixes its survived position S and its stored
+`origin`. Every replica reporting that number must agree on both. The new
+history inherits the observations through S from numbers `origin` through
+its own; beyond that prefix the histories are independent. Shared prefixes
+also compose: reports that overlap at a position tie their histories to
+one another there. A report or a prefix observation can arrive in either
+order. The harnesses retain the histories of earlier numbers, even across
+crashes, and do not infer missing entries or results from a report alone.
 
 **In-memory host** (`tests/lib/memory_cluster.c`, over `tests/lib/memory.c`).
 H1 to H9 and H11 run inside every call that steps a core or executes or
@@ -55,7 +66,8 @@ line and condition.
   the checkpoint and client table, possibly with an empty base, and
   keeps entries only when they continue that base. Commitment goes back
   only in a RESTORE whose hard state's view carries a later restart number
-  than its last normal view. A full member publishes, restores or sends a
+  than its last normal view. An observed stored revision never goes back in
+  the number of its last normal view. A full member publishes, restores or sends a
   named CHECKPOINT only for a snapshot it holds durably, under both
   policies, and recovers only such a one. A
   snapshot whose SNAPSHOT_SYNC ended RETRY is never synced again and counts
@@ -79,19 +91,19 @@ line and condition.
   LOG or STATE_UNAVAILABLE describes exactly one retained revision of the
   sender's own store and incarnation: its range, commitment, views, epoch,
   checkpoint and every entry it carries. State chunks are contiguous.
-- **H9 Execution.** Each node applies entries in op order. Across the
-  cluster and across crashes, a request (client, number) executes at one op
-  with one result; an EXECUTED reply reports that op and result; a
-  STALE_REQUEST answers only a number below the client's latest issued one.
-- **H10 Histories.** The entries each node applied, and the committed
-  entries its store's revisions hold, agree with every other node's on
-  their common prefix and with each other; neither history is ever
-  truncated, so a replay after a crash must repeat it. Each live core's
-  status agrees with the host: applied, stored and durable positions within
-  the host's, outstanding operations and leases equal to its counts. The
-  applied positions aren't compared while a SNAPSHOT_INSTALL has run whose
-  completion the core doesn't have: it may have taken the application back
-  behind what the core still reports.
+- **H9 Execution.** Each node applies entries in op order. A request
+  (client, number) executes at one op with one result within a history and
+  at a shared-prefix position across histories. An EXECUTED reply reports
+  that op and result; a STALE_REQUEST answers only a number below the
+  client's latest issued one.
+- **H10 Histories.** Applied and committed entries agree at every position
+  observed in common within a history and in the shared prefixes across
+  histories. A crash does not erase any observation. Each live core's status
+  agrees with the host: applied, stored and durable positions within the
+  host's, outstanding operations and leases equal to its counts. The applied
+  positions aren't compared while a SNAPSHOT_INSTALL has run whose completion
+  the core doesn't have: it may have taken the application back behind what
+  the core still reports.
 - **H11 Deadlines.** Once an incarnation has consumed a TIME, a step that
   returns without `MORE` and without an event error reports a deadline
   later than the last TIME, or none. After such a step, a step whose only
@@ -102,11 +114,13 @@ line and condition.
 - **S1 No failure.** No live member latches a failure.
 - **S2 One primary.** Two NORMAL members in the same epoch and view name
   the same primary.
-- **S3 Commitment never goes back.** A member's committed position never
-  decreases within an incarnation. After a restart finishes recovery, it
-  is at least the floor recorded at the crash: the durable hard state's
-  commitment, or under the replicated policy, and after a crash that lost
-  the disk, the highest position `f + 1` other members reported committed.
+- **S3 Commitment never goes back within a history.** A member's committed
+  position never decreases within an incarnation unless its restart number
+  advances. After recovery in the crash floor's number it must still reach
+  that floor: the durable hard state's commitment, or under the replicated
+  policy, and after a crash that lost the disk, the highest position `f + 1`
+  other members of that number reported committed. Recovery must not finish
+  in an earlier number than the floor's.
 - **S4 Read fences.** A fence comes from the node that admitted its read
   and satisfies `min_op`; a linearizable one covers the commitment at
   admission and comes from the primary of its epoch and view.
@@ -123,16 +137,18 @@ line and condition.
 **I/O world** (`tests/lib/io_world.c`), as each operation arrives:
 
 - **W1 Apply order.** Each replica's APPLY batch continues at its applied
-  op plus one.
+  op plus one. INSTALL can replace the application's base. Carrying an
+  applied position into another number without installing a base requires
+  that position to be in the shared prefix.
 - **W2 One history.** Every COMMAND folds into the application's 64-bit
-  digest. For each cluster the digest after an op below 8192 is the same
-  on every replica that reaches it, at APPLY and at INSTALL; CAPTURE finds
-  the application at the checkpoint's op, and READ_READY at its fence's
-  `applied`.
-- **W3 Exactly once.** Every EXECUTED reply to one (cluster, client, number)
-  carries the same op, result code and result bytes, compared by a 64-bit
-  hash of the code and bytes. With the digest application, a result is the
-  digest at the reply's op, or empty for a control entry.
+  digest. APPLY and INSTALL agree on the digest after each observed op below
+  8192 within a history and across its shared prefixes. CAPTURE finds the
+  application at the checkpoint's op, and READ_READY at its fence's `applied`.
+- **W3 Exactly once.** An EXECUTED reply for one request carries the same op,
+  result code and result bytes, compared by a 64-bit hash of the code and
+  bytes, within a history and at a shared-prefix position across histories.
+  With the digest application, a result is the digest at the reply's op in
+  that history if known, or empty for a control entry.
 - **W4 Stream bytes.** A DATA op that breaks its stream's offset or the
   seeded pattern marks the requester's stream (`mismatch`), which the test
   checks; WRITTEN ops arrive in write order; an application's FETCH
@@ -149,11 +165,12 @@ line and condition.
   the checkpoint a full member's recovery names, find their image held,
   unless the test made it lost or damaged (`iow_image_fault`). This holds
   for the images of `iow.application` as for the digest's.
-- **W8 Answers.** Where a test asks (`iow_check_answers`), with one cluster in
-  the world: every request answered as executed is in the history at the op its
-  reply named, no request of a client is there twice or before an earlier one,
-  and every attached member has applied past the last answered op and has the
-  history's digest.
+- **W8 Answers.** Where a test asks (`iow_check_answers`), every attached
+  member has applied all requests answered as executed in its history and
+  at shared positions in other histories. Each is present at the op its
+  reply named, no client request is present twice or before an earlier one,
+  and the member has its history's digest. `iow_history_at` looks up a digest
+  by cluster, number and op, including inherited positions.
 
 **Executors** (`tests/integration/executor_conformance.c`,
 `tests/unit/faulty_executor.c`):
@@ -348,8 +365,9 @@ executor, with up to two replicas per node. A store has the fewest slots that
 an attach takes, unless the test sets `segments`. Engine, payload, replica and
 tail memory sit in anonymous mappings, two banks per node, never unmapped;
 streams, fault wrappers, the commands' pattern, and each lease's copied body
-or results in static arrays. It tracks up to eight
-clusters, 4096 reply records and eight streams per node and role.
+or results in static arrays. History tables are allocated per observed cluster
+and restart number. There are up to 4096 reply records across those histories,
+and eight streams per node and role.
 
 - *Backends.* `IOW_SIM` puts every node on one simulated world
   ([sim.md](sim.md)), with virtual time and the world's network, disk and
@@ -480,7 +498,14 @@ The harnesses have tests of their own:
   replicated group that keeps a part of its unflushed revisions: reclaimed ones,
   those of a bounded log, and one whose snapshot it has dropped since. It checks
   the store and the log's space against notes taken before, and has the member
-  recover to the others' history.
+  recover to the others' history. Two isolated durable stores pin H9 and H10:
+  the old tail may differ beyond S, but a different shared prefix, a different
+  tail within the same number or inconsistent reports are refused.
+- `tests/integration/restart.c` boots isolated simulated disks in different
+  numbers to pin W1 to W3 and W8. A retried request beyond S has another op
+  and result; shared digests and answers agree even when `origin` skips a
+  number. A changed prefix, a collision within one number and mismatched
+  survived reports are refused.
 - `tests/unit/faulty_executor.c` checks the wrapper over a two-node
   simulated world: transparency at rate zero, each fault alone, a seeded
   walk that keeps exactly-once delivery and an intact byte stream, one

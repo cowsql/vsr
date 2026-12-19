@@ -611,7 +611,7 @@ static uint32_t member_crash(struct member *m, bool empty)
 static void member_keep_history(void)
 {
     for (uint64_t op = 0; op < OPS; ++op) {
-        digests_known[op] = iow_history_at(iow_cluster(1), op, &digests[op]);
+        digests_known[op] = iow_history_at(iow_cluster(1), 0, op, &digests[op]);
     }
     digests[0] = 0; /* Genesis: no command yet. */
     digests_known[0] = true;
@@ -1302,7 +1302,7 @@ static void opener_finish(struct opener *o)
         check_healthy(o->g.apps[i]);
         CHECK(iow_app_normal(o->g.apps[i]));
     }
-    CHECK(iow_history_at(iow_cluster(3), o->app->applied_op, &digest));
+    CHECK(iow_history_at(iow_cluster(3), 0, o->app->applied_op, &digest));
     CHECK(o->app->digest == digest);
     CHECK(wire.votes > 0); /* The check of them saw some. */
     /* A quorum recovery may have replaced the checkpoint of a whole log. */
