@@ -91,8 +91,8 @@ writes: today it loses them all. Its history checks, and those of `io_world`, st
 history at a reported restart.
 - All members restart at once, and `f + 1` of them, with disks intact: the group answers again.
 - With the latest writes lost, differently on each node, all members end with the surviving
-  history of one of them. If some member never went down and all answered, no committed
-  operation is lost.
+  history of one of them. No committed operation is lost that a member
+  which never went down, and which answered, had acknowledged.
 - With `f` members restarting and all reachable, the round never starts.
 - One member is gone for good and another restarts: with the operator's word the group
   answers again.
