@@ -2,7 +2,7 @@
 
 Covers: `src/transition.c`, `src/transition.h`
 Contract: `include/vsr.h`; docs/protocol.md "Authority and quorums", "Preparation and view change", "Restart and persistence", "Epoch handoff and witnesses", "Checkpoints and immutable offers"; docs/vsr-api.md "Log and checkpoint transfer"
-Tests: `tests/unit/inline_members.c`, `tests/integration/view_change_edges.c`, `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/lifecycle.c`, `tests/integration/transfer_audit.c`, `tests/integration/epochs.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/restart_seed.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/donor_changes_view.c`, `tests/regression/view_change_minimum.c`, `tests/regression/held_store_deadline.c`, `tests/regression/late_vote.c`, `tests/regression/stranded_handoff.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/admitted_recovery.c`, `tests/regression/learner_settles.c`, `tests/regression/seeded_recovery.c`, `tests/regression/witness_recovery.c`, `tests/regression/restart_without_refill.c`, `tests/regression/called_view.c`, `tests/regression/called_catchup.c`, `tests/regression/recovery_below_view.c`, `tests/regression/commit_before_start_view.c`, `tests/regression/hard_state_continues.c`, `tests/regression/stuck_disk.c`, `tests/regression/check_epoch_in_handoff.c`, `tests/integration/full_log.c`, `tests/fuzzy/cluster.c`
+Tests: `tests/unit/inline_members.c`, `tests/integration/view_change_edges.c`, `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/lifecycle.c`, `tests/integration/transfer_audit.c`, `tests/integration/epochs.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/restart_seed.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/donor_changes_view.c`, `tests/regression/promoted_witness.c`, `tests/regression/view_change_minimum.c`, `tests/regression/held_store_deadline.c`, `tests/regression/late_vote.c`, `tests/regression/stranded_handoff.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/admitted_recovery.c`, `tests/regression/learner_settles.c`, `tests/regression/seeded_recovery.c`, `tests/regression/witness_recovery.c`, `tests/regression/restart_without_refill.c`, `tests/regression/called_view.c`, `tests/regression/called_catchup.c`, `tests/regression/recovery_below_view.c`, `tests/regression/commit_before_start_view.c`, `tests/regression/hard_state_continues.c`, `tests/regression/stuck_disk.c`, `tests/regression/check_epoch_in_handoff.c`, `tests/integration/full_log.c`, `tests/fuzzy/cluster.c`
 
 ## Purpose
 
@@ -461,7 +461,8 @@ ID. Message bodies are those of docs/vsr-api.md.
   calls `vsr_transition_hard`, consults `vsr_transition_busy` or
   `vsr_transition_installing` before a witness publishes an advertised anchor,
   and `vsr_transition_capture_allowed` before a capture for lack of room, which
-  this module waits for with `vsr_checkpoint_relief`.
+  this module waits for with `vsr_checkpoint_relief`, or for a full peer
+  (`vsr_checkpoint_ask`).
 - **Epochs** (`src/epochs.c`, [epochs.md](epochs.md)): the hooks above, and
   `vsr_epochs_apply_allowed` for an entry that stops a replay without room,
   `vsr_epochs_waiting` before a NORMAL record, `vsr_epochs_settling` before an
@@ -569,6 +570,7 @@ ID. Message bodies are those of docs/vsr-api.md.
   `donor_changes_view` (an epoch transfer from a donor in VIEW_CHANGE, its
   view until and after it ends, a crash at each step of it, and a first donor
   that dies at each step; what a catch-up, a warm-up and a recovery refuse),
+  `promoted_witness` (a promoted witness selects no checkpoint short of its log),
   `late_vote` (invariant 14:
   votes of runs that lost their state, with three and five members, and
   elections after every member has restarted),

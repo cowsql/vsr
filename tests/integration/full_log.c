@@ -95,6 +95,7 @@ static struct {
     bool paced;            /* No recovery asks again before RETRY. */
     uint64_t held;         /* Bit per operation type that doesn't complete. */
     uint32_t failures;     /* So many CAPTUREs of L end RETRY. */
+    uint32_t capturing;    /* Members whose CAPTURE doesn't end. */
     uint64_t makes[NODES]; /* Room reported once a TRIM or RESTORE is in. */
     uint64_t says[NODES];  /* What room() reported last. */
     uint32_t batch;        /* Entries an APPEND takes. */
@@ -379,7 +380,8 @@ static bool complete(uint32_t i, size_t effect)
     const struct vsr_op *op = mem_node_effect(g.nodes[i], effect);
     const bool emptied = empties(op);
     int result = VSR_IO_OK;
-    if ((g.held & (UINT64_C(1) << op->type)) != 0)
+    if ((g.held & (UINT64_C(1) << op->type)) != 0 ||
+        (op->type == VSR_OP_SNAPSHOT_CAPTURE && (g.capturing & bit(i)) != 0))
         return false;
     if (g.hold_piece != 0 && op->id == g.issued[i].piece &&
         g.issued[i].pieces == g.hold_piece) {
@@ -1116,10 +1118,12 @@ static void unheard_of(uint32_t durability, bool hinted)
 /* The source lets go of its offer after the member has applied what it holds,
  * while the CAPTURE is out, and the host finds room without it. The next round
  * goes on from the application as it is. In a handoff there is none: what the
- * member holds passes the boundary, so it installs that. */
+ * member holds passes the boundary, so it installs that. The sources, which it
+ * asked for a checkpoint too, never end theirs. */
 static void renewed(uint32_t durability, bool handoff)
 {
     open_group(NODES, durability, false, 0);
+    g.capturing = bit(P) | bit(N);
     if (handoff) {
         submit_many(50, 4);
         run(12);
@@ -1165,13 +1169,15 @@ static void renewed(uint32_t durability, bool handoff)
  * applies and captures the two entries past the boundary that it may, gives the
  * donor up, installs what it holds, and applies the CHECK_EPOCH then. If it has
  * lost its state it may not do that: it asks again until a source has a
- * checkpoint past the entry. */
+ * checkpoint past the entry. The sources take one for its request and end it
+ * last. */
 static void blocked(uint32_t durability, bool lost)
 {
     const struct vsr_check_epoch check = {1};
     tune.batch = 1; /* The application stands at the boundary once. */
     open_group(NODES, durability, false, 0);
     tune.batch = 0;
+    g.capturing = bit(P) | bit(N);
     submit_many(100, 4);
     run(12);
     g.cut = bit(L);
@@ -1212,8 +1218,8 @@ static void blocked(uint32_t durability, bool lost)
     run(20 * RETRY);
     CHECK(issued->stores == stores && issued->rounds >= rounds + 5);
     g.makes[L] = 100;
-    hint(P);
-    hint(N);
+    CHECK(issued->restores == 0 && g.issued[P].captures == 1);
+    g.capturing = 0;
     run(10 * RETRY);
     CHECK(status(L).state == VSR_STATE_NORMAL && issued->restores == 1);
     same_state(P, L);

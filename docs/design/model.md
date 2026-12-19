@@ -142,7 +142,9 @@ separate lifetimes.
 A full checkpoint binds application state, completed client records, and epoch
 metadata to one operation boundary. Only a full replica captures one: a normal
 one on a `CHECKPOINT` hint or every `checkpoint_interval` applied operations, and
-one in any state when its store has no room for another entry. A capture
+one in any state when its store has no room for another entry, or when a full member
+asks for its history and its newest checkpoint is older than the epoch's boundary
+(decisions/promoted-witness-waits-for-checkpoint). A capture
 that meets too few free resources is deferred until they return, and a failed
 capture is retried after `retry_ns`. Capture briefly fences application
 mutation; copying, transfer, and persistence proceed asynchronously afterwards.

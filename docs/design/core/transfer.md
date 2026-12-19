@@ -2,7 +2,7 @@
 
 Covers: nothing; [transition.md](transition.md) covers the module's files and links this doc.
 Contract: `include/vsr.h`; docs/protocol.md "Preparation and view change", "Restart and persistence", "Checkpoints and immutable offers"; docs/vsr-api.md "Log and checkpoint transfer"
-Tests: `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/transfer_audit.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/seeded_recovery.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/learner_settles.c`, `tests/regression/view_change_minimum.c`, `tests/integration/view_change_edges.c`, `tests/regression/held_store_deadline.c`, `tests/regression/witness_recovery.c`, `tests/regression/restart_without_refill.c`, `tests/integration/full_log.c`, `tests/regression/handoff_refuses_discovery.c`, `tests/regression/donor_changes_view.c`, `tests/regression/stuck_backup_messages.c`, `tests/regression/restart_seed.c`, `tests/regression/check_epoch_in_handoff.c`
+Tests: `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/transfer_audit.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/seeded_recovery.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/learner_settles.c`, `tests/regression/view_change_minimum.c`, `tests/integration/view_change_edges.c`, `tests/regression/held_store_deadline.c`, `tests/regression/witness_recovery.c`, `tests/regression/restart_without_refill.c`, `tests/integration/full_log.c`, `tests/regression/handoff_refuses_discovery.c`, `tests/regression/donor_changes_view.c`, `tests/regression/promoted_witness.c`, `tests/regression/stuck_backup_messages.c`, `tests/regression/restart_seed.c`, `tests/regression/check_epoch_in_handoff.c`
 
 ## Purpose
 
@@ -62,6 +62,15 @@ epoch (`ROUND_EPOCH`).
   with a lower one than its own view is dropped. It leaves its own view, which
   is 0 since it entered the epoch, until it has the whole history (see "State
   transfer").
+- A witness that the epoch makes a full member needs a donor's checkpoint for the
+  application's state, and it may have trimmed its own log up to an anchor that this
+  donor is behind. It drops an offer whose checkpoint doesn't reach the beginning of
+  its log (`offer_reaches`), and the next retry asks the next full member. An offer
+  without any checkpoint counts only if the witness has no anchor, since a full
+  member trims its log up to what it has published. No offer counts while a TRIM or
+  an anchor from before the epoch is still under way. Whoever it asks takes a
+  checkpoint that reaches (see "Offers and the fetch server")
+  ([decisions/promoted-witness-waits-for-checkpoint](../decisions/promoted-witness-waits-for-checkpoint.md)).
 - **Warming.** A learner is WARMING. `warm_poll` starts a warm-up discovery
   once a heartbeat while it is idle, its hard state safe, and no boot
   restore runs. Until `warmed` is set a warm-up rebuilds: it installs a
@@ -98,7 +107,9 @@ It belongs to no round, and no round's end touches it. The answer it is after is
 NEW_EPOCH of a member in a later epoch, which the epoch module takes from any member of
 the seed ([epochs.md](epochs.md) invariant 1). A member of the replica's own epoch
 answers with an offer instead. The question's nonce is kept nowhere, so that offer
-matches neither a discovery nor a target and is dropped.
+matches neither a discovery nor a target and is dropped. To that member the question is
+a discovery like any other, so it may take a checkpoint for a full member that asks
+([checkpoint.md](checkpoint.md) "Capture").
 
 ### State transfer
 
@@ -152,7 +163,7 @@ known by its op, view and epoch, whatever epoch the replica is in now
   committed position replaces an older or absent selected one.
 - In an epoch transfer or a recovery, a replica that is a full member of
   the current group adopts as a full member, so a promoted witness rebuilds
-  application state.
+  application state. What it selected reaches its log, so the RESTORE leaves no gap.
 
 The phase waits while a STEADY record isn't taken into memory
 (`vsr_epochs_settling`): the role that the adoption would leave the replica in is
@@ -329,8 +340,10 @@ The fetch server (`receive_fetch`, `server_poll`):
    nonce) is dropped. With no free slot, or no offer to give, the request is
    consumed and dropped; the fetching replica asks again after `retry_ns`
    ([decisions/messages-dropped-not-refused](../decisions/messages-dropped-not-refused.md)).
-2. A RECOVERING replica drops discovery requests. A discovery gets the
-   current offer. A range request gets its named revision if live and the
+2. A discovery from a peer that the group names full may make this replica take a
+   checkpoint (`vsr_checkpoint_ask`, [checkpoint.md](checkpoint.md) "Capture"). It
+   gets the current offer at once all the same, and a later one brings the new
+   checkpoint. A RECOVERING replica makes no offer for a discovery. A range request gets its named revision if live and the
    range lies inside it; otherwise STATE_UNAVAILABLE with the current offer.
 3. A nonempty range is loaded from the offer's revision, bounded by the
    request's byte limit less the manifest, its entry limit, and the free
@@ -364,9 +377,10 @@ The fetch server (`receive_fetch`, `server_poll`):
   A tail it can't read doesn't move: its LOAD stays out, and the member
   stands aside
   ([decisions/stuck-disk-stands-aside](../decisions/stuck-disk-stands-aside.md)).
-- A promoted witness rebuilds from its donor's checkpoint even when its own
-  anchor is newer and its log no longer reaches back to the donor's
-  ([open/promoted-witness-restores-older-checkpoint](../open/promoted-witness-restores-older-checkpoint.md)).
+- A promoted witness whose donors are all behind its log waits for one of them to
+  take a checkpoint. A donor that lacks the memory defers it
+  ([decisions/capture-deferral-under-pressure](../decisions/capture-deferral-under-pressure.md)),
+  and the witness waits as long.
 - One target, one discovery peer and one redirect at a time; up to
   `limits.transfers` offers and server slots. A catch-up asks only the
   primary it learned; only epoch and warm-up transfers change donors.

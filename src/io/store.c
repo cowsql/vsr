@@ -2263,11 +2263,14 @@ static int32_t apply_restore(struct vsr_io_store *store, uint64_t sequence,
     if (checkpoint.op == UINT64_MAX) {
         return VSR_IO_CORRUPT;
     }
-    store->anchor = checkpoint;
     /* Entries through the checkpoint's op leave the log as by a TRIM;
      * the ring keeps them for older revisions until RECLAIM. */
     begin = checkpoint.op + 1;
     log_start(store, begin);
+    if (begin < store->log_begin) {
+        return VSR_IO_CORRUPT; /* The entries in between are gone. */
+    }
+    store->anchor = checkpoint;
     if (begin > store->log_begin) {
         store->log_begin = begin;
         if (store->log_end < begin) {

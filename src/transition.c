@@ -644,6 +644,27 @@ static bool compatible_offer(const struct vsr *v,
              vsr_membership_equal(state->epoch->previous, p->epoch.previous)));
 }
 
+/* Whether a replica can rebuild the application from an offer and then go on with
+ * the entries of its log. A witness that the group makes a full member needs a
+ * checkpoint that reaches its log, or the entries in between would be missing.
+ * Without one it would begin at genesis, so it may have no anchor of its own
+ * either: that one lets go of the log up to it. The witness passes over any other
+ * offer and asks again, and a full member that is asked takes a checkpoint that
+ * reaches (decisions/promoted-witness-waits-for-checkpoint). A TRIM or an anchor
+ * from before the epoch can still be under way, and no new one starts before the
+ * handoff ends, so the offer counts once there is none. */
+static bool offer_reaches(const struct vsr *v,
+                          const struct vsr_log_state *state)
+{
+    if (v->status.role != VSR_MEMBER_WITNESS || !full_member(v))
+        return true;
+    if (!vsr_checkpoint_settled(v))
+        return false;
+    return state->checkpoint == NULL
+               ? vsr_checkpoint_published(v, NULL) == NULL
+               : state->checkpoint->op + 1 >= vsr_protocol_const(v)->log_begin;
+}
+
 static bool same_checkpoint(const struct vsr_checkpoint *left,
                             const struct vsr_checkpoint *right)
 {
@@ -913,6 +934,8 @@ static int receive_fetch(struct vsr *v, const struct vsr_message *message)
     if (slot == VSR_INDEX_NONE)
         return VSR_OK;
     bool discovery = request->revision.sequence == 0;
+    if (discovery)
+        vsr_checkpoint_ask(v, message->from);
     /* A discovery offer endorses the sender's history as a NORMAL one in its
      * last normal view: an epoch transfer installs it and enters that view,
      * and a catch-up or a warm-up does when that is also the offered view. A
@@ -2332,6 +2355,7 @@ static void receive_discovery(struct vsr *v, const struct vsr_message *message,
         (t->uninitialized_hint
              ? vsr_membership_equal(&p->current, chunk->state.epoch->current)
              : compatible_offer(v, &chunk->state)) &&
+        offer_reaches(v, &chunk->state) &&
         chunk->state.committed >= t->committed_floor &&
         chunk->state.view == message->view &&
         chunk->state.last_normal_view == view) {
@@ -2424,7 +2448,9 @@ static void receive_recovery_response(struct vsr *v,
     }
     t->peers[sender].recovered = true;
     t->peers[sender].stored = message->number;
-    if (response->state != NULL)
+    /* An offer left out keeps the round open, and the next one of the same
+     * history can bring the checkpoint. */
+    if (response->state != NULL && offer_reaches(v, response->state))
         consider_offer(v, message->from, response->state, lease,
                        VSR_INDEX_NONE);
 }
@@ -2640,6 +2666,7 @@ int vsr_transition_event(struct vsr *v, const struct vsr_event *event,
     }
     if (message->type == VSR_MSG_RECOVERY) {
         *handled = true;
+        vsr_checkpoint_ask(v, message->from);
         if (vsr_protocol_ready(v)) {
             t->peers[sender].reply_nonce =
                 ((const struct vsr_recovery *)message->body)->nonce;

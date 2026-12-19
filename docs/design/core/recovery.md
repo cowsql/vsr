@@ -2,7 +2,7 @@
 
 Covers: nothing; [transition.md](transition.md) covers the module's files and links this doc.
 Contract: `include/vsr.h`; docs/protocol.md "Restart and persistence", "Messages from before a crash", "Epoch handoff and witnesses"
-Tests: `tests/integration/view_change_edges.c`, `tests/integration/full_log.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/admitted_recovery.c`, `tests/regression/learner_settles.c`, `tests/regression/seeded_recovery.c`, `tests/regression/witness_recovery.c`, `tests/regression/restart_without_refill.c`, `tests/regression/recovery_below_view.c`, `tests/regression/restart_seed.c`
+Tests: `tests/integration/view_change_edges.c`, `tests/integration/full_log.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/admitted_recovery.c`, `tests/regression/learner_settles.c`, `tests/regression/seeded_recovery.c`, `tests/regression/witness_recovery.c`, `tests/regression/promoted_witness.c`, `tests/regression/restart_without_refill.c`, `tests/regression/recovery_below_view.c`, `tests/regression/restart_seed.c`
 
 ## Purpose
 
@@ -44,7 +44,9 @@ entering an epoch clears it.
   after the members, from one slot (`learner_peer`), which a later learner's request
   takes over. A reply is sent
   once; a round reset drops replies not yet sent, and the requester's retry
-  asks again.
+  asks again. A RECOVERY from a peer that the group names full may also make a full
+  member take a checkpoint, whatever state it is in (`vsr_checkpoint_ask`,
+  [checkpoint.md](checkpoint.md) "Capture").
 - **Responses.** A response counts if it echoes the nonce, is from a view no
   lower than the highest told and than `last_normal_view`, carries state exactly
   when it comes from that view's primary, and its offer is compatible and in that
@@ -66,6 +68,12 @@ entering an epoch clears it.
   members' counted responses, the primary's among them, reach the
   checkpoint's op. Until then the round stays open, the retry timer asks
   every member again, and a later response replaces its sender's number.
+- **Promoted witness.** A witness that the current group names as a full member, as
+  after a restart in a handoff, counts the primary's response but doesn't consider an
+  offer whose checkpoint doesn't reach its own log (`offer_reaches`,
+  [transfer.md](transfer.md) "Discovery, catch-up and warming"). So the round stays
+  open in the same way until the primary has taken a checkpoint that does
+  ([decisions/promoted-witness-waits-for-checkpoint](../decisions/promoted-witness-waits-for-checkpoint.md)).
 
 On completion the replica clears `quorum_recovery`, and the NORMAL record it
 stores for that already says that nothing is owed. If the epoch is
