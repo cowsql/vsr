@@ -62,7 +62,8 @@ examples_witness_LDADD = $(LIBVSR)
 
 UNIT_TESTS = tests/unit/checked tests/unit/objects tests/unit/random tests/unit/memory \
   tests/unit/validate tests/unit/runtime tests/unit/reads tests/unit/memory_watch
-UNIT_TESTS += tests/unit/descriptors tests/unit/layout tests/unit/inline_members
+UNIT_TESTS += tests/unit/descriptors tests/unit/layout tests/unit/inline_members \
+  tests/unit/memory_cluster
 UNIT_TESTS += tests/unit/crc32c tests/unit/cursor tests/unit/codec \
   tests/unit/pool tests/unit/slots tests/unit/deadline tests/unit/client \
   tests/unit/uring_translate tests/unit/sim_world tests/unit/engine_tables \
@@ -139,6 +140,10 @@ tests_unit_inline_members_SOURCES = tests/unit/inline_members.c \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
 tests_unit_inline_members_LDADD = $(LIBVSR)
+tests_unit_memory_cluster_SOURCES = tests/unit/memory_cluster.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_unit_memory_cluster_LDADD = $(LIBVSR)
 tests_unit_crc32c_SOURCES = tests/unit/crc32c.c tests/lib/random.c tests/lib/random.h
 tests_unit_crc32c_LDADD = $(LIBVSR)
 tests_unit_cursor_SOURCES = tests/unit/cursor.c
