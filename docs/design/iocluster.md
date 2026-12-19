@@ -230,16 +230,18 @@ unrecovered safety state. A member *owes a recovery* from its peers:
 
 - from its crash, under `VSR_REPLICATED`;
 - in both modes, from damage drawn on it, from its replica failing, and from
-  a crash before its store was `READY` for the first time;
+  a crash before its store was `READY` for the first time or while that holds
+  nothing durable yet (`ioc_forgets`);
 
-until a status after its next start reports it `NORMAL`. At most `f`
+until a status after its next start reports it `NORMAL`, or a learner has settled it
+([iocluster-members.md](iocluster-members.md) "Failure budget"). At most `f`
 members owe a recovery at once, and successive restarts don't reset it. Under
 flag `32` that holds in each configuration in force
 ([iocluster-members.md](iocluster-members.md) "Failure budget"). So
 under `VSR_REPLICATED` at most `f` members are down or recovering at once,
 while under `VSR_DURABLE` any number of members whose disks hold their
 state may be down, the whole group included: there a member that is down
-counts only if it owes a recovery, and one whose store had been `READY`
+counts only if it owes a recovery, and one whose store holds something durable
 owes none by its crash. A fault the budget forbids is not drawn.
 
 Partitions, network faults, disk faults and kernel shortages don't count:

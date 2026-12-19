@@ -85,7 +85,8 @@ struct ioc_member {
                                crash since its last damage. */
     uint32_t owed_at;       /* Its node's incarnation when it last came to owe
                                or had damage drawn: `owes` and `damaged` end
-                               at NORMAL in a later one. */
+                               at NORMAL in a later one, and `owes` also once a
+                               learner has settled it. */
     bool recovering;        /* I3 waits for the READY of this start. */
     uint64_t epoch;         /* I11: the epoch it last reported since its last
                                start. */
@@ -217,6 +218,13 @@ void ioc_commit(void);
 void ioc_check_membership(const struct vsr_membership *seen);
 /* Whether the budget holds if the replicas of these nodes owed too. */
 bool ioc_may_owe(uint32_t nodes);
+/* Whether a crash now leaves member `index` without durable state: under
+ * VSR_REPLICATED, before its store was READY, and while nothing in it is
+ * durable yet. */
+bool ioc_forgets(uint32_t index);
+/* Whether member `index` is up and its store's latest hard state records that it
+ * owes a recovery. */
+bool ioc_records_debt(uint32_t index);
 /* Whether nobody starts the node's replica again: it is dead, or removed and
  * owes a recovery, for which no group is left. */
 bool ioc_gone(uint32_t index);

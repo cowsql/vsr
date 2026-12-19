@@ -155,7 +155,7 @@ other defaults and run under `make check` next to the profile `0` run:
   two in a row don't. If a replica that starts with RECOVER and without a store
   outside its seed doesn't owe a quorum recovery
   (`vsr_transition_boot_missing`), the schedule of seed 2403, under
-  `VSR_DURABLE`, changes, but no seed of 2381 to 2470 fails for it:
+  `VSR_DURABLE`, changes, but it passes all the same:
   `tests/regression/admitted_recovery` scripts the failure. A change that moves
   the schedules may bring an open problem into the range; then pick another one
   that passes and has a seed which that debt changes or, better, one that fails
@@ -171,7 +171,8 @@ replicated mode, or with flag `128` while it owes a quorum recovery,
 yet). With flag `32`, a replica that restarted without its state, or under flag
 `128` without its disk, member or learner, stays unavailable until it is
 `NORMAL` in a group with `f > 0`, even if it follows other epochs as a learner
-meanwhile. The configurations are the latest known membership, a pending
+meanwhile. Once its durable store records that it settled that as a learner, only
+the states above count. The configurations are the latest known membership, a pending
 proposal, and the current and (until `STEADY`) previous membership of every
 live node; the budget is the smallest `f` among them. Successive restarts do
 not reset the budget: only a finished recovery does. A removed member that lost

@@ -26,6 +26,7 @@ enum round_kind {
     ROUND_RECOVERY,
     ROUND_CATCHUP,
     ROUND_WARM,
+    ROUND_SETTLE,
     ROUND_EPOCH
 };
 enum target_goal {
@@ -111,6 +112,7 @@ struct selected_target {
     bool snapshot_started;
     bool snapshot_adopted;
     bool rebuild;
+    bool settles; /* A warm-up from what a ROUND_SETTLE selected. */
 };
 
 /* Unanswered chunk fetches after which a transfer that may choose its donor
@@ -127,6 +129,7 @@ struct vsr_transition {
     struct vsr_log_state best;
     struct vsr_nonce recovery_nonce;
     struct vsr_nonce discovery_nonce;
+    struct vsr_nonce learner_nonce; /* Of the RECOVERY of learner_peer. */
     /* What this replica's START_VIEW_CHANGE carries: drawn on entering the
      * view and, at its primary, again for each voting round. */
     struct vsr_nonce view_nonce;
@@ -139,6 +142,8 @@ struct vsr_transition {
     uint64_t election_at;
     uint64_t discovery_peer;
     uint64_t redirect_peer;
+    uint64_t learner_peer; /* A learner owed a recovery response, or 0. */
+    /* An idle learner's next round, or the end of its ROUND_SETTLE's turn. */
     uint64_t warm_at;
     uint32_t warm_cursor;
     uint32_t epoch_cursor;
@@ -169,7 +174,8 @@ struct vsr_transition {
      * store, or one kept under replicated durability, whether or not its
      * configuration names it, or it restored a member's RECOVERING record.
      * Every hard state records it (recovery_owed), and a durable store that
-     * says so sets it again. Only a completed quorum recovery clears it; until
+     * says so sets it again. A completed quorum recovery clears it, or a
+     * learner's proof that it never voted in a later epoch (ROUND_SETTLE); until
      * then each learned epoch that names the replica and has f > 0 starts that
      * recovery instead of installing one donor's history. */
     bool quorum_recovery;
@@ -572,6 +578,7 @@ static void reset_round(struct vsr *v)
     memset(t->peers, 0, sizeof(t->peers));
     t->voting = false;
     t->dvc_sent = false;
+    t->learner_peer = 0;
     t->discovery_waiting = false;
     t->pausing = false;
     t->start_pending = false;
@@ -725,6 +732,21 @@ static void begin_recovery(struct vsr *v)
     t->retry_at = v->time_set ? v->now : VSR_NO_DEADLINE;
     t->election_at = VSR_NO_DEADLINE;
     vsr_changed(v);
+}
+
+/* A learner that owes a quorum recovery asks the epoch it follows whether that
+ * epoch had ended before this run (decisions/learner-settles-its-debt). It stays
+ * WARMING and stores nothing. The round has one heartbeat, and then warm_poll
+ * goes on with the warm-up from a single member, which needs no quorum. */
+static void begin_settling(struct vsr *v)
+{
+    struct vsr_transition *t = transition(v);
+    reset_round(v);
+    if (!vsr_protocol_nonce(v, &t->recovery_nonce))
+        return;
+    t->round = ROUND_SETTLE;
+    t->retry_at = v->now;
+    t->warm_at = vsr_after(v, v->options.heartbeat_ns);
 }
 
 /* A learner is not bound to one donor: any NORMAL full member can answer
@@ -1610,6 +1632,19 @@ static bool replay_phase(struct vsr *v)
         restart_selection(v);
         return true;
     }
+    /* This replica holds to its end a history that q members answered with. If no
+     * RECONFIGURE of the epoch is in it, the epoch hadn't ended when this run
+     * began, and no earlier run voted in a later one. A committed one is found
+     * by commit notification, which enters the next epoch, still owing. The
+     * record follows: a crash before it is safe owes as before. */
+    if (target->settles) {
+        if (p->notified_commit < p->stable_commit)
+            return false;
+        if (p->proposed_boundary == 0) {
+            t->quorum_recovery = false;
+            p->hard_dirty = true;
+        }
+    }
     bool handoff = target->goal == TARGET_EPOCH ||
                    (target->goal == TARGET_RECOVERY &&
                     p->epoch.phase == VSR_EPOCH_TRANSFERRING);
@@ -1741,6 +1776,26 @@ static bool receive_chunk(struct vsr *v, const struct vsr_message *message,
     return true;
 }
 
+static bool send_recovery_response(struct vsr *v, uint64_t peer,
+                                   struct vsr_nonce nonce)
+{
+    struct vsr_transition *t = transition(v);
+    struct vsr_recovery recovery = {nonce, NULL};
+    uint32_t lease = VSR_INDEX_NONE;
+    uint32_t index = VSR_INDEX_NONE;
+    uint64_t number = vsr_protocol(v)->stable_end - 1;
+    if (v->status.primary == v->options.replica) {
+        index = offer_current(v);
+        if (index == VSR_INDEX_NONE)
+            return false;
+        recovery.state = &t->offers[index].state;
+        lease = t->offers[index].lease;
+        number = recovery.state->log_end - 1;
+    }
+    return send_offer(v, peer, VSR_MSG_RECOVERY_RESPONSE, number, &recovery,
+                      &lease, 1, index);
+}
+
 static bool recover_response_poll(struct vsr *v)
 {
     struct vsr_protocol *p = vsr_protocol(v);
@@ -1751,25 +1806,17 @@ static bool recover_response_poll(struct vsr *v)
         struct round_peer *peer = &t->peers[i];
         if (!peer->reply_pending || i == p->self)
             continue;
-        struct vsr_recovery recovery = {peer->reply_nonce, NULL};
-        uint32_t lease = VSR_INDEX_NONE;
-        uint32_t index = VSR_INDEX_NONE;
-        uint64_t number = p->stable_end - 1;
-        if (v->status.primary == v->options.replica) {
-            index = offer_current(v);
-            if (index == VSR_INDEX_NONE)
-                return false;
-            recovery.state = &t->offers[index].state;
-            lease = t->offers[index].lease;
-            number = recovery.state->log_end - 1;
-        }
-        if (!send_offer(v, p->current.members[i].id, VSR_MSG_RECOVERY_RESPONSE,
-                        number, &recovery, &lease, 1, index))
+        if (!send_recovery_response(v, p->current.members[i].id,
+                                    peer->reply_nonce))
             return false;
         peer->reply_pending = false;
         return true;
     }
-    return false;
+    if (t->learner_peer == 0 ||
+        !send_recovery_response(v, t->learner_peer, t->learner_nonce))
+        return false;
+    t->learner_peer = 0;
+    return true;
 }
 
 /* Starts a voting round. At this moment the primary holds START_VIEW_CHANGE
@@ -1895,12 +1942,22 @@ static bool prefix_held(const struct vsr *v,
     return holders > p->current.faults;
 }
 
+/* Whether a learner's ROUND_SETTLE asks: not once it has selected, nor while the
+ * descriptor of a later epoch waits for its fence. */
+static bool settling(const struct vsr *v)
+{
+    const struct vsr_transition *t = transition_const(v);
+    return t->round == ROUND_SETTLE && !t->target.active &&
+           v->status.state == VSR_STATE_WARMING;
+}
+
+/* A recovery, and a learner's round that settles one. */
 static bool recovery_poll(struct vsr *v)
 {
     struct vsr_protocol *p = vsr_protocol(v);
     struct vsr_transition *t = transition(v);
-    if (t->target.active || t->round != ROUND_RECOVERY || !hard_safe(v) ||
-        round_pauses(v))
+    if (t->target.active || (t->round != ROUND_RECOVERY && !settling(v)) ||
+        !hard_safe(v) || round_pauses(v))
         return false;
     uint32_t count = 0;
     for (uint32_t i = 0; i < p->current.count; i++)
@@ -1913,6 +1970,12 @@ static bool recovery_poll(struct vsr *v)
         t->peers[index].recovered && t->best_present &&
         t->best_source == primary && t->best.view == t->highest_view &&
         prefix_held(v, t->best.checkpoint)) {
+        if (t->round == ROUND_SETTLE) {
+            t->warm_at = VSR_NO_DEADLINE;
+            select_best(v, TARGET_WARM, !t->warmed);
+            t->target.settles = true;
+            return true;
+        }
         /* q members answered from below the stored view, so no vote cast there
          * before the crash can count any more. */
         if (t->highest_view < v->status.view) {
@@ -1986,15 +2049,24 @@ static bool warm_idle(const struct vsr *v)
            !t->target.active && !t->boot_restore;
 }
 
+/* Only a STEADY epoch can end, and only a learner outside it can settle. */
+static bool can_settle(const struct vsr *v)
+{
+    return transition_const(v)->quorum_recovery && learner(v) &&
+           vsr_protocol_const(v)->epoch.phase == VSR_EPOCH_STEADY;
+}
+
 /* Warm-up is continuous: an idle learner periodically rediscovers the
  * membership it knows and catches up to the latest committed position, or
  * is redirected to a later epoch, so the transfer at admission stays small.
  * One discovery per heartbeat, never while a transfer, an epoch handoff, or
- * a hard-state transaction is in progress. */
+ * a hard-state transaction is in progress. A learner that owes a recovery takes
+ * turns: a round that settles it, then a discovery. */
 static bool warm_poll(struct vsr *v)
 {
     struct vsr_transition *t = transition(v);
-    if (!warm_idle(v) || !v->time_set)
+    const bool idle = warm_idle(v);
+    if ((!idle && !settling(v)) || !v->time_set)
         return false;
     if (t->warm_at == VSR_NO_DEADLINE) {
         t->warm_at = vsr_after(v, v->options.heartbeat_ns);
@@ -2002,7 +2074,10 @@ static bool warm_poll(struct vsr *v)
     }
     if (!expired(v, t->warm_at) || !hard_safe(v))
         return false;
-    begin_discovery(v, v->status.primary, true);
+    if (idle && can_settle(v))
+        begin_settling(v);
+    else
+        begin_discovery(v, v->status.primary, true);
     return true;
 }
 
@@ -2020,6 +2095,8 @@ static bool round_retries(const struct vsr *v)
         return hard_safe(v) && !vsr_protocol_aside(v);
     case ROUND_RECOVERY:
         return hard_safe(v);
+    case ROUND_SETTLE:
+        return settling(v) && hard_safe(v);
     case ROUND_CATCHUP:
     case ROUND_WARM:
     case ROUND_EPOCH:
@@ -2181,9 +2258,9 @@ bool vsr_transition_poll(struct vsr *v)
     if ((expired(v, t->election_at) && round_elects(v)) ||
         (expired(v, p->election_at) && backup_elects(v)))
         return next_view(v);
-    return view_poll(v) || recovery_poll(v) || discovery_poll(v) ||
-           warm_poll(v) || start_view_poll(v) || recover_response_poll(v) ||
-           server_poll(v);
+    return view_poll(v) || warm_poll(v) || recovery_poll(v) ||
+           discovery_poll(v) || start_view_poll(v) ||
+           recover_response_poll(v) || server_poll(v);
 }
 
 /* A discovery reply that is not a chunk for a selected transfer: an offer
@@ -2254,7 +2331,9 @@ static void receive_discovery(struct vsr *v, const struct vsr_message *message,
 
 /* Every response counted in a round is from the highest view told. That may be
  * below the stored view, which this replica may have called alone, but not below
- * its last normal view, which was established. */
+ * its last normal view, which was established. A learner calls no view, so the
+ * one it has was established too. It takes only an offer that brings what it
+ * knows to be committed, as a discovery does. */
 static void receive_recovery_response(struct vsr *v,
                                       const struct vsr_message *message,
                                       uint32_t sender, uint32_t lease)
@@ -2262,9 +2341,11 @@ static void receive_recovery_response(struct vsr *v,
     struct vsr_protocol *p = vsr_protocol(v);
     struct vsr_transition *t = transition(v);
     const struct vsr_recovery *response = message->body;
-    if (t->round != ROUND_RECOVERY || t->target.active ||
+    const bool settles = settling(v);
+    if ((t->round != ROUND_RECOVERY && !settles) || t->target.active ||
         !vsr_nonce_equal(response->nonce, t->recovery_nonce) ||
-        message->view < t->highest_view || message->view < p->last_normal_view)
+        message->view < t->highest_view ||
+        message->view < (settles ? v->status.view : p->last_normal_view))
         return;
     uint64_t primary = vsr_primary(&p->current, message->view);
     if ((message->from == primary) != (response->state != NULL))
@@ -2272,7 +2353,8 @@ static void receive_recovery_response(struct vsr *v,
     if (response->state != NULL &&
         (!compatible_offer(v, response->state) ||
          response->state->view != message->view ||
-         response->state->last_normal_view != message->view))
+         response->state->last_normal_view != message->view ||
+         (settles && response->state->committed < t->committed_floor)))
         return;
     if (message->view > t->highest_view) {
         bool restart = message->view > v->status.view;
@@ -2284,7 +2366,10 @@ static void receive_recovery_response(struct vsr *v,
             v->status.primary = primary;
         }
         if (restart) {
-            begin_recovery(v);
+            if (settles)
+                begin_settling(v);
+            else
+                begin_recovery(v);
             return;
         }
     }
@@ -2489,6 +2574,17 @@ int vsr_transition_event(struct vsr *v, const struct vsr_event *event,
             receive_discovery(v, message, chunk, lease);
         return VSR_OK;
     }
+    /* An authenticated replica that the epoch doesn't name is a learner that
+     * settles what it owes. One slot suffices: it asks again until it has. */
+    if (message->type == VSR_MSG_RECOVERY && sender == VSR_INDEX_NONE) {
+        *handled = true;
+        if (vsr_protocol_ready(v)) {
+            t->learner_nonce =
+                ((const struct vsr_recovery *)message->body)->nonce;
+            t->learner_peer = message->from;
+        }
+        return VSR_OK;
+    }
     if (sender == VSR_INDEX_NONE || message->from == v->options.replica) {
         *handled = true;
         return VSR_OK;
@@ -2675,7 +2771,8 @@ uint64_t vsr_transition_deadline(const struct vsr *v)
              t->target.active && t->target.waiting &&
                  vsr_operation_available(v, VSR_OP_SEND, 0));
     earliest(&result, t->target.room_at, target_gives_up(v));
-    earliest(&result, t->warm_at, warm_idle(v) && hard_safe(v));
+    earliest(&result, t->warm_at,
+             (warm_idle(v) || settling(v)) && hard_safe(v));
     for (uint32_t i = 0; i < v->options.limits.transfers; i++) {
         const struct retained_offer *offer = &t->offers[i];
         const struct state_server *server = &t->servers[i];
