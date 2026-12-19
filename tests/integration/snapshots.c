@@ -634,7 +634,8 @@ static void image_fault_restart(struct iow_group *g, uint32_t i, int32_t status,
     CHECK(app->image_faults == 1 && app->installs == 2);
     CHECK(app->fetches_ok == (fetches ? 1u : 0u));
     CHECK(app->installed.hi == peers.hi && app->installed.lo == peers.lo);
-    CHECK(iow_history_at(app->options.core.cluster, app->applied_op, &digest));
+    CHECK(iow_history_at(app->options.core.cluster, app->status.restart,
+                         app->applied_op, &digest));
     CHECK(app->digest == digest);
 }
 

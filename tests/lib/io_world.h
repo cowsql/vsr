@@ -98,8 +98,7 @@
 #define IOW_STREAM_WRITES 64u
 #define IOW_FILE_BYTES 65536u /* 64 KiB */
 #define IOW_BATCH 64u         /* Records per iteration. */
-#define IOW_HISTORY 8192u     /* Ops tracked per cluster. */
-#define IOW_CLUSTERS 8u
+#define IOW_HISTORY 8192u     /* Ops tracked per cluster and restart number. */
 #define IOW_RULES 8u
 #define IOW_MARKS 64u
 #define IOW_HELD 256u
@@ -218,6 +217,7 @@ struct iow_app {
     /* The state machine. */
     uint64_t digest;
     uint64_t applied_op;
+    uint32_t application_restart;
     uint64_t commands; /* Executed by this incarnation. */
     const struct mem_application *application; /* iow.application at the
                                                   attach. */
@@ -408,10 +408,11 @@ struct iow_authorization {
 };
 
 struct iow_history {
-    bool used;
-    struct vsr_id cluster;
+    struct iow_history *next;
+    uint32_t restart;
     uint64_t digest[IOW_HISTORY];
     unsigned char known[IOW_HISTORY];
+    unsigned char request_known[IOW_HISTORY];
     /* The request that the first replica to apply the op executed: iow_client's
      * n, 0 for none, and its number. */
     uint64_t client[IOW_HISTORY];
@@ -424,6 +425,7 @@ struct iow_reply_record {
     uint64_t number;
     uint64_t op;
     uint64_t result; /* A hash of its code and bytes. */
+    uint32_t restart;
 };
 
 /* Sees each record event of the watched node's engine: a SUBMIT or a
@@ -489,7 +491,7 @@ struct iow_world {
     struct iow_authorization authorizations[32];
     uint32_t authorizations_count;
     /* Oracles. */
-    struct iow_history history[IOW_CLUSTERS];
+    struct iow_histories *histories;
     struct iow_reply_record replies[4096];
     uint32_t replies_count;
     struct iow_image *images;
@@ -780,13 +782,15 @@ void iow_fail_kinds(struct iow_node *n, struct iow_kinds *k, uint32_t kinds,
 /* Oracles: the digest history of every cluster, the exactly-once reply
  * table and the held images are checked as ops arrive; these check the
  * rest. */
-/* The digest a cluster's history holds at `op`; false when no replica
- * reached it. */
-bool iow_history_at(struct vsr_id cluster, uint64_t op, uint64_t *digest);
-/* For a group whose cluster is the world's only one: every request that was
- * answered as executed is in the history at the op its answer named, and no
- * request is there twice or before an earlier one of its client; every attached
- * member has applied them all, and its state is the history's. */
+/* Observations in one restart history (including its shared prefix). NULL
+ * if the number has not been reported. Borrowed until iow_close. */
+const struct iow_history *iow_history(struct vsr_id cluster, uint32_t restart);
+/* False when no replica reached this position in the history. */
+bool iow_history_at(struct vsr_id cluster, uint32_t restart, uint64_t op,
+                    uint64_t *digest);
+/* Every attached member of the group has applied all EXECUTED answers in its
+ * number and those at shared positions in other numbers. No request is in its
+ * history twice or before an earlier one, and its digest is the history's. */
 void iow_check_answers(const struct iow_group *g);
 void iow_check_idle_replica(const struct iow_app *app);
 void iow_dump_node(const struct iow_node *n);

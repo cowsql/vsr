@@ -1,3 +1,6 @@
+/* fork and waitpid under -std=c11. */
+#define _POSIX_C_SOURCE 200809L
+
 #include "config.h"
 
 #include "io/codec.h"
@@ -13,6 +16,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 /*
  * A crashed member always starts again, whatever its crash left of its files
@@ -39,6 +44,9 @@
  *   results are still there for a request that comes again.
  * - two_of_five: two members of five lose their state at once. No request that
  *   was answered is lost, even when two of the other three crash next.
+ *
+ * - restart_histories: isolated stores boot in different restart numbers.
+ *   Digests and replies agree through the reported prefix, not after it.
  *
  * The oracle for the files set aside reads the whole directory after the crash
  * and the damage, and again once the member is back: each file of the store is
@@ -164,7 +172,8 @@ static void check_even(struct iow_group *g)
         }
         CHECK(app->applied_op == primary->applied_op);
         CHECK(app->digest == primary->digest);
-        CHECK(iow_history_at(app->options.core.cluster, app->applied_op,
+        CHECK(iow_history_at(app->options.core.cluster,
+                             core_status(app).restart, app->applied_op,
                              &digest));
         CHECK(app->digest == digest);
         CHECK(app->failed_ns == 0);
@@ -1169,6 +1178,197 @@ static void test_two_of_five(void)
     }
 }
 
+/* -------------------------------------------------------------------------
+ * Restart-number oracles, without running a restart round
+ * ---------------------------------------------------------------------- */
+
+enum history_kind { KEEP_PREFIX, CHANGE_PREFIX, SAME_NUMBER, CHANGE_REPORT };
+
+struct seeded_history {
+    struct iow_app *app;
+    uint64_t through;
+};
+
+static bool history_durable(void *ctx)
+{
+    const struct seeded_history *want = ctx;
+    const struct vsr_io_store_status store = store_status(want->app);
+    CHECK(store.error == 0);
+    return store.durable == want->through;
+}
+
+static bool history_replayed(void *ctx)
+{
+    const struct seeded_history *want = ctx;
+    return iow_app_normal(want->app) && want->app->applied_op == want->through;
+}
+
+static bool history_held(void *ctx)
+{
+    const struct iow_app *app = ctx;
+    return app->held_apply != 0 && app->status.restart != 0;
+}
+
+static struct iow_app *seed_history(uint32_t node, uint32_t restart,
+                                    uint64_t survived, bool changed,
+                                    bool change_prefix, bool check_copy)
+{
+    struct iow_node *n = iow_node_open(node);
+    struct iow_app *app = iow_attach(n, 0, iow_cluster(1), 1, 1, VSR_START_NEW);
+    iow_sync_root(n);
+    wait_for(iow_app_normal, app);
+    iow_stop(app);
+
+    /* The STOPPED replica's store still handles I/O, but its core no longer
+     * steps. Write a settled revision by hand, then discard the engine and
+     * boot a real core from the disk. The two stores never talk to each other. */
+    const uint64_t view = VSR_VIEW_FIRST(restart);
+    const uint64_t end = changed ? 5 : 4;
+    const struct vsr_epoch epoch = {&app->seed, NULL, 0, VSR_EPOCH_STEADY, 0};
+    const struct vsr_hard_state hard = {.view = view,
+                                        .last_normal_view = view,
+                                        .committed = end,
+                                        .survived = survived,
+                                        .epoch = &epoch,
+                                        .state = VSR_HARD_NORMAL,
+                                        .role = VSR_MEMBER_FULL};
+    const struct vsr_span payload[] = {{"body", 4}, {"other", 5}};
+    const struct vsr_blob body[] = {{&payload[0], 4, 1, 0},
+                                    {&payload[1], 5, 1, 0}};
+    struct vsr_entry entries[5];
+    for (uint64_t op = 1; op <= end; op++) {
+        uint64_t client = op <= 3 ? 1 : (changed && op == 4 ? 3 : 2);
+        entries[op - 1] =
+            (struct vsr_entry){op,
+                               0,
+                               op > 3 && changed ? view : 0,
+                               {iow_client(client), op <= 3 ? op : 1},
+                               VSR_REQUEST_COMMAND,
+                               0,
+                               &body[change_prefix && op == 3]};
+    }
+    const struct vsr_change changes[] = {
+        {VSR_STORE_APPEND, (uint32_t)end, 1, entries},
+        {VSR_STORE_HARD_STATE, 1, 0, &hard}};
+    const struct vsr_store tx = {store_status(app).readable + 1, changes, 2, 0};
+    CHECK(vsr_io_store_store(&app->replica->store, 1, &tx) == VSR_OK);
+    CHECK(vsr_io_store_sync(&app->replica->store, 2, tx.sequence) == VSR_OK);
+    struct seeded_history want = {app, tx.sequence};
+    vsr_io_wake(n->io);
+    wait_for(history_durable, &want);
+    iow_crash(n);
+    iow_restart(n);
+    recover(app);
+    if (check_copy) {
+        app->hold_apply = true;
+        wait_for(history_held, app);
+        uint64_t before, after;
+        const struct vsr_id cluster = iow_cluster(1);
+        CHECK(app->applied_op == 0);
+        CHECK(iow_history_at(cluster, 0, 3, &before));
+        CHECK(iow_history_at(cluster, restart, 3, &after));
+        CHECK(before == after);
+        CHECK(!iow_history_at(cluster, restart, 4, &after));
+        app->hold_apply = false;
+        iow_complete_held_apply(app);
+    }
+    want.through = end;
+    wait_for(history_replayed, &want);
+    CHECK(core_status(app).restart == restart);
+    CHECK(core_status(app).survived == survived);
+    return app;
+}
+
+static void check_histories(enum history_kind kind)
+{
+    open_world(2, 90 + (uint64_t)kind, VSR_DURABLE);
+    iow.limits.batch_entries = 5;
+    const bool same = kind == SAME_NUMBER || kind == CHANGE_REPORT;
+    struct iow_group g = {.count = 2};
+    /* The prefix report can skip numbers. Number 1 is not needed to compare
+     * histories 0 and 2, since the recorded origin is 0, not 2 - 1. */
+    g.apps[0] =
+        seed_history(0, same ? 2 : 0, same ? 3 : 0, false, false, false);
+    (void)iow_request(g.apps[0], 1, 3);
+    (void)iow_request(g.apps[0], 2, 1);
+    struct answered_more want = {g.apps[0], 2};
+    wait_for(more_answers, &want);
+    g.apps[1] =
+        seed_history(1, 2, kind == CHANGE_REPORT ? 2 : 3, kind != CHANGE_REPORT,
+                     kind == CHANGE_PREFIX, kind == KEEP_PREFIX);
+    want.app = g.apps[1];
+    (void)iow_request(g.apps[1], 1, 3);
+    (void)iow_request(g.apps[1], 2, 1);
+    wait_for(more_answers, &want);
+    CHECK(iow.replies_count == 4);
+    const struct iow_reply_record *old = NULL, *later = NULL;
+    for (uint32_t i = 0; i < iow.replies_count; i++) {
+        if (iow.replies[i].client.lo == 2) {
+            if (iow.replies[i].restart == 0)
+                old = &iow.replies[i];
+            else
+                later = &iow.replies[i];
+        }
+    }
+    CHECK(old != NULL && later != NULL);
+    CHECK(old->op == 4 && later->op == 5 && old->result != later->result);
+    iow_check_answers(&g);
+
+    uint64_t before, after;
+    const struct vsr_id cluster = iow_cluster(1);
+    CHECK(iow_history_at(cluster, 0, 3, &before));
+    CHECK(iow_history_at(cluster, 2, 3, &after));
+    CHECK(before == after);
+    CHECK(iow_history_at(cluster, 0, 4, &before));
+    CHECK(iow_history_at(cluster, 2, 4, &after));
+    CHECK(before != after);
+    CHECK(!iow_history_at(cluster, 0, 5, &before));
+    CHECK(iow_history_at(cluster, 2, 5, &after));
+    iow_group_close(&g);
+    iow_close();
+}
+
+static void history_refused(enum history_kind kind, const char *why)
+{
+    int ends[2], status;
+    CHECK(pipe(ends) == 0);
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        close(ends[0]);
+        CHECK(dup2(ends[1], STDERR_FILENO) == STDERR_FILENO);
+        close(ends[1]);
+        check_histories(kind);
+        _exit(0);
+    }
+    close(ends[1]);
+    char text[1024];
+    size_t size = 0;
+    while (size < sizeof(text) - 1) {
+        const ssize_t n = read(ends[0], text + size, sizeof(text) - 1 - size);
+        CHECK(n >= 0);
+        if (n == 0)
+            break;
+        size += (size_t)n;
+    }
+    text[size] = '\0';
+    close(ends[0]);
+    CHECK(waitpid(pid, &status, 0) == pid);
+    if (!WIFSIGNALED(status) || WTERMSIG(status) != SIGABRT ||
+        strstr(text, why) == NULL) {
+        fputs(text, stderr);
+        CHECK(false);
+    }
+}
+
+static void test_restart_histories(void)
+{
+    check_histories(KEEP_PREFIX);
+    history_refused(CHANGE_PREFIX, "digest at op 3");
+    history_refused(SAME_NUMBER, "digest at op 4");
+    history_refused(CHANGE_REPORT, "known->survived == report.survived");
+}
+
 int main(void)
 {
     const char *only = getenv("IOW_TEST");
@@ -1191,6 +1391,7 @@ int main(void)
     RUN(test_donor_refuses);
     RUN(test_restarts);
     RUN(test_two_of_five);
+    RUN(test_restart_histories);
 #undef RUN
     return 0;
 }

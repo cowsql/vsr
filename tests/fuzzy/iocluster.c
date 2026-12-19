@@ -766,15 +766,7 @@ static bool answered(const uint64_t *want)
 
 const struct iow_history *ioc_history(void)
 {
-    const struct vsr_id cluster = iow_cluster(1);
-
-    for (uint32_t i = 0; i < IOW_CLUSTERS; ++i) {
-        if (iow.history[i].used && iow.history[i].cluster.hi == cluster.hi &&
-            iow.history[i].cluster.lo == cluster.lo) {
-            return &iow.history[i];
-        }
-    }
-    return NULL;
+    return iow_history(iow_cluster(1), 0);
 }
 
 /* Whether the run has a client of this index: the base's, flag 256's lanes or
@@ -843,7 +835,7 @@ static void check_history(void)
             app->applied_op >= IOW_HISTORY) {
             continue;
         }
-        if (!iow_history_at(iow_cluster(1), app->applied_op, &digest) ||
+        if (!iow_history_at(iow_cluster(1), 0, app->applied_op, &digest) ||
             digest != app->digest) {
             fprintf(stderr,
                     "I2: member %u at op %" PRIu64 " holds %" PRIx64
