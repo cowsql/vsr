@@ -458,8 +458,8 @@ completion once the replica is RETIRED.
   persist it, `vsr_protocol_history_changed`, `vsr_protocol_configuration`,
   `vsr_protocol_available_bytes`, `vsr_protocol_nonce`,
   `vsr_protocol_ready`, `vsr_protocol_cut` and `vsr_protocol_emit`, and writes the frontiers,
-  `hard_sequence`, `hard_dirty`, `identity_pending`, `proposed_boundary` and
-  `replay` directly. When it discards a log suffix it also moves each WAIT
+  `hard_sequence`, `hard_dirty`, `identity_pending`, `proposed_boundary`,
+  `replay` and `replay_through` directly. When it discards a log suffix it also moves each WAIT
   route at or beyond it to REPLY with NOT_PRIMARY. It owns boot from the
   RECOVER step (`vsr_extension_boot_loaded`, `_boot_missing`) and gates
   application with `vsr_extension_apply_ready`.

@@ -93,7 +93,8 @@ module carries it out.
 14. **Capture runs only on eligible progress.** CAPTURE is issued only on a
     full replica whose applied position has reached the current
     epoch boundary, with the application fence free, no pending results,
-    client records stored through `applied`, and the capture baseline available
+    client records stored through `applied` and none past it, and the capture
+    baseline available
     (decisions/capture-deferral-under-pressure). The replica is also NORMAL,
     or short of room where `vsr_transition_capture_allowed` lets it
     (decisions/full-log-takes-a-checkpoint).
@@ -182,8 +183,10 @@ nothing and returns false.
 ### Capture
 
 The trigger fires with the application fence free, no pending results and
-client records stored through `applied`, when a capture is due
-(`capture_due`), for one of two reasons:
+client records stored through exactly `applied`, when a capture is due
+(`capture_due`), for one of two reasons. A replica that restarted inside a handoff
+can be NORMAL with records past `applied` that its replay has yet to reach: an image
+then would hold them.
 
 - The replica is full and normal, `applied` has reached the epoch boundary, and
   `checkpoint_requested` is set (by a CHECKPOINT event; witnesses ignore the
@@ -212,7 +215,7 @@ advertisement step. Otherwise:
 `capture_poll` checks again. If no capture is due any more, because the replica
 has left NORMAL or the host has reported room, the slot is released and the
 module returns to idle, leaving `checkpoint_requested` as it was. While
-the application fence is held, results are pending or client records lag
+the application fence is held, results are pending or client records don't end at
 `applied`, it waits. If the baseline is gone it evicts one cache entry, or
 releases the slot and returns to idle. Otherwise it
 emits CAPTURE with a template (op `applied`, view `applied_view`, the

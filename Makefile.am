@@ -97,6 +97,7 @@ REGRESSION_TESTS = tests/regression/trim_resend \
   tests/regression/restart_seed \
   tests/regression/recovery_into_handoff tests/regression/view_change_minimum \
   tests/regression/lagging_reload tests/regression/load_across_epochs \
+  tests/regression/check_epoch_in_handoff \
   tests/regression/dead_backup_apply \
   tests/regression/held_store_deadline tests/regression/compare_load_order \
   tests/regression/late_vote tests/regression/recovery_before_boundary \
@@ -346,6 +347,11 @@ tests_regression_load_across_epochs_SOURCES = \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
 tests_regression_load_across_epochs_LDADD = $(LIBVSR)
+tests_regression_check_epoch_in_handoff_SOURCES = \
+  tests/regression/check_epoch_in_handoff.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_check_epoch_in_handoff_LDADD = $(LIBVSR)
 tests_regression_anchor_behind_applied_SOURCES = \
   tests/regression/anchor_behind_applied.c \
   tests/lib/memory.c tests/lib/memory.h \
@@ -542,7 +548,7 @@ tests_fuzzy_cluster_late_votes_SOURCES = $(tests_fuzzy_cluster_SOURCES)
 tests_fuzzy_cluster_late_votes_CPPFLAGS = $(AM_CPPFLAGS) \
   -DCLUSTER_DEFAULT_COUNT=16 -DCLUSTER_DEFAULT_PROFILE=128
 tests_fuzzy_cluster_late_votes_LDADD = $(LIBVSR)
-# Two seeds of 32+128 in a row that reach no open problem; some others do, 420
+# Two seeds of 32+128 in a row that reach no open problem; some others do, 40
 # among them. Seed 3 fails if a member that lost its disk may forget that it
 # owes a recovery.
 tests_fuzzy_cluster_late_membership_SOURCES = $(tests_fuzzy_cluster_SOURCES)

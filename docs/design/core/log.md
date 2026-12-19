@@ -181,10 +181,10 @@ and its log bounds restore `log_begin` and `readable_begin`, and `log_end`,
 `written_end` and `stable_end`. The machine then stays in RECOVER, and
 `vsr_extension_boot_loaded` hands the replica to the transition module, which
 restores, replays and enters a state. While the transition module sets
-`replay`, application runs although boot is not READY, and each APPLY carries
-the replay flag. `boot_complete` also has a branch that installs the
-application and replays itself, taken when `vsr_extension_boot_loaded`
-returns false; it never does
+`replay`, and then through `replay_through`, application runs although boot is not
+READY, and each APPLY carries the replay flag. `boot_complete` also has a branch
+that installs the application and replays itself, taken when
+`vsr_extension_boot_loaded` returns false; it never does
 ([open/protocol-unreachable-state](../open/protocol-unreachable-state.md)).
 An INSTALL completion clears `application_busy` and enters NORMAL; its case
 for that branch's replay is unreachable too.

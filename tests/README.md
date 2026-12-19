@@ -151,10 +151,11 @@ other defaults and run under `make check` next to the profile `0` run:
   14, under `VSR_DURABLE`, and 10, 11 and 13, under `VSR_REPLICATED`, fail.
 - `tests/fuzzy/cluster_late_membership` runs as `./tests/fuzzy/cluster 3 2
   600 quiet 160` does: flags `32` and `128`. Some seeds of that profile reach
-  open problems, 420 among them (open/check-epoch-blocks-transfer), and these
+  open problems, 40 among them (open/new-group-of-unaware-learners), and these
   two in a row don't. If a replica that starts with RECOVER and without a store
   doesn't owe a quorum recovery (`vsr_transition_boot_missing`), seed 3, under
-  `VSR_DURABLE`, fails S3. A change that moves the schedules may bring an open problem into the
+  `VSR_DURABLE`, fails S3. `tests/regression/admitted_recovery` scripts such a
+  failure. A change that moves the schedules may bring an open problem into the
   range; then pick another one that passes and still has a seed that fails so.
 - `tests/fuzzy/cluster_room` runs as `./tests/fuzzy/cluster 1 16 600 quiet 861`
   does: the flags of `cluster_extended`, `256` and `512`.
