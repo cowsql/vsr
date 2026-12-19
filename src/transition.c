@@ -282,12 +282,11 @@ static bool hard_safe(const struct vsr *v)
            p->safe_sequence >= p->hard_sequence;
 }
 
-/* The committed position a full replica must have applied before a transfer
- * or restart completes. Application beyond the boundary belongs to the new
- * epoch's full members: a removed or demoted member stops there (the epoch
- * module refuses later entries), and a donor from the new group may offer a
- * committed position past it. */
-static uint64_t applied_needed(const struct vsr *v)
+/* The last committed position a full replica may apply. Application beyond the
+ * boundary belongs to the new epoch's full members: a removed or demoted member
+ * stops there (the epoch module refuses later entries), and a donor from the
+ * new group may offer a committed position past it. */
+static uint64_t applied_limit(const struct vsr *v)
 {
     const struct vsr_protocol *p = vsr_protocol_const(v);
     uint32_t role = p->self == VSR_INDEX_NONE
@@ -307,13 +306,58 @@ static uint64_t applied_needed(const struct vsr *v)
     return p->stable_commit;
 }
 
-/* A full replica has replayed what a transfer or a restart needs, and the store
- * holds the results. */
+static bool applied_through(const struct vsr *v, uint64_t op)
+{
+    return v->status.applied >= op &&
+           vsr_protocol_const(v)->clients_stored >= op;
+}
+
+/* A full replica has replayed what a transfer or a restart needs to end, and the
+ * store holds the results: all that it may apply, but inside a handoff no more
+ * than the boundary. A CHECK_EPOCH past that can't be applied before the epoch is
+ * STEADY here, which needs the transfer or the restart to have ended. One that
+ * ends there has been notified of the rest, so that it has met a committed
+ * boundary which ends this epoch too. */
 static bool replayed(const struct vsr *v)
 {
-    return v->status.role != VSR_MEMBER_FULL ||
-           (v->status.applied >= applied_needed(v) &&
-            vsr_protocol_const(v)->clients_stored >= applied_needed(v));
+    const struct vsr_protocol *p = vsr_protocol_const(v);
+    if (v->status.role != VSR_MEMBER_FULL ||
+        applied_through(v, applied_limit(v)))
+        return true;
+    return p->epoch.phase != VSR_EPOCH_STEADY &&
+           applied_through(v, p->epoch.boundary) &&
+           p->notified_commit >= applied_limit(v);
+}
+
+/* Whether a full replica still applies committed entries. Short of
+ * applied_limit only a CHECK_EPOCH stops it, until its epoch is STEADY here. */
+static bool replays(const struct vsr *v)
+{
+    const struct vsr_protocol *p = vsr_protocol_const(v);
+    const struct vsr_log_slot *slot;
+    if (v->status.role != VSR_MEMBER_FULL ||
+        applied_through(v, applied_limit(v)))
+        return false;
+    slot = vsr_protocol_log_find(v, v->status.applied + 1);
+    return p->application_busy || p->results_pending || slot == NULL ||
+           vsr_epochs_apply_allowed(v, &slot->entry);
+}
+
+/* Whether a CHECK_EPOCH stops a full replica's application for now. */
+static bool held(const struct vsr *v)
+{
+    return v->status.role == VSR_MEMBER_FULL &&
+           !applied_through(v, applied_limit(v)) && !replays(v);
+}
+
+/* Ends the replay of a transfer or a restart. What is committed by now and not
+ * applied yet, which only a handoff leaves, is applied as a replay all the same:
+ * the replica may have applied it before. */
+static void end_replay(struct vsr *v)
+{
+    struct vsr_protocol *p = vsr_protocol(v);
+    p->replay = false;
+    p->replay_through = p->stable_commit;
 }
 
 static bool full_member(const struct vsr *v)
@@ -797,6 +841,7 @@ static bool round_pauses(struct vsr *v)
 static void end_transfer(struct vsr *v, uint32_t state)
 {
     struct vsr_transition *t = transition(v);
+    end_replay(v);
     clear_target(v);
     t->round = ROUND_NONE;
     t->rebuilt = false;
@@ -834,7 +879,6 @@ static void restart_selection(struct vsr *v)
     }
     if (goal == TARGET_EPOCH && installs_own_history(v)) {
         end_transfer(v, VSR_STATE_TRANSITIONING);
-        vsr_protocol(v)->replay = v->status.role == VSR_MEMBER_FULL;
         return;
     }
     if (goal == TARGET_EPOCH) {
@@ -1242,14 +1286,13 @@ static bool drain_phase(struct vsr *v)
 
 /* Whether a transfer that rebuilds may go back to this replica's own checkpoint
  * and log where the offer has a newer checkpoint: a RESTORE of that one drops
- * the client records above it, and the replay would store them all again. The
- * replay can't get past a CHECK_EPOCH of an epoch that isn't STEADY here, which
- * a handoff's newer checkpoint does. */
+ * the client records above it, and the replay would store them all again. Not once
+ * an earlier round has come as far as a CHECK_EPOCH that holds the application:
+ * it lacked the room to end, and only the newer checkpoint gets past that. */
 static bool keeps_history(const struct vsr *v)
 {
     return transition_const(v)->target.goal == TARGET_RECOVERY &&
-           full_member(v) && v->status.role == VSR_MEMBER_FULL &&
-           vsr_protocol_const(v)->epoch.phase == VSR_EPOCH_STEADY &&
+           full_member(v) && v->status.role == VSR_MEMBER_FULL && !held(v) &&
            vsr_checkpoint_rebuilds(v);
 }
 
@@ -1404,21 +1447,13 @@ static bool target_starves(const struct vsr *v)
            target->next >= p->written_end && vsr_protocol_short(v);
 }
 
-/* Whether a transfer that doesn't fit still applies what it has proven. Only a
- * CHECK_EPOCH stops that, until its epoch is STEADY here. */
+/* Whether a transfer that doesn't fit still applies what it has proven: every
+ * entry that it may, also past the boundary of a handoff. */
 static bool target_replays(const struct vsr *v)
 {
     const struct vsr_protocol *p = vsr_protocol_const(v);
-    const struct vsr_log_slot *slot;
-    if (v->status.role != VSR_MEMBER_FULL)
-        return false;
-    if (p->stable_commit < p->desired_commit)
-        return true;
-    if (replayed(v))
-        return false;
-    slot = vsr_protocol_log_find(v, v->status.applied + 1);
-    return p->application_busy || p->results_pending || slot == NULL ||
-           vsr_epochs_apply_allowed(v, &slot->entry);
+    return v->status.role == VSR_MEMBER_FULL &&
+           (p->stable_commit < p->desired_commit || replays(v));
 }
 
 /* Whether the wait for room ends by itself. A primary elect goes on until its
@@ -1452,7 +1487,7 @@ static bool starve(struct vsr *v)
             p->replay = true;
             return true;
         }
-        if (!p->replay && !replayed(v)) {
+        if (!p->replay && !applied_through(v, applied_limit(v))) {
             p->replay = true;
             return true;
         }
@@ -1589,9 +1624,8 @@ static bool replay_phase(struct vsr *v)
      * that could tell have left for the next epoch, and those that answered
      * settle it without this vote. Once it is, commit notification reaches it
      * and the epoch module restarts the recovery in the next epoch. A full
-     * member of the group is held above until it applies the boundary, which
-     * that notification precedes. A witness need not apply it, so it waits
-     * here. */
+     * member of the group is held above until that notification. A witness
+     * isn't, so it waits here. */
     if (target->goal == TARGET_RECOVERY && p->proposed_boundary != 0) {
         if (p->proposed_boundary <= p->stable_commit)
             return false;
@@ -1629,7 +1663,6 @@ static bool replay_phase(struct vsr *v)
             p->hard_dirty = true;
             vsr_changed(v);
         }
-        p->replay = false;
         end_transfer(v, handoff ? VSR_STATE_TRANSITIONING : VSR_STATE_WARMING);
         return true;
     }
@@ -1660,7 +1693,7 @@ static bool normal_phase(struct vsr *v)
     bool primary = target->goal == TARGET_PRIMARY;
     if (target->goal == TARGET_RECOVERY)
         t->quorum_recovery = false;
-    p->replay = false;
+    end_replay(v);
     clear_target(v);
     clear_best(v);
     offer_unreference(v, t->local_offer);
@@ -2167,7 +2200,7 @@ static bool boot_restore_poll(struct vsr *v)
         return vsr_protocol_load_log(v, p->log_end - 1, p->log_end);
     t->boot_restore = false;
     t->warmed = true;
-    p->replay = false;
+    end_replay(v);
     if (t->restore_state == VSR_HARD_NORMAL)
         vsr_protocol_normal(v);
     else if (t->restore_state == VSR_HARD_VIEW_CHANGE)
@@ -2858,13 +2891,16 @@ bool vsr_transition_apply_allowed(const struct vsr *v)
 bool vsr_transition_capture_allowed(const struct vsr *v)
 {
     const struct vsr_transition *t = transition_const(v);
+    /* Inside a handoff a replay is over before it has applied all that it may,
+     * and the checkpoint is to cover that. */
+    const bool done = replayed(v) && !replays(v);
     if (t->target.active)
         return t->target.phase == TARGET_REPLAY
-                   ? replayed(v)
+                   ? done
                    : target_starves(v) && !target_replays(v);
     if (t->boot_restore && !t->boot_snapshot_started)
         return false;
-    return v->status.state == VSR_STATE_NORMAL || replayed(v);
+    return v->status.state == VSR_STATE_NORMAL || done;
 }
 
 uint64_t vsr_transition_min_sequence(const struct vsr *v)

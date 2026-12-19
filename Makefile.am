@@ -96,6 +96,7 @@ REGRESSION_TESTS = tests/regression/trim_resend \
   tests/regression/stranded_handoff tests/regression/skipped_removal \
   tests/regression/recovery_into_handoff tests/regression/view_change_minimum \
   tests/regression/lagging_reload tests/regression/load_across_epochs \
+  tests/regression/check_epoch_in_handoff \
   tests/regression/dead_backup_apply \
   tests/regression/held_store_deadline tests/regression/compare_load_order \
   tests/regression/late_vote tests/regression/recovery_before_boundary \
@@ -345,6 +346,11 @@ tests_regression_load_across_epochs_SOURCES = \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
 tests_regression_load_across_epochs_LDADD = $(LIBVSR)
+tests_regression_check_epoch_in_handoff_SOURCES = \
+  tests/regression/check_epoch_in_handoff.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_check_epoch_in_handoff_LDADD = $(LIBVSR)
 tests_regression_anchor_behind_applied_SOURCES = \
   tests/regression/anchor_behind_applied.c \
   tests/lib/memory.c tests/lib/memory.h \
@@ -536,12 +542,12 @@ tests_fuzzy_cluster_late_votes_SOURCES = $(tests_fuzzy_cluster_SOURCES)
 tests_fuzzy_cluster_late_votes_CPPFLAGS = $(AM_CPPFLAGS) \
   -DCLUSTER_DEFAULT_COUNT=16 -DCLUSTER_DEFAULT_PROFILE=128
 tests_fuzzy_cluster_late_votes_LDADD = $(LIBVSR)
-# Two seeds of 32+128 in a row that reach no open problem; many others do, 420
-# among them. Seed 2422 fails if an admitted member that lost its disk may
-# forget that it owes a recovery.
+# Two seeds of 32+128 in a row that reach no open problem; some others do, 2389
+# among them. In seed 2403 a replica that starts without its store owes a
+# recovery, and the schedule changes if it forgets that.
 tests_fuzzy_cluster_late_membership_SOURCES = $(tests_fuzzy_cluster_SOURCES)
 tests_fuzzy_cluster_late_membership_CPPFLAGS = $(AM_CPPFLAGS) \
-  -DCLUSTER_DEFAULT_SEED=2422 -DCLUSTER_DEFAULT_COUNT=2 \
+  -DCLUSTER_DEFAULT_SEED=2403 -DCLUSTER_DEFAULT_COUNT=2 \
   -DCLUSTER_DEFAULT_PROFILE=160
 tests_fuzzy_cluster_late_membership_LDADD = $(LIBVSR)
 # 16 seeds of 1+4+8+16+64+256+512: the wider union, short of room.

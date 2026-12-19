@@ -438,8 +438,8 @@ CAPTURE supplies a checkpoint template containing the exact op, view, and epoch,
 and a readable store sequence with the matching completed client table. Return
 the same logical boundary with a fresh snapshot ID and local manifest. Capture
 must freeze both application state and that indexed client revision; it must not
-read a moving current table. The core issues it only when replay is complete and
-client records through that boundary are stored. APPLY and INSTALL cannot overlap
+read a moving current table. The core issues it only when client records through
+that boundary are stored, and none past it. APPLY and INSTALL cannot overlap
 capture. A CAPTURE or FETCH result whose op, view or epoch differs from the
 task's checkpoint, a FETCH result with another ID, or a CAPTURE ID the core
 already holds for another snapshot is consumed and fences

@@ -126,6 +126,9 @@ struct vsr_protocol {
     uint64_t clients_stored;
     uint64_t clients_sequence;
     uint64_t applied_view;
+    /* The commitment that the last transfer or restart ended with. What is
+     * applied through there belongs to its replay, though replay is off. */
+    uint64_t replay_through;
     uint64_t nonce_counter;
     uint64_t reclaim_sequence;
     uint64_t reclaimed_sequence;

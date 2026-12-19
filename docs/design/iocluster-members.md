@@ -205,8 +205,8 @@ oracle: it is cleared in the end.
 
 `make check` runs profile 36 (flags `4` and `32`) with seeds 3, 11 and 12. In each
 of them learners join, and members are added, removed, replaced, die and have
-their nodes cleared. It also runs profile 1983, every flag, with seeds 3, 11 and
-12, whose client programs follow the group through its epochs
+their nodes cleared. It also runs profile 1983, every flag, with the same seeds,
+whose client programs follow the group through its epochs
 ([iocluster.md](iocluster.md) "Clients").
 
 `ioc_members_examples` works the example of "Failure budget" without a world, and

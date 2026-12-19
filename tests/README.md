@@ -149,14 +149,17 @@ other defaults and run under `make check` next to the profile `0` run:
   quiet 128` does. If the primary of a view counts votes of earlier rounds
   (the nonce comparison in `receive_do_view_change` taken out), seeds 4 and
   14, under `VSR_DURABLE`, and 10, 11 and 13, under `VSR_REPLICATED`, fail.
-- `tests/fuzzy/cluster_late_membership` runs as `./tests/fuzzy/cluster 2422 2
-  600 quiet 160` does: flags `32` and `128`. Many seeds of that profile reach
-  open problems, 420 among them (open/check-epoch-blocks-transfer), and these
+- `tests/fuzzy/cluster_late_membership` runs as `./tests/fuzzy/cluster 2403 2
+  600 quiet 160` does: flags `32` and `128`. Some seeds of that profile reach
+  open problems, 2389 among them (open/discovery-sources-all-retired), and these
   two in a row don't. If a replica that starts with RECOVER and without a store
   outside its seed doesn't owe a quorum recovery
-  (`vsr_transition_boot_missing`), seed 2422, under `VSR_DURABLE`, fails
-  S3. A change that moves the schedules may bring an open problem into the
-  range; then pick another one that passes and still has a seed that fails so.
+  (`vsr_transition_boot_missing`), the schedule of seed 2403, under
+  `VSR_DURABLE`, changes, but it passes all the same:
+  `tests/regression/admitted_recovery` scripts the failure. A change that moves
+  the schedules may bring an open problem into the range; then pick another one
+  that passes and has a seed which that debt changes or, better, one that fails
+  S3 without it.
 - `tests/fuzzy/cluster_room` runs as `./tests/fuzzy/cluster 1 16 600 quiet 861`
   does: the flags of `cluster_extended`, `256` and `512`.
 

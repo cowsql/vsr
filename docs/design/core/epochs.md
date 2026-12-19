@@ -2,7 +2,7 @@
 
 Covers: `src/epochs.c`, `src/epochs.h`
 Contract: `include/vsr.h`; docs/design/model.md "Membership and state availability"; docs/protocol.md "Authority and quorums", "Epoch handoff and witnesses"; docs/vsr-api.md "Initialization", "Requests, replies, and reads", "Log and checkpoint transfer"
-Tests: `tests/unit/inline_members.c`, `tests/integration/epochs.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/donor_changes_view.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/next_epoch_before_steady.c`, `tests/regression/stranded_handoff.c`, `tests/regression/skipped_removal.c`, `tests/regression/fence_before_normal.c`, `tests/regression/hard_state_continues.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/admitted_recovery.c`, `tests/regression/seeded_recovery.c`, `tests/regression/demoted_before_installed.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/dead_backup_apply.c`, `tests/fuzzy/cluster.c`
+Tests: `tests/unit/inline_members.c`, `tests/integration/epochs.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/donor_changes_view.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/next_epoch_before_steady.c`, `tests/regression/stranded_handoff.c`, `tests/regression/skipped_removal.c`, `tests/regression/fence_before_normal.c`, `tests/regression/hard_state_continues.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/admitted_recovery.c`, `tests/regression/seeded_recovery.c`, `tests/regression/demoted_before_installed.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/dead_backup_apply.c`, `tests/regression/check_epoch_in_handoff.c`, `tests/fuzzy/cluster.c`
 
 ## Purpose
 
@@ -88,7 +88,9 @@ installed.
    past it.** That is a witness of the new group, or a replica that was full
    in the old group and is not full in the new one. Such a replica applies
    no entry past the boundary. A `CHECK_EPOCH` entry is applied only once
-   `vsr_epochs_ready` holds for its target.
+   `vsr_epochs_ready` holds for its target. A transfer or a restart inside a
+   handoff doesn't wait for it: it ends at the boundary
+   ([transfer.md](transfer.md) "State transfer").
 10. **`STEADY` settles the replica's role.** A replica absent from the new
     membership retires (`RETIRED`, persisted as `VSR_HARD_RETIRED`), unless
     it is a learner. A learner returns to `WARMING`, persisted as
@@ -605,6 +607,10 @@ these.
 - `tests/regression/dead_backup_apply.c`: a RECONFIGURE replaces a dead
   member, whether the SENDs to it end RETRY or never complete, and the new
   group reaches `STEADY` without it.
+- `tests/regression/check_epoch_in_handoff.c`: a member and a learner that copy
+  a log with a CHECK_EPOCH past the boundary, and a member that restarts with one
+  in phase `TRANSFERRING` or `INSTALLED`, reach `STEADY` and apply it then
+  (invariant 9).
 - `tests/fuzzy/cluster.c`: the seeded scheduler proposes RECONFIGURE and
   CHECK_EPOCH requests (`tests/fuzzy/scenario.c`) under faults, and checks
   convergence to `STEADY`.
