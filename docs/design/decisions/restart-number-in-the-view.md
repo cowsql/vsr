@@ -3,8 +3,10 @@
 Governs: `include/vsr.h`, `src/epochs.c`, `src/transition.c`, `src/protocol.c`, `src/reads.c`, `src/client/client.c`
 
 A group that restarts from what its disks kept (docs/protocol-restart.md) goes on under a
-number of its own. The number is the part of the view above bit 40. A new epoch begins in
-the first view of the number under which its boundary was committed, no longer in view 0.
+number of its own. The number is the high 24 bits of the view. On entering an epoch, a
+replica starts at count zero in the greater of its current number and the one in the
+view accompanying the descriptor. This keeps it from going back to an earlier number.
+The last normal view keeps its own number at count zero: it names the local history.
 Nothing else stores the number: whoever needs it takes it from a view with
 `VSR_VIEW_RESTART`. Only what can't hold a view names it apart: the status, a read
 barrier and the client's bookkeeping.

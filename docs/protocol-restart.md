@@ -5,6 +5,12 @@ goes on after more members than its `f` lost what ordinary recovery needs, what 
 gone then, and how that is reported. [The adapter reference](vsr-api.md) says how a host
 uses it. `n`, `f` and `q = n - f` are those of the protocol contract.
 
+The restart number and the message and storage formats described here are implemented.
+The core accepts restart orders and messages but does not yet run the round. The rules
+below for the survey and round, screening traffic by restart number, joining a later
+number, replicated flushes during a membership change and refusing reads for lost
+positions describe the full protocol; those behaviors are not yet active.
+
 ## What it is for
 
 A recovering member needs answers from `q` other members that are NORMAL. Once more than
@@ -55,9 +61,11 @@ view = restart number × 2^40 + count within it
 So it orders before the view wherever views are compared, and everything that carries a
 view carries it: each message, hard state, entry, checkpoint, offer, fence and reply.
 `VSR_VIEW_RESTART(view)` in `include/vsr.h` gives it. The primary of a view is the full
-member at `view % full_count`, as always. A new epoch begins in view
-`restart number × 2^40`, the restart number being that of the group which committed the
-boundary. A group uses at most 2^40 views in one restart number and 2^24 restart
+member at `view % full_count`, as always. On entry to a new epoch the replica takes the
+greater of its current restart number and the one in the view accompanying the epoch
+descriptor. Its view count starts at zero. Its last normal view also starts at count zero,
+but keeps its own restart number: learning an epoch does not install a history.
+A group uses at most 2^40 views in one restart number and 2^24 restart
 numbers; a member that would pass either latches `VSR_FAILURE_EXHAUSTED`.
 
 An entry is named by epoch, view and op. No restart number is ever given to two
@@ -358,7 +366,8 @@ grants it
 
 In any other case the position may be lost. The read is answered with
 `VSR_REPLY_RESTARTED` at once, and never succeeds, also after the new history has grown
-past that position. `min_op = 0` asks for nothing and is never refused.
+past that position. `min_op = 0` requires no earlier position, so a restart is never a
+reason to refuse it. The ordinary rules for granting a read still apply.
 
 A request whose outcome was unknown at the outage is retried as always. If its operation
 was lost, it executes once in the new history.
