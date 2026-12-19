@@ -19,13 +19,19 @@ goes on to `EPOCH_CATCHUP` without a transfer. While the process runs the same
 history isn't taken: `installs_own_history` in `src/transition.c` refuses it to a
 member that owes a recovery.
 
+A second way to the same state, read from the code and not tried: `epoch_peer` also
+asks the full members of the previous group. One that the epoch removed holds the
+history through the boundary and perhaps nothing after it, and took no part in what
+the epoch committed. Its whole log is then only a part of what the member voted for.
+
 What follows, read from the code: no committed entry is lost, since every quorum of
 the epoch includes the other members. But a member that leads view 0 would propose
 at positions that the others have committed, and a backup that gets a PREPARE with
 another entry at such a position fails with `VSR_FAILURE_INVARIANT`.
 
 What would close it: in `EPOCH_FENCE`, a current member that owes a recovery and
-whose group has `f = 0` starts the transfer, whatever history it has. The test
+whose group has `f = 0` starts the transfer, whatever history it has, and takes only
+another full member of the current group as its donor. The test
 crashes the member at each step of its transfer and wants the donor's whole log each
 time (`lost_member_needs_whole_log` in `tests/regression/donor_changes_view.c` cuts
 the link at each step instead).
