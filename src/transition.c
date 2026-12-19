@@ -115,8 +115,8 @@ struct selected_target {
 
 /* Unanswered chunk fetches after which a transfer that may choose its donor
  * gives the source up: a removed donor retires once the new group is ready,
- * and a crashed one may never return, while every NORMAL full member of
- * either group can serve the same committed history. */
+ * and a crashed one may never return, while other full members can serve the
+ * same committed history. */
 enum { TARGET_PATIENCE = 3 };
 
 struct vsr_transition {
@@ -702,10 +702,11 @@ static uint64_t warm_peer(struct vsr *v)
     return v->status.primary;
 }
 
-/* An epoch installation accepts any NORMAL full member of either group as
- * its donor, so it is not bound to the one that announced the epoch: a
- * donor that retired, crashed, or is itself still transferring never
- * answers, and the next retry moves on to another member. */
+/* An epoch installation takes any full member of either group that holds the
+ * boundary as its donor, changing view or not
+ * (decisions/handoff-takes-any-donors-history), so it is not bound to the one
+ * that announced the epoch: a donor that retired, crashed, or still lacks the
+ * boundary never answers, and the next retry moves on to another member. */
 static uint64_t epoch_peer(struct vsr *v)
 {
     struct vsr_protocol *p = vsr_protocol(v);
@@ -770,6 +771,34 @@ static bool round_pauses(struct vsr *v)
     return t->pausing;
 }
 
+/* The transfer is over, and the epoch module or the warm-up goes on from here. */
+static void end_transfer(struct vsr *v, uint32_t state)
+{
+    struct vsr_transition *t = transition(v);
+    clear_target(v);
+    t->round = ROUND_NONE;
+    t->rebuilt = false;
+    t->warmed = true;
+    v->status.state = state;
+}
+
+/* Whether an epoch transfer that gives its donor up leaves what the epoch module
+ * installs without one: the history through the boundary, committed and stored,
+ * in the role the epoch gives this replica. From the fetch phase on, the
+ * checkpoint is installed, and no chunk is in the store while a request is out
+ * or the transfer lacks room. A member that owes a quorum recovery may have
+ * voted in the epoch, so a part of a donor's log is not enough for it. */
+static bool installs_own_history(const struct vsr *v)
+{
+    const struct vsr_protocol *p = vsr_protocol_const(v);
+    const struct vsr_transition *t = transition_const(v);
+    return t->target.phase == TARGET_FETCH &&
+           p->stable_commit >= p->epoch.boundary &&
+           p->stable_end > p->epoch.boundary &&
+           (!full_member(v) || v->status.role == VSR_MEMBER_FULL) &&
+           (!t->quorum_recovery || p->self == VSR_INDEX_NONE);
+}
+
 /* The selected history couldn't be installed. Whatever refused it, a peer, the
  * host's FETCH, is likely to refuse again at once, so the next round waits. The
  * next view is another member's turn and doesn't. */
@@ -779,6 +808,11 @@ static void restart_selection(struct vsr *v)
     uint32_t goal = t->target.goal;
     if (goal == TARGET_PRIMARY) {
         (void)next_view(v);
+        return;
+    }
+    if (goal == TARGET_EPOCH && installs_own_history(v)) {
+        end_transfer(v, VSR_STATE_TRANSITIONING);
+        vsr_protocol(v)->replay = v->status.role == VSR_MEMBER_FULL;
         return;
     }
     if (goal == TARGET_EPOCH) {
@@ -810,13 +844,14 @@ static int receive_fetch(struct vsr *v, const struct vsr_message *message)
     if (slot == VSR_INDEX_NONE)
         return VSR_OK;
     bool discovery = request->revision.sequence == 0;
-    /* A discovery offer endorses the sender's history as a NORMAL one in the
-     * offered view: a catch-up, warm-up, or epoch transfer installs it and
-     * enters that view. A recovering replica's view and last normal view
-     * are pre-crash metadata it has not validated with a quorum, so it does
-     * not offer them, just as it answers no recovery request. A range fetch
-     * names a revision this incarnation already published; that revision's
-     * metadata and contents are fixed, so serving it endorses nothing new.
+    /* A discovery offer endorses the sender's history as a NORMAL one in its
+     * last normal view: an epoch transfer installs it and enters that view,
+     * and a catch-up or a warm-up does when that is also the offered view. A
+     * recovering replica's view and last normal view are pre-crash metadata it
+     * has not validated with a quorum, so it does not offer them, just as it
+     * answers no recovery request. A range fetch names a revision this
+     * incarnation already published; that revision's metadata and contents are
+     * fixed, so serving it endorses nothing new.
      * Liveness is unaffected: discovery targets a NORMAL primary (catch-up),
      * the NEW_EPOCH sender and then the full members of either group
      * (handoff), or the primary and then the current group's full members
@@ -1551,12 +1586,16 @@ static bool replay_phase(struct vsr *v)
          * persists NORMAL together with phase INSTALLED. */
         if (target->goal == TARGET_RECOVERY)
             t->quorum_recovery = false;
+        /* Only with the whole history does the replica stand where the donor
+         * last was NORMAL (decisions/handoff-takes-any-donors-history). */
+        if (target->goal == TARGET_EPOCH) {
+            v->status.view = target->state.last_normal_view;
+            v->status.primary = vsr_primary(&p->current, v->status.view);
+            p->hard_dirty = true;
+            vsr_changed(v);
+        }
         p->replay = false;
-        clear_target(v);
-        t->round = ROUND_NONE;
-        t->rebuilt = false;
-        t->warmed = true;
-        v->status.state = handoff ? VSR_STATE_TRANSITIONING : VSR_STATE_WARMING;
+        end_transfer(v, handoff ? VSR_STATE_TRANSITIONING : VSR_STATE_WARMING);
         return true;
     }
     target->phase = TARGET_NORMAL; /* vsr_transition_issued says the rest. */
@@ -2115,13 +2154,17 @@ bool vsr_transition_poll(struct vsr *v)
 }
 
 /* A discovery reply that is not a chunk for a selected transfer: an offer
- * from the peer this replica asked, in the view it is entering. */
+ * from the peer this replica asked, in the view it is entering. That is the
+ * view the sender is NORMAL in or, in an epoch round, was last NORMAL in, and
+ * such a round enters it only once it has the whole history. */
 static void receive_discovery(struct vsr *v, const struct vsr_message *message,
                               const struct vsr_state_chunk *chunk,
                               uint32_t lease)
 {
     struct vsr_protocol *p = vsr_protocol(v);
     struct vsr_transition *t = transition(v);
+    const bool epoch = t->round == ROUND_EPOCH;
+    const uint64_t view = epoch ? chunk->state.last_normal_view : message->view;
     if (!t->target.active && t->discovery_waiting &&
         message->from == t->discovery_peer &&
         message->type == VSR_MSG_NEW_STATE && chunk->first == 0 &&
@@ -2132,8 +2175,8 @@ static void receive_discovery(struct vsr *v, const struct vsr_message *message,
              : compatible_offer(v, &chunk->state)) &&
         chunk->state.committed >= t->committed_floor &&
         chunk->state.view == message->view &&
-        chunk->state.last_normal_view == message->view) {
-        if (message->view < v->status.view)
+        chunk->state.last_normal_view == view) {
+        if (view < v->status.view)
             return;
         if (t->uninitialized_hint) {
             bool recover = t->quorum_recovery;
@@ -2155,20 +2198,20 @@ static void receive_discovery(struct vsr *v, const struct vsr_message *message,
                 return;
             }
         }
-        v->status.view = message->view;
-        v->status.primary = vsr_primary(&p->current, message->view);
-        if (message->from != v->status.primary && t->round != ROUND_WARM &&
-            t->round != ROUND_EPOCH)
-            return;
+        if (!epoch) {
+            v->status.view = view;
+            v->status.primary = vsr_primary(&p->current, view);
+            if (message->from != v->status.primary && t->round != ROUND_WARM)
+                return;
+        }
         consider_offer(v, message->from, &chunk->state, lease, VSR_INDEX_NONE);
         /* A learner rebuilds once per incarnation; later warm-ups only
          * extend the state it already materialized. */
         select_best(v,
-                    t->round == ROUND_EPOCH  ? TARGET_EPOCH
+                    epoch                    ? TARGET_EPOCH
                     : t->round == ROUND_WARM ? TARGET_WARM
                                              : TARGET_CATCHUP,
-                    t->round == ROUND_EPOCH ||
-                        (t->round == ROUND_WARM && !t->warmed));
+                    epoch || (t->round == ROUND_WARM && !t->warmed));
         t->discovery_waiting = false;
         renew_election(v);
         if (t->round != ROUND_WARM)
@@ -2771,8 +2814,10 @@ bool vsr_transition_epoch(struct vsr *v, uint64_t peer, uint64_t boundary)
      * its own fence rather than reuse this completed transaction forever. */
     t->epoch_fence_sequence = 0;
     t->epoch_boundary = boundary;
-    if (t->committed_floor < boundary)
-        t->committed_floor = boundary;
+    /* What an earlier donor said is committed no longer counts: it may be gone,
+     * and the one left may know less. */
+    t->committed_floor = boundary;
+    raise_floor(v);
     t->discovery_peer = peer;
     t->retry_at = v->time_set ? v->now : VSR_NO_DEADLINE;
     t->election_at = VSR_NO_DEADLINE;
@@ -2870,8 +2915,8 @@ bool vsr_transition_epoch_recover(struct vsr *v)
      *
      * With f = 0 the quorum of n responses from n - 1 peers can never form,
      * and every quorum of the learned epoch is its whole membership: any
-     * NORMAL member took part in every decision this replica could have
-     * voted in, so one such member's history is authoritative and the
+     * other member took part in every decision this replica could have
+     * voted in, so one such member's whole log is authoritative and the
      * single-donor transfer is the recovery. It pays nothing for a later
      * epoch with f > 0, in which this replica may have voted too. */
     if (!t->quorum_recovery || p->self == VSR_INDEX_NONE ||

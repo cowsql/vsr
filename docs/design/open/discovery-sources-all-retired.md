@@ -15,8 +15,8 @@ all retired. The group itself is NORMAL and has sent it START_VIEW and COMMIT
 all along.
 
 Why it happens: a member that lost its state restarts with the seed it was
-started with. One that lost nothing can be as far behind: in seed 2025
-the group admits a learner that still knows only epoch 1. Either one asks only
+started with. One that lost nothing can be as far behind: the group of seed
+103 admits a learner that knows only epoch 4. Either one asks only
 the members that seed names, and takes a later epoch only from a member of
 its seed or its current membership. After a disjoint handoff, or enough
 single changes, all of them have retired, and a retired member doesn't
