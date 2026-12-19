@@ -154,15 +154,23 @@ static void destroy(struct fixture *f)
     free(f->memory);
 }
 
-static void admit(struct fixture *f, uint64_t cookie, uint32_t consistency,
-                  uint64_t minimum, uint64_t deadline)
+static void admit_at_restart(struct fixture *f, uint64_t cookie,
+                             uint32_t consistency, uint64_t minimum,
+                             uint64_t deadline, uint32_t restart)
 {
-    const struct vsr_read_barrier barrier = {minimum, deadline, consistency, 0};
+    const struct vsr_read_barrier barrier = {minimum, deadline, consistency,
+                                             restart};
     const struct vsr_event event = {VSR_EVENT_READ, 0, cookie, &barrier, 1};
     bool handled = false;
     CHECK(vsr_reads_event(&f->core, &event, VSR_INDEX_NONE, &handled) ==
           VSR_OK);
     CHECK(handled);
+}
+
+static void admit(struct fixture *f, uint64_t cookie, uint32_t consistency,
+                  uint64_t minimum, uint64_t deadline)
+{
+    admit_at_restart(f, cookie, consistency, minimum, deadline, 0);
 }
 
 static void drain(struct fixture *f)
@@ -351,6 +359,154 @@ static void noops_causal_and_deadlines(void)
     destroy(&f);
 }
 
+static void install_restart(struct fixture *f, uint32_t restart,
+                            uint64_t survived, uint32_t origin)
+{
+    f->core.status.state = VSR_STATE_NORMAL;
+    f->core.status.view = VSR_VIEW_FIRST(restart);
+    f->core.status.restart = restart;
+    f->core.status.survived = survived;
+    f->protocol.last_normal_view = f->core.status.view;
+    f->protocol.survived = survived;
+    f->protocol.origin = origin;
+    vsr_reads_normal(&f->core);
+}
+
+static void expect_reply(struct fixture *f, uint64_t cookie, uint32_t status)
+{
+    size_t before = f->count;
+    drain(f);
+    CHECK(f->count == before + 1);
+    const struct emitted *out = &f->output[before];
+    CHECK(out->operation.output.type == VSR_OP_REPLY);
+    CHECK(out->operation.output.arg == cookie && out->reply.status == status);
+}
+
+/* The report covers number 1 through op 40, neither the whole of number 1
+ * nor anything from number 0. An op reused in number 2 means nothing for
+ * those reads, even when it has already been applied. */
+static void restart_positions(uint32_t consistency)
+{
+    struct fixture f;
+    initialize(&f, 1, 0, 0, false);
+    f.protocol.log_end = f.protocol.stable_end = 102;
+    f.protocol.stable_commit = f.core.status.committed = 101;
+    f.core.status.applied = 39;
+    install_restart(&f, 2, 40, 1);
+    admit_at_restart(&f, 1, consistency, 41, VSR_NO_DEADLINE, 1);
+    expect_reply(&f, 1, VSR_REPLY_RESTARTED);
+    CHECK(f.noops == 0);
+
+    /* Allow ordinary establishment without making 40 applied yet. */
+    f.protocol.log_end = f.protocol.stable_end = 103;
+    f.protocol.stable_commit = f.core.status.committed = 102;
+    admit_at_restart(&f, 2, consistency, 40, VSR_NO_DEADLINE, 1);
+    drain(&f);
+    CHECK(f.count == 1);
+    f.core.status.applied = 40;
+    drain(&f);
+    /* A linearizable read must also wait for its committed round floor. */
+    CHECK(effects(&f, VSR_OP_READ_READY) ==
+          (consistency == VSR_READ_CAUSAL ? 1u : 0u));
+    f.core.status.applied = 102;
+    drain(&f);
+    CHECK(f.count == 2);
+    struct emitted *fence = last(&f, VSR_OP_READ_READY);
+    CHECK(fence->fence.cookie == 2);
+    finish(&f, fence, VSR_IO_OK);
+
+    admit_at_restart(&f, 3, consistency, 41, VSR_NO_DEADLINE, 1);
+    expect_reply(&f, 3, VSR_REPLY_RESTARTED);
+    admit_at_restart(&f, 4, consistency, 5, 0, 0);
+    expect_reply(&f, 4, VSR_REPLY_RESTARTED);
+
+    /* A zero minimum ignores even a future restart; a minimum in our own
+     * restart is not capped by survived. */
+    admit_at_restart(&f, 5, consistency, 0, VSR_NO_DEADLINE, 3);
+    drain(&f);
+    fence = last(&f, VSR_OP_READ_READY);
+    CHECK(fence->fence.cookie == 5);
+    finish(&f, fence, VSR_IO_OK);
+    admit_at_restart(&f, 6, consistency, 41, VSR_NO_DEADLINE, 2);
+    drain(&f);
+    fence = last(&f, VSR_OP_READ_READY);
+    CHECK(fence->fence.cookie == 6);
+    finish(&f, fence, VSR_IO_OK);
+    destroy(&f);
+}
+
+static void future_restart_and_invalidation(uint32_t consistency)
+{
+    struct fixture f;
+    initialize(&f, 1, 0, 0, false);
+    install_restart(&f, 1, 4, 0);
+    f.protocol.log_end = f.protocol.stable_end = 7;
+    f.protocol.stable_commit = f.core.status.committed = f.core.status.applied =
+        6;
+
+    /* Even with its numeric position applied, a future read can time out. */
+    admit_at_restart(&f, 1, consistency, 1, 10, 2);
+    drain(&f);
+    CHECK(f.count == 0 && vsr_reads_deadline(&f.core) == 10);
+    f.core.now = 10;
+    expect_reply(&f, 1, VSR_REPLY_TIMEOUT);
+
+    /* Leave NORMAL with both a future read and a read from our own number
+     * outstanding. Neither can fence once the later history is installed. */
+    admit_at_restart(&f, 2, consistency, 1, VSR_NO_DEADLINE, 2);
+    admit_at_restart(&f, 3, consistency, 7, VSR_NO_DEADLINE, 1);
+    drain(&f);
+    CHECK(f.count == 1);
+    f.core.status.state = VSR_STATE_RECOVERING;
+    drain(&f);
+    CHECK(f.count == 3 && effects(&f, VSR_OP_REPLY) == 3);
+    unsigned seen = 0;
+    for (size_t i = 1; i < f.count; ++i) {
+        uint64_t route = f.output[i].operation.output.arg;
+        CHECK(f.output[i].reply.status == VSR_REPLY_BUSY);
+        CHECK(route == 2 || route == 3);
+        seen |= 1u << (unsigned)route;
+    }
+    CHECK(seen == ((1u << 2) | (1u << 3)));
+    admit_at_restart(&f, 4, consistency, 5, VSR_NO_DEADLINE, 0);
+    expect_reply(&f, 4, VSR_REPLY_BUSY);
+    install_restart(&f, 2, 4, 1);
+    f.core.status.applied = 7;
+    drain(&f);
+    CHECK(f.count == 4);
+    destroy(&f);
+}
+
+/* Exercise the fence check independently of view/state invalidation by
+ * changing only the report in the unit fixture after admission. */
+static void recheck_restart_at_fence(uint32_t consistency)
+{
+    struct fixture f;
+    initialize(&f, 1, 0, 0, false);
+    install_restart(&f, 2, 5, 1);
+    f.protocol.log_end = f.protocol.stable_end = 7;
+    f.protocol.stable_commit = f.core.status.committed = f.core.status.applied =
+        6;
+    f.protocol.application_busy = true;
+    admit_at_restart(&f, 1, consistency, 5, VSR_NO_DEADLINE, 1);
+    drain(&f);
+    CHECK(f.count == 0);
+    f.protocol.survived = f.core.status.survived = 4;
+    f.protocol.application_busy = false;
+    expect_reply(&f, 1, VSR_REPLY_RESTARTED);
+    destroy(&f);
+}
+
+static void restart_does_not_override_not_primary(void)
+{
+    struct fixture f;
+    initialize(&f, 3, 1, 1, false);
+    install_restart(&f, 2, 4, 1);
+    admit_at_restart(&f, 1, VSR_READ_LINEARIZABLE, 5, VSR_NO_DEADLINE, 1);
+    expect_reply(&f, 1, VSR_REPLY_NOT_PRIMARY);
+    destroy(&f);
+}
+
 static void retry_and_view_change(void)
 {
     struct fixture f;
@@ -453,6 +609,13 @@ int main(void)
     full_membership();
     fresh_cohorts();
     noops_causal_and_deadlines();
+    restart_positions(VSR_READ_CAUSAL);
+    restart_positions(VSR_READ_LINEARIZABLE);
+    future_restart_and_invalidation(VSR_READ_CAUSAL);
+    future_restart_and_invalidation(VSR_READ_LINEARIZABLE);
+    recheck_restart_at_fence(VSR_READ_CAUSAL);
+    recheck_restart_at_fence(VSR_READ_LINEARIZABLE);
+    restart_does_not_override_not_primary();
     retry_and_view_change();
     return 0;
 }

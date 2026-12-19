@@ -331,15 +331,24 @@ can therefore complete after leadership has changed, with the read ordered
 before that change. No timeout or transport-send completion establishes a read
 quorum, and no clock lease is assumed.
 
-A barrier the replica cannot serve is answered with NOT_PRIMARY while the
-replica is NORMAL and BUSY otherwise. A pending barrier that a view change
-invalidates gets BUSY or NOT_PRIMARY, one that an epoch change invalidates
-gets NEW_EPOCH, and one whose deadline passes before READ_READY gets TIMEOUT.
+A barrier refused for the replica's role or state is answered with NOT_PRIMARY
+while the replica is NORMAL and BUSY otherwise, before checking its restart
+number. A pending barrier that a view change invalidates gets BUSY or
+NOT_PRIMARY, one that an epoch change invalidates gets NEW_EPOCH, and one
+whose deadline passes while it waits for READ_READY gets TIMEOUT. Leaving
+NORMAL to join a later restart number rejects pending barriers with BUSY.
 
 A causal barrier runs only on a NORMAL full member and waits for `min_op`.
-The caller supplies committed positions from this cluster and carries the
-returned applied position into later dependent reads. The barrier carries the
-restart number of that position as well. The core validates its range but has
-no restart-dependent read checks; it does not emit `VSR_REPLY_RESTARTED`.
+For both kinds of barrier, the caller supplies a committed position from this
+cluster and the restart number under which it was seen. Carry the applied
+position and the restart number from the fence's view into later dependent
+reads. The local number is taken from the last normal view. A zero `min_op`
+ignores the number, and a position in the local number needs no survival
+check. An earlier position needs a number at least the local report's `origin`
+and `min_op <= survived`; otherwise the replica replies `VSR_REPLY_RESTARTED`
+immediately, even if it has applied past that position. A later number waits
+like an unapplied position. The core checks the dependency at admission and
+again before emitting READ_READY. See [What clients see](protocol-restart.md#what-clients-see).
+
 Logging a read as a COMMAND remains available when the read must participate
 in duplicate suppression or update application state.

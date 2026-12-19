@@ -348,17 +348,20 @@ Every reply carries the view, and so the restart number. `vsr_status` reports th
 and the survived position; operations after that position, from before the restart, may be
 gone.
 
-A read barrier carries the restart number under which its `min_op` was seen. A replica
-grants it
+A read barrier carries the restart number under which its `min_op` was seen. After the
+usual state and role checks, a replica compares it with the number of its last normal view:
 
-- as before, if the number is its own;
-- through the survived position, if the number is an earlier one that the report covers: a
-  `min_op` at or below that position has survived;
-- not yet, if the number is later than its own: that position is still ahead of it.
+- A zero `min_op` names no dependency, so its number is ignored. A position from the
+  replica's own number is also served as usual.
+- An earlier position is served as usual only if its number is at least the local report's
+  `origin` and `min_op` is at most `survived`. Otherwise the replica replies
+  `VSR_REPLY_RESTARTED` at once, even if the new history has already applied past `min_op`.
+- A later number is still ahead, even when `min_op` is already applied in the replica's
+  history. The read waits as for an unapplied position.
 
-In any other case the position may be lost. The read is answered with
-`VSR_REPLY_RESTARTED` at once, and never succeeds, also after the new history has grown
-past that position. `min_op = 0` asks for nothing and is never refused.
+These rules apply to both causal and linearizable reads, at admission and again before
+emitting a read fence. A pending read is rejected with `VSR_REPLY_BUSY` when the replica
+leaves NORMAL to join a later number; it does not carry over to the new history.
 
 A request whose outcome was unknown at the outage is retried as always. If its operation
 was lost, it executes once in the new history.
