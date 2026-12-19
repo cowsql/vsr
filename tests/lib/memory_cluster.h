@@ -99,6 +99,19 @@ void mem_cluster_duplicate(struct mem_cluster *cluster, size_t index);
  * Returns the actions taken. Does not advance logical time. */
 size_t mem_cluster_run(struct mem_cluster *cluster, size_t budget);
 void mem_node_crash(struct mem_node *node);
+/* A crash after which the store keeps every revision through this one, which
+ * lies between its durable and its readable one, as if the medium had got that
+ * far by itself. The snapshots follow mem_node_crash's rule: the durable ones
+ * stay. It aborts on a revision outside that range, and on one that a RECLAIM
+ * freed (mem_node_keep_unflushed). */
+void mem_node_crash_keep(struct mem_node *node, uint64_t sequence);
+/* Makes a node keep, from now on and across restarts, every revision that a
+ * crash could leave, whatever a RECLAIM names, for mem_node_crash_keep. The
+ * oracles still take a reclaimed one for gone. Each revision is a whole copy of
+ * the log and the client table, and nothing but a sync bounds their number: a
+ * long run under VSR_REPLICATED grows large. A RECLAIM on a node with a bounded
+ * log syncs, so there a crash leaves nothing below the last RECLAIM. */
+void mem_node_keep_unflushed(struct mem_node *node);
 /* Flushes what a live node has written so far, though the core didn't ask for
  * it, as it never does under VSR_REPLICATED: a later crash leaves at least this
  * in its store and its snapshots. */
