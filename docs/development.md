@@ -115,7 +115,8 @@ vendored `src/io/uapi`; `shellcheck` checks `bootstrap` and `tools/docs`;
 `make check-fuzzy` run one test layer; `check-fuzzy` runs the seeded scheduler,
 `tests/fuzzy/cluster`, `tests/fuzzy/cluster_extended`,
 `tests/fuzzy/cluster_late_votes`, `tests/fuzzy/cluster_late_membership` and
-`tests/fuzzy/cluster_room`. The examples run as part of `make check`.
+`tests/fuzzy/cluster_room`, and the seeded I/O scheduler,
+`tests/fuzzy/iocluster`. The examples run as part of `make check`.
 `make check TESTS='tests/unit/store'` runs the programs named. The tests in `XFAIL_TESTS` in `Makefile.am` reproduce open bugs and are
 expected to fail; one that passes is reported as `XPASS` and fails the run.
 A seeded fault campaign is `./tests/fuzzy/cluster SEED 1 STEPS quiet PROFILE

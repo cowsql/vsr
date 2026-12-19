@@ -111,7 +111,7 @@ restart counts as unavailable until recovery finishes; another crash cannot
 silently destroy the quorum required by the replicated durability policy, and
 a proposed membership always tolerates the members of it already unavailable,
 since a lost-state member rejoins the new epoch only through its quorum
-recovery.
+recovery, and a learner that is behind may never hear of it.
 Additional out-of-quorum safety scenarios belong in targeted tests without an
 impossible liveness requirement.
 
@@ -132,7 +132,7 @@ scenario.
 | --- | --- |
 | `8` | Harsh crashes: a member may crash in any state (view change, recovering, transitioning, installing) and several may be down at once, within the failure budget below. |
 | `16` | I/O faults: transient `RETRY` on `LOAD` and `SNAPSHOT_SYNC`, and `RETRY`/`NOT_FOUND` on `SNAPSHOT_CAPTURE`, `SNAPSHOT_FETCH`, `SNAPSHOT_DROP`, and `RECLAIM`, at most one in eight of the chosen effects and at most `STEPS/4` in total, never on the fencing operations (`STORE`, `SYNC`, `APPLY`, `SNAPSHOT_INSTALL`) and never once faults have ceased. |
-| `32` | Membership: nonvoting learners join (full or witness) with the latest known membership as their seed; random `RECONFIGURE` requests admit a warmed learner, remove a member, swap full and witness roles, change `f`, bump the epoch, or hand off to a fully disjoint group of learners, always keeping `n >= 2f + 1` with at least `f + 1` full members; `CHECK_EPOCH` requests target `0..current epoch` and are resubmitted with the same identity through redirects; a pending `RECONFIGURE` is retried with the same identity and body until it resolves. |
+| `32` | Membership: nonvoting learners join (full or witness) with the latest known membership as their seed; random `RECONFIGURE` requests admit a warmed learner, remove a member, swap full and witness roles, change `f`, bump the epoch, or hand off to a fully disjoint group of learners, always keeping `n >= 2f + 1` with at least `f + 1` full members, and naming a learner that isn't in the current epoch only within the failure budget below (the trace then has a `late_learner` line, with its index and its epoch); `CHECK_EPOCH` requests target `0..current epoch` and are resubmitted with the same identity through redirects; a pending `RECONFIGURE` is retried with the same identity and body until it resolves. |
 | `64` | Reads under change: linearizable and causal read barriers issued right before crashes, partitions, and time advances (linearizable ones at the node that believes it is primary), checked as described above. |
 | `128` | Late votes: a member's START_VIEW_CHANGE and DO_VIEW_CHANGE messages outlive its crash. They are neither delivered, dropped nor duplicated until it is `NORMAL` again or faults cease, and then are messages like any other. Under `VSR_DURABLE` a crash may lose the disk. One event in three takes a step towards the loss that confirmed votes prevent (`docs/protocol.md` "Messages from before a crash"): a member times out alone, one that has just voted crashes, a member restarts, or members get a few rounds of fair progress. |
 | `256` | Room: some replicas' stores run short. One event in twelve tells a replica that its store takes zero to three more entries, or as many new clients, whatever it was told before. When faults cease, every replica is told of ample room. |
@@ -150,13 +150,12 @@ other defaults and run under `make check` next to the profile `0` run:
   (the nonce comparison in `receive_do_view_change` taken out), seeds 4 and
   14, under `VSR_DURABLE`, and 10, 11 and 13, under `VSR_REPLICATED`, fail.
 - `tests/fuzzy/cluster_late_membership` runs as `./tests/fuzzy/cluster 3 2
-  600 quiet 160` does: flags `32` and `128`. Some seeds of that profile reach
-  open problems, 40 among them (open/new-group-of-unaware-learners), and these
-  two in a row don't. If a replica that starts with RECOVER and without a store
-  doesn't owe a quorum recovery (`vsr_transition_boot_missing`), seed 3, under
-  `VSR_DURABLE`, fails S3. `tests/regression/admitted_recovery` scripts such a
-  failure. A change that moves the schedules may bring an open problem into the
-  range; then pick another one that passes and still has a seed that fails so.
+  600 quiet 160` does: flags `32` and `128`. If a replica that starts with RECOVER
+  and without a store doesn't owe a quorum recovery
+  (`vsr_transition_boot_missing`), seed 3, under `VSR_DURABLE`, fails S3.
+  `tests/regression/admitted_recovery` scripts such a failure. A change that
+  moves the schedules may bring an open problem into the range; then pick another
+  one that passes and still has a seed that fails so.
 - `tests/fuzzy/cluster_room` runs as `./tests/fuzzy/cluster 1 16 600 quiet 861`
   does: the flags of `cluster_extended`, `256` and `512`.
 
@@ -165,8 +164,12 @@ them can be unavailable at once, where unavailable means crashed or restarted
 without finishing recovery (still `STARTING`, `RECOVERING` or `WARMING`, or, in
 replicated mode, or with flag `128` while it owes a quorum recovery,
 `TRANSITIONING`: the replica has learned a later epoch and restored nothing
-yet). With flag `32`, a replica that restarted without its state, or under flag
-`128` without its disk, member or learner, stays unavailable until it is
+yet). With flag `32`, a learner that a proposal names while it isn't in the epoch
+that the proposal ends is unavailable too, until it has reached that epoch or a later
+one (`docs/design/decisions/late-learner-counts-as-unavailable.md`). It may crash
+meanwhile, as it is counted already: a replica counts once, whatever the reasons. A
+replica that restarted without its state, or under flag `128` without its disk,
+member or learner, stays unavailable until it is
 `NORMAL` in a group with `f > 0`, even if it follows other epochs as a learner
 meanwhile. Once its durable store records that it settled that as a learner, only
 the states above count. The configurations are the latest known membership, a pending

@@ -569,7 +569,9 @@ these.
 - `tests/regression/restart_seed.c`: a replica whose known members have all
   retired while it was down learns the later epoch from a member of its seed
   (invariant 1). One that the epoch names ends `NORMAL`, and a member that it leaves
-  out retires.
+  out retires. A learner that missed an epoch while it ran also ends `NORMAL` in the
+  group that names it next: that group tolerates it and serves without it until it
+  is started again.
 - `tests/regression/skipped_removal.c`: a member that missed its removal and
   learns a later epoch directly retires, also without a store and when one more
   epoch comes before its record is stored. A learner that skips the same epochs

@@ -68,7 +68,9 @@ static bool learner(uint32_t index)
     return m->replica != VSR_NO_REPLICA && !m->named;
 }
 
-/* A learner that a proposal may name: it follows the latest known group. */
+/* A learner that a proposal may name: it follows the latest known group. One that
+ * is behind would count as unavailable
+ * (docs/design/decisions/late-learner-counts-as-unavailable.md). */
 static bool ready(uint32_t index)
 {
     struct vsr_status core;

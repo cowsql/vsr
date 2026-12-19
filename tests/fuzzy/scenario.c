@@ -68,6 +68,8 @@ struct simulation {
     bool late[MAX_NODES];          /* Its earlier runs' votes wait; see held. */
     uint64_t skew[MAX_NODES];      /* How far its clock runs ahead of now. */
     bool owes[MAX_NODES];          /* A quorum recovery; see owes_after. */
+    uint64_t behind[MAX_NODES];    /* The epoch a late learner that a proposal
+                                      named has yet to reach, or 0. */
     bool was_member[MAX_NODES];
     bool named[MAX_NODES];        /* A configuration of this run named it. */
     uint32_t role[MAX_NODES];     /* Genesis or join role. */
@@ -280,6 +282,10 @@ static void observe(struct simulation *s)
         current = state(s->nodes[i]);
         if (named_now(&current, i + 1))
             s->named[i] = true;
+        /* While it starts, its epoch may still be the seed's. */
+        if (current.state != VSR_STATE_STARTING &&
+            current.epoch >= s->behind[i])
+            s->behind[i] = 0;
         if (current.state == VSR_STATE_NORMAL)
             s->late[i] = false;
         if (current.configuration != NULL) {
@@ -667,14 +673,33 @@ static void crash(struct simulation *s, uint32_t index, uint32_t kept)
                   choose(s, kept) != 0);
 }
 
+/* A learner that isn't in the epoch that a proposal made now would end. It may
+ * know only members that have retired, so it may never hear of the handoff
+ * (docs/design/decisions/late-learner-counts-as-unavailable.md). */
+static bool late_learner(const struct simulation *s, uint32_t index)
+{
+    return alive(s, index) && learner(s, index) &&
+           state(s->nodes[index]).epoch < s->known.epoch;
+}
+
+/* What a replica of a group takes from that group's failure budget, once,
+ * whatever the reasons. A late learner that a proposal named counts until it
+ * has reached the epoch which that proposal ends: from then on it knows the
+ * members that announce the next one, as every other learner there does. */
+static bool unavailable(const struct simulation *s, uint32_t index)
+{
+    return !alive(s, index) || s->unrecovered[index] || s->owes[index] ||
+           s->behind[index] != 0;
+}
+
 /* At most f members of every configuration that may still need them can be
- * crashed or restarted-but-unrecovered at once. Successive restarts do not
- * reset that budget: only finished recovery does. */
+ * unavailable at once. Successive restarts do not reset that budget: only
+ * finished recovery does. A late learner may crash, as it counts already. */
 static bool crash_allowed(struct simulation *s, uint32_t index)
 {
     bool relevant[MAX_NODES] = {false};
     uint32_t faults = UINT32_MAX;
-    uint32_t unavailable = 0;
+    uint32_t count = 0;
     const struct group *groups[2] = {&s->known, &s->proposed};
     for (uint32_t g = 0; g < (s->proposing ? 2u : 1u); ++g) {
         for (uint32_t i = 0; i < groups[g]->count; ++i)
@@ -706,14 +731,14 @@ static bool crash_allowed(struct simulation *s, uint32_t index)
                 faults = memberships[m]->faults;
         }
     }
-    if (!relevant[index] || s->unrecovered[index] ||
+    if (!relevant[index] || s->unrecovered[index] || s->behind[index] != 0 ||
         (s->owes[index] &&
          state(s->nodes[index]).state == VSR_STATE_RECOVERING))
         return true;
     for (uint32_t i = 0; i < s->count; ++i)
-        if (relevant[i] && (!alive(s, i) || s->unrecovered[i] || s->owes[i]))
-            ++unavailable;
-    return unavailable < faults;
+        if (relevant[i] && unavailable(s, i))
+            ++count;
+    return count < faults;
 }
 
 static bool restartable(const struct simulation *s, uint32_t index)
@@ -1132,19 +1157,19 @@ static bool group_valid(struct group *group)
  * readiness needs q promises (protocol.md "Authority and quorums", "Epoch
  * handoff and witnesses"). With more such members than the new f, neither
  * quorum can ever form: the configuration is born beyond its fault tolerance,
- * an administrative error rather than a liveness bug. crash_allowed bounds
- * later crashes by the proposed group as well, so this check closes the only
- * gap. */
+ * an administrative error rather than a liveness bug. A late learner may never
+ * promise either, so it counts too. crash_allowed bounds later crashes by the
+ * proposed group as well, so this check closes the only gap. */
 static bool group_tolerates_unavailable(const struct simulation *s,
                                         const struct group *group)
 {
-    uint32_t unavailable = 0;
+    uint32_t count = 0;
     for (uint32_t i = 0; i < group->count; ++i) {
         uint32_t index = (uint32_t)group->members[i].id - 1;
-        if (!alive(s, index) || s->unrecovered[index] || s->owes[index])
-            ++unavailable;
+        if (unavailable(s, index) || late_learner(s, index))
+            ++count;
     }
-    return unavailable <= group->faults;
+    return count <= group->faults;
 }
 
 static void send_reconfigure(struct simulation *s, uint32_t index)
@@ -1217,6 +1242,13 @@ static void propose(struct simulation *s, uint32_t index)
     }
     if (!group_valid(&group) || !group_tolerates_unavailable(s, &group))
         return;
+    for (uint32_t i = 0; i < group.count; ++i) {
+        uint32_t member = (uint32_t)group.members[i].id - 1;
+        if (late_learner(s, member)) {
+            s->behind[member] = s->known.epoch;
+            record(s, "late_learner", member, state(s->nodes[member]).epoch);
+        }
+    }
     s->proposed = group;
     s->proposing = true;
     ++s->admin_number;
