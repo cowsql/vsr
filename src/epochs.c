@@ -29,6 +29,9 @@ struct vsr_epochs {
     struct vsr_membership pending_previous;
     struct vsr_member pending_members[VSR_MAX_MEMBERS];
     struct vsr_member pending_previous_members[VSR_MAX_MEMBERS];
+    /* The epoch of the last persist_phase, its phase ahead of the protocol's
+     * while issued is set. */
+    struct vsr_epoch record;
     uint64_t pending_peer;
     uint64_t learner;
     uint64_t sequence;
@@ -38,6 +41,7 @@ struct vsr_epochs {
     uint64_t cursor;
     uint32_t stage;
     uint32_t sends;
+    bool issued;
     bool installed;
     bool transferring;
     bool announce;
@@ -175,6 +179,7 @@ static void arm(struct vsr *v)
     memset(e->started, 0, sizeof(e->started));
     e->epoch = p->current.epoch;
     e->sequence = 0;
+    e->issued = false;
     e->installed = false;
     e->transferring = false;
     e->announce = true;
@@ -304,6 +309,33 @@ void vsr_epochs_discovered(struct vsr *v)
 bool vsr_epochs_waiting(const struct vsr *v)
 {
     return epochs_const(v)->pending != NULL;
+}
+
+bool vsr_epochs_settling(const struct vsr *v)
+{
+    const struct vsr_epochs *e = epochs_const(v);
+    return e->issued && e->record.phase == VSR_EPOCH_STEADY;
+}
+
+void vsr_epochs_issued(const struct vsr *v, struct vsr_hard_state *hard)
+{
+    const struct vsr_protocol *p = vsr_protocol_const(v);
+    const struct vsr_epochs *e = epochs_const(v);
+    if (!e->issued)
+        return;
+    hard->epoch = &e->record;
+    const uint32_t role = member_role(&p->current, v->options.replica);
+    if (e->record.phase == VSR_EPOCH_INSTALLED) {
+        /* A member may vote from here on, but not once it knows that the epoch
+         * is over. */
+        if (role != VSR_MEMBER_NONE && !vsr_epochs_waiting(v))
+            hard->state = VSR_HARD_NORMAL;
+    } else if (role != VSR_MEMBER_NONE)
+        hard->role = role;
+    else
+        /* Only a removed donor retires. A learner records the nonvoting warm-up
+         * state so a restart resumes discovery instead of a removal tombstone. */
+        hard->state = learner(v) ? VSR_HARD_RECOVERING : VSR_HARD_RETIRED;
 }
 
 void vsr_epochs_normal(struct vsr *v)
@@ -456,26 +488,21 @@ static bool persist_phase(struct vsr *v, bool steady)
     struct vsr_epochs *e = epochs(v);
     if (p->next_sequence != p->safe_sequence + 1 || p->hard_dirty)
         return false;
-    struct vsr_epoch epoch = p->epoch;
-    epoch.phase = steady ? VSR_EPOCH_STEADY : VSR_EPOCH_INSTALLED;
+    e->record = p->epoch;
+    e->record.phase = steady ? VSR_EPOCH_STEADY : VSR_EPOCH_INSTALLED;
+    e->issued = true; /* vsr_epochs_issued says what the phase brings. */
     struct vsr_hard_state hard;
     vsr_protocol_hard(v, &hard);
-    hard.epoch = &epoch;
-    if (!steady && p->self != VSR_INDEX_NONE) {
-        hard.state = VSR_HARD_NORMAL;
+    if (!steady && p->self != VSR_INDEX_NONE)
         hard.last_normal_view = hard.view;
-    }
-    /* Only a removed donor retires. A learner records the nonvoting warm-up
-     * state so a restart resumes discovery instead of a removal tombstone. */
-    if (steady && p->self == VSR_INDEX_NONE)
-        hard.state = learner(v) ? VSR_HARD_RECOVERING : VSR_HARD_RETIRED;
-    uint32_t role = member_role(&p->current, v->options.replica);
-    if (steady && role != VSR_MEMBER_NONE)
-        hard.role = role;
     struct vsr_change change = {VSR_STORE_HARD_STATE, 1, 0, &hard};
     if (!vsr_protocol_store(v, &change, 1, NULL, 0, p->written_end,
-                            p->stable_commit, 0, &e->sequence))
+                            p->stable_commit, 0, &e->sequence)) {
+        e->issued = false;
         return false;
+    }
+    /* Memory has this at once: an offer waits until the record is safe. */
+    p->last_normal_view = hard.last_normal_view;
     p->hard_sequence = e->sequence;
     e->stage = steady ? EPOCH_STEADY_WAIT : EPOCH_INSTALL_WAIT;
     return true;
@@ -592,6 +619,7 @@ bool vsr_epochs_poll(struct vsr *v)
     }
     if (e->stage == EPOCH_INSTALL_WAIT && p->safe_sequence >= e->sequence) {
         p->epoch.phase = VSR_EPOCH_INSTALLED;
+        e->issued = false;
         e->installed = true;
         e->stage = EPOCH_INSTALLED;
         e->promise = p->self != VSR_INDEX_NONE;
@@ -605,13 +633,16 @@ bool vsr_epochs_poll(struct vsr *v)
         vsr_changed(v);
         return true;
     }
+    /* STEADY settles the role, so an adoption that ends in the old one goes
+     * first. */
     if (e->stage == EPOCH_INSTALLED && (quorum_ready(v) || e->successor) &&
-        stable_configuration(v)) {
+        stable_configuration(v) && !vsr_checkpoint_adopting(v)) {
         if (persist_phase(v, true))
             return true;
     }
     if (e->stage == EPOCH_STEADY_WAIT && p->safe_sequence >= e->sequence) {
         p->epoch.phase = VSR_EPOCH_STEADY;
+        e->issued = false;
         uint32_t role = member_role(&p->current, v->options.replica);
         if (role == VSR_MEMBER_NONE)
             v->status.state =
