@@ -252,8 +252,8 @@ admission counts are in [Ownership and resource accounting](vsr-api-ownership.md
 
 ## Requests, replies, and reads
 
-Request identity and retries, replies, and the admission and answering of reads
-are in [Requests, replies, and reads](vsr-api-requests.md).
+Request identity and retries, reply handling (including restart notices), and
+read barriers are in [Requests, replies, and reads](vsr-api-requests.md).
 
 ## Indexed storage
 
