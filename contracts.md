@@ -132,7 +132,8 @@ caller.
   `min_op` was seen, at most `VSR_MAX_RESTART`. The size stays 24.
 - `struct vsr_status`: `reserved` becomes `uint32_t restart`; `uint64_t survived` is added
   after `transition_op`. `restart` is the number of the last normal view, so it changes when
-  the replica's history does.
+  the replica's history does. Within a live incarnation, a foreign RESTORE may stage a lower
+  commitment on disk, but status must not publish that decrease under the old number (S3).
 - `VSR_WAITING_OPERATOR = 1u << 4`: recovering, and only an operator's order lets the group
   go on.
 
