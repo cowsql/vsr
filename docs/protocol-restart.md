@@ -21,10 +21,20 @@ every member, every reply and the client library say so.
 What is kept for certain:
 
 - every committed operation through the survived position, which is reported;
-- every committed operation that a member which never went down had acknowledged, if
-  that member took part. Not more than that: an operation is committed once `q` members
-  hold it, so up to `f` members that stay up may lack it, and if all who had it lost it
-  with the power, no copy is left.
+- every committed operation that a member which never went down had acknowledged before the
+  outage, in the view in which it was committed or a later one, if that member's answer is
+  part of the round. "Why a survivor's acknowledgment is enough" shows it, and names the
+  two kinds of history for which it doesn't hold.
+
+Not more than that:
+
+- **A write that was answered by members that all lost power before it reached their disks
+  is gone.** An operation is committed once `q` members hold it, so up to `f` members that
+  stay up may lack it. Then no copy is left. `VSR_REPLICATED` flushes nothing before it
+  answers a request, and that is its price. The restart number and the survived position in
+  the status report the loss.
+- **What only a member that an operator named as gone had acknowledged may be lost,** also
+  if that member never went down. Its answer isn't part of the round.
 
 Recovery with at most `f` members down is untouched: the round below never starts then.
 
@@ -223,6 +233,37 @@ numbers, the later one's answers include a member that promised the earlier numb
 that member had joined it, and then its history wins, or it can't join it any more, and
 then fewer than `q` members ever will.
 
+## Why a survivor's acknowledgment is enough
+
+Let `S` be a member that never went down and whose answer is part of the round. Let it have
+acknowledged an operation in view `u`, the one in which the operation was committed, or in a
+later one. An acknowledgment needs a NORMAL member, so the last normal view `s` of `S` is at
+least `u`, and its log still holds the operation. Offers rank by last normal view, then by
+log end, so the winner's last normal view `w` is at least `s`.
+
+- **`w = s`.** Both histories are of one view, so one is a prefix of the other. The winner's
+  log end isn't the lower one, so it holds the operation.
+- **`w > s`.** The operation was committed in a lower view than `w`. The `q` votes that
+  began view `w` include one of a member that had acknowledged it, so the history with which
+  view `w` began holds it. The winner stored its NORMAL record of view `w` only after that
+  whole history. A store recovers a complete prefix of its transactions, so a disk that kept
+  the record kept the history before it. What such a disk may have lost came later in view
+  `w`, and `S` had acknowledged nothing there.
+
+The round runs in one epoch. An operation of an earlier epoch lies at or below the boundary,
+which every history that isn't partial holds.
+
+It doesn't hold in two cases, in which `S` can't offer its history whole ("What wins"):
+
+- `S` is a witness, and the leader can't install its history.
+- `S` was in the middle of an installation and its history is marked partial.
+
+An acknowledgment in an earlier view than the one that committed the operation isn't enough.
+`S` may have been cut off since. The members that committed the operation in view `u` can
+lose that view with the power, while another disk kept a view between the two that began
+without the operation. That disk's history wins. `S` can't tell the operation from one that
+was never committed.
+
 ## A crash during the round
 
 - **A member crashes before its promise is flushed.** It has answered nothing.
@@ -306,8 +347,8 @@ was lost, it executes once in the new history.
 ## What this does not cover
 
 - An operator who names a member as gone that still runs, or that comes back, can lose
-  operations that only this member and others outside the round committed. The member
-  follows the group when it is back.
+  operations that no member in the round still holds. The member follows the group when it
+  is back.
 - If every disk that knew a restart number is lost, the number can be used again.
 - If the only members of the old group that had flushed a membership change lose their
   disks, or are named as gone, while the rest lose it with the power, the old group can
