@@ -35,6 +35,11 @@ Not more than that:
   the status report the loss.
 - **What only a member that an operator named as gone had acknowledged may be lost,** also
   if that member never went down. Its answer isn't part of the round.
+- **A write that a member had confirmed only to an earlier primary than the one that
+  committed and answered it can be lost,** also if that member never went down. It takes two
+  changes of primary while the member is cut off, then a loss of power on the others. The
+  group still reports that it restarted. This needs five members or more: with three or
+  four, no primary can be elected without a member that holds such a write.
 
 Recovery with at most `f` members down is untouched: the round below never starts then.
 
@@ -263,6 +268,20 @@ An acknowledgment in an earlier view than the one that committed the operation i
 lose that view with the power, while another disk kept a view between the two that began
 without the operation. That disk's history wins. `S` can't tell the operation from one that
 was never committed.
+
+That takes `f >= 2`, and so `n >= 5`. The primary to which `S` acknowledged the operation had
+stored it before it sent it, so at least two members hold it. A view that begins without it
+needs `q` votes from the others, and `n - 2 >= n - f` only if `f >= 2`. With `f = 1` each
+later view has a holder among its voters and begins with the operation. That primary can't
+forget it in a restart either: it recovers only with the answers of all the others, `S`
+among them.
+
+With five members, 1 to 5: member 1 leads view 0, and only 5 acknowledges the operation
+before it is cut off. Members 2, 3 and 4 elect 2 in view 1, without the operation, but only
+2 becomes NORMAL there. Members 1, 3 and 4 then elect 3 in view 2. The history of 1 wins that
+vote, so the three commit the operation, and the client is answered. Members 1 to 4 lose
+power, and all that 1, 3 and 4 stored in view 2 is lost, while the disk of 2 kept its NORMAL
+record of view 1. The history of 2 wins the round, and the operation is gone.
 
 ## A crash during the round
 

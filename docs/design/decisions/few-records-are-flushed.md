@@ -36,5 +36,11 @@ Rejected:
 - **No flush at all, as before.** The round would need the members of every later epoch
   that may exist, which nobody can name.
 - **A flush of the restart number only.** It leaves the membership change open.
+- **One flush after each change of primary,** of the first NORMAL record of each view, before
+  the member acknowledges anything in it. It would save a write that a member which stayed up
+  had confirmed only to an earlier primary than the one that answered it
+  (`docs/protocol-restart.md` "Why a survivor's acknowledgment is enough"). But each change of
+  primary would wait for the disk, so a member with a slow or stuck disk couldn't confirm
+  writes just then. The loss is rare, needs five members or more, and is reported.
 - **Keeping the debt of every restart.** It is safe, but after an outage in a handoff
   nobody could pay it.
