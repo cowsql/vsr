@@ -3,7 +3,7 @@
 Kind: bug
 Affects: `src/epochs.c`, `src/transition.c`
 
-Replay: `./tests/fuzzy/cluster 117 1 600 quiet 160`, which fails S6.
+Replay: `./tests/fuzzy/cluster 420 1 600 quiet 160`, which fails S6.
 
 How it shows: a learner or a member that copies the history into epoch `E`
 stays in phase TRANSFERRING. It has the whole log, sends nothing, and

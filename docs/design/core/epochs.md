@@ -2,7 +2,7 @@
 
 Covers: `src/epochs.c`, `src/epochs.h`
 Contract: `include/vsr.h`; docs/design/model.md "Membership and state availability"; docs/protocol.md "Authority and quorums", "Epoch handoff and witnesses"; docs/vsr-api.md "Initialization", "Requests, replies, and reads", "Log and checkpoint transfer"
-Tests: `tests/unit/inline_members.c`, `tests/integration/epochs.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/next_epoch_before_steady.c`, `tests/regression/stranded_handoff.c`, `tests/regression/skipped_removal.c`, `tests/regression/fence_before_normal.c`, `tests/regression/hard_state_continues.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/admitted_recovery.c`, `tests/regression/seeded_recovery.c`, `tests/regression/demoted_before_installed.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/dead_backup_apply.c`, `tests/fuzzy/cluster.c`
+Tests: `tests/unit/inline_members.c`, `tests/integration/epochs.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/donor_changes_view.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/next_epoch_before_steady.c`, `tests/regression/stranded_handoff.c`, `tests/regression/skipped_removal.c`, `tests/regression/fence_before_normal.c`, `tests/regression/hard_state_continues.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/admitted_recovery.c`, `tests/regression/seeded_recovery.c`, `tests/regression/demoted_before_installed.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/dead_backup_apply.c`, `tests/fuzzy/cluster.c`
 
 ## Purpose
 
@@ -281,7 +281,10 @@ runs. Once the record is safe, the state is `RETIRED`.
    a single-donor transfer from `peer` through `vsr_transition_epoch`. It
    starts one once per handoff and only when a donor exists, and moves to
    `EPOCH_CATCHUP`. With no donor the stage stays in `EPOCH_FENCE`. The
-   transfer itself is the transition module's.
+   transfer itself is the transition module's. It takes the history of any
+   donor, also of one that is changing view, and ends in that donor's last
+   normal view, or in view 0 with the replica's own history once that is enough
+   ([decisions/handoff-takes-any-donors-history](../decisions/handoff-takes-any-donors-history.md)).
 3. If the history is present, the stage moves to `EPOCH_CATCHUP` once the
    configuration is durable.
 
@@ -547,6 +550,9 @@ these.
   each under both durability policies.
 - `tests/regression/boundary_from_view_change.c`: a boundary learned in
   `VIEW_CHANGE` or during log selection installs directly (invariant 2).
+- `tests/regression/donor_changes_view.c`: a member installs from a donor that
+  started a view change before enough others had installed, and the group reaches
+  `STEADY` (invariants 5 and 7).
 - `tests/regression/epoch_announcement_recovery.c` and
   `review_epoch_recovery_vote.c`: a lost-state member reached by
   START_EPOCH or NEW_EPOCH restarts quorum recovery instead of installing

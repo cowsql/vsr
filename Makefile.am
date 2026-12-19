@@ -101,6 +101,7 @@ REGRESSION_TESTS = tests/regression/trim_resend \
   tests/regression/late_vote tests/regression/recovery_before_boundary \
   tests/regression/admitted_recovery tests/regression/witness_recovery \
   tests/regression/handoff_refuses_discovery \
+  tests/regression/donor_changes_view \
   tests/regression/stuck_backup_messages \
   tests/regression/witness_stale_anchor \
   tests/regression/restart_without_refill tests/regression/called_view \
@@ -496,6 +497,11 @@ tests_regression_handoff_refuses_discovery_SOURCES = \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
 tests_regression_handoff_refuses_discovery_LDADD = $(LIBVSR)
+tests_regression_donor_changes_view_SOURCES = \
+  tests/regression/donor_changes_view.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_donor_changes_view_LDADD = $(LIBVSR)
 tests_regression_primary_store_bytes_SOURCES = \
   tests/regression/primary_store_bytes.c \
   tests/lib/memory.c tests/lib/memory.h \
@@ -525,7 +531,7 @@ tests_fuzzy_cluster_late_votes_SOURCES = $(tests_fuzzy_cluster_SOURCES)
 tests_fuzzy_cluster_late_votes_CPPFLAGS = $(AM_CPPFLAGS) \
   -DCLUSTER_DEFAULT_COUNT=16 -DCLUSTER_DEFAULT_PROFILE=128
 tests_fuzzy_cluster_late_votes_LDADD = $(LIBVSR)
-# Two seeds of 32+128 in a row that reach no open problem; many others do, 2421
+# Two seeds of 32+128 in a row that reach no open problem; many others do, 420
 # among them. Seed 2422 fails if an admitted member that lost its disk may
 # forget that it owes a recovery.
 tests_fuzzy_cluster_late_membership_SOURCES = $(tests_fuzzy_cluster_SOURCES)
@@ -541,8 +547,8 @@ tests_fuzzy_cluster_room_LDADD = $(LIBVSR)
 # The seeded I/O scheduler (docs/design/iocluster.md): one file per family of
 # faults behind iocluster.h, and one of client programs that run examples/kv.c
 # and check it with tests/lib/linearize. Without arguments, seeds 3, 11 and 12
-# of profiles 2 and 260 (4 and 256), seeds 3, 13 and 15 of 1983 (every flag), and
-# seeds 4, 11 and 12 of 36 (4 and 32), 200 actions each.
+# of profiles 2 and 260 (4 and 256), of 1983 (every flag) and of 36 (4 and 32), 200
+# actions each.
 tests_fuzzy_iocluster_SOURCES = tests/fuzzy/iocluster.c \
   tests/fuzzy/iocluster.h tests/fuzzy/iocluster_network.c \
   tests/fuzzy/iocluster_harsh.c tests/fuzzy/iocluster_disks.c \

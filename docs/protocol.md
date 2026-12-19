@@ -352,8 +352,8 @@ learned epoch doesn't name casts no vote there: a removed member needs only the
 history through the boundary in order to retire, and a learner only follows the
 group. In a learned epoch with `f = 0` the recovery quorum of `n` responses from
 `n - 1` peers can never form, and every quorum of that epoch is its whole
-membership: any NORMAL member took part in every decision of that epoch in which
-the replica could have voted, so one such member's history holds every entry
+membership: any other member took part in every decision of that epoch in which
+the replica could have voted, so one such member's whole log holds every entry
 that was committed there. It can lack an entry that the replica proposed, as the
 primary of the same view, and that was never decided. Leading that view again,
 the replica can propose another entry at that position, and members can then
@@ -379,12 +379,17 @@ a boundary committed before the crash is in every history recovered after it.
 
 An epoch installation may fetch from any full member of either group that
 offers the history through the boundary, a removed donor still TRANSITIONING
-included; warm-up rotates through the full members of the membership it knows.
-Neither is bound to the peer that announced the epoch, and after a bounded
-number of unanswered chunk fetches each reselects its history from the next
-member, since a removed donor retires once the new group is ready
-and a crashed one may never return. A recovery keeps its highest-view primary
-as the sole authoritative source.
+and a donor that is changing view included. The replica copies the donor's whole
+log and enters the donor's last normal view, never the one the donor is changing
+to. It records that view only once it has the whole log; until then its view in
+the new epoch is 0. Warm-up rotates through the full members of the membership it
+knows, and takes only a NORMAL one's history. Neither is bound to the peer that
+announced the epoch, and after a bounded number of unanswered chunk fetches each
+reselects its history from the next member, since a removed donor retires once
+the new group is ready and a crashed one may never return. An epoch installation
+asks no other member if what it has copied is committed through the boundary and
+the replica owes no recovery: it goes on with that, in view 0. A recovery keeps
+its highest-view primary as the sole authoritative source.
 
 These quorums bound what a reconfiguration may propose. A member of the new
 group without recoverable state when the boundary commits, because it crashed,
