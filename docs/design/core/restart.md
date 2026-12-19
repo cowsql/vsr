@@ -2,7 +2,7 @@
 
 Covers: nothing; [transition.md](transition.md) covers the module that installs histories and links this doc.
 Contract: `include/vsr.h`; docs/protocol-restart.md
-Tests: each test of the round and of a member that joins is named below.
+Tests: see “Tests that prove it” for the distinction between format checks and protocol tests.
 
 ## Purpose
 
@@ -33,7 +33,9 @@ protocol's rules and why they are safe are there and not repeated here.
 
 ### The stored state
 
-The hard state has four fields for this. Each record that any module builds carries them
+The hard state adds `promised`, `survived`, `origin` and `partial`. Its existing
+`recovery_owed` field distinguishes the reasons a member owes recovery. Each hard-state
+record carries all five
 (`vsr_protocol_hard`, decisions/hard-state-continues-the-last).
 
 | Field | Meaning |
@@ -43,9 +45,10 @@ The hard state has four fields for this. Each record that any module builds carr
 | `partial` | the log above the commitment hasn't been compared with the history that its base belongs to |
 | `recovery_owed` | why a quorum recovery is owed: not at all, for a restart, or for a lost store |
 
-`partial` is set with a RESTORE that leaves entries above its base, and cleared with the
-NORMAL record. A log offer carries `survived`, `origin` and `partial` too, so whoever
-installs an offer takes the report from it.
+A log offer carries `survived`, `origin` and `partial` too. Carrying these fields does
+not install a history. The installation described under “Joining a later number” must
+take the report from the offer, set `partial` with a RESTORE that leaves entries above
+its base, and clear it with the NORMAL record.
 
 A restart in which nothing was known to be committed since the last one, so that the
 survived position is the old one, keeps the old `origin`. Otherwise `origin` is the restart
@@ -171,8 +174,12 @@ position.
 
 ## Tests that prove it
 
-None of them exists before the code. Each change that builds a part of this names its tests
-here.
+`tests/unit/codec.c` pins the restart message layouts; `tests/unit/validate.c` checks
+messages, orders and hard state. `tests/unit/memory.c` checks stored restart fields and
+`tests/unit/store.c` recovers them from disk. `epoch_restart_number` in
+`tests/integration/epochs.c` checks epoch entry with a restart number in the descriptor's
+message. These tests establish what can be stored and exchanged. They do not exercise a
+round, installation of a later number or recovery of a whole group.
 
 ## Known limits
 

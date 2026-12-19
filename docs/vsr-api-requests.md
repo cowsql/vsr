@@ -28,7 +28,7 @@ returns `VSR_AGAIN` with `INPUT_BLOCKED`, unconsumed.
 | `CLIENT_STATE` | Latest locally known request, with result only if `EXECUTED` |
 | `CLIENT_UNKNOWN` | No local completed or retained request; queried client, number/op zero |
 | `TIMEOUT` | Read deadline expired before a read fence was emitted |
-| `RESTARTED` | Defined for a read whose `min_op` belongs to an earlier restart number and may be gone; the core does not emit it |
+| `RESTARTED` | A read's nonzero `min_op` belongs to an earlier restart not covered by the local survival report: `restart < origin` or `min_op > survived` |
 
 Ordinary replies echo the submitted request ID. Client queries instead report
 the latest locally known ID for the queried client. Read rejections use an
@@ -37,6 +37,13 @@ blobs with code zero; control requests also have empty successful results.
 An unknown primary is `VSR_NO_REPLICA`. A malformed request returns `VSR_EINVAL`
 and one over a configured limit, such as a body above `command_bytes`, returns
 `VSR_ELIMIT`, both unconsumed and without a reply.
+
+Every reply carries a view; `VSR_VIEW_RESTART(reply.view)` gives its restart
+number. The [client library](../include/vsr-client.h) reports a newly learned
+number in `outcome.restart` on any reply it acts on, not just `OK`. A notice
+means earlier writes may be lost, not that the reply supplied a position in the
+new history. The library keeps the observed position separately and orders it
+by restart number before op.
 
 `CLIENT_QUERY` is local observation and may reveal an uncommitted request that
 later disappears. `CLIENT_UNKNOWN` does not prove global absence. A client that
@@ -68,14 +75,19 @@ be learners that aren't yet in the routing epoch ([vsr-api.md](vsr-api.md) "Init
 
 `READ` carries an applied minimum, the restart number under which the caller
 saw it, and an absolute deadline or `VSR_NO_DEADLINE`. The 24-byte
-`vsr_read_barrier` has `restart` in place of its reserved word. It must not
-exceed `VSR_MAX_RESTART`. Use zero for positions in the initial history;
-the core validates the field but still compares only `min_op` to application
-progress. A zero deadline is already expired once time is established.
-What a linearizable and a causal read require, and which reply rejects a read,
-is in docs/protocol.md "Read barriers". Waiting reads occupy `pending_reads`;
-with all in use a READ returns `VSR_AGAIN` unconsumed, and a cookie already
-outstanding returns `VSR_EINVAL`.
+`vsr_read_barrier` has a `restart` field, at most `VSR_MAX_RESTART`. Use
+`VSR_VIEW_RESTART` on the reply or fence view from which `min_op` was taken
+(zero in the initial history). A zero `min_op` ignores `restart`.
+
+For both kinds of read, the core checks role and state first (`NOT_PRIMARY`
+or `BUSY`). A dependency from the local restart proceeds as usual. An older
+one does so only if covered by the survival report; otherwise the read gets
+`RESTARTED` without waiting for application progress. A newer dependency
+waits as for an unapplied position. The core checks the dependency again
+before emitting the fence. See [Read barriers](protocol.md#read-barriers).
+A zero deadline is already expired once time is established. Waiting reads
+occupy `pending_reads`; with all in use a READ returns `VSR_AGAIN` unconsumed,
+and a cookie already outstanding returns `VSR_EINVAL`.
 
 A successful barrier emits `READ_READY`, freezing application mutation at
 `fence.applied >= min_op`. Capture a snapshot or finish the read, then complete
@@ -87,3 +99,8 @@ Fences are serialized; each READY describes the exact captured boundary, not a
 promise that the live application will remain there after completion. Causal
 reads provide dependency ordering only when the caller propagates committed
 positions from this cluster. They do not establish cross-cluster causality.
+Pass `fence.view` and `fence.applied` to `vsr_client_observe` to record the
+position and detect any newly learned restart. Handle `RESTARTED` as a read
+rejection, not as a request reply: tell the user the requested position may be
+gone, then retry with a position from the new history or explicitly set
+`min_op` to zero to read without the old dependency.

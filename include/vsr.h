@@ -263,8 +263,9 @@ enum vsr_reply_status {
     VSR_REPLY_CLIENT_UNKNOWN,
     VSR_REPLY_CLIENT_STATE,
     VSR_REPLY_TIMEOUT,  /* Local read deadline expired before readiness. */
-    VSR_REPLY_RESTARTED /* The read's min_op belongs to an earlier restart
-                           number and may be gone. */
+    VSR_REPLY_RESTARTED /* Nonzero min_op from an earlier restart not covered
+                           by the local survival report: restart < origin or
+                           min_op > survived. */
 };
 
 enum vsr_reply_flags {
@@ -604,6 +605,11 @@ enum vsr_read_consistency {
     VSR_READ_CAUSAL        /* Full backup allowed; caller propagates min_op. */
 };
 
+/* For nonzero min_op, the restart number qualifies the position. After role
+ * and state checks, a barrier from the local history proceeds as usual. An
+ * earlier one does so only if restart >= origin and min_op <= survived in the
+ * local report; otherwise it gets VSR_REPLY_RESTARTED. A later one waits as
+ * for an unapplied min_op. Zero min_op ignores the restart number. */
 struct vsr_read_barrier {
     uint64_t min_op;      /* Committed position in this cluster, or zero. */
     uint64_t deadline_ns; /* Absolute TIME domain; NO_DEADLINE disables. */

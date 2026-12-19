@@ -11,8 +11,9 @@ into a fixed slot, decides when the replica may grant it, and answers it
 with exactly one output: a `READ_READY` fence or a `REPLY` that rejects it.
 A linearizable read is granted on an established primary after a fresh
 quorum round of `READ_PROBE` and `READ_ACK` messages. A causal read is
-granted on any normal full member once its minimum is applied. The module
-also answers the probes of its own primary when it is a backup.
+granted on any normal full member once its minimum is applied. For both kinds
+of read, a nonzero minimum must name a position in the replica's history.
+The module also answers the probes of its own primary when it is a backup.
 
 What a barrier guarantees, which replies a client sees and what the adapter
 does with a fence are the public contract:
@@ -51,7 +52,9 @@ logs a read.
 7. **Fence prerequisites.** A fence is emitted only by a full normal member
    that is not transferring an epoch, while no other application fence is
    held, and with `applied` at least the read's `min_op` and its round's
-   floor (zero for a causal read).
+   floor (zero for a causal read). For nonzero `min_op`, `restart` must
+   equal the number of the last normal view, or be earlier with
+   `restart >= origin` and `min_op <= survived`.
 8. **Fences hold the application.** Emitting a fence sets the shared
    `application_busy` flag. Only that fence's completion clears it.
 9. **Invalidation.** A change of epoch or view, leaving NORMAL, or a new
@@ -115,7 +118,7 @@ The module state holds one round and the view it was established in:
 | State | Meaning | Leaves for |
 | --- | --- | --- |
 | `READ_FREE` | Unused | `READ_WAITING` or `READ_REJECTED` at admission |
-| `READ_WAITING` | Admitted; linearizable reads wait for a round, causal reads for `min_op` | `READ_ROUND`, `READ_FENCED` (causal), `READ_REJECTED` |
+| `READ_WAITING` | Admitted; linearizable reads wait for a round, causal reads for a covered and applied minimum | `READ_ROUND`, `READ_FENCED` (causal), `READ_REJECTED` |
 | `READ_ROUND` | Member of the active round | `READ_CONFIRMED`, `READ_REJECTED` |
 | `READ_CONFIRMED` | Its round reached a quorum; waits for applied progress and the application | `READ_FENCED`, `READ_REJECTED` |
 | `READ_REJECTED` | Has a rejection status; waits to emit its `REPLY` | `READ_FREE` once the `REPLY` is emitted |
@@ -128,8 +131,7 @@ STOP moves every slot, in any state, to `READ_FREE`.
 `vsr_reads_event` handles a `READ` event. The core has already validated it
 (`src/validate.c`: a barrier of the right size, nonzero cookie, `min_op`
 below `UINT64_MAX`, `restart` at most `VSR_MAX_RESTART`, a known consistency).
-Admission checks the range of `restart`, but the reads module does not compare
-it with the local history. The module scans every slot:
+The module scans every slot:
 
 - a slot that is not free with the same cookie makes the event
   `VSR_EINVAL`;
@@ -140,7 +142,11 @@ consumed and nothing changes. Otherwise the
 first free slot takes the read as `READ_WAITING`. If the replica is not a
 full normal member, or the read is linearizable and the replica is not the
 primary, the slot becomes `READ_REJECTED` at once. The status is
-`NOT_PRIMARY` when the replica is NORMAL and `BUSY` otherwise.
+`NOT_PRIMARY` when the replica is NORMAL and `BUSY` otherwise. Only then
+is the barrier's restart checked by `read_position`. For a nonzero `min_op`,
+an earlier number not covered by the report in invariant 7 also moves the
+read straight to `READ_REJECTED`, with `RESTARTED`. A later number remains
+waiting as for an unapplied minimum. A zero `min_op` ignores `restart`.
 
 "Full normal" (`full_normal`) means: NORMAL state, full role, an epoch phase
 other than `VSR_EPOCH_TRANSFERRING`, and a full-role entry for this replica
@@ -254,10 +260,12 @@ start the next round on a later poll.
 
 ### Fences
 
-A slot is ready for a fence when it is `READ_CONFIRMED`, or `READ_WAITING`
-and causal. `emit_fence` emits it under invariant 7: `READ_READY` with
-`{cookie, applied, epoch, view}`, tagged with the slot's index. It then sets
-`application_busy` and moves the slot to `READ_FENCED`.
+A slot can try for a fence when it is `READ_CONFIRMED`, or `READ_WAITING`
+and causal. `emit_fence` checks `read_position` again: a possibly lost
+minimum moves the slot to `READ_REJECTED` with `RESTARTED`, and a later
+number still waits. With the prerequisites in invariant 7 met, it emits
+`READ_READY` with `{cookie, applied, epoch, view}`, tagged with the slot's
+index. It then sets `application_busy` and moves the slot to `READ_FENCED`.
 
 `application_busy` is the fence the replication and checkpoint modules
 also take for APPLY, CAPTURE and INSTALL. APPLY and CAPTURE wait while it
@@ -318,7 +326,7 @@ any. In order:
    NORMAL, counting as work when it rejected a read or ended a round;
 2. one slot action, scanning all slots from `cursor` (which advances past
    each slot visited, so no slot starves): a deadline rejection, a
-   rejection `REPLY`, or a fence;
+   rejection `REPLY`, a restart rejection at the fence check, or a fence;
 3. `poll_round`: end an emptied round, re-arm a due retry, or send one
    probe;
 4. `start_round`: propose the establishing NOOP, or start a round.
@@ -374,6 +382,7 @@ longer calls the module.
     replica there with `VSR_FAILURE_EXHAUSTED`;
   - `log_end`, `stable_end` and `stable_commit`, the current membership,
     this replica's index in it (`self`) and the epoch phase;
+  - `last_normal_view`, `survived` and `origin` for the restart check;
   - `application_busy`, the fence shared with APPLY and INSTALL.
 
   `vsr_protocol_normal` is the only place that sets NORMAL, and it calls
@@ -408,6 +417,9 @@ longer calls the module.
   A duplicate cookie returns `VSR_EINVAL`. Neither consumes the event.
 - **Wrong replica or state** at admission: a `NOT_PRIMARY` or `BUSY`
   rejection.
+- **Possibly lost dependency.** A nonzero minimum from an earlier restart
+  outside the report is rejected with `RESTARTED`; applying through the
+  same numeric position in the new history cannot make it safe.
 - **Lost probes, lost acknowledgments and failed SENDs** are all repaired by
   the round's retry, which re-probes the members that have not answered.
   The round itself has no timeout; the deadline of each read and route it serves
@@ -451,6 +463,10 @@ longer calls the module.
     single-member round confirms without probes; causal reads on a backup;
     `NOT_PRIMARY` for a linearizable read on a backup; a zero deadline
     expires once time is set (invariants 3, 10, 12);
+  - restart cases: causal and linearizable reads respect both boundaries of
+    the report, ignore the number for zero minima, wait for a future number,
+    and are rejected when leaving NORMAL; the fence check and the priority
+    of `NOT_PRIMARY` and `BUSY` are tested separately (invariants 7, 9, 10);
   - `retry_and_view_change`: a failed SEND waits for the retry deadline,
     which re-probes; a view change rejects and clears the deadline
     (invariant 9, decisions/read-probe-retry-deadline).
@@ -461,7 +477,10 @@ longer calls the module.
     n=4 and f=1, duplicates ignored, the fence holding APPLY, INSTALL and
     CAPTURE, and old-round duplicates not confirming a new read;
   - `backup_causal_and_deadline`: causal reads on a full backup,
-    rejections on a backup and a witness, and `TIMEOUT`.
+    rejections on a backup and a witness, and `TIMEOUT`;
+  - `reused_position_after_restart`: durable replicas boot with a seeded
+    restart report, replace an old position and refuse reads of it while
+    still serving reads of covered positions.
 - `tests/integration/failures.c` (`read_ready_failure`): a failed
   `READ_READY` releases the application without fencing the replica.
 - `tests/integration/capture.c` (`hint_deferred_by_fence`): a checkpoint
@@ -500,9 +519,10 @@ longer calls the module.
 - A linearizable read that needs the view's first NOOP waits until the store has
   room for that entry, or until its deadline. On an established primary, and for
   a causal read, room doesn't matter.
-- A causal read waits on its own replica until `min_op` is applied there.
-  A read with no deadline on a replica that never applies `min_op` waits
-  until the view, epoch or state changes, or the replica stops.
+- A causal read waits on its own replica until its covered `min_op` is
+  applied there. A read with no deadline and an unapplied minimum or a
+  later restart number waits until the view, epoch or state changes, or
+  the replica stops.
 - A causal read on a NORMAL member that is not full, or while the replica
   is transferring an epoch, is rejected with `NOT_PRIMARY`, as a
   linearizable read on a backup is.
