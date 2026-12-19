@@ -2,7 +2,7 @@
 
 Covers: nothing; [transition.md](transition.md) covers the module's files and links this doc.
 Contract: `include/vsr.h`; docs/protocol.md "Preparation and view change", "Restart and persistence", "Checkpoints and immutable offers"; docs/vsr-api.md "Log and checkpoint transfer"
-Tests: `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/transfer_audit.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/view_change_minimum.c`, `tests/integration/view_change_edges.c`, `tests/regression/held_store_deadline.c`, `tests/regression/witness_recovery.c`, `tests/regression/restart_without_refill.c`, `tests/integration/full_log.c`, `tests/regression/handoff_refuses_discovery.c`, `tests/regression/stuck_backup_messages.c`
+Tests: `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/transfer_audit.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/view_change_minimum.c`, `tests/integration/view_change_edges.c`, `tests/regression/held_store_deadline.c`, `tests/regression/witness_recovery.c`, `tests/regression/restart_without_refill.c`, `tests/integration/full_log.c`, `tests/regression/handoff_refuses_discovery.c`, `tests/regression/stuck_backup_messages.c`, `tests/regression/check_epoch_in_handoff.c`
 
 ## Purpose
 
@@ -84,7 +84,7 @@ epoch (`ROUND_EPOCH`).
 | fetch | the previous store safe; one fetch or load at a time | requests the next chunk if it may fit; at the selected log end truncates any longer local tail, then sets the target commitment and turns replay on | compare, or replay |
 | compare | an outstanding comparison load | compares the chunk with the local log | append |
 | append | the previous store safe | stores the chunk from its first differing entry, as far as there is room | fetch |
-| replay | hard state safe, the selected log stable, the floor stable, application, results and checkpoint idle, a full member's application and stored client results through `applied_needed`, and its checkpoint when it is short of room | persists NORMAL with `last_normal_view = view`, or ends a warm-up or handoff | normal, or none |
+| replay | hard state safe, the selected log stable, the floor stable, application, results and checkpoint idle, a full member's replay (`replayed`, below), and its checkpoint when it is short of room | persists NORMAL with `last_normal_view = view`, or ends a warm-up or handoff | normal, or none |
 | normal | that store safe | ends the round, releasing the best and local offers; marks START_VIEW (primary) or PREPARE_OK (others) pending; turns replay off; calls `vsr_protocol_normal`, which doesn't enter NORMAL while a later epoch's descriptor waits for its fence ([epochs.md](epochs.md) invariant 3) | none |
 
 **Snapshot.** The target adopts the offer's checkpoint when it is
@@ -107,18 +107,19 @@ known by its op, view and epoch, whatever epoch the replica is in now
   prefix from its own log. It must not depend on the image, whose only copy
   may have been lost with its owner
   (decisions/witness-recovers-after-full-members).
-- A recovery of a full member in a STEADY epoch that holds that entry goes back to
-  its own checkpoint instead of the offered newer one, or to genesis if it has
-  none, and replays its own log (`keeps_history`). It needs that checkpoint's
-  image held and on media, or a log that begins at op 1
-  (`vsr_checkpoint_rebuilds`). So it issues no RESTORE, which would drop the
-  client records of results that the log holds
+- A recovery of a full member that holds that entry goes back to its own
+  checkpoint instead of the offered newer one, or to genesis if it has none, and
+  replays its own log (`keeps_history`). It needs that checkpoint's image held
+  and on media, or a log that begins at op 1 (`vsr_checkpoint_rebuilds`). So it
+  issues no RESTORE, which would drop the client records of results that the log
+  holds. A further round takes the newer one after all if a CHECK_EPOCH holds the
+  application (`held`): the round before lacked the room to end
   ([decisions/replay-keeps-stored-results](../decisions/replay-keeps-stored-results.md)).
 - A rebuilding target installs nothing on an application that already runs on
   from the replica's own checkpoint, or from genesis, and has reached what it
   would install (`application_ahead`). That holds in a further round of the same
   recovery, warm-up or epoch transfer (`rebuilt`), and in a recovery that may keep
-  its own history as above. The first round of a handoff installs.
+  its own history as above. The first round of an epoch transfer installs.
 - On a full member, a newer local checkpoint at or below the selected
   committed position replaces an older or absent selected one.
 - In an epoch transfer or a recovery, a replica that is a full member of
@@ -190,8 +191,8 @@ With nothing more to replay or to capture and still no room, the phase waits
 `retry_ns` (`room_at`) and restarts selection: the next offer tells how much more
 the source has committed. A primary target waits on for its election timer. One
 entry can stop the replay, a CHECK_EPOCH of an epoch that isn't STEADY here
-([epochs.md](epochs.md)). In a handoff the next round then finds a newer
-checkpoint of a donor and adopts it.
+([epochs.md](epochs.md)). In a handoff a later round then finds a newer
+checkpoint of a donor, past that entry, and adopts it.
 
 With nothing to apply or capture either, the log holds only uncommitted
 entries. Between two chunks, with nothing out, the replica stores that tail
@@ -201,6 +202,16 @@ the fetch lacks. A crash between a TRUNCATE that went alone and the end of that
 move loses the reason for it. So the first move after a start needs no other one
 than this lack of room (`vsr_transition_starves`), and it stores the whole tail
 again.
+
+**Replay.** A full member's replay is over once it has applied every committed
+entry that it may, through `applied_limit` ([recovery.md](recovery.md) "Boot
+restore"), and stored the results. Inside a handoff, while the epoch's phase here
+isn't STEADY, it is over at the boundary if that is lower: a CHECK_EPOCH of the
+epoch past it waits for STEADY, which needs the transfer to have ended. Commit
+notification has then also reached `applied_limit`, so a later boundary among the
+rest has been met first. `end_replay` records the commitment as `replay_through`,
+and the entries up to there are applied afterwards, with the replay flag
+([requests.md](requests.md) "Application and results").
 
 **The election timer.** A catch-up and a backup's transfer after START_VIEW
 follow a primary that may be healthy, so progress renews their election

@@ -28,8 +28,12 @@ extension modules do not allow (`vsr_extension_apply_allowed`). A missing
 first entry is loaded first, up to `stable_commit + 1`. Nothing is applied
 while `application_busy` or `results_pending` is set, and while a
 transition forbids application (`vsr_extension_apply_ready`) nothing is
-loaded or applied either. The APPLY reserves the batch's result bytes only
-and carries the replay flag during boot replay.
+loaded or applied either. The APPLY reserves the batch's result bytes only.
+It carries the replay flag while `replay` is set and for every entry up to
+`replay_through`, the commitment that the last restart or transfer ended with: one
+in a handoff ends before it has applied all of that, and the replica may have
+applied the rest before. Those entries are applied in any state, and share no
+batch with later ones.
 
 The APPLY completion clears `application_busy`, records one client record
 per non-no-op entry, updates the client cache, sets `applied` and

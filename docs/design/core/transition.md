@@ -2,7 +2,7 @@
 
 Covers: `src/transition.c`, `src/transition.h`
 Contract: `include/vsr.h`; docs/protocol.md "Authority and quorums", "Preparation and view change", "Restart and persistence", "Epoch handoff and witnesses", "Checkpoints and immutable offers"; docs/vsr-api.md "Log and checkpoint transfer"
-Tests: `tests/unit/inline_members.c`, `tests/integration/view_change_edges.c`, `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/lifecycle.c`, `tests/integration/transfer_audit.c`, `tests/integration/epochs.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/view_change_minimum.c`, `tests/regression/held_store_deadline.c`, `tests/regression/late_vote.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/admitted_recovery.c`, `tests/regression/witness_recovery.c`, `tests/regression/restart_without_refill.c`, `tests/regression/called_view.c`, `tests/regression/called_catchup.c`, `tests/regression/recovery_below_view.c`, `tests/regression/commit_before_start_view.c`, `tests/regression/stuck_disk.c`, `tests/integration/full_log.c`, `tests/fuzzy/cluster.c`
+Tests: `tests/unit/inline_members.c`, `tests/integration/view_change_edges.c`, `tests/integration/transitions.c`, `tests/integration/offers.c`, `tests/integration/lifecycle.c`, `tests/integration/transfer_audit.c`, `tests/integration/epochs.c`, `tests/regression/anchor_behind_applied.c`, `tests/regression/compare_load_order.c`, `tests/regression/witness_prefix.c`, `tests/regression/transfer_anchor.c`, `tests/regression/recovery_coverage.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/view_change_minimum.c`, `tests/regression/held_store_deadline.c`, `tests/regression/late_vote.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/admitted_recovery.c`, `tests/regression/witness_recovery.c`, `tests/regression/restart_without_refill.c`, `tests/regression/called_view.c`, `tests/regression/called_catchup.c`, `tests/regression/recovery_below_view.c`, `tests/regression/commit_before_start_view.c`, `tests/regression/stuck_disk.c`, `tests/regression/check_epoch_in_handoff.c`, `tests/integration/full_log.c`, `tests/fuzzy/cluster.c`
 
 ## Purpose
 
@@ -86,7 +86,7 @@ the fetch server are in [transfer.md](transfer.md).
    (decisions/lost-learner-recovers-by-quorum).
 10. A replica becomes NORMAL after a transfer only once the selected log is
     stable to its end, the committed floor is stable, a full member has
-    applied and stored client results through `applied_needed`, and a
+    applied and stored client results as far as `replayed` asks, and a
     NORMAL hard state with `last_normal_view = view` is safe. A full member
     short of room has first published a checkpoint of what it applied
     (decisions/full-log-takes-a-checkpoint).
@@ -357,7 +357,9 @@ The epoch module drives the handoff (see [epochs.md](epochs.md)). It calls:
 - `vsr_transition_capture_allowed`: whether a full replica short of room may
   capture now. A transfer allows it between two chunks when the next doesn't
   fit and what it has proven is replayed, and once its last replay is over; a
-  start once its replay is over.
+  start once its replay is over. Inside a handoff a replay ends at the boundary,
+  and the capture waits until everything before a CHECK_EPOCH that can't be
+  applied yet is.
 - `vsr_transition_storing` and `vsr_transition_starves`: whether a transfer
   compares or stores a chunk, and whether it stands still for lack of room.
   Replication moves no tail during the first, and the second lets the first move
@@ -526,8 +528,9 @@ ID. Message bodies are those of docs/vsr-api.md.
   committed (`partial_recovery`, `unheard_of`), without a second INSTALL in the
   next round (`renewed`), and as far as a handoff lets them be applied
   (`blocked`). A recovery keeps its own checkpoint and results (`kept`,
-  `with_epoch`), and takes the group's in a handoff (`in_handoff`), or when its log
-  ends before that one or holds another entry there (`partial_recovery`,
+  `with_epoch`), in a handoff too (`in_handoff`). It takes the group's when a
+  CHECK_EPOCH holds it up without room (`blocked_recovery`), or when its log ends
+  before that one or holds another entry there (`partial_recovery`,
   `diverged`). An entry that must be replaced without room goes by a TRUNCATE
   alone, also across a crash before or after that STORE, and with room by one
   STORE (`replaced`); the tail that stays moves at once, and once more as a whole
@@ -585,7 +588,10 @@ ID. Message bodies are those of docs/vsr-api.md.
   invariant 2: a later view's log that lacks that entry fails the replica),
   `stuck_disk` (invariant 15: a stuck primary is replaced, stuck backups
   elect no one until their STOREs complete, and no stuck member calls or
-  votes).
+  votes),
+  `check_epoch_in_handoff` (invariant 10: a transfer and a restart inside a
+  handoff end at the boundary, as a replay of the rest, and in a steady epoch
+  only once everything is applied and its results are stored).
 - `tests/fuzzy/cluster.c` runs whole clusters under seeded random
   schedules and faults; most regressions above came from its seeds.
 

@@ -17,12 +17,12 @@
  * - start and recovery: a member that starts with a full log.
  * - transfer and transfer_by_steps: a catch-up with more entries than fit.
  * - kept, with_epoch, in_handoff: a recovery whose log holds the entry that the
- *   group's newer checkpoint closes with. In a steady epoch it keeps its own
- *   checkpoint and the results
+ *   group's newer checkpoint closes with. It keeps its own checkpoint and the
+ *   results
  *   (docs/design/decisions/replay-keeps-stored-results.md).
  * - partial_recovery, unheard_of and renewed: a transfer that learns from its
  *   source that what it holds is committed, applies that and captures it.
- * - blocked: one in a handoff, which can't apply all of that.
+ * - blocked, blocked_recovery: one in a handoff, which can't apply all of that.
  * - diverged: one whose log holds another entry where the checkpoint closes.
  * - witness_transfer: one of a witness, which has no checkpoint of its own.
  * - replaced and replaced_after_tail: a backup whose full log holds an entry that
@@ -89,6 +89,7 @@ static struct {
     bool mute;             /* No PREPARE_OK arrives. */
     bool unheard;          /* No COMMIT reaches L. */
     bool unprepared;       /* No PREPARE does, so that L catches up. */
+    bool unpromised;       /* No EPOCH_STARTED does. */
     bool paced;            /* No recovery asks again before RETRY. */
     uint64_t held;         /* Bit per operation type that doesn't complete. */
     uint32_t failures;     /* So many CAPTUREs of L end RETRY. */
@@ -404,7 +405,8 @@ static bool dropped(const struct vsr_message *m, uint64_t to)
     return ((g.cut & ends) != 0 && !called) ||
            (g.mute && m->type == VSR_MSG_PREPARE_OK) ||
            (g.unheard && m->type == VSR_MSG_COMMIT && to == L + 1) ||
-           (g.unprepared && m->type == VSR_MSG_PREPARE && to == L + 1);
+           (g.unprepared && m->type == VSR_MSG_PREPARE && to == L + 1) ||
+           (g.unpromised && m->type == VSR_MSG_EPOCH_STARTED && to == L + 1);
 }
 
 static bool deliver(void)
@@ -973,30 +975,47 @@ static void with_epoch(bool earlier, bool full)
     close_group();
 }
 
-/* A recovery in an unfinished handoff takes the group's checkpoint, though its
- * log holds the entry that closes it: it couldn't apply the CHECK_EPOCH below. */
-static void in_handoff(void)
+/* A recovery in an unfinished handoff keeps its history too, though its log
+ * holds a CHECK_EPOCH that it can't apply yet. The member stops with the epoch
+ * INSTALLED or, while its first APPLY is out, TRANSFERRING. */
+static void in_handoff(bool installed)
 {
     const struct vsr_check_epoch check = {1};
     open_group(NODES, VSR_REPLICATED, false, 0);
     submit_many(100, 4);
     run(12);
-    g.cut = bit(L);
+    g.unpromised = installed;
+    g.cut = installed ? 0 : bit(L);
     next_epoch();
     CHECK(ask(P, 901, 1, VSR_REQUEST_CHECK_EPOCH, &check) != 0);
     submit_many(200, 4);
     run(12);
+    g.held = installed ? 0 : UINT64_C(1) << VSR_OP_APPLY;
     g.cut = 0;
     run(30);
-    CHECK(status(L).state == VSR_STATE_TRANSITIONING);
-    CHECK(stored(L)->log_end == 11 && status(L).applied == 5);
+    CHECK(status(L).state ==
+          (installed ? VSR_STATE_NORMAL : VSR_STATE_TRANSITIONING));
+    CHECK(stored(L)->log_end == 11 && stored(L)->hard.committed == 10);
+    CHECK(stored(L)->hard.epoch->phase ==
+          (installed ? VSR_EPOCH_INSTALLED : VSR_EPOCH_TRANSFERRING));
+    CHECK(stored(L)->clients_through == (installed ? 5 : 4));
     stop(L);
+    g.held = 0;
     hint(P);
     hint(N);
+    CHECK(status(P).checkpoint_op == 10);
     restart(L);
     run(60);
+    const struct issued *issued = &g.issued[L];
     CHECK(status(L).state == VSR_STATE_NORMAL && status(L).epoch == 1);
-    CHECK(g.issued[L].restores == 1 && status(L).checkpoint_op == 10);
+    CHECK(issued->restores == 0 && issued->snapshots == 0);
+    CHECK(status(L).checkpoint_op == 0);
+    if (installed) {
+        CHECK(status(L).applied == 5 && issued->clients == 0);
+        g.unpromised = false;
+        run(30);
+    }
+    CHECK(status(L).configuration->phase == VSR_EPOCH_STEADY);
     same_state(P, L);
     close_group();
 }
@@ -1134,27 +1153,31 @@ static void renewed(uint32_t durability, bool handoff)
 
 /* L learns of an epoch that the others have installed, and its log fills with a
  * CHECK_EPOCH of that epoch. It can't apply it before its own handoff ends, nor
- * go on without room. It asks again until a donor has a checkpoint past it. */
+ * go on without room. It applies and captures the two entries past the boundary
+ * that it may, and asks again until a donor has a checkpoint past the rest. */
 static void blocked(uint32_t durability)
 {
     const struct vsr_check_epoch check = {1};
+    tune.batch = 1; /* The application stands at the boundary once. */
     open_group(NODES, durability, false, 0);
+    tune.batch = 0;
     submit_many(100, 4);
     run(12);
     g.cut = bit(L);
     next_epoch();
+    submit_many(150, 2);
     CHECK(ask(P, 901, 1, VSR_REQUEST_CHECK_EPOCH, &check) != 0);
     submit_many(200, 10);
     run(12);
-    CHECK(status(P).applied == 16 && status(L).applied == 4);
+    CHECK(status(P).applied == 18 && status(L).applied == 4);
     room(L, 4);
     g.cut = 0;
     run(20 * RETRY);
     const struct issued *issued = &g.issued[L];
     CHECK(status(L).state == VSR_STATE_TRANSITIONING);
-    CHECK(status(L).epoch == 1 && status(L).applied == 5);
+    CHECK(status(L).epoch == 1 && status(L).applied == 7);
     CHECK(stored(L)->log_end == 9 && issued->appended == 8);
-    CHECK(issued->captures == 1 && issued->published == 5);
+    CHECK(issued->captures == 1 && issued->published == 7);
     const uint32_t stores = issued->stores, fetches = issued->fetches;
     run(20 * RETRY);
     CHECK(issued->stores == stores && issued->fetches >= fetches + 5);
@@ -1163,6 +1186,43 @@ static void blocked(uint32_t durability)
     hint(N);
     run(10 * RETRY);
     CHECK(status(L).state == VSR_STATE_NORMAL && issued->restores == 1);
+    same_state(P, L);
+    close_group();
+}
+
+/* A recovery that stops before such an entry, with an epoch INSTALLED and the log
+ * full with that entry and the next two. The group's checkpoint closes with the
+ * last of them. The member keeps its own at first, and takes the group's when
+ * that got it nowhere, though nobody takes a newer one. */
+static void blocked_recovery(void)
+{
+    const struct vsr_check_epoch check = {1};
+    open_group(NODES, VSR_REPLICATED, false, 0);
+    submit_many(100, 4);
+    run(12);
+    g.unpromised = true;
+    next_epoch();
+    submit_many(150, 2);
+    CHECK(ask(P, 901, 1, VSR_REQUEST_CHECK_EPOCH, &check) != 0);
+    submit_many(200, 2);
+    run(12);
+    CHECK(status(L).applied == 7 && stored(L)->log_end == 11);
+    hint(L);
+    stop(L);
+    hint(P);
+    hint(N);
+    submit_many(300, 8);
+    run(12);
+    CHECK(status(P).applied == 18 && status(P).checkpoint_op == 10);
+    g.unpromised = false;
+    restart(L);
+    room(L, 0);
+    g.makes[L] = 100;
+    run(20 * RETRY);
+    CHECK(status(L).state == VSR_STATE_NORMAL);
+    CHECK(status(P).checkpoint_op == 10 && g.issued[L].restores == 1);
+    run(12);
+    CHECK(status(L).configuration->phase == VSR_EPOCH_STEADY);
     same_state(P, L);
     close_group();
 }
@@ -1743,7 +1803,9 @@ int main(void)
         kept((way & 1) != 0, (way & 2) != 0, 0);
         with_epoch((way & 1) != 0, (way & 2) != 0);
     }
-    in_handoff();
+    in_handoff(false);
+    in_handoff(true);
+    blocked_recovery();
     kept(false, true, 10);
     kept(true, true, 10);
     start(NODES, VSR_DURABLE, 5, false, true);

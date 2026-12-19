@@ -79,8 +79,8 @@ If the recovered history shows that boundary committed, the replay phase waits
 without starting another round: it stores no NORMAL record and keeps
 `quorum_recovery`. Commit notification reaches the entry, the epoch module enters
 the next epoch, and the recovery starts again there. A full member can't get past
-the phase anyway, because it must apply the entry first. A witness applies nothing,
-so the rule is what holds it.
+the phase before that notification anyway. A witness's replay waits for none, so the
+rule is what holds it.
 
 ### Boot restore
 
@@ -110,17 +110,19 @@ recovery.
 was recovered (`vsr_checkpoint_adopt` with none: genesis on a full member,
 nothing on a witness). It waits for the checkpoint module, application and
 results to be idle, the adoption to have succeeded, and a full member's
-application and stored client results to reach `applied_needed`. If the host has
-no room for another entry, it then waits until a checkpoint of what is applied is
-published, or room is reported
+replay to be over (`replayed`). If the host has no room for another entry, it
+then waits until a checkpoint of what is applied is published, or room is reported
 (decisions/full-log-takes-a-checkpoint). It loads
 the last log entry when an uncommitted suffix's tail is not cached, then
 sets `warmed`, turns replay off and enters the recorded state: NORMAL,
 VIEW_CHANGE in the recorded view, or TRANSITIONING.
 
-`applied_needed` is `stable_commit`, except for a replica that is not a
+A replay is over once the application and the stored client results reach
+`applied_limit`. That is `stable_commit`, except for a replica that is not a
 full member of the current group but is a witness there or was a full
-member of the previous group: it needs only through the epoch boundary.
+member of the previous group: it applies only through the epoch boundary.
+In an unfinished handoff a replay is over at the boundary already, and the rest
+is applied after the restart ([transfer.md](transfer.md) "State transfer").
 
 ## Known limits
 

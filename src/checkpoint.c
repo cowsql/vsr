@@ -711,7 +711,7 @@ static bool capture_poll(struct vsr *v)
     const struct vsr_snapshot_task task = {object.op, v->status.stored_sequence,
                                            0, &object, NULL};
     if (protocol->application_busy || protocol->results_pending ||
-        protocol->clients_stored < v->status.applied)
+        protocol->clients_stored != v->status.applied)
         return false;
     if (!capture_capacity(v, 0, 0)) {
         if (maintenance_evict(v))
@@ -1092,8 +1092,10 @@ bool vsr_checkpoint_poll(struct vsr *v)
             return true;
         }
     }
+    /* A replay that goes on in NORMAL has the store ahead of the application: an
+     * image now would hold client records past its own op. */
     if (!protocol->application_busy && !protocol->results_pending &&
-        protocol->clients_stored >= v->status.applied && capture_due(v)) {
+        protocol->clients_stored == v->status.applied && capture_due(v)) {
         if (checkpoint->published != VSR_INDEX_NONE &&
             v->status.applied <= v->status.checkpoint_op) {
             protocol->checkpoint_requested = false;
