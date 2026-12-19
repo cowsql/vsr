@@ -6,18 +6,10 @@ Tests: `tests/unit/store.c`, `tests/integration/crash_points.c`, `tests/fuzzy/re
 
 ## Purpose
 
-This doc gives the bytes a replica's store keeps on disk and what the store
-does with them at open and when it reuses space:
-
-- the `log` file: its superblocks, segment headers, records and PADs;
-- the `clients-<id>` files that hold the checkpoints' client tables;
-- how the store creates a log, and how it scans one to recover it;
-- when a segment slot frees for reuse.
-
-[store-open.md](store-open.md) says which log an open recovers, refuses or
-sets aside. [store.md](store.md) holds the store's design in memory: the tail
-ring, the write pipeline and the indexes. [snapshot.md](snapshot.md) holds the
-module that writes, reads and fetches the clients files.
+This doc describes the `log` and `clients-<id>` layouts, log creation and
+recovery, and segment reuse. [store-open.md](store-open.md) explains refusals
+and damage; [store.md](store.md) covers the tail ring, writes and indexes;
+[snapshot.md](snapshot.md) covers client file operations.
 
 Every layout is little-endian. Every structure is a multiple of 8 bytes
 and every variable part is padded to 8 with zeros. Two trailing u32 CRCs
@@ -91,7 +83,7 @@ continues the CRC of the bytes before it.
   starts at byte `2 × block_bytes + i × segment_bytes`.
 - **Header size.** `header_blocks` is `vsr_io_codec_segment_limit`, the
   largest header the core limits allow, rounded up to whole blocks:
-  `80 + 32 + 32 + E + (32 + E + 8 + pad8(manifest_bytes)) + 4`, with `E`
+  `80 + 32 + 64 + E + (32 + E + 8 + pad8(manifest_bytes)) + 4`, with `E`
   as in "The record limit". Every slot reserves that many blocks for its
   header.
 - **Checks.** `vsr_io_store_check` requires `segments ≥ 2` and
@@ -124,7 +116,7 @@ block 0 and copy B at the start of block 1. The rest of each block is zero.
 | Offset | Field | Bytes | Meaning |
 | --- | --- | --- | --- |
 | 0 | `magic` | 4 | `0x31425353`, "SSB1" |
-| 4 | `format` | 4 | `VSR_IO_STORE_FORMAT`, 2 (`include/vsr-io.h`) |
+| 4 | `format` | 4 | `VSR_IO_STORE_FORMAT`, 3 (`include/vsr-io.h`) |
 | 8 | `generation` | 8 | Random and nonzero, drawn at creation (`vsr_io_engine_random`); every header and record carries it |
 | 16 | `revision` | 8 | Superblock write counter, 1 at creation |
 | 24 | `cluster_hi` | 8 | The identity; zero until the IDENTITY change |
@@ -142,10 +134,10 @@ block 0 and copy B at the start of block 1. The rest of each block is zero.
 | 96 | `crc` | 4 | Over bytes [0, 96) |
 | 100 | `reserved` | 4 | Zero |
 
-A copy is valid when its magic and CRC match and, in this format, its
-`reserved` field and the rest of its block are zero
-(`vsr_io_codec_get_superblock`). Recovery takes the valid copy with the
-greater revision, and refuses another format.
+Recovery picks the valid copy with the greater revision. Magic and CRC
+identify even an older format: it is refused, not replayed or set aside.
+Format 3 also requires zero `reserved` and block padding. The superblock
+points to the start segment; it does not carry the hard state.
 
 **Creation** writes both copies in one write of two blocks: revision 1,
 run 1, start segment 1 in slot 0, `slots` equal to `segments`, floor 0 and
@@ -202,9 +194,9 @@ When STATE is set, the fixed part is followed by:
 
 1. `vsr_io_wire_identity`, 32 bytes: `cluster_hi`, `cluster_lo` and
    `replica` (u64 each), then u32 `durability` and a zero u32.
-2. `vsr_io_wire_hard_state`, 40 bytes: `view`, `last_normal_view` and
-   `committed` (u64 each), then u32 `state`, `role` and `recovery_owed` and
-   a zero u32.
+2. `vsr_io_wire_hard_state` (64 bytes): u64 `view`, `last_normal_view`,
+   `committed`, `promised`, `survived`; u32 `state`, `role`, `recovery_owed`,
+   `origin`, `partial`, zero `reserved`.
 3. The hard state's EPOCH: a 16-byte header, then the current membership
    and, when the header's flag says so, the previous one. A membership is
    16 bytes plus 16 per member.
@@ -264,7 +256,7 @@ descriptors. Zeros then pad the record to a multiple of 8.
 | APPEND (0) | entries, at least 1 | `count` ENTRY objects as on the wire, with no ENTRIES header |
 | TRUNCATE (1), TRIM (6) | 0 | None; `first` names the op |
 | CLIENTS (2) | records, at least 1 | `count` client records, each followed by its result bytes padded to 8 |
-| HARD_STATE (3) | 1 | `vsr_io_wire_hard_state`, then its EPOCH |
+| HARD_STATE (3) | 1 | the same 64-byte hard state as in the segment header, then its EPOCH |
 | PUBLISH_CHECKPOINT (4), RESTORE_CHECKPOINT (5) | 1 | CHECKPOINT, with its EPOCH and manifest blob |
 | IDENTITY (7) | 1 | `vsr_io_wire_identity`, in transaction 1 only |
 
@@ -300,7 +292,7 @@ for the largest EPOCH, it is:
 48 + 8 × 24
 + batch_entries × (56 + M) + message_bytes          APPEND
 + batch_entries × (40 + pad8(result_bytes))         CLIENTS
-+ 40 + E                                            HARD_STATE
++ 64 + E                                            HARD_STATE
 + 2 × (32 + E + 8 + pad8(manifest_bytes))           PUBLISH, RESTORE
 + 32                                                IDENTITY
 ```
@@ -322,10 +314,10 @@ end.
 
 ## Clients file
 
-Each retained checkpoint has a file `clients-<id>` in the replica's
-directory (decisions/client-table-files). The id is written as 32
-lowercase hex digits, `hi` then `lo` (`vsr_io_codec_clients_name`; with
-its NUL the name takes `VSR_IO_CLIENTS_NAME_BYTES`, 41).
+A checkpoint's `clients-<id>` file holds client records, not hard state
+(decisions/client-table-files). Its 32 lowercase hex digits are `hi` then
+`lo` (`vsr_io_codec_clients_name`; `VSR_IO_CLIENTS_NAME_BYTES` is 41
+including the NUL).
 
 ```
  |header 64|record|record|...|trailer 16|
@@ -486,7 +478,8 @@ it with `FAILED`.
    anchor's id is also the client base's id. The header also gives
    `log_begin`, `log_end` and `client_base`. The last sequence becomes the
    header's `last_sequence` and the current run the header's run. Deep
-   copies go into the store's state region.
+   copies go into the store's state region. Invalid restart fields or a
+   report outside the start log's bounds make the log damaged.
 5. **Chain.** Scan the start slot's data in reads of one slab, rounded down
    to whole blocks and cut at the slot's end. At each position:
    - A PAD is accepted only when its length runs exactly to the block's
@@ -508,8 +501,10 @@ it with `FAILED`.
    - A record the chain takes goes to the indexes through `index_apply`,
      the function a STORE uses (decisions/index-apply). The log is damaged
      when valid bytes contradict it, and refused when an index is full.
-     An APPEND of held entries fills in an op whose older record was in a
-     freed slot; the clients' retained entries are then rebuilt in op order.
+     This includes a decreasing `promised` or a restart report outside the
+     resulting log's bounds, checked after all changes. An APPEND of held
+     entries fills in an op whose older record was in a freed slot; the
+     clients' retained entries are then rebuilt in op order.
    - After each such record the store names no older revision. It clears the
      op ring below `log_begin` and drops the versions, as a RECLAIM of the
      record's sequence would (decisions/truncate-waits-for-versions). Ops
@@ -725,7 +720,10 @@ ahead of need ([store-room.md](store-room.md)).
     SYNC), `test_recover_stale`, `test_recover_superblocks`,
     `test_recover_reread`, `test_recover_modes` and `test_recover_splice`.
     The `test_review_*` cases add crashes during recovery, unreplayed ops, scan gaps, the successor rules, header
-    floors and short files.
+    floors and short files. `test_recover_restart_hard` checks the fields
+    from a record and from the start header after that record's slot frees.
+    Bad promise, survival bound and partial flag tests check both live
+    STORE and recovery.
 - `tests/fuzzy/recovery.c` runs the same harness's random walk under
   libFuzzer. It builds logs through STOREs, SYNCs, RECLAIMs, LOADs, writes,
   flushes and growths that fail, and crashes with torn writes, lost blocks or

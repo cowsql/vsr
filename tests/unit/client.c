@@ -491,6 +491,8 @@ static void reply_done(void)
     wrong.flags = 0;
     wrong.status = VSR_REPLY_TIMEOUT;
     CHECK(reply(c, lane, &wrong, 1, &o) == VSR_CLIENT_IGNORE);
+    wrong.status = VSR_REPLY_RESTARTED;
+    CHECK(reply(c, lane, &wrong, 1, &o) == VSR_CLIENT_IGNORE);
     wrong.status = VSR_REPLY_CLIENT_STATE;
     CHECK(reply(c, lane, &wrong, 1, &o) == VSR_CLIENT_IGNORE);
     wrong.status = VSR_REPLY_CLIENT_UNKNOWN;
@@ -1013,7 +1015,7 @@ static void reads(void)
     CHECK(vsr_client_read(c, VSR_READ_LINEARIZABLE, VSR_NO_DEADLINE, &barrier,
                           &replica) == VSR_OK);
     CHECK(replica == 3 && barrier.consistency == VSR_READ_LINEARIZABLE);
-    CHECK(barrier.deadline_ns == VSR_NO_DEADLINE && barrier.reserved == 0);
+    CHECK(barrier.deadline_ns == VSR_NO_DEADLINE && barrier.restart == 0);
     const uint64_t expected[] = {1, 3, 4, 1, 3};
     for (size_t i = 0; i < sizeof(expected) / sizeof(expected[0]); i++) {
         CHECK(vsr_client_read(c, VSR_READ_CAUSAL, 100 + i, &barrier,

@@ -63,8 +63,9 @@ the fetch server, and [restart.md](restart.md) the restart of a whole group.
    (`same_offer`); `first < next <= end`; consecutive ops; and within the
    request's entry and byte limits.
 6. An offer slot is immutable while used: its revision, metadata, epoch and
-   checkpoint are copies taken once. Its revision is kept from RECLAIM
-   (`vsr_transition_min_sequence`), and on a full member its checkpoint
+   checkpoint are copies taken once. Metadata includes `survived`, `origin`
+   and `partial`; it uses the usual retained log end. Its revision is kept
+   from RECLAIM (`vsr_transition_min_sequence`), and on a full member its checkpoint
    image stays pinned, until the slot is released. Short of
    `vsr_transition_stop`, a slot with references is never released or
    reused. A target selected from the replica's own offer keeps that
@@ -79,8 +80,9 @@ the fetch server, and [restart.md](restart.md) the restart of a whole group.
    best offer is that primary's. The view is at or above the replica's
    `last_normal_view`, but may be below its stored view, which it keeps until
    then (decisions/recovery-takes-the-told-view). The replica stays owed a quorum recovery
-   (`quorum_recovery`) until such a recovery completes, or until it settles the
-   debt as a learner: by the same answers, and a history that holds no RECONFIGURE of
+   (`recovery_owed` is not `VSR_OWED_NONE`) until such a recovery completes,
+   or until it settles the debt as a learner: by the same answers, and a
+   history that holds no RECONFIGURE of
    the epoch to its end (decisions/learner-settles-its-debt). No recovery completes in an
    epoch whose recovered log ends in a RECONFIGURE of that epoch, committed
    or not. A replica that the current group names as a witness also waits until
@@ -153,9 +155,8 @@ per-member array and every descriptor it keeps is inline, sized by
   its view's primary sent, the discovery peer and the warm-up and epoch donor
   cursors, timers (`retry_at`, `election_at`, `warm_at`), whether the round
   waits before it asks anybody (`pausing`), the boot-restore
-  state, the sequence of the old-epoch fence's STORE and the flags
-  `quorum_recovery`,
-  `uninitialized_hint`, `warmed`, `rebuilt` (an earlier round of the transfer
+  state, the sequence of the old-epoch fence's STORE, `recovery_owed`, and
+  the flags `uninitialized_hint`, `warmed`, `rebuilt` (an earlier round of the transfer
   under way has installed its checkpoint) and `redirect_pending`.
 
 `reset_round` ends a round. It cancels an adopted snapshot, clears the best
@@ -245,9 +246,9 @@ below `UINT64_MAX`, if the replica is a member of the current group;
 otherwise it does nothing. It ends the previous round, sets
 `VSR_STATE_VIEW_CHANGE`, the view and its primary, marks the hard state
 dirty, and arms the retry timer now. The election timer stays unarmed until
-the round is called (below). `next_view` enters
-the view after the current one, and fails the replica with
-`VSR_FAILURE_EXHAUSTED` at the end of the view space.
+the round is called (below). `next_view` increments the current view
+within its restart number. It fails with `VSR_FAILURE_EXHAUSTED` if the next
+view would cross that boundary or reach the reserved `UINT64_MAX`.
 
 `view_poll` runs the round while no target is selected, the hard state is
 safe and the replica isn't aside:
@@ -377,7 +378,7 @@ The epoch module drives the handoff (see [epochs.md](epochs.md)). It calls:
   checkpoint module. A RECOVERING record stays RECOVERING while the replica
   recovers; otherwise a TRANSFERRING epoch whose boundary is past the
   record's commitment is recorded TRANSITIONING.
-- `vsr_transition_recovery_owed`: `quorum_recovery`, which
+- `vsr_transition_recovery_owed`: the `enum vsr_recovery_owed` value that
   `vsr_protocol_hard` records in every hard state.
 - `vsr_transition_issued`: adds to a hard state what this module's NORMAL record
   says, from its STORE until the replica enters NORMAL (`TARGET_NORMAL`): the

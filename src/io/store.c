@@ -2214,6 +2214,10 @@ static int32_t apply_hard_state(struct vsr_io_store *store,
     if (rc != VSR_OK) {
         return decode_failure(store, rc);
     }
+    if (!vsr_hard_restart_fields_valid(&hard) ||
+        hard.promised < store->hard.promised) {
+        return VSR_IO_CORRUPT;
+    }
     store->hard = hard;
     return VSR_IO_OK;
 }
@@ -2433,6 +2437,13 @@ static bool index_apply(struct vsr_io_store *store, uint64_t offset,
         if (*status != VSR_IO_OK) {
             return false;
         }
+    }
+    /* Check against the resulting log, after any changes to its end. */
+    if (store->hard.epoch != NULL &&
+        !vsr_hard_restart_report_valid(
+            &store->hard, store->log_end != 0 ? store->log_end : 1)) {
+        *status = VSR_IO_CORRUPT;
+        return false;
     }
     return true;
 }
@@ -5142,6 +5153,11 @@ static int32_t recovery_install(struct vsr_io_store *store,
     struct vsr_io_bump anchor_region;
     bool state = (fixed->flags & VSR_IO_SEGMENT_STATE) != 0;
 
+    if (state && (!vsr_hard_restart_fields_valid(hard) ||
+                  !vsr_hard_restart_report_valid(
+                      hard, fixed->log_end != 0 ? fixed->log_end : 1))) {
+        return VSR_IO_CORRUPT;
+    }
     state_regions(store, &hard_region, &anchor_region);
     memset(&store->hard, 0, sizeof(store->hard));
     memset(&store->anchor, 0, sizeof(store->anchor));
@@ -5229,12 +5245,15 @@ static void recovery_header(struct vsr_io_store *store)
             recovery_refuse(store, refusal);
             return;
         }
-        r->started = 1;
         status = recovery_install(store, &fixed, &identity, &hard, checkpoint);
-        if (status != VSR_IO_OK) {
+        if (status == VSR_IO_OK) {
+            r->started = 1;
+        } else if (status != VSR_IO_CORRUPT) {
             recovery_fail(store, status);
             return;
         }
+        /* An unusable start header is damage, after checking the other
+         * headers for refusals as with an unreadable start slot. */
     }
     r->slot++;
     r->retried = 0;

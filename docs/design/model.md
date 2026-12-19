@@ -108,6 +108,9 @@ Every replica must use the same policy. The core checks only that a recovered
 store was written under the policy, cluster, and replica it starts with; a
 mismatch fails the replica with `VSR_FAILURE_IDENTITY`. A `VSR_DURABLE` restart
 whose store records an unfinished quorum recovery resumes that recovery.
+The stored debt distinguishes a replicated-mode restart of an intact store
+from a missing or set-aside store; reopening a surviving store preserves any
+outstanding debt.
 
 A recovering replica contributes no vote to its own recovery: it needs
 responses from `n - f` other members. Missing durable storage under
@@ -119,9 +122,12 @@ reports corruption to the core fences the replica.
 Neither case authorizes creation of a new cluster: `VSR_START_NEW` and
 `VSR_START_JOIN` require an empty store and fail with `VSR_FAILURE_IDENTITY`
 on an existing one. Replicated mode cannot recover from loss of all
-sufficiently recent copies. A zero-fault configuration has no spare replica
-with which to complete quorum recovery after state loss: such a member stays
-`RECOVERING` in its own epoch.
+sufficiently recent copies. The view reserves a restart number, and
+stores and offers can carry the associated metadata, but the core does
+not run the [whole-group restart round](../protocol-restart.md). A local
+view change cannot advance the restart number. A zero-fault configuration
+has no spare replica with which to complete quorum recovery after state loss:
+such a member stays `RECOVERING` in its own epoch.
 
 ## Storage and application state
 
@@ -240,8 +246,10 @@ is answered `TIMEOUT`.
 A causal read can use a normal full backup and guarantees only its requested
 applied minimum within this cluster. A witness, or a backup asked for a
 linearizable read, answers `NOT_PRIMARY`. Clients carry operation positions
-from completed writes and read fences to preserve their dependencies. Reads
-that mutate application state must be logged commands.
+from completed writes and read fences to preserve their dependencies. The
+barrier has a restart field for that position; the core checks its range but
+does not use it to qualify `min_op`. Reads that mutate application state must
+be logged commands.
 
 ## Memory, scheduling, and failure
 

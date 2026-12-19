@@ -29,6 +29,24 @@
 
 #define CHECK_LAYOUT(test, name) _Static_assert((test), #name)
 
+/* The number occupies exactly the high 24 bits, including their boundaries. */
+CHECK_LAYOUT(VSR_VIEW_COUNT_BITS == 40u, view_count_is_40_bits);
+CHECK_LAYOUT(VSR_MAX_RESTART == UINT32_C(0xffffff), restart_max_is_24_bits);
+CHECK_LAYOUT(VSR_VIEW_FIRST(0) == 0 && VSR_VIEW_RESTART(0) == 0,
+             view_zero_is_restart_zero);
+CHECK_LAYOUT(VSR_VIEW_FIRST(3) == UINT64_C(0x0000030000000000),
+             third_first_view);
+CHECK_LAYOUT(VSR_VIEW_RESTART(VSR_VIEW_FIRST(3) - 1) == 2, prior_last_view);
+CHECK_LAYOUT(VSR_VIEW_RESTART(VSR_VIEW_FIRST(3)) == 3, first_view);
+CHECK_LAYOUT(VSR_VIEW_RESTART(VSR_VIEW_FIRST(3) + 7) == 3, intermediate_view);
+CHECK_LAYOUT(VSR_VIEW_RESTART(VSR_VIEW_FIRST(4) - 1) == 3, last_view);
+CHECK_LAYOUT(VSR_VIEW_FIRST(VSR_MAX_RESTART) == UINT64_C(0xffffff0000000000),
+             highest_first_view);
+CHECK_LAYOUT(VSR_VIEW_RESTART(VSR_VIEW_FIRST(VSR_MAX_RESTART)) ==
+                     VSR_MAX_RESTART &&
+                 VSR_VIEW_RESTART(UINT64_MAX - 1) == VSR_MAX_RESTART,
+             highest_first_and_last_view);
+
 #if UINTPTR_MAX == UINT64_MAX
 CHECK_LAYOUT(sizeof(struct vsr_event) == 32, event_is_32_bytes);
 CHECK_LAYOUT(sizeof(struct vsr_op) == 32, operation_is_32_bytes);
@@ -39,7 +57,16 @@ CHECK_LAYOUT(sizeof(struct vsr_member) == 16, member_is_16_bytes);
 CHECK_LAYOUT(sizeof(struct vsr_client_record) == 64, client_record_is_64_bytes);
 CHECK_LAYOUT(sizeof(struct vsr_read_barrier) == 24, read_barrier_is_24_bytes);
 CHECK_LAYOUT(sizeof(struct vsr_failure) == 24, failure_is_24_bytes);
-CHECK_LAYOUT(sizeof(struct vsr_status) == 128, status_is_128_bytes);
+CHECK_LAYOUT(sizeof(struct vsr_status) == 136, status_is_136_bytes);
+CHECK_LAYOUT(sizeof(struct vsr_hard_state) == 72, hard_state_is_72_bytes);
+CHECK_LAYOUT(sizeof(struct vsr_log_state) == 112, log_state_is_112_bytes);
+CHECK_LAYOUT(sizeof(struct vsr_restart_call) == 56, restart_call_is_56_bytes);
+CHECK_LAYOUT(sizeof(struct vsr_restart_answer) == 72,
+             restart_answer_is_72_bytes);
+CHECK_LAYOUT(sizeof(struct vsr_restart_order) == 136,
+             restart_order_is_136_bytes);
+CHECK_LAYOUT(offsetof(struct vsr_read_barrier, restart) == 20,
+             read_restart_offset);
 CHECK_LAYOUT(sizeof(struct vsr_check_epoch) == 8, epoch_target_is_8_bytes);
 CHECK_LAYOUT(offsetof(struct vsr_event, data) == 16, event_body_offset);
 CHECK_LAYOUT(offsetof(struct vsr_op, data) == 16, operation_body_offset);
@@ -102,7 +129,7 @@ int vsr_header_payload_check(const struct vsr *v,
     const struct vsr_store_identity identity = {
         {UINT64_C(1), UINT64_C(2)}, UINT64_C(7), VSR_DURABLE, 0};
     const struct vsr_hard_state hard = {
-        0, 0, 0, &epoch, VSR_HARD_NORMAL, VSR_MEMBER_FULL, 0, 0};
+        .epoch = &epoch, .state = VSR_HARD_NORMAL, .role = VSR_MEMBER_FULL};
     const struct vsr_recovered recovered = {
         identity, UINT64_C(1), UINT64_C(1), UINT64_C(1),
         hard,     NULL,        UINT64_C(0)};
@@ -115,15 +142,10 @@ int vsr_header_payload_check(const struct vsr *v,
                                          {VSR_STORE_HARD_STATE, 1, 0, &hard}};
     const struct vsr_store transaction = {UINT64_C(1), changes, 2, 0};
     const struct vsr_log_state offer = {
-        {{UINT64_C(3), UINT64_C(4)}, UINT64_C(1)},
-        0,
-        0,
-        0,
-        UINT64_C(1),
-        UINT64_C(1),
-        &epoch,
-        {NULL, 0, 0},
-        NULL};
+        .revision = {{UINT64_C(3), UINT64_C(4)}, UINT64_C(1)},
+        .log_begin = 1,
+        .log_end = 1,
+        .epoch = &epoch};
     const struct vsr_state_chunk chunk = {
         {{UINT64_C(5), UINT64_C(6)}, UINT64_C(1)}, offer, 0, 0};
     const struct vsr_message message = {

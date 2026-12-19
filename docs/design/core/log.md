@@ -126,12 +126,13 @@ floor rises, one at a time.
 
 ### Hard state
 
-`vsr_protocol_hard` builds the record from the status: view,
-`last_normal_view`, `desired_commit`, the configuration, the role, whether the
-replica owes a quorum recovery (`vsr_transition_recovery_owed`), and a
-state mapped from the replica's state (VIEW_CHANGE; RECOVERING for
-RECOVERING and WARMING; TRANSITIONING; RETIRED; NORMAL otherwise). Every hard
-state is built there, whichever module stores it. Some changes are stored first
+`vsr_protocol_hard` builds the record from protocol state and status: view,
+`last_normal_view`, `desired_commit`, the configuration, the role,
+`promised`, `survived`, `origin`, `partial`, the reason a recovery is owed
+(`vsr_transition_recovery_owed`), and a state mapped from the replica's
+state (VIEW_CHANGE; RECOVERING for RECOVERING and WARMING; TRANSITIONING;
+RETIRED; NORMAL otherwise). Every hard state is built there, whichever
+module stores it. Some changes are stored first
 and reach the status only once they are safe, and a record built from the status
 alone would undo them. So the modules that issue them add them to each record
 until then: `vsr_transition_issued` a transfer's NORMAL and the end of a quorum
@@ -145,9 +146,9 @@ records the transaction as `hard_sequence`. `hard_dirty` stays set while the
 written commitment is below `desired_commit`.
 
 `hard_issued` is a copy of the last record issued, whichever path issued it, or
-of the one the boot recovered. When the clamped record says the same,
-`store_poll` leaves HARD_STATE out, and issues no STORE if nothing else is
-pending; `hard_dirty` clears as if it had been written, and `hard_sequence`
+of the one the boot recovered. If the clamped record says the same,
+including its restart fields and recovery debt, `store_poll` leaves
+HARD_STATE out and issues no STORE if nothing else is pending; `hard_dirty` clears as if it had been written, and `hard_sequence`
 still names the STORE that carries it. The one exception is a pending
 IDENTITY, which always goes with a hard state
 ([decisions/unchanged-hard-state-not-stored](../decisions/unchanged-hard-state-not-stored.md)).
@@ -173,7 +174,8 @@ A loaded store must match the options' cluster, replica and durability and
 be opened with `VSR_START_RECOVER`, or the replica fences with
 `VSR_FAILURE_IDENTITY`; a load that ends REFUSED fences it so before it
 gets here (`completion_failure`). Its hard state restores view, role, configuration
-(which resets the peers), commitment and `last_normal_view`; its sequence
+(which resets the peers), commitment, `last_normal_view` and the four
+restart fields (`promised`, `survived`, `origin`, `partial`); its sequence
 restores every sequence frontier, including `hard_sequence`; its
 `clients_through`, up to the recovered commitment, restores `clients_stored`
 ([decisions/replay-keeps-stored-results](../decisions/replay-keeps-stored-results.md));

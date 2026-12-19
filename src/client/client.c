@@ -567,7 +567,7 @@ static void apply(struct vsr_client *client, const struct vsr_reply *reply,
 static int check_reply(const struct vsr_client *client,
                        const struct vsr_reply *reply)
 {
-    if (reply->status > VSR_REPLY_TIMEOUT ||
+    if (reply->status > VSR_REPLY_RESTARTED ||
         (reply->flags & ~(uint32_t)VSR_REPLY_EXECUTED) != 0 ||
         reply->view == UINT64_MAX || reply->op == UINT64_MAX) {
         return VSR_EINVAL;
@@ -671,7 +671,7 @@ int vsr_client_reply(struct vsr_client *client, uint32_t lane,
         back_off(client, lane, backoff(client, slot->busy_streak), now_ns,
                  outcome);
         break;
-    default: /* CLIENT_STATE, CLIENT_UNKNOWN, TIMEOUT. */
+    default: /* CLIENT_STATE, CLIENT_UNKNOWN, TIMEOUT, RESTARTED. */
         return VSR_OK;
     }
     return shape;

@@ -177,6 +177,14 @@ The message bodies follow the type comments of `enum vsr_message_type`:
 - START_EPOCH and NEW_EPOCH carry an epoch whose boundary is the number.
 - CHECKPOINT carries a checkpoint whose op is the number.
 - READ_PROBE and READ_ACK carry a nonce.
+- RESTART_CALL carries a nonce, a ballot (zero or a view of a nonzero
+  restart number), an epoch, and a `gone` mask with no bits outside its
+  current membership. The leader is zero or a FULL member of that group.
+  Only `VSR_RESTART_LOSSY` is allowed in its flags. The number is zero.
+- RESTART_ANSWER carries a nonce, a hold that is either an all-zero nonce
+  or a valid nonce, a promise in the same domain as a ballot, known
+  STUCK/LOST flags and zero `reserved`. The number is zero. Its optional
+  log state has no entries; when partial, `log_end == committed + 1`.
 
 An unknown message type is `VSR_EINVAL`. The `message_bytes` bound counts
 only the blob bytes the message itself adds to the context.
@@ -187,9 +195,12 @@ other events carry the IDs and data their type comments in
 `enum vsr_event_type` give: TIME a time below `UINT64_MAX` and no data;
 MESSAGE ID zero; REQUEST, CLIENT_QUERY and READ a nonzero ID, with a
 present client ID for CLIENT_QUERY, and a `min_op` below `UINT64_MAX`, a
-known consistency and zero `reserved` for READ; CHECKPOINT and STOP ID
-zero and no data; ROOM and CLIENT_ROOM any ID and no data. A READ's `deadline_ns` takes any value. An unknown event
-type is `VSR_EINVAL`.
+known consistency and `restart <= VSR_MAX_RESTART` for READ. RESTART has
+ID zero and a `vsr_restart_order` with at most `VSR_MAX_MEMBERS` strictly
+increasing nonzero IDs, zero unused IDs and only the `VSR_RESTART_LOSSY`
+flag allowed. CHECKPOINT and STOP have ID zero and no data; ROOM and
+CLIENT_ROOM have any ID and no data. A READ's `deadline_ns` takes any value.
+An unknown event type is `VSR_EINVAL`.
 
 ### Request bodies and logged entries
 
@@ -228,19 +239,25 @@ A message's log state also requires a present revision, a `view` below
 `UINT64_MAX`, `last_normal_view <= view`, the epoch boundary within
 `committed` (V10),
 a checkpoint whose epoch is not later than the state's, and entries inside
-`[log_begin, log_end)`.
+`[log_begin, log_end)`. It requires `partial` to be 0 or 1, `survived` to be
+less than `log_end`, and `origin` below the restart number of the last
+normal view (or both `origin` and `survived` zero). Only RESTART_ANSWER
+requires a partial offer to end at `committed + 1`.
 
 Recovered state checks the same bounds and adds the hard-state rules of
 `struct vsr_hard_state` and the adapter reference's "Initialization":
 `last_normal_view <= view`, equality in NORMAL, the boundary within
 `committed` except in the transferring case of V10, and a checkpoint epoch
-not later than the hard state's. Each of these latches
+not later than the hard state's. It checks the restart report (`survived`
+and `origin`) as for a log state. Each of these inconsistencies latches
 `VSR_FAILURE_STORAGE`. Identity and domain errors (a zero cluster or
 replica, an unknown durability, a nonzero identity `reserved`, a zero or
 `UINT64_MAX` sequence, a `UINT64_MAX` view or last normal view, an unknown
-hard state or role, a `recovery_owed` above 1, a nonzero hard-state
-`reserved`) are `VSR_EINVAL`. A recovery can be owed in any hard state, role
-or phase. A role of
+hard state, role or `recovery_owed`, a `partial` above 1, a `promised` outside
+the ballot domain, a nonzero hard-state `reserved`) are `VSR_EINVAL`. A
+recovery can be owed in any hard state, role or phase. The disk store checks
+the restart fields and report when indexing a transaction or installing a
+start header; only the store compares `promised` against a prior revision. A role of
 `VSR_MEMBER_NONE` is rejected; the protocol never persists a role this
 check rejects
 ([Restart and persistence](../../protocol.md#restart-and-persistence)).
@@ -311,7 +328,8 @@ surviving store warms up as.
   a COMPLETE's operation by ID (an unknown ID is `VSR_EINVAL` before any
   walk), then calls `vsr_validate_event` with a fresh context whose arena is
   the instance's whole arena. Only after validation succeeds does it check
-  time order, the STOPPING filter and lease uniqueness, then charge
+  that a RESTART order does not name this replica, time order, the STOPPING
+  filter and lease uniqueness, then charge
   `payload_bytes` against the pinned budget or the operation's reserved
   completion bytes. A blocked event (`VSR_AGAIN`) stays unconsumed and is
   validated again when retried.
@@ -370,6 +388,8 @@ graph is never hidden behind a fence.
   level of a request graph, request versus entry bodies, every message
   type, log bounds, event envelopes, each completion's shape errors against
   its latched inconsistencies, and the transferring exemption of V10.
+  `test_restart_messages`, `test_restart_order` and `test_hard_restart_fields`
+  pin the restart message, event and recovered-state checks.
 - `tests/fuzzy/validation.c` feeds fuzzed counts and fields to the blob,
   request, entries and message validators over real backing arrays; it
   relies on V3, since a count larger than a backing array also exceeds

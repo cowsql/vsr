@@ -245,6 +245,23 @@ static void *clone_message_body(struct mem_graph *graph,
         clone_log_state(graph, &chunk->state);
         return chunk;
     }
+    case VSR_MSG_RESTART_CALL: {
+        struct vsr_restart_call *call =
+            copy(graph, message->body, sizeof(*call));
+        call->epoch = mem_clone(graph, MEM_EPOCH, call->epoch);
+        return call;
+    }
+    case VSR_MSG_RESTART_ANSWER: {
+        struct vsr_restart_answer *answer =
+            copy(graph, message->body, sizeof(*answer));
+        if (answer->state != NULL) {
+            struct vsr_log_state *state =
+                copy(graph, answer->state, sizeof(*state));
+            clone_log_state(graph, state);
+            answer->state = state;
+        }
+        return answer;
+    }
     case VSR_MSG_START_EPOCH:
     case VSR_MSG_NEW_EPOCH:
         return mem_clone(graph, MEM_EPOCH, message->body);
@@ -404,6 +421,8 @@ void *mem_clone(struct mem_graph *graph, enum mem_kind kind, const void *object)
     }
     case MEM_READ_BARRIER:
         return copy(graph, object, sizeof(struct vsr_read_barrier));
+    case MEM_RESTART_ORDER:
+        return copy(graph, object, sizeof(struct vsr_restart_order));
     case MEM_READ_FENCE:
         return copy(graph, object, sizeof(struct vsr_read_fence));
     case MEM_SNAPSHOT_TASK: {
@@ -811,7 +830,10 @@ static int apply_change(const struct mem_store *store,
         const struct vsr_hard_state *hard = change->data;
         if (change->count != 1 || hard->committed < recovered->hard.committed ||
             hard->last_normal_view > hard->view || hard->epoch == NULL ||
-            hard->recovery_owed > 1 || hard->reserved != 0)
+            hard->recovery_owed > VSR_OWED_STORE || hard->reserved != 0 ||
+            hard->partial > 1 || hard->promised < recovered->hard.promised ||
+            (hard->promised != 0 && (hard->promised < VSR_VIEW_FIRST(1) ||
+                                     hard->promised == UINT64_MAX)))
             return VSR_IO_CORRUPT;
         if (recovered->hard.epoch != NULL) {
             const struct vsr_epoch *old = recovered->hard.epoch;
@@ -921,6 +943,11 @@ static int revision_build(const struct mem_store *store,
     if (revision->recovered.identity.replica == 0 ||
         revision->recovered.hard.epoch == NULL ||
         revision->recovered.hard.committed >= revision->recovered.log_end ||
+        revision->recovered.hard.survived >= revision->recovered.log_end ||
+        ((revision->recovered.hard.origin != 0 ||
+          revision->recovered.hard.survived != 0) &&
+         revision->recovered.hard.origin >=
+             VSR_VIEW_RESTART(revision->recovered.hard.last_normal_view)) ||
         revision->recovered.log_begin >
             revision->recovered.hard.committed + 1 ||
         (revision->recovered.log_begin > 1 &&

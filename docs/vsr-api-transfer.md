@@ -3,9 +3,13 @@
 This page belongs to the [adapter reference](vsr-api.md): how an adapter fetches log entries and checkpoints from other members and installs them.
 
 A log offer identifies the source incarnation and exact store sequence, view,
-last normal view, committed position, retained range, epoch, and optional
-checkpoint. `message.number` is the offered last op (`log_end - 1`), never the
-end of the included entry chunk. A bounded portion may accompany the offer.
+last normal view, committed position, retained range, restart report (`survived`
+and `origin`), `partial` flag, epoch, and optional checkpoint. In ordinary
+transfer messages `message.number` is the offered last op (`log_end - 1`),
+never the end of the included entry chunk. A bounded portion may accompany
+the offer. A RESTART_ANSWER instead has `message.number = 0` and may offer a
+log state without entries; a partial offer in that answer must end at
+`committed + 1`. This does not shorten ordinary transfer offers.
 The incarnation qualifies the revision, including when a store is reopened with
 the same sequence numbers. Revision zero is reserved for discovery requests.
 
