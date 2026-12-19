@@ -24,6 +24,9 @@ struct group {
     uint32_t answers; /* Offers and chunks delivered to it. */
     enum held held;   /* Applies under every schedule, as does: */
     bool gap;         /* PREPAREs to the lagging replica are lost. */
+    bool mark_partial; /* Mark discovery/recovery offers to lagging partial. */
+    unsigned partial_offers;
+    unsigned syncs;
 };
 
 enum schedule {
@@ -105,7 +108,9 @@ static void drive(struct group *group, enum schedule schedule)
                     continue;
                 if (node == lagging(group) && is_held(group, operation))
                     continue;
+                const bool sync = operation->type == VSR_OP_SYNC;
                 if (mem_node_complete(node, j, VSR_IO_OK)) {
+                    group->syncs += sync;
                     progress = true;
                     break;
                 }
@@ -150,6 +155,36 @@ static void drive(struct group *group, enum schedule schedule)
                  ((const struct vsr_fetch *)message->body)->first != 0);
             if (drop) {
                 mem_cluster_drop(group->cluster, i);
+                progress = true;
+            } else if (group->mark_partial && to == group->lagging &&
+                       message->type == VSR_MSG_NEW_STATE &&
+                       ((const struct vsr_state_chunk *)message->body)->first == 0) {
+                struct vsr_state_chunk chunk =
+                    *(const struct vsr_state_chunk *)message->body;
+                chunk.state.partial = 1;
+                struct vsr_message partial = *message;
+                partial.body = &chunk;
+                const struct vsr_event event = {VSR_EVENT_MESSAGE, 0, 0,
+                                                &partial, 1};
+                CHECK(mem_node_event(lagging(group), &event).consumed == 1);
+                mem_cluster_drop(group->cluster, i);
+                group->partial_offers++;
+                progress = true;
+            } else if (group->mark_partial && to == group->lagging &&
+                       message->type == VSR_MSG_RECOVERY_RESPONSE &&
+                       ((const struct vsr_recovery *)message->body)->state != NULL) {
+                struct vsr_recovery recovery =
+                    *(const struct vsr_recovery *)message->body;
+                struct vsr_log_state state = *recovery.state;
+                state.partial = 1;
+                recovery.state = &state;
+                struct vsr_message partial = *message;
+                partial.body = &recovery;
+                const struct vsr_event event = {VSR_EVENT_MESSAGE, 0, 0,
+                                                &partial, 1};
+                CHECK(mem_node_event(lagging(group), &event).consumed == 1);
+                mem_cluster_drop(group->cluster, i);
+                group->partial_offers++;
                 progress = true;
             } else if (mem_cluster_deliver(group->cluster, i)) {
                 group->fetches += fetch ? 1 : 0;
@@ -620,6 +655,66 @@ static void bounded_primary_transfer(void)
     mem_cluster_destroy(group.cluster);
 }
 
+/* The same valid reply, nonce and history must be usable once the partial
+ * bit is cleared. A discovery for catch-up or warm-up, and a response to a
+ * quorum recovery, cannot start a fetch with the bit set. */
+static void reject_partial(uint32_t state)
+{
+    struct group g = lagging_group(3, 1, 4, false);
+    uint64_t now = 0;
+    g.mark_partial = true;
+    if (state == VSR_STATE_VIEW_CHANGE) {
+        (void)begin_transfer(&g, &now, CATCH_UP, FAIR);
+    } else if (state == VSR_STATE_RECOVERING) {
+        struct mem_node *node = lagging(&g);
+        mem_node_crash(node);
+        mem_node_lose_disk(node);
+        CHECK(mem_node_restart(node, (struct vsr_id){3, 2}) == VSR_OK);
+    } else {
+        const struct vsr_member members[] = {{1, VSR_MEMBER_FULL, 0},
+                                             {2, VSR_MEMBER_FULL, 0},
+                                             {3, VSR_MEMBER_FULL, 0}};
+        const struct vsr_membership seed = {0, members, 3, 1};
+        struct vsr_options options = mem_options(4, &seed);
+        options.start_mode = VSR_START_JOIN;
+        options.join_role = VSR_MEMBER_FULL;
+        options.limits.log_cache_entries = options.limits.batch_entries = 4;
+        g.lagging = 4;
+        g.nodes[g.count++] = mem_cluster_add(g.cluster, &options);
+    }
+    for (unsigned i = 0; g.partial_offers == 0; ++i) {
+        CHECK(i < 100);
+        tick(&g, &now, FAIR);
+    }
+    CHECK(status(lagging(&g)).state == state);
+    CHECK(status(lagging(&g)).committed == 0 && g.fetches == 0);
+    g.mark_partial = false;
+    for (unsigned i = 0; status(lagging(&g)).applied != 1; ++i) {
+        CHECK(i < 100);
+        tick(&g, &now, FAIR);
+    }
+    CHECK(g.fetches != 0);
+    mem_cluster_destroy(g.cluster);
+}
+
+/* Exercise real request, view-change and restart recovery traffic through an
+ * entire epoch. None of it should ask the disk to flush. */
+static void replicated_without_sync(void)
+{
+    struct group g = create(3, VSR_REPLICATED, 8, false, 4);
+    command(g.nodes[0], 1);
+    drive(&g, FAIR);
+    CHECK(status(g.nodes[0]).committed == 1);
+    mem_node_crash(g.nodes[0]);
+    converge(&g, 30, 1);
+    CHECK(status(g.nodes[1]).view != 0 && status(g.nodes[1]).primary == 2);
+    CHECK(mem_node_restart(g.nodes[0], (struct vsr_id){1, 2}) == VSR_OK);
+    converge(&g, 1030, 1);
+    CHECK(status(g.nodes[0]).primary == 2 && status(g.nodes[0]).view == 1);
+    CHECK(g.syncs == 0);
+    mem_cluster_destroy(g.cluster);
+}
+
 int main(void)
 {
     inherited_suffix(VSR_DURABLE, 1, false);
@@ -646,5 +741,9 @@ int main(void)
     dead_source(HOLD_NOTHING);
     dead_source(HOLD_CHUNK);
     bounded_primary_transfer();
+    reject_partial(VSR_STATE_VIEW_CHANGE);
+    reject_partial(VSR_STATE_WARMING);
+    reject_partial(VSR_STATE_RECOVERING);
+    replicated_without_sync();
     return 0;
 }

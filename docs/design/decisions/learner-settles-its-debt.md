@@ -34,7 +34,8 @@ Why:
 - A RECONFIGURE is the last entry of its epoch. So the learner has to see the end of the
   history, which the warm-up brings anyway.
 - Without this, each learner that restarted without durable state counts against the
-  `f` of the group that admits it, and under `VSR_REPLICATED` every restart does.
+  `f` of the group that admits it. A restart with an intact store incurs no
+  new debt for a learner.
 - The debt is forgotten in memory first. A crash before the record is stored leaves it
   owed, which is safe.
 

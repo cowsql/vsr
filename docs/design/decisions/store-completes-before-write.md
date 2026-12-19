@@ -20,13 +20,13 @@ can't take its record yet:
 - the log is still being created (decisions/recover-missing-log);
 - an earlier STORE is held.
 
-Those holds are the only times storage latency reaches the core. While the
-disk is full or fails, the first one lasts until it works again
+Those holds are the only times a STORE waits on storage. While the disk is
+full or fails, the first one lasts until it works again
 (decisions/store-waits-for-disk).
 
 Why: readable-not-durable is what the core's STORE asks for. In replicated
-mode the core never issues SYNC, so this takes the disk off the PREPARE_OK
-critical path entirely.
+mode this keeps a flush off the ordinary PREPARE_OK path. The core asks
+for SYNC at handoff fences separately (decisions/few-records-are-flushed).
 
 Rejected: a STORE that waits for its write. It puts the disk on every
 STORE's path and gives the core nothing it needs.

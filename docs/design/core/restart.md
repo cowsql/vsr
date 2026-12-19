@@ -2,13 +2,13 @@
 
 Covers: nothing; [transition.md](transition.md) covers the module that installs histories and links this doc.
 Contract: `include/vsr.h`; docs/protocol-restart.md
-Tests: each test of the round and of a member that joins is named below.
+Tests: `tests/regression/full_group_outage.c`, `tests/regression/learner_settles.c`
 
 ## Purpose
 
-This doc says how the core carries out docs/protocol-restart.md: the survey, the round and
-its outcome, how a member joins a later restart number, and which fences that relaxes. The
-protocol's rules and why they are safe are there and not repeated here.
+"Handoff and restart" below describes the implemented handoff rules. The
+survey, round, and joining a later restart number are still the design in
+[Restart of a whole group](../../protocol-restart.md), not current behavior.
 
 ## Invariants
 
@@ -133,20 +133,20 @@ of a later number, this changes:
 | a RESTORE below the beginning of the log is corrupt | `apply_restore` in `src/io/store.c` | the log goes with it |
 | PUBLISH of an older checkpoint is corrupt | the stores | unchanged: going back is a RESTORE |
 
-`docs/design/harnesses.md` H5, H9, H10, S3, W2 and W3 are the same fences in the tests: each
-compares histories within one restart number, and across a restart through the survived
-position.
+The round requires updating the oracles in `docs/design/harnesses.md`
+(H5, H9, H10, S3, W2 and W3) to compare histories within one restart number
+and across a restart through the survived position.
 
 ### Handoff and restart
 
-- The debt of a restart ends when the replica enters another epoch than the one its store
-  named, and is never taken on by a learner, by a replica that the current group doesn't
-  name, or in phase TRANSFERRING. Such a replica restores what its record says, as under
-  `VSR_DURABLE`.
-- A RECOVERING replica in phase INSTALLED answers the discovery of an epoch round with its
-  history through the boundary, if its checkpoint isn't past that. The offer is partial,
-  with the first view of the epoch as its last normal view, and only an epoch round takes a
-  partial offer. The round then ends in that view.
+Under `VSR_REPLICATED`, the safe prefix stops before a marked boundary or
+INSTALLED record until it is durable ([log.md](log.md) "Hard state"). An
+intact store therefore scopes restart debt to the epoch it records, and
+only creates it for a current member in INSTALLED or STEADY. Lost-store
+recovery debt is separate and persists when the epoch changes
+([recovery.md](recovery.md) "Boot restore"). A recovering INSTALLED replica
+can offer its boundary for epoch installation, without endorsing its
+pre-crash view or tail ([transfer.md](transfer.md) "Offers and the fetch server").
 
 ## Edges
 
@@ -169,8 +169,13 @@ position.
 
 ## Tests that prove it
 
-None of them exists before the code. Each change that builds a part of this names its tests
-here.
+- `full_group_outage` cuts power at successive handoff steps and checks
+  the disk prefixes at announcement and vote, plus ordinary recovery of
+  the handoff within the new group's recovery budget.
+- `learner_settles` distinguishes an intact replicated learner's restart
+  from a restart that finds a recorded lost-store debt.
+
+Neither test requires the whole-group restart round.
 
 ## Known limits
 

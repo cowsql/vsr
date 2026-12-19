@@ -68,9 +68,11 @@ rules in [docs/vsr-api.md](../../vsr-api.md) "Indexed storage".
 4. **Frontiers advance over contiguous prefixes.** `stored_sequence` advances
    only across completed transactions with no gap. `durable_sequence` is the
    lesser of the highest SYNC completion and `stored_sequence`. The safe
-   sequence is `durable_sequence` under `VSR_DURABLE` and `stored_sequence`
-   under `VSR_REPLICATED`. `stable_end` and `stable_commit` take the values a
-   transaction recorded only once that transaction is safe.
+   sequence is `durable_sequence` under `VSR_DURABLE`. Under
+   `VSR_REPLICATED`, it follows `stored_sequence` except that it cannot cross
+   a marked transaction until that transaction is durable
+   (decisions/few-records-are-flushed). `stable_end` and `stable_commit` take
+   the values a transaction recorded only once that transaction is safe.
 5. **Loads stay inside the revision they name.** Every LOG, CLIENT and REQUEST
    load names the current `stored_sequence`. A log load starts at or above
    `readable_begin` and below `written_end`, and at most one of this module's

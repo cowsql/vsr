@@ -1,17 +1,19 @@
 # Restart of a whole group
 
-This document is part of the [protocol contract](protocol.md). It says how a group
-goes on after more members than its `f` lost what ordinary recovery needs, what may be
-gone then, and how that is reported. [The adapter reference](vsr-api.md) says how a host
-uses it. `n`, `f` and `q = n - f` are those of the protocol contract.
+This document describes the planned whole-group restart round. The handoff
+persistence and recovery rules in "An outage in the middle of a membership
+change" apply already; the core does not yet run the round or join a later
+restart number. `n`, `f` and `q = n - f` are those of the
+[protocol contract](protocol.md).
 
 ## What it is for
 
 A recovering member needs answers from `q` other members that are NORMAL. Once more than
 `f` members recover at the same time there are fewer than `q` others left, and no
-recovery of that group ever ends. Under `VSR_REPLICATED` every restart recovers, so one
-power cut does this to a whole group, with every disk intact. Under `VSR_DURABLE` it
-takes the loss of more than `f` disks.
+recovery of that group ever ends. Under `VSR_REPLICATED` every installed
+voting member in a steady group owes recovery after a restart, so one power
+cut does this even with every disk intact. Under `VSR_DURABLE` it takes the
+loss of more than `f` disks in a steady group.
 
 Such a group goes on from the best history that its disks kept. This gives up
 durability, never agreement: all members end with one history, the surviving history of
@@ -30,8 +32,8 @@ Not more than that:
 
 - **A write that was answered by members that all lost power before it reached their disks
   is gone.** An operation is committed once `q` members hold it, so up to `f` members that
-  stay up may lack it. Then no copy is left. `VSR_REPLICATED` flushes nothing before it
-  answers a request, and that is its price. The restart number and the survived position in
+  stay up may lack it. Then no copy is left. `VSR_REPLICATED` does not require
+  a flush for ordinary request replies, and that is its price. The restart number and the survived position in
   the status report the loss.
 - **What only a member that an operator named as gone had acknowledged may be lost,** also
   if that member never went down. Its answer isn't part of the round.
@@ -41,7 +43,8 @@ Not more than that:
   group still reports that it restarted. This needs five members or more: with three or
   four, no primary can be elected without a member that holds such a write.
 
-Recovery with at most `f` members down is untouched: the round below never starts then.
+The planned round does not replace ordinary recovery: it does not start when
+at most `f` members are down or stuck.
 
 ## The restart number
 
@@ -305,8 +308,9 @@ it: the same survived position, for the same earlier numbers.
 
 ## An outage in the middle of a membership change
 
-The round runs in one epoch, among the members of that epoch's group. Two rules make sure
-that it is the right one, also under `VSR_REPLICATED`:
+The round runs in one epoch, among the members of that epoch's group. Two rules
+already apply under `VSR_REPLICATED` and make sure that it is the right one
+([Epoch handoff and witnesses](protocol-epoch.md)):
 
 1. **A record that another member may rely on is flushed first.** A replica flushes the
    record with which it first holds a new epoch's boundary as committed, before it sends
@@ -321,18 +325,22 @@ that it is the right one, also under `VSR_REPLICATED`:
 So whoever was told of an epoch has been told by a replica whose disk holds its boundary.
 What follows:
 
-- **Nobody had flushed the new epoch.** Nobody was told of it. The old group restarts. Its
-  winning history may end in the RECONFIGURE, which the leader then commits, or may lack it,
-  and then the change is gone with the other lost operations.
-- **Some had.** They answer the members of the old epoch with NEW_EPOCH, also while they
-  recover, so everybody reaches the new epoch before any round of the old one can have all
-  its answers.
-- **In the new epoch, at most `f` members had installed it.** The others never voted there.
-  They install it from any replica that has the boundary. A replica that recovers in phase
-  INSTALLED serves them its history, but only through the boundary, marked partial: what
-  comes after it was never committed, since fewer than `q` members could vote.
-- **More than `f` had installed it and recover.** They are stuck, and the round runs in the
-  new epoch. A member that is still installing takes part: it promises and holds, but
+- **No surviving store records the new epoch's commitment.** With intact disks, nobody
+  could have announced it. The old group needs the restart round. Its winning history may end
+  in the RECONFIGURE, which the leader then commits, or lack it, in which case the change is
+  gone with the other lost operations.
+- **A surviving store records the new epoch's commitment.** Its replica answers the
+  members of the old epoch with NEW_EPOCH, also while recovering, so that the planned
+  round cannot collect every answer in the old epoch.
+- **At most `f` members of the new group restart with INSTALLED or STEADY records.**
+  If the other members have intact stores and owe no lost-store recovery, they never
+  voted there and can resume installation. An INSTALLED member in quorum recovery
+  can serve the boundary prefix as a partial offer for installation only, provided
+  its checkpoint is not past the boundary. With intact stores this window could not
+  have committed a post-boundary operation: fewer than `q` members could vote. The
+  handoff can finish using ordinary recovery without a group restart round.
+- **More than `f` restart with INSTALLED or STEADY records.** They need quorum recovery
+  and are stuck. The planned round runs in the new epoch. A member that is still installing takes part: it promises and holds, but
   offers nothing until it has the boundary, and isn't counted as stuck.
 
 A member without a store whose seed names an epoch past 0 knows no descriptor of it. It

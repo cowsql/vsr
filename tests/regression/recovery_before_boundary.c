@@ -51,7 +51,7 @@
 
 enum { NODES = 5 };
 enum { P, Q, A, C, D }; /* P leads view 0 of each epoch, Q view 1. */
-/* What the first crash takes: the unflushed state, or the disk. */
+/* The policy of the disk that the first crash loses. */
 enum mode { REPLICATED, DISK_LOST };
 enum fate { DELIVER, HOLD, LOSE };
 
@@ -299,7 +299,7 @@ static void check_write(uint32_t at, uint64_t client, const char *text)
 static void restart(uint32_t i, bool lose)
 {
     mem_node_crash(g.nodes[i]);
-    if (lose && g.mode == DISK_LOST)
+    if (lose)
         mem_node_lose_disk(g.nodes[i]);
     if (!lose)
         CHECK(stored_boundary(i) == (g.mode == DISK_LOST));

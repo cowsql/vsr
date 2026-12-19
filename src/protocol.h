@@ -89,6 +89,7 @@ struct vsr_transaction {
     uint64_t emitted; /* now when published: VSR_WAITING_STORE dates it */
     bool restores;    /* replaces the indexed client base (RESTORE) */
     bool completed;
+    bool flush;       /* Must be durable even under VSR_REPLICATED. */
 };
 
 struct vsr_protocol {
@@ -108,6 +109,7 @@ struct vsr_protocol {
     uint64_t safe_sequence;
     uint64_t sync_requested;
     uint64_t sync_completed;
+    uint64_t flush_sequence; /* Latest STORE that needs a replicated SYNC. */
     /* log_begin describes the safe revision that offers name; readable_begin
      * describes stored_sequence, which every LOG, CLIENT and REQUEST load
      * names. A TRIM or RESTORE is readable before it is safe, so

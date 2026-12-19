@@ -6,9 +6,9 @@ Formerly: 50, 88, 114, 124
 Every record carries `flushed`, the store's `durable` when it was packed.
 The superblocks and segment headers carry a `durable_floor` as well
 (decisions/log-format). In durable mode `durable` is the largest sequence a
-SYNC acknowledged to the core. In replicated mode, where the core issues no
-SYNC, it is the sequence on media: what the store's own flushes covered, or
-what was written in DSYNC mode.
+SYNC acknowledged to the core (or the sequence found at recovery). In
+replicated mode it follows the sequence on media, whether or not a core SYNC
+is pending: what flushes covered, or what was written in DSYNC mode.
 
 Recovery's floor F is the maximum over the superblock it chose, every
 valid segment header and the `flushed` of every CRC-valid record of the

@@ -19,15 +19,15 @@ acknowledgment carries over. A replica that already holds the complete history
 through the boundary installs directly, exactly as it would from NORMAL, with
 no transfer: its phase stays TRANSFERRING only until it persists INSTALLED.
 
-Learning a later epoch never substitutes for quorum recovery. A replica that
-owes one, because it restarted without its state, in replicated mode or from a
-member's RECOVERING record ([protocol.md](protocol.md) "Restart and persistence"), restarts it in the
-learned epoch, against that epoch's membership and quorum, instead of
-installing one donor's history; each further epoch learned meanwhile restarts
-it again. The single-donor transfer is reserved for a replica that can't have
-voted in the learned epoch: a member of the old epoch learning the boundary, a
-durable restart of an unfinished installation, or a learner that owes no
-recovery.
+Learning a later epoch does not pay a lost-store debt. A replica that still
+owes recovery there restarts it against the learned epoch's membership and
+quorum, instead of installing one donor's history. Each further epoch
+learned meanwhile restarts it again. With an intact replicated-mode store,
+the restart debt applies only in the stored epoch: no replica could have
+voted in a later one without flushing its INSTALLED record. An old-epoch
+member learning the boundary, a restart resuming an unfinished installation
+with no debt, or a learner that owes no recovery can install from one donor
+([protocol.md](protocol.md) "Restart and persistence").
 
 Two more use that transfer without paying what they owe. A replica that the
 learned epoch doesn't name casts no vote there: a removed member needs only the
@@ -53,10 +53,10 @@ left for that epoch and no longer answers in this one. Entering it again with th
 history through the boundary would forget what the member acknowledged there. So
 it stays RECOVERING and asks again. The `q` members that answered it can settle
 the boundary without its vote. If they commit it, the member learns the next
-epoch and recovers there; if log selection discards it, the next answers no
-longer hold it and the recovery completes. Nor does it complete when the
-recovered history already shows that the boundary committed: the member enters
-the next epoch, still owing a quorum recovery, and recovers there. A recovered
+epoch and installs or recovers there according to its debt. If log selection
+discards it, the next answers no longer hold it and the recovery completes.
+Nor does it complete when the recovered history already shows that the boundary
+committed: the member enters the next epoch instead. A recovered
 history without a RECONFIGURE proves that the member never left the epoch, because
 a boundary committed before the crash is in every history recovered after it.
 
@@ -65,8 +65,14 @@ offers the history through the boundary, a removed donor still TRANSITIONING
 and a donor that is changing view included. The replica copies the donor's whole
 log and enters the donor's last normal view, never the one the donor is changing
 to. It records that view only once it has the whole log; until then its view in
-the new epoch is its initial view. Warm-up rotates through the full members
-of the membership it knows, and takes only a NORMAL one's history. Neither is bound to the peer that
+the new epoch is its initial view. An INSTALLED donor in quorum recovery may
+instead offer only the committed prefix through the boundary, provided no
+checkpoint it offers is past the boundary. This partial offer uses the
+initial view as its last normal view; it endorses neither a pre-crash view
+change nor a post-boundary tail. Only epoch installation accepts this
+exception, not catch-up, warm-up, recovery or view change. Warm-up rotates
+through the full members of the membership it knows, and takes only a
+NORMAL one's history. Neither is bound to the peer that
 announced the epoch, and after a bounded number of unanswered chunk fetches each
 reselects its history from the next member, since a removed donor retires once
 the new group is ready and a crashed one may never return. An epoch installation
@@ -79,13 +85,12 @@ own log, and an installed full member that is asked takes one at the boundary or
 later, also while it changes view.
 
 These quorums bound what a reconfiguration may propose. A member of the new
-group without recoverable state when the boundary commits, because it crashed,
-restarted under replicated durability, or is a learner that still owes a quorum
-recovery, rejoins only through quorum recovery
-in the new epoch, which needs `q` responses from that epoch's other members,
-and handoff readiness needs `q` promises. A new membership that tolerates
-fewer failures than the number of such members it names can therefore never
-recover them or reach STEADY, and by then the old group takes no more writes.
+group that still owes quorum recovery there needs `q` responses from that
+epoch's other members, and handoff readiness needs `q` promises. A new
+membership that tolerates fewer failures than the number of such members it
+names can therefore never recover them or reach STEADY, and by then the old
+group takes no more writes. An intact replicated-mode restart of a learner
+or a member of the old group does not by itself create debt in the new epoch.
 
 A learner that, at the proposal, isn't in the epoch the RECONFIGURE ends is as bad:
 every member that it would take a later epoch from may have retired, so it may never
@@ -111,7 +116,11 @@ not yet locally committed, a receiver with local state first persists a
 RECOVERING record in its own epoch, which ends its votes there, then adopts
 the descriptor in phase TRANSFERRING and stays nonvoting until it verifies and
 installs the required history. Locally proposed RECONFIGURE requests name
-exactly the next epoch; the primary answers any other with INVALID.
+exactly the next epoch; the primary answers any other with INVALID. Under
+both durability policies, START_EPOCH and NEW_EPOCH wait for a flush of the
+first local record of the new epoch with its boundary committed. This lets a
+replica that later asks about the old epoch learn of the new one even after
+power loss, if the store holding that record survives.
 
 A lost handoff announcement strands nobody who asks a replica of a later epoch.
 That replica answers with NEW_EPOCH:
@@ -136,10 +145,11 @@ dropped. The host starts a replica again with a seed that names a current member
 `vsr_epoch.phase` is local materialization/retention progress, independent of
 NORMAL or VIEW_CHANGE. TRANSFERRING prohibits voting. Once installed, a new
 member can enter NORMAL with phase INSTALLED and contribute to new-epoch
-quorums. A full member first rebuilds application and completed-client state
-through the boundary; a witness retains the protocol history and required remote
-checkpoint coverage. EPOCH_STARTED promises that this coverage is recoverable
-under the cluster's durability policy and will be retained until safe successor
+quorums, but only after its INSTALLED record is durable under either policy.
+A full member first rebuilds application and completed-client state through
+the boundary; a witness retains the protocol history and required remote
+checkpoint coverage. EPOCH_STARTED also waits for the INSTALLED record to be
+durable. It promises that this coverage will be retained until safe successor
 coverage exists. It is sent to both groups and retransmitted in response to
 START_EPOCH. A current member that has already promised also answers
 START_EPOCH from an authenticated learner outside both groups with the same

@@ -349,8 +349,8 @@ than `CREATING` or `READY`.
 
 `durable_now` is `written` in DSYNC mode and `flushed` in FDATASYNC mode.
 A SYNC of `s` completes once `durable_now >= s`. SYNCs complete in their
-order, and `durable` becomes the largest sequence acknowledged. In
-replicated mode, which has no SYNC, `durable` follows `durable_now`.
+order. In durable mode, `durable` becomes the largest sequence acknowledged;
+in replicated mode it follows `durable_now` whether or not a SYNC is pending.
 
 - **DSYNC.** The log is opened `O_DSYNC`, so a write is on media at its
   completion. No flush is issued.
@@ -374,8 +374,9 @@ replicated mode, which has no SYNC, `durable` follows `durable_now`.
   - by a flush that failed.
 
   A flush that was out when the request came is followed by another.
-- **Replicated write-behind.** The core issues no SYNC in
-  `VSR_REPLICATED` (`src/protocol.c`). In FDATASYNC mode the store
+- **Replicated write-behind.** `VSR_REPLICATED` uses ordinary SYNC operations
+  for the handoff fences (decisions/few-records-are-flushed). Other transactions
+  do not need a core SYNC. In FDATASYNC mode the store
   flushes `flush_interval_ns` after a poll sees `written > flushed`.
   In DSYNC mode every write is already on media.
 - **Idle floor** (decisions/durable-floor). When `durable` passes the
@@ -393,8 +394,8 @@ it before it carries out a DROP (decisions/checkpoint-media-order).
 Poll runs the sync delay, the write-behind interval and the idle floor
 only while `READY`. In durable mode the sync delay is armed on the
 replica's SYNC deadline handle and the idle write on its FLUSH handle. In
-replicated mode the FLUSH handle carries the earlier of the write-behind
-interval and the idle write.
+replicated mode the FLUSH handle carries the earliest of the flush deadline
+(for SYNC batching or write-behind) and the idle write.
 The FLUSH handle also carries the delays before failed operations are made
 again ("Failed operations of a running store"). `vsr_io_store_deadline`
 reports the earliest of all of these, which is what poll arms on the FLUSH
@@ -686,7 +687,7 @@ A CLIENT record whose id is not the load's is `CORRUPT`.
     an open (`test_open_*`).
 
   A seeded random walk (`test_walk`), in both durability modes, of STOREs,
-  SYNCs (in replicated mode, idle time instead), RECLAIMs, LOADs, captures,
+  SYNCs (that walk uses idle time instead in replicated mode), RECLAIMs, LOADs, captures,
   writes, flushes and growths that fail, and crashes (torn writes, lost
   blocks, flipped bytes) checks each recovery against an independent reading
   of the image, and reads the model's log and client records back.

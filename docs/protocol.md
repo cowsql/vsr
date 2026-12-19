@@ -160,8 +160,10 @@ the current primary.
 The core does not start a whole-group restart or allocate a new restart
 number. It carries the restart metadata in views, hard states and offers, and
 admits valid RESTART_CALL and RESTART_ANSWER messages without acting on them.
-The [whole-group restart design](protocol-restart.md) describes the round
-and the behavior for joining a later number, not current recovery guarantees.
+The [whole-group restart design](protocol-restart.md) describes the planned
+round and the behavior for joining a later number. Its handoff persistence
+rules apply already; they do not let an epoch recover when too few members
+can answer ordinary recovery.
 
 A durable restart restores the complete acknowledged storage prefix, including
 identity, view fences, last normal view, commitment, and epoch metadata. Recovery
@@ -184,17 +186,21 @@ persisted warming role, and without one it warms up from its seed again in the
 role its start names. It never recovers from a group it does not belong to and
 never persists a role its own validation rejects.
 
-A replica that lost its state may have voted in a later group than the one it
-restarts with, and can't know it. So a replica that starts with RECOVER and has
-no store, or only one kept in replicated mode, owes a quorum recovery, also when
-neither its seed nor its stored group names it. Outside every group it knows it
-warms up as any learner does. It pays with a quorum recovery in the first learned
-epoch that names it, unless it has settled the debt before. The hard state records
-the debt as `VSR_OWED_STORE` for a missing store or `VSR_OWED_RESTART` for
-an intact replicated restart, so that a store written since doesn't hide it
-at the next restart. No debt is `VSR_OWED_NONE`. A learner owes nothing in
-three cases: its durable store survived and records no debt, it started with
-JOIN, which states that it never voted, or it has settled.
+A replica that starts with RECOVER without a usable store may have voted in a
+later group and forgotten it. It owes quorum recovery (`VSR_OWED_STORE`) even
+if no group it knows names it. It pays the debt in the first epoch that names
+it and has `f > 0`, unless it has settled it as a learner. The hard state keeps
+that debt across epochs and restarts until it is paid; writing a new store
+alone does not pay it.
+
+With an intact replicated-mode store and no lost-store debt, quorum recovery
+is owed only if the stored current membership names the replica and its
+phase is INSTALLED or STEADY. It records that debt as `VSR_OWED_RESTART`,
+and entering a later epoch ends it: a vote in that epoch would have required
+flushing its installation record. Otherwise the replica resumes installation,
+donor service or learner warm-up without new debt. A learner with an intact
+store recording no lost-store debt, or one started with JOIN, owes nothing
+(`VSR_OWED_NONE`).
 
 A learner can settle the debt before any group names it. In a STEADY epoch that
 doesn't name it, it sends RECOVERY with a fresh nonce to every member, and counts
@@ -207,16 +213,17 @@ can answer with ("Messages from before a crash"). So the epoch hadn't ended when
 this run began, and no earlier run voted in a later one. A RECONFIGURE that isn't
 known to be committed may have been: whoever could say so may have left for the
 next epoch. Then, or without those responses, the debt stays and the learner tries
-again. The next hard state records that nothing is owed. A crash before that is
-durable leaves the debt, as does every restart in replicated mode.
+again. The next hard state records that nothing is owed. If a crash loses that
+record but keeps an earlier one with the debt, the learner still owes it.
 
-Replicated-mode restarts that can participate enter RECOVERING, even when a
-plausible local checkpoint exists; a retained removal tombstone remains RETIRED.
+A replica that owes recovery in its current group enters RECOVERING even if
+its local checkpoint is intact; a retained removal tombstone remains RETIRED.
 A recovering replica does not vote, lead, acknowledge reads, answer recovery
-requests, or offer its history for discovery: its view and last normal view
-are unvalidated pre-crash metadata, and a discovery offer would let a peer
-install them as a NORMAL history. It still serves range fetches of a revision
-it published before recovering, whose metadata and contents are fixed.
+requests, or offer a complete history for discovery. An unfinished handoff
+has a narrow exception: an INSTALLED replica in quorum recovery may offer just
+the committed boundary prefix, marked partial, for epoch installation only
+([Epoch handoff and witnesses](protocol-epoch.md)). It can also serve range
+fetches of a retained revision, whose metadata and contents are fixed.
 Recovery responses come only from NORMAL current members and echo a fresh
 nonce. A member answers an authenticated learner too, which gives it no vote.
 Non-primary responses have `state=NULL`, and their `number` is the last op the
@@ -234,15 +241,18 @@ before a crash").
 The recovering member installs the selected checkpoint/log and restores client
 and application state before participation. If its log holds the entry that the
 checkpoint closes with, it may rebuild from its own older checkpoint and log. A recovering would-be primary
-cannot recover from itself; peers must advance to another view. If `f=0`, an
-absent or replicated-mode store cannot obtain `n` responses from `n-1` peers,
-and the member stays RECOVERING.
-Durable recovery with intact storage remains possible. A new cluster requires
+cannot recover from itself; peers must advance to another view. If `f=0`, a
+member that owes quorum recovery cannot obtain `n` responses from `n-1`
+peers and stays RECOVERING in that epoch. Boot restore without quorum
+recovery is still possible when the intact store permits it. A new cluster requires
 explicit NEW startup with a new cluster identity and common genesis state.
 
-The following table gives the durable prerequisites for externally visible
-actions. In replicated mode, the same logical state must be readable, while
-restart safety comes from quorum recovery instead of a mandatory flush.
+The following table gives the storage prerequisites for externally visible
+actions. In durable mode they are synchronized. Replicated mode ordinarily
+requires only readability and relies on quorum recovery after a voting
+member restarts. Two handoff records must also be durable in replicated mode:
+the first record of a new epoch with its boundary committed, before announcing
+that epoch, and its INSTALLED record, before voting or sending EPOCH_STARTED.
 
 | Action | State that must precede it |
 | --- | --- |
@@ -250,15 +260,18 @@ restart safety comes from quorum recovery instead of a mandatory flush.
 | START_VIEW_CHANGE or DO_VIEW_CHANGE | The new view fence and recovery metadata for the offered history |
 | START_VIEW, READ_ACK, or a recovery response | The sender's eligible NORMAL state and any history the action endorses |
 | APPLY or successful request reply | The committed log prefix and its commitment metadata |
-| CHECKPOINT advertisement or EPOCH_STARTED | The advertised recoverable coverage, including local checkpoint content when used |
+| START_EPOCH or NEW_EPOCH | The new epoch recorded with its boundary committed |
+| EPOCH_STARTED | The INSTALLED record and the promised recoverable coverage |
+| CHECKPOINT advertisement | The advertised recoverable coverage, including local checkpoint content when used |
 | CHECK_EPOCH success or donor retirement | Completed handoff recorded in local epoch metadata |
-| Checkpoint publication followed by trim | Durable snapshot contents, then durable publication of the recovery anchor |
+| Checkpoint publication followed by trim | Durable snapshot contents, then publication of the recovery anchor safe under the durability policy |
 
 STORE completion establishes readability. SYNC establishes a durable transaction
 prefix; out-of-order completions cannot create holes in either frontier.
-In durable mode dependent actions wait for both. In replicated mode the core
-issues no SYNC, and dependent actions wait for STORE completion alone. In both
-modes a checkpoint's SNAPSHOT_SYNC precedes its publication, so whatever
+In durable mode dependent actions wait for both. In replicated mode an
+ordinary transaction becomes safe on STORE completion, but the safe prefix
+stops before a required flush until SYNC covers it. In both modes a
+checkpoint's SNAPSHOT_SYNC precedes its publication, so whatever
 revision a crash brings back names a snapshot that is on media; no commit
 waits for it. A snapshot whose SNAPSHOT_SYNC ends `RETRY` is dropped unpublished,
 and another one is taken. Group commit and pipelining can satisfy many
@@ -291,9 +304,10 @@ A nonempty retained log is contiguous. In both recovered state and log offers,
 `log_begin <= checkpoint.op + 1 <= log_end` and `checkpoint.op <= committed`.
 An optional checkpoint at an untrimmed base obeys the same bounds. Entry chunks
 lie entirely inside this range. Offers carry the restart report and `partial`
-flag with their revision. A RESTART_ANSWER holds no entry chunk, and only its
-optional partial offer is limited to `log_end == committed + 1`; ordinary
-offers use the store's retained log end. Witness offers may name a remote anchor;
+flag with their revision. The boundary-only offer for epoch installation has
+`log_end == committed + 1`; complete offers use the store's retained log end.
+A RESTART_ANSWER holds no entry chunk and its optional partial offer is also
+limited to `log_end == committed + 1`. Witness offers may name a remote anchor;
 fetching the actual application snapshot requires a full donor.
 
 One revision fixes its metadata, checkpoint identity, and complete logical log,

@@ -496,7 +496,10 @@ static void advance_transactions(struct vsr *v)
                         ? v->status.durable_sequence
                         : v->status.stored_sequence;
     while (p->safe_sequence < safe) {
-        struct vsr_transaction *t = transaction(p, ++p->safe_sequence);
+        struct vsr_transaction *t = transaction(p, p->safe_sequence + 1);
+        if (t->flush && t->sequence > v->status.durable_sequence)
+            break;
+        ++p->safe_sequence;
         p->stable_end = t->append_end;
         if (t->committed > p->stable_commit)
             p->stable_commit = t->committed;
@@ -508,9 +511,27 @@ static void advance_transactions(struct vsr *v)
 }
 
 /* Every STORE of a hard state passes here, and so does the recovered one. */
-static void hard_issue(struct vsr *v, const struct vsr_hard_state *hard)
+static void hard_issue(struct vsr *v, const struct vsr_hard_state *hard,
+                       struct vsr_transaction *t)
 {
     struct vsr_protocol *p = vsr_protocol(v);
+    const struct vsr_hard_state *last = &p->hard_issued;
+    if (t != NULL && v->options.durability == VSR_REPLICATED) {
+        const struct vsr_epoch *epoch = hard->epoch;
+        const bool same_epoch = last->epoch != NULL &&
+                                last->epoch->current->epoch == epoch->current->epoch;
+        const bool first_boundary = epoch->current->epoch != 0 &&
+                                    hard->committed >= epoch->boundary &&
+                                    (!same_epoch || last->committed < epoch->boundary);
+        const bool installed = epoch->phase == VSR_EPOCH_INSTALLED &&
+                               (!same_epoch || last->epoch->phase == VSR_EPOCH_TRANSFERRING);
+        t->flush = hard->promised > last->promised ||
+                   VSR_VIEW_RESTART(hard->last_normal_view) >
+                       VSR_VIEW_RESTART(last->last_normal_view) ||
+                   first_boundary || installed;
+        if (t->flush)
+            p->flush_sequence = t->sequence;
+    }
     vsr_epoch_copy(&p->hard_epoch, hard->epoch);
     p->hard_issued = *hard;
     p->hard_issued.epoch = &p->hard_epoch.epoch;
@@ -701,6 +722,7 @@ static bool store_poll(struct vsr *v)
                                   0,
                                   v->now,
                                   false,
+                                  false,
                                   false};
     for (uint32_t i = 0; i < appended; ++i)
         vsr_protocol_log_find(v, p->written_end + i)->sequence =
@@ -717,7 +739,7 @@ static bool store_poll(struct vsr *v)
         p->results_sequence = p->next_sequence;
     if (hard_changed) {
         p->hard_sequence = p->next_sequence;
-        hard_issue(v, &hard);
+        hard_issue(v, &hard, t);
     }
     if (hard_pending)
         p->hard_dirty = hard.committed < p->desired_commit;
@@ -732,10 +754,11 @@ static bool store_poll(struct vsr *v)
 static bool sync_poll(struct vsr *v)
 {
     struct vsr_protocol *p = vsr_protocol(v);
-    if (v->options.durability != VSR_DURABLE || p->sync_busy ||
-        p->sync_requested >= p->next_sequence - 1)
+    uint64_t through = v->options.durability == VSR_DURABLE
+                           ? p->next_sequence - 1
+                           : p->flush_sequence;
+    if (p->sync_busy || p->sync_requested >= through)
         return false;
-    uint64_t through = p->next_sequence - 1;
     if (!vsr_protocol_emit(v, VSR_OP_SYNC, through, VSR_TAG_SYNC, NULL, NULL, 0,
                            0))
         return false;
@@ -845,9 +868,6 @@ bool vsr_protocol_store(struct vsr *v, const struct vsr_change *changes,
                            lease_count, 0))
         return false;
     take_room(&p->entry_room, appended);
-    for (uint32_t i = 0; i < count; ++i)
-        if (changes[i].type == VSR_STORE_HARD_STATE)
-            hard_issue(v, changes[i].data);
     if (entries)
         p->entry_sequence = p->next_sequence;
     else if (truncates)
@@ -855,7 +875,10 @@ bool vsr_protocol_store(struct vsr *v, const struct vsr_change *changes,
     *sequence = p->next_sequence++;
     *t = (struct vsr_transaction){*sequence,       append_end, committed,
                                   clients_through, begin,      v->now,
-                                  restores,        false};
+                                  restores,        false,      false};
+    for (uint32_t i = 0; i < count; ++i)
+        if (changes[i].type == VSR_STORE_HARD_STATE)
+            hard_issue(v, changes[i].data, t);
     return true;
 }
 
@@ -1774,7 +1797,7 @@ static void boot_complete(struct vsr *v, struct vsr_operation *op,
     p->clients_stored = r->clients_through < r->hard.committed
                             ? r->clients_through
                             : r->hard.committed;
-    hard_issue(v, &r->hard);
+    hard_issue(v, &r->hard, NULL);
     p->boot = BOOT_RECOVER;
     if (!vsr_extension_boot_loaded(v, r, lease)) {
         p->boot = BOOT_INSTALL;
@@ -2151,7 +2174,7 @@ static bool move_poll(struct vsr *v)
         return true;
     }
     *t = (struct vsr_transaction){p->next_sequence, p->written_end, 0,    0, 0,
-                                  v->now,           false,          false};
+                                  v->now,           false,          false, false};
     p->entry_sequence = p->next_sequence++;
     p->start_move = false;
     p->move_next = first + count;

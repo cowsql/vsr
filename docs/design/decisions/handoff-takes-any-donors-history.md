@@ -17,7 +17,11 @@ committed history already passes the boundary, in the role the epoch gives it, i
 asks no other: it installs what it has in the initial view, as a replica does
 that learns a boundary it already holds.
 
-A catch-up, a warm-up and a quorum recovery still need a NORMAL sender.
+A replica in quorum recovery offers no complete history. If it is INSTALLED
+and its checkpoint isn't past the boundary, it can offer the boundary alone,
+marked partial and placed in the epoch's initial view. Only epoch discovery
+accepts this offer. Catch-up and warm-up still need a complete history in the
+sender's current view; quorum recovery still needs a NORMAL primary's offer.
 
 Why:
 
@@ -50,8 +54,9 @@ Why:
 
 Rejected:
 
-- Installing only the history through the boundary in the initial view. It is enough for a
-  replica that never voted, but not with `f = 0`.
+- Always installing only the history through the boundary in the initial
+  view. It is enough for a replica that never voted, but not for a lost-store
+  member using the single-donor transfer with `f = 0`.
 - Letting a TRANSFERRING member join a view change. Its vote would offer a history
   that it doesn't have.
 - Keeping an installed member from changing view before the handoff is done. A dead

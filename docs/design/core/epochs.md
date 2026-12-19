@@ -2,7 +2,7 @@
 
 Covers: `src/epochs.c`, `src/epochs.h`
 Contract: `include/vsr.h`; docs/design/model.md "Membership and state availability"; docs/protocol.md "Authority and quorums", "Epoch handoff and witnesses"; docs/vsr-api.md "Initialization", "Requests, replies, and reads", "Log and checkpoint transfer"
-Tests: `tests/unit/inline_members.c`, `tests/integration/epochs.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/donor_changes_view.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/next_epoch_before_steady.c`, `tests/regression/stranded_handoff.c`, `tests/regression/skipped_removal.c`, `tests/regression/fence_before_normal.c`, `tests/regression/hard_state_continues.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/admitted_recovery.c`, `tests/regression/seeded_recovery.c`, `tests/regression/demoted_before_installed.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/dead_backup_apply.c`, `tests/regression/check_epoch_in_handoff.c`, `tests/fuzzy/cluster.c`
+Tests: `tests/unit/inline_members.c`, `tests/integration/epochs.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/donor_changes_view.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/next_epoch_before_steady.c`, `tests/regression/stranded_handoff.c`, `tests/regression/skipped_removal.c`, `tests/regression/fence_before_normal.c`, `tests/regression/hard_state_continues.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/admitted_recovery.c`, `tests/regression/seeded_recovery.c`, `tests/regression/demoted_before_installed.c`, `tests/regression/full_group_outage.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/dead_backup_apply.c`, `tests/regression/check_epoch_in_handoff.c`, `tests/fuzzy/cluster.c`
 
 ## Purpose
 
@@ -71,8 +71,10 @@ installed.
    no application to wait for, even if the previous membership made it full.
 6. **Only an installed current member promises.** EPOCH_STARTED is sent
    only for the replica's current epoch. The replica must be installed and
-   a member of the current group, and its configuration durable. A learner
-   or a removed donor never sends one.
+   a member of the current group, and its configuration durable. Even
+   under `VSR_REPLICATED`, its INSTALLED record must have passed a SYNC before
+   it can promise or vote (decisions/few-records-are-flushed). A learner or a
+   removed donor never sends EPOCH_STARTED.
 7. **`STEADY` requires the promise quorum or a later boundary.** The quorum
    is distinct EPOCH_STARTED promises from at least `count - faults`
    current members, at least `faults + 1` of them full. A member counts its
@@ -104,9 +106,10 @@ installed.
     one, is a member of the current group, and whose group has
     `faults > 0`. A learner that restarted without its state owes one until
     it settles it (decisions/learner-settles-its-debt), so this holds when a later
-    group admits it before. A learner, a removed
-    donor, or a member of a group with `faults == 0` takes the single-donor
-    transfer instead, and still owes what it owed. A member that started
+    group admits it before. Epoch entry clears the debt of an intact-store
+    restart, which cannot have forgotten an installation in the new epoch.
+    A learner, a removed donor, or a member of a group with `faults == 0`
+    takes the single-donor transfer instead, and retains any lost-store debt. A member that started
     without a store in the epoch that its seed names has its recovery running
     before this module is armed and never reaches `EPOCH_FENCE`, so with
     `faults == 0` it stays `RECOVERING`
@@ -317,7 +320,12 @@ learner or a removed donor stays `TRANSITIONING`.
 
 ### Announcements and promises
 
-`send_announcements` sends nothing until the configuration is durable. It
+`send_announcements` sends nothing until `stable_configuration` holds.
+Even under `VSR_REPLICATED`, the safe prefix cannot reach the first record
+of this epoch with its boundary committed until SYNC covers that record.
+The same storage fence applies to NEW_EPOCH redirects. An announcement's
+recipient can thus rely on the sender's intact disk to name the boundary
+again after a crash (decisions/few-records-are-flushed). The function
 sends one message per call, walking `cursor` over the current members and
 then the previous members, skipping self. A peer in both groups gets each
 message twice. A round has one of two kinds:
@@ -556,6 +564,12 @@ these.
   - who may report a later epoch;
 
   each under both durability policies.
+- `tests/regression/full_group_outage.c`: with overlapping and disjoint groups,
+  crashes at successive handoff steps and retains durable or mixed store
+  prefixes. At most `f` new members had installed; the new group reaches
+  STEADY, preserves the boundary and serves a new command. It also checks
+  the disk prefix at SEND and the boundary-only offer of a recovering donor
+  (invariants 5, 6 and 11).
 - `tests/regression/boundary_from_view_change.c`: a boundary learned in
   `VIEW_CHANGE` or during log selection installs directly (invariant 2).
 - `tests/regression/donor_changes_view.c`: a member installs from a donor that

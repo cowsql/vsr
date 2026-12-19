@@ -37,7 +37,10 @@
  *   next. It asks the quorum and follows the group in turn, and stores nothing
  *   for it.
  * - together has a busy primary hear from both learners before it can answer
- *   either: it keeps the later request, and both settle. */
+ *   either: it keeps the later request, and both settle.
+ * - intact restarts both learners with replicated stores. A learner that
+ *   never owed a recovery still owes none, but a recorded lost-store debt
+ *   survives; neither can obtain a quorum's answers while warming up. */
 
 enum { NODES = 5 };
 enum { P, N, O, L, X }; /* P leads view 0, N view 1. L and X are learners. */
@@ -574,6 +577,45 @@ static void together(uint32_t durability)
     mem_cluster_destroy(g.cluster);
 }
 
+static void intact(void)
+{
+    const struct vsr_member group[] = {members[P], members[L], members[X]};
+    start(VSR_REPLICATED);
+    lose_learners(bit(X), NODES);
+
+    struct vsr_options options = mem_options(L + 1, &seed);
+    options.durability = VSR_REPLICATED;
+    options.start_mode = VSR_START_JOIN;
+    options.join_role = VSR_MEMBER_FULL;
+    g.nodes[L] = mem_cluster_add(g.cluster, &options);
+    g.mute = everyone;
+    run(30, everyone);
+    CHECK(warm(L) && !owes(L));
+    CHECK(warm(X) && owes(X));
+
+    for (uint32_t i = L; i < NODES; i++) {
+        mem_node_flush(g.nodes[i]);
+        mem_node_crash(g.nodes[i]);
+        CHECK(mem_store_durable(mem_node_store(g.nodes[i])) != 0);
+        restart(i);
+    }
+    run(40, everyone);
+    CHECK(warm(L) && !owes(L));
+    CHECK(warm(X) && owes(X));
+
+    reconfigure(group, 3, 1);
+    run(100, everyone);
+    CHECK(steady(P, VSR_STATE_NORMAL, 1));
+    CHECK(steady(L, VSR_STATE_NORMAL, 1));
+    CHECK(status(X).epoch == 1 && status(X).state == VSR_STATE_RECOVERING);
+    CHECK(owes(X));
+    g.mute = 0;
+    run(60, everyone);
+    CHECK(steady(X, VSR_STATE_NORMAL, 1) && !owes(X));
+    check_write(P);
+    mem_cluster_destroy(g.cluster);
+}
+
 int main(int argc, char **argv)
 {
     /* With an argument, only the schedules whose name starts with it. */
@@ -604,5 +646,6 @@ int main(int argc, char **argv)
     RUN("sleeps", sleeps());
     RUN("together durable", together(VSR_DURABLE));
     RUN("together replicated", together(VSR_REPLICATED));
+    RUN("intact replicated", intact());
     return 0;
 }
