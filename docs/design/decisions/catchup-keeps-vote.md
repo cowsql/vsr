@@ -6,7 +6,7 @@ A backup that cannot follow a PREPARE or COMMIT in place (a later view, a
 gap in its log, or a state that is not NORMAL) starts a catch-up discovery
 (`begin_discovery`, not warming). It enters VIEW_CHANGE and marks its hard
 state dirty, so a VIEW_CHANGE record is persisted. It does not enter
-RECOVERING and does not set `quorum_recovery`. After the transfer it
+RECOVERING and does not incur a quorum-recovery debt. After the transfer it
 persists NORMAL in the new view and acknowledges the primary.
 
 Why: missing messages do not invalidate an intact voting history. The

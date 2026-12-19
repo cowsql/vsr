@@ -12,7 +12,9 @@ Unconsumed events transfer nothing. Shared allocations use distinct lease IDs
 and adapter-side reference counts. IDs may be reused only after release is
 processed; an event naming an outstanding lease returns `VSR_EINVAL`. Input
 graphs may not point into the core arena. RELEASE carries the lease in `arg`,
-with zero `id` and NULL `data`.
+with zero `id` and NULL `data`. An accepted `VSR_EVENT_RESTART` takes a
+lease on the order even though it has no protocol effect. Keep the order
+alive until RELEASE, as for any other accepted input graph.
 
 An emitted operation pins its entire data graph until its matching COMPLETE is
 accepted. Overwriting the caller's output array does not invalidate that graph.

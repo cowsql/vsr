@@ -85,9 +85,13 @@ The core believes it, and a false `JOIN` can lose a write that a client was told
 is OK. `RECOVER` without durable state states nothing, so the replica owes a
 quorum recovery: in the first group that names it and has `f > 0`, it votes only
 after `q` other members have answered it. Without durable state means an empty
-store, or any store under `VSR_REPLICATED`. `recovery_owed` in the hard state
-carries the debt across restarts. A learner restarted during warm-up owes one too,
-even if no RECONFIGURE ever named it, because the core can't tell. It settles the
+store, or any store under `VSR_REPLICATED`. The hard state's `recovery_owed`
+carries the debt across restarts: `VSR_OWED_STORE` for a missing or set-aside
+store, `VSR_OWED_RESTART` for an intact replicated-mode restart, and
+`VSR_OWED_NONE` when nothing is owed. Reopening a store doesn't turn an
+outstanding lost-store debt into an intact-store debt. A learner restarted
+during warm-up owes a recovery too, even if no RECONFIGURE ever named it,
+because the core can't tell. It settles the
 debt by itself while it warms up, once `q` members of the group it follows have
 answered it and their history shows no RECONFIGURE that ends their epoch
 (docs/protocol.md "Restart and persistence").
@@ -155,7 +159,11 @@ manifest; otherwise `vsr_layout` returns `VSR_ELIMIT`.
 `VSR_API_VERSION` identifies the source contract. It is not a wire, storage, or
 application-schema version. Build adapters and the library against the same
 header. The deployment owns codec/schema compatibility; it must not negotiate
-away quorum, durability, identity, or retention requirements.
+away quorum, durability, identity, or retention requirements. The io_uring
+host uses `VSR_IO_WIRE_VERSION` 3 for peer frames and `VSR_IO_STORE_FORMAT` 3
+for its `log` file. It rejects older frames and refuses older logs without
+replaying or replacing them (`VSR_IO_STORE_REFUSED_FORMAT`). Checkpoint
+client-table files still use format 2 and do not hold hard state.
 
 ## Driving the core
 
@@ -178,7 +186,7 @@ Each return, including an event error, reports:
 | `MORE` | Runnable work remains; drain without new input |
 | `OUTPUT_FULL` | Additional output needs slots; implies `MORE` |
 | `INPUT_BLOCKED` | The next event needs resources released by other work |
-| `STATE_CHANGED` | State, role, epoch, transition phase, view, `waiting` or latched failure changed |
+| `STATE_CHANGED` | State, role, epoch, transition phase, view, restart number, survived position, `waiting` or latched failure changed |
 
 `VSR_OK` means all input was consumed and no immediately runnable work remains;
 external operations may still be outstanding. `VSR_AGAIN` indicates a work budget
@@ -202,6 +210,21 @@ A peer MESSAGE that waits on the replica's disk or completions (PREPARE entries
 without a free cache slot, a fetch, a READ_PROBE) is dropped, not refused; its
 sender repeats it.
 Completions, STOP, and lease release retain progress capacity under saturation.
+
+`VSR_EVENT_RESTART` is a local operator event, not a peer message. Use ID 0
+and a leased `vsr_restart_order`: `gone_count` is at most `VSR_MAX_MEMBERS`,
+the listed IDs are nonzero and strictly increasing, unused IDs are zero,
+and only `VSR_RESTART_LOSSY` is allowed in `flags`. A malformed order or one
+naming the local replica returns `VSR_EINVAL` unconsumed from the core. The
+io_uring host queues it as a caller CORE event, like READ, and refuses it
+after STOP. The core consumes a valid order in the states that take READ,
+releases its lease normally, and takes no restart action.
+
+`vsr_status.restart` is `VSR_VIEW_RESTART(last_normal_view)`, not the number
+of an in-progress view. `vsr_status.survived` is the survived position from
+the history's restart report, zero before any restart. `VSR_WAITING_OPERATOR`
+is defined for a recovering group that needs an operator order, but the core
+does not set it.
 
 Supply `TIME` regularly, including under sustained traffic. Its ID is monotonic
 nanoseconds in one local clock domain, below `UINT64_MAX`; values may repeat,
@@ -245,7 +268,7 @@ and transactions in sequence order, regardless of physical write scheduling.
 | `APPEND` | `first>=1, count>0`; consecutive entries at the current log end, or held ones, unchanged and below the end, stored again: log, end and index stay |
 | `TRUNCATE` | `first>committed, count=0, data=NULL`; remove suffix starting there |
 | `CLIENTS` | `first=0, count>0`; update latest completed client records |
-| `HARD_STATE` | `first=0, count=1`; replace protocol metadata without weakening fences |
+| `HARD_STATE` | `first=0, count=1`; replace protocol metadata without weakening fences or decreasing `promised` |
 | `PUBLISH_CHECKPOINT` | `first=0, count=1`; replace recovery anchor without resetting live state |
 | `RESTORE_CHECKPOINT` | `first=0, count=1`; replace checkpoint/client base, retaining log entries above its op |
 | `TRIM` | `first>=1, count=0, data=NULL`; remove covered log entries below first |
@@ -268,6 +291,16 @@ Missing suffix entries arrive through bounded later APPENDs;
 no voting or normal service resumes before the selected history is installed.
 RESTORE neither installs the application nor resets local identity or storage
 sequence. On witnesses it installs only the remote anchor and protocol indexes.
+
+Store and return every hard-state field, including `promised`, `survived`,
+`origin`, `partial` and `recovery_owed`. `promised` is zero or a view at least
+`VSR_VIEW_FIRST(1)` and below `UINT64_MAX`. The restart report says which
+older histories are known to survive: `survived < log_end` in the resulting
+revision and `origin < VSR_VIEW_RESTART(last_normal_view)`, except that both
+report fields are zero before any group restart. `partial` is 0 or 1; when
+set, the suffix above commitment has not been compared with the history of
+the installed base. Neither this metadata nor RESTORE currently authorizes
+lowering commitment.
 
 Maintain an index from client ID to its latest retained log entry. APPEND,
 TRUNCATE, RESTORE, and TRIM update that index atomically with the log. Completed

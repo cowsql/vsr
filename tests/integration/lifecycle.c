@@ -450,6 +450,123 @@ static void append_crashes(void)
     }
 }
 
+static const struct vsr_recovered *head(struct mem_node *node)
+{
+    const struct mem_store *store = mem_node_store(node);
+    const struct vsr_recovered *row =
+        mem_store_recovered(store, mem_store_readable(store));
+    CHECK(row != NULL);
+    return row;
+}
+
+/* Start with a synthetic persisted restart report. Restart cannot create one
+ * yet, but boot must load it, project it into status and carry it into the
+ * next hard state instead of emitting the defaults from a fresh core. */
+static void retained_restart_fields(void)
+{
+    struct fixture f = create(1, 16);
+    struct mem_node *node = f.target;
+    drive(&f, UINT32_MAX);
+    CHECK(status(node).restart == 0 && status(node).survived == 0);
+    submit(node, 1);
+    drive(&f, UINT32_MAX);
+    stop_and_drain(&f, true);
+    mem_node_crash(node);
+
+    const struct vsr_recovered *row = head(node);
+    struct vsr_hard_state hard = row->hard;
+    hard.view = hard.last_normal_view = VSR_VIEW_FIRST(2) + 7;
+    hard.promised = VSR_VIEW_FIRST(3) + 2;
+    hard.survived = 1;
+    hard.origin = 1;
+    hard.partial = 1;
+    mem_node_seed_hard(node, &hard);
+    CHECK(mem_node_restart(node, (struct vsr_id){1, 2}) == VSR_OK);
+    CHECK(mem_node_time(node, 0).consumed == 1);
+    drive(&f, UINT32_MAX);
+    struct vsr_status s = status(node);
+    CHECK(s.state == VSR_STATE_NORMAL && s.view == hard.view);
+    CHECK(s.restart == 2 && s.survived == 1);
+
+    const struct vsr_fetch fetch = {
+        .nonce = {{9, 1}, 1}, .max_bytes = 2048, .max_entries = 1};
+    const struct vsr_message discovery = {.cluster = {1, 1},
+                                          .from = 9,
+                                          .type = VSR_MSG_GET_STATE,
+                                          .body = &fetch};
+    const struct vsr_event event = {VSR_EVENT_MESSAGE, 0, 0, &discovery, 1};
+    CHECK(mem_node_event(node, &event).consumed == 1);
+    drive(&f, UINT32_MAX);
+    bool offered = false;
+    for (size_t i = 0; i < mem_cluster_messages(f.cluster); ++i) {
+        uint64_t to;
+        const struct vsr_message *message =
+            mem_cluster_message(f.cluster, i, &to);
+        if (to != 9 || message->type != VSR_MSG_NEW_STATE)
+            continue;
+        const struct vsr_state_chunk *chunk = message->body;
+        CHECK(chunk->state.survived == 1 && chunk->state.origin == 1 &&
+              chunk->state.partial == 1 && chunk->state.log_end == 2);
+        offered = true;
+    }
+    CHECK(offered);
+    const uint64_t before = s.stored_sequence;
+    submit(node, 2);
+    drive(&f, UINT32_MAX);
+    row = head(node);
+    CHECK(row->hard.committed == 2 && row->sequence > before);
+    CHECK(row->hard.promised == hard.promised && row->hard.survived == 1 &&
+          row->hard.origin == 1 && row->hard.partial == 1);
+    stop_and_drain(&f, true);
+    mem_cluster_destroy(f.cluster);
+}
+
+/* A second start with a present store cannot turn an unpaid lost-store
+ * recovery into an ordinary restart. Once a quorum returns it pays either
+ * kind of recovery in the same way. */
+static void recovery_debt(bool lose_store, uint32_t durability)
+{
+    const struct vsr_member members[] = {{1, VSR_MEMBER_FULL, 0},
+                                         {2, VSR_MEMBER_FULL, 0},
+                                         {3, VSR_MEMBER_FULL, 0}};
+    const struct vsr_membership group = {0, members, 3, 1};
+    struct fixture f = {.cluster = mem_cluster_create(), .count = 3};
+    for (uint32_t i = 0; i < 3; ++i) {
+        struct vsr_options options = mem_options(i + 1, &group);
+        options.durability = durability;
+        f.nodes[i] = mem_cluster_add(f.cluster, &options);
+        CHECK(mem_node_time(f.nodes[i], 0).consumed == 1);
+    }
+    f.target = f.nodes[1];
+    drive(&f, UINT32_MAX);
+    CHECK(status(f.target).state == VSR_STATE_NORMAL);
+    CHECK(head(f.target)->hard.recovery_owed == VSR_OWED_NONE);
+    mem_node_flush(f.target);
+    f.disconnected = 2;
+    const uint32_t owed = lose_store ? VSR_OWED_STORE : VSR_OWED_RESTART;
+    for (uint64_t incarnation = 2; incarnation <= 3; ++incarnation) {
+        stop_and_drain(&f, true);
+        mem_node_crash(f.target);
+        if (lose_store && incarnation == 2)
+            mem_node_lose_disk(f.target);
+        CHECK(mem_node_restart(f.target, (struct vsr_id){2, incarnation}) ==
+              VSR_OK);
+        CHECK(mem_node_time(f.target, 0).consumed == 1);
+        drive(&f, UINT32_MAX);
+        CHECK(status(f.target).state == VSR_STATE_RECOVERING);
+        CHECK(head(f.target)->hard.recovery_owed == owed);
+        mem_node_flush(f.target);
+    }
+    f.disconnected = 0;
+    for (uint32_t i = 0; i < 3; ++i)
+        CHECK(mem_node_time(f.nodes[i], 10).consumed == 1);
+    drive(&f, UINT32_MAX);
+    CHECK(status(f.target).state == VSR_STATE_NORMAL);
+    CHECK(head(f.target)->hard.recovery_owed == VSR_OWED_NONE);
+    stop_and_drain(&f, true);
+    mem_cluster_destroy(f.cluster);
+}
+
 static void snapshot_crashes(void)
 {
     for (unsigned int stage = 0; stage < 4; stage++) {
@@ -619,6 +736,13 @@ int main(int argc, char **argv)
         completion_validation();
     if (argc == 1 || strcmp(argv[1], "append-crash") == 0)
         append_crashes();
+    if (argc == 1 || strcmp(argv[1], "restart-fields") == 0)
+        retained_restart_fields();
+    if (argc == 1 || strcmp(argv[1], "recovery-debt") == 0) {
+        recovery_debt(true, VSR_DURABLE);
+        recovery_debt(true, VSR_REPLICATED);
+        recovery_debt(false, VSR_REPLICATED);
+    }
     if (argc == 1 || strcmp(argv[1], "snapshot-crash") == 0)
         snapshot_crashes();
     if (argc == 1 || strcmp(argv[1], "saturation") == 0)

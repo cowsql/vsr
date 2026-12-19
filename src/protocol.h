@@ -133,6 +133,10 @@ struct vsr_protocol {
     uint64_t reclaim_sequence;
     uint64_t reclaimed_sequence;
     uint64_t last_normal_view;
+    uint64_t promised;
+    uint64_t survived;
+    uint32_t origin;
+    uint32_t partial;
     /* The last hard state issued, by whichever module, or the recovered one;
      * its epoch is a copy, NULL before the first. The status can't tell: a
      * recovery stores NORMAL while it is still RECOVERING. */

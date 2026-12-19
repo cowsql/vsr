@@ -462,6 +462,173 @@ static void test_message_types(void)
 
 /* A START_VIEW_CHANGE always names a nonce, and a DO_VIEW_CHANGE always offers
  * the log its number ends. */
+/* Restart message domains are checked even though neither message starts a
+ * round. Partial answers give a committed prefix, never any entries. */
+static void test_restart_messages(void)
+{
+    struct fixture f;
+    setup(&f);
+    struct vsr_restart_call call = {.nonce = f.nonce,
+                                    .ballot = VSR_VIEW_FIRST(1),
+                                    .leader = 2,
+                                    .epoch = &f.epoch,
+                                    .gone = 1u << 2,
+                                    .flags = VSR_RESTART_LOSSY};
+    struct vsr_message message = {.cluster = f.options.cluster,
+                                  .from = 1,
+                                  .type = VSR_MSG_RESTART_CALL,
+                                  .body = &call};
+    CHECK(message_result(&f, &message) == VSR_OK);
+    message.number = 1;
+    CHECK(message_result(&f, &message) == VSR_EINVAL);
+    message.number = 0;
+    call.nonce.counter = 0;
+    CHECK(message_result(&f, &message) == VSR_EINVAL);
+    call.nonce = f.nonce;
+    call.ballot--;
+    CHECK(message_result(&f, &message) == VSR_EINVAL);
+    call.ballot = 0;
+    call.leader = UINT64_MAX; /* A witness cannot lead. */
+    CHECK(message_result(&f, &message) == VSR_EINVAL);
+    call.leader = 99;
+    CHECK(message_result(&f, &message) == VSR_EINVAL);
+    call.leader = 0;
+    call.gone = 1u << 3;
+    CHECK(message_result(&f, &message) == VSR_EINVAL);
+    call.gone = 0;
+    call.flags = VSR_RESTART_LOSSY << 1;
+    CHECK(message_result(&f, &message) == VSR_EINVAL);
+    call.flags = 0;
+    call.epoch = NULL;
+    CHECK(message_result(&f, &message) == VSR_EINVAL);
+    call.epoch = &f.epoch;
+    CHECK(message_result(&f, &message) == VSR_OK);
+
+    f.state.entries = (struct vsr_entries){0};
+    f.state.view = f.state.last_normal_view = VSR_VIEW_FIRST(2);
+    f.state.survived = 2;
+    f.state.origin = 1;
+    f.state.partial = 1;
+    struct vsr_restart_answer answer = {.nonce = f.nonce,
+                                        .hold = {{0, 7}, 9},
+                                        .promised = VSR_VIEW_FIRST(3),
+                                        .state = &f.state,
+                                        .flags = VSR_RESTART_STUCK |
+                                                 VSR_RESTART_LOST};
+    message.type = VSR_MSG_RESTART_ANSWER;
+    message.view = f.state.view;
+    message.body = &answer;
+    CHECK(message_result(&f, &message) == VSR_OK);
+    message.number = 1;
+    CHECK(message_result(&f, &message) == VSR_EINVAL);
+    message.number = 0;
+    answer.nonce.counter = UINT64_MAX;
+    CHECK(message_result(&f, &message) == VSR_EINVAL);
+    answer.nonce = f.nonce;
+    answer.hold.incarnation.lo = 0;
+    CHECK(message_result(&f, &message) == VSR_EINVAL);
+    answer.hold.counter = 0;
+    answer.promised = VSR_VIEW_FIRST(1) - 1;
+    CHECK(message_result(&f, &message) == VSR_EINVAL);
+    answer.promised = 0;
+    answer.flags |= VSR_RESTART_LOST << 1;
+    CHECK(message_result(&f, &message) == VSR_EINVAL);
+    answer.flags = 0;
+    answer.reserved = 1;
+    CHECK(message_result(&f, &message) == VSR_EINVAL);
+    answer.reserved = 0;
+    f.state.partial = 2;
+    CHECK(message_result(&f, &message) == VSR_EINVAL);
+    f.state.partial = 1;
+    f.state.origin = 2;
+    CHECK(message_result(&f, &message) == VSR_EINVAL);
+    f.state.origin = 1;
+    f.state.survived = 3;
+    CHECK(message_result(&f, &message) == VSR_EINVAL);
+    f.state.survived = 2;
+    f.state.log_end = 4;
+    CHECK(message_result(&f, &message) == VSR_EINVAL);
+    f.state.log_end = 3;
+    f.state.entries = f.prepare.batch;
+    CHECK(message_result(&f, &message) == VSR_EINVAL);
+    answer.state = NULL;
+    CHECK(message_result(&f, &message) == VSR_OK);
+    message.body = NULL;
+    CHECK(message_result(&f, &message) == VSR_EINVAL);
+}
+
+/* The order has no wire frame. It is an ordinary leased input graph. */
+static void test_restart_order(void)
+{
+    struct fixture f;
+    setup(&f);
+    struct vsr_restart_order order = {
+        .gone = {2, UINT64_MAX}, .gone_count = 2, .flags = VSR_RESTART_LOSSY};
+    struct vsr_event event = {VSR_EVENT_RESTART, 0, 0, &order, 1};
+    CHECK(event_result(&f, &event, NULL, NULL) == VSR_OK);
+    event.id = 1;
+    CHECK(event_result(&f, &event, NULL, NULL) == VSR_EINVAL);
+    event.id = 0;
+    order.flags <<= 1;
+    CHECK(event_result(&f, &event, NULL, NULL) == VSR_EINVAL);
+    order.flags = 0;
+    order.gone_count = VSR_MAX_MEMBERS + 1;
+    CHECK(event_result(&f, &event, NULL, NULL) == VSR_EINVAL);
+    order.gone_count = 1; /* Nonzero tail. */
+    CHECK(event_result(&f, &event, NULL, NULL) == VSR_EINVAL);
+    order.gone_count = 2;
+    order.gone[1] = 2;
+    CHECK(event_result(&f, &event, NULL, NULL) == VSR_EINVAL);
+    order.gone[0] = 0;
+    CHECK(event_result(&f, &event, NULL, NULL) == VSR_EINVAL);
+    event.data = NULL;
+    event.lease = 0;
+    CHECK(event_result(&f, &event, NULL, NULL) == VSR_EINVAL);
+
+    struct vsr_read_barrier barrier = {.restart = VSR_MAX_RESTART};
+    event = (struct vsr_event){VSR_EVENT_READ, 0, 1, &barrier, 2};
+    CHECK(event_result(&f, &event, NULL, NULL) == VSR_OK);
+    barrier.restart++;
+    CHECK(event_result(&f, &event, NULL, NULL) == VSR_EINVAL);
+}
+
+static void test_hard_restart_fields(void)
+{
+    struct fixture f;
+    setup(&f);
+    struct vsr_hard_state *hard = &f.recovered.hard;
+    struct vsr_validation v = context(&f);
+    hard->view = hard->last_normal_view = VSR_VIEW_FIRST(2);
+    hard->promised = VSR_VIEW_FIRST(3);
+    hard->survived = 2;
+    hard->origin = 1;
+    hard->partial = 1;
+    for (uint32_t owed = VSR_OWED_NONE; owed <= VSR_OWED_STORE; ++owed) {
+        hard->recovery_owed = owed;
+        CHECK(vsr_validate_recovered(&v, &f.recovered) == VSR_OK);
+        CHECK(v.failure_code == VSR_FAILURE_NONE);
+    }
+    hard->promised = VSR_VIEW_FIRST(1) - 1;
+    CHECK(vsr_validate_recovered(&v, &f.recovered) == VSR_EINVAL);
+    hard->promised = 0;
+    hard->partial = 2;
+    CHECK(vsr_validate_recovered(&v, &f.recovered) == VSR_EINVAL);
+    hard->partial = 0;
+    hard->origin = 2;
+    CHECK(vsr_validate_recovered(&v, &f.recovered) == VSR_OK);
+    CHECK(v.failure_code == VSR_FAILURE_STORAGE);
+    v = context(&f);
+    hard->origin = 0;
+    hard->survived = 3;
+    CHECK(vsr_validate_recovered(&v, &f.recovered) == VSR_OK);
+    CHECK(v.failure_code == VSR_FAILURE_STORAGE);
+    v = context(&f);
+    hard->view = hard->last_normal_view = 0;
+    hard->survived = 1;
+    CHECK(vsr_validate_recovered(&v, &f.recovered) == VSR_OK);
+    CHECK(v.failure_code == VSR_FAILURE_STORAGE);
+}
+
 static void test_view_change_forms(void)
 {
     struct fixture f;
@@ -582,17 +749,17 @@ static void test_log_and_message_bounds(void)
     v = context(&f);
     f.recovered.hard.state = VSR_HARD_VIEW_CHANGE;
     CHECK(vsr_validate_recovered(&v, &f.recovered) == VSR_OK);
-    /* A recovery can be owed in any state; nothing but 0 and 1 says so. */
+    /* A recovery can be owed in any hard state. */
     for (uint32_t state = 0; state <= VSR_HARD_RETIRED; state++) {
         v = context(&f);
         f.recovered.hard.state = state;
-        f.recovered.hard.recovery_owed = 1;
+        f.recovered.hard.recovery_owed = VSR_OWED_RESTART;
         f.recovered.hard.last_normal_view = f.recovered.hard.view;
         CHECK(vsr_validate_recovered(&v, &f.recovered) == VSR_OK);
         CHECK(v.failure_code == VSR_FAILURE_NONE);
-        f.recovered.hard.recovery_owed = 2;
+        f.recovered.hard.recovery_owed = VSR_OWED_STORE + 1;
         CHECK(vsr_validate_recovered(&v, &f.recovered) == VSR_EINVAL);
-        f.recovered.hard.recovery_owed = 0;
+        f.recovered.hard.recovery_owed = VSR_OWED_NONE;
         f.recovered.hard.reserved = 1;
         CHECK(vsr_validate_recovered(&v, &f.recovered) == VSR_EINVAL);
         f.recovered.hard.reserved = 0;
@@ -914,6 +1081,9 @@ int main(void)
     test_blobs_requests_and_overlap();
     test_message_types();
     test_view_change_forms();
+    test_restart_messages();
+    test_restart_order();
+    test_hard_restart_fields();
     test_log_and_message_bounds();
     test_event_envelopes();
     test_load_completions();

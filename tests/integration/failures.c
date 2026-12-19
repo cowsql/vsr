@@ -242,13 +242,15 @@ static void recovered_row(struct recovered_row *row, uint64_t replica,
     row->membership = membership_of(1);
     row->epoch =
         (struct vsr_epoch){&row->membership, NULL, 0, VSR_EPOCH_STEADY, 0};
-    row->recovered = (struct vsr_recovered){
-        .identity = {{1, 1}, replica, durability, 0},
-        .sequence = 1,
-        .log_begin = 1,
-        .log_end = 1,
-        .hard = {0, 0, 0, &row->epoch, VSR_HARD_NORMAL, VSR_MEMBER_FULL, 0, 0},
-        .checkpoint = NULL};
+    row->recovered =
+        (struct vsr_recovered){.identity = {{1, 1}, replica, durability, 0},
+                               .sequence = 1,
+                               .log_begin = 1,
+                               .log_end = 1,
+                               .hard = {.epoch = &row->epoch,
+                                        .state = VSR_HARD_NORMAL,
+                                        .role = VSR_MEMBER_FULL},
+                               .checkpoint = NULL};
     row->loaded = (struct vsr_loaded){&row->recovered, 1, 0, 1, 0};
 }
 

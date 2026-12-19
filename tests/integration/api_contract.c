@@ -1136,7 +1136,9 @@ static void test_new_on_existing_store(void)
         .sequence = 1,
         .log_begin = 1,
         .log_end = 1,
-        .hard = {0, 0, 0, &epoch, VSR_HARD_NORMAL, VSR_MEMBER_FULL, 0, 0},
+        .hard = {.epoch = &epoch,
+                 .state = VSR_HARD_NORMAL,
+                 .role = VSR_MEMBER_FULL},
         .checkpoint = NULL,
     };
     graph->loaded = (struct vsr_loaded){&recovered, 1, 0, 1, 0};

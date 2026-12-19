@@ -796,6 +796,9 @@ struct mem_step mem_node_event(struct mem_node *node,
         read_admitted(node, event.data, event.id, status.committed);
         break;
     }
+    case VSR_EVENT_RESTART:
+        event.data = mem_clone(graph, MEM_RESTART_ORDER, input->data);
+        break;
     case VSR_EVENT_TIME:
     case VSR_EVENT_CHECKPOINT:
     case VSR_EVENT_COMPLETE:
@@ -2049,6 +2052,20 @@ void mem_node_seed(struct mem_node *node, const struct vsr_membership *seed)
 {
     CHECK(node->core == NULL);
     node->options.seed = mem_clone(node->metadata, MEM_MEMBERSHIP, seed);
+}
+
+void mem_node_seed_hard(struct mem_node *node,
+                        const struct vsr_hard_state *hard)
+{
+    CHECK(node->core == NULL);
+    uint64_t sequence = mem_store_readable(node->store) + 1;
+    CHECK(sequence > 1);
+    const struct vsr_change change = {VSR_STORE_HARD_STATE, 1, 0, hard};
+    const struct vsr_store tx = {sequence, &change, 1, 0};
+    const struct vsr_op op = {.type = VSR_OP_STORE, .data = &tx};
+    CHECK(mem_store_submit(node->store, &tx) == VSR_IO_OK);
+    log_emit(node, &op);
+    CHECK(mem_store_sync(node->store, sequence) == VSR_IO_OK);
 }
 
 int mem_node_restart(struct mem_node *node, struct vsr_id incarnation)

@@ -1920,6 +1920,24 @@ static void txn_checkpoint(struct txn *t, struct vsr_id id, uint64_t op)
     t->checkpoint.manifest.count = 1;
 }
 
+/* Restart metadata after the first two ops survived. The higher promise is
+ * for a ballot the replica has not installed. */
+static struct txn *txn_restart_hard(uint64_t sequence)
+{
+    struct txn *t = txn_begin(sequence);
+
+    txn_hard_state(t, VSR_MEMBER_FULL);
+    t->hard.view = VSR_VIEW_FIRST(2);
+    t->hard.last_normal_view = VSR_VIEW_FIRST(2);
+    t->hard.committed = 2;
+    t->hard.promised = VSR_VIEW_FIRST(3) + 5;
+    t->hard.survived = 2;
+    t->hard.recovery_owed = VSR_OWED_STORE;
+    t->hard.origin = 1;
+    t->hard.partial = 1;
+    return t;
+}
+
 /* The hard state beside a checkpoint of `op`, which is committed (the core
  * starts from no row that says otherwise): the log's own so far, under
  * `role`. */
@@ -2939,16 +2957,17 @@ static void test_check(void)
  * The log's room (decisions/log-room)
  *
  * With the limits and blocks of 512 bytes of these tests, worked out by hand
- * from docs/design/io/store-format.md, "Record": a record without entries,
- * results or manifest has at most 2072 bytes, 2560 in whole blocks; a
- * command's entry 328 + 256 more, 2656, so 3072, which is also the copy that
- * may store it again; a client's result 40 + 64 more, 2176, so 2560. So an
- * entry costs 3072, a copy 3072, then 2560 for the commitment and 2560 for the
- * result: 11264, and an open op owes the last three, 8192. Kept back are 16
- * records and two manifests of 64 bytes: 40960 + 1024 = 41984. The largest
- * record has 4952 bytes and the header 1536, so a slot surely takes its
- * segment_bytes - 7000. Open are at most (slots - 1) * that, less 41984, over
- * 11264: with 4 slots of 57344, 9.
+ * from docs/design/io/store-format.md, "Record", with a 64-byte hard state:
+ * a record without entries, results or manifest has at most 2096 bytes,
+ * 2560 in whole blocks. One entry adds 328 + 256, for 2680 bytes (3072
+ * rounded), including when it is stored again. One result adds 40 + 64,
+ * for 2200 bytes (2560 rounded). An entry costs 3072, a copy 3072, then
+ * 2560 for the commitment and 2560 for the result: 11264. An open op owes
+ * the last three, 8192. Kept back are 16 records and two manifests of 64
+ * bytes: 40960 + 1024 = 41984. The largest record has 4976 bytes and the
+ * header 1536; subtract those and a block (7024 bytes) from segment_bytes
+ * for what a slot surely takes. Open are at most (slots - 1) * that, less
+ * 41984, over 11264: with 4 slots of 57344, 9.
  * ---------------------------------------------------------------------- */
 
 /* The costs of those limits, as worked out above. */
@@ -2959,12 +2978,13 @@ static void test_costs(void)
     c.segment_bytes = 57344;
     c.segments = c.max_segments = 4;
     harness_open(&c);
+    CHECK(h.max_record == 4976 && h.header_bytes == 1536);
     CHECK(h.store->costs.record == 2560);
     CHECK(h.store->costs.copy == 3072);
     CHECK(h.store->costs.apply == 5120);
     CHECK(h.store->costs.entry == 11264);
     CHECK(h.store->costs.reserve == 41984);
-    CHECK(h.store->costs.usable == 50344);
+    CHECK(h.store->costs.usable == 50320);
     harness_close();
 }
 
@@ -2978,15 +2998,15 @@ static void test_check_room(void)
         uint32_t max_segments;
         int rc;
     } cases[] = {
-        {60416, 2, 2, VSR_OK},     /* 53416 */
-        {59904, 2, 2, VSR_ELIMIT}, /* 52904 */
+        {60416, 2, 2, VSR_OK},     /* 53392 */
+        {59904, 2, 2, VSR_ELIMIT}, /* 52880 */
         {59904, 2, 9, VSR_ELIMIT},
         {59904, 3, 3, VSR_OK},
-        {33792, 3, 3, VSR_OK},     /* 2 * 26792 = 53584 */
-        {33280, 3, 3, VSR_ELIMIT}, /* 2 * 26280 = 52560 */
+        {33792, 3, 3, VSR_OK},     /* 2 * 26768 = 53536 */
+        {33280, 3, 3, VSR_ELIMIT}, /* 2 * 26256 = 52512 */
         {33280, 4, 4, VSR_OK},
-        {7168, 318, 318, VSR_OK},       /* 317 * 168 = 53256 */
-        {7168, 317, 318, VSR_ELIMIT},   /* 316 * 168 = 53088 */
+        {7168, 371, 371, VSR_OK},       /* 370 * 144 = 53280 */
+        {7168, 370, 371, VSR_ELIMIT},   /* 369 * 144 = 53136 */
         {6656, 1000, 1000, VSR_ELIMIT}, /* Less than nothing. */
     };
     struct config c = base_config();
@@ -3058,8 +3078,8 @@ static void test_room_cases(void)
 #define FREE {VSR_IO_SEGMENT_FREE, 0}
 #define SEALED {VSR_IO_SEGMENT_SEALED, 57000}
     static const struct room_case cases[] = {
-        /* A new log: 55808 of the current slot and 3 * 50344, less 41984:
-         * 164856, which is 14.6 entries, but no more than 9 are open. */
+        /* A new log: 55808 of the current slot and 3 * 50320, less 41984:
+         * 164784, which is 14.6 entries, but no more than 9 are open. */
         {{{VSR_IO_SEGMENT_OPEN, 1536}, FREE, FREE, FREE},
          4,
          1,
@@ -3099,7 +3119,7 @@ static void test_room_cases(void)
          1,
          0},
         /* A slot being freed is as good as a free one, whatever it waits for:
-         * 2 * 50344 - 41984 = 58704. */
+         * 2 * 50320 - 41984 = 58656. */
         {{{VSR_IO_SEGMENT_OPEN, 57000},
           {VSR_IO_SEGMENT_FREEING, 0},
           {VSR_IO_SEGMENT_FLUSHING, 0},
@@ -3113,7 +3133,7 @@ static void test_room_cases(void)
          1,
          5},
         /* The rest of the current slot counts while the largest record fits
-         * behind the last block: 5632 do, and 5632 + 50344 - 41984 = 13992... */
+         * behind the last block: 5632 do, and 5632 + 50320 - 41984 = 13968... */
         {{{VSR_IO_SEGMENT_OPEN, 51700}, FREE, SEALED, SEALED},
          4,
          1,
@@ -3123,7 +3143,7 @@ static void test_room_cases(void)
          4096,
          1,
          1},
-        /* ...and 5120 don't: 50344 - 41984 = 8360. */
+        /* ...and 5120 don't: 50320 - 41984 = 8336. */
         {{{VSR_IO_SEGMENT_OPEN, 51713}, FREE, SEALED, SEALED},
          4,
          1,
@@ -3133,7 +3153,7 @@ static void test_room_cases(void)
          4096,
          1,
          0},
-        /* A slot that the log hasn't got yet is none: 50344 - 41984 again. */
+        /* A slot that the log hasn't got yet is none: 50320 - 41984 again. */
         {{{VSR_IO_SEGMENT_OPEN, 57000}, FREE, SEALED},
          3,
          1,
@@ -3143,7 +3163,7 @@ static void test_room_cases(void)
          4096,
          1,
          0},
-        /* Ops 6 to 10 have no result yet, and owe 8192 each: 123896, which is
+        /* Ops 6 to 10 have no result yet, and owe 8192 each: 123824, which is
          * 10.9 entries, but 9 - 5 more may be open... */
         {{{VSR_IO_SEGMENT_OPEN, 1536}, FREE, FREE, FREE},
          4,
@@ -3154,7 +3174,7 @@ static void test_room_cases(void)
          4096,
          1,
          4},
-        /* ...and with one free slot, 55808 + 50344 - 41984 - 40960 = 23208. */
+        /* ...and with one free slot, 55808 + 50320 - 41984 - 40960 = 23184. */
         {{{VSR_IO_SEGMENT_OPEN, 1536}, FREE, SEALED, SEALED},
          4,
          11,
@@ -3165,7 +3185,7 @@ static void test_room_cases(void)
          1,
          2},
         /* A witness stores no result, but the commitment of ops 9 and 10 and
-         * a copy, 5632 each: 153592, 13.6 entries, and 9 - 2 open. */
+         * a copy, 5632 each: 153520, 13.6 entries, and 9 - 2 open. */
         {{{VSR_IO_SEGMENT_OPEN, 1536}, FREE, FREE, FREE},
          4,
          11,
@@ -3175,7 +3195,7 @@ static void test_room_cases(void)
          4096,
          1,
          7},
-        /* With 3 slots, (2 * 50344 - 41984) / 11264: 5 may be open, and ops 6
+        /* With 3 slots, (2 * 50320 - 41984) / 11264: 5 may be open, and ops 6
          * to 10 are. */
         {{{VSR_IO_SEGMENT_OPEN, 1536}, FREE, FREE},
          3,
@@ -3273,7 +3293,7 @@ static void test_room_held(void)
     harness_open(&c);
     harness_start(VSR_START_NEW);
     room_set(&log);
-    /* 55808 + 50344 - 41984 = 64168. */
+    /* 55808 + 50320 - 41984 = 64144. */
     CHECK(vsr_io_store_entry_room(h.store) == 5);
     CHECK(vsr_io_store_client_room(h.store, &room) && room == 8);
     /* Two small entries, 2 * 8192 that they owe, and their record in whole
@@ -3286,18 +3306,18 @@ static void test_room_held(void)
         (struct vsr_io_pending_store){90, &t->store, 1, t->bytes};
     h.store->stores_head = 0;
     h.store->stores_count = 1;
-    CHECK(vsr_io_store_entry_room(h.store) == 4); /* 47272 */
+    CHECK(vsr_io_store_entry_room(h.store) == 4); /* 47248 */
     CHECK(!vsr_io_store_client_room(h.store, &room) && room == 8);
-    /* Their results: no op is left without one, and 63144 are left. */
+    /* Their results: no op is left without one, and 63120 are left. */
     t = txn_begin(2);
     txn_clients(2, 1, &client, &number, &last, 16);
     CHECK(txns[2].bytes <= 512);
     h.store->stores[1] =
         (struct vsr_io_pending_store){91, &txns[2].store, 2, txns[2].bytes};
     h.store->stores_count = 2;
-    h.store->costs.entry = 63144 / 7; /* The sharper edge of the two. */
+    h.store->costs.entry = 63120 / 7; /* The sharper edge of the two. */
     CHECK(vsr_io_store_entry_room(h.store) == 7);
-    h.store->costs.entry = 63144 / 7 + 1;
+    h.store->costs.entry = 63120 / 7 + 1;
     CHECK(vsr_io_store_entry_room(h.store) == 6);
     h.store->stores_count = 0;
     CHECK(vsr_io_store_client_room(h.store, &room) && room == 8);
@@ -3385,16 +3405,16 @@ static void test_room_fits(void)
                 continue;
             }
             tight += room == 1 ? 1 : 0;
-            room = room < 24 ? room : 24; /* 20 at most, says the first case. */
+            CHECK(room <= 9); /* At most 9 open ops with these slots. */
             for (uint64_t i = 0; i < room; ++i) {
-                records[count++] = 2656;
+                records[count++] = 2680;
             }
             for (uint64_t i = 0; i < owed + room; ++i) {
-                records[count++] = 2072;
-                records[count++] = 2176;
+                records[count++] = 2096;
+                records[count++] = 2200;
             }
             for (uint32_t i = 0; i < 16; ++i) {
-                records[count++] = i < 2 ? 2072 + 64 : 2072;
+                records[count++] = i < 2 ? 2096 + 64 : 2096;
             }
             CHECK(count <= ARRAY_COUNT(records));
             while (count > 0) {
@@ -3402,7 +3422,7 @@ static void test_room_fits(void)
                 uint64_t bytes = records[at];
 
                 records[at] = records[--count];
-                while (count > 0 && bytes + records[count - 1] <= 4952 &&
+                while (count > 0 && bytes + records[count - 1] <= 4976 &&
                        room_random(&state, 3) == 0) {
                     bytes += records[--count];
                 }
@@ -6864,6 +6884,75 @@ static void image_fix_record(uint64_t offset)
     vsr_io_put_u32(record + 44, vsr_io_crc32c(0, record, 44));
 }
 
+/* Offsets in the format 3 HARD_STATE payload. */
+enum restart_field {
+    RESTART_PROMISED = 24,
+    RESTART_SURVIVED = 32,
+    RESTART_PARTIAL = 56,
+};
+
+/* A bad hard-state change fences a running store. The same change in a
+ * checksummed record is damage, not a torn tail, even if a later record
+ * would overwrite it with valid hard state. */
+static void reject_restart_hard(enum restart_field field)
+{
+    const struct config c = plain_config();
+    struct txn *t;
+    unsigned char *record;
+    unsigned char *at;
+    uint64_t value = 0;
+
+    harness_open(&c);
+    harness_start(VSR_START_NEW);
+    store_run(txn_identity(1, VSR_MEMBER_FULL));
+    store_run(txn_append(2, 2, 8));
+    store_run(txn_finish(txn_restart_hard(3)));
+    t = txn_restart_hard(4);
+    switch (field) {
+    case RESTART_PROMISED:
+        value = --t->hard.promised;
+        break;
+    case RESTART_SURVIVED:
+        value = t->hard.survived = 3; /* Exclusive log end. */
+        break;
+    case RESTART_PARTIAL:
+        value = t->hard.partial = 2;
+        break;
+    }
+    expect_completion(submit(txn_finish(t)), VSR_IO_CORRUPT);
+    CHECK(h.store->state == VSR_IO_STORE_FAILED);
+    expect_recovered(&c, 3);
+
+    store_run(txn_finish(txn_restart_hard(4)));
+    store_run(txn_finish(txn_restart_hard(5)));
+    record = disk_image + txns[4].file_offset;
+    CHECK(vsr_io_get_u32(record + 48) == VSR_STORE_HARD_STATE);
+    at = record + vsr_io_get_u32(record + 48 + 16) + field;
+    if (field == RESTART_PARTIAL) {
+        vsr_io_put_u32(at, (uint32_t)value);
+    } else {
+        vsr_io_put_u64(at, value);
+    }
+    image_fix_record(txns[4].file_offset);
+    expect_damaged(&c, VSR_IO_STORE_DAMAGED_LOG, VSR_IO_REFUSED);
+    harness_close();
+}
+
+static void test_restart_promise_regression(void)
+{
+    reject_restart_hard(RESTART_PROMISED);
+}
+
+static void test_restart_survived_outside_log(void)
+{
+    reject_restart_hard(RESTART_SURVIVED);
+}
+
+static void test_restart_invalid_partial(void)
+{
+    reject_restart_hard(RESTART_PARTIAL);
+}
+
 /* The op of the newest completed record in the snapshot of `sequence`. */
 static uint64_t newest_result(uint64_t sequence)
 {
@@ -8416,6 +8505,102 @@ static void expect_client(uint64_t sequence, struct vsr_id client,
         CHECK(record->request.number == number && record->op == op);
     }
     release_lease(lease);
+}
+
+static void check_restart_hard(const struct vsr_hard_state *hard)
+{
+    CHECK(hard->promised == VSR_VIEW_FIRST(3) + 5);
+    CHECK(hard->survived == 2 && hard->origin == 1 && hard->partial == 1);
+    CHECK(hard->recovery_owed == VSR_OWED_STORE);
+}
+
+/* The restart state comes first from a retained record, then from the
+ * start segment's header once that record has freed. As in test_client_freed,
+ * the completed result outlives its slot through the checkpoint's clients
+ * file. No retained record supplies a hard state on the second restart. */
+static void test_recover_restart_hard(void)
+{
+    struct config c = script_config(VSR_IO_SYNC_FDATASYNC);
+    const struct vsr_id client = {0xC, 1};
+    const struct vsr_id snapshot = {0x51, 1};
+    const uint64_t number = 1;
+    const uint64_t result_op = 1;
+    const struct vsr_loaded *loaded;
+    const struct vsr_recovered *row;
+    struct txn *t;
+    uint32_t lease = NONE;
+    uint64_t sequence = 4;
+
+    c.segments = c.max_segments = 2;
+    harness_open(&c);
+    harness_start(VSR_START_NEW);
+    store_run(txn_identity(1, VSR_MEMBER_FULL));
+    store_run(txn_append_client(2, 1, 8, client, number));
+    store_run(txn_clients(3, 1, &client, &number, &result_op, 16));
+    t = txn_restart_hard(sequence);
+    /* The report of op 2 fits only after this transaction's APPEND. */
+    txn_entries(t, 2, 1, 8, client, number + 1);
+    store_run(txn_finish(t));
+    check_restart_hard(&h.store->hard);
+    CHECK(h.store->start_slot == 0 && h.store->current == 0);
+    disk_crash(false);
+    harness_open_keep(&c, true);
+    CHECK(harness_recover(VSR_START_RECOVER, &loaded, &lease) == VSR_IO_OK);
+    CHECK(loaded->sequence == sequence && loaded->count == 1 && !feed.fed);
+    row = loaded->items;
+    check_restart_hard(&row->hard);
+    release_lease(lease);
+
+    /* Fill slot 0 without changing hard state or extending the log. */
+    do {
+        store_run(txn_trim(++sequence, 1));
+    } while (h.store->current == 0);
+    CHECK(h.store->current == 1);
+    store_run(txn_trim(++sequence, 3));
+    harness_capture(snapshot);
+    t = txn_begin(++sequence);
+    txn_checkpoint(t, snapshot, 2); /* Already committed in slot 0. */
+    txn_add(t, VSR_STORE_PUBLISH_CHECKPOINT, 0, 1, &t->checkpoint);
+    store_run_reclaimed(txn_finish(t));
+    harness_run();
+    CHECK(h.store->start_slot == 1 &&
+          h.store->segments[0].phase == VSR_IO_SEGMENT_FREE);
+    disk_crash(true);
+    memset(disk_image + slot_offset(0), 0, (size_t)c.segment_bytes);
+    harness_open_keep(&c, true);
+    CHECK(harness_recover(VSR_START_RECOVER, &loaded, &lease) == VSR_IO_OK);
+    CHECK(loaded->sequence == sequence && loaded->count == 1);
+    CHECK(h.store->start_slot == 1 && feed.fed && feed.id.hi == snapshot.hi &&
+          feed.id.lo == snapshot.lo);
+    row = loaded->items;
+    check_restart_hard(&row->hard);
+    CHECK(row->log_begin == 3 && row->log_end == 3 &&
+          row->clients_through == result_op);
+    release_lease(lease);
+    CHECK(client_of(client)->current.sequence == 0);
+    /* The snapshot module would also register the recovered base file. */
+    disk.base_slot = BASE_SLOT;
+    h.store->base_slot = BASE_SLOT;
+    expect_client(sequence, client, number, result_op);
+
+    /* A structurally valid but semantically invalid start header is damage,
+     * like a bad hard state in a retained record, not an I/O failure. */
+    const uint64_t start_offset = slot_offset(1);
+    const size_t header_bytes = (size_t)h.header_bytes;
+    disk_crash(true);
+    unsigned char *header = disk_image + start_offset;
+    const uint32_t length = vsr_io_get_u32(header + 24);
+    CHECK(length > 172 && length <= header_bytes);
+    vsr_io_put_u32(header + 80 + 32 + RESTART_PARTIAL, 2);
+    vsr_io_put_u32(header + length - 4, vsr_io_crc32c(0, header, length - 4));
+    harness_open_keep(&c, true);
+    CHECK(harness_recover(VSR_START_RECOVER, &loaded, &lease) ==
+          VSR_IO_NOT_FOUND);
+    struct vsr_io_store_status status;
+    vsr_io_store_status(h.store, &status);
+    CHECK(status.damaged == VSR_IO_STORE_DAMAGED_LOG &&
+          status.aside_files != 0);
+    harness_close();
 }
 
 /* A base file's records wait in the client table until the transaction
@@ -13166,13 +13351,13 @@ static void test_refuse_options(void)
             expect_recovered(&c, 4);
             harness_close();
         }
-        /* The format before this one and the next, whatever else differs. */
-        for (uint32_t format = 1; format <= 3; format += 2) {
+        /* Format 2 and the next, whatever else differs. */
+        for (uint32_t format = 2; format <= 4; format += 2) {
             struct config c = refuse_config(BLOCK);
             struct config other = c;
 
             refuse_log(&c);
-            CHECK(vsr_io_get_u32(disk_image + 4) == 2);
+            CHECK(vsr_io_get_u32(disk_image + 4) == 3);
             if (torn != 0) {
                 memset(disk_image, 0, BLOCK);
             }
@@ -13181,7 +13366,7 @@ static void test_refuse_options(void)
             change_option(&other, VSR_IO_STORE_REFUSED_CLUSTER);
             expect_refused(&other, VSR_START_RECOVER,
                            VSR_IO_STORE_REFUSED_FORMAT);
-            image_format(&c, 2);
+            image_format(&c, 3);
             expect_recovered(&c, 4);
             harness_close();
         }
@@ -14671,6 +14856,9 @@ int VSR_STORE_TESTS_MAIN(int argc, char **argv)
     RUN(test_capture_base);
     RUN(test_state_headers);
     RUN(test_full_state);
+    RUN(test_restart_promise_regression);
+    RUN(test_restart_survived_outside_log);
+    RUN(test_restart_invalid_partial);
     RUN(test_bad_descriptor);
     RUN(test_recovery_reclaims);
     RUN(test_append_again);
@@ -14694,6 +14882,7 @@ int VSR_STORE_TESTS_MAIN(int argc, char **argv)
     RUN(test_reclaim_media);
     RUN(test_base_pending);
     RUN(test_client_freed);
+    RUN(test_recover_restart_hard);
     RUN(test_client_newer);
     RUN(test_client_base_moved);
     RUN(test_base_staged);
