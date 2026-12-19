@@ -555,9 +555,12 @@ int vsr_validate_recovered(struct vsr_validation *v,
         TRY(inconsistent(v, VSR_FAILURE_STORAGE));
     }
     TRY(vsr_validate_epoch(v, hard->epoch));
+    /* None of these three votes, and a replica that a later epoch left out
+     * retires without that epoch's history. */
     bool transferring = hard->epoch->phase == VSR_EPOCH_TRANSFERRING &&
                         (hard->state == VSR_HARD_RECOVERING ||
-                         hard->state == VSR_HARD_TRANSITIONING);
+                         hard->state == VSR_HARD_TRANSITIONING ||
+                         hard->state == VSR_HARD_RETIRED);
     if (hard->epoch->boundary > hard->committed && !transferring) {
         TRY(inconsistent(v, VSR_FAILURE_STORAGE));
     }

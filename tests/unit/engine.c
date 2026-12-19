@@ -3356,6 +3356,53 @@ static void test_image_none(void)
     }
 }
 
+static bool app_retired(void *ctx)
+{
+    const struct app *app = ctx;
+
+    return app->statuses > 0 && app->status.state == VSR_STATE_RETIRED;
+}
+
+/* A replica that a later epoch left out retired in phase TRANSFERRING, with that
+ * epoch's boundary past its commitment. A restart ends there again, and brings
+ * the application nothing to install. */
+static void test_image_left_out(void)
+{
+    const struct vsr_member stranger = {2, VSR_MEMBER_FULL, 0};
+    const struct vsr_membership current = {2, &stranger, 1, 0};
+    const struct vsr_membership previous = {1, &stranger, 1, 0};
+    struct node *n;
+    struct app *app;
+    struct txn *t = &txns[1];
+
+    world_open(1, 72);
+    n = node_open(0);
+    (void)image_log(n, 0);
+    app = seam_open(n, VSR_START_RECOVER, true, VSR_IO_OK);
+    (void)txn_identity(app);
+    t->hard = app->replica->store.hard;
+    t->hard.state = VSR_HARD_RETIRED;
+    t->hard.view = t->hard.last_normal_view = 0;
+    t->hard.epoch = &t->epoch;
+    t->epoch = (struct vsr_epoch){&current, &previous, t->hard.committed + 5,
+                                  VSR_EPOCH_TRANSFERRING, 0};
+    t->store.sequence = app->replica->store.readable + 1;
+    t->store.changes = &t->changes[1];
+    t->store.count = 1;
+    seam_store(app, &t->store);
+    n = node_reopen(n);
+
+    app = image_start(n);
+    app->hold_install = true;
+    CHECK(run_until(app_retired, app, 20000));
+    run_for(50 * MS);
+    CHECK(app_retired(app) && app->held_install == 0);
+    CHECK(app->status.failure.code == VSR_FAILURE_NONE);
+    CHECK(app->status.epoch == 2 &&
+          app->status.transition_op == t->hard.committed + 5);
+    world_close();
+}
+
 /* The answer serves the core's first INSTALL and no other, nor one after an
  * APPLY. */
 static void test_image_once(void)
@@ -5470,6 +5517,7 @@ int main(int argc, char **argv)
     RUN(test_image_damaged);
     RUN(test_image_failed);
     RUN(test_image_none);
+    RUN(test_image_left_out);
     RUN(test_image_once);
     RUN(test_image_completion);
     RUN(test_image_stop);
