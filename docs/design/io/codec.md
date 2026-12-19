@@ -138,8 +138,9 @@ supplies.
   - a stream end's `status` is an `enum vsr_io_status` up to CANCELLED.
 
   Renumbering one of these enums changes the wire.
-- `VSR_IO_WIRE_VERSION` (`include/vsr-io.h`, 2) versions the frame and
-  handshake format. Every frame header carries it.
+- `VSR_IO_WIRE_VERSION` (`include/vsr-io.h`, 3) versions the frame and
+  handshake format. Every frame header carries it; older versions are rejected
+  before decoding any body.
 
 ### Preamble
 
@@ -219,12 +220,14 @@ then the body that its type selects.
 | PREPARE | `prepare{u64 committed}` (8), ENTRIES |
 | PREPARE_OK, COMMIT, EPOCH_STARTED | none |
 | START_VIEW | LOG_STATE |
-| DO_VIEW_CHANGE, RECOVERY, RECOVERY_RESPONSE | `recovery{NONCE, u32 flags, u32 reserved}` (32), then LOG_STATE when flags bit 1 is set |
+| DO_VIEW_CHANGE, RECOVERY, RECOVERY_RESPONSE | `recovery{NONCE, u32 flags, u32 reserved}` (32), then LOG_STATE when `flags & VSR_IO_WIRE_RECOVERY_STATE` (1) is set |
 | GET_STATE, GET_LOG | `fetch{NONCE, REVISION, u64 first, u64 end, u64 max_bytes, u32 max_entries, u32 reserved}` (80) |
 | NEW_STATE, LOG, STATE_UNAVAILABLE | `state_chunk{NONCE, u64 first, u64 next}` (40), LOG_STATE |
 | START_EPOCH, NEW_EPOCH | EPOCH |
 | CHECKPOINT | CHECKPOINT |
 | START_VIEW_CHANGE, READ_PROBE, READ_ACK | NONCE |
+| RESTART_CALL | `restart_call{NONCE nonce, u64 ballot, u64 leader, u32 gone, u32 flags}` (48), then EPOCH |
+| RESTART_ANSWER | `restart_answer{NONCE nonce, NONCE hold, u64 promised, u32 answer, u32 flags}` (64), then LOG_STATE when `flags & VSR_IO_WIRE_ANSWER_STATE` (1) is set |
 
 Each nested object is a fixed header followed by what it names:
 
@@ -235,11 +238,18 @@ Each nested object is a fixed header followed by what it names:
 | BLOB | 8 + bytes | `{u64 size}`, then `size` bytes and zero padding to 8 |
 | MEMBER | 16 | `{u64 id, u32 role, u32 reserved}` |
 | MEMBERSHIP | 16 + members | `{u64 epoch, u32 count, u32 faults}`, then `count` MEMBERs (`count <= VSR_MAX_MEMBERS`) |
-| EPOCH | 16 + memberships | `{u64 boundary, u32 phase, u32 flags}`, the current MEMBERSHIP, then the previous one when flags bit 1 is set |
+| EPOCH | 16 + memberships | `{u64 boundary, u32 phase, u32 flags}`, the current MEMBERSHIP, then the previous one when `flags & VSR_IO_WIRE_EPOCH_PREVIOUS` (1) is set |
 | CHECKPOINT | 32 + rest | `{u64 id hi, u64 id lo, u64 op, u64 view}`, its EPOCH, then the manifest BLOB (`<= manifest_bytes`) |
 | ENTRY | 56 + body | `{u64 op, u64 epoch, u64 view, u64 client hi, u64 client lo, u64 number, u32 type, u32 body_length}`, then the body by type: COMMAND a BLOB (`<= command_bytes`), RECONFIGURE a MEMBERSHIP, CHECK_EPOCH `{u64 epoch}`, NOOP nothing |
 | ENTRIES | 8 + entries | `{u32 count, u32 reserved}`, then `count` ENTRYs (`count <= batch_entries`) |
-| LOG_STATE | 72 + rest | `{REVISION, u64 view, u64 last_normal_view, u64 committed, u64 log_begin, u64 log_end, u32 flags, u32 reserved}`, its EPOCH, its ENTRIES, then a CHECKPOINT when flags bit 1 is set |
+| LOG_STATE | 88 + rest | `{REVISION, u64 view, u64 last_normal_view, u64 committed, u64 log_begin, u64 log_end, u64 survived, u32 origin, u32 partial, u32 flags, u32 reserved}`, its EPOCH, its ENTRIES, then a CHECKPOINT when `flags & VSR_IO_WIRE_LOG_CHECKPOINT` (1) is set |
+
+Both restart message types require a body. RESTART_CALL's `flags` and
+RESTART_ANSWER's `answer` carry the public restart flags. The answer's
+wire `flags` are separate: only the state-presence bit is allowed, and
+an included LOG_STATE must have an empty ENTRIES array. The codec checks
+this structure; the core checks ballots, nonces, public flags and the
+other protocol domains. The local RESTART event has no wire encoding.
 
 An entry's `body_length` is the byte count of its encoded body, a multiple
 of 8, so a reader can step over an entry without decoding it. The blob
@@ -481,20 +491,23 @@ size of the largest encoding at `VSR_MAX_MEMBERS`) for the wire limits, and
 (decisions/fixed-descriptor-records).
 
 - `vsr_io_codec_frame_limit`: the largest MESSAGE frame, header included.
-  It is the larger of two bodies: a PREPARE of `batch_entries` entries, and
-  a state chunk whose log state holds an epoch, `batch_entries` entries and
-  a checkpoint with its own epoch and manifest. Each entry counts at
+  It bounds a PREPARE of `batch_entries` entries and the largest body
+  with a log state: a state chunk with `batch_entries` entries or a
+  RESTART_ANSWER with a larger fixed header but no entries. Both log
+  states can hold an epoch and a checkpoint with its own epoch and
+  manifest. Each entry counts at
   `VSR_IO_WIRE_ENTRY_MAX`, its largest body: a blob header with its
   padding, a membership of `VSR_MAX_MEMBERS`, or a check-epoch body. The
   blob bytes count once, as `message_bytes`. A
   replica attaches only when this limit is at most `slab_bytes`
   (decisions/frame-fits-one-slab).
 - `vsr_io_codec_message_region`: one alignment of slack, the
-  `vsr_message`, and the larger of the PREPARE graph and the state chunk
-  graph. Each entry costs `sizeof(struct vsr_shape_entry)`, the largest of
-  its three bodies (a blob with `VSR_MAX_SPANS` spans, a membership with
-  `VSR_MAX_MEMBERS` members, a check-epoch); the chunk adds a
-  `vsr_shape_epoch` and a `vsr_shape_checkpoint`. The decoder uses one span
+  `vsr_message`, and the largest of the PREPARE, state chunk and restart
+  answer graphs. Each entry costs `sizeof(struct vsr_shape_entry)`, the
+  largest of its three bodies (a blob with `VSR_MAX_SPANS` spans, a
+  membership with `VSR_MAX_MEMBERS` members, a check-epoch). The chunk and
+  answer allow a `vsr_shape_epoch` and a `vsr_shape_checkpoint`; only the
+  chunk allows entries. The decoder uses one span
   per blob, so the region holds more than the decoded graph needs.
 - `vsr_io_codec_load_region`: one alignment of slack, a `vsr_loaded`, and
   the largest of three results:
@@ -587,8 +600,10 @@ The callers decide what a failure costs:
   - round-trips every message type, every store change, the superblock,
     segment headers and clients file records, at minimal, maximal and
     random shapes, under several limit sets (C6);
-  - pins the layout with hand-written encodings, independent of the walks
-    (C1);
+  - pins the layout with hand-written encodings, including RESTART_CALL,
+    RESTART_ANSWER with and without LOG_STATE, and HARD_STATE (C1); checks
+    malformed answer bodies and rejects older frame versions even with a
+    valid header CRC (C4);
   - checks the digest against the encoded body, and reproduces the
     reference bytes with bounded encoders, down to one vector, a 24-byte
     writer and a 1-byte budget (C10);

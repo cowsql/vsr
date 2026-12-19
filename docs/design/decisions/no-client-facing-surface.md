@@ -5,7 +5,8 @@ Formerly: 12
 
 The application owns its client protocol and its client sockets, and the
 library never sees a client. Submission is local: REQUEST, CLIENT_QUERY,
-READ, CHECKPOINT and STOP events go in under application-owned leases, and
+READ, RESTART, CHECKPOINT and STOP events go in under application-owned
+leases, and
 REPLY, READ_READY and RELEASE of those leases come back out. Administrative
 requests such as RECONFIGURE and CHECK_EPOCH use the same path from whatever
 admin surface the application builds. A read is a local event with the

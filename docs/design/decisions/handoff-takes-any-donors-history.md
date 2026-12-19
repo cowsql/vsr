@@ -9,13 +9,13 @@ boundary, and then stands where the donor last was NORMAL: its view becomes the
 offer's last normal view, never the view the donor is changing to.
 
 It takes that view only once it has the whole history. Until then its view in the
-new epoch stays 0, in memory and in the store.
+new epoch stays at its initial view, in memory and in the store.
 
 Each time it asks a donor anew, it forgets what earlier donors said is committed. It
 keeps the boundary and what its own log knows. If it gives a donor up and its own
 committed history already passes the boundary, in the role the epoch gives it, it
-asks no other: it installs what it has, in view 0, as a replica does that learns a
-boundary it already holds.
+asks no other: it installs what it has in the initial view, as a replica does
+that learns a boundary it already holds.
 
 A catch-up, a warm-up and a quorum recovery still need a NORMAL sender.
 
@@ -34,8 +34,9 @@ Why:
   outrank the one which that view selects.
 - A part of a donor's log must not stand for the donor's view either. It can lack
   entries that were committed before that view, and would still outrank a log of an
-  earlier view that has them. In view 0 it outranks nothing but a shorter log of
-  view 0. So a durable restart in the middle of a transfer must not find the
+  earlier view that has them. Within the same restart number, the initial
+  view outranks only a shorter log of that view. So a durable restart in the
+  middle of a transfer must not find the
   donor's view in its record.
 - The last donor alive may know less to be committed than one that died, and while
   it changes view it learns no more. Holding it to what the dead one said would
@@ -49,9 +50,9 @@ Why:
 
 Rejected:
 
-- Installing only the history through the boundary, in view 0. It is enough for a
+- Installing only the history through the boundary in the initial view. It is enough for a
   replica that never voted, but not with `f = 0`.
 - Letting a TRANSFERRING member join a view change. Its vote would offer a history
   that it doesn't have.
 - Keeping an installed member from changing view before the handoff is done. A dead
-  primary of view 0 would then stop the group.
+  primary of the initial view would then stop the group.

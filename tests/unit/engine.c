@@ -2470,6 +2470,38 @@ static void test_refused_events(void)
     world_close();
 }
 
+/* RESTART is a caller CORE event. A valid order is consumed and its lease
+ * released; an order naming the receiving replica is rejected by the core. */
+static void test_restart_order(void)
+{
+    world_open(1, 8);
+    struct node *n = node_open(0);
+    struct app *app = app_attach(n, 0, cluster_of(1), 1, 1, VSR_START_NEW);
+    CHECK(run_until(app_normal, app, 20000));
+    struct vsr_status before, after;
+    vsr_io_replica_status(app->replica, &before, NULL);
+    struct vsr_restart_order order = {
+        .gone = {2}, .gone_count = 1, .flags = VSR_RESTART_LOSSY};
+    struct lease_slot *slot = lease_take(app);
+    core_event(app, VSR_EVENT_RESTART, 0, 0, &order, slot->id);
+    run_for(2 * MS);
+    CHECK(slot->id == 0 && n->io->events_rejected == 0);
+    vsr_io_replica_status(app->replica, &after, NULL);
+    CHECK(after.state == VSR_STATE_NORMAL && after.restart == 0 &&
+          after.survived == 0 && after.view == before.view &&
+          after.stored_sequence == before.stored_sequence);
+
+    slot = lease_take(app);
+    order.gone[0] = 1;
+    core_event(app, VSR_EVENT_RESTART, 0, 0, &order, slot->id);
+    run_for(2 * MS);
+    CHECK(slot->id == 0 && app->replica->rejected == 1);
+    stop_app(app);
+    detach_app(app);
+    close_node(n);
+    world_close();
+}
+
 /* The lease slot of a made event. */
 static struct lease_slot *slot_of(struct app *app,
                                   const struct vsr_io_event *event)
@@ -5505,6 +5537,7 @@ int main(int argc, char **argv)
     RUN(test_entry_errors);
     RUN(test_submit_errors);
     RUN(test_refused_events);
+    RUN(test_restart_order);
     RUN(test_refused_requests);
     RUN(test_room_first);
     RUN(test_queued_refusal);

@@ -144,7 +144,7 @@ The other fields:
 | --- | --- |
 | `stage` | Where the local handoff is (below) |
 | `epoch` | The epoch the promise state belongs to |
-| `pending`, `pending_peer` | The descriptor waiting for its fence, and its sender |
+| `pending`, `pending_peer`, `pending_view` | The descriptor waiting for its fence, its sender and the announcement's view |
 | `peer` | The donor for a single-donor transfer |
 | `sequence` | The store transaction of the last `persist_phase` |
 | `issued`, `record` | That transaction's phase isn't in memory yet, and the epoch with that phase |
@@ -252,9 +252,13 @@ safe or the boundary has become committed; entering the epoch consumes the
 fence, so a later handoff records its own. For a descriptor that leaves the
 replica out, `leave` runs instead.
 
-**`begin`** sets `TRANSITIONING`, view 0 and last normal view 0, and calls
-`vsr_transition_epoch_entered`. It installs the configuration through
-`vsr_protocol_configuration` with phase `TRANSFERRING` and calls `arm`
+**`begin`** sets `TRANSITIONING` and starts the view at `VSR_VIEW_FIRST(number)`,
+where `number` is the larger of the local view's restart number and the one
+in the announcement (the local view supplies both for a locally committed
+boundary). It resets the last normal view's low bits without changing its
+restart number and calls `vsr_transition_epoch_entered`. It installs the
+configuration through `vsr_protocol_configuration` with phase
+`TRANSFERRING` and calls `arm`
 (`enter`). Then it sets the protocol's `replay` flag to whether the replica's
 role is full. A sender that is full in either group replaces the default donor.
 When the boundary is already committed and stored, `begin` marks the hard state
@@ -286,7 +290,8 @@ runs. Once the record is safe, the state is `RETIRED`.
    `EPOCH_CATCHUP`. With no donor the stage stays in `EPOCH_FENCE`. The
    transfer itself is the transition module's. It takes the history of any
    donor, also of one that is changing view, and ends in that donor's last
-   normal view, or in view 0 with the replica's own history once that is enough
+   normal view, or in the epoch's initial view with the replica's own history
+   once that is enough
    ([decisions/handoff-takes-any-donors-history](../decisions/handoff-takes-any-donors-history.md)).
 3. If the history is present, the stage moves to `EPOCH_CATCHUP` once the
    configuration is durable.

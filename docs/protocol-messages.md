@@ -5,9 +5,10 @@ This page belongs to the [protocol contract](protocol.md): why no message of a r
 A run is one start of a replica, named by its incarnation. Incarnations have no
 order. A member that loses its state recovers from the others, perhaps into a
 lower view than it had reached, while messages of its earlier run are still on
-their way. At most `f` members are without their state at a time, but over time
-every member can have restarted. This section says why no message of an earlier
-run completes a quorum that the later run does not support.
+their way. The argument is within one restart number. At most `f` members are
+without their state at a time, but over time every member can have restarted.
+This section says why no message of an earlier run completes a quorum that the
+later run does not support.
 
 **A view is established.** Let a primary select in view `v`, and let `T` be the
 moment it drew that round's nonce. Each voter had called before `T` and voted
@@ -18,7 +19,7 @@ From then on that set only shrinks. A member outside it that loses its state
 needs `q` answers made after its restart; since `q > f`, one of them comes from a
 member outside the set; and a recovery ends in the highest view it is told of,
 so the member comes back in `v` or above. No quorum can form below `v` after `T`.
-View 0 of an epoch is established from the start.
+An epoch's initial view (`VSR_VIEW_FIRST(number)`) is established from the start.
 
 Both halves are needed. Votes that only name their run prove nothing about the
 present: the primary may not know of a restart that another voter knows of. Votes

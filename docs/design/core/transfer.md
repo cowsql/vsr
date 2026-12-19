@@ -60,7 +60,7 @@ epoch (`ROUND_EPOCH`).
   ([decisions/handoff-takes-any-donors-history](../decisions/handoff-takes-any-donors-history.md)).
   The view it would stand in is the offer's last normal view, and only an offer
   with a lower one than its own view is dropped. It leaves its own view, which
-  is 0 since it entered the epoch, until it has the whole history (see "State
+  is the epoch's initial view, until it has the whole history (see "State
   transfer").
 - A witness that the epoch makes a full member needs a donor's checkpoint for the
   application's state, and it may have trimmed its own log up to an anchor that this
@@ -87,7 +87,8 @@ epoch (`ROUND_EPOCH`).
   `uninitialized_hint`. Discovery then runs without a safe hard state, and
   accepts an offer whose current membership equals the seed's. It adopts
   the offered epoch as TRANSFERRING and the offered view, with last normal
-  view zero, and only then marks its identity and hard state for writing.
+  view zero because it has no history yet, and only then marks its identity
+  and hard state for writing.
   A replica started with RECOVER that is a member of that epoch then
   begins a quorum recovery there instead of transferring, and tells the epoch
   module (`vsr_epochs_discovered`), which installs the epoch. One that isn't
@@ -299,8 +300,9 @@ the checkpoint is installed. The log is committed and stored through the
 boundary, and the replica holds the full role if the epoch makes it full. The
 round then ends like one that has the whole history, with its replay (see
 "State transfer"), and the epoch module, which waits in `EPOCH_CATCHUP`, installs
-that history in view 0. A member that owes a quorum recovery goes on asking. With
-`f = 0` it may have voted in the epoch, so it needs a donor's whole log.
+that history in the epoch's initial view. A member that owes a quorum
+recovery goes on asking. With `f = 0` it may have voted in the epoch, so it
+needs a donor's whole log.
 
 But for the next view, which is another member's turn and starts at once, the
 new round asks nobody before `retry_ns` has passed (`pause_round`). What refused
@@ -320,7 +322,9 @@ takes a free or expired idle slot, else evicts the idle slot that expires
 first, expired or not; with every slot referenced it makes none. It copies
 the epoch and the state at `(incarnation, safe_sequence)`: the view, last
 normal view, `stable_commit` as committed, `log_begin` and `stable_end` as
-log end. It copies the published checkpoint with its lease, pinning the
+log end, plus `survived`, `origin` and `partial`. A chunk for the same
+revision must match these fields (`same_offer`). The offer copies the
+published checkpoint with its lease, pinning the
 checkpoint image on a full member. A log that begins past op 1 without a
 checkpoint fails the replica. `offer_find` finds a live slot by revision,
 refusing another incarnation.

@@ -32,8 +32,10 @@ static const struct vsr_id client_id = {10, 20};
 
 static struct vsr_hard_state hard_state(uint64_t committed)
 {
-    return (struct vsr_hard_state){
-        0, 0, committed, &epoch, VSR_HARD_NORMAL, VSR_MEMBER_FULL, 0, 0};
+    return (struct vsr_hard_state){.committed = committed,
+                                   .epoch = &epoch,
+                                   .state = VSR_HARD_NORMAL,
+                                   .role = VSR_MEMBER_FULL};
 }
 
 static void initialize_as(struct mem_store *store, uint32_t role)
@@ -61,8 +63,12 @@ static void test_graph_copy(void)
     struct vsr_entry entry = {1, 0,    0, {{10, 20}, 1}, VSR_REQUEST_COMMAND,
                               0, &blob};
     const struct vsr_checkpoint checkpoint = {{70, 1}, 0, 0, &epoch, blob};
-    const struct vsr_log_state state = {
-        {{80, 1}, 2}, 0, 0, 0, 1, 2, &epoch, {&entry, 1, 0}, &checkpoint};
+    const struct vsr_log_state state = {.revision = {{80, 1}, 2},
+                                        .log_begin = 1,
+                                        .log_end = 2,
+                                        .epoch = &epoch,
+                                        .entries = {&entry, 1, 0},
+                                        .checkpoint = &checkpoint};
     const struct vsr_recovery recovery = {{{90, 1}, 1}, &state};
     const struct vsr_message message = {
         {1, 2}, 0, 0, 1, VSR_MSG_RECOVERY_RESPONSE, 0, 1, &recovery};
@@ -262,6 +268,55 @@ static void test_checkpoint_restore_suffix(void)
     CHECK(mem_store_entry(store, 3, 4) == NULL);
     initialize(store);
     CHECK(mem_store_entry(store, 1, 4) == NULL);
+    mem_store_destroy(store);
+}
+
+/* A persisted restart report is owned by the revision, not the transaction
+ * descriptor. It survives the store crash/recovery path unchanged. */
+static void test_restart_hard_state(void)
+{
+    const uint64_t view = VSR_VIEW_FIRST(2) + 7;
+    struct mem_store *store = mem_store_create();
+    struct mem_graph *graph = mem_graph_create();
+    struct vsr_loaded *loaded = NULL;
+    const struct vsr_store_read recovery = {.type = VSR_LOAD_RECOVERY,
+                                            .max_count = 1};
+    const struct vsr_entry entry = {
+        .op = 1, .view = view, .type = VSR_REQUEST_NOOP};
+    struct vsr_hard_state hard = hard_state(1);
+    hard.view = hard.last_normal_view = view;
+    hard.promised = VSR_VIEW_FIRST(3) + 3;
+    hard.survived = 1;
+    hard.origin = 1;
+    hard.partial = 1;
+    hard.recovery_owed = VSR_OWED_STORE;
+    const struct vsr_change changes[] = {{VSR_STORE_APPEND, 1, 1, &entry},
+                                         {VSR_STORE_HARD_STATE, 1, 0, &hard}};
+    const struct vsr_store transaction = {2, changes, 2, 0};
+    const struct vsr_store next = {3, &changes[1], 1, 0};
+    initialize(store);
+    CHECK(mem_store_submit(store, &transaction) == VSR_IO_OK);
+    CHECK(mem_store_sync(store, 2) == VSR_IO_OK);
+
+    hard.promised--;
+    CHECK(mem_store_submit(store, &next) == VSR_IO_CORRUPT);
+    hard.promised++;
+    hard.survived++;
+    CHECK(mem_store_submit(store, &next) == VSR_IO_CORRUPT);
+    hard.survived--;
+    hard.partial++;
+    CHECK(mem_store_submit(store, &next) == VSR_IO_CORRUPT);
+    hard = hard_state(0);
+
+    mem_store_crash(store);
+    CHECK(mem_store_load(store, &recovery, graph, &loaded) == VSR_IO_OK);
+    CHECK(loaded->sequence == 2 && loaded->count == 1);
+    const struct vsr_recovered *saved = loaded->items;
+    CHECK(saved->hard.promised == VSR_VIEW_FIRST(3) + 3);
+    CHECK(saved->hard.survived == 1 && saved->hard.origin == 1);
+    CHECK(saved->hard.partial == 1 &&
+          saved->hard.recovery_owed == VSR_OWED_STORE);
+    mem_graph_destroy(graph);
     mem_store_destroy(store);
 }
 
@@ -598,6 +653,7 @@ int main(void)
     test_atomicity_and_indexes();
     test_checkpoint_restore_suffix();
     test_storage_rejects_regressions();
+    test_restart_hard_state();
     test_recovery_lowers_view();
     test_phase_never_goes_back();
     test_conflicting_client_result();

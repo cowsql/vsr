@@ -3,6 +3,8 @@
 
 #include "vsr.h"
 
+#include <stdbool.h>
+
 /* A fresh context is used for each input graph. The limits are already valid.
  * arena may be NULL only when arena_size is zero. Graphs may share descriptors
  * and bytes; each blob occurrence contributes its full logical payload size.
@@ -37,6 +39,10 @@ int vsr_validate_checkpoint(struct vsr_validation *validation,
                             const struct vsr_checkpoint *checkpoint);
 int vsr_validate_message(struct vsr_validation *validation,
                          const struct vsr_message *message);
+/* Domains and bounds of the restart metadata, independent of the epoch graph. */
+bool vsr_hard_restart_fields_valid(const struct vsr_hard_state *hard);
+bool vsr_hard_restart_report_valid(const struct vsr_hard_state *hard,
+                                   uint64_t log_end);
 int vsr_validate_recovered(struct vsr_validation *validation,
                            const struct vsr_recovered *recovered);
 

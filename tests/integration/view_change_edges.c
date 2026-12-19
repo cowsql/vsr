@@ -572,23 +572,24 @@ static void lowest_source_wins(void)
 
 /* include/vsr.h: "Counters never wrap." and VSR_FAILURE_EXHAUSTED: "Counter/
  * time domain exhausted; never wrap." A retry at a higher view from the last
- * usable view fences the replica instead of wrapping. */
-static void view_domain_exhausted(void)
+ * usable view of a restart number fences the replica instead of crossing it. */
+static void view_domain_exhausted(uint64_t last_view)
 {
     struct group g = create(3, VSR_DURABLE, true, NULL);
     boot(&g);
     g.drop_from = 1;
-    const struct vsr_message change = call(2, UINT64_MAX - 1);
+    const struct vsr_message change = call(2, last_view);
     inject(g.nodes[0], &change);
     drive(&g);
     CHECK(healthy(g.nodes[0]).state == VSR_STATE_VIEW_CHANGE);
-    CHECK(healthy(g.nodes[0]).view == UINT64_MAX - 1);
+    CHECK(healthy(g.nodes[0]).view == last_view);
     time_node(&g, 0, 60);
     drive(&g);
     const struct vsr_status s = status(g.nodes[0]);
     CHECK(s.state == VSR_STATE_FAILED);
     CHECK(s.failure.code == VSR_FAILURE_EXHAUSTED);
     CHECK(s.failure.operation == 0);
+    CHECK(s.view == last_view);
     CHECK(healthy(g.nodes[1]).view == 0 && healthy(g.nodes[2]).view == 0);
     mem_cluster_destroy(g.cluster);
 }
@@ -1219,8 +1220,11 @@ int main(int argc, char **argv)
         expired_offer_backup();
     if (SELECTED("lowest-source"))
         lowest_source_wins();
-    if (SELECTED("exhausted"))
-        view_domain_exhausted();
+    if (SELECTED("exhausted")) {
+        view_domain_exhausted(VSR_VIEW_FIRST(1) - 1);
+        view_domain_exhausted(VSR_VIEW_FIRST(4) - 1);
+        view_domain_exhausted(UINT64_MAX - 1);
+    }
     if (SELECTED("suffix")) {
         uncommitted_suffix_replaced(LOAD_COMPLETES);
         uncommitted_suffix_replaced(LOAD_RETRIES);

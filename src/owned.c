@@ -242,6 +242,8 @@ static const void *copy_message(const struct slab *slab,
     case VSR_MSG_CHECKPOINT:
     case VSR_MSG_READ_PROBE:
     case VSR_MSG_READ_ACK:
+    case VSR_MSG_RESTART_CALL:
+    case VSR_MSG_RESTART_ANSWER:
         if (body == NULL) {
             return NULL;
         }
@@ -291,6 +293,32 @@ static const void *copy_message(const struct slab *slab,
         *chunk = *(const struct vsr_state_chunk *)body;
         message->body = chunk;
         return copy_log_state(slab, &chunk->state, &root->send.body.chunk.log)
+                   ? message
+                   : NULL;
+    }
+    case VSR_MSG_RESTART_CALL: {
+        struct vsr_restart_call *call = &root->send.body.restart_call.call;
+        struct vsr_shape_epoch *epoch = &root->send.body.restart_call.epoch;
+        *call = *(const struct vsr_restart_call *)body;
+        message->body = call;
+        if (!copy_epoch(epoch, call->epoch)) {
+            return NULL;
+        }
+        call->epoch = &epoch->epoch;
+        return message;
+    }
+    case VSR_MSG_RESTART_ANSWER: {
+        struct vsr_restart_answer *answer =
+            &root->send.body.restart_answer.answer;
+        *answer = *(const struct vsr_restart_answer *)body;
+        message->body = answer;
+        if (answer->state == NULL) {
+            return message;
+        }
+        struct vsr_log_state *state = &root->send.body.restart_answer.state;
+        *state = *answer->state;
+        answer->state = state;
+        return copy_log_state(slab, state, &root->send.body.restart_answer.log)
                    ? message
                    : NULL;
     }

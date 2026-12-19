@@ -749,6 +749,13 @@ static int admit_event(struct vsr *v, const struct vsr_event *event,
         return result;
     }
     struct vsr_event failed;
+    if (event->type == VSR_EVENT_RESTART) {
+        const struct vsr_restart_order *order = event->data;
+        for (uint32_t i = 0; i < order->gone_count; ++i) {
+            if (order->gone[i] == v->options.replica)
+                return VSR_EINVAL;
+        }
+    }
     if (operation != NULL && event->status == VSR_IO_REFUSED &&
         !recovery_load(operation)) {
         failed = *event;
@@ -868,6 +875,8 @@ static bool observed_change(const struct vsr_status *before,
         after->configuration == NULL ? UINT32_MAX : after->configuration->phase;
     return before->state != after->state || before->role != after->role ||
            before->epoch != after->epoch || before->view != after->view ||
+           before->restart != after->restart ||
+           before->survived != after->survived ||
            before->failure.code != after->failure.code ||
            before_phase != after_phase;
 }
@@ -971,6 +980,7 @@ int vsr_step_many(struct vsr *v, const struct vsr_event *events, uint32_t count,
     }
     maybe_stopped(v);
     vsr_protocol_waiting(v);
+    vsr_protocol_history_status(v);
     if (v->state_changed ||
         observed_change(&before, before_phase, &v->status)) {
         update->flags |= VSR_UPDATE_STATE_CHANGED;
