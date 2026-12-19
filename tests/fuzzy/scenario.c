@@ -524,7 +524,8 @@ static void submit(struct simulation *s, uint32_t index, uint32_t client)
  * votes again only after a quorum recovery (protocol.md "Restart and
  * persistence"): no store that it can trust survived, or its own group is in
  * the middle of one. A learner owes it through every epoch that doesn't name
- * it, until it settles it there (see settled). Only reconfiguration makes this differ from unrecovered. */
+ * it, until it settles it there (see settled). Only reconfiguration makes this
+ * differ from unrecovered. */
 static bool owes_after(const struct simulation *s, uint32_t index)
 {
     const struct mem_store *store = mem_node_store(s->nodes[index]);

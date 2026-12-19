@@ -168,7 +168,8 @@ replicated mode, or with flag `128` while it owes a quorum recovery,
 yet). With flag `32`, a replica that restarted without its state, or under flag
 `128` without its disk, member or learner, stays unavailable until it is
 `NORMAL` in a group with `f > 0`, even if it follows other epochs as a learner
-meanwhile. The configurations are the latest known membership, a pending
+meanwhile. Once its durable store records that it settled that as a learner, only
+the states above count. The configurations are the latest known membership, a pending
 proposal, and the current and (until `STEADY`) previous membership of every
 live node; the budget is the smallest `f` among them. Successive restarts do
 not reset the budget: only a finished recovery does. A removed member that lost
@@ -229,7 +230,7 @@ it doesn't take is refused with exit status 2. From a build directory:
 
 Without arguments it runs what `make check` runs: seeds 3, 11 and 12
 under profile 2 and under profile 260 (partitions and client programs), then
-seeds 3, 11 and 13 under profile 1983 (warm start, extreme sizes, partitions, harsh
+seeds 3, 11 and 12 under profile 1983 (warm start, extreme sizes, partitions, harsh
 crashes, disks, membership changes, network faults, client programs, damage and
 kernel shortages) and seeds 3, 11 and 12 under profile 36 (partitions and
 membership changes), 200 actions each, within a minute on one core. Flag 2 draws the

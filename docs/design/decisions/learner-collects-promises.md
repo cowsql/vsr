@@ -11,7 +11,8 @@ it with a unicast EPOCH_STARTED. The member keeps one learner reply slot
 until it is `STEADY`. At `STEADY` the learner persists
 `VSR_HARD_RECOVERING` and returns to `WARMING`, never `RETIRED`. A later
 RECONFIGURE admits it like a learner that joined at epoch 0. If it owed a
-quorum recovery, it still does (decisions/lost-learner-recovers-by-quorum).
+quorum recovery (decisions/lost-learner-recovers-by-quorum), it still does, and can
+settle that from then on (decisions/learner-settles-its-debt).
 
 Why:
 

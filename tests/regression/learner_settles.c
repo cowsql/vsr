@@ -24,7 +24,8 @@
  *   group names both. One of them is a witness in a variant.
  * - boundary has the learner ask a group whose history ends in a RECONFIGURE,
  *   which isn't committed, or which the primary knows to be committed. It still
- *   owes, and recovers from a quorum of the next epoch.
+ *   owes, and recovers from a quorum of the next epoch. A witness has nothing to
+ *   apply, so only commit notification tells it of a committed one.
  * - few has too few members answer, then enough but not the primary, then a
  *   backup that a later view has left behind. The learner owes as long, and
  *   follows the group all the while.
@@ -56,7 +57,7 @@ static struct {
     struct mem_cluster *cluster;
     struct mem_node *nodes[NODES];
     uint32_t durability;
-    uint64_t retry_ns; /* The learners', or 0 for what mem_options gives. */
+    uint64_t retry_ns;   /* The learners', or 0 for what mem_options gives. */
     uint64_t now[NODES]; /* Each replica's clock. */
     uint64_t incarnation;
     uint64_t writes;
@@ -360,6 +361,9 @@ static void admitted(uint32_t durability, uint32_t witness)
 
 static const struct vsr_member with_l[] = {
     {1, VSR_MEMBER_FULL, 0}, {2, VSR_MEMBER_FULL, 0}, {4, VSR_MEMBER_FULL, 0}};
+static const struct vsr_member with_witness[] = {{1, VSR_MEMBER_FULL, 0},
+                                                 {2, VSR_MEMBER_FULL, 0},
+                                                 {4, VSR_MEMBER_WITNESS, 0}};
 
 /* L is in epoch 1 with members 1 and 2, and N doesn't answer it: one answer is
  * too few. Both must, since it needs two. */
@@ -379,10 +383,10 @@ static void check_recovers(void)
 /* P and N answer L in epoch 0, P with a history that ends in the RECONFIGURE.
  * Time stands still for them. So P doesn't ask for the boundary's votes again,
  * and once it is committed P goes on waiting to tell O, in its old epoch. */
-static void boundary(uint32_t durability, bool committed)
+static void boundary(uint32_t durability, bool committed, uint32_t witness)
 {
     start(durability);
-    lose_learners(bit(L), NODES);
+    lose_learners(bit(L), witness);
     const uint64_t op = status(P).committed + 1;
     CHECK(owes(L));
     g.answers = 0;
@@ -390,7 +394,7 @@ static void boundary(uint32_t durability, bool committed)
         g.sending = bit(P), g.silent = true;
     else
         g.unprepared = true;
-    reconfigure(with_l, 3, 1);
+    reconfigure(witness == L ? with_witness : with_l, 3, 1);
     CHECK(status(P).state == VSR_STATE_NORMAL && status(P).epoch == 0);
     CHECK(status(P).committed == (committed ? op : op - 1));
     CHECK(status(N).state == VSR_STATE_NORMAL && status(N).epoch == 0);
@@ -584,10 +588,11 @@ int main(int argc, char **argv)
     RUN("admitted durable", admitted(VSR_DURABLE, NODES));
     RUN("admitted replicated", admitted(VSR_REPLICATED, NODES));
     RUN("admitted witness", admitted(VSR_DURABLE, X));
-    RUN("boundary open durable", boundary(VSR_DURABLE, false));
-    RUN("boundary open replicated", boundary(VSR_REPLICATED, false));
-    RUN("boundary committed durable", boundary(VSR_DURABLE, true));
-    RUN("boundary committed replicated", boundary(VSR_REPLICATED, true));
+    RUN("boundary open durable", boundary(VSR_DURABLE, false, NODES));
+    RUN("boundary open replicated", boundary(VSR_REPLICATED, false, NODES));
+    RUN("boundary committed durable", boundary(VSR_DURABLE, true, NODES));
+    RUN("boundary committed replicated", boundary(VSR_REPLICATED, true, NODES));
+    RUN("boundary committed witness", boundary(VSR_DURABLE, true, L));
     RUN("few durable", few(VSR_DURABLE));
     RUN("few replicated", few(VSR_REPLICATED));
     RUN("views durable", views(VSR_DURABLE));

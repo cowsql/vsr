@@ -98,8 +98,9 @@ installed.
     `vsr_transition_epoch_recover` before it considers a single-donor
     transfer. That call starts the recovery only for a replica that owes
     one, is a member of the current group, and whose group has
-    `faults > 0`. A learner that restarted without its state owes one from
-    then on, so this holds when a later group admits it. A learner, a removed
+    `faults > 0`. A learner that restarted without its state owes one until
+    it settles it (decisions/learner-settles-its-debt), so this holds when a later
+    group admits it before. A learner, a removed
     donor, or a member of a group with `faults == 0` takes the single-donor
     transfer instead, and still owes what it owed. A member that started
     without a store in the epoch that its seed names has its recovery running

@@ -77,16 +77,21 @@ is OK. `RECOVER` without durable state states nothing, so the replica owes a
 quorum recovery: in the first group that names it and has `f > 0`, it votes only
 after `q` other members have answered it. Without durable state means an empty
 store, or any store under `VSR_REPLICATED`. `recovery_owed` in the hard state
-carries the debt across restarts. This holds for a learner restarted during warm-up too, even if
-no RECONFIGURE ever named it, because the core can't tell
-([open/learner-cannot-prove-it-never-voted](design/open/learner-cannot-prove-it-never-voted.md)).
+carries the debt across restarts. A learner restarted during warm-up owes one too,
+even if no RECONFIGURE ever named it, because the core can't tell. It settles the
+debt by itself while it warms up, once `q` members of the group it follows have
+answered it and their history shows no RECONFIGURE that ends their epoch
+(docs/protocol.md "Restart and persistence").
 
 A RECONFIGURE that names more than `f` replicas owing a quorum recovery, with
 `f` of the new group, never finishes its handoff, and by then the old group takes
-no more writes. Nothing in the core refuses it. Count the learners that
-restarted without durable state among them. To keep a learner out of that
-number, start it with `JOIN` and an empty store before the RECONFIGURE, if it
-never voted in any group.
+no more writes. Nothing in the core refuses it. Count a learner that restarted
+without durable state among them until it has settled. The status doesn't show that.
+A learner has settled once it has been `WARMING` in the group's epoch, with phase
+`STEADY`, for a few heartbeats while `q` members of the group were `NORMAL`, the
+primary among them, and no RECONFIGURE was under way. One that never voted in any
+group can also be started with `JOIN` and an empty store before the RECONFIGURE, and
+then owes nothing from the start.
 
 Only a `HARD_RECOVERING` or `HARD_TRANSITIONING` record with epoch phase
 `TRANSFERRING` may have `epoch.boundary > committed` (docs/protocol.md
