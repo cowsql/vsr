@@ -19,9 +19,9 @@ replica's published recovery anchor. It:
   `checkpoint_op` and to log offers;
 - trims the log behind the published checkpoint;
 - drops local images nothing still needs;
-- advertises its published image to the group as a retention promise and,
-  on a witness, counts other members' promises and publishes a remote
-  anchor once enough of them cover it.
+- advertises its published image as a retention promise when the current
+  group names a witness; on a witness, counts other members' promises and
+  publishes a remote anchor once enough of them cover it.
 
 What a checkpoint is, the adapter operations it uses and their failure
 rules are the public contract; this doc links it and describes how the
@@ -174,8 +174,8 @@ In order:
    time.
 3. A non-idle stage runs its step from the table above and the poll ends.
 4. When idle, it tries in turn: the TRIM step, one DROP, a witness's
-   remote-anchor publication, the capture trigger, and the advertisement
-   step. The first that does work ends the poll. A capture deferred for
+   remote-anchor publication, the capture trigger, and, if the current group
+   names a witness, the advertisement step. The first that does work ends the poll. A capture deferred for
    capacity with nothing to evict does none, so the poll goes on to the
    advertisement step.
 
@@ -243,7 +243,7 @@ slot, releases the fence, retains the descriptor in the candidate slot as
 neither the SNAPSHOT_SYNC nor the STORE after it holds the fence. The STORE
 is a `VSR_STORE_PUBLISH_CHECKPOINT` carrying the slot's lease, with
 `written_end` as the log end. Once safe, the slot becomes `published`, `checkpoint_op`
-moves, an advertisement round starts and the module returns to idle. The
+moves, an advertisement round is marked due and the module returns to idle. The
 slot published before stays used; the DROP step releases it.
 
 A SNAPSHOT_SYNC that ends RETRY loses the image: its slot is marked `lost`,
@@ -407,12 +407,14 @@ cleared. On failure the mark is cleared and a retry is scheduled.
 
 ### Advertisement and coverage
 
-A normal full replica whose published slot is `local` sends a
+When the current configuration names a witness, a normal full replica
+whose published slot is `local` sends a
 `VSR_MSG_CHECKPOINT` (its cluster, `status.epoch`, `status.view` and
 replica ID; number: the op; body: the descriptor, with the slot's lease)
 to each other member of the current configuration, witnesses included,
-one SEND per poll. A publication of a `local` slot or a full replica's
-recovery starts a round at once; after a round the next is due
+one SEND per poll. Adding the first witness or demoting a full member to
+witness enables announcements of the image already published. Publishing a
+`local` slot or recovering as full marks a round due; after a round the next is due
 `heartbeat_ns` later. With no round due and no deadline set, the step
 sets the deadline `heartbeat_ns` ahead. A failed SEND sets the next
 round's deadline to `retry_ns` after the failure; a round still in
@@ -420,8 +422,14 @@ progress overwrites it with `heartbeat_ns` when it ends.
 `vsr_checkpoint_deadline` reports only what the poll would act on
 (decisions/deadline-means-work): the retry deadline while a retry is
 pending, and otherwise the advertisement deadline while the module is idle,
-no round is in progress, and the replica is normal and full with a `local`
-published slot.
+no round is in progress, and the replica is eligible to advertise. A group
+without a witness has no advertisement deadline.
+
+A promoted last witness can still report WITNESS while it rebuilds. It
+needs a donor's history, not advertisements in the all-full epoch: the
+handoff guard prevents a new witness TRIM, DROP of the published donor
+image, or remote-anchor publication. Settling the checkpoint module waits
+for an outstanding TRIM, not for fresh coverage to issue one.
 
 A received advertisement counts only when its epoch is the current epoch,
 its cluster matches and its sender is a full member of the current

@@ -188,7 +188,16 @@ static void full_case(uint32_t limit, uint32_t durability)
     }
     CHECK(iow_group_primary(&group)->commands == REQUESTS);
     check_group();
+    /* In the bursts a backup can install a peer's image before its own log
+     * fills. Pace further commands so it can fill its local log too: let all
+     * members catch up after each round, without asking for a checkpoint. */
     for (uint32_t i = 0; i < group.count; ++i) {
+        const struct iow_app *app = group.apps[i];
+        for (uint32_t round = 0;
+             round < app->options.store.max_entries && app->captures == 0;
+             ++round) {
+            check_group();
+        }
         CHECK(group.apps[i]->captures > 0);
     }
     fprintf(stderr,

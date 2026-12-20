@@ -1000,14 +1000,20 @@ static bool drop_poll(struct vsr *v)
     return false;
 }
 
-/* A normal full replica advertises the image it published and holds. */
+/* Advertisements are retention promises for the current group's witnesses. */
 static bool advertiser(const struct vsr *v)
 {
     const struct vsr_checkpoint_state *checkpoint = const_state(v);
-    return checkpoint->published != VSR_INDEX_NONE &&
-           v->status.state == VSR_STATE_NORMAL &&
-           v->status.role == VSR_MEMBER_FULL &&
-           checkpoint->slots[checkpoint->published].local;
+    const struct vsr_membership *current = &vsr_protocol_const(v)->current;
+    if (checkpoint->published == VSR_INDEX_NONE ||
+        v->status.state != VSR_STATE_NORMAL ||
+        v->status.role != VSR_MEMBER_FULL ||
+        !checkpoint->slots[checkpoint->published].local)
+        return false;
+    for (uint32_t i = 0; i < current->count; i++)
+        if (current->members[i].role == VSR_MEMBER_WITNESS)
+            return true;
+    return false;
 }
 
 static bool advertisement_poll(struct vsr *v)

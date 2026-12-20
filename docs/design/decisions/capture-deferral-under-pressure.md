@@ -10,8 +10,8 @@ cached log entry, and only one that is applied, already announced to the
 extensions, stored, and referenced by nothing else. It does so only when
 releasing every such entry would restore the baseline. Otherwise it
 starts nothing, or returns to idle from `CAPTURE_PENDING`, leaves the hint
-for a later poll, and goes on advertising the checkpoint it already
-published.
+for a later poll, and, if the current group names a witness, goes on
+advertising the checkpoint it already published.
 
 A capture due because the log has no room (decisions/full-log-takes-a-checkpoint)
 is no optional maintenance, and a smaller baseline is enough for it: two leases

@@ -1,10 +1,16 @@
 #include "config.h"
 
+#include "checkpoint.h"
 #include "lib/check.h"
 #include "lib/memory_cluster.h"
 
 #include <stdint.h>
 #include <string.h>
+
+enum { HEARTBEAT = 10 };
+static const struct vsr_member full_members[] = {
+    {1, VSR_MEMBER_FULL, 0}, {2, VSR_MEMBER_FULL, 0}, {3, VSR_MEMBER_FULL, 0}};
+static const struct vsr_membership all_full = {0, full_members, 3, 1};
 
 struct trace {
     size_t captures;
@@ -20,6 +26,9 @@ struct schedule {
     bool block_advertisements;
     bool duplicate_transfer;
 };
+
+static const struct schedule held_advertisements = {.block_advertisements =
+                                                        true};
 
 static struct vsr_status status(struct mem_node *node)
 {
@@ -136,6 +145,24 @@ static void run(struct mem_cluster *cluster, struct mem_node **nodes,
 {
     const struct schedule schedule = {0};
     drive(cluster, nodes, count, &schedule, traces);
+}
+
+static void tick(struct mem_node **nodes, size_t count, uint64_t now)
+{
+    for (size_t i = 0; i < count; i++)
+        CHECK(mem_node_time(nodes[i], now).consumed == 1);
+}
+
+static void start_full_group(struct mem_cluster *cluster,
+                             struct mem_node **nodes, uint32_t durability)
+{
+    for (uint64_t id = 1; id <= 3; id++) {
+        struct vsr_options options = mem_options(id, &all_full);
+        CHECK(options.heartbeat_ns == HEARTBEAT);
+        options.durability = durability;
+        nodes[id - 1] = mem_cluster_add(cluster, &options);
+    }
+    tick(nodes, 3, 0);
 }
 
 static void hint(struct mem_node *node)
@@ -665,6 +692,41 @@ static void distinct_full_coverage_for_witness(uint32_t durability)
     mem_cluster_destroy(cluster);
 }
 
+/* docs/protocol.md: published images are announced only in a group with a
+ * witness. Drain the network except for CHECKPOINT, so no send can escape
+ * observation. Query the checkpoint module's deadline, not the protocol's. */
+static void all_full_announcements(bool deadline)
+{
+    struct mem_cluster *cluster = mem_cluster_create();
+    struct mem_node *nodes[3];
+    struct trace traces[3] = {{0}};
+    start_full_group(cluster, nodes, VSR_DURABLE);
+    run(cluster, nodes, 3, traces);
+    submit(nodes[0], 1, 1);
+    run(cluster, nodes, 3, traces);
+    tick(nodes, 3, HEARTBEAT);
+    run(cluster, nodes, 3, traces);
+    for (size_t i = 0; i < 3; i++)
+        hint(nodes[i]);
+    for (uint64_t now = HEARTBEAT; now <= 4 * HEARTBEAT; now += HEARTBEAT) {
+        tick(nodes, 3, now);
+        drive(cluster, nodes, 3, &held_advertisements, traces);
+        for (size_t i = 0; i < 3; i++) {
+            CHECK(status(nodes[i]).state == VSR_STATE_NORMAL);
+            assert_checkpoint(nodes[i], 1);
+            if (deadline) {
+                CHECK(mem_node_event(nodes[i], NULL).deadline !=
+                      VSR_NO_DEADLINE);
+                CHECK(vsr_checkpoint_deadline(mem_node_core(nodes[i])) ==
+                      VSR_NO_DEADLINE);
+            }
+        }
+        if (!deadline)
+            CHECK(mem_cluster_messages(cluster) == 0);
+    }
+    mem_cluster_destroy(cluster);
+}
+
 static void capture_retry_and_stop(void)
 {
     struct mem_cluster *cluster = mem_cluster_create();
@@ -818,15 +880,134 @@ static void recovery_fetch_with_duplicates(uint32_t durability)
     mem_cluster_destroy(cluster);
 }
 
-static void reconfigure(struct mem_node *node, const struct vsr_member *members,
-                        uint64_t epoch)
+static void reconfigure(struct mem_node *node,
+                        const struct vsr_membership *next)
 {
-    const struct vsr_membership next = {epoch, members, 3, 1};
+    const uint64_t epoch = next->epoch;
     const struct vsr_request request = {
-        {{200, 1}, epoch}, epoch - 1, VSR_REQUEST_RECONFIGURE, 0, &next};
+        {{200, 1}, epoch}, epoch - 1, VSR_REQUEST_RECONFIGURE, 0, next};
     const struct vsr_event event = {VSR_EVENT_REQUEST, 0, 200 + epoch, &request,
                                     1};
     CHECK(mem_node_event(node, &event).consumed == 1);
+}
+
+/* Deliver one current-epoch promise, optionally with a duplicate from the
+ * same member. The announced image must be the one held before reconfiguration. */
+static bool deliver_coverage(struct mem_cluster *cluster, uint64_t from,
+                             uint64_t witness, struct vsr_id image, uint64_t op,
+                             bool duplicate)
+{
+    for (size_t i = 0; i < mem_cluster_messages(cluster); i++) {
+        uint64_t to;
+        const struct vsr_message *message =
+            mem_cluster_message(cluster, i, &to);
+        if (to != witness || message->from != from ||
+            message->type != VSR_MSG_CHECKPOINT || message->epoch != 1)
+            continue;
+        const struct vsr_checkpoint *checkpoint = message->body;
+        CHECK(message->number == op && checkpoint->op == op);
+        CHECK(same_id(checkpoint->id, image));
+        if (duplicate) {
+            mem_cluster_duplicate(cluster, i);
+            CHECK(mem_cluster_deliver(cluster,
+                                      mem_cluster_messages(cluster) - 1));
+        }
+        CHECK(mem_cluster_deliver(cluster, i));
+        return true;
+    }
+    return false;
+}
+
+static uint64_t log_begin(struct mem_node *node)
+{
+    const struct mem_store *store = mem_node_store(node);
+    const struct vsr_recovered *stored =
+        mem_store_recovered(store, mem_store_readable(store));
+    CHECK(stored != NULL);
+    return stored->log_begin;
+}
+
+/* A first witness, admitted from a warmed learner or demoted from a full
+ * member, already holds the prefix the donors captured. Block CHECKPOINT
+ * while it installs, then let distinct promises (not transfer) free its log. */
+static void first_witness(uint32_t durability, bool admitted)
+{
+    enum { COVERED = 4 };
+    struct mem_cluster *cluster = mem_cluster_create();
+    struct mem_node *nodes[4];
+    struct trace traces[4] = {{0}};
+    struct vsr_id images[2];
+    const size_t count = admitted ? 4 : 3;
+    struct mem_node *witness;
+    uint64_t now = HEARTBEAT;
+    start_full_group(cluster, nodes, durability);
+    run(cluster, nodes, 3, traces);
+    for (uint64_t op = 1; op <= COVERED; op++) {
+        submit(nodes[0], op, op);
+        run(cluster, nodes, 3, traces);
+    }
+    tick(nodes, 3, now);
+    run(cluster, nodes, 3, traces);
+    if (admitted) {
+        struct vsr_options options = mem_options(count, &all_full);
+        options.start_mode = VSR_START_JOIN;
+        options.join_role = VSR_MEMBER_WITNESS;
+        options.durability = durability;
+        nodes[count - 1] = mem_cluster_add(cluster, &options);
+    }
+    witness = nodes[count - 1];
+    if (admitted) {
+        for (unsigned round = 0; status(witness).committed < COVERED; round++) {
+            CHECK(round < 20);
+            now += HEARTBEAT;
+            tick(nodes, count, now);
+            run(cluster, nodes, count, traces);
+        }
+        CHECK(status(witness).state == VSR_STATE_WARMING);
+    }
+    CHECK(status(witness).committed == COVERED && log_begin(witness) == 1);
+    for (size_t i = 0; i < 2; i++)
+        hint(nodes[i]);
+    drive(cluster, nodes, count, &held_advertisements, traces);
+    for (size_t i = 0; i < 2; i++) {
+        assert_checkpoint(nodes[i], COVERED);
+        images[i] = stored_snapshot(nodes[i]);
+        CHECK(traces[i].captures == 1);
+    }
+
+    struct vsr_member members[] = {{1, VSR_MEMBER_FULL, 0},
+                                   {2, VSR_MEMBER_FULL, 0},
+                                   {3, VSR_MEMBER_FULL, 0},
+                                   {4, VSR_MEMBER_WITNESS, 0}};
+    members[count - 1].role = VSR_MEMBER_WITNESS;
+    const struct vsr_membership next = {1, members, (uint32_t)count, 1};
+    reconfigure(nodes[0], &next);
+    for (unsigned round = 0;; round++) {
+        drive(cluster, nodes, count, &held_advertisements, traces);
+        const struct vsr_status current = status(witness);
+        if (current.epoch == 1 && current.state == VSR_STATE_NORMAL &&
+            current.configuration->phase == VSR_EPOCH_STEADY)
+            break;
+        CHECK(round < 20);
+        now += HEARTBEAT;
+        tick(nodes, count, now);
+    }
+    CHECK(status(witness).role == VSR_MEMBER_WITNESS);
+    CHECK(status(witness).checkpoint_op == 0 && log_begin(witness) == 1);
+    now += HEARTBEAT;
+    tick(nodes, count, now);
+    drive(cluster, nodes, count, &held_advertisements, traces);
+    CHECK(deliver_coverage(cluster, 1, count, images[0], COVERED, true));
+    drive(cluster, nodes, count, &held_advertisements, traces);
+    CHECK(status(witness).checkpoint_op == 0 && log_begin(witness) == 1);
+    CHECK(deliver_coverage(cluster, 2, count, images[1], COVERED, false));
+    drive(cluster, nodes, count, &held_advertisements, traces);
+    CHECK(status(witness).checkpoint_op == COVERED);
+    CHECK(log_begin(witness) == COVERED + 1);
+    for (size_t i = 0; i < count; i++)
+        CHECK(traces[i].captures == (i < 2 ? 1u : 0u));
+    CHECK(traces[count - 1].fetches == 0);
+    mem_cluster_destroy(cluster);
 }
 
 /* Advance every member's clock until node 3 has an operation of this type.
@@ -946,7 +1127,8 @@ static void demoted_donor_drops_and_returns(uint32_t durability)
         assert_checkpoint(nodes[i], 4);
 
     members[2].role = VSR_MEMBER_WITNESS;
-    reconfigure(nodes[0], members, 1);
+    struct vsr_membership next = {1, members, 3, 1};
+    reconfigure(nodes[0], &next);
     drive(cluster, nodes, 3, &held, traces);
     CHECK(status(nodes[2]).role == VSR_MEMBER_WITNESS);
     for (uint32_t i = 0; i < 3; i++)
@@ -966,7 +1148,8 @@ static void demoted_donor_drops_and_returns(uint32_t durability)
     CHECK(traces[2].drops == 1 && traces[2].syncs == 1);
 
     members[2].role = VSR_MEMBER_FULL;
-    reconfigure(nodes[0], members, 2);
+    next.epoch = 2;
+    reconfigure(nodes[0], &next);
     run(cluster, nodes, 3, traces);
     CHECK(status(nodes[2]).role == VSR_MEMBER_FULL);
     CHECK(status(nodes[2]).state == VSR_STATE_NORMAL);
@@ -1011,7 +1194,8 @@ static void lost_promotion_is_taken_again(uint32_t durability)
     CHECK(status(nodes[2]).checkpoint_op == 4);
 
     members[2].role = VSR_MEMBER_FULL;
-    reconfigure(nodes[0], members, 1);
+    struct vsr_membership next = {1, members, 3, 1};
+    reconfigure(nodes[0], &next);
     await(cluster, nodes, VSR_OP_SNAPSHOT_SYNC, &now, traces);
     CHECK(same_id(snapshot_of(nodes[2], VSR_OP_SNAPSHOT_SYNC),
                   stored_snapshot(nodes[2])));
@@ -1121,6 +1305,24 @@ int main(int argc, char **argv)
     if (selected(argc, argv, "witness")) {
         distinct_full_coverage_for_witness(VSR_DURABLE);
         distinct_full_coverage_for_witness(VSR_REPLICATED);
+        count++;
+    }
+    if (selected(argc, argv, "all-full-sends")) {
+        all_full_announcements(false);
+        count++;
+    }
+    if (selected(argc, argv, "all-full-deadline")) {
+        all_full_announcements(true);
+        count++;
+    }
+    if (selected(argc, argv, "admitted-witness")) {
+        first_witness(VSR_DURABLE, true);
+        first_witness(VSR_REPLICATED, true);
+        count++;
+    }
+    if (selected(argc, argv, "demoted-witness-trim")) {
+        first_witness(VSR_DURABLE, false);
+        first_witness(VSR_REPLICATED, false);
         count++;
     }
     if (selected(argc, argv, "retry-stop")) {
