@@ -80,7 +80,9 @@ The new calls are named `vsr_io_ring_*`, so that they can stand beside the old
 - All of `vsr_io_uring_*`: layout, init, deinit, fd, and the options with
   `sqpoll_*` and `napi_*`. All that is now the app's.
 - The rule for a refused submission ("keep the records not taken..."). An entry
-  the kernel didn't take stays in the app's SQ, and the next enter offers it.
+  the kernel didn't take stays in the app's SQ. Retry the suffix in place
+  unless the last consumed entry links to the first unconsumed entry. In that
+  case stop: a second enter cannot restore the link.
 - `vsr_io_stats.waiting` no longer reports refused submissions, and
   `vsr_io_stats.failure` no longer reports enter errors. The app sees both.
 

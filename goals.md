@@ -57,8 +57,10 @@ Part 2 of the design. `examples/kv` no longer uses `vsr_io_run` or
   through the same `prep`.
 - It offers COMPLETE events before requests, as today, and calls
   `vsr_io_prepare` only when the SQ has room for a whole batch.
-- An entry that an enter didn't take stays in the SQ, and the next enter offers
-  it. A programming errno of an enter stops kv with a message.
+- An entry that an enter didn't take stays in the SQ. Retry it in place unless
+  the short enter cut a linked chain: submitting the suffix alone would lose
+  the link, so kv stops with an error. A programming errno also stops kv with
+  a message.
 - Before it frees memory, what is in flight has completed, or was cancelled and
   reaped, also when the start fails halfway.
 - kv still exits 77 where the machine can't make a ring (`ENOSYS`, `EPERM`).
