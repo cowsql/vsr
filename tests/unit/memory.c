@@ -9,11 +9,11 @@
  * The in-memory storage oracle and graph cloning of tests/lib/memory, the
  * reference every in-memory host test trusts: complete copies of borrowed
  * graphs, segmented blobs, the readable and durable frontiers with
- * out-of-order submission and crash, atomic revisions and their indexes,
+ * out-of-order submission, crash and loss of the medium, atomic revisions and their indexes,
  * restore of a checkpoint with its suffix, a witness's restore of a
- * remote anchor, and the transactions it refuses as CORRUPT (a view or
- * membership regression, a client result that changes) without making
- * them readable.
+ * remote anchor, and the transactions it refuses as CORRUPT (a view,
+ * phase or membership regression, a role that changes once STEADY, a
+ * client result that changes) without making them readable.
  */
 
 static const struct vsr_member members[] = {{1, VSR_MEMBER_FULL, 0}};
@@ -25,17 +25,23 @@ static const struct vsr_id client_id = {10, 20};
 static struct vsr_hard_state hard_state(uint64_t committed)
 {
     return (struct vsr_hard_state){
-        0, 0, committed, &epoch, VSR_HARD_NORMAL, VSR_MEMBER_FULL};
+        0, 0, committed, &epoch, VSR_HARD_NORMAL, VSR_MEMBER_FULL, 0, 0};
+}
+
+static void initialize_as(struct mem_store *store, uint32_t role)
+{
+    const struct vsr_store_identity identity = {{1, 2}, 1, VSR_DURABLE, 0};
+    struct vsr_hard_state hard = hard_state(0);
+    const struct vsr_change changes[] = {{VSR_STORE_IDENTITY, 1, 0, &identity},
+                                         {VSR_STORE_HARD_STATE, 1, 0, &hard}};
+    const struct vsr_store transaction = {1, changes, 2, 0};
+    hard.role = role;
+    CHECK(mem_store_submit(store, &transaction) == VSR_IO_OK);
 }
 
 static void initialize(struct mem_store *store)
 {
-    const struct vsr_store_identity identity = {{1, 2}, 1, VSR_DURABLE, 0};
-    const struct vsr_hard_state hard = hard_state(0);
-    const struct vsr_change changes[] = {{VSR_STORE_IDENTITY, 1, 0, &identity},
-                                         {VSR_STORE_HARD_STATE, 1, 0, &hard}};
-    const struct vsr_store transaction = {1, changes, 2, 0};
-    CHECK(mem_store_submit(store, &transaction) == VSR_IO_OK);
+    initialize_as(store, VSR_MEMBER_FULL);
 }
 
 static void test_graph_copy(void)
@@ -240,6 +246,14 @@ static void test_checkpoint_restore_suffix(void)
     mem_store_crash(store);
     CHECK(mem_store_recovered(store, 3)->checkpoint->op == 2);
     CHECK(mem_store_entry(store, 3, 4)->op == 4);
+    /* A lost medium takes the synced revisions and the snapshot with it, and
+     * the store takes a first transaction again. */
+    mem_store_lose(store);
+    CHECK(mem_store_readable(store) == 0 && mem_store_durable(store) == 0);
+    CHECK(mem_store_recovered(store, 3) == NULL);
+    CHECK(mem_store_entry(store, 3, 4) == NULL);
+    initialize(store);
+    CHECK(mem_store_entry(store, 1, 4) == NULL);
     mem_store_destroy(store);
 }
 
@@ -258,6 +272,9 @@ static void test_storage_rejects_regressions(void)
     hard.last_normal_view = 1;
     CHECK(mem_store_submit(store, &transaction) == VSR_IO_CORRUPT);
     CHECK(mem_store_recovered(store, 2)->hard.view == 2);
+    /* Nor does a RECOVERING record go below the last normal view. */
+    hard.state = VSR_HARD_RECOVERING;
+    CHECK(mem_store_submit(store, &transaction) == VSR_IO_CORRUPT);
     {
         const struct vsr_member replacement_member = {9, VSR_MEMBER_FULL, 0};
         const struct vsr_membership replacement = {0, &replacement_member, 1,
@@ -270,6 +287,62 @@ static void test_storage_rejects_regressions(void)
         hard.epoch = &replacement_epoch;
         CHECK(mem_store_submit(store, &transaction) == VSR_IO_CORRUPT);
     }
+    mem_store_destroy(store);
+}
+
+/* A view that was stored but never normal falls in a RECOVERING record only. */
+static void test_recovery_lowers_view(void)
+{
+    struct mem_store *store = mem_store_create();
+    struct vsr_hard_state hard = hard_state(0);
+    const struct vsr_change change = {VSR_STORE_HARD_STATE, 1, 0, &hard};
+    struct vsr_store transaction = {2, &change, 1, 0};
+    initialize(store);
+    hard.state = VSR_HARD_RECOVERING;
+    hard.view = 2;
+    hard.last_normal_view = 1;
+    CHECK(mem_store_submit(store, &transaction) == VSR_IO_OK);
+    transaction.sequence = 3;
+    hard.view = 1;
+    hard.state = VSR_HARD_NORMAL;
+    CHECK(mem_store_submit(store, &transaction) == VSR_IO_CORRUPT);
+    hard.state = VSR_HARD_VIEW_CHANGE;
+    CHECK(mem_store_submit(store, &transaction) == VSR_IO_CORRUPT);
+    hard.state = VSR_HARD_RECOVERING;
+    CHECK(mem_store_submit(store, &transaction) == VSR_IO_OK);
+    mem_store_destroy(store);
+}
+
+/* Within an epoch the phase never goes back, and STEADY settles the role. */
+static void test_phase_never_goes_back(void)
+{
+    struct mem_store *store = mem_store_create();
+    const struct vsr_membership next = {1, members, 1, 0};
+    struct vsr_epoch entered = {&next, &membership, 0, VSR_EPOCH_TRANSFERRING,
+                                0};
+    struct vsr_hard_state hard = hard_state(0);
+    const struct vsr_change change = {VSR_STORE_HARD_STATE, 1, 0, &hard};
+    struct vsr_store transaction = {2, &change, 1, 0};
+    initialize(store);
+    hard.epoch = &entered;
+    CHECK(mem_store_submit(store, &transaction) == VSR_IO_OK);
+    transaction.sequence = 3;
+    entered.phase = VSR_EPOCH_INSTALLED;
+    CHECK(mem_store_submit(store, &transaction) == VSR_IO_OK);
+    transaction.sequence = 4;
+    entered.phase = VSR_EPOCH_TRANSFERRING;
+    CHECK(mem_store_submit(store, &transaction) == VSR_IO_CORRUPT);
+    entered.phase = VSR_EPOCH_STEADY;
+    hard.role = VSR_MEMBER_WITNESS;
+    CHECK(mem_store_submit(store, &transaction) == VSR_IO_OK);
+    transaction.sequence = 5;
+    entered.phase = VSR_EPOCH_INSTALLED;
+    CHECK(mem_store_submit(store, &transaction) == VSR_IO_CORRUPT);
+    entered.phase = VSR_EPOCH_STEADY;
+    hard.role = VSR_MEMBER_FULL;
+    CHECK(mem_store_submit(store, &transaction) == VSR_IO_CORRUPT);
+    hard.role = VSR_MEMBER_WITNESS;
+    CHECK(mem_store_submit(store, &transaction) == VSR_IO_OK);
     mem_store_destroy(store);
 }
 
@@ -298,7 +371,8 @@ static void test_conflicting_client_result(void)
     mem_store_destroy(store);
 }
 
-static void test_witness_remote_restore(void)
+/* Only a witness restores a checkpoint whose snapshot it does not hold. */
+static void test_remote_restore(uint32_t role)
 {
     struct mem_store *store = mem_store_create();
     const struct vsr_blob command = {0};
@@ -314,10 +388,14 @@ static void test_witness_remote_restore(void)
         {VSR_STORE_RESTORE_CHECKPOINT, 1, 0, &remote},
         {VSR_STORE_HARD_STATE, 1, 0, &hard}};
     const struct vsr_store third = {3, changes, 2, 0};
-    initialize(store);
+    hard.role = role;
+    initialize_as(store, role);
     CHECK(mem_store_submit(store, &second) == VSR_IO_OK);
-    CHECK(mem_store_submit(store, &third) == VSR_IO_CORRUPT);
-    hard.role = VSR_MEMBER_WITNESS;
+    if (role != VSR_MEMBER_WITNESS) {
+        CHECK(mem_store_submit(store, &third) == VSR_IO_CORRUPT);
+        mem_store_destroy(store);
+        return;
+    }
     CHECK(mem_store_submit(store, &third) == VSR_IO_OK);
     CHECK(mem_store_recovered(store, 3)->hard.role == VSR_MEMBER_WITNESS);
     CHECK(mem_store_recovered(store, 3)->log_begin == 2);
@@ -333,7 +411,10 @@ int main(void)
     test_atomicity_and_indexes();
     test_checkpoint_restore_suffix();
     test_storage_rejects_regressions();
+    test_recovery_lowers_view();
+    test_phase_never_goes_back();
     test_conflicting_client_result();
-    test_witness_remote_restore();
+    test_remote_restore(VSR_MEMBER_FULL);
+    test_remote_restore(VSR_MEMBER_WITNESS);
     return 0;
 }

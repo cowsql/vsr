@@ -80,13 +80,15 @@ static void tick(struct fixture *f, uint64_t now)
     drive(f, NONE);
 }
 
-static struct fixture create(uint32_t transfers, bool timed)
+static struct fixture create_limited(uint32_t transfers, uint32_t operations,
+                                     bool timed)
 {
     static const struct vsr_member member = {1, VSR_MEMBER_FULL, 0};
     const struct vsr_membership membership = {0, &member, 1, 0};
     struct fixture f = {.cluster = mem_cluster_create(), .nonce = 0};
     struct vsr_options options = mem_options(1, &membership);
     options.limits.transfers = transfers;
+    options.limits.operations = operations;
     options.limits.batch_entries = 1;
     options.limits.log_cache_entries = 2;
     f.node = mem_cluster_add(f.cluster, &options);
@@ -95,6 +97,11 @@ static struct fixture create(uint32_t transfers, bool timed)
     drive(&f, NONE);
     CHECK(status(f.node).state == VSR_STATE_NORMAL);
     return f;
+}
+
+static struct fixture create(uint32_t transfers, bool timed)
+{
+    return create_limited(transfers, 64, timed);
 }
 
 static void command(struct fixture *f, uint64_t number)
@@ -294,11 +301,12 @@ static void eviction(uint32_t transfers)
     finish(&f);
 }
 
-/* "temporary resource pressure returns AGAIN without consuming it" and
- * "Unconsumed events transfer nothing": with one transfer slot busy serving
- * an indexed read, a second range request is not consumed and keeps its
- * lease; it is admitted once the first response is out. Likewise a discovery
- * cannot displace the only offer while a send still references it. */
+/* A fetch the server can't take now is consumed and dropped, never refused
+ * (decisions/messages-dropped-not-refused): with one transfer slot busy
+ * serving an indexed read, a second range request is consumed with no reply
+ * and its lease released; asked again once the first response is out, it is
+ * served. Likewise a discovery that can't displace the only offer while a send
+ * still references it is dropped, and served when asked again. */
 static void saturation(void)
 {
     struct fixture f = create(1, true);
@@ -311,9 +319,10 @@ static void saturation(void)
     const size_t leases = mem_node_leases(f.node);
     const struct vsr_revision revision = {{1, 1}, offer.sequence};
     struct mem_step step = fetch(&f, VSR_MSG_GET_STATE, revision, 1, 2);
-    CHECK(step.result == VSR_AGAIN && step.consumed == 0);
-    CHECK((step.flags & VSR_UPDATE_INPUT_BLOCKED) != 0);
+    CHECK(step.result == VSR_OK && step.consumed == 1);
+    CHECK((step.flags & VSR_UPDATE_INPUT_BLOCKED) == 0);
     CHECK(mem_node_leases(f.node) == leases);
+    CHECK(mem_cluster_messages(f.cluster) == 0);
     CHECK(mem_node_complete(f.node, find(f.node, VSR_OP_LOAD), VSR_IO_OK));
     const struct response first = take(&f);
     CHECK(first.type == VSR_MSG_NEW_STATE && first.nonce == f.nonce - 1);
@@ -335,9 +344,12 @@ static void saturation(void)
     drive(&f, VSR_OP_SEND);
     CHECK(status(f.node).committed == 2);
     const struct vsr_revision zero = {{0, 0}, 0};
+    const size_t pinned = mem_node_leases(f.node);
     step = fetch(&f, VSR_MSG_GET_STATE, zero, 0, 0);
-    CHECK(step.result == VSR_AGAIN && step.consumed == 0);
-    CHECK((step.flags & VSR_UPDATE_INPUT_BLOCKED) != 0);
+    CHECK(step.result == VSR_OK && step.consumed == 1);
+    CHECK((step.flags & VSR_UPDATE_INPUT_BLOCKED) == 0);
+    CHECK(mem_node_leases(f.node) == pinned);
+    CHECK(mem_cluster_messages(f.cluster) == 0);
     CHECK(mem_node_complete(f.node, find(f.node, VSR_OP_SEND), VSR_IO_OK));
     const struct response held = take(&f);
     CHECK(held.log_end == 2);
@@ -401,6 +413,41 @@ static void serve_load(int code)
         CHECK(current.failure.operation_type == VSR_OP_LOAD);
         CHECK(current.failure.status == code);
     }
+    finish(&f);
+}
+
+/* docs/vsr-api.md "Driving the core": a returned deadline "is the time at
+ * which the core next has work to do if no other event comes first". A LOAD
+ * answered RETRY at 2 is due again at 7, between the member's other timers,
+ * which fall on multiples of 5. While held SENDs fill both operation slots the
+ * LOAD could not be issued, so 7 is not reported and brings nothing; the
+ * completion that frees a slot sends it out at once. */
+static void retry_without_slot(void)
+{
+    struct fixture f = create_limited(8, 2, true);
+    command(&f, 1);
+    discover(&f);
+    const struct response offer = take(&f);
+    tick(&f, 2);
+    range(&f, VSR_MSG_GET_STATE, offer.sequence, 1, 2);
+    drive(&f, VSR_OP_LOAD);
+    CHECK(mem_node_complete(f.node, find(f.node, VSR_OP_LOAD), VSR_IO_RETRY));
+    tick(&f, 5);
+    CHECK(mem_node_time(f.node, 6).deadline == 7);
+    discover(&f);
+    discover(&f);
+    CHECK(mem_node_effects(f.node) == 2);
+    CHECK(mem_node_effect(f.node, 0)->type == VSR_OP_SEND &&
+          mem_node_effect(f.node, 1)->type == VSR_OP_SEND);
+    for (uint64_t now = 6; now <= 8; now++) {
+        const struct mem_step step = mem_node_time(f.node, now);
+        CHECK(step.consumed == 1 && step.emitted == 0);
+        CHECK(step.deadline == 10);
+    }
+    CHECK(mem_node_complete(f.node, 0, VSR_IO_OK));
+    CHECK(find(f.node, VSR_OP_LOAD) != SIZE_MAX);
+    drive(&f, NONE);
+    CHECK(mem_cluster_messages(f.cluster) == 3);
     finish(&f);
 }
 
@@ -491,6 +538,8 @@ int main(int argc, char **argv)
         serve_load(VSR_IO_NOT_FOUND);
         serve_load(VSR_IO_CORRUPT);
     }
+    if (selected(argc, argv, "retry-without-slot"))
+        retry_without_slot();
     if (selected(argc, argv, "before-time"))
         offer_before_time();
     if (selected(argc, argv, "stop"))

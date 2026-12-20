@@ -215,13 +215,13 @@ static void *clone_message_body(struct mem_graph *graph,
             clone_entries(graph, prepare->batch.entries, prepare->batch.count);
         return prepare;
     }
-    case VSR_MSG_DO_VIEW_CHANGE:
     case VSR_MSG_START_VIEW: {
         struct vsr_log_state *state =
             copy(graph, message->body, sizeof(*state));
         clone_log_state(graph, state);
         return state;
     }
+    case VSR_MSG_DO_VIEW_CHANGE:
     case VSR_MSG_RECOVERY:
     case VSR_MSG_RECOVERY_RESPONSE: {
         struct vsr_recovery *recovery =
@@ -250,12 +250,12 @@ static void *clone_message_body(struct mem_graph *graph,
         return mem_clone(graph, MEM_EPOCH, message->body);
     case VSR_MSG_CHECKPOINT:
         return mem_clone(graph, MEM_CHECKPOINT, message->body);
+    case VSR_MSG_START_VIEW_CHANGE:
     case VSR_MSG_READ_PROBE:
     case VSR_MSG_READ_ACK:
         return copy(graph, message->body, sizeof(struct vsr_nonce));
     case VSR_MSG_PREPARE_OK:
     case VSR_MSG_COMMIT:
-    case VSR_MSG_START_VIEW_CHANGE:
     case VSR_MSG_EPOCH_STARTED:
         CHECK(message->body == NULL);
         return NULL;
@@ -734,6 +734,20 @@ static int apply_change(const struct mem_store *store,
     case VSR_STORE_APPEND: {
         const struct vsr_entry *entries = change->data;
         struct vsr_entry *combined;
+        /* Entries the log holds already are stored again, the same in every
+         * field; nothing changes (decisions/uncommitted-tail-moves). */
+        if (change->first < recovered->log_end) {
+            if (change->first < recovered->log_begin ||
+                change->count > recovered->log_end - change->first)
+                return VSR_IO_CORRUPT;
+            for (uint32_t i = 0; i < change->count; i++) {
+                const uint64_t at = change->first + i - recovered->log_begin;
+                if (entries[i].op != change->first + i ||
+                    !mem_entry_equal(&revision->entries[at], &entries[i]))
+                    return VSR_IO_CORRUPT;
+            }
+            return VSR_IO_OK;
+        }
         if (change->first != recovered->log_end ||
             change->count > UINT32_MAX - revision->entry_count ||
             change->count > UINT64_MAX - change->first)
@@ -770,16 +784,28 @@ static int apply_change(const struct mem_store *store,
     case VSR_STORE_CLIENTS:
         return update_clients(revision, change->data, change->count);
     case VSR_STORE_HARD_STATE: {
+        static const unsigned progress[] = {[VSR_EPOCH_TRANSFERRING] = 0,
+                                            [VSR_EPOCH_INSTALLED] = 1,
+                                            [VSR_EPOCH_STEADY] = 2};
         const struct vsr_hard_state *hard = change->data;
         if (change->count != 1 || hard->committed < recovered->hard.committed ||
-            hard->last_normal_view > hard->view || hard->epoch == NULL)
+            hard->last_normal_view > hard->view || hard->epoch == NULL ||
+            hard->recovery_owed > 1 || hard->reserved != 0)
             return VSR_IO_CORRUPT;
         if (recovered->hard.epoch != NULL) {
             const struct vsr_epoch *old = recovered->hard.epoch;
             if (hard->epoch->current->epoch < old->current->epoch)
                 return VSR_IO_CORRUPT;
+            /* Within an epoch the view falls only in a RECOVERING record, and
+             * not below a view the member was NORMAL in. The phase never goes
+             * back, and STEADY settles the role. */
             if (hard->epoch->current->epoch == old->current->epoch &&
-                (hard->view < recovered->hard.view ||
+                ((hard->view < recovered->hard.view &&
+                  hard->state != VSR_HARD_RECOVERING) ||
+                 hard->view < recovered->hard.last_normal_view ||
+                 progress[hard->epoch->phase] < progress[old->phase] ||
+                 (old->phase == VSR_EPOCH_STEADY &&
+                  hard->role != recovered->hard.role) ||
                  !membership_equal(old->current, hard->epoch->current) ||
                  old->boundary != hard->epoch->boundary ||
                  ((old->previous == NULL) != (hard->epoch->previous == NULL)) ||
@@ -890,6 +916,11 @@ static int revision_build(const struct mem_store *store,
         return VSR_IO_CORRUPT;
     }
     revision->recovered.sequence = sequence;
+    revision->recovered.clients_through = 0;
+    for (uint32_t i = 0; i < revision->client_count; i++) {
+        if (revision->clients[i].op > revision->recovered.clients_through)
+            revision->recovered.clients_through = revision->clients[i].op;
+    }
     *out = revision;
     return VSR_IO_OK;
 }
@@ -978,6 +1009,17 @@ void mem_store_crash(struct mem_store *store)
         store->pending[i] = (struct mem_pending){0};
     }
     store->readable = store->durable;
+}
+
+void mem_store_lose(struct mem_store *store)
+{
+    store->durable = 0;
+    mem_store_crash(store);
+    for (size_t i = 0; i < store->checkpoint_count; i++)
+        mem_graph_destroy(store->checkpoints[i].graph);
+    free(store->checkpoints);
+    store->checkpoints = NULL;
+    store->checkpoint_count = 0;
 }
 
 void mem_store_reclaim(struct mem_store *store, uint64_t oldest)

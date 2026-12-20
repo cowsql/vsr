@@ -247,7 +247,7 @@ static void recovered_row(struct recovered_row *row, uint64_t replica,
         .sequence = 1,
         .log_begin = 1,
         .log_end = 1,
-        .hard = {0, 0, 0, &row->epoch, VSR_HARD_NORMAL, VSR_MEMBER_FULL},
+        .hard = {0, 0, 0, &row->epoch, VSR_HARD_NORMAL, VSR_MEMBER_FULL, 0, 0},
         .checkpoint = NULL};
     row->loaded = (struct vsr_loaded){&row->recovered, 1, 0, 1, 0};
 }
@@ -377,6 +377,13 @@ static struct fixture replaying(void)
     return f;
 }
 
+/* REFUSED is the RECOVERY load's alone: any other LOAD ended with it
+ * failed. */
+static int counts_as(int code)
+{
+    return code == VSR_IO_REFUSED ? VSR_IO_FAILED : code;
+}
+
 /* "LOAD | Retry transient unavailability; ... unexpected absence, or
  * permanent failure fences storage": the retained log named by the replay
  * LOAD_LOG cannot be absent, so NOT_FOUND is fatal like CORRUPT, FAILED and
@@ -410,7 +417,8 @@ static void log_load_status(int code)
         CHECK(status(node).applied == 3);
         CHECK(status(node).failure.code == VSR_FAILURE_NONE);
     } else {
-        check_failed(node, VSR_FAILURE_STORAGE, first, VSR_OP_LOAD, code);
+        check_failed(node, VSR_FAILURE_STORAGE, first, VSR_OP_LOAD,
+                     counts_as(code));
         stop_and_drain(&f, node);
     }
     finish(&f);
@@ -485,7 +493,8 @@ static void route_load_status(uint32_t type, int code)
         CHECK(reply_for(node, 1)->status == VSR_REPLY_OK);
         CHECK(status(node).applied == 1);
     } else {
-        check_failed(node, VSR_FAILURE_STORAGE, first, VSR_OP_LOAD, code);
+        check_failed(node, VSR_FAILURE_STORAGE, first, VSR_OP_LOAD,
+                     counts_as(code));
         stop_and_drain(&f, node);
     }
     finish(&f);
@@ -678,7 +687,8 @@ static void drop_retry(int code)
 
 /* "FETCH | Retry unavailability or discover another valid offer": a
  * recovering member whose snapshot fetch fails with NOT_FOUND or RETRY
- * restarts discovery, fetches again and still rebuilds the full state. */
+ * restarts discovery after retry_ns, fetches again and still rebuilds the full
+ * state. */
 static void fetch_unavailable_rediscovers(void)
 {
     const struct hold fetch = {VSR_OP_SNAPSHOT_FETCH, UINT32_MAX};
@@ -706,13 +716,21 @@ static void fetch_unavailable_rediscovers(void)
         options.start_mode = VSR_START_RECOVER;
         f.nodes[2] = mem_cluster_add(f.cluster, &options);
         f.count = 3;
-        CHECK(mem_node_time(f.nodes[2], 0).consumed == 1);
+        CHECK(mem_node_time(f.nodes[2], 10).consumed == 1);
     }
     struct mem_node *node = f.nodes[2];
     const int codes[] = {VSR_IO_NOT_FOUND, VSR_IO_RETRY};
-    uint64_t previous = 0;
+    uint64_t previous = 0, now = 10;
     for (size_t i = 0; i < 2; i++) {
         drive(&f, fetch);
+        if (i != 0) {
+            /* The round after a failed one waits for retry_ns. */
+            time_all(&f, now += 4);
+            drive(&f, fetch);
+            CHECK(find(node, fetch) == SIZE_MAX);
+            time_all(&f, ++now);
+            drive(&f, fetch);
+        }
         const size_t index = find(node, fetch);
         CHECK(index != SIZE_MAX);
         const struct vsr_op *op = mem_node_effect(node, index);
@@ -723,8 +741,7 @@ static void fetch_unavailable_rediscovers(void)
         CHECK(status(node).failure.code == VSR_FAILURE_NONE);
         CHECK(status(node).state != VSR_STATE_NORMAL);
     }
-    for (uint64_t now = 10; now <= 200 && find(node, fetch) == SIZE_MAX;
-         now += 5) {
+    for (; now <= 200 && find(node, fetch) == SIZE_MAX; now += 5) {
         drive(&f, fetch);
         if (find(node, fetch) == SIZE_MAX)
             time_all(&f, now);
@@ -762,12 +779,12 @@ int main(int argc, char **argv)
             recovery_identity((enum identity_case)which);
     }
     if (selected(argc, argv, "log")) {
-        for (int code = VSR_IO_RETRY; code <= VSR_IO_CANCELLED; code++)
+        for (int code = VSR_IO_RETRY; code <= VSR_IO_REFUSED; code++)
             log_load_status(code);
         log_load_inconsistent();
     }
     if (selected(argc, argv, "route")) {
-        for (int code = VSR_IO_RETRY; code <= VSR_IO_CANCELLED; code++) {
+        for (int code = VSR_IO_RETRY; code <= VSR_IO_REFUSED; code++) {
             route_load_status(VSR_LOAD_CLIENT, code);
             route_load_status(VSR_LOAD_REQUEST, code);
         }

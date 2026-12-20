@@ -18,11 +18,14 @@
  * module could count it. The witness stayed RECOVERING at the old view forever
  * while the rest of the cluster ran normally.
  *
- * A RESTORE replaces only a prefix the witness never vouched for, so it needs
- * no promises: the recovering witness must install the anchor and rejoin
- * without any advertisement, and remain a normal member across the next view
- * change. Advertisements are epoch-scoped retention promises and are counted
- * whatever view they carry; the scenario never delivers one to the witness. */
+ * The recovering witness does wait for f + 1 full members to hold the prefix
+ * behind the anchor, because it may have been in every quorum that committed it.
+ * But it counts their answers to its RECOVERY, which a NORMAL full member gives
+ * in any view, and needs no promise to retain the prefix. So it must install the
+ * anchor and rejoin without any advertisement, and remain a normal member across
+ * the next view change. Advertisements are epoch-scoped retention promises and
+ * are counted whatever view they carry; the scenario never delivers one to the
+ * witness. */
 
 enum { NODES = 3, WITNESS = 2, PRIMARY = 0, BACKUP = 1 };
 
@@ -237,8 +240,9 @@ static void recovering_witness_rejoins_without_advertisements(void)
     CHECK(readable_begin(nodes[WITNESS]) == 1);
 
     /* A replicated-mode restart loses the store: the witness recovers from a
-     * quorum. The primary's offer names the anchor; installing it replaces
-     * nothing the witness prepared, so no retention promise is required. */
+     * quorum. The primary's offer names the anchor, and both full members
+     * answer that they hold the prefix behind it, so the witness installs the
+     * anchor without a retention promise. */
     mem_node_crash(nodes[WITNESS]);
     CHECK(mem_node_restart(nodes[WITNESS], (struct vsr_id){3, 2}) == VSR_OK);
     tick_node(nodes[WITNESS], now);

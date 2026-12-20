@@ -18,6 +18,7 @@
 #include "vsr-io.h"
 
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -25,6 +26,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -127,7 +129,8 @@ static struct vsr_io_sqe rec(uint8_t opcode, uint64_t user_data)
 static void submit(struct fixture *f, const struct vsr_io_sqe *records,
                    uint32_t count)
 {
-    CHECK(f->ex.ops->submit_and_wait(f->ex.ctx, records, count, 0, 0, 0) == 0);
+    CHECK(f->ex.ops->submit_and_wait(f->ex.ctx, records, count, NULL, 0, 0,
+                                     0) == 0);
 }
 
 static void submit1(struct fixture *f, struct vsr_io_sqe record)
@@ -137,7 +140,8 @@ static void submit1(struct fixture *f, struct vsr_io_sqe record)
 
 static void pump(struct fixture *f, uint64_t deadline)
 {
-    CHECK(f->ex.ops->submit_and_wait(f->ex.ctx, NULL, 0, 1, 0, deadline) == 0);
+    CHECK(f->ex.ops->submit_and_wait(f->ex.ctx, NULL, 0, NULL, 1, 0,
+                                     deadline) == 0);
     stashed += f->ex.ops->reap(f->ex.ctx, stash + stashed, STASH - stashed);
 }
 
@@ -290,17 +294,17 @@ static void test_basics(void)
     CHECK(run(&f, r) == -EINVAL);
     /* The wake poll's user_data is reserved: nothing is submitted. */
     r = rec(VSR_IO_SQE_NOP, UINT64_MAX);
-    CHECK(f.ex.ops->submit_and_wait(f.ex.ctx, &r, 1, 0, 0, 0) == -EINVAL);
+    CHECK(f.ex.ops->submit_and_wait(f.ex.ctx, &r, 1, NULL, 0, 0, 0) == -EINVAL);
 
     /* A wait never blocks with want 0 and a past deadline; a deadline is
      * a normal return. */
     t0 = now(&f);
-    CHECK(f.ex.ops->submit_and_wait(f.ex.ctx, NULL, 0, 0, 0, 0) == 0);
-    CHECK(f.ex.ops->submit_and_wait(f.ex.ctx, NULL, 0, 0, 0, t0) == 0);
+    CHECK(f.ex.ops->submit_and_wait(f.ex.ctx, NULL, 0, NULL, 0, 0, 0) == 0);
+    CHECK(f.ex.ops->submit_and_wait(f.ex.ctx, NULL, 0, NULL, 0, 0, t0) == 0);
     CHECK(now(&f) - t0 < 20 * MS);
     t0 = now(&f);
-    CHECK(f.ex.ops->submit_and_wait(f.ex.ctx, NULL, 0, 1, 0, t0 + 30 * MS) ==
-          0);
+    CHECK(f.ex.ops->submit_and_wait(f.ex.ctx, NULL, 0, NULL, 1, 0,
+                                    t0 + 30 * MS) == 0);
     CHECK(now(&f) - t0 >= 29 * MS);
     CHECK(f.ex.ops->reap(f.ex.ctx, stash, STASH) == 0);
 
@@ -311,12 +315,12 @@ static void test_basics(void)
                                     rec(VSR_IO_SQE_NOP, 8)};
 
         t0 = now(&f);
-        CHECK(f.ex.ops->submit_and_wait(f.ex.ctx, two, 2, 2, 0,
+        CHECK(f.ex.ops->submit_and_wait(f.ex.ctx, two, 2, NULL, 2, 0,
                                         t0 + 2000 * MS) == 0);
         CHECK(now(&f) - t0 < 500 * MS);
         CHECK(f.ex.ops->reap(f.ex.ctx, stash, STASH) == 2);
         t0 = now(&f);
-        CHECK(f.ex.ops->submit_and_wait(f.ex.ctx, two, 1, 4, 20 * MS,
+        CHECK(f.ex.ops->submit_and_wait(f.ex.ctx, two, 1, NULL, 4, 20 * MS,
                                         t0 + 2000 * MS) == 0);
         t1 = now(&f) - t0;
         CHECK(t1 >= 19 * MS && t1 < 1000 * MS);
@@ -324,7 +328,7 @@ static void test_basics(void)
         CHECK(stash[0].user_data == 7);
         /* Same without a deadline. */
         t0 = now(&f);
-        CHECK(f.ex.ops->submit_and_wait(f.ex.ctx, two, 1, 4, 20 * MS,
+        CHECK(f.ex.ops->submit_and_wait(f.ex.ctx, two, 1, NULL, 4, 20 * MS,
                                         VSR_NO_DEADLINE) == 0);
         t1 = now(&f) - t0;
         CHECK(t1 >= 19 * MS && t1 < 1000 * MS);
@@ -410,6 +414,106 @@ static int32_t fixed_io(struct fixture *f, uint8_t opcode, int fd,
     r.offset = offset;
     r.buffer_index = index;
     return run(f, r);
+}
+
+/* Descriptors of this process. */
+static uint32_t open_descriptors(void)
+{
+    DIR *dir = opendir("/proc/self/fd");
+    uint32_t count = 0;
+
+    CHECK(dir != NULL);
+    while (readdir(dir) != NULL) {
+        count++;
+    }
+    CHECK(closedir(dir) == 0);
+    return count;
+}
+
+/* Reads on from a GETDENTS that gave `result` bytes, to the end of the
+ * directory, and returns the bytes of all its entries. One read may give only
+ * some of them: getdents64 stops after an entry when the thread has a signal
+ * or task work pending, such as what the kernel sends it while it tears down
+ * the ring of the test before. The whole listing fits r.length. */
+static int32_t list_rest(struct fixture *f, struct vsr_io_sqe r, int32_t result)
+{
+    const unsigned char *bytes = r.addr2;
+    int32_t total = 0;
+
+    while (result > 0) {
+        uint32_t at = 0;
+
+        CHECK((uint32_t)result <= r.length - (uint32_t)total);
+        while (at < (uint32_t)result) {
+            struct vsr_io_dirent entry;
+
+            memcpy(&entry, bytes + at, offsetof(struct vsr_io_dirent, name));
+            CHECK(entry.length > offsetof(struct vsr_io_dirent, name) &&
+                  entry.length <= (uint32_t)result - at);
+            at += entry.length;
+            r.offset = (uint64_t)entry.position;
+        }
+        total += result;
+        result = run(f, r);
+    }
+    CHECK(result == 0);
+    return total;
+}
+
+/* GETDENTS, which the executor runs itself: every entry the kernel's
+ * getdents64 gives, more of them in one batch than the SQ holds, and no
+ * descriptor left open by a listing that succeeds, that cannot open the
+ * directory, that cannot seek in it, or that cannot read it. */
+static void test_list_directory(void)
+{
+    struct vsr_io_uring_options o = options();
+    struct fixture f;
+    struct directory dir;
+    struct vsr_io_sqe batch[40];
+    struct vsr_io_sqe r;
+    uint64_t buffer[64];
+    uint64_t buffers[40][64];
+    int32_t whole;
+    uint32_t before;
+    int fd;
+
+    CHECK(open_fixture(&f, &o) == 0);
+    make_directory(&dir);
+    fd = openat(dir.fd, "data", O_CREAT | O_RDWR | O_CLOEXEC, 0644);
+    CHECK(fd >= 0 && close(fd) == 0);
+    before = open_descriptors();
+    r = rec(VSR_IO_SQE_GETDENTS, 80);
+    r.fd = dir.fd;
+    r.addr = ".";
+    r.addr2 = buffer;
+    r.length = sizeof(buffer);
+    whole = list_rest(&f, r, run(&f, r));
+    CHECK(whole > 0);
+    for (uint32_t i = 0; i < 40; ++i) {
+        batch[i] = r;
+        batch[i].addr2 = buffers[i];
+        batch[i].user_data = 100 + i;
+    }
+    submit(&f, batch, 40);
+    for (uint32_t i = 0; i < 40; ++i) {
+        int32_t result = take(&f, 100 + i).result;
+
+        CHECK(result > 0 && list_rest(&f, batch[i], result) == whole);
+    }
+    CHECK(open_descriptors() == before);
+    r.addr = "missing";
+    CHECK(run(&f, r) == -ENOENT);
+    r.addr = "data";
+    CHECK(run(&f, r) == -ENOTDIR);
+    r.addr = ".";
+    r.length = 16;
+    CHECK(run(&f, r) == -EINVAL);
+    r.length = sizeof(buffer);
+    r.offset = UINT64_MAX;
+    CHECK(run(&f, r) == -EINVAL);
+    CHECK(open_descriptors() == before);
+    remove_directory(&dir);
+    close_fixture(&f);
 }
 
 static void test_files(void)
@@ -1449,7 +1553,7 @@ static void wake_during(struct fixture *f, uint32_t want, uint64_t min_wait)
     w.delay_ms = 50;
     CHECK(pthread_create(&thread, NULL, wake_later, &w) == 0);
     t0 = now(f);
-    CHECK(f->ex.ops->submit_and_wait(f->ex.ctx, NULL, 0, want, min_wait,
+    CHECK(f->ex.ops->submit_and_wait(f->ex.ctx, NULL, 0, NULL, want, min_wait,
                                      VSR_NO_DEADLINE) == 0);
     CHECK(now(f) - t0 < 3000 * MS);
     CHECK(pthread_join(thread, NULL) == 0);
@@ -1473,14 +1577,14 @@ static void test_wake(void)
     f.ex.ops->wake(f.ex.ctx);
     f.ex.ops->wake(f.ex.ctx);
     t0 = now(&f);
-    CHECK(f.ex.ops->submit_and_wait(f.ex.ctx, NULL, 0, 1, 0, VSR_NO_DEADLINE) ==
-          0);
+    CHECK(f.ex.ops->submit_and_wait(f.ex.ctx, NULL, 0, NULL, 1, 0,
+                                    VSR_NO_DEADLINE) == 0);
     CHECK(now(&f) - t0 < 1000 * MS);
     CHECK(f.ex.ops->reap(f.ex.ctx, stash, STASH) == 0);
     /* Consumed: the following wait blocks until its deadline. */
     t0 = now(&f);
-    CHECK(f.ex.ops->submit_and_wait(f.ex.ctx, NULL, 0, 1, 0, t0 + 30 * MS) ==
-          0);
+    CHECK(f.ex.ops->submit_and_wait(f.ex.ctx, NULL, 0, NULL, 1, 0,
+                                    t0 + 30 * MS) == 0);
     CHECK(now(&f) - t0 >= 29 * MS);
     close_fixture(&f);
 }
@@ -1597,7 +1701,7 @@ static void test_pressure(void)
     while (seen < 3000) {
         uint32_t n;
 
-        CHECK(f.ex.ops->submit_and_wait(f.ex.ctx, NULL, 0, 1, 0,
+        CHECK(f.ex.ops->submit_and_wait(f.ex.ctx, NULL, 0, NULL, 1, 0,
                                         now(&f) + 5000 * MS) == 0);
         n = f.ex.ops->reap(f.ex.ctx, stash, 37);
         CHECK(n > 0);
@@ -1614,9 +1718,10 @@ static void test_pressure(void)
     wake_during(&f, 1, 0);
 
     /* want beyond the CQ can never be satisfied: refused, not blocked. */
-    CHECK(f.ex.ops->submit_and_wait(f.ex.ctx, NULL, 0, 129, 0,
+    CHECK(f.ex.ops->submit_and_wait(f.ex.ctx, NULL, 0, NULL, 129, 0,
                                     VSR_NO_DEADLINE) == -EINVAL);
-    CHECK(f.ex.ops->submit_and_wait(f.ex.ctx, NULL, 0, 128, 0, now(&f)) == 0);
+    CHECK(f.ex.ops->submit_and_wait(f.ex.ctx, NULL, 0, NULL, 128, 0, now(&f)) ==
+          0);
 
     /* A direct open with O_CLOEXEC, which the kernel alone refuses. */
     listener = make_socket(&f, 4000);
@@ -1658,7 +1763,7 @@ static void test_pressure(void)
     r = rec(VSR_IO_SQE_TIMEOUT, 4012);
     r.offset = 60000 * MS;
     submit1(&f, r);
-    CHECK(f.ex.ops->submit_and_wait(f.ex.ctx, NULL, 0, 0, 0, 0) == 0);
+    CHECK(f.ex.ops->submit_and_wait(f.ex.ctx, NULL, 0, NULL, 0, 0, 0) == 0);
     close_fixture(&f);
     CHECK(close(listener) == 0);
     /* Idempotent. */
@@ -1696,6 +1801,7 @@ int main(void)
         test_layout();
         test_basics();
         test_files();
+        test_list_directory();
         test_network();
         test_timeouts();
         test_wake();

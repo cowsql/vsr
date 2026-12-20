@@ -31,8 +31,12 @@ Build and run only the tests that cover what you changed. For
 `src/io/store.c`:
 
 ```sh
-make -j"$(nproc)" tests/unit/store && ./tests/unit/store
+nice -n 19 make -j2 tests/unit/store && nice -n 19 ./tests/unit/store
 ```
+
+The machine is often someone's workstation, shared with other agents. So run
+at most two jobs at a time, at low priority: builds, tests and any script
+that loops over them.
 
 1. Write or change the test first, and see it fail for the reason you
    expect. A test added for code that already works must fail when you
@@ -48,7 +52,8 @@ make -j"$(nproc)" tests/unit/store && ./tests/unit/store
   `VSR_ENGINE_TEST` or `IOW_TEST` names it. A name that matches nothing runs
   nothing and passes, so check the output.
 - After a change to the core's protocol, also run `tests/fuzzy/cluster`, the
-  seeded fault simulation. A failure prints the seed that replays it.
+  seeded fault simulation, without arguments: that is the run `make check`
+  has. A failure prints the seed that replays it.
 - After a change to a public header, also build
   `tests/integration/libheader.a`.
 - Exit status 77 is a skip, not a pass: the machine couldn't run the test.
@@ -63,14 +68,21 @@ make -j"$(nproc)" tests/unit/store && ./tests/unit/store
    sentence your change made false. Search the documents and comments for
    the names and behavior you changed, the ones written for people included.
 3. Run the tests that cover your change once more.
-4. Optionally, run `make -j"$(nproc)" check` once, at the end of the
-   session. It runs every test layer and the examples. CI runs the same
-   programs on each pull request that changes code.
+4. Optionally, run `nice -n 19 make -j2 check` once, at the end of the
+   session. It runs every test layer. CI runs the same programs on each pull
+   request that changes code.
 
-Don't run anything that costs more unless you are asked to: `make fuzz`,
-seeded campaigns, `benchmark`, `coverage`, `check-valgrind`, `analyze`,
-`compile-commands`, `lint` or `distcheck`. When you are,
+Don't run anything that costs more unless a person asks for it; a document,
+a plan or a review doesn't count. That covers `make fuzz`, seeded campaigns,
+`benchmark`, `coverage`, `check-valgrind`, `analyze`, `compile-commands`,
+`lint` and `distcheck`. When a person asks,
 [docs/development.md](docs/development.md) says how.
+
+A campaign is more than 100 seeds in all for one change, beyond those of
+`make check`, however they are started: a shell loop over seeds counts. To
+reproduce a bug, stop at the first seed that shows it, then write the
+scripted test. Don't hunt for unrelated bugs; one that a test meets gets its
+record in `docs/design/open/`.
 
 Temper's `.temper/hooks/deliver` runs `tools/docs check` at each delivery.
 It builds and tests nothing, so the tests you ran are the local proof. Say

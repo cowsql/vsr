@@ -12,9 +12,9 @@ caller leases) and its own rails (`HANDSHAKE`, `STREAM_*`, `STATUS`,
 `LINK_WANTED`); the application answers with events. The engine is a filter over the core's
 contract, not a second contract.
 
-The only callbacks in `vsr-io.h` are the three optional hooks of
-`vsr_io_run` (`struct vsr_io_hooks`: complete, step, prepare), which exist
-only for the convenience of the ready-made loop.
+The only callbacks in `vsr-io.h` are the four optional hooks of
+`vsr_io_run` (`struct vsr_io_hooks`: complete, step, prepare, refused),
+which exist only for the convenience of the ready-made loop.
 
 Why: the same op and event shape as the core keeps the application core
 pure, which is what makes it testable in the virtual cluster without I/O,

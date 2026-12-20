@@ -26,8 +26,9 @@
  * RECLAIM, RELEASE of the engine's own leases) never reach the caller; ops
  * that belong to the application (APPLY, READ_READY, SNAPSHOT_INSTALL,
  * REPLY, RELEASE of application leases) are forwarded verbatim and
- * completed through events, and the other snapshot ops are joint work of
- * the engine and the application (see "Application boundary").
+ * completed through events, but for the first INSTALL of a recovery, which
+ * the engine issues itself; the other snapshot ops are joint work of the
+ * engine and the application (see "Application boundary").
  *
  * Ownership rules of vsr.h apply unchanged: leases pin input graphs, ops pin
  * output graphs, and every op except RELEASE and the informational kinds
@@ -48,8 +49,8 @@
  */
 
 #define VSR_IO_API_VERSION 1u  /* Source API of this header. */
-#define VSR_IO_WIRE_VERSION 1u /* Frame and handshake format between nodes. */
-#define VSR_IO_STORE_FORMAT 1u /* On-disk log format. */
+#define VSR_IO_WIRE_VERSION 2u /* Frame and handshake format between nodes. */
+#define VSR_IO_STORE_FORMAT 2u /* On-disk log format. */
 #define VSR_IO_NO_NODE UINT64_C(0)
 /* "VSRIO" little-endian: the first eight bytes a dialing engine sends on
  * every peer or stream connection, so a caller-owned listener can tell peers
@@ -128,10 +129,14 @@ enum vsr_io_sqe_opcode {
                                   slot; each slot takes its own reference
                                   and the descriptors stay open; result:
                                   the count updated */
-    VSR_IO_SQE_PROVIDE         /* buffer_group; addr: vsr_io_buffer[length]:
+    VSR_IO_SQE_PROVIDE,        /* buffer_group; addr: vsr_io_buffer[length]:
                                   provided by the executor itself before the
                                   batch's other records; no completion on
                                   success */
+    VSR_IO_SQE_GETDENTS        /* fd: dir; addr: path; addr2: buffer, aligned
+                                  to 8; length: its bytes; offset: 0, or the
+                                  last entry's position; result: bytes of
+                                  vsr_io_dirent entries, 0 at the end */
 };
 
 enum vsr_io_sqe_flags {
@@ -178,6 +183,16 @@ struct vsr_io_sqe {
     uint16_t reserved16;
     int32_t fd2;
     uint64_t reserved;
+};
+
+/* One entry of a GETDENTS buffer, laid out as getdents64(2) writes it. The
+ * next one starts `length` bytes after it. */
+struct vsr_io_dirent {
+    uint64_t inode;
+    int64_t position; /* Where the entry after this one is read from. */
+    uint16_t length;
+    uint8_t type; /* DT_*, DT_UNKNOWN when the filesystem doesn't say. */
+    char name[];  /* NUL-terminated. */
 };
 
 enum vsr_io_cqe_flags {
@@ -232,6 +247,10 @@ enum vsr_io_buffer_ring_flags {
  * and never follows a LINK record (-EINVAL). The buffers array is read
  * during the call.
  *
+ * GETDENTS is a third kind that io_uring has no operation for: the ring
+ * lists the directory itself, so submit_and_wait blocks while it is read. It
+ * completes once, takes no flags and never follows a LINK record (-EINVAL).
+ *
  * All functions except wake are called only by the owner thread. Errors are
  * negative errno values. Registered files, buffer regions, and buffer rings
  * are executor-wide resources shared by every user of the executor; the
@@ -243,7 +262,17 @@ enum vsr_io_buffer_ring_flags {
  * `deadline_ns` (executor clock; VSR_NO_DEADLINE never) passes. A positive
  * min_wait_ns batches: once at least one completion exists, waiting continues
  * only until min_wait_ns has elapsed since the call. want=0 with deadline_ns
- * <= now never blocks. reap moves up to capacity completions to the caller.
+ * <= now never blocks. *taken (taken may be NULL) is the records taken,
+ * counted from the batch's start: count when it returns 0. A negative errno
+ * comes with the prefix taken: those records complete as above, the others
+ * produce no completion and had no effect, and the call does not wait. A
+ * chain is taken whole or not at all. PROVIDE records run first wherever
+ * they sit: when *taken > 0 every one of the batch has run, when it is 0
+ * none has. An
+ * executor's own failure that it keeps, returning it from every later
+ * call, is a programming error (decisions/errno-classes: EINVAL, EBADF,
+ * EFAULT...); a shortage or environment errno is returned once, and the
+ * next call tries again. reap moves up to capacity completions to the caller.
  * now is the monotonic clock in nanoseconds, always below VSR_NO_DEADLINE.
  * random fills bytes from the executor's entropy source: getrandom in
  * production, the seeded generator in simulation.
@@ -254,8 +283,8 @@ struct vsr_io_executor_ops {
     uint64_t (*now)(void *ctx);
     void (*random)(void *ctx, void *bytes, size_t size);
     int (*submit_and_wait)(void *ctx, const struct vsr_io_sqe *sqes,
-                           uint32_t count, uint32_t want, uint64_t min_wait_ns,
-                           uint64_t deadline_ns);
+                           uint32_t count, uint32_t *taken, uint32_t want,
+                           uint64_t min_wait_ns, uint64_t deadline_ns);
     uint32_t (*reap)(void *ctx, struct vsr_io_cqe *cqes, uint32_t capacity);
     int (*register_files)(void *ctx, uint32_t slots);
     int (*update_file)(void *ctx, uint32_t slot, int fd); /* fd < 0 clears */
@@ -397,23 +426,42 @@ struct vsr_io_limits {
  * message_bytes plus every header the frame carries, computed from the
  * core limits), one stream chunk plus framing, and the largest store record
  * plus two blocks of alignment, so a frame fits one slab, a straddling
- * frame is copied into a fresh one, and a cold LOAD reads its records into
- * one slab. slabs must be at least 2 * links + streams * (stream_window +
- * 1) + 4 * replicas + 5 + caller_slabs. The pool has three shares: the
+ * frame is copied into a fresh one, and a LOAD's records fit one slab (a
+ * cold read brings them in, a hot LOAD is copied from the ring). slabs must be at least 2 * links + streams * (stream_window +
+ * 1) + 4 * replicas + 5 + caller_slabs: vsr_io_layout and vsr_io_init
+ * check that, with no replica attached. The pool has four shares: the
  * engine's reserve of links + streams * stream_window + 4 * replicas + 1
  * slabs (a send slab per link for its frame headers, the chunk reads of
  * every stream window, per replica a cold-load or recovery read slab and
  * three snapshot staging slabs, one reassembly slab), the caller's share,
- * and the ring's, at least links + streams + 4 slabs (one per link
- * receiving); whatever part of the first two is not held stays out of the
- * ring, since the kernel returns a provided slab only once it has filled
- * it. More slabs than the minimum buy receive throughput.
+ * the leases', and the ring's, at least links + streams + 4 slabs (one per
+ * link receiving). Each attach adds its replica's share to the leases': a
+ * slab for each of its input_leases + events lease regions. A MESSAGE lease
+ * keeps its whole receive slab however small the message, and the core
+ * releases the leases of the log entries it caches only when a later entry
+ * overwrites them, so with fewer slabs than leases the cache could hold
+ * every slab, receives would end with no buffer, and nothing could arrive
+ * to overwrite an entry. The attach is ELIMIT unless slabs - reserve -
+ * caller_slabs - (links + streams + 4) covers the lease regions of every
+ * replica not yet detached, the new one included (a STOPPED replica counts
+ * until it is detached). While an entry of limits.replicas is free, the
+ * leases' share is all of that room, for a replica attached later to find
+ * its slabs; once every entry is attached, the surplus goes to the ring.
+ * Whatever part of the reserve, the caller's share and the leases' share is
+ * not held stays out of the ring, since the kernel returns a provided slab
+ * only once it has filled it. More slabs than that buy receive throughput.
  * file_slots covers the listeners, every link, one per stream (the file a
  * served stream reads), and per replica the log, the directory, the kept
  * clients files (base, latest capture, pending base) and the transient
  * clients files (a capture being written, a fetch or base load, a file
  * opened for its SYNC). The check requires only two per replica beyond the
- * first three terms; a snapshot step that finds no free slot retries later.
+ * first three terms: those 2 * replicas are the stores' own, for each
+ * replica's directory and log, and nothing else takes them. Everything else
+ * shares the rest, file_slots - 2 * replicas: a snapshot step that finds
+ * none free retries later, a link's takeover closes and redials, a served
+ * stream is refused with RETRY. A store waits (ENFILE in its status) for a
+ * slot of its own only while a detached replica's are still being
+ * emptied.
  * buffer_regions covers one region for the payload pool plus one per
  * attached replica for its tail buffers.
  */
@@ -424,8 +472,14 @@ struct vsr_io_options {
     const struct vsr_io_address *listen; /* Accept peers and streams here;
                                              copied by vsr_io_init; set up
                                              through the executor on the first
-                                             prepare, a bind or listen failure
-                                             is fatal: vsr_io_stats.failure. */
+                                             prepare. A failed setup or accept
+                                             is made again after the backoff
+                                             (an environment errno, such as
+                                             EADDRINUSE, shows in
+                                             vsr_io_stats.waiting meanwhile);
+                                             only a programming errno, such as
+                                             EINVAL, is fatal:
+                                             vsr_io_stats.failure. */
     uint32_t listen_count;               /* Zero: dial only; at most 8. */
     uint32_t handshake;                  /* enum vsr_io_handshake_mode */
     struct vsr_io_limits limits;
@@ -438,6 +492,9 @@ struct vsr_io_options {
                                     link); 0: none. No default. */
     uint64_t connect_backoff_ns; /* Initial redial delay; doubles to 16x. */
     uint64_t handshake_timeout_ns;
+    uint64_t dial_timeout_ns;     /* Close a dialed link still pending this
+                                     long after its dial, -ETIMEDOUT; 0:
+                                     handshake_timeout_ns. */
     uint64_t idle_timeout_ns;     /* Close a link idle this long; 0 never. */
     uint64_t wait_min_ns;         /* vsr_io_run: completion batching. */
     uint32_t wait_min_complete;   /* vsr_io_run: completions to batch for. */
@@ -526,7 +583,9 @@ int vsr_io_adopt(struct vsr_io *io, int fd, uint64_t node, uint32_t flags);
  * established links to one node are legal (both ends dialed at once): the
  * link dialed by the lower node identity, oldest first, carries the sends,
  * so both ends agree and the others go idle and are closed by the idle
- * timeout. */
+ * timeout. With idle_timeout_ns 0 they never close, so limits.links must
+ * count two per peer node plus one per stream, or a checkpoint FETCH can
+ * find no free link and retry for good. */
 enum vsr_io_node_state {
     VSR_IO_NODE_UNLINKED, /* No link and none in progress. */
     VSR_IO_NODE_PENDING,  /* Dialing, waiting for the caller, or handshaking. */
@@ -564,6 +623,17 @@ int vsr_io_node_status(const struct vsr_io *io, uint64_t node,
  *   3. prepare:  vsr_io_prepare() into the batch; caller appends its own
  *                records; deadline = min(engine, caller)
  *   4. block:    ex->submit_and_wait(batch, want, min_wait, deadline)
+ * When submit_and_wait returns an errno (decisions/errno-classes):
+ *   - a programming one (EINVAL, EBADF, EFAULT...) stops the loop: the
+ *     engine cannot know what became of its records;
+ *   - any other refused the records from *taken on. Keep them, in order,
+ *     less the PROVIDE records when *taken > 0 (those ran). Then make one
+ *     call with no records, want 1 and the deadline now + the backoff:
+ *     connect_backoff_ns << min(n - 1, 4) after the n-th refusal in a row.
+ *     The iterations after it reap and run as usual but skip step 3, the
+ *     caller's records included: each offers the kept records first and
+ *     alone, until a call takes them all. A PROVIDE record points at
+ *     buffers that the next vsr_io_prepare rewrites.
  * vsr_io_complete only translates and queues. vsr_io_poll steps every core
  * with its queued events plus one TIME(now) event, coalescing through
  * vsr_step_many, executes what the engine owns into internal link and store
@@ -592,37 +662,39 @@ int vsr_io_complete(struct vsr_io *io, const struct vsr_io_cqe *cqes,
 int vsr_io_poll(struct vsr_io *io, uint64_t now_ns, struct vsr_io_op *ops,
                 uint32_t capacity, uint32_t *count, uint32_t *flags);
 /* Accepts a prefix of events in order; unconsumed events are resubmitted
- * after the next poll. Reasons for stopping mirror vsr_step_many, plus one of
- * the engine's own: a REQUEST from a client incarnation the store does not
- * know, while its client table (counting incarnations in flight) is full, is
- * left unconsumed with ELIMIT, and the caller answers LIMIT itself. With the
- * same max_clients on every replica, backups therefore never exceed theirs.
- * A full queue is AGAIN (checked before that admission). EINVAL: TIME and
- * MESSAGE events, a replica not attached or STOPPED, a lease with
- * VSR_IO_LEASE_ENGINE set, data without a lease or a lease without data,
- * and after a STOP every REQUEST, CLIENT_QUERY, READ and CHECKPOINT for
- * that replica. */
+ * after the next poll. Reasons for stopping mirror vsr_step_many. A full queue
+ * is AGAIN. EINVAL: TIME, MESSAGE, ROOM and CLIENT_ROOM events (the engine
+ * gives its cores those itself), a replica not attached or STOPPED, a lease
+ * with VSR_IO_LEASE_ENGINE set, data without a lease or a lease without data,
+ * and after a STOP every REQUEST, CLIENT_QUERY, READ and CHECKPOINT for that
+ * replica. A REQUEST of one client too many is taken like any other: the
+ * primary's core answers it with a REPLY of VSR_REPLY_LIMIT (max_clients). */
 int vsr_io_submit(struct vsr_io *io, const struct vsr_io_event *events,
                   uint32_t count, uint32_t *consumed);
 /* Fills at most capacity records (at least 5: EINVAL below); *deadline_ns
  * is the earliest engine deadline or VSR_NO_DEADLINE, or the engine's
- * current time when the records filled capacity, and must reach
- * submit_and_wait. Records left over stay queued. The four calls above
- * never call the executor: registration work goes out as FILES_UPDATE and
- * PROVIDE records (decisions/pure-engine-primitives). */
+ * current time when the records filled capacity or a stream waits for
+ * nothing but the next poll, and must reach submit_and_wait. Records left
+ * over stay queued. The four calls above never call the executor:
+ * registration work goes out as FILES_UPDATE and PROVIDE records
+ * (decisions/pure-engine-primitives). */
 int vsr_io_prepare(struct vsr_io *io, uint64_t now_ns, struct vsr_io_sqe *sqes,
                    uint32_t capacity, uint32_t *count, uint64_t *deadline_ns);
 
 /*
- * Ready-made loop for callers without one. It is the iteration above with
- * three hooks; these are the only callbacks in this header and are optional
- * for a caller that owns no I/O. complete receives the caller's completions;
- * step receives forwarded ops and returns events to submit; prepare appends
- * the caller's records and returns its deadline. Events the engine refuses
- * with EINVAL or ELIMIT are dropped (a caller that answers LIMIT itself runs
- * its own loop); AGAIN keeps them for the next round. vsr_io_run returns OK
- * when every replica is detached and the engine is closed,
- * vsr_io_stats.failure once set, or the executor's negative errno.
+ * Ready-made loop for callers without one. It is the iteration above, with
+ * its rule for a refused submission, and four hooks; these are the only
+ * callbacks in this header and are optional for a caller that owns no I/O.
+ * complete receives the caller's completions; step receives forwarded ops
+ * and returns events to submit; prepare appends the caller's records and
+ * returns its deadline; refused receives each event the engine refuses
+ * with EINVAL or ELIMIT (a STREAM_OPEN without a free stream or link) and
+ * that status, before the event is dropped. AGAIN keeps events for the next
+ * round. vsr_io_stats.waiting shows the errno of a refused submission while
+ * it is neither a shortage nor a programming error, until a call takes
+ * every record. vsr_io_run returns OK when every replica is detached and
+ * the engine is closed, or vsr_io_stats.failure once set: a programming
+ * errno from submit_and_wait sets it.
  */
 struct vsr_io_hooks {
     void *ctx;
@@ -631,6 +703,7 @@ struct vsr_io_hooks {
                      struct vsr_io_event *events, uint32_t capacity);
     uint64_t (*prepare)(void *ctx, struct vsr_io_sqe *sqes, uint32_t capacity,
                         uint32_t *count);
+    void (*refused)(void *ctx, const struct vsr_io_event *event, int status);
 };
 
 int vsr_io_run(struct vsr_io *io, const struct vsr_io_hooks *hooks);
@@ -659,16 +732,52 @@ int vsr_io_run(struct vsr_io *io, const struct vsr_io_hooks *hooks);
  * carries a task whose checkpoint template already has the id, and the
  * caller returns that id with its manifest; the engine writes the
  * checkpoint's client table to clients-<id> meanwhile and completes to
- * the core only when both halves are done. SNAPSHOT_FETCH is forwarded
- * only after the engine pulled its clients file from the peer over its
+ * the core only when both halves are done. If the engine's half of a
+ * SNAPSHOT_CAPTURE fails, the caller isn't told, whatever its own half came to,
+ * and no later op names the id. So when a SNAPSHOT_CAPTURE comes, the caller
+ * deletes any image of an earlier one that no SNAPSHOT_SYNC asked for.
+ * SNAPSHOT_FETCH is forwarded only after the engine pulled its clients file from the peer over its
  * own stream (if that fails, the core op completes without involving the
  * caller: RETRY for a lost stream, FAILED for a local file error or bytes
  * that fail verification, else the source's END status, CORRUPT reading as
  * FAILED); SNAPSHOT_SYNC and SNAPSHOT_DROP are forwarded and completed to
  * the core when the file is durable, or unlinked, and the caller completed.
- * A DROP whose file a served stream still reads completes at the caller's
- * completion, and the file is unlinked after the stream ends.
- * SNAPSHOT_INSTALL is forwarded unchanged.
+ * Each half of a SNAPSHOT_SYNC may be RETRY, when its files aren't on media
+ * for a reason that can pass, such as a full disk: the core then drops the
+ * snapshot, never syncs it again and takes another. The engine's half is
+ * RETRY for the errnos that a running store waits out ("Replicas and the
+ * store"). The caller must not sync again after an fsync that failed and
+ * answer OK, since that proves nothing. Any other non-OK status of either
+ * half fences the replica, and wins over a RETRY of the other.
+ * A DROP is forwarded only once the store revision its task names is on
+ * media, since a crash before that can bring back a log that still needs
+ * the snapshot: in VSR_REPLICATED mode, up to a flush interval later, or as
+ * long as the disk fails. If the store stops writing first, it completes
+ * without the caller, and both halves' files stay. The DROP of a snapshot
+ * that this run captured, or transferred by a FETCH, and whose SNAPSHOT_SYNC
+ * completed RETRY waits for nothing, since no log names it. A DROP whose file
+ * a served stream still reads completes at the caller's completion, and the
+ * file is unlinked after the stream ends.
+ *
+ * SNAPSHOT_INSTALL is forwarded verbatim, with one exception. When a start
+ * under RECOVER finds a log that names a checkpoint, for a FULL member that
+ * isn't RETIRED, the engine itself forwards the INSTALL of that checkpoint
+ * before the core hears of the log, and answers the core's own INSTALL of
+ * it without the caller. The caller executes and completes it as any other;
+ * its status, which can carry no data, decides about the log:
+ *
+ * - OK: the start goes on.
+ * - NOT_FOUND or CORRUPT: the image is missing or damaged. The log is set
+ *   aside as a damaged one (VSR_IO_STORE_DAMAGED_IMAGE) and the replica
+ *   recovers from its peers.
+ * - Any other status fences the replica with VSR_FAILURE_APPLICATION, and
+ *   the log stays in place.
+ *
+ * An application that answered NOT_FOUND or CORRUPT must no longer count
+ * that image as one it holds. An INSTALL comes before the next APPLY, of no
+ * checkpoint or of one fetched from a peer, which may have the same id: a
+ * later FETCH of that id has to bring the image whole. No DROP comes for the
+ * images of a log set aside.
  * ---------------------------------------------------------------------- */
 
 #define VSR_IO_LEASE_ENGINE (UINT64_C(1) << 63)
@@ -685,8 +794,10 @@ enum vsr_io_op_kind {
                                  that write's buffers or file range are no
                                  longer read. */
     VSR_IO_OP_STATUS,         /* data: vsr_status of replica, a copy per op;
-                               informational. Emitted when STATE_CHANGED,
-                               and once at STOPPED. */
+                               informational. Emitted when STATE_CHANGED or
+                               when `refused`, `damaged`, `waiting` or the
+                               files set aside of the store's status
+                               change, and once at STOPPED, the last. */
     VSR_IO_OP_LINK_WANTED     /* data: vsr_io_link_wanted; informational: a
                                caller-dialed node needs a link. */
 };
@@ -753,16 +864,16 @@ struct vsr_io_link_wanted {
  * stream_window writes are queued: resubmit after a STREAM_WRITTEN);
  * STREAM_WRITTEN reports when a write's bytes are no longer read, for every
  * queued write in order, also when the stream ends early; submit
- * STREAM_CLOSE {stream, status} last, status an enum vsr_io_status (else
- * EINVAL). CLOSE is taken once, also after the stream ended under the caller
- * (connection loss, a read failure, the engine closing) until its STREAM_END
- * is emitted, while WRITE is EINVAL once the stream ended; a CLOSE or WRITE
- * racing a STREAM_END not yet polled may be EINVAL. A file range is on a
- * slot the caller owns: one of the engine's file_slots is EINVAL. The engine
- * sends caller buffers in place, with no copy of its own, and zero-copy only
- * by the send flag rule below: pool memory, or a send of at least
- * zero_copy_bytes, on a link that has not refused zero-copy. A file range is
- * read into pool slabs, stream_chunk_bytes at a time with fixed-buffer
+ * STREAM_CLOSE {stream, status} last, status an enum vsr_io_status up to
+ * VSR_IO_CANCELLED (else EINVAL). CLOSE is taken once, also after the stream
+ * ended under the caller (connection loss, a read failure, the engine closing)
+ * until its STREAM_END is emitted, while WRITE is EINVAL once the stream ended;
+ * a CLOSE or WRITE racing a STREAM_END not yet polled may be EINVAL. A file
+ * range is on a slot the caller owns: one of the engine's file_slots is
+ * EINVAL. The engine sends caller buffers in place, with no copy of its own,
+ * and zero-copy only by the send flag rule below: pool memory, or a send of
+ * at least zero_copy_bytes, on a link that has not refused zero-copy. A file
+ * range is read into pool slabs, stream_chunk_bytes at a time with fixed-buffer
  * reads, and sent chunk by chunk exactly like buffers, so no pipe or splice
  * is involved; a read error, or a file ending inside the range, ends the
  * stream with FAILED.
@@ -790,7 +901,7 @@ struct vsr_io_stream_data {
 struct vsr_io_stream_end {
     uint64_t stream; /* Requester: its cookie; source: the served handle. */
     uint64_t bytes;  /* Bytes delivered or sent before the end. */
-    int32_t status;  /* enum vsr_io_status */
+    int32_t status;  /* enum vsr_io_status, at most VSR_IO_CANCELLED */
     uint32_t reserved;
 };
 
@@ -802,7 +913,7 @@ struct vsr_io_stream_written {
 enum vsr_io_event_kind {
     VSR_IO_EVENT_CORE,         /* event: vsr_event verbatim; replica set.
                                   Accepted types: REQUEST, CLIENT_QUERY, READ,
-                                  CHECKPOINT, COMPLETE, STOP. TIME and MESSAGE
+                                  CHECKPOINT, COMPLETE, STOP. The other types
                                   are the engine's and return EINVAL. */
     VSR_IO_EVENT_COMPLETE,     /* Completion of a HANDSHAKE, STREAM_SERVE or
                                   STREAM_DATA op: event.id = op id and
@@ -845,7 +956,8 @@ struct vsr_io_stream_write {
 
 /* Engine-level completions and STREAM_END use enum vsr_io_status of vsr.h
  * with the same meanings: OK, RETRY for a lost connection or refused
- * stream, FAILED for a permanent error, CANCELLED when the engine closes. */
+ * stream, FAILED for a permanent error, CANCELLED when the engine closes. None
+ * is VSR_IO_REFUSED. */
 
 /* -------------------------------------------------------------------------
  * Payload pool for the caller
@@ -893,41 +1005,125 @@ int vsr_io_slab_release(struct vsr_io *io, uint16_t id);
  * SYNC and RECLAIM against it. Its contract is the storage section of
  * docs/vsr-api.md; what follows are the physical policies.
  *
+ * The directory must exist, and its own name is the caller's to make
+ * durable: the engine fsyncs the directory, so that the files in it keep
+ * their names after a crash, but never its parent. A missing log is created
+ * as `log.tmp`, replacing one that an earlier crash left, then flushed and
+ * renamed, so a crash leaves a whole `log` or none.
+ *
  * STORE completes as soon as its record is packed into the tail buffers and
  * indexed: readable, not durable. Only SYNC waits for the write and a flush.
  * Records are packed by copy into the block-aligned registered tail ring,
  * which mirrors the file and is also the read cache; the file is opened
- * with O_DIRECT unless direct_io is zero. A written block is never
- * rewritten: every write starts at a block boundary, pads its last block,
+ * with O_DIRECT unless direct_io is zero. A written block never gets other
+ * bytes: every write starts at a block boundary, pads its last block,
  * and the next write starts at the next boundary. Each vsr_io_prepare
  * issues at most one record write per replica, from where the last one
  * ended to the end of its extent (a contiguous run of the tail ring); a
  * segment header is a write of its own; up to inflight_writes are in
  * flight. A STORE completion is held only while its record would overwrite
- * ring bytes still referenced by a LOAD lease or not yet written, while
- * unwritten bytes exceed write_behind_bytes, while it needs a segment slot
- * that is not free yet, while the log is being created, and behind an
- * earlier held STORE; on a FULL replica, a RESTORE, or a PUBLISH of a
- * snapshot that is neither the latest capture nor the current base, also
- * waits for its clients file to be read. Those are the only times storage
- * latency reaches the core. In replicated mode the core never issues SYNC,
- * so the log is write-behind: flushed every flush_interval_ns, and its only
- * role is recovery and catch-up. Recovery scans live segments from the newer
- * superblock. A record that is short, fails its CRC, or breaks the sequence
- * inside a block ends only that block, and the chain of records resumes at
- * the next block boundary; such a verdict at a block boundary ends the walk
- * of that segment, and the chain goes on to its successor. A chain that ends
- * below the acknowledged durable prefix is CORRUPT, the prefix being the
- * greatest durable sequence any persisted record or superblock carries, so
- * only the transactions acknowledged by the last flush before a crash, until
- * a later record or the idle superblock write (within flush_interval_ns,
- * 100 ms when zero) persists that sequence, can read as a torn tail instead.
+ * ring bytes not yet on media (written, and flushed under
+ * VSR_IO_SYNC_FDATASYNC), while unwritten bytes exceed
+ * write_behind_bytes, while it needs a segment slot
+ * that is not free yet, while its TRUNCATE removes more ops than the index
+ * has room to keep for the revisions not yet reclaimed, while the log is
+ * being created, and behind an earlier held STORE; on a FULL replica, a
+ * RESTORE, or a PUBLISH of a snapshot that is neither the latest capture
+ * nor the current base, also waits for its clients file to be read. Those
+ * are the only times storage latency reaches the core. In replicated mode
+ * the core never issues SYNC, so the log is write-behind: flushed every
+ * flush_interval_ns, and its only role is recovery and catch-up. Recovery
+ * scans live segments from the newer superblock. A record that is short,
+ * fails its CRC, or breaks the sequence inside a block ends only that
+ * block, and the chain of records resumes at the next block boundary; such
+ * a verdict at a block boundary ends the walk of that segment, and the
+ * chain goes on to its successor. A chain that ends below the durable
+ * prefix is damage, in either durability mode, the prefix being the greatest
+ * durable sequence any persisted record or superblock carries, so only the
+ * transactions that the last flush before a crash covered, until a later
+ * record or the idle superblock write (within flush_interval_ns, 100 ms when
+ * zero) persists that sequence, can read as a torn tail instead.
  * Every start mode recovers an existing log and creates a missing one;
- * under RECOVER a missing log reports NOT_FOUND at once and is created
- * after. An index overflow (more than max_entries ops retained by
- * unreclaimed revisions, or more than max_clients incarnations reached other
- * than through vsr_io_submit) fails the STORE with FAILED, which fences the
- * replica.
+ * under RECOVER a missing log reports NOT_FOUND before it is created.
+ * A damaged log, or one whose clients file is damaged or missing, is
+ * CORRUPT under NEW and JOIN. Under RECOVER, where a damaged or missing
+ * image of the application counts too ("Application boundary"), it is set
+ * aside: `log` and every `clients-<id>` of the directory are renamed to
+ * `<name>.<suffix>`, and the start goes on as without a log, so that the
+ * replica recovers from its peers. A clients file left without a log is
+ * set aside too. The library never touches a file set aside again: they
+ * keep their size until the operator removes them (vsr_io_store_status).
+ * RECOVER of a whole log unlinks every `clients-<id>` that its checkpoint
+ * doesn't name and every `clients-<id>.tmp`. NEW and JOIN are REFUSED, with
+ * nothing changed, over a log with a record, a `clients-<id>` or a file set
+ * aside: a replica ran there.
+ * A full log empties itself. The store tells the core how many entries it still
+ * takes (vsr_io_store_status.room), for as many bytes as the log surely has and
+ * for max_entries, and always keeps back what two checkpoints, a start and a
+ * few view changes store. Without room for an entry, a replica takes a
+ * checkpoint by itself, whatever checkpoint_interval is, and takes no entry
+ * meanwhile: a primary's requests wait without a reply, then go on once slots
+ * are free. While the log may have more slots, up to max_segments, the store
+ * allocates the next one before it comes to that, and goes on without it when
+ * the disk has no place for it. What an application stores between two
+ * checkpoints should therefore fit the log; a smaller one costs a checkpoint
+ * each time it is full, and the wait for it.
+ *
+ * The smallest log. vsr_io_replica_layout and vsr_io_attach return ELIMIT,
+ * before anything in the directory is opened or changed, unless
+ *
+ *     (segments - 1) * usable >= reserve + entry
+ *
+ * so that a log whose checkpoint has freed all it can takes one more entry of
+ * the largest size and the next checkpoint. Each entry pays for its own record,
+ * for one that stores it again, and for its commitment and its result: a short
+ * replica whose log holds only entries nobody commits stores them again at the
+ * log's end, and the slots behind them free. The entries not yet applied are
+ * at most ((slots - 1) * usable - reserve) / entry, for the slots the file has.
+ * With the limits of the core options, result_bytes and manifest_bytes rounded
+ * up to 8, and up(n) for n rounded up to block_bytes:
+ *
+ *     record  = up(2072)
+ *     entry   = 2 * up(2400 + command_bytes) + record + up(2112 + result_bytes)
+ *     reserve = 16 * record + 2 * up(manifest_bytes)
+ *     largest = 2072 + message_bytes + 2 * manifest_bytes +
+ *               batch_entries * (368 + result_bytes), rounded up to 8
+ *     usable  = segment_bytes - up(1316 + manifest_bytes) - largest -
+ *               block_bytes, or 0 if that is less
+ *
+ * With blocks of 4096 bytes, segments of 64 MiB, a message_bytes of 1 MiB, a
+ * batch_entries of 64, commands and results of 64 KiB and a manifest of 4 KiB,
+ * `usable` is 61819880 bytes, `reserve` 73728 and `entry` 212992: two segments
+ * are enough, each surely takes 290 such entries, and two hold 289 not yet
+ * applied. Only `segments` counts here, not what max_segments may add: the disk
+ * may be full.
+ *
+ * A STORE waits for a slot while a growth, a RECLAIM or checkpoint on its way
+ * to the media, a running CAPTURE or a queued LOAD can give it one. With none
+ * of them, or with more than max_entries ops in the log or trimmed from it but
+ * retained by unreclaimed revisions, it fails with FAILED, which fences the
+ * replica. What is kept back prevents that, but for a replica whose hard state
+ * changes again and again while it can neither take a checkpoint nor read the
+ * entries it would store again.
+ *
+ * A disk that is full or fails for now makes a running replica wait, in both
+ * durability modes; it never ends it. A write, a flush, a growth, a read of
+ * the log, or a read of the clients file that a checkpoint needs, that fails
+ * with ENOMEM, ENOBUFS, EAGAIN, EBUSY, EINTR, EMFILE, ENFILE, ENOSPC, EDQUOT,
+ * EIO, ENODATA, EILSEQ, EBADMSG or EUCLEAN, or a write that comes back short, is made again after
+ * 10 ms, then after twice as long each time, up to 1 s, without limit. After a
+ * failed flush everything since the last good one is written again first. The
+ * store keeps every byte that is not on media and drops nothing: meanwhile it
+ * takes STOREs up to write_behind_bytes unwritten, then holds them, so that
+ * the core takes no more writes, and it goes on by itself once the disk works.
+ * While a read fails, the other loads that must read wait too, and what the
+ * core needs them for; a load whose records are all still in memory, such as
+ * the client's record a primary loads for a request, is answered meanwhile.
+ * A snapshot whose clients file can't be written or synced is taken again
+ * ("Application boundary"). vsr_io_store_status.waiting says what it waits
+ * for. Any other errno, such as EBADF or EROFS, fails the store, and with it
+ * the replica: only a new start helps. Bytes read back that fail their
+ * checksum fail the replica too.
  * ---------------------------------------------------------------------- */
 
 enum vsr_io_sync_mode {
@@ -935,26 +1131,19 @@ enum vsr_io_sync_mode {
     VSR_IO_SYNC_FDATASYNC /* Plain write, then fdatasync. */
 };
 
-enum vsr_io_write_error {
-    VSR_IO_WRITE_ERROR_FENCE,   /* Any failed write fences the replica. */
-    VSR_IO_WRITE_ERROR_CONTINUE /* Meant for replicated mode: keep serving
-                                   from memory; recovery will need a quorum.
-                                   Under VSR_DURABLE the next SYNC completes
-                                   FAILED, which fences the replica. */
-};
-
 struct vsr_io_store_options {
     uint32_t block_bytes;        /* Power of two >= 512; 4096 is
                                     recommended. */
-    uint32_t segments;           /* Slots allocated at creation. */
+    uint32_t segments;           /* Slots allocated at creation, at least 2;
+                                    "The smallest log" says how many. */
     uint32_t max_segments;       /* Growth bound; equal to segments: fixed. */
     uint32_t max_entries;        /* Retained log entries the index can hold. */
-    uint32_t max_clients;        /* Distinct client incarnations the table
-                                    holds: a deployment-wide limit, identical
-                                    on every replica and enforced at
-                                    vsr_io_submit; an overflow reached any
-                                    other way fences, since the contract never
-                                    forgets one. */
+    uint32_t max_clients;        /* Distinct client incarnations the group
+                                    takes: a deployment-wide limit, identical
+                                    on every replica, since the contract never
+                                    forgets one. The primary's core answers
+                                    VSR_REPLY_LIMIT to a new one past it; the
+                                    others go on. */
     uint32_t inflight_writes;    /* Concurrent record writes, at least 1;
                                     2 is recommended. */
     uint64_t segment_bytes;      /* Nonzero multiple of block_bytes; 64 MiB
@@ -965,43 +1154,95 @@ struct vsr_io_store_options {
                                     idle superblock delay; 0 means 100 ms. */
     uint64_t write_behind_bytes; /* Unwritten bytes before STORE waits. */
     uint64_t cache_bytes;        /* Tail ring, a multiple of block_bytes and at
-                               least write_behind_bytes + the core's
-                               pinned_payload_bytes + twice the largest
+                               least write_behind_bytes + twice the largest
                                record + twice the segment header +
                                block_bytes, so a held STORE always
-                               proceeds. */
+                               proceeds once the disk works. Under
+                               VSR_IO_SYNC_FDATASYNC it also keeps what is
+                               written and not flushed: the store flushes by
+                               itself once that is half of it. */
     uint8_t direct_io;           /* 1 opens the log with O_DIRECT, the
                                     recommended setting; 0 opens it
                                     buffered. */
     uint8_t sync_mode;           /* enum vsr_io_sync_mode */
-    uint8_t on_write_error;      /* enum vsr_io_write_error */
-    uint8_t reserved[5];
+    uint8_t reserved[6];
 };
+
+/* Why a start was refused (docs/design/io/store-open.md, "Refusals"). */
+enum vsr_io_store_refusal {
+    VSR_IO_STORE_NOT_REFUSED,
+    VSR_IO_STORE_REFUSED_USED, /* NEW or JOIN over the files of a store. */
+    VSR_IO_STORE_REFUSED_FORMAT,
+    VSR_IO_STORE_REFUSED_CLUSTER,
+    VSR_IO_STORE_REFUSED_REPLICA,
+    VSR_IO_STORE_REFUSED_DURABILITY,
+    VSR_IO_STORE_REFUSED_BLOCK_BYTES,
+    VSR_IO_STORE_REFUSED_SEGMENT_BYTES,
+    VSR_IO_STORE_REFUSED_HEADER_BLOCKS, /* The core limits it comes from. */
+    VSR_IO_STORE_REFUSED_MAX_SEGMENTS,
+    VSR_IO_STORE_REFUSED_MAX_ENTRIES,
+    VSR_IO_STORE_REFUSED_MAX_CLIENTS,
+    VSR_IO_STORE_REFUSED_LIMITS /* Another limit of the core options. */
+};
+
+/* What a start found damaged (docs/design/io/store-open.md, "Damage"). */
+enum vsr_io_store_damage {
+    VSR_IO_STORE_NOT_DAMAGED,
+    VSR_IO_STORE_DAMAGED_LOG, /* Or missing, with clients files left. */
+    VSR_IO_STORE_DAMAGED_CLIENTS,
+    VSR_IO_STORE_DAMAGED_IMAGE /* As the application said. */
+};
+
+#define VSR_IO_STORE_ASIDE 8u
 
 struct vsr_io_store_status {
     uint64_t readable; /* Last packed transaction. */
-    uint64_t written;  /* Last transaction whose write completed. */
-    uint64_t durable;  /* Last transaction a SYNC acknowledged or recovery
-                          found. Replicated mode issues no SYNC, so it stays
-                          there (open/store-status-durable-replicated). */
+    uint64_t written;  /* Last transaction whose write completed. A failed
+                          flush takes it back to the last flushed one, until
+                          the rest is written again. */
+    uint64_t durable;  /* Last transaction that a SYNC acknowledged or
+                          recovery found; in replicated mode, the last one on
+                          media. */
     uint64_t log_begin;
     uint64_t log_end;
     uint64_t unwritten_bytes;
     uint64_t used_bytes;
     uint64_t capacity_bytes;
+    uint64_t room; /* The entries that the log still takes, as last reported to
+                      the core. 0 while the store opens, and while the log
+                      waits for a checkpoint to empty it, or, with `waiting`,
+                      for the disk too. UINT64_MAX, no limit, once the store has
+                      failed. */
     uint32_t live_segments;
     uint32_t entries;
     uint32_t clients;
-    int32_t error; /* Last errno from the store's I/O, or zero. */
+    int32_t error;    /* The errno that failed the store, negative, or zero. One
+                         that the store waits out isn't here. */
+    uint32_t refused; /* enum vsr_io_store_refusal */
+    uint32_t damaged; /* enum vsr_io_store_damage */
+    int32_t waiting;  /* errno of the failure that the store waits out, in an
+                         open or while it runs, positive, or zero. It stays
+                         until what failed succeeds. Of several, a write's or
+                         a flush's comes first, then a growth's, then a read's
+                         of the log, then that of the library's file of a
+                         snapshot, which the replica reads, writes or syncs. A
+                         STATUS op reports each change. */
+    uint32_t aside_files; /* Files set aside that the directory holds: those
+                             named `log.<suffix>` and `clients-<id>.<suffix>`,
+                             a suffix being 16 lowercase hexadecimal digits.
+                             As of the open's last listing of the directory. */
+    uint64_t aside[VSR_IO_STORE_ASIDE]; /* Their first distinct suffixes,
+                                           then zeros. */
 };
 
 struct vsr_io_replica_options {
     struct vsr_options core; /* Borrowed during attach; copied. */
     struct vsr_io_store_options store;
-    const char *path; /* Store directory; must exist. Copied by attach
-                         (1 to 4095 bytes). Opened relative to AT_FDCWD;
-                         a simulation maps that to the node's virtual
-                         root. */
+    const char *path; /* Store directory; must exist, its own name made
+                         durable by the caller (an fsync of its parent).
+                         Copied by attach (1 to 4095 bytes). Opened
+                         relative to AT_FDCWD; a simulation maps that to
+                         the node's virtual root. */
     uint32_t reserved;
 };
 
@@ -1019,8 +1260,11 @@ int vsr_io_replica_layout(const struct vsr_io *io,
  * Initializes the core in the metadata region, opens or creates the store
  * according to core.start_mode, and starts driving the instance on the next
  * poll. Returns OK, EINVAL (also for a cluster another attached replica
- * runs, or a closing engine), ELIMIT, EBUSY when limits.replicas is
- * reached, or a negative errno from registering the tail. The cluster's authorizations should be in
+ * runs, or a closing engine), ELIMIT (also when the pool does not hold a
+ * slab for each lease region of this replica and of the attached ones: see
+ * the sizing rules; nothing is registered then), EBUSY when limits.replicas
+ * is reached (checked before the pool), or a negative errno from
+ * registering the tail. The cluster's authorizations should be in
  * place first; peers that are not yet authorized are dialed once they are.
  * After a STOP event the replica refuses REQUEST, CLIENT_QUERY, READ and
  * CHECKPOINT with EINVAL and takes no more MESSAGEs or served files.
@@ -1032,12 +1276,17 @@ int vsr_io_attach(struct vsr_io *io,
                   struct vsr_io_replica **out);
 /* Only after the STATUS op reporting STOPPED, once the store's own
  * write-behind writes and flushes have completed and no op naming the
- * replica waits to be polled: closes the store (the next prepare empties
- * the file slots of its log and clients files) and releases the tail
- * registration. EBUSY otherwise; keep driving the loop. The regions are the
- * caller's again; vsr_io_replica_core still returns the core, for
- * vsr_deinit. */
+ * replica waits to be polled. A stopping replica doesn't sit out a disk that
+ * fails: it tries each failed operation once more at once, and if that fails
+ * too the store fails, which ends the wait with what is unwritten lost. An
+ * operation that the kernel never completes holds the detach. The detach
+ * closes the store (the next prepare empties the file slots of its directory,
+ * log and clients files) and releases the tail registration. EBUSY otherwise;
+ * keep driving the loop. The regions are the caller's again;
+ * vsr_io_replica_core still returns the core, for vsr_deinit. */
 int vsr_io_detach(struct vsr_io_replica *replica);
+/* The core's status says what the replica waits for (its `waiting`, enum
+ * vsr_waiting), the store's the errno it waits out (its `waiting`). */
 void vsr_io_replica_status(const struct vsr_io_replica *replica,
                            struct vsr_status *core,
                            struct vsr_io_store_status *store);
@@ -1057,7 +1306,14 @@ struct vsr_io_stats {
     uint32_t slabs_free;
     uint32_t closed; /* 1 once vsr_io_close has finished. */
     int32_t failure; /* Negative errno of a fatal executor error. */
-    uint32_t reserved;
+    /* Positive errno of an environment failure the engine waits out and
+     * retries after its backoff (an errno that is neither a shortage nor a
+     * programming error, such as EADDRINUSE), or 0: a listener's, lowest
+     * index first, else a failed clear of an engine file slot, else
+     * vsr_io_run's last refused submission. It stays until what failed
+     * succeeds. A shortage (ENOMEM, ENOBUFS, EAGAIN, EBUSY, EINTR, EMFILE,
+     * ENFILE) is retried too, and never shown. */
+    int32_t waiting;
     uint64_t bytes_sent;
     uint64_t bytes_received;
     uint64_t sends; /* Kernel send operations issued. */

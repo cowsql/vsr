@@ -81,13 +81,24 @@ static uint32_t reserve_left(const struct vsr_io_pool *pool)
                : 0;
 }
 
+/* The part of the leases' share no lease holds. A send can keep a slab HELD
+ * after its lease was released, so the count may pass the share. */
+static uint32_t lease_left(const struct vsr_io_pool *pool)
+{
+    return pool->lease_share > pool->lease_taken
+               ? pool->lease_share - pool->lease_taken
+               : 0;
+}
+
 /* Provision keeps this many slabs FREE: the part of the reserve internal
- * users do not hold plus the part of the caller's share the caller does not
- * hold (decisions/pool-shares). reserve < slabs and caller_slabs <= slabs <=
- * 32768, so the sum cannot wrap. */
+ * users do not hold, the part of the caller's share the caller does not
+ * hold and the part of the leases' share no lease holds
+ * (decisions/pool-shares, decisions/lease-slabs). Each is at most 32768, so
+ * the sum cannot wrap. */
 static uint32_t provision_floor(const struct vsr_io_pool *pool)
 {
-    return reserve_left(pool) + (pool->caller_slabs - pool->caller_taken);
+    return reserve_left(pool) + (pool->caller_slabs - pool->caller_taken) +
+           lease_left(pool);
 }
 
 uint32_t vsr_io_pool_floor(const struct vsr_io_pool *pool)
@@ -115,6 +126,14 @@ static void free_push(struct vsr_io_pool *pool, uint32_t id)
         POOL_ASSERT(pool->internal_taken > 0);
         slab->internal = 0;
         pool->internal_taken--;
+    }
+    if (slab->leased != 0) {
+        /* A KERNEL slab freed by its leaving the ring never counted. */
+        if (slab->state == VSR_IO_SLAB_HELD) {
+            POOL_ASSERT(pool->lease_taken > 0);
+            pool->lease_taken--;
+        }
+        slab->leased = 0;
     }
     slab->state = VSR_IO_SLAB_FREE;
     slab->consumed = 0;
@@ -217,17 +236,31 @@ uint32_t vsr_io_pool_acquire(struct vsr_io_pool *pool, bool caller)
     return id;
 }
 
-void vsr_io_pool_handoff(struct vsr_io_pool *pool, uint32_t id)
+void vsr_io_pool_lease(struct vsr_io_pool *pool, uint32_t id)
 {
     struct vsr_io_slab_entry *slab = entry(pool, id);
 
-    if (slab->internal == 0) {
-        return;
+    POOL_ASSERT(slab->state != VSR_IO_SLAB_FREE);
+    if (slab->internal != 0) {
+        POOL_ASSERT(slab->state == VSR_IO_SLAB_HELD);
+        POOL_ASSERT(pool->internal_taken > 0);
+        slab->internal = 0;
+        pool->internal_taken--;
     }
-    POOL_ASSERT(slab->state == VSR_IO_SLAB_HELD);
-    POOL_ASSERT(pool->internal_taken > 0);
-    slab->internal = 0;
-    pool->internal_taken--;
+    if (slab->leased == 0) {
+        slab->leased = 1;
+        if (slab->state == VSR_IO_SLAB_HELD) {
+            pool->lease_taken++;
+        }
+    }
+    update_pending(pool);
+}
+
+void vsr_io_pool_set_lease_share(struct vsr_io_pool *pool, uint32_t share)
+{
+    POOL_ASSERT((uint64_t)pool->reserve + pool->caller_slabs + share <=
+                pool->slabs);
+    pool->lease_share = share;
     update_pending(pool);
 }
 
@@ -298,6 +331,10 @@ static void leave_ring(struct vsr_io_pool *pool, uint32_t id)
         free_push(pool, id);
     } else {
         slab->state = VSR_IO_SLAB_HELD;
+        if (slab->leased != 0) {
+            pool->lease_taken++;
+            update_pending(pool);
+        }
     }
 }
 

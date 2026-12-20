@@ -6,6 +6,7 @@
 #include "io/uring.h"
 
 #include "checked.h"
+#include "io/errors.h"
 
 #include <endian.h>
 #include <errno.h>
@@ -77,6 +78,12 @@ ABI_AT(io_uring_probe_op, flags, 2);
 ABI_AT(io_uring_napi, opcode, 5);
 ABI_AT(io_uring_napi, op_param, 8);
 ABI_AT(io_uring_sync_cancel_reg, timeout, 16);
+/* GETDENTS hands getdents64's entries to the caller as they are. */
+ABI_AT(vsr_io_dirent, inode, 0);
+ABI_AT(vsr_io_dirent, position, 8);
+ABI_AT(vsr_io_dirent, length, 16);
+ABI_AT(vsr_io_dirent, type, 18);
+ABI_AT(vsr_io_dirent, name, 19);
 #undef ABI_AT
 _Static_assert(sizeof(struct io_uring_params) == 120 &&
                    sizeof(struct io_uring_getevents_arg) == 24 &&
@@ -983,7 +990,8 @@ int vsr_io_uring_translate(struct vsr_io_uring *uring,
                  record->offset);
         }
         break;
-    case VSR_IO_SQE_PROVIDE: /* The executor's own work, never an SQE. */
+    case VSR_IO_SQE_PROVIDE:  /* The executor's own work, */
+    case VSR_IO_SQE_GETDENTS: /* never an SQE. */
     default:
         rc = -EINVAL;
         break;
@@ -1004,14 +1012,15 @@ int vsr_io_uring_translate(struct vsr_io_uring *uring,
     return 0;
 }
 
-/* A record the translation rejected: a NOP completing with `error`, in the
- * record's place in its chain. */
-static void inject_failure(struct io_uring_sqe *sqe,
-                           const struct vsr_io_sqe *record, int error,
-                           bool link)
+/* A NOP completing with `result` in the record's place: a record the
+ * translation rejected, which fails its chain, or one the executor ran
+ * itself. */
+static void inject_result(struct io_uring_sqe *sqe,
+                          const struct vsr_io_sqe *record, int result,
+                          bool link)
 {
     memset(sqe, 0, sizeof(*sqe));
-    fill(sqe, IORING_OP_NOP, -1, NULL, (uint32_t)error, 0);
+    fill(sqe, IORING_OP_NOP, -1, NULL, (uint32_t)result, 0);
     sqe->nop_flags = IORING_NOP_INJECT_RESULT;
     sqe->user_data = record->user_data;
     if (link) {
@@ -1222,7 +1231,8 @@ static uint32_t uring_reap(void *ctx, struct vsr_io_cqe *cqes,
         do {
             rc = ring_enter(ring, 0, 0, IORING_ENTER_GETEVENTS, NULL, 0);
         } while (rc == -EINTR);
-        if (rc < 0 && rc != -EAGAIN && rc != -EBUSY) {
+        /* Only a programming errno is kept; the CQ is copied anyway. */
+        if (rc < 0 && vsr_io_errno_class(rc) == VSR_IO_ERRNO_PROGRAMMING) {
             uring->failure = rc;
         }
     }
@@ -1259,6 +1269,17 @@ static int fail(struct vsr_io_uring *uring, int error)
         uring->failure = error;
     }
     return uring->failure;
+}
+
+/* A ring error met while submitting or waiting: a programming errno is kept
+ * (invariant 10), any other is returned once and the next call tries
+ * again. */
+static int refuse(struct vsr_io_uring *uring, int error)
+{
+    if (vsr_io_errno_class(error) == VSR_IO_ERRNO_PROGRAMMING) {
+        return fail(uring, error);
+    }
+    return error;
 }
 
 /* Makes room for `count` SQEs, submitting what the SQ holds; under SQPOLL
@@ -1311,24 +1332,32 @@ static int arm_wake(struct vsr_io_uring *uring)
     return 0;
 }
 
-/* Records up to the first without LINK: one chain, placed in one submit. */
+/* Records up to the first without LINK: one chain, placed in one submit. It
+ * ends before a GETDENTS too, which is never part of one. */
 static uint32_t chain_length(const struct vsr_io_sqe *sqes, uint32_t count)
 {
     uint32_t n = 1;
 
-    while (n < count && (sqes[n - 1].flags & VSR_IO_SQE_LINK)) {
+    while (n < count && (sqes[n - 1].flags & VSR_IO_SQE_LINK) &&
+           sqes[n].opcode != VSR_IO_SQE_GETDENTS) {
         n++;
     }
     return n;
 }
 
-/* A PROVIDE record the executor runs itself: no flag, not chained to a
- * LINK record before it. Any other PROVIDE is translated, which refuses
- * it with -EINVAL. */
+/* What a record the executor runs itself must be: no flag, not chained to a
+ * LINK record before it. */
+static bool stands_alone(const struct vsr_io_sqe *sqes, uint32_t i)
+{
+    return sqes[i].flags == 0 &&
+           (i == 0 || (sqes[i - 1].flags & VSR_IO_SQE_LINK) == 0);
+}
+
+/* A PROVIDE record the executor runs itself. Any other PROVIDE is
+ * translated, which refuses it with -EINVAL. */
 static bool provide_valid(const struct vsr_io_sqe *sqes, uint32_t i)
 {
-    return sqes[i].opcode == VSR_IO_SQE_PROVIDE && sqes[i].flags == 0 &&
-           (i == 0 || (sqes[i - 1].flags & VSR_IO_SQE_LINK) == 0);
+    return sqes[i].opcode == VSR_IO_SQE_PROVIDE && stands_alone(sqes, i);
 }
 
 static int uring_provide(void *ctx, uint16_t group,
@@ -1336,7 +1365,9 @@ static int uring_provide(void *ctx, uint16_t group,
 
 /* PROVIDE records take effect before anything of the batch reaches the
  * kernel, so a receive armed in the same batch sees the buffers; a failed
- * one completes through an injected NOP carrying its errno. */
+ * one completes through an injected NOP carrying its errno. The room for
+ * those NOPs is made beforehand (first_room); only a batch it was capped for
+ * flushes here. */
 static int provide_records(struct vsr_io_uring *uring,
                            const struct vsr_io_sqe *sqes, uint32_t count)
 {
@@ -1354,64 +1385,151 @@ static int provide_records(struct vsr_io_uring *uring,
             if (space != 0) {
                 return space;
             }
-            inject_failure(ring_get_sqe(&uring->ring), &sqes[i], rc, false);
+            inject_result(ring_get_sqe(&uring->ring), &sqes[i], rc, false);
             uring->submitted++;
         }
     }
     return 0;
 }
 
+/* GETDENTS: opens the directory, reads entries from the position and closes
+ * it again. Returns their bytes, 0 at the end, or a negative errno. */
+static int list_directory(const struct vsr_io_sqe *record)
+{
+    /* The result is an int, and so is the kernel's own count of the room. */
+    unsigned length = record->length < INT_MAX ? record->length : INT_MAX;
+    long result;
+    int fd;
+
+    if (record->addr == NULL || record->addr2 == NULL) {
+        return -EFAULT;
+    }
+    fd = openat(record->fd, record->addr, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) {
+        return -errno;
+    }
+    result = lseek(fd, (off_t)record->offset, SEEK_SET);
+    if (result >= 0) {
+        result = syscall(SYS_getdents64, fd, record->addr2, length);
+    }
+    if (result < 0) {
+        result = -errno;
+    }
+    (void)close(fd);
+    return (int)result;
+}
+
+/* The room to make before any PROVIDE record runs: a NOP for each one, in
+ * case it fails, and the first chain (or GETDENTS) after them, so that a
+ * call that ran its PROVIDE records takes at least that chain. A chain
+ * longer than the SQ needs one entry at a time. Capped at the SQ. */
+static uint32_t first_room(const struct vsr_io_sqe *sqes, uint32_t count,
+                           uint32_t entries, uint32_t *provides)
+{
+    uint32_t room = 0;
+    bool first = true;
+
+    *provides = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t chain;
+
+        if (provide_valid(sqes, i)) {
+            (*provides)++;
+            room++;
+            continue;
+        }
+        if (!first) {
+            continue;
+        }
+        first = false;
+        chain = sqes[i].opcode == VSR_IO_SQE_GETDENTS
+                    ? 1
+                    : chain_length(sqes + i, count - i);
+        room += chain > entries ? 1 : chain;
+    }
+    return room < entries ? room : entries;
+}
+
+/* Places the batch in the SQ. On a ring error it returns the errno with
+ * *taken the records placed so far, which stay in the SQ for the next
+ * enter; a programming errno is kept (refuse). So is any error that would
+ * leave *taken inside a chain longer than the SQ, or at 0 once a PROVIDE
+ * record has run: only a batch that outsizes the SQ meets those. */
 static int submit_records(struct vsr_io_uring *uring,
-                          const struct vsr_io_sqe *sqes, uint32_t count)
+                          const struct vsr_io_sqe *sqes, uint32_t count,
+                          uint32_t *taken)
 {
     uint32_t entries = uring->ring.sq_entries;
+    uint32_t provides;
     uint32_t i = 0;
-    int provided = provide_records(uring, sqes, count);
+    int rc = ensure_space(uring, first_room(sqes, count, entries, &provides));
 
-    if (provided != 0) {
-        return provided;
+    if (rc != 0) {
+        return refuse(uring, rc); /* Nothing ran. */
+    }
+    rc = provide_records(uring, sqes, count);
+    if (rc != 0) {
+        return fail(uring, rc);
     }
     while (i < count) {
         uint32_t chain;
 
         if (provide_valid(sqes, i)) {
             i++;
+            *taken = i;
+            continue;
+        }
+        if (sqes[i].opcode == VSR_IO_SQE_GETDENTS) {
+            rc = ensure_space(uring, 1);
+            if (rc != 0) {
+                return i == 0 && provides > 0 ? fail(uring, rc)
+                                              : refuse(uring, rc);
+            }
+            inject_result(ring_get_sqe(&uring->ring), &sqes[i],
+                          stands_alone(sqes, i) ? list_directory(&sqes[i])
+                                                : -EINVAL,
+                          false);
+            uring->submitted++;
+            i++;
+            *taken = i;
             continue;
         }
         chain = chain_length(sqes + i, count - i);
         /* A chain longer than the SQ cannot be submitted as one: every
          * record of it fails alone. */
         bool too_long = chain > entries;
-        int rc;
 
         for (uint32_t j = 0; j < chain; ++j) {
             const struct vsr_io_sqe *record = &sqes[i + j];
             struct io_uring_sqe *sqe;
-            bool last = i + j + 1 == count;
+            bool last = j + 1 == chain;
 
             if (j == 0 || too_long) {
                 rc = ensure_space(uring, too_long ? 1 : chain);
                 if (rc != 0) {
-                    return rc;
+                    return j > 0 || (i == 0 && provides > 0)
+                               ? fail(uring, rc)
+                               : refuse(uring, rc);
                 }
             }
             sqe = ring_get_sqe(&uring->ring);
             if (too_long) {
-                inject_failure(sqe, record, -EINVAL, false);
+                inject_result(sqe, record, -EINVAL, false);
                 continue;
             }
             rc = vsr_io_uring_translate(uring, record, sqe);
             if (rc != 0) {
-                inject_failure(sqe, record, rc,
-                               (record->flags & VSR_IO_SQE_LINK) != 0);
+                inject_result(sqe, record, rc,
+                              (record->flags & VSR_IO_SQE_LINK) != 0);
             }
             if (last) {
-                /* A chain never spans batches. */
+                /* A chain spans neither batches nor a GETDENTS. */
                 sqe->flags = (uint8_t)(sqe->flags & ~IOSQE_IO_LINK);
             }
         }
         uring->submitted += chain;
         i += chain;
+        *taken = i;
     }
     return 0;
 }
@@ -1440,16 +1558,21 @@ static bool wake_pending(const struct vsr_io_uring *uring, uint32_t *scan)
 }
 
 static int uring_submit_and_wait(void *ctx, const struct vsr_io_sqe *sqes,
-                                 uint32_t count, uint32_t want,
+                                 uint32_t count, uint32_t *taken, uint32_t want,
                                  uint64_t min_wait_ns, uint64_t deadline_ns)
 {
     struct vsr_io_uring *uring = ctx;
     struct vsr_io_uring_ring *ring = &uring->ring;
     uint64_t start = monotonic_ns();
     uint64_t window_end;
+    uint32_t placed = 0;
     uint32_t scan;
     int rc;
 
+    if (taken == NULL) {
+        taken = &placed;
+    }
+    *taken = 0;
     if (uring->failure != 0) {
         return uring->failure;
     }
@@ -1465,18 +1588,20 @@ static int uring_submit_and_wait(void *ctx, const struct vsr_io_sqe *sqes,
     if (!uring->wake_armed) {
         rc = arm_wake(uring);
         if (rc != 0) {
-            return fail(uring, rc);
+            return refuse(uring, rc);
         }
     }
-    rc = submit_records(uring, sqes, count);
+    rc = submit_records(uring, sqes, count, taken);
     if (rc != 0) {
-        return fail(uring, rc);
+        return rc;
     }
-    /* Submit the rest and run deferred task work without waiting, so that
-     * completions already due are in the CQ before deciding to wait. */
+    /* Every record is in the SQ: from here on an error is returned with
+     * *taken == count. Submit the rest and run deferred task work without
+     * waiting, so that completions already due are in the CQ before
+     * deciding to wait. */
     rc = ring_submit(ring, true);
     if (rc < 0 && rc != -EAGAIN && rc != -EBUSY) {
-        return fail(uring, rc);
+        return refuse(uring, rc);
     }
 
     window_end = min_wait_ns > VSR_NO_DEADLINE - start ? VSR_NO_DEADLINE
@@ -1534,7 +1659,7 @@ static int uring_submit_and_wait(void *ctx, const struct vsr_io_sqe *sqes,
             return 0; /* Completions must be reaped first. */
         }
         if (rc < 0 && rc != -ETIME && rc != -EINTR) {
-            return fail(uring, rc);
+            return refuse(uring, rc);
         }
     }
 }

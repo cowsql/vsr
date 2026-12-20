@@ -3,6 +3,7 @@
 #include "io/engine.h"
 
 #include "checked.h"
+#include "io/errors.h"
 
 #include <stdalign.h>
 #include <stdbool.h>
@@ -28,13 +29,14 @@
  *   3. listen address copies [listen_count]
  *   4. slot table (vsr_io_slots_size)
  *   5. deadline set (vsr_io_deadlines_size): links + nodes + 4 * replicas
- *      + streams handles, dense per kind in enum vsr_io_deadline_kind
- *      order (decisions/deadline-tie-break)
+ *      + streams + listen_count + 1 handles, dense per kind in enum
+ *      vsr_io_deadline_kind order (decisions/deadline-tie-break)
  *   6. link tables (vsr_io_links_size)
  *   7. stream tables (vsr_io_streams_size)
  *   8. forwarded-op ring [limits.ops]
  *   9. replica table [limits.replicas]
- *  10. engine file-slot free list [limits.file_slots]
+ *  10. engine file-slot free list [limits.file_slots], then each slot's
+ *      part and clear mark [limits.file_slots] bytes
  *  11. vsr_io_run's scratch: records [batch], completions [batch], ops
  *      [ops], events [ops + events]
  *  12. the queued slot clears [file_slots] and the PROVIDE record's
@@ -106,6 +108,7 @@ struct engine_plan {
     size_t forwarded;
     size_t replicas;
     size_t file_slots;
+    size_t file_slot_marks;
     size_t run_sqes;
     size_t run_cqes;
     size_t run_ops;
@@ -141,9 +144,11 @@ static bool duration_valid(uint64_t ns)
 }
 
 /* Deadline handles per kind, in enum order (decisions/deadline-tie-break). */
-static uint32_t deadline_count(const struct vsr_io_limits *limits,
+static uint32_t deadline_count(const struct vsr_io_options *options,
                                uint16_t kind)
 {
+    const struct vsr_io_limits *limits = &options->limits;
+
     switch ((enum vsr_io_deadline_kind)kind) {
     case VSR_IO_DEADLINE_LINK:
         return limits->links;
@@ -156,18 +161,23 @@ static uint32_t deadline_count(const struct vsr_io_limits *limits,
         return limits->replicas;
     case VSR_IO_DEADLINE_STREAM:
         return limits->streams;
+    case VSR_IO_DEADLINE_LISTEN:
+        return options->listen_count;
+    case VSR_IO_DEADLINE_CLEAR:
+        return 1;
     case VSR_IO_DEADLINE_KINDS:
     default:
         return 0;
     }
 }
 
-static uint32_t deadline_base(const struct vsr_io_limits *limits, uint16_t kind)
+static uint32_t deadline_base(const struct vsr_io_options *options,
+                              uint16_t kind)
 {
     uint32_t base = 0;
 
     for (uint16_t k = 0; k < kind; ++k) {
-        base += deadline_count(limits, k);
+        base += deadline_count(options, k);
     }
     return base;
 }
@@ -189,6 +199,7 @@ static int check_options(const struct vsr_io_options *options)
         !duration_valid(options->connect_backoff_ns) ||
         !duration_valid(options->handshake_timeout_ns) ||
         options->handshake_timeout_ns == 0 ||
+        !duration_valid(options->dial_timeout_ns) ||
         !duration_valid(options->idle_timeout_ns) ||
         !duration_valid(options->wait_min_ns) ||
         options->send_coalesce_bytes == 0 || options->stream_chunk_bytes == 0 ||
@@ -219,12 +230,13 @@ static int check_options(const struct vsr_io_options *options)
     if (options->listen_count > VSR_IO_LISTENERS_MAX) {
         return VSR_ELIMIT;
     }
-    /* Minimum slabs: the reserve (links + streams * stream_window + 4 *
-     * replicas + 1), the ring's links + streams + 4 (a slab per link
-     * receiving, one per stream, four more) and caller_slabs, that is
-     * 2 * links + streams * (stream_window + 1) + 4 * replicas + 5 +
-     * caller_slabs (decisions/message-and-load-leases and
-     * decisions/pool-shares). */
+    /* Minimum slabs with no replica attached: the reserve (links + streams
+     * * stream_window + 4 * replicas + 1), the ring's links + streams + 4
+     * (a slab per link receiving, one per stream, four more) and
+     * caller_slabs, that is 2 * links + streams * (stream_window + 1) + 4 *
+     * replicas + 5 + caller_slabs (decisions/message-and-load-leases and
+     * decisions/pool-shares). Each attach adds its replica's lease regions
+     * (vsr_io_attach, decisions/lease-slabs). */
     if (!vsr_size_add(limits->stream_window, 1, &term) ||
         !vsr_size_mul(limits->streams, term, &term) ||
         !vsr_size_add(limits->links, term, &minimum) ||
@@ -243,8 +255,9 @@ static int check_options(const struct vsr_io_options *options)
         limits->slab_bytes) {
         return VSR_ELIMIT;
     }
-    /* File slots: listeners, links, one per stream, per replica the log
-     * and one transient clients file; the range must stay a descriptor. */
+    /* File slots: listeners, links, one per stream, and per replica the
+     * two its store sets aside for its directory and its log; the range
+     * must stay a descriptor. */
     if (!vsr_size_mul(limits->replicas, 2, &term) ||
         !vsr_size_add(term, options->listen_count, &minimum) ||
         !vsr_size_add(minimum, limits->links, &minimum) ||
@@ -291,10 +304,11 @@ static int engine_plan(const struct vsr_io_options *options,
     if (!vsr_size_mul(limits->slabs, limits->slab_bytes, &plan->payload)) {
         return VSR_ELIMIT;
     }
-    /* Deadline handles: links + nodes + 4 * replicas + streams. */
+    /* Deadline handles: links + nodes + 4 * replicas + streams +
+     * listen_count + 1. */
     capacity = 0;
     for (uint16_t kind = 0; kind < (uint16_t)VSR_IO_DEADLINE_KINDS; ++kind) {
-        if (!vsr_size_add(capacity, deadline_count(limits, kind), &capacity)) {
+        if (!vsr_size_add(capacity, deadline_count(options, kind), &capacity)) {
             return VSR_ELIMIT;
         }
     }
@@ -332,6 +346,8 @@ static int engine_plan(const struct vsr_io_options *options,
                &plan->replicas) ||
         !vsr_size_mul(limits->file_slots, sizeof(uint32_t), &bytes) ||
         !place(&offset, bytes, alignof(uint32_t), &plan->file_slots) ||
+        !place(&offset, limits->file_slots, alignof(uint8_t),
+               &plan->file_slot_marks) ||
         !vsr_size_mul(limits->batch, sizeof(struct vsr_io_sqe), &bytes) ||
         !place(&offset, bytes, alignof(struct vsr_io_sqe), &plan->run_sqes) ||
         !vsr_size_mul(limits->batch, sizeof(struct vsr_io_cqe), &bytes) ||
@@ -423,11 +439,12 @@ static bool misaligned(const void *pointer, size_t alignment)
  * replica's handles are base + index (decisions/deadline-tie-break). */
 static void bind_deadlines(struct vsr_io *io)
 {
-    const struct vsr_io_limits *limits = &io->options.limits;
+    const struct vsr_io_options *options = &io->options;
+    const struct vsr_io_limits *limits = &options->limits;
 
     for (uint16_t kind = 0; kind < (uint16_t)VSR_IO_DEADLINE_KINDS; ++kind) {
-        uint32_t base = deadline_base(limits, kind);
-        uint32_t count = deadline_count(limits, kind);
+        uint32_t base = deadline_base(options, kind);
+        uint32_t count = deadline_count(options, kind);
 
         for (uint32_t index = 0; index < count; ++index) {
             vsr_io_deadlines_bind(&io->deadlines, base + index, kind, index);
@@ -435,23 +452,27 @@ static void bind_deadlines(struct vsr_io *io)
     }
     for (uint32_t i = 0; i < io->links.links_count; ++i) {
         io->links.links[i].deadline =
-            deadline_base(limits, VSR_IO_DEADLINE_LINK) + i;
+            deadline_base(options, VSR_IO_DEADLINE_LINK) + i;
+    }
+    for (uint32_t i = 0; i < options->listen_count; ++i) {
+        io->links.listener_table[i].deadline =
+            deadline_base(options, VSR_IO_DEADLINE_LISTEN) + i;
     }
     for (uint32_t i = 0; i < io->streams.count; ++i) {
         io->streams.streams[i].deadline =
-            deadline_base(limits, VSR_IO_DEADLINE_STREAM) + i;
+            deadline_base(options, VSR_IO_DEADLINE_STREAM) + i;
     }
     for (uint32_t i = 0; i < limits->replicas; ++i) {
         struct vsr_io_replica *replica = &io->replicas[i];
 
         replica->deadline_core =
-            deadline_base(limits, VSR_IO_DEADLINE_CORE) + i;
+            deadline_base(options, VSR_IO_DEADLINE_CORE) + i;
         replica->deadline_flush =
-            deadline_base(limits, VSR_IO_DEADLINE_FLUSH) + i;
+            deadline_base(options, VSR_IO_DEADLINE_FLUSH) + i;
         replica->deadline_sync =
-            deadline_base(limits, VSR_IO_DEADLINE_SYNC) + i;
+            deadline_base(options, VSR_IO_DEADLINE_SYNC) + i;
         replica->deadline_capture =
-            deadline_base(limits, VSR_IO_DEADLINE_CAPTURE) + i;
+            deadline_base(options, VSR_IO_DEADLINE_CAPTURE) + i;
     }
 }
 
@@ -461,6 +482,48 @@ uint32_t vsr_io_engine_reserve(const struct vsr_io_limits *limits)
     return limits->links + limits->streams * limits->stream_window +
            ENGINE_RESERVE_PER_REPLICA * limits->replicas +
            ENGINE_RESERVE_REASSEMBLY;
+}
+
+/* The slabs the lease regions of the attached replicas may take: those above
+ * the reserve, the caller's share and the ring's least share, a slab per
+ * link receiving, one per stream and four more (decisions/lease-slabs).
+ * check_options bounded the sum of the four by limits->slabs. */
+uint32_t vsr_io_engine_lease_room(const struct vsr_io_limits *limits)
+{
+    return limits->slabs - vsr_io_engine_reserve(limits) -
+           limits->caller_slabs -
+           (limits->links + limits->streams + ENGINE_RING_MIN);
+}
+
+/* The lease regions of the replicas whose entry is not FREE: a STOPPED
+ * replica counts until it is detached. */
+uint64_t vsr_io_engine_lease_regions(const struct vsr_io *io)
+{
+    uint64_t regions = 0;
+
+    for (uint32_t i = 0; i < io->options.limits.replicas; ++i) {
+        const struct vsr_io_replica *replica = &io->replicas[i];
+
+        if (replica->state != VSR_IO_REPLICA_FREE) {
+            regions += replica->regions_count;
+        }
+    }
+    return regions;
+}
+
+/* While an entry is free, the leases' share is all the room there is, for a
+ * replica attached later to find its slabs FREE; once every entry is
+ * attached it is the regions of them all, and the rest goes to the ring. */
+void vsr_io_engine_lease_share(struct vsr_io *io)
+{
+    uint32_t room = vsr_io_engine_lease_room(&io->options.limits);
+    uint64_t regions = vsr_io_engine_lease_regions(io);
+
+    ENGINE_ASSERT(regions <= room);
+    vsr_io_pool_set_lease_share(&io->pool,
+                                io->replicas_count < io->options.limits.replicas
+                                    ? room
+                                    : (uint32_t)regions);
 }
 
 /* The generator (decisions/engine-entropy): xoshiro256**, seeded once from the
@@ -558,6 +621,9 @@ int vsr_io_init(const struct vsr_io_options *options,
     io = (struct vsr_io *)(void *)(base + plan.io);
     memset(io, 0, sizeof(*io));
     io->options = *options;
+    if (io->options.dial_timeout_ns == 0) {
+        io->options.dial_timeout_ns = options->handshake_timeout_ns;
+    }
     io->listen_copy = NULL;
     if (options->listen_count > 0) {
         io->listen_copy = (struct vsr_io_address *)(void *)(base + plan.listen);
@@ -591,9 +657,14 @@ int vsr_io_init(const struct vsr_io_options *options,
     }
     bind_deadlines(io);
     io->replicas_count = 0;
+    vsr_io_engine_lease_share(io);
     io->file_slot_next = options->file_slot_base;
     io->file_slots_free = (uint32_t *)(void *)(base + plan.file_slots);
     io->file_slots_free_count = 0;
+    io->file_slot_marks = base + plan.file_slot_marks;
+    memset(io->file_slot_marks, 0, options->limits.file_slots);
+    io->file_slots_stores = 0;
+    io->file_slots_others = 0;
     io->forwarded = (struct vsr_io_forwarded *)(void *)(base + plan.forwarded);
     io->forwarded_head = 0;
     io->forwarded_count = 0;
@@ -612,6 +683,10 @@ int vsr_io_init(const struct vsr_io_options *options,
     io->run_events_capacity = plan.run_events_count;
     io->clears = (uint32_t *)(void *)(base + plan.clears);
     io->clears_count = 0;
+    io->clears_retry = 0;
+    io->clears_failed = 0;
+    io->clears_attempts = 0;
+    io->clears_waiting = 0;
     io->provide_buffers = (struct vsr_io_buffer *)(void *)(base + plan.provide);
     random_seed(io);
     rc = register_pool(io);
@@ -623,14 +698,14 @@ int vsr_io_init(const struct vsr_io_options *options,
 }
 
 /* Closing completes once every slot is free, every link FREE, no stream
- * active and no slot clear queued (decisions/detach-and-close and
- * decisions/stream-early-ends);
+ * active and no slot clear queued or waiting for its retry
+ * (decisions/detach-and-close and decisions/stream-early-ends);
  * the loop re-checks after each completion batch, poll and prepare. */
 void vsr_io_engine_check_closed(struct vsr_io *io)
 {
     if (io->state != ENGINE_CLOSING ||
         io->slots.free_count != io->slots.count || io->streams.active != 0 ||
-        io->clears_count != 0) {
+        io->clears_count != 0 || io->clears_retry != 0) {
         return;
     }
     for (uint32_t i = 0; i < io->links.links_count; ++i) {
@@ -713,6 +788,50 @@ void vsr_io_get_stats(const struct vsr_io *io, struct vsr_io_stats *stats)
     stats->streams = io->streams.active;
     stats->slabs_free = io->pool.free_count;
     stats->closed = io->state == ENGINE_CLOSED ? 1 : 0;
+    stats->waiting = vsr_io_engine_waiting(io);
+}
+
+int32_t vsr_io_engine_waiting(const struct vsr_io *io)
+{
+    for (uint32_t i = 0; i < io->options.listen_count; ++i) {
+        if (io->links.listener_table[i].waiting != 0) {
+            return io->links.listener_table[i].waiting;
+        }
+    }
+    if (io->clears_waiting != 0) {
+        return io->clears_waiting;
+    }
+    return io->submit_waiting;
+}
+
+uint64_t vsr_io_engine_backoff(const struct vsr_io *io, uint32_t attempts)
+{
+    uint64_t delay = io->options.connect_backoff_ns;
+    uint32_t shift = attempts > 0 ? attempts - 1 : 0;
+
+    if (shift > VSR_IO_BACKOFF_MAX_SHIFT) {
+        shift = VSR_IO_BACKOFF_MAX_SHIFT;
+    }
+    if (delay > (VSR_NO_DEADLINE - 1) >> shift) {
+        return (VSR_NO_DEADLINE - 1) >> shift << shift;
+    }
+    return delay << shift;
+}
+
+/* The failed clears wait at the top of io->clears; the CLEAR deadline
+ * queues them again for the next prepare. Every slot is in at most one of
+ * the two lists, so they never overlap. */
+void vsr_io_engine_clears_deadline(struct vsr_io *io)
+{
+    uint32_t top = io->options.limits.file_slots;
+
+    while (io->clears_retry > 0) {
+        uint32_t file = io->clears[top - io->clears_retry];
+
+        io->clears_retry--;
+        io->clears[io->clears_count] = file;
+        io->clears_count++;
+    }
 }
 
 /* -------------------------------------------------------------------------
@@ -831,15 +950,12 @@ void vsr_io_engine_complete_later(struct vsr_io_replica *replica, uint64_t op,
 }
 
 /* Leases (docs/design/io/engine.md, "Leases"): an entry is a decode region
- * plus the slab reference or ring pin recorded for it, if any: an entry may
- * record neither (an empty or RECOVERY LOAD result, a snapshot checkpoint
- * copy). alloc records; the caller takes the reference (a MESSAGE retains its
- * receive slab, a cold LOAD hands over the slab it acquired) and the store
- * pins a hot LOAD's ring range. release drops any slab reference and frees
- * the region; a ring pin is the store's, released through
- * vsr_io_store_release by the routing before this call. */
-uint32_t vsr_io_lease_alloc(struct vsr_io_replica *replica, uint32_t slab,
-                            uint32_t pin)
+ * plus the slab reference recorded for it, if any: an entry may record none
+ * (an empty or RECOVERY LOAD result, a snapshot checkpoint copy). alloc
+ * records; the caller takes the reference (a MESSAGE retains its receive
+ * slab, a LOAD hands over the slab it acquired, a cold read's or a hot
+ * copy). release drops any slab reference and frees the region. */
+uint32_t vsr_io_lease_alloc(struct vsr_io_replica *replica, uint32_t slab)
 {
     if (replica->leases_free == 0) {
         return NONE;
@@ -852,15 +968,16 @@ uint32_t vsr_io_lease_alloc(struct vsr_io_replica *replica, uint32_t slab,
         }
         lease->state = LEASE_QUEUED;
         lease->slab = slab;
-        lease->pin = pin;
         lease->generation = (uint16_t)(lease->generation + 1u);
         lease->region.used = 0;
         replica->leases_free--;
         if (slab != NONE) {
-            /* The bytes are the lease's now (a cold LOAD result, a
-             * reassembled MESSAGE): the reserve is free again for the
-             * internal user that acquired the slab (decisions/pool-shares). */
-            vsr_io_pool_handoff(&replica->io->pool, slab);
+            /* The bytes are the lease's now (a LOAD result, a
+             * reassembled MESSAGE): the slab counts in the leases' share,
+             * and the reserve is free again for the internal user that
+             * acquired it, if any (decisions/pool-shares). A received
+             * MESSAGE's slab may still be KERNEL. */
+            vsr_io_pool_lease(&replica->io->pool, slab);
         }
         return i;
     }
@@ -913,10 +1030,18 @@ void vsr_io_lease_release(struct vsr_io_replica *replica, uint32_t lease)
         vsr_io_pool_release(&replica->io->pool, entry->slab);
     }
     entry->slab = NONE;
-    entry->pin = NONE;
     entry->region.used = 0;
     entry->state = LEASE_FREE;
     replica->leases_free++;
+}
+
+/* At most `events` MESSAGEs wait: a message the core has no room for may wait
+ * for a completion, whose own lease, reserved in the core, must find one of the
+ * other `input_leases` regions (decisions/message-and-load-leases). */
+bool vsr_io_engine_takes_message(const struct vsr_io_replica *replica)
+{
+    return replica->leases_free > 0 &&
+           replica->messages_count < replica->io->options.limits.events;
 }
 
 /* The replica is the one the link module resolved from the envelope's
@@ -934,10 +1059,10 @@ bool vsr_io_engine_deliver(struct vsr_io *io, struct vsr_io_replica *replica,
     uint32_t index;
     int rc;
 
-    if (replica->leases_free == 0) {
+    if (!vsr_io_engine_takes_message(replica)) {
         return false;
     }
-    index = vsr_io_lease_alloc(replica, slab, NONE);
+    index = vsr_io_lease_alloc(replica, slab);
     ENGINE_ASSERT(index != NONE);
     lease = &replica->leases[index];
     vsr_io_pool_retain(&io->pool, slab);
@@ -989,42 +1114,99 @@ struct vsr_io_replica *vsr_io_engine_replica(struct vsr_io *io,
 
 /* Engine file slots come from [file_slot_base, file_slot_base +
  * file_slots): freed slots are reused first, most recently freed first,
- * then the high-water mark advances. */
-uint32_t vsr_io_engine_slot_alloc(struct vsr_io *io)
+ * then the high-water mark advances. A slot's mark says which part holds
+ * it, from its allocation until it is back on the free list, and whether
+ * its last clear failed (engine.md, "Engine file slots"). */
+#define SLOT_PART_MASK 3u
+#define SLOT_PART_OTHERS 1u
+#define SLOT_PART_STORES 2u
+#define SLOT_CLEAR_FAILED 4u
+
+static uint8_t *slot_mark(struct vsr_io *io, uint32_t slot)
+{
+    ENGINE_ASSERT(slot >= io->options.file_slot_base &&
+                  slot < io->file_slot_next);
+    return &io->file_slot_marks[slot - io->options.file_slot_base];
+}
+
+static uint32_t slot_take(struct vsr_io *io, uint8_t part)
 {
     uint32_t end = io->options.file_slot_base + io->options.limits.file_slots;
+    uint32_t slot;
 
     if (io->file_slots_free_count > 0) {
         io->file_slots_free_count--;
-        return io->file_slots_free[io->file_slots_free_count];
+        slot = io->file_slots_free[io->file_slots_free_count];
+    } else if (io->file_slot_next < end) {
+        slot = io->file_slot_next++;
+    } else {
+        return NONE;
     }
-    if (io->file_slot_next < end) {
-        return io->file_slot_next++;
+    ENGINE_ASSERT(*slot_mark(io, slot) == 0);
+    *slot_mark(io, slot) = part;
+    if (part == SLOT_PART_STORES) {
+        io->file_slots_stores++;
+    } else {
+        io->file_slots_others++;
     }
-    return NONE;
+    return slot;
+}
+
+/* Every user but the stores' directory and log takes from what the stores'
+ * 2 * replicas leave (check_options keeps file_slots at least that). */
+uint32_t vsr_io_engine_slot_alloc(struct vsr_io *io)
+{
+    uint32_t rest =
+        io->options.limits.file_slots - 2 * io->options.limits.replicas;
+
+    if (io->file_slots_others >= rest) {
+        return NONE;
+    }
+    return slot_take(io, SLOT_PART_OTHERS);
+}
+
+uint32_t vsr_io_engine_store_slot_alloc(struct vsr_io *io)
+{
+    return slot_take(io, SLOT_PART_STORES);
 }
 
 void vsr_io_engine_slot_free(struct vsr_io *io, uint32_t slot)
 {
-    ENGINE_ASSERT(slot >= io->options.file_slot_base &&
-                  slot < io->file_slot_next);
+    uint8_t *mark = slot_mark(io, slot);
+
     ENGINE_ASSERT(io->file_slots_free_count < io->options.limits.file_slots);
+    if ((*mark & SLOT_PART_MASK) == SLOT_PART_STORES) {
+        ENGINE_ASSERT(io->file_slots_stores > 0);
+        io->file_slots_stores--;
+    } else {
+        ENGINE_ASSERT((*mark & SLOT_PART_MASK) == SLOT_PART_OTHERS &&
+                      io->file_slots_others > 0);
+        io->file_slots_others--;
+    }
+    *mark = 0;
     io->file_slots_free[io->file_slots_free_count] = slot;
     io->file_slots_free_count++;
 }
 
 void vsr_io_engine_slot_clear(struct vsr_io *io, uint32_t slot)
 {
-    ENGINE_ASSERT(slot >= io->options.file_slot_base &&
-                  slot < io->file_slot_next);
-    ENGINE_ASSERT(io->clears_count < io->options.limits.file_slots);
+    ENGINE_ASSERT((*slot_mark(io, slot) & SLOT_PART_MASK) != 0);
+    ENGINE_ASSERT(io->clears_count + io->clears_retry <
+                  io->options.limits.file_slots);
     io->clears[io->clears_count] = slot;
     io->clears_count++;
 }
 
 bool vsr_io_engine_slot_clearing(const struct vsr_io *io, uint32_t slot)
 {
+    uint32_t top = io->options.limits.file_slots;
+
     for (uint32_t i = 0; i < io->clears_count; ++i) {
+        if (io->clears[i] == slot) {
+            return true;
+        }
+    }
+    for (uint32_t i = top - io->clears_retry; i < top; ++i) {
         if (io->clears[i] == slot) {
             return true;
         }
@@ -1066,15 +1248,65 @@ void vsr_io_engine_prepare_files(struct vsr_io *io, struct vsr_io_sqe *sqes,
     }
 }
 
-/* Whatever the result, the slot holds no file the engine still wants: a
- * failed clear leaves at most a file a later install replaces. */
+/* A clear that failed waits for the engine's backoff and goes out again;
+ * the slot stays in its part, off the free list, until one succeeds
+ * (decisions/errno-classes). A FILES_UPDATE of one entry answers 1; 0 counts
+ * as -EINVAL. */
+static void clear_failed(struct vsr_io *io, uint32_t file, int32_t result)
+{
+    uint8_t *mark = slot_mark(io, file);
+    enum vsr_io_errno_class class = vsr_io_errno_class(result);
+    uint64_t when;
+
+    if (class == VSR_IO_ERRNO_PROGRAMMING) {
+        if (io->stats.failure == 0) {
+            io->stats.failure = result;
+        }
+        return; /* The engine stops; the slot is never handed out again. */
+    }
+    if ((*mark & SLOT_CLEAR_FAILED) == 0) {
+        *mark |= SLOT_CLEAR_FAILED;
+        io->clears_failed++;
+    }
+    if (class == VSR_IO_ERRNO_ENVIRONMENT) {
+        io->clears_waiting = -result;
+    }
+    ENGINE_ASSERT(io->clears_count + io->clears_retry <
+                  io->options.limits.file_slots);
+    io->clears_retry++;
+    io->clears[io->options.limits.file_slots - io->clears_retry] = file;
+    if (io->clears_retry > 1) {
+        return; /* The CLEAR deadline is armed already. */
+    }
+    io->clears_attempts++;
+    when = vsr_io_engine_backoff(io, io->clears_attempts);
+    when = io->now < VSR_NO_DEADLINE - 1 - when ? io->now + when
+                                                : VSR_NO_DEADLINE - 1;
+    vsr_io_deadlines_arm(&io->deadlines,
+                         deadline_base(&io->options, VSR_IO_DEADLINE_CLEAR),
+                         when);
+}
+
 void vsr_io_engine_files_complete(struct vsr_io *io, uint32_t slot,
                                   const struct vsr_io_cqe *cqe)
 {
     uint32_t file = io->slots.slots[slot].owner;
+    uint8_t *mark;
 
-    (void)cqe;
     vsr_io_slots_consumed(&io->slots, slot, false);
+    if (cqe->result < 1) {
+        clear_failed(io, file, cqe->result < 0 ? cqe->result : -EINVAL);
+        return;
+    }
+    mark = slot_mark(io, file);
+    if ((*mark & SLOT_CLEAR_FAILED) != 0) {
+        ENGINE_ASSERT(io->clears_failed > 0);
+        io->clears_failed--;
+        if (io->clears_failed == 0) {
+            io->clears_attempts = 0;
+            io->clears_waiting = 0;
+        }
+    }
     vsr_io_engine_slot_free(io, file);
 }
 

@@ -2,7 +2,7 @@
 
 Covers: `include/vsr-client.h`, `src/client/client.c`
 Contract: `include/vsr-client.h`; `docs/design/model.md` "Client and read semantics"; `docs/vsr-api.md` "Requests, replies, and reads"
-Tests: `tests/unit/client.c`
+Tests: `tests/unit/client.c`, `tests/fuzzy/iocluster.c`
 
 ## Purpose
 
@@ -223,11 +223,11 @@ request ID is the lane's incarnation and pending number. Otherwise:
 A `NOT_PRIMARY` is weighed against what the client knows
 (decisions/client-redirect-judgement). If, once weighed, the primary the
 client would hold is the attempt's own target in the attempt's routing
-epoch, the reply is a duplicate or comes from a primary not yet ready, and
-it is IGNORE: the attempt's deadline covers it. Otherwise the topology is
-adopted and the streak cleared; the lane then retries at the primary if
-one is known, and else waits `backoff_ns`, after which its retry goes to
-the next member.
+epoch, the reply is a duplicate or comes from a primary that isn't ready yet
+or has discarded the request's entry, and it is IGNORE: the attempt's
+deadline covers it. Otherwise the topology is adopted and the streak
+cleared; the lane then retries at the primary if one is known, and else
+waits `backoff_ns`, after which its retry goes to the next member.
 
 A `NEW_EPOCH` whose membership carries the attempt's own routing epoch is
 IGNORE: a replica in that epoch never answers the attempt with
@@ -423,7 +423,7 @@ greater of both. The read cursor is the client's own.
 
 ## Edges
 
-- **The core's client table ([core/replication.md](core/replication.md)
+- **The core's client table ([core/requests.md](core/requests.md)
   "Client routes").** The core deduplicates by incarnation and number,
   answers `BUSY` to a newer number while an older one is outstanding,
   `STALE_REQUEST` to an older number, `INVALID` to a retry whose type or
@@ -456,10 +456,11 @@ greater of both. The read cursor is the client's own.
 - **The codec ([io/codec.md](io/codec.md)).** The image checksum is
   `vsr_io_crc32c` from `src/io/crc32c.h` (decisions/client-open-and-counter).
 - **The simulation and the tests ([sim.md](sim.md),
-  [testing.md](testing.md)).** The simulation, the examples and every test
-  but `tests/unit/client.c` leave this module unused.
-  `tests/unit/client.c` drives it alone, with `tests/lib/check.h` and the
-  generator in `tests/lib/random.c`.
+  [testing.md](testing.md)).** The simulation leaves this module unused,
+  and so does every test but two. `tests/unit/client.c` drives it alone, with
+  `tests/lib/check.h` and the generator in `tests/lib/random.c`. The seeded
+  I/O scheduler, `tests/fuzzy/iocluster`, runs it in client programs against
+  real engines, under its flag 256 ([iocluster.md](iocluster.md) "Clients").
 
 ## Failure handling
 
@@ -531,6 +532,16 @@ contract:
   through export and import, and resolutions, checking lane states,
   numbers, targets, deadlines, `min_op` and the routing epoch after every
   step (invariants 1 to 11).
+
+`tests/fuzzy/iocluster`, under its flag 256, runs client programs on this module
+against a group of real engines that crash and lose messages: lanes, redirects,
+timeouts and backoff, export and import across program crashes, resumes and
+queries, and both kinds of read. Its I8 to I10 ([iocluster.md](iocluster.md)
+"Oracles") check that no lane fails, that a request resumed says the same again,
+that `min_op` bounds each causal read, and that what the programs observe is
+linearizable. With flag 32 the group changes its membership meanwhile: the module
+follows it by the replies alone as long as one member it knows is left, and is
+given a hint only when none is.
 
 `tests/integration/header.c` compiles `vsr-client.h` under the strict
 flags.

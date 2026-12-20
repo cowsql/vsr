@@ -81,6 +81,11 @@ void vsr_protocol_stop(struct vsr *v)
     (void)v;
 }
 
+void vsr_protocol_waiting(struct vsr *v)
+{
+    (void)v;
+}
+
 enum {
     MEMBERS = VSR_MAX_MEMBERS,
     BATCH = 4,
@@ -154,7 +159,7 @@ static void graph_init(struct graph *g)
         g->clients[i] = (struct vsr_client_record){
             {{9, i + 1}, i + 1}, 11 + i, {g->command, (int32_t)i, 0}};
     g->hard = (struct vsr_hard_state){
-        2, 2, 10, &g->epoch, VSR_HARD_NORMAL, VSR_MEMBER_FULL};
+        2, 2, 10, &g->epoch, VSR_HARD_NORMAL, VSR_MEMBER_FULL, 1, 0};
     g->identity = (struct vsr_store_identity){{1, 1}, 1, VSR_DURABLE, 0};
 }
 
@@ -486,7 +491,8 @@ static void store_changes(void)
             CHECK(hard != &g->hard && owned(op, hard));
             CHECK(hard->view == g->hard.view &&
                   hard->committed == g->hard.committed &&
-                  hard->state == g->hard.state && hard->role == g->hard.role);
+                  hard->state == g->hard.state && hard->role == g->hard.role &&
+                  hard->recovery_owed == 1 && hard->reserved == 0);
             check_epoch(op, hard->epoch, &g->epoch);
             break;
         }
@@ -581,11 +587,12 @@ static void send_messages(void)
         {VSR_MSG_PREPARE, &prepare},
         {VSR_MSG_PREPARE_OK, NULL},
         {VSR_MSG_COMMIT, NULL},
-        {VSR_MSG_START_VIEW_CHANGE, NULL},
-        {VSR_MSG_DO_VIEW_CHANGE, &state},
+        {VSR_MSG_START_VIEW_CHANGE, &nonce},
+        {VSR_MSG_DO_VIEW_CHANGE, &response},
         {VSR_MSG_START_VIEW, &state},
         {VSR_MSG_RECOVERY, &request},
         {VSR_MSG_RECOVERY_RESPONSE, &response},
+        {VSR_MSG_RECOVERY_RESPONSE, &request},
         {VSR_MSG_GET_STATE, &fetch},
         {VSR_MSG_NEW_STATE, &chunk},
         {VSR_MSG_GET_LOG, &fetch},
@@ -616,7 +623,6 @@ static void send_messages(void)
             check_entries(op, &p->batch, &prepare.batch);
             break;
         }
-        case VSR_MSG_DO_VIEW_CHANGE:
         case VSR_MSG_START_VIEW:
             check_log_state(op, m->body, &state);
             break;
@@ -625,8 +631,14 @@ static void send_messages(void)
             CHECK(vsr_nonce_equal(r->nonce, request.nonce) && r->state == NULL);
             break;
         }
+        case VSR_MSG_DO_VIEW_CHANGE:
         case VSR_MSG_RECOVERY_RESPONSE: {
             const struct vsr_recovery *r = m->body;
+            if (cases[i].body == &request) {
+                CHECK(vsr_nonce_equal(r->nonce, request.nonce));
+                CHECK(r->state == NULL);
+                break;
+            }
             CHECK(vsr_nonce_equal(r->nonce, response.nonce));
             CHECK(r->state != &state && owned(op, r->state));
             check_log_state(op, r->state, &state);
@@ -652,6 +664,7 @@ static void send_messages(void)
         case VSR_MSG_CHECKPOINT:
             check_checkpoint(op, m->body, &g->checkpoint);
             break;
+        case VSR_MSG_START_VIEW_CHANGE:
         case VSR_MSG_READ_PROBE:
         case VSR_MSG_READ_ACK:
             CHECK(vsr_nonce_equal(*(const struct vsr_nonce *)m->body, nonce));

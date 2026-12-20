@@ -21,6 +21,31 @@ The protocol foundation is Liskov and Cowling's
 Logical storage transactions, explicit ownership, bounded scheduling, and fresh
 quorum read barriers are library contracts.
 
+## Deliberate additions to the paper
+
+- **Votes confirmed in rounds.** A vote sent before a crash can arrive after
+  the sender has recovered and voted in a lower view. The new primary first
+  collects a quorum of calls, then challenges the callers to confirm their
+  votes in those same runs. This rules out a quorum assembled from votes of
+  runs that never overlapped (`decisions/votes-confirmed-in-rounds`).
+- **Quorum reads instead of leases.** For a linearizable read the primary gets
+  fresh confirmation from a quorum after admitting the read. It can establish
+  its authority without assuming bounded clock skew or relying on a lease.
+- **Views called by a quorum.** A member may call for a new view on timeout.
+  It won't time out *that round* into another view until a quorum has called
+  for it. An isolated member can't run up view numbers on its own and then
+  displace a healthy primary (`decisions/view-called-by-quorum`).
+- **Witnesses.** A witness votes without an application snapshot. It needs
+  checkpoint coverage from `f + 1` full members before trimming, so a copy
+  survives `f` failures. On recovery it needs evidence of the prefix from
+  `f + 1` full members including the primary, not a new round of checkpoint
+  advertisements that could wait on the witness itself. Promotion requires a
+  checkpoint reaching its retained log, so replay has no gap.
+- **Storage limits.** Admission is bounded by backed log space. Space reserved
+  to finish accepted work and publish checkpoints lets the store reclaim log
+  slots; moving a pinned tail preserves entries already acknowledged. A full
+  disk delays progress instead of weakening the storage requirement for a vote.
+
 ## Assumptions
 
 Replicas fail by crashing. Messages can be delayed, lost, duplicated, or
@@ -40,10 +65,9 @@ data. Timeouts affect progress, not safety. Progress requires an available
 quorum, an eligible full replica, communication and execution delays eventually
 within the configured timeouts, and continued service of time events and external
 operations. At most `f` members may have lost unrecovered safety state; successive
-restarts do not reset that failure budget. Known liveness defects are open
-records, among them
-[open/dead-backup-stops-apply](open/dead-backup-stops-apply.md): a
-primary stops applying, and so replying, while one backup's sends keep failing.
+restarts do not reset that failure budget. A member whose damaged log was set
+aside has lost it. Known liveness defects have open
+records in `docs/design/open/`.
 
 A configuration has `n >= 2f + 1` members and quorum size `n - f`. At least
 `f + 1` are full replicas; witnesses never lead or execute commands. Membership
@@ -103,7 +127,7 @@ Durability policy is fixed for the cluster:
 | Policy | Before relying on local safety state | After restart |
 | --- | --- | --- |
 | `VSR_DURABLE` | Store and synchronize the necessary state | Recover a complete durable prefix, rebuild application state, and resume the recorded protocol state |
-| `VSR_REPLICATED` | Keep state in the readable logical store; the core issues no `SYNC` or `SNAPSHOT_SYNC` | Obtain fresh recovery responses from a quorum of other replicas, including the primary of the highest reported view |
+| `VSR_REPLICATED` | Keep state in the readable logical store; the core issues no `SYNC` | Obtain fresh recovery responses from a quorum of other replicas, including the primary of the highest reported view |
 
 Every replica must use the same policy. The core checks only that a recovered
 store was written under the policy, cluster, and replica it starts with; a
@@ -113,7 +137,10 @@ whose store records an unfinished quorum recovery resumes that recovery.
 A recovering replica contributes no vote to its own recovery: it needs
 responses from `n - f` other members. Missing durable storage under
 `VSR_START_RECOVER` also requires quorum recovery, and the replica stays
-nonvoting until that recovery completes; corruption fences the replica.
+nonvoting until that recovery completes, also when it first has to wait for a
+group that names it. The io_uring host reports a damaged log as missing once
+it has set the log aside ([io/store-open.md](io/store-open.md)); storage that
+reports corruption to the core fences the replica.
 Neither case authorizes creation of a new cluster: `VSR_START_NEW` and
 `VSR_START_JOIN` require an empty store and fail with `VSR_FAILURE_IDENTITY`
 on an existing one. Replicated mode cannot recover from loss of all
@@ -138,15 +165,20 @@ Revision retention, logical log trimming, and physical snapshot deletion have
 separate lifetimes.
 
 A full checkpoint binds application state, completed client records, and epoch
-metadata to one operation boundary. Only a normal full replica captures one, on
-a `CHECKPOINT` hint or every `checkpoint_interval` applied operations. A capture
+metadata to one operation boundary. Only a full replica captures one: a normal
+one on a `CHECKPOINT` hint or every `checkpoint_interval` applied operations, and
+one in any state when its store has no room for another entry, or when a full member
+asks for its history and its newest checkpoint is older than the epoch's boundary
+(decisions/promoted-witness-waits-for-checkpoint). A capture
 that meets too few free resources is deferred until they return, and a failed
 capture is retried after `retry_ns`. Capture briefly fences application
 mutation; copying, transfer, and persistence proceed asynchronously afterwards.
-A checkpoint is published only after its contents are complete, and under
-`VSR_DURABLE` only after `SNAPSHOT_SYNC` succeeds. The log prefix it covers is
+A checkpoint is published or restored only after its contents are complete and
+`SNAPSHOT_SYNC` has succeeded, under both policies. The log prefix it covers is
 trimmed only after the publishing transaction is readable under
-`VSR_REPLICATED`, or synchronized under `VSR_DURABLE`.
+`VSR_REPLICATED`, or synchronized under `VSR_DURABLE`. The snapshot it replaces
+is deleted only once that transaction is on media, under both policies: until
+then a crash can bring back the older revision that names it.
 Installing a checkpoint selects a matching store base without weakening current
 view or epoch fences, then restores the application and replays its suffix.
 Restoration retains validated suffix entries by reference, so transaction size
@@ -175,7 +207,8 @@ of zero, or of an epoch before the current one, is ready at once. Readiness
 requires a new-group quorum and at least `f + 1` new full members with
 recoverable state through the boundary, or a later boundary committed in the
 new epoch. Removed replicas serve transfer until this condition holds, then
-become `RETIRED`. With witnesses, this conservative retention rule can delay
+become `RETIRED`. One that learns of its removal only from a still later epoch
+retires at once, since that handoff is over. With witnesses, this conservative retention rule can delay
 retirement while a full member is unavailable, even when normal commands can
 commit.
 `CHECK_EPOCH` has an immutable target independent of its routing epoch. Its
@@ -205,9 +238,9 @@ restart, and reconfiguration. Only the latest completed result per client must
 be retained, but it is retained for every incarnation ever seen: nothing
 retires one
 ([open/core-retire-client-incarnation](open/core-retire-client-incarnation.md)).
-The io_uring host therefore bounds distinct incarnations with a deployment-wide
-`max_clients`; a request from a new incarnation beyond it is left unconsumed
-with `VSR_ELIMIT` for the caller to answer `LIMIT`.
+A host therefore tells the core how many more its store takes, and the primary
+answers `LIMIT` to a new incarnation beyond that. The io_uring host counts
+against a deployment-wide `max_clients`.
 
 The primary answers a retry of the latest completed request with its cached
 result, and attaches a retry of a pending one to it. Older requests receive a
@@ -265,15 +298,17 @@ in `vsr_status.failure`:
   `FAILED`, `CANCELLED`, or an unexpected absence;
 - `VSR_FAILURE_APPLICATION` on any unsuccessful `APPLY` or `SNAPSHOT_INSTALL`,
   or an `APPLY` result that does not match its batch;
-- `VSR_FAILURE_SNAPSHOT` on any unsuccessful `SNAPSHOT_SYNC`, a `CORRUPT`
-  snapshot completion, or a snapshot that does not match its request;
+- `VSR_FAILURE_SNAPSHOT` on any unsuccessful `SNAPSHOT_SYNC` but `RETRY`, a
+  `CORRUPT` snapshot completion, or a snapshot that does not match its
+  request;
 - `VSR_FAILURE_IDENTITY`, `VSR_FAILURE_EXHAUSTED`, and
   `VSR_FAILURE_INVARIANT` for a mismatched store, an exhausted counter, and
   inconsistent protocol state.
 
 Other failures are retried or abandoned: a failed `SEND` retries protocol work,
 a failed `REPLY` or `READ_READY` abandons that route, a failed `CAPTURE` is
-retried, and a failed `FETCH` restarts discovery. A `FAILED` replica consumes
+retried, a failed `FETCH` restarts discovery, and a `SNAPSHOT_SYNC` that ends
+`RETRY` costs its snapshot, which is dropped and taken again. A `FAILED` replica consumes
 well-formed events without admitting work. STOP disables protocol activity and
 drains ownership; it does not promise commitment or persistence of pending
 requests. No instance memory is reclaimed before outstanding accesses end:

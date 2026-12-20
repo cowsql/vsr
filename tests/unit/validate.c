@@ -367,6 +367,7 @@ static void test_message_types(void)
     struct fixture f;
     struct vsr_message message;
     struct vsr_recovery recovery;
+    struct vsr_recovery vote;
     struct vsr_fetch fetch;
     struct vsr_state_chunk chunk;
     struct vsr_membership next;
@@ -374,6 +375,7 @@ static void test_message_types(void)
 
     setup(&f);
     recovery = (struct vsr_recovery){f.nonce, NULL};
+    vote = (struct vsr_recovery){f.nonce, &f.state};
     fetch =
         (struct vsr_fetch){.nonce = f.nonce, .max_bytes = 32, .max_entries = 4};
     chunk = (struct vsr_state_chunk){f.nonce, f.state, 1, 3};
@@ -391,6 +393,9 @@ static void test_message_types(void)
             message.number = 2;
             break;
         case VSR_MSG_DO_VIEW_CHANGE:
+            message.body = &vote;
+            message.number = 2;
+            break;
         case VSR_MSG_START_VIEW:
             message.body = &f.state;
             message.number = 2;
@@ -432,6 +437,7 @@ static void test_message_types(void)
         case VSR_MSG_CHECKPOINT:
             message.body = &f.checkpoint;
             break;
+        case VSR_MSG_START_VIEW_CHANGE:
         case VSR_MSG_READ_PROBE:
         case VSR_MSG_READ_ACK:
             message.body = &f.nonce;
@@ -451,6 +457,73 @@ static void test_message_types(void)
     }
     message.type = UINT32_MAX;
     message.view = 0;
+    CHECK(message_result(&f, &message) == VSR_EINVAL);
+}
+
+/* A START_VIEW_CHANGE always names a nonce, and a DO_VIEW_CHANGE always offers
+ * the log its number ends. */
+static void test_view_change_forms(void)
+{
+    struct fixture f;
+    struct vsr_message message;
+    struct vsr_nonce call;
+    struct vsr_recovery vote;
+
+    setup(&f);
+    call = f.nonce;
+    message = (struct vsr_message){.cluster = f.options.cluster,
+                                   .from = 2,
+                                   .view = 1,
+                                   .type = VSR_MSG_START_VIEW_CHANGE,
+                                   .body = &call};
+    CHECK(message_result(&f, &message) == VSR_OK);
+    message.number = 1;
+    CHECK(message_result(&f, &message) == VSR_EINVAL);
+    message.number = 0;
+    message.body = NULL;
+    CHECK(message_result(&f, &message) == VSR_EINVAL);
+    message.body = &call;
+    call.incarnation = (struct vsr_id){0};
+    CHECK(message_result(&f, &message) == VSR_EINVAL);
+    call = (struct vsr_nonce){f.nonce.incarnation, 0};
+    CHECK(message_result(&f, &message) == VSR_EINVAL);
+
+    vote = (struct vsr_recovery){f.nonce, &f.state};
+    message.type = VSR_MSG_DO_VIEW_CHANGE;
+    message.number = 2;
+    message.body = &vote;
+    CHECK(message_result(&f, &message) == VSR_OK);
+    message.number = 1;
+    CHECK(message_result(&f, &message) == VSR_EINVAL);
+    message.number = 0;
+    CHECK(message_result(&f, &message) == VSR_EINVAL);
+    /* Without a state, not even in the forms a RECOVERY_RESPONSE may have: its
+     * number is then the last op the sender has stored, zero or not. */
+    vote.state = NULL;
+    for (uint64_t number = 0; number <= 2; number += 2) {
+        message.number = number;
+        message.type = VSR_MSG_DO_VIEW_CHANGE;
+        CHECK(message_result(&f, &message) == VSR_EINVAL);
+        message.type = VSR_MSG_RECOVERY_RESPONSE;
+        CHECK(message_result(&f, &message) == VSR_OK);
+    }
+    message.number = UINT64_MAX;
+    CHECK(message_result(&f, &message) == VSR_EINVAL);
+    message.number = 2;
+    /* A RECOVERY tells nothing yet. */
+    message.type = VSR_MSG_RECOVERY;
+    CHECK(message_result(&f, &message) == VSR_EINVAL);
+    /* With a state, the number is the last op of the log it offers. */
+    vote.state = &f.state;
+    message.type = VSR_MSG_RECOVERY_RESPONSE;
+    CHECK(message_result(&f, &message) == VSR_OK);
+    message.number = 1;
+    CHECK(message_result(&f, &message) == VSR_EINVAL);
+    message.type = VSR_MSG_DO_VIEW_CHANGE;
+    message.number = 2;
+    vote.nonce.counter = 0;
+    CHECK(message_result(&f, &message) == VSR_EINVAL);
+    message.body = NULL;
     CHECK(message_result(&f, &message) == VSR_EINVAL);
 }
 
@@ -509,6 +582,21 @@ static void test_log_and_message_bounds(void)
     v = context(&f);
     f.recovered.hard.state = VSR_HARD_VIEW_CHANGE;
     CHECK(vsr_validate_recovered(&v, &f.recovered) == VSR_OK);
+    /* A recovery can be owed in any state; nothing but 0 and 1 says so. */
+    for (uint32_t state = 0; state <= VSR_HARD_RETIRED; state++) {
+        v = context(&f);
+        f.recovered.hard.state = state;
+        f.recovered.hard.recovery_owed = 1;
+        f.recovered.hard.last_normal_view = f.recovered.hard.view;
+        CHECK(vsr_validate_recovered(&v, &f.recovered) == VSR_OK);
+        CHECK(v.failure_code == VSR_FAILURE_NONE);
+        f.recovered.hard.recovery_owed = 2;
+        CHECK(vsr_validate_recovered(&v, &f.recovered) == VSR_EINVAL);
+        f.recovered.hard.recovery_owed = 0;
+        f.recovered.hard.reserved = 1;
+        CHECK(vsr_validate_recovered(&v, &f.recovered) == VSR_EINVAL);
+        f.recovered.hard.reserved = 0;
+    }
     f.recovered.sequence = UINT64_MAX;
     CHECK(vsr_validate_recovered(&v, &f.recovered) == VSR_EINVAL);
 
@@ -554,6 +642,10 @@ static void test_event_envelopes(void)
         {VSR_EVENT_TIME, 0, UINT64_MAX - 1, NULL, 0},
         {VSR_EVENT_CHECKPOINT, 0, 0, NULL, 0},
         {VSR_EVENT_STOP, 0, 0, NULL, 0},
+        {VSR_EVENT_ROOM, 0, 0, NULL, 0},
+        {VSR_EVENT_ROOM, 0, UINT64_MAX, NULL, 0},
+        {VSR_EVENT_CLIENT_ROOM, 0, 0, NULL, 0},
+        {VSR_EVENT_CLIENT_ROOM, 0, UINT64_MAX, NULL, 0},
     };
 
     setup(&f);
@@ -564,6 +656,10 @@ static void test_event_envelopes(void)
         CHECK(event_result(&f, &event, NULL, NULL) == VSR_EINVAL);
         event.lease = 0;
         event.status = VSR_IO_RETRY;
+        CHECK(event_result(&f, &event, NULL, NULL) == VSR_EINVAL);
+        event = valid[i];
+        event.data = &read;
+        event.lease = 1;
         CHECK(event_result(&f, &event, NULL, NULL) == VSR_EINVAL);
     }
     event = (struct vsr_event){VSR_EVENT_TIME, 0, UINT64_MAX, NULL, 0};
@@ -728,7 +824,7 @@ static void test_apply_snapshot_and_plain_completions(void)
 
     for (uint32_t type = VSR_OP_SEND; type < VSR_OP_RELEASE; ++type) {
         operation.type = type;
-        for (int32_t status = VSR_IO_RETRY; status <= VSR_IO_CANCELLED;
+        for (int32_t status = VSR_IO_RETRY; status <= VSR_IO_REFUSED;
              ++status) {
             event.status = status;
             event.data = NULL;
@@ -752,7 +848,7 @@ static void test_apply_snapshot_and_plain_completions(void)
     event.data = NULL;
     event.lease = 0;
     operation.type = VSR_OP_SEND;
-    event.status = VSR_IO_CANCELLED + 1;
+    event.status = VSR_IO_REFUSED + 1;
     CHECK(event_result(&f, &event, &operation, NULL) == VSR_EINVAL);
     event.status = -1;
     CHECK(event_result(&f, &event, &operation, NULL) == VSR_EINVAL);
@@ -774,29 +870,30 @@ static void test_transferring_metadata_precedes_history(void)
     struct vsr_epoch epoch = {&next, &f.membership, 9, VSR_EPOCH_TRANSFERRING,
                               0};
     f.recovered.hard.epoch = &epoch;
-    const uint32_t allowed[] = {VSR_HARD_RECOVERING, VSR_HARD_TRANSITIONING};
+    const uint32_t allowed[] = {VSR_HARD_RECOVERING, VSR_HARD_TRANSITIONING,
+                                VSR_HARD_RETIRED};
     for (size_t i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++) {
         struct vsr_validation validation = context(&f);
         f.recovered.hard.state = allowed[i];
         CHECK(vsr_validate_recovered(&validation, &f.recovered) == VSR_OK);
         CHECK(validation.failure_code == VSR_FAILURE_NONE);
     }
-    const uint32_t denied[] = {VSR_HARD_NORMAL, VSR_HARD_VIEW_CHANGE,
-                               VSR_HARD_RETIRED};
+    const uint32_t denied[] = {VSR_HARD_NORMAL, VSR_HARD_VIEW_CHANGE};
     for (size_t i = 0; i < sizeof(denied) / sizeof(denied[0]); i++) {
         struct vsr_validation validation = context(&f);
         f.recovered.hard.state = denied[i];
         CHECK(vsr_validate_recovered(&validation, &f.recovered) == VSR_OK);
         CHECK(validation.failure_code == VSR_FAILURE_STORAGE);
     }
-    f.recovered.hard.state = VSR_HARD_RECOVERING;
     const uint32_t phases[] = {VSR_EPOCH_INSTALLED, VSR_EPOCH_STEADY};
-    for (size_t i = 0; i < sizeof(phases) / sizeof(phases[0]); i++) {
-        struct vsr_validation validation = context(&f);
-        epoch.phase = phases[i];
-        CHECK(vsr_validate_recovered(&validation, &f.recovered) == VSR_OK);
-        CHECK(validation.failure_code == VSR_FAILURE_STORAGE);
-    }
+    for (size_t i = 0; i < sizeof(phases) / sizeof(phases[0]); i++)
+        for (size_t j = 0; j < sizeof(allowed) / sizeof(allowed[0]); j++) {
+            struct vsr_validation validation = context(&f);
+            epoch.phase = phases[i];
+            f.recovered.hard.state = allowed[j];
+            CHECK(vsr_validate_recovered(&validation, &f.recovered) == VSR_OK);
+            CHECK(validation.failure_code == VSR_FAILURE_STORAGE);
+        }
     epoch.phase = VSR_EPOCH_TRANSFERRING;
     f.state.epoch = &epoch;
     struct vsr_message message = {.cluster = f.options.cluster,
@@ -816,6 +913,7 @@ int main(void)
     test_caps();
     test_blobs_requests_and_overlap();
     test_message_types();
+    test_view_change_forms();
     test_log_and_message_bounds();
     test_event_envelopes();
     test_load_completions();

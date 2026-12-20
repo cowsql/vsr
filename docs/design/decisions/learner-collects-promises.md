@@ -8,9 +8,13 @@ it collects the same distinct EPOCH_STARTED promises a member needs:
 them with START_EPOCH. A current member that has already promised answers
 it with a unicast EPOCH_STARTED. The member keeps one learner reply slot
 (`learner` in `struct vsr_epochs`), and the learner retransmits START_EPOCH
-until it is `STEADY`. At `STEADY` the learner persists
+until it is `STEADY`. A member that has moved on to a later epoch answers it with
+NEW_EPOCH, and the learner follows (decisions/left-out-member-retires). At `STEADY` the learner persists
 `VSR_HARD_RECOVERING` and returns to `WARMING`, never `RETIRED`. A later
-RECONFIGURE admits it like a learner that joined at epoch 0.
+RECONFIGURE admits it like a learner that joined at epoch 0. If it owed a
+quorum recovery, collecting these promises does not clear the debt; it recovers
+as a member after admission to a group that tolerates a fault
+(decisions/lost-learner-recovers-by-quorum).
 
 Why:
 
@@ -28,8 +32,7 @@ Why:
   would leave a tombstone that stops its later admission.
 
 The contract states this in docs/protocol.md "Epoch handoff and
-witnesses" and docs/vsr-api.md "Log and checkpoint transfer". The code's
-comments in `src/epochs.c` (`vsr_epochs_event`, `send_announcements`,
+witnesses". The code's comments in `src/epochs.c` (`vsr_epochs_event`, `send_announcements`,
 `persist_phase`) give the same reasons.
 
 Rejected:

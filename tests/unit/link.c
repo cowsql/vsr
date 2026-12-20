@@ -43,6 +43,11 @@
  *   world.hold_notifs         NOTIFs are queued until released
  *   world.short_send          sends complete with at most this many bytes
  *   world.reject_send         the next zero-copy sends fail at translation
+ *   world.hold_connects       CONNECTs stay in flight, as to a host that
+ *                             drops SYNs, until connect_release or a CANCEL
+ *   world.dial_timeout        options.dial_timeout_ns of the next engine_open
+ *   world.fail_opcode/_count/_result  the next records of an opcode fail
+ *                             at once with that result, doing nothing
  *   engine_connect(e, to)     an engine-owned raw socket to a listener
  *   link_reset(e, link)       the connection of a link is reset
  */
@@ -98,6 +103,9 @@ struct sock {
     uint32_t recv_len;
     bool accept_armed;
     uint64_t accept_ud;
+    bool connect_armed; /* A held CONNECT (world.hold_connects). */
+    uint64_t connect_ud;
+    struct vsr_io_address connect_to;
     uint32_t backlog[8];
     uint32_t backlog_count;
 };
@@ -146,8 +154,13 @@ struct world {
     bool hold_notifs;
     uint32_t short_send;
     uint32_t reject_send; /* Zero-copy sends to refuse with -EINVAL. */
-    uint32_t link_queue;  /* limits.link_queue of the next engine_open. */
-    uint32_t slab_bytes;  /* limits.slab_bytes of the next engine_open. */
+    uint8_t fail_opcode;  /* The next fail_count records of this opcode */
+    uint32_t fail_count;  /* complete fail_result at once, doing nothing. */
+    int32_t fail_result;
+    bool hold_connects;    /* CONNECTs stay in flight. */
+    uint64_t dial_timeout; /* options.dial_timeout_ns of the next open. */
+    uint32_t link_queue;   /* limits.link_queue of the next engine_open. */
+    uint32_t slab_bytes;   /* limits.slab_bytes of the next engine_open. */
     struct vsr_io_cqe held[CQ_CAP]; /* NOTIFs held back, with the engine. */
     uint32_t held_engine[CQ_CAP];
     uint32_t held_count;
@@ -223,9 +236,20 @@ static void sock_drop(uint32_t index)
     struct sock *sock = &world.socks[index];
 
     if (sock->raw_fd >= 0 || sock->slot >= 0 || sock->recv_armed ||
-        sock->accept_armed) {
+        sock->accept_armed || sock->connect_armed) {
         return;
     }
+    /* A closed listener resets the connections still queued on it. */
+    for (uint32_t i = 0; i < sock->backlog_count; ++i) {
+        struct sock *child = &world.socks[sock->backlog[i]];
+
+        if (child->peer != NONE) {
+            world.socks[child->peer].peer_closed = true;
+            world.socks[child->peer].peer = NONE;
+        }
+        child->used = false;
+    }
+    sock->backlog_count = 0;
     if (sock->peer != NONE) {
         struct sock *peer = &world.socks[sock->peer];
 
@@ -298,12 +322,14 @@ static void fake_random(void *ctx, void *bytes, size_t size)
 }
 
 static int fake_submit_and_wait(void *ctx, const struct vsr_io_sqe *sqes,
-                                uint32_t count, uint32_t want,
+                                uint32_t count, uint32_t *taken, uint32_t want,
                                 uint64_t min_wait_ns, uint64_t deadline_ns)
 {
     (void)ctx;
     (void)sqes;
-    (void)count;
+    if (taken != NULL) {
+        *taken = count; /* Takes every record. */
+    }
     (void)want;
     (void)min_wait_ns;
     (void)deadline_ns;
@@ -494,21 +520,23 @@ static uint32_t find_listener(const struct vsr_io_address *address)
     return NONE;
 }
 
-/* Hands queued connections of a listener to its armed ACCEPT. */
+/* Hands the first queued connection of a listener to its armed ACCEPT,
+ * which it ends (a single-shot accept). */
 static void listener_deliver(struct engine *e, uint32_t index)
 {
     struct sock *listener = &world.socks[index];
+    uint32_t child;
 
-    while (listener->accept_armed && listener->backlog_count > 0) {
-        uint32_t child = listener->backlog[0];
-
-        memmove(listener->backlog, listener->backlog + 1,
-                (listener->backlog_count - 1) * sizeof(listener->backlog[0]));
-        listener->backlog_count--;
-        world.socks[child].raw_fd = fd_alloc();
-        complete(e, listener->accept_ud, world.socks[child].raw_fd,
-                 VSR_IO_CQE_MORE, 0);
+    if (!listener->accept_armed || listener->backlog_count == 0) {
+        return;
     }
+    child = listener->backlog[0];
+    memmove(listener->backlog, listener->backlog + 1,
+            (listener->backlog_count - 1) * sizeof(listener->backlog[0]));
+    listener->backlog_count--;
+    listener->accept_armed = false;
+    world.socks[child].raw_fd = fd_alloc();
+    complete(e, listener->accept_ud, world.socks[child].raw_fd, 0, 0);
 }
 
 /* Connects a fresh socket to a listener: the child is queued at the
@@ -532,6 +560,24 @@ static uint32_t world_connect(uint32_t client, const struct vsr_io_address *to)
     return child;
 }
 
+/* The engine's held CONNECTs complete now: connected, or refused when no
+ * listener is bound at their address. */
+static void connect_release(struct engine *e)
+{
+    for (uint32_t i = 0; i < SOCKETS; ++i) {
+        struct sock *sock = &world.socks[i];
+
+        if (!sock->used || sock->owner != e->index || !sock->connect_armed) {
+            continue;
+        }
+        sock->connect_armed = false;
+        complete(e, sock->connect_ud,
+                 world_connect(i, &sock->connect_to) == NONE ? -ECONNREFUSED
+                                                             : 0,
+                 0, 0);
+    }
+}
+
 static void cancel_record(struct engine *e, uint64_t user_data, int *result)
 {
     for (uint32_t i = 0; i < SOCKETS; ++i) {
@@ -549,6 +595,13 @@ static void cancel_record(struct engine *e, uint64_t user_data, int *result)
         }
         if (sock->accept_armed && sock->accept_ud == user_data) {
             sock->accept_armed = false;
+            complete(e, user_data, -ECANCELED, 0, 0);
+            sock_drop(i);
+            *result = 0;
+            return;
+        }
+        if (sock->connect_armed && sock->connect_ud == user_data) {
+            sock->connect_armed = false;
             complete(e, user_data, -ECANCELED, 0, 0);
             sock_drop(i);
             *result = 0;
@@ -574,6 +627,12 @@ static void execute(struct engine *e, const struct vsr_io_sqe *sqe,
         if (!linked) {
             *chain_failed = false;
         }
+        return;
+    }
+    if (world.fail_count > 0 && sqe->opcode == world.fail_opcode) {
+        world.fail_count--;
+        *chain_failed = linked;
+        complete(e, sqe->user_data, world.fail_result, 0, 0);
         return;
     }
     switch (sqe->opcode) {
@@ -607,9 +666,10 @@ static void execute(struct engine *e, const struct vsr_io_sqe *sqe,
     case VSR_IO_SQE_ACCEPT:
         index = record_sock(e, sqe);
         CHECK(index != NONE && world.socks[index].listening);
-        CHECK(sqe->op_flags == VSR_IO_ACCEPT_MULTISHOT);
+        CHECK(sqe->op_flags == 0); /* Single-shot. */
         CHECK((sqe->flags & VSR_IO_SQE_DIRECT) == 0);
         sock = &world.socks[index];
+        CHECK(!sock->accept_armed); /* One ACCEPT at a time. */
         sock->accept_armed = true;
         sock->accept_ud = sqe->user_data;
         listener_deliver(e, index);
@@ -622,6 +682,13 @@ static void execute(struct engine *e, const struct vsr_io_sqe *sqe,
         memset(&to, 0, sizeof(to));
         to.length = sqe->length;
         memcpy(&to.sockaddr, sqe->addr, sqe->length);
+        if (world.hold_connects) {
+            sock = &world.socks[index];
+            sock->connect_armed = true;
+            sock->connect_ud = sqe->user_data;
+            sock->connect_to = to;
+            return;
+        }
         if (world_connect(index, &to) == NONE) {
             result = -ECONNREFUSED;
         }
@@ -917,6 +984,7 @@ static struct vsr_io_options engine_options(struct engine *e, uint64_t node,
     options.nodelay = 1;
     options.connect_backoff_ns = BACKOFF_NS;
     options.handshake_timeout_ns = HANDSHAKE_NS;
+    options.dial_timeout_ns = world.dial_timeout;
     options.idle_timeout_ns = IDLE_NS;
     options.send_coalesce_bytes = 65536;
     options.zero_copy_bytes = 4096;
@@ -971,6 +1039,7 @@ static void engine_forget(struct engine *e)
             sock->slot = -1;
             sock->recv_armed = false;
             sock->accept_armed = false;
+            sock->connect_armed = false;
             sock->listening = false;
             sock_drop(i);
         }
@@ -1045,21 +1114,13 @@ static uint32_t forwarded_count(const struct engine *e, uint32_t kind)
     return count;
 }
 
-/* One loop iteration, as the engine's loop runs it for the link module. */
-static void engine_step(struct engine *e)
+/* The completions queued for e, handed to the engine's modules. */
+static void engine_complete(struct engine *e)
 {
     struct vsr_io *io = e->io;
     struct vsr_io_cqe cq[CQ_CAP];
     uint32_t cq_count = e->cq_count;
-    struct vsr_io_sqe sqes[SQ_CAP];
-    struct vsr_io_buffer buffers[SLABS];
-    uint32_t count = 0;
-    uint16_t kind;
-    uint32_t index;
-    bool chain_failed = false;
 
-    e->records = 0;
-    e->deliveries = 0;
     memcpy(cq, e->cq, cq_count * sizeof(cq[0]));
     e->cq_count = 0;
     for (uint32_t i = 0; i < cq_count; ++i) {
@@ -1074,8 +1135,25 @@ static void engine_step(struct engine *e)
             vsr_io_links_complete(io, slot, &cq[i]);
         }
     }
+}
+
+/* One loop iteration, as the engine's loop runs it for the link module. */
+static void engine_step(struct engine *e)
+{
+    struct vsr_io *io = e->io;
+    struct vsr_io_sqe sqes[SQ_CAP];
+    struct vsr_io_buffer buffers[SLABS];
+    uint32_t count = 0;
+    uint16_t kind;
+    uint32_t index;
+    bool chain_failed = false;
+
+    e->records = 0;
+    e->deliveries = 0;
+    engine_complete(e);
     while (vsr_io_deadlines_pop(&io->deadlines, world.now, &kind, &index)) {
-        CHECK(kind == VSR_IO_DEADLINE_LINK || kind == VSR_IO_DEADLINE_DIAL);
+        CHECK(kind == VSR_IO_DEADLINE_LINK || kind == VSR_IO_DEADLINE_DIAL ||
+              kind == VSR_IO_DEADLINE_LISTEN);
         vsr_io_links_deadline(io, kind, index, world.now);
     }
     vsr_io_links_poll(io, world.now);
@@ -1681,7 +1759,9 @@ static void test_handshake(uint32_t slice_max)
     CHECK(a->log[2].opcode == VSR_IO_SQE_LISTEN);
     CHECK(a->log[3].opcode == VSR_IO_SQE_ACCEPT);
     CHECK(a->log[3].flags == VSR_IO_SQE_FIXED_FILE);
-    CHECK(a->io->links.listener_table[0].state == VSR_IO_LISTENER_ACTIVE);
+    CHECK(a->log[3].op_flags == 0);
+    /* The setup lasts until its ACCEPT completes. */
+    CHECK(a->io->links.listener_table[0].state == VSR_IO_LISTENER_STARTING);
     CHECK(a->io->links.listeners == 1);
     CHECK(node_state(a, 2) == VSR_IO_NODE_UNLINKED);
     /* Authorizing dials: A connects to B, the dialer's preamble and HELLO
@@ -1903,7 +1983,7 @@ static void test_refusals(void)
     n = put_preamble(bytes);
     n += put_hello(bytes + n, VSR_IO_HANDSHAKE_TRUSTED, VSR_IO_PURPOSE_PEER, 2,
                    1);
-    vsr_io_put_u32(bytes + 8 + 4, 2u | (VSR_IO_FRAME_HELLO << 16));
+    vsr_io_put_u32(bytes + 8 + 4, 1u | (VSR_IO_FRAME_HELLO << 16));
     vsr_io_put_u32(bytes + 8 + 16, vsr_io_crc32c(0, bytes + 8, 16));
     refuse(a, bytes, n, rejected++, -EBADMSG);
     n = put_preamble(bytes);
@@ -2368,8 +2448,9 @@ static void test_adopt_and_close(void)
     check_quiet(a);
     CHECK(a->io->links.nodes[0].last_error == -EBADF);
     peer_close(peer);
-    /* Link table exhaustion: adopt is ELIMIT; an accepted connection with
-     * no free link is closed again. */
+    /* Link table exhaustion: adopt is ELIMIT; no ACCEPT is armed, so a new
+     * connection waits in the listener's backlog
+     * (decisions/one-accept-at-a-time). */
     {
         uint32_t peers[LINKS + 1];
 
@@ -2381,17 +2462,19 @@ static void test_adopt_and_close(void)
         CHECK(vsr_io_links_adopt(a->io, 900, 2, 0) == VSR_ELIMIT);
         peers[LINKS] = peer_connect(a);
         world_settle();
-        CHECK(peer_eof(peers[LINKS]));
+        CHECK(!peer_eof(peers[LINKS]));
+        CHECK(world.socks[find_listener(&a->listen)].backlog_count == 1);
         CHECK(a->io->links.orphans_count == 0);
         for (uint32_t i = 0; i < LINKS; ++i) {
             CHECK(!peer_eof(peers[i]));
         }
-        /* Shutdown: the listener is cancelled and closed, every link is
-         * torn down, every peer reads EOF, every slot is free. */
+        /* Shutdown: the listener, with no ACCEPT to cancel, is closed and
+         * resets its queued connection; every link is torn down, every
+         * peer reads EOF, every slot is free. */
         log_clear(a);
         vsr_io_links_shutdown(a->io);
         world_settle();
-        CHECK(log_count(a, VSR_IO_SQE_CANCEL) == LINKS + 1);
+        CHECK(log_count(a, VSR_IO_SQE_CANCEL) == LINKS);
         CHECK(log_count(a, VSR_IO_SQE_CLOSE) == LINKS + 1);
         for (uint32_t i = 0; i <= LINKS; ++i) {
             CHECK(peer_eof(peers[i]));
@@ -2408,52 +2491,492 @@ static void test_adopt_and_close(void)
     engine_forget(a);
 }
 
-/* Listener failures are fatal (decisions/executor-contract-conformance); a
- * terminated accept is re-armed; -ENOBUFS pauses a receive until the pool
- * provides again. */
-static void test_listener_and_pressure(void)
+/* -------------------------------------------------------------------------
+ * Listeners (decisions/one-accept-at-a-time)
+ * ---------------------------------------------------------------------- */
+
+static const struct vsr_io_listener *listener_of(const struct engine *e)
+{
+    return &e->io->links.listener_table[0];
+}
+
+static int32_t waiting_of(const struct engine *e)
+{
+    struct vsr_io_stats stats;
+
+    vsr_io_get_stats(e->io, &stats);
+    return stats.waiting;
+}
+
+/* e's listening socket in the world, or NULL. */
+static struct sock *listening_sock(const struct engine *e)
+{
+    uint32_t index = find_listener(&e->listen);
+
+    return index == NONE ? NULL : &world.socks[index];
+}
+
+/* The listener's retry goes out `ns` from now, not a nanosecond before:
+ * one `opcode` record then. */
+static void expect_retry(struct engine *e, uint64_t ns, uint8_t opcode)
+{
+    log_clear(e);
+    world_advance(ns - 1);
+    world_settle();
+    CHECK(log_count(e, opcode) == 0);
+    CHECK(listener_of(e)->state == VSR_IO_LISTENER_WAITING);
+    world_advance(1);
+    world_settle();
+    CHECK(log_count(e, opcode) == 1);
+}
+
+/* The listener's armed ACCEPT completes now with `result`. */
+static void accept_fail(struct engine *e, int32_t result)
+{
+    struct sock *sock = listening_sock(e);
+
+    CHECK(sock != NULL && sock->accept_armed);
+    sock->accept_armed = false;
+    complete(e, sock->accept_ud, result, 0, 0);
+}
+
+/* The next fail_count records of `opcode` fail at once with `result`. */
+static void fail_next(uint8_t opcode, uint32_t count, int32_t result)
+{
+    world.fail_opcode = opcode;
+    world.fail_count = count;
+    world.fail_result = result;
+}
+
+/* Every engine file slot is back on the free list and no socket holds one. */
+static void check_file_slots_free(const struct engine *e)
+{
+    CHECK(e->io->file_slots_free_count ==
+          e->io->file_slot_next - FILE_SLOT_BASE);
+    for (uint32_t i = 0; i < SOCKETS; ++i) {
+        CHECK(!world.socks[i].used || world.socks[i].owner != e->index ||
+              world.socks[i].slot < 0);
+    }
+}
+
+/* A setup that fails with a shortage or an environment errno is made again
+ * from a new SOCKET after the engine's backoff, doubling to 16x, its file
+ * slot cleared; an environment errno is the status's `waiting` until a setup
+ * succeeds; a programming errno stops the engine; no free engine file slot
+ * is ENFILE, a shortage; shutdown ends a waiting setup at once. */
+static void test_listener_setup(void)
 {
     struct engine *a;
     struct engine *b;
     uint32_t peer;
-    struct sock *listener;
-    uint32_t index;
-    unsigned char bytes[128];
-    size_t n;
+    uint32_t taken[FILE_SLOTS];
+    uint32_t taken_count = 0;
+    uint32_t slot;
 
     world_reset(9);
-    /* B binds A's address first: A's BIND fails in the chain. */
+    /* B binds A's address first: A's BIND fails with -EADDRINUSE. */
+    b = engine_open_at(1, 2, VSR_IO_HANDSHAKE_TRUSTED, 'A');
+    world_settle();
+    a = engine_open(0, 1, VSR_IO_HANDSHAKE_TRUSTED);
+    log_clear(a);
+    world_settle();
+    CHECK(a->io->stats.failure == 0);
+    CHECK(waiting_of(a) == EADDRINUSE);
+    CHECK(listener_of(a)->state == VSR_IO_LISTENER_WAITING);
+    CHECK(listener_of(a)->file_slot == NONE && listener_of(a)->slot == NONE);
+    CHECK(a->io->links.listeners == 1);
+    CHECK(log_count(a, VSR_IO_SQE_SOCKET) == 1);
+    /* The failed chain's file slot was cleared, then freed. */
+    CHECK(log_count(a, VSR_IO_SQE_FILES_UPDATE) == 1);
+    check_file_slots_free(a);
+    CHECK(a->io->slots.free_count == a->io->slots.count);
+    /* Each retry is a whole setup, after 1x, 2x, 4x, 8x, 16x, 16x. */
+    for (uint32_t attempt = 1; attempt <= 6; ++attempt) {
+        uint32_t shift = attempt - 1 < 4 ? attempt - 1 : 4;
+
+        CHECK(listener_of(a)->attempts == attempt);
+        expect_retry(a, BACKOFF_NS << shift, VSR_IO_SQE_SOCKET);
+        CHECK(log_count(a, VSR_IO_SQE_BIND) == 1);
+        CHECK(log_count(a, VSR_IO_SQE_FILES_UPDATE) == 1);
+        CHECK(a->io->stats.failure == 0 && waiting_of(a) == EADDRINUSE);
+        check_file_slots_free(a);
+    }
+    /* B goes away: the next setup listens, and `waiting` clears. */
+    engine_forget(b);
+    expect_retry(a, BACKOFF_NS << 4, VSR_IO_SQE_SOCKET);
+    CHECK(log_count(a, VSR_IO_SQE_ACCEPT) == 1);
+    CHECK(listener_of(a)->state == VSR_IO_LISTENER_STARTING);
+    CHECK(waiting_of(a) == EADDRINUSE);
+    /* The chain's ACCEPT completes: the setup succeeded. */
+    peer = peer_connect(a);
+    world_settle();
+    CHECK(links_in_state(a, VSR_IO_LINK_HELLO) == 1);
+    CHECK(listener_of(a)->state == VSR_IO_LISTENER_ACCEPTING);
+    CHECK(listener_of(a)->attempts == 0 && waiting_of(a) == 0);
+    CHECK(a->io->stats.failure == 0);
+    peer_close(peer);
+    world_settle();
+    check_quiet(a);
+    engine_forget(a);
+    /* A shortage, -ENOMEM on the SOCKET: retried the same way, never shown;
+     * a success resets the backoff. */
+    world_reset(10);
+    fail_next(VSR_IO_SQE_SOCKET, 2, -ENOMEM);
+    a = engine_open(0, 1, VSR_IO_HANDSHAKE_TRUSTED);
+    world_settle();
+    CHECK(listener_of(a)->state == VSR_IO_LISTENER_WAITING);
+    CHECK(a->io->stats.failure == 0 && waiting_of(a) == 0);
+    expect_retry(a, BACKOFF_NS, VSR_IO_SQE_SOCKET);
+    CHECK(waiting_of(a) == 0);
+    expect_retry(a, BACKOFF_NS << 1, VSR_IO_SQE_SOCKET);
+    CHECK(listener_of(a)->state == VSR_IO_LISTENER_STARTING);
+    peer = peer_connect(a);
+    world_settle();
+    CHECK(listener_of(a)->state == VSR_IO_LISTENER_ACCEPTING);
+    CHECK(listener_of(a)->attempts == 0);
+    peer_close(peer);
+    engine_forget(a);
+    /* The chain's first ACCEPT fails, -ENOMEM: which record failed is
+     * unknown, so the bound socket is cleared and the setup made again. */
+    world_reset(11);
+    fail_next(VSR_IO_SQE_ACCEPT, 1, -ENOMEM);
+    a = engine_open(0, 1, VSR_IO_HANDSHAKE_TRUSTED);
+    world_settle();
+    CHECK(listener_of(a)->state == VSR_IO_LISTENER_WAITING);
+    CHECK(listener_of(a)->file_slot == NONE);
+    CHECK(listening_sock(a) == NULL);
+    check_file_slots_free(a);
+    expect_retry(a, BACKOFF_NS, VSR_IO_SQE_SOCKET);
+    CHECK(listener_of(a)->state == VSR_IO_LISTENER_STARTING);
+    CHECK(listening_sock(a) != NULL);
+    CHECK(a->io->stats.failure == 0);
+    engine_forget(a);
+    /* No free engine file slot for the socket: ENFILE, a shortage. */
+    world_reset(12);
+    a = engine_open(0, 1, VSR_IO_HANDSHAKE_TRUSTED);
+    while ((slot = vsr_io_engine_slot_alloc(a->io)) != NONE) {
+        CHECK(taken_count < FILE_SLOTS);
+        taken[taken_count++] = slot;
+    }
+    log_clear(a);
+    world_settle();
+    CHECK(log_count(a, VSR_IO_SQE_SOCKET) == 0);
+    CHECK(listener_of(a)->state == VSR_IO_LISTENER_WAITING);
+    CHECK(a->io->stats.failure == 0 && waiting_of(a) == 0);
+    for (uint32_t i = 0; i < taken_count; ++i) {
+        vsr_io_engine_slot_free(a->io, taken[i]);
+    }
+    expect_retry(a, BACKOFF_NS, VSR_IO_SQE_SOCKET);
+    CHECK(listener_of(a)->state == VSR_IO_LISTENER_STARTING);
+    engine_forget(a);
+    /* A programming errno, -EINVAL on the LISTEN, stops the engine and
+     * ends the listener. */
+    world_reset(13);
+    fail_next(VSR_IO_SQE_LISTEN, 1, -EINVAL);
+    a = engine_open(0, 1, VSR_IO_HANDSHAKE_TRUSTED);
+    world_settle();
+    CHECK(a->io->stats.failure == -EINVAL);
+    CHECK(listener_of(a)->state == VSR_IO_LISTENER_FREE);
+    CHECK(a->io->links.listeners == 0);
+    CHECK(a->io->slots.free_count == a->io->slots.count);
+    check_file_slots_free(a);
+    engine_forget(a);
+    /* Shutdown while a failed setup waits: the listener ends at once, its
+     * LISTEN deadline disarmed. */
+    world_reset(14);
     b = engine_open_at(1, 2, VSR_IO_HANDSHAKE_TRUSTED, 'A');
     world_settle();
     a = engine_open(0, 1, VSR_IO_HANDSHAKE_TRUSTED);
     world_settle();
-    CHECK(a->io->stats.failure == -EADDRINUSE);
-    CHECK(a->io->links.listener_table[0].state == VSR_IO_LISTENER_FREE);
+    CHECK(listener_of(a)->state == VSR_IO_LISTENER_WAITING);
+    vsr_io_links_shutdown(a->io);
+    CHECK(listener_of(a)->state == VSR_IO_LISTENER_FREE);
     CHECK(a->io->links.listeners == 0);
-    CHECK(a->io->slots.free_count == a->io->slots.count);
-    engine_forget(a);
+    CHECK(a->io->deadlines.entries[listener_of(a)->deadline].when ==
+          VSR_NO_DEADLINE);
     engine_forget(b);
-    /* An accept that terminates (a full completion queue on the ring, or
-     * -EMFILE) is re-armed on the same listening socket. */
+    log_clear(a);
+    world_advance(BACKOFF_NS << 4);
+    world_settle();
+    CHECK(log_count(a, VSR_IO_SQE_SOCKET) == 0);
+    check_file_slots_free(a);
+    engine_forget(a);
+}
+
+/* A later ACCEPT that fails with a shortage or an environment errno goes
+ * out again on the same socket after the backoff; -ECONNABORTED and
+ * -ECANCELED re-arm at the next prepare; a success resets the backoff and
+ * clears `waiting`; a programming errno stops the engine; shutdown closes a
+ * listener whose ACCEPT waits. */
+static void test_listener_accept(void)
+{
+    struct engine *a;
+    struct sock *sock;
+    uint32_t peer;
+    const int32_t rearmed[] = {-ECONNABORTED, -ECANCELED};
+
+    world_reset(15);
+    a = engine_open(0, 1, VSR_IO_HANDSHAKE_TRUSTED);
+    world_settle();
+    sock = listening_sock(a);
+    CHECK(sock != NULL);
+    /* The setup's ACCEPT completes; a lone ACCEPT follows. */
+    peer = peer_connect(a);
+    world_settle();
+    peer_close(peer);
+    world_settle();
+    CHECK(listener_of(a)->state == VSR_IO_LISTENER_ACCEPTING);
+    /* A shortage: unshown. */
+    accept_fail(a, -ENOMEM);
+    log_clear(a);
+    world_settle();
+    CHECK(log_count(a, VSR_IO_SQE_ACCEPT) == 0);
+    CHECK(listener_of(a)->state == VSR_IO_LISTENER_WAITING);
+    CHECK(listener_of(a)->file_slot != NONE && listener_of(a)->slot == NONE);
+    CHECK(a->io->stats.failure == 0 && waiting_of(a) == 0);
+    expect_retry(a, BACKOFF_NS, VSR_IO_SQE_ACCEPT);
+    CHECK(log_count(a, VSR_IO_SQE_SOCKET) == 0);
+    CHECK(listening_sock(a) == sock && sock->accept_armed);
+    /* The environment: shown; the backoff doubled, no success between. */
+    accept_fail(a, -EPERM);
+    world_settle();
+    CHECK(waiting_of(a) == EPERM && a->io->stats.failure == 0);
+    expect_retry(a, BACKOFF_NS << 1, VSR_IO_SQE_ACCEPT);
+    CHECK(log_count(a, VSR_IO_SQE_SOCKET) == 0);
+    CHECK(waiting_of(a) == EPERM);
+    /* A connection accepted: the backoff starts over, `waiting` clears. */
+    peer = peer_connect(a);
+    world_settle();
+    CHECK(links_in_state(a, VSR_IO_LINK_HELLO) == 1);
+    CHECK(waiting_of(a) == 0 && listener_of(a)->attempts == 0);
+    CHECK(listener_of(a)->state == VSR_IO_LISTENER_ACCEPTING);
+    peer_close(peer);
+    world_settle();
+    /* A peer gone before its accept, or a cancel: armed again at once. */
+    for (uint32_t i = 0; i < 2; ++i) {
+        accept_fail(a, rearmed[i]);
+        log_clear(a);
+        world_settle();
+        CHECK(log_count(a, VSR_IO_SQE_ACCEPT) == 1);
+        CHECK(listener_of(a)->state == VSR_IO_LISTENER_ACCEPTING);
+        CHECK(listener_of(a)->attempts == 0 && waiting_of(a) == 0);
+        CHECK(a->io->stats.failure == 0);
+    }
+    /* A programming errno stops the engine and closes the listener. */
+    accept_fail(a, -EINVAL);
+    log_clear(a);
+    world_settle();
+    CHECK(a->io->stats.failure == -EINVAL);
+    CHECK(log_count(a, VSR_IO_SQE_CLOSE) == 1);
+    CHECK(log_count(a, VSR_IO_SQE_CANCEL) == 0);
+    CHECK(listener_of(a)->state == VSR_IO_LISTENER_FREE);
+    CHECK(listening_sock(a) == NULL);
+    check_quiet(a);
+    engine_forget(a);
+    /* Shutdown while an ACCEPT waits: the socket is closed, with nothing to
+     * cancel, and the LISTEN deadline is disarmed. */
+    world_reset(16);
+    a = engine_open(0, 1, VSR_IO_HANDSHAKE_TRUSTED);
+    world_settle();
+    peer = peer_connect(a);
+    world_settle();
+    peer_close(peer);
+    world_settle();
+    accept_fail(a, -ENOMEM);
+    world_settle();
+    CHECK(listener_of(a)->state == VSR_IO_LISTENER_WAITING);
+    log_clear(a);
+    vsr_io_links_shutdown(a->io);
+    CHECK(a->io->deadlines.entries[listener_of(a)->deadline].when ==
+          VSR_NO_DEADLINE);
+    world_settle();
+    CHECK(log_count(a, VSR_IO_SQE_CLOSE) == 1);
+    CHECK(log_count(a, VSR_IO_SQE_CANCEL) == 0);
+    CHECK(listener_of(a)->state == VSR_IO_LISTENER_FREE);
+    CHECK(a->io->links.listeners == 0);
+    CHECK(listening_sock(a) == NULL);
+    check_file_slots_free(a);
+    world_advance(BACKOFF_NS << 4);
+    log_clear(a);
+    world_settle();
+    CHECK(log_count(a, VSR_IO_SQE_ACCEPT) == 0);
+    engine_forget(a);
+}
+
+/* A connected pair: e adopts its end as an inbound link in the handshake;
+ * the test's end is returned. */
+static uint32_t peer_adopted(struct engine *e)
+{
+    uint32_t peer = sock_alloc(TEST_OWNER);
+    uint32_t side = sock_alloc(e->index);
+
+    world.socks[peer].raw_fd = fd_alloc();
+    world.socks[side].raw_fd = fd_alloc();
+    world.socks[peer].peer = side;
+    world.socks[side].peer = peer;
+    CHECK(vsr_io_links_adopt(e->io, world.socks[side].raw_fd, VSR_IO_NO_NODE,
+                             VSR_IO_ADOPT_HANDSHAKE) == VSR_OK);
+    return peer;
+}
+
+/* Every descriptor the engine holds, but its listening socket, is a link's:
+ * an accepted one is a link or closed. */
+static void check_accounted(const struct engine *e)
+{
+    uint32_t held = 0;
+
+    for (uint32_t i = 0; i < SOCKETS; ++i) {
+        const struct sock *sock = &world.socks[i];
+
+        if (sock->used && sock->owner == e->index && !sock->listening &&
+            (sock->raw_fd >= 0 || sock->slot >= 0)) {
+            held++;
+        }
+    }
+    CHECK(held == LINKS - links_in_state(e, VSR_IO_LINK_FREE));
+    CHECK(e->io->links.orphans_count == 0);
+}
+
+/* One single-shot ACCEPT, armed only while a link entry is free and no
+ * orphan waits: none with the table full, a setup then ends at LISTEN, a
+ * dial taking the last entry leaves one orphan that the next prepare
+ * closes, and a flood against a full table leaks nothing. */
+static void test_listener_one_accept(void)
+{
+    struct engine *a;
+    struct sock *sock;
+    struct vsr_io_address nowhere;
+    uint32_t peers[LINKS];
+    uint32_t flood[7];
+    uint32_t queued;
+    uint32_t orphan;
+
+    world_reset(17);
+    a = engine_open(0, 1, VSR_IO_HANDSHAKE_TRUSTED);
+    /* The table is full at the first prepare: the chain ends at LISTEN,
+     * counted, and no ACCEPT goes out. A poll first sets the engine's
+     * clock for the adopted links' handshake deadline. */
+    vsr_io_links_poll(a->io, world.now);
+    for (uint32_t i = 0; i < LINKS; ++i) {
+        peers[i] = peer_adopted(a);
+    }
+    log_clear(a);
+    world_settle();
+    CHECK(links_in_state(a, VSR_IO_LINK_HELLO) == LINKS);
+    CHECK(log_count(a, VSR_IO_SQE_LISTEN) == 1);
+    CHECK(log_last(a, VSR_IO_SQE_LISTEN)->flags == VSR_IO_SQE_FIXED_FILE);
+    CHECK(log_count(a, VSR_IO_SQE_ACCEPT) == 0);
+    CHECK(listener_of(a)->state == VSR_IO_LISTENER_REARM);
+    CHECK(listener_of(a)->slot == NONE);
+    sock = listening_sock(a);
+    CHECK(sock != NULL && !sock->accept_armed);
+    /* A connection waits in the backlog. */
+    queued = peer_connect(a);
+    world_settle();
+    CHECK(sock->backlog_count == 1 && !peer_eof(queued));
+    CHECK(log_count(a, VSR_IO_SQE_ACCEPT) == 0);
+    /* A link frees: the next prepare arms the ACCEPT, which takes it. */
+    peer_close(peers[0]);
+    world_settle();
+    CHECK(log_count(a, VSR_IO_SQE_ACCEPT) == 1);
+    CHECK(sock->backlog_count == 0 && !sock->accept_armed);
+    CHECK(links_in_state(a, VSR_IO_LINK_HELLO) == LINKS);
+    CHECK(listener_of(a)->state == VSR_IO_LISTENER_REARM);
+    peers[0] = queued;
+    check_accounted(a);
+    /* A dial takes the last free entry between the ACCEPT's arming and its
+     * completion: the accepted descriptor is parked, closed by the next
+     * prepare, and the ACCEPT waits for a free entry. */
+    world.hold_connects = true;
+    address_of(&nowhere, 'Z');
+    CHECK(vsr_io_links_node_set(a->io, 3, &nowhere) == VSR_OK);
+    peer_close(peers[1]);
+    world_settle();
+    CHECK(sock->accept_armed);
+    CHECK(listener_of(a)->state == VSR_IO_LISTENER_ACCEPTING);
+    CHECK(vsr_io_links_authorize(a->io, cluster, 3, 3) == VSR_OK);
+    engine_step(a);
+    CHECK(links_in_state(a, VSR_IO_LINK_FREE) == 0);
+    orphan = peer_connect(a);
+    engine_complete(a);
+    CHECK(a->io->links.orphans_count == 1);
+    CHECK(listener_of(a)->state == VSR_IO_LISTENER_REARM);
+    log_clear(a);
+    engine_step(a);
+    CHECK(a->io->links.orphans_count == 0);
+    CHECK(log_count(a, VSR_IO_SQE_CLOSE) == 1);
+    CHECK(log_count(a, VSR_IO_SQE_ACCEPT) == 0);
+    world_settle();
+    CHECK(peer_eof(orphan));
+    CHECK(!sock->accept_armed);
+    peer_close(orphan);
+    /* The dial fails and frees its entry: the ACCEPT is armed again. */
+    world.hold_connects = false;
+    CHECK(vsr_io_links_authorize(a->io, cluster, 3, VSR_IO_NO_NODE) == VSR_OK);
+    connect_release(a);
+    log_clear(a);
+    world_settle();
+    CHECK(log_count(a, VSR_IO_SQE_ACCEPT) == 1);
+    CHECK(sock->accept_armed);
+    /* A flood against the table: one connection takes the free entry, the
+     * rest stay queued; each link that frees takes one more, and every
+     * accepted descriptor is a link's. */
+    for (uint32_t i = 0; i < 7; ++i) {
+        flood[i] = peer_connect(a);
+    }
+    world_settle();
+    CHECK(sock->backlog_count == 6 && !sock->accept_armed);
+    check_accounted(a);
+    peers[1] = flood[0];
+    for (uint32_t i = 0; i < 6; ++i) {
+        CHECK(links_in_state(a, VSR_IO_LINK_HELLO) == LINKS);
+        peer_close(i < LINKS ? peers[i] : flood[i - LINKS + 1]);
+        world_settle();
+        CHECK(sock->backlog_count == 5 - i);
+        check_accounted(a);
+    }
+    /* flood[0..2] closed; flood[3..6] hold the links. */
+    for (uint32_t i = 3; i < 7; ++i) {
+        CHECK(!peer_eof(flood[i]));
+    }
+    /* Shutdown: every link and the listener close, nothing stays open. */
+    vsr_io_links_shutdown(a->io);
+    world_settle();
+    for (uint32_t i = 3; i < 7; ++i) {
+        CHECK(peer_eof(flood[i]));
+        peer_close(flood[i]);
+    }
+    check_quiet(a);
+    check_accounted(a);
+    CHECK(a->io->links.listeners == 0 && listening_sock(a) == NULL);
+    check_file_slots_free(a);
+    engine_forget(a);
+}
+
+/* A single-shot accept delivers one connection and is armed again; -ENOBUFS
+ * pauses a receive until the pool provides again. The listener's failures
+ * are test_listener_setup's and test_listener_accept's. */
+static void test_listener_and_pressure(void)
+{
+    struct engine *a;
+    uint32_t peer;
+    struct sock *listener;
+    unsigned char bytes[128];
+    size_t n;
+
     world_reset(10);
     a = engine_open(0, 1, VSR_IO_HANDSHAKE_TRUSTED);
     CHECK(vsr_io_links_node_set(a->io, 2, NULL) == VSR_OK);
     world_settle();
-    index = find_listener(&a->listen);
-    CHECK(index != NONE);
-    listener = &world.socks[index];
-    listener->accept_armed = false;
-    complete(a, listener->accept_ud, -EMFILE, 0, 0);
+    listener = listening_sock(a);
+    CHECK(listener != NULL && listener->accept_armed);
     log_clear(a);
-    world_settle();
-    CHECK(log_count(a, VSR_IO_SQE_ACCEPT) == 1);
-    CHECK(log_count(a, VSR_IO_SQE_SOCKET) == 0);
-    CHECK(listener->accept_armed);
-    CHECK(a->io->links.listener_table[0].state == VSR_IO_LISTENER_ACTIVE);
-    /* A positive result without MORE: accepted and re-armed. */
     peer = peer_connect(a);
     world_settle();
     CHECK(links_in_state(a, VSR_IO_LINK_HELLO) == 1);
+    CHECK(log_count(a, VSR_IO_SQE_ACCEPT) == 1);
+    CHECK(log_last(a, VSR_IO_SQE_ACCEPT)->op_flags == 0);
+    CHECK(listener->accept_armed);
     peer_close(peer);
     world_settle();
     check_quiet(a);
@@ -2519,7 +3042,7 @@ static void test_capacity(void)
     CHECK(count == 0);
     CHECK(a->io->links.listener_table[0].state == VSR_IO_LISTENER_SETUP);
     world_settle();
-    CHECK(a->io->links.listener_table[0].state == VSR_IO_LISTENER_ACTIVE);
+    CHECK(a->io->links.listener_table[0].state == VSR_IO_LISTENER_STARTING);
     /* Short sends: the preamble and HELLO go out in 20-byte sends, each
      * continued from where the previous stopped; every NOTIF is held. */
     CHECK(vsr_io_links_authorize(a->io, cluster, 2, 2) == VSR_OK);
@@ -2643,7 +3166,6 @@ static struct vsr_io_replica *open_replica(struct engine *e, uint32_t index,
     memset(leases[e->index], 0, sizeof(leases[e->index]));
     for (uint32_t i = 0; i < REGIONS; ++i) {
         leases[e->index][i].slab = NONE;
-        leases[e->index][i].pin = NONE;
         leases[e->index][i].region.base = regions[e->index][i];
         leases[e->index][i].region.size = REGION_BYTES;
     }
@@ -5219,6 +5741,332 @@ static void test_review_handshakes_due(void)
     engine_forget(a);
 }
 
+/* -------------------------------------------------------------------------
+ * Dial timeout, and a dial without a link entry
+ * ---------------------------------------------------------------------- */
+
+#define MS UINT64_C(1000000)
+
+/* dial_timeout_ns is checked as the other durations are, at layout and at
+ * init; 0 takes handshake_timeout_ns. */
+static void test_dial_options(void)
+{
+    struct engine *e;
+    struct vsr_io_options options;
+    struct vsr_io_layout layout;
+    struct vsr_io_region region;
+    struct vsr_io_region pool;
+    struct vsr_io *io = NULL;
+
+    world_reset(47);
+    e = &world.engines[0];
+    address_of(&e->listen, 'A');
+    options = engine_options(e, 1, VSR_IO_HANDSHAKE_TRUSTED);
+    CHECK(vsr_io_layout(&options, &layout) == VSR_OK);
+    region.base = metadata[0];
+    region.size = layout.metadata.size;
+    pool.base = payload[0];
+    pool.size = layout.payload.size;
+    options.dial_timeout_ns = VSR_NO_DEADLINE;
+    CHECK(vsr_io_layout(&options, &layout) == VSR_EINVAL);
+    CHECK(vsr_io_init(&options, &region, &pool, &io) == VSR_EINVAL);
+    options.dial_timeout_ns = VSR_NO_DEADLINE - 1;
+    CHECK(vsr_io_layout(&options, &layout) == VSR_OK);
+    e = engine_open(0, 1, VSR_IO_HANDSHAKE_TRUSTED);
+    CHECK(e->io->options.dial_timeout_ns == HANDSHAKE_NS);
+    engine_forget(e);
+    world.dial_timeout = 3 * HANDSHAKE_NS;
+    e = engine_open(0, 1, VSR_IO_HANDSHAKE_TRUSTED);
+    CHECK(e->io->options.dial_timeout_ns == 3 * HANDSHAKE_NS);
+    engine_forget(e);
+}
+
+/* A dial whose CONNECT never completes, as to a host that drops SYNs: the
+ * link closes with -ETIMEDOUT dial_timeout_ns after the dial (here the
+ * handshake timeout, the default), its teardown cancels the CONNECT
+ * (decisions/closing-link-cancels), the node is unlinked and backs off,
+ * its waiting SENDs complete RETRY, and the next dial goes out at the
+ * backoff. A stream dial ends the same way, without backing the node off. */
+static void test_dial_timeout(void)
+{
+    struct engine *a;
+    struct vsr_io_replica *ra;
+    struct vsr_io_node_status status;
+    struct vsr_io_address nowhere;
+    const struct vsr_io_link *link;
+    uint64_t dial_at;
+    uint32_t stream = NONE;
+
+    world_reset(48);
+    world.hold_connects = true;
+    a = engine_open(0, 1, VSR_IO_HANDSHAKE_TRUSTED);
+    world_settle();
+    ra = open_replica(a, 0, cluster);
+    address_of(&nowhere, 'B');
+    CHECK(vsr_io_links_node_set(a->io, 2, &nowhere) == VSR_OK);
+    CHECK(vsr_io_links_authorize(a->io, cluster, 2, 2) == VSR_OK);
+    CHECK(send_fresh(a, 0, 1, 16, 2) == VSR_OK);
+    CHECK(send_fresh(a, 0, 2, 16, 2) == VSR_OK);
+    dial_at = world.now;
+    log_clear(a);
+    world_settle();
+    CHECK(log_count(a, VSR_IO_SQE_SOCKET) == 1);
+    CHECK(log_count(a, VSR_IO_SQE_CONNECT) == 1);
+    link = link_to(a, 2, VSR_IO_OUTBOUND, VSR_IO_LINK_CONNECTING);
+    CHECK(link != NULL && link->stage == VSR_IO_STAGE_CONNECT);
+    CHECK(node_state(a, 2) == VSR_IO_NODE_PENDING);
+    /* Just before the deadline the dial still holds its SENDs. */
+    world.now = dial_at + HANDSHAKE_NS - 1;
+    world_settle();
+    CHECK(node_state(a, 2) == VSR_IO_NODE_PENDING);
+    CHECK(ra->completions_count == 0);
+    CHECK(log_count(a, VSR_IO_SQE_CANCEL) == 0);
+    world.now = dial_at + HANDSHAKE_NS;
+    world_settle();
+    CHECK(log_count(a, VSR_IO_SQE_CANCEL) == 1);
+    CHECK(log_count(a, VSR_IO_SQE_CLOSE) == 1);
+    CHECK(vsr_io_links_node_status(a->io, 2, &status) == VSR_OK);
+    CHECK(status.state == VSR_IO_NODE_UNLINKED);
+    CHECK(status.last_error == -ETIMEDOUT);
+    CHECK(status.next_dial_ns == world.now + BACKOFF_NS);
+    CHECK(a->io->links.nodes[0].attempts == 1);
+    expect_completion(ra, 2, VSR_IO_RETRY);
+    expect_completion(ra, 1, VSR_IO_RETRY);
+    CHECK(ra->completions_count == 0);
+    check_quiet(a);
+    /* The next dial goes out at the backoff, not before. */
+    world.now = status.next_dial_ns - 1;
+    log_clear(a);
+    world_settle();
+    CHECK(log_count(a, VSR_IO_SQE_SOCKET) == 0);
+    world.now = status.next_dial_ns;
+    world_settle();
+    CHECK(log_count(a, VSR_IO_SQE_SOCKET) == 1);
+    CHECK(log_count(a, VSR_IO_SQE_CONNECT) == 1);
+    CHECK(node_state(a, 2) == VSR_IO_NODE_PENDING);
+    /* A stream dialed now times out with it; only the peer dial counts as
+     * the node's attempt. Stream 0 of a is free: the module ignores its
+     * link_lost. */
+    CHECK(vsr_io_links_open_stream(a->io, 2, 0, &stream) == VSR_OK);
+    dial_at = world.now;
+    world_settle();
+    CHECK(a->io->links.links[stream].state == VSR_IO_LINK_CONNECTING);
+    CHECK(a->io->links.links[stream].stage == VSR_IO_STAGE_CONNECT);
+    world.now = dial_at + HANDSHAKE_NS;
+    log_clear(a);
+    world_settle();
+    CHECK(log_count(a, VSR_IO_SQE_CANCEL) == 2);
+    CHECK(a->io->links.links[stream].state == VSR_IO_LINK_FREE);
+    CHECK(a->io->links.nodes[0].attempts == 2);
+    check_quiet(a);
+    engine_forget(a);
+}
+
+/* The handshake's start arms the deadline at the earlier of the dial's and
+ * handshake_timeout_ns on: with a dial timeout of 100 ms and a handshake
+ * timeout of 50 ms, a CONNECT done at 80 ms whose handshake never ends
+ * closes at 100 ms, not 130; one done at 10 ms, at 60 ms. */
+static void test_dial_handshake_deadline(void)
+{
+    static const uint64_t connected[] = {80 * MS, 10 * MS};
+    static const uint64_t closed[] = {100 * MS, 60 * MS};
+    unsigned char bytes[VSR_IO_PREAMBLE_BYTES + HELLO_BYTES];
+
+    CHECK(HANDSHAKE_NS == 50 * MS);
+    for (uint32_t i = 0; i < 2; ++i) {
+        struct engine *a;
+        struct vsr_io_address address;
+        struct vsr_io_node_status status;
+        const struct vsr_io_link *link;
+        uint64_t dial_at;
+        uint32_t listener;
+        uint32_t peer;
+
+        world_reset(49 + i);
+        world.hold_connects = true;
+        world.dial_timeout = 100 * MS;
+        a = engine_open(0, 1, VSR_IO_HANDSHAKE_TRUSTED);
+        listener = peer_listen('B', &address);
+        CHECK(vsr_io_links_node_set(a->io, 2, &address) == VSR_OK);
+        CHECK(vsr_io_links_authorize(a->io, cluster, 2, 2) == VSR_OK);
+        dial_at = world.now;
+        world_settle();
+        CHECK(link_to(a, 2, VSR_IO_OUTBOUND, VSR_IO_LINK_CONNECTING) != NULL);
+        /* The loop's clock reaches the CONNECT's completion first. */
+        world.now = dial_at + connected[i];
+        world_settle();
+        connect_release(a);
+        world_settle();
+        link = link_to(a, 2, VSR_IO_OUTBOUND, VSR_IO_LINK_HELLO);
+        CHECK(link != NULL);
+        /* The peer reads the preamble and HELLO, and stays silent. */
+        peer = peer_accept(listener);
+        CHECK(peer_read(peer, bytes, sizeof(bytes)) == sizeof(bytes));
+        world.now = dial_at + closed[i] - 1;
+        world_settle();
+        CHECK(link->state == VSR_IO_LINK_HELLO);
+        world.now = dial_at + closed[i];
+        world_settle();
+        CHECK(link->state == VSR_IO_LINK_FREE);
+        CHECK(peer_eof(peer));
+        CHECK(vsr_io_links_node_status(a->io, 2, &status) == VSR_OK);
+        CHECK(status.state == VSR_IO_NODE_UNLINKED);
+        CHECK(status.last_error == -ETIMEDOUT);
+        check_quiet(a);
+        peer_close(peer);
+        engine_forget(a);
+    }
+}
+
+/* Accepted and adopted links keep the handshake timeout from the
+ * handshake's start, whatever the dial timeout: with a dial timeout of
+ * 10 ms, a silent peer's accepted link and a link adopted with HANDSHAKE
+ * close at 50 ms. */
+static void test_dial_timeout_not_accepted(void)
+{
+    struct engine *a;
+    struct vsr_io_address address;
+    uint64_t start;
+    uint32_t inbound;
+    int fd;
+
+    world_reset(51);
+    world.dial_timeout = 10 * MS;
+    a = engine_open(0, 1, VSR_IO_HANDSHAKE_TRUSTED);
+    (void)peer_listen('B', &address);
+    CHECK(vsr_io_links_node_set(a->io, 2, &address) == VSR_OK);
+    world_settle();
+    start = world.now;
+    inbound = peer_connect(a);
+    fd = engine_connect(a, &address);
+    CHECK(vsr_io_links_adopt(a->io, fd, 2,
+                             VSR_IO_ADOPT_HANDSHAKE | VSR_IO_ADOPT_OUTBOUND) ==
+          VSR_OK);
+    world_settle();
+    CHECK(links_in_state(a, VSR_IO_LINK_HELLO) == 2);
+    world.now = start + HANDSHAKE_NS - 1;
+    world_settle();
+    CHECK(links_in_state(a, VSR_IO_LINK_HELLO) == 2);
+    world.now = start + HANDSHAKE_NS;
+    world_settle();
+    CHECK(links_in_state(a, VSR_IO_LINK_HELLO) == 0);
+    CHECK(peer_eof(inbound));
+    check_quiet(a);
+    peer_close(inbound);
+    engine_forget(a);
+}
+
+/* A dial to an addressed node that finds the link table full backs the
+ * node off with -ENFILE; the node is unlinked, so its waiting SENDs
+ * complete RETRY, at that dial and at each later one while the table stays
+ * full. Once an entry frees, the next dial links it. */
+static void test_dial_no_entry(void)
+{
+    struct engine *a;
+    struct engine *b;
+    struct vsr_io_replica *ra;
+    struct vsr_io_node_status status;
+    uint32_t peers[LINKS];
+    uint32_t node;
+
+    world_reset(52);
+    two_engines(VSR_IO_HANDSHAKE_TRUSTED);
+    a = &world.engines[0];
+    b = &world.engines[1];
+    ra = open_replica(a, 0, cluster);
+    world_settle();
+    /* Silent peers fill a's table with links in their handshake. */
+    for (uint32_t i = 0; i < LINKS; ++i) {
+        peers[i] = peer_connect(a);
+    }
+    world_settle();
+    CHECK(links_in_state(a, VSR_IO_LINK_HELLO) == LINKS);
+    CHECK(vsr_io_links_authorize(a->io, cluster, 2, 2) == VSR_OK);
+    CHECK(send_fresh(a, 0, 1, 16, 2) == VSR_OK);
+    CHECK(send_fresh(a, 0, 2, 16, 2) == VSR_OK);
+    node = vsr_io_links_node_index(&a->io->links, 2);
+    log_clear(a);
+    world_settle();
+    CHECK(log_count(a, VSR_IO_SQE_SOCKET) == 0);
+    CHECK(vsr_io_links_node_status(a->io, 2, &status) == VSR_OK);
+    CHECK(status.state == VSR_IO_NODE_UNLINKED);
+    CHECK(status.last_error == -ENFILE);
+    CHECK(status.next_dial_ns == world.now + BACKOFF_NS);
+    expect_completion(ra, 2, VSR_IO_RETRY);
+    expect_completion(ra, 1, VSR_IO_RETRY);
+    CHECK(ra->completions_count == 0);
+    CHECK(a->io->links.nodes[node].queue_count == 0);
+    /* A SEND meanwhile waits for the next dial, which finds the table
+     * still full. */
+    CHECK(send_fresh(a, 0, 3, 16, 2) == VSR_OK);
+    world_settle();
+    CHECK(ra->completions_count == 0);
+    world.now = status.next_dial_ns;
+    world_settle();
+    expect_completion(ra, 3, VSR_IO_RETRY);
+    CHECK(vsr_io_links_node_status(a->io, 2, &status) == VSR_OK);
+    CHECK(status.state == VSR_IO_NODE_UNLINKED);
+    CHECK(status.next_dial_ns == world.now + 2 * BACKOFF_NS);
+    /* The peers go: the next dial links the node. */
+    for (uint32_t i = 0; i < LINKS; ++i) {
+        peer_close(peers[i]);
+    }
+    world_settle();
+    CHECK(links_in_state(a, VSR_IO_LINK_FREE) == LINKS);
+    world.now = status.next_dial_ns;
+    world_settle();
+    CHECK(node_state(a, 2) == VSR_IO_NODE_LINKED);
+    engine_forget(a);
+    engine_forget(b);
+}
+
+/* Once a fault ends, the node is linked again within dial_timeout_ns +
+ * (connect_backoff_ns << 4), plus a fault-free dial's round trips (no time
+ * in this world). During the fault no CONNECT completes, for long enough
+ * that the backoff reaches its 16x cap; the fault ends just after a dial
+ * went out, whose CONNECT stays lost: the worst case. The loop wakes at
+ * each deadline. */
+static void test_dial_recovery(void)
+{
+    struct engine *a;
+    const struct vsr_io_node *node;
+    uint64_t bound;
+    uint64_t ended;
+    uint64_t next;
+
+    world_reset(53);
+    world.hold_connects = true;
+    world.dial_timeout = 20 * MS;
+    two_engines(VSR_IO_HANDSHAKE_TRUSTED);
+    a = &world.engines[0];
+    CHECK(vsr_io_links_authorize(a->io, cluster, 2, 2) == VSR_OK);
+    world_settle();
+    node = &a->io->links.nodes[vsr_io_links_node_index(&a->io->links, 2)];
+    /* The fault: every dial times out, past the backoff's cap. */
+    while (node->attempts <= VSR_IO_BACKOFF_MAX_SHIFT + 1 ||
+           node_state(a, 2) != VSR_IO_NODE_PENDING) {
+        next = vsr_io_deadlines_earliest(&a->io->deadlines);
+        CHECK(next != VSR_NO_DEADLINE && node->attempts < 16);
+        world.now = next;
+        world_settle();
+    }
+    CHECK(node->last_error == -ETIMEDOUT);
+    CHECK(link_to(a, 2, VSR_IO_OUTBOUND, VSR_IO_LINK_CONNECTING) != NULL);
+    /* The fault ends; the CONNECT in flight stays lost. */
+    world.hold_connects = false;
+    ended = world.now;
+    bound = world.dial_timeout + (BACKOFF_NS << VSR_IO_BACKOFF_MAX_SHIFT);
+    while (node_state(a, 2) != VSR_IO_NODE_LINKED) {
+        next = vsr_io_deadlines_earliest(&a->io->deadlines);
+        CHECK(next != VSR_NO_DEADLINE && next - ended <= bound);
+        world.now = next;
+        world_settle();
+    }
+    CHECK(world.now - ended <= bound);
+    engine_forget(a);
+    engine_forget(&world.engines[1]);
+}
+
 int main(int argc, char **argv)
 {
     uint64_t seed = 0x5EED2u;
@@ -5237,6 +6085,9 @@ int main(int argc, char **argv)
     test_refusals();
     test_external();
     test_adopt_and_close();
+    test_listener_setup();
+    test_listener_accept();
+    test_listener_one_accept();
     test_listener_and_pressure();
     test_capacity();
     test_receive_splits();
@@ -5257,6 +6108,12 @@ int main(int argc, char **argv)
     test_review_link_wanted_retiring();
     test_review_teardown_cancel();
     test_review_handshakes_due();
+    test_dial_options();
+    test_dial_timeout();
+    test_dial_handshake_deadline();
+    test_dial_timeout_not_accepted();
+    test_dial_no_entry();
+    test_dial_recovery();
     printf("link: ok\n");
     return 0;
 }

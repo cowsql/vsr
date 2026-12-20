@@ -34,6 +34,8 @@ struct group {
     uint32_t count_type; /* Delivered messages of this type from count_from */
     uint64_t count_from; /* are tallied in counted; UINT32_MAX disables. */
     size_t counted;
+    struct vsr_nonce called; /* By the last START_VIEW_CHANGE of replica 2, */
+    size_t calls;            /* and how many it sent, under calls_filter. */
 };
 
 static struct vsr_status status(struct mem_node *node)
@@ -84,6 +86,19 @@ static size_t find_message(const struct group *g, uint32_t type, uint64_t from,
         if (m->type == type && (from == 0 || m->from == from) &&
             (to == 0 || destination == to))
             return i;
+    }
+    return SIZE_MAX;
+}
+
+static size_t find_last_message(const struct group *g, uint32_t type,
+                                uint64_t from, uint64_t to)
+{
+    for (size_t i = mem_cluster_messages(g->cluster); i > 0; i--) {
+        uint64_t destination;
+        const struct vsr_message *m =
+            mem_cluster_message(g->cluster, i - 1, &destination);
+        if (m->type == type && m->from == from && destination == to)
+            return i - 1;
     }
     return SIZE_MAX;
 }
@@ -266,6 +281,18 @@ static struct vsr_message control(uint64_t from, uint32_t type, uint64_t view,
     return (struct vsr_message){{1, 1}, 0, view, from, type, 0, number, NULL};
 }
 
+/* What the first run of a replica sends on entering its first view: mem_options
+ * gives that run the incarnation {replica, 1}. */
+static struct vsr_message call(uint64_t from, uint64_t view)
+{
+    static const struct vsr_nonce nonces[] = {
+        {{1, 1}, 1}, {{2, 1}, 1}, {{3, 1}, 1}, {{4, 1}, 1}, {{5, 1}, 1}};
+    struct vsr_message message =
+        control(from, VSR_MSG_START_VIEW_CHANGE, view, 0);
+    message.body = &nonces[(from - 1) % MAX_NODES];
+    return message;
+}
+
 static void restart(struct group *g, uint32_t index, uint64_t generation)
 {
     struct mem_node *node = g->nodes[index];
@@ -355,8 +382,7 @@ static void timers_wait_for_origin(void)
     struct group g = create(3, VSR_DURABLE, false, NULL);
     boot(&g);
     g.drop_from = 2;
-    const struct vsr_message change =
-        control(3, VSR_MSG_START_VIEW_CHANGE, 1, 0);
+    const struct vsr_message change = call(3, 1);
     inject(g.nodes[1], &change);
     drive(&g);
     CHECK(healthy(g.nodes[1]).state == VSR_STATE_VIEW_CHANGE);
@@ -503,7 +529,8 @@ static enum verdict tie_filter(struct group *g, const struct vsr_message *m,
  * Ties describe the same history; choosing the lowest source ID makes fetch
  * scheduling deterministic." The primary of view 4 (replica 5) receives the
  * offer of replica 4 first, then replica 3's equal offer, and fetches the
- * selected log from replica 3. */
+ * selected log from replica 3. Each further START_VIEW_CHANGE started another
+ * voting round, so only a replica's last vote counts. */
 static void lowest_source_wins(void)
 {
     struct group g = create(5, VSR_DURABLE, true, NULL);
@@ -513,8 +540,7 @@ static void lowest_source_wins(void)
     g.filter = tie_filter;
     g.phase = 1;
     for (uint32_t i = 0; i < 5; i++) {
-        const struct vsr_message change =
-            control(i == 0 ? 2 : 1, VSR_MSG_START_VIEW_CHANGE, 4, 0);
+        const struct vsr_message change = call(i == 0 ? 2 : 1, 4);
         inject(g.nodes[i], &change);
     }
     drive(&g);
@@ -523,11 +549,11 @@ static void lowest_source_wins(void)
         CHECK(healthy(g.nodes[i]).primary == 5);
         CHECK(healthy(g.nodes[i]).state == VSR_STATE_VIEW_CHANGE);
     }
-    size_t index = find_message(&g, VSR_MSG_DO_VIEW_CHANGE, 4, 5);
+    size_t index = find_last_message(&g, VSR_MSG_DO_VIEW_CHANGE, 4, 5);
     CHECK(index != SIZE_MAX && mem_cluster_deliver(g.cluster, index));
     drive(&g);
     CHECK(find_message(&g, VSR_MSG_GET_LOG, 5, 0) == SIZE_MAX);
-    index = find_message(&g, VSR_MSG_DO_VIEW_CHANGE, 3, 5);
+    index = find_last_message(&g, VSR_MSG_DO_VIEW_CHANGE, 3, 5);
     CHECK(index != SIZE_MAX && mem_cluster_deliver(g.cluster, index));
     drive(&g);
     CHECK(find_message(&g, VSR_MSG_GET_LOG, 5, 3) != SIZE_MAX);
@@ -552,8 +578,7 @@ static void view_domain_exhausted(void)
     struct group g = create(3, VSR_DURABLE, true, NULL);
     boot(&g);
     g.drop_from = 1;
-    const struct vsr_message change =
-        control(2, VSR_MSG_START_VIEW_CHANGE, UINT64_MAX - 1, 0);
+    const struct vsr_message change = call(2, UINT64_MAX - 1);
     inject(g.nodes[0], &change);
     drive(&g);
     CHECK(healthy(g.nodes[0]).state == VSR_STATE_VIEW_CHANGE);
@@ -718,6 +743,72 @@ static void selected_local_log(enum load_variant variant)
     mem_cluster_destroy(g.cluster);
 }
 
+/* docs/vsr-api.md "Driving the core": a deadline at or before the last TIME
+ * comes only with MORE or an event error, "so a host that sleeps until the
+ * deadline does not spin while an operation is outstanding". The new
+ * primary's target is its own offer and its log LOAD is held, so neither its
+ * round's retry timer, last armed before the selection, nor the target's has
+ * anything to do: only timers that act are reported. */
+static void held_load_deadline(void)
+{
+    struct group g = create(3, VSR_DURABLE, true, NULL);
+    boot(&g);
+    submit(g.nodes[0], 100, 1, 1);
+    drive(&g);
+    mem_node_crash(g.nodes[0]);
+    g.count_from = 2;
+    g.hold = hold_log_loads;
+    time_node(&g, 1, 55);
+    time_node(&g, 2, 55);
+    drive(&g);
+    for (uint64_t now = 56; now <= 99; now++) {
+        for (uint32_t i = 1; i < 3; i++) {
+            const struct mem_step step = mem_node_time(g.nodes[i], now);
+            CHECK(step.result == VSR_OK && step.consumed == 1);
+            CHECK(step.deadline > now);
+            g.clock[i] = now;
+        }
+        drive(&g);
+        CHECK(find_effect(g.nodes[1], VSR_OP_LOAD, VSR_LOAD_LOG) != SIZE_MAX);
+        CHECK(healthy(g.nodes[1]).state == VSR_STATE_VIEW_CHANGE);
+        CHECK(healthy(g.nodes[1]).view == 1);
+    }
+    g.hold = NULL;
+    drive(&g);
+    CHECK(healthy(g.nodes[1]).state == VSR_STATE_NORMAL);
+    CHECK(healthy(g.nodes[1]).view == 1);
+    mem_cluster_destroy(g.cluster);
+}
+
+/* docs/vsr-api.md "Driving the core": a returned deadline "is the time at
+ * which the core next has work to do if no other event comes first". A
+ * NORMAL backup whose primary falls silent is given TIME only at the
+ * deadlines it reports, and starts the next view exactly view_timeout_ns
+ * after it last heard from it. It hears the primary at 7, between its other
+ * timers, which fall on multiples of 5: none of them can stand in for it. */
+static void silent_primary(void)
+{
+    const uint64_t heard = 7;
+    struct group g = create(3, VSR_DURABLE, true, NULL);
+    boot(&g);
+    time_node(&g, 1, 5);
+    time_node(&g, 1, heard);
+    const struct vsr_message commit = control(1, VSR_MSG_COMMIT, 0, 0);
+    inject(g.nodes[1], &commit);
+    drive(&g);
+    mem_node_crash(g.nodes[0]);
+    mem_node_crash(g.nodes[2]);
+    while (healthy(g.nodes[1]).state == VSR_STATE_NORMAL) {
+        CHECK(g.clock[1] < heard + 50);
+        time_node(&g, 1, mem_node_event(g.nodes[1], NULL).deadline);
+        drive(&g);
+    }
+    CHECK(g.clock[1] == heard + 50);
+    CHECK(healthy(g.nodes[1]).state == VSR_STATE_VIEW_CHANGE);
+    CHECK(healthy(g.nodes[1]).view == 1);
+    mem_cluster_destroy(g.cluster);
+}
+
 /* docs/protocol.md: "Wrong-cluster, unauthorized-for-this-round, stale, and
  * unsolicited messages cannot advance protocol state" and "No message can
  * appoint another primary." Each message is consumed and changes nothing. */
@@ -726,10 +817,10 @@ static void ignored_messages(void)
     struct group g = create(3, VSR_DURABLE, true, NULL);
     boot(&g);
     struct vsr_message messages[5];
-    messages[0] = control(2, VSR_MSG_START_VIEW_CHANGE, 1, 0);
+    messages[0] = call(2, 1);
     messages[0].cluster = (struct vsr_id){9, 9};
-    messages[1] = control(99, VSR_MSG_START_VIEW_CHANGE, 1, 0);
-    messages[2] = control(1, VSR_MSG_START_VIEW_CHANGE, 1, 0);
+    messages[1] = call(99, 1);
+    messages[2] = call(1, 1);
     messages[3] = control(3, VSR_MSG_COMMIT, 0, 5);
     messages[4] = control(2, VSR_MSG_PREPARE_OK, 7, 0);
     for (size_t i = 0; i < 5; i++) {
@@ -801,6 +892,54 @@ static enum verdict response_filter(struct group *g,
                : DELIVER;
 }
 
+static bool same_nonce(struct vsr_nonce a, struct vsr_nonce b)
+{
+    return memcmp(&a, &b, sizeof(a)) == 0;
+}
+
+static enum verdict
+hold_recovery_replies(struct group *g, const struct vsr_message *m, uint64_t to)
+{
+    (void)g;
+    return to == 4 || m->type == VSR_MSG_RECOVERY_RESPONSE ? HOLD : DELIVER;
+}
+
+/* docs/protocol.md "Restart and persistence": only replicas named by the
+ * group get a reply to RECOVERY. Test both a primary and a backup. */
+static void recovery_requires_membership(void)
+{
+    struct group g = create(3, VSR_DURABLE, true, NULL);
+    boot(&g);
+    g.filter = hold_recovery_replies;
+    for (uint32_t i = 0; i < 2; i++) {
+        const struct vsr_recovery outsider = {{{4, 1}, 1}, NULL};
+        struct vsr_message request = control(4, VSR_MSG_RECOVERY, 0, 0);
+        request.body = &outsider;
+        inject(g.nodes[i], &request);
+    }
+    drive(&g);
+    CHECK(mem_cluster_messages(g.cluster) == 0);
+
+    const struct vsr_recovery member = {{{3, 1}, 1}, NULL};
+    struct vsr_message request = control(3, VSR_MSG_RECOVERY, 0, 0);
+    request.body = &member;
+    for (uint32_t i = 0; i < 2; i++)
+        inject(g.nodes[i], &request);
+    drive(&g);
+    for (uint32_t i = 0; i < 2; i++) {
+        const size_t index =
+            find_message(&g, VSR_MSG_RECOVERY_RESPONSE, i + 1, 3);
+        CHECK(index != SIZE_MAX);
+        uint64_t to;
+        const struct vsr_message *message =
+            mem_cluster_message(g.cluster, index, &to);
+        const struct vsr_recovery *reply = message->body;
+        CHECK(same_nonce(reply->nonce, member.nonce));
+        CHECK((reply->state != NULL) == (i == 0));
+    }
+    mem_cluster_destroy(g.cluster);
+}
+
 /* docs/protocol.md: "Recovery does not downgrade VIEW_CHANGE to NORMAL, undo
  * RETIRED, or turn TRANSFERRING into readiness" and "Missing state requires
  * quorum recovery". A durable store that persisted RECOVERING before the
@@ -832,6 +971,160 @@ static void restart_while_recovering(void)
     g.phase = 2;
     settle(&g, UINT32_MAX, all_applied_one);
     CHECK(mem_node_history(g.nodes[2], 1)->request.client.hi == 100);
+    mem_cluster_destroy(g.cluster);
+}
+
+/* Nothing arrives but what the test injects; replica 2's calls are noted. */
+static enum verdict calls_filter(struct group *g, const struct vsr_message *m,
+                                 uint64_t to)
+{
+    (void)to;
+    if (m->type == VSR_MSG_START_VIEW_CHANGE && m->from == 2) {
+        g->called = *(const struct vsr_nonce *)m->body;
+        g->calls++;
+    }
+    return DROP;
+}
+
+/* A START_VIEW_CHANGE for view 1 from one run of a replica, at replica 2. */
+static void call_from(struct group *g, uint64_t from, uint64_t run,
+                      uint64_t counter)
+{
+    const struct vsr_nonce nonce = {{from, run}, counter};
+    struct vsr_message message = control(from, VSR_MSG_START_VIEW_CHANGE, 1, 0);
+    message.body = &nonce;
+    inject(g->nodes[1], &message);
+    drive(g);
+}
+
+/* A DO_VIEW_CHANGE from one run of a replica, at replica 2. One that counts
+ * offers the empty log that every member has. One that must not count claims
+ * two entries, one of them committed: considered at all, it would be fetched
+ * from a replica that never answers, or would raise the committed floor past
+ * the log selected and fail the new primary. */
+static void vote_from(struct group *g, uint64_t from, uint64_t run,
+                      uint64_t view, struct vsr_nonce nonce, bool counts)
+{
+    const struct vsr_membership membership = {0, g->members, g->count,
+                                              (g->count - 1) / 2};
+    const struct vsr_epoch epoch = {&membership, NULL, 0, VSR_EPOCH_STEADY, 0};
+    const struct vsr_log_state state = {.revision = {{from, run}, 9},
+                                        .view = view,
+                                        .committed = counts ? 0 : 1,
+                                        .log_begin = 1,
+                                        .log_end = counts ? 1 : 3,
+                                        .epoch = &epoch};
+    const struct vsr_recovery vote = {nonce, &state};
+    struct vsr_message message =
+        control(from, VSR_MSG_DO_VIEW_CHANGE, view, state.log_end - 1);
+    message.body = &vote;
+    inject(g->nodes[1], &message);
+    drive(g);
+}
+
+static void still_voting(const struct group *g)
+{
+    const struct vsr_status s = healthy(g->nodes[1]);
+    CHECK(s.state == VSR_STATE_VIEW_CHANGE && s.view == 1 && s.primary == 2);
+}
+
+/* docs/protocol.md "Preparation and view change": "A vote counts only when it
+ * echoes the round's nonce and comes from the run whose call the primary
+ * holds; any other is dropped and changes nothing." and "It starts a round when
+ * it holds calls from `q` members, its own included, and again whenever it then
+ * receives a call from a further member, or from another run of a member whose
+ * call it holds." Replica 2 leads view 1 of five members, so q is three. */
+static void votes_in_rounds(void)
+{
+    struct group g = create(5, VSR_DURABLE, true, NULL);
+    boot(&g);
+    g.filter = calls_filter;
+
+    /* Two calls held: no vote counts, whatever it echoes. */
+    call_from(&g, 3, 1, 1);
+    still_voting(&g);
+    const struct vsr_nonce entered = g.called;
+    vote_from(&g, 3, 1, 1, entered, false);
+    vote_from(&g, 4, 1, 1, entered, false);
+    still_voting(&g);
+
+    /* The third starts a round: every member is called again. */
+    size_t calls = g.calls;
+    call_from(&g, 4, 1, 1);
+    const struct vsr_nonce first = g.called;
+    CHECK(!same_nonce(first, entered) && g.calls == calls + 4);
+    vote_from(&g, 3, 1, 1, entered, false);
+    vote_from(&g, 3, 2, 1, first, false);
+    vote_from(&g, 4, 1, 1, (struct vsr_nonce){{2, 2}, first.counter}, false);
+    vote_from(&g, 5, 1, 1, first, false); /* No call of replica 5 is held. */
+    still_voting(&g);
+    /* One vote short of the quorum. */
+    vote_from(&g, 3, 1, 1, first, true);
+    vote_from(&g, 3, 1, 1, first, true);
+    still_voting(&g);
+
+    /* The same run calling again changes nothing. */
+    calls = g.calls;
+    call_from(&g, 4, 1, 2);
+    call_from(&g, 3, 1, 1);
+    CHECK(same_nonce(g.called, first) && g.calls == calls);
+
+    /* A further member: the vote of replica 3 is forgotten, and a vote for the
+     * earlier round comes too late. */
+    call_from(&g, 5, 1, 1);
+    const struct vsr_nonce second = g.called;
+    CHECK(!same_nonce(second, first) && g.calls == calls + 4);
+    vote_from(&g, 5, 1, 1, first, false);
+    vote_from(&g, 4, 1, 1, second, true);
+    still_voting(&g);
+
+    /* Another run of replica 3: the same, and its earlier run has no vote. */
+    call_from(&g, 3, 2, 1);
+    const struct vsr_nonce third = g.called;
+    CHECK(!same_nonce(third, second) && g.calls == calls + 8);
+    vote_from(&g, 5, 1, 1, second, false);
+    vote_from(&g, 3, 1, 1, third, false);
+    vote_from(&g, 4, 1, 1, third, true);
+    still_voting(&g);
+    vote_from(&g, 3, 2, 1, third, true);
+    const struct vsr_status s = healthy(g.nodes[1]);
+    CHECK(s.state == VSR_STATE_NORMAL && s.view == 1 && s.primary == 2);
+    CHECK(s.committed == 0);
+    mem_cluster_destroy(g.cluster);
+}
+
+/* docs/design/core/transition.md "The view-change round": "DO_VIEW_CHANGE never
+ * moves the replica." Replica 2 leads views 1 and 6 of five members. */
+static void vote_moves_nobody(void)
+{
+    const struct vsr_nonce nonce = {{2, 1}, 1};
+    struct group g = create(5, VSR_DURABLE, true, NULL);
+    boot(&g);
+    g.filter = calls_filter;
+    for (uint64_t view = 0; view <= 7; view++) {
+        vote_from(&g, 3, 1, view, nonce, false);
+        const struct vsr_status s = healthy(g.nodes[1]);
+        CHECK(s.state == VSR_STATE_NORMAL && s.view == 0 && s.primary == 1);
+    }
+
+    /* Nor in a catch-up, which a call of any view would end. */
+    const struct vsr_message ahead = control(1, VSR_MSG_COMMIT, 0, 5);
+    inject(g.nodes[1], &ahead);
+    drive(&g);
+    CHECK(healthy(g.nodes[1]).state == VSR_STATE_VIEW_CHANGE);
+    for (uint64_t view = 0; view <= 7; view++) {
+        vote_from(&g, 3, 1, view, nonce, false);
+        const struct vsr_status s = healthy(g.nodes[1]);
+        CHECK(s.state == VSR_STATE_VIEW_CHANGE && s.view == 0);
+    }
+    CHECK(g.calls == 0);
+
+    /* Nor in a view round, with a later view of the same primary. */
+    call_from(&g, 3, 1, 1);
+    for (uint64_t view = 0; view <= 7; view++) {
+        vote_from(&g, 3, 1, view, g.called, false);
+        still_voting(&g);
+    }
     mem_cluster_destroy(g.cluster);
 }
 
@@ -884,6 +1177,74 @@ static void learner_rotates_donor(void)
     mem_cluster_destroy(g.cluster);
 }
 
+/* Hold the learner's requests: every SEND in phase 1, range fetches in 2. */
+static bool hold_learner_requests(struct group *g, struct mem_node *node,
+                                  const struct vsr_op *op)
+{
+    if (mem_node_id(node) != 4 || op->type != VSR_OP_SEND)
+        return false;
+    const struct vsr_message *m = op->data;
+    CHECK(m->type == VSR_MSG_GET_STATE);
+    return g->phase == 1 ||
+           (g->phase == 2 &&
+            ((const struct vsr_fetch *)m->body)->revision.sequence != 0);
+}
+
+/* docs/design/decisions/deadline-means-work.md: a timer whose SEND would be
+ * refused waits for the step that makes room. A learner with one operation
+ * slot has its last request still in it at the retry: the refused retry has
+ * asked nobody, so neither the donor of its discovery nor the count of fetches
+ * that went unanswered moves until the slot is free. */
+static void refused_retry_keeps_donor(void)
+{
+    const uint64_t donors[] = {1, 1, 2, 3, 1};
+    struct group g = create(3, VSR_DURABLE, true, NULL);
+    boot(&g);
+    submit(g.nodes[0], 100, 1, 1);
+    drive(&g);
+    const struct vsr_membership membership = {0, g.members, g.count,
+                                              (g.count - 1) / 2};
+    struct vsr_options options = mem_options(4, &membership);
+    options.start_mode = VSR_START_JOIN;
+    options.join_role = VSR_MEMBER_FULL;
+    options.limits.operations = 1;
+    g.nodes[3] = mem_cluster_add(g.cluster, &options);
+    g.count = 4;
+    g.phase = 1;
+    g.hold = hold_learner_requests;
+    g.drop_from = 4;
+    time_node(&g, 3, 0);
+    for (size_t i = 0; i < sizeof(donors) / sizeof(donors[0]); i++) {
+        drive(&g);
+        CHECK(mem_node_effects(g.nodes[3]) == 1);
+        CHECK(mem_node_effect(g.nodes[3], 0)->arg == donors[i]);
+        /* Each hold refuses the retry for longer than the one before it. */
+        for (size_t tick = 0; tick < 5 + i; tick++) {
+            time_node(&g, 3, g.clock[3] + 1);
+            drive(&g);
+        }
+        CHECK(mem_node_complete(g.nodes[3], 0, VSR_IO_OK));
+    }
+    g.phase = 2;
+    g.drop_from = 0;
+    drive(&g);
+    size_t index = find_effect(g.nodes[3], VSR_OP_SEND, 0);
+    CHECK(index != SIZE_MAX);
+    for (unsigned int tick = 0; tick < 7; tick++) {
+        time_node(&g, 3, g.clock[3] + 1);
+        drive(&g);
+    }
+    /* The retry asks the same donor for the same range, not for an offer. */
+    CHECK(mem_node_complete(g.nodes[3], index, VSR_IO_OK));
+    index = find_effect(g.nodes[3], VSR_OP_SEND, 0);
+    CHECK(index != SIZE_MAX);
+    const struct vsr_message *retry = mem_node_effect(g.nodes[3], index)->data;
+    CHECK(((const struct vsr_fetch *)retry->body)->revision.sequence != 0);
+    g.hold = NULL;
+    settle(&g, UINT32_MAX, learner_warmed);
+    mem_cluster_destroy(g.cluster);
+}
+
 int main(int argc, char **argv)
 {
     CHECK(argc <= 2);
@@ -913,14 +1274,26 @@ int main(int argc, char **argv)
         selected_local_log(LOAD_RETRIES);
         selected_local_log(LOAD_ABSENT);
     }
+    if (SELECTED("held-load"))
+        held_load_deadline();
+    if (SELECTED("silent-primary"))
+        silent_primary();
     if (SELECTED("ignored"))
         ignored_messages();
     if (SELECTED("duplicate-start-view"))
         duplicate_start_view();
     if (SELECTED("restart-recovering"))
         restart_while_recovering();
+    if (SELECTED("recovery-membership"))
+        recovery_requires_membership();
+    if (SELECTED("votes-in-rounds"))
+        votes_in_rounds();
+    if (SELECTED("vote-moves-nobody"))
+        vote_moves_nobody();
     if (SELECTED("learner"))
         learner_rotates_donor();
+    if (SELECTED("refused-retry"))
+        refused_retry_keeps_donor();
 #undef SELECTED
     return 0;
 }

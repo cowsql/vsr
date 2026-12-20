@@ -39,6 +39,7 @@ CHECK_LAYOUT(sizeof(struct vsr_member) == 16, member_is_16_bytes);
 CHECK_LAYOUT(sizeof(struct vsr_client_record) == 64, client_record_is_64_bytes);
 CHECK_LAYOUT(sizeof(struct vsr_read_barrier) == 24, read_barrier_is_24_bytes);
 CHECK_LAYOUT(sizeof(struct vsr_failure) == 24, failure_is_24_bytes);
+CHECK_LAYOUT(sizeof(struct vsr_status) == 128, status_is_128_bytes);
 CHECK_LAYOUT(sizeof(struct vsr_check_epoch) == 8, epoch_target_is_8_bytes);
 CHECK_LAYOUT(offsetof(struct vsr_event, data) == 16, event_body_offset);
 CHECK_LAYOUT(offsetof(struct vsr_op, data) == 16, operation_body_offset);
@@ -101,9 +102,10 @@ int vsr_header_payload_check(const struct vsr *v,
     const struct vsr_store_identity identity = {
         {UINT64_C(1), UINT64_C(2)}, UINT64_C(7), VSR_DURABLE, 0};
     const struct vsr_hard_state hard = {
-        0, 0, 0, &epoch, VSR_HARD_NORMAL, VSR_MEMBER_FULL};
+        0, 0, 0, &epoch, VSR_HARD_NORMAL, VSR_MEMBER_FULL, 0, 0};
     const struct vsr_recovered recovered = {
-        identity, UINT64_C(1), UINT64_C(1), UINT64_C(1), hard, NULL};
+        identity, UINT64_C(1), UINT64_C(1), UINT64_C(1),
+        hard,     NULL,        UINT64_C(0)};
     const struct vsr_loaded loaded = {&recovered, UINT64_C(1), 0, 1, 0};
     const struct vsr_event completion = {VSR_EVENT_COMPLETE, VSR_IO_OK,
                                          operation_id, &loaded, lease};

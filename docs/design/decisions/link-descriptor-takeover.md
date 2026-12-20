@@ -7,10 +7,12 @@ A link's descriptor is raw until the link takes it over, then an engine
 file slot.
 
 - A dialed link issues `SOCKET`, then `CONNECT` on the raw descriptor.
-- A listener runs a plain multishot `ACCEPT`, which yields raw
-  descriptors. The listener's own socket is `DIRECT` into an explicit
-  engine slot: one chain per listen address, `SOCKET`, `BIND`, `LISTEN` and
-  `ACCEPT`, LINKed with `SKIP_SUCCESS` on all but the `ACCEPT`.
+- A listener runs plain single-shot `ACCEPT`s, one at a time
+  (decisions/one-accept-at-a-time), which yield raw descriptors. The
+  listener's own socket is `DIRECT` into an explicit engine slot: one
+  chain per listen address, `SOCKET`, `BIND`, `LISTEN` and the first
+  `ACCEPT`, LINKed with `SKIP_SUCCESS` on all but the last; it ends at
+  `LISTEN` when no link entry is free.
 - `vsr_io_adopt` brings a raw descriptor.
 
 The takeover is a `FILES_UPDATE` record installing the raw descriptor into
@@ -35,10 +37,12 @@ entries; `vsr_io_layout` refuses more listen addresses with `ELIMIT`.
 
 An engine file slot given back while it may hold a file
 (`vsr_io_engine_slot_clear`: a failed takeover's slot, the snapshot
-module's dropped slots, the log's at detach) is emptied by a `FILES_UPDATE`
-of -1 from the engine's next prepare, and returns to the free list at that
-record's completion, so no new file lands in it first. The closing engine
-waits for these records. The engine kernel has no install helper
+module's dropped slots, the log's and the directory's at detach) is emptied by a `FILES_UPDATE`
+of -1 from the engine's next prepare, and returns to the free list when
+that record succeeds, so no new file lands in it first. A failed one is made
+again after the engine's backoff, or stops the engine for a programming
+errno (decisions/errno-classes). The closing engine waits for these records
+and their retries. The engine kernel has no install helper
 (decisions/engine-kernel-for-links).
 
 Why:

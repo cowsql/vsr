@@ -426,8 +426,15 @@ static void superblock_bytes(const unsigned char *bytes, uint32_t size)
 {
     struct vsr_io_wire_superblock superblock;
 
-    if (vsr_io_codec_get_superblock(bytes, size, &superblock) != VSR_OK) {
+    if (vsr_io_codec_get_superblock(bytes, size, &superblock) != VSR_OK ||
+        superblock.format != VSR_IO_STORE_FORMAT) {
         return;
+    }
+    /* Only the superblock's own block was checked. */
+    if (superblock.block_bytes < size) {
+        size = superblock.block_bytes < sizeof(superblock)
+                   ? (uint32_t)sizeof(superblock)
+                   : superblock.block_bytes;
     }
     vsr_io_codec_put_superblock(&superblock, encode_memory, size);
     require(memcmp(encode_memory, bytes, size) == 0);

@@ -31,10 +31,10 @@
  * abandoned, never deinitialized) and RECOVER over a new ring; failed
  * takeovers (a chained FILES_UPDATE failing in the kernel) and failed slot
  * clears, with no descriptor leaked; a write error during the log's
- * creation under CONTINUE (decisions/no-split-writes) with STOP and detach
- * still finishing; a STOP with record writes held and the write-behind
- * full; a replicated backup's write errors under CONTINUE, then its crash
- * and RECOVER, catching up through the group (the scenario that found the
+ * creation (decisions/no-split-writes) with STOP and detach still
+ * finishing; a STOP with record writes held and the write-behind
+ * full; a replicated backup whose record writes fail for a while, then its
+ * crash and RECOVER, catching up through the group (the scenario that found the
  * comparison LOAD order bug of tests/regression/compare_load_order).
  *
  * IOW_TEST=name runs one test; IOW_SEED=n changes the wrapper's seed.
@@ -57,7 +57,8 @@ static bool world(uint32_t nodes)
     l->stream_window = 2;
     l->caller_slabs = 0;
     l->slabs = 2 * l->links + l->streams * (l->stream_window + 1) +
-               4 * l->replicas + 5 + 2;
+               4 * l->replicas + 5 + 2 +
+               l->replicas * (iow.limits.input_leases + l->events);
     l->buffer_regions = 2;
     iow.limits.pinned_payload_bytes = 32768;
     iow.heartbeat_ns = 20 * IOW_MS;
@@ -195,19 +196,29 @@ static bool store_record(void *ctx, const struct vsr_io_sqe *sqe)
            iow_slot_kind(sqe->user_data) == m->kind;
 }
 
-static bool store_failed(void *ctx)
+static bool store_waits(void *ctx)
 {
     const struct iow_app *app = ctx;
     struct vsr_io_store_status store;
 
     vsr_io_replica_status(app->replica, NULL, &store);
-    return store.error == -EIO;
+    CHECK(store.error == 0);
+    return store.waiting == EIO;
 }
 
-/* A replicated group whose members keep serving from memory when a write
- * fails (VSR_IO_WRITE_ERROR_CONTINUE): a backup's record writes fail for a
- * while; it goes on applying and the group commits, and after a crash it
- * recovers what reached its disk and catches up through the group. */
+static bool store_written(void *ctx)
+{
+    const struct iow_app *app = ctx;
+    struct vsr_io_store_status store;
+
+    vsr_io_replica_status(app->replica, NULL, &store);
+    return store.waiting == 0 && store.unwritten_bytes == 0;
+}
+
+/* A replicated group with a backup whose record writes fail for a while: it
+ * goes on applying, the group commits, and the backup writes everything once
+ * the writes succeed. After a crash it recovers what reached its disk and
+ * catches up through the group. */
 static void test_write_errors(void)
 {
     struct iow_group g;
@@ -221,19 +232,19 @@ static void test_write_errors(void)
         exit(77);
     }
     iow.durability = VSR_REPLICATED;
-    iow.store.on_write_error = VSR_IO_WRITE_ERROR_CONTINUE;
     g = iow_group_open(3, iow_cluster(5));
     iow_group_commit(&g, 4);
     primary = iow_group_primary(&g);
     CHECK(primary != NULL);
     index = (primary->node->index + 1) % 3;
     n = &iow.node[index];
-    iow_rule(n, store_record, &write, IOW_FAIL, -EIO, 3);
+    iow_rule(n, store_record, &write, IOW_FAIL, -EIO, 6);
     iow_group_commit(&g, 6);
     /* The primary and the other backup commit without this backup, so its
      * failed record write may still be on its way. */
-    CHECK(iow_run_until(store_failed, g.apps[index], 10000 * IOW_MS));
-    CHECK(iow_rule_hits(n) >= 1);
+    CHECK(iow_run_until(store_waits, g.apps[index], 10000 * IOW_MS));
+    CHECK(iow_run_until(store_written, g.apps[index], 10000 * IOW_MS));
+    CHECK(iow_rule_hits(n) == 6);
     committed = committed_of(iow_group_primary(&g));
     wait_caught_up(g.apps[index], committed);
     iow_crash(n);
@@ -356,9 +367,8 @@ static bool held_something(void *ctx)
 }
 
 /* decisions/no-split-writes: a write error while the log is created fences the
- * store under CONTINUE as under FENCE, the RECOVERY load completing FAILED, so
- * the core fails (STORAGE); STOP and detach still finish, the engine
- * closes. */
+ * store, the RECOVERY load completing FAILED, so the core fails (STORAGE);
+ * STOP and detach still finish, the engine closes. */
 static void test_creation_error(void)
 {
     struct iow_node *n;
@@ -370,7 +380,6 @@ static void test_creation_error(void)
         exit(77);
     }
     iow.durability = VSR_REPLICATED;
-    iow.store.on_write_error = VSR_IO_WRITE_ERROR_CONTINUE;
     n = iow_node_open(0);
     iow_rule(n, store_record, &super, IOW_FAIL, -EIO, 1);
     app = iow_attach(n, 0, iow_cluster(3), 1, 1, VSR_START_NEW);
@@ -386,8 +395,8 @@ static void test_creation_error(void)
 
 /* A STOP while the store holds STOREs: every record write is held (the
  * write-behind fills and STORE completions wait for it) and a client's
- * retried request loads its record (a hot LOAD whose lease pins the
- * ring). The stopping core waits for its STOREs, which wait for the
+ * retried request loads its record (a hot LOAD, copied into a slab). The
+ * stopping core waits for its STOREs, which wait for the
  * writes; once those complete, the replica reaches STOPPED and detaches:
  * every hold vsr-io.h lists ends without the core. */
 static void test_stop_held(void)

@@ -6,7 +6,9 @@
 #include "internal.h"
 #include "io/codec.h"
 #include "io/engine.h"
+#include "io/errors.h"
 #include "lib/check.h"
+#include "lib/memory_cluster.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -33,11 +35,11 @@
  */
 
 #define ENGINE_BYTES (2u << 20)
-#define PAYLOAD_BYTES (2u << 20)
+#define PAYLOAD_BYTES (8u << 20) /* The default 128 slabs of 64 KiB. */
 #define REPLICA_BYTES (6u << 20)
 #define TAIL_BYTES (1u << 20)
 #define BANKS 2u
-#define BATCH 64u
+#define BATCH IOW_BATCH
 #define OPS_MAX 64u
 #define CQES 256u
 #define PORT 7000u
@@ -76,6 +78,19 @@ static unsigned char *bank(uint32_t kind, uint32_t node, uint32_t index,
 }
 static unsigned char stream_memory[IOW_NODES][IOW_STREAMS][IOW_STREAM_BYTES];
 static unsigned char file_bytes[IOW_FILE_BYTES];
+static bool file_bytes_ready;
+/* The bytes of every command past its number: a window of this read-only
+ * pattern at an offset below IOW_COMMAND_MAX drawn from the command's client
+ * and number, so a lease holds only the number. */
+#define COMMAND_PATTERN_SEED UINT64_C(0xC0AA)
+static unsigned char command_pattern[2 * IOW_COMMAND_MAX];
+/* The bytes of each lease too large for struct iow_lease: the results of an
+ * APPLY's entries, IOW_RESULT_MAX apart, or the body iow_submit_request
+ * copied. They live as long as the lease. */
+#define LEASE_BYTES (16u * IOW_RESULT_MAX)
+_Static_assert(IOW_BODY_MAX <= LEASE_BYTES, "a lease's bytes hold a body");
+static unsigned char lease_memory[IOW_NODES][IOW_REPLICAS][IOW_LEASES]
+                                 [LEASE_BYTES];
 static struct faulty_executor faulty_memory[IOW_NODES];
 static uint64_t cookie_counter = 1;
 static uint64_t lease_counter = 1;
@@ -99,6 +114,8 @@ uint8_t iow_pattern_byte(uint64_t seed, uint64_t offset)
 {
     return (uint8_t)(mix(seed ^ mix(offset >> 3)) >> ((offset & 7u) * 8u));
 }
+
+#define FNV_BASIS UINT64_C(0xCBF29CE484222325)
 
 static uint64_t fnv(uint64_t h, const void *bytes, size_t size)
 {
@@ -171,6 +188,77 @@ bool iow_match_opcode(void *opcode, const struct vsr_io_sqe *sqe)
            sqe->opcode == (uint8_t)(uintptr_t)opcode;
 }
 
+#define NAMED(e) {e, #e}
+
+const struct iow_errno iow_shortage[IOW_SHORTAGES] = {
+    NAMED(ENOMEM), NAMED(ENOBUFS), NAMED(EAGAIN), NAMED(EBUSY),
+    NAMED(EINTR),  NAMED(EMFILE),  NAMED(ENFILE),
+};
+
+const struct iow_errno iow_environment[IOW_ENVIRONMENTS] = {
+    NAMED(EADDRINUSE),   NAMED(EADDRNOTAVAIL), NAMED(EACCES),
+    NAMED(EPERM),        NAMED(EROFS),         NAMED(ENOSPC),
+    NAMED(EDQUOT),       NAMED(EIO),           NAMED(ENODEV),
+    NAMED(ENOENT),       NAMED(ENETDOWN),      NAMED(ENETUNREACH),
+    NAMED(ENONET),       NAMED(EHOSTDOWN),     NAMED(EHOSTUNREACH),
+    NAMED(ECONNREFUSED), NAMED(ECONNRESET),    NAMED(ECONNABORTED),
+    NAMED(ETIMEDOUT),    NAMED(EPIPE),         NAMED(ESHUTDOWN),
+};
+
+#undef NAMED
+
+bool iow_is_shortage(int value)
+{
+    for (uint32_t i = 0; i < IOW_SHORTAGES; ++i) {
+        if (value == iow_shortage[i].value) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool kinds_runs_first(const struct iow_kinds *k,
+                             const struct vsr_io_sqe *sqe)
+{
+    return iow_slot_kind(sqe->user_data) == VSR_IO_SLOT_SHUTDOWN ||
+           (sqe->opcode == VSR_IO_SQE_ACCEPT && k->error == ECONNABORTED);
+}
+
+static bool kinds_match(struct iow_kinds *k, const struct vsr_io_sqe *sqe)
+{
+    uint8_t kind = iow_slot_kind(sqe->user_data);
+
+    if (VSR_IO_OWNER(sqe->user_data) != IOW_OWNER ||
+        (sqe->flags & VSR_IO_SQE_SKIP_SUCCESS) != 0 ||
+        kind >= VSR_IO_SLOT_KINDS || (k->kinds & IOW_KIND(kind)) == 0 ||
+        (sqe->opcode == VSR_IO_SQE_RECV && k->error == ENOBUFS)) {
+        return false;
+    }
+    k->hits[kind]++;
+    k->accepts += sqe->opcode == VSR_IO_SQE_ACCEPT ? 1u : 0u;
+    return true;
+}
+
+static bool kinds_in_kernel(void *ctx, const struct vsr_io_sqe *sqe)
+{
+    return !kinds_runs_first(ctx, sqe) && kinds_match(ctx, sqe);
+}
+
+static bool kinds_once_ran(void *ctx, const struct vsr_io_sqe *sqe)
+{
+    return kinds_runs_first(ctx, sqe) && kinds_match(ctx, sqe);
+}
+
+void iow_fail_kinds(struct iow_node *n, struct iow_kinds *k, uint32_t kinds,
+                    int error, uint32_t count)
+{
+    CHECK(error > 0);
+    k->kinds = kinds;
+    k->error = error;
+    iow_rule(n, kinds_in_kernel, k, IOW_FAIL_CHAINED, -error, count);
+    iow_rule(n, kinds_once_ran, k, IOW_FAIL, -error, count);
+}
+
 /* A call into the engine with the purity guard armed
  * (decisions/pure-engine-primitives). */
 #define PURE(node, call)                                                       \
@@ -219,20 +307,36 @@ static void hook_random(void *ctx, void *bytes, size_t size)
     h->inner.ops->random(h->inner.ctx, bytes, size);
 }
 
-static int hook_submit(void *ctx, const struct vsr_io_sqe *sqes, uint32_t count,
-                       uint32_t want, uint64_t min_wait_ns,
-                       uint64_t deadline_ns)
+/* IOW_FAIL_CHAINED: the record is rewritten so that the kernel refuses it
+ * before it does anything (no buffer selected, no byte moved, no descriptor
+ * made), and cancels the rest of its LINK chain. */
+static void fail_in_kernel(struct vsr_io_sqe *sqe)
 {
-    struct iow_hook *h = ctx;
+    switch (sqe->opcode) {
+    case VSR_IO_SQE_FILES_UPDATE:
+        sqe->offset = UINT64_C(0xFFFFFF); /* Beyond any table: -EINVAL. */
+        break;
+    case VSR_IO_SQE_SOCKET:
+        sqe->length = 0xFFFFu; /* No such family: -EAFNOSUPPORT. */
+        break;
+    case VSR_IO_SQE_CANCEL:
+        CHECK((sqe->op_flags & VSR_IO_CANCEL_BY_FD) == 0);
+        sqe->offset = 0; /* No record has user_data 0: -ENOENT. */
+        break;
+    default:
+        sqe->fd = -1; /* No descriptor, fixed or not: -EBADF. */
+        break;
+    }
+}
+
+/* The batch reaches the inner executor whole and in place (a rewritten
+ * record keeps its position), so its *taken is the caller's. */
+static int hook_pass(struct iow_hook *h, const struct vsr_io_sqe *sqes,
+                     uint32_t count, uint32_t *taken, uint32_t want,
+                     uint64_t min_wait_ns, uint64_t deadline_ns)
+{
     const struct vsr_io_sqe *out = sqes;
 
-    h->submits++;
-    if (h->fail_submit != 0) {
-        int rc = h->fail_submit;
-
-        h->fail_submit = 0;
-        return rc;
-    }
     for (uint32_t i = 0; i < count; ++i) {
         if (sqes[i].opcode == VSR_IO_SQE_PROVIDE) {
             h->provides++;
@@ -251,21 +355,67 @@ static int hook_submit(void *ctx, const struct vsr_io_sqe *sqes, uint32_t count,
             h->marks[h->marks_count].result = rule->result;
             h->marks_count++;
             if (rule->action == IOW_FAIL_CHAINED) {
-                CHECK(sqes[i].opcode == VSR_IO_SQE_FILES_UPDATE);
                 CHECK(count <= sizeof(h->batch) / sizeof(h->batch[0]));
                 if (out == sqes) {
                     memcpy(h->batch, sqes, (size_t)count * sizeof(*sqes));
                     out = h->batch;
                 }
-                /* Beyond any table: the kernel fails it (-EINVAL) and
-                 * cancels the rest of its chain. */
-                h->batch[i].offset = UINT64_C(0xFFFFFF);
+                fail_in_kernel(&h->batch[i]);
             }
             break;
         }
     }
-    return h->inner.ops->submit_and_wait(h->inner.ctx, out, count, want,
+    return h->inner.ops->submit_and_wait(h->inner.ctx, out, count, taken, want,
                                          min_wait_ns, deadline_ns);
+}
+
+static bool engine_batch(const struct vsr_io_sqe *sqes, uint32_t count)
+{
+    for (uint32_t i = 0; i < count; ++i) {
+        if (VSR_IO_OWNER(sqes[i].user_data) == IOW_OWNER) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* The submission fault takes its prefix, rounded up to a chain's end, and
+ * with it every PROVIDE of the batch, then refuses the rest; the call does
+ * not wait. */
+static int hook_submit(void *ctx, const struct vsr_io_sqe *sqes, uint32_t count,
+                       uint32_t *taken, uint32_t want, uint64_t min_wait_ns,
+                       uint64_t deadline_ns)
+{
+    struct iow_hook *h = ctx;
+    struct vsr_io_sqe part[IOW_BATCH];
+    uint32_t take;
+    uint32_t n;
+
+    h->submits++;
+    if (h->fail_submit == 0 || !engine_batch(sqes, count)) {
+        return hook_pass(h, sqes, count, taken, want, min_wait_ns, deadline_ns);
+    }
+    CHECK(count <= IOW_BATCH);
+    take = h->fail_take < count ? h->fail_take : count;
+    while (take > 0 && take < count &&
+           (sqes[take - 1].flags & VSR_IO_SQE_LINK) != 0) {
+        take++;
+    }
+    memcpy(part, sqes, (size_t)take * sizeof(*sqes));
+    n = take;
+    for (uint32_t i = take; take > 0 && i < count; ++i) {
+        if (sqes[i].opcode == VSR_IO_SQE_PROVIDE) {
+            part[n++] = sqes[i];
+        }
+    }
+    if (n > 0) {
+        CHECK(hook_pass(h, part, n, NULL, 0, 0, 0) == 0);
+    }
+    h->refused++;
+    if (taken != NULL) {
+        *taken = take;
+    }
+    return h->fail_submit;
 }
 
 static uint32_t hook_reap(void *ctx, struct vsr_io_cqe *cqes, uint32_t capacity)
@@ -309,9 +459,12 @@ static uint32_t hook_reap(void *ctx, struct vsr_io_cqe *cqes, uint32_t capacity)
                 }
                 break;
             case IOW_FAIL_CHAINED:
-                /* Its own completion; the chain's cancelled records share
-                 * the user_data and pass. */
-                cqe.result = mark->result;
+                /* Its own completion. A record of the chain that a failed
+                 * one before it cancelled never ran: its -ECANCELED passes,
+                 * marked or not. */
+                if (cqe.result != -ECANCELED) {
+                    cqe.result = mark->result;
+                }
                 mark_drop(h, mark);
                 break;
             case IOW_HOLD:
@@ -437,6 +590,13 @@ void iow_rule(struct iow_node *n, iow_match match, void *ctx, uint32_t action,
 void iow_rules_clear(struct iow_node *n)
 {
     memset(n->hook.rules, 0, sizeof(n->hook.rules));
+}
+
+void iow_fail_submit(struct iow_node *n, int error, uint32_t take)
+{
+    CHECK(error <= 0);
+    n->hook.fail_submit = error;
+    n->hook.fail_take = take;
 }
 
 uint32_t iow_rule_hits(const struct iow_node *n)
@@ -574,12 +734,24 @@ void iow_node_faulty(uint32_t index, const struct faulty_executor_options *o)
 static void trace_event(void *ctx, const struct vsr_sim_trace_event *event)
 {
     (void)ctx;
+    if (iow.watch.event != NULL && event->node == iow.watch.node &&
+        (event->kind == VSR_SIM_TRACE_SUBMIT ||
+         event->kind == VSR_SIM_TRACE_COMPLETE) &&
+        VSR_IO_OWNER(event->user_data) == IOW_OWNER &&
+        iow.watch.event(iow.watch.ctx, event)) {
+        iow.watch.halted = true;
+    }
+    if (!iow.trace) {
+        return;
+    }
     fprintf(stderr,
             "trace t=%" PRIu64 " kind %u node %u peer %u op %u ud %" PRIx64
             " result %" PRId64 " bytes %" PRIu64 "\n",
             event->now_ns, event->kind, event->node, event->peer, event->opcode,
             event->user_data, event->result, event->bytes);
 }
+
+static const struct vsr_sim_trace world_trace = {NULL, trace_event};
 
 /* operations, input_leases, pending_requests, pending_reads, transfers,
  * log_cache_entries, client_cache_entries, batch_entries, work_per_step,
@@ -608,21 +780,25 @@ static void store_sized(uint64_t write_behind)
     header_bytes = round_up(segment_limit, block);
     memset(o, 0, sizeof(*o));
     o->block_bytes = block;
-    o->segments = 2;
-    o->max_segments = 8;
-    o->max_entries = 256;
+    o->segments = iow.segments != 0 ? iow.segments : 2;
+    o->max_segments = iow.segments != 0 ? iow.segments : 8;
+    o->max_entries = iow.max_entries != 0 ? iow.max_entries : 256;
     o->max_clients = 8;
     o->inflight_writes = 2;
     o->segment_bytes = round_up(header_bytes + 8 * max_record, block);
     o->write_behind_bytes =
         write_behind != 0 ? write_behind : (uint64_t)8 * block;
-    o->cache_bytes =
-        round_up(o->write_behind_bytes + iow.limits.pinned_payload_bytes +
-                     2 * max_record + 2 * header_bytes + block,
-                 block);
+    o->cache_bytes = round_up(o->write_behind_bytes + 2 * max_record +
+                                  2 * header_bytes + block,
+                              block);
     o->direct_io = 1;
     o->sync_mode = VSR_IO_SYNC_FDATASYNC;
-    o->on_write_error = VSR_IO_WRITE_ERROR_FENCE;
+    /* As few slots as an attach takes (decisions/log-room). */
+    while (o->segments < o->max_segments &&
+           vsr_io_store_check(o, &iow.limits, iow.io_limits.slab_bytes) ==
+               VSR_ELIMIT) {
+        o->segments++;
+    }
 }
 
 static void default_store(void)
@@ -638,11 +814,76 @@ static void store_resize(void)
 
     store_sized(keep.write_behind_bytes);
     iow.store.max_clients = keep.max_clients;
+    iow.store.inflight_writes = keep.inflight_writes;
     iow.store.sync_mode = keep.sync_mode;
-    iow.store.on_write_error = keep.on_write_error;
     iow.store.direct_io = keep.direct_io;
     iow.store.flush_interval_ns = keep.flush_interval_ns;
     iow.store.sync_delay_ns = keep.sync_delay_ns;
+}
+
+uint32_t iow_smallest_segments(void)
+{
+    const struct vsr_io_store_options keep = iow.store;
+    const uint32_t segments = iow.segments;
+    uint32_t smallest;
+
+    iow.segments = 0;
+    store_sized(keep.write_behind_bytes);
+    smallest = iow.store.segments;
+    iow.store = keep;
+    iow.segments = segments;
+    return smallest;
+}
+
+/* Whether a replica with the world's limits, these command and message
+ * bytes, passes the slab rules (vsr-io.h: a frame fits one slab) and the
+ * check of the store iow_replica_options would size for it. */
+static bool command_fits(uint64_t command, uint64_t message)
+{
+    const struct vsr_io_store_options keep = iow.store;
+    const struct vsr_limits limits = iow.limits;
+    uint64_t frame = 0;
+    bool fits;
+
+    iow.limits.command_bytes = command;
+    iow.limits.message_bytes = message;
+    fits = vsr_io_codec_frame_limit(&iow.limits, &frame) == VSR_OK &&
+           frame <= iow.io_limits.slab_bytes;
+    if (fits) {
+        store_resize();
+        fits = vsr_io_store_check(&iow.store, &iow.limits,
+                                  iow.io_limits.slab_bytes) == VSR_OK;
+    }
+    iow.store = keep;
+    iow.limits = limits;
+    return fits;
+}
+
+uint32_t iow_largest_command(uint32_t *message_bytes)
+{
+    const uint64_t manifest = iow.limits.manifest_bytes;
+    uint32_t low = 8;
+    uint32_t high = IOW_COMMAND_MAX;
+
+    CHECK(message_bytes != NULL);
+    if (!command_fits(low, low + manifest)) {
+        *message_bytes = 0;
+        return 0;
+    }
+    /* Each rule grows with the command: the largest that fits is between
+     * low (fits) and high. */
+    while (low < high) {
+        uint32_t middle = low + (high - low + 1) / 2;
+
+        if (command_fits(middle, middle + manifest)) {
+            low = middle;
+        } else {
+            high = middle - 1;
+        }
+    }
+    CHECK(low + manifest <= UINT32_MAX);
+    *message_bytes = (uint32_t)(low + manifest);
+    return low;
 }
 
 static void world_defaults(uint32_t nodes, uint64_t seed)
@@ -673,7 +914,7 @@ static void world_defaults(uint32_t nodes, uint64_t seed)
     l->events = 16;
     l->ops = 32;
     l->batch = BATCH;
-    l->slabs = 64;
+    l->slabs = 128; /* The rule for IOW_REPLICAS replicas, with room. */
     l->slab_bytes = 16384;
     l->caller_slabs = 2;
     l->file_slots = 32;
@@ -685,19 +926,36 @@ static void world_defaults(uint32_t nodes, uint64_t seed)
     for (uint32_t i = 0; i < 64; ++i) {
         client_numbers[i] = 0;
     }
-    for (uint32_t i = 0; i < IOW_FILE_BYTES; ++i) {
+    /* Once: a sweep opens thousands of worlds. */
+    for (uint32_t i = 0; !file_bytes_ready && i < IOW_FILE_BYTES; ++i) {
         file_bytes[i] = iow_pattern_byte(IOW_FILE_SEED, i);
     }
+    for (uint32_t i = 0; !file_bytes_ready && i < sizeof(command_pattern);
+         ++i) {
+        command_pattern[i] = iow_pattern_byte(COMMAND_PATTERN_SEED, i);
+    }
+    file_bytes_ready = true;
 }
 
 void iow_open_sim(uint32_t nodes, uint64_t seed,
                   const struct vsr_sim_faults *faults)
 {
+    iow_open_sim_sized(nodes, seed, faults, 512);
+}
+
+void iow_open_sim_sized(uint32_t nodes, uint64_t seed,
+                        const struct vsr_sim_faults *faults,
+                        uint32_t block_bytes)
+{
     struct vsr_sim_options *options = &iow.sim_options;
 
     CHECK(nodes <= IOW_NODES);
+    CHECK(block_bytes >= 512 && block_bytes <= 4096 &&
+          (block_bytes & (block_bytes - 1)) == 0);
     world_defaults(nodes, seed);
     iow.backend = IOW_SIM;
+    iow.block_bytes = block_bytes;
+    default_store();
     memset(options, 0, sizeof(*options));
     options->seed = seed;
     options->nodes = nodes;
@@ -719,9 +977,7 @@ void iow_open_sim(uint32_t nodes, uint64_t seed,
     }
     CHECK(vsr_sim_create(options, &iow.sim) == 0);
     if (iow.trace) {
-        static const struct vsr_sim_trace trace = {NULL, trace_event};
-
-        vsr_sim_set_trace(iow.sim, &trace);
+        vsr_sim_set_trace(iow.sim, &world_trace);
     }
     for (uint32_t i = 0; i < nodes; ++i) {
         iow.node[i].address = vsr_sim_address(iow.sim, i, (uint16_t)PORT);
@@ -766,11 +1022,24 @@ static int remove_entry(const char *path, const struct stat *st, int flag,
     return remove(path);
 }
 
+/* Destroys the state that a replica's iow.application created. */
+static void state_drop(struct iow_app *app)
+{
+    if (app->application != NULL) {
+        app->application->destroy(app->state);
+    }
+    app->application = NULL;
+    app->state = NULL;
+}
+
 void iow_close(void)
 {
     for (uint32_t i = 0; i < iow.nodes; ++i) {
         struct iow_node *n = &iow.node[i];
 
+        for (uint32_t r = 0; r < IOW_REPLICAS; ++r) {
+            state_drop(&n->apps[r]);
+        }
         if (iow.backend == IOW_URING) {
             ring_close(n);
         }
@@ -780,6 +1049,10 @@ void iow_close(void)
     } else if (iow.directory[0] != '\0') {
         CHECK(nftw(iow.directory, remove_entry, 16, FTW_DEPTH | FTW_PHYS) == 0);
     }
+    for (uint32_t i = 0; i < iow.images_count; ++i) {
+        free(iow.images[i].bytes);
+    }
+    free(iow.images);
     memset(&iow, 0, sizeof(iow));
 }
 
@@ -828,6 +1101,9 @@ static void node_reset(struct iow_node *n)
     n->held_data_count = 0;
     n->busy = true;
     n->deadline = 0;
+    n->kept_count = 0;
+    n->refusals = 0;
+    n->retry_at = 0;
     n->file_ready = false;
     for (uint32_t r = 0; r < IOW_REPLICAS; ++r) {
         struct iow_app *app = &n->apps[r];
@@ -986,8 +1262,20 @@ void iow_crash(struct iow_node *n)
     n->crashed = true;
     n->io = NULL;
     for (uint32_t r = 0; r < IOW_REPLICAS; ++r) {
-        n->apps[r].attached = false;
-        n->apps[r].replica = NULL;
+        struct iow_app *app = &n->apps[r];
+
+        app->attached = false;
+        app->replica = NULL;
+        if (app->application != NULL) {
+            app->application->reset(app->state);
+        }
+        /* W7: only a SNAPSHOT_SYNC put an image on the application's
+         * media. */
+        for (uint32_t i = 0; i < IOW_SNAPSHOTS; ++i) {
+            if (!app->snapshots[i].synced) {
+                app->snapshots[i].used = false;
+            }
+        }
     }
     node_reset(n);
 }
@@ -1030,6 +1318,22 @@ void iow_restart(struct iow_node *n)
     node_tables(n);
 }
 
+void iow_watch(struct iow_node *n, iow_event event, void *ctx)
+{
+    CHECK(iow.backend == IOW_SIM && event != NULL && iow.watch.event == NULL);
+    iow.watch.event = event;
+    iow.watch.ctx = ctx;
+    iow.watch.node = n->index;
+    iow.watch.halted = false;
+    vsr_sim_set_trace(iow.sim, &world_trace);
+}
+
+void iow_watch_end(void)
+{
+    memset(&iow.watch, 0, sizeof(iow.watch));
+    vsr_sim_set_trace(iow.sim, iow.trace ? &world_trace : NULL);
+}
+
 /* -------------------------------------------------------------------------
  * Leases and events
  * ---------------------------------------------------------------------- */
@@ -1047,6 +1351,12 @@ static struct iow_lease *lease_take(struct iow_app *app)
     }
     CHECK(false);
     return NULL;
+}
+
+static unsigned char *lease_bytes(const struct iow_app *app,
+                                  const struct iow_lease *slot)
+{
+    return lease_memory[app->node->index][app->index][slot - app->leases];
 }
 
 uint32_t iow_leases_out(const struct iow_app *app)
@@ -1124,14 +1434,27 @@ void iow_make_request(struct iow_app *app, uint64_t client, uint64_t number,
 {
     struct iow_lease *slot = lease_take(app);
     uint64_t route = app->next_route++;
+    uint32_t size = iow.request_bytes != 0 ? iow.request_bytes : 8;
+    struct vsr_id id = iow_client(client);
 
+    CHECK(size >= 8 && size <= IOW_COMMAND_MAX &&
+          size <= app->options.core.limits.command_bytes);
     put64(slot->bytes, number);
-    slot->span.data = slot->bytes;
-    slot->span.size = 8;
-    slot->blob.spans = &slot->span;
-    slot->blob.size = 8;
+    slot->spans[0].data = slot->bytes;
+    slot->spans[0].size = 8;
+    slot->blob.spans = slot->spans;
+    slot->blob.size = size;
     slot->blob.count = 1;
-    slot->request.id.client = iow_client(client);
+    if (size > 8) {
+        /* The rest: the pattern at an offset of the client and number. */
+        uint64_t offset =
+            mix(id.hi ^ mix(id.lo ^ mix(number))) % IOW_COMMAND_MAX;
+
+        slot->spans[1].data = command_pattern + offset;
+        slot->spans[1].size = size - 8;
+        slot->blob.count = 2;
+    }
+    slot->request.id.client = id;
     slot->request.id.number = number;
     slot->request.epoch = app->status.epoch;
     slot->request.type = VSR_REQUEST_COMMAND;
@@ -1154,36 +1477,127 @@ uint64_t iow_request(struct iow_app *app, uint64_t client, uint64_t number)
     return event.event.id;
 }
 
+uint64_t iow_submit_request(struct iow_app *app,
+                            const struct vsr_request *request)
+{
+    const struct vsr_blob *body = request->body;
+    struct iow_lease *slot = lease_take(app);
+    unsigned char *bytes = lease_bytes(app, slot);
+    uint64_t route = app->next_route++;
+    size_t filled = 0;
+
+    CHECK(request->type == VSR_REQUEST_COMMAND && body != NULL);
+    CHECK(body->size <= IOW_BODY_MAX &&
+          body->size <= app->options.core.limits.command_bytes);
+    for (uint32_t i = 0; i < body->count; ++i) {
+        CHECK(body->spans[i].size <= body->size - filled);
+        memcpy(bytes + filled, body->spans[i].data, body->spans[i].size);
+        filled += body->spans[i].size;
+    }
+    CHECK(filled == body->size);
+    if (filled > 0) {
+        slot->spans[0].data = bytes;
+        slot->spans[0].size = filled;
+        slot->blob.spans = slot->spans;
+        slot->blob.size = filled;
+        slot->blob.count = 1;
+    }
+    slot->request = *request;
+    slot->request.body = &slot->blob;
+    iow_core_event(app, VSR_EVENT_REQUEST, 0, route, &slot->request, slot->id);
+    return route;
+}
+
+uint64_t iow_client_query(struct iow_app *app, struct vsr_id client)
+{
+    struct iow_lease *slot = lease_take(app);
+    uint64_t route = app->next_route++;
+
+    slot->request.id.client = client;
+    iow_core_event(app, VSR_EVENT_CLIENT_QUERY, 0, route,
+                   &slot->request.id.client, slot->id);
+    return route;
+}
+
+uint64_t iow_read_barrier(struct iow_app *app,
+                          const struct vsr_read_barrier *barrier)
+{
+    struct iow_lease *slot = lease_take(app);
+    uint64_t cookie = app->next_route++;
+
+    slot->barrier = *barrier;
+    iow_core_event(app, VSR_EVENT_READ, 0, cookie, &slot->barrier, slot->id);
+    return cookie;
+}
+
+uint64_t iow_read(struct iow_app *app, uint64_t min_op, uint32_t consistency)
+{
+    const struct vsr_read_barrier barrier = {
+        .min_op = min_op,
+        .deadline_ns = VSR_NO_DEADLINE,
+        .consistency = consistency,
+    };
+
+    return iow_read_barrier(app, &barrier);
+}
+
+/* `to` is a copy of `from`, its members in `members`, an array of
+ * IOW_MEMBERS. */
+static void membership_copy(struct vsr_membership *to,
+                            struct vsr_member *members,
+                            const struct vsr_membership *from)
+{
+    CHECK(from->count >= 1 && from->count <= IOW_MEMBERS);
+    memcpy(members, from->members, from->count * sizeof(members[0]));
+    *to = *from;
+    to->members = members;
+}
+
+/* Members 1..count in `members`, an array of IOW_MEMBERS: all FULL, f =
+ * (count - 1) / 2, in `epoch`. */
+static struct vsr_membership membership_first(struct vsr_member *members,
+                                              uint64_t epoch, uint32_t count)
+{
+    struct vsr_membership first;
+
+    CHECK(count <= IOW_MEMBERS);
+    memset(&first, 0, sizeof(first));
+    for (uint32_t i = 0; i < count; ++i) {
+        members[i].id = i + 1;
+        members[i].role = VSR_MEMBER_FULL;
+        members[i].reserved = 0;
+    }
+    first.epoch = epoch;
+    first.members = members;
+    first.count = count;
+    first.faults = (count - 1) / 2;
+    return first;
+}
+
+uint64_t iow_reconfigure_to(struct iow_app *app, uint64_t client,
+                            uint64_t number, const struct vsr_membership *to)
+{
+    struct iow_lease *slot = lease_take(app);
+    uint64_t route = app->next_route++;
+
+    CHECK(to->epoch >= 1);
+    membership_copy(&slot->membership, slot->members, to);
+    slot->request.id.client = iow_client(client);
+    slot->request.id.number = number;
+    slot->request.epoch = to->epoch - 1;
+    slot->request.type = VSR_REQUEST_RECONFIGURE;
+    slot->request.body = &slot->membership;
+    iow_core_event(app, VSR_EVENT_REQUEST, 0, route, &slot->request, slot->id);
+    return route;
+}
+
 uint64_t iow_reconfigure(struct iow_app *app, uint64_t client, uint64_t number,
                          uint64_t epoch, uint32_t count)
 {
-    struct iow_lease *slot = lease_take(app);
-    struct vsr_io_event event;
+    struct vsr_member members[IOW_MEMBERS];
+    const struct vsr_membership to = membership_first(members, epoch, count);
 
-    CHECK(count <= IOW_MEMBERS);
-    for (uint32_t i = 0; i < count; ++i) {
-        slot->members[i].id = i + 1;
-        slot->members[i].role = VSR_MEMBER_FULL;
-        slot->members[i].reserved = 0;
-    }
-    slot->membership.epoch = epoch;
-    slot->membership.members = slot->members;
-    slot->membership.count = count;
-    slot->membership.faults = (count - 1) / 2;
-    slot->request.id.client = iow_client(client);
-    slot->request.id.number = number;
-    slot->request.epoch = epoch - 1;
-    slot->request.type = VSR_REQUEST_RECONFIGURE;
-    slot->request.body = &slot->membership;
-    memset(&event, 0, sizeof(event));
-    event.replica = app->replica;
-    event.kind = VSR_IO_EVENT_CORE;
-    event.event.type = VSR_EVENT_REQUEST;
-    event.event.id = app->next_route++;
-    event.event.data = &slot->request;
-    event.event.lease = slot->id;
-    iow_queue(app->node, &event);
-    return event.event.id;
+    return iow_reconfigure_to(app, client, number, &to);
 }
 
 /* -------------------------------------------------------------------------
@@ -1221,6 +1635,17 @@ static struct iow_history *history_of(const struct iow_app *app)
     return NULL;
 }
 
+/* The request that `op` executes, as its first replica sees it. */
+static void history_request(struct iow_app *app, const struct vsr_entry *entry)
+{
+    struct iow_history *h = history_of(app);
+
+    if (app->check_history && entry->op < IOW_HISTORY && !h->known[entry->op]) {
+        h->client[entry->op] = entry->request.client.lo;
+        h->number[entry->op] = entry->request.number;
+    }
+}
+
 /* The digest after `op` is the same on every replica that reaches it. */
 static void history_check(struct iow_app *app, uint64_t op, uint64_t digest)
 {
@@ -1253,8 +1678,7 @@ static uint64_t fold_entry(uint64_t digest, const struct vsr_entry *entry)
     put64(head + 8, entry->request.client.hi);
     put64(head + 16, entry->request.client.lo);
     put64(head + 24, entry->request.number);
-    digest = fnv(digest == 0 ? UINT64_C(0xCBF29CE484222325) : digest, head,
-                 sizeof(head));
+    digest = fnv(digest == 0 ? FNV_BASIS : digest, head, sizeof(head));
     if (body != NULL) {
         for (uint32_t i = 0; i < body->count; ++i) {
             digest = fnv(digest, body->spans[i].data, body->spans[i].size);
@@ -1267,11 +1691,16 @@ static void complete_apply(struct iow_app *app, uint64_t id,
                            const struct vsr_apply *apply)
 {
     struct iow_lease *slot = lease_take(app);
+    const uint64_t limit = app->options.core.limits.result_bytes;
+    const size_t capacity = limit < IOW_RESULT_MAX ? limit : IOW_RESULT_MAX;
 
     CHECK(apply->batch.count <= 16);
     for (uint32_t i = 0; i < apply->batch.count; ++i) {
         const struct vsr_entry *entry = &apply->batch.entries[i];
         struct vsr_value *value = &slot->values[i];
+        unsigned char *result =
+            lease_bytes(app, slot) + (size_t)i * IOW_RESULT_MAX;
+        size_t length = 0;
 
         memset(value, 0, sizeof(*value));
         if (entry->op != app->applied_op + 1) {
@@ -1286,13 +1715,23 @@ static void complete_apply(struct iow_app *app, uint64_t id,
         if (entry->type == VSR_REQUEST_COMMAND) {
             app->digest = fold_entry(app->digest, entry);
             app->commands++;
-            put64(slot->results[i], app->digest);
-            slot->result_spans[i].data = slot->results[i];
-            slot->result_spans[i].size = 8;
+        }
+        if (app->application != NULL) {
+            value->code = app->application->apply(
+                app->state, entry, (char *)result, capacity, &length);
+            CHECK(length <= capacity);
+        } else if (entry->type == VSR_REQUEST_COMMAND) {
+            put64(result, app->digest);
+            length = 8;
+        }
+        if (length > 0) {
+            slot->result_spans[i].data = result;
+            slot->result_spans[i].size = length;
             value->data.spans = &slot->result_spans[i];
-            value->data.size = 8;
+            value->data.size = length;
             value->data.count = 1;
         }
+        history_request(app, entry);
         history_check(app, entry->op, app->digest);
     }
     slot->applied.results = apply->batch.count > 0 ? slot->values : NULL;
@@ -1303,37 +1742,52 @@ static void complete_apply(struct iow_app *app, uint64_t id,
                    slot->id);
 }
 
-/* The reply of an executed request carries the digest after its op, the
- * same on every replica and at every retry (exactly once). */
-static void reply_check(const struct iow_app *app,
-                        const struct vsr_reply *reply)
+/* The digest application's result is the digest after the reply's op, the
+ * same on every replica. */
+static void digest_check(const struct iow_app *app,
+                         const struct vsr_reply *reply)
 {
     const struct vsr_blob *blob = &reply->result.data;
     unsigned char bytes[8];
-    uint64_t result;
-    struct iow_reply_record *record = NULL;
     size_t filled = 0;
+
+    if (blob->size == 0) {
+        return; /* A control entry's empty result. */
+    }
+    CHECK(blob->size == sizeof(bytes));
+    for (uint32_t i = 0; i < blob->count; ++i) {
+        size_t take = blob->spans[i].size;
+
+        CHECK(take <= sizeof(bytes) - filled);
+        memcpy(bytes + filled, blob->spans[i].data, take);
+        filled += take;
+    }
+    CHECK(filled == sizeof(bytes));
+    if (app->check_history && reply->op < IOW_HISTORY &&
+        history_of(app)->known[reply->op]) {
+        CHECK(history_of(app)->digest[reply->op] == get64(bytes));
+    }
+}
+
+/* Every reply to one executed request carries the same op, code and result
+ * (exactly once). */
+static void reply_check(const struct iow_app *app,
+                        const struct vsr_reply *reply)
+{
+    const struct vsr_value *value = &reply->result;
+    struct iow_reply_record *record = NULL;
+    uint64_t result;
 
     if ((reply->flags & VSR_REPLY_EXECUTED) == 0) {
         return;
     }
-    CHECK(blob->size == 8 || blob->size == 0);
-    memset(bytes, 0, sizeof(bytes));
-    if (blob->size == 0) {
-        filled = 8; /* A control entry's empty result. */
+    if (app->application == NULL) {
+        digest_check(app, reply);
     }
-    for (uint32_t i = 0; i < blob->count && filled < 8; ++i) {
-        size_t take = blob->spans[i].size;
-
-        CHECK(filled + take <= 8);
-        memcpy(bytes + filled, blob->spans[i].data, take);
-        filled += take;
-    }
-    CHECK(filled == 8);
-    result = get64(bytes);
-    if (blob->size == 8 && app->check_history && reply->op < IOW_HISTORY &&
-        history_of(app)->known[reply->op]) {
-        CHECK(history_of(app)->digest[reply->op] == result);
+    result = fnv(FNV_BASIS, &value->code, sizeof(value->code));
+    for (uint32_t i = 0; i < value->data.count; ++i) {
+        result =
+            fnv(result, value->data.spans[i].data, value->data.spans[i].size);
     }
     for (uint32_t i = 0; i < iow.replies_count; ++i) {
         if (id_equal(iow.replies[i].cluster, app->options.core.cluster) &&
@@ -1347,8 +1801,8 @@ static void reply_check(const struct iow_app *app,
         if (record->op != reply->op || record->result != result) {
             fprintf(stderr,
                     "request %" PRIu64 "/%" PRIu64 " replied op %" PRIu64
-                    " result %" PRIx64 ", earlier op %" PRIu64
-                    " result %" PRIx64 "\n",
+                    " result hash %" PRIx64 ", earlier op %" PRIu64
+                    " result hash %" PRIx64 "\n",
                     reply->request.client.lo, reply->request.number, reply->op,
                     result, record->op, record->result);
             CHECK(false);
@@ -1367,21 +1821,101 @@ static void reply_check(const struct iow_app *app,
 static struct iow_snapshot *snapshot_find(struct iow_app *app, struct vsr_id id)
 {
     for (uint32_t i = 0; i < IOW_SNAPSHOTS; ++i) {
-        if (app->snapshots[i].used && id_equal(app->snapshots[i].id, id)) {
+        if (app->snapshots[i].used && app->snapshots[i].fault == VSR_IO_OK &&
+            id_equal(app->snapshots[i].id, id)) {
             return &app->snapshots[i];
         }
     }
     return NULL;
 }
 
+void iow_image_fault(struct iow_app *app, struct vsr_id id, int32_t status)
+{
+    struct iow_snapshot *s = snapshot_find(app, id);
+
+    CHECK(app->node->crashed && s != NULL && s->synced);
+    CHECK(status == VSR_IO_NOT_FOUND || status == VSR_IO_CORRUPT);
+    s->fault = status;
+}
+
+/* The status iow_image_fault left for an INSTALL of `id`: the same for each
+ * one, a restart's included, until a FETCH brings the image. */
+static int32_t image_fault_of(const struct iow_app *app, struct vsr_id id)
+{
+    for (uint32_t i = 0; i < IOW_SNAPSHOTS; ++i) {
+        const struct iow_snapshot *s = &app->snapshots[i];
+
+        if (s->used && s->fault != VSR_IO_OK && id_equal(s->id, id)) {
+            return s->fault;
+        }
+    }
+    return VSR_IO_OK;
+}
+
+/* W7: what installs or recovers a checkpoint finds its image held. */
+static const struct iow_snapshot *
+image_held(struct iow_app *app, struct vsr_id id, uint64_t op, const char *what)
+{
+    const struct iow_snapshot *s = snapshot_find(app, id);
+
+    if (s == NULL || s->op != op) {
+        fprintf(stderr,
+                "node %u replica %" PRIu64
+                ": the %s names checkpoint %016" PRIx64 "%016" PRIx64
+                " at op %" PRIu64
+                ", whose image the application doesn't hold\n",
+                app->node->index, app->options.core.replica, what, id.hi, id.lo,
+                op);
+        CHECK(false);
+    }
+    return s;
+}
+
+/* What the store recovered, read after the poll that made it READY. The
+ * core may have STOREd by then, but nothing of that is on media, so `durable`
+ * is still what recovery found, and another checkpoint takes an op of the
+ * application's first. */
+static void recovery_check(struct iow_app *app)
+{
+    const struct vsr_io_store *store;
+
+    if (!app->attached || app->recovered ||
+        app->options.core.start_mode != VSR_START_RECOVER) {
+        return;
+    }
+    store = &app->replica->store;
+    if (store->state != VSR_IO_STORE_READY) {
+        return;
+    }
+    app->recovered = true;
+    app->recovered_sequence = store->durable;
+    if (store->hard.role != VSR_MEMBER_FULL ||
+        (store->anchor.id.hi == 0 && store->anchor.id.lo == 0)) {
+        return;
+    }
+    app->recovered_checkpoint = store->anchor.id;
+    app->recovered_checkpoint_op = store->anchor.op;
+    (void)image_held(app, store->anchor.id, store->anchor.op, "recovered log");
+}
+
+/* An image taken by a CAPTURE or a FETCH. One the application already holds
+ * stays as durable as it is; a lost or damaged one is replaced. */
 static void snapshot_keep(struct iow_app *app, struct vsr_id id, uint64_t op,
                           uint64_t digest)
 {
     struct iow_snapshot *s = snapshot_find(app, id);
 
+    for (uint32_t i = 0; i < IOW_SNAPSHOTS; ++i) {
+        if (app->snapshots[i].used && app->snapshots[i].fault != VSR_IO_OK &&
+            id_equal(app->snapshots[i].id, id)) {
+            app->snapshots[i].used = false;
+        }
+    }
     for (uint32_t i = 0; s == NULL && i < IOW_SNAPSHOTS; ++i) {
         if (!app->snapshots[i].used) {
             s = &app->snapshots[i];
+            s->captured = s->synced = false;
+            s->fault = VSR_IO_OK;
         }
     }
     CHECK(s != NULL);
@@ -1389,6 +1923,35 @@ static void snapshot_keep(struct iow_app *app, struct vsr_id id, uint64_t op,
     s->id = id;
     s->op = op;
     s->digest = digest;
+}
+
+/* Keeps what the application captured under `id`, which is the world's only
+ * one: engines draw them at random. */
+static void image_add(struct iow_app *app, struct vsr_id id)
+{
+    struct iow_image *image;
+
+    iow.images = realloc(iow.images,
+                         (iow.images_count + (size_t)1) * sizeof(*iow.images));
+    CHECK(iow.images != NULL);
+    image = &iow.images[iow.images_count++];
+    image->cluster = app->options.core.cluster;
+    image->id = id;
+    image->bytes = app->application->capture(app->state, &image->size);
+    CHECK(image->bytes != NULL);
+}
+
+static const struct iow_image *image_find(const struct iow_app *app,
+                                          struct vsr_id id)
+{
+    for (uint32_t i = 0; i < iow.images_count; ++i) {
+        if (id_equal(iow.images[i].cluster, app->options.core.cluster) &&
+            id_equal(iow.images[i].id, id)) {
+            return &iow.images[i];
+        }
+    }
+    CHECK(false);
+    return NULL;
 }
 
 /* The digest and op a checkpoint's manifest carries. */
@@ -1423,9 +1986,9 @@ static void complete_checkpoint(struct iow_app *app, uint64_t id,
     if (manifest) {
         put64(slot->bytes, digest);
         put64(slot->bytes + 8, checkpoint->op);
-        slot->span.data = slot->bytes;
-        slot->span.size = 16;
-        slot->checkpoint.manifest.spans = &slot->span;
+        slot->spans[0].data = slot->bytes;
+        slot->spans[0].size = 16;
+        slot->checkpoint.manifest.spans = slot->spans;
         slot->checkpoint.manifest.size = 16;
         slot->checkpoint.manifest.count = 1;
     }
@@ -1440,6 +2003,12 @@ static void app_capture(struct iow_app *app, const struct vsr_op *op)
     CHECK(task != NULL && task->checkpoint != NULL);
     CHECK(task->checkpoint->id.hi != 0 || task->checkpoint->id.lo != 0);
     app->captures++;
+    /* The engine's half of the last CAPTURE failed (vsr-io.h). */
+    for (uint32_t i = 0; i < IOW_SNAPSHOTS; ++i) {
+        if (app->snapshots[i].captured) {
+            app->snapshots[i].used = app->snapshots[i].captured = false;
+        }
+    }
     if (app->capture_status != VSR_IO_OK) {
         complete_op(app, op->id, app->capture_status);
         return;
@@ -1447,6 +2016,10 @@ static void app_capture(struct iow_app *app, const struct vsr_op *op)
     /* The core fences APPLY around CAPTURE: the application is at op. */
     CHECK(app->applied_op == task->checkpoint->op);
     snapshot_keep(app, task->checkpoint->id, task->checkpoint->op, app->digest);
+    snapshot_find(app, task->checkpoint->id)->captured = true;
+    if (app->application != NULL) {
+        image_add(app, task->checkpoint->id);
+    }
     complete_checkpoint(app, op->id, task->checkpoint, true, app->digest);
 }
 
@@ -1481,6 +2054,7 @@ static void app_fetch(struct iow_app *app, const struct vsr_op *op)
     CHECK(at == task->checkpoint->op);
     if (!app->fetch_by_stream) {
         app->fetches_ok++;
+        snapshot_keep(app, task->checkpoint->id, at, digest);
         complete_checkpoint(app, op->id, task->checkpoint, false, 0);
         return;
     }
@@ -1516,6 +2090,8 @@ static void app_fetch_end(struct iow_app *app, const struct iow_rstream *s)
     if (s->status == VSR_IO_OK && !s->mismatch &&
         s->received == IOW_APPSNAP_BYTES) {
         app->fetches_ok++;
+        snapshot_keep(app, app->fetch.checkpoint->id, app->fetch.checkpoint->op,
+                      app->fetch.digest);
         complete_checkpoint(app, op, app->fetch.checkpoint, false, 0);
         return;
     }
@@ -1534,15 +2110,49 @@ static void app_install(struct iow_app *app, const struct vsr_op *op)
         CHECK(task->op == 0);
         app->digest = 0;
         app->applied_op = 0;
+        memset(&app->installed, 0, sizeof(app->installed));
+        if (app->application != NULL) {
+            app->application->reset(app->state);
+        }
     } else {
+        int32_t fault = image_fault_of(app, task->checkpoint->id);
+
+        if (fault != VSR_IO_OK) {
+            app->image_faults++;
+            complete_op(app, op->id, fault);
+            return;
+        }
         manifest_read(task->checkpoint, &digest, &at);
         CHECK(at == task->checkpoint->op);
         history_check(app, at, digest);
+        CHECK(image_held(app, task->checkpoint->id, at, "INSTALL")->digest ==
+              digest);
         app->digest = digest;
         app->applied_op = at;
-        snapshot_keep(app, task->checkpoint->id, at, digest);
+        app->installed = task->checkpoint->id;
+        if (app->application != NULL) {
+            const struct iow_image *image =
+                image_find(app, task->checkpoint->id);
+
+            app->application->install(app->state, image->bytes, image->size);
+        }
     }
     complete_op(app, op->id, VSR_IO_OK);
+}
+
+static void app_sync(struct iow_app *app, const struct vsr_op *op)
+{
+    const struct vsr_snapshot_task *task = op->data;
+    struct iow_snapshot *s;
+
+    CHECK(task != NULL && task->checkpoint != NULL);
+    app->syncs++;
+    app->sync_ns = iow_now();
+    s = snapshot_find(app, task->checkpoint->id);
+    CHECK(s != NULL);
+    s->captured = false;
+    s->synced = app->sync_status == VSR_IO_OK;
+    complete_op(app, op->id, app->sync_status);
 }
 
 static void app_drop(struct iow_app *app, const struct vsr_op *op)
@@ -1562,6 +2172,7 @@ static void app_drop(struct iow_app *app, const struct vsr_op *op)
 
 static void app_core_op(struct iow_app *app, const struct vsr_op *op)
 {
+    const struct vsr_read_fence *fence;
     const struct vsr_reply *reply;
 
     switch (op->type) {
@@ -1575,7 +2186,13 @@ static void app_core_op(struct iow_app *app, const struct vsr_op *op)
         complete_apply(app, op->id, op->data);
         return;
     case VSR_OP_READ_READY:
+        fence = op->data;
         app->read_ready++;
+        /* The core fences APPLY around READ_READY, as around CAPTURE. */
+        CHECK(app->applied_op == fence->applied);
+        if (iow.read_ready != NULL) {
+            iow.read_ready(app, fence);
+        }
         complete_op(app, op->id, VSR_IO_OK);
         return;
     case VSR_OP_REPLY:
@@ -1592,6 +2209,9 @@ static void app_core_op(struct iow_app *app, const struct vsr_op *op)
             app->replies_executed++;
         }
         reply_check(app, reply);
+        if (iow.reply != NULL) {
+            iow.reply(app, op->arg, reply);
+        }
         complete_op(app, op->id, VSR_IO_OK);
         return;
     case VSR_OP_SNAPSHOT_CAPTURE:
@@ -1601,9 +2221,7 @@ static void app_core_op(struct iow_app *app, const struct vsr_op *op)
         app_fetch(app, op);
         return;
     case VSR_OP_SNAPSHOT_SYNC:
-        app->syncs++;
-        app->sync_ns = iow_now();
-        complete_op(app, op->id, VSR_IO_OK);
+        app_sync(app, op);
         return;
     case VSR_OP_SNAPSHOT_INSTALL:
         app_install(app, op);
@@ -1719,21 +2337,30 @@ void iow_release_data(struct iow_node *n)
     n->held_data_count = 0;
 }
 
+/* A record that nobody uses, else that of an application's image served: an
+ * ended pattern's stays for the test to look at. */
 static struct iow_sstream *sstream_take(struct iow_node *n)
 {
-    for (uint32_t i = 0; i < IOW_STREAMS; ++i) {
-        if (!n->sstreams[i].used) {
-            struct iow_sstream *s = &n->sstreams[i];
-            unsigned char *buffer = s->buffer;
+    struct iow_sstream *s = NULL;
+    unsigned char *buffer;
 
-            memset(s, 0, sizeof(*s));
-            s->buffer = buffer;
-            s->used = true;
-            return s;
+    for (uint32_t i = 0; i < IOW_STREAMS; ++i) {
+        struct iow_sstream *r = &n->sstreams[i];
+
+        if (!r->used) {
+            s = r;
+            break;
+        }
+        if (s == NULL && r->ended && r->kind == IOW_STREAM_APPSNAP) {
+            s = r;
         }
     }
-    CHECK(false);
-    return NULL;
+    CHECK(s != NULL);
+    buffer = s->buffer;
+    memset(s, 0, sizeof(*s));
+    s->buffer = buffer;
+    s->used = true;
+    return s;
 }
 
 /* The source of a harness stream: decides from the request's bytes. */
@@ -2038,7 +2665,9 @@ static void app_op(struct iow_node *n, const struct vsr_io_op *op)
  * ---------------------------------------------------------------------- */
 
 /* Submits the pending events in order; AGAIN keeps the rest for the next
- * poll, anything else is a harness failure. */
+ * poll, anything else is a harness failure. What the engine still refuses when
+ * an iteration ends waits for the next one: only something else that happens
+ * on the node can make room for it. */
 static void submit_pending(struct iow_node *n)
 {
     uint32_t consumed = 0;
@@ -2069,6 +2698,33 @@ static void foreign_complete(struct iow_node *n, const struct vsr_io_cqe *cqe)
     }
 }
 
+/* vsr-io.h's rule for a refused submission: keep the records not taken,
+ * less the PROVIDE records when any was taken (they ran), then wait the
+ * engine's backoff with no records, ended early by a completion. */
+static void iterate_refused(struct iow_node *n, const struct vsr_io_sqe *sqes,
+                            uint32_t count, uint32_t taken, uint64_t now)
+{
+    uint64_t backoff;
+
+    CHECK(taken <= count);
+    n->kept_count = 0;
+    for (uint32_t i = taken; i < count; ++i) {
+        if (taken > 0 && sqes[i].opcode == VSR_IO_SQE_PROVIDE) {
+            continue;
+        }
+        n->kept[n->kept_count++] = sqes[i];
+    }
+    n->refusals++;
+    backoff = vsr_io_engine_backoff(n->io, n->refusals);
+    n->retry_at = now + backoff;
+    n->deadline = n->retry_at;
+    n->busy = false;
+    if (iow.backend == IOW_SIM) {
+        CHECK(n->ex.ops->submit_and_wait(n->ex.ctx, NULL, 0, NULL, 1, 0,
+                                         n->retry_at) == 0);
+    }
+}
+
 void iow_iterate(struct iow_node *n)
 {
     struct vsr_io_cqe cqes[CQES];
@@ -2080,9 +2736,11 @@ void iow_iterate(struct iow_node *n)
     uint64_t now = n->ex.ops->now(n->ex.ctx);
     uint32_t reaped = n->ex.ops->reap(n->ex.ctx, cqes, CQES);
     uint32_t count = 0;
+    uint32_t taken = 0;
     uint64_t deadline = 0;
     uint32_t rounds = 0;
     bool busy = reaped > 0;
+    int rc;
 
     if (iow.trace) {
         fprintf(stderr, "iterate node %u at %" PRIu64 " reaped %u\n", n->index,
@@ -2104,6 +2762,9 @@ void iow_iterate(struct iow_node *n)
         CHECK(PURE(n,
                    vsr_io_poll(n->io, now, ops, n->hold_ops != 0 ? 0 : capacity,
                                &k, &flags)) == VSR_OK);
+        for (uint32_t r = 0; r < IOW_REPLICAS; ++r) {
+            recovery_check(&n->apps[r]);
+        }
         for (uint32_t i = 0; i < k; ++i) {
             copy_op(&copies[i], &ops[i]);
         }
@@ -2138,10 +2799,18 @@ void iow_iterate(struct iow_node *n)
         }
         CHECK(rounds < 10000);
     }
-    CHECK(PURE(n, vsr_io_prepare(n->io, now, sqes, BATCH, &count, &deadline)) ==
-          VSR_OK);
-    if (n->pending_count > 0) {
+    if (n->kept_count > 0 && (iow.backend == IOW_SIM || now >= n->retry_at)) {
+        /* A refused submission's records go out first and alone, with no
+         * prepare until they are taken (vsr-io.h's loop). */
+        memcpy(sqes, n->kept, (size_t)n->kept_count * sizeof(sqes[0]));
+        count = n->kept_count;
         deadline = now;
+    } else if (n->kept_count > 0) {
+        /* Rings: the backoff is the idle wait's. */
+        deadline = n->retry_at;
+    } else {
+        CHECK(PURE(n, vsr_io_prepare(n->io, now, sqes, BATCH, &count,
+                                     &deadline)) == VSR_OK);
     }
     if (count > 0) {
         busy = true;
@@ -2153,7 +2822,7 @@ void iow_iterate(struct iow_node *n)
     /* An iteration that did nothing and asks to run again at once (its
      * deadline already past) is a busy loop in the code under test when it
      * repeats: a real loop would spin at full CPU. */
-    if (!busy && n->pending_count == 0 && deadline <= now) {
+    if (!busy && deadline <= now) {
         if (++n->spins >= 1000) {
             fprintf(stderr,
                     "node %u spins: nothing to do, deadline %" PRIu64
@@ -2168,16 +2837,22 @@ void iow_iterate(struct iow_node *n)
     n->deadline = deadline;
     n->busy = busy;
     if (iow.backend == IOW_SIM) {
-        CHECK(n->ex.ops->submit_and_wait(n->ex.ctx, sqes, count, 1, 0,
-                                         deadline) == 0);
+        rc = n->ex.ops->submit_and_wait(n->ex.ctx, sqes, count, &taken, 1, 0,
+                                        deadline);
     } else {
-        int rc = n->ex.ops->submit_and_wait(n->ex.ctx, sqes, count, 0, 0, 0);
-
-        if (rc != 0) {
-            fprintf(stderr, "node %u: submit_and_wait %d\n", n->index, rc);
-            CHECK(false);
-        }
+        rc =
+            n->ex.ops->submit_and_wait(n->ex.ctx, sqes, count, &taken, 0, 0, 0);
     }
+    if (rc == 0) {
+        n->kept_count = 0;
+        n->refusals = 0;
+        return;
+    }
+    if (vsr_io_errno_class(rc) == VSR_IO_ERRNO_PROGRAMMING) {
+        fprintf(stderr, "node %u: submit_and_wait %d\n", n->index, rc);
+        CHECK(false);
+    }
+    iterate_refused(n, sqes, count, taken, now);
 }
 
 static bool node_ready(const struct iow_node *n)
@@ -2244,6 +2919,12 @@ bool iow_round(void)
         if (iow.backend == IOW_SIM ? node_ready(n) : n->open) {
             iow_iterate(n);
             ran = true;
+            if (iow.iterated != NULL) {
+                iow.iterated(n);
+            }
+        }
+        if (iow.watch.halted) {
+            return true;
         }
     }
     if (iow.backend == IOW_SIM) {
@@ -2286,7 +2967,8 @@ static void sim_stop_at(uint64_t ns)
         sqe.offset = ns;
         sqe.user_data =
             VSR_IO_USER_DATA(IOW_APP_OWNER, (UINT64_C(0x71) << 40) | counter++);
-        CHECK(n->ex.ops->submit_and_wait(n->ex.ctx, &sqe, 1, 0, 0, 0) == 0);
+        CHECK(n->ex.ops->submit_and_wait(n->ex.ctx, &sqe, 1, NULL, 0, 0, 0) ==
+              0);
         return;
     }
 }
@@ -2308,7 +2990,7 @@ bool iow_run_until(iow_predicate until, void *ctx, uint64_t ns)
         if (until(ctx)) {
             return true;
         }
-        if (iow_now() >= end || !alive) {
+        if (iow_now() >= end || !alive || iow.watch.halted) {
             return until(ctx);
         }
     }
@@ -2324,7 +3006,7 @@ void iow_run_for(uint64_t ns)
         sim_stop_at(ns);
     }
     for (uint64_t round = 0; round < UINT64_C(20000000); ++round) {
-        if (iow_now() >= end || !iow_round()) {
+        if (iow_now() >= end || iow.watch.halted || !iow_round()) {
             return;
         }
     }
@@ -2344,7 +3026,7 @@ static int32_t caller_record(struct iow_node *n, struct vsr_io_sqe *sqe)
     sqe->user_data = VSR_IO_USER_DATA(IOW_APP_OWNER, counter++);
     n->foreign_user_data = sqe->user_data;
     n->foreign_seen = false;
-    CHECK(n->ex.ops->submit_and_wait(n->ex.ctx, sqe, 1, 0, 0, 0) == 0);
+    CHECK(n->ex.ops->submit_and_wait(n->ex.ctx, sqe, 1, NULL, 0, 0, 0) == 0);
     for (uint32_t i = 0; i < 1000000 && !n->foreign_seen; ++i) {
         struct vsr_io_cqe cqes[CQES];
         uint32_t reaped = n->ex.ops->reap(n->ex.ctx, cqes, CQES);
@@ -2362,7 +3044,7 @@ static int32_t caller_record(struct iow_node *n, struct vsr_io_sqe *sqe)
         if (iow.backend == IOW_SIM) {
             (void)vsr_sim_advance(iow.sim);
         } else {
-            CHECK(n->ex.ops->submit_and_wait(n->ex.ctx, NULL, 0, 1, 0,
+            CHECK(n->ex.ops->submit_and_wait(n->ex.ctx, NULL, 0, NULL, 1, 0,
                                              monotonic() + IOW_MS) == 0);
         }
     }
@@ -2388,6 +3070,80 @@ void iow_make_directory(struct iow_node *n, const char *path)
         rc = caller_record(n, &sqe);
         CHECK(rc == 0 || rc == -EEXIST);
     }
+}
+
+/* Opens `path` at IOW_ROOT_SLOT. */
+static void caller_open(struct iow_node *n, const char *path, uint32_t flags)
+{
+    struct vsr_io_sqe sqe;
+
+    memset(&sqe, 0, sizeof(sqe));
+    sqe.opcode = VSR_IO_SQE_OPENAT;
+    sqe.flags = VSR_IO_SQE_DIRECT;
+    sqe.fd = VSR_SIM_ROOT;
+    sqe.fd2 = (int32_t)IOW_ROOT_SLOT;
+    sqe.addr = path;
+    sqe.op_flags = flags;
+    sqe.length = (flags & O_CREAT) != 0 ? 0644 : 0;
+    CHECK(caller_record(n, &sqe) == (int32_t)IOW_ROOT_SLOT);
+}
+
+/* FSYNCs and closes what caller_open opened. */
+static void caller_sync_close(struct iow_node *n)
+{
+    struct vsr_io_sqe sqe;
+
+    memset(&sqe, 0, sizeof(sqe));
+    sqe.opcode = VSR_IO_SQE_FSYNC;
+    sqe.flags = VSR_IO_SQE_FIXED_FILE;
+    sqe.fd = (int32_t)IOW_ROOT_SLOT;
+    CHECK(caller_record(n, &sqe) == 0);
+    memset(&sqe, 0, sizeof(sqe));
+    sqe.opcode = VSR_IO_SQE_CLOSE;
+    sqe.flags = VSR_IO_SQE_FIXED_FILE;
+    sqe.fd = (int32_t)IOW_ROOT_SLOT;
+    CHECK(caller_record(n, &sqe) == 0);
+}
+
+void iow_sync_root(struct iow_node *n)
+{
+    CHECK(iow.backend == IOW_SIM);
+    caller_open(n, ".", O_RDONLY | O_DIRECTORY);
+    caller_sync_close(n);
+}
+
+void iow_make_file(struct iow_node *n, const char *directory, const char *name,
+                   const void *bytes, uint32_t size)
+{
+    struct vsr_io_sqe sqe;
+    char path[512];
+    int written = snprintf(path, sizeof(path), "%s/%s", directory, name);
+
+    CHECK(iow.backend == IOW_SIM);
+    CHECK(written > 0 && (size_t)written < sizeof(path));
+    caller_open(n, path, O_RDWR | O_CREAT | O_EXCL);
+    memset(&sqe, 0, sizeof(sqe));
+    sqe.opcode = VSR_IO_SQE_WRITE;
+    sqe.flags = VSR_IO_SQE_FIXED_FILE;
+    sqe.fd = (int32_t)IOW_ROOT_SLOT;
+    sqe.addr = bytes;
+    sqe.length = size;
+    CHECK(caller_record(n, &sqe) == (int32_t)size);
+    caller_sync_close(n);
+    caller_open(n, directory, O_RDONLY | O_DIRECTORY);
+    caller_sync_close(n);
+}
+
+void iow_unlink(struct iow_node *n, const char *path)
+{
+    struct vsr_io_sqe sqe;
+
+    CHECK(iow.backend == IOW_SIM);
+    memset(&sqe, 0, sizeof(sqe));
+    sqe.opcode = VSR_IO_SQE_UNLINKAT;
+    sqe.fd = VSR_SIM_ROOT;
+    sqe.addr = path;
+    CHECK(caller_record(n, &sqe) == 0);
 }
 
 void iow_caller_file(struct iow_node *n)
@@ -2437,17 +3193,8 @@ void iow_replica_options(struct iow_app *app, struct vsr_id cluster,
     char suffix[16] = "";
     int written;
 
-    CHECK(members <= IOW_MEMBERS);
     memset(&app->options, 0, sizeof(app->options));
-    for (uint32_t i = 0; i < members; ++i) {
-        app->members[i].id = i + 1;
-        app->members[i].role = VSR_MEMBER_FULL;
-        app->members[i].reserved = 0;
-    }
-    app->seed.epoch = 0;
-    app->seed.members = app->members;
-    app->seed.count = members;
-    app->seed.faults = (members - 1) / 2;
+    app->seed = membership_first(app->members, 0, members);
     core->cluster = cluster;
     core->incarnation.hi = 0x1Cu;
     core->incarnation.lo = iow.incarnation++;
@@ -2481,6 +3228,11 @@ void iow_replica_options(struct iow_app *app, struct vsr_id cluster,
     app->options.path = app->path;
 }
 
+void iow_replica_seed(struct iow_app *app, const struct vsr_membership *seed)
+{
+    membership_copy(&app->seed, app->members, seed);
+}
+
 struct iow_app *iow_attach_with(struct iow_node *n, uint32_t r)
 {
     struct iow_app *app = &n->apps[r];
@@ -2497,14 +3249,28 @@ struct iow_app *iow_attach_with(struct iow_node *n, uint32_t r)
     memset(app->reply_statuses, 0, sizeof(app->reply_statuses));
     app->applies = app->applied_entries = app->releases = 0;
     app->captures = app->fetches = app->fetches_ok = app->installs = 0;
+    app->image_faults = 0;
     app->syncs = app->drops = app->read_ready = 0;
     app->sync_ns = app->failed_ns = 0;
+    memset(&app->installed, 0, sizeof(app->installed));
+    app->recovered = false;
+    app->recovered_sequence = app->recovered_checkpoint_op = 0;
+    memset(&app->recovered_checkpoint, 0, sizeof(app->recovered_checkpoint));
     app->hold_apply = false;
     app->held_apply = 0;
     app->digest = 0;
     app->applied_op = 0;
     app->commands = 0;
     app->check_history = true;
+    /* A crash left a state at genesis. */
+    if (app->application != iow.application) {
+        state_drop(app);
+        app->application = iow.application;
+        if (app->application != NULL) {
+            app->state = app->application->create();
+            CHECK(app->state != NULL);
+        }
+    }
     memset(&app->fetch, 0, sizeof(app->fetch));
     if (app->options.core.start_mode != VSR_START_RECOVER) {
         iow_make_directory(n, app->path);
@@ -2604,6 +3370,7 @@ void iow_detach(struct iow_app *app)
     app->attached = false;
     CHECK(iow_leases_out(app) == 0);
     CHECK(vsr_deinit(vsr_io_replica_core(app->replica)) == VSR_OK);
+    state_drop(app);
 }
 
 /* -------------------------------------------------------------------------
@@ -2794,6 +3561,54 @@ bool iow_group_applied(const struct iow_group *g, uint64_t op)
  * Checks and dumps
  * ---------------------------------------------------------------------- */
 
+bool iow_history_at(struct vsr_id cluster, uint64_t op, uint64_t *digest)
+{
+    for (uint32_t i = 0; i < IOW_CLUSTERS; ++i) {
+        const struct iow_history *h = &iow.history[i];
+
+        if (h->used && id_equal(h->cluster, cluster) && op < IOW_HISTORY &&
+            h->known[op]) {
+            *digest = h->digest[op];
+            return true;
+        }
+    }
+    return false;
+}
+
+void iow_check_answers(const struct iow_group *g)
+{
+    const struct iow_history *h = history_of(g->apps[0]);
+    uint64_t last[64] = {0};
+    uint64_t end = 0;
+
+    for (uint64_t op = 0; op < IOW_HISTORY; ++op) {
+        uint64_t client = h->client[op];
+
+        if (h->known[op] && client != 0) {
+            CHECK(client < 64);
+            CHECK(h->number[op] > last[client]);
+            last[client] = h->number[op];
+        }
+    }
+    for (uint32_t i = 0; i < iow.replies_count; ++i) {
+        const struct iow_reply_record *r = &iow.replies[i];
+
+        CHECK(r->op < IOW_HISTORY && h->known[r->op]);
+        CHECK(h->client[r->op] == r->client.lo);
+        CHECK(h->number[r->op] == r->number);
+        end = r->op > end ? r->op : end;
+    }
+    for (uint32_t i = 0; i < g->count; ++i) {
+        const struct iow_app *app = g->apps[i];
+
+        if (app != NULL && app->attached) {
+            CHECK(app->applied_op >= end && app->applied_op < IOW_HISTORY);
+            CHECK(app->applied_op == 0 ||
+                  h->digest[app->applied_op] == app->digest);
+        }
+    }
+}
+
 void iow_check_idle_replica(const struct iow_app *app)
 {
     struct vsr_status core;
@@ -2864,7 +3679,7 @@ void iow_dump_node(const struct iow_node *n)
                 continue;
             }
             fprintf(stderr, "  replica %u: log slot %u dir slot %u serves", r,
-                    rep->store.file_slot, rep->snapshots.dir_slot);
+                    rep->store.file_slot, rep->store.dir_slot);
             for (uint32_t i = 0; i < io->options.limits.streams; ++i) {
                 fprintf(stderr, " %u/%u", rep->snapshots.serves[i].state,
                         rep->snapshots.serves[i].slot);
@@ -2933,12 +3748,12 @@ void iow_dump_node(const struct iow_node *n)
                 " checkpoint %" PRIu64
                 " ops %u leases %u failure %u/%d op %" PRIu64
                 " type %u store readable %" PRIu64 " written %" PRIu64
-                " durable %" PRIu64 " error %d\n",
+                " durable %" PRIu64 " error %d waiting %d room %" PRIu64 "\n",
                 app->options.core.replica, core.state, core.view, core.primary,
                 core.committed, core.applied, core.checkpoint_op,
                 core.outstanding_ops, core.outstanding_leases,
                 core.failure.code, core.failure.status, core.failure.operation,
                 core.failure.operation_type, store.readable, store.written,
-                store.durable, store.error);
+                store.durable, store.error, store.waiting, store.room);
     }
 }

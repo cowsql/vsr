@@ -76,7 +76,10 @@ enum vsr_io_status {
     VSR_IO_NOT_FOUND, /* Absent store/range/snapshot; see LOAD rules. */
     VSR_IO_CORRUPT,   /* Integrity or logical consistency failure. */
     VSR_IO_FAILED,    /* Permanent or ambiguous failure. */
-    VSR_IO_CANCELLED  /* Accesses ended; no success implied. */
+    VSR_IO_CANCELLED, /* Accesses ended; no success implied. */
+    VSR_IO_REFUSED    /* The store doesn't fit the options. RECOVERY load only:
+                         it fails the start with VSR_FAILURE_IDENTITY. On any
+                         other operation it counts as VSR_IO_FAILED. */
 };
 
 enum vsr_durability {
@@ -149,6 +152,15 @@ struct vsr_request_id {
     uint64_t number;      /* Nonzero, increasing; retry with same bytes. */
 };
 
+/*
+ * The core doesn't refuse a RECONFIGURE that names more than f replicas owing a
+ * quorum recovery, with f of the new group (see enum vsr_start_mode). Its
+ * handoff never finishes, and by then the old group takes no more writes.
+ * A learner that restarted without durable state counts among them until it has
+ * settled (docs/vsr-api.md "Initialization"). One that never voted can also
+ * start with JOIN and an empty store before the RECONFIGURE, and then owes
+ * nothing.
+ */
 enum vsr_request_type {
     VSR_REQUEST_COMMAND,     /* body: vsr_blob, including an empty command. */
     VSR_REQUEST_RECONFIGURE, /* body: membership, epoch = request.epoch+1. */
@@ -226,9 +238,11 @@ enum vsr_reply_status {
     VSR_REPLY_NEW_EPOCH,
     VSR_REPLY_BUSY,
     VSR_REPLY_INVALID,
-    VSR_REPLY_LIMIT, /* Never emitted by the core, which leaves an oversized
-                        request unconsumed with VSR_ELIMIT; final in
-                        vsr-client.h. */
+    VSR_REPLY_LIMIT, /* The store takes no more new clients, and this one is
+                        new (VSR_EVENT_CLIENT_ROOM); final in vsr-client.h, so
+                        a quorum has confirmed the primary's view first.
+                        An oversized request gets no reply: it is left
+                        unconsumed with VSR_ELIMIT. */
     VSR_REPLY_STALE_REQUEST,
     VSR_REPLY_CLIENT_UNKNOWN,
     VSR_REPLY_CLIENT_STATE,
@@ -285,11 +299,11 @@ enum vsr_message_type {
     VSR_MSG_PREPARE,           /* number: last op; body: vsr_prepare */
     VSR_MSG_PREPARE_OK,        /* number: last prepared op; body: NULL */
     VSR_MSG_COMMIT,            /* number: commit op; body: NULL */
-    VSR_MSG_START_VIEW_CHANGE, /* number: 0; body: NULL */
-    VSR_MSG_DO_VIEW_CHANGE,    /* number: last op; body: vsr_log_state */
+    VSR_MSG_START_VIEW_CHANGE, /* number: 0; body: vsr_nonce */
+    VSR_MSG_DO_VIEW_CHANGE,    /* number: last op; body: vsr_recovery */
     VSR_MSG_START_VIEW,        /* number: last op; body: vsr_log_state */
     VSR_MSG_RECOVERY,          /* number: 0; body: vsr_recovery */
-    VSR_MSG_RECOVERY_RESPONSE, /* number: last op or 0; body: vsr_recovery */
+    VSR_MSG_RECOVERY_RESPONSE, /* number: last op stored; body: vsr_recovery */
     VSR_MSG_GET_STATE, /* number: 0; body: vsr_fetch (discovery/range) */
     VSR_MSG_NEW_STATE, /* number: last op; body: vsr_state_chunk */
     VSR_MSG_GET_LOG,   /* number: 0; body: vsr_fetch (chosen log) */
@@ -348,7 +362,7 @@ struct vsr_log_state {
 struct vsr_recovery {
     struct vsr_nonce nonce;
     const struct vsr_log_state
-        *state; /* NULL in request/non-primary response. */
+        *state; /* NULL in request/non-primary response; set in a vote. */
 };
 
 struct vsr_fetch {
@@ -385,6 +399,11 @@ struct vsr_hard_state {
     const struct vsr_epoch *epoch;
     uint32_t state; /* enum vsr_hard_state_type */
     uint32_t role;  /* Local materialized/warming role; survives restart. */
+    /* 1: the replica may have voted before it lost its state, and must
+     * recover by quorum before voting again; else 0. A host stores and
+     * returns it unchanged, so that a further restart doesn't forget it. */
+    uint32_t recovery_owed;
+    uint32_t reserved;
 };
 
 /* Immutable store identity, written once in transaction 1 of an empty store. */
@@ -402,6 +421,12 @@ struct vsr_recovered {
     uint64_t log_end;
     struct vsr_hard_state hard;
     const struct vsr_checkpoint *checkpoint;
+    /* The op of the newest completed client record that the store holds, the
+     * checkpoint's client table included; 0 when it holds none or doesn't know.
+     * A replay doesn't store the results through it again, so no record up to
+     * it may be missing. The core uses it up to hard.committed; 0 is always
+     * right and costs only records. */
+    uint64_t clients_through;
 };
 
 enum vsr_load_type {
@@ -429,6 +454,9 @@ struct vsr_loaded {
     uint32_t reserved;
 };
 
+/* An APPEND names entries at the log's end, or entries the log holds, all below
+ * its end and unchanged: those are stored again, and the log, its end and the
+ * clients' index stay as they are. One APPEND never does both. */
 enum vsr_change_type {
     VSR_STORE_APPEND,     /* first/count/data: consecutive vsr_entry[]. */
     VSR_STORE_TRUNCATE,   /* Remove uncommitted suffix at first; no data. */
@@ -507,7 +535,8 @@ struct vsr_read_fence {
 
 struct vsr_snapshot_task {
     uint64_t op;       /* checkpoint.op, or 0 at genesis. */
-    uint64_t sequence; /* CAPTURE: client revision; INSTALL: base; else 0. */
+    uint64_t sequence; /* CAPTURE: client revision; INSTALL: base; DROP:
+                          revision that frees the snapshot; else 0. */
     uint64_t peer;     /* FETCH source; zero for local tasks. */
     const struct vsr_checkpoint
         *checkpoint; /* Template on CAPTURE; NULL at genesis. */
@@ -523,8 +552,35 @@ enum vsr_event_type {
     VSR_EVENT_READ,         /* data: vsr_read_barrier; id: local cookie. */
     VSR_EVENT_CHECKPOINT,   /* Coalescible local hint; id: 0, data: NULL. */
     VSR_EVENT_COMPLETE,     /* id: operation ID; status: vsr_io_status. */
-    VSR_EVENT_STOP          /* Stop protocol work and drain; id=0, data=NULL. */
+    VSR_EVENT_STOP,         /* Stop protocol work and drain; id=0, data=NULL. */
+    VSR_EVENT_ROOM,         /* id: entries the store still takes; see below. */
+    VSR_EVENT_CLIENT_ROOM   /* id: new clients the store still takes. */
 };
+
+/*
+ * ROOM and CLIENT_ROOM tell the core what its store has place for; data is
+ * NULL. Each number counts beyond every STORE the core emitted before the
+ * event, completed or not, and replaces the one before it. The core subtracts
+ * the entries and clients it has accepted and not yet emitted, and each one it
+ * emits afterwards. It never adds to a number, not for a TRUNCATE either: only
+ * the next event raises it. Any id is valid: 0 takes nothing more, and
+ * UINT64_MAX is no limit, as before the first event. The numbers are the
+ * instance's, so a restart begins without a limit. Give the events before the
+ * other ones of a step, and whenever a number may have changed. A backup's
+ * APPEND may bring clients new to the store, which only the store can tell, so
+ * CLIENT_ROOM follows those only with the next event.
+ *
+ * Without room for an entry a primary proposes nothing, no-ops included, and
+ * its requests wait without a reply; a backup takes the part of a PREPARE that
+ * fits, and a state transfer stores only what fits. Entries accepted before a
+ * smaller number are still stored. A full replica without room takes a
+ * checkpoint by itself, in any state, if it has applied anything since the last:
+ * keep back what that stores. Without room for a client the primary answers
+ * LIMIT to one with no completed record and no retained request, once a quorum
+ * has confirmed its view with READ_PROBE and READ_ACK, or BUSY if none has
+ * within view_timeout_ns; a log always brings its clients. Both events are
+ * accepted in every state, also while stopping, where they do nothing.
+ */
 
 /*
  * 32-byte input descriptor on common 64-bit ABIs. status is zero except for
@@ -609,11 +665,25 @@ enum vsr_op_type {
  *        fully verified/readable locally. Bulk transfer bypasses the core;
  *        the adapter may stream pages/blocks or use differential transfer.
  * SNAPSHOT_SYNC: success means snapshot content/metadata are crash-durable.
+ *        Under both durability policies the core issues it for each fresh
+ *        snapshot and waits for it before the STORE that publishes or restores
+ *        the checkpoint. No commit waits for it. RETRY means that the snapshot
+ *        is not on media and will not be, as when the disk is full or fails
+ *        for now: the core DROPs it, never syncs it again, and takes another
+ *        one, a CAPTURE after retry_ns or a FETCH in a later round. After a
+ *        failed fsync the system has discarded what it could not write, so a
+ *        later fsync that succeeds proves nothing about this snapshot.
  * INSTALL: success means the application is exactly at checkpoint.op. A NULL
  *        checkpoint with op=sequence=0 resets to the agreed genesis state; a
  *        full replica also gets it on start/recovery without a checkpoint.
  * DROP: releases the named local snapshot, after the adapter's own readers drain.
  *        The core emits DROP only when its recovery/transfer obligations permit.
+ *        From store revision task.sequence on, the store no longer needs the
+ *        snapshot. That revision is durable under VSR_DURABLE, but only readable
+ *        under VSR_REPLICATED: delete the snapshot once it is on media, since a
+ *        crash can bring back an earlier revision that names it. No revision
+ *        names one that this run captured or transferred and whose SYNC ended
+ *        RETRY: delete it at once.
  * On witnesses, PUBLISH may record a remote recovery anchor without a local
  * snapshot; no SYNC/INSTALL/DROP snapshot operation is issued for that anchor.
  * Such publication/trimming requires retained full-member checkpoint coverage.
@@ -623,11 +693,12 @@ enum vsr_op_type {
  * Failed CAPTURE/FETCH must clean up private partial objects in the adapter.
  * All other successes and all failures have NULL data. Failure is reported as
  * an event, not a failed vsr_step call. No partial APPLY/STORE successes.
- * Every non-OK STORE/SYNC/APPLY/INSTALL/SNAPSHOT_SYNC completion fences the
- * replica, even RETRY/CANCELLED. SEND failures retry protocol work; REPLY/READ
+ * Every non-OK STORE/SYNC/APPLY/INSTALL completion fences the replica, even
+ * RETRY/CANCELLED, and so does every non-OK SNAPSHOT_SYNC but RETRY. SEND failures retry protocol work; REPLY/READ
  * delivery failures abandon that local route. LOAD corruption, unexpected
  * absence, FAILED, and CANCELLED all fence storage; only RETRY and expected
- * NOT_FOUND do not. FETCH unavailability restarts discovery. CAPTURE/cleanup
+ * NOT_FOUND do not. REFUSED of the RECOVERY load latches
+ * VSR_FAILURE_IDENTITY. FETCH unavailability restarts discovery. CAPTURE/cleanup
  * failures may retry. CORRUPT from RECLAIM fences storage; from any
  * snapshot operation it latches VSR_FAILURE_SNAPSHOT (including INSTALL).
  * STOPPING consumes completions without starting retries.
@@ -646,7 +717,7 @@ enum vsr_update_flags {
                              << 1, /* More output needs slots; implies MORE. */
     VSR_UPDATE_INPUT_BLOCKED = 1u << 2, /* Head event needs freed resources. */
     VSR_UPDATE_STATE_CHANGED =
-        1u << 3 /* State/role/epoch/phase/view/failure changed. */
+        1u << 3 /* State/role/epoch/phase/view/waiting/failure changed. */
 };
 
 struct vsr_update {
@@ -658,10 +729,20 @@ struct vsr_update {
     uint64_t deadline_ns; /* Replaces prior deadline; NO_DEADLINE cancels. */
 };
 
+/*
+ * A replica that may have voted in any group restarts with RECOVER, whatever its
+ * seed, and never with JOIN: the core believes that a JOIN replica never voted,
+ * and a false JOIN can lose a write that a client was told is OK. RECOVER with
+ * an empty store, or with any store under VSR_REPLICATED, owes a quorum
+ * recovery: in the first group that names the replica and has f > 0, it votes
+ * only after n - f other members have answered it. Warming as a learner does
+ * not clear the debt; count the learner against the admitting group's f
+ * (docs/vsr-api.md "Initialization").
+ */
 enum vsr_start_mode {
     VSR_START_NEW,     /* Explicit new cluster, never lost-state reset. */
     VSR_START_RECOVER, /* Load local state, then recover as required. */
-    VSR_START_JOIN     /* Nonvoting warm-up using seed membership. */
+    VSR_START_JOIN     /* Never voted: nonvoting warm-up from the seed. */
 };
 
 /*
@@ -712,7 +793,7 @@ struct vsr_options {
     uint64_t transfer_timeout_ns; /* Nonzero; idle log-offer retention. */
     uint64_t batch_delay_ns;      /* 0: no intentional batching delay. */
     uint64_t
-        checkpoint_interval; /* In operations; 0: explicit requests only. */
+        checkpoint_interval; /* In operations; 0: no periodic checkpoints. */
     uint32_t start_mode;     /* enum vsr_start_mode */
     uint32_t durability;     /* enum vsr_durability */
     uint32_t join_role;      /* JOIN: FULL/WITNESS. RECOVER: FULL, WITNESS or
@@ -748,6 +829,35 @@ struct vsr_failure {
     uint32_t reserved;
 };
 
+/*
+ * Waits and warnings (vsr_status.waiting), each once its cause has
+ * lasted view_timeout_ns. A flag is set at the first poll or TIME at or past
+ * its onset and cleared as soon as its cause is gone; while the onset is ahead
+ * and its cause holds, it is a deadline of the step. STORE, LOAD and ROOM say
+ * that the replica waits for its disk: it then stands aside, and a primary
+ * that waits for its disk or its quorum answers BUSY (docs/protocol.md
+ * "Preparation and view change").
+ */
+enum vsr_waiting {
+    VSR_WAITING_STORE = 1u << 0,  /* The oldest STORE emitted is not yet safe
+                                    (stored; under VSR_DURABLE, synced too),
+                                    counted from its emission. */
+    VSR_WAITING_LOAD = 1u << 1,   /* A LOAD outstanding, counted from its
+                                    emission; one emitted again after RETRY
+                                    counts afresh. */
+    VSR_WAITING_ROOM = 1u << 2,   /* No room for an entry, counted from when the
+                                    room went to 0 or a checkpoint was last
+                                    published, and a CAPTURE failed or a
+                                    SNAPSHOT_SYNC ended RETRY meanwhile. */
+    VSR_WAITING_QUORUM = 1u << 3, /* NORMAL primary: a stable entry above its
+                                     commitment, which hasn't advanced, counted
+                                     from the later of its last advance and
+                                     that entry becoming stable. */
+    VSR_WAITING_RECOVERIES = 1u << 4 /* Report only: evidence that more than f
+                                         current members need quorum recovery.
+                                         The group may still be healthy. */
+};
+
 struct vsr_status {
     uint64_t epoch;
     uint64_t view;
@@ -763,6 +873,10 @@ struct vsr_status {
     uint32_t role;  /* Materialized role; membership governs voting. */
     uint32_t outstanding_ops;
     uint32_t outstanding_leases;
+    uint32_t waiting; /* enum vsr_waiting flags; 0 with no wait or warning,
+                         before the first TIME, and in FAILED, STOPPING,
+                         STOPPED and RETIRED. */
+    uint32_t reserved;
     const struct vsr_epoch *configuration; /* Never NULL once initialized:
                                               the seed as a STEADY epoch until
                                               a recovered or learned descriptor
@@ -788,7 +902,8 @@ int vsr_layout(const struct vsr_options *options, struct vsr_layout *layout);
  * All participants use the same durability policy, immutable across epochs.
  * NEW requires an empty store and a common epoch-0 seed configuration. RECOVER
  * loads metadata/log lazily; missing/stale state requires quorum recovery,
- * never bootstrap. JOIN cannot vote or execute as primary before admission.
+ * never bootstrap. JOIN cannot vote or execute as primary before admission, and
+ * is only for a replica that never voted in any group (enum vsr_start_mode).
  * NEW requires replica in seed; JOIN requires it absent. Only one live instance
  * may use a replica identity/store. NEW/JOIN require an empty store verified by
  * LOAD_RECOVERY; missing store returns NOT_FOUND, not an invented recovered row.

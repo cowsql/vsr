@@ -1,9 +1,11 @@
 # Development
 
-Public headers go in `include/`, private C code in `src/`, runnable examples in
-`examples/`, and all tests in `tests/`. The library builds into `src/libvsr.a`,
-which `make install` installs with the four public headers (`vsr.h`,
-`vsr-io.h`, `vsr-sim.h` and `vsr-client.h`) and `vsr.pc` for `pkg-config`.
+Public headers go in `include/`, private C code in `src/`, and all tests in
+`tests/`, the runnable walkthroughs of the core included. `examples/` holds
+applications of the public API. The library builds
+into `src/libvsr.a`, which `make install` installs with the four public headers
+(`vsr.h`, `vsr-io.h`, `vsr-sim.h` and `vsr-client.h`) and `vsr.pc` for
+`pkg-config`.
 
 The core (`src/*.c`) depends on nothing beyond `memcpy`, `memmove`, `memset`,
 `memcmp`/`bcmp` and the stack protector; check with `nm -u src/*.o` in a
@@ -45,8 +47,8 @@ make -j"$(nproc)" check
 ```
 
 Defaults are `-g3`, strict warnings, frame pointers and supported stack/linker
-hardening. The library builds at `-O1`, and the tests and examples at `-O0`,
-which compiles them several times faster but runs a test's own code slower.
+hardening. The library builds at `-O1`, and the tests at `-O0`, which compiles
+them several times faster but runs a test's own code slower.
 Setting `CFLAGS` replaces `-g3` and both levels: for a long seeded campaign or
 `make fuzz`, configure a separate directory with `CFLAGS='-O1 -g3'`.
 
@@ -93,7 +95,7 @@ Run these in a Clang build directory. For `check-valgrind`, configure a separate
 directory with `--disable-sanitize` because Valgrind and ASan cannot be combined:
 
 ```sh
-make check-build           # build the library, examples and tests; run nothing
+make check-build           # build the library and the tests; run nothing
 make format-check
 make format                # apply the checked-in style
 make compile-commands      # clean rebuild through Bear
@@ -103,19 +105,45 @@ make analyze               # clean rebuild with Clang Static Analyzer
 make check-valgrind        # full leak and origin checks; no sanitizers
 make distcheck             # build/test/clean a source distribution
 make benchmark             # tests/benchmark/core; use --disable-sanitize
+make examples/kv           # the key-value service; nothing else builds it
 ```
+
+`make examples/kv` is the only target that builds the service of
+[examples/README.md](../examples/README.md), so a change to the library can
+break it unseen (decisions/examples-outside-make-check). From the build
+directory, `../../examples/kv-loopback` tries it with three servers on loopback.
+It needs a ring, and exits 77 without one.
+
+The Jepsen test runs the same service on three network namespaces and checks
+that its history is strictly serializable. It needs Java 21 or later, Leiningen
+and Graphviz. From the repository root, with the service built:
+
+```sh
+cd tests/jepsen
+lein test                  # the checker alone, on written histories
+classpath=$(lein classpath)
+./cluster "$(command -v java)" -Djava.awt.headless=true \
+  -Dclojure.compile.path=/dev/shm/classes -cp "$classpath" \
+  clojure.main -m vsr.kv test --kv ../../build/asan/examples/kv
+```
+
+[tests/jepsen/README.md](../tests/jepsen/README.md) says when that needs `sudo`,
+what the options are and what a run leaves behind.
 
 `lint` runs four targets that also run alone. `format-check` and `format` cover
 the C sources under `include/`, `src/`, `tests/` and `examples/`, except the
-vendored `src/io/uapi`; `shellcheck` checks `bootstrap` and `tools/docs`;
+vendored `src/io/uapi`; `shellcheck` checks `bootstrap`, `tools/docs`,
+`tests/jepsen/cluster` and `examples/kv-loopback`;
 `tidy` (clang-tidy) and `cppcheck` read `compile_commands.json`, so run
 `make compile-commands` first.
 
-`make check-unit`, `make check-integration`, `make check-regression` and
-`make check-fuzzy` run one test layer; `check-fuzzy` runs the seeded scheduler,
-`tests/fuzzy/cluster` and `tests/fuzzy/cluster_extended`. The examples run as
-part of `make check`. `make check TESTS='tests/unit/store'` runs the programs
-named. The tests in `XFAIL_TESTS` in `Makefile.am` reproduce open bugs and are
+`make check-unit`, `make check-integration`, `make check-regression`,
+`make check-fuzzy` and `make check-walkthroughs` run one test layer;
+`check-fuzzy` runs the seeded scheduler of the core, `tests/fuzzy/cluster`,
+`tests/fuzzy/cluster_extended`, `tests/fuzzy/cluster_late_votes`,
+`tests/fuzzy/cluster_late_membership` and `tests/fuzzy/cluster_room`, and that
+of the io_uring host, `tests/fuzzy/iocluster`.
+`make check TESTS='tests/unit/store'` runs the programs named. The tests in `XFAIL_TESTS` in `Makefile.am` reproduce open bugs and are
 expected to fail; one that passes is reported as `XPASS` and fails the run.
 A seeded fault campaign is `./tests/fuzzy/cluster SEED 1 STEPS quiet PROFILE
 SEEDS` from the build directory; profiles, flags, and replay are described in
@@ -144,10 +172,10 @@ option to use.
 
 ## Continuous integration
 
-CI (`.github/workflows/ci.yml`) runs one job on every pull request. It installs
-the packages above, runs `./bootstrap`, builds with Clang configured with
-`--enable-werror` (so with ASan and UBSan), runs every test and example, and
-runs `tools/docs check`. For a pull request that changes only Markdown files or
+Two workflows run on GitHub. The first, `.github/workflows/ci.yml`, runs one job
+on every pull request. It installs the packages that `make check` needs, runs `./bootstrap`, builds with Clang configured with
+`--enable-werror` (so with ASan and UBSan), runs every test, and runs
+`tools/docs check`. For a pull request that changes only Markdown files or
 files under `docs/`, it runs `tools/docs check` alone.
 
 The job doesn't stop at the first failure, so one run reports all it can find:
@@ -159,6 +187,20 @@ The job doesn't stop at the first failure, so one run reports all it can find:
   every test whose program was built and prints `test-suite.log` if one fails.
   An error in a library file leaves almost no test to run.
 - `tools/docs check` runs whatever failed before it.
+
+The second, `.github/workflows/jepsen.yml`, tests real processes. It runs every
+night, when someone starts it, and on pull requests that change `examples/`,
+`tests/jepsen/` or the workflow itself; other pull requests don't wait for it.
+Its one job, of 20 minutes at most, stops at the first failure. It:
+
+1. checks the script that makes the nodes, `tests/jepsen/cluster`;
+2. builds the library and `examples/kv` as `ci.yml` builds, with ASan and UBSan;
+3. runs `examples/kv-loopback`, for which a status of 77 is a failure too;
+4. runs `lein test` in `tests/jepsen`;
+5. runs the Jepsen test three times, with 30 seconds of load each.
+
+The histories and the logs of the servers and clients are the artifact
+`jepsen-store`, also when the job fails.
 
 Temper also runs `tools/docs check` at each delivery, through
 `.temper/hooks/deliver`. The other checks above run by hand.

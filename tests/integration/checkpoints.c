@@ -65,6 +65,16 @@ static void record(struct trace *trace, uint32_t type)
     }
 }
 
+/* Only CAPTURE, INSTALL and DROP name a store revision. */
+static void check_task(const struct vsr_op *operation)
+{
+    if (operation->type == VSR_OP_SNAPSHOT_FETCH ||
+        operation->type == VSR_OP_SNAPSHOT_SYNC) {
+        const struct vsr_snapshot_task *task = operation->data;
+        CHECK(task->sequence == 0);
+    }
+}
+
 static void drive(struct mem_cluster *cluster, struct mem_node **nodes,
                   size_t count, const struct schedule *schedule,
                   struct trace *traces)
@@ -81,6 +91,7 @@ static void drive(struct mem_cluster *cluster, struct mem_node **nodes,
             for (size_t j = 0; j < mem_node_effects(nodes[i]); j++) {
                 const struct vsr_op *operation = mem_node_effect(nodes[i], j);
                 const uint32_t type = operation->type;
+                check_task(operation);
                 if ((schedule->blocked_types & (UINT64_C(1) << type)) != 0 ||
                     (schedule->block_publication && publication(operation)))
                     continue;
@@ -167,6 +178,27 @@ static size_t effect(struct mem_node *node, uint32_t type)
     return 0;
 }
 
+static bool outstanding(struct mem_node *node, uint32_t type)
+{
+    for (size_t i = 0; i < mem_node_effects(node); i++) {
+        if (mem_node_effect(node, i)->type == type)
+            return true;
+    }
+    return false;
+}
+
+/* No STORE of the checkpoint at op was issued: none is outstanding and the
+ * store's latest revision names another one, or none. */
+static void assert_unpublished(struct mem_node *node, uint64_t op)
+{
+    const struct vsr_recovered *stored = mem_store_recovered(
+        mem_node_store(node), mem_store_readable(mem_node_store(node)));
+    for (size_t i = 0; i < mem_node_effects(node); i++)
+        CHECK(!publication(mem_node_effect(node, i)));
+    CHECK(stored != NULL);
+    CHECK(stored->checkpoint == NULL || stored->checkpoint->op != op);
+}
+
 static void assert_checkpoint(struct mem_node *node, uint64_t op)
 {
     const struct vsr_status current = status(node);
@@ -229,7 +261,7 @@ static void capture_trim_and_restart(uint32_t durability, bool minimum)
     run(cluster, nodes, 1, traces);
     assert_checkpoint(nodes[0], 4);
     CHECK(traces[0].captures == 1);
-    CHECK(traces[0].syncs == (durability == VSR_DURABLE ? 1u : 0u));
+    CHECK(traces[0].syncs == 1);
     CHECK(mem_store_entry(mem_node_store(nodes[0]),
                           mem_store_readable(mem_node_store(nodes[0])),
                           1) == NULL);
@@ -254,6 +286,8 @@ static void capture_trim_and_restart(uint32_t durability, bool minimum)
         CHECK(status(nodes[0]).applied == 9);
         CHECK(mem_node_checksum(nodes[0]) == checksum);
         CHECK(traces[0].installs == 2);
+        /* The recovered snapshot is on media already. */
+        CHECK(traces[0].syncs == 1);
         submit(nodes[0], 1, 101);
         run(cluster, nodes, 1, traces);
         CHECK(reply(nodes[0], 101)->op == 1);
@@ -262,6 +296,7 @@ static void capture_trim_and_restart(uint32_t durability, bool minimum)
     hint(nodes[0]);
     run(cluster, nodes, 1, traces);
     assert_checkpoint(nodes[0], 9);
+    CHECK(traces[0].syncs == 2);
     CHECK(traces[0].drops == 1);
     submit(nodes[0], 10, 10);
     run(cluster, nodes, 1, traces);
@@ -270,10 +305,10 @@ static void capture_trim_and_restart(uint32_t durability, bool minimum)
     mem_cluster_destroy(cluster);
 }
 
-static void delayed_snapshot_does_not_rewind(void)
+static void delayed_snapshot_does_not_rewind(uint32_t durability)
 {
     struct mem_cluster *cluster = mem_cluster_create();
-    struct mem_node *nodes[] = {single(cluster, VSR_DURABLE, false)};
+    struct mem_node *nodes[] = {single(cluster, durability, false)};
     struct trace traces[] = {{0}};
     struct schedule schedule = {UINT64_C(1) << VSR_OP_SNAPSHOT_CAPTURE, false,
                                 false, false};
@@ -299,10 +334,20 @@ static void delayed_snapshot_does_not_rewind(void)
     schedule.blocked_types = UINT64_C(1) << VSR_OP_SNAPSHOT_SYNC;
     drive(cluster, nodes, 1, &schedule, traces);
     CHECK(status(nodes[0]).applied == 2);
+    CHECK(outstanding(nodes[0], VSR_OP_SNAPSHOT_SYNC));
     submit(nodes[0], 3, 3);
     drive(cluster, nodes, 1, &schedule, traces);
+    /* No commit waits for the snapshot to reach the media. */
+    CHECK(status(nodes[0]).committed == 3);
     CHECK(status(nodes[0]).applied == 3);
+    CHECK(reply(nodes[0], 3)->status == VSR_REPLY_OK);
     CHECK(status(nodes[0]).checkpoint_op == 0);
+    assert_unpublished(nodes[0], 1);
+    /* Performed is not yet completed: only the completion lets it publish. */
+    CHECK(mem_node_execute(nodes[0], effect(nodes[0], VSR_OP_SNAPSHOT_SYNC),
+                           VSR_IO_OK));
+    drive(cluster, nodes, 1, &schedule, traces);
+    assert_unpublished(nodes[0], 1);
     CHECK(mem_node_complete(nodes[0], effect(nodes[0], VSR_OP_SNAPSHOT_SYNC),
                             VSR_IO_OK));
     traces[0].syncs++;
@@ -315,6 +360,224 @@ static void delayed_snapshot_does_not_rewind(void)
     assert_checkpoint(nodes[0], 1);
     CHECK(status(nodes[0]).applied == 3);
     CHECK(reply(nodes[0], 2)->op == 2 && reply(nodes[0], 3)->op == 3);
+    CHECK(traces[0].syncs == 1);
+    mem_cluster_destroy(cluster);
+}
+
+static void failed_snapshot_sync_fences(uint32_t durability, int code)
+{
+    struct mem_cluster *cluster = mem_cluster_create();
+    struct mem_node *nodes[] = {single(cluster, durability, false)};
+    struct trace traces[] = {{0}};
+    const struct schedule held = {UINT64_C(1) << VSR_OP_SNAPSHOT_SYNC, false,
+                                  false, false};
+    run(cluster, nodes, 1, traces);
+    submit(nodes[0], 1, 1);
+    run(cluster, nodes, 1, traces);
+    hint(nodes[0]);
+    drive(cluster, nodes, 1, &held, traces);
+    CHECK(mem_node_complete(nodes[0], effect(nodes[0], VSR_OP_SNAPSHOT_SYNC),
+                            code));
+    run(cluster, nodes, 1, traces);
+    {
+        struct vsr_status failed;
+        vsr_get_status(mem_node_core(nodes[0]), &failed);
+        CHECK(failed.state == VSR_STATE_FAILED);
+        CHECK(failed.failure.code == VSR_FAILURE_SNAPSHOT);
+        CHECK(failed.failure.operation_type == VSR_OP_SNAPSHOT_SYNC);
+        CHECK(failed.failure.status == code);
+        CHECK(failed.checkpoint_op == 0);
+    }
+    assert_unpublished(nodes[0], 1);
+    mem_cluster_destroy(cluster);
+}
+
+static struct vsr_id snapshot_of(struct mem_node *node, uint32_t type)
+{
+    const struct vsr_snapshot_task *task =
+        mem_node_effect(node, effect(node, type))->data;
+    return task->checkpoint->id;
+}
+
+static bool same_id(struct vsr_id a, struct vsr_id b)
+{
+    return a.hi == b.hi && a.lo == b.lo;
+}
+
+static struct vsr_id stored_snapshot(struct mem_node *node)
+{
+    const struct vsr_recovered *stored = mem_store_recovered(
+        mem_node_store(node), mem_store_readable(mem_node_store(node)));
+    CHECK(stored != NULL && stored->checkpoint != NULL);
+    return stored->checkpoint->id;
+}
+
+/* A SNAPSHOT_SYNC that ends RETRY costs the image, not the replica: it goes on
+ * serving, drops that image at once and captures another after retry_ns. */
+static void lost_capture_is_taken_again(uint32_t durability)
+{
+    struct mem_cluster *cluster = mem_cluster_create();
+    struct mem_node *nodes[] = {single(cluster, durability, false)};
+    struct trace traces[] = {{0}};
+    const struct schedule held = {UINT64_C(1) << VSR_OP_SNAPSHOT_SYNC, false,
+                                  false, false};
+    struct vsr_id images[4];
+    uint64_t now = 0;
+    run(cluster, nodes, 1, traces);
+    submit(nodes[0], 1, 1);
+    run(cluster, nodes, 1, traces);
+    hint(nodes[0]);
+    drive(cluster, nodes, 1, &held, traces);
+    for (uint64_t failures = 1; failures <= 3; failures++) {
+        images[failures - 1] = snapshot_of(nodes[0], VSR_OP_SNAPSHOT_SYNC);
+        CHECK(mem_node_complete(
+            nodes[0], effect(nodes[0], VSR_OP_SNAPSHOT_SYNC), VSR_IO_RETRY));
+        submit(nodes[0], failures + 1, failures + 1);
+        drive(cluster, nodes, 1, &held, traces);
+        CHECK(reply(nodes[0], failures + 1)->status == VSR_REPLY_OK);
+        CHECK(status(nodes[0]).state == VSR_STATE_NORMAL);
+        CHECK(status(nodes[0]).applied == failures + 1);
+        CHECK(status(nodes[0]).checkpoint_op == 0);
+        CHECK(traces[0].drops == failures);
+        CHECK(mem_node_time(nodes[0], now + 4).consumed == 1);
+        drive(cluster, nodes, 1, &held, traces);
+        CHECK(traces[0].captures == failures);
+        now += 5;
+        CHECK(mem_node_time(nodes[0], now).consumed == 1);
+        drive(cluster, nodes, 1, &held, traces);
+        CHECK(traces[0].captures == failures + 1);
+        assert_unpublished(nodes[0], failures);
+    }
+    images[3] = snapshot_of(nodes[0], VSR_OP_SNAPSHOT_SYNC);
+    for (size_t i = 0; i < 3; i++)
+        CHECK(!same_id(images[i], images[3]));
+    run(cluster, nodes, 1, traces);
+    assert_checkpoint(nodes[0], 4);
+    CHECK(same_id(stored_snapshot(nodes[0]), images[3]));
+    CHECK(traces[0].captures == 4 && traces[0].drops == 3);
+    CHECK(traces[0].syncs == 1);
+    CHECK(mem_store_entry(mem_node_store(nodes[0]),
+                          mem_store_readable(mem_node_store(nodes[0])),
+                          4) == NULL);
+    mem_cluster_destroy(cluster);
+}
+
+/* The DROP of a lost image doesn't wait for the next capture, but once it
+ * failed it waits for retry_ns like any other. */
+static void lost_capture_drop_retries(void)
+{
+    struct mem_cluster *cluster = mem_cluster_create();
+    struct mem_node *nodes[] = {single(cluster, VSR_DURABLE, false)};
+    struct trace traces[] = {{0}};
+    const struct schedule held = {UINT64_C(1) << VSR_OP_SNAPSHOT_SYNC |
+                                      UINT64_C(1) << VSR_OP_SNAPSHOT_DROP,
+                                  false, false, false};
+    run(cluster, nodes, 1, traces);
+    submit(nodes[0], 1, 1);
+    run(cluster, nodes, 1, traces);
+    hint(nodes[0]);
+    drive(cluster, nodes, 1, &held, traces);
+    const struct vsr_id image = snapshot_of(nodes[0], VSR_OP_SNAPSHOT_SYNC);
+    CHECK(mem_node_complete(nodes[0], effect(nodes[0], VSR_OP_SNAPSHOT_SYNC),
+                            VSR_IO_RETRY));
+    drive(cluster, nodes, 1, &held, traces);
+    CHECK(mem_node_complete(nodes[0], effect(nodes[0], VSR_OP_SNAPSHOT_DROP),
+                            VSR_IO_RETRY));
+    CHECK(mem_node_time(nodes[0], 4).consumed == 1);
+    drive(cluster, nodes, 1, &held, traces);
+    CHECK(!outstanding(nodes[0], VSR_OP_SNAPSHOT_DROP));
+    CHECK(traces[0].captures == 1);
+    CHECK(mem_node_time(nodes[0], 5).consumed == 1);
+    drive(cluster, nodes, 1, &held, traces);
+    CHECK(same_id(snapshot_of(nodes[0], VSR_OP_SNAPSHOT_DROP), image));
+    CHECK(traces[0].captures == 2);
+    run(cluster, nodes, 1, traces);
+    assert_checkpoint(nodes[0], 1);
+    CHECK(traces[0].drops == 1);
+    mem_cluster_destroy(cluster);
+}
+
+/* While stopping, the completion is consumed and nothing follows it. */
+static void lost_capture_while_stopping(uint32_t durability)
+{
+    struct mem_cluster *cluster = mem_cluster_create();
+    struct mem_node *nodes[] = {single(cluster, durability, false)};
+    struct trace traces[] = {{0}};
+    const struct schedule held = {UINT64_C(1) << VSR_OP_SNAPSHOT_SYNC, false,
+                                  false, false};
+    const struct vsr_event stop = {VSR_EVENT_STOP, 0, 0, NULL, 0};
+    run(cluster, nodes, 1, traces);
+    submit(nodes[0], 1, 1);
+    run(cluster, nodes, 1, traces);
+    hint(nodes[0]);
+    drive(cluster, nodes, 1, &held, traces);
+    CHECK(mem_node_event(nodes[0], &stop).consumed == 1);
+    CHECK(status(nodes[0]).state == VSR_STATE_STOPPING);
+    CHECK(mem_node_complete(nodes[0], effect(nodes[0], VSR_OP_SNAPSHOT_SYNC),
+                            VSR_IO_RETRY));
+    run(cluster, nodes, 1, traces);
+    CHECK(status(nodes[0]).state == VSR_STATE_STOPPED);
+    CHECK(traces[0].captures == 1 && traces[0].drops == 0);
+    CHECK(mem_node_leases(nodes[0]) == 0 && mem_node_effects(nodes[0]) == 0);
+    CHECK(vsr_deinit(mem_node_core(nodes[0])) == VSR_OK);
+    mem_cluster_destroy(cluster);
+}
+
+/* A DROP names the last revision the core relies on when it issues the op:
+ * the durable one, or the readable one under VSR_REPLICATED. A failed DROP is
+ * issued again, long after the publication that replaced the snapshot. */
+static void drop_names_safe_revision(uint32_t durability)
+{
+    struct mem_cluster *cluster = mem_cluster_create();
+    struct mem_node *nodes[] = {single(cluster, durability, false)};
+    struct trace traces[] = {{0}};
+    struct schedule schedule = {UINT64_C(1) << VSR_OP_SNAPSHOT_DROP, false,
+                                false, false};
+    uint64_t first;
+    run(cluster, nodes, 1, traces);
+    submit(nodes[0], 1, 1);
+    run(cluster, nodes, 1, traces);
+    hint(nodes[0]);
+    run(cluster, nodes, 1, traces);
+    submit(nodes[0], 2, 2);
+    run(cluster, nodes, 1, traces);
+    hint(nodes[0]);
+    drive(cluster, nodes, 1, &schedule, traces);
+    CHECK(status(nodes[0]).checkpoint_op == 2);
+    {
+        const size_t drop = effect(nodes[0], VSR_OP_SNAPSHOT_DROP);
+        const struct vsr_snapshot_task *task =
+            mem_node_effect(nodes[0], drop)->data;
+        CHECK(task->checkpoint->op == 1);
+        first = task->sequence;
+        CHECK(first != 0);
+        CHECK(mem_node_complete(nodes[0], drop, VSR_IO_RETRY));
+    }
+    submit(nodes[0], 3, 3);
+    drive(cluster, nodes, 1, &schedule, traces);
+    /* Under VSR_DURABLE this one is stored, but not yet safe. */
+    schedule.blocked_types |= UINT64_C(1) << VSR_OP_SYNC;
+    submit(nodes[0], 4, 4);
+    drive(cluster, nodes, 1, &schedule, traces);
+    CHECK(!outstanding(nodes[0], VSR_OP_SNAPSHOT_DROP));
+    CHECK(mem_node_time(nodes[0], 5).consumed == 1);
+    drive(cluster, nodes, 1, &schedule, traces);
+    {
+        const size_t drop = effect(nodes[0], VSR_OP_SNAPSHOT_DROP);
+        const struct vsr_snapshot_task *task =
+            mem_node_effect(nodes[0], drop)->data;
+        const struct vsr_status current = status(nodes[0]);
+        CHECK(task->checkpoint->op == 1);
+        CHECK(task->sequence > first);
+        if (durability == VSR_DURABLE) {
+            CHECK(current.durable_sequence < current.stored_sequence);
+            CHECK(task->sequence == current.durable_sequence);
+        } else {
+            CHECK(task->sequence == current.stored_sequence);
+        }
+    }
+    run(cluster, nodes, 1, traces);
+    CHECK(traces[0].drops == 1);
     mem_cluster_destroy(cluster);
 }
 
@@ -343,7 +606,7 @@ static void recovered_anchor_at_log_tip(void)
     mem_cluster_destroy(cluster);
 }
 
-static void distinct_full_coverage_for_witness(void)
+static void distinct_full_coverage_for_witness(uint32_t durability)
 {
     const struct vsr_member members[] = {{1, VSR_MEMBER_FULL, 0},
                                          {2, VSR_MEMBER_FULL, 0},
@@ -354,8 +617,8 @@ static void distinct_full_coverage_for_witness(void)
     struct trace traces[3] = {{0}};
     struct schedule schedule = {0, false, true, false};
     for (uint32_t i = 0; i < 3; i++) {
-        const struct vsr_options options =
-            mem_options((uint64_t)i + 1, &membership);
+        struct vsr_options options = mem_options((uint64_t)i + 1, &membership);
+        options.durability = durability;
         nodes[i] = mem_cluster_add(cluster, &options);
         CHECK(mem_node_time(nodes[i], 0).consumed == 1);
     }
@@ -443,18 +706,22 @@ static void capture_retry_and_stop(void)
     mem_cluster_destroy(cluster);
 }
 
-static void recovery_fetch_with_duplicates(void)
+/* Two members of three publish a checkpoint at op 4 and commit up to op 9. The
+ * third starts only then, in this mode: recovering without its store, or
+ * lagging as a new member that missed everything. Either way only their
+ * snapshot can give it the first four operations. */
+static struct mem_cluster *late_member(uint32_t durability, uint32_t start_mode,
+                                       struct mem_node **nodes,
+                                       struct trace *traces)
 {
     const struct vsr_member members[] = {{1, VSR_MEMBER_FULL, 0},
                                          {2, VSR_MEMBER_FULL, 0},
                                          {3, VSR_MEMBER_FULL, 0}};
     const struct vsr_membership membership = {0, members, 3, 1};
     struct mem_cluster *cluster = mem_cluster_create();
-    struct mem_node *nodes[3];
-    struct trace traces[3] = {{0}};
-    const struct schedule duplicates = {0, false, false, true};
     for (uint32_t i = 0; i < 2; i++) {
         struct vsr_options options = mem_options((uint64_t)i + 1, &membership);
+        options.durability = durability;
         options.limits.log_cache_entries = 4;
         options.limits.batch_entries = 2;
         nodes[i] = mem_cluster_add(cluster, &options);
@@ -477,17 +744,50 @@ static void recovery_fetch_with_duplicates(void)
         submit(nodes[0], i, i);
         run(cluster, nodes, 2, traces);
     }
+    while (mem_cluster_messages(cluster) != 0)
+        mem_cluster_drop(cluster, 0);
     {
         struct vsr_options options = mem_options(3, &membership);
-        options.start_mode = VSR_START_RECOVER;
+        options.start_mode = start_mode;
+        options.durability = durability;
         options.limits.log_cache_entries = 4;
         options.limits.batch_entries = 2;
         nodes[2] = mem_cluster_add(cluster, &options);
         CHECK(mem_node_time(nodes[2], 0).consumed == 1);
     }
+    return cluster;
+}
+
+static void recovery_fetch_with_duplicates(uint32_t durability)
+{
+    struct mem_node *nodes[3];
+    struct trace traces[3] = {{0}};
+    struct mem_cluster *cluster =
+        late_member(durability, VSR_START_RECOVER, nodes, traces);
+    struct schedule duplicates = {UINT64_C(1) << VSR_OP_SNAPSHOT_SYNC, false,
+                                  false, true};
     drive(cluster, nodes, 3, &duplicates, traces);
+    /* The fetched snapshot is restored only once it is on media, and the rest
+     * of the group commits meanwhile. */
+    CHECK(traces[2].fetches >= 1 && traces[2].installs == 0);
+    CHECK(outstanding(nodes[2], VSR_OP_SNAPSHOT_SYNC));
+    assert_unpublished(nodes[2], 4);
+    submit(nodes[0], 10, 10);
+    drive(cluster, nodes, 3, &duplicates, traces);
+    CHECK(reply(nodes[0], 10)->status == VSR_REPLY_OK);
+    CHECK(mem_node_execute(nodes[2], effect(nodes[2], VSR_OP_SNAPSHOT_SYNC),
+                           VSR_IO_OK));
+    drive(cluster, nodes, 3, &duplicates, traces);
+    assert_unpublished(nodes[2], 4);
+    duplicates.blocked_types = 0;
+    drive(cluster, nodes, 3, &duplicates, traces);
+    CHECK(traces[2].syncs == 1);
     CHECK(status(nodes[2]).state == VSR_STATE_NORMAL);
-    CHECK(status(nodes[2]).applied == 9);
+    /* A heartbeat tells it of the last commitment. */
+    for (uint32_t i = 0; i < 3; i++)
+        CHECK(mem_node_time(nodes[i], 20).consumed == 1);
+    drive(cluster, nodes, 3, &duplicates, traces);
+    CHECK(status(nodes[2]).applied == 10);
     CHECK(mem_node_checksum(nodes[2]) == mem_node_checksum(nodes[0]));
     CHECK(traces[2].fetches >= 1 && traces[2].installs >= 1);
     CHECK(status(nodes[2]).checkpoint_op == 4);
@@ -496,8 +796,240 @@ static void recovery_fetch_with_duplicates(void)
      * that image must issue exactly one DROP for it. */
     hint(nodes[2]);
     run(cluster, nodes, 3, traces);
-    assert_checkpoint(nodes[2], 9);
+    assert_checkpoint(nodes[2], 10);
+    CHECK(traces[2].syncs == 2);
     CHECK(traces[2].drops == 1);
+    /* A crash after the write-behind reached the media recovers the snapshot,
+     * which needs no second SNAPSHOT_SYNC, even where recovery from a quorum
+     * adopts it again. */
+    {
+        struct mem_store *store = mem_node_store(nodes[2]);
+        const size_t fetches = traces[2].fetches;
+        CHECK(mem_store_sync(store, mem_store_readable(store)) == VSR_IO_OK);
+        mem_node_crash(nodes[2]);
+        CHECK(mem_node_restart(nodes[2], (struct vsr_id){3, 2}) == VSR_OK);
+        CHECK(mem_node_time(nodes[2], 20).consumed == 1);
+        run(cluster, nodes, 3, traces);
+        CHECK(status(nodes[2]).state == VSR_STATE_NORMAL);
+        CHECK(status(nodes[2]).checkpoint_op == 10);
+        CHECK(status(nodes[2]).applied == 10);
+        CHECK(traces[2].fetches == fetches && traces[2].syncs == 2);
+    }
+    mem_cluster_destroy(cluster);
+}
+
+static void reconfigure(struct mem_node *node, const struct vsr_member *members,
+                        uint64_t epoch)
+{
+    const struct vsr_membership next = {epoch, members, 3, 1};
+    const struct vsr_request request = {
+        {{200, 1}, epoch}, epoch - 1, VSR_REQUEST_RECONFIGURE, 0, &next};
+    const struct vsr_event event = {VSR_EVENT_REQUEST, 0, 200 + epoch, &request,
+                                    1};
+    CHECK(mem_node_event(node, &event).consumed == 1);
+}
+
+/* Advance every member's clock until node 3 has an operation of this type.
+ * No member hears of another's checkpoint meanwhile. */
+static void await(struct mem_cluster *cluster, struct mem_node **nodes,
+                  uint32_t type, uint64_t *now, struct trace *traces)
+{
+    const struct schedule held = {UINT64_C(1) << type, false, true, false};
+    drive(cluster, nodes, 3, &held, traces);
+    for (size_t i = 0; i < 100 && !outstanding(nodes[2], type); i++) {
+        *now += 5;
+        for (size_t j = 0; j < 3; j++)
+            CHECK(mem_node_time(nodes[j], *now).consumed == 1);
+        drive(cluster, nodes, 3, &held, traces);
+    }
+    CHECK(outstanding(nodes[2], type));
+}
+
+/* A heartbeat tells node 3 of the last commitment. */
+static void assert_caught_up(struct mem_cluster *cluster,
+                             struct mem_node **nodes, uint64_t now,
+                             struct trace *traces)
+{
+    run(cluster, nodes, 3, traces);
+    for (size_t i = 0; i < 3; i++)
+        CHECK(mem_node_time(nodes[i], now + 10).consumed == 1);
+    run(cluster, nodes, 3, traces);
+    CHECK(status(nodes[2]).state == VSR_STATE_NORMAL);
+    CHECK(status(nodes[2]).role == VSR_MEMBER_FULL);
+    CHECK(status(nodes[2]).applied == status(nodes[0]).applied);
+    CHECK(mem_node_checksum(nodes[2]) == mem_node_checksum(nodes[0]));
+}
+
+/* A fetched snapshot that a SNAPSHOT_SYNC loses is dropped, never restored, and
+ * fetched again by a later round. */
+enum lost_fetch {
+    LOST_FETCH,
+    LOST_ABANDONED, /* The adoption is given up before the completion. */
+    LOST_DROP_FAILS /* Its first DROP fails: no round may adopt it till then. */
+};
+
+static void lost_fetch_is_taken_again(uint32_t durability, uint32_t start_mode,
+                                      enum lost_fetch how)
+{
+    struct mem_node *nodes[3];
+    struct trace traces[3] = {{0}};
+    struct mem_cluster *cluster =
+        late_member(durability, start_mode, nodes, traces);
+    const struct schedule held = {UINT64_C(1) << VSR_OP_SNAPSHOT_SYNC, false,
+                                  false, false};
+    uint64_t now = 10;
+    await(cluster, nodes, VSR_OP_SNAPSHOT_SYNC, &now, traces);
+    const uint64_t first =
+        mem_node_effect(nodes[2], effect(nodes[2], VSR_OP_SNAPSHOT_SYNC))->id;
+    const size_t installs = traces[2].installs;
+    CHECK(traces[2].fetches == 1);
+    if (how == LOST_ABANDONED) {
+        /* The member's election timeout ends its catch-up for a view change,
+         * which can adopt nothing until the outstanding SNAPSHOT_SYNC ends. */
+        now += 100;
+        CHECK(mem_node_time(nodes[2], now).consumed == 1);
+        drive(cluster, nodes, 3, &held, traces);
+        CHECK(status(nodes[2]).view > 0);
+        CHECK(mem_node_effect(nodes[2], effect(nodes[2], VSR_OP_SNAPSHOT_SYNC))
+                  ->id == first);
+    }
+    CHECK(mem_node_complete(nodes[2], effect(nodes[2], VSR_OP_SNAPSHOT_SYNC),
+                            VSR_IO_RETRY));
+    CHECK(status(nodes[2]).state != VSR_STATE_NORMAL);
+    if (how == LOST_DROP_FAILS) {
+        await(cluster, nodes, VSR_OP_SNAPSHOT_DROP, &now, traces);
+        CHECK(mem_node_complete(
+            nodes[2], effect(nodes[2], VSR_OP_SNAPSHOT_DROP), VSR_IO_RETRY));
+    }
+    await(cluster, nodes, VSR_OP_SNAPSHOT_SYNC, &now, traces);
+    CHECK(traces[2].fetches == 2 && traces[2].installs == installs);
+    assert_unpublished(nodes[2], 4);
+    assert_caught_up(cluster, nodes, now, traces);
+    CHECK(status(nodes[2]).checkpoint_op == 4);
+    CHECK(traces[2].fetches == 2 && traces[2].drops == 1);
+    mem_cluster_destroy(cluster);
+}
+
+/* A demoted member keeps its donor image until the new epoch's full members
+ * cover it. The snapshot then stays its published anchor, so the DROP relies
+ * on the stored role instead of on a replacement. Promoted again, it fetches
+ * and synchronizes a snapshot anew. */
+static void demoted_donor_drops_and_returns(uint32_t durability)
+{
+    struct vsr_member members[] = {{1, VSR_MEMBER_FULL, 0},
+                                   {2, VSR_MEMBER_FULL, 0},
+                                   {3, VSR_MEMBER_FULL, 0}};
+    const struct vsr_membership membership = {0, members, 3, 1};
+    struct mem_cluster *cluster = mem_cluster_create();
+    struct mem_node *nodes[3];
+    struct trace traces[3] = {{0}};
+    const struct schedule held = {UINT64_C(1) << VSR_OP_SNAPSHOT_DROP, false,
+                                  false, false};
+    for (uint32_t i = 0; i < 3; i++) {
+        struct vsr_options options = mem_options((uint64_t)i + 1, &membership);
+        options.durability = durability;
+        nodes[i] = mem_cluster_add(cluster, &options);
+        CHECK(mem_node_time(nodes[i], 0).consumed == 1);
+    }
+    run(cluster, nodes, 3, traces);
+    for (uint64_t i = 1; i <= 4; i++) {
+        submit(nodes[0], i, i);
+        run(cluster, nodes, 3, traces);
+    }
+    for (uint32_t i = 0; i < 3; i++)
+        CHECK(mem_node_time(nodes[i], 10).consumed == 1);
+    run(cluster, nodes, 3, traces);
+    for (uint32_t i = 0; i < 3; i++)
+        hint(nodes[i]);
+    run(cluster, nodes, 3, traces);
+    for (uint32_t i = 0; i < 3; i++)
+        assert_checkpoint(nodes[i], 4);
+
+    members[2].role = VSR_MEMBER_WITNESS;
+    reconfigure(nodes[0], members, 1);
+    drive(cluster, nodes, 3, &held, traces);
+    CHECK(status(nodes[2]).role == VSR_MEMBER_WITNESS);
+    for (uint32_t i = 0; i < 3; i++)
+        CHECK(mem_node_time(nodes[i], 20).consumed == 1);
+    drive(cluster, nodes, 3, &held, traces);
+    {
+        const struct vsr_snapshot_task *task =
+            mem_node_effect(nodes[2], effect(nodes[2], VSR_OP_SNAPSHOT_DROP))
+                ->data;
+        const struct vsr_status current = status(nodes[2]);
+        CHECK(task->checkpoint->op == 4 && current.checkpoint_op == 4);
+        CHECK(task->sequence == (durability == VSR_DURABLE
+                                     ? current.durable_sequence
+                                     : current.stored_sequence));
+    }
+    run(cluster, nodes, 3, traces);
+    CHECK(traces[2].drops == 1 && traces[2].syncs == 1);
+
+    members[2].role = VSR_MEMBER_FULL;
+    reconfigure(nodes[0], members, 2);
+    run(cluster, nodes, 3, traces);
+    CHECK(status(nodes[2]).role == VSR_MEMBER_FULL);
+    CHECK(status(nodes[2]).state == VSR_STATE_NORMAL);
+    CHECK(status(nodes[2]).applied == 6);
+    CHECK(mem_node_checksum(nodes[2]) == mem_node_checksum(nodes[0]));
+    CHECK(traces[2].fetches == 1 && traces[2].syncs == 2);
+    mem_cluster_destroy(cluster);
+}
+
+/* A promoted witness fetches the very snapshot its published anchor names, and
+ * a SNAPSHOT_SYNC loses it. The handoff guards every other image until it
+ * completes, and it completes only once that snapshot is fetched again: so
+ * neither the guard nor the anchor holds back the DROP of the lost image. */
+static void lost_promotion_is_taken_again(uint32_t durability)
+{
+    struct vsr_member members[] = {{1, VSR_MEMBER_FULL, 0},
+                                   {2, VSR_MEMBER_FULL, 0},
+                                   {3, VSR_MEMBER_WITNESS, 0}};
+    const struct vsr_membership membership = {0, members, 3, 1};
+    struct mem_cluster *cluster = mem_cluster_create();
+    struct mem_node *nodes[3];
+    struct trace traces[3] = {{0}};
+    uint64_t now = 10;
+    for (uint32_t i = 0; i < 3; i++) {
+        struct vsr_options options = mem_options((uint64_t)i + 1, &membership);
+        options.durability = durability;
+        nodes[i] = mem_cluster_add(cluster, &options);
+        CHECK(mem_node_time(nodes[i], 0).consumed == 1);
+    }
+    run(cluster, nodes, 3, traces);
+    for (uint64_t i = 1; i <= 4; i++) {
+        submit(nodes[0], i, i);
+        run(cluster, nodes, 3, traces);
+    }
+    for (uint32_t i = 0; i < 3; i++)
+        CHECK(mem_node_time(nodes[i], now).consumed == 1);
+    run(cluster, nodes, 3, traces);
+    for (uint32_t i = 0; i < 2; i++) {
+        hint(nodes[i]);
+        run(cluster, nodes, 3, traces);
+    }
+    CHECK(status(nodes[2]).checkpoint_op == 4);
+
+    members[2].role = VSR_MEMBER_FULL;
+    reconfigure(nodes[0], members, 1);
+    await(cluster, nodes, VSR_OP_SNAPSHOT_SYNC, &now, traces);
+    CHECK(same_id(snapshot_of(nodes[2], VSR_OP_SNAPSHOT_SYNC),
+                  stored_snapshot(nodes[2])));
+    CHECK(mem_node_complete(nodes[2], effect(nodes[2], VSR_OP_SNAPSHOT_SYNC),
+                            VSR_IO_RETRY));
+    await(cluster, nodes, VSR_OP_SNAPSHOT_FETCH, &now, traces);
+    CHECK(traces[2].drops == 1);
+    {
+        /* The anchor outlives the image: it is the next FETCH's basis. */
+        const struct vsr_snapshot_task *task =
+            mem_node_effect(nodes[2], effect(nodes[2], VSR_OP_SNAPSHOT_FETCH))
+                ->data;
+        CHECK(task->basis != NULL);
+        CHECK(same_id(task->basis->id, stored_snapshot(nodes[2])));
+    }
+    CHECK(traces[2].fetches == 1 && traces[2].installs == 0);
+    assert_caught_up(cluster, nodes, now, traces);
+    CHECK(traces[2].fetches == 2 && traces[2].drops == 1);
     mem_cluster_destroy(cluster);
 }
 
@@ -523,7 +1055,63 @@ int main(int argc, char **argv)
         count++;
     }
     if (selected(argc, argv, "delayed")) {
-        delayed_snapshot_does_not_rewind();
+        delayed_snapshot_does_not_rewind(VSR_DURABLE);
+        delayed_snapshot_does_not_rewind(VSR_REPLICATED);
+        count++;
+    }
+    if (selected(argc, argv, "sync-failure")) {
+        for (int code = VSR_IO_NOT_FOUND; code <= VSR_IO_CANCELLED; code++) {
+            failed_snapshot_sync_fences(VSR_DURABLE, code);
+            failed_snapshot_sync_fences(VSR_REPLICATED, code);
+        }
+        count++;
+    }
+    if (selected(argc, argv, "lost-capture")) {
+        lost_capture_is_taken_again(VSR_DURABLE);
+        lost_capture_is_taken_again(VSR_REPLICATED);
+        count++;
+    }
+    if (selected(argc, argv, "lost-capture-drop")) {
+        lost_capture_drop_retries();
+        count++;
+    }
+    if (selected(argc, argv, "lost-capture-stop")) {
+        lost_capture_while_stopping(VSR_DURABLE);
+        lost_capture_while_stopping(VSR_REPLICATED);
+        count++;
+    }
+    if (selected(argc, argv, "lost-fetch")) {
+        lost_fetch_is_taken_again(VSR_DURABLE, VSR_START_RECOVER, LOST_FETCH);
+        lost_fetch_is_taken_again(VSR_REPLICATED, VSR_START_RECOVER,
+                                  LOST_FETCH);
+        lost_fetch_is_taken_again(VSR_DURABLE, VSR_START_NEW, LOST_FETCH);
+        lost_fetch_is_taken_again(VSR_REPLICATED, VSR_START_NEW, LOST_FETCH);
+        count++;
+    }
+    if (selected(argc, argv, "lost-fetch-abandoned")) {
+        lost_fetch_is_taken_again(VSR_DURABLE, VSR_START_NEW, LOST_ABANDONED);
+        lost_fetch_is_taken_again(VSR_REPLICATED, VSR_START_NEW,
+                                  LOST_ABANDONED);
+        count++;
+    }
+    if (selected(argc, argv, "lost-fetch-drop")) {
+        lost_fetch_is_taken_again(VSR_DURABLE, VSR_START_RECOVER,
+                                  LOST_DROP_FAILS);
+        lost_fetch_is_taken_again(VSR_REPLICATED, VSR_START_RECOVER,
+                                  LOST_DROP_FAILS);
+        count++;
+    }
+    if (selected(argc, argv, "lost-promotion")) {
+        lost_promotion_is_taken_again(VSR_DURABLE);
+        lost_promotion_is_taken_again(VSR_REPLICATED);
+        count++;
+    }
+    if (selected(argc, argv, "drop-durable")) {
+        drop_names_safe_revision(VSR_DURABLE);
+        count++;
+    }
+    if (selected(argc, argv, "drop-replicated")) {
+        drop_names_safe_revision(VSR_REPLICATED);
         count++;
     }
     if (selected(argc, argv, "tip-restart")) {
@@ -531,15 +1119,28 @@ int main(int argc, char **argv)
         count++;
     }
     if (selected(argc, argv, "witness")) {
-        distinct_full_coverage_for_witness();
+        distinct_full_coverage_for_witness(VSR_DURABLE);
+        distinct_full_coverage_for_witness(VSR_REPLICATED);
         count++;
     }
     if (selected(argc, argv, "retry-stop")) {
         capture_retry_and_stop();
         count++;
     }
-    if (selected(argc, argv, "fetch")) {
-        recovery_fetch_with_duplicates();
+    if (selected(argc, argv, "fetch-durable")) {
+        recovery_fetch_with_duplicates(VSR_DURABLE);
+        count++;
+    }
+    if (selected(argc, argv, "fetch-replicated")) {
+        recovery_fetch_with_duplicates(VSR_REPLICATED);
+        count++;
+    }
+    if (selected(argc, argv, "demoted-durable")) {
+        demoted_donor_drops_and_returns(VSR_DURABLE);
+        count++;
+    }
+    if (selected(argc, argv, "demoted-replicated")) {
+        demoted_donor_drops_and_returns(VSR_REPLICATED);
         count++;
     }
     CHECK(count != 0);

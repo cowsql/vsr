@@ -34,9 +34,9 @@
  * without a lookup; a RELEASE of a stale generation, or of a lease not
  * LEASED, is counted in releases_rejected and ignored
  * (decisions/routing-details). Every lease holds one decode region, plus
- * one slab reference (MESSAGE, cold LOAD) or one ring pin (hot LOAD); an
- * empty LOAD result (count 0), the RECOVERY result or a snapshot checkpoint
- * copy holds the region alone.
+ * one slab reference (a MESSAGE, a LOAD result); an empty LOAD result
+ * (count 0), the RECOVERY result or a snapshot checkpoint copy holds the
+ * region alone.
  */
 
 #define VSR_IO_LEASE_REPLICA_SHIFT 40
@@ -79,7 +79,6 @@ enum vsr_io_lease_state {
 struct vsr_io_lease {
     uint32_t state; /* enum vsr_io_lease_state */
     uint32_t slab;  /* Pool slab referenced, or NONE. */
-    uint32_t pin;   /* Ring pin, or NONE. */
     uint16_t generation;
     uint16_t reserved;
     struct vsr_io_bump region;
@@ -105,9 +104,6 @@ struct vsr_io_deferred {
     uint32_t reserved;
 };
 
-/* An in-flight incarnation admitted by vsr_io_submit lives in the store's
- * client table (inflight flag); the engine only routes. */
-
 struct vsr_io_replica {
     struct vsr_io *io;
     uint32_t index;
@@ -119,9 +115,9 @@ struct vsr_io_replica {
     char *path;                      /* The store directory, copied. */
     struct vsr_io_store store;
     struct vsr_io_snapshots snapshots;
-    /* Event queues, in the order vsr_io_poll feeds them: internal
-     * completions, then the caller's COMPLETE and STOP events, then
-     * MESSAGEs, then the caller's other events, then TIME. */
+    /* Event queues, in the order vsr_io_poll feeds them after what the store
+     * has room for: internal completions, then the caller's COMPLETE and STOP
+     * events, then MESSAGEs, then the caller's other events, then TIME. */
     struct vsr_io_queued_event *completions; /* [core.limits.operations]
                                                 ring of internal COMPLETEs
                                                 (store, SEND, snapshot):
@@ -146,11 +142,13 @@ struct vsr_io_replica {
     uint32_t messages_head;
     uint32_t messages_count;
     struct vsr_event *step_events; /* [step_events_capacity] scratch array
-                                      for vsr_step_many: every queue plus
-                                      TIME. */
+                                      for vsr_step_many: ROOM and
+                                      CLIENT_ROOM, every queue and TIME. */
     uint32_t step_events_capacity;
     struct vsr_op *step_ops; /* [step_capacity] */
     uint32_t step_capacity;
+    uint32_t step_more; /* 1: the last step left ops in the core, STOREs
+                           maybe, which the store's room doesn't count. */
     uint32_t regions_count;
     struct vsr_io_lease *leases; /* [regions_count] */
     uint32_t leases_free;
@@ -200,6 +198,15 @@ struct vsr_io {
     uint32_t file_slot_next;   /* Next unallocated engine file slot. */
     uint32_t *file_slots_free; /* Free list of engine file slots. */
     uint32_t file_slots_free_count;
+    uint8_t *file_slot_marks;   /* [limits.file_slots] per slot from
+                                    file_slot_base: its part while off the
+                                    free list (0 free, 1 the others', 2 the
+                                    stores'), and 4 while its last clear
+                                    failed. */
+    uint32_t file_slots_stores; /* Slots off the free list in the stores'
+                                    part, their clears included. */
+    uint32_t file_slots_others; /* Likewise in the others' part, at most
+                                    file_slots - 2 * replicas. */
     /* Forwarded ops queued for vsr_io_poll. */
     struct vsr_io_forwarded *forwarded; /* [limits.ops] ring */
     uint32_t forwarded_head;
@@ -210,16 +217,27 @@ struct vsr_io {
                                     never decreasing. */
     uint32_t wake_pending;       /* Set by vsr_io_wake; cleared by poll;
                                     read by nothing else. */
-    uint32_t reserved;
+    int32_t submit_waiting;      /* Errno, positive, of the ready-made loop's
+                                    last refused submission while it waits
+                                    (decisions/errno-classes), or 0. */
     struct vsr_io_stats stats;
     struct vsr_io_uring *uring; /* Always NULL: init leaves the executor
                                    opaque. */
     uint64_t random_state[4];   /* xoshiro256**, seeded at init
                                    (decisions/engine-entropy). */
     uint32_t *clears;           /* [limits.file_slots] engine file slots whose
-                               FILES_UPDATE (-1) is still to be issued. */
+                               FILES_UPDATE (-1) is still to be issued:
+                               [0, clears_count) queued for the next
+                               prepare, the last clears_retry failed and
+                               waiting for the CLEAR deadline. */
     uint32_t clears_count;
-    uint32_t reserved3;
+    uint32_t clears_retry;
+    uint32_t clears_failed;   /* Slots whose last clear failed. */
+    uint32_t clears_attempts; /* Rounds of failed clears in a row: the
+                                 engine's backoff. */
+    int32_t clears_waiting;   /* Errno, positive, of the failed slot clears'
+                                 environment failure until no clear stays
+                                 failed, or 0. */
     struct vsr_io_buffer *provide_buffers; /* [limits.slabs] the PROVIDE
                                               record's buffers, read when
                                               the batch is submitted. */
@@ -266,31 +284,41 @@ void vsr_io_engine_complete_core(struct vsr_io_replica *replica,
 void vsr_io_engine_complete_later(struct vsr_io_replica *replica, uint64_t op,
                                   int32_t status);
 /* Engine leases. */
-uint32_t vsr_io_lease_alloc(struct vsr_io_replica *replica, uint32_t slab,
-                            uint32_t pin);
+uint32_t vsr_io_lease_alloc(struct vsr_io_replica *replica, uint32_t slab);
 uint64_t vsr_io_lease_id(const struct vsr_io_replica *replica, uint32_t lease);
 /* Resolves an engine lease id to its replica and index; EINVAL when
  * stale. */
 int vsr_io_lease_resolve(struct vsr_io *io, uint64_t lease,
                          struct vsr_io_replica **replica, uint32_t *index);
 void vsr_io_lease_release(struct vsr_io_replica *replica, uint32_t lease);
+/* Whether the replica takes one more MESSAGE now. */
+bool vsr_io_engine_takes_message(const struct vsr_io_replica *replica);
 /* MESSAGE delivery from the link module: decodes the body into a fresh
  * region and queues the event for the replica of message.cluster; false
- * when no region is free (the link keeps the bytes and retries). */
+ * when the replica takes no message now (the link keeps the bytes and
+ * retries). */
 bool vsr_io_engine_deliver(struct vsr_io *io, struct vsr_io_replica *replica,
                            const struct vsr_io_cursor *body, uint32_t slab);
 struct vsr_io_replica *vsr_io_engine_replica(struct vsr_io *io,
                                              struct vsr_id cluster);
-/* Engine file slots (the executor range reserved for the engine). free
- * returns an index that holds no file (never installed, or emptied by a
- * CLOSE with FIXED_FILE or a FILES_UPDATE); clear returns one that may
- * still hold a file: the engine empties it with a FILES_UPDATE of -1 from
- * its next prepare and frees the index at that record's completion, so a
- * new file never lands in it before (decisions/link-descriptor-takeover). */
+/* Engine file slots (the executor range reserved for the engine). Of
+ * limits.file_slots, 2 * limits.replicas are the stores' part: store_alloc,
+ * for a store's directory and log, takes any free slot; alloc, for every
+ * other user, returns NONE once the others hold file_slots - 2 * replicas
+ * (docs/design/io/engine.md, "Engine file slots"). free returns an index
+ * that holds no file (never installed, or emptied by a CLOSE with
+ * FIXED_FILE or a FILES_UPDATE) to the part it came from; clear returns
+ * one that may still hold a file: the engine empties it with a FILES_UPDATE
+ * of -1 from its next prepare and frees the index when that record
+ * succeeds, so a new file never lands in it before
+ * (decisions/link-descriptor-takeover). A clear that fails goes out again
+ * after the engine's backoff, or stops the engine for a programming errno
+ * (decisions/errno-classes). */
 uint32_t vsr_io_engine_slot_alloc(struct vsr_io *io);
+uint32_t vsr_io_engine_store_slot_alloc(struct vsr_io *io);
 void vsr_io_engine_slot_free(struct vsr_io *io, uint32_t slot);
 void vsr_io_engine_slot_clear(struct vsr_io *io, uint32_t slot);
-/* True while slot's clear is queued or in flight. */
+/* True while slot's clear is queued, in flight or waiting for its retry. */
 bool vsr_io_engine_slot_clearing(const struct vsr_io *io, uint32_t slot);
 /* The engine's own records: the FILES_UPDATE of every queued clear
  * (continuing *count), and the completion of one (slot kind FILES).
@@ -312,13 +340,35 @@ void vsr_io_engine_random(struct vsr_io *io, void *bytes, size_t size);
  * time that passed since the last poll (decisions/engine-kernel-for-links). */
 void vsr_io_engine_advance(struct vsr_io *io, uint64_t now_ns);
 
+/* The wait before a retry after its `attempts`-th failure in a row
+ * (decisions/errno-classes): connect_backoff_ns << min(attempts - 1,
+ * VSR_IO_BACKOFF_MAX_SHIFT), saturating below VSR_NO_DEADLINE. */
+uint64_t vsr_io_engine_backoff(const struct vsr_io *io, uint32_t attempts);
+/* What vsr_io_get_stats puts in waiting: the first nonzero of the listeners'
+ * waiting (lowest index first), clears_waiting, submit_waiting. */
+int32_t vsr_io_engine_waiting(const struct vsr_io *io);
+/* The CLEAR deadline popped: the failed slot clears are queued again for
+ * the next prepare. A failed clear arms it, one backoff from io->now. */
+void vsr_io_engine_clears_deadline(struct vsr_io *io);
+
 /* The pool's reserve for the limits (decisions/pool-shares): one send slab per
  * link, the chunk reads of every stream window, per replica a cold-load
  * or recovery read slab and the snapshot module's writer, writer-cold and
  * reader slabs, and one reassembly slab. */
 uint32_t vsr_io_engine_reserve(const struct vsr_io_limits *limits);
+/* The slabs the lease regions of the attached replicas may take together:
+ * the pool's slabs above the reserve, the caller's share and the ring's least
+ * share, links + streams + 4 (decisions/lease-slabs). */
+uint32_t vsr_io_engine_lease_room(const struct vsr_io_limits *limits);
+/* The lease regions (input_leases + events) of the replicas whose entry is
+ * not FREE. */
+uint64_t vsr_io_engine_lease_regions(const struct vsr_io *io);
+/* Sets the pool's leases' share from the attached replicas: the room while
+ * an entry is free, else their regions. Called at init, attach and detach. */
+void vsr_io_engine_lease_share(struct vsr_io *io);
 /* Closing completes once every slot is free, every link FREE, no stream
- * active and no slot clear queued (decisions/detach-and-close,
+ * active and no slot clear queued or waiting for its retry
+ * (decisions/detach-and-close,
  * decisions/stream-close-order and
  * decisions/stream-early-ends); run after every completion batch, poll and
  * prepare. */

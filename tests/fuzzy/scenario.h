@@ -12,14 +12,17 @@
 /* Profile flags combine by addition. Profiles 0..7 keep their event schedules
  * stable for existing seeds; each higher flag consumes choices only when set. */
 enum scenario_flags {
-    SCENARIO_WARM = 1,        /* Begin with committed commands/checkpoints. */
-    SCENARIO_MINIMAL = 2,     /* Exact minimum lease and payload budgets. */
-    SCENARIO_PARTITION = 4,   /* Changing network partitions. */
-    SCENARIO_HARSH = 8,       /* Crash in any state, up to f unavailable. */
-    SCENARIO_IO_FAULTS = 16,  /* Transient RETRY/NOT_FOUND on retryable I/O. */
-    SCENARIO_MEMBERSHIP = 32, /* Learners, RECONFIGURE, CHECK_EPOCH. */
-    SCENARIO_READS = 64,      /* Read barriers issued right before faults. */
-    SCENARIO_PROFILE_MAX = 127
+    SCENARIO_WARM = 1,         /* Begin with committed commands/checkpoints. */
+    SCENARIO_MINIMAL = 2,      /* Exact minimum lease and payload budgets. */
+    SCENARIO_PARTITION = 4,    /* Changing network partitions. */
+    SCENARIO_HARSH = 8,        /* Crash in any state, up to f unavailable. */
+    SCENARIO_IO_FAULTS = 16,   /* Transient RETRY/NOT_FOUND on retryable I/O. */
+    SCENARIO_MEMBERSHIP = 32,  /* Learners, RECONFIGURE, CHECK_EPOCH. */
+    SCENARIO_READS = 64,       /* Read barriers issued right before faults. */
+    SCENARIO_LATE_VOTES = 128, /* Votes outlive a crash; lost disks. */
+    SCENARIO_ROOM = 256,       /* Small ROOM and CLIENT_ROOM numbers. */
+    SCENARIO_SMALL_LOG = 512,  /* Logs that so many records fit in. */
+    SCENARIO_PROFILE_MAX = 1023
 };
 
 struct scenario_source {

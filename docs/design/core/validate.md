@@ -1,7 +1,7 @@
 # Validation
 
 Covers: `src/validate.c`, `src/validate.h`
-Contract: `include/vsr.h`; docs/design/model.md "Memory, scheduling, and failure"; docs/protocol.md "Authority and quorums", "Checkpoints and immutable offers"; docs/vsr-api.md "Initialization", "Driving the core", "Ownership and resource accounting", "Indexed storage", "Application operations and failures"
+Contract: `include/vsr.h`; docs/design/model.md "Memory, scheduling, and failure"; docs/protocol.md "Authority and quorums", "Checkpoints and immutable offers"; docs/vsr-api.md "Initialization", "Driving the core", "Indexed storage", "Application operations and failures"; docs/vsr-api-ownership.md
 Tests: `tests/unit/validate.c`, `tests/fuzzy/validation.c`, `tests/unit/descriptors.c`, `tests/unit/layout.c`, `tests/integration/api_contract.c`
 
 ## Purpose
@@ -90,8 +90,9 @@ They are numbered V1 to V10 so that tests and comments can cite them.
    a zero request ID and a NULL body.
 10. **V10, boundary ahead of history.** Only recovered hard state may hold
     an epoch boundary above its committed position, and only in
-    `VSR_HARD_RECOVERING` or `VSR_HARD_TRANSITIONING` with phase
-    `VSR_EPOCH_TRANSFERRING`. A log state in a message never may.
+    `VSR_HARD_RECOVERING`, `VSR_HARD_TRANSITIONING` or `VSR_HARD_RETIRED` with
+    phase `VSR_EPOCH_TRANSFERRING`. The last is a member that a later epoch left
+    out, which needs none of its history. A log state in a message never may.
 
 ## How it works
 
@@ -151,12 +152,14 @@ The message bodies follow the type comments of `enum vsr_message_type`:
 
 - PREPARE carries a nonempty batch whose last op is the message number and
   whose `committed` is not above it.
-- PREPARE_OK, COMMIT, START_VIEW_CHANGE and EPOCH_STARTED carry no body;
-  START_VIEW_CHANGE has number zero and EPOCH_STARTED a nonzero one.
-- DO_VIEW_CHANGE and START_VIEW carry a log state whose last op is the
-  message number.
+- PREPARE_OK, COMMIT and EPOCH_STARTED carry no body; EPOCH_STARTED has a
+  nonzero number.
+- START_VIEW_CHANGE carries a nonce, number zero.
+- DO_VIEW_CHANGE carries a nonce and a log state, never absent, whose last op
+  is the message number.
+- START_VIEW carries a log state whose last op is the message number.
 - RECOVERY carries a nonce and no state, number zero. RECOVERY_RESPONSE
-  carries a nonce and either no state with number zero or a log state whose
+  carries a nonce and either no state, with any number, or a log state whose
   last op is the number.
 - GET_STATE and GET_LOG carry a fetch, number zero: a nonce, zero
   `reserved`, and nonzero `max_entries` and `max_bytes`. Only GET_STATE may
@@ -185,7 +188,7 @@ other events carry the IDs and data their type comments in
 MESSAGE ID zero; REQUEST, CLIENT_QUERY and READ a nonzero ID, with a
 present client ID for CLIENT_QUERY, and a `min_op` below `UINT64_MAX`, a
 known consistency and zero `reserved` for READ; CHECKPOINT and STOP ID
-zero and no data. A READ's `deadline_ns` takes any value. An unknown event
+zero and no data; ROOM and CLIENT_ROOM any ID and no data. A READ's `deadline_ns` takes any value. An unknown event
 type is `VSR_EINVAL`.
 
 ### Request bodies and logged entries
@@ -235,7 +238,9 @@ not later than the hard state's. Each of these latches
 `VSR_FAILURE_STORAGE`. Identity and domain errors (a zero cluster or
 replica, an unknown durability, a nonzero identity `reserved`, a zero or
 `UINT64_MAX` sequence, a `UINT64_MAX` view or last normal view, an unknown
-hard state or role) are `VSR_EINVAL`. A role of
+hard state or role, a `recovery_owed` above 1, a nonzero hard-state
+`reserved`) are `VSR_EINVAL`. A recovery can be owed in any hard state, role
+or phase. A role of
 `VSR_MEMBER_NONE` is rejected; the protocol never persists a role this
 check rejects
 ([Restart and persistence](../../protocol.md#restart-and-persistence)).
@@ -348,9 +353,8 @@ Validation never fails the instance itself. It reports in two ways:
   the result of `vsr_step_many`, with `consumed` pointing at the event. The
   event transfers nothing and changes nothing; the adapter corrects or
   replaces it, as the adapter reference's
-  [Driving the core](../../vsr-api.md#driving-the-core) and
-  [Ownership](../../vsr-api.md#ownership-and-resource-accounting) sections
-  describe. `vsr_layout` and `vsr_init` return the code unchanged.
+  [Driving the core](../../vsr-api.md#driving-the-core) section and its
+  [Ownership](../../vsr-api-ownership.md) page describe. `vsr_layout` and `vsr_init` return the code unchanged.
 - **A latched failure.** `failure_code` makes the core consume the
   completion and fence with that code, as above.
 

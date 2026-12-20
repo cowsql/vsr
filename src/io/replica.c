@@ -28,7 +28,8 @@
  *   5. the caller's COMPLETE/STOP ring [operations + 1]
  *   6. the caller's other events [limits.events]
  *   7. the MESSAGE ring [regions]
- *   8. the step scratch: events [every ring + TIME], ops [operations]
+ *   8. the step scratch: events [every ring, the two ROOMs and TIME], ops
+ *      [operations]
  *   9. the lease table [regions] and the decode regions [regions] of
  *      max(message region, load region, snapshot checkpoint copy) bytes
  *  10. the store's bookkeeping (vsr_io_store_size)
@@ -170,11 +171,11 @@ static int replica_plan(const struct vsr_io *io,
     }
     plan->regions = (uint32_t)count;
     plan->priority_capacity = limits->operations + 1;
-    /* Every queue plus TIME, so one step can take all of them. */
+    /* ROOM, CLIENT_ROOM, every queue and TIME: one step can take them all. */
     if (!vsr_size_add(plan->operations, plan->priority_capacity, &count) ||
         !vsr_size_add(count, io->options.limits.events, &count) ||
         !vsr_size_add(count, plan->regions, &count) ||
-        !vsr_size_add(count, 1, &count) || count > UINT32_MAX) {
+        !vsr_size_add(count, 3, &count) || count > UINT32_MAX) {
         return VSR_ELIMIT;
     }
     plan->step_events_count = (uint32_t)count;
@@ -200,9 +201,9 @@ static int replica_plan(const struct vsr_io *io,
         return VSR_ELIMIT;
     }
     plan->region_bytes = region & ~(size_t)(REGION_ALIGNMENT - 1);
-    rc = vsr_io_store_size(&options->store, limits, plan->regions,
-                           &plan->store_bytes, &alignment, &plan->tail_bytes,
-                           &plan->tail_alignment);
+    rc =
+        vsr_io_store_size(&options->store, limits, &plan->store_bytes,
+                          &alignment, &plan->tail_bytes, &plan->tail_alignment);
     if (rc != VSR_OK) {
         return rc;
     }
@@ -356,7 +357,6 @@ static void replica_tables(struct vsr_io_replica *replica,
         memset(lease, 0, sizeof(*lease));
         lease->state = VSR_IO_LEASE_STATE_FREE;
         lease->slab = NONE;
-        lease->pin = NONE;
         vsr_io_bump_init(&lease->region,
                          base + plan->regions_memory +
                              (size_t)i * plan->region_bytes,
@@ -407,6 +407,12 @@ int vsr_io_attach(struct vsr_io *io,
     if (replica == NULL) {
         return VSR_EBUSY;
     }
+    /* A slab for every lease region of every attached replica, this one
+     * included (decisions/lease-slabs). */
+    if (vsr_io_engine_lease_regions(io) + plan.regions >
+        vsr_io_engine_lease_room(&io->options.limits)) {
+        return VSR_ELIMIT;
+    }
     /* The tail first: nothing else changed yet if the executor refuses. */
     ex = &io->ex;
     region_index = io->options.buffer_region_base + 1 + replica->index;
@@ -446,8 +452,8 @@ int vsr_io_attach(struct vsr_io *io,
     replica->tail_region = region_index;
     vsr_io_store_init(&replica->store, base + plan.store, plan.store_bytes,
                       tail->base, plan.tail_bytes, &options->store,
-                      &options->core.limits, plan.regions, region_index,
-                      replica->path, AT_FDCWD);
+                      &options->core.limits, region_index, replica->path,
+                      AT_FDCWD);
     vsr_io_snapshots_init(&replica->snapshots, base + plan.snapshots,
                           plan.snapshots_bytes, &options->core.limits,
                           &io->options.limits, options->store.max_clients);
@@ -455,6 +461,7 @@ int vsr_io_attach(struct vsr_io *io,
                          VSR_NO_DEADLINE);
     replica->state = VSR_IO_REPLICA_OPENING;
     io->replicas_count++;
+    vsr_io_engine_lease_share(io);
     *out = replica;
     return VSR_OK;
 }
@@ -492,14 +499,14 @@ static bool forwarded_names(const struct vsr_io *io,
     return false;
 }
 
-/* Write-behind bytes packed but not written yet: the next prepare issues
- * them, so detach waits unless the store no longer writes (not READY, or
- * an error latched). */
+/* Write-behind bytes packed but not written yet: the next prepares issue
+ * them, so detach waits unless the store no longer writes (not READY). A
+ * store whose disk fails ends FAILED here, after one more try of each write. */
 static bool store_unwritten(const struct vsr_io_store *store)
 {
     struct vsr_io_store_status status;
 
-    if (store->state != VSR_IO_STORE_READY || store->error != 0) {
+    if (store->state != VSR_IO_STORE_READY) {
         return false;
     }
     vsr_io_store_status(store, &status);
@@ -528,6 +535,7 @@ int vsr_io_detach(struct vsr_io_replica *replica)
 {
     struct vsr_io *io;
     uint32_t file_slot;
+    uint32_t dir_slot;
     int rc;
 
     if (!replica_valid(replica) || replica->state == VSR_IO_REPLICA_FREE) {
@@ -553,15 +561,20 @@ int vsr_io_detach(struct vsr_io_replica *replica)
         return rc;
     }
     file_slot = replica->store.file_slot;
+    dir_slot = replica->store.dir_slot;
     rc = vsr_io_store_close(&replica->store);
     if (rc != VSR_OK) {
         return rc;
     }
+    /* The log's slot and the directory's (read before the close resets
+     * them), emptied by the engine's next prepare
+     * (decisions/link-descriptor-takeover); each goes back to the stores'
+     * part once its clear succeeds (the engine marks a slot's part). */
     if (file_slot != NONE) {
-        /* The log's slot (read before the close resets it), emptied by
-         * the engine's next prepare
-         * (decisions/link-descriptor-takeover). */
         vsr_io_engine_slot_clear(io, file_slot);
+    }
+    if (dir_slot != NONE) {
+        vsr_io_engine_slot_clear(io, dir_slot);
     }
     release_queued(replica, replica->messages, &replica->messages_head,
                    &replica->messages_count, replica->regions_count);
@@ -591,6 +604,7 @@ int vsr_io_detach(struct vsr_io_replica *replica)
     replica->status_pending = 0;
     REPLICA_ASSERT(io->replicas_count > 0);
     io->replicas_count--;
+    vsr_io_engine_lease_share(io);
     return VSR_OK;
 }
 

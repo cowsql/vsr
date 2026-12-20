@@ -1,7 +1,7 @@
 ACLOCAL_AMFLAGS = -I m4
 
 AM_CPPFLAGS = -I$(top_srcdir)/include -I$(top_srcdir)/src -I$(top_srcdir)/tests
-# For the tests and examples; the library sets its own below.
+# For the tests; the library sets its own below.
 AM_CFLAGS = $(VSR_CFLAGS) $(VSR_INSTRUMENT_CFLAGS) $(VSR_PROGRAM_OPT)
 AM_LDFLAGS = $(VSR_LDFLAGS) $(VSR_INSTRUMENT_LDFLAGS)
 
@@ -39,46 +39,34 @@ src_libvsr_a_SOURCES += src/io/crc32c.c src/io/crc32c.h src/io/cursor.c \
 src_libvsr_a_SOURCES += src/io/cursor.h src/io/wire.h src/io/codec.h \
   src/io/pool.h src/io/slots.h src/io/deadline.h src/io/link.h \
   src/io/stream.h src/io/store.h src/io/snapshot.h src/io/engine.h \
-  src/io/uring.h src/io/uapi/io_uring.h src/io/uapi/io_uring/zcrx.h \
+  src/io/errors.h src/io/uring.h src/io/uapi/io_uring.h src/io/uapi/io_uring/zcrx.h \
   src/sim/sim.h
 noinst_HEADERS = tests/lib/check.h
-noinst_PROGRAMS = examples/replication examples/failover examples/checkpoint \
-  examples/epochs examples/reads examples/witness
-EXAMPLE_HOST = tests/lib/memory.c tests/lib/memory.h \
-  tests/lib/memory_cluster.c tests/lib/memory_cluster.h \
-  examples/common.c examples/common.h examples/kv.c examples/kv.h
-examples_replication_SOURCES = examples/replication.c $(EXAMPLE_HOST)
-examples_replication_LDADD = $(LIBVSR)
-examples_failover_SOURCES = examples/failover.c $(EXAMPLE_HOST)
-examples_failover_LDADD = $(LIBVSR)
-examples_checkpoint_SOURCES = examples/checkpoint.c $(EXAMPLE_HOST)
-examples_checkpoint_LDADD = $(LIBVSR)
-examples_epochs_SOURCES = examples/epochs.c $(EXAMPLE_HOST)
-examples_epochs_LDADD = $(LIBVSR)
-examples_reads_SOURCES = examples/reads.c $(EXAMPLE_HOST)
-examples_reads_LDADD = $(LIBVSR)
-examples_witness_SOURCES = examples/witness.c $(EXAMPLE_HOST)
-examples_witness_LDADD = $(LIBVSR)
 
 UNIT_TESTS = tests/unit/checked tests/unit/objects tests/unit/random tests/unit/memory \
   tests/unit/validate tests/unit/runtime tests/unit/reads tests/unit/memory_watch
-UNIT_TESTS += tests/unit/descriptors tests/unit/layout tests/unit/inline_members
+UNIT_TESTS += tests/unit/descriptors tests/unit/layout tests/unit/inline_members \
+  tests/unit/memory_cluster
 UNIT_TESTS += tests/unit/crc32c tests/unit/cursor tests/unit/codec \
   tests/unit/pool tests/unit/slots tests/unit/deadline tests/unit/client \
   tests/unit/uring_translate tests/unit/sim_world tests/unit/engine_tables \
   tests/unit/faulty_executor tests/unit/link tests/unit/store tests/unit/stream \
-  tests/unit/snapshot tests/unit/engine
+  tests/unit/snapshot tests/unit/engine tests/unit/linearize
 INTEGRATION_TESTS = tests/integration/replication tests/integration/normal_contract \
   tests/integration/reads tests/integration/checkpoints tests/integration/epochs
 INTEGRATION_TESTS += tests/integration/lifecycle tests/integration/transitions \
   tests/integration/audit tests/integration/transfer_audit \
   tests/integration/api_contract
 INTEGRATION_TESTS += tests/integration/failures tests/integration/view_change_edges \
-  tests/integration/offers tests/integration/capture tests/integration/clients
+  tests/integration/offers tests/integration/capture tests/integration/clients \
+  tests/integration/room tests/integration/full_log
 INTEGRATION_TESTS += tests/integration/uring_smoke \
   tests/integration/uring_refusals tests/integration/executor_conformance
 INTEGRATION_TESTS += tests/integration/engine tests/integration/streams \
-  tests/integration/snapshots tests/integration/uring_faults
+  tests/integration/snapshots tests/integration/crash_points \
+  tests/integration/restart tests/integration/uring_faults \
+  tests/integration/log_room tests/integration/full_disk \
+  tests/integration/kernel_refusals tests/integration/kv_world
 REGRESSION_TESTS = tests/regression/trim_resend \
   tests/regression/recovery_coverage tests/regression/transfer_anchor \
   tests/regression/witness_prefix tests/regression/boundary_from_view_change \
@@ -86,16 +74,44 @@ REGRESSION_TESTS = tests/regression/trim_resend \
   tests/regression/learner_follows tests/regression/epoch_announcement_recovery \
   tests/regression/api_init_out tests/regression/pressure_reload \
   tests/regression/anchor_behind_applied tests/regression/reply_restore \
+  tests/regression/restore_client_load \
   tests/regression/next_epoch_before_steady \
+  tests/regression/stranded_handoff tests/regression/skipped_removal \
+  tests/regression/restart_seed \
   tests/regression/recovery_into_handoff tests/regression/view_change_minimum \
-  tests/regression/lagging_reload tests/regression/dead_backup_apply \
-  tests/regression/held_store_deadline tests/regression/compare_load_order
-FUZZY_TESTS = tests/fuzzy/cluster tests/fuzzy/cluster_extended
+  tests/regression/lagging_reload tests/regression/load_across_epochs \
+  tests/regression/check_epoch_in_handoff \
+  tests/regression/dead_backup_apply \
+  tests/regression/held_store_deadline tests/regression/compare_load_order \
+  tests/regression/late_vote tests/regression/recovery_before_boundary \
+  tests/regression/admitted_recovery tests/regression/witness_recovery \
+  tests/regression/handoff_refuses_discovery \
+  tests/regression/donor_changes_view tests/regression/promoted_witness \
+  tests/regression/stuck_backup_messages \
+  tests/regression/witness_stale_anchor \
+  tests/regression/restart_without_refill tests/regression/called_view \
+  tests/regression/waiting_status tests/regression/stuck_disk \
+  tests/regression/primary_store_bytes \
+  tests/regression/matching_retry_after_eviction \
+  tests/regression/covered_request_route \
+  tests/regression/limit_from_deposed_primary \
+  tests/regression/fence_before_normal tests/regression/called_catchup \
+  tests/regression/hard_state_continues \
+  tests/regression/recovery_below_view \
+  tests/regression/commit_before_start_view \
+  tests/regression/seeded_recovery tests/regression/demoted_before_installed
+FUZZY_TESTS = tests/fuzzy/cluster tests/fuzzy/cluster_extended \
+  tests/fuzzy/cluster_late_votes tests/fuzzy/cluster_late_membership \
+  tests/fuzzy/cluster_room tests/fuzzy/iocluster
+WALKTHROUGH_TESTS = tests/walkthroughs/replication \
+  tests/walkthroughs/failover tests/walkthroughs/checkpoint \
+  tests/walkthroughs/epochs tests/walkthroughs/reads \
+  tests/walkthroughs/witness
 # Reproductions of open safety bugs found in review go here; they turn into
 # XPASS once the core is fixed and then move to the ordinary regressions.
-XFAIL_TESTS = tests/regression/dead_backup_apply \
-  tests/regression/held_store_deadline
-check_PROGRAMS = $(UNIT_TESTS) $(INTEGRATION_TESTS) $(REGRESSION_TESTS) $(FUZZY_TESTS)
+XFAIL_TESTS =
+check_PROGRAMS = $(UNIT_TESTS) $(INTEGRATION_TESTS) $(REGRESSION_TESTS) \
+  $(FUZZY_TESTS) $(WALKTHROUGH_TESTS)
 tests_unit_checked_SOURCES = tests/unit/checked.c
 tests_unit_checked_LDADD = $(LIBVSR)
 tests_unit_objects_SOURCES = tests/unit/objects.c
@@ -117,6 +133,10 @@ tests_unit_inline_members_SOURCES = tests/unit/inline_members.c \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
 tests_unit_inline_members_LDADD = $(LIBVSR)
+tests_unit_memory_cluster_SOURCES = tests/unit/memory_cluster.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_unit_memory_cluster_LDADD = $(LIBVSR)
 tests_unit_crc32c_SOURCES = tests/unit/crc32c.c tests/lib/random.c tests/lib/random.h
 tests_unit_crc32c_LDADD = $(LIBVSR)
 tests_unit_cursor_SOURCES = tests/unit/cursor.c
@@ -153,6 +173,8 @@ tests_unit_stream_SOURCES = tests/unit/stream.c tests/lib/random.c tests/lib/ran
 tests_unit_stream_LDADD = $(LIBVSR)
 tests_unit_snapshot_SOURCES = tests/unit/snapshot.c tests/lib/random.c tests/lib/random.h
 tests_unit_snapshot_LDADD = $(LIBVSR)
+tests_unit_linearize_SOURCES = tests/unit/linearize.c tests/lib/linearize.c \
+  tests/lib/linearize.h tests/lib/random.c tests/lib/random.h
 tests_integration_uring_smoke_SOURCES = tests/integration/uring_smoke.c
 tests_integration_uring_smoke_LDADD = $(LIBVSR)
 tests_integration_uring_smoke_CFLAGS = $(AM_CFLAGS) -pthread
@@ -179,9 +201,24 @@ tests_integration_streams_SOURCES = tests/integration/streams.c $(IO_WORLD)
 tests_integration_streams_LDADD = $(LIBVSR)
 tests_integration_snapshots_SOURCES = tests/integration/snapshots.c $(IO_WORLD)
 tests_integration_snapshots_LDADD = $(LIBVSR)
+tests_integration_crash_points_SOURCES = tests/integration/crash_points.c \
+  $(IO_WORLD)
+tests_integration_crash_points_LDADD = $(LIBVSR)
+tests_integration_restart_SOURCES = tests/integration/restart.c $(IO_WORLD)
+tests_integration_restart_LDADD = $(LIBVSR)
+tests_integration_log_room_SOURCES = tests/integration/log_room.c $(IO_WORLD)
+tests_integration_log_room_LDADD = $(LIBVSR)
+tests_integration_full_disk_SOURCES = tests/integration/full_disk.c $(IO_WORLD)
+tests_integration_full_disk_LDADD = $(LIBVSR)
 tests_integration_uring_faults_SOURCES = tests/integration/uring_faults.c \
   $(IO_WORLD)
 tests_integration_uring_faults_LDADD = $(LIBVSR)
+tests_integration_kernel_refusals_SOURCES = \
+  tests/integration/kernel_refusals.c $(IO_WORLD)
+tests_integration_kernel_refusals_LDADD = $(LIBVSR)
+tests_integration_kv_world_SOURCES = tests/integration/kv_world.c $(IO_WORLD) \
+  tests/lib/kv_application.c tests/lib/kv_application.h
+tests_integration_kv_world_LDADD = $(LIBVSR)
 tests_integration_replication_SOURCES = tests/integration/replication.c \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
@@ -240,6 +277,14 @@ tests_integration_clients_SOURCES = tests/integration/clients.c \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
 tests_integration_clients_LDADD = $(LIBVSR)
+tests_integration_room_SOURCES = tests/integration/room.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_integration_room_LDADD = $(LIBVSR)
+tests_integration_full_log_SOURCES = tests/integration/full_log.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_integration_full_log_LDADD = $(LIBVSR)
 tests_regression_trim_resend_SOURCES = tests/regression/trim_resend.c \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
@@ -256,6 +301,11 @@ tests_regression_witness_prefix_SOURCES = tests/regression/witness_prefix.c \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
 tests_regression_witness_prefix_LDADD = $(LIBVSR)
+tests_regression_witness_stale_anchor_SOURCES = \
+  tests/regression/witness_stale_anchor.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_witness_stale_anchor_LDADD = $(LIBVSR)
 tests_regression_pressure_reload_SOURCES = tests/regression/pressure_reload.c \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
@@ -264,6 +314,31 @@ tests_regression_lagging_reload_SOURCES = tests/regression/lagging_reload.c \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
 tests_regression_lagging_reload_LDADD = $(LIBVSR)
+tests_regression_matching_retry_after_eviction_SOURCES = \
+  tests/regression/matching_retry_after_eviction.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_matching_retry_after_eviction_LDADD = $(LIBVSR)
+tests_regression_covered_request_route_SOURCES = \
+  tests/regression/covered_request_route.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_covered_request_route_LDADD = $(LIBVSR)
+tests_regression_limit_from_deposed_primary_SOURCES = \
+  tests/regression/limit_from_deposed_primary.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_limit_from_deposed_primary_LDADD = $(LIBVSR)
+tests_regression_load_across_epochs_SOURCES = \
+  tests/regression/load_across_epochs.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_load_across_epochs_LDADD = $(LIBVSR)
+tests_regression_check_epoch_in_handoff_SOURCES = \
+  tests/regression/check_epoch_in_handoff.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_check_epoch_in_handoff_LDADD = $(LIBVSR)
 tests_regression_anchor_behind_applied_SOURCES = \
   tests/regression/anchor_behind_applied.c \
   tests/lib/memory.c tests/lib/memory.h \
@@ -273,11 +348,72 @@ tests_regression_reply_restore_SOURCES = tests/regression/reply_restore.c \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
 tests_regression_reply_restore_LDADD = $(LIBVSR)
+tests_regression_restore_client_load_SOURCES = \
+  tests/regression/restore_client_load.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_restore_client_load_LDADD = $(LIBVSR)
 tests_regression_view_change_minimum_SOURCES = \
   tests/regression/view_change_minimum.c \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
 tests_regression_view_change_minimum_LDADD = $(LIBVSR)
+tests_regression_late_vote_SOURCES = tests/regression/late_vote.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_late_vote_LDADD = $(LIBVSR)
+tests_regression_called_view_SOURCES = tests/regression/called_view.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_called_view_LDADD = $(LIBVSR)
+tests_regression_recovery_below_view_SOURCES = \
+  tests/regression/recovery_below_view.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_recovery_below_view_LDADD = $(LIBVSR)
+tests_regression_called_catchup_SOURCES = tests/regression/called_catchup.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_called_catchup_LDADD = $(LIBVSR)
+tests_regression_commit_before_start_view_SOURCES = \
+  tests/regression/commit_before_start_view.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_commit_before_start_view_LDADD = $(LIBVSR)
+tests_regression_stuck_disk_SOURCES = tests/regression/stuck_disk.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_stuck_disk_LDADD = $(LIBVSR)
+tests_regression_recovery_before_boundary_SOURCES = \
+  tests/regression/recovery_before_boundary.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_recovery_before_boundary_LDADD = $(LIBVSR)
+tests_regression_restart_without_refill_SOURCES = \
+  tests/regression/restart_without_refill.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_restart_without_refill_LDADD = $(LIBVSR)
+tests_regression_admitted_recovery_SOURCES = \
+  tests/regression/admitted_recovery.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_admitted_recovery_LDADD = $(LIBVSR)
+tests_regression_seeded_recovery_SOURCES = \
+  tests/regression/seeded_recovery.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_seeded_recovery_LDADD = $(LIBVSR)
+tests_regression_demoted_before_installed_SOURCES = \
+  tests/regression/demoted_before_installed.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_demoted_before_installed_LDADD = $(LIBVSR)
+tests_regression_witness_recovery_SOURCES = \
+  tests/regression/witness_recovery.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_witness_recovery_LDADD = $(LIBVSR)
 tests_regression_review_epoch_recovery_vote_SOURCES = \
   tests/regression/review_epoch_recovery_vote.c \
   tests/lib/memory.c tests/lib/memory.h \
@@ -293,6 +429,31 @@ tests_regression_next_epoch_before_steady_SOURCES = \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
 tests_regression_next_epoch_before_steady_LDADD = $(LIBVSR)
+tests_regression_stranded_handoff_SOURCES = \
+  tests/regression/stranded_handoff.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_stranded_handoff_LDADD = $(LIBVSR)
+tests_regression_skipped_removal_SOURCES = \
+  tests/regression/skipped_removal.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_skipped_removal_LDADD = $(LIBVSR)
+tests_regression_restart_seed_SOURCES = \
+  tests/regression/restart_seed.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_restart_seed_LDADD = $(LIBVSR)
+tests_regression_fence_before_normal_SOURCES = \
+  tests/regression/fence_before_normal.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_fence_before_normal_LDADD = $(LIBVSR)
+tests_regression_hard_state_continues_SOURCES = \
+  tests/regression/hard_state_continues.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_hard_state_continues_LDADD = $(LIBVSR)
 tests_regression_boundary_from_view_change_SOURCES = \
   tests/regression/boundary_from_view_change.c \
   tests/lib/memory.c tests/lib/memory.h \
@@ -321,6 +482,36 @@ tests_regression_held_store_deadline_SOURCES = \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
 tests_regression_held_store_deadline_LDADD = $(LIBVSR)
+tests_regression_stuck_backup_messages_SOURCES = \
+  tests/regression/stuck_backup_messages.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_stuck_backup_messages_LDADD = $(LIBVSR)
+tests_regression_waiting_status_SOURCES = \
+  tests/regression/waiting_status.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_waiting_status_LDADD = $(LIBVSR)
+tests_regression_handoff_refuses_discovery_SOURCES = \
+  tests/regression/handoff_refuses_discovery.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_handoff_refuses_discovery_LDADD = $(LIBVSR)
+tests_regression_donor_changes_view_SOURCES = \
+  tests/regression/donor_changes_view.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_donor_changes_view_LDADD = $(LIBVSR)
+tests_regression_promoted_witness_SOURCES = \
+  tests/regression/promoted_witness.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_promoted_witness_LDADD = $(LIBVSR)
+tests_regression_primary_store_bytes_SOURCES = \
+  tests/regression/primary_store_bytes.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_primary_store_bytes_LDADD = $(LIBVSR)
 tests_regression_compare_load_order_SOURCES = \
   tests/regression/compare_load_order.c $(IO_WORLD)
 tests_regression_compare_load_order_LDADD = $(LIBVSR)
@@ -333,27 +524,92 @@ tests_fuzzy_cluster_SOURCES = tests/fuzzy/cluster.c $(CLUSTER_SCENARIO) \
   tests/lib/random.c tests/lib/random.h
 tests_fuzzy_cluster_LDADD = $(LIBVSR)
 # The same scheduler with a wider default flag union: 16 seeds of
-# 1+4+8+16+64. Flags 2 and 32 run in the campaigns listed in
-# docs/design/testing.md rather than on every check, to bound its time.
+# 1+4+8+16+64. Flags 2 and 32 join them only in the campaigns listed in
+# docs/design/testing.md, to bound the time of a check.
 tests_fuzzy_cluster_extended_SOURCES = $(tests_fuzzy_cluster_SOURCES)
 tests_fuzzy_cluster_extended_CPPFLAGS = $(AM_CPPFLAGS) \
   -DCLUSTER_DEFAULT_COUNT=16 -DCLUSTER_DEFAULT_PROFILE=93
 tests_fuzzy_cluster_extended_LDADD = $(LIBVSR)
-EXTRA_PROGRAMS = tests/benchmark/core
+# 16 seeds of 128. In both durability modes some of them fail if a primary
+# counts a vote from before its sender's crash.
+tests_fuzzy_cluster_late_votes_SOURCES = $(tests_fuzzy_cluster_SOURCES)
+tests_fuzzy_cluster_late_votes_CPPFLAGS = $(AM_CPPFLAGS) \
+  -DCLUSTER_DEFAULT_COUNT=16 -DCLUSTER_DEFAULT_PROFILE=128
+tests_fuzzy_cluster_late_votes_LDADD = $(LIBVSR)
+# Two seeds of 32+128 in a row. Seed 3 fails if a member that lost its disk may
+# forget that it owes a recovery.
+tests_fuzzy_cluster_late_membership_SOURCES = $(tests_fuzzy_cluster_SOURCES)
+tests_fuzzy_cluster_late_membership_CPPFLAGS = $(AM_CPPFLAGS) \
+  -DCLUSTER_DEFAULT_SEED=3 -DCLUSTER_DEFAULT_COUNT=2 \
+  -DCLUSTER_DEFAULT_PROFILE=160
+tests_fuzzy_cluster_late_membership_LDADD = $(LIBVSR)
+# 16 seeds of 1+4+8+16+64+256+512: the wider union, short of room.
+tests_fuzzy_cluster_room_SOURCES = $(tests_fuzzy_cluster_SOURCES)
+tests_fuzzy_cluster_room_CPPFLAGS = $(AM_CPPFLAGS) \
+  -DCLUSTER_DEFAULT_COUNT=16 -DCLUSTER_DEFAULT_PROFILE=861
+tests_fuzzy_cluster_room_LDADD = $(LIBVSR)
+# The seeded I/O scheduler (docs/design/iocluster.md): one file per family of
+# faults behind iocluster.h, and one of client programs that run
+# tests/lib/kv_application and check it with tests/lib/linearize. Without
+# arguments, seeds 3, 11 and 12 of profiles 2 and 260 (4 and 256), of 1983
+# (every flag) and of 36 (4 and 32), 200 actions each.
+tests_fuzzy_iocluster_SOURCES = tests/fuzzy/iocluster.c \
+  tests/fuzzy/iocluster.h tests/fuzzy/iocluster_network.c \
+  tests/fuzzy/iocluster_harsh.c tests/fuzzy/iocluster_disks.c \
+  tests/fuzzy/iocluster_damage.c tests/fuzzy/iocluster_kernel.c \
+  tests/fuzzy/iocluster_members.c \
+  tests/fuzzy/iocluster_clients.c \
+  tests/lib/kv_application.c tests/lib/kv_application.h \
+  tests/lib/linearize.c tests/lib/linearize.h $(IO_WORLD)
+tests_fuzzy_iocluster_LDADD = $(LIBVSR)
+# Narrated programs over the in-memory host, each also a test
+# (tests/walkthroughs/README.md).
+WALKTHROUGH_HOST = tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h \
+  tests/lib/kv_application.c tests/lib/kv_application.h \
+  tests/walkthroughs/common.c tests/walkthroughs/common.h
+tests_walkthroughs_replication_SOURCES = tests/walkthroughs/replication.c \
+  $(WALKTHROUGH_HOST)
+tests_walkthroughs_replication_LDADD = $(LIBVSR)
+tests_walkthroughs_failover_SOURCES = tests/walkthroughs/failover.c \
+  $(WALKTHROUGH_HOST)
+tests_walkthroughs_failover_LDADD = $(LIBVSR)
+tests_walkthroughs_checkpoint_SOURCES = tests/walkthroughs/checkpoint.c \
+  $(WALKTHROUGH_HOST)
+tests_walkthroughs_checkpoint_LDADD = $(LIBVSR)
+tests_walkthroughs_epochs_SOURCES = tests/walkthroughs/epochs.c \
+  $(WALKTHROUGH_HOST)
+tests_walkthroughs_epochs_LDADD = $(LIBVSR)
+tests_walkthroughs_reads_SOURCES = tests/walkthroughs/reads.c \
+  $(WALKTHROUGH_HOST)
+tests_walkthroughs_reads_LDADD = $(LIBVSR)
+tests_walkthroughs_witness_SOURCES = tests/walkthroughs/witness.c \
+  $(WALKTHROUGH_HOST)
+tests_walkthroughs_witness_LDADD = $(LIBVSR)
+EXTRA_PROGRAMS = tests/benchmark/core examples/kv
 tests_benchmark_core_SOURCES = tests/benchmark/core.c \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
 tests_benchmark_core_LDADD = $(LIBVSR)
 tests_benchmark_core_LDFLAGS = $(AM_LDFLAGS) -Wl,--wrap=vsr_step
-TESTS = $(check_PROGRAMS) examples/replication examples/failover examples/checkpoint \
-  examples/epochs examples/reads examples/witness
+# A real-world example (examples/README.md), which only `make examples/kv`
+# builds (decisions/examples-outside-make-check). It sees the public headers
+# alone, so that an include of src/ or tests/ doesn't compile.
+examples_kv_SOURCES = examples/kv.c examples/kv.h examples/kv-app.c \
+  examples/kv-app.h examples/kv-client.c examples/kv-connections.c \
+  examples/kv-connections.h examples/kv-server.c examples/kv-wire.c \
+  examples/kv-wire.h
+examples_kv_CPPFLAGS = -I$(top_srcdir)/include
+examples_kv_LDADD = $(LIBVSR)
+CLEANFILES = examples/kv
+TESTS = $(check_PROGRAMS)
 
 # Keep the public signatures and descriptor layouts checked independently.
 check_LIBRARIES = tests/integration/libheader.a
 tests_integration_libheader_a_SOURCES = tests/integration/header.c
 
 if FUZZING
-noinst_PROGRAMS += tests/fuzzy/checked tests/fuzzy/validation tests/fuzzy/cluster_fuzz \
+noinst_PROGRAMS = tests/fuzzy/checked tests/fuzzy/validation tests/fuzzy/cluster_fuzz \
   tests/fuzzy/frame tests/fuzzy/entry tests/fuzzy/recovery
 tests_fuzzy_checked_SOURCES = tests/fuzzy/checked.c
 tests_fuzzy_checked_LDADD = $(LIBVSR)
@@ -378,11 +634,17 @@ endif
 
 EXTRA_DIST = \
   bootstrap vsr.pc.in .clang-format .clang-tidy .editorconfig .gitignore \
-  .github/workflows/ci.yml \
+  .github/workflows/ci.yml .github/workflows/jepsen.yml \
   README.md docs/protocol.md docs/vsr-api.md docs/development.md \
-  examples/README.md \
   src/io/uapi/README.md tests/README.md tests/regression/README.md \
-  tests/benchmark/README.md \
+  tests/benchmark/README.md tests/jepsen/README.md tests/jepsen/cluster \
+  tests/jepsen/project.clj tests/jepsen/src/vsr/kv.clj \
+  tests/jepsen/src/vsr/kv/checker.clj tests/jepsen/src/vsr/kv/client.clj \
+  tests/jepsen/src/vsr/kv/db.clj tests/jepsen/src/vsr/kv/nodes.clj \
+  tests/jepsen/test/vsr/kv/checker_test.clj \
+  tests/jepsen/test/vsr/kv/client_test.clj \
+  tests/walkthroughs/README.md \
+  examples/README.md examples/kv-loopback \
   AGENTS.md CLAUDE.md CODING.md DESIGN.md tools/docs docs/design
 
 EXTRA_DIST += docs/papers.md
@@ -402,7 +664,7 @@ FUZZ_RUNS ?= 10000
 FUZZ_ARGS ?=
 
 .PHONY: check-build check-unit check-integration check-regression check-fuzzy \
-  check-docs format format-check lint \
+  check-walkthroughs check-docs format format-check lint \
   compile-commands tidy cppcheck analyze shellcheck check-valgrind coverage fuzz
 
 .PHONY: benchmark
@@ -426,6 +688,9 @@ check-regression: check-build
 check-fuzzy: check-build
 	$(MAKE) check TESTS='$(FUZZY_TESTS)'
 
+check-walkthroughs: check-build
+	$(MAKE) check TESTS='$(WALKTHROUGH_TESTS)'
+
 # The design tree's sizes, links, coverage and records; see tools/docs.
 check-docs:
 	cd $(srcdir) && ./tools/docs check
@@ -437,7 +702,8 @@ format-check:
 	$(FORMAT_FILES) | xargs -0 $(CLANG_FORMAT) --dry-run --Werror
 
 shellcheck:
-	shellcheck $(srcdir)/bootstrap $(srcdir)/tools/docs
+	shellcheck $(srcdir)/bootstrap $(srcdir)/tools/docs \
+	  $(srcdir)/tests/jepsen/cluster $(srcdir)/examples/kv-loopback
 
 # Clean first: an incremental/no-op Bear build produces an incomplete database.
 compile-commands:
@@ -447,8 +713,8 @@ compile-commands:
 compile_commands.json:
 	@echo 'Run make compile-commands first.' >&2; exit 1
 
-# Each source once, though many programs list the test libraries and the
-# example host. Every file is checked; the failing ones are named at the end.
+# Each source once, though many programs list the test libraries. Every file is
+# checked; the failing ones are named at the end.
 TIDY_FILES = $(sort $(filter %.c,$(SOURCES)))
 
 tidy: compile_commands.json

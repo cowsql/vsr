@@ -51,18 +51,10 @@ list_present() {
         tag == "T" && !(path in gone) { print path }'
 }
 
-# The files that checks read: all but the draft directory.
-list_scanned() {
-    tag T "$present" | awk '
-        { path = substr($0, 3) }
-        path ~ /^docs\/design\/draft\// { next }
-        { print path }'
-}
-
 # Area docs: the Markdown files under docs/design/ but its README and the
-# decisions/, open/ and draft/ directories.
+# decisions/ and open/ directories.
 list_areas() {
-    tag S "$scanned" | awk '
+    tag S "$present" | awk '
         { path = substr($0, 3) }
         path !~ /^docs\/design\/.*\.md$/ { next }
         path == "docs/design/README.md" { next }
@@ -73,7 +65,7 @@ list_areas() {
 # Records: the Markdown files in docs/design/decisions/ and
 # docs/design/open/.
 list_records() {
-    tag S "$scanned" | awk '
+    tag S "$present" | awk '
         { path = substr($0, 3) }
         path ~ /^docs\/design\/(decisions|open)\/.*\.md$/ { print path }'
 }
@@ -179,7 +171,7 @@ check_paths() {
 check_links() {
     {
         tag T "$present"
-        tag S "$scanned"
+        tag S "$present"
     } | awk '
         function resolve(dir, target,    n, part, i, out, depth, result) {
             if (substr(target, 1, 1) == "/")
@@ -267,14 +259,12 @@ check_links() {
 check_citations() {
     {
         tag T "$present"
-        tag S "$scanned"
         git -c core.quotepath=off grep --untracked -I -n \
             -E '(decisions|open)/[a-z0-9-]' \
             | sed 's/^/G /'
     } | awk '
         { tag = substr($0, 1, 1); val = substr($0, 3) }
         tag == "T" { exists[val] = 1; next }
-        tag == "S" { scanned[val] = 1; next }
         {
             colon = index(val, ":")
             file = substr(val, 1, colon - 1)
@@ -282,8 +272,6 @@ check_citations() {
             colon = index(val, ":")
             number = substr(val, 1, colon - 1)
             line = substr(val, colon + 1)
-            if (!(file in scanned))
-                next
             while (match(line, /(decisions|open)\/[a-z0-9-]+/)) {
                 before = substr(line, 1, RSTART - 1)
                 cite = substr(line, RSTART, RLENGTH)
@@ -358,7 +346,7 @@ check_sizes() {
         END {
             for (i = 1; i <= count; i++) {
                 path = files[i]
-                if (path !~ /\.md$/ || path ~ /^docs\/design\/draft\//)
+                if (path !~ /\.md$/)
                     continue
                 if ((bytes = size(path)) > limit(path))
                     print path ": " bytes " bytes, over its limit of " \
@@ -430,23 +418,17 @@ $records" | awk '
 
 # Check 8: a decision cited by number.
 check_numeric_citations() {
-    {
-        tag S "$scanned"
-        git -c core.quotepath=off grep --untracked -I -n \
-            -E '[Dd]ecisions? [0-9]' \
-            | sed 's/^/G /'
-    } | awk '
-        { tag = substr($0, 1, 1); val = substr($0, 3) }
-        tag == "S" { scanned[val] = 1; next }
+    git -c core.quotepath=off grep --untracked -I -n \
+        -E '[Dd]ecisions? [0-9]' \
+        | awk '
         {
+            val = $0
             colon = index(val, ":")
             file = substr(val, 1, colon - 1)
             val = substr(val, colon + 1)
             colon = index(val, ":")
             number = substr(val, 1, colon - 1)
             line = substr(val, colon + 1)
-            if (!(file in scanned))
-                next
             if (match(line, /(^|[^A-Za-z])[Dd]ecisions? [0-9]+/)) {
                 cite = substr(line, RSTART, RLENGTH)
                 sub(/^[^A-Za-z]/, "", cite)
@@ -527,7 +509,6 @@ fi
 cd "$top"
 
 present=$(list_present)
-scanned=$(list_scanned)
 areas=$(list_areas)
 records=$(list_records)
 fields=$(list_fields)

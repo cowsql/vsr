@@ -120,6 +120,11 @@ void vsr_protocol_stop(struct vsr *v)
     mock->stops++;
 }
 
+void vsr_protocol_waiting(struct vsr *v)
+{
+    (void)v; /* This double waits for nothing. */
+}
+
 struct fixture {
     struct vsr_member member;
     struct vsr_membership membership;
@@ -475,6 +480,43 @@ static void test_inconsistent_completion_is_consumed(void)
     fixture_stop(&fixture);
 }
 
+/* A deadline asks whether an operation could be issued: the answer is the one
+ * acquire gives next, whatever runs out, and asking takes nothing. */
+static void test_available_predicts_acquire(void)
+{
+    struct fixture fixture;
+    options_init(&fixture);
+    fixture_start(&fixture);
+    struct vsr *v = fixture.v;
+    const uint64_t budget = fixture.options.limits.pinned_payload_bytes;
+    struct vsr_operation *held[8];
+    uint32_t count = 0;
+    CHECK(v->operation_free_count <= 8 && v->operation_free_count > 1);
+    CHECK(!vsr_operation_available(v, VSR_OP_RELEASE, 0));
+    CHECK(!vsr_operation_available(v, VSR_OP_SEND, 1));
+    CHECK(!vsr_operation_available(v, VSR_OP_LOAD, budget + 1));
+    CHECK(vsr_operation_available(v, VSR_OP_LOAD, budget));
+    held[count] = vsr_operation_acquire(v, VSR_OP_LOAD, 0, 0, budget);
+    CHECK(held[count++] != NULL);
+    CHECK(!vsr_operation_available(v, VSR_OP_LOAD, 1));
+    while (vsr_operation_available(v, VSR_OP_SEND, 0)) {
+        held[count] = vsr_operation_acquire(v, VSR_OP_SEND, 2, 0, 0);
+        CHECK(held[count++] != NULL);
+    }
+    CHECK(v->operation_free_count == 0);
+    CHECK(vsr_operation_acquire(v, VSR_OP_SEND, 2, 0, 0) == NULL);
+    while (count != 0)
+        vsr_operation_abort(v, held[--count]);
+    /* Acquire acts on exhausted IDs too: it fails the instance. */
+    v->operations[v->operation_free].generation = UINT64_MAX;
+    CHECK(vsr_operation_available(v, VSR_OP_SEND, 0));
+    CHECK(v->status.failure.code == VSR_FAILURE_NONE);
+    CHECK(vsr_operation_acquire(v, VSR_OP_SEND, 2, 0, 0) == NULL);
+    CHECK(v->status.failure.code == VSR_FAILURE_EXHAUSTED);
+    CHECK(!vsr_operation_available(v, VSR_OP_SEND, 0));
+    fixture_stop(&fixture);
+}
+
 static void test_stop_preserves_emitted_pins(void)
 {
     struct fixture fixture;
@@ -517,6 +559,7 @@ int main(void)
     test_backpressure_and_bounded_steps();
     test_completion_reservation_and_fatal_failure();
     test_inconsistent_completion_is_consumed();
+    test_available_predicts_acquire();
     test_stop_preserves_emitted_pins();
     return 0;
 }

@@ -396,7 +396,7 @@ static int recovery_message(struct vsr_validation *v,
             return VSR_EINVAL;
         }
     } else if (recovery->state == NULL) {
-        if (message->number != 0) {
+        if (message->type == VSR_MSG_DO_VIEW_CHANGE) {
             return VSR_EINVAL;
         }
     } else {
@@ -460,18 +460,14 @@ int vsr_validate_message(struct vsr_validation *v,
         }
         break;
     }
-    case VSR_MSG_START_VIEW_CHANGE:
     case VSR_MSG_PREPARE_OK:
     case VSR_MSG_COMMIT:
     case VSR_MSG_EPOCH_STARTED:
         if (message->body != NULL ||
-            (message->type == VSR_MSG_START_VIEW_CHANGE &&
-             message->number != 0) ||
             (message->type == VSR_MSG_EPOCH_STARTED && message->number == 0)) {
             return VSR_EINVAL;
         }
         break;
-    case VSR_MSG_DO_VIEW_CHANGE:
     case VSR_MSG_START_VIEW: {
         const struct vsr_log_state *state = message->body;
         TRY(log_state(v, state));
@@ -480,6 +476,7 @@ int vsr_validate_message(struct vsr_validation *v,
         }
         break;
     }
+    case VSR_MSG_DO_VIEW_CHANGE:
     case VSR_MSG_RECOVERY:
     case VSR_MSG_RECOVERY_RESPONSE:
         TRY(recovery_message(v, message));
@@ -513,11 +510,16 @@ int vsr_validate_message(struct vsr_validation *v,
         }
         break;
     }
+    case VSR_MSG_START_VIEW_CHANGE:
     case VSR_MSG_READ_PROBE:
     case VSR_MSG_READ_ACK: {
-        const struct vsr_nonce *read = message->body;
-        TRY(OBJECT(v, read, struct vsr_nonce));
-        TRY(nonce(*read));
+        const struct vsr_nonce *drawn = message->body;
+        if (message->type == VSR_MSG_START_VIEW_CHANGE &&
+            message->number != 0) {
+            return VSR_EINVAL;
+        }
+        TRY(OBJECT(v, drawn, struct vsr_nonce));
+        TRY(nonce(*drawn));
         break;
     }
     default:
@@ -542,7 +544,8 @@ int vsr_validate_recovered(struct vsr_validation *v,
     }
     hard = &recovered->hard;
     if (!counter(hard->view) || !counter(hard->last_normal_view) ||
-        hard->state > VSR_HARD_RETIRED ||
+        hard->state > VSR_HARD_RETIRED || hard->recovery_owed > 1 ||
+        hard->reserved != 0 ||
         (hard->role != VSR_MEMBER_FULL && hard->role != VSR_MEMBER_WITNESS)) {
         return VSR_EINVAL;
     }
@@ -552,9 +555,12 @@ int vsr_validate_recovered(struct vsr_validation *v,
         TRY(inconsistent(v, VSR_FAILURE_STORAGE));
     }
     TRY(vsr_validate_epoch(v, hard->epoch));
+    /* None of these three votes, and a replica that a later epoch left out
+     * retires without that epoch's history. */
     bool transferring = hard->epoch->phase == VSR_EPOCH_TRANSFERRING &&
                         (hard->state == VSR_HARD_RECOVERING ||
-                         hard->state == VSR_HARD_TRANSITIONING);
+                         hard->state == VSR_HARD_TRANSITIONING ||
+                         hard->state == VSR_HARD_RETIRED);
     if (hard->epoch->boundary > hard->committed && !transferring) {
         TRY(inconsistent(v, VSR_FAILURE_STORAGE));
     }
@@ -700,7 +706,7 @@ static int complete(struct vsr_validation *v, const struct vsr_event *event,
                     const struct vsr_op *operation)
 {
     if (operation == NULL || event->id != operation->id || event->id == 0 ||
-        event->status < VSR_IO_OK || event->status > VSR_IO_CANCELLED ||
+        event->status < VSR_IO_OK || event->status > VSR_IO_REFUSED ||
         operation->type >= VSR_OP_RELEASE) {
         return VSR_EINVAL;
     }
@@ -793,6 +799,9 @@ int vsr_validate_event(struct vsr_validation *v, const struct vsr_event *event,
     case VSR_EVENT_CHECKPOINT:
     case VSR_EVENT_STOP:
         return event->id == 0 && event->data == NULL ? VSR_OK : VSR_EINVAL;
+    case VSR_EVENT_ROOM:
+    case VSR_EVENT_CLIENT_ROOM:
+        return event->data == NULL ? VSR_OK : VSR_EINVAL;
     default:
         return VSR_EINVAL;
     }

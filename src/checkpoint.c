@@ -39,6 +39,7 @@ struct checkpoint_slot {
     bool used;
     bool local;
     bool durable;
+    bool lost; /* Its SYNC ended RETRY: only a DROP may follow. */
     bool dropping;
 };
 
@@ -59,6 +60,7 @@ struct vsr_checkpoint_state {
     uint64_t advertise_at;
     uint64_t peer;
     uint64_t capture_sequence;
+    uint64_t asked_epoch; /* The last one in which a full peer asked. */
     uint32_t slot_count;
     uint32_t coverage_count;
     uint32_t candidate;
@@ -76,6 +78,9 @@ struct vsr_checkpoint_state {
     bool remote_present;
     bool advertise;
     bool retry_pending;
+    bool drop_failed; /* The pending retry holds back DROPs too. */
+    /* The room has been 0 since a checkpoint was published while it was. */
+    bool relieved;
     bool stopped;
 };
 
@@ -237,6 +242,26 @@ static void finish(struct vsr *v, int status)
     checkpoint->adoption_status = status;
 }
 
+static void retry_later(struct vsr *v)
+{
+    struct vsr_checkpoint_state *checkpoint = state(v);
+    checkpoint->retry_pending = true;
+    checkpoint->retry_at = vsr_after(v, v->options.retry_ns);
+}
+
+/* A capture or an adoption whose effect failed without harm. The module takes
+ * another capture itself; the transition engine starts another adoption, and
+ * must not take a failed capture for one. */
+static void finish_failed(struct vsr *v, int status)
+{
+    const bool capture = !state(v)->adopting;
+    finish(v, capture ? VSR_IO_OK : status);
+    if (capture) {
+        vsr_protocol(v)->checkpoint_requested = true;
+        retry_later(v);
+    }
+}
+
 static void abandon_adoption(struct vsr *v)
 {
     struct vsr_checkpoint_state *checkpoint = state(v);
@@ -266,7 +291,7 @@ void vsr_checkpoint_cancel_adoption(struct vsr *v)
         checkpoint->abandon_requested = true;
         break;
     case CHECKPOINT_INSTALL_PENDING:
-        if (checkpoint->candidate == VSR_INDEX_NONE)
+        if (!checkpoint->restoring)
             abandon_adoption(v);
         break;
     case CHECKPOINT_STORE_ACTIVE:
@@ -281,13 +306,6 @@ void vsr_checkpoint_cancel_adoption(struct vsr *v)
     }
 }
 
-static void retry_later(struct vsr *v)
-{
-    struct vsr_checkpoint_state *checkpoint = state(v);
-    checkpoint->retry_pending = true;
-    checkpoint->retry_at = vsr_after(v, v->options.retry_ns);
-}
-
 const struct vsr_checkpoint *vsr_checkpoint_published(const struct vsr *v,
                                                       uint32_t *lease)
 {
@@ -299,6 +317,16 @@ const struct vsr_checkpoint *vsr_checkpoint_published(const struct vsr *v,
     if (lease != NULL)
         *lease = checkpoint->slots[checkpoint->published].lease;
     return &checkpoint->slots[checkpoint->published].checkpoint;
+}
+
+bool vsr_checkpoint_rebuilds(const struct vsr *v)
+{
+    const struct vsr_checkpoint_state *checkpoint = const_state(v);
+    if (checkpoint->published == VSR_INDEX_NONE)
+        return vsr_protocol_const(v)->log_begin == 1;
+    const struct checkpoint_slot *slot =
+        &checkpoint->slots[checkpoint->published];
+    return slot->local && slot->durable;
 }
 
 bool vsr_checkpoint_pin(struct vsr *v, struct vsr_id id)
@@ -334,6 +362,16 @@ bool vsr_checkpoint_busy(const struct vsr *v)
     return checkpoint != NULL && checkpoint->stage != CHECKPOINT_IDLE;
 }
 
+bool vsr_checkpoint_settled(const struct vsr *v)
+{
+    return !vsr_checkpoint_busy(v) && const_state(v)->trim_sequence == 0;
+}
+
+bool vsr_checkpoint_adopting(const struct vsr *v)
+{
+    return const_state(v)->adopting;
+}
+
 int vsr_checkpoint_adoption_status(const struct vsr *v)
 {
     return const_state(v)->adoption_status;
@@ -363,6 +401,7 @@ bool vsr_checkpoint_recover(struct vsr *v, const struct vsr_checkpoint *object,
     checkpoint->slots[index].durable = true;
     checkpoint->published = index;
     v->status.checkpoint_op = object->op;
+    vsr_protocol_checkpoint_published(v);
     checkpoint->advertise = role == VSR_MEMBER_FULL;
     checkpoint->advertise_cursor = 0;
     if (role == VSR_MEMBER_FULL) {
@@ -391,7 +430,8 @@ int vsr_checkpoint_adopt(struct vsr *v, const struct vsr_checkpoint *object,
         index = find_slot(checkpoint, object->id);
         existing = index != VSR_INDEX_NONE;
         if (existing) {
-            if (checkpoint->slots[index].dropping)
+            if (checkpoint->slots[index].dropping ||
+                checkpoint->slots[index].lost)
                 return VSR_AGAIN;
             if (!same_snapshot(&checkpoint->slots[index].checkpoint, object))
                 return VSR_EINVAL;
@@ -422,11 +462,16 @@ int vsr_checkpoint_adopt(struct vsr *v, const struct vsr_checkpoint *object,
         checkpoint->stage = CHECKPOINT_STORE_PENDING;
     } else if (!existing || !checkpoint->slots[index].local) {
         checkpoint->stage = CHECKPOINT_FETCH_PENDING;
+    } else if (!checkpoint->slots[index].durable) {
+        checkpoint->stage = CHECKPOINT_SYNC_PENDING;
+    } else if (index == checkpoint->published && role == v->status.role) {
+        /* The store's base already: only the application goes back to it. The
+         * client records above it stay. */
+        checkpoint->restoring = false;
+        checkpoint->publication_sequence = protocol->safe_sequence;
+        checkpoint->stage = CHECKPOINT_INSTALL_PENDING;
     } else {
-        checkpoint->stage = v->options.durability == VSR_DURABLE &&
-                                    !checkpoint->slots[index].durable
-                                ? CHECKPOINT_SYNC_PENDING
-                                : CHECKPOINT_STORE_PENDING;
+        checkpoint->stage = CHECKPOINT_STORE_PENDING;
     }
     return VSR_OK;
 }
@@ -504,6 +549,42 @@ static bool maintenance_capacity(const struct vsr *v, bool new_completion,
     return bytes >= v->options.limits.message_bytes;
 }
 
+bool vsr_checkpoint_relief(const struct vsr *v)
+{
+    return vsr_protocol_short(v) && v->status.role == VSR_MEMBER_FULL &&
+           v->status.state != VSR_STATE_RETIRED &&
+           v->status.applied > v->status.checkpoint_op &&
+           v->status.applied >= vsr_protocol_const(v)->epoch.boundary;
+}
+
+/* Whether a checkpoint is due that would empty a log without room. A start or a
+ * transfer says when; it waits for each one. In normal work the first one comes
+ * at once, and if it made no room, only one more, when the log holds nothing
+ * that isn't applied: each costs records of its own, out of what the host kept
+ * back for them. */
+static bool relief_due(const struct vsr *v)
+{
+    if (!vsr_checkpoint_relief(v) || !vsr_transition_capture_allowed(v))
+        return false;
+    return v->status.state != VSR_STATE_NORMAL || !const_state(v)->relieved ||
+           v->status.applied + 1 == vsr_protocol_const(v)->log_end;
+}
+
+/* What a capture needs. One that empties a log without room can't wait for the
+ * baseline: the requests that wait for that room hold the memory. It may go as
+ * far as the reserve that every input leaves free. The image it adds is the only
+ * one to stay, since nothing comes in that would need the rest, and the old one
+ * goes once it is published. */
+static bool capture_capacity(const struct vsr *v, uint32_t extra_leases,
+                             uint64_t extra_bytes)
+{
+    const uint32_t leases =
+        v->lease_free_count - v->reserved_leases + extra_leases;
+    return maintenance_capacity(v, true, extra_leases, extra_bytes) ||
+           (relief_due(v) && leases >= 2 &&
+            vsr_protocol_available_bytes(v) + extra_bytes >= v->progress_bytes);
+}
+
 /* A retained input graph frees its lease and bytes only when nothing else
  * still references it. */
 static bool lease_credit(const struct vsr *v, uint32_t lease, uint32_t *leases,
@@ -544,14 +625,23 @@ static bool maintenance_evict(struct vsr *v)
             chosen == VSR_INDEX_NONE)
             chosen = i;
     }
-    if (chosen == VSR_INDEX_NONE ||
-        !maintenance_capacity(v, true, leases, bytes))
+    if (chosen == VSR_INDEX_NONE || !capture_capacity(v, leases, bytes))
         return false;
     struct vsr_log_slot *slot = &protocol->log[chosen];
     vsr_lease_release(v, slot->lease);
     slot->lease = VSR_INDEX_NONE;
     slot->used = false;
     return true;
+}
+
+void vsr_checkpoint_ask(struct vsr *v, uint64_t peer)
+{
+    const struct vsr_protocol *protocol = vsr_protocol(v);
+    const uint32_t member = vsr_member_index(&protocol->current, peer);
+    if (member != VSR_INDEX_NONE &&
+        protocol->current.members[member].role == VSR_MEMBER_FULL &&
+        protocol->epoch.phase != VSR_EPOCH_TRANSFERRING)
+        state(v)->asked_epoch = protocol->current.epoch;
 }
 
 int vsr_checkpoint_event(struct vsr *v, const struct vsr_event *event,
@@ -610,13 +700,40 @@ static bool emit_snapshot(struct vsr *v, uint32_t type, uint64_t tag,
                              completion_bytes);
 }
 
+/* A full peer may wait for a checkpoint that covers the boundary, and the group
+ * for that peer's vote, so this one is taken in any state. Once it is published
+ * none is due until the next epoch. */
+static bool asked_due(const struct vsr *v)
+{
+    const struct vsr_protocol *protocol = vsr_protocol_const(v);
+    const uint64_t boundary = protocol->epoch.boundary;
+    return const_state(v)->asked_epoch == protocol->current.epoch &&
+           v->status.role == VSR_MEMBER_FULL &&
+           v->status.state != VSR_STATE_RETIRED &&
+           v->status.checkpoint_op < boundary &&
+           v->status.applied >= boundary && vsr_transition_capture_allowed(v);
+}
+
+/* Hints and the interval count in normal work alone. */
+static bool capture_due(const struct vsr *v)
+{
+    const struct vsr_protocol *protocol = vsr_protocol_const(v);
+    const uint64_t interval = v->options.checkpoint_interval;
+    if (v->status.role == VSR_MEMBER_FULL &&
+        v->status.state == VSR_STATE_NORMAL &&
+        v->status.applied >= protocol->epoch.boundary &&
+        (protocol->checkpoint_requested ||
+         (interval != 0 && v->status.applied >= v->status.checkpoint_op &&
+          v->status.applied - v->status.checkpoint_op >= interval)))
+        return true;
+    return relief_due(v) || asked_due(v);
+}
+
 static bool capture_poll(struct vsr *v)
 {
     struct vsr_checkpoint_state *checkpoint = state(v);
     struct vsr_protocol *protocol = vsr_protocol(v);
-    if (v->status.state != VSR_STATE_NORMAL ||
-        v->status.role != VSR_MEMBER_FULL ||
-        v->status.applied < protocol->epoch.boundary) {
+    if (!capture_due(v)) {
         release_slot(v, checkpoint->candidate);
         finish(v, VSR_IO_OK);
         return true;
@@ -629,13 +746,14 @@ static bool capture_poll(struct vsr *v)
     const struct vsr_snapshot_task task = {object.op, v->status.stored_sequence,
                                            0, &object, NULL};
     if (protocol->application_busy || protocol->results_pending ||
-        protocol->clients_stored < v->status.applied)
+        protocol->clients_stored != v->status.applied)
         return false;
-    if (!maintenance_capacity(v, true, 0, 0)) {
+    if (!capture_capacity(v, 0, 0)) {
         if (maintenance_evict(v))
             return true;
         /* A pending capture counts as busy for transitions and replay. Defer
-         * the hint itself instead of holding them until capacity returns. */
+         * the hint itself instead of holding them until capacity returns. A
+         * log without room asks again at each poll. */
         release_slot(v, checkpoint->candidate);
         finish(v, VSR_IO_OK);
         return true;
@@ -691,13 +809,15 @@ static bool store_poll(struct vsr *v)
     uint32_t count = 1;
     uint64_t end = protocol->written_end;
     uint64_t committed = 0;
-    /* RESTORE only replaces a prefix the witness cannot vouch for: recovery
-     * rebuilds a failed member, and a transfer restores the donor's anchor
-     * only when the entry it closes with is absent or divergent here, so this
-     * witness belonged to none of the quorums that committed the anchored
-     * prefix. Every member of those quorums retains or covers the whole
-     * prefix, and at least one survives the configured failures, so the local
-     * copy decides nothing. Waiting for f + 1 advertisements instead deadlocks
+    /* By the time of a RESTORE the local copy decides nothing. A witness that
+     * kept its state restores a transfer's anchor only when the entry it closes
+     * with is absent or divergent here, so it belonged to none of the quorums
+     * that committed the anchored prefix. Every member of those quorums
+     * retains or covers the whole prefix, and at least one survives the
+     * configured failures. A witness that lost its state may have belonged to
+     * all of them, so its recovery selects the anchor only once f + 1 full
+     * members have answered that they hold the prefix (prefix_held in
+     * transition.c). Waiting here for f + 1 advertisements instead deadlocks
      * against a recovering full member that needs this witness normal before
      * it can advertise again. Retention promises still gate every later TRIM,
      * and a remote anchor never counts as a fresh promise. */
@@ -745,6 +865,10 @@ static void forget_prefix(struct vsr *v, uint64_t first)
             slot->used = false;
         }
     }
+    /* A RECONFIGURE of this epoch below the checkpoint was discarded: whoever
+     * applies a committed one has left the epoch. The log no longer holds it. */
+    if (protocol->proposed_boundary < first)
+        protocol->proposed_boundary = 0;
     protocol->log_begin = first;
 }
 
@@ -757,6 +881,12 @@ static bool publication_poll(struct vsr *v)
         return false;
     checkpoint->published = checkpoint->candidate;
     v->status.checkpoint_op = slot->checkpoint.op;
+    vsr_protocol_checkpoint_published(v);
+    /* An anchor this one reached can no longer be published, and would keep
+     * every newer advertisement from replacing it. */
+    if (checkpoint->remote_present &&
+        checkpoint->remote.op <= v->status.checkpoint_op)
+        release_remote(v);
     checkpoint->advertise = slot->local;
     checkpoint->advertise_cursor = 0;
     checkpoint->advertise_at = VSR_NO_DEADLINE;
@@ -773,6 +903,7 @@ static bool publication_poll(struct vsr *v)
             finish(v, VSR_IO_OK);
         }
     } else {
+        checkpoint->relieved = vsr_protocol_short(v);
         finish(v, VSR_IO_OK);
     }
     vsr_changed(v);
@@ -834,25 +965,31 @@ static bool trim_poll(struct vsr *v)
 static bool drop_poll(struct vsr *v)
 {
     struct vsr_checkpoint_state *checkpoint = state(v);
-    if (checkpoint->guarded)
-        return false;
     for (uint32_t i = 0; i < checkpoint->slot_count; i++) {
         struct checkpoint_slot *slot = &checkpoint->slots[i];
         const bool demoted_anchor = i == checkpoint->published && slot->local &&
                                     v->status.role == VSR_MEMBER_WITNESS &&
                                     covered(v, slot->checkpoint.op) >=
                                         vsr_protocol(v)->current.faults + 1u;
-        if (!slot->used || i == checkpoint->candidate ||
-            (i == checkpoint->published && !demoted_anchor) ||
-            slot->pins != 0 || slot->dropping)
+        if (!slot->used || i == checkpoint->candidate || slot->pins != 0 ||
+            slot->dropping)
+            continue;
+        /* A lost image is nobody's anchor or donor copy, and the adoption that
+         * ends a handoff, and with it the guard, may wait for this DROP. */
+        if (!slot->lost && (checkpoint->guarded ||
+                            (i == checkpoint->published && !demoted_anchor)))
             continue;
         if (!slot->local) {
             release_slot(v, i);
             return true;
         }
         {
-            const struct vsr_snapshot_task task = {slot->checkpoint.op, 0, 0,
-                                                   &slot->checkpoint, NULL};
+            /* From the safe revision on the store doesn't need the snapshot:
+             * it names another one, or records a witness's role. Only the host
+             * knows when that revision is on media. */
+            const struct vsr_snapshot_task task = {
+                slot->checkpoint.op, vsr_protocol(v)->safe_sequence, 0,
+                &slot->checkpoint, NULL};
             if (!emit_snapshot(v, VSR_OP_SNAPSHOT_DROP, CHECKPOINT_DROP, &task,
                                slot->lease, 0))
                 return false;
@@ -863,18 +1000,24 @@ static bool drop_poll(struct vsr *v)
     return false;
 }
 
+/* A normal full replica advertises the image it published and holds. */
+static bool advertiser(const struct vsr *v)
+{
+    const struct vsr_checkpoint_state *checkpoint = const_state(v);
+    return checkpoint->published != VSR_INDEX_NONE &&
+           v->status.state == VSR_STATE_NORMAL &&
+           v->status.role == VSR_MEMBER_FULL &&
+           checkpoint->slots[checkpoint->published].local;
+}
+
 static bool advertisement_poll(struct vsr *v)
 {
     struct vsr_checkpoint_state *checkpoint = state(v);
     struct vsr_protocol *protocol = vsr_protocol(v);
-    struct checkpoint_slot *slot;
-    if (checkpoint->published == VSR_INDEX_NONE ||
-        v->status.state != VSR_STATE_NORMAL ||
-        v->status.role != VSR_MEMBER_FULL)
+    if (!advertiser(v))
         return false;
-    slot = &checkpoint->slots[checkpoint->published];
-    if (!slot->local)
-        return false;
+    const struct checkpoint_slot *slot =
+        &checkpoint->slots[checkpoint->published];
     if (!checkpoint->advertise && v->time_set &&
         checkpoint->advertise_at == VSR_NO_DEADLINE) {
         checkpoint->advertise_at = vsr_after(v, v->options.heartbeat_ns);
@@ -918,6 +1061,8 @@ bool vsr_checkpoint_poll(struct vsr *v)
     if (checkpoint == NULL || checkpoint->stopped)
         return false;
     reset_coverage(v);
+    if (!vsr_protocol_short(v))
+        checkpoint->relieved = false;
     if (checkpoint->retry_pending) {
         if (!v->time_set)
             return false;
@@ -925,9 +1070,12 @@ bool vsr_checkpoint_poll(struct vsr *v)
             checkpoint->retry_at = vsr_after(v, v->options.retry_ns);
             return true;
         }
+        /* Dropping a lost image now frees its space for the next one. */
         if (v->now < checkpoint->retry_at)
-            return false;
+            return checkpoint->stage == CHECKPOINT_IDLE &&
+                   !checkpoint->drop_failed && drop_poll(v);
         checkpoint->retry_pending = false;
+        checkpoint->drop_failed = false;
         checkpoint->retry_at = VSR_NO_DEADLINE;
     }
     switch (checkpoint->stage) {
@@ -958,9 +1106,12 @@ bool vsr_checkpoint_poll(struct vsr *v)
         return true;
     /* Publishing a remote anchor compacts the log. A transfer already
      * positioned its fetch cursor against the prefix retained at selection;
-     * moving log_begin under it turns its next comparison into a fatal LOAD. */
+     * moving log_begin under it turns its next comparison into a fatal LOAD.
+     * Without room, a round may not end before the log is compacted. */
     if (checkpoint->remote_present && v->status.role == VSR_MEMBER_WITNESS &&
-        !checkpoint->guarded && !vsr_transition_busy(v) &&
+        !checkpoint->guarded &&
+        !(vsr_protocol_short(v) ? vsr_transition_installing(v)
+                                : vsr_transition_busy(v)) &&
         checkpoint->remote.op <= protocol->stable_commit &&
         checkpoint->remote.op > v->status.checkpoint_op &&
         covered(v, checkpoint->remote.op) >= protocol->current.faults + 1u) {
@@ -976,22 +1127,21 @@ bool vsr_checkpoint_poll(struct vsr *v)
             return true;
         }
     }
-    if (v->status.state == VSR_STATE_NORMAL &&
-        v->status.role == VSR_MEMBER_FULL && !protocol->application_busy &&
-        !protocol->results_pending &&
-        protocol->clients_stored >= v->status.applied &&
-        (protocol->checkpoint_requested ||
-         (v->options.checkpoint_interval != 0 &&
-          v->status.applied >= v->status.checkpoint_op &&
-          v->status.applied - v->status.checkpoint_op >=
-              v->options.checkpoint_interval))) {
+    /* A replay that goes on in NORMAL has the store ahead of the application: an
+     * image now would hold client records past its own op. */
+    if (!protocol->application_busy && !protocol->results_pending &&
+        protocol->clients_stored == v->status.applied && capture_due(v)) {
         if (checkpoint->published != VSR_INDEX_NONE &&
             v->status.applied <= v->status.checkpoint_op) {
             protocol->checkpoint_requested = false;
         } else {
-            if (!maintenance_capacity(v, true, 0, 0))
-                return maintenance_evict(v);
-            const uint32_t index = free_slot(checkpoint);
+            /* A deferred capture holds nothing else back: advertising reserves
+             * no payload, and witnesses need it to trim. */
+            const bool capacity = capture_capacity(v, 0, 0);
+            if (!capacity && maintenance_evict(v))
+                return true;
+            const uint32_t index =
+                capacity ? free_slot(checkpoint) : VSR_INDEX_NONE;
             if (index != VSR_INDEX_NONE) {
                 checkpoint->slots[index].used = true;
                 checkpoint->candidate = index;
@@ -1029,10 +1179,12 @@ void vsr_checkpoint_complete(struct vsr *v, struct vsr_operation *operation,
             if (index == checkpoint->published) {
                 checkpoint->slots[index].local = false;
                 checkpoint->slots[index].durable = false;
+                checkpoint->slots[index].lost = false;
             } else {
                 release_slot(v, index);
             }
         } else {
+            checkpoint->drop_failed = true;
             retry_later(v);
         }
         return;
@@ -1058,6 +1210,14 @@ void vsr_checkpoint_complete(struct vsr *v, struct vsr_operation *operation,
         return;
     }
     if (operation->tag == CHECKPOINT_SYNC) {
+        if (event->status != VSR_IO_OK) {
+            /* After a failed fsync the system has discarded what it couldn't
+             * write, so that a second one of this image would prove nothing. */
+            checkpoint->slots[checkpoint->candidate].lost = true;
+            vsr_protocol_checkpoint_failed(v);
+            finish_failed(v, event->status);
+            return;
+        }
         checkpoint->slots[checkpoint->candidate].durable = true;
         if (checkpoint->abandon_requested) {
             abandon_adoption(v);
@@ -1072,14 +1232,11 @@ void vsr_checkpoint_complete(struct vsr *v, struct vsr_operation *operation,
             &checkpoint->slots[checkpoint->candidate];
         const struct vsr_checkpoint *object = event->data;
         if (event->status != VSR_IO_OK) {
-            const bool capture = operation->tag == CHECKPOINT_CAPTURE;
             if (!slot->local && checkpoint->candidate != checkpoint->published)
                 release_slot(v, checkpoint->candidate);
-            finish(v, event->status);
-            if (capture) {
-                protocol->checkpoint_requested = true;
-                retry_later(v);
-            }
+            if (operation->tag == CHECKPOINT_CAPTURE)
+                vsr_protocol_checkpoint_failed(v);
+            finish_failed(v, event->status);
             return;
         }
         if (object == NULL ||
@@ -1111,9 +1268,7 @@ void vsr_checkpoint_complete(struct vsr *v, struct vsr_operation *operation,
             abandon_adoption(v);
             return;
         }
-        checkpoint->stage = v->options.durability == VSR_DURABLE
-                                ? CHECKPOINT_SYNC_PENDING
-                                : CHECKPOINT_STORE_PENDING;
+        checkpoint->stage = CHECKPOINT_SYNC_PENDING;
         return;
     }
     vsr_fail(v, VSR_FAILURE_INVARIANT, operation, event->status);
@@ -1124,12 +1279,13 @@ uint64_t vsr_checkpoint_deadline(const struct vsr *v)
     const struct vsr_checkpoint_state *checkpoint = const_state(v);
     if (checkpoint == NULL || checkpoint->stopped)
         return VSR_NO_DEADLINE;
-    uint64_t result = checkpoint->retry_at;
-    if (checkpoint->stage == CHECKPOINT_IDLE &&
-        v->status.state == VSR_STATE_NORMAL &&
-        v->status.role == VSR_MEMBER_FULL && checkpoint->advertise_at < result)
-        result = checkpoint->advertise_at;
-    return result;
+    /* A pending retry holds back every other step of the poll. */
+    if (checkpoint->retry_pending)
+        return checkpoint->retry_at;
+    return checkpoint->stage == CHECKPOINT_IDLE && !checkpoint->advertise &&
+                   advertiser(v)
+               ? checkpoint->advertise_at
+               : VSR_NO_DEADLINE;
 }
 
 uint64_t vsr_checkpoint_min_sequence(const struct vsr *v)

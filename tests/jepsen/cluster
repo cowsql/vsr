@@ -1,0 +1,97 @@
+#!/bin/sh
+# Runs a command on a network of three nodes, n1, n2 and n3, made of Linux
+# namespaces on this host, and leaves nothing behind.
+#
+#   tests/jepsen/cluster COMMAND [ARGUMENT...]
+#
+# README.md beside this file gives the addresses, the environment COMMAND has
+# and the exit statuses; decisions/nodes-as-namespaces says why it is made so.
+#
+# Three processes do the work:
+#
+#   1. The script itself, which enters the outer namespaces and waits. It
+#      keeps its PID throughout, so it gets the signals meant for it.
+#   2. Its only child, the first process of the PID namespace. It makes the
+#      network and waits for COMMAND. The kernel kills it when the script
+#      dies, however that happens, and with it all the namespace's processes.
+#   3. COMMAND.
+#
+# All that is made here lives in the namespaces, so it goes with the last of
+# their processes: there is no cleanup to run, or to miss after a SIGKILL.
+
+set -eu
+
+die() {
+    echo "$0: $1" >&2
+    exit "${2:-1}"
+}
+
+# make_node NAME ADDRESS: a network namespace held by the file NAME in
+# $VSR_NETNS, with one link to the bridge.
+make_node() {
+    : >"$VSR_NETNS/$1"
+    unshare --net="$VSR_NETNS/$1" ip link set lo up
+    ip link add "$1" type veth peer name eth0 netns "$VSR_NETNS/$1"
+    ip link set "$1" master vsr up
+    nsenter --net="$VSR_NETNS/$1" ip address add "$2" dev eth0
+    nsenter --net="$VSR_NETNS/$1" ip link set eth0 up
+}
+
+# Stage 2, only ever run by the script itself: --init SCRIPT-PID COMMAND...
+if [ "${1-}" = --init ]; then
+    [ $$ -eq 1 ] || die "--init is for the script's own use" 2
+    script=$2
+    shift 2
+
+    # A script that died before setpriv asked for its death signal sends none.
+    # /proc is still the host's here; a dead process has no namespaces in it.
+    [ -e "/proc/$script/ns/net" ] || die "the script has died"
+    mount -t proc proc /proc
+
+    # /dev/shm is there on every host, and what it's for works on in a new one.
+    mount -t tmpfs tmpfs /dev/shm
+    VSR_NETNS=/dev/shm/vsr-netns
+    export VSR_NETNS
+    mkdir "$VSR_NETNS"
+
+    ip link set lo up
+    ip link add vsr type bridge
+    ip address add 10.77.0.254/24 dev vsr
+    ip link set vsr up
+    make_node n1 10.77.0.1/24
+    make_node n2 10.77.0.2/24
+    make_node n3 10.77.0.3/24
+
+    # exec, so that COMMAND is never taken for a builtin or a function here.
+    status=0
+    (exec "$@") || status=$?
+    exit "$status"
+fi
+
+case ${1-} in
+'' | -*)
+    echo "usage: $0 COMMAND [ARGUMENT...]" >&2
+    exit 2
+    ;;
+esac
+
+for tool in ip mount nsenter setpriv unshare; do
+    command -v "$tool" >/dev/null || die "$tool isn't installed"
+done
+
+user=
+if [ "$(id -u)" -ne 0 ]; then
+    user='--user --map-root-user'
+    # Some systems let a user make the namespace but grant nothing in it, so
+    # try what stage 2 needs: to mount, and to change the network.
+    # shellcheck disable=SC2086 # two options
+    unshare $user --net --mount --pid --fork --mount-proc \
+        ip link set lo up 2>/dev/null ||
+        die "user namespaces aren't allowed here: run it with sudo" 77
+fi
+
+# The shell forks stage 2, since unshare --fork would hold back a SIGTERM sent
+# to the script. The exit keeps the shell from replacing itself instead.
+# shellcheck disable=SC2016,SC2086 # the inner shell expands; options or none
+exec unshare $user --net --mount --pid \
+    sh -c 'setpriv --pdeathsig KILL sh "$0" --init $$ "$@"; exit $?' "$0" "$@"

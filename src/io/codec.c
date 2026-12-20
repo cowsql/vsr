@@ -294,6 +294,25 @@ int vsr_io_codec_record_limit(const struct vsr_limits *limits, uint64_t *bytes)
     return VSR_OK;
 }
 
+int vsr_io_codec_record_costs(const struct vsr_limits *limits,
+                              struct vsr_io_codec_record_costs *costs)
+{
+    struct vsr_io_codec_record_costs c = {.fixed = VSR_IO_WIRE_RECORD_FIXED};
+
+    if (limits == NULL || costs == NULL) {
+        return VSR_EINVAL;
+    }
+    if (!add64(c.fixed, VSR_IO_WIRE_ENTRY_MAX, &c.entry) ||
+        !add64(c.entry, limits->command_bytes, &c.entry) ||
+        !pad64(c.entry, &c.entry) || !pad64(limits->result_bytes, &c.result) ||
+        !add64(c.result, sizeof(struct vsr_io_wire_client_record), &c.result) ||
+        !add64(c.result, c.fixed, &c.result)) {
+        return VSR_ELIMIT;
+    }
+    *costs = c;
+    return VSR_OK;
+}
+
 int vsr_io_codec_segment_limit(const struct vsr_limits *limits, size_t *bytes)
 {
     uint64_t manifest;
@@ -896,12 +915,11 @@ static int walk_message(struct walker *walker,
     }
     case VSR_MSG_PREPARE_OK:
     case VSR_MSG_COMMIT:
-    case VSR_MSG_START_VIEW_CHANGE:
     case VSR_MSG_EPOCH_STARTED:
         return message->body == NULL ? VSR_OK : VSR_EINVAL;
-    case VSR_MSG_DO_VIEW_CHANGE:
     case VSR_MSG_START_VIEW:
         return walk_log_state(walker, message->body);
+    case VSR_MSG_DO_VIEW_CHANGE:
     case VSR_MSG_RECOVERY:
     case VSR_MSG_RECOVERY_RESPONSE: {
         const struct vsr_recovery *recovery = message->body;
@@ -956,6 +974,7 @@ static int walk_message(struct walker *walker,
         return walk_epoch(walker, message->body);
     case VSR_MSG_CHECKPOINT:
         return walk_checkpoint(walker, message->body);
+    case VSR_MSG_START_VIEW_CHANGE:
     case VSR_MSG_READ_PROBE:
     case VSR_MSG_READ_ACK: {
         const struct vsr_nonce *nonce = message->body;
@@ -977,7 +996,7 @@ static int walk_hard_state(struct walker *walker,
     unsigned char header[sizeof(struct vsr_io_wire_hard_state)];
     struct put put = {header};
 
-    if (hard == NULL) {
+    if (hard == NULL || hard->reserved != 0) {
         return VSR_EINVAL;
     }
     put_u64(&put, hard->view);
@@ -985,6 +1004,8 @@ static int walk_hard_state(struct walker *walker,
     put_u64(&put, hard->committed);
     put_u32(&put, hard->state);
     put_u32(&put, hard->role);
+    put_u32(&put, hard->recovery_owed);
+    put_u32(&put, 0);
     TRY(emit(walker, header, sizeof(header), false));
     return walk_epoch(walker, hard->epoch);
 }
@@ -1679,10 +1700,8 @@ int vsr_io_codec_decode_message(struct vsr_io_cursor *cursor,
     }
     case VSR_MSG_PREPARE_OK:
     case VSR_MSG_COMMIT:
-    case VSR_MSG_START_VIEW_CHANGE:
     case VSR_MSG_EPOCH_STARTED:
         break;
-    case VSR_MSG_DO_VIEW_CHANGE:
     case VSR_MSG_START_VIEW: {
         struct vsr_log_state *state = NEW(&decoder, struct vsr_log_state);
 
@@ -1693,6 +1712,7 @@ int vsr_io_codec_decode_message(struct vsr_io_cursor *cursor,
         message->body = state;
         break;
     }
+    case VSR_MSG_DO_VIEW_CHANGE:
     case VSR_MSG_RECOVERY:
     case VSR_MSG_RECOVERY_RESPONSE: {
         struct vsr_recovery *recovery = NEW(&decoder, struct vsr_recovery);
@@ -1769,6 +1789,7 @@ int vsr_io_codec_decode_message(struct vsr_io_cursor *cursor,
         message->body = checkpoint;
         break;
     }
+    case VSR_MSG_START_VIEW_CHANGE:
     case VSR_MSG_READ_PROBE:
     case VSR_MSG_READ_ACK: {
         struct vsr_nonce *nonce = NEW(&decoder, struct vsr_nonce);
@@ -1996,7 +2017,9 @@ void vsr_io_codec_put_pad(unsigned char *out, uint32_t length)
  * length then says how far to skip; nothing on END), check_record takes
  * the cursor there and checksums the rest of the record, and get_change
  * reads the descriptors that follow. A header with no descriptors is not
- * a transaction (vsr.h: 1..VSR_MAX_STORE_CHANGES changes) and is EINVAL.
+ * a transaction (vsr.h: 1..VSR_MAX_STORE_CHANGES changes) and is EINVAL. A
+ * header with a good CRC whose length alone is above `limit` is ELIMIT: a
+ * record all the same, with the header in *out and the cursor behind it.
  */
 int vsr_io_codec_get_record(struct vsr_io_cursor *cursor, uint64_t limit,
                             struct vsr_io_wire_record *out, uint32_t *kind)
@@ -2044,14 +2067,13 @@ int vsr_io_codec_get_record(struct vsr_io_cursor *cursor, uint64_t limit,
         record.count > VSR_MAX_STORE_CHANGES ||
         record.length % VSR_IO_WIRE_ALIGN != 0 ||
         record.length <
-            sizeof(record) + record.count * sizeof(struct vsr_io_wire_change) ||
-        record.length > limit) {
+            sizeof(record) + record.count * sizeof(struct vsr_io_wire_change)) {
         return VSR_EINVAL;
     }
     *out = record;
     *kind = VSR_IO_SCAN_RECORD;
     *cursor = copy;
-    return VSR_OK;
+    return record.length > limit ? VSR_ELIMIT : VSR_OK;
 }
 
 bool vsr_io_codec_check_record(const struct vsr_io_cursor *cursor,
@@ -2203,6 +2225,11 @@ int vsr_io_codec_get_hard_state(struct vsr_io_cursor *cursor,
     TRY(read_u64(&decoder, &hard->committed));
     TRY(read_u32(&decoder, &hard->state));
     TRY(read_u32(&decoder, &hard->role));
+    TRY(read_u32(&decoder, &hard->recovery_owed));
+    TRY(read_u32(&decoder, &hard->reserved));
+    if (hard->reserved != 0) {
+        return VSR_EINVAL;
+    }
     TRY(decode_epoch(&decoder, &epoch));
     hard->epoch = epoch;
     return VSR_OK;
@@ -2287,17 +2314,16 @@ void vsr_io_codec_put_superblock(const struct vsr_io_wire_superblock *in,
     put_u32(&put, 0);
 }
 
-int vsr_io_codec_get_superblock(const unsigned char *block,
-                                uint32_t block_bytes,
+int vsr_io_codec_get_superblock(const unsigned char *bytes, size_t size,
                                 struct vsr_io_wire_superblock *out)
 {
     struct vsr_io_cursor cursor;
     struct vsr_io_wire_superblock in;
 
-    if (block == NULL || block_bytes < sizeof(in)) {
+    if (bytes == NULL || size < sizeof(in)) {
         return VSR_EINVAL;
     }
-    vsr_io_cursor_init_one(&cursor, block, block_bytes);
+    vsr_io_cursor_init_one(&cursor, bytes, size);
     if (!vsr_io_cursor_u32(&cursor, &in.magic) ||
         !vsr_io_cursor_u32(&cursor, &in.format) ||
         !vsr_io_cursor_u64(&cursor, &in.generation) ||
@@ -2319,12 +2345,19 @@ int vsr_io_codec_get_superblock(const unsigned char *block,
         return VSR_EINVAL;
     }
     if (in.magic != VSR_IO_SUPERBLOCK_MAGIC ||
-        in.format != VSR_IO_STORE_FORMAT ||
-        in.crc != vsr_io_crc32c(0, block,
-                                offsetof(struct vsr_io_wire_superblock, crc)) ||
-        in.reserved != 0 ||
-        !all_zero(block + sizeof(in), block_bytes - sizeof(in))) {
+        in.crc != vsr_io_crc32c(0, bytes,
+                                offsetof(struct vsr_io_wire_superblock, crc))) {
         return VSR_EINVAL;
+    }
+    /* What another format puts after its CRC isn't known. */
+    if (in.format == VSR_IO_STORE_FORMAT) {
+        size_t block = in.block_bytes < size ? in.block_bytes : size;
+
+        if (in.reserved != 0 ||
+            (block > sizeof(in) &&
+             !all_zero(bytes + sizeof(in), block - sizeof(in)))) {
+            return VSR_EINVAL;
+        }
     }
     *out = in;
     return VSR_OK;
@@ -2426,6 +2459,24 @@ int vsr_io_codec_put_segment(const struct vsr_io_wire_segment *fixed,
     return VSR_OK;
 }
 
+/* The state between a segment header's fixed part and its CRC. */
+static int decode_segment_state(struct vsr_io_cursor *cursor, uint32_t flags,
+                                const struct vsr_limits *limits,
+                                struct vsr_io_bump *region,
+                                struct vsr_store_identity *identity,
+                                struct vsr_hard_state *hard,
+                                struct vsr_checkpoint **anchor)
+{
+    if ((flags & VSR_IO_SEGMENT_STATE) != 0) {
+        TRY(vsr_io_codec_get_identity(cursor, identity));
+        TRY(vsr_io_codec_get_hard_state(cursor, limits, region, hard));
+    }
+    if ((flags & VSR_IO_SEGMENT_ANCHOR) != 0) {
+        TRY(vsr_io_codec_get_checkpoint(cursor, limits, region, anchor));
+    }
+    return vsr_io_cursor_remaining(cursor) == 0 ? VSR_OK : VSR_EINVAL;
+}
+
 int vsr_io_codec_get_segment(const unsigned char *header, size_t header_bytes,
                              const struct vsr_limits *limits,
                              struct vsr_io_bump *region,
@@ -2437,6 +2488,7 @@ int vsr_io_codec_get_segment(const unsigned char *header, size_t header_bytes,
     struct vsr_io_cursor cursor;
     struct vsr_io_wire_segment in;
     struct vsr_checkpoint *anchor = NULL;
+    int rc;
 
     if (header == NULL || limits == NULL || region == NULL || fixed == NULL ||
         identity == NULL || hard == NULL || checkpoint == NULL) {
@@ -2469,29 +2521,26 @@ int vsr_io_codec_get_segment(const unsigned char *header, size_t header_bytes,
         !all_zero(header + in.length, header_bytes - in.length)) {
         return VSR_EINVAL;
     }
-    /* The state lies between the fixed part and the CRC. */
     vsr_io_cursor_init_one(&cursor, header + sizeof(in),
                            in.length - sizeof(in) - sizeof(uint32_t));
     memset(identity, 0, sizeof(*identity));
     memset(hard, 0, sizeof(*hard));
-    if ((in.flags & VSR_IO_SEGMENT_STATE) != 0) {
-        TRY(vsr_io_codec_get_identity(&cursor, identity));
-        TRY(vsr_io_codec_get_hard_state(&cursor, limits, region, hard));
-        if ((in.flags & VSR_IO_SEGMENT_ANCHOR) != 0) {
-            TRY(vsr_io_codec_get_checkpoint(&cursor, limits, region, &anchor));
-        }
+    rc = decode_segment_state(&cursor, in.flags, limits, region, identity, hard,
+                              &anchor);
+    if (rc == VSR_OK || rc == VSR_ELIMIT) {
+        *fixed = in;
     }
-    if (vsr_io_cursor_remaining(&cursor) != 0) {
-        return VSR_EINVAL;
+    if (rc == VSR_OK) {
+        *checkpoint = anchor;
     }
-    *fixed = in;
-    *checkpoint = anchor;
-    return VSR_OK;
+    return rc;
 }
 
 /* -------------------------------------------------------------------------
  * Clients file
  * ---------------------------------------------------------------------- */
+
+#define CLIENTS_NAME "clients-"
 
 static void put_hex(char *out, uint64_t value)
 {
@@ -2502,12 +2551,62 @@ static void put_hex(char *out, uint64_t value)
     }
 }
 
+/* 16 lowercase digits; reads nothing behind the first other character. */
+static bool get_hex(const char *in, uint64_t *out)
+{
+    uint64_t value = 0;
+
+    for (unsigned i = 0; i < 16; ++i) {
+        uint64_t digit;
+
+        if (in[i] >= '0' && in[i] <= '9') {
+            digit = (uint64_t)(in[i] - '0');
+        } else if (in[i] >= 'a' && in[i] <= 'f') {
+            digit = (uint64_t)(in[i] - 'a') + 10;
+        } else {
+            return false;
+        }
+        value = value << 4 | digit;
+    }
+    *out = value;
+    return true;
+}
+
 void vsr_io_codec_clients_name(struct vsr_id snapshot, char *name)
 {
-    memcpy(name, "clients-", 8);
+    memcpy(name, CLIENTS_NAME, 8);
     put_hex(name + 8, snapshot.hi);
     put_hex(name + 24, snapshot.lo);
     name[40] = '\0';
+}
+
+bool vsr_io_codec_get_clients_name(const char *name, struct vsr_id *snapshot,
+                                   const char **rest)
+{
+    for (unsigned i = 0; i < 8; ++i) {
+        if (name[i] != CLIENTS_NAME[i]) {
+            return false;
+        }
+    }
+    if (!get_hex(name + 8, &snapshot->hi) ||
+        !get_hex(name + 24, &snapshot->lo)) {
+        return false;
+    }
+    *rest = name + 40;
+    return true;
+}
+
+void vsr_io_codec_aside_suffix(uint64_t suffix, char *text)
+{
+    text[0] = '.';
+    put_hex(text + 1, suffix);
+    text[17] = '\0';
+}
+
+bool vsr_io_codec_get_aside_suffix(const char *text, uint64_t *suffix)
+{
+    return text[0] == '.' && get_hex(text + 1, suffix) && text[17] == '\0' &&
+           *suffix != 0;
 }
 
 void vsr_io_codec_put_clients_header(

@@ -21,9 +21,9 @@ by freeing.
 
 Rejected:
 
-- Bounding freeing by the durable floor on media: nothing is
-  acknowledged durable in replicated mode, so nothing would ever free
-  there (decisions/freeing-floor).
+- Bounding freeing by the durable floor on media: a slot would wait for a
+  later record or an idle write to carry the floor, where the sequence on
+  media is enough for a crash (decisions/freeing-floor).
 - A recovery check of the client base against the start segment: the
   header's base predates the segment's records, so it says nothing about
   records freed under a later base.

@@ -859,6 +859,13 @@ static void prepare(struct vsr_sim_node *node, struct vsr_sim_op *op)
     case VSR_IO_SQE_STATX:
         op->path = copy_path(sqe->addr, &op->error);
         break;
+    case VSR_IO_SQE_GETDENTS:
+        if (sqe->addr2 == NULL) {
+            op->error = -EFAULT;
+        } else {
+            op->path = copy_path(sqe->addr, &op->error);
+        }
+        break;
     case VSR_IO_SQE_RENAMEAT:
         op->path = copy_path(sqe->addr, &op->error);
         if (op->error == 0) {
@@ -985,6 +992,7 @@ static void start(struct vsr_sim_node *node, uint32_t index)
     case VSR_IO_SQE_UNLINKAT:
     case VSR_IO_SQE_MKDIRAT:
     case VSR_IO_SQE_STATX:
+    case VSR_IO_SQE_GETDENTS:
         vsr_sim_disk_start(node, index);
         return;
     case VSR_IO_SQE_CLOSE:
@@ -1024,9 +1032,16 @@ static void start(struct vsr_sim_node *node, uint32_t index)
 static int provide(void *ctx, uint16_t group,
                    const struct vsr_io_buffer *buffers, uint32_t count);
 
+/* What a PROVIDE or GETDENTS record must be, else -EINVAL: no flag, not
+ * chained to a LINK record before it. */
+static bool stands_alone(const struct vsr_io_sqe *sqes, uint32_t i)
+{
+    return sqes[i].flags == 0 &&
+           (i == 0 || (sqes[i - 1].flags & VSR_IO_SQE_LINK) == 0);
+}
+
 /* PROVIDE records take effect before any other record of the batch
- * starts; they complete only when they fail. One that carries a flag or
- * follows a LINK record is -EINVAL. */
+ * starts; they complete only when they fail. */
 static void provide_records(struct vsr_sim_node *node, void *ctx,
                             const struct vsr_io_sqe *sqes, uint32_t count)
 {
@@ -1037,8 +1052,7 @@ static void provide_records(struct vsr_sim_node *node, void *ctx,
         if (sqe->opcode != VSR_IO_SQE_PROVIDE) {
             continue;
         }
-        if (sqe->flags != 0 ||
-            (i > 0 && (sqes[i - 1].flags & VSR_IO_SQE_LINK) != 0)) {
+        if (!stands_alone(sqes, i)) {
             rc = -EINVAL;
         } else {
             rc = provide(ctx, sqe->buffer_group, sqe->addr, sqe->length);
@@ -1075,15 +1089,19 @@ void vsr_sim_exec_event(struct vsr_sim_node *node, uint32_t index)
     }
 }
 
+/* Takes the whole batch or, refusing it, nothing: *taken is count or 0. */
 static int submit_and_wait(void *ctx, const struct vsr_io_sqe *sqes,
-                           uint32_t count, uint32_t want, uint64_t min_wait_ns,
-                           uint64_t deadline_ns)
+                           uint32_t count, uint32_t *taken, uint32_t want,
+                           uint64_t min_wait_ns, uint64_t deadline_ns)
 {
     struct vsr_sim_node *node = handle_node(ctx);
     struct vsr_sim *sim = node->world;
     uint32_t *indices;
     uint32_t previous = VSR_SIM_NONE;
 
+    if (taken != NULL) {
+        *taken = 0;
+    }
     if (count > 0 && sqes == NULL) {
         return -EFAULT;
     }
@@ -1098,6 +1116,8 @@ static int submit_and_wait(void *ctx, const struct vsr_io_sqe *sqes,
     provide_records(node, ctx, sqes, count);
     indices = vsr_sim_alloc(sizeof(*indices) * ((size_t)count + 1));
     for (uint32_t i = 0; i < count; ++i) {
+        /* Never part of a chain: nothing is linked to it or after it. */
+        bool listing = sqes[i].opcode == VSR_IO_SQE_GETDENTS;
         uint32_t index;
         struct vsr_sim_op *op;
 
@@ -1110,7 +1130,7 @@ static int submit_and_wait(void *ctx, const struct vsr_io_sqe *sqes,
         op->sqe = sqes[i];
         op->sequence = ++sim->sequence;
         op->state = VSR_SIM_OP_PENDING;
-        if (previous != VSR_SIM_NONE &&
+        if (previous != VSR_SIM_NONE && !listing &&
             (node->ops[previous]->sqe.flags & VSR_IO_SQE_LINK) != 0) {
             node->ops[previous]->link_next = index;
             op->state = VSR_SIM_OP_LINKED;
@@ -1128,8 +1148,11 @@ static int submit_and_wait(void *ctx, const struct vsr_io_sqe *sqes,
             vsr_sim_emit_event(sim, &event);
         }
         prepare(node, op);
+        if (listing && !stands_alone(sqes, i)) {
+            op->error = -EINVAL;
+        }
         indices[i] = index;
-        previous = index;
+        previous = listing ? VSR_SIM_NONE : index;
     }
     for (uint32_t i = 0; i < count; ++i) {
         /* Chain members start when their predecessor completes; a head
@@ -1140,6 +1163,9 @@ static int submit_and_wait(void *ctx, const struct vsr_io_sqe *sqes,
         }
     }
     free(indices);
+    if (taken != NULL) {
+        *taken = count;
+    }
     node->waited = 1;
     node->want = want;
     node->min_wait_ns = min_wait_ns;

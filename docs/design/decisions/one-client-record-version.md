@@ -20,14 +20,15 @@ The client table keeps one completed-record version per client.
 Every OK LOAD completion, an empty one included, carries an engine lease
 holding the `vsr_loaded` graph.
 
-- A cold load's slab reference belongs to the lease: the engine drops it
-  at RELEASE, and the store only unpins.
+- A load's slab reference belongs to the lease: the engine drops it at
+  RELEASE, and the store takes no part.
 - A load resolves its records against the indexes when it is accepted. A
   CLIENT load answered from the base file is resolved again when its read
   is issued: a PUBLISH or RESTORE packed while it queued may have moved
   the record.
-- It waits in a FIFO queue when no lease is free, while a cold read is in
-  flight (one at a time), or until its first record's write completed.
+- It waits in a FIFO queue when no lease or no slab is free, while a cold
+  read is in flight (one at a time), or, when it must be read cold, until
+  its first record's write completed.
 
 Why:
 

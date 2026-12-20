@@ -8,8 +8,8 @@
 #include <stdint.h>
 
 /*
- * Deadline set (docs/design/io/engine.md, "Deadlines"). The engine arms no
- * TIMEOUT record for itself (decisions/deadline-set): every engine
+ * Deadline set (docs/design/io/engine-tables.md, "Deadlines"). The engine
+ * arms no TIMEOUT record for itself (decisions/deadline-set): every engine
  * deadline is an entry here, the earliest is what vsr_io_prepare reports in
  * *deadline_ns, and the loop's submit_and_wait returns by then. On the next
  * poll the engine asks which entries are due and dispatches them by kind.
@@ -17,18 +17,22 @@
  * Entries have fixed handles, one per possible timer (a link's handshake or
  * idle timer, a node's dial backoff, a replica's core deadline, flush
  * interval, sync delay and clients-file step retry, a stream's
- * inactivity), so arming and cancelling never allocate. A binary heap keyed by deadline with a position index per
- * handle gives O(log n) arm/cancel and O(1) earliest.
+ * inactivity, a listener's retry, the failed slot clears' retry), so arming
+ * and cancelling never allocate. A binary heap keyed by deadline with a
+ * position index per handle gives O(log n) arm/cancel and O(1) earliest.
  */
 
 enum vsr_io_deadline_kind {
     VSR_IO_DEADLINE_LINK,    /* Handshake, then idle timeout; index = link. */
     VSR_IO_DEADLINE_DIAL,    /* Redial backoff; index = node. */
     VSR_IO_DEADLINE_CORE,    /* vsr_update.deadline_ns; index = replica. */
-    VSR_IO_DEADLINE_FLUSH,   /* Write-behind flush; index = replica. */
+    VSR_IO_DEADLINE_FLUSH,   /* Write-behind flush, the idle superblock, or
+                                the wait of a store's open; index = replica. */
     VSR_IO_DEADLINE_SYNC,    /* sync_delay_ns hold; index = replica. */
     VSR_IO_DEADLINE_STREAM,  /* Stream inactivity; index = stream. */
     VSR_IO_DEADLINE_CAPTURE, /* Clients-file step retry; index = replica. */
+    VSR_IO_DEADLINE_LISTEN,  /* A listener's retry; index = listener. */
+    VSR_IO_DEADLINE_CLEAR,   /* The failed slot clears' retry; index 0. */
     VSR_IO_DEADLINE_KINDS
 };
 

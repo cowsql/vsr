@@ -198,8 +198,10 @@ struct vsr_io_uring {
                                             VSR_IO_URING_GROUPS, found by
                                             group id. */
     uint32_t groups_count;
-    int32_t failure; /* First fatal ring error: submit_and_wait returns
-                        it from then on, reap no longer enters. */
+    int32_t failure; /* First fatal ring error (a programming errno, or
+                        one that a batch outsizing the SQ meets):
+                        submit_and_wait returns it from then on, reap no
+                        longer enters. */
     uint32_t files_registered;   /* Registered file table size; 0 none. */
     uint32_t buffers_registered; /* Registered buffer table size; 0 none. */
     struct vsr_io_uring_direct *directs; /* [directs_capacity] */

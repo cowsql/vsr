@@ -14,8 +14,8 @@
 #include <unistd.h>
 
 /* Conformance checks for the driver-facing contract of include/vsr.h and
- * docs/vsr-api.md ("Initialization", "Driving the core", "Ownership and
- * resource accounting", "Application operations and failures"). One instance
+ * docs/vsr-api.md ("Initialization", "Driving the core", "Application
+ * operations and failures") and docs/vsr-api-ownership.md. One instance
  * is driven directly through vsr_step_many with hand-built events, so every
  * expectation follows from the documented semantics, not from a host. */
 
@@ -239,6 +239,12 @@ static void store_apply(struct instance *in, const struct vsr_store *store)
             const struct vsr_entry *entries = change->data;
             for (uint32_t i = 0; i < change->count; i++) {
                 size_t slot = 0;
+                bool held = false;
+                /* An entry the log holds already is stored again. */
+                for (size_t j = 0; j < LOG_ENTRIES; j++)
+                    held |= in->log[j].used && in->log[j].op == entries[i].op;
+                if (held)
+                    continue;
                 while (slot < LOG_ENTRIES && in->log[slot].used)
                     slot++;
                 CHECK(slot < LOG_ENTRIES);
@@ -1130,7 +1136,7 @@ static void test_new_on_existing_store(void)
         .sequence = 1,
         .log_begin = 1,
         .log_end = 1,
-        .hard = {0, 0, 0, &epoch, VSR_HARD_NORMAL, VSR_MEMBER_FULL},
+        .hard = {0, 0, 0, &epoch, VSR_HARD_NORMAL, VSR_MEMBER_FULL, 0, 0},
         .checkpoint = NULL,
     };
     graph->loaded = (struct vsr_loaded){&recovered, 1, 0, 1, 0};
@@ -1169,7 +1175,9 @@ static void test_prefix_and_time(void)
         {VSR_EVENT_TIME, 0, 30, in->members, 0},
         {VSR_EVENT_TIME, 0, 30, NULL, 5},
         {VSR_EVENT_TIME, VSR_IO_RETRY, 30, NULL, 0},
-        {VSR_EVENT_STOP + 1, 0, 0, NULL, 0},
+        {VSR_EVENT_CLIENT_ROOM + 1, 0, 0, NULL, 0},
+        {VSR_EVENT_ROOM, VSR_IO_RETRY, 0, NULL, 0},
+        {VSR_EVENT_CLIENT_ROOM, 0, 0, in->members, 5},
         {VSR_EVENT_CHECKPOINT, 0, 1, NULL, 0},
         {VSR_EVENT_STOP, 0, 1, NULL, 0},
         {VSR_EVENT_REQUEST, 0, 0, NULL, 0},
@@ -1371,7 +1379,7 @@ static void test_ownership(void)
     CHECK(step_one(in, &shaped) == VSR_EINVAL && in->update.consumed == 0);
     shaped = (struct vsr_event){VSR_EVENT_COMPLETE, VSR_IO_OK, id, NULL, lease};
     CHECK(step_one(in, &shaped) == VSR_EINVAL && in->update.consumed == 0);
-    shaped.status = VSR_IO_CANCELLED + 1;
+    shaped.status = VSR_IO_REFUSED + 1;
     shaped.lease = 0;
     CHECK(step_one(in, &shaped) == VSR_EINVAL && in->update.consumed == 0);
     CHECK(status(in).state == VSR_STATE_NORMAL);

@@ -1,7 +1,7 @@
 # Core overview
 
 Covers: `include/vsr.h`, `src/core.c`, `src/internal.h`, `src/owned.c`, `src/objects.c`, `src/objects.h`, `src/checked.c`, `src/checked.h`, `src/extension.c`, `src/extension.h`, `src/shapes.h`
-Contract: `include/vsr.h`; docs/design/model.md "Deterministic execution", "Memory, scheduling, and failure"; docs/vsr-api.md "Initialization", "Driving the core", "Ownership and resource accounting", "Application operations and failures"; docs/protocol.md "Authority and quorums"
+Contract: `include/vsr.h`; docs/design/model.md "Deterministic execution", "Memory, scheduling, and failure"; docs/vsr-api.md "Initialization", "Driving the core", "Application operations and failures"; docs/vsr-api-ownership.md; docs/protocol.md "Authority and quorums"
 Tests: `tests/unit/runtime.c`, `tests/unit/layout.c`, `tests/unit/descriptors.c`, `tests/unit/objects.c`, `tests/unit/checked.c`, `tests/fuzzy/checked.c`, `tests/integration/api_contract.c`, `tests/integration/lifecycle.c`, `tests/integration/failures.c`, `tests/integration/header.c`, `tests/regression/pressure_reload.c`, `tests/regression/api_init_out.c`
 
 ## Purpose
@@ -191,10 +191,12 @@ budget. Each turn does the first of these that applies:
    and the loop goes on: output and polling continue, but neither that
    event nor any later one is offered again in this call, and the call
    returns `VSR_AGAIN`. Any other error stops the loop with that result.
-   Success counts the event and clears any pending relief request.
+   Success brings the waiting flags up to date (`vsr_protocol_waiting`),
+   counts the event and clears any pending relief request.
 3. **Stop.** If the protocol is quiesced, or the state is FAILED, RETIRED or
    STOPPED, stop.
-4. **Poll.** Call `vsr_protocol_poll` for one transition. If it made none
+4. **Poll.** Call `vsr_protocol_poll` for one transition, then
+   `vsr_protocol_waiting`. If the poll made none
    and a refused input asked for relief, clear the request and call
    `vsr_protocol_relieve_pressure`; if that released a readable cache pin,
    go round again. Otherwise the instance is idle and the loop stops.
@@ -203,8 +205,10 @@ After the loop, a spent budget that did not end idle or in error returns
 `VSR_AGAIN` with `MORE`, unless the protocol is quiesced with no input and
 no output left. `INPUT_BLOCKED` is set if an input was refused with
 `VSR_AGAIN`, `MORE` if output is still queued, and `OUTPUT_FULL` if it is
-and the array is full. The step then checks for STOPPED and sets
-`STATE_CHANGED` if anything called `vsr_changed` or if the state, role,
+and the array is full. The step then checks for STOPPED, brings the waiting
+flags up to date once more, and sets
+`STATE_CHANGED` if anything called `vsr_changed` (a change of the waiting
+flags does) or if the state, role,
 epoch, view, failure code or configuration phase differs from the copy.
 Last, it recomputes the deadline.
 
@@ -220,6 +224,13 @@ not.
 `deadline()` is `VSR_NO_DEADLINE` before the first TIME, once quiesced,
 and in STOPPING, RETIRED and STOPPED. Otherwise it is the protocol's
 deadline: the earliest of its own timers and each extension module's.
+A module counts a timer only while its poll or event handler would act on
+it if it expired now
+([decisions/deadline-means-work](../decisions/deadline-means-work.md)). A
+call that goes on until the poll is idle has acted on every timer that had
+expired, so without `MORE` or an event error it returns a deadline later
+than the last TIME, or none. A TIME before that deadline, with no other
+input, finds nothing to do.
 
 ### Admitting an event
 
@@ -233,8 +244,8 @@ deadline: the earliest of its own timers and each extension module's.
    For a completion it also compares the result with the issued operation.
    A result that is well formed but contradicts the operation sets a
    failure code instead of an error.
-3. TIME may not go backwards. After STOP, only TIME, COMPLETE and STOP are
-   accepted. A lease ID already live, even one queued for release, is
+3. TIME may not go backwards. After STOP, only TIME, COMPLETE, STOP, ROOM and
+   CLIENT_ROOM are accepted. A lease ID already live, even one queued for release, is
    `VSR_EINVAL`.
 4. An event with data takes a lease slot. A completion uses the slot its
    operation reserved; if it carries more bytes than reserved, the result
@@ -274,11 +285,12 @@ public contract ([docs/vsr-api.md](../../vsr-api.md) "Application
 operations and failures"). CORRUPT from any snapshot operation is
 `VSR_FAILURE_SNAPSHOT`. Otherwise, any non-OK STORE or SYNC is
 `VSR_FAILURE_STORAGE`; any non-OK APPLY or INSTALL is
-`VSR_FAILURE_APPLICATION`; any non-OK SNAPSHOT_SYNC is
+`VSR_FAILURE_APPLICATION`; any non-OK SNAPSHOT_SYNC but RETRY is
 `VSR_FAILURE_SNAPSHOT`. LOAD fails storage on CORRUPT, FAILED or CANCELLED,
-and RECLAIM on CORRUPT. Every other completion reaches the protocol, which
-judges it: an unexpected NOT_FOUND from a LOAD, for one, still fences
-storage there.
+and RECLAIM on CORRUPT. REFUSED is `VSR_FAILURE_IDENTITY` for the RECOVERY
+load; admission takes it as FAILED for any other operation. Every other
+completion reaches the protocol, which judges it: an unexpected NOT_FOUND
+from a LOAD, for one, still fences storage there.
 
 ### Building and retiring operations
 
@@ -293,7 +305,9 @@ The protocol and the modules mostly build one through `vsr_protocol_emit`
   LOAD, APPLY, CAPTURE and FETCH may reserve completion bytes, and each of
   them also reserves a lease slot, so each also needs a free lease slot
   beyond those already reserved. A slot whose next ID would reach
-  `UINT64_MAX` fails the instance (invariant 5).
+  `UINT64_MAX` fails the instance (invariant 5). A module's deadline asks
+  the same question without taking the slot (`vsr_operation_available`),
+  so that a timer whose action would be refused is not reported.
 - `vsr_operation_copy` (`src/owned.c`) copies the descriptor graph into
   the slot's slab, each part into the record of `src/shapes.h` that holds
   it, replacing each pointer with the address of its copy and keeping span
@@ -316,9 +330,16 @@ The protocol and the modules mostly build one through `vsr_protocol_emit`
 - `vsr_operation_publish` appends the slot to the ready queue. Abort
   instead recycles it at once.
 
+Publishing a LOAD also stamps it with `now` and appends it to the list of
+LOADs (`load_first`, `load_last`, linked through each slot's `load_prev` and
+`load_next`), which is therefore in the order of the stamps;
+`vsr_operation_oldest_load` reads the head in constant time, for
+`VSR_WAITING_LOAD` ([replication.md](replication.md) "Waiting"). The first
+TIME admitted is kept as `origin`, from which a cause dated before it counts.
 Emitting the operation makes it ACTIVE and counts it in
 `outstanding_ops`. When its completion is admitted, `recycle_operation`
-gives back any reservation still held, releases its holds, clears its ID
+gives back any reservation still held, takes a LOAD off the list of LOADs,
+releases its holds, clears its ID
 and data and puts the slot back on the free list.
 `vsr_operation_last_id` names the most recently published operation still
 queued, or zero; modules record it to match a completion to the intent it
@@ -373,9 +394,11 @@ them too. Checks on `uint64_t` values are written inline: the planner's
 payload sums fail with `VSR_ELIMIT`, and the operation generation and the
 clock fail with `VSR_FAILURE_EXHAUSTED`.
 
-### Logical equality and membership lookups
+### Logical equality, copies and membership lookups
 
-`src/objects.h` and `src/objects.c` compare validated objects. IDs,
+`src/objects.h` and `src/objects.c` compare validated objects, and copy a
+membership or an epoch into the fixed records of `src/shapes.h`, whose
+pointers then aim into the copy. IDs,
 request IDs, nonces and revisions compare by their fields. Blobs compare by
 size, then byte by byte across span boundaries; this relies on validation,
 which admits no empty span. Memberships compare by epoch, count, faults and
@@ -398,7 +421,7 @@ calls the `vsr_extension_*` hooks, and each hook fans out in a fixed order:
 
 | Hook | What it does |
 | --- | --- |
-| event | A MESSAGE in STARTING is consumed and ignored. Otherwise epochs, then transition, then checkpoint, then reads may claim the event; checkpoint claims the CHECKPOINT event and the CHECKPOINT message. An unclaimed event goes on to the protocol's normal path. |
+| event | A MESSAGE in STARTING is consumed and ignored. Otherwise epochs, then transition, then checkpoint, then reads may claim the event; checkpoint claims the CHECKPOINT event and the CHECKPOINT message. An unclaimed event, ROOM and CLIENT_ROOM among them, goes on to the protocol's normal path. |
 | poll | epochs, transition, checkpoint, reads; the first that makes a transition ends the poll |
 | complete | by tag: below 512 transition, below 768 checkpoint, below 1024 epochs, otherwise reads |
 | deadline | the earliest of the four modules' deadlines |
@@ -419,10 +442,10 @@ route, apply, network, cache eviction and reclaim steps
 
 | File | Role | Design |
 | --- | --- | --- |
-| `src/core.c`, `src/owned.c`, `src/objects.c`, `src/checked.c`, `src/extension.c`, `src/shapes.h` | runtime, descriptor copies, equality, checked sizes, module table, fixed storage records | this doc |
+| `src/core.c`, `src/owned.c`, `src/objects.c`, `src/checked.c`, `src/extension.c`, `src/shapes.h` | runtime, descriptor copies, equality and fixed copies, checked sizes, module table, fixed storage records | this doc |
 | `src/validate.c` | validation of options and of every input graph | [validate.md](validate.md) |
-| `src/protocol.c` | boot, normal replication, client table and request routes, store transactions and SYNC, log cache, APPLY, RECLAIM | [replication.md](replication.md) |
-| `src/transition.c` | view change, recovery, warm-up, catch-up and state transfer, log offers | [transition.md](transition.md) |
+| `src/protocol.c` | boot, normal replication, client table and request routes, store transactions and SYNC, log cache, APPLY, RECLAIM | [replication.md](replication.md), [log.md](log.md), [requests.md](requests.md) |
+| `src/transition.c` | view change, recovery, warm-up, catch-up and state transfer, log offers | [transition.md](transition.md), [recovery.md](recovery.md), [transfer.md](transfer.md) |
 | `src/checkpoint.c` | checkpoint capture, fetch, publication, installation, drop and advertisement | [checkpoint.md](checkpoint.md) |
 | `src/epochs.c` | epoch handoff announcements, handoff readiness, retirement | [epochs.md](epochs.md) |
 | `src/reads.c` | read barriers, probe rounds and read fences | [reads.md](reads.md) |
@@ -435,7 +458,7 @@ through `extension.c`. Epoch announcements go to `epochs.c`. View change,
 recovery and transfer messages go to `transition.c`, which also drops
 messages that fail its cluster, epoch, sender and view screens. Checkpoint
 hints and messages go to `checkpoint.c`, and read barriers and read probes
-to `reads.c`. What is left (TIME, client requests, and the PREPARE,
+to `reads.c`. What is left (TIME, room, client requests, and the PREPARE,
 PREPARE_OK and COMMIT messages that pass those screens) is the normal path
 in `protocol.c`. Each poll then lets one owner make one transition, and
 each transition emits operations through the runtime. Each completion
@@ -467,7 +490,7 @@ returns to the module whose tag it carries.
   `src/checked.h`.
 - **I/O layer** (`docs/design/io/`) uses `src/checked.h` and drives the
   core only through `include/vsr.h`.
-- **Test harness** (`tests/lib/io_world.c`, [testing.md](../testing.md)) reads the
+- **Test harness** (`tests/lib/io_world.c`, [harnesses.md](../harnesses.md)) reads the
   operation slots through `src/internal.h` to print them when a test fails.
 
 ## Failure handling
@@ -499,7 +522,8 @@ returns to the module whose tag it carries.
 - `tests/unit/runtime.c` drives the runtime against a protocol double:
   layout and init, the exact prefix and time order, pin lifetime and fresh
   IDs, backpressure under one work unit, completion reservations, fatal
-  failure, inconsistent completions, and pins kept across STOP.
+  failure, inconsistent completions, whether an operation is available, and
+  pins kept across STOP.
 - `tests/unit/layout.c` pins the planner's argument contract at every limit
   boundary, its alignment, and `vsr_init`'s argument checks.
 - `tests/unit/descriptors.c` builds graphs of the configured maximum

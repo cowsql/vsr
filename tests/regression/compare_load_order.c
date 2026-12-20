@@ -18,7 +18,7 @@
  * outstanding comparison LOAD before walking a chunk through the log cache.
  *
  * A backup of a replicated group crashes with 20 entries in its log, the
- * group commits 6 more (fewer than batch_entries: dead_backup_apply), and
+ * group commits 6 more, and
  * the backup restarts with RECOVER. It replays its committed prefix
  * through log LOADs of one batch each while its transition compares the
  * primary's chunks with its log: a chunk's entries are walked through the
@@ -89,7 +89,8 @@ static void run(uint64_t seed, uint64_t batch_ms)
     l->stream_window = 2;
     l->caller_slabs = 0;
     l->slabs = 2 * l->links + l->streams * (l->stream_window + 1) +
-               4 * l->replicas + 5 + 2;
+               4 * l->replicas + 5 + 2 +
+               l->replicas * (iow.limits.input_leases + l->events);
     l->buffer_regions = 2;
     iow.limits.pinned_payload_bytes = 32768;
     iow.heartbeat_ns = 20 * IOW_MS;

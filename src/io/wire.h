@@ -191,15 +191,15 @@ struct vsr_io_wire_log_state {
 /*
  * Message bodies by type. NULL bodies encode as length 0.
  *   PREPARE:            vsr_io_wire_prepare, then ENTRIES
- *   DO_VIEW_CHANGE, START_VIEW: LOG_STATE
- *   RECOVERY, RECOVERY_RESPONSE: vsr_io_wire_recovery, then LOG_STATE when
- *                       VSR_IO_WIRE_RECOVERY_STATE is set
+ *   START_VIEW:         LOG_STATE
+ *   DO_VIEW_CHANGE, RECOVERY, RECOVERY_RESPONSE: vsr_io_wire_recovery, then
+ *                       LOG_STATE when VSR_IO_WIRE_RECOVERY_STATE is set
  *   GET_STATE, GET_LOG: vsr_io_wire_fetch
  *   NEW_STATE, LOG, STATE_UNAVAILABLE: vsr_io_wire_state_chunk, then
  *                       LOG_STATE
  *   START_EPOCH, NEW_EPOCH: EPOCH
  *   CHECKPOINT:         CHECKPOINT
- *   READ_PROBE, READ_ACK: vsr_io_wire_nonce
+ *   START_VIEW_CHANGE, READ_PROBE, READ_ACK: vsr_io_wire_nonce
  */
 struct vsr_io_wire_prepare {
     uint64_t committed;
@@ -251,7 +251,7 @@ struct vsr_io_wire_stream_chunk {
 
 struct vsr_io_wire_stream_end {
     uint64_t bytes;
-    int32_t status; /* enum vsr_io_status */
+    int32_t status; /* enum vsr_io_status, at most CANCELLED */
     uint32_t reserved;
 };
 
@@ -308,7 +308,7 @@ struct vsr_io_wire_superblock {
     uint32_t start_slot;    /* Its slot. */
     uint32_t run;           /* Opens of the store; every record carries the
                                run that wrote it (see records). */
-    uint64_t durable_floor; /* Acknowledged durable sequence when written. */
+    uint64_t durable_floor; /* The store's durable sequence when written. */
     uint32_t crc;
     uint32_t reserved;
 };
@@ -342,7 +342,7 @@ struct vsr_io_wire_segment {
     uint32_t run;     /* Run that wrote the header. */
     uint32_t reserved;
     uint64_t last_sequence; /* Last sequence before this segment; 0 none. */
-    uint64_t durable_floor; /* Acknowledged durable sequence when written. */
+    uint64_t durable_floor; /* The store's durable sequence when written. */
     uint64_t client_base;   /* Sequence at which the anchor's clients file
                                was authoritative; 0 when none. */
     uint64_t log_begin;
@@ -363,22 +363,25 @@ struct vsr_io_wire_hard_state {
     uint64_t committed;
     uint32_t state; /* enum vsr_hard_state_type */
     uint32_t role;  /* enum vsr_member_role */
+    uint32_t recovery_owed;
+    uint32_t reserved;
 };
 
 /*
  * Record: one store transaction. length counts the header, the change
  * descriptors and the payload, padded to 8. header_crc covers bytes
- * [0, 44); payload_crc covers bytes [48, length). flushed is the durable
- * sequence acknowledged to the core when the record was packed: recovery
- * takes the maximum of it over every valid record, with the superblock's
- * and the segment headers' durable_floor, as the prefix that must be
- * intact (docs/design/io/store-format.md, "Recovery";
- * decisions/durable-floor). A PAD is a vsr_io_wire_pad whose length runs to
- * the next block boundary; records, headers and blocks are all multiples of
- * 8, so a PAD always fits. A header whose magic is neither RECORD nor PAD,
- * whose CRC fails, whose generation differs, whose sequence is not the
- * expected next one, or whose run is below the current run (the run of the
- * record before it, raised by a successor header's run) ends the chain's
+ * [0, 44); payload_crc covers bytes [48, length). flushed is the store's
+ * durable sequence when the record was packed, the last one a SYNC
+ * acknowledged or, in replicated mode, the last one on media: recovery takes
+ * the maximum of it over every valid record, with the superblock's and the
+ * segment headers' durable_floor, as the prefix that must be intact
+ * (docs/design/io/store-format.md, "Recovery"; decisions/durable-floor). A PAD
+ * is a vsr_io_wire_pad whose length runs to the next block boundary; records,
+ * headers and blocks are all multiples of 8, so a PAD always fits. A header
+ * whose magic is neither RECORD nor PAD, whose CRC fails, whose generation
+ * differs, whose sequence is not the expected next one, or whose run is below
+ * the current run (the run of the record before it, raised by a successor
+ * header's run) ends the chain's
  * walk of its segment when it lies at a block boundary, and the chain goes
  * on in the successor (decisions/recovery-successor-rule);
  * inside a block such a header ends only the block, whose remaining bytes
@@ -405,7 +408,7 @@ struct vsr_io_wire_record {
     uint32_t length; /* Total bytes, multiple of 8. */
     uint64_t sequence;
     uint64_t generation;
-    uint64_t flushed; /* Durable sequence acknowledged when packed. */
+    uint64_t flushed; /* The store's durable sequence when packed. */
     uint32_t count;   /* Change descriptors following the header. */
     uint32_t run;     /* Superblock run at the time of writing. */
     uint32_t payload_crc;
@@ -458,6 +461,8 @@ struct vsr_io_wire_client_record {
 #define VSR_IO_CLIENTS_MAGIC UINT32_C(0x31544C43) /* "CLT1" */
 #define VSR_IO_CLIENTS_FORMAT 2u
 #define VSR_IO_CLIENTS_NAME_BYTES 41u /* "clients-" + 32 hex + NUL */
+#define VSR_IO_TMP_SUFFIX ".tmp"      /* Of a file not whole yet. */
+#define VSR_IO_ASIDE_SUFFIX_BYTES 18u /* "." + 16 hex + NUL */
 
 struct vsr_io_wire_clients_header {
     uint32_t magic;  /* VSR_IO_CLIENTS_MAGIC */
@@ -589,7 +594,7 @@ _Static_assert(sizeof(struct vsr_io_wire_superblock) == 104,
 _Static_assert(sizeof(struct vsr_io_wire_segment) == 80,
                "segment header is 80");
 _Static_assert(sizeof(struct vsr_io_wire_identity) == 32, "identity is 32");
-_Static_assert(sizeof(struct vsr_io_wire_hard_state) == 32, "hard state is 32");
+_Static_assert(sizeof(struct vsr_io_wire_hard_state) == 40, "hard state is 40");
 _Static_assert(sizeof(struct vsr_io_wire_record) == 48, "record header is 48");
 _Static_assert(sizeof(struct vsr_io_wire_pad) == 8, "pad is 8");
 _Static_assert(sizeof(struct vsr_io_wire_change) == 24, "change is 24");
@@ -609,7 +614,7 @@ _Static_assert(VSR_IO_WIRE_ENTRY_MAX == 328, "entry maximum");
 _Static_assert(VSR_IO_WIRE_CHECKPOINT_MAX == 600, "checkpoint maximum");
 _Static_assert(VSR_IO_WIRE_PREPARE_FIXED == 16, "prepare fixed part");
 _Static_assert(VSR_IO_WIRE_STATE_CHUNK_FIXED == 1287, "state chunk fixed part");
-_Static_assert(VSR_IO_WIRE_RECORD_FIXED == 2064, "record fixed part");
-_Static_assert(VSR_IO_WIRE_SEGMENT_FIXED == 1308, "segment fixed part");
+_Static_assert(VSR_IO_WIRE_RECORD_FIXED == 2072, "record fixed part");
+_Static_assert(VSR_IO_WIRE_SEGMENT_FIXED == 1316, "segment fixed part");
 
 #endif /* VSR_IO_WIRE_H */

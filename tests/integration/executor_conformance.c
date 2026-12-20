@@ -206,11 +206,15 @@ static struct vsr_io_sqe rec(uint8_t opcode, uint64_t user_data)
     return r;
 }
 
-/* Submits without waiting. */
+/* Submits without waiting; every record is taken. */
 static void submit(struct fixture *f, const struct vsr_io_sqe *records,
                    uint32_t count)
 {
-    CHECK(f->ex.ops->submit_and_wait(f->ex.ctx, records, count, 0, 0, 0) == 0);
+    uint32_t taken = UINT32_MAX;
+
+    CHECK(f->ex.ops->submit_and_wait(f->ex.ctx, records, count, &taken, 0, 0,
+                                     0) == 0);
+    CHECK(taken == count);
 }
 
 static void submit1(struct fixture *f, struct vsr_io_sqe record)
@@ -585,8 +589,8 @@ static void sim_destroy(struct fixture *f)
 static int sim_wait(struct fixture *f, uint32_t want, uint64_t min_wait_ns,
                     uint64_t deadline_ns)
 {
-    CHECK(f->ex.ops->submit_and_wait(f->ex.ctx, NULL, 0, want, min_wait_ns,
-                                     deadline_ns) == 0);
+    CHECK(f->ex.ops->submit_and_wait(f->ex.ctx, NULL, 0, NULL, want,
+                                     min_wait_ns, deadline_ns) == 0);
     for (uint32_t step = 0; step < SIM_STEPS; ++step) {
         if (vsr_sim_ready(f->sim, 0)) {
             return 0;
@@ -655,8 +659,8 @@ static int32_t sim_peer_run(struct fixture *f, struct vsr_io_sqe record)
     struct vsr_io_cqe cqes[16];
 
     record.user_data = VSR_IO_USER_DATA(0x99, ++f->peer_sequence);
-    CHECK(f->peer_ex.ops->submit_and_wait(f->peer_ex.ctx, &record, 1, 1, 0,
-                                          VSR_NO_DEADLINE) == 0);
+    CHECK(f->peer_ex.ops->submit_and_wait(f->peer_ex.ctx, &record, 1, NULL, 1,
+                                          0, VSR_NO_DEADLINE) == 0);
     for (uint32_t step = 0; step < SIM_STEPS; ++step) {
         uint32_t n = f->peer_ex.ops->reap(f->peer_ex.ctx, cqes, 16);
 
@@ -884,15 +888,15 @@ static void ring_destroy(struct fixture *f)
 static int ring_wait(struct fixture *f, uint32_t want, uint64_t min_wait_ns,
                      uint64_t deadline_ns)
 {
-    return f->ex.ops->submit_and_wait(f->ex.ctx, NULL, 0, want, min_wait_ns,
-                                      deadline_ns);
+    return f->ex.ops->submit_and_wait(f->ex.ctx, NULL, 0, NULL, want,
+                                      min_wait_ns, deadline_ns);
 }
 
 /* Runs the ring's deferred work without waiting, so that the executor's
  * socket operations progress while the peer works in this thread. */
 static void ring_drain(struct fixture *f)
 {
-    CHECK(f->ex.ops->submit_and_wait(f->ex.ctx, NULL, 0, 0, 0, 0) == 0);
+    CHECK(f->ex.ops->submit_and_wait(f->ex.ctx, NULL, 0, NULL, 0, 0, 0) == 0);
     reap_into_stash(f);
 }
 
@@ -1258,7 +1262,7 @@ static void scenario_nop(struct fixture *f)
 
         if (f->faulty != NULL && values[i] == FAULTY_EXECUTOR_USER_DATA) {
             /* The wrapper's one reserved value, for its own CANCELs. */
-            CHECK(f->ex.ops->submit_and_wait(f->ex.ctx, &r, 1, 0, 0, 0) ==
+            CHECK(f->ex.ops->submit_and_wait(f->ex.ctx, &r, 1, NULL, 0, 0, 0) ==
                   -EINVAL);
             continue;
         }
@@ -1407,8 +1411,8 @@ static void scenario_submit_and_wait(struct fixture *f)
 
     /* want 0 with a past deadline never blocks; a deadline returns 0. */
     t0 = now(f);
-    CHECK(f->ex.ops->submit_and_wait(f->ex.ctx, NULL, 0, 0, 0, 0) == 0);
-    CHECK(f->ex.ops->submit_and_wait(f->ex.ctx, NULL, 0, 0, 0, t0) == 0);
+    CHECK(f->ex.ops->submit_and_wait(f->ex.ctx, NULL, 0, NULL, 0, 0, 0) == 0);
+    CHECK(f->ex.ops->submit_and_wait(f->ex.ctx, NULL, 0, NULL, 0, 0, t0) == 0);
     CHECK(f->ex.ops->reap(f->ex.ctx, f->stash, STASH) == 0);
     deadline = now(f) + 30 * MS;
     CHECK(f->factory->wait(f, 1, 0, deadline) == 0);
@@ -1418,7 +1422,8 @@ static void scenario_submit_and_wait(struct fixture *f)
     /* want counts completions. */
     records[0] = rec(VSR_IO_SQE_NOP, UD(1));
     records[1] = rec(VSR_IO_SQE_NOP, UD(2));
-    CHECK(f->ex.ops->submit_and_wait(f->ex.ctx, records, 2, 0, 0, 0) == 0);
+    CHECK(f->ex.ops->submit_and_wait(f->ex.ctx, records, 2, NULL, 0, 0, 0) ==
+          0);
     CHECK(f->factory->wait(f, 2, 0, now(f) + 2 * SECOND) == 0);
     CHECK(f->ex.ops->reap(f->ex.ctx, f->stash, STASH) == 2);
     CHECK(f->stash[0].result == 0 && f->stash[1].result == 0);
@@ -1789,6 +1794,211 @@ static void scenario_directory_ops(struct fixture *f)
     r.addr = "inner";
     CHECK(run(f, r) == 0);
     CHECK(close_fd(f, sub, false) == 0);
+}
+
+#define LIST_WORDS 512u /* 4096 bytes, aligned as the record needs. */
+
+static struct vsr_io_sqe list_record(int32_t dir, const char *path,
+                                     uint64_t *buffer, uint32_t length,
+                                     uint64_t offset, uint64_t user_data)
+{
+    struct vsr_io_sqe r = rec(VSR_IO_SQE_GETDENTS, user_data);
+
+    r.fd = dir;
+    r.addr = path;
+    r.addr2 = buffer;
+    r.length = length;
+    r.offset = offset;
+    return r;
+}
+
+static int32_t list_at(struct fixture *f, int32_t dir, const char *path,
+                       uint64_t *buffer, uint32_t length, uint64_t offset)
+{
+    return run(f, list_record(dir, path, buffer, length, offset, next_ud(f)));
+}
+
+/* Walks the directory from 0 with a buffer of `room` bytes: its names, less
+ * . and .., are exactly the `count` of `names`, each once. A name that ends
+ * in / is a directory. Returns the last entry's position, where a read gives
+ * 0; *most is the most entries one read gave. */
+static uint64_t check_names(struct fixture *f, int32_t dir, const char *path,
+                            uint32_t room, const char *const *names,
+                            uint32_t count, uint32_t *most)
+{
+    uint64_t buffer[LIST_WORDS];
+    const unsigned char *bytes = (const unsigned char *)buffer;
+    uint32_t seen = 0; /* One bit for each name. */
+    uint64_t position = 0;
+
+    CHECK(room <= sizeof(buffer) && count < 32);
+    *most = 0;
+    /* At least one entry a read, . and .. among them, then the end. */
+    for (uint32_t reads = 0;; ++reads) {
+        int32_t result = list_at(f, dir, path, buffer, room, position);
+        uint32_t at = 0;
+        uint32_t entries = 0;
+
+        CHECK(result >= 0 && (uint32_t)result <= room && reads < count + 3);
+        if (result == 0) {
+            break;
+        }
+        while (at < (uint32_t)result) {
+            struct vsr_io_dirent entry;
+            const char *name =
+                (const char *)bytes + at + offsetof(struct vsr_io_dirent, name);
+            size_t length;
+            uint32_t i = 0;
+
+            memcpy(&entry, bytes + at, offsetof(struct vsr_io_dirent, name));
+            CHECK(entry.length > offsetof(struct vsr_io_dirent, name) &&
+                  entry.length <= (uint32_t)result - at);
+            CHECK(memchr(name, '\0',
+                         entry.length - offsetof(struct vsr_io_dirent, name)) !=
+                  NULL);
+            at += entry.length;
+            position = (uint64_t)entry.position;
+            entries++;
+            if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
+                continue;
+            }
+            length = strlen(name);
+            while (i < count && (strncmp(names[i], name, length) != 0 ||
+                                 (names[i][length] != '\0' &&
+                                  strcmp(names[i] + length, "/") != 0))) {
+                i++;
+            }
+            if (i == count || (seen & 1u << i) != 0) {
+                fprintf(stderr, "%s: unexpected or repeated name %s\n", path,
+                        name);
+                CHECK(false);
+            }
+            seen |= 1u << i;
+            CHECK(entry.type == DT_UNKNOWN ||
+                  entry.type == (names[i][length] == '/' ? DT_DIR : DT_REG));
+        }
+        *most = entries > *most ? entries : *most;
+    }
+    CHECK(seen == (1u << count) - 1);
+    return position;
+}
+
+static void create_file(struct fixture *f, int32_t dir, const char *name)
+{
+    int32_t fd = open_at(f, dir, name, O_CREAT | O_EXCL | O_RDWR, next_ud(f));
+
+    CHECK(fd >= 0 && close_fd(f, fd, false) == 0);
+}
+
+/* GETDENTS (decisions/directory-listing): the names of a directory, whole or
+ * one entry at a time; what it refuses; and that it stands outside every
+ * chain, while the records around it run. */
+static void scenario_list_directory(struct fixture *f)
+{
+    static const char *const built[] = {"a", "clients-0123", "d/"};
+    static const char *const changed[] = {"b", "d/"};
+    uint64_t buffer[LIST_WORDS];
+    struct vsr_io_sqe r;
+    struct vsr_io_sqe batch[4];
+    uint64_t last;
+    uint64_t position;
+    uint32_t most;
+    int32_t dir;
+    int32_t result;
+
+    create_file(f, f->dir, "a");
+    create_file(f, f->dir, "clients-0123");
+    r = rec(VSR_IO_SQE_MKDIRAT, UD(1));
+    r.fd = f->dir;
+    r.addr = "d";
+    r.length = 0755;
+    CHECK(run(f, r) == 0);
+    dir = open_at(f, f->dir, "d/..", O_RDONLY | O_DIRECTORY, UD(2));
+    CHECK(dir >= 0);
+
+    /* Whole, then one entry at a time: 32 bytes hold the longest name's
+     * entry and no two entries. The directory is named by a path, or by its
+     * descriptor and ".". */
+    last = check_names(f, f->dir, "d/..", 4096, built, 3, &most);
+    /* The kernel may cut any one read short, but not every time. */
+    for (uint32_t i = 0; i < 100 && most < 3; ++i) {
+        last = check_names(f, f->dir, "d/..", 4096, built, 3, &most);
+    }
+    CHECK(most >= 3);
+    CHECK(list_at(f, f->dir, "d/..", buffer, 4096, last) == 0);
+    last = check_names(f, dir, ".", 32, built, 3, &most);
+    CHECK(most == 1);
+    CHECK(list_at(f, dir, ".", buffer, 32, last) == 0);
+    (void)check_names(f, dir, "d", 4096, NULL, 0, &most);
+
+    /* A listing from 0 follows the names. */
+    r = rec(VSR_IO_SQE_RENAMEAT, UD(4));
+    r.fd = dir;
+    r.addr = "a";
+    r.addr2 = "b";
+    CHECK(run(f, r) == 0);
+    r = rec(VSR_IO_SQE_UNLINKAT, UD(5));
+    r.fd = dir;
+    r.addr = "clients-0123";
+    CHECK(run(f, r) == 0);
+    (void)check_names(f, f->dir, "d/..", 4096, changed, 2, &most);
+
+    CHECK(list_at(f, dir, "missing", buffer, 4096, 0) == -ENOENT);
+    CHECK(list_at(f, dir, "b", buffer, 4096, 0) == -ENOTDIR);
+    CHECK(list_at(f, -1, "b", buffer, 4096, 0) == -EBADF);
+    CHECK(list_at(f, dir, NULL, buffer, 4096, 0) == -EFAULT);
+    CHECK(list_at(f, dir, ".", NULL, 4096, 0) == -EFAULT);
+    CHECK(list_at(f, dir, ".", NULL, 4096, last) == -EFAULT);
+    CHECK(list_at(f, dir, ".", buffer, 16, 0) == -EINVAL);
+    CHECK(list_at(f, dir, ".", buffer, 0, 0) == -EINVAL);
+    /* 24 bytes hold every entry but the long name's, whichever place the
+     * directory gives it. */
+    create_file(f, dir, "clients-4567");
+    position = 0;
+    while ((result = list_at(f, dir, ".", buffer, 24, position)) > 0) {
+        struct vsr_io_dirent entry;
+
+        memcpy(&entry, buffer, offsetof(struct vsr_io_dirent, name));
+        CHECK(result == 24 && entry.length == 24);
+        position = (uint64_t)entry.position;
+    }
+    CHECK(result == -EINVAL);
+
+    /* Each record flag, one the contract doesn't know included. */
+    for (uint32_t bit = 0; bit < 8; ++bit) {
+        r = list_record(dir, ".", buffer, 4096, 0, next_ud(f));
+        r.flags = (uint8_t)(1u << bit);
+        CHECK(run(f, r) == -EINVAL);
+    }
+    /* Refused after a LINK record, whether that one succeeds or fails, and
+     * the records around it run. */
+    batch[0] = rec(VSR_IO_SQE_NOP, UD(10));
+    batch[0].flags = VSR_IO_SQE_LINK;
+    batch[1] = list_record(dir, ".", buffer, 4096, 0, UD(11));
+    batch[2] = rec(VSR_IO_SQE_NOP, UD(12));
+    submit(f, batch, 3);
+    CHECK(take(f, UD(10)).result == 0);
+    CHECK(take(f, UD(11)).result == -EINVAL);
+    CHECK(take(f, UD(12)).result == 0);
+    batch[0] = io_record(VSR_IO_SQE_READ, -1, buffer, 8, 0, UD(13));
+    batch[0].flags = VSR_IO_SQE_LINK;
+    batch[1].user_data = UD(14);
+    batch[1].flags = VSR_IO_SQE_LINK;
+    batch[2].user_data = UD(15);
+    submit(f, batch, 3);
+    CHECK(take(f, UD(13)).result == -EBADF);
+    CHECK(take(f, UD(14)).result == -EINVAL);
+    CHECK(take(f, UD(15)).result == 0);
+    /* Served between two chains, neither of which it joins. */
+    batch[0] = rec(VSR_IO_SQE_NOP, UD(16));
+    batch[1] = list_record(dir, ".", buffer, 4096, 0, UD(17));
+    batch[2] = rec(VSR_IO_SQE_NOP, UD(18));
+    batch[2].flags = VSR_IO_SQE_LINK;
+    batch[3] = rec(VSR_IO_SQE_NOP, UD(19));
+    submit(f, batch, 4);
+    CHECK(take(f, UD(16)).result == 0 && take(f, UD(17)).result > 0);
+    CHECK(take(f, UD(18)).result == 0 && take(f, UD(19)).result == 0);
+    CHECK(close_fd(f, dir, false) == 0);
 }
 
 /* FALLOCATE past the disk's capacity: -ENOSPC (a bounded disk only). */
@@ -2563,6 +2773,70 @@ static void scenario_provide(struct fixture *f)
     (void)cqe; /* Its chain ended with the refused record: either way. */
     CHECK(cancel_user_data(f, UD(2)) == 0);
     CHECK(take(f, UD(2)).result == -ECANCELED);
+    CHECK(f->ex.ops->buffer_ring(f->ex.ctx, 7, 0, 0, NULL) == 0);
+    close_link(f, &l);
+    free(ring_memory);
+    free(pool);
+}
+
+/* submit_and_wait's *taken (engine-shortage section 3): a batch returning
+ * 0 took every record; a batch refused for the reserved user_data took
+ * none, and none of its records completes; a PROVIDE after a receive, in a
+ * batch taken whole, ran before the receive reached the kernel. A NULL
+ * taken is allowed (every other scenario passes one). */
+static void scenario_taken(struct fixture *f)
+{
+    struct link l;
+    struct buffer_ring ring;
+    struct vsr_io_region memory;
+    struct vsr_io_sqe batch[3];
+    struct vsr_io_cqe cqe;
+    uint32_t taken = UINT32_MAX;
+    unsigned char *ring_memory = page_alloc(4096);
+    unsigned char *pool = page_alloc(4096);
+
+    for (uint32_t i = 0; i < 3; ++i) {
+        batch[i] = rec(VSR_IO_SQE_NOP, UD(1 + i));
+    }
+    CHECK(f->ex.ops->submit_and_wait(f->ex.ctx, batch, 3, &taken, 0, 0, 0) ==
+          0);
+    CHECK(taken == 3);
+    for (uint32_t i = 0; i < 3; ++i) {
+        CHECK(take(f, UD(1 + i)).result == 0);
+    }
+
+    batch[0] = rec(VSR_IO_SQE_NOP, UD(10));
+    batch[1] = rec(VSR_IO_SQE_NOP, UINT64_MAX);
+    batch[2] = rec(VSR_IO_SQE_NOP, UD(11));
+    taken = UINT32_MAX;
+    CHECK(f->ex.ops->submit_and_wait(f->ex.ctx, batch, 3, &taken, 0, 0, 0) ==
+          -EINVAL);
+    CHECK(taken == 0);
+    CHECK(!arrives(f, UD(10), 30, &cqe));
+    CHECK(!arrives(f, UD(11), 1, &cqe));
+    /* Not kept: the next batch is taken. */
+    submit1(f, rec(VSR_IO_SQE_NOP, UD(12)));
+    CHECK(take(f, UD(12)).result == 0);
+
+    open_link(f, &l);
+    memory.base = ring_memory;
+    memory.size = 4096;
+    CHECK(f->ex.ops->buffer_ring(f->ex.ctx, 7, 4, 0, &memory) == 0);
+    ring_model(&ring, pool, 64, 20, false);
+    batch[0] = select_record(l.server, 7, true, UD(20));
+    batch[1] = rec(VSR_IO_SQE_PROVIDE, UD(21));
+    batch[1].buffer_group = 7;
+    batch[1].addr = ring.records;
+    batch[1].length = 2;
+    taken = UINT32_MAX;
+    CHECK(f->ex.ops->submit_and_wait(f->ex.ctx, batch, 2, &taken, 0, 0, 0) ==
+          0);
+    CHECK(taken == 2);
+    CHECK(f->factory->peer_send(f, l.peer, "abc", 3) == 0);
+    collect(f, UD(20), &ring, (const unsigned char *)"abc", 3);
+    CHECK(!arrives(f, UD(21), 30, &cqe)); /* No completion on success. */
+    CHECK(cancel_user_data(f, UD(20)) == 0);
+    CHECK(take(f, UD(20)).result == -ECANCELED);
     CHECK(f->ex.ops->buffer_ring(f->ex.ctx, 7, 0, 0, NULL) == 0);
     close_link(f, &l);
     free(ring_memory);
@@ -3635,6 +3909,7 @@ static const struct scenario scenarios[] = {
     {"odirect_alignment", scenario_odirect_alignment},
     {"odirect_address", scenario_odirect_address},
     {"directory_ops", scenario_directory_ops},
+    {"list_directory", scenario_list_directory},
     {"fallocate_enospc", scenario_fallocate_enospc},
     {"fixed_buffers", scenario_fixed_buffers},
     {"fixed_files", scenario_fixed_files},
@@ -3653,6 +3928,7 @@ static const struct scenario scenarios[] = {
     {"recv_multishot_terminations", scenario_recv_multishot_terminations},
     {"buffer_ring_unregister_pending", scenario_buffer_ring_unregister_pending},
     {"provide", scenario_provide},
+    {"taken", scenario_taken},
     {"send_plain", scenario_send_plain},
     {"send_zero_copy", scenario_send_zero_copy},
     {"shutdown", scenario_shutdown},

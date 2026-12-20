@@ -19,11 +19,17 @@ under `docs/`. [AGENTS.md](AGENTS.md) holds the rules for all work.
 | [docs/vsr-api.md](docs/vsr-api.md) | the rules for driving the core and executing its operations |
 | `include/*.h` | the public types and calls |
 | `docs/design/core/`, `docs/design/io/`, `client.md`, `sim.md` | the area docs; each `overview.md` maps its directory |
-| [docs/design/testing.md](docs/design/testing.md) | the test layers, their oracles, and what they leave unproved |
+| [docs/design/testing.md](docs/design/testing.md) | the test layers, what each proves and leaves unproved, and the validation matrix |
+| [docs/design/harnesses.md](docs/design/harnesses.md) | the oracles the tests check, and the harnesses in `tests/lib/` |
 | `docs/design/decisions/`, `docs/design/open/` | one record for each decision and each open problem |
 | [docs/papers.md](docs/papers.md) | the papers vsr builds on, where to download them, and where vsr differs |
 
 ## Principles
+
+vsr keeps to the ideas of *Viewstamped Replication Revisited* (Liskov and
+Cowling, 2012), in both durability modes. It doesn't depart from them, invent
+techniques of its own, or try to be clever about cases that the paper treats
+as permanent failures. Such a case is permanent in vsr too, and is reported.
 
 - Keep batching, capacity, durability and timing choices explicit. Measure
   what each supported choice costs instead of assuming that one setting
@@ -40,8 +46,7 @@ There are three kinds of document, each with its own rule.
    with no history and no plans.
 2. **Drafts** propose work. A draft lives in the documents of the temper
    chat that writes it, never in the repository, and temper hands it to the
-   goals and changes that build it. `docs/design/draft/` holds one older
-   draft, which its owner will remove. Add nothing there.
+   goals and changes that build it.
 3. **Decisions** record why the design is as it is, one file each.
 
 The work that builds a draft moves what lasts into the design tree: the

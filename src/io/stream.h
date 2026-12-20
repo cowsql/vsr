@@ -215,7 +215,7 @@ uint64_t vsr_io_streams_handle(const struct vsr_io_streams *streams,
  * an OPEN source stream, malformed buffers, or a caller stream's FILE range
  * on one of the engine's file slots (decisions/caller-file-slots), AGAIN while
  * stream_window writes are queued (resubmit after a WRITTEN). close is
- * EINVAL for a status outside enum vsr_io_status (the END frame's decoder
+ * EINVAL for a status outside OK to CANCELLED (the END frame's decoder
  * refuses it); it is OK once per accepted stream, OPEN or ended under the
  * caller (lost, timed out, cancelled, a file read failed) with its END op
  * still to come, and EINVAL after the caller's own close or refusal and
@@ -277,6 +277,10 @@ void vsr_io_streams_deadline(struct vsr_io *io, uint32_t index, uint64_t now);
  * closed once `active` is zero. Either shutdown may come first
  * (decisions/stream-early-ends). */
 void vsr_io_streams_poll(struct vsr_io *io, uint64_t now);
+/* True while a stream waits for nothing but the next poll, which ends it: no
+ * record or deadline of its own would bring the loop back, so prepare's
+ * deadline must. */
+bool vsr_io_streams_poll_due(const struct vsr_io *io);
 void vsr_io_streams_prepare(struct vsr_io *io, struct vsr_io_sqe *sqes,
                             uint32_t capacity, uint32_t *count);
 void vsr_io_streams_complete(struct vsr_io *io, uint32_t slot,
