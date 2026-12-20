@@ -114,7 +114,9 @@ checks the options:
 
 The clock faults, `stall_reset_ns`, `connect_timeout_ns` and
 `capacity_bytes` take any value. It seeds the generator, then boots the
-nodes in index order, each drawing its clock offset.
+nodes in index order, each drawing its clock offset. The world option
+`delayed_ack_ns` sets the TCP delayed-ACK interval; zero selects 40 ms,
+the Linux minimum. It is not a fault and takes no random draw.
 
 It allocates the world, the node table, the partition matrix and each
 node's root directory, and reports a failure of these as `-ENOMEM`. Every
@@ -349,8 +351,14 @@ the segments arriving at it.
   sends of one socket are served in submission order. A send of 0 bytes
   completes 0. An unknown flag or `BUFFER_SELECT` is `-EINVAL`, more than
   `INT32_MAX` bytes `-EINVAL`, an unconnected socket `-ENOTCONN`, and a
-  send after `SHUT_WR` `-EPIPE`. A zero-copy send's `NOTIF` is due when
-  its segment arrives, or at once when the segment is lost. A zero-copy
+  send after `SHUT_WR` `-EPIPE`. On TCP, a positive zero-copy result
+  with `MORE` reports acceptance. Its `NOTIF` is due `delayed_ack_ns` after
+  the last accepted byte arrives, or earlier on arrival at the sender of a
+  reverse segment sent on this connection after the peer received the bytes.
+  This needs no `RECV` and applies on same-node TCP too. A superseded timer
+  neither posts nor advances time. Held bytes start no timer; discarding
+  data on teardown releases the surviving sender's borrow. Results with
+  no accepted bytes need no ACK. A zero-copy
   send on `AF_UNIX` completes `-EOPNOTSUPP` and still posts its `NOTIF`
   ([decisions/send-flag-rule](decisions/send-flag-rule.md)).
 - **Receive.** A `RECV` copies arrived bytes up to its buffer, and stops
