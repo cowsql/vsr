@@ -10,8 +10,8 @@ pull requests that change this directory.
 ## A key-value service
 
 `kv` is a map from keys to lists of integers, kept by three servers. `kv serve`
-is one of them, on the io_uring host of [vsr-io.h](../include/vsr-io.h); `kv
-client` talks to them, with [vsr-client.h](../include/vsr-client.h). As long as
+is one of them; it drives the engine in [vsr-io.h](../include/vsr-io.h). `kv
+client` talks to the servers with [vsr-client.h](../include/vsr-client.h). As long as
 two servers run and reach each other, the group answers, and no answered
 transaction is lost.
 
@@ -19,14 +19,22 @@ transaction is lost.
 | --- | --- |
 | `kv.c` | the two commands and their arguments |
 | `kv-app.c` | the replicated application: transactions, the map and its limits |
-| `kv-server.c` | the node: the sizes, the start, the loop's hooks and the stop |
-| `kv-connections.c` | the server's client connections, on the engine's ring |
+| `kv-server.c` | the node: the sizes, startup, one iteration of the loop, and shutdown |
+| `kv-connections.c` | the server's client connections, on the application's ring |
+| `kv-ring.c`, `kv-ring.h` | the Linux ring driver: setup, submission, waiting, reaping and teardown |
 | `kv-client.c` | the client: lines from stdin, answers to stdout |
 | `kv-wire.c` | the bytes between client and server, which are the application's own |
 | `kv-loopback` | a script that tries all of it |
 
-Start with `kv-app.c`, which knows nothing of replication, then the hooks in
-`kv-server.c`.
+Start with `kv-app.c`, which knows nothing of replication, then read the loop in
+`kv-server.c`. This is how to use vsr: the application owns the ring and decides
+when to wait. One iteration takes the time and completions, delivers them to
+their owners, and offers the engine completions before client requests. When a
+whole engine batch fits, it prepares the engine's records followed by its own.
+It returns the records and the next deadline without making a system call.
+`kv-ring.c` translates the records in place with `vsr_io_ring_prep`, submits
+them, and translates completions with `vsr_io_ring_cqe`. Only the driver needs
+the system's io_uring header; it uses libc, not liburing.
 
 ### Build
 
