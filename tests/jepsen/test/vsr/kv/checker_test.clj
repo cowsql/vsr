@@ -1,13 +1,23 @@
 (ns vsr.kv.checker-test
-  "The checker of a run bites: it gets written histories and written ends of
-  servers. Each that it must refuse is the valid run with one defect."
+  "Written histories pin each part of the composed checker independently of
+  the live group. A run with in-process clients and stand-in node controls
+  exercises the actual Jepsen generators, nemeses and history recorder."
   (:require [clojure.java.io :as io]
             [clojure.test :refer [deftest is testing]]
+            [clojure.tools.cli :as options]
             [jepsen [checker :as checker]
+                    [cli :as cli]
+                    [client :as jclient]
+                    [control :as control]
+                    [core :as jepsen]
                     [history :as h]
-                    [store :as store]]
+                    [random :as random]
+                    [store :as store]
+                    [util :as util]]
+            [jepsen.net.proto :as net]
             [vsr.kv :as kv]
-            [vsr.kv.client :as client])
+            [vsr.kv [client :as client]
+                    [nodes :as nodes]])
   (:import (java.io File)
            (java.nio.file Files)
            (java.nio.file.attribute FileAttribute)))
@@ -45,33 +55,47 @@
                            "server.exit" "0\n"}]
           [(str node "/" file) text])))
 
-(defn- check
-  "The results of a run's own checker."
-  [answers files]
+(defn- with-store [f]
   (let [directory (.toFile (Files/createTempDirectory
                              "vsr-kv" (make-array FileAttribute 0)))]
     (try
       (with-redefs [store/base-dir (.getPath directory)]
-        (let [options {:kv "kv", :rate 1, :time-limit 1
-                       :min-ok (count good-history)}
-              test    (assoc (kv/kv-test options) :start-time "now")]
-          (doseq [[file text] files]
-            (spit (store/path! test file) text))
-          (checker/check-safe (:checker test) test (history answers))))
+        (f))
       (finally
         (run! io/delete-file (reverse (file-seq ^File directory)))))))
+
+(defn- write-files! [test files]
+  (doseq [[file text] files]
+    (spit (store/path! test file) text)))
+
+(defn- check-history
+  "The results of a run's own checker."
+  [options history files]
+  (with-store
+    (fn []
+      (let [options (merge {:kv "kv", :rate 1, :time-limit 1
+                            :min-ok (count good-history)}
+                           options)
+            test    (assoc (kv/kv-test options) :start-time "now")]
+        (write-files! test files)
+        (checker/check-safe (:checker test) test history)))))
+
+(defn- check [answers files]
+  (check-history {} (history answers) files))
 
 (defn- refused-by
   "The parts of the check that don't find the run valid."
   [results]
-  (set (for [part [:elle :outcomes :servers]
-             :when (not (true? (:valid? (part results))))]
+  (set (for [part [:elle :outcomes :servers :recovery]
+             :when (and (contains? results part)
+                        (not (true? (:valid? (part results)))))]
          part)))
 
 (deftest a-run-without-a-defect-is-valid
   (let [results (check good-history good-servers)]
     (is (true? (:valid? results)))
     (is (= #{} (refused-by results)))
+    (is (not (contains? results :recovery)))
     (is (= {:ok 7, :fail 0, :info 0}
            (select-keys (:outcomes results) [:ok :fail :info])))))
 
@@ -129,3 +153,187 @@
       (let [results (check good-history files)]
         (is (false? (:valid? results)))
         (is (= #{:servers} (refused-by results)))))))
+
+(defn- nemesis [time f value]
+  {:time time, :process :nemesis, :type :info, :f f, :value value})
+
+(defn- txn [time type process value]
+  {:time time, :type type, :process process, :f :txn, :value value})
+
+(defn- timed-history
+  "Written in seconds to show the settle boundary. Jepsen records nanoseconds."
+  [suffix]
+  (h/history
+    (->> (concat (map-indexed (fn [time op] (assoc (dissoc (into {} op) :index) :time time))
+                              (history good-history))
+                 suffix)
+         (map #(update % :time * 1000000000)))))
+
+(def ^:private resumed {"n1" :resumed, "n2" :resumed, "n3" :resumed})
+(def ^:private read-one [[:r 1 nil]])
+(def ^:private read-result [[:r 1 [1 2 3]]])
+
+(def ^:private faults-history
+  [; Ordinary repairs cannot mark the beginning of recovery.
+   (nemesis 14 :resume :all)
+   (nemesis 15 :resume resumed)
+   (txn 15 :invoke 4 read-one)
+   (txn 16 :fail 4 read-one)
+   (nemesis 16 :final-stop-partition nil)
+   (nemesis 18 :final-stop-partition :network-healed)
+   (nemesis 19 :final-resume :all)
+   (nemesis 21 :final-resume resumed)
+   ; A late :info for this invocation does not fail recovery.
+   (txn 22 :invoke 3 [[:append 8 1]])
+   (txn 23 :invoke 0 read-one)
+   (txn 24 :ok 0 read-result)
+   (txn 25 :info 3 [[:append 8 1]])
+   (txn 26 :invoke 1 read-one)
+   (txn 27 :ok 1 read-result)])
+
+(defn- check-faults [suffix]
+  (check-history {:faults #{:partition :pause}, :settle 2, :recovery 5
+                  :min-recovery-ok 2}
+                 (timed-history suffix) good-servers))
+
+(deftest a-run-that-recovers-is-valid
+  (let [results (check-faults faults-history)]
+    (is (true? (:valid? results)))
+    (is (= #{} (refused-by results)))
+    (is (= {:ok 9, :fail 1, :info 1}
+           (select-keys (:outcomes results) [:ok :fail :info])))
+    (is (= {:valid? true, :cutoff 23000000000, :ok 2}
+           (select-keys (:recovery results) [:valid? :cutoff :ok])))))
+
+(deftest recovery-refuses
+  (let [quiet (filterv #(not= 3 (:process %)) faults-history)]
+    (doseq [[defect suffix evidence]
+            [["an :info invoked at the inclusive cutoff, despite enough later successes"
+              (-> faults-history
+                  (assoc-in [8 :time] 23)
+                  (conj (txn 28 :invoke 2 read-one) (txn 29 :ok 2 read-result)))
+              {:ok 3, :info 1}]
+             ["too few recovery successes, despite enough overall"
+              (subvec faults-history 0 12)
+              {:ok 1}]
+             ["an invocation with no completion, despite enough successes"
+              (conj faults-history (txn 28 :invoke 0 read-one))
+              {:incomplete 1}]
+             ["a final resume invocation with no completion, despite a successful suffix"
+              (into (subvec quiet 0 7) (subvec quiet 8))
+              {:missing-cleanup #{:final-resume}}]
+             ["a final resume returning :info with an error, despite a successful suffix"
+              (assoc quiet 7 (assoc (nemesis 21 :final-resume :all)
+                                    :error "indeterminate: CONT failed"))
+              {:missing-cleanup #{:final-resume}}]]]
+      (testing defect
+        (let [results (check-faults suffix)]
+          (is (false? (:valid? results)))
+          (is (= #{:recovery} (refused-by results)))
+          (is (= evidence (select-keys (:recovery results) (keys evidence)))))))))
+
+(defn- list-client
+  "An atomic list store shared by all workers, with no transport or faults."
+  []
+  (let [lists (atom {})]
+    (reify jclient/Client
+      (open! [this _ _] this)
+      (setup! [this _] this)
+      (invoke! [_ _ op]
+        (locking lists
+          (assoc op :type :ok
+                 :value (mapv (fn [[f k v :as mop]]
+                                (case f
+                                  :r      [:r k (get @lists k)]
+                                  :append (do (swap! lists update k (fnil conj []) v)
+                                              mop)))
+                              (:value op)))))
+      (teardown! [_ _])
+      (close! [_ _]))))
+
+(defn- exercise [faults]
+  (with-store
+    (fn []
+      (let [signals (atom [])
+            network (atom [])]
+        (with-redefs [nodes/net (reify net/Net
+                                  (heal! [_ _] (swap! network conj :heal))
+                                  net/PartitionAll
+                                  (drop-all! [_ _ grudge] (swap! network conj grudge)))
+                      control/exec (fn [& args] (swap! signals conj args))
+                      client/client list-client
+                      store/update-current-symlink! (fn [_])
+                      util/log-op (fn [_])]
+          (let [test (-> (kv/kv-test {:kv "kv", :faults faults, :time-limit 1
+                                     :nemesis-interval 0.1, :rate 120
+                                     :settle 0.2, :recovery 0.6
+                                     :min-ok 1, :min-recovery-ok 1})
+                         jepsen/prepare-test)
+                test (assoc test :sessions (zipmap (:nodes test) (repeat (:remote test))))]
+            (write-files! test (select-keys good-servers (map #(str % "/server.pid")
+                                                           (:nodes test))))
+            (store/with-handle [test test]
+              (let [test (store/save-0! test)
+                    run (random/with-seed 493
+                          (util/with-relative-time
+                            (jepsen/run-case! test)))]
+                (write-files! run good-servers)
+                {:history (vec (:history run))
+                 :signals @signals
+                 :network @network
+                 :results (checker/check-safe (:checker run) run (:history run))}))))))))
+
+(deftest actual-package-operations-prove-recovery
+  (doseq [[faults expected]
+          [[#{} {}]
+           [#{:partition} {:final-stop-partition :network-healed}]
+           [#{:pause} {:final-resume resumed}]
+           [#{:partition :pause} {:final-stop-partition :network-healed
+                                  :final-resume resumed}]]]
+    (testing (pr-str faults)
+      (let [{:keys [history signals network results]} (exercise faults)
+            finals (filter (comp #{:final-stop-partition :final-resume} :f) history)
+            completions (map second (partition 2 finals))
+            invocations (filter h/invoke? history)
+            appends (mapcat #(filter (comp #{:append} first) (:value %)) invocations)
+            cutoff (when-let [completion (last completions)]
+                     (+ 200000000 (:time completion)))]
+        (is (true? (:valid? results)) (pr-str results))
+        (is (= (* 2 (count expected)) (count finals)))
+        (is (every? #(= [:nemesis :info] ((juxt :process :type) %)) finals))
+        (is (= expected (into {} (map (juxt :f :value)) completions)))
+        (is (= (boolean (seq faults)) (contains? results :recovery)))
+        (is (= cutoff (get-in results [:recovery :cutoff])))
+        (when cutoff
+          (is (some #(< (:time %) (:time (first finals))) invocations))
+          (is (not-any? #(< (:index (first finals)) (:index %) (:index (last finals)))
+                        invocations))
+          (is (some #(<= (:time (last completions)) (:time %) (dec cutoff)) invocations))
+          (is (some #(<= cutoff (:time %)) invocations)))
+        (is (= (count appends) (count (set appends))))
+        (if (contains? faults :partition)
+          (is (some map? network))
+          (is (empty? network)))
+        (if (contains? faults :pause)
+          (is (some #{[:kill "-STOP" 7]} signals))
+          (is (empty? signals)))))))
+
+(defn- parse-cli [& args]
+  (with-redefs [cli/run! (fn [commands [command & arguments]]
+                          (options/parse-opts arguments (get-in commands [command :opt-spec])))]
+    (apply kv/-main "test" "--kv" "/bin/true" args)))
+
+(deftest cli-only-accepts-supported-faults
+  (let [{:keys [options errors]} (parse-cli "--nemesis" "partition,pause")]
+    (is (empty? errors))
+    (is (= {:faults #{:partition :pause}, :nemesis-interval 10
+            :settle 15, :recovery 10, :min-recovery-ok 500}
+           (select-keys options [:faults :nemesis-interval :settle
+                                 :recovery :min-recovery-ok]))))
+  (is (empty? (:faults (:options (parse-cli)))))
+  (doseq [fault [:partition :pause]]
+    (let [{:keys [options errors]} (parse-cli "--nemesis" (name fault))]
+      (is (empty? errors))
+      (is (= #{fault} (:faults options)))))
+  (doseq [faults ["kill" "pause,packet" "partition," ""]]
+    (is (seq (:errors (parse-cli "--nemesis" faults))) faults)))

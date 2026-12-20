@@ -463,9 +463,9 @@ ring and from the same thread in the simulation.
   sticky errors. A shortened enter really consumes a prefix: a split
   during flush or final submit is fatal and the suffix never enters,
   whereas entries after a short at a boundary can be submitted. Its
-  SQPOLL case suppresses a wake to check that teardown waits for already
-  published work without publishing any more. An unavailable SQPOLL ring
-  skips that case.
+  SQPOLL case holds a published entry back from the kernel until teardown
+  retries the wake, checking that teardown waits for that work without
+  publishing any more. An unavailable SQPOLL ring skips that case.
 - `tests/integration/executor_conformance` runs the contract over the
   simulation and three ring columns, `uring`, `uring-sqpoll` and
   `uring-napi`, and through the fault-injecting wrapper at rate zero over
