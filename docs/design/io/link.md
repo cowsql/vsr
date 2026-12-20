@@ -333,8 +333,8 @@ The node's queue is reviewed after a peer link of the node is established
 or closes, a failed dial's link included:
 
 - A carrier change or loss retires the started prefix. Each retiring
-  message names the old link and completes RETRY at the NOTIF that releases
-  its bytes, or at once when that link has no live send. A demoted link
+  message names the old link and completes RETRY once its bytes are
+  released, or at once when that link has no live send. A demoted link
   still ESTABLISHED with a message half encoded, a build pending or a send
   in flight (its vectors are still in use) closes with `-ECANCELED`.
 - A node with no carrier and no pending peer link retries its unstarted
@@ -373,12 +373,14 @@ At each prepare, for a link with nothing in flight and a free entry:
    ring's room, and a message continues in the next build. A message's
    `end` is assigned when its encoding starts. A vector contiguous in
    memory with the previous one merges into it.
-2. A non-empty build goes out as one vectored `SEND`. Below
-   `zero_copy_bytes` total, or once the socket has refused zero-copy, it
+2. A non-empty build goes out as one vectored `SEND`. `build_bytes`
+   counts the full vector lengths, headers included. Below
+   `zero_copy_bytes`, or once the socket has refused zero-copy, the send
    goes plain and the slot expects one result. Otherwise it goes zero-copy
    and the slot expects a result and a NOTIF; only an all-pool zero-copy
-   send uses `FIXED_BUFFER` (decisions/send-flag-rule). The entry records its stream range
-   (`begin`, `end`) and its ring range (`header_begin`, `header_end`).
+   send uses `FIXED_BUFFER` (decisions/send-flag-rule). The entry records
+   its stream range (`begin`, `end`) and ring range (`header_begin`,
+   `header_end`).
 3. At the result:
    - `-EOPNOTSUPP` with `MORE` on a zero-copy send sets `plain_sends`
      and counts as a short send of nothing;
@@ -387,11 +389,14 @@ At each prepare, for a link with nothing in flight and a free entry:
      completes once (decisions/zero-copy-completion-count);
    - a short result trims the entry to the bytes sent and advances
      `sent_offset` to its end; the unsent tail of the vectors is the next
-     build, its header bytes reserved from the entry's own `header_begin`;
+     build, its header bytes reserved from the entry's own `header_begin`.
+     Its flags are chosen anew when it goes out;
    - a full result advances `sent_offset` and empties the build.
-4. The NOTIF, or a plain send's completion, frees the entry. The floor and
-   `notified_offset` become the minimum over the live entries, falling back
-   to `header_sent` and `sent_offset`, so NOTIFs may arrive in any order.
+4. A plain send's result or an accepted zero-copy send's NOTIF frees the
+   entry. The floor and `notified_offset` become the minimum over the live
+   entries, falling back to `header_sent` and `sent_offset`, so NOTIFs may
+   arrive in any order. A copy completing behind an older live send does
+   not release bytes past that send's start.
    At that release, and at a zero-copy send's result, the node's queue
    completes what nobody reads any more, or an established stream link
    tells its stream (`vsr_io_streams_sent`).
@@ -559,8 +564,9 @@ links and orphaned accepted descriptors as well as their slots
   record array: prepare stops and resumes next time. Two shortages fail
   instead: too many held runs closes the link with `-ENOBUFS`, and no free
   engine file slot for a takeover closes it with `-ENFILE`.
-- **Send failures** close the link; its queued messages complete RETRY
-  through the review, never before their bytes are released.
+- **Send failures** close the link except for the socket's zero-copy
+  refusal. On close the queued messages complete RETRY through the
+  review, never before their bytes are released.
 - **Link loss** by reset, end of stream or a failed receive closes the
   link with the error; a stream link's loss goes to its stream.
 - **Listener failures** wait out the engine's backoff and are made again:
@@ -596,13 +602,16 @@ sockets, and checks records, completions and pool references:
   reassembly without a slab, refusals, and seeded walks in which every
   authorized message arrives once, in order and byte-identical, with
   references balanced (invariants 2, 9, 10).
-- `test_send_flags`, `test_send_coalesce`, `test_send_short`,
-  `test_send_pressure`, `test_send_loss`, `test_send_switch`,
-  `test_send_reject` and `test_send_random`: the flag rule, coalescing
-  bounds and ring wrap, short sends at every boundary, NOTIFs out of
-  order, a full queue, link loss, a carrier change with a frame half sent,
-  a refused zero-copy send, and a seeded two-engine walk (invariants 4 to
-  7).
+- `test_send_flags` and `test_send_short_flags`: flag selection at the
+  threshold and on a short remainder, and release at a plain result or
+  a zero-copy NOTIF without passing an older live send.
+- `test_send_coalesce`, `test_send_short`, `test_send_pressure`,
+  `test_send_loss`, `test_send_switch`, `test_send_reject`,
+  `test_send_fallback` and `test_send_random`: coalescing bounds and ring
+  wrap, short sends at every boundary, NOTIFs out of order, a full queue,
+  link loss, a carrier change with a frame half sent, translation
+  rejection, sticky socket refusal, and a seeded two-engine walk
+  (invariants 4 to 7).
 - `test_stream`: stream links, their refusals, `EBUSY`, `ELIMIT` and the
   idle exemption.
 - `test_review_failed_send_closing`, `test_review_link_wanted_retiring`,

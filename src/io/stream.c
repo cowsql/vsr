@@ -366,7 +366,7 @@ static const struct vsr_io_link *stream_link(const struct vsr_io *io,
 }
 
 /* The kernel reads nothing of the stream's any more: every queued frame
- * was notified, or the link entry is gone (freed only after its NOTIFs). */
+ * was released, or the link entry is gone after all its records completed. */
 static bool link_quiet(const struct vsr_io *io,
                        const struct vsr_io_stream *stream)
 {
@@ -375,7 +375,7 @@ static bool link_quiet(const struct vsr_io *io,
     return link == NULL || link->notified_offset >= stream->send_end;
 }
 
-/* Bytes the kernel accepted so far; everything once the entry is gone. */
+/* Bytes the kernel no longer reads; everything once the entry is gone. */
 static uint64_t link_notified(const struct vsr_io *io,
                               const struct vsr_io_stream *stream)
 {

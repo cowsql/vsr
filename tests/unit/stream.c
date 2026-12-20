@@ -1907,9 +1907,9 @@ static void test_errors(void)
     CHECK(vsr_io_streams_data_done(a->io, VSR_IO_STREAM_OP_DATA | 5) ==
           VSR_EINVAL);
     CHECK(vsr_io_streams_data_done(a->io, 5) == VSR_EINVAL);
-    /* AGAIN once stream_window writes wait for their WRITTEN: FILE
-     * chunks go zero-copy from their slabs, so held NOTIFs hold them
-     * (a small BUFFERS chunk is a kernel copy, released at once). */
+    /* AGAIN once stream_window writes wait for their WRITTEN: make even
+     * the short FILE chunk large enough for zero-copy by its wire size. */
+    b->io->options.zero_copy_bytes = 40;
     b->files[0].bytes = big;
     b->files[0].size = sizeof(big);
     world.hold_notifs = true;
@@ -2012,9 +2012,9 @@ static void test_window(void)
     sink_drain(&k);
     CHECK(k.ended && k.end.status == VSR_IO_OK && k.end.bytes == 10 * CHUNK);
     CHECK(a->io->streams.active == 0 && pool_refs(a) == 0);
-    /* The source's window: with NOTIFs held, at most WINDOW chunk sends
-     * are in flight (FILE chunks, zero-copy from their slabs), the rest
-     * of the write waits. */
+    /* The source's window: with NOTIFs held, at most WINDOW chunks go
+     * out; the rest of the write waits. Use zero-copy for full chunks. */
+    b->io->options.zero_copy_bytes = CHUNK;
     b->files[0].bytes = bytes;
     b->files[0].size = BYTES_MAX;
     open_stream(&k, &d, 2, NULL, 0, &index);
@@ -2507,6 +2507,7 @@ static void test_loss(void)
     CHECK(feed_take_serve(&d));
     t = stream_at(b, (uint32_t)(d.handle & 0xFFFF));
     CHECK(vsr_io_streams_served(b->io, d.serve_op, VSR_IO_OK) == VSR_OK);
+    b->io->options.zero_copy_bytes = 40; /* Include the END frame. */
     world.hold_notifs = true;
     CHECK(feed_write_file(&d, 1, FILE_FD_BASE, 0, CHUNK) == VSR_OK);
     CHECK(vsr_io_streams_close(b->io, d.handle, VSR_IO_OK) == VSR_OK);
@@ -2863,6 +2864,7 @@ static void test_timeout(void)
     CHECK(feed_take_serve(&d));
     t = stream_at(b, (uint32_t)(d.handle & 0xFFFF));
     CHECK(vsr_io_streams_served(b->io, d.serve_op, VSR_IO_OK) == VSR_OK);
+    b->io->options.zero_copy_bytes = CHUNK;
     world.hold_notifs = true;
     CHECK(feed_write_file(&d, 1, FILE_FD_BASE, 0, CHUNK) == VSR_OK);
     settle();
