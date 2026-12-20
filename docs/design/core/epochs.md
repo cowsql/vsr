@@ -48,7 +48,8 @@ installed.
    commit, or the log is not stored through it, the descriptor waits in the
    `EPOCH_NEW_FENCE` stage. It is adopted only once
    `vsr_transition_epoch_fence` reports the fence safe, or once the boundary
-   is committed locally after all. At most one descriptor waits at a time.
+   is committed locally after all. A durable restart that recovered the fence
+   already has that proof. At most one descriptor waits at a time.
    While one does, the replica doesn't enter `NORMAL`: `vsr_protocol_normal`
    leaves the state alone when `vsr_epochs_waiting` holds, so a round that
    was already running ends without a `NORMAL` member of the old epoch.
@@ -81,9 +82,10 @@ installed.
    learner that commits it leaves this epoch for the next one instead
    (decisions/next-boundary-proves-handoff). A peer's phase never counts.
 8. **Checkpoint drops stay fenced for the whole handoff.** From the moment
-   a handoff is armed, or a later descriptor starts waiting for its fence,
-   the module holds `vsr_checkpoint_guard(v, true)`. It releases the guard
-   when `STEADY` takes effect.
+   a handoff is armed, a later descriptor starts waiting for its fence, or a
+   durable restart recovers that fence, the module holds
+   `vsr_checkpoint_guard(v, true)`. It releases the guard when `STEADY` takes
+   effect or retirement finishes.
 9. **Application stops at the boundary for a replica that must not apply
    past it.** That is a witness of the new group, or a replica that was full
    in the old group and is not full in the new one. Such a replica applies
@@ -413,10 +415,11 @@ the recovery runs already. When it ends, the member installs like any other.
 ### Restart
 
 A new instance starts from a zeroed module. `vsr_epochs_recovered` runs
-after the transition module has loaded the recovered state. In epoch 0, in
-a `STEADY` epoch, when the replica is `RETIRED`, or when its stored fence
-ends its vote in this epoch, it does nothing. In any
-other phase it calls `arm`. A recovered `INSTALLED` phase goes to
+after the transition module has loaded the recovered state. A restart from
+an old-epoch fence holds the checkpoint guard but does not arm the old epoch.
+Otherwise, in epoch 0, in a `STEADY` epoch or when the replica is `RETIRED`,
+it does nothing. In any other phase it calls `arm`. A recovered `INSTALLED`
+phase goes to
 `EPOCH_CATCHUP` with no transfer: it only waits to be locally installed again,
 then writes `INSTALLED` again.
 
@@ -561,8 +564,10 @@ these.
   `VIEW_CHANGE` or during log selection installs directly (invariant 2).
 - `tests/regression/donor_changes_view.c`: a member installs from a donor that
   started a view change before enough others had installed, and the group reaches
-  `STEADY` (invariants 5 and 7), including after a durable restart between the
-  old epoch's fence and the first record of the new one.
+  `STEADY` (invariants 5 and 7). After a durable restart between the old fence
+  and the new epoch's first record, the member stays fenced through delayed
+  old-epoch traffic and solicits the new descriptor, whether the recorded old
+  phase is `STEADY` or `INSTALLED` (invariant 3).
 - `tests/regression/epoch_announcement_recovery.c` and
   `review_epoch_recovery_vote.c`: a lost-state member reached by
   START_EPOCH or NEW_EPOCH restarts quorum recovery instead of installing

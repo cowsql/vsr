@@ -22,6 +22,7 @@
  *
  * - the donor was last NORMAL in view 0, or in view 1 and changes to view 2;
  * - LATE crashes at every point of the transfer and starts again from its store;
+ *   the old epoch can be STEADY or still INSTALLED when the fence is stored;
  * - a first donor, which knows more to be committed, crashes at every point of
  *   the transfer, and the second one is changing view;
  * - a promoted witness that already holds the boundary can't fetch the first
@@ -35,7 +36,7 @@
 
 enum { NODES = 4, LATE = 3, LEARNER = 4, BOUNDARY = 3, WHOLE = 11 };
 
-/* What the late member had when it first was NORMAL in epoch 1. */
+/* What the late member had when it first was NORMAL in the target epoch. */
 struct arrival {
     bool seen;
     uint64_t view;
@@ -47,7 +48,8 @@ struct world {
     struct mem_cluster *cluster;
     struct mem_node *nodes[NODES + 1];
     bool cut[NODES + 1][NODES + 1];
-    uint32_t held; /* Messages of this type stay queued; 0 for none. */
+    uint32_t held;      /* Messages of this type stay queued; 0 for none. */
+    bool mute_promises; /* Drop incoming promises so LATE stays INSTALLED. */
     uint64_t now;
     uint64_t epoch;    /* The group's. */
     uint64_t steps;    /* Completions at, and deliveries to, the late member. */
@@ -57,6 +59,9 @@ struct world {
         reboot; /* The late member crashes once its store has entered epoch 1. */
     uint64_t stored;  /* The late member's revisions up to here were watched. */
     uint64_t fetches; /* Range fetches sent by the late member or learner. */
+    uint64_t
+        fence_sequence; /* The late member restarted on this fence, or 0. */
+    struct vsr_nonce fence_probe[NODES + 1];
     struct arrival arrival;
 };
 
@@ -79,8 +84,8 @@ static const struct vsr_recovered *stored(const struct world *w, uint64_t id)
     return mem_store_recovered(store, mem_store_readable(store));
 }
 
-/* Until the late member is NORMAL in the epoch, each hard state it stores for
- * epoch 1 with less than the whole history names view 0 and nothing else. */
+/* Until the late member is NORMAL in the target epoch, each hard state it
+ * stores for that epoch with less than the whole history names only view 0. */
 static void watch(struct world *w)
 {
     struct mem_store *store = mem_node_store(w->nodes[LATE]);
@@ -88,14 +93,18 @@ static void watch(struct world *w)
         const struct vsr_recovered *revision =
             mem_store_recovered(store, w->stored + 1);
         CHECK(revision != NULL);
-        if (w->arrival.seen || revision->hard.epoch->current->epoch != 1 ||
+        if (w->fence_sequence != 0 && revision->sequence > w->fence_sequence)
+            CHECK(revision->hard.epoch->current->epoch == w->epoch);
+        if (w->epoch == 0 || w->arrival.seen ||
+            revision->hard.epoch->current->epoch != w->epoch ||
             revision->log_end >= WHOLE)
             continue;
         CHECK(revision->hard.view == 0);
         CHECK(revision->hard.last_normal_view == 0);
     }
     const struct vsr_status late = status(w, LATE);
-    if (w->arrival.seen || late.epoch != 1 || late.state != VSR_STATE_NORMAL)
+    if (w->epoch == 0 || w->arrival.seen || late.epoch != w->epoch ||
+        late.state != VSR_STATE_NORMAL)
         return;
     w->arrival = (struct arrival){true, late.view, late.committed,
                                   stored(w, LATE)->log_end};
@@ -142,7 +151,19 @@ static bool step_messages(struct world *w)
         uint64_t to;
         const struct vsr_message *message =
             mem_cluster_message(w->cluster, i, &to);
-        if (w->cut[message->from][to] || !alive(w, to)) {
+        if (w->fence_sequence != 0 && message->from == LATE &&
+            message->epoch < w->epoch) {
+            CHECK(message->type == VSR_MSG_GET_STATE);
+            const struct vsr_fetch *probe = message->body;
+            CHECK(probe->revision.sequence == 0);
+            CHECK(to == 1 || to == 2);
+            w->fence_probe[to] = probe->nonce;
+        }
+        if (w->cut[message->from][to] || !alive(w, to) ||
+            (to == LATE && w->fence_sequence != 0 &&
+             message->type == VSR_MSG_START_EPOCH) ||
+            (to == LATE && w->mute_promises &&
+             message->type == VSR_MSG_EPOCH_STARTED)) {
             mem_cluster_drop(w->cluster, i);
             return true;
         }
@@ -232,22 +253,23 @@ static void command(struct world *w, uint64_t to, uint64_t op)
     submit(w, to, op, VSR_REQUEST_COMMAND, &body);
 }
 
-/* Members 1 and 2 commit two commands and the RECONFIGURE, whose op is
- * BOUNDARY, and install epoch 1. */
-static void reconfigure(struct world *w)
+/* Members 1 and 2 commit commands up to the boundary, commit the RECONFIGURE
+ * there, and install the new epoch. */
+static void reconfigure(struct world *w, uint64_t boundary)
 {
     static const struct vsr_member members[] = {{1, VSR_MEMBER_FULL, 0},
                                                 {2, VSR_MEMBER_FULL, 0},
                                                 {3, VSR_MEMBER_FULL, 0}};
-    const struct vsr_membership next = {1, members, 3, 1};
-    command(w, 1, 1);
-    command(w, 1, 2);
+    const struct vsr_membership next = {w->epoch + 1, members, 3, 1};
+    for (uint64_t op = status(w, 1).committed + 1; op < boundary; op++)
+        command(w, 1, op);
     drive(w);
-    submit(w, 1, BOUNDARY, VSR_REQUEST_RECONFIGURE, &next);
-    w->epoch = 1;
+    submit(w, 1, boundary, VSR_REQUEST_RECONFIGURE, &next);
+    w->epoch = next.epoch;
     drive(w);
     for (uint64_t id = 1; id <= 2; id++) {
-        CHECK(status(w, id).epoch == 1 && status(w, id).committed == BOUNDARY);
+        CHECK(status(w, id).epoch == w->epoch);
+        CHECK(status(w, id).committed == boundary);
         CHECK(status(w, id).state == VSR_STATE_NORMAL);
     }
 }
@@ -318,13 +340,24 @@ static void finish(struct world *w, uint64_t committed)
 
 /* One member of 1 and 2 commits ops through WHOLE - 2 in `view`, proposes one
  * more, which reaches the other, and crashes. The other, the donor, then calls
- * the next view. LATE has heard nothing since epoch 0. Returns the donor. */
-static uint64_t strand(struct world *w, uint32_t durability, uint64_t view)
+ * the next view. LATE still knows only the old epoch. Returns the donor. */
+static uint64_t strand(struct world *w, uint32_t durability, uint64_t view,
+                       bool unfinished)
 {
     create(w, durability, VSR_MEMBER_FULL);
+    if (unfinished) {
+        w->mute_promises = true;
+        reconfigure(w, 1);
+        CHECK(status(w, 1).configuration->phase == VSR_EPOCH_STEADY);
+        CHECK(status(w, 2).configuration->phase == VSR_EPOCH_STEADY);
+        CHECK(status(w, LATE).state == VSR_STATE_NORMAL);
+        CHECK(status(w, LATE).configuration->phase == VSR_EPOCH_INSTALLED);
+        w->mute_promises = false;
+        w->arrival = (struct arrival){0};
+    }
     link(w, 1, LATE, false);
     link(w, 2, LATE, false);
-    reconfigure(w);
+    reconfigure(w, BOUNDARY);
     const uint64_t dead = view + 1, donor = 3 - dead;
     if (view != 0)
         time_out(w, dead);
@@ -347,7 +380,7 @@ static uint64_t strand(struct world *w, uint32_t durability, uint64_t view)
     CHECK(status(w, donor).view == view + 1);
     CHECK(stored(w, donor)->log_end == WHOLE);
     CHECK(stored(w, donor)->hard.last_normal_view == view);
-    CHECK(status(w, LATE).epoch == 0);
+    CHECK(status(w, LATE).epoch + 1 == w->epoch);
     link(w, donor, LATE, true);
     return donor;
 }
@@ -355,22 +388,88 @@ static uint64_t strand(struct world *w, uint32_t durability, uint64_t view)
 static void install_from_view_change(uint32_t durability, uint64_t view)
 {
     struct world w;
-    (void)strand(&w, durability, view);
+    (void)strand(&w, durability, view, false);
     finish(&w, WHOLE - 2);
     CHECK(w.arrival.seen && w.arrival.view == view);
     CHECK(w.arrival.log_end == WHOLE);
     CHECK(w.arrival.committed == WHOLE - 2);
 }
 
-/* LATE crashes after each step of its transfer in turn. What it has stored by
- * then may be enough to install in view 0, but never names the donor's view
- * without the donor's log. */
-static void crash_in_transfer(void)
+static void check_fenced(const struct world *w)
 {
-    uint64_t resumed = 0, transferred = 0;
+    const struct vsr_status late = status(w, LATE);
+    CHECK(late.epoch + 1 == w->epoch && late.state == VSR_STATE_RECOVERING);
+    CHECK(late.stored_sequence == w->fence_sequence);
+    CHECK(late.view == stored(w, LATE)->hard.view);
+}
+
+static void inject_fenced(struct world *w, const struct vsr_message *message)
+{
+    const struct vsr_event event = {VSR_EVENT_MESSAGE, 0, 0, message, 1};
+    const struct mem_step step = mem_node_event(w->nodes[LATE], &event);
+    CHECK(step.result == VSR_OK && step.consumed == 1);
+    check_fenced(w);
+    drive(w);
+    check_fenced(w);
+}
+
+/* Delay the survivor's redirect past an election timeout. Deliver old-epoch
+ * traffic ourselves, where the link would otherwise drop it. */
+static void hold_descriptor(struct world *w, uint64_t donor)
+{
+    drive(w);
+    check_fenced(w);
+    const uint64_t epoch = status(w, LATE).epoch;
+    uint64_t view = status(w, LATE).view;
+    if (view % LATE + 1 == LATE)
+        view++;
+    const uint64_t primary = view % LATE + 1;
+    const struct vsr_log_state history = {
+        .revision = {{primary, 1}, 1},
+        .view = view,
+        .last_normal_view = view,
+        .committed = BOUNDARY - 1,
+        .log_begin = 1,
+        .log_end = BOUNDARY,
+        .epoch = stored(w, LATE)->hard.epoch,
+    };
+    struct vsr_message message = {
+        {1, 1}, epoch,        view,    primary, VSR_MSG_START_VIEW,
+        0,      BOUNDARY - 1, &history};
+    inject_fenced(w, &message);
+    message.type = VSR_MSG_COMMIT;
+    message.body = NULL;
+    inject_fenced(w, &message);
+    const struct vsr_nonce call = {{2, 1}, 1};
+    message = (struct vsr_message){
+        {1, 1}, epoch, view + 1, 2, VSR_MSG_START_VIEW_CHANGE, 0, 0, &call};
+    inject_fenced(w, &message);
+    for (unsigned round = 0; round < 12; round++) {
+        w->now += 5;
+        tick(w, LATE);
+        drive(w);
+        check_fenced(w);
+    }
+    CHECK(w->fence_probe[1].counter != 0 && w->fence_probe[2].counter != 0);
+    /* A peer in this epoch could answer the probe with a matching offer. */
+    const struct vsr_state_chunk offer = {.nonce = w->fence_probe[primary],
+                                          .state = history};
+    message = (struct vsr_message){
+        {1, 1}, epoch,        view,  primary, VSR_MSG_NEW_STATE,
+        0,      BOUNDARY - 1, &offer};
+    inject_fenced(w, &message);
+    w->cut[donor][LATE] = false;
+}
+
+/* LATE crashes after each step of its transfer in turn, including after the
+ * old epoch's durable fence. What it has stored by then may be enough to
+ * install in view 0, but never names the donor's view without the donor's log. */
+static void crash_in_transfer(bool unfinished)
+{
+    uint64_t fenced = 0, resumed = 0, transferred = 0;
     for (uint64_t at = 1;; at++) {
         struct world w;
-        (void)strand(&w, VSR_DURABLE, 1);
+        const uint64_t donor = strand(&w, VSR_DURABLE, 1, unfinished);
         w.steps = 0;
         w.crash_at = at;
         w.victim = LATE;
@@ -385,18 +484,29 @@ static void crash_in_transfer(void)
             mem_cluster_destroy(w.cluster);
             break;
         }
-        /* The fence of epoch 0 is a RECOVERING record: a member that crashes
-         * before it has stored anything for epoch 1 owes a quorum recovery,
-         * which two members that aren't NORMAL can't give it. */
-        if (stored(&w, LATE)->hard.state == VSR_HARD_RECOVERING) {
-            mem_cluster_destroy(w.cluster);
-            continue;
-        }
         const bool before = !w.arrival.seen;
+        const struct vsr_recovered *record = stored(&w, LATE);
+        if (record->hard.state == VSR_HARD_RECOVERING) {
+            CHECK(record->hard.epoch->current->epoch + 1 == w.epoch);
+            CHECK(record->hard.epoch->phase ==
+                  (unfinished ? VSR_EPOCH_INSTALLED : VSR_EPOCH_STEADY));
+            CHECK(record->hard.recovery_owed == 0);
+            /* Sends from the crashed incarnation aren't evidence about boot. */
+            for (size_t i = mem_cluster_messages(w.cluster); i > 0; i--) {
+                uint64_t to;
+                if (mem_cluster_message(w.cluster, i - 1, &to)->from == LATE)
+                    mem_cluster_drop(w.cluster, i - 1);
+            }
+            w.fence_sequence = record->sequence;
+            w.cut[donor][LATE] = true;
+            fenced++;
+        }
         CHECK(mem_node_restart(w.nodes[LATE], (struct vsr_id){LATE, 2}) ==
               VSR_OK);
         w.stored = mem_store_readable(mem_node_store(w.nodes[LATE]));
         tick(&w, LATE);
+        if (w.fence_sequence != 0)
+            hold_descriptor(&w, donor);
         finish(&w, WHOLE - 2);
         CHECK(w.arrival.seen);
         if (!before)
@@ -409,7 +519,7 @@ static void crash_in_transfer(void)
         else
             transferred++;
     }
-    CHECK(resumed != 0 && transferred != 0);
+    CHECK(fenced != 0 && resumed != 0 && transferred != 0);
 }
 
 /* The first donor, member 1, is NORMAL and knows everything to be committed.
@@ -424,7 +534,7 @@ static void first_donor_dies(uint32_t durability, bool restarted)
         create(&w, durability, VSR_MEMBER_FULL);
         link(&w, 1, LATE, false);
         link(&w, 2, LATE, false);
-        reconfigure(&w);
+        reconfigure(&w, BOUNDARY);
         w.held = VSR_MSG_PREPARE_OK;
         for (uint64_t op = BOUNDARY + 1; op < WHOLE; op++)
             command(&w, 1, op);
@@ -498,6 +608,7 @@ static void lost_member_needs_whole_log(uint32_t durability)
         command(&w, 1, 2);
         drive(&w);
         submit(&w, 1, BOUNDARY, VSR_REQUEST_RECONFIGURE, &next);
+        w.epoch = next.epoch;
         drive(&w);
         for (uint64_t op = BOUNDARY + 1; op < WHOLE; op++) {
             command(&w, 2, op);
@@ -712,7 +823,8 @@ int main(int argc, char **argv)
         lost_member_needs_whole_log(policies[i]);
     }
     first_donor_dies(VSR_DURABLE, true);
-    crash_in_transfer();
+    crash_in_transfer(false);
+    crash_in_transfer(true);
     others_need_normal(VSR_STATE_VIEW_CHANGE);
     others_need_normal(VSR_STATE_WARMING);
     others_need_normal(VSR_STATE_RECOVERING);
