@@ -1,9 +1,11 @@
 (ns vsr.kv.nodes
-  "The three nodes that tests/jepsen/cluster makes, and a Remote that runs
-  Jepsen's commands on them. A node is a network namespace and nothing more: the
-  files and the processes are this host's."
+  "The three nodes that tests/jepsen/cluster makes, a Remote that runs
+  Jepsen's commands on them, and a Net that cuts peer traffic between them.
+  A node is a network namespace: the files and processes are shared."
   (:require [clojure.java.shell :refer [sh]]
-            [jepsen.control.core :as control]))
+            [clojure.string :as str]
+            [jepsen.control.core :as control]
+            [jepsen.net.proto :as net]))
 
 (def addresses
   "As tests/jepsen/cluster gives them out."
@@ -49,3 +51,52 @@
 
   (download! [_ _ remote-path local-path _]
     (copy! [remote-path] local-path)))
+
+(defn- node-ip [node]
+  (or (when (string? node) (addresses node))
+      (throw (ex-info "Not a server node" {:node node}))))
+
+(defn- nft! [node rules]
+  (node-ip node)
+  (let [result (apply sh (concat (enter node) ["nft" "-f" "-" :in rules]))]
+    (control/throw-on-nonzero-exit
+      (assoc result :host node :action {:cmd "nft -f -", :in rules}))))
+
+(defn- cut! [dest sources]
+  (when (seq sources)
+    ; Rebuild the input rule without clearing the set, so additional cuts keep
+    ; previous ones and repeats do not grow it. Do this in one transaction.
+    (nft! dest
+          (str "add table ip vsr_jepsen\n"
+               "add set ip vsr_jepsen blocked { type ipv4_addr; }\n"
+               "add chain ip vsr_jepsen inbound { type filter hook input priority filter; policy accept; }\n"
+               "flush chain ip vsr_jepsen inbound\n"
+               "add rule ip vsr_jepsen inbound ip saddr @blocked drop\n"
+               "add element ip vsr_jepsen blocked { "
+               (str/join ", " (distinct (map node-ip sources))) " }\n"))))
+
+(defn- unsupported-shaping! []
+  (throw (UnsupportedOperationException. "The namespace Net only supports partitions")))
+
+(def net
+  "Drops only named peers' IPv4 packets at the receiving node. The outer
+  namespace is not a peer. Packet shaping is not supported."
+  (reify
+    net/Net
+    (drop! [_ _ src dest]
+      (cut! dest [src]))
+    (heal! [_ test]
+      (doseq [node (:nodes test)]
+        ; Adding before deleting makes an already absent table safe to heal.
+        ; The transaction touches only our own table in this node's namespace.
+        (nft! node "add table ip vsr_jepsen\ndelete table ip vsr_jepsen\n")))
+    (slow! [_ _] (unsupported-shaping!))
+    (slow! [_ _ _] (unsupported-shaping!))
+    (flaky! [_ _] (unsupported-shaping!))
+    (fast! [_ _] (unsupported-shaping!))
+    (shape! [_ _ _ _] (unsupported-shaping!))
+
+    net/PartitionAll
+    (drop-all! [_ _ grudge]
+      (doseq [[dest sources] grudge]
+        (cut! dest sources)))))

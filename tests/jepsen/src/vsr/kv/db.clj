@@ -106,13 +106,24 @@
         (Thread/sleep 20)
         (recur)))))
 
+(defn- send-signal! [signal pid]
+  (when-not (and pid (pos? pid))
+    (throw (ex-info "No positive PID for the server" {:signal signal :pid pid})))
+  (c/exec :kill (str "-" signal) pid))
+
 (defn- signal!
   "Whether there was a process to take it."
   [signal pid]
   (try
-    (c/exec :kill (str "-" signal) pid)
+    (send-signal! signal pid)
     true
     (catch clojure.lang.ExceptionInfo _ false)))
+
+(defn- signal-server! [test node signal]
+  (let [pid (read-number (file test node "server.pid"))]
+    (when (exit-status test node)
+      (throw (ex-info "The server has already exited" {:node node :signal signal})))
+    (send-signal! signal pid)))
 
 (defn- stop!
   "Ends the server of a node, if one was started, and waits for its end. The
@@ -123,6 +134,10 @@
     (when (.exists data)
       ; A start that another node's failure interrupted may still be going on.
       (when-let [pid (await-number (file test node "server.pid") stop-ms)]
+        ; Teardown can run before the nemesis resumes this server. Check again
+        ; before SIGTERM in case resuming let the server exit on its own.
+        (when-not (exit-status test node)
+          (signal! "CONT" pid))
         (when (or (exit-status test node)
                   (not (signal! "TERM" pid)))
           (spit (file test node "server.early") ""))
@@ -143,4 +158,13 @@
   ; Jepsen comes here first of all, with no server yet, and again when the load
   ; is over or anything has thrown.
   (teardown! [_ test node]
-    (stop! test node)))
+    (stop! test node))
+
+  db/Pause
+  (pause! [_ test node]
+    (signal-server! test node "STOP")
+    :paused)
+
+  (resume! [_ test node]
+    (signal-server! test node "CONT")
+    :resumed))
