@@ -1,0 +1,25 @@
+name: Jepsen faults
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'examples/**'
+      - 'tests/jepsen/**'
+      - '.github/workflows/jepsen*.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  jepsen:
+    uses: ./.github/workflows/jepsen-job.yml
+    with:
+      runs: |-
+        partition
+        pause
+        partition,pause
+      time-limit: 60
+      artifact-name: jepsen-faults-store
