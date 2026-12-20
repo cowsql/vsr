@@ -62,11 +62,44 @@ if [ "${EVIDENCE:-}" ]; then
 #jepsen.history.Op{:process :nemesis :type :info :f :pause :time 2100000000}
 #jepsen.history.Op{:process 0 :type :invoke :f :txn :time 3000000000}
 #jepsen.history.Op{:process 0 :type :info :f :txn :time 8000000000}
-#jepsen.history.Op{:process :nemesis :type :info :f :stop-partition :time 9000000000}
-#jepsen.history.Op{:process :nemesis :type :info :f :stop-partition :time 9100000000}
-#jepsen.history.Op{:process :nemesis :type :info :f :resume :time 10000000000}
-#jepsen.history.Op{:process :nemesis :type :info :f :resume :time 10100000000}
 HISTORY
+    case $EVIDENCE in
+        timed)
+            cat >>store/latest/history.edn <<'HISTORY'
+#jepsen.history.Op{:process :nemesis :type :info :f :stop-partition :time 9000000000 :value nil}
+#jepsen.history.Op{:process :nemesis :type :info :f :stop-partition :time 9100000000 :value :network-healed}
+#jepsen.history.Op{:process :nemesis :type :info :f :resume :time 10000000000 :value :all}
+#jepsen.history.Op{:process :nemesis :type :info :f :resume :time 10100000000 :value {"n1" :resumed "n2" :resumed "n3" :resumed}}
+HISTORY
+            ;;
+        final)
+            # Include boundary events: neither repair's own duration nor the
+            # load after it can count as part of that fault's active window.
+            cat >>store/latest/history.edn <<'HISTORY'
+#jepsen.history.Op{:process :nemesis :type :info :f :final-stop-partition :time 9000000000 :value nil}
+#jepsen.history.Op{:process 1 :type :invoke :f :txn :time 9200000000}
+#jepsen.history.Op{:process 1 :type :ok :f :txn :time 9300000000}
+#jepsen.history.Op{:process :nemesis :type :info :f :final-stop-partition :time 9500000000 :value :network-healed}
+#jepsen.history.Op{:process :nemesis :type :info :f :final-resume :time 10000000000 :value :all}
+#jepsen.history.Op{:process 2 :type :invoke :f :txn :time 10100000000}
+#jepsen.history.Op{:process 2 :type :ok :f :txn :time 10200000000}
+#jepsen.history.Op{:process :nemesis :type :info :f :final-resume :time 10500000000 :value {"n1" :resumed "n2" :resumed "n3" :resumed}}
+HISTORY
+            ;;
+        unconfirmed)
+            cat >>store/latest/history.edn <<'HISTORY'
+#jepsen.history.Op{:process :nemesis :type :info :f :final-stop-partition :time 9000000000 :value nil}
+#jepsen.history.Op{:process :nemesis :type :info :f :final-stop-partition :time 9500000000 :value :network-healed :error "heal failed"}
+#jepsen.history.Op{:process :nemesis :type :info :f :final-resume :time 10000000000 :value :all}
+HISTORY
+            ;;
+        partial)
+            cat >>store/latest/history.edn <<'HISTORY'
+#jepsen.history.Op{:process :nemesis :type :info :f :final-resume :time 10000000000 :value :all}
+#jepsen.history.Op{:process :nemesis :type :info :f :final-resume :time 10500000000 :value {"n1" :resumed}}
+HISTORY
+            ;;
+    esac
     mkdir store/latest/n1
     echo 'kv 1: view change, view 1, primary 2, committed 20' >store/latest/n1/server.log
 fi
@@ -144,7 +177,7 @@ expect 'time limit must be positive seconds' 2 none 0 'invalid time limit'
 expect 'fault-free cannot be marked' 2 'none example-problem' 60 'fault-free run cannot be marked'
 test ! -s "$CALLS"
 
-EVIDENCE=1 expect 'time-correlated evidence from the history' 0 'partition,pause' 60 'pause active 2.100s to 10.000s'
+EVIDENCE=timed expect 'time-correlated evidence from the history' 0 'partition,pause' 60 'pause active 2.100s to 10.000s'
 grep -Fq 'partition active 1.100s to 9.000s' "$work/output"
 grep -Fq 'completed while active: :ok=0 :fail=0 :info=1' "$work/output"
 grep -Fq 'client 0 :info 3.000s to 8.000s (5.000s)' "$work/output"
@@ -153,7 +186,23 @@ grep -Fq 'view-change entries (untimed)' "$work/output"
 
 # CI creates one batch directory per input list, and a distinct result for each
 # of these last two real commands even though their run names and start times match.
-EVIDENCE=1 expect 'separate results for identical runs' 0 'partition,pause
+EVIDENCE=timed expect 'separate results for identical runs' 0 'partition,pause
 partition,pause' 60 'Run 2:'
 results=$(find tests/jepsen/store -name results.edn | wc -l)
 test "$results" -eq 11
+
+EVIDENCE=final expect 'windows end at final repair invocation' 0 'partition,pause' 60 'partition active 1.100s to 9.000s'
+grep -Fq 'partition :final-stop-partition confirmed at 9.500s' "$work/output"
+grep -Fq 'pause active 2.100s to 10.000s' "$work/output"
+grep -Fq 'pause :final-resume confirmed at 10.500s' "$work/output"
+test "$(grep -Fc 'completed while active: :ok=0 :fail=0 :info=1' "$work/output")" -eq 1
+test "$(grep -Fc 'completed while active: :ok=1 :fail=0 :info=1' "$work/output")" -eq 1
+
+EVIDENCE=unconfirmed INNER=1 expect 'failed and missing final completions are unconfirmed' 1 'partition,pause' 60 'partition :final-stop-partition at 9.000s; unsuccessful'
+grep -Fq 'pause :final-resume at 10.000s; no completion' "$work/output"
+test "$(grep -Fc 'incomplete (no confirmed stop)' "$work/output")" -eq 2
+if grep -Eq ' confirmed at |completed while active:' "$work/output"; then exit 1; fi
+
+EVIDENCE=partial INNER=1 expect 'partial final resume is unconfirmed' 1 pause 60 'pause :final-resume at 10.000s; unsuccessful'
+grep -Fq 'pause active from 2.100s; incomplete (no confirmed stop)' "$work/output"
+if grep -Eq ' confirmed at |completed while active:' "$work/output"; then exit 1; fi
