@@ -22,6 +22,7 @@ under `docs/`. [AGENTS.md](AGENTS.md) holds the rules for all work.
 | [docs/design/testing.md](docs/design/testing.md) | the test layers, what each proves and leaves unproved, and the validation matrix |
 | [docs/design/harnesses.md](docs/design/harnesses.md) | the oracles the tests check, and the harnesses in `tests/lib/` |
 | `docs/design/decisions/`, `docs/design/open/` | one record for each decision and each open problem |
+| [docs/papers.md](docs/papers.md) | the papers vsr builds on, where to download them, and where vsr differs |
 
 ## Principles
 

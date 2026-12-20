@@ -647,6 +647,8 @@ EXTRA_DIST = \
   examples/README.md examples/kv-loopback \
   AGENTS.md CLAUDE.md CODING.md DESIGN.md tools/docs docs/design
 
+EXTRA_DIST += docs/papers.md
+
 # Ask Clang for matching tools, including Debian's versioned installations.
 # Override with e.g. make format-check CLANG_FORMAT=clang-format-18.
 CLANG_FORMAT = $(shell $(CC) -print-prog-name=clang-format)
