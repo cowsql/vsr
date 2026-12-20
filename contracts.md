@@ -108,7 +108,20 @@ struct vsr_restart_answer {
 ```
 
 `message.view` is the sender's view. `state` describes a retained revision of the sender's
-store. If that is partial, its `log_end` is `committed + 1`.
+store. For the restart round a foreign RESTORE marks the offer unfinished until the
+installation record is safe, even when a gap discarded the suffix. Persist `partial` in
+that RESTORE, keep it in subsequent hard states until the installation record clears it, and mark the
+unfinished round offer `partial` with `log_end = committed + 1`. A view hint before
+RESTORE is not a mixed history. This does not change boundary-only epoch offers. Rank
+unfinished round offers by this trusted end, then lower ID. A whole offer wins an equal
+end. See docs/protocol-restart.md for the unresolved longer-mix comparison.
+
+Only whole offers in the whole winner's last normal view contribute their commitments.
+That maximum alone does not certify an intervening installed number that contributed no
+whole answer; see the report case in docs/protocol-restart.md, “What clients see”.
+An unfinished winner carries its own prior report only if its prefix is proved identical
+through the claimed `survived` across the claimed numbers, otherwise `origin = survived = 0`.
+A report of zero need not mean a working commitment of zero (the checkpoint is a floor).
 
 ## 5. Events, replies, reads, status (`include/vsr.h`, `include/vsr-io.h`)
 
