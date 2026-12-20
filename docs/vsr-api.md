@@ -570,15 +570,16 @@ appearing in a lost group. Recent requests can raise it in a healthy group,
 even if their senders have already recovered. Do not start a new group on the
 flag alone.
 
-Check each member's own status against the same committed group. More than
-`f` must need a recovery quorum **at the same time**, not one after another
-during a rolling restart. RECOVERING alone is not that check: an intact
-durable member can be waiting for an epoch handoff. Use the restart and store
-history (see “Initialization”). For example, if more than `f` current members
-lost their required state before any of them started recovering, none can get
-`n - f` replies from the rest. This group won't come back by itself; a new one
-has to be started. For staggered losses, a round may still finish with replies
-sent before a peer lost its state. Status alone cannot rule that out.
+Check the restart and store history for the same committed group (see
+“Initialization”):
+
+- If more than `f` members lost their required state before any of them
+  started recovering (for example, all lost that state in a power outage),
+  the group cannot recover. Start a new group.
+- If restarts were staggered, leave the members running and connected. A
+  member that already counted enough replies can still finish its round, and
+  the others may then recover from it. Neither the flag nor overlapping
+  RECOVERING readings prove the group is lost.
 
 STOP is idempotent, disables deadlines, stops new protocol work, and abandons
 unissued requests. STOP and a fatal failure discard operations not yet emitted
