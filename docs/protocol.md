@@ -508,9 +508,10 @@ become primary before reconstruction. No role change or restart permits
 dropping coverage still promised to the old or new group.
 
 Full members retain an application/client checkpoint and all subsequent needed
-log entries. A witness can trim through position `k` only after `f + 1` full
-members in the responsible configuration advertise retained checkpoints at or
-beyond `k`. They need not advertise the same snapshot ID. CHECKPOINT identifies
+log entries. Only when the current configuration names a witness do full members
+announce their published checkpoints to the group. A witness can trim through
+position `k` only after `f + 1` full members in the responsible configuration
+advertise retained checkpoints at or beyond `k`. They need not advertise the same snapshot ID. CHECKPOINT identifies
 the sender's own retained image; forwarding a remote anchor is not an ownership
 advertisement. Coverage promises are monotonic: replacing an image must preserve
 at least its recoverable prefix. Recovered witnesses reacquire advertisements
