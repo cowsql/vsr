@@ -228,7 +228,7 @@ returns `VSR_AGAIN` with `INPUT_BLOCKED`, unconsumed.
 | `OK` | Request committed and completed; `EXECUTED` set; result and op valid |
 | `NOT_PRIMARY` | A request off the primary, one whose uncommitted entry was discarded, or any request or query on a witness; retry using the advertised primary, if known |
 | `NEW_EPOCH` | Routing epoch differs; use returned membership and retry |
-| `BUSY` | Not NORMAL, an earlier request of the client pending, a reconfiguration in progress, a primary that waits for its disk or its quorum (`waiting`), or one whose view no quorum confirmed within `view_timeout_ns` before a `LIMIT` |
+| `BUSY` | Not NORMAL, an earlier request of the client pending, a reconfiguration in progress, a primary that waits for its disk or its quorum (`STORE`, `LOAD`, `ROOM` or `QUORUM` in `waiting`), or one whose view no quorum confirmed within `view_timeout_ns` before a `LIMIT` |
 | `INVALID` | Same ID with another type or body, RECONFIGURE not targeting routing epoch + 1, or a future CHECK_EPOCH target |
 | `LIMIT` | From the primary, once a quorum has confirmed its view: a new client beyond `CLIENT_ROOM`; also free for an adapter's own rejection |
 | `STALE_REQUEST` | A newer request is known; this request will not execute again |
@@ -545,10 +545,11 @@ obligation; independent adapter readers can delay physical reclamation.
 view, primary, `committed`, `applied` (0 on witnesses), `stored_sequence` (the
 contiguous completed STORE prefix), `durable_sequence` (the completed SYNC
 prefix), `checkpoint_op`, `transition_op` (the epoch boundary),
-`outstanding_ops`, `outstanding_leases`, `waiting` (the `VSR_WAITING_*` causes,
-as `include/vsr.h` defines them, observed for `view_timeout_ns`;
-0 in FAILED, STOPPING, STOPPED and RETIRED; an onset ahead
-is a deadline), `configuration` (borrowed until the next step) and `failure`. `failure` holds the first fatal failure, its triggering
+`outstanding_ops`, `outstanding_leases`, `waiting` (the `VSR_WAITING_*` flags,
+as `include/vsr.h` defines them, set after `view_timeout_ns` of evidence;
+0 before the first TIME and in FAILED, STOPPING, STOPPED and RETIRED;
+an onset ahead is a deadline), `configuration` (borrowed until the next step)
+and `failure`. `failure` holds the first fatal failure, its triggering
 operation and completion status when applicable: `IDENTITY` (store identity or
 mode mismatch), `STORAGE`, `APPLICATION`, `SNAPSHOT`, `EXHAUSTED` (a counter or
 the clock would wrap) or `INVARIANT` (internally inconsistent state, including a
@@ -563,9 +564,11 @@ this member has had evidence that more than `f` distinct current members need
 quorum recovery. It counts its own need and recent RECOVERY requests from
 peers in its epoch, including while it changes view or recovers. With `f = 0`
 its own loss is enough. The flag changes nothing about service and clears when
-the evidence no longer exceeds `f`. Late or repeated requests from members
-that already recovered can raise it in a healthy group. Do not start a new
-group on the flag alone.
+the evidence no longer exceeds `f`, including when peer observations age out.
+Silence alone doesn't count, and silence can also keep this warning from
+appearing in a lost group. Recent requests can raise it in a healthy group,
+even if their senders have already recovered. Do not start a new group on the
+flag alone.
 
 Check the restart and store history for the same committed group (see
 “Initialization”):

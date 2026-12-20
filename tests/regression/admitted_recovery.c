@@ -36,9 +36,10 @@
  *   that it runs while epoch 2 starts.
  * - faultless primary loses a primary after a proposal reaches only one backup.
  *   Learning the epoch from the other backup must not let it lead again.
+ *   It reports suspected group loss in the epoch it cannot recover in.
  * - faultless prefix restarts a backup with a saved partial installation after
  *   losing its disk. The prefix extends past the boundary but is not recovery.
- *   A legacy NORMAL record with debt cannot restore voting either.
+ *   Both it and a legacy NORMAL record with debt must recover, and report.
  * - fresh admits learners that owe nothing, as the whole next group: a donor is
  *   enough for them.
  * - settled crashes a replica as soon as the record that ends its quorum
@@ -607,10 +608,12 @@ static void faultless_primary(enum mode mode)
     lose_state(P);
     run(40, bit(P));
     CHECK(status(P).epoch == 1 && status(P).state == VSR_STATE_RECOVERING);
+    CHECK((status(P).waiting & VSR_WAITING_RECOVERIES) == 0);
     write_text(P, 61, "different command");
     link(P, L, DELIVER);
     run(40, bit(P));
     CHECK(status(P).state == VSR_STATE_RECOVERING);
+    CHECK((status(P).waiting & VSR_WAITING_RECOVERIES) != 0);
     CHECK(!answered(P, 61) && stored(P, pending) == NULL);
     CHECK(status(P).committed <= boundary);
     CHECK(status(N).committed == boundary && status(L).committed == boundary);
@@ -666,6 +669,10 @@ static void faultless_prefix(enum mode mode, bool legacy_normal)
     restart(N);
     run(40, bit(N));
     CHECK(status(N).epoch == 1 && status(N).state == VSR_STATE_RECOVERING);
+    CHECK((status(N).waiting & VSR_WAITING_RECOVERIES) == 0);
+    run(20, bit(N));
+    CHECK(status(N).epoch == 1 && status(N).state == VSR_STATE_RECOVERING);
+    CHECK((status(N).waiting & VSR_WAITING_RECOVERIES) != 0);
     CHECK(status(N).configuration->phase ==
           (legacy_normal ? VSR_EPOCH_STEADY : VSR_EPOCH_TRANSFERRING));
     CHECK(status(N).committed == last - 1 && stored(N, last) == NULL);

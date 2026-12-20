@@ -13,6 +13,11 @@ becoming stable. Each is cleared as soon as its cause is gone. While its cause
 holds and the flag isn't set, its onset is a deadline
 (decisions/deadline-means-work).
 
+RECOVERIES uses the same onset threshold, but is a warning rather than a
+wait. Its cause is evidence of more than `f` current members needing quorum
+recovery ([recovery.md](../core/recovery.md) "Suspected group loss").
+It never changes which work the replica does.
+
 Why `view_timeout_ns`: it is what a group already waits before it gives up on
 a silent primary, so a replica that waits for its disk says so about when a
 crashed one would be replaced, and a disk that is slow for less than that

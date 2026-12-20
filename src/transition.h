@@ -13,6 +13,8 @@ bool vsr_transition_poll(struct vsr *v);
 void vsr_transition_complete(struct vsr *v, struct vsr_operation *operation,
                              const struct vsr_event *event, uint32_t lease);
 uint64_t vsr_transition_deadline(const struct vsr *v);
+/* Update the report-only recovery observations and their next deadline. */
+bool vsr_transition_waiting_recoveries(struct vsr *v);
 void vsr_transition_stop(struct vsr *v);
 bool vsr_transition_boot_loaded(struct vsr *v,
                                 const struct vsr_recovered *recovered,

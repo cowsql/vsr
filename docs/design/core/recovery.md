@@ -1,8 +1,8 @@
 # Quorum recovery and boot restore
 
 Covers: nothing; [transition.md](transition.md) covers the module's files and links this doc.
-Contract: `include/vsr.h`; docs/protocol.md "Restart and persistence", "Messages from before a crash", "Epoch handoff and witnesses"
-Tests: `tests/integration/view_change_edges.c`, `tests/integration/full_log.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/admitted_recovery.c`, `tests/regression/seeded_recovery.c`, `tests/regression/witness_recovery.c`, `tests/regression/promoted_witness.c`, `tests/regression/restart_without_refill.c`, `tests/regression/recovery_below_view.c`, `tests/regression/restart_seed.c`
+Contract: `include/vsr.h`; docs/protocol.md "Restart and persistence", "Messages from before a crash", "Epoch handoff and witnesses"; docs/vsr-api.md "Application operations and failures"
+Tests: `tests/integration/view_change_edges.c`, `tests/integration/full_log.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/admitted_recovery.c`, `tests/regression/seeded_recovery.c`, `tests/regression/witness_recovery.c`, `tests/regression/promoted_witness.c`, `tests/regression/restart_without_refill.c`, `tests/regression/recovery_below_view.c`, `tests/regression/restart_seed.c`, `tests/regression/waiting_status.c`
 
 ## Purpose
 
@@ -95,6 +95,34 @@ the next epoch, and the recovery starts again there. A full member can't get pas
 the phase before that notification anyway. A witness's replay waits for none, so the
 rule is what holds it.
 
+### Suspected group loss
+
+`VSR_WAITING_RECOVERIES` is a local warning, never an input to quorum,
+recovery, or service decisions. A current member counts itself only while
+running a quorum recovery it still owes. Durable epoch fences, learners,
+and membership known only through a later seed are not quorum recoveries.
+It counts each other current member once, from accepted RECOVERY requests
+for its cluster and epoch, regardless of view and without requiring that
+it can answer the request.
+
+A request is evidence for `2 * retry_ns` of the receiving member after
+receipt on its clock, leaving one retry interval of slack even when
+`retry_ns > view_timeout_ns`.
+Requests before the first TIME count from that TIME. A retry or duplicate
+refreshes its sender's observation. Silence is not evidence of loss, and
+other messages don't cancel an observation. Old requests may overlap after a
+peer has finished recovery, so even a healthy group can report.
+
+`vsr_transition_waiting_recoveries` expires observations before counting.
+Above `f` continuously for `view_timeout_ns` sets the bit; refresh does not
+move the onset while the count stays above `f`. A TIME at or beyond an
+expiration that breaks the threshold ends that interval before another
+message can refresh it. The next expiration while above `f` and the pending onset are
+deadlines, including when traffic stops; dates beyond the clock are not
+armed. A change of epoch or process restart forgets this evidence, but an
+ordinary round reset does not. The bit is off before TIME and in terminal
+states. See the API contract for how to confirm actual group loss.
+
 ### Learners
 
 A learner can owe a quorum recovery but cannot run one while the current group
@@ -176,6 +204,13 @@ has the module's other tests.
   learner that loses its state while warming can replace a dead member but
   cannot vote with fewer than `q` answers, even after catching up to the old
   group. The new group reaches STEADY and retains its acknowledged writes.
+  The two `f = 0` safety histories also require the warning in epoch 1.
+- `waiting_status`: a singleton and two concurrent state losses report;
+  one loss, rolling recovery with prompt delivery, and partition silence
+  do not. Real late requests can warn while a new write commits. The
+  scripts also check deduplication, view and epoch changes, expiry and
+  deadlines, and distinguish boot into a quorum recovery from discovery
+  and an intact durable fence.
 - `view_change_edges` (invariant 8): primary and backup ignore a RECOVERY from
   outside their group, and still answer a member's RECOVERY.
 - `seeded_recovery`: a member without a store whose seed names it.
