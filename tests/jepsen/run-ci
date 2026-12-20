@@ -1,0 +1,128 @@
+#!/bin/sh
+# Run one CI plan from the repository root. The remaining arguments are the
+# cluster command and any prefix, such as sudo, chosen by the workflow.
+set -eu
+
+if [ "$#" -lt 3 ]; then
+    echo "usage: $0 RUNS SECONDS CLUSTER [ARG ...]" >&2
+    exit 2
+fi
+runs=$(printf '%s' "$1") # Ignore the trailing newline of a YAML block scalar.
+limit=$2
+shift 2
+case $limit in
+    '' | 0* | *[!0-9]*) echo "invalid time limit: $limit" >&2; exit 2 ;;
+esac
+
+# Validate the entire plan before starting anything, including lines later in
+# the list. Never turn a plan line into shell code or arbitrary CLI arguments.
+while read -r faults record extra; do
+    case $faults in
+        none | partition | pause | partition,pause) ;;
+        *) echo "invalid run line: $faults $record $extra" >&2; exit 2 ;;
+    esac
+    if [ -n "$extra" ]; then
+        echo "invalid run line: $faults $record $extra" >&2
+        exit 2
+    fi
+    case $record in
+        '') continue ;;
+        *[!a-z0-9-]*) echo "invalid open-record slug: $record" >&2; exit 2 ;;
+    esac
+    if [ "$faults" = none ]; then
+        echo 'a fault-free run cannot be marked' >&2
+        exit 2
+    fi
+    if [ ! -f "docs/design/open/$record.md" ]; then
+        echo "not an open record: $record" >&2
+        exit 2
+    fi
+done <<EOF
+$runs
+EOF
+
+repo=$(pwd -P)
+jepsen=$repo/tests/jepsen
+java=$(command -v java)
+classpath=$(cd "$jepsen" && lein classpath)
+mkdir -p "$jepsen/store"
+batch=$(mktemp -d "$jepsen/store/ci.XXXXXX")
+
+run_one() {
+    dir=$batch/$i
+    mkdir "$dir" || return 1
+    # The receipt is empty and owned by the runner until this cluster's
+    # command writes it; even when running with sudo it stays readable.
+    : >"$dir/verdict" || return 1
+    printf 'Run %s: %s (%ss time limit); %s\n' "$i" "$faults" "$limit" "${dir#"$repo/"}"
+    set -- "$@" sh -eu -c "$inner" sh "$dir" \
+        "$java" -Djava.awt.headless=true -Dclojure.compile.path=/dev/shm/classes -cp "$classpath" \
+        clojure.main -m vsr.kv test --kv "$repo/build/examples/kv" --time-limit "$limit"
+    if [ "$faults" != none ]; then
+        set -- "$@" --nemesis "$faults"
+    fi
+    started=$(date +%s) || return 1
+    status=0
+    "$@" || status=$?
+    ended=$(date +%s) || return 1
+    printf 'Run %s: cluster command exited %s after %ss\n' "$i" "$status" "$((ended - started))"
+    # The inner command returns 0 after writing the receipt. Any nonzero
+    # cluster status is fatal, even if the command got as far as a receipt.
+    [ "$status" -eq 0 ] || return 1
+    verdict=$(cat "$dir/verdict") || return 1
+    case $verdict in
+        0 | 1 | 2) ;;
+        *) printf 'Run %s: no checker status in its receipt\n' "$i" >&2; return 1 ;;
+    esac
+    # A JVM launch/compile error can also exit 1. Require a matching checker
+    # verdict in this run's own store and report its evidence before deciding.
+    "$java" -cp "$classpath" clojure.main "$jepsen/ci-report.clj" \
+        "$dir/store/latest" "$verdict" "$faults" || return 1
+    if [ -z "$record" ]; then
+        if [ "$verdict" -ne 0 ]; then
+            printf 'Run %s: strict checker status %s\n' "$i" "$verdict" >&2
+            return 1
+        fi
+        return 0
+    fi
+    if [ "$verdict" -eq 0 ]; then
+        result='marked run passed'
+    else
+        result="tolerated checker status $verdict"
+    fi
+    line="Run $i ($faults): $result — docs/design/open/$record.md"
+    printf '%s\n' "$line"
+    if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+        printf -- '- %s\n' "$line" >>"$GITHUB_STEP_SUMMARY" || return 1
+    fi
+}
+
+# This script, and only this script, conveys the JVM's exit through a receipt
+# rather than the cluster's process status. A fresh cwd prevents Jepsen's
+# store/latest from ever referring to an earlier run.
+# shellcheck disable=SC2016 # the inner shell expands its own arguments
+inner='
+    cd "$1"
+    shift
+    status=0
+    "$@" || status=$?
+    case $status in
+        0 | 1 | 2) ;;
+        *) exit "$status" ;;
+    esac
+    if [ ! -s store/latest/results.edn ]; then
+        echo "no fresh results.edn for JVM status $status" >&2
+        exit 3
+    fi
+    printf "%s\n" "$status" >verdict
+'
+
+i=0
+failed=0
+while read -r faults record; do
+    i=$((i + 1))
+    run_one "$@" || failed=1
+done <<EOF
+$runs
+EOF
+exit "$failed"
