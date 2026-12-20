@@ -1,14 +1,14 @@
-# Caller bytes in lent pool slabs send from fixed buffers, other caller memory without registration, and pool slabs are lent to the caller
+# Lent slabs qualify large sends for fixed buffers; other caller memory needs no registration
 
 Governs: `src/io/pool.c`, `src/io/pool.h`, `src/io/link.c`, `include/vsr-io.h`
 Formerly: 29
 
 The only memory the engine sends from fixed buffers is the pool, its one
-registered region. A send whose vectors all lie in the pool, caller bytes
-in a lent slab included, is zero-copy on fixed buffers. A send from any
-other caller memory needs no registration: it is zero-copy at or above
-`zero_copy_bytes` and a plain send below it. A link whose zero-copy the
-socket refused sends plain (decisions/send-flag-rule).
+registered region. Below `zero_copy_bytes` total, even a send entirely
+from lent slabs goes plain. At or above it a send is zero-copy, with fixed
+buffers only if every vector lies in the pool. Other caller memory needs
+no registration. A link whose zero-copy the socket refused always sends
+plain (decisions/send-flag-rule).
 
 Pool slabs are lendable to the caller: `vsr_io_slab_acquire` lends one,
 whose bytes the caller may fill and send from the registered region, and

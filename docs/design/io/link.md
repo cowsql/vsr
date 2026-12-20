@@ -373,9 +373,11 @@ At each prepare, for a link with nothing in flight and a free entry:
    ring's room, and a message continues in the next build. A message's
    `end` is assigned when its encoding starts. A vector contiguous in
    memory with the previous one merges into it.
-2. A non-empty build goes out as one vectored `SEND`, its flags chosen by
-   decisions/send-flag-rule, on a SEND slot expecting two completions for
-   a zero-copy send and one otherwise. The entry records its stream range
+2. A non-empty build goes out as one vectored `SEND`. Below
+   `zero_copy_bytes` total, or once the socket has refused zero-copy, it
+   goes plain and the slot expects one result. Otherwise it goes zero-copy
+   and the slot expects a result and a NOTIF; only an all-pool zero-copy
+   send uses `FIXED_BUFFER` (decisions/send-flag-rule). The entry records its stream range
    (`begin`, `end`) and its ring range (`header_begin`, `header_end`).
 3. At the result:
    - `-EOPNOTSUPP` with `MORE` on a zero-copy send sets `plain_sends`
@@ -534,7 +536,7 @@ links and orphaned accepted descriptors as well as their slots
 - **Executor ([uring.md](uring.md)).** The records the module emits:
   `SOCKET`, `BIND`, `LISTEN`, single-shot `ACCEPT`, `CONNECT`, `RECV`
   (multishot with `BUFFER_SELECT`, or plain for the preamble), vectored
-  `SEND` with `ZERO_COPY` and `FIXED_BUFFER` and their NOTIFs,
+  `SEND` (plain or zero-copy, fixed or nonfixed for zero-copy),
   `FILES_UPDATE`, `SETSOCKOPT`, `SHUTDOWN`, `CANCEL` and `CLOSE`. The
   simulation ([sim.md](../sim.md)) refuses a zero-copy send on `AF_UNIX`
   as the kernel does.
