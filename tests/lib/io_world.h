@@ -512,6 +512,11 @@ void iow_open_sim(uint32_t nodes, uint64_t seed,
 void iow_open_sim_sized(uint32_t nodes, uint64_t seed,
                         const struct vsr_sim_faults *faults,
                         uint32_t block_bytes);
+/* As iow_open_sim_sized, with a caller-selected TCP delayed ACK interval
+ * (0 takes the simulator default of 40 ms rather than the harness's 1 ns). */
+void iow_open_sim_with_ack(uint32_t nodes, uint64_t seed,
+                           const struct vsr_sim_faults *faults,
+                           uint32_t block_bytes, uint64_t delayed_ack_ns);
 bool iow_open_uring(uint32_t nodes, uint64_t seed);
 void iow_close(void);
 /* The slots of the smallest log that an attach takes, at the world's limits

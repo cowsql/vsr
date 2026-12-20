@@ -83,7 +83,7 @@ REGRESSION_TESTS = tests/regression/trim_resend \
   tests/regression/check_epoch_in_handoff \
   tests/regression/dead_backup_apply \
   tests/regression/held_store_deadline tests/regression/compare_load_order \
-  tests/regression/completion_priority \
+  tests/regression/completion_priority tests/regression/kv_small_replies \
   tests/regression/late_vote tests/regression/recovery_before_boundary \
   tests/regression/admitted_recovery tests/regression/witness_recovery \
   tests/regression/handoff_refuses_discovery \
@@ -522,6 +522,10 @@ tests_regression_compare_load_order_LDADD = $(LIBVSR)
 tests_regression_completion_priority_SOURCES = \
   tests/regression/completion_priority.c $(IO_WORLD)
 tests_regression_completion_priority_LDADD = $(LIBVSR)
+tests_regression_kv_small_replies_SOURCES = \
+  tests/regression/kv_small_replies.c $(IO_WORLD) \
+  tests/lib/kv_application.c tests/lib/kv_application.h
+tests_regression_kv_small_replies_LDADD = $(LIBVSR)
 tests_regression_api_init_out_SOURCES = tests/regression/api_init_out.c
 tests_regression_api_init_out_LDADD = $(LIBVSR)
 CLUSTER_SCENARIO = tests/fuzzy/scenario.c tests/fuzzy/scenario.h \

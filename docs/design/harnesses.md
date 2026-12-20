@@ -348,11 +348,14 @@ clusters, 4096 reply records and eight streams per node and role.
 - *Backends.* `IOW_SIM` puts every node on one simulated world
   ([sim.md](sim.md)), with virtual time and the world's network, disk and
   clock faults, and 512-byte blocks, or blocks of any power of two up to
-  4096 bytes with `iow_open_sim_sized`. The simulated fixture uses a 1 ns
+  4096 bytes with `iow_open_sim_sized`. The fixture ordinarily uses a 1 ns
   delayed ACK: the ACK is a distinct event, but its delay does not consume
-  the engine tests' short virtual deadlines. `tests/unit/sim_world.c`
-  checks the simulation's default of 40 ms. `IOW_URING` gives each node
-  its own ring in this thread, abstract `AF_UNIX` addresses, stores with
+  the engine tests' short virtual deadlines. `iow_open_sim_with_ack` lets a
+  test choose the interval; `tests/regression/kv_small_replies.c` uses 40 ms
+  to check consecutive small requests against kv's 50 ms heartbeat.
+  `tests/unit/sim_world.c` checks the simulation's default of 40 ms.
+  `IOW_URING` gives each node its own ring in this thread, abstract
+  `AF_UNIX` addresses, stores with
   4096-byte blocks and O_DIRECT in a temporary directory `iow.<pid>.XXXXXX`
   of the working directory, which `iow_close` removes, and real time.
 - *Driver stack*, from the caller down: `pure_executor`, armed around
