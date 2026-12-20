@@ -48,7 +48,7 @@ are stable across membership changes and independent of transport addresses.
 | Start mode | Seed and store | Startup behavior |
 | --- | --- | --- |
 | `NEW` | Common epoch-0 membership containing this replica; empty store | Establish the agreed genesis state and initialize storage |
-| `RECOVER` | A seed that names a current member; matching local store if available | Restore local state and perform quorum recovery when required; a replica absent from its group resumes warm-up |
+| `RECOVER` | A seed that names a current member; matching local store if available | Restore local state and perform quorum recovery when required; a learner resumes warm-up and a removed donor resumes or finishes handoff |
 | `JOIN` | Known membership excluding this replica, which never voted in any group; empty store | Warm as `join_role` without voting; await logged admission |
 
 The first step starts asynchronous `LOAD_RECOVERY`. `NOT_FOUND` means no
@@ -58,8 +58,9 @@ mode on `VSR_IO_REFUSED`: a store that the adapter's options don't fit.
 Corruption latches `VSR_FAILURE_STORAGE`. Under `RECOVER` an adapter may take a
 damaged store out of use and complete the load `NOT_FOUND`; once the load has
 completed, it never swaps the store. Under `RECOVER` an absent store requires
-quorum recovery, never automatic bootstrap. Stale but internally valid state in
-replicated mode is only a recovery hint. The persisted hard-state role records
+quorum recovery, never automatic bootstrap. An intact replicated-mode store
+keeps the installation fences that tell the core where the replica may have
+voted, even if ordinary writes did not survive. The persisted hard-state role records
 whether application state is being maintained; it does not grant a vote to a
 replica absent from the membership. A restarted learner resumes nonvoting
 warm-up in that role. When no store survives (replicated mode, or a durable
@@ -82,24 +83,26 @@ again with its store and such a seed.
 A replica that may have voted in any group restarts with `RECOVER`, whatever
 its seed, and never with `JOIN`. `JOIN` states that the replica never voted.
 The core believes it, and a false `JOIN` can lose a write that a client was told
-is OK. `RECOVER` without durable state states nothing, so the replica owes a
-quorum recovery: in the first group that names it and has `f > 0`, it ordinarily votes only
-after `q` other members have answered it. See the [later-number exception](protocol-restart.md#members-that-join-a-later-number). Without durable state means an empty
-store, or any store under `VSR_REPLICATED`. The hard state's `recovery_owed`
-carries the debt across restarts: `VSR_OWED_STORE` for a missing or set-aside
-store, `VSR_OWED_RESTART` for an intact replicated-mode restart, and
-`VSR_OWED_NONE` when nothing is owed. Reopening a store doesn't turn an
-outstanding lost-store debt into an intact-store debt. A learner restarted
-during warm-up owes a recovery too, even if no RECONFIGURE ever named it,
-because the core can't tell. It settles the
-debt by itself while it warms up, once `q` members of the group it follows have
-answered it and their history shows no RECONFIGURE that ends their epoch
-(docs/protocol.md "Restart and persistence").
+is OK. `RECOVER` with a missing or set-aside store owes quorum recovery. In
+an epoch that names the replica and has `f > 0`, it ordinarily votes only
+after recovery from `q` other members, unless it has already settled the debt
+as a learner. See the [later-number exception](protocol-restart.md#members-that-join-a-later-number).
+The hard state's `recovery_owed` records `VSR_OWED_STORE` until this debt is
+paid, even across epochs and restarts that find an intact store.
+
+With `VSR_REPLICATED` and no lost-store debt, a restart with an intact store
+owes `VSR_OWED_RESTART` only in the stored epoch, and only if the stored
+current group names the replica and the phase is INSTALLED or STEADY. In
+TRANSFERRING, or outside the current group, it can resume without new debt.
+The restart debt does not carry to a later epoch. `VSR_OWED_NONE` means no
+debt. A learner that still owes recovery can settle it while warming up:
+`q` members of the group it follows must answer with a history that has no
+RECONFIGURE ending their epoch (docs/protocol.md "Restart and persistence").
 
 A RECONFIGURE that names more than `f` replicas owing a quorum recovery, with
 `f` of the new group, never finishes its handoff, and by then the old group takes
 no more writes. Nothing in the core refuses it. Count a learner that restarted
-without durable state among them until it has settled. The status doesn't show that.
+without a usable store among them until it has settled. The status doesn't show that.
 A learner has settled once it has been `WARMING` in the group's epoch, with phase
 `STEADY`, for a few heartbeats while `q` members of the group were `NORMAL`, the
 primary among them, and no RECONFIGURE was under way. One that never voted in any
@@ -372,8 +375,12 @@ operation pin, not necessarily durable. SYNC success certifies all transactions
 through its argument as crash-durable. For example, STORE(41), STORE(42), and
 SYNC(42) can share physical writes and one flush, but each receives a completion.
 SYNC may be issued before earlier STORE completions; the adapter enforces that
-dependency. The core accounts for out-of-order completions before advancing its
-readable and durable prefixes.
+dependency. Accept SYNC in both durability modes. In replicated mode most
+transactions need only STORE completion, but the core waits for SYNC at the
+handoff and later-number installation fences in
+[the protocol contract](protocol.md#restart-and-persistence).
+The core accounts for out-of-order completions before advancing its readable
+and durable prefixes.
 
 `ROOM` and `CLIENT_ROOM` report how many entries and new clients the store still
 takes; `include/vsr.h` says how they count. Short of

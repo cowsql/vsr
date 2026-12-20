@@ -44,7 +44,7 @@ src_libvsr_a_SOURCES += src/io/cursor.h src/io/wire.h src/io/codec.h \
 noinst_HEADERS = tests/lib/check.h tests/lib/history.h
 
 UNIT_TESTS = tests/unit/checked tests/unit/objects tests/unit/random tests/unit/memory \
-  tests/unit/validate tests/unit/runtime tests/unit/reads tests/unit/memory_watch
+  tests/unit/validate tests/unit/runtime tests/unit/reads tests/unit/protocol tests/unit/memory_watch
 UNIT_TESTS += tests/unit/descriptors tests/unit/layout tests/unit/inline_members \
   tests/unit/memory_cluster
 UNIT_TESTS += tests/unit/crc32c tests/unit/cursor tests/unit/codec \
@@ -101,7 +101,8 @@ REGRESSION_TESTS = tests/regression/trim_resend \
   tests/regression/recovery_below_view \
   tests/regression/commit_before_start_view \
   tests/regression/seeded_recovery tests/regression/demoted_before_installed \
-  tests/regression/learner_settles tests/regression/restart_join_base
+  tests/regression/learner_settles tests/regression/restart_join_base \
+  tests/regression/full_group_outage
 FUZZY_TESTS = tests/fuzzy/cluster tests/fuzzy/cluster_extended \
   tests/fuzzy/cluster_late_votes tests/fuzzy/cluster_late_membership \
   tests/fuzzy/cluster_room tests/fuzzy/iocluster
@@ -127,6 +128,8 @@ tests_unit_runtime_SOURCES = tests/unit/runtime.c
 tests_unit_runtime_LDADD = $(LIBVSR)
 tests_unit_reads_SOURCES = tests/unit/reads.c
 tests_unit_reads_LDADD = $(LIBVSR)
+tests_unit_protocol_SOURCES = tests/unit/protocol.c
+tests_unit_protocol_LDADD = $(LIBVSR)
 tests_unit_descriptors_SOURCES = tests/unit/descriptors.c
 tests_unit_descriptors_LDADD = $(LIBVSR)
 tests_unit_layout_SOURCES = tests/unit/layout.c
@@ -477,6 +480,11 @@ tests_regression_learner_settles_SOURCES = tests/regression/learner_settles.c \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
 tests_regression_learner_settles_LDADD = $(LIBVSR)
+tests_regression_full_group_outage_SOURCES = \
+  tests/regression/full_group_outage.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_full_group_outage_LDADD = $(LIBVSR)
 tests_regression_learner_follows_SOURCES = tests/regression/learner_follows.c \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h

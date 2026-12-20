@@ -9,7 +9,10 @@ transfer messages `message.number` is the offered last op (`log_end - 1`),
 never the end of the included entry chunk. A bounded portion may accompany
 the offer. A RESTART_ANSWER instead has `message.number = 0` and may offer a
 log state without entries; a partial offer in that answer must end at
-`committed + 1`. This does not shorten ordinary transfer offers.
+`committed + 1`. An INSTALLED replica in quorum recovery may make a partial
+transfer offer for epoch installation only: its commitment is the boundary,
+its `log_end` is `committed + 1`, and its last normal view is the epoch's
+initial view. Complete offers use the store's retained log end.
 The incarnation qualifies the revision, including when a store is reopened with
 the same sequence numbers. Revision zero is reserved for discovery requests.
 
@@ -29,7 +32,8 @@ can no longer admit when it arrives is refetched, smaller, on its retry timer.
 A nonempty range
 must return at least one entry on success; an empty range returns `next=first=end`. Discovery
 has no entries. STATE_UNAVAILABLE also obeys the byte limit. Responding to a
-fetch never changes the source revision's commitment or epoch metadata.
+fetch does not mutate the source store. A partial boundary offer describes
+only the prefix it is willing to serve from the named revision.
 
 Unknown/expired revisions or unavailable ranges produce STATE_UNAVAILABLE with
 the echoed nonce and first, `next=first`, and a current offer without chunk data.
@@ -71,8 +75,10 @@ and learners, and what a demoted full member keeps until then, is in
 docs/protocol.md "Epoch handoff and witnesses". The epoch metadata remains
 after handoff so a restart can recover the configuration and removal boundary.
 
-The order is SNAPSHOT_SYNC, STORE publication/restoration, in durable mode SYNC
-of that store revision, then dependent trimming or participation. Delete a
+The order is SNAPSHOT_SYNC, STORE publication/restoration, then dependent
+trimming or participation once the store revision is safe. That requires
+SYNC in durable mode or when the replicated-mode safe prefix is blocked by
+a handoff flush. Delete a
 dropped snapshot only once the DROP's `sequence` is on media: an earlier
 revision that a crash brings back may still name it. A host whose disk is full
 or fails for now completes SNAPSHOT_SYNC with `VSR_IO_RETRY`: that snapshot is

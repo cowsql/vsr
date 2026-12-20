@@ -8,12 +8,12 @@ Tests: `tests/integration/view_change_edges.c`, `tests/integration/full_log.c`, 
 
 This doc says how the transition module brings a restarted replica back:
 
-- quorum recovery, after state loss or a replicated-mode restart, which asks
-  the other members for the group's history;
+- quorum recovery, after state loss or a replicated-mode restart of an
+  installed member, which asks the other members for the group's history;
 - the round in which a learner settles the recovery it owes, which asks the same of
   a group that doesn't name it;
-- boot restore, which brings a durable restart back to the state its hard
-  state records.
+- boot restore, which resumes the protocol state of an intact store when
+  the replica does not need quorum recovery.
 
 [transition.md](transition.md) holds the rest of the module: its numbered
 invariants, its state and how it is driven, the other rounds, the stored and
@@ -104,10 +104,12 @@ the later number.
 
 If the recovered history shows that boundary committed, the replay phase waits
 without starting another round: it stores no NORMAL record and keeps
-`recovery_owed`. Commit notification reaches the entry, the epoch module enters
-the next epoch, and the recovery starts again there. A full member can't get past
-the phase before that notification anyway. A witness's replay waits for none, so the
-rule is what holds it.
+`recovery_owed`. When commit notification reaches the entry, the epoch
+module enters the next epoch. Transition clears `VSR_OWED_RESTART` there;
+`VSR_OWED_STORE` still requires quorum recovery if the new group names the
+replica and tolerates a fault. A full member can't get past the phase before
+commit notification anyway. A witness's replay waits for none, so this rule
+holds it.
 
 ### Settling a learner's debt
 
@@ -145,17 +147,26 @@ differs from a recovery in this:
    fails the replica. It starts an INSTALL on a full member unless the view
    is in a later restart number than the last normal view.
 2. RETIRED stays RETIRED, with replay off, whatever its phase.
-3. It takes `recovery_owed` from the record. Under replicated durability
-   it replaces `VSR_OWED_NONE` with `VSR_OWED_RESTART`, not an existing debt.
+3. It takes `recovery_owed` from the record. Under replicated durability,
+   it preserves `VSR_OWED_STORE`. Otherwise it sets `VSR_OWED_RESTART` only
+   when the current membership names the replica and the stored phase is
+   INSTALLED or STEADY, and clears the debt in all other cases. An intact
+   store cannot forget the flushed installation required to vote in a
+   later epoch (decisions/few-records-are-flushed).
 4. A view in a later restart number than the last normal view resumes
    discovery, recovery or the TRANSFERRING epoch path without local replay
-   of the staged base. Otherwise, a learner in a STEADY epoch starts a warm-up; a learner in an unfinished
-   installation restores toward TRANSITIONING. Either keeps what step 3 set, until
-   it settles.
+   of the staged base. Otherwise, a learner in a STEADY epoch starts a
+   warm-up; a learner in an unfinished installation restores toward
+   TRANSITIONING. Either keeps what step 3 set, until it settles.
    This comes before step 5 because a learner's WARMING state is recorded as
    a RECOVERING hard state (`vsr_protocol_hard`).
-5. Replicated durability, or a RECOVERING record, starts quorum recovery.
-6. Otherwise boot restore runs toward the recorded state, with replay on.
+5. A current member with recovery debt starts quorum recovery in replicated
+   mode. In durable mode a current member resumes a RECOVERING record, but
+   can restore a faultless NORMAL record that still owes a lost-store debt
+   in later epochs. A durable old-epoch fence resumes RECOVERING until the
+   new epoch is learned; that epoch clears the restart debt.
+6. Otherwise boot restore runs with replay on, toward the recorded state
+   for a current member or TRANSITIONING for a removed donor.
 
 `vsr_transition_boot_missing` runs when there is no store and marks the
 identity and hard state for writing. A RECOVER start sets `VSR_OWED_STORE`;
@@ -204,7 +215,9 @@ has the module's other tests.
 - `learner_settles` (invariant 8 too): a learner settles its debt with `q` answers
   from one view, the primary's among them, and a history without a RECONFIGURE, and
   with nothing less; it follows the group meanwhile, stores only the record that ends
-  the debt, owes until that is durable, and shares the members' one slot.
+  the debt, owes until that record survives a crash, and shares the members'
+  one slot. Restarting an intact replicated-mode learner introduces no debt
+  and preserves any lost-store debt already recorded.
 - `seeded_recovery`: a member without a store whose seed names it.
 - `witness_recovery`: a witness that lost its state waits for `f + 1` full members
   to hold the prefix, whatever role it restarts with, and no longer; a full member

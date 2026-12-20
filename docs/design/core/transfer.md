@@ -48,8 +48,8 @@ epoch (`ROUND_EPOCH`).
   outstanding, as NEW_STATE from the asked peer, with the discovery nonce,
   no entries, `first = next = 0`, a compatible offer whose view is the
   message's view, and a committed position at or above the floor. Outside an
-  epoch round the offer's last normal view must be the message's view too, so
-  a sender that isn't NORMAL is refused. A reply from a lower view is dropped.
+  epoch round the offer must not be partial and its last normal view must be
+  the message's view too. A reply from a lower view is dropped.
   It sets the view and primary and, except in a warm-up round, whose peers are
   chosen among full members, needs the reply to come from that primary. It
   then selects the offer and, outside a warm-up, marks the hard state dirty so
@@ -60,8 +60,9 @@ epoch (`ROUND_EPOCH`).
   ([decisions/handoff-takes-any-donors-history](../decisions/handoff-takes-any-donors-history.md)).
   The view it would stand in is the offer's last normal view, and only an offer
   with a lower one than its own view is dropped. It leaves its own view, which
-  is the epoch's initial view, until it has the whole history (see "State
-  transfer").
+  is the epoch's initial view, until it has the whole offered history (see
+  "State transfer"). For a partial boundary offer this keeps it in the
+  initial view.
 - A witness that the epoch makes a full member needs a donor's checkpoint for the
   application's state, and it may have trimmed its own log up to an anchor that this
   donor is behind. It drops an offer whose checkpoint doesn't reach the beginning of
@@ -355,10 +356,16 @@ The fetch server (`receive_fetch`, `server_poll`):
 2. A discovery from a peer that the group names full may make this replica take a
    checkpoint (`vsr_checkpoint_ask`, [checkpoint.md](checkpoint.md) "Capture"). It
    gets the current offer at once all the same, and a later one brings the new
-   checkpoint. A RECOVERING replica makes no offer for a discovery. A range request gets its named revision if live, in the current restart
-   number, and the range lies inside it; otherwise STATE_UNAVAILABLE with the
-   current offer if one is available. If the number changes before a retained
-   response is sent, the server drops that earlier-number response.
+   checkpoint. A replica in quorum recovery can offer only if its view and
+   last normal view name the same restart number, its phase is INSTALLED,
+   and its published checkpoint, if any, is at or below the boundary. It
+   offers a partial history with `committed = boundary`, `log_end = boundary + 1`,
+   and the epoch's initial view in that number as `last_normal_view`. Only
+   eligible epoch discovery accepts this offer. A range request gets its
+   named revision if live, in the current restart number, and the range
+   lies inside it; otherwise the server uses STATE_UNAVAILABLE with a current
+   offer if it can make one. If the number changes before a retained response
+   is sent, the server drops that earlier-number response.
 3. A nonempty range is loaded from the offer's revision, bounded by the
    request's byte limit less the manifest, its entry limit, and the free
    payload budget; the slot waits while less than one command fits. A

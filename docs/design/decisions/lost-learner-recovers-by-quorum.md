@@ -2,14 +2,15 @@
 
 Governs: `src/transition.c`, `src/epochs.c`
 
-A replica that starts with RECOVER and has no store, or one kept under
-`VSR_REPLICATED`, owes a quorum recovery, also when neither its seed nor its
-stored group names it. It warms up as a learner meanwhile, and pays in the
+A replica that starts with RECOVER without a usable store owes quorum recovery
+(`VSR_OWED_STORE`), also when its seed does not name it. It warms up as a learner meanwhile, and pays in the
 first epoch that names it and tolerates a fault, unless a quorum of a group that
 doesn't name it has shown before that it can't have voted later
 (decisions/learner-settles-its-debt). Every hard state records
 whether one is owed (`recovery_owed`). A replica that starts with JOIN owes
-none, and neither does one whose `VSR_DURABLE` store survived and records none.
+none. A learner with an intact store incurs no new debt in either durability
+mode: the installation record a vote would require could not have been lost
+from that store (decisions/few-records-are-flushed).
 
 Why: the seed only says which group the replica knew first. A replica that a
 RECONFIGURE admitted votes in the new group, and after losing its state it
@@ -33,9 +34,8 @@ tells operators how to avoid it.
 
 Rejected:
 
-- Requiring it only when no store is left. Under `VSR_REPLICATED` a power cut
-  loses what wasn't flushed, so a surviving store can be older than the
-  admission.
+- Requiring no debt when a later restart finds a store. A learner can have
+  created that store after losing the one that recorded its admission.
 - Leaving the loss as a known problem: it breaks the one promise the library
   makes, within its failure model.
 - Making every learner that restarts owe one, which needs nothing stored. A group

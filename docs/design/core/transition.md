@@ -66,7 +66,8 @@ the fetch server, and [restart.md](restart.md) the restart of a whole group.
    request's entry and byte limits.
 6. An offer slot is immutable while used: its revision, metadata, epoch and
    checkpoint are copies taken once. Metadata includes `survived`, `origin`
-   and `partial`; it uses the usual retained log end. Its revision is kept
+   and `partial`. A recovering donor's boundary-only offer caps the range
+   it serves from the named revision. That revision is kept
    from RECLAIM (`vsr_transition_min_sequence`), and on a full member its checkpoint
    image stays pinned, until the slot is released. Short of
    `vsr_transition_stop`, a slot with references is never released or
@@ -75,18 +76,22 @@ the fetch server, and [restart.md](restart.md) the restart of a whole group.
 7. An offer is made only from a settled local state: the epoch boundary
    committed, the hard state safe, the checkpoint revision reconciled, and
    `stable_end == written_end == log_end`. The view's restart number must
-   match the last normal view's.
+   match the last normal view's. A full replica cannot offer while a committed
+   RECONFIGURE still awaits notification in the old epoch.
 8. Only a ready NORMAL member answers RECOVERY, a learner's too, and only the
-   primary's response carries an offer. A RECOVERING replica answers no discovery.
+   primary's response carries a complete offer. A RECOVERING replica offers
+   only an INSTALLED boundary prefix, marked partial, for epoch discovery
+   ([transfer.md](transfer.md) "Offers and the fetch server").
 9. Ordinary recovery selects only when `q` other members of the current membership
    have answered in one view, the primary of that view among them, and the
    best offer is that primary's. The view is at or above the replica's
    `last_normal_view`, but may be below its stored view, which it keeps until
    then (decisions/recovery-takes-the-told-view). The replica stays owed a quorum recovery
    (`recovery_owed` is not `VSR_OWED_NONE`) until such a recovery completes,
-   or until it settles the debt as a learner: by the same answers, and a
-   history that holds no RECONFIGURE of
-   the epoch to its end (decisions/learner-settles-its-debt). No recovery completes in an
+   until it enters a later epoch with only restart debt, or until it settles
+   a lost-store debt as a learner: by the same answers, and a history that
+   holds no RECONFIGURE of the epoch to its end
+   (decisions/learner-settles-its-debt). No recovery completes in an
    epoch whose recovered log ends in a RECONFIGURE of that epoch, committed
    or not, within the same restart number. A replica that the current group names as a witness also waits until
    `f + 1` full members hold the offer's checkpoint prefix
@@ -348,9 +353,9 @@ The epoch module drives the handoff (see [epochs.md](epochs.md)). It calls:
   replica with
   nothing stored needs no fence; that call clears the hint.
 - `vsr_transition_epoch_entered`: entering an epoch ends the round
-  (invariant 12), clears the round's timers and highest view, and consumes
-  the fence. The epoch module calls it before installing the new
-  configuration.
+  (invariant 12), clears the round's timers and highest view, consumes
+  the fence, and clears `VSR_OWED_RESTART`, not `VSR_OWED_STORE`. The
+  epoch module calls it before installing the new configuration.
 - `vsr_transition_epoch_recover`: a replica owing a quorum recovery that is
   a member of the learned epoch, with `f > 0` there, restarts recovery in
   that epoch, with the boundary as committed floor and replay off. It drops a

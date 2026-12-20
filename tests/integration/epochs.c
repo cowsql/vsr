@@ -160,6 +160,23 @@ static void disjoint(uint32_t policy)
                {{60, 1}, 1}, 0, VSR_REQUEST_RECONFIGURE, 0, &next},
            30);
     run(cluster);
+    /* A donor that gets promises from two learners can retire while the last
+     * learner still has an outstanding fetch. Let that learner try another
+     * donor; the wire need not settle the handoff entirely at TIME 0. */
+    for (uint64_t now = 1; now <= 100; ++now) {
+        bool steady = true;
+        for (uint32_t i = 0; i < 6; ++i) {
+            struct vsr_status status;
+            vsr_get_status(mem_node_core(nodes[i]), &status);
+            steady &= status.epoch == 1 &&
+                      status.configuration->phase == VSR_EPOCH_STEADY;
+        }
+        if (steady)
+            break;
+        for (uint32_t i = 0; i < 6; ++i)
+            CHECK(mem_node_time(nodes[i], now).consumed == 1);
+        run(cluster);
+    }
     for (uint32_t i = 0; i < 6; ++i) {
         struct vsr_status status;
         vsr_get_status(mem_node_core(nodes[i]), &status);
@@ -188,7 +205,7 @@ static void disjoint(uint32_t policy)
          * not attempt a recovery quorum in a group it no longer belongs to. */
         mem_node_crash(nodes[0]);
         CHECK(mem_node_restart(nodes[0], (struct vsr_id){1, 2}) == VSR_OK);
-        CHECK(mem_node_time(nodes[0], 0).consumed == 1);
+        CHECK(mem_node_time(nodes[0], 101).consumed == 1);
         run(cluster);
         struct vsr_status retired;
         vsr_get_status(mem_node_core(nodes[0]), &retired);

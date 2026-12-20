@@ -109,7 +109,8 @@ The module submits every STORE in the core, through two paths:
   `hard_dirty` and `hard_sequence` alone: the caller sets them itself.
 
 Both record a scoreboard entry: sequence, `append_end`, committed position,
-`clients_through`, retained begin and the restore flag. A STORE completion
+`clients_through`, retained begin, the restore flag and whether the
+transaction must be durable even in replicated mode. A STORE completion
 marks it complete; `advance_transactions` then moves `stored_sequence` over
 the completed prefix, raising `readable_begin` and the stored client
 frontier (`clients_stored`, with `clients_sequence`) from each transaction,
@@ -130,11 +131,15 @@ checkpoint module reconciles `log_begin` and the log cache before reading
 resumes. Full replicas then INSTALL and replay; these working frontiers are
 reported as the new history only once its installation record is safe.
 
-Under `VSR_DURABLE`, `sync_poll` keeps one SYNC outstanding through the
-highest issued sequence. Under `VSR_REPLICATED` no SYNC is issued and the
-stored prefix is the safe one.
+`sync_poll` keeps at most one SYNC outstanding. It targets the highest
+issued sequence under `VSR_DURABLE`, and the latest transaction marked for
+flush under `VSR_REPLICATED`. In the latter mode, `advance_transactions`
+advances the safe prefix through readable transactions, stopping before a
+marked one until `durable_sequence` reaches it. Later STORE completions
+cannot pass that fence, even if they advance `stored_sequence`.
 
-`reclaim_poll` issues RECLAIM up to the lowest of: the safe sequence, the
+`reclaim_poll` issues RECLAIM up to the lowest of: the durable sequence in
+durable mode or the stored sequence in replicated mode, the
 lowest sequence the extension modules still read
 (`vsr_extension_min_sequence`), and the sequence named by any outstanding
 LOAD (other than RECOVERY) or SNAPSHOT_CAPTURE. It issues only when that
@@ -163,10 +168,19 @@ records the transaction as `hard_sequence`. `hard_dirty` stays set while the
 written commitment is below `desired_commit`.
 
 `hard_issued` is a copy of the last record issued, whichever path issued it, or
-of the one the boot recovered. If the clamped record says the same,
-including its restart fields and recovery debt, `store_poll` leaves
-HARD_STATE out and issues no STORE if nothing else is pending; `hard_dirty` clears as if it had been written, and `hard_sequence`
-still names the STORE that carries it. The one exception is a pending
+of the one the boot recovered. Under `VSR_REPLICATED`, `hard_issue` compares
+each newly issued record with this copy. It marks the transaction for flush
+if the new record is the first with its non-genesis epoch's boundary
+committed, enters INSTALLED, raises `promised`, or raises the restart number
+of `last_normal_view` (decisions/few-records-are-flushed). A later-number
+join raises the restart number of `last_normal_view` at installation. The
+restart round that would raise `promised` and allocate the new number does
+not run.
+
+If the clamped record says the same as `hard_issued`, including its restart
+fields and recovery debt, `store_poll` leaves HARD_STATE out and issues no
+STORE if nothing else is pending. `hard_dirty` clears as if it had been
+written, and `hard_sequence` still names the STORE that carries it. The one exception is a pending
 IDENTITY, which always goes with a hard state
 ([decisions/unchanged-hard-state-not-stored](../decisions/unchanged-hard-state-not-stored.md)).
 Readiness (invariant 9 of

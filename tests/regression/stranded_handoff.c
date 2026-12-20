@@ -38,10 +38,10 @@ static struct {
     struct mem_node *nodes[NODES];
     uint64_t now;
     uint64_t client;
-    uint64_t boundary; /* Of epoch 2, once it is known. */
-    bool bare;         /* Nothing of epoch 1's history reaches REMOVED. */
-    bool only_p;       /* REMOVED hears from P alone. */
-    bool behind;       /* P doesn't finish a SEND to S, nor hears of epoch 2. */
+    uint64_t boundary;    /* Of epoch 2, once it is known. */
+    bool bare;            /* Nothing of epoch 1's history reaches REMOVED. */
+    bool only_p;          /* REMOVED hears from P alone. */
+    bool committed_offer; /* Deliver the old-epoch fixture before P enters. */
 } g;
 
 static uint32_t bit(uint32_t i)
@@ -74,15 +74,15 @@ static enum fate fate(const struct vsr_message *m, uint32_t to)
         return LOSE;
     if (g.only_p && to == REMOVED && m->from != P + 1)
         return LOSE;
-    return g.behind && to == P && m->epoch == 2 ? HOLD : DELIVER;
+    return g.committed_offer && to == P && m->epoch == 1 &&
+                   m->type == VSR_MSG_PREPARE_OK && m->number >= g.boundary
+               ? HOLD
+               : DELIVER;
 }
 
-/* True for an effect that the schedule keeps outstanding: a SEND, and the
- * reading of a log that already holds epoch 2's boundary. */
+/* Keep the reading of a log that already holds epoch 2's boundary. */
 static bool outstanding(uint32_t i, const struct vsr_op *op)
 {
-    if (g.behind && i == P && op->type == VSR_OP_SEND && op->arg == S + 1)
-        return true;
     if (i != REMOVED || g.boundary == 0 || op->type != VSR_OP_LOAD)
         return false;
     const struct vsr_store_read *read = op->data;
@@ -116,8 +116,18 @@ static void pump(void)
             const enum fate f = fate(m, (uint32_t)to - 1);
             if (f == LOSE)
                 mem_cluster_drop(g.cluster, i);
-            else if (f == HOLD || !mem_cluster_deliver(g.cluster, i))
+            else if (f == HOLD)
                 continue;
+            else {
+                const bool fixture = g.committed_offer && to == REMOVED + 1 &&
+                                     m->from == P + 1 && m->epoch == 1 &&
+                                     m->number >= g.boundary &&
+                                     m->type == VSR_MSG_NEW_STATE;
+                if (!(fixture ? mem_cluster_deliver_offer_as_committed(
+                                    g.cluster, i, g.boundary)
+                              : mem_cluster_deliver(g.cluster, i)))
+                    continue;
+            }
             progress = true;
             break;
         }
@@ -277,19 +287,21 @@ static void ahead(uint32_t durability)
                                           VSR_EPOCH_TRANSFERRING));
     write_some(5);
 
-    /* P has committed epoch 2's boundary and is still in epoch 1, so its offer
-     * brings member 4 there. */
+    /* Keep P in epoch 1 by holding the votes. Supply the commitment in the
+     * receiver's copy of P's real offer and chunks, so member 4 holds the
+     * boundary before it hears the next descriptor. P no longer serves an
+     * old-epoch offer after committing RECONFIGURE. */
     g.boundary = status(P).committed + 1;
-    g.behind = true;
+    g.committed_offer = true;
     reconfigure(2);
-    CHECK(status(P).epoch == 1 && status(P).committed == g.boundary);
+    CHECK(status(P).epoch == 1 && status(P).committed + 1 == g.boundary);
     g.bare = false;
     g.only_p = true;
     UNTIL(bit(REMOVED), status(REMOVED).committed == g.boundary);
     run(60, bit(REMOVED));
     CHECK(status(REMOVED).epoch == 1);
 
-    g.behind = false;
+    g.committed_offer = false;
     g.only_p = false;
     UNTIL(EVERYONE, group_steady(2));
     UNTIL(EVERYONE, status(REMOVED).state == VSR_STATE_RETIRED);

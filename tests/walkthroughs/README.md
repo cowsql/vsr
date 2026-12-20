@@ -112,9 +112,10 @@ A production driver's loop follows the same public contract:
 
 `STORE` completion makes a transaction readable. In durable mode, `SYNC` must
 also establish the necessary durable prefix before dependent votes, execution,
-or replies. Replicated mode uses readable storage for normal operation and a
-fresh recovery quorum after restart. The host implements both paths and checks
-their prerequisites when effects are issued.
+or replies. Replicated mode uses readable storage for ordinary replication
+and also synchronizes the handoff fences. An installed member with an intact
+replicated-mode store needs a fresh recovery quorum in its stored epoch. The
+host implements both storage policies.
 
 The walkthroughs keep assertions enabled even in release builds. An assertion
 failure identifies a violated demonstration expectation or adapter invariant;

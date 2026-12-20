@@ -48,9 +48,8 @@ enum {
     Y
 }; /* P leads view 0 of both epochs, N view 1 of epoch 1.
                             * L is replica 4; X and Y are learners of fresh. */
-/* What the first crash takes: the unflushed state, the disk, or, of a store that
- * was flushed while the replica warmed up, all that came after. */
-enum mode { REPLICATED, DISK_LOST, OUTDATED };
+/* Disk loss under either policy, or loss of the replicated unflushed tail. */
+enum mode { REPLICATED, DISK_LOST, INTACT };
 enum fate { DELIVER, LOSE };
 enum {
     NEVER = -1,
@@ -318,10 +317,13 @@ static void restart(uint32_t i)
 static void lose_state(uint32_t i)
 {
     mem_node_crash(g.nodes[i]);
-    if (g.mode == DISK_LOST)
+    if (g.mode != INTACT) {
         mem_node_lose_disk(g.nodes[i]);
-    CHECK((mem_store_durable(mem_node_store(g.nodes[i])) != 0) ==
-          (g.mode == OUTDATED));
+        CHECK(mem_store_durable(mem_node_store(g.nodes[i])) == 0);
+    } else {
+        CHECK(durable(i)->hard.epoch->current->epoch == 1);
+        CHECK(durable(i)->hard.epoch->phase == VSR_EPOCH_INSTALLED);
+    }
     restart(i);
 }
 
@@ -354,8 +356,6 @@ static void admitted(enum mode mode, bool watch, bool again)
 {
     start(mode);
     join(L);
-    if (mode == OUTDATED)
-        mem_node_flush(g.nodes[L]);
 
     /* 1. Epoch 1 starts with P, N and L. Member 3 hears nothing of it when L is
      * to warm up from it later. */
@@ -377,7 +377,8 @@ static void admitted(enum mode mode, bool watch, bool again)
     CHECK(holds(stored(P, write), "PRECIOUS"));
     CHECK(holds(stored(L, write), "PRECIOUS") && stored(N, write) == NULL);
 
-    /* 3. P is cut off. L loses its state and warms up again. */
+    /* 3. P is cut off. L loses its state and warms up again, or retains
+     * its durable admission and starts recovery in epoch 1 directly. */
     link_all(P, LOSE);
     g.watched = watch ? 1 : 0;
     link(L, N, LOSE);
@@ -386,7 +387,10 @@ static void admitted(enum mode mode, bool watch, bool again)
     lose_state(L);
     CHECK(stored(L, write) == NULL);
     run(again ? 30 : 1, bit(L));
-    CHECK(status(L).state == VSR_STATE_WARMING && status(L).epoch == 0);
+    if (mode == INTACT)
+        CHECK(status(L).state == VSR_STATE_RECOVERING && status(L).epoch == 1);
+    else
+        CHECK(status(L).state == VSR_STATE_WARMING && status(L).epoch == 0);
     if (again) {
         CHECK(status(L).committed == status(O).committed);
         mem_node_crash(g.nodes[L]);
@@ -498,16 +502,17 @@ static void sweep(const struct vsr_member *between, uint32_t count,
     CHECK(crash > 4);
 }
 
-/* Epoch 1 is replicas 4, 5 and 6. Under VSR_DURABLE two of them restarted with
- * their stores while they warmed up. No answer to a RECOVERY would arrive. */
+/* Epoch 1 is replicas 4, 5 and 6. Two of them restarted with their stores
+ * while they warmed up. No answer to a RECOVERY would arrive. */
 static void fresh(enum mode mode)
 {
     start(mode);
     g.mute = UINT32_MAX;
     for (uint32_t i = L; i < NODES; i++) {
         join(i);
-        if (mode != DISK_LOST || i == L)
+        if (i == L)
             continue;
+        mem_node_flush(g.nodes[i]);
         mem_node_crash(g.nodes[i]);
         CHECK(durable(i)->hard.state == VSR_HARD_RECOVERING);
         CHECK(durable(i)->hard.recovery_owed == 0);
@@ -559,7 +564,7 @@ int main(int argc, char **argv)
     RUN("write lost", admitted(DISK_LOST, false, false));
     RUN("member replicated", admitted(REPLICATED, true, false));
     RUN("member lost", admitted(DISK_LOST, true, false));
-    RUN("member outdated", admitted(OUTDATED, true, false));
+    RUN("member intact", admitted(INTACT, true, false));
     RUN("twice lost", admitted(DISK_LOST, true, true));
     RUN("later unnamed", sweep(members, 3, 1, VSR_MEMBER_NONE));
     RUN("later faultless", sweep(group, 3, 0, VSR_MEMBER_FULL));

@@ -13,9 +13,9 @@ names a checkpoint whose files are on media:
   the files only once that revision is on media, since until then a crash
   can bring back an older one that does.
 - Under `VSR_DURABLE` the safe revision is synchronized, so the DROP is
-  carried out at once. Under `VSR_REPLICATED` it is only readable. The
-  snapshot module then holds the DROP, its forwarding to the caller
-  included, until a write or a flush of the store covers the revision.
+  carried out at once. Under `VSR_REPLICATED` the safe revision need not
+  be synchronized. If it is not on media yet, the snapshot module holds
+  the DROP and its forwarding to the caller until a write or flush covers it.
 - No commit waits. SNAPSHOT_SYNC holds neither the application fence nor a
   STORE, the hold delays the DROP alone, and the store issues no flush for
   it beyond its write-behind cadence.
@@ -35,8 +35,9 @@ already here waits like any other.
 
 Why:
 
-- In replicated mode nothing was synced. A power loss soon after a
-  checkpoint could leave a log that names a checkpoint whose files never
+- Replicated mode doesn't necessarily sync a checkpoint's publishing STORE.
+  Without ordering the image and the log, a power loss could leave a log
+  that names a checkpoint whose files never
   reached the disk, or whose old files were already deleted. Recovery is
   then `CORRUPT`, and one power loss can do it on every node.
 - The host already applies a RECLAIM only as far as the media
@@ -51,8 +52,8 @@ Why:
 
 Rejected:
 
-- The core issuing a SYNC for each PUBLISH in replicated mode: the core
-  would need a second, durable frontier in a mode that relies on none.
+- The core issuing a SYNC for each PUBLISH in replicated mode: there is no
+  need to add a flush to routine checkpoint publication just to order DROP.
 - Holding the DROP until everything stored so far is on media, with no
   sequence from the core: under `VSR_DURABLE` a STORE that no SYNC follows
   would hold it for ever.

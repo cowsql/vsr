@@ -77,8 +77,9 @@ quorums of `n - f`. At least `f + 1` members are full replicas, which execute
 application commands; witnesses vote and store protocol state and log entries,
 but never lead or execute. Every replica uses the same durability policy.
 `VSR_DURABLE` persists safety state before dependent protocol actions.
-`VSR_REPLICATED` relies on surviving replicas: a member recovers from a quorum
-after every restart.
+`VSR_REPLICATED` relies on surviving replicas for ordinary writes. It flushes
+handoff records so that an intact restarted member needs quorum recovery only
+where it may already have voted.
 
 Reconfiguration ends an epoch at a committed log entry and transfers that history
 to the next group. A successful `CHECK_EPOCH` for the target epoch certifies that
@@ -127,9 +128,13 @@ queries, reads, checkpoint hints, completions, and `STOP`.
    `vsr_io_get_stats` reports the engine closed, and call `vsr_io_deinit`.
 
 A `STORE` completes once its record is packed and readable, not yet
-durable; only `SYNC` waits for the write and a flush. Under `VSR_REPLICATED` the log is written behind and
-flushed on an interval. Links authenticate in one of two modes. `TRUSTED`
-takes a peer's node identity on its word and checks integrity by CRC32C
+durable; only `SYNC` waits for the write and a flush. Under `VSR_REPLICATED`
+ordinary log writes are flushed in the background. The core also requests
+SYNC before announcing a committed epoch boundary and before voting or
+promising installation in the new epoch.
+
+Links authenticate in one of two modes. `TRUSTED` takes a peer's node
+identity on its word and checks integrity by CRC32C
 only, for a private network or one secured underneath. `EXTERNAL` hands each
 new connection to the caller to run its own handshake, such as TLS. Bulk
 streams carry snapshot and other bulk transfers on their own connections, so they never

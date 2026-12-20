@@ -1374,24 +1374,38 @@ static void check_offer(const struct mem_node *node, const struct vsr_op *op,
            sequence, mem_store_readable(node->store));
     ORACLE(node, op, stored != NULL, "offer names reclaimed revision %" PRIu64,
            sequence);
+    uint64_t end = stored->log_end;
+    uint64_t committed = stored->hard.committed;
+    uint64_t last_normal = stored->hard.last_normal_view;
+    if (state->partial != 0 && stored->hard.state == VSR_HARD_RECOVERING) {
+        const struct vsr_epoch *epoch = stored->hard.epoch;
+        ORACLE(node, op,
+               epoch->phase == VSR_EPOCH_INSTALLED &&
+                   committed >= epoch->boundary &&
+                   (stored->checkpoint == NULL ||
+                    stored->checkpoint->op <= epoch->boundary),
+               "recovering donor has no installed boundary to offer");
+        committed = epoch->boundary;
+        end = committed + 1;
+        last_normal = VSR_VIEW_FIRST(VSR_VIEW_RESTART(last_normal));
+    }
     ORACLE(node, op,
-           state->log_begin == stored->log_begin &&
-               state->log_end == stored->log_end,
+           state->log_begin == stored->log_begin && state->log_end == end,
            "offer range [%" PRIu64 ",%" PRIu64 ") but revision %" PRIu64
            " retains [%" PRIu64 ",%" PRIu64 ")",
            state->log_begin, state->log_end, sequence, stored->log_begin,
            stored->log_end);
-    ORACLE(node, op, state->committed == stored->hard.committed,
+    ORACLE(node, op, state->committed == committed,
            "offer committed %" PRIu64 " but revision %" PRIu64
            " committed %" PRIu64,
-           state->committed, sequence, stored->hard.committed);
+           state->committed, sequence, committed);
     ORACLE(node, op,
            state->view == stored->hard.view &&
-               state->last_normal_view == stored->hard.last_normal_view,
+               state->last_normal_view == last_normal,
            "offer view %" PRIu64 "/%" PRIu64 " but revision %" PRIu64
            " stored %" PRIu64 "/%" PRIu64,
            state->view, state->last_normal_view, sequence, stored->hard.view,
-           stored->hard.last_normal_view);
+           last_normal);
     ORACLE(node, op, message->number == state->log_end - 1,
            "message number %" PRIu64 " but offered log_end %" PRIu64,
            message->number, state->log_end);
@@ -2095,6 +2109,42 @@ bool mem_cluster_deliver(struct mem_cluster *cluster, size_t index)
     event = (struct vsr_event){VSR_EVENT_MESSAGE, 0, 0,
                                cluster->messages[index].message, 0};
     step = mem_node_event(node, &event);
+    CHECK(step.result == VSR_OK || step.result == VSR_AGAIN);
+    if (step.consumed == 0)
+        return false;
+    mem_cluster_drop(cluster, index);
+    return true;
+}
+
+bool mem_cluster_deliver_offer_as_committed(struct mem_cluster *cluster,
+                                            size_t index, uint64_t committed)
+{
+    uint64_t to;
+    struct vsr_message message = *mem_cluster_message(cluster, index, &to);
+    struct mem_node *node = mem_cluster_find(cluster, to);
+    if (node == NULL || !mem_node_alive(node))
+        return false;
+    struct vsr_recovery response;
+    struct vsr_log_state state;
+    struct vsr_state_chunk chunk;
+    if (message.type == VSR_MSG_RECOVERY_RESPONSE) {
+        response = *(const struct vsr_recovery *)message.body;
+        CHECK(response.state != NULL);
+        state = *response.state;
+        CHECK(committed >= state.committed && committed < state.log_end);
+        state.committed = committed;
+        response.state = &state;
+        message.body = &response;
+    } else {
+        CHECK(message.type == VSR_MSG_NEW_STATE || message.type == VSR_MSG_LOG);
+        chunk = *(const struct vsr_state_chunk *)message.body;
+        CHECK(committed >= chunk.state.committed &&
+              committed < chunk.state.log_end);
+        chunk.state.committed = committed;
+        message.body = &chunk;
+    }
+    struct vsr_event event = {VSR_EVENT_MESSAGE, 0, 0, &message, 0};
+    struct mem_step step = mem_node_event(node, &event);
     CHECK(step.result == VSR_OK || step.result == VSR_AGAIN);
     if (step.consumed == 0)
         return false;

@@ -7,9 +7,9 @@ Tests: `tests/integration/restart_join.c`, `tests/regression/restart_join_base.c
 ## Purpose
 
 This doc describes screening and installation when a replica joins an existing later
-restart number. The survey, restart round and mandatory replicated-mode flushes below
-are design only: they do not yet run. The [protocol contract](../../protocol-restart.md)
-gives the rules and their safety argument.
+restart number, and how the persistence rules let a handoff resume after an outage.
+The survey and whole-group restart round do not yet run. The
+[protocol contract](../../protocol-restart.md) gives the rules and their safety argument.
 
 ## Invariants
 
@@ -29,9 +29,10 @@ Invariants 1–4 describe the inactive round. Invariants 5–8 apply to joining.
    with INSTALLED during a handoff, or nonvoting for a learner.
 6. **The commitment goes back in one place.** That is a RESTORE in a transaction whose hard
    state has a view of a later restart number than its last normal view.
-7. **No vote in a later number before its installation record is safe.** The current storage
-   policy requires durability under `VSR_DURABLE` and readability under `VSR_REPLICATED`.
-   The restart-specific flushes in decisions/few-records-are-flushed are not active.
+7. **No vote in a later number before its installation record is safe.** It must be
+   readable and synchronized under either durability policy: under `VSR_REPLICATED`,
+   advancing the restart number of the last normal view marks the record for flush
+   (decisions/few-records-are-flushed).
 8. **Votes, offers, answers and advertisements of one restart number never count in
    another.**
 
@@ -139,6 +140,12 @@ executed replies do not run while the public tuple is frozen. A more recent hint
 cannot interrupt a foreign installation record already in flight; it can be learned again
 when that record is safe.
 
+The stored RESTORE and a status observation have different fences. RESTORE may lower the
+stored commitment while the last normal view still names the old history. Within one run,
+`vsr_status` must not show a lower `committed` until it reports the later `restart`. The
+host must not see the new base's commitment paired with the old history's number, even
+between RESTORE and NORMAL (S3 in [the harnesses](../harnesses.md)).
+
 ### Fences that a later number relaxes
 
 Each of them holds unchanged within one restart number. For a foreign target, or a message
@@ -167,9 +174,10 @@ of a later number, this changes:
 Both stores accept a RESTORE below the beginning of the log. When the log does not
 continue the new base, the RESTORE discards it. See [Indexed storage](../../vsr-api.md#indexed-storage).
 
-[The harness oracles](../harnesses.md) track the staged history from RESTORE, and check
-reported histories against each other through the survived position. S3 still does not
-permit a decrease in public commitment under the same number in a live incarnation.
+[The harness oracles](../harnesses.md) track the staged history from RESTORE and
+compare reported histories within one restart number and across a restart through
+the survived position. S3 does not permit a decrease in public commitment under
+the same number in a live incarnation.
 
 ### Restart during installation
 
@@ -180,16 +188,16 @@ starting the core's local INSTALL for it; it reselects an eligible later offer b
 that history. If the installation record survives, boot sees the later history and its
 report and follows the ordinary boot rules. The live status projection is not persisted.
 
-### Replicated handoff and restart (inactive design)
+### Replicated handoff and restart
 
-- The debt of a restart ends when the replica enters another epoch than the one its store
-  named, and is never taken on by a learner, by a replica that the current group doesn't
-  name, or in phase TRANSFERRING. Such a replica restores what its record says, as under
-  `VSR_DURABLE`.
-- A RECOVERING replica in phase INSTALLED answers the discovery of an epoch round with its
-  history through the boundary, if its checkpoint isn't past that. The offer is partial,
-  with the first view of the epoch as its last normal view, and only an epoch round takes a
-  partial offer. The round then ends in that view.
+Under `VSR_REPLICATED`, the safe prefix stops before a marked boundary or
+INSTALLED record until it is durable ([log.md](log.md) "Hard state"). An
+intact store therefore scopes restart debt to the epoch it records, and
+only creates it for a current member in INSTALLED or STEADY. Lost-store
+recovery debt is separate and persists when the epoch changes
+([recovery.md](recovery.md) "Boot restore"). A recovering INSTALLED replica
+can offer its boundary for epoch installation, without endorsing its
+pre-crash view or tail ([transfer.md](transfer.md) "Offers and the fetch server").
 
 ## Edges
 
@@ -231,7 +239,24 @@ records against seeded histories, samples the public tuple throughout installati
 repeats the first schedule, crashing for each join STORE in turn: before the STORE,
 with the readable STORE kept but before SYNC, and after SYNC. A refused checkpoint proof
 must retry selection and then keep the vouched-for image. These tests exercise
-joining, not the survey, a whole-group outage or mandatory replicated flushes.
+joining under `VSR_DURABLE`, not whole-group outages, replicated-mode flushes,
+or the survey and restart round.
+
+- `full_group_outage` cuts power at successive handoff steps and checks the
+  disk prefixes at announcement and vote. Its witness case also cuts around
+  the full primary's boundary flush and both final old-view message forms,
+  then retrieves that primary's checkpoint image after reboot.
+- `learner_settles` distinguishes an intact replicated learner's restart
+  from a restart that finds a recorded lost-store debt.
+
+`tests/unit/protocol.c` issues the four kinds of hard record directly and
+checks their STORE and SYNC frontiers. None of these tests needs the
+whole-group restart round.
+
+`tests/unit/memory_cluster.c` and `tests/integration/restart.c` boot separate histories.
+They check that the harnesses accept a changed tail but still reject disagreement within a
+number or across a reported shared prefix. They do not prove that the round chose the best
+history or reported the greatest valid survived position.
 
 ## Known limits
 

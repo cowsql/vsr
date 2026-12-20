@@ -2,7 +2,7 @@
 
 Covers: `src/epochs.c`, `src/epochs.h`
 Contract: `include/vsr.h`; docs/design/model.md "Membership and state availability"; docs/protocol.md "Authority and quorums", "Epoch handoff and witnesses"; docs/vsr-api.md "Initialization", "Requests, replies, and reads", "Log and checkpoint transfer"
-Tests: `tests/unit/inline_members.c`, `tests/integration/epochs.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/donor_changes_view.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/next_epoch_before_steady.c`, `tests/regression/stranded_handoff.c`, `tests/regression/skipped_removal.c`, `tests/regression/fence_before_normal.c`, `tests/regression/hard_state_continues.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/admitted_recovery.c`, `tests/regression/seeded_recovery.c`, `tests/regression/demoted_before_installed.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/dead_backup_apply.c`, `tests/regression/check_epoch_in_handoff.c`, `tests/fuzzy/cluster.c`
+Tests: `tests/unit/inline_members.c`, `tests/integration/epochs.c`, `tests/regression/boundary_from_view_change.c`, `tests/regression/donor_changes_view.c`, `tests/regression/epoch_announcement_recovery.c`, `tests/regression/next_epoch_before_steady.c`, `tests/regression/stranded_handoff.c`, `tests/regression/skipped_removal.c`, `tests/regression/fence_before_normal.c`, `tests/regression/hard_state_continues.c`, `tests/regression/review_epoch_recovery_vote.c`, `tests/regression/recovery_into_handoff.c`, `tests/regression/recovery_before_boundary.c`, `tests/regression/admitted_recovery.c`, `tests/regression/seeded_recovery.c`, `tests/regression/demoted_before_installed.c`, `tests/regression/full_group_outage.c`, `tests/regression/learner_follows.c`, `tests/regression/learner_restart.c`, `tests/regression/dead_backup_apply.c`, `tests/regression/check_epoch_in_handoff.c`, `tests/fuzzy/cluster.c`
 
 ## Purpose
 
@@ -55,7 +55,7 @@ installed.
    While one does, the replica doesn't enter `NORMAL`: `vsr_protocol_normal`
    leaves the state alone when `vsr_epochs_waiting` holds, so a round that
    was already running ends without a `NORMAL` member of the old epoch.
-4. **Phase changes are durable before they take effect.** `INSTALLED` and
+4. **Phase changes are safe before they take effect.** `INSTALLED` and
    `STEADY` are each written as a hard state first (`persist_phase`). The
    in-memory phase changes only once that transaction is safe under the
    durability policy (`safe_sequence >= sequence`). Every hard state built
@@ -74,8 +74,10 @@ installed.
    no application to wait for, even if the previous membership made it full.
 6. **Only an installed current member promises.** EPOCH_STARTED is sent
    only for the replica's current epoch. The replica must be installed and
-   a member of the current group, and its configuration durable. A learner
-   or a removed donor never sends one.
+   a member of the current group, and its configuration durable. Even
+   under `VSR_REPLICATED`, its INSTALLED record must have passed a SYNC before
+   it can promise or vote (decisions/few-records-are-flushed). A learner or a
+   removed donor never sends EPOCH_STARTED.
 7. **`STEADY` requires the promise quorum or a later boundary.** The quorum
    is distinct EPOCH_STARTED promises from at least `count - faults`
    current members, at least `faults + 1` of them full, in the same restart
@@ -109,9 +111,10 @@ installed.
     `faults > 0`. That path needs a quorum unless the later primary alone
     qualifies ([restart.md](restart.md) “Joining a later number”). A learner that restarted without its state owes one until
     it settles it (decisions/learner-settles-its-debt), so this holds when a later
-    group admits it before. A learner, a removed
-    donor, or a member of a group with `faults == 0` takes the single-donor
-    transfer instead, and still owes what it owed. A member that started
+    group admits it before. Epoch entry clears the debt of an intact-store
+    restart, which cannot have forgotten an installation in the new epoch.
+    A learner, a removed donor, or a member of a group with `faults == 0`
+    takes the single-donor transfer instead, and retains any lost-store debt. A member that started
     without a store in the epoch that its seed names has its recovery running
     before this module is armed and never reaches `EPOCH_FENCE`, so with
     `faults == 0` it stays `RECOVERING`
@@ -334,8 +337,26 @@ learner or a removed donor stays `TRANSITIONING`.
 
 ### Announcements and promises
 
-`send_announcements` sends nothing until the configuration is safe and the
-view no longer names a later number than the local history. It
+On entry from a committed RECONFIGURE, the NORMAL old primary saves the old
+view and the old peers' prepared positions and outstanding SEND flags. The
+first new-epoch hard record includes the boundary as committed. Once it is
+safe, `send_final_commits` issues a COMMIT or a cached PREPARE in the old
+envelope to each old peer. It does not reload the log for this notice. A
+peer with an outstanding SEND is skipped once `final_at` (`retry_ns` from the
+start of the wait) passes; a missing operation slot alone cannot skip a peer.
+The deadline counts when all remaining peers have such outstanding SENDs.
+Boundary application and local installation wait for this best-effort pass,
+not for completion of its sends. The pass is not replayed after boot; the
+recovered full donor announces the new epoch normally
+(decisions/boundary-final-commit).
+
+`send_announcements` sends nothing until `stable_configuration` holds and
+its view and last normal view name the same restart number. Even under
+`VSR_REPLICATED`, the safe prefix cannot reach the first record of this
+epoch with its boundary committed until SYNC covers that record. The same
+storage fence applies to NEW_EPOCH redirects. An announcement's recipient
+can thus rely on the sender's intact disk to name the boundary again after
+a crash (decisions/few-records-are-flushed). The function
 sends one message per call, walking `cursor` over the current members and
 then the previous members, skipping self. A peer in both groups gets each
 message twice. A round has one of two kinds:
@@ -382,8 +403,9 @@ answering peers that lost its earlier promise.
 
 An EPOCH_STARTED for the current epoch and boundary marks its sender in
 `started` once the promise state belongs to the current epoch, in any
-stage, before this replica has installed too. Senders outside the current
-group are ignored, and so is the message's view.
+stage, before this replica has installed too. Only current members in the
+same restart number count; the view count does not matter. A later number
+can be a hint to recover, but its promise does not count.
 
 ### Reaching `STEADY`
 
@@ -482,12 +504,10 @@ boot it calls `vsr_epochs_recovered` right after
 **Replication** ([replication.md](replication.md)). `src/protocol.c`:
 
 - calls `vsr_epochs_committed`, through `vsr_extension_committed`, as
-  commit notification advances. Before the current epoch's boundary, and
-  only then, a `NORMAL` primary first sends its commitment to every peer, so
-  the final old-group COMMIT leaves before the boundary changes the
-  membership. A peer whose SEND stays outstanding for `retry_ns` is left out
-  and learns the epoch from START_EPOCH or NEW_EPOCH
-  ([decisions/boundary-final-commit](../decisions/boundary-final-commit.md)).
+  commit notification advances. The old primary then makes the final
+  old-group sends after it has a safe new epoch and boundary, as above.
+  Old normal SEND completions release old-peer flags instead of changing
+  the new epoch's peer table.
 - calls `vsr_epochs_apply_allowed`, through `vsr_extension_apply_allowed`,
   for each entry it batches for application.
 - calls `vsr_epochs_normal`, through `vsr_extension_normal`, from
@@ -553,7 +573,7 @@ these.
 - **Failed sends.** A failed EPOCH_SEND completion restarts the rounds in
   any stage but `EPOCH_IDLE`. In `EPOCH_IDLE` the requester's
   retransmission covers it.
-- **Crash and restart.** Every phase change is durable first (invariant 4),
+- **Crash and restart.** Every phase change is safe first (invariant 4),
   so `vsr_epochs_recovered` and `vsr_epochs_normal` rebuild the stage from
   the recovered phase. A waiting descriptor is not persisted; the
   persisted fence and the peers' redirects bring it back. Promises are
@@ -575,6 +595,12 @@ these.
   - who may report a later epoch;
 
   each under both durability policies.
+- `tests/regression/full_group_outage.c`: with overlapping and disjoint groups,
+  crashes at successive handoff steps and retains durable or mixed store
+  prefixes. At most `f` new members had installed; the new group reaches
+  STEADY, preserves the boundary and serves a new command. It also checks
+  the disk prefix at SEND and the boundary-only offer of a recovering donor
+  (invariants 5, 6 and 11).
 - `tests/regression/boundary_from_view_change.c`: a boundary learned in
   `VIEW_CHANGE` or during log selection installs directly (invariant 2).
 - `tests/regression/donor_changes_view.c`: a member installs from a donor that

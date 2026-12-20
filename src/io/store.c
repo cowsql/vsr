@@ -3187,8 +3187,8 @@ static void durable_raise(struct vsr_io_store *store, uint64_t sequence)
 }
 
 /* Completes the SYNCs satisfied so far, in emission order. They raise the
- * durable floor; in replicated mode, where the core issues none, the sequence
- * on media does (decisions/durable-floor). */
+ * durable floor. In replicated mode it also follows the sequence on media
+ * between explicit SYNCs (decisions/durable-floor). */
 static void syncs_settle(struct vsr_io_store *store)
 {
     uint64_t durable = durable_now(store);

@@ -81,9 +81,9 @@ application, readable storage, and durable storage are separate progress values.
 Every quorum counts distinct members of one configuration. The local replica
 counts only after satisfying the same state and persistence requirements as a
 remote voter: an entry counts as prepared once the transaction holding it is
-readable under `VSR_REPLICATED`, and once it is synchronized under
-`VSR_DURABLE`. A commit number takes effect only once the hard state recording it meets
-the same requirement. During a live join to a later number,
+safe. A commit number takes effect only once the hard state recording it is
+safe too. Safety requires readability and any synchronization required by
+the durability policy below. During a live join to a later number,
 `vsr_status.committed` continues to show the old history's position until the
 later history is safely installed. Witnesses vote but never supply application results.
 
@@ -105,15 +105,16 @@ Durability policy is fixed for the cluster:
 | Policy | Before relying on local safety state | After restart |
 | --- | --- | --- |
 | `VSR_DURABLE` | Store and synchronize the necessary state | Recover a complete durable prefix, rebuild application state, and resume the recorded protocol state |
-| `VSR_REPLICATED` | Keep state in the readable logical store; the core issues no `SYNC` | Obtain fresh recovery responses from a quorum of other replicas, including the primary of the highest reported view |
+| `VSR_REPLICATED` | Make ordinary transactions readable; synchronize a new epoch's committed boundary and installation record, and the installation record of a later-number join, before relying on them | Installed members need fresh quorum recovery in the stored epoch; an intact nonvoter resumes its handoff or warm-up unless it still owes recovery for a lost store |
 
 Every replica must use the same policy. The core checks only that a recovered
 store was written under the policy, cluster, and replica it starts with; a
 mismatch fails the replica with `VSR_FAILURE_IDENTITY`. A `VSR_DURABLE` restart
 whose store records an unfinished quorum recovery resumes that recovery.
-The stored debt distinguishes a replicated-mode restart of an intact store
-from a missing or set-aside store; reopening a surviving store preserves any
-outstanding debt.
+The stored debt distinguishes a replicated-mode restart of an intact voting
+member from a missing or set-aside store. The first is confined to the stored
+epoch. The second follows the replica across epochs and restarts until it is
+paid, even if a later boot finds an intact store.
 
 A recovering replica contributes no vote to its own recovery. Ordinary
 recovery needs responses from `n - f` other members; joining a later number
@@ -125,10 +126,12 @@ it has set the log aside ([io/store-open.md](io/store-open.md)); storage that
 reports corruption to the core fences the replica.
 Neither case authorizes creation of a new cluster: `VSR_START_NEW` and
 `VSR_START_JOIN` require an empty store and fail with `VSR_FAILURE_IDENTITY`
-on an existing one. Replicated mode cannot recover from loss of all
-sufficiently recent copies. The view reserves a restart number, and
-stores and offers can carry the associated metadata, but the core does
-not run the [whole-group restart round](../protocol-restart.md). A local
+on an existing one. A replicated group cannot recover an epoch in which too
+few members can answer ordinary recovery. An interrupted handoff can finish
+without a restart round if a surviving store records the committed boundary
+and enough new members can install without recovery. The view reserves a
+restart number, but the core does not run the
+[whole-group restart round](../protocol-restart.md). A local
 view change cannot advance the restart number. A zero-fault configuration
 has no spare replica with which to complete quorum recovery after state loss:
 such a member stays `RECOVERING` in its own epoch.
@@ -160,8 +163,8 @@ capture is retried after `retry_ns`. Capture briefly fences application
 mutation; copying, transfer, and persistence proceed asynchronously afterwards.
 A checkpoint is published or restored only after its contents are complete and
 `SNAPSHOT_SYNC` has succeeded, under both policies. The log prefix it covers is
-trimmed only after the publishing transaction is readable under
-`VSR_REPLICATED`, or synchronized under `VSR_DURABLE`. The snapshot it replaces
+trimmed only after the publishing transaction is safe under the durability
+policy. The snapshot it replaces
 is deleted only once that transaction is on media, under both policies: until
 then a crash can bring back the older revision that names it.
 Installing a checkpoint selects a matching store base without weakening current
