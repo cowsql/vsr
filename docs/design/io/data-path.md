@@ -24,8 +24,8 @@ graph under its lease until the RELEASE, and an emitted op pins its graph
 until its completion. The engine adds three things.
 
 - **Slabs.** The payload pool is a caller-supplied, page-aligned region of
-  `slabs` slabs of `slab_bytes`. It is registered with the executor as one
-  buffer region and handed to the kernel through a provided-buffer ring
+  `slabs` slabs of `slab_bytes`. The registrar installs it as one fixed
+  buffer region. The engine provides slabs through a provided-buffer ring
   with incremental consumption. A slab's holders are counted references:
   message and LOAD leases, in-flight send vectors, stream DATA ops,
   stream chunk reads, cold-load and recovery reads, copies of hot LOAD
@@ -43,7 +43,7 @@ until its completion. The engine adds three things.
   the engine or forwarded to the caller.
 - **user_data.** The top byte is the owner tag, `VSR_IO_OWNER`. The engine
   uses `vsr_io_options.owner` and the caller any other tag, so one
-  executor serves both in one loop. Below its tag the engine packs a kind,
+  ring can serve both in one loop. Below its tag the engine packs a kind,
   a slot index into a fixed per-engine table, and a generation that
   rejects stale completions (`src/io/slots.h`).
 

@@ -100,8 +100,9 @@ neither uses liburing nor probes the kernel. The same records run in the
 simulation of [include/vsr-sim.h](include/vsr-sim.h).
 
 An engine (`struct vsr_io`) hosts one or more replicas, each a core bound to
-one store directory, which must exist. The engine executes `SEND`, `LOAD`,
-`STORE`, `SYNC`, `RECLAIM`, and the release of its own network buffers itself.
+one store directory, which must exist. The engine handles `SEND`, `LOAD`,
+`STORE`, `SYNC`, `RECLAIM`, and the release of its own network buffers
+without forwarding those ops; it emits records for the I/O it needs.
 It forwards `APPLY`, `READ_READY`, the snapshot operations, `REPLY`, and the
 release of caller leases to the caller, which completes them with events.
 Time and peer messages are the engine's; the caller submits requests, client
@@ -109,9 +110,11 @@ queries, reads, checkpoint hints, completions, and `STOP`.
 
 1. Set up the ring and its sparse file and buffer tables, then initialize
    the kit (`vsr_io_ring_layout`, `vsr_io_ring_init`) and the engine
-   (`vsr_io_layout`, `vsr_io_init`). Pass `vsr_io_ring_registrar(kit)` as
-   the engine's executor for registration and entropy. The caller supplies
-   the memory for both.
+   (`vsr_io_layout`, `vsr_io_init`). Set `options.registrar` to
+   `vsr_io_ring_registrar(kit)` for buffer registration and fill
+   `options.seed` (four `uint64_t` words) with fresh entropy wherever
+   generated IDs and nonces must not repeat. Fixed seeds support deterministic tests. The caller
+   supplies the memory for the kit and the engine.
 2. Name the peer nodes with `vsr_io_node_set`, and say which node may act as
    which replica of which cluster with `vsr_io_authorize`.
 3. Attach each replica with `vsr_io_replica_layout` and `vsr_io_attach`,
@@ -122,13 +125,18 @@ queries, reads, checkpoint hints, completions, and `STOP`.
    space for the whole batch before calling `vsr_io_prepare` for records
    and the next deadline. Translate the batch and publish it together,
    without interleaving other entries. Your loop handles submission,
-   waiting, errors and wakeups.
+   waiting, errors and wakeups. After a short submission at a chain boundary,
+   leave the unconsumed SQ entries in place for the next enter; never submit
+   a severed linked suffix as it stands. A ring using `DEFER_TASKRUN` does not
+   reliably wake epoll or another ring polling it; omit that flag if waiting
+   elsewhere.
 5. To stop, submit `STOP` to each replica. After the `STATUS` operation that
    reports `VSR_STATE_STOPPED`, call `vsr_io_detach`, which returns
    `VSR_EBUSY` until the store's own writes finish, then `vsr_deinit` on
    `vsr_io_replica_core`. Then `vsr_io_close`, keep driving until
    `vsr_io_get_stats` reports the engine closed, and call `vsr_io_deinit`.
-   Drain any other I/O that can still touch memory before freeing it.
+   Complete, or cancel and reap, any other I/O that can still touch memory
+   before freeing it. Closing the ring is not a drain.
 
 A `STORE` completes once its record is packed and readable, not yet
 durable; only `SYNC` waits for the write and a flush. Under `VSR_REPLICATED` the log is written behind and
@@ -141,8 +149,10 @@ delay protocol messages.
 
 [include/vsr-sim.h](include/vsr-sim.h) is test infrastructure. It provides
 one world with a virtual clock, network, and disk per node, and seeded faults.
-Engine and application code run unchanged over it, and the same seed and
-harness calls replay a run exactly. Unlike the other parts, the world allocates with `malloc`.
+The engine and application logic that uses the shared records run unchanged
+with a simulation driver. `vsr_sim_registrar` supplies registration for the
+current node incarnation. The same seeds and harness calls replay a run
+exactly. Unlike the other parts, the world allocates on the heap.
 
 [include/vsr-client.h](include/vsr-client.h) keeps a client's side of the
 protocol without I/O. A lane is one client incarnation with one request in
@@ -162,7 +172,7 @@ lanes across its restarts.
   reads, and membership transitions.
 - [Adapter reference](docs/vsr-api.md): driving, storage, snapshots, and failures.
 - [I/O layer design](docs/design/io/overview.md): the io_uring host, its
-  executor seam, store, streams, and client model; the decisions behind them
+  record seam, store, streams, and client model; the decisions behind them
   are in [docs/design/decisions/](docs/design/decisions/).
 - [Internal design](docs/design/README.md): the design tree for those who
   change the code, including test layers, campaigns, and coverage of the

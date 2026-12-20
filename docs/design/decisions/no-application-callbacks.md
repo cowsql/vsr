@@ -1,4 +1,4 @@
-# The application boundary has no vtables and no callbacks
+# The engine exchanges application ops and events without callbacks
 
 Governs: `include/vsr-io.h`, `src/io/loop.c`
 Formerly: 3
@@ -13,8 +13,8 @@ caller leases) and its own rails (`HANDSHAKE`, `STREAM_*`, `STATUS`,
 contract, not a second contract.
 
 The application drives the loop; the engine calls no application handlers.
-Setup and teardown use the executor's registration callbacks, and init also
-uses its entropy callback.
+Setup and teardown use the registrar's two buffer registration callbacks.
+Init takes the seed as data; the engine does not call out for entropy.
 
 A forwarded rail's descriptor (for example a STATUS copy or a HANDSHAKE
 descriptor) lives in its forwarded ring entry. Consume or copy it before the

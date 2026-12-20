@@ -24,9 +24,10 @@ engine file slot.
 
 A submission or wait error belongs to the caller's driver; it is not
 reported in engine `waiting` or `failure`. The Linux test driver uses the
-classification for its enter calls: a programming errno is sticky, as is
-an error that prevents batch accounting or splits a linked chain (see
-[Failure handling](../io/uring.md#failure-handling)).
+classification for its enter calls and keeps programming errnos and errors
+that prevent batch accounting. It explicitly treats a split linked chain
+as sticky `-EIO`, even though the engine classifies an `EIO` completion
+as an environment errno (see [Failure handling](../io/uring.md#failure-handling)).
 
 Other record errors are handled by their owners:
 
@@ -38,12 +39,13 @@ Other record errors are handled by their owners:
   worst. Its shortage class is this shortage list, so the two never
   disagree: `vsr_io_store_fault` answers SHORTAGE for every errno of it,
   and its no-room, unreadable-range and error classes are its own.
-- A failed `PROVIDE` is fatal whatever its errno. It is the executor's own
-  work, never a kernel operation: the ring is sized for every slab and its
-  group is registered from init to deinit, so only a bug fails it. Nor
-  could the engine take the slabs back: no completion says which list a
-  failed record carried once the next prepare has rewritten
-  `io->provide_buffers`.
+- A failed `PROVIDE` completion is fatal whatever its errno. The ring is
+  sized for every slab, and the engine's group is registered from init to
+  deinit. The append is not a kernel SQE, but the kit may have to query the
+  kernel for the ring's head and report the query's errno
+  (decisions/provided-ring-head). The engine cannot take the slabs back:
+  no completion says which list a failed record carried once the next
+  prepare has rewritten `io->provide_buffers`.
 
 The engine's backoff: every retry waits `vsr_io_engine_backoff(io,
 attempts)`, `connect_backoff_ns << min(attempts - 1, 4)` after its

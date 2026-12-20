@@ -335,7 +335,8 @@ int main(void)
     void *kit_memory = storage(kit_need);
     CHECK(vsr_io_ring_init(kit_memory, kit_need.size, &borrow, &kit) == VSR_OK);
     const struct vsr_io_options options = {
-        .executor = vsr_io_ring_registrar(kit),
+        .registrar = vsr_io_ring_registrar(kit),
+        .seed = {1, 2, 3, 4},
         .node = 1,
         .handshake = VSR_IO_HANDSHAKE_TRUSTED,
         .limits = {.replicas = 1,

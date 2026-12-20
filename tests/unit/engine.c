@@ -17,9 +17,9 @@
 #include <string.h>
 
 /*
- * The engine (src/io/loop.c, src/io/replica.c): the public loop, the
- * replica life cycle and the op routing, driven through vsr-io.h over the
- * simulated executor of vsr-sim.h, each node's executor wrapped so a test
+ * The engine (src/io/loop.c, src/io/replica.c): the public primitives, the
+ * replica life cycle and the op routing. The harness executes records with
+ * vsr-sim.h and wraps the backend so a test
  * can fail a registration, count provisions and keep the completions it
  * reaped for replays. Every node runs one engine; a test attaches real
  * cores (vsr_init) with real stores, and an in-test caller per replica
@@ -486,7 +486,6 @@ static struct vsr_io_options engine_options(struct node *n)
 
     memset(&options, 0, sizeof(options));
     listen[n->index] = node_address(n->index);
-    options.executor = n->ex;
     options.node = n->index + 1;
     options.listen = &listen[n->index];
     options.listen_count = 1;
@@ -528,7 +527,7 @@ static void node_executor(struct node *n)
     CHECK(n->wrap.inner.ops != NULL);
     n->ex.ops = &wrap_ops;
     n->ex.ctx = &n->wrap;
-    /* The engine's executor: the purity guard over the wrapper, armed
+    /* The guarded registration path is also used by the engine, armed
      * around every primitive call (decisions/pure-engine-primitives). */
     n->ex = pure_executor_init(&n->pure, n->ex, true);
     if (!n->registered) {
@@ -565,7 +564,9 @@ static struct node *node_open_with(uint32_t index,
     n->held_data_count = 0;
     node_executor(n);
     options = custom != NULL ? *custom : engine_options(n);
-    options.executor = n->ex;
+    if (options.registrar.ops == NULL) {
+        options.registrar = pure_executor_registrar(&n->pure);
+    }
     CHECK(vsr_io_layout(&options, &layout) == VSR_OK);
     CHECK(layout.metadata.size <= ENGINE_BYTES);
     CHECK(layout.payload.size <= sizeof(payload_memory[index]));
@@ -573,6 +574,7 @@ static struct node *node_open_with(uint32_t index,
     metadata.size = layout.metadata.size;
     payload.base = payload_memory[index];
     payload.size = layout.payload.size;
+    n->ex.ops->random(n->ex.ctx, options.seed, sizeof(options.seed));
     CHECK(vsr_io_init(&options, &metadata, &payload, &n->io) == VSR_OK);
     n->open = true;
     for (uint32_t r = 0; r < REPLICAS; ++r) {
@@ -937,7 +939,7 @@ static void submit_pending(struct node *n)
 static struct vsr_io_cqe foreign[CQES];
 static uint32_t foreign_count;
 
-/* One iteration of vsr-io.h's loop: reap, run until quiescent, prepare,
+/* One iteration of the harness's loop: reap, run until quiescent, prepare,
  * block (the simulation records the wait). */
 static void iterate(struct node *n)
 {
@@ -2092,7 +2094,7 @@ static void test_attach_errors(void)
     CHECK(vsr_io_attach(n->io, &app->options, &metadata, &tail, &out) ==
           VSR_ELIMIT);
     tail = region_of(tail_memory[0][0], TAIL_BYTES);
-    /* The executor refuses the tail registration: its errno, nothing
+    /* The registrar refuses the tail registration: its errno, nothing
      * attached. */
     n->wrap.fail_update_buffer = -EBUSY;
     CHECK(vsr_io_attach(n->io, &app->options, &metadata, &tail, &out) ==
@@ -2150,6 +2152,25 @@ static void test_attach_errors(void)
           VSR_EINVAL);
     CHECK(run_until(node_closed, n, 20000));
     CHECK(vsr_io_deinit(n->io) == VSR_OK);
+    world_close();
+}
+
+/* Drive a replica from attach to detach without interposing on the sim
+ * registrar. The caller still executes the records over the node driver. */
+static void test_sim_registrar(void)
+{
+    world_open(1, 23);
+    struct vsr_io_options options = engine_options(&world.node[0]);
+
+    options.registrar = vsr_sim_registrar(world.sim, 0);
+    CHECK(options.registrar.ops != NULL);
+    struct node *n = node_open_with(0, &options);
+    struct app *app = app_attach(n, 0, cluster_of(1), 1, 1, VSR_START_NEW);
+
+    CHECK(run_until(app_normal, app, 20000));
+    stop_app(app);
+    detach_app(app);
+    close_node(n);
     world_close();
 }
 
@@ -5026,7 +5047,7 @@ static void test_replicated_flush(void)
  * checks the guard itself, then runs a scenario across links, TRUSTED
  * handshakes and takeovers, a stream with a FILE write, the store, a
  * capture, a detach (whose slot clears are records) and a RECOVER, and
- * reads the counters: the executor was called only outside them. */
+ * reads the counters: registration happened only outside them. */
 static void test_purity(void)
 {
     struct pure_executor guard;
@@ -5049,10 +5070,12 @@ static void test_purity(void)
     pure_executor_arm(&guard);
     (void)guarded.ops->now(guarded.ctx);
     pure_executor_disarm(&guard);
-    guarded.ops->wake(guarded.ctx);
+    struct vsr_io_registrar reg = pure_executor_registrar(&guard);
+
+    CHECK(reg.ops->update_buffer(reg.ctx, 0, NULL) == -EINVAL);
     pure_executor_disarm(&guard);
     CHECK(guard.calls == 3 && guard.violations == 2);
-    CHECK(strcmp(guard.last, "wake") == 0);
+    CHECK(strcmp(guard.last, "update_buffer") == 0);
     world_close();
     /* A group of three, requests, a capture at the primary. */
     world_open(3, 23);
@@ -5114,6 +5137,7 @@ int main(int argc, char **argv)
     RUN(test_route_kinds);
     RUN(test_route_capture);
     RUN(test_attach_errors);
+    RUN(test_sim_registrar);
     RUN(test_entry_errors);
     RUN(test_submit_errors);
     RUN(test_refused_events);

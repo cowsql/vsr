@@ -145,7 +145,7 @@ metadata region holds, in this order:
 
 The tail region is the ring (`cache_bytes`) followed by the two
 superblock blocks, aligned to the block or 4 KiB, whichever is larger. It
-is registered with the executor as one fixed buffer.
+is registered through the engine's registrar as one fixed-buffer region.
 
 The extent FIFO holds `cache_bytes / (segment_bytes - max_record_bytes) +
 4` extents: one per segment start the ring can hold, plus the wrap and the

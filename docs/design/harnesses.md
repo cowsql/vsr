@@ -132,9 +132,9 @@ line and condition.
   seeded pattern marks the requester's stream (`mismatch`), which the test
   checks; WRITTEN ops arrive in write order; an application's FETCH
   completes OK only with its whole image, else RETRY.
-- **W5 Purity.** No executor call is made inside an armed engine call
-  (`tests/lib/pure_executor`, decisions/pure-engine-primitives); the
-  first one aborts with its name.
+- **W5 Purity.** No executor or registrar callback is made inside an
+  armed engine call (`tests/lib/pure_executor`,
+  decisions/pure-engine-primitives); the first one aborts with its name.
 - **W6 Idle replicas.** Where a test asks (`iow_check_idle_replica`), a
   replica has no outstanding operation or lease.
 - **W7 Images.** Each replica's application holds an image per snapshot id
@@ -300,9 +300,11 @@ checksum and returns it as the result code with no result bytes.
 commands and results, 64-byte manifests; a node's output capacity starts
 at 16. The oracles are H1 to H11.
 
-**`pure_executor`** wraps any executor, counts every call, and while armed
-counts each call as a violation, remembers its name and, if asked, aborts.
-Arming nests. The engine's harnesses arm it around the four primitives
+**`pure_executor`** wraps any executor and exposes the same wrapped
+`update_buffer` and `buffer_ring` as a registrar. Both handles share the
+same call counts and guard. While armed it counts a call as a violation,
+remembers its name and, if asked, aborts. Arming nests. The engine's
+harnesses arm it around the four primitives
 (`vsr_io_complete`, `vsr_io_poll`, `vsr_io_submit`, `vsr_io_prepare`) and
 `io_world` also around `vsr_io_node_set`, `vsr_io_authorize` and
 `vsr_io_close`, never around the setup and teardown calls that register or
@@ -350,7 +352,7 @@ clusters, 4096 reply records and eight streams per node and role.
   ring in this thread, abstract `AF_UNIX` addresses, stores with 4096-byte
   blocks and O_DIRECT in a temporary directory `iow.<pid>.XXXXXX` of the
   working directory, which `iow_close` removes, and real time.
-- *Executor stack*, from the engine down: `pure_executor`, armed around
+- *Driver stack*, from the caller down: `pure_executor`, armed around
   the engine calls above (W5); a hook that applies the test's
   targeted rules (fail a matched record's completions; make it fail in the
   kernel before it runs, so that it takes no buffer, moves no byte and
@@ -361,7 +363,10 @@ clusters, 4096 reply records and eight streams per node and role.
   errno until the test clears it (`iow_fail_submit`), each refused call
   first taking a prefix the test sets, rounded up to a LINK chain's end,
   with every `PROVIDE` of the batch when it takes any; optionally
-  `faulty_executor`; the simulation's handle or the ring. Of the hook's
+  `faulty_executor`; the simulation's handle or the ring. The engine's
+  registrar goes through the same stack for both registration callbacks.
+  The harness draws the engine seed through the wrapped executor before
+  each init, including restart; layout draws nothing. Of the hook's
   rules, `iow_fail_kinds` fails an engine's records of chosen slot kinds
   with an errno, before they run or, where Linux would have it so, once
   they ran, and counts them; `iow_shortage` and `iow_environment` list the
@@ -433,14 +438,17 @@ clusters, 4096 reply records and eight streams per node and role.
 - *Streams.* A request starting with `IOW_STREAM_MAGIC` names a pattern the
   source writes (seed, length, piece size, BUFFERS or FILE writes, an early
   CLOSE status or a refused SERVE); the requester checks every byte (W4).
-- *The loop.* `io_world` drives the engine's four primitives. It handles
-  executor refusals itself: the records not taken are kept, less the
+- *The loop.* `io_world` drives the engine's four primitives. The Linux
+  driver keeps placed SQEs; `io_world` handles executor refusals by
+  keeping only the records not taken, less the
   `PROVIDE` records when any was taken, and offered first and alone,
   with no intervening prepare, after a delay computed with
   `vsr_io_engine_backoff`. In simulation a call with no records waits out
   the delay; on rings the world sleeps at most a millisecond and rechecks
   CQEs next round rather than polling a `DEFER_TASKRUN` ring externally.
-  A programming errno aborts the test.
+  A programming errno aborts the test. The world's generic environment-error
+  handling may back off on `-EIO`, but a real split leaves the Linux driver
+  stopped; a later call cannot submit the severed suffix.
 - *Helpers* open groups, commit requests, reconfigure, and run the loop
   until a predicate holds or a span of world time passes (20 s for the
   group helpers, which then dump the nodes and abort). A test may look at

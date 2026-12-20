@@ -8,8 +8,9 @@ results.
 
 - io_uring has no operation that lists a directory. `vsr_io_ring_prep`
   opens the path, seeks, reads and closes, then leaves a NOP carrying the
-  result. The owning executor calls prep for a standalone listing in
-  `submit_and_wait`.
+  result. On Linux this blocks the caller in prep, not in an engine
+  primitive or a kernel SQE. The Linux test driver calls prep for a
+  standalone listing in `submit_and_wait`.
 - The simulation lists its tree, as a path record with a latency.
 - The record names the directory by path, like OPENAT, so no registered slot
   and no descriptor is held between two reads.
@@ -24,8 +25,8 @@ Why:
 - The store plans records and makes no system call
   (decisions/pure-engine-primitives). A listing made any other way would
   escape the simulation, its crashes and its faults.
-- The call blocks the loop for one directory read. Only a store that is
-  opening lists, and the directory holds a handful of names.
+- The call blocks the loop for one directory read. A store lists only while
+  opening, either at startup or when another replica is attached later.
 
 Rejected:
 

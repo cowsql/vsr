@@ -13,12 +13,17 @@ header is needed. The test driver also uses raw `io_uring_setup` and
 
 The supported baseline for the kit is Linux 6.18. Neither kit init nor
 the test driver probes opcodes or uses a fallback for older kernels.
-Requirements for an application-owned ring are in `include/vsr-io.h`; an
-older kernel reports missing operations when called, not through a version
-check at init. The test driver maps the kernel's own ring pages and uses
-its caller's storage only for state and translation tables. Closing a ring
-is asynchronous: it cannot establish that request targets or translations
-can be reclaimed (decisions/executor-is-the-seam).
+Requirements for an application-owned ring are in `include/vsr-io.h`:
+`SUBMIT_ALL`, ordinary SQE and CQE sizes, no `IOPOLL`, and the caller's sparse
+file and buffer tables covering the engine's reservations. One thread
+prepares, submits, reaps and registers. An older kernel reports missing
+operations when called, not through a version check at init. The only
+system calls in prep serve `GETDENTS` and a `PROVIDE` head refresh on
+insufficient cached room (decisions/directory-listing and
+decisions/provided-ring-head). The test driver maps the kernel's own ring
+pages and uses its caller's storage only for state and translation tables.
+Closing a ring is asynchronous: it cannot establish that request targets
+or translations can be reclaimed (decisions/executor-is-the-seam).
 
 A vectored zero-copy send from a registered region uses `SENDMSG_ZC` with
 `FIXED_BUF`, not `SEND_ZC` with a vectored fixed buffer. The former works

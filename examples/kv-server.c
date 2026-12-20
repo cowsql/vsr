@@ -780,6 +780,26 @@ static struct vsr_io_address peer_address(const struct sockaddr_in *address)
     return peer;
 }
 
+static bool seed_engine(struct vsr_io_options *options)
+{
+    unsigned char *at = (unsigned char *)options->seed;
+    size_t left = sizeof(options->seed);
+
+    while (left != 0) {
+        ssize_t n = getrandom(at, left, 0);
+
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n <= 0) {
+            return system_ok("the engine's seed", n == 0 ? -EIO : -errno);
+        }
+        at += n;
+        left -= (size_t)n;
+    }
+    return true;
+}
+
 static bool open_engine(struct server *s)
 {
     struct vsr_io_address own =
@@ -788,7 +808,7 @@ static bool open_engine(struct server *s)
     struct vsr_io_layout layout;
 
     memset(&options, 0, sizeof(options));
-    options.executor = kv_ring_registrar(s->ring);
+    options.registrar = kv_ring_registrar(s->ring);
     options.node = s->options->node;
     options.listen = &own;
     options.listen_count = 1;
@@ -816,7 +836,7 @@ static bool open_engine(struct server *s)
     options.stream_chunk_bytes = 16 * KIB;
     if (!options_ok("the engine", vsr_io_layout(&options, &layout)) ||
         !allocate(&layout.metadata, &s->engine_memory) ||
-        !allocate(&layout.payload, &s->pool_memory) ||
+        !allocate(&layout.payload, &s->pool_memory) || !seed_engine(&options) ||
         !registered("the engine's payload pool",
                     vsr_io_init(&options, &s->engine_memory, &s->pool_memory,
                                 &s->io))) {

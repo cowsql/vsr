@@ -1,14 +1,16 @@
 # Applications own cross-engine wakeups; socket options are two records
 
-Governs: `include/vsr-io.h`, `tests/lib/uring_executor.c`, `src/sim/exec.c`
+Governs: `include/vsr-io.h`, `include/vsr-sim.h`, `tests/lib/uring_executor.c`, `src/sim/exec.c`
 Formerly: 30
 
 Engines share nothing, one per thread. Only the owner thread calls into an
 engine. An application queues work for another engine and wakes its owner
 loop through a mechanism of its choice, for example an `eventfd` or a
-native `MSG_RING` entry. The borrowed-ring kit does not wake a ring. The
-executor interface still has `wake`: Linux tests use an eventfd and the
-simulation marks its node ready.
+native `MSG_RING` entry. Neither the engine nor the borrowed-ring kit
+provides a wake function. A `DEFER_TASKRUN` ring does not reliably wake
+epoll or another ring polling its fd; omit that flag if the loop waits
+elsewhere. The executor interface in `vsr-sim.h` has `wake` for tests:
+the Linux driver uses an eventfd, and the simulation marks its node ready.
 
 Socket options are two executor operations, `GETSOCKOPT` and `SETSOCKOPT`.
 What each serves on both executors is in

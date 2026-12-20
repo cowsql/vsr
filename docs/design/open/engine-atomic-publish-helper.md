@@ -8,8 +8,9 @@ The engine publishes a fetched clients file in two steps
 renames it to `clients-<id>`. The SNAPSHOT_SYNC the core issues for that
 snapshot then fdatasyncs the file and fsyncs the directory. An application
 that wants the same for its own files must build the sequence again from
-executor records, because the engine's is not public. It stays private
-until a need appears (decisions/helpers-deferred).
+submission records, because the engine's sequence is not public. It stays
+private until a need appears (decisions/helpers-deferred).
 
-A public helper in `include/vsr-io.h` that runs the sequence over the
-engine's executor would close this, once an application asks for one.
+A public helper in `include/vsr-io.h` that plans the same sequence of
+records for the caller's driver would close this, once an application
+asks for one.

@@ -13,9 +13,7 @@
 #include <stdalign.h>
 #include <stdatomic.h>
 #include <stddef.h>
-#include <stdlib.h>
 #include <string.h>
-#include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
@@ -574,7 +572,7 @@ static int translate_timeout(struct vsr_io_ring *kit,
         return -EINVAL;
     }
     if (record->op_flags & VSR_IO_TIMEOUT_ABSOLUTE) {
-        flags |= IORING_TIMEOUT_ABS; /* CLOCK_MONOTONIC, the executor's. */
+        flags |= IORING_TIMEOUT_ABS; /* CLOCK_MONOTONIC. */
     }
     to_timespec(record->offset, ts);
     if (record->opcode == VSR_IO_SQE_TIMEOUT) {
@@ -913,8 +911,7 @@ static int translate(struct vsr_io_ring *kit, const struct vsr_io_sqe *record,
 }
 
 /* A NOP completing with `result` in the record's place: a record the
- * translation rejected, which fails its chain, or one the executor ran
- * itself. */
+ * translation rejected, which fails its chain, or one run synchronously. */
 void vsr_io_ring_inject_result(struct io_uring_sqe *sqe,
                                const struct vsr_io_sqe *record, int result,
                                bool link)
@@ -1207,32 +1204,12 @@ int vsr_io_ring_provide(struct vsr_io_ring *kit, uint16_t group,
     return 0;
 }
 
-static void kit_random(void *ctx, void *bytes, size_t size)
-{
-    unsigned char *at = bytes;
-
-    (void)ctx;
-    while (size > 0) {
-        ssize_t n = getrandom(at, size, 0);
-
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            abort(); /* No entropy source: nothing sound to return. */
-        }
-        at += n;
-        size -= (size_t)n;
-    }
-}
-
-static const struct vsr_io_executor_ops registrar_ops = {
-    .random = kit_random,
+static const struct vsr_io_registrar_ops registrar_ops = {
     .update_buffer = kit_update_buffer,
     .buffer_ring = kit_buffer_ring,
 };
 
-struct vsr_io_executor vsr_io_ring_registrar(struct vsr_io_ring *kit)
+struct vsr_io_registrar vsr_io_ring_registrar(struct vsr_io_ring *kit)
 {
-    return (struct vsr_io_executor){.ops = &registrar_ops, .ctx = kit};
+    return (struct vsr_io_registrar){.ops = &registrar_ops, .ctx = kit};
 }

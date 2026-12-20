@@ -42,19 +42,19 @@ The core's principles carry over one level down:
 | Principle | In this layer |
 | --- | --- |
 | Single-threaded and event-driven | One engine per thread. No lock on any hot path; threads share nothing |
-| Pure planners, like `vsr_step` | The four primitives, and every module they reach, compute over caller memory. They emit work records and consume completion records, and never call the executor |
+| Pure planners, like `vsr_step` | The four primitives and every module they reach compute over caller memory. They emit work records and consume completion records, without calling the registrar or the kernel |
 | Cache-friendly layouts | Contiguous arrays and fixed capacities. Completions are dispatched by table index, not by lookup |
 | Zero copy where possible | Received bytes feed the core, the application and forwarded sends in place. Sends from the pool are zero-copy fixed-buffer sends |
-| Caller memory, no `malloc` | Layout functions size every region, and the caller supplies it. The pool and the store's tail ring are registered with the executor |
-| No callbacks | The application boundary is the core's own vocabulary of ops and events |
-| No hidden clock or randomness | The caller passes time to poll and prepare. Init seeds the generator using the executor |
+| Caller memory, no `malloc` | Layout functions size every region, and the caller supplies it. The registrar installs the engine's pool, provided-buffer ring and store tail regions |
+| No application callbacks | The application boundary is the core's own vocabulary of ops and events |
+| No hidden clock or randomness | The caller passes time to poll and prepare, and supplies the seed at init |
 
 ## Invariants
 
 1. **Pure primitives.** `vsr_io_complete`, `vsr_io_poll`, `vsr_io_submit`
-   and `vsr_io_prepare` never call the executor. Registration work goes out
-   as `FILES_UPDATE` and `PROVIDE` records
-   (decisions/pure-engine-primitives). The engine calls the executor only
+   and `vsr_io_prepare` never call the registrar or the kernel. Run-time
+   registration work goes out as `FILES_UPDATE` and `PROVIDE` records
+   (decisions/pure-engine-primitives). The engine calls the registrar only
    in `vsr_io_init`, `vsr_io_deinit`, `vsr_io_attach` and `vsr_io_detach`.
 2. **No allocation.** Every region comes from the caller. A layout function
    sizes it with checked arithmetic, and init or attach carves it with the
@@ -64,7 +64,7 @@ The core's principles carry over one level down:
 4. **Explicit time and one seed.** The clock reaches the engine
    as the `now_ns` of `vsr_io_poll` and `vsr_io_prepare`, and the engine's
    time never goes back (`vsr_io_engine_advance`). The engine seeds its
-   generator once at init from the executor's `random`
+   generator once at init from the caller's `vsr_io_options.seed[4]`
    (decisions/engine-entropy).
 5. **Tagged records.** Every record the engine submits carries
    `vsr_io_options.owner` in the top byte of `user_data`. A completion
@@ -142,12 +142,18 @@ Where a flag is named after an io_uring flag, its semantics are io_uring's.
 On Linux the caller translates records through `vsr_io_ring_*` and drives
 its own ring (decisions/executor-is-the-seam).
 
-The simulation ([sim.md](../sim.md)) and the Linux test driver both
-implement `struct vsr_io_executor_ops`, which runs batches of these records
-and provides the clock, entropy, resource registration and wakeups
-(decisions/runtime-executor-indirection). [uring.md](uring.md) holds their
-contract. The borrowed-ring kit supplies the engine's registration and
-entropy callbacks, not loop operations.
+The engine's only driver interface is the lifecycle registrar. It has two
+operations, `update_buffer` for fixed-buffer regions and `buffer_ring` for
+provided-buffer rings. `vsr_io_ring_registrar` packages those operations
+for the borrowed ring; `vsr_sim_registrar` does so for a simulated node
+incarnation. The caller supplies the seed separately.
+
+The simulation ([sim.md](../sim.md)) and the Linux test driver implement
+`struct vsr_io_executor_ops` from `vsr-sim.h`. That interface runs batches
+of the same records and provides the clock, entropy, registration and
+wakeups for test drivers, not for the engine
+(decisions/runtime-executor-indirection). [uring.md](uring.md) states the
+shared record semantics and the test executor contract.
 
 ### A loop-less library
 
@@ -193,10 +199,13 @@ engine again. Poll steps and prepare only flushes, so the iteration is the
 batching unit; the caller sets any completion batching policy.
 
 On an application-owned ring, the caller reserves space for the whole
-engine batch, translates it in order with `vsr_io_ring_prep` and publishes it
-together. It translates completions with `vsr_io_ring_cqe`. Ring submission
-and wait errors are the caller's to handle, not engine status. See the
-[ring contract](uring.md) and [the kv example](../../../examples/README.md).
+engine batch before prepare, translates it in order with `vsr_io_ring_prep`
+and publishes it together. It translates completions with `vsr_io_ring_cqe`.
+Ring submission and wait errors are the caller's to handle, not engine
+status. A short enter at a chain boundary leaves entries for another enter;
+a severed linked suffix must not be submitted as it stands. Do not rely on
+external poll wakeups with `DEFER_TASKRUN`. See the [ring contract](uring.md)
+and [the kv example](../../../examples/README.md).
 
 ### Engines and threads
 
@@ -283,15 +292,16 @@ The planners' implementation files (`link.c`, `stream.c`, `store.c`,
 `snapshot.c`) include `engine.h` and take `struct vsr_io *` to reach the
 engine-wide tables, as the core's modules take `struct vsr *`. Through it
 they call one another: the link module hands stream frames to the stream
-module, and the snapshot module moves clients files over streams. Apart
-from the executor itself, only `engine.c` and `replica.c` call into the
-executor (invariant 1). `client.c` uses
+module, and the snapshot module moves clients files over streams. Only
+`engine.c` and `replica.c` call the registrar (invariant 1). `client.c` uses
 `crc32c.h` and nothing else of the I/O layer.
 
 The borrowed-ring kit in `uring.c` uses `io_uring_register` for buffer
-work, `openat`, `lseek`, `getdents64` and `close` for directory listings,
-and `getrandom` for entropy. Setup, mapping and entering a ring belong
-outside the library. The simulation allocates on the heap.
+work (including a provided-buffer-ring head query when cached room runs
+out), and `openat`, `lseek`, `getdents64` and `close` for directory listings.
+Ring setup, mapping, submission, waiting, reaping and closing belong outside
+the library, as does choosing the engine seed. The simulation allocates on
+the heap.
 All of it is one archive, `src/libvsr.a` (decisions/one-library-archive).
 
 ## Edges
@@ -324,8 +334,8 @@ All of it is one archive, `src/libvsr.a` (decisions/one-library-archive).
   `VSR_AGAIN` for a full queue; `VSR_EBUSY` for close, deinit and detach
   called too early and for attach with every replica entry taken; or an
   `enum vsr_io_status` where the result is an op's completion. A negative errno appears in completion records,
-  in the executor's return values, in the public calls that pass an
-  executor's errno through (`vsr_io_init`, `vsr_io_attach`,
+  in the test driver's return values, in the public calls that pass a
+  registrar's errno through (`vsr_io_init`, `vsr_io_attach`,
   `vsr_io_deinit`), and in `vsr_io_stats.failure`,
   `vsr_io_node_status.last_error` and `vsr_io_store_status.error`.
 - **Fatal engine errors** set `vsr_io_stats.failure`: a failed PROVIDE, or a

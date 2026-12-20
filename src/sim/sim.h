@@ -468,6 +468,7 @@ uint64_t vsr_sim_add(uint64_t a, uint64_t b); /* Saturating. */
 
 /* exec.c: the ops table and the per-record semantics. */
 extern const struct vsr_io_executor_ops vsr_sim_executor_ops;
+extern const struct vsr_io_registrar_ops vsr_sim_registrar_ops;
 struct vsr_sim_op *vsr_sim_op(const struct vsr_sim_node *node, uint32_t op);
 /* The op's terminal completion: verifies ownership, posts the CQE unless
  * SKIP_SUCCESS hides it, drops the op's object reference, frees the op (a

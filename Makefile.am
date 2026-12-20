@@ -627,6 +627,7 @@ tests_integration_kv_server_SOURCES = tests/integration/kv_server.c \
 tests_integration_kv_server_CPPFLAGS = $(examples_kv_CPPFLAGS) \
   -I$(top_srcdir)/examples -I$(top_srcdir)/tests
 tests_integration_kv_server_LDFLAGS = $(AM_LDFLAGS) -Wl,--wrap=signalfd \
+  -Wl,--wrap=getrandom \
   -Wl,--wrap=socket -Wl,--wrap=vsr_io_attach -Wl,--wrap=vsr_io_detach \
   -Wl,--wrap=vsr_io_replica_core -Wl,--wrap=vsr_io_replica_status \
   -Wl,--wrap=vsr_deinit -Wl,--wrap=vsr_io_poll -Wl,--wrap=vsr_io_complete \

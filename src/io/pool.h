@@ -12,7 +12,7 @@
  * reference counts and the provided-buffer ring bookkeeping
  * (docs/design/io/engine-tables.md, "Pool"). A pure planner: it decides which
  * slabs to hand to the kernel and records what completions report; the
- * engine turns its decisions into executor calls.
+ * engine emits its provision decisions as records.
  *
  * Slab states:
  *   FREE    on the free list, referenced by nobody
@@ -41,7 +41,7 @@
  * to the ring would never come back on an idle engine.
  *
  * Ids are the provided-buffer ids (0..slabs-1) and double as slab indexes;
- * the pool region is registered as ONE region with the executor, so a
+ * the registrar installs the whole pool as ONE region, so a
  * FIXED_BUFFER record for any slab names region_index and addresses the
  * bytes directly.
  */
@@ -186,7 +186,7 @@ void vsr_io_pool_recv_end(struct vsr_io_pool *pool, uint16_t buffer_id);
 
 /*
  * Provision planning for vsr_io_prepare: fills up to capacity buffers to
- * hand to the executor's provide(), moving them FREE -> KERNEL, never below
+ * hand to the ring via a PROVIDE record, moving them FREE -> KERNEL, never below
  * the provision floor and nothing while the ring is not registered.
  * `starved` records that a RECV completed with -ENOBUFS, so the link module
  * re-arms receives once the ring holds a buffer again.

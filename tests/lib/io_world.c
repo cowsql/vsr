@@ -1065,7 +1065,6 @@ struct vsr_io_options iow_engine_options(struct iow_node *n)
     struct vsr_io_options options;
 
     memset(&options, 0, sizeof(options));
-    options.executor = n->ex;
     options.node = n->index + 1;
     options.listen = &n->address;
     options.listen_count = 1;
@@ -1149,7 +1148,7 @@ static void engine_init(struct iow_node *n, const struct vsr_io_options *custom)
 
     node_executor(n);
     options = custom != NULL ? *custom : iow_engine_options(n);
-    options.executor = n->ex;
+    options.registrar = pure_executor_registrar(&n->pure);
     options.listen = &n->address;
     n->options = options;
     n->options.listen = &n->address;
@@ -1160,6 +1159,8 @@ static void engine_init(struct iow_node *n, const struct vsr_io_options *custom)
     metadata.size = layout.metadata.size;
     payload.base = bank(BANK_PAYLOAD, n->index, n->bank, 0);
     payload.size = layout.payload.size;
+    /* Each open, including a restart, takes a fresh draw, never layout. */
+    n->ex.ops->random(n->ex.ctx, options.seed, sizeof(options.seed));
     {
         int rc = vsr_io_init(&options, &metadata, &payload, &n->io);
 
@@ -2801,7 +2802,7 @@ void iow_iterate(struct iow_node *n)
     }
     if (n->kept_count > 0 && (iow.backend == IOW_SIM || now >= n->retry_at)) {
         /* A refused submission's records go out first and alone, with no
-         * prepare until they are taken (vsr-io.h's loop). */
+         * prepare until the test driver takes them. */
         memcpy(sqes, n->kept, (size_t)n->kept_count * sizeof(sqes[0]));
         count = n->kept_count;
         deadline = now;

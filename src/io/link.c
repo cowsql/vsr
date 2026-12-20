@@ -990,7 +990,7 @@ static void link_build_append(struct vsr_io_link *link, const void *base,
                               size_t length)
 {
     LINKS_ASSERT(link->inflight == 0 && link->vec_count < VSR_IO_SEND_VECTORS);
-    /* vsr_io_vec is the executor's descriptor and is not const-qualified;
+    /* vsr_io_vec is the record's descriptor and is not const-qualified;
      * a send never writes through it. */
     /* NOLINTNEXTLINE(performance-no-int-to-ptr) */
     link->vecs[link->vec_count].base = (void *)(uintptr_t)base;

@@ -1100,7 +1100,7 @@ int vsr_io_submit(struct vsr_io *io, const struct vsr_io_event *events,
 
 /* Pool provision (decisions/pure-engine-primitives): the slabs above the
  * provision floor go to the ring through one PROVIDE record at the end of the
- * batch, which the executor runs before the batch's other records, so a receive
+ * batch, which the caller applies before submitting the batch, so a receive
  * armed or re-armed in this batch already sees them. The pool counts them
  * KERNEL from here; the record's place in the batch is set aside first. */
 static void provide_record(struct vsr_io *io, struct vsr_io_sqe *sqe,

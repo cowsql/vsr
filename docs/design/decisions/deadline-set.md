@@ -9,8 +9,8 @@ interval, the sync delay, stream inactivity, the snapshot module's step
 retry) is an entry of one deadline set. `vsr_io_prepare` reports the
 earliest entry as its deadline, unless a deferred completion is due
 sooner (decisions/step-loop), its batch filled, or a stream waits for
-nothing but the next poll. The last two make the deadline now. The loop
-passes it to the executor's wait. `vsr_io_poll` drains the entries that are
+nothing but the next poll. The last two make the deadline now. The caller
+uses it to bound the loop's wait. `vsr_io_poll` drains the entries that are
 due. It dispatches the link, dial and stream entries to their modules. The
 core, flush, sync and snapshot entries need no dispatch, since the poll's
 TIME event and the store's and snapshot module's polls check them.

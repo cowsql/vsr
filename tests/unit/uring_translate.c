@@ -1073,15 +1073,11 @@ static void test_ring_init(void)
           sqes[1].nop_flags == IORING_NOP_INJECT_RESULT &&
           (int32_t)sqes[1].len == -EINVAL);
 
-    struct vsr_io_executor registrar = vsr_io_ring_registrar(kit);
-    const struct vsr_io_executor_ops *ops = registrar.ops;
+    struct vsr_io_registrar registrar = vsr_io_ring_registrar(kit);
+    const struct vsr_io_registrar_ops *ops = registrar.ops;
 
-    CHECK(ops != NULL && ops->random != NULL && ops->update_buffer != NULL &&
+    CHECK(ops != NULL && ops->update_buffer != NULL &&
           ops->buffer_ring != NULL);
-    CHECK(ops->now == NULL && ops->submit_and_wait == NULL &&
-          ops->reap == NULL && ops->register_files == NULL &&
-          ops->update_file == NULL && ops->register_buffers == NULL &&
-          ops->provide == NULL && ops->wake == NULL);
     CHECK(ops->update_buffer(registrar.ctx, options.buffer_regions, NULL) ==
           -EINVAL);
     /* In-range updates on a borrowed table go to the kernel, which may be
