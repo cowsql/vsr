@@ -1,6 +1,7 @@
 # Bring vsr back to the paper
 
-Status: draft. The project owner asked for the assessment; he hasn't agreed to the plan yet.
+Status: agreed by the project owner on 2026-12-20 (choice 1: the whole plan). Tasks 768 and 769 are
+cancelled. `goals.md` holds the goals of the milestone that replaces them.
 
 Read for this: "Viewstamped Replication Revisited" (Liskov and Cowling), sections 2 to 8; main at
 `54cd683ec6be` (protocol contract, model, the recovery, epoch and transfer docs, about twenty
@@ -90,7 +91,8 @@ Nothing of it is in main. Every merged change serves the restart round:
 | later | separating a restored prefix from a whole history; the round itself | drop, stop |
 
 Perhaps worth keeping: the test crash that keeps a chosen part of the unflushed writes, and the
-split of the two largest contract documents. Task 768 was asked to say what else.
+split of the two largest contract documents. Neither is in the new goals. Task 768 was cancelled
+before it could say what else.
 
 ## Earlier rulings this ends
 
@@ -104,25 +106,10 @@ Shortage of memory, disk or network still never stops a node, and full disks sti
 
 ## Plan
 
-1. Cancel tasks 768 and 769. Their branch is not landed.
-2. One small milestone from main:
-   - **permanent-loss**: items 1 and 2. A member that knows of more than `f` members of its group
-     recovering, itself included, says so in its status. So does a member without its state in a
-     group with `f = 0`. The single-donor rebuild for `f = 0` goes, and both open records with it.
-     Check: in both modes, a scripted group of three with two members that lost their state reports
-     the loss on every live member and serves nothing; with one such member it recovers and never
-     reports it; the two schedules of the open records end in the report.
-   - **fence-restart**: item 4. Check: `crash_in_transfer` in `tests/regression/donor_changes_view.c`
-     without the part that skips the window.
-   - **plain-learners**: item 3.
-   - The rule above goes into `DESIGN.md`, and a list of the kept additions with their reasons into
-     `docs/design/model.md`, so that later work is judged by it.
-   - No campaigns; short scripted tests only.
+`goals.md`: fence-restart (item 4), plain-learners (item 3), permanent-loss (items 1 and 2, the rule
+in `DESIGN.md` and the list of additions in `docs/design/model.md`), one after the other, since all
+three change `src/transition.c`.
 
 ## Open questions
 
-1. How the loss is reported. Recommended: a flag in `vsr_status`, with the member staying
-   RECOVERING. It needs no new message, since a recovering member already sends RECOVERY to every
-   other one, and a report made too early clears itself. Latching FAILED would need a proof that all
-   of them were recovering at one moment.
-2. Whether vsr needs witnesses at all. Recommended: leave them for now and ask separately.
+1. Whether vsr needs witnesses at all. Recommended: leave them for now and ask separately.

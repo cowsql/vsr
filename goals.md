@@ -1,118 +1,95 @@
-## healthy-members: Fix the defects that stop a healthy member
+## fence-restart: Let a durable member with its disk rejoin at once
 
-**Problem.** Seven recorded defects (`docs/design/open/`) need no membership change and no
-damaged disk:
+**Problem.** `open/epoch-fence-restart-owes-recovery`: under `VSR_DURABLE`, a member that lacks
+the boundary of a new epoch stores a RECOVERING record, which ends its votes in the old epoch.
+If it crashes before it stores anything for the new one, it starts a quorum recovery, though its
+disk is intact and the record says that it owes none. With one more member down the group then
+stops. The paper lets such a node rejoin as soon as it has read its disk (4.3).
 
-| Record | Effect |
-| --- | --- |
-| `recovery-refuses-lower-view` | under `VSR_REPLICATED`, a member that was cut off, called a view and then crashed never recovers: it refuses every answer from its group's lower view, and no restart helps |
-| `commit-overtakes-start-view` | a member ends FAILED because a COMMIT arrives before its view's START_VIEW |
-| `waiting-route-reproposed-without-body` | a primary fails, or the process crashes, on a request whose body it gave up |
-| `catchup-abandoned-by-view-change-call` | members that lag replace each other's catch-up by a view round, for ever |
-| `full-log-keeps-a-stale-tail` | a member whose log is full can't replace an uncommitted entry, and the group answers nothing |
-| `limit-from-deposed-primary` | a client is told that a request will never execute, though it did |
-| `stream-close-while-dialing` | `vsr_io_close` never finishes while a stream is still dialing |
+**Change.** A durable restart from a RECOVERING record that owes nothing goes on with the handoff
+it was in. It casts no vote in the old epoch, and it finds the new epoch again by asking the
+members it knows. First a regression test that fails, then the fix, then the record goes.
 
-**Change.** In this order, for each: a scripted regression test that fails, then the fix.
-Each record proposes one. The first is the most serious, as the owner's rule is that a
-crashed node can always start again. Its fix must keep what the stored view protects: the
-member may have called that view or voted in it. `docs/protocol.md` "Messages from before a
-crash" holds the argument to extend.
+**Does not change.** A record that owes a recovery still leads to one. So does every restart in
+replicated mode. The fix shouldn't need a new stored or sent field, or a new flush; if it does,
+ask before building it.
 
-**Does not change.** Quorums, the wire format and the log format.
+**Check.** `crash_in_transfer` in `tests/regression/donor_changes_view.c` without the part that
+skips this window. The member never votes in the old epoch after the restart.
+`recovery_before_boundary`, `epoch_announcement_recovery` and `review_epoch_recovery_vote` pass
+unchanged. `make check` passes.
 
-**Check.** One test per record, failing before its fix. The replays that the records name
-pass, and so do the scheduler runs of `make check`. No campaign (`CODING.md`).
+Pull request #306 closed the same record on a branch that won't land. It may be read for the
+idea. It rests on flushes and restart rules that must not come back.
 
-## group-changes: Fix members that get stuck when the group changes
-After: healthy-members
+## plain-learners: Remove the round that settles a learner's debt
+After: fence-restart
 
-**Problem.** Ten recorded defects leave a member, or the whole group, stuck around a
-membership change. In this order:
+**Problem.** A learner that restarts without its state owes a quorum recovery, since it may have
+voted in a group it no longer knows (`decisions/lost-learner-recovers-by-quorum`). That is the
+paper's recovery and stays. `decisions/learner-settles-its-debt` adds a round of our own, in which
+the learner asks a quorum of a group it isn't in to prove that it never voted. The paper has
+nothing like it, and the case works without it.
 
-| Record | Effect |
-| --- | --- |
-| `epoch-transfer-needs-normal-donor` | the whole group stops, with no crash; the most frequent in the random tests |
-| `removed-donor-left-behind` | a learner, or a removed member, waits for ever |
-| `seeded-recovery-never-installs` | a member that restarts without a store, with the current group as its seed, never votes again |
-| `check-epoch-blocks-transfer` | a transfer into the new epoch never ends |
-| `demoted-before-installed` | a witness never installs the epoch |
-| `promoted-witness-restores-older-checkpoint` | a witness made full is left with a gap in its log |
-| `steady-record-races-hard-state` | the store goes back to an older state; by reading, no committed write is lost |
-| `removed-member-warms-as-learner` | a removed member follows as a learner and doesn't retire |
-| `discovery-sources-all-retired` | a restarted member that knows only retired members never finds its group |
-| `learner-cannot-prove-it-never-voted` | restarted learners count against the `f` of the group that admits them |
+**Change.** Remove the round: `ROUND_SETTLE`, the mark on its target, the slot in which a member
+answers RECOVERY from a learner, its turns with the warm-up, its tests and its decision record.
+A learner that owes a recovery keeps the debt until a group that tolerates a fault names it, and
+recovers there by quorum. Record in `decisions/lost-learner-recovers-by-quorum` that the round was
+tried and why it went.
 
-**Change.** As above, one scripted test and one fix per record. For
-`discovery-sources-all-retired`, the contract says that the host gives a restarted member a
-seed that names at least one current member, and the random tests do so. Retired members
-don't go on redirecting: that fails once their machines are gone. For
-`removed-member-warms-as-learner`, the member retires, as any other removed member does. The goal also closes two
-defects of the tests that cloud the replays, `harness-applied-before-install-completes` and
-`test-iocluster-warm-checkpoint-deferred`.
+What a host must know, in `docs/vsr-api.md` "Initialization" and `docs/protocol.md`:
+- a learner that restarted without durable state, which in replicated mode is every restart, counts
+  as one of the unavailable members of the group that admits it, at most `f` of them;
+- a replica that never voted in any group can instead be started with JOIN and an empty store
+  before the RECONFIGURE, and owes nothing.
 
-**Check.** One test per record, failing before its fix. The replays that the records name
-pass, and so do the scheduler runs of `make check`. No campaign (`CODING.md`); a failure met
-on the way that has no record gets one.
+**Does not change.** Warm-up, who may be admitted, the stored field `recovery_owed`, and the rule
+that a learner behind its group counts as unavailable.
 
-## cold-start: A replicated group comes back after an outage of all its nodes
-After: healthy-members, group-changes
+**Check.** `admitted_recovery` still shows that an admitted learner without its state recovers from
+a quorum and only then votes. One scripted test in each durability mode: a group of three replaces
+a dead member by a learner that lost its state while it warmed up, reaches STEADY and loses nothing.
+The schedulers of `tests/fuzzy/` count such a learner when they choose a membership. RECOVERY from
+a sender that the group doesn't name gets no answer. `make check` passes.
 
-**Problem.** Under `VSR_REPLICATED` a restarted member recovers from `q = n - f` others that
-are NORMAL. With more than `f` members recovering at once that never happens again, even with
-every disk intact. One power cut does this to a whole group.
+## permanent-loss: Report a group that lost too many members
+After: plain-learners
 
-**Rule.** The group comes back by itself with what the disks kept. The mode gives up
-durability, not availability: operations answered shortly before the outage may be gone, and
-vsr says so.
+**Problem.** In the paper a member counts as failed until it has recovered its state (8.2), and the
+group survives at most `f` of those. Main departs from this twice:
 
-**Change.** A new round, run only when ordinary recovery is impossible. The milestone's text,
-"Notes for cold-start", has the rules in full; they are part of this goal.
-- It runs once every member has answered and more than `f` are stuck. An operator may name a
-  member that is gone for good.
-- An answer is a promise not to vote, commit or recover otherwise until the round ends.
-- The best surviving history wins. Members without a store offer nothing, and with more than
-  `f` of those the round waits for the operator.
-- The group goes on under a restart number that orders before the view. It is stored, flushed
-  and carried by every message.
-- Members that come late drop what they have and rebuild from the group.
-- The status, every reply and the client library report the restart. A causal read never
-  succeeds for a position that was lost.
-- A `VSR_DURABLE` group that lost more than `f` disks runs the round only on an operator's
-  call.
+1. With more than `f` members without their state, each waits in RECOVERING for ever, and the host
+   isn't told.
+2. With `f = 0` a member that lost its state installs an epoch from one donor and goes on. Members
+   can then commit different entries: `open/faultless-primary-reuses-op`,
+   `open/lost-state-installs-partial-log`.
 
-Settle in the design, before any code: a crash during the round, and an outage in the middle
-of a membership change.
+**Change.**
+- Remove the second case. A member that owes a recovery never installs an epoch that names it from
+  one donor, also with `f = 0`; it stays RECOVERING. Both open records go. A replica that the epoch
+  doesn't name still follows from one donor, as now.
+- A new flag in `vsr_status.waiting` says that the group has lost too many members. A member sets it
+  when, for `view_timeout_ns`, more than `f` members of its current group, itself included, have
+  been recovering. It learns that from the RECOVERY messages it gets, in NORMAL, VIEW_CHANGE and
+  RECOVERING alike. With `f = 0` its own loss is enough. Both durability modes are the same here.
+- The flag only reports. The member goes on as it would without it, proposals included, and the flag
+  goes if the group recovers after all. No new message, stored field or option.
+- `docs/vsr-api.md` says what it means for an operator: this group won't come back, and a new one
+  has to be started.
+- The owner's rule, in the text of this milestone, goes into `DESIGN.md`. `docs/design/model.md`
+  gets a section with each deliberate addition to the paper and its reason: votes confirmed in
+  rounds, quorum reads in place of leases, views called by a quorum, the witness rules, the storage
+  limits. Leave out what isn't an addition.
 
-**Does not change.** Recovery with at most `f` members down.
+**Does not change.** Recovery with at most `f` members without their state.
 
-**Check.** `memory_cluster` first gains a crash that keeps a chosen part of the unflushed
-writes: today it loses them all. Its history checks, and those of `io_world`, start a new
-history at a reported restart.
-- All members restart at once, and `f + 1` of them, with disks intact: the group answers again.
-- With the latest writes lost, differently on each node, all members end with the surviving
-  history of one of them. No committed operation is lost that a member
-  which never went down, and which answered, had acknowledged to the primary that committed
-  it or to a later one.
-- With `f` members restarting and all reachable, the round never starts.
-- One member is gone for good and another restarts: with the operator's word the group
-  answers again.
-- A member that returns late with a longer history follows the group.
-- A crash of any member at any step, then a restart: the round finishes.
-- Every store is missing: nothing starts without the operator.
-- A `VSR_DURABLE` group of three that lost two disks stays down until the operator's call,
-  then goes on from the third member's history.
-- A client that saw a write answered learns of the restart from its next reply, and a causal
-  read for a lost position never succeeds.
+**Check.** Short scripted tests, in both modes:
+- Three members, two without their state: every live member reports it, nobody serves a request, and
+  nothing is committed. With one such member, it recovers and nobody ever reports.
+- A rolling restart of all three, each after the one before has recovered: no report.
+- Two members that are cut off but keep their state: no report.
+- The schedules of the two open records end in the report, and no two members commit different
+  entries at one position.
+- A group of one that lost its state reports it.
 
-## random-io-outages: Random outages of the whole group
-After: cold-start
-
-**Change.** `tests/fuzzy/iocluster` draws outages of the whole group under `VSR_REPLICATED`
-too, and lost disks on more than `f` members followed by the operator's call, in both modes.
-Its checks start a new history at each reported restart.
-
-**Check.** The checks it has today hold between restarts, and the group answers again after
-each outage. `make check` runs a few short seeds of it. To show that it finds a fault, put
-one back, stop at the first seed that fails and try at most 200. Two jobs at low priority
-(`CODING.md`).
+`make check` passes.

@@ -1,3 +1,6 @@
+> Ended on 2026-12-20: the first two goals landed, `cold-start` and `random-io-outages` were
+> cancelled. See `paper-alignment.md`. Nothing below "Notes for cold-start" holds any more.
+
 # The second milestone: come back from any crash
 
 The text of the offer. Its goals are in `goals.md`. Facts are from main at `a305d340`.
