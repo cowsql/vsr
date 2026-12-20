@@ -6,9 +6,10 @@ Governs: `src/io/uring.c`, `src/sim/disk.c`, `src/sim/exec.c`, `include/vsr-io.h
 in the executor contract (docs/design/io/uring.md) gives the fields and the
 results.
 
-- io_uring has no operation that lists a directory. The ring runs the
-  record itself, in `submit_and_wait`: it opens the path, seeks, reads and
-  closes, and completes the record through a NOP that carries the result.
+- io_uring has no operation that lists a directory. `vsr_io_ring_prep`
+  opens the path, seeks, reads and closes, then leaves a NOP carrying the
+  result. The owning executor calls prep for a standalone listing in
+  `submit_and_wait`.
 - The simulation lists its tree, as a path record with a latency.
 - The record names the directory by path, like OPENAT, so no registered slot
   and no descriptor is held between two reads.
