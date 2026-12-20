@@ -497,7 +497,9 @@ struct vsr_io_options {
                                      handshake_timeout_ns. */
     uint64_t idle_timeout_ns;     /* Close a link idle this long; 0 never. */
     uint32_t send_coalesce_bytes; /* Gather up to this many bytes per send. */
-    uint32_t zero_copy_bytes;     /* Sends at or above use SEND_ZERO_COPY. */
+    uint32_t zero_copy_bytes;     /* Minimum total vectored SEND bytes, headers
+                                     included, for SEND_ZERO_COPY. A link
+                                     that refused zero-copy sends plain. */
     uint32_t stream_chunk_bytes;  /* Bulk stream frame payload. */
     uint32_t cache_line_bytes;    /* Power of two or 0, else EINVAL; the
                                      engine's layout does not use it
@@ -847,13 +849,13 @@ struct vsr_io_link_wanted {
  * until its STREAM_END is emitted, while WRITE is EINVAL once the stream ended;
  * a CLOSE or WRITE racing a STREAM_END not yet polled may be EINVAL. A file
  * range is on a slot the caller owns: one of the engine's file_slots is
- * EINVAL. The engine sends caller buffers in place, with no copy of its own,
- * and zero-copy only by the send flag rule below: pool memory, or a send of
- * at least zero_copy_bytes, on a link that has not refused zero-copy. A file
- * range is read into pool slabs, stream_chunk_bytes at a time with fixed-buffer
- * reads, and sent chunk by chunk exactly like buffers, so no pipe or splice
- * is involved; a read error, or a file ending inside the range, ends the
- * stream with FAILED.
+ * EINVAL. The engine sends caller buffers in place, with no copy of its own.
+ * The kernel sends zero-copy only by the send flag rule below: a send of at
+ * least zero_copy_bytes, including headers, on a link that has not refused
+ * zero-copy. A file range is read into pool slabs, stream_chunk_bytes at a
+ * time with fixed-buffer reads, and sent chunk by chunk exactly like buffers,
+ * so no pipe or splice is involved. A read error, or a file ending inside the
+ * range, ends the stream with FAILED.
  * Connection loss ends the stream on both sides with VSR_IO_RETRY, as does
  * no progress for handshake_timeout_ns. Request bytes beginning with
  * VSR_IO_LIBRARY_MAGIC are the engine's own and are never offered to the
@@ -942,18 +944,15 @@ struct vsr_io_stream_write {
  * The caller may take slabs of the registered payload pool for its own
  * bytes: request bodies it will submit, file I/O it issues itself. A taken
  * slab is the caller's until released, and the engine does not provide it
- * to the kernel meanwhile. The send rule is exact: a coalesced vectored
- * send whose vectors all lie inside the payload pool (frame headers always
- * do; bodies do when they are received bytes or caller bytes in taken
- * slabs) goes SEND_ZERO_COPY | VECTORED with FIXED_BUFFER on the pool's
- * single registered region; a send with any vector outside the pool (tail
- * buffers, the core arena, caller memory) goes SEND_ZERO_COPY | VECTORED
- * without FIXED_BUFFER, which pins the pages per send, when its bytes reach
- * zero_copy_bytes, and plain VECTORED SEND (kernel copy) below. A link
- * whose socket refuses a zero-copy send (-EOPNOTSUPP: Linux has none on
- * AF_UNIX) sends those bytes again, and everything after, as plain
- * VECTORED SENDs. Release a slab only when no lease, op, or record of the
- * caller still covers it.
+ * to the kernel meanwhile. A coalesced SEND below zero_copy_bytes total,
+ * including frame headers, is plain VECTORED (kernel copy), even from the
+ * pool. At or above that size it goes SEND_ZERO_COPY | VECTORED. Such a
+ * send uses FIXED_BUFFER on the pool's single registered region only when
+ * every vector lies inside the pool; otherwise the kernel pins pages per
+ * send. A link whose socket refuses a zero-copy send (-EOPNOTSUPP: Linux
+ * has none on AF_UNIX) resends those bytes and sends everything after as
+ * plain VECTORED SENDs. Release a slab only when no lease, op, or record
+ * of the caller still covers it.
  * The caller holds at most limits.caller_slabs slabs at once, and the
  * engine never hands the part of that share the caller does not hold to
  * the kernel, which returns a provided slab only once it has filled it.

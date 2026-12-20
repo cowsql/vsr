@@ -14,7 +14,8 @@ Formerly: 84
 - `vsr_io_streams_frame` returns whether it consumed the frame. False keeps
   the frame, which is retried at the next poll, and pauses the link's
   receive (decisions/paused-stream-receive).
-- `vsr_io_streams_sent` is called at every send result and every NOTIF.
+- An established link calls `vsr_io_streams_sent` at send release and at
+  a zero-copy result that does not close the link.
 - `vsr_io_links_send_frame` takes the body header and the payload vectors
   with the CRC over them, pads from the send slab and extends the CRC. It
   is `EBUSY` while a send is in flight or the link's entries, budget,
@@ -22,9 +23,9 @@ Formerly: 84
 
 Why: the stream module owns its link's lifetime and has its own inactivity
 timer (decisions/stream-inactivity-timeout). A window without a free unit
-needs the same retry as a replica without a free region. A zero-copy
-result frees the vectors before the NOTIF, and the NOTIF is when the module
-can append again.
+needs the same retry as a replica without a free region. A send result
+frees the vectors for the next build. A zero-copy send still pins its
+bytes until the NOTIF; a plain send releases at its result.
 
 Rejected: idle-closing stream links, which would cut a stream its own timer
 still covers; a per-link frame queue, where the stream module's retry

@@ -6,8 +6,8 @@ Formerly: 14
 The library offers the application no helper that the I/O contract does not
 need. The one public helper is the slab loan of the registered pool:
 `vsr_io_slab_acquire` lends the caller a slab for its own request bodies
-and file I/O: the engine sends bytes in it with fixed-buffer zero-copy
-sends, and the caller's own records can name the pool's region with
+and file I/O. The slab lets a large all-pool send use fixed-buffer
+zero-copy, and the caller's own records can name the pool's region with
 `FIXED_BUFFER`. `vsr_io_slab_release` returns it once nothing of the
 caller's covers it (decisions/send-memory-and-lent-slabs). The others stay
 internal:

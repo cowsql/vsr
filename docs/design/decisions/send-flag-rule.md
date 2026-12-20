@@ -1,4 +1,4 @@
-# Sends are zero-copy by a vector range rule, plain once a link's zero-copy is refused
+# Send size selects zero-copy; pool residency selects fixed buffers
 
 Governs: `src/io/link.c`, `src/io/link.h`, `src/sim/net.c`, `tests/unit/link.c`, `tests/integration/executor_conformance.c`
 Formerly: 38, 138
@@ -10,14 +10,12 @@ link writes its frame headers into its own send slab, a pool slab
 
 A link chooses each send's flags by an exact rule:
 
-- Every vector inside the pool region (frame headers, received bytes,
-  caller bytes in taken slabs): `SEND_ZERO_COPY | VECTORED | FIXED_BUFFER`
-  on the pool's single registered region.
-- Any vector outside the pool (the tail ring, the core's arena, caller
-  memory): zero-copy without `FIXED_BUFFER`, which pins the pages per send,
-  when the send's total bytes, all its vectors summed, are at or above
-  `zero_copy_bytes`; a plain send, a kernel copy, below it.
-- Once the link's zero-copy has been refused: plain `VECTORED`.
+- Sum the bytes in the vectors of this send, including frame headers. If
+  the total is below `zero_copy_bytes`, or the link's zero-copy has been
+  refused, send plain `VECTORED`: the kernel copies the bytes.
+- Otherwise use `SEND_ZERO_COPY | VECTORED`. Add `FIXED_BUFFER` on the
+  pool's single registered region only if every vector lies inside it.
+  With any vector outside the pool, the kernel pins pages per send.
 
 The kernel refuses a zero-copy send with `-EOPNOTSUPP` on a socket that has
 none (Linux has no zero-copy send on `AF_UNIX`): the result carries `MORE`
@@ -28,16 +26,16 @@ refuses a zero-copy send on `AF_UNIX` the same way, and
 `tests/integration/executor_conformance` checks the refusal on both
 executors.
 
-Why: the pool is one registered region, so the check is a range test. The
-NOTIF of a zero-copy send is exactly when the core's SEND completion rule
-is met: the buffers are no longer read. Two sends on one socket may complete
-out of order, so a link has one in flight. vsr-io.h promises `AF_UNIX`
-addresses, pathname or abstract (decisions/raw-socket-addresses), and the
-range rule makes every send from the pool zero-copy, frame headers always:
-without the fall-back, every `AF_UNIX` link over a real ring dies in its
-handshake with `-EOPNOTSUPP` and redials forever, while a simulation that
-accepted the sends would hide it. The refusal itself tells the link what
-its socket supports, at the cost of one resent send per link.
+Why: the core keeps one SEND outstanding per peer and cannot reuse its
+buffers until the kernel stops reading them. A small TCP zero-copy send
+can therefore hold up the next request until the peer ACKs: even if its
+bytes arrived at once, the NOTIF may wait for the delayed-ACK timer. A
+small copy completes at its result instead. For large sends the pool's
+one registered region makes the fixed-buffer check a range test.
+
+vsr-io.h promises `AF_UNIX` addresses (decisions/raw-socket-addresses).
+Refusal tells the link what its socket supports at the cost of one resent
+send, without failing the link or changing the executor's CQE contract.
 
 Rejected:
 
