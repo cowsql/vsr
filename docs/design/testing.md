@@ -97,7 +97,7 @@ The H, S, W, E, F and X oracles that this doc cites are in
 | Unit | `UNIT_TESTS`, `tests/unit/` | each its own; `random`, `memory`, `pure_executor`, `faulty_executor`, `linearize` | its own checks; W5 in `tests/unit/engine` |
 | Integration, core | `INTEGRATION_TESTS` over the in-memory host | `memory_cluster` | H1 to H11 |
 | Integration, API | `api_contract`; `libheader.a` | none | its own checks; compilation |
-| Integration, I/O | `uring_smoke`, `uring_refusals`, `executor_conformance` | `faulty_executor` | its own checks; E1 to E3 |
+| Integration, I/O | `uring_smoke`, `uring_shared`, `uring_refusals`, `executor_conformance` | `uring_executor`, `faulty_executor` | its own checks; E1 to E3 |
 | I/O world | `engine`, `streams`, `snapshots`, `crash_points`, `restart`, `log_room`, `full_disk`, `uring_faults`, `kernel_refusals`, `kv_world`; `regression/compare_load_order` | `io_world` | W1 to W8 |
 | Regression | `REGRESSION_TESTS`, `tests/regression/` | `memory_cluster`, `io_world` or none | the harness's, plus the test's own |
 | Seeded scheduler | `cluster`, `cluster_extended`, `cluster_late_votes`, `cluster_late_membership`, `cluster_room` of `FUZZY_TESTS` | `tests/fuzzy/scenario.c` over `memory_cluster` | H1 to H11, S1 to S7 |
@@ -130,18 +130,19 @@ hand-built events and no host, so its expectations follow from
 is compiled into `libheader.a` with no implementation linked; it checks
 the public signatures and descriptor layouts.
 
-**I/O integration tests** check the translation kit using a real ring
-(`uring_smoke`, every opcode and flag), its refusal of kernels it cannot
-run on and its answer to failing enter calls (`uring_refusals`, emulated
-under seccomp), and the executor
-contract over both executors (`executor_conformance`): one body of
-scenarios over the simulation, the ring as three columns (default, SQPOLL,
-NAPI), and both through the fault wrapper. Each conformance scenario runs
-in a forked child. A ring-dependent program exits 77, a skip, when no ring
-can be made.
+**I/O integration tests** check the translation kit on a real ring
+(`uring_smoke`, every opcode and flag). `uring_shared` drives a ring of
+its own and mixes native entries between engine batches. `uring_refusals`
+scripts failing and short enters through the Linux test driver's enter
+hook on a real ring, distinguishing records placed from SQEs consumed and
+checking that a split chain stops further submission. The kit does not
+probe the kernel. `executor_conformance` runs one body of scenarios over
+the simulation, the ring as three columns (default, SQPOLL, NAPI), and both
+through the fault wrapper. Each conformance scenario runs in a forked
+child. A ring-dependent program exits 77, a skip, when no ring can be made.
 
 **The I/O world** composes the whole stack: real engines, cores and stores,
-driven through `vsr-io.h`'s loop as a caller would, on the nodes of one
+driven by the harness through the four engine primitives, on the nodes of one
 seeded simulated world or on one real ring per node (`uring_faults`). The
 test scripts the scenario; the world's seed sets latencies and faults, and
 each of these tests reads `IOW_SEED` to pick another. `crash_points`
@@ -417,8 +418,8 @@ Flags `32` and `128` together are not in the table. Seeds 1 to 40 at profile 160
   PASS, FAIL or SKIP per factory and scenario; an abort fails that scenario
   alone.
 - A program that cannot run on this machine exits 77, which Automake
-  counts as a skip: the ring-dependent integration tests when no ring can
-  be made, `uring_refusals` without seccomp user notification.
+  counts as a skip: for example, the ring-dependent integration tests
+  when no ring can be made.
 - libFuzzer writes a crashing input to `tests/fuzzy/artifacts/`; the
   target that produced it replays it.
 - A Jepsen run that isn't valid exits with a status other than 0 and names the

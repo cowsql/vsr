@@ -1,7 +1,7 @@
 # Borrowed-ring translation and the Linux test executor
 
 Covers: `src/io/uring.c`, `src/io/uring.h`, `src/io/uapi/io_uring.h`, `src/io/uapi/io_uring/zcrx.h`, `src/io/uapi/README.md`
-Contract: `include/vsr-io.h`; `docs/development.md` (kernel baseline)
+Contract: `include/vsr-io.h` (records, kit and registrar); `include/vsr-sim.h` (test executor); `docs/development.md` (kernel baseline)
 Tests: `tests/unit/uring_translate.c`, `tests/integration/uring_smoke.c`, `tests/integration/uring_shared.c`, `tests/integration/uring_refusals.c`, `tests/integration/executor_conformance.c`
 
 ## Purpose
@@ -11,8 +11,9 @@ host (decisions/executor-is-the-seam). On Linux the application owns its
 ring and uses `vsr_io_ring_*` to translate records and register buffers.
 The [engine](engine.md) builds the submission records and consumes the
 completions. The Linux driver in `tests/lib/uring_executor` and the
-[simulation](../sim.md) implement the executor contract below so the same
-test workloads run over both. That driver is not part of `libvsr.a`.
+[simulation](../sim.md) implement the `vsr-sim.h` executor interface so the
+same test workloads run over both. The Linux test driver is not part of
+`libvsr.a`, and the engine does not use this interface.
 
 ## Invariants
 
@@ -23,11 +24,12 @@ test workloads run over both. That driver is not part of `libvsr.a`.
 2. **No probing or fallback.** The kit's layout and init do not inspect or
    interact with the ring. Linux 6.18 and the ring requirements in
    `include/vsr-io.h` are the application's responsibility.
-3. **The kit borrows; the application owns.** Caller storage holds tables,
-   not SQ or CQ mappings. The application keeps the fd, mappings and
-   tables live and sees all outstanding work complete or cancelled and
-   reaped before reusing memory the ring can still access. Closing the ring
-   is asynchronous, not a drain.
+3. **The kit borrows; the application owns.** Caller storage holds kit
+   tables, not SQ or CQ mappings. The kit never creates, submits to, waits
+   on, reaps or closes a ring. The application keeps the fd, mappings and
+   tables live until the kit and engine are done, and sees all outstanding
+   work complete or cancelled and reaped before reusing memory the ring
+   can still access. Closing the ring is asynchronous, not a drain.
 4. **Ring words are shared-memory atomics.** The test driver acquires the
    kernel's SQ head and CQ tail before reusing slots or reading CQEs. It
    checks `NEED_WAKEUP` after a full fence. The driver publishes SQ tail
@@ -81,9 +83,13 @@ alignment and holds:
 
 `vsr_io_ring_init` binds the tables to caller memory and borrows the mapped
 SQE array, ordinary fd and sparse tables without a system call.
-`vsr_io_ring_registrar` supplies `random`, `update_buffer` and `buffer_ring`;
-its registration calls use the ordinary ring fd. The kit has no queue
-cursors, wake state or driver failure state.
+`vsr_io_ring_registrar` returns a `struct vsr_io_registrar` packaging
+`update_buffer` and `buffer_ring` with the kit as context. These synchronous
+calls return 0 or a negative errno and use the ordinary ring fd. The engine
+calls them only at init, attach, detach and deinit; the registrar and its
+context must stay valid through deinit. The application fills the engine
+seed separately. The kit has no queue cursors, wake state or driver failure
+state.
 
 The caller advances both queues, submits, waits and handles its own CQEs.
 `vsr_io_ring_prep` fills exactly one free, final mapped SQE without reserving
@@ -158,7 +164,7 @@ do not give:
   `TIMEOUT_UPDATE` and a `SENDMSG_ZC`'s `msghdr` when it consumes the SQE,
   not when it is written. Both live in tables indexed like the SQ ring.
 - **Direct slots.** A `DIRECT` record that names its slot completes with 0
-  in the kernel. The executor remembers its `user_data` and slot until the
+  in the kernel. The kit remembers its `user_data` and slot until the
   completion and reports the slot as the result. A full table
   (`cq_entries` entries) makes the record fail with `-EAGAIN`. A
   `SKIP_SUCCESS` record is not remembered: its success posts nothing.
@@ -201,8 +207,8 @@ do not give:
    `IORING_ENTER_SQ_WAIT`, entering again on `-EINTR`. A flush or wait
    that fails with a shortage or environment errno, or a flush that leaves
    the SQ short without `SQPOLL` (`-EBUSY`), ends the call with that
-   errno: the records placed stay taken, and a later submit can offer
-   entries that remain at a chain boundary;
+   errno: the records placed stay taken. A later call can drive SQ entries
+   left at a chain boundary without the caller offering those records again;
 5. publishes the tail and enters with `GETEVENTS` and no minimum to post
    completions already due. The flush and the final submit use the same
    path: after each non-SQPOLL enter, compare SQ heads and check the last
@@ -300,10 +306,12 @@ maps kernel-owned pages rather than using `NO_MMAP`.
 
 ### The executor contract
 
-Both executors implement exactly this. Every result is the operation's
-result or a negative errno. Completions of independent records may be
-reaped in any order. `user_data` is returned unchanged. Unless stated, a
-record produces exactly one completion. Where a flag is named after an
+The kit and simulation share the record semantics below. The simulation
+and Linux test driver expose the additional executor calls in `vsr-sim.h`.
+Every result is the operation's result or a negative errno. Completions
+of independent records may be reaped in any order. `user_data` is returned
+unchanged. Unless stated, a record produces exactly one completion.
+Where a flag is named after an
 io_uring flag, its semantics are io_uring's. The cases the kernel decides
 were settled by the conformance suite
 (decisions/executor-contract-conformance,
@@ -315,7 +323,7 @@ Record flags:
 
 | Flag | Meaning |
 | --- | --- |
-| `LINK` | The next record of the same `submit_and_wait` batch runs after this one succeeds. Success for READ, READV, WRITE, WRITEV, SEND and a non-multishot RECV is a result equal to the requested length, for every other opcode a non-negative result. On failure every remaining record of the chain completes `-ECANCELED`. A chain never spans batches |
+| `LINK` | The next record of the same batch runs after this one succeeds. Success for READ, READV, WRITE, WRITEV, SEND and a non-multishot RECV is a result equal to the requested length, for every other opcode a non-negative result. On failure every remaining record of the chain completes `-ECANCELED`. A chain never spans batches |
 | `FIXED_FILE` | `fd` is a slot of the registered file table; an empty slot completes `-EBADF` |
 | `FIXED_BUFFER` | For READ, WRITE, READV, WRITEV, SEND and a non-selecting RECV: the memory (`addr`..`addr + length`, or every vector) lies in registered region `buffer_index`. Outside it, or an unregistered index: `-EFAULT` |
 | `BUFFER_SELECT` | RECV takes buffers from ring `buffer_group` |
@@ -350,11 +358,13 @@ Opcodes:
 | TIMEOUT_UPDATE | `addr2` points at the target's `user_data` (`uint64_t`), `offset` the new expiry, `ABSOLUTE` as for TIMEOUT; result 0 or `-ENOENT` |
 | CANCEL | targets `offset` as `user_data`, or with `BY_FD` every record on `fd` (the object `fd` names now, as io_uring compares files; `-EBADF` when `fd` is closed). `ALL` cancels every match, else one, which one is unspecified. Result: the count with `ALL`, 0 when one was cancelled, `-ENOENT` when none matched, `-EALREADY` when the target is already completing. Cancelled records complete `-ECANCELED`; multishot ones end |
 | FILES_UPDATE | io_uring's `FILES_UPDATE` (decisions/pure-engine-primitives): installs the `length` descriptors at `addr` (`int32_t`, `-1` empties a slot) into the registered slots from `offset`. Each slot takes its own reference; the descriptors stay open and the caller's, and are read when the record runs. Result: the count updated before the first failure, else `-EBADF` (a bad descriptor), `-EINVAL` (slots beyond the table or before registration, `length` 0, `FIXED_FILE`, `FIXED_BUFFER`, `BUFFER_SELECT` or `DIRECT`), `-EFAULT` (`addr` NULL). In a chain its success is a non-negative result |
-| PROVIDE | The executor's own work, never a kernel operation: appends the `length` `vsr_io_buffer`s at `addr` to ring `buffer_group` as `provide` does, before any other record of the batch reaches the kernel, so a receive armed in the batch takes them. The array is read during the call. No completion on success; on failure one with `provide`'s errno. A flag, or a `LINK` record before it, is `-EINVAL`: it is never part of a chain |
-| GETDENTS | Lists a directory (decisions/directory-listing). `fd` and `addr` name it as in OPENAT; `addr2` and `length` are a buffer aligned to 8 bytes; `offset` is 0, or the `position` of the last entry read. Fills the buffer with whole `struct vsr_io_dirent` entries, laid out as `getdents64(2)` writes them; result their bytes, 0 past the last entry, `-EINVAL` when the next one doesn't fit, else as OPENAT with `O_DIRECTORY`. `.` and `..` may be among them, the order is unspecified, and `type` may be `DT_UNKNOWN`. A read may stop before the buffer is full, after at least one entry: the kernel ends it early when the thread has a signal or task work pending. Only 0 says that the listing is over. While no name of the directory changes, reads from 0 to the end give each entry once. A flag, or a `LINK` record before it, is `-EINVAL`: it is never part of a chain. On the ring it blocks `submit_and_wait` while the directory is read |
+| PROVIDE | Appends the `length` `vsr_io_buffer`s at `addr` to ring `buffer_group` before the batch runs, so a receive armed in the batch sees them. The array is read when the record is translated or executed by the prepass. On Linux the append is a userspace operation, with a head query only when cached room is insufficient. No completion on success; on failure one with the append or query's errno. A flag, or a `LINK` record before it, is `-EINVAL`: it is never part of a chain |
+| GETDENTS | Lists a directory (decisions/directory-listing). `fd` and `addr` name it as in OPENAT; `addr2` and `length` are a buffer aligned to 8 bytes; `offset` is 0, or the `position` of the last entry read. Fills the buffer with whole `struct vsr_io_dirent` entries, laid out as `getdents64(2)` writes them; result their bytes, 0 past the last entry, `-EINVAL` when the next one doesn't fit, else as OPENAT with `O_DIRECTORY`. `.` and `..` may be among them, the order is unspecified, and `type` may be `DT_UNKNOWN`. A read may stop before the buffer is full, after at least one entry: the kernel ends it early when the thread has a signal or task work pending. Only 0 says that the listing is over. While no name of the directory changes, reads from 0 to the end give each entry once. A flag, or a `LINK` record before it, is `-EINVAL`: it is never part of a chain. On the ring it blocks the caller of `vsr_io_ring_prep` (and thus the Linux test driver's `submit_and_wait`) while the directory is read |
 
-Calls, all synchronous and executor-wide; only `wake` may come from
-another thread:
+Test executor calls below are synchronous and executor-wide; only `wake`
+may come from another thread. The engine's registrar exposes just the
+`update_buffer` and `buffer_ring` operations, with the same registration
+semantics.
 
 | Call | Semantics |
 | --- | --- |
@@ -364,7 +374,7 @@ another thread:
 | `update_buffer(index, region)` | Installs or clears (`NULL`) a region; `-EINVAL` for an index outside the table or before registration. Replacing a region a pending record uses is a caller error: the simulation answers `-EBUSY`, the ring 0, and the kernel keeps the old registration alive until those records complete |
 | `buffer_ring(group, entries, flags, memory)` | Registers ring `group` of `entries` (a power of two, at most 32768) over `memory`: page-aligned, at least `16 * entries` bytes, the caller's again once the ring is unregistered by `entries == 0`. `INCREMENTAL` selects incremental consumption. A registered group: `-EEXIST`; unregistering an unknown group: `-ENOENT`; bad arguments: `-EINVAL`. The ring holds 8 groups and refuses a ninth with `-ENOSPC`. Unregistering with receives pending is allowed: the buffers are the caller's at once, and each pending receive ends with `-ENOBUFS` at its next delivery |
 | `provide(group, buffers, count)` | Appends buffers at the ring's tail; ids are the caller's, 16-bit. A full ring: `-ENOSPC`; an unknown group: `-ENOENT`. The engine provides through `PROVIDE` records; the call serves a caller's own rings |
-| `submit_and_wait(sqes, count, taken, want, min_wait_ns, deadline_ns)` | Submits all `count` records, then waits as `include/vsr-io.h` states; `*taken` (`taken` may be NULL) is then `count`. Returns 0 on return by completions, deadline or wake: a timeout is a normal return, never `-ETIME`. Else a negative errno, without waiting, and `*taken` the records taken from the batch's start: they complete, the others had no effect. A chain is taken whole or not at all; every `PROVIDE` record has run when `*taken > 0`, none when it is 0. A programming errno is kept for later calls. A split on the ring is also sticky (`-EIO`); `*taken` still counts placed records and does not promise that the severed suffix will complete. A record whose `user_data` is `UINT64_MAX` makes it return `-EINVAL` before anything is submitted, `*taken` 0. On the ring, so does a `want` above the CQ size; the simulation's completion queue has no size, and the simulation takes a batch whole or refuses it |
+| `submit_and_wait(sqes, count, taken, want, min_wait_ns, deadline_ns)` | Takes records and waits as described in `vsr-sim.h` and under "Submitting and waiting in the test driver" above. `*taken` (`taken` may be NULL) is `count` on success; on the ring it counts records placed, not SQEs consumed. The driver can return 0 before waiting when a short at a chain boundary leaves SQEs pending or CQ pressure requires a reap. A timeout is a normal return, never `-ETIME`. On a retryable refusal, the caller keeps the untaken suffix, except already executed standalone `PROVIDE` records when `*taken > 0`. A split on the ring is sticky (`-EIO`); placement does not promise completion of the severed suffix. Other sticky errors are described under "Failure handling". A record whose `user_data` is `UINT64_MAX` makes the call return `-EINVAL` before anything is submitted, `*taken` 0; so does a `want` above CQ size on the ring. The simulation's completion queue has no size limit and the simulation takes a batch whole or refuses it |
 | `reap(cqes, capacity)` | Moves up to `capacity` completions; never blocks |
 | `now()` | Monotonic nanoseconds; the node clock in the simulation |
 | `random(bytes, size)` | Fills `bytes` |
@@ -386,9 +396,9 @@ ring and from the same thread in the simulation.
 
 ## Edges
 
-- **The engine** ([engine.md](engine.md)) emits records without making
-  executor or registrar calls from its primitives. Run-time registration
-  goes out as `FILES_UPDATE` and `PROVIDE` records.
+- **The engine** ([engine.md](engine.md)) never calls an executor, and its
+  primitives never call the registrar. Run-time registration goes out as
+  `FILES_UPDATE` and `PROVIDE` records.
 - **The application** supplies kit storage and drives its ring, routing
   completions by the owner tag in `user_data`'s top byte.
 - **The simulation** ([sim.md](../sim.md)) implements the same contract.
@@ -420,8 +430,9 @@ ring and from the same thread in the simulation.
   remaining entries will not complete through a later submission.
 - **Registration calls** return their errno and leave the kit's tables
   unchanged on failure.
-- **`random`** aborts the process when `getrandom` fails with anything but
-  `EINTR`: there is no sound value to return.
+- **The test driver's `random`** retries `getrandom` on `EINTR` and aborts
+  on any other failure or a zero-byte result before the request is filled.
+  The borrowed-ring kit does not obtain entropy.
 - **Test driver deinit** may return an error; its caller must not reclaim
   possibly live storage based on close alone.
 

@@ -11,8 +11,7 @@
  *
  * One world holds a virtual clock, a virtual network, one virtual disk per
  * node, a seeded generator, and a fault model. Every node obtains a
- * struct vsr_io_executor whose operations have exactly the semantics that
- * vsr-io.h documents for the production executor: multishot accept and recv,
+ * struct vsr_io_executor to drive the same records as on Linux: multishot accept and recv,
  * provided-buffer rings with incremental consumption, peek receives,
  * zero-copy sends with a second NOTIF completion, linked records,
  * cancellation, absolute and relative timeouts, registered files and buffer
@@ -31,7 +30,7 @@
  * This header is test infrastructure. Unlike the core and the engine, the
  * world allocates internally with malloc and may invoke a trace callback;
  * the application core and the engine under test still allocate nothing and
- * receive no callbacks. The world composes no cluster: which nodes exist,
+ * receive no application callbacks. The world composes no cluster: which nodes exist,
  * what runs on them, and which invariants hold are the harness's, because
  * the application core is application-specific.
  *
@@ -63,6 +62,57 @@
 /* Directory descriptor meaning "the node's virtual root", the same value as
  * Linux AT_FDCWD, so store and application paths work unchanged. */
 #define VSR_SIM_ROOT (-100)
+
+/* Test driver for executing the records defined by vsr-io.h. Calls (except
+ * wake) belong to the owner thread. Errors are negative errno values.
+ * Registered files and buffers are shared by all users of the driver.
+ *
+ * submit_and_wait normally takes every record, then waits for `want` ready
+ * completions or `deadline_ns` (executor clock; VSR_NO_DEADLINE never). A
+ * positive min_wait_ns allows an earlier return: at its end, one ready
+ * completion suffices. want=0 with deadline_ns <= now never blocks.
+ * The simulation records the wait instead of blocking; the Linux test
+ * driver also returns early when a boundary short or CQ pressure leaves
+ * pending SQ entries.
+ *
+ * *taken (taken may be NULL) counts the prefix accepted by the driver;
+ * on the ring it counts placement, not SQ consumption. On success it is
+ * count. On a retryable submission refusal, reoffer the untaken suffix,
+ * except that PROVIDE runs in a prepass: all standalone PROVIDE records
+ * have run if *taken > 0, none if it is 0. A chain is taken as a unit.
+ * Some errors stop submissions permanently (e.g. programming errors, or
+ * sticky -EIO if the kernel severs a chain). A fatal error does not promise
+ * completion of every placed record or make I/O memory safe to reuse.
+ * reap moves up to capacity posted completions to the caller.
+ * now is the monotonic clock in nanoseconds, always below VSR_NO_DEADLINE.
+ * random fills bytes from the driver's source: getrandom in the Linux test
+ * driver, the seeded generator in simulation.
+ * wake makes a blocked or future submit_and_wait return promptly; it is the
+ * only thread-safe entry point.
+ */
+struct vsr_io_executor_ops {
+    uint64_t (*now)(void *ctx);
+    void (*random)(void *ctx, void *bytes, size_t size);
+    int (*submit_and_wait)(void *ctx, const struct vsr_io_sqe *sqes,
+                           uint32_t count, uint32_t *taken, uint32_t want,
+                           uint64_t min_wait_ns, uint64_t deadline_ns);
+    uint32_t (*reap)(void *ctx, struct vsr_io_cqe *cqes, uint32_t capacity);
+    int (*register_files)(void *ctx, uint32_t slots);
+    int (*update_file)(void *ctx, uint32_t slot, int fd); /* fd < 0 clears */
+    int (*register_buffers)(void *ctx, uint32_t regions); /* sparse table */
+    int (*update_buffer)(void *ctx, uint32_t index,
+                         const struct vsr_io_region *region); /* NULL clears */
+    int (*buffer_ring)(void *ctx, uint16_t group, uint32_t entries,
+                       uint32_t flags, const struct vsr_io_region *memory);
+    int (*provide)(void *ctx, uint16_t group,
+                   const struct vsr_io_buffer *buffers, uint32_t count);
+    void (*wake)(void *ctx);
+};
+
+struct vsr_io_executor {
+    const struct vsr_io_executor_ops *ops;
+    void *ctx;
+};
 
 struct vsr_sim;
 
@@ -272,6 +322,12 @@ void vsr_sim_disk_hang_ops(struct vsr_sim *sim, uint32_t node, uint32_t ops);
  */
 struct vsr_io_executor vsr_sim_executor(struct vsr_sim *sim, uint32_t node);
 
+/* Register through the same node tables the executor uses. The registrar
+ * has the same lifetime and bad-node/stale-handle behavior as the executor:
+ * obtain it anew after restart. The caller supplies options.seed separately,
+ * e.g. by drawing from the node executor's random at each engine init. */
+struct vsr_io_registrar vsr_sim_registrar(struct vsr_sim *sim, uint32_t node);
+
 /*
  * Scheduling. vsr_sim_ready reports whether the node's last recorded wait is
  * satisfied: at least `want` completions are reapable, or min_wait_ns has
@@ -324,7 +380,7 @@ void vsr_sim_reset(struct vsr_sim *sim, uint32_t a, uint32_t b);
  * closes its sockets so peers see resets, drops its registered files,
  * buffers, and rings, applies the model of unsynced writes and names (see
  * struct vsr_sim_disk_faults) to its disk, and invalidates its executor
- * handle. The disk contents that survive are the node's until
+ * and registrar handles. The disk contents that survive are the node's until
  * vsr_sim_destroy. Restart draws a fresh clock offset and returns a fresh
  * handle over that disk. Restarting a node that has not crashed, or a bad
  * node index, returns a handle with NULL ops and changes nothing; crashing a

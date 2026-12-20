@@ -12,7 +12,7 @@
 #include <string.h>
 
 /*
- * Engine kernel: the metadata layout, initialization, close and executor
+ * Engine kernel: the metadata layout, initialization, close and lifecycle
  * registration of struct vsr_io, and the helpers every planner module
  * calls (docs/design/io/engine.md). The replica life cycle
  * lives in replica.c and the loop entry points with the op routing in
@@ -48,9 +48,9 @@
 /* The page the provided-ring memory and the pool are aligned to. The engine
  * is a planner and reads no system value; 4 KiB pages are the baseline
  * (io_uring rejects a ring whose memory is not page aligned, so a larger
- * page makes vsr_io_init fail with the executor's -EINVAL). */
+ * page makes vsr_io_init fail with the registrar's -EINVAL). */
 #define ENGINE_PAGE_BYTES 4096u
-/* Provided-ring entry bytes, per the executor contract (buffer_ring). */
+/* Provided-ring entry bytes, per the buffer_ring contract. */
 #define ENGINE_RING_ENTRY_BYTES 16u
 #define ENGINE_INFLIGHT_WRITES_MAX VSR_IO_ENGINE_INFLIGHT_WRITES_MAX
 #define ENGINE_BATCH_MIN VSR_IO_ENGINE_BATCH_MIN
@@ -397,11 +397,11 @@ int vsr_io_layout(const struct vsr_io_options *options,
  * Init, close, deinit
  * ---------------------------------------------------------------------- */
 
-static bool executor_can_init(const struct vsr_io_executor *executor)
+static bool registrar_can_init(const struct vsr_io_registrar *registrar)
 {
-    const struct vsr_io_executor_ops *ops = executor->ops;
+    const struct vsr_io_registrar_ops *ops = registrar->ops;
 
-    return ops != NULL && ops->random != NULL && ops->update_buffer != NULL &&
+    return ops != NULL && ops->update_buffer != NULL &&
            ops->buffer_ring != NULL;
 }
 
@@ -502,11 +502,9 @@ void vsr_io_engine_lease_share(struct vsr_io *io)
                                     : (uint32_t)regions);
 }
 
-/* The generator (decisions/engine-entropy): xoshiro256**, seeded once from the
- * executor's entropy at init, so that nothing the primitives reach calls
- * the executor; a simulation stays deterministic by its seed. The values
- * are unique, not secret: a keyed handshake needing secret nonces would
- * draw them from an entropy pool the loop refills. */
+/* The generator (decisions/engine-entropy): xoshiro256**, initialized from
+ * the caller's seed. No entropy calls while driving the engine. Its outputs
+ * serve freshness, not secrecy. */
 static uint64_t rotate(uint64_t x, int k)
 {
     return (x << k) | (x >> (64 - k));
@@ -531,7 +529,7 @@ static void random_seed(struct vsr_io *io)
 {
     uint64_t *s = io->random_state;
 
-    io->ex.ops->random(io->ex.ctx, s, sizeof(io->random_state));
+    memcpy(s, io->options.seed, sizeof(io->random_state));
     if ((s[0] | s[1] | s[2] | s[3]) == 0) {
         s[0] = UINT64_C(0x9E3779B97F4A7C15); /* The all-zero state sticks. */
     }
@@ -542,23 +540,26 @@ static void random_seed(struct vsr_io *io)
  * prepare (decisions/executor-contract-conformance). */
 static int register_pool(struct vsr_io *io)
 {
-    const struct vsr_io_executor *ex = &io->ex;
+    const struct vsr_io_registrar *registrar = &io->options.registrar;
     struct vsr_io_region region;
     struct vsr_io_region ring;
     int rc;
 
     region.base = io->pool.base;
     region.size = io->pool.size;
-    rc = ex->ops->update_buffer(ex->ctx, io->pool.region_index, &region);
+    rc = registrar->ops->update_buffer(registrar->ctx, io->pool.region_index,
+                                       &region);
     if (rc < 0) {
         return rc;
     }
     ring.base = io->pool.ring_memory;
     ring.size = (size_t)io->pool.ring_entries * ENGINE_RING_ENTRY_BYTES;
-    rc = ex->ops->buffer_ring(ex->ctx, io->pool.group, io->pool.ring_entries,
-                              VSR_IO_BUFFER_RING_INCREMENTAL, &ring);
+    rc = registrar->ops->buffer_ring(registrar->ctx, io->pool.group,
+                                     io->pool.ring_entries,
+                                     VSR_IO_BUFFER_RING_INCREMENTAL, &ring);
     if (rc < 0) {
-        (void)ex->ops->update_buffer(ex->ctx, io->pool.region_index, NULL);
+        (void)registrar->ops->update_buffer(registrar->ctx,
+                                            io->pool.region_index, NULL);
         return rc;
     }
     io->pool.ring_registered = true;
@@ -585,7 +586,7 @@ int vsr_io_init(const struct vsr_io_options *options,
     if (rc != VSR_OK) {
         return rc;
     }
-    if (!executor_can_init(&options->executor) || metadata->base == NULL ||
+    if (!registrar_can_init(&options->registrar) || metadata->base == NULL ||
         misaligned(metadata->base, plan.alignment) || payload->base == NULL ||
         misaligned(payload->base, ENGINE_PAGE_BYTES)) {
         return VSR_EINVAL;
@@ -608,7 +609,6 @@ int vsr_io_init(const struct vsr_io_options *options,
         }
     }
     io->options.listen = io->listen_copy;
-    io->ex = options->executor;
     io->state = ENGINE_RUNNING;
     io->page_bytes = ENGINE_PAGE_BYTES;
     vsr_io_pool_init(&io->pool, payload->base, plan.payload, &options->limits,
@@ -647,7 +647,6 @@ int vsr_io_init(const struct vsr_io_options *options,
     io->forwarded_overflow = 0;
     io->now = 0;
     memset(&io->stats, 0, sizeof(io->stats));
-    /* The executor is opaque to the engine; nothing sets this field. */
     io->releases_rejected = 0;
     io->events_rejected = 0;
     io->clears = (uint32_t *)(void *)(base + plan.clears);
@@ -669,7 +668,7 @@ int vsr_io_init(const struct vsr_io_options *options,
 /* Closing completes once every slot is free, every link FREE, and no
  * listener, orphaned accepted fd, stream or slot clear is left
  * (decisions/detach-and-close and decisions/stream-early-ends);
- * the loop re-checks after each completion batch, poll and prepare. */
+ * complete, poll and prepare also re-check it. */
 void vsr_io_engine_check_closed(struct vsr_io *io)
 {
     if (io->state != ENGINE_CLOSING ||
@@ -710,7 +709,7 @@ int vsr_io_close(struct vsr_io *io)
 
 int vsr_io_deinit(struct vsr_io *io)
 {
-    const struct vsr_io_executor *ex;
+    const struct vsr_io_registrar *registrar;
     int rc = VSR_OK;
     int result;
 
@@ -720,15 +719,17 @@ int vsr_io_deinit(struct vsr_io *io)
     if (io->state != ENGINE_CLOSED || io->replicas_count > 0) {
         return VSR_EBUSY;
     }
-    ex = &io->ex;
+    registrar = &io->options.registrar;
     if (io->pool.ring_registered) {
-        result = ex->ops->buffer_ring(ex->ctx, io->pool.group, 0, 0, NULL);
+        result = registrar->ops->buffer_ring(registrar->ctx, io->pool.group, 0,
+                                             0, NULL);
         if (result < 0) {
             rc = result;
         }
         vsr_io_pool_ring_lost(&io->pool);
     }
-    result = ex->ops->update_buffer(ex->ctx, io->pool.region_index, NULL);
+    result = registrar->ops->update_buffer(registrar->ctx,
+                                           io->pool.region_index, NULL);
     if (result < 0 && rc == VSR_OK) {
         rc = result;
     }

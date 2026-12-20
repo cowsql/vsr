@@ -17,7 +17,7 @@
  * here: the loop forwards it.
  *
  *   CAPTURE  Generates the snapshot id from the engine's generator
- *            (vsr_io_engine_random, seeded from executor entropy), snapshots
+ *            (vsr_io_engine_random, seeded at engine init), snapshots
  *            the client table at the task's sequence (before any later
  *            STORE), starts writing clients-<id> (header, records with
  *            result bytes read from the tail ring or cold records through a

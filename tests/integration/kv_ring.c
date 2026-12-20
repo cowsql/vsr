@@ -446,7 +446,7 @@ int main(void)
     open_failures();
     CHECK(kv_ring_open(&ring, FILES, BUFFERS, &no_ring) == 0 && !no_ring);
     CHECK(kv_ring_registrar(ring).ops->update_buffer != NULL);
-    CHECK(kv_ring_registrar(ring).ops->submit_and_wait == NULL);
+    CHECK(kv_ring_registrar(ring).ops->buffer_ring != NULL);
     submit_and_reap(ring);
     waits_and_cancel_errors(ring);
     split_chain(ring);

@@ -15,8 +15,8 @@
 
 /*
  * The engine end to end over the simulation: real engines, cores and
- * stores on simulated nodes, driven through vsr-io.h's loop by
- * tests/lib/io_world, with the purity guard armed around every primitive
+ * stores on simulated nodes, driven by tests/lib/io_world, with its
+ * purity guard armed around every engine primitive
  * (decisions/pure-engine-primitives). Every application checks its digest
  * against the cluster's history at every APPLY and INSTALL, and every
  * EXECUTED reply against the first one for its request (exactly once), so
@@ -39,7 +39,7 @@
  * for a while; two groups on three engines through a crash; a node whose
  * listener fails, its setup and its ACCEPTs, for a while
  * (decisions/one-accept-at-a-time); a node whose submissions are refused
- * for a while (include/vsr-io.h's loop).
+ * for a while by the test driver.
  *
  * IOW_TEST=name runs one test; IOW_SEED=n changes the simulation's seed
  * of every test (the default is the test's own); IOW_TRACE=1 prints the

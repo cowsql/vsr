@@ -16,9 +16,8 @@
  * streams, snapshots, crash_points, restart, log_room, full_disk, uring_faults,
  * kernel_refusals, kv_world) and tests/regression/compare_load_order
  * (docs/design/harnesses.md): up to IOW_NODES nodes, each one process-like
- * engine (struct vsr_io) over its own executor, running real cores
- * (vsr_init) with real stores, driven through vsr-io.h's public loop
- * exactly as a caller would.
+ * engine (struct vsr_io) running real cores (vsr_init) with real stores.
+ * The harness drives the engine primitives and executes their records.
  *
  * Backends. IOW_SIM: one simulated world (vsr-sim.h); every node's executor
  * is its handle, time is virtual, runs replay from the seed; its blocks are
@@ -28,9 +27,9 @@
  * real time; each iteration submits without blocking and an idle round
  * sleeps at most a millisecond.
  *
- * Executor stack of a node, from the engine down:
+ * Test driver stack, also used for the engine's lifecycle registration:
  *   pure_executor (armed around vsr_io_complete, poll, submit, prepare and
- *                  vsr_io_node_set, authorize and close: any executor call
+ *                  vsr_io_node_set, authorize and close: any registrar call
  *                  there aborts, decisions/pure-engine-primitives)
  *   hook          (the harness's targeted faults: fail or hold the records
  *                  a rule matches, fail a submission, count provisions)
@@ -364,7 +363,7 @@ struct iow_node {
     struct faulty_executor_options faulty_options;
     struct iow_hook hook;
     struct pure_executor pure;
-    struct vsr_io_executor ex; /* The engine's. */
+    struct vsr_io_executor ex; /* Wrapped driver for the caller. */
     void *ring_memory;
     struct vsr_io_options options;
     struct vsr_io_address address;
@@ -374,9 +373,8 @@ struct iow_node {
     uint32_t hold_ops; /* Poll with capacity 0 while set. */
     uint64_t deadline; /* The last prepare's, for the ring's idle wait. */
     uint32_t spins;    /* Idle iterations in a row with a past deadline. */
-    /* Records a refused submission left, offered again first and alone
-     * (vsr-io.h's loop), the refusals in a row, and on rings the time
-     * the backoff ends. */
+    /* Refused records, offered again first and alone; consecutive refusals
+     * and, on rings, the end of the backoff. */
     struct vsr_io_sqe kept[IOW_BATCH];
     uint32_t kept_count;
     uint32_t refusals;
@@ -533,7 +531,7 @@ uint32_t iow_smallest_segments(void);
 uint32_t iow_largest_command(uint32_t *message_bytes);
 
 /* Engines. iow_engine_options fills the defaults (world fields above);
- * iow_node_open_with takes the caller's (the executor is set by it). */
+ * iow_node_open_with takes the caller's, setting registrar and seed at init. */
 struct vsr_io_options iow_engine_options(struct iow_node *n);
 struct iow_node *iow_node_open(uint32_t index);
 struct iow_node *iow_node_open_with(uint32_t index,
@@ -650,7 +648,7 @@ void iow_unlink(struct iow_node *n, const char *path);
 void iow_make_file(struct iow_node *n, const char *directory, const char *name,
                    const void *bytes, uint32_t size);
 
-/* The loop. iow_iterate is one iteration of vsr-io.h's loop for a node;
+/* The loop. iow_iterate drives one node for one iteration;
  * iow_round runs every ready node once and advances the simulation (or
  * sleeps briefly on rings); iow_run_until returns true once `until` holds,
  * false after `ns` of world time, once the simulation has nothing left to
@@ -706,7 +704,7 @@ void iow_rules_clear(struct iow_node *n);
 /* Refuses each of the node's engine submissions with `error` (negative)
  * until cleared with 0: a refused call first takes `take` records, rounded
  * up to a LINK chain's end, and with any of them every PROVIDE of its
- * batch (vsr-io.h's executor contract). The node's loop offers the rest
+ * batch (vsr-sim.h's executor contract). The node's loop offers the rest
  * again after the backoff. */
 void iow_fail_submit(struct iow_node *n, int error, uint32_t take);
 void iow_release_held(struct iow_node *n);

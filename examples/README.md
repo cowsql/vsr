@@ -28,7 +28,10 @@ transaction is lost.
 
 Start with `kv-app.c`, which knows nothing of replication, then read the loop in
 `kv-server.c`. This is how to use vsr: the application owns the ring and decides
-when to wait. One iteration takes the time and completions, delivers them to
+when to wait. At startup it passes the kit's registrar to the engine and
+fills `vsr_io_options.seed` using `getrandom`, retrying interruptions and
+checking that all seed bytes were read before initializing the engine.
+One iteration takes the time and completions, delivers them to
 their owners, and offers COMPLETE and STOP before client requests, even if a
 previous poll left a request untaken. It keeps untaken loans separate from
 loans already accepted by the engine, which come back through RELEASE. When a
@@ -44,11 +47,14 @@ suffix cannot restore the link. Only the driver needs the system's io_uring
 header; it uses libc, not liburing.
 
 On shutdown the server stops arming app records, drives the replica through
-STOP, and detaches it. Once the engine is closed and the SQ consumed, it
-cancels the remaining app I/O and dispatches the final completions, including
-any raced successful accept. It keeps the registrar alive through engine
-deinit. If the driver fails and quiescence cannot be proved, the process exits
-without freeing buffers the kernel could still touch.
+STOP, and detaches it. It keeps driving until the engine reports `closed`:
+all operation slots, listeners and links are free, and no stream, accepted
+descriptor awaiting CLOSE, or file-slot clear remains. Once the engine is
+closed and the SQ consumed, the server cancels remaining app I/O and dispatches
+its terminal completions, including any raced successful accept. It keeps
+the registrar alive through engine deinit. If the driver fails and quiescence
+cannot be proved, the process exits without freeing buffers the kernel could
+still touch; asynchronous ring close alone would not make them safe.
 
 ### Build
 

@@ -36,7 +36,7 @@
  *  11. the snapshot module's (vsr_io_snapshots_size)
  * regions = core input_leases + engine events
  * (decisions/message-and-load-leases). The tail region is the store's ring and
- * superblocks, registered as the executor buffer region
+ * superblocks, registered as buffer region
  * buffer_region_base + 1 + replica index.
  */
 
@@ -369,7 +369,7 @@ int vsr_io_attach(struct vsr_io *io,
                   const struct vsr_io_region *metadata,
                   const struct vsr_io_region *tail, struct vsr_io_replica **out)
 {
-    const struct vsr_io_executor *ex;
+    const struct vsr_io_registrar *registrar;
     struct vsr_io_replica *replica = NULL;
     struct replica_plan plan;
     struct vsr_io_region region;
@@ -413,19 +413,19 @@ int vsr_io_attach(struct vsr_io *io,
         vsr_io_engine_lease_room(&io->options.limits)) {
         return VSR_ELIMIT;
     }
-    /* The tail first: nothing else changed yet if the executor refuses. */
-    ex = &io->ex;
+    /* The tail first: nothing else changed yet if the registrar refuses. */
+    registrar = &io->options.registrar;
     region_index = io->options.buffer_region_base + 1 + replica->index;
     region.base = tail->base;
     region.size = plan.tail_bytes;
-    rc = ex->ops->update_buffer(ex->ctx, region_index, &region);
+    rc = registrar->ops->update_buffer(registrar->ctx, region_index, &region);
     if (rc < 0) {
         return rc;
     }
     base = metadata->base;
     rc = vsr_init(base + plan.core, plan.core_bytes, &options->core, &core);
     if (rc != VSR_OK) {
-        (void)ex->ops->update_buffer(ex->ctx, region_index, NULL);
+        (void)registrar->ops->update_buffer(registrar->ctx, region_index, NULL);
         return rc;
     }
     replica->core = core;
@@ -534,6 +534,7 @@ static void release_queued(struct vsr_io_replica *replica,
 int vsr_io_detach(struct vsr_io_replica *replica)
 {
     struct vsr_io *io;
+    const struct vsr_io_registrar *registrar;
     uint32_t file_slot;
     uint32_t dir_slot;
     int rc;
@@ -590,7 +591,9 @@ int vsr_io_detach(struct vsr_io_replica *replica)
             vsr_io_lease_release(replica, i);
         }
     }
-    (void)io->ex.ops->update_buffer(io->ex.ctx, replica->tail_region, NULL);
+    registrar = &io->options.registrar;
+    (void)registrar->ops->update_buffer(registrar->ctx, replica->tail_region,
+                                        NULL);
     vsr_io_deadlines_arm(&io->deadlines, replica->deadline_core,
                          VSR_NO_DEADLINE);
     vsr_io_deadlines_arm(&io->deadlines, replica->deadline_flush,

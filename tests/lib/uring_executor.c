@@ -11,9 +11,11 @@
 #include <errno.h>
 #include <limits.h>
 #include <poll.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/eventfd.h>
 #include <sys/mman.h>
+#include <sys/random.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <time.h>
@@ -887,8 +889,7 @@ static int uring_update_buffer(void *ctx, uint32_t index,
                                const struct vsr_io_region *region)
 {
     struct uring_executor *uring = ctx;
-
-    struct vsr_io_executor registrar = vsr_io_ring_registrar(uring->kit);
+    struct vsr_io_registrar registrar = vsr_io_ring_registrar(uring->kit);
 
     return registrar.ops->update_buffer(registrar.ctx, index, region);
 }
@@ -897,8 +898,7 @@ static int uring_buffer_ring(void *ctx, uint16_t group, uint32_t entries,
                              uint32_t flags, const struct vsr_io_region *memory)
 {
     struct uring_executor *uring = ctx;
-
-    struct vsr_io_executor registrar = vsr_io_ring_registrar(uring->kit);
+    struct vsr_io_registrar registrar = vsr_io_ring_registrar(uring->kit);
 
     return registrar.ops->buffer_ring(registrar.ctx, group, entries, flags,
                                       memory);
@@ -924,10 +924,21 @@ static uint64_t uring_now(void *ctx)
 
 static void uring_random(void *ctx, void *bytes, size_t size)
 {
-    struct uring_executor *uring = ctx;
-    struct vsr_io_executor registrar = vsr_io_ring_registrar(uring->kit);
+    unsigned char *at = bytes;
 
-    registrar.ops->random(registrar.ctx, bytes, size);
+    (void)ctx;
+    while (size > 0) {
+        ssize_t n = getrandom(at, size, 0);
+
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n <= 0) {
+            abort(); /* The test cannot run without entropy. */
+        }
+        at += n;
+        size -= (size_t)n;
+    }
 }
 
 static void uring_wake(void *ctx)

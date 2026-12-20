@@ -35,7 +35,8 @@
  * a damaged log set aside.
  *
  * The store is driven directly: a struct vsr_io built by vsr_io_init over
- * a fake executor supplies the pool, the slot table and the deadline set;
+ * a fake registrar backs engine init, which sets up the pool, slots and
+ * deadlines;
  * replica 0 is set up by hand, as the engine's attach does. The
  * harness collects the SQEs vsr_io_store_prepare emits and applies them,
  * in any order the test chooses, to an in-memory DISK MODEL: a byte array
@@ -496,76 +497,19 @@ static void disk_fail_write(const struct vsr_io_sqe *sqe)
 }
 
 /* -------------------------------------------------------------------------
- * Fake executor: the store never calls it; the engine registers the pool.
+ * Fake registrar: the store never calls it; the engine registers the pool.
  * ---------------------------------------------------------------------- */
 
-struct fake {
-    uint64_t now;
-    uint32_t randoms;
-};
-
-static struct fake fake;
 static uint32_t starts;
 
-static uint64_t fake_now(void *ctx)
+static void seed_engine(struct vsr_io_options *options)
 {
-    return ((struct fake *)ctx)->now;
-}
+    unsigned char *out = (unsigned char *)options->seed;
+    uint32_t draw = ++starts + 1; /* Fresh per open unless a test replays. */
 
-static void fake_random(void *ctx, void *bytes, size_t size)
-{
-    struct fake *f = ctx;
-    unsigned char *out = bytes;
-
-    f->randoms++;
-    for (size_t i = 0; i < size; ++i) {
-        out[i] = (unsigned char)(i * 13u + (size_t)f->randoms * 7u + 1u);
+    for (size_t i = 0; i < sizeof(options->seed); ++i) {
+        out[i] = (unsigned char)(i * 13u + (size_t)draw * 7u + 1u);
     }
-}
-
-static int fake_submit_and_wait(void *ctx, const struct vsr_io_sqe *sqes,
-                                uint32_t count, uint32_t *taken, uint32_t want,
-                                uint64_t min_wait_ns, uint64_t deadline_ns)
-{
-    (void)ctx;
-    (void)sqes;
-    if (taken != NULL) {
-        *taken = count; /* Takes every record. */
-    }
-    (void)want;
-    (void)min_wait_ns;
-    (void)deadline_ns;
-    return 0;
-}
-
-static uint32_t fake_reap(void *ctx, struct vsr_io_cqe *cqes, uint32_t capacity)
-{
-    (void)ctx;
-    (void)cqes;
-    (void)capacity;
-    return 0;
-}
-
-static int fake_register_files(void *ctx, uint32_t slots)
-{
-    (void)ctx;
-    (void)slots;
-    return 0;
-}
-
-static int fake_update_file(void *ctx, uint32_t slot, int fd)
-{
-    (void)ctx;
-    (void)slot;
-    (void)fd;
-    return 0;
-}
-
-static int fake_register_buffers(void *ctx, uint32_t regions)
-{
-    (void)ctx;
-    (void)regions;
-    return 0;
 }
 
 static int fake_update_buffer(void *ctx, uint32_t index,
@@ -588,33 +532,9 @@ static int fake_buffer_ring(void *ctx, uint16_t group, uint32_t entries,
     return 0;
 }
 
-static int fake_provide(void *ctx, uint16_t group,
-                        const struct vsr_io_buffer *buffers, uint32_t count)
-{
-    (void)ctx;
-    (void)group;
-    (void)buffers;
-    (void)count;
-    return 0;
-}
-
-static void fake_wake(void *ctx)
-{
-    (void)ctx;
-}
-
-static const struct vsr_io_executor_ops fake_ops = {
-    .now = fake_now,
-    .random = fake_random,
-    .submit_and_wait = fake_submit_and_wait,
-    .reap = fake_reap,
-    .register_files = fake_register_files,
-    .update_file = fake_update_file,
-    .register_buffers = fake_register_buffers,
+static const struct vsr_io_registrar_ops fake_registrar_ops = {
     .update_buffer = fake_update_buffer,
     .buffer_ring = fake_buffer_ring,
-    .provide = fake_provide,
-    .wake = fake_wake,
 };
 
 /* -------------------------------------------------------------------------
@@ -679,8 +599,7 @@ static struct vsr_io_options engine_options(void)
     struct vsr_io_limits *l = &options.limits;
 
     memset(&options, 0, sizeof(options));
-    options.executor.ops = &fake_ops;
-    options.executor.ctx = &fake;
+    options.registrar.ops = &fake_registrar_ops;
     options.node = 7;
     options.handshake = VSR_IO_HANDSHAKE_TRUSTED;
     l->replicas = 2;
@@ -798,8 +717,6 @@ static void harness_open_keep(const struct config *c, bool keep)
     size_t tail_alignment = 0;
 
     memset(&h, 0, sizeof(h));
-    memset(&fake, 0, sizeof(fake));
-    fake.randoms = ++starts; /* No start draws what another one did. */
     if (!keep) {
         txns_reset();
         disk_reset();
@@ -815,6 +732,7 @@ static void harness_open_keep(const struct config *c, bool keep)
     region.size = layout.metadata.size;
     pool.base = payload;
     pool.size = layout.payload.size;
+    seed_engine(&options);
     CHECK(vsr_io_init(&options, &region, &pool, &h.io) == VSR_OK);
     h.replica = &h.io->replicas[REPLICA];
     h.replica->state = VSR_IO_REPLICA_RUNNING;

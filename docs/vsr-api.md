@@ -8,9 +8,10 @@ Its entry points are `vsr_layout`, `vsr_init`, `vsr_step`, `vsr_step_many`,
 `vsr_get_status` and `vsr_deinit`; the core makes no callbacks.
 
 The other public headers document their own calls and return codes.
-[include/vsr-io.h](../include/vsr-io.h) hosts cores over io_uring: it executes
-SEND, LOAD, STORE, SYNC and RECLAIM itself and forwards APPLY, READ_READY, the
-snapshot operations, REPLY and RELEASE of caller leases under the rules below.
+[include/vsr-io.h](../include/vsr-io.h) hosts cores over a caller-owned
+io_uring. The engine handles SEND, LOAD, STORE, SYNC and RECLAIM by planning
+I/O records for the caller's loop, and forwards APPLY, READ_READY, the snapshot
+operations, REPLY and RELEASE of caller leases under the rules below.
 [include/vsr-client.h](../include/vsr-client.h) is a client's request
 bookkeeping, and [include/vsr-sim.h](../include/vsr-sim.h) a deterministic
 simulated executor for tests.

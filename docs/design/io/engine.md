@@ -31,19 +31,19 @@ symbol, so a program that drives only the link and stream modules, with
 doubles for the snapshot hooks the stream module calls (`tests/unit/stream.c`),
 links without `snapshot.o`.
 
-The architecture and the executor seam in outline are in
+The architecture and the record seam are outlined in
 [io/overview.md](overview.md), and the ownership and memory models in
-[io/data-path.md](data-path.md). The executor and its contract are in
-[io/uring.md](uring.md). The modules the engine drives have their own
+[io/data-path.md](data-path.md). The borrowed-ring kit and test executor
+contract are in [io/uring.md](uring.md). The modules the engine drives have their own
 docs: [io/link.md](link.md), [io/stream.md](stream.md),
 [io/store.md](store.md) and [io/snapshot.md](snapshot.md).
 
 ## Invariants
 
 1. **Pure primitives.** The four entry points, and every module function
-   they reach, make no executor call and no system call. The engine calls
-   the executor only in `vsr_io_init`, `vsr_io_deinit`, `vsr_io_attach`
-   and `vsr_io_detach` (decisions/pure-engine-primitives).
+   they reach, make no callback and no system call. Only `vsr_io_init`,
+   `vsr_io_deinit`, `vsr_io_attach` and `vsr_io_detach` call the registrar
+   (decisions/pure-engine-primitives). The engine never calls a record driver.
 2. **Every emitted op is routed at once.** A step's update capacity is at
    most the room left in the forwarded ring, so no op waits in a spill
    buffer (decisions/step-loop).
@@ -357,9 +357,10 @@ batches, and the `PROVIDE` record. A smaller one, or `now_ns` at or above
    `vsr_io_snapshots_prepare`.
 6. `vsr_io_engine_prepare_files`: a `FILES_UPDATE` of -1 for every queued
    slot clear.
-7. The `PROVIDE` record ends the batch. The executor runs it before the
-   batch's other records, so a receive armed in this batch sees the
-   buffers (decisions/pure-engine-primitives).
+7. The `PROVIDE` record ends the batch. The ring kit applies it during
+   translation, before the caller publishes the batch; the simulation
+   applies it before starting the other records. A receive armed in this
+   batch sees the buffers (decisions/pure-engine-primitives).
 
 Each step stops when the batch or a table is full, and leaves the rest
 queued. `*deadline_ns` is the earliest of the deadline set and every
@@ -414,9 +415,10 @@ the core's or the store module's status the options they refuse; with
 cannot cover the lease regions of the attached replicas and the new one
 (decisions/lease-slabs). Then it:
 
-1. registers the tail with `update_buffer`, the one executor call;
-2. runs `vsr_init` in the metadata region, and undoes the registration if
-   that fails;
+1. registers the tail using the registrar's `update_buffer`. If it fails,
+   attach returns its errno without attaching the replica;
+2. runs `vsr_init` in the metadata region, and attempts to undo the tail
+   registration if that fails;
 3. copies the options, the seed members and the path, and carves the
    queues and leases;
 4. initializes the store and the snapshot module, disarms the CORE
@@ -453,7 +455,7 @@ detach finds it so. Then detach:
 2. frees the leases of the queued MESSAGEs and completions, empties the
    caller's two rings without a RELEASE op, and frees every engine lease
    left;
-3. unregisters the tail, ignoring the executor's result, disarms the
+3. asks the registrar to unregister the tail, ignoring its result, disarms the
    replica's four deadlines, frees the entry, and sets the pool's leases'
    share for the replicas left.
 
@@ -482,10 +484,13 @@ conditions hold, the engine is CLOSED and `vsr_io_stats.closed` is set
 (decisions/detach-and-close). The caller keeps driving until then.
 
 `vsr_io_deinit` is `EBUSY` until the engine is closed and all replicas are
-detached. It then unregisters the buffer ring and the pool region. It does
-both whatever the executor answers, returns the first error, and takes the
-ring's slabs back either way (`vsr_io_pool_ring_lost`). The caller remains
-responsible for draining any other I/O that can touch memory it will free.
+detached. It asks the registrar to unregister the buffer ring and the
+pool region, attempts both even on error, and returns the first error. It
+marks the ring's slabs as reclaimed in its own bookkeeping either way
+(`vsr_io_pool_ring_lost`). This does not establish that a failed unregister
+released kernel access. The caller must also complete, or cancel and reap,
+any other I/O that can touch memory it will free. Asynchronous ring close
+is not a substitute for that drain.
 
 ### STATUS and stats
 
@@ -534,22 +539,23 @@ waiting.
 
 ### Entropy
 
-`vsr_io_init` seeds a xoshiro256\*\* generator once with 32 bytes of the
-executor's `random`, replacing an all-zero seed with a constant.
-`vsr_io_engine_random` draws link nonces, snapshot ids and the store's
-generation from it (decisions/engine-entropy). The values are unique, not
-secret.
+`vsr_io_init` copies `vsr_io_options.seed[4]` and seeds a xoshiro256\*\*
+generator from it, normalizing an all-zero seed to a nonzero state.
+`vsr_io_engine_random` draws link nonces, snapshot IDs and the store's
+generation from it (decisions/engine-entropy). The values serve freshness,
+not secrecy. Identical seeds replay the sequence; the caller supplies fresh
+entropy on each init where repeated values matter.
 
 ## Edges
 
 - **Core** (`include/vsr.h`): the engine is a driver. It honours the
   core's event order, its pin and completion rules, and its STOP contract.
-- **Executor** ([io/uring.md](uring.md)): the engine sees only records,
-  completions and the calls of invariant 1. Registration from the four
-  entry points goes out as `FILES_UPDATE` and `PROVIDE` records; attach
-  and detach register and unregister a tail with `update_buffer`
-  directly. `vsr_io_init` requires only `random`, `update_buffer` and
-  `buffer_ring`. The caller drives the loop, not the engine.
+- **I/O host** ([io/uring.md](uring.md)): the caller drives the loop and
+  exchanges records with the engine. Init requires `update_buffer` and
+  `buffer_ring` in the registrar, installs the pool region and then the
+  provided-buffer ring, and attempts to clear the region if ring registration
+  fails. Attach and detach use `update_buffer` for the store tail. Run-time
+  registration goes out as `FILES_UPDATE` and `PROVIDE` records.
 - **Link module** ([io/link.md](link.md)): it plans sends, receives and
   handshakes, consumes its own slots, delivers MESSAGEs through
   `vsr_io_engine_deliver` after checking the sender's authorization
@@ -563,8 +569,9 @@ secret.
 - **Snapshot module** ([io/snapshot.md](snapshot.md)): it takes the
   snapshot ops, forwards them, takes the caller's completions during
   submit, and arms its CAPTURE deadline.
-- **Simulation** (`include/vsr-sim.h`): its executor runs the same engine,
-  which is why the primitives are pure.
+- **Simulation** (`include/vsr-sim.h`): a caller can use the current node's
+  `vsr_sim_registrar` for the engine lifecycle and its executor for record
+  execution. Neither changes how the caller drives the engine.
 
 ## Failure handling
 
@@ -582,10 +589,12 @@ secret.
   ignored. A bad caller lease or event is `EINVAL` at submit, as is a
   missing argument at any entry point and a time at or above
   `VSR_NO_DEADLINE` at poll or prepare.
-- **Setup failures.** A failed registration at init or attach undoes what
-  it did and returns the executor's error. A page larger than 4096 bytes
-  fails `vsr_io_init` at the buffer-ring registration
-  (decisions/engine-kernel-limits).
+- **Setup failures.** Init and attach return a failed registration's
+  errno. Rollback that clears a prior registration is attempted as
+  described above; its result does not replace the original error. A ring
+  backing region not aligned to the kernel page size fails buffer-ring
+  registration (`vsr_io_init` requires 4096-byte alignment itself;
+  decisions/engine-kernel-limits).
 - **Busy teardown.** Detach and deinit return `EBUSY` while work is
   outstanding, and close leaves the engine CLOSING until teardown drains
   ("Close and deinit").
@@ -598,9 +607,10 @@ secret.
 - `tests/unit/pool`, `tests/unit/slots` and `tests/unit/deadline`:
   [engine-tables.md](engine-tables.md) "Tests".
 - `tests/unit/engine_tables`: the metadata layout against an independent
-  computation, init and teardown with only registration and entropy
-  callbacks, caller slabs, the forwarded ring, leases, engine file slots
-  and failed clears, internal completions and MESSAGE delivery.
+  computation, init and teardown with only the two registrar callbacks,
+  missing-callback refusals and registration rollback, seed replay and
+  all-zero normalization, caller slabs, the forwarded ring, leases, engine
+  file slots and failed clears, internal completions and MESSAGE delivery.
 - `tests/unit/engine`: the public primitives over the simulated executor. It
   covers routing order and kinds, attach (the pool's rule: one slab short,
   a second replica, a STOPPED one, the leases' share), entry and submit
@@ -608,7 +618,8 @@ secret.
   queued MESSAGEs (`test_queued_messages`),
   the INSTALL of a recovery (`test_image_*`), STATUS and the poll's flags,
   groups, capture, the stores' file slots,
-  streams, busy attach and detach, prepare's order, stale completions,
+  streams, busy attach and detach, a replica lifecycle with the direct
+  simulated registrar (`test_sim_registrar`), prepare's order, stale completions,
   EXTERNAL handshakes, listener teardown (`test_close_listener`), stream
   admission and cancellation of only the admitted prefix
   (`test_stream_open_prefix`), prepare's deadline after a close while a stream

@@ -3474,6 +3474,60 @@ static void body_stale_handle_restarted(void)
     (void)ex.ops->submit_and_wait(ex.ctx, &sqe, 1, NULL, 0, 0, 0);
 }
 
+/* Reacquiring a registrar while the node is down cannot revive it. */
+static void body_crashed_registrar(void)
+{
+    struct vsr_sim *sim = make_world(seed, 1, NULL);
+
+    vsr_sim_crash(sim, 0);
+    struct vsr_io_registrar reg = vsr_sim_registrar(sim, 0);
+
+    if (reg.ops != NULL) {
+        (void)reg.ops->update_buffer(reg.ctx, 0, NULL);
+    }
+}
+
+/* A fresh handle after restart must not make an older registrar usable. */
+static void body_restarted_registrar(void)
+{
+    struct vsr_sim *sim = make_world(seed, 1, NULL);
+    struct vsr_io_registrar reg = vsr_sim_registrar(sim, 0);
+
+    vsr_sim_crash(sim, 0);
+    (void)vsr_sim_restart(sim, 0);
+    if (reg.ops != NULL) {
+        (void)reg.ops->buffer_ring(reg.ctx, 3, 0, 0, NULL);
+    }
+}
+
+static void test_registrar_incarnation(void)
+{
+    struct vsr_sim *sim = make_world(seed, 1, NULL);
+    const struct vsr_io_region ring = {ring_memory, sizeof(ring_memory)};
+    const struct vsr_io_region region = {abort_buffer, sizeof(abort_buffer)};
+    struct vsr_io_executor ex = vsr_sim_executor(sim, 0);
+    struct vsr_io_registrar reg = vsr_sim_registrar(sim, 1);
+
+    CHECK(reg.ops == NULL && reg.ctx == NULL);
+    reg = vsr_sim_registrar(sim, 0);
+    CHECK(reg.ops != NULL);
+    CHECK(ex.ops->register_buffers(ex.ctx, 1) == 0);
+    CHECK(reg.ops->update_buffer(reg.ctx, 0, &region) == 0);
+    CHECK(reg.ops->buffer_ring(reg.ctx, 3, 8, 0, &ring) == 0);
+    CHECK(ex.ops->buffer_ring(ex.ctx, 3, 8, 0, &ring) == -EEXIST);
+    vsr_sim_crash(sim, 0);
+    ex = vsr_sim_restart(sim, 0);
+    CHECK(ex.ops != NULL);
+    reg = vsr_sim_registrar(sim, 0);
+    CHECK(reg.ops != NULL);
+    CHECK(ex.ops->register_buffers(ex.ctx, 1) == 0);
+    CHECK(reg.ops->update_buffer(reg.ctx, 0, &region) == 0);
+    CHECK(reg.ops->buffer_ring(reg.ctx, 3, 8, 0, &ring) == 0);
+    CHECK(reg.ops->buffer_ring(reg.ctx, 3, 0, 0, NULL) == 0);
+    CHECK(reg.ops->update_buffer(reg.ctx, 0, NULL) == 0);
+    vsr_sim_destroy(sim);
+}
+
 static void test_aborts(void)
 {
     /* The controls: the same bodies without the offending change run to
@@ -3488,6 +3542,8 @@ static void test_aborts(void)
     expect_abort(body_provide_twice);
     expect_abort(body_stale_handle);
     expect_abort(body_stale_handle_restarted);
+    expect_abort(body_crashed_registrar);
+    expect_abort(body_restarted_registrar);
 }
 
 /* ------------------------------------------------------------------------
@@ -3687,6 +3743,7 @@ int main(int argc, char **argv)
     test_listing();
     test_contract_details();
     test_reproducibility();
+    test_registrar_incarnation();
     test_aborts();
     return 0;
 }

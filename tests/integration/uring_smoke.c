@@ -1650,7 +1650,7 @@ static void test_borrowed_provide(void)
     CHECK(vsr_io_ring_layout(&borrow, &need) == VSR_OK);
     CHECK(posix_memalign(&storage, need.alignment, need.size) == 0);
     CHECK(vsr_io_ring_init(storage, need.size, &borrow, &kit) == VSR_OK);
-    struct vsr_io_executor registrar = vsr_io_ring_registrar(kit);
+    struct vsr_io_registrar registrar = vsr_io_ring_registrar(kit);
     CHECK(registrar.ops->buffer_ring(registrar.ctx, 7, 2, 0, &memory) == 0);
     CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == 0);
 

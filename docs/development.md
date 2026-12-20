@@ -13,11 +13,15 @@ The core (`src/*.c`) depends on nothing beyond `memcpy`, `memmove`, `memset`,
 and the compiler runtime alone. The I/O layer borrows a caller-owned ring;
 its translation kit uses the kernel header vendored in `src/io/uapi` and
 needs no io_uring library to build. Linux >= 6.18 is the runtime baseline.
-The kit does not probe the kernel or create or submit to a ring. On an older
-kernel, a missing operation or registration fails when first used. The
-Linux test executor under `tests/lib/` sets up and drives real rings for the
-integration tests; it is not part of the archive. The simulation allocates
-with `calloc` and `realloc`; the core allocates nothing.
+The kit does not probe, create, submit to, wait on, reap or close a ring.
+On an older kernel, a missing operation or registration fails when first
+used. Prep can make system calls for `GETDENTS` and for `PROVIDE` when its
+cached buffer-ring head leaves too little room. The application supplies the
+engine seed; the registrar supplies only buffer-region and provided-buffer-ring
+registration. The executor interface in `vsr-sim.h` drives records for tests.
+Its Linux implementation, `tests/lib/uring_executor`, owns real rings for
+integration tests and is not part of the archive. The simulation allocates
+with `calloc` and `realloc`; the engine and core allocate nothing.
 
 ## Build
 

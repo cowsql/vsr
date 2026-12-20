@@ -1,6 +1,6 @@
 # The executor contract is written once and checked over both executors
 
-Governs: `src/io/uring.c`, `tests/lib/uring_executor.c`, `src/sim/exec.c`, `tests/integration/executor_conformance.c`, `include/vsr-io.h`, `src/io/engine.c`, `src/io/link.c`, `tests/unit/link.c`
+Governs: `src/io/uring.c`, `tests/lib/uring_executor.c`, `src/sim/exec.c`, `tests/integration/executor_conformance.c`, `include/vsr-io.h`, `include/vsr-sim.h`, `src/io/engine.c`, `src/io/link.c`, `tests/unit/link.c`
 Formerly: 45
 
 The executor's semantics are specified once, in the executor contract of
@@ -16,11 +16,10 @@ probing the kernel. The rules this record fixes:
   outside it is refused at translation with `-EFAULT`. A zero-copy send is
   the exception: the kernel checks its range, so its `-EFAULT` carries
   `MORE` and the `NOTIF` follows.
-- Listeners are set up asynchronously through the executor, as records in a
-  batch, never by a call that blocks on the ring in `vsr_io_init`. The same
-  holds for every run-time registration: descriptors are installed by
-  `FILES_UPDATE` records and slabs are provided by `PROVIDE` records, and
-  the engine's primitives make no executor call
+- Listener setup is asynchronous, as records in a batch rather than a
+  blocking bind in `vsr_io_init`. Run-time registration also uses records:
+  `FILES_UPDATE` installs descriptors and `PROVIDE` hands slabs back to the
+  ring. The engine's primitives call neither the executor nor the registrar
   (decisions/pure-engine-primitives).
 - A failure of that setup is made again after the engine's backoff, or
   is fatal and reported through `vsr_io_stats.failure` for a programming

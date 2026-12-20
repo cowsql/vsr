@@ -2,7 +2,7 @@
 #define VSR_TEST_FAULTY_EXECUTOR_H
 
 #include "lib/random.h"
-#include "vsr-io.h"
+#include "vsr-sim.h"
 
 #include <stdint.h>
 
