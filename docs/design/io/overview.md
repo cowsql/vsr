@@ -62,7 +62,7 @@ The core's principles carry over one level down:
    same plan. Capacities are fixed by the limits and never grow.
 3. **One owner thread.** Only the owner thread calls into an engine.
    `vsr_io_wake` is the one exception: it sets an atomic flag and calls the
-   executor's `wake`.
+   executor's `wake` if supplied, and does nothing otherwise.
 4. **The executor's clock and entropy only.** The clock reaches the engine
    as the `now_ns` of `vsr_io_poll` and `vsr_io_prepare`, and the engine's
    time never goes back (`vsr_io_engine_advance`). The engine seeds its
@@ -261,7 +261,7 @@ time reaches the core by the same path as real time.
 | --- | --- | --- |
 | Ready-made | The library | `vsr_io_run` with `struct vsr_io_hooks`: complete, step and prepare. They are the only callbacks in the header |
 | Caller-owned | The caller | The four primitives over the engine's executor. The caller adds its own records to the same batch and dispatches completions by owner tag: the shared-ring case |
-| Pre-existing ring | The caller | The caller implements `vsr_io_executor_ops` over its own ring; the engine cannot tell |
+| Pre-existing ring | The caller | The caller uses the kit in [uring.md](uring.md) to fill its SQEs and read its CQEs; the engine uses only the kit's registration and entropy calls |
 
 ### Engines and threads
 

@@ -568,8 +568,8 @@ executor's `random`, replacing an all-zero seed with a constant.
 generation from it (decisions/engine-entropy). The values are unique, not
 secret.
 
-`vsr_io_wake` sets `wake_pending` with a release store, and calls the
-executor's `wake`. It is the only cross-thread write into the engine, and
+Without a `wake` callback, `vsr_io_wake` does nothing. Otherwise it sets
+`wake_pending` with a release store and calls the executor's `wake`. It is the only cross-thread write into the engine, and
 the poll clears the flag with an acquire exchange. Nothing else reads the
 flag: the executor's wake ends the loop's wait, and the poll that follows
 finds nothing new.
@@ -582,9 +582,10 @@ finds nothing new.
   completions and the calls of invariant 1. Registration from the four
   entry points goes out as `FILES_UPDATE` and `PROVIDE` records; attach
   and detach register and unregister a tail with `update_buffer`
-  directly. `vsr_io_init` requires every executor operation, though the
-  engine calls only `now`, `random`, `reap`, `submit_and_wait`,
-  `update_buffer`, `buffer_ring` and `wake`.
+  directly. `vsr_io_init` requires only `random`, `update_buffer` and
+  `buffer_ring`. A caller driving the primitives needs no loop callbacks.
+  `vsr_io_run` returns `VSR_EINVAL` before running an iteration if `now`,
+  `reap` or `submit_and_wait` is absent.
 - **Link module** ([io/link.md](link.md)): it plans sends, receives and
   handshakes, consumes its own slots, delivers MESSAGEs through
   `vsr_io_engine_deliver` after checking the sender's authorization

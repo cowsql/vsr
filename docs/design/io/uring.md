@@ -138,6 +138,24 @@ A refreshed header must keep every layout `uring.c` asserts (invariant 1).
 `zcrx.h` is there because `io_uring.h` includes it; the executor uses
 nothing from it.
 
+### Application-owned ring
+
+`vsr_io_ring_layout` sizes the translation tables; `vsr_io_ring_init`
+binds them to caller memory and the caller's mapped SQE array without a
+system call. It does not own the ring fd, set up or check the ring, or
+register the sparse tables. `vsr_io_ring_registrar` supplies `random`,
+`update_buffer` and `buffer_ring` for engine initialization and teardown.
+The caller advances both queues, submits, waits and handles its own CQEs.
+The ring and batch requirements are in `include/vsr-io.h`.
+
+`vsr_io_ring_prep` fills the final SQE slot, including `user_data`.
+A bad record becomes a NOP carrying its error. A standalone `GETDENTS`
+runs during prep and its NOP carries the result. A standalone `PROVIDE`
+writes the buffers before publication and leaves a skip-success NOP.
+`vsr_io_ring_cqe` translates one completion including named direct slots.
+The owning executor below applies the same translations, with its own
+batch rules for `LINK`, `GETDENTS`, `PROVIDE` and partial submission.
+
 ### Layout and init
 
 `vsr_io_uring_layout` sums `sizeof(struct vsr_io_uring)` and its tables:
@@ -237,8 +255,8 @@ do not give:
   is refused with `-EOPNOTSUPP`, the only level the kernel's socket command
   serves. A `DIRECT` `OPENAT` strips `O_CLOEXEC`, and a non-direct `ACCEPT`
   sets `SOCK_CLOEXEC` (decisions/executor-review-rules).
-- **`PROVIDE`** never becomes an SQE: `submit_and_wait` runs it (see the
-  contract). One that reaches translation, because it carries a flag or
+- **`PROVIDE`** in the owning executor takes no SQ slot on success:
+  `submit_and_wait` runs it (see the contract). One that reaches translation, because it carries a flag or
   follows a `LINK` record, is `-EINVAL`. Neither does `GETDENTS`: the
   executor makes its system calls, or refuses it, and completes it through
   a NOP with the result. It splits a chain: the records around it run.
