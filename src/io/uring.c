@@ -540,21 +540,11 @@ static int check_vectors(const struct vsr_io_ring *kit,
     return 0;
 }
 
-/* The ring index of `sqe`, or 0 when it lies outside the SQE array (the
- * unit test translates into its own memory). */
+/* Prep takes the final slot in this array, which owns the auxiliaries. */
 static uint32_t slot_of(const struct vsr_io_ring *kit,
                         const struct io_uring_sqe *sqe)
 {
-    if (kit->sqes != NULL) {
-        uintptr_t base = (uintptr_t)kit->sqes;
-        uintptr_t at = (uintptr_t)sqe;
-
-        if (at >= base &&
-            at - base < (uintptr_t)kit->sq_entries * sizeof(*sqe)) {
-            return (uint32_t)((at - base) / sizeof(*sqe));
-        }
-    }
-    return 0;
+    return (uint32_t)(sqe - kit->sqes);
 }
 
 static struct __kernel_timespec *timespec_for(struct vsr_io_ring *kit,
@@ -883,9 +873,8 @@ static int translate_sockopt(const struct vsr_io_sqe *record,
     return 0;
 }
 
-int vsr_io_uring_translate(struct vsr_io_ring *kit,
-                           const struct vsr_io_sqe *record,
-                           struct io_uring_sqe *sqe)
+static int translate(struct vsr_io_ring *kit, const struct vsr_io_sqe *record,
+                     struct io_uring_sqe *sqe)
 {
     uint8_t flags = record->flags;
     bool fixed = (flags & VSR_IO_SQE_FIXED_BUFFER) != 0;
@@ -1087,20 +1076,18 @@ int vsr_io_uring_translate(struct vsr_io_ring *kit,
                  record->offset);
         }
         break;
-    case VSR_IO_SQE_PROVIDE:  /* The executor's own work, */
-    case VSR_IO_SQE_GETDENTS: /* never an SQE. */
+    case VSR_IO_SQE_PROVIDE: /* Handled synchronously by prep. */
+    case VSR_IO_SQE_GETDENTS:
     default:
         rc = -EINVAL;
         break;
     }
     if (rc != 0) {
-        memset(sqe, 0, sizeof(*sqe));
         return rc;
     }
     if (remember) {
         rc = remember_direct(kit, record->user_data, (int32_t)slot);
         if (rc != 0) {
-            memset(sqe, 0, sizeof(*sqe));
             return rc;
         }
     }
@@ -1125,12 +1112,59 @@ static void inject_result(struct io_uring_sqe *sqe,
     }
 }
 
+static int list_directory(const struct vsr_io_sqe *record);
+static int ring_provide(struct vsr_io_ring *kit, uint16_t group,
+                        const struct vsr_io_buffer *buffers, uint32_t count);
+
+void vsr_io_ring_prep(struct vsr_io_ring *kit, const struct vsr_io_sqe *record,
+                      struct io_uring_sqe *sqe)
+{
+    int rc;
+
+    switch (record->opcode) {
+    case VSR_IO_SQE_PROVIDE:
+        rc = record->flags == 0 ? ring_provide(kit, record->buffer_group,
+                                               record->addr, record->length)
+                                : -EINVAL;
+        break;
+    case VSR_IO_SQE_GETDENTS:
+        rc = record->flags == 0 ? list_directory(record) : -EINVAL;
+        break;
+    default:
+        rc = translate(kit, record, sqe);
+        if (rc == 0) {
+            return;
+        }
+        break;
+    }
+    inject_result(sqe, record, rc, (record->flags & VSR_IO_SQE_LINK) != 0);
+    if (rc == 0 && record->opcode == VSR_IO_SQE_PROVIDE) {
+        sqe->flags = IOSQE_CQE_SKIP_SUCCESS;
+    }
+}
+
 /* ------------------------------------------------------------------------
  * CQE -> record
  * --------------------------------------------------------------------- */
 
-void vsr_io_uring_reap_one(const struct io_uring_cqe *cqe,
-                           struct vsr_io_cqe *record)
+static void resolve_direct(struct vsr_io_ring *kit, struct vsr_io_cqe *record)
+{
+    for (uint32_t i = 0; i < kit->directs_capacity; ++i) {
+        struct vsr_io_uring_direct *direct = &kit->directs[i];
+
+        if (direct->slot >= 0 && direct->user_data == record->user_data) {
+            if (record->result == 0) {
+                record->result = direct->slot;
+            }
+            direct->slot = -1;
+            kit->directs_count--;
+            return;
+        }
+    }
+}
+
+void vsr_io_ring_cqe(struct vsr_io_ring *kit, const struct io_uring_cqe *cqe,
+                     struct vsr_io_cqe *record)
 {
     uint16_t flags = 0;
 
@@ -1151,21 +1185,8 @@ void vsr_io_uring_reap_one(const struct io_uring_cqe *cqe,
         flags |= VSR_IO_CQE_NOTIF;
     }
     record->flags = flags;
-}
-
-static void resolve_direct(struct vsr_io_ring *kit, struct vsr_io_cqe *record)
-{
-    for (uint32_t i = 0; i < kit->directs_capacity; ++i) {
-        struct vsr_io_uring_direct *direct = &kit->directs[i];
-
-        if (direct->slot >= 0 && direct->user_data == record->user_data) {
-            if (record->result == 0) {
-                record->result = direct->slot;
-            }
-            direct->slot = -1;
-            kit->directs_count--;
-            return;
-        }
+    if (kit->directs_count > 0) {
+        resolve_direct(kit, record);
     }
 }
 
@@ -1344,10 +1365,7 @@ static uint32_t uring_reap(void *ctx, struct vsr_io_cqe *cqes,
         if (n == capacity) {
             break;
         }
-        vsr_io_uring_reap_one(cqe, &cqes[n]);
-        if (uring->kit.directs_count > 0) {
-            resolve_direct(&uring->kit, &cqes[n]);
-        }
+        vsr_io_ring_cqe(&uring->kit, cqe, &cqes[n]);
         n++;
         seen++;
     }
@@ -1449,15 +1467,12 @@ static bool stands_alone(const struct vsr_io_sqe *sqes, uint32_t i)
            (i == 0 || (sqes[i - 1].flags & VSR_IO_SQE_LINK) == 0);
 }
 
-/* A PROVIDE record the executor runs itself. Any other PROVIDE is
- * translated, which refuses it with -EINVAL. */
+/* A PROVIDE record the executor runs itself. Any other PROVIDE is rejected
+ * in the batch walk, which knows whether the previous record linked to it. */
 static bool provide_valid(const struct vsr_io_sqe *sqes, uint32_t i)
 {
     return sqes[i].opcode == VSR_IO_SQE_PROVIDE && stands_alone(sqes, i);
 }
-
-static int ring_provide(struct vsr_io_ring *kit, uint16_t group,
-                        const struct vsr_io_buffer *buffers, uint32_t count);
 
 /* PROVIDE records take effect before anything of the batch reaches the
  * kernel, so a receive armed in the same batch sees the buffers; a failed
@@ -1581,10 +1596,13 @@ static int submit_records(struct vsr_io_uring *uring,
                 return i == 0 && provides > 0 ? fail(uring, rc)
                                               : refuse(uring, rc);
             }
-            inject_result(ring_get_sqe(&uring->ring), &sqes[i],
-                          stands_alone(sqes, i) ? list_directory(&sqes[i])
-                                                : -EINVAL,
-                          false);
+            struct io_uring_sqe *sqe = ring_get_sqe(&uring->ring);
+
+            if (stands_alone(sqes, i)) {
+                vsr_io_ring_prep(&uring->kit, &sqes[i], sqe);
+            } else {
+                inject_result(sqe, &sqes[i], -EINVAL, false);
+            }
             uring->submitted++;
             i++;
             *taken = i;
@@ -1613,10 +1631,12 @@ static int submit_records(struct vsr_io_uring *uring,
                 inject_result(sqe, record, -EINVAL, false);
                 continue;
             }
-            rc = vsr_io_uring_translate(&uring->kit, record, sqe);
-            if (rc != 0) {
-                inject_result(sqe, record, rc,
+            if (record->opcode == VSR_IO_SQE_PROVIDE) {
+                /* Standalone PROVIDEs already ran in the prepass. */
+                inject_result(sqe, record, -EINVAL,
                               (record->flags & VSR_IO_SQE_LINK) != 0);
+            } else {
+                vsr_io_ring_prep(&uring->kit, record, sqe);
             }
             if (last) {
                 /* A chain spans neither batches nor a GETDENTS. */
@@ -2005,7 +2025,7 @@ static int ring_provide(struct vsr_io_ring *kit, uint16_t group,
         return -EINVAL;
     }
     held = (uint16_t)(entry->tail - entry->head);
-    if (held + count > entry->entries) {
+    if ((uint64_t)held + count > entry->entries) {
         /* Ask the kernel how far it has consumed before refusing. */
         uint32_t head;
         int rc = buffer_ring_head(kit, group, &head);
@@ -2015,7 +2035,7 @@ static int ring_provide(struct vsr_io_ring *kit, uint16_t group,
         }
         entry->head = (uint16_t)head;
         held = (uint16_t)(entry->tail - entry->head);
-        if (held + count > entry->entries) {
+        if ((uint64_t)held + count > entry->entries) {
             return -ENOSPC;
         }
     }

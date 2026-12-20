@@ -374,7 +374,8 @@ int vsr_io_uring_fd(const struct vsr_io_executor *executor);
  *   vsr_io_prepare. Fill and publish its entries together, in record order
  *   without interleaving other entries in the batch; linked chains depend on
  *   this, including when SQPOLL consumes entries as soon as the tail moves.
- *   Submit every prepared entry; do not drop any. Keep the engine's user_data
+ *   End each chain within the batch (no LINK on its last record). Submit
+ *   every prepared entry; do not drop any. Keep the engine's user_data
  *   owner tag reserved for its records and dispatch its completions to it.
  *
  * NO_SQARRAY, a registered ring descriptor for the caller's enters, and
@@ -410,14 +411,28 @@ int vsr_io_ring_layout(const struct vsr_io_ring_options *options,
 int vsr_io_ring_init(void *memory, size_t size,
                      const struct vsr_io_ring_options *options,
                      struct vsr_io_ring **out);
-/* Fill one final mapped SQE, not a temporary to copy: auxiliaries belong
- * to that slot. A bad record becomes a NOP carrying the negative errno.
- * PROVIDE and GETDENTS must stand alone, outside any linked chain. Prep runs
- * them before publication: PROVIDE leaves a skip-success NOP on success;
- * GETDENTS blocks for the directory read and leaves a NOP with its result. */
+/* Fill one free final slot in the mapped SQE array, not a temporary to
+ * copy: auxiliaries belong to that slot. Prep neither advances the SQ nor
+ * submits. A rejected record becomes a NOP carrying its negative errno,
+ * user_data and LINK so it fails its chain.
+ *
+ * PROVIDE and GETDENTS must have no flags and must not follow a LINK record
+ * in the same submission. Prep runs them before SQ publication. PROVIDE
+ * appends to the buffer ring and leaves a skip-success NOP on success, or
+ * a NOP carrying the negative errno on failure. If cached room is short,
+ * prep refreshes the head with IORING_REGISTER_PBUF_STATUS on ring_fd; a
+ * failed query supplies its errno and insufficient room gives -ENOSPC. This
+ * call waits for neither disk nor network and runs on the one thread that
+ * prepares, submits and registers. Only a query advances the cached head,
+ * so expect one about once per ring's worth of buffers provided.
+ *
+ * GETDENTS blocks for a directory read and leaves a NOP with its result.
+ * Stores issue it only while opening. Prep makes no other system calls. */
 void vsr_io_ring_prep(struct vsr_io_ring *kit, const struct vsr_io_sqe *record,
                       struct io_uring_sqe *sqe);
-/* Translate each CQE from a kit record only once. */
+/* Translate each CQE from a kit record only once, without advancing the CQ.
+ * A named DIRECT record without SKIP_SUCCESS must have user_data distinct
+ * from all other outstanding kit records until its CQE is translated. */
 void vsr_io_ring_cqe(struct vsr_io_ring *kit, const struct io_uring_cqe *cqe,
                      struct vsr_io_cqe *record);
 /* Only random, update_buffer and buffer_ring are available. */

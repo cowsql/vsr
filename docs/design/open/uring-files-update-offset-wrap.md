@@ -3,9 +3,9 @@
 Kind: bug
 Affects: `src/io/uring.c`
 
-`vsr_io_uring_translate` checks a `FILES_UPDATE` record against the
+`vsr_io_ring_prep` checks a `FILES_UPDATE` record against the
 registered file table with `record->offset + (uint64_t)record->length >
-uring->files_registered`, so that a slot beyond the table completes
+kit->files_registered`, so that a slot beyond the table completes
 `-EINVAL`, as the executor contract in `docs/design/io/uring.md` says. The
 sum is computed in 64 bits and is not checked for overflow. An `offset`
 above `UINT64_MAX - length`, such as `UINT64_MAX` with `length` 1, wraps to

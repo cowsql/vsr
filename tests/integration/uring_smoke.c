@@ -6,14 +6,15 @@
  * ring variant (default, SQPOLL, NAPI, both; a variant the machine refuses
  * with EPERM is reported and skipped). The shared
  * sim-and-ring contract suite is tests/integration/executor_conformance;
- * this file checks the ring alone and records what the kernel does where
- * the contract leaves room. Exits 77 (skip) only when the kernel has no
+ * this file checks the ring alone, including provided-buffer capacity through
+ * the borrowed-ring API, and records what the kernel does where the contract
+ * leaves room. Exits 77 (skip) only when the kernel has no
  * io_uring (setup fails with ENOSYS or EPERM) or is too old for the
  * executor (init's probe reports -ENOSYS); any other init failure fails. */
 #define _GNU_SOURCE
 #include "config.h"
 
-#include "io/uring.h" /* The UAPI, for the NAPI read-back alone. */
+#include "io/uring.h" /* UAPI and mapped slots for the borrowed-kit test. */
 #include "lib/check.h"
 #include "vsr-io.h"
 
@@ -1589,6 +1590,126 @@ static void test_wake(void)
     close_fixture(&f);
 }
 
+/* The owning fixture supplies the mapping and drives the queues. The borrowed
+ * kit fills a free final slot; this harness adds it to the driver's tail. */
+static void submit_borrowed(struct fixture *f, struct vsr_io_ring *kit,
+                            const struct vsr_io_sqe *r)
+{
+    struct vsr_io_uring *uring = f->ex.ctx;
+    struct vsr_io_uring_ring *ring = &uring->ring;
+    uint32_t tail = ring->sq_local_tail;
+    uint32_t head = atomic_load_explicit(ring->sq_head, memory_order_acquire);
+    uint32_t published =
+        atomic_load_explicit(ring->sq_tail, memory_order_relaxed);
+
+    CHECK(tail - head < ring->sq_entries);
+    vsr_io_ring_prep(kit, r, &ring->sqes[tail & ring->sq_mask]);
+    CHECK(ring->sq_local_tail == tail);
+    CHECK(atomic_load_explicit(ring->sq_tail, memory_order_relaxed) ==
+          published);
+    ring->sq_local_tail = tail + 1;
+    submit(f, NULL, 0);
+}
+
+static struct vsr_io_cqe
+reap_borrowed(struct fixture *f, struct vsr_io_ring *kit, uint64_t user_data)
+{
+    struct vsr_io_uring *uring = f->ex.ctx;
+    struct vsr_io_uring_ring *ring = &uring->ring;
+    struct vsr_io_cqe record;
+
+    CHECK(f->ex.ops->submit_and_wait(f->ex.ctx, NULL, 0, NULL, 1, 0,
+                                     now(f) + 5000 * MS) == 0);
+    uint32_t head = atomic_load_explicit(ring->cq_head, memory_order_relaxed);
+    uint32_t tail = atomic_load_explicit(ring->cq_tail, memory_order_acquire);
+    CHECK(tail - head == 1); /* Successful PROVIDEs posted nothing. */
+    vsr_io_ring_cqe(kit, &ring->cqes[head & ring->cq_mask], &record);
+    CHECK(record.user_data == user_data);
+    CHECK(atomic_load_explicit(ring->cq_head, memory_order_relaxed) == head);
+    atomic_store_explicit(ring->cq_head, head + 1, memory_order_release);
+    return record;
+}
+
+static void test_borrowed_provide(void)
+{
+    struct vsr_io_uring_options o = options();
+    struct fixture f;
+    struct vsr_io_need need;
+    struct vsr_io_ring *kit;
+    struct vsr_io_sqe provide = rec(VSR_IO_SQE_PROVIDE, 1);
+    struct vsr_io_sqe recv = rec(VSR_IO_SQE_RECV, 2);
+    char data[3] = {0};
+    struct vsr_io_buffer buffers[3] = {
+        {.base = &data[0], .length = 1, .id = 10},
+        {.base = &data[1], .length = 1, .id = 11},
+        {.base = &data[2], .length = 1, .id = 12},
+    };
+    struct vsr_io_region memory = {.base = page_alloc(4096), .size = 4096};
+    const struct io_uring_buf_ring *buffer_ring = memory.base;
+    void *storage;
+    int pair[2];
+
+    CHECK(open_fixture(&f, &o) == 0);
+    struct vsr_io_uring *uring = f.ex.ctx;
+    const struct vsr_io_ring_options borrow = {
+        .ring_fd = vsr_io_uring_fd(&f.ex),
+        .sqes = uring->ring.sqes,
+        .sq_entries = uring->ring.sq_entries,
+        .cq_entries = uring->ring.cq_entries,
+        .file_slots = o.file_slots,
+        .buffer_regions = o.buffer_regions,
+    };
+    CHECK(vsr_io_ring_layout(&borrow, &need) == VSR_OK);
+    CHECK(posix_memalign(&storage, need.alignment, need.size) == 0);
+    CHECK(vsr_io_ring_init(storage, need.size, &borrow, &kit) == VSR_OK);
+    struct vsr_io_executor registrar = vsr_io_ring_registrar(kit);
+    CHECK(registrar.ops->buffer_ring(registrar.ctx, 7, 2, 0, &memory) == 0);
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == 0);
+
+    /* Fill both entries, then let the kernel consume the first. */
+    provide.addr = buffers;
+    provide.length = 2;
+    provide.buffer_group = 7;
+    submit_borrowed(&f, kit, &provide);
+    CHECK(write(pair[0], "a", 1) == 1);
+    recv.fd = pair[1];
+    recv.flags = VSR_IO_SQE_BUFFER_SELECT;
+    recv.buffer_group = 7;
+    submit_borrowed(&f, kit, &recv);
+    struct vsr_io_cqe cqe = reap_borrowed(&f, kit, recv.user_data);
+    CHECK(cqe.result == 1 && cqe.flags == VSR_IO_CQE_BUFFER &&
+          cqe.buffer_id == 10 && data[0] == 'a');
+
+    /* Cached room is zero. Only a head refresh can allow this refill. */
+    provide.user_data = 3;
+    provide.length = 1;
+    submit_borrowed(&f, kit, &provide);
+    CHECK(buffer_ring->tail == 3);
+
+    /* Nothing else has been read. The query now finds a truly full ring. */
+    provide.user_data = 4;
+    provide.addr = &buffers[2];
+    submit_borrowed(&f, kit, &provide);
+    CHECK(buffer_ring->tail == 3);
+    cqe = reap_borrowed(&f, kit, provide.user_data);
+    CHECK(cqe.result == -ENOSPC && cqe.flags == 0);
+
+    /* The failed provision did not overwrite either live entry. */
+    for (unsigned i = 0; i < 2; ++i) {
+        CHECK(write(pair[0], "b", 1) == 1);
+        recv.user_data = 5 + i;
+        submit_borrowed(&f, kit, &recv);
+        cqe = reap_borrowed(&f, kit, recv.user_data);
+        CHECK(cqe.result == 1 && cqe.flags == VSR_IO_CQE_BUFFER &&
+              cqe.buffer_id == buffers[1 - i].id && data[1 - i] == 'b');
+    }
+    CHECK(registrar.ops->buffer_ring(registrar.ctx, 7, 0, 0, NULL) == 0);
+    CHECK(close(pair[0]) == 0 && close(pair[1]) == 0);
+    free(memory.base);
+    free(storage);
+    close_fixture(&f);
+}
+
 /* What the variant itself changes. SQPOLL: a submission reaches the kernel
  * without an enter while the SQ thread is awake, and after it idled (the
  * NEED_WAKEUP path) the next one wakes it. NAPI: the kernel answers a
@@ -1798,6 +1919,9 @@ int main(void)
         close_fixture(&f);
         printf("%s ring\n", variant.name);
 
+        if (i == 0) {
+            test_borrowed_provide();
+        }
         test_layout();
         test_basics();
         test_files();
