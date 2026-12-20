@@ -140,21 +140,20 @@ nothing from it.
 
 ### Application-owned ring
 
-`vsr_io_ring_layout` sizes the translation tables; `vsr_io_ring_init`
-binds them to caller memory and the caller's mapped SQE array without a
-system call. It does not own the ring fd, set up or check the ring, or
-register the sparse tables. `vsr_io_ring_registrar` supplies `random`,
-`update_buffer` and `buffer_ring` for engine initialization and teardown.
+`vsr_io_ring_layout` sizes the translation tables from the supplied entry
+counts, with no minimum CQ:SQ ratio or rounding. Counts are bounded as below;
+both queues must be nonempty. The storage needs `max_align_t` alignment,
+not page alignment. `vsr_io_ring_init` binds the tables to caller memory and
+borrows the caller's mapped SQE array, fd and sparse tables without a system
+call. It does not set up or check the ring or register the sparse tables.
+`vsr_io_ring_registrar` supplies only `random`, `update_buffer` and
+`buffer_ring`; its registration calls use the ordinary ring fd.
 The caller advances both queues, submits, waits and handles its own CQEs.
 The ring and batch requirements are in `include/vsr-io.h`.
 
-`vsr_io_ring_prep` fills the final SQE slot, including `user_data`.
-A bad record becomes a NOP carrying its error. A standalone `GETDENTS`
-runs during prep and its NOP carries the result. A standalone `PROVIDE`
-writes the buffers before publication and leaves a skip-success NOP.
-`vsr_io_ring_cqe` translates one completion including named direct slots.
-The owning executor below applies the same translations, with its own
-batch rules for `LINK`, `GETDENTS`, `PROVIDE` and partial submission.
+The owning executor embeds the same table state but uses the registered ring
+index for its calls. The kit carries no queue cursors, wake state or driver
+failure state.
 
 ### Layout and init
 
@@ -256,10 +255,11 @@ do not give:
   serves. A `DIRECT` `OPENAT` strips `O_CLOEXEC`, and a non-direct `ACCEPT`
   sets `SOCK_CLOEXEC` (decisions/executor-review-rules).
 - **`PROVIDE`** in the owning executor takes no SQ slot on success:
-  `submit_and_wait` runs it (see the contract). One that reaches translation, because it carries a flag or
-  follows a `LINK` record, is `-EINVAL`. Neither does `GETDENTS`: the
-  executor makes its system calls, or refuses it, and completes it through
-  a NOP with the result. It splits a chain: the records around it run.
+  `submit_and_wait` runs it (see the contract). One that reaches translation,
+  because it carries a flag or follows a `LINK` record, is `-EINVAL`.
+  `GETDENTS` has no kernel opcode: the executor makes its system calls, or
+  refuses it, and uses an SQ slot for a NOP with the result. It splits a
+  chain: the records around it run.
 
 ### Submitting and waiting
 
@@ -507,7 +507,8 @@ ring and from the same thread in the simulation.
 
 - `tests/unit/uring_translate` translates records into SQEs in test memory,
   with no ring: every opcode and flag combination, the `FIXED_BUFFER`
-  region checks, the per-slot tables and the CQE flags.
+  region checks, the per-slot tables and the CQE flags. It also checks the
+  borrowed kit's layout, initialization and registrar.
 - `tests/integration/uring_smoke` runs every opcode and flag against the
   kernel, through the public API, over four rings: default, `SQPOLL`
   (10 ms idle), NAPI (20 us busy poll) and both. A variant the machine
