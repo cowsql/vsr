@@ -617,10 +617,10 @@ call back into the world.
 - **The executor seam.** The world implements `struct
   vsr_io_executor_ops` of `include/vsr-io.h`: `now`, `random`,
   `submit_and_wait`, `reap`, the registration calls, `provide` and `wake`.
-  The I/O layer drives it exactly as it drives io_uring; its design is in
-  [io/overview.md](io/overview.md) and [io/engine.md](io/engine.md). The
-  io_uring executor, the other implementation of the same contract, is in
-  [io/uring.md](io/uring.md). One conformance suite checks both executors
+  The simulation drives the same I/O records as an application-owned ring;
+  the engine is in [io/engine.md](io/engine.md). The Linux test driver is
+  the other executor implementation ([io/uring.md](io/uring.md)). One
+  conformance suite checks both executors
   ([decisions/executor-contract-conformance](decisions/executor-contract-conformance.md)).
 - **Engine entropy.** An engine's random draws come from the world
   generator through `random`, so they replay with the seed

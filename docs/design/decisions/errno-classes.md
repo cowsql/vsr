@@ -1,6 +1,6 @@
 # An errno is a shortage, an environment fault or a programming error, and only the last stops the engine
 
-Governs: `src/io/errors.h`, `src/io/engine.c`, `src/io/engine.h`, `src/io/loop.c`, `src/io/link.c`, `src/io/store.c`, `src/io/uring.c`, `include/vsr-io.h`, `tests/unit/engine_tables.c`
+Governs: `src/io/errors.h`, `src/io/engine.c`, `src/io/engine.h`, `src/io/loop.c`, `src/io/link.c`, `src/io/store.c`, `tests/lib/uring_executor.c`, `include/vsr-io.h`, `tests/unit/engine_tables.c`
 
 One written classification decides what an errno does to the engine as a
 whole. `vsr_io_errno_class(result)` in `src/io/errors.h` takes a negative
@@ -26,9 +26,9 @@ records:
 1. a listener's setup chain (`SOCKET`, `BIND`, `LISTEN`) and its `ACCEPT`;
 2. the clear of an engine file slot, the `FILES_UPDATE` of -1;
 3. a submission: `submit_and_wait` returning an errno;
-4. the io_uring executor's own enter calls, where only a programming errno
-   is sticky (but in a batch that outsizes the SQ, io/uring.md "Failure
-   handling").
+4. the Linux test driver's enter calls, where a programming errno is
+   sticky; an error that prevents batch accounting or a fatal split is
+   also sticky (io/uring.md "Failure handling").
 
 Elsewhere nothing changes, and nothing else stops the engine:
 

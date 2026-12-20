@@ -9,12 +9,12 @@
 #include "io/errors.h"
 #include "lib/check.h"
 #include "lib/memory_cluster.h"
+#include "lib/uring_executor.h"
 
 #include <errno.h>
 #include <fcntl.h>
 #include <ftw.h>
 #include <inttypes.h>
-#include <poll.h>
 #include <stdalign.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -657,7 +657,7 @@ static struct vsr_io_address unix_address(uint32_t index)
 
 static int ring_open(struct iow_node *n)
 {
-    struct vsr_io_uring_options o;
+    struct uring_executor_options o;
     struct vsr_io_need need;
     size_t size;
     int rc;
@@ -668,11 +668,11 @@ static int ring_open(struct iow_node *n)
     o.file_slots = table_slots();
     o.buffer_regions = table_regions();
     o.sqpoll_cpu = UINT32_MAX;
-    CHECK(vsr_io_uring_layout(&o, &need) == VSR_OK);
+    CHECK(uring_executor_layout(&o, &need) == VSR_OK);
     size = (need.size + need.alignment - 1) & ~(need.alignment - 1);
     n->ring_memory = aligned_alloc(need.alignment, size);
     CHECK(n->ring_memory != NULL);
-    rc = vsr_io_uring_init(n->ring_memory, need.size, &o, &n->base);
+    rc = uring_executor_init(n->ring_memory, need.size, &o, &n->base);
     if (rc != 0) {
         free(n->ring_memory);
         n->ring_memory = NULL;
@@ -683,7 +683,7 @@ static int ring_open(struct iow_node *n)
 static void ring_close(struct iow_node *n)
 {
     if (n->ring_memory != NULL) {
-        vsr_io_uring_deinit(&n->base);
+        CHECK(uring_executor_deinit(&n->base) == 0);
         free(n->ring_memory);
         n->ring_memory = NULL;
     }
@@ -2869,12 +2869,11 @@ static bool node_ready(const struct iow_node *n)
     return vsr_sim_ready(iow.sim, n->index) != 0;
 }
 
-/* Rings: nothing moved in a round, so wait for a completion on any ring
- * or the earliest deadline, at most a millisecond. */
+/* Rings: nothing moved in a round. Bound the idle sleep by the earliest
+ * deadline and check CQEs next round; external poll is not a reliable
+ * wake for the test driver's DEFER_TASKRUN rings. */
 static void uring_idle(void)
 {
-    struct pollfd fds[IOW_NODES];
-    uint32_t count = 0;
     uint64_t now = monotonic();
     uint64_t wait = IOW_MS;
 
@@ -2894,17 +2893,13 @@ static void uring_idle(void)
         if (n->deadline - now < wait) {
             wait = n->deadline - now;
         }
-        fds[count].fd = vsr_io_uring_fd(&n->base);
-        fds[count].events = POLLIN;
-        fds[count].revents = 0;
-        count++;
     }
     {
         struct timespec ts;
 
         ts.tv_sec = 0;
         ts.tv_nsec = (long)wait;
-        (void)ppoll(fds, count, &ts, NULL);
+        (void)nanosleep(&ts, NULL);
     }
 }
 

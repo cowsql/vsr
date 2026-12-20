@@ -221,11 +221,9 @@ struct vsr_io {
                                     last refused submission while it waits
                                     (decisions/errno-classes), or 0. */
     struct vsr_io_stats stats;
-    struct vsr_io_uring *uring; /* Always NULL: init leaves the executor
-                                   opaque. */
-    uint64_t random_state[4];   /* xoshiro256**, seeded at init
+    uint64_t random_state[4]; /* xoshiro256**, seeded at init
                                    (decisions/engine-entropy). */
-    uint32_t *clears;           /* [limits.file_slots] engine file slots whose
+    uint32_t *clears;         /* [limits.file_slots] engine file slots whose
                                FILES_UPDATE (-1) is still to be issued:
                                [0, clears_count) queued for the next
                                prepare, the last clears_retry failed and

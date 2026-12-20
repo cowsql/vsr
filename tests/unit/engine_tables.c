@@ -840,7 +840,6 @@ static void test_init(void)
     CHECK(io->file_slots_free_count == 0);
     CHECK(io->forwarded_count == 0 && io->forwarded_overflow == 0);
     CHECK(io->wake_pending == 0);
-    CHECK(io->uring == NULL);
     memset(&stats, 0xEE, sizeof(stats));
     vsr_io_get_stats(io, &stats);
     CHECK(stats.replicas == 0 && stats.links == 0 && stats.links_pending == 0);

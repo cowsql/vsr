@@ -34,6 +34,7 @@
 
 #include "lib/check.h"
 #include "lib/faulty_executor.h"
+#include "lib/uring_executor.h"
 #include "vsr-io.h"
 #include "vsr-sim.h"
 
@@ -821,7 +822,7 @@ static const struct factory sim_factory = {
 
 static int ring_open(struct fixture *f)
 {
-    struct vsr_io_uring_options o;
+    struct uring_executor_options o;
     struct vsr_io_need need;
     size_t size;
     int rc;
@@ -834,11 +835,11 @@ static int ring_open(struct fixture *f)
     o.sqpoll_idle_ms = f->factory->sqpoll_idle_ms;
     o.sqpoll_cpu = UINT32_MAX;
     o.napi_busy_poll_us = f->factory->napi_busy_poll_us;
-    CHECK(vsr_io_uring_layout(&o, &need) == VSR_OK);
+    CHECK(uring_executor_layout(&o, &need) == VSR_OK);
     size = (need.size + need.alignment - 1) & ~(need.alignment - 1);
     f->memory = aligned_alloc(need.alignment, size);
     CHECK(f->memory != NULL);
-    rc = vsr_io_uring_init(f->memory, need.size, &o, &f->ex);
+    rc = uring_executor_init(f->memory, need.size, &o, &f->ex);
     if (rc != 0) {
         free(f->memory);
         f->memory = NULL;
@@ -851,7 +852,7 @@ static void ring_close(struct fixture *f)
     if (f->faulty != NULL) {
         f->ex = f->inner;
     }
-    vsr_io_uring_deinit(&f->ex);
+    CHECK(uring_executor_deinit(&f->ex) == 0);
     free(f->memory);
     f->memory = NULL;
 }

@@ -8,8 +8,8 @@ Tests: `tests/integration/engine.c`, `tests/integration/uring_faults.c`, `tests/
 
 The core in `vsr.h` performs no I/O: it consumes events and emits
 operations. The I/O layer of [include/vsr-io.h](../../../include/vsr-io.h)
-executes those operations on Linux with io_uring. It provides network
-transport between replicas, an indexed log store on disk, time, and the
+plans those operations for an application-owned ring on Linux. It provides
+network transport between replicas, an indexed log store on disk, and the
 plumbing that lets an application run its own operations. It is a generic
 host for the core, not an application.
 
@@ -28,7 +28,7 @@ the modules each have their own doc:
 | --- | --- |
 | [data-path.md](data-path.md) | how bytes travel through the layer and who owns them: the ownership model, the receive and send paths, the memory model |
 | [engine.md](engine.md) | the engine, the loop entry points and replicas; the pool, the slot table and the deadline set in [engine-tables.md](engine-tables.md) |
-| [uring.md](uring.md) | the platform baseline, the io_uring executor and the executor contract |
+| [uring.md](uring.md) | the platform baseline, the borrowed-ring kit and the test executor contract |
 | [link.md](link.md) | nodes, authorizations, links and the handshake |
 | [codec.md](codec.md) | the wire format, the cursor and CRC32C |
 | [stream.md](stream.md) | bulk streams |
@@ -85,9 +85,8 @@ The core's principles carry over one level down:
    internal users do not hold, the caller's untaken share and the part of
    the leases' share no lease holds (decisions/pool-shares,
    decisions/lease-slabs).
-9. **One executor-blind engine.** The engine reaches the kernel only
-   through `struct vsr_io_executor`, so library code is byte-identical over
-   the io_uring executor and the simulation.
+9. **One record interface.** The engine never owns a ring. Its work uses
+   the same records over an application-owned ring and the simulation.
 
 ## How it works
 
@@ -118,9 +117,9 @@ The core's principles carry over one level down:
    submission  │ batch                         │ completion       │
    records     ▼                               │ records          ▼
 ┌──────────────────────────────────────────────┴─────────────────────────┐
-│ executor: vsr_io_executor_ops (submit_and_wait / reap / now / random)  │
+│ host loop: runs submission records and routes completion records        │
 ├────────────────────────────────────┬───────────────────────────────────┤
-│ vsr_io_uring_*                     │ vsr_sim_*                         │
+│ application ring + vsr_io_ring_*   │ vsr_sim_*                         │
 │ record -> SQE, CQE -> record       │ virtual disks, network, clock,    │
 │ real clock, real ring              │ faults; one world, an executor    │
 │                                    │ per node                          │
@@ -137,28 +136,19 @@ recovery, which it issues itself
 (decisions/image-installed-before-the-row). It adds its own rails:
 HANDSHAKE, the STREAM_* ops, STATUS and LINK_WANTED.
 
-### The executor seam
+### The record seam
 
-The seam between deterministic code and the kernel is the executor, a
-virtual io_uring (decisions/executor-is-the-seam):
+A submission record, `struct vsr_io_sqe` (64 bytes), describes work. A
+completion record, `struct vsr_io_cqe` (16 bytes), reports its result.
+Where a flag is named after an io_uring flag, its semantics are io_uring's.
+On Linux the caller translates records through `vsr_io_ring_*` and drives
+its own ring (decisions/executor-is-the-seam).
 
-- a submission record, `struct vsr_io_sqe` (64 bytes), describes one
-  kernel operation;
-- a completion record, `struct vsr_io_cqe` (16 bytes), reports its result;
-- `struct vsr_io_executor_ops` submits a batch and waits, reaps a batch,
-  reads the clock, draws entropy, registers files, buffer regions and
-  buffer rings, provides buffers and wakes the loop.
-
-The operation set is the subset the library needs. Where a flag is named
-after an io_uring flag, its semantics are io_uring's. Two executors
-implement it: `vsr_io_uring_*` over a real ring ([uring.md](uring.md)) and
-the simulation of `vsr-sim.h` ([../sim.md](../sim.md)). [uring.md](uring.md)
-holds the contract both satisfy.
-
-The seam is an interface at run time, not a compile-time switch
-(decisions/runtime-executor-indirection). It is shaped by batch: the loop
-makes one indirect call to submit and one to reap per iteration, and every
-per-record path is direct inside the executor.
+The executor interface runs batches of these records and provides the
+clock, entropy, resource registration and wakeups. The simulation
+([../sim.md](../sim.md)) and the Linux test driver both implement it;
+[uring.md](uring.md) holds their contract. The borrowed-ring kit supplies
+only the engine's registration and entropy calls, not loop operations.
 
 ### A loop-less library
 
@@ -304,7 +294,7 @@ the per-link send coalescing, and no shared store.
 ### Source layout and dependency order
 
 ```
- src/io/             the engine, its planners and the io_uring executor
+ src/io/             the engine, its planners and the borrowed-ring translation kit
    cursor.h          cursor.c     boundary-aware byte reader
    crc32c.h          crc32c.c     CRC32C
    wire.h                         byte layouts (network, store, clients file)
@@ -322,7 +312,7 @@ the per-link send coalescing, and no shared store.
                                   helpers every module calls
                      replica.c    replica layout, attach, detach, status
                      loop.c       the primitives, op routing, vsr_io_run
-   uring.h           uring.c      vsr_io_uring_* over the io_uring syscalls
+   uring.h           uring.c      vsr_io_ring_*: translation and buffer registration
    uapi/io_uring.h                the kernel's UAPI headers, vendored
    uapi/io_uring/zcrx.h           (uapi/README.md)
  src/sim/            the simulated world: sim.h, world.c net.c disk.c exec.c
@@ -353,11 +343,10 @@ from the executor itself, `engine.c`, `replica.c` and `loop.c` are the
 only I/O files that call the executor (invariant 1). `client.c` uses
 `crc32c.h` and nothing else of the I/O layer.
 
-Two parts touch the kernel or the heap. `uring.c` calls the
-`io_uring_setup`, `io_uring_enter` and `io_uring_register` syscalls,
-`mmap` and `munmap`, `clock_gettime`, `getrandom`, `eventfd` with its
-`read` and `write`, and `close`. The simulation
-allocates with `malloc`. Every other I/O module is a planner over records.
+The borrowed-ring kit in `uring.c` uses `io_uring_register` for buffer
+work, `openat`, `lseek`, `getdents64` and `close` for directory listings,
+and `getrandom` for entropy. Setup, mapping and entering a ring belong
+outside the library. The simulation allocates on the heap.
 All of it is one archive, `src/libvsr.a` (decisions/one-library-archive).
 
 ## Edges
@@ -371,8 +360,9 @@ All of it is one archive, `src/libvsr.a` (decisions/one-library-archive).
   client protocol (decisions/no-client-facing-surface), its own files
   (decisions/application-owns-its-files) and, through `vsr_io_adopt` and
   the EXTERNAL handshake, any authentication beyond TRUSTED.
-- **The executors.** [uring.md](uring.md) and [../sim.md](../sim.md)
-  implement the seam; [uring.md](uring.md) holds the contract.
+- **The drivers.** [uring.md](uring.md) describes the Linux kit and test
+  driver and holds the shared executor contract. The simulation is in
+  [../sim.md](../sim.md).
 - **The modules.** [engine.md](engine.md) holds the loop entry points in
   detail: the step loop, op routing and replica life cycle;
   [engine-tables.md](engine-tables.md) the pool, slots and deadlines. The
@@ -428,7 +418,7 @@ All of it is one archive, `src/libvsr.a` (decisions/one-library-archive).
   rings, three engines on their own io_uring linked over `AF_UNIX`, with
   the same guard and seeded faults (invariants 1 and 9).
 - `tests/integration/uring_smoke.c` exercises every opcode and flag of the
-  seam against the kernel through the public `vsr_io_uring_*` API.
+  seam against the kernel through the test driver and `vsr_io_ring_*`.
 - `tests/integration/executor_conformance.c` runs one contract suite over
   both executors ([uring.md](uring.md)).
 - `tests/unit/slots.c` pins the user_data layout (invariant 5);
@@ -439,9 +429,8 @@ All of it is one archive, `src/libvsr.a` (decisions/one-library-archive).
 ## Known limits
 
 - Deferred additions behind existing seams (decisions/deferred-features):
-  `MSG_RING` for cross-engine completions (open/uring-msg-ring),
   zero-copy receive (open/uring-zero-copy-receive), a store-only IOPOLL
-  executor (open/uring-store-iopoll), the KEYED handshake
+  path (open/uring-store-iopoll), the KEYED handshake
   (open/link-keyed-handshake), block devices (open/store-block-devices),
   and a public atomic-publish helper (open/engine-atomic-publish-helper).
 - The simulation answers some operations differently from Linux within

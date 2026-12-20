@@ -92,13 +92,12 @@ of the in-memory cache.
 [examples/](examples/README.md) has a whole application on it, a replicated
 key-value service.
 
-[include/vsr-io.h](include/vsr-io.h) runs cores on Linux 6.18 or later. It
-drives io_uring through the raw system calls and depends on libc alone, with
-no liburing. `vsr_io_uring_init` creates the ring executor and fails with
-`-ENOSYS` on an older kernel, and with `-EPERM` when io_uring is disabled for
-the caller. The executor is an interface shaped like io_uring, with the ring
-as one implementation and the simulation of
-[include/vsr-sim.h](include/vsr-sim.h) as the other.
+[include/vsr-io.h](include/vsr-io.h) plans I/O for Linux 6.18 or later.
+The application owns the ring; `vsr_io_ring_prep` and `vsr_io_ring_cqe`
+translate between vsr records and the ring's entries. The translation kit
+borrows the ring and registers buffers through its ordinary descriptor. It
+neither uses liburing nor probes the kernel. The same records run in the
+simulation of [include/vsr-sim.h](include/vsr-sim.h).
 
 An engine (`struct vsr_io`) hosts one or more replicas, each a core bound to
 one store directory, which must exist. The engine executes `SEND`, `LOAD`,
@@ -108,18 +107,19 @@ release of caller leases to the caller, which completes them with events.
 Time and peer messages are the engine's; the caller submits requests, client
 queries, reads, checkpoint hints, completions, and `STOP`.
 
-1. Size and create the executor with `vsr_io_uring_layout` and
-   `vsr_io_uring_init`, then the engine with `vsr_io_layout` and `vsr_io_init`.
-   The caller supplies every memory region; nothing is allocated.
+1. Set up the ring and its sparse file and buffer tables, then initialize
+   the kit (`vsr_io_ring_layout`, `vsr_io_ring_init`) and the engine
+   (`vsr_io_layout`, `vsr_io_init`), passing the kit's registrar to the
+   engine. The caller supplies the memory for both.
 2. Name the peer nodes with `vsr_io_node_set`, and say which node may act as
    which replica of which cluster with `vsr_io_authorize`.
 3. Attach each replica with `vsr_io_replica_layout` and `vsr_io_attach`,
    passing its core options, its store options, and its store path.
-4. Drive the engine from one thread. Either run the four steps of an
-   iteration yourself (`vsr_io_complete`, `vsr_io_poll` and `vsr_io_submit`,
-   `vsr_io_prepare`, then the executor's `submit_and_wait`), sharing the
-   executor with your own I/O, or call `vsr_io_run`, the ready-made loop.
-   `vsr_io_wake` is the only call another thread may make.
+4. From one thread, feed the engine's translated completions to
+   `vsr_io_complete`, take ops with `vsr_io_poll`, and pass events to
+   `vsr_io_submit`. Before calling `vsr_io_prepare`, leave space for the
+   whole batch. Translate it and publish it together, without interleaving
+   other entries. The application submits, waits and handles wakeups.
 5. To stop, submit `STOP` to each replica. After the `STATUS` operation that
    reports `VSR_STATE_STOPPED`, call `vsr_io_detach`, which returns
    `VSR_EBUSY` until the store's own writes finish, then `vsr_deinit` on

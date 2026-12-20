@@ -13,10 +13,9 @@
  * vsr.h separates a deterministic core from its environment. This header
  * applies the same split one level down. Every subsystem here (wire codec,
  * link handshake, log store, timers, bulk streams) is a deterministic planner
- * that emits work records and consumes completion records. The only thing that
- * touches the kernel is an EXECUTOR: an interface shaped like io_uring with two
- * implementations, a real ring (vsr_io_uring_*) and a deterministic simulation
- * (vsr-sim.h). Library code is byte-identical over both.
+ * that emits work records and consumes completion records. The only code that
+ * touches the kernel here is the translation kit for a caller-owned ring;
+ * the simulation (vsr-sim.h) drives the same records without a kernel ring.
  *
  * The library is loop-less and has no callbacks. The caller owns one loop per
  * thread, shares its executor with the library, and exchanges ops and events
@@ -37,15 +36,8 @@
  * path: memory regions come from the caller, sized by the layout functions,
  * and are registered with the executor where the kernel benefits.
  *
- * Platform: Linux >= 6.18, driven through the io_uring syscalls directly
- * (no liburing; the library depends on libc alone). Required features are
- * used without fallbacks. vsr_io_uring_init probes the kernel once and fails
- * with -ENOSYS on a kernel without io_uring or lacking a feature its checks
- * cover. Those checks stop at Linux 6.15: a kernel between that and the
- * baseline passes init, then fails the records that need a feature it lacks
- * (docs/design/open/uring-baseline-unchecked-features.md). See
- * docs/design/io/overview.md for the design and docs/design/decisions/ for
- * the rationale behind it.
+ * Platform for the kit: Linux >= 6.18, no liburing or kernel probing.
+ * See docs/design/io/overview.md for the design and its rationale.
  */
 
 #define VSR_IO_API_VERSION 1u  /* Source API of this header. */
@@ -230,8 +222,8 @@ enum vsr_io_buffer_ring_flags {
 };
 
 /*
- * Two record kinds are registration work rather than kernel operations, so
- * that a planner emits it as data like any other record
+ * Two record kinds describe registration work, so the planner can emit it
+ * as data like any other record
  * (decisions/pure-engine-primitives: the engine's primitives never call the
  * executor). FILES_UPDATE installs descriptors into registered slots from
  * `offset` (io_uring's FILES_UPDATE): each slot takes its own reference, the
@@ -303,57 +295,10 @@ struct vsr_io_executor {
     void *ctx;
 };
 
-/*
- * Production executor over one io_uring instance. The ring is created with
- * SINGLE_ISSUER, a registered ring descriptor, and the CQ size below; its
- * rings are the kernel's pages, mapped by init and unmapped by deinit. wake
- * uses an eventfd polled by the ring. sqpoll_idle_ms > 0 selects SQPOLL
- * (pinned to sqpoll_cpu unless UINT32_MAX); without it the ring runs
- * DEFER_TASKRUN, which SQPOLL excludes. napi_busy_poll_us > 0 registers
- * NAPI busy polling. IOPOLL rings cannot serve sockets and are not created
- * here. file_slots and buffer_regions size the sparse registered tables;
- * the memory of a provided-buffer ring is the caller's, handed to
- * buffer_ring (the engine keeps it in its metadata region).
- */
-struct vsr_io_uring_options {
-    uint32_t sq_entries;
-    uint32_t cq_entries;
-    uint32_t file_slots;
-    uint32_t buffer_regions;
-    uint32_t sqpoll_idle_ms;
-    uint32_t sqpoll_cpu; /* UINT32_MAX: unpinned */
-    uint32_t napi_busy_poll_us;
-    uint32_t reserved;
-};
-
 struct vsr_io_need {
     size_t size;
     size_t alignment;
 };
-
-/* Executor state, one page-aligned region. Returns OK/EINVAL/ELIMIT. */
-int vsr_io_uring_layout(const struct vsr_io_uring_options *options,
-                        struct vsr_io_need *need);
-/* memory must satisfy the layout; returns OK or a negative errno: -ENOSYS
- * for a kernel without io_uring or lacking a feature init's checks cover,
- * -EPERM when io_uring is disabled for the caller, -EINVAL for options the
- * kernel refuses. The baseline is Linux >= 6.18, but the checks stop at
- * Linux 6.15: a kernel between that and the baseline passes init, then fails
- * the records that need a feature it lacks
- * (docs/design/open/uring-baseline-unchecked-features.md). */
-int vsr_io_uring_init(void *memory, size_t size,
-                      const struct vsr_io_uring_options *options,
-                      struct vsr_io_executor *out);
-/* Cancels every record still in flight and discards its completion, then
- * closes the ring: every registered resource is released and the memory
- * is the caller's. A record the kernel cannot cancel (a zero-copy send
- * awaiting its NOTIF, an operation in progress in a kernel worker) still
- * completes during the kernel's asynchronous teardown, into the record's
- * buffers: see such records complete before calling this. */
-void vsr_io_uring_deinit(struct vsr_io_executor *executor);
-/* The ring descriptor, readable when completions are pending, for callers
- * that embed the loop in epoll or another ring's EPOLL_WAIT. */
-int vsr_io_uring_fd(const struct vsr_io_executor *executor);
 
 /*
  * Translation kit for an application-owned ring. The caller owns the ring,
@@ -375,8 +320,11 @@ int vsr_io_uring_fd(const struct vsr_io_executor *executor);
  *   without interleaving other entries in the batch; linked chains depend on
  *   this, including when SQPOLL consumes entries as soon as the tail moves.
  *   End each chain within the batch (no LINK on its last record). Submit
- *   every prepared entry; do not drop any. Keep the engine's user_data
- *   owner tag reserved for its records and dispatch its completions to it.
+ *   every prepared entry; do not drop any. On a short enter, check the last
+ *   consumed SQE: a short at a chain boundary leaves work for another enter,
+ *   but a short after a linking SQE severs a chain. Never submit that suffix
+ *   unchanged. A wake-only enter on SQPOLL does not report consumption.
+ *   Reserve the engine's user_data owner tag and route its completions to it.
  *
  * NO_SQARRAY, a registered ring descriptor for the caller's enters, and
  * DEFER_TASKRUN | COOP_TASKRUN are recommended, not required. A

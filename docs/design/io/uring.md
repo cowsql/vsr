@@ -1,101 +1,90 @@
-# io_uring executor
+# Borrowed-ring translation and the Linux test executor
 
 Covers: `src/io/uring.c`, `src/io/uring.h`, `src/io/uapi/io_uring.h`, `src/io/uapi/io_uring/zcrx.h`, `src/io/uapi/README.md`
-Contract: `include/vsr-io.h`; `docs/development.md` (the kernel it needs)
+Contract: `include/vsr-io.h`; `docs/development.md` (kernel baseline)
 Tests: `tests/unit/uring_translate.c`, `tests/integration/uring_smoke.c`, `tests/integration/uring_shared.c`, `tests/integration/uring_refusals.c`, `tests/integration/executor_conformance.c`
 
 ## Purpose
 
-The executor is the seam between the library and the kernel
-(decisions/executor-is-the-seam). `struct vsr_io_executor_ops` in
-[`include/vsr-io.h`](../../../include/vsr-io.h) is its interface, chosen at
-run time (decisions/runtime-executor-indirection). Two executors implement
-it: the simulation ([sim.md](../sim.md)) and the one this document
-describes, `vsr_io_uring_*` over one Linux io_uring instance. The
-[overview](overview.md) places the seam in the architecture. The
-[engine](engine.md) builds the records and consumes the completions.
-
-This document holds three things:
-
-- the platform baseline: the kernel the executor needs, and how it is
-  reached without any io_uring library;
-- how `src/io/uring.c` turns records into SQEs, waits, reaps, registers
-  resources and tears the ring down;
-- the executor contract: the semantics both executors implement, which
-  `tests/integration/executor_conformance` checks over both.
+Submission and completion records are the seam between the engine and its
+host (decisions/executor-is-the-seam). On Linux the application owns its
+ring and uses `vsr_io_ring_*` to translate records and register buffers.
+The [engine](engine.md) builds the submission records and consumes the
+completions. The Linux driver in `tests/lib/uring_executor` and the
+[simulation](../sim.md) implement the executor contract below so the same
+test workloads run over both. That driver is not part of `libvsr.a`.
 
 ## Invariants
 
-1. **libc alone.** The executor calls `io_uring_setup`, `io_uring_enter`
-   and `io_uring_register` through `syscall(2)`. Its only io_uring
-   declarations are the vendored UAPI headers in `src/io/uapi`. Static
-   assertions in `uring.c` pin the layout it relies on: the size of each
-   io_uring structure it exchanges with the kernel (for `io_uring_probe`,
-   the offset of its op array), and the offsets of the SQE fields and of
-   selected fields of the others (decisions/io-uring-baseline).
-2. **One check at init, then no probing and no fallback.** Init requires
-   every feature bit in `REQUIRED_FEATURES` and every opcode in
-   `required_opcodes`, and refuses a kernel that lacks one with `-ENOSYS`.
-   No later path tests the kernel's version or features. Those checks
-   stop at what Linux 6.15 has (open/uring-baseline-unchecked-features).
-3. **The ring's memory is the kernel's.** The SQ and CQ rings and the SQE
-   array are mapped from the ring descriptor and unmapped before it is
-   closed. The caller's region holds executor state and tables only
-   (decisions/ring-memory-is-the-kernels).
-4. **Ring words are shared-memory atomics.** The kernel's SQ head and CQ
-   tail are read with acquire loads where they guard entries: a free SQ
-   slot, a posted CQE. Its SQ flags are a relaxed hint, read after a full
-   fence where `SQPOLL`'s `NEED_WAKEUP` must not be missed. The words this
-   side writes (SQ tail, CQ head, a buffer ring's tail) are published with
-   release stores, after the entries they cover are written.
-5. **Every record ends in completions the contract counts.** A record the
-   translation rejects still takes its place in the SQ, as a NOP that
-   completes with the errno (`IORING_NOP_INJECT_RESULT`). It keeps the
-   record's `user_data` and `LINK` flag, so it fails its chain like a
-   kernel failure. It completes once, with `MORE` clear and no `NOTIF`
-   (decisions/zero-copy-completion-count). A record a refused call did
-   not take (`*taken`) has no effect and no completion, except for the
-   `PROVIDE` prepass described under Submitting and waiting and Failure
-   handling.
-6. **A chain never spans batches.** The last record of a batch is submitted
-   without `IOSQE_IO_LINK`, as is one before a `GETDENTS`. A chain is
-   placed in the SQ whole, after a flush if needed, so a refused call's
-   `*taken` never ends inside one; a chain longer than the whole SQ fails,
-   each record alone with `-EINVAL`.
-7. **The contract's registration errors are the executor's own.** `-EBUSY`,
-   `-EEXIST`, `-ENOENT` and the table-bounds `-EINVAL` are decided before
-   any kernel call, so both executors give them alike.
-8. **The CQ outsizes the SQ.** Init requires `cq_entries >= 2 *
-   sq_entries`, and `submit_and_wait` refuses a `want` above the ring's CQ
-   size with `-EINVAL` (decisions/executor-review-rules).
-9. **Wake completions never reach `reap`.** They carry the reserved
-   `user_data` `UINT64_MAX`, which no record may carry.
-10. **Only a programming error is sticky.** A ring error of the
-    programming class (decisions/errno-classes) is fatal: once
-    `submit_and_wait` or `reap` has met one, every later `submit_and_wait`
-    returns it, and `reap` makes no more enter calls but still copies what
-    the CQ holds. A shortage or environment errno is returned once, with the
-    records taken, and the next call tries again; only a batch that
-    outsizes the SQ can make one fatal ("Failure handling"). The
-    registration calls do not consult it.
+1. **libc alone.** The kit registers resources with `io_uring_register`
+   through `syscall(2)`. The test driver also calls `io_uring_setup` and
+   `io_uring_enter`. Both use the vendored UAPI. Static assertions pin the
+   sizes and offsets each exchanges with the kernel (decisions/io-uring-baseline).
+2. **No probing or fallback.** The kit's layout and init do not inspect or
+   interact with the ring. Linux 6.18 and the ring requirements in
+   `include/vsr-io.h` are the application's responsibility.
+3. **The kit borrows; the application owns.** Caller storage holds tables,
+   not SQ or CQ mappings. The application keeps the fd, mappings and
+   tables live and sees all outstanding work complete or cancelled and
+   reaped before reusing memory the ring can still access. Closing the ring
+   is asynchronous, not a drain.
+4. **Ring words are shared-memory atomics.** The test driver acquires the
+   kernel's SQ head and CQ tail before reusing slots or reading CQEs. It
+   checks `NEED_WAKEUP` after a full fence. The driver publishes SQ tail
+   and CQ head, and the kit publishes provided-buffer tail, with release
+   stores after accessing the entries they cover.
+5. **One failed record preserves its place.** Prep replaces a rejected
+   record by an injected NOP, keeping `user_data` and `LINK`. The failure
+   CQE has neither `MORE` nor `NOTIF` (decisions/zero-copy-completion-count).
+6. **A chain is published whole and never spans batches.** The application
+   reserves room before preparing a whole batch; SQPOLL must see the whole
+   chain at tail publication. The test driver clears the last `LINK` in a
+   batch and any one before a `GETDENTS`; a chain longer than the entire SQ
+   fails as individual `-EINVAL` records. On non-SQPOLL rings a short enter
+   ending at a chain boundary leaves work for another enter. If the last
+   SQE consumed still links to an unconsumed entry, never submit the
+   severed suffix as it stands. Both kv and the test driver stop with
+   `-EIO`; they do not infer that the ring's memory targets are now safe.
+7. **Registration errors agree where the contract requires.** Duplicates,
+   unknown groups and invalid table indexes are checked before the kernel
+   call. Replacing a region still in use is a caller error.
+8. **The test driver's CQ outsizes its SQ.** `uring_executor_init` requires
+   `cq_entries >= 2 * sq_entries`; its waits refuse `want` beyond the CQ
+   size. The kit imposes no such ratio (decisions/executor-review-rules).
+9. **Test driver wake CQEs never reach `reap`.** Their `user_data` is
+   `UINT64_MAX`, reserved by the executor interface, not by kit translation.
+10. **The test driver keeps fatal errors.** An enter's programming errno,
+    a split chain or a refusal that cannot preserve batch accounting is
+    sticky. Later `submit_and_wait` calls return it without submitting;
+    `reap` copies CQEs already posted without entering. Registration calls
+    do not consult it.
 
 ## How it works
 
 ### Platform baseline
 
-[The platform and headers](uring-platform.md) describes the owning executor's
-kernel baseline and the vendored UAPI shared with the kit.
+[The platform and headers](uring-platform.md) describes the Linux baseline,
+what the kit and test driver each use, and their vendored UAPI.
 
 ### Application-owned ring
 
 `vsr_io_ring_layout` sizes the translation tables from the supplied entry
-counts, with no minimum CQ:SQ ratio or rounding. Counts are bounded as below;
-both queues must be nonempty. The storage needs `max_align_t` alignment,
-not page alignment. `vsr_io_ring_init` binds the tables to caller memory and
-borrows the caller's mapped SQE array, fd and sparse tables without a system
-call. It does not set up or check the ring or register the sparse tables.
-`vsr_io_ring_registrar` supplies only `random`, `update_buffer` and
-`buffer_ring`; its registration calls use the ordinary ring fd.
+counts, with no minimum CQ:SQ ratio or rounding. Both queues must be
+nonempty. The SQ is bounded at 32768, the CQ at 65536, the file table at
+2^20 entries and the buffer table at 2^14. Storage needs `max_align_t`
+alignment and holds:
+
+- the fixed-buffer regions, `buffer_regions` entries;
+- at most eight provided-buffer groups;
+- the named `DIRECT` records awaiting a CQE, `cq_entries` entries;
+- one timeout timespec and one `msghdr` per SQ entry.
+
+`vsr_io_ring_init` binds the tables to caller memory and borrows the mapped
+SQE array, ordinary fd and sparse tables without a system call.
+`vsr_io_ring_registrar` supplies `random`, `update_buffer` and `buffer_ring`;
+its registration calls use the ordinary ring fd. The kit has no queue
+cursors, wake state or driver failure state.
+
 The caller advances both queues, submits, waits and handles its own CQEs.
 `vsr_io_ring_prep` fills exactly one free, final mapped SQE without reserving
 room or publishing the SQ. The caller publishes each batch in order as a
@@ -103,55 +92,28 @@ unit, with its chains already delimited. `vsr_io_ring_cqe` converts one kit
 completion without advancing the CQ. Convert each only once: a named
 `DIRECT` completion releases its tracking entry. Its `user_data` must be
 unique among outstanding kit records if tracked. The full ring and batch
-requirements are in `include/vsr-io.h`.
+requirements are in `include/vsr-io.h`. In particular `DEFER_TASKRUN` does
+not reliably wake an external poll (epoll or another ring), so omit it when
+waiting elsewhere. kv treats a split as fatal and exits rather than
+retrying the suffix or freeing potentially live buffers.
 
-The owning executor embeds the same table state but uses the registered ring
-index for its calls. The kit carries no queue cursors, wake state or driver
-failure state.
+### Test driver layout and init
 
-### Layout and init
+`uring_executor_layout` sizes the driver and its kit, rounding SQ and CQ
+counts up to powers of two to match the kernel. Storage is page-aligned.
+The options share the kit's maxima and also reject a nonzero `reserved`
+or a CQ smaller than twice the SQ. `uring_executor_init` answers invalid
+options or storage with `-EINVAL`.
 
-`vsr_io_uring_layout` sums `sizeof(struct vsr_io_uring)` and its tables:
-
-- the registered regions, `buffer_regions` entries, for `FIXED_BUFFER`
-  checks;
-- the buffer-ring groups, at most `VSR_IO_URING_GROUPS` (8);
-- the pending `DIRECT` records that name a slot, `cq_entries` entries;
-- one `struct __kernel_timespec` and one `struct msghdr` per SQ ring entry.
-
-The region's alignment is the page size. `sq_entries` above 32768,
-`cq_entries` above 65536, `file_slots` above 2^20 or `buffer_regions` above
-2^14 are `VSR_ELIMIT`; a zero `sq_entries`, a nonzero `reserved` or
-`cq_entries < 2 * sq_entries` are `VSR_EINVAL`. `vsr_io_uring_init`
-answers each of these, and a region that is not page-aligned or is too
-small, with `-EINVAL`.
-
-Init then:
-
-1. creates the ring with `SINGLE_ISSUER | SUBMIT_ALL | NO_SQARRAY |
-   CQSIZE`, plus `DEFER_TASKRUN | COOP_TASKRUN | TASKRUN_FLAG`, or, when
-   `sqpoll_idle_ms > 0`, `SQPOLL` in their place (the kernel refuses the
-   task-work flags with it), with `SQ_AFF` when `sqpoll_cpu` is not
-   `UINT32_MAX`;
-2. checks the feature bits;
-3. maps both rings in one mapping at `IORING_OFF_SQ_RING` and the SQEs at
-   `IORING_OFF_SQES`, and resolves the ring words from the offsets setup
-   returned. The kernel rounds both ring sizes up to powers of two; ring
-   sizes other than the rounded options, or ring-word offsets outside the
-   mapping, are `-EINVAL`. With `NO_SQARRAY` there is no index array: ring
-   index `i` is `sqes[i & mask]`;
-4. registers the ring descriptor (`IORING_REGISTER_RING_FDS`); every later
-   enter and register call goes through the registered index.
-   `REGISTERED_FD_ONLY` is not used, because `vsr_io_uring_fd` must return
-   a real descriptor for callers that poll the ring from epoll;
-5. probes the opcode table (`IORING_REGISTER_PROBE`);
-6. registers NAPI busy polling when `napi_busy_poll_us > 0`
-   (`IO_URING_NAPI_REGISTER_OP` with dynamic tracking: the ring learns the
-   NAPI ids of the sockets it polls);
-7. creates the wake eventfd and submits its multishot poll.
-
-A failure at any step closes what was opened, as deinit does, and returns
-the errno.
+The driver creates a ring with `SINGLE_ISSUER | SUBMIT_ALL | NO_SQARRAY |
+CQSIZE`, adding `DEFER_TASKRUN | COOP_TASKRUN | TASKRUN_FLAG` by default, or
+`SQPOLL` in their place (and `SQ_AFF` for a pinned CPU). It maps both rings
+at `IORING_OFF_SQ_RING` and the SQEs at `IORING_OFF_SQES`. It registers the
+ring descriptor for its enters and registration calls, but passes the
+ordinary descriptor to the kit. The driver optionally registers NAPI busy
+polling with dynamic tracking, then creates the wake eventfd and submits
+its multishot poll. A failing init closes what it opened and returns the
+errno. It does not probe for old kernels.
 
 ### Translation
 
@@ -217,7 +179,7 @@ do not give:
   read and leaves a NOP carrying the result. Stores list only while opening.
   These are the only two kinds of records that can make system calls in prep.
 
-### Submitting and waiting
+### Submitting and waiting in the test driver
 
 `submit_and_wait` sets `*taken` to 0 and returns a sticky failure first
 (invariant 10). It refuses a batch holding `user_data` `UINT64_MAX`, or a
@@ -239,18 +201,22 @@ do not give:
    `IORING_ENTER_SQ_WAIT`, entering again on `-EINTR`. A flush or wait
    that fails with a shortage or environment errno, or a flush that leaves
    the SQ short without `SQPOLL` (`-EBUSY`), ends the call with that
-   errno: the records placed stay in the SQ and are taken, and the next
-   call's enter submits them;
-5. publishes the tail and enters once with `GETEVENTS` and no minimum,
-   so deferred task work runs and completions already due are posted.
-   Under `SQPOLL` the SQ thread takes the SQEs; the enter wakes it only
-   when it sleeps (`SQ_WAKEUP`, checked after a full fence). `-EINTR`
-   enters again, and `-EAGAIN` and `-EBUSY` go on to the waits;
-6. loops: it returns 0 when a wake completion is in the CQ, when `want`
-   completions are, when the deadline has passed, or when `min_wait_ns`
-   has elapsed since the call and one completion exists. Otherwise it
-   enters with `GETEVENTS | EXT_ARG` and a `struct io_uring_getevents_arg`
-   on the stack, holding the relative timeout to the deadline.
+   errno: the records placed stay taken, and a later submit can offer
+   entries that remain at a chain boundary;
+5. publishes the tail and enters with `GETEVENTS` and no minimum to post
+   completions already due. The flush and the final submit use the same
+   path: after each non-SQPOLL enter, compare SQ heads and check the last
+   consumed SQE for a split (invariant 6), before any retry or slot reuse.
+   `-EINTR` enters again only if there was no split. Under `SQPOLL`, publish
+   whole chains and wake the thread if it sleeps (`SQ_WAKEUP`, checked
+   after a full fence); the wake enter does not count consumed SQEs;
+6. returns 0 without waiting if a non-SQPOLL submit left pending SQEs
+   intact for another call. Otherwise it loops: it returns 0 when a wake
+   completion is in the CQ, when `want` completions are, when the deadline
+   has passed, or when `min_wait_ns` has elapsed since the call and one
+   completion exists. The wait enters are `GETEVENTS | EXT_ARG` with a
+   stack `struct io_uring_getevents_arg` holding a relative timeout, and
+   never submit work.
 
 Inside the batching window (`min_wait_ns`) the wait asks for `want`
 completions. With a deadline past the window, it sets `min_wait_usec` to
@@ -276,6 +242,10 @@ and a wake poll whose multishot ended is re-armed by the next
 
 ### Registration
 
+The library kit installs or clears individual buffer regions and provided
+rings. The application sets up its sparse tables itself. The test driver
+also supplies the test executor's table registration and slot-update calls.
+
 - `register_files`: `IORING_REGISTER_FILES2`, sparse. The kernel refuses a
   table larger than `RLIMIT_NOFILE` with `-EMFILE`; the executor then
   raises the process's soft limit by the table's size, within the hard
@@ -293,7 +263,7 @@ and a wake poll whose multishot ended is re-armed by the next
 - `provide`: writes `struct io_uring_buf` entries, then publishes the
   16-bit tail, which overlays entry 0, with a release store. If cached
   room does not suffice, it reads the kernel's head (`IORING_REGISTER_PBUF_STATUS`,
-  decisions/provided-ring-head), using `ring_fd` on the application-owned ring.
+  decisions/provided-ring-head) through the kit's ordinary ring fd.
   This register call waits for neither disk nor network and runs on the one
   thread that prepares, submits and registers. Only a query advances the
   cached head, so expect one about once per ring's worth of buffers provided
@@ -302,32 +272,31 @@ and a wake poll whose multishot ended is re-armed by the next
 
 ### Clock, entropy and wake
 
-`now` is `CLOCK_MONOTONIC`, kept below `VSR_NO_DEADLINE`, and 0 if
+In the test driver, `now` is `CLOCK_MONOTONIC`, kept below `VSR_NO_DEADLINE`, and 0 if
 `clock_gettime` fails. `random` is
 `getrandom(2)`. `wake` writes 1 to the eventfd, from any thread; the
 ring's multishot `POLL_ADD` on it posts the completion that ends a wait.
 The write's `EAGAIN` is ignored: a saturated counter means a wake is
 already pending.
 
-### Deinit
+### Test driver deinit
 
-`vsr_io_uring_deinit` drains, then closes:
+`uring_executor_deinit` never publishes a local SQ tail or submits an SQE,
+including after a split. On SQPOLL it waits for the SQ thread to consume
+only the entries already published, waking it if needed. Then in rounds
+it cancels in-flight requests with `IORING_REGISTER_SYNC_CANCEL` (`ANY |
+ALL`, with a 10 ms timeout), enters with `GETEVENTS` and zero submissions,
+and discards CQEs. The drain has a one-second budget. The driver returns a
+sticky error or a drain failure rather than telling the caller to reclaim
+possibly live storage. It unregisters the ring index, unmaps the
+kernel-owned pages and closes the ring and eventfd. It does not free any
+caller storage.
 
-1. It cancels every request in flight, in rounds:
-   `IORING_REGISTER_SYNC_CANCEL` with `ANY | ALL` and a 10 ms timeout,
-   then an enter with `GETEVENTS` that posts the cancelled completions,
-   which are discarded. Rounds go on while the cancel finds requests or
-   reports them still completing, for at most one second. Under `SQPOLL`
-   it then waits up to 10 ms more for the SQ thread's completions.
-2. It unregisters the ring descriptor and unmaps both mappings.
-3. It closes the ring, which releases every registration, and the eventfd.
-
-The kernel finishes a closed ring asynchronously and still writes its ring
-words then, which is why the mappings are the kernel's (invariant 3). The
-drain bounds what can still complete into the caller's buffers during that
-teardown. A request the cancel cannot reach (a zero-copy send awaiting its
-`NOTIF`, an operation in progress in a kernel worker) still completes
-then, so the caller must see such records complete before deinit.
+Cancel does not prove that outstanding work can no longer touch memory;
+for instance a zero-copy send may still owe a `NOTIF`. Its caller must see
+such work complete before reusing its targets. The kernel finishing a
+closed ring can still write its own pages, which is why the test driver
+maps kernel-owned pages rather than using `NO_MMAP`.
 
 ### The executor contract
 
@@ -395,7 +364,7 @@ another thread:
 | `update_buffer(index, region)` | Installs or clears (`NULL`) a region; `-EINVAL` for an index outside the table or before registration. Replacing a region a pending record uses is a caller error: the simulation answers `-EBUSY`, the ring 0, and the kernel keeps the old registration alive until those records complete |
 | `buffer_ring(group, entries, flags, memory)` | Registers ring `group` of `entries` (a power of two, at most 32768) over `memory`: page-aligned, at least `16 * entries` bytes, the caller's again once the ring is unregistered by `entries == 0`. `INCREMENTAL` selects incremental consumption. A registered group: `-EEXIST`; unregistering an unknown group: `-ENOENT`; bad arguments: `-EINVAL`. The ring holds 8 groups and refuses a ninth with `-ENOSPC`. Unregistering with receives pending is allowed: the buffers are the caller's at once, and each pending receive ends with `-ENOBUFS` at its next delivery |
 | `provide(group, buffers, count)` | Appends buffers at the ring's tail; ids are the caller's, 16-bit. A full ring: `-ENOSPC`; an unknown group: `-ENOENT`. The engine provides through `PROVIDE` records; the call serves a caller's own rings |
-| `submit_and_wait(sqes, count, taken, want, min_wait_ns, deadline_ns)` | Submits all `count` records, then waits as `include/vsr-io.h` states; `*taken` (`taken` may be NULL) is then `count`. Returns 0 on return by completions, deadline or wake: a timeout is a normal return, never `-ETIME`. Else a negative errno, without waiting, and `*taken` the records taken from the batch's start: they complete, the others had no effect. A chain is taken whole or not at all; every `PROVIDE` record has run when `*taken > 0`, none when it is 0. Only a programming errno is kept for later calls. A record whose `user_data` is `UINT64_MAX` makes it return `-EINVAL` before anything is submitted, `*taken` 0. On the ring, so does a `want` above the CQ size; the simulation's completion queue has no size, and the simulation takes a batch whole or refuses it |
+| `submit_and_wait(sqes, count, taken, want, min_wait_ns, deadline_ns)` | Submits all `count` records, then waits as `include/vsr-io.h` states; `*taken` (`taken` may be NULL) is then `count`. Returns 0 on return by completions, deadline or wake: a timeout is a normal return, never `-ETIME`. Else a negative errno, without waiting, and `*taken` the records taken from the batch's start: they complete, the others had no effect. A chain is taken whole or not at all; every `PROVIDE` record has run when `*taken > 0`, none when it is 0. A programming errno is kept for later calls. A split on the ring is also sticky (`-EIO`); `*taken` still counts placed records and does not promise that the severed suffix will complete. A record whose `user_data` is `UINT64_MAX` makes it return `-EINVAL` before anything is submitted, `*taken` 0. On the ring, so does a `want` above the CQ size; the simulation's completion queue has no size, and the simulation takes a batch whole or refuses it |
 | `reap(cqes, capacity)` | Moves up to `capacity` completions; never blocks |
 | `now()` | Monotonic nanoseconds; the node clock in the simulation |
 | `random(bytes, size)` | Fills `bytes` |
@@ -417,14 +386,11 @@ ring and from the same thread in the simulation.
 
 ## Edges
 
-- **The engine** ([engine.md](engine.md)) is the executor's main caller.
-  Its primitives make no executor call (decisions/pure-engine-primitives):
-  its run-time registration is `FILES_UPDATE` and `PROVIDE` records, and
-  its loop forms are the [overview](overview.md)'s.
-- **The caller** chooses the options, supplies the page-aligned region
-  `vsr_io_uring_layout` sizes, and may share the executor with the engine,
-  routing completions by the owner tag in `user_data`'s top byte.
-  `vsr_io_uring_fd` lets it poll the ring from epoll or another ring.
+- **The engine** ([engine.md](engine.md)) emits records without making
+  executor or registrar calls from its primitives. Run-time registration
+  goes out as `FILES_UPDATE` and `PROVIDE` records.
+- **The application** supplies kit storage and drives its ring, routing
+  completions by the owner tag in `user_data`'s top byte.
 - **The simulation** ([sim.md](../sim.md)) implements the same contract.
   Where Linux and the simulation answer differently within it, see
   open/sim-kernel-divergence.
@@ -436,36 +402,28 @@ ring and from the same thread in the simulation.
 
 ## Failure handling
 
-- **Init** refuses, with nothing left open: `-EINVAL` for a bad region or
-  options, or options the kernel refuses; `-ENOSYS` for a kernel without
-  io_uring or lacking a feature init's checks cover
-  (open/uring-baseline-unchecked-features); `-EPERM` when io_uring is
-  disabled for the caller; any other errno of setup, mapping, registration
-  or the eventfd as it came.
-- **A record's failure** is its completion's result. A record the
-  translation rejects completes through an injected NOP in its place
-  (invariant 5). `PROVIDE` failures and `GETDENTS` results complete the same
-  way, unchained.
-- **A ring error** in `submit_and_wait` ends the call, without waiting.
-  A shortage or environment errno (decisions/errno-classes) is returned
-  once: from a mid-batch flush or SQ wait, or a flush that leaves the SQ
-  short without `SQPOLL` (`-EBUSY`), with `*taken` the records placed so
-  far; from the batch's last enter or a wait, with every record taken.
-  There `-EINTR` and `-ETIME` loop and `-EAGAIN` and `-EBUSY` return 0. A
-  programming errno is fatal and kept for every later call (invariant
-  10). So is any errno that would leave `*taken` inside a chain longer
-  than the SQ, or at 0 after `PROVIDE` records ran because the room for
-  their NOPs and the first chain was more than the SQ: only a batch that
-  outsizes the SQ meets those. In `reap`, an enter's programming errno is
-  kept and any other ignored. `vsr_io_run` keeps the records not taken
-  and offers them again after its backoff, and stops on a programming
-  errno ([engine.md](engine.md), "The loop").
-- **Registration calls** return their errno and leave the executor's
-  tables unchanged on failure.
+- **Init.** Kit init only validates storage and arguments. The driver
+  returns setup, mapping, registration or eventfd errors as they came and
+  closes what it opened. `-ENOSYS` and `-EPERM` from setup indicate that the
+  kernel does not provide io_uring to the caller.
+- **A record's failure** is its completion's result, through an injected
+  NOP if prep rejects it. `PROVIDE` failures and `GETDENTS` results also
+  complete through a NOP, unchained.
+- **A ring error in the test driver.** A shortage or environment errno is
+  normally returned once, with `*taken` counting records placed, not
+  kernel-consumed SQEs. A mid-batch flush that leaves insufficient room
+  without SQPOLL returns `-EBUSY`. The final submit and waits permit
+  `-EAGAIN` and `-EBUSY` so the caller can reap and retry. A programming
+  errno is sticky. So is an error leaving `*taken` inside an oversized
+  chain or at zero if the provision prepass already ran. A split chain is
+  always sticky `-EIO`, independent of the errno classification, and the
+  remaining entries will not complete through a later submission.
+- **Registration calls** return their errno and leave the kit's tables
+  unchanged on failure.
 - **`random`** aborts the process when `getrandom` fails with anything but
   `EINTR`: there is no sound value to return.
-- **Deinit** cannot fail. Its drain gives up after one second; what is
-  still in flight then completes during the kernel's teardown.
+- **Test driver deinit** may return an error; its caller must not reclaim
+  possibly live storage based on close alone.
 
 ## Tests
 
@@ -475,7 +433,7 @@ ring and from the same thread in the simulation.
   `FIXED_BUFFER` bounds, per-slot auxiliaries, named direct completions and
   CQE flags and buffer IDs. It also checks layout, init and the registrar.
 - `tests/integration/uring_smoke` runs every opcode and flag against the
-  kernel, through the public API, over four rings: default, `SQPOLL`
+  kernel through the test driver and kit over four rings: default, `SQPOLL`
   (10 ms idle), NAPI (20 us busy poll) and both. A variant the machine
   refuses with `EPERM` is reported and skipped. It also covers a full SQ
   mid-batch with chains, the wake from another thread, and what each
@@ -488,15 +446,15 @@ ring and from the same thread in the simulation.
   its own tag, byte count and value without reaching the engine. A second
   native read succeeds on the same ring after the engine closes and the
   engine and kit storage are freed.
-- `tests/integration/uring_refusals` emulates older kernels under a
-  seccomp filter (Linux 6.1, 6.11, 6.14, and one without networking). Each
-  must be refused with `-ENOSYS` with every descriptor closed, while a real
-  refusal of the options stays `-EINVAL`. Under another filter, a
-  supervisor thread fails a working ring's enters by kind: a mid-batch
-  flush, a batch's last enter, a wait and `reap`'s. It checks `*taken`,
-  which errnos are kept, that the records placed are submitted by the next
-  call, and that a call that took nothing ran no `PROVIDE`, on a ring
-  without `SQPOLL`; a failing `SQ_WAIT` is not tested.
+- `tests/integration/uring_refusals` scripts the test driver's raw enters
+  on real rings: mid-batch flush, final submit, wait and reap. It checks
+  rollback before the `PROVIDE` prepass, `*taken` versus consumed, and
+  sticky errors. A shortened enter really consumes a prefix: a split
+  during flush or final submit is fatal and the suffix never enters,
+  whereas entries after a short at a boundary can be submitted. Its
+  SQPOLL case suppresses a wake to check that teardown waits for already
+  published work without publishing any more. An unavailable SQPOLL ring
+  skips that case.
 - `tests/integration/executor_conformance` runs the contract over the
   simulation and three ring columns, `uring`, `uring-sqpoll` and
   `uring-napi`, and through the fault-injecting wrapper at rate zero over
@@ -512,17 +470,11 @@ ring and from the same thread in the simulation.
   (open/test-uring-napi-device).
 - Some conformance rows skip over the ring, two of them on every runner
   (open/test-ring-conformance-skips).
-- Under `SQPOLL`, deinit's drain does not wait for SQEs the SQ thread has
-  not consumed (open/uring-sqpoll-deinit-drain).
-- There is no `MSG_RING` record for cross-engine completions
-  (open/uring-msg-ring; decisions/cross-engine-wakeup), no zero-copy
-  receive (open/uring-zero-copy-receive), and no store-only IOPOLL
-  executor (open/uring-store-iopoll).
+- No zero-copy receive (open/uring-zero-copy-receive) or store-only IOPOLL
+  path (open/uring-store-iopoll).
 - The contract leaves some record shapes open, and the two executors
   answer them differently (open/executor-unsettled-shapes).
-- The ring holds at most 8 buffer-ring groups (`VSR_IO_URING_GROUPS`).
-- Init admits kernels from 6.15 that pass its checks but lack a feature
-  the executor uses (open/uring-baseline-unchecked-features).
+- The kit holds at most 8 buffer-ring groups (`VSR_IO_RING_GROUPS`).
 - A `FILES_UPDATE` whose `offset + length` wraps 64 bits escapes the
   table check (open/uring-files-update-offset-wrap).
 - A batch that outsizes the SQ (a chain longer than it, or `PROVIDE`
