@@ -78,7 +78,10 @@ entering an epoch clears it.
 On completion the replica clears `quorum_recovery`, and the NORMAL record it
 stores for that already says that nothing is owed. If the epoch is
 TRANSFERRING it hands the installation to the epoch module, as an epoch
-transfer does; otherwise it becomes NORMAL and acknowledges.
+transfer does; otherwise it becomes NORMAL and acknowledges. A later descriptor
+can interrupt before that NORMAL record takes effect. The RECOVERING fence that
+follows it carries the cleared debt from the issued record, even if the replica
+never entered NORMAL (see `restart_without_refill`).
 
 A recovery whose replay ends with an uncommitted RECONFIGURE of the current
 epoch at the log's end (`proposed_boundary`) does not complete: the replica may
@@ -137,8 +140,14 @@ the replica is in neither of its groups. The round differs from a recovery in th
    it settles.
    This comes before step 5 because a learner's WARMING state is recorded as
    a RECOVERING hard state (`vsr_protocol_hard`).
-5. Replicated durability, or a RECOVERING record, starts quorum recovery.
-6. Otherwise boot restore runs toward the recorded state, with replay on.
+5. Replicated durability, or a RECOVERING record with a debt, starts quorum recovery.
+6. A durable member's RECOVERING record with no debt is the fence of an epoch
+   it has left. The member stays RECOVERING (`fenced_restart`), without a
+   recovery round or an election timer. It drops messages of the fenced epoch
+   and asks known peers for a later descriptor ([transfer.md](transfer.md)
+   "Questions for a later descriptor"). The stored fence already ends its vote:
+   it needs no further flush to prove that fact when it learns the descriptor again.
+7. Otherwise boot restore runs toward the recorded state, with replay on.
 
 `vsr_transition_boot_missing` runs when there is no store and marks the
 identity and hard state for writing. A RECOVER start sets `quorum_recovery`,

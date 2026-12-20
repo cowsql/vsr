@@ -338,6 +338,11 @@ bool vsr_epochs_apply_allowed(const struct vsr *v,
 void vsr_epochs_recovered(struct vsr *v)
 {
     struct vsr_protocol *p = vsr_protocol(v);
+    if (vsr_transition_fenced_restart(v)) {
+        /* Keep the handoff guard without rearming a phase of the old epoch. */
+        protect(v);
+        return;
+    }
     if (p->current.epoch == 0 || p->epoch.phase == VSR_EPOCH_STEADY ||
         v->status.state == VSR_STATE_RETIRED)
         return;

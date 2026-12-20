@@ -145,11 +145,11 @@ struct vsr_transition {
     uint64_t learner_peer; /* A learner owed a recovery response, or 0. */
     /* An idle learner's next round, or the end of its ROUND_SETTLE's turn. */
     uint64_t warm_at;
-    /* The next question to a member of the seed. Unset, it is due. */
-    uint64_t seed_at;
+    /* The next question for a later epoch descriptor. Unset, it is due. */
+    uint64_t descriptor_at;
     uint32_t warm_cursor;
     uint32_t epoch_cursor;
-    uint32_t seed_cursor;
+    uint32_t descriptor_cursor;
     uint32_t best_lease;
     uint32_t best_offer;
     uint32_t local_offer;
@@ -172,12 +172,14 @@ struct vsr_transition {
     bool boot_snapshot_started;
     bool enabled;
     bool uninitialized_hint;
+    /* A durable restart found a member's old-epoch fence, not a recovery. */
+    bool fenced_restart;
     /* This replica may have voted in a group and forgotten it, so its local
      * state doesn't qualify it to vote: it started with RECOVER and had no
      * store, or one kept under replicated durability, whether or not its
-     * configuration names it, or it restored a member's RECOVERING record.
-     * Every hard state records it (recovery_owed), and a durable store that
-     * says so sets it again. A completed quorum recovery clears it, or a
+     * configuration names it. Every hard state records it (recovery_owed),
+     * and a durable store that says so sets it again. A completed quorum
+     * recovery clears it, or a
      * learner's proof that it never voted in a later epoch (ROUND_SETTLE); until
      * then each learned epoch that names the replica and has f > 0 starts that
      * recovery instead of installing one donor's history. */
@@ -259,7 +261,8 @@ void vsr_transition_init(struct vsr *v, void *memory, size_t size)
     t->best_lease = t->best_offer = t->local_offer = VSR_INDEX_NONE;
     t->target.lease = t->target.offer = t->target.entries_lease =
         VSR_INDEX_NONE;
-    t->retry_at = t->election_at = t->warm_at = t->seed_at = VSR_NO_DEADLINE;
+    t->retry_at = t->election_at = t->warm_at = t->descriptor_at =
+        VSR_NO_DEADLINE;
 }
 
 static bool expired(const struct vsr *v, uint64_t at)
@@ -2074,42 +2077,63 @@ static bool discovery_poll(struct vsr *v)
     return true;
 }
 
-/* Whether the replica could now ask a member of its seed for the way to a later
- * epoch. An epoch older than the seed's is one that the group has left, and
- * everyone in it may have retired. While STARTING it would drop the answer, and
- * the runtime polls no RETIRED or FAILED replica. */
-static bool asks_seed(const struct vsr *v)
+/* Keep a membership in the probe rotation only if it names a peer. */
+static uint32_t descriptor_members(const struct vsr *v,
+                                   const struct vsr_membership *group)
 {
-    const struct vsr_membership *seed = v->options.seed;
-    return v->status.epoch < seed->epoch &&
-           (seed->count > 1 || seed->members[0].id != v->options.replica) &&
-           v->status.state != VSR_STATE_STARTING && hard_safe(v) &&
+    return group->count == 1 && group->members[0].id == v->options.replica
+               ? 0
+               : group->count;
+}
+
+static uint32_t fenced_members(const struct vsr *v)
+{
+    return transition_const(v)->fenced_restart
+               ? descriptor_members(v, &vsr_protocol_const(v)->current)
+               : 0;
+}
+
+static uint32_t seed_members(const struct vsr *v)
+{
+    return v->status.epoch < v->options.seed->epoch
+               ? descriptor_members(v, v->options.seed)
+               : 0;
+}
+
+static bool can_ask_descriptor(const struct vsr *v)
+{
+    /* While STARTING the answer would be dropped. */
+    return v->status.state != VSR_STATE_STARTING && hard_safe(v) &&
            vsr_operation_available(v, VSR_OP_SEND, 0);
 }
 
-/* One question beside whatever else the replica does
- * (decisions/restarted-replica-asks-its-seed). A member of a later epoch answers
- * a GET_STATE with NEW_EPOCH, whoever sent it. The nonce is kept nowhere, so an
- * offer, which a member of this replica's own epoch answers with, matches
- * nothing. */
-static bool seed_poll(struct vsr *v)
+/* A fenced restart asks its recorded group, and a replica behind its seed
+ * asks that group too (decisions/restarted-replica-asks-its-seed). This is not
+ * a transfer round. A later member answers GET_STATE with NEW_EPOCH, whoever
+ * sent it. The nonce is kept nowhere, so a same-epoch offer matches nothing. */
+static bool descriptor_poll(struct vsr *v)
 {
     struct vsr_transition *t = transition(v);
-    const struct vsr_membership *seed = v->options.seed;
-    if (!v->time_set || !asks_seed(v) ||
-        (t->seed_at != VSR_NO_DEADLINE && !expired(v, t->seed_at)))
+    const uint32_t known = fenced_members(v);
+    const uint32_t total = known + seed_members(v);
+    if (total == 0 || !v->time_set || !can_ask_descriptor(v) ||
+        (t->descriptor_at != VSR_NO_DEADLINE && !expired(v, t->descriptor_at)))
         return false;
-    uint32_t index = t->seed_cursor % seed->count;
-    if (seed->members[index].id == v->options.replica)
-        index = (index + 1) % seed->count;
+    const struct vsr_membership *current = &vsr_protocol_const(v)->current;
+    uint32_t index = t->descriptor_cursor % total;
+    uint64_t peer;
+    do {
+        peer = index < known ? current->members[index].id
+                             : v->options.seed->members[index - known].id;
+        index = (index + 1) % total;
+    } while (peer == v->options.replica);
     struct vsr_fetch request;
     if (!discovery_request(v, &request))
         return true;
-    if (!send_control(v, seed->members[index].id, VSR_MSG_GET_STATE, 0,
-                      &request, NULL, 0))
+    if (!send_control(v, peer, VSR_MSG_GET_STATE, 0, &request, NULL, 0))
         return false;
-    t->seed_cursor = index + 1;
-    t->seed_at = vsr_after(v, v->options.retry_ns);
+    t->descriptor_cursor = index;
+    t->descriptor_at = vsr_after(v, v->options.retry_ns);
     return true;
 }
 
@@ -2332,7 +2356,7 @@ bool vsr_transition_poll(struct vsr *v)
         return next_view(v);
     return view_poll(v) || warm_poll(v) || recovery_poll(v) ||
            discovery_poll(v) || start_view_poll(v) ||
-           recover_response_poll(v) || server_poll(v) || seed_poll(v);
+           recover_response_poll(v) || server_poll(v) || descriptor_poll(v);
 }
 
 /* A discovery reply that is not a chunk for a selected transfer: an offer
@@ -2625,6 +2649,12 @@ int vsr_transition_event(struct vsr *v, const struct vsr_event *event,
         *handled = true;
         return VSR_OK;
     }
+    /* Epoch announcements were handled before this module. Nothing from the
+     * fenced epoch can reopen voting, not even a valid START_VIEW or COMMIT. */
+    if (t->fenced_restart) {
+        *handled = true;
+        return VSR_OK;
+    }
     /* Retention advertisements are epoch-scoped, never view-scoped. A member
      * recovering or changing views still needs the promises that TRIM and the
      * publication of an advertised remote anchor count; dropping them below
@@ -2849,7 +2879,9 @@ uint64_t vsr_transition_deadline(const struct vsr *v)
     earliest(&result, t->target.room_at, target_gives_up(v));
     earliest(&result, t->warm_at,
              (warm_idle(v) || settling(v)) && hard_safe(v));
-    earliest(&result, t->seed_at, asks_seed(v));
+    earliest(&result, t->descriptor_at,
+             (fenced_members(v) != 0 || seed_members(v) != 0) &&
+                 can_ask_descriptor(v));
     for (uint32_t i = 0; i < v->options.limits.transfers; i++) {
         const struct retained_offer *offer = &t->offers[i];
         const struct state_server *server = &t->servers[i];
@@ -2920,8 +2952,17 @@ bool vsr_transition_boot_loaded(struct vsr *v,
         return true;
     }
     if (v->options.durability == VSR_REPLICATED ||
-        recovered->hard.state == VSR_HARD_RECOVERING) {
+        (recovered->hard.state == VSR_HARD_RECOVERING && t->quorum_recovery)) {
         begin_recovery(v);
+        return true;
+    }
+    if (recovered->hard.state == VSR_HARD_RECOVERING) {
+        /* The disk is intact and this record already ended the old vote. A
+         * later descriptor, not a quorum in this epoch, resumes the handoff. */
+        t->fenced_restart = true;
+        v->status.state = VSR_STATE_RECOVERING;
+        p->replay = false;
+        vsr_changed(v);
         return true;
     }
     t->restore_state = recovered->hard.state;
@@ -2994,10 +3035,17 @@ uint64_t vsr_transition_min_sequence(const struct vsr *v)
     return minimum;
 }
 
+bool vsr_transition_fenced_restart(const struct vsr *v)
+{
+    return transition_const(v)->fenced_restart;
+}
+
 bool vsr_transition_epoch_fence(struct vsr *v)
 {
     struct vsr_transition *t = transition(v);
     struct vsr_protocol *p = vsr_protocol(v);
+    if (t->fenced_restart)
+        return true; /* Boot recovered the durable fence of this epoch. */
     if (t->uninitialized_hint && p->next_sequence == 1 &&
         v->status.stored_sequence == 0) {
         t->uninitialized_hint = false;
@@ -3109,6 +3157,7 @@ void vsr_transition_epoch_entered(struct vsr *v)
     /* The fence that preceded this entry, if any, is consumed: a later
      * handoff must establish its own rather than reuse a completed one. */
     t->epoch_fence_sequence = 0;
+    t->fenced_restart = false;
 }
 
 bool vsr_transition_epoch_recover(struct vsr *v)
