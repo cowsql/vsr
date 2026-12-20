@@ -2297,6 +2297,8 @@ void vsr_protocol_waiting(struct vsr *v)
         for (uint32_t i = 0; i < WAITING_KINDS; ++i)
             if (v->time_set && onsets[i] <= v->now)
                 waiting |= 1u << i;
+        if (vsr_transition_waiting_recoveries(v))
+            waiting |= VSR_WAITING_RECOVERIES;
     }
     if (waiting != v->status.waiting) {
         v->status.waiting = waiting;

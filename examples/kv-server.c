@@ -226,12 +226,18 @@ static const char *failure_name(uint32_t code)
 
 static void log_waiting(uint32_t waiting, int32_t disk)
 {
-    if (waiting != 0) {
+    const uint32_t waits = VSR_WAITING_STORE | VSR_WAITING_LOAD |
+                           VSR_WAITING_ROOM | VSR_WAITING_QUORUM;
+    if ((waiting & waits) != 0) {
         kv_log("waiting for:%s%s%s%s",
                (waiting & VSR_WAITING_STORE) != 0 ? " a write" : "",
                (waiting & VSR_WAITING_LOAD) != 0 ? " a read" : "",
                (waiting & VSR_WAITING_ROOM) != 0 ? " room in the log" : "",
                (waiting & VSR_WAITING_QUORUM) != 0 ? " a quorum" : "");
+    }
+    if ((waiting & VSR_WAITING_RECOVERIES) != 0) {
+        kv_log("suspected group loss: verify recovery needs before replacing "
+               "the group");
     }
     if (disk != 0) {
         kv_log("waiting for the disk: %s", strerror(disk));

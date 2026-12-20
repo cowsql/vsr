@@ -135,6 +135,10 @@ per-member array and every descriptor it keeps is inline, sized by
   received and the run that sent it, DO_VIEW_CHANGE counted, recovery
   response received and its number, what was sent, a pending recovery reply and
   its nonce).
+- the report-only recovery observations indexed by current member, the start
+  of their above-`f` interval, and the next diagnostic deadline. They are
+  independent of the round state ([recovery.md](recovery.md) "Suspected
+  group loss").
 - `offers[transfers]`: retained offers, each embedding a
   `struct vsr_shape_epoch` and a `struct vsr_shape_checkpoint` (`src/shapes.h`):
   its own copies of the epoch, both memberships, the checkpoint, its epoch
@@ -162,6 +166,8 @@ all peer flags (pending recovery replies among them), drops pending START_VIEW a
 PREPARE_OK sends, the sent DO_VIEW_CHANGE, the outstanding discovery and
 the warm-up timer, and raises the committed floor to `desired_commit` and
 `status.committed`. It leaves the round kind and its timers to its caller.
+The report-only recovery observations survive; `vsr_transition_epoch_entered`
+clears them separately.
 
 ### Driving
 

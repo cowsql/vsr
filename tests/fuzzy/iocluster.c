@@ -1059,7 +1059,9 @@ static bool converged(void)
             core.configuration->phase != VSR_EPOCH_STEADY) {
             return false;
         }
-        if (core.waiting != 0 || store.waiting != 0 || stats.waiting != 0) {
+        /* Late recovery traffic can leave a warning after convergence. */
+        if ((core.waiting & ~(uint32_t)VSR_WAITING_RECOVERIES) != 0 ||
+            store.waiting != 0 || stats.waiting != 0) {
             return false;
         }
     }
