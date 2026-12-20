@@ -8,7 +8,7 @@ The draft is `jepsen-partitions-pauses.md`. These names join its parts within th
 
 ## Generator and checker
 
-`--nemesis partition,pause` selects a set of fault names (`:faults`, keywords) independent of the test map's `:nemesis` component. `checker/checker` keeps taking the options map. The composer of phases and the recovery checker share responsibility for an observable end: the checker must be able to identify *successful completions of the final generator's operations for every enabled fault*, not an ordinary in-load stop, final invocation, guessed timestamp or wall clock. Keep one stream of distinct append values across phases. Nothing in the fault-free generator/check contract depends on a nemesis marker or recovery minimum.
+`--nemesis partition,pause` selects a set of fault names (`:faults`, keywords) independent of the test map's `:nemesis` component. `checker/checker` keeps taking the options map. The composer of phases and the recovery checker share responsibility for an observable end: the checker must be able to identify *successful completions of the final generator's operations for every enabled fault*, not an ordinary in-load stop, final invocation, guessed timestamp or wall clock. On Jepsen 0.3.16, both halves of a nemesis call are `:info`. Only the final generator uses `:final-stop-partition` (completion value `:network-healed`) and `:final-resume` (completion value maps every test node to `:resumed`). The inclusive invocation cutoff is the latest required successful completion time plus settle. Keep one stream of distinct append values across phases. Nothing in the fault-free generator/check contract depends on a nemesis marker or recovery minimum.
 
 ## Workflow interface
 
