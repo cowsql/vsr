@@ -31,9 +31,14 @@
  *   group, and replaces a dead member with it. Ordinary warm-up cannot replace
  *   quorum recovery: the learner cannot vote with one answer and after both
  *   answers it reaches STEADY without losing an acknowledged write.
- * - later admits it only in epoch 2. It must still owe recovery after epoch 1,
- *   which either doesn't name it or tolerates no fault, and after a restart
- *   there. A last crash takes every effect that it runs while epoch 2 starts.
+ * - later unnamed admits it only in epoch 2. It must still owe recovery after
+ *   following epoch 1 and restarting there. A last crash takes every effect
+ *   that it runs while epoch 2 starts.
+ * - faultless primary loses a primary after a proposal reaches only one backup.
+ *   Learning the epoch from the other backup must not let it lead again.
+ * - faultless prefix restarts a backup with a saved partial installation after
+ *   losing its disk. The prefix extends past the boundary but is not recovery.
+ *   A legacy NORMAL record with debt cannot restore voting either.
  * - fresh admits learners that owe nothing, as the whole next group: a donor is
  *   enough for them.
  * - settled crashes a replica as soon as the record that ends its quorum
@@ -73,8 +78,10 @@ static struct {
     uint64_t now;
     uint64_t incarnation;
     uint64_t watched; /* L is never NORMAL in this epoch; 0 watches none. */
-    uint32_t mute;    /* Members whose answers to a RECOVERY are lost. */
-    bool replacing;   /* Watch epoch 1 votes and responses in replacement. */
+    uint64_t
+        fenced;    /* This replica cannot vote or serve in faultless epoch 1. */
+    uint32_t mute; /* Members whose answers to a RECOVERY are lost. */
+    bool replacing; /* Watch epoch 1 votes and responses in replacement. */
     uint32_t recovery_answers;
     uint32_t victim; /* Crashes when due. */
     int due;
@@ -130,6 +137,9 @@ static bool deliver(size_t index)
     uint64_t to;
     const struct vsr_message *m = mem_cluster_message(g.cluster, index, &to);
     const uint32_t from = (uint32_t)m->from - 1;
+    if (m->from == g.fenced && m->epoch == 1)
+        CHECK(m->type == VSR_MSG_RECOVERY || m->type == VSR_MSG_START_EPOCH ||
+              m->type == VSR_MSG_NEW_EPOCH);
     if (g.replacing && !replacement_has_quorum() && from == L && m->epoch == 1)
         CHECK(m->type != VSR_MSG_PREPARE_OK &&
               m->type != VSR_MSG_EPOCH_STARTED);
@@ -510,11 +520,10 @@ static void replacement(enum mode mode)
 }
 
 /* L loses its state in epoch 0, where it only warms up, but can't know that.
- * Epoch 1 is of the given group. Returns false once the last crash, with the
- * disk intact, would come after L has asked epoch 2 for its recovery and heard
- * from P alone. */
-static bool later(const struct vsr_member *between, uint32_t count,
-                  uint32_t faults, uint32_t role, int crash)
+ * Epoch 1 still excludes L: it takes a donor's history and gathers promises
+ * without paying its debt. Returns false once the last crash, with the disk
+ * intact, would come after L has asked epoch 2 for recovery and heard from P. */
+static bool later_unnamed(int crash)
 {
     start(DISK_LOST);
     join(L);
@@ -522,16 +531,14 @@ static bool later(const struct vsr_member *between, uint32_t count,
     run(30, UINT32_MAX);
     CHECK(warm(L, 0));
 
-    reconfigure(between, count, faults);
+    reconfigure(members, 3, 1);
     run(30, UINT32_MAX);
-    const uint32_t state =
-        role == VSR_MEMBER_NONE ? VSR_STATE_WARMING : VSR_STATE_NORMAL;
-    CHECK(steady(L, state, 1));
+    CHECK(warm(L, 1));
     mem_node_crash(g.nodes[L]);
     CHECK(durable(L)->hard.recovery_owed == 1);
     restart(L);
     run(30, UINT32_MAX);
-    CHECK(steady(L, state, 1));
+    CHECK(warm(L, 1));
     check_write(P, 60, "before");
 
     /* N's answers to L are lost, so one member answers it, and it needs two. */
@@ -560,13 +567,111 @@ static bool later(const struct vsr_member *between, uint32_t count,
     return crashed;
 }
 
-static void sweep(const struct vsr_member *between, uint32_t count,
-                  uint32_t faults, uint32_t role)
+static void sweep_unnamed(void)
 {
     int crash = 0;
-    while (later(between, count, faults, role, crash))
+    while (later_unnamed(crash))
         CHECK(++crash < 1000);
     CHECK(crash > 4);
+}
+
+static void start_faultless(enum mode mode)
+{
+    start(mode);
+    join(L);
+    reconfigure(group, 3, 0);
+    run(30, UINT32_MAX);
+    CHECK(answered(P, 901));
+    CHECK(steady(P, VSR_STATE_NORMAL, 1));
+    CHECK(steady(N, VSR_STATE_NORMAL, 1));
+    CHECK(steady(L, VSR_STATE_NORMAL, 1));
+    CHECK(status(O).state == VSR_STATE_RETIRED);
+}
+
+/* The seed still names epoch 0. Only N can tell P about epoch 1, and N
+ * never heard its uncommitted proposal. */
+static void faultless_primary(enum mode mode)
+{
+    start_faultless(mode);
+    const uint64_t boundary = status(P).committed;
+    const uint64_t pending = boundary + 1;
+    link(P, N, LOSE);
+    write_text(P, 60, "prepared on one backup");
+    CHECK(!answered(P, 60));
+    CHECK(holds(stored(L, pending), "prepared on one backup"));
+    CHECK(stored(N, pending) == NULL);
+
+    link(P, L, LOSE);
+    link(P, N, DELIVER);
+    g.fenced = P + 1;
+    lose_state(P);
+    run(40, bit(P));
+    CHECK(status(P).epoch == 1 && status(P).state == VSR_STATE_RECOVERING);
+    write_text(P, 61, "different command");
+    link(P, L, DELIVER);
+    run(40, bit(P));
+    CHECK(status(P).state == VSR_STATE_RECOVERING);
+    CHECK(!answered(P, 61) && stored(P, pending) == NULL);
+    CHECK(status(P).committed <= boundary);
+    CHECK(status(N).committed == boundary && status(L).committed == boundary);
+    CHECK(holds(stored(L, pending), "prepared on one backup"));
+    mem_cluster_destroy(g.cluster);
+}
+
+/* Save the valid prefix an interrupted installation could leave: the
+ * boundary plus one committed command, but not the next committed command. */
+static void save_partial(bool legacy_normal)
+{
+    const struct mem_store *donor = mem_node_store(g.nodes[P]);
+    const struct vsr_recovered *record =
+        mem_store_recovered(donor, mem_store_readable(donor));
+    struct vsr_epoch epoch = *record->hard.epoch;
+    epoch.phase = legacy_normal ? VSR_EPOCH_STEADY : VSR_EPOCH_TRANSFERRING;
+    struct vsr_hard_state hard = record->hard;
+    hard.epoch = &epoch;
+    hard.state = legacy_normal ? VSR_HARD_NORMAL : VSR_HARD_TRANSITIONING;
+    hard.recovery_owed = 1;
+    hard.committed = epoch.boundary + 1;
+    struct vsr_store_identity identity = record->identity;
+    identity.replica = N + 1;
+    struct vsr_entry prefix[4];
+    CHECK(hard.committed == 4 && record->hard.committed > hard.committed);
+    for (uint32_t i = 0; i < 4; i++) {
+        const struct vsr_entry *entry = mem_node_history(g.nodes[P], i + 1);
+        CHECK(entry != NULL);
+        prefix[i] = *entry;
+    }
+    const struct vsr_change changes[] = {
+        {VSR_STORE_IDENTITY, 1, 0, &identity},
+        {VSR_STORE_APPEND, 4, 1, prefix},
+        {VSR_STORE_HARD_STATE, 1, 0, &hard},
+    };
+    const struct vsr_store txn = {1, changes, 3, 0};
+    mem_node_seed_store(g.nodes[N], &txn);
+}
+
+static void faultless_prefix(enum mode mode, bool legacy_normal)
+{
+    start_faultless(mode);
+    check_write(P, 60, "in the prefix");
+    check_write(P, 61, "after the prefix");
+    const uint64_t last = status(P).committed;
+    CHECK(status(N).committed == last);
+    mem_node_crash(g.nodes[N]);
+    mem_node_lose_disk(g.nodes[N]);
+    save_partial(legacy_normal);
+    CHECK(durable(N)->log_end == last && durable(N)->hard.recovery_owed == 1);
+
+    g.fenced = N + 1;
+    restart(N);
+    run(40, bit(N));
+    CHECK(status(N).epoch == 1 && status(N).state == VSR_STATE_RECOVERING);
+    CHECK(status(N).configuration->phase ==
+          (legacy_normal ? VSR_EPOCH_STEADY : VSR_EPOCH_TRANSFERRING));
+    CHECK(status(N).committed == last - 1 && stored(N, last) == NULL);
+    CHECK(holds(mem_node_history(g.nodes[P], last), "after the prefix"));
+    CHECK(holds(mem_node_history(g.nodes[L], last), "after the prefix"));
+    mem_cluster_destroy(g.cluster);
 }
 
 /* Epoch 1 is replicas 4, 5 and 6. Under VSR_DURABLE two of them restarted with
@@ -634,8 +739,12 @@ int main(int argc, char **argv)
     RUN("twice lost", admitted(DISK_LOST, true, true));
     RUN("replacement replicated", replacement(REPLICATED));
     RUN("replacement durable", replacement(DISK_LOST));
-    RUN("later unnamed", sweep(members, 3, 1, VSR_MEMBER_NONE));
-    RUN("later faultless", sweep(group, 3, 0, VSR_MEMBER_FULL));
+    RUN("later unnamed", sweep_unnamed());
+    RUN("faultless primary replicated", faultless_primary(REPLICATED));
+    RUN("faultless primary durable", faultless_primary(DISK_LOST));
+    RUN("faultless prefix replicated", faultless_prefix(REPLICATED, false));
+    RUN("faultless prefix durable", faultless_prefix(DISK_LOST, false));
+    RUN("faultless legacy normal", faultless_prefix(DISK_LOST, true));
     RUN("fresh replicated", fresh(REPLICATED));
     RUN("fresh durable", fresh(DISK_LOST));
     RUN("settled handoff", settled(L));

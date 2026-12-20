@@ -99,20 +99,15 @@ installed.
     `VSR_HARD_RECOVERING` (decisions/learner-collects-promises). A member
     takes its role from the new membership. Its applied position resets to
     0 when that role is witness.
-11. **A member that owes a quorum recovery never installs from one donor
-    when the new group tolerates a fault.** The `EPOCH_FENCE` stage asks
-    `vsr_transition_epoch_recover` before it considers a single-donor
-    transfer. That call starts the recovery only for a replica that owes
-    one, is a member of the current group, and whose group has
-    `faults > 0`. A learner that restarts without its state keeps the debt
-    through warm-up, so this holds when a later group admits it
-    (decisions/lost-learner-recovers-by-quorum). A learner, a removed donor,
-    or a member of a group with `faults == 0` takes the single-donor
-    transfer instead, and still owes what it owed. A member that started
-    without a store in the epoch that its seed names has its recovery running
-    before this module is armed and never reaches `EPOCH_FENCE`, so with
-    `faults == 0` it stays `RECOVERING`
-    (open/faultless-primary-reuses-op).
+11. **A current member that owes a quorum recovery never installs from
+    one donor or its local boundary.** The `EPOCH_FENCE` stage asks
+    `vsr_transition_epoch_recover` before considering either path. That
+    call starts recovery for a current member that owes one, even if the
+    quorum cannot form: with `f = 0` the member stays `RECOVERING`. A learner
+    that restarts without its state keeps the debt through warm-up, so this
+    holds when a later group admits it (decisions/lost-learner-recovers-by-quorum).
+    A learner or removed donor can install without recovering by quorum,
+    and still owes what it owed.
 12. **A member that a later epoch leaves out retires at once**
     ([decisions/left-out-member-retires](../decisions/left-out-member-retires.md)).
     It is left out when its own configuration names it, in the current group or
@@ -608,11 +603,12 @@ these.
   witness waits too when the history it recovers already shows the boundary as
   committed (invariants 10 and 11).
 - `tests/regression/admitted_recovery.c`: a replica that a RECONFIGURE admitted
-  and that restarted without its state recovers from a quorum, also when an
-  epoch that doesn't name it or has `f = 0` comes first. A learner that warmed
-  up after losing its state can replace a dead member and reach `STEADY` in
-  both durability modes. A whole group of learners that owe nothing installs
-  from one donor (invariant 11).
+  and that restarted without its state recovers from a quorum, also after
+  following an epoch that does not name it. A learner that warmed up after
+  losing its state can replace a dead member and reach `STEADY`. A whole
+  group of learners that owe nothing installs from one donor. In both policies
+  a lost primary stays `RECOVERING` when it learns a named epoch with `f = 0`,
+  and a member with a saved partial prefix stays there on restart (invariant 11).
 - `tests/regression/seeded_recovery.c`: a member that starts without a store
   and with the current membership as its seed recovers from a quorum, installs
   the epoch and votes, and again after it loses its store once more; with
