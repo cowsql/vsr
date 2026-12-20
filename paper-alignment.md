@@ -2,8 +2,7 @@
 
 Status: done. The project owner agreed to the whole plan on 2026-12-20, tasks 768 and 769 were
 cancelled, and the three goals in `goals.md` landed. Main is at
-`8699fc6f243ed0bc6f89eb6c41283bce69abf73c`. The text below describes main before them. Only the open
-question is left.
+`8699fc6f243ed0bc6f89eb6c41283bce69abf73c`. The text below describes main before them.
 
 Read for this: "Viewstamped Replication Revisited" (Liskov and Cowling), sections 2 to 8; main at
 `54cd683ec6be` (protocol contract, model, the recovery, epoch and transfer docs, about twenty
@@ -112,6 +111,8 @@ Shortage of memory, disk or network still never stops a node, and full disks sti
 in `DESIGN.md` and the list of additions in `docs/design/model.md`), one after the other, since all
 three change `src/transition.c`.
 
-## Open questions
+## Witnesses
 
-1. Whether vsr needs witnesses at all. Recommended: leave them for now and ask separately.
+Settled by the owner: vsr keeps them, as long as they cost nothing in a group that has none. One
+thing does today: full members announce their checkpoints to every member at each heartbeat, and only
+a witness uses that. A goal of its own removes it.
