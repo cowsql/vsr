@@ -65,7 +65,12 @@ The new calls are named `vsr_io_ring_*`, so that they can stand beside the old
 - **One record, one SQE.** `PROVIDE` is done in `prep`, on the buffer ring's
   memory, and leaves a NOP with `IOSQE_CQE_SKIP_SUCCESS`. So the app never has
   to ask how many entries it needs.
-- **`GETDENTS`** stays a system call inside `prep`. It is the only one there.
+- **Two system calls stay inside `prep`**, both documented. A `PROVIDE` asks the
+  kernel how far it has used the buffer ring (`IORING_REGISTER_PBUF_STATUS`) when
+  the last known answer shows too little room: about once per ring's worth of
+  buffers, in normal operation, with no disk or network wait. A ring that is
+  really full is `-ENOSPC`. The owner agreed to this one. The other is
+  `GETDENTS`, which blocks while the directory is read.
   A store lists its directory only while it opens, before it is READY. For one
   group that is process start. An engine that attaches another group later lists
   then too, on the same loop.
