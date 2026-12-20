@@ -21,6 +21,7 @@ under `docs/`. [AGENTS.md](AGENTS.md) holds the rules for all work.
 | `docs/design/core/`, `docs/design/io/`, `client.md`, `sim.md` | the area docs; each `overview.md` maps its directory |
 | [docs/design/testing.md](docs/design/testing.md) | the test layers, their oracles, and what they leave unproved |
 | `docs/design/decisions/`, `docs/design/open/` | one record for each decision and each open problem |
+| [docs/papers.md](docs/papers.md) | the papers vsr builds on, where to download them, and where vsr differs |
 
 ## Principles
 
