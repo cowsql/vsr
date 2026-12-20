@@ -343,12 +343,12 @@ The epoch module drives the handoff (see [epochs.md](epochs.md)). It calls:
   the fence. The epoch module calls it before installing the new
   configuration.
 - `vsr_transition_epoch_recover`: a replica owing a quorum recovery that is
-  a member of the learned epoch, with `f > 0` there, restarts recovery in
-  that epoch, with the boundary as committed floor and replay off. It drops a
+  a member of the learned epoch restarts recovery in that epoch, with the
+  boundary as committed floor and replay off, even when `f = 0`. It drops a
   boot restore still under way: a durable restart can find the epoch recorded,
   or its boundary in the log it replays, and the restore would then enter the
-  recorded state. It returns false otherwise, and the single-donor transfer
-  applies; that transfer doesn't clear the debt.
+  recorded state. It returns false otherwise, allowing a local installation
+  or single-donor transfer; neither clears any debt.
 - `vsr_transition_epoch(peer, boundary)`: start an epoch discovery at
   `peer`, state TRANSITIONING, replay off, no election timer. The floor is the
   boundary or, if higher, what the replica itself knows to be committed. It

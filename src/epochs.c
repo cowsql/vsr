@@ -660,11 +660,10 @@ bool vsr_epochs_poll(struct vsr *v)
         return true;
     }
     if (e->stage == EPOCH_FENCE) {
-        /* Missing state requires quorum recovery, and a membership learned
-         * meanwhile does not change that: a member of a group with f > 0
-         * restarts the recovery in this epoch, whatever history is locally
-         * present, and hands over the installation like the single-donor
-         * transfer below. */
+        /* A current member that owes recovery must run it in this epoch,
+         * even if its quorum cannot form or its local log covers the boundary.
+         * Only a debt-free member, a learner or a removed donor can take the
+         * local-history or single-donor path below. */
         if (vsr_transition_epoch_recover(v)) {
             e->transferring = true;
             e->stage = EPOCH_CATCHUP;

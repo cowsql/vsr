@@ -40,17 +40,9 @@ Why:
 - The last donor alive may know less to be committed than one that died, and while
   it changes view it learns no more. Holding it to what the dead one said would
   make the group wait for a member that isn't coming back.
-- With `f = 0` a replica that lost its state uses this transfer too, and may have
-  voted. It needs the donor's whole log: every commit needed that donor, so the log
-  has it, perhaps past what the donor knows to be committed. That covers what was
-  committed, not what the replica proposed as a primary and nobody decided
-  (open/faultless-primary-reuses-op). Nor does it hold for a donor that the epoch
-  removed, or after a second crash (open/lost-state-installs-partial-log).
 
 Rejected:
 
-- Installing only the history through the boundary, in view 0. It is enough for a
-  replica that never voted, but not with `f = 0`.
 - Letting a TRANSFERRING member join a view change. Its vote would offer a history
   that it doesn't have.
 - Keeping an installed member from changing view before the handoff is done. A dead

@@ -99,8 +99,9 @@ rule is what holds it.
 
 A learner can owe a quorum recovery but cannot run one while the current group
 leaves it out. It follows the group by ordinary warm-up without clearing the
-stored debt. When it learns an epoch that names it and tolerates a fault, it
-recovers there before voting (decisions/lost-learner-recovers-by-quorum).
+stored debt. When it learns an epoch that names it, it must recover there
+by quorum before voting, even where `f = 0` prevents recovery
+(decisions/lost-learner-recovers-by-quorum).
 
 ### Boot restore
 
@@ -115,9 +116,11 @@ recovers there before voting (decisions/lost-learner-recovers-by-quorum).
    installation restores toward TRANSITIONING. Neither clears the debt.
    This comes before step 5 because a learner's WARMING state is recorded as
    a RECOVERING hard state (`vsr_protocol_hard`).
-5. Replicated durability, or a RECOVERING record with a debt, starts quorum recovery.
-6. A durable member's RECOVERING record with no debt is the fence of an epoch
-   it has left. The member stays RECOVERING (`fenced_restart`), without a
+5. A current member that owes recovery starts quorum recovery, whatever its
+   recorded state. A partial installation or a NORMAL record with debt cannot
+   restore participation.
+6. Any remaining RECOVERING record is a fence of an epoch the replica has
+   left. It stays RECOVERING (`fenced_restart`), without a
    recovery round or an election timer. It drops messages of the fenced epoch
    and asks known peers for a later descriptor ([transfer.md](transfer.md)
    "Questions for a later descriptor"). The stored fence already ends its vote:
@@ -165,9 +168,11 @@ has the module's other tests.
   does a witness's under a committed one that it hasn't been notified of; and a
   discarded boundary that the group has trimmed holds nobody back.
 - `admitted_recovery`: a replica that a RECONFIGURE admitted and that lost its
-  state recovers from a quorum in the first group that names it and has `f > 0`;
-  the debt is stored, survives further restarts and epochs, and is cleared once
-  paid; learners that owe nothing need one donor. In both durability modes a
+  state must recover from a quorum in the group that names it. The debt is
+  stored, survives further restarts and epochs, and is cleared once paid. A
+  named member in an epoch with `f = 0` stays RECOVERING even if an old record
+  says TRANSITIONING with a prefix past the boundary, or says NORMAL with debt.
+  Learners that owe nothing need one donor. In both durability modes a
   learner that loses its state while warming can replace a dead member but
   cannot vote with fewer than `q` answers, even after catching up to the old
   group. The new group reaches STEADY and retains its acknowledged writes.

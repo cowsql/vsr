@@ -83,9 +83,10 @@ A replica that may have voted in any group restarts with `RECOVER`, whatever
 its seed, and never with `JOIN`. `JOIN` states that the replica never voted.
 The core believes it, and a false `JOIN` can lose a write that a client was told
 is OK. `RECOVER` without durable state states nothing, so the replica owes a
-quorum recovery: in the first group that names it and has `f > 0`, it votes only
-after `q` other members have answered it. Without durable state means an empty
-store, or any store under `VSR_REPLICATED`. `recovery_owed` in the hard state
+quorum recovery: in a group that names it, it votes only after recovery from
+`q` other members. If `f = 0`, not enough other members exist and it stays
+RECOVERING. Without durable state means an empty store, or any store under
+`VSR_REPLICATED`. `recovery_owed` in the hard state
 carries the debt across restarts. A learner restarted without durable state owes
 one even if no RECONFIGURE ever named it, because the core can't tell. Catching
 up by ordinary warm-up does not clear the debt.

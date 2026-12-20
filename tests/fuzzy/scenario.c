@@ -281,19 +281,18 @@ static void observe(struct simulation *s)
                 remember_epoch(s, current.configuration->previous);
             adopt(s, current.configuration->current);
         }
-        if (current.state == VSR_STATE_NORMAL &&
-            current.configuration->current->faults != 0)
+        if (current.state == VSR_STATE_NORMAL)
             s->owes[i] = false;
         CHECK(current.committed >= s->committed[i]);
         s->committed[i] = current.committed;
         if (s->unrecovered[i]) {
             /* A replicated restart that learns a later epoch passes through
-             * TRANSITIONING with nothing restored: a quorum recovery there,
-             * or one donor's history, is still to come. So does a durable one
-             * that owes a recovery, but without late votes that one counts as
-             * recovered, or other seeds' schedules would change. A WARMING
-             * learner can be available if it kept its debt-free durable
-             * state; warm-up itself doesn't count as recovery. */
+             * TRANSITIONING with nothing restored: a quorum recovery if named,
+             * or a nonvoting transfer if unnamed, is still to come. So does a
+             * durable one that owes recovery, but without late votes that one
+             * counts as recovered, or other seeds' schedules would change.
+             * A WARMING learner can be available if it kept its debt-free
+             * durable state; warm-up itself doesn't count as recovery. */
             if (current.state == VSR_STATE_STARTING ||
                 current.state == VSR_STATE_RECOVERING ||
                 (current.state == VSR_STATE_WARMING &&

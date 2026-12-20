@@ -399,8 +399,8 @@ struct vsr_hard_state {
     const struct vsr_epoch *epoch;
     uint32_t state; /* enum vsr_hard_state_type */
     uint32_t role;  /* Local materialized/warming role; survives restart. */
-    /* 1: the replica may have voted before it lost its state, and votes in a
-     * group with f > 0 only after a quorum recovery; else 0. A host stores and
+    /* 1: the replica may have voted before it lost its state, and must
+     * recover by quorum before voting again; else 0. A host stores and
      * returns it unchanged, so that a further restart doesn't forget it. */
     uint32_t recovery_owed;
     uint32_t reserved;

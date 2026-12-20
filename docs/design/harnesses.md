@@ -271,9 +271,11 @@ less 16 records kept back for checkpoints and starts, less 3 for each op whose
 result isn't stored, divided by 4, and no more than leaves (bound − 16) / 4 such
 ops: an entry's record, one to store it again, its commitment and its result
 (decisions/uncommitted-tail-moves). A STORE past the bound fails the test.
-Restarts keep the log, a crash what is on media, and a lost disk empties it. A
-RECLAIM on such a node syncs the store through its revision first, since under
-`VSR_REPLICATED` nothing else would let the log free.
+Restarts keep the log, a crash what is on media, and a lost disk empties it.
+`mem_node_seed_store` puts a fixture transaction on a stopped node's media and
+accounts for it in that log. A RECLAIM on a bounded node syncs the store
+through its revision first, since under `VSR_REPLICATED` nothing else would
+let the log free.
 `mem_node_notify` injects a completion without executing its effect. An
 effect executed with a status other than OK fails without being
 performed; a STORE completes only once readable, and a SYNC or CAPTURE

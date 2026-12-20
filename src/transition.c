@@ -2862,8 +2862,10 @@ bool vsr_transition_boot_loaded(struct vsr *v,
         p->replay = true;
         return true;
     }
-    if (v->options.durability == VSR_REPLICATED ||
-        (recovered->hard.state == VSR_HARD_RECOVERING && t->quorum_recovery)) {
+    /* The debt takes precedence over the stored state of a current member.
+     * Even a prefix through the boundary, or a record written by an older
+     * single-donor installation, does not validate its votes. */
+    if (p->self != VSR_INDEX_NONE && t->quorum_recovery) {
         begin_recovery(v);
         return true;
     }
@@ -3091,16 +3093,10 @@ bool vsr_transition_epoch_recover(struct vsr *v)
      * the boundary in order to retire, and a learner only follows. Either
      * still owes what it owed.
      *
-     * With f = 0 the quorum of n responses from n - 1 peers can never form,
-     * and every quorum of the learned epoch is its whole membership: any
-     * other member took part in every decision this replica could have
-     * voted in, so the single-donor transfer from one such member brings
-     * everything that was committed. It can lack what this replica proposed
-     * as a primary and nobody decided (open/faultless-primary-reuses-op). The
-     * transfer pays nothing for a later epoch with f > 0, in which this
-     * replica may have voted too. */
-    if (!t->quorum_recovery || p->self == VSR_INDEX_NONE ||
-        p->current.faults == 0)
+     * With f = 0 the quorum of n responses from n - 1 peers can never form.
+     * Stay RECOVERING: a donor may lack an uncommitted proposal by this
+     * replica, and even a boundary on disk does not prove its log complete. */
+    if (!t->quorum_recovery || p->self == VSR_INDEX_NONE)
         return false;
     t->epoch_boundary = p->epoch.boundary;
     if (p->next_sequence == 1 && v->status.stored_sequence == 0)
