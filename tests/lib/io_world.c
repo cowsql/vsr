@@ -1087,6 +1087,7 @@ struct vsr_io_options iow_engine_options(struct iow_node *n)
 static void node_reset(struct iow_node *n)
 {
     n->pending_count = 0;
+    n->pending_priority = 0;
     n->hold_ops = 0;
     memset(n->rstreams, 0, sizeof(n->rstreams));
     for (uint32_t i = 0; i < IOW_STREAMS; ++i) {
@@ -1401,11 +1402,63 @@ int iow_submit(struct iow_node *n, const struct vsr_io_event *events,
     return PURE(n, vsr_io_submit(n->io, events, count, consumed));
 }
 
+static struct iow_app *app_of(struct iow_node *n,
+                              const struct vsr_io_replica *replica)
+{
+    for (uint32_t r = 0; r < IOW_REPLICAS; ++r) {
+        if (n->apps[r].attached && n->apps[r].replica == replica) {
+            return &n->apps[r];
+        }
+    }
+    return NULL;
+}
+
+/* The ordinary CORE events for a stopping replica would be refused after
+ * STOP. Withdraw only those still in the caller's queue; the engine owns
+ * any it already took. */
+static void cancel_pending(struct iow_app *app)
+{
+    struct iow_node *n = app->node;
+    uint32_t kept = n->pending_priority;
+
+    for (uint32_t i = kept; i < n->pending_count; ++i) {
+        const struct vsr_io_event *event = &n->pending[i];
+
+        if (event->kind == VSR_IO_EVENT_CORE &&
+            event->replica == app->replica) {
+            if (event->event.lease != 0) {
+                iow_lease_forget(app, event->event.lease);
+            }
+        } else {
+            n->pending[kept++] = *event;
+        }
+    }
+    n->pending_count = kept;
+}
+
 void iow_queue(struct iow_node *n, const struct vsr_io_event *event)
 {
+    bool priority = event->kind == VSR_IO_EVENT_CORE &&
+                    (event->event.type == VSR_EVENT_COMPLETE ||
+                     event->event.type == VSR_EVENT_STOP);
+    uint32_t index;
+
     CHECK(n->open);
+    if (priority && event->event.type == VSR_EVENT_STOP) {
+        struct iow_app *app = app_of(n, event->replica);
+
+        CHECK(app != NULL);
+        cancel_pending(app);
+    }
     CHECK(n->pending_count < IOW_PENDING);
-    n->pending[n->pending_count++] = *event;
+    index = n->pending_count;
+    if (priority) {
+        index = n->pending_priority++;
+        memmove(n->pending + index + 1, n->pending + index,
+                (size_t)(n->pending_count - index) * sizeof(n->pending[0]));
+    }
+    n->pending[index] = *event;
+    n->pending_count++;
     n->ex.ops->wake(n->ex.ctx);
 }
 
@@ -1604,17 +1657,6 @@ uint64_t iow_reconfigure(struct iow_app *app, uint64_t client, uint64_t number,
 /* -------------------------------------------------------------------------
  * The application
  * ---------------------------------------------------------------------- */
-
-static struct iow_app *app_of(struct iow_node *n,
-                              const struct vsr_io_replica *replica)
-{
-    for (uint32_t r = 0; r < IOW_REPLICAS; ++r) {
-        if (n->apps[r].attached && n->apps[r].replica == replica) {
-            return &n->apps[r];
-        }
-    }
-    return NULL;
-}
 
 static struct iow_history *history_of(const struct iow_app *app)
 {
@@ -2665,10 +2707,9 @@ static void app_op(struct iow_node *n, const struct vsr_io_op *op)
  * The loop
  * ---------------------------------------------------------------------- */
 
-/* Submits the pending events in order; AGAIN keeps the rest for the next
- * poll, anything else is a harness failure. What the engine still refuses when
- * an iteration ends waits for the next one: only something else that happens
- * on the node can make room for it. */
+/* Offers the priority prefix before the ordinary events. AGAIN keeps the
+ * unaccepted suffix and its leases; a new CORE COMPLETE or STOP can still
+ * go before any ordinary event in that suffix. */
 static void submit_pending(struct iow_node *n)
 {
     uint32_t consumed = 0;
@@ -2688,6 +2729,8 @@ static void submit_pending(struct iow_node *n)
     memmove(n->pending, n->pending + consumed,
             (size_t)(n->pending_count - consumed) * sizeof(n->pending[0]));
     n->pending_count -= consumed;
+    n->pending_priority =
+        consumed < n->pending_priority ? n->pending_priority - consumed : 0;
 }
 
 static void foreign_complete(struct iow_node *n, const struct vsr_io_cqe *cqe)

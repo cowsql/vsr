@@ -83,6 +83,7 @@ REGRESSION_TESTS = tests/regression/trim_resend \
   tests/regression/check_epoch_in_handoff \
   tests/regression/dead_backup_apply \
   tests/regression/held_store_deadline tests/regression/compare_load_order \
+  tests/regression/completion_priority \
   tests/regression/late_vote tests/regression/recovery_before_boundary \
   tests/regression/admitted_recovery tests/regression/witness_recovery \
   tests/regression/handoff_refuses_discovery \
@@ -518,6 +519,9 @@ tests_regression_primary_store_bytes_LDADD = $(LIBVSR)
 tests_regression_compare_load_order_SOURCES = \
   tests/regression/compare_load_order.c $(IO_WORLD)
 tests_regression_compare_load_order_LDADD = $(LIBVSR)
+tests_regression_completion_priority_SOURCES = \
+  tests/regression/completion_priority.c $(IO_WORLD)
+tests_regression_completion_priority_LDADD = $(LIBVSR)
 tests_regression_api_init_out_SOURCES = tests/regression/api_init_out.c
 tests_regression_api_init_out_LDADD = $(LIBVSR)
 CLUSTER_SCENARIO = tests/fuzzy/scenario.c tests/fuzzy/scenario.h \

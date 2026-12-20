@@ -170,7 +170,8 @@ chooses when to submit or wait. One iteration:
  do {
      vsr_io_poll(io, now, ops, capacity, &n, &flags)
      handle the forwarded ops and collect new events
-     offer events with vsr_io_submit; account for the accepted prefix
+     offer CORE COMPLETE and STOP before all other queued events
+     account for the prefix accepted by vsr_io_submit
  } while (n > 0 || events were taken || (flags & VSR_IO_POLL_MORE))
 
  ensure the driver can accept a whole engine batch
@@ -186,7 +187,9 @@ core must see, such as a MESSAGE from a receive or a SEND's completion
 once the kernel no longer reads its bytes. Poll steps each replica's core
 with its queued inputs and TIME, routes the engine's ops and returns the
 forwarded ops. The caller handles events refused at submit and keeps any
-it wants to offer again.
+it wants to offer again. It preserves arrival order within the priority
+and ordinary groups, putting new priority events ahead of ordinary events
+it retained (decisions/caller-event-rings).
 
 Prepare turns module queues into records. Sends are coalesced per link and
 STOREs packed into writes, with a flush if a SYNC is pending. Receives and

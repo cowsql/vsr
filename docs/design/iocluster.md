@@ -201,18 +201,18 @@ view timeouts. Every replica runs `tests/lib/kv_application.c`
   names, which must be one of the membership it holds; if that replica is down, or
   its node no longer holds it, it is lost. One attempt in 16 is lost besides, one
   in 16 also goes to another replica that is up, a learner or a removed one among
-  them, and one reply in 16 is lost. The library's deadlines bring the retries. A
-  member whose engine has left a quarter of its `events` waiting takes nothing more
-  from the programs, which keeps them clear of
-  open/run-loop-completion-behind-requests. The reply hook queues each reply
+  them, and one reply in 16 is lost. The library's deadlines bring the retries.
+  The transport does not shed load based on the engine's queue depth. If the
+  engine cannot accept an event, `io_world` keeps it for a later poll and
+  offers CORE COMPLETE and STOP ahead of it. The reply hook queues each reply
   with its time, and the library gets it between two rounds of the world.
 - *A read* is one at a time for each program, linearizable or causal: the
   library gives the barrier and the target, and a linearizable read with no
   known primary becomes causal. Its deadline is 1 to 8 view timeouts ahead. At
   READ_READY the program takes its key's value from the replica's state, and
   gives `fence.applied` to `vsr_client_observe`. It drops the read on a refusal,
-  on a crash of the member or its own, and after 32 view timeouts. A read to a
-  member that takes nothing is never asked.
+  on a crash of the member or its own, and after 32 view timeouts. No read is
+  sent to a down member or one that no longer holds the target replica.
 - *The base's commands never change the map*, and the programs' model relies on
   it: kv reads one as text that ends at the first zero byte of its 8-byte
   number, while the shortest command that changes the map has five bytes, so it

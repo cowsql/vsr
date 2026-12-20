@@ -24,7 +24,7 @@ tree. `make check-unit`, `make check-integration`, `make check-regression`,
 expected to fail; one that passes fails the run as `XPASS`. `Makefile.am` lists
 each layer's programs; a test file's header comment says what it checks and
 where it came from. Some programs read switches from the environment: the
-programs over `lib/io_world` run one test with `IOW_TEST=NAME`, take another
+integration programs over `lib/io_world` run one test with `IOW_TEST=NAME`, take another
 world seed with `IOW_SEED=N` and print the world's trace with `IOW_TRACE=1`;
 `tests/integration/full_disk` also takes `IOW_VIEWS=N`, as its header says;
 `tests/integration/crash_points` repeats one crash when it is given the
