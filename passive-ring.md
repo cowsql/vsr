@@ -57,7 +57,7 @@ The new calls are named `vsr_io_ring_*`, so that they can stand beside the old
 | `vsr_io_ring_layout`, `vsr_io_ring_init` | Size and fill the kit's tables in caller memory, for a ring that exists. `init` makes no system call and checks nothing about the ring |
 | `vsr_io_ring_prep(kit, record, sqe)` | Fills exactly one SQE from one record. Never fails: a bad record becomes a NOP that completes with the errno, as today |
 | `vsr_io_ring_cqe(kit, cqe, record)` | Turns one CQE into a completion record |
-| `vsr_io_ring_registrar(kit)` | The two registrations the engine needs, over `ring_fd`: `update_buffer` and `buffer_ring`. `vsr_io_init`, `vsr_io_attach`, `vsr_io_detach` and `vsr_io_deinit` call them. Nothing else in the engine calls out |
+| `vsr_io_ring_registrar(kit)` | Until part 3, also supplies `random` for engine init. The two registrations the engine needs, over `ring_fd`: `update_buffer` and `buffer_ring`. `vsr_io_init`, `vsr_io_attach`, `vsr_io_detach` and `vsr_io_deinit` call them. Nothing else in the engine calls out |
 
 - `struct io_uring_sqe` and `struct io_uring_cqe` are forward-declared, so the
   header needs no kernel header, and works with `<linux/io_uring.h>`, with
@@ -65,7 +65,15 @@ The new calls are named `vsr_io_ring_*`, so that they can stand beside the old
 - **One record, one SQE.** `PROVIDE` is done in `prep`, on the buffer ring's
   memory, and leaves a NOP with `IOSQE_CQE_SKIP_SUCCESS`. So the app never has
   to ask how many entries it needs.
-- **`GETDENTS`** stays a system call inside `prep`. It is the only one there.
+- **`PROVIDE` capacity (revision 2).** When the cached head shows too little
+  room, `prep` gets the kernel head with `IORING_REGISTER_PBUF_STATUS` on
+  `ring_fd`. A full ring completes with `-ENOSPC`; a failed query completes
+  with its negative errno. No caller credit accounting is needed. The cached
+  head moves only on a query, so expect one about once per ring's worth of
+  buffers provided in normal operation. It waits for neither disk nor network
+  and runs on the one thread that prepares, submits and registers.
+- **`GETDENTS`** makes the other system calls inside `prep`. It blocks while
+  the directory is read.
   A store lists its directory only while it opens, before it is READY. For one
   group that is process start. An engine that attaches another group later lists
   then too, on the same loop.
