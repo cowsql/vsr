@@ -129,8 +129,11 @@ struct vsr_sim_op {
     uint64_t requested; /* LINK success length; UINT64_MAX: result >= 0. */
     uint64_t checksum;  /* Of the data the record reads (ownership). */
     uint64_t target;    /* TIMEOUT_UPDATE target user_data. */
-    uint32_t state;     /* enum vsr_sim_op_state */
-    uint32_t action;    /* enum vsr_sim_action */
+    uint64_t send_mark; /* Positive zero-copy SEND's position, or 0. */
+    uint32_t send_connection;
+    uint32_t send_end; /* Sending end; both ends can be on the same node. */
+    uint32_t state;    /* enum vsr_sim_op_state */
+    uint32_t action;   /* enum vsr_sim_action */
     uint32_t generation;
     uint32_t link_next; /* Chain successor or NONE. */
     uint32_t object;    /* Object the op waits on or holds, or NONE. */
@@ -219,8 +222,10 @@ struct vsr_sim_segment {
     struct vsr_sim_segment *next;
     unsigned char *bytes;
     uint32_t length;
-    uint32_t offset; /* Bytes already consumed by receives. */
-    uint64_t due_ns; /* VSR_SIM_NEVER: dropped, blocks the direction. */
+    uint32_t offset;    /* Bytes already consumed by receives. */
+    uint64_t due_ns;    /* VSR_SIM_NEVER: dropped, blocks the direction. */
+    uint64_t send_mark; /* On the final piece of a zero-copy send. */
+    uint64_t ack_mark;  /* Latest zero-copy send received by this sender. */
     uint32_t arrived;
     uint32_t fin;      /* End of stream marker (no bytes). */
     uint32_t boundary; /* A receive stops after this segment (split). */
@@ -238,6 +243,9 @@ struct vsr_sim_end {
     struct vsr_sim_segment *tail;
     uint64_t queued; /* Bytes in the queue, arrived or not. */
     uint64_t last_due_ns;
+    uint64_t sent_mark;  /* Counts outgoing zero-copy sends. */
+    uint64_t recv_mark;  /* Latest incoming send that arrived. */
+    uint64_t acked_mark; /* Latest outgoing send piggybacked or discarded. */
 };
 
 struct vsr_sim_connection {
@@ -472,8 +480,8 @@ extern const struct vsr_io_registrar_ops vsr_sim_registrar_ops;
 struct vsr_sim_op *vsr_sim_op(const struct vsr_sim_node *node, uint32_t op);
 /* The op's terminal completion: verifies ownership, posts the CQE unless
  * SKIP_SUCCESS hides it, drops the op's object reference, frees the op (a
- * zero-copy send instead waits for its NOTIF at op->due_ns, and is verified
- * then), and continues or cancels its chain. */
+ * zero-copy send instead waits for its NOTIF, and is verified then), and
+ * continues or cancels its chain. */
 void vsr_sim_exec_complete(struct vsr_sim_node *node, uint32_t op,
                            int32_t result, uint16_t flags, uint16_t buffer_id);
 /* A multishot completion with MORE; the op stays. */
@@ -482,6 +490,9 @@ void vsr_sim_exec_post(struct vsr_sim_node *node, uint32_t op, int32_t result,
 /* Parks the op until due_ns, when the action runs. */
 void vsr_sim_exec_arm(struct vsr_sim_node *node, uint32_t op, uint64_t due_ns,
                       uint32_t action);
+/* Moves a pending NOTIF earlier, from no timer or a later timer. */
+void vsr_sim_exec_notif_at(struct vsr_sim_node *node, uint32_t op,
+                           uint64_t due_ns);
 /* A due event of a WAITING or NOTIF op (world.c checked its generation). */
 void vsr_sim_exec_event(struct vsr_sim_node *node, uint32_t op);
 /* The op takes a reference on the object it is parked on or works on; the

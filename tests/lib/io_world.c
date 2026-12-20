@@ -962,6 +962,9 @@ void iow_open_sim_sized(uint32_t nodes, uint64_t seed,
     options->block_bytes = iow.block_bytes;
     options->file_slots = table_slots();
     options->buffer_regions = table_regions();
+    /* This fixture exercises engine contracts and faults with short virtual
+     * deadlines. Keep a distinct ACK event without a Linux-scale delay. */
+    options->delayed_ack_ns = 1;
     if (faults != NULL) {
         options->faults = *faults;
     } else {

@@ -69,6 +69,50 @@ static void free_queue(struct vsr_sim_end *end)
     end->queued = 0;
 }
 
+/* Marks are per direction, even on loopback. A NOTIF still owns the
+ * source after the socket reference has gone; match the record by stream
+ * and by the accepted bytes a delivery, ACK or discard covers. */
+static void notify_sends(struct vsr_sim *sim, uint32_t index, uint32_t from,
+                         uint64_t after, uint64_t through, uint64_t due)
+{
+    struct vsr_sim_node *node =
+        &sim->nodes[sim->connections[index]->ends[from].node];
+
+    if (!node->alive || through <= after) {
+        return;
+    }
+    for (uint32_t i = 0; i < node->ops_count; ++i) {
+        const struct vsr_sim_op *op = node->ops[i];
+
+        if (op->state == VSR_SIM_OP_NOTIF && op->send_connection == index &&
+            op->send_end == from && op->send_mark > after &&
+            op->send_mark <= through) {
+            vsr_sim_exec_notif_at(node, i, due);
+        }
+    }
+}
+
+static void acknowledge(struct vsr_sim *sim, uint32_t index, uint32_t from,
+                        uint64_t through)
+{
+    struct vsr_sim_end *source = &sim->connections[index]->ends[from];
+
+    if (through > source->acked_mark) {
+        notify_sends(sim, index, from, source->acked_mark, through,
+                     sim->now_ns);
+        source->acked_mark = through;
+    }
+}
+
+static void discard_queue(struct vsr_sim *sim, uint32_t index, uint32_t to)
+{
+    struct vsr_sim_connection *connection = sim->connections[index];
+    uint32_t from = 1 - to;
+
+    acknowledge(sim, index, from, connection->ends[from].sent_mark);
+    free_queue(&connection->ends[to]);
+}
+
 static void connection_maybe_free(struct vsr_sim *sim, uint32_t index)
 {
     struct vsr_sim_connection *connection = connection_at(sim, index);
@@ -77,8 +121,8 @@ static void connection_maybe_free(struct vsr_sim *sim, uint32_t index)
         !connection->ends[1].closed) {
         return;
     }
-    free_queue(&connection->ends[0]);
-    free_queue(&connection->ends[1]);
+    discard_queue(sim, index, 0);
+    discard_queue(sim, index, 1);
     connection->used = 0;
     ++connection->generation;
 }
@@ -189,7 +233,7 @@ static void reset_connection(struct vsr_sim *sim, uint32_t index)
         return;
     }
     for (uint32_t i = 0; i < 2; ++i) {
-        free_queue(&connection->ends[i]);
+        discard_queue(sim, index, i);
         connection->ends[i].reset = 1;
     }
     for (uint32_t i = 0; i < 2; ++i) {
@@ -272,12 +316,11 @@ segment_new(unsigned char *bytes, uint32_t length, uint64_t due, bool fin)
 
 /* Queues bytes (or a FIN) from end `from` toward the other end, applying
  * the network faults in a fixed order: partition or stall, drop, reset,
- * corrupt, delay, split. Takes ownership of bytes. Returns the arrival
- * time, VSR_SIM_NEVER when lost; *reset asks the caller to reset the
- * connection once it has finished with its own record. */
-static uint64_t transmit(struct vsr_sim *sim, uint32_t index, uint32_t from,
-                         unsigned char *bytes, uint32_t length, bool fin,
-                         bool *reset)
+ * corrupt, delay, split. Takes ownership of bytes. Returns true if the
+ * caller should reset the connection after finishing its own record. */
+static bool transmit(struct vsr_sim *sim, uint32_t index, uint32_t from,
+                     unsigned char *bytes, uint32_t length, bool fin,
+                     uint64_t send_mark)
 {
     struct vsr_sim_connection *connection = connection_at(sim, index);
     struct vsr_sim_end *source;
@@ -288,7 +331,6 @@ static uint64_t transmit(struct vsr_sim *sim, uint32_t index, uint32_t from,
     bool corrupted = false;
     uint64_t due;
 
-    *reset = false;
     if (connection == NULL) {
         vsr_sim_fatal("transmit on a freed connection", VSR_SIM_NO_NODE, index);
     }
@@ -310,12 +352,11 @@ static uint64_t transmit(struct vsr_sim *sim, uint32_t index, uint32_t from,
         }
         stall(sim, index);
         append(target, segment_new(bytes, length, VSR_SIM_NEVER, fin));
-        return VSR_SIM_NEVER;
+        return false;
     }
     if (cross && !fin && vsr_sim_chance(sim, faults->reset_ppm)) {
         free(bytes);
-        *reset = true;
-        return sim->now_ns;
+        return true;
     }
     if (cross && !fin && length > 0 &&
         vsr_sim_chance(sim, faults->corrupt_ppm)) {
@@ -371,10 +412,13 @@ static uint64_t transmit(struct vsr_sim *sim, uint32_t index, uint32_t from,
         segment->corrupted = corrupted;
         append(target, segment);
     }
-    /* Corruption is reported at arrival, on the first piece. */
+    /* A split still delivers in one event. The last piece marks the
+     * accepted prefix and carries the ACK snapshot from transmission. */
+    target->tail->send_mark = send_mark;
+    target->tail->ack_mark = source->recv_mark;
     vsr_sim_schedule(sim, due, VSR_SIM_EVENT_SEGMENT, VSR_SIM_NO_NODE, index,
                      1 - from, connection->generation);
-    return due;
+    return false;
 }
 
 /* A segment event is live while a segment of that end has not arrived and
@@ -405,6 +449,8 @@ bool vsr_sim_net_segment(struct vsr_sim *sim, uint32_t index, uint32_t end,
     struct vsr_sim_connection *connection = connection_at(sim, index);
     struct vsr_sim_end *target;
     uint32_t source;
+    uint64_t received_before;
+    uint64_t ack_mark = 0;
     bool any = false;
     bool data = false;
 
@@ -413,6 +459,7 @@ bool vsr_sim_net_segment(struct vsr_sim *sim, uint32_t index, uint32_t end,
     }
     target = &connection->ends[end];
     source = connection->ends[1 - end].node;
+    received_before = target->recv_mark;
     for (struct vsr_sim_segment *segment = target->head; segment != NULL;
          segment = segment->next) {
         if (segment->arrived) {
@@ -423,6 +470,12 @@ bool vsr_sim_net_segment(struct vsr_sim *sim, uint32_t index, uint32_t end,
         }
         segment->arrived = 1;
         any = true;
+        if (segment->send_mark != 0) {
+            target->recv_mark = segment->send_mark;
+        }
+        if (segment->ack_mark > ack_mark) {
+            ack_mark = segment->ack_mark;
+        }
         if (!segment->fin) {
             data = true;
             vsr_sim_emit(sim,
@@ -434,13 +487,14 @@ bool vsr_sim_net_segment(struct vsr_sim *sim, uint32_t index, uint32_t end,
     if (!any) {
         return false;
     }
-    if (target->closed) {
+    if (target->closed && data) {
         /* Data reaching a closed socket answers with a reset. */
-        if (data) {
-            reset_connection(sim, index);
-        }
+        reset_connection(sim, index);
         return true;
     }
+    acknowledge(sim, index, end, ack_mark);
+    notify_sends(sim, index, 1 - end, received_before, target->recv_mark,
+                 vsr_sim_add(sim->now_ns, sim->options.delayed_ack_ns));
     if (target->object != VSR_SIM_NONE) {
         vsr_sim_net_serve(node_at(sim, target->node), target->object);
     }
@@ -783,7 +837,6 @@ static void serve_send(struct vsr_sim_node *node, uint32_t index)
         struct vsr_sim_end *peer;
         uint64_t space;
         uint64_t size;
-        uint64_t due;
         bool reset;
 
         if (op == VSR_SIM_NONE || connection == NULL) {
@@ -814,10 +867,14 @@ static void serve_send(struct vsr_sim_node *node, uint32_t index)
         if (size > space) {
             size = space;
         }
-        due = transmit(sim, connection_index, object->end,
-                       gather(record, (uint32_t)size), (uint32_t)size, false,
-                       &reset);
-        record->due_ns = due == VSR_SIM_NEVER ? sim->now_ns : due;
+        if (record->zero_copy) {
+            record->send_mark = ++end->sent_mark;
+            record->send_connection = connection_index;
+            record->send_end = object->end;
+        }
+        reset = transmit(sim, connection_index, object->end,
+                         gather(record, (uint32_t)size), (uint32_t)size, false,
+                         record->send_mark);
         vsr_sim_exec_complete(node, op, (int32_t)size, 0, 0);
         if (reset) {
             reset_connection(sim, connection_index);
@@ -1180,14 +1237,13 @@ static void send_fin(struct vsr_sim *sim, uint32_t connection_index,
 {
     struct vsr_sim_connection *connection =
         connection_at(sim, connection_index);
-    bool reset;
 
     if (connection == NULL || connection->ends[end].reset ||
         connection->ends[end].fin_sent) {
         return;
     }
     connection->ends[end].fin_sent = 1;
-    (void)transmit(sim, connection_index, end, NULL, 0, true, &reset);
+    (void)transmit(sim, connection_index, end, NULL, 0, true, 0);
 }
 
 static void start_shutdown(struct vsr_sim_node *node, uint32_t op,
@@ -1366,7 +1422,7 @@ static void detach(struct vsr_sim *sim, uint32_t connection_index,
         }
         end = &connection->ends[end_index];
     }
-    free_queue(end);
+    discard_queue(sim, connection_index, end_index);
     end->object = VSR_SIM_NONE;
     end->closed = 1;
     connection_maybe_free(sim, connection_index);
