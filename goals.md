@@ -68,14 +68,18 @@ group survives at most `f` of those. Main departs from this twice:
 - Remove the second case. A member that owes a recovery never installs an epoch that names it from
   one donor, also with `f = 0`; it stays RECOVERING. Both open records go. A replica that the epoch
   doesn't name still follows from one donor, as now.
-- A new flag in `vsr_status.waiting` says that the group has lost too many members. A member sets it
-  when, for `view_timeout_ns`, more than `f` members of its current group, itself included, have
-  been recovering. It learns that from the RECOVERY messages it gets, in NORMAL, VIEW_CHANGE and
-  RECOVERING alike. With `f = 0` its own loss is enough. Both durability modes are the same here.
-- The flag only reports. The member goes on as it would without it, proposals included, and the flag
-  goes if the group recovers after all. No new message, stored field or option.
-- `docs/vsr-api.md` says what it means for an operator: this group won't come back, and a new one
-  has to be started.
+- `VSR_WAITING_RECOVERIES` in `vsr_status.waiting` reports evidence of too many recoveries, not
+  proof of loss. For `view_timeout_ns` the receiver must count more than `f` current members:
+  itself only if it needs quorum recovery, and each peer from recent accepted RECOVERY requests in
+  this epoch. NORMAL, VIEW_CHANGE and RECOVERING receivers use the same rule in both durability
+  modes. With `f = 0` the member's own loss is enough.
+- The flag only reports. Service continues as it would without the flag, proposals included. Late
+  requests can raise it even after recovery; it clears when the evidence no longer qualifies. No
+  new message, stored field or option.
+- `docs/vsr-api.md` tells operators not to replace a group on the warning alone. Start a new group
+  if independent evidence confirms more than `f` members lost their required state before any began
+  recovering. After staggered restarts leave members running and connected: one may still finish
+  recovery from replies it already counted and then help the others.
 - The owner's rule, in the text of this milestone, goes into `DESIGN.md`. `docs/design/model.md`
   gets a section with each deliberate addition to the paper and its reason: votes confirmed in
   rounds, quorum reads in place of leases, views called by a quorum, the witness rules, the storage
