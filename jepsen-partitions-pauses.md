@@ -21,6 +21,9 @@ the service, the Jepsen test or its workflows.
 - Faults are partitions and pauses only. The service is unchanged: still
   `VSR_REPLICATED`, three full members, each started once on an empty
   directory.
+- A defect that the faults find in the library isn't fixed here: the goal
+  records it as an open problem, lands the test with the run that finds it
+  marked, and reports it in its result ("If a run finds a defect").
 - Built as one goal.
 
 ## What doesn't change
@@ -106,11 +109,15 @@ stopped and continued.
 ### 4. The workflows
 
 The steps of today's job move into a reusable workflow,
-`.github/workflows/jepsen-job.yml` (`on: workflow_call`). Its inputs are the
-runs, one `--nemesis` value per run with `none` for none, the time limit, and
-the artifact's name. It keeps the `cluster` checks, the build with ASan and
-UBSan, `kv-loopback`, `lein test`, the runs and the artifact. Two workflows
-call it:
+`.github/workflows/jepsen-job.yml` (`on: workflow_call`). Its inputs are:
+- the runs: one `--nemesis` value per run, with `none` for none, each one
+  optionally marked with the name of an open record ("If a run finds a
+  defect");
+- the time limit;
+- the artifact's name.
+
+It keeps the `cluster` checks, the build with ASan and UBSan, `kv-loopback`,
+`lein test`, the runs and the artifact. Two workflows call it:
 
 | Workflow | Runs on | Runs |
 | --- | --- | --- |
@@ -164,9 +171,35 @@ Each of these becomes false and is fixed in the same goal. Run
 ## If a run finds a defect
 
 The test exists to find defects, and the first runs with faults may find one
-in the library, beyond the test's own wiring. In that case the goal changes
-nothing under `src/` or `include/`. It asks its parent, with the run's
-artifact and what it shows.
+in the library rather than in the test's own wiring. A defect in the wiring
+(the nemesis, the net, the checker, the workflow) is the goal's to fix. For a
+defect in the library, the goal works as follows:
+
+- **It doesn't fix it.** Nothing under `src/` or `include/` changes. A fix is
+  a change of its own later, with a regression test under `tests/`.
+- **It records it.** It writes an open problem under `docs/design/`, in the
+  form DESIGN.md gives for open problems. The record says what the run shows:
+  the anomaly Elle names or the part of the check that refuses, the operations
+  and server log lines that show it, which faults were active, and how often it
+  happened over the runs tried. It also says what the goal could and couldn't
+  find of the cause. It names the run in `jepsen-faults.yml` that finds it.
+- **It lands the test anyway.** The reusable job's list of runs can mark a run
+  as known to find a defect, naming the open record. Jepsen runs can't be
+  repeated, and a defect may show in some runs and not others. So a marked run
+  that the check refuses (status 1 or 2) doesn't fail the job, and neither
+  does a marked run that passes. Both outcomes are written to the job's
+  summary, with the record's name. A marked run that fails as a run (status
+  255, a server that doesn't start, a `cluster` error) still fails the job,
+  and so does any unmarked run. Only the runs that find the defect are marked;
+  the others stay strict. `jepsen.yml`, the runs without faults, is never
+  marked.
+- **It reports.** Its result lists each defect found, its open record, the
+  marked runs, and the artifact of a run that shows it. It asks nothing about
+  it along the way.
+
+If a defect stops every run with faults from telling anything else, for
+instance a server that crashes at the first partition, the goal still lands
+the marked runs and says so plainly in its result.
 
 ## Later goals, not part of this one
 
@@ -177,8 +210,4 @@ artifact and what it shows.
 
 ## Open questions
 
-- **What if the fault runs find a defect in the library?** Recommendation: the
-  goal stops and asks with the evidence, as "If a run finds a defect" says. It
-  doesn't land a fault workflow that fails, and it doesn't fix the library
-  itself: each such fix is its own change, with a regression test under
-  `tests/`.
+None.
