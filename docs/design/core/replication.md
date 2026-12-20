@@ -332,7 +332,8 @@ modules' deadline, each only while something would act on it
   probes, counts while the route waits for that round before a LIMIT
   ([requests.md](requests.md) "Client routes").
 - A waiting flag's onset counts while its cause holds and the flag isn't
-  set: the TIME that reaches it sets the flag ("Waiting").
+  set: the TIME that reaches it sets the flag ("Waiting"). The transition
+  module also reports expiry deadlines for recovery observations.
 - The backup's `election_at` is reported by the transition module, whose
   poll acts on it.
 
@@ -345,8 +346,8 @@ flags are current at each poll and after each TIME; a change calls
 onset, `view_timeout_ns` after its cause began, is at or before `now`, and is
 cleared when the cause is gone or its onset moves ahead
 ([decisions/waiting-counts-op-age](../decisions/waiting-counts-op-age.md)).
-A cause dated before the first TIME counts from that TIME (`origin`). Each
-onset costs constant time:
+A cause dated before the first TIME counts from that TIME (`origin`). These
+onsets cost constant time:
 
 - **STORE**: the transaction past `safe_sequence`, if one is out, is the
   oldest STORE not yet safe, since transactions turn safe in sequence order;
@@ -366,6 +367,10 @@ onset costs constant time:
   commitment last changed while it did; `quorum_commit` holds the commitment
   it was then.
 
+**RECOVERIES** comes from the transition module's bounded current-member
+observations. It is a warning only ([recovery.md](recovery.md) "Suspected
+group loss").
+
 In FAILED, STOPPING, STOPPED and RETIRED, and once quiesced, the flags are 0
 and `room_since` and `quorum_since` are reset. `vsr_protocol_aside` says
 whether STORE, LOAD or ROOM is set; modules read it and the flags, and none
@@ -373,7 +378,7 @@ recomputes them.
 
 ### Standing aside
 
-A NORMAL primary acts on the flags
+A NORMAL primary acts on the disk and quorum flags, not RECOVERIES
 ([decisions/stuck-disk-stands-aside](../decisions/stuck-disk-stands-aside.md)):
 
 - While it waits for its disk (`vsr_protocol_aside`) it falls silent:

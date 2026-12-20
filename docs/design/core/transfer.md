@@ -302,8 +302,8 @@ the checkpoint is installed. The log is committed and stored through the
 boundary, and the replica holds the full role if the epoch makes it full. The
 round then ends like one that has the whole history, with its replay (see
 "State transfer"), and the epoch module, which waits in `EPOCH_CATCHUP`, installs
-that history in view 0. A member that owes a quorum recovery goes on asking. With
-`f = 0` it may have voted in the epoch, so it needs a donor's whole log.
+that history in view 0. A current member that owes a quorum recovery does not
+start an epoch transfer, even with `f = 0`: it may have voted in the epoch.
 
 But for the next view, which is another member's turn and starts at once, the
 new round asks nobody before `retry_ns` has passed (`pause_round`). What refused

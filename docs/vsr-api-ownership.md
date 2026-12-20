@@ -32,6 +32,28 @@ performed or certify successful persistence. A rejected completion still owns
 its operation pin and transfers no new lease. Correct it or replace it with a
 failure completion after external accesses end.
 
+## Capacity checks
+
+The planner rejects capacities that cannot support minimum protocol progress,
+returning `VSR_ELIMIT`. It requires `input_leases >= transfers + 8`. This covers
+retained snapshot generations named by immutable offers, the selected source
+history, snapshot adoption, one incoming history chunk, a comparison load, and
+control/completion progress. It requires `pinned_payload_bytes >=
+message_bytes + 2 * command_bytes + (transfers + 3) * manifest_bytes + result_bytes`,
+with checked arithmetic. These are conservative implementation reserves, not
+protocol message-size limits; ordinary STORE/APPLY/transfer batches remain
+bounded by the configured batch limit and available completion budget.
+Admission additionally reserves space for each operation's maximum completion.
+Limit exhaustion must defer new work before consuming those reserves.
+Entry-count, command, result, manifest, and message limits are deployment
+compatibility requirements; there is no peer negotiation.
+Replicas in a deployment use identical values for those limits. Operational
+queue/cache capacities, timing, and checkpoint intervals may differ. The planner
+checks all completion-size arithmetic, including `batch_entries * result_bytes`.
+APPLY batches may be shortened to fit current reservations. A legal maximum-size
+command must remain processable with its maximum-size result and a checkpoint
+manifest; otherwise `vsr_layout` returns `VSR_ELIMIT`.
+
 Limits count logical blob bytes, not encoded framing or host structure padding.
 `command_bytes`, `result_bytes`, and `manifest_bytes` bound individual objects;
 `message_bytes` bounds their aggregate in a message or log load. Typed array

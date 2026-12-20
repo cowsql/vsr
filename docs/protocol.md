@@ -154,9 +154,12 @@ A durable restart restores the complete acknowledged storage prefix, including
 identity, view fences, last normal view, commitment, and epoch metadata. Recovery
 does not downgrade VIEW_CHANGE to NORMAL, undo RETIRED, or turn TRANSFERRING into
 readiness. Application reconstruction precedes normal service on a full member.
-A durable member restores NORMAL, VIEW_CHANGE, or TRANSITIONING from its store.
-A durable, debt-free RECOVERING member stays fenced and asks peers for a later
-descriptor without rewriting its fence. Missing state requires quorum recovery.
+A durable member that owes no quorum recovery restores NORMAL, VIEW_CHANGE,
+or TRANSITIONING from its store. A durable, debt-free RECOVERING member stays
+fenced and asks peers for a later descriptor without rewriting its fence. A
+current member with recovery debt in its store recovers by quorum, even if the
+record would otherwise restore its previous state. Missing state requires
+quorum recovery.
 A store whose identity names another cluster,
 replica, or durability, one that the adapter refuses as written under other
 options, or any store found by a NEW or JOIN start, fences the instance with
@@ -176,8 +179,8 @@ A replica that lost its state may have voted in a later group than the one it
 restarts with, and can't know it. So a replica that starts with RECOVER and has
 no store, or only one kept in replicated mode, owes a quorum recovery, also when
 neither its seed nor its stored group names it. Outside every group it knows it
-warms up as any learner does, without clearing the debt. It pays with a quorum
-recovery in the first learned epoch that names it and tolerates a fault. The
+warms up as any learner does, without clearing the debt. It must recover by
+quorum in any epoch that names it; with `f = 0`, that quorum cannot form. The
 hard state records the debt, so a durable store written during warm-up doesn't
 hide it at the next restart.
 A learner whose durable store survived and records no debt owes nothing.
@@ -326,9 +329,8 @@ advertised a position, at least one holds it at any time.
 **RECOVERY_RESPONSE** echoes a nonce of the run that recovers. **START_VIEW**,
 **PREPARE** and **COMMIT** state facts about an established view that stay true
 after their sender crashed; a primary that lost its state never leads the same
-view again, because only that view's primary could restore it. The exception is
-an epoch with `f = 0` that it learns after the loss ("Epoch handoff and
-witnesses"). **NEW_STATE** and **LOG** answer one fetch by nonce and name a
+view again, because only that view's primary could restore it.
+**NEW_STATE** and **LOG** answer one fetch by nonce and name a
 revision of one run.
 
 ## Epoch handoff and witnesses
@@ -342,35 +344,27 @@ of the boundary can be learned in any state, including VIEW_CHANGE or during
 log selection, because its quorum was collected in the old epoch. Entering the
 epoch abandons every old-epoch round: no old-epoch vote, offer, or pending
 acknowledgment carries over. A replica that already holds the complete history
-through the boundary installs directly, exactly as it would from NORMAL, with
-no transfer: its phase stays TRANSFERRING only until it persists INSTALLED.
+through the boundary and does not need quorum recovery in the new epoch installs
+directly, exactly as it would from NORMAL, with no transfer: its phase stays
+TRANSFERRING only until it persists INSTALLED.
 
 Learning a later epoch never substitutes for quorum recovery. A replica that
 owes one, because it restarted without its state, in replicated mode or with an
 outstanding recovery recorded on disk ("Restart and persistence"), restarts it in the
 learned epoch, against that epoch's membership and quorum, instead of
 installing one donor's history; each further epoch learned meanwhile restarts
-it again. The single-donor transfer is reserved for a replica that can't have
-voted in the learned epoch: a member of the old epoch learning the boundary, a
-durable restart of an unfinished installation, or a learner that owes no
-recovery.
+it again if that epoch names it. A member can install from one donor when it
+can't have voted in the learned epoch: for example, an old-epoch member that
+learns the boundary, a durable restart of an unfinished installation with no
+debt, or a learner that owes no recovery.
 
-Two more use that transfer without paying what they owe. A replica that the
-learned epoch doesn't name casts no vote there: a removed member needs only the
-history through the boundary in order to retire, and a learner only follows the
-group. In a learned epoch with `f = 0` the recovery quorum of `n` responses from
-`n - 1` peers can never form, and every quorum of that epoch is its whole
-membership: any other member took part in every decision of that epoch in which
-the replica could have voted, so one such member's whole log holds every entry
-that was committed there. It can lack an entry that the replica proposed, as the
-primary of the same view, and that was never decided. Leading that view again,
-the replica can propose another entry at that position, and members can then
-commit different entries
-([open/faultless-primary-reuses-op](design/open/faultless-primary-reuses-op.md)).
-A group with `f = 0` doesn't tolerate the loss of a member's state, and this
-transfer doesn't change that. Either still owes the recovery in the next epoch
-that names it and tolerates a fault
-("Restart and persistence").
+A replica the learned epoch doesn't name may transfer without paying what it
+owes: a removed member needs history through the boundary to retire, and a
+learner only follows the group. Neither can vote there. When the epoch *does*
+name the replica, even a local prefix through the boundary can't discharge its
+debt. With `f = 0` the member stays RECOVERING: `n - 1` peers cannot supply
+`n` responses, and a single donor can lack a proposal the member made before
+it lost state. Installing that donor's history could reuse the position.
 
 A quorum recovery doesn't complete in an epoch while the recovered history ends
 in an uncommitted RECONFIGURE. That boundary may have been committed before the

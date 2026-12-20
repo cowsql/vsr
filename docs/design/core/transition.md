@@ -135,6 +135,10 @@ per-member array and every descriptor it keeps is inline, sized by
   received and the run that sent it, DO_VIEW_CHANGE counted, recovery
   response received and its number, what was sent, a pending recovery reply and
   its nonce).
+- the report-only recovery observations indexed by current member, the start
+  of their above-`f` interval, and the next diagnostic deadline. They are
+  independent of the round state ([recovery.md](recovery.md) "Suspected
+  group loss").
 - `offers[transfers]`: retained offers, each embedding a
   `struct vsr_shape_epoch` and a `struct vsr_shape_checkpoint` (`src/shapes.h`):
   its own copies of the epoch, both memberships, the checkpoint, its epoch
@@ -162,6 +166,8 @@ all peer flags (pending recovery replies among them), drops pending START_VIEW a
 PREPARE_OK sends, the sent DO_VIEW_CHANGE, the outstanding discovery and
 the warm-up timer, and raises the committed floor to `desired_commit` and
 `status.committed`. It leaves the round kind and its timers to its caller.
+The report-only recovery observations survive; `vsr_transition_epoch_entered`
+clears them separately.
 
 ### Driving
 
@@ -343,12 +349,12 @@ The epoch module drives the handoff (see [epochs.md](epochs.md)). It calls:
   the fence. The epoch module calls it before installing the new
   configuration.
 - `vsr_transition_epoch_recover`: a replica owing a quorum recovery that is
-  a member of the learned epoch, with `f > 0` there, restarts recovery in
-  that epoch, with the boundary as committed floor and replay off. It drops a
+  a member of the learned epoch restarts recovery in that epoch, with the
+  boundary as committed floor and replay off, even when `f = 0`. It drops a
   boot restore still under way: a durable restart can find the epoch recorded,
   or its boundary in the log it replays, and the restore would then enter the
-  recorded state. It returns false otherwise, and the single-donor transfer
-  applies; that transfer doesn't clear the debt.
+  recorded state. It returns false otherwise, allowing a local installation
+  or single-donor transfer; neither clears any debt.
 - `vsr_transition_epoch(peer, boundary)`: start an epoch discovery at
   `peer`, state TRANSITIONING, replay off, no election timer. The floor is the
   boundary or, if higher, what the replica itself knows to be committed. It

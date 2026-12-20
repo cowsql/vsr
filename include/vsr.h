@@ -399,8 +399,8 @@ struct vsr_hard_state {
     const struct vsr_epoch *epoch;
     uint32_t state; /* enum vsr_hard_state_type */
     uint32_t role;  /* Local materialized/warming role; survives restart. */
-    /* 1: the replica may have voted before it lost its state, and votes in a
-     * group with f > 0 only after a quorum recovery; else 0. A host stores and
+    /* 1: the replica may have voted before it lost its state, and must
+     * recover by quorum before voting again; else 0. A host stores and
      * returns it unchanged, so that a further restart doesn't forget it. */
     uint32_t recovery_owed;
     uint32_t reserved;
@@ -830,7 +830,7 @@ struct vsr_failure {
 };
 
 /*
- * What keeps a replica from its work (vsr_status.waiting), each once it has
+ * Waits and warnings (vsr_status.waiting), each once its cause has
  * lasted view_timeout_ns. A flag is set at the first poll or TIME at or past
  * its onset and cleared as soon as its cause is gone; while the onset is ahead
  * and its cause holds, it is a deadline of the step. STORE, LOAD and ROOM say
@@ -839,20 +839,23 @@ struct vsr_failure {
  * "Preparation and view change").
  */
 enum vsr_waiting {
-    VSR_WAITING_STORE = 1u << 0, /* The oldest STORE emitted is not yet safe
+    VSR_WAITING_STORE = 1u << 0,  /* The oldest STORE emitted is not yet safe
                                     (stored; under VSR_DURABLE, synced too),
                                     counted from its emission. */
-    VSR_WAITING_LOAD = 1u << 1,  /* A LOAD outstanding, counted from its
+    VSR_WAITING_LOAD = 1u << 1,   /* A LOAD outstanding, counted from its
                                     emission; one emitted again after RETRY
                                     counts afresh. */
-    VSR_WAITING_ROOM = 1u << 2,  /* No room for an entry, counted from when the
+    VSR_WAITING_ROOM = 1u << 2,   /* No room for an entry, counted from when the
                                     room went to 0 or a checkpoint was last
                                     published, and a CAPTURE failed or a
                                     SNAPSHOT_SYNC ended RETRY meanwhile. */
-    VSR_WAITING_QUORUM = 1u << 3 /* NORMAL primary: a stable entry above its
-                                    commitment, which hasn't advanced, counted
-                                    from the later of its last advance and
-                                    that entry becoming stable. */
+    VSR_WAITING_QUORUM = 1u << 3, /* NORMAL primary: a stable entry above its
+                                     commitment, which hasn't advanced, counted
+                                     from the later of its last advance and
+                                     that entry becoming stable. */
+    VSR_WAITING_RECOVERIES = 1u << 4 /* Report only: evidence that more than f
+                                         current members need quorum recovery.
+                                         The group may still be healthy. */
 };
 
 struct vsr_status {
@@ -870,9 +873,9 @@ struct vsr_status {
     uint32_t role;  /* Materialized role; membership governs voting. */
     uint32_t outstanding_ops;
     uint32_t outstanding_leases;
-    uint32_t waiting; /* enum vsr_waiting flags; 0 while it waits for
-                         nothing, before the first TIME, and in FAILED,
-                         STOPPING, STOPPED and RETIRED. */
+    uint32_t waiting; /* enum vsr_waiting flags; 0 with no wait or warning,
+                         before the first TIME, and in FAILED, STOPPING,
+                         STOPPED and RETIRED. */
     uint32_t reserved;
     const struct vsr_epoch *configuration; /* Never NULL once initialized:
                                               the seed as a STEADY epoch until

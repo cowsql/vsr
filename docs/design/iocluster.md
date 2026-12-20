@@ -418,8 +418,9 @@ At the end:
   epoch, a request of every client is answered (its open one, or a new
   one), every member has applied every answered request with the
   history's digest (W8), and no replica, store or engine reports anything
-  it waits for. Under flag `256`, each lane's open request is answered too, and
-  one more of each lane.
+  it waits for. The core's report-only RECOVERIES warning is not a wait.
+  Under flag `256`, each lane's open request is answered too, and one more
+  of each lane.
 - **I7 One member down.** A drawn member crashes, and requests well over
   `batch_entries`, twice it plus two, are each answered within 60 s of
   world time. The member is started again and I6 holds once more.

@@ -21,6 +21,31 @@ The protocol foundation is Liskov and Cowling's
 Logical storage transactions, explicit ownership, bounded scheduling, and fresh
 quorum read barriers are library contracts.
 
+## Deliberate additions to the paper
+
+- **Votes confirmed in rounds.** A vote sent before a crash can arrive after
+  the sender has recovered and voted in a lower view. The new primary first
+  collects a quorum of calls, then challenges the callers to confirm their
+  votes in those same runs. This rules out a quorum assembled from votes of
+  runs that never overlapped (`decisions/votes-confirmed-in-rounds`).
+- **Quorum reads instead of leases.** For a linearizable read the primary gets
+  fresh confirmation from a quorum after admitting the read. It can establish
+  its authority without assuming bounded clock skew or relying on a lease.
+- **Views called by a quorum.** A member may call for a new view on timeout.
+  It won't time out *that round* into another view until a quorum has called
+  for it. An isolated member can't run up view numbers on its own and then
+  displace a healthy primary (`decisions/view-called-by-quorum`).
+- **Witnesses.** A witness votes without an application snapshot. It needs
+  checkpoint coverage from `f + 1` full members before trimming, so a copy
+  survives `f` failures. On recovery it needs evidence of the prefix from
+  `f + 1` full members including the primary, not a new round of checkpoint
+  advertisements that could wait on the witness itself. Promotion requires a
+  checkpoint reaching its retained log, so replay has no gap.
+- **Storage limits.** Admission is bounded by backed log space. Space reserved
+  to finish accepted work and publish checkpoints lets the store reclaim log
+  slots; moving a pinned tail preserves entries already acknowledged. A full
+  disk delays progress instead of weakening the storage requirement for a vote.
+
 ## Assumptions
 
 Replicas fail by crashing. Messages can be delayed, lost, duplicated, or

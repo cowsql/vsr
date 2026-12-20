@@ -2034,6 +2034,15 @@ void mem_node_lose_disk(struct mem_node *node)
     node->log.end = node->log.floor = 1;
 }
 
+void mem_node_seed_store(struct mem_node *node, const struct vsr_store *txn)
+{
+    CHECK(node->core == NULL);
+    const struct vsr_op op = {.type = VSR_OP_STORE, .data = txn};
+    log_emit(node, &op);
+    CHECK(mem_store_submit(node->store, txn) == VSR_IO_OK);
+    CHECK(mem_store_sync(node->store, txn->sequence) == VSR_IO_OK);
+}
+
 void mem_node_seed(struct mem_node *node, const struct vsr_membership *seed)
 {
     CHECK(node->core == NULL);

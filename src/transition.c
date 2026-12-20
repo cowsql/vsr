@@ -121,6 +121,10 @@ enum { TARGET_PATIENCE = 3 };
 
 struct vsr_transition {
     struct round_peer peers[VSR_MAX_MEMBERS];
+    /* Report-only observations, indexed by current membership, not view. */
+    uint64_t recovery_seen_at[VSR_MAX_MEMBERS];
+    uint64_t recovery_notice_since;
+    uint64_t recovery_notice_at;
     struct retained_offer *offers;
     struct state_server *servers;
     struct selected_target target;
@@ -142,6 +146,7 @@ struct vsr_transition {
     uint64_t warm_at; /* An idle learner's next discovery. */
     /* The next question for a later epoch descriptor. Unset, it is due. */
     uint64_t descriptor_at;
+    uint32_t recovery_seen;
     uint32_t warm_cursor;
     uint32_t epoch_cursor;
     uint32_t descriptor_cursor;
@@ -175,8 +180,8 @@ struct vsr_transition {
      * configuration names it. Every hard state records it (recovery_owed),
      * and a durable store that says so sets it again. A completed quorum
      * recovery clears it; warm-up does not. Until then each learned epoch that
-     * names the replica and has f > 0 starts that recovery instead of installing
-     * one donor's history. */
+     * names the replica starts recovery instead of installing one donor's
+     * history, even if f = 0 prevents recovery from finishing. */
     bool quorum_recovery;
     bool redirect_pending;
     bool warmed;
@@ -257,6 +262,7 @@ void vsr_transition_init(struct vsr *v, void *memory, size_t size)
         VSR_INDEX_NONE;
     t->retry_at = t->election_at = t->warm_at = t->descriptor_at =
         VSR_NO_DEADLINE;
+    t->recovery_notice_since = t->recovery_notice_at = VSR_NO_DEADLINE;
 }
 
 static bool expired(const struct vsr *v, uint64_t at)
@@ -2608,6 +2614,10 @@ int vsr_transition_event(struct vsr *v, const struct vsr_event *event,
     }
     if (message->type == VSR_MSG_RECOVERY) {
         *handled = true;
+        if (p->self != VSR_INDEX_NONE && !t->uninitialized_hint) {
+            t->recovery_seen |= UINT32_C(1) << sender;
+            t->recovery_seen_at[sender] = v->now;
+        }
         vsr_checkpoint_ask(v, message->from);
         if (vsr_protocol_ready(v)) {
             t->peers[sender].reply_nonce =
@@ -2774,12 +2784,61 @@ static void earliest(uint64_t *result, uint64_t at, bool counts)
         *result = at;
 }
 
-/* The timers the poll would act on if they expired now, under the conditions
- * it checks itself (docs/design/decisions/deadline-means-work.md). */
+/* Diagnostic dates beyond the clock are unreachable, not protocol failures. */
+static uint64_t notice_after(uint64_t at, uint64_t delay)
+{
+    return delay >= VSR_NO_DEADLINE - at ? VSR_NO_DEADLINE : at + delay;
+}
+
+bool vsr_transition_waiting_recoveries(struct vsr *v)
+{
+    if (!v->time_set)
+        return false;
+    struct vsr_transition *t = transition(v);
+    const struct vsr_protocol *p = vsr_protocol_const(v);
+    uint64_t next_expiry = VSR_NO_DEADLINE;
+    const bool own_recovery = p->self != VSR_INDEX_NONE &&
+                              t->round == ROUND_RECOVERY && t->quorum_recovery;
+    uint32_t count = own_recovery ? 1u : 0u;
+    /* At most one observation per current peer. Allow one retry interval of
+     * slack; a fixed view timeout could expire before a legal slow retry. */
+    for (uint32_t i = 0; t->recovery_seen != 0 && i < p->current.count; i++) {
+        const uint32_t bit = UINT32_C(1) << i;
+        if ((t->recovery_seen & bit) == 0)
+            continue;
+        uint64_t at = t->recovery_seen_at[i];
+        if (at < v->origin)
+            at = v->origin;
+        at = notice_after(notice_after(at, v->options.retry_ns),
+                          v->options.retry_ns);
+        if (at <= v->now) {
+            t->recovery_seen &= ~bit;
+        } else {
+            count++;
+            earliest(&next_expiry, at, true);
+        }
+    }
+    if (count <= p->current.faults) {
+        t->recovery_notice_since = t->recovery_notice_at = VSR_NO_DEADLINE;
+        return false;
+    }
+    /* TIME reevaluates old evidence before another event can refresh it. A
+     * time jump past a gap must start the next interval afresh. */
+    if (t->recovery_notice_since == VSR_NO_DEADLINE)
+        t->recovery_notice_since = v->now;
+    const uint64_t onset =
+        notice_after(t->recovery_notice_since, v->options.view_timeout_ns);
+    t->recovery_notice_at = next_expiry;
+    earliest(&t->recovery_notice_at, onset, onset > v->now);
+    return onset <= v->now;
+}
+
+/* The timers that would act if they expired now, under their own conditions
+ * (docs/design/decisions/deadline-means-work.md). */
 uint64_t vsr_transition_deadline(const struct vsr *v)
 {
     const struct vsr_transition *t = transition_const(v);
-    uint64_t result = VSR_NO_DEADLINE;
+    uint64_t result = t->recovery_notice_at;
     if (!t->enabled)
         return result;
     earliest(&result, t->retry_at, round_retries(v));
@@ -2862,8 +2921,10 @@ bool vsr_transition_boot_loaded(struct vsr *v,
         p->replay = true;
         return true;
     }
-    if (v->options.durability == VSR_REPLICATED ||
-        (recovered->hard.state == VSR_HARD_RECOVERING && t->quorum_recovery)) {
+    /* The debt takes precedence over the stored state of a current member.
+     * Even a prefix through the boundary, or a record written by an older
+     * single-donor installation, does not validate its votes. */
+    if (p->self != VSR_INDEX_NONE && t->quorum_recovery) {
         begin_recovery(v);
         return true;
     }
@@ -3063,6 +3124,8 @@ void vsr_transition_epoch_entered(struct vsr *v)
     t->round = ROUND_NONE;
     t->rebuilt = false;
     t->highest_view = 0;
+    t->recovery_seen = 0;
+    t->recovery_notice_since = t->recovery_notice_at = VSR_NO_DEADLINE;
     t->retry_at = VSR_NO_DEADLINE;
     t->election_at = VSR_NO_DEADLINE;
     /* The fence that preceded this entry, if any, is consumed: a later
@@ -3091,16 +3154,10 @@ bool vsr_transition_epoch_recover(struct vsr *v)
      * the boundary in order to retire, and a learner only follows. Either
      * still owes what it owed.
      *
-     * With f = 0 the quorum of n responses from n - 1 peers can never form,
-     * and every quorum of the learned epoch is its whole membership: any
-     * other member took part in every decision this replica could have
-     * voted in, so the single-donor transfer from one such member brings
-     * everything that was committed. It can lack what this replica proposed
-     * as a primary and nobody decided (open/faultless-primary-reuses-op). The
-     * transfer pays nothing for a later epoch with f > 0, in which this
-     * replica may have voted too. */
-    if (!t->quorum_recovery || p->self == VSR_INDEX_NONE ||
-        p->current.faults == 0)
+     * With f = 0 the quorum of n responses from n - 1 peers can never form.
+     * Stay RECOVERING: a donor may lack an uncommitted proposal by this
+     * replica, and even a boundary on disk does not prove its log complete. */
+    if (!t->quorum_recovery || p->self == VSR_INDEX_NONE)
         return false;
     t->epoch_boundary = p->epoch.boundary;
     if (p->next_sequence == 1 && v->status.stored_sequence == 0)

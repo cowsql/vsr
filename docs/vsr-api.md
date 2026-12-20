@@ -83,9 +83,10 @@ A replica that may have voted in any group restarts with `RECOVER`, whatever
 its seed, and never with `JOIN`. `JOIN` states that the replica never voted.
 The core believes it, and a false `JOIN` can lose a write that a client was told
 is OK. `RECOVER` without durable state states nothing, so the replica owes a
-quorum recovery: in the first group that names it and has `f > 0`, it votes only
-after `q` other members have answered it. Without durable state means an empty
-store, or any store under `VSR_REPLICATED`. `recovery_owed` in the hard state
+quorum recovery: in a group that names it, it votes only after recovery from
+`q` other members. If `f = 0`, not enough other members exist and it stays
+RECOVERING. Without durable state means an empty store, or any store under
+`VSR_REPLICATED`. `recovery_owed` in the hard state
 carries the debt across restarts. A learner restarted without durable state owes
 one even if no RECONFIGURE ever named it, because the core can't tell. Catching
 up by ordinary warm-up does not clear the debt.
@@ -128,25 +129,8 @@ bound them, the same in every build of the header, and validation refuses a
 membership or a blob above a cap with `VSR_ELIMIT`. `message_bytes` must fit
 the checked sum of one maximum command and one maximum checkpoint manifest;
 `batch_entries` must fit the log cache.
-The planner rejects capacities that cannot support minimum protocol progress,
-returning `VSR_ELIMIT`. It requires `input_leases >= transfers + 8`. This covers
-retained snapshot generations named by immutable offers, the selected source
-history, snapshot adoption, one incoming history chunk, a comparison load, and
-control/completion progress. It requires `pinned_payload_bytes >=
-message_bytes + 2 * command_bytes + (transfers + 3) * manifest_bytes + result_bytes`,
-with checked arithmetic. These are conservative implementation reserves, not
-protocol message-size limits; ordinary STORE/APPLY/transfer batches remain
-bounded by the configured batch limit and available completion budget.
-Admission additionally reserves space for each operation's maximum completion.
-Limit exhaustion must defer new work before consuming those reserves.
-Entry-count, command, result, manifest, and message limits are deployment
-compatibility requirements; there is no peer negotiation.
-Replicas in a deployment use identical values for those limits. Operational
-queue/cache capacities, timing, and checkpoint intervals may differ. The planner
-checks all completion-size arithmetic, including `batch_entries * result_bytes`.
-APPLY batches may be shortened to fit current reservations. A legal maximum-size
-command must remain processable with its maximum-size result and a checkpoint
-manifest; otherwise `vsr_layout` returns `VSR_ELIMIT`.
+For the remaining capacity checks and the limits that must agree across the
+deployment, see [Ownership and resource accounting](vsr-api-ownership.md#capacity-checks).
 
 `VSR_API_VERSION` identifies the source contract. It is not a wire, storage, or
 application-schema version. Build adapters and the library against the same
@@ -244,7 +228,7 @@ returns `VSR_AGAIN` with `INPUT_BLOCKED`, unconsumed.
 | `OK` | Request committed and completed; `EXECUTED` set; result and op valid |
 | `NOT_PRIMARY` | A request off the primary, one whose uncommitted entry was discarded, or any request or query on a witness; retry using the advertised primary, if known |
 | `NEW_EPOCH` | Routing epoch differs; use returned membership and retry |
-| `BUSY` | Not NORMAL, an earlier request of the client pending, a reconfiguration in progress, a primary that waits for its disk or its quorum (`waiting`), or one whose view no quorum confirmed within `view_timeout_ns` before a `LIMIT` |
+| `BUSY` | Not NORMAL, an earlier request of the client pending, a reconfiguration in progress, a primary that waits for its disk or its quorum (`STORE`, `LOAD`, `ROOM` or `QUORUM` in `waiting`), or one whose view no quorum confirmed within `view_timeout_ns` before a `LIMIT` |
 | `INVALID` | Same ID with another type or body, RECONFIGURE not targeting routing epoch + 1, or a future CHECK_EPOCH target |
 | `LIMIT` | From the primary, once a quorum has confirmed its view: a new client beyond `CLIENT_ROOM`; also free for an adapter's own rejection |
 | `STALE_REQUEST` | A newer request is known; this request will not execute again |
@@ -561,10 +545,11 @@ obligation; independent adapter readers can delay physical reclamation.
 view, primary, `committed`, `applied` (0 on witnesses), `stored_sequence` (the
 contiguous completed STORE prefix), `durable_sequence` (the completed SYNC
 prefix), `checkpoint_op`, `transition_op` (the epoch boundary),
-`outstanding_ops`, `outstanding_leases`, `waiting` (the `VSR_WAITING_*` causes,
-as `include/vsr.h` defines them, that have kept the replica from its work for
-`view_timeout_ns`; 0 in FAILED, STOPPING, STOPPED and RETIRED; an onset ahead
-is a deadline), `configuration` (borrowed until the next step) and `failure`. `failure` holds the first fatal failure, its triggering
+`outstanding_ops`, `outstanding_leases`, `waiting` (the `VSR_WAITING_*` flags,
+as `include/vsr.h` defines them, set after `view_timeout_ns` of evidence;
+0 before the first TIME and in FAILED, STOPPING, STOPPED and RETIRED;
+an onset ahead is a deadline), `configuration` (borrowed until the next step)
+and `failure`. `failure` holds the first fatal failure, its triggering
 operation and completion status when applicable: `IDENTITY` (store identity or
 mode mismatch), `STORAGE`, `APPLICATION`, `SNAPSHOT`, `EXHAUSTED` (a counter or
 the clock would wrap) or `INVARIANT` (internally inconsistent state, including a
@@ -573,6 +558,28 @@ turns an unsuccessful effect into protocol progress. Shape-invalid completions
 are API errors and remain unconsumed; structurally valid but inconsistent
 storage/application results fence the instance. Diagnostic information remains
 available through STOPPED.
+
+`VSR_WAITING_RECOVERIES` says the group **looks lost**. For `view_timeout_ns`
+this member has had evidence that more than `f` distinct current members need
+quorum recovery. It counts its own need and recent RECOVERY requests from
+peers in its epoch, including while it changes view or recovers. With `f = 0`
+its own loss is enough. The flag changes nothing about service and clears when
+the evidence no longer exceeds `f`, including when peer observations age out.
+Silence alone doesn't count, and silence can also keep this warning from
+appearing in a lost group. Recent requests can raise it in a healthy group,
+even if their senders have already recovered. Do not start a new group on the
+flag alone.
+
+Check the restart and store history for the same committed group (see
+“Initialization”):
+
+- If more than `f` members lost their required state before any of them
+  started recovering (for example, all lost that state in a power outage),
+  the group cannot recover. Start a new group.
+- If restarts were staggered, leave the members running and connected. A
+  member that already counted enough replies can still finish its round, and
+  the others may then recover from it. Neither the flag nor overlapping
+  RECOVERING readings prove the group is lost.
 
 STOP is idempotent, disables deadlines, stops new protocol work, and abandons
 unissued requests. STOP and a fatal failure discard operations not yet emitted

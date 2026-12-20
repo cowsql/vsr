@@ -28,9 +28,6 @@
  * - a promoted witness that already holds the boundary can't fetch the first
  *   donor's checkpoint.
  *
- * With f = 0 a member that lost its state uses the same transfer, and takes
- * nothing less than the donor's whole log.
- *
  * A catch-up, a warm-up and a quorum recovery still take nothing from a sender
  * that isn't NORMAL: each gets an answer that says so, and then the true one. */
 
@@ -54,7 +51,7 @@ struct world {
     uint64_t epoch;    /* The group's. */
     uint64_t steps;    /* Completions at, and deliveries to, the late member. */
     uint64_t crash_at; /* The step after which the victim crashes, or 0. */
-    uint64_t victim;   /* Or 0: the late member and member 2 are cut off. */
+    uint64_t victim;   /* Replica that crashes after that step. */
     bool
         reboot; /* The late member crashes once its store has entered epoch 1. */
     uint64_t stored;  /* The late member's revisions up to here were watched. */
@@ -139,10 +136,7 @@ static void stepped(struct world *w, uint64_t id)
     }
     if (++w->steps != w->crash_at)
         return;
-    if (w->victim != 0)
-        crash(w, w->victim);
-    else
-        link(w, 2, LATE, false);
+    crash(w, w->victim);
 }
 
 static bool step_messages(struct world *w)
@@ -591,58 +585,6 @@ static void first_donor_dies(uint32_t durability, bool restarted)
     CHECK(own != 0 && second != 0);
 }
 
-/* Epoch 1 is {2, LATE} with f = 0. LATE votes there and loses its disk, so it
- * installs again from member 2, and needs everything that member has: a part of
- * it can lack what LATE voted for, even past the boundary. The two can't reach
- * each other for a while, from each step of the transfer in turn. */
-static void lost_member_needs_whole_log(uint32_t durability)
-{
-    static const struct vsr_member members[] = {{2, VSR_MEMBER_FULL, 0},
-                                                {LATE, VSR_MEMBER_FULL, 0}};
-    const struct vsr_membership next = {1, members, 2, 0};
-    uint64_t parts = 0;
-    for (uint64_t at = 1;; at++) {
-        struct world w;
-        create(&w, durability, VSR_MEMBER_FULL);
-        command(&w, 1, 1);
-        command(&w, 1, 2);
-        drive(&w);
-        submit(&w, 1, BOUNDARY, VSR_REQUEST_RECONFIGURE, &next);
-        w.epoch = next.epoch;
-        drive(&w);
-        for (uint64_t op = BOUNDARY + 1; op < WHOLE; op++) {
-            command(&w, 2, op);
-            drive(&w);
-        }
-        CHECK(status(&w, 2).committed == WHOLE - 1);
-        mem_node_crash(w.nodes[LATE]);
-        mem_node_lose_disk(w.nodes[LATE]);
-        CHECK(mem_node_restart(w.nodes[LATE], (struct vsr_id){LATE, 2}) ==
-              VSR_OK);
-        w.arrival = (struct arrival){0};
-        w.stored = w.steps = 0;
-        w.crash_at = at;
-        for (unsigned round = 0; !w.arrival.seen; round++) {
-            CHECK(round < 100);
-            if (round == 20) {
-                const struct vsr_recovered *part = stored(&w, LATE);
-                parts += part != NULL && part->hard.committed >= BOUNDARY;
-                link(&w, 2, LATE, true);
-            }
-            w.now += 5;
-            for (uint64_t id = 1; id <= LATE; id++)
-                tick(&w, id);
-            drive(&w);
-        }
-        CHECK(w.arrival.log_end == WHOLE);
-        const bool done = w.steps < at;
-        mem_cluster_destroy(w.cluster);
-        if (done)
-            break;
-    }
-    CHECK(parts != 0);
-}
-
 /* LATE is a witness of epoch 0 that follows the group, and the epoch makes it a
  * full member. It has the boundary before it asks anybody, but not the role, so
  * a first donor whose checkpoint it can't fetch isn't the last one it asks. */
@@ -820,7 +762,6 @@ int main(int argc, char **argv)
         install_from_view_change(policies[i], 1);
         first_donor_dies(policies[i], false);
         promoted_witness_asks_again(policies[i]);
-        lost_member_needs_whole_log(policies[i]);
     }
     first_donor_dies(VSR_DURABLE, true);
     crash_in_transfer(false);

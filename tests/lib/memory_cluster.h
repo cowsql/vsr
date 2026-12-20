@@ -111,6 +111,9 @@ void mem_node_lose_disk(struct mem_node *node);
 /* Gives a crashed node the seed of its later starts. Without one a restart
  * repeats the seed of the last start. It aborts on a live node. */
 void mem_node_seed(struct mem_node *node, const struct vsr_membership *seed);
+/* Submit and flush a fixture transaction on a stopped node, accounting for it
+ * in the harness's log as well as in the store. */
+void mem_node_seed_store(struct mem_node *node, const struct vsr_store *txn);
 int mem_node_restart(struct mem_node *node, struct vsr_id incarnation);
 uint64_t mem_node_applied(const struct mem_node *node);
 uint64_t mem_node_checksum(const struct mem_node *node);
