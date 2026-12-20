@@ -98,7 +98,7 @@ The H, S, W, E, F and X oracles that this doc cites are in
 | Integration, core | `INTEGRATION_TESTS` over the in-memory host | `memory_cluster` | H1 to H11 |
 | Integration, API | `api_contract`; `libheader.a` | none | its own checks; compilation |
 | Integration, I/O | `uring_smoke`, `uring_shared`, `uring_refusals`, `executor_conformance` | `uring_executor`, `faulty_executor` | its own checks; E1 to E3 |
-| I/O world | `engine`, `streams`, `snapshots`, `crash_points`, `restart`, `log_room`, `full_disk`, `uring_faults`, `kernel_refusals`, `kv_world`; `regression/compare_load_order` | `io_world` | W1 to W8 |
+| I/O world | `engine`, `streams`, `snapshots`, `crash_points`, `restart`, `log_room`, `full_disk`, `uring_faults`, `kernel_refusals`, `kv_world`; `regression/compare_load_order`, `regression/completion_priority` | `io_world` | W1 to W8 |
 | Regression | `REGRESSION_TESTS`, `tests/regression/` | `memory_cluster`, `io_world` or none | the harness's, plus the test's own |
 | Seeded scheduler | `cluster`, `cluster_extended`, `cluster_late_votes`, `cluster_late_membership`, `cluster_room` of `FUZZY_TESTS` | `tests/fuzzy/scenario.c` over `memory_cluster` | H1 to H11, S1 to S7 |
 | Seeded I/O scheduler | `iocluster` of `FUZZY_TESTS` ([iocluster.md](iocluster.md)) | `tests/fuzzy/iocluster.c` over `io_world`; `linearize` | I1 to I11, W1 to W5, W7, W8 |
@@ -144,11 +144,13 @@ child. A ring-dependent program exits 77, a skip, when no ring can be made.
 **The I/O world** composes the whole stack: real engines, cores and stores,
 driven by the harness through the four engine primitives, on the nodes of one
 seeded simulated world or on one real ring per node (`uring_faults`). The
-test scripts the scenario; the world's seed sets latencies and faults, and
-each of these tests reads `IOW_SEED` to pick another. `crash_points`
+test scripts the scenario; the world's seed sets latencies and faults.
+The I/O world integration programs read `IOW_SEED` to pick another. `crash_points`
 scripts one run, then repeats it for each record one engine submits and
 each completion, and crashes the node there. `restart` crashes a member,
-damages or removes its files and starts it again. The seeded I/O scheduler,
+damages or removes its files and starts it again. `completion_priority`
+checks that a retained request cannot block the APPLY completion it needs,
+or STOP for another replica on the same engine. The seeded I/O scheduler,
 `tests/fuzzy/iocluster`, explores engine-level schedules from a seed
 ([iocluster.md](iocluster.md)).
 

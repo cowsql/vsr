@@ -371,9 +371,16 @@ clusters, 4096 reply records and eight streams per node and role.
   with an errno, before they run or, where Linux would have it so, once
   they ran, and counts them; `iow_shortage` and `iow_environment` list the
   errnos of decisions/errno-classes' shortage and environment classes.
+- *Caller events.* Each node keeps a bounded array of pending events. CORE
+  COMPLETE and STOP form a priority prefix, with arrival order preserved
+  within the prefix and among the remaining events. A submit removes only
+  the accepted prefix; the caller retains the suffix and its leases
+  (decisions/caller-event-rings). Queueing STOP withdraws that replica's
+  ordinary CORE events still in the caller's queue and reclaims their leases.
+  Already accepted events remain the engine's responsibility.
 - *Application.* Each replica's caller is a digest application that answers
-  every forwarded op, keeps each lease until its RELEASE, and is checked
-  by W1 to W4. A test may see every REPLY it gets (`iow.reply`), and ask a
+  every forwarded op, keeps accepted leases until their RELEASE, and is
+  checked by W1 to W4. A test may see every REPLY it gets (`iow.reply`), and ask a
   READ barrier (`iow_read`, or `iow_read_barrier` with a barrier of its own),
   whose READ_READY it counts. Its results are 8
   bytes. Its commands are 8 bytes, the request's number, unless the test

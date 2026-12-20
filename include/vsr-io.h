@@ -655,15 +655,24 @@ int vsr_io_complete(struct vsr_io *io, const struct vsr_io_cqe *cqes,
                     uint32_t count);
 int vsr_io_poll(struct vsr_io *io, uint64_t now_ns, struct vsr_io_op *ops,
                 uint32_t capacity, uint32_t *count, uint32_t *flags);
-/* Accepts a prefix of events in order. The caller still owns unconsumed events
- * and their leases. A full queue is AGAIN; the caller can offer those events
- * again after polling. A STREAM_OPEN without room for a stream or link is
- * ELIMIT. EINVAL: TIME, MESSAGE, ROOM and CLIENT_ROOM events (the engine
- * gives its cores those itself), a replica not attached or STOPPED, a lease
- * with VSR_IO_LEASE_ENGINE set, data without a lease or a lease without data,
- * and after a STOP every REQUEST, CLIENT_QUERY, READ and CHECKPOINT for that
- * replica. A REQUEST of one client too many is taken like any other: the
- * primary's core answers it with a REPLY of VSR_REPLY_LIMIT (max_clients). */
+/* Accepts a prefix of the supplied array in order. The caller still owns
+ * unconsumed events and their leases. A full queue is AGAIN; retry after
+ * polling.
+ *
+ * Offer CORE COMPLETE and STOP before all other queued events, in arrival
+ * order within each group. Offer new completions ahead of requests retained
+ * after AGAIN: a request may need a completion to make room. When offering
+ * STOP, withhold any queued events for that replica that it would bar.
+ *
+ * A STREAM_OPEN without room for a stream or link is ELIMIT. EINVAL: TIME,
+ * MESSAGE, ROOM and CLIENT_ROOM events (the engine gives its cores those
+ * itself), a replica not attached or STOPPED, a lease with VSR_IO_LEASE_ENGINE
+ * set, data without a lease or a lease without data, a REQUEST without data
+ * or with a zero client id, and every REQUEST, CLIENT_QUERY, READ and
+ * CHECKPOINT for a replica whose STOP was accepted (including earlier in
+ * the same submission). A REQUEST of one client too many is taken like any
+ * other: the primary's core answers it with a REPLY of VSR_REPLY_LIMIT
+ * (max_clients). */
 int vsr_io_submit(struct vsr_io *io, const struct vsr_io_event *events,
                   uint32_t count, uint32_t *consumed);
 /* Fills at most capacity records (at least 5: EINVAL below); *deadline_ns

@@ -202,7 +202,11 @@ and the next deadline, then submits the records and waits as appropriate.
 [io/overview.md](overview.md) shows one iteration. The caller owns scratch
 arrays, the clock and the wait, and handles any refusal reported by its
 submission driver. `vsr_io_submit` takes only a prefix, so the caller also
-handles events that were not accepted.
+keeps ownership of events and leases that were not accepted. The caller
+puts CORE COMPLETE and STOP before all other queued events, in arrival
+order within each group. Otherwise a request at the head of the retained
+suffix can prevent the caller from offering the completion that would
+make room for it (decisions/caller-event-rings).
 
 ### vsr_io_complete
 
@@ -662,9 +666,6 @@ entropy on each init where repeated values matter.
   (open/engine-stopped-queued-events).
 - No test reaches the skip after a blocked MESSAGE
   (open/test-engine-input-blocked-skip).
-- A caller that keeps a COMPLETE behind an unaccepted request may never
-  offer that completion
-  (open/run-loop-completion-behind-requests).
 - No public atomic-publish helper (open/engine-atomic-publish-helper), and
   no tuning for the motivating SQLite application
   (open/engine-sqlite-tuning).
