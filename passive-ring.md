@@ -64,8 +64,10 @@ The new calls are named `vsr_io_ring_*`, so that they can stand beside the old
   liburing, or with the app's own copy.
 - **One record, one SQE.** `PROVIDE` is done in `prep`, on the buffer ring's
   memory, and leaves a NOP with `IOSQE_CQE_SKIP_SUCCESS`. So the app never has
-  to ask how many entries it needs.
-- **`GETDENTS`** stays a system call inside `prep`. It is the only one there.
+  to ask how many entries it needs. When cached headroom is insufficient,
+  `prep` calls `IORING_REGISTER_PBUF_STATUS` to refresh it, normally about
+  once per ring of buffers provided.
+- **`GETDENTS`** stays a system call inside `prep`.
   A store lists its directory only while it opens, before it is READY. For one
   group that is process start. An engine that attaches another group later lists
   then too, on the same loop.
@@ -80,7 +82,10 @@ The new calls are named `vsr_io_ring_*`, so that they can stand beside the old
 - All of `vsr_io_uring_*`: layout, init, deinit, fd, and the options with
   `sqpoll_*` and `napi_*`. All that is now the app's.
 - The rule for a refused submission ("keep the records not taken..."). An entry
-  the kernel didn't take stays in the app's SQ, and the next enter offers it.
+  the kernel didn't take stays in the app's SQ. After a short enter at a chain
+  boundary the caller may offer the remaining entries. If the short count cuts
+  a linked chain, never submit the severed suffix as it stands: kv stops with
+  `EIO`. This is not a drain.
 - `vsr_io_stats.waiting` no longer reports refused submissions, and
   `vsr_io_stats.failure` no longer reports enter errors. The app sees both.
 
@@ -140,10 +145,11 @@ listener and signals are still opened with system calls.
 The tests still need a ring to run over, so the code that is leaving the library
 becomes `tests/lib/uring_executor`: setup, enter, wait, reap, drain and wake,
 written over `vsr_io_ring_prep` and `vsr_io_ring_cqe`. It implements the
-executor interface, so `io_world`, `executor_conformance`, `uring_smoke`,
-`uring_faults` and `kernel_refusals` keep running over both the simulation and
-real rings, SQPOLL and NAPI included. This is what proves that `prep` and `cqe`
-keep the contract.
+executor interface, so `io_world` can drive the simulation or a real ring.
+`executor_conformance`, `uring_smoke` and `uring_faults` retain their existing
+backends and mode coverage, including the SQPOLL and NAPI variants where
+supported. `kernel_refusals` injects refusals in simulation; `uring_refusals`
+exercises the real-ring enter boundary.
 
 - `uring_refusals`: the checks of old kernels go with the checks. The rows on
   failed enters move to testing the driver, or go if another test covers them.
