@@ -1,7 +1,9 @@
 # Bring vsr back to the paper
 
-Status: agreed by the project owner on 2026-12-20 (choice 1: the whole plan). Tasks 768 and 769 are
-cancelled. `goals.md` holds the goals of the milestone that replaces them.
+Status: done. The project owner agreed to the whole plan on 2026-12-20, tasks 768 and 769 were
+cancelled, and the three goals in `goals.md` landed. Main is at
+`8699fc6f243ed0bc6f89eb6c41283bce69abf73c`. The text below describes main before them. Only the open
+question is left.
 
 Read for this: "Viewstamped Replication Revisited" (Liskov and Cowling), sections 2 to 8; main at
 `54cd683ec6be` (protocol contract, model, the recovery, epoch and transfer docs, about twenty
