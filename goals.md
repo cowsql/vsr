@@ -74,8 +74,10 @@ group survives at most `f` of those. Main departs from this twice:
   RECOVERING alike. With `f = 0` its own loss is enough. Both durability modes are the same here.
 - The flag only reports. The member goes on as it would without it, proposals included, and the flag
   goes if the group recovers after all. No new message, stored field or option.
-- `docs/vsr-api.md` says what it means for an operator: this group won't come back, and a new one
-  has to be started.
+- `docs/vsr-api.md` says what it means for an operator: the group looks lost. Late recovery requests
+  can raise the flag in a healthy group, so the operator confirms the loss first: more than `f`
+  members whose own status says that they are recovering at the same time. Then the group won't come
+  back, and a new one has to be started. (Decided by the owner on card 950.)
 - The owner's rule, in the text of this milestone, goes into `DESIGN.md`. `docs/design/model.md`
   gets a section with each deliberate addition to the paper and its reason: votes confirmed in
   rounds, quorum reads in place of leases, views called by a quorum, the witness rules, the storage
