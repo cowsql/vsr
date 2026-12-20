@@ -35,7 +35,7 @@
  * message completes OK once the carrier's kernel no longer reads its
  * bytes; the messages handed to a carrier's stream are a prefix of the
  * queue, and a carrier change retires that prefix: each message completes
- * RETRY once the old link's kernel no longer reads its bytes (its NOTIF),
+ * RETRY once the old link's kernel no longer reads its bytes,
  * so completions can leave the queue out of order (bytes on a lost or
  * demoted link are not delivered by the next one; a demoted link with a
  * message half encoded, a build pending or a send in flight is closed).
@@ -44,9 +44,10 @@
  * queued messages as send_coalesce_bytes, VSR_IO_SEND_VECTORS and the send
  * slab allow, and a message may continue in the next send. Header bytes of
  * a send live in the link's SEND SLAB, a pool slab used as a ring whose
- * floor advances as zero-copy NOTIFs arrive; VSR_IO_LINK_SENDS sends may
- * await their NOTIF, and a short result re-sends the unsent tail of its
- * vectors first. With options.nodelay every taken-over socket but one
+ * floor advances as plain results or zero-copy NOTIFs release sends;
+ * VSR_IO_LINK_SENDS sends may await their NOTIF, and a short result
+ * re-sends the unsent tail of its vectors first. With options.nodelay
+ * every taken-over socket but one
  * dialed to an AF_UNIX address gets one TCP_NODELAY record whose result is
  * ignored.
  *
@@ -62,12 +63,10 @@
  * idle-closed (the stream module closes it); a stream dial's failure
  * schedules nothing for the node.
  *
- * The send flags rule (decisions/send-flag-rule): every vector inside
- * the pool region -> SEND | ZERO_COPY | VECTORED | FIXED_BUFFER on the pool
- * region; any vector outside it and total bytes >= zero_copy_bytes ->
- * ZERO_COPY | VECTORED without FIXED_BUFFER; otherwise plain VECTORED SEND.
- * A link whose socket refused a zero-copy send sends plain VECTORED only
- * (plain_sends).
+ * The send flags rule (decisions/send-flag-rule): plain VECTORED SEND
+ * below zero_copy_bytes total or after a socket refuses zero-copy
+ * (plain_sends). Otherwise add SEND_ZERO_COPY, and add FIXED_BUFFER on
+ * the pool's region only when every vector lies inside it.
  *
  * Receiving: every taken-over link in HELLO or ESTABLISHED runs one
  * multishot RECV with BUFFER_SELECT from the pool's group. Delivered bytes are carved into frames in place; a frame
@@ -175,8 +174,8 @@ struct vsr_io_authorization {
  * assigned when their encoding starts) are a prefix of the queue: first
  * the RETIRING ones, whose link lost the carrier role or closed and which
  * complete RETRY once that link's kernel no longer reads their bytes,
- * then the carrier's, which complete OK at its NOTIF; the unstarted ones
- * follow. */
+ * then the carrier's, which complete OK once their bytes are sent and
+ * no longer read by the kernel. The unstarted ones follow. */
 struct vsr_io_queued_send {
     uint64_t op;       /* Core op id. */
     uint32_t replica;  /* Replica index. */
@@ -206,7 +205,6 @@ struct vsr_io_send {
     uint64_t begin; /* Stream offsets covered. */
     uint64_t end;
     bool zero_copy;
-    bool fixed;
 };
 
 /* Progress of a link within its state: the dial's two records and the

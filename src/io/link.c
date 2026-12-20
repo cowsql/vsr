@@ -1062,34 +1062,28 @@ static void link_sqe_fd(const struct vsr_io_link *link, struct vsr_io_sqe *sqe)
     }
 }
 
-/* Classifies a send by the flag rule (decisions/send-flag-rule) and fills the
- * record; a link whose socket has no zero-copy send sends plain
- * (decisions/send-flag-rule). */
+/* The build already counts every byte of the emitted vectors, headers
+ * included. Test residency only for a zero-copy send (decisions/send-flag-rule). */
 static void link_send_flags(const struct vsr_io *io,
                             const struct vsr_io_link *link,
-                            struct vsr_io_send *send,
-                            const struct vsr_io_vec *vecs, uint32_t count,
-                            struct vsr_io_sqe *sqe)
+                            struct vsr_io_send *send, struct vsr_io_sqe *sqe)
 {
-    uint64_t bytes = 0;
+    sqe->op_flags = VSR_IO_SEND_VECTORED;
+    send->zero_copy =
+        !link->plain_sends && link->build_bytes >= io->options.zero_copy_bytes;
+    if (!send->zero_copy) {
+        return;
+    }
+    sqe->op_flags |= VSR_IO_SEND_ZERO_COPY;
+    for (uint32_t i = 0; i < link->vec_count; ++i) {
+        const struct vsr_io_vec *vec = &link->vecs[i];
 
-    send->fixed = !link->plain_sends;
-    for (uint32_t i = 0; i < count; ++i) {
-        bytes += vecs[i].length;
-        if (!vsr_io_pool_contains(&io->pool, vecs[i].base, vecs[i].length)) {
-            send->fixed = false;
+        if (!vsr_io_pool_contains(&io->pool, vec->base, vec->length)) {
+            return;
         }
     }
-    send->zero_copy = !link->plain_sends &&
-                      (send->fixed || bytes >= io->options.zero_copy_bytes);
-    sqe->op_flags = VSR_IO_SEND_VECTORED;
-    if (send->zero_copy) {
-        sqe->op_flags |= VSR_IO_SEND_ZERO_COPY;
-    }
-    if (send->fixed) {
-        sqe->flags |= VSR_IO_SQE_FIXED_BUFFER;
-        sqe->buffer_index = (uint16_t)io->pool.region_index;
-    }
+    sqe->flags |= VSR_IO_SQE_FIXED_BUFFER;
+    sqe->buffer_index = (uint16_t)io->pool.region_index;
 }
 
 /* Position `position` of a node's send queue (0 is the oldest). */
@@ -1388,7 +1382,7 @@ static bool link_prepare_send(struct vsr_io *io, struct vsr_io_link *link,
     LINKS_ASSERT(link->build_bytes > 0 && link->send_slab != LINK_NONE);
     sqe->opcode = VSR_IO_SQE_SEND;
     link_sqe_fd(link, sqe);
-    link_send_flags(io, link, send, link->vecs, link->vec_count, sqe);
+    link_send_flags(io, link, send, sqe);
     slot = vsr_io_slots_alloc(&io->slots, VSR_IO_SLOT_SEND,
                               send->zero_copy ? 2 : 1, link_index(io, link),
                               entry, 0);

@@ -44,7 +44,7 @@ The core's principles carry over one level down:
 | Single-threaded and event-driven | One engine per thread. No lock on any hot path; threads share nothing |
 | Pure planners, like `vsr_step` | The four primitives and every module they reach compute over caller memory. They emit work records and consume completion records, without calling the registrar or the kernel |
 | Cache-friendly layouts | Contiguous arrays and fixed capacities. Completions are dispatched by table index, not by lookup |
-| Zero copy where possible | Received bytes feed the core, the application and forwarded sends in place. Sends from the pool are zero-copy fixed-buffer sends |
+| Zero copy where possible | Received bytes feed the core, the application and forwarded sends in place. Sends reaching the size threshold can use zero-copy, with fixed buffers when all vectors lie in the pool (decisions/send-flag-rule) |
 | Caller memory, no `malloc` | Layout functions size every region, and the caller supplies it. The registrar installs the engine's pool, provided-buffer ring and store tail regions |
 | No application callbacks | The application boundary is the core's own vocabulary of ops and events |
 | No hidden clock or randomness | The caller passes time to poll and prepare, and supplies the seed at init |

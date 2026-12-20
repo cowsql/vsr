@@ -1,4 +1,4 @@
-# A node's send queue completes by a link's NOTIFs, and an evicted SEND retries paced
+# A node's send queue waits for buffer release, and an evicted SEND retries paced
 
 Governs: `src/io/link.c`, `src/io/engine.h`, `src/io/loop.c`, `tests/unit/link.c`
 Formerly: 83, 136
@@ -7,10 +7,12 @@ Formerly: 83, 136
   on a link's stream are a prefix of the node's queue.
 - A carrier change or loss RETIRES that prefix
   (decisions/carrier-link-rule). Each retired message names the old link
-  and completes RETRY at the NOTIF that releases its bytes, or at once when
-  that link has no live send, so completions may leave the queue out of
-  order. A demoted link that had a frame half sent or a build pending
-  closes with `-ECANCELED`.
+  and completes RETRY once its bytes are released, or at once when that
+  link has no live send, so completions may leave the queue out of order.
+  A plain send releases at its result, while an accepted zero-copy send
+  releases at its NOTIF. An older live send still holds back release past
+  its start (decisions/send-build-ring). A demoted link that had a frame
+  half sent or a build pending closes with `-ECANCELED`.
 - A node with no carrier and no peer dial pending retries its waiting
   messages at once: after a failed dial, a lost carrier, or an unanswered
   `LINK_WANTED`.
