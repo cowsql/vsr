@@ -305,7 +305,8 @@ counts each call as a violation, remembers its name and, if asked, aborts.
 Arming nests. The engine's harnesses arm it around the four primitives
 (`vsr_io_complete`, `vsr_io_poll`, `vsr_io_submit`, `vsr_io_prepare`) and
 `io_world` also around `vsr_io_node_set`, `vsr_io_authorize` and
-`vsr_io_close`, never around setup, teardown, `vsr_io_wake` or the loop
+`vsr_io_close`, never around the setup and teardown calls that register or
+unregister memory, or the caller's driver operations
 (decisions/pure-engine-primitives).
 
 **`uring_executor`** owns real Linux rings for the test worlds and the
@@ -432,13 +433,13 @@ clusters, 4096 reply records and eight streams per node and role.
 - *Streams.* A request starting with `IOW_STREAM_MAGIC` names a pattern the
   source writes (seed, length, piece size, BUFFERS or FILE writes, an early
   CLOSE status or a refused SERVE); the requester checks every byte (W4).
-- *The loop.* Each iteration is `include/vsr-io.h`'s, with its rule for a
-  refused submission: the records not taken are kept, less the `PROVIDE`
-  records when any was taken, and offered first and alone, with no
-  prepare, after the engine's backoff (`vsr_io_engine_backoff`). In a
-  simulation a call with no records waits it; on rings the world sleeps
-  at most a millisecond and rechecks CQEs next round rather than trying
-  to wait externally on a `DEFER_TASKRUN` ring.
+- *The loop.* `io_world` drives the engine's four primitives. It handles
+  executor refusals itself: the records not taken are kept, less the
+  `PROVIDE` records when any was taken, and offered first and alone,
+  with no intervening prepare, after a delay computed with
+  `vsr_io_engine_backoff`. In simulation a call with no records waits out
+  the delay; on rings the world sleeps at most a millisecond and rechecks
+  CQEs next round rather than polling a `DEFER_TASKRUN` ring externally.
   A programming errno aborts the test.
 - *Helpers* open groups, commit requests, reconfigure, and run the loop
   until a predicate holds or a span of world time passes (20 s for the

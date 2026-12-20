@@ -109,22 +109,26 @@ queries, reads, checkpoint hints, completions, and `STOP`.
 
 1. Set up the ring and its sparse file and buffer tables, then initialize
    the kit (`vsr_io_ring_layout`, `vsr_io_ring_init`) and the engine
-   (`vsr_io_layout`, `vsr_io_init`), passing the kit's registrar to the
-   engine. The caller supplies the memory for both.
+   (`vsr_io_layout`, `vsr_io_init`). Pass `vsr_io_ring_registrar(kit)` as
+   the engine's executor for registration and entropy. The caller supplies
+   the memory for both.
 2. Name the peer nodes with `vsr_io_node_set`, and say which node may act as
    which replica of which cluster with `vsr_io_authorize`.
 3. Attach each replica with `vsr_io_replica_layout` and `vsr_io_attach`,
    passing its core options, its store options, and its store path.
-4. From one thread, feed the engine's translated completions to
-   `vsr_io_complete`, take ops with `vsr_io_poll`, and pass events to
-   `vsr_io_submit`. Before calling `vsr_io_prepare`, leave space for the
-   whole batch. Translate it and publish it together, without interleaving
-   other entries. The application submits, waits and handles wakeups.
+4. Drive the engine from your loop on one thread. Reap and route the
+   engine's translated completions to `vsr_io_complete`. Use `vsr_io_poll`
+   and `vsr_io_submit` to exchange operations and events. Reserve ring
+   space for the whole batch before calling `vsr_io_prepare` for records
+   and the next deadline. Translate the batch and publish it together,
+   without interleaving other entries. Your loop handles submission,
+   waiting, errors and wakeups.
 5. To stop, submit `STOP` to each replica. After the `STATUS` operation that
    reports `VSR_STATE_STOPPED`, call `vsr_io_detach`, which returns
    `VSR_EBUSY` until the store's own writes finish, then `vsr_deinit` on
    `vsr_io_replica_core`. Then `vsr_io_close`, keep driving until
    `vsr_io_get_stats` reports the engine closed, and call `vsr_io_deinit`.
+   Drain any other I/O that can still touch memory before freeing it.
 
 A `STORE` completes once its record is packed and readable, not yet
 durable; only `SYNC` waits for the write and a flush. Under `VSR_REPLICATED` the log is written behind and

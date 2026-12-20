@@ -191,8 +191,8 @@ functions and supplied by the caller:
  │ forwarded-op ring [ops]                │ │ decode regions [regions]        │
  │ replica table [replicas]               │ │ store bookkeeping (indexes,     │
  │ engine file-slot free list             │ │   segments, extents, queues)    │
- │ vsr_io_run scratch                     │ │ snapshot registry, capture      │
- │ slot clears, PROVIDE buffers           │ │   table, regions                │
+ │ slot clears, PROVIDE buffers           │ │ snapshot registry, capture      │
+ │                                        │ │   table, regions                │
  └────────────────────────────────────────┘ └─────────────────────────────────┘
  ┌──────── payload (4 KiB aligned) ───────┐ ┌──── tail (max(block, 4 KiB)) ───┐
  │ slabs[slabs] of slab_bytes: registered │ │ ring [cache_bytes] + 2 super-   │

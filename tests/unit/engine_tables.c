@@ -68,11 +68,7 @@ struct fake {
     uint32_t count;
     int fail_update_buffer; /* Result of the next update_buffer, 0 = OK. */
     int fail_buffer_ring;
-    uint64_t now;
-    uint32_t wakes;
     uint32_t randoms;
-    uint32_t clock_reads;
-    uint32_t reaps;
     uint32_t submits;
 };
 
@@ -85,14 +81,6 @@ static struct fake_call *fake_record(struct fake *self, enum fake_kind kind)
     memset(call, 0, sizeof(*call));
     call->kind = kind;
     return call;
-}
-
-static uint64_t fake_now(void *ctx)
-{
-    struct fake *self = ctx;
-
-    self->clock_reads++;
-    return self->now;
 }
 
 static void fake_random(void *ctx, void *bytes, size_t size)
@@ -120,16 +108,6 @@ static int fake_submit_and_wait(void *ctx, const struct vsr_io_sqe *sqes,
     (void)min_wait_ns;
     (void)deadline_ns;
     self->submits++;
-    return 0;
-}
-
-static uint32_t fake_reap(void *ctx, struct vsr_io_cqe *cqes, uint32_t capacity)
-{
-    struct fake *self = ctx;
-
-    (void)cqes;
-    (void)capacity;
-    self->reaps++;
     return 0;
 }
 
@@ -199,25 +177,15 @@ static int fake_provide(void *ctx, uint16_t group,
     return 0;
 }
 
-static void fake_wake(void *ctx)
-{
-    struct fake *self = ctx;
-
-    self->wakes++;
-}
-
 static const struct vsr_io_executor_ops fake_ops = {
-    .now = fake_now,
     .random = fake_random,
     .submit_and_wait = fake_submit_and_wait,
-    .reap = fake_reap,
     .register_files = fake_register_files,
     .update_file = fake_update_file,
     .register_buffers = fake_register_buffers,
     .update_buffer = fake_update_buffer,
     .buffer_ring = fake_buffer_ring,
     .provide = fake_provide,
-    .wake = fake_wake,
 };
 
 static struct fake fake;
@@ -225,7 +193,6 @@ static struct fake fake;
 static void fake_reset(void)
 {
     memset(&fake, 0, sizeof(fake));
-    fake.now = 1000;
 }
 
 /* -------------------------------------------------------------------------
@@ -270,8 +237,6 @@ static struct vsr_io_options base_options(void)
     options.connect_backoff_ns = 1000000;
     options.handshake_timeout_ns = 1000000000;
     options.idle_timeout_ns = 0;
-    options.wait_min_ns = 0;
-    options.wait_min_complete = 0;
     options.send_coalesce_bytes = 65536;
     options.zero_copy_bytes = 4096;
     options.stream_chunk_bytes = PAGE - 40;
@@ -346,15 +311,6 @@ static size_t expected_metadata(const struct vsr_io_options *o)
           alignof(struct vsr_io_replica));
     place(&offset, (size_t)l->file_slots * sizeof(uint32_t), alignof(uint32_t));
     place(&offset, l->file_slots, alignof(uint8_t));
-    /* vsr_io_run's scratch. */
-    place(&offset, (size_t)l->batch * sizeof(struct vsr_io_sqe),
-          alignof(struct vsr_io_sqe));
-    place(&offset, (size_t)l->batch * sizeof(struct vsr_io_cqe),
-          alignof(struct vsr_io_cqe));
-    place(&offset, (size_t)l->ops * sizeof(struct vsr_io_op),
-          alignof(struct vsr_io_op));
-    place(&offset, ((size_t)l->ops + l->events) * sizeof(struct vsr_io_event),
-          alignof(struct vsr_io_event));
     /* The queued slot clears and the PROVIDE record's buffers. */
     place(&offset, (size_t)l->file_slots * sizeof(uint32_t), alignof(uint32_t));
     place(&offset, (size_t)l->slabs * sizeof(struct vsr_io_buffer),
@@ -476,9 +432,6 @@ static void test_layout(void)
     CHECK(layout_of(&o) == VSR_EINVAL);
     o = base;
     o.idle_timeout_ns = VSR_NO_DEADLINE;
-    CHECK(layout_of(&o) == VSR_EINVAL);
-    o = base;
-    o.wait_min_ns = VSR_NO_DEADLINE;
     CHECK(layout_of(&o) == VSR_EINVAL);
     o = base;
     o.send_coalesce_bytes = 0;
@@ -839,7 +792,6 @@ static void test_init(void)
     CHECK(io->file_slot_next == FILE_SLOT_BASE);
     CHECK(io->file_slots_free_count == 0);
     CHECK(io->forwarded_count == 0 && io->forwarded_overflow == 0);
-    CHECK(io->wake_pending == 0);
     memset(&stats, 0xEE, sizeof(stats));
     vsr_io_get_stats(io, &stats);
     CHECK(stats.replicas == 0 && stats.links == 0 && stats.links_pending == 0);
@@ -848,12 +800,6 @@ static void test_init(void)
     CHECK(stats.bytes_sent == 0 && stats.frames_rejected == 0);
     vsr_io_get_stats(NULL, &stats);
     vsr_io_get_stats(io, NULL);
-    /* Wake sets the flag and reaches the executor. */
-    vsr_io_wake(io);
-    CHECK(io->wake_pending == 1);
-    CHECK(fake.wakes == 1);
-    vsr_io_wake(NULL);
-    CHECK(fake.wakes == 1);
     /* The generator was seeded from the executor once, at init; drawing
      * from it calls nothing (decisions/engine-entropy), and it does not
      * repeat. */
@@ -983,9 +929,6 @@ static void test_registrar(void)
     io = open_engine(&options);
     check_registration(io);
     CHECK(fake.randoms == 1);
-    vsr_io_wake(io);
-    CHECK(io->wake_pending == 0);
-    CHECK(fake.wakes == 0);
     close_engine(io);
     CHECK(fake.count == 4);
     CHECK(fake.calls[2].kind == FAKE_BUFFER_RING);
@@ -1005,42 +948,6 @@ static void test_registrar(void)
         io = (struct vsr_io *)(void *)metadata;
         CHECK(vsr_io_init(&options, &region, &pool, &io) == VSR_EINVAL);
         CHECK(io == NULL && fake.count == 0 && fake.randoms == 0);
-    }
-}
-
-static uint32_t unexpected_run_step(void *ctx, const struct vsr_io_op *ops,
-                                    uint32_t count, struct vsr_io_event *events,
-                                    uint32_t capacity)
-{
-    (void)ctx;
-    (void)ops;
-    (void)count;
-    (void)events;
-    (void)capacity;
-    CHECK(false);
-    return 0;
-}
-
-static void test_run_without_loop_callbacks(void)
-{
-    const struct vsr_io_hooks hooks = {.step = unexpected_run_step};
-    struct vsr_io_executor_ops incomplete[] = {fake_ops, fake_ops, fake_ops};
-    struct vsr_io_options options = base_options();
-
-    incomplete[0].now = NULL;
-    incomplete[1].reap = NULL;
-    incomplete[2].submit_and_wait = NULL;
-    for (size_t i = 0; i < sizeof(incomplete) / sizeof(incomplete[0]); ++i) {
-        struct vsr_io *io;
-        struct vsr_io_stats stats;
-
-        options.executor.ops = &incomplete[i];
-        io = open_engine(&options);
-        CHECK(vsr_io_run(io, &hooks) == VSR_EINVAL);
-        CHECK(fake.clock_reads == 0 && fake.reaps == 0 && fake.submits == 0);
-        vsr_io_get_stats(io, &stats);
-        CHECK(stats.failure == 0);
-        close_engine(io);
     }
 }
 
@@ -1122,7 +1029,7 @@ static void test_errno_classes(void)
 }
 
 /* vsr_io_get_stats shows the first source that waits: the listeners by index,
- * then the slot clears, then the ready-made loop's submission. */
+ * then the slot clears. */
 static void test_waiting(void)
 {
     struct vsr_io_options options = base_options();
@@ -1136,8 +1043,6 @@ static void test_waiting(void)
     /* A listener past listen_count is no source. */
     io->links.listener_table[2].waiting = EACCES;
     CHECK(vsr_io_engine_waiting(io) == 0);
-    io->submit_waiting = ENETDOWN;
-    CHECK(vsr_io_engine_waiting(io) == ENETDOWN);
     io->clears_waiting = EIO;
     CHECK(vsr_io_engine_waiting(io) == EIO);
     io->links.listener_table[1].waiting = EADDRNOTAVAIL;
@@ -1150,9 +1055,6 @@ static void test_waiting(void)
     io->links.listener_table[1].waiting = 0;
     CHECK(vsr_io_engine_waiting(io) == EIO);
     io->clears_waiting = 0;
-    vsr_io_get_stats(io, &stats);
-    CHECK(stats.waiting == ENETDOWN);
-    io->submit_waiting = 0;
     vsr_io_get_stats(io, &stats);
     CHECK(stats.waiting == 0);
     io->links.listener_table[2].waiting = 0;
@@ -1974,7 +1876,6 @@ int main(void)
     test_layout();
     test_init();
     test_registrar();
-    test_run_without_loop_callbacks();
     test_errno_classes();
     test_waiting();
     test_backoff();

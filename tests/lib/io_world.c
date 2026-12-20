@@ -1227,7 +1227,7 @@ bool iow_node_closed(void *node)
 void iow_close_io(struct iow_node *n)
 {
     CHECK(PURE(n, vsr_io_close(n->io)) == VSR_OK);
-    vsr_io_wake(n->io);
+    n->ex.ops->wake(n->ex.ctx);
 }
 
 void iow_close_node(struct iow_node *n)
@@ -1405,7 +1405,7 @@ void iow_queue(struct iow_node *n, const struct vsr_io_event *event)
     CHECK(n->open);
     CHECK(n->pending_count < IOW_PENDING);
     n->pending[n->pending_count++] = *event;
-    vsr_io_wake(n->io);
+    n->ex.ops->wake(n->ex.ctx);
 }
 
 void iow_core_event(struct iow_app *app, uint32_t type, int32_t status,
@@ -2562,7 +2562,7 @@ static void rail_end(struct iow_node *n, const struct vsr_io_stream_end *end)
 
 /* A forwarded op and its rail descriptor, copied before any other engine
  * call can reuse the ring entry the descriptor lives in
- * (decisions/ready-made-loop). */
+ * (decisions/no-application-callbacks). */
 struct op_copy {
     struct vsr_io_op op;
     union {
@@ -2698,9 +2698,9 @@ static void foreign_complete(struct iow_node *n, const struct vsr_io_cqe *cqe)
     }
 }
 
-/* vsr-io.h's rule for a refused submission: keep the records not taken,
- * less the PROVIDE records when any was taken (they ran), then wait the
- * engine's backoff with no records, ended early by a completion. */
+/* The test loop keeps records the driver did not take, less the PROVIDE
+ * records when any was taken (they ran). Wait using the engine's backoff
+ * schedule, with no records, ending the wait early on a completion. */
 static void iterate_refused(struct iow_node *n, const struct vsr_io_sqe *sqes,
                             uint32_t count, uint32_t taken, uint64_t now)
 {
@@ -3286,7 +3286,7 @@ struct iow_app *iow_attach_with(struct iow_node *n, uint32_t r)
     CHECK(app->replica != NULL);
     app->attached = true;
     /* Attached from outside the loop: the caller's loop runs again. */
-    vsr_io_wake(n->io);
+    n->ex.ops->wake(n->ex.ctx);
     return app;
 }
 
@@ -3352,7 +3352,7 @@ static bool detached(void *ctx)
         return false;
     }
     /* The detach queued slot clears for the next prepare. */
-    vsr_io_wake(app->node->io);
+    app->node->ex.ops->wake(app->node->ex.ctx);
     return true;
 }
 

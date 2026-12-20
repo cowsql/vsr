@@ -717,7 +717,7 @@ static void test_close_ordering(void)
     iow_run_for(100 * IOW_MS);
     CHECK(vsr_io_detach(app->replica) == VSR_EBUSY);
     a->hold_ops = 0;
-    vsr_io_wake(a->io); /* The caller polls again. */
+    a->ex.ops->wake(a->ex.ctx); /* The caller polls again. */
     if (!iow_run_until(iow_app_stopped, app, 1000 * IOW_MS)) {
         iow_dump_node(a);
         CHECK(false);

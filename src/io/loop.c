@@ -13,8 +13,7 @@
  * below name): vsr_io_complete dispatches completion records by slot kind to
  * the owning module, vsr_io_poll steps every core with its queued events and
  * routes the ops of every update ("Op routing"), vsr_io_submit takes the
- * caller's events, vsr_io_prepare collects every module's records and
- * vsr_io_run is the ready-made loop over the four.
+ * caller's events, and vsr_io_prepare collects every module's records.
  *
  * The step loop of one replica feeds, in this order, what the store has room
  * for when that changed, the internal completions (store, SEND, snapshot), the
@@ -758,7 +757,7 @@ static bool replica_step(struct vsr_io *io, struct vsr_io_replica *replica,
 /* STATUS once per poll in which STATE_CHANGED was reported, reaching STOPPED
  * included, or what the store says of its open changed ("STATUS and stats");
  * the status is copied into the ring entry (decisions/replica-life-cycle),
- * valid as long as any rail descriptor (decisions/ready-made-loop). */
+ * valid as long as any rail descriptor (decisions/no-application-callbacks). */
 static bool emit_status(struct vsr_io *io, struct vsr_io_replica *replica)
 {
     struct vsr_io_forwarded *entry;
@@ -881,7 +880,6 @@ int vsr_io_poll(struct vsr_io *io, uint64_t now_ns, struct vsr_io_op *ops,
     /* TIME ids never decrease (vsr.h), whatever the caller's clock does. */
     vsr_io_engine_advance(io, now_ns);
     now = io->now;
-    (void)__atomic_exchange_n(&io->wake_pending, 0, __ATOMIC_ACQUIRE);
     io->forwarded_overflow = 0;
     dispatch_deadlines(io, now);
     vsr_io_links_poll(io, now);
@@ -1171,189 +1169,4 @@ int vsr_io_prepare(struct vsr_io *io, uint64_t now_ns, struct vsr_io_sqe *sqes,
     }
     vsr_io_engine_check_closed(io);
     return VSR_OK;
-}
-
-/* -------------------------------------------------------------------------
- * vsr_io_run
- * ---------------------------------------------------------------------- */
-
-/* Submits the pending events; an event the engine refuses for good (EINVAL, or
- * ELIMIT for a STREAM_OPEN) goes to the refused hook, then is dropped and
- * counted, AGAIN keeps the rest for after the next poll. Returns the events
- * left, moved to the front. */
-static uint32_t run_submit(struct vsr_io *io, const struct vsr_io_hooks *hooks,
-                           uint32_t pending)
-{
-    struct vsr_io_event *events = io->run_events;
-    uint32_t done = 0;
-
-    while (done < pending) {
-        uint32_t consumed = 0;
-        int rc = vsr_io_submit(io, events + done, pending - done, &consumed);
-
-        done += consumed;
-        if (rc == VSR_OK || rc == VSR_AGAIN) {
-            break;
-        }
-        if (hooks != NULL && hooks->refused != NULL) {
-            hooks->refused(hooks->ctx, &events[done], rc);
-        }
-        io->events_rejected++;
-        done++;
-    }
-    if (done > 0 && done < pending) {
-        memmove(events, events + done,
-                (size_t)(pending - done) * sizeof(*events));
-    }
-    return pending - done;
-}
-
-/* After submit_and_wait refused the batch from record `taken` on: moves the
- * records not taken to the batch's front, in order, less the PROVIDE
- * records, which all ran when anything was taken (they run first, wherever
- * they sit). Returns the records kept. */
-static uint32_t run_keep(struct vsr_io *io, uint32_t count, uint32_t taken)
-{
-    uint32_t kept = 0;
-
-    for (uint32_t i = taken; i < count; ++i) {
-        const struct vsr_io_sqe *sqe = &io->run_sqes[i];
-
-        if (taken > 0 && sqe->opcode == VSR_IO_SQE_PROVIDE) {
-            continue;
-        }
-        if (kept != i) {
-            io->run_sqes[kept] = *sqe;
-        }
-        kept++;
-    }
-    return kept;
-}
-
-/* Sets stats.failure to a programming errno, once, and returns it. */
-static int run_fail(struct vsr_io *io, int rc)
-{
-    if (io->stats.failure == 0) {
-        io->stats.failure = rc;
-    }
-    return io->stats.failure;
-}
-
-int vsr_io_run(struct vsr_io *io, const struct vsr_io_hooks *hooks)
-{
-    const struct vsr_io_executor *ex;
-    uint32_t batch;
-    uint32_t pending = 0;
-    uint32_t kept = 0;     /* Refused records, at the batch's front. */
-    uint32_t refusals = 0; /* Refused submissions in a row. */
-
-    if (io == NULL) {
-        return VSR_EINVAL;
-    }
-    ex = &io->ex;
-    if (ex->ops->now == NULL || ex->ops->reap == NULL ||
-        ex->ops->submit_and_wait == NULL) {
-        return VSR_EINVAL;
-    }
-    batch = io->options.limits.batch;
-    for (;;) {
-        uint64_t now = ex->ops->now(ex->ctx);
-        uint32_t reaped = ex->ops->reap(ex->ctx, io->run_cqes, batch);
-        uint32_t count = 0;
-        uint32_t taken;
-        uint64_t deadline = VSR_NO_DEADLINE;
-        uint32_t want;
-        int rc;
-
-        for (uint32_t i = 0; i < reaped; ++i) {
-            const struct vsr_io_cqe *cqe = &io->run_cqes[i];
-
-            if (VSR_IO_OWNER(cqe->user_data) == io->options.owner) {
-                (void)vsr_io_complete(io, cqe, 1);
-            } else if (hooks != NULL && hooks->complete != NULL) {
-                hooks->complete(hooks->ctx, cqe);
-            }
-        }
-        for (;;) {
-            uint32_t k = 0;
-            uint32_t flags = 0;
-            uint32_t m = 0;
-            uint32_t left = pending;
-
-            (void)vsr_io_poll(io, now, io->run_ops, io->options.limits.ops, &k,
-                              &flags);
-            if (hooks != NULL && hooks->step != NULL) {
-                uint32_t room = io->run_events_capacity - pending;
-
-                m = hooks->step(hooks->ctx, io->run_ops, k,
-                                io->run_events + pending, room);
-                if (m > room) {
-                    m = room;
-                }
-            }
-            pending = run_submit(io, hooks, pending + m);
-            if (k == 0 && (m == 0 || pending == left + m) &&
-                (flags & VSR_IO_POLL_MORE) == 0) {
-                break;
-            }
-        }
-        if (kept > 0) {
-            /* Refused records go out first and alone, with no prepare (it
-             * would rewrite the PROVIDE record's buffers) until they are
-             * taken; the iteration after prepares and waits. */
-            count = kept;
-            deadline = now;
-        } else {
-            rc =
-                vsr_io_prepare(io, now, io->run_sqes, batch, &count, &deadline);
-            LOOP_ASSERT(rc == VSR_OK);
-            if (hooks != NULL && hooks->prepare != NULL && count < batch) {
-                uint32_t added = 0;
-                uint64_t caller = hooks->prepare(
-                    hooks->ctx, io->run_sqes + count, batch - count, &added);
-
-                count += added < batch - count ? added : batch - count;
-                if (caller < deadline) {
-                    deadline = caller;
-                }
-            }
-        }
-        if (pending > 0 && deadline > now) {
-            deadline = now; /* Events wait for the next poll. */
-        }
-        if (io->stats.failure != 0) {
-            return io->stats.failure;
-        }
-        if (io->state == VSR_IO_ENGINE_CLOSED && io->replicas_count == 0 &&
-            count == 0) {
-            return VSR_OK;
-        }
-        want = io->options.wait_min_complete > 0 ? io->options.wait_min_complete
-                                                 : 1;
-        taken = 0;
-        rc = ex->ops->submit_and_wait(ex->ctx, io->run_sqes, count, &taken,
-                                      want, io->options.wait_min_ns, deadline);
-        if (rc >= 0) {
-            kept = 0;
-            refusals = 0;
-            io->submit_waiting = 0;
-            continue;
-        }
-        if (vsr_io_errno_class(rc) == VSR_IO_ERRNO_PROGRAMMING) {
-            return run_fail(io, rc);
-        }
-        /* A shortage or an environment errno (decisions/errno-classes):
-         * the records not taken are kept, and one call with none waits the
-         * backoff, ended early by a completion or a wake. */
-        kept = run_keep(io, count, taken < count ? taken : count);
-        refusals += refusals < UINT32_MAX ? 1u : 0u;
-        io->submit_waiting =
-            vsr_io_errno_class(rc) == VSR_IO_ERRNO_ENVIRONMENT ? -rc : 0;
-        rc =
-            ex->ops->submit_and_wait(ex->ctx, io->run_sqes, 0, NULL, 1, 0,
-                                     now + vsr_io_engine_backoff(io, refusals));
-        if (rc < 0 && vsr_io_errno_class(rc) == VSR_IO_ERRNO_PROGRAMMING) {
-            return run_fail(io, rc);
-        }
-    }
 }
