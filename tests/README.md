@@ -163,19 +163,19 @@ other defaults and run under `make check` next to the profile `0` run:
 
 Failure budget. At most `f` members of every configuration that may still need
 them can be unavailable at once, where unavailable means crashed or restarted
-without finishing recovery (still `STARTING`, `RECOVERING` or `WARMING`, or, in
-replicated mode, or with flag `128` while it owes a quorum recovery,
-`TRANSITIONING`: the replica has learned a later epoch and restored nothing
-yet). With flag `32`, a learner that a proposal names while it isn't in the epoch
-that the proposal ends is unavailable too, until it has reached that epoch or a later
-one (`docs/design/decisions/late-learner-counts-as-unavailable.md`). It may crash
-meanwhile, as it is counted already: a replica counts once, whatever the reasons. A
-replica that restarted without its state, or under flag `128` without its disk,
-member or learner, stays unavailable until it is
-`NORMAL` in a group with `f > 0`, even if it follows other epochs as a learner
-meanwhile. Once its durable store records that it settled that as a learner, only
-the states above count. The configurations are the latest known membership, a pending
-proposal, and the current and (until `STEADY`) previous membership of every
+without finishing recovery (still `STARTING` or `RECOVERING`, or `WARMING`
+unless it is a learner that retained debt-free durable state). `TRANSITIONING`
+also counts in replicated mode or with flag `128` while it owes a quorum
+recovery: the replica has learned a later epoch and restored nothing yet.
+With flag `32`, a learner that a proposal names while it isn't in the epoch
+that the proposal ends is unavailable too, until it reaches that epoch or a
+later one (`docs/design/decisions/late-learner-counts-as-unavailable.md`). It
+may crash meanwhile, as it is counted already: a replica counts once, whatever
+the reasons. A replica that restarted without its state, or under flag `128`
+without its disk, stays unavailable until it is `NORMAL` in a group with
+`f > 0`. Catching up as a learner doesn't clear what it owes. The configurations
+are the latest known membership, a pending proposal, and the current and
+(until `STEADY`) previous membership of every
 live node; the budget is the smallest `f` among them. Successive restarts do
 not reset the budget: only a finished recovery does. A removed member that lost
 its state, in replicated mode or with its disk, has no group left to recover

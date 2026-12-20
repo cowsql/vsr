@@ -85,8 +85,7 @@ struct ioc_member {
                                crash since its last damage. */
     uint32_t owed_at;       /* Its node's incarnation when it last came to owe
                                or had damage drawn: `owes` and `damaged` end
-                               at NORMAL in a later one, and `owes` also once a
-                               learner has settled it. */
+                               at NORMAL in a later one. */
     bool recovering;        /* I3 waits for the READY of this start. */
     uint64_t epoch;         /* I11: the epoch it last reported since its last
                                start. */

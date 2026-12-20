@@ -27,10 +27,13 @@
  *   NORMAL while member 1, which holds the write, is away.
  * - twice restarts replica 4 once more while it warms up, after it stored that.
  *   What it owes must be in its store.
- * - later admits it only in epoch 2. No answer reaches it before, so it can't
- *   settle what it owes as a learner (learner_settles.c). It must still owe the
- *   recovery after epoch 1, which either doesn't name it or tolerates no fault,
- *   and after a restart there. A last crash takes every effect that it runs while epoch 2 starts.
+ * - replacement restarts a learner without state, lets it catch up in the old
+ *   group, and replaces a dead member with it. Ordinary warm-up cannot replace
+ *   quorum recovery: the learner cannot vote with one answer and after both
+ *   answers it reaches STEADY without losing an acknowledged write.
+ * - later admits it only in epoch 2. It must still owe recovery after epoch 1,
+ *   which either doesn't name it or tolerates no fault, and after a restart
+ *   there. A last crash takes every effect that it runs while epoch 2 starts.
  * - fresh admits learners that owe nothing, as the whole next group: a donor is
  *   enough for them.
  * - settled crashes a replica as soon as the record that ends its quorum
@@ -71,7 +74,9 @@ static struct {
     uint64_t incarnation;
     uint64_t watched; /* L is never NORMAL in this epoch; 0 watches none. */
     uint32_t mute;    /* Members whose answers to a RECOVERY are lost. */
-    uint32_t victim;  /* Crashes when due. */
+    bool replacing;   /* Watch epoch 1 votes and responses in replacement. */
+    uint32_t recovery_answers;
+    uint32_t victim; /* Crashes when due. */
     int due;
 } g;
 
@@ -115,17 +120,31 @@ static void link_all(uint32_t i, enum fate fate)
         link(i, j, fate);
 }
 
+static bool replacement_has_quorum(void)
+{
+    return g.recovery_answers == (bit(P) | bit(N));
+}
+
 static bool deliver(size_t index)
 {
     uint64_t to;
     const struct vsr_message *m = mem_cluster_message(g.cluster, index, &to);
     const uint32_t from = (uint32_t)m->from - 1;
+    if (g.replacing && !replacement_has_quorum() && from == L && m->epoch == 1)
+        CHECK(m->type != VSR_MSG_PREPARE_OK &&
+              m->type != VSR_MSG_EPOCH_STARTED);
+    const bool answer = g.replacing && to == L + 1 && m->epoch == 1 &&
+                        m->view == 0 && m->type == VSR_MSG_RECOVERY_RESPONSE;
     if (g.link[from][to - 1] == LOSE ||
         (m->type == VSR_MSG_RECOVERY_RESPONSE && (g.mute & bit(from)) != 0)) {
         mem_cluster_drop(g.cluster, index);
         return true;
     }
-    return mem_cluster_deliver(g.cluster, index);
+    if (!mem_cluster_deliver(g.cluster, index))
+        return false;
+    if (answer)
+        g.recovery_answers |= bit(from);
+    return true;
 }
 
 static const struct vsr_recovered *durable(uint32_t i)
@@ -181,6 +200,8 @@ static void pump(void)
         mem_cluster_check(g.cluster);
         if (g.watched != 0 && alive(L))
             CHECK(!normal(L, g.watched));
+        if (g.replacing && !replacement_has_quorum())
+            CHECK(!normal(L, 1));
         if (!progress)
             return;
     }
@@ -437,6 +458,57 @@ static void admitted(enum mode mode, bool watch, bool again)
     mem_cluster_destroy(g.cluster);
 }
 
+static void replacement(enum mode mode)
+{
+    start(mode);
+    join(L);
+    const uint64_t before = status(P).committed + 1;
+    check_write(P, 60, "before replacement");
+    mem_node_crash(g.nodes[O]);
+    link_all(O, LOSE);
+    link(L, P, LOSE);
+    link(L, N, LOSE);
+    lose_state(L);
+    CHECK(stored(L, before) == NULL);
+    /* Both surviving members answer freely during ordinary warm-up. */
+    link(L, P, DELIVER);
+    link(L, N, DELIVER);
+    run(60, UINT32_MAX);
+    CHECK(warm(L, 0));
+    CHECK(holds(stored(L, before), "before replacement"));
+
+    g.replacing = true;
+    g.mute = bit(N);
+    reconfigure(group, 3, 1);
+    run(40, UINT32_MAX);
+    CHECK(steady(P, VSR_STATE_NORMAL, 1));
+    CHECK(steady(N, VSR_STATE_NORMAL, 1));
+    CHECK(status(L).epoch == 1 && status(L).state == VSR_STATE_RECOVERING);
+    CHECK(g.recovery_answers == bit(P));
+
+    g.mute = 0;
+    run(40, UINT32_MAX);
+    CHECK(replacement_has_quorum());
+    CHECK(answered(P, 901));
+    CHECK(steady(L, VSR_STATE_NORMAL, 1));
+    /* The next write must use L's vote: N doesn't receive it until later. */
+    const uint64_t after = status(P).committed + 1;
+    link(P, N, LOSE);
+    check_write(P, 61, "after replacement");
+    CHECK(stored(N, after) == NULL);
+    link(P, N, DELIVER);
+    run(40, UINT32_MAX);
+    for (uint32_t i = 0; i < NODES; i++) {
+        if ((three & bit(i)) == 0)
+            continue;
+        CHECK(steady(i, VSR_STATE_NORMAL, 1));
+        CHECK(
+            holds(mem_node_history(g.nodes[i], before), "before replacement"));
+        CHECK(holds(mem_node_history(g.nodes[i], after), "after replacement"));
+    }
+    mem_cluster_destroy(g.cluster);
+}
+
 /* L loses its state in epoch 0, where it only warms up, but can't know that.
  * Epoch 1 is of the given group. Returns false once the last crash, with the
  * disk intact, would come after L has asked epoch 2 for its recovery and heard
@@ -446,7 +518,6 @@ static bool later(const struct vsr_member *between, uint32_t count,
 {
     start(DISK_LOST);
     join(L);
-    g.mute = UINT32_MAX;
     lose_state(L);
     run(30, UINT32_MAX);
     CHECK(warm(L, 0));
@@ -561,6 +632,8 @@ int main(int argc, char **argv)
     RUN("member lost", admitted(DISK_LOST, true, false));
     RUN("member outdated", admitted(OUTDATED, true, false));
     RUN("twice lost", admitted(DISK_LOST, true, true));
+    RUN("replacement replicated", replacement(REPLICATED));
+    RUN("replacement durable", replacement(DISK_LOST));
     RUN("later unnamed", sweep(members, 3, 1, VSR_MEMBER_NONE));
     RUN("later faultless", sweep(group, 3, 0, VSR_MEMBER_FULL));
     RUN("fresh replicated", fresh(REPLICATED));
