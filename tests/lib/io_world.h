@@ -12,10 +12,8 @@
 #include <stdint.h>
 
 /*
- * A world of engines for the integration tests (tests/integration/engine,
- * streams, snapshots, crash_points, restart, log_room, full_disk, uring_faults,
- * kernel_refusals, kv_world) and tests/regression/compare_load_order
- * (docs/design/harnesses.md): up to IOW_NODES nodes, each one process-like
+ * A world of engines for integration, regression and seeded I/O tests
+ * (docs/design/testing.md): up to IOW_NODES nodes, each one process-like
  * engine (struct vsr_io) running real cores (vsr_init) with real stores.
  * The harness drives the engine primitives and executes their records.
  *
@@ -50,8 +48,8 @@
  * READ_READY, REPLY, the snapshot ops (CAPTURE puts the digest in the
  * manifest; INSTALL takes it back; FETCH completes with the task's
  * checkpoint, at once or after pulling the source application's image over
- * a caller stream), and keeps its leases until their RELEASE op. It holds
- * an image per snapshot id from the CAPTURE or FETCH to the DROP, or, when no
+ * a caller stream), and keeps accepted leases until their RELEASE op. It
+ * holds an image per snapshot id from CAPTURE or FETCH to DROP, or, when no
  * SNAPSHOT_SYNC came for a captured one, to the next CAPTURE. An INSTALL, like
  * the checkpoint a full member's recovery names, must find its image held
  * (oracle W7), but for one that the test took with
@@ -370,7 +368,8 @@ struct iow_node {
     struct iow_app apps[IOW_REPLICAS];
     struct vsr_io_event pending[IOW_PENDING];
     uint32_t pending_count;
-    uint32_t hold_ops; /* Poll with capacity 0 while set. */
+    uint32_t pending_priority; /* Length of the CORE COMPLETE/STOP prefix. */
+    uint32_t hold_ops;         /* Poll with capacity 0 while set. */
     uint64_t deadline; /* The last prepare's, for the ring's idle wait. */
     uint32_t spins;    /* Idle iterations in a row with a past deadline. */
     /* Refused records, offered again first and alone; consecutive refusals
@@ -591,7 +590,9 @@ bool iow_app_stopped(void *app);
 struct vsr_id iow_cluster(uint64_t n);
 struct vsr_id iow_client(uint64_t n);
 
-/* Events. */
+/* Events. Queue CORE COMPLETE and STOP before ordinary events, FIFO within
+ * each group. Queueing STOP cancels unaccepted ordinary CORE events for that
+ * replica, reclaiming their caller-owned leases. */
 void iow_queue(struct iow_node *n, const struct vsr_io_event *event);
 void iow_core_event(struct iow_app *app, uint32_t type, int32_t status,
                     uint64_t id, const void *data, uint64_t lease);

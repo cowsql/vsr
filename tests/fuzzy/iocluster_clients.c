@@ -2,7 +2,6 @@
 
 #include "fuzzy/iocluster.h"
 
-#include "io/engine.h"
 #include "lib/check.h"
 #include "lib/kv_application.h"
 #include "lib/linearize.h"
@@ -392,25 +391,9 @@ static uint32_t open_operations(void)
  * The transport
  * ---------------------------------------------------------------------- */
 
-/* Whether a member takes what a program sends it. One that is down doesn't,
- * nor one whose engine has left a quarter of its queue's requests waiting: it
- * sheds load, as a server would. Beyond that its caller's one queue could hold
- * a completion behind a request that waits for it
- * (open/run-loop-completion-behind-requests); the rest of the queue is the
- * base's, whose clients wait twice as long at each resend, and a lane's
- * don't. */
-static bool takes(uint32_t member)
-{
-    const struct iow_app *app = ioc.member[member].app;
-
-    return ioc_up(member) &&
-           app->node->pending_count + app->replica->events_count <
-               ioc.sizes.io_limits.events / 4;
-}
-
 /* The node to send to for a replica the library names, which is always one of
- * the membership it holds. False when that node no longer holds the replica,
- * or takes nothing: what is sent is then lost. */
+ * the membership it holds. False when that node no longer holds the replica
+ * or the member is down: what is sent is then lost. */
 static bool reaches(const struct program *p, uint64_t replica, uint32_t *member)
 {
     struct vsr_client_status status;
@@ -423,7 +406,7 @@ static bool reaches(const struct program *p, uint64_t replica, uint32_t *member)
     }
     CHECK(held);
     *member = ioc_index(replica);
-    return ioc_holds(replica) && takes(*member);
+    return ioc_holds(replica) && ioc_up(*member);
 }
 
 /* A drawn member that is up, other than `except`. */
@@ -462,7 +445,7 @@ static void transmit(struct program *p, const struct lane *lane,
     CHECK(attempt->request.id.client.lo == client_of(lane));
     if (attempt->replica == VSR_NO_REPLICA) {
         known = draw_up(UINT32_MAX, &member);
-        reached = known && takes(member);
+        reached = known;
     } else {
         reached = reaches(p, attempt->replica, &member);
     }
@@ -476,7 +459,7 @@ static void transmit(struct program *p, const struct lane *lane,
                   index_of(p) + 1, lane->handle + 1, number, attempt->attempt,
                   member + 1);
     }
-    if (known && misfortune() && draw_up(member, &other) && takes(other)) {
+    if (known && misfortune() && draw_up(member, &other)) {
         (void)iow_submit_request(ioc.member[other].app, &attempt->request);
         ioc_trace("program %u lane %u request %" PRIu64
                   " attempt %u also to member %u",
@@ -822,7 +805,7 @@ static void query(struct program *p, struct lane *lane)
     if (replica != VSR_NO_REPLICA) {
         sent = reaches(p, replica, &member);
     } else {
-        sent = draw_up(UINT32_MAX, &member) && takes(member);
+        sent = draw_up(UINT32_MAX, &member);
     }
     sent = sent && !misfortune();
     incarnations[lane->identity].queried = true;
