@@ -7,6 +7,13 @@ struct vsr_transition;
 int vsr_transition_size(const struct vsr_options *options, size_t *size,
                         size_t *alignment);
 void vsr_transition_init(struct vsr *v, void *memory, size_t size);
+void vsr_transition_observe_restart(struct vsr *v,
+                                    const struct vsr_message *message);
+bool vsr_transition_publishing_history(const struct vsr *v);
+bool vsr_transition_notifies(const struct vsr *v);
+bool vsr_transition_epoch_history(const struct vsr *v,
+                                  struct vsr_hard_state *hard);
+void vsr_transition_epoch_history_safe(struct vsr *v);
 int vsr_transition_event(struct vsr *v, const struct vsr_event *event,
                          uint32_t lease, bool *handled);
 bool vsr_transition_poll(struct vsr *v);

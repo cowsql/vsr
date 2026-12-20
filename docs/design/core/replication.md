@@ -75,8 +75,9 @@ rules in [docs/vsr-api.md](../../vsr-api.md) "Indexed storage".
    load names the current `stored_sequence`. A log load starts at or above
    `readable_begin` and below `written_end`, and at most one of this module's
    log loads is outstanding.
-   `log_begin <= readable_begin` always: `log_begin` describes the safe
-   revision that offers name, `readable_begin` the stored one
+   Ordinarily `log_begin <= readable_begin`: `log_begin` describes the safe
+   revision that offers name, `readable_begin` the stored one. No log read
+   or offer uses the old beginning while a foreign RESTORE is pending
    ([decisions/readable-begin-bounds-log-loads](../decisions/readable-begin-bounds-log-loads.md)).
 6. **A vote is the safe prefix.** A replica's acknowledged position is
    `stable_end - 1`: a backup's PREPARE_OK carries it, and in NORMAL a
@@ -88,15 +89,18 @@ rules in [docs/vsr-api.md](../../vsr-api.md) "Indexed storage".
    included, have acknowledged. Commit choice and commit messages never
    lower it.
 8. **Only persisted commitment is announced.** The commit a replica sends in
-   PREPARE and COMMIT, reports as `vsr_status.committed` and applies through
-   is `stable_commit`, the commitment of a safe HARD_STATE. A HARD_STATE
+   PREPARE and COMMIT and applies through is `stable_commit`, the commitment
+   of a safe HARD_STATE. Public `vsr_status.committed` ordinarily shows it;
+   during a foreign join the old tuple stays visible until safe installation
+   ([restart.md](restart.md) “Joining a later number”). A HARD_STATE
    never records a commitment beyond the last entry appended by its own
    transaction or an earlier one, and a PREPARE's `committed` never passes its
    batch's last entry.
 9. **Normal work waits for readiness.** Proposals, commit choice and the
    normal-case sends happen only while `vsr_protocol_ready` holds: NORMAL,
-   boot finished, a member of the current membership, not in a TRANSFERRING
-   epoch, no hard-state change pending, and the last HARD_STATE safe.
+   boot finished, a member of the current membership, no frozen history
+   tuple, not in a TRANSFERRING epoch, no hard-state change pending, and the
+   last HARD_STATE safe.
 10. **Only a ready full primary proposes, and nothing follows a boundary.** A
     proposal (a request or a no-op) needs readiness, the primary's identity,
     the FULL role, no waiting flag set ("Standing aside") and a free or stored
@@ -112,7 +116,7 @@ rules in [docs/vsr-api.md](../../vsr-api.md) "Indexed storage".
 12. **An executed reply is backed by the current revision.** A reply with
     `VSR_REPLY_EXECUTED` carries a completed client record loaded from the
     store in the current history generation, and is not emitted while a
-    RESTORE is emitted but not yet safe
+    RESTORE is emitted but not yet safe, or while joining a later history
     ([decisions/executed-reply-redecided-after-restore](../decisions/executed-reply-redecided-after-restore.md)).
 13. **Transaction sequences are dense.** Each STORE takes `next_sequence`,
     which then increments. The scoreboard has `operations + 1` slots indexed
@@ -281,7 +285,9 @@ committed entry, in order, to the extension modules
 (`vsr_extension_committed`), loading it if it is not cached. Entries below
 `readable_begin` are skipped: a published checkpoint already covers them. No
 entry but a boundary waits for a peer, so a dead member never holds back
-application or replies.
+application or replies. A foreign join resets `notified_commit` to the
+RESTORE base and fences notifications until foreign replay or room relief
+can use the proven history (`vsr_transition_notifies`).
 
 Announcing the current epoch's RECONFIGURE (`proposed_boundary`) changes the
 membership at once, and no COMMIT of the old epoch can follow it. A NORMAL

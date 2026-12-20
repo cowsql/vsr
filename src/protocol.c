@@ -1,7 +1,9 @@
+#include "config.h"
+
 #include "protocol.h"
+
 #include "checked.h"
 #include "checkpoint.h"
-#include "config.h"
 #include "epochs.h"
 #include "extension.h"
 #include "transition.h"
@@ -86,6 +88,43 @@ void vsr_protocol_history_changed(struct vsr *v)
     memset(p->clients, 0,
            (size_t)v->options.limits.client_cache_entries *
                sizeof(*p->clients));
+}
+
+void vsr_protocol_rebase_begin(struct vsr *v, uint64_t sequence, uint64_t end,
+                               const struct vsr_hard_state *hard)
+{
+    struct vsr_protocol *p = vsr_protocol(v);
+    if (!v->previous_history.frozen) {
+        v->previous_history = (struct vsr_history_status){
+            .committed = v->status.committed,
+            .applied = v->status.applied,
+            .survived = p->survived,
+            .restart = VSR_VIEW_RESTART(p->last_normal_view),
+            .frozen = true,
+        };
+    }
+    p->rebase_sequence = sequence;
+    p->hard_sequence = sequence;
+    p->hard_dirty = false;
+    p->written_end = p->log_end = end;
+    p->desired_commit = hard->committed;
+    p->survived = hard->survived;
+    p->origin = hard->origin;
+    p->partial = hard->partial;
+    p->proposed_boundary = 0;
+    p->move_end = 0;
+    p->replay = false;
+    p->replay_through = 0;
+    vsr_protocol_history_changed(v);
+}
+
+/* The vote and the report both belong to the installed, safe history. */
+void vsr_protocol_history_installed(struct vsr *v)
+{
+    struct vsr_protocol *p = vsr_protocol(v);
+    if (v->previous_history.frozen && !p->partial &&
+        VSR_VIEW_RESTART(p->last_normal_view) > v->previous_history.restart)
+        v->previous_history.frozen = false;
 }
 
 void vsr_protocol_configuration(struct vsr *v, const struct vsr_epoch *epoch)
@@ -250,6 +289,7 @@ void vsr_protocol_hard(struct vsr *v, struct vsr_hard_state *h)
      * this one would undo them (decisions/hard-state-continues-the-last). */
     vsr_transition_issued(v, h);
     vsr_epochs_issued(v, h);
+    vsr_checkpoint_issued(v, h);
 }
 
 struct vsr_log_slot *vsr_protocol_log_find(const struct vsr *v, uint64_t op)
@@ -415,6 +455,7 @@ void vsr_protocol_normal(struct vsr *v)
         return;
     v->status.state = VSR_STATE_NORMAL;
     p->last_normal_view = v->status.view;
+    vsr_protocol_history_installed(v);
     v->status.primary = vsr_primary(&p->current, v->status.view);
     p->heartbeat_at = vsr_after(v, v->options.heartbeat_ns);
     p->election_at = vsr_after(v, v->options.view_timeout_ns);
@@ -482,7 +523,7 @@ static void advance_transactions(struct vsr *v)
         if (t->sequence != v->status.stored_sequence + 1 || !t->completed)
             break;
         v->status.stored_sequence++;
-        if (t->begin > p->readable_begin)
+        if (t->sequence == p->rebase_sequence || t->begin > p->readable_begin)
             p->readable_begin = t->begin;
         if (t->clients_through > p->clients_stored) {
             p->clients_stored = t->clients_through;
@@ -498,8 +539,17 @@ static void advance_transactions(struct vsr *v)
     while (p->safe_sequence < safe) {
         struct vsr_transaction *t = transaction(p, ++p->safe_sequence);
         p->stable_end = t->append_end;
-        if (t->committed > p->stable_commit)
+        if (t->sequence == p->rebase_sequence) {
+            p->stable_commit = p->notified_commit = p->clients_stored =
+                t->committed;
+            p->clients_sequence = t->sequence;
+            if (v->status.applied > t->committed) {
+                v->status.applied = t->committed;
+                p->applied_view = 0;
+            }
+        } else if (t->committed > p->stable_commit) {
             p->stable_commit = t->committed;
+        }
         memset(t, 0, sizeof(*t));
     }
     v->status.committed = p->stable_commit;
@@ -752,8 +802,8 @@ static bool log_read(const struct vsr *v, uint64_t first, uint64_t end,
     const struct vsr_protocol *p = vsr_protocol_const(v);
     /* Every LOAD names stored_sequence, so it may only address the range that
      * revision retains; a compacted prefix is expected absence, never fatal. */
-    if (p->log_loading || first >= end || first < p->readable_begin ||
-        first >= p->written_end)
+    if (p->log_loading || p->rebase_sequence != 0 || first >= end ||
+        first < p->readable_begin || first >= p->written_end)
         return false;
     uint64_t bytes = vsr_protocol_available_bytes(v);
     if (bytes < v->options.limits.command_bytes)
@@ -837,7 +887,7 @@ bool vsr_protocol_store(struct vsr *v, const struct vsr_change *changes,
             begin = changes[i].first;
         } else if (changes[i].type == VSR_STORE_RESTORE_CHECKPOINT) {
             const struct vsr_checkpoint *checkpoint = changes[i].data;
-            begin = checkpoint->op + 1;
+            begin = checkpoint == NULL ? 1 : checkpoint->op + 1;
             restores = true;
         }
     }
@@ -889,7 +939,7 @@ bool vsr_protocol_ready(const struct vsr *v)
 {
     const struct vsr_protocol *p = vsr_protocol_const(v);
     return v->status.state == VSR_STATE_NORMAL && p->boot == BOOT_READY &&
-           p->self != VSR_INDEX_NONE &&
+           p->self != VSR_INDEX_NONE && !v->previous_history.frozen &&
            p->epoch.phase != VSR_EPOCH_TRANSFERRING && !p->hard_dirty &&
            p->safe_sequence >= p->hard_sequence;
 }
@@ -1112,9 +1162,19 @@ static bool limit_route(struct vsr *v, struct vsr_route *r)
     }
 }
 
+static bool rebasing(const struct vsr *v)
+{
+    const struct vsr_protocol *p = vsr_protocol_const(v);
+    return v->previous_history.frozen ||
+           VSR_VIEW_RESTART(v->status.view) >
+               VSR_VIEW_RESTART(p->last_normal_view);
+}
+
 static bool decide_route(struct vsr *v, struct vsr_route *r)
 {
     struct vsr_protocol *p = vsr_protocol(v);
+    if (rebasing(v))
+        return false;
     if (r->history_generation != p->history_generation) {
         refresh_route(v, r);
         return true;
@@ -1253,6 +1313,15 @@ static bool routes_poll(struct vsr *v)
         p->route_cursor =
             i + 1 == v->options.limits.pending_requests ? 0 : i + 1;
         struct vsr_route *r = &p->routes[i];
+        /* The later view must not answer from the old client table or suffix,
+         * nor from the rebuilt application before its history is installed.
+         * Release the route rather than pin input needed for state transfer. */
+        if (rebasing(v) && r->state != VSR_ROUTE_FREE &&
+            r->state != VSR_ROUTE_CLIENT_LOADING &&
+            r->state != VSR_ROUTE_REQUEST_LOADING) {
+            refresh_route(v, r);
+            route_reply(r, VSR_REPLY_BUSY);
+        }
         switch (r->state) {
         case VSR_ROUTE_CLIENT:
             if (load_route(v, r, VSR_LOAD_CLIENT))
@@ -1570,7 +1639,7 @@ static int normal_message(struct vsr *v, const struct vsr_message *m,
     struct vsr_protocol *p = vsr_protocol(v);
     if (!vsr_id_equal(m->cluster, v->options.cluster) ||
         m->epoch != v->status.epoch || m->view != v->status.view ||
-        v->status.state != VSR_STATE_NORMAL)
+        v->status.state != VSR_STATE_NORMAL || v->previous_history.frozen)
         return VSR_OK;
     uint32_t sender = vsr_member_index(&p->current, m->from);
     if (sender == VSR_INDEX_NONE || sender == p->self)
@@ -1796,7 +1865,7 @@ static void route_load_complete(struct vsr *v, struct vsr_operation *op,
     /* Immutable reads can finish after log selection or snapshot restoration.
      * Their former request index remains valid for that storage revision, but
      * it cannot repopulate the current client cache or decide a new proposal. */
-    if (r->history_generation != p->history_generation) {
+    if (r->history_generation != p->history_generation || rebasing(v)) {
         refresh_route(v, r);
         return;
     }
@@ -2186,7 +2255,8 @@ bool vsr_protocol_poll(struct vsr *v)
     if (commit_poll(v))
         return true;
     bool boundary = false;
-    if (p->notified_commit < p->stable_commit) {
+    if (p->rebase_sequence == 0 && p->notified_commit < p->stable_commit &&
+        vsr_transition_notifies(v)) {
         uint64_t next = p->notified_commit + 1;
         if (next < p->readable_begin) {
             /* A checkpoint already covers the compacted prefix: a TRIM

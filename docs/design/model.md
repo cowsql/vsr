@@ -48,8 +48,9 @@ A configuration has `n >= 2f + 1` members and quorum size `n - f`. At least
 `f + 1` are full replicas; witnesses never lead or execute commands. Membership
 is sorted by strictly increasing, nonzero, stable ID and holds at most
 `VSR_MAX_MEMBERS` entries. View `v` selects full replica `v % full_count` in that
-order. Views restart at zero in each epoch; operation positions start at one
-and never reset. A one-member, zero-fault configuration is valid and tolerates
+order. The view count starts at zero in each epoch within its restart
+number. Operation positions start at one; a later restart number can reuse
+positions that were lost. A one-member, zero-fault configuration is valid and tolerates
 no failure.
 
 ## Deterministic execution
@@ -81,9 +82,10 @@ Every quorum counts distinct members of one configuration. The local replica
 counts only after satisfying the same state and persistence requirements as a
 remote voter: an entry counts as prepared once the transaction holding it is
 readable under `VSR_REPLICATED`, and once it is synchronized under
-`VSR_DURABLE`. A commit number takes effect, and appears in
-`vsr_status.committed`, only once the hard state recording it meets the same
-requirement. Witnesses vote but never supply application results.
+`VSR_DURABLE`. A commit number takes effect only once the hard state recording it meets
+the same requirement. During a live join to a later number,
+`vsr_status.committed` continues to show the old history's position until the
+later history is safely installed. Witnesses vote but never supply application results.
 
 View change selects a log by its last normal view, then its last operation,
 then the lower replica ID, and preserves the greatest known committed prefix.
@@ -91,9 +93,10 @@ Bounded log offers are metadata about complete histories: missing ranges must
 be fetched before the selected state can be used. An offer left idle for
 `transfer_timeout_ns` is released; a fetch naming an offer its server no longer
 retains is answered `STATE_UNAVAILABLE`, and the requester starts its
-selection again rather than substitute unrelated current data. Committed
-entries cannot be truncated or overwritten: a transfer that meets a committed
-entry differing from its own fences the replica. A divergent uncommitted
+selection again rather than substitute unrelated current data. Within one
+restart number a transfer that meets a differing committed entry fences the
+replica. A [join to a later number](../protocol-restart.md#members-that-join-a-later-number)
+first RESTOREs a base before comparing and replacing the suffix. A divergent uncommitted
 suffix is replaced in one truncate-and-append transaction, and a request whose
 proposal it discards is answered `NOT_PRIMARY`.
 
@@ -112,8 +115,9 @@ The stored debt distinguishes a replicated-mode restart of an intact store
 from a missing or set-aside store; reopening a surviving store preserves any
 outstanding debt.
 
-A recovering replica contributes no vote to its own recovery: it needs
-responses from `n - f` other members. Missing durable storage under
+A recovering replica contributes no vote to its own recovery. Ordinary
+recovery needs responses from `n - f` other members; joining a later number
+can use the primary's offer alone under the restart protocol's conditions. Missing durable storage under
 `VSR_START_RECOVER` also requires quorum recovery, and the replica stays
 nonvoting until that recovery completes, also when it first has to wait for a
 group that names it. The io_uring host reports a damaged log as missing once

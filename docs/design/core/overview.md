@@ -207,8 +207,12 @@ no output left. `INPUT_BLOCKED` is set if an input was refused with
 `VSR_AGAIN`, `MORE` if output is still queued, and `OUTPUT_FULL` if it is
 and the array is full. The step then checks for STOPPED, brings the waiting
 flags up to date once more, and reports the restart number of the last
-normal view and its survived position. It sets `STATE_CHANGED` if anything
-called `vsr_changed` (a change of the waiting flags does) or if the state,
+normal view and its survived position. `vsr_get_status` projects the old
+`restart`, `survived`, `committed` and `applied` as a tuple while a foreign
+RESTORE and replay stage a new history. The working status still drives the
+protocol. The step compares public status snapshots before and after the
+work. It sets `STATE_CHANGED` if anything called `vsr_changed` (a change of
+the waiting flags does) or if the state,
 role, epoch, view, restart number, survived position, failure code or
 configuration phase differs from the copy.
 Last, it recomputes the deadline.

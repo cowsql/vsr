@@ -2,15 +2,18 @@
 
 Covers: nothing; [transition.md](transition.md) covers the module that installs histories and links this doc.
 Contract: `include/vsr.h`; docs/protocol-restart.md
-Tests: see “Tests that prove it” for the distinction between format checks and protocol tests.
+Tests: `tests/integration/restart_join.c`, `tests/regression/restart_join_base.c`
 
 ## Purpose
 
-This doc says how the core carries out docs/protocol-restart.md: the survey, the round and
-its outcome, how a member joins a later restart number, and which fences that relaxes. The
-protocol's rules and why they are safe are there and not repeated here.
+This doc describes screening and installation when a replica joins an existing later
+restart number. The survey, restart round and mandatory replicated-mode flushes below
+are design only: they do not yet run. The [protocol contract](../../protocol-restart.md)
+gives the rules and their safety argument.
 
 ## Invariants
+
+Invariants 1–4 describe the inactive round. Invariants 5–8 apply to joining.
 
 1. **No round without need.** No ballot is sent before a survey's answers meet the
    contract's conditions. At most `f` recovering members never cause one.
@@ -20,12 +23,15 @@ protocol's rules and why they are safe are there and not repeated here.
    makes one offer, which stays retained while it holds.
 4. **A decision rests on one moment.** The leader counts an answer to its last question only
    if the answer names the hold that it knew for that member before it asked.
-5. **The last normal view names the history.** Its restart number is that of the history
-   that the replica holds, also while its view is already of a later one. Only the NORMAL
-   record at the end of an installation raises it.
+5. **The last normal view names the reported history.** A hint may raise `view` first.
+   A live RESTORE and replay change working state, not the public history tuple. The
+   tuple switches only when the installation record is safe: NORMAL for a member,
+   with INSTALLED during a handoff, or nonvoting for a learner.
 6. **The commitment goes back in one place.** That is a RESTORE in a transaction whose hard
    state has a view of a later restart number than its last normal view.
-7. **No vote in a number before its NORMAL record is durable** (decisions/few-records-are-flushed).
+7. **No vote in a later number before its installation record is safe.** The current storage
+   policy requires durability under `VSR_DURABLE` and readability under `VSR_REPLICATED`.
+   The restart-specific flushes in decisions/few-records-are-flushed are not active.
 8. **Votes, offers, answers and advertisements of one restart number never count in
    another.**
 
@@ -45,29 +51,29 @@ record carries all five
 | `partial` | the log above the commitment hasn't been compared with the history that its base belongs to |
 | `recovery_owed` | why a quorum recovery is owed: not at all, for a restart, or for a lost store |
 
-A log offer carries `survived`, `origin` and `partial` too. Carrying these fields does
-not install a history. The installation described under “Joining a later number” must
-take the report from the offer, set `partial` with a RESTORE that leaves entries above
-its base, and clear it with the NORMAL record.
-
-A restart in which nothing was known to be committed since the last one, so that the
-survived position is the old one, keeps the old `origin`. Otherwise `origin` is the restart
-number of the winner's last normal view.
+A log offer carries `survived`, `origin` and `partial` too. A foreign RESTORE marks
+any retained suffix `partial`. It keeps the old report on disk if `survived` fits at
+or below the base, otherwise clears both report fields so a later truncation cannot
+leave an out-of-range report. The live public `survived` does not change then. The
+installation record takes the report from the selected offer and clears `partial`.
 
 ### Screening by restart number
 
-This comes after the check of the cluster and before every other one, in the epoch module
-and in the transition module alike. A checkpoint's advertisement, which is taken in any view
-of an epoch, is screened too, and coverage starts over with each number.
+The epoch and transition modules screen the message's number against the local view's
+number after checking the cluster, before using it as epoch or view evidence. A later
+hint is not an accepted vote or offer. Sender, nonce, revision and compatibility checks
+still apply to the requested work. CHECKPOINT and EPOCH_STARTED count within a restart
+number, regardless of its view count.
 
 | The message's number | What happens |
 | --- | --- |
-| earlier than the replica's | dropped, but for a RECOVERY, a fetch, a RESTART_CALL, and what an older epoch is answered with NEW_EPOCH for |
-| the same | the rules of epoch and view, as always |
-| later, from a member of either group or of the seed | the replica joins: a member becomes RECOVERING, a learner asks for a history of that number, a later epoch's descriptor is taken as always |
-| later, in an earlier epoch than the replica's | dropped (docs/protocol-restart.md "What this does not cover") |
+| earlier than the replica's | drop except RECOVERY, GET_STATE, GET_LOG and START_EPOCH of an older epoch; answer eligible requests without counting earlier coverage or serving an earlier-number revision |
+| the same | the usual epoch and view rules |
+| later, same epoch, known current/previous/seed peer | fence the view and restart recovery, warm-up, or the epoch transfer already in progress |
+| later, later epoch | a valid descriptor from a current or seed peer takes the later epoch path; it cannot use the old commitment to skip the fence or transfer |
+| later, in an earlier epoch than the replica's | drop (docs/protocol-restart.md "What this does not cover") |
 
-### Survey and round
+### Survey and round (inactive design)
 
 Each member has at most one survey or one round of its own, and holds for at most one
 leader. A leader holds for itself.
@@ -94,26 +100,44 @@ RECOVERING one begins its recovery anew.
 The leader selects its own offer, as the primary of a view does, or a witness's, from which
 it fetches what its own log lacks. The target rebuilds the application if the leader was
 recovering. A witness's history that can't be installed is passed over for the leader's own,
-without another question.
+without another question. The round would keep the previous report and `origin` if nothing
+was known committed since it; otherwise `origin` would name the winning history's number.
 
 ### Joining a later number
 
-A selected offer whose last normal view is of a later restart number than the replica's own
-marks its target as *foreign*. This holds for each goal: a recovery, an epoch transfer, a
-warm-up. A foreign target always rebuilds, and its snapshot phase chooses the base:
+A selected offer whose last normal view is of a later number than the replica's own marks
+its target *foreign*. This holds for recovery, epoch transfer and warm-up. A foreign target
+always rebuilds, and its snapshot phase chooses the base:
 
-1. The replica's own checkpoint, if the offer vouches for it. With the offer's checkpoint at
-   or past the replica's own one, the replica's log must hold the entry that the offer's
-   closes with. With an older one or none, the offer's log must hold the entry that the
-   replica's closes with, which takes a fetch of that one entry.
-2. The offer's checkpoint, fetched if it isn't held.
-3. None, when the offer has none.
+1. The replica's own checkpoint, if its op is at or below the selected commitment, it is
+   usable in the target role, and the offer vouches for it. Equal checkpoint ops must
+   close with the same entry name (epoch, view, op). For a newer donor checkpoint, look
+   up its closing entry in the local retained log. For an older or absent donor checkpoint,
+   fetch the local checkpoint's closing op from the donor's retained log and compare names.
+2. The offer's checkpoint, fetched and synced if needed for a full replica. A witness
+   restores only the anchor.
+3. The empty state, if neither checkpoint is chosen.
 
-The RESTORE of the base comes first even if it is the checkpoint that the store already has,
-since it also replaces the client table. With it the replica's commitment, what it knows as
-applied, the stored clients and the floor of the selection become the base's. Fetch, compare,
-append, replay and normal then run as for any target. A RESTORE that leaves entries above its
-base marks them partial.
+The RESTORE of the base comes first even if it is the checkpoint the store already has,
+so that the client table is also replaced. The transaction contains only RESTORE and
+HARD_STATE. It resets working commitment and the stored-client frontier to the base; a
+full replica INSTALLs that base, including genesis when empty. RESTORE keeps the suffix
+if there is no gap after the base and marks any retained suffix partial.
+
+`TARGET_PREFIX` probes the last op in the retained overlap. If it differs, the target bisects
+to find the first difference; matching `(epoch, view, op)` proves the prefix through that op.
+Each probe fetches one entry from the selected revision with a fresh nonce and matches a
+cached or loaded local entry name. A newer donor anchor matched before RESTORE vouches for
+entries up to that anchor, which the donor cannot resend. Ordinary chunk fetch, comparison
+and append continue from the first unmatched op; entries past the donor end are truncated.
+`STATE_UNAVAILABLE` for a probe or exhaustion of its retries restarts selection; a failed
+adoption also restarts it. A refused SEND does not consume a retry.
+
+The safe installation record publishes the offer's report and advances the last normal view
+only after the selected log, application (if full) and client results are ready. Voting and
+executed replies do not run while the public tuple is frozen. A more recent hint or descriptor
+cannot interrupt a foreign installation record already in flight; it can be learned again
+when that record is safe.
 
 ### Fences that a later number relaxes
 
@@ -124,25 +148,39 @@ of a later number, this changes:
 | --- | --- | --- |
 | the committed floor of a selection covers the replica's own commitment | `raise_floor`, `select_best`, `receive_discovery` | the floor is what the later number has said alone |
 | a chunk's entry that differs at or below the commitment fails the replica | `compare_chunk`, `append_chunk` | the commitment is the base's, so none lies there |
-| the commitment never goes back | `advance_transactions`; the stores | it does with the base's RESTORE |
+| the working commitment never goes back | `advance_transactions`; the stores | only the base's RESTORE can lower it; public commitment and applied stay frozen with the old report until safe installation |
+| a recovered boundary cannot exceed local commitment outside TRANSFERRING | `vsr_validate_recovered` | RECOVERING with `view` in a later number than `last_normal_view` may be below the boundary even in STEADY; wire offers still have to cover it |
 | a checkpoint that the application has passed isn't installed; the replica's own checkpoint and log need no check | `snapshot_phase`, `keeps_history`, `application_ahead` | the application goes back to the base, and the base is vouched for first |
 | a warmed learner starts past its commitment | `snapshot_phase` | it starts past the base |
 | a fetch cursor past the selected end fails the replica | `snapshot_phase` | can't happen: a base past the end isn't vouched for |
-| a recovery needs `q` answers | `recovery_poll` | the primary's alone, under the contract's conditions |
+| a recovery needs `q` answers and a witness needs extra full-member responses through the checkpoint | `recovery_poll`, `prefix_held` | an eligible later primary alone suffices under the stored-promise and store-loss conditions; no extra witness prefix wait |
+| an offer must reach a promoted witness's old log | `offer_reaches` | prove or replace the foreign base instead, discarding the old suffix if there is a gap |
 | an answer or an offer from below the last normal view or the view isn't taken | `receive_recovery_response`, `receive_discovery` | views of a later number are higher anyway; one of an earlier number is never taken |
 | no recovery completes under an undecided RECONFIGURE | `proposed_boundary` | one that joined does |
 | a later epoch's boundary below the commitment fails the replica; one at or below it needs no transfer | `vsr_epochs_event` | the replica goes through the fence of its old epoch and a transfer |
-| a promise of coverage, or of having installed an epoch, counts for good | `vsr_checkpoint_event`, `vsr_epochs_event` | counts only in its number |
+| an eligible settled store makes an offer | `offer_current`, fetch server | no new local offer while view and last normal view name different numbers, and no response serving an old-number revision under the later number |
+| completed client state can answer a route | `routes_poll`, `route_load_complete` | pending routes get BUSY rather than an executed reply from either the old table or a staged rebuild |
+| safe commitment is notified to modules in order | `advance_transactions`, `vsr_transition_notifies` | notification resets to the base and pauses until replay or room relief can use a proven prefix |
+| coverage and epoch-installed promises count across view changes | `coverage_ready`, `vsr_checkpoint_event`, `vsr_epochs_event` | reset on number changes; checkpoint coverage is neither advertised nor counted while awaiting the later history |
 | PUBLISH of an older checkpoint is corrupt | H5, the memory oracle | unchanged: going back is a RESTORE |
 
 Both stores accept a RESTORE below the beginning of the log. When the log does not
 continue the new base, the RESTORE discards it. See [Indexed storage](../../vsr-api.md#indexed-storage).
 
-`docs/design/harnesses.md` H5, H9, H10, S3, W2 and W3 are the same fences in the tests: each
-compares histories within one restart number, and across a restart through the survived
-position.
+[The harness oracles](../harnesses.md) track the staged history from RESTORE, and check
+reported histories against each other through the survived position. S3 still does not
+permit a decrease in public commitment under the same number in a live incarnation.
 
-### Handoff and restart
+### Restart during installation
+
+Before a RESTORE reaches the recovered prefix, there is no new base on disk. A prefix
+that includes RESTORE or any following suffix or replay writes, but not the installation
+record, still names the old last normal number. Boot retains the recovered anchor without
+starting the core's local INSTALL for it; it reselects an eligible later offer before using
+that history. If the installation record survives, boot sees the later history and its
+report and follows the ordinary boot rules. The live status projection is not persisted.
+
+### Replicated handoff and restart (inactive design)
 
 - The debt of a restart ends when the replica enters another epoch than the one its store
   named, and is never taken on by a learner, by a replica that the current group doesn't
@@ -165,21 +203,35 @@ position.
 
 ## Failure handling
 
-- A lost call or answer is covered by the call's repetition.
-- A refused STORE or SEND leaves the step undone, and the next poll tries it again.
-- A leader whose installation fails for good, such as by its own FETCH of a checkpoint it
-  lacks, gives up after `view_timeout_ns` without progress, like the primary of a view. The
-  next round uses a higher number.
-- No restart number left: `VSR_FAILURE_EXHAUSTED`.
+A refused STORE or SEND leaves the installation step undone for a later poll.
+
+In the inactive round, calls repeat to cover a lost call or answer. A leader
+whose checkpoint FETCH fails for good gives up after `view_timeout_ns`
+without progress. The next round uses a higher number; exhaustion latches
+`VSR_FAILURE_EXHAUSTED`.
 
 ## Tests that prove it
 
 `tests/unit/codec.c` pins the restart message layouts; `tests/unit/validate.c` checks
 messages, orders and hard state. `tests/unit/memory.c` checks stored restart fields and
 `tests/unit/store.c` recovers them from disk. `epoch_restart_number` in
-`tests/integration/epochs.c` checks epoch entry with a restart number in the descriptor's
-message. These tests establish what can be stored and exchanged. They do not exercise a
-round, installation of a later number or recovery of a whole group.
+`tests/integration/epochs.c` checks epoch entry and refusal of a later descriptor from
+an earlier number.
+
+`tests/integration/restart_join.c` seeds a later NORMAL history without running a restart
+round. It exercises intact and missing stores, promise and quorum conditions, a live view
+change, a witness, a learner, same/lower-boundary epoch transfers, an undecided RECONFIGURE,
+and stale traffic including checkpoint and epoch promises. It checks convergence and that
+an old executed result does not survive in the rebuilt history. The witness, learner,
+cross-epoch transfer and same-epoch rollback below a boundary each restart after RESTORE.
+
+`tests/regression/restart_join_base.c` covers equal, older, newer and unproved anchors,
+a donor image and an empty base. It checks the RESTORE, retained suffix and lost client
+records against seeded histories, samples the public tuple throughout installation, and
+repeats the first schedule, crashing for each join STORE in turn: before the STORE,
+with the readable STORE kept but before SYNC, and after SYNC. A refused checkpoint proof
+must retry selection and then keep the vouched-for image. These tests exercise
+joining, not the survey, a whole-group outage or mandatory replicated flushes.
 
 ## Known limits
 

@@ -110,8 +110,8 @@ struct vsr_protocol {
     uint64_t sync_completed;
     /* log_begin describes the safe revision that offers name; readable_begin
      * describes stored_sequence, which every LOG, CLIENT and REQUEST load
-     * names. A TRIM or RESTORE is readable before it is safe, so
-     * readable_begin >= log_begin always. */
+     * names. readable_begin >= log_begin except while a foreign RESTORE has
+     * rewound the readable log and its publication is still pending. */
     uint64_t log_begin;
     uint64_t readable_begin;
     uint64_t log_end;
@@ -137,6 +137,7 @@ struct vsr_protocol {
     uint64_t survived;
     uint32_t origin;
     uint32_t partial;
+    uint64_t rebase_sequence; /* Foreign RESTORE until its base is published. */
     /* The last hard state issued, by whichever module, or the recovered one;
      * its epoch is a copy, NULL before the first. The status can't tell: a
      * recovery stores NORMAL while it is still RECOVERING. */
@@ -237,6 +238,13 @@ void vsr_protocol_hard(struct vsr *v, struct vsr_hard_state *hard);
 void vsr_protocol_configuration(struct vsr *v, const struct vsr_epoch *epoch);
 /* Invalidate client indexes and in-flight route reads after history rebasing. */
 void vsr_protocol_history_changed(struct vsr *v);
+/* Called after the foreign RESTORE is issued. Its hard state continues from
+ * this point, and the working commitment moves once the transaction is safe. */
+void vsr_protocol_rebase_begin(struct vsr *v, uint64_t sequence, uint64_t end,
+                               const struct vsr_hard_state *hard);
+/* Expose the working history after adoption of the safe installed record.
+ * NORMAL does this itself; a completed learner or handoff may call it too. */
+void vsr_protocol_history_installed(struct vsr *v);
 struct vsr_log_slot *vsr_protocol_log_find(const struct vsr *v, uint64_t op);
 bool vsr_protocol_log_put(struct vsr *v, const struct vsr_entry *entry,
                           uint32_t lease, uint64_t sequence);

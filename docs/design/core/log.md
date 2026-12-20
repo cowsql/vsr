@@ -37,7 +37,7 @@ The frontiers are log positions:
 | `desired_commit` | commitment known locally, to be persisted |
 | `stable_commit` | commitment of the latest safe HARD_STATE |
 | `notified_commit` | last entry announced to the extension modules |
-| `applied` (status) | last entry applied |
+| working `applied` | last entry applied to the working history |
 
 `vsr_protocol_log_put` caches an entry with a lease it retains and the
 sequence it is given. Offered an entry equal to the one cached for its op,
@@ -47,6 +47,11 @@ loaded or installed, sets `proposed_boundary` to its op.
 `vsr_protocol_log_clear` resets `proposed_boundary` when it drops the
 boundary's op, and so does the checkpoint module when a RESTORE or a TRIM
 drops the prefix that held it.
+
+A foreign RESTORE can reset the log and commitment frontiers. During that
+join, `vsr_get_status` still reports the old commitment and applied position
+with the old restart number and survived position; the working frontiers
+drive operations and replay.
 
 A cached entry leaves its slot in five ways: another entry takes the slot
 once this one is stored (invariant 2 of [replication.md](replication.md)),
@@ -64,8 +69,9 @@ evicted entry returns through a log load
 `batch_entries` entries and at most `message_bytes` (or the available payload
 bytes, if fewer). It refuses while another log load is outstanding, when
 fewer than `command_bytes` are available, and when the range is empty,
-starts below `readable_begin` or starts at or beyond `written_end`; it does
-not shorten `end` to `written_end`, so each caller bounds it (by
+starts below `readable_begin` or at or beyond `written_end`. It also refuses
+while a foreign RESTORE awaits safe publication. It does not shorten `end`
+to `written_end`, so each caller bounds it (by
 `stable_end` or `stable_commit + 1`). It shortens the range at the first
 entry whose slot holds a different, unstored entry, and refuses if that is
 the first. Loaded entries enter the cache in order, marked with the load's
@@ -114,6 +120,16 @@ transaction therefore states the log end it leaves, including one that
 appends nothing. A `store_poll` transaction without HARD_STATE records
 commitment 0, which raises nothing.
 
+A foreign RESTORE is the exception to the increasing position frontiers.
+On issue, `vsr_protocol_rebase_begin` records its sequence, freezes the live
+status tuple, sets the issued end and desired commitment, and invalidates
+the old client caches. At the readable frontier that transaction replaces
+`readable_begin` even if it is lower. At the safe frontier it resets
+`stable_commit`, `notified_commit` and `clients_stored` to the base. The
+checkpoint module reconciles `log_begin` and the log cache before reading
+resumes. Full replicas then INSTALL and replay; these working frontiers are
+reported as the new history only once its installation record is safe.
+
 Under `VSR_DURABLE`, `sync_poll` keeps one SYNC outstanding through the
 highest issued sequence. Under `VSR_REPLICATED` no SYNC is issued and the
 stored prefix is the safe one.
@@ -137,7 +153,8 @@ and reach the status only once they are safe, and a record built from the status
 alone would undo them. So the modules that issue them add them to each record
 until then: `vsr_transition_issued` a transfer's NORMAL and the end of a quorum
 recovery, `vsr_epochs_issued` the phase of an epoch, with the role or the state
-that comes with it
+that comes with it, and `vsr_checkpoint_issued` the role of an in-flight
+foreign RESTORE
 ([decisions/hard-state-continues-the-last](../decisions/hard-state-continues-the-last.md)).
 Any module
 that changes one of these sets `hard_dirty`; `store_poll` writes the record,

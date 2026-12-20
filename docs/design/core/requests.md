@@ -79,7 +79,12 @@ the route's own request. A RETRY sends the route back to the state that
 issued the load. A REQUEST load returning the route's own request with
 different contents replies INVALID while the route holds its request.
 
-While a RESTORE is emitted but not yet safe (`restore_pending`), no route
+During a later-number join, routes cannot answer from the old completed
+table or from staged replay. Pending routes that are not loading release
+those results and reply BUSY; a finishing load is revalidated rather than
+used to execute a request or return its result.
+
+While an ordinary RESTORE is emitted but not yet safe (`restore_pending`), no route
 issues a CLIENT or REQUEST load, and a route in REPLY holds an executed
 reply. The restored client base is readable once the RESTORE is stored, but
 its records may lie above the commitment until the RESTORE is safe. Its

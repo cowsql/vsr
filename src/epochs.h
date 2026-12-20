@@ -20,6 +20,8 @@ void vsr_epochs_recovered(struct vsr *v);
 void vsr_epochs_discovered(struct vsr *v);
 void vsr_epochs_normal(struct vsr *v);
 /* A later epoch's descriptor waits for the old epoch's fence. */
+void vsr_epochs_restart_changed(struct vsr *v);
+bool vsr_epochs_publishing_history(const struct vsr *v);
 bool vsr_epochs_waiting(const struct vsr *v);
 /* A STEADY record is issued, and memory doesn't have the role it settles. */
 bool vsr_epochs_settling(const struct vsr *v);

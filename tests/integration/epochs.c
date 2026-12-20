@@ -518,7 +518,14 @@ static void epoch_restart_number(uint32_t reported)
     CHECK(mem_node_event(node, &event).consumed == 1);
     run(cluster);
     vsr_get_status(mem_node_core(node), &s);
-    const uint64_t expected = VSR_VIEW_FIRST(reported > 2 ? reported : 2);
+    if (reported < 2) {
+        /* A later epoch advertised by an earlier restart cannot retire us. */
+        CHECK(s.state == VSR_STATE_NORMAL && s.epoch == 0);
+        CHECK(s.view == hard.view && s.restart == 2);
+        mem_cluster_destroy(cluster);
+        return;
+    }
+    const uint64_t expected = VSR_VIEW_FIRST(reported);
     CHECK(s.state == VSR_STATE_RETIRED && s.epoch == 2 && s.view == expected);
     CHECK(s.restart == 2);
     saved = mem_store_recovered(store, mem_store_durable(store));

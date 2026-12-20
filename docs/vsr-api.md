@@ -83,8 +83,8 @@ A replica that may have voted in any group restarts with `RECOVER`, whatever
 its seed, and never with `JOIN`. `JOIN` states that the replica never voted.
 The core believes it, and a false `JOIN` can lose a write that a client was told
 is OK. `RECOVER` without durable state states nothing, so the replica owes a
-quorum recovery: in the first group that names it and has `f > 0`, it votes only
-after `q` other members have answered it. Without durable state means an empty
+quorum recovery: in the first group that names it and has `f > 0`, it ordinarily votes only
+after `q` other members have answered it. See the [later-number exception](protocol-restart.md#members-that-join-a-later-number). Without durable state means an empty
 store, or any store under `VSR_REPLICATED`. The hard state's `recovery_owed`
 carries the debt across restarts: `VSR_OWED_STORE` for a missing or set-aside
 store, `VSR_OWED_RESTART` for an intact replicated-mode restart, and
@@ -220,11 +220,23 @@ io_uring host queues it as a caller CORE event, like READ, and refuses it
 after STOP. The core consumes a valid order in the states that take READ,
 releases its lease normally, and takes no restart action.
 
-`vsr_status.restart` is `VSR_VIEW_RESTART(last_normal_view)`, not the number
-of an in-progress view. `vsr_status.survived` is the survived position from
-the history's restart report, zero before any restart. `VSR_WAITING_OPERATOR`
-is defined for a recovering group that needs an operator order, but the core
-does not set it.
+`vsr_status.restart` names the history of the last normal view, not the
+number of an in-progress view. `vsr_status.survived` is that history's
+survived position, zero before any restart. During a live join to a later
+number, `restart`, `survived`, `committed` and `applied` continue to report
+the old history until the new installation record is safe under the storage
+policy. They then switch together; `committed` and `applied` may go back
+at that switch, not under the old number. The new record is NORMAL for a
+member (with phase INSTALLED when completing a handoff), or nonvoting for a
+learner. `view` and state can change before that switch.
+
+The host must follow the operations it receives, not infer working progress
+from these status fields. A RESTORE can reset working storage and the
+client table to a lower base; SNAPSHOT_INSTALL can reset the working
+application to that base, before the new number is public. APPLY then follows
+the installed base. After a crash the core starts from the recovered revision,
+not the previous process's public tuple. `VSR_WAITING_OPERATOR` is defined for
+a group that needs an operator order; the core does not set it.
 
 Supply `TIME` regularly, including under sustained traffic. Its ID is monotonic
 nanoseconds in one local clock domain, below `UINT64_MAX`; values may repeat,
@@ -308,7 +320,10 @@ older histories are known to survive: `survived < log_end` in the resulting
 revision and `origin < VSR_VIEW_RESTART(last_normal_view)`, except that both
 report fields are zero before any group restart. `partial` is 0 or 1; when
 set, the suffix above commitment has not been compared with the history of
-the installed base.
+the installed base. A foreign RESTORE keeps the old report on disk only if
+its survived position fits at or below the new base; otherwise it clears
+both report fields. The new installation record copies the selected report
+and clears `partial`.
 
 Maintain an index from client ID to its latest retained log entry. APPEND,
 TRUNCATE, RESTORE, and TRIM update that index atomically with the log. Completed

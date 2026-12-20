@@ -22,9 +22,10 @@ at least `f + 1` full members; the core rejects any other as an invalid input.
 Preparation requires `q` votes including the primary. View change requires `q`
 START_VIEW_CHANGE senders before DO_VIEW_CHANGE, then `q` DO_VIEW_CHANGE offers
 at the designated primary, including its own, all in one of its voting rounds
-("Preparation and view change"). Recovery requires `q` responses
-from other members, including the primary of the highest reported view. Read
-confirmation requires `q` voters including the primary. Handoff readiness
+("Preparation and view change"). Ordinary recovery requires `q` responses
+from other members, including the primary of the highest reported view.
+Joining a later restart number can use the [primary-only exception](protocol-restart.md#members-that-join-a-later-number).
+Read confirmation requires `q` voters including the primary. Handoff readiness
 requires both `q` new members and `f + 1` new full members with recoverable state.
 
 The adapter authenticates cluster and sender identity before submitting a
@@ -39,9 +40,10 @@ round before using a message. Wrong-cluster, unauthorized-for-this-round, stale,
 and unsolicited messages cannot advance protocol state. Structurally invalid
 events return an API error without consumption; well-formed inapplicable
 messages are consumed and ignored or answered with current epoch information.
-Duplicate senders count once. A conflicting peer message cannot overwrite a
-committed entry; irreconcilable authoritative histories fence the replica with
-`VSR_FAILURE_INVARIANT`.
+Duplicate senders count once. Within one restart number, a conflicting peer
+message cannot overwrite a committed entry; irreconcilable authoritative
+histories fence the replica with `VSR_FAILURE_INVARIANT`. Joining a later
+number uses a [separate installation path](protocol-restart.md#members-that-join-a-later-number).
 
 A 64-bit view has a 24-bit restart number above its 40-bit count.
 `VSR_VIEW_RESTART(view)` extracts the number, and `VSR_VIEW_FIRST(number)`
@@ -56,9 +58,10 @@ record grants no vote. A durable restart resumes a TRANSITIONING record as an
 unfinished installation and a member's RECOVERING one as quorum recovery in
 the recorded epoch. A RETIRED record may hold such a descriptor too: a member that
 the later epoch left out needs none of its history ("Epoch handoff and
-witnesses"). Only these explicit nonvoting combinations permit the local
-history to lag the known epoch boundary; log offers always describe an
-actually available complete history. Epoch discovery can skip obsolete
+witnesses"). A nonvoting RECOVERING record whose view is in a later restart
+number than its last normal view may also lag the known boundary, even in a
+STEADY epoch: a RESTORE may have put its working commitment at an earlier
+base. Log offers always describe an actually available complete history. Epoch discovery can skip obsolete
 configurations using authenticated committed state, but membership hints alone
 never establish recovery or voting readiness.
 
@@ -157,11 +160,10 @@ the current primary.
 
 ## Restart and persistence
 
-The core does not start a whole-group restart or allocate a new restart
-number. It carries the restart metadata in views, hard states and offers, and
-admits valid RESTART_CALL and RESTART_ANSWER messages without acting on them.
-The [whole-group restart design](protocol-restart.md) describes the round
-and the behavior for joining a later number, not current recovery guarantees.
+The core screens traffic by restart number and can [join an installed later
+history](protocol-restart.md#members-that-join-a-later-number). It does not
+start a whole-group restart or allocate a restart number, and admits valid
+RESTART_CALL and RESTART_ANSWER messages without running the restart round.
 
 A durable restart restores the complete acknowledged storage prefix, including
 identity, view fences, last normal view, commitment, and epoch metadata. Recovery
@@ -174,8 +176,8 @@ replica, or durability, one that the adapter refuses as written under other
 options, or any store found by a NEW or JOIN start, fences the instance with
 `VSR_FAILURE_IDENTITY`; recovered state that is well-formed but
 inconsistent (bounds, a NORMAL record whose last normal view differs from its
-view, a boundary beyond commitment outside a transferring record) fences it
-with `VSR_FAILURE_STORAGE`. Rolling a store back behind acknowledged durability
+view, or a boundary beyond commitment outside the nonvoting cases described
+under "Authority and quorums") fences it with `VSR_FAILURE_STORAGE`. Rolling a store back behind acknowledged durability
 is outside the storage contract. A damaged store counts as a lost one once the
 adapter has taken it out of use: the member owes the quorum recovery below, and
 counts against `f` until it completes. A replica in neither group of its
@@ -215,28 +217,34 @@ plausible local checkpoint exists; a retained removal tombstone remains RETIRED.
 A recovering replica does not vote, lead, acknowledge reads, answer recovery
 requests, or offer its history for discovery: its view and last normal view
 are unvalidated pre-crash metadata, and a discovery offer would let a peer
-install them as a NORMAL history. It still serves range fetches of a revision
-it published before recovering, whose metadata and contents are fixed.
+install them as a NORMAL history. It can still serve range fetches of retained
+revisions it published before recovering in the same restart number, whose
+metadata and contents are fixed.
 Recovery responses come only from NORMAL current members and echo a fresh
 nonce. A member answers an authenticated learner too, which gives it no vote.
 Non-primary responses have `state=NULL`, and their `number` is the last op the
 sender has stored; the highest-view primary supplies the authoritative complete log
-offer. Responses from different epochs are never combined. A newly learned view or
-epoch invalidates incompatible responses and restarts validation.
+offer. Responses from different views, epochs or restart numbers are never
+combined. A newly learned view, epoch or restart number invalidates
+incompatible responses and restarts validation.
 
-The view that a recovering member stored refuses no response: the member may
-have called that view alone, while its group stayed below. It recovers in the
-highest view that its run is told of, even one below the stored view, and takes
-a lower view only once it holds `q` responses from it. A response from below its
-last normal view doesn't count, since that view was established ("Messages from
-before a crash").
+Within the same restart number, a recovering member may accept responses
+from below its stored view: it may have called that view alone, while its
+group stayed below. It selects the highest view it was told of in that number
+and ordinarily needs `q` responses in that view, including the primary's.
+A response from below its last normal view doesn't count ("Messages from
+before a crash"), and a response from an earlier restart number doesn't
+count even if the current number is not yet installed. Joining a later
+number can use the [primary-only exception](protocol-restart.md#members-that-join-a-later-number).
 
 The recovering member installs the selected checkpoint/log and restores client
-and application state before participation. If its log holds the entry that the
-checkpoint closes with, it may rebuild from its own older checkpoint and log. A recovering would-be primary
-cannot recover from itself; peers must advance to another view. If `f=0`, an
-absent or replicated-mode store cannot obtain `n` responses from `n-1` peers,
-and the member stays RECOVERING.
+and application state before participation. Within one restart number, if its
+log holds the entry that the checkpoint closes with, it may rebuild from its
+own older checkpoint and log. When joining a later number it first proves
+that any local checkpoint it reuses belongs to the selected history. A
+recovering would-be primary cannot recover from itself; peers must advance
+to another view. If `f=0` and the ordinary quorum is required, an absent or
+replicated-mode store cannot recover: there are only `n-1` peers.
 Durable recovery with intact storage remains possible. A new cluster requires
 explicit NEW startup with a new cluster identity and common genesis state.
 

@@ -10,7 +10,6 @@
 #include "lib/check.h"
 #include "lib/history.h"
 #include "lib/memory_cluster.h"
-#include "protocol.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -97,6 +96,22 @@ static struct faulty_executor faulty_memory[IOW_NODES];
 static uint64_t cookie_counter = 1;
 static uint64_t lease_counter = 1;
 static uint64_t client_numbers[64];
+
+/* The I/O engine handles STORE itself. Observe its packed RESTORE boundary
+ * before consuming forwarded ops, and keep it even if a later hint changes
+ * the store's view before that history finishes installing. */
+struct iow_history_watch {
+    uint64_t restored;
+    uint32_t staged_restart;
+    uint32_t held_restart;
+};
+
+static struct iow_history_watch history_watches[IOW_NODES][IOW_REPLICAS];
+
+static struct iow_history_watch *history_watch(const struct iow_app *app)
+{
+    return &history_watches[app->node->index][app->index];
+}
 
 static void app_op(struct iow_node *n, const struct vsr_io_op *op);
 
@@ -1708,9 +1723,10 @@ static void history_copy(struct iow_history *a, struct iow_history *b,
     }
 }
 
-static struct iow_history *history_of(const struct iow_app *app)
+/* Observations need a table even before there is an installed report for
+ * their number. A staged hard state cannot establish the shared prefix. */
+static struct iow_history *history_number(struct vsr_id id, uint32_t restart)
 {
-    const struct vsr_id id = app->options.core.cluster;
     struct iow_histories *cluster = histories_find(id);
     if (cluster == NULL) {
         cluster = calloc(1, sizeof(*cluster));
@@ -1719,30 +1735,23 @@ static struct iow_history *history_of(const struct iow_app *app)
         cluster->next = iow.histories;
         iow.histories = cluster;
     }
-    struct vsr_status status;
-    vsr_io_replica_status(app->replica, &status, NULL);
-    /* Origin comes from the hard state for this number, not from the
-     * current view or number - 1. A STORE issued by this step can still
-     * be waiting to be packed by the engine. */
-    const struct vsr_hard_state *hard = &app->replica->store.hard;
-    if (VSR_VIEW_RESTART(hard->last_normal_view) != status.restart) {
-        hard = &vsr_protocol_const(app->replica->core)->hard_issued;
+    struct iow_history *history = history_find(cluster, restart);
+    if (history == NULL) {
+        history = calloc(1, sizeof(*history));
+        CHECK(history != NULL);
+        history->restart = restart;
+        history->next = cluster->numbers;
+        cluster->numbers = history;
     }
-    const uint32_t origin = status.restart == 0 ? 0 : hard->origin;
-    if (status.restart != 0) {
-        CHECK(VSR_VIEW_RESTART(hard->last_normal_view) == status.restart);
-        CHECK(hard->survived == status.survived);
-    }
-    if (!history_report_add(
-            &cluster->lineage,
-            (struct history_report){status.restart, origin, status.survived}))
-        return history_find(cluster, status.restart);
+    return history;
+}
 
-    struct iow_history *history = calloc(1, sizeof(*history));
-    CHECK(history != NULL);
-    history->restart = status.restart;
-    history->next = cluster->numbers;
-    cluster->numbers = history;
+static void history_report(struct vsr_id id, struct history_report report)
+{
+    (void)history_number(id, report.number);
+    struct iow_histories *cluster = histories_find(id);
+    if (!history_report_add(&cluster->lineage, report))
+        return;
     /* A first report may connect earlier observations made by isolated
      * replicas in either order. The shared relation includes transitive
      * links, so one pass fills all copies and detects all contradictions. */
@@ -1764,7 +1773,58 @@ static struct iow_history *history_of(const struct iow_app *app)
                 reply_agrees(cluster, a, b);
         }
     }
-    return history;
+}
+
+static void observe_history(const struct iow_app *app)
+{
+    if (!app->attached)
+        return;
+    struct iow_history_watch *watch = history_watch(app);
+    const struct vsr_io_store *store = &app->replica->store;
+    const struct vsr_hard_state *hard = &store->hard;
+    const uint32_t normal = VSR_VIEW_RESTART(hard->last_normal_view);
+    if (store->restored != watch->restored) {
+        const uint32_t view = VSR_VIEW_RESTART(hard->view);
+        watch->restored = store->restored;
+        watch->staged_restart =
+            watch->restored != 0 && view > normal ? view : 0;
+    }
+    struct vsr_status status;
+    vsr_io_replica_status(app->replica, &status, NULL);
+    const struct vsr_id id = app->options.core.cluster;
+    if (status.restart == 0) {
+        CHECK(status.survived == 0);
+        history_report(id, (struct history_report){0, 0, 0});
+    } else if (status.restart == normal && watch->staged_restart <= normal &&
+               VSR_VIEW_RESTART(hard->view) == normal && hard->partial == 0) {
+        /* An interrupted restore may have cleared an old report. After
+         * recovery the segment header can hide the RESTORE that did so. */
+        CHECK(status.survived == hard->survived);
+        history_report(
+            id, (struct history_report){normal, hard->origin, status.survived});
+    }
+}
+
+static uint32_t working_restart(const struct iow_app *app,
+                                const struct vsr_snapshot_task *opening_image)
+{
+    struct vsr_status status;
+    vsr_io_replica_status(app->replica, &status, NULL);
+    const struct iow_history_watch *watch = history_watch(app);
+    const struct vsr_io_store *store = &app->replica->store;
+    /* The engine may ask for the recovery image before giving the hard
+     * state to the core. Otherwise use the core's acknowledged frontier,
+     * not the possibly newer contents of the store's packing buffer. */
+    const uint64_t safe = opening_image ? opening_image->sequence
+                          : app->options.core.durability == VSR_DURABLE
+                              ? status.durable_sequence
+                              : status.stored_sequence;
+    const uint32_t normal = opening_image
+                                ? VSR_VIEW_RESTART(store->hard.last_normal_view)
+                                : status.restart;
+    return watch->staged_restart > normal && watch->restored <= safe
+               ? watch->staged_restart
+               : normal;
 }
 
 /* The request an entry executes, and the digest after it, agree wherever the
@@ -1837,13 +1897,13 @@ static uint64_t fold_entry(uint64_t digest, const struct vsr_entry *entry)
 }
 
 static void complete_apply(struct iow_app *app, uint64_t id,
-                           const struct vsr_apply *apply)
+                           const struct vsr_apply *apply, uint32_t restart)
 {
     struct iow_lease *slot = lease_take(app);
     const uint64_t limit = app->options.core.limits.result_bytes;
     const size_t capacity = limit < IOW_RESULT_MAX ? limit : IOW_RESULT_MAX;
 
-    struct iow_history *h = history_of(app);
+    struct iow_history *h = history_number(app->options.core.cluster, restart);
 
     application_history(app, h);
     CHECK(apply->batch.count <= 16);
@@ -1927,7 +1987,12 @@ static void reply_check(const struct iow_app *app,
     const struct vsr_value *value = &reply->result;
     if ((reply->flags & VSR_REPLY_EXECUTED) == 0)
         return;
-    const struct iow_history *h = history_of(app);
+    struct vsr_status status;
+    vsr_io_replica_status(app->replica, &status, NULL);
+    const uint32_t restart = VSR_VIEW_RESTART(reply->view);
+    CHECK(restart <= status.restart);
+    const struct iow_history *h =
+        history_number(app->options.core.cluster, restart);
     if (app->application == NULL)
         digest_check(app, h, reply);
 
@@ -2245,7 +2310,10 @@ static void app_install(struct iow_app *app, const struct vsr_op *op)
 
     CHECK(task != NULL);
     app->installs++;
-    struct iow_history *h = history_of(app);
+    const bool opening_image =
+        vsr_io_store_image_owns(&app->replica->store, op->id);
+    const uint32_t restart = working_restart(app, opening_image ? task : NULL);
+    struct iow_history *h = history_number(app->options.core.cluster, restart);
     if (task->checkpoint == NULL) {
         CHECK(task->op == 0);
         app->digest = 0;
@@ -2317,15 +2385,18 @@ static void app_core_op(struct iow_app *app, const struct vsr_op *op)
     const struct vsr_reply *reply;
 
     switch (op->type) {
-    case VSR_OP_APPLY:
+    case VSR_OP_APPLY: {
+        const uint32_t restart = working_restart(app, NULL);
         if (app->hold_apply) {
             CHECK(app->held_apply == 0);
             app->held_apply = op->id;
             app->held_data = op->data;
+            history_watch(app)->held_restart = restart;
             return;
         }
-        complete_apply(app, op->id, op->data);
+        complete_apply(app, op->id, op->data, restart);
         return;
+    }
     case VSR_OP_READ_READY:
         fence = op->data;
         app->read_ready++;
@@ -2763,7 +2834,6 @@ static void app_op(struct iow_node *n, const struct vsr_io_op *op)
         app = app_of(n, op->replica);
         CHECK(app != NULL);
         app->status = *(const struct vsr_status *)op->op.data;
-        (void)history_of(app);
         app->statuses++;
         if (app->status.state == VSR_STATE_STOPPED) {
             app->stopped_statuses++;
@@ -2905,6 +2975,7 @@ void iow_iterate(struct iow_node *n)
                    vsr_io_poll(n->io, now, ops, n->hold_ops != 0 ? 0 : capacity,
                                &k, &flags)) == VSR_OK);
         for (uint32_t r = 0; r < IOW_REPLICAS; ++r) {
+            observe_history(&n->apps[r]);
             recovery_check(&n->apps[r]);
         }
         for (uint32_t i = 0; i < k; ++i) {
@@ -3403,6 +3474,7 @@ struct iow_app *iow_attach_with(struct iow_node *n, uint32_t r)
     app->digest = 0;
     app->applied_op = 0;
     app->application_restart = 0;
+    *history_watch(app) = (struct iow_history_watch){0};
     app->commands = 0;
     app->check_history = true;
     /* A crash left a state at genesis. */
@@ -3488,7 +3560,7 @@ void iow_complete_held_apply(struct iow_app *app)
 
     CHECK(id != 0 && app->held_data != NULL);
     app->held_apply = 0;
-    complete_apply(app, id, app->held_data);
+    complete_apply(app, id, app->held_data, history_watch(app)->held_restart);
     app->held_data = NULL;
 }
 
@@ -3754,7 +3826,10 @@ void iow_check_answers(const struct iow_group *g)
         const struct iow_app *app = g->apps[i];
         if (app == NULL || !app->attached)
             continue;
-        const struct iow_history *h = history_of(app);
+        struct vsr_status status;
+        vsr_io_replica_status(app->replica, &status, NULL);
+        const struct iow_history *h =
+            history_number(app->options.core.cluster, status.restart);
         const struct iow_histories *cluster =
             histories_find(app->options.core.cluster);
         CHECK(app->applied_op >= history_answers(cluster, h));

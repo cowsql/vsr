@@ -63,6 +63,7 @@ struct vsr_checkpoint_state {
     uint64_t asked_epoch; /* The last one in which a full peer asked. */
     uint32_t slot_count;
     uint32_t coverage_count;
+    uint32_t coverage_restart;
     uint32_t candidate;
     uint32_t published;
     uint32_t remote_lease;
@@ -73,6 +74,7 @@ struct vsr_checkpoint_state {
     bool adopting;
     bool abandon_requested;
     bool restoring;
+    bool rebasing;
     bool fence_owned;
     bool guarded;
     bool remote_present;
@@ -237,6 +239,7 @@ static void finish(struct vsr *v, int status)
     checkpoint->candidate = VSR_INDEX_NONE;
     checkpoint->publication_sequence = 0;
     checkpoint->restoring = false;
+    checkpoint->rebasing = false;
     checkpoint->adopting = false;
     checkpoint->abandon_requested = false;
     checkpoint->adoption_status = status;
@@ -304,6 +307,13 @@ void vsr_checkpoint_cancel_adoption(struct vsr *v)
         vsr_fail(v, VSR_FAILURE_INVARIANT, NULL, VSR_IO_OK);
         break;
     }
+}
+
+void vsr_checkpoint_issued(const struct vsr *v, struct vsr_hard_state *hard)
+{
+    const struct vsr_checkpoint_state *checkpoint = const_state(v);
+    if (checkpoint->rebasing && checkpoint->stage >= CHECKPOINT_STORE_ACTIVE)
+        hard->role = checkpoint->target_role;
 }
 
 const struct vsr_checkpoint *vsr_checkpoint_published(const struct vsr *v,
@@ -388,7 +398,7 @@ bool vsr_checkpoint_revision_ready(const struct vsr *v)
 }
 
 bool vsr_checkpoint_recover(struct vsr *v, const struct vsr_checkpoint *object,
-                            uint32_t lease, uint32_t role)
+                            uint32_t lease, uint32_t role, bool install)
 {
     struct vsr_checkpoint_state *checkpoint = state(v);
     uint32_t index;
@@ -404,7 +414,7 @@ bool vsr_checkpoint_recover(struct vsr *v, const struct vsr_checkpoint *object,
     vsr_protocol_checkpoint_published(v);
     checkpoint->advertise = role == VSR_MEMBER_FULL;
     checkpoint->advertise_cursor = 0;
-    if (role == VSR_MEMBER_FULL) {
+    if (role == VSR_MEMBER_FULL && install) {
         checkpoint->candidate = index;
         checkpoint->target_role = role;
         checkpoint->publication_sequence = vsr_protocol(v)->safe_sequence;
@@ -414,8 +424,8 @@ bool vsr_checkpoint_recover(struct vsr *v, const struct vsr_checkpoint *object,
     return true;
 }
 
-int vsr_checkpoint_adopt(struct vsr *v, const struct vsr_checkpoint *object,
-                         uint32_t lease, uint64_t peer, uint32_t role)
+static int adopt(struct vsr *v, const struct vsr_checkpoint *object,
+                 uint32_t lease, uint64_t peer, uint32_t role, bool rebasing)
 {
     struct vsr_checkpoint_state *checkpoint = state(v);
     struct vsr_protocol *protocol = vsr_protocol(v);
@@ -425,6 +435,9 @@ int vsr_checkpoint_adopt(struct vsr *v, const struct vsr_checkpoint *object,
         protocol->results_pending || checkpoint->trim_sequence != 0)
         return VSR_AGAIN;
     if (role != VSR_MEMBER_FULL && role != VSR_MEMBER_WITNESS)
+        return VSR_EINVAL;
+    if (rebasing && VSR_VIEW_RESTART(v->status.view) <=
+                        VSR_VIEW_RESTART(protocol->last_normal_view))
         return VSR_EINVAL;
     if (object != NULL) {
         index = find_slot(checkpoint, object->id);
@@ -448,23 +461,27 @@ int vsr_checkpoint_adopt(struct vsr *v, const struct vsr_checkpoint *object,
     checkpoint->peer = peer;
     checkpoint->adopting = true;
     checkpoint->abandon_requested = false;
-    checkpoint->restoring = object != NULL;
+    checkpoint->restoring = object != NULL || rebasing;
+    checkpoint->rebasing = rebasing;
     checkpoint->adoption_status = VSR_IO_RETRY;
     protocol->application_busy = true;
     checkpoint->fence_owned = true;
     if (object == NULL) {
-        if (role == VSR_MEMBER_WITNESS) {
+        if (rebasing) {
+            checkpoint->stage = CHECKPOINT_STORE_PENDING;
+        } else if (role == VSR_MEMBER_WITNESS) {
             finish(v, VSR_IO_OK);
-            return VSR_OK;
+        } else {
+            checkpoint->stage = CHECKPOINT_INSTALL_PENDING;
         }
-        checkpoint->stage = CHECKPOINT_INSTALL_PENDING;
     } else if (role == VSR_MEMBER_WITNESS) {
         checkpoint->stage = CHECKPOINT_STORE_PENDING;
     } else if (!existing || !checkpoint->slots[index].local) {
         checkpoint->stage = CHECKPOINT_FETCH_PENDING;
     } else if (!checkpoint->slots[index].durable) {
         checkpoint->stage = CHECKPOINT_SYNC_PENDING;
-    } else if (index == checkpoint->published && role == v->status.role) {
+    } else if (!rebasing && index == checkpoint->published &&
+               role == v->status.role) {
         /* The store's base already: only the application goes back to it. The
          * client records above it stay. */
         checkpoint->restoring = false;
@@ -476,13 +493,38 @@ int vsr_checkpoint_adopt(struct vsr *v, const struct vsr_checkpoint *object,
     return VSR_OK;
 }
 
+int vsr_checkpoint_adopt(struct vsr *v, const struct vsr_checkpoint *object,
+                         uint32_t lease, uint64_t peer, uint32_t role)
+{
+    return adopt(v, object, lease, peer, role, false);
+}
+
+int vsr_checkpoint_restore_base(struct vsr *v,
+                                const struct vsr_checkpoint *object,
+                                uint32_t lease, uint64_t peer, uint32_t role)
+{
+    return adopt(v, object, lease, peer, role, true);
+}
+
+/* A view awaiting its history cannot give or take a retention promise. */
+static bool coverage_ready(const struct vsr *v)
+{
+    const struct vsr_protocol *p = vsr_protocol_const(v);
+    return !v->previous_history.frozen &&
+           VSR_VIEW_RESTART(v->status.view) ==
+               VSR_VIEW_RESTART(p->last_normal_view);
+}
+
 static void reset_coverage(struct vsr *v)
 {
     struct vsr_checkpoint_state *checkpoint = state(v);
     const struct vsr_protocol *protocol = vsr_protocol(v);
-    if (checkpoint->coverage_epoch == protocol->current.epoch)
+    const uint32_t restart = VSR_VIEW_RESTART(v->status.view);
+    if (checkpoint->coverage_epoch == protocol->current.epoch &&
+        checkpoint->coverage_restart == restart)
         return;
     checkpoint->coverage_epoch = protocol->current.epoch;
+    checkpoint->coverage_restart = restart;
     checkpoint->coverage_count = protocol->current.count;
     for (uint32_t i = 0; i < protocol->current.count; i++) {
         checkpoint->coverage[i].replica = protocol->current.members[i].id;
@@ -496,6 +538,8 @@ static uint32_t covered(const struct vsr *v, uint64_t op)
     const struct vsr_checkpoint_state *checkpoint = const_state(v);
     const struct vsr_protocol *protocol = vsr_protocol_const(v);
     uint32_t count = 0;
+    if (!coverage_ready(v))
+        return 0;
     for (uint32_t i = 0; i < checkpoint->coverage_count; i++) {
         if (protocol->current.members[i].role == VSR_MEMBER_FULL &&
             checkpoint->coverage[i].op >= op)
@@ -660,7 +704,10 @@ int vsr_checkpoint_event(struct vsr *v, const struct vsr_event *event,
         uint32_t member;
         if (message->type != VSR_MSG_CHECKPOINT ||
             message->epoch != protocol->current.epoch ||
-            !vsr_id_equal(message->cluster, v->options.cluster))
+            !vsr_id_equal(message->cluster, v->options.cluster) ||
+            VSR_VIEW_RESTART(message->view) !=
+                VSR_VIEW_RESTART(v->status.view) ||
+            !coverage_ready(v))
             return VSR_OK;
         member = vsr_member_index(&protocol->current, message->from);
         if (member == VSR_INDEX_NONE ||
@@ -803,7 +850,11 @@ static bool store_poll(struct vsr *v)
 {
     struct vsr_checkpoint_state *checkpoint = state(v);
     struct vsr_protocol *protocol = vsr_protocol(v);
-    struct checkpoint_slot *slot = &checkpoint->slots[checkpoint->candidate];
+    const struct checkpoint_slot *slot =
+        checkpoint->candidate == VSR_INDEX_NONE
+            ? NULL
+            : &checkpoint->slots[checkpoint->candidate];
+    const uint64_t base = slot == NULL ? 0 : slot->checkpoint.op;
     struct vsr_hard_state hard;
     struct vsr_change changes[2];
     uint32_t count = 1;
@@ -821,27 +872,52 @@ static bool store_poll(struct vsr *v)
      * against a recovering full member that needs this witness normal before
      * it can advertise again. Retention promises still gate every later TRIM,
      * and a remote anchor never counts as a fresh promise. */
-    changes[0] = (struct vsr_change){checkpoint->restoring
-                                         ? VSR_STORE_RESTORE_CHECKPOINT
-                                         : VSR_STORE_PUBLISH_CHECKPOINT,
-                                     1, 0, &slot->checkpoint};
+    changes[0] = (struct vsr_change){
+        checkpoint->restoring ? VSR_STORE_RESTORE_CHECKPOINT
+                              : VSR_STORE_PUBLISH_CHECKPOINT,
+        slot == NULL ? 0u : 1u, 0, slot == NULL ? NULL : &slot->checkpoint};
     if (checkpoint->restoring) {
+        if (checkpoint->rebasing &&
+            (protocol->safe_sequence + 1 != protocol->next_sequence ||
+             protocol->log_loading || protocol->log_end != end))
+            return false;
         vsr_protocol_hard(v, &hard);
         hard.role = checkpoint->target_role;
-        hard.committed = protocol->stable_commit > slot->checkpoint.op
-                             ? protocol->stable_commit
-                             : slot->checkpoint.op;
+        hard.committed =
+            protocol->stable_commit > base ? protocol->stable_commit : base;
+        if (end <= base)
+            end = base + 1;
+        if (checkpoint->rebasing) {
+            if (VSR_VIEW_RESTART(hard.view) <=
+                VSR_VIEW_RESTART(hard.last_normal_view)) {
+                vsr_fail(v, VSR_FAILURE_INVARIANT, NULL, VSR_IO_OK);
+                return true;
+            }
+            /* A retained suffix counts for nothing until compared. The old
+             * report must also remain valid if the whole suffix goes later. */
+            if (protocol->log_begin > base + 1)
+                end = base + 1;
+            hard.committed = base;
+            hard.partial = end > base + 1;
+            if (hard.survived > base) {
+                hard.survived = 0;
+                hard.origin = 0;
+            }
+        }
         vsr_transition_hard(v, &hard);
         committed = hard.committed;
-        if (end <= slot->checkpoint.op)
-            end = slot->checkpoint.op + 1;
         changes[count++] =
             (struct vsr_change){VSR_STORE_HARD_STATE, 1, 0, &hard};
     }
-    if (!vsr_protocol_store(v, changes, count, &slot->lease, 1, end, committed,
-                            0, &checkpoint->publication_sequence))
+    if (!vsr_protocol_store(v, changes, count,
+                            slot == NULL ? NULL : &slot->lease,
+                            slot == NULL ? 0u : 1u, end, committed, 0,
+                            &checkpoint->publication_sequence))
         return false;
-    if (checkpoint->restoring) {
+    if (checkpoint->rebasing) {
+        vsr_protocol_rebase_begin(v, checkpoint->publication_sequence, end,
+                                  &hard);
+    } else if (checkpoint->restoring) {
         protocol->hard_sequence = checkpoint->publication_sequence;
         if (protocol->written_end < end)
             protocol->written_end = end;
@@ -876,30 +952,41 @@ static bool publication_poll(struct vsr *v)
 {
     struct vsr_checkpoint_state *checkpoint = state(v);
     struct vsr_protocol *protocol = vsr_protocol(v);
-    struct checkpoint_slot *slot = &checkpoint->slots[checkpoint->candidate];
+    const struct checkpoint_slot *slot =
+        checkpoint->candidate == VSR_INDEX_NONE
+            ? NULL
+            : &checkpoint->slots[checkpoint->candidate];
     if (protocol->safe_sequence < checkpoint->publication_sequence)
         return false;
+    const uint64_t base = slot == NULL ? 0 : slot->checkpoint.op;
     checkpoint->published = checkpoint->candidate;
-    v->status.checkpoint_op = slot->checkpoint.op;
+    v->status.checkpoint_op = base;
     vsr_protocol_checkpoint_published(v);
     /* An anchor this one reached can no longer be published, and would keep
      * every newer advertisement from replacing it. */
     if (checkpoint->remote_present &&
         checkpoint->remote.op <= v->status.checkpoint_op)
         release_remote(v);
-    checkpoint->advertise = slot->local;
+    checkpoint->advertise = slot != NULL && slot->local;
     checkpoint->advertise_cursor = 0;
     checkpoint->advertise_at = VSR_NO_DEADLINE;
     if (checkpoint->restoring) {
-        forget_prefix(v, slot->checkpoint.op + 1);
-        vsr_protocol_history_changed(v);
-        protocol->clients_stored = slot->checkpoint.op;
-        protocol->clients_sequence = checkpoint->publication_sequence;
+        if (checkpoint->rebasing && base + 1 < protocol->log_begin)
+            vsr_protocol_log_clear(v, 1);
+        forget_prefix(v, base + 1);
+        if (checkpoint->rebasing) {
+            protocol->rebase_sequence = 0;
+        } else {
+            vsr_protocol_history_changed(v);
+            protocol->clients_stored = base;
+            protocol->clients_sequence = checkpoint->publication_sequence;
+        }
         if (checkpoint->target_role == VSR_MEMBER_FULL) {
             checkpoint->stage = CHECKPOINT_INSTALL_PENDING;
         } else {
             v->status.role = VSR_MEMBER_WITNESS;
             v->status.applied = 0;
+            protocol->applied_view = 0;
             finish(v, VSR_IO_OK);
         }
     } else {
@@ -1006,7 +1093,7 @@ static bool advertiser(const struct vsr *v)
     const struct vsr_checkpoint_state *checkpoint = const_state(v);
     return checkpoint->published != VSR_INDEX_NONE &&
            v->status.state == VSR_STATE_NORMAL &&
-           v->status.role == VSR_MEMBER_FULL &&
+           v->status.role == VSR_MEMBER_FULL && coverage_ready(v) &&
            checkpoint->slots[checkpoint->published].local;
 }
 
@@ -1295,11 +1382,12 @@ uint64_t vsr_checkpoint_min_sequence(const struct vsr *v)
         return UINT64_MAX;
     if (checkpoint->stage == CHECKPOINT_CAPTURE_ACTIVE)
         return checkpoint->capture_sequence;
-    if (checkpoint->stage == CHECKPOINT_INSTALL_PENDING ||
-        checkpoint->stage == CHECKPOINT_INSTALL_ACTIVE)
-        return checkpoint->publication_sequence == 0
-                   ? UINT64_MAX
-                   : checkpoint->publication_sequence;
+    if (checkpoint->candidate != VSR_INDEX_NONE &&
+        ((checkpoint->rebasing &&
+          checkpoint->stage == CHECKPOINT_STORE_ACTIVE) ||
+         checkpoint->stage == CHECKPOINT_INSTALL_PENDING ||
+         checkpoint->stage == CHECKPOINT_INSTALL_ACTIVE))
+        return checkpoint->publication_sequence;
     return UINT64_MAX;
 }
 

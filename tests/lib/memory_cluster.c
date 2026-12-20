@@ -2,9 +2,9 @@
 
 #include "lib/memory_cluster.h"
 
+#include "internal.h"
 #include "lib/check.h"
 #include "lib/history.h"
-#include "protocol.h"
 
 #include <inttypes.h>
 #include <stdarg.h>
@@ -23,6 +23,7 @@ struct mem_effect {
     struct mem_graph *result_graph;
     const void *result;
     int status;
+    uint32_t restart; /* Store history this application operation names. */
     bool started;
     bool executed;
 };
@@ -90,7 +91,8 @@ struct mem_record {
     uint64_t log_end;
     uint64_t resolved; /* Every op through it has its result stored. */
     uint32_t role;
-    bool clients; /* It brings client records. */
+    uint32_t staged_restart; /* Foreign RESTORE until the installed report. */
+    bool clients;            /* It brings client records. */
 };
 
 /* The log of a node as the space it takes: one item for each STORE emitted, by
@@ -138,6 +140,8 @@ struct mem_node {
     struct mem_graph *history_graph;
     struct mem_history *histories;
     uint32_t application_restart;
+    struct vsr_status before_restore; /* Public history during a live rebase. */
+    bool history_frozen;
     struct mem_answer *answers;
     size_t answer_count;
     struct vsr_read_fence *reads;
@@ -178,7 +182,7 @@ struct mem_cluster {
 static void action_prerequisites(struct mem_node *node,
                                  const struct vsr_op *op);
 static void observe_store(struct mem_node *node, uint64_t first);
-static uint32_t reported_restart(struct mem_node *node);
+static void observe_status(struct mem_node *node);
 
 /* Contract violations name the node, the operation, and the observed values
  * so a failing seed or test explains itself without a debugger. */
@@ -435,7 +439,8 @@ static void log_emit(struct mem_node *node, const struct vsr_op *op)
     const uint64_t sequence = store->sequence;
     struct mem_log *log = &node->log;
     struct mem_record record = {.log_begin = 1, .log_end = 1};
-    bool other = false;
+    bool other = false, restored = false;
+    const struct vsr_hard_state *hard = NULL;
     CHECK(sequence == log->end && sequence < SIZE_MAX / 2);
     if (sequence >= log->capacity) {
         log->capacity = ((size_t)sequence + 1) * 2;
@@ -460,7 +465,8 @@ static void log_emit(struct mem_node *node, const struct vsr_op *op)
         } else if (change->type == VSR_STORE_TRIM) {
             record.log_begin = change->first;
         } else if (change->type == VSR_STORE_HARD_STATE) {
-            record.role = ((const struct vsr_hard_state *)change->data)->role;
+            hard = change->data;
+            record.role = hard->role;
         } else if (change->type == VSR_STORE_CLIENTS) {
             const struct vsr_client_record *clients = change->data;
             record.clients = true;
@@ -476,8 +482,30 @@ static void log_emit(struct mem_node *node, const struct vsr_op *op)
             if (record.log_end <= base ||
                 (restore && record.log_begin > base + 1))
                 record.log_end = base + 1;
-            if (restore)
+            if (restore) {
                 record.log_begin = base + 1;
+                restored = true;
+            }
+        }
+    }
+    /* Follow the actual RESTORE, not just a later-view hint. Keeping the
+     * label per revision also covers crashes back to an earlier revision. */
+    if (hard != NULL) {
+        const uint32_t normal = VSR_VIEW_RESTART(hard->last_normal_view);
+        const uint32_t view = VSR_VIEW_RESTART(hard->view);
+        if (restored && view > normal) {
+            record.staged_restart = view;
+            if (node->core != NULL && !node->history_frozen) {
+                vsr_get_status(node->core, &node->before_restore);
+                CHECK(node->before_restore.restart == normal);
+                CHECK(node->before_restore.committed ==
+                      node->core->status.committed);
+                CHECK(node->before_restore.applied ==
+                      node->core->status.applied);
+                node->history_frozen = true;
+            }
+        } else if (normal >= record.staged_restart) {
+            record.staged_restart = 0;
         }
     }
     record.size = record.count + (other ? 1 : 0);
@@ -568,6 +596,25 @@ uint64_t mem_node_log_room(const struct mem_node *node)
     return room < most - open ? room : most - open;
 }
 
+static const struct vsr_recovered *ready_revision(const struct mem_node *node)
+{
+    const uint64_t sequence = node->options.durability == VSR_DURABLE
+                                  ? mem_store_durable(node->store)
+                                  : mem_store_readable(node->store);
+    return mem_store_recovered(node->store, sequence);
+}
+
+static uint32_t revision_restart(const struct mem_node *node,
+                                 const struct vsr_recovered *revision)
+{
+    if (revision == NULL)
+        return 0;
+    const uint32_t staged =
+        log_record(&node->log, revision->sequence)->staged_restart;
+    return staged != 0 ? staged
+                       : VSR_VIEW_RESTART(revision->hard.last_normal_view);
+}
+
 static void outputs_accept(struct mem_node *node,
                            const struct vsr_update *update)
 {
@@ -601,6 +648,9 @@ static void outputs_accept(struct mem_node *node,
         effect->graph = mem_graph_create();
         mem_graph_watch_sources(effect->graph);
         effect->op = mem_clone_op(effect->graph, op);
+        if (op->type == VSR_OP_APPLY || op->type == VSR_OP_SNAPSHOT_INSTALL ||
+            op->type == VSR_OP_SNAPSHOT_CAPTURE)
+            effect->restart = revision_restart(node, ready_revision(node));
         node->effects = resize(node->effects, node->effect_count + 1,
                                sizeof(struct mem_effect *));
         node->effects[node->effect_count++] = effect;
@@ -700,7 +750,7 @@ static struct mem_step submit_graph(struct mem_node *node,
                                update.consumed == 1
                            ? event.id
                            : 0;
-    (void)reported_restart(node);
+    observe_status(node);
     outputs_accept(node, &update);
     check_deadline(node, input, &update, result.result);
     /* A successfully completed effect may already have had its operation
@@ -961,15 +1011,43 @@ static void report_history(struct mem_node *node, struct history_report report)
     }
 }
 
-static uint32_t reported_restart(struct mem_node *node)
+static void observe_status(struct mem_node *node)
 {
     struct vsr_status status;
     vsr_get_status(node->core, &status);
-    report_history(
-        node, (struct history_report){status.restart,
-                                      vsr_protocol_const(node->core)->origin,
-                                      status.survived});
-    return status.restart;
+    const uint64_t safe = node->options.durability == VSR_DURABLE
+                              ? status.durable_sequence
+                              : status.stored_sequence;
+    const struct vsr_recovered *revision =
+        mem_store_recovered(node->store, safe);
+    if (node->history_frozen) {
+        const struct vsr_status *old = &node->before_restore;
+        CHECK(status.restart >= old->restart);
+        if (status.restart == old->restart) {
+            CHECK(status.survived == old->survived);
+            CHECK(status.committed == old->committed);
+            CHECK(status.applied == old->applied);
+            return;
+        }
+        CHECK(revision != NULL &&
+              revision_restart(node, revision) == status.restart);
+        CHECK(VSR_VIEW_RESTART(revision->hard.last_normal_view) ==
+              status.restart);
+        node->history_frozen = false;
+    }
+    if (revision == NULL) {
+        CHECK(status.restart == 0 && status.survived == 0);
+        return;
+    }
+    CHECK(VSR_VIEW_RESTART(revision->hard.last_normal_view) == status.restart);
+    /* On boot from an interrupted RESTORE the disk can have cleared the old
+     * report. Neither it nor the transitional status is a new report. */
+    if (revision_restart(node, revision) == status.restart) {
+        CHECK(status.survived == revision->hard.survived);
+        report_history(node, (struct history_report){status.restart,
+                                                     revision->hard.origin,
+                                                     status.survived});
+    }
 }
 
 static void history_record(struct mem_node *node, const struct vsr_entry *entry)
@@ -980,9 +1058,8 @@ static void history_record(struct mem_node *node, const struct vsr_entry *entry)
 
 /* A change of history can carry an already-applied common prefix forward.
  * INSTALL instead supplies the application and its history from the image. */
-static void application_history(struct mem_node *node)
+static void application_history(struct mem_node *node, uint32_t restart)
 {
-    const uint32_t restart = reported_restart(node);
     if (node->application_restart == restart)
         return;
     const struct mem_history *old =
@@ -1200,9 +1277,11 @@ static void observe_store(struct mem_node *node, uint64_t first)
         const uint32_t number = VSR_VIEW_RESTART(hard->last_normal_view);
         CHECK(previous == NULL ||
               number >= VSR_VIEW_RESTART(previous->hard.last_normal_view));
-        report_history(node, (struct history_report){number, hard->origin,
-                                                     hard->survived});
-        struct mem_history *h = node_history(node, number);
+        const uint32_t restart = revision_restart(node, recovered);
+        if (restart == number)
+            report_history(node, (struct history_report){number, hard->origin,
+                                                         hard->survived});
+        struct mem_history *h = node_history(node, restart);
         for (uint64_t op = 1; op <= hard->committed; op++) {
             const struct vsr_entry *entry = revision_entry(node, sequence, op);
             CHECK(entry != NULL);
@@ -1417,11 +1496,8 @@ static void check_drop(struct mem_node *node, const struct vsr_op *op,
  * dependencies by completing a STORE/SYNC ahead of a SEND or APPLY. */
 static void action_prerequisites(struct mem_node *node, const struct vsr_op *op)
 {
-    const uint64_t sequence = node->options.durability == VSR_DURABLE
-                                  ? mem_store_durable(node->store)
-                                  : mem_store_readable(node->store);
-    const struct vsr_recovered *ready =
-        mem_store_recovered(node->store, sequence);
+    const struct vsr_recovered *ready = ready_revision(node);
+    const uint64_t sequence = ready == NULL ? 0 : ready->sequence;
     check_fence(node, op, "issued");
     if (op->type == VSR_OP_STORE) {
         const struct vsr_store *transaction = op->data;
@@ -1528,10 +1604,13 @@ static void action_prerequisites(struct mem_node *node, const struct vsr_op *op)
             CHECK(mem_blob_equal(&client->result.data, &reply->result.data));
         }
         if ((reply->flags & VSR_REPLY_EXECUTED) != 0) {
-            const uint32_t restart = reported_restart(node);
+            struct vsr_status status;
+            vsr_get_status(node->core, &status);
+            CHECK(status.restart == revision_restart(node, ready));
+            CHECK(status.restart == VSR_VIEW_RESTART(reply->view));
             ORACLE(node, op,
-                   execution_known(node, op, restart, reply->request, reply->op,
-                                   &reply->result),
+                   execution_known(node, op, status.restart, reply->request,
+                                   reply->op, &reply->result),
                    "EXECUTED reply for client %" PRIu64 ":%" PRIu64
                    " number %" PRIu64 " that no replica executed",
                    reply->request.client.hi, reply->request.client.lo,
@@ -1696,7 +1775,7 @@ static int snapshot_execute(struct mem_node *node, struct mem_effect *effect)
     if (effect->op.type == VSR_OP_SNAPSHOT_CAPTURE) {
         if (mem_store_readable(node->store) < task->sequence)
             return VSR_IO_RETRY;
-        application_history(node);
+        application_history(node, effect->restart);
         effect->result = mem_clone(effect->result_graph, MEM_CHECKPOINT,
                                    snapshot_capture(node, task));
         return VSR_IO_OK;
@@ -1705,6 +1784,7 @@ static int snapshot_execute(struct mem_node *node, struct mem_effect *effect)
         task->checkpoint == NULL) {
         CHECK(task->op == 0 && task->sequence == 0);
         application_reset(node);
+        node->application_restart = effect->restart;
         return VSR_IO_OK;
     }
     CHECK(task->checkpoint != NULL);
@@ -1752,7 +1832,7 @@ static int snapshot_execute(struct mem_node *node, struct mem_effect *effect)
         return VSR_IO_OK;
     case VSR_OP_SNAPSHOT_INSTALL:
         CHECK(task->op == hold->snapshot->checkpoint->op);
-        node->application_restart = reported_restart(node);
+        node->application_restart = effect->restart;
         for (uint64_t i = 0; i < task->op; i++)
             history_record(node, hold->snapshot->history[(size_t)i]);
         node->applied = task->op;
@@ -1874,7 +1954,7 @@ bool mem_node_execute(struct mem_node *node, size_t index, int status)
         struct vsr_value *results = mem_graph_alloc(
             effect->result_graph, apply->batch.count, sizeof(*results));
         CHECK(apply->batch.count != 0);
-        application_history(node);
+        application_history(node, effect->restart);
         for (uint32_t i = 0; i < apply->batch.count; i++) {
             results[i].reserved = 0;
             results[i].code =
@@ -2105,6 +2185,7 @@ void mem_node_crash_keep(struct mem_node *node, uint64_t sequence)
     node->completed = 0;
     node->timed = false;
     node->idle = false;
+    node->history_frozen = false;
     application_reset(node);
     mem_store_crash_keep(node->store, sequence);
     log_crash(node);
@@ -2259,8 +2340,13 @@ void mem_cluster_check(const struct mem_cluster *cluster)
         if (mem_node_alive(node)) {
             struct vsr_status status;
             vsr_get_status(node->core, &status);
-            if (!installed_untold(node))
-                CHECK(status.applied <= node->applied);
+            if (!installed_untold(node)) {
+                /* Public progress is frozen during a foreign replay. The
+                 * working core still must not outrun the real application. */
+                CHECK(node->core->status.applied <= node->applied);
+                if (!node->history_frozen)
+                    CHECK(status.applied <= node->applied);
+            }
             CHECK(status.stored_sequence <= mem_store_readable(node->store));
             CHECK(status.durable_sequence <= mem_store_durable(node->store));
             CHECK(status.durable_sequence <= status.stored_sequence);

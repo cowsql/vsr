@@ -2,7 +2,7 @@
 
 Covers: `tests/lib/check.h`, `tests/lib/faulty_executor.c`, `tests/lib/faulty_executor.h`, `tests/lib/history.h`, `tests/lib/io_world.c`, `tests/lib/io_world.h`, `tests/lib/kv_application.c`, `tests/lib/kv_application.h`, `tests/lib/linearize.c`, `tests/lib/linearize.h`, `tests/lib/memory.c`, `tests/lib/memory.h`, `tests/lib/memory_cluster.c`, `tests/lib/memory_cluster.h`, `tests/lib/pure_executor.c`, `tests/lib/pure_executor.h`, `tests/lib/random.c`, `tests/lib/random.h`
 Contract: `tests/README.md` (the layers, their conventions and the scheduler profiles)
-Tests: `tests/unit/memory.c`, `tests/unit/memory_watch.c`, `tests/unit/memory_cluster.c`, `tests/unit/random.c`, `tests/unit/faulty_executor.c`, `tests/integration/executor_conformance.c`, `tests/unit/engine.c`, `tests/unit/linearize.c`, `tests/integration/kv_world.c`, `tests/integration/restart.c`
+Tests: `tests/unit/memory.c`, `tests/unit/memory_watch.c`, `tests/unit/memory_cluster.c`, `tests/unit/random.c`, `tests/unit/faulty_executor.c`, `tests/integration/executor_conformance.c`, `tests/unit/engine.c`, `tests/unit/linearize.c`, `tests/integration/kv_world.c`, `tests/integration/restart.c`, `tests/integration/restart_join.c`, `tests/regression/restart_join_base.c`
 
 ## Purpose
 
@@ -20,16 +20,26 @@ what each layer proves, the validation matrix and the edges.
 Oracles are numbered by harness so tests and comments can cite them, for
 example "oracle H4".
 
-**Histories across a restart.** A replica's history is named by its last
-normal view's restart number (`vsr_status.restart`), not by its current
-view. The number's first report fixes its survived position S and its stored
-`origin`. Every replica reporting that number must agree on both. The new
-history inherits the observations through S from numbers `origin` through
-its own; beyond that prefix the histories are independent. Shared prefixes
-also compose: reports that overlap at a position tie their histories to
-one another there. A report or a prefix observation can arrive in either
-order. The harnesses retain the histories of earlier numbers, even across
-crashes, and do not infer missing entries or results from a report alone.
+**Histories across a restart.** The last normal view's restart number
+(`vsr_status.restart`) labels the public history, not the current view.
+During a foreign join the live public report and progress stay in the old
+history while RESTORE and INSTALL begin work in the new one. The harnesses
+label working observations from the store's foreign RESTORE, not from a
+later-view hint alone: in-memory records carry the staged number per store
+revision, and the I/O world observes the packed RESTORE sequence and uses it
+once it is in the applicable frontier. Application operations keep their
+working label if their completion is delayed.
+
+The first installed report for a number fixes its survived position S and
+stored `origin`. A staged base is not a report. A crash that recovers an
+intermediate revision may find the old report cleared on disk; that revision
+does not supply a new lineage report for the old number. Every installed
+report for a number must agree on S and `origin`. The new history inherits
+observations through S from numbers `origin` through its own; beyond that
+prefix the histories are independent. Shared prefixes compose, and a report
+or a prefix observation can arrive in either order. The harnesses retain
+earlier observations across crashes and do not infer missing entries or
+results from a report alone.
 
 **In-memory host** (`tests/lib/memory_cluster.c`, over `tests/lib/memory.c`).
 H1 to H9 and H11 run inside every call that steps a core or executes or
@@ -64,10 +74,11 @@ line and condition.
   checkpoint is at or below the commitment and a CLIENTS update never
   changes a completed result. A RESTORE with just HARD_STATE replaces
   the checkpoint and client table, possibly with an empty base, and
-  keeps entries only when they continue that base. Commitment goes back
-  only in a RESTORE whose hard state's view carries a later restart number
-  than its last normal view. An observed stored revision never goes back in
-  the number of its last normal view. A full member publishes, restores or sends a
+  keeps entries only if there is no gap after the base. Working commitment
+  goes back only in a RESTORE whose hard state's view carries a later restart
+  number than its last normal view. Stored observations after that RESTORE
+  belong to the staged history until the installed record names it. An
+  observed stored revision never goes back in its last normal view's number. A full member publishes, restores or sends a
   named CHECKPOINT only for a snapshot it holds durably, under both
   policies, and recovers only such a one. A
   snapshot whose SNAPSHOT_SYNC ended RETRY is never synced again and counts
@@ -91,19 +102,23 @@ line and condition.
   LOG or STATE_UNAVAILABLE describes exactly one retained revision of the
   sender's own store and incarnation: its range, commitment, views, epoch,
   checkpoint and every entry it carries. State chunks are contiguous.
-- **H9 Execution.** Each node applies entries in op order. A request
-  (client, number) executes at one op with one result within a history and
-  at a shared-prefix position across histories. An EXECUTED reply reports
-  that op and result; a STALE_REQUEST answers only a number below the
-  client's latest issued one.
+- **H9 Execution.** Each node applies entries in op order from its working
+  base, using the number of the storage revision the effect works from.
+  A request (client, number) executes at one op with one result within a
+  history and at a shared-prefix position across histories. An EXECUTED
+  reply reports that op and result in its view's number, which must agree
+  with the public and ready store histories. A STALE_REQUEST answers only
+  a number below the client's latest issued one.
 - **H10 Histories.** Applied and committed entries agree at every position
   observed in common within a history and in the shared prefixes across
-  histories. A crash does not erase any observation. Each live core's status
-  agrees with the host: applied, stored and durable positions within the
-  host's, outstanding operations and leases equal to its counts. The applied
-  positions aren't compared while a SNAPSHOT_INSTALL has run whose completion
-  the core doesn't have: it may have taken the application back behind what
-  the core still reports.
+  histories. A crash does not erase any observation. Each live core's
+  stored and durable sequences stay within the host's, and outstanding
+  operations and leases equal the host's counts. Working applied cannot
+  outrun the application except during an INSTALL that ran but has not
+  completed to the core. During a live foreign rebuild, the saved public
+  tuple must stay unchanged until a revision names the installed later
+  history. Its public applied position is compared with the application's
+  only outside that interval; it need not describe staged work.
 - **H11 Deadlines.** Once an incarnation has consumed a TIME, a step that
   returns without `MORE` and without an event error reports a deadline
   later than the last TIME, or none. After such a step, a step whose only
@@ -137,18 +152,22 @@ line and condition.
 **I/O world** (`tests/lib/io_world.c`), as each operation arrives:
 
 - **W1 Apply order.** Each replica's APPLY batch continues at its applied
-  op plus one. INSTALL can replace the application's base. Carrying an
-  applied position into another number without installing a base requires
+  op plus one. INSTALL can replace the working base while status still
+  reports the old history. A held APPLY keeps its number at issue. Carrying
+  an applied position into another number without installing a base requires
   that position to be in the shared prefix.
 - **W2 One history.** Every COMMAND folds into the application's 64-bit
-  digest. APPLY and INSTALL agree on the digest after each observed op below
-  8192 within a history and across its shared prefixes. CAPTURE finds the
+  digest. APPLY and INSTALL record the digest under the working number;
+  they agree after each observed op below 8192 within a history and across
+  its shared prefixes. A staged number can have digest observations before
+  its first installed report establishes the shared prefix. CAPTURE finds the
   application at the checkpoint's op, and READ_READY at its fence's `applied`.
 - **W3 Exactly once.** An EXECUTED reply for one request carries the same op,
   result code and result bytes, compared by a 64-bit hash of the code and
   bytes, within a history and at a shared-prefix position across histories.
-  With the digest application, a result is the digest at the reply's op in
-  that history if known, or empty for a control entry.
+  The reply's view supplies its number, not any staged RESTORE. With the
+  digest application, a result is the digest at the reply's op in that
+  history if known, or empty for a control entry.
 - **W4 Stream bytes.** A DATA op that breaks its stream's offset or the
   seeded pattern marks the requester's stream (`mismatch`), which the test
   checks; WRITTEN ops arrive in write order; an application's FETCH
