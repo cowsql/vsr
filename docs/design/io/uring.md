@@ -2,7 +2,7 @@
 
 Covers: `src/io/uring.c`, `src/io/uring.h`, `src/io/uapi/io_uring.h`, `src/io/uapi/io_uring/zcrx.h`, `src/io/uapi/README.md`
 Contract: `include/vsr-io.h`; `docs/development.md` (the kernel it needs)
-Tests: `tests/unit/uring_translate.c`, `tests/integration/uring_smoke.c`, `tests/integration/uring_refusals.c`, `tests/integration/executor_conformance.c`
+Tests: `tests/unit/uring_translate.c`, `tests/integration/uring_smoke.c`, `tests/integration/uring_shared.c`, `tests/integration/uring_refusals.c`, `tests/integration/executor_conformance.c`
 
 ## Purpose
 
@@ -482,6 +482,12 @@ ring and from the same thread in the simulation.
   variant changes, such as reading back the NAPI registration. On the
   default ring, borrowed prep refills a buffer the kernel consumed, then
   returns `-ENOSPC` through a CQE without overwriting live buffers.
+- `tests/integration/uring_shared` creates, submits, reaps and closes its own
+  ring. An adopted socket becomes linked and receives a byte through real
+  engine completions. A native eventfd read between engine batches returns
+  its own tag, byte count and value without reaching the engine. A second
+  native read succeeds on the same ring after the engine closes and the
+  engine and kit storage are freed.
 - `tests/integration/uring_refusals` emulates older kernels under a
   seccomp filter (Linux 6.1, 6.11, 6.14, and one without networking). Each
   must be refused with `-ENOSYS` with every descriptor closed, while a real
