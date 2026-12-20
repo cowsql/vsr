@@ -589,7 +589,7 @@ tests_walkthroughs_witness_SOURCES = tests/walkthroughs/witness.c \
   $(WALKTHROUGH_HOST)
 tests_walkthroughs_witness_LDADD = $(LIBVSR)
 EXTRA_PROGRAMS = tests/benchmark/core examples/kv tests/integration/kv_ring \
-  tests/unit/kv_connections
+  tests/unit/kv_connections tests/integration/kv_server
 tests_benchmark_core_SOURCES = tests/benchmark/core.c \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
@@ -599,10 +599,10 @@ tests_benchmark_core_LDFLAGS = $(AM_LDFLAGS) -Wl,--wrap=vsr_step
 # builds (decisions/examples-outside-make-check). It sees the public headers
 # alone, so that an include of src/ or tests/ doesn't compile.
 KV_RING = examples/kv-ring.c examples/kv-ring.h
-examples_kv_SOURCES = examples/kv.c examples/kv.h examples/kv-app.c \
-  examples/kv-app.h examples/kv-client.c examples/kv-connections.c \
-  examples/kv-connections.h $(KV_RING) examples/kv-server.c examples/kv-wire.c \
-  examples/kv-wire.h
+KV_SERVER = examples/kv-server.c examples/kv.h examples/kv-app.c \
+  examples/kv-app.h examples/kv-connections.c examples/kv-connections.h \
+  examples/kv-wire.c examples/kv-wire.h
+examples_kv_SOURCES = examples/kv.c examples/kv-client.c $(KV_SERVER) $(KV_RING)
 examples_kv_CPPFLAGS = -I$(top_srcdir)/include
 examples_kv_LDADD = $(LIBVSR)
 # Opt-in test of the example driver against scripted Linux queue and syscall
@@ -620,7 +620,19 @@ tests_unit_kv_connections_SOURCES = tests/unit/kv_connections.c \
   examples/kv-wire.h examples/kv.h
 tests_unit_kv_connections_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/examples
 tests_unit_kv_connections_LDADD =
-CLEANFILES = examples/kv tests/integration/kv_ring tests/unit/kv_connections
+# Run the actual server loop against a scripted ring and engine events.
+tests_integration_kv_server_SOURCES = tests/integration/kv_server.c \
+  $(KV_SERVER) examples/kv-ring.h
+tests_integration_kv_server_CPPFLAGS = $(examples_kv_CPPFLAGS) \
+  -I$(top_srcdir)/examples -I$(top_srcdir)/tests
+tests_integration_kv_server_LDFLAGS = $(AM_LDFLAGS) -Wl,--wrap=signalfd \
+  -Wl,--wrap=socket -Wl,--wrap=vsr_io_attach -Wl,--wrap=vsr_io_detach \
+  -Wl,--wrap=vsr_io_replica_core -Wl,--wrap=vsr_io_replica_status \
+  -Wl,--wrap=vsr_deinit -Wl,--wrap=vsr_io_poll -Wl,--wrap=vsr_io_complete \
+  -Wl,--wrap=vsr_io_submit -Wl,--wrap=vsr_io_prepare
+tests_integration_kv_server_LDADD = $(LIBVSR)
+CLEANFILES = examples/kv tests/integration/kv_ring tests/unit/kv_connections \
+  tests/integration/kv_server
 TESTS = $(check_PROGRAMS)
 
 # Keep the public signatures and descriptor layouts checked independently.

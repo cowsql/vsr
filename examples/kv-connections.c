@@ -63,6 +63,9 @@ static void accepted(struct kv_connections *c, int32_t result, uint64_t now_ns)
 {
     c->accepting = false;
     if (result < 0) {
+        if (c->closing && result == -ECANCELED) {
+            return;
+        }
         c->accept_error = -result;
         c->accept_at = now_ns + ACCEPT_RETRY_NS;
         return;

@@ -307,8 +307,20 @@ int kv_ring_enter(struct kv_ring *ring, uint64_t deadline_ns)
     if (submit != 0 || needs_flush(ring)) {
         int rc = enter(ring, submit, 0, NULL);
 
-        if (rc < 0 || (uint32_t)rc < submit) {
+        if (rc < 0) {
             return enter_status(rc);
+        }
+        if ((uint32_t)rc < submit) {
+            /* Linux ends a linked chain at the end of one enter. A suffix
+             * cannot be retried on its own if the short enter cut the link. */
+            uint32_t sq_head =
+                atomic_load_explicit(ring->sq_head, memory_order_acquire);
+
+            if (rc > 0 && (ring->sqes[(sq_head - 1) % SQ_ENTRIES].flags &
+                           IOSQE_IO_LINK) != 0) {
+                return -EIO;
+            }
+            return 0;
         }
     }
     if (ready(ring, &head) != 0) {

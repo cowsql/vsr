@@ -11,9 +11,8 @@
 
 /*
  * The server's client connections. The library has no client surface, so the
- * listener and the sockets are the server's own. Their records go out on the
- * engine's ring, through the hooks of vsr_io_run, under an owner tag of their
- * own.
+ * listener and the sockets are the server's own. The loop publishes their
+ * records alongside the engine's on its ring, under a separate owner tag.
  *
  * A connection has one request at a time and goes around this circle, with at
  * most one record in flight:

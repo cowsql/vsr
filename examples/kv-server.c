@@ -5,6 +5,7 @@
 
 #include "kv-app.h"
 #include "kv-connections.h"
+#include "kv-ring.h"
 #include "vsr-io.h"
 
 #include <errno.h>
@@ -18,17 +19,22 @@
 #include <sys/random.h>
 #include <sys/resource.h>
 #include <sys/signalfd.h>
+#include <time.h>
 #include <unistd.h>
 
 /*
- * A node: one process, one thread, one engine and one replica, driven by
- * vsr_io_run. The engine runs the protocol, the network between the nodes and
- * the log. It hands over what only the application can do, as ops, in the step
- * hook: execute committed commands (APPLY), answer a client (REPLY), take back
- * memory it lent (RELEASE). Every op with an ID gets one COMPLETE event.
+ * A node: one process, one thread, one ring, one engine and one replica.
+ * The engine runs the protocol, peer network and log. It forwards the ops
+ * only the application can do: APPLY commands, REPLY to clients, and RELEASE
+ * loans. The server drives it with records over the same ring as its clients.
  */
 
 #define MILLISECOND UINT64_C(1000000)
+#define SECOND (1000 * MILLISECOND)
+
+#define IO_BATCH 32u
+#define IO_OPS 32u
+#define CORE_OPS 32u
 #define KIB UINT64_C(1024)
 #define MIB (1024 * KIB)
 
@@ -124,18 +130,21 @@ struct results_loan {
 
 /* Lease IDs: 1 to REQUEST_LOANS for requests, then those for results. */
 
+/* The outstanding core ops, a bootstrap install and STOP, with room for a
+ * full poll's output before retrying the pending prefix. */
+#define PRIORITY_EVENTS (CORE_OPS + 2 + IO_OPS)
+
 struct server {
     const struct kv_server_options *options;
     int exit_status;
 
     /* The host's memory, each from aligned_alloc. */
-    void *ring_memory;
     struct vsr_io_region engine_memory;
     struct vsr_io_region pool_memory;
     struct vsr_io_region replica_memory;
     struct vsr_io_region tail_memory;
 
-    struct vsr_io_executor ring; /* ops is NULL without one. */
+    struct kv_ring *ring;
     struct vsr_io *io;
     struct vsr_io_replica *replica; /* NULL once detached. */
 
@@ -145,8 +154,15 @@ struct server {
 
     /* The stop, in order: each is set once. */
     bool stopping; /* STOP is to be submitted, or was. */
-    bool stop_sent;
-    bool stopped; /* The core is STOPPED. */
+    bool stop_queued;
+    bool stopped; /* Seen the core's STOPPED status. */
+
+    /* Untaken events keep their loans. The next poll's COMPLETEs and STOP
+     * must be offered even if the request queue is still blocked. */
+    struct vsr_io_event priority[PRIORITY_EVENTS];
+    uint32_t priority_count;
+    struct vsr_io_event request_events[EVENTS];
+    uint32_t request_count;
 
     /* Routes are numbered in the order of their REQUESTs, from 1. */
     uint64_t routes;
@@ -178,17 +194,39 @@ void kv_log(const char *format, ...)
     fprintf(stderr, "kv %" PRIu32 ": %s\n", log_node, line);
 }
 
-/* Ends the process with status 1, in the order of any other stop. */
-__attribute__((format(printf, 2, 3))) static void fail(struct server *s,
-                                                       const char *format, ...)
-{
-    char line[256];
-    va_list arguments;
+enum app_failure {
+    APP_OK,
+    APP_NO_RESULTS,
+    APP_LOG_FULL,
+    APP_UNKNOWN_OP,
+    APP_BAD_STATUS,
+    APP_SIGNAL_READ,
+    APP_REFUSED_EVENT,
+};
 
-    va_start(arguments, format);
-    (void)vsnprintf(line, sizeof(line), format, arguments);
-    va_end(arguments);
-    kv_log("failed: %s", line);
+/* Values, not borrowed pointers to forwarded op data. A poll emits at most
+ * one STATUS for our one replica; a signal read is single-shot. */
+struct effects {
+    bool signal_seen;
+    uint32_t signal_number;
+    bool status_changed;
+    struct vsr_status status;
+    struct vsr_io_store_status store;
+    bool stopping;
+    enum app_failure failure;
+    uint64_t detail;
+    int code;
+};
+
+/* Fail in the order of an ordinary STOP if the engine can still run. */
+static void fail(struct server *s, struct effects *effects,
+                 enum app_failure failure, uint64_t detail, int code)
+{
+    if (effects->failure == APP_OK) {
+        effects->failure = failure;
+        effects->detail = detail;
+        effects->code = code;
+    }
     s->exit_status = KV_FAILED;
     s->stopping = true;
 }
@@ -304,7 +342,8 @@ static void apply_entry(struct server *s, const struct vsr_entry *entry,
     }
 }
 
-static struct vsr_io_event apply(struct server *s, const struct vsr_op *op)
+static struct vsr_io_event apply(struct server *s, const struct vsr_op *op,
+                                 struct effects *effects)
 {
     const struct vsr_apply *apply = op->data;
     uint32_t index = 0;
@@ -315,7 +354,7 @@ static struct vsr_io_event apply(struct server *s, const struct vsr_op *op)
         index++;
     }
     if (index == RESULTS_LOANS || apply->batch.count > BATCH_ENTRIES) {
-        fail(s, "an APPLY without a place for its results");
+        fail(s, effects, APP_NO_RESULTS, 0, 0);
         return complete(s, op, VSR_IO_FAILED);
     }
     loan = &s->results[index];
@@ -344,7 +383,7 @@ static void release(struct server *s, uint64_t lease)
 
 /* Executes an op. Returns whether it has a completion, in *event. */
 static bool execute(struct server *s, const struct vsr_op *op,
-                    struct vsr_io_event *event)
+                    struct vsr_io_event *event, struct effects *effects)
 {
     const struct vsr_snapshot_task *task = op->data;
 
@@ -353,7 +392,7 @@ static bool execute(struct server *s, const struct vsr_op *op,
         release(s, op->arg);
         return false;
     case VSR_OP_APPLY:
-        *event = apply(s, op);
+        *event = apply(s, op, effects);
         return true;
     case VSR_OP_REPLY:
         if (op->arg > s->routes_taken) {
@@ -372,39 +411,25 @@ static bool execute(struct server *s, const struct vsr_op *op,
         break;
     case VSR_OP_SNAPSHOT_CAPTURE:
         /* checkpoint_interval is 0, so only a full log asks for one. */
-        fail(s,
-             "the log is full, after %" PRIu64
-             " operations, and this service takes no snapshots",
-             task->op);
+        fail(s, effects, APP_LOG_FULL, task->op, 0);
         *event = complete(s, op, VSR_IO_FAILED);
         return true;
     default:
         break;
     }
-    fail(s, "this service doesn't support operation %" PRIu32 " of the core",
-         op->type);
+    fail(s, effects, APP_UNKNOWN_OP, op->type, 0);
     *event = complete(s, op, VSR_IO_FAILED);
-    return true;
+    return op->id != 0;
 }
 
-static void note_status(struct server *s, const struct vsr_status *status)
+static void note_status(struct server *s, const struct vsr_status *status,
+                        struct effects *effects)
 {
-    struct vsr_io_store_status store;
-
-    vsr_io_replica_status(s->replica, NULL, &store);
-    kv_log("%s, view %" PRIu64 ", primary %" PRIu64 ", committed %" PRIu64,
-           state_name(status->state), status->view, status->primary,
-           status->committed);
-    log_waiting(status->waiting, store.waiting);
+    effects->status_changed = true;
+    effects->status = *status;
+    vsr_io_replica_status(s->replica, NULL, &effects->store);
     if (status->state == VSR_STATE_FAILED && s->exit_status == KV_DONE) {
-        if (store.refused == VSR_IO_STORE_REFUSED_USED) {
-            fail(s, "%s isn't empty: a node ran there", s->options->directory);
-        } else if (store.error != 0) {
-            fail(s, "the log in %s: %s", s->options->directory,
-                 strerror(-store.error));
-        } else {
-            fail(s, "the replica: %s", failure_name(status->failure.code));
-        }
+        fail(s, effects, APP_BAD_STATUS, 0, 0);
     }
     s->stopped = s->stopped || status->state == VSR_STATE_STOPPED;
 }
@@ -421,11 +446,9 @@ static bool take_request(struct server *s, struct vsr_io_event *event)
     struct request_loan *loan;
     uint32_t index = 0;
 
-    /* The engine's queue must never be full. The REQUEST it refused would wait
-     * in front of later COMPLETEs, the very ones that it may wait for
-     * (docs/design/open/run-loop-completion-behind-requests.md). Connections
-     * alone don't bound the queue: a retry frees the place of an attempt that
-     * may still be in it. */
+    /* Bound requests here and in the engine together. Connections alone don't
+     * bound the queue: a retry frees the place of an attempt that may still
+     * be in it. A reply or RELEASE proves the core saw that route. */
     if (s->routes - s->routes_taken >= EVENTS) {
         return false;
     }
@@ -462,131 +485,201 @@ static bool take_request(struct server *s, struct vsr_io_event *event)
 }
 
 /* -------------------------------------------------------------------------
- * The loop's hooks
+ * One iteration: all the inputs and outputs are records. No system calls.
  * ---------------------------------------------------------------------- */
 
-static uint64_t now(const struct server *s)
+static int dispatch(struct server *s, uint64_t now_ns,
+                    const struct vsr_io_cqe *cqe, struct effects *effects)
 {
-    return s->ring.ops->now(s->ring.ctx);
-}
+    uint8_t owner = VSR_IO_OWNER(cqe->user_data);
 
-/* The stop of include/vsr-io.h: STOP, then detach once the core is STOPPED and
- * the store has written what it holds, then close. vsr_io_run returns when the
- * engine is closed. Returns the events it added. */
-static uint32_t stop(struct server *s, struct vsr_io_event *event)
-{
-    int rc;
-
-    s->connections.closing = true;
-    if (!s->stop_sent) {
-        s->stop_sent = true;
-        kv_log("stopping");
-        *event = core_event(s, VSR_EVENT_STOP, 0, NULL, 0);
-        return 1;
+    if (owner == OWNER_ENGINE) {
+        return vsr_io_complete(s->io, cqe, 1);
     }
-    if (!s->stopped || s->replica == NULL) {
-        return 0;
+    /* Unlike the engine, kv arms only single-shot records. The final CQE
+     * relinquishes their buffers and, for ACCEPT, passes ownership of an fd. */
+    if ((cqe->flags & VSR_IO_CQE_MORE) != 0) {
+        return VSR_EINVAL;
     }
-    rc = vsr_io_detach(s->replica);
-    if (rc == VSR_EBUSY) {
-        return 0;
+    if (owner == OWNER_CONNECTIONS) {
+        kv_connections_complete(&s->connections, cqe, now_ns);
+        return VSR_OK;
     }
-    if (rc != VSR_OK || vsr_deinit(vsr_io_replica_core(s->replica)) != VSR_OK ||
-        vsr_io_close(s->io) != VSR_OK) {
-        kv_log("failed: a stopped replica can't be detached");
-        s->exit_status = KV_FAILED;
+    if (cqe->user_data != VSR_IO_USER_DATA(OWNER_SIGNAL, 0) ||
+        !s->signal_armed) {
+        return VSR_EINVAL;
     }
-    s->replica = NULL;
-    return 0;
-}
-
-static uint32_t hook_step(void *ctx, const struct vsr_io_op *ops,
-                          uint32_t count, struct vsr_io_event *events,
-                          uint32_t capacity)
-{
-    struct server *s = ctx;
-    uint32_t added = 0;
-
-    /* capacity is limits.ops + limits.events, less the events that the engine
-     * hasn't taken. There are none (take_request), so all that follows fits. */
-    for (uint32_t i = 0; i < count && added < capacity; ++i) {
-        if (ops[i].kind == VSR_IO_OP_STATUS) {
-            note_status(s, ops[i].op.data);
-        } else if (ops[i].kind == VSR_IO_OP_CORE &&
-                   execute(s, &ops[i].op, &events[added])) {
-            added++;
-        }
-    }
-    /* COMPLETEs first, so that no request is ever in front of one. */
-    if (s->stopping) {
-        if (added < capacity) {
-            added += stop(s, &events[added]);
-        }
-    } else {
-        while (added < capacity && take_request(s, &events[added])) {
-            added++;
-        }
-    }
-    /* The legacy loop may skip hook_prepare when its SQ batch is full, but
-     * always calls this hook before waiting. */
-    kv_connections_flush(&s->connections);
-    return added;
-}
-
-static void hook_complete(void *ctx, const struct vsr_io_cqe *cqe)
-{
-    struct server *s = ctx;
-
-    if (VSR_IO_OWNER(cqe->user_data) == OWNER_CONNECTIONS) {
-        kv_connections_complete(&s->connections, cqe, now(s));
-        return;
+    s->signal_armed = false;
+    if (s->stopping && cqe->result == -ECANCELED) {
+        return VSR_OK;
     }
     if (cqe->result == (int32_t)sizeof(s->signal)) {
-        kv_log("got %s", strsignal((int)s->signal.ssi_signo));
+        effects->signal_seen = true;
+        effects->signal_number = s->signal.ssi_signo;
         s->stopping = true;
     } else {
-        fail(s, "can't read signals: %s", strerror(-cqe->result));
+        int error = cqe->result < 0 ? -cqe->result : EIO;
+
+        fail(s, effects, APP_SIGNAL_READ, 0, error);
     }
+    return VSR_OK;
 }
 
-static uint64_t hook_prepare(void *ctx, struct vsr_io_sqe *sqes,
-                             uint32_t capacity, uint32_t *count)
+/* The engine takes a prefix. Keep the rest, except for a permanent refusal
+ * whose data the engine never borrowed. Report progress only on a take or a
+ * drop: a blocked prefix alone doesn't justify polling with no new inputs. */
+static bool submit(struct server *s, struct vsr_io_event *events,
+                   uint32_t *count, struct effects *effects)
 {
-    struct server *s = ctx;
-    struct vsr_io_stats stats;
+    uint32_t taken = 0;
+    int rc;
 
-    vsr_io_get_stats(s->io, &stats);
-    if (stats.waiting != s->engine_waiting) {
-        s->engine_waiting = stats.waiting;
-        kv_log(stats.waiting != 0 ? "the network or the ring waits: %s"
-                                  : "the network and the ring go on: %s",
-               strerror(stats.waiting));
+    if (*count == 0) {
+        return false;
     }
-    if (!s->signal_armed && capacity > 0) {
-        memset(&sqes[0], 0, sizeof(sqes[0]));
-        sqes[0].opcode = VSR_IO_SQE_READ;
-        sqes[0].fd = s->signal_fd;
-        sqes[0].addr = &s->signal;
-        sqes[0].length = sizeof(s->signal);
-        sqes[0].user_data = VSR_IO_USER_DATA(OWNER_SIGNAL, 0);
+    rc = vsr_io_submit(s->io, events, *count, &taken);
+    if (rc != VSR_OK && rc != VSR_AGAIN) {
+        const struct vsr_event *refused = &events[taken].event;
+
+        if (refused->lease != 0) {
+            release(s, refused->lease);
+        }
+        fail(s, effects, APP_REFUSED_EVENT, refused->type, rc);
+        taken++;
+    }
+    if (taken != 0) {
+        *count -= taken;
+        memmove(events, events + taken, (size_t)*count * sizeof(*events));
+    }
+    return taken != 0;
+}
+
+static void prepare_app(struct server *s, uint64_t now_ns,
+                        struct vsr_io_sqe sqes[IO_BATCH], uint32_t *count,
+                        uint64_t *deadline)
+{
+    uint64_t app_deadline;
+
+    if (!s->signal_armed) {
+        if (*count == IO_BATCH) {
+            *deadline = now_ns;
+            return;
+        }
+        sqes[(*count)++] = (struct vsr_io_sqe){
+            .opcode = VSR_IO_SQE_READ,
+            .fd = s->signal_fd,
+            .addr = &s->signal,
+            .length = sizeof(s->signal),
+            .user_data = VSR_IO_USER_DATA(OWNER_SIGNAL, 0),
+        };
         s->signal_armed = true;
-        *count = 1;
     }
-    return kv_connections_prepare(&s->connections, now(s), sqes, capacity,
-                                  count);
+    app_deadline =
+        kv_connections_prepare(&s->connections, now_ns, sqes, IO_BATCH, count);
+    if (app_deadline < *deadline) {
+        *deadline = app_deadline;
+    }
 }
 
-static void hook_refused(void *ctx, const struct vsr_io_event *event,
-                         int status)
-{
-    struct server *s = ctx;
+struct iteration {
+    struct vsr_io_sqe sqes[IO_BATCH];
+    uint32_t count;
+    uint64_t deadline;
+    bool prepared;
+    struct effects effects;
+};
 
-    /* The event wasn't taken, so its data is ours again. */
-    if (event->event.lease != 0) {
-        release(s, event->event.lease);
+static int iterate(struct server *s, uint64_t now_ns,
+                   const struct vsr_io_cqe *cqes, uint32_t reaped,
+                   uint32_t room, struct iteration *out)
+{
+    struct vsr_io_op ops[IO_OPS];
+    struct effects *effects = &out->effects;
+    uint32_t count, flags;
+    bool progress;
+    int rc;
+
+    out->count = 0;
+    out->deadline = now_ns;
+    out->prepared = false;
+    *effects = (struct effects){0};
+    for (uint32_t i = 0; i < reaped; ++i) {
+        rc = dispatch(s, now_ns, &cqes[i], effects);
+        if (rc != VSR_OK) {
+            return rc;
+        }
     }
-    fail(s, "the engine refused event %" PRIu32 ": %d", event->event.type,
-         status);
+    rc = vsr_io_poll(s->io, now_ns, ops, IO_OPS, &count, &flags);
+    if (rc != VSR_OK) {
+        return rc;
+    }
+    /* Consume the entire poll before the next engine call can invalidate an
+     * op. Only the completed effects and our own loan pointers survive it. */
+    for (uint32_t i = 0; i < count; ++i) {
+        struct vsr_io_event event;
+
+        switch (ops[i].kind) {
+        case VSR_IO_OP_STATUS:
+            note_status(s, ops[i].op.data, effects);
+            continue;
+        case VSR_IO_OP_CORE:
+            if (!execute(s, &ops[i].op, &event, effects)) {
+                continue;
+            }
+            break;
+        case VSR_IO_OP_STREAM_SERVE:
+            /* A peer can ask for a user stream, but kv serves none. */
+            event = (struct vsr_io_event){
+                .kind = VSR_IO_EVENT_COMPLETE,
+                .event = {.id = ops[i].op.id, .status = VSR_IO_FAILED},
+            };
+            break;
+        case VSR_IO_OP_STREAM_END:
+            continue; /* No caller streams to account for. */
+        default:
+            /* Trusted handshakes, configured peers, no outgoing streams. */
+            return VSR_EINVAL;
+        }
+        if (s->priority_count == PRIORITY_EVENTS) {
+            return VSR_ELIMIT;
+        }
+        s->priority[s->priority_count++] = event;
+    }
+    if (s->stopping && !s->stop_queued && !s->stopped) {
+        if (s->priority_count == PRIORITY_EVENTS) {
+            return VSR_ELIMIT;
+        }
+        s->priority[s->priority_count++] =
+            core_event(s, VSR_EVENT_STOP, 0, NULL, 0);
+        s->stop_queued = true;
+        effects->stopping = true;
+    }
+    progress = submit(s, s->priority, &s->priority_count, effects);
+    if (!s->stopping && s->priority_count == 0) {
+        while (s->request_count < EVENTS &&
+               take_request(s, &s->request_events[s->request_count])) {
+            s->request_count++;
+        }
+        progress |= submit(s, s->request_events, &s->request_count, effects);
+    }
+    if (s->stopping) {
+        s->connections.closing = true;
+        /* Never give STOP new requests to reject. These aren't in the engine;
+         * loans for requests it took still wait for RELEASE. */
+        while (s->request_count != 0) {
+            release(s, s->request_events[--s->request_count].event.lease);
+        }
+    }
+    if ((flags & VSR_IO_POLL_MORE) != 0 || progress || room < IO_BATCH) {
+        return VSR_OK; /* More polling or submission needed before prepare. */
+    }
+    rc = vsr_io_prepare(s->io, now_ns, out->sqes, IO_BATCH, &out->count,
+                        &out->deadline);
+    out->prepared = rc == VSR_OK;
+    if (out->prepared && !s->stopping) {
+        prepare_app(s, now_ns, out->sqes, &out->count, &out->deadline);
+    }
+    return rc;
 }
 
 /* -------------------------------------------------------------------------
@@ -607,8 +700,7 @@ static bool allocate(const struct vsr_io_need *need,
     return region->base != NULL;
 }
 
-/* For the calls that return an enum vsr_result or a negative errno. */
-static bool started(const char *what, int rc)
+static bool system_ok(const char *what, int rc)
 {
     struct rlimit limit;
 
@@ -620,13 +712,31 @@ static bool started(const char *what, int rc)
                "(ulimit -l) is %" PRIu64
                " KiB, for all processes of this user together",
                what, (uint64_t)limit.rlim_cur / 1024);
-    } else if (rc >= VSR_EBUSY) {
-        /* Those results are also the numbers of EPERM, ENOENT and ESRCH. */
-        kv_log("failed: %s: the options are wrong (%d)", what, rc);
     } else {
         kv_log("failed: %s: %s", what, strerror(-rc));
     }
     return false;
+}
+
+static bool options_ok(const char *what, int rc)
+{
+    if (rc != VSR_OK) {
+        kv_log("failed: %s: the options are wrong (%d)", what, rc);
+    }
+    return rc == VSR_OK;
+}
+
+/* Only init and attach can have either vocabulary. These three VSR results
+ * also have the numbers of EPERM, ENOENT and ESRCH. Don't guess which. */
+static bool registered(const char *what, int rc)
+{
+    if (rc < VSR_OK && rc >= VSR_EBUSY) {
+        kv_log("failed: %s: the options are wrong or registration failed "
+               "(%d: %s)",
+               what, rc, strerror(-rc));
+        return false;
+    }
+    return system_ok(what, rc);
 }
 
 /* The signals come as bytes to read, on the ring like all else. */
@@ -638,10 +748,10 @@ static bool open_signals(struct server *s)
     (void)sigaddset(&signals, SIGTERM);
     (void)sigaddset(&signals, SIGINT);
     if (sigprocmask(SIG_BLOCK, &signals, NULL) != 0) {
-        return started("signals", -errno);
+        return system_ok("signals", -errno);
     }
     s->signal_fd = signalfd(-1, &signals, SFD_CLOEXEC);
-    return started("signals", s->signal_fd < 0 ? -errno : 0);
+    return system_ok("signals", s->signal_fd < 0 ? -errno : 0);
 }
 
 /* The ring and its tables of files and buffers, which are the engine's alone:
@@ -649,37 +759,15 @@ static bool open_signals(struct server *s)
  * status. */
 static int open_ring(struct server *s)
 {
-    struct vsr_io_uring_options options;
-    struct vsr_io_need need;
-    struct vsr_io_region memory;
-    int rc;
+    bool no_ring;
+    int rc = kv_ring_open(&s->ring, FILE_SLOTS, 2, &no_ring);
 
-    memset(&options, 0, sizeof(options));
-    options.sq_entries = 64;
-    options.cq_entries = 256;
-    options.file_slots = FILE_SLOTS;
-    options.buffer_regions = 2; /* The pool and the tail ring. */
-    options.sqpoll_cpu = UINT32_MAX;
-    if (!started("the ring", vsr_io_uring_layout(&options, &need)) ||
-        !allocate(&need, &memory)) {
-        return KV_FAILED;
-    }
-    s->ring_memory = memory.base;
-    rc = vsr_io_uring_init(memory.base, memory.size, &options, &s->ring);
-    if (rc == -ENOSYS || rc == -EPERM) {
+    if (no_ring) {
         kv_log("failed: this machine can't make an io_uring: %s",
                strerror(-rc));
         return KV_NO_RING;
     }
-    if (!started("the ring", rc) ||
-        !started("the ring's files", s->ring.ops->register_files(
-                                         s->ring.ctx, options.file_slots)) ||
-        !started("the ring's buffers",
-                 s->ring.ops->register_buffers(s->ring.ctx,
-                                               options.buffer_regions))) {
-        return KV_FAILED;
-    }
-    return KV_DONE;
+    return system_ok("the ring", rc) ? KV_DONE : KV_FAILED;
 }
 
 static struct vsr_io_address peer_address(const struct sockaddr_in *address)
@@ -700,7 +788,7 @@ static bool open_engine(struct server *s)
     struct vsr_io_layout layout;
 
     memset(&options, 0, sizeof(options));
-    options.executor = s->ring;
+    options.executor = kv_ring_registrar(s->ring);
     options.node = s->options->node;
     options.listen = &own;
     options.listen_count = 1;
@@ -713,8 +801,8 @@ static bool open_engine(struct server *s)
     options.limits.streams = STREAMS;
     options.limits.stream_window = STREAM_WINDOW;
     options.limits.events = EVENTS;
-    options.limits.ops = 32;
-    options.limits.batch = 32;
+    options.limits.ops = IO_OPS;
+    options.limits.batch = IO_BATCH;
     options.limits.slabs = SLABS;
     options.limits.slab_bytes = SLAB_BYTES;
     options.limits.file_slots = FILE_SLOTS;
@@ -726,20 +814,21 @@ static bool open_engine(struct server *s)
     options.send_coalesce_bytes = 64 * KIB;
     options.zero_copy_bytes = 16 * KIB;
     options.stream_chunk_bytes = 16 * KIB;
-    if (!started("the engine", vsr_io_layout(&options, &layout)) ||
+    if (!options_ok("the engine", vsr_io_layout(&options, &layout)) ||
         !allocate(&layout.metadata, &s->engine_memory) ||
         !allocate(&layout.payload, &s->pool_memory) ||
-        !started("the engine's payload pool",
-                 vsr_io_init(&options, &s->engine_memory, &s->pool_memory,
-                             &s->io))) {
+        !registered("the engine's payload pool",
+                    vsr_io_init(&options, &s->engine_memory, &s->pool_memory,
+                                &s->io))) {
         return false;
     }
     for (uint32_t i = 1; i <= KV_NODES; ++i) {
         struct vsr_io_address peer = peer_address(&s->options->peers[i - 1]);
 
         if (i != s->options->node &&
-            (!started("a peer's address", vsr_io_node_set(s->io, i, &peer)) ||
-             !started("a peer", vsr_io_authorize(s->io, cluster, i, i)))) {
+            (!options_ok("a peer's address",
+                         vsr_io_node_set(s->io, i, &peer)) ||
+             !options_ok("a peer", vsr_io_authorize(s->io, cluster, i, i)))) {
             return false;
         }
     }
@@ -764,9 +853,10 @@ static bool attach(struct server *s)
     memset(&options, 0, sizeof(options));
     options.path = s->options->directory;
     core->cluster = cluster;
-    if (getrandom(&core->incarnation, sizeof(core->incarnation), 0) !=
-        (ssize_t)sizeof(core->incarnation)) {
-        return started("a random number", -errno);
+    ssize_t random_bytes =
+        getrandom(&core->incarnation, sizeof(core->incarnation), 0);
+    if (random_bytes != (ssize_t)sizeof(core->incarnation)) {
+        return system_ok("a random number", random_bytes < 0 ? -errno : -EIO);
     }
     core->replica = s->options->node;
     core->seed = &seed;
@@ -778,7 +868,7 @@ static bool attach(struct server *s)
     core->transfer_timeout_ns = 2000 * MILLISECOND;
     core->checkpoint_interval = 0;
 
-    limits->operations = 32;
+    limits->operations = CORE_OPS;
     limits->input_leases = INPUT_LEASES;
     limits->pending_requests = KV_CONNECTIONS;
     limits->pending_reads = 1; /* None comes, but 0 is no limit. */
@@ -808,13 +898,13 @@ static bool attach(struct server *s)
     store->direct_io = 1;
     store->sync_mode = VSR_IO_SYNC_FDATASYNC;
 
-    if (!started("the replica",
-                 vsr_io_replica_layout(s->io, &options, &layout)) ||
+    if (!options_ok("the replica",
+                    vsr_io_replica_layout(s->io, &options, &layout)) ||
         !allocate(&layout.metadata, &s->replica_memory) ||
         !allocate(&layout.tail, &s->tail_memory) ||
-        !started("the replica and its log's buffers",
-                 vsr_io_attach(s->io, &options, &s->replica_memory,
-                               &s->tail_memory, &s->replica))) {
+        !registered("the replica and its log's buffers",
+                    vsr_io_attach(s->io, &options, &s->replica_memory,
+                                  &s->tail_memory, &s->replica))) {
         return false;
     }
     kv_log("started over %s, with %zu KiB of locked memory",
@@ -835,10 +925,10 @@ static int start(struct server *s)
     if (status != KV_DONE) {
         return status;
     }
-    return started("the clients' address",
-                   kv_connections_open(&s->connections, OWNER_CONNECTIONS,
-                                       s->options->node,
-                                       &s->options->clients)) &&
+    return system_ok("the clients' address",
+                     kv_connections_open(&s->connections, OWNER_CONNECTIONS,
+                                         s->options->node,
+                                         &s->options->clients)) &&
                    open_engine(s) && attach(s)
                ? KV_DONE
                : KV_FAILED;
@@ -848,17 +938,269 @@ static int start(struct server *s)
  * The process
  * ---------------------------------------------------------------------- */
 
+static void flush(struct server *s, const struct effects *effects)
+{
+    if (effects->signal_seen) {
+        kv_log("got %s", strsignal((int)effects->signal_number));
+    }
+    if (effects->status_changed) {
+        const struct vsr_status *status = &effects->status;
+
+        kv_log("%s, view %" PRIu64 ", primary %" PRIu64 ", committed %" PRIu64,
+               state_name(status->state), status->view, status->primary,
+               status->committed);
+        log_waiting(status->waiting, effects->store.waiting);
+    }
+    switch (effects->failure) {
+    case APP_OK:
+        break;
+    case APP_NO_RESULTS:
+        kv_log("failed: an APPLY without a place for its results");
+        break;
+    case APP_LOG_FULL:
+        kv_log("failed: the log is full, after %" PRIu64
+               " operations, and this service takes no snapshots",
+               effects->detail);
+        break;
+    case APP_UNKNOWN_OP:
+        kv_log("failed: this service doesn't support operation %" PRIu64
+               " of the core",
+               effects->detail);
+        break;
+    case APP_BAD_STATUS:
+        if (effects->store.refused == VSR_IO_STORE_REFUSED_USED) {
+            kv_log("failed: %s isn't empty: a node ran there",
+                   s->options->directory);
+        } else if (effects->store.error != 0) {
+            kv_log("failed: the log in %s: %s", s->options->directory,
+                   strerror(-effects->store.error));
+        } else {
+            kv_log("failed: the replica: %s",
+                   failure_name(effects->status.failure.code));
+        }
+        break;
+    case APP_SIGNAL_READ:
+        kv_log("failed: can't read signals: %s", strerror(effects->code));
+        break;
+    case APP_REFUSED_EVENT:
+        kv_log("failed: the engine refused event %" PRIu64 ": %d",
+               effects->detail, effects->code);
+        break;
+    }
+    if (effects->stopping) {
+        kv_log("stopping");
+    }
+    kv_connections_flush(&s->connections);
+}
+
+/* On an unprovable teardown leave all potentially live targets alone. The
+ * process goes away, not just the ring fd, whose close isn't synchronous. */
+static _Noreturn void fatal_errno(const char *what, int rc)
+{
+    kv_log("failed: %s: %s (errno %d)", what, strerror(-rc), -rc);
+    (void)fflush(stderr);
+    _Exit(KV_FAILED);
+}
+
+static _Noreturn void fatal_result(const char *what, int rc)
+{
+    kv_log("failed: %s (VSR result %d)", what, rc);
+    (void)fflush(stderr);
+    _Exit(KV_FAILED);
+}
+
+static uint64_t monotonic(void)
+{
+    struct timespec time;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &time) != 0) {
+        fatal_errno("the monotonic clock", -errno);
+    }
+    return (uint64_t)time.tv_sec * SECOND + (uint64_t)time.tv_nsec;
+}
+
+static void enter_ring(struct server *s, uint64_t deadline)
+{
+    int rc = kv_ring_enter(s->ring, deadline);
+
+    if (rc < 0) {
+        fatal_errno("entering the ring", rc);
+    }
+}
+
+static void submit_pause(void)
+{
+    const struct timespec pause = {.tv_nsec = (long)MILLISECOND};
+
+    (void)nanosleep(&pause, NULL);
+}
+
+static uint32_t wait_for_ring(struct server *s, uint64_t deadline,
+                              uint32_t sq_capacity,
+                              struct vsr_io_cqe cqes[IO_BATCH])
+{
+    for (;;) {
+        uint32_t room = kv_ring_room(s->ring);
+        uint32_t reaped;
+
+        enter_ring(s, deadline);
+        reaped = kv_ring_reap(s->ring, cqes, IO_BATCH);
+        if (room == sq_capacity || reaped != 0 ||
+            kv_ring_room(s->ring) > room) {
+            return reaped;
+        }
+        /* Nothing submitted or reaped: retry the same mapped entries. Don't
+         * poll the application again, or wait on an unsubmitted entry. */
+        submit_pause();
+    }
+}
+
+static void close_engine(struct server *s)
+{
+    int rc = vsr_io_close(s->io);
+
+    if (rc != VSR_OK) {
+        fatal_result("the engine can't be closed", rc);
+    }
+}
+
+/* Detach can register memory and requires a drained store and no forwarded
+ * op naming this replica. A busy detach leaves everything for the next turn. */
+static bool detach_stopped(struct server *s)
+{
+    struct vsr *core;
+    int rc;
+
+    if (!s->stopped || s->replica == NULL) {
+        return false;
+    }
+    core = vsr_io_replica_core(s->replica);
+    rc = vsr_io_detach(s->replica);
+    if (rc == VSR_EBUSY) {
+        return false;
+    }
+    if (rc == VSR_OK) {
+        rc = vsr_deinit(core);
+    }
+    if (rc != VSR_OK) {
+        fatal_result("a stopped replica can't be detached", rc);
+    }
+    s->replica = NULL;
+    close_engine(s);
+    return true;
+}
+
+static struct vsr_io_stats engine_stats(struct server *s)
+{
+    struct vsr_io_stats stats;
+
+    vsr_io_get_stats(s->io, &stats);
+    if (stats.failure != 0) {
+        fatal_errno("the engine's ring", stats.failure);
+    }
+    if (stats.waiting != s->engine_waiting) {
+        s->engine_waiting = stats.waiting;
+        kv_log(stats.waiting != 0 ? "the network or the ring waits: %s"
+                                  : "the network and the ring go on: %s",
+               strerror(stats.waiting));
+    }
+    return stats;
+}
+
 static void run(struct server *s)
 {
-    struct vsr_io_hooks hooks = {s, hook_complete, hook_step, hook_prepare,
-                                 hook_refused};
-    int rc = vsr_io_run(s->io, &hooks);
+    const uint32_t sq_capacity = kv_ring_room(s->ring); /* Nothing published. */
+    struct vsr_io_cqe cqes[IO_BATCH];
+    uint32_t reaped = 0;
 
-    if (rc == VSR_OK) {
-        rc = vsr_io_deinit(s->io);
+    for (;;) {
+        struct iteration turn;
+        uint64_t now_ns = monotonic();
+        uint32_t room = kv_ring_room(s->ring);
+        int rc = iterate(s, now_ns, cqes, reaped, room, &turn);
+
+        flush(s, &turn.effects);
+        if (rc != VSR_OK) {
+            fatal_result("the engine iteration failed", rc);
+        }
+        struct vsr_io_stats stats = engine_stats(s);
+        if (turn.count != 0) {
+            kv_ring_publish(s->ring, turn.sqes, turn.count);
+        }
+        if (detach_stopped(s) || stats.closed) {
+            /* Detach and close can schedule more records. Once closed, still
+             * submit any final published records before cancelling app I/O. */
+            turn.deadline = now_ns;
+        }
+        if (stats.closed && turn.prepared && turn.count == 0 &&
+            room == sq_capacity) {
+            return;
+        }
+        reaped = wait_for_ring(s, turn.deadline, sq_capacity, cqes);
     }
-    if (!started("the engine", rc)) {
-        s->exit_status = KV_FAILED;
+}
+
+static bool app_pending(const struct server *s)
+{
+    if (s->signal_armed || s->connections.accepting) {
+        return true;
+    }
+    for (uint32_t i = 0; i < KV_CONNECTIONS; ++i) {
+        if (s->connections.places[i].in_flight) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Engine close proves its tracked work is over; the SQ is consumed. For the
+ * app, only the terminal CQEs prove quiescence. Dispatch even an ACCEPT that
+ * succeeded during cancellation, so teardown owns the new descriptor. */
+static void drain_app(struct server *s)
+{
+    struct vsr_io_cqe cqes[IO_BATCH];
+    uint64_t deadline = monotonic() + SECOND;
+    bool cancelled = false;
+
+    for (;;) {
+        uint32_t reaped = kv_ring_reap(s->ring, cqes, IO_BATCH);
+        uint64_t now_ns = monotonic();
+        struct effects effects = {0};
+
+        if (reaped != 0) {
+            for (uint32_t i = 0; i < reaped; ++i) {
+                int rc = dispatch(s, now_ns, &cqes[i], &effects);
+
+                if (rc != VSR_OK) {
+                    fatal_result("draining ring completions", rc);
+                }
+            }
+            flush(s, &effects);
+            (void)engine_stats(s);
+            continue;
+        }
+        if (cancelled && !app_pending(s)) {
+            return;
+        }
+        if (now_ns >= deadline) {
+            fatal_errno("draining the ring", -ETIME);
+        }
+        if (!cancelled) {
+            int rc = kv_ring_cancel(s->ring);
+
+            if (rc != 0 && rc != -EBUSY) {
+                fatal_errno("cancelling the ring", rc);
+            }
+            cancelled = rc == 0;
+            /* Flush deferred task work/CQ overflow without waiting. Then
+             * reap before checking for app records that still need a wait. */
+            enter_ring(s, now_ns);
+            if (!cancelled) {
+                submit_pause();
+            }
+        } else {
+            enter_ring(s, deadline);
+        }
     }
 }
 
@@ -878,10 +1220,20 @@ int kv_serve(const struct kv_server_options *options)
     s->exit_status = start(s);
     if (s->exit_status == KV_DONE) {
         run(s);
+        drain_app(s);
+    } else if (s->io != NULL) {
+        /* No replica was attached and nothing was prepared. There are only
+         * registrations to unwind. The ring must outlive the registrar. */
+        close_engine(s);
+        if (!engine_stats(s).closed) {
+            fatal_result("the unused engine isn't closed", VSR_EBUSY);
+        }
     }
-    /* The ring goes first: it cancels what is in flight, the server's own
-     * records included, and lets go of the memory. */
-    vsr_io_uring_deinit(&s->ring);
+    if (s->io != NULL &&
+        !system_ok("releasing the engine's buffers", vsr_io_deinit(s->io))) {
+        s->exit_status = KV_FAILED;
+    }
+    kv_ring_close(s->ring);
     kv_connections_close(&s->connections);
     if (s->signal_fd >= 0) {
         (void)close(s->signal_fd);
@@ -890,7 +1242,6 @@ int kv_serve(const struct kv_server_options *options)
     free(s->replica_memory.base);
     free(s->pool_memory.base);
     free(s->engine_memory.base);
-    free(s->ring_memory);
     status = s->exit_status;
     free(s);
     if (status == KV_DONE) {
