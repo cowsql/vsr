@@ -334,7 +334,10 @@ and a wake poll whose multishot ended is re-armed by the next
 - `provide`: writes `struct io_uring_buf` entries, then publishes the
   16-bit tail, which overlays entry 0, with a release store. Before
   answering `-ENOSPC` it reads the kernel's head
-  (`IORING_REGISTER_PBUF_STATUS`).
+  (`IORING_REGISTER_PBUF_STATUS`, decisions/provided-ring-head). This register
+  call waits for neither disk nor network. Only a query advances the cached
+  head, so expect one about once per ring's worth of buffers provided in
+  normal operation. A failed query returns its negative errno.
 
 ### Clock, entropy and wake
 
