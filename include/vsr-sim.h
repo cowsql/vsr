@@ -233,6 +233,10 @@ struct vsr_sim_options {
     uint32_t file_slots;     /* Registered file table size per node executor. */
     uint32_t buffer_regions; /* Registered buffer table size per node. */
     struct vsr_sim_faults faults;
+    /* A positive TCP zero-copy SEND's NOTIF waits this long after its
+     * accepted bytes arrive, unless reverse traffic ACKs them sooner.
+     * Zero selects 40 ms. Applies to same-node TCP as well. */
+    uint64_t delayed_ack_ns;
 };
 
 /*
@@ -337,10 +341,11 @@ struct vsr_io_registrar vsr_sim_registrar(struct vsr_sim *sim, uint32_t node);
  * is due anywhere it moves the clock to the earliest pending event or node
  * wake time (a deadline, or the end of min_wait_ns with a completion queued)
  * and returns 0; when there is neither it returns -1, meaning only a harness
- * action or a wake can make progress. A cancelled timer, a timer superseded
- * by TIMEOUT_UPDATE, a segment a partition or stall holds, the events of a
- * freed connection, the records of a hung disk, and the events of a crashed
- * node are not pending: they neither count nor move the clock.
+ * action or a wake can make progress. A cancelled or superseded timer
+ * (TIMEOUT_UPDATE or an earlier NOTIF), a segment a partition or stall holds,
+ * the events of a freed connection, the records of a hung disk, and the
+ * events of a crashed node are not pending: they neither count nor move
+ * the clock.
  * The harness pattern is: run every ready node's iteration, then advance.
  * A node that is ready is run before the clock moves, so a node never
  * misses its own deadline by more than the clock jitter it configured.

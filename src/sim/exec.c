@@ -455,6 +455,17 @@ void vsr_sim_exec_arm(struct vsr_sim_node *node, uint32_t index,
     }
 }
 
+void vsr_sim_exec_notif_at(struct vsr_sim_node *node, uint32_t index,
+                           uint64_t due_ns)
+{
+    struct vsr_sim_op *op = node->ops[index];
+
+    if (due_ns < op->due_ns) {
+        ++op->generation;
+        vsr_sim_exec_arm(node, index, due_ns, VSR_SIM_ACTION_NOTIF);
+    }
+}
+
 static bool link_success(const struct vsr_sim_op *op, int32_t result)
 {
     if (result < 0) {
@@ -485,6 +496,16 @@ void vsr_sim_exec_complete(struct vsr_sim_node *node, uint32_t index,
              (uint16_t)(flags | (zero_copy ? VSR_IO_CQE_MORE : 0)), buffer_id);
     }
     op->link_next = VSR_SIM_NONE;
+    if (zero_copy) {
+        /* Make the borrow visible to the network before releasing the
+         * socket reference, which can discard queued sends. */
+        op->state = VSR_SIM_OP_NOTIF;
+        ++op->generation;
+        vsr_sim_exec_arm(node, index,
+                         op->send_mark == 0 ? node->world->now_ns
+                                            : VSR_SIM_NEVER,
+                         VSR_SIM_ACTION_NOTIF);
+    }
     if (op->holds) {
         uint32_t object = op->object;
 
@@ -494,13 +515,7 @@ void vsr_sim_exec_complete(struct vsr_sim_node *node, uint32_t index,
         op = node->ops[index];
     }
     op->object = VSR_SIM_NONE;
-    if (zero_copy) {
-        uint64_t due = op->due_ns;
-
-        op->state = VSR_SIM_OP_NOTIF;
-        ++op->generation;
-        vsr_sim_exec_arm(node, index, due, VSR_SIM_ACTION_NOTIF);
-    } else {
+    if (!zero_copy) {
         op_free(node, index);
     }
     if (next != VSR_SIM_NONE) {
@@ -959,9 +974,6 @@ static void start(struct vsr_sim_node *node, uint32_t index)
     const struct vsr_io_sqe *sqe = &op->sqe;
 
     op->started_ns = node->world->now_ns;
-    if (op->zero_copy) {
-        op->due_ns = node->world->now_ns;
-    }
     if (op->error != 0) {
         vsr_sim_exec_complete(node, index, op->error, 0, 0);
         return;
