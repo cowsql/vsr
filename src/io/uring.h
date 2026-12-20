@@ -229,16 +229,4 @@ struct vsr_io_uring {
 /* The ops table installed by vsr_io_uring_init. */
 extern const struct vsr_io_executor_ops vsr_io_uring_ops;
 
-/* Translation of one record into the SQE at `sqe`. Returns 0 or a negative
- * errno the executor turns into an immediate failure completion. Reads the
- * registered regions, and may write kit->timespecs or kit->msghdrs (the
- * entry at the SQE's index; entry 0 when `sqe` is outside the array, as
- * in the unit test) and kit->directs. */
-int vsr_io_uring_translate(struct vsr_io_ring *kit,
-                           const struct vsr_io_sqe *record,
-                           struct io_uring_sqe *sqe);
-/* Translation of one io_uring CQE into a record. */
-void vsr_io_uring_reap_one(const struct io_uring_cqe *cqe,
-                           struct vsr_io_cqe *record);
-
 #endif /* VSR_IO_URING_H */
