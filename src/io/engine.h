@@ -215,11 +215,6 @@ struct vsr_io {
                                     reports MORE. */
     uint64_t now;                /* Last now_ns given to poll or prepare,
                                     never decreasing. */
-    uint32_t wake_pending;       /* Set by vsr_io_wake; cleared by poll;
-                                    read by nothing else. */
-    int32_t submit_waiting;      /* Errno, positive, of the ready-made loop's
-                                    last refused submission while it waits
-                                    (decisions/errno-classes), or 0. */
     struct vsr_io_stats stats;
     struct vsr_io_uring *uring; /* Always NULL: init leaves the executor
                                    opaque. */
@@ -242,15 +237,7 @@ struct vsr_io {
                                               record's buffers, read when
                                               the batch is submitted. */
     uint64_t releases_rejected; /* RELEASE ops of a stale engine lease. */
-    uint64_t events_rejected;   /* Queued events the core refused, and
-                                   events vsr_io_run dropped at submit. */
-    /* vsr_io_run's scratch, from the metadata region. */
-    struct vsr_io_sqe *run_sqes;     /* [limits.batch] */
-    struct vsr_io_cqe *run_cqes;     /* [limits.batch] */
-    struct vsr_io_op *run_ops;       /* [limits.ops] */
-    struct vsr_io_event *run_events; /* [run_events_capacity] */
-    uint32_t run_events_capacity;    /* limits.ops + limits.events */
-    uint32_t reserved2;
+    uint64_t events_rejected;   /* Queued events the core refused. */
 };
 
 /* Layout of the engine metadata region: bytes and alignment (the page,
@@ -345,7 +332,7 @@ void vsr_io_engine_advance(struct vsr_io *io, uint64_t now_ns);
  * VSR_IO_BACKOFF_MAX_SHIFT), saturating below VSR_NO_DEADLINE. */
 uint64_t vsr_io_engine_backoff(const struct vsr_io *io, uint32_t attempts);
 /* What vsr_io_get_stats puts in waiting: the first nonzero of the listeners'
- * waiting (lowest index first), clears_waiting, submit_waiting. */
+ * waiting (lowest index first), then clears_waiting. */
 int32_t vsr_io_engine_waiting(const struct vsr_io *io);
 /* The CLEAR deadline popped: the failed slot clears are queued again for
  * the next prepare. A failed clear arms it, one backoff from io->now. */

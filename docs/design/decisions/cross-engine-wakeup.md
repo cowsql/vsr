@@ -1,22 +1,25 @@
-# Cross-engine wakeup is the executor's wake plus an application queue; socket options are two operations
+# The application wakes its own loops; socket options are two operations
 
 Governs: `include/vsr-io.h`, `src/io/uring.c`, `src/sim/exec.c`
 Formerly: 30
 
-Engines share nothing, one per thread. Traffic between engines is an
-executor wake (`vsr_io_wake`) plus a queue the application keeps, never a
-lock on the hot path. `MSG_RING` is not an executor operation; it may become
-one for cross-engine completions.
+Engines share nothing, one per thread. The application queues work for
+another engine and wakes its owner loop directly, using the driver's wake
+if supplied or an application mechanism on its own ring. Only the owner
+thread calls into the engine. `MSG_RING` is not an executor operation.
 
 Socket options are two executor operations, `GETSOCKOPT` and `SETSOCKOPT`.
 What each serves on both executors is in
 decisions/executor-conformance-cases.
 
-Why: no engine needs `MSG_RING` yet. Getting and setting an option have
-different result semantics, so one operation would be ambiguous.
+Why: The caller owns the wait and chooses how to end it. Getting and
+setting an option have different result semantics, so one operation would
+be ambiguous.
 
 Rejected:
 
-- `MSG_RING` in the first executor: a further operation to specify and
-  simulate, with no user.
+- Engine-mediated wake: it delegates to the caller's driver without doing
+  engine work.
+- `MSG_RING` in the executor: an operation to specify and simulate without
+  an engine user.
 - One ambiguous `SOCKOPT` operation for both directions.

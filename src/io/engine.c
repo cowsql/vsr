@@ -37,9 +37,7 @@
  *   9. replica table [limits.replicas]
  *  10. engine file-slot free list [limits.file_slots], then each slot's
  *      part and clear mark [limits.file_slots] bytes
- *  11. vsr_io_run's scratch: records [batch], completions [batch], ops
- *      [ops], events [ops + events]
- *  12. the queued slot clears [file_slots] and the PROVIDE record's
+ *  11. the queued slot clears [file_slots] and the PROVIDE record's
  *      buffers [slabs]
  * Every offset is computed with checked arithmetic; the same plan carves
  * the region at init.
@@ -109,11 +107,6 @@ struct engine_plan {
     size_t replicas;
     size_t file_slots;
     size_t file_slot_marks;
-    size_t run_sqes;
-    size_t run_cqes;
-    size_t run_ops;
-    size_t run_events;
-    uint32_t run_events_count;
     size_t clears;
     size_t provide;
     size_t total;
@@ -201,7 +194,6 @@ static int check_options(const struct vsr_io_options *options)
         options->handshake_timeout_ns == 0 ||
         !duration_valid(options->dial_timeout_ns) ||
         !duration_valid(options->idle_timeout_ns) ||
-        !duration_valid(options->wait_min_ns) ||
         options->send_coalesce_bytes == 0 || options->stream_chunk_bytes == 0 ||
         (options->cache_line_bytes != 0 &&
          !power_of_two(options->cache_line_bytes))) {
@@ -348,24 +340,12 @@ static int engine_plan(const struct vsr_io_options *options,
         !place(&offset, bytes, alignof(uint32_t), &plan->file_slots) ||
         !place(&offset, limits->file_slots, alignof(uint8_t),
                &plan->file_slot_marks) ||
-        !vsr_size_mul(limits->batch, sizeof(struct vsr_io_sqe), &bytes) ||
-        !place(&offset, bytes, alignof(struct vsr_io_sqe), &plan->run_sqes) ||
-        !vsr_size_mul(limits->batch, sizeof(struct vsr_io_cqe), &bytes) ||
-        !place(&offset, bytes, alignof(struct vsr_io_cqe), &plan->run_cqes) ||
-        !vsr_size_mul(limits->ops, sizeof(struct vsr_io_op), &bytes) ||
-        !place(&offset, bytes, alignof(struct vsr_io_op), &plan->run_ops) ||
-        !vsr_size_add(limits->ops, limits->events, &capacity) ||
-        capacity > UINT32_MAX ||
-        !vsr_size_mul(capacity, sizeof(struct vsr_io_event), &bytes) ||
-        !place(&offset, bytes, alignof(struct vsr_io_event),
-               &plan->run_events) ||
         !vsr_size_mul(limits->file_slots, sizeof(uint32_t), &bytes) ||
         !place(&offset, bytes, alignof(uint32_t), &plan->clears) ||
         !vsr_size_mul(limits->slabs, sizeof(struct vsr_io_buffer), &bytes) ||
         !place(&offset, bytes, alignof(struct vsr_io_buffer), &plan->provide)) {
         return VSR_ELIMIT;
     }
-    plan->run_events_count = (uint32_t)capacity;
     plan->total = offset;
     plan->alignment = ENGINE_PAGE_BYTES;
     return VSR_OK;
@@ -666,17 +646,11 @@ int vsr_io_init(const struct vsr_io_options *options,
     io->forwarded_count = 0;
     io->forwarded_overflow = 0;
     io->now = 0;
-    io->wake_pending = 0;
     memset(&io->stats, 0, sizeof(io->stats));
     /* The executor is opaque to the engine; nothing sets this field. */
     io->uring = NULL;
     io->releases_rejected = 0;
     io->events_rejected = 0;
-    io->run_sqes = (struct vsr_io_sqe *)(void *)(base + plan.run_sqes);
-    io->run_cqes = (struct vsr_io_cqe *)(void *)(base + plan.run_cqes);
-    io->run_ops = (struct vsr_io_op *)(void *)(base + plan.run_ops);
-    io->run_events = (struct vsr_io_event *)(void *)(base + plan.run_events);
-    io->run_events_capacity = plan.run_events_count;
     io->clears = (uint32_t *)(void *)(base + plan.clears);
     io->clears_count = 0;
     io->clears_retry = 0;
@@ -762,17 +736,6 @@ int vsr_io_deinit(struct vsr_io *io)
     return rc;
 }
 
-void vsr_io_wake(struct vsr_io *io)
-{
-    if (io == NULL || io->ex.ops->wake == NULL) {
-        return;
-    }
-    /* The only cross-thread write into the engine; poll clears it with the
-     * matching acquire exchange. */
-    __atomic_store_n(&io->wake_pending, 1, __ATOMIC_RELEASE);
-    io->ex.ops->wake(io->ex.ctx);
-}
-
 void vsr_io_get_stats(const struct vsr_io *io, struct vsr_io_stats *stats)
 {
     if (io == NULL || stats == NULL) {
@@ -795,10 +758,7 @@ int32_t vsr_io_engine_waiting(const struct vsr_io *io)
             return io->links.listener_table[i].waiting;
         }
     }
-    if (io->clears_waiting != 0) {
-        return io->clears_waiting;
-    }
-    return io->submit_waiting;
+    return io->clears_waiting;
 }
 
 uint64_t vsr_io_engine_backoff(const struct vsr_io *io, uint32_t attempts)
@@ -873,7 +833,7 @@ static uint32_t ring_slot(uint32_t head, uint32_t count, uint32_t capacity)
 /* A rail's descriptor lives in the ring entry, so op.data of a rail op
  * points into it; the entry is reused by the first producer after the
  * poll that dequeues it, which vsr-io.h bounds by the caller's next call
- * into the engine (decisions/ready-made-loop). */
+ * into the engine (decisions/no-application-callbacks). */
 struct vsr_io_forwarded *
 vsr_io_forward(struct vsr_io *io, struct vsr_io_replica *replica, uint32_t kind)
 {

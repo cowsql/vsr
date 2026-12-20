@@ -1,10 +1,10 @@
-# The ready-made loop can hold a completion behind a request that waits for it
+# A caller can hold a completion behind a request that waits for it
 
 Kind: bug
 Affects: `src/io/loop.c`, `include/vsr-io.h`, `tests/lib/io_world.c`, `tests/fuzzy/iocluster_clients.c`
 
-Seen in `tests/lib/io_world`, whose loop keeps its events as `vsr_io_run` does;
-for `vsr_io_run` itself it follows from the code, and no test keeps it.
+Seen in `tests/lib/io_world`, whose loop keeps unaccepted events in their
+original order.
 
 How it shows: a primary stops for good, with no failure and nothing in
 `waiting`, while its caller holds the COMPLETE of an APPLY it has executed.
@@ -12,8 +12,8 @@ How it shows: a primary stops for good, with no failure and nothing in
 Why it happens: `vsr_io_submit` takes a prefix of the events it is offered, in
 order. A COMPLETE has a ring of its own there, so that it is "never stuck behind
 requests" (decisions/caller-event-rings), but the events that the call did not
-take have none. `run_submit` keeps them in one array, in order, and
-`submit_pending` of `io_world` does the same. So:
+take have none. `submit_pending` of `io_world` keeps them in one array,
+in order. So:
 
 1. every route of the core (`pending_requests`) holds a request that waits for
    the APPLY;
@@ -34,6 +34,6 @@ leaves member 4's caller with 173 events in its array, and runs out of leases.
 `takes` keeps the programs from filling the ring.
 
 What would close it: `vsr_io_submit` that goes on past a REQUEST, CLIENT_QUERY
-or READ it can't take to the COMPLETEs after it, or a loop, in `vsr_io_run` and
-in `io_world`, that offers COMPLETE and STOP first, and a line in `vsr-io.h` that
-tells a caller's own loop to. Then `takes` needs no such limit.
+or READ it can't take to the COMPLETEs after it, or a loop in `io_world`
+that offers COMPLETE and STOP first, with `vsr-io.h` telling callers to do
+the same. Then `takes` needs no such limit.

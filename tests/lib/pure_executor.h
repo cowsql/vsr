@@ -14,11 +14,11 @@
  * and, where it can, around other calls that must not reach the executor;
  * any executor call then is a violation: counted, remembered by name and,
  * with abort_on_violation, fatal with a diagnostic naming the call.
- * Executor calls are allowed only in vsr_io_init, vsr_io_deinit,
- * vsr_io_attach and vsr_io_detach (setup and teardown), vsr_io_wake and
- * the loop itself (vsr_io_run, or the caller's own loop), which the
- * harness leaves unarmed. Arming nests. The wrapper holds no other state
- * and can wrap any executor, the simulation's or a ring.
+ * The engine uses the executor only for setup and teardown in vsr_io_init,
+ * vsr_io_deinit, vsr_io_attach and vsr_io_detach. The harness leaves the
+ * guard unarmed there and when its own loop drives the executor. Arming
+ * nests. The wrapper holds no other state and can wrap any executor, the
+ * simulation's or a ring.
  */
 
 struct pure_executor {

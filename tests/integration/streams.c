@@ -257,7 +257,7 @@ static void test_backpressure(void)
                 event.event.type = VSR_EVENT_COMPLETE;
                 event.event.id = id;
                 CHECK(iow_submit(a, &event, 1, &consumed) == VSR_OK);
-                vsr_io_wake(a->io);
+                a->ex.ops->wake(a->ex.ctx);
             }
             a->hold_data = true;
             released++;
@@ -724,7 +724,7 @@ static void test_beside_group(void)
             event.event.type = VSR_EVENT_COMPLETE;
             event.event.id = id;
             CHECK(iow_submit(q, &event, 1, &consumed) == VSR_OK);
-            vsr_io_wake(q->io);
+            q->ex.ops->wake(q->ex.ctx);
         }
         for (uint32_t i = 0; i < 3; ++i) {
             CHECK(g.apps[i]->status.view == view);
