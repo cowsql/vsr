@@ -104,10 +104,10 @@ installed.
     `vsr_transition_epoch_recover` before it considers a single-donor
     transfer. That call starts the recovery only for a replica that owes
     one, is a member of the current group, and whose group has
-    `faults > 0`. A learner that restarted without its state owes one until
-    it settles it (decisions/learner-settles-its-debt), so this holds when a later
-    group admits it before. A learner, a removed
-    donor, or a member of a group with `faults == 0` takes the single-donor
+    `faults > 0`. A learner that restarts without its state keeps the debt
+    through warm-up, so this holds when a later group admits it
+    (decisions/lost-learner-recovers-by-quorum). A learner, a removed donor,
+    or a member of a group with `faults == 0` takes the single-donor
     transfer instead, and still owes what it owed. A member that started
     without a store in the epoch that its seed names has its recovery running
     before this module is armed and never reaches `EPOCH_FENCE`, so with
@@ -609,8 +609,10 @@ these.
   committed (invariants 10 and 11).
 - `tests/regression/admitted_recovery.c`: a replica that a RECONFIGURE admitted
   and that restarted without its state recovers from a quorum, also when an
-  epoch that doesn't name it or has `f = 0` comes first; a whole group of
-  learners that owe nothing installs from one donor (invariant 11).
+  epoch that doesn't name it or has `f = 0` comes first. A learner that warmed
+  up after losing its state can replace a dead member and reach `STEADY` in
+  both durability modes. A whole group of learners that owe nothing installs
+  from one donor (invariant 11).
 - `tests/regression/seeded_recovery.c`: a member that starts without a store
   and with the current membership as its seed recovers from a quorum, installs
   the epoch and votes, and again after it loses its store once more; with

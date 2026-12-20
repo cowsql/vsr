@@ -208,8 +208,9 @@ static struct ioc_configuration successor(uint64_t out, uint64_t in)
     return next;
 }
 
-/* Whether at most f members of `c` are down or owe a recovery: the adapter
- * must propose no other (docs/protocol.md "Epoch handoff and witnesses"). */
+/* Whether at most f members of `c` are down or owe a recovery. A ready
+ * learner can still owe one; count each unavailable replica only once
+ * (docs/protocol.md "Epoch handoff and witnesses"). */
 static bool tolerates(const struct ioc_configuration *c)
 {
     uint32_t lacking = 0;
@@ -218,7 +219,9 @@ static bool tolerates(const struct ioc_configuration *c)
         const uint32_t index = ioc_index(c->members[i].id);
         const struct ioc_member *m = &ioc.member[index];
 
-        lacking += m->down || m->owes || ioc_records_debt(index) ? 1u : 0u;
+        if (m->down || m->owes || ioc_records_debt(index)) {
+            lacking++;
+        }
     }
     return lacking <= c->f;
 }
@@ -619,12 +622,24 @@ void ioc_members_examples(void)
     CHECK(ioc_may_owe(1u << 0) && ioc_may_owe(1u << 2) &&
           !ioc_may_owe(1u << 0 | 1u << 3) && ioc_gone(2));
 
-    /* With 3 alive and 4 owing a recovery, the old group can spare 1 or 2, but
-     * the new one, once proposed, can't. */
+    /* An owing learner can replace dead 3, but then both 1 and 2 have to be
+     * available. An identity that is both down and owing counts only once. */
     example_group(3);
     ioc.member[3].owes = true;
-    CHECK(ioc_may_owe(1u << 0) && !ioc_gone(3));
     next = successor(3, 4);
+    ioc.member[2].down = ioc.member[2].dead = true;
+    CHECK(tolerates(&next));
+    ioc.member[1].down = true;
+    CHECK(!tolerates(&next));
+    ioc.member[1].down = false;
+    ioc.member[3].down = true;
+    CHECK(tolerates(&next));
+
+    /* With 3 alive and 4 owing, the old group can spare 1 or 2, but the new
+     * one, once proposed, can't. */
+    ioc.member[2].down = ioc.member[2].dead = false;
+    ioc.member[3].down = false;
+    CHECK(ioc_may_owe(1u << 0) && !ioc_gone(3));
     ioc_propose(&next);
     CHECK(!ioc_may_owe(1u << 0) && !ioc_may_owe(1u << 1) &&
           ioc_may_owe(1u << 2));

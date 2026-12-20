@@ -299,17 +299,6 @@ bool ioc_records_debt(uint32_t index)
     return store->hard.epoch != NULL && store->hard.recovery_owed != 0;
 }
 
-/* The learner's store says that it owes nothing, on media too. Only under
- * VSR_DURABLE does a start believe its store. */
-static bool settled(const struct iow_app *app)
-{
-    const struct vsr_io_store *store = &app->replica->store;
-
-    return ioc.durability == VSR_DURABLE && store_ready(app) &&
-           store->hard.epoch != NULL && store->hard.recovery_owed == 0 &&
-           store->durable == store->readable;
-}
-
 uint32_t ioc_index(uint64_t replica)
 {
     CHECK(replica >= 1);
@@ -361,8 +350,7 @@ static bool failed(uint32_t index)
            core_of(ioc.member[index].app).failure.code != VSR_FAILURE_NONE;
 }
 
-/* From now until a status after its next start reports it NORMAL, or its store
- * that it settled as a learner. */
+/* From now until a status after its next start reports it NORMAL. */
 static void owe(struct ioc_member *m)
 {
     m->owes = true;
@@ -535,9 +523,8 @@ bool ioc_disk_faulted(uint32_t index)
            disk->enospc_ppm != world->enospc_ppm;
 }
 
-/* What the members show now: a store READY, a replica that failed, a
- * recovery owed that a NORMAL status after a later start ends, or that a learner
- * settles. */
+/* What the members show now: a store READY, a replica that failed, or a
+ * recovery completed as a member after a later start. WARMING is not recovery. */
 static void observe(void)
 {
     for (uint32_t i = 0; i < ioc.nodes; ++i) {
@@ -555,9 +542,6 @@ static void observe(void)
                    m->app->node->incarnation > m->owed_at) {
             m->owes = false;
             m->damaged = false;
-        } else if (core.state == VSR_STATE_WARMING &&
-                   m->app->node->incarnation > m->owed_at && settled(m->app)) {
-            m->owes = false;
         }
     }
 }

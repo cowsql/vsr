@@ -735,9 +735,9 @@ struct vsr_update {
  * and a false JOIN can lose a write that a client was told is OK. RECOVER with
  * an empty store, or with any store under VSR_REPLICATED, owes a quorum
  * recovery: in the first group that names the replica and has f > 0, it votes
- * only after n - f other members have answered it. A learner can settle that debt
- * before any group names it (docs/vsr-api.md "Initialization"), and then owes
- * nothing there.
+ * only after n - f other members have answered it. Warming as a learner does
+ * not clear the debt; count the learner against the admitting group's f
+ * (docs/vsr-api.md "Initialization").
  */
 enum vsr_start_mode {
     VSR_START_NEW,     /* Explicit new cluster, never lost-state reset. */

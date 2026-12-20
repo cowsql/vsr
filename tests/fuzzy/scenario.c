@@ -259,19 +259,6 @@ static const struct epoch_record *epoch_lookup(const struct simulation *s,
     return NULL;
 }
 
-/* A learner has settled what it owed (protocol.md "Restart and persistence")
- * once its durable store says so: a crash then loses nothing of it. */
-static bool settled(const struct simulation *s, uint32_t index,
-                    const struct vsr_status *current)
-{
-    const struct mem_store *store = mem_node_store(s->nodes[index]);
-    const struct vsr_recovered *durable =
-        mem_store_recovered(store, mem_store_durable(store));
-    return s->durability == VSR_DURABLE &&
-           current->state == VSR_STATE_WARMING && durable != NULL &&
-           durable->hard.recovery_owed == 0;
-}
-
 /* Learn memberships and recovery progress from every live node. */
 static void observe(struct simulation *s)
 {
@@ -297,8 +284,6 @@ static void observe(struct simulation *s)
         if (current.state == VSR_STATE_NORMAL &&
             current.configuration->current->faults != 0)
             s->owes[i] = false;
-        if (settled(s, i, &current))
-            s->owes[i] = false;
         CHECK(current.committed >= s->committed[i]);
         s->committed[i] = current.committed;
         if (s->unrecovered[i]) {
@@ -306,10 +291,13 @@ static void observe(struct simulation *s)
              * TRANSITIONING with nothing restored: a quorum recovery there,
              * or one donor's history, is still to come. So does a durable one
              * that owes a recovery, but without late votes that one counts as
-             * recovered, or other seeds' schedules would change. */
+             * recovered, or other seeds' schedules would change. A WARMING
+             * learner can be available if it kept its debt-free durable
+             * state; warm-up itself doesn't count as recovery. */
             if (current.state == VSR_STATE_STARTING ||
                 current.state == VSR_STATE_RECOVERING ||
-                current.state == VSR_STATE_WARMING ||
+                (current.state == VSR_STATE_WARMING &&
+                 (s->owes[i] || !learner(s, i))) ||
                 (current.state == VSR_STATE_TRANSITIONING &&
                  (s->durability == VSR_REPLICATED ||
                   (flag(s, SCENARIO_LATE_VOTES) && s->owes[i]))))
@@ -559,20 +547,16 @@ static void submit(struct simulation *s, uint32_t index, uint32_t client)
 
 /* Whether a replica that restarts may have voted and forgotten it, so that it
  * votes again only after a quorum recovery (protocol.md "Restart and
- * persistence"): no store that it can trust survived, or its own group is in
- * the middle of one. A learner owes it through every epoch that doesn't name
- * it, until it settles it there (see settled). Only reconfiguration makes this
- * differ from unrecovered. */
+ * persistence"): no store that it can trust survived, or its durable record
+ * still says it owes. Warm-up doesn't clear the debt; a learner pays it only
+ * after admission to a group that tolerates a fault. */
 static bool owes_after(const struct simulation *s, uint32_t index)
 {
     const struct mem_store *store = mem_node_store(s->nodes[index]);
     const struct vsr_recovered *durable =
         mem_store_recovered(store, mem_store_durable(store));
-    if (s->durability == VSR_REPLICATED || durable == NULL)
-        return true;
-    if (durable->hard.state != VSR_HARD_RECOVERING)
-        return false;
-    return names(durable->hard.epoch->current, index + 1);
+    return s->durability == VSR_REPLICATED || durable == NULL ||
+           durable->hard.recovery_owed != 0;
 }
 
 /* The host starts a replica again with the group it knows as the seed
@@ -580,8 +564,8 @@ static bool owes_after(const struct simulation *s, uint32_t index)
 static void restart(struct simulation *s, uint32_t index)
 {
     const struct vsr_membership seed = membership_of(&s->known);
-    if (flag(s, SCENARIO_MEMBERSHIP) && owes_after(s, index))
-        s->owes[index] = true;
+    if (flag(s, SCENARIO_MEMBERSHIP))
+        s->owes[index] = owes_after(s, index);
     ++s->incarnation[index];
     s->hint[index] = s->known;
     mem_node_seed(s->nodes[index], &seed);
