@@ -414,13 +414,19 @@ the recovery runs already. When it ends, the member installs like any other.
 
 A new instance starts from a zeroed module. `vsr_epochs_recovered` runs
 after the transition module has loaded the recovered state. In epoch 0, in
-a `STEADY` epoch, or when the replica is `RETIRED`, it does nothing. In any
+a `STEADY` epoch, when the replica is `RETIRED`, or when its stored fence
+ends its vote in this epoch, it does nothing. In any
 other phase it calls `arm`. A recovered `INSTALLED` phase goes to
 `EPOCH_CATCHUP` with no transfer: it only waits to be locally installed again,
 then writes `INSTALLED` again.
 
 Promises, `successor`, the learner slot and a waiting descriptor are not
-persisted. Promises are collected again. Commit notification replays the
+persisted. A durable member that reads the old epoch's RECOVERING fence
+with no debt waits for a later descriptor instead of arming the recorded
+phase. It asks known members with GET_STATE; it neither installs an offer
+nor votes in the fenced epoch. A validated later descriptor resumes the
+ordinary handoff, with the same boundary and installation checks.
+Promises are collected again. Commit notification replays the
 committed entries still in the log, so a next-epoch RECONFIGURE among them
 sets `successor` again for a removed donor.
 
@@ -555,7 +561,8 @@ these.
   `VIEW_CHANGE` or during log selection installs directly (invariant 2).
 - `tests/regression/donor_changes_view.c`: a member installs from a donor that
   started a view change before enough others had installed, and the group reaches
-  `STEADY` (invariants 5 and 7).
+  `STEADY` (invariants 5 and 7), including after a durable restart between the
+  old epoch's fence and the first record of the new one.
 - `tests/regression/epoch_announcement_recovery.c` and
   `review_epoch_recovery_vote.c`: a lost-state member reached by
   START_EPOCH or NEW_EPOCH restarts quorum recovery instead of installing

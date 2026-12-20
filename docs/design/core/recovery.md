@@ -137,8 +137,13 @@ the replica is in neither of its groups. The round differs from a recovery in th
    it settles.
    This comes before step 5 because a learner's WARMING state is recorded as
    a RECOVERING hard state (`vsr_protocol_hard`).
-5. Replicated durability, or a RECOVERING record, starts quorum recovery.
-6. Otherwise boot restore runs toward the recorded state, with replay on.
+5. Replicated durability, or a RECOVERING record with a debt, starts quorum recovery.
+6. A durable member's RECOVERING record with no debt is the fence of an epoch
+   it has left. The member stays RECOVERING, without a recovery round or an
+   election timer. It asks known peers for a later descriptor, not for votes or
+   a history of the fenced epoch. The stored fence already ends its vote: it
+   needs no further flush to prove that fact when it learns the descriptor again.
+7. Otherwise boot restore runs toward the recorded state, with replay on.
 
 `vsr_transition_boot_missing` runs when there is no store and marks the
 identity and hard state for writing. A RECOVER start sets `quorum_recovery`,

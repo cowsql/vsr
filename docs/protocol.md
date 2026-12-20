@@ -49,9 +49,8 @@ view before any response endorsing the new one. Learning a committed later
 epoch fences the earlier epoch; it does not establish local catch-up.
 A persisted RECOVERING/TRANSITIONING hard state may record that later descriptor
 with phase TRANSFERRING even when its boundary exceeds local commitment. Such a
-record grants no vote. A durable restart resumes a TRANSITIONING record as an
-unfinished installation and a member's RECOVERING one as quorum recovery in
-the recorded epoch. A RETIRED record may hold such a descriptor too: a member that
+record grants no vote. A durable restart resumes a TRANSITIONING installation;
+a RECOVERING member owes quorum recovery only if the record says so. A RETIRED record may hold such a descriptor too: a member that
 the later epoch left out needs none of its history ("Epoch handoff and
 witnesses"). Only these explicit nonvoting combinations permit the local
 history to lag the known epoch boundary; log offers always describe an
@@ -155,9 +154,9 @@ A durable restart restores the complete acknowledged storage prefix, including
 identity, view fences, last normal view, commitment, and epoch metadata. Recovery
 does not downgrade VIEW_CHANGE to NORMAL, undo RETIRED, or turn TRANSFERRING into
 readiness. Application reconstruction precedes normal service on a full member.
-In durable mode a member whose record is NORMAL, VIEW_CHANGE, or TRANSITIONING
-restores that state from its own store without quorum recovery. Missing state
-requires quorum recovery. A store whose identity names another cluster,
+A durable member restores NORMAL, VIEW_CHANGE, or TRANSITIONING from its store.
+A debt-free RECOVERING member stays fenced and asks known peers for the later
+epoch again. Missing state requires quorum recovery. A store whose identity names another cluster,
 replica, or durability, one that the adapter refuses as written under other
 options, or any store found by a NEW or JOIN start, fences the instance with
 `VSR_FAILURE_IDENTITY`; recovered state that is well-formed but
@@ -355,8 +354,8 @@ through the boundary installs directly, exactly as it would from NORMAL, with
 no transfer: its phase stays TRANSFERRING only until it persists INSTALLED.
 
 Learning a later epoch never substitutes for quorum recovery. A replica that
-owes one, because it restarted without its state, in replicated mode or from a
-member's RECOVERING record ("Restart and persistence"), restarts it in the
+owes one, because it restarted without its state, in replicated mode or with an
+outstanding recovery recorded on disk ("Restart and persistence"), restarts it in the
 learned epoch, against that epoch's membership and quorum, instead of
 installing one donor's history; each further epoch learned meanwhile restarts
 it again. The single-donor transfer is reserved for a replica that can't have
