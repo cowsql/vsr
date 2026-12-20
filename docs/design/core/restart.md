@@ -57,6 +57,8 @@ any retained suffix `partial`. It keeps the old report on disk if `survived` fit
 or below the base, otherwise clears both report fields so a later truncation cannot
 leave an out-of-range report. The live public `survived` does not change then. The
 installation record takes the report from the selected offer and clears `partial`.
+The range check at RESTORE protects the store bounds; it does not prove that the
+old report describes the foreign base.
 
 ### Screening by restart number
 
@@ -98,11 +100,37 @@ transfer it was in, and drops the nonce of its recovery. When the hold ends with
 outcome, a NORMAL member is ready again, one in VIEW_CHANGE enters its view again, and a
 RECOVERING one begins its recovery anew.
 
-The leader selects its own offer, as the primary of a view does, or a witness's, from which
-it fetches what its own log lacks. The target rebuilds the application if the leader was
-recovering. A witness's history that can't be installed is passed over for the leader's own,
-without another question. The round would keep the previous report and `origin` if nothing
-was known committed since it; otherwise `origin` would name the winning history's number.
+For the round, a settled store is not necessarily a *whole* history. From a foreign
+RESTORE through the last revision before safe installation, the offer is unfinished,
+including after a gap discarded the entire suffix. A higher view learned before RESTORE
+does not by itself make a mix. The round needs that distinction on disk after a crash
+and in the answer; today's retained-suffix `partial` bit misses the gap case. The round
+can use the same bit by setting it in every foreign RESTORE and keeping it set through
+suffix and replay writes until installation. An unfinished offer ends at `committed + 1`.
+If all offers are unfinished, this can leave only a checkpoint even with newer entries
+on disk. Restoring one's own checkpoint does not by itself warrant a whole offer:
+that would need proof that the pre-RESTORE history was whole and no gap, truncation
+or replacement changed it. The round does not rely on that optimization.
+
+For eligible full offers, select the best whole by last normal view, then log end, then
+lower ID; select the best unfinished by trusted end, then lower ID. A whole history wins
+on equal ends. Do not fold a pairwise comparison over arrival order: the highest-view
+whole copy need not be the longest whole copy. Use the same selection in the survey and
+on the final answers to check leadership. For the history to install, consider eligible
+witnesses too; the leader must be able to fetch and install the chosen one. A longer
+unfinished prefix can predate the best whole copy's writes. The unresolved comparison
+is under “Why a survivor's acknowledgment is enough” in docs/protocol-restart.md.
+
+A whole winner takes the highest commitment of whole answers in its last normal view.
+Keep the earlier report if nothing new is known committed; otherwise `origin` names
+the winning history's number. If that number is older than another possible installed
+history, the same-view maximum alone cannot certify the interval: see the open case
+under “What clients see” in docs/protocol-restart.md. An unfinished winner installs only
+its trusted prefix.
+Do not take another answer's commitment, even one below its end. Carry the winner's own
+prior report only if the installed entries through `survived` match in every restart
+number from `origin` through the one being left; without that evidence set both fields
+to zero. The base's working commitment and the cross-number report are separate.
 
 ### Joining a later number
 
@@ -183,7 +211,8 @@ the same number in a live incarnation.
 
 Before a RESTORE reaches the recovered prefix, there is no new base on disk. A prefix
 that includes RESTORE or any following suffix or replay writes, but not the installation
-record, still names the old last normal number. Boot retains the recovered anchor without
+record, still names the old last normal number. It is unfinished for the planned round
+whether or not any entries follow its anchor. Boot retains the recovered anchor without
 starting the core's local INSTALL for it; it reselects an eligible later offer before using
 that history. If the installation record survives, boot sees the later history and its
 report and follows the ordinary boot rules. The live status projection is not persisted.
@@ -257,6 +286,15 @@ whole-group restart round.
 They check that the harnesses accept a changed tail but still reject disagreement within a
 number or across a reported shared prefix. They do not prove that the round chose the best
 history or reported the greatest valid survived position.
+
+The round needs scripted checks of both selection and reporting. In three members let
+L and S hold an answered X in view 0. Cut S off, take L and P to view 1 with X, then
+restart those two. L wins; P restores below X but does not finish joining. Lose L's
+store and name L gone. The next round must keep X from S, including when P's RESTORE
+discarded a suffix on a gap. Separately, when a longer unfinished offer can win, put
+different writes at the same op on the two histories. Check the installed write, the
+zero report in the absence of identity evidence, and `VSR_REPLY_RESTARTED` for a causal
+read of the lost write. These are round tests, not coverage supplied by the join fixtures.
 
 ## Known limits
 

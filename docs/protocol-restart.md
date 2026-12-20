@@ -162,26 +162,39 @@ hears of a restart number that it didn't know when it chose the ballot, or if a 
 stays silent for `view_timeout_ns`, it gives the round up: it sends a call with ballot 0 to
 every member. Then it joins the later number, or the survey goes on.
 
-**What wins.** Offers rank by last normal view, which the restart number leads, then by
-log end, then by the lower ID. Two kinds of history count for less:
+**What wins.** First find the best whole offer: highest last normal view (restart number
+first), then longest log, then lowest member ID. A witness's history counts only if the
+leader can install it: its checkpoint is a remote anchor, so the leader's log must hold
+the closing entry or the witness's log must begin at op 1.
 
-- An *unfinished* history: an installation has restored a checkpoint below a log that it
-  hasn't compared yet. It is marked as partial, and offers itself only through its
-  commitment. Any other interrupted installation leaves the beginning of a real history
-  and ranks as it is.
-- A witness's history counts only if the leader can install it. The witness's checkpoint
-  is a remote anchor, so the leader's own log must hold the entry that it closes with, or
-  the witness's log must begin at op 1. Otherwise the leader takes its own history.
+An offer is *unfinished* once the member restores a base while joining a later restart
+number and until the installation record is safe. This includes a restore that discarded
+the suffix on a gap. A later hint alone has not changed the old history. An unfinished
+member offers only the prefix through its working commitment, not the unchecked tail.
+Among unfinished offers, take the longest trusted prefix, then the lowest member ID;
+the old last normal view does not name the restored base.
 
-**The survived position** is the highest commitment among the answers whose last normal
-view equals the winner's and that aren't partial. Everything committed up to there is in
-the winning history. What comes after it may be there too, but nobody can tell whether it
-was what clients were told, so it counts as possibly gone.
+An unfinished offer cannot beat the best whole offer unless its trusted prefix ends
+strictly later. Equal ends favor the whole offer. Compare the best of each kind, not pairs
+in arrival order. The survey, the check for a better full leader and the decision must
+agree on what wins. The length test alone is not sufficient when the restored base can
+predate a survivor's write (see below); the rule for that comparison remains open.
+
+**The survived position.** For a whole winner, take the highest commitment among *whole*
+answers with the winner's last normal view. That proves a prefix in the winner's own
+history. If the whole winner predates an intervening installed number, it does not by
+itself prove a report for clients of that number (see “What clients see”). For an
+unfinished winner, install its trusted prefix but borrow no commitment from any other answer. Keep its own prior report
+`(origin, survived)` only with evidence that the installed prefix through `survived` is
+the same in every number the report covers. Otherwise report zero. A matching old view, a checkpoint
+high enough to cover the position, or equal operation numbers with different writes is
+not such evidence.
 
 **The outcome.** The leader installs the winning history, stores a NORMAL record with the
-ballot as its view and last normal view and the survived position as its commitment, and
-flushes it. Only then does it lead, send
-START_VIEW, re-propose the rest of its log and take requests. Commitment needs `q` members
+ballot as its view and last normal view, and flushes it. The working commitment covers
+the installed base; it is not evidence that a write at that position in an earlier
+number survived. Only after the flush does the leader send START_VIEW, re-propose the
+rest of its log and take requests. Commitment needs `q` members
 as always, and each has flushed the new number before its first acknowledgment in it.
 
 ## Members that join a later number
@@ -248,25 +261,25 @@ dropped every answer they had been given.
   come after it. A committed operation is in the offer of each member that acknowledged
   it, unless it was lost with the power.
 
-A history of last normal view `v` holds everything committed in a lower view, because
-the NORMAL record is stored after it, and a crash keeps a prefix of what was stored. Two
-histories of the same last normal view are prefixes of one another. So the highest rank
-loses nothing that another answer could have saved, except what an unfinished installation
-had already replaced.
+Within a restart number, a whole history of last normal view `v` holds everything
+committed in a lower view: the NORMAL record follows the starting history, and a crash
+keeps a prefix of what was stored. Whole histories of one last normal view are prefixes
+of one another. Neither argument identifies a foreign base by its old last normal view.
 
 Two leaders can't both decide the same number, since the members that promised it to one
 refuse the other, and any two sets of `q` members share one. If two decide different
 numbers, the later one's answers include a member that promised the earlier number. Either
-that member had joined it, and then its history wins, or it can't join it any more, and
-then fewer than `q` members ever will.
+that member had joined it and offers what it kept, or its later promise prevents it
+from joining that earlier ballot. A promise by itself does not identify a stored prefix.
 
 ## Why a survivor's acknowledgment is enough
 
 Let `S` be a member that never went down and whose answer is part of the round. Let it have
 acknowledged an operation in view `u`, the one in which the operation was committed, or in a
 later one. An acknowledgment needs a NORMAL member, so the last normal view `s` of `S` is at
-least `u`, and its log still holds the operation. Offers rank by last normal view, then by
-log end, so the winner's last normal view `w` is at least `s`.
+least `u`. First consider the best whole offer, assuming `S` can offer its history whole
+and the leader can install it. For whole histories in the same restart number, `S` still
+holds the operation and the best whole offer's last normal view `w` is at least `s`:
 
 - **`w = s`.** Both histories are of one view, so one is a prefix of the other. The winner's
   log end isn't the lower one, so it holds the operation.
@@ -278,12 +291,33 @@ log end, so the winner's last normal view `w` is at least `s`.
   `w`, and `S` had acknowledged nothing there.
 
 The round runs in one epoch. An operation of an earlier epoch lies at or below the boundary,
-which every history that isn't partial holds.
+which every whole history of that epoch holds.
 
-It doesn't hold in two cases, in which `S` can't offer its history whole ("What wins"):
+For an unfinished winner one needs another step. Call the protected write `X`. If the
+source of the trusted prefix already held `X`, its end beyond the best whole offer's end
+puts `X` inside the prefix. Across successive restart numbers the argument must carry
+`X` through each intervening decision after it was acknowledged: if `S` supplied an
+eligible whole answer then, that decision had to preserve `X` too. If `S` was named gone,
+its answer was not part of that decision. But even participation in every round cannot
+carry `X` backwards into a number that ended *before* `X` was written.
+
+For example, take five full members (`f = 2`). L, A, B and S install number 1 at genesis.
+With S cut off, L, A and B commit `Y` at op 1 and continue through op 10. P restores L's
+checkpoint at 10 while joining from number 0, then stops before installation. L loses its
+store; A and B restart retaining only their installed histories at genesis. An order names
+P gone. The other four answer, three stuck, and restart empty in number 2. A, B and S now
+commit a different `X` at op 1; S acknowledges it to the answering primary. A and B
+restart. P returns with its unfinished number-1 base. Before it joins number 2, all five
+answer a survey, with P, A and B stuck. No whole history goes past `X`. P's trusted prefix
+is longer but contains `Y`, not `X`. S never went down or was named gone. Reporting zero
+would protect reads from a false claim, not preserve the write. This is why length alone
+cannot settle this round.
+
+The survivor guarantee excludes two cases in which `S` cannot supply an installable
+whole offer ("What wins"):
 
 - `S` is a witness, and the leader can't install its history.
-- `S` was in the middle of an installation and its history is marked partial.
+- `S` had restored a base in an unfinished installation.
 
 An acknowledgment in an earlier view than the one that committed the operation isn't enough.
 `S` may have been cut off since. The members that committed the operation in view `u` can
@@ -314,16 +348,14 @@ record of view 1. The history of 2 wins the round, and the operation is gone.
 - **The leader crashes before its NORMAL record is flushed.** It has told nobody. The
   members stop holding after `view_timeout_ns`, and the next round uses a higher number.
   The promise that the leader flushed keeps it from calling the same ballot again.
-- **The leader crashes after it.** Its history has the highest last normal view of all.
-  It wins the next round, or the members that joined it win with the same history.
-- **A member crashes while it joins.** Its last normal view is still the old one, so it
-  joins again in the same way. What it has stored by then is marked partial or is the
-  beginning of the new history.
-- **Everything goes down again at any point.** The members answer once more, and the
-  history of the highest number wins.
-
-A restart after which nothing was known to be committed keeps the report of the one before
-it: the same survived position, for the same earlier numbers.
+- **The leader crashes after it.** If the disk is intact, its installed history is whole
+  in the new number, as are the copies of members that finished joining it.
+- **A member crashes while it joins.** Before the RESTORE the old whole history can still
+  be offered. After RESTORE and before installation the store offers an unfinished prefix,
+  even if nothing follows the base. The member must select again to join.
+- **Everything goes down again.** The members answer once more under the same comparison
+  and report rules. A whole history with nothing newly known committed keeps its previous
+  report. An unfinished winner cannot repeat a report it cannot prove.
 
 ## An outage in the middle of a membership change
 
@@ -391,6 +423,14 @@ usual state and role checks, a replica compares it with the number of its last n
   `VSR_REPLY_RESTARTED` at once, even if the new history has already applied past `min_op`.
 - A later number is still ahead, even when `min_op` is already applied in the replica's
   history. The read waits as for an unapplied position.
+
+The report covers a continuous range; it cannot skip an intervening number. For example,
+A alone retains a commitment to X at op 1 in number 0. An order names A gone. Four other
+members decide number 1 from empty histories, three install it and answer Y at 1, and
+then those three lose their stores. The fourth retains its promise of 1 but did not join.
+All five can now answer a lossy order for number 2. A is the best whole copy, yet its
+commitment to X is not evidence for a read of Y from number 1. No number was reused.
+How the round certifies the range in this case is open; the read must not succeed.
 
 The ordinary rules for granting a read still apply. The restart checks apply to both
 causal and linearizable reads, at admission and again before emitting a read fence. A
