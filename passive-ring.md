@@ -85,7 +85,8 @@ The new calls are named `vsr_io_ring_*`, so that they can stand beside the old
 - All of `vsr_io_uring_*`: layout, init, deinit, fd, and the options with
   `sqpoll_*` and `napi_*`. All that is now the app's.
 - The rule for a refused submission ("keep the records not taken..."). An entry
-  the kernel didn't take stays in the app's SQ, and the next enter offers it.
+  the kernel didn't take stays in the app's SQ, and the next enter offers it,
+  unless the enter split a linked chain (see "What vsr asks of the ring").
 - `vsr_io_stats.waiting` no longer reports refused submissions, and
   `vsr_io_stats.failure` no longer reports enter errors. The app sees both.
 
@@ -112,6 +113,10 @@ Documented in `vsr-io.h`, never checked:
   and are published together: linked chains depend on it. With `SQPOLL`, the
   tail is published only after the whole batch is filled in.
 - Every entry filled in is submitted. None is dropped or taken back.
+- An enter can take only part of what is published. The rest may be offered
+  again only if the taken part ends between chains. Linux ends a chain where the
+  enter stopped, so the rest of a split chain would run without waiting for what
+  it depends on. The app must never submit it as it stands. kv stops with `EIO`.
 - `user_data` with the engine's owner tag is the engine's.
 - Before the app frees memory the ring may still write, every record has
   completed or was cancelled and reaped: a closed ring finishes asynchronously.
