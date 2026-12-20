@@ -5,9 +5,7 @@ Governs: `src/transition.c`, `src/epochs.c`
 A replica that starts with RECOVER and has no store, or one kept under
 `VSR_REPLICATED`, owes a quorum recovery, also when neither its seed nor its
 stored group names it. It warms up as a learner meanwhile, and pays in the
-first epoch that names it and tolerates a fault, unless a quorum of a group that
-doesn't name it has shown before that it can't have voted later
-(decisions/learner-settles-its-debt). Every hard state records
+first epoch that names it and tolerates a fault. Every hard state records
 whether one is owed (`recovery_owed`). A replica that starts with JOIN owes
 none, and neither does one whose `VSR_DURABLE` store survived and records none.
 
@@ -32,6 +30,12 @@ finishes its handoff, and the core doesn't refuse it. docs/vsr-api.md "Initializ
 tells operators how to avoid it.
 
 Rejected:
+
+- We tried having a learner ask a quorum of a group that didn't name it to
+  prove that it couldn't have voted in a later epoch. That required another
+  round during warm-up and a reply slot on each member, neither part of the
+  paper's recovery. Replacing a failed member needs neither: the learner
+  counts against the new group's `f` and recovers from its remaining quorum.
 
 - Requiring it only when no store is left. Under `VSR_REPLICATED` a power cut
   loses what wasn't flushed, so a surviving store can be older than the

@@ -177,25 +177,15 @@ restarts with, and can't know it. So a replica that starts with RECOVER and has
 no store, or only one kept in replicated mode, owes a quorum recovery, also when
 neither its seed nor its stored group names it. Outside every group it knows it
 warms up as any learner does. It pays with a quorum recovery in the first learned
-epoch that names it, unless it has settled the debt before. The hard state records
-the debt, so that a durable store written since doesn't hide it at the next
-restart. A learner owes nothing in three cases: its durable store survived and
-records no debt, it started with JOIN, which states that it never voted, or it has
-settled.
+epoch that names it and tolerates a fault. The hard state records the debt, so
+that a durable store written during warm-up doesn't hide it at the next restart.
+A learner whose durable store survived and records no debt owes nothing.
 
-A learner can settle the debt before any group names it. In a STEADY epoch that
-doesn't name it, it sends RECOVERY with a fresh nonce to every member, and counts
-the responses by the rules of a recovery: `q` of them from one view, the highest it
-was told of, that view's primary among them. It stays WARMING, and copies the
-primary's history to its end. If that history holds no RECONFIGURE of the epoch,
-committed or not, the learner owes nothing any more. A boundary that was committed
-before the nonce was drawn is in every history that `q` NORMAL members of the epoch
-can answer with ("Messages from before a crash"). So the epoch hadn't ended when
-this run began, and no earlier run voted in a later one. A RECONFIGURE that isn't
-known to be committed may have been: whoever could say so may have left for the
-next epoch. Then, or without those responses, the debt stays and the learner tries
-again. The next hard state records that nothing is owed. A crash before that is
-durable leaves the debt, as does every restart in replicated mode.
+Count a learner that restarted without durable state (every restart in replicated
+mode) as one of the unavailable members of the group that admits it. At most `f`
+members of that group may be unavailable, including learners that are behind. A
+replica that never voted in any group can instead be started with JOIN and an
+empty store before the RECONFIGURE, and owes nothing.
 
 Replicated-mode restarts that can participate enter RECOVERING, even when a
 plausible local checkpoint exists; a retained removal tombstone remains RETIRED.
@@ -205,7 +195,7 @@ are unvalidated pre-crash metadata, and a discovery offer would let a peer
 install them as a NORMAL history. It still serves range fetches of a revision
 it published before recovering, whose metadata and contents are fixed.
 Recovery responses come only from NORMAL current members and echo a fresh
-nonce. A member answers an authenticated learner too, which gives it no vote.
+nonce. A RECOVERY from a sender the group doesn't name gets no answer.
 Non-primary responses have `state=NULL`, and their `number` is the last op the
 sender has stored; the highest-view primary supplies the authoritative complete log
 offer. Responses from different epochs are never combined. A newly learned view or
@@ -331,8 +321,7 @@ complete history again, in its checkpoint or its log, through every position it
 advertised, because that position was committed. Of `f + 1` full members that
 advertised a position, at least one holds it at any time.
 
-**RECOVERY_RESPONSE** echoes a nonce of the run that recovers, or that settles a
-learner's debt. **START_VIEW**,
+**RECOVERY_RESPONSE** echoes a nonce of the run that recovers. **START_VIEW**,
 **PREPARE** and **COMMIT** state facts about an established view that stay true
 after their sender crashed; a primary that lost its state never leads the same
 view again, because only that view's primary could restore it. The exception is
@@ -378,7 +367,7 @@ commit different entries
 ([open/faultless-primary-reuses-op](design/open/faultless-primary-reuses-op.md)).
 A group with `f = 0` doesn't tolerate the loss of a member's state, and this
 transfer doesn't change that. Either still owes the recovery in the next epoch
-that names it and tolerates a fault, unless it has settled as a learner meanwhile
+that names it and tolerates a fault
 ("Restart and persistence").
 
 A quorum recovery doesn't complete in an epoch while the recovered history ends
@@ -513,9 +502,7 @@ learned epoch and awaits logged admission. Warm-up is continuous: an idle
 learner periodically rediscovers the members it knows, catches up to their
 latest committed position, follows a later committed epoch it learns of, and
 establishes STEADY there by collecting the same promises, so the transfer
-required at admission stays small. While it owes a quorum recovery, it takes
-turns with asking a quorum of the group to settle that ("Restart and
-persistence"), so it also follows a group that has no quorum to answer. A
+required at admission stays small. A
 learner never votes, acknowledges preparation, or answers recovery or read
 probes. A full member demoted to witness retains its full donor state through
 handoff; its materialized `status.role` can therefore remain FULL while the new
