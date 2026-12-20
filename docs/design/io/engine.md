@@ -82,8 +82,8 @@ docs: [io/link.md](link.md), [io/stream.md](stream.md),
     decisions/errno-classes).
 12. **Nothing is torn down under the kernel.** Detach waits for every
     record and every forwarded op of the replica, and close reports
-    `closed` only when every slot is free and no slot clear is queued or
-    waiting for its retry (decisions/detach-and-close).
+    `closed` only when every slot is free and no listener, orphaned accepted
+    descriptor, link, stream or slot clear is left (decisions/detach-and-close).
 13. **Forwarded data lives one call.** A forwarded op's data (a rail
     descriptor, a STATUS copy) stays valid until the caller's next
     `vsr_io_complete`, `vsr_io_poll` or `vsr_io_submit`
@@ -507,9 +507,9 @@ cluster and replica id.
 the engine CLOSING and shuts the links and then the streams down, in an
 order that does not matter (decisions/stream-early-ends). It returns OK at
 once. The engine is CLOSED, and `vsr_io_stats.closed` set, when every slot
-is free, every link FREE, no stream active and no slot clear left
-(decisions/detach-and-close). Each poll, prepare and completion batch
-checks. `vsr_io_deinit` is `EBUSY` until then, and then unregisters the
+is free, every listener and link FREE, and no orphaned accepted descriptor,
+stream or slot clear left (decisions/detach-and-close). Each poll, prepare
+and completion batch checks. `vsr_io_deinit` is `EBUSY` until then, and then unregisters the
 buffer ring and the pool region. It does both whatever the executor
 answers, returns the first error, and takes the ring's slabs back either
 way (`vsr_io_pool_ring_lost`).

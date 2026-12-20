@@ -500,9 +500,11 @@ completed:
   `RECV`, then a `CLOSE` (decisions/closing-link-cancels).
 
 The entry frees by invariant 11. `vsr_io_links_shutdown` cancels the
-listeners (one whose retry waits has its `LISTEN` deadline disarmed), closes every link with `-ECANCELED`, completes every queue with
-CANCELLED and clears the dial schedule. The engine's close waits until
-every link is FREE and every slot is free.
+listeners (one whose retry waits has its `LISTEN` deadline disarmed), closes
+every link with `-ECANCELED`, completes every queue with CANCELLED and
+clears the dial schedule. The engine's close waits for the listeners,
+links and orphaned accepted descriptors as well as their slots
+(decisions/detach-and-close).
 
 ## Edges
 

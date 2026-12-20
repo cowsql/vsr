@@ -5,13 +5,14 @@
 #include <stdint.h>
 
 /*
- * A replicated key-value service on the io_uring host of vsr. See README.md for
- * what it does and how to run it.
+ * A replicated key-value service using vsr over its own ring. See README.md
+ * for what it does and how to run it.
  *
  *   kv.c              the two commands and their arguments
  *   kv-app.c          the replicated application: a map from keys to lists
- *   kv-server.c       `kv serve`: the engine, the replica and the loop's hooks
- *   kv-connections.c  the server's client connections, on the engine's ring
+ *   kv-server.c       `kv serve`: the engine, the replica and their loop
+ *   kv-connections.c  the server's client connections
+ *   kv-ring.c         the server's Linux ring driver
  *   kv-client.c       `kv client`: lines from stdin, answers to stdout
  *   kv-wire.c         the bytes between a client and a server
  */

@@ -10,8 +10,8 @@ pull requests that change this directory.
 ## A key-value service
 
 `kv` is a map from keys to lists of integers, kept by three servers. `kv serve`
-is one of them, on the io_uring host of [vsr-io.h](../include/vsr-io.h); `kv
-client` talks to them, with [vsr-client.h](../include/vsr-client.h). As long as
+is one of them; it drives the engine in [vsr-io.h](../include/vsr-io.h). `kv
+client` talks to the servers with [vsr-client.h](../include/vsr-client.h). As long as
 two servers run and reach each other, the group answers, and no answered
 transaction is lost.
 
@@ -19,14 +19,36 @@ transaction is lost.
 | --- | --- |
 | `kv.c` | the two commands and their arguments |
 | `kv-app.c` | the replicated application: transactions, the map and its limits |
-| `kv-server.c` | the node: the sizes, the start, the loop's hooks and the stop |
-| `kv-connections.c` | the server's client connections, on the engine's ring |
+| `kv-server.c` | the node: the sizes, startup, one iteration of the loop, and shutdown |
+| `kv-connections.c` | the server's client connections, on the application's ring |
+| `kv-ring.c`, `kv-ring.h` | the Linux ring driver: setup, submission, waiting, reaping and teardown |
 | `kv-client.c` | the client: lines from stdin, answers to stdout |
 | `kv-wire.c` | the bytes between client and server, which are the application's own |
 | `kv-loopback` | a script that tries all of it |
 
-Start with `kv-app.c`, which knows nothing of replication, then the hooks in
-`kv-server.c`.
+Start with `kv-app.c`, which knows nothing of replication, then read the loop in
+`kv-server.c`. This is how to use vsr: the application owns the ring and decides
+when to wait. One iteration takes the time and completions, delivers them to
+their owners, and offers COMPLETE and STOP before client requests, even if a
+previous poll left a request untaken. It keeps untaken loans separate from
+loans already accepted by the engine, which come back through RELEASE. When a
+whole engine batch fits and polling is done, it prepares the engine's records
+followed by its own. It returns the records, deadline and diagnostic data
+without making a system call.
+
+The outer loop logs and closes retired descriptors. `kv-ring.c` translates
+records in place with `vsr_io_ring_prep`, submits them, and translates
+completions with `vsr_io_ring_cqe`. It retries unconsumed SQ entries in place;
+a short enter that cuts a linked chain is fatal because retrying only the
+suffix cannot restore the link. Only the driver needs the system's io_uring
+header; it uses libc, not liburing.
+
+On shutdown the server stops arming app records, drives the replica through
+STOP, and detaches it. Once the engine is closed and the SQ consumed, it
+cancels the remaining app I/O and dispatches the final completions, including
+any raced successful accept. It keeps the registrar alive through engine
+deinit. If the driver fails and quiescence cannot be proved, the process exits
+without freeing buffers the kernel could still touch.
 
 ### Build
 
@@ -44,7 +66,10 @@ make examples/kv
 
 The last line starts three servers on loopback addresses, tries them with a few
 clients, stops them, and says that all is right. It takes about 6 seconds. It
-exits 77 where the machine can't make a ring.
+exits 77 where ring setup returns `ENOSYS` or `EPERM`.
+
+`make tests/integration/kv_server` builds an opt-in test of the server loop
+with scripted ring and engine events: no ring is required to run it.
 
 ### Run it by hand
 

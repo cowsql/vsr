@@ -11,9 +11,8 @@
 
 /*
  * The server's client connections. The library has no client surface, so the
- * listener and the sockets are the server's own. Their records go out on the
- * engine's ring, through the hooks of vsr_io_run, under an owner tag of their
- * own.
+ * listener and the sockets are the server's own. The loop publishes their
+ * records alongside the engine's on its ring, under a separate owner tag.
  *
  * A connection has one request at a time and goes around this circle, with at
  * most one record in flight:
@@ -22,6 +21,9 @@
  *   RECEIVING   until a whole request is here
  *   READY       until the server submits it to its replica
  *   WAITING     until the core answers its route
+ *
+ * A RETIRING place has no record in flight but still owns its fd. It is not
+ * free until the outer loop disposes of the fd.
  *
  * The core keeps a route until it answers it, whatever becomes of the client.
  * So a place that waits isn't free for another connection, even if its client
@@ -32,7 +34,14 @@
 
 #define KV_CONNECTIONS 16u
 
-enum kv_phase { KV_FREE, KV_SENDING, KV_RECEIVING, KV_READY, KV_WAITING };
+enum kv_phase {
+    KV_FREE,
+    KV_SENDING,
+    KV_RECEIVING,
+    KV_READY,
+    KV_WAITING,
+    KV_RETIRING
+};
 
 struct kv_connection {
     enum kv_phase phase;
@@ -49,10 +58,11 @@ struct kv_connection {
 struct kv_connections {
     int listener;
     uint64_t node;
-    uint8_t owner;      /* The tag of the records' user_data. */
-    bool accepting;     /* An ACCEPT is in flight. */
-    bool closing;       /* Only what is being sent still goes out. */
-    uint64_t accept_at; /* Not before this time, after a failed ACCEPT. */
+    uint8_t owner;        /* The tag of the records' user_data. */
+    bool accepting;       /* An ACCEPT is in flight. */
+    bool closing;         /* Only what is being sent still goes out. */
+    uint64_t accept_at;   /* Not before this time, after a failed ACCEPT. */
+    int32_t accept_error; /* Positive errno to log, or zero. */
     struct kv_connection places[KV_CONNECTIONS];
 };
 
@@ -77,6 +87,10 @@ void kv_connections_submitted(struct kv_connections *c,
 /* The core answered a route. Copies the reply. */
 void kv_connections_reply(struct kv_connections *c, uint64_t route,
                           const struct vsr_reply *reply);
+
+/* Disposes of retired descriptors and logs accept errors. Call outside the
+ * iteration, before waiting for completions (also during shutdown). */
+void kv_connections_flush(struct kv_connections *c);
 
 /* Closes every socket. The ring must be gone, and its records with it. */
 void kv_connections_close(struct kv_connections *c);

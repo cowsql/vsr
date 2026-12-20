@@ -38,13 +38,10 @@ int kv_connections_open(struct kv_connections *c, uint8_t owner, uint64_t node,
     return 0;
 }
 
-/* Only a connection without a record in flight is closed, so nothing of the
- * kernel's still uses the place. */
-static void hang_up(struct kv_connection *connection)
+/* No record is in flight, but the place still owns its fd until flush. */
+static void retire(struct kv_connection *connection)
 {
-    (void)close(connection->fd);
-    connection->fd = -1;
-    connection->phase = KV_FREE;
+    connection->phase = KV_RETIRING;
 }
 
 static void receive_next(struct kv_connection *connection)
@@ -66,11 +63,15 @@ static void accepted(struct kv_connections *c, int32_t result, uint64_t now_ns)
 {
     c->accepting = false;
     if (result < 0) {
-        kv_log("can't accept a client: %s", strerror(-result));
+        if (c->closing && result == -ECANCELED) {
+            return;
+        }
+        c->accept_error = -result;
         c->accept_at = now_ns + ACCEPT_RETRY_NS;
         return;
     }
-    /* An ACCEPT goes out only while a place is free, one at a time. */
+    /* An ACCEPT goes out only while a place is free, one at a time.
+     * Even during shutdown, keep a successful result for teardown. */
     for (uint32_t i = 0; i < KV_CONNECTIONS; ++i) {
         struct kv_connection *connection = &c->places[i];
 
@@ -96,7 +97,7 @@ void kv_connections_complete(struct kv_connections *c,
     connection = &c->places[record];
     connection->in_flight = false;
     if (cqe->result <= 0) {
-        hang_up(connection); /* The client's end, or an error. */
+        retire(connection); /* The client's end, or an error. */
         return;
     }
     if (connection->phase == KV_SENDING) {
@@ -112,7 +113,7 @@ void kv_connections_complete(struct kv_connections *c,
         connection->phase = KV_READY;
         break;
     case KV_FRAME_BROKEN:
-        hang_up(connection);
+        retire(connection);
         break;
     case KV_FRAME_PARTIAL:
     default:
@@ -126,13 +127,15 @@ uint64_t kv_connections_prepare(struct kv_connections *c, uint64_t now_ns,
 {
     uint64_t deadline = VSR_NO_DEADLINE;
     bool place = false;
+    bool retiring = false;
 
     for (uint32_t i = 0; i < KV_CONNECTIONS; ++i) {
         struct kv_connection *connection = &c->places[i];
-        struct vsr_io_sqe *sqe = &sqes[*count];
+        struct vsr_io_sqe *sqe;
         bool sending = connection->phase == KV_SENDING;
 
         place = place || connection->phase == KV_FREE;
+        retiring = retiring || connection->phase == KV_RETIRING;
         if (connection->in_flight ||
             !(sending || (connection->phase == KV_RECEIVING && !c->closing))) {
             continue;
@@ -140,6 +143,7 @@ uint64_t kv_connections_prepare(struct kv_connections *c, uint64_t now_ns,
         if (*count == capacity) {
             return now_ns; /* The next iteration has room again. */
         }
+        sqe = &sqes[*count];
         memset(sqe, 0, sizeof(*sqe));
         sqe->fd = connection->fd;
         sqe->user_data = VSR_IO_USER_DATA(c->owner, i);
@@ -157,11 +161,11 @@ uint64_t kv_connections_prepare(struct kv_connections *c, uint64_t now_ns,
         (*count)++;
     }
     /* Without a place, further clients wait in the listener's backlog. */
-    if (place && !c->accepting && !c->closing) {
+    if ((place || retiring) && !c->accepting && !c->closing) {
         if (now_ns < c->accept_at) {
             deadline = c->accept_at;
-        } else if (*count == capacity) {
-            deadline = now_ns;
+        } else if (!place || *count == capacity) {
+            deadline = now_ns; /* Flush or submission will make room. */
         } else {
             struct vsr_io_sqe *sqe = &sqes[(*count)++];
 
@@ -228,7 +232,7 @@ struct kv_connection *kv_connections_ready(struct kv_connections *c,
         if (acceptable(c, request)) {
             return connection;
         }
-        hang_up(connection);
+        retire(connection);
     }
     return NULL;
 }
@@ -266,13 +270,32 @@ void kv_connections_reply(struct kv_connections *c, uint64_t route,
      * The retry gets a reply of its own. */
 }
 
-void kv_connections_close(struct kv_connections *c)
+static void flush(struct kv_connections *c, bool teardown)
 {
     for (uint32_t i = 0; i < KV_CONNECTIONS; ++i) {
-        if (c->places[i].phase != KV_FREE) {
-            hang_up(&c->places[i]);
+        struct kv_connection *connection = &c->places[i];
+
+        if (connection->phase != KV_FREE &&
+            (teardown || connection->phase == KV_RETIRING)) {
+            (void)close(connection->fd);
+            connection->fd = -1;
+            connection->phase = KV_FREE;
         }
     }
+    if (c->accept_error != 0) {
+        kv_log("can't accept a client: %s", strerror(c->accept_error));
+        c->accept_error = 0;
+    }
+}
+
+void kv_connections_flush(struct kv_connections *c)
+{
+    flush(c, false);
+}
+
+void kv_connections_close(struct kv_connections *c)
+{
+    flush(c, true);
     if (c->listener >= 0) {
         (void)close(c->listener);
         c->listener = -1;

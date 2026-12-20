@@ -1397,6 +1397,72 @@ static void close_node(struct node *n)
     n->open = false;
 }
 
+/* A peer listener can still own a socket (or a just-accepted descriptor) with
+ * no slot currently live. A caller relying on stats.closed must get a chance
+ * to prepare and reap the CLOSE. Drive the listener records by hand to put
+ * the ACCEPT on either side of the engine close without a timing race. */
+static void test_close_listener(void)
+{
+    for (unsigned race = 0; race < 2; ++race) {
+        struct vsr_io_sqe sqes[BATCH];
+        uint64_t deadline;
+        uint32_t count;
+        uint64_t setup = 0;
+        const int peer_fd = 91;
+
+        world_open(1, 21);
+        struct node *n = node_open(0);
+        uint32_t links = n->io->links.links_count;
+
+        if (!race) {
+            /* No link room at prepare: the chain ends at LISTEN. */
+            n->io->links.links_count = 0;
+        }
+        CHECK(PURE(n, vsr_io_prepare(n->io, 1, sqes, BATCH, &count,
+                                     &deadline)) == VSR_OK);
+        n->io->links.links_count = links;
+        for (uint32_t i = 0; i < count; ++i) {
+            if (sqes[i].opcode ==
+                (race ? VSR_IO_SQE_ACCEPT : VSR_IO_SQE_LISTEN)) {
+                CHECK((sqes[i].flags & VSR_IO_SQE_LINK) == 0);
+                setup = sqes[i].user_data;
+            }
+        }
+        CHECK(setup != 0);
+        struct vsr_io_cqe cqe = {.user_data = setup};
+        if (!race) {
+            CHECK(PURE(n, vsr_io_complete(n->io, &cqe, 1)) == VSR_OK);
+        }
+        CHECK(PURE(n, vsr_io_close(n->io)) == VSR_OK);
+        CHECK(!node_closed(n));
+        CHECK(PURE(n, vsr_io_prepare(n->io, 1, sqes, BATCH, &count,
+                                     &deadline)) == VSR_OK);
+        CHECK(count == (race ? 2u : 1u));
+        CHECK(sqes[count - 1].opcode == VSR_IO_SQE_CLOSE);
+        CHECK((sqes[count - 1].flags & VSR_IO_SQE_FIXED_FILE) != 0);
+        for (uint32_t i = 0; i < count; ++i) {
+            const struct vsr_io_cqe done = {.user_data = sqes[i].user_data};
+
+            CHECK(PURE(n, vsr_io_complete(n->io, &done, 1)) == VSR_OK);
+        }
+        if (race) {
+            cqe.result = peer_fd;
+            CHECK(PURE(n, vsr_io_complete(n->io, &cqe, 1)) == VSR_OK);
+            CHECK(!node_closed(n));
+            CHECK(PURE(n, vsr_io_prepare(n->io, 1, sqes, BATCH, &count,
+                                         &deadline)) == VSR_OK);
+            CHECK(count == 1 && sqes[0].opcode == VSR_IO_SQE_CLOSE);
+            CHECK(sqes[0].flags == 0 && sqes[0].fd == peer_fd);
+            cqe = (struct vsr_io_cqe){.user_data = sqes[0].user_data};
+            CHECK(PURE(n, vsr_io_complete(n->io, &cqe, 1)) == VSR_OK);
+        }
+        CHECK(node_closed(n));
+        CHECK(vsr_io_deinit(n->io) == VSR_OK);
+        n->open = false;
+        world_close();
+    }
+}
+
 /* The engine's leases and slabs are all back once nothing is outstanding. */
 static void check_idle_replica(const struct app *app)
 {
@@ -5538,6 +5604,7 @@ int main(int argc, char **argv)
     RUN(test_run_environment);
     RUN(test_run_refused_hook);
     RUN(test_close_deadline);
+    RUN(test_close_listener);
     RUN(test_small_ring);
     RUN(test_stream_timers);
     RUN(test_redial);

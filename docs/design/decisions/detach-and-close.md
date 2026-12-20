@@ -1,4 +1,4 @@
-# Detach is EBUSY while a replica has work outstanding, and close reports `closed` once every slot is free
+# Detach and close wait for the replica's and engine's work to drain
 
 Governs: `src/io/engine.c`, `src/io/engine.h`, `src/io/replica.c`, `include/vsr-io.h`
 Formerly: 49
@@ -14,10 +14,11 @@ packed bytes not yet written, or while a deferred completion waits
 
 `vsr_io_close` is `EBUSY` while a replica is attached. It cancels
 listeners and receives, closes links and streams, and reports `closed`
-when every slot is free, every link is FREE, no stream is active and no
-slot clear is left. It may shut the links and
-the streams down in either order: a stream whose link the close shuts
-ends CANCELLED like one the stream shutdown ends
+when every slot is free, every listener and link is FREE, and no orphaned
+accepted descriptor, stream or slot clear is left. A successful ACCEPT that
+races cancellation still needs a CLOSE and its completion. Close may shut
+the links and streams down in either order: a stream whose link the close
+shuts ends CANCELLED like one the stream shutdown ends
 (decisions/stream-early-ends). An engine file slot given back while it may
 hold a file is free only once a `FILES_UPDATE` emptied it, and the closing
 engine waits for those records, a failed one's retry included

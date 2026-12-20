@@ -693,14 +693,15 @@ int vsr_io_init(const struct vsr_io_options *options,
     return VSR_OK;
 }
 
-/* Closing completes once every slot is free, every link FREE, no stream
- * active and no slot clear queued or waiting for its retry
+/* Closing completes once every slot is free, every link FREE, and no
+ * listener, orphaned accepted fd, stream or slot clear is left
  * (decisions/detach-and-close and decisions/stream-early-ends);
  * the loop re-checks after each completion batch, poll and prepare. */
 void vsr_io_engine_check_closed(struct vsr_io *io)
 {
     if (io->state != ENGINE_CLOSING ||
         io->slots.free_count != io->slots.count || io->streams.active != 0 ||
+        io->links.listeners != 0 || io->links.orphans_count != 0 ||
         io->clears_count != 0 || io->clears_retry != 0) {
         return;
     }
