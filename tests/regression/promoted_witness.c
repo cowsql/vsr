@@ -1,5 +1,6 @@
 #include "config.h"
 
+#include "checkpoint.h"
 #include "lib/check.h"
 #include "lib/memory_cluster.h"
 
@@ -29,9 +30,14 @@
  *   and the donor has no checkpoint at all;
  * - "late trim": the offer comes when the TRIM is on media and the heir hasn't
  *   looked yet;
+ * - "late with no room": the heir misses the promotion until the full peers
+ *   are STEADY and starts to rebuild with no room for an entry;
  * - "recovery": the heir lost its vote in a restart, and only the primary
  *   offers;
  * - "asked": which requests a full member takes a checkpoint for, and how many.
+ *
+ * The network delivers no CHECKPOINT in an all-full epoch. The anchor in
+ * the old epoch still needs distinct full members' announcements.
  */
 
 enum { NODES = 4, HEIR = 4, ANCHOR = 6, STRANGER = 9 };
@@ -41,7 +47,11 @@ static struct {
     struct mem_node *nodes[NODES + 1];
     bool cut[NODES + 1][NODES + 1];
     uint64_t now;
-    uint64_t clients;  /* Requests sent so far, each by a client of its own. */
+    uint64_t clients; /* Requests sent so far, each by a client of its own. */
+    uint64_t
+        all_full_epoch; /* Nonzero when an epoch promotes the last witness. */
+    bool no_room;
+    bool fetch_without_room;
     uint64_t held;     /* The member whose CAPTURE doesn't end, or 0. */
     bool hold_trim;    /* The heir's TRIM doesn't end. */
     uint64_t unheard;  /* The member whose CHECKPOINT the heir never gets. */
@@ -85,6 +95,7 @@ static void watch_store(const struct vsr_store *store)
 {
     for (uint32_t i = 0; i < store->count; i++) {
         const struct vsr_change *change = &store->changes[i];
+        CHECK(!g.no_room || change->type != VSR_STORE_APPEND);
         if (change->type != VSR_STORE_RESTORE_CHECKPOINT)
             continue;
         g.restored = ((const struct vsr_checkpoint *)change->data)->op;
@@ -111,6 +122,9 @@ static bool complete(uint64_t id, size_t index)
         return false;
     if (id == HEIR && op->type == VSR_OP_STORE)
         watch_store(op->data);
+    if (id == HEIR && op->type == VSR_OP_SNAPSHOT_FETCH && g.no_room &&
+        status(HEIR).epoch == g.all_full_epoch)
+        g.fetch_without_room = true;
     if (!mem_node_complete(g.nodes[id], index, VSR_IO_OK))
         return false;
     if (capture) {
@@ -139,8 +153,9 @@ static bool step_messages(void)
         const struct vsr_message *message =
             mem_cluster_message(g.cluster, i, &to);
         if (to > NODES || !alive(to) || g.cut[message->from][to] ||
-            (to == HEIR && message->from == g.unheard &&
-             message->type == VSR_MSG_CHECKPOINT)) {
+            (message->type == VSR_MSG_CHECKPOINT &&
+             ((g.all_full_epoch != 0 && message->epoch == g.all_full_epoch) ||
+              (to == HEIR && message->from == g.unheard)))) {
             mem_cluster_drop(g.cluster, i);
             return true;
         }
@@ -227,6 +242,10 @@ static void reconfigure(uint64_t to, uint64_t epoch,
                         uint32_t faults)
 {
     const struct vsr_membership next = {epoch, members, count, faults};
+    g.all_full_epoch = epoch;
+    for (uint32_t i = 0; i < count; i++)
+        if (members[i].role == VSR_MEMBER_WITNESS)
+            g.all_full_epoch = 0;
     submit(to, VSR_REQUEST_RECONFIGURE, &next);
     CHECK(status(to).epoch == epoch && status(to).committed == g.clients);
 }
@@ -321,6 +340,8 @@ static void finish(uint64_t primary)
     command(primary);
     pass(100);
     CHECK(arrived());
+    CHECK(mem_node_checksum(g.nodes[HEIR]) ==
+          mem_node_checksum(g.nodes[primary]));
     for (uint64_t id = 1; id <= NODES; id++)
         CHECK(g.captures[id] <= 1);
     CHECK(g.captures[HEIR] == 0);
@@ -338,7 +359,13 @@ static void next_donor(uint32_t durability)
     g.held = 1;
     link(2, HEIR, false);
     link(3, HEIR, false);
+    const struct vsr *donor = mem_node_core(g.nodes[2]);
+    CHECK(vsr_checkpoint_deadline(donor) > g.now);
+    CHECK(vsr_checkpoint_deadline(donor) != VSR_NO_DEADLINE);
     reconfigure(1, 1, all_full, 4, 1);
+    CHECK(status(2).epoch == 1 && status(2).state == VSR_STATE_NORMAL);
+    /* Before the old timer expires, it already has no work in this epoch. */
+    CHECK(vsr_checkpoint_deadline(donor) == VSR_NO_DEADLINE);
     pass(20);
     CHECK(g.short_offers[1] != 0 && g.captures[1] == 0);
     CHECK(status(HEIR).epoch == 1 && status(HEIR).role == VSR_MEMBER_WITNESS);
@@ -348,6 +375,42 @@ static void next_donor(uint32_t durability)
     await_heir();
     CHECK(g.restored == ANCHOR && g.captures[1] == 0);
     g.held = 0;
+    /* The next command needs the heir's vote. */
+    mem_node_crash(g.nodes[3]);
+    finish(1);
+}
+
+/* The other three install without the heir. While the heir is still in the
+ * old epoch, reserve space for maintenance but no new entries. It can take
+ * a donor's checkpoint through the missed boundary instead of appending it. */
+static void late_with_no_room(uint32_t durability)
+{
+    struct mem_node *heir;
+    anchor(durability, 1);
+    heir = g.nodes[HEIR];
+    /* Keep an entry after the old anchor for the restored snapshot to cover. */
+    command(1);
+    pass(20);
+    CHECK(stored(HEIR)->log_begin == ANCHOR + 1);
+    CHECK(stored(HEIR)->hard.committed == ANCHOR + 1);
+    for (uint64_t id = 1; id < HEIR; id++)
+        link(id, HEIR, false);
+    reconfigure(1, 1, all_full, 4, 1);
+    pass(20);
+    for (uint64_t id = 1; id < HEIR; id++)
+        CHECK(status(id).configuration->phase == VSR_EPOCH_STEADY);
+    CHECK(status(HEIR).epoch == 0);
+    CHECK(mem_node_room(heir, 0).consumed == 1);
+    g.no_room = true;
+    for (uint64_t id = 1; id < HEIR; id++)
+        link(id, HEIR, true);
+    await_heir();
+    CHECK(g.restored == status(HEIR).configuration->boundary);
+    CHECK(g.fetch_without_room);
+    CHECK(mem_node_room(heir, UINT64_MAX).consumed == 1);
+    g.no_room = false;
+    /* The late member now supplies a vote needed for new work. */
+    mem_node_crash(g.nodes[3]);
     finish(1);
 }
 
@@ -645,6 +708,8 @@ int main(int argc, char **argv)
     } while (0)
     RUN("next donor durable", next_donor(VSR_DURABLE));
     RUN("next donor replicated", next_donor(VSR_REPLICATED));
+    RUN("late with no room durable", late_with_no_room(VSR_DURABLE));
+    RUN("late with no room replicated", late_with_no_room(VSR_REPLICATED));
     RUN("nobody reaches durable", nobody_reaches(VSR_DURABLE, false));
     RUN("nobody reaches replicated", nobody_reaches(VSR_REPLICATED, false));
     RUN("removed donor durable", nobody_reaches(VSR_DURABLE, true));
