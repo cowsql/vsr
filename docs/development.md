@@ -10,14 +10,18 @@ into `src/libvsr.a`, which `make install` installs with the four public headers
 The core (`src/*.c`) depends on nothing beyond `memcpy`, `memmove`, `memset`,
 `memcmp`/`bcmp` and the stack protector; check with `nm -u src/*.o` in a
 `--disable-sanitize` build directory. The rest of the archive depends on libc
-and the compiler runtime alone. The I/O layer drives io_uring through the raw
-syscalls over the kernel header vendored in `src/io/uapi`, so no io_uring
-library is needed to build, and it needs Linux >= 6.18 at run time.
-`vsr_io_uring_init` fails with `-ENOSYS` on a kernel without io_uring or
-lacking a feature its checks cover. Those stop at Linux 6.15: a kernel between
-that and the baseline passes init, then fails the records that need a feature
-it lacks (open/uring-baseline-unchecked-features). The simulation allocates
-with `calloc` and `realloc`; the core allocates nothing.
+and the compiler runtime alone. The I/O layer borrows a caller-owned ring;
+its translation kit uses the kernel header vendored in `src/io/uapi` and
+needs no io_uring library to build. Linux >= 6.18 is the runtime baseline.
+The kit does not probe, create, submit to, wait on, reap or close a ring.
+On an older kernel, a missing operation or registration fails when first
+used. Prep can make system calls for `GETDENTS` and for `PROVIDE` when its
+cached buffer-ring head leaves too little room. The application supplies the
+engine seed; the registrar supplies only buffer-region and provided-buffer-ring
+registration. The executor interface in `vsr-sim.h` drives records for tests.
+Its Linux implementation, `tests/lib/uring_executor`, owns real rings for
+integration tests and is not part of the archive. The simulation allocates
+with `calloc` and `realloc`; the engine and core allocate nothing.
 
 ## Build
 

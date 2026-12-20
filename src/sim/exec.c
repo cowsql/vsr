@@ -1641,3 +1641,8 @@ const struct vsr_io_executor_ops vsr_sim_executor_ops = {
     .provide = provide,
     .wake = wake,
 };
+
+const struct vsr_io_registrar_ops vsr_sim_registrar_ops = {
+    .update_buffer = update_buffer,
+    .buffer_ring = buffer_ring,
+};

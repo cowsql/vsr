@@ -1,37 +1,24 @@
 # Simulation
 
 Covers: `include/vsr-sim.h`, `src/sim/sim.h`, `src/sim/world.c`, `src/sim/net.c`, `src/sim/disk.c`, `src/sim/exec.c`
-Contract: `include/vsr-sim.h`; the executor contract of `struct vsr_io_executor_ops` in `include/vsr-io.h`
+Contract: `include/vsr-sim.h` (executor and registrar accessor); `include/vsr-io.h` (records and registrar)
 Tests: `tests/unit/sim_world.c`, `tests/integration/executor_conformance.c`, `tests/integration/header.c`
 
 ## Purpose
 
-The simulation is a deterministic world for vsr-io executors, declared in
-[include/vsr-sim.h](../../include/vsr-sim.h). One world holds a virtual
-clock, a virtual network, one virtual disk per node, one seeded generator
-and a fault model. Each node gets a `struct vsr_io_executor` whose
-operations follow the executor contract of
-[include/vsr-io.h](../../include/vsr-io.h). The engine and an application
-therefore run byte-identical over the simulation and over io_uring; only
-who advances time differs
+The simulation provides a virtual clock, network, disk per node, seeded
+generator and faults. Each node offers an executor and a registrar through
+[include/vsr-sim.h](../../include/vsr-sim.h). A simulation driver uses the
+same records as Linux, so the engine and application logic can run unchanged
 ([decisions/executor-is-the-seam](decisions/executor-is-the-seam.md),
 [decisions/sans-io-application-mode](decisions/sans-io-application-mode.md)).
 
-It is a public library in `libvsr.a`, not test-only code, because
-applications build their own end-to-end tests on it. It has its own header,
-so a production user of `vsr-io.h` never reads its surface
+Applications can use the simulation from `libvsr.a` in their tests without
+exposing its API to users of `vsr-io.h` alone
 ([decisions/separate-sim-header](decisions/separate-sim-header.md)). The
-world allocates with `malloc` and may call a trace hook. The engine and
-the application core it hosts still allocate nothing and receive no
-callbacks.
-
-The world composes no cluster. The harness decides which nodes exist, what
-runs on each, when nodes crash and which invariants hold. The harnesses
-that this repository builds on the world are in
-[harnesses.md](harnesses.md).
-
-The public contract is the header. This doc does not repeat it; it says
-how the code meets it.
+world allocates on the heap and may call a trace hook. The harness, not
+the world, composes the cluster and decides what to run, when nodes
+crash and which invariants hold ([harnesses.md](harnesses.md)).
 
 ## Invariants
 
@@ -88,9 +75,9 @@ how the code meets it.
    reference, so it never completes pending records. The object, and a
    socket's `FIN`, go away at its last reference
    ([decisions/executor-close-and-unregister](decisions/executor-close-and-unregister.md)).
-10. **Stale handles abort.** A handle carries the incarnation of its node.
-    Any operation through a handle whose node has crashed since then
-    aborts the process.
+10. **Stale handles abort.** Executor and registrar handles both carry the
+    incarnation of their node. Any operation through a handle whose node
+    has crashed since it was obtained aborts the process.
 11. **Completion counts.** A zero-copy send that the executor accepts
     completes twice: its result with `MORE`, then its `NOTIF`. A record
     rejected at validation completes once, with `MORE` clear
@@ -103,9 +90,10 @@ how the code meets it.
 - `world.c`: allocation, the generator, the trace hook, the event queue,
   the clock, scheduling and `vsr_sim_advance`, partitions, addresses,
   creation, crash and restart.
-- `exec.c`: the executor operations table. It holds submission, record
-  starts, completions, chains, cancellation, timers, descriptors,
-  registered files, buffer regions and rings, and the ownership checks.
+- `exec.c`: the executor and registrar operations tables. It holds
+  submission, record starts, completions, chains, cancellation, timers,
+  descriptors, registered files, buffer regions and rings, and the
+  ownership checks.
 - `net.c`: sockets, listeners, connections, segments, network faults,
   partitions and resets.
 - `disk.c`: directories, files as block arrays, the crash model and the
@@ -137,10 +125,11 @@ also has the executor state of its incarnation: descriptors, registered
 slots, buffer regions, buffer rings, an operation table and a completion
 queue. A handle is a small allocation naming the node and the incarnation
 it was made for; every handle lives until `vsr_sim_destroy`.
-`vsr_sim_executor` returns the node's latest handle with the world's
-operations table. For a bad node index it returns NULL ops. For a crashed
-node it returns the stale handle, whose use aborts, until
-`vsr_sim_restart`.
+`vsr_sim_executor` and `vsr_sim_registrar` return the node's latest handle
+with distinct operation tables. `update_buffer` and `buffer_ring` access
+the same node tables through either interface. Bad indexes give NULL ops
+and context; for crashed nodes the stale handle aborts on use. A restart
+requires a fresh registrar; older handles remain stale.
 
 `vsr_sim_set_faults` replaces the fault model. Each later draw reads the
 new model; a delay, latency or stall already scheduled keeps its time, and
@@ -614,16 +603,14 @@ call back into the world.
 
 ## Edges
 
-- **The executor seam.** The world implements `struct
-  vsr_io_executor_ops` of `include/vsr-io.h`: `now`, `random`,
-  `submit_and_wait`, `reap`, the registration calls, `provide` and `wake`.
-  The I/O layer drives it exactly as it drives io_uring; its design is in
-  [io/overview.md](io/overview.md) and [io/engine.md](io/engine.md). The
-  io_uring executor, the other implementation of the same contract, is in
-  [io/uring.md](io/uring.md). One conformance suite checks both executors
+- **Records and drivers.** The world implements `vsr-sim.h`'s executor
+  interface. The engine uses only the registrar for lifecycle registration
+  ([io/engine.md](io/engine.md)). One suite checks both the simulation
+  and the Linux test driver ([io/uring.md](io/uring.md))
   ([decisions/executor-contract-conformance](decisions/executor-contract-conformance.md)).
-- **Engine entropy.** An engine's random draws come from the world
-  generator through `random`, so they replay with the seed
+- **Engine seed.** The harness supplies `vsr_io_options.seed` at init.
+  `io_world` draws it through the executor's `random` at open or restart,
+  so the world seed replays those draws with the same harness calls
   ([decisions/engine-entropy](decisions/engine-entropy.md)).
 - **Wake.** `wake` only sets a flag that makes the node ready, since there
   is no other thread to wake.
@@ -634,9 +621,8 @@ call back into the world.
   suite and what each test layer proves.
 - **Build.** The sources are part of `libvsr.a`
   ([decisions/one-library-archive](decisions/one-library-archive.md)). The
-  world calls neither the core nor the I/O layer; of the library it uses
-  only the types and constants of `include/vsr-io.h`, and of the system
-  only libc and the Linux socket, file and `statx` constants.
+  world calls neither the core nor the I/O layer. It uses only library
+  types and constants, libc and Linux socket, file and `statx` constants.
 
 ## Failure handling
 
@@ -689,8 +675,10 @@ call back into the world.
   - replay of a fault-heavy scenario across two worlds with one seed;
   - the single completion of a rejected zero-copy send, and other contract
     details;
-  - in forked children, the aborts for an ownership violation and for a
-    stale handle.
+  - the registrar's shared tables, bad node index and fresh handle after
+    restart;
+  - in forked children, the aborts for ownership violations, stale
+    executor handles and registrar handles used after a crash or restart.
 - `tests/integration/executor_conformance.c` runs one set of scenarios
   over the simulation and over io_uring, each in a forked child, and
   prints some answers the contract leaves open (a short send's length,
@@ -699,7 +687,8 @@ call back into the world.
   `src/sim/sim.h`, after the other public headers, under the strict
   compile flags; it checks no simulation layout.
 - The engine, stream, snapshot and seeded-cluster tests run on the world,
-  through the harnesses in [harnesses.md](harnesses.md).
+  through [harnesses](harnesses.md). `test_sim_registrar` in `tests/unit/engine.c`
+  drives a replica lifecycle with the direct registrar and simulated records.
 
 ## Known limits
 

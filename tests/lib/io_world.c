@@ -9,12 +9,12 @@
 #include "io/errors.h"
 #include "lib/check.h"
 #include "lib/memory_cluster.h"
+#include "lib/uring_executor.h"
 
 #include <errno.h>
 #include <fcntl.h>
 #include <ftw.h>
 #include <inttypes.h>
-#include <poll.h>
 #include <stdalign.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -657,7 +657,7 @@ static struct vsr_io_address unix_address(uint32_t index)
 
 static int ring_open(struct iow_node *n)
 {
-    struct vsr_io_uring_options o;
+    struct uring_executor_options o;
     struct vsr_io_need need;
     size_t size;
     int rc;
@@ -668,11 +668,11 @@ static int ring_open(struct iow_node *n)
     o.file_slots = table_slots();
     o.buffer_regions = table_regions();
     o.sqpoll_cpu = UINT32_MAX;
-    CHECK(vsr_io_uring_layout(&o, &need) == VSR_OK);
+    CHECK(uring_executor_layout(&o, &need) == VSR_OK);
     size = (need.size + need.alignment - 1) & ~(need.alignment - 1);
     n->ring_memory = aligned_alloc(need.alignment, size);
     CHECK(n->ring_memory != NULL);
-    rc = vsr_io_uring_init(n->ring_memory, need.size, &o, &n->base);
+    rc = uring_executor_init(n->ring_memory, need.size, &o, &n->base);
     if (rc != 0) {
         free(n->ring_memory);
         n->ring_memory = NULL;
@@ -683,7 +683,7 @@ static int ring_open(struct iow_node *n)
 static void ring_close(struct iow_node *n)
 {
     if (n->ring_memory != NULL) {
-        vsr_io_uring_deinit(&n->base);
+        CHECK(uring_executor_deinit(&n->base) == 0);
         free(n->ring_memory);
         n->ring_memory = NULL;
     }
@@ -1065,7 +1065,6 @@ struct vsr_io_options iow_engine_options(struct iow_node *n)
     struct vsr_io_options options;
 
     memset(&options, 0, sizeof(options));
-    options.executor = n->ex;
     options.node = n->index + 1;
     options.listen = &n->address;
     options.listen_count = 1;
@@ -1149,7 +1148,7 @@ static void engine_init(struct iow_node *n, const struct vsr_io_options *custom)
 
     node_executor(n);
     options = custom != NULL ? *custom : iow_engine_options(n);
-    options.executor = n->ex;
+    options.registrar = pure_executor_registrar(&n->pure);
     options.listen = &n->address;
     n->options = options;
     n->options.listen = &n->address;
@@ -1160,6 +1159,8 @@ static void engine_init(struct iow_node *n, const struct vsr_io_options *custom)
     metadata.size = layout.metadata.size;
     payload.base = bank(BANK_PAYLOAD, n->index, n->bank, 0);
     payload.size = layout.payload.size;
+    /* Each open, including a restart, takes a fresh draw, never layout. */
+    n->ex.ops->random(n->ex.ctx, options.seed, sizeof(options.seed));
     {
         int rc = vsr_io_init(&options, &metadata, &payload, &n->io);
 
@@ -1227,7 +1228,7 @@ bool iow_node_closed(void *node)
 void iow_close_io(struct iow_node *n)
 {
     CHECK(PURE(n, vsr_io_close(n->io)) == VSR_OK);
-    vsr_io_wake(n->io);
+    n->ex.ops->wake(n->ex.ctx);
 }
 
 void iow_close_node(struct iow_node *n)
@@ -1405,7 +1406,7 @@ void iow_queue(struct iow_node *n, const struct vsr_io_event *event)
     CHECK(n->open);
     CHECK(n->pending_count < IOW_PENDING);
     n->pending[n->pending_count++] = *event;
-    vsr_io_wake(n->io);
+    n->ex.ops->wake(n->ex.ctx);
 }
 
 void iow_core_event(struct iow_app *app, uint32_t type, int32_t status,
@@ -2562,7 +2563,7 @@ static void rail_end(struct iow_node *n, const struct vsr_io_stream_end *end)
 
 /* A forwarded op and its rail descriptor, copied before any other engine
  * call can reuse the ring entry the descriptor lives in
- * (decisions/ready-made-loop). */
+ * (decisions/no-application-callbacks). */
 struct op_copy {
     struct vsr_io_op op;
     union {
@@ -2698,9 +2699,9 @@ static void foreign_complete(struct iow_node *n, const struct vsr_io_cqe *cqe)
     }
 }
 
-/* vsr-io.h's rule for a refused submission: keep the records not taken,
- * less the PROVIDE records when any was taken (they ran), then wait the
- * engine's backoff with no records, ended early by a completion. */
+/* The test loop keeps records the driver did not take, less the PROVIDE
+ * records when any was taken (they ran). Wait using the engine's backoff
+ * schedule, with no records, ending the wait early on a completion. */
 static void iterate_refused(struct iow_node *n, const struct vsr_io_sqe *sqes,
                             uint32_t count, uint32_t taken, uint64_t now)
 {
@@ -2801,7 +2802,7 @@ void iow_iterate(struct iow_node *n)
     }
     if (n->kept_count > 0 && (iow.backend == IOW_SIM || now >= n->retry_at)) {
         /* A refused submission's records go out first and alone, with no
-         * prepare until they are taken (vsr-io.h's loop). */
+         * prepare until the test driver takes them. */
         memcpy(sqes, n->kept, (size_t)n->kept_count * sizeof(sqes[0]));
         count = n->kept_count;
         deadline = now;
@@ -2869,12 +2870,11 @@ static bool node_ready(const struct iow_node *n)
     return vsr_sim_ready(iow.sim, n->index) != 0;
 }
 
-/* Rings: nothing moved in a round, so wait for a completion on any ring
- * or the earliest deadline, at most a millisecond. */
+/* Rings: nothing moved in a round. Bound the idle sleep by the earliest
+ * deadline and check CQEs next round; external poll is not a reliable
+ * wake for the test driver's DEFER_TASKRUN rings. */
 static void uring_idle(void)
 {
-    struct pollfd fds[IOW_NODES];
-    uint32_t count = 0;
     uint64_t now = monotonic();
     uint64_t wait = IOW_MS;
 
@@ -2894,17 +2894,13 @@ static void uring_idle(void)
         if (n->deadline - now < wait) {
             wait = n->deadline - now;
         }
-        fds[count].fd = vsr_io_uring_fd(&n->base);
-        fds[count].events = POLLIN;
-        fds[count].revents = 0;
-        count++;
     }
     {
         struct timespec ts;
 
         ts.tv_sec = 0;
         ts.tv_nsec = (long)wait;
-        (void)ppoll(fds, count, &ts, NULL);
+        (void)nanosleep(&ts, NULL);
     }
 }
 
@@ -3291,7 +3287,7 @@ struct iow_app *iow_attach_with(struct iow_node *n, uint32_t r)
     CHECK(app->replica != NULL);
     app->attached = true;
     /* Attached from outside the loop: the caller's loop runs again. */
-    vsr_io_wake(n->io);
+    n->ex.ops->wake(n->ex.ctx);
     return app;
 }
 
@@ -3357,7 +3353,7 @@ static bool detached(void *ctx)
         return false;
     }
     /* The detach queued slot clears for the next prepare. */
-    vsr_io_wake(app->node->io);
+    app->node->ex.ops->wake(app->node->ex.ctx);
     return true;
 }
 

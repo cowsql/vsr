@@ -43,7 +43,9 @@ CHECK_SIGNATURE(vsr_io_ring_cqe,
                 void (*)(struct vsr_io_ring *, const struct io_uring_cqe *,
                          struct vsr_io_cqe *));
 CHECK_SIGNATURE(vsr_io_ring_registrar,
-                struct vsr_io_executor (*)(struct vsr_io_ring *));
+                struct vsr_io_registrar (*)(struct vsr_io_ring *));
+CHECK_SIGNATURE(vsr_sim_registrar,
+                struct vsr_io_registrar (*)(struct vsr_sim *, uint32_t));
 
 #if UINTPTR_MAX == UINT64_MAX
 CHECK_LAYOUT(sizeof(struct vsr_event) == 32, event_is_32_bytes);

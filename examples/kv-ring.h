@@ -10,7 +10,7 @@ struct kv_ring;
 /* The server is the sole issuer. Only a setup ENOSYS or EPERM sets *no_ring. */
 int kv_ring_open(struct kv_ring **out, uint32_t file_slots,
                  uint32_t buffer_regions, bool *no_ring);
-struct vsr_io_executor kv_ring_registrar(struct kv_ring *ring);
+struct vsr_io_registrar kv_ring_registrar(struct kv_ring *ring);
 
 /* Publish an entire batch in order; count must not exceed room. */
 uint32_t kv_ring_room(const struct kv_ring *ring);

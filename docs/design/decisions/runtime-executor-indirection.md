@@ -1,13 +1,15 @@
-# The executor is selected at run time through an interface
+# Test executors are selected at run time through an interface
 
-Governs: `include/vsr-io.h`, `src/io/uring.c`, `src/io/loop.c`
+Governs: `include/vsr-sim.h`, `tests/lib/uring_executor.c`, `tests/lib/io_world.c`
 Formerly: 8
 
-The executor seam (decisions/executor-is-the-seam) is an interface at run
-time, `struct vsr_io_executor_ops`, not a compile-time switch. The interface
-is batch-shaped: one indirect call per submit and one per reap, with every
-per-record path direct inside the executor. Two conditions keep it cheap: no
-per-operation callback, and no per-operation copy beyond the record itself.
+The tests choose how to execute records at run time with
+`struct vsr_io_executor_ops` in `vsr-sim.h`, not a compile-time switch. The
+interface is batch-shaped: one indirect call per submit and one per reap,
+with the per-record work inside the executor. The engine is not an executor
+client. Its only indirect calls are the lifecycle registrar's two
+operations. Production callers use the kit directly to translate their
+records and drive their own ring.
 
 Why: an indirect call costs a few nanoseconds when predicted and tens under
 retpoline, against a syscall and submission-queue preparation that cost far

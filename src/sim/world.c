@@ -759,6 +759,15 @@ struct vsr_io_executor vsr_sim_executor(struct vsr_sim *sim, uint32_t node)
     return executor;
 }
 
+struct vsr_io_registrar vsr_sim_registrar(struct vsr_sim *sim, uint32_t node)
+{
+    if (node >= sim->nodes_count) {
+        return (struct vsr_io_registrar){0};
+    }
+    return (struct vsr_io_registrar){.ops = &vsr_sim_registrar_ops,
+                                     .ctx = sim->nodes[node].handle};
+}
+
 void vsr_sim_crash(struct vsr_sim *sim, uint32_t index)
 {
     struct vsr_sim_node *node;

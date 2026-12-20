@@ -863,99 +863,16 @@ static bool dir_apply(struct engine *e, const struct vsr_io_sqe *sqe,
 }
 
 /* -------------------------------------------------------------------------
- * Fake executor
+ * Fake registrar and synchronous provision for the model
  * ---------------------------------------------------------------------- */
 
-static uint64_t fake_now(void *ctx)
+static void seed_engine(struct vsr_io_options *options)
 {
-    (void)ctx;
-    return world.now;
-}
+    unsigned char *out = (unsigned char *)options->seed;
 
-static void fake_random(void *ctx, void *bytes, size_t size)
-{
-    unsigned char *out = bytes;
-
-    (void)ctx;
-    for (size_t i = 0; i < size; ++i) {
+    for (size_t i = 0; i < sizeof(options->seed); ++i) {
         out[i] = (unsigned char)test_random_next(&world.random);
     }
-}
-
-static int fake_submit_and_wait(void *ctx, const struct vsr_io_sqe *sqes,
-                                uint32_t count, uint32_t *taken, uint32_t want,
-                                uint64_t min_wait_ns, uint64_t deadline_ns)
-{
-    (void)ctx;
-    (void)sqes;
-    if (taken != NULL) {
-        *taken = count; /* Takes every record. */
-    }
-    (void)want;
-    (void)min_wait_ns;
-    (void)deadline_ns;
-    return 0;
-}
-
-static uint32_t fake_reap(void *ctx, struct vsr_io_cqe *cqes, uint32_t capacity)
-{
-    (void)ctx;
-    (void)cqes;
-    (void)capacity;
-    return 0;
-}
-
-static int fake_register_files(void *ctx, uint32_t slots)
-{
-    (void)ctx;
-    (void)slots;
-    return 0;
-}
-
-static int fake_update_file(void *ctx, uint32_t slot, int fd)
-{
-    struct engine *e = ctx;
-    uint32_t index;
-
-    e->updates++;
-    if (e->fail_update != 0) {
-        int result = e->fail_update;
-
-        e->fail_update = 0;
-        return result;
-    }
-    CHECK(slot >= FILE_SLOT_BASE && slot < FILE_SLOT_BASE + FILE_SLOTS);
-    index = sock_by_slot(e->index, (int)slot);
-    if (index != NONE) {
-        world.socks[index].slot = -1;
-        sock_drop(index);
-    }
-    if (fd < 0) {
-        /* A file slot cleared by the snapshot module or the store. */
-        struct fslot *s = &e->fslots[slot - FILE_SLOT_BASE];
-
-        if (s->file >= 0) {
-            CHECK(e->files[s->file].refs > 0);
-            e->files[s->file].refs--;
-            dfile_reap(&e->files[s->file]);
-        }
-        s->file = -1;
-        return 0;
-    }
-    index = sock_by_fd(e->index, fd);
-    if (index == NONE) {
-        return -EBADF;
-    }
-    world.socks[index].raw_fd = -1;
-    world.socks[index].slot = (int)slot;
-    return 0;
-}
-
-static int fake_register_buffers(void *ctx, uint32_t regions)
-{
-    (void)ctx;
-    (void)regions;
-    return 0;
 }
 
 static int fake_update_buffer(void *ctx, uint32_t index,
@@ -998,23 +915,9 @@ static int fake_provide(void *ctx, uint16_t group,
     return 0;
 }
 
-static void fake_wake(void *ctx)
-{
-    (void)ctx;
-}
-
-static const struct vsr_io_executor_ops fake_ops = {
-    .now = fake_now,
-    .random = fake_random,
-    .submit_and_wait = fake_submit_and_wait,
-    .reap = fake_reap,
-    .register_files = fake_register_files,
-    .update_file = fake_update_file,
-    .register_buffers = fake_register_buffers,
+static const struct vsr_io_registrar_ops fake_registrar_ops = {
     .update_buffer = fake_update_buffer,
     .buffer_ring = fake_buffer_ring,
-    .provide = fake_provide,
-    .wake = fake_wake,
 };
 
 /* -------------------------------------------------------------------------
@@ -1287,7 +1190,7 @@ static void execute(struct engine *e, const struct vsr_io_sqe *sqe,
     case VSR_IO_SQE_FILES_UPDATE: {
         /* A link's takeover (the raw descriptor stays until the CLOSE
          * chained behind), or a slot the engine empties for the module
-         * (decisions/link-descriptor-takeover), as fake_update_file did. */
+         * (decisions/link-descriptor-takeover). */
         int32_t fd;
         struct fslot *slot;
 
@@ -1471,8 +1374,8 @@ static struct vsr_io_options engine_options(struct engine *e, uint64_t node)
     struct vsr_io_limits *l = &options.limits;
 
     memset(&options, 0, sizeof(options));
-    options.executor.ops = &fake_ops;
-    options.executor.ctx = e;
+    options.registrar.ops = &fake_registrar_ops;
+    options.registrar.ctx = e;
     options.node = node;
     options.listen = &e->listen;
     options.listen_count = 1;
@@ -1634,6 +1537,7 @@ static struct engine *engine_open_keep(uint32_t index, bool keep)
     region.size = layout.metadata.size;
     pool.base = payload[index];
     pool.size = layout.payload.size;
+    seed_engine(&options);
     CHECK(vsr_io_init(&options, &region, &pool, &e->io) == VSR_OK);
     e->open = true;
     replica_setup(e, index + 1);

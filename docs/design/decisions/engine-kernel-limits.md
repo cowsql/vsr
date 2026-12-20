@@ -5,9 +5,9 @@ Formerly: 67
 
 - A replica may configure at most 8 `inflight_writes`: the slot table
   reserves that many per replica before any attach.
-- The engine and the executor assume 4096-byte pages. On a kernel with
-  larger pages `vsr_io_init` fails at the buffer-ring registration with
-  `-EINVAL`.
+- The engine aligns its pool and ring backing memory to 4096 bytes. A kernel
+  with larger pages refuses the buffer-ring registration with `-EINVAL`
+  if that memory is not aligned to the kernel page size.
 - The link module checks the envelope's `from` authorization against the
   link's node before it hands a body to `vsr_io_engine_deliver`, which
   verifies only that the decoded cluster is the replica's
@@ -17,8 +17,9 @@ Formerly: 67
   whole order of events.
 - A node's DIAL deadline handle is `limits.links + node index`, after the
   LINK handles (decisions/deadline-tie-break).
-- `vsr_io_init` registers only the pool region and the buffer ring, since
-  the file and buffer tables are executor-wide. Registration at run time
+- `vsr_io_init` registers only the pool region and the buffer ring through
+  the registrar; the caller sets up the shared file and buffer tables.
+  Registration from the primitives
   is records the engine emits (decisions/pure-engine-primitives): an
   engine file slot given back while it may hold a file
   (`vsr_io_engine_slot_clear`: the snapshot module's dropped slots, the

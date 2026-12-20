@@ -10,12 +10,14 @@ Formerly: 61
   out of the ring until they drop it.
 - The engine calls `ring_lost` only after translating every reaped
   completion: at `vsr_io_deinit`, once the engine is closed with every
-  slot free, after it unregisters the ring.
-- Provision cannot fail for a ring sized at least `slabs`. The slabs go to
-  the ring through the `PROVIDE` record that ends `vsr_io_prepare`'s batch
-  (decisions/pure-engine-primitives), which completes only when it fails,
-  so such a completion is fatal through `vsr_io_stats.failure`, like the
-  other fatal executor failures (decisions/executor-contract-conformance).
+  slot free, after it asks the registrar to unregister the ring. This
+  updates engine bookkeeping, not the result of kernel unregistration.
+- A ring sized for `slabs` has room for every slab the engine can provide.
+  The `PROVIDE` record that ends `vsr_io_prepare`'s batch completes only
+  on failure. That includes a failed head query in the Linux kit even if
+  there is room in the ring (decisions/provided-ring-head). The engine
+  reports any such completion as fatal in `vsr_io_stats.failure`
+  (decisions/errno-classes).
 
 Why: Each was a case the pool's model test needed an answer for and no
 rule stated. The fatal rule avoids a rollback path that nothing would use.
@@ -24,5 +26,5 @@ Rejected:
 
 - Clearing starvation at ring loss: a receive that ended `-ENOBUFS` before
   the loss would never be re-armed.
-- Rolling back a failed provide: a rollback path with no user, for a
-  failure the ring's size rules out.
+- Rolling back a failed provide: the completion does not identify which
+  slabs the batch handed over once the next prepare reuses the list.

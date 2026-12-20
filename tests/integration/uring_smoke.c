@@ -1,6 +1,6 @@
-/* Real-ring smoke test of the io_uring executor (src/io/uring.c) through
- * the public vsr_io_uring_* API and the executor ops. It exercises every
- * opcode and flag against the kernel: files in a temporary directory under
+/* Real-ring smoke test of the Linux test executor and the borrowed-ring kit
+ * (docs/design/io/uring.md): every opcode and flag against the kernel,
+ * with files in a temporary directory under
  * the build tree, loopback TCP, provided-buffer rings, zero-copy sends,
  * links, cancellation, timeouts and a wake from another thread, over each
  * ring variant (default, SQPOLL, NAPI, both; a variant the machine refuses
@@ -9,13 +9,12 @@
  * this file checks the ring alone, including provided-buffer capacity through
  * the borrowed-ring API, and records what the kernel does where the contract
  * leaves room. Exits 77 (skip) only when the kernel has no
- * io_uring (setup fails with ENOSYS or EPERM) or is too old for the
- * executor (init's probe reports -ENOSYS); any other init failure fails. */
+ * io_uring (setup fails with ENOSYS or EPERM); any other init failure fails. */
 #define _GNU_SOURCE
 #include "config.h"
 
-#include "io/uring.h" /* UAPI and mapped slots for the borrowed-kit test. */
 #include "lib/check.h"
+#include "lib/uring_executor.h"
 #include "vsr-io.h"
 
 #include <arpa/inet.h>
@@ -24,7 +23,6 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
-#include <poll.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -67,9 +65,9 @@ static const struct variant variants[] = {{"default", 0, 0},
                                           {"SQPOLL+NAPI", 10, 20}};
 static struct variant variant;
 
-static struct vsr_io_uring_options options(void)
+static struct uring_executor_options options(void)
 {
-    struct vsr_io_uring_options o;
+    struct uring_executor_options o;
 
     memset(&o, 0, sizeof(o));
     o.sq_entries = 32;
@@ -82,18 +80,19 @@ static struct vsr_io_uring_options options(void)
     return o;
 }
 
-static int open_fixture(struct fixture *f, const struct vsr_io_uring_options *o)
+static int open_fixture(struct fixture *f,
+                        const struct uring_executor_options *o)
 {
     struct vsr_io_need need;
     size_t size;
     int rc;
 
-    CHECK(vsr_io_uring_layout(o, &need) == VSR_OK);
+    CHECK(uring_executor_layout(o, &need) == VSR_OK);
     CHECK(need.alignment >= 4096 && need.size > 0);
     size = (need.size + need.alignment - 1) & ~(need.alignment - 1);
     f->memory = aligned_alloc(need.alignment, size);
     CHECK(f->memory != NULL);
-    rc = vsr_io_uring_init(f->memory, need.size, o, &f->ex);
+    rc = uring_executor_init(f->memory, need.size, o, &f->ex);
     if (rc != 0) {
         free(f->memory);
         f->memory = NULL;
@@ -104,7 +103,7 @@ static int open_fixture(struct fixture *f, const struct vsr_io_uring_options *o)
 
 static void close_fixture(struct fixture *f)
 {
-    vsr_io_uring_deinit(&f->ex);
+    CHECK(uring_executor_deinit(&f->ex) == 0);
     CHECK(f->ex.ops == NULL && f->ex.ctx == NULL);
     free(f->memory);
     f->memory = NULL;
@@ -213,42 +212,42 @@ static void *page_alloc(size_t size)
 
 static void test_layout(void)
 {
-    struct vsr_io_uring_options o = options();
+    struct uring_executor_options o = options();
     struct vsr_io_need need;
     struct vsr_io_executor ex;
     void *memory;
 
-    CHECK(vsr_io_uring_layout(&o, NULL) == VSR_EINVAL);
-    CHECK(vsr_io_uring_layout(NULL, &need) == VSR_EINVAL);
+    CHECK(uring_executor_layout(&o, NULL) == VSR_EINVAL);
+    CHECK(uring_executor_layout(NULL, &need) == VSR_EINVAL);
     o.cq_entries = 2 * o.sq_entries - 1;
-    CHECK(vsr_io_uring_layout(&o, &need) == VSR_EINVAL);
+    CHECK(uring_executor_layout(&o, &need) == VSR_EINVAL);
     o = options();
     o.sq_entries = 0;
-    CHECK(vsr_io_uring_layout(&o, &need) == VSR_EINVAL);
+    CHECK(uring_executor_layout(&o, &need) == VSR_EINVAL);
     o = options();
     o.sq_entries = 65536;
     o.cq_entries = 131072;
-    CHECK(vsr_io_uring_layout(&o, &need) == VSR_ELIMIT);
+    CHECK(uring_executor_layout(&o, &need) == VSR_ELIMIT);
     o = options();
     o.reserved = 1;
-    CHECK(vsr_io_uring_layout(&o, &need) == VSR_EINVAL);
+    CHECK(uring_executor_layout(&o, &need) == VSR_EINVAL);
 
     o = options();
-    CHECK(vsr_io_uring_layout(&o, &need) == VSR_OK);
+    CHECK(uring_executor_layout(&o, &need) == VSR_OK);
     memory = aligned_alloc(need.alignment, (need.size + need.alignment) &
                                                ~(need.alignment - 1));
     CHECK(memory != NULL);
-    CHECK(vsr_io_uring_init(memory, need.size - 1, &o, &ex) == -EINVAL);
-    CHECK(vsr_io_uring_init((unsigned char *)memory + 64, need.size, &o, &ex) ==
-          -EINVAL);
+    CHECK(uring_executor_init(memory, need.size - 1, &o, &ex) == -EINVAL);
+    CHECK(uring_executor_init((unsigned char *)memory + 64, need.size, &o,
+                              &ex) == -EINVAL);
     o.cq_entries = 8;
-    CHECK(vsr_io_uring_init(memory, need.size, &o, &ex) == -EINVAL);
+    CHECK(uring_executor_init(memory, need.size, &o, &ex) == -EINVAL);
     free(memory);
 }
 
 static void test_basics(void)
 {
-    struct vsr_io_uring_options o = options();
+    struct uring_executor_options o = options();
     struct fixture f;
     struct vsr_io_sqe r;
     struct vsr_io_cqe cqe;
@@ -256,10 +255,8 @@ static void test_basics(void)
     uint64_t t0;
     uint64_t t1;
     bool nonzero = false;
-    struct pollfd pfd;
 
     CHECK(open_fixture(&f, &o) == 0);
-    CHECK(vsr_io_uring_fd(&f.ex) >= 0);
 
     t0 = now(&f);
     t1 = now(&f);
@@ -336,15 +333,6 @@ static void test_basics(void)
         CHECK(f.ex.ops->reap(f.ex.ctx, stash, STASH) == 1);
     }
 
-    /* The ring descriptor is readable once a completion is pending. */
-    r = rec(VSR_IO_SQE_TIMEOUT, 9);
-    r.offset = 20 * MS;
-    submit1(&f, r);
-    pfd.fd = vsr_io_uring_fd(&f.ex);
-    pfd.events = POLLIN;
-    pfd.revents = 0;
-    CHECK(poll(&pfd, 1, 2000) == 1 && (pfd.revents & POLLIN));
-    CHECK(take(&f, 9).result == -ETIME);
     close_fixture(&f);
 }
 
@@ -467,7 +455,7 @@ static int32_t list_rest(struct fixture *f, struct vsr_io_sqe r, int32_t result)
  * directory, that cannot seek in it, or that cannot read it. */
 static void test_list_directory(void)
 {
-    struct vsr_io_uring_options o = options();
+    struct uring_executor_options o = options();
     struct fixture f;
     struct directory dir;
     struct vsr_io_sqe batch[40];
@@ -521,7 +509,7 @@ static void test_files(void)
 {
     static char abc[] = "abc";
     static char defgh[] = "defgh";
-    struct vsr_io_uring_options o = options();
+    struct uring_executor_options o = options();
     struct fixture f;
     struct directory dir;
     struct vsr_io_sqe r;
@@ -937,7 +925,7 @@ static void test_network(void)
 {
     static char vec[] = "vec";
     static char tored[] = "tored";
-    struct vsr_io_uring_options o = options();
+    struct uring_executor_options o = options();
     struct fixture f;
     struct vsr_io_sqe r;
     struct vsr_io_cqe cqe;
@@ -1460,7 +1448,7 @@ static void test_network(void)
 
 static void test_timeouts(void)
 {
-    struct vsr_io_uring_options o = options();
+    struct uring_executor_options o = options();
     struct fixture f;
     struct vsr_io_sqe r;
     struct vsr_io_sqe update;
@@ -1564,7 +1552,7 @@ static void wake_during(struct fixture *f, uint32_t want, uint64_t min_wait)
 
 static void test_wake(void)
 {
-    struct vsr_io_uring_options o = options();
+    struct uring_executor_options o = options();
     struct fixture f;
     uint64_t t0;
 
@@ -1595,8 +1583,8 @@ static void test_wake(void)
 static void submit_borrowed(struct fixture *f, struct vsr_io_ring *kit,
                             const struct vsr_io_sqe *r)
 {
-    struct vsr_io_uring *uring = f->ex.ctx;
-    struct vsr_io_uring_ring *ring = &uring->ring;
+    struct uring_executor *uring = f->ex.ctx;
+    struct uring_executor_ring *ring = &uring->ring;
     uint32_t tail = ring->sq_local_tail;
     uint32_t head = atomic_load_explicit(ring->sq_head, memory_order_acquire);
     uint32_t published =
@@ -1614,8 +1602,8 @@ static void submit_borrowed(struct fixture *f, struct vsr_io_ring *kit,
 static struct vsr_io_cqe
 reap_borrowed(struct fixture *f, struct vsr_io_ring *kit, uint64_t user_data)
 {
-    struct vsr_io_uring *uring = f->ex.ctx;
-    struct vsr_io_uring_ring *ring = &uring->ring;
+    struct uring_executor *uring = f->ex.ctx;
+    struct uring_executor_ring *ring = &uring->ring;
     struct vsr_io_cqe record;
 
     CHECK(f->ex.ops->submit_and_wait(f->ex.ctx, NULL, 0, NULL, 1, 0,
@@ -1632,7 +1620,7 @@ reap_borrowed(struct fixture *f, struct vsr_io_ring *kit, uint64_t user_data)
 
 static void test_borrowed_provide(void)
 {
-    struct vsr_io_uring_options o = options();
+    struct uring_executor_options o = options();
     struct fixture f;
     struct vsr_io_need need;
     struct vsr_io_ring *kit;
@@ -1650,9 +1638,9 @@ static void test_borrowed_provide(void)
     int pair[2];
 
     CHECK(open_fixture(&f, &o) == 0);
-    struct vsr_io_uring *uring = f.ex.ctx;
+    struct uring_executor *uring = f.ex.ctx;
     const struct vsr_io_ring_options borrow = {
-        .ring_fd = vsr_io_uring_fd(&f.ex),
+        .ring_fd = uring->ring.fd,
         .sqes = uring->ring.sqes,
         .sq_entries = uring->ring.sq_entries,
         .cq_entries = uring->ring.cq_entries,
@@ -1662,7 +1650,7 @@ static void test_borrowed_provide(void)
     CHECK(vsr_io_ring_layout(&borrow, &need) == VSR_OK);
     CHECK(posix_memalign(&storage, need.alignment, need.size) == 0);
     CHECK(vsr_io_ring_init(storage, need.size, &borrow, &kit) == VSR_OK);
-    struct vsr_io_executor registrar = vsr_io_ring_registrar(kit);
+    struct vsr_io_registrar registrar = vsr_io_ring_registrar(kit);
     CHECK(registrar.ops->buffer_ring(registrar.ctx, 7, 2, 0, &memory) == 0);
     CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == 0);
 
@@ -1718,7 +1706,7 @@ static void test_borrowed_provide(void)
  * dynamic tracking. */
 static void test_variant(void)
 {
-    struct vsr_io_uring_options o = options();
+    struct uring_executor_options o = options();
     struct fixture f;
 
     CHECK(open_fixture(&f, &o) == 0);
@@ -1736,13 +1724,14 @@ static void test_variant(void)
         wake_during(&f, 1, 0);
     }
     if (variant.napi_busy_poll_us > 0) {
+        const struct uring_executor *uring = f.ex.ctx;
         struct io_uring_napi napi;
 
         memset(&napi, 0, sizeof(napi));
         napi.busy_poll_to = variant.napi_busy_poll_us;
         napi.opcode = IO_URING_NAPI_REGISTER_OP;
         napi.op_param = IO_URING_NAPI_TRACKING_DYNAMIC;
-        CHECK(syscall(SYS_io_uring_register, vsr_io_uring_fd(&f.ex),
+        CHECK(syscall(SYS_io_uring_register, uring->ring.fd,
                       IORING_REGISTER_NAPI, &napi, 1) == 0);
         CHECK(napi.busy_poll_to == variant.napi_busy_poll_us &&
               napi.prefer_busy_poll == 0 &&
@@ -1760,7 +1749,7 @@ static void test_variant(void)
 
 static void test_pressure(void)
 {
-    struct vsr_io_uring_options o = options();
+    struct uring_executor_options o = options();
     struct fixture f;
     struct vsr_io_sqe batch[100];
     uint32_t seen;
@@ -1888,14 +1877,14 @@ static void test_pressure(void)
     close_fixture(&f);
     CHECK(close(listener) == 0);
     /* Idempotent. */
-    vsr_io_uring_deinit(&f.ex);
+    CHECK(uring_executor_deinit(&f.ex) == 0);
 }
 
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
     for (size_t i = 0; i < sizeof(variants) / sizeof(variants[0]); ++i) {
-        struct vsr_io_uring_options o;
+        struct uring_executor_options o;
         struct fixture f;
         int rc;
 

@@ -13,14 +13,13 @@
  * vsr.h separates a deterministic core from its environment. This header
  * applies the same split one level down. Every subsystem here (wire codec,
  * link handshake, log store, timers, bulk streams) is a deterministic planner
- * that emits work records and consumes completion records. The only thing that
- * touches the kernel is an EXECUTOR: an interface shaped like io_uring with two
- * implementations, a real ring (vsr_io_uring_*) and a deterministic simulation
- * (vsr-sim.h). Library code is byte-identical over both.
+ * that emits work records and consumes completion records. The only code that
+ * touches the kernel here is the translation kit for a caller-owned ring;
+ * the simulation (vsr-sim.h) drives the same records without a kernel ring.
  *
- * The library is loop-less and has no callbacks. The caller owns one loop per
- * thread, shares its executor with the library, and exchanges ops and events
- * with it using the core's own vocabulary: an ENGINE (struct vsr_io) hosts one
+ * The caller owns the loop and the ring. Apart from lifecycle registration,
+ * the library makes no callbacks: it exchanges ops and events with the
+ * caller using the core's own vocabulary: an ENGINE (struct vsr_io) hosts one
  * or more REPLICAS (struct vsr_io_replica), each binding one core instance to
  * one store. Ops the engine can execute itself (SEND, LOAD, STORE, SYNC,
  * RECLAIM, RELEASE of the engine's own leases) never reach the caller; ops
@@ -32,20 +31,13 @@
  *
  * Ownership rules of vsr.h apply unchanged: leases pin input graphs, ops pin
  * output graphs, and every op except RELEASE and the informational kinds
- * listed below receives exactly one completion. No thread other than the owner
- * touches an engine, except through vsr_io_wake. There is no malloc on any
- * path: memory regions come from the caller, sized by the layout functions,
- * and are registered with the executor where the kernel benefits.
+ * listed below receives exactly one completion. Only the owner thread touches
+ * an engine. The caller wakes its own loop. There is no malloc on any path:
+ * memory regions come from the caller, sized by the layout functions, and are
+ * registered through the registrar where the kernel benefits.
  *
- * Platform: Linux >= 6.18, driven through the io_uring syscalls directly
- * (no liburing; the library depends on libc alone). Required features are
- * used without fallbacks. vsr_io_uring_init probes the kernel once and fails
- * with -ENOSYS on a kernel without io_uring or lacking a feature its checks
- * cover. Those checks stop at Linux 6.15: a kernel between that and the
- * baseline passes init, then fails the records that need a feature it lacks
- * (docs/design/open/uring-baseline-unchecked-features.md). See
- * docs/design/io/overview.md for the design and docs/design/decisions/ for
- * the rationale behind it.
+ * Platform for the kit: Linux >= 6.18, no liburing or kernel probing.
+ * See docs/design/io/overview.md for the design and its rationale.
  */
 
 #define VSR_IO_API_VERSION 1u  /* Source API of this header. */
@@ -62,7 +54,7 @@
 #define VSR_IO_LIBRARY_MAGIC UINT64_C(0x000042494C525356)
 
 /* -------------------------------------------------------------------------
- * Executor: a virtual io_uring
+ * Submission and completion records
  *
  * A submission record (SQE) describes one kernel operation; a completion
  * record (CQE) reports its result. Records are plain C11 structs so that a
@@ -71,13 +63,13 @@
  * exactly where a flag is named after an io_uring flag, and the "Executor
  * contract" section of docs/design/io/uring.md states them once for both
  * implementations; tests/integration/executor_conformance checks them.
- * user_data is opaque to the executor and is returned unchanged in the
+ * user_data is opaque to the record driver and is returned unchanged in the
  * completion.
  *
  * Ownership of user_data: the top byte is the OWNER tag. The engine uses the
  * tag in vsr_io_options.owner (0 is a tag like any other); the caller uses
  * any other tag for its own records and dispatches completions by tag, so
- * one executor serves the library and the application in the same loop.
+ * one ring can serve the library and the application in the same loop.
  * ---------------------------------------------------------------------- */
 
 #define VSR_IO_OWNER_SHIFT 56
@@ -86,7 +78,7 @@
     (((uint64_t)(uint8_t)(owner) << VSR_IO_OWNER_SHIFT) |                      \
      ((value) & ((UINT64_C(1) << VSR_IO_OWNER_SHIFT) - 1)))
 
-#define VSR_IO_SLOT_ALLOC (-1) /* DIRECT: let the executor pick a free slot. */
+#define VSR_IO_SLOT_ALLOC (-1) /* DIRECT: backend picks a free slot. */
 
 enum vsr_io_sqe_opcode {
     VSR_IO_SQE_NOP,
@@ -118,7 +110,7 @@ enum vsr_io_sqe_opcode {
     VSR_IO_SQE_SHUTDOWN,  /* length: SHUT_* how */
     VSR_IO_SQE_SETSOCKOPT, /* op_flags: level << 16 | name; addr/length: value */
     VSR_IO_SQE_GETSOCKOPT,     /* same fields; result is the value's length */
-    VSR_IO_SQE_TIMEOUT,        /* offset: ns, ABSOLUTE in the executor clock or
+    VSR_IO_SQE_TIMEOUT,        /* offset: ns, ABSOLUTE in the backend clock or
                            relative; completes with -ETIME when it fires;
                            for callers: the engine arms none for itself */
     VSR_IO_SQE_TIMEOUT_UPDATE, /* addr2: target user_data as uint64; offset */
@@ -130,7 +122,7 @@ enum vsr_io_sqe_opcode {
                                   and the descriptors stay open; result:
                                   the count updated */
     VSR_IO_SQE_PROVIDE,        /* buffer_group; addr: vsr_io_buffer[length]:
-                                  provided by the executor itself before the
+                                  provided by the record driver before the
                                   batch's other records; no completion on
                                   success */
     VSR_IO_SQE_GETDENTS        /* fd: dir; addr: path; addr2: buffer, aligned
@@ -230,130 +222,48 @@ enum vsr_io_buffer_ring_flags {
 };
 
 /*
- * Two record kinds are registration work rather than kernel operations, so
- * that a planner emits it as data like any other record
- * (decisions/pure-engine-primitives: the engine's primitives never call the
- * executor). FILES_UPDATE installs descriptors into registered slots from
- * `offset` (io_uring's FILES_UPDATE): each slot takes its own reference, the
+ * Two record kinds describe registration work, so the planner can emit it
+ * as data like any other record
+ * (decisions/pure-engine-primitives). FILES_UPDATE installs descriptors into
+ * registered slots from `offset`: each slot takes its own reference, the
  * descriptors stay open and the caller's, -1 empties a slot; the result is
  * the number of slots updated before the first failure, or -EBADF for a
  * bad first descriptor, -EINVAL for slots beyond the table (or before
  * registration), -EFAULT for a NULL addr; FIXED_FILE, FIXED_BUFFER,
  * BUFFER_SELECT and DIRECT are -EINVAL. PROVIDE appends the `length`
- * buffers at addr to ring `buffer_group` as provide() does, before any
- * other record of the same submit_and_wait batch reaches the kernel, so a
- * receive armed in the batch sees them; it produces no completion when it
- * succeeds and one with provide()'s errno when it fails; it takes no flags
- * and never follows a LINK record (-EINVAL). The buffers array is read
- * during the call.
+ * buffers at addr to ring `buffer_group` before submitting work in the
+ * batch, so a receive armed in the batch sees them. It completes only on
+ * failure, takes no flags and never follows a LINK record (-EINVAL). The
+ * driver reads the buffers array while processing the record.
  *
- * GETDENTS is a third kind that io_uring has no operation for: the ring
- * lists the directory itself, so submit_and_wait blocks while it is read. It
- * completes once, takes no flags and never follows a LINK record (-EINVAL).
- *
- * All functions except wake are called only by the owner thread. Errors are
- * negative errno values. Registered files, buffer regions, and buffer rings
- * are executor-wide resources shared by every user of the executor; the
- * engine allocates its slots, region indexes, and groups from the ranges the
- * options below reserve for it, and never touches others.
- *
- * submit_and_wait submits every record (the executor handles a full submission
- * queue internally), then waits until `want` completions are available or
- * `deadline_ns` (executor clock; VSR_NO_DEADLINE never) passes. A positive
- * min_wait_ns batches: once at least one completion exists, waiting continues
- * only until min_wait_ns has elapsed since the call. want=0 with deadline_ns
- * <= now never blocks. *taken (taken may be NULL) is the records taken,
- * counted from the batch's start: count when it returns 0. A negative errno
- * comes with the prefix taken: those records complete as above, the others
- * produce no completion and had no effect, and the call does not wait. A
- * chain is taken whole or not at all. PROVIDE records run first wherever
- * they sit: when *taken > 0 every one of the batch has run, when it is 0
- * none has. An
- * executor's own failure that it keeps, returning it from every later
- * call, is a programming error (decisions/errno-classes: EINVAL, EBADF,
- * EFAULT...); a shortage or environment errno is returned once, and the
- * next call tries again. reap moves up to capacity completions to the caller.
- * now is the monotonic clock in nanoseconds, always below VSR_NO_DEADLINE.
- * random fills bytes from the executor's entropy source: getrandom in
- * production, the seeded generator in simulation.
- * wake makes a blocked or future submit_and_wait return promptly; it is the
- * only thread-safe entry point.
+ * GETDENTS has no io_uring opcode. On Linux the caller blocks in
+ * vsr_io_ring_prep while it reads the directory. It completes once, takes
+ * no flags and never follows a LINK record (-EINVAL).
  */
-struct vsr_io_executor_ops {
-    uint64_t (*now)(void *ctx);
-    void (*random)(void *ctx, void *bytes, size_t size);
-    int (*submit_and_wait)(void *ctx, const struct vsr_io_sqe *sqes,
-                           uint32_t count, uint32_t *taken, uint32_t want,
-                           uint64_t min_wait_ns, uint64_t deadline_ns);
-    uint32_t (*reap)(void *ctx, struct vsr_io_cqe *cqes, uint32_t capacity);
-    int (*register_files)(void *ctx, uint32_t slots);
-    int (*update_file)(void *ctx, uint32_t slot, int fd); /* fd < 0 clears */
-    int (*register_buffers)(void *ctx, uint32_t regions); /* sparse table */
+
+/*
+ * The registrar supplies synchronous lifecycle registration, not record
+ * execution. Both callbacks are required by vsr_io_init. They return 0 or a
+ * negative errno. The engine calls them only from init, attach, detach and
+ * deinit, on its owner thread. Keep ops and ctx valid through deinit.
+ * Unregister a provided-buffer ring with entries=0, flags=0 and memory=NULL.
+ */
+struct vsr_io_registrar_ops {
     int (*update_buffer)(void *ctx, uint32_t index,
                          const struct vsr_io_region *region); /* NULL clears */
     int (*buffer_ring)(void *ctx, uint16_t group, uint32_t entries,
                        uint32_t flags, const struct vsr_io_region *memory);
-    int (*provide)(void *ctx, uint16_t group,
-                   const struct vsr_io_buffer *buffers, uint32_t count);
-    void (*wake)(void *ctx);
 };
 
-struct vsr_io_executor {
-    const struct vsr_io_executor_ops *ops;
+struct vsr_io_registrar {
+    const struct vsr_io_registrar_ops *ops;
     void *ctx;
-};
-
-/*
- * Production executor over one io_uring instance. The ring is created with
- * SINGLE_ISSUER, a registered ring descriptor, and the CQ size below; its
- * rings are the kernel's pages, mapped by init and unmapped by deinit. wake
- * uses an eventfd polled by the ring. sqpoll_idle_ms > 0 selects SQPOLL
- * (pinned to sqpoll_cpu unless UINT32_MAX); without it the ring runs
- * DEFER_TASKRUN, which SQPOLL excludes. napi_busy_poll_us > 0 registers
- * NAPI busy polling. IOPOLL rings cannot serve sockets and are not created
- * here. file_slots and buffer_regions size the sparse registered tables;
- * the memory of a provided-buffer ring is the caller's, handed to
- * buffer_ring (the engine keeps it in its metadata region).
- */
-struct vsr_io_uring_options {
-    uint32_t sq_entries;
-    uint32_t cq_entries;
-    uint32_t file_slots;
-    uint32_t buffer_regions;
-    uint32_t sqpoll_idle_ms;
-    uint32_t sqpoll_cpu; /* UINT32_MAX: unpinned */
-    uint32_t napi_busy_poll_us;
-    uint32_t reserved;
 };
 
 struct vsr_io_need {
     size_t size;
     size_t alignment;
 };
-
-/* Executor state, one page-aligned region. Returns OK/EINVAL/ELIMIT. */
-int vsr_io_uring_layout(const struct vsr_io_uring_options *options,
-                        struct vsr_io_need *need);
-/* memory must satisfy the layout; returns OK or a negative errno: -ENOSYS
- * for a kernel without io_uring or lacking a feature init's checks cover,
- * -EPERM when io_uring is disabled for the caller, -EINVAL for options the
- * kernel refuses. The baseline is Linux >= 6.18, but the checks stop at
- * Linux 6.15: a kernel between that and the baseline passes init, then fails
- * the records that need a feature it lacks
- * (docs/design/open/uring-baseline-unchecked-features.md). */
-int vsr_io_uring_init(void *memory, size_t size,
-                      const struct vsr_io_uring_options *options,
-                      struct vsr_io_executor *out);
-/* Cancels every record still in flight and discards its completion, then
- * closes the ring: every registered resource is released and the memory
- * is the caller's. A record the kernel cannot cancel (a zero-copy send
- * awaiting its NOTIF, an operation in progress in a kernel worker) still
- * completes during the kernel's asynchronous teardown, into the record's
- * buffers: see such records complete before calling this. */
-void vsr_io_uring_deinit(struct vsr_io_executor *executor);
-/* The ring descriptor, readable when completions are pending, for callers
- * that embed the loop in epoll or another ring's EPOLL_WAIT. */
-int vsr_io_uring_fd(const struct vsr_io_executor *executor);
 
 /*
  * Translation kit for an application-owned ring. The caller owns the ring,
@@ -375,8 +285,11 @@ int vsr_io_uring_fd(const struct vsr_io_executor *executor);
  *   without interleaving other entries in the batch; linked chains depend on
  *   this, including when SQPOLL consumes entries as soon as the tail moves.
  *   End each chain within the batch (no LINK on its last record). Submit
- *   every prepared entry; do not drop any. Keep the engine's user_data
- *   owner tag reserved for its records and dispatch its completions to it.
+ *   every prepared entry; do not drop any. On a short enter, check the last
+ *   consumed SQE: a short at a chain boundary leaves work for another enter,
+ *   but a short after a linking SQE severs a chain. Never submit that suffix
+ *   unchanged. A wake-only enter on SQPOLL does not report consumption.
+ *   Reserve the engine's user_data owner tag and route its completions to it.
  *
  * NO_SQARRAY, a registered ring descriptor for the caller's enters, and
  * DEFER_TASKRUN | COOP_TASKRUN are recommended, not required. A
@@ -435,8 +348,8 @@ void vsr_io_ring_prep(struct vsr_io_ring *kit, const struct vsr_io_sqe *record,
  * from all other outstanding kit records until its CQE is translated. */
 void vsr_io_ring_cqe(struct vsr_io_ring *kit, const struct io_uring_cqe *cqe,
                      struct vsr_io_cqe *record);
-/* Only random, update_buffer and buffer_ring are available. */
-struct vsr_io_executor vsr_io_ring_registrar(struct vsr_io_ring *kit);
+/* Package the kit's buffer-region and provided-buffer-ring operations. */
+struct vsr_io_registrar vsr_io_ring_registrar(struct vsr_io_ring *kit);
 
 /* -------------------------------------------------------------------------
  * Addresses and nodes
@@ -550,11 +463,15 @@ struct vsr_io_limits {
  */
 
 struct vsr_io_options {
-    struct vsr_io_executor executor;
-    uint64_t node;                       /* Own node identity, nonzero. */
+    struct vsr_io_registrar registrar;
+    uint64_t seed[4]; /* Copied at init. Supply fresh entropy at every init
+                         where nonces and generated IDs must not repeat.
+                         Fixed seeds are useful for deterministic replay;
+                         an all-zero seed is normalized to a nonzero state. */
+    uint64_t node;    /* Own node identity, nonzero. */
     const struct vsr_io_address *listen; /* Accept peers and streams here;
                                              copied by vsr_io_init; set up
-                                             through the executor on the first
+                                             as records on the first
                                              prepare. A failed setup or accept
                                              is made again after the backoff
                                              (an environment errno, such as
@@ -566,7 +483,7 @@ struct vsr_io_options {
     uint32_t listen_count;               /* Zero: dial only; at most 8. */
     uint32_t handshake;                  /* enum vsr_io_handshake_mode */
     struct vsr_io_limits limits;
-    uint32_t file_slot_base;     /* First executor slot/region/group index */
+    uint32_t file_slot_base;     /* First ring slot/region/group index */
     uint32_t buffer_region_base; /* the engine may use; the caller keeps */
     uint16_t buffer_group;       /* the rest for itself. */
     uint8_t owner;               /* user_data owner tag of the engine. */
@@ -579,8 +496,6 @@ struct vsr_io_options {
                                      long after its dial, -ETIMEDOUT; 0:
                                      handshake_timeout_ns. */
     uint64_t idle_timeout_ns;     /* Close a link idle this long; 0 never. */
-    uint64_t wait_min_ns;         /* vsr_io_run: completion batching. */
-    uint32_t wait_min_complete;   /* vsr_io_run: completions to batch for. */
     uint32_t send_coalesce_bytes; /* Gather up to this many bytes per send. */
     uint32_t zero_copy_bytes;     /* Sends at or above use SEND_ZERO_COPY. */
     uint32_t stream_chunk_bytes;  /* Bulk stream frame payload. */
@@ -591,7 +506,7 @@ struct vsr_io_options {
 };
 
 /* Regions the caller supplies: metadata (engine arena) and the payload pool,
- * which is page-aligned and registered with the executor. */
+ * which is page-aligned and registered through the registrar. */
 struct vsr_io_layout {
     struct vsr_io_need metadata;
     struct vsr_io_need payload;
@@ -601,27 +516,28 @@ int vsr_io_layout(const struct vsr_io_options *options,
                   struct vsr_io_layout *layout);
 /*
  * Copies options; registers the payload pool region at buffer_region_base
- * and the provided-buffer ring at buffer_group with the executor (the file
- * and buffer tables themselves are executor-wide and registered by whoever
- * created the executor); seeds the engine's generator once from the
- * executor's random; queues the listener setup for the first prepare.
- * The executor must supply random, update_buffer and buffer_ring. No other
- * executor callbacks are required to drive the engine with the primitives.
- * Regions must satisfy the layout and stay fixed until deinit. Returns OK,
- * EINVAL, ELIMIT, or a negative errno from the executor's calls.
+ * and the provided-buffer ring at buffer_group through the registrar. The
+ * caller sets up the shared file and buffer tables before init. Init seeds
+ * the engine's generator from options.seed and queues listener setup for
+ * the first prepare. Regions must satisfy the layout and stay fixed until
+ * deinit. Returns OK, EINVAL, ELIMIT, or a negative errno from the registrar.
  */
 int vsr_io_init(const struct vsr_io_options *options,
                 const struct vsr_io_region *metadata,
                 const struct vsr_io_region *payload, struct vsr_io **out);
 /* Stops accepting and closes every link and stream after their pins end.
- * EBUSY while a replica is attached, else OK (also when called again).
- * Asynchronous: keep driving the loop until vsr_io_stats.closed, then
- * deinit, which releases the executor registrations. */
+ * EBUSY until every replica is detached, else OK (also when called again).
+ * Drive the primitives until vsr_io_stats.closed: every operation slot is
+ * free, every listener and link is FREE, no stream is active, no accepted
+ * descriptor is pending CLOSE, and no engine file-slot clear remains. Then
+ * deinit removes the engine's registrations. This is not a drain of the
+ * caller's ring: before freeing memory the kernel might access, ensure all
+ * such I/O has completed or has been cancelled and reaped. */
 int vsr_io_close(struct vsr_io *io);
-int vsr_io_deinit(struct vsr_io *io); /* EBUSY until closed. */
-/* Thread-safe. Wakes the owner's loop; the next poll sees nothing new.
- * Does nothing if the executor does not supply wake. */
-void vsr_io_wake(struct vsr_io *io);
+/* EBUSY until closed. Once closed, tries to unregister both the pool's
+ * buffer ring and its region, returning the first registration error, if any.
+ * Do not assume a failed unregister released the memory. */
+int vsr_io_deinit(struct vsr_io *io);
 
 /*
  * Node table and authorization. A node must be set before it is authorized
@@ -702,24 +618,19 @@ int vsr_io_node_status(const struct vsr_io *io, uint64_t node,
  *
  * One iteration, in this order (see docs/design/io/overview.md, "A loop-less
  * library", for the diagram):
- *   1. reap:     ex->reap(); for each cqe: owner tag == engine ?
- *                vsr_io_complete() : the caller's own handling
- *   2. run:      do { vsr_io_poll(); caller steps; vsr_io_submit(); }
- *                while (ops returned or events submitted)
- *   3. prepare:  vsr_io_prepare() into the batch; caller appends its own
- *                records; deadline = min(engine, caller)
- *   4. block:    ex->submit_and_wait(batch, want, min_wait, deadline)
- * When submit_and_wait returns an errno (decisions/errno-classes):
- *   - a programming one (EINVAL, EBADF, EFAULT...) stops the loop: the
- *     engine cannot know what became of its records;
- *   - any other refused the records from *taken on. Keep them, in order,
- *     less the PROVIDE records when *taken > 0 (those ran). Then make one
- *     call with no records, want 1 and the deadline now + the backoff:
- *     connect_backoff_ns << min(n - 1, 4) after the n-th refusal in a row.
- *     The iterations after it reap and run as usual but skip step 3, the
- *     caller's records included: each offers the kept records first and
- *     alone, until a call takes them all. A PROVIDE record points at
- *     buffers that the next vsr_io_prepare rewrites.
+ *   1. Reap completions and route by owner tag to vsr_io_complete or the
+ *      caller's own handler.
+ *   2. Call vsr_io_poll, handle the returned ops, and offer the caller's
+ *      events with vsr_io_submit. Repeat while ops were returned, events
+ *      were taken, or VSR_IO_POLL_MORE is set.
+ *   3. Call vsr_io_prepare once there is room for the entire engine batch.
+ *      Submit its records in order, together, and keep the caller's own
+ *      records outside that batch. A PROVIDE record points at buffers that
+ *      the next vsr_io_prepare rewrites.
+ *   4. Wait as appropriate, no later than the earlier of the engine's and
+ *      the caller's deadlines. The caller owns submission errors and waits;
+ *      the engine does not retry submissions.
+ *
  * vsr_io_complete only translates and queues. vsr_io_poll steps every core
  * with its queued events plus one TIME(now) event, coalescing through
  * vsr_step_many, executes what the engine owns into internal link and store
@@ -730,11 +641,8 @@ int vsr_io_node_status(const struct vsr_io *io, uint64_t node,
  * deadline (core deadlines, dial backoff, handshake and idle timeouts,
  * flush interval, sync delay, stream inactivity, clients-file retries,
  * completions it holds back) is reported as the *deadline_ns of
- * vsr_io_prepare, which the loop passes to submit_and_wait.
- * The iteration is therefore the batching boundary, and wait_min_ns/want
- * in step 4 trade latency for batching.
- * now_ns is read once per iteration from the executor and shared by caller
- * and engine so simulation time reaches the core through the same path.
+ * vsr_io_prepare. The caller supplies now_ns from its monotonic clock to
+ * poll and prepare, using the same sample throughout one iteration.
  * ---------------------------------------------------------------------- */
 
 enum vsr_io_poll_flags {
@@ -747,9 +655,10 @@ int vsr_io_complete(struct vsr_io *io, const struct vsr_io_cqe *cqes,
                     uint32_t count);
 int vsr_io_poll(struct vsr_io *io, uint64_t now_ns, struct vsr_io_op *ops,
                 uint32_t capacity, uint32_t *count, uint32_t *flags);
-/* Accepts a prefix of events in order; unconsumed events are resubmitted
- * after the next poll. Reasons for stopping mirror vsr_step_many. A full queue
- * is AGAIN. EINVAL: TIME, MESSAGE, ROOM and CLIENT_ROOM events (the engine
+/* Accepts a prefix of events in order. The caller still owns unconsumed events
+ * and their leases. A full queue is AGAIN; the caller can offer those events
+ * again after polling. A STREAM_OPEN without room for a stream or link is
+ * ELIMIT. EINVAL: TIME, MESSAGE, ROOM and CLIENT_ROOM events (the engine
  * gives its cores those itself), a replica not attached or STOPPED, a lease
  * with VSR_IO_LEASE_ENGINE set, data without a lease or a lease without data,
  * and after a STOP every REQUEST, CLIENT_QUERY, READ and CHECKPOINT for that
@@ -760,40 +669,12 @@ int vsr_io_submit(struct vsr_io *io, const struct vsr_io_event *events,
 /* Fills at most capacity records (at least 5: EINVAL below); *deadline_ns
  * is the earliest engine deadline or VSR_NO_DEADLINE, or the engine's
  * current time when the records filled capacity or a stream waits for
- * nothing but the next poll, and must reach submit_and_wait. Records left
- * over stay queued. The four calls above never call the executor:
+ * nothing but the next poll. Records left over stay queued. The four calls
+ * above never call the registrar:
  * registration work goes out as FILES_UPDATE and PROVIDE records
  * (decisions/pure-engine-primitives). */
 int vsr_io_prepare(struct vsr_io *io, uint64_t now_ns, struct vsr_io_sqe *sqes,
                    uint32_t capacity, uint32_t *count, uint64_t *deadline_ns);
-
-/*
- * Ready-made loop for callers without one. It is the iteration above, with
- * its rule for a refused submission, and four optional application hooks.
- * complete receives the caller's completions; step receives forwarded ops
- * and returns events to submit; prepare appends the caller's records and
- * returns its deadline; refused receives each event the engine refuses
- * with EINVAL or ELIMIT (a STREAM_OPEN without a free stream or link) and
- * that status, before the event is dropped. AGAIN keeps events for the next
- * round. vsr_io_stats.waiting shows the errno of a refused submission while
- * it is neither a shortage nor a programming error, until a call takes
- * every record. vsr_io_run returns OK when every replica is detached and
- * the engine is closed, or vsr_io_stats.failure once set: a programming
- * errno from submit_and_wait sets it. If the executor does not supply now,
- * reap or submit_and_wait, vsr_io_run returns VSR_EINVAL before entering the
- * loop or calling any hook.
- */
-struct vsr_io_hooks {
-    void *ctx;
-    void (*complete)(void *ctx, const struct vsr_io_cqe *cqe);
-    uint32_t (*step)(void *ctx, const struct vsr_io_op *ops, uint32_t count,
-                     struct vsr_io_event *events, uint32_t capacity);
-    uint64_t (*prepare)(void *ctx, struct vsr_io_sqe *sqes, uint32_t capacity,
-                        uint32_t *count);
-    void (*refused)(void *ctx, const struct vsr_io_event *event, int status);
-};
-
-int vsr_io_run(struct vsr_io *io, const struct vsr_io_hooks *hooks);
 
 /* -------------------------------------------------------------------------
  * Application boundary: forwarded ops and caller events
@@ -1334,7 +1215,7 @@ struct vsr_io_replica_options {
 };
 
 /* metadata: replica bookkeeping, the core arena and the store indexes.
- * tail: block-aligned store tail buffers, registered with the executor. */
+ * tail: block-aligned store tail buffers, registered through the registrar. */
 struct vsr_io_replica_layout {
     struct vsr_io_need metadata;
     struct vsr_io_need tail;
@@ -1368,8 +1249,10 @@ int vsr_io_attach(struct vsr_io *io,
  * too the store fails, which ends the wait with what is unwritten lost. An
  * operation that the kernel never completes holds the detach. The detach
  * closes the store (the next prepare empties the file slots of its directory,
- * log and clients files) and releases the tail registration. EBUSY otherwise;
- * keep driving the loop. The regions are the caller's again;
+ * log and clients files) and requests removal of the tail registration,
+ * ignoring the result. A failed unregister is not proof the memory is free
+ * of kernel references. EBUSY before the detach conditions hold; keep
+ * driving the loop. On detach the engine stops using the regions;
  * vsr_io_replica_core still returns the core, for vsr_deinit. */
 int vsr_io_detach(struct vsr_io_replica *replica);
 /* The core's status says what the replica waits for (its `waiting`, enum
@@ -1392,14 +1275,14 @@ struct vsr_io_stats {
     uint32_t streams;
     uint32_t slabs_free;
     uint32_t closed; /* 1 once vsr_io_close has finished. */
-    int32_t failure; /* Negative errno of a fatal executor error. */
+    int32_t failure; /* Negative errno of a fatal completion, or 0. */
     /* Positive errno of an environment failure the engine waits out and
      * retries after its backoff (an errno that is neither a shortage nor a
      * programming error, such as EADDRINUSE), or 0: a listener's, lowest
-     * index first, else a failed clear of an engine file slot, else
-     * vsr_io_run's last refused submission. It stays until what failed
-     * succeeds. A shortage (ENOMEM, ENOBUFS, EAGAIN, EBUSY, EINTR, EMFILE,
-     * ENFILE) is retried too, and never shown. */
+     * index first, else a failed clear of an engine file slot. It stays until
+     * what failed succeeds. A shortage (ENOMEM, ENOBUFS, EAGAIN, EBUSY,
+     * EINTR, EMFILE, ENFILE) is retried too, and never shown. Submission and
+     * wait errors belong to the caller, not to these stats. */
     int32_t waiting;
     uint64_t bytes_sent;
     uint64_t bytes_received;

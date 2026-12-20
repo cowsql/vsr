@@ -535,8 +535,8 @@ static bool engine_failed(void *ctx)
 }
 
 /* The third node's listener setup ends -EINVAL (on its ACCEPT, the chain's
- * counted record): that engine's failure is set and vsr_io_run returns it
- * at once. The others keep running, and the two answer as a group. */
+ * counted record): that engine reports a fatal completion, not a retry.
+ * The others keep running, and the two answer as a group. */
 static void test_programming(void)
 {
     struct iow_kinds k;
@@ -562,7 +562,7 @@ static void test_programming(void)
     CHECK(iow_run_until(engine_failed, n, 20000 * IOW_MS));
     vsr_io_get_stats(n->io, &stats);
     CHECK(stats.failure == -EINVAL);
-    CHECK(vsr_io_run(n->io, NULL) == -EINVAL);
+    CHECK(stats.waiting == 0);
     iow_crash(n);
     answers_again(&g);
     iow_group_close(&g);

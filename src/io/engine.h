@@ -18,8 +18,9 @@
 /*
  * Engine: struct vsr_io and struct vsr_io_replica, the loop entry points
  * and the op routing (docs/design/io/engine.md). The engine
- * owns the executor calls; the link, stream, store and snapshot modules are
- * planners that the engine drives through poll, prepare and complete.
+ * uses the registrar for lifecycle registration. The link, stream, store
+ * and snapshot modules are planners it drives through poll, prepare and
+ * complete.
  *
  * Memory: the engine metadata region holds struct vsr_io and the tables of
  * every engine-level module; the payload region is the pool. A replica's
@@ -185,7 +186,6 @@ struct vsr_io_forwarded {
 struct vsr_io {
     struct vsr_io_options options; /* Copy; listen points into listen_copy. */
     struct vsr_io_address *listen_copy;
-    struct vsr_io_executor ex;
     uint32_t state; /* enum vsr_io_engine_state */
     uint32_t page_bytes;
     struct vsr_io_pool pool;
@@ -215,17 +215,10 @@ struct vsr_io {
                                     reports MORE. */
     uint64_t now;                /* Last now_ns given to poll or prepare,
                                     never decreasing. */
-    uint32_t wake_pending;       /* Set by vsr_io_wake; cleared by poll;
-                                    read by nothing else. */
-    int32_t submit_waiting;      /* Errno, positive, of the ready-made loop's
-                                    last refused submission while it waits
-                                    (decisions/errno-classes), or 0. */
     struct vsr_io_stats stats;
-    struct vsr_io_uring *uring; /* Always NULL: init leaves the executor
-                                   opaque. */
-    uint64_t random_state[4];   /* xoshiro256**, seeded at init
+    uint64_t random_state[4]; /* xoshiro256**, seeded at init
                                    (decisions/engine-entropy). */
-    uint32_t *clears;           /* [limits.file_slots] engine file slots whose
+    uint32_t *clears;         /* [limits.file_slots] engine file slots whose
                                FILES_UPDATE (-1) is still to be issued:
                                [0, clears_count) queued for the next
                                prepare, the last clears_retry failed and
@@ -242,15 +235,7 @@ struct vsr_io {
                                               record's buffers, read when
                                               the batch is submitted. */
     uint64_t releases_rejected; /* RELEASE ops of a stale engine lease. */
-    uint64_t events_rejected;   /* Queued events the core refused, and
-                                   events vsr_io_run dropped at submit. */
-    /* vsr_io_run's scratch, from the metadata region. */
-    struct vsr_io_sqe *run_sqes;     /* [limits.batch] */
-    struct vsr_io_cqe *run_cqes;     /* [limits.batch] */
-    struct vsr_io_op *run_ops;       /* [limits.ops] */
-    struct vsr_io_event *run_events; /* [run_events_capacity] */
-    uint32_t run_events_capacity;    /* limits.ops + limits.events */
-    uint32_t reserved2;
+    uint64_t events_rejected;   /* Queued events the core refused. */
 };
 
 /* Layout of the engine metadata region: bytes and alignment (the page,
@@ -301,7 +286,7 @@ bool vsr_io_engine_deliver(struct vsr_io *io, struct vsr_io_replica *replica,
                            const struct vsr_io_cursor *body, uint32_t slab);
 struct vsr_io_replica *vsr_io_engine_replica(struct vsr_io *io,
                                              struct vsr_id cluster);
-/* Engine file slots (the executor range reserved for the engine). Of
+/* Engine file slots (the table range reserved for the engine). Of
  * limits.file_slots, 2 * limits.replicas are the stores' part: store_alloc,
  * for a store's directory and log, takes any free slot; alloc, for every
  * other user, returns NONE once the others hold file_slots - 2 * replicas
@@ -330,9 +315,8 @@ void vsr_io_engine_files_complete(struct vsr_io *io, uint32_t slot,
                                   const struct vsr_io_cqe *cqe);
 /* user_data of the PROVIDE record (kind PROVIDE, no slot). */
 uint64_t vsr_io_engine_provide_user_data(const struct vsr_io *io);
-/* Bytes from the engine's generator, seeded from the executor's entropy
- * at vsr_io_init and never calling the executor after
- * (decisions/engine-entropy): unique, not secret. */
+/* Bytes from the engine's generator, seeded by the caller at init
+ * (decisions/engine-entropy): for freshness, not secrecy. */
 void vsr_io_engine_random(struct vsr_io *io, void *bytes, size_t size);
 
 /* Brings the engine's clock to now_ns (never back) at a poll or prepare,
@@ -345,7 +329,7 @@ void vsr_io_engine_advance(struct vsr_io *io, uint64_t now_ns);
  * VSR_IO_BACKOFF_MAX_SHIFT), saturating below VSR_NO_DEADLINE. */
 uint64_t vsr_io_engine_backoff(const struct vsr_io *io, uint32_t attempts);
 /* What vsr_io_get_stats puts in waiting: the first nonzero of the listeners'
- * waiting (lowest index first), clears_waiting, submit_waiting. */
+ * waiting (lowest index first), then clears_waiting. */
 int32_t vsr_io_engine_waiting(const struct vsr_io *io);
 /* The CLEAR deadline popped: the failed slot clears are queued again for
  * the next prepare. A failed clear arms it, one backoff from io->now. */

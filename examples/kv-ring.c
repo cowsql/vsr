@@ -179,7 +179,7 @@ int kv_ring_open(struct kv_ring **out, uint32_t file_slots,
     return 0;
 }
 
-struct vsr_io_executor kv_ring_registrar(struct kv_ring *ring)
+struct vsr_io_registrar kv_ring_registrar(struct kv_ring *ring)
 {
     return vsr_io_ring_registrar(ring->kit);
 }

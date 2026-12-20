@@ -4,13 +4,17 @@ Governs: `include/vsr-sim.h`, `include/vsr-io.h`, `src/sim/world.c`
 Formerly: 7
 
 The application core is a sans-IO state machine, as the VSR core is: it pulls
-ops from the engine, emits its own I/O as executor records, receives time as
-events and takes arenas instead of allocating. Production and tests run the
-library and the application byte-identical over `vsr_io_executor_ops`, so
-under the simulation of `vsr-sim.h` (one world, one executor handle per node)
-an entire application node, its own files included, is tested end to end
-with no I/O, no time and no allocation inside its core. The shape of the
-boundary follows from it (decisions/no-application-callbacks).
+ops from the engine, emits its own I/O as records, receives time explicitly
+and takes arenas instead of allocating. The application owns the loop. Its
+outer driver supplies the engine's seed and handles the clock, submission,
+waiting, completions and wakeups. The engine's registrar handles only
+lifecycle registration. On Linux the application owns its ring and can
+translate the shared records with the kit. A driver over `vsr-sim.h` uses a
+node's executor for the records and its registrar for registration. An
+application written against those records can run end to end in simulation
+without changing its core or the engine. Operations that bypass records
+need their own simulation stand-in. The shape of the boundary follows from
+it (decisions/no-application-callbacks).
 
 Why: end-to-end deterministic testing of the whole application node, as the
 core already enjoys: every run replays from its seed, and crashes, faults and

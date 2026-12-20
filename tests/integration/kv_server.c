@@ -14,13 +14,15 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <string.h>
+#include <sys/random.h>
 #include <sys/signalfd.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
-enum scenario { LIVE, FATAL_ENTER, BAD_ATTACH, NO_SETUP };
+enum scenario { LIVE, FATAL_ENTER, BAD_ATTACH, BAD_ENTROPY, NO_SETUP };
 static enum scenario scenario;
 static int setup_error;
+static uint32_t entropy_calls;
 static int signal_fd, listener, client, late_client;
 static uint32_t polls, detaches;
 static uint64_t polled_at;
@@ -43,6 +45,7 @@ static struct kv_ring ring;
 
 #define WRAP(fn) __typeof__(fn) __wrap_##fn
 #define REAL(fn) __typeof__(fn) __real_##fn
+WRAP(getrandom);
 WRAP(signalfd);
 REAL(signalfd);
 WRAP(socket);
@@ -69,15 +72,40 @@ int __wrap_socket(int family, int type, int protocol)
     return listener;
 }
 
-static void random_bytes(void *ctx, void *bytes, size_t size)
+/* The seeding call handles EINTR and a short read before attaching. A
+ * hard failure must stop startup without registering any memory. */
+ssize_t __wrap_getrandom(void *bytes, size_t size, unsigned int flags)
 {
-    CHECK(ctx == &ring);
-    memset(bytes, 1, size);
+    CHECK(flags == 0 && scenario != NO_SETUP);
+    entropy_calls++;
+    switch (entropy_calls) {
+    case 1:
+        CHECK(size == 4 * sizeof(uint64_t));
+        errno = EINTR;
+        return -1;
+    case 2:
+        CHECK(size == 4 * sizeof(uint64_t));
+        if (scenario == BAD_ENTROPY) {
+            errno = EIO;
+            return -1;
+        }
+        memset(bytes, 1, 3);
+        return 3;
+    case 3:
+        CHECK(size == 4 * sizeof(uint64_t) - 3);
+        break;
+    default:
+        CHECK(entropy_calls == 4 && group_registered);
+        break; /* The core's separate incarnation draw. */
+    }
+    memset(bytes, 2, size);
+    return (ssize_t)size;
 }
 
 static int pool(void *ctx, uint32_t index, const struct vsr_io_region *region)
 {
     CHECK(ctx == &ring && index == 0 && pool_registered == (region == NULL));
+    CHECK(scenario != BAD_ENTROPY && entropy_calls >= 3);
     CHECK(!group_registered);
     CHECK(scenario == BAD_ATTACH || region != NULL || cancelled);
     pool_registered = region != NULL;
@@ -105,15 +133,14 @@ int kv_ring_open(struct kv_ring **out, uint32_t files, uint32_t buffers,
     return *no_ring ? -setup_error : 0;
 }
 
-struct vsr_io_executor kv_ring_registrar(struct kv_ring *r)
+struct vsr_io_registrar kv_ring_registrar(struct kv_ring *r)
 {
-    static const struct vsr_io_executor_ops ops = {
-        .random = random_bytes,
+    static const struct vsr_io_registrar_ops ops = {
         .update_buffer = pool,
         .buffer_ring = group,
     };
 
-    return (struct vsr_io_executor){.ctx = r, .ops = &ops};
+    return (struct vsr_io_registrar){.ctx = r, .ops = &ops};
 }
 
 int __wrap_vsr_io_attach(struct vsr_io *io,
@@ -442,7 +469,7 @@ void kv_ring_close(struct kv_ring *r)
         CHECK(r == NULL);
     } else {
         CHECK(r == &ring && r->pending == 0 && r->ready == 0);
-        CHECK(scenario == BAD_ATTACH || cancelled);
+        CHECK(scenario == BAD_ATTACH || scenario == BAD_ENTROPY || cancelled);
     }
 }
 
@@ -465,6 +492,7 @@ static void serve(enum scenario mode, int expected)
     };
 
     scenario = mode;
+    entropy_calls = 0;
     signal_fd = listener = client = late_client = -1;
     CHECK(kv_serve(&options) == expected);
     closed(signal_fd);
@@ -527,6 +555,7 @@ int main(void)
     serve(NO_SETUP, KV_NO_RING);
     setup_error = EPERM;
     serve(NO_SETUP, KV_NO_RING);
+    run_and_check(BAD_ENTROPY, "the engine's seed:", strerror(EIO));
     serve(BAD_ATTACH, KV_FAILED);
     run_and_check(FATAL_ENTER, "entering the ring:", strerror(EINVAL));
     run_and_check(LIVE, "failed: the replica: storage", NULL);

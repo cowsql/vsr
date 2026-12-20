@@ -149,6 +149,16 @@ struct vsr_io_executor pure_executor_init(struct pure_executor *pure,
     return out;
 }
 
+struct vsr_io_registrar pure_executor_registrar(struct pure_executor *pure)
+{
+    static const struct vsr_io_registrar_ops ops = {
+        .update_buffer = pure_update_buffer,
+        .buffer_ring = pure_buffer_ring,
+    };
+
+    return (struct vsr_io_registrar){.ops = &ops, .ctx = pure};
+}
+
 void pure_executor_arm(struct pure_executor *pure)
 {
     pure->armed++;

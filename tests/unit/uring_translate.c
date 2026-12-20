@@ -32,8 +32,8 @@
 
 static unsigned char region_memory[REGION_BYTES];
 static unsigned char outside[64];
-static struct vsr_io_uring_region regions[3];
-static struct vsr_io_uring_direct directs[4];
+static struct vsr_io_ring_region regions[3];
+static struct vsr_io_ring_direct directs[4];
 static struct __kernel_timespec timespecs[1];
 static struct msghdr msghdrs[1];
 static struct io_uring_sqe fixture_sqe;
@@ -150,7 +150,7 @@ static void test_files_update(void)
 static void test_provide(void)
 {
     struct io_uring_buf entries[2] = {0};
-    struct vsr_io_uring_group groups[VSR_IO_URING_GROUPS] = {
+    struct vsr_io_ring_group groups[VSR_IO_RING_GROUPS] = {
         {.ring_memory = entries, .entries = 2, .group = 7, .registered = 1},
     };
     struct vsr_io_buffer buffers[2] = {
@@ -1020,7 +1020,7 @@ static void test_ring_init(void)
     CHECK(vsr_io_ring_init(memory, need.size, &options, NULL) == VSR_EINVAL);
     CHECK(vsr_io_ring_init(memory, need.size, &options, &kit) == VSR_OK);
     CHECK(memory[need.size] == 0xa5);
-    CHECK(kit->register_fd == options.ring_fd && kit->register_flags == 0);
+    CHECK(kit->register_fd == options.ring_fd);
     CHECK(kit->sq_entries == options.sq_entries);
     CHECK(kit->directs_capacity == options.cq_entries);
     CHECK(kit->directs[0].slot == -1 && kit->directs[1].slot == -1);
@@ -1073,15 +1073,11 @@ static void test_ring_init(void)
           sqes[1].nop_flags == IORING_NOP_INJECT_RESULT &&
           (int32_t)sqes[1].len == -EINVAL);
 
-    struct vsr_io_executor registrar = vsr_io_ring_registrar(kit);
-    const struct vsr_io_executor_ops *ops = registrar.ops;
+    struct vsr_io_registrar registrar = vsr_io_ring_registrar(kit);
+    const struct vsr_io_registrar_ops *ops = registrar.ops;
 
-    CHECK(ops != NULL && ops->random != NULL && ops->update_buffer != NULL &&
+    CHECK(ops != NULL && ops->update_buffer != NULL &&
           ops->buffer_ring != NULL);
-    CHECK(ops->now == NULL && ops->submit_and_wait == NULL &&
-          ops->reap == NULL && ops->register_files == NULL &&
-          ops->update_file == NULL && ops->register_buffers == NULL &&
-          ops->provide == NULL && ops->wake == NULL);
     CHECK(ops->update_buffer(registrar.ctx, options.buffer_regions, NULL) ==
           -EINVAL);
     /* In-range updates on a borrowed table go to the kernel, which may be

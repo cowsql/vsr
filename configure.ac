@@ -164,14 +164,10 @@ AC_LINK_IFELSE([AC_LANG_PROGRAM([[
 CFLAGS=$vsr_save_CFLAGS
 LDFLAGS=$vsr_save_LDFLAGS
 
-# The I/O layer in the same libvsr.a drives io_uring through the raw
-# syscalls over a vendored copy of the kernel's UAPI header
-# (src/io/uapi/io_uring.h); it needs no library and no probe at build time.
-# The kernel baseline is Linux >= 6.18. vsr_io_uring_init checks the kernel
-# once at run time and fails with -ENOSYS on a kernel without io_uring or
-# lacking a feature its checks cover; those stop at Linux 6.15
-# (docs/design/open/uring-baseline-unchecked-features.md). See
-# docs/design/io/uring.md, "Platform baseline".
+# The translation kit in libvsr.a uses the vendored io_uring UAPI
+# (src/io/uapi/io_uring.h) and registers buffers through the syscall directly.
+# It needs neither a library nor a probe. The caller owns setup and enter and
+# supplies a ring meeting the Linux >= 6.18 baseline (docs/design/io/uring.md).
 
 AC_SUBST([VSR_CFLAGS])
 AC_SUBST([VSR_LIBRARY_OPT])
