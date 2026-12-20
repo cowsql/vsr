@@ -1251,6 +1251,10 @@ int vsr_io_run(struct vsr_io *io, const struct vsr_io_hooks *hooks)
         return VSR_EINVAL;
     }
     ex = &io->ex;
+    if (ex->ops->now == NULL || ex->ops->reap == NULL ||
+        ex->ops->submit_and_wait == NULL) {
+        return VSR_EINVAL;
+    }
     batch = io->options.limits.batch;
     for (;;) {
         uint64_t now = ex->ops->now(ex->ctx);

@@ -417,16 +417,12 @@ int vsr_io_layout(const struct vsr_io_options *options,
  * Init, close, deinit
  * ---------------------------------------------------------------------- */
 
-static bool executor_complete(const struct vsr_io_executor *executor)
+static bool executor_can_init(const struct vsr_io_executor *executor)
 {
     const struct vsr_io_executor_ops *ops = executor->ops;
 
-    return ops != NULL && ops->now != NULL && ops->random != NULL &&
-           ops->submit_and_wait != NULL && ops->reap != NULL &&
-           ops->register_files != NULL && ops->update_file != NULL &&
-           ops->register_buffers != NULL && ops->update_buffer != NULL &&
-           ops->buffer_ring != NULL && ops->provide != NULL &&
-           ops->wake != NULL;
+    return ops != NULL && ops->random != NULL && ops->update_buffer != NULL &&
+           ops->buffer_ring != NULL;
 }
 
 static bool misaligned(const void *pointer, size_t alignment)
@@ -609,7 +605,7 @@ int vsr_io_init(const struct vsr_io_options *options,
     if (rc != VSR_OK) {
         return rc;
     }
-    if (!executor_complete(&options->executor) || metadata->base == NULL ||
+    if (!executor_can_init(&options->executor) || metadata->base == NULL ||
         misaligned(metadata->base, plan.alignment) || payload->base == NULL ||
         misaligned(payload->base, ENGINE_PAGE_BYTES)) {
         return VSR_EINVAL;
@@ -767,7 +763,7 @@ int vsr_io_deinit(struct vsr_io *io)
 
 void vsr_io_wake(struct vsr_io *io)
 {
-    if (io == NULL) {
+    if (io == NULL || io->ex.ops->wake == NULL) {
         return;
     }
     /* The only cross-thread write into the engine; poll clears it with the
