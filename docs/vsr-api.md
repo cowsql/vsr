@@ -129,25 +129,8 @@ bound them, the same in every build of the header, and validation refuses a
 membership or a blob above a cap with `VSR_ELIMIT`. `message_bytes` must fit
 the checked sum of one maximum command and one maximum checkpoint manifest;
 `batch_entries` must fit the log cache.
-The planner rejects capacities that cannot support minimum protocol progress,
-returning `VSR_ELIMIT`. It requires `input_leases >= transfers + 8`. This covers
-retained snapshot generations named by immutable offers, the selected source
-history, snapshot adoption, one incoming history chunk, a comparison load, and
-control/completion progress. It requires `pinned_payload_bytes >=
-message_bytes + 2 * command_bytes + (transfers + 3) * manifest_bytes + result_bytes`,
-with checked arithmetic. These are conservative implementation reserves, not
-protocol message-size limits; ordinary STORE/APPLY/transfer batches remain
-bounded by the configured batch limit and available completion budget.
-Admission additionally reserves space for each operation's maximum completion.
-Limit exhaustion must defer new work before consuming those reserves.
-Entry-count, command, result, manifest, and message limits are deployment
-compatibility requirements; there is no peer negotiation.
-Replicas in a deployment use identical values for those limits. Operational
-queue/cache capacities, timing, and checkpoint intervals may differ. The planner
-checks all completion-size arithmetic, including `batch_entries * result_bytes`.
-APPLY batches may be shortened to fit current reservations. A legal maximum-size
-command must remain processable with its maximum-size result and a checkpoint
-manifest; otherwise `vsr_layout` returns `VSR_ELIMIT`.
+For the remaining capacity checks and the limits that must agree across the
+deployment, see [Ownership and resource accounting](vsr-api-ownership.md#capacity-checks).
 
 `VSR_API_VERSION` identifies the source contract. It is not a wire, storage, or
 application-schema version. Build adapters and the library against the same
@@ -563,8 +546,8 @@ view, primary, `committed`, `applied` (0 on witnesses), `stored_sequence` (the
 contiguous completed STORE prefix), `durable_sequence` (the completed SYNC
 prefix), `checkpoint_op`, `transition_op` (the epoch boundary),
 `outstanding_ops`, `outstanding_leases`, `waiting` (the `VSR_WAITING_*` causes,
-as `include/vsr.h` defines them, that have kept the replica from its work for
-`view_timeout_ns`; 0 in FAILED, STOPPING, STOPPED and RETIRED; an onset ahead
+as `include/vsr.h` defines them, observed for `view_timeout_ns`;
+0 in FAILED, STOPPING, STOPPED and RETIRED; an onset ahead
 is a deadline), `configuration` (borrowed until the next step) and `failure`. `failure` holds the first fatal failure, its triggering
 operation and completion status when applicable: `IDENTITY` (store identity or
 mode mismatch), `STORAGE`, `APPLICATION`, `SNAPSHOT`, `EXHAUSTED` (a counter or
@@ -574,6 +557,25 @@ turns an unsuccessful effect into protocol progress. Shape-invalid completions
 are API errors and remain unconsumed; structurally valid but inconsistent
 storage/application results fence the instance. Diagnostic information remains
 available through STOPPED.
+
+`VSR_WAITING_RECOVERIES` says the group **looks lost**. For `view_timeout_ns`
+this member has had evidence that more than `f` distinct current members need
+quorum recovery. It counts its own need and recent RECOVERY requests from
+peers in its epoch, including while it changes view or recovers. With `f = 0`
+its own loss is enough. The flag changes nothing about service and clears when
+the evidence no longer exceeds `f`. Late or repeated requests from members
+that already recovered can raise it in a healthy group. Do not start a new
+group on the flag alone.
+
+Check each member's own status against the same committed group. More than
+`f` must need a recovery quorum **at the same time**, not one after another
+during a rolling restart. RECOVERING alone is not that check: an intact
+durable member can be waiting for an epoch handoff. Use the restart and store
+history (see “Initialization”). For example, if more than `f` current members
+lost their required state before any of them started recovering, none can get
+`n - f` replies from the rest. This group won't come back by itself; a new one
+has to be started. For staggered losses, a round may still finish with replies
+sent before a peer lost its state. Status alone cannot rule that out.
 
 STOP is idempotent, disables deadlines, stops new protocol work, and abandons
 unissued requests. STOP and a fatal failure discard operations not yet emitted
