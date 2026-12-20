@@ -150,9 +150,10 @@ listener and signals are still opened with system calls.
 The tests still need a ring to run over, so the code that is leaving the library
 becomes `tests/lib/uring_executor`: setup, enter, wait, reap, drain and wake,
 written over `vsr_io_ring_prep` and `vsr_io_ring_cqe`. It implements the
-executor interface, so `io_world`, `executor_conformance`, `uring_smoke`,
-`uring_faults` and `kernel_refusals` keep running over both the simulation and
-real rings, SQPOLL and NAPI included. This is what proves that `prep` and `cqe`
+executor interface, so `executor_conformance`, `uring_smoke` and the programs of
+`io_world` that use a ring keep running over real ones, SQPOLL and NAPI included
+where they are today. `kernel_refusals` runs over the simulation; `uring_refusals`
+has the failed enters of a real ring. This is what proves that `prep` and `cqe`
 keep the contract.
 
 - `uring_refusals`: the checks of old kernels go with the checks. The rows on

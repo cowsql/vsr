@@ -101,9 +101,9 @@ Changed:
 
 The code that leaves the library, setup, enter, wait, reap, drain and wake,
 becomes `tests/lib/uring_executor`, over `vsr_io_ring_prep` and
-`vsr_io_ring_cqe`. So `io_world`, `executor_conformance`, `uring_smoke`,
-`uring_faults` and `kernel_refusals` still run over real rings as well as the
-simulation, SQPOLL and NAPI included. In `uring_refusals`, the checks of old
+`vsr_io_ring_cqe`. So `executor_conformance`, `uring_smoke` and the programs of
+`io_world` that use a ring still run over real ones, SQPOLL and NAPI included
+where they are today. `kernel_refusals` runs over the simulation. In `uring_refusals`, the checks of old
 kernels go, since nothing refuses them any more; the rows on failed enters test
 the driver, or go where another test covers them. Engine behaviour that only the
 `vsr_io_run` tests covered gets a test over the primitives before those go.
