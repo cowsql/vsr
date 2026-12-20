@@ -176,8 +176,8 @@ A replica that lost its state may have voted in a later group than the one it
 restarts with, and can't know it. So a replica that starts with RECOVER and has
 no store, or only one kept in replicated mode, owes a quorum recovery, also when
 neither its seed nor its stored group names it. Outside every group it knows it
-warms up as any learner does, without clearing the debt. It pays with a quorum
-recovery in the first learned epoch that names it and tolerates a fault. The
+warms up as any learner does, without clearing the debt. It must recover by quorum in any epoch that names it; with `f = 0`,
+that quorum cannot form. The
 hard state records the debt, so a durable store written during warm-up doesn't
 hide it at the next restart.
 A learner whose durable store survived and records no debt owes nothing.
@@ -326,9 +326,8 @@ advertised a position, at least one holds it at any time.
 **RECOVERY_RESPONSE** echoes a nonce of the run that recovers. **START_VIEW**,
 **PREPARE** and **COMMIT** state facts about an established view that stay true
 after their sender crashed; a primary that lost its state never leads the same
-view again, because only that view's primary could restore it. The exception is
-an epoch with `f = 0` that it learns after the loss ("Epoch handoff and
-witnesses"). **NEW_STATE** and **LOG** answer one fetch by nonce and name a
+view again, because only that view's primary could restore it.
+**NEW_STATE** and **LOG** answer one fetch by nonce and name a
 revision of one run.
 
 ## Epoch handoff and witnesses
@@ -355,22 +354,13 @@ voted in the learned epoch: a member of the old epoch learning the boundary, a
 durable restart of an unfinished installation, or a learner that owes no
 recovery.
 
-Two more use that transfer without paying what they owe. A replica that the
-learned epoch doesn't name casts no vote there: a removed member needs only the
-history through the boundary in order to retire, and a learner only follows the
-group. In a learned epoch with `f = 0` the recovery quorum of `n` responses from
-`n - 1` peers can never form, and every quorum of that epoch is its whole
-membership: any other member took part in every decision of that epoch in which
-the replica could have voted, so one such member's whole log holds every entry
-that was committed there. It can lack an entry that the replica proposed, as the
-primary of the same view, and that was never decided. Leading that view again,
-the replica can propose another entry at that position, and members can then
-commit different entries
-([open/faultless-primary-reuses-op](design/open/faultless-primary-reuses-op.md)).
-A group with `f = 0` doesn't tolerate the loss of a member's state, and this
-transfer doesn't change that. Either still owes the recovery in the next epoch
-that names it and tolerates a fault
-("Restart and persistence").
+A replica the learned epoch doesn't name may transfer without paying what it
+owes: a removed member needs history through the boundary to retire, and a
+learner only follows the group. Neither can vote there. When the epoch *does*
+name the replica, even a local prefix through the boundary can't discharge its
+debt. With `f = 0` the member stays RECOVERING: `n - 1` peers cannot supply
+`n` responses, and a single donor can lack a proposal the member made before
+it lost state. Installing that donor's history could reuse the position.
 
 A quorum recovery doesn't complete in an epoch while the recovered history ends
 in an uncommitted RECONFIGURE. That boundary may have been committed before the

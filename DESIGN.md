@@ -25,6 +25,11 @@ under `docs/`. [AGENTS.md](AGENTS.md) holds the rules for all work.
 
 ## Principles
 
+vsr keeps to the ideas of *Viewstamped Replication Revisited* (Liskov and
+Cowling, 2012), in both durability modes. It doesn't depart from them, invent
+techniques of its own, or try to be clever about cases that the paper treats
+as permanent failures. Such a case is permanent in vsr too, and is reported.
+
 - Keep batching, capacity, durability and timing choices explicit. Measure
   what each supported choice costs instead of assuming that one setting
   suits every host.
