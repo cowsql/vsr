@@ -187,14 +187,15 @@ stays enabled until `vsr_transition_stop`. In order:
 6. Runs the view round, warm-up's timer, the recovery round or a learner's
    round that settles one, discovery, the
    START_VIEW and acknowledgment sends, recovery replies, the fetch server
-   and the question to the seed ([transfer.md](transfer.md)), the first that
+   and probes for a later descriptor ([transfer.md](transfer.md)), the first that
    does something. The view round and START_VIEW do nothing aside.
 
 `vsr_transition_event` sees every MESSAGE after the epoch module (the
 extension consumes one received while STARTING first). In order:
 it consumes a wrong-cluster message; consumes another epoch's message,
-noting a redirect for an older one; passes CHECKPOINT on to the checkpoint
-module whatever the view; serves GET_STATE and GET_LOG; matches NEW_STATE,
+noting a redirect for an older one; consumes messages of the current epoch
+while a durable restart waits at its fence; passes CHECKPOINT on to the
+checkpoint module whatever the view; serves GET_STATE and GET_LOG; matches NEW_STATE,
 LOG and STATE_UNAVAILABLE to the target, else to discovery; notes a RECOVERY
 from a non-member, a learner; consumes any other
 message from a non-member or from itself; then takes RECOVERY and
@@ -230,7 +231,7 @@ expired now
 | the target's `retry_at` | a chunk request is out and a SEND could be issued |
 | the target's `room_at` | the next entries don't fit, nothing is left to replay or capture, and the target isn't a primary's |
 | `warm_at` | the replica is WARMING with its hard state safe, and no round, target or boot restore is active |
-| `seed_at`, the question to the seed | the epoch is older than the seed's, the replica isn't STARTING, the hard state is safe, and a SEND could be issued |
+| `descriptor_at`, the probe for a later epoch | a recorded group after a fenced restart or a newer seed names a peer other than self, the replica isn't STARTING, the hard state is safe, and a SEND could be issued |
 | an offer's expiry | nothing references the offer |
 | a server slot's `retry_at` | the slot waits to load, and a LOAD of at least one command could be issued |
 
@@ -338,9 +339,10 @@ The epoch module drives the handoff (see [epochs.md](epochs.md)). It calls:
   the state RECOVERING on its first call, before that store, and returns
   true once the store is safe. The record holds the old epoch, in the last
   phase that was recorded for it, and `stable_commit` as commitment. One of a
-  removed donor whose RETIRED record isn't taken up yet stays RETIRED. A hinted
-  replica with
-  nothing stored needs no fence; that call clears the hint.
+  removed donor whose RETIRED record isn't taken up yet stays RETIRED. After
+  a fenced restart the recovered record already proves the fence safe, so
+  this call writes nothing. A hinted replica with nothing stored needs no
+  fence; that call clears the hint.
 - `vsr_transition_epoch_entered`: entering an epoch ends the round
   (invariant 12), clears the round's timers and highest view, and consumes
   the fence. The epoch module calls it before installing the new
@@ -569,7 +571,8 @@ ID. Message bodies are those of docs/vsr-api.md.
   `boundary_from_view_change` (invariant 12),
   `donor_changes_view` (an epoch transfer from a donor in VIEW_CHANGE, its
   view until and after it ends, a crash at each step of it, and a first donor
-  that dies at each step; what a catch-up, a warm-up and a recovery refuse),
+  that dies at each step; a fenced restart probes for a descriptor without
+  rejoining its old epoch; what a catch-up, a warm-up and a recovery refuse),
   `promoted_witness` (a promoted witness selects no checkpoint short of its log),
   `late_vote` (invariant 14:
   votes of runs that lost their state, with three and five members, and

@@ -21,8 +21,9 @@
  * - elected has a primary elect fail in the same way. The next view is another
  *   member's turn, and starts at once.
  * - interrupted has a recovery store its NORMAL record and meet a later epoch
- *   before it is NORMAL. RECOVERING is stored again, though the replica was
- *   RECOVERING all along, and a restart from there asks a quorum.
+ *   before it is NORMAL. The RECOVERING fence keeps that record's cleared debt.
+ *   A durable restart asks for a later descriptor; a replicated restart still
+ *   asks a quorum.
  * - caught_up_twice has a member catch up, become NORMAL and catch up again,
  *   with nothing committed in between. The second fence says what the first one
  *   did, but the NORMAL record is the last one, so it is stored again.
@@ -503,13 +504,18 @@ static void interrupted(uint32_t durability)
     }
     CHECK(recorded(L)->state == VSR_HARD_RECOVERING);
     CHECK(recorded(L)->epoch->current->epoch == 0);
+    CHECK(recorded(L)->recovery_owed == 0);
     stop(L);
 
     g.cut = bit(L);
     restart(L);
     run(30, UINT32_MAX);
-    CHECK(status(L).state == VSR_STATE_RECOVERING);
-    CHECK(g.issued[L].recoveries != 0);
+    CHECK(status(L).state == VSR_STATE_RECOVERING && status(L).epoch == 0);
+    if (durability == VSR_DURABLE) {
+        CHECK(g.issued[L].asked != 0 && g.issued[L].recoveries == 0);
+        CHECK(g.issued[L].stores == 0);
+    } else
+        CHECK(g.issued[L].recoveries != 0);
     g.cut = 0;
     run(60, UINT32_MAX);
     CHECK(status(L).epoch == 1 && settled(L, VSR_STATE_NORMAL));

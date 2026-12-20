@@ -27,6 +27,8 @@ bool vsr_transition_capture_allowed(const struct vsr *v);
 /* Answers a peer of an earlier epoch with this one's NEW_EPOCH. One answer waits
  * at a time, and a later one replaces it: the peer asks again. */
 void vsr_transition_redirect(struct vsr *v, uint64_t peer);
+/* Boot found this epoch's durable fence and waits for a later descriptor. */
+bool vsr_transition_fenced_restart(const struct vsr *v);
 bool vsr_transition_epoch_fence(struct vsr *v);
 bool vsr_transition_epoch(struct vsr *v, uint64_t peer, uint64_t boundary);
 bool vsr_transition_epoch_recover(struct vsr *v);

@@ -93,23 +93,28 @@ epoch (`ROUND_EPOCH`).
   module (`vsr_epochs_discovered`), which installs the epoch. One that isn't
   goes on warming up, and owes the recovery until it settles it.
 
-### The question to the seed
+### Questions for a later descriptor
 
 A replica whose epoch is older than its seed's asks the seed's members for the way to
 the group
 ([decisions/restarted-replica-asks-its-seed](../decisions/restarted-replica-asks-its-seed.md)).
-`seed_poll` sends the GET_STATE of a discovery, at once when the replica has a clock and
-then every `retry_ns` (`seed_at`), to each member of the seed but itself in turn
-(`seed_cursor`). Like a discovery it needs a safe hard state and a free SEND, and it
-doesn't ask while STARTING, when the answer would be dropped (`asks_seed`).
+A durable member that boots from a debt-free RECOVERING fence asks the members of
+its recorded group, even when the seed is no newer. If the seed is newer, it asks
+both groups.
 
-It belongs to no round, and no round's end touches it. The answer it is after is the
-NEW_EPOCH of a member in a later epoch, which the epoch module takes from any member of
-the seed ([epochs.md](epochs.md) invariant 1). A member of the replica's own epoch
-answers with an offer instead. The question's nonce is kept nowhere, so that offer
-matches neither a discovery nor a target and is dropped. To that member the question is
-a discovery like any other, so it may take a checkpoint for a full member that asks
-([checkpoint.md](checkpoint.md) "Capture").
+`descriptor_poll` sends the GET_STATE of a discovery when the replica has a clock,
+then every `retry_ns` (`descriptor_at`). It rotates through the eligible groups'
+members (`descriptor_cursor`), skipping itself. It needs a safe hard state and a
+free SEND, and doesn't ask while STARTING, when the answer would be dropped.
+
+The question belongs to no round, and its nonce is not kept. A reply with an offer
+matches neither a discovery nor a target. A member of the replica's own epoch sees
+an ordinary discovery, so it may take a checkpoint for a full member that asks
+([checkpoint.md](checkpoint.md) "Capture"). A member of a later epoch replies with
+NEW_EPOCH; the epoch module validates the descriptor as usual
+([epochs.md](epochs.md) invariant 1). Entering a later epoch consumes the restored
+fence and stops the questions to the recorded group; the seed still applies if it
+is newer.
 
 ### State transfer
 

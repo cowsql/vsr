@@ -155,8 +155,9 @@ identity, view fences, last normal view, commitment, and epoch metadata. Recover
 does not downgrade VIEW_CHANGE to NORMAL, undo RETIRED, or turn TRANSFERRING into
 readiness. Application reconstruction precedes normal service on a full member.
 A durable member restores NORMAL, VIEW_CHANGE, or TRANSITIONING from its store.
-A debt-free RECOVERING member stays fenced and asks known peers for the later
-epoch again. Missing state requires quorum recovery. A store whose identity names another cluster,
+A durable, debt-free RECOVERING member stays fenced and asks peers for a later
+descriptor without rewriting its fence. Missing state requires quorum recovery.
+A store whose identity names another cluster,
 replica, or durability, one that the adapter refuses as written under other
 options, or any store found by a NEW or JOIN start, fences the instance with
 `VSR_FAILURE_IDENTITY`; recovered state that is well-formed but
