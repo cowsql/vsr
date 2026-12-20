@@ -1,6 +1,6 @@
-# A directory is listed by a record the executor runs itself
+# Directory listing is a record the host runs before submission
 
-Governs: `src/io/uring.c`, `src/sim/disk.c`, `src/sim/exec.c`, `include/vsr-io.h`, `tests/integration/executor_conformance.c`
+Governs: `src/io/uring.c`, `tests/lib/uring_executor.c`, `src/sim/disk.c`, `src/sim/exec.c`, `include/vsr-io.h`, `tests/integration/executor_conformance.c`
 
 `VSR_IO_SQE_GETDENTS` reads a directory's entries from a position. Its row
 in the executor contract (docs/design/io/uring.md) gives the fields and the
@@ -32,7 +32,7 @@ Rejected:
 - A system call in the store: the simulation could not serve it.
 - An `ops` call beside `submit_and_wait`: a primitive would make it in the
   middle of a step.
-- A worker thread in the ring executor: the library starts none.
+- A worker thread in the kit: the library starts none.
 - A file that records the names: it can be lost or damaged with the files
   it names.
 - A subdirectory for each log, so that no name is unknown: the caller owns

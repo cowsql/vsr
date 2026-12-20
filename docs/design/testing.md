@@ -130,7 +130,7 @@ hand-built events and no host, so its expectations follow from
 is compiled into `libheader.a` with no implementation linked; it checks
 the public signatures and descriptor layouts.
 
-**I/O integration tests** check the io_uring executor on a real ring
+**I/O integration tests** check the translation kit using a real ring
 (`uring_smoke`, every opcode and flag), its refusal of kernels it cannot
 run on and its answer to failing enter calls (`uring_refusals`, emulated
 under seccomp), and the executor
@@ -249,7 +249,7 @@ part of it (decisions/examples-outside-make-check).
 | Unit | Each module's own contract, edge values and failure paths, in isolation | That modules compose; that a double behaves like the real protocol or kernel |
 | Core integration | The core's behaviour over scripted scenarios, with every operation it issues checked by the host's oracles | Behaviour on real storage, network or time; schedules no test scripted |
 | API conformance | The documented contract of `include/vsr.h`, independent of any host | Behaviour of a replicated group |
-| I/O integration | The ring executor on this kernel; the executor contract identically over the simulation and the ring | Kernels other than the runner's; the rows that skip (open/test-ring-conformance-skips); NAPI on a device (open/test-uring-napi-device) |
+| I/O integration | The borrowed-ring kit and the test driver on this kernel; the executor contract identically over the simulation and the ring | Kernels other than the runner's; the rows that skip (open/test-ring-conformance-skips); NAPI on a device (open/test-uring-napi-device) |
 | I/O world | The engine, store, links, streams and snapshots composed with real cores, exactly once and on one history, over the simulation and over real rings; a replica starts from what a crash at any disk record of its life, or of a fetch, leaves, and from damage to each of its files or their loss | Schedules no test scripted; the client library against engines, which the seeded I/O scheduler runs |
 | Seeded I/O scheduler | Safety of real engines, cores and stores under drawn configurations, requests, crashes and restarts within the failure budget, learners that join, members added, removed and replaced ([iocluster-members.md](iocluster-members.md)), and convergence and progress with one member down once faults cease; the client library against engines, across retries, redirects, membership changes and client crashes, with linearizable keys, and read barriers against the history; all for the seeds and profiles run ([iocluster.md](iocluster.md)) | Correctness beyond the seeds explored; real rings; witnesses, role changes and disjoint groups, which the core's scheduler draws |
 | Regression | Each reproduced bug stays fixed, or stays reproduced while open | Anything beyond its scenario |

@@ -1,7 +1,7 @@
 # NAPI busy polling is never tested against a device queue
 
 Kind: gap
-Affects: `src/io/uring.c`, `tests/integration/uring_smoke.c`, `tests/integration/executor_conformance.c`
+Affects: `tests/lib/uring_executor.c`, `tests/integration/uring_smoke.c`, `tests/integration/executor_conformance.c`
 
 The `uring-napi` conformance column and the NAPI smoke rings run over
 loopback sockets, which carry no NAPI id. They cover the registration and

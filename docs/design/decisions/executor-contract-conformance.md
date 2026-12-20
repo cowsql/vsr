@@ -1,6 +1,6 @@
 # The executor contract is written once and checked over both executors
 
-Governs: `src/io/uring.c`, `src/sim/exec.c`, `tests/integration/executor_conformance.c`, `include/vsr-io.h`, `src/io/engine.c`, `src/io/link.c`, `tests/unit/link.c`
+Governs: `src/io/uring.c`, `tests/lib/uring_executor.c`, `src/sim/exec.c`, `tests/integration/executor_conformance.c`, `include/vsr-io.h`, `src/io/engine.c`, `src/io/link.c`, `tests/unit/link.c`
 Formerly: 45
 
 The executor's semantics are specified once, in the executor contract of
@@ -26,9 +26,8 @@ probing the kernel. The rules this record fixes:
   is fatal and reported through `vsr_io_stats.failure` for a programming
   errno (decisions/one-accept-at-a-time). A failed `PROVIDE` is always
   fatal (decisions/pool-review-rules).
-- The ring's memory is the kernel's, mapped from the ring descriptor, not
-  placed in the caller's region with `NO_MMAP`
-  (decisions/ring-memory-is-the-kernels).
+- The Linux test driver maps kernel-owned ring pages rather than borrowing
+  caller memory with `NO_MMAP` (decisions/io-uring-baseline).
 
 The cases the suite settled are in decisions/executor-close-and-unregister,
 decisions/executor-conformance-cases and decisions/executor-review-rules.

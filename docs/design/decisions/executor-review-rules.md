@@ -1,6 +1,6 @@
 # Direct opens strip O_CLOEXEC, multishot ends on a full queue, and want is bounded
 
-Governs: `src/io/uring.c`, `src/io/uring.h`, `src/io/link.c`, `src/io/engine.c`
+Governs: `src/io/uring.c`, `src/io/uring.h`, `tests/lib/uring_executor.c`, `src/io/link.c`, `src/io/engine.c`
 Formerly: 68
 
 - A `DIRECT` `OPENAT` strips `O_CLOEXEC`: the kernel refuses it on a slot,
@@ -8,7 +8,7 @@ Formerly: 68
 - On the ring, a multishot receive or accept can also terminate with a
   positive result and `MORE` clear, when the completion queue is full at a
   delivery. So `cq_entries` must exceed the completions pending records can
-  post (`vsr_io_uring_init` refuses `cq_entries` below 2 * `sq_entries`),
+  post (the test driver refuses `cq_entries` below 2 * `sq_entries`),
   and a caller re-arms on any completion with `MORE` clear.
 - On the ring, `submit_and_wait` refuses a `want` above the completion
   queue's size with `-EINVAL`. The simulation's completion queue has no

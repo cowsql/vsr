@@ -32,8 +32,8 @@
 
 static unsigned char region_memory[REGION_BYTES];
 static unsigned char outside[64];
-static struct vsr_io_uring_region regions[3];
-static struct vsr_io_uring_direct directs[4];
+static struct vsr_io_ring_region regions[3];
+static struct vsr_io_ring_direct directs[4];
 static struct __kernel_timespec timespecs[1];
 static struct msghdr msghdrs[1];
 static struct io_uring_sqe fixture_sqe;
@@ -150,7 +150,7 @@ static void test_files_update(void)
 static void test_provide(void)
 {
     struct io_uring_buf entries[2] = {0};
-    struct vsr_io_uring_group groups[VSR_IO_URING_GROUPS] = {
+    struct vsr_io_ring_group groups[VSR_IO_RING_GROUPS] = {
         {.ring_memory = entries, .entries = 2, .group = 7, .registered = 1},
     };
     struct vsr_io_buffer buffers[2] = {
@@ -1020,7 +1020,7 @@ static void test_ring_init(void)
     CHECK(vsr_io_ring_init(memory, need.size, &options, NULL) == VSR_EINVAL);
     CHECK(vsr_io_ring_init(memory, need.size, &options, &kit) == VSR_OK);
     CHECK(memory[need.size] == 0xa5);
-    CHECK(kit->register_fd == options.ring_fd && kit->register_flags == 0);
+    CHECK(kit->register_fd == options.ring_fd);
     CHECK(kit->sq_entries == options.sq_entries);
     CHECK(kit->directs_capacity == options.cq_entries);
     CHECK(kit->directs[0].slot == -1 && kit->directs[1].slot == -1);

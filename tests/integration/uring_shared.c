@@ -65,10 +65,6 @@ struct app_read {
 
 static int ring_open(struct ring *r)
 {
-    /* MIN_TIMEOUT dates from the same kernel as incremental buffer rings,
-     * which the engine uses. This fixture doesn't need MIN_TIMEOUT itself. */
-    const uint32_t features = IORING_FEAT_SINGLE_MMAP | IORING_FEAT_EXT_ARG |
-                              IORING_FEAT_CQE_SKIP | IORING_FEAT_MIN_TIMEOUT;
     struct io_uring_params *p = &r->params;
     struct io_uring_rsrc_register table = {
         .nr = FILE_SLOTS,
@@ -80,28 +76,9 @@ static int ring_open(struct ring *r)
     p->flags = IORING_SETUP_SUBMIT_ALL | IORING_SETUP_NO_SQARRAY;
     fd = syscall(SYS_io_uring_setup, SQ_ENTRIES, p);
     if (fd < 0) {
-        int error = errno;
-
-        if (error == EINVAL) {
-            /* An old kernel may refuse the setup flags. Don't hide bad
-             * setup on a kernel that otherwise has the required features. */
-            struct io_uring_params plain = {0};
-            long probe = syscall(SYS_io_uring_setup, 1, &plain);
-
-            if (probe >= 0) {
-                CHECK(close((int)probe) == 0);
-                if ((plain.features & features) != features) {
-                    return -ENOSYS;
-                }
-            }
-        }
-        return -error;
+        return -errno;
     }
     r->fd = (int)fd;
-    if ((p->features & features) != features) {
-        CHECK(close(r->fd) == 0);
-        return -ENOSYS;
-    }
 
     CHECK(vsr_size_mul(p->sq_entries, sizeof(*r->sqes), &r->sqes_size));
     CHECK(vsr_size_mul(p->cq_entries, sizeof(*r->cqes), &cqes_size));

@@ -1,6 +1,6 @@
 # Classify listener and slot-clear errors as shortages, environment faults or programming errors
 
-Governs: `src/io/errors.h`, `src/io/engine.c`, `src/io/engine.h`, `src/io/loop.c`, `src/io/link.c`, `src/io/store.c`, `src/io/uring.c`, `include/vsr-io.h`, `tests/unit/engine_tables.c`
+Governs: `src/io/errors.h`, `src/io/engine.c`, `src/io/engine.h`, `src/io/loop.c`, `src/io/link.c`, `src/io/store.c`, `tests/lib/uring_executor.c`, `include/vsr-io.h`, `tests/unit/engine_tables.c`
 
 `vsr_io_errno_class(result)` in `src/io/errors.h` classifies a negative
 errno. The engine uses the classification for listener setup (`SOCKET`,
@@ -23,9 +23,10 @@ engine file slot.
   header names each once.
 
 A submission or wait error belongs to the caller's driver; it is not
-reported in engine `waiting` or `failure`. The io_uring executor also uses
-the classification for its enter calls (see [the executor's failure
-handling](../io/uring.md)).
+reported in engine `waiting` or `failure`. The Linux test driver uses the
+classification for its enter calls: a programming errno is sticky, as is
+an error that prevents batch accounting or splits a linked chain (see
+[Failure handling](../io/uring.md#failure-handling)).
 
 Other record errors are handled by their owners:
 

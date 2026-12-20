@@ -4,10 +4,10 @@ Governs: `include/vsr-io.h`, `Makefile.am`, `vsr.pc.in`
 Formerly: 32
 
 One archive, `src/libvsr.a`, with one pkg-config file, `vsr.pc`, holds the
-core, the I/O engine, the io_uring executor, the simulation and the client.
+core, the I/O engine, the borrowed-ring kit, the simulation and the client.
 Their sources are under `src/io`, `src/sim` and `src/client`, beside the
-core's in `src/`. `libvsr.a` depends on libc alone, since the executor
-drives io_uring by raw syscalls over a vendored header
+core's in `src/`. `libvsr.a` depends on libc alone. The kit registers
+buffers through a raw syscall over a vendored header
 (decisions/io-uring-baseline).
 
 The core's zero-dependency property is a property of its sources: a program

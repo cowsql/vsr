@@ -22,7 +22,7 @@ src_libvsr_a_SOURCES = \
   src/transition.c src/transition.h src/checkpoint.c src/checkpoint.h \
   src/epochs.c src/epochs.h src/reads.c src/reads.h src/shapes.h
 # The I/O layer, in the module order of docs/design/io/overview.md: sans-IO
-# planners, the engine, and the io_uring executor under src/io; the simulated
+# planners, the engine, and the borrowed-ring kit under src/io; the simulated
 # world under src/sim; the client bookkeeping under src/client.
 src_libvsr_a_SOURCES += src/io/crc32c.c src/io/crc32c.h src/io/cursor.c \
   src/io/codec.c src/io/pool.c src/io/slots.c src/io/deadline.c \
@@ -175,25 +175,26 @@ tests_unit_snapshot_SOURCES = tests/unit/snapshot.c tests/lib/random.c tests/lib
 tests_unit_snapshot_LDADD = $(LIBVSR)
 tests_unit_linearize_SOURCES = tests/unit/linearize.c tests/lib/linearize.c \
   tests/lib/linearize.h tests/lib/random.c tests/lib/random.h
-tests_integration_uring_smoke_SOURCES = tests/integration/uring_smoke.c
+URING_EXECUTOR = tests/lib/uring_executor.c tests/lib/uring_executor.h
+tests_integration_uring_smoke_SOURCES = tests/integration/uring_smoke.c \
+  $(URING_EXECUTOR)
 tests_integration_uring_smoke_LDADD = $(LIBVSR)
 tests_integration_uring_smoke_CFLAGS = $(AM_CFLAGS) -pthread
 tests_integration_uring_smoke_LDFLAGS = $(AM_LDFLAGS) -pthread
 tests_integration_uring_shared_SOURCES = tests/integration/uring_shared.c
 tests_integration_uring_shared_LDADD = $(LIBVSR)
 tests_integration_uring_refusals_SOURCES = \
-  tests/integration/uring_refusals.c
+  tests/integration/uring_refusals.c $(URING_EXECUTOR)
 tests_integration_uring_refusals_LDADD = $(LIBVSR)
-tests_integration_uring_refusals_CFLAGS = $(AM_CFLAGS) -pthread
-tests_integration_uring_refusals_LDFLAGS = $(AM_LDFLAGS) -pthread
 tests_integration_executor_conformance_SOURCES = \
-  tests/integration/executor_conformance.c tests/lib/faulty_executor.c \
-  tests/lib/faulty_executor.h tests/lib/random.c tests/lib/random.h
+  tests/integration/executor_conformance.c $(URING_EXECUTOR) \
+  tests/lib/faulty_executor.c tests/lib/faulty_executor.h \
+  tests/lib/random.c tests/lib/random.h
 tests_integration_executor_conformance_LDADD = $(LIBVSR)
 tests_integration_executor_conformance_CFLAGS = $(AM_CFLAGS) -pthread
 tests_integration_executor_conformance_LDFLAGS = $(AM_LDFLAGS) -pthread
 # Engines over the simulation or real rings (tests/lib/io_world.h).
-IO_WORLD = tests/lib/io_world.c tests/lib/io_world.h \
+IO_WORLD = tests/lib/io_world.c tests/lib/io_world.h $(URING_EXECUTOR) \
   tests/lib/pure_executor.c tests/lib/pure_executor.h \
   tests/lib/faulty_executor.c tests/lib/faulty_executor.h \
   tests/lib/random.c tests/lib/random.h

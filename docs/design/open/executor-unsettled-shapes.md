@@ -1,7 +1,7 @@
 # The executor contract leaves some record shapes open, and the executors differ on them
 
 Kind: gap
-Affects: `src/io/uring.c`, `src/sim/exec.c`, `src/sim/net.c`, `tests/integration/executor_conformance.c`
+Affects: `src/io/uring.c`, `tests/lib/uring_executor.c`, `src/sim/exec.c`, `src/sim/net.c`, `tests/integration/executor_conformance.c`
 
 The contract in `docs/design/io/uring.md` does not say what these records
 complete with, and no conformance row checks them:

@@ -648,7 +648,6 @@ int vsr_io_init(const struct vsr_io_options *options,
     io->now = 0;
     memset(&io->stats, 0, sizeof(io->stats));
     /* The executor is opaque to the engine; nothing sets this field. */
-    io->uring = NULL;
     io->releases_rejected = 0;
     io->events_rejected = 0;
     io->clears = (uint32_t *)(void *)(base + plan.clears);

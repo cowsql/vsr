@@ -1,11 +1,11 @@
-# The executor is selected at run time through an interface
+# Test executors are selected at run time through an interface
 
-Governs: `include/vsr-io.h`, `src/io/uring.c`, `src/io/loop.c`
+Governs: `include/vsr-io.h`, `tests/lib/uring_executor.c`, `src/io/loop.c`
 Formerly: 8
 
-The executor seam (decisions/executor-is-the-seam) is an interface at run
-time, `struct vsr_io_executor_ops`, not a compile-time switch. The interface
-is batch-shaped: one indirect call per submit and one per reap, with every
+The tests choose how to execute records at run time with
+`struct vsr_io_executor_ops`, not a compile-time switch. The interface is
+batch-shaped: one indirect call per submit and one per reap, with every
 per-record path direct inside the executor. Two conditions keep it cheap: no
 per-operation callback, and no per-operation copy beyond the record itself.
 

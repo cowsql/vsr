@@ -1,8 +1,8 @@
 # Oracles and harnesses
 
-Covers: `tests/lib/check.h`, `tests/lib/faulty_executor.c`, `tests/lib/faulty_executor.h`, `tests/lib/io_world.c`, `tests/lib/io_world.h`, `tests/lib/kv_application.c`, `tests/lib/kv_application.h`, `tests/lib/linearize.c`, `tests/lib/linearize.h`, `tests/lib/memory.c`, `tests/lib/memory.h`, `tests/lib/memory_cluster.c`, `tests/lib/memory_cluster.h`, `tests/lib/pure_executor.c`, `tests/lib/pure_executor.h`, `tests/lib/random.c`, `tests/lib/random.h`
+Covers: `tests/lib/check.h`, `tests/lib/faulty_executor.c`, `tests/lib/faulty_executor.h`, `tests/lib/io_world.c`, `tests/lib/io_world.h`, `tests/lib/kv_application.c`, `tests/lib/kv_application.h`, `tests/lib/linearize.c`, `tests/lib/linearize.h`, `tests/lib/memory.c`, `tests/lib/memory.h`, `tests/lib/memory_cluster.c`, `tests/lib/memory_cluster.h`, `tests/lib/pure_executor.c`, `tests/lib/pure_executor.h`, `tests/lib/random.c`, `tests/lib/random.h`, `tests/lib/uring_executor.c`, `tests/lib/uring_executor.h`
 Contract: `tests/README.md` (the layers, their conventions and the scheduler profiles)
-Tests: `tests/unit/memory.c`, `tests/unit/memory_watch.c`, `tests/unit/memory_cluster.c`, `tests/unit/random.c`, `tests/unit/faulty_executor.c`, `tests/integration/executor_conformance.c`, `tests/unit/engine.c`, `tests/unit/linearize.c`, `tests/integration/kv_world.c`
+Tests: `tests/unit/memory.c`, `tests/unit/memory_watch.c`, `tests/unit/memory_cluster.c`, `tests/unit/random.c`, `tests/unit/faulty_executor.c`, `tests/integration/executor_conformance.c`, `tests/unit/engine.c`, `tests/unit/linearize.c`, `tests/integration/kv_world.c`, `tests/integration/uring_refusals.c`
 
 ## Purpose
 
@@ -309,6 +309,15 @@ Arming nests. The engine's harnesses arm it around the four primitives
 unregister memory, or the caller's driver operations
 (decisions/pure-engine-primitives).
 
+**`uring_executor`** owns real Linux rings for the test worlds and the
+executor conformance suite. It implements the same interface as the
+simulation, using `vsr_io_ring_*` for SQE and CQE translation and the
+kit's checked buffer append for the provision prepass. Setup, enter,
+wait, wake and cancellation are confined to the driver. Its raw enter
+can be scripted in `uring_refusals`, including actually submitting just
+a prefix to the kernel. [io/uring.md](io/uring.md) describes both the
+contract and the driver's limits.
+
 **`faulty_executor`** wraps any executor and, from one generator seeded at
 init and drawn in a fixed order, injects what the executor contract
 permits: `-EIO` on READ, WRITE, READV, WRITEV, FSYNC and FILES_UPDATE
@@ -428,8 +437,10 @@ clusters, 4096 reply records and eight streams per node and role.
   executor refusals itself: the records not taken are kept, less the
   `PROVIDE` records when any was taken, and offered first and alone,
   with no intervening prepare, after a delay computed with
-  `vsr_io_engine_backoff`. In a simulation a call with no records waits
-  it; on rings the idle wait does. A programming errno aborts the test.
+  `vsr_io_engine_backoff`. In simulation a call with no records waits out
+  the delay; on rings the world sleeps at most a millisecond and rechecks
+  CQEs next round rather than polling a `DEFER_TASKRUN` ring externally.
+  A programming errno aborts the test.
 - *Helpers* open groups, commit requests, reconfigure, and run the loop
   until a predicate holds or a span of world time passes (20 s for the
   group helpers, which then dump the nodes and abort). A test may look at
