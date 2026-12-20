@@ -29,7 +29,9 @@ heartbeat sends a message that carries the ACK.
 Measured on the old kv (09c4403), 3 servers on loopback, one client,
 sequential `append`s:
 
-- 50 ms heartbeat: requests take 40–50 ms, never less than 0.6 ms.
+- 50 ms heartbeat: about 50 ms each in one run; in others a repeating cycle
+  of about 40, 4, 5 and 1 ms, which adds up to one heartbeat per four
+  requests.
 - 20 ms heartbeat: about 20 ms each.
 - The scratch build sent small sends as plain copies and nothing else changed: 0.6–1.0 ms, median 0.7 ms.
 
@@ -72,13 +74,17 @@ buffer ownership.
 - The new regression test passes, and fails with the old rule.
 - kv on loopback, one client: requests take about 1 ms, not one heartbeat.
 
-## Open questions
+## Settled
 
 - **Large sends in both directions.** Messages of at least
   `zero_copy_bytes` still wait for an ACK. A PREPARE's ACK rides on the
   small, plain PREPARE_OK, so the usual flow doesn't stall. Two large sends
-  that each wait for the other's ACK still could.
-  Recommendation: leave it, and record it as an open problem if the new
-  simulation model shows a case.
-- **The delayed-ACK time in the simulation.** Recommendation: 40 ms, Linux's
-  minimum, as a world parameter.
+  that each wait for the other's ACK still could. This goal leaves that
+  alone. If the new simulation model shows such a case, record it in
+  `docs/design/open/`.
+- **The delayed-ACK time in the simulation.** 40 ms, Linux's minimum, as a
+  world parameter.
+
+## Open questions
+
+None.
