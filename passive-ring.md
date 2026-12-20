@@ -1,7 +1,7 @@
 # The application owns the ring and the loop; vsr is passive
 
-Draft for review. Nothing is built. The scratch patch behind it is in
-`app-owned-ring.md`; take its shape, not its code.
+Agreed with the owner. A scratch copy of kv already ran this way: its own ring,
+vsr's submit, reap and wake replaced by `abort()`, `kv-loopback` passing.
 
 ## Why
 
@@ -25,38 +25,39 @@ After this work:
 /* Once. */
 fd = io_uring_setup(...);            /* the app's flags and sizes */
 /* the app registers a sparse file table and a sparse buffer table */
-vsr_io_uring_init(memory, size, &(struct vsr_io_uring_options){
+vsr_io_ring_init(memory, size, &(struct vsr_io_ring_options){
     .ring_fd = fd, .sqes = sqes, .sq_entries = n, .cq_entries = m,
     .file_slots = f, .buffer_regions = b}, &kit);
-options.registrar = vsr_io_uring_registrar(kit);
+options.registrar = vsr_io_ring_registrar(kit);
 vsr_io_init(&options, ...);
 
 /* Each iteration. */
 for each CQE:
     if (VSR_IO_OWNER(cqe->user_data) == ENGINE) {
-        vsr_io_uring_cqe(kit, cqe, &record);
+        vsr_io_ring_cqe(kit, cqe, &record);
         vsr_io_complete(io, &record, 1);
     } else { ...the app's own... }
 do { vsr_io_poll(); ...the app steps...; vsr_io_submit(); } while (work);
 if (free SQ entries >= limits.batch + the app's own) {
     vsr_io_prepare(io, now, records, capacity, &count, &deadline);
-    for each record: vsr_io_uring_prep(kit, &record, next_sqe());
+    for each record: vsr_io_ring_prep(kit, &record, next_sqe());
 }
 publish the tail; io_uring_enter(submit, wait until deadline);
 ```
 
 ## The public API
 
-Names are a proposal; the shape is the point.
+The new calls are named `vsr_io_ring_*`, so that they can stand beside the old
+`vsr_io_uring_*` until part 3 removes those.
 
-### Added or changed in `vsr-io.h`
+### Added to `vsr-io.h`
 
 | Call | Does |
 | --- | --- |
-| `vsr_io_uring_layout`, `vsr_io_uring_init` | Keep their names, change their meaning. They size and fill the kit's tables in caller memory, for a ring that exists. `init` makes no system call and checks nothing about the ring |
-| `vsr_io_uring_prep(kit, record, sqe)` | Fills exactly one SQE from one record. Never fails: a bad record becomes a NOP that completes with the errno, as today |
-| `vsr_io_uring_cqe(kit, cqe, record)` | Turns one CQE into a completion record |
-| `vsr_io_uring_registrar(kit)` | The two registrations the engine needs, over `ring_fd`: `update_buffer` and `buffer_ring`. `vsr_io_init`, `vsr_io_attach`, `vsr_io_detach` and `vsr_io_deinit` call them. Nothing else in the engine calls out |
+| `vsr_io_ring_layout`, `vsr_io_ring_init` | Size and fill the kit's tables in caller memory, for a ring that exists. `init` makes no system call and checks nothing about the ring |
+| `vsr_io_ring_prep(kit, record, sqe)` | Fills exactly one SQE from one record. Never fails: a bad record becomes a NOP that completes with the errno, as today |
+| `vsr_io_ring_cqe(kit, cqe, record)` | Turns one CQE into a completion record |
+| `vsr_io_ring_registrar(kit)` | The two registrations the engine needs, over `ring_fd`: `update_buffer` and `buffer_ring`. `vsr_io_init`, `vsr_io_attach`, `vsr_io_detach` and `vsr_io_deinit` call them. Nothing else in the engine calls out |
 
 - `struct io_uring_sqe` and `struct io_uring_cqe` are forward-declared, so the
   header needs no kernel header, and works with `<linux/io_uring.h>`, with
@@ -76,8 +77,8 @@ Names are a proposal; the shape is the point.
 - `vsr_io_run`, `struct vsr_io_hooks`, `wait_min_ns`, `wait_min_complete`.
 - `vsr_io_wake`: it only wakes a loop that vsr no longer owns. The app wakes
   its own, for example with an eventfd read on the ring.
-- `vsr_io_uring_deinit`, `vsr_io_uring_fd`, and the `sqpoll_*` and `napi_*`
-  options. All are now the app's.
+- All of `vsr_io_uring_*`: layout, init, deinit, fd, and the options with
+  `sqpoll_*` and `napi_*`. All that is now the app's.
 - The rule for a refused submission ("keep the records not taken..."). An entry
   the kernel didn't take stays in the app's SQ, and the next enter offers it.
 - `vsr_io_stats.waiting` no longer reports refused submissions, and
@@ -138,7 +139,7 @@ listener and signals are still opened with system calls.
 
 The tests still need a ring to run over, so the code that is leaving the library
 becomes `tests/lib/uring_executor`: setup, enter, wait, reap, drain and wake,
-written over `vsr_io_uring_prep` and `vsr_io_uring_cqe`. It implements the
+written over `vsr_io_ring_prep` and `vsr_io_ring_cqe`. It implements the
 executor interface, so `io_world`, `executor_conformance`, `uring_smoke`,
 `uring_faults` and `kernel_refusals` keep running over both the simulation and
 real rings, SQPOLL and NAPI included. This is what proves that `prep` and `cqe`
@@ -159,13 +160,18 @@ Each lands by itself with everything working.
 
 1. **kit: fill and read entries on a ring vsr doesn't own.** Add `prep`, `cqe`
    and the init over an existing ring. The current ring executor is rebuilt on
-   them, so every ring test covers them.
+   them, so every ring test covers them. Until part 3 there is no registrar
+   type: `vsr_io_ring_registrar` returns a `struct vsr_io_executor` that has
+   only `random`, `update_buffer` and `buffer_ring`. The engine asks for no more
+   than those three; `vsr_io_run` refuses with `VSR_EINVAL` an executor that
+   can't submit, wait and reap, and `vsr_io_wake` does nothing without a `wake`.
    *Check:* the ring tests; the new test of a ring the test makes.
 2. **kv: own the ring and the loop** (after 1). `kv-ring.c`, the loop, the
    README. *Check:* `make examples/kv` and `examples/kv-loopback`, in the ASan
    build; `jepsen.yml` runs on the pull request.
 3. **api: remove vsr's ring and loop** (after 2). Everything under "Removed" and
-   "Moved", the registrar and the seed, the driver into `tests/lib`.
+   "Moved", the registrar as a type of its own and the seed, kv moved to both, the driver
+   into `tests/lib`.
    *Check:* every test on the `Tests:` lines of `uring.md`, `engine.md` and
    `sim.md`; no `io_uring_setup` or `io_uring_enter` left under `src/`;
    `tests/integration/libheader.a`.
@@ -201,4 +207,4 @@ Part 3 rewrites `docs/design/io/uring.md`, the loop parts of `overview.md` and
 
 ## Open questions
 
-None that block the start. The builder of part 3 settles the names.
+None.
