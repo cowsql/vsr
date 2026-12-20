@@ -98,7 +98,7 @@ The H, S, W, E, F and X oracles that this doc cites are in
 | Integration, core | `INTEGRATION_TESTS` over the in-memory host | `memory_cluster` | H1 to H11 |
 | Integration, API | `api_contract`; `libheader.a` | none | its own checks; compilation |
 | Integration, I/O | `uring_smoke`, `uring_shared`, `uring_refusals`, `executor_conformance` | `uring_executor`, `faulty_executor` | its own checks; E1 to E3 |
-| I/O world | `engine`, `streams`, `snapshots`, `crash_points`, `restart`, `log_room`, `full_disk`, `uring_faults`, `kernel_refusals`, `kv_world`; `regression/compare_load_order`, `regression/completion_priority` | `io_world` | W1 to W8 |
+| I/O world | `engine`, `streams`, `snapshots`, `crash_points`, `restart`, `log_room`, `full_disk`, `uring_faults`, `kernel_refusals`, `kv_world`; `regression/compare_load_order`, `regression/completion_priority`, `regression/kv_small_replies` | `io_world` | W1 to W8 |
 | Regression | `REGRESSION_TESTS`, `tests/regression/` | `memory_cluster`, `io_world` or none | the harness's, plus the test's own |
 | Seeded scheduler | `cluster`, `cluster_extended`, `cluster_late_votes`, `cluster_late_membership`, `cluster_room` of `FUZZY_TESTS` | `tests/fuzzy/scenario.c` over `memory_cluster` | H1 to H11, S1 to S7 |
 | Seeded I/O scheduler | `iocluster` of `FUZZY_TESTS` ([iocluster.md](iocluster.md)) | `tests/fuzzy/iocluster.c` over `io_world`; `linearize` | I1 to I11, W1 to W5, W7, W8 |

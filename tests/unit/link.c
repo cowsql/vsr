@@ -153,14 +153,16 @@ struct world {
     uint32_t slice_max;
     bool hold_notifs;
     uint32_t short_send;
-    uint32_t reject_send; /* Zero-copy sends to refuse with -EINVAL. */
-    uint8_t fail_opcode;  /* The next fail_count records of this opcode */
-    uint32_t fail_count;  /* complete fail_result at once, doing nothing. */
+    uint32_t reject_send;  /* Zero-copy sends to refuse with -EINVAL. */
+    bool refuse_zero_copy; /* Socket refuses zero-copy, with a NOTIF. */
+    uint8_t fail_opcode;   /* The next fail_count records of this opcode */
+    uint32_t fail_count;   /* complete fail_result at once, doing nothing. */
     int32_t fail_result;
-    bool hold_connects;    /* CONNECTs stay in flight. */
-    uint64_t dial_timeout; /* options.dial_timeout_ns of the next open. */
-    uint32_t link_queue;   /* limits.link_queue of the next engine_open. */
-    uint32_t slab_bytes;   /* limits.slab_bytes of the next engine_open. */
+    bool hold_connects;       /* CONNECTs stay in flight. */
+    uint64_t dial_timeout;    /* options.dial_timeout_ns of the next open. */
+    uint32_t zero_copy_bytes; /* options.zero_copy_bytes of the next open. */
+    uint32_t link_queue;      /* limits.link_queue of the next engine_open. */
+    uint32_t slab_bytes;      /* limits.slab_bytes of the next engine_open. */
     struct vsr_io_cqe held[CQ_CAP]; /* NOTIFs held back, with the engine. */
     uint32_t held_engine[CQ_CAP];
     uint32_t held_count;
@@ -639,7 +641,9 @@ static void execute(struct engine *e, const struct vsr_io_sqe *sqe,
                                            vecs[i].length));
             }
         }
-        if (sock->peer == NONE || sock->shutdown) {
+        if (zero_copy && world.refuse_zero_copy) {
+            result = -EOPNOTSUPP;
+        } else if (sock->peer == NONE || sock->shutdown) {
             result = -EPIPE;
         } else {
             uint32_t limit = world.short_send > 0 && world.short_send < total
@@ -898,7 +902,7 @@ static struct vsr_io_options engine_options(struct engine *e, uint64_t node,
     options.dial_timeout_ns = world.dial_timeout;
     options.idle_timeout_ns = IDLE_NS;
     options.send_coalesce_bytes = 65536;
-    options.zero_copy_bytes = 4096;
+    options.zero_copy_bytes = world.zero_copy_bytes;
     options.stream_chunk_bytes = PAGE - 40;
     return options;
 }
@@ -965,6 +969,7 @@ static void world_reset(uint64_t seed)
     memset(&world, 0, sizeof(world));
     world.link_queue = 4;
     world.slab_bytes = PAGE;
+    world.zero_copy_bytes = PAGE;
     world.now = 1000000000;
     world.next_fd = FD_BASE;
     test_random_seed(&world.random, seed, 1);
@@ -1625,8 +1630,8 @@ static void check_linked(struct engine *a, struct engine *b)
     CHECK(status.next_dial_ns == VSR_NO_DEADLINE);
     CHECK(vsr_io_links_node_status(b->io, 1, &status) == VSR_OK);
     CHECK(status.state == VSR_IO_NODE_LINKED && status.links == 1);
-    /* Every send went zero-copy from the pool region and, unless the
-     * world holds them back, every NOTIF is in: no send entry is live. */
+    /* Both handshakes went out in full. Unless NOTIFs are held, no send
+     * entry is live. */
     CHECK(out->sent_offset == out->stream_offset);
     CHECK(out->sent_offset == VSR_IO_PREAMBLE_BYTES + HELLO_BYTES);
     CHECK(in->sent_offset == HELLO_BYTES);
@@ -1677,7 +1682,7 @@ static void test_handshake(uint32_t slice_max)
     CHECK(a->io->links.listeners == 1);
     CHECK(node_state(a, 2) == VSR_IO_NODE_UNLINKED);
     /* Authorizing dials: A connects to B, the dialer's preamble and HELLO
-     * go out in one zero-copy fixed-buffer send, B answers, both link. */
+     * go out in one plain vectored send, B answers, both link. */
     log_clear(a);
     log_clear(b);
     CHECK(vsr_io_links_authorize(a->io, cluster, 2, 2) == VSR_OK);
@@ -1696,15 +1701,14 @@ static void test_handshake(uint32_t slice_max)
     CHECK(log_count(a, VSR_IO_SQE_CONNECT) == 1);
     CHECK(log_count(a, VSR_IO_SQE_SEND) == 1);
     send = log_last(a, VSR_IO_SQE_SEND);
-    CHECK(send->op_flags == (VSR_IO_SEND_ZERO_COPY | VSR_IO_SEND_VECTORED));
-    CHECK(send->flags == (VSR_IO_SQE_FIXED_FILE | VSR_IO_SQE_FIXED_BUFFER));
-    CHECK(send->buffer_index == REGION_BASE && send->length == 1);
+    CHECK(send->op_flags == VSR_IO_SEND_VECTORED);
+    CHECK(send->flags == VSR_IO_SQE_FIXED_FILE && send->length == 1);
     CHECK(log_count(b, VSR_IO_SQE_SEND) == 1);
     CHECK(log_count(b, VSR_IO_SQE_SOCKET) == 0);
     CHECK(a->updates == 1 && b->updates == 1);
     vsr_io_get_stats(a->io, &stats);
     CHECK(stats.links == 1 && stats.links_pending == 0);
-    CHECK(stats.sends == 1 && stats.sends_zero_copy == 1);
+    CHECK(stats.sends == 1 && stats.sends_zero_copy == 0);
     CHECK(stats.bytes_sent == VSR_IO_PREAMBLE_BYTES + HELLO_BYTES);
     CHECK(stats.bytes_received == HELLO_BYTES);
     CHECK(stats.frames_rejected == 0 && stats.failure == 0);
@@ -1785,6 +1789,8 @@ static void test_election(void)
      * the idle timeout and is closed at both ends, the carrier stays. */
     open_replica(a, 0, cluster);
     open_replica(b, 0, cluster);
+    a->io->options.zero_copy_bytes = 1;
+    b->io->options.zero_copy_bytes = 1;
     world.hold_notifs = true;
     CHECK(send_fresh(a, 0, 1, 16, 2) == VSR_OK);
     CHECK(send_fresh(b, 0, 1, 16, 1) == VSR_OK);
@@ -2075,13 +2081,12 @@ static void test_external(void)
     log_clear(a);
     log_clear(b);
     world_settle();
-    /* A: SOCKET, CONNECT, the preamble sent on the raw descriptor (zero
-     * copy from the pool, not FIXED_FILE), then a HANDSHAKE op with the
-     * raw descriptor, OUTBOUND, expecting node 2; no receive is armed. */
+    /* A: SOCKET, CONNECT, the preamble sent plain on the raw descriptor,
+     * then a HANDSHAKE op with the raw descriptor, OUTBOUND, expecting
+     * node 2; no receive is armed. */
     CHECK(log_count(a, VSR_IO_SQE_SEND) == 1);
-    CHECK((log_last(a, VSR_IO_SQE_SEND)->flags & VSR_IO_SQE_FIXED_FILE) == 0);
-    CHECK(log_last(a, VSR_IO_SQE_SEND)->op_flags ==
-          (VSR_IO_SEND_ZERO_COPY | VSR_IO_SEND_VECTORED));
+    CHECK(log_last(a, VSR_IO_SQE_SEND)->flags == 0);
+    CHECK(log_last(a, VSR_IO_SQE_SEND)->op_flags == VSR_IO_SEND_VECTORED);
     CHECK(log_count(a, VSR_IO_SQE_RECV) == 0);
     CHECK(a->updates == 0);
     op = forwarded_take(a, VSR_IO_OP_HANDSHAKE);
@@ -2945,6 +2950,7 @@ static void test_capacity(void)
 
     world_reset(11);
     world.short_send = 20;
+    world.zero_copy_bytes = 1; /* Hold NOTIFs even for short remainders. */
     world.hold_notifs = true;
     two_engines(VSR_IO_HANDSHAKE_TRUSTED);
     a = &world.engines[0];
@@ -4094,9 +4100,9 @@ static void drain_messages(struct vsr_io_replica *replica, uint64_t from,
     CHECK(replica->messages_count == 0);
 }
 
-/* One message of each shape, classified by the flag rule
- * (decisions/send-flag-rule) and delivered byte-identical; the SEND op
- * completes OK at the NOTIF. */
+/* The threshold counts the entire frame on each submission, and pool
+ * residency selects fixed buffers only on a zero-copy send. Verify that
+ * plain sends finish at their result and zero-copy waits for its NOTIF. */
 static void test_send_flags(void)
 {
     struct pair p;
@@ -4112,17 +4118,19 @@ static void test_send_flags(void)
     CHECK(send_fresh(p.a, 0, 1, 8, 9) == VSR_IO_RETRY); /* Unauthorized. */
     CHECK(send_fresh(p.a, 0, 1, 8, 1) == VSR_IO_RETRY); /* Own node. */
     CHECK(p.a->io->stats.messages_retried == 4);
+    world.hold_notifs = true;
     /* Envelope only: every byte comes from the send slab. */
     log_clear(p.a);
     CHECK(send_fresh(p.a, 0, 1, NONE, 2) == VSR_OK);
     CHECK(p.a->io->links.nodes[0].queue_count == 1);
+    engine_step(p.a); /* Submit the send; its result is still queued. */
+    CHECK(p.ra->completions_count == 0);
     world_settle();
     CHECK(log_count(p.a, VSR_IO_SQE_SEND) == 1);
     record = log_last(p.a, VSR_IO_SQE_SEND);
-    CHECK(record->op_flags == (VSR_IO_SEND_ZERO_COPY | VSR_IO_SEND_VECTORED));
-    CHECK((record->flags & VSR_IO_SQE_FIXED_BUFFER) != 0);
-    CHECK(record->buffer_index == REGION_BASE && record->length == 1);
-    CHECK(p.rb->messages_count == 1);
+    CHECK(record->op_flags == VSR_IO_SEND_VECTORED);
+    CHECK(record->flags == VSR_IO_SQE_FIXED_FILE && record->length == 1);
+    CHECK(world.held_count == 0 && p.rb->messages_count == 1);
     lease = take_message(p.rb, 1, 1, NONE);
     vsr_io_lease_release(p.rb, lease);
     expect_completion(p.ra, 1, VSR_IO_OK);
@@ -4133,9 +4141,9 @@ static void test_send_flags(void)
     CHECK(send_fresh(p.a, 0, 2, 100, 2) == VSR_OK);
     world_settle();
     record = log_last(p.a, VSR_IO_SQE_SEND);
-    CHECK(record->op_flags == (VSR_IO_SEND_ZERO_COPY | VSR_IO_SEND_VECTORED));
-    CHECK((record->flags & VSR_IO_SQE_FIXED_BUFFER) != 0 &&
-          record->length == 1);
+    CHECK(record->op_flags == VSR_IO_SEND_VECTORED);
+    CHECK(record->flags == VSR_IO_SQE_FIXED_FILE && record->length == 1);
+    CHECK(world.held_count == 0);
     lease = take_message(p.rb, 1, 2, 100);
     vsr_io_lease_release(p.rb, lease);
     expect_completion(p.ra, 2, VSR_IO_OK);
@@ -4146,22 +4154,25 @@ static void test_send_flags(void)
     world_settle();
     record = log_last(p.a, VSR_IO_SQE_SEND);
     CHECK(record->op_flags == VSR_IO_SEND_VECTORED);
-    CHECK((record->flags & VSR_IO_SQE_FIXED_BUFFER) == 0 &&
-          record->length == 3);
+    CHECK(record->flags == VSR_IO_SQE_FIXED_FILE && record->length == 3);
+    CHECK(world.held_count == 0);
     lease = take_message(p.rb, 1, 3, 300);
     vsr_io_lease_release(p.rb, lease);
     expect_completion(p.ra, 3, VSR_IO_OK);
-    /* At zero_copy_bytes with a vector outside the pool: zero-copy
-     * without FIXED_BUFFER. */
+    /* The payload alone is too short, but headers bring the total to
+     * exactly the threshold. Only the payload vector is outside the pool. */
+    CHECK(frame_bytes(PAYLOAD_MAX) == p.a->io->options.zero_copy_bytes);
     log_clear(p.a);
     CHECK(send_fresh(p.a, 0, 4, PAYLOAD_MAX, 2) == VSR_OK);
     world_settle();
     record = log_last(p.a, VSR_IO_SQE_SEND);
     CHECK(record->op_flags == (VSR_IO_SEND_ZERO_COPY | VSR_IO_SEND_VECTORED));
-    CHECK((record->flags & VSR_IO_SQE_FIXED_BUFFER) == 0 &&
-          record->length == 2);
+    CHECK(record->flags == VSR_IO_SQE_FIXED_FILE && record->length == 2);
     lease = take_message(p.rb, 1, 4, PAYLOAD_MAX);
     vsr_io_lease_release(p.rb, lease);
+    CHECK(world.held_count == 1 && p.ra->completions_count == 0);
+    world_release_notif(0);
+    world_settle();
     expect_completion(p.ra, 4, VSR_IO_OK);
     /* The same payload in a taken pool slab: fixed. */
     slab = vsr_io_pool_acquire(&p.a->io->pool, false);
@@ -4174,10 +4185,13 @@ static void test_send_flags(void)
     world_settle();
     record = log_last(p.a, VSR_IO_SQE_SEND);
     CHECK(record->op_flags == (VSR_IO_SEND_ZERO_COPY | VSR_IO_SEND_VECTORED));
-    CHECK((record->flags & VSR_IO_SQE_FIXED_BUFFER) != 0 &&
-          record->length == 2);
+    CHECK(record->flags == (VSR_IO_SQE_FIXED_FILE | VSR_IO_SQE_FIXED_BUFFER));
+    CHECK(record->buffer_index == REGION_BASE && record->length == 2);
     lease = take_message(p.rb, 1, 5, PAYLOAD_MAX);
     vsr_io_lease_release(p.rb, lease);
+    CHECK(world.held_count == 1 && p.ra->completions_count == 0);
+    world_release_notif(0);
+    world_settle();
     expect_completion(p.ra, 5, VSR_IO_OK);
     vsr_io_pool_release(&p.a->io->pool, slab);
     CHECK(p.a->io->stats.messages_sent == 5);
@@ -4202,6 +4216,49 @@ static void test_send_flags(void)
         CHECK(sock != NONE && world.socks[sock].nodelay);
         CHECK(in->nodelay_set && in->connect_slot == NONE);
     }
+    engine_forget(p.a);
+    engine_forget(p.b);
+}
+
+/* A short fixed zero-copy send leaves an all-pool remainder below the
+ * threshold. It goes plain, but the original result did not release its
+ * bytes: the SEND op must still wait for that send's NOTIF. */
+static void test_send_short_flags(void)
+{
+    struct pair p;
+    struct sample *s;
+    const struct record_log *record;
+    uint32_t slab;
+
+    pair_open(&p, 54, 4, PAGE);
+    slab = vsr_io_pool_acquire(&p.a->io->pool, false);
+    CHECK(slab != NONE);
+    s = sample_fresh(p.a, 1, PAYLOAD_MAX);
+    memcpy(vsr_io_pool_slab(&p.a->io->pool, slab), s->payload, PAYLOAD_MAX);
+    s->span.data = vsr_io_pool_slab(&p.a->io->pool, slab);
+    log_clear(p.a);
+    world.hold_notifs = true;
+    world.short_send = 200;
+    CHECK(send_sample(p.a, 0, s, 2) == VSR_OK);
+    engine_step(p.a);
+    CHECK(log_count(p.a, VSR_IO_SQE_SEND) == 1);
+    record = log_last(p.a, VSR_IO_SQE_SEND);
+    CHECK(record->op_flags == (VSR_IO_SEND_ZERO_COPY | VSR_IO_SEND_VECTORED));
+    CHECK(record->flags == (VSR_IO_SQE_FIXED_FILE | VSR_IO_SQE_FIXED_BUFFER));
+    world.short_send = 0;
+    world_settle();
+    CHECK(log_count(p.a, VSR_IO_SQE_SEND) == 2);
+    record = log_last(p.a, VSR_IO_SQE_SEND);
+    CHECK(record->op_flags == VSR_IO_SEND_VECTORED);
+    CHECK(record->flags == VSR_IO_SQE_FIXED_FILE);
+    vsr_io_lease_release(p.rb, take_message(p.rb, 1, 1, PAYLOAD_MAX));
+    CHECK(world.held_count == 1 && p.ra->completions_count == 0);
+    world_release_notif(0);
+    world_settle();
+    expect_completion(p.ra, 1, VSR_IO_OK);
+    CHECK(p.ra->completions_count == 0);
+    vsr_io_pool_release(&p.a->io->pool, slab);
+    CHECK(pool_refs(p.a) == 1 && pool_refs(p.b) == 1);
     engine_forget(p.a);
     engine_forget(p.b);
 }
@@ -4281,6 +4338,7 @@ static void test_send_coalesce(void)
      * per frame) fill the 4096-byte send slab; the send that hits the end
      * carries a cut frame, nothing goes out until a NOTIF frees the
      * floor, and the write position wraps to the slab's start. */
+    p.a->io->options.zero_copy_bytes = 1;
     world.hold_notifs = true;
     log_clear(p.a);
     for (uint64_t i = 0; i < 30; ++i) {
@@ -4370,6 +4428,7 @@ static void test_send_pressure(void)
     const struct vsr_io_link *out;
 
     pair_open(&p, 24, 4, PAGE);
+    p.a->io->options.zero_copy_bytes = 1;
     out = carrier_of(p.a, 2);
     world.hold_notifs = true;
     /* Four messages, one send each, every entry awaiting its NOTIF: the
@@ -4426,6 +4485,7 @@ static void test_send_pressure(void)
      * in the same poll, an eviction evicted again,
      * decisions/send-queue-rules). */
     pair_open(&p, 34, 8, PAGE);
+    p.a->io->options.zero_copy_bytes = 1;
     world.hold_notifs = true;
     for (uint64_t i = 1; i <= 8; ++i) {
         CHECK(send_fresh(p.a, 0, i, 16, 2) == VSR_OK);
@@ -4469,6 +4529,7 @@ static void test_send_loss(void)
     bool done[16];
 
     pair_open(&p, 26, 8, PAGE);
+    p.a->io->options.zero_copy_bytes = 1;
     out = carrier_of(p.a, 2);
     world.hold_notifs = true;
     /* Four sends awaiting their NOTIF (messages 1-4), 5 and 6 behind. */
@@ -4581,6 +4642,7 @@ static void test_send_switch(void)
 
     world_reset(27);
     world.link_queue = 8;
+    world.zero_copy_bytes = 1; /* Hold new carrier's HELLO NOTIF too. */
     two_engines(VSR_IO_HANDSHAKE_TRUSTED);
     a = &world.engines[0];
     b = &world.engines[1];
@@ -4668,6 +4730,7 @@ static void test_send_switch(void)
     in = link_to(a, 2, VSR_IO_INBOUND, VSR_IO_LINK_ESTABLISHED);
     CHECK(in != NULL && carrier_of(a, 2) == in);
     a->io->options.send_coalesce_bytes = 100;
+    a->io->options.zero_copy_bytes = 1;
     world.hold_notifs = true;
     {
         /* The payload in a pool slab: every partial send is zero-copy,
@@ -4717,6 +4780,7 @@ static void test_send_reject(void)
     struct pair p;
 
     pair_open(&p, 28, 4, PAGE);
+    p.a->io->options.zero_copy_bytes = 1;
     world.reject_send = 1;
     CHECK(send_fresh(p.a, 0, 1, 16, 2) == VSR_OK);
     world_settle();
@@ -4732,6 +4796,63 @@ static void test_send_reject(void)
     world_settle();
     drain_messages(p.rb, 1, 2, 1, 16);
     expect_completion(p.ra, 2, VSR_IO_OK);
+    CHECK(pool_refs(p.a) == 1 && pool_refs(p.b) == 1);
+    engine_forget(p.a);
+    engine_forget(p.b);
+}
+
+/* AF_UNIX-style refusal: the result with MORE resubmits exactly the
+ * same frame as a copy. The refusal's NOTIF still counts, and a later
+ * send that reaches the threshold uses a copy on the same connection. */
+static void test_send_fallback(void)
+{
+    struct pair p;
+    const struct record_log *record;
+    struct sock *peer;
+    unsigned char frame[PAGE];
+    uint32_t sock;
+
+    pair_open(&p, 55, 4, PAGE);
+    sock = sock_by_slot(p.a->index, carrier_of(p.a, 2)->fd);
+    CHECK(sock != NONE && world.socks[sock].peer != NONE);
+    peer = &world.socks[world.socks[sock].peer];
+    CHECK(put_sample(frame, &p.ra->options.limits, cluster, 1, 1,
+                     PAYLOAD_MAX) == sizeof(frame));
+    log_clear(p.a);
+    world.hold_notifs = true;
+    world.refuse_zero_copy = true;
+    CHECK(send_fresh(p.a, 0, 1, PAYLOAD_MAX, 2) == VSR_OK);
+    engine_step(p.a);
+    CHECK(log_count(p.a, VSR_IO_SQE_SEND) == 1);
+    record = log_last(p.a, VSR_IO_SQE_SEND);
+    CHECK(record->op_flags == (VSR_IO_SEND_ZERO_COPY | VSR_IO_SEND_VECTORED));
+    CHECK(peer->inbox_len == 0 && world.held_count == 1);
+    engine_step(p.a);
+    CHECK(log_count(p.a, VSR_IO_SQE_SEND) == 2);
+    record = log_last(p.a, VSR_IO_SQE_SEND);
+    CHECK(record->op_flags == VSR_IO_SEND_VECTORED);
+    CHECK(record->flags == VSR_IO_SQE_FIXED_FILE);
+    CHECK(peer->inbox_len == sizeof(frame));
+    CHECK(memcmp(peer->inbox, frame, sizeof(frame)) == 0);
+    world_settle();
+    CHECK(log_count(p.a, VSR_IO_SQE_SEND) == 2);
+    CHECK(world.held_count == 1 && p.ra->completions_count == 0);
+    vsr_io_lease_release(p.rb, take_message(p.rb, 1, 1, PAYLOAD_MAX));
+    world_release_notif(0);
+    world_settle();
+    expect_completion(p.ra, 1, VSR_IO_OK);
+    log_clear(p.a);
+    CHECK(send_fresh(p.a, 0, 2, PAYLOAD_MAX, 2) == VSR_OK);
+    world_settle();
+    CHECK(log_count(p.a, VSR_IO_SQE_SEND) == 1);
+    record = log_last(p.a, VSR_IO_SQE_SEND);
+    CHECK(record->op_flags == VSR_IO_SEND_VECTORED);
+    CHECK(record->flags == VSR_IO_SQE_FIXED_FILE);
+    CHECK(world.held_count == 0);
+    vsr_io_lease_release(p.rb, take_message(p.rb, 1, 2, PAYLOAD_MAX));
+    expect_completion(p.ra, 2, VSR_IO_OK);
+    CHECK(p.ra->completions_count == 0);
+    CHECK(sock_by_slot(p.a->index, carrier_of(p.a, 2)->fd) == sock);
     CHECK(pool_refs(p.a) == 1 && pool_refs(p.b) == 1);
     engine_forget(p.a);
     engine_forget(p.b);
@@ -4854,14 +4975,15 @@ static void test_stream(void)
     CHECK(record->op_flags == VSR_IO_SEND_VECTORED && record->length == 3);
     CHECK(peer_read(sink, scratch, sizeof(scratch)) == 48);
     CHECK(link->notified_offset == end);
-    /* A chunk from a pool slab: fixed, header run and payload. */
+    /* A chunk from a pool slab: with headers it reaches the threshold,
+     * so both the header run and payload go fixed. */
     slab = vsr_io_pool_acquire(&a->io->pool, false);
     CHECK(slab != NONE);
-    memcpy(vsr_io_pool_slab(&a->io->pool, slab), bytes, 1000);
-    vsr_io_codec_put_stream_chunk(header, 0, 1000);
+    memcpy(vsr_io_pool_slab(&a->io->pool, slab), bytes, PAGE - 40);
+    vsr_io_codec_put_stream_chunk(header, 0, PAGE - 40);
     vecs[0].base = vsr_io_pool_slab(&a->io->pool, slab);
-    vecs[0].length = 1000;
-    crc = vsr_io_crc32c(vsr_io_crc32c(0, header, 16), bytes, 1000);
+    vecs[0].length = PAGE - 40;
+    crc = vsr_io_crc32c(vsr_io_crc32c(0, header, 16), bytes, PAGE - 40);
     log_clear(a);
     CHECK(vsr_io_links_send_frame(a->io, index, VSR_IO_FRAME_STREAM_CHUNK,
                                   header, 16, vecs, 1, crc, &end) == VSR_OK);
@@ -4870,20 +4992,20 @@ static void test_stream(void)
     CHECK(record->op_flags == (VSR_IO_SEND_ZERO_COPY | VSR_IO_SEND_VECTORED));
     CHECK((record->flags & VSR_IO_SQE_FIXED_BUFFER) != 0 &&
           record->length == 2);
-    CHECK(peer_read(sink, scratch, sizeof(scratch)) == 24 + 16 + 1000);
-    CHECK(memcmp(scratch + 40, bytes, 1000) == 0);
+    CHECK(peer_read(sink, scratch, sizeof(scratch)) == PAGE);
+    CHECK(memcmp(scratch + 40, bytes, PAGE - 40) == 0);
     CHECK(link->notified_offset == end);
     vsr_io_pool_release(&a->io->pool, slab);
-    /* END: the header alone, one ring run. */
-    vsr_io_codec_put_stream_end(header, 1012, VSR_IO_OK);
+    /* END: the header alone, one plain ring run. */
+    vsr_io_codec_put_stream_end(header, 12 + PAGE - 40, VSR_IO_OK);
     crc = vsr_io_crc32c(0, header, 16);
     log_clear(a);
     CHECK(vsr_io_links_send_frame(a->io, index, VSR_IO_FRAME_STREAM_END, header,
                                   16, NULL, 0, crc, &end) == VSR_OK);
     world_settle();
     record = log_last(a, VSR_IO_SQE_SEND);
-    CHECK((record->flags & VSR_IO_SQE_FIXED_BUFFER) != 0 &&
-          record->length == 1);
+    CHECK(record->op_flags == VSR_IO_SEND_VECTORED);
+    CHECK(record->flags == VSR_IO_SQE_FIXED_FILE && record->length == 1);
     CHECK(peer_read(sink, scratch, sizeof(scratch)) == 40);
     /* EBUSY while a send is in flight; queued again once its result is
      * in, and coalesced with what follows. */
@@ -4908,6 +5030,7 @@ static void test_stream(void)
     CHECK(link->notified_offset == end && link->vec_count == 0);
     CHECK(peer_read(sink, scratch, sizeof(scratch)) == 96); /* 3 * 32 */
     /* Every entry awaiting its NOTIF. */
+    a->io->options.zero_copy_bytes = 1;
     world.hold_notifs = true;
     for (uint32_t i = 0; i < VSR_IO_LINK_SENDS; ++i) {
         CHECK(vsr_io_links_send_frame(a->io, index, VSR_IO_FRAME_STREAM_REQUEST,
@@ -5272,6 +5395,9 @@ static void test_send_random(uint64_t seed)
 
     printf("link: send walk seed %" PRIu64 "\n", seed);
     pair_open(&p, seed, 16, PAGE);
+    /* The walk includes both plain sends and zero-copy NOTIFs. */
+    p.a->io->options.zero_copy_bytes = 128;
+    p.b->io->options.zero_copy_bytes = 128;
     random = &world.random;
     walker_init(&ab, p.a, p.ra, p.rb, 2);
     walker_init(&ba, p.b, p.rb, p.ra, 1);
@@ -5471,6 +5597,7 @@ static void test_review_failed_send_closing(void)
     const struct vsr_io_link *out;
 
     pair_open(&p, 43, 4, PAGE);
+    p.a->io->options.zero_copy_bytes = 1;
     out = carrier_of(p.a, 2);
     world.reject_send = 1;
     CHECK(send_fresh(p.a, 0, 1, 16, 2) == VSR_OK);
@@ -5535,6 +5662,7 @@ static void test_review_link_wanted_retiring(void)
     check_linked(a, b);
     out = carrier_of(a, 2);
     memset(samples_next, 0, sizeof(samples_next));
+    a->io->options.zero_copy_bytes = 1;
     world.hold_notifs = true;
     CHECK(send_fresh(a, 0, 1, 16, 2) == VSR_OK);
     world_settle();
@@ -6007,12 +6135,14 @@ int main(int argc, char **argv)
     test_receive_pressure();
     test_receive_random(seed);
     test_send_flags();
+    test_send_short_flags();
     test_send_coalesce();
     test_send_short();
     test_send_pressure();
     test_send_loss();
     test_send_switch();
     test_send_reject();
+    test_send_fallback();
     test_stream();
     test_send_random(seed);
     test_review_own_node();

@@ -63,8 +63,10 @@ the caller.
 5. **Pinned until the kernel is done.** A source unit handed to the link
    (SENT), with its slab or the caller's buffers, is freed only once the
    link's `notified_offset` passes its frame, or once the link entry is
-   gone (an entry is freed only after its NOTIFs). An early end frees the
-   units the link never took at once, and a read in flight at its
+   gone (an entry is freed only after its records complete, NOTIFs
+   included). A plain send releases at its result; a zero-copy send
+   accepted by the executor releases at its NOTIF. An early end frees
+   the units the link never took at once, and a read in flight at its
    completion. The requester's request bytes stay pinned the same
    way until its END op. The source's copy stays in its receive slab until
    the SERVE completes.
@@ -312,9 +314,10 @@ therefore does not time out between its completion and that retry.
 - **Links** ([io/link.md](link.md)). The link module dials
   (`vsr_io_links_open_stream`), reports `vsr_io_streams_link_up` and
   `link_lost`, and hands each stream frame to `vsr_io_streams_frame` with
-  its slab. It calls `vsr_io_streams_sent` at every send result and NOTIF
-  of the link while it is established. The stream module sends through
-  `vsr_io_links_send_frame` and closes through `vsr_io_links_close`. A
+  its slab. An established link calls `vsr_io_streams_sent` at send release
+  and at a zero-copy result that does not close the link. The stream module
+  sends through `vsr_io_links_send_frame` and closes through
+  `vsr_io_links_close`. A
   stream link's frames share the link's one build
   (decisions/send-build-ring). A frame the stream module cannot take
   pauses the link's receive (decisions/paused-stream-receive).
@@ -377,7 +380,8 @@ At the source, an early end stops chunking (`aborted`):
   read that is the failed chunk's first byte, so the END frame of a read
   failure counts only the bytes sent.
 - The queued writes are marked chunked, so each still gets its WRITTEN.
-- SENT units wait for their NOTIF, or for the teardown of the link entry.
+- SENT units wait for `notified_offset` to pass their frame or for the
+  teardown of the link entry.
 
 What the caller may still call:
 

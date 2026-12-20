@@ -1,6 +1,6 @@
 # Simulation
 
-Covers: `include/vsr-sim.h`, `src/sim/sim.h`, `src/sim/world.c`, `src/sim/net.c`, `src/sim/disk.c`, `src/sim/exec.c`
+Covers: `include/vsr-sim.h`, `src/sim/sim.h`, `src/sim/world.c`, `src/sim/net.c`, `src/sim/exec.c`
 Contract: `include/vsr-sim.h` (executor and registrar accessor); `include/vsr-io.h` (records and registrar)
 Tests: `tests/unit/sim_world.c`, `tests/integration/executor_conformance.c`, `tests/integration/header.c`
 
@@ -52,8 +52,9 @@ crash and which invariants hold ([harnesses.md](harnesses.md)).
    early.
 6. **Ordered streams.** The bytes of one direction of a connection arrive
    in the order they were sent, and none is duplicated. Faults and delay
-   apply only between different nodes. A node's connections to itself are
-   immediate and fault-free.
+   apply only between different nodes. A node's segments to itself arrive
+   at the current clock without faults; zero-copy release still waits for
+   an ACK on same-node TCP.
 7. **Durability.** A crash takes a block back at most to its durable copy:
    the content that the last completed `FSYNC` captured, that an `O_DSYNC`
    or `O_SYNC` write wrote, or that an earlier crash kept. No `FSYNC` makes
@@ -114,7 +115,9 @@ checks the options:
 
 The clock faults, `stall_reset_ns`, `connect_timeout_ns` and
 `capacity_bytes` take any value. It seeds the generator, then boots the
-nodes in index order, each drawing its clock offset.
+nodes in index order, each drawing its clock offset. The world option
+`delayed_ack_ns` sets the TCP delayed-ACK interval; zero selects 40 ms,
+the Linux minimum. It is not a fault and takes no random draw.
 
 It allocates the world, the node table, the partition matrix and each
 node's root directory, and reports a failure of these as `-ENOMEM`. Every
@@ -228,8 +231,8 @@ Completion follows these rules:
 - A terminal completion verifies the record's ownership checksum
   (invariant 8). It posts the result unless `SKIP_SUCCESS` hides a
   success, drops the record's reference on its object, and frees the
-  record. A zero-copy send instead posts its result with `MORE` and stays
-  until its `NOTIF`.
+  record. A zero-copy send instead posts its result with `MORE`, drops
+  its socket reference, and keeps its source borrow until its `NOTIF`.
 - A multishot `ACCEPT` or `RECV` posts each result with `MORE`, and stays
   until a terminal completion.
 - In a chain, a record succeeds when its result is not negative and, for
@@ -349,8 +352,17 @@ the segments arriving at it.
   sends of one socket are served in submission order. A send of 0 bytes
   completes 0. An unknown flag or `BUFFER_SELECT` is `-EINVAL`, more than
   `INT32_MAX` bytes `-EINVAL`, an unconnected socket `-ENOTCONN`, and a
-  send after `SHUT_WR` `-EPIPE`. A zero-copy send's `NOTIF` is due when
-  its segment arrives, or at once when the segment is lost. A zero-copy
+  send after `SHUT_WR` `-EPIPE`. On TCP, a positive zero-copy result
+  with `MORE` reports acceptance. Its `NOTIF` is due `delayed_ack_ns` after
+  the last accepted byte arrives, or earlier on arrival at the sender of a
+  reverse segment sent on this connection after the peer received the bytes.
+  A reverse segment (including `FIN`) carries the latest arrival it
+  could ACK at transmission, cumulatively for that connection and
+  direction only. This needs no `RECV` and applies on same-node TCP too.
+  Earlier release supersedes the timer, which neither posts nor advances
+  time. Held bytes start no timer; discarding a direction on teardown
+  releases its surviving sender's borrows. Results with no accepted
+  bytes need no ACK: their `NOTIF` is due at the current clock. A zero-copy
   send on `AF_UNIX` completes `-EOPNOTSUPP` and still posts its `NOTIF`
   ([decisions/send-flag-rule](decisions/send-flag-rule.md)).
 - **Receive.** A `RECV` copies arrived bytes up to its buffer, and stops
@@ -370,8 +382,9 @@ the segments arriving at it.
 - **Close and crash.** When the last reference to a connected socket goes
   away, its end sends a `FIN`, discards its unread bytes and closes. Data
   that later reaches a closed end resets the connection. The last
-  reference to a listening socket resets its queued connections. A crash resets every connection of the node
-  and drops its listeners, whose queued connections are reset too.
+  reference to a listening socket resets its queued connections. A crash
+  resets the connections of the node's remaining sockets and drops its
+  listeners, whose queued connections reset too.
 - **Socket options.** `SO_KEEPALIVE`, and `TCP_NODELAY` on `AF_INET`, are
   stored as an `int` flag and change nothing; `TCP_NODELAY` on `AF_UNIX`
   is `-EOPNOTSUPP`. Another option is `-ENOPROTOOPT`. A `GETSOCKOPT` at a
@@ -416,117 +429,8 @@ meanwhile is held too. Healing the partition does not unstall it.
 
 ### Disk
 
-Each node's disk is a tree of directories and files under one root. A
-file is an inode, which outlives its last name while a descriptor holds it
-or a crash may still bring the name back, and an array of blocks of
-`block_bytes`. A block records:
-
-- its current bytes;
-- its durable copy, which is what a crash keeps;
-- the version of its last write, and the version its durable copy holds;
-- whether it was written since its last covering sync, and the last version
-  that a failed `FSYNC` lost.
-
-A block never written reads as zeros, as does a hole. The disk's used
-bytes count the allocated blocks of the files that have a name or an open
-descriptor. A removal that a crash undoes counts its blocks again, past
-`capacity_bytes` if need be.
-
-The disk also keeps the name changes that a crash may still undo, oldest
-first. `OPENAT`, `MKDIRAT`, `RENAMEAT` and `UNLINKAT` each add one when they
-create, move or remove a name.
-
-Paths resolve from the node root, or for a relative path from an open
-directory descriptor. They allow `.` and `..`; `..` of the root is the
-root. A component over 255 bytes is `-ENAMETOOLONG`, an empty path or a
-missing directory on the way `-ENOENT`, and a file on the way
-`-ENOTDIR`. A start descriptor that is not a directory is `-ENOTDIR`, a
-removed one `-ENOENT`, and `FIXED_FILE` on a path record `-EINVAL`.
-
-- `OPENAT` honours `O_CREAT`, `O_EXCL`, `O_TRUNC`, `O_DIRECTORY` and the
-  access mode, and keeps the other flags for the data records. A new file
-  takes the mode in the record's `length` (masked to `07777`). It opens a
-  directory read-only (else `-EISDIR`), and `O_TRUNC` truncates only with
-  write access. `O_CREAT` with `O_DIRECTORY` of a missing name is
-  `-EINVAL`.
-- `MKDIRAT` creates an empty directory with the mode in `length`; an
-  existing name is `-EEXIST`.
-- `RENAMEAT` takes no flags. It replaces a target of the same kind (a
-  directory only when it is empty, else `-ENOTEMPTY`), and refuses to
-  move a directory into its own subtree (`-EINVAL`). The root, `.` or
-  `..` on either side is `-EBUSY`, and renaming a name onto itself does
-  nothing.
-- `UNLINKAT` removes a file, or an empty directory with `AT_REMOVEDIR`;
-  the wrong kind is `-EISDIR` or `-ENOTDIR`, and another flag `-EINVAL`. A
-  removed directory that is still open stays until its last descriptor
-  closes.
-- `STATX` reports the type, mode, size (0 for a directory) and
-  `stx_blksize`, which is the block size. With `AT_EMPTY_PATH` and an
-  empty path it reports the descriptor itself. A null result buffer is
-  `-EFAULT`.
-- `GETDENTS` lists a directory's names as they are when its latency
-  elapses, without `.` and `..`
-  ([decisions/directory-listing](decisions/directory-listing.md)). A null
-  buffer is `-EFAULT`.
-
-A data record applies its effect when its latency elapses. The latency is
-drawn from `[latency_min_ns, latency_max_ns]`, or from the fsync range for
-`FSYNC`, so two records on one file may complete in either order. Path
-records wait the same latency, and of the faults meet only `error_ppm`.
-
-- **Checks at start.** A read on a write-only description, or a write on a
-  read-only one, is `-EBADF`. A data record on a directory is `-EISDIR`
-  and on a socket `-EINVAL`. A null buffer, or a `FIXED_BUFFER` one
-  outside its region, is `-EFAULT`; more than `INT32_MAX` bytes is
-  `-EINVAL`. With `O_DIRECT`, the offset and every length must be
-  multiples of the block size, else `-EINVAL`. The address is not
-  checked, as the kernel bounces it
-  ([decisions/executor-conformance-cases](decisions/executor-conformance-cases.md)).
-  `FSYNC` takes only `DATASYNC`, and is `-EINVAL` on a socket.
-  `FALLOCATE` of 0 bytes or with a mode is `-EINVAL`.
-- **Errors.** With `error_ppm`, drawn when the record completes, one of a
-  kind in `error_ops` completes `-EIO`, and changes nothing unless it is the
-  `FSYNC` of a file. 0 there stands for every kind but the path records. A
-  kind left out draws nothing.
-- **Hangs.** While `vsr_sim_disk_hang` holds a node's disk, the latency event
-  of each record waits on the node once it reaches the top of the queue. The
-  end of the hang puts them back with their due times and sequences, so those
-  already due complete at the current clock, in their order. Starts, and so
-  refusals, go on. `vsr_sim_disk_hang_ops` hangs only the kinds in its set,
-  as `error_ops` names them; `vsr_sim_disk_hang` is it with every kind or
-  none. A new set puts back the waiting events whose kind left it, as the end
-  of a hang does, and keeps the others waiting.
-- **Reads.** A read returns the bytes at completion time, short at the end
-  of the file. With `bitrot_ppm`, per block read, one byte of the returned
-  copy changes, and the result reports no error.
-- **Writes.** A write or `FALLOCATE` that needs new blocks past
-  `capacity_bytes`, or that `enospc_ppm` picks, is `-ENOSPC` and changes
-  nothing. A write marks its blocks written; with `O_DSYNC` or `O_SYNC`
-  they become durable at once. `FALLOCATE` allocates zeroed blocks, which
-  are not marked written, and extends the size.
-- **Sync.** `FSYNC`, with or without `DATASYNC`, copies the file's
-  unsynced blocks when it starts. It makes each copy durable when it
-  completes, unless the block's durable copy is already newer or the file
-  was truncated since. A write that completes after the `FSYNC` started is
-  not covered, even one submitted before it: only a `LINK` orders them.
-  `FSYNC` of a directory makes durable, when it completes, the name
-  changes in it that had completed when it started.
-- **Failed sync.** An `FSYNC` of a file that fails loses the versions it
-  copied, but for those durable by then: reads still return them, and no
-  `FSYNC` makes them durable. A later write gives the block a new version,
-  which is not lost. One of a directory that fails changes nothing.
-- **Crash, names.** Each name change at risk, oldest first, is kept with
-  `unsynced_keep_ppm` and becomes durable, or is undone. One that builds on
-  an undone change is undone without a draw
-  ([decisions/sim-crash-loses-names](decisions/sim-crash-loses-names.md)
-  says which do).
-- **Crash, blocks.** Then each block written since its last covering sync
-  survives with `unsynced_keep_ppm`, and becomes durable; otherwise, and
-  always without a draw when its last version is lost, it reverts to its
-  durable copy, or to zeros. The size is not rolled back, so
-  a torn append leaves zeros inside the file. A record whose latency had
-  not elapsed never reached the disk, and is lost whole. Inodes and
-  directories with no name left are freed.
+See [Simulated disks](sim-disk.md) for disk records, fault and crash
+behavior, and inspection.
 
 ### Crash and restart
 
@@ -534,8 +438,9 @@ records wait the same latency, and of the faults meet only `error_ppm`.
 
 1. emits the crash trace event, marks the node down and bumps its
    incarnation;
-2. resets the node's connections and drops its listeners, completing the
-   peers' parked records;
+2. resets the connections of the node's remaining sockets and drops its
+   listeners, completing the peers' parked records and making their
+   outstanding `NOTIF`s on those connections due at the current clock;
 3. verifies the source checksum of every record in flight and every
    provided buffer of its rings;
 4. drops its operations, completions, descriptors, slots, regions and
@@ -572,25 +477,7 @@ the owned part of a buffer that any ring holds, or the source of a record
 in flight. These checks are always on. They cost a pass over the bytes
 when a record is submitted and another when it completes.
 
-### Inspection and trace
-
-The inspection functions read a node's disk by path from its root, with no
-faults and no time, whether the node is up or crashed:
-
-- `vsr_sim_file_read` returns what a read would return now, unsynced
-  writes included.
-- `vsr_sim_file_read_durable` returns each block's durable copy, and zeros
-  where there is none, up to the current size. It says nothing of whether
-  the file's name is durable.
-- `vsr_sim_file_corrupt` inverts bytes in place, up to the file's size; a
-  range past it changes nothing. In a clean block the change is durable;
-  in a written block it is subject to the crash model, like the write. A
-  hole it touches gets a block, which counts as used bytes without the
-  capacity check.
-- Directory listings are in `strcmp` order of the names. An entry reports
-  a file's size, and 0 for a directory.
-
-They draw nothing from the generator.
+### Trace
 
 The trace hook receives a borrowed event for each submission, completion,
 delivery, drop, corruption, reset, bit rot, torn block at a crash, crash,
@@ -662,6 +549,9 @@ call back into the world.
   - the clock offset, timer jitter, waits and wake;
   - advance order, counts and the -1 return;
   - partitions;
+  - TCP zero-copy releases on delayed and piggybacked ACKs, with and
+    without a read; unrelated and already-transmitted reverse segments;
+    same-node TCP, partial sends, held bytes, teardown and stale timers;
   - the lifetime rules of `CLOSE` and of ring unregistration;
   - the crash model for blocks with `unsynced_keep_ppm` 0, 1000000 and
     between;
@@ -705,6 +595,9 @@ call back into the world.
   sockets are ordered byte streams. Reordering between connections comes
   from their independent delays. A node's traffic with itself meets no
   faults.
+- The delayed ACK is a timer after arrival, not a standalone packet with
+  its own faults or transit time. Two opposing sends already in flight
+  cannot ACK each other (open/opposing-zero-copy-ack-wait).
 - Nothing bounds `offset_max_ns`, so a node clock can reach
   `VSR_NO_DEADLINE`, which `now` must stay below
   (open/sim-clock-offset-unbounded).

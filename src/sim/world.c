@@ -434,7 +434,7 @@ static bool dispatch(struct vsr_sim *sim, const struct vsr_sim_event *event)
 }
 
 /* Whether dispatching the event would do anything. A cancelled op, a
- * superseded timer (TIMEOUT_UPDATE bumps the generation), a crashed node,
+ * superseded timer (TIMEOUT_UPDATE or a moved NOTIF), a crashed node,
  * a freed connection, or a segment that a partition stalled leave their
  * events in the heap; they are not pending work, nor is a record on a hung
  * disk, so advance must not move the clock to them
@@ -691,6 +691,9 @@ int vsr_sim_create(const struct vsr_sim_options *options, struct vsr_sim **out)
     sim->options = *options;
     if (sim->options.block_bytes == 0) {
         sim->options.block_bytes = 4096;
+    }
+    if (sim->options.delayed_ack_ns == 0) {
+        sim->options.delayed_ack_ns = UINT64_C(40000000);
     }
     sim->faults = options->faults;
     pcg_seed(&sim->random, options->seed, UINT64_C(0x5653522d53494d));

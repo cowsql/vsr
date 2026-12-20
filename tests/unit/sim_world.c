@@ -26,8 +26,8 @@
 /*
  * The simulated world (docs/design/sim.md): the clock
  * and its faults, advance ordering and its -1 return, reproducibility of a
- * fault-heavy scenario across two worlds with one seed, partitions, the
- * crash model at block granularity and over names
+ * fault-heavy scenario across two worlds with one seed, partitions, TCP
+ * zero-copy send release at ACKs, the crash model over blocks and names
  * (decisions/sim-crash-loses-names), the disk faults of one node and by kind,
  * hangs, failed flushes, directory operations, inspection, the
  * lifetime rules of decisions/executor-close-and-unregister (CLOSE never
@@ -193,10 +193,13 @@ static int32_t send_bytes(struct vsr_sim *sim, struct vsr_io_executor ex,
                           int fd, const void *bytes, uint32_t length)
 {
     struct vsr_io_sqe sqe = make_sqe(VSR_IO_SQE_SEND, fd, 0x54);
+    struct vsr_io_cqe cqe;
 
     sqe.addr = bytes;
     sqe.length = length;
-    return run(sim, ex, &sqe).result;
+    cqe = run(sim, ex, &sqe);
+    CHECK(cqe.user_data == sqe.user_data && cqe.flags == 0);
+    return cqe.result;
 }
 
 static int32_t recv_bytes(struct vsr_sim *sim, struct vsr_io_executor ex,
@@ -784,6 +787,277 @@ static void test_partitions(void)
  * (decisions/executor-close-and-unregister)
  * --------------------------------------------------------------------- */
 
+static void check_send_cqe(struct vsr_io_executor ex, uint64_t id,
+                           int32_t result, uint16_t flags)
+{
+    struct vsr_io_cqe cqe;
+
+    CHECK(reap(ex, &cqe, 1) == 1);
+    CHECK(cqe.user_data == id && cqe.result == result && cqe.flags == flags);
+}
+
+static void send_zero_copy(struct vsr_io_executor ex, int fd, const void *bytes,
+                           uint32_t length, int32_t result, uint64_t id)
+{
+    struct vsr_io_sqe sqe = make_sqe(VSR_IO_SQE_SEND, fd, id);
+
+    sqe.addr = bytes;
+    sqe.length = length;
+    sqe.op_flags = VSR_IO_SEND_ZERO_COPY;
+    submit(ex, &sqe, 1);
+    check_send_cqe(ex, id, result, VSR_IO_CQE_MORE);
+}
+
+static void no_cqe(struct vsr_io_executor ex)
+{
+    struct vsr_io_cqe cqe;
+
+    CHECK(reap(ex, &cqe, 1) == 0);
+}
+
+static void advance_to(struct vsr_sim *sim, uint64_t time)
+{
+    CHECK(vsr_sim_advance(sim) == 0);
+    CHECK(vsr_sim_now(sim) == time);
+    CHECK(vsr_sim_advance(sim) > 0);
+    CHECK(vsr_sim_now(sim) == time);
+}
+
+/* The send result precedes delivery. A read does not ACK, and split pieces
+ * of one SEND still release the borrow just once, after 40 ms. */
+static void test_delayed_ack(void)
+{
+    const struct vsr_sim_faults faults = {.network = {.delay_min_ns = MS,
+                                                      .delay_max_ns = MS,
+                                                      .split_ppm = 1000000}};
+    struct vsr_sim *sim = make_world(seed, 2, &faults);
+    struct vsr_io_executor tx = vsr_sim_executor(sim, 0);
+    struct vsr_io_executor rx = vsr_sim_executor(sim, 1);
+    unsigned char payload[] = "ab";
+    unsigned char received[2];
+    struct vsr_io_sqe chain[2];
+    int listener = listen_on(sim, rx, 1, PORT);
+    int client;
+    int server;
+    uint64_t at;
+
+    connect_pair(sim, tx, rx, listener, 1, &client, &server);
+    at = vsr_sim_now(sim);
+    chain[0] = make_sqe(VSR_IO_SQE_SEND, client, 1);
+    chain[0].addr = payload;
+    chain[0].length = 2;
+    chain[0].flags = VSR_IO_SQE_LINK;
+    chain[0].op_flags = VSR_IO_SEND_ZERO_COPY;
+    chain[1] = make_sqe(VSR_IO_SQE_NOP, -1, 2);
+    submit(tx, chain, 2);
+    check_send_cqe(tx, 1, 2, VSR_IO_CQE_MORE);
+    check_send_cqe(tx, 2, 0, 0); /* LINK follows the result, not the NOTIF. */
+    no_cqe(tx);
+    CHECK(vsr_sim_inflight(sim, 0) == 1);
+    advance_to(sim, at + MS);
+    CHECK(recv_bytes(sim, rx, server, received, 2) == 1);
+    CHECK(recv_bytes(sim, rx, server, received + 1, 1) == 1);
+    CHECK(memcmp(received, payload, 2) == 0);
+    no_cqe(tx);
+    CHECK(vsr_sim_inflight(sim, 0) == 1);
+    advance_to(sim, at + 41 * MS);
+    check_send_cqe(tx, 1, 0, VSR_IO_CQE_NOTIF);
+    CHECK(vsr_sim_inflight(sim, 0) == 0);
+    CHECK(vsr_sim_advance(sim) == -1);
+    no_cqe(tx);
+    vsr_sim_destroy(sim);
+}
+
+/* A plain reply carries a cumulative ACK, sampled when it is sent, not
+ * when it arrives. Neither older flight nor another connection can ACK. */
+static void test_piggyback_ack(void)
+{
+    const struct vsr_sim_faults faults = {
+        .network = {.delay_min_ns = MS, .delay_max_ns = MS}};
+    struct vsr_sim *sim = make_world(seed, 2, &faults);
+    struct vsr_io_executor tx = vsr_sim_executor(sim, 0);
+    struct vsr_io_executor rx = vsr_sim_executor(sim, 1);
+    int listener = listen_on(sim, rx, 1, PORT);
+    int client;
+    int server;
+    int other_client;
+    int other_server;
+    uint64_t at;
+    char bytes[2];
+
+    connect_pair(sim, tx, rx, listener, 1, &client, &server);
+    connect_pair(sim, tx, rx, listener, 1, &other_client, &other_server);
+    at = vsr_sim_now(sim);
+    send_zero_copy(tx, client, "a", 1, 1, 1);
+    send_zero_copy(tx, client, "b", 1, 1, 2);
+    CHECK(send_bytes(sim, rx, server, "x", 1) == 1);
+    advance_to(sim, at + MS);
+    no_cqe(tx);
+    CHECK(send_bytes(sim, rx, other_server, "y", 1) == 1);
+    /* This send arrives before the reply, but after it was sent. */
+    send_zero_copy(tx, client, "c", 1, 1, 3);
+    CHECK(send_bytes(sim, rx, server, "z", 1) == 1);
+    CHECK(recv_bytes(sim, rx, server, bytes, 2) == 2);
+    CHECK(memcmp(bytes, "ab", 2) == 0);
+    advance_to(sim, at + 2 * MS);
+    check_send_cqe(tx, 1, 0, VSR_IO_CQE_NOTIF);
+    check_send_cqe(tx, 2, 0, VSR_IO_CQE_NOTIF);
+    no_cqe(tx);
+    CHECK(vsr_sim_inflight(sim, 0) == 1);
+    advance_to(sim, at + 42 * MS); /* The superseded +41 ms timers are dead. */
+    check_send_cqe(tx, 3, 0, VSR_IO_CQE_NOTIF);
+    CHECK(vsr_sim_advance(sim) == -1);
+    no_cqe(tx);
+
+    /* Reverse traffic on the other connection alone cannot release a send. */
+    at = vsr_sim_now(sim);
+    send_zero_copy(tx, client, "d", 1, 1, 4);
+    advance_to(sim, at + MS);
+    CHECK(send_bytes(sim, rx, other_server, "w", 1) == 1);
+    advance_to(sim, at + 2 * MS);
+    no_cqe(tx);
+    advance_to(sim, at + 41 * MS);
+    check_send_cqe(tx, 4, 0, VSR_IO_CQE_NOTIF);
+    CHECK(vsr_sim_advance(sim) == -1);
+    vsr_sim_destroy(sim);
+}
+
+/* Two opposing TCP sends posted before either arrives cannot piggyback
+ * on one another, even on loopback. A short send only needs to deliver its
+ * accepted prefix, but the fixed source stays busy until its NOTIF. */
+static void test_loopback_ack(void)
+{
+    const struct vsr_sim_options options = {
+        .seed = seed, .nodes = 1, .delayed_ack_ns = 7 * MS};
+    static unsigned char payload[512u * 1024u];
+    const struct vsr_io_region region = {payload, sizeof(payload)};
+    struct vsr_sim *sim;
+    struct vsr_io_executor ex;
+    struct vsr_io_sqe sqe;
+    struct vsr_io_cqe cqe;
+    int listener;
+    int tx;
+    int rx;
+    uint64_t at;
+
+    CHECK(vsr_sim_create(&options, &sim) == 0);
+    ex = vsr_sim_executor(sim, 0);
+    listener = listen_on(sim, ex, 0, PORT);
+    connect_pair(sim, ex, ex, listener, 0, &tx, &rx);
+    at = vsr_sim_now(sim);
+    /* Neither the empty send nor a send on an unconnected socket waits. */
+    send_zero_copy(ex, tx, NULL, 0, 0, 1);
+    send_zero_copy(ex, listener, "a", 1, -ENOTCONN, 2);
+    CHECK(vsr_sim_advance(sim) == 2 && vsr_sim_now(sim) == at);
+    check_send_cqe(ex, 1, 0, VSR_IO_CQE_NOTIF);
+    check_send_cqe(ex, 2, 0, VSR_IO_CQE_NOTIF);
+
+    CHECK(ex.ops->register_buffers(ex.ctx, 1) == 0);
+    CHECK(ex.ops->update_buffer(ex.ctx, 0, &region) == 0);
+    sqe = make_sqe(VSR_IO_SQE_SEND, tx, 3);
+    sqe.addr = payload;
+    sqe.length = sizeof(payload);
+    sqe.flags = VSR_IO_SQE_FIXED_BUFFER;
+    sqe.op_flags = VSR_IO_SEND_ZERO_COPY;
+    submit(ex, &sqe, 1);
+    CHECK(reap(ex, &cqe, 1) == 1);
+    CHECK(cqe.user_data == 3 && cqe.flags == VSR_IO_CQE_MORE);
+    CHECK(cqe.result > 0 && (size_t)cqe.result < sizeof(payload));
+    send_zero_copy(ex, rx, payload, 65536, 65536, 4);
+    CHECK(vsr_sim_advance(sim) > 0 && vsr_sim_now(sim) == at);
+    no_cqe(ex); /* Both delivered without a RECV, neither has ACKed. */
+    CHECK(vsr_sim_inflight(sim, 0) == 2);
+    CHECK(ex.ops->update_buffer(ex.ctx, 0, NULL) == -EBUSY);
+    advance_to(sim, at + 7 * MS);
+    check_send_cqe(ex, 3, 0, VSR_IO_CQE_NOTIF);
+    check_send_cqe(ex, 4, 0, VSR_IO_CQE_NOTIF);
+    CHECK(ex.ops->update_buffer(ex.ctx, 0, NULL) == 0);
+    CHECK(vsr_sim_inflight(sim, 0) == 0);
+    CHECK(vsr_sim_advance(sim) == -1);
+    no_cqe(ex);
+
+    /* A reply can ACK at the same clock, so long as it was sent after
+     * delivery. The two directions share one node, not an ACK mark. */
+    CHECK(recv_bytes(sim, ex, rx, payload, 2) == 2);
+    at = vsr_sim_now(sim);
+    send_zero_copy(ex, tx, "a", 1, 1, 5);
+    send_zero_copy(ex, rx, "b", 1, 1, 6);
+    CHECK(vsr_sim_advance(sim) > 0 && vsr_sim_now(sim) == at);
+    CHECK(send_bytes(sim, ex, tx, "c", 1) == 1);
+    CHECK(vsr_sim_advance(sim) > 0 && vsr_sim_now(sim) == at);
+    check_send_cqe(ex, 6, 0, VSR_IO_CQE_NOTIF);
+    no_cqe(ex);
+    advance_to(sim, at + 7 * MS);
+    check_send_cqe(ex, 5, 0, VSR_IO_CQE_NOTIF);
+    CHECK(vsr_sim_advance(sim) == -1);
+    vsr_sim_destroy(sim);
+}
+
+/* A held segment never starts an ACK timer. Discard paths release at the
+ * point of teardown, even if an ACK timer had already been armed. */
+static void test_discarded_sends(void)
+{
+    enum { PARTITION, DROP, RESET, SEND_RESET, CLOSE, CRASH };
+
+    for (int kind = PARTITION; kind <= CRASH; ++kind) {
+        struct vsr_sim_faults faults = {.network = {.delay_min_ns = MS,
+                                                    .delay_max_ns = MS,
+                                                    .stall_reset_ns = 70 * MS}};
+        struct vsr_sim *sim = make_world(seed, 2, &faults);
+        struct vsr_io_executor tx = vsr_sim_executor(sim, 0);
+        struct vsr_io_executor rx = vsr_sim_executor(sim, 1);
+        int listener = listen_on(sim, rx, 1, PORT);
+        int client;
+        int server;
+        uint64_t at;
+
+        connect_pair(sim, tx, rx, listener, 1, &client, &server);
+        at = vsr_sim_now(sim);
+        faults.network.drop_ppm = kind == DROP ? 1000000 : 0;
+        faults.network.reset_ppm = kind == SEND_RESET ? 1000000 : 0;
+        vsr_sim_set_faults(sim, &faults);
+        send_zero_copy(tx, client, "a", 1, 1, 1);
+        no_cqe(tx);
+        if (kind == PARTITION || kind == DROP) {
+            if (kind == PARTITION) {
+                vsr_sim_partition(sim, 0, 1, 1);
+                vsr_sim_partition(sim, 0, 1, 0); /* Still stalled. */
+            }
+            advance_to(sim, at + 70 * MS);
+        } else {
+            if (kind == RESET || kind == CRASH) {
+                if (kind == CRASH) {
+                    send_zero_copy(rx, server, "b", 1, 1, 2);
+                }
+                advance_to(sim, at + MS);
+                no_cqe(tx);
+                if (kind == RESET) {
+                    vsr_sim_reset(sim, 0, 1);
+                } else {
+                    no_cqe(rx);
+                    vsr_sim_crash(sim, 1);
+                    CHECK(vsr_sim_inflight(sim, 1) == 0);
+                    rx = vsr_sim_restart(sim, 1);
+                    CHECK(rx.ops != NULL);
+                }
+            } else if (kind == CLOSE) {
+                CHECK(close_fd(sim, rx, server) == 0);
+            }
+            at = vsr_sim_now(sim);
+            CHECK(vsr_sim_advance(sim) > 0 && vsr_sim_now(sim) == at);
+        }
+        check_send_cqe(tx, 1, 0, VSR_IO_CQE_NOTIF);
+        CHECK(vsr_sim_inflight(sim, 0) == 0);
+        if (kind == CLOSE) {
+            advance_to(sim, at + MS); /* Only the FIN is left to arrive. */
+        }
+        CHECK(vsr_sim_advance(sim) == -1);
+        no_cqe(tx);
+        no_cqe(rx);
+        vsr_sim_destroy(sim);
+    }
+}
+
 static _Alignas(4096) unsigned char ring_memory[4096];
 
 static void test_close_holds(void)
@@ -985,7 +1259,7 @@ static void test_close_holds(void)
         CHECK(ex1.ops->buffer_ring(ex1.ctx, 1, 0, 0, NULL) == 0);
     }
 
-    /* Zero-copy send: result with MORE, then NOTIF once delivered. */
+    /* Zero-copy send: result with MORE, then NOTIF once ACKed. */
     {
         static unsigned char payload[100];
 
@@ -3372,8 +3646,9 @@ static void body_zero_copy_changed(void)
     submit(c, &sqe, 1);
     cqe = wait_one(sim, c);
     CHECK(cqe.result == 64 && cqe.flags == VSR_IO_CQE_MORE);
+    advance_to(sim, vsr_sim_now(sim) + 5 * MS); /* Delivered but not ACKed. */
     abort_buffer[1] ^= 1;
-    (void)wait_one(sim, c);
+    (void)settle(sim);
 }
 
 /* A provided buffer changes while the kernel owns it: caught at
@@ -3603,12 +3878,29 @@ static void test_contract_details(void)
     CHECK(vsr_sim_inflight(sim, 0) == 0);
     /* A zero-copy send that fails later still posts both, result first. */
     sqes[0].op_flags = VSR_IO_SEND_ZERO_COPY;
-    sqes[0].fd = listener; /* Node 0 has no such socket: -EBADF at start. */
+    sqes[0].fd = listener; /* This socket listens, but is not connected. */
     submit(ex1, sqes, 1);
     (void)settle(sim);
     CHECK(reap(ex1, cqes, 2) == 2);
     CHECK(cqes[0].result == -ENOTCONN && cqes[0].flags == VSR_IO_CQE_MORE);
     CHECK(cqes[1].result == 0 && cqes[1].flags == VSR_IO_CQE_NOTIF);
+
+    /* The AF_UNIX refusal also needs no ACK or virtual time. The shared
+     * executor conformance test checks the refusal on a connected socket. */
+    sqes[1] = make_sqe(VSR_IO_SQE_SOCKET, -1, 0xA0);
+    sqes[1].length = AF_UNIX;
+    sqes[1].op_flags = SOCK_STREAM;
+    fd = run(sim, ex1, &sqes[1]).result;
+    CHECK(fd >= 0);
+    send_zero_copy(ex1, fd, "a", 1, -EOPNOTSUPP, 0xA0);
+    {
+        uint64_t at = vsr_sim_now(sim);
+
+        CHECK(vsr_sim_advance(sim) == 1 && vsr_sim_now(sim) == at);
+    }
+    check_send_cqe(ex1, 0xA0, 0, VSR_IO_CQE_NOTIF);
+    no_cqe(ex1);
+    CHECK(close_fd(sim, ex1, fd) == 0);
 
     /* user_data UINT64_MAX is reserved: the batch is refused whole. */
     sqes[0] = make_sqe(VSR_IO_SQE_NOP, -1, 0xA1);
@@ -3726,6 +4018,10 @@ int main(int argc, char **argv)
     test_clock();
     test_advance();
     test_partitions();
+    test_delayed_ack();
+    test_piggyback_ack();
+    test_loopback_ack();
+    test_discarded_sends();
     test_close_holds();
     test_crash_model();
     test_crash_names();

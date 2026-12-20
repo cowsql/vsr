@@ -142,18 +142,15 @@ slabs would change no contract (open/codec-multi-slab-frames).
 - One kernel send is in flight per link, because two sends on one socket
   may complete out of order. Up to `VSR_IO_LINK_SENDS` (4) sends of a link
   may await their NOTIF.
-- The flag rule is exact (decisions/send-flag-rule). A send whose vectors
-  all lie in the pool (frame headers, received bytes, caller bytes in
-  taken slabs) goes `SEND_ZERO_COPY | VECTORED` with `FIXED_BUFFER` on the
-  pool's region. A send with any vector outside the pool (the tail ring,
-  the core arena, caller memory) goes zero-copy without `FIXED_BUFFER`,
-  which pins the pages per send, when its bytes reach `zero_copy_bytes`,
-  and as a plain vectored SEND below. A socket that refuses zero copy
-  (`-EOPNOTSUPP`, as on `AF_UNIX`) gets plain sends from then on.
+- The total vector bytes, headers included, select zero-copy under
+  decisions/send-flag-rule. Plain sends use no fixed buffer; zero-copy
+  sends use `FIXED_BUFFER` only when all their vectors lie in the pool.
+  A socket that refuses zero-copy (`-EOPNOTSUPP`, as on `AF_UNIX`) gets
+  plain sends from then on, including the retry of the refused bytes.
 - An application whose request bodies are hot, such as a database
-  submitting its own pages, places them in slabs it takes with
-  `vsr_io_slab_acquire`, so the primary's hottest send is a fixed-buffer
-  one (decisions/send-memory-and-lent-slabs).
+  submitting its own pages, can place them in slabs it takes with
+  `vsr_io_slab_acquire`, avoiding per-send pins when a send is large
+  enough for zero-copy (decisions/send-memory-and-lent-slabs).
 - A SEND waits in the queue while its node is being dialed or
   handshaken. A full queue completes the oldest message not yet on the
   wire with RETRY, or the new one when every queued message is on the wire
