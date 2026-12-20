@@ -606,7 +606,8 @@ TESTS = $(check_PROGRAMS)
 
 # Keep the public signatures and descriptor layouts checked independently.
 check_LIBRARIES = tests/integration/libheader.a
-tests_integration_libheader_a_SOURCES = tests/integration/header.c
+tests_integration_libheader_a_SOURCES = tests/integration/header.c \
+  tests/integration/header_ring_system.c tests/integration/header_ring_liburing.c
 
 if FUZZING
 noinst_PROGRAMS = tests/fuzzy/checked tests/fuzzy/validation tests/fuzzy/cluster_fuzz \

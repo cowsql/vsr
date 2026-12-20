@@ -241,32 +241,47 @@ static int ring_enter(const struct vsr_io_uring_ring *ring, uint32_t to_submit,
     return rc < 0 ? -errno : (int)rc;
 }
 
-/* io_uring_register, through the registered ring index once there is one
- * (IORING_FEAT_REG_REG_RING, required). */
+static int register_at(int fd, unsigned opcode, const void *arg,
+                       unsigned nr_args)
+{
+    long rc = syscall(__NR_io_uring_register, (unsigned long)fd,
+                      (unsigned long)opcode, arg, (unsigned long)nr_args);
+
+    return rc < 0 ? -errno : (int)rc;
+}
+
+/* The owning driver uses the registered ring index once there is one. */
 static int ring_register(const struct vsr_io_uring_ring *ring, unsigned opcode,
                          const void *arg, unsigned nr_args)
 {
-    long rc;
-
     if (ring->enter_flags & IORING_ENTER_REGISTERED_RING) {
         opcode |= (unsigned)IORING_REGISTER_USE_REGISTERED_RING;
     }
-    rc = syscall(__NR_io_uring_register, (unsigned long)ring->enter_fd,
-                 (unsigned long)opcode, arg, (unsigned long)nr_args);
-    return rc < 0 ? -errno : (int)rc;
+    return register_at(ring->enter_fd, opcode, arg, nr_args);
+}
+
+static int kit_register(const struct vsr_io_ring *kit, unsigned opcode,
+                        const void *arg, unsigned nr_args)
+{
+    return register_at(kit->register_fd, opcode | kit->register_flags, arg,
+                       nr_args);
 }
 
 /* ------------------------------------------------------------------------
  * Layout
  * --------------------------------------------------------------------- */
 
-struct uring_plan {
+struct table_plan {
     size_t buffers;
     size_t groups;
     size_t directs;
     size_t timespecs;
     size_t msghdrs;
     size_t total;
+};
+
+struct uring_plan {
+    struct table_plan tables;
     size_t page;
     uint32_t sq_ring;
     uint32_t cq_ring;
@@ -329,44 +344,127 @@ static unsigned setup_flags(const struct vsr_io_uring_options *options)
     return flags;
 }
 
-static int plan(const struct vsr_io_uring_options *options,
-                struct uring_plan *out)
+static bool counts_fit(uint32_t sq_entries, uint32_t cq_entries,
+                       uint32_t file_slots, uint32_t buffer_regions)
 {
-    size_t offset;
+    return sq_entries <= MAX_SQ_ENTRIES && cq_entries <= MAX_CQ_ENTRIES &&
+           file_slots <= MAX_FILE_SLOTS && buffer_regions <= MAX_BUFFER_REGIONS;
+}
 
-    if (options == NULL || options->reserved != 0 || options->sq_entries == 0 ||
-        options->cq_entries < 2 * (uint64_t)options->sq_entries) {
-        return VSR_EINVAL;
-    }
-    if (options->sq_entries > MAX_SQ_ENTRIES ||
-        options->cq_entries > MAX_CQ_ENTRIES ||
-        options->file_slots > MAX_FILE_SLOTS ||
-        options->buffer_regions > MAX_BUFFER_REGIONS) {
-        return VSR_ELIMIT;
-    }
-    memset(out, 0, sizeof(*out));
-    out->page = page_size();
-    out->setup = setup_flags(options);
-    out->sq_ring = round_pow2(options->sq_entries);
-    out->cq_ring = round_pow2(options->cq_entries);
-
-    offset = sizeof(struct vsr_io_uring);
-    if (!reserve(&offset, options->buffer_regions,
-                 sizeof(struct vsr_io_uring_region),
+static int plan_tables(size_t offset, uint32_t sq_entries, uint32_t cq_entries,
+                       uint32_t buffer_regions, struct table_plan *out)
+{
+    if (!reserve(&offset, buffer_regions, sizeof(struct vsr_io_uring_region),
                  alignof(struct vsr_io_uring_region), &out->buffers) ||
         !reserve(&offset, VSR_IO_URING_GROUPS,
                  sizeof(struct vsr_io_uring_group),
                  alignof(struct vsr_io_uring_group), &out->groups) ||
-        !reserve(&offset, options->cq_entries,
-                 sizeof(struct vsr_io_uring_direct),
+        !reserve(&offset, cq_entries, sizeof(struct vsr_io_uring_direct),
                  alignof(struct vsr_io_uring_direct), &out->directs) ||
-        !reserve(&offset, out->sq_ring, sizeof(struct __kernel_timespec),
+        !reserve(&offset, sq_entries, sizeof(struct __kernel_timespec),
                  alignof(struct __kernel_timespec), &out->timespecs) ||
-        !reserve(&offset, out->sq_ring, sizeof(struct msghdr),
+        !reserve(&offset, sq_entries, sizeof(struct msghdr),
                  alignof(struct msghdr), &out->msghdrs)) {
         return VSR_ELIMIT;
     }
     out->total = offset;
+    return VSR_OK;
+}
+
+/* Both initializers supply zeroed storage; -1 marks an unused DIRECT slot. */
+static void bind_tables(struct vsr_io_ring *kit, unsigned char *base,
+                        const struct table_plan *tables, uint32_t sq_entries,
+                        uint32_t cq_entries)
+{
+    kit->buffers = (void *)(base + tables->buffers);
+    kit->groups = (void *)(base + tables->groups);
+    kit->directs = (void *)(base + tables->directs);
+    kit->directs_capacity = cq_entries;
+    for (uint32_t i = 0; i < cq_entries; ++i) {
+        kit->directs[i].slot = -1;
+    }
+    kit->timespecs = (void *)(base + tables->timespecs);
+    kit->msghdrs = (void *)(base + tables->msghdrs);
+    kit->sq_entries = sq_entries;
+}
+
+static int plan(const struct vsr_io_uring_options *options,
+                struct uring_plan *out)
+{
+    if (options == NULL || options->reserved != 0 || options->sq_entries == 0 ||
+        options->cq_entries < 2 * (uint64_t)options->sq_entries) {
+        return VSR_EINVAL;
+    }
+    if (!counts_fit(options->sq_entries, options->cq_entries,
+                    options->file_slots, options->buffer_regions)) {
+        return VSR_ELIMIT;
+    }
+    out->page = page_size();
+    out->setup = setup_flags(options);
+    out->sq_ring = round_pow2(options->sq_entries);
+    out->cq_ring = round_pow2(options->cq_entries);
+    return plan_tables(sizeof(struct vsr_io_uring), out->sq_ring,
+                       options->cq_entries, options->buffer_regions,
+                       &out->tables);
+}
+
+static int plan_kit(const struct vsr_io_ring_options *options,
+                    struct table_plan *out)
+{
+    if (options == NULL || options->sq_entries == 0 ||
+        options->cq_entries == 0) {
+        return VSR_EINVAL;
+    }
+    if (!counts_fit(options->sq_entries, options->cq_entries,
+                    options->file_slots, options->buffer_regions)) {
+        return VSR_ELIMIT;
+    }
+    return plan_tables(sizeof(struct vsr_io_ring), options->sq_entries,
+                       options->cq_entries, options->buffer_regions, out);
+}
+
+int vsr_io_ring_layout(const struct vsr_io_ring_options *options,
+                       struct vsr_io_need *need)
+{
+    struct table_plan tables;
+    int rc;
+
+    if (need == NULL) {
+        return VSR_EINVAL;
+    }
+    rc = plan_kit(options, &tables);
+    if (rc != VSR_OK) {
+        return rc;
+    }
+    need->size = tables.total;
+    need->alignment = alignof(max_align_t);
+    return VSR_OK;
+}
+
+int vsr_io_ring_init(void *memory, size_t size,
+                     const struct vsr_io_ring_options *options,
+                     struct vsr_io_ring **out)
+{
+    struct table_plan tables;
+    struct vsr_io_ring *kit = memory;
+    int rc = plan_kit(options, &tables);
+
+    if (rc != VSR_OK) {
+        return rc;
+    }
+    if (kit == NULL || out == NULL || options->ring_fd < 0 ||
+        options->sqes == NULL ||
+        (uintptr_t)options->sqes % alignof(struct io_uring_sqe) != 0 ||
+        (uintptr_t)kit % alignof(max_align_t) != 0 || size < tables.total) {
+        return VSR_EINVAL;
+    }
+    memset(memory, 0, tables.total);
+    kit->register_fd = options->ring_fd;
+    kit->sqes = options->sqes;
+    kit->files_registered = options->file_slots;
+    kit->buffers_registered = options->buffer_regions;
+    bind_tables(kit, memory, &tables, options->sq_entries, options->cq_entries);
+    *out = kit;
     return VSR_OK;
 }
 
@@ -383,7 +481,7 @@ int vsr_io_uring_layout(const struct vsr_io_uring_options *options,
     if (rc != VSR_OK) {
         return rc;
     }
-    need->size = layout.total;
+    need->size = layout.tables.total;
     need->alignment = layout.page;
     return VSR_OK;
 }
@@ -392,17 +490,17 @@ int vsr_io_uring_layout(const struct vsr_io_uring_options *options,
  * Record -> SQE
  * --------------------------------------------------------------------- */
 
-static bool region_contains(const struct vsr_io_uring *uring, uint16_t index,
+static bool region_contains(const struct vsr_io_ring *kit, uint16_t index,
                             const void *addr, size_t length)
 {
     const struct vsr_io_uring_region *region;
     uintptr_t at = (uintptr_t)addr;
     uintptr_t base;
 
-    if (index >= uring->buffers_registered || uring->buffers == NULL) {
+    if (index >= kit->buffers_registered || kit->buffers == NULL) {
         return false;
     }
-    region = &uring->buffers[index];
+    region = &kit->buffers[index];
     if (region->base == NULL) {
         return false;
     }
@@ -413,16 +511,16 @@ static bool region_contains(const struct vsr_io_uring *uring, uint16_t index,
     return length <= region->size - (size_t)(at - base);
 }
 
-static int check_region(const struct vsr_io_uring *uring,
+static int check_region(const struct vsr_io_ring *kit,
                         const struct vsr_io_sqe *record)
 {
-    return region_contains(uring, record->buffer_index, record->addr,
+    return region_contains(kit, record->buffer_index, record->addr,
                            record->length)
                ? 0
                : -EFAULT;
 }
 
-static int check_vectors(const struct vsr_io_uring *uring,
+static int check_vectors(const struct vsr_io_ring *kit,
                          const struct vsr_io_sqe *record)
 {
     const struct vsr_io_vec *vecs = record->addr;
@@ -434,7 +532,7 @@ static int check_vectors(const struct vsr_io_uring *uring,
         return -EFAULT;
     }
     for (uint32_t i = 0; i < record->length; ++i) {
-        if (!region_contains(uring, record->buffer_index, vecs[i].base,
+        if (!region_contains(kit, record->buffer_index, vecs[i].base,
                              vecs[i].length)) {
             return -EFAULT;
         }
@@ -444,51 +542,50 @@ static int check_vectors(const struct vsr_io_uring *uring,
 
 /* The ring index of `sqe`, or 0 when it lies outside the SQE array (the
  * unit test translates into its own memory). */
-static uint32_t slot_of(const struct vsr_io_uring *uring,
+static uint32_t slot_of(const struct vsr_io_ring *kit,
                         const struct io_uring_sqe *sqe)
 {
-    if (uring->ring.sqes != NULL) {
-        uintptr_t base = (uintptr_t)uring->ring.sqes;
+    if (kit->sqes != NULL) {
+        uintptr_t base = (uintptr_t)kit->sqes;
         uintptr_t at = (uintptr_t)sqe;
 
         if (at >= base &&
-            at - base < (uintptr_t)uring->table_entries * sizeof(*sqe)) {
+            at - base < (uintptr_t)kit->sq_entries * sizeof(*sqe)) {
             return (uint32_t)((at - base) / sizeof(*sqe));
         }
     }
     return 0;
 }
 
-static struct __kernel_timespec *timespec_for(struct vsr_io_uring *uring,
+static struct __kernel_timespec *timespec_for(struct vsr_io_ring *kit,
                                               const struct io_uring_sqe *sqe)
 {
-    if (uring->timespecs == NULL || uring->table_entries == 0) {
+    if (kit->timespecs == NULL || kit->sq_entries == 0) {
         return NULL;
     }
-    return &uring->timespecs[slot_of(uring, sqe)];
+    return &kit->timespecs[slot_of(kit, sqe)];
 }
 
-static struct msghdr *msghdr_for(struct vsr_io_uring *uring,
+static struct msghdr *msghdr_for(struct vsr_io_ring *kit,
                                  const struct io_uring_sqe *sqe)
 {
-    if (uring->msghdrs == NULL || uring->table_entries == 0) {
+    if (kit->msghdrs == NULL || kit->sq_entries == 0) {
         return NULL;
     }
-    return &uring->msghdrs[slot_of(uring, sqe)];
+    return &kit->msghdrs[slot_of(kit, sqe)];
 }
 
-static int remember_direct(struct vsr_io_uring *uring, uint64_t user_data,
+static int remember_direct(struct vsr_io_ring *kit, uint64_t user_data,
                            int32_t slot)
 {
-    if (uring->directs == NULL ||
-        uring->directs_count >= uring->directs_capacity) {
+    if (kit->directs == NULL || kit->directs_count >= kit->directs_capacity) {
         return -EAGAIN;
     }
-    for (uint32_t i = 0; i < uring->directs_capacity; ++i) {
-        if (uring->directs[i].slot < 0) {
-            uring->directs[i].user_data = user_data;
-            uring->directs[i].slot = slot;
-            uring->directs_count++;
+    for (uint32_t i = 0; i < kit->directs_capacity; ++i) {
+        if (kit->directs[i].slot < 0) {
+            kit->directs[i].user_data = user_data;
+            kit->directs[i].slot = slot;
+            kit->directs_count++;
             return 0;
         }
     }
@@ -540,7 +637,7 @@ static void fill_direct(struct io_uring_sqe *sqe, unsigned slot)
     sqe->file_index = slot == IORING_FILE_INDEX_ALLOC ? slot : slot + 1;
 }
 
-static int translate_recv(const struct vsr_io_uring *uring,
+static int translate_recv(const struct vsr_io_ring *kit,
                           const struct vsr_io_sqe *record,
                           struct io_uring_sqe *sqe, unsigned *sqe_flags)
 {
@@ -566,7 +663,7 @@ static int translate_recv(const struct vsr_io_uring *uring,
         fill(sqe, IORING_OP_RECV, record->fd, NULL, record->length, 0);
     } else {
         if (record->flags & VSR_IO_SQE_FIXED_BUFFER) {
-            int rc = check_region(uring, record);
+            int rc = check_region(kit, record);
 
             if (rc != 0) {
                 return rc;
@@ -589,7 +686,7 @@ static int translate_recv(const struct vsr_io_uring *uring,
     return 0;
 }
 
-static int translate_send(struct vsr_io_uring *uring,
+static int translate_send(struct vsr_io_ring *kit,
                           const struct vsr_io_sqe *record,
                           struct io_uring_sqe *sqe)
 {
@@ -618,7 +715,7 @@ static int translate_send(struct vsr_io_uring *uring,
             /* SENDMSG_ZC over a registered region: the msghdr names the
              * vectors and lives in the per-slot table
              * (decisions/io-uring-baseline). */
-            struct msghdr *msg = msghdr_for(uring, sqe);
+            struct msghdr *msg = msghdr_for(kit, sqe);
 
             if (msg == NULL) {
                 return -EINVAL;
@@ -644,8 +741,8 @@ static int translate_send(struct vsr_io_uring *uring,
         return 0;
     }
     if (fixed) {
-        int rc = vectored ? check_vectors(uring, record)
-                          : check_region(uring, record);
+        int rc =
+            vectored ? check_vectors(kit, record) : check_region(kit, record);
 
         if (rc != 0) {
             return rc;
@@ -659,11 +756,11 @@ static int translate_send(struct vsr_io_uring *uring,
     return 0;
 }
 
-static int translate_timeout(struct vsr_io_uring *uring,
+static int translate_timeout(struct vsr_io_ring *kit,
                              const struct vsr_io_sqe *record,
                              struct io_uring_sqe *sqe)
 {
-    struct __kernel_timespec *ts = timespec_for(uring, sqe);
+    struct __kernel_timespec *ts = timespec_for(kit, sqe);
     uint32_t flags = 0;
 
     if ((record->op_flags & ~(uint32_t)VSR_IO_TIMEOUT_ABSOLUTE) != 0 ||
@@ -786,7 +883,7 @@ static int translate_sockopt(const struct vsr_io_sqe *record,
     return 0;
 }
 
-int vsr_io_uring_translate(struct vsr_io_uring *uring,
+int vsr_io_uring_translate(struct vsr_io_ring *kit,
                            const struct vsr_io_sqe *record,
                            struct io_uring_sqe *sqe)
 {
@@ -835,7 +932,7 @@ int vsr_io_uring_translate(struct vsr_io_uring *uring,
         bool read = record->opcode == VSR_IO_SQE_READ;
 
         if (fixed) {
-            rc = check_region(uring, record);
+            rc = check_region(kit, record);
             if (rc == 0) {
                 fill(sqe, read ? IORING_OP_READ_FIXED : IORING_OP_WRITE_FIXED,
                      record->fd, record->addr, record->length, record->offset);
@@ -854,7 +951,7 @@ int vsr_io_uring_translate(struct vsr_io_uring *uring,
         if (record->length > MAX_VECTORS) {
             rc = -EINVAL;
         } else if (fixed) {
-            rc = check_vectors(uring, record);
+            rc = check_vectors(kit, record);
             if (rc == 0) {
                 fill(sqe, read ? IORING_OP_READV_FIXED : IORING_OP_WRITEV_FIXED,
                      record->fd, record->addr, record->length, record->offset);
@@ -949,10 +1046,10 @@ int vsr_io_uring_translate(struct vsr_io_uring *uring,
         rc = translate_accept(record, sqe, direct, slot);
         break;
     case VSR_IO_SQE_RECV:
-        rc = translate_recv(uring, record, sqe, &sqe_flags);
+        rc = translate_recv(kit, record, sqe, &sqe_flags);
         break;
     case VSR_IO_SQE_SEND:
-        rc = translate_send(uring, record, sqe);
+        rc = translate_send(kit, record, sqe);
         break;
     case VSR_IO_SQE_SHUTDOWN:
         if (record->length > INT_MAX) {
@@ -967,7 +1064,7 @@ int vsr_io_uring_translate(struct vsr_io_uring *uring,
         break;
     case VSR_IO_SQE_TIMEOUT:
     case VSR_IO_SQE_TIMEOUT_UPDATE:
-        rc = translate_timeout(uring, record, sqe);
+        rc = translate_timeout(kit, record, sqe);
         break;
     case VSR_IO_SQE_CANCEL:
         rc = translate_cancel(record, sqe);
@@ -983,7 +1080,7 @@ int vsr_io_uring_translate(struct vsr_io_uring *uring,
             rc = -EFAULT;
         } else if (record->length == 0 ||
                    record->offset + (uint64_t)record->length >
-                       uring->files_registered) {
+                       kit->files_registered) {
             rc = -EINVAL;
         } else {
             fill(sqe, IORING_OP_FILES_UPDATE, -1, record->addr, record->length,
@@ -1001,7 +1098,7 @@ int vsr_io_uring_translate(struct vsr_io_uring *uring,
         return rc;
     }
     if (remember) {
-        rc = remember_direct(uring, record->user_data, (int32_t)slot);
+        rc = remember_direct(kit, record->user_data, (int32_t)slot);
         if (rc != 0) {
             memset(sqe, 0, sizeof(*sqe));
             return rc;
@@ -1056,18 +1153,17 @@ void vsr_io_uring_reap_one(const struct io_uring_cqe *cqe,
     record->flags = flags;
 }
 
-static void resolve_direct(struct vsr_io_uring *uring,
-                           struct vsr_io_cqe *record)
+static void resolve_direct(struct vsr_io_ring *kit, struct vsr_io_cqe *record)
 {
-    for (uint32_t i = 0; i < uring->directs_capacity; ++i) {
-        struct vsr_io_uring_direct *direct = &uring->directs[i];
+    for (uint32_t i = 0; i < kit->directs_capacity; ++i) {
+        struct vsr_io_uring_direct *direct = &kit->directs[i];
 
         if (direct->slot >= 0 && direct->user_data == record->user_data) {
             if (record->result == 0) {
                 record->result = direct->slot;
             }
             direct->slot = -1;
-            uring->directs_count--;
+            kit->directs_count--;
             return;
         }
     }
@@ -1249,8 +1345,8 @@ static uint32_t uring_reap(void *ctx, struct vsr_io_cqe *cqes,
             break;
         }
         vsr_io_uring_reap_one(cqe, &cqes[n]);
-        if (uring->directs_count > 0) {
-            resolve_direct(uring, &cqes[n]);
+        if (uring->kit.directs_count > 0) {
+            resolve_direct(&uring->kit, &cqes[n]);
         }
         n++;
         seen++;
@@ -1360,8 +1456,8 @@ static bool provide_valid(const struct vsr_io_sqe *sqes, uint32_t i)
     return sqes[i].opcode == VSR_IO_SQE_PROVIDE && stands_alone(sqes, i);
 }
 
-static int uring_provide(void *ctx, uint16_t group,
-                         const struct vsr_io_buffer *buffers, uint32_t count);
+static int ring_provide(struct vsr_io_ring *kit, uint16_t group,
+                        const struct vsr_io_buffer *buffers, uint32_t count);
 
 /* PROVIDE records take effect before anything of the batch reaches the
  * kernel, so a receive armed in the same batch sees the buffers; a failed
@@ -1377,8 +1473,8 @@ static int provide_records(struct vsr_io_uring *uring,
         if (!provide_valid(sqes, i)) {
             continue;
         }
-        rc = uring_provide(uring, sqes[i].buffer_group, sqes[i].addr,
-                           sqes[i].length);
+        rc = ring_provide(&uring->kit, sqes[i].buffer_group, sqes[i].addr,
+                          sqes[i].length);
         if (rc != 0) {
             int space = ensure_space(uring, 1);
 
@@ -1517,7 +1613,7 @@ static int submit_records(struct vsr_io_uring *uring,
                 inject_result(sqe, record, -EINVAL, false);
                 continue;
             }
-            rc = vsr_io_uring_translate(uring, record, sqe);
+            rc = vsr_io_uring_translate(&uring->kit, record, sqe);
             if (rc != 0) {
                 inject_result(sqe, record, rc,
                               (record->flags & VSR_IO_SQE_LINK) != 0);
@@ -1692,7 +1788,7 @@ static int uring_register_files(void *ctx, uint32_t slots)
     struct io_uring_rsrc_register reg;
     int rc;
 
-    if (uring->files_registered > 0) {
+    if (uring->kit.files_registered > 0) {
         return -EBUSY;
     }
     if (slots == 0 || slots > uring->options.file_slots) {
@@ -1710,7 +1806,7 @@ static int uring_register_files(void *ctx, uint32_t slots)
     if (rc < 0) {
         return rc;
     }
-    uring->files_registered = slots;
+    uring->kit.files_registered = slots;
     return 0;
 }
 
@@ -1721,7 +1817,7 @@ static int uring_update_file(void *ctx, uint32_t slot, int fd)
     int file = fd < 0 ? -1 : fd;
     int rc;
 
-    if (slot >= uring->files_registered) {
+    if (slot >= uring->kit.files_registered) {
         return -EINVAL;
     }
     memset(&up, 0, sizeof(up));
@@ -1750,7 +1846,7 @@ static int uring_register_buffers(void *ctx, uint32_t regions)
     struct io_uring_rsrc_register reg;
     int rc;
 
-    if (uring->buffers_registered > 0) {
+    if (uring->kit.buffers_registered > 0) {
         return -EBUSY;
     }
     if (regions == 0 || regions > uring->options.buffer_regions) {
@@ -1764,21 +1860,21 @@ static int uring_register_buffers(void *ctx, uint32_t regions)
     if (rc < 0) {
         return rc;
     }
-    memset(uring->buffers, 0, sizeof(*uring->buffers) * regions);
-    uring->buffers_registered = regions;
+    memset(uring->kit.buffers, 0, sizeof(*uring->kit.buffers) * regions);
+    uring->kit.buffers_registered = regions;
     return 0;
 }
 
-static int uring_update_buffer(void *ctx, uint32_t index,
-                               const struct vsr_io_region *region)
+static int kit_update_buffer(void *ctx, uint32_t index,
+                             const struct vsr_io_region *region)
 {
-    struct vsr_io_uring *uring = ctx;
+    struct vsr_io_ring *kit = ctx;
     struct io_uring_rsrc_update2 up;
     struct iovec iov = {0};
     uint64_t tag = 0;
     int rc;
 
-    if (index >= uring->buffers_registered) {
+    if (index >= kit->buffers_registered) {
         return -EINVAL;
     }
     if (region != NULL) {
@@ -1792,32 +1888,32 @@ static int uring_update_buffer(void *ctx, uint32_t index,
     up.data = as_u64(&iov);
     up.tags = as_u64(&tag);
     up.nr = 1;
-    rc = ring_register(&uring->ring, IORING_REGISTER_BUFFERS_UPDATE, &up,
-                       REGISTER_SIZED(up));
+    rc = kit_register(kit, IORING_REGISTER_BUFFERS_UPDATE, &up,
+                      REGISTER_SIZED(up));
     if (rc < 0) {
         return rc;
     }
-    uring->buffers[index].base = iov.iov_base;
-    uring->buffers[index].size = iov.iov_len;
+    kit->buffers[index].base = iov.iov_base;
+    kit->buffers[index].size = iov.iov_len;
     return 0;
 }
 
-static struct vsr_io_uring_group *find_group(struct vsr_io_uring *uring,
+static struct vsr_io_uring_group *find_group(struct vsr_io_ring *kit,
                                              uint16_t group)
 {
     for (uint32_t i = 0; i < VSR_IO_URING_GROUPS; ++i) {
-        if (uring->groups[i].registered && uring->groups[i].group == group) {
-            return &uring->groups[i];
+        if (kit->groups[i].registered && kit->groups[i].group == group) {
+            return &kit->groups[i];
         }
     }
     return NULL;
 }
 
-static int uring_buffer_ring(void *ctx, uint16_t group, uint32_t entries,
-                             uint32_t flags, const struct vsr_io_region *memory)
+static int kit_buffer_ring(void *ctx, uint16_t group, uint32_t entries,
+                           uint32_t flags, const struct vsr_io_region *memory)
 {
-    struct vsr_io_uring *uring = ctx;
-    struct vsr_io_uring_group *entry = find_group(uring, group);
+    struct vsr_io_ring *kit = ctx;
+    struct vsr_io_uring_group *entry = find_group(kit, group);
     struct io_uring_buf_reg reg;
     size_t page = page_size();
     int rc;
@@ -1828,12 +1924,11 @@ static int uring_buffer_ring(void *ctx, uint16_t group, uint32_t entries,
         if (entry == NULL) {
             return -ENOENT;
         }
-        rc = ring_register(&uring->ring, IORING_UNREGISTER_PBUF_RING, &reg, 1);
+        rc = kit_register(kit, IORING_UNREGISTER_PBUF_RING, &reg, 1);
         if (rc < 0) {
             return rc;
         }
         memset(entry, 0, sizeof(*entry));
-        uring->groups_count--;
         return 0;
     }
     if ((flags & ~(uint32_t)VSR_IO_BUFFER_RING_INCREMENTAL) != 0 ||
@@ -1846,8 +1941,8 @@ static int uring_buffer_ring(void *ctx, uint16_t group, uint32_t entries,
         return -EEXIST;
     }
     for (uint32_t i = 0; i < VSR_IO_URING_GROUPS && entry == NULL; ++i) {
-        if (!uring->groups[i].registered) {
-            entry = &uring->groups[i];
+        if (!kit->groups[i].registered) {
+            entry = &kit->groups[i];
         }
     }
     if (entry == NULL) {
@@ -1860,7 +1955,7 @@ static int uring_buffer_ring(void *ctx, uint16_t group, uint32_t entries,
     if (flags & VSR_IO_BUFFER_RING_INCREMENTAL) {
         reg.flags = IOU_PBUF_RING_INC;
     }
-    rc = ring_register(&uring->ring, IORING_REGISTER_PBUF_RING, &reg, 1);
+    rc = kit_register(kit, IORING_REGISTER_PBUF_RING, &reg, 1);
     if (rc < 0) {
         return rc;
     }
@@ -1871,12 +1966,11 @@ static int uring_buffer_ring(void *ctx, uint16_t group, uint32_t entries,
     entry->head = 0;
     entry->group = group;
     entry->registered = 1;
-    uring->groups_count++;
     return 0;
 }
 
 /* The kernel's head of a buffer ring: how far it has consumed. */
-static int buffer_ring_head(struct vsr_io_uring *uring, uint16_t group,
+static int buffer_ring_head(struct vsr_io_ring *kit, uint16_t group,
                             uint32_t *head)
 {
     struct io_uring_buf_status status;
@@ -1884,7 +1978,7 @@ static int buffer_ring_head(struct vsr_io_uring *uring, uint16_t group,
 
     memset(&status, 0, sizeof(status));
     status.buf_group = group;
-    rc = ring_register(&uring->ring, IORING_REGISTER_PBUF_STATUS, &status, 1);
+    rc = kit_register(kit, IORING_REGISTER_PBUF_STATUS, &status, 1);
     if (rc < 0) {
         return rc;
     }
@@ -1892,11 +1986,10 @@ static int buffer_ring_head(struct vsr_io_uring *uring, uint16_t group,
     return 0;
 }
 
-static int uring_provide(void *ctx, uint16_t group,
-                         const struct vsr_io_buffer *buffers, uint32_t count)
+static int ring_provide(struct vsr_io_ring *kit, uint16_t group,
+                        const struct vsr_io_buffer *buffers, uint32_t count)
 {
-    struct vsr_io_uring *uring = ctx;
-    struct vsr_io_uring_group *entry = find_group(uring, group);
+    struct vsr_io_uring_group *entry = find_group(kit, group);
     struct buf_ring_header *header;
     struct io_uring_buf *slots;
     uint32_t mask;
@@ -1915,7 +2008,7 @@ static int uring_provide(void *ctx, uint16_t group,
     if (held + count > entry->entries) {
         /* Ask the kernel how far it has consumed before refusing. */
         uint32_t head;
-        int rc = buffer_ring_head(uring, group, &head);
+        int rc = buffer_ring_head(kit, group, &head);
 
         if (rc < 0) {
             return rc;
@@ -1944,6 +2037,30 @@ static int uring_provide(void *ctx, uint16_t group,
     atomic_store_explicit(&header->tail, (uint16_t)entry->tail,
                           memory_order_release);
     return 0;
+}
+
+static int uring_update_buffer(void *ctx, uint32_t index,
+                               const struct vsr_io_region *region)
+{
+    struct vsr_io_uring *uring = ctx;
+
+    return kit_update_buffer(&uring->kit, index, region);
+}
+
+static int uring_buffer_ring(void *ctx, uint16_t group, uint32_t entries,
+                             uint32_t flags, const struct vsr_io_region *memory)
+{
+    struct vsr_io_uring *uring = ctx;
+
+    return kit_buffer_ring(&uring->kit, group, entries, flags, memory);
+}
+
+static int uring_provide(void *ctx, uint16_t group,
+                         const struct vsr_io_buffer *buffers, uint32_t count)
+{
+    struct vsr_io_uring *uring = ctx;
+
+    return ring_provide(&uring->kit, group, buffers, count);
 }
 
 /* ------------------------------------------------------------------------
@@ -1985,6 +2102,17 @@ static void uring_wake(void *ctx)
         n = write(uring->wake_fd, &one, sizeof(one));
     } while (n < 0 && errno == EINTR);
     /* EAGAIN: the counter is saturated, a wake is already pending. */
+}
+
+static const struct vsr_io_executor_ops registrar_ops = {
+    .random = uring_random,
+    .update_buffer = kit_update_buffer,
+    .buffer_ring = kit_buffer_ring,
+};
+
+struct vsr_io_executor vsr_io_ring_registrar(struct vsr_io_ring *kit)
+{
+    return (struct vsr_io_executor){.ops = &registrar_ops, .ctx = kit};
 }
 
 const struct vsr_io_executor_ops vsr_io_uring_ops = {
@@ -2263,29 +2391,21 @@ int vsr_io_uring_init(void *memory, size_t size,
     struct uring_plan layout;
     struct vsr_io_uring *uring = memory;
     struct io_uring_params params;
-    unsigned char *base = memory;
     int rc;
 
     if (memory == NULL || options == NULL || out == NULL ||
         plan(options, &layout) != VSR_OK ||
-        ((uintptr_t)memory & (layout.page - 1)) != 0 || size < layout.total) {
+        ((uintptr_t)memory & (layout.page - 1)) != 0 ||
+        size < layout.tables.total) {
         return -EINVAL;
     }
-    memset(memory, 0, layout.total);
+    memset(memory, 0, layout.tables.total);
     uring->options = *options;
     uring->ring.fd = -1;
     uring->ring.enter_fd = -1;
     uring->wake_fd = -1;
-    uring->buffers = (void *)(base + layout.buffers);
-    uring->groups = (void *)(base + layout.groups);
-    uring->directs = (void *)(base + layout.directs);
-    uring->directs_capacity = options->cq_entries;
-    for (uint32_t i = 0; i < uring->directs_capacity; ++i) {
-        uring->directs[i].slot = -1;
-    }
-    uring->timespecs = (void *)(base + layout.timespecs);
-    uring->msghdrs = (void *)(base + layout.msghdrs);
-    uring->table_entries = layout.sq_ring;
+    bind_tables(&uring->kit, memory, &layout.tables, layout.sq_ring,
+                options->cq_entries);
 
     memset(&params, 0, sizeof(params));
     params.flags = layout.setup;
@@ -2315,6 +2435,10 @@ int vsr_io_uring_init(void *memory, size_t size,
     if (rc < 0) {
         goto fail;
     }
+    /* The mapping and registered index stay live until driver teardown. */
+    uring->kit.sqes = uring->ring.sqes;
+    uring->kit.register_fd = uring->ring.enter_fd;
+    uring->kit.register_flags = IORING_REGISTER_USE_REGISTERED_RING;
     rc = probe_opcodes(&uring->ring);
     if (rc < 0) {
         goto fail;
