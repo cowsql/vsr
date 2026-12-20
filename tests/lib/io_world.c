@@ -947,6 +947,14 @@ void iow_open_sim_sized(uint32_t nodes, uint64_t seed,
                         const struct vsr_sim_faults *faults,
                         uint32_t block_bytes)
 {
+    /* Keep a distinct ACK event without consuming short test deadlines. */
+    iow_open_sim_with_ack(nodes, seed, faults, block_bytes, 1);
+}
+
+void iow_open_sim_with_ack(uint32_t nodes, uint64_t seed,
+                           const struct vsr_sim_faults *faults,
+                           uint32_t block_bytes, uint64_t delayed_ack_ns)
+{
     struct vsr_sim_options *options = &iow.sim_options;
 
     CHECK(nodes <= IOW_NODES);
@@ -962,9 +970,7 @@ void iow_open_sim_sized(uint32_t nodes, uint64_t seed,
     options->block_bytes = iow.block_bytes;
     options->file_slots = table_slots();
     options->buffer_regions = table_regions();
-    /* This fixture exercises engine contracts and faults with short virtual
-     * deadlines. Keep a distinct ACK event without a Linux-scale delay. */
-    options->delayed_ack_ns = 1;
+    options->delayed_ack_ns = delayed_ack_ns;
     if (faults != NULL) {
         options->faults = *faults;
     } else {
