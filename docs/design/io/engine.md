@@ -635,9 +635,10 @@ finds nothing new.
 - `tests/unit/pool`, `tests/unit/slots` and `tests/unit/deadline`:
   [engine-tables.md](engine-tables.md) "Tests".
 - `tests/unit/engine_tables`: the metadata layout against an independent
-  computation, init and registration over a fake executor, caller slabs,
-  the forwarded ring, leases, engine file slots and failed clears,
-  internal completions and MESSAGE delivery.
+  computation, init and teardown with only registration and entropy
+  callbacks, refusal to run without loop callbacks, wake with or without
+  its callback, caller slabs, the forwarded ring, leases, engine file slots
+  and failed clears, internal completions and MESSAGE delivery.
 - `tests/unit/engine`: the public loop over the simulated executor. It
   covers routing order and kinds, attach (the pool's rule: one slab short,
   a second replica, a STOPPED one, the leases' share), entry and submit

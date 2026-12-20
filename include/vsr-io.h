@@ -522,6 +522,8 @@ int vsr_io_layout(const struct vsr_io_options *options,
  * and buffer tables themselves are executor-wide and registered by whoever
  * created the executor); seeds the engine's generator once from the
  * executor's random; queues the listener setup for the first prepare.
+ * The executor must supply random, update_buffer and buffer_ring. No other
+ * executor callbacks are required to drive the engine with the primitives.
  * Regions must satisfy the layout and stay fixed until deinit. Returns OK,
  * EINVAL, ELIMIT, or a negative errno from the executor's calls.
  */
@@ -534,7 +536,8 @@ int vsr_io_init(const struct vsr_io_options *options,
  * deinit, which releases the executor registrations. */
 int vsr_io_close(struct vsr_io *io);
 int vsr_io_deinit(struct vsr_io *io); /* EBUSY until closed. */
-/* Thread-safe. Wakes the owner's loop; the next poll sees nothing new. */
+/* Thread-safe. Wakes the owner's loop; the next poll sees nothing new.
+ * Does nothing if the executor does not supply wake. */
 void vsr_io_wake(struct vsr_io *io);
 
 /*
@@ -683,8 +686,7 @@ int vsr_io_prepare(struct vsr_io *io, uint64_t now_ns, struct vsr_io_sqe *sqes,
 
 /*
  * Ready-made loop for callers without one. It is the iteration above, with
- * its rule for a refused submission, and four hooks; these are the only
- * callbacks in this header and are optional for a caller that owns no I/O.
+ * its rule for a refused submission, and four optional application hooks.
  * complete receives the caller's completions; step receives forwarded ops
  * and returns events to submit; prepare appends the caller's records and
  * returns its deadline; refused receives each event the engine refuses
@@ -694,7 +696,9 @@ int vsr_io_prepare(struct vsr_io *io, uint64_t now_ns, struct vsr_io_sqe *sqes,
  * it is neither a shortage nor a programming error, until a call takes
  * every record. vsr_io_run returns OK when every replica is detached and
  * the engine is closed, or vsr_io_stats.failure once set: a programming
- * errno from submit_and_wait sets it.
+ * errno from submit_and_wait sets it. If the executor does not supply now,
+ * reap or submit_and_wait, vsr_io_run returns VSR_EINVAL before entering the
+ * loop or calling any hook.
  */
 struct vsr_io_hooks {
     void *ctx;
