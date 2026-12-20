@@ -194,6 +194,23 @@ static void late_accept(void)
     CHECK(close(pipe_fds[1]) == 0);
 }
 
+static void cancelled_accept(void)
+{
+    struct kv_connections c;
+    struct vsr_io_sqe sqes[2];
+    int pipe_fds[2];
+    unsigned before = logs;
+
+    open_fixture(&c, pipe_fds);
+    CHECK(prepare(&c, sqes) == 1 && sqes[0].opcode == VSR_IO_SQE_ACCEPT);
+    c.closing = true;
+    complete(&c, &sqes[0], -ECANCELED);
+    CHECK(!c.accepting);
+    kv_connections_close(&c);
+    CHECK(logs == before); /* Expected shutdown, not an accept failure. */
+    CHECK(close(pipe_fds[1]) == 0);
+}
+
 int main(void)
 {
     retire(EOF_RECEIVE);
@@ -201,5 +218,6 @@ int main(void)
     retire(REFUSED_REQUEST);
     retry_accept();
     late_accept();
+    cancelled_accept();
     return 0;
 }

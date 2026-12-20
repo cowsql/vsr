@@ -10,8 +10,8 @@ and so are `-EPERM`, `-ENOENT` and `-ESRCH` on Linux.
 
 A caller that gets -1 can't tell malformed options from a registration that
 the kernel refused with `EPERM`, so it can't choose between fixing its options
-and reporting the machine. `examples/kv-server.c` (`started`) takes all three
-values for wrong options.
+and reporting the machine. `examples/kv-server.c` (`registered`) reports
+both possible causes for an ambiguous init or attach result.
 
 The simulation avoids this: its calls return negative errnos only
 (decisions/sim-errors-and-advance). open/link-handshake-no-node-error is the

@@ -20,7 +20,8 @@ uint32_t kv_ring_reap(struct kv_ring *ring, struct vsr_io_cqe *out,
                       uint32_t capacity);
 
 /* Submit pending entries and wait for progress up to an absolute monotonic
- * deadline (or VSR_NO_DEADLINE). Zero asks the caller to reap or try again. */
+ * deadline (or VSR_NO_DEADLINE). Zero asks the caller to reap or try again;
+ * a short enter that cuts a linked chain is fatal, not retryable. */
 int kv_ring_enter(struct kv_ring *ring, uint64_t deadline_ns);
 
 /* Consume the SQ before cancelling. Cancellation may post completions but

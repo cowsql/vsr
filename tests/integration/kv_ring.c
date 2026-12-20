@@ -395,6 +395,22 @@ static void submit_and_reap(struct kv_ring *ring)
     CHECK(kv_ring_reap(ring, out, 2) == 0);
 }
 
+static void split_chain(struct kv_ring *ring)
+{
+    const struct vsr_io_sqe linked[] = {
+        {.opcode = VSR_IO_SQE_NOP, .flags = VSR_IO_SQE_LINK},
+        {.opcode = VSR_IO_SQE_NOP},
+    };
+
+    prep_tail = queues->sq_tail;
+    kv_ring_publish(ring, linked, 2);
+    enter(ring, VSR_NO_DEADLINE, -EIO, &(struct enter_step){2, 0, 1, 0}, 1);
+    CHECK(kv_ring_room(ring) == SQ - 1);
+    /* The real caller must exit, not resubmit a broken chain. There is no
+     * live kernel work here; drain only the scripted queue before close. */
+    queues->sq_head = queues->sq_tail;
+}
+
 static void waits_and_cancel_errors(struct kv_ring *ring)
 {
     enter(ring, 7 * SECOND + 100, 0, NULL, 0); /* Due. */
@@ -433,6 +449,7 @@ int main(void)
     CHECK(kv_ring_registrar(ring).ops->submit_and_wait == NULL);
     submit_and_reap(ring);
     waits_and_cancel_errors(ring);
+    split_chain(ring);
     kv_ring_close(ring);
     CHECK(!fd_open && !queues_mapped && !sqes_mapped);
     puts("kv ring: startup, queue, wait and cancellation checks passed");
