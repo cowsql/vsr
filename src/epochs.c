@@ -121,11 +121,18 @@ static bool left_out(const struct vsr *v, const struct vsr_epoch *later)
 /* The local replica is an installed member of the current epoch: it owes
  * EPOCH_STARTED to both groups, and its promised coverage is already
  * recoverable and retained. */
+static bool foreign_history(const struct vsr *v)
+{
+    const struct vsr_protocol *p = vsr_protocol_const(v);
+    return VSR_VIEW_RESTART(v->status.view) >
+           VSR_VIEW_RESTART(p->last_normal_view);
+}
+
 static bool promised(const struct vsr *v)
 {
     const struct vsr_protocol *p = vsr_protocol_const(v);
     const struct vsr_epochs *e = epochs_const(v);
-    return e->installed && p->self != VSR_INDEX_NONE &&
+    return !foreign_history(v) && e->installed && p->self != VSR_INDEX_NONE &&
            e->epoch == p->current.epoch;
 }
 
@@ -256,7 +263,7 @@ static void begin(struct vsr *v, const struct vsr_epoch *epoch, uint64_t peer,
 {
     struct vsr_protocol *p = vsr_protocol(v);
     enter(v, epoch, view);
-    p->replay = v->status.role == VSR_MEMBER_FULL;
+    p->replay = v->status.role == VSR_MEMBER_FULL && !foreign_history(v);
     if (peer != 0 && (member_role(&p->current, peer) == VSR_MEMBER_FULL ||
                       member_role(p->epoch.previous, peer) == VSR_MEMBER_FULL))
         epochs(v)->peer = peer;
@@ -399,6 +406,20 @@ bool vsr_epochs_waiting(const struct vsr *v)
     return epochs_const(v)->pending != NULL;
 }
 
+void vsr_epochs_restart_changed(struct vsr *v)
+{
+    struct vsr_epochs *e = epochs(v);
+    memset(e->started, 0, sizeof(e->started));
+    e->learner = 0;
+    e->installed = e->announce = e->promise = false;
+}
+
+bool vsr_epochs_publishing_history(const struct vsr *v)
+{
+    return epochs_const(v)->stage == EPOCH_INSTALL_WAIT &&
+           vsr_transition_epoch_history(v, NULL);
+}
+
 bool vsr_epochs_settling(const struct vsr *v)
 {
     const struct vsr_epochs *e = epochs_const(v);
@@ -485,7 +506,20 @@ int vsr_epochs_event(struct vsr *v, const struct vsr_event *event,
     if (!vsr_id_equal(message->cluster, v->options.cluster) ||
         message->from == v->options.replica || e->stage == EPOCH_LEAVE)
         return VSR_OK;
+    const uint32_t known = VSR_VIEW_RESTART(v->status.view);
+    const uint32_t told = VSR_VIEW_RESTART(message->view);
+    const bool older_epoch = message->epoch < p->current.epoch;
+    if ((told < known &&
+         (!older_epoch || message->type != VSR_MSG_START_EPOCH)) ||
+        (told > known && older_epoch))
+        return VSR_OK;
     if (message->type == VSR_MSG_EPOCH_STARTED) {
+        if (told > known) {
+            if (message->epoch == p->current.epoch &&
+                message->number == p->epoch.boundary)
+                vsr_transition_observe_restart(v, message);
+            return VSR_OK;
+        }
         if (message->epoch != p->current.epoch ||
             message->number != p->epoch.boundary ||
             e->epoch != p->current.epoch)
@@ -507,6 +541,10 @@ int vsr_epochs_event(struct vsr *v, const struct vsr_event *event,
         if (!vsr_membership_equal(epoch->current, &p->current) ||
             epoch->boundary != p->epoch.boundary)
             return VSR_OK;
+        if (told > known) {
+            vsr_transition_observe_restart(v, message);
+            return VSR_OK;
+        }
         if (member_role(&p->current, message->from) == VSR_MEMBER_NONE &&
             member_role(p->epoch.previous, message->from) == VSR_MEMBER_NONE) {
             /* An authenticated learner outside both groups collects the
@@ -533,11 +571,15 @@ int vsr_epochs_event(struct vsr *v, const struct vsr_event *event,
         (epoch->current->epoch == p->current.epoch + 1 &&
          !vsr_membership_equal(epoch->previous, &p->current)))
         return VSR_OK;
-    if (epoch->boundary < p->stable_commit) {
+    const bool foreign = told > VSR_VIEW_RESTART(p->last_normal_view);
+    if (vsr_epochs_publishing_history(v) ||
+        vsr_transition_publishing_history(v))
+        return VSR_OK;
+    if (!foreign && epoch->boundary < p->stable_commit) {
         vsr_fail(v, VSR_FAILURE_INVARIANT, NULL, VSR_IO_OK);
         return VSR_OK;
     }
-    if (p->stable_commit < epoch->boundary ||
+    if (foreign || p->stable_commit < epoch->boundary ||
         p->stable_end <= epoch->boundary || left_out(v, epoch)) {
         if (e->pending != NULL)
             return VSR_OK;
@@ -594,6 +636,7 @@ static bool persist_phase(struct vsr *v, bool steady)
     e->issued = true; /* vsr_epochs_issued says what the phase brings. */
     struct vsr_hard_state hard;
     vsr_protocol_hard(v, &hard);
+    const bool foreign = !steady && vsr_transition_epoch_history(v, &hard);
     if (!steady && p->self != VSR_INDEX_NONE)
         hard.last_normal_view = hard.view;
     struct vsr_change change = {VSR_STORE_HARD_STATE, 1, 0, &hard};
@@ -603,7 +646,8 @@ static bool persist_phase(struct vsr *v, bool steady)
         return false;
     }
     /* Memory has this at once: an offer waits until the record is safe. */
-    p->last_normal_view = hard.last_normal_view;
+    if (!foreign)
+        p->last_normal_view = hard.last_normal_view;
     p->hard_sequence = e->sequence;
     e->stage = steady ? EPOCH_STEADY_WAIT : EPOCH_INSTALL_WAIT;
     return true;
@@ -633,7 +677,7 @@ static bool send_announcements(struct vsr *v)
 {
     struct vsr_protocol *p = vsr_protocol(v);
     struct vsr_epochs *e = epochs(v);
-    if (!stable_configuration(v))
+    if (foreign_history(v) || !stable_configuration(v))
         return false;
     if (e->learner != 0) {
         /* One slot suffices: a learner retransmits START_EPOCH until STEADY,
@@ -709,7 +753,9 @@ bool vsr_epochs_poll(struct vsr *v)
     if (e->stage == EPOCH_IDLE)
         return learner_installs(v) || send_announcements(v);
     if (e->stage == EPOCH_NEW_FENCE) {
-        if (p->stable_commit < e->pending->boundary &&
+        if ((VSR_VIEW_RESTART(e->pending_view) >
+                 VSR_VIEW_RESTART(p->last_normal_view) ||
+             p->stable_commit < e->pending->boundary) &&
             !vsr_transition_epoch_fence(v))
             return false;
         const struct vsr_epoch *epoch = e->pending;
@@ -739,7 +785,7 @@ bool vsr_epochs_poll(struct vsr *v)
             e->stage = EPOCH_CATCHUP;
             return true;
         }
-        if (p->stable_commit < p->epoch.boundary ||
+        if (foreign_history(v) || p->stable_commit < p->epoch.boundary ||
             p->stable_end <= p->epoch.boundary ||
             (member_role(&p->current, v->options.replica) == VSR_MEMBER_FULL &&
              v->status.role != VSR_MEMBER_FULL)) {
@@ -760,6 +806,7 @@ bool vsr_epochs_poll(struct vsr *v)
     }
     if (e->stage == EPOCH_INSTALL_WAIT && p->safe_sequence >= e->sequence) {
         p->epoch.phase = VSR_EPOCH_INSTALLED;
+        vsr_transition_epoch_history_safe(v);
         e->issued = false;
         e->installed = true;
         e->stage = EPOCH_INSTALLED;

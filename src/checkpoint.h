@@ -37,25 +37,33 @@ void vsr_checkpoint_unpin(struct vsr *v, struct vsr_id id);
  * while an epoch donor obligation is outstanding. */
 void vsr_checkpoint_guard(struct vsr *v, bool protected);
 
-/* Recovery acquires an existing local hold on full replicas and queues INSTALL;
- * a witness records only the remote anchor. The module retains the recovery
+/* Recovery acquires an existing local hold on full replicas, and queues INSTALL
+ * unless a later number must first vouch for the base. A witness records only
+ * the remote anchor. The module retains the recovery
  * graph's lease. Completion is visible through busy/adoption_status below. */
 bool vsr_checkpoint_recover(struct vsr *v,
                             const struct vsr_checkpoint *checkpoint,
-                            uint32_t lease, uint32_t role);
-/* The transition engine must first validate the selected suffix and truncate
- * divergent uncommitted entries. RESTORE preserves the remaining suffix by
- * reference. This module installs only the checkpoint; shared APPLY replays
- * every committed suffix entry afterwards. NULL selects genesis INSTALL on a
- * full replica and finishes at once on a witness. AGAIN is returned before
- * retaining input or changing the caller's state. */
+                            uint32_t lease, uint32_t role, bool install);
+/* Install a checkpoint for a transfer within the same history. RESTORE keeps
+ * the continuous suffix; the transfer compares it and shared APPLY replays it.
+ * NULL selects genesis INSTALL on a full replica and finishes at once on a
+ * witness. AGAIN retains nothing and does not change the caller's state. */
 int vsr_checkpoint_adopt(struct vsr *v, const struct vsr_checkpoint *checkpoint,
                          uint32_t lease, uint64_t peer, uint32_t role);
+/* Install the base selected for a later restart number. Always RESTORE, even
+ * when using the published checkpoint or no checkpoint. The commitment is
+ * the base's op; the continuous suffix stays and must be compared. The old
+ * history remains visible in status until the new history is installed. */
+int vsr_checkpoint_restore_base(struct vsr *v,
+                                const struct vsr_checkpoint *checkpoint,
+                                uint32_t lease, uint64_t peer, uint32_t role);
 /* Abandon a selected source. Unissued adoption is cancelled immediately;
  * issued FETCH/SYNC drains before releasing its fence. Once RESTORE was
  * submitted its publication/INSTALL must finish to keep both state bases
  * consistent. busy() therefore may remain true after cancellation. */
 void vsr_checkpoint_cancel_adoption(struct vsr *v);
+/* Carry the issued RESTORE's role until its install reaches memory. */
+void vsr_checkpoint_issued(const struct vsr *v, struct vsr_hard_state *hard);
 bool vsr_checkpoint_busy(const struct vsr *v);
 /* Nothing under way moves the published checkpoint or the log's beginning. Under
  * the guard that stays so on a witness until an adoption. */

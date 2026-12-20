@@ -56,11 +56,11 @@ module carries it out.
    the published checkpoint's op, and `log_begin` moves only once the TRIM's
    revision is safe. A witness also needs the guard clear and the retained
    prefix covered by `f + 1` full members' advertisements.
-7. **Coverage is per epoch and monotone.** Coverage is kept per member of
-   the current configuration and counts only advertisements from full
-   members of the current epoch. Within an epoch a member's coverage only
-   grows; a change of `current.epoch` resets it and releases any retained
-   remote anchor.
+7. **Coverage is monotone per epoch and restart number.** Coverage counts
+   only advertisements from full members of the current epoch and number.
+   A change of either resets the counts and releases the retained remote
+   anchor. A replica awaiting the history of a later number neither gives
+   nor uses checkpoint coverage promises.
 8. **A witness holds at most one remote anchor and publishes it only when
    safe.** It retains an advertised checkpoint beyond its own
    `checkpoint_op` and replaces it only with a smaller one. A held remote
@@ -74,9 +74,10 @@ module carries it out.
    full member's donor image) is dropped once `f + 1` full members cover its op
    and the guard is clear; the slot stays published as a remote anchor.
 10. **A witness RESTORE waits for no promises**
-    (decisions/witness-restore-without-promises). In a recovery the
+    (decisions/witness-restore-without-promises). In ordinary recovery the
     transition module has already waited for the full members that hold the
-    prefix (decisions/witness-recovers-after-full-members).
+    prefix (decisions/witness-recovers-after-full-members). A foreign recovery
+    does not wait for those additional responses.
 11. **The module releases only the fence it took.** It sets
     `application_busy` with `fence_owned` and clears it only through
     `fence_owned`. An adoption holds the fence from `vsr_checkpoint_adopt`
@@ -89,8 +90,8 @@ module carries it out.
 13. **Revisions the module still reads are not reclaimed.**
     `vsr_checkpoint_min_sequence` holds the CAPTURE's store sequence while
     CAPTURE is outstanding, and the publication sequence while INSTALL is
-    pending or outstanding; a genesis INSTALL, which has none, holds
-    nothing.
+    pending or outstanding or a foreign RESTORE with an image is in flight.
+    A genesis INSTALL holds no image revision.
 14. **Capture runs only on eligible progress.** CAPTURE is issued only on a
     full replica whose applied position has reached the current
     epoch boundary, with the application fence free, no pending results,
@@ -165,7 +166,7 @@ completions belong to the replication engine and the module only watches
 `vsr_checkpoint_poll` does one unit of work and returns whether it did any.
 In order:
 
-1. It resets coverage if `current.epoch` changed.
+1. It resets coverage if the epoch or restart number changed.
 2. While a retry is pending (after a failed CAPTURE or DROP, or a lost
    capture), it does nothing until `retry_at` passes, but for one thing: when
    idle, and unless a DROP is what failed, it issues a DROP, so that a lost
@@ -339,6 +340,18 @@ status. A capture always ends with `VSR_IO_OK`, also when it failed or
 take its failure for that of an adoption. The
 transition engine reads the status once `vsr_checkpoint_busy` turns false.
 
+**Foreign base.** `vsr_checkpoint_restore_base` runs the adoption machinery
+for a selected later number. It always issues a RESTORE, even for the same
+published image or the empty base. It waits for the issued log to be settled
+and for log loads and old transactions to drain. The HARD_STATE commits only
+the base and marks any retained suffix partial. If the old log starts beyond
+`base + 1`, the RESTORE discards it and publication clears the old log cache.
+`vsr_checkpoint_issued` preserves the RESTORE's target role while that record
+is pending. A full replica installs the chosen image or genesis; a witness
+publishes the anchor or empty base without fetching an image. Replication
+stages these frontiers behind the old public history tuple (see
+[restart.md](restart.md) “Joining a later number”).
+
 ### Cancellation
 
 `vsr_checkpoint_cancel_adoption` acts only on an adoption; a capture, a
@@ -367,8 +380,10 @@ checkpoint goes straight into a published slot, `durable`, and sets
 `checkpoint_op`. On a full replica the slot is `local`, an advertisement
 round is due, `adoption_status` becomes `VSR_IO_RETRY`, and the module
 queues INSTALL with the current `safe_sequence` as its publication
-sequence; this is not an adoption and cannot be cancelled. On any other
-role the slot is a remote anchor (not `local`) and nothing is queued. A
+sequence unless the recovered view is of a later number than the last normal
+view. The core leaves that anchor available for comparison with a new offer
+instead of installing it on boot. A boot INSTALL is not an adoption and
+cannot be cancelled. On any other role the slot is a remote anchor (not `local`) and nothing is queued. A
 boot without a recovered checkpoint reaches one later through
 `vsr_checkpoint_adopt`: with none (genesis INSTALL) when the transition
 engine restores locally, or with the one a recovery transfer selects.
@@ -421,10 +436,11 @@ progress overwrites it with `heartbeat_ns` when it ends.
 (decisions/deadline-means-work): the retry deadline while a retry is
 pending, and otherwise the advertisement deadline while the module is idle,
 no round is in progress, and the replica is normal and full with a `local`
-published slot.
+published slot and an installed history for its view's number.
 
-A received advertisement counts only when its epoch is the current epoch,
-its cluster matches and its sender is a full member of the current
+A received advertisement counts only when its epoch and restart number match
+and the replica is not awaiting a later history, its cluster matches, and
+its sender is a full member of the current
 configuration; a lower op than that member's recorded coverage is
 ignored. Every role records coverage; only a witness reads it. A witness
 also retains the descriptor as its remote anchor when its op is beyond

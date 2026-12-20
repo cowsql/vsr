@@ -47,9 +47,19 @@ struct vsr_lease {
     bool releasing;
 };
 
+/* The installed history seen by callers while a foreign base is rebuilt. */
+struct vsr_history_status {
+    uint64_t committed;
+    uint64_t applied;
+    uint64_t survived;
+    uint32_t restart;
+    bool frozen;
+};
+
 struct vsr {
     struct vsr_options options; /* seed points into this arena. */
     struct vsr_status status; /* Protocol owns configuration/progress fields. */
+    struct vsr_history_status previous_history;
     void *protocol;
     size_t arena_size;
     struct vsr_operation *operations;

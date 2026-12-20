@@ -16,8 +16,11 @@ including VIEW_CHANGE or during log selection, because its quorum was
 collected in the old epoch. Entering the
 epoch abandons every old-epoch round: no old-epoch vote, offer, or pending
 acknowledgment carries over. A replica that already holds the complete history
-through the boundary installs directly, exactly as it would from NORMAL, with
-no transfer: its phase stays TRANSFERRING only until it persists INSTALLED.
+through the boundary in the same restart number installs directly, exactly
+as it would from NORMAL. A later restart number cannot use the old commitment
+as evidence that it holds the boundary. It fences the old epoch first and,
+if still a member or learner, transfers the selected history before it can
+record installation. A replica left out can retire without that history.
 
 Learning a later epoch does not pay a lost-store debt. A replica that still
 owes recovery there restarts it against the learned epoch's membership and
@@ -76,13 +79,14 @@ NORMAL one's history. Neither is bound to the peer that
 announced the epoch, and after a bounded number of unanswered chunk fetches each
 reselects its history from the next member, since a removed donor retires once
 the new group is ready and a crashed one may never return. An epoch installation
-asks no other member if what it has copied is committed through the boundary and
-the replica owes no recovery: it goes on with that, in the epoch's initial
-view. A recovery keeps its highest-view primary as the sole authoritative
-source. In either, a witness that
-the epoch makes a full member selects no history whose checkpoint ends short of its
-own log, and an installed full member that is asked takes one at the boundary or
-later, also while it changes view.
+within the same restart number asks no other member if what it has copied is
+committed through the boundary and the replica owes no recovery: it goes on
+with that, in the epoch's initial view. A recovery keeps its highest-view
+primary as the sole authoritative source. Within one number, a witness made
+full selects no history whose checkpoint ends short of its own log. An
+installed full member that is asked takes one at the boundary or later, also
+while it changes view. In a later number the witness can discard an older
+log that doesn't continue the selected base.
 
 These quorums bound what a reconfiguration may propose. A member of the new
 group that still owes quorum recovery there needs `q` responses from that
@@ -170,8 +174,9 @@ after its own STEADY: a member or learner that commits it before collecting
 its promises finishes the handoff locally and enters the next epoch, and a
 removed donor retires through it. A local durable STEADY record survives
 restart. A peer's phase alone does not establish the receiver's installation or
-retirement. Readiness collection is independent of current view so view changes
-cannot erase the obligation. Until STEADY, the next RECONFIGURE is rejected
+retirement. Within a restart number, readiness collection is independent of the view
+count. Learning a later restart number clears the collected promises; messages
+from earlier numbers cannot supply them. Until STEADY, the next RECONFIGURE is rejected
 with BUSY.
 CHECK_EPOCH may commit but cannot execute successfully before its target is
 ready: an earlier epoch, or the current one once STEADY is durable. Until then
@@ -210,8 +215,9 @@ log entries. A witness can trim through position `k` only after `f + 1` full
 members in the responsible configuration advertise retained checkpoints at or
 beyond `k`. They need not advertise the same snapshot ID. CHECKPOINT identifies
 the sender's own retained image; forwarding a remote anchor is not an ownership
-advertisement. Coverage promises are monotonic: replacing an image must preserve
-at least its recoverable prefix. Recovered witnesses reacquire advertisements
+advertisement. Coverage promises are monotonic within a restart number: replacing an image
+must preserve at least its recoverable prefix. Coverage is collected afresh in
+a later number. Recovered witnesses reacquire advertisements
 before extending trim coverage; they cannot treat their remote anchor as a set
 of fresh promises.
 
@@ -228,13 +234,15 @@ recovered view that they hold the history through the anchor. Until then it stay
 RECOVERING, one of the `f` members the group can do without, and asks again. The
 wait ends once enough full members are back and have caught up, which they do
 without this witness. If a full member that the count needs never returns, the
-witness waits until a RECONFIGURE replaces that member.
+witness waits until a RECONFIGURE replaces that member. This additional
+prefix wait does not apply when the witness joins a later restart number.
 
 A full member that keeps its state and holds the entry a selected checkpoint
 closes with keeps its own prefix too, and doesn't fetch the image. The prefixes
 are the same, and the only copy of that image may be gone with its owner.
 
-During handoff, old promises remain binding until new coverage is established.
+During handoff within one restart number, old promises remain binding until
+new coverage is established.
 This rule permits a quorum containing mostly witnesses without losing the
 application state needed by a future full primary. It can require an unavailable
 full member to recover before donor retirement, even when a voting quorum is

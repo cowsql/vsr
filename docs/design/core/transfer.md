@@ -121,14 +121,15 @@ a discovery like any other, so it may take a checkpoint for a full member that a
 | Phase | Waits for | Does | Next |
 | --- | --- | --- | --- |
 | drain | no store in flight, application idle, no results pending, no log load | drops proposals past `written_end` not yet issued to the store, answering their routes NOT_PRIMARY; truncates nothing stored ([decisions/transfer-keeps-suffix](../decisions/transfer-keeps-suffix.md)) | snapshot |
-| snapshot | the checkpoint module | adopts a checkpoint if needed, then sets the fetch cursor | fetch |
+| snapshot | the checkpoint module and any anchor comparison | adopts a checkpoint if needed, or RESTOREs the proved base of a foreign join, then sets the fetch cursor | prefix or fetch |
+| prefix (foreign only) | the local entry name and a one-entry response from the selected revision | checks the end of the overlap, then bisects on mismatch to retain the common prefix | fetch |
 | fetch | the previous store safe; one fetch or load at a time | requests the next chunk if it may fit; at the selected log end truncates any longer local tail, then sets the target commitment and turns replay on | compare, or replay |
 | compare | an outstanding comparison load | compares the chunk with the local log | append |
 | append | the previous store safe | stores the chunk from its first differing entry, as far as there is room | fetch |
-| replay | hard state safe, the selected log stable, the floor stable, application, results and checkpoint idle, no later epoch's descriptor waiting for its fence, a full member's replay (`replayed`, below), and its checkpoint when it is short of room | persists NORMAL with `last_normal_view = view`, or ends a warm-up or handoff; an epoch transfer then takes the offer's last normal view and its primary, and marks the hard state dirty | normal, or none |
+| replay | hard state safe, the selected log stable, the floor stable, application, results and checkpoint idle, no later epoch's descriptor waiting for its fence, a full member's replay (`replayed`, below), and its checkpoint when it is short of room | persists NORMAL with `last_normal_view = view`, persists a later-number warm-up in a nonvoting record, or hands the result to the epoch module; an epoch transfer takes the offer's last normal view and its primary, and marks the hard state dirty | normal, or none |
 | normal | that store safe | ends the round, releasing the best and local offers; marks START_VIEW (primary) or PREPARE_OK (others) pending; turns replay off; calls `vsr_protocol_normal`, which doesn't enter NORMAL while a later epoch's descriptor waits for its fence ([epochs.md](epochs.md) invariant 3) | none |
 
-**Snapshot.** The target adopts the offer's checkpoint when it is
+**Snapshot within one restart number.** The target adopts the offer's checkpoint when it is
 rebuilding, or when the checkpoint is newer than the local published one.
 A checkpoint names the epoch it was taken in, so the entry it closes with is
 known by its op, view and epoch, whatever epoch the replica is in now
@@ -166,6 +167,12 @@ known by its op, view and epoch, whatever epoch the replica is in now
 - In an epoch transfer or a recovery, a replica that is a full member of
   the current group adopts as a full member, so a promoted witness rebuilds
   application state. What it selected reaches its log, so the RESTORE leaves no gap.
+
+For a [foreign target](restart.md#joining-a-later-number), none of these shortcuts
+can take an old checkpoint on the strength of the old commitment or application.
+The target proves the local base against the offer, or takes the donor's checkpoint
+or genesis. It always RESTOREs the chosen base, even a local image, then probes any
+retained overlap. It cannot adopt an older-number offer instead.
 
 The phase waits while a STEADY record isn't taken into memory
 (`vsr_epochs_settling`): the role that the adoption would leave the replica in is
@@ -291,12 +298,12 @@ recovery target, a catch-up discovery at the primary for a backup or
 catch-up target, a warm-up for a warm-up target, or the epoch transfer at
 the next donor.
 
-Each epoch transfer starts with a committed floor of the boundary and what the
-replica's own log knows to be committed. What an earlier donor said doesn't
-count any more: it may be gone, and the one left may know less.
+Each epoch transfer starts with a committed floor at the boundary, plus what
+the replica knows committed in that same restart number. What an earlier donor
+said doesn't count any more: it may be gone, and the one left may know less.
 
-An epoch transfer that gives its donor up asks no other if the replica's own
-history is enough (`installs_own_history`). The fetch phase has been reached, so
+An epoch transfer within one restart number that gives its donor up asks no
+other if the replica's own history is enough (`installs_own_history`). The fetch phase has been reached, so
 the checkpoint is installed. The log is committed and stored through the
 boundary, and the replica holds the full role if the epoch makes it full. The
 round then ends like one that has the whole history, with its replay (see
@@ -317,7 +324,8 @@ boundary. A round that fails over and over stores nothing new either
 ### Offers and the fetch server
 
 `offer_current` makes an offer only from a settled state (invariant 7 of
-[transition.md](transition.md)). It returns a live retained offer of the
+[transition.md](transition.md)), not while the view names a later number than
+the last normal view. It returns a live retained offer of the
 current safe revision, renewing its expiry, or makes one. To make one it
 takes a free or expired idle slot, else evicts the idle slot that expires
 first, expired or not; with every slot referenced it makes none. It copies
@@ -348,13 +356,16 @@ The fetch server (`receive_fetch`, `server_poll`):
 2. A discovery from a peer that the group names full may make this replica take a
    checkpoint (`vsr_checkpoint_ask`, [checkpoint.md](checkpoint.md) "Capture"). It
    gets the current offer at once all the same, and a later one brings the new
-   checkpoint. A replica in quorum recovery offers nothing unless its phase
-   is INSTALLED and its published checkpoint, if any, is at or below the
-   boundary. Then it offers a partial history with `committed = boundary`,
-   `log_end = boundary + 1`, and the epoch's initial view as `last_normal_view`.
-   Only epoch discovery accepts this offer. A range request gets its named
-   revision if live and the range lies inside it; otherwise the server uses
-   STATE_UNAVAILABLE with a current offer if it can make one.
+   checkpoint. A replica in quorum recovery can offer only if its view and
+   last normal view name the same restart number, its phase is INSTALLED,
+   and its published checkpoint, if any, is at or below the boundary. It
+   offers a partial history with `committed = boundary`, `log_end = boundary + 1`,
+   and the epoch's initial view in that number as `last_normal_view`. Only
+   eligible epoch discovery accepts this offer. A range request gets its
+   named revision if live, in the current restart number, and the range
+   lies inside it; otherwise the server uses STATE_UNAVAILABLE with a current
+   offer if it can make one. If the number changes before a retained response
+   is sent, the server drops that earlier-number response.
 3. A nonempty range is loaded from the offer's revision, bounded by the
    request's byte limit less the manifest, its entry limit, and the free
    payload budget; the slot waits while less than one command fits. A

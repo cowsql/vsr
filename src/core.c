@@ -3,6 +3,7 @@
 #include "internal.h"
 
 #include "checked.h"
+#include "protocol.h"
 #include "shapes.h"
 #include "validate.h"
 
@@ -910,7 +911,8 @@ int vsr_step_many(struct vsr *v, const struct vsr_event *events, uint32_t count,
         overlaps(update, sizeof(*update), events, input_bytes)) {
         return VSR_EINVAL;
     }
-    struct vsr_status before = v->status;
+    struct vsr_status before;
+    vsr_get_status(v, &before);
     uint32_t before_phase =
         before.configuration == NULL ? UINT32_MAX : before.configuration->phase;
     v->state_changed = false;
@@ -981,8 +983,9 @@ int vsr_step_many(struct vsr *v, const struct vsr_event *events, uint32_t count,
     maybe_stopped(v);
     vsr_protocol_waiting(v);
     vsr_protocol_history_status(v);
-    if (v->state_changed ||
-        observed_change(&before, before_phase, &v->status)) {
+    struct vsr_status after;
+    vsr_get_status(v, &after);
+    if (v->state_changed || observed_change(&before, before_phase, &after)) {
         update->flags |= VSR_UPDATE_STATE_CHANGED;
     }
     update->deadline_ns = deadline(v);
@@ -997,7 +1000,14 @@ int vsr_step(struct vsr *v, const struct vsr_event *event,
 
 void vsr_get_status(const struct vsr *v, struct vsr_status *status)
 {
+    const struct vsr_history_status *old = &v->previous_history;
     *status = v->status;
+    if (old->frozen) {
+        status->restart = old->restart;
+        status->survived = old->survived;
+        status->committed = old->committed;
+        status->applied = old->applied;
+    }
 }
 
 int vsr_deinit(struct vsr *v)

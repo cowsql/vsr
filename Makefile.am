@@ -53,7 +53,8 @@ UNIT_TESTS += tests/unit/crc32c tests/unit/cursor tests/unit/codec \
   tests/unit/faulty_executor tests/unit/link tests/unit/store tests/unit/stream \
   tests/unit/snapshot tests/unit/engine tests/unit/linearize
 INTEGRATION_TESTS = tests/integration/replication tests/integration/normal_contract \
-  tests/integration/reads tests/integration/checkpoints tests/integration/epochs
+  tests/integration/reads tests/integration/checkpoints tests/integration/epochs \
+  tests/integration/restart_join
 INTEGRATION_TESTS += tests/integration/lifecycle tests/integration/transitions \
   tests/integration/audit tests/integration/transfer_audit \
   tests/integration/api_contract
@@ -100,7 +101,8 @@ REGRESSION_TESTS = tests/regression/trim_resend \
   tests/regression/recovery_below_view \
   tests/regression/commit_before_start_view \
   tests/regression/seeded_recovery tests/regression/demoted_before_installed \
-  tests/regression/learner_settles tests/regression/full_group_outage
+  tests/regression/learner_settles tests/regression/restart_join_base \
+  tests/regression/full_group_outage
 FUZZY_TESTS = tests/fuzzy/cluster tests/fuzzy/cluster_extended \
   tests/fuzzy/cluster_late_votes tests/fuzzy/cluster_late_membership \
   tests/fuzzy/cluster_room tests/fuzzy/iocluster
@@ -226,6 +228,10 @@ tests_integration_replication_SOURCES = tests/integration/replication.c \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
 tests_integration_replication_LDADD = $(LIBVSR)
+tests_integration_restart_join_SOURCES = tests/integration/restart_join.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_integration_restart_join_LDADD = $(LIBVSR)
 tests_integration_normal_contract_SOURCES = tests/integration/normal_contract.c \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
@@ -288,6 +294,10 @@ tests_integration_full_log_SOURCES = tests/integration/full_log.c \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
 tests_integration_full_log_LDADD = $(LIBVSR)
+tests_regression_restart_join_base_SOURCES = \
+  tests/regression/restart_join_base.c tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_restart_join_base_LDADD = $(LIBVSR)
 tests_regression_trim_resend_SOURCES = tests/regression/trim_resend.c \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h

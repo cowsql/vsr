@@ -30,8 +30,9 @@ existing `recovery_owed`; if there is none, it sets `VSR_OWED_RESTART`.
 It has no election timer.
 
 The replica also keeps the highest view that a response has told it of. That
-starts at zero, not at the replica's own view, and outlives the round: only
-entering an epoch clears it.
+starts at zero, not at the replica's own view, and outlives the round until
+the replica enters an epoch or learns a later restart number. An earlier
+restart number never supplies a response for the round.
 
 - **Requests.** `recovery_poll` sends RECOVERY to each other member, one
   per poll, and resends on the retry timer. A round that follows a failed
@@ -76,19 +77,30 @@ entering an epoch clears it.
   open in the same way until the primary has taken a checkpoint that does
   ([decisions/promoted-witness-waits-for-checkpoint](../decisions/promoted-witness-waits-for-checkpoint.md)).
 
+The quorum and checkpoint-prefix gates above are the ordinary recovery rules.
+For a later number, the primary's complete, nonpartial offer can suffice:
+`primary_enough` requires a number above the last normal view, no promise
+above the offered view, and, for lost-store debt, a promise in that number.
+Otherwise `q` same-view answers are still required. A foreign selection
+skips the witness's `f + 1` prefix wait and the promoted witness's old-log
+reach test; the [foreign base comparison](restart.md#joining-a-later-number)
+then proves or replaces the old history.
+
 On completion the replica clears `recovery_owed` to `VSR_OWED_NONE`. The
 NORMAL record it stores for that already says that nothing is owed. If the epoch is
 TRANSFERRING it hands the installation to the epoch module, as an epoch
 transfer does; otherwise it becomes NORMAL and acknowledges.
 
-A recovery whose replay ends with an uncommitted RECONFIGURE of the current
-epoch at the log's end (`proposed_boundary`) does not complete: the replica may
+Within one restart number, a recovery whose replay ends with an uncommitted
+RECONFIGURE of the current epoch at the log's end (`proposed_boundary`) does not complete: the replica may
 have voted in the epoch that entry starts (docs/protocol.md "Epoch handoff and
 witnesses"). It stays RECOVERING, still owed the recovery, and restarts its
 selection as after a failure, whether or not it is a member of the
 next group. It leaves either through the epoch module, once it learns that the
 boundary committed, or by completing a round whose history no longer holds the
-entry.
+entry. Joining a later number does not wait on an uncommitted RECONFIGURE:
+the old history is not evidence that the replica voted in the next epoch of
+the later number.
 
 If the recovered history shows that boundary committed, the replay phase waits
 without starting another round: it stores no NORMAL record and keeps
@@ -131,8 +143,9 @@ differs from a recovery in this:
 
 `vsr_transition_boot_loaded` runs once a store is recovered:
 
-1. A recovered checkpoint is handed to `vsr_checkpoint_recover`, which
-   starts its install on a full member; refusal fails the replica.
+1. A recovered checkpoint is handed to `vsr_checkpoint_recover`; refusal
+   fails the replica. It starts an INSTALL on a full member unless the view
+   is in a later restart number than the last normal view.
 2. RETIRED stays RETIRED, with replay off, whatever its phase.
 3. It takes `recovery_owed` from the record. Under replicated durability,
    it preserves `VSR_OWED_STORE`. Otherwise it sets `VSR_OWED_RESTART` only
@@ -140,9 +153,11 @@ differs from a recovery in this:
    INSTALLED or STEADY, and clears the debt in all other cases. An intact
    store cannot forget the flushed installation required to vote in a
    later epoch (decisions/few-records-are-flushed).
-4. A learner in a STEADY epoch starts a warm-up; a learner in an unfinished
-   installation restores toward TRANSITIONING. Either keeps what step 3 set, until
-   it settles.
+4. A view in a later restart number than the last normal view resumes
+   discovery, recovery or the TRANSFERRING epoch path without local replay
+   of the staged base. Otherwise, a learner in a STEADY epoch starts a
+   warm-up; a learner in an unfinished installation restores toward
+   TRANSITIONING. Either keeps what step 3 set, until it settles.
    This comes before step 5 because a learner's WARMING state is recorded as
    a RECOVERING hard state (`vsr_protocol_hard`).
 5. A current member with recovery debt starts quorum recovery in replicated

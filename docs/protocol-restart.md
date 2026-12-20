@@ -1,11 +1,15 @@
 # Restart of a whole group
 
-`n`, `f` and `q = n - f` are those of the [protocol contract](protocol.md).
-The restart number, message and storage formats, and read-barrier checks apply
-already, as do the handoff flushes and recovery rules in “An outage in the
-middle of a membership change”. The core accepts restart orders and messages.
-It does not yet run the survey or round, screen traffic by restart number, or
-join a later number.
+This document is part of the [protocol contract](protocol.md). It says how a group
+goes on after more members than its `f` lost what ordinary recovery needs, what may be
+gone then, and how that is reported. [The adapter reference](vsr-api.md) says how a host
+uses it. `n`, `f` and `q = n - f` are those of the protocol contract.
+
+Restart-aware traffic screening, joining a later number and the read-barrier checks
+are active, as are the handoff flushes and recovery rules in “An outage in the middle
+of a membership change”. The core can join an already installed later history but
+cannot allocate its number. It accepts restart orders and messages without running
+the survey or round.
 
 ## What it is for
 
@@ -71,10 +75,14 @@ histories, so this name stays unique: two logs that hold the same entry hold the
 entries before it, whatever was lost in between. The limits are under "What this does
 not cover".
 
-Restart numbers order first, then epochs, then views. A message of an earlier restart
-number than its receiver's is dropped, unless it asks for something: a RECOVERY, a
-discovery, a RESTART_CALL, or a message of an earlier epoch, which is answered with
-NEW_EPOCH. The answer tells the sender the later number.
+Screen messages against the highest restart number the receiver knows before counting
+epoch or view evidence. Earlier-number traffic is dropped except for recovery and fetch
+requests and START_EPOCH from an older epoch. These requests still obey the epoch, sender
+and readiness checks. An eligible older-epoch request can receive NEW_EPOCH; an eligible
+same-epoch request can learn the later number from the response. A retained revision of an
+earlier number is not served as if it were of the later one. A higher number in an earlier
+epoch does not make the receiver go back to that epoch. CHECKPOINT and EPOCH_STARTED
+promises are scoped to a restart number, not to the view count within it.
 
 ## When a group restarts
 
@@ -178,24 +186,24 @@ as always, and each has flushed the new number before its first acknowledgment i
 
 ## Members that join a later number
 
-Nobody but the leader installs anything in the round. Every other member, whether it took
-part, restarted later or was only cut off, joins the new number in the same way. Learners
-do too.
+A replica can join an installed later number whether it restarted, stayed up, or was cut
+off. A same-epoch message of a later number from a known peer (current membership,
+previous membership or seed) fences the old view. A member asks the group for recovery as
+usual; a learner continues nonvoting discovery of the later history. A valid descriptor
+for a later epoch follows the epoch fence and installation path. Learning the number is
+not itself an offer or a vote: those still require the appropriate sender, nonce and other
+round checks. No offer of an earlier number than the receiver knows can supply the history.
 
-A member that gets a message of a later restart number from a member of its group leaves
-what it was doing and becomes RECOVERING. It asks all members as in any recovery. The
-answer of the primary alone is enough, if
-
-- the member's store didn't lose anything it can't name: its last normal view is of an
-  earlier number, so it never voted in the new one, since it would have flushed that
-  first; and it has promised no ballot above that primary's view, or only ballots of its
-  own or ones that were given up;
-- or it lost its store and has itself promised a ballot of that very number since.
-
-Any other member needs `q` answers, as in every recovery. A learner goes on with its
-warm-up, at a NORMAL member of the later number. A member of an older epoch learns the
-later one from NEW_EPOCH and takes its history from a donor. None of them takes an offer
-of an earlier number than the highest it knows.
+A member's recovery can use the later primary's complete, nonpartial offer without `q`
+responses if the number is later than the member's last normal view, the member's stored
+promise is no higher than the primary's view, and either the store is intact or it records
+a promise in that very number. Otherwise recovery still needs `q` other members in the
+same view, including its primary. A witness joining a later history does not wait for the
+extra `f + 1` full-member checkpoint responses of ordinary recovery; the selected later
+history supplies its anchor. The shortcut relies on retained evidence about voting.
+Even under `VSR_REPLICATED`, the joining replica flushes the installation record
+that advances the restart number of its last normal view. The ballot promises of
+the planned restart round are separate.
 
 **Nothing from an earlier number counts as committed** until it has been compared. A
 member may hold operations that are gone, also ones that it applied and knew to be
@@ -204,17 +212,25 @@ crash doesn't leave the leader as the only copy. It starts from one of three bas
 
 1. Its own checkpoint, if the new history vouches for it: both logs hold the entry that
    one of the two checkpoints closes with.
-2. Otherwise the checkpoint of the new history.
+2. Otherwise the checkpoint of the new history, using its image if rebuilding a full replica.
 3. Otherwise, if the new history has none, the empty state.
 
-It stores that base, with the base's op as its commitment, and the log above it stays as
-far as it continues the base. The client table becomes the base's: an answer to an
-operation that is gone must not be repeated. The application is installed from the base.
-Then the rest of the log is compared, replaced from the first entry that differs, and
-replayed, as in every state transfer. A later crash starts this over.
+The local checkpoint must be at or below the selected commitment and usable in the target
+role. The replica issues a RESTORE even if it keeps that same checkpoint. The RESTORE sets
+the working commitment to the base's op and replaces the client table with the base's, so
+an answer to an operation that is gone is not repeated. The suffix stays if it begins at or
+before the entry after the base. A gap discards it. A full replica installs the base;
+a witness changes only its anchor and protocol state. The replica compares retained entries,
+keeps the common prefix, replaces the divergent suffix, and replays the selected commitment.
 
-A witness that joins doesn't wait for `f + 1` full members to hold the prefix. It has
-prepared nothing in the new number that it could forget.
+In one live incarnation, the old public `(restart, survived, committed, applied)` stays
+visible during the rebuild, even if the working storage and application have gone back.
+The tuple switches to the later history when its installation record is safe: NORMAL for a
+member (with INSTALLED if completing a handoff), or a nonvoting record for a warming learner.
+The record takes the selected offer's report and clears `partial`. A crash before it is safe
+resumes from whatever revision storage recovered: if that revision still names the old last
+normal number, the replica must select and compare again before joining. It does not
+recover the previous incarnation's in-memory status.
 
 ## Why the old number is over
 

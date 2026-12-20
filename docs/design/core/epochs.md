@@ -40,15 +40,18 @@ installed.
    previous one. A replica that the descriptor leaves out takes the epoch into
    its record only, and retires (invariant 12).
 2. **Entering an epoch abandons the old epoch first.** `begin` sets the
-   state to `TRANSITIONING` and the view and last normal view to 0. It ends
+   state to `TRANSITIONING` and resets the view counts to zero. The local view
+   takes the greater of its own restart number and the descriptor message's;
+   the last normal view keeps its own number. This ends
    every old-epoch transition round (`vsr_transition_epoch_entered`) before
    it installs the new configuration with phase `TRANSFERRING`.
 3. **A replica that lacks the boundary fences the old epoch before it adopts
    the new descriptor.** When the boundary is ahead of the local stable
-   commit, or the log is not stored through it, the descriptor waits in the
+   commit, the log is not stored through it, or the descriptor is for a later
+   restart history, it waits in the
    `EPOCH_NEW_FENCE` stage. It is adopted only once
-   `vsr_transition_epoch_fence` reports the fence safe, or once the boundary
-   is committed locally after all. At most one descriptor waits at a time.
+   `vsr_transition_epoch_fence` reports the fence safe, or within the same
+   restart number once the boundary is committed locally after all. At most one descriptor waits at a time.
    While one does, the replica doesn't enter `NORMAL`: `vsr_protocol_normal`
    leaves the state alone when `vsr_epochs_waiting` holds, so a round that
    was already running ends without a `NORMAL` member of the old epoch.
@@ -77,8 +80,9 @@ installed.
    removed donor never sends EPOCH_STARTED.
 7. **`STEADY` requires the promise quorum or a later boundary.** The quorum
    is distinct EPOCH_STARTED promises from at least `count - faults`
-   current members, at least `faults + 1` of them full. A member counts its
-   own promise. The other way in, for a removed donor, is committing the
+   current members, at least `faults + 1` of them full, in the same restart
+   number. A member counts its own promise. Learning a later number clears
+   the counted promises and pending announcements. The other way in, for a removed donor, is committing the
    next epoch's RECONFIGURE entry in this epoch (`successor`). A member or
    learner that commits it leaves this epoch for the next one instead
    (decisions/next-boundary-proves-handoff). A peer's phase never counts.
@@ -99,12 +103,13 @@ installed.
     `VSR_HARD_RECOVERING` (decisions/learner-collects-promises). A member
     takes its role from the new membership. Its applied position resets to
     0 when that role is witness.
-11. **A member that owes a quorum recovery never installs from one donor
-    when the new group tolerates a fault.** The `EPOCH_FENCE` stage asks
+11. **A member that owes recovery follows the recovery path when the new group
+    tolerates a fault.** The `EPOCH_FENCE` stage asks
     `vsr_transition_epoch_recover` before it considers a single-donor
     transfer. That call starts the recovery only for a replica that owes
     one, is a member of the current group, and whose group has
-    `faults > 0`. A learner that restarted without its state owes one until
+    `faults > 0`. That path needs a quorum unless the later primary alone
+    qualifies ([restart.md](restart.md) “Joining a later number”). A learner that restarted without its state owes one until
     it settles it (decisions/learner-settles-its-debt), so this holds when a later
     group admits it before. Epoch entry clears the debt of an intact-store
     restart, which cannot have forgotten an installation in the new epoch.
@@ -210,18 +215,24 @@ into `previous`, and `begin` runs with the entry's membership as current
 and the entry's op as the boundary.
 
 **From a message.** `vsr_epochs_event` consumes every START_EPOCH, NEW_EPOCH
-and EPOCH_STARTED message, so no other module sees them. A START_EPOCH for an
-earlier epoch is answered with NEW_EPOCH, whoever sent it
+and EPOCH_STARTED message, so no other module sees them. It screens by
+restart number first: an earlier-number message can only ask for a redirect
+by START_EPOCH for an earlier epoch. A later number from an earlier epoch
+is ignored. An eligible START_EPOCH for an earlier epoch is answered with
+NEW_EPOCH, whoever sent it
 (`vsr_transition_redirect`): the sender waits for promises or history that the
 members of its epoch no longer give. Any other descriptor for an earlier epoch
-is ignored. One for the current epoch is a request for
-promises (below). One for a later epoch is checked against invariant 1:
+is ignored. A matching descriptor for the current epoch requests promises
+in the same number; in a later number it supplies a restart hint instead.
+A later-number EPOCH_STARTED at the known boundary is likewise a hint, not
+a counted promise. A descriptor for a later epoch is checked against invariant 1:
 
-- Its boundary below the local stable commit latches
-  `VSR_FAILURE_INVARIANT`.
-- When the boundary is already committed and stored locally and the
-  descriptor doesn't leave the replica out, `begin` runs at once, preferring
-  the sender as donor.
+- Within one restart number, its boundary below the local stable commit
+  latches `VSR_FAILURE_INVARIANT`. A descriptor of a later number is not
+  compared to the old commitment and always goes through the old-epoch fence.
+- In the same number, when the boundary is already committed and stored
+  locally and the descriptor doesn't leave the replica out, `begin` runs at
+  once, preferring the sender as donor.
 - Otherwise the descriptor and its members are copied into the pending
   slot, the state becomes `RECOVERING`, the guard is taken, and the stage
   becomes `EPOCH_NEW_FENCE`, whatever stage the module was in. While a
@@ -241,7 +252,7 @@ is outstanding can still start a round and have VIEW_CHANGE stored after the
 fence. That round sends nothing: it waits for the same stores.
 
 The `EPOCH_NEW_FENCE` stage calls `vsr_transition_epoch_fence` while the
-boundary is still ahead of the stable commit. That call sets the state to
+boundary is still ahead of the stable commit or belongs to a later history. That call sets the state to
 `RECOVERING`. Once no store transaction, application batch or result is
 outstanding, it records the old configuration as a `RECOVERING` hard state
 with the stable commit as its commit, and reports when that record is safe.
@@ -251,8 +262,8 @@ is: the stage has moved on. The fence still says its phase, the role that
 starts its own phases.
 A hinted replica that has stored nothing needs no fence, and the call
 reports at once. `begin` runs with the waiting descriptor once the fence is
-safe or the boundary has become committed; entering the epoch consumes the
-fence, so a later handoff records its own. For a descriptor that leaves the
+safe or, within the same number, the boundary has become committed; entering
+the epoch consumes the fence, so a later handoff records its own. For a descriptor that leaves the
 replica out, `leave` runs instead.
 
 **`begin`** sets `TRANSITIONING` and starts the view at `VSR_VIEW_FIRST(number)`,
@@ -262,8 +273,9 @@ boundary). It resets the last normal view's low bits without changing its
 restart number and calls `vsr_transition_epoch_entered`. It installs the
 configuration through `vsr_protocol_configuration` with phase
 `TRANSFERRING` and calls `arm`
-(`enter`). Then it sets the protocol's `replay` flag to whether the replica's
-role is full. A sender that is full in either group replaces the default donor.
+(`enter`). Then it sets the protocol's `replay` flag if the replica is full
+and not joining a later history. A sender that is full in either group
+replaces the default donor.
 When the boundary is already committed and stored, `begin` marks the hard state
 dirty, so the replication module persists the new configuration. Otherwise the
 transfer or quorum recovery that `EPOCH_FENCE` starts marks it dirty, and
@@ -286,7 +298,8 @@ runs. Once the record is safe, the state is `RETIRED`.
 
 1. If `vsr_transition_epoch_recover` starts a quorum recovery in this
    epoch, the stage moves to `EPOCH_CATCHUP` (invariant 11).
-2. If history through the boundary is missing, or the new group makes this
+2. If the view names a later restart number than the last normal view,
+   history through the boundary is missing, or the new group makes this
    replica full while it does not hold the full role yet, the module starts
    a single-donor transfer from `peer` through `vsr_transition_epoch`. It
    starts one once per handoff and only when a donor exists, and moves to
@@ -303,8 +316,12 @@ runs. Once the record is safe, the state is `RETIRED`.
 `INSTALLED` hard state. `persist_phase` sets `issued`, with the new phase in
 `record`, and lets `vsr_protocol_hard` build the record, which asks
 `vsr_epochs_issued` what the phase brings. A member records `VSR_HARD_NORMAL`
-with its last normal view equal to its view. Memory takes that view at once,
-since an offer waits until the record is safe. `persist_phase` refuses while a
+with its last normal view equal to its view. For an ordinary handoff
+memory takes that view at once, since an offer waits until the record is safe.
+For a later-number history, the transfer passes the selected report to the
+epoch module. The INSTALLED record advances `last_normal_view`, takes that
+report and clears `partial`; the new history becomes public only when this
+record is safe. `persist_phase` refuses while a
 store transaction is outstanding or the hard state is dirty, and the poll
 retries it.
 
@@ -333,12 +350,13 @@ not for completion of its sends. The pass is not replayed after boot; the
 recovered full donor announces the new epoch normally
 (decisions/boundary-final-commit).
 
-`send_announcements` sends nothing until `stable_configuration` holds.
-Even under `VSR_REPLICATED`, the safe prefix cannot reach the first record
-of this epoch with its boundary committed until SYNC covers that record.
-The same storage fence applies to NEW_EPOCH redirects. An announcement's
-recipient can thus rely on the sender's intact disk to name the boundary
-again after a crash (decisions/few-records-are-flushed). The function
+`send_announcements` sends nothing until `stable_configuration` holds and
+its view and last normal view name the same restart number. Even under
+`VSR_REPLICATED`, the safe prefix cannot reach the first record of this
+epoch with its boundary committed until SYNC covers that record. The same
+storage fence applies to NEW_EPOCH redirects. An announcement's recipient
+can thus rely on the sender's intact disk to name the boundary again after
+a crash (decisions/few-records-are-flushed). The function
 sends one message per call, walking `cursor` over the current members and
 then the previous members, skipping self. A peer in both groups gets each
 message twice. A round has one of two kinds:
@@ -385,8 +403,9 @@ answering peers that lost its earlier promise.
 
 An EPOCH_STARTED for the current epoch and boundary marks its sender in
 `started` once the promise state belongs to the current epoch, in any
-stage, before this replica has installed too. Senders outside the current
-group are ignored, and so is the message's view.
+stage, before this replica has installed too. Only current members in the
+same restart number count; the view count does not matter. A later number
+can be a hint to recover, but its promise does not count.
 
 ### Reaching `STEADY`
 
@@ -537,8 +556,9 @@ these.
 - **Inconsistent history.** Two cases latch `VSR_FAILURE_INVARIANT`
   through `vsr_fail`: a committed RECONFIGURE whose membership is not for
   the next epoch, which validation already rules out for a logged entry,
-  and a later epoch whose boundary is below the local stable commit. In the crash-only model, either means the local history
-  and the group's disagree.
+  and a later epoch whose boundary is below the local stable commit in the
+  same restart number. In the crash-only model, either means the local
+  history and the group's disagree.
 - **Unusable messages.** A message from a wrong cluster, from self, from an
   unauthorized sender, or for a stale epoch, membership or boundary is
   consumed and changes nothing. A stale START_EPOCH is answered.

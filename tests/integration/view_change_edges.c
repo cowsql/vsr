@@ -577,6 +577,23 @@ static void view_domain_exhausted(uint64_t last_view)
 {
     struct group g = create(3, VSR_DURABLE, true, NULL);
     boot(&g);
+    const uint64_t first = VSR_VIEW_FIRST(VSR_VIEW_RESTART(last_view));
+    if (first != 0) {
+        /* A message in a later restart number calls for recovery, not an
+         * election. Seed the number so this remains an in-number retry. */
+        for (uint32_t i = 0; i < g.count; i++) {
+            struct mem_node *node = g.nodes[i];
+            mem_node_crash(node);
+            struct mem_store *store = mem_node_store(node);
+            struct vsr_hard_state hard =
+                mem_store_recovered(store, mem_store_durable(store))->hard;
+            hard.view = hard.last_normal_view = first;
+            mem_node_seed_hard(node, &hard);
+            CHECK(mem_node_restart(node, (struct vsr_id){i + 1, 2}) == VSR_OK);
+            time_node(&g, i, 0);
+        }
+        boot(&g);
+    }
     g.drop_from = 1;
     const struct vsr_message change = call(2, last_view);
     inject(g.nodes[0], &change);
@@ -590,7 +607,8 @@ static void view_domain_exhausted(uint64_t last_view)
     CHECK(s.failure.code == VSR_FAILURE_EXHAUSTED);
     CHECK(s.failure.operation == 0);
     CHECK(s.view == last_view);
-    CHECK(healthy(g.nodes[1]).view == 0 && healthy(g.nodes[2]).view == 0);
+    CHECK(healthy(g.nodes[1]).view == first &&
+          healthy(g.nodes[2]).view == first);
     mem_cluster_destroy(g.cluster);
 }
 

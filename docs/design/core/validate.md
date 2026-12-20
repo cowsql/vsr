@@ -89,10 +89,12 @@ They are numbered V1 to V10 so that tests and comments can cite them.
    to at most the entry's epoch. NOOP is valid only as a logged entry, with
    a zero request ID and a NULL body.
 10. **V10, boundary ahead of history.** Only recovered hard state may hold
-    an epoch boundary above its committed position, and only in
+    an epoch boundary above its committed position. This is allowed in
     `VSR_HARD_RECOVERING`, `VSR_HARD_TRANSITIONING` or `VSR_HARD_RETIRED` with
-    phase `VSR_EPOCH_TRANSFERRING`. The last is a member that a later epoch left
-    out, which needs none of its history. A log state in a message never may.
+    phase `VSR_EPOCH_TRANSFERRING`. It is also allowed in `VSR_HARD_RECOVERING`
+    in any phase when `view` names a later restart number than `last_normal_view`:
+    a foreign RESTORE may reset working commitment below the boundary even in
+    STEADY. A log state in a message must still cover its epoch boundary.
 
 ## How it works
 
@@ -247,7 +249,7 @@ requires a partial offer to end at `committed + 1`.
 Recovered state checks the same bounds and adds the hard-state rules of
 `struct vsr_hard_state` and the adapter reference's "Initialization":
 `last_normal_view <= view`, equality in NORMAL, the boundary within
-`committed` except in the transferring case of V10, and a checkpoint epoch
+`committed` except in the nonvoting cases of V10, and a checkpoint epoch
 not later than the hard state's. It checks the restart report (`survived`
 and `origin`) as for a log state. Each of these inconsistencies latches
 `VSR_FAILURE_STORAGE`. Identity and domain errors (a zero cluster or

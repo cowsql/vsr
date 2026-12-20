@@ -46,11 +46,13 @@ the fetch server, and [restart.md](restart.md) the restart of a whole group.
    view fence or RECOVERING record is safe before the first vote.
 2. Selection ranks offers by `last_normal_view`, then `log_end`, then the
    lower source ID, and tracks a committed floor: the greatest committed
-   position seen in any offer, gap message, epoch boundary or local state. Each
-   epoch transfer forgets what earlier offers said.
+   position seen in compatible offers, gap messages, the boundary or local
+   state. A later number drops the old floor; each epoch transfer forgets
+   what earlier donors said.
    A selected log whose end does not pass the floor fails the replica with
    `VSR_FAILURE_INVARIANT` (`select_best`).
-3. A committed entry is never truncated or replaced. Drain truncates no
+3. Within one restart number, a committed entry is never truncated or
+   replaced. A later-number join first RESTOREs a base (see [restart.md](restart.md)). Drain truncates no
    stored entry; a chunk entry that differs from a local entry at or below
    `stable_commit` fails the replica; an append whose first entry is at or
    below `stable_commit` fails it too.
@@ -73,12 +75,14 @@ the fetch server, and [restart.md](restart.md) the restart of a whole group.
    revision from RECLAIM too, while it is active.
 7. An offer is made only from a settled local state: the epoch boundary
    committed, the hard state safe, the checkpoint revision reconciled, and
-   `stable_end == written_end == log_end`.
+   `stable_end == written_end == log_end`. The view's restart number must
+   match the last normal view's. A full replica cannot offer while a committed
+   RECONFIGURE still awaits notification in the old epoch.
 8. Only a ready NORMAL member answers RECOVERY, a learner's too, and only the
    primary's response carries a complete offer. A RECOVERING replica offers
    only an INSTALLED boundary prefix, marked partial, for epoch discovery
    ([transfer.md](transfer.md) "Offers and the fetch server").
-9. Recovery selects only when `q` other members of the current membership
+9. Ordinary recovery selects only when `q` other members of the current membership
    have answered in one view, the primary of that view among them, and the
    best offer is that primary's. The view is at or above the replica's
    `last_normal_view`, but may be below its stored view, which it keeps until
@@ -89,11 +93,12 @@ the fetch server, and [restart.md](restart.md) the restart of a whole group.
    holds no RECONFIGURE of the epoch to its end
    (decisions/learner-settles-its-debt). No recovery completes in an
    epoch whose recovered log ends in a RECONFIGURE of that epoch, committed
-   or not. A replica that the current group names as a witness also waits until
+   or not, within the same restart number. A replica that the current group names as a witness also waits until
    `f + 1` full members hold the offer's checkpoint prefix
    (decisions/witness-recovers-after-full-members). Every hard state records
    the debt (`recovery_owed`), and a learner can owe one too
-   (decisions/lost-learner-recovers-by-quorum).
+   (decisions/lost-learner-recovers-by-quorum). See [restart.md](restart.md)
+   for the primary-only and witness-prefix exceptions when joining a later number.
 10. A replica becomes NORMAL after a transfer only once the selected log is
     stable to its end, the committed floor is stable, a full member has
     applied and stored client results as far as `replayed` asks, and a
@@ -167,8 +172,8 @@ per-member array and every descriptor it keeps is inline, sized by
 offer and the target, drops the local offer reference, the voting round and
 all peer flags (pending recovery replies among them), drops pending START_VIEW and
 PREPARE_OK sends, the sent DO_VIEW_CHANGE, the outstanding discovery and
-the warm-up timer, and raises the committed floor to `desired_commit` and
-`status.committed`. It leaves the round kind and its timers to its caller.
+the warm-up timer, and, within the same restart number, raises the committed
+floor to `desired_commit` and working `status.committed`. It leaves the round kind and its timers to its caller.
 
 ### Driving
 
@@ -197,9 +202,10 @@ stays enabled until `vsr_transition_stop`. In order:
 
 `vsr_transition_event` sees every MESSAGE after the epoch module (the
 extension consumes one received while STARTING first). In order:
-it consumes a wrong-cluster message; consumes another epoch's message,
-noting a redirect for an older one; passes CHECKPOINT on to the checkpoint
-module whatever the view; serves GET_STATE and GET_LOG; matches NEW_STATE,
+it consumes a wrong-cluster message; screens by restart number
+([restart.md](restart.md)); handles other epochs, including redirects;
+uses a same-epoch later hint from a known peer to fence local work;
+passes CHECKPOINT on to the checkpoint module; serves GET_STATE and GET_LOG; matches NEW_STATE,
 LOG and STATE_UNAVAILABLE to the target, else to discovery; notes a RECOVERY
 from a non-member, a learner; consumes any other
 message from a non-member or from itself; then takes RECOVERY and
@@ -207,7 +213,7 @@ RECOVERY_RESPONSE, drops PREPARE, COMMIT, START_VIEW or READ_PROBE from
 anyone but the view's primary, drops a lower view, and takes the view-change
 messages and PREPARE or COMMIT gaps. Any other message of a higher view is
 consumed; the rest go on to replication. A fetch is answered whatever its
-sender's membership; RECOVERY is taken whatever its view. PREPARE and
+sender's membership; eligible earlier-number requests can still be answered. PREPARE and
 COMMIT are consumed and dropped during a recovery round or a transfer,
 while WARMING, and while the epoch is TRANSFERRING.
 
@@ -359,7 +365,8 @@ The epoch module drives the handoff (see [epochs.md](epochs.md)). It calls:
   applies; that transfer doesn't clear the debt.
 - `vsr_transition_epoch(peer, boundary)`: start an epoch discovery at
   `peer`, state TRANSITIONING, replay off, no election timer. The floor is the
-  boundary or, if higher, what the replica itself knows to be committed. It
+  boundary or, if higher, what the replica itself knows to be committed in
+  the same restart number. It
   marks the hard state dirty and resets the fence.
   Here and in `vsr_transition_epoch_recover`, a replica that has stored
   nothing yet also marks its identity for writing.
@@ -393,7 +400,7 @@ The epoch module drives the handoff (see [epochs.md](epochs.md)). It calls:
 A transfer for an epoch, or a recovery inside a TRANSFERRING epoch, ends at
 replay with the state TRANSITIONING and no round; the epoch module then
 installs. An epoch transfer whose donor is given up can end the same way with the
-replica's own history ([transfer.md](transfer.md) "Restarting selection").
+replica's own history within the same restart number ([transfer.md](transfer.md) "Restarting selection").
 
 When the replica's epoch has a previous group, a message from an older
 epoch that is a fetch, or comes from a member of either group, sets a

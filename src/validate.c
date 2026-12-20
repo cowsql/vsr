@@ -651,7 +651,12 @@ int vsr_validate_recovered(struct vsr_validation *v,
                         (hard->state == VSR_HARD_RECOVERING ||
                          hard->state == VSR_HARD_TRANSITIONING ||
                          hard->state == VSR_HARD_RETIRED);
-    if (hard->epoch->boundary > hard->committed && !transferring) {
+    /* A foreign RESTORE may go behind even the current epoch's boundary.
+     * Its nonvoting record retains the epoch and resumes the comparison. */
+    const bool joining =
+        hard->state == VSR_HARD_RECOVERING &&
+        VSR_VIEW_RESTART(hard->view) > VSR_VIEW_RESTART(hard->last_normal_view);
+    if (hard->epoch->boundary > hard->committed && !transferring && !joining) {
         TRY(inconsistent(v, VSR_FAILURE_STORAGE));
     }
     TRY(log_bounds(v, recovered->log_begin, recovered->log_end, hard->committed,
