@@ -63,9 +63,6 @@ static uint32_t fail_hits;
 static uint32_t shorten_to;
 static uint32_t enter_calls;
 static uint32_t submit_calls;
-static bool check_drain_tail;
-static bool checked_cancel_enter;
-static uint32_t drain_tail;
 static int (*real_enter)(const struct uring_executor_ring *ring,
                          uint32_t to_submit, uint32_t min_complete,
                          uint32_t flags, const void *arg, size_t arg_size);
@@ -98,15 +95,6 @@ static int scripted_enter(const struct uring_executor_ring *ring,
                           uint32_t flags, const void *arg, size_t arg_size)
 {
     enter_calls++;
-    if (check_drain_tail) {
-        CHECK(to_submit == 0);
-        CHECK(atomic_load(ring->sq_tail) == drain_tail);
-        if ((flags & (IORING_ENTER_GETEVENTS | IORING_ENTER_SQ_WAKEUP)) ==
-            IORING_ENTER_GETEVENTS) {
-            CHECK(atomic_load(ring->sq_head) == drain_tail);
-            checked_cancel_enter = true;
-        }
-    }
     if (to_submit != 0) {
         submit_calls++;
     }
@@ -506,9 +494,56 @@ static void scenario_short_between_chains(void)
     CHECK(uring_executor_deinit(&ex) == 0);
 }
 
-/* Stop with the SQ thread asleep and one published entry pending. Cancel
- * must follow consumption of the published entry, not publish or consume a
- * second entry the driver has only prepared locally. */
+/* NEED_WAKEUP can be visible before the kernel rechecks the tail and goes
+ * to sleep. Withholding the syscall alone cannot keep an entry pending.
+ * Give the driver a private tail and flags until teardown retries the wake;
+ * then expose the published entry to the real kernel, not the local tail. */
+static struct {
+    struct uring_executor_ring *ring;
+    _Atomic uint32_t *kernel_tail;
+    _Atomic uint32_t *kernel_flags;
+    _Atomic uint32_t tail;
+    _Atomic uint32_t flags;
+    uint32_t start;
+    uint32_t held_wakes;
+    bool released;
+    bool checked_cancel_enter;
+} sqpoll_gate;
+
+static int drain_enter(const struct uring_executor_ring *ring,
+                       uint32_t to_submit, uint32_t min_complete,
+                       uint32_t flags, const void *arg, size_t arg_size)
+{
+    uint32_t tail = atomic_load(ring->sq_tail);
+
+    CHECK(to_submit == 0);
+    CHECK(tail == sqpoll_gate.start + 1);
+    if (!sqpoll_gate.released) {
+        CHECK(flags & IORING_ENTER_SQ_WAKEUP);
+        CHECK(atomic_load(sqpoll_gate.kernel_tail) == sqpoll_gate.start);
+        CHECK(atomic_load(ring->sq_head) == sqpoll_gate.start);
+        /* Hold back the submit wake and the first teardown wake. Success
+         * from enter alone must not be taken as consumption. */
+        if (sqpoll_gate.held_wakes < 2) {
+            sqpoll_gate.held_wakes++;
+            return 0;
+        }
+        sqpoll_gate.ring->sq_tail = sqpoll_gate.kernel_tail;
+        sqpoll_gate.ring->sq_flags = sqpoll_gate.kernel_flags;
+        atomic_store_explicit(sqpoll_gate.kernel_tail, tail,
+                              memory_order_release);
+        sqpoll_gate.released = true;
+    }
+    if ((flags & (IORING_ENTER_GETEVENTS | IORING_ENTER_SQ_WAKEUP)) ==
+        IORING_ENTER_GETEVENTS) {
+        CHECK(atomic_load(ring->sq_head) == tail);
+        sqpoll_gate.checked_cancel_enter = true;
+    }
+    return real_enter(ring, to_submit, min_complete, flags, arg, arg_size);
+}
+
+/* Start teardown with one published entry pending. Cancel must follow
+ * consumption of that entry without publishing a second, local-only entry. */
 static void scenario_sqpoll_drain(void)
 {
     struct uring_executor_options o = options();
@@ -529,26 +564,32 @@ static void scenario_sqpoll_drain(void)
     struct uring_executor_ring *ring = &uring->ring;
     uint64_t deadline = clock_ns() + 2000000000u;
 
-    while ((atomic_load(ring->sq_flags) & IORING_SQ_NEED_WAKEUP) == 0) {
+    /* Let the wake poll submitted by init reach the kernel first. */
+    sqpoll_gate.start = atomic_load(ring->sq_tail);
+    while (atomic_load(ring->sq_head) != sqpoll_gate.start) {
         CHECK(clock_ns() < deadline);
         CHECK(nanosleep(&step, NULL) == 0);
     }
+    sqpoll_gate.ring = ring;
+    sqpoll_gate.kernel_tail = ring->sq_tail;
+    sqpoll_gate.kernel_flags = ring->sq_flags;
+    atomic_store(&sqpoll_gate.tail, sqpoll_gate.start);
+    atomic_store(&sqpoll_gate.flags, IORING_SQ_NEED_WAKEUP);
+    ring->sq_tail = &sqpoll_gate.tail;
+    ring->sq_flags = &sqpoll_gate.flags;
     real_enter = ring->enter;
-    ring->enter = scripted_enter;
-    plan(ENTER_EVENTS, 0, 1); /* Trap the wake without waking the thread. */
+    ring->enter = drain_enter;
     nops(batch, 2, 1000);
     batch[0].opcode = VSR_IO_SQE_TIMEOUT;
     batch[0].offset = 60000000000u;
     CHECK(ex.ops->submit_and_wait(ex.ctx, batch, 1, &taken, 0, 0, 0) == 0);
-    CHECK(taken == 1 && fail_hits == 1 && submit_calls == 0);
-    drain_tail = atomic_load(ring->sq_tail);
-    CHECK(drain_tail - atomic_load(ring->sq_head) == 1);
+    CHECK(taken == 1 && sqpoll_gate.held_wakes == 1);
+    CHECK(atomic_load(ring->sq_tail) - atomic_load(ring->sq_head) == 1);
     vsr_io_ring_prep(uring->kit, &batch[1],
                      &ring->sqes[ring->sq_local_tail & ring->sq_mask]);
     ring->sq_local_tail++;
-    check_drain_tail = true;
     CHECK(uring_executor_deinit(&ex) == 0);
-    CHECK(checked_cancel_enter);
+    CHECK(sqpoll_gate.checked_cancel_enter);
     free(memory);
 }
 
