@@ -519,11 +519,17 @@ static uint32_t hook_step(void *ctx, const struct vsr_io_op *ops,
     }
     /* COMPLETEs first, so that no request is ever in front of one. */
     if (s->stopping) {
-        return added < capacity ? added + stop(s, &events[added]) : added;
+        if (added < capacity) {
+            added += stop(s, &events[added]);
+        }
+    } else {
+        while (added < capacity && take_request(s, &events[added])) {
+            added++;
+        }
     }
-    while (added < capacity && take_request(s, &events[added])) {
-        added++;
-    }
+    /* The legacy loop may skip hook_prepare when its SQ batch is full, but
+     * always calls this hook before waiting. */
+    kv_connections_flush(&s->connections);
     return added;
 }
 
