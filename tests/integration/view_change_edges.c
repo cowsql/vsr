@@ -892,6 +892,54 @@ static enum verdict response_filter(struct group *g,
                : DELIVER;
 }
 
+static bool same_nonce(struct vsr_nonce a, struct vsr_nonce b)
+{
+    return memcmp(&a, &b, sizeof(a)) == 0;
+}
+
+static enum verdict
+hold_recovery_replies(struct group *g, const struct vsr_message *m, uint64_t to)
+{
+    (void)g;
+    return to == 4 || m->type == VSR_MSG_RECOVERY_RESPONSE ? HOLD : DELIVER;
+}
+
+/* docs/protocol.md "Restart and persistence": only replicas named by the
+ * group get a reply to RECOVERY. Test both a primary and a backup. */
+static void recovery_requires_membership(void)
+{
+    struct group g = create(3, VSR_DURABLE, true, NULL);
+    boot(&g);
+    g.filter = hold_recovery_replies;
+    for (uint32_t i = 0; i < 2; i++) {
+        const struct vsr_recovery outsider = {{{4, 1}, 1}, NULL};
+        struct vsr_message request = control(4, VSR_MSG_RECOVERY, 0, 0);
+        request.body = &outsider;
+        inject(g.nodes[i], &request);
+    }
+    drive(&g);
+    CHECK(mem_cluster_messages(g.cluster) == 0);
+
+    const struct vsr_recovery member = {{{3, 1}, 1}, NULL};
+    struct vsr_message request = control(3, VSR_MSG_RECOVERY, 0, 0);
+    request.body = &member;
+    for (uint32_t i = 0; i < 2; i++)
+        inject(g.nodes[i], &request);
+    drive(&g);
+    for (uint32_t i = 0; i < 2; i++) {
+        const size_t index =
+            find_message(&g, VSR_MSG_RECOVERY_RESPONSE, i + 1, 3);
+        CHECK(index != SIZE_MAX);
+        uint64_t to;
+        const struct vsr_message *message =
+            mem_cluster_message(g.cluster, index, &to);
+        const struct vsr_recovery *reply = message->body;
+        CHECK(same_nonce(reply->nonce, member.nonce));
+        CHECK((reply->state != NULL) == (i == 0));
+    }
+    mem_cluster_destroy(g.cluster);
+}
+
 /* docs/protocol.md: "Recovery does not downgrade VIEW_CHANGE to NORMAL, undo
  * RETIRED, or turn TRANSFERRING into readiness" and "Missing state requires
  * quorum recovery". A durable store that persisted RECOVERING before the
@@ -936,11 +984,6 @@ static enum verdict calls_filter(struct group *g, const struct vsr_message *m,
         g->calls++;
     }
     return DROP;
-}
-
-static bool same_nonce(struct vsr_nonce a, struct vsr_nonce b)
-{
-    return memcmp(&a, &b, sizeof(a)) == 0;
 }
 
 /* A START_VIEW_CHANGE for view 1 from one run of a replica, at replica 2. */
@@ -1241,6 +1284,8 @@ int main(int argc, char **argv)
         duplicate_start_view();
     if (SELECTED("restart-recovering"))
         restart_while_recovering();
+    if (SELECTED("recovery-membership"))
+        recovery_requires_membership();
     if (SELECTED("votes-in-rounds"))
         votes_in_rounds();
     if (SELECTED("vote-moves-nobody"))

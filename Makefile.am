@@ -99,8 +99,7 @@ REGRESSION_TESTS = tests/regression/trim_resend \
   tests/regression/hard_state_continues \
   tests/regression/recovery_below_view \
   tests/regression/commit_before_start_view \
-  tests/regression/seeded_recovery tests/regression/demoted_before_installed \
-  tests/regression/learner_settles
+  tests/regression/seeded_recovery tests/regression/demoted_before_installed
 FUZZY_TESTS = tests/fuzzy/cluster tests/fuzzy/cluster_extended \
   tests/fuzzy/cluster_late_votes tests/fuzzy/cluster_late_membership \
   tests/fuzzy/cluster_room tests/fuzzy/iocluster
@@ -464,10 +463,6 @@ tests_regression_learner_restart_SOURCES = tests/regression/learner_restart.c \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
 tests_regression_learner_restart_LDADD = $(LIBVSR)
-tests_regression_learner_settles_SOURCES = tests/regression/learner_settles.c \
-  tests/lib/memory.c tests/lib/memory.h \
-  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
-tests_regression_learner_settles_LDADD = $(LIBVSR)
 tests_regression_learner_follows_SOURCES = tests/regression/learner_follows.c \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h

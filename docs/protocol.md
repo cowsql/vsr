@@ -176,9 +176,10 @@ A replica that lost its state may have voted in a later group than the one it
 restarts with, and can't know it. So a replica that starts with RECOVER and has
 no store, or only one kept in replicated mode, owes a quorum recovery, also when
 neither its seed nor its stored group names it. Outside every group it knows it
-warms up as any learner does. It pays with a quorum recovery in the first learned
-epoch that names it and tolerates a fault. The hard state records the debt, so
-that a durable store written during warm-up doesn't hide it at the next restart.
+warms up as any learner does, without clearing the debt. It pays with a quorum
+recovery in the first learned epoch that names it and tolerates a fault. The
+hard state records the debt, so a durable store written during warm-up doesn't
+hide it at the next restart.
 A learner whose durable store survived and records no debt owes nothing.
 
 Count a learner that restarted without durable state (every restart in replicated
@@ -195,7 +196,8 @@ are unvalidated pre-crash metadata, and a discovery offer would let a peer
 install them as a NORMAL history. It still serves range fetches of a revision
 it published before recovering, whose metadata and contents are fixed.
 Recovery responses come only from NORMAL current members and echo a fresh
-nonce. A RECOVERY from a sender the group doesn't name gets no answer.
+nonce. A RECOVERY in the receiver's epoch from a sender the group doesn't name
+gets no answer.
 Non-primary responses have `state=NULL`, and their `number` is the last op the
 sender has stored; the highest-view primary supplies the authoritative complete log
 offer. Responses from different epochs are never combined. A newly learned view or

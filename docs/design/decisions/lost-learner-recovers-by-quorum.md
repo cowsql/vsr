@@ -8,6 +8,7 @@ stored group names it. It warms up as a learner meanwhile, and pays in the
 first epoch that names it and tolerates a fault. Every hard state records
 whether one is owed (`recovery_owed`). A replica that starts with JOIN owes
 none, and neither does one whose `VSR_DURABLE` store survived and records none.
+Ordinary warm-up and epoch promise collection do not clear a debt.
 
 Why: the seed only says which group the replica knew first. A replica that a
 RECONFIGURE admitted votes in the new group, and after losing its state it
@@ -31,11 +32,12 @@ tells operators how to avoid it.
 
 Rejected:
 
-- We tried having a learner ask a quorum of a group that didn't name it to
-  prove that it couldn't have voted in a later epoch. That required another
-  round during warm-up and a reply slot on each member, neither part of the
-  paper's recovery. Replacing a failed member needs neither: the learner
-  counts against the new group's `f` and recovers from its remaining quorum.
+- A learner-only recovery round was tried and removed. It asked a quorum of
+  the group the learner followed to prove that it hadn't yet ended, so the
+  learner couldn't have voted in a later epoch. This added a round to warm-up
+  and a nonmember reply slot on each member, neither part of the paper's
+  recovery. Replacing a failed member needs neither: the learner counts against
+  the new group's `f` and recovers from its remaining quorum.
 
 - Requiring it only when no store is left. Under `VSR_REPLICATED` a power cut
   loses what wasn't flushed, so a surviving store can be older than the

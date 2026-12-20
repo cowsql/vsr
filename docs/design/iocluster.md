@@ -234,9 +234,10 @@ unrecovered safety state. A member *owes a recovery* from its peers:
   a crash before its store was `READY` for the first time or while that holds
   nothing durable yet (`ioc_forgets`);
 
-until a status after its next start reports it `NORMAL`, or a learner has settled it
-([iocluster-members.md](iocluster-members.md) "Failure budget"). At most `f`
-members owe a recovery at once, and successive restarts don't reset it. Under
+until a status after its next start reports it `NORMAL` as a member. `WARMING`
+does not clear the debt ([iocluster-members.md](iocluster-members.md) "Failure
+budget"). At most `f` members owe a recovery at once, and successive restarts
+don't reset it. Under
 flag `32` that holds in each configuration in force
 ([iocluster-members.md](iocluster-members.md) "Failure budget"). So
 under `VSR_REPLICATED` at most `f` members are down or recovering at once,

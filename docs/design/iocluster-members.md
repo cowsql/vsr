@@ -30,7 +30,8 @@ started again.
    every family's crash and damage. It is checked after every action.
 3. **No proposal is beyond its own `f`.** A RECONFIGURE is sent only while at
    most `f` members of the group it names are down or owe a recovery, by the
-   budget's count or by what their stores record (`recovery_owed`).
+   budget's count or by what their stores record (`recovery_owed`). Learners
+   that are behind are not candidates, and each named replica counts at most once.
 4. **The group keeps three to five members**, all full, with
    `f = (n - 1) / 2`.
 
@@ -88,15 +89,15 @@ may be held in force a little longer than it is, never shorter.
 ### Failure budget
 
 In each configuration in force, at most its `f` members owe a recovery or are
-dead (`ioc_may_owe`). A member *owes a recovery* as [iocluster.md](iocluster.md)
-"Failure budget" says. A learner's debt ends when it is `NORMAL` as a member, or,
-under `VSR_DURABLE`, once its store says so: its latest hard state, on media, records
-no debt (decisions/learner-settles-its-debt).
-A replica that no configuration in force names may be lost at any time.
+dead (`ioc_may_owe`). A replica *owes a recovery* as [iocluster.md](iocluster.md)
+"Failure budget" says. An owing learner keeps the debt through warm-up; it counts
+against the proposed group's `f` until it recovers as a member. A replica that no
+configuration in force names may be lost at any time.
 
 With a group {1, 2, 3} whose member 3 is dead and a ready learner 4, the proposal
-is {1, 2, 4}, `f` 1. While it is open neither 1 nor 2 may come to owe a recovery,
-since the old group would lack two; 4 may.
+is {1, 2, 4}, `f` 1. It can name owing learner 4 if 1 and 2 are available,
+but not if 2 is down too. While it is open neither 1 nor 2 may come to owe a
+recovery, since the old group would lack two.
 
 Rejected: the core scheduler's rule, the smallest `f` over the union of all
 memberships any live replica holds. A dead member would then forbid every other
@@ -208,14 +209,12 @@ their nodes cleared. It also runs profile 1983, every flag, with the same seeds,
 whose client programs follow the group through its epochs
 ([iocluster.md](iocluster.md) "Clients").
 
-`ioc_members_examples` works the example of "Failure budget" without a world, and
-one for each configuration in force that only that one refuses.
+`ioc_members_examples` works the example of "Failure budget" without a world,
+checks that a learner both down and owing counts only once, and checks a case
+for each configuration in force that only that one refuses.
 
 ## Known limits
 
-- Under `VSR_REPLICATED` a learner that has settled counts as owing until it is
-  `NORMAL`. Its store can't tell: a surviving one may record no debt from before the
-  crash, and one that records none already isn't written again.
 - Not drawn: witnesses and role changes, an `f` below the greatest, a disjoint
   group, CHECK_EPOCH, and a group below three members. The core's scheduler draws
   them (`tests/README.md`, flag `32`).
