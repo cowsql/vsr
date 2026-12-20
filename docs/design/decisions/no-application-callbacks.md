@@ -12,9 +12,15 @@ caller leases) and its own rails (`HANDSHAKE`, `STREAM_*`, `STATUS`,
 `LINK_WANTED`); the application answers with events. The engine is a filter over the core's
 contract, not a second contract.
 
-The only callbacks in `vsr-io.h` are the four optional hooks of
-`vsr_io_run` (`struct vsr_io_hooks`: complete, step, prepare, refused),
-which exist only for the convenience of the ready-made loop.
+The application drives the loop; the engine calls no application handlers.
+Setup and teardown use the executor's registration callbacks, and init also
+uses its entropy callback.
+
+A forwarded rail's descriptor (for example a STATUS copy or a HANDSHAKE
+descriptor) lives in its forwarded ring entry. Consume or copy it before the
+next call into the engine, except for the status accessors. In particular,
+`vsr_io_complete`, `vsr_io_poll` and `vsr_io_submit` can reuse the entry.
+Forwarded core ops retain the pin and completion rules of `vsr.h`.
 
 Why: the same op and event shape as the core keeps the application core
 pure, which is what makes it testable in the virtual cluster without I/O,
@@ -25,4 +31,6 @@ knows.
 
 Rejected: a struct of application callbacks, one per operation (apply, read,
 capture, install and so on). It would make the application impure, give it a
-second contract to learn, and stop it sharing the engine's loop.
+second contract to learn, and take scheduling away from the caller.
+Copying rail descriptors into separate caller buffers would add storage for
+each op kind.

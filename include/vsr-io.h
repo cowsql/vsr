@@ -32,10 +32,10 @@
  *
  * Ownership rules of vsr.h apply unchanged: leases pin input graphs, ops pin
  * output graphs, and every op except RELEASE and the informational kinds
- * listed below receives exactly one completion. No thread other than the owner
- * touches an engine, except through vsr_io_wake. There is no malloc on any
- * path: memory regions come from the caller, sized by the layout functions,
- * and are registered with the executor where the kernel benefits.
+ * listed below receives exactly one completion. Only the owner thread touches
+ * an engine. The caller wakes its own loop. There is no malloc on any path:
+ * memory regions come from the caller, sized by the layout functions, and are
+ * registered with the executor where the kernel benefits.
  *
  * Platform: Linux >= 6.18, driven through the io_uring syscalls directly
  * (no liburing; the library depends on libc alone). Required features are
@@ -579,8 +579,6 @@ struct vsr_io_options {
                                      long after its dial, -ETIMEDOUT; 0:
                                      handshake_timeout_ns. */
     uint64_t idle_timeout_ns;     /* Close a link idle this long; 0 never. */
-    uint64_t wait_min_ns;         /* vsr_io_run: completion batching. */
-    uint32_t wait_min_complete;   /* vsr_io_run: completions to batch for. */
     uint32_t send_coalesce_bytes; /* Gather up to this many bytes per send. */
     uint32_t zero_copy_bytes;     /* Sends at or above use SEND_ZERO_COPY. */
     uint32_t stream_chunk_bytes;  /* Bulk stream frame payload. */
@@ -614,14 +612,15 @@ int vsr_io_init(const struct vsr_io_options *options,
                 const struct vsr_io_region *metadata,
                 const struct vsr_io_region *payload, struct vsr_io **out);
 /* Stops accepting and closes every link and stream after their pins end.
- * EBUSY while a replica is attached, else OK (also when called again).
- * Asynchronous: keep driving the loop until vsr_io_stats.closed, then
- * deinit, which releases the executor registrations. */
+ * EBUSY until every replica is detached, else OK (also when called again).
+ * Drive the primitives until vsr_io_stats.closed: every operation slot is
+ * free, every listener and link is FREE, no stream is active, no accepted
+ * descriptor is pending CLOSE, and no engine file-slot clear remains. Then
+ * deinit releases the engine's registrations. This is not a drain of the
+ * caller's ring: before freeing memory the kernel might access, ensure all
+ * such I/O has completed or has been cancelled and reaped. */
 int vsr_io_close(struct vsr_io *io);
 int vsr_io_deinit(struct vsr_io *io); /* EBUSY until closed. */
-/* Thread-safe. Wakes the owner's loop; the next poll sees nothing new.
- * Does nothing if the executor does not supply wake. */
-void vsr_io_wake(struct vsr_io *io);
 
 /*
  * Node table and authorization. A node must be set before it is authorized
@@ -702,24 +701,19 @@ int vsr_io_node_status(const struct vsr_io *io, uint64_t node,
  *
  * One iteration, in this order (see docs/design/io/overview.md, "A loop-less
  * library", for the diagram):
- *   1. reap:     ex->reap(); for each cqe: owner tag == engine ?
- *                vsr_io_complete() : the caller's own handling
- *   2. run:      do { vsr_io_poll(); caller steps; vsr_io_submit(); }
- *                while (ops returned or events submitted)
- *   3. prepare:  vsr_io_prepare() into the batch; caller appends its own
- *                records; deadline = min(engine, caller)
- *   4. block:    ex->submit_and_wait(batch, want, min_wait, deadline)
- * When submit_and_wait returns an errno (decisions/errno-classes):
- *   - a programming one (EINVAL, EBADF, EFAULT...) stops the loop: the
- *     engine cannot know what became of its records;
- *   - any other refused the records from *taken on. Keep them, in order,
- *     less the PROVIDE records when *taken > 0 (those ran). Then make one
- *     call with no records, want 1 and the deadline now + the backoff:
- *     connect_backoff_ns << min(n - 1, 4) after the n-th refusal in a row.
- *     The iterations after it reap and run as usual but skip step 3, the
- *     caller's records included: each offers the kept records first and
- *     alone, until a call takes them all. A PROVIDE record points at
- *     buffers that the next vsr_io_prepare rewrites.
+ *   1. Reap completions and route by owner tag to vsr_io_complete or the
+ *      caller's own handler.
+ *   2. Call vsr_io_poll, handle the returned ops, and offer the caller's
+ *      events with vsr_io_submit. Repeat while ops were returned, events
+ *      were taken, or VSR_IO_POLL_MORE is set.
+ *   3. Call vsr_io_prepare once there is room for the entire engine batch.
+ *      Submit its records in order, together, and keep the caller's own
+ *      records outside that batch. A PROVIDE record points at buffers that
+ *      the next vsr_io_prepare rewrites.
+ *   4. Wait as appropriate, no later than the earlier of the engine's and
+ *      the caller's deadlines. The caller owns submission errors and waits;
+ *      the engine does not retry submissions.
+ *
  * vsr_io_complete only translates and queues. vsr_io_poll steps every core
  * with its queued events plus one TIME(now) event, coalescing through
  * vsr_step_many, executes what the engine owns into internal link and store
@@ -730,11 +724,8 @@ int vsr_io_node_status(const struct vsr_io *io, uint64_t node,
  * deadline (core deadlines, dial backoff, handshake and idle timeouts,
  * flush interval, sync delay, stream inactivity, clients-file retries,
  * completions it holds back) is reported as the *deadline_ns of
- * vsr_io_prepare, which the loop passes to submit_and_wait.
- * The iteration is therefore the batching boundary, and wait_min_ns/want
- * in step 4 trade latency for batching.
- * now_ns is read once per iteration from the executor and shared by caller
- * and engine so simulation time reaches the core through the same path.
+ * vsr_io_prepare. The caller supplies now_ns from its monotonic clock to
+ * poll and prepare, using the same sample throughout one iteration.
  * ---------------------------------------------------------------------- */
 
 enum vsr_io_poll_flags {
@@ -747,9 +738,10 @@ int vsr_io_complete(struct vsr_io *io, const struct vsr_io_cqe *cqes,
                     uint32_t count);
 int vsr_io_poll(struct vsr_io *io, uint64_t now_ns, struct vsr_io_op *ops,
                 uint32_t capacity, uint32_t *count, uint32_t *flags);
-/* Accepts a prefix of events in order; unconsumed events are resubmitted
- * after the next poll. Reasons for stopping mirror vsr_step_many. A full queue
- * is AGAIN. EINVAL: TIME, MESSAGE, ROOM and CLIENT_ROOM events (the engine
+/* Accepts a prefix of events in order. The caller still owns unconsumed events
+ * and their leases. A full queue is AGAIN; the caller can offer those events
+ * again after polling. A STREAM_OPEN without room for a stream or link is
+ * ELIMIT. EINVAL: TIME, MESSAGE, ROOM and CLIENT_ROOM events (the engine
  * gives its cores those itself), a replica not attached or STOPPED, a lease
  * with VSR_IO_LEASE_ENGINE set, data without a lease or a lease without data,
  * and after a STOP every REQUEST, CLIENT_QUERY, READ and CHECKPOINT for that
@@ -760,40 +752,12 @@ int vsr_io_submit(struct vsr_io *io, const struct vsr_io_event *events,
 /* Fills at most capacity records (at least 5: EINVAL below); *deadline_ns
  * is the earliest engine deadline or VSR_NO_DEADLINE, or the engine's
  * current time when the records filled capacity or a stream waits for
- * nothing but the next poll, and must reach submit_and_wait. Records left
- * over stay queued. The four calls above never call the executor:
+ * nothing but the next poll. Records left over stay queued. The four calls
+ * above never call the executor:
  * registration work goes out as FILES_UPDATE and PROVIDE records
  * (decisions/pure-engine-primitives). */
 int vsr_io_prepare(struct vsr_io *io, uint64_t now_ns, struct vsr_io_sqe *sqes,
                    uint32_t capacity, uint32_t *count, uint64_t *deadline_ns);
-
-/*
- * Ready-made loop for callers without one. It is the iteration above, with
- * its rule for a refused submission, and four optional application hooks.
- * complete receives the caller's completions; step receives forwarded ops
- * and returns events to submit; prepare appends the caller's records and
- * returns its deadline; refused receives each event the engine refuses
- * with EINVAL or ELIMIT (a STREAM_OPEN without a free stream or link) and
- * that status, before the event is dropped. AGAIN keeps events for the next
- * round. vsr_io_stats.waiting shows the errno of a refused submission while
- * it is neither a shortage nor a programming error, until a call takes
- * every record. vsr_io_run returns OK when every replica is detached and
- * the engine is closed, or vsr_io_stats.failure once set: a programming
- * errno from submit_and_wait sets it. If the executor does not supply now,
- * reap or submit_and_wait, vsr_io_run returns VSR_EINVAL before entering the
- * loop or calling any hook.
- */
-struct vsr_io_hooks {
-    void *ctx;
-    void (*complete)(void *ctx, const struct vsr_io_cqe *cqe);
-    uint32_t (*step)(void *ctx, const struct vsr_io_op *ops, uint32_t count,
-                     struct vsr_io_event *events, uint32_t capacity);
-    uint64_t (*prepare)(void *ctx, struct vsr_io_sqe *sqes, uint32_t capacity,
-                        uint32_t *count);
-    void (*refused)(void *ctx, const struct vsr_io_event *event, int status);
-};
-
-int vsr_io_run(struct vsr_io *io, const struct vsr_io_hooks *hooks);
 
 /* -------------------------------------------------------------------------
  * Application boundary: forwarded ops and caller events
@@ -1392,14 +1356,14 @@ struct vsr_io_stats {
     uint32_t streams;
     uint32_t slabs_free;
     uint32_t closed; /* 1 once vsr_io_close has finished. */
-    int32_t failure; /* Negative errno of a fatal executor error. */
+    int32_t failure; /* Negative errno of a fatal completion, or 0. */
     /* Positive errno of an environment failure the engine waits out and
      * retries after its backoff (an errno that is neither a shortage nor a
      * programming error, such as EADDRINUSE), or 0: a listener's, lowest
-     * index first, else a failed clear of an engine file slot, else
-     * vsr_io_run's last refused submission. It stays until what failed
-     * succeeds. A shortage (ENOMEM, ENOBUFS, EAGAIN, EBUSY, EINTR, EMFILE,
-     * ENFILE) is retried too, and never shown. */
+     * index first, else a failed clear of an engine file slot. It stays until
+     * what failed succeeds. A shortage (ENOMEM, ENOBUFS, EAGAIN, EBUSY,
+     * EINTR, EMFILE, ENFILE) is retried too, and never shown. Submission and
+     * wait errors belong to the caller, not to these stats. */
     int32_t waiting;
     uint64_t bytes_sent;
     uint64_t bytes_received;

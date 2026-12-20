@@ -371,8 +371,8 @@ Flags `32` and `128` together are not in the table. Seeds 1 to 40 at profile 160
   checks (the bytes a record reads, and provided buffers, checksummed
   until they come back) abort the test. `pure_executor` and
   `faulty_executor` wrap its executor handle like any other.
-- **I/O layer** (`docs/design/io/`). The engine's purity rule, which W5
-  enforces, and its loop are in [io/engine.md](io/engine.md); the executor
+- **I/O layer** (`docs/design/io/`). The engine primitives and their purity
+  rule, which W5 enforces, are in [io/engine.md](io/engine.md); the executor
   contract the conformance suite checks and the fault wrapper keeps is in
   [io/uring.md](io/uring.md); the store's recovery, which F5 and the store's
   walks check, in [io/store-format.md](io/store-format.md); the decoders F3

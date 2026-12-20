@@ -13,8 +13,8 @@ Formerly: 130
   core and dropped, their leases returned. `vsr_io_submit` refuses what
   the caller submits after it (decisions/caller-event-rings).
 - Each STATUS op carries its own copy of the status in its ring entry,
-  valid until the next `vsr_io_complete`, `vsr_io_poll` or
-  `vsr_io_submit` (decisions/ready-made-loop).
+  with the same borrowed lifetime as the other forwarded rail descriptors
+  (decisions/no-application-callbacks).
 - `vsr_io_detach` is `EBUSY` while a forwarded op in the ring names the
   replica, while the store holds packed bytes not yet written, or while a
   deferred completion waits, besides the in-flight writes of

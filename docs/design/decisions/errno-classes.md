@@ -1,36 +1,33 @@
-# An errno is a shortage, an environment fault or a programming error, and only the last stops the engine
+# Classify listener and slot-clear errors as shortages, environment faults or programming errors
 
 Governs: `src/io/errors.h`, `src/io/engine.c`, `src/io/engine.h`, `src/io/loop.c`, `src/io/link.c`, `src/io/store.c`, `src/io/uring.c`, `include/vsr-io.h`, `tests/unit/engine_tables.c`
 
-One written classification decides what an errno does to the engine as a
-whole. `vsr_io_errno_class(result)` in `src/io/errors.h` takes a negative
-errno; the header includes nothing of the engine, so an executor uses it too.
+`vsr_io_errno_class(result)` in `src/io/errors.h` classifies a negative
+errno. The engine uses the classification for listener setup (`SOCKET`,
+`BIND`, `LISTEN`), `ACCEPT` and the `FILES_UPDATE` of -1 that clears an
+engine file slot.
 
 | Class | Errnos | What follows |
 | --- | --- | --- |
 | shortage | `ENOMEM`, `ENOBUFS`, `EAGAIN`, `EBUSY`, `EINTR`, `EMFILE`, `ENFILE` | made again after the engine's backoff; not shown |
 | environment | `EADDRINUSE`, `EADDRNOTAVAIL`, `EACCES`, `EPERM`, `EROFS`, `ENOSPC`, `EDQUOT`, `EIO`, `ENODEV`, `ENOENT`, `ENETDOWN`, `ENETUNREACH`, `ENONET`, `EHOSTDOWN`, `EHOSTUNREACH`, `ECONNREFUSED`, `ECONNRESET`, `ECONNABORTED`, `ETIMEDOUT`, `EPIPE`, `ESHUTDOWN`, and every errno in no list | made again after the engine's backoff; shown in `vsr_io_stats.waiting` until what failed succeeds |
-| programming | `EINVAL`, `EBADF`, `EBADFD`, `EFAULT`, `ENOTSOCK`, `EOPNOTSUPP`, `ENOSYS`, `EAFNOSUPPORT`, `EPROTONOSUPPORT`, `ESOCKTNOSUPPORT`, `EPROTOTYPE`, `EDESTADDRREQ`, `EISCONN`, `EEXIST`, `ENXIO`, `ENAMETOOLONG`, `E2BIG`, `EOVERFLOW`, `ERANGE` | stops the engine: `vsr_io_stats.failure`, which `vsr_io_run` returns |
+| programming | `EINVAL`, `EBADF`, `EBADFD`, `EFAULT`, `ENOTSOCK`, `EOPNOTSUPP`, `ENOSYS`, `EAFNOSUPPORT`, `EPROTONOSUPPORT`, `ESOCKTNOSUPPORT`, `EPROTOTYPE`, `EDESTADDRREQ`, `EISCONN`, `EEXIST`, `ENXIO`, `ENAMETOOLONG`, `E2BIG`, `EOVERFLOW`, `ERANGE` | reported as fatal in `vsr_io_stats.failure` |
 
-- Only the programming class stops the engine. An errno in no list counts
-  as environment: it can't be shown to be a bug, and an operator sees it in
+- Of these three classes, only a programming errno from one of those
+  operations is fatal to the engine. An errno in no list counts as
+  environment: it can't be shown to be a bug, and an operator sees it in
   the status.
 - `ECANCELED` is no failure but a cancel the engine asked for. A record's
   owner handles it before it classifies.
 - `EAGAIN` is `EWOULDBLOCK` and `EOPNOTSUPP` is `ENOTSUP` on Linux; the
   header names each once.
 
-The classes apply wherever an errno would otherwise stop the engine or lose
-records:
+A submission or wait error belongs to the caller's driver; it is not
+reported in engine `waiting` or `failure`. The io_uring executor also uses
+the classification for its enter calls (see [the executor's failure
+handling](../io/uring.md)).
 
-1. a listener's setup chain (`SOCKET`, `BIND`, `LISTEN`) and its `ACCEPT`;
-2. the clear of an engine file slot, the `FILES_UPDATE` of -1;
-3. a submission: `submit_and_wait` returning an errno;
-4. the io_uring executor's own enter calls, where only a programming errno
-   is sticky (but in a batch that outsizes the SQ, io/uring.md "Failure
-   handling").
-
-Elsewhere nothing changes, and nothing else stops the engine:
+Other record errors are handled by their owners:
 
 - A link's records close the link and back its node off, whatever the
   errno (link.md "Failure handling").
@@ -51,16 +48,14 @@ The engine's backoff: every retry waits `vsr_io_engine_backoff(io,
 attempts)`, `connect_backoff_ns << min(attempts - 1, 4)` after its
 `attempts`-th failure in a row, saturating below `VSR_NO_DEADLINE`: the
 schedule a node's dials use (`VSR_IO_BACKOFF_MAX_SHIFT`). A success starts
-it over. Each source counts its own attempts: each listener, the slot
-clears, the ready-made loop's submissions. A listener waits on its LISTEN
+it over. Each listener counts its own attempts, and slot clears count
+retry rounds. A listener waits on its LISTEN
 deadline, the slot clears on the CLEAR deadline.
 
-The status: `vsr_io_stats.waiting`, in place of the struct's `reserved`
-word so that its size stays, is the errno, positive, of an environment
-failure the engine waits out, or 0. Of several, `vsr_io_engine_waiting`
-gives a listener's (lowest index first), else the slot clears', else the
-ready-made loop's last refused submission. It stays until what failed
-succeeds. A shortage is never shown.
+`vsr_io_stats.waiting` reports a positive environment errno, or 0:
+a listener's (lowest index first), else the slot clears'. A shortage is
+never shown. The caller checks `vsr_io_stats.failure` for fatal engine
+errors and decides how to respond.
 
 Why:
 

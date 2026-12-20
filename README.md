@@ -108,23 +108,30 @@ release of caller leases to the caller, which completes them with events.
 Time and peer messages are the engine's; the caller submits requests, client
 queries, reads, checkpoint hints, completions, and `STOP`.
 
-1. Size and create the executor with `vsr_io_uring_layout` and
-   `vsr_io_uring_init`, then the engine with `vsr_io_layout` and `vsr_io_init`.
-   The caller supplies every memory region; nothing is allocated.
+1. Set up the ring and the engine. With your own ring, register sparse file
+   and buffer tables and use `vsr_io_ring_layout` and `vsr_io_ring_init` for
+   the translation kit. The library's ring executor is also available through
+   `vsr_io_uring_layout` and `vsr_io_uring_init`. Size and initialize the
+   engine with `vsr_io_layout` and `vsr_io_init`, supplying the executor or
+   the kit's registration and entropy callbacks. Engine and kit memory come
+   from the caller.
 2. Name the peer nodes with `vsr_io_node_set`, and say which node may act as
    which replica of which cluster with `vsr_io_authorize`.
 3. Attach each replica with `vsr_io_replica_layout` and `vsr_io_attach`,
    passing its core options, its store options, and its store path.
-4. Drive the engine from one thread. Either run the four steps of an
-   iteration yourself (`vsr_io_complete`, `vsr_io_poll` and `vsr_io_submit`,
-   `vsr_io_prepare`, then the executor's `submit_and_wait`), sharing the
-   executor with your own I/O, or call `vsr_io_run`, the ready-made loop.
-   `vsr_io_wake` is the only call another thread may make.
+4. Drive the engine from your loop on one thread. Reap and route the
+   engine's completions to `vsr_io_complete`. Use `vsr_io_poll` and
+   `vsr_io_submit` to exchange operations and events, then call
+   `vsr_io_prepare` for submission records and the next deadline. On your
+   own ring, reserve room for the whole engine batch and use
+   `vsr_io_ring_prep` and `vsr_io_ring_cqe` to translate entries. Your loop
+   handles submission, waiting, errors and wakeups.
 5. To stop, submit `STOP` to each replica. After the `STATUS` operation that
    reports `VSR_STATE_STOPPED`, call `vsr_io_detach`, which returns
    `VSR_EBUSY` until the store's own writes finish, then `vsr_deinit` on
    `vsr_io_replica_core`. Then `vsr_io_close`, keep driving until
    `vsr_io_get_stats` reports the engine closed, and call `vsr_io_deinit`.
+   Drain any other I/O that can still touch memory before freeing it.
 
 A `STORE` completes once its record is packed and readable, not yet
 durable; only `SYNC` waits for the write and a flush. Under `VSR_REPLICATED` the log is written behind and
