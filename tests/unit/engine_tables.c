@@ -19,9 +19,9 @@
 #include <sys/un.h>
 
 /*
- * The engine's tables over a fake executor, without the loop: the
- * metadata layout re-derived from the modules' size functions, init,
- * registration, close and deinit (the minimum slab count and the
+ * The engine's tables over a fake executor: the metadata layout re-derived
+ * from the modules' size functions, init, registration, close and deinit
+ * with and without loop callbacks (the minimum slab count and the
  * reserve), the caller's slabs, the forwarded ring, the lease, completion
  * and delivery helpers on a replica shell, the engine's file slots and its
  * internal completions, the errno classes, the waiting status, the backoff
@@ -71,6 +71,8 @@ struct fake {
     uint64_t now;
     uint32_t wakes;
     uint32_t randoms;
+    uint32_t clock_reads;
+    uint32_t reaps;
     uint32_t submits;
 };
 
@@ -89,6 +91,7 @@ static uint64_t fake_now(void *ctx)
 {
     struct fake *self = ctx;
 
+    self->clock_reads++;
     return self->now;
 }
 
@@ -122,9 +125,11 @@ static int fake_submit_and_wait(void *ctx, const struct vsr_io_sqe *sqes,
 
 static uint32_t fake_reap(void *ctx, struct vsr_io_cqe *cqes, uint32_t capacity)
 {
-    (void)ctx;
+    struct fake *self = ctx;
+
     (void)cqes;
     (void)capacity;
+    self->reaps++;
     return 0;
 }
 
@@ -701,7 +706,6 @@ static void test_init(void)
     struct vsr_io_layout layout;
     struct vsr_io_region region;
     struct vsr_io_region pool;
-    struct vsr_io_executor_ops partial = fake_ops;
     const struct vsr_io_limits *l = &options.limits;
     uint32_t base;
     unsigned char random[16];
@@ -953,9 +957,6 @@ static void test_init(void)
     region.base = metadata;
     options.executor.ops = NULL;
     CHECK(vsr_io_init(&options, &region, &pool, &io) == VSR_EINVAL);
-    partial.provide = NULL;
-    options.executor.ops = &partial;
-    CHECK(vsr_io_init(&options, &region, &pool, &io) == VSR_EINVAL);
     options.executor.ops = &fake_ops;
     options.limits.batch = 1;
     CHECK(vsr_io_init(&options, &region, &pool, &io) == VSR_ELIMIT);
@@ -963,6 +964,85 @@ static void test_init(void)
     CHECK(vsr_io_init(&options, &region, &pool, &io) == VSR_EINVAL);
     CHECK(fake.count == 0);
     CHECK(io == NULL);
+}
+
+static void test_registrar(void)
+{
+    const struct vsr_io_executor_ops registrar = {
+        .random = fake_random,
+        .update_buffer = fake_update_buffer,
+        .buffer_ring = fake_buffer_ring,
+    };
+    struct vsr_io_executor_ops incomplete[] = {registrar, registrar, registrar};
+    struct vsr_io_options options = base_options();
+    struct vsr_io_layout layout;
+    struct vsr_io_region region;
+    struct vsr_io_region pool;
+    struct vsr_io *io;
+
+    options.executor.ops = &registrar;
+    io = open_engine(&options);
+    check_registration(io);
+    CHECK(fake.randoms == 1);
+    vsr_io_wake(io);
+    CHECK(io->wake_pending == 0);
+    CHECK(fake.wakes == 0);
+    close_engine(io);
+    CHECK(fake.count == 4);
+    CHECK(fake.calls[2].kind == FAKE_BUFFER_RING);
+    CHECK(fake.calls[2].index == GROUP && fake.calls[2].base == NULL);
+    CHECK(fake.calls[3].kind == FAKE_UPDATE_BUFFER);
+    CHECK(fake.calls[3].index == REGION_BASE && fake.calls[3].base == NULL);
+
+    CHECK(vsr_io_layout(&options, &layout) == VSR_OK);
+    region = (struct vsr_io_region){metadata, layout.metadata.size};
+    pool = (struct vsr_io_region){payload, layout.payload.size};
+    incomplete[0].random = NULL;
+    incomplete[1].update_buffer = NULL;
+    incomplete[2].buffer_ring = NULL;
+    for (size_t i = 0; i < sizeof(incomplete) / sizeof(incomplete[0]); ++i) {
+        fake_reset();
+        options.executor.ops = &incomplete[i];
+        io = (struct vsr_io *)(void *)metadata;
+        CHECK(vsr_io_init(&options, &region, &pool, &io) == VSR_EINVAL);
+        CHECK(io == NULL && fake.count == 0 && fake.randoms == 0);
+    }
+}
+
+static uint32_t unexpected_run_step(void *ctx, const struct vsr_io_op *ops,
+                                    uint32_t count, struct vsr_io_event *events,
+                                    uint32_t capacity)
+{
+    (void)ctx;
+    (void)ops;
+    (void)count;
+    (void)events;
+    (void)capacity;
+    CHECK(false);
+    return 0;
+}
+
+static void test_run_without_loop_callbacks(void)
+{
+    const struct vsr_io_hooks hooks = {.step = unexpected_run_step};
+    struct vsr_io_executor_ops incomplete[] = {fake_ops, fake_ops, fake_ops};
+    struct vsr_io_options options = base_options();
+
+    incomplete[0].now = NULL;
+    incomplete[1].reap = NULL;
+    incomplete[2].submit_and_wait = NULL;
+    for (size_t i = 0; i < sizeof(incomplete) / sizeof(incomplete[0]); ++i) {
+        struct vsr_io *io;
+        struct vsr_io_stats stats;
+
+        options.executor.ops = &incomplete[i];
+        io = open_engine(&options);
+        CHECK(vsr_io_run(io, &hooks) == VSR_EINVAL);
+        CHECK(fake.clock_reads == 0 && fake.reaps == 0 && fake.submits == 0);
+        vsr_io_get_stats(io, &stats);
+        CHECK(stats.failure == 0);
+        close_engine(io);
+    }
 }
 
 /* -------------------------------------------------------------------------
@@ -1894,6 +1974,8 @@ int main(void)
 {
     test_layout();
     test_init();
+    test_registrar();
+    test_run_without_loop_callbacks();
     test_errno_classes();
     test_waiting();
     test_backoff();

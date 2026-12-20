@@ -60,7 +60,7 @@ INTEGRATION_TESTS += tests/integration/lifecycle tests/integration/transitions \
 INTEGRATION_TESTS += tests/integration/failures tests/integration/view_change_edges \
   tests/integration/offers tests/integration/capture tests/integration/clients \
   tests/integration/room tests/integration/full_log
-INTEGRATION_TESTS += tests/integration/uring_smoke \
+INTEGRATION_TESTS += tests/integration/uring_smoke tests/integration/uring_shared \
   tests/integration/uring_refusals tests/integration/executor_conformance
 INTEGRATION_TESTS += tests/integration/engine tests/integration/streams \
   tests/integration/snapshots tests/integration/crash_points \
@@ -179,6 +179,8 @@ tests_integration_uring_smoke_SOURCES = tests/integration/uring_smoke.c
 tests_integration_uring_smoke_LDADD = $(LIBVSR)
 tests_integration_uring_smoke_CFLAGS = $(AM_CFLAGS) -pthread
 tests_integration_uring_smoke_LDFLAGS = $(AM_LDFLAGS) -pthread
+tests_integration_uring_shared_SOURCES = tests/integration/uring_shared.c
+tests_integration_uring_shared_LDADD = $(LIBVSR)
 tests_integration_uring_refusals_SOURCES = \
   tests/integration/uring_refusals.c
 tests_integration_uring_refusals_LDADD = $(LIBVSR)
@@ -606,7 +608,8 @@ TESTS = $(check_PROGRAMS)
 
 # Keep the public signatures and descriptor layouts checked independently.
 check_LIBRARIES = tests/integration/libheader.a
-tests_integration_libheader_a_SOURCES = tests/integration/header.c
+tests_integration_libheader_a_SOURCES = tests/integration/header.c \
+  tests/integration/header_ring_system.c tests/integration/header_ring_liburing.c
 
 if FUZZING
 noinst_PROGRAMS = tests/fuzzy/checked tests/fuzzy/validation tests/fuzzy/cluster_fuzz \

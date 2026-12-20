@@ -1,11 +1,11 @@
-/* Record -> SQE and CQE -> record translation of the io_uring executor,
- * against SQEs in test memory (no ring): every opcode, every flag
- * combination, and the FIXED_BUFFER region checks.
+/* Public record -> SQE and CQE -> record translation, against SQEs in test
+ * memory (no ring): every kernel opcode and flag combination, synchronous
+ * PROVIDE and GETDENTS, fixed-buffer checks, and the borrowed-ring kit's
+ * storage and registrar contract.
  *
- * A record the executor rejects is reported by vsr_io_uring_translate as
- * a negative errno; the executor then submits a NOP that completes with
- * that errno in the record's place (tests/integration/uring_smoke checks
- * that on a real ring). Out-of-region FIXED_BUFFER records are rejected
+ * A rejected record leaves a NOP injecting its errno into the chain
+ * (tests/integration/uring_smoke checks that on a real ring).
+ * Out-of-region FIXED_BUFFER records are rejected
  * here with -EFAULT, the errno the kernel would produce, so the failure
  * is deterministic and identical to the simulation's; zero-copy sends are
  * the exception and keep the kernel's check, because only a kernel failure
@@ -18,11 +18,15 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <netinet/in.h>
+#include <stdalign.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #define REGION_BYTES 4096u
 
@@ -32,28 +36,29 @@ static struct vsr_io_uring_region regions[3];
 static struct vsr_io_uring_direct directs[4];
 static struct __kernel_timespec timespecs[1];
 static struct msghdr msghdrs[1];
-static struct vsr_io_uring uring;
+static struct io_uring_sqe fixture_sqe;
+static struct vsr_io_ring fixture;
 
 static void reset(void)
 {
-    memset(&uring, 0, sizeof(uring));
+    memset(&fixture, 0, sizeof(fixture));
     memset(regions, 0, sizeof(regions));
     regions[0].base = region_memory;
     regions[0].size = REGION_BYTES;
     /* regions[1] registered but empty; index 2 is past the table. */
-    uring.buffers = regions;
-    uring.buffers_registered = 2;
-    uring.files_registered = 8;
+    fixture.buffers = regions;
+    fixture.buffers_registered = 2;
+    fixture.files_registered = 8;
     for (size_t i = 0; i < sizeof(directs) / sizeof(directs[0]); ++i) {
         directs[i].user_data = 0;
         directs[i].slot = -1;
     }
-    uring.directs = directs;
-    uring.directs_capacity = sizeof(directs) / sizeof(directs[0]);
-    uring.timespecs = timespecs;
-    uring.msghdrs = msghdrs;
-    uring.table_entries = 1;
-    uring.wake_fd = -1;
+    fixture.directs = directs;
+    fixture.directs_capacity = sizeof(directs) / sizeof(directs[0]);
+    fixture.timespecs = timespecs;
+    fixture.msghdrs = msghdrs;
+    fixture.sqes = &fixture_sqe;
+    fixture.sq_entries = 1;
 }
 
 static struct vsr_io_sqe rec(uint8_t opcode)
@@ -69,20 +74,13 @@ static struct vsr_io_sqe rec(uint8_t opcode)
 static int tr(struct vsr_io_sqe r, struct io_uring_sqe *sqe)
 {
     /* Garbage first: translation must define every field it relies on. */
-    memset(sqe, 0xa5, sizeof(*sqe));
-    return vsr_io_uring_translate(&uring, &r, sqe);
-}
-
-static bool zeroed(const struct io_uring_sqe *sqe)
-{
-    const unsigned char *bytes = (const unsigned char *)sqe;
-
-    for (size_t i = 0; i < sizeof(*sqe); ++i) {
-        if (bytes[i] != 0) {
-            return false;
-        }
-    }
-    return true;
+    memset(&fixture_sqe, 0xa5, sizeof(fixture_sqe));
+    vsr_io_ring_prep(&fixture, &r, &fixture_sqe);
+    *sqe = fixture_sqe; /* Only a snapshot for inspection. */
+    return sqe->opcode == IORING_OP_NOP &&
+                   sqe->nop_flags == IORING_NOP_INJECT_RESULT
+               ? (int32_t)sqe->len
+               : 0;
 }
 
 static int rejected(struct vsr_io_sqe r)
@@ -90,7 +88,10 @@ static int rejected(struct vsr_io_sqe r)
     struct io_uring_sqe sqe;
     int rc = tr(r, &sqe);
 
-    CHECK(rc < 0 && zeroed(&sqe));
+    CHECK(rc < 0 && sqe.opcode == IORING_OP_NOP &&
+          sqe.nop_flags == IORING_NOP_INJECT_RESULT && sqe.fd == -1 &&
+          sqe.user_data == r.user_data &&
+          sqe.flags == ((r.flags & VSR_IO_SQE_LINK) ? IOSQE_IO_LINK : 0));
     return rc;
 }
 
@@ -110,11 +111,13 @@ static void test_nop(void)
     CHECK(tr(rec(VSR_IO_SQE_NOP), &sqe) == 0);
     CHECK(sqe.opcode == IORING_OP_NOP && sqe.flags == 0 &&
           sqe.user_data == UINT64_C(0x0102030405060708));
+
+    struct vsr_io_sqe r = rec(VSR_IO_SQE_CLOSE);
+    r.fd = -1;
+    r.flags = VSR_IO_SQE_LINK | VSR_IO_SQE_SKIP_SUCCESS | VSR_IO_SQE_FIXED_FILE;
+    CHECK(rejected(r) == -EBADF);
 }
 
-/* FILES_UPDATE is the kernel's own; PROVIDE and GETDENTS are the executor's
- * work and never an SQE (decisions/pure-engine-primitives,
- * decisions/directory-listing). */
 static void test_files_update(void)
 {
     struct io_uring_sqe sqe;
@@ -141,14 +144,103 @@ static void test_files_update(void)
     r.length = 1;
     r.addr = NULL;
     CHECK(rejected(r) == -EFAULT);
-    r = rec(VSR_IO_SQE_PROVIDE);
+}
+
+/* Register the group in the kit's tables without requiring a kernel ring. */
+static void test_provide(void)
+{
+    struct io_uring_buf entries[2] = {0};
+    struct vsr_io_uring_group groups[VSR_IO_URING_GROUPS] = {
+        {.ring_memory = entries, .entries = 2, .group = 7, .registered = 1},
+    };
+    struct vsr_io_buffer buffers[2] = {
+        {.base = outside, .length = 16, .id = 42},
+        {.base = outside + 16, .length = 16, .id = 43},
+    };
+    struct vsr_io_sqe r = rec(VSR_IO_SQE_PROVIDE);
+    struct io_uring_sqe sqe;
+
+    fixture.groups = groups;
+    fixture.register_fd = INT_MAX; /* Invalid; cached room avoids a call. */
+    r.addr = buffers;
+    r.length = 1;
+    r.buffer_group = 8;
+    CHECK(rejected(r) == -ENOENT);
+    r.buffer_group = 7;
+    r.addr = NULL;
     CHECK(rejected(r) == -EINVAL);
-    r = rec(VSR_IO_SQE_GETDENTS);
-    r.fd = AT_FDCWD;
+    r.addr = buffers;
+    r.flags = VSR_IO_SQE_LINK;
+    CHECK(rejected(r) == -EINVAL);
+    CHECK(entries[0].addr == 0 && entries[0].resv == 0);
+
+    r.flags = 0;
+    CHECK(tr(r, &sqe) == 0);
+    CHECK(sqe.opcode == IORING_OP_NOP && sqe.user_data == r.user_data &&
+          sqe.flags == IOSQE_CQE_SKIP_SUCCESS);
+    CHECK(entries[0].addr == ptr(buffers[0].base) &&
+          entries[0].len == buffers[0].length &&
+          entries[0].bid == buffers[0].id);
+    CHECK(entries[0].resv == 1); /* The shared tail overlays entry 0. */
+    CHECK(entries[1].addr == 0);
+
+    /* Without enough cached room the query on the invalid fd must fail,
+     * whether or not this host allows io_uring calls. Nothing is published. */
+    r.length = 2;
+    int rc = rejected(r);
+    CHECK(rc == -EBADF || rc == -EPERM || rc == -ENOSYS);
+    CHECK(entries[0].resv == 1 && entries[1].addr == 0);
+    reset();
+}
+
+static void test_getdents(void)
+{
+    char path[] = "uring-translate.XXXXXX";
+    alignas(8) unsigned char bytes[256];
+    struct vsr_io_sqe r = rec(VSR_IO_SQE_GETDENTS);
+    struct io_uring_sqe sqe;
+    const char name[] = "marker";
+
+    CHECK(mkdtemp(path) != NULL);
+    r.fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    CHECK(r.fd >= 0);
+    int fd = openat(r.fd, name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    CHECK(fd >= 0 && close(fd) == 0);
     r.addr = ".";
-    r.addr2 = region_memory;
-    r.length = sizeof(region_memory);
-    CHECK(rejected(r) == -EINVAL);
+    r.addr2 = bytes;
+    r.length = sizeof(bytes);
+    memset(bytes, 0xa5, sizeof(bytes));
+    r.flags = VSR_IO_SQE_LINK;
+    CHECK(rejected(r) == -EINVAL && bytes[0] == 0xa5);
+    r.flags = 0;
+
+    bool found = false;
+    /* A read may end early; there are at most three entries in this dir. */
+    for (unsigned read = 0; read < 3 && !found; ++read) {
+        int result = tr(r, &sqe);
+
+        CHECK(sqe.opcode == IORING_OP_NOP && sqe.user_data == r.user_data &&
+              sqe.flags == 0 && sqe.nop_flags == IORING_NOP_INJECT_RESULT);
+        CHECK(result > 0 && (size_t)result <= sizeof(bytes));
+        for (size_t at = 0; at < (size_t)result;) {
+            const size_t header = offsetof(struct vsr_io_dirent, name);
+            struct vsr_io_dirent entry;
+
+            CHECK((size_t)result - at > header);
+            memcpy(&entry, bytes + at, header);
+            CHECK(entry.length > header && entry.length <= (size_t)result - at);
+            if (entry.length - header >= sizeof(name) &&
+                memcmp(bytes + at + header, name, sizeof(name)) == 0) {
+                found = true;
+            }
+            r.offset = (uint64_t)entry.position;
+            at += entry.length;
+        }
+    }
+    CHECK(found);
+    r.addr = "missing";
+    CHECK(rejected(r) == -ENOENT);
+    CHECK(unlinkat(r.fd, name, 0) == 0 && close(r.fd) == 0 && rmdir(path) == 0);
 }
 
 static void test_read_write(void)
@@ -203,7 +295,7 @@ static void test_read_write(void)
     r.buffer_index = 2;
     CHECK(rejected(r) == -EFAULT);
     r.buffer_index = 0;
-    uring.buffers_registered = 0;
+    fixture.buffers_registered = 0;
     CHECK(rejected(r) == -EFAULT);
     reset();
 
@@ -276,7 +368,7 @@ static void test_files(void)
     r.flags = VSR_IO_SQE_DIRECT;
     r.fd2 = VSR_IO_SLOT_ALLOC;
     CHECK(tr(r, &sqe) == 0 && sqe.file_index == IORING_FILE_INDEX_ALLOC);
-    CHECK(uring.directs_count == 0);
+    CHECK(fixture.directs_count == 0);
     /* The kernel refuses O_CLOEXEC on a direct open: dropped, as the
      * SOCK_CLOEXEC of a direct accept. */
     r.op_flags = O_RDWR | O_CREAT | O_CLOEXEC;
@@ -290,17 +382,20 @@ static void test_files(void)
      * (user_data, slot) to report the slot. */
     r.fd2 = 3;
     CHECK(tr(r, &sqe) == 0 && sqe.file_index == 4);
-    CHECK(uring.directs_count == 1 && directs[0].slot == 3 &&
+    CHECK(fixture.directs_count == 1 && directs[0].slot == 3 &&
           directs[0].user_data == r.user_data);
     r.flags |= VSR_IO_SQE_SKIP_SUCCESS; /* No completion to report. */
-    CHECK(tr(r, &sqe) == 0 && uring.directs_count == 1);
+    ++r.user_data;
+    CHECK(tr(r, &sqe) == 0 && fixture.directs_count == 1);
     r.flags = VSR_IO_SQE_DIRECT;
     r.fd2 = -7;
     CHECK(rejected(r) == -EINVAL);
     r.fd2 = 1;
-    for (uint32_t i = 1; i < uring.directs_capacity; ++i) {
+    for (uint32_t i = 1; i < fixture.directs_capacity; ++i) {
+        ++r.user_data;
         CHECK(tr(r, &sqe) == 0);
     }
+    ++r.user_data;
     CHECK(rejected(r) == -EAGAIN); /* Table full. */
     reset();
 
@@ -591,7 +686,7 @@ static void test_send(void)
     CHECK(rejected(r) == -EINVAL);
     /* Without msghdr storage the vectored fixed send cannot be issued. */
     r.flags = VSR_IO_SQE_FIXED_BUFFER;
-    uring.msghdrs = NULL;
+    fixture.msghdrs = NULL;
     CHECK(rejected(r) == -EINVAL);
     reset();
 }
@@ -629,7 +724,7 @@ static void test_timeouts(void)
     r.addr2 = NULL;
     CHECK(rejected(r) == -EINVAL);
     /* Without timespec storage nothing can be armed. */
-    uring.timespecs = NULL;
+    fixture.timespecs = NULL;
     r = rec(VSR_IO_SQE_TIMEOUT);
     CHECK(rejected(r) == -EINVAL);
     reset();
@@ -751,14 +846,17 @@ static void test_sweep(void)
     uint32_t accepted = 0;
 
     for (uint32_t opcode = 0; opcode <= VSR_IO_SQE_GETDENTS + 1; ++opcode) {
+        /* Standalone operations and their flags are tested separately. */
+        if (opcode == VSR_IO_SQE_PROVIDE || opcode == VSR_IO_SQE_GETDENTS) {
+            continue;
+        }
         for (uint32_t flags = 0; flags < 128; ++flags) {
             struct vsr_io_sqe r = sweep_record((uint8_t)opcode);
             struct io_uring_sqe sqe;
             bool fixed = (flags & VSR_IO_SQE_FIXED_BUFFER) != 0;
             bool select = (flags & VSR_IO_SQE_BUFFER_SELECT) != 0;
-            /* PROVIDE and GETDENTS are never an SQE; FILES_UPDATE takes no
-             * fixed file. */
-            bool invalid = opcode >= VSR_IO_SQE_PROVIDE || flags >= 64 ||
+            /* FILES_UPDATE takes no fixed file. */
+            bool invalid = opcode > VSR_IO_SQE_GETDENTS || flags >= 64 ||
                            (opcode == VSR_IO_SQE_FILES_UPDATE &&
                             (flags & VSR_IO_SQE_FIXED_FILE)) ||
                            (select && opcode != VSR_IO_SQE_RECV) ||
@@ -774,7 +872,9 @@ static void test_sweep(void)
             r.flags = (uint8_t)flags;
             rc = tr(r, &sqe);
             if (invalid) {
-                CHECK(rc == -EINVAL && zeroed(&sqe));
+                CHECK(rc == -EINVAL && sqe.user_data == r.user_data &&
+                      sqe.flags ==
+                          (flags & VSR_IO_SQE_LINK ? IOSQE_IO_LINK : 0));
                 continue;
             }
             CHECK(rc == 0);
@@ -806,7 +906,7 @@ static void test_sweep(void)
  * CQE -> record
  * --------------------------------------------------------------------- */
 
-static void test_reap_one(void)
+static void test_cqe(void)
 {
     struct io_uring_cqe cqe;
     struct vsr_io_cqe record;
@@ -815,7 +915,7 @@ static void test_reap_one(void)
     cqe.user_data = UINT64_C(0xff00000000000001);
     cqe.res = -ENOBUFS;
     memset(&record, 0xa5, sizeof(record));
-    vsr_io_uring_reap_one(&cqe, &record);
+    vsr_io_ring_cqe(&fixture, &cqe, &record);
     CHECK(record.user_data == cqe.user_data && record.result == -ENOBUFS &&
           record.flags == 0 && record.buffer_id == 0);
 
@@ -823,27 +923,184 @@ static void test_reap_one(void)
     cqe.flags = IORING_CQE_F_MORE | IORING_CQE_F_BUFFER |
                 IORING_CQE_F_BUF_MORE | IORING_CQE_F_SOCK_NONEMPTY |
                 (UINT32_C(0xbeef) << IORING_CQE_BUFFER_SHIFT);
-    vsr_io_uring_reap_one(&cqe, &record);
+    vsr_io_ring_cqe(&fixture, &cqe, &record);
     CHECK(record.result == 1500 && record.buffer_id == 0xbeef);
     CHECK(record.flags ==
           (VSR_IO_CQE_MORE | VSR_IO_CQE_BUFFER | VSR_IO_CQE_BUFFER_MORE));
 
     /* Upper bits without F_BUFFER are not a buffer id. */
     cqe.flags = IORING_CQE_F_MORE | (UINT32_C(7) << IORING_CQE_BUFFER_SHIFT);
-    vsr_io_uring_reap_one(&cqe, &record);
+    vsr_io_ring_cqe(&fixture, &cqe, &record);
     CHECK(record.flags == VSR_IO_CQE_MORE && record.buffer_id == 0);
 
     cqe.res = 0;
     cqe.flags = IORING_CQE_F_NOTIF;
-    vsr_io_uring_reap_one(&cqe, &record);
+    vsr_io_ring_cqe(&fixture, &cqe, &record);
     CHECK(record.result == 0 && record.flags == VSR_IO_CQE_NOTIF);
+}
+
+static void test_direct_completion(void)
+{
+    struct vsr_io_sqe r = rec(VSR_IO_SQE_OPENAT);
+    struct io_uring_sqe sqe;
+    struct vsr_io_cqe record;
+
+    r.fd = AT_FDCWD;
+    r.addr = "path";
+    r.flags = VSR_IO_SQE_DIRECT;
+    r.fd2 = 3;
+    CHECK(tr(r, &sqe) == 0 && sqe.file_index == 4);
+    /* The kernel can consume a slot before posting its completion. */
+    ++r.user_data;
+    r.fd2 = 5;
+    CHECK(tr(r, &sqe) == 0 && sqe.file_index == 6);
+
+    struct io_uring_cqe failed = {.user_data = r.user_data, .res = -ENOENT};
+    const struct io_uring_cqe success = {.user_data = r.user_data - 1};
+    vsr_io_ring_cqe(&fixture, &failed, &record);
+    CHECK(record.user_data == failed.user_data && record.result == -ENOENT &&
+          record.flags == 0 && record.buffer_id == 0);
+    vsr_io_ring_cqe(&fixture, &success, &record);
+    CHECK(record.user_data == success.user_data && record.result == 3 &&
+          record.flags == 0 && record.buffer_id == 0);
+
+    /* Both tags can now be reused by an ordinary operation. */
+    r.opcode = VSR_IO_SQE_NOP;
+    r.flags = 0;
+    CHECK(tr(r, &sqe) == 0);
+    failed.res = 0;
+    vsr_io_ring_cqe(&fixture, &failed, &record);
+    CHECK(record.result == 0);
+    --r.user_data;
+    CHECK(tr(r, &sqe) == 0);
+    vsr_io_ring_cqe(&fixture, &success, &record);
+    CHECK(record.result == 0);
+}
+
+static void test_ring_init(void)
+{
+    struct io_uring_sqe sqes[3];
+    struct vsr_io_ring_options options = {
+        .ring_fd = -1,
+        .sq_entries = 3,
+        .cq_entries = 2,
+        .file_slots = 16,
+        .buffer_regions = 3,
+    };
+    struct vsr_io_need need;
+    struct vsr_io_ring *kit;
+    void *storage;
+    unsigned char *memory;
+
+    /* Layout sizes caller tables only: there need not be a ring yet, and
+     * the owner's minimum CQ:SQ ratio does not apply. */
+    CHECK(vsr_io_ring_layout(&options, &need) == VSR_OK);
+    CHECK(need.size > 0);
+    CHECK(vsr_io_ring_layout(&options, NULL) == VSR_EINVAL);
+    CHECK(vsr_io_ring_layout(NULL, &need) == VSR_EINVAL);
+    options.cq_entries = 0;
+    CHECK(vsr_io_ring_layout(&options, &need) == VSR_EINVAL);
+    options.cq_entries = UINT32_MAX;
+    CHECK(vsr_io_ring_layout(&options, &need) == VSR_ELIMIT);
+    options.cq_entries = 2;
+
+    CHECK(posix_memalign(&storage, need.alignment, need.size + 1) == 0);
+    memory = storage;
+    memset(memory, 0xa5, need.size + 1);
+    options.sqes = sqes;
+    CHECK(vsr_io_ring_init(memory, need.size, &options, &kit) == VSR_EINVAL);
+    options.ring_fd = INT_MAX; /* Not an open fd: init must not check it. */
+    options.sqes = NULL;
+    CHECK(vsr_io_ring_init(memory, need.size, &options, &kit) == VSR_EINVAL);
+    options.sqes = sqes;
+    CHECK(vsr_io_ring_init(memory + 1, need.size, &options, &kit) ==
+          VSR_EINVAL);
+    CHECK(vsr_io_ring_init(memory, need.size - 1, &options, &kit) ==
+          VSR_EINVAL);
+    CHECK(vsr_io_ring_init(memory, need.size, &options, NULL) == VSR_EINVAL);
+    CHECK(vsr_io_ring_init(memory, need.size, &options, &kit) == VSR_OK);
+    CHECK(memory[need.size] == 0xa5);
+    CHECK(kit->register_fd == options.ring_fd && kit->register_flags == 0);
+    CHECK(kit->sq_entries == options.sq_entries);
+    CHECK(kit->directs_capacity == options.cq_entries);
+    CHECK(kit->directs[0].slot == -1 && kit->directs[1].slot == -1);
+
+    /* Two prepared SQ slots must not share scratch space. */
+    memset(sqes, 0xa5, sizeof(sqes));
+    struct vsr_io_sqe timeout = rec(VSR_IO_SQE_TIMEOUT);
+    timeout.offset = 10;
+    vsr_io_ring_prep(kit, &timeout, &sqes[0]);
+    timeout.offset = 20;
+    vsr_io_ring_prep(kit, &timeout, &sqes[2]);
+    CHECK(sqes[0].opcode == IORING_OP_TIMEOUT &&
+          sqes[2].opcode == IORING_OP_TIMEOUT);
+    const unsigned char *unused = (const unsigned char *)&sqes[1];
+    for (size_t i = 0; i < sizeof(sqes[1]); ++i) {
+        CHECK(unused[i] == 0xa5);
+    }
+    CHECK(sqes[0].addr == ptr(&kit->timespecs[0]));
+    CHECK(sqes[2].addr == ptr(&kit->timespecs[2]));
+    CHECK(kit->timespecs[0].tv_nsec == 10 && kit->timespecs[2].tv_nsec == 20);
+
+    struct vsr_io_vec vecs[2] = {{.base = outside, .length = 1},
+                                 {.base = outside + 1, .length = 2}};
+    struct vsr_io_sqe send = rec(VSR_IO_SQE_SEND);
+    send.flags = VSR_IO_SQE_FIXED_BUFFER;
+    send.op_flags = VSR_IO_SEND_VECTORED | VSR_IO_SEND_ZERO_COPY;
+    send.addr = &vecs[0];
+    send.length = 1;
+    vsr_io_ring_prep(kit, &send, &sqes[0]);
+    send.addr = &vecs[1];
+    vsr_io_ring_prep(kit, &send, &sqes[2]);
+    CHECK(sqes[0].opcode == IORING_OP_SENDMSG_ZC &&
+          sqes[2].opcode == IORING_OP_SENDMSG_ZC);
+    CHECK(sqes[0].addr == ptr(&kit->msghdrs[0]) &&
+          sqes[2].addr == ptr(&kit->msghdrs[2]));
+    CHECK(ptr(kit->msghdrs[0].msg_iov) == ptr(&vecs[0]) &&
+          ptr(kit->msghdrs[2].msg_iov) == ptr(&vecs[1]));
+
+    /* FILES_UPDATE sees the caller's existing table size. */
+    struct vsr_io_sqe update = rec(VSR_IO_SQE_FILES_UPDATE);
+    int32_t fd = -1;
+    update.addr = &fd;
+    update.length = 1;
+    update.offset = options.file_slots - 1;
+    vsr_io_ring_prep(kit, &update, &sqes[1]);
+    CHECK(sqes[1].opcode == IORING_OP_FILES_UPDATE);
+    ++update.offset;
+    vsr_io_ring_prep(kit, &update, &sqes[1]);
+    CHECK(sqes[1].opcode == IORING_OP_NOP &&
+          sqes[1].nop_flags == IORING_NOP_INJECT_RESULT &&
+          (int32_t)sqes[1].len == -EINVAL);
+
+    struct vsr_io_executor registrar = vsr_io_ring_registrar(kit);
+    const struct vsr_io_executor_ops *ops = registrar.ops;
+
+    CHECK(ops != NULL && ops->random != NULL && ops->update_buffer != NULL &&
+          ops->buffer_ring != NULL);
+    CHECK(ops->now == NULL && ops->submit_and_wait == NULL &&
+          ops->reap == NULL && ops->register_files == NULL &&
+          ops->update_file == NULL && ops->register_buffers == NULL &&
+          ops->provide == NULL && ops->wake == NULL);
+    CHECK(ops->update_buffer(registrar.ctx, options.buffer_regions, NULL) ==
+          -EINVAL);
+    /* In-range updates on a borrowed table go to the kernel, which may be
+     * blocked or absent on the test host. It cannot update a closed fd. */
+    int rc =
+        ops->update_buffer(registrar.ctx, options.buffer_regions - 1, NULL);
+    CHECK(rc == -EBADF || rc == -EPERM || rc == -ENOSYS);
+    CHECK(ops->buffer_ring(registrar.ctx, 10, 0, 0, NULL) == -ENOENT);
+    free(memory);
 }
 
 int main(void)
 {
+    test_ring_init();
     reset();
     test_nop();
     test_files_update();
+    test_provide();
+    test_getdents();
     test_read_write();
     test_files();
     test_sockets();
@@ -852,6 +1109,7 @@ int main(void)
     test_timeouts();
     test_cancel();
     test_sweep();
-    test_reap_one();
+    test_cqe();
+    test_direct_completion();
     return 0;
 }

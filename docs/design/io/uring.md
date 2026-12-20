@@ -2,7 +2,7 @@
 
 Covers: `src/io/uring.c`, `src/io/uring.h`, `src/io/uapi/io_uring.h`, `src/io/uapi/io_uring/zcrx.h`, `src/io/uapi/README.md`
 Contract: `include/vsr-io.h`; `docs/development.md` (the kernel it needs)
-Tests: `tests/unit/uring_translate.c`, `tests/integration/uring_smoke.c`, `tests/integration/uring_refusals.c`, `tests/integration/executor_conformance.c`
+Tests: `tests/unit/uring_translate.c`, `tests/integration/uring_smoke.c`, `tests/integration/uring_shared.c`, `tests/integration/uring_refusals.c`, `tests/integration/executor_conformance.c`
 
 ## Purpose
 
@@ -54,7 +54,9 @@ This document holds three things:
    record's `user_data` and `LINK` flag, so it fails its chain like a
    kernel failure. It completes once, with `MORE` clear and no `NOTIF`
    (decisions/zero-copy-completion-count). A record a refused call did
-   not take (`*taken`) has no effect and no completion.
+   not take (`*taken`) has no effect and no completion, except for the
+   `PROVIDE` prepass described under Submitting and waiting and Failure
+   handling.
 6. **A chain never spans batches.** The last record of a batch is submitted
    without `IOSQE_IO_LINK`, as is one before a `GETDENTS`. A chain is
    placed in the SQ whole, after a flush if needed, so a refused call's
@@ -81,62 +83,31 @@ This document holds three things:
 
 ### Platform baseline
 
-The baseline is Linux 6.18 (decisions/io-uring-baseline). Init checks the
-kernel once (invariant 2). The required feature bits are `SINGLE_MMAP`
-(one mapping holds both rings), `NODROP` (a full CQ overflows into a list
-instead of dropping), `EXT_ARG` and `MIN_TIMEOUT` (the wait argument with a
-timeout and a minimum wait), `REG_REG_RING` (register calls through the
-registered ring), `RSRC_TAGS` (the tagged table updates), `CQE_SKIP`
-(`SKIP_SUCCESS`) and `LINKED_FILE` (a `DIRECT` slot opened earlier in a
-chain). The required opcodes are every one the translation emits, the wake
-poll's `POLL_ADD` included.
+[The platform and headers](uring-platform.md) describes the owning executor's
+kernel baseline and the vendored UAPI shared with the kit.
 
-When `io_uring_setup` itself fails with `-EINVAL`, the cause is either bad
-options or a kernel that does not know a setup flag. Every kernel before
-6.6 refuses `NO_SQARRAY` that way. `classify_refusal` then creates a plain
-one-entry ring and returns `-ENOSYS` when its feature bits lack a required
-one, else `-EINVAL`. `-ENOSYS` and `-EPERM` from setup (no io_uring, or
-io_uring disabled for the caller) pass through unchanged.
+### Application-owned ring
 
-The design relies directly on these kernel features: multishot receive,
-provided-buffer rings with incremental consumption, zero-copy send
-from registered buffers, vectored fixed-buffer disk reads and writes, the
-extended wait argument with a minimum wait, bind and listen as ring
-operations, direct descriptors and peek receives. It also uses vectored
-sends (`IORING_SEND_VECTORIZED`), injected NOP results
-(`IORING_NOP_INJECT_RESULT`), the socket command for socket options, the
-buffer-ring status query (`IORING_REGISTER_PBUF_STATUS`), synchronous
-cancel (`IORING_REGISTER_SYNC_CANCEL`) and NAPI registration with a
-tracking mode. Init checks opcodes and feature bits only, not the SQE
-flags and register calls among these
-(open/uring-baseline-unchecked-features). Registered wait regions are not
-used: the wait argument is a stack structure per call. Zero-copy
-receive is not used (open/uring-zero-copy-receive), nor are splice and
-pipes (decisions/no-splice).
+`vsr_io_ring_layout` sizes the translation tables from the supplied entry
+counts, with no minimum CQ:SQ ratio or rounding. Counts are bounded as below;
+both queues must be nonempty. The storage needs `max_align_t` alignment,
+not page alignment. `vsr_io_ring_init` binds the tables to caller memory and
+borrows the caller's mapped SQE array, fd and sparse tables without a system
+call. It does not set up or check the ring or register the sparse tables.
+`vsr_io_ring_registrar` supplies only `random`, `update_buffer` and
+`buffer_ring`; its registration calls use the ordinary ring fd.
+The caller advances both queues, submits, waits and handles its own CQEs.
+`vsr_io_ring_prep` fills exactly one free, final mapped SQE without reserving
+room or publishing the SQ. The caller publishes each batch in order as a
+unit, with its chains already delimited. `vsr_io_ring_cqe` converts one kit
+completion without advancing the CQ. Convert each only once: a named
+`DIRECT` completion releases its tracking entry. Its `user_data` must be
+unique among outstanding kit records if tracked. The full ring and batch
+requirements are in `include/vsr-io.h`.
 
-`SEND_ZC` accepts `IORING_SEND_VECTORIZED` together with
-`IORING_RECVSEND_FIXED_BUF` only from Linux 7.x. A vectored zero-copy send
-from a registered region is therefore `SENDMSG_ZC` with `FIXED_BUF` and a
-`struct msghdr` naming the vectors, supported since 6.15, on every kernel
-(decisions/io-uring-baseline).
-
-### The vendored headers
-
-`src/io/uapi/io_uring.h` and `src/io/uapi/io_uring/zcrx.h` are the
-kernel's UAPI headers of Linux 7.2.6, as `make headers_install` installs
-them. [`src/io/uapi/README.md`](../../../src/io/uapi/README.md) gives their
-origin, checksums, licence, local changes and refresh procedure. The
-copies declare every opcode, flag and structure the executor uses,
-whatever the build machine's `linux-libc-dev`. The one local change that
-matters: `io_uring.h` includes `"io_uring/zcrx.h"`, the copy beside it,
-so no system io_uring header is read. `src/io/uring.h` defines
-`__DECLARE_FLEX_ARRAY` when the system's `<linux/stddef.h>` predates it
-(Linux 5.16), and includes the header with `-Wpedantic` silenced, because
-the header uses an empty struct and an enumerator above `INT_MAX`.
-
-A refreshed header must keep every layout `uring.c` asserts (invariant 1).
-`zcrx.h` is there because `io_uring.h` includes it; the executor uses
-nothing from it.
+The owning executor embeds the same table state but uses the registered ring
+index for its calls. The kit carries no queue cursors, wake state or driver
+failure state.
 
 ### Layout and init
 
@@ -184,13 +155,13 @@ the errno.
 
 ### Translation
 
-`vsr_io_uring_translate` fills one zeroed SQE from one record. Flags map
+`vsr_io_ring_prep` fills one zeroed SQE from one record. Flags map
 one to one: `LINK` to `IOSQE_IO_LINK`, `FIXED_FILE` to `IOSQE_FIXED_FILE`
 (`CLOSE` and `CANCEL` carry the slot in their own fields instead),
 `BUFFER_SELECT` to `IOSQE_BUFFER_SELECT`, `SKIP_SUCCESS` to
 `IOSQE_CQE_SKIP_SUCCESS`, `DIRECT` to `file_index` (the slot plus one, or
 `IORING_FILE_INDEX_ALLOC`), `FIXED_BUFFER` to the `*_FIXED` opcode or
-`IORING_RECVSEND_FIXED_BUF` with `buf_index`. `vsr_io_uring_reap_one`
+`IORING_RECVSEND_FIXED_BUF` with `buf_index`. `vsr_io_ring_cqe`
 maps the CQE flags back: `F_MORE`, `F_BUFFER` with the buffer id in the
 upper bits, `F_BUF_MORE`, `F_NOTIF`.
 
@@ -237,11 +208,14 @@ do not give:
   is refused with `-EOPNOTSUPP`, the only level the kernel's socket command
   serves. A `DIRECT` `OPENAT` strips `O_CLOEXEC`, and a non-direct `ACCEPT`
   sets `SOCK_CLOEXEC` (decisions/executor-review-rules).
-- **`PROVIDE`** never becomes an SQE: `submit_and_wait` runs it (see the
-  contract). One that reaches translation, because it carries a flag or
-  follows a `LINK` record, is `-EINVAL`. Neither does `GETDENTS`: the
-  executor makes its system calls, or refuses it, and completes it through
-  a NOP with the result. It splits a chain: the records around it run.
+- **Standalone work.** `PROVIDE` and `GETDENTS` must have no flags and
+  must not follow a `LINK` record. Prep sees only one record, so it checks
+  the flags; the caller checks chain placement. Prep runs `PROVIDE` before
+  SQ publication using the checked `provide` path under Registration. It
+  leaves a NOP carrying the result, with `IOSQE_CQE_SKIP_SUCCESS` only on
+  success. `GETDENTS` has no kernel opcode. Prep blocks for the directory
+  read and leaves a NOP carrying the result. Stores list only while opening.
+  These are the only two kinds of records that can make system calls in prep.
 
 ### Submitting and waiting
 
@@ -254,10 +228,13 @@ do not give:
    fails, and for the batch's first chain, at most the whole SQ: a call
    that runs its `PROVIDE` records thus takes at least that chain;
 3. runs every valid `PROVIDE` record of the batch, so a receive armed in
-   the same batch takes the buffers; a failed one gets an injected NOP;
-4. writes the other records chain by chain (invariants 5 and 6), running
-   each `GETDENTS` as it comes to it, and counts each placed chain in
-   `*taken`. When the SQ cannot take the next chain, it flushes with an
+   the same batch takes the buffers; a failed one gets an injected NOP and
+   a successful one uses no SQ slot;
+4. uses `vsr_io_ring_prep` for ordinary records and standalone `GETDENTS`,
+   writing chain by chain (invariants 5 and 6). It rejects `PROVIDE` and
+   `GETDENTS` with flags or that follow a `LINK`, without doing their work.
+   It counts each placed chain in `*taken`. When the SQ cannot take the next
+   chain, it flushes with an
    enter; under `SQPOLL` it waits for the SQ thread with
    `IORING_ENTER_SQ_WAIT`, entering again on `-EINTR`. A flush or wait
    that fails with a shortage or environment errno, or a flush that leaves
@@ -292,8 +269,8 @@ a wait is returned with every record taken (invariant 10).
 `IORING_SQ_TASKRUN` or `IORING_SQ_CQ_OVERFLOW`, so deferred task work and
 overflowed completions are posted without blocking. A programming errno of
 that enter is kept (invariant 10); any other is ignored. It then copies the
-CQEs between head and tail, up to `capacity`, and advances the head once.
-A wake completion is consumed on the way: the eventfd is read to reset it,
+CQEs between head and tail through `vsr_io_ring_cqe`, up to `capacity`,
+and advances the head once. A wake completion bypasses conversion: the eventfd is read to reset it,
 and a wake poll whose multishot ended is re-armed by the next
 `submit_and_wait`.
 
@@ -314,9 +291,14 @@ and a wake poll whose multishot ended is re-armed by the next
   zeroed first, with `IOU_PBUF_RING_INC` for `INCREMENTAL`;
   `IORING_UNREGISTER_PBUF_RING` for `entries == 0`.
 - `provide`: writes `struct io_uring_buf` entries, then publishes the
-  16-bit tail, which overlays entry 0, with a release store. Before
-  answering `-ENOSPC` it reads the kernel's head
-  (`IORING_REGISTER_PBUF_STATUS`).
+  16-bit tail, which overlays entry 0, with a release store. If cached
+  room does not suffice, it reads the kernel's head (`IORING_REGISTER_PBUF_STATUS`,
+  decisions/provided-ring-head), using `ring_fd` on the application-owned ring.
+  This register call waits for neither disk nor network and runs on the one
+  thread that prepares, submits and registers. Only a query advances the
+  cached head, so expect one about once per ring's worth of buffers provided
+  in normal operation. A failed query returns its negative errno; insufficient
+  room after a successful query returns `-ENOSPC`.
 
 ### Clock, entropy and wake
 
@@ -487,15 +469,25 @@ ring and from the same thread in the simulation.
 
 ## Tests
 
-- `tests/unit/uring_translate` translates records into SQEs in test memory,
-  with no ring: every opcode and flag combination, the `FIXED_BUFFER`
-  region checks, the per-slot tables and the CQE flags.
+- `tests/unit/uring_translate` uses public prep and CQE conversion in test
+  memory without a ring. It checks opcode and flag mappings, rejected
+  records' NOP results and links, synchronous provision and listing,
+  `FIXED_BUFFER` bounds, per-slot auxiliaries, named direct completions and
+  CQE flags and buffer IDs. It also checks layout, init and the registrar.
 - `tests/integration/uring_smoke` runs every opcode and flag against the
   kernel, through the public API, over four rings: default, `SQPOLL`
   (10 ms idle), NAPI (20 us busy poll) and both. A variant the machine
   refuses with `EPERM` is reported and skipped. It also covers a full SQ
   mid-batch with chains, the wake from another thread, and what each
-  variant changes, such as reading back the NAPI registration.
+  variant changes, such as reading back the NAPI registration. On the
+  default ring, borrowed prep refills a buffer the kernel consumed, then
+  returns `-ENOSPC` through a CQE without overwriting live buffers.
+- `tests/integration/uring_shared` creates, submits, reaps and closes its own
+  ring. An adopted socket becomes linked and receives a byte through real
+  engine completions. A native eventfd read between engine batches returns
+  its own tag, byte count and value without reaching the engine. A second
+  native read succeeds on the same ring after the engine closes and the
+  engine and kit storage are freed.
 - `tests/integration/uring_refusals` emulates older kernels under a
   seccomp filter (Linux 6.1, 6.11, 6.14, and one without networking). Each
   must be refused with `-ENOSYS` with every descriptor closed, while a real

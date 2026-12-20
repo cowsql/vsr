@@ -90,7 +90,7 @@
  * the buffer id in the upper flag bits, F_BUF_MORE, F_NOTIF). A record the
  * translation rejects becomes a NOP with IORING_NOP_INJECT_RESULT carrying
  * the negative errno and the record's user_data and LINK flag, so the
- * failure is an ordinary completion in submission order and fails its
+ * failed record keeps its place in the submission sequence and fails its
  * chain.
  *
  * FIXED_BUFFER validation: the executor keeps every region it was given
@@ -186,34 +186,39 @@ struct vsr_io_uring_direct {
     uint32_t reserved;
 };
 
+/* Translation and registration state. No queue cursors or ring ownership. */
+struct vsr_io_ring {
+    int register_fd;
+    unsigned
+        register_flags; /* IORING_REGISTER_USE_REGISTERED_RING for owner. */
+    struct io_uring_sqe *sqes;
+    uint32_t sq_entries;
+    uint32_t files_registered;   /* Registered file table size; 0 none. */
+    uint32_t buffers_registered; /* Registered buffer table size; 0 none. */
+    struct vsr_io_uring_region *buffers; /* [buffer_regions] as sized. */
+    struct vsr_io_uring_group *groups; /* [VSR_IO_URING_GROUPS], by group id. */
+    struct vsr_io_uring_direct *directs; /* [directs_capacity] */
+    uint32_t directs_capacity;
+    uint32_t directs_count;
+    /* Per-SQE-slot tables [sq_entries], indexed by address in sqes. The
+     * kernel reads the timespec of TIMEOUT or TIMEOUT_UPDATE and the msghdr
+     * of vectored fixed-buffer SENDMSG_ZC when it consumes the SQE. */
+    struct __kernel_timespec *timespecs;
+    struct msghdr *msghdrs;
+};
+
 struct vsr_io_uring {
     struct vsr_io_uring_options options;
     struct vsr_io_uring_ring ring;
+    struct vsr_io_ring kit;
     int wake_fd;         /* eventfd written by wake(). */
     uint64_t wake_reads; /* Wake completions consumed. */
     uint32_t wake_armed; /* Multishot poll on wake_fd outstanding. */
     uint32_t submitted;  /* SQEs placed for records since init; unread. */
-    struct vsr_io_uring_region *buffers; /* [options.buffer_regions] */
-    struct vsr_io_uring_group *groups;   /* Registered buffer rings, up to
-                                            VSR_IO_URING_GROUPS, found by
-                                            group id. */
-    uint32_t groups_count;
-    int32_t failure; /* First fatal ring error (a programming errno, or
-                        one that a batch outsizing the SQ meets):
-                        submit_and_wait returns it from then on, reap no
-                        longer enters. */
-    uint32_t files_registered;   /* Registered file table size; 0 none. */
-    uint32_t buffers_registered; /* Registered buffer table size; 0 none. */
-    struct vsr_io_uring_direct *directs; /* [directs_capacity] */
-    uint32_t directs_capacity;           /* options.cq_entries */
-    uint32_t directs_count;
-    /* Per-SQE-slot tables the kernel reads when it consumes the SQE, both
-     * [table_entries], indexed like the SQ ring: the timespec of a TIMEOUT
-     * or TIMEOUT_UPDATE, the msghdr of a vectored fixed-buffer SENDMSG_ZC. */
-    struct __kernel_timespec *timespecs;
-    struct msghdr *msghdrs;
-    uint32_t table_entries; /* SQ ring entries (a power of two). */
-    uint32_t reserved;
+    int32_t failure;     /* First fatal ring error (a programming errno, or
+                            one that a batch outsizing the SQ meets):
+                            submit_and_wait returns it from then on, reap no
+                            longer enters. */
 };
 
 #define VSR_IO_URING_GROUPS 8u
@@ -223,17 +228,5 @@ struct vsr_io_uring {
 
 /* The ops table installed by vsr_io_uring_init. */
 extern const struct vsr_io_executor_ops vsr_io_uring_ops;
-
-/* Translation of one record into the SQE at `sqe`. Returns 0 or a negative
- * errno the executor turns into an immediate failure completion. Reads the
- * registered regions, and may write uring->timespecs or uring->msghdrs (the
- * entry of the SQE's ring index; entry 0 when `sqe` is outside the ring, as
- * in the unit test) and uring->directs. */
-int vsr_io_uring_translate(struct vsr_io_uring *uring,
-                           const struct vsr_io_sqe *record,
-                           struct io_uring_sqe *sqe);
-/* Translation of one io_uring CQE into a record. */
-void vsr_io_uring_reap_one(const struct io_uring_cqe *cqe,
-                           struct vsr_io_cqe *record);
 
 #endif /* VSR_IO_URING_H */

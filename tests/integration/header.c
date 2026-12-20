@@ -28,6 +28,22 @@
 #include "sim/sim.h"
 
 #define CHECK_LAYOUT(test, name) _Static_assert((test), #name)
+#define CHECK_SIGNATURE(function, type)                                        \
+    _Static_assert(_Generic(&(function), type: 1, default: 0), #function)
+
+CHECK_SIGNATURE(vsr_io_ring_layout, int (*)(const struct vsr_io_ring_options *,
+                                            struct vsr_io_need *));
+CHECK_SIGNATURE(vsr_io_ring_init,
+                int (*)(void *, size_t, const struct vsr_io_ring_options *,
+                        struct vsr_io_ring **));
+CHECK_SIGNATURE(vsr_io_ring_prep,
+                void (*)(struct vsr_io_ring *, const struct vsr_io_sqe *,
+                         struct io_uring_sqe *));
+CHECK_SIGNATURE(vsr_io_ring_cqe,
+                void (*)(struct vsr_io_ring *, const struct io_uring_cqe *,
+                         struct vsr_io_cqe *));
+CHECK_SIGNATURE(vsr_io_ring_registrar,
+                struct vsr_io_executor (*)(struct vsr_io_ring *));
 
 #if UINTPTR_MAX == UINT64_MAX
 CHECK_LAYOUT(sizeof(struct vsr_event) == 32, event_is_32_bytes);

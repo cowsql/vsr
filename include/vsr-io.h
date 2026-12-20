@@ -355,6 +355,89 @@ void vsr_io_uring_deinit(struct vsr_io_executor *executor);
  * that embed the loop in epoll or another ring's EPOLL_WAIT. */
 int vsr_io_uring_fd(const struct vsr_io_executor *executor);
 
+/*
+ * Translation kit for an application-owned ring. The caller owns the ring,
+ * drives its queues, and handles wakeups (e.g. with an eventfd read on the
+ * ring). These requirements are not checked:
+ *
+ * - Use Linux >= 6.18 with SUBMIT_ALL and ordinary 64-byte SQEs and 16-byte
+ *   CQEs (no SQE128, CQE32 or mixed entries), without IOPOLL. Unsupported
+ *   operations fail when used, not at kit initialization. One thread
+ *   prepares, submits, reaps and registers; SINGLE_ISSUER is allowed.
+ * - Register sparse file and buffer tables before vsr_io_init. The options
+ *   give the actual SQ and CQ counts and the registered table sizes (zero
+ *   for an unused table). The tables must cover the engine's reserved ranges;
+ *   install or clear any fixed buffers used by kit records via its registrar
+ *   so it knows their bounds. Do not separately modify the engine's slots,
+ *   regions or buffer groups.
+ * - Have SQ room for a whole batch (at least limits.batch) before calling
+ *   vsr_io_prepare. Fill and publish its entries together, in record order
+ *   without interleaving other entries in the batch; linked chains depend on
+ *   this, including when SQPOLL consumes entries as soon as the tail moves.
+ *   End each chain within the batch (no LINK on its last record). Submit
+ *   every prepared entry; do not drop any. Keep the engine's user_data
+ *   owner tag reserved for its records and dispatch its completions to it.
+ *
+ * NO_SQARRAY, a registered ring descriptor for the caller's enters, and
+ * DEFER_TASKRUN | COOP_TASKRUN are recommended, not required. A
+ * DEFER_TASKRUN ring does not reliably wake epoll or another ring polling it;
+ * omit DEFER_TASKRUN if waiting elsewhere. The kit always registers through
+ * the ordinary, unregistered fd value supplied in ring_fd.
+ *
+ * There is no kit deinit. The kit borrows the fd, mapped SQE array and sparse
+ * tables; keep them live until the engine and kit are done with them. Finish
+ * engine teardown and complete or cancel and reap outstanding kit work before
+ * reusing its storage. Closing a ring is asynchronous; close alone does not
+ * make memory the kernel can still write safe to reuse.
+ */
+struct vsr_io_ring;
+struct io_uring_sqe;
+struct io_uring_cqe;
+
+struct vsr_io_ring_options {
+    int ring_fd; /* Ordinary ring descriptor, not a registered index. */
+    struct io_uring_sqe *sqes;
+    uint32_t sq_entries;
+    uint32_t cq_entries;
+    uint32_t file_slots;
+    uint32_t buffer_regions;
+};
+
+/* Caller storage only. Both return VSR_OK, VSR_EINVAL or VSR_ELIMIT.
+ * Layout does not inspect ring_fd or sqes. Init checks the storage and its
+ * arguments but neither inspects nor interacts with the ring. */
+int vsr_io_ring_layout(const struct vsr_io_ring_options *options,
+                       struct vsr_io_need *need);
+int vsr_io_ring_init(void *memory, size_t size,
+                     const struct vsr_io_ring_options *options,
+                     struct vsr_io_ring **out);
+/* Fill one free final slot in the mapped SQE array, not a temporary to
+ * copy: auxiliaries belong to that slot. Prep neither advances the SQ nor
+ * submits. A rejected record becomes a NOP carrying its negative errno,
+ * user_data and LINK so it fails its chain.
+ *
+ * PROVIDE and GETDENTS must have no flags and must not follow a LINK record
+ * in the same submission. Prep runs them before SQ publication. PROVIDE
+ * appends to the buffer ring and leaves a skip-success NOP on success, or
+ * a NOP carrying the negative errno on failure. If cached room is short,
+ * prep refreshes the head with IORING_REGISTER_PBUF_STATUS on ring_fd; a
+ * failed query supplies its errno and insufficient room gives -ENOSPC. This
+ * call waits for neither disk nor network and runs on the one thread that
+ * prepares, submits and registers. Only a query advances the cached head,
+ * so expect one about once per ring's worth of buffers provided.
+ *
+ * GETDENTS blocks for a directory read and leaves a NOP with its result.
+ * Stores issue it only while opening. Prep makes no other system calls. */
+void vsr_io_ring_prep(struct vsr_io_ring *kit, const struct vsr_io_sqe *record,
+                      struct io_uring_sqe *sqe);
+/* Translate each CQE from a kit record only once, without advancing the CQ.
+ * A named DIRECT record without SKIP_SUCCESS must have user_data distinct
+ * from all other outstanding kit records until its CQE is translated. */
+void vsr_io_ring_cqe(struct vsr_io_ring *kit, const struct io_uring_cqe *cqe,
+                     struct vsr_io_cqe *record);
+/* Only random, update_buffer and buffer_ring are available. */
+struct vsr_io_executor vsr_io_ring_registrar(struct vsr_io_ring *kit);
+
 /* -------------------------------------------------------------------------
  * Addresses and nodes
  *
@@ -522,6 +605,8 @@ int vsr_io_layout(const struct vsr_io_options *options,
  * and buffer tables themselves are executor-wide and registered by whoever
  * created the executor); seeds the engine's generator once from the
  * executor's random; queues the listener setup for the first prepare.
+ * The executor must supply random, update_buffer and buffer_ring. No other
+ * executor callbacks are required to drive the engine with the primitives.
  * Regions must satisfy the layout and stay fixed until deinit. Returns OK,
  * EINVAL, ELIMIT, or a negative errno from the executor's calls.
  */
@@ -534,7 +619,8 @@ int vsr_io_init(const struct vsr_io_options *options,
  * deinit, which releases the executor registrations. */
 int vsr_io_close(struct vsr_io *io);
 int vsr_io_deinit(struct vsr_io *io); /* EBUSY until closed. */
-/* Thread-safe. Wakes the owner's loop; the next poll sees nothing new. */
+/* Thread-safe. Wakes the owner's loop; the next poll sees nothing new.
+ * Does nothing if the executor does not supply wake. */
 void vsr_io_wake(struct vsr_io *io);
 
 /*
@@ -683,8 +769,7 @@ int vsr_io_prepare(struct vsr_io *io, uint64_t now_ns, struct vsr_io_sqe *sqes,
 
 /*
  * Ready-made loop for callers without one. It is the iteration above, with
- * its rule for a refused submission, and four hooks; these are the only
- * callbacks in this header and are optional for a caller that owns no I/O.
+ * its rule for a refused submission, and four optional application hooks.
  * complete receives the caller's completions; step receives forwarded ops
  * and returns events to submit; prepare appends the caller's records and
  * returns its deadline; refused receives each event the engine refuses
@@ -694,7 +779,9 @@ int vsr_io_prepare(struct vsr_io *io, uint64_t now_ns, struct vsr_io_sqe *sqes,
  * it is neither a shortage nor a programming error, until a call takes
  * every record. vsr_io_run returns OK when every replica is detached and
  * the engine is closed, or vsr_io_stats.failure once set: a programming
- * errno from submit_and_wait sets it.
+ * errno from submit_and_wait sets it. If the executor does not supply now,
+ * reap or submit_and_wait, vsr_io_run returns VSR_EINVAL before entering the
+ * loop or calling any hook.
  */
 struct vsr_io_hooks {
     void *ctx;
