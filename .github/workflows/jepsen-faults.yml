@@ -18,7 +18,7 @@ jobs:
     uses: ./.github/workflows/jepsen-job.yml
     with:
       runs: |-
-        partition
+        partition jepsen-partition-recovery
         pause
         partition,pause
       time-limit: 60

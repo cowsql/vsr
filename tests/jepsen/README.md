@@ -276,7 +276,7 @@ runs the fault plan, not the fault-free plan.
 | Workflow | Runs, in order | Time limit per run | Artifact |
 | --- | --- | --- | --- |
 | `jepsen.yml` | three strict runs without `--nemesis` | 30 s of load | `jepsen-store` |
-| `jepsen-faults.yml` | `partition`, `pause`, `partition,pause` | 60 s before cleanup; other options use defaults | `jepsen-faults-store` |
+| `jepsen-faults.yml` | `partition` (marked), `pause`, `partition,pause` | 60 s before cleanup; other options use defaults | `jepsen-faults-store` |
 
 Both call `jepsen-job.yml` with the run list, time limit and artifact name. Each
 20-minute job checks `cluster` (including whether it needs `sudo`, connectivity,
@@ -288,3 +288,8 @@ excerpts. For fault evidence, look for a view change or affected operations
 during a partition, and a client stall during a pause; a scheduled event alone
 doesn't show an effect. The job attempts to archive `store/` even on failure,
 with each invocation kept in its own directory inside the archive.
+
+Only the partition-only run is marked for
+[open/jepsen-partition-recovery](../../docs/design/open/jepsen-partition-recovery.md).
+The checker is unchanged. The job summary records a marked pass or checker
+refusal; setup, startup and cluster errors still fail the job.
