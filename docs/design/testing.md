@@ -447,7 +447,8 @@ Flags `32` and `128` together are not in the table. Seeds 1 to 40 at profile 160
 ## Known limits
 
 - Tests over real rings do not replay: their faults come from a seed, the
-  kernel's timing does not. A Jepsen run has no seed at all.
+  kernel's timing does not. Jepsen seeds its generator, but the live run
+  records no seed that could replay its process and network timings.
 - The Jepsen faults are partitions and pauses only. Two of three members can
   answer, so the recovery check cannot establish that the third is reachable or
   running. The service has no restarts, snapshots, membership changes or read

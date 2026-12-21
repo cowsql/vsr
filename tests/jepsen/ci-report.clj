@@ -6,8 +6,11 @@
 (import '(java.io PushbackReader StringReader))
 
 (def verdicts {"0" true, "1" false, "2" :unknown})
-(def fault-ops {"partition" [:start-partition :stop-partition]
-                "pause"     [:pause :resume]})
+(def nodes ["n1" "n2" "n3"])
+;; Invocation and completion can both be :info. The repair's return value,
+;; unlike the invocation's nil or :all, confirms that all nodes were repaired.
+(def fault-ops {"partition" [:start-partition :stop-partition :final-stop-partition :network-healed]
+                "pause"     [:pause :resume :final-resume (zipmap nodes (repeat :resumed))]})
 
 (def eof (Object.))
 
@@ -95,8 +98,10 @@
           fault (seconds start)))
 
 (defn report-fault! [fault nemesis clients]
-  (let [[start-op stop-op] (fault-ops fault)
-        events (filter (fn [[inv _]] (#{start-op stop-op} (:f inv))) nemesis)]
+  (let [[start-op stop-op final-op repaired] (fault-ops fault)
+        repairs #{stop-op final-op}
+        ops (conj repairs start-op)
+        events (filter (fn [[inv _]] (ops (:f inv))) nemesis)]
     (when-not (some (fn [[inv _]] (= start-op (:f inv))) events)
       (printf "%s: no start in history\n" fault))
     (loop [[[inv done] & more] events, start nil]
@@ -109,12 +114,20 @@
                         fault (seconds (:time inv))))
               (recur more started)))
 
-        (= stop-op (:f inv))
-        (do (when start
-              (if (and (successful? done) (<= start (:time inv)))
-                (report-window! fault start (:time inv) clients)
-                (incomplete-window! fault start)))
-            (recur more nil))
+        (repairs (:f inv))
+        (let [confirmed? (and (successful? done) (= repaired (:value done)))]
+          (cond
+            (not confirmed?)
+            (printf "%s %s at %.3fs; %s\n" fault (:f inv) (seconds (:time inv))
+                    (if done "unsuccessful" "no completion"))
+
+            (= final-op (:f inv))
+            (printf "%s %s confirmed at %.3fs\n" fault final-op (seconds (:time done))))
+          (when start
+            (if (and confirmed? (<= start (:time inv)))
+              (report-window! fault start (:time inv) clients)
+              (incomplete-window! fault start)))
+          (recur more nil))
 
         start (incomplete-window! fault start)))))
 
@@ -156,5 +169,5 @@
                       (if (nat-int? n) n "unavailable"))))
     (when (seq faults)
       (report-history! run faults))
-    (doseq [node ["n1" "n2" "n3"]]
+    (doseq [node nodes]
       (report-log! run node))))
