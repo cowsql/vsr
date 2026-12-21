@@ -12,6 +12,7 @@
                     [generator :as gen]
                     [history :as h]
                     [nemesis :as nemesis]
+                    [random :as random]
                     [tests :as tests]]
             [jepsen.nemesis.combined :as combined]
             [jepsen.tests.cycle.append :as append]
@@ -43,13 +44,30 @@
                      gen)
                    #(first @cursor))))
 
+(defn- with-bridge
+  "Jepsen 0.3.16 provides a bridge grudge but not a :bridge partition spec."
+  [partitioner]
+  (reify
+    nemesis/Reflection
+    (fs [_] (nemesis/fs partitioner))
+
+    nemesis/Nemesis
+    (setup! [_ test] (with-bridge (nemesis/setup! partitioner test)))
+    (invoke! [_ test {:keys [f value] :as op}]
+      (nemesis/invoke! partitioner test
+        (if (and (= :start-partition f) (= :bridge value))
+          (assoc op :value (nemesis/bridge (random/shuffle (:nodes test))))
+          op)))
+    (teardown! [_ test] (nemesis/teardown! partitioner test))))
+
 (defn- fault-package [db faults interval]
   (let [options {:db db, :faults faults, :interval interval
-                 :partition {:targets [:one :majorities-ring]}
+                 :partition {:targets [:one :majorities-ring :bridge]}
                  :pause     {:targets [:one :all]}}
         ; Disabled packages must not set up their controls (e.g. shaping).
         packages (cond-> []
-                   (faults :partition) (conj (combined/partition-package options))
+                   (faults :partition) (conj (update (combined/partition-package options)
+                                                      :nemesis with-bridge))
                    (faults :pause)     (conj (combined/db-package options)))
         {:keys [nemesis] :as package} (combined/compose-packages packages)
         fs (remove #{:start :kill} (nemesis/fs nemesis))
