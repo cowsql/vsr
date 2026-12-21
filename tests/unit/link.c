@@ -1,9 +1,11 @@
+#define _GNU_SOURCE
 #include "config.h"
 
 #include "io/codec.h"
 #include "io/crc32c.h"
 #include "io/engine.h"
 #include "io/link.h"
+#include "io/tcp.h"
 #include "lib/check.h"
 #include "lib/random.h"
 #include "vsr-io.h"
@@ -11,7 +13,6 @@
 #include <errno.h>
 #include <inttypes.h>
 #include <netinet/in.h>
-#include <netinet/tcp.h>
 #include <stdalign.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -30,6 +31,9 @@
  * queued back), so every byte the planners exchange passes through the
  * model and can be sliced, delayed, corrupted or cut at will. Test-owned
  * raw peers connect to an engine's listener to speak arbitrary bytes.
+ * Socket-option tests pin TCP backoff on takeover and verify that the
+ * best-effort records do not delay data or outlive the fixed file
+ * (decisions/peer-retransmission-bound).
  *
  * Harness API (tests/unit/stream.c copies it):
  *   world_reset(seed), engine_open(index, node, handshake), engine_close
@@ -75,6 +79,9 @@
 #define HANDSHAKE_NS UINT64_C(50000000)
 #define IDLE_NS UINT64_C(200000000)
 #define HELLO_BYTES (24u + 32u)
+#define TCP_CAP (((uint32_t)IPPROTO_TCP << 16) | TCP_RTO_MAX_MS)
+#define TCP_NO_DELAY (((uint32_t)IPPROTO_TCP << 16) | TCP_NODELAY)
+#define GET_DOMAIN (((uint32_t)SOL_SOCKET << 16) | SO_DOMAIN)
 
 /* -------------------------------------------------------------------------
  * The world: sockets and the clock
@@ -92,6 +99,8 @@ struct sock {
     bool reset;
     bool shutdown;
     bool nodelay; /* TCP_NODELAY set through SETSOCKOPT. */
+    int domain;
+    int rto_ms;
     unsigned char inbox[INBOX_BYTES];
     uint32_t inbox_len;
     /* Pending records. */
@@ -158,7 +167,11 @@ struct world {
     uint8_t fail_opcode;   /* The next fail_count records of this opcode */
     uint32_t fail_count;   /* complete fail_result at once, doing nothing. */
     int32_t fail_result;
-    bool hold_connects;       /* CONNECTs stay in flight. */
+    bool hold_connects; /* CONNECTs stay in flight. */
+    bool disable_nodelay;
+    int listen_domain;     /* Alternate address family (default AF_UNIX). */
+    uint32_t hold_sockopt; /* Packed selector of one socket option to hold. */
+    struct vsr_io_sqe held_sockopt;
     uint64_t dial_timeout;    /* options.dial_timeout_ns of the next open. */
     uint32_t zero_copy_bytes; /* options.zero_copy_bytes of the next open. */
     uint32_t link_queue;      /* limits.link_queue of the next engine_open. */
@@ -463,6 +476,7 @@ static uint32_t world_connect(uint32_t client, const struct vsr_io_address *to)
         return NONE;
     }
     child = sock_alloc(world.socks[index].owner);
+    world.socks[child].domain = world.socks[index].domain;
     world.socks[child].peer = client;
     world.socks[client].peer = child;
     CHECK(world.socks[index].backlog_count < 8);
@@ -524,6 +538,32 @@ static void cancel_record(struct engine *e, uint64_t user_data, int *result)
     *result = -ENOENT;
 }
 
+static int sockopt(struct engine *e, const struct vsr_io_sqe *sqe)
+{
+    uint32_t index = record_sock(e, sqe);
+    struct sock *sock;
+
+    CHECK(index != NONE);
+    CHECK(sqe->flags == VSR_IO_SQE_FIXED_FILE);
+    CHECK(sqe->length == sizeof(int) && sqe->addr != NULL);
+    sock = &world.socks[index];
+    if (sqe->opcode == VSR_IO_SQE_GETSOCKOPT) {
+        CHECK(sqe->op_flags == GET_DOMAIN);
+        memcpy(mutable_of(sqe->addr), &sock->domain, sizeof(sock->domain));
+        return sizeof(sock->domain);
+    }
+    if (sqe->op_flags == TCP_NO_DELAY) {
+        CHECK(*(const int *)sqe->addr == 1);
+        sock->nodelay = true;
+    } else {
+        CHECK(sqe->op_flags == TCP_CAP);
+        CHECK(sock->domain == AF_INET || sock->domain == AF_INET6);
+        CHECK(*(const int *)sqe->addr == 1000);
+        sock->rto_ms = *(const int *)sqe->addr;
+    }
+    return 0;
+}
+
 static void execute(struct engine *e, const struct vsr_io_sqe *sqe,
                     bool *chain_failed)
 {
@@ -552,6 +592,7 @@ static void execute(struct engine *e, const struct vsr_io_sqe *sqe,
     case VSR_IO_SQE_SOCKET:
         CHECK(sqe->op_flags == SOCK_STREAM);
         index = sock_alloc(e->index);
+        world.socks[index].domain = (int)sqe->length;
         if ((sqe->flags & VSR_IO_SQE_DIRECT) != 0) {
             CHECK(sqe->fd2 >= (int32_t)FILE_SLOT_BASE);
             world.socks[index].slot = sqe->fd2;
@@ -690,14 +731,14 @@ static void execute(struct engine *e, const struct vsr_io_sqe *sqe,
         }
         break;
     }
+    case VSR_IO_SQE_GETSOCKOPT:
     case VSR_IO_SQE_SETSOCKOPT:
-        index = record_sock(e, sqe);
-        CHECK(index != NONE);
-        CHECK((sqe->flags & VSR_IO_SQE_FIXED_FILE) != 0);
-        CHECK(sqe->op_flags == (((uint32_t)IPPROTO_TCP << 16) | TCP_NODELAY));
-        CHECK(sqe->length == sizeof(int) && sqe->addr != NULL);
-        CHECK(*(const int *)sqe->addr == 1);
-        world.socks[index].nodelay = true;
+        if (sqe->op_flags == world.hold_sockopt) {
+            CHECK(world.held_sockopt.user_data == 0);
+            world.held_sockopt = *sqe;
+            return;
+        }
+        result = sockopt(e, sqe);
         break;
     case VSR_IO_SQE_SHUTDOWN:
         index = record_sock(e, sqe);
@@ -858,6 +899,26 @@ static void address_of(struct vsr_io_address *address, char tag)
     struct sockaddr_un *un = (struct sockaddr_un *)(void *)&address->sockaddr;
 
     memset(address, 0, sizeof(*address));
+    if (world.listen_domain == AF_INET) {
+        struct sockaddr_in *in =
+            (struct sockaddr_in *)(void *)&address->sockaddr;
+
+        in->sin_family = AF_INET;
+        in->sin_port = htons((uint16_t)tag);
+        in->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        address->length = sizeof(*in);
+        return;
+    }
+    if (world.listen_domain == AF_INET6) {
+        struct sockaddr_in6 *in =
+            (struct sockaddr_in6 *)(void *)&address->sockaddr;
+
+        in->sin6_family = AF_INET6;
+        in->sin6_port = htons((uint16_t)tag);
+        in->sin6_addr = in6addr_loopback;
+        address->length = sizeof(*in);
+        return;
+    }
     un->sun_family = AF_UNIX;
     un->sun_path[0] = 0;
     un->sun_path[1] = tag;
@@ -896,7 +957,7 @@ static struct vsr_io_options engine_options(struct engine *e, uint64_t node,
     options.buffer_region_base = REGION_BASE;
     options.buffer_group = GROUP;
     options.owner = OWNER;
-    options.nodelay = 1;
+    options.nodelay = !world.disable_nodelay;
     options.connect_backoff_ns = BACKOFF_NS;
     options.handshake_timeout_ns = HANDSHAKE_NS;
     options.dial_timeout_ns = world.dial_timeout;
@@ -4871,6 +4932,7 @@ static uint32_t peer_listen(char tag, struct vsr_io_address *address)
 
     address_of(address, tag);
     world.socks[index].listening = true;
+    world.socks[index].domain = address->sockaddr.ss_family;
     world.socks[index].address = *address;
     return index;
 }
@@ -4927,6 +4989,7 @@ static void test_stream(void)
     uint32_t sink;
 
     world_reset(29);
+    world.listen_domain = AF_INET;
     a = engine_open(0, 1, VSR_IO_HANDSHAKE_TRUSTED);
     listener = peer_listen('B', &address);
     CHECK(vsr_io_links_node_set(a->io, 2, &address) == VSR_OK);
@@ -4951,6 +5014,7 @@ static void test_stream(void)
     CHECK(link->state == VSR_IO_LINK_CONNECTING);
     CHECK(link->purpose == VSR_IO_PURPOSE_STREAM && link->stream == 0);
     sink = peer_handshake(listener, VSR_IO_PURPOSE_STREAM, 2);
+    CHECK(world.socks[world.socks[sink].peer].rto_ms == 1000);
     CHECK(link->state == VSR_IO_LINK_ESTABLISHED);
     CHECK(a->io->links.nodes[0].carrier == NONE);
     CHECK(node_state(a, 2) == VSR_IO_NODE_LINKED);
@@ -6060,6 +6124,159 @@ static void test_dial_no_entry(void)
     engine_forget(b);
 }
 
+static uint32_t sockopt_count(const struct engine *e, uint8_t opcode,
+                              uint32_t selector)
+{
+    uint32_t count = 0;
+
+    for (uint32_t i = 0; i < e->log_count; ++i) {
+        if (e->log[i].opcode == opcode && e->log[i].op_flags == selector) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+/* The dial and the listener each supply the domain without a query. An
+ * acceptor receives the cap before it needs to know the link's purpose. */
+static void test_dial_accept_sockopts(void)
+{
+    const int domains[] = {AF_INET, AF_INET6, AF_UNIX};
+
+    for (size_t i = 0; i < sizeof(domains) / sizeof(domains[0]); ++i) {
+        struct engine *a = &world.engines[0];
+        struct engine *b = &world.engines[1];
+        int domain = domains[i];
+        bool tcp = domain != AF_UNIX;
+
+        world_reset(54);
+        world.listen_domain = domain;
+        world.disable_nodelay = domain == AF_INET;
+        two_engines(VSR_IO_HANDSHAKE_TRUSTED);
+        CHECK(vsr_io_links_authorize(a->io, cluster, 2, 2) == VSR_OK);
+        world_settle();
+        check_linked(a, b);
+        CHECK(log_count(a, VSR_IO_SQE_GETSOCKOPT) == 0);
+        CHECK(log_count(b, VSR_IO_SQE_GETSOCKOPT) == 0);
+        CHECK(sockopt_count(a, VSR_IO_SQE_SETSOCKOPT, TCP_CAP) ==
+              (tcp ? 1u : 0u));
+        CHECK(sockopt_count(b, VSR_IO_SQE_SETSOCKOPT, TCP_CAP) ==
+              (tcp ? 1u : 0u));
+        CHECK(sockopt_count(a, VSR_IO_SQE_SETSOCKOPT, TCP_NO_DELAY) ==
+              (domain == AF_INET6 ? 1u : 0u));
+        CHECK(sockopt_count(b, VSR_IO_SQE_SETSOCKOPT, TCP_NO_DELAY) ==
+              (world.disable_nodelay ? 0u : 1u));
+        /* A second acceptor has no HELLO yet but already has the policy. */
+        uint32_t peer = peer_connect(b);
+
+        world_settle();
+        CHECK(links_in_state(b, VSR_IO_LINK_HELLO) == 1);
+        CHECK(world.socks[world.socks[peer].peer].rto_ms == (tcp ? 1000 : 0));
+        peer_close(peer);
+        world_settle();
+        engine_forget(a);
+        engine_forget(b);
+    }
+}
+
+/* Adopting doesn't imply the configured dial address's domain. A held
+ * option must not keep either direction from moving bytes, even though
+ * shutdown must wait for it before closing and releasing the link. */
+static void test_adopt_sockopts(void)
+{
+    const struct {
+        int domain;
+        uint32_t held;
+        int result_override;
+        bool close_pending;
+        uint32_t caps;
+    } cases[] = {{AF_INET, 0, 0, false, 1},
+                 {AF_INET6, 0, 0, false, 1},
+                 {AF_UNIX, 0, 0, false, 0},
+                 {AF_NETLINK, 0, 0, false, 0},
+                 {AF_INET, GET_DOMAIN, -EOPNOTSUPP, false, 0},
+                 {AF_INET, GET_DOMAIN, 1, false, 0},
+                 {AF_INET, TCP_CAP, -ENOPROTOOPT, false, 1},
+                 {AF_INET, GET_DOMAIN, 0, true, 0},
+                 {AF_INET, TCP_CAP, 0, true, 1}};
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        unsigned char frame[SCRATCH_BYTES];
+        struct vsr_io_address address;
+        struct vsr_io_replica *r;
+        struct engine *a;
+        uint32_t peer;
+        uint32_t socket;
+        uint32_t lease;
+        size_t bytes;
+
+        world_reset(55);
+        world.disable_nodelay = true;
+        world.hold_sockopt = cases[i].held;
+        a = engine_open(0, 1, VSR_IO_HANDSHAKE_TRUSTED);
+        world.listen_domain = cases[i].caps == 0 ? AF_INET : AF_UNIX;
+        address_of(&address, 'B');
+        CHECK(vsr_io_links_node_set(a->io, 2, &address) == VSR_OK);
+        r = open_replica(a, 0, cluster);
+        peer = sock_alloc(TEST_OWNER);
+        socket = sock_alloc(a->index);
+        world.socks[peer].raw_fd = fd_alloc();
+        world.socks[peer].peer = socket;
+        world.socks[socket].peer = peer;
+        world.socks[socket].domain = cases[i].domain;
+        world.socks[socket].raw_fd = fd_alloc();
+        CHECK(vsr_io_links_adopt(a->io, world.socks[socket].raw_fd, 2, 0) ==
+              VSR_OK);
+        world_settle();
+        CHECK(node_state(a, 2) == VSR_IO_NODE_LINKED);
+        CHECK(sockopt_count(a, VSR_IO_SQE_GETSOCKOPT, GET_DOMAIN) == 1);
+        CHECK(world.held_sockopt.op_flags == cases[i].held);
+        CHECK(vsr_io_links_authorize(a->io, cluster, 2, 2) == VSR_OK);
+        CHECK(send_fresh(a, 0, 1, 16, 2) == VSR_OK);
+        bytes = put_sample(frame, &r->options.limits, cluster, 2, 2, 16);
+        peer_write(peer, frame, bytes);
+        world_settle();
+        CHECK(peer_read(peer, frame, sizeof(frame)) == bytes);
+        expect_completion(r, 1, VSR_IO_OK);
+        lease = take_message(r, 2, 2, 16);
+        vsr_io_lease_release(r, lease);
+        if (cases[i].close_pending) {
+            CHECK(vsr_io_links_node_clear(a->io, 2) == VSR_OK);
+            world_settle();
+            CHECK(links_in_state(a, VSR_IO_LINK_CLOSING) == 1);
+            CHECK(world.socks[socket].slot >= 0 && !peer_eof(peer));
+        }
+        if (cases[i].held != 0) {
+            const struct vsr_io_sqe *sqe = &world.held_sockopt;
+            int result = cases[i].result_override;
+
+            if (result >= 0) {
+                int completed = sockopt(a, sqe);
+
+                /* A malformed short success may still leave a domain. */
+                result = result == 0 ? completed : result;
+            }
+            complete(a, sqe->user_data, result, 0, 0);
+            world.hold_sockopt = 0;
+            world_settle();
+        }
+        CHECK(log_count(a, VSR_IO_SQE_GETSOCKOPT) == 1);
+        CHECK(log_count(a, VSR_IO_SQE_SETSOCKOPT) == cases[i].caps);
+        CHECK(a->io->stats.failure == 0);
+        if (!cases[i].close_pending) {
+            CHECK(node_state(a, 2) == VSR_IO_NODE_LINKED);
+            CHECK(world.socks[socket].rto_ms ==
+                  (cases[i].caps && cases[i].result_override == 0 ? 1000 : 0));
+            CHECK(vsr_io_links_node_clear(a->io, 2) == VSR_OK);
+            world_settle();
+        }
+        CHECK(peer_eof(peer));
+        check_quiet(a);
+        peer_close(peer);
+        engine_forget(a);
+    }
+}
+
 /* Once a fault ends, the node is linked again within dial_timeout_ns +
  * (connect_backoff_ns << 4), plus a fault-free dial's round trips (no time
  * in this world). During the fault no CONNECT completes, for long enough
@@ -6143,6 +6360,8 @@ int main(int argc, char **argv)
     test_send_switch();
     test_send_reject();
     test_send_fallback();
+    test_dial_accept_sockopts();
+    test_adopt_sockopts();
     test_stream();
     test_send_random(seed);
     test_review_own_node();

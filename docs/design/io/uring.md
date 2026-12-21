@@ -452,9 +452,13 @@ ring and from the same thread in the simulation.
   default ring, borrowed prep refills a buffer the kernel consumed, then
   returns `-ENOSPC` through a CQE without overwriting live buffers.
 - `tests/integration/uring_shared` creates, submits, reaps and closes its own
-  ring. An adopted socket becomes linked and receives a byte through real
-  engine completions. A native eventfd read between engine batches returns
-  its own tag, byte count and value without reaching the engine. A second
+  ring. An adopted TCP socket (IPv6 loopback when available, otherwise IPv4)
+  becomes linked and receives a byte through real engine completions. The
+  test exports the engine's registered
+  file with `IORING_OP_FIXED_FD_INSTALL` to read back the per-socket
+  retransmission ceiling with `getsockopt(2)`. A native eventfd read between
+  engine batches returns its own tag, byte count and value without reaching
+  the engine. A second
   native read succeeds on the same ring after the engine closes and the
   engine and kit storage are freed.
 - `tests/integration/uring_refusals` scripts the test driver's raw enters
