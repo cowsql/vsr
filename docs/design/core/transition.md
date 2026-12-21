@@ -116,9 +116,9 @@ the fetch server.
     (docs/protocol.md "Messages from before a crash",
     decisions/votes-confirmed-in-rounds).
 15. A replica that waits for its disk (`vsr_protocol_aside`) stands aside:
-    it sends no START_VIEW_CHANGE, DO_VIEW_CHANGE or START_VIEW, selects
-    nothing, and no election timer acts or is reported; one that expired
-    acts once the wait ends
+    it sends no START_VIEW_CHANGE, DO_VIEW_CHANGE or START_VIEW, selects no
+    history as the view's primary, and no election timer acts or is reported;
+    one that expired acts once the wait ends
     ([decisions/stuck-disk-stands-aside](../decisions/stuck-disk-stands-aside.md)).
 
 ## How it works
