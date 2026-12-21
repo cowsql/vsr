@@ -58,8 +58,8 @@ ln -s kv/run store/latest
 printf '{:valid? %s :outcomes {:ok 1200 :fail 3 :info 2}}\n' "$valid" >store/latest/results.edn
 if [ "${EVIDENCE:-}" ]; then
     cat >store/latest/history.edn <<'HISTORY'
-#jepsen.history.Op{:process :nemesis :type :info :f :start-partition :time 1000000000}
-#jepsen.history.Op{:process :nemesis :type :info :f :start-partition :time 1100000000}
+#jepsen.history.Op{:process :nemesis :type :info :f :start-partition :time 1000000000 :value :bridge}
+#jepsen.history.Op{:process :nemesis :type :info :f :start-partition :time 1100000000 :value [:isolated {"n1" #{"n2"} "n2" #{"n1"}}]}
 #jepsen.history.Op{:process :nemesis :type :info :f :pause :time 2000000000}
 #jepsen.history.Op{:process :nemesis :type :info :f :pause :time 2100000000}
 #jepsen.history.Op{:process 0 :type :invoke :f :txn :time 3000000000}
