@@ -2,6 +2,7 @@
 
 #define _GNU_SOURCE 1
 
+#include "io/tcp.h"
 #include "lib/check.h"
 #include "vsr-sim.h"
 
@@ -10,7 +11,6 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <netinet/in.h>
-#include <netinet/tcp.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -26,8 +26,9 @@
 /*
  * The simulated world (docs/design/sim.md): the clock
  * and its faults, advance ordering and its -1 return, reproducibility of a
- * fault-heavy scenario across two worlds with one seed, partitions, TCP
- * zero-copy send release at ACKs, the crash model over blocks and names
+ * fault-heavy scenario across two worlds with one seed, partition resets
+ * and retransmission, TCP zero-copy send release at ACKs, the crash model
+ * over blocks and names
  * (decisions/sim-crash-loses-names), the disk faults of one node and by kind,
  * hangs, failed flushes, directory operations, inspection, the
  * lifetime rules of decisions/executor-close-and-unregister (CLOSE never
@@ -821,6 +822,534 @@ static void advance_to(struct vsr_sim *sim, uint64_t time)
     CHECK(vsr_sim_now(sim) == time);
     CHECK(vsr_sim_advance(sim) > 0);
     CHECK(vsr_sim_now(sim) == time);
+}
+
+static void fix_file(struct vsr_io_executor ex, uint32_t slot, int32_t fd)
+{
+    CHECK(ex.ops->update_file(ex.ctx, slot, fd) == 0);
+}
+
+static struct vsr_io_sqe option_sqe(uint8_t opcode, int32_t slot,
+                                    uint32_t level, uint32_t name, int *value)
+{
+    struct vsr_io_sqe sqe = make_sqe(opcode, slot, 0x57);
+
+    sqe.flags = VSR_IO_SQE_FIXED_FILE;
+    sqe.op_flags = (level << 16) | name;
+    sqe.addr = value;
+    sqe.length = sizeof(*value);
+    return sqe;
+}
+
+/* The Linux v6.18 selector takes a native int in milliseconds. SO_DOMAIN
+ * reports the actual family of the installed file, not a boolean. */
+static void test_socket_options(void)
+{
+    struct vsr_sim *sim = make_world(seed, 1, NULL);
+    struct vsr_io_executor ex = vsr_sim_executor(sim, 0);
+    struct vsr_io_sqe sqe = make_sqe(VSR_IO_SQE_SOCKET, -1, 0x50);
+    int tcp = open_socket(sim, ex);
+    int unix_fd;
+    int value = -1;
+
+    CHECK(ex.ops->register_files(ex.ctx, 2) == 0);
+    sqe.length = AF_UNIX;
+    sqe.op_flags = SOCK_STREAM;
+    unix_fd = run(sim, ex, &sqe).result;
+    CHECK(unix_fd >= 0);
+    fix_file(ex, 0, tcp);
+    fix_file(ex, 1, unix_fd);
+    sqe = option_sqe(VSR_IO_SQE_GETSOCKOPT, 0, SOL_SOCKET, SO_DOMAIN, &value);
+    CHECK(run(sim, ex, &sqe).result == (int32_t)sizeof(value));
+    CHECK(value == AF_INET);
+    sqe.fd = 1;
+    CHECK(run(sim, ex, &sqe).result == (int32_t)sizeof(value));
+    CHECK(value == AF_UNIX);
+    sqe.length = 1;
+    CHECK(run(sim, ex, &sqe).result == -EINVAL);
+    sqe = option_sqe(VSR_IO_SQE_GETSOCKOPT, 0, SOL_SOCKET, SO_DOMAIN, NULL);
+    CHECK(run(sim, ex, &sqe).result == -EFAULT);
+
+    sqe = option_sqe(VSR_IO_SQE_SETSOCKOPT, 0, IPPROTO_TCP, TCP_RTO_MAX_MS,
+                     &value);
+    value = 999;
+    CHECK(run(sim, ex, &sqe).result == -EINVAL);
+    value = 120001;
+    CHECK(run(sim, ex, &sqe).result == -EINVAL);
+    value = -1;
+    CHECK(run(sim, ex, &sqe).result == -EINVAL);
+    value = 120000;
+    CHECK(run(sim, ex, &sqe).result == 0);
+    value = 1000;
+    CHECK(run(sim, ex, &sqe).result == 0);
+    sqe.length = 1;
+    CHECK(run(sim, ex, &sqe).result == -EINVAL);
+    sqe.length = sizeof(value);
+    sqe.fd = 1;
+    CHECK(run(sim, ex, &sqe).result == -EOPNOTSUPP);
+    sqe.addr = NULL;
+    sqe.fd = 0;
+    CHECK(run(sim, ex, &sqe).result == -EFAULT);
+    vsr_sim_destroy(sim);
+}
+
+/* Independent loss clocks starting at the cut for in-flight bytes, and on
+ * the first send for an idle sender. A heal and re-cut before retry neither
+ * releases bytes nor changes either deadline. */
+static void test_partition_retries(void)
+{
+    const struct vsr_sim_faults faults = {
+        .network = {.partition_retransmit = 1,
+                    .delay_min_ns = 20 * MS,
+                    .delay_max_ns = 20 * MS,
+                    .stall_reset_ns = 70 * MS},
+    };
+    struct vsr_sim *sim = make_world(seed, 2, &faults);
+    struct vsr_io_executor tx = vsr_sim_executor(sim, 0);
+    struct vsr_io_executor rx = vsr_sim_executor(sim, 1);
+    int listener = listen_on(sim, rx, 1, PORT);
+    int client;
+    int server;
+    int cap = 1250;
+    struct vsr_io_sqe sqe;
+    uint64_t at;
+    char first[] = "ab";
+    char second[] = "cd";
+    char forward[8];
+    char reverse[8];
+
+    connect_pair(sim, tx, rx, listener, 1, &client, &server);
+    CHECK(tx.ops->register_files(tx.ctx, 1) == 0);
+    fix_file(tx, 0, client);
+    sqe =
+        option_sqe(VSR_IO_SQE_SETSOCKOPT, 0, IPPROTO_TCP, TCP_RTO_MAX_MS, &cap);
+    CHECK(run(sim, tx, &sqe).result == 0);
+    at = vsr_sim_now(sim);
+    sqe = make_sqe(VSR_IO_SQE_SEND, 0, 1);
+    sqe.flags = VSR_IO_SQE_FIXED_FILE;
+    sqe.op_flags = VSR_IO_SEND_ZERO_COPY;
+    sqe.addr = first;
+    sqe.length = 2;
+    submit(tx, &sqe, 1);
+    check_send_cqe(tx, 1, 2, VSR_IO_CQE_MORE);
+    vsr_sim_partition(sim, 0, 1, 1);
+    CHECK(timeout_ns(sim, rx, 50 * MS) == -ETIME);
+    CHECK(vsr_sim_now(sim) == at + 50 * MS);
+    CHECK(send_bytes(sim, rx, server, "xy", 2) == 2);
+    sqe.user_data = 2;
+    sqe.addr = second;
+    submit(tx, &sqe, 1);
+    check_send_cqe(tx, 2, 2, VSR_IO_CQE_MORE);
+    sqe = make_sqe(VSR_IO_SQE_RECV, 0, 3);
+    sqe.flags = VSR_IO_SQE_FIXED_FILE;
+    sqe.addr = reverse;
+    sqe.length = sizeof(reverse);
+    submit(tx, &sqe, 1);
+    sqe.fd = server;
+    sqe.flags = 0;
+    sqe.addr = forward;
+    submit(rx, &sqe, 1);
+
+    advance_to(sim, at + 200 * MS);
+    advance_to(sim, at + 250 * MS);
+    advance_to(sim, at + 600 * MS);
+    advance_to(sim, at + 650 * MS);
+    advance_to(sim, at + 1400 * MS);
+    advance_to(sim, at + 1450 * MS);
+    no_cqe(tx);
+    no_cqe(rx);
+    CHECK(vsr_sim_inflight(sim, 0) == 3);
+    vsr_sim_partition(sim, 0, 1, 0);
+    /* Lowering the ceiling doesn't rearm the retry already at 2650 ms. */
+    cap = 1000;
+    sqe =
+        option_sqe(VSR_IO_SQE_SETSOCKOPT, 0, IPPROTO_TCP, TCP_RTO_MAX_MS, &cap);
+    CHECK(run(sim, tx, &sqe).result == 0);
+    /* Later bytes and FIN are queued behind the still-missing prefix. */
+    sqe = make_sqe(VSR_IO_SQE_SEND, 0, 4);
+    sqe.flags = VSR_IO_SQE_FIXED_FILE;
+    sqe.addr = "ef";
+    sqe.length = 2;
+    CHECK(run(sim, tx, &sqe).result == 2);
+    sqe = make_sqe(VSR_IO_SQE_SHUTDOWN, 0, 4);
+    sqe.flags = VSR_IO_SQE_FIXED_FILE;
+    sqe.length = SHUT_WR;
+    CHECK(run(sim, tx, &sqe).result == 0);
+    no_cqe(rx);
+    CHECK(timeout_ns(sim, rx, 100 * MS) == -ETIME);
+    vsr_sim_partition(sim, 0, 1, 1);
+    advance_to(sim, at + 2650 * MS);
+    no_cqe(tx);
+    no_cqe(rx);
+    vsr_sim_partition(sim, 0, 1, 0);
+    advance_to(sim, at + 3050 * MS);
+    check_send_cqe(tx, 3, 2, 0);
+    CHECK(memcmp(reverse, "xy", 2) == 0);
+    /* The next wait uses the new 1000 ms ceiling. */
+    advance_to(sim, at + 3650 * MS);
+    check_send_cqe(rx, 3, 6, 0);
+    CHECK(memcmp(forward, "abcdef", 6) == 0);
+    CHECK(recv_bytes(sim, rx, server, forward, sizeof(forward)) == 0);
+    no_cqe(tx);
+    advance_to(sim, at + 3690 * MS);
+    check_send_cqe(tx, 1, 0, VSR_IO_CQE_NOTIF);
+    check_send_cqe(tx, 2, 0, VSR_IO_CQE_NOTIF);
+    first[0] = second[0] = 'z';
+    CHECK(vsr_sim_advance(sim) == -1);
+    no_cqe(tx);
+    no_cqe(rx);
+    vsr_sim_destroy(sim);
+}
+
+/* Check cumulative retry times explicitly through two waits at 120 s. No
+ * event on an idle direction, and a fresh cut starts again at 200 ms. */
+static void test_default_partition_ceiling(void)
+{
+    const uint32_t misses_ms[] = {200,   600,   1400,   3000,   6200,  12600,
+                                  25400, 51000, 102200, 204600, 324600};
+    const struct vsr_sim_faults faults = {
+        .network = {.partition_retransmit = 1},
+    };
+    struct vsr_sim *sim = make_world(seed, 2, &faults);
+    struct vsr_io_executor tx = vsr_sim_executor(sim, 0);
+    struct vsr_io_executor rx = vsr_sim_executor(sim, 1);
+    int listener = listen_on(sim, rx, 1, PORT);
+    int client;
+    int server;
+    uint64_t at;
+    char bytes[8];
+
+    connect_pair(sim, tx, rx, listener, 1, &client, &server);
+    vsr_sim_partition(sim, 0, 1, 1);
+    CHECK(vsr_sim_advance(sim) == -1);
+    CHECK(send_bytes(sim, tx, client, "a", 1) == 1);
+    at = vsr_sim_now(sim);
+    for (size_t i = 0; i < sizeof(misses_ms) / sizeof(misses_ms[0]); ++i) {
+        advance_to(sim, at + misses_ms[i] * MS);
+    }
+    vsr_sim_partition(sim, 0, 1, 0);
+    advance_to(sim, at + 444600 * MS);
+    CHECK(recv_bytes(sim, rx, server, bytes, sizeof(bytes)) == 1);
+    CHECK(bytes[0] == 'a' && vsr_sim_advance(sim) == -1);
+    vsr_sim_partition(sim, 0, 1, 1);
+    CHECK(send_bytes(sim, tx, client, "b", 1) == 1);
+    vsr_sim_partition(sim, 0, 1, 0);
+    advance_to(sim, at + 444800 * MS);
+    CHECK(recv_bytes(sim, rx, server, bytes, sizeof(bytes)) == 1);
+    CHECK(bytes[0] == 'b' && vsr_sim_advance(sim) == -1);
+    vsr_sim_destroy(sim);
+}
+
+/* Reset cancels both loss clocks, whether explicit or caused by a crash.
+ * The surviving sender gets its borrow back and a new pair can reuse the
+ * old connection entry before either stale retry would have been due. */
+static void test_cancelled_partition_retries(void)
+{
+    const struct vsr_sim_faults faults = {
+        .network = {.partition_retransmit = 1,
+                    .delay_min_ns = MS,
+                    .delay_max_ns = MS},
+    };
+
+    for (unsigned crash = 0; crash < 2; ++crash) {
+        struct vsr_sim *sim = make_world(seed, 2, &faults);
+        struct vsr_io_executor tx = vsr_sim_executor(sim, 0);
+        struct vsr_io_executor rx = vsr_sim_executor(sim, 1);
+        int listener = listen_on(sim, rx, 1, PORT);
+        int client;
+        int server;
+        uint64_t at;
+        char bytes[8];
+
+        connect_pair(sim, tx, rx, listener, 1, &client, &server);
+        at = vsr_sim_now(sim);
+        send_zero_copy(tx, client, "a", 1, 1, 1);
+        vsr_sim_partition(sim, 0, 1, 1);
+        CHECK(timeout_ns(sim, rx, 50 * MS) == -ETIME);
+        send_zero_copy(rx, server, "b", 1, 1, 2);
+        no_cqe(tx);
+        no_cqe(rx);
+        if (crash) {
+            vsr_sim_crash(sim, 1);
+            rx = vsr_sim_restart(sim, 1);
+            CHECK(rx.ops != NULL && vsr_sim_inflight(sim, 1) == 0);
+            listener = listen_on(sim, rx, 1, PORT);
+        } else {
+            vsr_sim_reset(sim, 0, 1);
+        }
+        CHECK(vsr_sim_advance(sim) == (crash ? 1 : 2));
+        CHECK(vsr_sim_now(sim) == at + 50 * MS);
+        check_send_cqe(tx, 1, 0, VSR_IO_CQE_NOTIF);
+        if (!crash) {
+            check_send_cqe(rx, 2, 0, VSR_IO_CQE_NOTIF);
+            CHECK(close_fd(sim, rx, server) == 0);
+        }
+        CHECK(recv_bytes(sim, tx, client, bytes, sizeof(bytes)) == -ECONNRESET);
+        if (!crash) {
+            /* Dead retries don't keep even a still-attached connection live. */
+            CHECK(vsr_sim_advance(sim) == -1);
+        }
+        CHECK(close_fd(sim, tx, client) == 0);
+        vsr_sim_partition(sim, 0, 1, 0);
+        connect_pair(sim, tx, rx, listener, 1, &client, &server);
+        vsr_sim_partition(sim, 0, 1, 1);
+        CHECK(send_bytes(sim, tx, client, "c", 1) == 1);
+        vsr_sim_partition(sim, 0, 1, 0);
+        advance_to(sim, at + 251 * MS);
+        CHECK(recv_bytes(sim, rx, server, bytes, sizeof(bytes)) == 1);
+        CHECK(bytes[0] == 'c');
+        CHECK(vsr_sim_advance(sim) == -1);
+        no_cqe(tx);
+        no_cqe(rx);
+        vsr_sim_destroy(sim);
+    }
+}
+
+/* When a retry would exceed the last representable event time, it stays
+ * held. Neither a wrapped retry nor heal can make time move or deliver it. */
+static void test_partition_retry_saturation(void)
+{
+    struct vsr_sim_faults faults = {.network = {.partition_retransmit = 1}};
+    struct vsr_sim *sim = make_world(seed, 2, &faults);
+    struct vsr_io_executor tx = vsr_sim_executor(sim, 0);
+    struct vsr_io_executor rx = vsr_sim_executor(sim, 1);
+    int listener = listen_on(sim, rx, 1, PORT);
+    int client;
+    int server;
+    char byte;
+
+    connect_pair(sim, tx, rx, listener, 1, &client, &server);
+    CHECK(timeout_ns(sim, tx, UINT64_MAX - 300 * MS) == -ETIME);
+    faults.network.delay_min_ns = faults.network.delay_max_ns = 500 * MS;
+    vsr_sim_set_faults(sim, &faults);
+    CHECK(send_bytes(sim, tx, client, "a", 1) == 1);
+    CHECK(vsr_sim_advance(sim) == -1); /* Its original delivery saturated. */
+    vsr_sim_partition(sim, 0, 1, 1);
+    advance_to(sim, UINT64_MAX - 100 * MS);
+    vsr_sim_partition(sim, 0, 1, 0);
+    CHECK(vsr_sim_advance(sim) == -1);
+    CHECK(vsr_sim_now(sim) == UINT64_MAX - 100 * MS);
+    vsr_sim_reset(sim, 0, 1);
+    CHECK(recv_bytes(sim, rx, server, &byte, 1) == -ECONNRESET);
+    vsr_sim_destroy(sim);
+}
+
+/* A retry preserves split boundaries and samples the reverse ACK at the
+ * retry, not at the original (lost) send. The old ACK timer becomes stale. */
+static void test_partition_retry_ack(void)
+{
+    const struct vsr_sim_faults faults = {
+        .network = {.partition_retransmit = 1,
+                    .delay_min_ns = MS,
+                    .delay_max_ns = MS,
+                    .split_ppm = 1000000},
+    };
+    struct vsr_sim *sim = make_world(seed, 2, &faults);
+    struct vsr_io_executor tx = vsr_sim_executor(sim, 0);
+    struct vsr_io_executor rx = vsr_sim_executor(sim, 1);
+    int listener = listen_on(sim, rx, 1, PORT);
+    int client;
+    int server;
+    uint64_t at;
+    char bytes[2];
+
+    connect_pair(sim, tx, rx, listener, 1, &client, &server);
+    at = vsr_sim_now(sim);
+    send_zero_copy(tx, client, "ab", 2, 2, 1);
+    vsr_sim_partition(sim, 0, 1, 1);
+    CHECK(timeout_ns(sim, tx, 10 * MS) == -ETIME);
+    CHECK(send_bytes(sim, rx, server, "x", 1) == 1);
+    vsr_sim_partition(sim, 0, 1, 0);
+    advance_to(sim, at + 200 * MS);
+    CHECK(recv_bytes(sim, rx, server, bytes, 2) == 1 && bytes[0] == 'a');
+    CHECK(recv_bytes(sim, rx, server, bytes, 2) == 1 && bytes[0] == 'b');
+    no_cqe(tx);
+    advance_to(sim, at + 210 * MS);
+    check_send_cqe(tx, 1, 0, VSR_IO_CQE_NOTIF);
+    CHECK(recv_bytes(sim, tx, client, bytes, 2) == 1 && bytes[0] == 'x');
+    CHECK(vsr_sim_advance(sim) == -1);
+    vsr_sim_destroy(sim);
+}
+
+/* Other network faults still have their own teardown paths in opt-in mode.
+ * On a healed route, a random drop in the unheld direction turns a surviving
+ * loss into the usual stall, superseding the outstanding retry. */
+static void test_partition_and_random_faults(void)
+{
+    for (unsigned reset = 0; reset < 2; ++reset) {
+        struct vsr_sim_faults faults = {
+            .network = {.partition_retransmit = 1, .stall_reset_ns = 270 * MS},
+        };
+        struct vsr_sim *sim = make_world(seed, 2, &faults);
+        struct vsr_io_executor tx = vsr_sim_executor(sim, 0);
+        struct vsr_io_executor rx = vsr_sim_executor(sim, 1);
+        int listener = listen_on(sim, rx, 1, PORT);
+        int client;
+        int server;
+        uint64_t at;
+        char bytes[8];
+
+        connect_pair(sim, tx, rx, listener, 1, &client, &server);
+        at = vsr_sim_now(sim);
+        vsr_sim_partition(sim, 0, 1, 1);
+        CHECK(send_bytes(sim, tx, client, "held", 4) == 4);
+        vsr_sim_partition(sim, 0, 1, 0);
+        faults.network.reset_ppm = reset ? 1000000 : 0;
+        faults.network.drop_ppm = reset ? 0 : 1000000;
+        vsr_sim_set_faults(sim, &faults);
+        CHECK(send_bytes(sim, rx, server, "fault", 5) == 5);
+        CHECK(recv_bytes(sim, rx, server, bytes, sizeof(bytes)) == -ECONNRESET);
+        CHECK(vsr_sim_now(sim) == at + (reset ? 0 : 270 * MS));
+        CHECK(vsr_sim_advance(sim) == -1);
+        vsr_sim_destroy(sim);
+    }
+}
+
+#define ADOPT_BATCH 8
+
+static void adopt_step(struct vsr_sim *sim, struct vsr_io_executor ex,
+                       struct vsr_io *io, int32_t *domain_slot,
+                       int32_t *cap_slot)
+{
+    struct vsr_io_op ops[1];
+    struct vsr_io_sqe sqes[ADOPT_BATCH];
+    struct vsr_io_cqe cqes[ADOPT_BATCH];
+    uint32_t count;
+    uint32_t flags;
+    uint64_t deadline;
+    uint64_t now = vsr_sim_now(sim);
+
+    CHECK(vsr_io_poll(io, now, ops, 1, &count, &flags) == VSR_OK);
+    CHECK(count == 0 && flags == 0);
+    CHECK(vsr_io_prepare(io, now, sqes, ADOPT_BATCH, &count, &deadline) ==
+          VSR_OK);
+    submit(ex, sqes, count);
+    uint32_t done = reap(ex, cqes, ADOPT_BATCH);
+    for (uint32_t i = 0; i < count; ++i) {
+        const struct vsr_io_sqe *sqe = &sqes[i];
+        int value;
+        uint32_t c;
+
+        if (sqe->opcode != VSR_IO_SQE_GETSOCKOPT &&
+            sqe->opcode != VSR_IO_SQE_SETSOCKOPT) {
+            continue;
+        }
+        CHECK(sqe->flags == VSR_IO_SQE_FIXED_FILE &&
+              sqe->length == sizeof(value));
+        for (c = 0; c < done && cqes[c].user_data != sqe->user_data; ++c) {
+        }
+        CHECK(c < done && cqes[c].flags == 0);
+        memcpy(&value, sqe->addr, sizeof(value));
+        if (sqe->opcode == VSR_IO_SQE_GETSOCKOPT) {
+            CHECK(*domain_slot < 0 &&
+                  sqe->op_flags == ((SOL_SOCKET << 16) | SO_DOMAIN));
+            CHECK(cqes[c].result == (int32_t)sizeof(value) && value == AF_INET);
+            *domain_slot = sqe->fd;
+        } else {
+            CHECK(*cap_slot < 0 && sqe->fd == *domain_slot);
+            CHECK(sqe->op_flags == ((IPPROTO_TCP << 16) | TCP_RTO_MAX_MS));
+            CHECK(cqes[c].result == 0 && value == 1000);
+            *cap_slot = sqe->fd;
+        }
+    }
+    CHECK(vsr_io_complete(io, cqes, done) == VSR_OK);
+}
+
+/* Drive the engine's actual adoption batch over the simulator; use a raw
+ * byte on the adopted slot to observe the ceiling without a core or wire
+ * handshake. NODELAY is off, and no dial address supplies the domain. */
+static void test_engine_partition_ceiling(void)
+{
+    const struct vsr_sim_faults faults = {
+        .network = {.partition_retransmit = 1}};
+    struct vsr_sim *sim = make_world(seed, 2, &faults);
+    struct vsr_io_executor tx = vsr_sim_executor(sim, 0);
+    struct vsr_io_executor rx = vsr_sim_executor(sim, 1);
+    const struct vsr_io_options options = {
+        .registrar = vsr_sim_registrar(sim, 0),
+        .node = 1,
+        .handshake = VSR_IO_HANDSHAKE_TRUSTED,
+        .limits = {.replicas = 1,
+                   .nodes = 1,
+                   .authorizations = 1,
+                   .links = 1,
+                   .link_queue = 1,
+                   .streams = 1,
+                   .stream_window = 1,
+                   .events = 1,
+                   .ops = 1,
+                   .batch = ADOPT_BATCH,
+                   .slabs = 16,
+                   .slab_bytes = 4096,
+                   .file_slots = 8,
+                   .buffer_regions = 4},
+        .buffer_group = 1,
+        .owner = 42,
+        .connect_backoff_ns = MS,
+        .handshake_timeout_ns = 1000 * MS,
+        .send_coalesce_bytes = 4096,
+        .stream_chunk_bytes = 1024,
+    };
+    struct vsr_io_layout layout;
+    struct vsr_io_region metadata;
+    struct vsr_io_region payload;
+    struct vsr_io *io;
+    struct vsr_io_sqe sqe;
+    int listener = listen_on(sim, rx, 1, PORT);
+    int client;
+    int server;
+    int32_t domain_slot = -1;
+    int32_t cap_slot = -1;
+    uint64_t at;
+    char byte;
+
+    connect_pair(sim, tx, rx, listener, 1, &client, &server);
+    CHECK(tx.ops->register_files(tx.ctx, options.limits.file_slots) == 0);
+    CHECK(tx.ops->register_buffers(tx.ctx, options.limits.buffer_regions) == 0);
+    CHECK(vsr_io_layout(&options, &layout) == VSR_OK);
+    CHECK(posix_memalign(&metadata.base, layout.metadata.alignment,
+                         layout.metadata.size) == 0);
+    metadata.size = layout.metadata.size;
+    CHECK(posix_memalign(&payload.base, layout.payload.alignment,
+                         layout.payload.size) == 0);
+    payload.size = layout.payload.size;
+    CHECK(vsr_io_init(&options, &metadata, &payload, &io) == VSR_OK);
+    CHECK(vsr_io_node_set(io, 2, NULL) == VSR_OK);
+    CHECK(vsr_io_adopt(io, client, 2, 0) == VSR_OK);
+    for (unsigned i = 0; i < 8 && cap_slot < 0; ++i) {
+        adopt_step(sim, tx, io, &domain_slot, &cap_slot);
+    }
+    CHECK(domain_slot >= 0 && cap_slot == domain_slot);
+
+    at = vsr_sim_now(sim);
+    vsr_sim_partition(sim, 0, 1, 1);
+    sqe = make_sqe(VSR_IO_SQE_SEND, cap_slot, 1);
+    sqe.flags = VSR_IO_SQE_FIXED_FILE;
+    sqe.length = 1;
+    sqe.addr = "a";
+    CHECK(run(sim, tx, &sqe).result == 1);
+    advance_to(sim, at + 200 * MS);
+    advance_to(sim, at + 600 * MS);
+    advance_to(sim, at + 1400 * MS);
+    vsr_sim_partition(sim, 0, 1, 0);
+    advance_to(sim, at + 2400 * MS);
+    CHECK(recv_bytes(sim, rx, server, &byte, 1) == 1 && byte == 'a');
+
+    CHECK(vsr_io_close(io) == VSR_OK);
+    for (unsigned i = 0; i < 8; ++i) {
+        struct vsr_io_stats stats;
+
+        adopt_step(sim, tx, io, &domain_slot, &cap_slot);
+        vsr_io_get_stats(io, &stats);
+        CHECK(stats.failure == 0);
+        if (stats.closed) {
+            break;
+        }
+    }
+    CHECK(vsr_io_deinit(io) == VSR_OK);
+    free(payload.base);
+    free(metadata.base);
+    vsr_sim_destroy(sim);
 }
 
 /* The send result precedes delivery. A read does not ACK, and split pieces
@@ -4018,6 +4547,14 @@ int main(int argc, char **argv)
     test_clock();
     test_advance();
     test_partitions();
+    test_socket_options();
+    test_partition_retries();
+    test_default_partition_ceiling();
+    test_cancelled_partition_retries();
+    test_partition_retry_saturation();
+    test_partition_retry_ack();
+    test_partition_and_random_faults();
+    test_engine_partition_ceiling();
     test_delayed_ack();
     test_piggyback_ack();
     test_loopback_ack();

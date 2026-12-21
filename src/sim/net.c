@@ -2,16 +2,21 @@
 
 #define _GNU_SOURCE 1
 
+#include "io/tcp.h"
 #include "sim/sim.h"
 
 #include <errno.h>
 #include <netinet/in.h>
-#include <netinet/tcp.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+
+#define NS_PER_MS UINT64_C(1000000)
+#define TCP_INITIAL_RTO_NS (UINT64_C(200) * NS_PER_MS)
+#define TCP_RTO_MAX_MIN_MS 1000
+#define TCP_RTO_MAX_DEFAULT_MS 120000
 
 /* ------------------------------------------------------------------------
  * Tables
@@ -53,6 +58,12 @@ static uint32_t connection_new(struct vsr_sim *sim)
     return index;
 }
 
+static void cancel_retry(struct vsr_sim_end *end)
+{
+    end->retry_wait_ns = 0;
+    end->retry_event = 0;
+}
+
 static void free_queue(struct vsr_sim_end *end)
 {
     struct vsr_sim_segment *segment = end->head;
@@ -67,6 +78,7 @@ static void free_queue(struct vsr_sim_end *end)
     end->head = NULL;
     end->tail = NULL;
     end->queued = 0;
+    cancel_retry(end);
 }
 
 /* Marks are per direction, even on loopback. A NOTIF still owns the
@@ -263,6 +275,8 @@ static void stall(struct vsr_sim *sim, uint32_t index)
         return;
     }
     connection->stalled = 1;
+    cancel_retry(&connection->ends[0]);
+    cancel_retry(&connection->ends[1]);
     vsr_sim_schedule(
         sim, vsr_sim_add(sim->now_ns, sim->faults.network.stall_reset_ns),
         VSR_SIM_EVENT_STALL, VSR_SIM_NO_NODE, index, 0, connection->generation);
@@ -290,6 +304,38 @@ bool vsr_sim_net_stall(struct vsr_sim *sim, uint32_t index, uint32_t generation)
  * Transmission
  * --------------------------------------------------------------------- */
 
+static bool partition_survives(const struct vsr_sim *sim,
+                               const struct vsr_sim_connection *connection)
+{
+    return sim->faults.network.partition_retransmit != 0 &&
+           connection->domain == AF_INET && !connection->stalled;
+}
+
+static void arm_retry(struct vsr_sim *sim, uint32_t index, uint32_t to,
+                      uint64_t wait_ns)
+{
+    struct vsr_sim_connection *connection = sim->connections[index];
+    struct vsr_sim_end *target = &connection->ends[to];
+
+    target->retry_wait_ns = wait_ns;
+    target->retry_event = vsr_sim_schedule(
+        sim, vsr_sim_add(sim->now_ns, wait_ns), VSR_SIM_EVENT_RETRY,
+        VSR_SIM_NO_NODE, index, to, connection->generation);
+}
+
+static void start_retry(struct vsr_sim *sim, uint32_t index, uint32_t to)
+{
+    struct vsr_sim_end *target = &sim->connections[index]->ends[to];
+
+    if (target->retry_wait_ns == 0) {
+        /* A cut supersedes the old deliveries, even if a future send has
+         * the same due time. */
+        target->segment_cutoff = sim->sequence;
+        target->last_due_ns = sim->now_ns;
+        arm_retry(sim, index, to, TCP_INITIAL_RTO_NS);
+    }
+}
+
 static void append(struct vsr_sim_end *end, struct vsr_sim_segment *segment)
 {
     segment->next = NULL;
@@ -315,8 +361,8 @@ segment_new(unsigned char *bytes, uint32_t length, uint64_t due, bool fin)
 }
 
 /* Queues bytes (or a FIN) from end `from` toward the other end, applying
- * the network faults in a fixed order: partition or stall, drop, reset,
- * corrupt, delay, split. Takes ownership of bytes. Returns true if the
+ * faults in order: hold (partition, retry or stall), drop, reset, corrupt,
+ * delay, split. Takes ownership of bytes. Returns true if the
  * caller should reset the connection after finishing its own record. */
 static bool transmit(struct vsr_sim *sim, uint32_t index, uint32_t from,
                      unsigned char *bytes, uint32_t length, bool fin,
@@ -327,6 +373,8 @@ static bool transmit(struct vsr_sim *sim, uint32_t index, uint32_t from,
     struct vsr_sim_end *target;
     const struct vsr_sim_network_faults *faults = &sim->faults.network;
     bool cross;
+    bool partitioned;
+    bool retry;
     bool blocked;
     bool corrupted = false;
     uint64_t due;
@@ -337,21 +385,28 @@ static bool transmit(struct vsr_sim *sim, uint32_t index, uint32_t from,
     source = &connection->ends[from];
     target = &connection->ends[1 - from];
     cross = source->node != target->node;
-    blocked = connection->stalled != 0;
-    if (!blocked && cross &&
-        vsr_sim_partitioned(sim, source->node, target->node)) {
-        blocked = true;
-    }
+    partitioned = cross && vsr_sim_partitioned(sim, source->node, target->node);
+    retry = target->retry_wait_ns != 0 ||
+            (partitioned && partition_survives(sim, connection));
+    blocked = connection->stalled || partitioned || retry;
     if (!blocked && cross && !fin && vsr_sim_chance(sim, faults->drop_ppm)) {
         blocked = true;
     }
     if (blocked) {
+        struct vsr_sim_segment *segment =
+            segment_new(bytes, length, VSR_SIM_NEVER, fin);
+
         if (!fin) {
             vsr_sim_emit(sim, VSR_SIM_TRACE_DROP, source->node, target->node,
                          length);
         }
-        stall(sim, index);
-        append(target, segment_new(bytes, length, VSR_SIM_NEVER, fin));
+        segment->send_mark = send_mark;
+        append(target, segment);
+        if (retry) {
+            start_retry(sim, index, 1 - from);
+        } else {
+            stall(sim, index);
+        }
         return false;
     }
     if (cross && !fin && vsr_sim_chance(sim, faults->reset_ppm)) {
@@ -421,32 +476,55 @@ static bool transmit(struct vsr_sim *sim, uint32_t index, uint32_t from,
     return false;
 }
 
-/* A segment event is live while a segment of that end has not arrived and
- * is due by the event's time; a partition moved the due time to NEVER, a
- * reset freed the queue, and an earlier event at the same time may already
- * have delivered it. */
-bool vsr_sim_net_segment_live(const struct vsr_sim *sim, uint32_t index,
-                              uint32_t end, uint32_t generation,
-                              uint64_t due_ns)
+static struct vsr_sim_connection *
+event_connection(const struct vsr_sim *sim, const struct vsr_sim_event *event)
 {
-    const struct vsr_sim_connection *connection = connection_at(sim, index);
+    struct vsr_sim_connection *connection = connection_at(sim, event->index);
 
-    if (connection == NULL || connection->generation != generation || end > 1) {
+    if (connection == NULL || connection->generation != event->generation ||
+        event->peer >= 2) {
+        return NULL;
+    }
+    return connection;
+}
+
+static struct vsr_sim_connection *
+segment_connection(const struct vsr_sim *sim, const struct vsr_sim_event *event)
+{
+    struct vsr_sim_connection *connection = event_connection(sim, event);
+
+    if (connection == NULL ||
+        event->sequence <= connection->ends[event->peer].segment_cutoff) {
+        return NULL;
+    }
+    return connection;
+}
+
+/* A segment event is live while a segment of that end has not arrived and
+ * is due by the event's time. A partition moved the due time to NEVER, a
+ * reset freed the queue, or an earlier event already delivered it. */
+bool vsr_sim_net_segment_live(const struct vsr_sim *sim,
+                              const struct vsr_sim_event *event)
+{
+    const struct vsr_sim_connection *connection =
+        segment_connection(sim, event);
+
+    if (connection == NULL) {
         return false;
     }
-    for (const struct vsr_sim_segment *segment = connection->ends[end].head;
+    for (const struct vsr_sim_segment *segment =
+             connection->ends[event->peer].head;
          segment != NULL; segment = segment->next) {
         if (!segment->arrived) {
-            return segment->due_ns <= due_ns;
+            return segment->due_ns <= event->due_ns;
         }
     }
     return false;
 }
 
-bool vsr_sim_net_segment(struct vsr_sim *sim, uint32_t index, uint32_t end,
-                         uint32_t generation)
+static bool deliver_segments(struct vsr_sim *sim, uint32_t index, uint32_t end,
+                             struct vsr_sim_connection *connection)
 {
-    struct vsr_sim_connection *connection = connection_at(sim, index);
     struct vsr_sim_end *target;
     uint32_t source;
     uint64_t received_before;
@@ -454,9 +532,6 @@ bool vsr_sim_net_segment(struct vsr_sim *sim, uint32_t index, uint32_t end,
     bool any = false;
     bool data = false;
 
-    if (connection == NULL || connection->generation != generation || end > 1) {
-        return false;
-    }
     target = &connection->ends[end];
     source = connection->ends[1 - end].node;
     received_before = target->recv_mark;
@@ -499,6 +574,58 @@ bool vsr_sim_net_segment(struct vsr_sim *sim, uint32_t index, uint32_t end,
         vsr_sim_net_serve(node_at(sim, target->node), target->object);
     }
     return true;
+}
+
+bool vsr_sim_net_segment(struct vsr_sim *sim, const struct vsr_sim_event *event)
+{
+    struct vsr_sim_connection *connection = segment_connection(sim, event);
+
+    return connection != NULL &&
+           deliver_segments(sim, event->index, event->peer, connection);
+}
+
+bool vsr_sim_net_retry_live(const struct vsr_sim *sim,
+                            const struct vsr_sim_event *event)
+{
+    const struct vsr_sim_connection *connection = event_connection(sim, event);
+
+    return connection != NULL &&
+           connection->ends[event->peer].retry_event == event->sequence;
+}
+
+bool vsr_sim_net_retry(struct vsr_sim *sim, const struct vsr_sim_event *event)
+{
+    struct vsr_sim_connection *connection;
+    struct vsr_sim_end *source;
+    struct vsr_sim_end *target;
+
+    if (!vsr_sim_net_retry_live(sim, event)) {
+        return false;
+    }
+    connection = sim->connections[event->index];
+    source = &connection->ends[1 - event->peer];
+    target = &connection->ends[event->peer];
+    if (vsr_sim_partitioned(sim, source->node, target->node)) {
+        uint64_t cap = (source->rto_max_ms != 0 ? source->rto_max_ms
+                                                : TCP_RTO_MAX_DEFAULT_MS) *
+                       NS_PER_MS;
+        uint64_t doubled =
+            vsr_sim_add(target->retry_wait_ns, target->retry_wait_ns);
+
+        arm_retry(sim, event->index, event->peer,
+                  doubled < cap ? doubled : cap);
+        return true;
+    }
+    cancel_retry(target);
+    target->last_due_ns = sim->now_ns;
+    for (struct vsr_sim_segment *segment = target->head; segment != NULL;
+         segment = segment->next) {
+        if (!segment->arrived) {
+            segment->due_ns = sim->now_ns;
+            segment->ack_mark = source->recv_mark;
+        }
+    }
+    return deliver_segments(sim, event->index, event->peer, connection);
 }
 
 /* ------------------------------------------------------------------------
@@ -1111,8 +1238,10 @@ void vsr_sim_net_action(struct vsr_sim_node *node, uint32_t op)
     }
     created = connection_new(sim);
     connection = sim->connections[created];
+    connection->domain = object->domain;
     connection->ends[0].node = node->index;
     connection->ends[0].object = index;
+    connection->ends[0].rto_max_ms = object->rto_max_ms;
     connection->ends[1].node = peer;
     connection->listener = listener_index;
     listener = sim->listeners[listener_index];
@@ -1278,35 +1407,52 @@ static void start_sockopt(struct vsr_sim_node *node, uint32_t op,
     const struct vsr_sim_op *record = vsr_sim_op(node, op);
     uint32_t level = record->sqe.op_flags >> 16;
     uint32_t name = record->sqe.op_flags & 0xffffu;
+    bool get = record->sqe.opcode == VSR_IO_SQE_GETSOCKOPT;
+    bool rto = level == IPPROTO_TCP && name == TCP_RTO_MAX_MS;
     uint32_t *value;
     int integer;
 
     /* GETSOCKOPT serves level SOL_SOCKET only, as the ring does; any other
-     * level is -EOPNOTSUPP (decisions/executor-conformance-cases). SETSOCKOPT
-     * takes TCP_NODELAY as well. */
-    if (record->sqe.opcode == VSR_IO_SQE_GETSOCKOPT && level != SOL_SOCKET) {
+     * level is -EOPNOTSUPP (decisions/executor-conformance-cases). */
+    if (get && level != SOL_SOCKET) {
         vsr_sim_exec_complete(node, op, -EOPNOTSUPP, 0, 0);
         return;
     }
     if (level == SOL_SOCKET && name == SO_KEEPALIVE) {
         value = &object->keepalive;
-    } else if (level == IPPROTO_TCP && name == TCP_NODELAY) {
+    } else if (get && name == SO_DOMAIN) {
+        value = &object->domain;
+    } else if (level == IPPROTO_TCP && (name == TCP_NODELAY || rto)) {
         if (object->domain != AF_INET) {
             vsr_sim_exec_complete(node, op, -EOPNOTSUPP, 0, 0);
             return;
         }
-        value = &object->nodelay;
+        if (!rto) {
+            value = &object->nodelay;
+        } else if (object->state == VSR_SIM_SOCKET_CONNECTED) {
+            struct vsr_sim_connection *connection =
+                node->world->connections[object->connection];
+
+            value = &connection->ends[object->end].rto_max_ms;
+        } else {
+            value = &object->rto_max_ms;
+        }
     } else {
         vsr_sim_exec_complete(node, op, -ENOPROTOOPT, 0, 0);
         return;
     }
-    if (record->sqe.opcode == VSR_IO_SQE_SETSOCKOPT) {
+    if (!get) {
         if (record->option_length < sizeof(integer)) {
             vsr_sim_exec_complete(node, op, -EINVAL, 0, 0);
             return;
         }
         memcpy(&integer, record->option, sizeof(integer));
-        *value = integer != 0;
+        if (rto && (integer < TCP_RTO_MAX_MIN_MS ||
+                    integer > TCP_RTO_MAX_DEFAULT_MS)) {
+            vsr_sim_exec_complete(node, op, -EINVAL, 0, 0);
+            return;
+        }
+        *value = rto ? (uint32_t)integer : (uint32_t)(integer != 0);
         vsr_sim_exec_complete(node, op, 0, 0, 0);
         return;
     }
@@ -1318,7 +1464,7 @@ static void start_sockopt(struct vsr_sim_node *node, uint32_t op,
         vsr_sim_exec_complete(node, op, -EINVAL, 0, 0);
         return;
     }
-    integer = *value != 0;
+    integer = (int)*value;
     memcpy(vsr_sim_mutable(record->sqe.addr), &integer, sizeof(integer));
     vsr_sim_exec_complete(node, op, (int32_t)sizeof(integer), 0, 0);
 }
@@ -1481,23 +1627,35 @@ void vsr_sim_net_partition(struct vsr_sim *sim, uint32_t a, uint32_t b)
             (connection->ends[0].reset && connection->ends[1].reset)) {
             continue;
         }
+        bool survives = partition_survives(sim, connection);
         for (uint32_t end = 0; end < 2; ++end) {
             struct vsr_sim_end *target = &connection->ends[end];
+            bool held = false;
 
             for (struct vsr_sim_segment *segment = target->head;
                  segment != NULL; segment = segment->next) {
-                if (segment->arrived || segment->due_ns == VSR_SIM_NEVER) {
+                /* NEVER could also be a saturated delivery time, not a
+                 * hold, if this direction has not started retrying. */
+                if (segment->arrived ||
+                    (segment->due_ns == VSR_SIM_NEVER &&
+                     (!survives || target->retry_wait_ns != 0))) {
                     continue;
                 }
                 segment->due_ns = VSR_SIM_NEVER;
+                held = true;
                 if (!segment->fin) {
                     vsr_sim_emit(sim, VSR_SIM_TRACE_DROP,
                                  connection->ends[1 - end].node, target->node,
                                  segment->length);
                 }
             }
+            if (held && survives) {
+                start_retry(sim, i, end);
+            }
         }
-        stall(sim, i);
+        if (!survives) {
+            stall(sim, i);
+        }
     }
 }
 

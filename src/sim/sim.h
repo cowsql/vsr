@@ -61,7 +61,8 @@ struct vsr_sim_pcg {
 enum vsr_sim_event_kind {
     VSR_SIM_EVENT_OP,      /* node, index = op, generation = op's. */
     VSR_SIM_EVENT_SEGMENT, /* index = connection, peer = receiving end. */
-    VSR_SIM_EVENT_STALL    /* index = connection: stalled, now reset. */
+    VSR_SIM_EVENT_STALL,   /* index = connection: stalled, now reset. */
+    VSR_SIM_EVENT_RETRY    /* index = connection, peer = receiving end. */
 };
 
 struct vsr_sim_event {
@@ -209,7 +210,7 @@ struct vsr_sim_object {
     uint32_t keepalive;
     uint32_t shut_rd;
     uint32_t shut_wr;
-    uint32_t reserved;
+    uint32_t rto_max_ms;    /* Before CONNECT; 0 means the default ceiling. */
     struct vsr_sim_key key; /* Bound name. */
 };
 
@@ -237,15 +238,18 @@ struct vsr_sim_end {
     uint32_t object; /* Socket object, or NONE when closed or pending. */
     uint32_t closed; /* The socket went away. */
     uint32_t reset;
-    uint32_t fin_sent; /* This end sent its FIN. */
-    uint32_t reserved;
+    uint32_t fin_sent;   /* This end sent its FIN. */
+    uint32_t rto_max_ms; /* Ceiling for outgoing bytes; 0 means the default. */
     struct vsr_sim_segment *head; /* Segments arriving at this end. */
     struct vsr_sim_segment *tail;
     uint64_t queued; /* Bytes in the queue, arrived or not. */
     uint64_t last_due_ns;
-    uint64_t sent_mark;  /* Counts outgoing zero-copy sends. */
-    uint64_t recv_mark;  /* Latest incoming send that arrived. */
-    uint64_t acked_mark; /* Latest outgoing send piggybacked or discarded. */
+    uint64_t segment_cutoff; /* Last invalidated delivery sequence. */
+    uint64_t retry_wait_ns; /* For incoming held segments; 0 if not retrying. */
+    uint64_t retry_event;   /* Sequence of the pending retry (0 if none). */
+    uint64_t sent_mark;     /* Counts outgoing zero-copy sends. */
+    uint64_t recv_mark;     /* Latest incoming send that arrived. */
+    uint64_t acked_mark;    /* Latest outgoing send piggybacked or discarded. */
 };
 
 struct vsr_sim_connection {
@@ -253,6 +257,7 @@ struct vsr_sim_connection {
     uint32_t generation;
     uint32_t stalled;
     uint32_t listener; /* Listener whose accept queue holds it, or NONE. */
+    uint32_t domain;
     struct vsr_sim_end ends[2]; /* 0 dialed, 1 accepted. */
 };
 
@@ -464,9 +469,10 @@ void vsr_sim_emit(struct vsr_sim *sim, uint32_t kind, uint32_t node,
                   uint32_t peer, uint64_t bytes);
 void vsr_sim_emit_event(struct vsr_sim *sim,
                         const struct vsr_sim_trace_event *event);
-void vsr_sim_schedule(struct vsr_sim *sim, uint64_t due_ns, uint32_t kind,
-                      uint32_t node, uint32_t index, uint32_t peer,
-                      uint32_t generation);
+/* Returns the event sequence, or 0 if due_ns is NEVER. */
+uint64_t vsr_sim_schedule(struct vsr_sim *sim, uint64_t due_ns, uint32_t kind,
+                          uint32_t node, uint32_t index, uint32_t peer,
+                          uint32_t generation);
 /* The faults the node's disk meets: its own, or the world's. */
 const struct vsr_sim_disk_faults *
 vsr_sim_node_disk_faults(const struct vsr_sim_node *node);
@@ -552,15 +558,17 @@ void vsr_sim_net_cancel(struct vsr_sim_node *node, uint32_t op);
 void vsr_sim_net_serve(struct vsr_sim_node *node, uint32_t object);
 /* The last reference to a socket object went away. */
 void vsr_sim_net_close(struct vsr_sim_node *node, uint32_t object);
-bool vsr_sim_net_segment(struct vsr_sim *sim, uint32_t connection, uint32_t end,
-                         uint32_t generation);
+bool vsr_sim_net_segment(struct vsr_sim *sim,
+                         const struct vsr_sim_event *event);
+bool vsr_sim_net_retry(struct vsr_sim *sim, const struct vsr_sim_event *event);
 bool vsr_sim_net_stall(struct vsr_sim *sim, uint32_t connection,
                        uint32_t generation);
-/* Whether a queued SEGMENT or STALL event still has something to do, so
- * that advance can tell a pending event from a superseded one. */
-bool vsr_sim_net_segment_live(const struct vsr_sim *sim, uint32_t connection,
-                              uint32_t end, uint32_t generation,
-                              uint64_t due_ns);
+/* Whether a queued network event still has something to do, so advance can
+ * tell a pending event from a superseded one. */
+bool vsr_sim_net_segment_live(const struct vsr_sim *sim,
+                              const struct vsr_sim_event *event);
+bool vsr_sim_net_retry_live(const struct vsr_sim *sim,
+                            const struct vsr_sim_event *event);
 bool vsr_sim_net_stall_live(const struct vsr_sim *sim, uint32_t connection,
                             uint32_t generation);
 void vsr_sim_net_partition(struct vsr_sim *sim, uint32_t a, uint32_t b);

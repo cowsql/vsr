@@ -42,9 +42,10 @@ crash and which invariants hold ([harnesses.md](harnesses.md)).
 4. **Advance.** `vsr_sim_advance` delivers every event due at the current
    clock, in (due, sequence) order, before the clock moves. It moves the
    clock only to a live event or to the wake time of a node that is not
-   ready and is alive. A cancelled or superseded timer, a held segment, a
-   freed connection, a record on a hung disk and the events of a crashed
-   node neither count nor move the clock. With nothing else left, it returns -1
+   ready and is alive. A cancelled or superseded timer or retry, a held
+   segment, a freed connection, a record on a hung disk and the events of
+   a crashed node neither count nor move the clock. With nothing else left,
+   it returns -1
    ([decisions/sim-errors-and-advance](decisions/sim-errors-and-advance.md)).
 5. **Clock.** A node's executor clock is the world clock plus an offset
    that is fixed for the node's incarnation, so it is monotonic while the
@@ -135,8 +136,8 @@ and context; for crashed nodes the stale handle aborts on use. A restart
 requires a fresh registrar; older handles remain stale.
 
 `vsr_sim_set_faults` replaces the fault model. Each later draw reads the
-new model; a delay, latency or stall already scheduled keeps its time, and
-a node's clock offset changes only at its next restart. It checks
+new model; a delay, latency, stall or retry already scheduled keeps its
+time, and a node's clock offset changes only at its next restart. It checks
 nothing: a probability over 1000000 ppm acts as 1000000, and a range whose
 minimum exceeds its maximum yields its minimum.
 
@@ -182,8 +183,9 @@ jitter.
 `vsr_sim_advance` pops and dispatches every event due at the current
 clock, including those that dispatching schedules at that clock, and
 returns how many of them did something (at most `INT_MAX`). A segment
-event does something when a segment arrives. If none did, it drops
-dead events from the top of the queue. It then takes the earliest of the
+event does something when a segment arrives. A live TCP retry does
+something on delivery or when it backs off after a miss. If none did, it
+drops dead events from the top of the queue. It then takes the earliest of the
 first live event and the wake times of the live nodes that are not ready,
 moves the clock there and returns 0. When there is neither, it returns -1.
 The harness runs every ready node's iteration, then advances. A ready
@@ -360,7 +362,7 @@ the segments arriving at it.
   could ACK at transmission, cumulatively for that connection and
   direction only. This needs no `RECV` and applies on same-node TCP too.
   Earlier release supersedes the timer, which neither posts nor advances
-  time. Held bytes start no timer; discarding a direction on teardown
+  time. Held bytes start no ACK timer; discarding a direction on teardown
   releases its surviving sender's borrows. Results with no accepted
   bytes need no ACK: their `NOTIF` is due at the current clock. A zero-copy
   send on `AF_UNIX` completes `-EOPNOTSUPP` and still posts its `NOTIF`
@@ -387,21 +389,25 @@ the segments arriving at it.
   listeners, whose queued connections reset too.
 - **Socket options.** `SO_KEEPALIVE`, and `TCP_NODELAY` on `AF_INET`, are
   stored as an `int` flag and change nothing. `TCP_RTO_MAX_MS` on `AF_INET`
-  sets that socket's retransmission ceiling for surviving partitions. Unix
-  sockets refuse the TCP options. `GETSOCKOPT(SOL_SOCKET, SO_DOMAIN)` gives
-  the socket's family, including after adoption. An unknown option is
-  `-ENOPROTOOPT`. A `GETSOCKOPT` at a level other than `SOL_SOCKET` is
-  `-EOPNOTSUPP` ([decisions/executor-conformance-cases](decisions/executor-conformance-cases.md));
-  success writes the integer and returns its size. A value shorter than an `int` is
-  `-EINVAL`, and a null `GETSOCKOPT` buffer `-EFAULT`.
+  sets that socket's retransmission ceiling for surviving partitions. It
+  accepts a native `int` of 1000–120000 milliseconds inclusive; values
+  outside that range are `-EINVAL`. It does not rearm a pending retry
+  ([decisions/peer-retransmission-bound](decisions/peer-retransmission-bound.md)).
+  Unix sockets refuse the TCP options with `-EOPNOTSUPP`.
+  `GETSOCKOPT(SOL_SOCKET, SO_DOMAIN)` gives the socket's family, including
+  after adoption. An unknown option is `-ENOPROTOOPT`. A `GETSOCKOPT` at a
+  level other than `SOL_SOCKET` is `-EOPNOTSUPP`
+  ([decisions/executor-conformance-cases](decisions/executor-conformance-cases.md));
+  success writes the integer and returns its size. A value shorter than
+  an `int` is `-EINVAL`, and a null `GETSOCKOPT` buffer is `-EFAULT`.
 
 Each segment between two different nodes meets the faults in a fixed
 order, so the draws replay
 ([decisions/sim-splits-segments](decisions/sim-splits-segments.md)):
 
-1. **Held.** If the connection is stalled or the two nodes are
-   partitioned, the segment is queued as never due, which blocks its
-   direction.
+1. **Held.** If the connection is stalled, the two nodes are partitioned,
+   or this direction awaits a partition retry, the segment is queued as
+   never due behind any held bytes.
 2. **Drop.** With `drop_ppm`, the segment is held the same way.
 3. **Reset.** With `reset_ppm`, the segment is discarded and the `SEND`
    still completes with its length. Then the connection resets.
@@ -420,13 +426,19 @@ segment sent meanwhile is held too. Healing the partition does not unstall it.
 
 With `partition_retransmit`, an established TCP connection cut by a
 partition survives instead. Each direction starts its own retransmission
-clock on the first outstanding loss; an idle direction has none. The
-first wait is 200 ms. Each missed retry doubles the next wait, up to the
-sender's socket ceiling (120 s when unset). Sending more bytes or healing
-does not restart the clock. At the first retry with a route, the held bytes
-resume in order; the next loss starts fresh. This mode models a surviving
-connection, not RTT estimation, congestion control or retry exhaustion.
-Explicit resets and random drops retain their usual behavior.
+clock when the cut holds in-flight segments or when the first segment is
+sent into a cut; an idle direction has none. The first wait is 200 ms.
+Each missed retry doubles the next wait, up to the sender's current socket
+ceiling (120 s when unset). Sending more bytes, healing or cutting again
+while still held does not restart the clock. At the first retry with a
+route, the held bytes and FIN, if any, arrive in order at the retry time
+with any existing split boundaries intact and the ACK snapshot taken at
+retry. Holding and retrying take no fault or delay draws. The next loss
+starts fresh. Reset or discarding the receiving queue cancels its retry.
+This mode models a surviving connection, not RTT estimation, congestion
+control or retry exhaustion. Explicit resets and random drops retain
+their usual behavior; a random drop on an unheld direction can still
+stall the whole connection and supersede its partition retry.
 
 - `vsr_sim_partition` holds every segment in flight between the two nodes
   when it cuts a pair not already cut;
@@ -560,7 +572,10 @@ call back into the world.
   - the error vocabulary;
   - the clock offset, timer jitter, waits and wake;
   - advance order, counts and the -1 return;
-  - partitions;
+  - default stall/reset partitions and opt-in survival, with independent
+    retry times, socket ceilings (including the real engine's post-adoption
+    records), missed retries, queued data and FIN, and stale events on
+    reset or crash;
   - TCP zero-copy releases on delayed and piggybacked ACKs, with and
     without a read; unrelated and already-transmitted reverse segments;
     same-node TCP, partial sends, held bytes, teardown and stale timers;
@@ -608,8 +623,9 @@ call back into the world.
   from their independent delays. A node's traffic with itself meets no
   faults.
 - The delayed ACK is a timer after arrival, not a standalone packet with
-  its own faults or transit time. Two opposing sends already in flight
-  cannot ACK each other (open/opposing-zero-copy-ack-wait).
+  its own faults or transit time. Without a retransmission, opposing
+  sends already in flight cannot ACK one another
+  (open/opposing-zero-copy-ack-wait).
 - Nothing bounds `offset_max_ns`, so a node clock can reach
   `VSR_NO_DEADLINE`, which `now` must stay below
   (open/sim-clock-offset-unbounded).
