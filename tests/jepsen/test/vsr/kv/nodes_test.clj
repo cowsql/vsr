@@ -59,13 +59,13 @@
                         (fn [options]
                           (swap! choices conj (get-in options [:partition :targets]))
                           (partition-package options))]
-            (#'kv/fault-package (db/->Servers) faults 10))
+            (#'kv/fault-package (db/servers) faults 10))
           (is (= [{:one 1, :majorities-ring 1, :bridge 1}]
                  (mapv frequencies @choices))))))))
 
 (deftest bridge-blocks-one-pair-in-both-directions
   (let [calls (atom [])
-        {:keys [nemesis]} (#'kv/fault-package (db/->Servers) #{:partition} 10)]
+        {:keys [nemesis]} (#'kv/fault-package (db/servers) #{:partition} 10)]
     ; Drive each possible bridge node without depending on a sampled shuffle.
     (with-redefs [nodes/enter vector
                   shell/sh (fn [& args]
