@@ -34,11 +34,18 @@ see `store/ci.gJSCXm/1/store/kv/2026-12-21T00:17:13.443412455Z/`:
 
 The fault targets leave the outer clients unfiltered. A separate live UDP
 probe of the same namespace Net observed the cuts and successful heals for
-`:one` and `:majorities-ring`. The failing archive has no peer packet trace
-or socket state, so it does not locate the stall in the view-change protocol
-or distinguish transport backlog and retransmission from a failure higher in
-the stack.
-To close this, isolate the cause over live peer links (record packet delivery,
-link state and view messages across a heal), fix it with a regression test,
-and make the partition-only plan strict again. Do not extend the settle time
-just to hide the failure.
+`:one` and `:majorities-ring`.
+
+Of the ten partition trials in [run 50774520020](https://github.com/cowsql/vsr/actions/runs/50774520020),
+eight have readable results. Two missed the 15 s recovery bound: one had no
+new commit in the 25.8 s observed after the heal; the other's first new
+commit came 21.9 s after the heal.
+
+In the trial with no new commit, replicas decoded calls and votes in all six
+peer directions across views 8 to 33, but none queued a `START_VIEW` after
+the heal. A silent TCP direction does not explain that stall. Decoding a
+vote does not show that the replica accepted it. The cause is unknown.
+
+To close this, isolate the cause, fix it with a regression test, and make the
+partition-only plan strict again. Do not extend the settle time just to hide
+the failure.

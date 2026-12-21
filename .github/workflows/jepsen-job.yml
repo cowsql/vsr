@@ -283,7 +283,7 @@ jobs:
       - name: Run Jepsen plan
         if: ${{ success() || (failure() && inputs.progress-traces) }}
         env:
-          SETUP_OK: ${{ success() }}
+          SETUP_OK: ${{ job.status == 'success' }}
           RUNS: ${{ inputs.runs }}
           TIME_LIMIT: ${{ inputs.time-limit }}
           VSR_JEPSEN_PROGRESS_TRACE: ${{ inputs.progress-traces && '1' || '0' }}

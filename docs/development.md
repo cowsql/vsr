@@ -181,8 +181,9 @@ Three workflows start jobs on GitHub. `.github/workflows/ci.yml` runs one job
 on every pull request. It installs the packages that `make check` needs,
 runs `./bootstrap`, builds with Clang configured with
 `--enable-werror` (so with ASan and UBSan), runs every test, and runs
-`tools/docs check`. For a pull request that changes only Markdown files or
-files under `docs/`, it runs `tools/docs check` alone.
+`tools/docs check` and `actionlint`. For a pull request that changes only
+Markdown files or files under `docs/`, it skips the build and tests but still
+checks the design docs and workflows.
 
 The job doesn't stop at the first failure, so one run reports all it can find:
 
@@ -192,7 +193,7 @@ The job doesn't stop at the first failure, so one run reports all it can find:
 - `make test-suite.log`, the part of `make check` that runs the tests, runs
   every test whose program was built and prints `test-suite.log` if one fails.
   An error in a library file leaves almost no test to run.
-- `tools/docs check` runs whatever failed before it.
+- `tools/docs check` and `actionlint` run whatever failed before them.
 
 The other two workflows run nightly (`17 3 * * *` UTC), by hand, and on pull
 requests according to these filters:
