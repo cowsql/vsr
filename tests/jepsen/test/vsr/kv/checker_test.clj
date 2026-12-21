@@ -16,6 +16,7 @@
                     [random :as random]
                     [store :as store]
                     [util :as util]]
+            [jepsen.history.task :as task]
             [jepsen.net.proto :as net]
             [vsr.kv :as kv]
             [vsr.kv [client :as client]
@@ -71,6 +72,45 @@
   (doseq [[file text] files]
     (spit (store/path! test file) text)))
 
+(defn- check-run [test history]
+  (let [results (checker/check-safe (:checker test) test history)
+        executor (h/executor history)
+        deadline (+ (System/nanoTime) 10000000000)]
+    ;; Elle can return its verdict before its incompatible-order renderer
+    ;; finishes. Its filtered histories share this executor. Drain it before
+    ;; with-store walks and deletes the temporary tree.
+    (loop []
+      (cond
+        (task/state-done? (task/executor-state executor)) results
+        (<= deadline (System/nanoTime))
+        (throw (ex-info "Checker fixture still has outstanding history tasks"
+                        {:store store/base-dir}))
+        :else (do (Thread/sleep 10) (recur))))))
+
+(deftest checker-diagnostics-finish-before-store-cleanup
+  (with-store
+    (fn []
+      (let [report (io/file store/base-dir "diagnostic.txt")
+            submitted (promise)
+            render (promise)
+            test {:checker (reify checker/Checker
+                             (check [_ _ history _]
+                               (deliver submitted
+                                        (h/task history write-diagnostic []
+                                          @render
+                                          (spit report "diagnostic\n")))
+                               {:valid? false}))}
+            results (future (check-run test (history good-history)))
+            writer (deref submitted 5000 nil)]
+        (try
+          (is (some? writer))
+          (is (= ::pending (deref results 100 ::pending))
+              "the verdict must not release the fixture while its writer is blocked")
+          (finally (deliver render true)))
+        (is (= {:valid? false} (deref results 5000 ::pending)))
+        (when writer @writer)
+        (is (= "diagnostic\n" (slurp report)))))))
+
 (defn- check-history
   "The results of a run's own checker."
   [options history files]
@@ -81,7 +121,7 @@
                            options)
             test    (assoc (kv/kv-test options) :start-time "now")]
         (write-files! test files)
-        (checker/check-safe (:checker test) test history)))))
+        (check-run test history)))))
 
 (defn- check [answers files]
   (check-history {} (history answers) files))
@@ -284,7 +324,7 @@
                 {:history (vec (:history run))
                  :signals @signals
                  :network @network
-                 :results (checker/check-safe (:checker run) run (:history run))}))))))))
+                 :results (check-run run (:history run))}))))))))
 
 (deftest actual-package-operations-prove-recovery
   (doseq [[faults expected]
