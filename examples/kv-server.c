@@ -7,6 +7,9 @@
 #include "kv-connections.h"
 #include "kv-ring.h"
 #include "vsr-io.h"
+#ifdef VSR_JEPSEN_PROGRESS_TRACE
+#include "kv-progress.h"
+#endif
 
 #include <errno.h>
 #include <inttypes.h>
@@ -1127,17 +1130,82 @@ static struct vsr_io_stats engine_stats(struct server *s)
     return stats;
 }
 
+#ifdef VSR_JEPSEN_PROGRESS_TRACE
+static bool progress_time(uint64_t *ns)
+{
+    struct timespec time;
+    if (clock_gettime(CLOCK_MONOTONIC, &time) != 0)
+        return false;
+    *ns = (uint64_t)time.tv_sec * SECOND + (uint64_t)time.tv_nsec;
+    return true;
+}
+
+static void progress_close(struct kv_progress *p, bool complete)
+{
+    if (p->file != NULL) {
+        uint64_t time;
+        bool ok = complete && progress_time(&time) && kv_progress_end(p, time);
+        if (fclose(p->file) != 0 || !ok)
+            kv_log("progress.log: incomplete trace");
+        p->file = NULL;
+    }
+}
+
+static struct vsr_jepsen_turn *progress_open(struct kv_progress *p,
+                                             uint32_t node)
+{
+    const char *enabled = getenv("VSR_JEPSEN_PROGRESS_TRACE");
+    if (enabled == NULL || strcmp(enabled, "1") != 0)
+        return NULL;
+    struct vsr_jepsen_turn *turn = malloc(sizeof(*turn));
+    uint64_t time;
+    if (turn != NULL && progress_time(&time)) {
+        p->file = fopen("progress.log", "wx");
+        if (p->file != NULL && kv_progress_begin(p->file, node, time))
+            return turn;
+    }
+    progress_close(p, false);
+    free(turn);
+    kv_log("progress.log: cannot start trace");
+    return NULL;
+}
+#endif
+
 static void run(struct server *s)
 {
     const uint32_t sq_capacity = kv_ring_room(s->ring); /* Nothing published. */
     struct vsr_io_cqe cqes[IO_BATCH];
     uint32_t reaped = 0;
+#ifdef VSR_JEPSEN_PROGRESS_TRACE
+    struct kv_progress progress = {0};
+    struct vsr_jepsen_turn *observed =
+        progress_open(&progress, s->options->node);
+#endif
 
     for (;;) {
         struct iteration turn;
         uint64_t now_ns = monotonic();
         uint32_t room = kv_ring_room(s->ring);
+#ifdef VSR_JEPSEN_PROGRESS_TRACE
+        if (observed != NULL && progress.file != NULL) {
+            observed->count = 0;
+            observed->dropped = 0;
+            vsr_jepsen_turn = observed;
+        }
+#endif
         int rc = iterate(s, now_ns, cqes, reaped, room, &turn);
+#ifdef VSR_JEPSEN_PROGRESS_TRACE
+        /* Dispatch can decode before poll's own clock update, so bracket
+         * the whole iteration independently of engine time. */
+        vsr_jepsen_turn = NULL;
+        if (observed != NULL && progress.file != NULL &&
+            (observed->count != 0 || observed->dropped != 0)) {
+            uint64_t after;
+            if (!progress_time(&after) ||
+                !kv_progress_turn(&progress, now_ns, after, observed))
+                progress_close(&progress, false);
+        }
+#endif
 
         flush(s, &turn.effects);
         if (rc != VSR_OK) {
@@ -1154,6 +1222,10 @@ static void run(struct server *s)
         }
         if (stats.closed && turn.prepared && turn.count == 0 &&
             room == sq_capacity) {
+#ifdef VSR_JEPSEN_PROGRESS_TRACE
+            progress_close(&progress, true);
+            free(observed);
+#endif
             return;
         }
         reaped = wait_for_ring(s, turn.deadline, sq_capacity, cqes);

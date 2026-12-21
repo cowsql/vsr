@@ -1,6 +1,6 @@
 # Replication
 
-Covers: `src/protocol.c`, `src/protocol.h`
+Covers: `src/protocol.c`, `src/protocol.h`, `src/jepsen-trace.h`
 Contract: `include/vsr.h`; docs/design/model.md "Replication and recovery", "Storage and application state", "Client and read semantics", "Memory, scheduling, and failure"; docs/protocol.md "Authority and quorums", "Preparation and view change", "Restart and persistence"; docs/vsr-api.md "Driving the core", "Requests, replies, and reads", "Indexed storage"
 Tests: `tests/unit/inline_members.c`, `tests/integration/replication.c`, `tests/integration/normal_contract.c`, `tests/integration/clients.c`, `tests/integration/room.c`, `tests/integration/failures.c`, `tests/integration/lifecycle.c`, `tests/regression/lagging_reload.c`, `tests/regression/load_across_epochs.c`, `tests/regression/pressure_reload.c`, `tests/regression/trim_resend.c`, `tests/regression/reply_restore.c`, `tests/regression/restore_client_load.c`, `tests/regression/matching_retry_after_eviction.c`, `tests/regression/covered_request_route.c`, `tests/regression/limit_from_deposed_primary.c`, `tests/regression/view_change_minimum.c`, `tests/regression/dead_backup_apply.c`, `tests/regression/stuck_backup_messages.c`, `tests/regression/waiting_status.c`, `tests/regression/stuck_disk.c`, `tests/regression/primary_store_bytes.c`, `tests/regression/hard_state_continues.c`, `tests/fuzzy/cluster.c`
 
@@ -273,6 +273,12 @@ also re-arms its election deadline. A COMMIT beyond `log_end` raises
 `stable_commit` within the stored log. A COMMIT above `desired_commit` sets
 `hard_dirty` to whether `desired_commit` now exceeds `stable_commit`. A
 COMMIT does not mark a PREPARE_OK due.
+
+In the temporary Jepsen comparison build only, `commit_poll` records
+quorum choice separately from increases in the status's effective committed
+prefix. The latter can be learned or restored rather than newly chosen.
+The observations copy scalars into a bounded buffer lent by the example;
+they do not change the replica's time or decisions.
 
 ### Commit notification
 

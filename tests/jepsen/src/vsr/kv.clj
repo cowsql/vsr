@@ -19,7 +19,8 @@
             [vsr.kv [checker :as checker]
                     [client :as client]
                     [db :as db]
-                    [nodes :as nodes]])
+                    [nodes :as nodes]
+                    [progress-clock :as progress-clock]])
   (:gen-class))
 
 (defn- transactions
@@ -106,7 +107,9 @@
             ; Two lines for each operation, which history.txt has too.
             :logging     {:overrides {"jepsen.print" :warn}}}
            (if package
-             {:net nodes/net, :nemesis (:nemesis package)
+             {:net nodes/net
+              :nemesis (cond-> (:nemesis package)
+                         (progress-clock/requested? faults) progress-clock/observe)
               :generator (fault-load options package)}
              {:generator (gen/time-limit time-limit (load-generator rate (transactions)))}))))
 

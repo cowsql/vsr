@@ -55,8 +55,13 @@ run_one() {
     # command writes it; even when running with sudo it stays readable.
     : >"$dir/verdict" || return 1
     printf 'Run %s: %s (%ss time limit); %s\n' "$i" "$faults" "$limit" "${dir#"$repo/"}"
+    trace=0
+    case $faults:${VSR_JEPSEN_PROGRESS_TRACE:-0} in
+        partition:1 | partition,pause:1) trace=1 ;;
+    esac
+    # Pass through the privilege boundary as an argument, not inherited env.
     set -- "$@" sh -eu -c "$inner" sh "$dir" \
-        "$java" -Djava.awt.headless=true -Dclojure.compile.path=/dev/shm/classes -cp "$classpath" \
+        env "VSR_JEPSEN_PROGRESS_TRACE=$trace" "$java" -Djava.awt.headless=true -Dclojure.compile.path=/dev/shm/classes -cp "$classpath" \
         clojure.main -m vsr.kv test --kv "$repo/build/examples/kv" --time-limit "$limit"
     if [ "$faults" != none ]; then
         set -- "$@" --nemesis "$faults"
@@ -76,7 +81,8 @@ run_one() {
     esac
     # A JVM launch/compile error can also exit 1. Require a matching checker
     # verdict in this run's own store and report its evidence before deciding.
-    "$java" -cp "$classpath" clojure.main "$jepsen/ci-report.clj" \
+    VSR_JEPSEN_PROGRESS_TRACE=$trace \
+        "$java" -cp "$classpath" clojure.main "$jepsen/ci-report.clj" \
         "$dir/store/latest" "$verdict" "$faults" || return 1
     if [ -z "$record" ]; then
         if [ "$verdict" -ne 0 ]; then

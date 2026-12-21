@@ -209,14 +209,16 @@ required, move its path-filter skip into the job, as in `ci.yml`, so skipped
 pull requests don't wait for a check that never starts.
 
 Both Jepsen workflows call `.github/workflows/jepsen-job.yml` with their run
-list, time limit and artifact name. Each 20-minute job:
+list, time limit and artifact name. Its optional `progress-traces` input is
+for the hosted partition comparison; ordinary jobs leave it off. Each
+20-minute job:
 
 1. probes the namespace setup, exit statuses, connectivity and cleanup of
    `tests/jepsen/cluster`;
-2. installs the build tools, Graphviz and nftables, and builds the library and
-   `examples/kv` with ASan and UBSan;
+2. installs the build tools, Graphviz and nftables, and builds the library,
+   `examples/kv` and the progress writer fixture with ASan and UBSan;
 3. runs `examples/kv-loopback`, for which a status of 77 is a failure too;
-4. runs `lein test` and the CI runner's status fixtures;
+4. runs `lein test` and the CI runner's status and progress fixtures;
 5. runs the plan sequentially and reports each run's counts and fault evidence.
 
 The fault plan uses the CLI defaults of 10 s mean fault interval, 15 s settling

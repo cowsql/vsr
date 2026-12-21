@@ -4,6 +4,9 @@
 
 #include "checked.h"
 #include "io/errors.h"
+#ifdef VSR_JEPSEN_PROGRESS_TRACE
+#include "jepsen-trace.h"
+#endif
 
 #include <stdalign.h>
 #include <stdbool.h>
@@ -1047,6 +1050,9 @@ bool vsr_io_engine_deliver(struct vsr_io *io, struct vsr_io_replica *replica,
     queued->event.lease = vsr_io_lease_id(replica, index);
     queued->lease = index;
     queued->kind = VSR_IO_EVENT_CORE;
+#ifdef VSR_JEPSEN_PROGRESS_TRACE
+    vsr_jepsen_message('R', message, replica->options.replica);
+#endif
     return true;
 }
 
