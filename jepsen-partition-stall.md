@@ -50,7 +50,34 @@ accepted vote quorums, history selection, or the start and end of catch-up.
 Use passive phase observations to distinguish these before proposing a fix.
 The one-second view cadence is not a phase-duration measurement. No timer,
 protocol, wire, API or behaviour change, and no landing in this step.
-Both batches' first trial receipts remain unknown.
+Both historical batches' first trial receipts remain unknown.
+
+### Aggregate receipts for the next measurement
+
+Use the unchanged random comparison plan. From the successful final heal to
+the end of common observation, count views whose designated primary reaches
+an accepted vote quorum, selects a history, completes installation, or queues
+NEW. Count a milestone once, not once per vote, member, poll, recipient or
+retry. A milestone reached before the heal does not become a fresh one at
+the heal. These are four marginal totals, not a reconstruction of a view.
+
+Measure time actually blocked by each declared reason, clipping waits to the
+observation window. State whose time is summed, the units, whether reasons
+overlap, and counts of waits still open at view exit or observation end.
+An outstanding lease or an active STORE, LOAD or transfer is not by itself
+a blocked phase. Report unsupported reasons, missing coverage and ambiguous
+boundaries as unknown or bounded, not zero. Add only aggregate observations:
+no new per-view records, timestamps of individual milestones, heal-state
+dumps, message sequences or replay fixtures.
+
+Keep one compact receipt for every planned trial, including marked failures,
+missing measurements and trial 1. Persist the receipts and print the entire
+batch's compact index at job end so earlier trials survive log truncation.
+Keep the existing trial identity, verdict, target summaries and commit
+comparison. This is diagnostic work only; it neither changes the verdict
+nor counts toward a post-fix streak. Report the first observed full-window
+stall alongside the other trials. Do not select or target a fault schedule.
+No fix is in scope; do not assume there is a regression test.
 
 ## Original suspect (ruled out for the observed stall)
 
