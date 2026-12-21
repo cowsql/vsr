@@ -23,31 +23,3 @@ jobs:
         partition,pause
       time-limit: 60
       artifact-name: jepsen-faults-store
-
-  partition-baseline-1:
-    if: github.event_name == 'pull_request'
-    uses: ./.github/workflows/jepsen-job.yml
-    with:
-      runs: &partition-baseline-plan |-
-        partition
-        partition
-        partition
-        partition
-        partition
-      time-limit: 60
-      progress-traces: true
-      publish-kv: true
-      artifact-name: jepsen-partition-baseline-1-${{ github.run_attempt }}
-
-  partition-baseline-2:
-    needs: partition-baseline-1
-    # Try the last five even if the first batch fails.
-    # If there was no binary to share, the first job could not start trials.
-    if: ${{ !cancelled() && github.event_name == 'pull_request' }}
-    uses: ./.github/workflows/jepsen-job.yml
-    with:
-      runs: *partition-baseline-plan
-      time-limit: 60
-      progress-traces: true
-      kv-artifact-id: ${{ needs.partition-baseline-1.outputs.kv-artifact-id }}
-      artifact-name: jepsen-partition-baseline-2-${{ github.run_attempt }}

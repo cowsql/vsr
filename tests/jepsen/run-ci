@@ -45,7 +45,6 @@ repo=$(pwd -P)
 jepsen=$repo/tests/jepsen
 mkdir -p "$jepsen/store"
 batch=$(mktemp -d "$jepsen/store/ci.XXXXXX")
-index=${VSR_JEPSEN_PROGRESS_TRACE:-0}
 
 identify() {
     printf 'artifact=%s run=%s check=%s attempt=%s job=%s commit=%s kv-sha256=%s batch=%s trial=%s faults=%s seconds=%s mark=%s' \
@@ -55,64 +54,28 @@ identify() {
         "${batch##*/}" "$i" "$faults" "$limit" "${record:-none}"
 }
 
-# Reserve each comparison trial before trying any of them, including before
-# JVM/classpath setup. The temporary receipt is replaced only after collection.
-if [ "$index" = 1 ]; then
-    i=0
-    while read -r faults record; do
-        i=$((i + 1))
-        dir=$batch/$i
-        mkdir "$dir"
-        identity=$(identify)
-        printf '%s\n' "$identity" >"$dir/identity"
-        printf '%s verdict=unverified evidence={:unknown :trial-not-completed}\n' "$identity" >"$dir/receipt.txt"
-    done <<EOF
-$runs
-EOF
-fi
-
 setup_issue=
-if [ "$index" = 1 ] && [ "${VSR_JEPSEN_SKIP_PLAN:-0}" = 1 ]; then
-    setup_issue='job-setup-failed'
-elif ! java=$(command -v java); then
+if ! java=$(command -v java); then
     setup_issue='java-unavailable'
 elif ! classpath=$(cd "$jepsen" && lein classpath); then
     setup_issue='classpath-unavailable'
 fi
 
 run_one() {
-    reason=trial-artifacts-unavailable
-    if [ "$index" != 1 ]; then
-        mkdir "$dir" || return 1
-        printf '%s\n' "$identity" >"$dir/identity" || return 1
-    fi
+    mkdir "$dir" || return 1
+    printf '%s\n' "$identity" >"$dir/identity" || return 1
     # The receipt is empty and owned by the runner until this cluster's
     # command writes it; even when running with sudo it stays readable.
     : >"$dir/verdict" || return 1
     printf 'Run %s: %s (%ss time limit); %s\n' "$i" "$faults" "$limit" "${dir#"$repo/"}"
     printf 'Run %s: %s\n' "$i" "$identity"
-    trace=0
-    case $faults:${VSR_JEPSEN_PROGRESS_TRACE:-0} in
-        partition:1 | partition,pause:1) trace=1 ;;
-    esac
-    # Pass through the privilege boundary as arguments, not inherited env.
-    set -- "$@" sh -eu -c "$inner" sh "$dir" env "VSR_JEPSEN_PROGRESS_TRACE=$trace"
-    # A pause can hold a declaration without protocol work. Only the normal
-    # partition-only comparison measures time in these declaration states.
-    if [ "$trace" = 1 ] && [ "$faults" = partition ]; then
-        gate=$dir/aggregate-gate
-        if printf '\000\000\000' >"$gate"; then
-            set -- "$@" "VSR_JEPSEN_AGGREGATE_GATE=$gate"
-        else
-            printf 'Run %s: cannot create aggregate boundary gate\n' "$i" >&2
-        fi
-    fi
-    set -- "$@" "$java" -Djava.awt.headless=true -Dclojure.compile.path=/dev/shm/classes -cp "$classpath" \
+    set -- "$@" sh -eu -c "$inner" sh "$dir" \
+        "$java" -Djava.awt.headless=true -Dclojure.compile.path=/dev/shm/classes \
+        -cp "$classpath" \
         clojure.main -m vsr.kv test --kv "$repo/build/examples/kv" --time-limit "$limit"
     if [ "$faults" != none ]; then
         set -- "$@" --nemesis "$faults"
     fi
-    reason=cluster-command-not-completed
     started=$(date +%s) || return 1
     status=0
     "$@" || status=$?
@@ -121,10 +84,8 @@ run_one() {
     # The inner command returns 0 after writing the receipt. Any nonzero
     # cluster status is fatal, even if the command got as far as a receipt.
     if [ "$status" -ne 0 ]; then
-        reason=cluster-exit-$status
         return 1
     fi
-    reason=checker-status-unavailable
     verdict=$(cat "$dir/verdict") || return 1
     case $verdict in
         0 | 1 | 2) ;;
@@ -132,19 +93,11 @@ run_one() {
     esac
     # A JVM launch/compile error can also exit 1. Require a matching checker
     # verdict in this run's own store and report its evidence before deciding.
-    reason=checker-verification-or-report-failed
     report_status=0
-    set -- "$dir/store/latest" "$verdict" "$faults"
-    if [ "$index" = 1 ]; then
-        set -- "$@" "$dir/observations.tmp"
-    fi
-    VSR_JEPSEN_PROGRESS_TRACE=$trace \
-        "$java" -cp "$classpath" clojure.main "$jepsen/ci-report.clj" \
-        "$@" >"$dir/report.log" 2>&1 || report_status=$?
+    "$java" -cp "$classpath" clojure.main "$jepsen/ci-report.clj" \
+        "$dir/store/latest" "$verdict" "$faults" >"$dir/report.log" 2>&1 || report_status=$?
     cat "$dir/report.log" || return 1
     [ "$report_status" -eq 0 ] || return 1
-    verified=$verdict
-    reason=observation-receipt-unavailable
     if [ -z "$record" ]; then
         if [ "$verdict" -ne 0 ]; then
             printf 'Run %s: strict checker status %s\n' "$i" "$verdict" >&2
@@ -188,47 +141,15 @@ i=0
 failed=0
 if [ -n "$setup_issue" ]; then
     printf 'Cannot run Jepsen plan: %s\n' "$setup_issue" >&2
+    exit 1
 fi
 while read -r faults record; do
     i=$((i + 1))
     dir=$batch/$i
     identity=$(identify)
-    verified=unverified
-    reason=$setup_issue
-    if [ -n "$setup_issue" ]; then
-        failed=1
-        execution=unavailable
-    elif run_one "$@"; then
-        execution=ok
-    else
-        failed=1
-        execution=failed
-    fi
-    if [ "$index" = 1 ]; then
-        evidence="{:unknown :$reason}"
-        if [ "$verified" != unverified ] && [ -s "$dir/observations.tmp" ]; then
-            evidence=$(cat "$dir/observations.tmp") || evidence='{:unknown :observation-receipt-unreadable}'
-        fi
-        if ! { printf '%s verdict=%s execution=%s evidence=%s\n' "$identity" "$verified" "$execution" "$evidence" >"$dir/receipt.new" &&
-               mv -f "$dir/receipt.new" "$dir/receipt.txt"; }; then
-            failed=1
-        fi
-        rm -f "$dir/observations.tmp" || failed=1
-    fi
+    run_one "$@" || failed=1
 done <<EOF
 $runs
 EOF
 
-if [ "$index" = 1 ]; then
-    count=$i
-    i=1
-    index_file=$batch/trial-index.txt
-    : >"$index_file"
-    while [ "$i" -le "$count" ]; do
-        cat "$batch/$i/receipt.txt" >>"$index_file" || failed=1
-        i=$((i + 1))
-    done
-    printf 'Compact trial index (%s)\n' "${index_file#"$repo/"}"
-    cat "$index_file" || failed=1
-fi
 exit "$failed"
