@@ -14,6 +14,7 @@ group answers again after cleanup.
 | `src/vsr/kv.clj` | the options, load and fault generators |
 | `src/vsr/kv/nodes.clj` | the nodes' addresses, remote commands and packet filter |
 | `src/vsr/kv/db.clj` | server start, pause, resume, shutdown and logs |
+| `src/vsr/kv/peer_sockets.clj` | passive TCP snapshots in fault runs |
 | `src/vsr/kv/client.clj` | a client: a transaction as a line, and its answer |
 | `src/vsr/kv/checker.clj` | what makes a run valid |
 | `test/` | tests of the checker, generators, client text and node controls |
@@ -35,7 +36,8 @@ lein test
 This needs neither the service nor the nodes. It checks written histories and
 server records, exercises the real Jepsen interpreter and fault packages with
 stand-in clients and node effects, and checks client text and the commands for
-signals and packet filtering. The first time, Leiningen downloads Jepsen.
+signals and packet filtering. The socket fixtures use `ss` from iproute2 over
+loopback. The first time, Leiningen downloads Jepsen.
 
 ```sh
 classpath=$(lein classpath)
@@ -169,6 +171,7 @@ setup, the transport or the service.
 | `jepsen.log` | what the run printed |
 | `elle/` | the anomalies that Elle found, if any |
 | `n1/`, `n2/`, `n3/` | each server's stderr, `server.log`, and exit status, `server.exit` |
+| `n*/peer-sockets.log` | timestamped peer TCP snapshots (fault runs only) |
 | `clients/` | the stderr of each `kv client` |
 
 `server.early` in a node's directory says that the server had ended before its
@@ -176,6 +179,42 @@ SIGTERM. The servers' own stores are removed. After a run with `sudo`, `store/`
 belongs to root.
 
 No run can be repeated exactly: the order of things is the kernel's.
+
+### Read peer socket samples
+
+On each node of a fault run, read-only `ss` samples start during server setup
+and repeat about once a second through the final repairs and recovery. Each
+sample looks for connected IPv4 TCP sockets from the local node's address to
+another server's address, with port 7000 at either end. Neither listeners nor
+outer client connections count. The raw rows keep the state, queues, endpoint
+addresses, socket inode and cookie (`ino:`, `sk:`), and any timer, backoff,
+unacknowledged segment count (`unacked:`) and last receive age (`lastrcv:`)
+that the kernel and `ss` report.
+
+Read each row as local endpoint followed by remote endpoint. Local port 7000
+is the accepted side; remote port 7000 is the dialed side. Match the reversed
+endpoint pair in the other node's log at about the same time. Track the
+cookie on each node across samples to avoid combining observations from
+separate socket lifetimes; cookies are not a cross-node connection ID.
+
+`begin` and `end` bracket the command in wall-clock epoch milliseconds.
+Convert the GMT timestamp of `Relative time begins now` in `jepsen.log` to
+epoch milliseconds and subtract it from each bound. Multiply by 1,000,000 to
+compare with `:time` in `history.edn`. Do not use the store directory's time.
+For a final partition heal, use the successful `:final-stop-partition`
+completion with value `:network-healed`, not its invocation. This alignment
+is approximate: the log has millisecond precision, the anchor is logged just
+after the history clock starts, and wall-clock adjustments can shift the
+comparison. A bracket that straddles the heal cannot place its rows on either
+side of it.
+
+An empty sample ending `status=ok` saw no matching sockets. A failed launch
+(`error`), nonzero exit (`exit-N`), or `timeout` keeps any output and diagnostics
+collected so far. Neither an unsuccessful nor a missing sample is evidence of
+inactivity. Snapshots are not a packet trace: missing rows or fields, or an
+unchanged counter across samples, cannot establish whether a particular
+message was delivered or why the group stalled. Samples do not contribute to
+the verdict.
 
 ## The nodes
 
