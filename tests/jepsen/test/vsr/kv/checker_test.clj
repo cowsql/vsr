@@ -2,8 +2,7 @@
   "Written histories pin each part of the composed checker independently of
   the live group. A run with in-process clients and stand-in node controls
   exercises the actual Jepsen generators, nemeses and history recorder."
-  (:require [clojure.edn :as edn]
-            [clojure.java.io :as io]
+  (:require [clojure.java.io :as io]
             [clojure.test :refer [deftest is testing]]
             [clojure.tools.cli :as options]
             [jepsen [checker :as checker]
@@ -11,9 +10,7 @@
                     [client :as jclient]
                     [control :as control]
                     [core :as jepsen]
-                    [generator :as gen]
                     [history :as h]
-                    [nemesis :as jnemesis]
                     [random :as random]
                     [store :as store]
                     [util :as util]]
@@ -21,8 +18,7 @@
             [jepsen.net.proto :as net]
             [vsr.kv :as kv]
             [vsr.kv [client :as client]
-                    [nodes :as nodes]
-                    [progress-clock :as progress-clock]])
+                    [nodes :as nodes]])
   (:import (java.io File)
            (java.nio.file Files)
            (java.nio.file.attribute FileAttribute)))
@@ -381,54 +377,3 @@
       (is (= #{fault} (:faults options)))))
   (doseq [faults ["kill" "pause,packet" "partition," ""]]
     (is (seq (:errors (parse-cli "--nemesis" faults))) faults)))
-
-(deftest comparison-receipt-records-resolved-options
-  (with-store
-    (fn []
-      (let [{:keys [options]} (parse-cli "--nemesis" "partition" "--time-limit" "60" "--rate" "123")
-            test (with-redefs [progress-clock/requested? #(contains? % :partition)]
-                   (-> (kv/kv-test options)
-                       (assoc :start-time "now"
-                              :net (reify net/Net (heal! [_ _])))))]
-        (util/with-relative-time (jnemesis/setup! (:nemesis test) test))
-        (let [saved (edn/read-string (slurp (store/path test "comparison-options.edn")))]
-          (is (= {:time-limit 60 :rate 123 :settle 15 :recovery 10 :faults #{:partition}}
-                 (select-keys saved [:time-limit :rate :settle :recovery :faults])))
-          (is (= {:one 1 :majorities-ring 1 :bridge 1} (:partition-weights saved))))))))
-
-
-(deftest comparison-boundaries-do-not-replace-operations-or-updates
-  (with-store
-    (fn []
-      (let [path (io/file store/base-dir "gate")
-            _ (spit path "\u0000\u0000\u0000")
-            bits #(vec (Files/readAllBytes (.toPath path)))
-            {:keys [options]} (parse-cli "--nemesis" "partition")
-            test (with-redefs [progress-clock/requested? #(contains? % :partition)
-                              progress-clock/gate-path #(str path)]
-                   (-> (kv/kv-test options)
-                       (assoc :start-time "now"
-                              :net (reify net/Net (heal! [_ _])))))
-            ready (util/with-relative-time (jnemesis/setup! (:nemesis test) test))
-            heal {:process :nemesis :f :final-stop-partition :type :info :value nil}
-            updates (atom [])
-            generator (reify gen/Generator
-                        (op [this _ _] [heal this])
-                        (update [this _ _ event] (swap! updates conj event) this))
-            observer (with-redefs [progress-clock/gate-path #(str path)]
-                       (progress-clock/observe-completion generator (progress-clock/gate)))
-            [op next] (gen/op observer test nil)
-            next (gen/update next test nil op)]
-        (is (= heal op))
-        (is (= [0 0 0] (bits)))
-        (let [done (jnemesis/invoke! ready test op)
-              failed (assoc done :error "incomplete heal")]
-          (is (= (assoc heal :value :network-healed) done))
-          (is (= [1 0 0] (bits)))
-          (let [next (gen/update next test nil failed)]
-            (is (= [1 0 0] (bits)))
-            (gen/update next test nil (assoc done :time 123)))
-          (is (= [1 1 0] (bits)))
-          (is (= [op failed (assoc done :time 123)] @updates)))
-        (util/with-relative-time (jnemesis/teardown! ready test))
-        (is (= [1 1 1] (bits)))))))

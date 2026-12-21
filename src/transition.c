@@ -6,9 +6,6 @@
 #include "checkpoint.h"
 #include "epochs.h"
 #include "extension.h"
-#ifdef VSR_JEPSEN_PROGRESS_TRACE
-#include "jepsen-trace.h"
-#endif
 #include "shapes.h"
 
 #include <stdalign.h>
@@ -744,11 +741,6 @@ static void select_best(struct vsr *v, uint32_t goal, bool rebuild)
     t->best_lease = t->best_offer = VSR_INDEX_NONE;
     t->best_present = false;
     target->retry_at = v->time_set ? v->now : VSR_NO_DEADLINE;
-#ifdef VSR_JEPSEN_PROGRESS_TRACE
-    if (goal == TARGET_PRIMARY)
-        vsr_jepsen_milestone(vsr_jepsen_observer(), v->status.epoch,
-                             v->status.view, VSR_JEPSEN_SELECTED);
-#endif
 }
 
 static void begin_recovery(struct vsr *v)
@@ -1713,11 +1705,6 @@ static bool normal_phase(struct vsr *v)
     for (uint32_t i = 0; i < p->current.count; i++)
         t->peers[i].start_sent = false;
     vsr_protocol_normal(v);
-#ifdef VSR_JEPSEN_PROGRESS_TRACE
-    if (primary && v->status.state == VSR_STATE_NORMAL)
-        vsr_jepsen_milestone(vsr_jepsen_observer(), v->status.epoch,
-                             v->status.view, VSR_JEPSEN_INSTALLED);
-#endif
     return true;
 }
 
@@ -1843,32 +1830,6 @@ static void begin_voting(struct vsr *v)
     t->voting = true;
 }
 
-#ifdef VSR_JEPSEN_PROGRESS_TRACE
-static uint32_t observed_votes(const struct vsr *v)
-{
-    const struct vsr_protocol *p = vsr_protocol_const(v);
-    const struct vsr_transition *t = transition_const(v);
-    uint32_t votes = 0;
-    if (!t->voting || p->self == VSR_INDEX_NONE || !t->peers[p->self].dvc)
-        return 0;
-    for (uint32_t i = 0; i < p->current.count; i++)
-        votes += t->peers[i].dvc;
-    return votes;
-}
-
-/* Observe the threshold at vote acceptance, even if a later call invalidates
- * the voting round before view_poll gets to select. */
-static void observe_accepted_votes(const struct vsr *v)
-{
-    struct vsr_jepsen_aggregate *a = vsr_jepsen_observer();
-    const struct vsr_protocol *p = vsr_protocol_const(v);
-    if (a != NULL && v->status.primary == v->options.replica &&
-        observed_votes(v) >= p->current.count - p->current.faults)
-        vsr_jepsen_milestone(a, v->status.epoch, v->status.view,
-                             VSR_JEPSEN_VOTES);
-}
-#endif
-
 static bool view_poll(struct vsr *v)
 {
     struct vsr_protocol *p = vsr_protocol(v);
@@ -1935,9 +1896,6 @@ static bool view_poll(struct vsr *v)
             consider_offer(v, v->options.replica, &offer->state, VSR_INDEX_NONE,
                            t->local_offer);
             dvc++;
-#ifdef VSR_JEPSEN_PROGRESS_TRACE
-            observe_accepted_votes(v);
-#endif
         }
         if (dvc >= quorum) {
             select_best(v, TARGET_PRIMARY, false);
@@ -2497,9 +2455,6 @@ static void receive_do_view_change(struct vsr *v,
         return;
     peer->dvc = true;
     consider_offer(v, message->from, state, lease, VSR_INDEX_NONE);
-#ifdef VSR_JEPSEN_PROGRESS_TRACE
-    observe_accepted_votes(v);
-#endif
 }
 
 static void receive_start_view(struct vsr *v, const struct vsr_message *message,
@@ -2822,94 +2777,6 @@ void vsr_transition_complete(struct vsr *v, struct vsr_operation *operation,
         target->append_offset = offset + loaded->count;
     }
 }
-
-#ifdef VSR_JEPSEN_PROGRESS_TRACE
-/* These are named advancement gates, not a census of in-flight operations.
- * For example, an unrelated LOAD does not count simply because it is out.
- * Reasons may coexist; retain each independently until it clears or the
- * local view changes. Commit, catch-up/recovery discovery and other phases
- * not named here have no wait accounting. */
-static unsigned establishment_waits(const struct vsr *v)
-{
-    const struct vsr_protocol *p = vsr_protocol_const(v);
-    const struct vsr_transition *t = transition_const(v);
-    const struct selected_target *target = &t->target;
-    bool voting = v->status.state == VSR_STATE_VIEW_CHANGE &&
-                  t->round == ROUND_VIEW && !target->active;
-    bool announcing = v->status.state == VSR_STATE_NORMAL && t->start_pending;
-    unsigned mask = 0;
-    if (voting || announcing) {
-        if ((v->status.waiting & VSR_WAITING_STORE) != 0 ||
-            (voting && !hard_safe(v)))
-            mask |= 1u << VSR_JEPSEN_STORE;
-        if ((v->status.waiting & VSR_WAITING_LOAD) != 0)
-            mask |= 1u << VSR_JEPSEN_LOAD;
-        if ((v->status.waiting & VSR_WAITING_ROOM) != 0)
-            mask |= 1u << VSR_JEPSEN_ROOM;
-    }
-    if (voting && mask == 0 && p->self != VSR_INDEX_NONE &&
-        t->peers[p->self].svc) {
-        const uint32_t quorum = p->current.count - p->current.faults;
-        uint32_t calls = 0;
-        for (uint32_t i = 0; i < p->current.count; i++)
-            calls += t->peers[i].svc;
-        if (calls < quorum)
-            mask |= 1u << VSR_JEPSEN_CALL_QUORUM;
-        else if (v->status.primary == v->options.replica) {
-            uint32_t votes = observed_votes(v);
-            if (votes != 0 && votes < quorum)
-                mask |= 1u << VSR_JEPSEN_VOTE_QUORUM;
-        }
-    }
-    if (!target->active ||
-        (target->goal != TARGET_PRIMARY && target->goal != TARGET_BACKUP))
-        return mask;
-    switch (target->phase) {
-    case TARGET_DRAIN:
-        if (p->safe_sequence + 1 != p->next_sequence)
-            mask |= 1u << VSR_JEPSEN_STORE;
-        if (p->log_loading)
-            mask |= 1u << VSR_JEPSEN_LOAD;
-        break;
-    case TARGET_COMPARE:
-        if (target->compare_id != 0)
-            mask |= 1u << VSR_JEPSEN_LOAD;
-        break;
-    case TARGET_APPEND:
-    case TARGET_FETCH:
-    case TARGET_NORMAL:
-        if (p->safe_sequence < target->sequence)
-            mask |= 1u << VSR_JEPSEN_STORE;
-        else if (target->phase == TARGET_FETCH &&
-                 target->next < target->state.log_end) {
-            if (target->load_id != 0)
-                mask |= 1u << VSR_JEPSEN_LOAD;
-            else if (target->waiting && !target_starves(v) &&
-                     !expired(v, target->retry_at))
-                mask |= 1u << VSR_JEPSEN_FETCH_RETRY;
-        }
-        break;
-    case TARGET_REPLAY:
-        if (!hard_safe(v))
-            mask |= 1u << VSR_JEPSEN_STORE;
-        break;
-    default:
-        break;
-    }
-    return mask;
-}
-
-void vsr_transition_jepsen_waiting(const struct vsr *v)
-{
-    struct vsr_jepsen_aggregate *a = vsr_jepsen_observer();
-    if (a != NULL) {
-        bool leaving = v->stopping || v->protocol_quiesced ||
-                       v->status.state == VSR_STATE_FAILED;
-        unsigned wait = leaving ? 0 : establishment_waits(v);
-        vsr_jepsen_wait(a, v->status.epoch, v->status.view, wait, leaving);
-    }
-}
-#endif
 
 static void earliest(uint64_t *result, uint64_t at, bool counts)
 {

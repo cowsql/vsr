@@ -203,10 +203,6 @@ requests according to these filters:
 | `jepsen.yml` | ignores `**.md` and `docs/**` | three strict runs without faults, 30 s each | `jepsen-store` |
 | `jepsen-faults.yml` | selects `examples/**`, `tests/jepsen/**` and `.github/workflows/jepsen*.yml` | strict runs: `partition`, `pause`, then `partition,pause`, 60 s of faults each | `jepsen-faults-store` |
 
-On pull requests, the fault workflow also runs the temporary
-[partition baseline](../tests/jepsen/README.md#in-ci): two batches of five
-strict partition trials.
-
 A library-only pull request runs the fault-free plan; a change only to
 `tests/jepsen/README.md` runs the fault plan, and a change to a Jepsen workflow
 runs both. `main` has no rule requiring these checks; if a Jepsen check becomes
@@ -214,16 +210,14 @@ required, move its path-filter skip into the job, as in `ci.yml`, so skipped
 pull requests don't wait for a check that never starts.
 
 Both Jepsen workflows call `.github/workflows/jepsen-job.yml` with their run
-list, time limit and artifact name. Its optional `progress-traces` input is
-for the hosted partition comparison; ordinary jobs leave it off. Each
-20-minute job:
+list, time limit and artifact name. Each 20-minute job:
 
 1. probes the namespace setup, exit statuses, connectivity and cleanup of
    `tests/jepsen/cluster`;
 2. installs the build tools, Graphviz and nftables, and builds with ASan and
-   UBSan; the second comparison batch reuses the first one's `examples/kv`;
+   UBSan;
 3. runs `examples/kv-loopback`, for which a status of 77 is a failure too;
-4. runs `lein test` and the CI runner's status and progress fixtures;
+4. runs `lein test` and the CI runner's status and diagnostic fixtures;
 5. runs the plan sequentially and reports each run's counts and fault evidence.
 
 The fault plan uses the CLI defaults of 10 s mean fault interval, 15 s settling

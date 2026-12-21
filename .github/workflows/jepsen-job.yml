@@ -11,26 +11,10 @@ on:
         description: Time limit in seconds for each run
         required: true
         type: number
-      progress-traces:
-        description: Temporary progress trace for the hosted partition comparison
-        type: boolean
-        default: false
       artifact-name:
         description: Name of the archive artifact
         required: true
         type: string
-      publish-kv:
-        description: Share the comparison binary with the next batch
-        type: boolean
-        default: false
-      kv-artifact-id:
-        description: Reuse the comparison binary built in this workflow run
-        type: string
-        default: ''
-    outputs:
-      kv-artifact-id:
-        description: Artifact ID of the shared comparison binary
-        value: ${{ jobs.jepsen.outputs.kv-artifact-id }}
 
 permissions:
   contents: read
@@ -39,8 +23,6 @@ jobs:
   jepsen:
     runs-on: ubuntu-26.04
     timeout-minutes: 20
-    outputs:
-      kv-artifact-id: ${{ steps.share-kv.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@v4
       # Sets CLUSTER, the command every later step runs the script with.
@@ -205,47 +187,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y autoconf automake make clang libclang-rt-dev graphviz nftables
       - name: Build the test programs with ASan and UBSan
-        env:
-          PROGRESS_TRACE: ${{ inputs.progress-traces && 'yes' || 'no' }}
-          KV_ARTIFACT_ID: ${{ inputs.kv-artifact-id }}
         run: |
           ./bootstrap
           mkdir -p build
           cd build
-          ../configure --enable-werror --enable-jepsen-progress-trace="$PROGRESS_TRACE"
-          targets=(tests/jepsen/progress-fixture)
-          if [ -z "$KV_ARTIFACT_ID" ]; then
-            targets+=(src/libvsr.a examples/kv)
-          fi
-          make -Otarget -j"$(nproc)" "${targets[@]}"
-          if [ "$PROGRESS_TRACE" = no ]; then
-            # No observer hooks in the ordinary library and no writer in kv.
-            nm src/libvsr.a >ordinary-symbols
-            strings examples/kv >ordinary-strings
-            if grep -E 'vsr_jepsen_|jepsen_waiting' ordinary-symbols ||
-               grep -Ex 'progress[.]log|view-aggregate|VSR_JEPSEN_AGGREGATE_GATE' ordinary-strings; then
-              echo 'ordinary build includes Jepsen comparison observations' >&2
-              exit 1
-            fi
-          fi
-      - name: Share the comparison binary
-        id: share-kv
-        if: inputs.publish-kv
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ inputs.artifact-name }}-kv
-          path: build/examples/kv
-          if-no-files-found: error
-      - name: Reuse the comparison binary
-        if: inputs.kv-artifact-id != ''
-        uses: actions/download-artifact@v4
-        with:
-          artifact-ids: ${{ inputs.kv-artifact-id }}
-          path: build/examples
-          merge-multiple: true
-      - name: Restore executable mode on the reused binary
-        if: inputs.kv-artifact-id != ''
-        run: chmod +x build/examples/kv
+          ../configure --enable-werror
+          make -Otarget -j"$(nproc)" src/libvsr.a examples/kv
       # A status of 77, when the runner can't make a ring, fails the step too.
       - name: The service works over loopback
         working-directory: build
@@ -281,22 +228,15 @@ jobs:
       # and java gets its path and the class path. A run stops its servers
       # itself, which gives the next one the memory they locked.
       - name: Run Jepsen plan
-        if: ${{ success() || (failure() && inputs.progress-traces) }}
         env:
-          SETUP_OK: ${{ job.status == 'success' }}
           RUNS: ${{ inputs.runs }}
           TIME_LIMIT: ${{ inputs.time-limit }}
-          VSR_JEPSEN_PROGRESS_TRACE: ${{ inputs.progress-traces && '1' || '0' }}
           VSR_JEPSEN_ARTIFACT: ${{ inputs.artifact-name }}
           VSR_JEPSEN_CHECK_RUN: ${{ job.check_run_id }}
         shell: bash
         run: |
           commit=$(git rev-parse HEAD)
           export VSR_JEPSEN_COMMIT="$commit"
-          if [ "$SETUP_OK" != true ]; then
-            VSR_JEPSEN_SKIP_PLAN=1 tests/jepsen/run-ci "$RUNS" "$TIME_LIMIT" false
-            exit 1
-          fi
           digest=$(sha256sum build/examples/kv)
           export VSR_JEPSEN_BINARY_SHA256="${digest%% *}"
           read -r -a cluster <<<"$CLUSTER"
