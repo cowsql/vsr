@@ -33,10 +33,11 @@ see `store/ci.gJSCXm/1/store/kv/2026-12-21T00:17:13.443412455Z/`:
   after SIGTERM. The logs have no timestamps; use the history for times.
 
 The fault targets leave the outer clients unfiltered. A separate live UDP
-probe of the same namespace Net observes the cuts and successful heals for
-both targets. The failing archive has no peer packet trace or socket state,
-so it does not locate the stall in the view-change protocol or distinguish
-transport backlog and retransmission from a failure higher in the stack.
+probe of the same namespace Net observed the cuts and successful heals for
+`:one` and `:majorities-ring`. The failing archive has no peer packet trace
+or socket state, so it does not locate the stall in the view-change protocol
+or distinguish transport backlog and retransmission from a failure higher in
+the stack.
 To close this, isolate the cause over live peer links (record packet delivery,
 link state and view messages across a heal), fix it with a regression test,
 and make the partition-only plan strict again. Do not extend the settle time

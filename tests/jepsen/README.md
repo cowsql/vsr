@@ -112,11 +112,18 @@ again.
 Jepsen 0.3.16's combined packages start and repair the selected faults while
 load continues:
 
-- **Partition.** `:one` cuts both directions between one server and each of
-  the other two, which can still reach each other. In the UDP probe, isolating
-  `n3` cut `n1` ↔ `n3` and `n2` ↔ `n3`. With `:majorities-ring`, the three
-  directed cuts form a cycle, for example `n1` → `n2`, `n2` → `n3`,
-  `n3` → `n1`; the reverse links remain open. Node assignments can vary.
+- **Partition.** Each partition start chooses `:one`, `:majorities-ring`, or
+  `:bridge` with probability 1/3 each, whether or not pauses are enabled.
+  - `:one` cuts both directions between one server and each of the other two,
+    which can still reach each other.
+  - `:majorities-ring` cuts one direction of every pair, for example
+    `n1` → `n2`, `n2` → `n3`, `n3` → `n1`. The reverse links remain open,
+    but TCP needs both directions, so no peer connection can communicate
+    bidirectionally.
+  - `:bridge` cuts just one pair of servers in both directions. Each pair is
+    equally likely. The third server can still communicate with both ends
+    over separate TCP connections.
+
   The filter drops packets from selected peer IPv4 addresses in the receiving
   server's namespace. Traffic to and from the outer client at `10.77.0.254`
   is never filtered by this Net. Packet shaping isn't supported.
@@ -124,8 +131,10 @@ load continues:
   SIGSTOP to each selected PID in `server.pid`, and SIGCONT to resume it.
   A pause does not stop the clients or restart a server.
 
-To observe the cuts without starting the service, run the UDP probe using
-Python 3 and the same namespace and `nft` setup:
+`lein test` checks the bridge's firewall commands without a live network.
+To observe the `:one` and `:majorities-ring` cuts without starting the
+service, run the UDP probe using Python 3 and the same namespace and `nft`
+setup:
 
 ```sh
 ./cluster "$(command -v java)" -Djava.awt.headless=true -cp "$(lein classpath)" \

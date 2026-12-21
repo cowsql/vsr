@@ -1,15 +1,18 @@
 (ns vsr.kv.nodes-test
-  "Unit tests pin the namespace boundary and error propagation without a
-  packet filter. The opt-in main probes actual directed links under `cluster`:
-  put the Leiningen classpath on Java's classpath and run clojure.main
-  -m vsr.kv.nodes-test. The probe also needs Python 3 and nftables."
+  "Unit tests pin the partition targets, namespace boundary and error
+  propagation without a packet filter. The opt-in main probes actual directed
+  links under `cluster`: put the Leiningen classpath on Java's classpath and
+  run clojure.main -m vsr.kv.nodes-test. The probe needs Python 3 and nftables."
   (:require [clojure.java.io :as io]
             [clojure.java.shell :as shell]
             [clojure.string :as str]
-            [clojure.test :refer [deftest is]]
+            [clojure.test :refer [deftest is testing]]
             [jepsen [nemesis :as nemesis]
-                    [net :as net]]
+                    [net :as net]
+                    [random :as random]]
             [jepsen.nemesis.combined :as combined]
+            [vsr.kv :as kv]
+            [vsr.kv.db :as db]
             [vsr.kv.nodes :as nodes])
   (:import (java.lang ProcessBuilder$Redirect)
            (java.util.concurrent TimeUnit)))
@@ -46,6 +49,47 @@
                      #(net/fast! nodes/net cluster)
                      #(net/shape! nodes/net cluster ["n1"] {})]]
     (is (thrown? UnsupportedOperationException (operation)))))
+
+(deftest partition-workloads-offer-each-target-once
+  (let [partition-package combined/partition-package]
+    (doseq [faults [#{:partition} #{:partition :pause}]]
+      (testing (pr-str faults)
+        (let [choices (atom [])]
+          (with-redefs [combined/partition-package
+                        (fn [options]
+                          (swap! choices conj (get-in options [:partition :targets]))
+                          (partition-package options))]
+            (#'kv/fault-package (db/servers) faults 10))
+          (is (= [{:one 1, :majorities-ring 1, :bridge 1}]
+                 (mapv frequencies @choices))))))))
+
+(deftest bridge-blocks-one-pair-in-both-directions
+  (let [calls (atom [])
+        {:keys [nemesis]} (#'kv/fault-package (db/servers) #{:partition} 10)]
+    ; Drive each possible bridge node without depending on a sampled shuffle.
+    (with-redefs [nodes/enter vector
+                  shell/sh (fn [& args]
+                             (swap! calls conj args)
+                             {:exit 0})]
+      (let [partitioner (nemesis/setup! nemesis cluster)]
+        (try
+          (doseq [[order expected]
+                  [[["n1" "n2" "n3"] {"n1" #{"n3"}, "n3" #{"n1"}}]
+                   [["n2" "n3" "n1"] {"n1" #{"n2"}, "n2" #{"n1"}}]
+                   [["n3" "n1" "n2"] {"n2" #{"n3"}, "n3" #{"n2"}}]]]
+            (testing (pr-str expected)
+              (reset! calls [])
+              (with-redefs [random/shuffle (constantly order)]
+                (let [op (nemesis/invoke! partitioner cluster
+                           {:type :info, :f :start-partition, :value :bridge})]
+                  (is (= [:isolated expected] (:value op)))))
+              (is (= (count expected) (count @calls)))
+              (is (= (into {} (for [[dest sources] expected]
+                               [dest (set (map nodes/addresses sources))]))
+                     (into {} (for [[dest _ _ _ _ rules] @calls]
+                                [dest (set (re-seq #"10\.77\.0\.\d+" rules))]))))))
+          (finally
+            (nemesis/teardown! partitioner cluster)))))))
 
 (def ^:private receiver
   "A ready line, then the addresses of datagrams that made it to this node.
