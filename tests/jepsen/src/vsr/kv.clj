@@ -74,7 +74,7 @@
 (defn kv-test
   "Jepsen's test map, from the options of the command line."
   [{:keys [faults nemesis-interval rate time-limit] :as options}]
-  (let [db (db/->Servers)
+  (let [db (db/servers)
         package (when (seq faults) (fault-package db faults nemesis-interval))]
     (merge tests/noop-test
            options
