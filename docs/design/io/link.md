@@ -201,7 +201,12 @@ the next prepare.
 
 With `options.nodelay`, each taken-over socket gets one `TCP_NODELAY`
 record whose result is ignored, except a socket dialed to an `AF_UNIX`
-address (decisions/tcp-nodelay).
+address (decisions/tcp-nodelay). Independently of that flag, the engine
+sets the TCP retransmission ceiling on Internet sockets after takeover,
+including stream and adopted links. The dial or listener gives the family;
+for an adopted socket the engine asks the socket for its domain. It does
+not set the ceiling on a Unix socket or close a link over an option error
+(decisions/peer-retransmission-bound).
 
 ### Dialing and LINK_WANTED
 
@@ -241,6 +246,15 @@ Once a fault ends, a wanted node with an address is linked again within
 round trips: a dial in flight when the fault ends fails within the dial
 timeout, the next waits at most the capped backoff, and that one meets no
 fault (`test_dial_recovery`; over real engines, `kernel_refusals`).
+
+If the carrier survives instead, a sender with unacknowledged data and
+`TCP_RTO_MAX_MS` successfully set to 1000 has at most about one second
+of retransmission backoff left when packet delivery resumes. Each direction
+has its own timer; add scheduling, delivery, and the work of processing the
+request and its replies. This bounds TCP silence, not an election, an idle
+application's next send, or a commit without a healthy quorum. A sender
+that exhausts its retry budget loses the carrier instead: the relink bound
+above applies once the node is wanted, not a second TCP resume guarantee.
 
 ### TRUSTED handshake
 
