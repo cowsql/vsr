@@ -1,8 +1,9 @@
 (ns vsr.kv.checker
-  "What makes a run valid. No fault is injected, so nothing may go wrong."
-  (:require [clojure.java.io :as io]
+  "What makes a run valid, including recovery after injected faults."
+  (:require [clojure.set :as set]
             [clojure.string :as str]
             [jepsen [checker :as checker]
+                    [generator :as gen]
                     [history :as h]
                     [store :as store]]
             [jepsen.tests.cycle.append :as append]
@@ -10,13 +11,13 @@
   (:import (java.io File)))
 
 (defn- outcomes
-  "Every client operation is :ok, and there are at least `min-ok`."
-  [min-ok]
+  "Always count whole-run successes, and tolerate :info and :fail only with faults."
+  [min-ok faults?]
   (reify checker/Checker
     (check [_ _ history _]
       (let [{:keys [ok fail info] :or {ok 0, fail 0, info 0}}
             (frequencies (map :type (h/client-ops history)))]
-        {:valid? (and (zero? fail) (zero? info) (<= min-ok ok))
+        {:valid? (and (<= min-ok ok) (or faults? (and (zero? fail) (zero? info))))
          :ok     ok
          :fail   fail
          :info   info
@@ -50,8 +51,56 @@
          :servers ends
          :reports reports}))))
 
-(defn checker [{:keys [min-ok]}]
-  (checker/compose
-    {:elle     (append/checker {:consistency-models [:strict-serializable]})
-     :outcomes (outcomes min-ok)
-     :servers  servers}))
+(def final-repairs
+  "The combined packages' repair functions and their aliases in final cleanup."
+  {:partition [:stop-partition :final-stop-partition]
+   :pause     [:resume :final-resume]})
+
+(defn- repair-completion?
+  "Jepsen's nemesis writes :info for both halves, including errors. Only the
+  completion of a successful combined-package repair carries these results."
+  [test {:keys [process type f value time error]}]
+  (and (= :nemesis process) (= :info type) (not error) (not (neg? time))
+       (case f
+         :final-stop-partition (= :network-healed value)
+         :final-resume         (= (zipmap (:nodes test) (repeat :resumed)) value)
+         false)))
+
+(defn- recovery
+  "Check each invocation at or after the last final repair plus settling time."
+  [{:keys [faults settle min-recovery-ok]}]
+  (let [required (into #{} (map (comp second final-repairs)) faults)
+        settle-nanos (gen/secs->nanos settle)]
+    (reify checker/Checker
+      (check [_ test history _]
+        (let [repairs (into {} (comp (filter #(contains? required (:f %)))
+                                     (filter #(repair-completion? test %))
+                                     (map (juxt :f :time)))
+                            history)
+              missing (set/difference required (set (keys repairs)))]
+          (if (seq missing)
+            {:valid? false, :missing-cleanup missing}
+            (let [cutoff (+ (apply max (vals repairs)) settle-nanos)
+                  clients (h/client-ops history)
+                  counts (->> (h/invokes clients)
+                              (filter #(<= cutoff (:time %)))
+                              (map #(if-let [end (h/completion clients %)]
+                                      (:type end)
+                                      :incomplete))
+                              frequencies)
+                  ok (get counts :ok 0)]
+              {:valid? (and (<= min-recovery-ok ok) (empty? (dissoc counts :ok)))
+               :cutoff cutoff
+               :ok ok
+               :fail (get counts :fail 0)
+               :info (get counts :info 0)
+               :incomplete (get counts :incomplete 0)
+               :min-recovery-ok min-recovery-ok})))))))
+
+(defn checker [{:keys [min-ok faults] :as options}]
+  (let [faults? (boolean (seq faults))]
+    (checker/compose
+      (cond-> {:elle     (append/checker {:consistency-models [:strict-serializable]})
+               :outcomes (outcomes min-ok faults?)
+               :servers  servers}
+        faults? (assoc :recovery (recovery options))))))

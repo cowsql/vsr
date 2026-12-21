@@ -86,8 +86,10 @@ CI runs `tools/docs check` on every pull request and, unless the pull
 request changes only Markdown or `docs/`, the same programs in one Clang
 build with `--enable-werror`. It runs the programs that were built even
 when others don't compile ([development.md](../development.md)).
-A workflow of its own, `.github/workflows/jepsen.yml`, runs the Jepsen layer
-every night and on pull requests that change it or `examples/`.
+Outside that build, `.github/workflows/jepsen.yml` runs the example without
+faults on all but docs-only pull requests. `jepsen-faults.yml` runs it with
+faults on pull requests touching `examples/`, `tests/jepsen/` or a Jepsen
+workflow. Both also run nightly and by hand.
 
 The H, S, W, E, F and X oracles that this doc cites are in
 [harnesses.md](harnesses.md) "Oracles".
@@ -239,11 +241,21 @@ part of it (decisions/examples-outside-make-check).
   (decisions/nodes-as-namespaces), and Jepsen drives ten `kv client` processes
   (decisions/c-client-under-jepsen). Elle generates the load, transactions of
   appends to lists and reads of them, and checks the history for strict
-  serializability. Nothing is made to fail, so a run is also refused for an
-  operation without success, for too few of them, for a server that ends before
-  its SIGTERM or not with status 0, and for a sanitizer's report. `lein test`
-  shows that the checker bites: the same checker gets a written valid run, and
-  runs with one defect each, which it must refuse.
+  serializability. Every run needs a minimum number of successes, servers that
+  live until SIGTERM and exit 0, and logs without sanitizer reports. Without
+  faults, every transaction must succeed.
+- Under faults, Jepsen cuts peer traffic at the receiving server (never client
+  traffic), pauses server processes, or does both. It neither kills nor restarts
+  a server. Operations may fail or have unknown outcomes; Elle still checks the
+  whole history. After the timed phase drains, the final generator heals the
+  cuts and resumes the servers for the faults that were enabled. The checker
+  requires each final repair's successful completion, not a timed repair or
+  the invocation. Every transaction *invoked* at or after the latest final
+  completion plus settling time must succeed, and a separate minimum count
+  prevents an idle group from passing. Written histories and fixtures using
+  the Jepsen interpreter with stand-in clients and node effects pin these
+  checks independently of the live group. The [Jepsen guide](../../tests/jepsen/README.md)
+  lists the history markers and describes the live checks.
 
 ### What each layer proves
 
@@ -260,7 +272,7 @@ part of it (decisions/examples-outside-make-check).
 | libFuzzer | The validator, the checked arithmetic, the decoders, recovery and the scheduler take arbitrary input without a crash, and agree with their oracles | Anything in `make check` or CI: `make fuzz` runs by hand |
 | Benchmark | Nothing: it measures | Any performance bound (open/test-core-measurement) |
 | Walkthroughs | The documented walkthroughs run as narrated | Coverage beyond them |
-| Jepsen | Real processes, on real rings and over a real network stack, give strictly serializable histories when nothing fails, to clients built on `vsr-client.h`; they start, stop and exit without a sanitizer's report | Anything about faults, restarts, snapshots, membership changes or read barriers; the schedules of another run, since none can be replayed; a real network between machines |
+| Jepsen | In a run the checker accepts, the history of real `vsr-client.h` clients passes Elle's strict serializability check, the group answers after the tested faults, and the servers exit cleanly | Recovery after every partition (open/jepsen-partition-recovery); recovery of every replica; restarts, snapshots, membership changes or read barriers; the schedules of another run, since none can be replayed; a real network between machines |
 
 ### Validation obligations
 
@@ -428,15 +440,21 @@ Flags `32` and `128` together are not in the table. Seeds 1 to 40 at profile 160
   part of the check that refused it. Its directory under `tests/jepsen/store/`
   holds the history, Elle's account of each anomaly, and every server's and
   client's log; the job keeps it as an artifact. When a run throws, its servers
-  are stopped as after any other.
+  are resumed before being stopped. A fault run marked with an open problem may
+  pass or have a checker refusal: both are reported against that record. A run
+  that could not execute still fails the job. Only the partition-only run is
+  marked: it can complete the heal yet time out on every transaction in the
+  recovery window (open/jepsen-partition-recovery).
 
 ## Known limits
 
 - Tests over real rings do not replay: their faults come from a seed, the
-  kernel's timing does not. A Jepsen run has no seed at all.
-- The Jepsen layer injects no faults. The service it runs has no restarts,
-  snapshots, membership changes or read barriers. A pull request that changes
-  only the library doesn't run it.
+  kernel's timing does not. Jepsen seeds its generator, but the live run
+  records no seed that could replay its process and network timings.
+- The Jepsen faults are partitions and pauses only. Two of three members can
+  answer, so the recovery check cannot establish that the third is reachable or
+  running. The service has no restarts, snapshots, membership changes or read
+  barriers. Library-only pull requests run the no-fault test, not the faults.
 - Some conformance rows skip on the ring (open/test-ring-conformance-skips),
   and NAPI is never polled on a device (open/test-uring-napi-device).
 - The step loop's skip after a blocked MESSAGE is never reached

@@ -1,0 +1,208 @@
+#!/bin/sh
+# Pin the CI runner's privilege/status boundary without starting namespaces or
+# servers. The fake JVM supplies Jepsen output; the EDN reporter runs for real.
+set -eu
+
+src=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+REAL_JAVA=$(command -v java)
+if [ "$#" -gt 1 ]; then
+    echo "usage: $0 [CLASSPATH]" >&2
+    exit 2
+fi
+if [ "$#" -eq 1 ]; then
+    FIXTURE_CLASSPATH=$1
+else
+    FIXTURE_CLASSPATH=$(cd "$src" && lein classpath)
+fi
+export REAL_JAVA FIXTURE_CLASSPATH
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+repo=$work/repo
+mkdir -p "$repo/tests/jepsen" "$repo/docs/design/open" "$work/bin"
+cp "$src/ci-report.clj" "$repo/tests/jepsen/"
+record=example-problem
+touch "$repo/docs/design/open/$record.md"
+cd "$repo"
+
+cat >"$work/bin/lein" <<'END'
+#!/bin/sh
+set -eu
+test "$1" = classpath
+printf '%s\n' "$FIXTURE_CLASSPATH"
+END
+cat >"$work/bin/java" <<'END'
+#!/bin/sh
+set -eu
+case $* in
+    *' clojure.main -m vsr.kv test '*) ;;
+    *) exec "$REAL_JAVA" "$@" ;;
+esac
+printf '%s\n' "$*" >>"$CALLS"
+case ${INNER:-0} in
+    missing) exit 127 ;;
+    startup) exit 255 ;;
+    arguments) exit 254 ;;
+    launch) exit 1 ;; # JVM/CLI never gets as far as saving a result.
+esac
+case ${INNER:-0} in
+    0) valid=true ;;
+    1) valid=false ;;
+    2) valid=:unknown ;;
+    mismatch) valid=true; INNER=1 ;;
+esac
+mkdir -p store/kv/run
+ln -s kv/run store/latest
+printf '{:valid? %s :outcomes {:ok 1200 :fail 3 :info 2}}\n' "$valid" >store/latest/results.edn
+if [ "${EVIDENCE:-}" ]; then
+    cat >store/latest/history.edn <<'HISTORY'
+#jepsen.history.Op{:process :nemesis :type :info :f :start-partition :time 1000000000}
+#jepsen.history.Op{:process :nemesis :type :info :f :start-partition :time 1100000000}
+#jepsen.history.Op{:process :nemesis :type :info :f :pause :time 2000000000}
+#jepsen.history.Op{:process :nemesis :type :info :f :pause :time 2100000000}
+#jepsen.history.Op{:process 0 :type :invoke :f :txn :time 3000000000}
+#jepsen.history.Op{:process 0 :type :info :f :txn :time 8000000000}
+HISTORY
+    case $EVIDENCE in
+        timed)
+            cat >>store/latest/history.edn <<'HISTORY'
+#jepsen.history.Op{:process :nemesis :type :info :f :stop-partition :time 9000000000 :value nil}
+#jepsen.history.Op{:process :nemesis :type :info :f :stop-partition :time 9100000000 :value :network-healed}
+#jepsen.history.Op{:process :nemesis :type :info :f :resume :time 10000000000 :value :all}
+#jepsen.history.Op{:process :nemesis :type :info :f :resume :time 10100000000 :value {"n1" :resumed "n2" :resumed "n3" :resumed}}
+HISTORY
+            ;;
+        final)
+            # Include boundary events: neither repair's own duration nor the
+            # load after it can count as part of that fault's active window.
+            cat >>store/latest/history.edn <<'HISTORY'
+#jepsen.history.Op{:process :nemesis :type :info :f :final-stop-partition :time 9000000000 :value nil}
+#jepsen.history.Op{:process 1 :type :invoke :f :txn :time 9200000000}
+#jepsen.history.Op{:process 1 :type :ok :f :txn :time 9300000000}
+#jepsen.history.Op{:process :nemesis :type :info :f :final-stop-partition :time 9500000000 :value :network-healed}
+#jepsen.history.Op{:process :nemesis :type :info :f :final-resume :time 10000000000 :value :all}
+#jepsen.history.Op{:process 2 :type :invoke :f :txn :time 10100000000}
+#jepsen.history.Op{:process 2 :type :ok :f :txn :time 10200000000}
+#jepsen.history.Op{:process :nemesis :type :info :f :final-resume :time 10500000000 :value {"n1" :resumed "n2" :resumed "n3" :resumed}}
+HISTORY
+            ;;
+        unconfirmed)
+            cat >>store/latest/history.edn <<'HISTORY'
+#jepsen.history.Op{:process :nemesis :type :info :f :final-stop-partition :time 9000000000 :value nil}
+#jepsen.history.Op{:process :nemesis :type :info :f :final-stop-partition :time 9500000000 :value :network-healed :error "heal failed"}
+#jepsen.history.Op{:process :nemesis :type :info :f :final-resume :time 10000000000 :value :all}
+HISTORY
+            ;;
+        partial)
+            cat >>store/latest/history.edn <<'HISTORY'
+#jepsen.history.Op{:process :nemesis :type :info :f :final-resume :time 10000000000 :value :all}
+#jepsen.history.Op{:process :nemesis :type :info :f :final-resume :time 10500000000 :value {"n1" :resumed}}
+HISTORY
+            ;;
+    esac
+    mkdir store/latest/n1
+    echo 'kv 1: view change, view 1, primary 2, committed 20' >store/latest/n1/server.log
+fi
+exit "${INNER:-0}"
+END
+cat >"$work/bin/cluster" <<'END'
+#!/bin/sh
+set -eu
+case ${OUTER:-0} in
+    skip) exit 0 ;;
+    0) ;;
+    *) exit "$OUTER" ;;
+esac
+"$@"
+exit "${AFTER:-0}"
+END
+chmod +x "$work/bin/lein" "$work/bin/java" "$work/bin/cluster"
+PATH=$work/bin:$PATH
+GITHUB_STEP_SUMMARY=$work/summary
+CALLS=$work/calls
+export PATH GITHUB_STEP_SUMMARY CALLS
+
+# expect CASE EXPECTED-STATUS PLAN SECONDS EXPECTED-OUTPUT
+expect() {
+    name=$1
+    : >"$GITHUB_STEP_SUMMARY"
+    : >"$CALLS"
+    status=0
+    "$src/run-ci" "$3" "$4" cluster >"$work/output" 2>&1 || status=$?
+    if [ "$status" -ne "$2" ] || ! grep -Fq -- "$5" "$work/output"; then
+        echo "FAIL: $name (status $status, wanted $2 and $5)" >&2
+        cat "$work/output" >&2
+        exit 1
+    fi
+    echo "PASS: $name"
+}
+
+INNER=1 expect 'marked invalid' 0 'partition example-problem' 60 'tolerated checker status 1'
+grep -Fq 'example-problem' "$GITHUB_STEP_SUMMARY"
+grep -Fq -- '--time-limit 60 --nemesis partition' "$CALLS"
+INNER=2 expect 'marked unknown' 0 'pause example-problem' 60 'tolerated checker status 2'
+grep -Fq 'example-problem' "$GITHUB_STEP_SUMMARY"
+expect 'marked pass' 0 'partition example-problem' 60 'marked run passed'
+grep -Fq 'example-problem' "$GITHUB_STEP_SUMMARY"
+expect 'fault-free pass' 0 none 30 'Jepsen status 0'
+grep -Fq -- '--time-limit 30' "$CALLS"
+if grep -Fq -- '--nemesis' "$CALLS"; then exit 1; fi
+
+INNER=1 expect 'strict refusal preserves evidence and continues' 1 'partition
+pause' 60 'strict checker status 1'
+test "$(wc -l <"$CALLS")" -eq 2
+test "$(grep -F -c 'Client outcomes: :ok=1200 :fail=3 :info=2' "$work/output")" -eq 2
+
+OUTER=1 expect 'outer status 1' 1 'partition example-problem' 60 'cluster command exited 1'
+test ! -s "$GITHUB_STEP_SUMMARY"
+OUTER=2 expect 'outer status 2' 1 'partition example-problem' 60 'cluster command exited 2'
+test ! -s "$GITHUB_STEP_SUMMARY"
+OUTER=skip expect 'outer passes without invoking anything' 1 'pause example-problem' 60 'no checker status in its receipt'
+test ! -s "$CALLS"
+AFTER=2 INNER=2 expect 'outer fails despite fresh inner receipt' 1 'pause example-problem' 60 'cluster command exited 2'
+test ! -s "$GITHUB_STEP_SUMMARY"
+INNER=arguments expect 'inner rejects arguments' 1 'partition example-problem' 60 'cluster command exited 254'
+INNER=startup expect 'server startup error' 1 'pause example-problem' 60 'cluster command exited 255'
+INNER=missing expect 'missing program' 1 'pause example-problem' 60 'cluster command exited 127'
+INNER=launch expect 'no result from this JVM' 1 'pause example-problem' 60 'no fresh results.edn'
+INNER=mismatch expect 'results contradict JVM status' 1 'pause example-problem' 60 "verdict doesn't match"
+test ! -s "$GITHUB_STEP_SUMMARY"
+
+expect 'validate whole plan before running' 2 'partition
+pause no-such-record' 60 'not an open record'
+test ! -s "$CALLS"
+expect 'no other arguments allowed' 2 'partition example-problem extra' 60 'invalid run line'
+expect 'faults validated as data' 2 'pause; echo!' 60 'invalid run line'
+expect 'time limit must be positive seconds' 2 none 0 'invalid time limit'
+expect 'fault-free cannot be marked' 2 'none example-problem' 60 'fault-free run cannot be marked'
+test ! -s "$CALLS"
+
+EVIDENCE=timed expect 'time-correlated evidence from the history' 0 'partition,pause' 60 'pause active 2.100s to 10.000s'
+grep -Fq 'partition active 1.100s to 9.000s' "$work/output"
+grep -Fq 'completed while active: :ok=0 :fail=0 :info=1' "$work/output"
+grep -Fq 'client 0 :info 3.000s to 8.000s (5.000s)' "$work/output"
+grep -Fq 'longest gap with no :ok: 7.900s' "$work/output"
+grep -Fq 'view-change entries (untimed)' "$work/output"
+
+# CI creates one batch directory per input list, and a distinct result for each
+# of these last two real commands even though their run names and start times match.
+EVIDENCE=timed expect 'separate results for identical runs' 0 'partition,pause
+partition,pause' 60 'Run 2:'
+results=$(find tests/jepsen/store -name results.edn | wc -l)
+test "$results" -eq 11
+
+EVIDENCE=final expect 'windows end at final repair invocation' 0 'partition,pause' 60 'partition active 1.100s to 9.000s'
+grep -Fq 'partition :final-stop-partition confirmed at 9.500s' "$work/output"
+grep -Fq 'pause active 2.100s to 10.000s' "$work/output"
+grep -Fq 'pause :final-resume confirmed at 10.500s' "$work/output"
+test "$(grep -Fc 'completed while active: :ok=0 :fail=0 :info=1' "$work/output")" -eq 1
+test "$(grep -Fc 'completed while active: :ok=1 :fail=0 :info=1' "$work/output")" -eq 1
+
+EVIDENCE=unconfirmed INNER=1 expect 'failed and missing final completions are unconfirmed' 1 'partition,pause' 60 'partition :final-stop-partition at 9.000s; unsuccessful'
+grep -Fq 'pause :final-resume at 10.000s; no completion' "$work/output"
+test "$(grep -Fc 'incomplete (no confirmed stop)' "$work/output")" -eq 2
+if grep -Eq ' confirmed at |completed while active:' "$work/output"; then exit 1; fi
+
+EVIDENCE=partial INNER=1 expect 'partial final resume is unconfirmed' 1 pause 60 'pause :final-resume at 10.000s; unsuccessful'
+grep -Fq 'pause active from 2.100s; incomplete (no confirmed stop)' "$work/output"
+if grep -Eq ' confirmed at |completed while active:' "$work/output"; then exit 1; fi
