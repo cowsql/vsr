@@ -74,4 +74,124 @@ static inline bool kv_progress_end(const struct kv_progress *p, uint64_t time)
     return fprintf(p->file, "end %" PRIu64 " %" PRIu64 " %" PRIu64 "\n", time,
                    p->written, p->dropped) >= 0;
 }
+
+#ifdef VSR_JEPSEN_PROGRESS_TRACE
+/* Three sticky bytes in the trial's shared gate file (one per bit). The
+ * controller sets them before and after the history's final-heal completion,
+ * and before server teardown. No data about members flows to the controller. */
+enum {
+    VSR_JEPSEN_BEFORE_HEAL = 1u,
+    VSR_JEPSEN_AFTER_HEAL = 2u,
+    VSR_JEPSEN_ENDING = 4u,
+    VSR_JEPSEN_ALL_GATES = 7u,
+    VSR_JEPSEN_GATE_BYTES = 3u,
+};
+
+struct kv_aggregate_cut {
+    struct vsr_jepsen_totals totals;
+    uint64_t time;
+    uint64_t min_ns[VSR_JEPSEN_REASONS], max_ns[VSR_JEPSEN_REASONS];
+};
+
+struct kv_aggregate {
+    struct vsr_jepsen_aggregate observed;
+    struct kv_aggregate_cut current, last_check, early, late, stop;
+    uint64_t start;
+    unsigned seen, crossed;
+};
+
+static inline void kv_aggregate_begin(struct kv_aggregate *a, uint64_t time)
+{
+    a->start = a->current.time = a->last_check.time = time;
+}
+
+/* The declared state is stable between engine turns. Inside a turn with
+ * changes we know only the whole interval in which the change(s) happened. */
+static inline void kv_aggregate_time(struct kv_aggregate *a, uint64_t time,
+                                     unsigned certain, unsigned possible)
+{
+    if (time < a->current.time) {
+        a->observed.invalid = true;
+        return;
+    }
+    uint64_t ns = time - a->current.time;
+    a->current.time = time;
+    for (unsigned i = 0; i < VSR_JEPSEN_REASONS; i++) {
+        const unsigned bit = 1u << i;
+        if ((certain & bit) != 0)
+            a->current.min_ns[i] += ns;
+        if ((possible & bit) != 0)
+            a->current.max_ns[i] += ns;
+    }
+    a->current.totals = a->observed.totals;
+}
+
+/* time precedes the gate read. On a rising edge last_check precedes the
+ * corresponding publication; the current turn end follows it. Keep only
+ * these cumulative cuts, never a list of times or per-view measurements. */
+static inline void kv_aggregate_before(struct kv_aggregate *a, uint64_t time,
+                                       unsigned gates)
+{
+    a->crossed = gates & ~a->seen;
+    a->seen |= gates;
+    if ((a->crossed & VSR_JEPSEN_BEFORE_HEAL) != 0)
+        a->early = a->last_check;
+    if ((a->crossed & VSR_JEPSEN_ENDING) != 0)
+        a->stop = a->last_check;
+    unsigned open = a->observed.totals.open;
+    kv_aggregate_time(a, time, open, open);
+    a->last_check = a->current;
+    a->observed.any = open;
+    a->observed.changed = 0;
+}
+
+static inline void kv_aggregate_after(struct kv_aggregate *a, uint64_t lo,
+                                      uint64_t hi)
+{
+    if (lo != a->current.time)
+        a->observed.invalid = true;
+    kv_aggregate_time(a, hi, a->observed.any & ~a->observed.changed,
+                      a->observed.any);
+    if ((a->crossed & VSR_JEPSEN_AFTER_HEAL) != 0)
+        a->late = a->current;
+}
+
+static inline bool kv_aggregate_cut(FILE *file, const char *label,
+                                    const struct kv_aggregate_cut *c, bool tail)
+{
+    if (fprintf(file, "%s %" PRIu64, label, c->time) < 0 ||
+        (tail && fprintf(file, " %u", c->totals.open) < 0))
+        return false;
+    for (unsigned i = 0; i < VSR_JEPSEN_MILESTONES; i++)
+        if (fprintf(file, " %" PRIu64, c->totals.milestones[i]) < 0)
+            return false;
+    for (unsigned i = 0; i < VSR_JEPSEN_REASONS; i++) {
+        if (fprintf(file, " %" PRIu64 " %" PRIu64 " %" PRIu64, c->min_ns[i],
+                    c->max_ns[i], c->totals.exited[i]) < 0 ||
+            (tail && fprintf(file, " %" PRIu64, c->totals.resolved[i]) < 0))
+            return false;
+    }
+    return fputc('\n', file) != EOF;
+}
+
+static inline bool kv_aggregate_write(FILE *file, struct kv_aggregate *a,
+                                      uint32_t node, uint64_t time)
+{
+    unsigned open = a->observed.totals.open;
+    kv_aggregate_time(a, time, open, open);
+    if (fprintf(file, "aggregate-v1 %" PRIu32 " %" PRIu64 "\n", node,
+                a->start) < 0)
+        return false;
+    if (a->observed.invalid)
+        return fputs("unknown invalid observation\n", file) != EOF;
+    if (a->seen != VSR_JEPSEN_ALL_GATES || a->late.time > a->stop.time)
+        return fputs("unknown incomplete boundary coverage\n", file) != EOF;
+    /* Carry the current wait mask only at the two end cuts: it is needed
+     * for the right-censored count, not to characterize a member at heal. */
+    return kv_aggregate_cut(file, "early", &a->early, false) &&
+           kv_aggregate_cut(file, "late", &a->late, false) &&
+           kv_aggregate_cut(file, "stop", &a->stop, true) &&
+           kv_aggregate_cut(file, "end", &a->current, true);
+}
+#endif
 #endif

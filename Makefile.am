@@ -623,6 +623,12 @@ EXTRA_PROGRAMS += tests/jepsen/progress-fixture
 tests_jepsen_progress_fixture_SOURCES = tests/jepsen/progress-fixture.c
 tests_jepsen_progress_fixture_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/examples
 tests_jepsen_progress_fixture_LDADD =
+if JEPSEN_PROGRESS_TRACE
+tests_jepsen_progress_fixture_SOURCES += \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_jepsen_progress_fixture_LDADD += $(LIBVSR)
+endif
 # Opt-in test of the example driver against scripted Linux queue and syscall
 # results. Neither this test nor the example is built by `make check`.
 tests_integration_kv_ring_SOURCES = tests/integration/kv_ring.c $(KV_RING)

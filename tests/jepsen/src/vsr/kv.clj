@@ -96,7 +96,9 @@
   "Jepsen's test map, from the options of the command line."
   [{:keys [faults nemesis-interval rate time-limit] :as options}]
   (let [db (db/servers)
-        package (when (seq faults) (fault-package db faults nemesis-interval))]
+        package (when (seq faults) (fault-package db faults nemesis-interval))
+        trace? (progress-clock/requested? faults)
+        gate (when trace? (progress-clock/gate))]
     (merge tests/noop-test
            options
            {:name        "kv"
@@ -111,8 +113,9 @@
            (if package
              {:net nodes/net
               :nemesis (cond-> (:nemesis package)
-                         (progress-clock/requested? faults) (progress-clock/observe partition-targets))
-              :generator (fault-load options package)}
+                         trace? (progress-clock/observe partition-targets gate))
+              :generator (cond-> (fault-load options package)
+                            gate (progress-clock/observe-completion gate))}
              {:generator (gen/time-limit time-limit (load-generator rate (transactions)))}))))
 
 (def ^:private options
