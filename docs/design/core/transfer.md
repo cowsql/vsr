@@ -174,9 +174,14 @@ about to change.
 
 `vsr_checkpoint_adopt` returning AGAIN waits; an error, or a failed
 adoption seen once the module is idle, restarts selection. The fetch
-cursor then starts at the later of both log begins, past the published
-checkpoint's op, and past `stable_commit` for a warmed learner. A cursor
-beyond the selected log end fails the replica.
+cursor then starts at the later of both log begins, raised past the local
+published checkpoint's op if there is one. A new primary, a backup taking
+START_VIEW, a catch-up and a warmed learner also start past their own
+`stable_commit`: the selected history agrees through that entry. A rebuilding
+transfer (recovery, epoch transfer or initial warm-up) takes no such shortcut
+([decisions/transfer-skips-committed](../decisions/transfer-skips-committed.md)).
+A cursor equal to the selected log end needs no fetch; one beyond it fails the
+replica. The cursor does not advance replay or commit notification.
 
 **Fetch.** The target asks its source for `[next, log_end)` at the selected
 revision, sized by `fetch_budget`
@@ -210,7 +215,7 @@ hard state whose commitment is the selected one, held between
 `log_end` to the chunk's end and `desired_commit` to that commitment.
 Replaced entries' waiting routes are answered NOT_PRIMARY. The entries go
 into the cache when it has room, and a RECONFIGURE of the current epoch
-anywhere in the chunk, the matching entries included, sets
+among the entries taken, the matching entries included, sets
 `proposed_boundary`.
 
 An append takes only as many entries as there is room for, those that replace
@@ -225,8 +230,9 @@ and the fetch goes on from there
 have to be stored (`target_starves`), the fetch phase asks for nothing
 ([decisions/full-log-takes-a-checkpoint](../decisions/full-log-takes-a-checkpoint.md)).
 A full member replays what it has proven and captures that (`starve`). Every
-entry below the cursor was compared with the source's or is vouched for by the
-retained anchor, so the replica raises its commitment to the lesser of the
+entry below the cursor agrees with the source: the target has it by local
+commitment, by the retained anchor, or from the transfer itself. The replica
+therefore raises its commitment to the lesser of the
 selected one and the last op before the cursor, whatever the target's goal.
 Once that hard state is safe, the application runs through it, and a checkpoint
 follows if something is applied since the last one. No chunk is held meanwhile,
@@ -363,8 +369,10 @@ The fetch server (`receive_fetch`, `server_poll`):
 
 ## Known limits
 
-- A new primary's own transfer that outlasts `view_timeout_ns` starts the
-  next view, however much it has progressed.
+- A new primary still has only `view_timeout_ns` to install the history. It
+  fetches entries it lacks and compares any uncommitted overlap; neither
+  cost grows with the length of the committed prefix it already holds. If
+  the transfer takes too long, the next view starts despite its progress.
 - Nothing bounds how many times a catch-up restarts selection, once in
   `retry_ns` at most. A primary that
   answers every discovery but refuses every range with STATE_UNAVAILABLE, or

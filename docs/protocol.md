@@ -100,8 +100,12 @@ lowest source ID makes fetch scheduling deterministic. A selected log shorter
 than that committed prefix is inconsistent: it is never installed, and the
 replica fences itself with `VSR_FAILURE_INVARIANT`.
 
-The primary fetches the complete selected history before entering NORMAL and
-sending START_VIEW; a backup does the same before acknowledging START_VIEW.
+The primary must hold the complete selected history before entering NORMAL and
+sending START_VIEW; a backup must hold it before acknowledging START_VIEW.
+A replica retaining its state need not fetch or compare the prefix through its
+own committed position. Every selected history contains that prefix (see
+“DO_VIEW_CHANGE” below); a greater commitment reported by a peer does not
+establish that this replica holds the intervening entries.
 `last_normal_view` advances only at that point; it equals `view` in NORMAL and
 never exceeds it. Both reset to zero on entering a new epoch. Missing chunks do not
 authorize changing the selected history. An expired revision forces renewed

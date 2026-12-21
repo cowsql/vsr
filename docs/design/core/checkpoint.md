@@ -254,7 +254,7 @@ by then.
 ### Adoption
 
 The transition engine calls `vsr_checkpoint_adopt` once it has chosen a
-checkpoint, after it has validated the selected suffix (see
+checkpoint, before it fetches the selected suffix (see
 [transfer.md](transfer.md)). The call returns `VSR_AGAIN`, retaining
 nothing, while the module is busy, the application fence or results are
 pending, a TRIM is pending, the ID's slot is being dropped, no slot is
