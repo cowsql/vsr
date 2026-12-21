@@ -6,6 +6,9 @@
  * repeated and then (except in the silent variant) a higher choice. */
 #include "config.h"
 
+#ifndef VSR_JEPSEN_PROGRESS_TRACE
+#define VSR_JEPSEN_PROGRESS_TRACE 1 /* Exercise the writer in either build. */
+#endif
 #include "kv-progress.h"
 #include "lib/check.h"
 
@@ -13,6 +16,75 @@
 
 #define ORIGIN UINT64_C(100000000000)
 #define MS UINT64_C(1000000)
+
+_Thread_local struct vsr_jepsen_turn *vsr_jepsen_turn;
+static struct vsr_jepsen_turn aggregate_turn;
+
+static void observed(struct kv_aggregate *a, uint64_t ms, uint64_t width_ns,
+                     unsigned gates, uint64_t view, unsigned wait, int hit)
+{
+    const uint64_t lo = ORIGIN + ms * MS;
+    kv_aggregate_before(a, lo, gates);
+    vsr_jepsen_wait(&a->observed, 0, view, wait);
+    if (hit >= 0)
+        vsr_jepsen_milestone(&a->observed, 0, view, (unsigned)hit);
+    kv_aggregate_after(a, lo, lo + width_ns);
+}
+
+/* A pre-heal quorum (also seen in a renewed voting round), followed by an
+ * installation and a refused NEW then two admitted copies. STORE crosses
+ * heal, LOAD closes at a view exit, ROOM is still open at the common end.
+ * A decoded NEW, a refused NEW of a different view, and an unrelated
+ * LOAD with no declared phase wait must not become progress or blocked time. */
+static void aggregate(uint32_t id, const char *path, const char *mode)
+{
+    struct kv_aggregate a = {0};
+    kv_aggregate_begin(&a, ORIGIN - MS);
+    unsigned store = id == 1 ? 1u << VSR_JEPSEN_STORE : 0;
+    unsigned load = id == 1 ? 1u << VSR_JEPSEN_LOAD : 0;
+    unsigned room = id == 1 ? 1u << VSR_JEPSEN_ROOM : 0;
+    const unsigned before = VSR_JEPSEN_BEFORE_HEAL;
+    const unsigned after = before | VSR_JEPSEN_AFTER_HEAL;
+    const unsigned ending = after | VSR_JEPSEN_ENDING;
+    observed(&a, 9400, 0, 0, 4, store, id == 1 ? VSR_JEPSEN_VOTES : -1);
+    observed(&a, 9450, 0, 0, 4, store, -1);
+    observed(&a, 9480, 0, before, 4, store, -1);
+    observed(&a, 9520, 0, after, 4, store, -1);
+    if (id == 1) {
+        observed(&a, 9600, 0, after, 4, store, VSR_JEPSEN_VOTES);
+        observed(&a, 9700, 0, after, 4, store, VSR_JEPSEN_SELECTED);
+        observed(&a, 9720, 0, after, 4, store, VSR_JEPSEN_INSTALLED);
+        uint64_t lo = ORIGIN + 9750 * MS;
+        kv_aggregate_before(&a, lo, after);
+        aggregate_turn.count = 0;
+        aggregate_turn.aggregate = &a.observed;
+        vsr_jepsen_turn = &aggregate_turn;
+        struct vsr_message new = {.type = VSR_MSG_START_VIEW, .view = 4, .from = 1};
+        vsr_jepsen_message('X', &new, 2);
+        vsr_jepsen_message('Q', &new, 2);
+        vsr_jepsen_message('Q', &new, 3);
+        new.view = 7;
+        vsr_jepsen_message('X', &new, 3);
+        vsr_jepsen_message('R', &new, 3);
+        vsr_jepsen_turn = NULL;
+        kv_aggregate_after(&a, lo, lo);
+    }
+    observed(&a, 9900, 0, after, 4, 0, -1);
+    observed(&a, 10000, 0, after, 4, load, -1);
+    observed(&a, 10400, 0, after, 5, 0, -1);
+    observed(&a, 11000, 0, after, 5, room, -1);
+    observed(&a, 11500, 0, after, 5, room, -1);
+    observed(&a, 11800, 0, ending, 5, room, -1);
+    if (id == 2 && strcmp(mode, "progress-aggregate-fringe") == 0) {
+        observed(&a, 11900, 0, ending, 5, 1u << VSR_JEPSEN_LOAD,
+                 VSR_JEPSEN_VOTES);
+        observed(&a, 12050, 0, ending, 6, 0, -1);
+    }
+    FILE *file = fopen(path, "w");
+    CHECK(file != NULL);
+    CHECK(kv_aggregate_write(file, &a, id, ORIGIN + (id == 2 ? 12100 : 12000) * MS));
+    CHECK(fclose(file) == 0);
+}
 
 static void record(struct kv_progress *p, uint64_t lo, uint64_t width_ns,
                    struct vsr_jepsen_row row)
@@ -92,7 +164,8 @@ static void node(uint32_t id, const char *path, const char *mode)
         commit(&p, 9800, 100000, 'C', 2, 0, 0, 40);
     }
     uint64_t end =
-        id == 3 && strcmp(mode, "progress-limit") == 0 ? 10000 : 12000;
+        id == 3 && strcmp(mode, "progress-limit") == 0 ? 10000 :
+        id == 2 && strncmp(mode, "progress-aggregate", 18) == 0 ? 12100 : 12000;
     CHECK(kv_progress_end(&p, ORIGIN + end * MS));
     CHECK(fclose(p.file) == 0);
 }
@@ -103,5 +176,11 @@ int main(int argc, char **argv)
     node(1, "n1/progress.log", argv[1]);
     node(2, "n2/progress.log", argv[1]);
     node(3, "n3/progress.log", argv[1]);
+    if (strncmp(argv[1], "progress-aggregate", 18) == 0) {
+        aggregate(1, "n1/view-aggregate", argv[1]);
+        aggregate(2, "n2/view-aggregate", argv[1]);
+        if (strcmp(argv[1], "progress-aggregate-missing") != 0)
+            aggregate(3, "n3/view-aggregate", argv[1]);
+    }
     return 0;
 }

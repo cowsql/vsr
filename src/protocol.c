@@ -2341,6 +2341,9 @@ void vsr_protocol_waiting(struct vsr *v)
         v->status.waiting = waiting;
         vsr_changed(v);
     }
+#ifdef VSR_JEPSEN_PROGRESS_TRACE
+    vsr_transition_jepsen_waiting(v);
+#endif
 }
 
 bool vsr_protocol_aside(const struct vsr *v)

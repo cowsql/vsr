@@ -1,9 +1,13 @@
 (ns vsr.kv.progress-clock
   "Temporary clock calibration and receipt options for the hosted partition comparison."
   (:require [clojure.tools.logging :refer [warn]]
-            [jepsen [nemesis :as nemesis]
+            [jepsen [generator :as gen]
+                    [nemesis :as nemesis]
                     [store :as store]
-                    [util :as util]]))
+                    [util :as util]])
+  (:import (java.io RandomAccessFile)
+           (java.nio MappedByteBuffer)
+           (java.nio.channels FileChannel$MapMode)))
 
 (defn requested? [faults]
   (and (contains? faults :partition)
@@ -36,16 +40,50 @@
     (catch Exception e
       (warn e "Unable to save comparison options"))))
 
-(defn observe [delegate targets]
+(defn gate-path [] (System/getenv "VSR_JEPSEN_AGGREGATE_GATE"))
+
+(defn gate []
+  (when-let [path (gate-path)]
+    (try
+      (with-open [f (RandomAccessFile. path "rw")]
+        (when (= 3 (.length f))
+          (.map (.getChannel f) FileChannel$MapMode/READ_WRITE 0 3)))
+      (catch Exception e
+        (warn e "Unable to open comparison boundary gate")))))
+
+(defn- publish! [^MappedByteBuffer gate index]
+  (when gate
+    (.put gate (int index) (byte 1))))
+
+(defn- final-heal? [{:keys [f type value error]}]
+  (and (= f :final-stop-partition) (= type :info)
+       (= value :network-healed) (nil? error)))
+
+(defn observe-completion [delegate gate]
+  ;; The interpreter has stamped the actual history completion at this
+  ;; point. Forward every op and update unchanged, including invocations.
+  (reify gen/Generator
+    (op [_ test ctx]
+      (when-let [[op next] (gen/op delegate test ctx)]
+        [op (observe-completion next gate)]))
+    (update [_ test ctx event]
+      (when (and (= :nemesis (:process event)) (final-heal? event))
+        (publish! gate 1))
+      (observe-completion (gen/update delegate test ctx event) gate))))
+
+(defn observe [delegate targets gate]
   (reify nemesis/Nemesis
     (setup! [_ test]
       (anchor! :begin test)
       (record-options! test targets)
       (let [ready (nemesis/setup! delegate test)]
-        (if (satisfies? nemesis/Nemesis ready) (observe ready targets) ready)))
+        (if (satisfies? nemesis/Nemesis ready) (observe ready targets gate) ready)))
     (invoke! [_ test op]
-      (nemesis/invoke! delegate test op))
+      (let [done (nemesis/invoke! delegate test op)]
+        (when (final-heal? done) (publish! gate 0))
+        done))
     (teardown! [_ test]
+      (publish! gate 2)
       (anchor! :end test)
       (nemesis/teardown! delegate test))
     nemesis/Reflection
