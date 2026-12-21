@@ -19,7 +19,6 @@ group answers again after cleanup.
 | `src/vsr/kv/checker.clj` | what makes a run valid |
 | `test/` | tests of the checker, generators, client text and node controls |
 | `run-ci`, `ci-report.clj`, `run-ci-test` | the CI runner, its report and its status and diagnostic fixtures |
-| `ci-progress.clj`, `src/vsr/kv/progress_clock.clj`, `progress-fixture.c` | temporary hosted comparison report, calibration and writer fixture |
 
 ## Run it
 
@@ -182,9 +181,6 @@ setup, the transport or the service.
 | `elle/` | the anomalies that Elle found, if any |
 | `n1/`, `n2/`, `n3/` | each server's stderr, `server.log`, and exit status, `server.exit` |
 | `n*/peer-sockets.log` | timestamped peer TCP snapshots (fault runs only) |
-| `n*/progress.log`, `progress-clock.edn` | temporary commit and view delivery observations with clock calibration (hosted comparison only) |
-| `n*/view-aggregate` | bounded view-establishment totals at the comparison window cuts, not a view or message history |
-| `comparison-options.edn` | actual workload options and the shared chooser's target weights (hosted comparison only) |
 | `clients/` | the stderr of each `kv client` |
 
 `server.early` in a node's directory says that the server had ended before its
@@ -229,93 +225,7 @@ unchanged counter across samples, cannot establish whether a particular
 message was delivered or why the group stalled. Samples do not contribute to
 the verdict.
 
-### Read the hosted comparison traces
-
-The reusable `jepsen-job.yml` input `progress-traces: true` configures
-`--enable-jepsen-progress-trace` and requests `VSR_JEPSEN_PROGRESS_TRACE=1`
-only for plan lines containing `partition`. Use the same switch in both
-cohorts. Ordinary jobs and the loopback smoke test do not trace. The traces
-are diagnostic; the same history and checker decide the run.
-
-In `n*/progress.log`, a `turn` frames the counted rows with inclusive Linux
-`CLOCK_MONOTONIC` nanoseconds from before dispatch to after the iteration.
-Use the interval, not a row's position within it, to compare different
-nodes. Within one node, row order is observation order. `C epoch view old
-through` records the primary choosing a quorum-prepared prefix; `A epoch
-view primary state old through` records that node's effective committed
-prefix. Neither identifies a client completion. `Q` and `X` are local queue
-admission and refusal; `R` is a peer MESSAGE decoded and queued to the core,
-not the core voting or adopting the view. Their fields are kind, message
-(`call`, `vote`, `new`), epoch, view, source, destination, op, nonce
-(incarnation hi/lo and counter), offer revision (incarnation hi/lo and
-sequence), last normal view, committed op and log beginning. Absent body
-fields are zero. Compatible queue and decode identities cannot match an
-individual retry or establish when bytes went on the wire.
-
-`progress-clock.edn` records Jepsen's actual `System/nanoTime` history origin
-on the shared Linux host (where HotSpot uses `CLOCK_MONOTONIC`). Subtract it
-from both ends of a turn; the CI report rounds bounds outwards to microseconds.
-The begin and end anchors also bracket the epoch-ms clock of the socket
-sampler. Socket bounds allow for millisecond truncation and the anchor widths.
-Their alignment assumes no intervening wall-clock step: discordant anchors
-are not aligned, and agreeing ones cannot rule out a step that reversed.
-The commit calculation does not use wall time.
-
-For this fresh, fixed epoch-zero group, the frontier at a boundary is the
-largest prefix chosen by a quorum before that boundary. Repeating an earlier
-choice, advancing a backup to that prefix, and client replies do not move it.
-After final heal **completion**, the report identifies the first choice above
-the frontier and shows when nodes make it effective, or reports the minimum
-coverage end or ambiguity. For each confirmed bridge, it reports the group's
-frontier at the start and just before repair invocation. A turn that straddles
-a boundary can make the frontier unknown. A missing trace, bad or missing
-footer, counted loss, unreadable row or uncertified clock is not silence. The
-writer keeps at most 1,024 observations per turn and 262,144 rows per node;
-interrupted files can also be missing rows whose count is unknown.
-
-#### View-establishment receipt
-
-The aggregate is for the partition-only comparison, not for paused members.
-The four `:views` values are marginal counts of distinct views at their
-**designated primary**: accepted votes (one current nonce round, including
-its own vote, reaches quorum), a valid history selected for installation,
-installation made safe and entered NORMAL, and the first START_VIEW admitted
-to a local SEND queue. A resent START_VIEW or a second recipient doesn't add
-another view; decode, refused admission and committing work don't count for
-any of the four. The deduplication is already running before heal. A view
-that attained an earlier milestone before heal can still attain a *different*
-milestone after it.
-
-`:waits` counts declared view-establishment gates in **replica-nanoseconds**,
-summing all three members (primary and backups); the vote-quorum gate applies
-only to the primary. Reasons can overlap, so don't add them as elapsed group
-time. STORE includes an unsafe view fence, the storage guards of selected
-installation, and STORE standing aside in a view round or with NEW pending.
-LOAD includes corresponding standing aside, a selected history's log drain,
-fetch or comparison LOAD gates. ROOM is the standing-aside gate, not evidence
-about other room limits. Call and vote quorum waits require the local call or
-vote to be counted, respectively, and the relevant quorum still to be short
-in the unselected round. Fetch retry measures the selected fetch gate waiting
-for an answer or retry after the core emitted a remote request, not the age
-of the transfer or proof that the request reached the wire. An in-flight
-operation or retained lease alone is not a wait. The receipt doesn't observe
-other causes, including application/replay, checkpoint and offer readiness,
-other transfer room waits, or queue pressure. They are unmeasured, not zero.
-
-The window begins at successful **final heal completion** in the history and
-ends at the earliest complete server observation footer. A shared, sticky
-three-byte gate brackets that completion and announces teardown; nothing
-about members is captured at heal. Each server keeps constant-size cumulative
-cuts around the boundaries, with no view keys or per-milestone timestamps.
-The receipt clips wait duration to the common window and sums lower/upper
-bounds. Changes of declared wait inside a turn are only timed to that whole
-turn. `:unfinished` counts waits open when leaving a local view (including
-shutdown) or still open at the common end; the same wait is not counted twice.
-Bounds are inclusive `[lower upper]`, equal for exact totals. Coverage gives
-the history-relative window and maximum widths of the node boundary brackets,
-in nanoseconds. Missing, invalid or unbracketed node coverage is `:unknown`;
-loss in the separate commit/delivery log does not by itself invalidate this
-aggregate. No totals establish why a stage didn't advance.
+### Read the CI fault windows
 
 Each target's log line gives the number of requested cuts in the history and
 an unordered list of active durations, including `unknown` entries. A duration
@@ -324,13 +234,6 @@ repair's invocation, not the time spent applying or removing rules. If a repair
 is not confirmed, later additive starts cannot establish a separate active
 interval until a repair is confirmed. Duration lines round to milliseconds;
 `history.edn` has the nanosecond timestamps.
-
-For runs with a verified checker receipt, the CI log gives trace coverage and
-loss, new choices and effective progress, queued and decoded view traffic by
-direction, and socket sample coverage, on-timer/backoff and receive counters
-by endpoint orientation and socket identity. The store archive retains the
-raw observations; summary counts and absent receives alone do not prove a
-network cause.
 
 ## The nodes
 
@@ -432,7 +335,6 @@ runs the fault plan, not the fault-free plan.
 | --- | --- | --- | --- |
 | `jepsen.yml` | three strict runs without `--nemesis` | 30 s of load | `jepsen-store` |
 | `jepsen-faults.yml` | strict runs: `partition`, `pause`, `partition,pause` | 60 s before cleanup; other options use defaults | `jepsen-faults-store` |
-| `jepsen-faults.yml` (PR only, temporary baseline) | two batches of five random `partition` trials each, all strict | 60 s before cleanup; other options use defaults | `jepsen-partition-baseline-{1,2}-ATTEMPT` |
 
 Both workflows call `jepsen-job.yml` with the run list, time limit and artifact name. Each
 20-minute job checks `cluster` (including whether it needs `sudo`, connectivity,
@@ -451,17 +353,8 @@ in the job summary whether the checker passes or gives a verified refusal.
 Setup, startup and cluster errors, and missing or contradictory checker
 receipts, still fail the job.
 
-The first baseline batch publishes the traced `kv` binary for the second batch
-to run byte-for-byte. In each batch's **Run Jepsen plan** log, the identity line
-links each run to its archive. For a complete receipt, open
+The identity line in **Run Jepsen plan** links each run to its archive. Open
 `store/ci.*/TRIAL/` in that archive: `identity` records the commit, binary digest,
 batch, trial and CI IDs, `verdict` is the JVM exit status, and `report.log` has
 the same diagnostics as the CI log. `store/latest/` under the trial has the
-checker results, comparison options, history, and raw observations.
-
-The comparison's one-line `store/ci.*/TRIAL/receipt.txt` pairs the verified
-checker status (or `unverified`) and runner outcome with a compact EDN
-evidence map. The ordered `store/ci.*/trial-index.txt` concatenates all planned
-receipts, including missing trials with reasons, and is also printed as the
-last block of **Run Jepsen plan** independently of `report.log`. An unavailable
-measurement does not excuse a checker or infrastructure failure.
+checker results, history, and raw server and socket logs.

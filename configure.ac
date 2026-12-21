@@ -40,11 +40,7 @@ AC_ARG_ENABLE([fuzzing],
   [AS_HELP_STRING([--enable-fuzzing], [build libFuzzer targets (requires Clang and ASan/UBSan)])],
   [], [enable_fuzzing=no])
 
-AC_ARG_ENABLE([jepsen-progress-trace],
-  [AS_HELP_STRING([--enable-jepsen-progress-trace], [build temporary hosted Jepsen progress observations])],
-  [], [enable_jepsen_progress_trace=no])
-
-for vsr_option in "$enable_werror" "$enable_hardening" "$enable_coverage" "$enable_fuzzing" "$enable_jepsen_progress_trace"; do
+for vsr_option in "$enable_werror" "$enable_hardening" "$enable_coverage" "$enable_fuzzing"; do
   AS_CASE([$vsr_option], [yes|no], [], [AC_MSG_ERROR([boolean options accept only yes or no])])
 done
 AS_CASE([$enable_sanitize],
@@ -182,10 +178,6 @@ AC_SUBST([VSR_INSTRUMENT_LDFLAGS])
 AC_SUBST([VSR_SANITIZE], [$enable_sanitize])
 AM_CONDITIONAL([COVERAGE], [test "x$enable_coverage" = xyes])
 AM_CONDITIONAL([FUZZING], [test "x$enable_fuzzing" = xyes])
-AM_CONDITIONAL([JEPSEN_PROGRESS_TRACE], [test "x$enable_jepsen_progress_trace" = xyes])
-AS_IF([test "x$enable_jepsen_progress_trace" = xyes], [
-  AC_DEFINE([VSR_JEPSEN_PROGRESS_TRACE], [1], [Collect temporary Jepsen comparison observations])
-])
 AC_CONFIG_FILES([Makefile vsr.pc])
 AC_OUTPUT
 AC_MSG_NOTICE([compiler: $CC; sanitizers: $enable_sanitize; coverage: $enable_coverage; fuzzing: $enable_fuzzing])

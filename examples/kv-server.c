@@ -7,13 +7,6 @@
 #include "kv-connections.h"
 #include "kv-ring.h"
 #include "vsr-io.h"
-#ifdef VSR_JEPSEN_PROGRESS_TRACE
-#include "kv-progress.h"
-
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#endif
 
 #include <errno.h>
 #include <inttypes.h>
@@ -1134,130 +1127,17 @@ static struct vsr_io_stats engine_stats(struct server *s)
     return stats;
 }
 
-#ifdef VSR_JEPSEN_PROGRESS_TRACE
-static bool progress_time(uint64_t *ns)
-{
-    struct timespec time;
-    if (clock_gettime(CLOCK_MONOTONIC, &time) != 0)
-        return false;
-    *ns = (uint64_t)time.tv_sec * SECOND + (uint64_t)time.tv_nsec;
-    return true;
-}
-
-static void progress_close(struct kv_progress *p, const uint64_t *time)
-{
-    if (p->file != NULL) {
-        bool ok = time != NULL && kv_progress_end(p, *time);
-        if (fclose(p->file) != 0 || !ok)
-            kv_log("progress.log: incomplete trace");
-        p->file = NULL;
-    }
-}
-
-static void *aggregate_gate(void)
-{
-    const char *path = getenv("VSR_JEPSEN_AGGREGATE_GATE");
-    if (path == NULL || *path == '\0')
-        return MAP_FAILED;
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0)
-        return MAP_FAILED;
-    struct stat status;
-    void *gate = MAP_FAILED;
-    if (fstat(fd, &status) == 0 && S_ISREG(status.st_mode) &&
-        status.st_size == VSR_JEPSEN_GATE_BYTES)
-        gate = mmap(NULL, VSR_JEPSEN_GATE_BYTES, PROT_READ, MAP_SHARED, fd, 0);
-    close(fd);
-    return gate;
-}
-
-static unsigned aggregate_gates(const volatile unsigned char *gate)
-{
-    /* On Linux a write to the file updates the shared page. Each byte is
-     * independent and only ever rises. Clock bounds cover a racing read. */
-    unsigned mask = 0;
-    for (unsigned i = 0; i < VSR_JEPSEN_GATE_BYTES; i++)
-        if (gate[i] != 0)
-            mask |= 1u << i;
-    return mask;
-}
-
-static struct vsr_jepsen_turn *progress_open(struct kv_progress *p,
-                                             uint32_t node, uint64_t *start)
-{
-    const char *enabled = getenv("VSR_JEPSEN_PROGRESS_TRACE");
-    if (enabled == NULL || strcmp(enabled, "1") != 0)
-        return NULL;
-    struct vsr_jepsen_turn *turn = malloc(sizeof(*turn));
-    if (turn != NULL && progress_time(start)) {
-        p->file = fopen("progress.log", "wx");
-        if (p->file != NULL && kv_progress_begin(p->file, node, *start)) {
-            turn->aggregate = NULL;
-            return turn;
-        }
-    }
-    progress_close(p, NULL);
-    free(turn);
-    kv_log("progress.log: cannot start trace");
-    return NULL;
-}
-#endif
-
 static void run(struct server *s)
 {
     const uint32_t sq_capacity = kv_ring_room(s->ring); /* Nothing published. */
     struct vsr_io_cqe cqes[IO_BATCH];
     uint32_t reaped = 0;
-#ifdef VSR_JEPSEN_PROGRESS_TRACE
-    struct kv_progress progress = {0};
-    struct kv_aggregate aggregate = {0};
-    uint64_t trace_start;
-    struct vsr_jepsen_turn *observed =
-        progress_open(&progress, s->options->node, &trace_start);
-    void *gate = observed == NULL ? MAP_FAILED : aggregate_gate();
-    FILE *aggregate_file =
-        gate == MAP_FAILED ? NULL : fopen("view-aggregate", "wx");
-    if (aggregate_file != NULL) {
-        kv_aggregate_begin(&aggregate, trace_start);
-        observed->aggregate = &aggregate.observed;
-    }
-#endif
 
     for (;;) {
         struct iteration turn;
         uint64_t now_ns = monotonic();
         uint32_t room = kv_ring_room(s->ring);
-#ifdef VSR_JEPSEN_PROGRESS_TRACE
-        if (observed != NULL &&
-            (progress.file != NULL || aggregate_file != NULL)) {
-            observed->count = 0;
-            observed->dropped = 0;
-            if (aggregate_file != NULL)
-                kv_aggregate_before(&aggregate, now_ns, aggregate_gates(gate));
-            vsr_jepsen_turn = observed;
-        }
-#endif
         int rc = iterate(s, now_ns, cqes, reaped, room, &turn);
-#ifdef VSR_JEPSEN_PROGRESS_TRACE
-        /* Dispatch can decode before poll's own clock update, so bracket
-         * the whole iteration independently of engine time. */
-        vsr_jepsen_turn = NULL;
-        bool log_turn = progress.file != NULL &&
-                        (observed->count != 0 || observed->dropped != 0);
-        if (log_turn || aggregate_file != NULL) {
-            uint64_t after;
-            if (progress_time(&after)) {
-                if (aggregate_file != NULL)
-                    kv_aggregate_after(&aggregate, now_ns, after);
-                if (log_turn &&
-                    !kv_progress_turn(&progress, now_ns, after, observed))
-                    progress_close(&progress, NULL);
-            } else {
-                progress_close(&progress, NULL);
-                aggregate.observed.invalid = true;
-            }
-        }
-#endif
 
         flush(s, &turn.effects);
         if (rc != VSR_OK) {
@@ -1274,23 +1154,6 @@ static void run(struct server *s)
         }
         if (stats.closed && turn.prepared && turn.count == 0 &&
             room == sq_capacity) {
-#ifdef VSR_JEPSEN_PROGRESS_TRACE
-            if (progress.file != NULL || aggregate_file != NULL) {
-                uint64_t end;
-                bool timed = progress_time(&end);
-                progress_close(&progress, timed ? &end : NULL);
-                if (aggregate_file != NULL) {
-                    bool ok =
-                        timed && kv_aggregate_write(aggregate_file, &aggregate,
-                                                    s->options->node, end);
-                    if (fclose(aggregate_file) != 0 || !ok)
-                        kv_log("view-aggregate: incomplete observation");
-                }
-            }
-            if (gate != MAP_FAILED)
-                munmap(gate, VSR_JEPSEN_GATE_BYTES);
-            free(observed);
-#endif
             return;
         }
         reaped = wait_for_ring(s, turn.deadline, sq_capacity, cqes);

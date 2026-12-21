@@ -19,8 +19,7 @@
             [vsr.kv [checker :as checker]
                     [client :as client]
                     [db :as db]
-                    [nodes :as nodes]
-                    [progress-clock :as progress-clock]])
+                    [nodes :as nodes]])
   (:gen-class))
 
 (defn- transactions
@@ -96,9 +95,7 @@
   "Jepsen's test map, from the options of the command line."
   [{:keys [faults nemesis-interval rate time-limit] :as options}]
   (let [db (db/servers)
-        package (when (seq faults) (fault-package db faults nemesis-interval))
-        trace? (progress-clock/requested? faults)
-        gate (when trace? (progress-clock/gate))]
+        package (when (seq faults) (fault-package db faults nemesis-interval))]
     (merge tests/noop-test
            options
            {:name        "kv"
@@ -112,10 +109,8 @@
             :logging     {:overrides {"jepsen.print" :warn}}}
            (if package
              {:net nodes/net
-              :nemesis (cond-> (:nemesis package)
-                         trace? (progress-clock/observe partition-targets gate))
-              :generator (cond-> (fault-load options package)
-                            gate (progress-clock/observe-completion gate))}
+              :nemesis (:nemesis package)
+              :generator (fault-load options package)}
              {:generator (gen/time-limit time-limit (load-generator rate (transactions)))}))))
 
 (def ^:private options
