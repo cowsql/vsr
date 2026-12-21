@@ -11,6 +11,10 @@ on:
         description: Time limit in seconds for each run
         required: true
         type: number
+      progress-traces:
+        description: Temporary progress trace for the hosted partition comparison
+        type: boolean
+        default: false
       artifact-name:
         description: Name of the archive artifact
         required: true
@@ -187,12 +191,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y autoconf automake make clang libclang-rt-dev graphviz nftables
       - name: Build the library and the service with ASan and UBSan
+        env:
+          PROGRESS_TRACE: ${{ inputs.progress-traces && 'yes' || 'no' }}
         run: |
           ./bootstrap
           mkdir -p build
           cd build
-          ../configure --enable-werror
-          make -Otarget -j"$(nproc)" src/libvsr.a examples/kv
+          ../configure --enable-werror --enable-jepsen-progress-trace="$PROGRESS_TRACE"
+          make -Otarget -j"$(nproc)" src/libvsr.a examples/kv tests/jepsen/progress-fixture
       # A status of 77, when the runner can't make a ring, fails the step too.
       - name: The service works over loopback
         working-directory: build
@@ -231,6 +237,7 @@ jobs:
         env:
           RUNS: ${{ inputs.runs }}
           TIME_LIMIT: ${{ inputs.time-limit }}
+          VSR_JEPSEN_PROGRESS_TRACE: ${{ inputs.progress-traces && '1' || '0' }}
         shell: bash
         run: |
           read -r -a cluster <<<"$CLUSTER"

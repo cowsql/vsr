@@ -324,6 +324,12 @@ due `retry_ns` after `io->now` (invariant 4). The ring holds one entry per
 outstanding op, so it never fills, and it is due in order. Prepare's
 deadline covers its head.
 
+The temporary Jepsen comparison build copies view messages' identifying
+fields into the caller's turn buffer. SEND records queue admission or
+refusal, not transmission. A receive record follows peer-envelope checks,
+decode and MESSAGE enqueue, not acceptance by the core. The example alone
+reads clocks and writes these observations.
+
 ### vsr_io_submit
 
 Events are taken in order. The first refusal stops the call with

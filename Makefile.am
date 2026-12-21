@@ -20,7 +20,7 @@ src_libvsr_a_SOURCES = \
   src/validate.c src/validate.h src/core.c src/owned.c src/internal.h \
   src/protocol.c src/protocol.h src/extension.c src/extension.h \
   src/transition.c src/transition.h src/checkpoint.c src/checkpoint.h \
-  src/epochs.c src/epochs.h src/reads.c src/reads.h src/shapes.h
+  src/epochs.c src/epochs.h src/reads.c src/reads.h src/shapes.h src/jepsen-trace.h
 # The I/O layer, in the module order of docs/design/io/overview.md: sans-IO
 # planners, the engine, and the borrowed-ring kit under src/io; the simulated
 # world under src/sim; the client bookkeeping under src/client.
@@ -610,10 +610,19 @@ tests_benchmark_core_LDFLAGS = $(AM_LDFLAGS) -Wl,--wrap=vsr_step
 KV_RING = examples/kv-ring.c examples/kv-ring.h
 KV_SERVER = examples/kv-server.c examples/kv.h examples/kv-app.c \
   examples/kv-app.h examples/kv-connections.c examples/kv-connections.h \
-  examples/kv-wire.c examples/kv-wire.h
+  examples/kv-wire.c examples/kv-wire.h examples/kv-progress.h
 examples_kv_SOURCES = examples/kv.c examples/kv-client.c $(KV_SERVER) $(KV_RING)
 examples_kv_CPPFLAGS = -I$(top_srcdir)/include
+if JEPSEN_PROGRESS_TRACE
+# Temporary comparison mode only: the example supplies the private trace buffer.
+examples_kv_CPPFLAGS += -I$(top_srcdir)/src
+endif
 examples_kv_LDADD = $(LIBVSR)
+# The Jepsen report fixtures use the same writer as the comparison build.
+EXTRA_PROGRAMS += tests/jepsen/progress-fixture
+tests_jepsen_progress_fixture_SOURCES = tests/jepsen/progress-fixture.c
+tests_jepsen_progress_fixture_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/examples
+tests_jepsen_progress_fixture_LDADD =
 # Opt-in test of the example driver against scripted Linux queue and syscall
 # results. Neither this test nor the example is built by `make check`.
 tests_integration_kv_ring_SOURCES = tests/integration/kv_ring.c $(KV_RING)
@@ -682,6 +691,7 @@ EXTRA_DIST = \
   src/io/uapi/README.md tests/README.md tests/regression/README.md \
   tests/benchmark/README.md tests/jepsen/README.md tests/jepsen/cluster \
   tests/jepsen/run-ci tests/jepsen/run-ci-test tests/jepsen/ci-report.clj \
+  tests/jepsen/ci-progress.clj tests/jepsen/src/vsr/kv/progress_clock.clj \
   tests/jepsen/project.clj tests/jepsen/src/vsr/kv.clj \
   tests/jepsen/src/vsr/kv/checker.clj tests/jepsen/src/vsr/kv/client.clj \
   tests/jepsen/src/vsr/kv/db.clj tests/jepsen/src/vsr/kv/nodes.clj \

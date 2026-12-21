@@ -18,7 +18,8 @@ group answers again after cleanup.
 | `src/vsr/kv/client.clj` | a client: a transaction as a line, and its answer |
 | `src/vsr/kv/checker.clj` | what makes a run valid |
 | `test/` | tests of the checker, generators, client text and node controls |
-| `run-ci`, `ci-report.clj`, `run-ci-test` | the CI runner, its report and its status-boundary tests |
+| `run-ci`, `ci-report.clj`, `run-ci-test` | the CI runner, its report and its status and diagnostic fixtures |
+| `ci-progress.clj`, `src/vsr/kv/progress_clock.clj`, `progress-fixture.c` | temporary hosted comparison report, calibration and writer fixture |
 
 ## Run it
 
@@ -181,6 +182,7 @@ setup, the transport or the service.
 | `elle/` | the anomalies that Elle found, if any |
 | `n1/`, `n2/`, `n3/` | each server's stderr, `server.log`, and exit status, `server.exit` |
 | `n*/peer-sockets.log` | timestamped peer TCP snapshots (fault runs only) |
+| `n*/progress.log`, `progress-clock.edn` | temporary commit and view delivery observations with clock calibration (hosted comparison only) |
 | `clients/` | the stderr of each `kv client` |
 
 `server.early` in a node's directory says that the server had ended before its
@@ -224,6 +226,55 @@ inactivity. Snapshots are not a packet trace: missing rows or fields, or an
 unchanged counter across samples, cannot establish whether a particular
 message was delivered or why the group stalled. Samples do not contribute to
 the verdict.
+
+### Read the hosted comparison traces
+
+The reusable `jepsen-job.yml` input `progress-traces: true` configures
+`--enable-jepsen-progress-trace` and requests `VSR_JEPSEN_PROGRESS_TRACE=1`
+only for plan lines containing `partition`. Use the same switch in both
+cohorts. Ordinary jobs and the loopback smoke test do not trace. The traces
+are diagnostic; the same history and checker decide the run.
+
+In `n*/progress.log`, a `turn` frames the counted rows with inclusive Linux
+`CLOCK_MONOTONIC` nanoseconds from before dispatch to after the iteration.
+Use the interval, not a row's position within it, to compare different
+nodes. Within one node, row order is observation order. `C epoch view old
+through` records the primary choosing a quorum-prepared prefix; `A epoch
+view primary state old through` records that node's effective committed
+prefix. Neither identifies a client completion. `Q` and `X` are local queue
+admission and refusal; `R` is a peer MESSAGE decoded and queued to the core,
+not the core voting or adopting the view. Their fields are kind, message
+(`call`, `vote`, `new`), epoch, view, source, destination, op, nonce
+(incarnation hi/lo and counter), offer revision (incarnation hi/lo and
+sequence), last normal view, committed op and log beginning. Absent body
+fields are zero. Compatible queue and decode identities cannot match an
+individual retry or establish when bytes went on the wire.
+
+`progress-clock.edn` records Jepsen's actual `System/nanoTime` history origin
+on the shared Linux host (where HotSpot uses `CLOCK_MONOTONIC`). Subtract it
+from both ends of a turn; the CI report rounds bounds outwards to microseconds.
+The begin and end anchors also bracket the epoch-ms clock of the socket
+sampler. Socket bounds allow for millisecond truncation and the anchor widths.
+Their alignment assumes no intervening wall-clock step: discordant anchors
+are not aligned, and agreeing ones cannot rule out a step that reversed.
+The commit calculation does not use wall time.
+
+For this fresh, fixed epoch-zero group, the largest quorum-chosen prefix
+before the successful final partition-heal **completion** is the group
+frontier. Repeating an earlier choice or advancing a backup to that prefix
+does not move it. The report identifies the first new choice beyond it and
+shows when nodes make that progress effective, or reports the minimum
+coverage end or ambiguity. A missing trace, bad or missing footer, counted
+loss, unreadable row or uncertified clock is not silence. The writer keeps at
+most 1,024 observations per turn and 262,144 rows per node; interrupted files
+can also be missing rows whose count is unknown.
+
+For runs with a verified checker receipt, the CI log gives trace coverage and
+loss, new choices and effective progress, queued and decoded view traffic by
+direction, and socket sample coverage, on-timer/backoff and receive counters
+by endpoint orientation and socket identity. The store archive retains the
+raw observations; summary counts and absent receives alone do not prove a
+network cause.
 
 ## The nodes
 
@@ -330,7 +381,7 @@ Both call `jepsen-job.yml` with the run list, time limit and artifact name. Each
 20-minute job checks `cluster` (including whether it needs `sudo`, connectivity,
 exit statuses and cleanup), builds with ASan and UBSan, runs `examples/kv-loopback`
 (a skip fails the job), and runs `lein test` with pinned Leiningen and the
-`run-ci-test` status fixtures. The report in the run step logs each run's
+`run-ci-test` status and diagnostic fixtures. The report in the run step logs each run's
 counts, fault windows, slow or unsuccessful client operations and server log
 excerpts. For fault evidence, look for a view change or affected operations
 during a partition, and a client stall during a pause; a scheduled event alone
