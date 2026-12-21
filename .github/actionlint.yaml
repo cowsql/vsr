@@ -1,0 +1,4 @@
+# The pinned actionlint release does not yet know this hosted runner label.
+self-hosted-runner:
+  labels:
+    - ubuntu-26.04

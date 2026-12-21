@@ -63,3 +63,16 @@ jobs:
       - name: Check the design docs
         if: ${{ !cancelled() }}
         run: tools/docs check
+      - name: Lint the workflows
+        if: ${{ !cancelled() }}
+        env:
+          VERSION: '1.7.12'
+          SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          dir=$(mktemp -d "$RUNNER_TEMP/actionlint.XXXXXXXX")
+          name=actionlint_${VERSION}_linux_amd64.tar.gz
+          archive=$dir/$name
+          curl -fsSL --retry 5 -o "$archive" "https://github.com/rhysd/actionlint/releases/download/v$VERSION/$name"
+          printf '%s  %s\n' "$SHA256" "$archive" | sha256sum -c
+          tar -xzf "$archive" -C "$dir" actionlint
+          "$dir/actionlint" -shellcheck=
