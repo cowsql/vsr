@@ -15,9 +15,6 @@ void vsr_transition_complete(struct vsr *v, struct vsr_operation *operation,
 uint64_t vsr_transition_deadline(const struct vsr *v);
 /* Update the report-only recovery observations and their next deadline. */
 bool vsr_transition_waiting_recoveries(struct vsr *v);
-#ifdef VSR_JEPSEN_PROGRESS_TRACE
-void vsr_transition_jepsen_waiting(const struct vsr *v);
-#endif
 void vsr_transition_stop(struct vsr *v);
 bool vsr_transition_boot_loaded(struct vsr *v,
                                 const struct vsr_recovered *recovered,

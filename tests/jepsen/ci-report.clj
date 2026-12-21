@@ -152,13 +152,13 @@
     (and (successful? done) (vector? v) (= 2 (count v))
          (= :isolated (first v)) (map? (second v)) (seq (second v)))))
 
-(defn report-partitions! [nemesis clients weights]
+(defn report-partitions! [nemesis clients]
   (let [fault "partition"
-        {:keys [windows heal]}
+        windows
         (loop [[[inv done :as pair] & more] (partition-pairs nemesis),
                pending nil, uncertain? false, windows []]
           (cond
-            (nil? pair) {:windows (cond-> windows pending (conj pending))}
+            (nil? pair) (cond-> windows pending (conj pending))
 
             (nil? inv)
             (do (printf "partition %s at %.3fs; unpaired history event\n"
@@ -191,10 +191,7 @@
                                          (:f inv) (seconds (:time inv))
                                          (if done "unsuccessful" "no completion"))
                 final? (printf "partition %s confirmed at %.3fs\n" (:f inv) (seconds (:time done))))
-              (if (and final? confirmed? (empty? more))
-                {:windows windows :heal (:time done)}
-                (recur more nil (not confirmed?) windows)))))
-        by-target (group-by :target windows)]
+              (recur more nil (not confirmed?) windows))))]
     (when (empty? windows) (println "partition: no start in history"))
     (doseq [{:keys [target start stop overlap?]} windows :when start]
       (cond
@@ -202,41 +199,21 @@
         overlap? (printf "partition %s at %.3fs; active interval unknown (prior cut not confirmed repaired)\n"
                          target (seconds start))
         :else (incomplete-window! fault start)))
-    (let [targets (into (sorted-map)
-                        (for [target (into (set (keys weights)) (keys by-target))
-                              :let [cuts (get by-target target)
-                                    durations (sort (keep (fn [{:keys [start stop]}]
-                                                            (when stop (- stop start))) cuts))]]
-                          [target {:requested (count cuts) :confirmed (count durations)
-                                   :duration-ns (vec (concat durations (repeat (- (count cuts) (count durations)) :unknown)))}]))]
-      (doseq [[target {:keys [requested confirmed duration-ns]}] targets]
-        (printf "partition %s: requested=%d confirmed=%d durations=[%s]\n"
-                target requested confirmed
-                (str/join " " (map #(if (= :unknown %) "unknown" (format "%.3fs" (seconds %))) duration-ns))))
-      {:heal heal :targets targets :bridges (filter :stop (get by-target :bridge))})))
+    (doseq [[target cuts] (sort-by key (group-by :target windows))
+            :let [durations (sort (keep (fn [{:keys [start stop]}]
+                                          (when stop (- stop start))) cuts))
+                  requested (count cuts)
+                  confirmed (count durations)]]
+      (printf "partition %s: requested=%d confirmed=%d durations=[%s]\n"
+              target requested confirmed
+              (str/join " " (concat (map #(format "%.3fs" (seconds %)) durations)
+                                    (repeat (- requested confirmed) "unknown")))))))
 
-(defn report-history! [ops faults weights]
+(defn report-history! [ops faults]
   (let [clients (client-spans ops)
         nemesis (filter #(= :nemesis (:process %)) ops)]
     (when (some #{"pause"} faults) (report-pause! nemesis clients))
-    (when (some #{"partition"} faults) (report-partitions! nemesis clients weights))))
-
-(defn comparison-options! [run]
-  (diagnostic! "comparison-options.edn"
-    (fn []
-      (let [options (read-one (io/reader (io/file run "comparison-options.edn")) {})
-            weights (:partition-weights options)]
-        (when-not (and (map? weights) (seq weights) (every? keyword? (keys weights))
-                       (every? pos-int? (vals weights)))
-          (throw (ex-info "Missing partition weights" {})))
-        (println "comparison options:" (pr-str options))
-        options))))
-
-(defn report-progress! [run windows]
-  (diagnostic! "comparison evidence"
-    (fn []
-      (load-file (.getPath (io/file (.getParentFile (io/file *file*)) "ci-progress.clj")))
-      ((resolve 'vsr.ci-progress/report!) run windows))))
+    (when (some #{"partition"} faults) (report-partitions! nemesis clients))))
 
 (defn report-log! [run node]
   (let [path (str node "/server.log")]
@@ -249,11 +226,11 @@
             (printf "%s: %d view-change entries (untimed)\n" path (count changes))
             (doseq [line examples] (println (str "  " line)))))))))
 
-(let [[dir status faults observations :as args] *command-line-args*
+(let [[dir status faults :as args] *command-line-args*
       faults (when (and faults (not= "none" faults)) (str/split faults #"," -1))]
-  (when-not (and (<= 3 (count args) 4) (contains? verdicts status)
+  (when-not (and (= 3 (count args)) (contains? verdicts status)
                  (every? #{"partition" "pause"} faults))
-    (throw (ex-info "Usage: ci-report.clj STORE/LATEST 0|1|2 FAULTS|none [OBSERVATIONS]" {})))
+    (throw (ex-info "Usage: ci-report.clj STORE/LATEST 0|1|2 FAULTS|none" {})))
   (let [run (io/file dir)
         {:keys [valid? outcomes recovery]} (check-verdict! run status)]
     (printf "Jepsen status %s (:valid? %s)\n" status valid?)
@@ -262,24 +239,8 @@
                     (for [k [:ok :fail :info]
                           :let [n (get outcomes k)]]
                       (if (nat-int? n) n "unavailable"))))
-    (let [summary
-          (when (seq faults)
-            (println "recovery checker:" (if (map? recovery) (pr-str recovery) "unavailable"))
-            (let [trace? (and (some #{"partition"} faults) (= "1" (System/getenv "VSR_JEPSEN_PROGRESS_TRACE")))
-                  options (when trace? (comparison-options! run))
-                  ops (diagnostic! "history.edn" #(history (io/file run "history.edn")))
-                  windows (when ops (diagnostic! "history.edn" #(report-history! ops faults (:partition-weights options))))]
-              (when trace?
-                (when-not windows (println "partition windows: unknown (history unavailable)"))
-                (merge {:targets (or (:targets windows) {:unknown :no-partition-history})
-                        :weights (or (:partition-weights options) :unknown)
-                        :recovery (if (map? recovery)
-                                    (select-keys recovery [:valid? :ok :fail :info :incomplete])
-                                    :unknown)}
-                       (or (report-progress! run (assoc windows :partition-only? (= ["partition"] faults)))
-                           {:unknown :comparison-report-unavailable})))))]
-      (when observations
-        (diagnostic! observations
-          #(spit observations (str (pr-str (or summary {:unknown :not-requested})) "\n")))))
+    (when (seq faults)
+      (println "recovery checker:" (if (map? recovery) (pr-str recovery) "unavailable"))
+      (diagnostic! "history.edn" #(report-history! (history (io/file run "history.edn")) faults)))
     (doseq [node nodes]
       (report-log! run node))))

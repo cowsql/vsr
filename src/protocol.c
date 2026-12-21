@@ -1,35 +1,13 @@
-#include "config.h"
-
+#include "protocol.h"
 #include "checked.h"
 #include "checkpoint.h"
+#include "config.h"
 #include "epochs.h"
 #include "extension.h"
-#include "protocol.h"
 #include "transition.h"
-#ifdef VSR_JEPSEN_PROGRESS_TRACE
-#include "jepsen-trace.h"
-#endif
 
 #include <stdalign.h>
 #include <string.h>
-
-#ifdef VSR_JEPSEN_PROGRESS_TRACE
-_Thread_local struct vsr_jepsen_turn *vsr_jepsen_turn;
-
-static void trace_effective(const struct vsr *v, uint64_t before,
-                            uint64_t through)
-{
-    if (vsr_jepsen_turn != NULL && through > before) {
-        vsr_jepsen_record((struct vsr_jepsen_row){.kind = 'A',
-                                                  .epoch = v->status.epoch,
-                                                  .view = v->status.view,
-                                                  .from = v->status.primary,
-                                                  .state = v->status.state,
-                                                  .before = before,
-                                                  .number = through});
-    }
-}
-#endif
 
 /* No state here grows with the durable history. The store is the log and client
  * index; these arrays are bounded working sets and completion scoreboards. */
@@ -519,9 +497,6 @@ static void advance_transactions(struct vsr *v)
             p->stable_commit = t->committed;
         memset(t, 0, sizeof(*t));
     }
-#ifdef VSR_JEPSEN_PROGRESS_TRACE
-    trace_effective(v, v->status.committed, p->stable_commit);
-#endif
     v->status.committed = p->stable_commit;
     if (p->self != VSR_INDEX_NONE && v->status.state == VSR_STATE_NORMAL)
         p->peers[p->self].prepared = p->stable_end - 1;
@@ -1355,15 +1330,6 @@ static bool commit_poll(struct vsr *v)
     }
     if (chosen == p->desired_commit)
         return false;
-#ifdef VSR_JEPSEN_PROGRESS_TRACE
-    if (vsr_jepsen_turn != NULL) {
-        vsr_jepsen_record((struct vsr_jepsen_row){.kind = 'C',
-                                                  .epoch = v->status.epoch,
-                                                  .view = v->status.view,
-                                                  .before = p->desired_commit,
-                                                  .number = chosen});
-    }
-#endif
     p->desired_commit = chosen;
     p->hard_dirty = true;
     return true;
@@ -1781,9 +1747,6 @@ static void boot_complete(struct vsr *v, struct vsr_operation *op,
     p->start_move = true;
     p->log_begin = p->readable_begin = r->log_begin;
     p->log_end = p->written_end = p->stable_end = r->log_end;
-#ifdef VSR_JEPSEN_PROGRESS_TRACE
-    trace_effective(v, v->status.committed, r->hard.committed);
-#endif
     p->desired_commit = p->stable_commit = v->status.committed =
         r->hard.committed;
     p->last_normal_view = r->hard.last_normal_view;
@@ -2341,9 +2304,6 @@ void vsr_protocol_waiting(struct vsr *v)
         v->status.waiting = waiting;
         vsr_changed(v);
     }
-#ifdef VSR_JEPSEN_PROGRESS_TRACE
-    vsr_transition_jepsen_waiting(v);
-#endif
 }
 
 bool vsr_protocol_aside(const struct vsr *v)
