@@ -6,7 +6,8 @@
     server.exit    its exit status, once it has ended
     server.early   there if it had ended before its SIGTERM
 
-  beside its process ID in server.pid and, while it runs, its store in data/."
+  beside its process ID in server.pid and, while it runs, its store in data/.
+  The hosted comparison additionally keeps diagnostic progress.log here."
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.tools.logging :refer [info warn]]
@@ -16,7 +17,8 @@
                     [store :as store]]
             [vsr.kv.client :as kv-client]
             [vsr.kv.nodes :as nodes]
-            [vsr.kv.peer-sockets :as peer-sockets])
+            [vsr.kv.peer-sockets :as peer-sockets]
+            [vsr.kv.progress-clock :as progress-clock])
   (:import (java.io File IOException)
            (java.net Socket)))
 
@@ -68,6 +70,8 @@
     (.mkdir data)
     (c/exec :sh :-c supervise "sh" (.getParent data)
             "env" (for [[k v] kv-client/environment] (str k "=" v))
+            (str "VSR_JEPSEN_PROGRESS_TRACE="
+                 (if (progress-clock/requested? (:faults test)) "1" "0"))
             (:kv test) "serve" (inc (.indexOf ^java.util.List nodes/names node))
             (.getPath data) (nodes/client-address node)
             (map nodes/peer-address nodes/names))

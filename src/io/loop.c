@@ -2,6 +2,9 @@
 
 #include "io/engine.h"
 #include "io/errors.h"
+#ifdef VSR_JEPSEN_PROGRESS_TRACE
+#include "jepsen-trace.h"
+#endif
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -356,15 +359,20 @@ static void route_one(struct vsr_io_replica *replica, const struct vsr_op *op)
     struct vsr_io *io = replica->io;
 
     switch ((enum vsr_op_type)op->type) {
-    case VSR_OP_SEND:
+    case VSR_OP_SEND: {
         /* RETRY is decided at once and fed retry_ns later; OK completes
          * through the replica's completion ring
          * (decisions/send-queue-rules). */
-        if (vsr_io_links_send(io, replica->index, op->id, op->data, op->arg) ==
-            VSR_IO_RETRY) {
+        int rc =
+            vsr_io_links_send(io, replica->index, op->id, op->data, op->arg);
+#ifdef VSR_JEPSEN_PROGRESS_TRACE
+        vsr_jepsen_message(rc == VSR_IO_OK ? 'Q' : 'X', op->data, op->arg);
+#endif
+        if (rc == VSR_IO_RETRY) {
             complete_now(replica, op->id, VSR_IO_RETRY);
         }
         return;
+    }
     case VSR_OP_LOAD:
         route_load(replica, op);
         return;

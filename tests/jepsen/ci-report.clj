@@ -131,18 +131,21 @@
 
         start (incomplete-window! fault start)))))
 
-(defn report-history! [run faults]
-  (diagnostic! "history.edn"
+(defn report-history! [ops faults]
+  (let [clients (client-spans ops)
+        ;; On the single nemesis worker both invocation and completion are
+        ;; usually :info, and no new invocation comes before a completion.
+        nemesis (for [[inv done] (partition-all 2 (filter #(= :nemesis (:process %)) ops))]
+                  [inv (when (and (= (:f inv) (:f done)) (<= (:time inv) (:time done)))
+                         done)])]
+    (doseq [fault faults]
+      (report-fault! fault nemesis clients))))
+
+(defn report-progress! [run ops]
+  (diagnostic! "comparison evidence"
     (fn []
-      (let [ops (history (io/file run "history.edn"))
-            clients (client-spans ops)
-            ;; On the single nemesis worker both invocation and completion are
-            ;; usually :info, and no new invocation comes before a completion.
-            nemesis (for [[inv done] (partition-all 2 (filter #(= :nemesis (:process %)) ops))]
-                      [inv (when (and (= (:f inv) (:f done)) (<= (:time inv) (:time done)))
-                             done)])]
-        (doseq [fault faults]
-          (report-fault! fault nemesis clients))))))
+      (load-file (.getPath (io/file (.getParentFile (io/file *file*)) "ci-progress.clj")))
+      ((resolve 'vsr.ci-progress/report!) run ops))))
 
 (defn report-log! [run node]
   (let [path (str node "/server.log")]
@@ -168,6 +171,9 @@
                           :let [n (get outcomes k)]]
                       (if (nat-int? n) n "unavailable"))))
     (when (seq faults)
-      (report-history! run faults))
+      (let [ops (diagnostic! "history.edn" #(history (io/file run "history.edn")))]
+        (when ops (diagnostic! "history.edn" #(report-history! ops faults)))
+        (when (and (some #{"partition"} faults) (= "1" (System/getenv "VSR_JEPSEN_PROGRESS_TRACE")))
+          (report-progress! run ops))))
     (doseq [node nodes]
       (report-log! run node))))
