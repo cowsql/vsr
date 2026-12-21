@@ -247,11 +247,15 @@ part of it (decisions/examples-outside-make-check).
 - Under faults, Jepsen cuts peer traffic at the receiving server (never client
   traffic), pauses server processes, or does both. It neither kills nor restarts
   a server. Operations may fail or have unknown outcomes; Elle still checks the
-  whole history. When timed faults end, Jepsen heals the cuts and resumes the
-  servers. From the last completion of that cleanup, the group has a settling
-  period. Every transaction *invoked* from its end onward must succeed, and a
-  separate minimum count prevents an idle group from passing. Written histories
-  pin these checks independently of the live group.
+  whole history. After the timed phase drains, the final generator heals the
+  cuts and resumes the servers for the faults that were enabled. The checker
+  requires each final repair's successful completion, not a timed repair or
+  the invocation. Every transaction *invoked* at or after the latest final
+  completion plus settling time must succeed, and a separate minimum count
+  prevents an idle group from passing. Written histories and fixtures using
+  the Jepsen interpreter with stand-in clients and node effects pin these
+  checks independently of the live group. The [Jepsen guide](../../tests/jepsen/README.md)
+  lists the history markers and describes the live checks.
 
 ### What each layer proves
 

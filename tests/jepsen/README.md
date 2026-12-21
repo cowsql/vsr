@@ -3,33 +3,39 @@
 A [Jepsen](https://jepsen.io) test of the service in
 [examples/](../../examples/README.md). It starts three `kv serve` processes,
 each on a node of its own, sends them transactions from ten `kv client`
-processes, and checks that the history is strictly serializable. It injects no
-faults.
+processes, and checks that the history is strictly serializable. By default it
+injects no faults; it can also partition or pause servers and check that the
+group answers again after cleanup.
 
 | File | Holds |
 | --- | --- |
 | `cluster` | a script that makes the nodes, and runs a command among them |
 | `project.clj` | the versions of Clojure and Jepsen |
-| `src/vsr/kv.clj` | the options, the load and the test |
-| `src/vsr/kv/nodes.clj` | the nodes' addresses, and how Jepsen runs a command on one |
-| `src/vsr/kv/db.clj` | the servers: start, stop, and what is kept of them |
+| `src/vsr/kv.clj` | the options, load and fault generators |
+| `src/vsr/kv/nodes.clj` | the nodes' addresses, remote commands and packet filter |
+| `src/vsr/kv/db.clj` | server start, pause, resume, shutdown and logs |
 | `src/vsr/kv/client.clj` | a client: a transaction as a line, and its answer |
 | `src/vsr/kv/checker.clj` | what makes a run valid |
-| `test/` | tests of the check and of the client's text |
+| `test/` | tests of the checker, generators, client text and node controls |
+| `run-ci`, `ci-report.clj`, `run-ci-test` | the CI runner, its report and its status-boundary tests |
 
 ## Run it
 
 It needs Java 21 or later, [Leiningen](https://leiningen.org) and Graphviz,
-whose `dot` Elle calls when it has a cycle to draw. First build the service as
-[examples/README.md](../../examples/README.md) says. Then, in this directory:
+whose `dot` Elle calls when it has a cycle to draw. For partitions, `nft` (the
+`nftables` package on Debian and Ubuntu) must work inside the node namespaces.
+The [namespace requirements](#when-it-needs-sudo) apply to all runs. First build
+the service as [examples/README.md](../../examples/README.md) says. Then, in
+this directory:
 
 ```sh
 lein test
 ```
 
-This checks the checker, and needs neither the service nor the nodes: it gets
-written histories and ends of servers, one good run and others with one defect
-each, which it must refuse. The first time, Leiningen downloads Jepsen.
+This needs neither the service nor the nodes. It checks written histories and
+server records, exercises the real Jepsen interpreter and fault packages with
+stand-in clients and node effects, and checks client text and the commands for
+signals and packet filtering. The first time, Leiningen downloads Jepsen.
 
 ```sh
 classpath=$(lein classpath)
@@ -38,19 +44,31 @@ classpath=$(lein classpath)
   clojure.main -m vsr.kv test --kv ../../build/asan/examples/kv
 ```
 
-This is one run, about a minute with the default options. Where `cluster` needs
+This is one fault-free run. For both faults, append `--nemesis partition,pause`;
+add `--time-limit 60` to use CI's fault-phase length. Where `cluster` needs
 `sudo`, put it before `./cluster`. Leiningen stays outside, since nothing in
 there reaches the internet, and root has another home without your packages.
+Use `--help` for the CLI's option summary.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `--kv PATH` | none, required | the program |
-| `--time-limit N` | 30 | seconds of load |
-| `--rate N` | 200 | transactions a second, at most, over all clients |
-| `--min-ok N` | 1000 | fewer `:ok` transactions than this fail the run |
+| `--time-limit N` | 30 | seconds of load before final cleanup, if any |
+| `--rate N` | 200 | target mean transactions per second across all workers, not a hard cap |
+| `--min-ok N` | 1000 | minimum `:ok` transactions over the entire run |
+| `--nemesis FAULTS` | omitted (no faults) | `partition`, `pause` or both, comma-separated |
+| `--nemesis-interval N` | 10 | mean seconds between operations per selected fault package |
+| `--settle N` | 15 | seconds to settle under load after final cleanup |
+| `--recovery N` | 10 | seconds of recovery load after settling |
+| `--min-recovery-ok N` | 500 | minimum `:ok` transactions invoked after settling |
 
-The log of a server is full after some 60,000 transactions, which ends it: keep
-the rate times the seconds below that.
+Without faults there is no cleanup phase, settling period or recovery check.
+Keep the load below the service's log budget of roughly 64,500 transaction
+slots. At 200 transactions per second, CI's 60 s fault phase plus 25 s after
+cleanup aims for about 17,000 transactions. Each replacement `kv client`
+counts toward the group's 4096-client limit. With ten workers and a 5 s
+`info timeout`, an 85 s run starts at most a few hundred clients from these
+timeouts, even if they recur throughout the run.
 
 | Exit status | Meaning |
 | --- | --- |
@@ -78,19 +96,67 @@ again.
   operations, each an append of a new integer to a key's list or a read of one,
   with at most 32 appends to a key.
 - **Servers.** Each starts in a new, empty directory, and the load begins when
-  all three listen and a client has an answer. After the load, or when the run
-  fails, they get SIGTERM and 30 seconds to end.
-- **Clients.** `ok`, `fail` and `info` of `kv client` become the operation's
-  type. So does its reason, as `:error`. A client that ends or says nothing for
-  10 seconds is an `:info`, and a new process takes its place.
+  all three listen and the group answers startup transactions. After the load,
+  or when the run fails, shutdown sends SIGCONT before SIGTERM so a paused
+  server can exit normally. SIGKILL is the fallback after 30 seconds.
+- **Clients.** `ok`, `fail` and `info` from `kv client` become the operation's
+  type; a reason is recorded as `:error`. The C client reports `info timeout`
+  after 5 seconds without an answer. A client that ends without an answer or
+  is silent for 10 seconds also produces `:info`. Jepsen replaces the process
+  after `:info`.
 
-A run is valid when all three parts of the check are:
+### Faults and final cleanup
+
+Jepsen 0.3.16's combined packages start and repair the selected faults while
+load continues:
+
+- **Partition.** `:one` cuts both directions between one server and each of
+  the other two, which can still reach each other. In the UDP probe, isolating
+  `n3` cut `n1` ↔ `n3` and `n2` ↔ `n3`. With `:majorities-ring`, the three
+  directed cuts form a cycle, for example `n1` → `n2`, `n2` → `n3`,
+  `n3` → `n1`; the reverse links remain open. Node assignments can vary.
+  The filter drops packets from selected peer IPv4 addresses in the receiving
+  server's namespace. Traffic to and from the outer client at `10.77.0.254`
+  is never filtered by this Net. Packet shaping isn't supported.
+- **Pause.** `:one` stops one server; `:all` stops all three. The DB sends
+  SIGSTOP to each selected PID in `server.pid`, and SIGCONT to resume it.
+  A pause does not stop the clients or restart a server.
+
+To observe the cuts without starting the service, run the UDP probe using
+Python 3 and the same namespace and `nft` setup:
+
+```sh
+./cluster "$(command -v java)" -Djava.awt.headless=true -cp "$(lein classpath)" \
+  clojure.main -m vsr.kv.nodes-test
+```
+
+When `--time-limit` expires, the timed phase drains. Jepsen runs the final
+repairs before continuing the same append stream under load for
+`--settle + --recovery` seconds. In the history, the final operations have
+aliases distinct from timed repairs: `:final-stop-partition` completes with
+`:network-healed` and `:final-resume` with a map marking every node `:resumed`.
+Both invocations and completions use `:nemesis` as process and `:info` as type;
+only successful final completions count.
+
+### The verdict
+
+All applicable parts must accept the run:
 
 | Part | Valid when |
 | --- | --- |
-| `:elle` | the history is strictly serializable |
-| `:outcomes` | no operation is `:fail` or `:info`, and at least `--min-ok` are `:ok` |
+| `:elle` | the entire history is strictly serializable, including under faults |
+| `:outcomes` | at least `--min-ok` transactions are `:ok` over the entire run; without faults, none are `:fail` or `:info` |
 | `:servers` | every server ran until its SIGTERM and then exited 0, and no server or client wrote a sanitizer's report |
+| `:recovery` (fault runs only) | every enabled fault has a successful final repair in the history; every transaction invoked at or after the latest such completion plus `--settle` completes `:ok`, and at least `--min-recovery-ok` do so |
+
+Recovery uses invocation time: an earlier transaction completing after the
+cutoff doesn't count toward this check. A missing completion for a selected
+transaction fails it. This is a quorum liveness check, not a check that each
+replica is reachable, running or caught up. One server still cut off or stopped
+can leave two answering, so that is not a negative control for recovery. A
+refusal after a completed cleanup shows that clients did not recover within
+the test's window; it does not identify whether the fault is in the test
+setup, the transport or the service.
 
 ## What a run leaves
 
@@ -201,17 +267,24 @@ COMMAND.
 
 ## In CI
 
-The job in `.github/workflows/jepsen.yml` runs every night, by hand, and on pull
-requests that change `examples/`, `tests/jepsen/` or the workflow. On GitHub's
-runner it:
+Both Jepsen workflows run nightly and can be started by hand. On pull
+requests, `jepsen.yml` ignores `**.md` and `docs/**`; `jepsen-faults.yml`
+selects `examples/**`, `tests/jepsen/**` and `.github/workflows/jepsen*.yml`.
+A library-only change runs the fault-free plan; a change only to this README
+runs the fault plan, not the fault-free plan.
 
-1. checks `cluster`: the exit statuses, the connections and that nothing is left.
-   One step finds out whether the runner needs `sudo`, and the steps after it
-   run the script with `$CLUSTER`;
-2. builds the service with ASan and UBSan, and tries it with
-   `examples/kv-loopback`;
-3. runs `lein test`, with Leiningen at a pinned version;
-4. runs the test three times with the default options.
+| Workflow | Runs, in order | Time limit per run | Artifact |
+| --- | --- | --- | --- |
+| `jepsen.yml` | three strict runs without `--nemesis` | 30 s of load | `jepsen-store` |
+| `jepsen-faults.yml` | `partition`, `pause`, `partition,pause` | 60 s before cleanup; other options use defaults | `jepsen-faults-store` |
 
-The run's artifact `jepsen-store` is an archive of `store/`, also when the job
-fails.
+Both call `jepsen-job.yml` with the run list, time limit and artifact name. Each
+20-minute job checks `cluster` (including whether it needs `sudo`, connectivity,
+exit statuses and cleanup), builds with ASan and UBSan, runs `examples/kv-loopback`
+(a skip fails the job), and runs `lein test` with pinned Leiningen and the
+`run-ci-test` status fixtures. The report in the run step logs each run's
+counts, fault windows, slow or unsuccessful client operations and server log
+excerpts. For fault evidence, look for a view change or affected operations
+during a partition, and a client stall during a pause; a scheduled event alone
+doesn't show an effect. The job attempts to archive `store/` even on failure,
+with each invocation kept in its own directory inside the archive.

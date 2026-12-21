@@ -22,7 +22,7 @@ Work that does both needs both.
 | --- | --- |
 | `include/` | the public headers: `vsr.h` (core), `vsr-io.h` (io_uring host), `vsr-sim.h` (simulation), `vsr-client.h` (client) |
 | `src/` | the core; `src/io/`, `src/sim/` and `src/client/` hold the other parts |
-| `tests/` | `unit/`, `integration/`, `regression/`, `fuzzy/`, `benchmark/`, runnable walkthroughs of the core in `walkthroughs/`, shared harnesses in `lib/`, and `jepsen/`, a Jepsen test of `examples/kv` that only its own CI job runs |
+| `tests/` | `unit/`, `integration/`, `regression/`, `fuzzy/`, `benchmark/`, runnable walkthroughs of the core in `walkthroughs/`, shared harnesses in `lib/`, and `jepsen/`, a Jepsen test of `examples/kv` run in separate CI jobs, not by `make check` |
 | `examples/` | real-world applications of the public API, which `make check` doesn't build: a key-value service, `examples/kv` |
 | `docs/design/` | the internal design, its decisions and its open problems |
 | `docs/protocol.md`, `docs/vsr-api.md` | the public contract, with the headers |

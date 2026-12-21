@@ -102,7 +102,7 @@
     :default 30
     :parse-fn parse-long
     :validate [(fnil pos? 0) "Must be a positive integer"]]
-   [nil "--rate N" "Transactions a second, at most, over all clients"
+   [nil "--rate N" "Target mean transactions per second over all clients"
     :default 200
     :parse-fn parse-long
     :validate [(fnil pos? 0) "Must be a positive integer"]]

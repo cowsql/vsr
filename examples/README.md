@@ -3,9 +3,12 @@
 Real-world examples of the public API: programs to read before you write your
 own, and to run. There is one, a replicated key-value service.
 
-`make` and `make check` don't build them, and neither does `ci.yml`. Each is
-built by its name, which `.github/workflows/jepsen.yml` does every night and on
-pull requests that change this directory.
+`make` and `make check` don't build the example, and neither does `ci.yml`.
+Build it by name with `make examples/kv`. The separate [Jepsen
+jobs](../docs/development.md#continuous-integration) build and test it:
+`jepsen.yml` runs without faults on all but docs-only pull requests, and
+`jepsen-faults.yml` runs with faults on pull requests that touch this directory,
+`tests/jepsen/` or a Jepsen workflow. Both also run nightly and by hand.
 
 ## A key-value service
 
