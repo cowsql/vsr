@@ -6,7 +6,8 @@
     server.exit    its exit status, once it has ended
     server.early   there if it had ended before its SIGTERM
 
-  beside its process ID in server.pid and, while it runs, its store in data/."
+  beside its process ID in server.pid and, while it runs, its store in data/.
+  The hosted comparison additionally keeps diagnostic progress.log here."
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.tools.logging :refer [info warn]]
@@ -15,7 +16,9 @@
                     [db :as db]
                     [store :as store]]
             [vsr.kv.client :as kv-client]
-            [vsr.kv.nodes :as nodes])
+            [vsr.kv.nodes :as nodes]
+            [vsr.kv.peer-sockets :as peer-sockets]
+            [vsr.kv.progress-clock :as progress-clock])
   (:import (java.io File IOException)
            (java.net Socket)))
 
@@ -67,6 +70,8 @@
     (.mkdir data)
     (c/exec :sh :-c supervise "sh" (.getParent data)
             "env" (for [[k v] kv-client/environment] (str k "=" v))
+            (str "VSR_JEPSEN_PROGRESS_TRACE="
+                 (if (progress-clock/requested? (:faults test)) "1" "0"))
             (:kv test) "serve" (inc (.indexOf ^java.util.List nodes/names node))
             (.getPath data) (nodes/client-address node)
             (map nodes/peer-address nodes/names))
@@ -149,16 +154,38 @@
       ; It is large, and nothing starts from it again.
       (c/exec :rm :-rf (.getPath data)))))
 
-(defrecord Servers []
+(defn- start-sampler! [samplers test node]
+  (when (seq (:faults test))
+    (try
+      (swap! samplers assoc node (peer-sockets/start! node (file test node "peer-sockets.log")))
+      (catch Exception e
+        (warn e "Unable to start peer socket sampling for" node)))))
+
+(defn- stop-sampler! [samplers node]
+  (let [[before _] (swap-vals! samplers dissoc node)]
+    (when-let [sampler (get before node)]
+      (try
+        (peer-sockets/stop! sampler)
+        (catch Exception e
+          (warn e "Unable to join peer socket sampler for" node))))))
+
+(defrecord Servers [samplers]
   db/DB
   (setup! [_ test node]
-    (start! test node)
-    (await-group! test node))
+    (start-sampler! samplers test node)
+    (try
+      (start! test node)
+      (await-group! test node)
+      (catch Throwable t
+        (stop-sampler! samplers node)
+        (throw t))))
 
   ; Jepsen comes here first of all, with no server yet, and again when the load
-  ; is over or anything has thrown.
+  ; is over or anything has thrown. Diagnostics never delay the server signals.
   (teardown! [_ test node]
-    (stop! test node))
+    (try
+      (stop! test node)
+      (finally (stop-sampler! samplers node))))
 
   db/Pause
   (pause! [_ test node]
@@ -168,3 +195,6 @@
   (resume! [_ test node]
     (signal-server! test node "CONT")
     :resumed))
+
+(defn servers []
+  (->Servers (atom {})))

@@ -14,10 +14,12 @@ group answers again after cleanup.
 | `src/vsr/kv.clj` | the options, load and fault generators |
 | `src/vsr/kv/nodes.clj` | the nodes' addresses, remote commands and packet filter |
 | `src/vsr/kv/db.clj` | server start, pause, resume, shutdown and logs |
+| `src/vsr/kv/peer_sockets.clj` | passive TCP snapshots in fault runs |
 | `src/vsr/kv/client.clj` | a client: a transaction as a line, and its answer |
 | `src/vsr/kv/checker.clj` | what makes a run valid |
 | `test/` | tests of the checker, generators, client text and node controls |
-| `run-ci`, `ci-report.clj`, `run-ci-test` | the CI runner, its report and its status-boundary tests |
+| `run-ci`, `ci-report.clj`, `run-ci-test` | the CI runner, its report and its status and diagnostic fixtures |
+| `ci-progress.clj`, `src/vsr/kv/progress_clock.clj`, `progress-fixture.c` | temporary hosted comparison report, calibration and writer fixture |
 
 ## Run it
 
@@ -35,7 +37,8 @@ lein test
 This needs neither the service nor the nodes. It checks written histories and
 server records, exercises the real Jepsen interpreter and fault packages with
 stand-in clients and node effects, and checks client text and the commands for
-signals and packet filtering. The first time, Leiningen downloads Jepsen.
+signals and packet filtering. The socket fixtures use `ss` from iproute2 over
+loopback. The first time, Leiningen downloads Jepsen.
 
 ```sh
 classpath=$(lein classpath)
@@ -110,11 +113,18 @@ again.
 Jepsen 0.3.16's combined packages start and repair the selected faults while
 load continues:
 
-- **Partition.** `:one` cuts both directions between one server and each of
-  the other two, which can still reach each other. In the UDP probe, isolating
-  `n3` cut `n1` ↔ `n3` and `n2` ↔ `n3`. With `:majorities-ring`, the three
-  directed cuts form a cycle, for example `n1` → `n2`, `n2` → `n3`,
-  `n3` → `n1`; the reverse links remain open. Node assignments can vary.
+- **Partition.** Each partition start chooses `:one`, `:majorities-ring`, or
+  `:bridge` with probability 1/3 each, whether or not pauses are enabled.
+  - `:one` cuts both directions between one server and each of the other two,
+    which can still reach each other.
+  - `:majorities-ring` cuts one direction of every pair, for example
+    `n1` → `n2`, `n2` → `n3`, `n3` → `n1`. The reverse links remain open,
+    but TCP needs both directions, so no peer connection can communicate
+    bidirectionally.
+  - `:bridge` cuts just one pair of servers in both directions. Each pair is
+    equally likely. The third server can still communicate with both ends
+    over separate TCP connections.
+
   The filter drops packets from selected peer IPv4 addresses in the receiving
   server's namespace. Traffic to and from the outer client at `10.77.0.254`
   is never filtered by this Net. Packet shaping isn't supported.
@@ -122,8 +132,10 @@ load continues:
   SIGSTOP to each selected PID in `server.pid`, and SIGCONT to resume it.
   A pause does not stop the clients or restart a server.
 
-To observe the cuts without starting the service, run the UDP probe using
-Python 3 and the same namespace and `nft` setup:
+`lein test` checks the bridge's firewall commands without a live network.
+To observe the `:one` and `:majorities-ring` cuts without starting the
+service, run the UDP probe using Python 3 and the same namespace and `nft`
+setup:
 
 ```sh
 ./cluster "$(command -v java)" -Djava.awt.headless=true -cp "$(lein classpath)" \
@@ -169,6 +181,9 @@ setup, the transport or the service.
 | `jepsen.log` | what the run printed |
 | `elle/` | the anomalies that Elle found, if any |
 | `n1/`, `n2/`, `n3/` | each server's stderr, `server.log`, and exit status, `server.exit` |
+| `n*/peer-sockets.log` | timestamped peer TCP snapshots (fault runs only) |
+| `n*/progress.log`, `progress-clock.edn` | temporary commit and view delivery observations with clock calibration (hosted comparison only) |
+| `comparison-options.edn` | actual workload options and the shared chooser's target weights (hosted comparison only) |
 | `clients/` | the stderr of each `kv client` |
 
 `server.early` in a node's directory says that the server had ended before its
@@ -176,6 +191,101 @@ SIGTERM. The servers' own stores are removed. After a run with `sudo`, `store/`
 belongs to root.
 
 No run can be repeated exactly: the order of things is the kernel's.
+
+### Read peer socket samples
+
+On each node of a fault run, read-only `ss` samples start during server setup
+and repeat about once a second through the final repairs and recovery. Each
+sample looks for connected IPv4 TCP sockets from the local node's address to
+another server's address, with port 7000 at either end. Neither listeners nor
+outer client connections count. The raw rows keep the state, queues, endpoint
+addresses, socket inode and cookie (`ino:`, `sk:`), and any timer, backoff,
+unacknowledged segment count (`unacked:`) and last receive age (`lastrcv:`)
+that the kernel and `ss` report.
+
+Read each row as local endpoint followed by remote endpoint. Local port 7000
+is the accepted side; remote port 7000 is the dialed side. Match the reversed
+endpoint pair in the other node's log at about the same time. Track the
+cookie on each node across samples to avoid combining observations from
+separate socket lifetimes; cookies are not a cross-node connection ID.
+
+`begin` and `end` bracket the command in wall-clock epoch milliseconds.
+Convert the GMT timestamp of `Relative time begins now` in `jepsen.log` to
+epoch milliseconds and subtract it from each bound. Multiply by 1,000,000 to
+compare with `:time` in `history.edn`. Do not use the store directory's time.
+For a final partition heal, use the successful `:final-stop-partition`
+completion with value `:network-healed`, not its invocation. This alignment
+is approximate: the log has millisecond precision, the anchor is logged just
+after the history clock starts, and wall-clock adjustments can shift the
+comparison. A bracket that straddles the heal cannot place its rows on either
+side of it.
+
+An empty sample ending `status=ok` saw no matching sockets. A failed launch
+(`error`), nonzero exit (`exit-N`), or `timeout` keeps any output and diagnostics
+collected so far. Neither an unsuccessful nor a missing sample is evidence of
+inactivity. Snapshots are not a packet trace: missing rows or fields, or an
+unchanged counter across samples, cannot establish whether a particular
+message was delivered or why the group stalled. Samples do not contribute to
+the verdict.
+
+### Read the hosted comparison traces
+
+The reusable `jepsen-job.yml` input `progress-traces: true` configures
+`--enable-jepsen-progress-trace` and requests `VSR_JEPSEN_PROGRESS_TRACE=1`
+only for plan lines containing `partition`. Use the same switch in both
+cohorts. Ordinary jobs and the loopback smoke test do not trace. The traces
+are diagnostic; the same history and checker decide the run.
+
+In `n*/progress.log`, a `turn` frames the counted rows with inclusive Linux
+`CLOCK_MONOTONIC` nanoseconds from before dispatch to after the iteration.
+Use the interval, not a row's position within it, to compare different
+nodes. Within one node, row order is observation order. `C epoch view old
+through` records the primary choosing a quorum-prepared prefix; `A epoch
+view primary state old through` records that node's effective committed
+prefix. Neither identifies a client completion. `Q` and `X` are local queue
+admission and refusal; `R` is a peer MESSAGE decoded and queued to the core,
+not the core voting or adopting the view. Their fields are kind, message
+(`call`, `vote`, `new`), epoch, view, source, destination, op, nonce
+(incarnation hi/lo and counter), offer revision (incarnation hi/lo and
+sequence), last normal view, committed op and log beginning. Absent body
+fields are zero. Compatible queue and decode identities cannot match an
+individual retry or establish when bytes went on the wire.
+
+`progress-clock.edn` records Jepsen's actual `System/nanoTime` history origin
+on the shared Linux host (where HotSpot uses `CLOCK_MONOTONIC`). Subtract it
+from both ends of a turn; the CI report rounds bounds outwards to microseconds.
+The begin and end anchors also bracket the epoch-ms clock of the socket
+sampler. Socket bounds allow for millisecond truncation and the anchor widths.
+Their alignment assumes no intervening wall-clock step: discordant anchors
+are not aligned, and agreeing ones cannot rule out a step that reversed.
+The commit calculation does not use wall time.
+
+For this fresh, fixed epoch-zero group, the frontier at a boundary is the
+largest prefix chosen by a quorum before that boundary. Repeating an earlier
+choice, advancing a backup to that prefix, and client replies do not move it.
+After final heal **completion**, the report identifies the first choice above
+the frontier and shows when nodes make it effective, or reports the minimum
+coverage end or ambiguity. For each confirmed bridge, it reports the group's
+frontier at the start and just before repair invocation. A turn that straddles
+a boundary can make the frontier unknown. A missing trace, bad or missing
+footer, counted loss, unreadable row or uncertified clock is not silence. The
+writer keeps at most 1,024 observations per turn and 262,144 rows per node;
+interrupted files can also be missing rows whose count is unknown.
+
+Each target's log line gives the number of requested cuts in the history and
+an unordered list of active durations, including `unknown` entries. A duration
+covers the fully installed cut, from successful start completion to confirmed
+repair's invocation, not the time spent applying or removing rules. If a repair
+is not confirmed, later additive starts cannot establish a separate active
+interval until a repair is confirmed. Duration lines round to milliseconds;
+`history.edn` has the nanosecond timestamps.
+
+For runs with a verified checker receipt, the CI log gives trace coverage and
+loss, new choices and effective progress, queued and decoded view traffic by
+direction, and socket sample coverage, on-timer/backoff and receive counters
+by endpoint orientation and socket identity. The store archive retains the
+raw observations; summary counts and absent receives alone do not prove a
+network cause.
 
 ## The nodes
 
@@ -277,19 +387,29 @@ runs the fault plan, not the fault-free plan.
 | --- | --- | --- | --- |
 | `jepsen.yml` | three strict runs without `--nemesis` | 30 s of load | `jepsen-store` |
 | `jepsen-faults.yml` | `partition` (marked), `pause`, `partition,pause` | 60 s before cleanup; other options use defaults | `jepsen-faults-store` |
+| `jepsen-faults.yml` (PR only, temporary baseline) | two batches of five random `partition` trials (marked) | 60 s before cleanup; other options use defaults | `jepsen-partition-baseline-{1,2}-ATTEMPT` |
 
-Both call `jepsen-job.yml` with the run list, time limit and artifact name. Each
+Both workflows call `jepsen-job.yml` with the run list, time limit and artifact name. Each
 20-minute job checks `cluster` (including whether it needs `sudo`, connectivity,
-exit statuses and cleanup), builds with ASan and UBSan, runs `examples/kv-loopback`
+exit statuses and cleanup), prepares the ASan/UBSan build, runs `examples/kv-loopback`
 (a skip fails the job), and runs `lein test` with pinned Leiningen and the
-`run-ci-test` status fixtures. The report in the run step logs each run's
+`run-ci-test` status and diagnostic fixtures. The report in the run step logs each run's
 counts, fault windows, slow or unsuccessful client operations and server log
 excerpts. For fault evidence, look for a view change or affected operations
 during a partition, and a client stall during a pause; a scheduled event alone
 doesn't show an effect. The job attempts to archive `store/` even on failure,
 with each invocation kept in its own directory inside the archive.
 
-Only the partition-only run is marked for
+Only partition-only runs are marked for
 [open/jepsen-partition-recovery](../../docs/design/open/jepsen-partition-recovery.md).
 The checker is unchanged. The job summary records a marked pass or checker
-refusal; setup, startup and cluster errors still fail the job.
+refusal; setup, startup, cluster and missing or contradictory checker receipts
+still fail the job.
+
+The first baseline batch publishes the traced `kv` binary for the second batch
+to run byte-for-byte. In each batch's **Run Jepsen plan** log, the identity line
+links each run to its archive. For a complete receipt, open
+`store/ci.*/TRIAL/` in that archive: `identity` records the commit, binary digest,
+batch, trial and CI IDs, `verdict` is the JVM exit status, and `report.log` has
+the same diagnostics as the CI log. `store/latest/` under the trial has the
+checker results, comparison options, history, and raw observations.

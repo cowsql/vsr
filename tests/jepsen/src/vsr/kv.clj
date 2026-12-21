@@ -12,13 +12,15 @@
                     [generator :as gen]
                     [history :as h]
                     [nemesis :as nemesis]
+                    [random :as random]
                     [tests :as tests]]
             [jepsen.nemesis.combined :as combined]
             [jepsen.tests.cycle.append :as append]
             [vsr.kv [checker :as checker]
                     [client :as client]
                     [db :as db]
-                    [nodes :as nodes]])
+                    [nodes :as nodes]
+                    [progress-clock :as progress-clock]])
   (:gen-class))
 
 (defn- transactions
@@ -43,13 +45,32 @@
                      gen)
                    #(first @cursor))))
 
+(defn- with-bridge
+  "Jepsen 0.3.16 provides a bridge grudge but not a :bridge partition spec."
+  [partitioner]
+  (reify
+    nemesis/Reflection
+    (fs [_] (nemesis/fs partitioner))
+
+    nemesis/Nemesis
+    (setup! [_ test] (with-bridge (nemesis/setup! partitioner test)))
+    (invoke! [_ test {:keys [f value] :as op}]
+      (nemesis/invoke! partitioner test
+        (if (and (= :start-partition f) (= :bridge value))
+          (assoc op :value (nemesis/bridge (random/shuffle (:nodes test))))
+          op)))
+    (teardown! [_ test] (nemesis/teardown! partitioner test))))
+
+(def ^:private partition-targets [:one :majorities-ring :bridge])
+
 (defn- fault-package [db faults interval]
   (let [options {:db db, :faults faults, :interval interval
-                 :partition {:targets [:one :majorities-ring]}
+                 :partition {:targets partition-targets}
                  :pause     {:targets [:one :all]}}
         ; Disabled packages must not set up their controls (e.g. shaping).
         packages (cond-> []
-                   (faults :partition) (conj (combined/partition-package options))
+                   (faults :partition) (conj (update (combined/partition-package options)
+                                                      :nemesis with-bridge))
                    (faults :pause)     (conj (combined/db-package options)))
         {:keys [nemesis] :as package} (combined/compose-packages packages)
         fs (remove #{:start :kill} (nemesis/fs nemesis))
@@ -74,7 +95,7 @@
 (defn kv-test
   "Jepsen's test map, from the options of the command line."
   [{:keys [faults nemesis-interval rate time-limit] :as options}]
-  (let [db (db/->Servers)
+  (let [db (db/servers)
         package (when (seq faults) (fault-package db faults nemesis-interval))]
     (merge tests/noop-test
            options
@@ -88,7 +109,9 @@
             ; Two lines for each operation, which history.txt has too.
             :logging     {:overrides {"jepsen.print" :warn}}}
            (if package
-             {:net nodes/net, :nemesis (:nemesis package)
+             {:net nodes/net
+              :nemesis (cond-> (:nemesis package)
+                         (progress-clock/requested? faults) (progress-clock/observe partition-targets))
               :generator (fault-load options package)}
              {:generator (gen/time-limit time-limit (load-generator rate (transactions)))}))))
 

@@ -14,13 +14,15 @@ if [ "$#" -eq 1 ]; then
 else
     FIXTURE_CLASSPATH=$(cd "$src" && lein classpath)
 fi
-export REAL_JAVA FIXTURE_CLASSPATH
+PROGRESS_FIXTURE=${PROGRESS_FIXTURE:-$src/../../build/tests/jepsen/progress-fixture}
+export REAL_JAVA FIXTURE_CLASSPATH PROGRESS_FIXTURE
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 repo=$work/repo
 mkdir -p "$repo/tests/jepsen" "$repo/docs/design/open" "$work/bin"
 cp "$src/ci-report.clj" "$repo/tests/jepsen/"
+cp "$src/ci-progress.clj" "$repo/tests/jepsen/"
 record=example-problem
 touch "$repo/docs/design/open/$record.md"
 cd "$repo"
@@ -38,7 +40,7 @@ case $* in
     *' clojure.main -m vsr.kv test '*) ;;
     *) exec "$REAL_JAVA" "$@" ;;
 esac
-printf '%s\n' "$*" >>"$CALLS"
+printf '%s trace=%s\n' "$*" "${VSR_JEPSEN_PROGRESS_TRACE:-off}" >>"$CALLS"
 case ${INNER:-0} in
     missing) exit 127 ;;
     startup) exit 255 ;;
@@ -53,16 +55,34 @@ case ${INNER:-0} in
 esac
 mkdir -p store/kv/run
 ln -s kv/run store/latest
-printf '{:valid? %s :outcomes {:ok 1200 :fail 3 :info 2}}\n' "$valid" >store/latest/results.edn
+printf '{:valid? %s :outcomes {:ok 1200 :fail 3 :info 2} :recovery {:valid? %s :ok 0 :info 20}}\n' "$valid" "$valid" >store/latest/results.edn
 if [ "${EVIDENCE:-}" ]; then
     cat >store/latest/history.edn <<'HISTORY'
-#jepsen.history.Op{:process :nemesis :type :info :f :start-partition :time 1000000000}
-#jepsen.history.Op{:process :nemesis :type :info :f :start-partition :time 1100000000}
+#jepsen.history.Op{:process :nemesis :type :info :f :start-partition :time 1000000000 :value :bridge}
+#jepsen.history.Op{:process :nemesis :type :info :f :start-partition :time 1100000000 :value [:isolated {"n1" #{"n2"} "n2" #{"n1"}}]}
 #jepsen.history.Op{:process :nemesis :type :info :f :pause :time 2000000000}
 #jepsen.history.Op{:process :nemesis :type :info :f :pause :time 2100000000}
 #jepsen.history.Op{:process 0 :type :invoke :f :txn :time 3000000000}
 #jepsen.history.Op{:process 0 :type :info :f :txn :time 8000000000}
 HISTORY
+    case $EVIDENCE in
+        progress-cohort*)
+            cat >>store/latest/history.edn <<'HISTORY'
+#jepsen.history.Op{:process 0 :type :invoke :f :txn :time 8100000000}
+#jepsen.history.Op{:process 0 :type :ok :f :txn :time 8200000000}
+#jepsen.history.Op{:process :nemesis :type :info :f :stop-partition :time 8500000000 :value nil}
+HISTORY
+            if [ "$EVIDENCE" != progress-cohort-missing ]; then
+                cat >>store/latest/history.edn <<'HISTORY'
+#jepsen.history.Op{:process :nemesis :type :info :f :stop-partition :time 8510000000 :value :network-healed}
+HISTORY
+            fi
+            cat >>store/latest/history.edn <<'HISTORY'
+#jepsen.history.Op{:process :nemesis :type :info :f :start-partition :time 8600000000 :value :majorities-ring}
+#jepsen.history.Op{:process :nemesis :type :info :f :start-partition :time 8700000000 :value [:isolated {"n1" #{"n3"} "n2" #{"n1"} "n3" #{"n2"}}]}
+HISTORY
+            ;;
+    esac
     case $EVIDENCE in
         timed)
             cat >>store/latest/history.edn <<'HISTORY'
@@ -72,7 +92,7 @@ HISTORY
 #jepsen.history.Op{:process :nemesis :type :info :f :resume :time 10100000000 :value {"n1" :resumed "n2" :resumed "n3" :resumed}}
 HISTORY
             ;;
-        final)
+        final | progress*)
             # Include boundary events: neither repair's own duration nor the
             # load after it can count as part of that fault's active window.
             cat >>store/latest/history.edn <<'HISTORY'
@@ -102,6 +122,43 @@ HISTORY
     esac
     mkdir store/latest/n1
     echo 'kv 1: view change, view 1, primary 2, committed 20' >store/latest/n1/server.log
+    case $EVIDENCE in
+        progress*)
+            mkdir store/latest/n2 store/latest/n3
+            (cd store/latest && "$PROGRESS_FIXTURE" "$EVIDENCE") || exit 255
+            if [ "$EVIDENCE" = progress-cut ]; then
+                # Leave the actual writer's turn header but tear its row.
+                sed -i '/^R /{s/^\(R call 0 2 1\).*/\1/; q;}' store/latest/n3/progress.log
+            fi
+            if [ "$EVIDENCE" = progress-cohort ] || [ "$EVIDENCE" = progress-cohort-missing ]; then
+                cat >store/latest/comparison-options.edn <<'OPTIONS'
+{:faults #{:partition}, :nodes ["n1" "n2" "n3"], :concurrency 10,
+ :time-limit 60, :settle 15, :recovery 10, :rate 200, :nemesis-interval 10,
+ :min-ok 1000, :min-recovery-ok 500, :partition-weights {:one 1, :majorities-ring 1, :bridge 1}}
+OPTIONS
+            fi
+            cat >store/latest/progress-clock.edn <<'CLOCK'
+{:phase :begin :origin 100000000000 :before 100010000000 :epoch-ms 1700000000010 :after 100010002000}
+{:phase :end :origin 100000000000 :before 112000000000 :epoch-ms 1700000012000 :after 112000002000}
+CLOCK
+            if [ "$EVIDENCE" = progress-wall ]; then
+                sed -i 's/1700000012000/1700000013000/' store/latest/progress-clock.edn
+            fi
+            cat >store/latest/n1/peer-sockets.log <<'SOCKETS'
+--- sample begin epoch-ms=1700000009700 ---
+ESTAB 0 42 10.77.0.1:49152 10.77.0.2:7000 timer:(on,8sec,4) ino:30 sk:aa rto:8000 backoff:4 unacked:3 lastrcv:7000 bytes_received:100
+ESTAB 0 0 10.77.0.1:7000 10.77.0.3:49154 timer:(keepalive,2sec,0) ino:40 sk:bb lastrcv:900 bytes_received:500
+--- sample end epoch-ms=1700000009703 status=ok ---
+--- sample begin epoch-ms=1700000009900 ---
+ss: fixture failure
+--- sample end epoch-ms=1700000009905 status=exit-9 ---
+--- sample begin epoch-ms=1700000010900 ---
+ESTAB 0 0 10.77.0.1:49152 10.77.0.2:7000 ino:30 sk:aa lastrcv:2 bytes_received:130
+--- sample end epoch-ms=1700000010903 status=ok ---
+--- sampler stopped ---
+SOCKETS
+            ;;
+    esac
 fi
 exit "${INNER:-0}"
 END
@@ -206,3 +263,77 @@ if grep -Eq ' confirmed at |completed while active:' "$work/output"; then exit 1
 EVIDENCE=partial INNER=1 expect 'partial final resume is unconfirmed' 1 pause 60 'pause :final-resume at 10.000s; unsuccessful'
 grep -Fq 'pause active from 2.100s; incomplete (no confirmed stop)' "$work/output"
 if grep -Eq ' confirmed at |completed while active:' "$work/output"; then exit 1; fi
+
+VSR_JEPSEN_PROGRESS_TRACE=1 EVIDENCE=progress expect 'only new quorum progress counts after final heal' 0 partition 60 \
+    'first new group commit after final heal: n2 epoch=0 view=2 ops=41..45 choice=[0.600000, 0.600100]s'
+grep -Fq 'group frontier at heal: 40' "$work/output"
+grep -Fq 'n2 effective through 45 (view 2) at [0.900000, 0.900100]s' "$work/output"
+grep -Fq 'n1->n2 call: queued=1 refused=0 decoded=1 matching-queue=1' "$work/output"
+grep -Fq 'n1->n3 call: queued=1 refused=0 decoded=0 matching-queue=0' "$work/output"
+grep -Fq 'bytes_received:100->130 lastrcv:7000->2ms' "$work/output"
+grep -Fq 'timer=on,8sec,4 backoff=4 unacked=3' "$work/output"
+grep -Fq 'n1/peer-sockets.log: ok=2 failed=1 gaps=0 stopped=yes' "$work/output"
+grep -Fq 'n2/peer-sockets.log: missing' "$work/output"
+grep -Fq 'trace=1' "$CALLS"
+
+VSR_JEPSEN_PROGRESS_TRACE=1 EVIDENCE=progress-silent expect 'replay with no new quorum progress' 0 partition 60 \
+    'no new group commit observed through +2.500000s'
+VSR_JEPSEN_PROGRESS_TRACE=1 EVIDENCE=progress-overlap expect 'choice straddles the final heal' 0 partition 60 \
+    'first new group commit unknown: choice overlaps final heal'
+VSR_JEPSEN_PROGRESS_TRACE=1 EVIDENCE=progress-first-overlap expect 'overlapping node turns cannot pick a first node' 0 partition 60 \
+    'first new group commit identity ambiguous across 2 choices'
+VSR_JEPSEN_PROGRESS_TRACE=1 EVIDENCE=progress-limit expect 'a choice overlaps the earliest trace end' 0 partition 60 \
+    'first new group commit unknown: choice overlaps common trace limit'
+VSR_JEPSEN_PROGRESS_TRACE=1 EVIDENCE=progress-unmatched expect 'a changed nonce is not a matching queue' 0 partition 60 \
+    'n1->n2 call: queued=1 refused=0 decoded=1 matching-queue=0'
+VSR_JEPSEN_PROGRESS_TRACE=1 EVIDENCE=progress-wall expect 'disagreeing wall anchors leave socket time unaligned' 0 partition 60 \
+    'socket time: unaligned (wall anchors disagree)'
+grep -Fq 'first new group commit after final heal: n2' "$work/output"
+VSR_JEPSEN_PROGRESS_TRACE=1 EVIDENCE=progress-lost expect 'loss precludes claiming a first commit' 0 partition 60 \
+    'first new group commit unknown: incomplete trace coverage'
+grep -Fq 'n3/progress.log: records=0 dropped=1 truncated=0' "$work/output"
+VSR_JEPSEN_PROGRESS_TRACE=1 EVIDENCE=progress-cut expect 'truncated turn is not silence' 0 partition 60 \
+    'first new group commit unknown: incomplete trace coverage'
+grep -Fq 'n3/progress.log: records=0 dropped=0 truncated=1' "$work/output"
+VSR_JEPSEN_PROGRESS_TRACE=1 EVIDENCE=unconfirmed INNER=1 expect 'missing clock and trace do not change the verdict' 1 partition 60 \
+    'first new group commit unknown: no successful final heal completion'
+grep -Fq 'n1/progress.log: missing' "$work/output"
+VSR_JEPSEN_PROGRESS_TRACE=1 expect 'fault-free plan does not request tracing' 0 none 30 'Jepsen status 0'
+grep -Fq 'trace=0' "$CALLS"
+
+# One timeline exercises both boundaries using the writer's choices and
+# advances: the old prefix repeats at each boundary, before new work does.
+VSR_JEPSEN_PROGRESS_TRACE=1 EVIDENCE=progress-cohort INNER=1 \
+GITHUB_RUN_ID=123 GITHUB_RUN_ATTEMPT=2 VSR_JEPSEN_CHECK_RUN=456 \
+VSR_JEPSEN_ARTIFACT=jepsen-partition-baseline-2-2 \
+expect 'marked trial preserves identity, choices, and two different cut windows' 0 'partition example-problem' 60 \
+    'partition :bridge: requested=1 confirmed=1 durations=[7.400s]'
+grep -Fq 'partition :majorities-ring: requested=1 confirmed=1 durations=[0.300s]' "$work/output"
+grep -Fq 'partition :one: requested=0 confirmed=0 durations=[]' "$work/output"
+grep -Fq 'bridge 1.100s..8.500s: group frontier 20 -> 30' "$work/output"
+test "$(grep -c '^bridge [0-9]' "$work/output")" -eq 1
+grep -Fq 'first new group commit after final heal: n2 epoch=0 view=2 ops=41..45' "$work/output"
+grep -Fq 'recovery checker: {:valid? false, :ok 0, :info 20}' "$work/output"
+grep -Fq ':partition-weights {:one 1, :majorities-ring 1, :bridge 1}' "$work/output"
+grep -Fq 'artifact=jepsen-partition-baseline-2-2 run=123 check=456 attempt=2' "$work/output"
+trial=$(sed -n 's/^Run 1: partition (60s time limit); //p' "$work/output")
+grep -Fq 'artifact=jepsen-partition-baseline-2-2 run=123 check=456 attempt=2' "$trial/identity"
+grep -Fq 'bridge 1.100s..8.500s: group frontier 20 -> 30' "$trial/report.log"
+
+VSR_JEPSEN_PROGRESS_TRACE=1 EVIDENCE=progress-cohort-missing INNER=1 \
+expect 'a later heal does not confirm an earlier unpaired repair' 0 'partition example-problem' 60 \
+    'partition :bridge: requested=1 confirmed=0 durations=[unknown]'
+# The second start may have added to the first cut; the final heal still has
+# its own confirmed completion for the post-heal progress report.
+grep -Fq 'partition :majorities-ring: requested=1 confirmed=0 durations=[unknown]' "$work/output"
+grep -Fq 'first new group commit after final heal: n2' "$work/output"
+if grep -Fq 'bridge 1.100s..' "$work/output"; then exit 1; fi
+
+VSR_JEPSEN_PROGRESS_TRACE=1 EVIDENCE=progress-cohort-silent \
+expect 'client replies and replay do not establish group progress; missing options stay visible' 0 partition 60 \
+    'bridge 1.100s..8.500s: group frontier 20 -> 20'
+grep -Fq 'comparison-options.edn: unavailable or malformed' "$work/output"
+
+VSR_JEPSEN_PROGRESS_TRACE=1 EVIDENCE=progress-cohort-boundary \
+expect 'a choice overlapping bridge repair cannot establish the frontier at its boundary' 0 partition 60 \
+    'bridge 1.100s..8.500s: group frontier 20 -> unknown (at least 30; higher choice overlaps repair invocation)'
