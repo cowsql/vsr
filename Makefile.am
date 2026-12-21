@@ -702,6 +702,7 @@ EXTRA_DIST = \
   README.md docs/protocol.md docs/vsr-api.md docs/development.md \
   src/io/uapi/README.md tests/README.md tests/regression/README.md \
   tests/benchmark/README.md tests/jepsen/README.md tests/jepsen/cluster \
+  tests/jepsen/tcp-resume.py \
   tests/jepsen/run-ci tests/jepsen/run-ci-test tests/jepsen/ci-report.clj \
   tests/jepsen/ci-progress.clj tests/jepsen/src/vsr/kv/progress_clock.clj \
   tests/jepsen/project.clj tests/jepsen/src/vsr/kv.clj \

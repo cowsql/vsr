@@ -10,6 +10,7 @@ group answers again after cleanup.
 | File | Holds |
 | --- | --- |
 | `cluster` | a script that makes the nodes, and runs a command among them |
+| `tcp-resume.py` | a real-socket retransmission probe independent of the service |
 | `project.clj` | the versions of Clojure and Jepsen |
 | `src/vsr/kv.clj` | the options, load and fault generators |
 | `src/vsr/kv/nodes.clj` | the nodes' addresses, remote commands and packet filter |
@@ -420,6 +421,30 @@ signal that ends the script, SIGKILL included, ends COMMAND and the rest
 at once, with SIGKILL. A program that needs time to stop has to be stopped by
 COMMAND.
 
+### Measure TCP resume after a cut
+
+From the repository root, with Python 3.12 or later and `nftables`:
+
+```sh
+timeout --kill-after=1s 58s tests/jepsen/cluster python3 tests/jepsen/tcp-resume.py
+```
+
+If `cluster` requires privileges, put `sudo` before `timeout` so the watchdog
+can stop the probe and its namespaces. The probe compares the default
+`TCP_RTO_MAX_MS` with a 1000 ms cap on two established connections from `n1`
+to `n2`. It leaves both with unacknowledged bytes for at least 20 seconds
+under the same two-way packet drop. It prints the kernel, both option readbacks,
+and the sender namespace's raised `tcp_retries2` alongside its original value.
+That temporary retry budget is shared by the two sockets; it keeps the probe
+about surviving connections, not exhaustion or redial.
+
+The output identifies the byte received on each original connection and gives
+ranges for the cut duration and the time from heal to first receipt. The ranges
+bracket the kernel's atomic filter changes between starting `nft` and its
+successful exit, all on the same monotonic clock. Setup failures, dead sockets and
+missing bytes fail the probe; they do not supply timing samples. This measures
+TCP delivery, not view changes or quorum recovery.
+
 ## In CI
 
 Both Jepsen workflows run nightly and can be started by hand. On pull
@@ -436,9 +461,10 @@ runs the fault plan, not the fault-free plan.
 
 Both workflows call `jepsen-job.yml` with the run list, time limit and artifact name. Each
 20-minute job checks `cluster` (including whether it needs `sudo`, connectivity,
-exit statuses and cleanup), prepares the ASan/UBSan build, runs `examples/kv-loopback`
-(a skip fails the job), and runs `lein test` with pinned Leiningen and the
-`run-ci-test` status and diagnostic fixtures. The report in the run step logs each run's
+exit statuses and cleanup). It logs the transport probe in **Measure TCP resume
+after heal**, prepares the ASan/UBSan build, runs `examples/kv-loopback` (a skip
+fails the job), and runs `lein test` with pinned Leiningen and the `run-ci-test`
+status and diagnostic fixtures. The report in the run step logs each run's
 counts, fault windows, slow or unsuccessful client operations and server log
 excerpts. For fault evidence, look for a view change or affected operations
 during a partition, and a client stall during a pause; a scheduled event alone
