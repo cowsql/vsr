@@ -55,6 +55,13 @@ run_one() {
     # command writes it; even when running with sudo it stays readable.
     : >"$dir/verdict" || return 1
     printf 'Run %s: %s (%ss time limit); %s\n' "$i" "$faults" "$limit" "${dir#"$repo/"}"
+    identity=$(printf 'artifact=%s run=%s check=%s attempt=%s job=%s commit=%s kv-sha256=%s batch=%s trial=%s faults=%s seconds=%s mark=%s' \
+        "${VSR_JEPSEN_ARTIFACT:-local}" "${GITHUB_RUN_ID:-unknown}" \
+        "${VSR_JEPSEN_CHECK_RUN:-unknown}" "${GITHUB_RUN_ATTEMPT:-unknown}" "${GITHUB_JOB:-unknown}" \
+        "${VSR_JEPSEN_COMMIT:-unknown}" "${VSR_JEPSEN_BINARY_SHA256:-unknown}" \
+        "${batch##*/}" "$i" "$faults" "$limit" "${record:-none}")
+    printf '%s\n' "$identity" >"$dir/identity" || return 1
+    printf 'Run %s: %s\n' "$i" "$identity"
     trace=0
     case $faults:${VSR_JEPSEN_PROGRESS_TRACE:-0} in
         partition:1 | partition,pause:1) trace=1 ;;
@@ -81,9 +88,12 @@ run_one() {
     esac
     # A JVM launch/compile error can also exit 1. Require a matching checker
     # verdict in this run's own store and report its evidence before deciding.
+    report_status=0
     VSR_JEPSEN_PROGRESS_TRACE=$trace \
         "$java" -cp "$classpath" clojure.main "$jepsen/ci-report.clj" \
-        "$dir/store/latest" "$verdict" "$faults" || return 1
+        "$dir/store/latest" "$verdict" "$faults" >"$dir/report.log" 2>&1 || report_status=$?
+    cat "$dir/report.log" || return 1
+    [ "$report_status" -eq 0 ] || return 1
     if [ -z "$record" ]; then
         if [ "$verdict" -ne 0 ]; then
             printf 'Run %s: strict checker status %s\n' "$i" "$verdict" >&2

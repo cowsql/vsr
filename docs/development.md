@@ -202,6 +202,9 @@ requests according to these filters:
 | `jepsen.yml` | ignores `**.md` and `docs/**` | three strict runs without faults, 30 s each | `jepsen-store` |
 | `jepsen-faults.yml` | selects `examples/**`, `tests/jepsen/**` and `.github/workflows/jepsen*.yml` | `partition` (marked), `pause`, then `partition,pause`, 60 s of faults each | `jepsen-faults-store` |
 
+On pull requests, the fault workflow also runs the temporary
+[partition baseline](../tests/jepsen/README.md#in-ci).
+
 A library-only pull request runs the fault-free plan; a change only to
 `tests/jepsen/README.md` runs the fault plan, and a change to a Jepsen workflow
 runs both. `main` has no rule requiring these checks; if a Jepsen check becomes
@@ -215,8 +218,8 @@ for the hosted partition comparison; ordinary jobs leave it off. Each
 
 1. probes the namespace setup, exit statuses, connectivity and cleanup of
    `tests/jepsen/cluster`;
-2. installs the build tools, Graphviz and nftables, and builds the library,
-   `examples/kv` and the progress writer fixture with ASan and UBSan;
+2. installs the build tools, Graphviz and nftables, and builds with ASan and
+   UBSan; the second comparison batch reuses the first one's `examples/kv`;
 3. runs `examples/kv-loopback`, for which a status of 77 is a failure too;
 4. runs `lein test` and the CI runner's status and progress fixtures;
 5. runs the plan sequentially and reports each run's counts and fault evidence.
@@ -228,7 +231,7 @@ histories and server and client logs, even if a run fails. An unmarked run must
 pass. A fault run can be marked with an existing `docs/design/open/` record:
 the summary names the record whether the checker passes or refuses, and only
 a verified checker refusal (status 1 or 2) is tolerated. Setup, startup and
-cluster errors still fail the job. Only the partition-only run is marked
+cluster errors still fail the job. Only partition-only runs are marked
 ([open/jepsen-partition-recovery](design/open/jepsen-partition-recovery.md)).
 
 Temper also runs `tools/docs check` at each delivery, through

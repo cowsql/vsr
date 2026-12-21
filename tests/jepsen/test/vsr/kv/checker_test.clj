@@ -2,7 +2,8 @@
   "Written histories pin each part of the composed checker independently of
   the live group. A run with in-process clients and stand-in node controls
   exercises the actual Jepsen generators, nemeses and history recorder."
-  (:require [clojure.java.io :as io]
+  (:require [clojure.edn :as edn]
+            [clojure.java.io :as io]
             [clojure.test :refer [deftest is testing]]
             [clojure.tools.cli :as options]
             [jepsen [checker :as checker]
@@ -11,13 +12,16 @@
                     [control :as control]
                     [core :as jepsen]
                     [history :as h]
+                    [nemesis :as jnemesis]
                     [random :as random]
                     [store :as store]
                     [util :as util]]
+            [jepsen.history.task :as task]
             [jepsen.net.proto :as net]
             [vsr.kv :as kv]
             [vsr.kv [client :as client]
-                    [nodes :as nodes]])
+                    [nodes :as nodes]
+                    [progress-clock :as progress-clock]])
   (:import (java.io File)
            (java.nio.file Files)
            (java.nio.file.attribute FileAttribute)))
@@ -68,6 +72,45 @@
   (doseq [[file text] files]
     (spit (store/path! test file) text)))
 
+(defn- check-run [test history]
+  (let [results (checker/check-safe (:checker test) test history)
+        executor (h/executor history)
+        deadline (+ (System/nanoTime) 10000000000)]
+    ;; Elle can return its verdict before its incompatible-order renderer
+    ;; finishes. Its filtered histories share this executor. Drain it before
+    ;; with-store walks and deletes the temporary tree.
+    (loop []
+      (cond
+        (task/state-done? (task/executor-state executor)) results
+        (<= deadline (System/nanoTime))
+        (throw (ex-info "Checker fixture still has outstanding history tasks"
+                        {:store store/base-dir}))
+        :else (do (Thread/sleep 10) (recur))))))
+
+(deftest checker-diagnostics-finish-before-store-cleanup
+  (with-store
+    (fn []
+      (let [report (io/file store/base-dir "diagnostic.txt")
+            submitted (promise)
+            render (promise)
+            test {:checker (reify checker/Checker
+                             (check [_ _ history _]
+                               (deliver submitted
+                                        (h/task history write-diagnostic []
+                                          @render
+                                          (spit report "diagnostic\n")))
+                               {:valid? false}))}
+            results (future (check-run test (history good-history)))
+            writer (deref submitted 5000 nil)]
+        (try
+          (is (some? writer))
+          (is (= ::pending (deref results 100 ::pending))
+              "the verdict must not release the fixture while its writer is blocked")
+          (finally (deliver render true)))
+        (is (= {:valid? false} (deref results 5000 ::pending)))
+        (when writer @writer)
+        (is (= "diagnostic\n" (slurp report)))))))
+
 (defn- check-history
   "The results of a run's own checker."
   [options history files]
@@ -78,7 +121,7 @@
                            options)
             test    (assoc (kv/kv-test options) :start-time "now")]
         (write-files! test files)
-        (checker/check-safe (:checker test) test history)))))
+        (check-run test history)))))
 
 (defn- check [answers files]
   (check-history {} (history answers) files))
@@ -281,7 +324,7 @@
                 {:history (vec (:history run))
                  :signals @signals
                  :network @network
-                 :results (checker/check-safe (:checker run) run (:history run))}))))))))
+                 :results (check-run run (:history run))}))))))))
 
 (deftest actual-package-operations-prove-recovery
   (doseq [[faults expected]
@@ -337,3 +380,17 @@
       (is (= #{fault} (:faults options)))))
   (doseq [faults ["kill" "pause,packet" "partition," ""]]
     (is (seq (:errors (parse-cli "--nemesis" faults))) faults)))
+
+(deftest comparison-receipt-records-resolved-options
+  (with-store
+    (fn []
+      (let [{:keys [options]} (parse-cli "--nemesis" "partition" "--time-limit" "60" "--rate" "123")
+            test (with-redefs [progress-clock/requested? #(contains? % :partition)]
+                   (-> (kv/kv-test options)
+                       (assoc :start-time "now"
+                              :net (reify net/Net (heal! [_ _])))))]
+        (util/with-relative-time (jnemesis/setup! (:nemesis test) test))
+        (let [saved (edn/read-string (slurp (store/path test "comparison-options.edn")))]
+          (is (= {:time-limit 60 :rate 123 :settle 15 :recovery 10 :faults #{:partition}}
+                 (select-keys saved [:time-limit :rate :settle :recovery :faults])))
+          (is (= {:one 1 :majorities-ring 1 :bridge 1} (:partition-weights saved))))))))
