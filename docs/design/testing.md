@@ -272,7 +272,7 @@ part of it (decisions/examples-outside-make-check).
 | libFuzzer | The validator, the checked arithmetic, the decoders, recovery and the scheduler take arbitrary input without a crash, and agree with their oracles | Anything in `make check` or CI: `make fuzz` runs by hand |
 | Benchmark | Nothing: it measures | Any performance bound (open/test-core-measurement) |
 | Walkthroughs | The documented walkthroughs run as narrated | Coverage beyond them |
-| Jepsen | Real processes, on real rings and over a real network stack, give clients built on `vsr-client.h` strictly serializable histories, including across tested partitions and pauses; the group answers again, and the processes exit without a sanitizer's report | Recovery of every replica; restarts, snapshots, membership changes or read barriers; the schedules of another run, since none can be replayed; a real network between machines |
+| Jepsen | In a run the checker accepts, the history of real `vsr-client.h` clients passes Elle's strict serializability check, the group answers after the tested faults, and the servers exit cleanly | Recovery after every partition (open/jepsen-partition-recovery); recovery of every replica; restarts, snapshots, membership changes or read barriers; the schedules of another run, since none can be replayed; a real network between machines |
 
 ### Validation obligations
 
@@ -442,7 +442,9 @@ Flags `32` and `128` together are not in the table. Seeds 1 to 40 at profile 160
   client's log; the job keeps it as an artifact. When a run throws, its servers
   are resumed before being stopped. A fault run marked with an open problem may
   pass or have a checker refusal: both are reported against that record. A run
-  that could not execute still fails the job.
+  that could not execute still fails the job. Only the partition-only run is
+  marked: it can complete the heal yet time out on every transaction in the
+  recovery window (open/jepsen-partition-recovery).
 
 ## Known limits
 
