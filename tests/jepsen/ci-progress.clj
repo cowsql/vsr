@@ -115,6 +115,121 @@
       (catch java.io.FileNotFoundException _ {:status (if (.exists file) :unreadable :missing)})
       (catch java.io.IOException _ {:status :unreadable}))))
 
+(def ^:private milestones [:vote-quorum :selected :installed :new-queued])
+(def ^:private reasons [:store :load :room :call-quorum :vote-quorum :fetch-retry])
+
+(defn- aggregate-cut [label line]
+  (let [[kind & fields] (tokens line)
+        n (count milestones)
+        m (count reasons)
+        tail? (#{"stop" "end"} label)
+        width (if tail? 4 3)]
+    (when-let [[time & totals] (and (= kind label) (uints (+ (if tail? 2 1) n (* width m)) fields))]
+      (let [open (when tail? (first totals))
+            totals (if tail? (rest totals) totals)]
+        (when (or (not tail?) (< open (bit-shift-left 1 m)))
+          {:time time :views (vec (take n totals))
+           :waits (mapv (fn [i [lo hi exits resolves]]
+                          (cond-> {:lo lo :hi hi :exits exits}
+                            tail? (assoc :resolves resolves :open (if (bit-test open i) 1 0))))
+                        (range m) (partition width (drop n totals)))})))))
+
+(defn- valid-cuts? [a b]
+  (let [span (- (:time b) (:time a))]
+    (and (<= 0 span) (every? true? (map <= (:views a) (:views b)))
+         (every? (fn [[l r]]
+                   (and (<= 0 (- (:lo r) (:lo l)) (- (:hi r) (:hi l)) span)
+                        (<= (:exits l) (:exits r))
+                        (or (nil? (:open l))
+                            (and (<= (:resolves l) (:resolves r))
+                                 (or (zero? (:open l)) (pos? (:open r))
+                                     (< (:exits l) (:exits r))
+                                     (< (:resolves l) (:resolves r)))))))
+                 (map vector (:waits a) (:waits b))))))
+
+(defn- read-aggregate [run node trace]
+  (let [dir (io/file run (str "n" node))
+        file (io/file dir "view-aggregate")]
+    (try
+      (with-open [r (io/reader file)]
+        (let [[label & fields] (tokens (.readLine r))
+              [id start] (uints 2 fields)
+              malformed {:unknown :malformed}]
+          (cond
+            (not (and (= "aggregate-v1" label) (= node id))) malformed
+            (.exists (io/file dir "server.early")) {:unknown :server-ended-early}
+            :else
+            (let [first-line (.readLine r)]
+              (case first-line
+                "unknown invalid observation" {:unknown :invalid-observation}
+                "unknown incomplete boundary coverage" {:unknown :missing-boundary}
+                (let [cuts (mapv aggregate-cut ["early" "late" "stop" "end"]
+                                 (cons first-line (repeatedly 3 #(.readLine r))))
+                      [early _ _ end] cuts
+                      zero-cut {:time start :views (repeat (count milestones) 0)
+                                :waits (repeat (count reasons) {:lo 0 :hi 0 :exits 0})}]
+                  (if (and (every? some? cuts) (nil? (.readLine r))
+                           (valid-cuts? zero-cut early)
+                           (every? (fn [[a b]] (valid-cuts? a b)) (partition 2 1 cuts))
+                           (or (nil? (:start trace)) (= start (:start trace)))
+                           (or (nil? (:end trace)) (= (:time end) (:end trace))))
+                    {:cuts cuts}
+                    malformed)))))))
+      (catch java.io.FileNotFoundException _ {:unknown (if (.exists file) :unreadable :missing)})
+      (catch java.io.IOException _ {:unknown :unreadable}))))
+
+(defn- wait-bounds [h e [early late stop end] [a b c d]]
+  ;; A fringe can contribute at most the length inside the window and at
+  ;; least any observed minimum that could not fit entirely outside. Within
+  ;; the inner window, per-turn ambiguity is already in the producer's bounds.
+  (let [lo (+ (- (:lo c) (:lo b))
+              (max 0 (- (:lo b) (:lo a) (- h (:time early))))
+              (max 0 (- (:lo d) (:lo c) (- (:time end) e))))
+        hi (+ (- (:hi c) (:hi b))
+              (min (- (:hi b) (:hi a)) (- (:time late) h))
+              (min (- (:hi d) (:hi c)) (- e (:time stop))))
+        partial (- (:resolves d) (:resolves c))
+        ;; At a view exit an open wait moves to the exit count, so
+        ;; F = exits + open does not change. Only a new open or a normal
+        ;; resolution can change F. Bound F at e before subtracting exits at h.
+        f (fn [{:keys [exits open]}] (+ exits open))
+        [f-lo f-hi] (cond
+                      (= e (:time end)) [(f d) (f d)]
+                      (= e (:time stop)) [(f c) (f c)]
+                      :else [(max (:exits c) (- (f c) partial))
+                             (min (+ (f d) partial) (inc (:exits d)))])]
+    {:ns [lo hi] :unfinished [(- f-lo (:exits b)) (- f-hi (:exits a))]}))
+
+(defn- aggregate-summary [run traces origin heal]
+  (let [observations (mapv #(read-aggregate run %1 %2) nodes traces)
+        missing (into (sorted-map) (keep (fn [[node ob]]
+                                          (when-let [why (:unknown ob)] [node why]))
+                                        (map vector nodes observations)))
+        cuts (mapv :cuts observations)]
+    (cond
+      (nil? heal) {:unknown :no-successful-final-heal}
+      (nil? origin) {:unknown :no-history-clock}
+      (seq missing) {:unknown :incomplete-node-aggregates :nodes missing}
+      :else
+      (let [h (+ origin heal)
+            e (apply min (map (comp :time last) cuts))]
+        (if-not (and (< h e)
+                     (every? (fn [[a b c d]] (<= (:time a) h (:time b) (:time c) e (:time d))) cuts))
+          {:unknown :unbracketed-common-window}
+          (let [counts (map (fn [[a b c d]]
+                              (mapv (fn [p q r s] [(- r q) (- s p)])
+                                    (:views a) (:views b) (:views c) (:views d))) cuts)
+                waits (map (fn [node-cuts]
+                             (apply mapv (fn [& rs] (wait-bounds h e node-cuts rs))
+                                    (map :waits node-cuts))) cuts)
+                sum (fn [& ranges] (apply mapv + ranges))]
+            {:coverage {:nodes (count cuts) :window-ns [heal (- e origin)]
+                        :heal-fringe-max-ns (apply max (map (fn [[a b]] (- (:time b) (:time a))) cuts))
+                        :end-fringe-max-ns (apply max (map (fn [[_ _ c d]] (- (:time d) (:time c))) cuts))}
+             :views (zipmap milestones (apply mapv sum counts))
+             :waits (zipmap reasons (apply mapv (fn [& rs] (apply merge-with sum rs)) waits))
+             :other-waits :unmeasured}))))))
+
 (defn- trace-coverage! [node trace origin]
   (let [{:keys [status start end last rows dropped truncated]} trace
         path (str "n" node "/progress.log")]
@@ -175,10 +290,9 @@
              :end-uncertain? (some #(> (:through %) through) in-window)
              :first-by earliest-end :possible-first possible-first}))))))
 
-(defn- report-after-heal! [group heal]
+(defn- report-after-heal! [group heal observation]
   (let [unknown! #(printf "first new group commit unknown: %s\n" %)
-        {:keys [unknown prior base length possible-first first-by end-uncertain?]}
-        (when heal (window-progress group heal nil))]
+        {:keys [unknown prior base length possible-first first-by end-uncertain?]} observation]
     (cond
       (nil? heal) (unknown! "no successful final heal completion")
       unknown (unknown! unknown)
@@ -201,10 +315,22 @@
                         node (:through a) (:view a) (interval base (:lo a) (:hi a)))
                 (printf "  n%d no effective advance above %d observed\n" node prior)))))))))
 
-(defn- report-bridges! [group bridges]
+(defn- compact-commit [heal {:keys [unknown prior through base length possible-first first-by end-uncertain?]}]
+  (cond
+    (nil? heal) {:unknown "no successful final heal completion"}
+    unknown {:unknown unknown}
+    :else (merge {:frontier [prior through] :coverage-ns length}
+                 (when end-uncertain? {:through-is-lower-bound true})
+                 (cond
+                   first-by {:post-heal :advanced
+                             :first-choice-after-heal-ns [(- (apply min (map :lo possible-first)) base)
+                                                         (- first-by base)]}
+                   end-uncertain? {:unknown "choice overlaps common trace limit"}
+                   :else {:post-heal :no-new-commit-observed}))))
+
+(defn- report-bridges! [bridges]
   (when-not (seq bridges) (println "bridge progress: no confirmed bridge windows"))
-  (doseq [{:keys [start stop]} bridges
-          :let [{:keys [unknown prior through end-uncertain?]} (window-progress group start stop)]]
+  (doseq [{:keys [start stop unknown prior through end-uncertain?]} bridges]
     (printf "bridge %.3fs..%.3fs: " (seconds start) (seconds stop))
     (cond
       unknown (printf "group frontier unknown: %s\n" unknown)
@@ -339,27 +465,45 @@
                       (count (filter (fn [[lo _]] (> lo heal)) bounds))
                       (count (filter (fn [[lo hi]] (<= lo heal hi)) bounds))
                       (if-let [[lo hi] (last bounds)] (interval heal lo hi) "none"))))
-          (socket-rows! samples heal wall)))
-      (catch java.io.FileNotFoundException _ (printf "%s: %s\n" path (if (.exists file) "unreadable" "missing")))
-      (catch Exception _ (printf "%s: unreadable or malformed\n" path)))))
+          (socket-rows! samples heal wall)
+          {:ok ok :failed failed :gaps gaps :unread-rows unread :stopped stopped}))
+      (catch java.io.FileNotFoundException _
+        (let [why (if (.exists file) :unreadable :missing)]
+          (printf "%s: %s\n" path (name why))
+          {:unknown why}))
+      (catch Exception _
+        (printf "%s: unreadable or malformed\n" path)
+        {:unknown :unreadable-or-malformed}))))
 
-(defn report! [run {:keys [heal bridges]}]
+(defn report! [run {:keys [heal bridges partition-only?]}]
   (let [{:keys [origin wall why]} (calibration run)
         traces (mapv #(read-trace run %) nodes)
         rows (mapcat :rows traces)
         phases (frequencies (map :kind rows))
-        group (group-evidence traces rows origin)]
+        group (group-evidence traces rows origin)
+        commit (when heal (window-progress group heal nil))
+        bridges (mapv (fn [{:keys [start stop]}]
+                        (assoc (window-progress group start stop) :start start :stop stop)) bridges)]
     (if origin
       (println "progress clock: shared Linux monotonic ns; observation intervals are whole turns")
       (println "progress clock: history origin unavailable"))
     (when heal (printf "final network heal completion: %.9fs (history)\n" (seconds heal)))
     (doseq [[node trace] (map vector nodes traces)] (trace-coverage! node trace origin))
     (printf "commit observations: quorum choices=%d effective advances=%d\n" (phases :choice 0) (phases :advance 0))
-    (report-after-heal! group heal)
-    (report-bridges! group bridges)
+    (report-after-heal! group heal commit)
+    (report-bridges! bridges)
     (report-local-progress! rows origin heal)
     (report-delivery! rows origin heal)
     (println (if (and wall heal)
                "socket time: ms brackets aligned assuming no intervening wall-clock step"
                (str "socket time: unaligned (" (cond (nil? origin) "clock missing" (nil? heal) "heal missing" :else why) ")")))
-    (doseq [node nodes] (socket-report! run node wall heal))))
+    (let [sockets (mapv #(socket-report! run % wall heal) nodes)
+          establishment (if partition-only?
+                          (aggregate-summary run traces origin heal)
+                          {:unknown :partition-only-measurement})]
+      (println "post-heal view establishment:" (pr-str establishment))
+      {:establishment establishment
+       :commit (compact-commit heal commit)
+       :commit-traces (mapv #(select-keys % [:status :dropped :truncated]) traces)
+       :bridges (mapv #(select-keys % [:start :stop :unknown :prior :through :end-uncertain?]) bridges)
+       :sockets {:aligned (boolean (and wall heal)) :nodes sockets}})))

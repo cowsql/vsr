@@ -183,6 +183,7 @@ setup, the transport or the service.
 | `n1/`, `n2/`, `n3/` | each server's stderr, `server.log`, and exit status, `server.exit` |
 | `n*/peer-sockets.log` | timestamped peer TCP snapshots (fault runs only) |
 | `n*/progress.log`, `progress-clock.edn` | temporary commit and view delivery observations with clock calibration (hosted comparison only) |
+| `n*/view-aggregate` | bounded view-establishment totals at the comparison window cuts, not a view or message history |
 | `comparison-options.edn` | actual workload options and the shared chooser's target weights (hosted comparison only) |
 | `clients/` | the stderr of each `kv client` |
 
@@ -271,6 +272,50 @@ a boundary can make the frontier unknown. A missing trace, bad or missing
 footer, counted loss, unreadable row or uncertified clock is not silence. The
 writer keeps at most 1,024 observations per turn and 262,144 rows per node;
 interrupted files can also be missing rows whose count is unknown.
+
+#### View-establishment receipt
+
+The aggregate is for the partition-only comparison, not for paused members.
+The four `:views` values are marginal counts of distinct views at their
+**designated primary**: accepted votes (one current nonce round, including
+its own vote, reaches quorum), a valid history selected for installation,
+installation made safe and entered NORMAL, and the first START_VIEW admitted
+to a local SEND queue. A resent START_VIEW or a second recipient doesn't add
+another view; decode, refused admission and committing work don't count for
+any of the four. The deduplication is already running before heal. A view
+that attained an earlier milestone before heal can still attain a *different*
+milestone after it.
+
+`:waits` counts declared view-establishment gates in **replica-nanoseconds**,
+summing all three members (primary and backups); the vote-quorum gate applies
+only to the primary. Reasons can overlap, so don't add them as elapsed group
+time. STORE includes an unsafe view fence, the storage guards of selected
+installation, and STORE standing aside in a view round or with NEW pending.
+LOAD includes corresponding standing aside, a selected history's log drain,
+fetch or comparison LOAD gates. ROOM is the standing-aside gate, not evidence
+about other room limits. Call and vote quorum waits require the local call or
+vote to be counted, respectively, and the relevant quorum still to be short
+in the unselected round. Fetch retry measures the selected fetch gate waiting
+for an answer or retry after the core emitted a remote request, not the age
+of the transfer or proof that the request reached the wire. An in-flight
+operation or retained lease alone is not a wait. The receipt doesn't observe
+other causes, including application/replay, checkpoint and offer readiness,
+other transfer room waits, or queue pressure. They are unmeasured, not zero.
+
+The window begins at successful **final heal completion** in the history and
+ends at the earliest complete server observation footer. A shared, sticky
+three-byte gate brackets that completion and announces teardown; nothing
+about members is captured at heal. Each server keeps constant-size cumulative
+cuts around the boundaries, with no view keys or per-milestone timestamps.
+The receipt clips wait duration to the common window and sums lower/upper
+bounds. Changes of declared wait inside a turn are only timed to that whole
+turn. `:unfinished` counts waits open when leaving a local view (including
+shutdown) or still open at the common end; the same wait is not counted twice.
+Bounds are inclusive `[lower upper]`, equal for exact totals. Coverage gives
+the history-relative window and maximum widths of the node boundary brackets,
+in nanoseconds. Missing, invalid or unbracketed node coverage is `:unknown`;
+loss in the separate commit/delivery log does not by itself invalidate this
+aggregate. No totals establish why a stage didn't advance.
 
 Each target's log line gives the number of requested cuts in the history and
 an unordered list of active durations, including `unknown` entries. A duration
@@ -413,3 +458,10 @@ links each run to its archive. For a complete receipt, open
 batch, trial and CI IDs, `verdict` is the JVM exit status, and `report.log` has
 the same diagnostics as the CI log. `store/latest/` under the trial has the
 checker results, comparison options, history, and raw observations.
+
+The comparison's one-line `store/ci.*/TRIAL/receipt.txt` pairs the verified
+checker status (or `unverified`) and runner outcome with a compact EDN
+evidence map. The ordered `store/ci.*/trial-index.txt` concatenates all planned
+receipts, including missing trials with reasons, and is also printed as the
+last block of **Run Jepsen plan** independently of `report.log`. An unavailable
+measurement does not excuse a checker or infrastructure failure.

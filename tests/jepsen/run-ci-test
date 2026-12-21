@@ -41,6 +41,16 @@ case $* in
     *) exec "$REAL_JAVA" "$@" ;;
 esac
 printf '%s trace=%s\n' "$*" "${VSR_JEPSEN_PROGRESS_TRACE:-off}" >>"$CALLS"
+if [ "${BATCH_FIXTURE:-}" ]; then
+    case ${PWD##*/} in
+        1) EVIDENCE=progress-aggregate; INNER=0 ;;
+        2) EVIDENCE=progress-aggregate-fringe; INNER=1 ;;
+        4) EVIDENCE=progress-aggregate-missing; INNER=2 ;;
+        5) EVIDENCE=progress-silent; INNER=1 ;;
+        *) exit 255 ;;
+    esac
+    test "$(wc -c <"$VSR_JEPSEN_AGGREGATE_GATE")" -eq 3
+fi
 case ${INNER:-0} in
     missing) exit 127 ;;
     startup) exit 255 ;;
@@ -130,13 +140,15 @@ HISTORY
                 # Leave the actual writer's turn header but tear its row.
                 sed -i '/^R /{s/^\(R call 0 2 1\).*/\1/; q;}' store/latest/n3/progress.log
             fi
-            if [ "$EVIDENCE" = progress-cohort ] || [ "$EVIDENCE" = progress-cohort-missing ]; then
-                cat >store/latest/comparison-options.edn <<'OPTIONS'
+            case $EVIDENCE in
+                progress-cohort | progress-cohort-missing | progress-aggregate*)
+                    cat >store/latest/comparison-options.edn <<'OPTIONS'
 {:faults #{:partition}, :nodes ["n1" "n2" "n3"], :concurrency 10,
  :time-limit 60, :settle 15, :recovery 10, :rate 200, :nemesis-interval 10,
  :min-ok 1000, :min-recovery-ok 500, :partition-weights {:one 1, :majorities-ring 1, :bridge 1}}
 OPTIONS
-            fi
+                    ;;
+            esac
             cat >store/latest/progress-clock.edn <<'CLOCK'
 {:phase :begin :origin 100000000000 :before 100010000000 :epoch-ms 1700000000010 :after 100010002000}
 {:phase :end :origin 100000000000 :before 112000000000 :epoch-ms 1700000012000 :after 112000002000}
@@ -165,6 +177,9 @@ END
 cat >"$work/bin/cluster" <<'END'
 #!/bin/sh
 set -eu
+if [ "${BATCH_FIXTURE:-}" ] && [ "${6##*/}" = 3 ]; then
+    exit 0 # This planned trial never ran the JVM.
+fi
 case ${OUTER:-0} in
     skip) exit 0 ;;
     0) ;;
@@ -337,3 +352,49 @@ grep -Fq 'comparison-options.edn: unavailable or malformed' "$work/output"
 VSR_JEPSEN_PROGRESS_TRACE=1 EVIDENCE=progress-cohort-boundary \
 expect 'a choice overlapping bridge repair cannot establish the frontier at its boundary' 0 partition 60 \
     'bridge 1.100s..8.500s: group frontier 20 -> unknown (at least 30; higher choice overlaps repair invocation)'
+
+# A full batch exercises real writer + reader, marked failure/unknown, a
+# skipped trial, and strict failure. The footer is separate from report.log.
+plan="partition
+partition $record
+partition $record
+partition $record
+partition"
+VSR_JEPSEN_PROGRESS_TRACE=1 BATCH_FIXTURE=1 \
+expect 'every trial survives in the compact batch footer and artifact' 1 "$plan" 60 'Compact trial index ('
+index=$(sed -n 's/^Compact trial index (\(.*\))$/\1/p' "$work/output")
+sed '1,/^Compact trial index (/d' "$work/output" >"$work/footer"
+cmp "$index" "$work/footer"
+test "$(wc -l <"$index")" -eq 5
+batch=${index%/*}
+for i in 1 2 3 4 5; do
+    sed -n "${i}p" "$index" >"$work/line"
+    grep -Fq " trial=$i " "$work/line"
+    cmp "$batch/$i/receipt.txt" "$work/line"
+done
+grep -Fq 'trial=1 faults=partition seconds=60 mark=none verdict=0 execution=ok' "$index"
+grep -Fq ':views {:vote-quorum [0 0], :selected [1 1], :installed [1 1], :new-queued [1 1]}' "$batch/1/receipt.txt"
+grep -Fq ':store {:ns [400000000 400000000], :unfinished [0 0]}' "$batch/1/receipt.txt"
+grep -Fq ':load {:ns [400000000 400000000], :unfinished [1 1]}' "$batch/1/receipt.txt"
+grep -Fq ':room {:ns [1000000000 1000000000], :unfinished [1 1]}' "$batch/1/receipt.txt"
+grep -Fq ':window-ns [9500000000 12000000000]' "$batch/1/receipt.txt"
+grep -Fq ':frontier [40 45]' "$batch/1/receipt.txt"
+grep -Fq ':one {:requested 0, :confirmed 0, :duration-ns []}' "$batch/1/receipt.txt"
+grep -Fq 'verdict=1 execution=ok' "$batch/2/receipt.txt"
+grep -Fq ':vote-quorum [0 2]' "$batch/2/receipt.txt"
+grep -Fq ':load {:ns [430000000 550000000], :unfinished [1 2]}' "$batch/2/receipt.txt"
+grep -Fq 'verdict=unverified execution=failed evidence={:unknown :checker-status-unavailable}' "$batch/3/receipt.txt"
+grep -Fq 'verdict=2 execution=ok' "$batch/4/receipt.txt"
+grep -Fq ':establishment {:unknown :incomplete-node-aggregates, :nodes {3 :missing}}' "$batch/4/receipt.txt"
+grep -Fq 'verdict=1 execution=failed' "$batch/5/receipt.txt"
+grep -Fq ':post-heal :no-new-commit-observed' "$batch/5/receipt.txt"
+
+VSR_JEPSEN_PROGRESS_TRACE=1 VSR_JEPSEN_SKIP_PLAN=1 \
+expect 'setup failure persists all skipped trials without invoking the cluster' 1 "$plan" 60 'Compact trial index ('
+index=$(sed -n 's/^Compact trial index (\(.*\))$/\1/p' "$work/output")
+test "$(grep -Fc 'verdict=unverified execution=unavailable evidence={:unknown :job-setup-failed}' "$index")" -eq 5
+test ! -s "$CALLS"
+
+VSR_JEPSEN_PROGRESS_TRACE=1 EVIDENCE=progress-aggregate-incomplete \
+expect 'a missed gate publication leaves status verified but coverage unknown' 0 partition 60 \
+    ':establishment {:unknown :incomplete-node-aggregates, :nodes {2 :missing-boundary}}'
