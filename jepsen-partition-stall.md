@@ -40,7 +40,19 @@ Facts, from the record, the run and the code on `main`:
   engine always gets an error and redials. A Linux connection survives the
   partition and resumes late.
 
-## The suspect, not proven
+## Current decision: investigation only
+
+The hosted comparison rules out silent TCP as the explanation for the full
+observed stall. Drop it. The TCP hypothesis and its conditional remedies
+below are historical, not instructions to implement them. Defer the simulator
+mode. The comparison trace records message decode and queue admission, not
+accepted vote quorums, history selection, or the start and end of catch-up.
+Use passive phase observations to distinguish these before proposing a fix.
+The one-second view cadence is not a phase-duration measurement. No timer,
+protocol, wire, API or behaviour change, and no landing in this step.
+Both batches' first trial receipts remain unknown.
+
+## Original suspect (ruled out for the observed stall)
 
 While packets are dropped, Linux doubles the wait before each retransmission,
 up to 120 s by default. After the heal, a connection stays silent until its
@@ -142,18 +154,19 @@ an existing public call, stop and ask first, with the evidence.
 
 ## How to check the whole
 
-- Report all of about ten hosted partition-only runs before and ten after the
+- Report all ten hosted partition-only baseline trials and twenty after the
   fix. For each, report its recovery verdict, time from the successful final
   heal completion to the first new group commit (or observation limit), and
   the realized targets, counts and confirmed active durations by target.
   Missing measurements are unknown. A client reply or a backup catching up
   to an already committed prefix is not a new group commit. Relate timestamps
   to history with explicit precision. Explain the loss of repeatability on
-  real Linux TCP; the simulation supplies the repeatable regression proof.
+  real Linux TCP. If the cause is in the core, its regression test belongs in
+  `tests/regression/`; the late-resuming transport model is not its proof.
 - The regression test fails with the fix taken out.
-- At least 10 hosted partition-only runs in a row pass, unmarked. If a third
-  of the runs still failed, 10 would pass by luck in fewer than 2 of 100
-  tries.
+- The regression is the main proof. Supplement it with at least 20 clean,
+  comparable unmarked hosted partition-only runs in a row. At an unchanged
+  independent 25% failure rate, 20 pass by luck about 0.32% of the time.
 - In a run with the bridge partition, report whether the group went on
   committing during it. Two servers and a common neighbour are enough for a
   quorum, so a long gap there needs an explanation.
