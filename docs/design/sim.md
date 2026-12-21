@@ -2,7 +2,7 @@
 
 Covers: `include/vsr-sim.h`, `src/sim/sim.h`, `src/sim/world.c`, `src/sim/net.c`, `src/sim/exec.c`
 Contract: `include/vsr-sim.h` (executor and registrar accessor); `include/vsr-io.h` (records and registrar)
-Tests: `tests/unit/sim_world.c`, `tests/integration/executor_conformance.c`, `tests/integration/header.c`
+Tests: `tests/unit/sim_world.c`, `tests/integration/executor_conformance.c`, `tests/integration/header.c`, `tests/regression/partition_heal.c`, `tests/fuzzy/iocluster.c`
 
 ## Purpose
 
@@ -603,6 +603,11 @@ call back into the world.
 - `tests/integration/header.c` includes `include/vsr-sim.h` and
   `src/sim/sim.h`, after the other public headers, under the strict
   compile flags; it checks no simulation layout.
+- `tests/regression/partition_heal.c` drives both partition modes with real
+  engines and checks fresh quorum progress after healing
+  ([io/link.md](io/link.md) "Tests"). The default I/O scheduler selection
+  includes profile 2180, which mixes surviving partitions with network
+  faults ([iocluster.md](iocluster.md)).
 - The engine, stream, snapshot and seeded-cluster tests run on the world,
   through [harnesses](harnesses.md). `test_sim_registrar` in `tests/unit/engine.c`
   drives a replica lifecycle with the direct registrar and simulated records.

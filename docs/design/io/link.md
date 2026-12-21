@@ -2,7 +2,7 @@
 
 Covers: `src/io/link.c`, `src/io/link.h`, `src/io/tcp.h`
 Contract: `include/vsr-io.h`
-Tests: `tests/unit/link.c`, `tests/integration/engine.c`, `tests/integration/kernel_refusals.c`, `tests/integration/uring_shared.c`
+Tests: `tests/unit/link.c`, `tests/integration/engine.c`, `tests/integration/kernel_refusals.c`, `tests/integration/uring_shared.c`, `tests/regression/partition_heal.c`
 
 ## Purpose
 
@@ -653,6 +653,23 @@ node whose listener fails for a while in a running group.
 `tests/integration/kernel_refusals.c` fails the module's records with each
 shortage and environment errno, and measures how soon every node is linked
 again once the dial side, the listeners or the network stop failing.
+`tests/regression/partition_heal.c` cuts the sole TCP carrier of a warmed
+quorum for 3.410 s and submits a fresh command during the cut. In the
+survival case both ends keep that carrier. The heal-to-reply deadline is
+1 s plus 5 ms for delivery, store work and fixture scheduling; the reply
+must match the applied request and digest history. Without the setter the
+same schedule misses this deadline. This measures a commit with the view
+held steady, not a general commit bound.
+
+The reset case sets the simulator's stall expiry to 14.4 s, the modeled
+Linux threshold in decisions/peer-retransmission-bound, not a measured
+Linux timeout. After the carrier dies, it observes renewed demand, then a
+dial timing out in the cut. It heals during the first backoff and checks
+the replacement handshake separately from the commit. The relink bound
+in this fixture is 364 ms (40 ms dial timeout, 16 × 20 ms capped backoff,
+and 4 ms for CONNECT and the two HELLOs). `kernel_refusals` also checks the
+relink bound with the backoff already at its cap and a dial in flight.
+
 `tests/integration/uring_shared.c` adopts a real IPv6 link and verifies
 its cap on the engine's fixed file.
 `tests/integration/streams.c` (`test_burst`) checks a stream link's held runs and pause, and

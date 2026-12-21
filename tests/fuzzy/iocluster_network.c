@@ -14,7 +14,9 @@
  * The seeded I/O scheduler's network families (docs/design/iocluster.md
  * "Actions", flags 4 and 128): partitions between the nodes, those that hold no
  * replica too, and the world's network faults drawn anew, set back, or a
- * pair's connections reset. Neither takes state away, so neither counts in the failure budget;
+ * pair's connections reset. Flag 2048 makes TCP data held by a partition
+ * wait for retransmission instead of stalling the connection until reset.
+ * Neither family takes state away, so neither counts in the failure budget;
  * each undoes what it made at the end phase.
  */
 
@@ -66,6 +68,10 @@ static void set_cut(uint32_t a, uint32_t b, bool value)
 static void partitions_configure(void)
 {
     memset(cut, 0, sizeof(cut));
+    if ((ioc.profile & IOC_PARTITION_RETRANSMIT) != 0) {
+        ioc.faults.network.partition_retransmit = 1;
+        ioc_header("  partitions: TCP retransmission on surviving connections");
+    }
 }
 
 static uint32_t partitions_weight(void)

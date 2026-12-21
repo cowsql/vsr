@@ -51,9 +51,8 @@
 #define IOC_SLAB_MAX 65536u /* Flag 2's slabs: 16, 32 or 64 KiB. */
 #define IOC_SEGMENTS_MAX 8u
 #define IOC_WAIT_MAX 32u /* A client's longest wait, in view timeouts. */
-/* What make check runs: each profile with its seeds, IOC_DEFAULT_STEPS actions
- * each, within a minute on one core. Seeds 3, 11 and 12, or for one that fails
- * on a recorded defect the next that passes. */
+/* The three-seed profiles make check runs (plus the single retransmission
+ * seed in main), IOC_DEFAULT_STEPS actions each. */
 #define DEFAULT_SEEDS 3u
 static const struct {
     uint32_t profile;
@@ -1830,10 +1829,10 @@ static uint64_t number(const char *text)
     return (uint64_t)result;
 }
 
-/* The flags this build takes: flags 1 and 2 and every family's. */
+/* The flags this build takes: the modifiers and every action family's. */
 static uint32_t accepted(void)
 {
-    uint32_t flags = IOC_WARM | IOC_EXTREMES;
+    uint32_t flags = IOC_WARM | IOC_EXTREMES | IOC_PARTITION_RETRANSMIT;
 
     for (uint32_t i = 0; i < FAMILIES; ++i) {
         flags |= families[i]->flag;
@@ -1862,6 +1861,8 @@ int main(int argc, char **argv)
                     defaults[p].profile);
             }
         }
+        run(3, IOC_DEFAULT_STEPS, false, false,
+            IOC_PARTITIONS | IOC_NETWORK | IOC_PARTITION_RETRANSMIT);
         return 0;
     }
     seed = number(argv[1]);

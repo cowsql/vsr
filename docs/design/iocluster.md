@@ -60,13 +60,12 @@ every action on one line with stable member and client indices after the
 world's time in milliseconds. With `SEEDS` (`quiet` required) it runs seeds
 `SEED..SEED+SEEDS-1`, prints `FAIL` and the header of each failing seed and
 a summary, and exits 1 on any failure. Without arguments it runs what
-`make check` runs: seeds 3, 11 and 12 under profile 2 and under profile 260
-(`4` and `256`), then seeds 3, 11 and 12 under profile 1983 (every flag: `1`, `2`,
-`4`, `8`, `16`, `32`, `128`, `256`, `512` and `1024`) and seeds 3, 11 and 12 under
-profile 36 (`4` and `32`), 200 actions each, within a minute on one core. Flag
-`64` and a flag no family has are refused with exit status 2. Each run prints
-its header before it acts: the seed, the profile, the members, `f`, the mode,
-the clients and every drawn size, then the replay command
+`make check` runs: seeds 3, 11 and 12 under profiles 2, 260 (`4` and `256`),
+1983 (`1`, `2`, `4`, `8`, `16`, `32`, `128`, `256`, `512` and `1024`), and 36
+(`4` and `32`), then seed 3 under profile 2180 (`4`, `128` and `2048`), 200
+actions each. Flag `64` and unknown flags are refused with exit status 2. Each
+run prints its header before it acts: the seed, the profile, the members, `f`,
+the mode, the clients and every drawn size, then the replay command
 `./tests/fuzzy/iocluster SEED 1 STEPS trace PROFILE`; and after its end
 phase a line with what it answered, its crashes and restarts, the highest
 `checkpoint_op` and the world's time. Under flag `256` the header adds the
@@ -105,6 +104,7 @@ requests go only to those. Partitions and resets are drawn among all nodes.
 | `256` | Client programs: the client library's lanes, over requests of a key-value store, linearizable and causal reads, and program crashes with and without saved state ("Clients") |
 | `512` | Damage: damaged or lost files of a member that is down, bit rot on the reads of one that is up, on at most `f` members |
 | `1024` | Kernel shortages: link, listener and slot-clear records and engine submissions refused with errnos of the shortage and environment classes |
+| `2048` | TCP partition retransmission: modifies flag `4` without adding actions or draws. Held TCP data waits for a retry on the same connection rather than causing a stall/reset. Without `4` this flag has no effect |
 
 Flag `64`, the core scheduler's read
 barriers, is not used: the client programs of `256` ask them, since a read's
@@ -265,7 +265,10 @@ they take no state away.
 - **`4`.** By weight: cut a pair of members that isn't cut (3), isolate a
   member that another still reaches (1), heal a pair that is cut (3), heal
   everything (1) (`vsr_sim_partition`, `vsr_sim_isolate`). A cut lasts
-  until a heal or the end phase.
+  until a heal or the end phase. With `2048` also set, the world opens with
+  `partition_retransmit` enabled, as noted in the run header: held TCP data
+  resumes at the next unblocked retry, not at heal ([sim.md](sim.md)
+  "Network"). Without `2048`, partitions use the default stall/reset mode.
 - **`8`.** At open, the world's `unsynced_keep_ppm` is drawn from 0 to
   999999, printed in the header, and kept to the end. By weight: crash a
   member that is up, in any state, while others are down or recovering, if
@@ -310,10 +313,11 @@ they take no state away.
   members has its connections reset (2, `vsr_sim_reset`). Each draw sets
   `drop_ppm` 1 to 20,000, `corrupt_ppm` 1 to 10,000, `reset_ppm` 1 to 5,000
   and `split_ppm` 1 to 1,000,000, each none with one chance in two, and the
-  delay from 1 to 100 µs to that plus 20 µs to 5 ms; `stall_reset_ns` and
-  `connect_timeout_ns` stay the world's at open. Only `network` changes
-  (`vsr_sim_set_faults` with `ioc.faults`' disk and clock faults), so the
-  disk and clock faults other families drew stay.
+  delay from 1 to 100 µs to that plus 20 µs to 5 ms; `stall_reset_ns`,
+  `connect_timeout_ns` and `partition_retransmit` stay the world's at open.
+  Explicit resets and random drops still work with flag `2048` set. Only
+  `network` changes (`vsr_sim_set_faults` with `ioc.faults`' disk and clock
+  faults), so the disk and clock faults other families drew stay.
 - **`256`.** By weight: begin a request on an idle lane (6), begin a read in a
   program that has none open (2), crash a program and start it again with its
   saved state (1), or without (1), while the budgets of abandoned requests and
