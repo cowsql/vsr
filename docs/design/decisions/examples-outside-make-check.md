@@ -17,9 +17,10 @@ removes it and `make dist` ships its sources. `make`, `make check`,
 `examples/kv-loopback`, builds nothing and tries it on request. `make format` and
 `make shellcheck` cover the directory like any other.
 
-The shared Jepsen job builds it and runs the script, then the Jepsen test in
-`tests/jepsen/`. `jepsen.yml` calls it for fault-free runs on all but docs-only
-pull requests. `jepsen-faults.yml` calls it for fault runs on pull requests
+The shared Jepsen job builds it (or reuses the first comparison batch's
+binary) and runs the script, then the Jepsen test in `tests/jepsen/`.
+`jepsen.yml` calls it for fault-free runs on all but docs-only pull requests.
+`jepsen-faults.yml` calls it for fault runs on pull requests
 that touch the example, the Jepsen test or a Jepsen workflow. Both also run
 nightly and by hand.
 

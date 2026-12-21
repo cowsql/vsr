@@ -61,9 +61,11 @@
           op)))
     (teardown! [_ test] (nemesis/teardown! partitioner test))))
 
+(def ^:private partition-targets [:one :majorities-ring :bridge])
+
 (defn- fault-package [db faults interval]
   (let [options {:db db, :faults faults, :interval interval
-                 :partition {:targets [:one :majorities-ring :bridge]}
+                 :partition {:targets partition-targets}
                  :pause     {:targets [:one :all]}}
         ; Disabled packages must not set up their controls (e.g. shaping).
         packages (cond-> []
@@ -109,7 +111,7 @@
            (if package
              {:net nodes/net
               :nemesis (cond-> (:nemesis package)
-                         (progress-clock/requested? faults) progress-clock/observe)
+                         (progress-clock/requested? faults) (progress-clock/observe partition-targets))
               :generator (fault-load options package)}
              {:generator (gen/time-limit time-limit (load-generator rate (transactions)))}))))
 

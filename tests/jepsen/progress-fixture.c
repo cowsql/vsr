@@ -1,7 +1,9 @@
 /* Independent three-node timeline for run-ci-test, using the service's
  * writer. The final heal is at 9.5s, not its 9.0s invocation. Node 2 first
  * installs the old prefix, then chooses a new one and makes it effective
- * later. No message goes from node 1 to node 3 despite the accepted queue. */
+ * later. No message goes from node 1 to node 3 despite the accepted queue.
+ * Cohort histories also place a bridge at 1.1s..8.5s, with an old choice
+ * repeated and then (except in the silent variant) a higher choice. */
 #include "config.h"
 
 #include "kv-progress.h"
@@ -50,7 +52,12 @@ static void node(uint32_t id, const char *path, const char *mode)
     struct kv_progress p = {.file = fopen(path, "w")};
     CHECK(p.file != NULL);
     CHECK(kv_progress_begin(p.file, id, ORIGIN - MS));
+    bool cohort = strncmp(mode, "progress-cohort", 15) == 0;
     if (id == 1) {
+        if (cohort)
+            commit(&p, 500, 100000, 'C', 1, 0, 0, 20);
+        if (strcmp(mode, "progress-cohort-boundary") == 0)
+            commit(&p, 8490, 20 * MS, 'C', 1, 0, 30, 35);
         commit(&p, 9200, 100000, 'C', 1, 0, 0, 40);
         commit(&p, 9300, 100000, 'A', 1, 1, 0, 40);
         if (strcmp(mode, "progress-overlap") == 0)
@@ -62,6 +69,12 @@ static void node(uint32_t id, const char *path, const char *mode)
         if (strcmp(mode, "progress-first-overlap") == 0)
             commit(&p, 10090, 30 * MS, 'C', 1, 0, 40, 42);
     } else if (id == 2) {
+        if (cohort) {
+            commit(&p, 2000, 100000, 'A', 1, 1, 0, 20);
+            commit(&p, 2500, 100000, 'C', 2, 0, 0, 20);
+            if (strcmp(mode, "progress-cohort-silent") != 0)
+                commit(&p, 3100, 100000, 'C', 2, 0, 20, 30);
+        }
         commit(&p, 9700, 100000, 'A', 1, 1, 0, 40);
         call(&p, 9900, 'R', 2, strcmp(mode, "progress-unmatched") == 0 ? 6 : 5);
         if (strcmp(mode, "progress-silent") != 0) {

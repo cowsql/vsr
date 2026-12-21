@@ -1,5 +1,5 @@
 (ns vsr.kv.progress-clock
-  "Temporary clock calibration for the hosted partition comparison."
+  "Temporary clock calibration and receipt options for the hosted partition comparison."
   (:require [clojure.tools.logging :refer [warn]]
             [jepsen [nemesis :as nemesis]
                     [store :as store]
@@ -24,12 +24,25 @@
     (catch Exception e
       (warn e "Unable to save comparison clock calibration"))))
 
-(defn observe [delegate]
+(defn- record-options! [test targets]
+  (try
+    ;; The combined chooser draws uniformly from this list, not from its
+    ;; distinct labels. Keep the weights tied to the list used for this run.
+    (let [options (select-keys test [:kv :faults :nodes :concurrency :time-limit
+                                    :rate :min-ok :nemesis-interval :settle
+                                    :recovery :min-recovery-ok])]
+      (spit (store/path! test "comparison-options.edn")
+            (str (pr-str (assoc options :partition-weights (frequencies targets))) "\n")))
+    (catch Exception e
+      (warn e "Unable to save comparison options"))))
+
+(defn observe [delegate targets]
   (reify nemesis/Nemesis
     (setup! [_ test]
       (anchor! :begin test)
+      (record-options! test targets)
       (let [ready (nemesis/setup! delegate test)]
-        (if (satisfies? nemesis/Nemesis ready) (observe ready) ready)))
+        (if (satisfies? nemesis/Nemesis ready) (observe ready targets) ready)))
     (invoke! [_ test op]
       (nemesis/invoke! delegate test op))
     (teardown! [_ test]

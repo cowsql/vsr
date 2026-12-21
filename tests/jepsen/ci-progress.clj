@@ -125,13 +125,6 @@
                   (format "monotonic ns %d..%d" start (or end last))))
       (printf "%s: %s\n" path (name status)))))
 
-(defn- final-heal [ops]
-  (->> ops
-       (filter #(and (= :nemesis (:process %)) (= :info (:type %))
-                     (= :final-stop-partition (:f %)) (= :network-healed (:value %))
-                     (not (:error %)) (not (:exception %))))
-       last :time))
-
 (defn- observed-before? [a b]
   (or (< (:hi a) (:lo b))
       (and (= (:node a) (:node b)) (< (:index a) (:index b)))))
@@ -145,56 +138,79 @@
         (recur (rest cs) (cons a as) (max frontier (:through (first cs))))
         (or (> (:through a) frontier) (recur cs as frontier))))))
 
-(defn- group-progress! [traces rows origin heal]
-  (let [base (when (and origin heal) (+ origin heal))
-        choices (filter #(= :choice (:kind %)) rows)
-        advances (filter #(= :advance (:kind %)) rows)
-        covered? (and origin (every? #(and (= :complete (:status %)) (zero? (:dropped %))
-                                           (<= (:start %) origin)) traces))
-        limit (when covered? (apply min (map :end traces)))
-        unknown #(printf "first new group commit unknown: %s\n" %)]
+(defn- group-evidence [traces rows origin]
+  (let [choices (filter #(= :choice (:kind %)) rows)
+        advances (filter #(= :advance (:kind %)) rows)]
     (cond
-      (nil? heal) (unknown "no successful final heal completion")
-      (nil? origin) (unknown "no history clock calibration")
-      (not covered?) (unknown "incomplete trace coverage")
-      (<= limit base) (unknown "group coverage ends before post-heal observation")
-      (some #(pos? (:epoch %)) (concat choices advances)) (unknown "not a fixed epoch-zero group")
-      (unaccounted-advance? choices advances) (unknown "effective prefix lacks a recorded choice")
+      (nil? origin) {:unknown "no history clock calibration"}
+      (not-every? #(and (= :complete (:status %)) (zero? (:dropped %))
+                        (<= (:start %) origin)) traces) {:unknown "incomplete trace coverage"}
+      (some #(pos? (:epoch %)) (concat choices advances)) {:unknown "not a fixed epoch-zero group"}
+      (unaccounted-advance? choices advances) {:unknown "effective prefix lacks a recorded choice"}
+      :else {:choices choices :advances advances :origin origin :limit (apply min (map :end traces))})))
+
+(defn- window-progress [{:keys [choices origin limit unknown]} start stop]
+  ;; Both windows start at a confirmed completion. A bridge ends at repair
+  ;; invocation (exclusive); final heal is followed to the common trace end.
+  ;; Only choices above the group's prior high-water mark can move it.
+  (if unknown
+    {:unknown unknown}
+    (let [base (+ origin start)
+          end (if stop (+ origin stop) limit)]
+      (cond
+        (and stop (> end limit)) {:unknown "common trace coverage ends before bridge repair"}
+        (and (nil? stop) (<= limit base)) {:unknown "group coverage ends before post-heal observation"}
+        :else
+        (let [prior (reduce max 0 (map :through (filter #(< (:hi %) base) choices)))
+              new-choices (filter #(> (:through %) prior) choices)
+              in-window (filter #(and (> (:lo %) base) (if stop (< (:lo %) end) (<= (:lo %) end))) new-choices)
+              certain (filter #(if stop (< (:hi %) end) (<= (:hi %) end)) in-window)
+              through (reduce max prior (map :through certain))
+              earliest-end (when (seq certain) (reduce min (map :hi certain)))
+              overlap (when earliest-end (filter #(<= (:lo %) earliest-end) in-window))
+              possible-first (remove (fn [candidate] (some #(observed-before? % candidate) overlap)) overlap)]
+          (if (some #(<= (:lo %) base (:hi %)) new-choices)
+            {:unknown (if stop "choice overlaps bridge start" "choice overlaps final heal")}
+            {:prior prior :through through :base base :length (- end base)
+             :end-uncertain? (some #(> (:through %) through) in-window)
+             :first-by earliest-end :possible-first possible-first}))))))
+
+(defn- report-after-heal! [group heal]
+  (let [unknown! #(printf "first new group commit unknown: %s\n" %)
+        {:keys [unknown prior base length possible-first first-by end-uncertain?]}
+        (when heal (window-progress group heal nil))]
+    (cond
+      (nil? heal) (unknown! "no successful final heal completion")
+      unknown (unknown! unknown)
       :else
-      (let [prior (reduce max 0 (map :through (filter #(< (:hi %) base) choices)))
-            new-choices (filter #(> (:through %) prior) choices)
-            post (filter #(> (:lo %) base) new-choices)
-            earliest-end (first (sort-by :hi post))
-            possible-first (when earliest-end
-                             (let [overlap (filter #(<= (:lo %) (:hi earliest-end)) post)]
-                               (remove (fn [candidate]
-                                         (some #(observed-before? % candidate) overlap))
-                                       overlap)))]
-        (if (some #(<= (:lo %) base (:hi %)) new-choices)
-          (unknown "choice overlaps final heal")
-          (do
-            (printf "group frontier at heal: %d; common trace limit +%.6fs\n"
-                    prior (seconds (- limit base)))
-            (cond
-              (not-any? #(<= (:lo %) limit) post)
-              (printf "no new group commit observed through +%.6fs\n" (seconds (- limit base)))
+      (do
+        (printf "group frontier at heal: %d; common trace limit +%.6fs\n" prior (seconds length))
+        (cond
+          (and (not first-by) end-uncertain?) (unknown! "choice overlaps common trace limit")
+          (not first-by) (printf "no new group commit observed through +%.6fs\n" (seconds length))
+          (not= 1 (count possible-first))
+          (printf "first new group commit identity ambiguous across %d choices at %s after heal\n"
+                  (count possible-first) (interval base (apply min (map :lo possible-first)) first-by))
+          :else
+          (let [{:keys [node epoch view through lo hi]} (first possible-first)]
+            (printf "first new group commit after final heal: n%d epoch=%d view=%d ops=%d..%d choice=%s\n"
+                    node epoch view (inc prior) through (interval base lo hi))
+            (doseq [node nodes]
+              (if-let [a (first (filter #(and (= node (:node %)) (> (:through %) prior)) (:advances group)))]
+                (printf "  n%d effective through %d (view %d) at %s\n"
+                        node (:through a) (:view a) (interval base (:lo a) (:hi a)))
+                (printf "  n%d no effective advance above %d observed\n" node prior)))))))))
 
-              (> (:hi earliest-end) limit) (unknown "choice overlaps common trace limit")
-
-              (not= 1 (count possible-first))
-              (printf "first new group commit identity ambiguous across %d choices at %s after heal\n"
-                      (count possible-first)
-                      (interval base (apply min (map :lo possible-first)) (:hi earliest-end)))
-
-              :else
-              (let [{:keys [node epoch view through lo hi]} (first possible-first)]
-                (printf "first new group commit after final heal: n%d epoch=%d view=%d ops=%d..%d choice=%s\n"
-                        node epoch view (inc prior) through (interval base lo hi))
-                (doseq [node nodes]
-                  (if-let [a (first (filter #(and (= node (:node %)) (> (:through %) prior)) advances))]
-                    (printf "  n%d effective through %d (view %d) at %s\n"
-                            node (:through a) (:view a) (interval base (:lo a) (:hi a)))
-                    (printf "  n%d no effective advance above %d observed\n" node prior)))))))))))
+(defn- report-bridges! [group bridges]
+  (when-not (seq bridges) (println "bridge progress: no confirmed bridge windows"))
+  (doseq [{:keys [start stop]} bridges
+          :let [{:keys [unknown prior through end-uncertain?]} (window-progress group start stop)]]
+    (printf "bridge %.3fs..%.3fs: " (seconds start) (seconds stop))
+    (cond
+      unknown (printf "group frontier unknown: %s\n" unknown)
+      end-uncertain? (printf "group frontier %d -> unknown (at least %d; higher choice overlaps repair invocation)\n"
+                             prior through)
+      :else (printf "group frontier %d -> %d\n" prior through))))
 
 (defn- report-local-progress! [rows origin heal]
   (when (and origin heal)
@@ -327,19 +343,20 @@
       (catch java.io.FileNotFoundException _ (printf "%s: %s\n" path (if (.exists file) "unreadable" "missing")))
       (catch Exception _ (printf "%s: unreadable or malformed\n" path)))))
 
-(defn report! [run ops]
+(defn report! [run {:keys [heal bridges]}]
   (let [{:keys [origin wall why]} (calibration run)
-        heal (final-heal ops)
         traces (mapv #(read-trace run %) nodes)
         rows (mapcat :rows traces)
-        phases (frequencies (map :kind rows))]
+        phases (frequencies (map :kind rows))
+        group (group-evidence traces rows origin)]
     (if origin
       (println "progress clock: shared Linux monotonic ns; observation intervals are whole turns")
       (println "progress clock: history origin unavailable"))
     (when heal (printf "final network heal completion: %.9fs (history)\n" (seconds heal)))
     (doseq [[node trace] (map vector nodes traces)] (trace-coverage! node trace origin))
     (printf "commit observations: quorum choices=%d effective advances=%d\n" (phases :choice 0) (phases :advance 0))
-    (group-progress! traces rows origin heal)
+    (report-after-heal! group heal)
+    (report-bridges! group bridges)
     (report-local-progress! rows origin heal)
     (report-delivery! rows origin heal)
     (println (if (and wall heal)

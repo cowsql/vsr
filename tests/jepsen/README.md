@@ -183,6 +183,7 @@ setup, the transport or the service.
 | `n1/`, `n2/`, `n3/` | each server's stderr, `server.log`, and exit status, `server.exit` |
 | `n*/peer-sockets.log` | timestamped peer TCP snapshots (fault runs only) |
 | `n*/progress.log`, `progress-clock.edn` | temporary commit and view delivery observations with clock calibration (hosted comparison only) |
+| `comparison-options.edn` | actual workload options and the shared chooser's target weights (hosted comparison only) |
 | `clients/` | the stderr of each `kv client` |
 
 `server.early` in a node's directory says that the server had ended before its
@@ -259,15 +260,25 @@ Their alignment assumes no intervening wall-clock step: discordant anchors
 are not aligned, and agreeing ones cannot rule out a step that reversed.
 The commit calculation does not use wall time.
 
-For this fresh, fixed epoch-zero group, the largest quorum-chosen prefix
-before the successful final partition-heal **completion** is the group
-frontier. Repeating an earlier choice or advancing a backup to that prefix
-does not move it. The report identifies the first new choice beyond it and
-shows when nodes make that progress effective, or reports the minimum
-coverage end or ambiguity. A missing trace, bad or missing footer, counted
-loss, unreadable row or uncertified clock is not silence. The writer keeps at
-most 1,024 observations per turn and 262,144 rows per node; interrupted files
-can also be missing rows whose count is unknown.
+For this fresh, fixed epoch-zero group, the frontier at a boundary is the
+largest prefix chosen by a quorum before that boundary. Repeating an earlier
+choice, advancing a backup to that prefix, and client replies do not move it.
+After final heal **completion**, the report identifies the first choice above
+the frontier and shows when nodes make it effective, or reports the minimum
+coverage end or ambiguity. For each confirmed bridge, it reports the group's
+frontier at the start and just before repair invocation. A turn that straddles
+a boundary can make the frontier unknown. A missing trace, bad or missing
+footer, counted loss, unreadable row or uncertified clock is not silence. The
+writer keeps at most 1,024 observations per turn and 262,144 rows per node;
+interrupted files can also be missing rows whose count is unknown.
+
+Each target's log line gives the number of requested cuts in the history and
+an unordered list of active durations, including `unknown` entries. A duration
+covers the fully installed cut, from successful start completion to confirmed
+repair's invocation, not the time spent applying or removing rules. If a repair
+is not confirmed, later additive starts cannot establish a separate active
+interval until a repair is confirmed. Duration lines round to milliseconds;
+`history.edn` has the nanosecond timestamps.
 
 For runs with a verified checker receipt, the CI log gives trace coverage and
 loss, new choices and effective progress, queued and decoded view traffic by
@@ -376,10 +387,11 @@ runs the fault plan, not the fault-free plan.
 | --- | --- | --- | --- |
 | `jepsen.yml` | three strict runs without `--nemesis` | 30 s of load | `jepsen-store` |
 | `jepsen-faults.yml` | `partition` (marked), `pause`, `partition,pause` | 60 s before cleanup; other options use defaults | `jepsen-faults-store` |
+| `jepsen-faults.yml` (PR only, temporary baseline) | two batches of five random `partition` trials (marked) | 60 s before cleanup; other options use defaults | `jepsen-partition-baseline-{1,2}-ATTEMPT` |
 
-Both call `jepsen-job.yml` with the run list, time limit and artifact name. Each
+Both workflows call `jepsen-job.yml` with the run list, time limit and artifact name. Each
 20-minute job checks `cluster` (including whether it needs `sudo`, connectivity,
-exit statuses and cleanup), builds with ASan and UBSan, runs `examples/kv-loopback`
+exit statuses and cleanup), prepares the ASan/UBSan build, runs `examples/kv-loopback`
 (a skip fails the job), and runs `lein test` with pinned Leiningen and the
 `run-ci-test` status and diagnostic fixtures. The report in the run step logs each run's
 counts, fault windows, slow or unsuccessful client operations and server log
@@ -388,7 +400,16 @@ during a partition, and a client stall during a pause; a scheduled event alone
 doesn't show an effect. The job attempts to archive `store/` even on failure,
 with each invocation kept in its own directory inside the archive.
 
-Only the partition-only run is marked for
+Only partition-only runs are marked for
 [open/jepsen-partition-recovery](../../docs/design/open/jepsen-partition-recovery.md).
 The checker is unchanged. The job summary records a marked pass or checker
-refusal; setup, startup and cluster errors still fail the job.
+refusal; setup, startup, cluster and missing or contradictory checker receipts
+still fail the job.
+
+The first baseline batch publishes the traced `kv` binary for the second batch
+to run byte-for-byte. In each batch's **Run Jepsen plan** log, the identity line
+links each run to its archive. For a complete receipt, open
+`store/ci.*/TRIAL/` in that archive: `identity` records the commit, binary digest,
+batch, trial and CI IDs, `verdict` is the JVM exit status, and `report.log` has
+the same diagnostics as the CI log. `store/latest/` under the trial has the
+checker results, comparison options, history, and raw observations.
