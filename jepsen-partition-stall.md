@@ -54,20 +54,21 @@ fits every fact above, but nobody has measured it.
 
 ### 1. Prove the cause
 
-- Reproduce the stall with a fixed schedule of cuts, not the random one, that
-  fails most of the time on unchanged `main`. Start from the recorded one: a
-  `:majorities-ring` cut of about 18 s, then `:one`, then the heal.
-- During it, sample every peer connection in each node's namespace, for
+- Sample ordinary random hosted partition-only runs with unchanged engine
+  behaviour. There is no fixed Linux fault schedule. Add the random bridge
+  before the baseline so both cohorts draw from the same targets with the
+  same chances. Preserve the plan, workload, clocks and checker across sets.
+- During each run, sample every peer connection in each node's namespace, for
   instance with `ss -tino`: retransmission timer, backoff, unacknowledged
   bytes and time since the last receive. Record which view messages each
   server sends and receives, with times. Tracing in the engine or the service
   for this is temporary.
 - The suspect is confirmed if the stall lasts as long as a silent direction
-  does, and ends when it delivers. As a cross-check, killing the silent
-  connections after the heal (`ss -K`, where the kernel has it) should end the
-  stall at once.
-- If the measurements say otherwise, follow them. The rest of this draft then
-  applies to the cause that was found.
+  does, and ends when it delivers, with view traffic and quorum progress
+  explaining the connection. Look for counterexamples in recovered runs.
+  Observe only; do not interrupt connections to test the hypothesis. If no
+  sampled baseline stalls or evidence is inconclusive, report and ask before
+  selecting a fix. If a different cause is established, follow the evidence.
 
 ### 2. Fix it
 
@@ -141,9 +142,14 @@ an existing public call, stop and ask first, with the evidence.
 
 ## How to check the whole
 
-- The fixed schedule of part 1 fails on unchanged `main` and passes with the
-  fix. Report how often, over how many runs, and how long after the heal the
-  first commit comes.
+- Report all of about ten hosted partition-only runs before and ten after the
+  fix. For each, report its recovery verdict, time from the successful final
+  heal completion to the first new group commit (or observation limit), and
+  the realized targets, counts and confirmed active durations by target.
+  Missing measurements are unknown. A client reply or a backup catching up
+  to an already committed prefix is not a new group commit. Relate timestamps
+  to history with explicit precision. Explain the loss of repeatability on
+  real Linux TCP; the simulation supplies the repeatable regression proof.
 - The regression test fails with the fix taken out.
 - At least 10 hosted partition-only runs in a row pass, unmarked. If a third
   of the runs still failed, 10 would pass by luck in fewer than 2 of 100
