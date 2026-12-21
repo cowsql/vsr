@@ -112,9 +112,10 @@ make benchmark             # tests/benchmark/core; use --disable-sanitize
 make examples/kv           # the key-value service; nothing else builds it
 ```
 
-`make examples/kv` is the only target that builds the service of
-[examples/README.md](../examples/README.md), so a change to the library can
-break it unseen (decisions/examples-outside-make-check). From the build
+`make examples/kv` builds the service of
+[examples/README.md](../examples/README.md) outside the default build and
+`make check` (decisions/examples-outside-make-check). A library-only pull request
+still sees example breakage in the fault-free Jepsen job. From the build
 directory, `../../examples/kv-loopback` tries it with three servers on loopback.
 It needs a ring, and exits 77 without one.
 
@@ -124,7 +125,7 @@ and Graphviz. From the repository root, with the service built:
 
 ```sh
 cd tests/jepsen
-lein test                  # the checker alone, on written histories
+lein test                  # checker, generator and control fixtures; no servers
 classpath=$(lein classpath)
 ./cluster "$(command -v java)" -Djava.awt.headless=true \
   -Dclojure.compile.path=/dev/shm/classes -cp "$classpath" \
@@ -176,8 +177,9 @@ option to use.
 
 ## Continuous integration
 
-Two workflows run on GitHub. The first, `.github/workflows/ci.yml`, runs one job
-on every pull request. It installs the packages that `make check` needs, runs `./bootstrap`, builds with Clang configured with
+Three workflows start jobs on GitHub. `.github/workflows/ci.yml` runs one job
+on every pull request. It installs the packages that `make check` needs,
+runs `./bootstrap`, builds with Clang configured with
 `--enable-werror` (so with ASan and UBSan), runs every test, and runs
 `tools/docs check`. For a pull request that changes only Markdown files or
 files under `docs/`, it runs `tools/docs check` alone.
@@ -192,19 +194,40 @@ The job doesn't stop at the first failure, so one run reports all it can find:
   An error in a library file leaves almost no test to run.
 - `tools/docs check` runs whatever failed before it.
 
-The second, `.github/workflows/jepsen.yml`, tests real processes. It runs every
-night, when someone starts it, and on pull requests that change `examples/`,
-`tests/jepsen/` or the workflow itself; other pull requests don't wait for it.
-Its one job, of 20 minutes at most, stops at the first failure. It:
+The other two workflows run nightly (`17 3 * * *` UTC), by hand, and on pull
+requests according to these filters:
 
-1. checks the script that makes the nodes, `tests/jepsen/cluster`;
-2. builds the library and `examples/kv` as `ci.yml` builds, with ASan and UBSan;
+| Workflow in `.github/workflows/` | Pull request filter | Run plan | Artifact |
+| --- | --- | --- | --- |
+| `jepsen.yml` | ignores `**.md` and `docs/**` | three strict runs without faults, 30 s each | `jepsen-store` |
+| `jepsen-faults.yml` | selects `examples/**`, `tests/jepsen/**` and `.github/workflows/jepsen*.yml` | `partition` (marked), `pause`, then `partition,pause`, 60 s of faults each | `jepsen-faults-store` |
+
+A library-only pull request runs the fault-free plan; a change only to
+`tests/jepsen/README.md` runs the fault plan, and a change to a Jepsen workflow
+runs both. `main` has no rule requiring these checks; if a Jepsen check becomes
+required, move its path-filter skip into the job, as in `ci.yml`, so skipped
+pull requests don't wait for a check that never starts.
+
+Both Jepsen workflows call `.github/workflows/jepsen-job.yml` with their run
+list, time limit and artifact name. Each 20-minute job:
+
+1. probes the namespace setup, exit statuses, connectivity and cleanup of
+   `tests/jepsen/cluster`;
+2. installs the build tools, Graphviz and nftables, and builds the library and
+   `examples/kv` with ASan and UBSan;
 3. runs `examples/kv-loopback`, for which a status of 77 is a failure too;
-4. runs `lein test` in `tests/jepsen`;
-5. runs the Jepsen test three times, with 30 seconds of load each.
+4. runs `lein test` and the CI runner's status fixtures;
+5. runs the plan sequentially and reports each run's counts and fault evidence.
 
-The histories and the logs of the servers and clients are the artifact
-`jepsen-store`, also when the job fails.
+The fault plan uses the CLI defaults of 10 s mean fault interval, 15 s settling
+and 10 s recovery; settling and recovery follow the timed phase and final
+cleanup. Each artifact archives the job's `store/` if it exists, including
+histories and server and client logs, even if a run fails. An unmarked run must
+pass. A fault run can be marked with an existing `docs/design/open/` record:
+the summary names the record whether the checker passes or refuses, and only
+a verified checker refusal (status 1 or 2) is tolerated. Setup, startup and
+cluster errors still fail the job. Only the partition-only run is marked
+([open/jepsen-partition-recovery](design/open/jepsen-partition-recovery.md)).
 
 Temper also runs `tools/docs check` at each delivery, through
 `.temper/hooks/deliver`. The other checks above run by hand.

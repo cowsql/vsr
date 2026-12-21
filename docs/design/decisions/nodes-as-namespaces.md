@@ -1,6 +1,6 @@
 # A test's nodes are network namespaces on one host
 
-Governs: `tests/jepsen/cluster`, `.github/workflows/jepsen.yml`
+Governs: `tests/jepsen/cluster`, `.github/workflows/jepsen-job.yml`
 
 A test that needs real processes on a real network gets its three nodes from
 `tests/jepsen/cluster`. Each node is a network namespace with its own address,
