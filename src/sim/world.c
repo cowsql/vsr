@@ -278,14 +278,14 @@ static void push_event(struct vsr_sim *sim, const struct vsr_sim_event *event)
     sim->events[at] = *event;
 }
 
-void vsr_sim_schedule(struct vsr_sim *sim, uint64_t due_ns, uint32_t kind,
-                      uint32_t node, uint32_t index, uint32_t peer,
-                      uint32_t generation)
+uint64_t vsr_sim_schedule(struct vsr_sim *sim, uint64_t due_ns, uint32_t kind,
+                          uint32_t node, uint32_t index, uint32_t peer,
+                          uint32_t generation)
 {
     struct vsr_sim_event event;
 
     if (due_ns == VSR_SIM_NEVER) {
-        return;
+        return 0;
     }
     memset(&event, 0, sizeof(event));
     event.due_ns = due_ns < sim->now_ns ? sim->now_ns : due_ns;
@@ -299,6 +299,7 @@ void vsr_sim_schedule(struct vsr_sim *sim, uint64_t due_ns, uint32_t kind,
         event.incarnation = sim->nodes[node].incarnation;
     }
     push_event(sim, &event);
+    return event.sequence;
 }
 
 static struct vsr_sim_event pop_event(struct vsr_sim *sim)
@@ -424,8 +425,9 @@ static bool dispatch(struct vsr_sim *sim, const struct vsr_sim_event *event)
         vsr_sim_exec_event(&sim->nodes[event->node], event->index);
         return true;
     case VSR_SIM_EVENT_SEGMENT:
-        return vsr_sim_net_segment(sim, event->index, event->peer,
-                                   event->generation);
+        return vsr_sim_net_segment(sim, event);
+    case VSR_SIM_EVENT_RETRY:
+        return vsr_sim_net_retry(sim, event);
     case VSR_SIM_EVENT_STALL:
         return vsr_sim_net_stall(sim, event->index, event->generation);
     default:
@@ -435,7 +437,7 @@ static bool dispatch(struct vsr_sim *sim, const struct vsr_sim_event *event)
 
 /* Whether dispatching the event would do anything. A cancelled op, a
  * superseded timer (TIMEOUT_UPDATE or a moved NOTIF), a crashed node,
- * a freed connection, or a segment that a partition stalled leave their
+ * a freed connection, or a segment or retry that was discarded leave their
  * events in the heap; they are not pending work, nor is a record on a hung
  * disk, so advance must not move the clock to them
  * (decisions/sim-errors-and-advance). */
@@ -446,8 +448,9 @@ static bool event_live(const struct vsr_sim *sim,
     case VSR_SIM_EVENT_OP:
         return event_op(sim, event) != NULL && !on_hung_disk(sim, event);
     case VSR_SIM_EVENT_SEGMENT:
-        return vsr_sim_net_segment_live(sim, event->index, event->peer,
-                                        event->generation, event->due_ns);
+        return vsr_sim_net_segment_live(sim, event);
+    case VSR_SIM_EVENT_RETRY:
+        return vsr_sim_net_retry_live(sim, event);
     case VSR_SIM_EVENT_STALL:
         return vsr_sim_net_stall_live(sim, event->index, event->generation);
     default:

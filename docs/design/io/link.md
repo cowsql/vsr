@@ -1,8 +1,8 @@
 # Links
 
-Covers: `src/io/link.c`, `src/io/link.h`
+Covers: `src/io/link.c`, `src/io/link.h`, `src/io/tcp.h`
 Contract: `include/vsr-io.h`
-Tests: `tests/unit/link.c`, `tests/integration/engine.c`, `tests/integration/kernel_refusals.c`
+Tests: `tests/unit/link.c`, `tests/integration/engine.c`, `tests/integration/kernel_refusals.c`, `tests/integration/uring_shared.c`, `tests/regression/partition_heal.c`
 
 ## Purpose
 
@@ -158,7 +158,7 @@ dialed link is pending at most `dial_timeout_ns`, and an accepted or
 adopted one `handshake_timeout_ns` from its handshake's start. An adopt
 with flags 0 waits only for its takeover. `stage` tracks progress within a
 state: the dial's two records, the `EXTERNAL` preamble send or receive,
-the `HANDSHAKE` op, and the tags of the `TCP_NODELAY` and takeover records
+the `HANDSHAKE` op, and the tags of the takeover and socket-option records
 on the connect slot.
 
 ### Descriptors and listeners
@@ -201,7 +201,15 @@ the next prepare.
 
 With `options.nodelay`, each taken-over socket gets one `TCP_NODELAY`
 record whose result is ignored, except a socket dialed to an `AF_UNIX`
-address (decisions/tcp-nodelay).
+address (decisions/tcp-nodelay). Independently of that flag, the engine
+attempts one `TCP_RTO_MAX_MS` of 1000 on each taken-over IPv4 or IPv6
+socket, including stream and adopted links. The dial or listener gives the
+family; for an adopted socket the engine asks with `GETSOCKOPT(SOL_SOCKET,
+SO_DOMAIN)` and requires a full `int` result. The fixed-file option records
+share the connect slot one at a time, independently of send and receive.
+The engine does not set the ceiling on a Unix socket or after a failed
+family query, and it ignores a refused setter
+(decisions/peer-retransmission-bound).
 
 ### Dialing and LINK_WANTED
 
@@ -241,6 +249,17 @@ Once a fault ends, a wanted node with an address is linked again within
 round trips: a dial in flight when the fault ends fails within the dial
 timeout, the next waits at most the capped backoff, and that one meets no
 fault (`test_dial_recovery`; over real engines, `kernel_refusals`).
+
+If the carrier survives instead, a sender with unacknowledged data and
+`TCP_RTO_MAX_MS` successfully set to 1000 has at most about one second
+of retransmission backoff left when packet delivery resumes, provided the
+current interval was armed under the cap. Each direction has its own timer;
+add scheduling, delivery, and the work of processing the request and its
+replies. This bounds TCP silence, not an election, an idle application's
+next send, or a commit without a healthy quorum. The cap also shortens
+Linux's established-data retry budget (decisions/peer-retransmission-bound).
+A sender that exhausts it loses the carrier instead: the relink bound above
+applies once the node is wanted, not a second TCP resume guarantee.
 
 ### TRUSTED handshake
 
@@ -498,7 +517,7 @@ drops the build unless a send is in flight. A link with no descriptor and
 no record that could still produce one frees at once. Otherwise prepare
 emits the teardown on the shutdown slot, once the caller has returned an
 `EXTERNAL` descriptor, a paused receive's `CANCEL` has completed, and a
-`SOCKET`, `TCP_NODELAY` or takeover record on the connect slot has
+`SOCKET`, takeover or socket-option record on the connect slot has
 completed:
 
 - an installed link: `SHUTDOWN`, a `CANCEL` of the receive if armed, and a
@@ -587,6 +606,10 @@ sockets, and checks records, completions and pool references:
   refusals of bad preambles, headers, modes and nodes, the own node
   refused in every path, adopt, revoke and address change (invariants 1,
   8).
+- `test_dial_accept_sockopts` and `test_adopt_sockopts`: both Internet
+  families, no RTO option on Unix or an unknown domain, nonblocking data
+  progress, refused options and teardown waiting for an option's completion
+  (invariants 8, 11).
 - `test_election`: a simultaneous dial elects the same carrier on both
   ends, and the idle timeout closes the other link (invariant 3).
 - `test_listener_setup`, `test_listener_accept` and
@@ -612,8 +635,8 @@ sockets, and checks records, completions and pool references:
   link loss, a carrier change with a frame half sent, translation
   rejection, sticky socket refusal, and a seeded two-engine walk
   (invariants 4 to 7).
-- `test_stream`: stream links, their refusals, `EBUSY`, `ELIMIT` and the
-  idle exemption.
+- `test_stream`: stream links, their TCP cap, refusals, `EBUSY`, `ELIMIT`
+  and the idle exemption.
 - `test_review_failed_send_closing`, `test_review_link_wanted_retiring`,
   `test_review_teardown_cancel` and `test_review_handshakes_due`: the
   closing paths (invariants 7, 11, 12).
@@ -630,6 +653,25 @@ node whose listener fails for a while in a running group.
 `tests/integration/kernel_refusals.c` fails the module's records with each
 shortage and environment errno, and measures how soon every node is linked
 again once the dial side, the listeners or the network stop failing.
+`tests/regression/partition_heal.c` cuts the sole TCP carrier of a warmed
+quorum for 3.410 s and submits a fresh command during the cut. In the
+survival case both ends keep that carrier. The heal-to-reply deadline is
+1 s plus 5 ms for delivery, store work and fixture scheduling; the reply
+must match the applied request and digest history. Without the setter the
+same schedule misses this deadline. This measures a commit with the view
+held steady, not a general commit bound.
+
+The reset case sets the simulator's stall expiry to 14.4 s, the modeled
+Linux threshold in decisions/peer-retransmission-bound, not a measured
+Linux timeout. After the carrier dies, it observes renewed demand, then a
+dial timing out in the cut. It heals during the first backoff and checks
+the replacement handshake separately from the commit. The relink bound
+in this fixture is 364 ms (40 ms dial timeout, 16 × 20 ms capped backoff,
+and 4 ms for CONNECT and the two HELLOs). `kernel_refusals` also checks the
+relink bound with the backoff already at its cap and a dial in flight.
+
+`tests/integration/uring_shared.c` adopts a real IPv6 link and verifies
+its cap on the engine's fixed file.
 `tests/integration/streams.c` (`test_burst`) checks a stream link's held runs and pause, and
 `tests/integration/executor_conformance.c` the `AF_UNIX` zero-copy refusal
 on both executors.

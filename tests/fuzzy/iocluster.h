@@ -34,7 +34,8 @@ enum ioc_flag {
     IOC_NETWORK = 128u,   /* iocluster_network.c */
     IOC_LIBRARY = 256u,   /* iocluster_clients.c */
     IOC_DAMAGE = 512u,    /* iocluster_damage.c */
-    IOC_KERNEL = 1024u    /* iocluster_kernel.c */
+    IOC_KERNEL = 1024u,   /* iocluster_kernel.c */
+    IOC_PARTITION_RETRANSMIT = 2048u /* modifies IOC_PARTITIONS */
 }; /* 64: not used, and refused. */
 
 /* The base's clients, iow_client(1) to iow_client(IOC_CLIENTS), and those of

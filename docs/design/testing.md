@@ -100,7 +100,7 @@ The H, S, W, E, F and X oracles that this doc cites are in
 | Integration, core | `INTEGRATION_TESTS` over the in-memory host | `memory_cluster` | H1 to H11 |
 | Integration, API | `api_contract`; `libheader.a` | none | its own checks; compilation |
 | Integration, I/O | `uring_smoke`, `uring_shared`, `uring_refusals`, `executor_conformance` | `uring_executor`, `faulty_executor` | its own checks; E1 to E3 |
-| I/O world | `engine`, `streams`, `snapshots`, `crash_points`, `restart`, `log_room`, `full_disk`, `uring_faults`, `kernel_refusals`, `kv_world`; `regression/compare_load_order`, `regression/completion_priority`, `regression/kv_small_replies` | `io_world` | W1 to W8 |
+| I/O world | `engine`, `streams`, `snapshots`, `crash_points`, `restart`, `log_room`, `full_disk`, `uring_faults`, `kernel_refusals`, `kv_world`; `regression/compare_load_order`, `regression/completion_priority`, `regression/kv_small_replies`, `regression/partition_heal` | `io_world` | W1 to W8 |
 | Regression | `REGRESSION_TESTS`, `tests/regression/` | `memory_cluster`, `io_world` or none | the harness's, plus the test's own |
 | Seeded scheduler | `cluster`, `cluster_extended`, `cluster_late_votes`, `cluster_late_membership`, `cluster_room` of `FUZZY_TESTS` | `tests/fuzzy/scenario.c` over `memory_cluster` | H1 to H11, S1 to S7 |
 | Seeded I/O scheduler | `iocluster` of `FUZZY_TESTS` ([iocluster.md](iocluster.md)) | `tests/fuzzy/iocluster.c` over `io_world`; `linearize` | I1 to I11, W1 to W5, W7, W8 |
@@ -304,7 +304,7 @@ run on every action of every scheduler run and of every test over
 | Obligation | Coverage | Where |
 | --- | --- | --- |
 | Message loss, duplication, reordering | Covered | Scheduler, every profile (`drop`, `duplicate`, `deliver` actions) |
-| Partitions | Covered | Scheduler flag `4` |
+| Partitions | Covered | Scheduler flag `4`; `partition_heal` (simulated quorum commit on a surviving TCP carrier and on a replacement after expiry); `iocluster` profile 2180 (surviving TCP partitions with other network faults) |
 | Concurrent view changes and recovery; recovery during view change | Covered | Scheduler flag `8` (crashes in VIEW_CHANGE, RECOVERING, TRANSITIONING, up to `f` down) and `128` (votes and calls that outlive their sender's state); `view_change_edges` (`recovering_primary`, `restart_while_recovering`, `skew_and_interrupt`); `transitions`; regressions `review_epoch_recovery_vote`, `epoch_announcement_recovery`, `late_vote` (votes and calls of runs that lost their state), `recovery_below_view` (a recovery below the view that the member stored), `recovery_before_boundary` (recovery of a log that ends in a RECONFIGURE, undecided or committed) |
 | Restart without state of a replica that a RECONFIGURE admitted | Covered | Regression `admitted_recovery` (both policies, an outdated replicated store, a second restart, epochs in between, a crash after each effect of the handoff). With flags `32` and `128` the scheduler reaches it: without the debt, seed 3 of profile 160 fails S3 |
 | Lost voter in an epoch with `f = 0` | Covered | `admitted_recovery` (both policies: primary learns the epoch from a backup missing its proposal; backup restarts from a partial prefix that crosses the boundary; a durable NORMAL record with debt also stays fenced) |

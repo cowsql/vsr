@@ -39,8 +39,8 @@ src_libvsr_a_SOURCES += src/io/crc32c.c src/io/crc32c.h src/io/cursor.c \
 src_libvsr_a_SOURCES += src/io/cursor.h src/io/wire.h src/io/codec.h \
   src/io/pool.h src/io/slots.h src/io/deadline.h src/io/link.h \
   src/io/stream.h src/io/store.h src/io/snapshot.h src/io/engine.h \
-  src/io/errors.h src/io/uring.h src/io/uapi/io_uring.h src/io/uapi/io_uring/zcrx.h \
-  src/sim/sim.h
+  src/io/errors.h src/io/tcp.h src/io/uring.h src/io/uapi/io_uring.h \
+  src/io/uapi/io_uring/zcrx.h src/sim/sim.h
 noinst_HEADERS = tests/lib/check.h
 
 UNIT_TESTS = tests/unit/checked tests/unit/objects tests/unit/random tests/unit/memory \
@@ -85,6 +85,7 @@ REGRESSION_TESTS = tests/regression/trim_resend \
   tests/regression/dead_backup_apply \
   tests/regression/held_store_deadline tests/regression/compare_load_order \
   tests/regression/completion_priority tests/regression/kv_small_replies \
+  tests/regression/partition_heal \
   tests/regression/late_vote tests/regression/recovery_before_boundary \
   tests/regression/admitted_recovery tests/regression/witness_recovery \
   tests/regression/handoff_refuses_discovery \
@@ -532,6 +533,9 @@ tests_regression_kv_small_replies_SOURCES = \
   tests/regression/kv_small_replies.c $(IO_WORLD) \
   tests/lib/kv_application.c tests/lib/kv_application.h
 tests_regression_kv_small_replies_LDADD = $(LIBVSR)
+tests_regression_partition_heal_SOURCES = \
+  tests/regression/partition_heal.c $(IO_WORLD)
+tests_regression_partition_heal_LDADD = $(LIBVSR)
 tests_regression_api_init_out_SOURCES = tests/regression/api_init_out.c
 tests_regression_api_init_out_LDADD = $(LIBVSR)
 CLUSTER_SCENARIO = tests/fuzzy/scenario.c tests/fuzzy/scenario.h \
@@ -687,6 +691,7 @@ EXTRA_DIST = \
   README.md docs/protocol.md docs/vsr-api.md docs/development.md \
   src/io/uapi/README.md tests/README.md tests/regression/README.md \
   tests/benchmark/README.md tests/jepsen/README.md tests/jepsen/cluster \
+  tests/jepsen/tcp-resume.py \
   tests/jepsen/run-ci tests/jepsen/run-ci-test tests/jepsen/ci-report.clj \
   tests/jepsen/project.clj tests/jepsen/src/vsr/kv.clj \
   tests/jepsen/src/vsr/kv/checker.clj tests/jepsen/src/vsr/kv/client.clj \

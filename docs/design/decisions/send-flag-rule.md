@@ -45,7 +45,8 @@ Rejected:
 - Choosing by address family when the link is made: an adopted
   descriptor's family is unknown without a synchronous call, which the
   engine's primitives may not make (decisions/pure-engine-primitives).
-- A `GETSOCKOPT` of `SO_DOMAIN` at adoption: a round trip per link for what
-  the refusal already tells.
+- Waiting for `GETSOCKOPT(SO_DOMAIN)` at adoption to choose send flags:
+  a round trip for what the refusal already tells. The query for the TCP
+  retransmission cap does not gate sends (decisions/peer-retransmission-bound).
 - An executor that silently downgrades the send: it breaks the
   two-completion contract of a zero-copy send.

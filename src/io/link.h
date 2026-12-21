@@ -208,8 +208,8 @@ struct vsr_io_send {
 };
 
 /* Progress of a link within its state: the dial's two records and the
- * EXTERNAL handshake's steps; the last two only tag records on the
- * connect slot. */
+ * EXTERNAL handshake's steps; the options and takeover only tag
+ * records on the connect slot. */
 enum vsr_io_link_stage {
     VSR_IO_STAGE_NONE,
     VSR_IO_STAGE_SOCKET,        /* CONNECTING: SOCKET to issue (raw_fd < 0). */
@@ -218,7 +218,9 @@ enum vsr_io_link_stage {
     VSR_IO_STAGE_PREAMBLE_RECV, /* EXTERNAL acceptor: 8-byte RECV pending. */
     VSR_IO_STAGE_HANDSHAKE,     /* EXTERNAL: op emitted, or to emit when
                                    handshake_op is 0. */
-    VSR_IO_STAGE_NODELAY,       /* Tag of the TCP_NODELAY record's slot. */
+    VSR_IO_STAGE_DOMAIN,        /* Read SO_DOMAIN on an adopted socket. */
+    VSR_IO_STAGE_RTO,           /* Set TCP_RTO_MAX_MS. */
+    VSR_IO_STAGE_NODELAY,       /* Set TCP_NODELAY. */
     VSR_IO_STAGE_INSTALL        /* The takeover's FILES_UPDATE (and the
                                    raw CLOSE chained to it) in flight. */
 };
@@ -242,8 +244,9 @@ struct vsr_io_link {
     uint64_t handshake_op;     /* EXTERNAL: op id of the HANDSHAKE, or 0. */
     struct vsr_io_address peer;
     uint32_t connect_slot;  /* The slot of SOCKET, CONNECT, the EXTERNAL
-                              preamble receive, TCP_NODELAY or the
-                              takeover, one at a time. */
+                              preamble receive, takeover or socket options,
+                              one at a time. */
+    int domain;             /* Socket family, or AF_UNSPEC if not known. */
     bool hello_sent;        /* Own preamble and HELLO written into the
                               build, as this end sends them (or none due). */
     bool hello_seen;        /* Peer's HELLO accepted. */
@@ -253,7 +256,9 @@ struct vsr_io_link {
                               could not take: the RECV is cancelled and not
                               re-armed until every held byte is carved. */
     bool recv_cancelled;    /* The pause's CANCEL of recv_slot was issued. */
-    bool nodelay_set;       /* TCP_NODELAY record issued (or not wanted). */
+    bool query_domain;      /* SO_DOMAIN still to issue for an adopted fd. */
+    bool rto_set;           /* TCP_RTO_MAX_MS record issued. */
+    bool nodelay_set;       /* TCP_NODELAY record issued. */
     bool plain_sends;       /* The socket refused a zero-copy send
                                (-EOPNOTSUPP: AF_UNIX): plain sends only
                                (decisions/send-flag-rule). */

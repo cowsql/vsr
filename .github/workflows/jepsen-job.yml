@@ -186,6 +186,16 @@ jobs:
           grep -rlF packages.microsoft.com /etc/apt/sources.list.d | xargs -r sudo rm -f
           sudo apt-get update
           sudo apt-get install -y autoconf automake make clang libclang-rt-dev graphviz nftables
+      - name: Measure TCP resume after heal
+        timeout-minutes: 1
+        run: |
+          case "$CLUSTER" in
+            sudo\ *) as=(sudo -n) ;;
+            *) as=() ;;
+          esac
+          # Put the watchdog outside cluster, with the privileges to kill it.
+          "${as[@]}" timeout --kill-after=1s 58s \
+            tests/jepsen/cluster python3 tests/jepsen/tcp-resume.py
       - name: Build the test programs with ASan and UBSan
         run: |
           ./bootstrap

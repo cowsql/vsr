@@ -125,8 +125,12 @@ struct vsr_sim;
  * between peers freely. drop loses a segment silently: the connection stalls
  * and is reset once stall_reset_ns pass, as a real stack gives up. corrupt
  * flips one to three bits in flight, which the engine's CRCs must catch.
- * A partition (vsr_sim_partition) drops every segment and connection attempt
- * between two nodes, and connections already open across it stall then
+ * A partition (vsr_sim_partition) holds segments and prevents connection
+ * attempts between two nodes. With partition_retransmit zero, open
+ * connections stall then reset. Otherwise TCP directions with held segments
+ * retry after 200 ms, doubling the wait on each miss up to the sending
+ * socket's TCP_RTO_MAX_MS ceiling (default 120 s). Only a retry after heal
+ * releases the bytes; retries do not exhaust. Random drops still stall and
  * reset. A node with no route to a peer sees CONNECT complete with
  * -EHOSTUNREACH after connect_timeout_ns, or -ECONNREFUSED at once when the
  * peer is up but nothing listens. split delivers a segment across two or
@@ -147,6 +151,7 @@ struct vsr_sim_network_faults {
     uint64_t delay_max_ns;
     uint64_t stall_reset_ns;
     uint64_t connect_timeout_ns;
+    uint32_t partition_retransmit;
 };
 
 /* Kinds of disk record, as bits. The vectored forms are READ and WRITE. PATH
@@ -343,9 +348,9 @@ struct vsr_io_registrar vsr_sim_registrar(struct vsr_sim *sim, uint32_t node);
  * and returns 0; when there is neither it returns -1, meaning only a harness
  * action or a wake can make progress. A cancelled or superseded timer
  * (TIMEOUT_UPDATE or an earlier NOTIF), a segment a partition or stall holds,
- * the events of a freed connection, the records of a hung disk, and the
- * events of a crashed node are not pending: they neither count nor move
- * the clock.
+ * a cancelled TCP retry, the events of a freed connection, the records of a
+ * hung disk, and the events of a crashed node are not pending: they neither
+ * count nor move the clock.
  * The harness pattern is: run every ready node's iteration, then advance.
  * A node that is ready is run before the clock moves, so a node never
  * misses its own deadline by more than the clock jitter it configured.

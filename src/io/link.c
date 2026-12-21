@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include "config.h"
 
 #include "io/link.h"
@@ -11,10 +12,10 @@
 #include "io/pool.h"
 #include "io/slots.h"
 #include "io/stream.h"
+#include "io/tcp.h"
 
 #include <errno.h>
 #include <netinet/in.h>
-#include <netinet/tcp.h>
 #include <stdalign.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -172,6 +173,7 @@ static void link_reset(struct vsr_io_link *link, struct vsr_io_vec *vecs,
     link->node = VSR_IO_NO_NODE;
     link->fd = -1;
     link->raw_fd = -1;
+    link->domain = AF_UNSPEC;
     link->stream = LINK_NONE;
     link->connect_slot = LINK_NONE;
     link->install_slot = LINK_NONE;
@@ -2128,6 +2130,7 @@ static void link_dial(struct vsr_io *io, struct vsr_io_link *link,
                       const struct vsr_io_address *address)
 {
     link->peer = *address;
+    link->domain = address->sockaddr.ss_family;
     link->stage = VSR_IO_STAGE_SOCKET;
     link->dial_deadline_ns = io->now + io->options.dial_timeout_ns;
     link_enter_pending(io, link, VSR_IO_LINK_CONNECTING);
@@ -2183,7 +2186,7 @@ static void node_link_wanted(struct vsr_io *io, uint32_t node_index)
  * closing. Each listener has one ACCEPT in flight, armed only while no
  * orphan waits, so `orphans` holds one descriptor per listener at most
  * (decisions/one-accept-at-a-time). */
-static void listener_accepted(struct vsr_io *io, int fd)
+static void listener_accepted(struct vsr_io *io, int fd, int domain)
 {
     struct vsr_io_links *links = &io->links;
 
@@ -2192,8 +2195,11 @@ static void listener_accepted(struct vsr_io *io, int fd)
                                     LINK_NONE, VSR_IO_NO_NODE);
 
         if (index != LINK_NONE) {
-            links->links[index].raw_fd = fd;
-            link_start_handshake(io, &links->links[index]);
+            struct vsr_io_link *link = &links->links[index];
+
+            link->raw_fd = fd;
+            link->domain = domain;
+            link_start_handshake(io, link);
             return;
         }
     }
@@ -2239,6 +2245,7 @@ int vsr_io_links_adopt(struct vsr_io *io, int fd, uint64_t node, uint32_t flags)
     }
     link = &links->links[index];
     link->raw_fd = fd;
+    link->query_domain = true;
     if (handshake) {
         link_start_handshake(io, link);
         return VSR_OK;
@@ -2921,43 +2928,69 @@ static bool link_prepare_preamble_recv(struct vsr_io *io,
     return true;
 }
 
-/* The TCP_NODELAY record's option value. */
+static const int link_rto_max_ms = 1000;
 static const int link_nodelay_on = 1;
 
-/* TCP_NODELAY on a taken-over socket (options.nodelay): one record on the
- * connect slot, idle by then, whose result is ignored, so a socket without
- * the option is simply left as it is. Known AF_UNIX peers skip it. */
-static bool link_prepare_nodelay(struct vsr_io *io, struct vsr_io_link *link,
+/* Best-effort options on the taken-over socket. They share the idle connect
+ * slot, one at a time; sends and receives do not wait for their CQEs.
+ * The kernel writes the adopted socket's domain into link storage. */
+static bool link_prepare_sockopt(struct vsr_io *io, struct vsr_io_link *link,
                                  struct batch *batch)
 {
+    const int *value;
+    uint32_t stage;
+    uint32_t level = IPPROTO_TCP;
+    uint32_t name;
     struct vsr_io_sqe *sqe;
 
-    if (link->nodelay_set || link->fd < 0 || link->connect_slot != LINK_NONE) {
+    if (link->fd < 0 || link->connect_slot != LINK_NONE) {
         return true;
     }
-    if (io->options.nodelay == 0 || link->peer.sockaddr.ss_family == AF_UNIX) {
-        link->nodelay_set = true;
+    /* Retain the NODELAY rule: only dials to AF_UNIX skip the option,
+     * and it gets the first use of the connect slot when enabled. */
+    if (!link->nodelay_set && io->options.nodelay != 0 &&
+        link->peer.sockaddr.ss_family != AF_UNIX) {
+        stage = VSR_IO_STAGE_NODELAY;
+        name = TCP_NODELAY;
+        value = &link_nodelay_on;
+    } else if (link->query_domain) {
+        stage = VSR_IO_STAGE_DOMAIN;
+        level = SOL_SOCKET;
+        name = SO_DOMAIN;
+        value = &link->domain;
+    } else if (!link->rto_set &&
+               (link->domain == AF_INET || link->domain == AF_INET6)) {
+        stage = VSR_IO_STAGE_RTO;
+        name = TCP_RTO_MAX_MS;
+        value = &link_rto_max_ms;
+    } else {
         return true;
     }
     sqe = batch_next(batch);
     if (sqe == NULL) {
         return false;
     }
-    link->connect_slot =
-        vsr_io_slots_alloc(&io->slots, VSR_IO_SLOT_CONNECT, 1,
-                           link_index(io, link), VSR_IO_STAGE_NODELAY, 0);
+    link->connect_slot = vsr_io_slots_alloc(&io->slots, VSR_IO_SLOT_CONNECT, 1,
+                                            link_index(io, link), stage, 0);
     if (link->connect_slot == LINK_NONE) {
         return false;
     }
-    sqe->opcode = VSR_IO_SQE_SETSOCKOPT;
+    sqe->opcode = stage == VSR_IO_STAGE_DOMAIN ? VSR_IO_SQE_GETSOCKOPT
+                                               : VSR_IO_SQE_SETSOCKOPT;
     sqe->flags = VSR_IO_SQE_FIXED_FILE;
     sqe->fd = link->fd;
-    sqe->op_flags = ((uint32_t)IPPROTO_TCP << 16) | TCP_NODELAY;
-    sqe->addr = &link_nodelay_on;
-    sqe->length = sizeof(link_nodelay_on);
+    sqe->op_flags = (level << 16) | name;
+    sqe->addr = value;
+    sqe->length = sizeof(*value);
     sqe->user_data = vsr_io_slots_user_data(&io->slots, link->connect_slot);
     batch->count++;
-    link->nodelay_set = true;
+    if (stage == VSR_IO_STAGE_DOMAIN) {
+        link->query_domain = false;
+    } else if (stage == VSR_IO_STAGE_RTO) {
+        link->rto_set = true;
+    } else {
+        link->nodelay_set = true;
+    }
     return true;
 }
 
@@ -3028,7 +3061,7 @@ static bool link_prepare_recv(struct vsr_io *io, struct vsr_io_link *link,
  * of a raw descriptor, sharing one slot. A CONNECT or the EXTERNAL
  * preamble receive still in flight may never complete on its own (a black
  * hole, a silent peer) and is cancelled first; a SOCKET still owes the
- * descriptor and a SETSOCKOPT completes at once, so those are waited for. */
+ * descriptor, and a takeover or socket option is waited for. */
 static bool link_prepare_teardown(struct vsr_io *io, struct vsr_io_link *link,
                                   struct batch *batch)
 {
@@ -3197,7 +3230,7 @@ static bool link_prepare(struct vsr_io *io, struct vsr_io_link *link,
                 link->hello_sent = link_write_hello(io, link, true, true);
             }
         }
-        if (!link_prepare_nodelay(io, link, batch) ||
+        if (!link_prepare_sockopt(io, link, batch) ||
             !link_prepare_recv(io, link, batch)) {
             return false;
         }
@@ -3206,7 +3239,7 @@ static bool link_prepare(struct vsr_io *io, struct vsr_io_link *link,
         if (!link->hello_sent) {
             link->hello_sent = link_write_hello(io, link, false, true);
         }
-        if (!link_prepare_nodelay(io, link, batch) ||
+        if (!link_prepare_sockopt(io, link, batch) ||
             !link_prepare_recv(io, link, batch)) {
             return false;
         }
@@ -3274,7 +3307,8 @@ static void listener_complete(struct vsr_io *io, uint32_t index,
     LINKS_ASSERT((cqe->flags & VSR_IO_CQE_MORE) == 0);
     listener->slot = LINK_NONE;
     if (result >= 0 && record != LISTEN_CHAIN) {
-        listener_accepted(io, result);
+        listener_accepted(io, result,
+                          io->options.listen[index].sockaddr.ss_family);
     }
     if (listener->state == VSR_IO_LISTENER_CLOSING ||
         listener->state == VSR_IO_LISTENER_CANCEL || io->links.closing) {
@@ -3313,15 +3347,21 @@ static void listener_complete(struct vsr_io *io, uint32_t index,
 }
 
 /* The records on a link's connect slot: SOCKET, CONNECT, the EXTERNAL
- * preamble receive, TCP_NODELAY and the takeover. */
+ * preamble receive, the takeover and the socket options. */
 static void link_connect_complete(struct vsr_io *io, struct vsr_io_link *link,
                                   uint32_t stage, const struct vsr_io_cqe *cqe)
 {
     uint32_t index = link_index(io, link);
 
     link->connect_slot = LINK_NONE;
-    if (stage == VSR_IO_STAGE_NODELAY) {
-        return; /* Best effort: the result is not even looked at. */
+    if (stage == VSR_IO_STAGE_DOMAIN) {
+        if (cqe->result != (int32_t)sizeof(link->domain)) {
+            link->domain = AF_UNSPEC;
+        }
+        return;
+    }
+    if (stage == VSR_IO_STAGE_NODELAY || stage == VSR_IO_STAGE_RTO) {
+        return; /* Best effort: ignore a refused option. */
     }
     if (stage == VSR_IO_STAGE_INSTALL) {
         link_install_done(io, link, cqe->result);

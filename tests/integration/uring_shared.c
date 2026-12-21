@@ -1,17 +1,21 @@
 /* The caller-ring contract (docs/design/io/uring.md): the test owns the
- * kernel queues. An adopted socket becomes linked only after routing the
- * engine's CQE, and a byte from the peer goes through buffer-selected receive.
- * Native eventfd reads use the same queues but never go through the engine. */
+ * kernel queues. An adopted TCP socket becomes linked only after routing
+ * the engine's CQE, receives a byte through buffer-selected receive and gets
+ * the TCP retransmission cap (decisions/peer-retransmission-bound). Native
+ * eventfd reads and fixed-file export use the same queues but bypass the
+ * engine. */
 #define _GNU_SOURCE
 #include "config.h"
 
 #include "vsr-io.h"
 
 #include "checked.h"
+#include "io/tcp.h"
+#include "io/uring.h"
 #include "lib/check.h"
 
 #include <errno.h>
-#include <linux/io_uring.h>
+#include <netinet/in.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <string.h>
@@ -22,14 +26,6 @@
 #include <time.h>
 #include <unistd.h>
 
-/* Stable UAPI bits, also when building with pre-6.12 system headers. */
-#ifndef IORING_SETUP_NO_SQARRAY
-#define IORING_SETUP_NO_SQARRAY (1U << 16)
-#endif
-#ifndef IORING_FEAT_MIN_TIMEOUT
-#define IORING_FEAT_MIN_TIMEOUT (1U << 15)
-#endif
-
 #define SECOND UINT64_C(1000000000)
 
 enum {
@@ -39,7 +35,10 @@ enum {
     BUFFER_REGIONS = 2,
     ENGINE_OWNER = 0x31,
     APP_OWNER = 0x72,
+    APP_EXPORT = 1,
     PEER = 2,
+    RTO_BEFORE_MS = 2000,
+    RTO_ADOPTED_MS = 1000,
 };
 
 struct ring {
@@ -62,6 +61,72 @@ struct app_read {
     uint64_t value;
     bool done;
 };
+
+struct app_socket {
+    int fd; /* A temporary ordinary descriptor for the engine's fixed file. */
+    bool submitted;
+};
+
+static int read_rto_ms(int fd)
+{
+    int value;
+    socklen_t len = sizeof(value);
+
+    CHECK(getsockopt(fd, IPPROTO_TCP, TCP_RTO_MAX_MS, &value, &len) == 0);
+    CHECK(len == sizeof(value));
+    return value;
+}
+
+static int bind_tcp(int domain, const struct sockaddr *addr, socklen_t len)
+{
+    int fd = socket(domain, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
+
+    if (fd < 0) {
+        return -errno;
+    }
+    if (bind(fd, addr, len) < 0) {
+        int rc = -errno;
+
+        CHECK(close(fd) == 0);
+        return rc;
+    }
+    return fd;
+}
+
+static int tcp_pair(int pair[2])
+{
+    struct sockaddr_in6 addr6 = {.sin6_family = AF_INET6,
+                                 .sin6_addr = IN6ADDR_LOOPBACK_INIT};
+    struct sockaddr_in addr4 = {.sin_family = AF_INET,
+                                .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    struct sockaddr *addr = (struct sockaddr *)&addr6;
+    socklen_t len = sizeof(addr6);
+    int domain = AF_INET6;
+    int listener = bind_tcp(domain, addr, len);
+    const int initial = RTO_BEFORE_MS;
+
+    if (listener == -EAFNOSUPPORT || listener == -EPROTONOSUPPORT ||
+        listener == -EADDRNOTAVAIL) {
+        printf("skip IPv6 loopback: %s; using IPv4\n", strerror(-listener));
+        addr = (struct sockaddr *)&addr4;
+        len = sizeof(addr4);
+        domain = AF_INET;
+        listener = bind_tcp(domain, addr, len);
+    }
+    CHECK(listener >= 0);
+    CHECK(listen(listener, 1) == 0);
+    CHECK(getsockname(listener, addr, &len) == 0);
+    pair[1] = socket(domain, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
+    CHECK(pair[1] >= 0);
+    CHECK(connect(pair[1], addr, len) == 0);
+    pair[0] = accept4(listener, NULL, NULL, SOCK_CLOEXEC);
+    CHECK(pair[0] >= 0);
+    CHECK(close(listener) == 0);
+    CHECK(setsockopt(pair[0], IPPROTO_TCP, TCP_RTO_MAX_MS, &initial,
+                     sizeof(initial)) == 0);
+    CHECK(read_rto_ms(pair[0]) == RTO_BEFORE_MS);
+    return domain;
+}
 
 static int ring_open(struct ring *r)
 {
@@ -159,7 +224,8 @@ static void prep_app_read(struct io_uring_sqe *sqe, struct app_read *app)
 }
 
 static void reap(const struct ring *r, struct vsr_io_ring *kit,
-                 struct vsr_io *io, struct app_read *app)
+                 struct vsr_io *io, struct app_read *app,
+                 struct app_socket *socket)
 {
     uint32_t head = atomic_load_explicit(r->cq_head, memory_order_relaxed);
     uint32_t tail = atomic_load_explicit(r->cq_tail, memory_order_acquire);
@@ -174,6 +240,13 @@ static void reap(const struct ring *r, struct vsr_io_ring *kit,
             CHECK(io != NULL);
             vsr_io_ring_cqe(kit, cqe, &record);
             CHECK(vsr_io_complete(io, &record, 1) == VSR_OK);
+        } else if (cqe->user_data == VSR_IO_USER_DATA(APP_OWNER, APP_EXPORT)) {
+            CHECK(socket != NULL && socket->submitted && socket->fd < 0);
+            if (cqe->res < 0) {
+                fprintf(stderr, "fixed-file export: %s\n", strerror(-cqe->res));
+            }
+            CHECK(cqe->res >= 0);
+            socket->fd = cqe->res;
         } else {
             CHECK(!app->done);
             CHECK(cqe->user_data == VSR_IO_USER_DATA(APP_OWNER, app->expected));
@@ -187,7 +260,7 @@ static void reap(const struct ring *r, struct vsr_io_ring *kit,
 
 static uint64_t submit_batch(const struct ring *r, struct vsr_io_ring *kit,
                              struct vsr_io *io, struct app_read *append,
-                             uint64_t now)
+                             struct app_socket *socket, uint64_t now)
 {
     uint32_t head = atomic_load_explicit(r->sq_head, memory_order_acquire);
     uint32_t tail = atomic_load_explicit(r->sq_tail, memory_order_relaxed);
@@ -196,17 +269,23 @@ static uint64_t submit_batch(const struct ring *r, struct vsr_io_ring *kit,
     uint32_t count;
     uint32_t flags;
     uint64_t deadline;
+    int fixed_slot = -1;
 
     /* No replicas, callers with queued events, or handshakes in this case. */
     CHECK(vsr_io_poll(io, now, ops, 1, &count, &flags) == VSR_OK);
     CHECK(count == 0 && flags == 0);
     CHECK(head == tail);
-    CHECK(r->params.sq_entries >= BATCH + (append != NULL));
+    CHECK(r->params.sq_entries >= BATCH + (append != NULL) + 1);
     CHECK(vsr_io_prepare(io, now, records, BATCH, &count, &deadline) == VSR_OK);
     CHECK(count <= BATCH);
     CHECK(count == 0 || (records[count - 1].flags & VSR_IO_SQE_LINK) == 0);
     for (uint32_t i = 0; i < count; ++i) {
         CHECK(VSR_IO_OWNER(records[i].user_data) == ENGINE_OWNER);
+        if (!socket->submitted && records[i].opcode == VSR_IO_SQE_RECV) {
+            CHECK((records[i].flags & VSR_IO_SQE_FIXED_FILE) != 0);
+            CHECK(records[i].fd >= 0);
+            fixed_slot = records[i].fd;
+        }
         vsr_io_ring_prep(kit, &records[i], sqe_at(r, tail + i));
     }
     if (append != NULL) {
@@ -214,6 +293,19 @@ static uint64_t submit_batch(const struct ring *r, struct vsr_io_ring *kit,
         CHECK(count != 0);
         prep_app_read(sqe_at(r, tail + count), append);
         ++count;
+    }
+    if (fixed_slot >= 0) {
+        /* The first receive identifies the actual installed slot. Export it
+         * to use libc getsockopt: the ring's GETSOCKOPT serves SOL_SOCKET only.
+         * This native SQE need not run before or after a TCP option SQE. */
+        *sqe_at(r, tail + count) = (struct io_uring_sqe){
+            .opcode = IORING_OP_FIXED_FD_INSTALL,
+            .flags = IOSQE_FIXED_FILE,
+            .fd = fixed_slot,
+            .user_data = VSR_IO_USER_DATA(APP_OWNER, APP_EXPORT),
+        };
+        ++count;
+        socket->submitted = true;
     }
     publish(r, tail, count);
     return deadline;
@@ -224,7 +316,9 @@ static void exercise_engine(const struct ring *r, struct vsr_io_ring *kit,
 {
     struct app_read app = {.fd = event, .expected = 17};
     struct app_read *append = &app;
+    struct app_socket socket = {.fd = -1};
     struct vsr_io_node_status node;
+    int rto_ms = 0;
     bool sent = false;
     bool closing = false;
     uint64_t limit = now_ns() + 5 * SECOND;
@@ -236,17 +330,28 @@ static void exercise_engine(const struct ring *r, struct vsr_io_ring *kit,
         uint64_t now;
         uint64_t deadline;
 
-        reap(r, kit, io, &app);
+        reap(r, kit, io, &app, &socket);
         now = now_ns();
+        if (!closing && socket.fd >= 0) {
+            /* Data may arrive before the best-effort option completes. Read
+             * back after reaping; keep driving until both have happened. */
+            rto_ms = read_rto_ms(socket.fd);
+        }
+        vsr_io_get_stats(io, &stats);
         if (now >= limit) {
             fprintf(stderr, "timed out waiting for %s\n",
-                    closing    ? "engine close"
-                    : sent     ? "engine receive"
-                    : app.done ? "the adopted link"
-                               : "the native read");
+                    closing                     ? "engine close"
+                    : !app.done                 ? "the native read"
+                    : !sent                     ? "the adopted link"
+                    : stats.bytes_received == 0 ? "engine receive"
+                    : socket.fd < 0             ? "fixed-file export"
+                                                : "the TCP option");
+            if (!closing && socket.fd >= 0) {
+                fprintf(stderr, "TCP_RTO_MAX_MS: got %d ms, want %d ms\n",
+                        rto_ms, RTO_ADOPTED_MS);
+            }
         }
         CHECK(now < limit);
-        vsr_io_get_stats(io, &stats);
         CHECK(stats.failure == 0);
         if (stats.closed) {
             CHECK(closing && stats.links == 0);
@@ -264,11 +369,14 @@ static void exercise_engine(const struct ring *r, struct vsr_io_ring *kit,
             if (stats.bytes_received != 0) {
                 CHECK(sent && stats.bytes_received == 1);
                 CHECK(node.state == VSR_IO_NODE_LINKED);
-                CHECK(vsr_io_close(io) == VSR_OK);
-                closing = true;
+                if (rto_ms == RTO_ADOPTED_MS) {
+                    CHECK(close(socket.fd) == 0);
+                    CHECK(vsr_io_close(io) == VSR_OK);
+                    closing = true;
+                }
             }
         }
-        deadline = submit_batch(r, kit, io, append, now);
+        deadline = submit_batch(r, kit, io, append, &socket, now);
         append = NULL;
         wait_until(r, deadline < limit ? deadline : limit);
     }
@@ -292,7 +400,7 @@ static void app_after_deinit(const struct ring *r, int event)
         CHECK(now_ns() < limit);
         wait_until(r, limit);
         /* Any stray engine CQE is an error, even with no engine to route to. */
-        reap(r, NULL, NULL, &app);
+        reap(r, NULL, NULL, &app, NULL);
     }
 }
 
@@ -367,7 +475,7 @@ int main(void)
                                     layout.payload.size};
 
     CHECK(vsr_io_init(&options, &metadata, &payload, &io) == VSR_OK);
-    CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == 0);
+    int domain = tcp_pair(pair);
     int event = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     CHECK(event >= 0);
     CHECK(vsr_io_node_set(io, PEER, NULL) == VSR_OK);
@@ -384,7 +492,8 @@ int main(void)
     CHECK(munmap(r.sqes, r.sqes_size) == 0);
     CHECK(munmap(r.queues, r.queues_size) == 0);
     CHECK(close(r.fd) == 0);
-    puts("application-owned ring: engine linked, received and closed; native "
-         "reads completed");
+    printf("application-owned ring: %s TCP link capped, received and closed; "
+           "native reads completed\n",
+           domain == AF_INET6 ? "IPv6" : "IPv4");
     return 0;
 }

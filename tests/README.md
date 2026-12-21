@@ -234,20 +234,23 @@ it doesn't take is refused with exit status 2. From a build directory:
 
 ```sh
 ./tests/fuzzy/iocluster
-./tests/fuzzy/iocluster 3 1 200 trace 1 > seed3.log
+./tests/fuzzy/iocluster 3 1 200 trace 2180 > seed3.log
 ./tests/fuzzy/iocluster 1 1 200 quiet 1 100
 ```
 
-Without arguments it runs what `make check` runs: seeds 3, 11 and 12
-under profile 2 and under profile 260 (partitions and client programs), then
-seeds 3, 11 and 12 under profile 1983 (warm start, extreme sizes, partitions, harsh
-crashes, disks, membership changes, network faults, client programs, damage and
-kernel shortages) and seeds 3, 11 and 12 under profile 36 (partitions and
-membership changes), 200 actions each, within a minute on one core. Flag 2 draws the
-block size, the slab size and commands up to the largest one slab carries, and in
-one seed in four the smallest log, write-behind and limits that attach; its
-header line `extremes:` names them. One seed's trace
-is the same, byte for byte, at every run.
+Without arguments it runs what `make check` runs: seeds 3, 11 and 12 under
+profiles 2, 260 (partitions and client programs), 1983 (warm start, extreme sizes,
+partitions, harsh crashes, disks, membership changes, network faults, client
+programs, damage and kernel shortages), and 36 (partitions and membership
+changes), then seed 3 under profile 2180 (partitions, network faults and TCP
+partition retransmission), 200 actions each. Flag `2048` modifies the partitions
+of flag `4`: a surviving TCP connection resumes at its next unblocked retry,
+not at the heal. Without `2048`, partitions keep the default stall/reset mode.
+
+Flag 2 draws the block size, the slab size and commands up to the largest one
+slab carries, and in one seed in four the smallest log, write-behind and limits
+that attach; its header line `extremes:` names them. One seed's trace is the
+same, byte for byte, at every run.
 
 Flag `256`'s action trace names programs and lanes by their indices, each
 request with its command, each attempt with the member it goes to, and each read

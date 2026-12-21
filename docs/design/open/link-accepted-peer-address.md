@@ -11,10 +11,11 @@ accepted and every adopted link. This has two effects:
 - The HANDSHAKE op of an EXTERNAL inbound link, or of a link adopted with
   `VSR_IO_ADOPT_HANDSHAKE`, gives the caller an empty
   `vsr_io_handshake.peer`. The caller has to ask the descriptor itself.
-- With `options.nodelay`, `link_prepare_nodelay` skips the TCP_NODELAY
-  record only for a dialed or stream link to an AF_UNIX address
-  (decisions/tcp-nodelay). An accepted or adopted socket does not know its
-  family, so the engine tries the record and ignores its result.
+- With `options.nodelay`, the engine uses the dialed peer address to skip
+  `TCP_NODELAY` for `AF_UNIX`; it still tries the record and ignores its
+  result on accepted and adopted sockets (decisions/tcp-nodelay). Their
+  socket family is tracked separately for the RTO cap
+  (decisions/peer-retransmission-bound).
 
 To close it: record the peer address at accept and adoption, or say in
 `vsr-io.h` that an inbound or adopted handshake carries no peer address.

@@ -9,10 +9,9 @@ flight on its raw descriptor, a `CANCEL` of that record precedes the raw
 its entry: the dial timeout, armed at the dial and so covering the
 `CONNECT`, the handshake timeout, armed once the socket is connected and
 so covering the preamble `RECV`, a revoke, `vsr_io_node_clear`, an address
-change or shutdown. A `SOCKET`, whose
-descriptor is still to come, the
-`TCP_NODELAY` record, which completes at once (decisions/tcp-nodelay), and
-the takeover's `FILES_UPDATE` (decisions/link-descriptor-takeover) are
+change or shutdown. A `SOCKET` (whose descriptor is still to come), the
+socket options (decisions/tcp-nodelay, decisions/peer-retransmission-bound),
+and the takeover's `FILES_UPDATE` (decisions/link-descriptor-takeover) are
 waited for instead. So is the caller holding an `EXTERNAL` descriptor,
 until its `HANDSHAKE` completion returns it.
 
