@@ -4,6 +4,8 @@ Build on current `main` (read at df7b73803e4469348a704dbb0d12c2fbeaad898e). Read
 
 ## resume: An established peer link works again within about a second of the network
 
+Read AGENTS.md, DESIGN.md and CODING.md first, and work from `main` at df7b73803e4469348a704dbb0d12c2fbeaad898e or later.
+
 ### What it is for
 
 A new primary no longer rereads its committed log (decisions/transfer-skips-committed), so a view change is short once the servers hear each other. What is left after a partition heals is the time until they do. It can be longer than the 15 s that the partition run of Jepsen allows, and that run is strict now, so some run will fail for it.
@@ -34,7 +36,13 @@ The wire format, the protocol, the settings of `examples/kv`, and the checker: 1
 - The new test fails without the option and passes with it. `make check` and `tools/docs check` pass.
 - On real sockets, over `tests/jepsen/cluster` or any two network namespaces: cut a link in use for at least 20 s, heal it, and measure the time until bytes arrive, with and without the option. Report both. Where the machine allows no namespaces, make it a step of `jepsen-job.yml`, a minute at most.
 
+### Landing
+
+The goal lands only when all of it is in its branch. If a part can't be done, stop and ask instead of landing the rest. The hosted jobs run on the goal's own pull request into `main`, which opens only when its landing starts, so don't hold the landing to wait for them. If they haven't ended when the goal's run does, say in the result that they are unread.
+
 ## untrace: Remove the temporary tracing of the partition comparison
+
+Read AGENTS.md, DESIGN.md and CODING.md first, and work from `main` at df7b73803e4469348a704dbb0d12c2fbeaad898e or later.
 
 ### What it is for
 
@@ -63,6 +71,6 @@ A part that serves both the comparison and an ordinary run stays. In doubt, keep
 - `src/` differs from before the tracing only by the changes that aren't tracing: compare with 3e8ef5c.
 - `make check`, `tools/docs check`, `lein test` and `run-ci-test` pass. On the pull request, `check`, the fault-free Jepsen job and the fault job are there and pass, and there is no other Jepsen job.
 
-## Open questions
+### Landing
 
-None.
+The goal lands only when all of it is in its branch. If a part can't be done, stop and ask instead of landing the rest. The hosted jobs run on the goal's own pull request into `main`, which opens only when its landing starts, so don't hold the landing to wait for them.
