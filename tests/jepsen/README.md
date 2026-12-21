@@ -431,8 +431,8 @@ runs the fault plan, not the fault-free plan.
 | Workflow | Runs, in order | Time limit per run | Artifact |
 | --- | --- | --- | --- |
 | `jepsen.yml` | three strict runs without `--nemesis` | 30 s of load | `jepsen-store` |
-| `jepsen-faults.yml` | `partition` (marked), `pause`, `partition,pause` | 60 s before cleanup; other options use defaults | `jepsen-faults-store` |
-| `jepsen-faults.yml` (PR only, temporary baseline) | two batches of five random `partition` trials (marked) | 60 s before cleanup; other options use defaults | `jepsen-partition-baseline-{1,2}-ATTEMPT` |
+| `jepsen-faults.yml` | strict runs: `partition`, `pause`, `partition,pause` | 60 s before cleanup; other options use defaults | `jepsen-faults-store` |
+| `jepsen-faults.yml` (PR only, temporary baseline) | two batches of five random `partition` trials each, all strict | 60 s before cleanup; other options use defaults | `jepsen-partition-baseline-{1,2}-ATTEMPT` |
 
 Both workflows call `jepsen-job.yml` with the run list, time limit and artifact name. Each
 20-minute job checks `cluster` (including whether it needs `sudo`, connectivity,
@@ -445,11 +445,11 @@ during a partition, and a client stall during a pause; a scheduled event alone
 doesn't show an effect. The job attempts to archive `store/` even on failure,
 with each invocation kept in its own directory inside the archive.
 
-Only partition-only runs are marked for
-[open/jepsen-partition-recovery](../../docs/design/open/jepsen-partition-recovery.md).
-The checker is unchanged. The job summary records a marked pass or checker
-refusal; setup, startup, cluster and missing or contradictory checker receipts
-still fail the job.
+All listed runs are strict: a checker refusal fails the job. The runner also
+supports marking a fault run with an existing open record, naming the record
+in the job summary whether the checker passes or gives a verified refusal.
+Setup, startup and cluster errors, and missing or contradictory checker
+receipts, still fail the job.
 
 The first baseline batch publishes the traced `kv` binary for the second batch
 to run byte-for-byte. In each batch's **Run Jepsen plan** log, the identity line
