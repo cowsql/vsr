@@ -1357,8 +1357,8 @@ static bool snapshot_phase(struct vsr *v)
         /* A full member whose application already reached the selected
          * checkpoint keeps its state: INSTALL establishes the application
          * boundary before suffix replay, never behind entries a running
-         * application has applied. The fetch cursor still starts at the
-         * donor's retained log, which covers everything past its anchor. */
+         * application has applied. The donor's log begin still bounds the
+         * fetch cursor. */
         if (adopt && !target->rebuild && role == VSR_MEMBER_FULL &&
             checkpoint->op <= v->status.applied)
             adopt = false;
@@ -1444,10 +1444,10 @@ static bool snapshot_phase(struct vsr *v)
         vsr_checkpoint_published(v, &lease);
     if (checkpoint != NULL && target->next <= checkpoint->op)
         target->next = checkpoint->op + 1;
-    /* A warmed learner already holds the committed prefix, which every
-     * offer shares; only its suffix can differ from the donor's. */
-    if (target->goal == TARGET_WARM && !target->rebuild &&
-        target->next <= p->stable_commit)
+    /* A replica retaining its state already holds its committed prefix,
+     * which the selected history shares. Only the local commitment proves
+     * how much it already holds (decisions/transfer-skips-committed). */
+    if (!target->rebuild && target->next <= p->stable_commit)
         target->next = p->stable_commit + 1;
     if (target->next > target->state.log_end) {
         vsr_fail(v, VSR_FAILURE_INVARIANT, NULL, VSR_IO_OK);
@@ -1487,12 +1487,12 @@ static bool target_gives_up(const struct vsr *v)
            transition_const(v)->target.goal != TARGET_PRIMARY;
 }
 
-/* A transfer that doesn't fit. Every entry below next is the source's, compared
- * or vouched for by the retained anchor, so it is committed as far as the source
- * says. This replica applies it through there and takes a checkpoint of it, and
- * the fetch then goes on where it stands: past every committed entry, so past
- * that checkpoint. If that makes no room, or nothing more is committed, the next
- * round asks how far the source is by then. */
+/* A transfer that doesn't fit. Every entry below next agrees with the source,
+ * by local commitment, a retained anchor, or the transfer itself, so it is
+ * committed as far as the source says. This replica applies it through there
+ * and takes a checkpoint of it. The fetch then goes on where it stands: past
+ * every committed entry, so past that checkpoint. If that makes no room, or
+ * nothing more is committed, the next round asks how far the source is by then. */
 static bool starve(struct vsr *v)
 {
     struct vsr_protocol *p = vsr_protocol(v);

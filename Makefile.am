@@ -69,6 +69,7 @@ INTEGRATION_TESTS += tests/integration/engine tests/integration/streams \
   tests/integration/kernel_refusals tests/integration/kv_world
 REGRESSION_TESTS = tests/regression/trim_resend \
   tests/regression/recovery_coverage tests/regression/transfer_anchor \
+  tests/regression/transfer_skips_committed \
   tests/regression/witness_prefix tests/regression/boundary_from_view_change \
   tests/regression/review_epoch_recovery_vote tests/regression/learner_restart \
   tests/regression/learner_follows tests/regression/epoch_announcement_recovery \
@@ -301,6 +302,11 @@ tests_regression_transfer_anchor_SOURCES = tests/regression/transfer_anchor.c \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h
 tests_regression_transfer_anchor_LDADD = $(LIBVSR)
+tests_regression_transfer_skips_committed_SOURCES = \
+  tests/regression/transfer_skips_committed.c \
+  tests/lib/memory.c tests/lib/memory.h \
+  tests/lib/memory_cluster.c tests/lib/memory_cluster.h
+tests_regression_transfer_skips_committed_LDADD = $(LIBVSR)
 tests_regression_witness_prefix_SOURCES = tests/regression/witness_prefix.c \
   tests/lib/memory.c tests/lib/memory.h \
   tests/lib/memory_cluster.c tests/lib/memory_cluster.h

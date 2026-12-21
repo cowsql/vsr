@@ -518,26 +518,35 @@ static void expired_offer_backup(void)
 static enum verdict tie_filter(struct group *g, const struct vsr_message *m,
                                uint64_t to)
 {
-    (void)to;
+    if (g->phase == 0 && m->from == 1 && to == 5)
+        return DROP;
     if (g->phase == 1 &&
         (m->type == VSR_MSG_DO_VIEW_CHANGE || m->type == VSR_MSG_GET_LOG))
         return HOLD;
     return DELIVER;
 }
 
+static bool tie_donors_ready(const struct group *g)
+{
+    return healthy(g->nodes[2]).applied == 1 &&
+           healthy(g->nodes[3]).applied == 1;
+}
+
 /* docs/protocol.md: "Offers are ranked by (last_normal_view, log_end) ...
  * Ties describe the same history; choosing the lowest source ID makes fetch
  * scheduling deterministic." The primary of view 4 (replica 5) receives the
  * offer of replica 4 first, then replica 3's equal offer, and fetches the
- * selected log from replica 3. Each further START_VIEW_CHANGE started another
+ * entry it lacks from replica 3. Each further START_VIEW_CHANGE started another
  * voting round, so only a replica's last vote counts. */
 static void lowest_source_wins(void)
 {
     struct group g = create(5, VSR_DURABLE, true, NULL);
     boot(&g);
-    submit(g.nodes[0], 100, 1, 1);
-    settle(&g, UINT32_MAX, all_applied_one);
     g.filter = tie_filter;
+    submit(g.nodes[0], 100, 1, 1);
+    settle(&g, 0xf, tie_donors_ready);
+    CHECK(stored_log_end(g.nodes[2]) == 2 && stored_log_end(g.nodes[3]) == 2);
+    CHECK(stored_log_end(g.nodes[4]) == 1);
     g.phase = 1;
     for (uint32_t i = 0; i < 5; i++) {
         const struct vsr_message change = call(i == 0 ? 2 : 1, 4);
@@ -713,17 +722,39 @@ static void uncommitted_suffix_replaced(enum load_variant variant)
     mem_cluster_destroy(g.cluster);
 }
 
-/* docs/protocol.md: "The primary fetches the complete selected history before
- * entering NORMAL and sending START_VIEW". When its own offer is selected the
- * history comes from its own indexed store: LOAD RETRY is retried, absence of
- * retained history is fatal. */
+static enum verdict hide_old_commit(struct group *g,
+                                    const struct vsr_message *m, uint64_t to)
+{
+    (void)g;
+    (void)to;
+    return m->from == 1 && m->type == VSR_MSG_COMMIT ? DROP : DELIVER;
+}
+
+/* The old primary commits the entry, but the survivors only have it prepared.
+ * The future primary must still read it when it selects its own offer. */
+static void prepare_local_log(struct group *g)
+{
+    g->filter = hide_old_commit;
+    submit(g->nodes[0], 100, 1, 1);
+    drive(g);
+    CHECK(healthy(g->nodes[0]).committed == 1);
+    for (uint32_t i = 1; i < 3; i++) {
+        CHECK(stored_log_end(g->nodes[i]) == 2);
+        CHECK(healthy(g->nodes[i]).committed == 0);
+    }
+    mem_node_crash(g->nodes[0]);
+    g->filter = NULL;
+}
+
+/* docs/protocol.md: "The primary must hold the complete selected history
+ * before entering NORMAL and sending START_VIEW". When its own offer is
+ * selected the uncommitted suffix comes from its own indexed store: LOAD
+ * RETRY is retried, absence of retained history is fatal. */
 static void selected_local_log(enum load_variant variant)
 {
     struct group g = create(3, VSR_DURABLE, true, NULL);
     boot(&g);
-    submit(g.nodes[0], 100, 1, 1);
-    settle(&g, UINT32_MAX, all_applied_one);
-    mem_node_crash(g.nodes[0]);
+    prepare_local_log(&g);
     g.count_from = 2;
     g.hold = hold_log_loads;
     time_node(&g, 1, 60);
@@ -735,11 +766,12 @@ static void selected_local_log(enum load_variant variant)
         mem_cluster_destroy(g.cluster);
         return;
     }
-    settle(&g, UINT32_MAX, all_applied_one);
+    settle(&g, UINT32_MAX, all_normal);
     CHECK(healthy(g.nodes[1]).view == 1 && healthy(g.nodes[2]).view == 1);
-    submit(g.nodes[1], 100, 2, 2);
+    submit(g.nodes[1], 101, 1, 2);
     drive(&g);
     CHECK(healthy(g.nodes[1]).applied == 2);
+    CHECK(mem_node_history(g.nodes[1], 1)->request.client.hi == 100);
     mem_cluster_destroy(g.cluster);
 }
 
@@ -753,9 +785,7 @@ static void held_load_deadline(void)
 {
     struct group g = create(3, VSR_DURABLE, true, NULL);
     boot(&g);
-    submit(g.nodes[0], 100, 1, 1);
-    drive(&g);
-    mem_node_crash(g.nodes[0]);
+    prepare_local_log(&g);
     g.count_from = 2;
     g.hold = hold_log_loads;
     time_node(&g, 1, 55);

@@ -18,7 +18,7 @@ jobs:
     uses: ./.github/workflows/jepsen-job.yml
     with:
       runs: |-
-        partition jepsen-partition-recovery
+        partition
         pause
         partition,pause
       time-limit: 60
@@ -29,11 +29,11 @@ jobs:
     uses: ./.github/workflows/jepsen-job.yml
     with:
       runs: &partition-baseline-plan |-
-        partition jepsen-partition-recovery
-        partition jepsen-partition-recovery
-        partition jepsen-partition-recovery
-        partition jepsen-partition-recovery
-        partition jepsen-partition-recovery
+        partition
+        partition
+        partition
+        partition
+        partition
       time-limit: 60
       progress-traces: true
       publish-kv: true
@@ -41,7 +41,7 @@ jobs:
 
   partition-baseline-2:
     needs: partition-baseline-1
-    # Try the last five even if a trial in the first batch could not run.
+    # Try the last five even if the first batch fails.
     # If there was no binary to share, the first job could not start trials.
     if: ${{ !cancelled() && github.event_name == 'pull_request' }}
     uses: ./.github/workflows/jepsen-job.yml

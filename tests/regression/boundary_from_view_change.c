@@ -21,15 +21,12 @@
  * the complete history through the boundary installs directly, exactly as it
  * would from NORMAL, promises EPOCH_STARTED, and lets the group reach STEADY.
  *
- * Both scenarios below withhold one store completion at the replica under
- * test so the commit store is issued before the view change and completes
- * after it. The first is the old primary with a PREPARE_OK quorum. The second
- * is the view-change side: a witness backup learns the boundary from the
- * final old-group COMMIT while a START_VIEW_CHANGE is pending, and with a
- * one-unit work budget its DO_VIEW_CHANGE offer reports the committed
- * boundary before the notification moves it into the epoch. The new primary
- * then learns the committed boundary during log selection and must abandon
- * that selection instead of finishing an old-epoch view. */
+ * The first two schedules withhold a commit store across a view change.
+ * The old primary learns commitment from a PREPARE_OK quorum; a new primary
+ * learns it during selection from a witness's DO_VIEW_CHANGE offer. The last
+ * schedule exercises decisions/transfer-skips-committed: the new primary
+ * already has the commitment on disk, skips the boundary in its retaining
+ * transfer, and enters the next epoch by local notification alone. */
 
 enum { NODES = 3, PRIMARY = 0, BACKUP = 1, WITNESS = 2 };
 
@@ -114,22 +111,28 @@ static void drive(struct mem_cluster *cluster, struct mem_node **nodes,
     CHECK(false);
 }
 
-/* Delivers the first queued message of one type and number between two
- * replicas; stale acknowledgments of position zero stay queued. */
-static void deliver(struct mem_cluster *cluster, uint64_t from, uint64_t to,
-                    uint32_t type, uint64_t number)
+/* Finds the first queued message of one type and number between two
+ * replicas; stale acknowledgments of position zero do not match. */
+static size_t message_index(const struct mem_cluster *cluster, uint64_t from,
+                            uint64_t to, uint32_t type, uint64_t number)
 {
     for (size_t i = 0; i < mem_cluster_messages(cluster); i++) {
         uint64_t target;
         const struct vsr_message *message =
             mem_cluster_message(cluster, i, &target);
         if (message->from == from && target == to && message->type == type &&
-            message->number == number) {
-            CHECK(mem_cluster_deliver(cluster, i));
-            return;
-        }
+            message->number == number)
+            return i;
     }
     CHECK(false);
+    return SIZE_MAX;
+}
+
+static void deliver(struct mem_cluster *cluster, uint64_t from, uint64_t to,
+                    uint32_t type, uint64_t number)
+{
+    CHECK(mem_cluster_deliver(cluster,
+                              message_index(cluster, from, to, type, number)));
 }
 
 /* The index of the replica's single outstanding STORE; a SYNC for an
@@ -259,11 +262,13 @@ static void advance(struct mem_node *node, uint64_t epoch)
 }
 
 static void build(struct mem_cluster *cluster, struct mem_node **nodes,
-                  uint32_t witness_work)
+                  uint32_t backup_work, uint32_t witness_work)
 {
     const struct vsr_membership membership = {0, members, NODES, 1};
     for (uint32_t i = 0; i < NODES; i++) {
         struct vsr_options options = mem_options((uint64_t)i + 1, &membership);
+        if (i == BACKUP)
+            options.limits.work_per_step = backup_work;
         if (i == WITNESS)
             options.limits.work_per_step = witness_work;
         nodes[i] = mem_cluster_add(cluster, &options);
@@ -338,7 +343,7 @@ static void primary_commits_from_view_change(void)
     struct mem_node *nodes[NODES];
     struct schedule schedule = {true, 0, {0}};
     uint64_t now = 0;
-    build(cluster, nodes, 128);
+    build(cluster, nodes, 128, 128);
     drive(cluster, nodes, &schedule);
     CHECK(status(nodes[PRIMARY]).primary == PRIMARY + 1);
 
@@ -387,7 +392,7 @@ static void new_primary_selects_committed_boundary(void)
     struct mem_node *nodes[NODES];
     struct schedule schedule = {true, 0, {0}};
     uint64_t now = 0;
-    build(cluster, nodes, 1);
+    build(cluster, nodes, 128, 1);
     drive(cluster, nodes, &schedule);
     CHECK(status(nodes[PRIMARY]).primary == PRIMARY + 1);
 
@@ -480,10 +485,111 @@ static void new_primary_selects_committed_boundary(void)
     mem_cluster_destroy(cluster);
 }
 
+/* No log I/O from the receiver during selection: the single local entry is
+ * cached for notification. In particular fetching its own offer would need
+ * a LOAD even with that entry cached. */
+static void step_without_boundary_fetch(struct mem_cluster *cluster,
+                                        struct mem_node *receiver)
+{
+    const struct mem_step step = mem_node_event(receiver, NULL);
+    CHECK(step.result == VSR_OK || step.result == VSR_AGAIN);
+    for (size_t i = 0; i < mem_node_effects(receiver); i++)
+        CHECK(mem_node_effect(receiver, i)->type != VSR_OP_LOAD);
+    for (size_t i = 0; i < mem_node_effects(receiver); i++)
+        if (mem_node_complete(receiver, i, VSR_IO_OK))
+            break;
+    CHECK(!queued(cluster, BACKUP + 1, WITNESS + 1, VSR_MSG_GET_LOG));
+    CHECK(!queued(cluster, BACKUP + 1, PRIMARY + 1, VSR_MSG_GET_LOG));
+}
+
+static void new_primary_skips_local_boundary(void)
+{
+    struct mem_cluster *cluster = mem_cluster_create();
+    struct mem_node *nodes[NODES];
+    struct schedule schedule = {true, 0, {0}};
+    build(cluster, nodes, 1, 128);
+    drive(cluster, nodes, &schedule);
+    struct mem_node *receiver = nodes[BACKUP];
+    const uint64_t boundary = 1;
+
+    schedule.open = false;
+    propose(cluster, nodes, &schedule);
+    deliver(cluster, WITNESS + 1, PRIMARY + 1, VSR_MSG_PREPARE_OK, boundary);
+    drive(cluster, nodes, &schedule);
+    CHECK(status(nodes[PRIMARY]).epoch == 1);
+
+    /* Deliver the final old-group COMMIT only to the full backup. Leave its
+     * commit STORE outstanding while the witness calls for view 1. */
+    deliver(cluster, PRIMARY + 1, BACKUP + 1, VSR_MSG_COMMIT, boundary);
+    drain(receiver);
+    CHECK(store_index(receiver) == 0);
+    CHECK(status(receiver).committed == 0);
+    schedule.held = BACKUP + 1;
+    tick_node(nodes[WITNESS], 60);
+    drive(cluster, nodes, &schedule);
+    deliver(cluster, WITNESS + 1, BACKUP + 1, VSR_MSG_START_VIEW_CHANGE, 0);
+    CHECK(status(receiver).state == VSR_STATE_VIEW_CHANGE);
+    CHECK(status(receiver).view == 1 && status(receiver).epoch == 0);
+    complete_store(receiver);
+
+    /* With one work unit per step, stop as soon as the backup sends its
+     * voting call. Its commit and view fence are now safe, but it has not
+     * notified the boundary yet. */
+    for (unsigned step = 0;
+         !queued(cluster, BACKUP + 1, WITNESS + 1, VSR_MSG_START_VIEW_CHANGE);
+         step++) {
+        CHECK(step < 100);
+        step_node(receiver);
+        CHECK(status(receiver).epoch == 0);
+    }
+    CHECK(status(receiver).committed == boundary);
+    CHECK(status(receiver).checkpoint_op == 0);
+    CHECK(status(receiver).applied == 0);
+    deliver(cluster, BACKUP + 1, WITNESS + 1, VSR_MSG_START_VIEW_CHANGE, 0);
+    advance(nodes[WITNESS], 1);
+    CHECK(status(nodes[WITNESS]).epoch == 0);
+    CHECK(status(nodes[WITNESS]).committed == 0);
+
+    /* The witness's vote is for the same log, but its commitment is zero.
+     * The new primary's lower source ID wins the tie. Only its own stable
+     * commitment can skip op 1. Selection and fetch can run before commit
+     * notification; replay then waits for that notification. Deliver no
+     * more messages, including the old primary's epoch announcements. */
+    const size_t vote = message_index(cluster, WITNESS + 1, BACKUP + 1,
+                                      VSR_MSG_DO_VIEW_CHANGE, boundary);
+    const struct vsr_message *message =
+        mem_cluster_message(cluster, vote, NULL);
+    const struct vsr_log_state *offered =
+        ((const struct vsr_recovery *)message->body)->state;
+    CHECK(message->epoch == 0 && message->view == 1);
+    CHECK(offered->committed == 0 && offered->log_end == boundary + 1);
+    CHECK(offered->log_begin == boundary && offered->checkpoint == NULL);
+    CHECK(mem_cluster_deliver(cluster, vote));
+    CHECK(status(receiver).epoch == 0 &&
+          status(receiver).committed == boundary);
+    for (unsigned step = 0; status(receiver).epoch == 0; step++) {
+        CHECK(step < 100);
+        CHECK(status(receiver).state == VSR_STATE_VIEW_CHANGE);
+        CHECK(status(receiver).view == 1);
+        step_without_boundary_fetch(cluster, receiver);
+    }
+    const struct vsr_status entered = status(receiver);
+    CHECK(entered.epoch == 1 && entered.view == 0);
+    CHECK(entered.committed == boundary && entered.transition_op == boundary);
+    CHECK(entered.state == VSR_STATE_TRANSITIONING);
+    CHECK(entered.configuration->phase == VSR_EPOCH_TRANSFERRING);
+    advance(receiver, 2);
+    CHECK(status(receiver).state == VSR_STATE_NORMAL);
+    CHECK(status(receiver).configuration->phase == VSR_EPOCH_INSTALLED);
+    CHECK(status(receiver).applied == boundary);
+    mem_cluster_destroy(cluster);
+}
+
 int main(int argc, char **argv)
 {
     (void)argv;
     CHECK(argc == 1);
+    new_primary_skips_local_boundary();
     primary_commits_from_view_change();
     new_primary_selects_committed_boundary();
     return 0;

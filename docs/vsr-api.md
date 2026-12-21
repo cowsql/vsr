@@ -320,10 +320,11 @@ logically from that suffix. The resulting range begins at checkpoint.op + 1 and
 ends at the greater of that position and the previous log end. Its transaction
 holds RESTORE and HARD_STATE only, without reducing known commitment or
 view/epoch fences. The core then compares the retained suffix with the selected
-history: a later TRUNCATE+APPEND replaces it from the first divergent
-uncommitted entry, a TRUNCATE alone without room for the APPEND, which follows
-once there is some, and a TRUNCATE removes entries past the selected log end.
-Missing suffix entries arrive through bounded later APPENDs;
+history, skipping the locally committed prefix when not rebuilding. A later
+TRUNCATE+APPEND replaces the suffix from the first divergent uncommitted entry.
+Without room, TRUNCATE goes alone and APPEND follows once there is room. A
+TRUNCATE also removes entries past the selected log end. Missing suffix entries
+arrive through bounded later APPENDs;
 no voting or normal service resumes before the selected history is installed.
 RESTORE neither installs the application nor resets local identity or storage
 sequence. On witnesses it installs only the remote anchor and protocol indexes.

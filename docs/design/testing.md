@@ -272,7 +272,7 @@ part of it (decisions/examples-outside-make-check).
 | libFuzzer | The validator, the checked arithmetic, the decoders, recovery and the scheduler take arbitrary input without a crash, and agree with their oracles | Anything in `make check` or CI: `make fuzz` runs by hand |
 | Benchmark | Nothing: it measures | Any performance bound (open/test-core-measurement) |
 | Walkthroughs | The documented walkthroughs run as narrated | Coverage beyond them |
-| Jepsen | In a run the checker accepts, the history of real `vsr-client.h` clients passes Elle's strict serializability check, the group answers after the tested faults, and the servers exit cleanly | Recovery after every partition (open/jepsen-partition-recovery); recovery of every replica; restarts, snapshots, membership changes or read barriers; the schedules of another run, since none can be replayed; a real network between machines |
+| Jepsen | In a run the checker accepts, the history of real `vsr-client.h` clients passes Elle's strict serializability check, the group answers after the tested faults, and the servers exit cleanly | Recovery after individual cuts during the timed phase; recovery of every replica; restarts, snapshots, membership changes or read barriers; the schedules of another run, since none can be replayed; a real network between machines |
 
 ### Validation obligations
 
@@ -440,11 +440,10 @@ Flags `32` and `128` together are not in the table. Seeds 1 to 40 at profile 160
   part of the check that refused it. Its directory under `tests/jepsen/store/`
   holds the history, Elle's account of each anomaly, and every server's and
   client's log; the job keeps it as an artifact. When a run throws, its servers
-  are resumed before being stopped. A fault run marked with an open problem may
-  pass or have a checker refusal: both are reported against that record. A run
-  that could not execute still fails the job. Only the partition-only run is
-  marked: it can complete the heal yet time out on every transaction in the
-  recovery window (open/jepsen-partition-recovery).
+  are resumed before being stopped. The current plans are all strict: a checker
+  refusal fails the job. A fault run can instead be marked with an open problem:
+  a pass or verified checker refusal is reported against that record. A run that
+  could not execute still fails the job.
 
 ## Known limits
 

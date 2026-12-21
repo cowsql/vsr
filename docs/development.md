@@ -201,10 +201,11 @@ requests according to these filters:
 | Workflow in `.github/workflows/` | Pull request filter | Run plan | Artifact |
 | --- | --- | --- | --- |
 | `jepsen.yml` | ignores `**.md` and `docs/**` | three strict runs without faults, 30 s each | `jepsen-store` |
-| `jepsen-faults.yml` | selects `examples/**`, `tests/jepsen/**` and `.github/workflows/jepsen*.yml` | `partition` (marked), `pause`, then `partition,pause`, 60 s of faults each | `jepsen-faults-store` |
+| `jepsen-faults.yml` | selects `examples/**`, `tests/jepsen/**` and `.github/workflows/jepsen*.yml` | strict runs: `partition`, `pause`, then `partition,pause`, 60 s of faults each | `jepsen-faults-store` |
 
 On pull requests, the fault workflow also runs the temporary
-[partition baseline](../tests/jepsen/README.md#in-ci).
+[partition baseline](../tests/jepsen/README.md#in-ci): two batches of five
+strict partition trials.
 
 A library-only pull request runs the fault-free plan; a change only to
 `tests/jepsen/README.md` runs the fault plan, and a change to a Jepsen workflow
@@ -232,8 +233,7 @@ histories and server and client logs, even if a run fails. An unmarked run must
 pass. A fault run can be marked with an existing `docs/design/open/` record:
 the summary names the record whether the checker passes or refuses, and only
 a verified checker refusal (status 1 or 2) is tolerated. Setup, startup and
-cluster errors still fail the job. Only partition-only runs are marked
-([open/jepsen-partition-recovery](design/open/jepsen-partition-recovery.md)).
+cluster errors still fail the job.
 
 Temper also runs `tools/docs check` at each delivery, through
 `.temper/hooks/deliver`. The other checks above run by hand.
