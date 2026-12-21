@@ -386,11 +386,13 @@ the segments arriving at it.
   resets the connections of the node's remaining sockets and drops its
   listeners, whose queued connections reset too.
 - **Socket options.** `SO_KEEPALIVE`, and `TCP_NODELAY` on `AF_INET`, are
-  stored as an `int` flag and change nothing; `TCP_NODELAY` on `AF_UNIX`
-  is `-EOPNOTSUPP`. Another option is `-ENOPROTOOPT`. A `GETSOCKOPT` at a
-  level other than `SOL_SOCKET` is `-EOPNOTSUPP`
-  ([decisions/executor-conformance-cases](decisions/executor-conformance-cases.md));
-  it writes 0 or 1 and returns 4. A value shorter than an `int` is
+  stored as an `int` flag and change nothing. `TCP_RTO_MAX_MS` on `AF_INET`
+  sets that socket's retransmission ceiling for surviving partitions. Unix
+  sockets refuse the TCP options. `GETSOCKOPT(SOL_SOCKET, SO_DOMAIN)` gives
+  the socket's family, including after adoption. An unknown option is
+  `-ENOPROTOOPT`. A `GETSOCKOPT` at a level other than `SOL_SOCKET` is
+  `-EOPNOTSUPP` ([decisions/executor-conformance-cases](decisions/executor-conformance-cases.md));
+  success writes the integer and returns its size. A value shorter than an `int` is
   `-EINVAL`, and a null `GETSOCKOPT` buffer `-EFAULT`.
 
 Each segment between two different nodes meets the faults in a fixed
@@ -412,12 +414,22 @@ order, so the draws replay
 6. **Split.** With `split_ppm`, the segment becomes two to four pieces cut
    at drawn boundaries. One receive never crosses a piece boundary.
 
-A held segment stalls its connection. A stall event resets the connection
-`stall_reset_ns` later, as a real stack gives up, and every segment sent
-meanwhile is held too. Healing the partition does not unstall it.
+By default, a held segment stalls its connection. A stall event resets the
+connection `stall_reset_ns` later, as a real stack gives up, and every
+segment sent meanwhile is held too. Healing the partition does not unstall it.
+
+With `partition_retransmit`, an established TCP connection cut by a
+partition survives instead. Each direction starts its own retransmission
+clock on the first outstanding loss; an idle direction has none. The
+first wait is 200 ms. Each missed retry doubles the next wait, up to the
+sender's socket ceiling (120 s when unset). Sending more bytes or healing
+does not restart the clock. At the first retry with a route, the held bytes
+resume in order; the next loss starts fresh. This mode models a surviving
+connection, not RTT estimation, congestion control or retry exhaustion.
+Explicit resets and random drops retain their usual behavior.
 
 - `vsr_sim_partition` holds every segment in flight between the two nodes
-  and stalls their connections, when it cuts a pair not already cut;
+  when it cuts a pair not already cut;
   bytes that already arrived stay readable. It ignores a node paired
   with itself. `vsr_sim_isolate` partitions a node from every other node.
 - `vsr_sim_reset` resets every open connection between two nodes at once.
