@@ -50,9 +50,8 @@
  * it reserves this many record writes per replica; vsr_io_attach refuses a
  * store configured with more (decisions/engine-kernel-limits). */
 #define VSR_IO_ENGINE_INFLIGHT_WRITES_MAX 8u
-/* The longest LINK chain the engine prepares (listener setup: SOCKET,
- * BIND, LISTEN, ACCEPT; a chain never spans batches) plus the PROVIDE
- * record of the pool's provision: vsr_io_prepare needs this capacity. */
+/* Four Internet listener setup records through LISTEN, plus PROVIDE.
+ * If the first ACCEPT does not fit, it follows in another batch. */
 #define VSR_IO_ENGINE_BATCH_MIN 5u
 /* A store directory, NUL included, like every path the modules build. */
 #define VSR_IO_ENGINE_PATH_BYTES 4096u

@@ -315,8 +315,8 @@ struct vsr_io_link {
 
 enum vsr_io_listener_state {
     VSR_IO_LISTENER_FREE,
-    VSR_IO_LISTENER_SETUP,     /* A new SOCKET/BIND/LISTEN chain to emit, the
-                                  ACCEPT ending it when it may be armed. */
+    VSR_IO_LISTENER_SETUP,     /* A new chain through LISTEN to emit, with
+                                  ACCEPT if armable and it fits. */
     VSR_IO_LISTENER_STARTING,  /* That chain in flight. */
     VSR_IO_LISTENER_REARM,     /* Listening; the ACCEPT to arm at a prepare
                                   that finds a link entry free and no

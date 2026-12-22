@@ -613,8 +613,11 @@ sockets, and checks records, completions and pool references:
   refusals of bad preambles, headers, modes and nodes, the own node
   refused in every path, adopt, revoke and address change (invariants 1,
   8).
-- The listener tests check the pre-bind reuse option, its chain flags
-  and order, the Unix omission, and whole-chain retry after refusal.
+- `test_listener_records` checks the IPv4, IPv6 and Unix setup records,
+  their chain flags and order, and a separate `ACCEPT` when only four
+  Internet setup records fit. `test_listener_reuse_refused` checks the
+  file slot clear and whole-chain retry after option refusal, and a fatal
+  programming errno.
 - `test_dial_accept_sockopts` and `test_adopt_sockopts`: both Internet
   families, no RTO option on Unix or an unknown domain, nonblocking data
   progress, refused options and teardown waiting for an option's completion

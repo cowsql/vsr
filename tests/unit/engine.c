@@ -4331,10 +4331,10 @@ static void test_busy_attach_detach(void)
     world_close();
 }
 
-/* vsr_io_prepare fills the batch in 7.4's order: provision (not a
- * record), the links' records, the streams', then per replica the
- * store's and the snapshot module's; the deadline is the earliest engine
- * deadline, or now when the batch filled up. */
+/* vsr_io_prepare fills the batch with the links' records, the streams',
+ * then per replica the store's and the snapshot module's, reserving room
+ * for PROVIDE at the end. The deadline is the earliest engine deadline,
+ * or now when the batch filled up. */
 static void test_prepare(void)
 {
     struct node *n;
@@ -4359,7 +4359,7 @@ static void test_prepare(void)
     CHECK(PURE(n, vsr_io_poll(n->io, now, ops, OPS, &count, &flags)) == VSR_OK);
     CHECK(count == 0);
     CHECK(app->replica->store.state == VSR_IO_STORE_OPENING);
-    /* A batch of exactly the listener chain: it fills, deadline now. */
+    /* At the public minimum, the setup fits only through LISTEN. */
     /* The provision is a PROVIDE record at the end of the batch
      * (decisions/pure-engine-primitives), which the executor runs before the
      * rest: no provide() call. */
@@ -4371,8 +4371,12 @@ static void test_prepare(void)
     for (uint32_t i = 0; i + 1 < count; ++i) {
         CHECK(slot_kind(sqes[i].user_data) == VSR_IO_SLOT_LISTEN);
     }
+    CHECK(VSR_IO_ENGINE_BATCH_MIN == 5);
     CHECK(sqes[0].opcode == VSR_IO_SQE_SOCKET);
-    CHECK(sqes[3].opcode == VSR_IO_SQE_ACCEPT);
+    CHECK(sqes[1].opcode == VSR_IO_SQE_SETSOCKOPT);
+    CHECK(sqes[2].opcode == VSR_IO_SQE_BIND);
+    CHECK(sqes[3].opcode == VSR_IO_SQE_LISTEN);
+    CHECK(sqes[3].flags == VSR_IO_SQE_FIXED_FILE);
     CHECK(sqes[4].opcode == VSR_IO_SQE_PROVIDE && sqes[4].flags == 0);
     CHECK(sqes[4].buffer_group == GROUP);
     /* An entry is free: the ring gets its least share, not the room
@@ -4383,11 +4387,23 @@ static void test_prepare(void)
     CHECK(n->io->pool.kernel_count == sqes[4].length);
     CHECK(n->ex.ops->submit_and_wait(n->ex.ctx, sqes, count, NULL, 0, 0, 0) ==
           0);
-    /* Then the store's open, of its directory. */
+    /* The simulated Internet setup runs the setter and completes LISTEN. */
+    struct vsr_io_cqe cqes[2];
+
+    CHECK(n->ex.ops->reap(n->ex.ctx, cqes, 2) == 1);
+    CHECK(cqes[0].user_data == sqes[3].user_data && cqes[0].result == 0);
+    CHECK(PURE(n, vsr_io_complete(n->io, cqes, 1)) == VSR_OK);
+    uint64_t setup = sqes[3].user_data;
+    int32_t listener_fd = sqes[3].fd;
+
+    /* The first ACCEPT is separate. Then the store opens its directory. */
     CHECK(PURE(n, vsr_io_poll(n->io, now, ops, OPS, &count, &flags)) == VSR_OK);
     CHECK(PURE(n, vsr_io_prepare(n->io, now, sqes, BATCH, &count, &deadline)) ==
           VSR_OK);
-    CHECK(count >= 1 && count < BATCH);
+    CHECK(count >= 2 && count < BATCH);
+    CHECK(sqes[0].opcode == VSR_IO_SQE_ACCEPT);
+    CHECK(sqes[0].flags == VSR_IO_SQE_FIXED_FILE);
+    CHECK(sqes[0].fd == listener_fd && sqes[0].user_data != setup);
     for (uint32_t i = 0; i < count; ++i) {
         uint8_t kind = slot_kind(sqes[i].user_data);
 

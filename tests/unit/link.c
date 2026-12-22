@@ -82,6 +82,7 @@
 #define TCP_CAP (((uint32_t)IPPROTO_TCP << 16) | TCP_RTO_MAX_MS)
 #define TCP_NO_DELAY (((uint32_t)IPPROTO_TCP << 16) | TCP_NODELAY)
 #define GET_DOMAIN (((uint32_t)SOL_SOCKET << 16) | SO_DOMAIN)
+#define REUSE_ADDR (((uint32_t)SOL_SOCKET << 16) | SO_REUSEADDR)
 
 /* -------------------------------------------------------------------------
  * The world: sockets and the clock
@@ -544,9 +545,18 @@ static int sockopt(struct engine *e, const struct vsr_io_sqe *sqe)
     struct sock *sock;
 
     CHECK(index != NONE);
-    CHECK(sqe->flags == VSR_IO_SQE_FIXED_FILE);
     CHECK(sqe->length == sizeof(int) && sqe->addr != NULL);
     sock = &world.socks[index];
+    if (sqe->op_flags == REUSE_ADDR) {
+        CHECK(sqe->opcode == VSR_IO_SQE_SETSOCKOPT);
+        CHECK(sqe->flags == (VSR_IO_SQE_FIXED_FILE | VSR_IO_SQE_LINK |
+                             VSR_IO_SQE_SKIP_SUCCESS));
+        CHECK(sock->domain == AF_INET || sock->domain == AF_INET6);
+        CHECK(sock->address.length == 0);
+        CHECK(*(const int *)sqe->addr == 1);
+        return 0;
+    }
+    CHECK(sqe->flags == VSR_IO_SQE_FIXED_FILE);
     if (sqe->opcode == VSR_IO_SQE_GETSOCKOPT) {
         CHECK(sqe->op_flags == GET_DOMAIN);
         memcpy(mutable_of(sqe->addr), &sock->domain, sizeof(sock->domain));
@@ -1725,8 +1735,8 @@ static void test_handshake(uint32_t slice_max)
     two_engines(VSR_IO_HANDSHAKE_TRUSTED);
     a = &world.engines[0];
     b = &world.engines[1];
-    /* Listeners come up on the first prepare: SOCKET/BIND/LISTEN/ACCEPT
-     * chained, the first three skipping their success. */
+    /* These Unix listeners come up on the first prepare, without an option
+     * between SOCKET and BIND. */
     world_settle();
     CHECK(log_count(a, VSR_IO_SQE_SOCKET) == 1);
     CHECK(log_count(a, VSR_IO_SQE_ACCEPT) == 1);
@@ -2537,6 +2547,128 @@ static void check_file_slots_free(const struct engine *e)
     }
 }
 
+/* The option is read after prepare has returned. Each setup uses one file
+ * slot and one counted completion, including the LISTEN-only batch. Unix
+ * has no setter and still fits its first ACCEPT in four records. */
+static void test_listener_records(void)
+{
+    const uint8_t internet[] = {VSR_IO_SQE_SOCKET, VSR_IO_SQE_SETSOCKOPT,
+                                VSR_IO_SQE_BIND, VSR_IO_SQE_LISTEN,
+                                VSR_IO_SQE_ACCEPT};
+    const uint8_t unix_socket[] = {VSR_IO_SQE_SOCKET, VSR_IO_SQE_BIND,
+                                   VSR_IO_SQE_LISTEN, VSR_IO_SQE_ACCEPT};
+    const struct {
+        int family;
+        uint32_t capacity;
+        const uint8_t *order;
+    } cases[] = {{AF_INET, 5, internet},
+                 {AF_INET6, 5, internet},
+                 {AF_UNIX, 4, unix_socket},
+                 {AF_INET, 4, internet}};
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        struct vsr_io_sqe sqes[5];
+        uint32_t count;
+        bool chain_failed = false;
+
+        world_reset(9);
+        world.listen_domain = cases[i].family;
+        struct engine *a = engine_open(0, 1, VSR_IO_HANDSHAKE_TRUSTED);
+
+        if (cases[i].family != AF_UNIX) {
+            vsr_io_links_prepare(a->io, sqes, 3, &count);
+            CHECK(count == 0);
+            CHECK(listener_of(a)->state == VSR_IO_LISTENER_SETUP);
+        }
+        vsr_io_links_prepare(a->io, sqes, cases[i].capacity, &count);
+        CHECK(count == cases[i].capacity);
+        CHECK(sqes[0].length == (uint32_t)cases[i].family);
+        CHECK(sqes[0].user_data != 0);
+        CHECK(sqes[0].fd2 == (int32_t)listener_of(a)->file_slot);
+        CHECK(a->io->slots.free_count == a->io->slots.count - 1);
+        for (uint32_t j = 0; j < count; ++j) {
+            uint8_t flags = j == 0 ? VSR_IO_SQE_DIRECT : VSR_IO_SQE_FIXED_FILE;
+
+            CHECK(sqes[j].opcode == cases[i].order[j]);
+            CHECK(sqes[j].user_data == sqes[0].user_data);
+            CHECK(j == 0 || sqes[j].fd == sqes[0].fd2);
+            if (j + 1 < count) {
+                flags |= VSR_IO_SQE_LINK | VSR_IO_SQE_SKIP_SUCCESS;
+            }
+            CHECK(sqes[j].flags == flags);
+            if (sqes[j].opcode == VSR_IO_SQE_SETSOCKOPT) {
+                CHECK(sqes[j].op_flags == REUSE_ADDR);
+                CHECK(sqes[j].length == sizeof(int) && sqes[j].addr != NULL);
+                CHECK(*(const int *)sqes[j].addr == 1);
+            }
+            execute(a, &sqes[j], &chain_failed);
+        }
+        if (cases[i].order[count - 1] == VSR_IO_SQE_LISTEN) {
+            CHECK(a->cq_count == 1 && a->cq[0].result == 0);
+            CHECK(listening_sock(a) != NULL &&
+                  !listening_sock(a)->accept_armed);
+            engine_complete(a);
+            CHECK(listener_of(a)->state == VSR_IO_LISTENER_REARM);
+            CHECK(a->io->slots.free_count == a->io->slots.count);
+            struct vsr_io_sqe accept;
+
+            vsr_io_links_prepare(a->io, &accept, 1, &count);
+            CHECK(count == 1 && accept.opcode == VSR_IO_SQE_ACCEPT);
+            CHECK(accept.flags == VSR_IO_SQE_FIXED_FILE);
+            CHECK(accept.fd == sqes[0].fd2);
+            CHECK(accept.user_data != sqes[0].user_data);
+            execute(a, &accept, &chain_failed);
+        }
+        CHECK(a->cq_count == 0);
+        CHECK(listening_sock(a) != NULL && listening_sock(a)->accept_armed);
+        engine_forget(a);
+    }
+}
+
+/* A refused reuse option must not bind without it. An environment errno
+ * backs off and clears the fixed file; a programming errno is fatal. */
+static void test_listener_reuse_refused(void)
+{
+    world_reset(9);
+    world.listen_domain = AF_INET;
+    fail_next(VSR_IO_SQE_SETSOCKOPT, 1, -ENOPROTOOPT);
+    struct engine *a = engine_open(0, 1, VSR_IO_HANDSHAKE_TRUSTED);
+
+    world_settle();
+    CHECK(a->io->stats.failure == 0 && waiting_of(a) == ENOPROTOOPT);
+    CHECK(listener_of(a)->state == VSR_IO_LISTENER_WAITING);
+    CHECK(listener_of(a)->file_slot == NONE && listener_of(a)->slot == NONE);
+    CHECK(listening_sock(a) == NULL);
+    CHECK(log_count(a, VSR_IO_SQE_FILES_UPDATE) == 1);
+    check_file_slots_free(a);
+    expect_retry(a, BACKOFF_NS, VSR_IO_SQE_SOCKET);
+    CHECK(a->log[0].opcode == VSR_IO_SQE_SOCKET);
+    CHECK(a->log[1].opcode == VSR_IO_SQE_SETSOCKOPT);
+    CHECK(log_count(a, VSR_IO_SQE_BIND) == 1);
+    CHECK(log_count(a, VSR_IO_SQE_LISTEN) == 1);
+    CHECK(log_count(a, VSR_IO_SQE_ACCEPT) == 1);
+    CHECK(listening_sock(a) != NULL && listening_sock(a)->accept_armed);
+    CHECK(waiting_of(a) == ENOPROTOOPT);
+    uint32_t peer = peer_connect(a);
+
+    world_settle();
+    CHECK(a->io->stats.failure == 0 && waiting_of(a) == 0);
+    CHECK(listener_of(a)->attempts == 0);
+    peer_close(peer);
+    engine_forget(a);
+
+    world_reset(9);
+    world.listen_domain = AF_INET6;
+    fail_next(VSR_IO_SQE_SETSOCKOPT, 1, -EINVAL);
+    a = engine_open(0, 1, VSR_IO_HANDSHAKE_TRUSTED);
+    world_settle();
+    CHECK(a->io->stats.failure == -EINVAL && waiting_of(a) == 0);
+    CHECK(listener_of(a)->state == VSR_IO_LISTENER_FREE);
+    CHECK(listening_sock(a) == NULL);
+    check_file_slots_free(a);
+    engine_forget(a);
+}
+
 /* A setup that fails with a shortage or an environment errno is made again
  * from a new SOCKET after the engine's backoff, doubling to 16x, its file
  * slot cleared; an environment errno is the status's `waiting` until a setup
@@ -2830,6 +2962,7 @@ static void test_listener_one_accept(void)
     uint32_t orphan;
 
     world_reset(17);
+    world.listen_domain = AF_INET;
     a = engine_open(0, 1, VSR_IO_HANDSHAKE_TRUSTED);
     /* The table is full at the first prepare: the chain ends at LISTEN,
      * counted, and no ACCEPT goes out. A poll first sets the engine's
@@ -2841,8 +2974,12 @@ static void test_listener_one_accept(void)
     log_clear(a);
     world_settle();
     CHECK(links_in_state(a, VSR_IO_LINK_HELLO) == LINKS);
-    CHECK(log_count(a, VSR_IO_SQE_LISTEN) == 1);
-    CHECK(log_last(a, VSR_IO_SQE_LISTEN)->flags == VSR_IO_SQE_FIXED_FILE);
+    CHECK(a->log[0].opcode == VSR_IO_SQE_SOCKET);
+    CHECK(a->log[1].opcode == VSR_IO_SQE_SETSOCKOPT);
+    CHECK(a->log[1].op_flags == REUSE_ADDR);
+    CHECK(a->log[2].opcode == VSR_IO_SQE_BIND);
+    CHECK(a->log[3].opcode == VSR_IO_SQE_LISTEN);
+    CHECK(a->log[3].flags == VSR_IO_SQE_FIXED_FILE);
     CHECK(log_count(a, VSR_IO_SQE_ACCEPT) == 0);
     CHECK(listener_of(a)->state == VSR_IO_LISTENER_REARM);
     CHECK(listener_of(a)->slot == NONE);
@@ -3016,8 +3153,8 @@ static void test_capacity(void)
     two_engines(VSR_IO_HANDSHAKE_TRUSTED);
     a = &world.engines[0];
     b = &world.engines[1];
-    /* Too small a batch for the listener chain: nothing goes out. */
-    vsr_io_links_prepare(a->io, sqes, 3, &count);
+    /* Too small even for the Unix setup through LISTEN: nothing goes out. */
+    vsr_io_links_prepare(a->io, sqes, 2, &count);
     CHECK(count == 0);
     CHECK(a->io->links.listener_table[0].state == VSR_IO_LISTENER_SETUP);
     world_settle();
@@ -6342,6 +6479,8 @@ int main(int argc, char **argv)
     test_refusals();
     test_external();
     test_adopt_and_close();
+    test_listener_records();
+    test_listener_reuse_refused();
     test_listener_setup();
     test_listener_accept();
     test_listener_one_accept();

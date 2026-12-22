@@ -346,8 +346,9 @@ Events are taken in order. The first refusal stops the call with
 
 `capacity` must be at least 5: four records to set up an Internet
 listener through `LISTEN`, plus `PROVIDE`. If a first `ACCEPT` would not
-fit that setup, it follows a successful `LISTEN` in another prepare. A smaller one, or `now_ns` at or above
-`VSR_NO_DEADLINE`, is `EINVAL`. In order:
+fit that setup, it follows a successful `LISTEN` in another prepare. A
+smaller capacity, or `now_ns` at or above `VSR_NO_DEADLINE`, is `EINVAL`.
+In order:
 
 1. `vsr_io_engine_advance(now)`, as the poll does.
 2. Provision: `vsr_io_pool_provide` moves the FREE slabs above the floor
@@ -624,9 +625,11 @@ entropy on each init where repeated values matter.
   the INSTALL of a recovery (`test_image_*`), STATUS and the poll's flags,
   groups, capture, the stores' file slots,
   streams, busy attach and detach, a replica lifecycle with the direct
-  simulated registrar (`test_sim_registrar`), prepare's order, stale completions,
-  EXTERNAL handshakes, listener teardown (`test_close_listener`), stream
-  admission and cancellation of only the admitted prefix
+  simulated registrar (`test_sim_registrar`), prepare's order and Internet
+  listener setup alongside `PROVIDE` at minimum capacity (`test_prepare`),
+  stale completions, EXTERNAL handshakes, listener teardown
+  (`test_close_listener`), stream admission and cancellation of only the
+  admitted prefix
   (`test_stream_open_prefix`), prepare's deadline after a close while a stream
   dials (`test_close_deadline`), a small ring, stream timers, redial, a view
   change, replicated flushes, and purity

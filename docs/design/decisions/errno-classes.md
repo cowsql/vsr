@@ -4,8 +4,8 @@ Governs: `src/io/errors.h`, `src/io/engine.c`, `src/io/engine.h`, `src/io/loop.c
 
 `vsr_io_errno_class(result)` in `src/io/errors.h` classifies a negative
 errno. The engine uses the classification for listener setup (`SOCKET`,
-`BIND`, `LISTEN`), `ACCEPT` and the `FILES_UPDATE` of -1 that clears an
-engine file slot.
+`SETSOCKOPT` on Internet sockets, `BIND`, `LISTEN`), `ACCEPT` and the
+`FILES_UPDATE` of -1 that clears an engine file slot.
 
 | Class | Errnos | What follows |
 | --- | --- | --- |

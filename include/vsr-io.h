@@ -469,19 +469,17 @@ struct vsr_io_options {
                          Fixed seeds are useful for deterministic replay;
                          an all-zero seed is normalized to a nonzero state. */
     uint64_t node;    /* Own node identity, nonzero. */
-    const struct vsr_io_address *listen; /* Accept peers and streams here;
-                                             copied by vsr_io_init; set up
-                                             as records on the first
-                                             prepare. A failed setup or accept
-                                             is made again after the backoff
-                                             (an environment errno, such as
-                                             EADDRINUSE, shows in
-                                             vsr_io_stats.waiting meanwhile);
-                                             only a programming errno, such as
-                                             EINVAL, is fatal:
-                                             vsr_io_stats.failure. */
-    uint32_t listen_count;               /* Zero: dial only; at most 8. */
-    uint32_t handshake;                  /* enum vsr_io_handshake_mode */
+    /* Accept peers and streams here. Copied by vsr_io_init and set up as
+     * records on the first prepare. IPv4 and IPv6 listeners set SO_REUSEADDR
+     * before binding so connections from a previous engine run in TIME_WAIT
+     * do not delay a rebind. A live listener still excludes another listener
+     * on that address. A failed setup or accept is made again after the
+     * backoff (an environment errno, such as EADDRINUSE, shows in
+     * vsr_io_stats.waiting meanwhile); only a programming errno, such as
+     * EINVAL, is fatal: vsr_io_stats.failure. */
+    const struct vsr_io_address *listen;
+    uint32_t listen_count; /* Zero: dial only; at most 8. */
+    uint32_t handshake;    /* enum vsr_io_handshake_mode */
     struct vsr_io_limits limits;
     uint32_t file_slot_base;     /* First ring slot/region/group index */
     uint32_t buffer_region_base; /* the engine may use; the caller keeps */
