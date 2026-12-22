@@ -1,6 +1,7 @@
 #!/bin/sh
 # Pin the CI runner's privilege/status boundary without starting namespaces or
-# servers. The fake JVM supplies Jepsen output; the EDN reporter runs for real.
+# servers. The fake JVM supplies Jepsen output, using the real checker for
+# the kill fixtures. The EDN reporter always runs for real.
 set -eu
 
 src=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
@@ -54,13 +55,31 @@ case ${INNER:-0} in
 esac
 mkdir -p store/kv/run
 ln -s kv/run store/latest
+case ${EVIDENCE:-}:$* in
+    kill:*' --nemesis kill' | kill:*' --nemesis partition,pause,kill' | truncated:*' --nemesis kill' | invalid:*' --nemesis kill')
+        fixture=$EVIDENCE
+        case $* in *' --nemesis partition,pause,kill') fixture=mixed ;; esac
+        REPORT_FIXTURE=$fixture "$REAL_JAVA" -Djava.awt.headless=true -cp "$FIXTURE_CLASSPATH" clojure.main -e '
+          (require (quote vsr.kv.checker-test))
+          (vsr.kv.checker-test/write-report-fixture! (System/getenv "REPORT_FIXTURE"))
+          (shutdown-agents)'
+        case $EVIDENCE in
+            truncated)
+                sed '$d' store/latest/history.edn >history.truncated
+                mv history.truncated store/latest/history.edn
+                ;;
+            invalid) exit 1 ;;
+        esac
+        exit 0
+        ;;
+esac
 printf '{:valid? %s :outcomes {:ok 1200 :fail 3 :info 2} :recovery {:valid? %s :ok 0 :info 20}}\n' "$valid" "$valid" >store/latest/results.edn
 if [ "${EVIDENCE:-}" ]; then
     cat >store/latest/history.edn <<'HISTORY'
 #jepsen.history.Op{:process :nemesis :type :info :f :start-partition :time 1000000000 :value :bridge}
 #jepsen.history.Op{:process :nemesis :type :info :f :start-partition :time 1100000000 :value [:isolated {"n1" #{"n2"} "n2" #{"n1"}}]}
-#jepsen.history.Op{:process :nemesis :type :info :f :pause :time 2000000000}
-#jepsen.history.Op{:process :nemesis :type :info :f :pause :time 2100000000}
+#jepsen.history.Op{:process :nemesis :type :info :f :pause :time 2000000000 :value :one}
+#jepsen.history.Op{:process :nemesis :type :info :f :pause :time 2100000000 :value {"n2" :paused}}
 #jepsen.history.Op{:process 0 :type :invoke :f :txn :time 3000000000}
 #jepsen.history.Op{:process 0 :type :info :f :txn :time 8000000000}
 HISTORY
@@ -238,3 +257,54 @@ grep -Fq 'artifact=jepsen-faults-store run=123 check=456 attempt=2' "$work/outpu
 trial=$(sed -n 's/^Run 1: partition (60s time limit); //p' "$work/output")
 grep -Fq 'artifact=jepsen-faults-store run=123 check=456 attempt=2' "$trial/identity"
 grep -Fq 'partition :bridge: requested=1 confirmed=0 durations=[unknown]' "$trial/report.log"
+
+# Use the actual workflow plan; its ordering and strict settings are part of
+# the boundary. The kill trials use real checker results and per-attempt logs.
+workflow=$src/../../.github/workflows/jepsen-faults.yml
+plan=$(sed -n '/^      runs: /,/^      time-limit: /s/^        //p' "$workflow")
+limit=$(sed -n 's/^      time-limit: //p' "$workflow")
+EVIDENCE=kill expect 'strict fault workflow reports recovery and availability' 0 "$plan" "$limit" 'Run 5:'
+actual=$(sed -n 's/.* --time-limit \(.*\)$/\1/p' "$CALLS")
+test "$actual" = '60 --nemesis partition
+60 --nemesis pause
+60 --nemesis partition,pause
+60 --nemesis kill
+60 --nemesis partition,pause,kill'
+for run in '4: kill' '5: partition,pause,kill'; do
+    trial=$(sed -n "s/^Run $run (60s time limit); //p" "$work/output")
+    report=$trial/report.log
+    grep -F 'kill n1 attempt 0 (:primary) at 15.000s: :kept, down 3.000s, NORMAL unobserved (re-killed)' "$report"
+    grep -F 'kill n1 attempt 2 (:unknown) at 21.000s: :empty, down 2.000s, start to observed NORMAL 2.000s (committed=61)' "$report"
+    grep -F 'kill n2 attempt 0 (:backup) at 26.000s: :kept, down 2.000s, start to observed NORMAL 1.000s (committed=78)' "$report"
+    grep -F ':kept recovery: longest 1.000s (committed=78, n2 attempt 0); measured=1, unobserved=1' "$report"
+    grep -F ':empty recovery: longest 2.000s (committed=61, n1 attempt 2); measured=2, unobserved=0' "$report"
+    grep -F ':empty recovery samples (committed, seconds): (61, 2.000s) (89, 1.000s)' "$report"
+    grep -F ':empty recovery trend: nonincreasing across observed committed counts' "$report"
+    grep -F ':primary longest no-:ok gap to observed NORMAL: 3.000s (32.000s to 35.000s, n3 attempt 0)' "$report"
+    grep -F ':primary longest no-:ok gap in incomplete windows: 5.000s (16.000s to 21.000s, n1 attempt 0)' "$report"
+    grep -F ':backup longest no-:ok gap to observed NORMAL: 3.000s (26.000s to 29.000s, n2 attempt 0)' "$report"
+    grep -F 'availability 26.000s to 29.000s (observed NORMAL): :ok=0; longest no-:ok gap 3.000s (26.000s to 29.000s)' "$report"
+    grep -F ':unknown longest no-:ok gap to observed NORMAL: 3.000s (21.000s to 24.000s, n1 attempt 2)' "$report"
+    grep -F 'n1/attempts/2/server.log: 1 view-change entries (untimed)' "$report"
+    test "$(grep -Fc 'kill n' "$report")" -eq 4
+    if grep -Fq 'n1/server.log:' "$report"; then exit 1; fi
+done
+# The pause spans across kill operations. The later resume leaves the killed
+# process down, but ends the pause on the other two nodes.
+grep -F 'pause active 14.000s to 19.000s' "$report"
+grep -F 'pause active 32.000s to 33.000s' "$report"
+grep -F 'pause :final-resume confirmed at 33.000s (down, not resumed: n3)' "$report"
+grep -F 'partition active 13.000s to 32.000s' "$report"
+
+EVIDENCE=truncated expect 'truncated history cannot measure availability' 0 kill 60 \
+    'kill availability: history does not match checker load end or client outcomes'
+grep -F ':empty recovery: longest 2.000s (committed=61, n1 attempt 2)' "$work/output"
+grep -F ':backup longest no-:ok gap to observed NORMAL: unavailable' "$work/output"
+EVIDENCE=invalid expect 'kill checker refusal is strict, and missing evidence is explicit' 1 kill 60 \
+    'strict checker status 1'
+grep -F 'kill evidence: 1 unmatched signal(s) or claim(s), excluded from measurements' "$work/output"
+grep -F 'kill n3 attempt 0 (:primary) at 31.000s: :empty, down 3.000s, NORMAL unobserved' "$work/output"
+grep -F 'availability 31.000s to 39.000s (load ended without observed NORMAL during load):' "$work/output"
+grep -F 'availability 15.000s to 21.000s (later signal unconfirmed):' "$work/output"
+grep -F ':empty recovery: longest unavailable; measured=0, unobserved=1' "$work/output"
+if grep -Fq 'kill n1 attempt 2' "$work/output"; then exit 1; fi

@@ -695,10 +695,12 @@ EXTRA_DIST = \
   tests/jepsen/run-ci tests/jepsen/run-ci-test tests/jepsen/ci-report.clj \
   tests/jepsen/project.clj tests/jepsen/src/vsr/kv.clj \
   tests/jepsen/src/vsr/kv/checker.clj tests/jepsen/src/vsr/kv/client.clj \
-  tests/jepsen/src/vsr/kv/db.clj tests/jepsen/src/vsr/kv/nodes.clj \
+  tests/jepsen/src/vsr/kv/db.clj tests/jepsen/src/vsr/kv/kill.clj \
+  tests/jepsen/src/vsr/kv/nodes.clj tests/jepsen/src/vsr/kv/peer_sockets.clj \
   tests/jepsen/test/vsr/kv/checker_test.clj \
   tests/jepsen/test/vsr/kv/client_test.clj \
-  tests/jepsen/test/vsr/kv/db_test.clj tests/jepsen/test/vsr/kv/nodes_test.clj \
+  tests/jepsen/test/vsr/kv/db_test.clj tests/jepsen/test/vsr/kv/kill_test.clj \
+  tests/jepsen/test/vsr/kv/nodes_test.clj \
   tests/walkthroughs/README.md \
   examples/README.md examples/kv-loopback \
   AGENTS.md CLAUDE.md CODING.md DESIGN.md tools/docs docs/design

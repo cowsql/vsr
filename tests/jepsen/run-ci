@@ -18,7 +18,7 @@ esac
 # the list. Never turn a plan line into shell code or arbitrary CLI arguments.
 while read -r faults record extra; do
     case $faults in
-        none | partition | pause | partition,pause) ;;
+        none | partition | pause | partition,pause | kill | partition,pause,kill) ;;
         *) echo "invalid run line: $faults $record $extra" >&2; exit 2 ;;
     esac
     if [ -n "$extra" ]; then

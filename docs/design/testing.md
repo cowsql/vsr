@@ -236,26 +236,43 @@ part of it (decisions/examples-outside-make-check).
 
 - `examples/kv-loopback` starts three servers on loopback addresses, gives a few
   clients transactions whose answers it knows, limits and syntax errors among
-  them, and stops the servers. It needs neither privileges nor Java.
+  them. It also checks restart with and without a replica's log. Only an
+  explicit `kv recover` brings back an existing member; `serve` is for new
+  groups, not empty replacement disks. After killing one member and appending
+  without it, the script waits for that member's new process to report NORMAL
+  before killing another. This makes the returned member necessary to commit
+  and read the expected appends. It needs neither privileges nor Java.
 - `tests/jepsen/` starts each server in a network namespace of its own
   (decisions/nodes-as-namespaces), and Jepsen drives ten `kv client` processes
   (decisions/c-client-under-jepsen). Elle generates the load, transactions of
   appends to lists and reads of them, and checks the history for strict
   serializability. Every run needs a minimum number of successes, servers that
-  live until SIGTERM and exit 0, and logs without sanitizer reports. Without
-  faults, every transaction must succeed.
+  live until their intended signal, and logs without sanitizer reports. The
+  final process of each node must exit zero at SIGTERM. Without faults,
+  every transaction must succeed.
 - Under faults, Jepsen cuts peer traffic at the receiving server (never client
-  traffic), pauses server processes, or does both. It neither kills nor restarts
-  a server. Operations may fail or have unknown outcomes; Elle still checks the
-  whole history. After the timed phase drains, the final generator heals the
-  cuts and resumes the servers for the faults that were enabled. The checker
-  requires each final repair's successful completion, not a timed repair or
-  the invocation. Every transaction *invoked* at or after the latest final
-  completion plus settling time must succeed, and a separate minimum count
-  prevents an idle group from passing. Written histories and fixtures using
-  the Jepsen interpreter with stand-in clients and node effects pin these
-  checks independently of the live group. The [Jepsen guide](../../tests/jepsen/README.md)
-  lists the history markers and describes the live checks.
+  traffic), pauses servers, or kills and restarts a single process, in any
+  combination. At the signal both peers must be live and never restarted
+  or NORMAL since their last start. Refusal never waits for recovery:
+  the nemesis may need to heal a cut first. Kills rotate but may repeat
+  on a recovering member. The harness waits for exit and at least a second
+  down, alternates kept and empty disks, and retries only a transient ring
+  memory-lock refusal. Each launch keeps its exit status and log.
+- Elle checks the whole history, including failures and unknown outcomes.
+  `:kills` checks both peers at signal time and rejects set-aside logs. A
+  kill-only run must kill every member and restart on kept and empty disks.
+  `:rejoined` needs observed NORMAL before the last client event for each
+  restart not killed again; two replicas answering does not prove a return.
+- After the timed phase, final repairs heal, resume and start, as enabled.
+  The checker requires successful final completions, not timed repairs or
+  invocations. Transactions *invoked* at or after the last completion plus
+  settling time must all succeed and reach a minimum count. Written histories and a
+  Jepsen interpreter with stand-in clients and nodes exercise these checks.
+  The [Jepsen guide](../../tests/jepsen/README.md) lists the markers and CI
+  plans. The reporter pairs confirmed signals with the next successful
+  launch and its first observed NORMAL and committed count. It summarizes
+  recovery by disk kind and no-`:ok` gaps by role, including window edges
+  and separating incomplete windows. These are not causal or timing bounds.
 
 ### What each layer proves
 
@@ -272,7 +289,7 @@ part of it (decisions/examples-outside-make-check).
 | libFuzzer | The validator, the checked arithmetic, the decoders, recovery and the scheduler take arbitrary input without a crash, and agree with their oracles | Anything in `make check` or CI: `make fuzz` runs by hand |
 | Benchmark | Nothing: it measures | Any performance bound (open/test-core-measurement) |
 | Walkthroughs | The documented walkthroughs run as narrated | Coverage beyond them |
-| Jepsen | In a run the checker accepts, the history of real `vsr-client.h` clients passes Elle's strict serializability check, the group answers after the tested faults, and the servers exit cleanly | Recovery after individual cuts during the timed phase; recovery of every replica; restarts, snapshots, membership changes or read barriers; the schedules of another run, since none can be replayed; a real network between machines |
+| Jepsen | The loopback script checks restarts with a retained or lost log. In an accepted Jepsen run, real `vsr-client.h` clients have a strictly serializable history, the group answers after final repairs, and the final processes exit cleanly. In kill runs, undisturbed restarts report NORMAL before load ends | Recovery after every individual cut, a recovery time bound, or return of a restarted process killed again before NORMAL; simultaneous restarts or disk faults other than single-replica log loss; snapshots, membership changes or read barriers; other schedules or a network between machines |
 
 ### Validation obligations
 
@@ -406,8 +423,8 @@ Flags `32` and `128` together are not in the table. Seeds 1 to 40 at profile 160
   client bookkeeping alone; no harness in `tests/lib/` drives it. The Jepsen
   layer's clients are processes built on it.
 - **Examples** ([examples/README.md](../../examples/README.md)). The Jepsen
-  layer knows the service by its command lines, the text of a transaction and
-  its exit statuses alone.
+  layer drives the service by its CLI and reads transaction replies, server
+  status reports, logs and exit statuses.
 - **Walkthroughs.** The walkthroughs link the in-memory host and plug
   `tests/lib/kv_application.c` into it through `struct mem_application`.
 - **Build.** `Makefile.am` lists each layer's programs, the harness
@@ -450,10 +467,12 @@ Flags `32` and `128` together are not in the table. Seeds 1 to 40 at profile 160
 - Tests over real rings do not replay: their faults come from a seed, the
   kernel's timing does not. Jepsen seeds its generator, but the live run
   records no seed that could replay its process and network timings.
-- The Jepsen faults are partitions and pauses only. Two of three members can
-  answer, so the recovery check cannot establish that the third is reachable or
-  running. The service has no restarts, snapshots, membership changes or read
-  barriers. Library-only pull requests run the no-fault test, not the faults.
+- Two of three members can answer, so the client recovery check cannot
+  establish that the third is reachable or running. The kill fault exercises
+  only single-replica loss in `VSR_REPLICATED`, and polls process status to
+  observe rejoining. The service has no snapshots, membership changes or read
+  barriers. Library-only pull requests run the no-fault Jepsen test and
+  loopback script, not the Jepsen fault plan.
 - Some conformance rows skip on the ring (open/test-ring-conformance-skips),
   and NAPI is never polled on a device (open/test-uring-napi-device).
 - The step loop's skip after a blocked MESSAGE is never reached

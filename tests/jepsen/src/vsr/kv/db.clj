@@ -6,7 +6,8 @@
     server.exit    its exit status, once it has ended
     server.early   there if it had ended before its SIGTERM
 
-  beside its process ID in server.pid and, while it runs, its store in data/."
+  beside its process ID in server.pid and, while it runs, its store in data/.
+  Kill runs instead keep attempt-specific evidence, exposed by starts."
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.tools.logging :refer [info warn]]
@@ -15,6 +16,7 @@
                     [db :as db]
                     [store :as store]]
             [vsr.kv.client :as kv-client]
+            [vsr.kv.kill :as kill]
             [vsr.kv.nodes :as nodes]
             [vsr.kv.peer-sockets :as peer-sockets])
   (:import (java.io File IOException)
@@ -39,6 +41,12 @@
 
 (defn ended-early? [test node]
   (.exists (file test node "server.early")))
+
+(defn starts
+  "The per-attempt evidence retained for a node of a kill run, in id order.
+   :log is the attempt's server.log File, or nil if it is missing."
+  [test node]
+  (kill/starts test node))
 
 (defn- await-number
   "The number in a file once it is there, or nil when that takes too long."
@@ -96,10 +104,13 @@
   [test node]
   (let [deadline (+ (System/nanoTime) (* start-ms 1000000))]
     (loop []
-      (when-let [status (exit-status test node)]
+      (when-let [{:keys [status log]}
+                 (if (contains? (:faults test) :kill)
+                   (kill/startup-exit (:crashes (:db test)) node)
+                   (when-let [status (exit-status test node)]
+                     {:status status, :log (file test node "server.log")}))]
         (throw (ex-info (str "The server of " node " ended with status " status
-                             " while the group was starting:\n"
-                             (slurp (file test node "server.log")))
+                             " while the group was starting:\n" (slurp log))
                         {:node node, :status status})))
       (when-not (and (listens? node) (answers? test node))
         (when (neg? (- deadline (System/nanoTime)))
@@ -165,12 +176,14 @@
         (catch Exception e
           (warn e "Unable to join peer socket sampler for" node))))))
 
-(defrecord Servers [samplers]
+(defrecord Servers [samplers crashes]
   db/DB
   (setup! [_ test node]
     (start-sampler! samplers test node)
     (try
-      (start! test node)
+      (if (contains? (:faults test) :kill)
+        (kill/found! crashes test node)
+        (start! test node))
       (await-group! test node)
       (catch Throwable t
         (stop-sampler! samplers node)
@@ -180,17 +193,21 @@
   ; is over or anything has thrown. Diagnostics never delay the server signals.
   (teardown! [_ test node]
     (try
-      (stop! test node)
+      (if (contains? (:faults test) :kill)
+        (kill/stop! crashes test node)
+        (stop! test node))
       (finally (stop-sampler! samplers node))))
 
   db/Pause
   (pause! [_ test node]
-    (signal-server! test node "STOP")
-    :paused)
+    (if (contains? (:faults test) :kill)
+      (kill/pause-or-resume! crashes node :pause)
+      (do (signal-server! test node "STOP") :paused)))
 
   (resume! [_ test node]
-    (signal-server! test node "CONT")
-    :resumed))
+    (if (contains? (:faults test) :kill)
+      (kill/pause-or-resume! crashes node :resume)
+      (do (signal-server! test node "CONT") :resumed))))
 
 (defn servers []
-  (->Servers (atom {})))
+  (->Servers (atom {}) (kill/controller)))

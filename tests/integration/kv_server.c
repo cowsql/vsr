@@ -1,7 +1,9 @@
 /* Check kv's outer loop against a scripted ring and engine events: a partial
- * submit, blocked request and completion prefixes, and a late ACCEPT first
+ * submit, blocked request and completion prefixes, and late ACCEPTs first
  * reaped during cancellation. Use real descriptors and engine registrations
- * at startup, and check their ownership at teardown. No Linux ring needed. */
+ * at startup, and check their ownership at teardown. Check that the selected
+ * founding or recovery mode reaches the engine, and that TCP TIME_WAIT won't
+ * stop a restarted node from listening for peers. No Linux ring needed. */
 #define _GNU_SOURCE
 #include "config.h"
 
@@ -21,14 +23,17 @@
 
 enum scenario { LIVE, FATAL_ENTER, BAD_ATTACH, BAD_ENTROPY, NO_SETUP };
 static enum scenario scenario;
+static enum vsr_start_mode expected_start;
 static int setup_error;
 static uint32_t entropy_calls;
-static int signal_fd, listener, client, late_client;
+static int signal_fd, listener, peer_listener, client, late_client, late_peer;
+static struct sockaddr_in recovery_peer;
+static bool attached;
 static uint32_t polls, detaches;
 static uint64_t polled_at;
 static bool unsubmitted, stopped, cancelled;
 static bool pool_registered, group_registered;
-static struct vsr_io_sqe signal_read, late_accept;
+static struct vsr_io_sqe signal_read, late_accept, peer_accept;
 static struct vsr_event retained_request, retained_complete;
 static uint64_t results_lease[2];
 static struct vsr_status status;
@@ -39,7 +44,7 @@ static unsigned char replica, core; /* Opaque handles for the scripted ops. */
 struct kv_ring {
     uint32_t capacity, pending, ready;
     struct vsr_io_sqe sqes[32];
-    struct vsr_io_cqe cqes[2];
+    struct vsr_io_cqe cqes[3];
 };
 static struct kv_ring ring;
 
@@ -68,8 +73,15 @@ int __wrap_signalfd(int fd, const sigset_t *mask, int flags)
 
 int __wrap_socket(int family, int type, int protocol)
 {
-    listener = __real_socket(family, type, protocol);
-    return listener;
+    int fd = __real_socket(family, type, protocol);
+
+    CHECK(fd >= 0 && peer_listener == -1);
+    if (listener == -1) {
+        listener = fd;
+    } else {
+        peer_listener = fd;
+    }
+    return fd;
 }
 
 /* The seeding call handles EINTR and a short read before attaching. A
@@ -143,6 +155,29 @@ struct vsr_io_registrar kv_ring_registrar(struct kv_ring *r)
     return (struct vsr_io_registrar){.ctx = r, .ops = &ops};
 }
 
+/* Close the accepted side first, so the listening port remains in use
+ * after the listener itself has closed. Use it again for recovery. */
+static void leave_peer_in_time_wait(void)
+{
+    socklen_t len = sizeof(recovery_peer);
+    int dialer, accepted;
+    char byte;
+
+    CHECK(getsockname(peer_listener, (struct sockaddr *)&recovery_peer, &len) ==
+          0);
+    dialer = __real_socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    CHECK(dialer >= 0);
+    CHECK(connect(dialer, (const struct sockaddr *)&recovery_peer, len) == 0);
+    accepted = accept(peer_listener, NULL, NULL);
+    CHECK(accepted >= 0);
+    CHECK(shutdown(accepted, SHUT_WR) == 0);
+    CHECK(recv(dialer, &byte, 1, 0) == 0);
+    CHECK(shutdown(dialer, SHUT_WR) == 0);
+    CHECK(recv(accepted, &byte, 1, 0) == 0);
+    CHECK(close(accepted) == 0);
+    CHECK(close(dialer) == 0);
+}
+
 int __wrap_vsr_io_attach(struct vsr_io *io,
                          const struct vsr_io_replica_options *options,
                          const struct vsr_io_region *metadata,
@@ -151,6 +186,13 @@ int __wrap_vsr_io_attach(struct vsr_io *io,
 {
     CHECK(io != NULL && options->path != NULL && metadata->base != NULL &&
           tail->base != NULL && group_registered);
+    CHECK(options->core.durability == VSR_REPLICATED &&
+          options->core.start_mode == expected_start);
+    CHECK(peer_listener >= 0);
+    if (scenario == BAD_ATTACH && expected_start == VSR_START_NEW) {
+        leave_peer_in_time_wait();
+    }
+    attached = true;
     *out = scenario == BAD_ATTACH ? NULL : (void *)&replica;
     return scenario == BAD_ATTACH ? -EPERM : VSR_OK;
 }
@@ -354,7 +396,7 @@ void kv_ring_publish(struct kv_ring *r, const struct vsr_io_sqe *records,
                      uint32_t count)
 {
     CHECK(r == &ring && r->pending == 0);
-    CHECK((polls == 2 && count == 3) || (polls == 4 && count == 2) ||
+    CHECK((polls == 2 && count == 4) || (polls == 4 && count == 2) ||
           ((polls == 5 || polls == 10) && count == 1));
     memcpy(r->sqes, records, (size_t)count * sizeof(*records));
     r->pending = count;
@@ -384,12 +426,14 @@ int kv_ring_enter(struct kv_ring *r, uint64_t deadline)
 {
     const struct vsr_io_sqe *sqes = r->sqes;
 
-    CHECK(r == &ring && r->ready <= 2);
+    CHECK(r == &ring && r->ready <= sizeof(r->cqes) / sizeof(r->cqes[0]));
     switch (polls) {
     case 2:
-        CHECK(r->pending == 3 && sqes[0].opcode == VSR_IO_SQE_NOP);
+        CHECK(r->pending == 4 && sqes[0].opcode == VSR_IO_SQE_NOP);
         CHECK(sqes[1].opcode == VSR_IO_SQE_READ && sqes[1].fd == signal_fd);
-        CHECK(sqes[2].opcode == VSR_IO_SQE_ACCEPT && sqes[2].fd == listener);
+        CHECK(sqes[2].opcode == VSR_IO_SQE_ACCEPT &&
+              sqes[2].fd == peer_listener);
+        CHECK(sqes[3].opcode == VSR_IO_SQE_ACCEPT && sqes[3].fd == listener);
         if (scenario == FATAL_ENTER) {
             return -EINVAL;
         }
@@ -398,13 +442,14 @@ int kv_ring_enter(struct kv_ring *r, uint64_t deadline)
             return 0; /* EAGAIN: not one SQE was consumed. */
         }
         signal_read = sqes[1];
-        r->pending -= 2; /* The ACCEPT is still in the SQ. */
+        peer_accept = sqes[2];
+        r->pending -= 3; /* The client's ACCEPT is still in the SQ. */
         return 0;
     case 3:
         CHECK(r->pending == 1 && deadline == polled_at);
         client = dup(listener);
         CHECK(client >= 0);
-        post(r, &sqes[2], client);
+        post(r, &sqes[3], client);
         break;
     case 4:
         CHECK(r->pending == 2 && sqes[0].opcode == VSR_IO_SQE_SEND);
@@ -456,6 +501,9 @@ int kv_ring_cancel(struct kv_ring *r)
     CHECK(late_client >= 0);
     post(r, &late_accept,
          late_client); /* The accepted fd is first seen in drain. */
+    late_peer = dup(peer_listener);
+    CHECK(late_peer >= 0);
+    post(r, &peer_accept, late_peer);
     post(r, &signal_read, -ECANCELED);
     cancelled = true;
     return 0;
@@ -478,31 +526,50 @@ static void closed(int fd)
     CHECK(fd >= 0 && fcntl(fd, F_GETFD) == -1 && errno == EBADF);
 }
 
-static void serve(enum scenario mode, int expected)
+static void serve(enum scenario mode, enum vsr_start_mode start_mode,
+                  int expected)
 {
     const struct sockaddr_in local = {
         .sin_family = AF_INET,
         .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
     };
-    const struct kv_server_options options = {
+    struct kv_server_options options = {
         .node = 1,
         .directory = "unused",
+        .start_mode = start_mode,
         .clients = local,
         .peers = {local, local, local},
     };
 
     scenario = mode;
+    expected_start = start_mode;
     entropy_calls = 0;
-    signal_fd = listener = client = late_client = -1;
+    attached = false;
+    signal_fd = listener = peer_listener = client = late_client = late_peer =
+        -1;
+    if (start_mode == VSR_START_RECOVER) {
+        /* The first process closed its listener, but a fresh socket without
+         * SO_REUSEADDR still cannot bind the same address. */
+        int fd = __real_socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        CHECK(fd >= 0);
+        CHECK(bind(fd, (const struct sockaddr *)&recovery_peer,
+                   sizeof(recovery_peer)) == -1 &&
+              errno == EADDRINUSE);
+        CHECK(close(fd) == 0);
+        options.peers[0] = recovery_peer;
+    }
     CHECK(kv_serve(&options) == expected);
+    CHECK(attached == (mode == LIVE || mode == BAD_ATTACH));
     closed(signal_fd);
     if (mode != NO_SETUP) {
         closed(listener);
+        closed(peer_listener);
     }
     if (mode == LIVE) {
         CHECK(cancelled);
         closed(client);
         closed(late_client);
+        closed(late_peer);
     }
 }
 
@@ -521,7 +588,7 @@ static void run_and_check(enum scenario mode, const char *message,
         CHECK(dup2(log_fds[1], STDERR_FILENO) == STDERR_FILENO);
         (void)close(log_fds[0]);
         (void)close(log_fds[1]);
-        serve(mode, KV_FAILED);
+        serve(mode, VSR_START_NEW, KV_FAILED);
         CHECK(mode != FATAL_ENTER); /* Must not return to userspace cleanup. */
         exit(KV_DONE);
     }
@@ -552,11 +619,12 @@ static void run_and_check(enum scenario mode, const char *message,
 int main(void)
 {
     setup_error = ENOSYS;
-    serve(NO_SETUP, KV_NO_RING);
+    serve(NO_SETUP, VSR_START_NEW, KV_NO_RING);
     setup_error = EPERM;
-    serve(NO_SETUP, KV_NO_RING);
+    serve(NO_SETUP, VSR_START_NEW, KV_NO_RING);
     run_and_check(BAD_ENTROPY, "the engine's seed:", strerror(EIO));
-    serve(BAD_ATTACH, KV_FAILED);
+    serve(BAD_ATTACH, VSR_START_NEW, KV_FAILED);
+    serve(BAD_ATTACH, VSR_START_RECOVER, KV_FAILED);
     run_and_check(FATAL_ENTER, "entering the ring:", strerror(EINVAL));
     run_and_check(LIVE, "failed: the replica: storage", NULL);
     puts("kv server: startup, record ordering, and cancellation checks passed");

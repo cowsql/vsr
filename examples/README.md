@@ -13,17 +13,18 @@ jobs](../docs/development.md#continuous-integration) build and test it:
 ## A key-value service
 
 `kv` is a map from keys to lists of integers, kept by three servers. `kv serve`
-is one of them; it drives the engine in [vsr-io.h](../include/vsr-io.h). `kv
-client` talks to the servers with [vsr-client.h](../include/vsr-client.h). As long as
-two servers run and reach each other, the group answers, and no answered
-transaction is lost.
+and `kv recover` run a server, driving the engine in
+[vsr-io.h](../include/vsr-io.h). `kv client` talks to the servers with
+[vsr-client.h](../include/vsr-client.h). The group can tolerate one unavailable
+member without losing an answered transaction. Two servers that have started
+and finished any recovery can answer as long as they reach each other.
 
 | File | Holds |
 | --- | --- |
-| `kv.c` | the two commands and their arguments |
+| `kv.c` | the commands and their arguments |
 | `kv-app.c` | the replicated application: transactions, the map and its limits |
 | `kv-server.c` | the node: the sizes, startup, one iteration of the loop, and shutdown |
-| `kv-connections.c` | the server's client connections, on the application's ring |
+| `kv-connections.c` | TCP listener setup and the server's client connections, on the application's ring |
 | `kv-ring.c`, `kv-ring.h` | the Linux ring driver: setup, submission, waiting, reaping and teardown |
 | `kv-client.c` | the client: lines from stdin, answers to stdout |
 | `kv-wire.c` | the bytes between client and server, which are the application's own |
@@ -34,6 +35,9 @@ Start with `kv-app.c`, which knows nothing of replication, then read the loop in
 when to wait. At startup it passes the kit's registrar to the engine and
 fills `vsr_io_options.seed` using `getrandom`, retrying interruptions and
 checking that all seed bytes were read before initializing the engine.
+The server opens both the client and peer listeners with `SO_REUSEADDR` so that
+TCP connections in `TIME_WAIT` don't prevent it from restarting. It accepts peers
+on the ring and hands their sockets to the engine for the handshake.
 One iteration takes the time and completions, delivers them to
 their owners, and offers COMPLETE and STOP before client requests, even if a
 previous poll left a request untaken. It keeps untaken loans separate from
@@ -73,12 +77,15 @@ make examples/kv
 ../../examples/kv-loopback
 ```
 
-The last line starts three servers on loopback addresses, tries them with a few
-clients, stops them, and says that all is right. It takes about 6 seconds. It
-exits 77 where ring setup returns `ENOSYS` or `EPERM`.
+The last line starts three servers on loopback addresses and tries them with a
+few clients. It kills and recovers one server at a time, first with a kept log
+and then without one, before stopping the group. It exits 77 where ring setup
+returns `ENOSYS` or `EPERM`.
 
 `make tests/integration/kv_server` builds an opt-in test of the server loop
-with scripted ring and engine events: no ring is required to run it.
+with scripted ring and engine events. It checks rebinding the peer address
+while a connection is in `TIME_WAIT` and closing a peer accepted during
+shutdown. No ring is required to run it.
 
 ### Run it by hand
 
@@ -101,8 +108,9 @@ mkdir -p /tmp/kv/3
 
 The arguments are the node's number, the directory of its log, the address where
 it listens for clients, and the addresses where the nodes reach each other: the
-same three, in the same order, on every node. The directory has to exist and to
-be empty. Remove `/tmp/kv` before you start the group anew.
+same three, in the same order, on every node. For a new group, each directory
+must exist and be empty. Use `serve` only for a new group; it refuses a store
+a node has already used.
 
 In a fourth terminal, a client. It takes the servers' client addresses in any
 order:
@@ -125,6 +133,25 @@ ok get x 1 2; get y -7
 End the client with Ctrl-D, and a server with Ctrl-C. Stop one server, and the
 other two go on: after a second or so without the primary they elect another, and
 the client finds it.
+
+### Recover a server
+
+Once the old process has exited, run `kv recover` with the same arguments as
+its original `kv serve` command. The directory must exist. Keep its log if it
+survived; if the disk was lost, use an empty directory in its place. Never use
+`kv serve` again for a member of an existing group, even if its directory is
+empty.
+
+The example runs in `VSR_REPLICATED` mode. Both other servers must be running
+and reachable for a restarted server to recover, even if it kept its log.
+Wait for the new process to log `normal, view ...` before taking another server
+down. A client reply isn't evidence of recovery: the other two can answer on
+their own. If two servers are down or still recovering at the same time, the
+group is lost even with every log intact.
+
+After a SIGKILL, the old ring can still have memory locked for a moment. If the
+new process exits at startup with the `RLIMIT_MEMLOCK` diagnostic, wait and
+try `kv recover` again.
 
 ### Transactions
 
@@ -158,8 +185,6 @@ for good, to execute a transaction only once however often it is sent.
   transactions, reads included: 64,500 at the least. A server whose log is full
   ends with status 1. The others follow, except that the last one alone is no
   group and waits for one: stop it. A log takes up to 1.25 GiB of disk.
-- **Restarts.** A server starts with an empty directory, as a member of a new
-  group. One that has stopped can't come back.
 - **Membership changes.** The three nodes are the group, for good.
 - **Read barriers.** Every transaction is an entry of the log, also one that only
   reads.

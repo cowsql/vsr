@@ -201,7 +201,7 @@ requests according to these filters:
 | Workflow in `.github/workflows/` | Pull request filter | Run plan | Artifact |
 | --- | --- | --- | --- |
 | `jepsen.yml` | ignores `**.md` and `docs/**` | three strict runs without faults, 30 s each | `jepsen-store` |
-| `jepsen-faults.yml` | selects `examples/**`, `tests/jepsen/**` and `.github/workflows/jepsen*.yml` | strict runs: `partition`, `pause`, then `partition,pause`, 60 s of faults each | `jepsen-faults-store` |
+| `jepsen-faults.yml` | selects `examples/**`, `tests/jepsen/**` and `.github/workflows/jepsen*.yml` | strict runs: `partition`, `pause`, `partition,pause`, `kill`, `partition,pause,kill`, 60 s of faults each | `jepsen-faults-store` |
 
 A library-only pull request runs the fault-free plan; a change only to
 `tests/jepsen/README.md` runs the fault plan, and a change to a Jepsen workflow
@@ -220,11 +220,18 @@ list, time limit and artifact name. Each 20-minute job:
 4. runs `lein test` and the CI runner's status and diagnostic fixtures;
 5. runs the plan sequentially and reports each run's counts and fault evidence.
 
-The fault plan uses the CLI defaults of 10 s mean fault interval, 15 s settling
-and 10 s recovery; settling and recovery follow the timed phase and final
-cleanup. Each artifact archives the job's `store/` if it exists, including
-histories and server and client logs, even if a run fails. An unmarked run must
-pass. A fault run can be marked with an existing `docs/design/open/` record:
+The fault plan uses the CLI defaults: a 10 s kill cycle or mean partition or
+pause interval, 15 s settling, and 10 s recovery. Settling and recovery follow
+the timed phase and final cleanup (heal, resume and start, as enabled). Each
+artifact holds `jepsen-store.tar.gz` if `store/` exists, even if a run fails.
+Use the batch and trial in **Run Jepsen plan** to find
+`store/ci.*/TRIAL/report.log` in the archive and the results, history and logs
+under that trial's `store/latest/`. The report shows observed recovery by disk
+treatment, with committed counts, and longest gaps without a client `:ok`
+by role at the kill. The [Jepsen guide](../tests/jepsen/README.md#read-the-ci-fault-windows)
+explains the evidence and what those measurements don't prove.
+
+An unmarked run must pass. A fault run can be marked with an existing `docs/design/open/` record:
 the summary names the record whether the checker passes or refuses, and only
 a verified checker refusal (status 1 or 2) is tolerated. Setup, startup and
 cluster errors still fail the job.
