@@ -208,6 +208,7 @@ struct vsr_sim_object {
     uint32_t end;
     uint32_t nodelay;
     uint32_t keepalive;
+    uint32_t reuseaddr;
     uint32_t shut_rd;
     uint32_t shut_wr;
     uint32_t rto_max_ms;    /* Before CONNECT; 0 means the default ceiling. */

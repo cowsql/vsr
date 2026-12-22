@@ -4352,9 +4352,9 @@ static void test_aborts(void)
 
 /* ------------------------------------------------------------------------
  * Single completion of a rejected zero-copy send, reserved user_data,
- * GETSOCKOPT levels, ACCEPT with DIRECT and no slot, O_DIRECT alignment,
- * registration errno values (decisions/zero-copy-completion-count and
- * decisions/executor-conformance-cases)
+ * GETSOCKOPT levels, simulated SO_REUSEADDR, ACCEPT with DIRECT and no slot,
+ * O_DIRECT alignment, registration errno values
+ * (decisions/zero-copy-completion-count and decisions/executor-conformance-cases)
  * --------------------------------------------------------------------- */
 
 static _Alignas(4096) unsigned char direct_buffer[3 * BLOCK];
@@ -4375,6 +4375,7 @@ static void test_contract_details(void)
     struct vsr_io_sqe sqes[2];
     struct vsr_io_cqe cqes[2];
     struct vsr_io_cqe cqe;
+    struct vsr_io_address address;
 
     memset(&faults, 0, sizeof(faults));
     faults.network.delay_min_ns = 1 * MS;
@@ -4452,12 +4453,40 @@ static void test_contract_details(void)
     CHECK(option == 1);
     sqes[0].op_flags = (IPPROTO_TCP << 16) | TCP_NODELAY;
     CHECK(run(sim, ex0, &sqes[0]).result == -EOPNOTSUPP);
-    sqes[0].op_flags = (SOL_SOCKET << 16) | SO_REUSEADDR;
+    sqes[0].op_flags = (SOL_SOCKET << 16) | UINT16_MAX; /* Unknown option. */
     CHECK(run(sim, ex0, &sqes[0]).result == -ENOPROTOOPT);
     sqes[0].opcode = VSR_IO_SQE_SETSOCKOPT;
     CHECK(run(sim, ex0, &sqes[0]).result == -ENOPROTOOPT);
     CHECK(close_fd(sim, ex0, client) == 0);
     CHECK(close_fd(sim, ex1, server) == 0);
+
+    /* SO_REUSEADDR defaults to off and round-trips as a native int. */
+    sqes[0].fd = listener;
+    sqes[0].op_flags = (SOL_SOCKET << 16) | SO_REUSEADDR;
+    sqes[0].opcode = VSR_IO_SQE_GETSOCKOPT;
+    option = -1;
+    CHECK(run(sim, ex1, &sqes[0]).result == (int32_t)sizeof(option));
+    CHECK(option == 0);
+    option = 1;
+    sqes[0].opcode = VSR_IO_SQE_SETSOCKOPT;
+    CHECK(run(sim, ex1, &sqes[0]).result == 0);
+    sqes[0].opcode = VSR_IO_SQE_GETSOCKOPT;
+    option = -1;
+    CHECK(run(sim, ex1, &sqes[0]).result == (int32_t)sizeof(option));
+    CHECK(option == 1);
+
+    /* Even with reuse enabled on both sockets, the live listener owns its
+     * address (docs/design/sim.md, Network). */
+    fd = open_socket(sim, ex1);
+    sqes[0].opcode = VSR_IO_SQE_SETSOCKOPT;
+    sqes[0].fd = fd;
+    CHECK(run(sim, ex1, &sqes[0]).result == 0);
+    address = vsr_sim_address(sim, 1, PORT);
+    sqes[0] = make_sqe(VSR_IO_SQE_BIND, fd, 0xA2);
+    sqes[0].addr = &address.sockaddr;
+    sqes[0].length = address.length;
+    CHECK(run(sim, ex1, &sqes[0]).result == -EADDRINUSE);
+    CHECK(close_fd(sim, ex1, fd) == 0);
 
     /* Registration errno values. */
     CHECK(ex1.ops->register_files(ex1.ctx, 1) == 0);
