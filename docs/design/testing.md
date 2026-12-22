@@ -263,18 +263,16 @@ part of it (decisions/examples-outside-make-check).
   kill-only run must kill every member and restart on kept and empty disks.
   `:rejoined` needs observed NORMAL before the last client event for each
   restart not killed again; two replicas answering does not prove a return.
-- After the timed phase drains, the final generator heals cuts, resumes
-  servers and brings back any killed process, for the faults enabled. The checker
-  requires each final repair's successful completion, not a timed repair or
-  the invocation. Every transaction *invoked* at or after the latest final
-  completion plus settling time must succeed, and a separate minimum count
-  prevents an idle group from passing. Written histories and fixtures using
-  the Jepsen interpreter with stand-in clients and node effects pin these
-  checks independently of the live group. The [Jepsen guide](../../tests/jepsen/README.md)
-  lists the markers. Kill events tie the signal to the next successful launch
-  and its observed NORMAL and committed count, leaving unknown endpoints open.
-  These events give recovery times by disk and bound the search for gaps in
-  successful client operations; overlapping faults can contribute to a gap.
+- After the timed phase, final repairs heal, resume and start, as enabled.
+  The checker requires successful final completions, not timed repairs or
+  invocations. Transactions *invoked* at or after the last completion plus
+  settling time must all succeed and reach a minimum count. Written histories and a
+  Jepsen interpreter with stand-in clients and nodes exercise these checks.
+  The [Jepsen guide](../../tests/jepsen/README.md) lists the markers and CI
+  plans. The reporter pairs confirmed signals with the next successful
+  launch and its first observed NORMAL and committed count. It summarizes
+  recovery by disk kind and no-`:ok` gaps by role, including window edges
+  and separating incomplete windows. These are not causal or timing bounds.
 
 ### What each layer proves
 
@@ -291,7 +289,7 @@ part of it (decisions/examples-outside-make-check).
 | libFuzzer | The validator, the checked arithmetic, the decoders, recovery and the scheduler take arbitrary input without a crash, and agree with their oracles | Anything in `make check` or CI: `make fuzz` runs by hand |
 | Benchmark | Nothing: it measures | Any performance bound (open/test-core-measurement) |
 | Walkthroughs | The documented walkthroughs run as narrated | Coverage beyond them |
-| Jepsen | The loopback script checks restarts with a retained or lost log. In a Jepsen run the checker accepts, the history of real `vsr-client.h` clients passes Elle's strict serializability check, the group answers after the tested faults, and the servers exit cleanly | Recovery after individual cuts during the timed phase; recovery of every replica in a run without kills; simultaneous restarts or disk faults other than single-replica log loss; snapshots, membership changes or read barriers; the schedules of another run, since none can be replayed; a real network between machines |
+| Jepsen | The loopback script checks restarts with a retained or lost log. In an accepted Jepsen run, real `vsr-client.h` clients have a strictly serializable history, the group answers after final repairs, and the final processes exit cleanly. In kill runs, undisturbed restarts report NORMAL before load ends | Recovery after every individual cut, a recovery time bound, or return of a restarted process killed again before NORMAL; simultaneous restarts or disk faults other than single-replica log loss; snapshots, membership changes or read barriers; other schedules or a network between machines |
 
 ### Validation obligations
 

@@ -4,7 +4,7 @@ on:
   workflow_call:
     inputs:
       runs:
-        description: One run per line (none, partition, pause or partition,pause; optionally an open-record slug for a fault run)
+        description: One run per line (none, partition, pause, partition,pause, kill or partition,pause,kill; optionally an open-record slug for a fault run)
         required: true
         type: string
       time-limit:

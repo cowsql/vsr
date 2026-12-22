@@ -8,7 +8,8 @@
 (def verdicts {"0" true, "1" false, "2" :unknown})
 (def nodes ["n1" "n2" "n3"])
 (def partition-ops #{:start-partition :stop-partition :final-stop-partition})
-(def resumed (zipmap nodes (repeat :resumed)))
+(def pause-ops #{:pause :resume :final-resume})
+(def attempt-key (juxt :node :id))
 
 (def eof (Object.))
 
@@ -95,39 +96,72 @@
   (printf "%s active from %.3fs; incomplete (no confirmed stop)\n"
           fault (seconds start)))
 
-(defn report-pause! [nemesis clients]
-  (let [fault "pause"
-        start-op :pause, final-op :final-resume, repairs #{:resume final-op}
-        events (for [[inv done] (partition-all 2 (remove #(partition-ops (:f %)) nemesis))]
-                 [inv (when (and (= (:f inv) (:f done)) (<= (:time inv) (:time done))) done)])]
-    (when-not (some (fn [[inv _]] (= start-op (:f inv))) events)
-      (printf "%s: no start in history\n" fault))
-    (loop [[[inv done] & more] events, start nil]
-      (cond
-        (= start-op (:f inv))
-        (do (when start (incomplete-window! fault start))
-            (let [started (when (successful? done) (:time done))]
-              (when-not started
-                (printf "%s at %.3fs; start incomplete or unsuccessful\n"
-                        fault (seconds (:time inv))))
-              (recur more started)))
+(defn pause-invocation? [op]
+  (and (pause-ops (:f op))
+       (or (= :invoke (:type op)) (and (successful? op) (keyword? (:value op))))))
 
-        (repairs (:f inv))
-        (let [confirmed? (and (successful? done) (= resumed (:value done)))]
+(defn pause-pairs [nemesis]
+  ;; Both halves normally use :info; only the request names a target. Pair
+  ;; adjacent events of the single worker, even with other packages enabled.
+  (for [[inv done] (partition 2 1 (concat nemesis [nil]))
+        :when (pause-invocation? inv)]
+    [inv (when (and (= (:f inv) (:f done)) (not (pause-invocation? done))
+                    (<= (:time inv) (:time done)))
+           done)]))
+
+(defn node-results? [op allowed]
+  (let [v (:value op)]
+    (and (successful? op) (map? v) (seq v)
+         (every? (set nodes) (keys v)) (every? allowed (vals v)))))
+
+(defn report-pause-window! [{:keys [start targets]} stop clients kills]
+  (if-let [kill (first (sort-by :at (filter #(and (targets (:node %)) (nat-int? (:at %))
+                                                 (<= start (:at %)) (or (nil? stop) (< (:at %) stop)))
+                                           kills)))]
+    (do (printf "pause target set interrupted by kill of %s at %.3fs\n" (:node kill) (seconds (:at kill)))
+        (report-window! "pause" start (:at kill) clients))
+    (if stop (report-window! "pause" start stop clients) (incomplete-window! "pause" start))))
+
+(defn killed-at? [kills node time]
+  (some (fn [{:keys [at started] target :node}]
+          (and (= node target) (nat-int? at) (nat-int? started) (<= at time) (< time started)))
+        kills))
+
+(defn report-pause! [nemesis clients kills mixed?]
+  (let [events (pause-pairs nemesis)]
+    (when-not (some (fn [[inv _]] (= :pause (:f inv))) events)
+      (println "pause: no start in history"))
+    (loop [[[inv done] & more] events, paused nil]
+      (cond
+        (= :pause (:f inv))
+        (do (when paused (incomplete-window! "pause" (:start paused)))
+            (let [targets (when (node-results? done (if mixed? #{:paused :down} #{:paused}))
+                            (set (keep (fn [[node state]] (when (= :paused state) node)) (:value done))))]
+              (cond
+                (nil? targets) (printf "pause at %.3fs; start incomplete or unsuccessful\n" (seconds (:time inv)))
+                (empty? targets) (printf "pause at %.3fs; no server paused (target down)\n" (seconds (:time done))))
+              (recur more (when (seq targets) {:start (:time done) :targets targets}))))
+
+        inv
+        (let [result (when (map? (:value done)) (:value done))
+              down (sort (keep (fn [[node state]] (when (= :down state) node)) result))
+              confirmed? (and (node-results? done (if mixed? #{:resumed :down} #{:resumed}))
+                              (= (set nodes) (set (keys result)))
+                              (every? #(killed-at? kills % (:time done)) down))]
           (cond
             (not confirmed?)
-            (printf "%s %s at %.3fs; %s\n" fault (:f inv) (seconds (:time inv))
+            (printf "pause %s at %.3fs; %s\n" (:f inv) (seconds (:time inv))
                     (if done "unsuccessful" "no completion"))
 
-            (= final-op (:f inv))
-            (printf "%s %s confirmed at %.3fs\n" fault final-op (seconds (:time done))))
-          (when start
-            (if (and confirmed? (<= start (:time inv)))
-              (report-window! fault start (:time inv) clients)
-              (incomplete-window! fault start)))
+            (= :final-resume (:f inv))
+            (printf "pause %s confirmed at %.3fs%s\n" (:f inv) (seconds (:time done))
+                    (if (seq down) (str " (down, not resumed: " (str/join ", " down) ")") "")))
+          (when paused
+            (report-pause-window! paused (when (and confirmed? (<= (:start paused) (:time inv))) (:time inv))
+                                  clients kills))
           (recur more nil))
 
-        start (incomplete-window! fault start)))))
+        paused (report-pause-window! paused nil clients kills)))))
 
 (defn partition-invocation? [{:keys [f type value] :as op}]
   ;; The single nemesis worker records both halves as :info. Only the
@@ -209,30 +243,175 @@
               (str/join " " (concat (map #(format "%.3fs" (seconds %)) durations)
                                     (repeat (- requested confirmed) "unknown")))))))
 
-(defn report-history! [ops faults]
+(defn kill-events [{:keys [events unmatched-kills]}]
+  ;; The checker can emit an episode for a one-sided claim on a refused run.
+  ;; Retain it as an uncertain boundary, never as a confirmed kill.
+  (when (and (vector? events) (set? unmatched-kills))
+    (map #(assoc % :confirmed? (not (contains? unmatched-kills (attempt-key %)))) events)))
+
+(defn load-matches? [ops {:keys [outcomes rejoined]}]
+  (let [clients (remove #(= :nemesis (:process %)) ops)
+        counts (frequencies (map :type clients))]
+    (and (seq clients)
+         (= (:time (last clients)) (:load-end rejoined))
+         (every? #(= (get counts % 0) (get outcomes %)) [:ok :fail :info]))))
+
+(defn time-text [ns]
+  (format "%.3fs" (seconds ns)))
+
+(defn availability [ok-times start end endpoint]
+  (when (and ok-times (nat-int? start) (nat-int? end) (<= start end))
+    (let [oks (filter #(and (<= start %) (< % end)) ok-times)
+          edges (concat [start] oks [end])
+          [a b] (apply max-key (fn [[x y]] (- y x)) (partition 2 1 edges))]
+      {:end end, :endpoint endpoint, :ok (count oks), :from a, :to b, :gap (- b a)})))
+
+(defn kill-episodes [events ok-times load-end]
+  ;; The checker's next launch skips only documented failed retries. Do not
+  ;; borrow NORMAL or a kill time from a different generation.
+  (for [[event later] (partition 2 1 (concat events [nil]))
+        :when (:confirmed? event)
+        :let [{:keys [at started normal]} event
+              normal-at (:time normal)
+              down (when (and (nat-int? at) (nat-int? started) (< at started)) (- started at))
+              next-signal (when (and down (nat-int? (:at later)) (<= started (:at later))) (:at later))
+              re-kill (when (:confirmed? later) next-signal)
+              elapsed (when (and down (nat-int? normal-at) (nat-int? (:committed normal))
+                                 (<= started normal-at) (or (nil? re-kill) (<= normal-at re-kill)))
+                        (- normal-at started))
+              [end endpoint] (cond
+                               (and elapsed load-end (< normal-at load-end)) [normal-at :normal]
+                               (and next-signal load-end (<= next-signal load-end))
+                               [next-signal (if re-kill :re-killed :uncertain)]
+                               (and later (not next-signal)) [nil nil]
+                               :else [load-end :load-end])]]
+    (assoc event :down down, :elapsed elapsed, :re-killed? (and re-kill (nil? elapsed))
+           :late? (and elapsed load-end (>= normal-at load-end))
+           :availability (availability ok-times at end endpoint))))
+
+(defn episode-name [{:keys [node id]}]
+  (format "%s attempt %s" node id))
+
+(defn report-episode! [{:keys [at role kind down normal elapsed re-killed? late? availability] :as episode}]
+  (printf "kill %s (%s) at %s: %s, down %s, %s\n"
+          (episode-name episode) role (if (nat-int? at) (time-text at) "unknown signal time")
+          (or kind "disk treatment unknown") (if down (time-text down) "unknown (no successful launch timestamp)")
+          (cond elapsed (str "start to observed NORMAL " (time-text elapsed)
+                             " (committed=" (:committed normal) ")"
+                             (when late? " (at/after load end)"))
+                re-killed? "NORMAL unobserved (re-killed)"
+                down "NORMAL unobserved"
+                :else "NORMAL unobserved (no successful launch timestamp)"))
+  (if-let [{:keys [end endpoint ok from to gap]} availability]
+    (printf "  availability %s to %s (%s): :ok=%d; longest no-:ok gap %s (%s to %s)\n"
+            (time-text at) (time-text end)
+            (case endpoint
+              :normal "observed NORMAL"
+              :re-killed "re-killed"
+              :uncertain "later signal unconfirmed"
+              :load-end "load ended without observed NORMAL during load")
+            ok (time-text gap) (time-text from) (time-text to))
+    (println "  availability unavailable (no bounded history window)")))
+
+(defn recovery-trend [samples]
+  (let [groups (partition-by #(get-in % [:normal :committed]) samples)
+        ranges (map (fn [g] (let [times (map :elapsed g)] [(apply min times) (apply max times)])) groups)
+        pairs (partition 2 1 ranges)]
+    (cond (empty? pairs) "unavailable (need distinct committed counts)"
+          (apply = (map :elapsed samples)) "equal durations across observed committed counts"
+          (every? (fn [[[_ a] [b _]]] (<= a b)) pairs) "nondecreasing across observed committed counts"
+          (every? (fn [[[a _] [_ b]]] (>= a b)) pairs) "nonincreasing across observed committed counts"
+          :else "no consistent ordering across observed committed counts")))
+
+(defn report-recovery! [episodes kind]
+  (let [of-kind (filter #(= kind (:kind %)) episodes)
+        samples (sort-by (juxt #(get-in % [:normal :committed]) :elapsed) (filter :elapsed of-kind))]
+    (printf "%s recovery: longest %s; measured=%d, unobserved=%d\n" kind
+            (if-let [{:keys [elapsed normal late?] :as episode} (when (seq samples) (apply max-key :elapsed samples))]
+              (format "%s (committed=%d, %s)%s" (time-text elapsed) (:committed normal)
+                      (episode-name episode) (if late? " (at/after load end)" ""))
+              "unavailable")
+            (count samples) (- (count of-kind) (count samples)))
+    (printf "%s recovery samples (committed, seconds): %s\n" kind
+            (if (seq samples)
+              (str/join " " (map #(format "(%d, %s)" (get-in % [:normal :committed]) (time-text (:elapsed %))) samples))
+              "none"))
+    (printf "%s recovery trend: %s\n" kind (recovery-trend samples))))
+
+(defn report-role! [episodes role]
+  (let [of-role (filter #(= role (:role %)) episodes)
+        windows (filter :availability of-role)
+        complete? #(= :normal (get-in % [:availability :endpoint]))]
+    (doseq [[label candidates] [["to observed NORMAL" (filter complete? windows)]
+                                ["in incomplete windows" (remove complete? windows)]]]
+      (printf "%s longest no-:ok gap %s: %s\n" role label
+              (if-let [episode (when (seq candidates) (apply max-key #(get-in % [:availability :gap]) candidates))]
+                (let [{:keys [gap from to]} (:availability episode)]
+                  (format "%s (%s to %s, %s)" (time-text gap) (time-text from) (time-text to) (episode-name episode)))
+                "unavailable")))
+    (when (< (count windows) (count of-role))
+      (printf "%s: %d kill window(s) unavailable\n" role (- (count of-role) (count windows))))))
+
+(defn report-kills! [ops {:keys [kills rejoined] :as results}]
+  (let [events (kill-events kills)
+        load-end (:load-end rejoined)
+        ;; Invocation timestamps may be scheduled in the past. Only the
+        ;; recorded completion times enter the gap calculation.
+        ok-times (when (and ops (load-matches? ops results))
+                   (sort (keep (fn [{:keys [process type time]}]
+                                 (when (and (not= :nemesis process) (= :ok type)) time)) ops)))]
+    (if (nil? events)
+      (println "kill evidence: unavailable or malformed")
+      (do
+        (when (seq (:unmatched-kills kills))
+          (printf "kill evidence: %d unmatched signal(s) or claim(s), excluded from measurements\n"
+                  (count (:unmatched-kills kills))))
+        (if-not (some :confirmed? events)
+          (println "kill evidence: no confirmed kills")
+          (let [episodes (->> events (group-by :node) vals
+                              (mapcat #(kill-episodes % ok-times load-end)) (sort-by :at))]
+            (println "Kill windows use client completions on the history clock; overlapping faults can contribute.")
+            (when-not ok-times
+              (println "kill availability: history does not match checker load end or client outcomes"))
+            (doseq [episode episodes] (report-episode! episode))
+            (doseq [kind [:kept :empty]] (report-recovery! episodes kind))
+            (doseq [role [:primary :backup :unknown]] (report-role! episodes role))))))))
+
+(defn report-history! [ops faults kills]
   (let [clients (client-spans ops)
         nemesis (filter #(= :nemesis (:process %)) ops)]
-    (when (some #{"pause"} faults) (report-pause! nemesis clients))
-    (when (some #{"partition"} faults) (report-partitions! nemesis clients))))
+    (when (faults "pause")
+      (report-pause! nemesis clients (filter :confirmed? (kill-events kills)) (faults "kill")))
+    (when (faults "partition") (report-partitions! nemesis clients))))
 
-(defn report-log! [run node]
-  (let [path (str node "/server.log")]
-    (diagnostic! path
-      (fn []
-        (with-open [r (io/reader (io/file run path))]
-          (let [changes (filter #(re-matches #"kv \d+: view change, view \d+, primary \d+, committed \d+" %)
-                                (line-seq r))
-                examples (vec (take 3 changes))]
-            (printf "%s: %d view-change entries (untimed)\n" path (count changes))
-            (doseq [line examples] (println (str "  " line)))))))))
+(defn report-log! [run path]
+  (diagnostic! path
+    (fn []
+      (with-open [r (io/reader (io/file run path))]
+        (let [changes (filter #(re-matches #"kv \d+: view change, view \d+, primary \d+, committed \d+" %)
+                              (line-seq r))
+              examples (vec (take 3 changes))]
+          (printf "%s: %d view-change entries (untimed)\n" path (count changes))
+          (doseq [line examples] (println (str "  " line))))))))
+
+(defn report-logs! [run node kills?]
+  (if kills?
+    (let [path (str node "/attempts")
+          ids (keep (fn [^java.io.File f]
+                      (when (.isDirectory f) (parse-long (.getName f))))
+                    (.listFiles (io/file run path)))]
+      (if (seq ids)
+        (doseq [id (sort ids)] (report-log! run (str path "/" id "/server.log")))
+        (printf "%s: no attempt directories\n" path)))
+    (report-log! run (str node "/server.log"))))
 
 (let [[dir status faults :as args] *command-line-args*
-      faults (when (and faults (not= "none" faults)) (str/split faults #"," -1))]
+      faults (if (= "none" faults) #{} (set (str/split (or faults "") #"," -1)))]
   (when-not (and (= 3 (count args)) (contains? verdicts status)
-                 (every? #{"partition" "pause"} faults))
+                 (every? #{"partition" "pause" "kill"} faults))
     (throw (ex-info "Usage: ci-report.clj STORE/LATEST 0|1|2 FAULTS|none" {})))
   (let [run (io/file dir)
-        {:keys [valid? outcomes recovery]} (check-verdict! run status)]
+        {:keys [valid? outcomes recovery kills rejoined] :as results} (check-verdict! run status)]
     (printf "Jepsen status %s (:valid? %s)\n" status valid?)
     (println "Client outcomes:"
              (apply format ":ok=%s :fail=%s :info=%s"
@@ -241,6 +420,11 @@
                       (if (nat-int? n) n "unavailable"))))
     (when (seq faults)
       (println "recovery checker:" (if (map? recovery) (pr-str recovery) "unavailable"))
-      (diagnostic! "history.edn" #(report-history! (history (io/file run "history.edn")) faults)))
+      (let [ops (diagnostic! "history.edn" #(history (io/file run "history.edn")))]
+        (when ops (diagnostic! "fault windows" #(report-history! ops faults kills)))
+        (when (faults "kill")
+          (println "kills checker:" (if (map? kills) (pr-str (dissoc kills :events)) "unavailable"))
+          (println "rejoined checker:" (if (map? rejoined) (pr-str rejoined) "unavailable"))
+          (diagnostic! "kill evidence" #(report-kills! ops results)))))
     (doseq [node nodes]
-      (report-log! run node))))
+      (report-logs! run node (faults "kill")))))

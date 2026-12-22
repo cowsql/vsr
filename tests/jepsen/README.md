@@ -47,8 +47,10 @@ classpath=$(lein classpath)
   clojure.main -m vsr.kv test --kv ../../build/asan/examples/kv
 ```
 
-This is one fault-free run. For both faults, append `--nemesis partition,pause`;
-add `--time-limit 60` to use CI's fault-phase length. Where `cluster` needs
+This is one fault-free run. To enable faults, add `--nemesis` with any
+comma-separated combination, for example `--nemesis kill` or
+`--nemesis partition,pause,kill`. Add `--time-limit 60` for CI's fault-phase
+length. Where `cluster` needs
 `sudo`, put it before `./cluster`. Leiningen stays outside, since nothing in
 there reaches the internet, and root has another home without your packages.
 Use `--help` for the CLI's option summary.
@@ -59,8 +61,8 @@ Use `--help` for the CLI's option summary.
 | `--time-limit N` | 30 | seconds of load before final cleanup, if any |
 | `--rate N` | 200 | target mean transactions per second across all workers, not a hard cap |
 | `--min-ok N` | 1000 | minimum `:ok` transactions over the entire run |
-| `--nemesis FAULTS` | omitted (no faults) | `partition`, `pause` or both, comma-separated |
-| `--nemesis-interval N` | 10 | mean seconds between operations per selected fault package |
+| `--nemesis FAULTS` | omitted (no faults) | any of `partition`, `pause`, `kill`, comma-separated |
+| `--nemesis-interval N` | 10 | seconds between kill cycles, or mean seconds between operations for partition or pause |
 | `--settle N` | 15 | seconds to settle under load after final cleanup |
 | `--recovery N` | 10 | seconds of recovery load after settling |
 | `--min-recovery-ok N` | 500 | minimum `:ok` transactions invoked after settling |
@@ -101,7 +103,8 @@ again.
 - **Servers.** Each starts in a new, empty directory, and the load begins when
   all three listen and the group answers startup transactions. After the load,
   or when the run fails, shutdown sends SIGCONT before SIGTERM so a paused
-  server can exit normally. SIGKILL is the fallback after 30 seconds.
+  server can exit normally. SIGKILL is the fallback after 30 seconds, not a
+  successful shutdown or a nemesis kill.
 - **Clients.** `ok`, `fail` and `info` from `kv client` become the operation's
   type; a reason is recorded as `:error`. The C client reports `info timeout`
   after 5 seconds without an answer. A client that ends without an answer or
@@ -128,9 +131,26 @@ load continues:
   The filter drops packets from selected peer IPv4 addresses in the receiving
   server's namespace. Traffic to and from the outer client at `10.77.0.254`
   is never filtered by this Net. Packet shaping isn't supported.
-- **Pause.** `:one` stops one server; `:all` stops all three. The DB sends
-  SIGSTOP to each selected PID in `server.pid`, and SIGCONT to resume it.
+- **Pause.** `:one` targets one server; `:all` targets all three. The DB
+  sends SIGSTOP to the selected processes and SIGCONT to resume them. With
+  kills enabled, a target already killed returns `:down` without a signal.
   A pause does not stop the clients or restart a server.
+- **Kill.** `:kill-one` attempts SIGKILL on one server. At signal time both
+  other members must have live processes that are either founding starts or
+  have reported NORMAL since their latest launch. If the target is down or
+  the peers are ineligible, the operation records `:refused` and sends no
+  signal. It does not wait for recovery: a partition or pause might need to
+  end before a peer rejoins. Targets rotate; the same recovering member can
+  be killed again if its other two peers qualify. A delivered kill records
+  the node, attempt, signal time and role (`:primary`, `:backup` or `:unknown`).
+  An error is neither a refusal nor a successful kill.
+- **Restart.** `:restart-one` is a no-op if none is down. Otherwise, after
+  collecting the killed process's exit status and leaving it down for at least
+  a second after the signal, it runs `kv recover`. Successful launches alternate
+  between `:kept` (retained log) and `:empty` (emptied data directory). Only a
+  specific ring-registration memory-lock startup failure permits a retry; the
+  failed attempt is retained and is not a successful launch. A restart reports
+  the new attempt and disk treatment without waiting for NORMAL.
 
 `lein test` checks the bridge's firewall commands without a live network.
 To observe the `:one` and `:majorities-ring` cuts without starting the
@@ -143,12 +163,19 @@ setup:
 ```
 
 When `--time-limit` expires, the timed phase drains. Jepsen runs the final
-repairs before continuing the same append stream under load for
-`--settle + --recovery` seconds. In the history, the final operations have
-aliases distinct from timed repairs: `:final-stop-partition` completes with
-`:network-healed` and `:final-resume` with a map marking every node `:resumed`.
-Both invocations and completions use `:nemesis` as process and `:info` as type;
-only successful final completions count.
+repairs in order, for enabled faults only, then continues the same append
+stream for `--settle + --recovery` seconds. Their successful completions are:
+
+| Final repair | Result |
+| --- | --- |
+| `:final-stop-partition` | `:network-healed` |
+| `:final-resume` | a map covering every node with `:resumed`, or `:down` only for a deliberately killed server that the final start brings back |
+| `:final-start` | `:all-started` in the result map, with the node, attempt and disk treatment of any launch it did, or an empty list if no launch was needed |
+
+`:final-start` checks that all expected processes run; it does not wait for
+NORMAL. Both invocations and completions use process `:nemesis` and type
+`:info`. Only successful final completions, not timed repairs or invocations,
+count toward the recovery verdict.
 
 ### The verdict
 
@@ -158,17 +185,23 @@ All applicable parts must accept the run:
 | --- | --- |
 | `:elle` | the entire history is strictly serializable, including under faults |
 | `:outcomes` | at least `--min-ok` transactions are `:ok` over the entire run; without faults, none are `:fail` or `:info` |
-| `:servers` | every server ran until its SIGTERM and then exited 0, and no server or client wrote a sanitizer's report |
+| `:servers` | each node's final process exits 0 at SIGTERM; a killed attempt has wait status 137 matching its delivered kill, and any failed launch is a documented retry, not a final attempt. An unexplained exit or a server or client sanitizer report fails the check |
 | `:recovery` (fault runs only) | every enabled fault has a successful final repair in the history; every transaction invoked at or after the latest such completion plus `--settle` completes `:ok`, and at least `--min-recovery-ok` do so |
+| `:kills` (kill runs only) | kill and restart results match per-attempt evidence; both peers qualify at each confirmed signal, and no log or client record file was set aside. A standalone `kill` run must kill each node and launch both restart kinds. Refusals don't count |
+| `:rejoined` (kill runs only) | each successful restart not killed again has its own observed NORMAL strictly before the last client event |
 
 Recovery uses invocation time: an earlier transaction completing after the
 cutoff doesn't count toward this check. A missing completion for a selected
 transaction fails it. This is a quorum liveness check, not a check that each
-replica is reachable, running or caught up. One server still cut off or stopped
-can leave two answering, so that is not a negative control for recovery. A
-refusal after a completed cleanup shows that clients did not recover within
-the test's window; it does not identify whether the fault is in the test
-setup, the transport or the service.
+replica is reachable, running or caught up. Two can answer while the third is
+absent. In kill runs, the `:rejoined` check uses the process's own observed
+status, not the group's replies. A checker refusal after cleanup does not by
+itself identify whether the fault is in the setup, the transport or the
+service. A passing run covers its own history under a three-member
+`VSR_REPLICATED` group. It doesn't prove a recovery time bound, progress
+during every fault, simultaneous crashes, or disk faults beyond losing one
+member's data. The mixed plan need not cover each kill target or both disk
+kinds, and neither plan guarantees kill observations for both roles.
 
 ## What a run leaves
 
@@ -176,17 +209,21 @@ setup, the transport or the service.
 
 | File | Holds |
 | --- | --- |
-| `results.edn` | the verdict, part by part, and the number of `:ok`, `:fail` and `:info` |
-| `history.txt` | every operation's start and end |
+| `results.edn` | the verdict by checker part, the client outcome counts, and (in kill runs) `:kills :events` for signal-to-launch joins and `:rejoined` for the load end and missing NORMAL observations |
+| `history.txt`, `history.edn` | operation starts and completions; EDN has timestamps in nanoseconds relative to the run |
 | `jepsen.log` | what the run printed |
 | `elle/` | the anomalies that Elle found, if any |
-| `n1/`, `n2/`, `n3/` | each server's stderr, `server.log`, and exit status, `server.exit` |
+| `n*/server.log`, `n*/server.exit`, `n*/server.pid` | stderr, exit status and PID in runs without kills |
+| `n*/attempts/ID/` | `attempt.edn` and any `server.log`, `server.exit` and `server.pid` produced by that start attempt, including failed launches in kill runs |
 | `n*/peer-sockets.log` | timestamped peer TCP snapshots (fault runs only) |
 | `clients/` | the stderr of each `kv client` |
 
-`server.early` in a node's directory says that the server had ended before its
-SIGTERM. The servers' own stores are removed. After a run with `sudo`, `store/`
-belongs to root.
+Without kills, `server.early` means the node ended before its SIGTERM. In kill
+runs, `attempt.edn` keeps the disk treatment, launch and signal times where
+applicable, intended end, set-aside filenames and the first NORMAL observation
+(`:time` and `:committed`) for that attempt. Evidence is not borrowed from a
+later attempt. The servers' data directories are removed; the run keeps only
+the evidence. After a run with `sudo`, `store/` belongs to root.
 
 No run can be repeated exactly: the order of things is the kernel's.
 
@@ -234,7 +271,32 @@ covers the fully installed cut, from successful start completion to confirmed
 repair's invocation, not the time spent applying or removing rules. If a repair
 is not confirmed, later additive starts cannot establish a separate active
 interval until a repair is confirmed. Duration lines round to milliseconds;
-`history.edn` has the nanosecond timestamps.
+`history.edn` has the nanosecond timestamps. A kill of a paused target bounds
+that pause diagnostic at the signal; the replacement did not inherit SIGSTOP.
+
+For confirmed kills, the report shows the signal time and role, the next
+successful launch's disk treatment and time down (signal to launch), then
+launch to first observed NORMAL, with the committed-entry count from that
+observation. A restart killed again before it is observed NORMAL has no
+recovery duration. Polling can lag a state transition. The report lists
+`(committed, seconds)` samples and the longest observed duration per disk
+kind, with its count. The count is a proxy for log size, not a byte count or a
+count of entries transferred. The service rebuilds state from its untrimmed log
+in batches of up to four entries, but catch-up, scheduling and observation lag
+also affect timing. The trend compares distinct committed counts within a
+kind; it is not a fitted growth law or a performance bound.
+
+For each kill, the report counts client `:ok` completions from signal time
+(inclusive) to the first observed NORMAL (exclusive), on that same monotonic
+clock. The longest gap includes the edges; if no operation completes `:ok`,
+the whole window is the gap. If the replacement is killed again without
+an observation, or the load ends first, the report labels the bounded window
+incomplete and separates it from those ending at observed NORMAL. A later
+unconfirmed signal can bound an incomplete window without proving a re-kill.
+If the history's client outcomes or load end don't match the checker, no
+availability is measured. The report gives separate maxima for `:primary`,
+`:backup` and ambiguous (`:unknown`) roles; a gap with other faults active is
+not necessarily caused by the kill.
 
 ## The nodes
 
@@ -359,16 +421,17 @@ runs the fault plan, not the fault-free plan.
 | Workflow | Runs, in order | Time limit per run | Artifact |
 | --- | --- | --- | --- |
 | `jepsen.yml` | three strict runs without `--nemesis` | 30 s of load | `jepsen-store` |
-| `jepsen-faults.yml` | strict runs: `partition`, `pause`, `partition,pause` | 60 s before cleanup; other options use defaults | `jepsen-faults-store` |
+| `jepsen-faults.yml` | strict runs: `partition`, `pause`, `partition,pause`, `kill`, `partition,pause,kill` | 60 s before cleanup; other options use defaults | `jepsen-faults-store` |
 
 Both workflows call `jepsen-job.yml` with the run list, time limit and artifact name. Each
 20-minute job checks `cluster` (including whether it needs `sudo`, connectivity,
 exit statuses and cleanup). It logs the transport probe in **Measure TCP resume
 after heal**, prepares the ASan/UBSan build, runs `examples/kv-loopback` (a skip
 fails the job), and runs `lein test` with pinned Leiningen and the `run-ci-test`
-status and diagnostic fixtures. The report in the run step logs each run's
-counts, fault windows, slow or unsuccessful client operations and server log
-excerpts. For fault evidence, look for a view change or affected operations
+status and diagnostic fixtures (including real checker output from written
+kill histories and attempt files). The report in the run step logs each run's
+counts, fault windows, slow or unsuccessful client operations, server log
+excerpts and, for kill runs, the recovery and availability measurements. For fault evidence, look for a view change or affected operations
 during a partition, and a client stall during a pause; a scheduled event alone
 doesn't show an effect. The job attempts to archive `store/` even on failure,
 with each invocation kept in its own directory inside the archive.
@@ -379,8 +442,15 @@ in the job summary whether the checker passes or gives a verified refusal.
 Setup, startup and cluster errors, and missing or contradictory checker
 receipts, still fail the job.
 
-The identity line in **Run Jepsen plan** links each run to its archive. Open
-`store/ci.*/TRIAL/` in that archive: `identity` records the commit, binary digest,
-batch, trial and CI IDs, `verdict` is the JVM exit status, and `report.log` has
-the same diagnostics as the CI log. `store/latest/` under the trial has the
-checker results, history, and raw server and socket logs.
+The identity line in **Run Jepsen plan** links each run to its artifact.
+Extract `jepsen-store.tar.gz` from the artifact and open `store/ci.*/TRIAL/`:
+`identity` records the commit, binary digest, batch, trial and CI IDs,
+`verdict` is the JVM exit status, and `report.log` has the same measurements as
+the CI log. `store/latest/` under that trial links to its checker results,
+history and raw server and socket logs. To report a local run (without the CI
+runner), in `tests/jepsen` use its actual Jepsen exit status (0, 1 or 2) and
+fault list, for example after a successful kill-only run:
+
+```sh
+java -cp "$(lein classpath)" clojure.main ci-report.clj store/latest 0 kill
+```

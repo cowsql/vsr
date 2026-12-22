@@ -112,15 +112,18 @@
         (when writer @writer)
         (is (= "diagnostic\n" (slurp report)))))))
 
+(defn- checker-test-map [options start-time]
+  (-> (merge {:kv "kv", :rate 1, :time-limit 1, :nemesis-interval 10
+              :recovery 10, :min-ok (count good-history)} options)
+      kv/kv-test
+      (assoc :start-time start-time)))
+
 (defn- check-history
   "The results of a run's own checker."
   [options history files]
   (with-store
     (fn []
-      (let [options (merge {:kv "kv", :rate 1, :time-limit 1, :nemesis-interval 10
-                            :recovery 10, :min-ok (count good-history)}
-                           options)
-            test    (assoc (kv/kv-test options) :start-time "now")]
+      (let [test (checker-test-map options "now")]
         (write-files! test files)
         (check-run test history)))))
 
@@ -489,6 +492,58 @@
 
 (defn- check-kills [ledgers]
   (check-kill-run #{:kill} kill-ops final-ops ledgers))
+
+(defn write-report-fixture!
+  "Use the composed checker and Jepsen's artifact writers for run-ci-test."
+  [scenario]
+  (let [mixed? (= "mixed" scenario)
+        invalid? (= "invalid" scenario)
+        n3-kill (killed "n3" 0 31 :primary)
+        ledgers (cond-> (-> kill-ledgers
+                            (assoc-in ["n1" 3 :normal] (observed 25 61))
+                            (assoc-in ["n1" 2 :text]
+                                      "kv 1: view change, view 1, primary 2, committed 20\n"))
+                  invalid? (update-in ["n3" 1] dissoc :normal))
+        clients [(txn 13 :invoke 0 read-one) (txn 16 :ok 0 read-result)
+                 (txn 23 :invoke 0 read-one) (txn 24 :ok 0 read-result)
+                 (txn 30 :invoke 0 read-one) (txn 32 :ok 0 read-result)
+                 (txn 38 :invoke 0 read-one) (txn 39 :ok 0 read-result)]
+        ops (assoc-in kill-ops [(dec (count kill-ops)) :value] n3-kill)
+        ops (if invalid? (filterv #(not= (kill-answers ["n1" 2]) (:value %)) ops) ops)
+        mix [(nemesis 13 :start-partition :bridge)
+             (nemesis 13 :start-partition [:isolated {"n2" #{"n3"}, "n3" #{"n2"}}])
+             (nemesis 14 :pause :one)
+             (nemesis 14 :pause {"n2" :paused})
+             (nemesis 19 :resume :all)
+             (nemesis 19 :resume resumed)
+             (nemesis 32 :pause :all)
+             (nemesis 32 :pause {"n1" :paused, "n2" :paused, "n3" :down})
+             (nemesis 32 :final-stop-partition nil)
+             (nemesis 33 :final-stop-partition :network-healed)
+             (nemesis 33 :final-resume :all)
+             (nemesis 33 :final-resume (assoc resumed "n3" :down))]
+        ;; Keep the serial nemesis operations adjacent, including at ties.
+        suffix (if mixed?
+                 (concat (subvec mix 0 2) (subvec ops 0 2)
+                         (subvec mix 2 4) (subvec ops 2 6)
+                         (subvec mix 4 6) (subvec ops 6) (subvec mix 6)
+                         final-ops clients)
+                 (concat ops final-ops clients))
+        ;; Jepsen assigns completion times when it records them, but an
+        ;; invocation can carry a scheduled time earlier than the previous op.
+        history (timed-history (for [op (sort-by :time suffix)]
+                                 (if (= (txn 30 :invoke 0 read-one) op)
+                                   (assoc op :time 28)
+                                   op)))
+        faults (if mixed? #{:partition :pause :kill} #{:kill})
+        test (checker-test-map {:faults faults, :settle 1, :min-recovery-ok 1} "run")]
+    (write-files! test (ledger-files ledgers))
+    (let [results (check-run test history)
+          completed (assoc test :results results, :history history)]
+      (when-not (= (not invalid?) (:valid? results))
+        (throw (ex-info "Unexpected verdict for reporter fixture" results)))
+      (store/write-history! completed)
+      (store/write-results! completed))))
 
 (deftest kills-distinguish-quorum-service-from-replica-return
   (let [results (check-kills kill-ledgers)
