@@ -250,19 +250,20 @@ part of it (decisions/examples-outside-make-check).
   live until their intended signal, and logs without sanitizer reports. The
   final process of each node must exit zero at SIGTERM. Without faults,
   every transaction must succeed.
-- Under faults, Jepsen cuts peer traffic at the receiving server (never client
-  traffic), pauses servers, or kills and restarts a single process, in any
-  combination. At the signal both peers must be live and never restarted
-  or NORMAL since their last start. Refusal never waits for recovery:
-  the nemesis may need to heal a cut first. Kills rotate but may repeat
-  on a recovering member. The harness waits for exit and at least a second
-  down, alternates kept and empty disks, and retries only a transient ring
-  memory-lock refusal. Each launch keeps its exit status and log.
-- Elle checks the whole history, including failures and unknown outcomes.
-  `:kills` checks both peers at signal time and rejects set-aside logs. A
-  kill-only run must kill every member and restart on kept and empty disks.
-  `:rejoined` needs observed NORMAL before the last client event for each
-  restart not killed again; two replicas answering does not prove a return.
+- Faults cut peer traffic, pause servers or SIGKILL processes. In replicated
+  mode both peers must be live and founding or observed NORMAL at the signal.
+  In durable mode one, two or all three may die: a stopped process keeps its
+  disk. Only empty a disk when both peers have intact state and have reached
+  NORMAL on their current starts. A full-group kill precedes every replacement;
+  all three keep their disks and return in shuffled order at staggered times.
+  Otherwise kept and empty restarts alternate. Each attempt keeps its log and
+  exit; the minimum down time and ring memory-lock retry apply in both modes.
+- Elle checks the whole history. `:kills` joins signal and launch claims to
+  attempts, rejects set-aside logs and checks the mode's safety gate. Empty
+  restarts report recovering before NORMAL; a kept durable start after NORMAL
+  must not report recovering. Kill-only runs need both disk kinds and every
+  member killed, together in durable mode. `:rejoined` needs observed NORMAL
+  before load ends for each restart not killed again.
 - After the timed phase, final repairs heal, resume and start, as enabled.
   The checker requires successful final completions, not timed repairs or
   invocations. Transactions *invoked* at or after the last completion plus
@@ -271,8 +272,9 @@ part of it (decisions/examples-outside-make-check).
   The [Jepsen guide](../../tests/jepsen/README.md) lists the markers and CI
   plans. The reporter pairs confirmed signals with the next successful
   launch and its first observed NORMAL and committed count. It summarizes
-  recovery by disk kind and no-`:ok` gaps by role, including window edges
-  and separating incomplete windows. These are not causal or timing bounds.
+  recovery by disk kind, no-`:ok` gaps by role and, after a whole-group kill,
+  last start to first answer. Post-settle `:ok`/s compares modes under the
+  same load. Missing evidence is not a zero duration or a timing bound.
 
 ### What each layer proves
 
@@ -289,7 +291,7 @@ part of it (decisions/examples-outside-make-check).
 | libFuzzer | The validator, the checked arithmetic, the decoders, recovery and the scheduler take arbitrary input without a crash, and agree with their oracles | Anything in `make check` or CI: `make fuzz` runs by hand |
 | Benchmark | Nothing: it measures | Any performance bound (open/test-core-measurement) |
 | Walkthroughs | The documented walkthroughs run as narrated | Coverage beyond them |
-| Jepsen | The loopback script checks restarts with a retained or lost log. In an accepted Jepsen run, real `vsr-client.h` clients have a strictly serializable history, the group answers after final repairs, and the final processes exit cleanly. In kill runs, undisturbed restarts report NORMAL before load ends | Recovery after every individual cut, a recovery time bound, or return of a restarted process killed again before NORMAL; simultaneous restarts or disk faults other than single-replica log loss; snapshots, membership changes or read barriers; other schedules or a network between machines |
+| Jepsen | The loopback script checks restarts with a retained or lost log. In an accepted Jepsen run, real `vsr-client.h` clients have a strictly serializable history, the group answers after final repairs, and the final processes exit cleanly. In kill runs, undisturbed restarts report NORMAL before load ends | Recovery after every individual cut, a recovery time bound, or return of a restarted process killed again before NORMAL; power loss or multiple lost disks; snapshots, membership changes or read barriers; other schedules or a network between machines |
 
 ### Validation obligations
 
@@ -469,8 +471,8 @@ Flags `32` and `128` together are not in the table. Seeds 1 to 40 at profile 160
   records no seed that could replay its process and network timings.
 - Two of three members can answer, so the client recovery check cannot
   establish that the third is reachable or running. The kill fault exercises
-  only single-replica loss in `VSR_REPLICATED`, and polls process status to
-  observe rejoining. The service has no snapshots, membership changes or read
+  single-process losses in replicated mode and group crashes in durable mode.
+  SIGKILL keeps the page cache. Rejoining is observed by polling. The service has no snapshots, membership changes or read
   barriers. Library-only pull requests run the no-fault Jepsen test and
   loopback script, not the Jepsen fault plan.
 - Some conformance rows skip on the ring (open/test-ring-conformance-skips),
