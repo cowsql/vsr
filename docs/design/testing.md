@@ -236,7 +236,12 @@ part of it (decisions/examples-outside-make-check).
 
 - `examples/kv-loopback` starts three servers on loopback addresses, gives a few
   clients transactions whose answers it knows, limits and syntax errors among
-  them, and stops the servers. It needs neither privileges nor Java.
+  them. It also checks restart with and without a replica's log. Only an
+  explicit `kv recover` brings back an existing member; `serve` is for new
+  groups, not empty replacement disks. After killing one member and appending
+  without it, the script waits for that member's new process to report NORMAL
+  before killing another. This makes the returned member necessary to commit
+  and read the expected appends. It needs neither privileges nor Java.
 - `tests/jepsen/` starts each server in a network namespace of its own
   (decisions/nodes-as-namespaces), and Jepsen drives ten `kv client` processes
   (decisions/c-client-under-jepsen). Elle generates the load, transactions of
